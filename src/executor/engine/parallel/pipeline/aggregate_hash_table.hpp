@@ -86,6 +86,14 @@ struct AggregateHashTable
 	AggHtEntry entries[1];
 };
 
+struct HashAggSpilledBatch
+{
+	buffer::YaapSpillExtent extent;
+	dsa_pointer next_dp;
+	uint32_t    row_count;
+	bool        is_distinct;
+};
+
 struct HashAggPartition
 {
 	LWLock      mutex;
@@ -99,7 +107,11 @@ struct HashAggPartition
 	uint32_t    segment_generation;
 	uint32_t    segment_row_count;
 	bool        segment_backed;
-	uint8_t     _segment_pad[3];
+	bool        combine_done;
+	bool        all_spilled;
+	uint8_t     _segment_pad[1];
+	dsa_pointer local_spill_head_dp;
+	dsa_pointer flat_spill_extent_dp;
 };
 
 struct HashAggSharedPayload

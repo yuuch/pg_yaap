@@ -496,6 +496,12 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		if (segment == nullptr)
 			ereport(ERROR, (errmsg("pg_yaap: hash aggregate local spill descriptor missing")));
 		const dsa_pointer next = segment->chain_next_dp;
+		if (pg_atomic_read_u32(&segment->state) !=
+			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+		{
+			dp = next;
+			continue;
+		}
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
 		char prefix[96];
@@ -513,6 +519,54 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 }
 
 static void
+SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
+								  uint32_t partition_id, bool include_tail,
+								  uint64_t target_resident,
+								  const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr)
+{
+	if (!part.segment_backed || ctx.control == nullptr)
+		return;
+	auto *state = ResolveBufferState(ctx);
+	if (state == nullptr || buffer::YaapBufferResidentBytes(state) <= target_resident)
+		return;
+	if (include_tail)
+		PrepareSegmentForRead(ctx, part);
+	for (dsa_pointer dp = part.segment_first_desc_dp; DsaPointerIsValid(dp);)
+	{
+		if (buffer::YaapBufferResidentBytes(state) <= target_resident)
+			break;
+		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
+		if (segment == nullptr)
+			break;
+		const dsa_pointer next = segment->chain_next_dp;
+		if ((!include_tail && dp == part.segment_desc_dp) || segment == exclude_seg)
+		{
+			dp = next;
+			continue;
+		}
+		if (pg_atomic_read_u32(&segment->state) !=
+			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			pg_atomic_read_u32(&segment->readers) != 0)
+		{
+			dp = next;
+			continue;
+		}
+		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
+			segment->generation};
+		char prefix[96];
+		std::snprintf(prefix, sizeof(prefix), "pg_yaap_localagg_ev_%u_%u_%u_%u",
+			static_cast<unsigned>(MyProcPid), partition_id, segment->segment_id,
+			segment->generation);
+		buffer::YaapSpillStore store(ctx.mcxt);
+		store.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		buffer::YaapSpillExtent extent{};
+		buffer::YaapSharedSegmentSpill(ctx.dsa, state, handle,
+			part.segment_arena_dp, &store, &extent);
+		dp = next;
+	}
+}
+
+static void
 SyncSegmentUsed(ExecCtx &ctx, HashAggPartition &part, const TupleDataCollection *tdc)
 {
 	if (!part.segment_backed || tdc == nullptr)
@@ -521,17 +575,56 @@ SyncSegmentUsed(ExecCtx &ctx, HashAggPartition &part, const TupleDataCollection 
 		dsa_get_address(ctx.dsa, part.segment_desc_dp));
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment descriptor missing")));
+	const uint32_t row_count = pg_atomic_read_u32(
+		const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+	const uint32_t heap_used = pg_atomic_read_u32(
+		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
 	const uint64_t used = offsetof(TupleDataCollection, rows) +
-		static_cast<uint64_t>(pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count))) * tdc->row_width +
-		pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+		static_cast<uint64_t>(heap_used > 0 ? tdc->row_capacity : row_count) * tdc->row_width +
+		heap_used;
 	if (used > segment->capacity)
 		ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment payload exceeds capacity")));
 	segment->used = static_cast<uint32_t>(used);
 }
 
 static void
+CleanupPartitionSpillState(ExecCtx &ctx, HashAggPartition &part)
+{
+	while (DsaPointerIsValid(part.local_spill_head_dp))
+	{
+		const dsa_pointer batch_dp = part.local_spill_head_dp;
+		auto *batch = static_cast<HashAggSpilledBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+		if (batch == nullptr)
+			break;
+		const dsa_pointer next_dp = batch->next_dp;
+		if (ctx.control != nullptr && batch->extent.file_name[0] != '\0')
+		{
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_cleanup");
+			spill.DeleteSharedFile(batch->extent.file_name);
+		}
+		dsa_free(ctx.dsa, batch_dp);
+		part.local_spill_head_dp = next_dp;
+	}
+	if (DsaPointerIsValid(part.flat_spill_extent_dp))
+	{
+		auto *extent = static_cast<buffer::YaapSpillExtent *>(
+			dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
+		if (extent != nullptr && ctx.control != nullptr && extent->file_name[0] != '\0')
+		{
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_flat_cleanup");
+			spill.DeleteSharedFile(extent->file_name);
+		}
+		dsa_free(ctx.dsa, part.flat_spill_extent_dp);
+		part.flat_spill_extent_dp = InvalidDsaPointer;
+	}
+}
+
+static void
 ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 {
+	CleanupPartitionSpillState(ctx, part);
 	if (DsaPointerIsValid(part.aht_dp))
 		DestroyAht(ctx, part.aht_dp);
 	if (DsaPointerIsValid(part.tdc_dp) && !part.segment_backed)
@@ -550,7 +643,7 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 				segment->generation};
 			if (state == nullptr || !buffer::YaapSharedSegmentRetire(
-					ctx.dsa, state, part.segment_arena_dp, handle))
+					ctx.dsa, state, part.segment_arena_dp, handle, true))
 				ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment retire failed")));
 			desc_dp = next_dp;
 		}
@@ -563,6 +656,8 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 	part.segment_desc_dp = InvalidDsaPointer;
 	part.segment_row_count = 0;
 	part.segment_backed = false;
+	part.combine_done = false;
+	part.all_spilled = false;
 }
 
 static void
@@ -585,7 +680,7 @@ RetireSegmentBackingAfterGrow(ExecCtx &ctx, dsa_pointer arena_dp,
 		buffer::YaapSharedSegmentSeal(segment);
 		buffer::YaapSharedSegmentPublish(segment);
 	}
-	if (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, arena_dp, handle))
+	if (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, arena_dp, handle, true))
 		 ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment retire during grow failed")));
 }
 
@@ -601,12 +696,34 @@ static void
 GrowSegmentedLocalAht(ExecCtx &ctx, HashAggPartition &part,
 					 uint32_t row_count, const TupleDataLayout *layout);
 
+static inline uint64_t
+HashAggCombineResidentTarget(const buffer::YaapBufferSharedState *state)
+{
+	return state == nullptr ? 0 : std::max<uint64_t>(state->soft_limit / 4u, 1u);
+}
+
+static bool
+EvictIdleGlobalHashAggSegments(ExecCtx &ctx,
+							   HashAggPartition *partitions,
+							   uint32_t partition_count,
+							   uint32_t exclude_part_id,
+							   const buffer::YaapSharedSegmentDesc *exclude_seg,
+							   uint64_t target_resident,
+							   bool only_combine_done);
+
+static void
+EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &global,
+										uint32_t exclude_part_id,
+										uint64_t target_resident = UINT64_MAX);
+
 static void
 CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 								 HashAggPartition &global_part,
 								 const TupleDataCollection *local_tdc,
 								 dsa_pointer layout_dp,
-								 const TupleDataLayout *layout)
+								 const TupleDataLayout *layout,
+								 HashAggGlobalSinkState *global = nullptr,
+								 uint32_t current_part_id = UINT32_MAX)
 {
 	if (!global_part.segment_backed || local_tdc == nullptr || layout == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: invalid segmented global hash aggregate state")));
@@ -650,6 +767,9 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 	{
 		if (PipelineCancelRequested(ctx))
 			return;
+		if (global != nullptr &&
+			buffer::YaapBufferResidentBytes(state) > HashAggCombineResidentTarget(state))
+			EvictCompletedGlobalHashAggPartitions(ctx, *global, current_part_id);
 		const uint32_t batch = std::min(kCombineBatch, row_count - base);
 		for (uint32_t i = 0; i < batch; ++i)
 		{
@@ -704,48 +824,102 @@ SealPublishHashAggGlobalTail(ExecCtx &ctx, HashAggPartition &part)
 	buffer::YaapSharedSegmentPublish(tail);
 }
 
+static bool
+SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
+							uint32_t partition_id,
+							uint64_t resident_threshold = UINT64_MAX,
+							const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr);
+
 static void
 EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 								   dsa_pointer arena_dp,
-								   buffer::YaapSharedSegmentDesc *segment)
+								   buffer::YaapSharedSegmentDesc *segment,
+								   HashAggPartition *partitions = nullptr,
+								   uint32_t partition_count = 0,
+								   uint32_t current_part_id = UINT32_MAX,
+								   HashAggGlobalSinkState *global = nullptr)
 {
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment is missing")));
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
-	if (pg_atomic_read_u32(&segment->state) ==
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+	auto *buffer_state = ResolveBufferState(ctx);
+	for (uint32_t attempt = 0; attempt < 256; ++attempt)
 	{
-		if (ctx.control == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill control missing")));
-		buffer::YaapSpillStore spill(ctx.mcxt);
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-			segment->spill_extent.file_name);
-		if (!buffer::YaapSharedSegmentReload(ctx.dsa, ResolveBufferState(ctx), handle,
-			arena_dp, &spill, segment->spill_extent))
+		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
-			for (uint32_t retry = 0; retry < 1000; ++retry)
+			if (ctx.control == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill control missing")));
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
+				segment->spill_extent.file_name);
+			if (buffer::YaapSharedSegmentReload(ctx.dsa, buffer_state, handle,
+				arena_dp, &spill, segment->spill_extent))
+				break;
+		}
+		const uint32_t after_state = pg_atomic_read_u32(&segment->state);
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+		{
+			bool freed = false;
+			if (buffer_state != nullptr)
 			{
-				const uint32_t state = pg_atomic_read_u32(&segment->state);
-				if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-					break;
-				if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) &&
-					state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-					ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill reload entered invalid state")));
-				pg_usleep(100L);
+				if (ctx.control != nullptr)
+				{
+					if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+						buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+							ctx.control->shared_segment_arena_root) > 0)
+						freed = true;
+					if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+						buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+							ctx.control->large_shared_segment_arena_root) > 0)
+						freed = true;
+				}
+				if (global != nullptr)
+				{
+					const uint64_t before = buffer::YaapBufferResidentBytes(buffer_state);
+					EvictCompletedGlobalHashAggPartitions(ctx, *global, current_part_id, 0);
+					freed = freed || buffer::YaapBufferResidentBytes(buffer_state) < before;
+				}
+				else if (partitions != nullptr && partition_count > 0)
+				{
+					freed = EvictIdleGlobalHashAggSegments(ctx, partitions, partition_count,
+						current_part_id, segment, 0, false) || freed;
+				}
 			}
+			if (!freed)
+				pg_usleep(200L);
+			continue;
 		}
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING))
 		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
+			pg_usleep(100L);
+			continue;
 		}
+		ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill reload entered invalid state (%u)",
+			after_state)));
 	}
-	if (pg_atomic_read_u32(&segment->state) !=
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+	if (pg_atomic_read_u32(&segment->state) ==
+		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+	{
+		buffer::YaapSharedSegmentSeal(segment);
+		buffer::YaapSharedSegmentPublish(segment);
+	}
+	const uint32_t final_state = pg_atomic_read_u32(&segment->state);
+	if (final_state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 		!DsaPointerIsValid(segment->payload_dp))
-		ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment is not readable")));
+		ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment is not readable (state=%u payload_valid=%d seg_cap=%u resident=%llu hard=%llu dsa_total=%zu dsa_limit=%llu)",
+			final_state, DsaPointerIsValid(segment->payload_dp) ? 1 : 0, segment->capacity,
+			(unsigned long long) (buffer_state != nullptr ? buffer::YaapBufferResidentBytes(buffer_state) : 0ULL),
+			(unsigned long long) (buffer_state != nullptr ? buffer_state->hard_limit : 0ULL),
+			dsa_get_total_size(ctx.dsa),
+			(unsigned long long) (ctx.control != nullptr ? ctx.control->dsa_limit_bytes : 0ULL))));
 }
 
 static void
@@ -766,10 +940,11 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 		const dsa_pointer next_dp = segment->chain_next_dp;
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
-		if (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, part.segment_arena_dp, handle))
+		if (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, part.segment_arena_dp, handle, true))
 			ereport(ERROR, (errmsg("pg_yaap: hash aggregate source segment retire failed")));
 		desc_dp = next_dp;
 	}
+	CleanupPartitionSpillState(ctx, part);
 	if (DsaPointerIsValid(part.aht_dp))
 		DestroyAht(ctx, part.aht_dp);
 	part.aht_dp = InvalidDsaPointer;
@@ -778,26 +953,48 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 	part.segment_first_desc_dp = InvalidDsaPointer;
 	part.segment_desc_dp = InvalidDsaPointer;
 	part.segment_backed = false;
+	part.combine_done = false;
+	part.all_spilled = false;
 }
 
-static void
+static bool
 SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
-							uint32_t partition_id)
+							uint32_t partition_id,
+							uint64_t resident_threshold,
+							const buffer::YaapSharedSegmentDesc *exclude_seg)
 {
 	if (!part.segment_backed || ctx.control == nullptr)
-		return;
+		return false;
 	auto *buffer_state = ResolveBufferState(ctx);
-	if (buffer_state == nullptr || !buffer::YaapBufferOverSoftLimit(buffer_state))
-		return;
+	if (buffer_state == nullptr)
+		return false;
+	const uint64_t limit = resident_threshold == UINT64_MAX
+		? buffer_state->soft_limit : resident_threshold;
+	if (buffer::YaapBufferResidentBytes(buffer_state) <= limit)
+		return false;
+	bool spilled_all = true;
+	bool evicted_any = false;
 	for (dsa_pointer dp = part.segment_first_desc_dp; DsaPointerIsValid(dp);)
 	{
+		if (buffer::YaapBufferResidentBytes(buffer_state) <= limit)
+		{
+			spilled_all = false;
+			break;
+		}
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 			dsa_get_address(ctx.dsa, dp));
 		if (segment == nullptr)
-			return;
+			return evicted_any;
 		const dsa_pointer next = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+		if (segment == exclude_seg)
+		{
+			spilled_all = false;
+			dp = next;
+			continue;
+		}
+		const uint32_t seg_state = pg_atomic_read_u32(&segment->state);
+		if (seg_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
+			pg_atomic_read_u32(&segment->readers) == 0)
 		{
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			char prefix[128];
@@ -807,11 +1004,178 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 			buffer::YaapSpillExtent extent{};
 			const buffer::YaapSegmentHandle handle{segment->arena_id,
 				segment->segment_id, segment->generation};
-			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
+			if (buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
 				part.segment_arena_dp, &spill, &extent))
-				return;
+				evicted_any = true;
+			else
+				spilled_all = false;
+		}
+		else if (seg_state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+		{
+			spilled_all = false;
 		}
 		dp = next;
+	}
+	if (exclude_seg == nullptr && spilled_all)
+		part.all_spilled = true;
+	return evicted_any;
+}
+
+static void
+SpillHashAggFlatPartition(ExecCtx &ctx, HashAggPartition &part,
+						  uint32_t partition_id, bool force,
+						  uint64_t resident_threshold = UINT64_MAX)
+{
+	if (part.segment_backed || ctx.control == nullptr ||
+		!DsaPointerIsValid(part.tdc_dp) || DsaPointerIsValid(part.flat_spill_extent_dp))
+		return;
+	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+	if (tdc == nullptr)
+		return;
+	const uint64_t alloc_bytes = TupleDataCollectionAllocSize(
+		tdc->row_capacity, tdc->row_width, tdc->heap_capacity);
+	auto *buffer_state = ResolveBufferState(ctx);
+	const uint64_t limit = (buffer_state == nullptr) ? 0
+		: (resident_threshold == UINT64_MAX ? buffer_state->soft_limit : resident_threshold);
+	const bool over_limit = buffer_state != nullptr &&
+		buffer::YaapBufferResidentBytes(buffer_state) > limit;
+	if (!force && !over_limit && alloc_bytes < (1ULL << 20))
+		return;
+	tdc->finalized = true;
+	buffer::YaapSpillStore spill(ctx.mcxt);
+	char prefix[64];
+	std::snprintf(prefix, sizeof(prefix), "pg_yaap_flatagg_%u", partition_id);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+	buffer::YaapSpillExtent extent{};
+	if (!buffer::YaapSegmentedTdcSpill(tdc, &spill, &extent))
+		return;
+	const dsa_pointer extent_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(buffer::YaapSpillExtent));
+	auto *dst = static_cast<buffer::YaapSpillExtent *>(dsa_get_address(ctx.dsa, extent_dp));
+	*dst = extent;
+	part.flat_spill_extent_dp = extent_dp;
+	dsa_free(ctx.dsa, part.tdc_dp);
+	part.tdc_dp = InvalidDsaPointer;
+	part.all_spilled = true;
+}
+
+static bool
+EvictIdleGlobalHashAggSegments(ExecCtx &ctx,
+							   HashAggPartition *partitions,
+							   uint32_t partition_count,
+							   uint32_t exclude_part_id,
+							   const buffer::YaapSharedSegmentDesc *exclude_seg,
+							   uint64_t target_resident,
+							   bool only_combine_done)
+{
+	auto *buffer_state = ResolveBufferState(ctx);
+	if (buffer_state == nullptr || ctx.control == nullptr || partitions == nullptr)
+		return false;
+	bool evicted_any = false;
+	for (uint32_t p = 0; p < partition_count; ++p)
+	{
+		if (buffer::YaapBufferResidentBytes(buffer_state) <= target_resident)
+			break;
+		if (p == exclude_part_id && exclude_seg == nullptr)
+			continue;
+		HashAggPartition &other = partitions[p];
+		if (only_combine_done && !LWLockConditionalAcquire(&other.mutex, LW_EXCLUSIVE))
+			continue;
+		if (!only_combine_done && p != exclude_part_id &&
+			!LWLockConditionalAcquire(&other.mutex, LW_EXCLUSIVE))
+			continue;
+		const bool locked_other = (only_combine_done || p != exclude_part_id);
+		PG_TRY();
+		{
+			if (!only_combine_done || (other.combine_done && !other.all_spilled))
+			{
+				if (other.segment_backed)
+				{
+					if (SpillHashAggGlobalPartition(ctx, other, p, target_resident, exclude_seg))
+						evicted_any = true;
+				}
+				else if (only_combine_done)
+					SpillHashAggFlatPartition(ctx, other, p, true, target_resident);
+			}
+		}
+		PG_CATCH();
+		{
+			if (locked_other)
+				LWLockRelease(&other.mutex);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		if (locked_other)
+			LWLockRelease(&other.mutex);
+	}
+	return evicted_any;
+}
+
+static void
+EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &global,
+										uint32_t exclude_part_id,
+										uint64_t target_resident)
+{
+	auto *buffer_state = ResolveBufferState(ctx);
+	if (buffer_state == nullptr || ctx.control == nullptr || global.partitions == nullptr)
+		return;
+	const uint64_t target = (target_resident == UINT64_MAX)
+		? HashAggCombineResidentTarget(buffer_state)
+		: target_resident;
+	if (ctx.control != nullptr)
+	{
+		if (DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+			buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+				ctx.control->shared_segment_arena_root);
+		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+			buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+				ctx.control->large_shared_segment_arena_root);
+	}
+	if (buffer::YaapBufferResidentBytes(buffer_state) <= target)
+		return;
+
+	EvictIdleGlobalHashAggSegments(ctx, global.partitions, global.partition_count,
+		exclude_part_id, nullptr, target, true);
+
+	const uint64_t local_target = (target_resident == UINT64_MAX) ? 0ULL : target_resident;
+	if (buffer::YaapBufferResidentBytes(buffer_state) > local_target &&
+		global.payload != nullptr &&
+		DsaPointerIsValid(global.payload->local_partitions_registry_dp))
+	{
+		dsa_pointer *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
+		for (uint32_t p = 0; p < global.partition_count; ++p)
+		{
+			if (buffer::YaapBufferResidentBytes(buffer_state) <= local_target)
+				break;
+			if (p == exclude_part_id)
+				continue;
+			HashAggPartition &other = global.partitions[p];
+			if (!LWLockConditionalAcquire(&other.mutex, LW_EXCLUSIVE))
+				continue;
+			PG_TRY();
+			{
+				if (!other.combine_done)
+				{
+					for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
+					{
+						if (buffer::YaapBufferResidentBytes(buffer_state) <= local_target)
+							break;
+						if (registry == nullptr || !DsaPointerIsValid(registry[slot]))
+							continue;
+						auto *parts = static_cast<HashAggPartition *>(
+							dsa_get_address(ctx.dsa, registry[slot]));
+						if (parts != nullptr && parts[p].segment_backed)
+							SpillLocalPartitionPublishedChain(ctx, parts[p], p, true, local_target);
+					}
+				}
+			}
+			PG_CATCH();
+			{
+				LWLockRelease(&other.mutex);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			LWLockRelease(&other.mutex);
+		}
 	}
 }
 
@@ -1811,9 +2175,14 @@ PhysicalHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 		if (use_single_state)
 			state->max_groups = 1;
 		const bool has_distinct_count = GetSingleDistinctCountAgg(state->layout);
-		const uint32_t max_parts = (state->max_groups >= 200000u || has_distinct_count) ? 64u : 32u;
+		const uint32_t max_parts = (state->max_groups >= 200000u || has_distinct_count ||
+			(state->max_groups >= 32768u && LayoutHasStringRef(state->layout))) ? 64u : 32u;
+		const uint32_t min_parts = (!has_distinct_count &&
+			(state->max_groups >= 200000u ||
+			 (state->max_groups >= 32768u && LayoutHasStringRef(state->layout)))) ? 64u : 1u;
 		state->partition_count = (use_perfect_hash || use_single_state) ? 1u :
-			std::min(max_parts, HashAggChoosePartitionCount(workers, state->layout->row_width));
+			std::max(min_parts, std::min(max_parts,
+				HashAggChoosePartitionCount(workers, state->layout->row_width)));
 		const uint32_t per_partition_groups = PartitionRowCapacity(state->max_groups, state->partition_count);
 		const uint32_t initial_global_partition_rows = InitialPartitionRows(ctx, state->layout,
 			state->max_groups, state->partition_count, workers);
@@ -2397,6 +2766,18 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 			part.segment_id = tail->segment_id;
 			part.segment_generation = tail->generation;
 			part.tdc_dp = tail->payload_dp;
+			if (const uint64_t sink_target = state->soft_limit / 2u;
+				buffer::YaapBufferResidentBytes(state) > sink_target)
+			{
+				for (uint32_t sp = 0; sp < local.partition_count; ++sp)
+				{
+					if (buffer::YaapBufferResidentBytes(state) <= sink_target)
+						break;
+					if (local.local_partitions[sp].segment_backed)
+						SpillLocalPartitionPublishedChain(ctx, local.local_partitions[sp], sp,
+							false, sink_target);
+				}
+			}
 			continue;
 		}
 		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
@@ -2499,12 +2880,13 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
  * leader-partial path also uses this helper, under the partition LWLock. */
 static void
 CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
-	HashAggPartition &global_part, const TupleDataCollection *local_tdc)
+	HashAggPartition &global_part, const TupleDataCollection *local_tdc,
+	uint32_t partition_id = UINT32_MAX)
 {
 	if (global_part.segment_backed)
 	{
 		CombineLocalRowsIntoSegmentedGlobal(ctx, global_part, local_tdc,
-			global.layout_dp, global.layout);
+			global.layout_dp, global.layout, &global, partition_id);
 		return;
 	}
 	const uint32_t count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&local_tdc->row_count));
@@ -2765,21 +3147,46 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 
 	const uint32_t global_idx = part_idx & global.payload->partition_mask;
 	HashAggPartition &global_part = global.partitions[global_idx];
-	LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
-	PG_TRY();
+	if (ctx.control != nullptr)
 	{
-		if (distinct_local_mode)
-			CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
-		else
-			CombineTdcIntoGlobal(ctx, global, global_part, tdc);
-	}
-	PG_CATCH();
-	{
+		buffer::YaapSpillStore spill(ctx.mcxt);
+		char prefix[96];
+		const uint64_t seq = ++local.spill_seq;
+		std::snprintf(prefix, sizeof(prefix), "pg_yaap_lflush_%u_%u_%llu",
+			static_cast<unsigned>(MyProcPid), part_idx,
+			static_cast<unsigned long long>(seq));
+		spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		buffer::YaapSpillExtent extent{};
+		if (!buffer::YaapSegmentedTdcSpill(tdc, &spill, &extent))
+			ereport(ERROR, (errmsg("pg_yaap: hash aggregate local flush spill failed")));
+		const dsa_pointer batch_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(HashAggSpilledBatch));
+		auto *batch = static_cast<HashAggSpilledBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+		batch->extent = extent;
+		batch->row_count = prev_rows;
+		batch->is_distinct = distinct_local_mode;
+		LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+		batch->next_dp = global_part.local_spill_head_dp;
+		global_part.local_spill_head_dp = batch_dp;
 		LWLockRelease(&global_part.mutex);
-		PG_RE_THROW();
 	}
-	PG_END_TRY();
-	LWLockRelease(&global_part.mutex);
+	else
+	{
+		LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+		PG_TRY();
+		{
+			if (distinct_local_mode)
+				CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
+			else
+				CombineTdcIntoGlobal(ctx, global, global_part, tdc, global_idx);
+		}
+		PG_CATCH();
+		{
+			LWLockRelease(&global_part.mutex);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		LWLockRelease(&global_part.mutex);
+	}
 
 	const uint64_t current_bytes =
 		TupleDataCollectionAllocSize(tdc->row_capacity, tdc->row_width, tdc->heap_capacity) +
@@ -2819,11 +3226,16 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 	{
 		const auto *tdc = ResolveTdc(ctx.dsa, local_part.tdc_dp);
 		if (tdc != nullptr)
-			CombineTdcIntoGlobal(ctx, global, global_part, tdc);
+			CombineTdcIntoGlobal(ctx, global, global_part, tdc, partition_id);
 		ReleasePartitionBacking(ctx, local_part);
 		return;
 	}
 	MaybeSpillLocalPartition(ctx, local_part, partition_id);
+	if (auto *state = ResolveBufferState(ctx);
+		state != nullptr &&
+		buffer::YaapBufferResidentBytes(state) > HashAggCombineResidentTarget(state))
+		SpillLocalPartitionPublishedChain(ctx, local_part, partition_id, true,
+			HashAggCombineResidentTarget(state));
 	/* The local index is no longer used once the immutable chain is handed to
 	 * combine.  Release it before reserving memory for a reload/global growth. */
 	if (DsaPointerIsValid(local_part.aht_dp))
@@ -2836,7 +3248,9 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		if (segment == nullptr)
 			elog(ERROR, "pg_yaap: local hash aggregate segment chain missing");
 		const dsa_pointer next = segment->chain_next_dp;
-		EnsureHashAggGlobalSegmentResident(ctx, local_part.segment_arena_dp, segment);
+		EnsureHashAggGlobalSegmentResident(ctx, local_part.segment_arena_dp, segment,
+			global.partitions, global.partition_count,
+			partition_id & global.payload->partition_mask, &global);
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
 		buffer::YaapSharedSegmentReadLease lease;
@@ -2845,7 +3259,7 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		PG_TRY();
 		{
 			CombineTdcIntoGlobal(ctx, global, global_part,
-				static_cast<const TupleDataCollection *>(lease.data));
+				static_cast<const TupleDataCollection *>(lease.data), partition_id);
 		}
 		PG_CATCH();
 		{
@@ -2855,11 +3269,45 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		PG_END_TRY();
 		buffer::YaapSharedSegmentReleaseRead(ctx.dsa, local_part.segment_arena_dp, &lease);
 		if (!buffer::YaapSharedSegmentRetire(ctx.dsa, ResolveBufferState(ctx),
-			local_part.segment_arena_dp, handle))
+			local_part.segment_arena_dp, handle, true))
 			elog(ERROR, "pg_yaap: local hash aggregate consumed segment retire failed");
 		local_part.segment_first_desc_dp = next;
 	}
 	ReleasePartitionBacking(ctx, local_part);
+}
+
+static void
+CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
+					   HashAggPartition &global_part, uint32_t partition_id,
+					   const buffer::YaapSpillExtent &extent, bool batch_distinct)
+{
+	if (ctx.control == nullptr)
+		ereport(ERROR, (errmsg("pg_yaap: hash aggregate combine missing spill control")));
+	MemoryContext batch_mcxt = AllocSetContextCreate(ctx.mcxt,
+		"HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
+	PG_TRY();
+	{
+		buffer::YaapSpillStore spill(batch_mcxt);
+		spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_read");
+		TupleDataCollection *reloaded = buffer::YaapSegmentedTdcReload(
+			extent, &spill, batch_mcxt,
+			batch_distinct ? global.distinct_layout_dp : global.layout_dp);
+		spill.DeleteSharedFile(extent.file_name);
+		if (reloaded != nullptr)
+		{
+			if (batch_distinct)
+				CombineDistinctTdcIntoGlobal(ctx, global, partition_id, reloaded);
+			else
+				CombineTdcIntoGlobal(ctx, global, global_part, reloaded, partition_id);
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextDelete(batch_mcxt);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	MemoryContextDelete(batch_mcxt);
 }
 
 SinkCombineResultType
@@ -2938,6 +3386,7 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			}
 			if (total_incoming_rows > 0)
 			{
+				EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
 				HashAggPartition &distinct_part = global.distinct_partitions[input.partition_id];
 				TupleDataCollection *distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
 				const uint32_t incoming_rows_u32 = static_cast<uint32_t>(
@@ -2970,6 +3419,15 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		else if (!is_distinct)
 		{
 			uint64_t total_incoming_rows = 0;
+			for (dsa_pointer bdp = global_part.local_spill_head_dp; DsaPointerIsValid(bdp);)
+			{
+				const auto *batch = static_cast<const HashAggSpilledBatch *>(
+					dsa_get_address(ctx.dsa, bdp));
+				if (batch == nullptr)
+					break;
+				total_incoming_rows += batch->row_count;
+				bdp = batch->next_dp;
+			}
 			for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
 			{
 				if (!DsaPointerIsValid(registry[slot]))
@@ -2983,6 +3441,7 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			}
 			if (total_incoming_rows > 0 && global_part.segment_backed)
 			{
+				EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
 				AggregateHashTable *aht = ResolveAht(ctx.dsa, global_part.aht_dp);
 				const uint32_t desired_cap = ChooseCombineAhtCapacity(
 					ctx, global_part.segment_row_count + total_incoming_rows,
@@ -2992,7 +3451,30 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						global.layout, desired_cap);
 			}
 		}
-		for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
+		while (DsaPointerIsValid(global_part.local_spill_head_dp))
+		{
+			if (PipelineCancelRequested(ctx))
+			{
+				cancelled = true;
+				break;
+			}
+			const dsa_pointer batch_dp = global_part.local_spill_head_dp;
+			auto *batch = static_cast<HashAggSpilledBatch *>(dsa_get_address(ctx.dsa, batch_dp));
+			if (batch == nullptr)
+			{
+				global_part.local_spill_head_dp = InvalidDsaPointer;
+				break;
+			}
+			const buffer::YaapSpillExtent extent = batch->extent;
+			const bool batch_distinct = batch->is_distinct;
+			global_part.local_spill_head_dp = batch->next_dp;
+			dsa_free(ctx.dsa, batch_dp);
+
+			EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
+			CombineOneSpilledBatch(ctx, global, global_part, input.partition_id,
+				extent, batch_distinct);
+		}
+		for (uint32_t slot = 0; !cancelled && slot < global.payload->local_state_slot_count; ++slot)
 		{
 			if (PipelineCancelRequestedEvery(ctx, slot))
 			{
@@ -3001,6 +3483,7 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			}
 			if (!DsaPointerIsValid(registry[slot]))
 				continue;
+			EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
 			auto *parts = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa, registry[slot]));
 			if (is_distinct)
 			{
@@ -3017,7 +3500,32 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (!cancelled && !is_distinct)
 		{
 			SealPublishHashAggGlobalTail(ctx, global_part);
-			SpillHashAggGlobalPartition(ctx, global_part, input.partition_id);
+			if (DsaPointerIsValid(global_part.aht_dp))
+			{
+				DestroyAht(ctx, global_part.aht_dp);
+				global_part.aht_dp = InvalidDsaPointer;
+			}
+			global_part.combine_done = true;
+			const uint64_t target = HashAggCombineResidentTarget(ResolveBufferState(ctx));
+			if (global_part.segment_backed)
+				SpillHashAggGlobalPartition(ctx, global_part, input.partition_id, target);
+			else
+				SpillHashAggFlatPartition(ctx, global_part, input.partition_id, false, target);
+			EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
+		}
+		else if (!cancelled && is_distinct && global.layout->column_count > 0)
+		{
+			if (global.distinct_partitions != nullptr)
+				ReleasePartitionBacking(ctx, global.distinct_partitions[input.partition_id]);
+			if (DsaPointerIsValid(global_part.aht_dp))
+			{
+				DestroyAht(ctx, global_part.aht_dp);
+				global_part.aht_dp = InvalidDsaPointer;
+			}
+			global_part.combine_done = true;
+			const uint64_t target = HashAggCombineResidentTarget(ResolveBufferState(ctx));
+			SpillHashAggFlatPartition(ctx, global_part, input.partition_id, false, target);
+			EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
 		}
 	}
 	PG_CATCH();
@@ -3117,10 +3625,11 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				if (pg_atomic_read_u32(&segment->state) ==
 					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 				{
+					const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+					const uint32_t heap_used = pg_atomic_read_u32(&segment_tdc->heap_used);
 					const uint64_t used = offsetof(TupleDataCollection, rows) +
-						static_cast<uint64_t>(pg_atomic_read_u32(&segment_tdc->row_count)) *
-						segment_tdc->row_width +
-						pg_atomic_read_u32(&segment_tdc->heap_used);
+						static_cast<uint64_t>(heap_used > 0 ? segment_tdc->row_capacity : row_count) *
+						segment_tdc->row_width + heap_used;
 					buffer::YaapSharedSegmentSetUsed(segment, static_cast<uint32_t>(used));
 					buffer::YaapSharedSegmentSeal(segment);
 					buffer::YaapSharedSegmentPublish(segment);
@@ -3145,36 +3654,53 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	 * direct page images.  The row-reference directory and logical segment
 	 * handles remain unchanged; source reloads the same segment on demand. */
 	if (auto *buffer_state = ResolveBufferState(ctx);
-		buffer_state != nullptr && buffer::YaapBufferOverSoftLimit(buffer_state))
+		buffer_state != nullptr)
 	{
-		if (ctx.control == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill control missing")));
-		buffer::YaapSpillStore spill(ctx.mcxt);
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_hashagg_global");
-		for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)
+		if (ctx.control != nullptr)
 		{
-			HashAggPartition &part = global.partitions[part_idx];
-			if (!part.segment_backed)
-				continue;
-			for (dsa_pointer desc_dp = part.segment_first_desc_dp;
-				 DsaPointerIsValid(desc_dp);)
+			if (DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+				buffer::YaapSharedSegmentArenaReleaseFreePayloads(global.dsa, buffer_state,
+					ctx.control->shared_segment_arena_root);
+			if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+				buffer::YaapSharedSegmentArenaReleaseFreePayloads(global.dsa, buffer_state,
+					ctx.control->large_shared_segment_arena_root);
+		}
+		if (buffer::YaapBufferResidentBytes(buffer_state) > HashAggCombineResidentTarget(buffer_state))
+		{
+			const uint64_t finalize_target = 0;
+			if (ctx.control == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill control missing")));
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_hashagg_global");
+			for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)
 			{
-				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(global.dsa, desc_dp));
-				if (segment == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill segment missing")));
-				const dsa_pointer next_dp = segment->chain_next_dp;
-				if (pg_atomic_read_u32(&segment->state) ==
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+				if (buffer::YaapBufferResidentBytes(buffer_state) <= finalize_target)
+					break;
+				HashAggPartition &part = global.partitions[part_idx];
+				if (!part.segment_backed)
+					continue;
+				for (dsa_pointer desc_dp = part.segment_first_desc_dp;
+					 DsaPointerIsValid(desc_dp);)
 				{
-					const buffer::YaapSegmentHandle handle{segment->arena_id,
-						segment->segment_id, segment->generation};
-					buffer::YaapSpillExtent extent{};
-					if (!buffer::YaapSharedSegmentSpill(global.dsa, buffer_state, handle,
-						part.segment_arena_dp, &spill, &extent))
-						ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment spill failed")));
+					if (buffer::YaapBufferResidentBytes(buffer_state) <= finalize_target)
+						break;
+					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(global.dsa, desc_dp));
+					if (segment == nullptr)
+						ereport(ERROR, (errmsg("pg_yaap: hash aggregate global spill segment missing")));
+					const dsa_pointer next_dp = segment->chain_next_dp;
+					if (pg_atomic_read_u32(&segment->state) ==
+						static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+					{
+						const buffer::YaapSegmentHandle handle{segment->arena_id,
+							segment->segment_id, segment->generation};
+						buffer::YaapSpillExtent extent{};
+						if (!buffer::YaapSharedSegmentSpill(global.dsa, buffer_state, handle,
+							part.segment_arena_dp, &spill, &extent))
+							ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment spill failed")));
+					}
+					desc_dp = next_dp;
 				}
-				desc_dp = next_dp;
 			}
 		}
 	}
@@ -3248,7 +3774,8 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 					dsa_get_address(ctx.dsa, local.source_segment_desc_dp));
 				if (segment == nullptr)
 					elog(ERROR, "pg_yaap: hash aggregate source segment missing");
-				EnsureHashAggGlobalSegmentResident(ctx, part.segment_arena_dp, segment);
+				EnsureHashAggGlobalSegmentResident(ctx, part.segment_arena_dp, segment,
+					global.partitions, global.partition_count, local.source_partition, nullptr);
 				auto *segment_tdc = static_cast<TupleDataCollection *>(
 					dsa_get_address(ctx.dsa, segment->payload_dp));
 				const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
@@ -3280,7 +3807,7 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 				{
 					const dsa_pointer next = segment->chain_next_dp;
 					if (!buffer::YaapSharedSegmentRetire(ctx.dsa, ResolveBufferState(ctx),
-						part.segment_arena_dp, handle))
+						part.segment_arena_dp, handle, true))
 						ereport(ERROR, (errmsg("pg_yaap: hash aggregate source consumed segment retire failed")));
 					part.segment_first_desc_dp = next;
 					local.source_segment_desc_dp = next;
@@ -3299,7 +3826,35 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 			}
 			continue;
 		}
-		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		TupleDataCollection *tdc = local.reloaded_tdc != nullptr
+			? local.reloaded_tdc : ResolveTdc(ctx.dsa, part.tdc_dp);
+		if (tdc == nullptr && DsaPointerIsValid(part.flat_spill_extent_dp) && ctx.control != nullptr)
+		{
+			auto *extent = static_cast<buffer::YaapSpillExtent *>(
+				dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
+			if (extent != nullptr)
+			{
+				if (local.reload_mcxt != nullptr)
+				{
+					MemoryContextDelete(local.reload_mcxt);
+					local.reload_mcxt = nullptr;
+					local.reloaded_tdc = nullptr;
+				}
+				local.reload_mcxt = AllocSetContextCreate(ctx.mcxt,
+					"HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+				buffer::YaapSpillStore spill(local.reload_mcxt);
+				spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_flatagg_read");
+				local.reloaded_tdc = buffer::YaapSegmentedTdcReload(
+					*extent, &spill, local.reload_mcxt,
+					DsaPointerIsValid(layout_dp_) ? layout_dp_ : LayoutDpFromDescriptor());
+				spill.DeleteSharedFile(extent->file_name);
+				if (local.reloaded_tdc != nullptr)
+					local.reloaded_tdc->finalized = true;
+				tdc = local.reloaded_tdc;
+			}
+			dsa_free(ctx.dsa, part.flat_spill_extent_dp);
+			part.flat_spill_extent_dp = InvalidDsaPointer;
+		}
 		if (tdc == nullptr || !tdc->finalized)
 			return SourceResultType::FINISHED;
 
@@ -3311,6 +3866,12 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 		}
 		if (local.source_cursor >= row_count)
 		{
+			if (local.reload_mcxt != nullptr)
+			{
+				MemoryContextDelete(local.reload_mcxt);
+				local.reload_mcxt = nullptr;
+				local.reloaded_tdc = nullptr;
+			}
 			local.source_partition = UINT32_MAX;
 			local.source_cursor = 0;
 			local.source_segment_desc_dp = InvalidDsaPointer;

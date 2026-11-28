@@ -934,6 +934,15 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 		}
 		return true;
 	}
+	const bool evict_free_payload = arena->free_segment_count >= 4 ||
+		YaapBufferResidentBytes(state) >= state->soft_limit / 4u;
+	dsa_pointer free_payload_dp = InvalidDsaPointer;
+	const uint64_t cap_bytes = segment->capacity;
+	if (evict_free_payload && DsaPointerIsValid(segment->payload_dp))
+	{
+		free_payload_dp = segment->payload_dp;
+		segment->payload_dp = InvalidDsaPointer;
+	}
 	segment->free_next_dp = arena->free_segment_dp;
 	arena->free_segment_dp = segment->self_dp;
 	++arena->free_segment_count;
@@ -943,8 +952,51 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 	pg_atomic_write_u32(&segment->state,
 						 static_cast<uint32_t>(YaapSharedSegmentState::FREE));
 	SpinLockRelease(&arena->mutex);
-	(void) state;
+	if (DsaPointerIsValid(free_payload_dp))
+	{
+		dsa_free(dsa, free_payload_dp);
+		YaapBufferReleaseExternalBytes(state, cap_bytes);
+	}
 	return true;
+}
+
+uint64_t
+YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
+										  YaapBufferSharedState *buffer_state,
+										  dsa_pointer arena_dp)
+{
+	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
+	if (arena == nullptr || buffer_state == nullptr)
+		return 0;
+	uint64_t released = 0;
+	for (;;)
+	{
+		dsa_pointer detach_dp = InvalidDsaPointer;
+		uint64_t cap_bytes = 0;
+		SpinLockAcquire(&arena->mutex);
+		dsa_pointer *link = &arena->free_segment_dp;
+		while (DsaPointerIsValid(*link))
+		{
+			auto *seg = ResolveDesc(dsa, *link);
+			if (seg == nullptr)
+				break;
+			if (DsaPointerIsValid(seg->payload_dp))
+			{
+				detach_dp = seg->payload_dp;
+				seg->payload_dp = InvalidDsaPointer;
+				cap_bytes = seg->capacity;
+				break;
+			}
+			link = &seg->free_next_dp;
+		}
+		SpinLockRelease(&arena->mutex);
+		if (!DsaPointerIsValid(detach_dp))
+			break;
+		dsa_free(dsa, detach_dp);
+		YaapBufferReleaseExternalBytes(buffer_state, cap_bytes);
+		released += cap_bytes;
+	}
+	return released;
 }
 
 void

@@ -76,15 +76,26 @@ public:
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
 	HashAggPartition    *distinct_partitions = nullptr;
+	uint64_t             spill_seq = 0;
 
 };
 
 class HashAggLocalSourceState final : public LocalSourceState {
 public:
+	~HashAggLocalSourceState() override {
+		if (reload_mcxt != nullptr) {
+			MemoryContextDelete(reload_mcxt);
+			reload_mcxt = nullptr;
+			reloaded_tdc = nullptr;
+		}
+	}
+
 	bool initialized = false;
 	uint32_t source_partition = UINT32_MAX;
 	uint32_t source_cursor = 0;
 	dsa_pointer source_segment_desc_dp = InvalidDsaPointer;
+	MemoryContext reload_mcxt = nullptr;
+	TupleDataCollection *reloaded_tdc = nullptr;
 };
 
 class HashAggOperatorState final : public OperatorState {

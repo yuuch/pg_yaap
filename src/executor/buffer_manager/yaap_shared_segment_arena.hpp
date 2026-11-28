@@ -247,5 +247,9 @@ void YaapSharedSegmentArenaDestroy(dsa_area *dsa,
 										YaapBufferSharedState *buffer_state,
 										dsa_pointer arena_dp);
 
+uint64_t YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
+												   YaapBufferSharedState *buffer_state,
+												   dsa_pointer arena_dp);
+
 }  /* namespace buffer */
 }  /* namespace pg_yaap */
