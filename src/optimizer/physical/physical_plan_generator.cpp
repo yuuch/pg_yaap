@@ -1098,11 +1098,18 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOrder
     }
     auto child = CreatePlan(*op.children[0]);
     std::vector<Expression*> orders;
+    std::vector<bool> ascending;
+    std::vector<bool> nulls_first;
     orders.reserve(op.orders.size());
+    ascending.reserve(op.orders.size());
+    nulls_first.reserve(op.orders.size());
     for (const auto& order : op.orders) {
         orders.push_back(order.expression.get());
+        ascending.push_back(order.ascending);
+        nulls_first.push_back(order.nulls_first);
     }
-    auto physical_order = std::make_unique<PhysicalOrderBy>(std::move(orders), EstimateCardinality(op));
+    auto physical_order = std::make_unique<PhysicalOrderBy>(
+        std::move(orders), EstimateCardinality(op), std::move(ascending), std::move(nulls_first));
     physical_order->children.push_back(std::move(child));
     CopyOutputs(*physical_order, *physical_order->children[0]);
 	CanonicalizeAggregateRefs(*physical_order, physical_order->orders, {physical_order->children[0].get()});

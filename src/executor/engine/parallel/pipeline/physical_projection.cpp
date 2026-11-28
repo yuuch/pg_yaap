@@ -9,11 +9,14 @@ extern "C" {
 #include "utils/builtins.h"
 #include "utils/datetime.h"
 #include "utils/elog.h"
+#include "utils/formatting.h"
 #include "utils/memutils.h"
 }
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <string>
 
 namespace pg_yaap {
 namespace pipeline {
@@ -32,6 +35,159 @@ TrimBpcharLength(const char *data, uint32_t len)
 	while (len > 0 && data[len - 1] == ' ')
 		--len;
 	return len;
+}
+
+static inline NumericWideInt
+Pow10WideInt(int exp)
+{
+	NumericWideInt res = WideIntFromInt64(1);
+	for (int i = 0; i < exp; ++i)
+		res = res * WideIntFromInt64(10);
+	return res;
+}
+
+static inline void
+StoreWideOrInt64(PipelineChunk &out, uint8_t slot, uint16_t row, NumericWideInt val)
+{
+	if (unlikely(!WideIntFitsInt64(val)))
+		out.set_wide128(slot, row, val);
+	else if (unlikely(out.has_wide128(slot)))
+		out.set_wide128(slot, row, val);
+	else
+		out.int64_columns[slot][row] = static_cast<int64_t>(val);
+}
+
+static inline unsigned char
+FoldAsciiLower(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+static bool
+MatchSqlLikePattern(const char *str, uint32_t str_len,
+                    const char *pat, uint32_t pat_len,
+                    bool case_insensitive)
+{
+	if (str == nullptr)
+		str = "";
+	if (pat == nullptr)
+		pat = "";
+	uint32_t si = 0;
+	uint32_t pi = 0;
+	uint32_t star_pi = UINT32_MAX;
+	uint32_t star_si = 0;
+
+	while (si < str_len)
+	{
+		if (pi < pat_len && pat[pi] == '%')
+		{
+			while (pi < pat_len && pat[pi] == '%')
+				++pi;
+			star_pi = pi;
+			star_si = si;
+			continue;
+		}
+		if (pi < pat_len && pat[pi] == '_')
+		{
+			++pi;
+			/* Advance one UTF-8 character. */
+			const unsigned char c = static_cast<unsigned char>(str[si]);
+			uint32_t char_len = 1;
+			if (c >= 0x80u)
+			{
+				if ((c & 0xE0u) == 0xC0u) char_len = 2;
+				else if ((c & 0xF0u) == 0xE0u) char_len = 3;
+				else if ((c & 0xF8u) == 0xF0u) char_len = 4;
+			}
+			si = std::min<uint32_t>(str_len, si + char_len);
+			continue;
+		}
+		if (pi < pat_len)
+		{
+			uint32_t next_pi = pi;
+			if (pat[next_pi] == '\\' && next_pi + 1 < pat_len)
+				++next_pi;
+			unsigned char sc = static_cast<unsigned char>(str[si]);
+			unsigned char pc = static_cast<unsigned char>(pat[next_pi]);
+			if (case_insensitive)
+			{
+				sc = FoldAsciiLower(sc);
+				pc = FoldAsciiLower(pc);
+			}
+			if (sc == pc)
+			{
+				++si;
+				pi = next_pi + 1;
+				continue;
+			}
+		}
+		if (star_pi != UINT32_MAX)
+		{
+			pi = star_pi;
+			++star_si;
+			si = star_si;
+			continue;
+		}
+		return false;
+	}
+	while (pi < pat_len && pat[pi] == '%')
+		++pi;
+	return pi == pat_len;
+}
+
+static inline int64_t
+ExtractDateField(int32_t pg_date, uint8_t field_code)
+{
+	const int jdate = static_cast<int>(pg_date) + POSTGRES_EPOCH_JDATE;
+	int year = 0, month = 0, day = 0;
+	j2date(jdate, &year, &month, &day);
+	switch (field_code)
+	{
+		case 0: return year;
+		case 1: return month;
+		case 2: return day;
+		case 6: return j2day(jdate);
+		case 7: return static_cast<int64_t>(jdate - date2j(year, 1, 1) + 1);
+		case 8: return (static_cast<int64_t>(pg_date) + (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE)) * INT64CONST(86400);
+		default: elog(ERROR, "pg_yaap: unsupported EXTRACT date field %u", static_cast<unsigned>(field_code));
+	}
+	return 0;
+}
+
+static inline int64_t
+ExtractTimestampField(int64_t ts, uint8_t field_code)
+{
+	switch (field_code)
+	{
+		case 3: /* hour */
+		{
+			int64_t rem = ts % INT64CONST(86400000000);
+			if (rem < 0) rem += INT64CONST(86400000000);
+			return rem / INT64CONST(3600000000);
+		}
+		case 4: /* minute */
+		{
+			int64_t rem = ts % INT64CONST(3600000000);
+			if (rem < 0) rem += INT64CONST(3600000000);
+			return rem / INT64CONST(60000000);
+		}
+		case 5: /* second */
+		{
+			int64_t rem = ts % INT64CONST(60000000);
+			if (rem < 0) rem += INT64CONST(60000000);
+			return rem / INT64CONST(1000000);
+		}
+		case 8: /* epoch (seconds) */
+			return (ts / INT64CONST(1000000)) +
+				static_cast<int64_t>(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * INT64CONST(86400);
+		default:
+		{
+			int64_t days = ts / INT64CONST(86400000000);
+			if (ts < 0 && (ts % INT64CONST(86400000000)) != 0)
+				--days;
+			return ExtractDateField(static_cast<int32_t>(days), field_code);
+		}
+	}
 }
 
 static void
@@ -621,6 +777,26 @@ ExecuteStep(const ProjectStep &step,
 			const uint8_t *const cond_nulls = out.nulls[step.in_a_chunk_slot];
 			const uint8_t *const value_nulls = out.nulls[step.in_b_chunk_slot];
 			const int64_t *const cond = out.int64_columns[step.in_a_chunk_slot];
+			if (out.has_wide128(step.in_b_chunk_slot))
+			{
+				for (uint16_t row = 0; row < count; ++row)
+				{
+					if (cond_nulls[row] == 0 && cond[row] != 0)
+					{
+						if (value_nulls[row] != 0)
+						{
+							out_nulls[row] = 1;
+							continue;
+						}
+						out.set_wide128(step.out_chunk_slot, row, out.get_wide128(step.in_b_chunk_slot, row));
+					}
+					else
+						out.set_wide128(step.out_chunk_slot, row, WideIntFromInt64(step.const_value));
+					out_nulls[row] = 0;
+				}
+				return;
+			}
+			out.clear_wide128(step.out_chunk_slot);
 			const int64_t *const value = out.int64_columns[step.in_b_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			if (!ColumnHasNulls(cond_nulls, count) && !ColumnHasNulls(value_nulls, count))
@@ -733,12 +909,31 @@ ExecuteStep(const ProjectStep &step,
 
 		case ProjectOp::NUMERIC_CASE_ELSE_VAR:
 		{
+			const uint8_t else_slot = static_cast<uint8_t>(step.const_value);
 			const uint8_t *const cond_nulls = out.nulls[step.in_a_chunk_slot];
 			const uint8_t *const then_nulls = out.nulls[step.in_b_chunk_slot];
-			const uint8_t *const else_nulls = out.nulls[static_cast<uint8_t>(step.const_value)];
+			const uint8_t *const else_nulls = out.nulls[else_slot];
 			const int64_t *const cond = out.int64_columns[step.in_a_chunk_slot];
+			if (out.has_wide128(step.in_b_chunk_slot) || out.has_wide128(else_slot))
+			{
+				for (uint16_t row = 0; row < count; ++row)
+				{
+					const bool take_then = cond_nulls[row] == 0 && cond[row] != 0;
+					const uint8_t src_slot = take_then ? step.in_b_chunk_slot : else_slot;
+					const uint8_t *src_nulls = take_then ? then_nulls : else_nulls;
+					if (src_nulls[row] != 0)
+					{
+						out_nulls[row] = 1;
+						continue;
+					}
+					out.set_wide128(step.out_chunk_slot, row, out.get_wide128(src_slot, row));
+					out_nulls[row] = 0;
+				}
+				return;
+			}
+			out.clear_wide128(step.out_chunk_slot);
 			const int64_t *const then_vals = out.int64_columns[step.in_b_chunk_slot];
-			const int64_t *const else_vals = out.int64_columns[static_cast<uint8_t>(step.const_value)];
+			const int64_t *const else_vals = out.int64_columns[else_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			for (uint16_t row = 0; row < count; ++row)
 			{
@@ -764,16 +959,42 @@ ExecuteStep(const ProjectStep &step,
 			const int64_t *const left = out.int64_columns[step.in_a_chunk_slot];
 			const int64_t *const right = out.int64_columns[step.in_b_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const bool is_and = (step.op == ProjectOp::BOOL_AND_VAR_VAR);
 			for (uint16_t row = 0; row < count; ++row)
 			{
-				if (left_nulls[row] != 0 || right_nulls[row] != 0)
+				const bool ln = (left_nulls[row] != 0);
+				const bool rn = (right_nulls[row] != 0);
+				if (is_and)
 				{
-					out_nulls[row] = 1;
-					continue;
+					if ((!ln && left[row] == 0) || (!rn && right[row] == 0))
+					{
+						output[row] = 0;
+						out_nulls[row] = 0;
+					}
+					else if (ln || rn)
+						out_nulls[row] = 1;
+					else
+					{
+						output[row] = 1;
+						out_nulls[row] = 0;
+					}
 				}
-				output[row] = (step.op == ProjectOp::BOOL_AND_VAR_VAR) ? ((left[row] != 0 && right[row] != 0) ? 1 : 0)
-					: ((left[row] != 0 || right[row] != 0) ? 1 : 0);
-				out_nulls[row] = 0;
+				else
+				{
+					if ((!ln && left[row] != 0) || (!rn && right[row] != 0))
+					{
+						output[row] = 1;
+						out_nulls[row] = 0;
+					}
+					else if (ln || rn)
+						out_nulls[row] = 1;
+					else
+					{
+						output[row] = 0;
+						out_nulls[row] = 0;
+					}
+				}
 			}
 			return;
 		}
@@ -831,8 +1052,12 @@ ExecuteStep(const ProjectStep &step,
 		case ProjectOp::INT64_NE_VAR_CONST:
 		{
 			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
-			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			const bool has_wide = out.has_wide128(step.in_a_chunk_slot);
+			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
+			const NumericWideInt rhs_wide = WideIntFromInt64(step.const_value);
+			if (step.out_chunk_slot != step.in_a_chunk_slot)
+				out.clear_wide128(step.out_chunk_slot);
 			for (uint16_t row = 0; row < count; ++row)
 			{
 				if (in_nulls[row] != 0)
@@ -840,19 +1065,38 @@ ExecuteStep(const ProjectStep &step,
 					out_nulls[row] = 1;
 					continue;
 				}
-				const int64_t value = input[row];
-				switch (step.op)
+				if (has_wide)
 				{
-					case ProjectOp::INT64_LT_VAR_CONST: output[row] = value < step.const_value; break;
-					case ProjectOp::INT64_LE_VAR_CONST: output[row] = value <= step.const_value; break;
-					case ProjectOp::INT64_EQ_VAR_CONST: output[row] = value == step.const_value; break;
-					case ProjectOp::INT64_GE_VAR_CONST: output[row] = value >= step.const_value; break;
-					case ProjectOp::INT64_GT_VAR_CONST: output[row] = value > step.const_value; break;
-					case ProjectOp::INT64_NE_VAR_CONST: output[row] = value != step.const_value; break;
-					default: break;
+					const NumericWideInt value = out.get_wide128(step.in_a_chunk_slot, row);
+					switch (step.op)
+					{
+						case ProjectOp::INT64_LT_VAR_CONST: output[row] = value < rhs_wide; break;
+						case ProjectOp::INT64_LE_VAR_CONST: output[row] = value <= rhs_wide; break;
+						case ProjectOp::INT64_EQ_VAR_CONST: output[row] = value == rhs_wide; break;
+						case ProjectOp::INT64_GE_VAR_CONST: output[row] = value >= rhs_wide; break;
+						case ProjectOp::INT64_GT_VAR_CONST: output[row] = value > rhs_wide; break;
+						case ProjectOp::INT64_NE_VAR_CONST: output[row] = value != rhs_wide; break;
+						default: break;
+					}
+				}
+				else
+				{
+					const int64_t value = input[row];
+					switch (step.op)
+					{
+						case ProjectOp::INT64_LT_VAR_CONST: output[row] = value < step.const_value; break;
+						case ProjectOp::INT64_LE_VAR_CONST: output[row] = value <= step.const_value; break;
+						case ProjectOp::INT64_EQ_VAR_CONST: output[row] = value == step.const_value; break;
+						case ProjectOp::INT64_GE_VAR_CONST: output[row] = value >= step.const_value; break;
+						case ProjectOp::INT64_GT_VAR_CONST: output[row] = value > step.const_value; break;
+						case ProjectOp::INT64_NE_VAR_CONST: output[row] = value != step.const_value; break;
+						default: break;
+					}
 				}
 				out_nulls[row] = 0;
 			}
+			if (step.out_chunk_slot == step.in_a_chunk_slot)
+				out.clear_wide128(step.out_chunk_slot);
 			return;
 		}
 
@@ -1062,6 +1306,791 @@ ExecuteStep(const ProjectStep &step,
 				output[row] = src_vals[row];
 				out_nulls[row] = 0;
 			}
+			return;
+		}
+
+		case ProjectOp::STRING_CONST:
+		{
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			if (step.in_a_chunk_slot != 0)
+			{
+				std::memset(out_nulls, 1, count);
+				return;
+			}
+			const uint64_t packed = static_cast<uint64_t>(step.const_value);
+			const uint32_t off = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+			const uint32_t len = static_cast<uint32_t>(packed >> 32);
+			if (len > 0 && off + len > string_consts.size())
+				elog(ERROR, "pg_yaap: STRING_CONST string_consts out of bounds");
+			const char *ptr = len > 0 ? (string_consts.data() + off) : "";
+			std::memset(out_nulls, 0, count);
+			const VecStringRef val = (len == 0) ? VecStringRef{0, 0, 0} : out.store_string_bytes(ptr, len);
+			for (uint16_t row = 0; row < count; ++row)
+				output[row] = val;
+			return;
+		}
+
+		case ProjectOp::STRING_LIKE_PATTERN:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const bool negate = (step.in_b_chunk_slot & 0x01) != 0;
+			const bool case_insensitive = (step.in_b_chunk_slot & 0x02) != 0;
+			const uint64_t packed = static_cast<uint64_t>(step.const_value);
+			const uint32_t pat_off = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+			const uint32_t pat_len = static_cast<uint32_t>(packed >> 32);
+			if (pat_len > 0 && pat_off + pat_len > string_consts.size())
+				elog(ERROR, "pg_yaap: STRING_LIKE_PATTERN string_consts out of bounds");
+			const char *const pat = pat_len > 0 ? (string_consts.data() + pat_off) : "";
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				const char *const lhs = out.get_string_ptr(ref);
+				if (lhs == nullptr && ref.len != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const bool match = MatchSqlLikePattern(lhs != nullptr ? lhs : "", ref.len, pat, pat_len, case_insensitive);
+				output[row] = (negate ? !match : match) ? 1 : 0;
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_EQ_VAR_VAR:
+		case ProjectOp::STRING_NE_VAR_VAR:
+		{
+			const uint8_t *const l_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const r_nulls = out.nulls[step.in_b_chunk_slot];
+			const VecStringRef *const lhs_col = out.string_columns[step.in_a_chunk_slot];
+			const VecStringRef *const rhs_col = out.string_columns[step.in_b_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const bool bpchar_semantics = (step.const_value & 1) != 0;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (l_nulls[row] != 0 || r_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &lref = lhs_col[row];
+				const VecStringRef &rref = rhs_col[row];
+				const char *lptr = out.get_string_ptr(lref);
+				const char *rptr = out.get_string_ptr(rref);
+				bool eq = false;
+				if ((lptr != nullptr || lref.len == 0) && (rptr != nullptr || rref.len == 0))
+				{
+					const uint32_t llen = bpchar_semantics ? TrimBpcharLength(lptr != nullptr ? lptr : "", lref.len) : lref.len;
+					const uint32_t rlen = bpchar_semantics ? TrimBpcharLength(rptr != nullptr ? rptr : "", rref.len) : rref.len;
+					eq = (llen == rlen) && (llen == 0 || std::memcmp(lptr, rptr, llen) == 0);
+				}
+				output[row] = (step.op == ProjectOp::STRING_EQ_VAR_VAR ? eq : !eq) ? 1 : 0;
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_EQ_VAR_POOL_CONST:
+		case ProjectOp::STRING_NE_VAR_POOL_CONST:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const bool bpchar_semantics = (step.in_b_chunk_slot & 0x80) != 0;
+			const uint64_t packed = static_cast<uint64_t>(step.const_value);
+			const uint32_t off = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+			const uint32_t rhs_len = static_cast<uint32_t>(packed >> 32);
+			if (rhs_len > 0 && off + rhs_len > string_consts.size())
+				elog(ERROR, "pg_yaap: STRING_EQ_VAR_POOL_CONST string_consts out of bounds");
+			const char *const rhs = rhs_len > 0 ? (string_consts.data() + off) : "";
+			const uint32_t cmp_rhs_len = bpchar_semantics ? TrimBpcharLength(rhs, rhs_len) : rhs_len;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				const char *lhs = out.get_string_ptr(ref);
+				bool eq = false;
+				if (lhs != nullptr || ref.len == 0)
+				{
+					const uint32_t lhs_len = bpchar_semantics ? TrimBpcharLength(lhs != nullptr ? lhs : "", ref.len) : ref.len;
+					eq = (lhs_len == cmp_rhs_len) && (lhs_len == 0 || std::memcmp(lhs, rhs, lhs_len) == 0);
+				}
+				output[row] = (step.op == ProjectOp::STRING_EQ_VAR_POOL_CONST ? eq : !eq) ? 1 : 0;
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::INT64_LT_VAR_VAR:
+		case ProjectOp::INT64_LE_VAR_VAR:
+		case ProjectOp::INT64_EQ_VAR_VAR:
+		case ProjectOp::INT64_GE_VAR_VAR:
+		case ProjectOp::INT64_GT_VAR_VAR:
+		case ProjectOp::INT64_NE_VAR_VAR:
+		{
+			const uint8_t *const l_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const r_nulls = out.nulls[step.in_b_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			const bool has_wide = out.has_wide128(step.in_a_chunk_slot) || out.has_wide128(step.in_b_chunk_slot);
+			const int64_t *const lhs = out.int64_columns[step.in_a_chunk_slot];
+			const int64_t *const rhs = out.int64_columns[step.in_b_chunk_slot];
+			if (step.out_chunk_slot != step.in_a_chunk_slot && step.out_chunk_slot != step.in_b_chunk_slot)
+				out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (l_nulls[row] != 0 || r_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				if (has_wide)
+				{
+					const NumericWideInt l = out.get_wide128(step.in_a_chunk_slot, row);
+					const NumericWideInt r = out.get_wide128(step.in_b_chunk_slot, row);
+					switch (step.op)
+					{
+						case ProjectOp::INT64_LT_VAR_VAR: output[row] = l < r; break;
+						case ProjectOp::INT64_LE_VAR_VAR: output[row] = l <= r; break;
+						case ProjectOp::INT64_EQ_VAR_VAR: output[row] = l == r; break;
+						case ProjectOp::INT64_GE_VAR_VAR: output[row] = l >= r; break;
+						case ProjectOp::INT64_GT_VAR_VAR: output[row] = l > r; break;
+						case ProjectOp::INT64_NE_VAR_VAR: output[row] = l != r; break;
+						default: break;
+					}
+				}
+				else
+				{
+					const int64_t l = lhs[row];
+					const int64_t r = rhs[row];
+					switch (step.op)
+					{
+						case ProjectOp::INT64_LT_VAR_VAR: output[row] = l < r; break;
+						case ProjectOp::INT64_LE_VAR_VAR: output[row] = l <= r; break;
+						case ProjectOp::INT64_EQ_VAR_VAR: output[row] = l == r; break;
+						case ProjectOp::INT64_GE_VAR_VAR: output[row] = l >= r; break;
+						case ProjectOp::INT64_GT_VAR_VAR: output[row] = l > r; break;
+						case ProjectOp::INT64_NE_VAR_VAR: output[row] = l != r; break;
+						default: break;
+					}
+				}
+				out_nulls[row] = 0;
+			}
+			if (step.out_chunk_slot == step.in_a_chunk_slot || step.out_chunk_slot == step.in_b_chunk_slot)
+				out.clear_wide128(step.out_chunk_slot);
+			return;
+		}
+
+		case ProjectOp::EXTRACT_FIELD_FROM_TIMESTAMP:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const uint8_t field_code = step.in_b_chunk_slot;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				output[row] = ExtractTimestampField(input[row], field_code);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::EXTRACT_FIELD_FROM_DATE:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int32_t *const input = out.int32_columns[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const uint8_t field_code = step.in_b_chunk_slot;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				output[row] = ExtractDateField(input[row], field_code);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::DATE_TRUNC_TIMESTAMP:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const uint8_t unit_code = step.in_b_chunk_slot;
+			int64_t unit_us = 0;
+			switch (unit_code)
+			{
+				case 0: unit_us = INT64CONST(1000000); break;
+				case 1: unit_us = INT64CONST(60000000); break;
+				case 2: unit_us = INT64CONST(3600000000); break;
+				case 3: unit_us = INT64CONST(86400000000); break;
+				default: unit_us = 0; break;
+			}
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const int64_t ts = input[row];
+				if (unit_us > 0)
+				{
+					int64_t rem = ts % unit_us;
+					if (rem < 0)
+						rem += unit_us;
+					output[row] = ts - rem;
+				}
+				else
+				{
+					int64_t days = ts / INT64CONST(86400000000);
+					if (ts < 0 && (ts % INT64CONST(86400000000)) != 0)
+						--days;
+					int year = 0, month = 0, day = 0;
+					j2date(static_cast<int>(days) + POSTGRES_EPOCH_JDATE, &year, &month, &day);
+					const int trunc_month = (unit_code == 5) ? 1 : month;
+					const int64_t trunc_days = static_cast<int64_t>(date2j(year, trunc_month, 1) - POSTGRES_EPOCH_JDATE);
+					output[row] = trunc_days * INT64CONST(86400000000);
+				}
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::NUMERIC_ROUND:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int input_scale = static_cast<int>(step.in_b_chunk_slot);
+			const int target_digits = static_cast<int>(step.const_value);
+			out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const NumericWideInt v = out.get_wide128(step.in_a_chunk_slot, row);
+				NumericWideInt res = v;
+				if (target_digits >= input_scale)
+				{
+					res = v * Pow10WideInt(target_digits - input_scale);
+				}
+				else if (target_digits >= 0)
+				{
+					const NumericWideInt div = Pow10WideInt(input_scale - target_digits);
+					const NumericWideInt half = div / WideIntFromInt64(2);
+					res = (v >= WideIntFromInt64(0))
+						? ((v + half) / div)
+						: -((-v + half) / div);
+				}
+				else
+				{
+					const int neg_digits = -target_digits;
+					const NumericWideInt div = Pow10WideInt(input_scale + neg_digits);
+					const NumericWideInt half = div / WideIntFromInt64(2);
+					const NumericWideInt q = (v >= WideIntFromInt64(0))
+						? ((v + half) / div)
+						: -((-v + half) / div);
+					res = q * Pow10WideInt(neg_digits);
+				}
+				StoreWideOrInt64(out, step.out_chunk_slot, row, res);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::NUMERIC_FLOOR:
+		case ProjectOp::NUMERIC_CEIL:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int input_scale = static_cast<int>(step.in_b_chunk_slot);
+			const NumericWideInt div = Pow10WideInt(input_scale);
+			const bool is_floor = (step.op == ProjectOp::NUMERIC_FLOOR);
+			out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const NumericWideInt v = out.get_wide128(step.in_a_chunk_slot, row);
+				NumericWideInt q = (input_scale == 0) ? v : (v / div);
+				if (input_scale > 0)
+				{
+					const NumericWideInt r = v % div;
+					if (is_floor && r < WideIntFromInt64(0))
+						q = q - WideIntFromInt64(1);
+					else if (!is_floor && r > WideIntFromInt64(0))
+						q = q + WideIntFromInt64(1);
+				}
+				StoreWideOrInt64(out, step.out_chunk_slot, row, q);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::NUMERIC_ABS:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const NumericWideInt v = out.get_wide128(step.in_a_chunk_slot, row);
+				StoreWideOrInt64(out, step.out_chunk_slot, row, v < WideIntFromInt64(0) ? -v : v);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::COALESCE_INT64:
+		{
+			const uint8_t *const a_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const b_nulls = out.nulls[step.in_b_chunk_slot];
+			const bool wide = out.has_wide128(step.in_a_chunk_slot) || out.has_wide128(step.in_b_chunk_slot);
+			if (!wide)
+				out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (a_nulls[row] == 0)
+				{
+					if (wide)
+						out.set_wide128(step.out_chunk_slot, row, out.get_wide128(step.in_a_chunk_slot, row));
+					else
+						out.int64_columns[step.out_chunk_slot][row] = out.int64_columns[step.in_a_chunk_slot][row];
+					out_nulls[row] = 0;
+				}
+				else if (b_nulls[row] == 0)
+				{
+					if (wide)
+						out.set_wide128(step.out_chunk_slot, row, out.get_wide128(step.in_b_chunk_slot, row));
+					else
+						out.int64_columns[step.out_chunk_slot][row] = out.int64_columns[step.in_b_chunk_slot][row];
+					out_nulls[row] = 0;
+				}
+				else
+					out_nulls[row] = 1;
+			}
+			return;
+		}
+
+		case ProjectOp::NULLIF_INT64:
+		{
+			const uint8_t *const a_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const b_nulls = out.nulls[step.in_b_chunk_slot];
+			const bool wide = out.has_wide128(step.in_a_chunk_slot) || out.has_wide128(step.in_b_chunk_slot);
+			if (!wide)
+				out.clear_wide128(step.out_chunk_slot);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (a_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				if (b_nulls[row] == 0 &&
+					out.get_wide128(step.in_a_chunk_slot, row) == out.get_wide128(step.in_b_chunk_slot, row))
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				if (wide)
+					out.set_wide128(step.out_chunk_slot, row, out.get_wide128(step.in_a_chunk_slot, row));
+				else
+					out.int64_columns[step.out_chunk_slot][row] = out.int64_columns[step.in_a_chunk_slot][row];
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::CONST_NULL_INT64:
+		{
+			out.clear_wide128(step.out_chunk_slot);
+			std::memset(out_nulls, 1, count);
+			return;
+		}
+
+		case ProjectOp::STRING_BTRIM:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			const uint8_t mode = step.in_b_chunk_slot; /* 0=both, 1=ltrim, 2=rtrim */
+			const uint64_t packed = static_cast<uint64_t>(step.const_value);
+			const uint32_t chars_off = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+			const uint32_t chars_len = static_cast<uint32_t>(packed >> 32);
+			const bool default_space = (chars_len == 0 && chars_off == 0xFFFFFFFFu);
+			if (!default_space && chars_len > 0 && chars_off + chars_len > string_consts.size())
+				elog(ERROR, "pg_yaap: STRING_BTRIM string_consts out of bounds");
+			const char *const chars_ptr = default_space ? " " : (chars_len > 0 ? (string_consts.data() + chars_off) : "");
+			const uint32_t eff_chars_len = default_space ? 1u : chars_len;
+			const bool trim_left = (mode == 0 || mode == 1);
+			const bool trim_right = (mode == 0 || mode == 2);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				const char *ptr = out.get_string_ptr(ref);
+				if (ptr == nullptr && ref.len != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				uint32_t start = 0;
+				uint32_t end = ref.len;
+				if (eff_chars_len == 1)
+				{
+					const char ch = chars_ptr[0];
+					if (trim_left)
+						while (start < end && ptr[start] == ch)
+							++start;
+					if (trim_right)
+						while (end > start && ptr[end - 1] == ch)
+							--end;
+				}
+				else if (eff_chars_len > 1)
+				{
+					if (trim_left)
+						while (start < end && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[start]), eff_chars_len) != nullptr)
+							++start;
+					if (trim_right)
+						while (end > start && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[end - 1]), eff_chars_len) != nullptr)
+							--end;
+				}
+				const uint32_t new_len = end - start;
+				output[row] = (new_len == 0) ? VecStringRef{0, 0, 0}
+					: out.store_string_bytes(ptr + start, new_len);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_REPLACE:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			const uint64_t packed = static_cast<uint64_t>(step.const_value);
+			const uint32_t from_off = static_cast<uint32_t>(packed & 0xFFFFu);
+			const uint32_t from_len = static_cast<uint32_t>((packed >> 16) & 0xFFFFu);
+			const uint32_t to_off = static_cast<uint32_t>((packed >> 32) & 0xFFFFu);
+			const uint32_t to_len = static_cast<uint32_t>((packed >> 48) & 0xFFFFu);
+			if ((from_len > 0 && from_off + from_len > string_consts.size()) ||
+				(to_len > 0 && to_off + to_len > string_consts.size()))
+				elog(ERROR, "pg_yaap: STRING_REPLACE string_consts out of bounds");
+			const char *const from_ptr = from_len > 0 ? (string_consts.data() + from_off) : "";
+			const char *const to_ptr = to_len > 0 ? (string_consts.data() + to_off) : "";
+			std::string buf;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				if (from_len == 0 || ref.len < from_len)
+				{
+					output[row] = ref;
+					out_nulls[row] = 0;
+					continue;
+				}
+				const char *ptr = out.get_string_ptr(ref);
+				if (ptr == nullptr && ref.len != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				buf.clear();
+				uint32_t pos = 0;
+				bool replaced = false;
+				while (pos + from_len <= ref.len)
+				{
+					if (std::memcmp(ptr + pos, from_ptr, from_len) == 0)
+					{
+						if (to_len > 0)
+							buf.append(to_ptr, to_len);
+						pos += from_len;
+						replaced = true;
+					}
+					else
+					{
+						buf.push_back(ptr[pos]);
+						++pos;
+					}
+				}
+				if (!replaced)
+				{
+					output[row] = ref;
+					out_nulls[row] = 0;
+					continue;
+				}
+				if (pos < ref.len)
+					buf.append(ptr + pos, ref.len - pos);
+				output[row] = buf.empty() ? VecStringRef{0, 0, 0}
+					: out.store_string_bytes(buf.data(), static_cast<uint32_t>(buf.size()));
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_LOWER:
+		case ProjectOp::STRING_UPPER:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			const bool to_lower = (step.op == ProjectOp::STRING_LOWER);
+			std::string buf;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				if (ref.len == 0)
+				{
+					output[row] = VecStringRef{0, 0, 0};
+					out_nulls[row] = 0;
+					continue;
+				}
+				const char *ptr = out.get_string_ptr(ref);
+				if (ptr == nullptr)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				bool ascii = true;
+				for (uint32_t b = 0; b < ref.len; ++b)
+				{
+					if (static_cast<unsigned char>(ptr[b]) >= 0x80u)
+					{
+						ascii = false;
+						break;
+					}
+				}
+				if (ascii)
+				{
+					buf.resize(ref.len);
+					for (uint32_t b = 0; b < ref.len; ++b)
+					{
+						const unsigned char c = static_cast<unsigned char>(ptr[b]);
+						buf[b] = static_cast<char>(to_lower
+							? ((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c)
+							: ((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c));
+					}
+					output[row] = out.store_string_bytes(buf.data(), static_cast<uint32_t>(buf.size()));
+					out_nulls[row] = 0;
+				}
+				else
+				{
+					if (op_state.scratch_mcxt == nullptr)
+						op_state.scratch_mcxt = AllocSetContextCreate(
+							CurrentMemoryContext, "pg_yaap_proj_str", ALLOCSET_SMALL_SIZES);
+					MemoryContext old_mcxt = MemoryContextSwitchTo(op_state.scratch_mcxt);
+					PG_TRY();
+					{
+						char *conv = to_lower
+							? str_tolower(ptr, ref.len, DEFAULT_COLLATION_OID)
+							: str_toupper(ptr, ref.len, DEFAULT_COLLATION_OID);
+						const uint32_t conv_len = static_cast<uint32_t>(std::strlen(conv));
+						MemoryContextSwitchTo(old_mcxt);
+						output[row] = out.store_string_bytes(conv, conv_len);
+						out_nulls[row] = 0;
+					}
+					PG_CATCH();
+					{
+						MemoryContextSwitchTo(old_mcxt);
+						MemoryContextReset(op_state.scratch_mcxt);
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+					MemoryContextReset(op_state.scratch_mcxt);
+				}
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_SUBSTRING:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const VecStringRef *const input = out.string_columns[step.in_a_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			const int32_t raw_start = static_cast<int32_t>(static_cast<uint64_t>(step.const_value) & 0xFFFFFFFFu);
+			const int32_t raw_len = static_cast<int32_t>(static_cast<uint64_t>(step.const_value) >> 32);
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &ref = input[row];
+				const char *ptr = out.get_string_ptr(ref);
+				if (ptr == nullptr && ref.len != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				int64_t start0 = static_cast<int64_t>(raw_start) - 1;
+				int64_t take = raw_len;
+				if (start0 < 0)
+				{
+					if (take >= 0)
+						take += start0;
+					start0 = 0;
+				}
+				if (take == 0 || (raw_len >= 0 && take <= 0) || ref.len == 0)
+				{
+					output[row] = VecStringRef{0, 0, 0};
+					out_nulls[row] = 0;
+					continue;
+				}
+				uint32_t byte_pos = 0;
+				int64_t char_idx = 0;
+				while (byte_pos < ref.len && char_idx < start0)
+				{
+					const unsigned char c = static_cast<unsigned char>(ptr[byte_pos]);
+					uint32_t cl = 1;
+					if (c >= 0x80u)
+					{
+						if ((c & 0xE0u) == 0xC0u) cl = 2;
+						else if ((c & 0xF0u) == 0xE0u) cl = 3;
+						else if ((c & 0xF8u) == 0xF0u) cl = 4;
+					}
+					byte_pos = std::min<uint32_t>(ref.len, byte_pos + cl);
+					++char_idx;
+				}
+				const uint32_t start_byte = byte_pos;
+				uint32_t end_byte = ref.len;
+				if (take > 0)
+				{
+					int64_t taken = 0;
+					while (byte_pos < ref.len && taken < take)
+					{
+						const unsigned char c = static_cast<unsigned char>(ptr[byte_pos]);
+						uint32_t cl = 1;
+						if (c >= 0x80u)
+						{
+							if ((c & 0xE0u) == 0xC0u) cl = 2;
+							else if ((c & 0xF0u) == 0xE0u) cl = 3;
+							else if ((c & 0xF8u) == 0xF0u) cl = 4;
+						}
+						byte_pos = std::min<uint32_t>(ref.len, byte_pos + cl);
+						++taken;
+					}
+					end_byte = byte_pos;
+				}
+				const uint32_t sub_len = (end_byte > start_byte) ? (end_byte - start_byte) : 0;
+				output[row] = (sub_len == 0) ? VecStringRef{0, 0, 0}
+					: out.store_string_bytes(ptr + start_byte, sub_len);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::STRING_CONCAT:
+		{
+			const uint8_t *const l_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const r_nulls = out.nulls[step.in_b_chunk_slot];
+			const VecStringRef *const lcol = out.string_columns[step.in_a_chunk_slot];
+			const VecStringRef *const rcol = out.string_columns[step.in_b_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			std::string buf;
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (l_nulls[row] != 0 || r_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const VecStringRef &lr = lcol[row];
+				const VecStringRef &rr = rcol[row];
+				const char *lp = out.get_string_ptr(lr);
+				const char *rp = out.get_string_ptr(rr);
+				buf.clear();
+				if (lr.len > 0 && lp != nullptr)
+					buf.append(lp, lr.len);
+				if (rr.len > 0 && rp != nullptr)
+					buf.append(rp, rr.len);
+				output[row] = buf.empty() ? VecStringRef{0, 0, 0}
+					: out.store_string_bytes(buf.data(), static_cast<uint32_t>(buf.size()));
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::COALESCE_STRING:
+		{
+			const uint8_t *const a_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const b_nulls = out.nulls[step.in_b_chunk_slot];
+			const VecStringRef *const acol = out.string_columns[step.in_a_chunk_slot];
+			const VecStringRef *const bcol = out.string_columns[step.in_b_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (a_nulls[row] == 0)
+				{
+					output[row] = acol[row];
+					out_nulls[row] = 0;
+				}
+				else if (b_nulls[row] == 0)
+				{
+					output[row] = bcol[row];
+					out_nulls[row] = 0;
+				}
+				else
+					out_nulls[row] = 1;
+			}
+			return;
+		}
+
+		case ProjectOp::IS_NULL_VAR:
+		case ProjectOp::IS_NOT_NULL_VAR:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			out.clear_wide128(step.out_chunk_slot);
+			const bool want_null = (step.op == ProjectOp::IS_NULL_VAR);
+			std::memset(out_nulls, 0, count);
+			for (uint16_t row = 0; row < count; ++row)
+				output[row] = ((in_nulls[row] != 0) == want_null) ? 1 : 0;
 			return;
 		}
 	}

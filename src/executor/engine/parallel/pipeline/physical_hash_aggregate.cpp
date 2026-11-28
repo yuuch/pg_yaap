@@ -56,23 +56,40 @@ static const TupleDataLayout *ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp
 static TupleDataCollection *ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp);
 
 static bool
-GetSingleDistinctCountAgg(const TupleDataLayout *layout, uint16_t *out_idx = nullptr)
+CollectDistinctCountAggs(const TupleDataLayout *layout,
+	uint16_t *out_indices = nullptr,
+	uint16_t *out_count = nullptr)
 {
+	if (out_count != nullptr)
+		*out_count = 0;
 	if (layout == nullptr)
 		return false;
-	uint16_t found_idx = UINT16_MAX;
+	uint16_t count = 0;
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
 		if (layout->aggregates[agg_idx].kind != TdcAggKind::COUNT_DISTINCT_NONNULL)
 			continue;
-		if (found_idx != UINT16_MAX)
-			elog(ERROR, "pg_yaap: multiple COUNT(DISTINCT ...) aggregates in one HashAggregate are not yet supported");
-		found_idx = agg_idx;
+		if (count >= kHashAggMaxDistinctAggs)
+			elog(ERROR, "pg_yaap: more than %u COUNT(DISTINCT ...) aggregates in one HashAggregate are not supported",
+				static_cast<unsigned>(kHashAggMaxDistinctAggs));
+		if (out_indices != nullptr)
+			out_indices[count] = agg_idx;
+		++count;
 	}
-	if (found_idx == UINT16_MAX)
+	if (out_count != nullptr)
+		*out_count = count;
+	return count > 0;
+}
+
+static bool
+GetSingleDistinctCountAgg(const TupleDataLayout *layout, uint16_t *out_idx = nullptr)
+{
+	uint16_t indices[kHashAggMaxDistinctAggs]{};
+	uint16_t count = 0;
+	if (!CollectDistinctCountAggs(layout, indices, &count))
 		return false;
 	if (out_idx != nullptr)
-		*out_idx = found_idx;
+		*out_idx = indices[0];
 	return true;
 }
 
@@ -120,41 +137,52 @@ static void
 InitDistinctGlobalPartitions(ExecCtx &ctx, HashAggSharedPayload *payload,
 	const TupleDataLayout *layout)
 {
-	uint16_t distinct_agg_idx = UINT16_MAX;
-	if (!GetSingleDistinctCountAgg(layout, &distinct_agg_idx))
+	uint16_t distinct_indices[kHashAggMaxDistinctAggs]{};
+	uint16_t distinct_count = 0;
+	if (!CollectDistinctCountAggs(layout, distinct_indices, &distinct_count))
 		return;
-	payload->distinct_layout_dp = BuildDistinctLayout(ctx.dsa, layout, distinct_agg_idx);
-	const TupleDataLayout *distinct_layout = ResolveLayout(ctx.dsa, payload->distinct_layout_dp);
-	if (distinct_layout == nullptr)
-		elog(ERROR, "pg_yaap: failed to publish global distinct aggregate layout");
-	payload->distinct_partitions_dp = dsa_allocate0(ctx.dsa,
-		static_cast<size_t>(payload->partition_count) * sizeof(HashAggPartition));
-	auto *parts = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa,
-		payload->distinct_partitions_dp));
+	payload->distinct_agg_count = distinct_count;
 	const uint32_t per_partition_groups = PartitionRowCapacity(payload->max_groups,
 		payload->partition_count);
 	const uint32_t workers = EffectiveWorkerCount(ctx);
 	const uint32_t target_groups = (layout->column_count == 0)
 		? std::max<uint32_t>(payload->max_groups, 1u << 20)
 		: std::max<uint32_t>(per_partition_groups, 256u) * payload->partition_count;
-	const uint32_t initial_rows = (layout->column_count == 0)
-		? InitialPartitionRows(ctx, distinct_layout, target_groups,
-			payload->partition_count, workers)
-		: std::max<uint32_t>(1u, std::min(per_partition_groups, kInitialGlobalPartitionRows));
-	for (uint32_t part_idx = 0; part_idx < payload->partition_count; ++part_idx)
+
+	for (uint16_t d = 0; d < distinct_count; ++d)
 	{
-		HashAggPartition &part = parts[part_idx];
-		LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(distinct_layout,
-			initial_rows);
-		part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa, initial_rows,
-			distinct_layout->row_width, heap_capacity);
-		auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		TupleDataCollectionInit(tdc, initial_rows, distinct_layout->row_width,
-			payload->distinct_layout_dp, heap_capacity);
-		AggregateHashTable *aht = nullptr;
-		AllocAhtForTdc(ctx, part.tdc_dp, initial_rows, &part.aht_dp, &aht);
+		const uint16_t distinct_agg_idx = distinct_indices[d];
+		payload->distinct_agg_indices[d] = distinct_agg_idx;
+		const dsa_pointer dlayout_dp = BuildDistinctLayout(ctx.dsa, layout, distinct_agg_idx);
+		const TupleDataLayout *distinct_layout = ResolveLayout(ctx.dsa, dlayout_dp);
+		if (distinct_layout == nullptr)
+			elog(ERROR, "pg_yaap: failed to publish global distinct aggregate layout");
+		const dsa_pointer dparts_dp = dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(payload->partition_count) * sizeof(HashAggPartition));
+		auto *parts = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa, dparts_dp));
+		const uint32_t initial_rows = (layout->column_count == 0)
+			? InitialPartitionRows(ctx, distinct_layout, target_groups,
+				payload->partition_count, workers)
+			: std::max<uint32_t>(1u, std::min(per_partition_groups, kInitialGlobalPartitionRows));
+		for (uint32_t part_idx = 0; part_idx < payload->partition_count; ++part_idx)
+		{
+			HashAggPartition &part = parts[part_idx];
+			LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+			const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(distinct_layout,
+				initial_rows);
+			part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa, initial_rows,
+				distinct_layout->row_width, heap_capacity);
+			auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			TupleDataCollectionInit(tdc, initial_rows, distinct_layout->row_width,
+				dlayout_dp, heap_capacity);
+			AggregateHashTable *aht = nullptr;
+			AllocAhtForTdc(ctx, part.tdc_dp, initial_rows, &part.aht_dp, &aht);
+		}
+		payload->distinct_layout_dps[d] = dlayout_dp;
+		payload->distinct_partitions_dps[d] = dparts_dp;
 	}
+	payload->distinct_layout_dp = payload->distinct_layout_dps[0];
+	payload->distinct_partitions_dp = payload->distinct_partitions_dps[0];
 }
 
 static void
@@ -1692,7 +1720,7 @@ static SinkResultType
 SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	HashAggGlobalSinkState &global, PipelineChunk &in)
 {
-	if (global.distinct_partitions == nullptr || global.distinct_layout == nullptr)
+	if (global.distinct_agg_count == 0 || global.distinct_partitions == nullptr || global.distinct_layout == nullptr)
 		elog(ERROR, "pg_yaap: shared COUNT(DISTINCT) state is not initialized");
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> hashes;
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> partitions;
@@ -1704,7 +1732,6 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	std::array<AggregateHashTableBatchProbeInput, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_inputs;
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_results;
 
-	const TdcAggregateDesc &distinct_agg = local.layout->aggregates[local.distinct_agg_idx];
 	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
 	{
 		if (PipelineCancelRequestedEvery(ctx, row_idx))
@@ -1724,7 +1751,6 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			continue;
 
 		HashAggPartition &group_part = global.partitions[part_idx];
-		HashAggPartition &distinct_part = global.distinct_partitions[part_idx];
 		LWLockAcquire(&group_part.mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
@@ -1750,7 +1776,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 				ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, local.layout, &group_part.aht_dp);
 
 			/* Update all non-distinct aggregates on the canonical group rows. */
-			if (local.layout->aggregate_count > 1)
+			if (local.layout->aggregate_count > global.distinct_agg_count)
 			{
 				group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
 				for (uint16_t i = 0; i < count; ++i)
@@ -1760,9 +1786,9 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 					const uint16_t r = results[i].row_idx;
 					for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
 					{
-						if (a == local.distinct_agg_idx)
-							continue;
 						const TdcAggregateDesc &agg = local.layout->aggregates[a];
+						if (agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
+							continue;
 						switch (agg.kind)
 						{
 							case TdcAggKind::SUM_INT64:
@@ -1868,53 +1894,60 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 				}
 			}
 
-			uint16_t distinct_count = 0;
-			for (uint16_t i = 0; i < count; ++i)
+			for (uint16_t d = 0; d < global.distinct_agg_count; ++d)
 			{
-				const uint16_t row_idx = results[i].row_idx;
-				if (in.nulls[distinct_agg.src_col_idx][row_idx] != 0)
-					continue;
-				distinct_rows[distinct_count] = row_idx;
-				group_rows[distinct_count] = results[i].canonical_row_idx;
-				distinct_inputs[distinct_count].row_idx = row_idx;
-				distinct_inputs[distinct_count].hash = HashGroup(global.distinct_layout, in, row_idx);
-				++distinct_count;
-			}
-			if (distinct_count > 0)
-			{
-				TupleDataCollection *distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
-				if (distinct_tdc == nullptr)
-					elog(ERROR, "pg_yaap: shared distinct-key TDC is missing");
-				while (PartitionNeedsGrowForChunkBatch(global.distinct_layout, distinct_tdc,
-					in, distinct_rows.data(), distinct_count))
+				const TdcAggregateDesc &distinct_agg = local.layout->aggregates[global.distinct_agg_indices[d]];
+				const TupleDataLayout *d_layout = global.distinct_layouts[d];
+				const dsa_pointer d_layout_dp = global.distinct_layout_dps[d];
+				HashAggPartition &distinct_part = global.distinct_partitions_list[d][part_idx];
+				uint16_t distinct_count = 0;
+				for (uint16_t i = 0; i < count; ++i)
 				{
-					GrowTdcForPartition(ctx, global.distinct_layout_dp, global.distinct_layout,
-						distinct_part,
-						RequiredHeapBytesForChunkRows(global.distinct_layout, in,
-							distinct_rows.data(), distinct_count),
-						distinct_count);
-					distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
-				}
-				ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-					global.distinct_layout, &distinct_part.aht_dp, distinct_count);
-				AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, distinct_part.aht_dp),
-					distinct_tdc, global.distinct_layout, in, distinct_inputs.data(),
-					distinct_count, distinct_results.data());
-				if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, distinct_part.aht_dp), distinct_tdc))
-					ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
-						global.distinct_layout, &distinct_part.aht_dp);
-
-				group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
-				for (uint16_t i = 0; i < distinct_count; ++i)
-				{
-					if (!distinct_results[i].inserted)
+					const uint16_t row_idx = results[i].row_idx;
+					if (in.nulls[distinct_agg.src_col_idx][row_idx] != 0)
 						continue;
-					uint8_t *row_ptr = group_tdc->rows +
-						static_cast<size_t>(group_rows[i]) * group_tdc->row_width;
-					int64_t cur = 0;
-					std::memcpy(&cur, row_ptr + distinct_agg.offset, sizeof(int64_t));
-					cur += 1;
-					std::memcpy(row_ptr + distinct_agg.offset, &cur, sizeof(int64_t));
+					distinct_rows[distinct_count] = row_idx;
+					group_rows[distinct_count] = results[i].canonical_row_idx;
+					distinct_inputs[distinct_count].row_idx = row_idx;
+					distinct_inputs[distinct_count].hash = HashGroup(d_layout, in, row_idx);
+					++distinct_count;
+				}
+				if (distinct_count > 0)
+				{
+					TupleDataCollection *distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
+					if (distinct_tdc == nullptr)
+						elog(ERROR, "pg_yaap: shared distinct-key TDC is missing");
+					while (PartitionNeedsGrowForChunkBatch(d_layout, distinct_tdc,
+						in, distinct_rows.data(), distinct_count))
+					{
+						GrowTdcForPartition(ctx, d_layout_dp, d_layout,
+							distinct_part,
+							RequiredHeapBytesForChunkRows(d_layout, in,
+								distinct_rows.data(), distinct_count),
+							distinct_count);
+						distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
+					}
+					ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
+						d_layout, &distinct_part.aht_dp, distinct_count);
+					AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, distinct_part.aht_dp),
+						distinct_tdc, d_layout, in, distinct_inputs.data(),
+						distinct_count, distinct_results.data());
+					if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, distinct_part.aht_dp), distinct_tdc))
+						ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc,
+							d_layout, &distinct_part.aht_dp);
+
+					group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
+					for (uint16_t i = 0; i < distinct_count; ++i)
+					{
+						if (!distinct_results[i].inserted)
+							continue;
+						uint8_t *row_ptr = group_tdc->rows +
+							static_cast<size_t>(group_rows[i]) * group_tdc->row_width;
+						int64_t cur = 0;
+						std::memcpy(&cur, row_ptr + distinct_agg.offset, sizeof(int64_t));
+						cur += 1;
+						std::memcpy(row_ptr + distinct_agg.offset, &cur, sizeof(int64_t));
+					}
 				}
 			}
 		}
@@ -2274,12 +2307,23 @@ PhysicalHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 		state->partitions = ResolvePartitions(ctx.dsa, state->payload);
 		state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
 	}
-	if (state->payload != nullptr && DsaPointerIsValid(state->payload->distinct_partitions_dp))
+	if (state->payload != nullptr && state->payload->distinct_agg_count > 0)
 	{
-		state->distinct_partitions = static_cast<HashAggPartition *>(dsa_get_address(ctx.dsa,
-			state->payload->distinct_partitions_dp));
-		state->distinct_layout_dp = state->payload->distinct_layout_dp;
-		state->distinct_layout = ResolveLayout(ctx.dsa, state->distinct_layout_dp);
+		state->distinct_agg_count = state->payload->distinct_agg_count;
+		for (uint16_t d = 0; d < state->distinct_agg_count; ++d)
+		{
+			state->distinct_agg_indices[d] = state->payload->distinct_agg_indices[d];
+			state->distinct_layout_dps[d] = state->payload->distinct_layout_dps[d];
+			state->distinct_layouts[d] = ResolveLayout(ctx.dsa, state->distinct_layout_dps[d]);
+			if (DsaPointerIsValid(state->payload->distinct_partitions_dps[d]))
+			{
+				state->distinct_partitions_list[d] = static_cast<HashAggPartition *>(
+					dsa_get_address(ctx.dsa, state->payload->distinct_partitions_dps[d]));
+			}
+		}
+		state->distinct_partitions = state->distinct_partitions_list[0];
+		state->distinct_layout_dp = state->distinct_layout_dps[0];
+		state->distinct_layout = state->distinct_layouts[0];
 	}
 
 	if (state->payload == nullptr || state->partitions == nullptr || state->partition_count == 0)
@@ -2301,8 +2345,11 @@ PhysicalHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	state->partition_shift = HashAggPartitionShift(state->partition_mask);
 	state->perfect_capacity = global.payload->perfect_hash_capacity;
 	state->use_perfect_hash = state->perfect_capacity > 0;
-	state->has_distinct_count = GetSingleDistinctCountAgg(state->layout, &state->distinct_agg_idx);
+	state->has_distinct_count = CollectDistinctCountAggs(state->layout,
+		state->distinct_agg_indices, &state->distinct_agg_count);
+	state->distinct_agg_idx = state->has_distinct_count ? state->distinct_agg_indices[0] : UINT16_MAX;
 	const bool local_distinct_mode = state->has_distinct_count &&
+		state->distinct_agg_count == 1 &&
 		state->layout->aggregate_count == 1;
 	if (state->has_distinct_count && !local_distinct_mode)
 	{
@@ -3561,7 +3608,8 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(gstate);
 	uint16_t distinct_agg_idx = UINT16_MAX;
-	if (GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx) &&
+	if (global.distinct_agg_count == 1 &&
+		GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx) &&
 		global.layout->aggregate_count == 1 &&
 		global.layout->column_count == 0 &&
 		global.distinct_partitions != nullptr)
@@ -3594,6 +3642,16 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				std::memcpy(row_ptr + global.layout->aggregates[distinct_agg_idx].offset,
 					&total_distinct, sizeof(total_distinct));
 			}
+		}
+	}
+	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)
+	{
+		for (uint16_t d = 0; d < global.distinct_agg_count; ++d)
+		{
+			if (global.distinct_partitions_list[d] == nullptr)
+				continue;
+			for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)
+				ReleasePartitionBacking(ctx, global.distinct_partitions_list[d][part_idx]);
 		}
 	}
 	for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)

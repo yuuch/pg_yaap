@@ -656,26 +656,8 @@ AppendScaleProjectStep(uint8_t input_slot,
 bool
 LowerOptimizerBoolExpr(const Expression *expr,
 					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_int64_slot,
-					   const std::vector<ColumnRef> &cols,
-					   const std::vector<ColumnSchema> &schema,
-					   uint8_t &out_slot);
-
-bool
-LowerOptimizerExpr(const Expression *expr,
-				   std::vector<ProjectStep> &steps,
-				   uint8_t &next_int64_slot,
-				   const std::vector<ColumnRef> &cols,
-				   const std::vector<ColumnSchema> &schema,
-				   const std::vector<MaterializedOptExpr> *cache,
-				   int8_t &out_scale,
-				   uint8_t &out_slot,
-				   bool require_int64_slot = false);
-
-bool
-LowerOptimizerBoolExpr(const Expression *expr,
-					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_int64_slot,
+					   std::vector<char> *string_consts,
+					   uint8_t &next_slot,
 					   const std::vector<ColumnRef> &cols,
 					   const std::vector<ColumnSchema> &schema,
 					   uint8_t &out_slot);
@@ -683,14 +665,15 @@ LowerOptimizerBoolExpr(const Expression *expr,
 bool
 LowerProjectionConstant(const BoundConstantExpression *constant,
 						std::vector<ProjectStep> &steps,
-						uint8_t &next_int64_slot,
+						uint8_t &next_slot,
 						int8_t &out_scale,
 						uint8_t &out_slot);
 
 bool
 LowerProjectionStringCompare(const BoundFunctionExpression *func,
 							 std::vector<ProjectStep> &steps,
-							 uint8_t &next_int64_slot,
+							 std::vector<char> *string_consts,
+							 uint8_t &next_slot,
 							 const std::vector<ColumnRef> &cols,
 							 const std::vector<ColumnSchema> &schema,
 							 uint8_t &out_slot);
@@ -698,7 +681,8 @@ LowerProjectionStringCompare(const BoundFunctionExpression *func,
 bool
 LowerProjectionStringLike(const BoundFunctionExpression *func,
 						  std::vector<ProjectStep> &steps,
-						  uint8_t &next_int64_slot,
+						  std::vector<char> *string_consts,
+						  uint8_t &next_slot,
 						  const std::vector<ColumnRef> &cols,
 						  const std::vector<ColumnSchema> &schema,
 						  uint8_t &out_slot);
@@ -706,7 +690,7 @@ LowerProjectionStringLike(const BoundFunctionExpression *func,
 bool
 LowerProjectionStringPrefixSlice(const BoundFunctionExpression *func,
 								 std::vector<ProjectStep> &steps,
-								 uint8_t &next_string_slot,
+								 uint8_t &next_slot,
 								 const std::vector<ColumnRef> &cols,
 								 const std::vector<ColumnSchema> &schema,
 								 uint8_t &out_slot);
@@ -715,24 +699,15 @@ bool
 LowerProjectionStringExpr(const Expression *expr,
 						  std::vector<ProjectStep> &steps,
 						  std::vector<char> &string_consts,
-						  uint8_t &next_int64_slot,
-						  uint8_t &next_string_slot,
+						  uint8_t &next_slot,
 						  const std::vector<ColumnRef> &cols,
 						  const std::vector<ColumnSchema> &schema,
 						  uint8_t &out_slot);
 
 bool
-LowerOptimizerBoolExpr(const Expression *expr,
-					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_int64_slot,
-					   const std::vector<ColumnRef> &cols,
-					   const std::vector<ColumnSchema> &schema,
-					   uint8_t &out_slot);
-
-bool
 LowerExtractYearExpr(const BoundFunctionExpression *func,
 					 std::vector<ProjectStep> &steps,
-					 uint8_t &next_int64_slot,
+					 uint8_t &next_slot,
 					 const std::vector<ColumnRef> &cols,
 					 const std::vector<ColumnSchema> &schema,
 					 int8_t &out_scale,
@@ -741,33 +716,36 @@ LowerExtractYearExpr(const BoundFunctionExpression *func,
 bool
 LowerNumericBinaryExpr(const BoundFunctionExpression *func,
 					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_int64_slot,
+					   uint8_t &next_slot,
 					   const std::vector<ColumnRef> &cols,
 					   const std::vector<ColumnSchema> &schema,
 					   const std::vector<MaterializedOptExpr> *cache,
 					   int8_t &out_scale,
-					   uint8_t &out_slot);
+					   uint8_t &out_slot,
+					   std::vector<char> *string_consts = nullptr);
 
 bool
 LowerCaseExpr(const BoundFunctionExpression *func,
 			  std::vector<ProjectStep> &steps,
-			  uint8_t &next_int64_slot,
+			  uint8_t &next_slot,
 			  const std::vector<ColumnRef> &cols,
 			  const std::vector<ColumnSchema> &schema,
 			  const std::vector<MaterializedOptExpr> *cache,
 			  int8_t &out_scale,
-			  uint8_t &out_slot);
+			  uint8_t &out_slot,
+			  std::vector<char> *string_consts = nullptr);
 
 bool
 LowerOptimizerExpr(const Expression *expr,
 				   std::vector<ProjectStep> &steps,
-				   uint8_t &next_int64_slot,
+				   uint8_t &next_slot,
 				   const std::vector<ColumnRef> &cols,
 				   const std::vector<ColumnSchema> &schema,
 				   const std::vector<MaterializedOptExpr> *cache,
 				   int8_t &out_scale,
 				   uint8_t &out_slot,
-				   bool require_int64_slot);
+				   bool require_int64_slot = false,
+				   std::vector<char> *string_consts = nullptr);
 
 bool
 InferProjectionExprSchema(const Expression *expr,
@@ -776,6 +754,9 @@ InferProjectionExprSchema(const Expression *expr,
 						  Oid &out_type_oid,
 						  int32 &out_typmod,
 						  int8_t &out_scale);
+
+uint8_t
+NextFreeSlot(const std::vector<ColumnSchema> &schema);
 
 uint8_t
 NextFreeInt64Slot(const std::vector<ColumnSchema> &schema);
@@ -790,8 +771,9 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   const std::vector<ColumnSchema> &schema,
 						   std::vector<ProjectStep> &project_steps,
 						   std::vector<ProjectExprDesc> &project_exprs,
+						   std::vector<char> &project_string_consts,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
-						   uint8_t &next_int64_slot,
+						   uint8_t &next_slot,
 						   AggFuncDesc &out_desc,
 						   TdcAggKind &out_kind,
 						   int16_t &out_numeric_scale,
@@ -812,6 +794,12 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 								  const std::vector<ColumnRef> &raw_refs,
 								  const std::vector<yaap::PhysicalOperator::OutputColumn> &raw_outputs,
 								  std::vector<yaap::PhysicalOperator::OutputColumn> &out_bindings);
+
+bool
+ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
+							 const std::vector<Expression *> &filters,
+							 PgYaapQueryState *state,
+							 OptimizerNodeTranslation &out);
 
 bool
 ApplyPostAggregateFilters(OptimizerNodeTranslation node,

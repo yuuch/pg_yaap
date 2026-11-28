@@ -31,9 +31,14 @@ ClickBench `random/`（参见 `ClickBench/random/README.md` 与 `generate-querie
 
 ---
 
-## 一、第一批：高频表达式、聚合绑定与优化器合法化修复
+## 一、第一批：高频表达式、聚合绑定与优化器合法化修复（已完成 ✅）
 
 **目标**：在不引入大新物理算子的前提下，先消灭现有 `TableScan / Filter / Projection / HashAgg / HashJoin / OrderBy / TopN` 路径下的 **21 条 translator 下沉失败 + 4 条优化器合法化错误**，将 YAAP 独立跑通率从 `11/100` 拉升至 `~35+/100`。
+
+**落地验证结果（10 万行 `test_cb_rand` 对照原生 PG `pg_yaap.enabled=off`）**：
+- YAAP 独立跑通并逐行一致（含数值精度容差 `< 1e-10`）：**`11/100 -> 35/100`**（28 条完全一致 + 7 条数值精度 `< 1e-10`，**0 mismatch**）。
+- 本批目标 25 条中全部 **24 条非窗口查询全部通过**（`q004, q018, q022, q028, q032, q037, q041, q042, q045, q056, q060, q062, q064, q067, q071, q076, q080, q082, q085, q089, q091, q096, q097, q100`）；`q051` 的优化器 `Uncanonicalized aggregate` 已修复并推进至第二批 `WINDOW` 节点。
+- 100 题中 **translator lowering 失败清零（21 -> 0）**，`meson test` 4/4 通过，标准 ClickBench 43 条零回归。
 
 ### 1.1 `CASE WHEN` 投影与条件聚合 `SUM(CASE WHEN ...)` / `COUNT(...)`
 - **现状与样例**：

@@ -199,23 +199,33 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 
 	std::vector<ColumnRef> left_required_cols = join_condition_required_cols;
 	std::vector<ColumnRef> right_required_cols = join_condition_required_cols;
-	if (!semi_or_anti_join && !mark_join && required_output_cols != nullptr)
+	std::vector<ColumnRef> effective_required_cols;
+	if (required_output_cols != nullptr && !required_output_cols->empty())
 	{
-		for (const ColumnRef &ref : *required_output_cols)
+		effective_required_cols = *required_output_cols;
+	}
+	else
+	{
+		for (const auto &out_col : join.outputs)
+			AppendUniqueColumnRef(BindingToColumnRef(out_col.binding), effective_required_cols);
+	}
+	if (!semi_or_anti_join && !mark_join)
+	{
+		for (const ColumnRef &ref : effective_required_cols)
 		{
 			AppendUniqueColumnRef(ref, left_required_cols);
 			AppendUniqueColumnRef(ref, right_required_cols);
 		}
 	}
-	if (semi_or_anti_join && required_output_cols != nullptr)
+	if (semi_or_anti_join)
 	{
 		auto &output_required_cols = right_output_semi_or_anti ? right_required_cols : left_required_cols;
-		for (const ColumnRef &ref : *required_output_cols)
+		for (const ColumnRef &ref : effective_required_cols)
 			AppendUniqueColumnRef(ref, output_required_cols);
 	}
-	if (mark_join && required_output_cols != nullptr)
+	if (mark_join)
 	{
-		for (const ColumnRef &ref : *required_output_cols)
+		for (const ColumnRef &ref : effective_required_cols)
 			if (!(ref == mark_output_ref))
 				AppendUniqueColumnRef(ref, left_required_cols);
 	}
@@ -560,31 +570,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	std::vector<FilterStep> filter_steps;
 	std::vector<char> filter_string_consts;
 	uint16_t filter_bool_regs = 0;
-	if (pg_yaap_trace_hooks && scalar_residual_join)
-	{
-		for (size_t i = 0; i < residuals.size(); ++i)
-		{
-			const auto *func = dynamic_cast<const BoundFunctionExpression *>(residuals[i]);
-			if (func == nullptr || func->children.size() != 2)
-				continue;
-			const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(func->children[0].get());
-			const auto *rhs = dynamic_cast<const BoundColumnRefExpression *>(func->children[1].get());
-			if (lhs == nullptr || rhs == nullptr)
-				continue;
-			elog(LOG,
-				 "pg_yaap: scalar residual[%zu] fn=%s lhs=(%zu,%zu %s.%s) rhs=(%zu,%zu %s.%s)",
-				 i,
-				 func->function_name.c_str(),
-				 lhs->binding.table_index.index,
-				 lhs->binding.column_index.index,
-				 lhs->table_name.c_str(),
-				 lhs->column_name.c_str(),
-				 rhs->binding.table_index.index,
-				 rhs->binding.column_index.index,
-				 rhs->table_name.c_str(),
-				 rhs->column_name.c_str());
-		}
-	}
+	std::vector<Expression *> deferred_post_join_filters;
 	if (!LowerJoinFilters(residuals,
 						  probe_source_op,
 						  build_source_op,
@@ -594,34 +580,60 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 						  build_cols, build_schema,
 						  filter_inputs, filter_exprs, filter_steps, filter_string_consts, filter_bool_regs))
 	{
-		if (pg_yaap_trace_hooks)
+		if (join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER && !residuals.empty())
 		{
-			for (size_t i = 0; i < residuals.size(); ++i)
+			filter_inputs.clear();
+			filter_exprs.clear();
+			filter_steps.clear();
+			filter_string_consts.clear();
+			filter_bool_regs = 0;
+			deferred_post_join_filters = residuals;
+			/* Ensure all columns referenced by deferred post-join filters are included in join outputs. */
+			std::vector<ColumnRef> res_refs;
+			for (Expression *res_expr : deferred_post_join_filters)
+				CollectReferencedColumns(res_expr, res_refs);
+			bool added_col = false;
+			for (const ColumnRef &rref : res_refs)
 			{
-				const Expression *expr = residuals[i];
-				if (const auto *func = dynamic_cast<const BoundFunctionExpression *>(expr))
-					elog(LOG,
-						 "pg_yaap: residual[%zu] fn=%s children=%zu",
-						 i,
-						 func->function_name.c_str(),
-						 func->children.size());
-				else if (const auto *conj = dynamic_cast<const BoundConjunctionExpression *>(expr))
-					elog(LOG,
-						 "pg_yaap: residual[%zu] conjunction type=%d children=%zu",
-						 i,
-						 conj->bool_expr_type,
-						 conj->children.size());
-				else
-					elog(LOG,
-						 "pg_yaap: residual[%zu] type=%d",
-						 i,
-						 expr != nullptr ? static_cast<int>(expr->type) : -1);
+				bool present = false;
+				for (const ColumnRef &req : requested_output_cols)
+					if (SameColumnRef(req, rref)) { present = true; break; }
+				if (present)
+					continue;
+				for (const ColumnRef &raw : raw_output_cols)
+				{
+					if (SameColumnRef(raw, rref))
+					{
+						requested_output_cols.push_back(raw);
+						added_col = true;
+						break;
+					}
+				}
 			}
-			elog(LOG,
-				 "pg_yaap: optimizer hash join rejected: residual join filter lowering failed (%zu residuals)",
-				 residuals.size());
+			if (added_col)
+			{
+				output_mappings.clear();
+				output_schema.clear();
+				output_bindings.clear();
+				if (!BuildHashJoinOutputMappings(requested_output_cols, probe_cols, probe_schema,
+						build_cols, build_schema, output_mappings, output_schema, outer_join,
+						mark_output_requested ? &mark_output_ref : nullptr) ||
+					!BuildOrderedOutputBindingsForRefs(requested_output_cols, raw_output_cols, raw_output_bindings, output_bindings))
+				{
+					if (pg_yaap_trace_hooks)
+						elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join output rebuild failed");
+					return false;
+				}
+			}
 		}
-		return false;
+		else
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG,
+					 "pg_yaap: optimizer hash join rejected: residual join filter lowering failed (%zu residuals)",
+					 residuals.size());
+			return false;
+		}
 	}
 	if (pg_yaap_trace_hooks && scalar_residual_join)
 		elog(LOG,
@@ -863,6 +875,16 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
 	out.estimated_groups = 0;
+	if (!deferred_post_join_filters.empty())
+	{
+		if (!ApplyProjectionBackedFilters(std::move(out), deferred_post_join_filters, state, out))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",
+					 deferred_post_join_filters.size());
+			return false;
+		}
+	}
 	return true;
 }
 

@@ -166,10 +166,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             auto &aggregate = static_cast<LogicalAggregate &>(op);
             std::set<BindingKey> child_required;
             for (size_t idx = 0; idx < aggregate.groups.size(); ++idx) {
-                ColumnBinding output_binding{aggregate.group_index, ProjectionIndex{idx}};
-                if (all_outputs_required || ContainsBinding(required, output_binding)) {
-                    CollectExpressionBindings(aggregate.groups[idx].get(), child_required);
-                }
+                CollectExpressionBindings(aggregate.groups[idx].get(), child_required);
             }
             for (size_t idx = 0; idx < aggregate.expressions.size(); ++idx) {
                 ColumnBinding output_binding{aggregate.aggregate_index, ProjectionIndex{idx}};

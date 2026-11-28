@@ -7,6 +7,7 @@ extern "C" {
 #include "catalog/pg_type.h"
 #include "access/relation.h"
 #include "access/htup_details.h"
+#include "access/stratnum.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/nodeFuncs.h"
@@ -435,6 +436,15 @@ std::vector<Aggref *> CollectQueryAggregates(::Query *pg_query) {
     if (pg_query->havingQual != nullptr) {
         CollectAggrefNodesWalker(pg_query->havingQual, &aggrefs);
     }
+    if (pg_query->sortClause != nullptr) {
+        foreach(lc, pg_query->sortClause) {
+            auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+            auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+            if (tle != nullptr && tle->resjunk) {
+                CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+            }
+        }
+    }
     return aggrefs;
 }
 
@@ -606,13 +616,18 @@ std::vector<ProducedOutput> CollectProducedOutputs(LogicalOperator* input) {
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			for (const auto& child : input->children) {
-				auto child_outputs = CollectProducedOutputs(child.get());
+			auto* join = dynamic_cast<LogicalComparisonJoin*>(input);
+			const bool left_only_output = (join != nullptr) &&
+				(join->join_type == JOIN_MARK || join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI);
+			for (size_t child_idx = 0; child_idx < input->children.size(); ++child_idx) {
+				if (left_only_output && child_idx > 0) {
+					continue;
+				}
+				auto child_outputs = CollectProducedOutputs(input->children[child_idx].get());
 				outputs.insert(outputs.end(),
 							   std::make_move_iterator(child_outputs.begin()),
 							   std::make_move_iterator(child_outputs.end()));
 			}
-			auto* join = dynamic_cast<LogicalComparisonJoin*>(input);
 			if (join != nullptr && join->has_mark_index) {
 				outputs.push_back(MakeProducedOutput(
 					ColumnBinding{join->mark_index, ProjectionIndex{0}},
@@ -1270,7 +1285,8 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
     if (input->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         auto* aggregate = static_cast<LogicalAggregate*>(input);
         for (size_t idx = 0; idx < aggregate->groups.size(); ++idx) {
-            if (ExpressionSemanticKey(aggregate->groups[idx].get()) == fingerprint) {
+            if (ExpressionSemanticKey(aggregate->groups[idx].get()) == fingerprint ||
+                (idx < aggregate->raw_group_keys.size() && aggregate->raw_group_keys[idx] == fingerprint)) {
                 auto* source = aggregate->groups[idx].get();
                 auto* source_ref = (source != nullptr && source->type == ExpressionType::BOUND_COLUMN_REF)
                     ? static_cast<BoundColumnRefExpression*>(source)
@@ -1286,7 +1302,8 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
             }
         }
         for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx) {
-            if (ExpressionSemanticKey(aggregate->expressions[idx].get()) == fingerprint) {
+            if (ExpressionSemanticKey(aggregate->expressions[idx].get()) == fingerprint ||
+                (idx < aggregate->raw_aggregate_keys.size() && aggregate->raw_aggregate_keys[idx] == fingerprint)) {
                 auto* source = aggregate->expressions[idx].get();
                 std::string table_name = "agg";
                 std::string column_name = idx < aggregate->aggregate_names.size()
@@ -2148,7 +2165,11 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateAggregate(::Query* pg_que
         if (!tle) {
             throw std::runtime_error("Group reference not found in targetList");
         }
-        aggregate->groups.push_back(TranslateExpression((::Node*)tle->expr));
+        auto group_expr = TranslateExpression((::Node*)tle->expr);
+        const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
+        PromoteScalarSubqueryExpression(group_expr, input, *this);
+        aggregate->groups.push_back(std::move(group_expr));
+        aggregate->raw_group_keys.push_back(raw_group_key);
         aggregate->group_names.push_back(
             tle->resname ? tle->resname : DerivedColumnName(aggregate->groups.back().get(), aggregate->group_names.size()));
     }
@@ -2157,11 +2178,13 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateAggregate(::Query* pg_que
 	std::set<std::string> aggregate_fingerprints;
     for (auto *aggref : aggrefs) {
 		auto aggregate_expr = TranslateExpression(reinterpret_cast<::Node *>(aggref));
-		const std::string fingerprint = ExpressionSemanticKey(aggregate_expr.get());
-		if (!aggregate_fingerprints.insert(fingerprint).second) {
+		const std::string raw_fingerprint = ExpressionSemanticKey(aggregate_expr.get());
+		if (!aggregate_fingerprints.insert(raw_fingerprint).second) {
 			continue;
 		}
+        PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
 		aggregate->expressions.push_back(std::move(aggregate_expr));
+        aggregate->raw_aggregate_keys.push_back(raw_fingerprint);
         aggregate->aggregate_names.push_back(
             DerivedColumnName(aggregate->expressions.back().get(), aggregate->aggregate_names.size()));
     }
@@ -2186,8 +2209,8 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateHaving(::Query* pg_query,
     if (!having_expr) {
         throw std::runtime_error("Failed to translate HAVING condition");
     }
-    PromoteScalarSubqueryExpression(having_expr, input, *this);
     having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));
+    PromoteScalarSubqueryExpression(having_expr, input, *this);
     having_filter->expressions.push_back(std::move(having_expr));
     having_filter->children.push_back(std::move(input));
     PropagateUnaryCardinality(*having_filter);
@@ -2261,6 +2284,15 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateWindow(::Query* pg_query,
             throw std::runtime_error("Window order reference not found in targetList");
         }
         OrderByNode order_node;
+        order_node.nulls_first = sgc->nulls_first;
+        if (OidIsValid(sgc->sortop)) {
+            Oid opfamily = InvalidOid;
+            Oid opcintype = InvalidOid;
+            CompareType cmptype = COMPARE_INVALID;
+            if (get_ordering_op_properties(sgc->sortop, &opfamily, &opcintype, &cmptype)) {
+                order_node.ascending = (cmptype == COMPARE_LT);
+            }
+        }
         order_node.expression = TranslateExpression((::Node*)tle->expr);
         if (!order_node.expression) {
             throw std::runtime_error("Failed to translate window order expression");
@@ -2293,8 +2325,8 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateProjection(::Query* pg_qu
         if (!proj_expr) {
             throw std::runtime_error("Failed to translate projection expression");
         }
-        PromoteScalarSubqueryExpression(proj_expr, input, *this);
         proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
+        PromoteScalarSubqueryExpression(proj_expr, input, *this);
         projection->expressions.push_back(std::move(proj_expr));
         projection->output_names.push_back(
             te->resname ? te->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
@@ -2385,6 +2417,15 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateOrder(::Query* pg_query,
         }
 
         OrderByNode order_node;
+        order_node.nulls_first = sgc->nulls_first;
+        if (OidIsValid(sgc->sortop)) {
+            Oid opfamily = InvalidOid;
+            Oid opcintype = InvalidOid;
+            CompareType cmptype = COMPARE_INVALID;
+            if (get_ordering_op_properties(sgc->sortop, &opfamily, &opcintype, &cmptype)) {
+                order_node.ascending = (cmptype == COMPARE_LT);
+            }
+        }
         if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression)) {
             order_node.expression = TranslateExpression((::Node*)tle->expr);
             if (!order_node.expression) {

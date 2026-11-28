@@ -165,7 +165,11 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			int64_t value;
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
 			if (col.type_oid == NUMERICOID)
-                return NumericGetDatum(int64_div_fast_to_numeric(value, 0));
+				return NumericGetDatum(int64_div_fast_to_numeric(value, 0));
+			if (col.type_oid == FLOAT8OID)
+				return Float8GetDatum(static_cast<double>(value));
+			if (col.type_oid == FLOAT4OID)
+				return Float4GetDatum(static_cast<float>(value));
 			if (col.type_oid == BOOLOID)
 				return BoolGetDatum(value != 0);
 			if (col.type_oid == INT2OID)
@@ -207,15 +211,30 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			const bool is_wide = (layout_col != nullptr && layout_col->kind == TdcColumnKind::INT128) ||
 				(layout_agg != nullptr &&
 				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC || layout_agg->kind == TdcAggKind::AVG_NUMERIC));
+			Numeric num_val = nullptr;
 			if (is_wide)
 			{
 				NumericWideInt value;
 				std::memcpy(&value, row_ptr + offset, sizeof(value));
-				return NumericGetDatum(WideIntToNumeric(value, scale));
+				num_val = WideIntToNumeric(value, scale);
 			}
-			int64_t value;
-			std::memcpy(&value, row_ptr + offset, sizeof(value));
-			return NumericGetDatum(int64_div_fast_to_numeric(value, scale));
+			else
+			{
+				int64_t value;
+				std::memcpy(&value, row_ptr + offset, sizeof(value));
+				num_val = int64_div_fast_to_numeric(value, scale);
+			}
+			if (col.type_oid == FLOAT8OID)
+				return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
+			if (col.type_oid == FLOAT4OID)
+				return DirectFunctionCall1(numeric_float4, NumericGetDatum(num_val));
+			if (col.type_oid == INT8OID)
+				return DirectFunctionCall1(numeric_int8, NumericGetDatum(num_val));
+			if (col.type_oid == INT4OID)
+				return DirectFunctionCall1(numeric_int4, NumericGetDatum(num_val));
+			if (col.type_oid == INT2OID)
+				return DirectFunctionCall1(numeric_int2, NumericGetDatum(num_val));
+			return NumericGetDatum(num_val);
 		}
 		case ColumnDecodeKind::NONE:
 			elog(ERROR, "pg_yaap: output column decode_kind=NONE invalid for sink");
@@ -1042,9 +1061,9 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 		elog(ERROR, "pg_yaap: EmitGlobalTdcToDest invoked before TDC finalized");
 
 	const uint16_t natts = schema->n_columns;
-	if (tupdesc_ == nullptr || natts > tupdesc_->natts)
-		elog(ERROR, "pg_yaap: output schema has %u columns but tupdesc has %d",
-		     natts, tupdesc_ != nullptr ? tupdesc_->natts : 0);
+	if (tupdesc_ == nullptr)
+		elog(ERROR, "pg_yaap: output tupdesc is null");
+	const uint16_t emit_natts = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
 
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
 
@@ -1066,7 +1085,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
             ++seen;
             MemoryContext old = MemoryContextSwitchTo(row_context);
             ExecClearTuple(slot);
-            for (uint16_t c = 0; c < natts; ++c) {
+            for (uint16_t c = 0; c < emit_natts; ++c) {
                 auto col = schema->columns[c];
                 col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;
 				slot->tts_isnull[c] = TupleDataLayoutColumnIsNull(layout, row, c);
@@ -1135,7 +1154,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 
 		MemoryContext old = MemoryContextSwitchTo(row_context);
 		ExecClearTuple(slot);
-		for (uint16_t c = 0; c < natts; ++c)
+		for (uint16_t c = 0; c < emit_natts; ++c)
 		{
 			ColumnSchema col = schema->columns[c];
 			col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;

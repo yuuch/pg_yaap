@@ -201,6 +201,8 @@ public:
     std::vector<std::unique_ptr<Expression>> expressions;
     std::vector<std::string> group_names;
     std::vector<std::string> aggregate_names;
+    std::vector<std::string> raw_group_keys;
+    std::vector<std::string> raw_aggregate_keys;
     LogicalAggregate(TableIndex group_index, TableIndex aggregate_index)
         : LogicalOperator(LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY),
           group_index(group_index), aggregate_index(aggregate_index) {}
@@ -255,6 +257,8 @@ public:
 class OrderByNode {
 public:
     std::unique_ptr<Expression> expression;
+    bool ascending = true;
+    bool nulls_first = false;
 };
 
 // LogicalOrder represents ORDER BY clause

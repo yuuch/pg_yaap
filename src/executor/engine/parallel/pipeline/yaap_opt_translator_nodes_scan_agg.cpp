@@ -248,6 +248,50 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		}
 	}
 
+	/* Remap child.final_sort_keys across this projection; preserve any resjunk sort keys
+	 * not directly projected by appending them to hidden_passthrough. */
+	std::vector<SortKeyDesc> remapped_sort_keys = child.final_sort_keys;
+	if (!remapped_sort_keys.empty())
+	{
+		for (SortKeyDesc &sk : remapped_sort_keys)
+		{
+			if (sk.col_idx >= child.cols.size())
+				continue;
+			const ColumnRef &sort_ref = child.cols[sk.col_idx];
+			uint16_t mapped_idx = UINT16_MAX;
+			for (size_t out_i = 0; out_i < selected_select_list.size(); ++out_i)
+			{
+				const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(selected_select_list[out_i]);
+				if (col_expr == nullptr)
+					continue;
+				ColumnRef in_ref{};
+				const ColumnSchema *in_col = nullptr;
+				if (LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, in_ref, in_col) &&
+					SameColumnRef(in_ref, sort_ref))
+				{
+					mapped_idx = static_cast<uint16_t>(out_i);
+					break;
+				}
+			}
+			if (mapped_idx == UINT16_MAX)
+			{
+				size_t hp_idx = hidden_passthrough.size();
+				for (size_t h = 0; h < hidden_passthrough.size(); ++h)
+				{
+					if (SameColumnRef(hidden_passthrough[h], sort_ref))
+					{
+						hp_idx = h;
+						break;
+					}
+				}
+				if (hp_idx == hidden_passthrough.size())
+					hidden_passthrough.push_back(sort_ref);
+				mapped_idx = static_cast<uint16_t>(selected_select_list.size() + hp_idx);
+			}
+			sk.col_idx = mapped_idx;
+		}
+	}
+
 	if (hidden_passthrough.empty() &&
 		selected_select_list.size() == projection.select_list.size() &&
 		TryBuildPureProjection(projection, projection.children[0].get(), selected_select_list, required_output_cols, child, out))
@@ -257,8 +301,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	std::vector<ProjectExprDesc> expr_descs;
 	std::vector<char> string_consts;
 	std::vector<ColumnSchema> out_schema;
-	uint8_t next_int64_slot = NextFreeInt64Slot(child.schema);
-	uint8_t next_string_slot = NextFreeStringSlot(child.schema);
+	uint8_t next_slot = NextFreeSlot(child.schema);
 	for (Expression *expr : selected_select_list)
 	{
 		const uint16_t first_step_idx = static_cast<uint16_t>(steps.size());
@@ -287,8 +330,9 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 							 child.cols[j].attno);
 				}
 				if (expr->type == ExpressionType::BOUND_FUNCTION)
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s",
-						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str());
+					elog(LOG, "pg_yaap: optimizer projection rejected: schema infer failed fn=%s children=%zu",
+						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str(),
+						 static_cast<const BoundFunctionExpression *>(expr)->children.size());
 				else if (expr->type == ExpressionType::BOUND_AGGREGATE)
 					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed agg=%s",
 						 static_cast<const BoundAggregateExpression *>(expr)->function_name.c_str());
@@ -298,12 +342,13 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			}
 			return false;
 		}
-		if (expr->type == ExpressionType::BOUND_FUNCTION)
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		if (expect_string)
 		{
-			lowered = LowerProjectionStringExpr(expr, steps, string_consts, next_int64_slot, next_string_slot, child.cols, child.schema, result_slot);
+			lowered = LowerProjectionStringExpr(expr, steps, string_consts, next_slot, child.cols, child.schema, result_slot);
 		}
 		if (!lowered)
-			lowered = LowerOptimizerExpr(expr, steps, next_int64_slot, child.cols, child.schema, nullptr, result_scale, result_slot);
+			lowered = LowerOptimizerExpr(expr, steps, next_slot, child.cols, child.schema, nullptr, result_scale, result_slot, false, &string_consts);
 		if (!lowered)
 		{
 			if (pg_yaap_trace_hooks)
@@ -324,8 +369,9 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 							 child.cols[j].attno);
 				}
 				if (expr->type == ExpressionType::BOUND_FUNCTION)
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s",
-						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str());
+					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s children=%zu",
+						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str(),
+						 static_cast<const BoundFunctionExpression *>(expr)->children.size());
 				else if (expr->type == ExpressionType::BOUND_AGGREGATE)
 					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed agg=%s",
 						 static_cast<const BoundAggregateExpression *>(expr)->function_name.c_str());
@@ -477,7 +523,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 				 out.cols[i].varno,
 				 out.cols[i].attno);
 	}
-	out.final_sort_keys = std::move(child.final_sort_keys);
+	out.final_sort_keys = std::move(remapped_sort_keys);
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
 	out.estimated_groups = child.estimated_groups;
@@ -566,11 +612,35 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	std::vector<FilterExprDesc> filter_exprs;
 	std::vector<FilterStep> filter_steps;
 	std::vector<char> filter_string_consts;
+	std::vector<Expression *> deferred_scan_filters;
 	if (!LowerScanFilters(filters, &scan.outputs, all_cols, ordered_cols, filter_inputs, filter_exprs, filter_steps, filter_string_consts))
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer scan rejected: filter lowering failed n_filters=%zu", filters.size());
-		return false;
+		filter_inputs.clear();
+		filter_exprs.clear();
+		filter_steps.clear();
+		filter_string_consts.clear();
+		deferred_scan_filters = filters;
+		/* Ensure all columns referenced by deferred filters are emitted by the scan. */
+		std::vector<ColumnRef> filter_refs;
+		for (Expression *filter_expr : deferred_scan_filters)
+			CollectReferencedColumns(filter_expr, filter_refs);
+		for (const ColumnRef &fref : filter_refs)
+		{
+			bool present = false;
+			for (const ColumnRef &vc : visible_cols)
+				if (SameColumnRef(vc, fref)) { present = true; break; }
+			if (present)
+				continue;
+			for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
+			{
+				if (SameColumnRef(all_cols[i], fref))
+				{
+					visible_cols.push_back(all_cols[i]);
+					visible_schema.push_back(ordered_cols[i]);
+					break;
+				}
+			}
+		}
 	}
 
 	dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(visible_schema, state->runtime_dsa);
@@ -632,6 +702,15 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
 	out.estimated_groups = 0;
+	if (!deferred_scan_filters.empty())
+	{
+		if (!ApplyProjectionBackedFilters(std::move(out), deferred_scan_filters, state, out))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer scan rejected: projection-backed filter lowering failed n_filters=%zu", deferred_scan_filters.size());
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -669,7 +748,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 	}
 	AggBuildState agg_state;
 	TupleDataLayoutInit(&agg_state.hash_layout);
-	uint8_t next_int64_slot = NextFreeInt64Slot(child.schema);
+	uint8_t next_slot = NextFreeSlot(child.schema);
 	for (Expression *expr : agg.expressions)
 	{
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
@@ -686,8 +765,9 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 										child.schema,
 										agg_state.project_steps,
 										agg_state.project_exprs,
+										agg_state.project_string_consts,
 										agg_state.materialized_exprs,
-										next_int64_slot,
+										next_slot,
 										desc,
 										kind,
 										numeric_scale,
@@ -711,16 +791,16 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		if (kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			++distinct_agg_count;
 	}
-	if (distinct_agg_count > 1)
+	if (distinct_agg_count > pg_yaap::pipeline::kHashAggMaxDistinctAggs)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: multiple COUNT(DISTINCT) aggregates not yet supported");
+			elog(LOG, "pg_yaap: optimizer agg rejected: too many COUNT(DISTINCT) aggregates (%zu > %u)",
+				 distinct_agg_count, static_cast<unsigned>(pg_yaap::pipeline::kHashAggMaxDistinctAggs));
 		return false;
 	}
 
 	std::vector<ColumnRef> effective_cols = child.cols;
 	std::vector<ColumnSchema> effective_schema = child.schema;
-	uint8_t next_string_slot = NextFreeStringSlot(child.schema);
 
 	std::vector<ColumnRef> group_cols;
 	group_cols.reserve(agg.groups.size());
@@ -778,14 +858,14 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		const uint16_t first_step_idx = static_cast<uint16_t>(agg_state.project_steps.size());
 		uint8_t result_slot = 0;
 		bool lowered = false;
-		if (group_expr != nullptr && group_expr->type == ExpressionType::BOUND_FUNCTION)
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		if (expect_string)
 		{
 			lowered = LowerProjectionStringExpr(
 				group_expr,
 				agg_state.project_steps,
 				agg_state.project_string_consts,
-				next_int64_slot,
-				next_string_slot,
+				next_slot,
 				child.cols,
 				child.schema,
 				result_slot);
@@ -795,13 +875,14 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 			lowered = LowerOptimizerExpr(
 				group_expr,
 				agg_state.project_steps,
-				next_int64_slot,
+				next_slot,
 				child.cols,
 				child.schema,
 				&agg_state.materialized_exprs,
 				result_scale,
 				result_slot,
-				true);
+				true,
+				&agg_state.project_string_consts);
 		}
 		if (!lowered)
 		{

@@ -249,10 +249,17 @@ public:
 class PhysicalOrderBy : public PhysicalOperator {
 public:
     std::vector<Expression*> orders;
+    std::vector<bool> ascending;
+    std::vector<bool> nulls_first;
 
-    PhysicalOrderBy(std::vector<Expression*> orders, size_t estimated_cardinality)
+    PhysicalOrderBy(std::vector<Expression*> orders,
+                    size_t estimated_cardinality,
+                    std::vector<bool> ascending = {},
+                    std::vector<bool> nulls_first = {})
         : PhysicalOperator(PhysicalOperatorType::ORDER_BY, estimated_cardinality),
-          orders(std::move(orders)) {}
+          orders(std::move(orders)),
+          ascending(std::move(ascending)),
+          nulls_first(std::move(nulls_first)) {}
 };
 
 } // namespace yaap
