@@ -14,6 +14,7 @@ extern bool pg_yaap_trace_execution_path;
 #include "parallel/pipeline/tuple_data_ops.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "buffer_manager/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
 namespace pg_yaap {
@@ -68,36 +69,58 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 {
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: delim segment descriptor missing")));
-	if (pg_atomic_read_u32(&segment->state) ==
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
+		segment->generation};
+	auto *buffer_state = ResolveBufferState(ctx);
+	for (uint32_t attempt = 0; attempt < 1000; ++attempt)
 	{
-		if (ctx.control == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: delim spill control missing")));
-		buffer::YaapSpillStore spill(ctx.mcxt);
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-			segment->spill_extent.file_name);
-		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
-			segment->generation};
-		if (!buffer::YaapSharedSegmentReload(ctx.dsa, ResolveBufferState(ctx), handle,
-			arena_dp, &spill, segment->spill_extent))
+		const uint32_t cur_state = pg_atomic_read_u32(&segment->state);
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
-			for (uint32_t retry = 0; retry < 1000; ++retry)
+			if (ctx.control == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: delim spill control missing")));
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
+				segment->spill_extent.file_name);
+			if (buffer::YaapSharedSegmentReload(ctx.dsa, buffer_state, handle,
+				arena_dp, &spill, segment->spill_extent))
+				break;
+			if (buffer_state != nullptr && ctx.control != nullptr)
 			{
-				const uint32_t state = pg_atomic_read_u32(&segment->state);
-				if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-					break;
-				if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) &&
-					state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-					ereport(ERROR, (errmsg("pg_yaap: delim segment reload entered invalid state")));
-				pg_usleep(100L);
+				bool freed = false;
+				if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+						ctx.control->shared_segment_arena_root) > 0)
+					freed = true;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, buffer_state,
+						ctx.control->large_shared_segment_arena_root) > 0)
+					freed = true;
+				if (freed)
+					continue;
 			}
 		}
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		const uint32_t after_state = pg_atomic_read_u32(&segment->state);
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			break;
+		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
+			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
+			pg_usleep(100L);
+			continue;
 		}
+		ereport(ERROR, (errmsg("pg_yaap: delim segment reload entered invalid state")));
+	}
+	if (pg_atomic_read_u32(&segment->state) ==
+		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+	{
+		buffer::YaapSharedSegmentSeal(segment);
+		buffer::YaapSharedSegmentPublish(segment);
 	}
 	if (pg_atomic_read_u32(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
@@ -172,18 +195,34 @@ PhysicalDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 	if (state->payload == nullptr || state->partitions == nullptr || state->partition_count == 0)
 		elog(ERROR, "pg_yaap: delim scan source payload not initialized");
 
-	TupleDataCollection *first_tdc = ResolveTdc(ctx.dsa, state->partitions[0].tdc_dp);
-	if (first_tdc != nullptr)
-		state->layout = ResolveLayout(ctx.dsa, first_tdc->layout_dp);
-	else if (state->partitions[0].segment_backed &&
-		DsaPointerIsValid(state->partitions[0].segment_first_desc_dp))
+	state->layout_dp = state->payload->layout_dp;
+	state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
+	if (state->layout == nullptr)
 	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, state->partitions[0].segment_first_desc_dp));
-		EnsureDelimSegmentResident(ctx, state->partitions[0].segment_arena_dp, segment);
-		state->layout = segment != nullptr && DsaPointerIsValid(segment->payload_dp)
-			? ResolveLayout(ctx.dsa, static_cast<TupleDataCollection *>(
-				dsa_get_address(ctx.dsa, segment->payload_dp))->layout_dp) : nullptr;
+		if (state->partitions[0].segment_backed &&
+			DsaPointerIsValid(state->partitions[0].segment_first_desc_dp))
+		{
+			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, state->partitions[0].segment_first_desc_dp));
+			EnsureDelimSegmentResident(ctx, state->partitions[0].segment_arena_dp, segment);
+			TupleDataCollection *seg_tdc = segment != nullptr && DsaPointerIsValid(segment->payload_dp)
+				? ResolveTdc(ctx.dsa, segment->payload_dp)
+				: nullptr;
+			if (seg_tdc != nullptr)
+			{
+				state->layout_dp = seg_tdc->layout_dp;
+				state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
+			}
+		}
+		else if (!state->partitions[0].segment_backed)
+		{
+			TupleDataCollection *first_tdc = ResolveTdc(ctx.dsa, state->partitions[0].tdc_dp);
+			if (first_tdc != nullptr)
+			{
+				state->layout_dp = first_tdc->layout_dp;
+				state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
+			}
+		}
 	}
 	if (state->layout == nullptr)
 		elog(ERROR, "pg_yaap: delim scan source layout missing");
@@ -227,11 +266,13 @@ PhysicalDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		}
 		if (local.tdc == nullptr || local.source_cursor >= local.row_count)
 		{
+			local.ResetReload();
 			const uint32_t claimed = pg_atomic_fetch_add_u32(&global.payload->source_partition_next, 1);
 			if (claimed >= global.partition_count)
 				break;
 			local.source_partition = claimed;
 			local.source_cursor = 0;
+			local.row_count = 0;
 			local.tdc = nullptr;
 			local.segment_desc_dp = InvalidDsaPointer;
 			local.segment_row_cursor = 0;
@@ -240,7 +281,31 @@ PhysicalDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 				local.segment_desc_dp = global.partitions[claimed].segment_first_desc_dp;
 			else
 			{
-				local.tdc = ResolveTdc(ctx.dsa, global.partitions[claimed].tdc_dp);
+				HashAggPartition &part = global.partitions[claimed];
+				local.tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				if (local.tdc == nullptr &&
+					DsaPointerIsValid(part.flat_spill_extent_dp) &&
+					ctx.control != nullptr)
+				{
+					auto *extent = static_cast<buffer::YaapSpillExtent *>(
+						dsa_get_address(ctx.dsa, part.flat_spill_extent_dp));
+					if (extent != nullptr)
+					{
+						local.reload_mcxt = AllocSetContextCreate(ctx.mcxt,
+							"DelimFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+						buffer::YaapSpillStore spill(local.reload_mcxt);
+						spill.AttachSharedFileSet(&ctx.control->spill_fileset,
+							"pg_yaap_flatagg_read");
+						local.reloaded_tdc = buffer::YaapSegmentedTdcReload(
+							*extent, &spill, local.reload_mcxt, global.layout_dp);
+						spill.DeleteSharedFile(extent->file_name);
+						if (local.reloaded_tdc != nullptr)
+							local.reloaded_tdc->finalized = true;
+						local.tdc = local.reloaded_tdc;
+					}
+					dsa_free(ctx.dsa, part.flat_spill_extent_dp);
+					part.flat_spill_extent_dp = InvalidDsaPointer;
+				}
 				if (local.tdc == nullptr)
 					elog(ERROR, "pg_yaap: delim scan partition payload missing");
 				if (!local.tdc->finalized)
@@ -251,23 +316,41 @@ PhysicalDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 
 		if (DsaPointerIsValid(local.segment_desc_dp))
 		{
+			HashAggPartition &part = global.partitions[local.source_partition];
 			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, local.segment_desc_dp));
-			EnsureDelimSegmentResident(ctx, global.partitions[local.source_partition].segment_arena_dp,
-				segment);
+			EnsureDelimSegmentResident(ctx, part.segment_arena_dp, segment);
 			auto *segment_tdc = static_cast<TupleDataCollection *>(
 				dsa_get_address(ctx.dsa, segment->payload_dp));
 			const uint32_t segment_rows = pg_atomic_read_u32(&segment_tdc->row_count);
+			buffer::YaapSharedSegmentReadLease lease;
+			const buffer::YaapSegmentHandle handle{segment->arena_id,
+				segment->segment_id, segment->generation};
+			if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa, part.segment_arena_dp,
+				handle, &lease))
+				ereport(ERROR, (errmsg("pg_yaap: delim segment read lease failed")));
+			PG_TRY();
+			{
+				while (local.segment_row_cursor < segment_rows &&
+					   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+				{
+					const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
+						local.segment_row_cursor++);
+					Gather(global.layout, segment_tdc, row, out, out.count++);
+				}
+			}
+			PG_CATCH();
+			{
+				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
 			if (local.segment_row_cursor >= segment_rows)
 			{
 				local.segment_desc_dp = segment->chain_next_dp;
 				local.segment_row_cursor = 0;
-				continue;
 			}
-			const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
-				local.segment_row_cursor++);
-			Gather(global.layout, segment_tdc, row, out, out.count);
-			++out.count;
 			continue;
 		}
 

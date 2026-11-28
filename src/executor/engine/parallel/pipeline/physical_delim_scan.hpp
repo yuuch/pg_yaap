@@ -3,6 +3,7 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/dsa.h"
+#include "utils/memutils.h"
 }
 
 #include "parallel/pipeline/aggregate_hash_table.hpp"
@@ -18,12 +19,23 @@ class DelimScanGlobalSourceState final : public GlobalSourceState {
 public:
 	HashAggSharedPayload *payload = nullptr;
 	HashAggPartition     *partitions = nullptr;
+	dsa_pointer           layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;
 	uint32_t              partition_count = 0;
 };
 
 class DelimScanLocalSourceState final : public LocalSourceState {
 public:
+	~DelimScanLocalSourceState() override { ResetReload(); }
+
+	void ResetReload() {
+		if (reload_mcxt != nullptr) {
+			MemoryContextDelete(reload_mcxt);
+			reload_mcxt = nullptr;
+			reloaded_tdc = nullptr;
+		}
+	}
+
 	uint32_t            source_partition = UINT32_MAX;
 	uint32_t            source_cursor = 0;
 	uint32_t            row_count = 0;
@@ -31,6 +43,8 @@ public:
 	dsa_pointer         segment_desc_dp = InvalidDsaPointer;
 	uint32_t            segment_row_cursor = 0;
 	bool                segment_backed = false;
+	MemoryContext       reload_mcxt = nullptr;
+	TupleDataCollection *reloaded_tdc = nullptr;
 };
 
 class PhysicalDelimScan final : public PhysicalOperator {

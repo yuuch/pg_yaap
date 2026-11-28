@@ -1032,9 +1032,14 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 			buffer::YaapSpillExtent extent{};
 			const buffer::YaapSegmentHandle handle{segment->arena_id,
 				segment->segment_id, segment->generation};
+			const dsa_pointer old_payload_dp = segment->payload_dp;
 			if (buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
 				part.segment_arena_dp, &spill, &extent))
+			{
+				if (part.tdc_dp == old_payload_dp)
+					part.tdc_dp = InvalidDsaPointer;
 				evicted_any = true;
+			}
 			else
 				spilled_all = false;
 		}
@@ -2223,6 +2228,7 @@ PhysicalHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 		if (!DsaPointerIsValid(state->shared_payload_dp))
 			state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashAggSharedPayload));
 		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
+		state->payload->layout_dp = state->layout_dp;
 		state->payload->partition_count = state->partition_count;
 		state->payload->partition_mask = state->partition_count - 1u;
 		state->payload->max_groups = state->max_groups;
@@ -3753,9 +3759,12 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 						const buffer::YaapSegmentHandle handle{segment->arena_id,
 							segment->segment_id, segment->generation};
 						buffer::YaapSpillExtent extent{};
+						const dsa_pointer old_payload_dp = segment->payload_dp;
 						if (!buffer::YaapSharedSegmentSpill(global.dsa, buffer_state, handle,
 							part.segment_arena_dp, &spill, &extent))
 							ereport(ERROR, (errmsg("pg_yaap: hash aggregate global segment spill failed")));
+						if (part.tdc_dp == old_payload_dp)
+							part.tdc_dp = InvalidDsaPointer;
 					}
 					desc_dp = next_dp;
 				}

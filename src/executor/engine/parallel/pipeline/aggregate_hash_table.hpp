@@ -128,6 +128,7 @@ struct HashAggSharedPayload
 	uint16_t    distinct_agg_count;
 	uint16_t    distinct_agg_indices[kHashAggMaxDistinctAggs];
 	pg_atomic_uint32 source_partition_next;
+	dsa_pointer layout_dp;      /* TupleDataLayout for grouped output rows */
 	dsa_pointer partitions_dp;  /* HashAggPartition[partition_count] */
 	dsa_pointer distinct_layout_dp; /* TupleDataLayout for COUNT(DISTINCT) #0, optional */
 	dsa_pointer distinct_partitions_dp; /* HashAggPartition[partition_count] #0, optional */
