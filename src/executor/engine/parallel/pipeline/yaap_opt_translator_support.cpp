@@ -249,6 +249,42 @@ AnalyzeOrderByNode(const PhysicalOrderBy &order, SupportContext &ctx)
 	return AnalyzeChildren(order, ctx, 1);
 }
 
+static OptimizerPlanSupportStatus
+AnalyzeDistinctNode(const PhysicalDistinct &distinct, SupportContext &ctx)
+{
+	if (distinct.children.size() != 1 || distinct.children[0] == nullptr)
+		return MakeSupportError(ctx, "DISTINCT expects one child");
+	for (Expression *expr : distinct.expressions)
+	{
+		if (expr == nullptr)
+			return MakeSupportError(ctx, "DISTINCT expression is null");
+		OptimizerPlanSupportStatus status = RequireNoConsumerAggregates(expr, ctx, "DISTINCT expression");
+		if (!status.supported)
+			return status;
+	}
+	return AnalyzeChildren(distinct, ctx, 1);
+}
+
+static OptimizerPlanSupportStatus
+AnalyzeSetOperationNode(const PhysicalSetOperation &setop, SupportContext &ctx)
+{
+	if (setop.setop_type != yaap::SetOperationType::UNION || !setop.all)
+		return MakeSupportError(ctx, "only UNION ALL physical set operations are supported");
+	if (setop.outputs.empty())
+		return MakeSupportError(ctx, "SET_OPERATION missing output bindings");
+	return AnalyzeChildren(setop, ctx, 2);
+}
+
+static OptimizerPlanSupportStatus
+AnalyzeWindowNode(const PhysicalWindow &window, SupportContext &ctx)
+{
+	if (window.children.size() != 1 || window.children[0] == nullptr)
+		return MakeSupportError(ctx, "WINDOW expects one child");
+	if (window.window_exprs.empty() && window.function_names.empty())
+		return MakeSupportError(ctx, "WINDOW has no window functions");
+	return AnalyzeChildren(window, ctx, 1);
+}
+
 OptimizerPlanSupportStatus
 AnalyzeOptimizerPlanNode(const PhysicalOperator &op, SupportContext &ctx)
 {
@@ -262,6 +298,12 @@ AnalyzeOptimizerPlanNode(const PhysicalOperator &op, SupportContext &ctx)
 			return AnalyzeLimitNode(static_cast<const PhysicalLimit &>(op), ctx);
 		case PhysicalOperatorType::PROJECTION:
 			return AnalyzeProjectionNode(static_cast<const PhysicalProjection &>(op), ctx);
+		case PhysicalOperatorType::DISTINCT:
+			return AnalyzeDistinctNode(static_cast<const PhysicalDistinct &>(op), ctx);
+		case PhysicalOperatorType::SET_OPERATION:
+			return AnalyzeSetOperationNode(static_cast<const PhysicalSetOperation &>(op), ctx);
+		case PhysicalOperatorType::WINDOW:
+			return AnalyzeWindowNode(static_cast<const PhysicalWindow &>(op), ctx);
 		case PhysicalOperatorType::HASH_JOIN:
 			return AnalyzeHashJoinNode(static_cast<const PhysicalHashJoin &>(op), ctx);
 		case PhysicalOperatorType::CROSS_PRODUCT:

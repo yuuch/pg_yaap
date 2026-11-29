@@ -131,26 +131,48 @@ public:
           limit_count(limit_count), limit_offset(limit_offset) {}
 };
 
+struct PhysicalWindowExpr {
+    std::string function_name;
+    Oid fn_oid = InvalidOid;
+    Oid return_type_oid = InvalidOid;
+    std::string output_name;
+    std::vector<Expression*> args;
+    WindowFrameMode frame_mode = WindowFrameMode::RANGE;
+    WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+    WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+    int64_t start_offset = 0;
+    int64_t end_offset = 0;
+};
+
 class PhysicalWindow : public PhysicalOperator {
 public:
     TableIndex table_index;
     std::vector<std::string> function_names;
     std::vector<std::string> output_names;
+    std::vector<PhysicalWindowExpr> window_exprs;
     std::vector<Expression*> partitions;
     std::vector<Expression*> orders;
+    std::vector<bool> order_ascending;
+    std::vector<bool> order_nulls_first;
 
     PhysicalWindow(TableIndex table_index,
                    std::vector<std::string> function_names,
                    std::vector<std::string> output_names,
+                   std::vector<PhysicalWindowExpr> window_exprs,
                    std::vector<Expression*> partitions,
                    std::vector<Expression*> orders,
+                   std::vector<bool> order_ascending,
+                   std::vector<bool> order_nulls_first,
                    size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::WINDOW, estimated_cardinality),
           table_index(table_index),
           function_names(std::move(function_names)),
           output_names(std::move(output_names)),
+          window_exprs(std::move(window_exprs)),
           partitions(std::move(partitions)),
-          orders(std::move(orders)) {}
+          orders(std::move(orders)),
+          order_ascending(std::move(order_ascending)),
+          order_nulls_first(std::move(order_nulls_first)) {}
 };
 
 class PhysicalCrossProduct : public PhysicalOperator {

@@ -697,6 +697,25 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         return group_idx;
     };
 
+    const bool originally_ungrouped = aggregate->groups.empty();
+    std::set<std::pair<size_t, size_t>> ungrouped_count_bindings;
+    if (originally_ungrouped) {
+        for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx) {
+            if (!aggregate->expressions[idx] ||
+                aggregate->expressions[idx]->type != ExpressionType::BOUND_AGGREGATE) {
+                continue;
+            }
+            auto* agg_expr = static_cast<BoundAggregateExpression*>(aggregate->expressions[idx].get());
+            std::string lower_name = agg_expr->function_name;
+            for (char& ch : lower_name) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (lower_name == "count") {
+                ungrouped_count_bindings.insert({aggregate->aggregate_index.index, idx});
+            }
+        }
+    }
+
     for (size_t idx = 0; idx < correlations.size(); ++idx) {
         auto delim_ref = std::make_unique<BoundColumnRefExpression>(
             delim_bindings[idx],
@@ -716,6 +735,33 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         condition->children.push_back(std::move(correlations[idx].outer));
         condition->children.push_back(std::move(group_ref));
         AppendUniqueFilter(join->conditions, std::move(condition));
+    }
+
+    if (!ungrouped_count_bindings.empty()) {
+        std::vector<LogicalProjection*> proj_chain;
+        LogicalOperator* cur = plan->children[1].get();
+        while (cur && cur->type == LogicalOperatorType::LOGICAL_PROJECTION && cur->children.size() == 1) {
+            proj_chain.push_back(static_cast<LogicalProjection*>(cur));
+            cur = cur->children[0].get();
+        }
+        std::set<std::pair<size_t, size_t>> exposed = ungrouped_count_bindings;
+        for (auto it = proj_chain.rbegin(); it != proj_chain.rend(); ++it) {
+            LogicalProjection* proj = *it;
+            std::set<std::pair<size_t, size_t>> next_exposed;
+            for (size_t p = 0; p < proj->expressions.size(); ++p) {
+                if (proj->expressions[p] &&
+                    proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
+                    auto* cr = static_cast<BoundColumnRefExpression*>(proj->expressions[p].get());
+                    if (exposed.count({cr->binding.table_index.index, cr->binding.column_index.index})) {
+                        next_exposed.insert({proj->table_index.index, p});
+                    }
+                }
+            }
+            exposed = std::move(next_exposed);
+        }
+        for (const auto& b : exposed) {
+            zero_on_null_count_bindings_.insert(b);
+        }
     }
 
     join->dependent = false;
@@ -1360,10 +1406,108 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
     }
 }
 
+void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) {
+    if (!op || zero_on_null_count_bindings_.empty()) {
+        return;
+    }
+    auto wrap_expr = [&](auto&& self, std::unique_ptr<Expression>& expr) -> void {
+        if (!expr) {
+            return;
+        }
+        if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
+            auto* cr = static_cast<BoundColumnRefExpression*>(expr.get());
+            if (zero_on_null_count_bindings_.count(
+                    {cr->binding.table_index.index, cr->binding.column_index.index})) {
+                auto coalesce = std::make_unique<BoundFunctionExpression>("coalesce", InvalidOid);
+                coalesce->children.push_back(std::move(expr));
+                coalesce->children.push_back(std::make_unique<BoundConstantExpression>("0", false));
+                expr = std::move(coalesce);
+            }
+            return;
+        }
+        switch (expr->type) {
+            case ExpressionType::BOUND_FUNCTION: {
+                auto* fn = static_cast<BoundFunctionExpression*>(expr.get());
+                for (auto& ch : fn->children) {
+                    self(self, ch);
+                }
+                break;
+            }
+            case ExpressionType::BOUND_AGGREGATE: {
+                auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
+                for (auto& ch : agg->children) {
+                    self(self, ch);
+                }
+                break;
+            }
+            case ExpressionType::BOUND_CONJUNCTION: {
+                auto* conj = static_cast<BoundConjunctionExpression*>(expr.get());
+                for (auto& ch : conj->children) {
+                    self(self, ch);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    };
+
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            auto* proj = static_cast<LogicalProjection*>(op);
+            for (auto& e : proj->expressions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto* flt = static_cast<LogicalFilter*>(op);
+            for (auto& e : flt->expressions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            auto* agg = static_cast<LogicalAggregate*>(op);
+            for (auto& e : agg->groups) wrap_expr(wrap_expr, e);
+            for (auto& e : agg->expressions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER: {
+            auto* ord = static_cast<LogicalOrder*>(op);
+            for (auto& o : ord->orders) wrap_expr(wrap_expr, o.expression);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            auto* win = static_cast<LogicalWindow*>(op);
+            for (auto& e : win->partitions) wrap_expr(wrap_expr, e);
+            for (auto& o : win->orders) wrap_expr(wrap_expr, o.expression);
+            for (auto& w : win->window_exprs) {
+                for (auto& a : w.args) wrap_expr(wrap_expr, a);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT: {
+            auto* dist = static_cast<LogicalDistinct*>(op);
+            for (auto& e : dist->expressions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            auto* j = static_cast<LogicalComparisonJoin*>(op);
+            for (auto& e : j->conditions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
                                                                    bool* changed) {
     for (auto& child : plan->children) {
         child = Rewrite(std::move(child), changed);
+    }
+
+    if (!zero_on_null_count_bindings_.empty()) {
+        WrapZeroOnNullCountBindings(plan.get());
     }
 
     if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
@@ -1427,6 +1571,7 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Optimize(std::unique_
     if (!plan) {
         return nullptr;
     }
+    zero_on_null_count_bindings_.clear();
     InitializeTableIndexAllocator(plan.get());
     return Rewrite(std::move(plan), changed);
 }

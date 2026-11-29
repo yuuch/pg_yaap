@@ -483,6 +483,22 @@ dsa_pointer CreateMaterializeScan(dsa_area *dsa) {
 void PhysicalMaterialize::BuildPipelines(Pipeline &current, MetaPipeline &meta) {
  meta.SetSource(current, *this);
  auto *owner = producer ? producer : this;
+ if (!owner->union_branch_sinks.empty()) {
+  if (owner->union_producer_pipelines.empty()) {
+   owner->union_producer_pipelines.reserve(owner->union_branch_sinks.size());
+   for (auto &branch_sink : owner->union_branch_sinks) {
+    auto &p = meta.CreateChildPipeline(current, *branch_sink);
+    owner->union_producer_pipelines.push_back(&p);
+    meta.SetSink(p, *branch_sink); p.source = nullptr;
+    Assert(branch_sink->children().size() == 1);
+    branch_sink->children()[0]->BuildPipelines(p, meta);
+   }
+  } else {
+   for (Pipeline *p : owner->union_producer_pipelines)
+    current.depends_on.push_back(p->id);
+  }
+  return;
+ }
  if (!owner->producer_pipeline) {
   auto &p = meta.CreateChildPipeline(current, *owner);
   owner->producer_pipeline = &p;

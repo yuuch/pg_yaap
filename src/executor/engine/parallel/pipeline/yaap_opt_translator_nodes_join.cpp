@@ -133,7 +133,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			elog(LOG, "pg_yaap: optimizer hash join rejected: invalid children/state");
 		return false;
 	}
-	const bool scalar_delim_join = join.delim_join && join.join_type == yaap::JOIN_SINGLE;
+	const bool single_join = join.join_type == yaap::JOIN_SINGLE;
+	const bool scalar_delim_join = join.delim_join && single_join;
 	const bool semi_or_anti_join = join.join_type == yaap::JOIN_SEMI || join.join_type == yaap::JOIN_ANTI;
 	const bool mark_join = join.join_type == yaap::JOIN_MARK;
 	const ColumnRef mark_output_ref = BindingToColumnRef(
@@ -141,10 +142,15 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
-	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT;
+	const bool left_outer_single =
+		scalar_delim_join &&
+		!join.correlated_columns.empty() &&
+		join.conditions.size() == join.correlated_columns.size();
+	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
-	const bool outer_join = left_outer_join || right_outer_join;
-	if (join.join_type != yaap::JOIN_INNER && !outer_join && !scalar_delim_join && !semi_or_anti_join && !mark_join)
+	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;
+	const bool outer_join = left_outer_join || right_outer_join || full_outer_join;
+	if (join.join_type != yaap::JOIN_INNER && !outer_join && !single_join && !semi_or_anti_join && !mark_join)
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer hash join rejected: join_type=%d", join.join_type);
@@ -338,10 +344,130 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		join.join_type == yaap::JOIN_ANTI
 			? (semi_anti_output_on_build ? pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI
 											 : pg_yaap::pipeline::HashJoinMatchMode::ANTI) :
+		full_outer_join
+			? pg_yaap::pipeline::HashJoinMatchMode::FULL :
 		outer_join
 			? (preserve_probe_side ? pg_yaap::pipeline::HashJoinMatchMode::LEFT
 									 : pg_yaap::pipeline::HashJoinMatchMode::RIGHT) :
 		pg_yaap::pipeline::HashJoinMatchMode::INNER;
+
+	/* Widen INT32_INT4 / INT32_DATE join keys to INT64_INT8 when the matching
+	 * key on the opposite side is INT64_INT8 (e.g., MIN(EventDate) = EventDate). */
+	auto widen_int32_join_keys = [&]() {
+		std::vector<size_t> widen_left_indices;
+		std::vector<size_t> widen_right_indices;
+		std::function<void(const Expression *)> scan_eq = [&](const Expression *expr) {
+			if (expr == nullptr)
+				return;
+			if (expr->type == ExpressionType::BOUND_CONJUNCTION)
+			{
+				const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+				if (conj->bool_expr_type == AND_EXPR)
+					for (const auto &ch : conj->children)
+						scan_eq(ch.get());
+				return;
+			}
+			if (expr->type != ExpressionType::BOUND_FUNCTION)
+				return;
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->function_name != "=" || fn->children.size() != 2)
+				return;
+			const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+			const auto *rhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+			if (lhs == nullptr || rhs == nullptr)
+				return;
+			ColumnRef lr{}, rr{};
+			const ColumnSchema *ls = nullptr;
+			const ColumnSchema *rs = nullptr;
+			bool lhs_on_left = LookupNamedExprInputColumn(lhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
+			bool rhs_on_right = LookupNamedExprInputColumn(rhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
+			if (!(lhs_on_left && rhs_on_right))
+			{
+				lhs_on_left = LookupNamedExprInputColumn(rhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
+				rhs_on_right = LookupNamedExprInputColumn(lhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
+			}
+			if (!(lhs_on_left && rhs_on_right && ls != nullptr && rs != nullptr))
+				return;
+			if (ls->decode_kind == rs->decode_kind)
+				return;
+			auto is_int32_widenable = [](const ColumnSchema *a, const ColumnSchema *b) {
+				if (b->decode_kind != ColumnDecodeKind::INT64_INT8)
+					return false;
+				if (a->decode_kind == ColumnDecodeKind::INT32_DATE && b->type_oid == DATEOID)
+					return true;
+				if (a->decode_kind == ColumnDecodeKind::INT32_INT4 && b->type_oid != DATEOID && b->type_oid != TIMESTAMPOID)
+					return true;
+				return false;
+			};
+			if (is_int32_widenable(ls, rs))
+			{
+				for (size_t i = 0; i < left_child.cols.size(); ++i)
+					if (SameColumnRef(left_child.cols[i], lr))
+					{
+						if (std::find(widen_left_indices.begin(), widen_left_indices.end(), i) == widen_left_indices.end())
+							widen_left_indices.push_back(i);
+						break;
+					}
+			}
+			else if (is_int32_widenable(rs, ls))
+			{
+				for (size_t i = 0; i < right_child.cols.size(); ++i)
+					if (SameColumnRef(right_child.cols[i], rr))
+					{
+						if (std::find(widen_right_indices.begin(), widen_right_indices.end(), i) == widen_right_indices.end())
+							widen_right_indices.push_back(i);
+						break;
+					}
+			}
+		};
+		for (Expression *expr : rewritten_join_conditions)
+			scan_eq(expr);
+
+		auto apply_widen = [&](OptimizerNodeTranslation &side, const std::vector<size_t> &indices) {
+			if (indices.empty())
+				return;
+			uint8_t next_slot = NextFreeSlot(side.schema);
+			std::vector<ProjectStep> steps;
+			std::vector<ProjectExprDesc> exprs;
+			std::vector<ColumnSchema> new_schema = side.schema;
+			for (size_t idx : indices)
+			{
+				if (next_slot >= kDataChunkMaxSlots)
+					return;
+				const uint8_t dst_slot = next_slot++;
+				const uint16_t first = static_cast<uint16_t>(steps.size());
+				steps.push_back(ProjectStep{ProjectOp::INT32_TO_INT64_VAR, side.schema[idx].chunk_slot, 0, dst_slot, 0});
+				exprs.push_back(ProjectExprDesc{first, 1, dst_slot, 0, 0});
+				new_schema[idx].decode_kind = ColumnDecodeKind::INT64_INT8;
+				new_schema[idx].chunk_slot = dst_slot;
+				if (new_schema[idx].type_oid != DATEOID)
+				{
+					new_schema[idx].type_oid = INT8OID;
+					new_schema[idx].typlen = 8;
+				}
+			}
+			dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
+			dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
+			dsa_pointer exprs_dp = BuildFilterArray(state->runtime_dsa, exprs.data(), sizeof(ProjectExprDesc), exprs.size());
+			dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, steps.data(), sizeof(ProjectStep), steps.size());
+			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp) ||
+				!DsaPointerIsValid(exprs_dp) || !DsaPointerIsValid(steps_dp))
+				return;
+			auto proj = std::make_unique<PipelineProjection>(
+				in_schema_dp,
+				out_schema_dp,
+				PgVector<ProjectExprDesc>(exprs.begin(), exprs.end(), PgMemoryContextAllocator<ProjectExprDesc>(state->context)),
+				PgVector<ProjectStep>(steps.begin(), steps.end(), PgMemoryContextAllocator<ProjectStep>(state->context)),
+				exprs_dp,
+				steps_dp);
+			proj->AddChild(std::move(side.op));
+			side.op = std::move(proj);
+			side.schema = std::move(new_schema);
+		};
+		apply_widen(left_child, widen_left_indices);
+		apply_widen(right_child, widen_right_indices);
+	};
+	widen_int32_join_keys();
 
 	std::vector<ColumnRef> left_keys;
 	std::vector<ColumnRef> right_keys;
@@ -382,18 +508,24 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			 build_left ? 1 : 0, semi_anti_output_right ? 1 : 0,
 			 semi_anti_output_on_build ? 1 : 0, static_cast<int>(join_mode));
 	const bool scalar_residual_join =
-		(join.join_type == yaap::JOIN_INNER || scalar_delim_join) &&
+		(join.join_type == yaap::JOIN_INNER || single_join) &&
 		left_keys.empty() &&
 		right_keys.empty() &&
 		!residuals.empty() &&
 		(left_rows == 1 || right_rows == 1 || left_scalar || right_scalar);
 	const bool scalar_zero_key_join =
-		(join.join_type == yaap::JOIN_INNER || scalar_delim_join) &&
+		(join.join_type == yaap::JOIN_INNER || single_join) &&
 		left_keys.empty() &&
 		right_keys.empty() &&
 		residuals.empty() &&
 		(left_rows == 1 || right_rows == 1 || left_scalar || right_scalar);
-	if ((!scalar_residual_join && !scalar_zero_key_join && left_keys.empty()) || left_keys.size() != right_keys.size())
+	const bool residual_only_semi_anti_join =
+		semi_or_anti_join &&
+		left_keys.empty() &&
+		right_keys.empty() &&
+		!residuals.empty();
+	if ((!scalar_residual_join && !scalar_zero_key_join && !residual_only_semi_anti_join && left_keys.empty()) ||
+		left_keys.size() != right_keys.size())
 	{
 		if (pg_yaap_trace_hooks)
 		{

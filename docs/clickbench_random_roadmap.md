@@ -118,9 +118,25 @@ ClickBench `random/`（参见 `ClickBench/random/README.md` 与 `generate-querie
 
 ---
 
-## 二、第二批：缺失物理执行算子与复杂 SQL 形态补齐
+## 二、第二批：缺失物理执行算子与复杂 SQL 形态补齐（已完成 ✅）
 
-**目标**：补齐 `random/` 中最核心的缺失物理算子（`WINDOW`、集合运算、`DISTINCT`）以及当前仍被 `YaapAdapter` 拒收走回 PG 的复杂形态（多 CTE 复用、多窗口、`RIGHT/FULL OUTER JOIN`、相关子查询变体），使 100 条随机查询的主体均由 YAAP 自身端到端执行。
+**目标**：补齐 `random/` 中最核心的缺失物理算子（`WINDOW`、集合运算、`DISTINCT`）以及此前仍被 `YaapAdapter` 拒收走回 PG 的复杂形态（多 CTE 作用域、多窗口、`RIGHT/FULL OUTER JOIN`、相关子查询变体、无 `FROM` 标量子查询），使 100 条随机查询由 YAAP 自身端到端执行。
+
+**落地验证结果（10 万行 `test_cb_rand` 对照原生 PG `pg_yaap.enabled=off`）**：
+- YAAP 端到端独立跑通并逐行一致：**`35/100 -> 100/100`**（89 条完全一致 + 11 条浮点精度容差内一致，**`0` mismatch、`0` 执行期报错、`0` 规划期报错、`0` 回退 PG**）。
+- 本批新增与修复核心能力：
+  - **并行窗口算子 `PhysicalWindow`**（`physical_window.{hpp,cpp}`）：哈希分区 + 分区内多键排序 + `ROW_NUMBER / RANK / DENSE_RANK / LAG / LEAD / SUM / COUNT / AVG / MIN / MAX`、多窗口规格串联（按 `winref` 拆分）、嵌套 `WindowFunc` 发现、以及 `ROWS/RANGE` 滑动帧（含 `OFFSET PRECEDING/FOLLOWING` 常量解包与 scaled-numeric `AVG`）。
+  - **完整集合运算与去重**：`UNION ALL`（扩展 `PhysicalMaterialize` 多分支并行汇聚 + 嵌套多路 `UNION ALL` 绑定重写）、`UNION`（`DISTINCT` + `UNION ALL`）、`INTERSECT`（`DISTINCT` + `SEMI JOIN`）、`EXCEPT`（`DISTINCT` + `ANTI JOIN`），以及 `PhysicalDistinct` 复接零聚集 `PhysicalHashAggregate`。
+  - **外连接、CTE 与子查询语义修复**：
+    - `YaapAdapter` 栈式 `cte_scopes_`（正确处理 `ctelevelsup` 与多层 CTE 嵌套/复用，递归 CTE 注册前拒收）与 `CoalesceExpr` 翻译。
+    - `FULL OUTER JOIN`（`HashJoinMatchMode::FULL` 完整接入混合哈希连接与未匹配 probe/build 双侧补 NULL）。
+    - 相关标量 `COUNT` 子查询（`DecorrelateScalarAggregateJoin` 对原无分组 `COUNT` 补 `COALESCE(..., 0)` + 纯相关 `JOIN_SINGLE` 左外语义 + 非相关标量子查询保留 `dependent=false`）及无 `FROM` 顶层标量子查询（保留 `SELECT 1` 等纯常量查询走 PG）。
+    - 无分组聚合 0 行输入按 SQL 标准输出 1 行（`COUNT=0`、`SUM/AVG/MIN/MAX=NULL`）；支持零键残余 `SEMI`/`ANTI` 连接、`INT32_DATE`/`INT32_INT4` 与 `INT64_INT8` 连接键自动升宽、`DATE_TRUNC('week', ...)`、`%` 取模、`CAST(int AS VARCHAR)` + `||`、`COUNT(DISTINCT CASE ...)`、以及 `RewriteToProducedBinding` 顶层优先匹配 `GROUP BY` 表达式。
+- **回归验证**：
+  - `meson test -C build-release --print-errorlogs`：**4/4** 全过。
+  - 专项回归 `tests/batch2_window_setop_join.py`：**11/11** 全过（与原生 PG 逐行一致）。
+  - 标准 ClickBench 43 条在 `test_cb_rand` 上：**43/43** 全部由 YAAP 接管执行（`0` fallback、`0` error）。
+  - TPC-H SF10（`tpch`，8 workers / `4GB`）：**22/22** 全部通过，无回归。
 
 ### 2.1 `PhysicalWindow` 并行窗口执行算子（最高优先级，命中 33 / 100 题）
 - **现状与样例**：

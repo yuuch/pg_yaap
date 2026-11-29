@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace yaap {
@@ -66,8 +67,10 @@ private:
                                         const std::set<size_t>& allowed_tables) const;
     void InitializeTableIndexAllocator(LogicalOperator* plan);
     TableIndex AllocateTableIndex();
+    void WrapZeroOnNullCountBindings(LogicalOperator* op);
 
     size_t next_table_index_ = 0;
+    std::set<std::pair<size_t, size_t>> zero_on_null_count_bindings_;
 };
 
 } // namespace yaap

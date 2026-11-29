@@ -42,6 +42,7 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 #include "parallel/pipeline/physical_projection.hpp"
 #include "parallel/pipeline/physical_seq_scan.hpp"
 #include "parallel/pipeline/physical_top_n.hpp"
+#include "parallel/pipeline/physical_window.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/translator_internal.hpp"
 #include "parallel/pipeline/tuple_data_collection.hpp"
@@ -108,6 +109,7 @@ using PipelinePerfectHashAggregate = pg_yaap::pipeline::PhysicalPerfectHashAggre
 using PipelineProjection = pg_yaap::pipeline::PhysicalProjection;
 using PipelineSeqScan = pg_yaap::pipeline::PhysicalSeqScan;
 using PipelineTopN = pg_yaap::pipeline::PhysicalTopN;
+using PipelineWindow = pg_yaap::pipeline::PhysicalWindow;
 using pg_yaap::pipeline::ProjectExprDesc;
 using pg_yaap::pipeline::ProjectOp;
 using pg_yaap::pipeline::ProjectStep;
@@ -855,6 +857,25 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 						   QueryDesc *queryDesc,
 						   PgYaapQueryState *state,
 						   OptimizerNodeTranslation &out);
+
+bool
+TranslateDistinctNode(const PhysicalDistinct &distinct,
+					  QueryDesc *queryDesc,
+					  PgYaapQueryState *state,
+					  OptimizerNodeTranslation &out);
+
+bool
+TranslateSetOperationNode(const PhysicalSetOperation &setop,
+						  QueryDesc *queryDesc,
+						  PgYaapQueryState *state,
+						  OptimizerNodeTranslation &out);
+
+bool
+TranslateWindowNode(const PhysicalWindow &window,
+					QueryDesc *queryDesc,
+					PgYaapQueryState *state,
+					const std::vector<ColumnRef> *required_output_cols,
+					OptimizerNodeTranslation &out);
 
 bool
 TranslateDelimScanNode(const PhysicalDelimScan &scan,

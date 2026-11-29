@@ -934,6 +934,7 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 	const bool needs_unmatched_build = HashJoinNeedsUnmatchedBuildRows(join.join_mode());
 	const bool preserves_unmatched_probe =
 		join.join_mode() == HashJoinMatchMode::LEFT ||
+		join.join_mode() == HashJoinMatchMode::FULL ||
 		join.join_mode() == HashJoinMatchMode::ANTI ||
 		join.join_mode() == HashJoinMatchMode::MARK ||
 		join.join_mode() == HashJoinMatchMode::MARK_FILTER_NOT;

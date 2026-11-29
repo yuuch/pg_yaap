@@ -25,6 +25,7 @@ pg_yaap_sources += files(
   'parallel/pipeline/physical_perfect_hash_aggregate.cpp',
   'parallel/pipeline/physical_order.cpp',
   'parallel/pipeline/physical_top_n.cpp',
+  'parallel/pipeline/physical_window.cpp',
   'parallel/pipeline/output_sink.cpp',
   'parallel/pipeline/translator_layout.cpp',
   'parallel/pipeline/tuple_data_layout.cpp',

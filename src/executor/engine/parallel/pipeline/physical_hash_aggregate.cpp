@@ -3629,25 +3629,35 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				total_distinct += pg_atomic_read_u32(
 					const_cast<pg_atomic_uint32 *>(&dtdc->row_count));
 		}
-		if (total_distinct > 0 ||
-			(global.payload != nullptr &&
-			 pg_atomic_read_u32(&global.payload->distinct_saw_input) != 0))
+		TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
+		if (out_tdc != nullptr)
 		{
-			TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
-			if (out_tdc != nullptr)
+			uint8_t *row_ptr = nullptr;
+			if (pg_atomic_read_u32(&out_tdc->row_count) == 0)
 			{
-				uint8_t *row_ptr = nullptr;
-				if (pg_atomic_read_u32(&out_tdc->row_count) == 0)
-				{
-					const uint32_t row_idx = TupleDataCollectionAppendRow(out_tdc, &row_ptr);
-					if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
-						elog(ERROR, "pg_yaap: distinct aggregate output row allocation failed");
-				}
-				else
-					row_ptr = TupleDataCollectionGetRow(out_tdc, 0);
-				std::memcpy(row_ptr + global.layout->aggregates[distinct_agg_idx].offset,
-					&total_distinct, sizeof(total_distinct));
+				const uint32_t row_idx = TupleDataCollectionAppendRow(out_tdc, &row_ptr);
+				if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
+					elog(ERROR, "pg_yaap: distinct aggregate output row allocation failed");
 			}
+			else
+				row_ptr = TupleDataCollectionGetRow(out_tdc, 0);
+			std::memcpy(row_ptr + global.layout->aggregates[distinct_agg_idx].offset,
+				&total_distinct, sizeof(total_distinct));
+		}
+	}
+	if (global.layout != nullptr &&
+		global.layout->column_count == 0 &&
+		global.layout->aggregate_count > 0 &&
+		global.partition_count > 0 &&
+		!global.partitions[0].segment_backed)
+	{
+		TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
+		if (out_tdc != nullptr && pg_atomic_read_u32(&out_tdc->row_count) == 0)
+		{
+			uint8_t *row_ptr = nullptr;
+			const uint32_t row_idx = TupleDataCollectionAppendRow(out_tdc, &row_ptr);
+			if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
+				elog(ERROR, "pg_yaap: ungrouped aggregate empty-input row allocation failed");
 		}
 	}
 	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)

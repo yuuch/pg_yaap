@@ -1517,7 +1517,9 @@ ExecuteStep(const ProjectStep &step,
 		case ProjectOp::EXTRACT_FIELD_FROM_DATE:
 		{
 			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
-			const int32_t *const input = out.int32_columns[step.in_a_chunk_slot];
+			const bool from_int64 = (step.const_value == 1);
+			const int32_t *const input32 = out.int32_columns[step.in_a_chunk_slot];
+			const int64_t *const input64 = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			out.clear_wide128(step.out_chunk_slot);
 			const uint8_t field_code = step.in_b_chunk_slot;
@@ -1528,7 +1530,8 @@ ExecuteStep(const ProjectStep &step,
 					out_nulls[row] = 1;
 					continue;
 				}
-				output[row] = ExtractDateField(input[row], field_code);
+				const int32_t d = from_int64 ? static_cast<int32_t>(input64[row]) : input32[row];
+				output[row] = ExtractDateField(d, field_code);
 				out_nulls[row] = 0;
 			}
 			return;
@@ -1564,6 +1567,17 @@ ExecuteStep(const ProjectStep &step,
 					if (rem < 0)
 						rem += unit_us;
 					output[row] = ts - rem;
+				}
+				else if (unit_code == 6)
+				{
+					/* ISO week: PostgreSQL epoch 2000-01-01 was Saturday (offset 5 from Monday). */
+					int64_t days = ts / INT64CONST(86400000000);
+					if (ts < 0 && (ts % INT64CONST(86400000000)) != 0)
+						--days;
+					int64_t dow = (days + 5) % 7;
+					if (dow < 0)
+						dow += 7;
+					output[row] = (days - dow) * INT64CONST(86400000000);
 				}
 				else
 				{
@@ -2091,6 +2105,91 @@ ExecuteStep(const ProjectStep &step,
 			std::memset(out_nulls, 0, count);
 			for (uint16_t row = 0; row < count; ++row)
 				output[row] = ((in_nulls[row] != 0) == want_null) ? 1 : 0;
+			return;
+		}
+
+		case ProjectOp::NUMERIC_MOD_VAR_VAR:
+		{
+			const uint8_t *const left_nulls = out.nulls[step.in_a_chunk_slot];
+			const uint8_t *const right_nulls = out.nulls[step.in_b_chunk_slot];
+			if (out.has_wide128(step.in_a_chunk_slot) || out.has_wide128(step.in_b_chunk_slot))
+			{
+				for (uint16_t row = 0; row < count; ++row)
+				{
+					if ((left_nulls[row] != 0) || (right_nulls[row] != 0))
+					{
+						out_nulls[row] = 1;
+						continue;
+					}
+					const NumericWideInt denom = out.get_wide128(step.in_b_chunk_slot, row);
+					if (denom == WideIntFromInt64(0))
+						ereport(ERROR, (errcode(ERRCODE_DIVISION_BY_ZERO), errmsg("division by zero")));
+					out.set_wide128(step.out_chunk_slot, row,
+						out.get_wide128(step.in_a_chunk_slot, row) % denom);
+					out_nulls[row] = 0;
+				}
+				return;
+			}
+			out.clear_wide128(step.out_chunk_slot);
+			const int64_t *const left = out.int64_columns[step.in_a_chunk_slot];
+			const int64_t *const right = out.int64_columns[step.in_b_chunk_slot];
+			int64_t *const output = out.int64_columns[step.out_chunk_slot];
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if ((left_nulls[row] != 0) || (right_nulls[row] != 0))
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const int64_t denom = right[row];
+				if (denom == 0)
+					ereport(ERROR, (errcode(ERRCODE_DIVISION_BY_ZERO), errmsg("division by zero")));
+				output[row] = (left[row] == INT64_MIN && denom == -1) ? 0 : (left[row] % denom);
+				out_nulls[row] = 0;
+			}
+			return;
+		}
+
+		case ProjectOp::INT_TO_STRING:
+		{
+			const uint8_t *const in_nulls = out.nulls[step.in_a_chunk_slot];
+			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
+			VecStringRef *const output = out.string_columns[step.out_chunk_slot];
+			const int scale = static_cast<int>(step.in_b_chunk_slot);
+			char buf[64];
+			for (uint16_t row = 0; row < count; ++row)
+			{
+				if (in_nulls[row] != 0)
+				{
+					out_nulls[row] = 1;
+					continue;
+				}
+				const int64_t v = input[row];
+				int len = 0;
+				if (scale <= 0)
+				{
+					len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+				}
+				else
+				{
+					int64_t div = 1;
+					for (int s = 0; s < scale && s < 18; ++s)
+						div *= 10;
+					const bool neg = (v < 0);
+					const uint64_t mag = neg ? (static_cast<uint64_t>(-(v + 1)) + 1ULL) : static_cast<uint64_t>(v);
+					const uint64_t whole = mag / static_cast<uint64_t>(div);
+					const uint64_t frac = mag % static_cast<uint64_t>(div);
+					len = std::snprintf(buf, sizeof(buf), "%s%llu.%0*llu",
+						neg ? "-" : "",
+						static_cast<unsigned long long>(whole),
+						scale,
+						static_cast<unsigned long long>(frac));
+				}
+				output[row] = (len > 0)
+					? out.store_string_bytes(buf, static_cast<uint32_t>(len))
+					: VecStringRef{0, 0, 0};
+				out_nulls[row] = 0;
+			}
 			return;
 		}
 	}

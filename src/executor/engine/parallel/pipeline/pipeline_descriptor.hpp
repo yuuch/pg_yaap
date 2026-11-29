@@ -72,6 +72,7 @@ enum class OpKind : uint8_t {
 	PROJECTION     = 10,
 	HASH_JOIN_PROBE = 11,
  MATERIALIZE = 12,
+	WINDOW = 13,
 };
 
 /* -------------------------------------------------------------------------
@@ -328,6 +329,8 @@ enum class ProjectOp : uint8_t {
 	COALESCE_STRING = 63,
 	IS_NULL_VAR = 64,
 	IS_NOT_NULL_VAR = 65,
+	NUMERIC_MOD_VAR_VAR = 66,
+	INT_TO_STRING = 67,
 };
 
 struct ProjectStep {
@@ -388,10 +391,12 @@ enum class HashJoinMatchMode : uint8_t {
 	BUILD_ANTI = 6,
 	MARK = 7,
 	MARK_FILTER_NOT = 8,
+	FULL = 9,
 };
 
 inline bool HashJoinTracksBuildMatches(HashJoinMatchMode mode) {
 	return mode == HashJoinMatchMode::RIGHT ||
+		mode == HashJoinMatchMode::FULL ||
 		mode == HashJoinMatchMode::BUILD_SEMI ||
 		mode == HashJoinMatchMode::BUILD_ANTI;
 }
@@ -405,7 +410,9 @@ inline bool HashJoinEmitsBuildMatch(HashJoinMatchMode mode, bool matched) {
 }
 
 inline bool HashJoinNeedsUnmatchedBuildRows(HashJoinMatchMode mode) {
-	return mode == HashJoinMatchMode::RIGHT || mode == HashJoinMatchMode::BUILD_ANTI;
+	return mode == HashJoinMatchMode::RIGHT ||
+		mode == HashJoinMatchMode::FULL ||
+		mode == HashJoinMatchMode::BUILD_ANTI;
 }
 
 static constexpr uint32_t MAX_SEQ_SCAN_RUNTIME_FILTERS = 4;
@@ -794,6 +801,60 @@ struct TopNOpBody {
 	uint32_t    max_rows;
 };
 
+enum class WindowFuncKind : uint8_t {
+	ROW_NUMBER = 0,
+	RANK       = 1,
+	DENSE_RANK = 2,
+	LAG        = 3,
+	LEAD       = 4,
+	SUM        = 5,
+	COUNT      = 6,
+	AVG        = 7,
+	MIN        = 8,
+	MAX        = 9,
+};
+
+enum class WindowFrameModeDesc : uint8_t {
+	RANGE = 0,
+	ROWS  = 1,
+};
+
+enum class WindowFrameBoundDesc : uint8_t {
+	UNBOUNDED_PRECEDING = 0,
+	OFFSET_PRECEDING    = 1,
+	CURRENT_ROW         = 2,
+	OFFSET_FOLLOWING    = 3,
+	UNBOUNDED_FOLLOWING = 4,
+};
+
+struct WindowFuncDesc {
+	WindowFuncKind       kind;
+	WindowFrameModeDesc  frame_mode;
+	WindowFrameBoundDesc frame_start;
+	WindowFrameBoundDesc frame_end;
+	uint16_t             arg_col_idx;     /* index in input TupleDataLayout; UINT16_MAX if none */
+	uint16_t             default_col_idx; /* index in input TupleDataLayout for LAG/LEAD default; UINT16_MAX if none */
+	uint8_t              out_chunk_slot;  /* destination chunk slot in output DataChunk */
+	ColumnDecodeKind     out_decode_kind; /* output slot storage kind */
+	uint8_t              avg_extra_scale; /* extra decimal digits for scaled-numeric AVG */
+	uint8_t              _pad0;
+	int64_t              lag_offset;      /* positive offset for LAG/LEAD (default 1) */
+	int64_t              start_offset;    /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
+	int64_t              end_offset;      /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
+};
+
+struct WindowOpBody {
+	dsa_pointer layout;              /* TupleDataLayout of all input columns (with validity) */
+	dsa_pointer partition_keys;      /* uint16_t[n_partition_keys] indices into layout */
+	dsa_pointer order_keys;          /* SortKeyDesc[n_order_keys] (col_idx into layout) */
+	dsa_pointer window_funcs;        /* WindowFuncDesc[n_window_funcs] */
+	dsa_pointer shared_payload;      /* WindowSharedPayload */
+	uint16_t    n_partition_keys;
+	uint16_t    n_order_keys;
+	uint16_t    n_window_funcs;
+	uint16_t    _pad0;
+};
+
 struct OutputOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
 	dsa_pointer layout;              /* TupleDataLayout serialized from input_schema */
@@ -839,6 +900,7 @@ struct OpDescriptor {
 		OutputOpBody  output;
 		FilterOpBody  filter;
 		ProjectOpBody project;
+		WindowOpBody  window;
 	} body;
 };
 

@@ -188,6 +188,15 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 		case PhysicalOperatorType::HASH_GROUP_BY:
 			return TranslateHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), queryDesc, state, out);
 
+		case PhysicalOperatorType::DISTINCT:
+			return TranslateDistinctNode(static_cast<const PhysicalDistinct &>(op), queryDesc, state, out);
+
+		case PhysicalOperatorType::SET_OPERATION:
+			return TranslateSetOperationNode(static_cast<const PhysicalSetOperation &>(op), queryDesc, state, out);
+
+		case PhysicalOperatorType::WINDOW:
+			return TranslateWindowNode(static_cast<const PhysicalWindow &>(op), queryDesc, state, required_output_cols, out);
+
 		case PhysicalOperatorType::HASH_JOIN:
 			return TranslateHashJoinNode(static_cast<const PhysicalHashJoin &>(op), queryDesc, state, required_output_cols, out);
 

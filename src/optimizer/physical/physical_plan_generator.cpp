@@ -881,27 +881,60 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
     }
     auto child = CreatePlan(*op.children[0]);
     std::vector<Expression*> orders;
+    std::vector<bool> order_ascending;
+    std::vector<bool> order_nulls_first;
     orders.reserve(op.orders.size());
+    order_ascending.reserve(op.orders.size());
+    order_nulls_first.reserve(op.orders.size());
     for (const auto& order : op.orders) {
         orders.push_back(order.expression.get());
+        order_ascending.push_back(order.ascending);
+        order_nulls_first.push_back(order.nulls_first);
+    }
+    std::vector<PhysicalWindowExpr> physical_exprs;
+    physical_exprs.reserve(op.window_exprs.size());
+    for (const auto& wexpr : op.window_exprs) {
+        PhysicalWindowExpr pw;
+        pw.function_name = wexpr.function_name;
+        pw.fn_oid = wexpr.fn_oid;
+        pw.return_type_oid = wexpr.return_type_oid;
+        pw.output_name = wexpr.output_name;
+        pw.args = BorrowExpressions(wexpr.args);
+        pw.frame_mode = wexpr.frame_mode;
+        pw.frame_start = wexpr.frame_start;
+        pw.frame_end = wexpr.frame_end;
+        pw.start_offset = wexpr.start_offset;
+        pw.end_offset = wexpr.end_offset;
+        physical_exprs.push_back(std::move(pw));
     }
     auto window = std::make_unique<PhysicalWindow>(
         op.table_index,
         op.function_names,
         op.output_names,
+        std::move(physical_exprs),
         BorrowExpressions(op.partitions),
         std::move(orders),
+        std::move(order_ascending),
+        std::move(order_nulls_first),
         EstimateCardinality(op));
     if (child) {
         CopyOutputs(*window, *child);
+        CanonicalizeAggregateRefs(*window, window->partitions, {child.get()});
+        CanonicalizeAggregateRefs(*window, window->orders, {child.get()});
+        for (auto& pw : window->window_exprs) {
+            CanonicalizeAggregateRefs(*window, pw.args, {child.get()});
+        }
     }
     for (size_t idx = 0; idx < op.function_names.size(); ++idx) {
         std::string column_name =
             idx < op.output_names.size() ? op.output_names[idx] : "window" + std::to_string(idx + 1);
+        Oid ret_oid = idx < op.window_exprs.size() ? op.window_exprs[idx].return_type_oid : InvalidOid;
         window->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "window",
-            std::move(column_name)});
+            std::move(column_name),
+            ret_oid,
+            -1});
     }
     window->children.push_back(std::move(child));
     return window;

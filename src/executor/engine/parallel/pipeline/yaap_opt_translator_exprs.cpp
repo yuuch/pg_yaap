@@ -707,6 +707,20 @@ LowerProjectionStringExpr(const Expression *expr,
 		return rollback();
 	const auto *func = static_cast<const BoundFunctionExpression *>(unwrapped);
 
+	if (func->function_name == "cast_to_text" && func->children.size() == 1)
+	{
+		int8_t in_scale = 0;
+		uint8_t in_slot = 0;
+		if (!LowerOptimizerExpr(func->children[0].get(), steps, next_slot, cols, schema, nullptr,
+								in_scale, in_slot, true, &string_consts) ||
+			next_slot >= kDataChunkMaxSlots)
+			return rollback();
+		out_slot = next_slot++;
+		steps.push_back(ProjectStep{ProjectOp::INT_TO_STRING, in_slot,
+			static_cast<uint8_t>(in_scale > 0 ? in_scale : 0), out_slot, 0});
+		return true;
+	}
+
 	if (func->function_name == "prefix_slice")
 	{
 		if (!LowerProjectionStringPrefixSlice(func, steps, next_slot, cols, schema, out_slot))
@@ -978,6 +992,7 @@ ParseDateTruncUnitCode(const char *name, uint8_t &out_code)
 	if (pg_strcasecmp(name, "day") == 0) { out_code = 3; return true; }
 	if (pg_strcasecmp(name, "month") == 0) { out_code = 4; return true; }
 	if (pg_strcasecmp(name, "year") == 0) { out_code = 5; return true; }
+	if (pg_strcasecmp(name, "week") == 0) { out_code = 6; return true; }
 	return false;
 }
 
@@ -1040,13 +1055,15 @@ LowerExtractYearExpr(const BoundFunctionExpression *func,
 		const ColumnSchema *col = nullptr;
 		if (!LookupBindingColumn(value->binding, cols, schema, ref, col) || col == nullptr)
 			return false;
-		if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+		if (col->decode_kind == ColumnDecodeKind::INT32_DATE ||
+			(col->type_oid == DATEOID && col->decode_kind == ColumnDecodeKind::INT64_INT8))
 		{
 			if (field_code == 3 || field_code == 4 || field_code == 5)
 				return false;
 			out_slot = next_slot++;
 			out_scale = 0;
-			steps.push_back(ProjectStep{ProjectOp::EXTRACT_FIELD_FROM_DATE, col->chunk_slot, field_code, out_slot, 0});
+			const int64_t from_int64 = (col->decode_kind == ColumnDecodeKind::INT64_INT8) ? 1 : 0;
+			steps.push_back(ProjectStep{ProjectOp::EXTRACT_FIELD_FROM_DATE, col->chunk_slot, field_code, out_slot, from_int64});
 			return true;
 		}
 		if (col->type_oid == TIMESTAMPOID && col->decode_kind == ColumnDecodeKind::INT64_INT8)
@@ -1235,13 +1252,37 @@ LowerNumericBinaryExpr(const BoundFunctionExpression *func,
 	const bool is_add = func->function_name == "+";
 	const bool is_sub = func->function_name == "-";
 	const bool is_div = func->function_name == "/";
-	if (!is_mul && !is_add && !is_sub && !is_div)
+	const bool is_mod = func->function_name == "%";
+	if (!is_mul && !is_add && !is_sub && !is_div && !is_mod)
 		return false;
 
 	const Expression *lhs = func->children[0].get();
 	const Expression *rhs = func->children[1].get();
 	const auto *lhs_const = dynamic_cast<const BoundConstantExpression *>(UnwrapTransparentCastExpr(lhs));
 	const auto *rhs_const = dynamic_cast<const BoundConstantExpression *>(UnwrapTransparentCastExpr(rhs));
+
+	if (is_mod)
+	{
+		if (next_slot >= kDataChunkMaxSlots)
+			return false;
+		int8_t lhs_scale = 0;
+		int8_t rhs_scale = 0;
+		uint8_t lhs_slot = 0;
+		uint8_t rhs_slot = 0;
+		if (!LowerOptimizerExpr(lhs, steps, next_slot, cols, schema, cache, lhs_scale, lhs_slot, true, string_consts) ||
+			!LowerOptimizerExpr(rhs, steps, next_slot, cols, schema, cache, rhs_scale, rhs_slot, true, string_consts))
+			return false;
+		out_scale = static_cast<int8_t>(Max(lhs_scale, rhs_scale));
+		uint8_t lhs_aligned = lhs_slot;
+		uint8_t rhs_aligned = rhs_slot;
+		if (!AppendScaleProjectStep(lhs_slot, lhs_scale, out_scale, steps, next_slot, lhs_aligned) ||
+			!AppendScaleProjectStep(rhs_slot, rhs_scale, out_scale, steps, next_slot, rhs_aligned) ||
+			next_slot >= kDataChunkMaxSlots)
+			return false;
+		out_slot = next_slot++;
+		steps.push_back(ProjectStep{ProjectOp::NUMERIC_MOD_VAR_VAR, lhs_aligned, rhs_aligned, out_slot, 0});
+		return true;
+	}
 
 	if (is_div)
 	{
@@ -1548,7 +1589,9 @@ LowerOptimizerExpr(const Expression *expr,
 		const auto *bound = static_cast<const BoundColumnRefExpression *>(expr);
 		if (!LookupBindingColumn(bound->binding, cols, schema, ref, col) || col == nullptr || !ColumnNumericScale(*col, out_scale))
 			return false;
-		if (require_int64_slot && col->decode_kind == ColumnDecodeKind::INT32_INT4)
+		if (require_int64_slot &&
+			(col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
+			 col->decode_kind == ColumnDecodeKind::INT32_DATE))
 		{
 			for (const ProjectStep &existing : steps)
 			{
@@ -1866,6 +1909,7 @@ InferProjectionExprSchema(const Expression *expr,
 		pg_strcasecmp(func->function_name.c_str(), "substring") == 0 ||
 		pg_strcasecmp(func->function_name.c_str(), "substr") == 0 ||
 		func->function_name == "||" ||
+		func->function_name == "cast_to_text" ||
 		pg_strcasecmp(func->function_name.c_str(), "textcat") == 0)
 	{
 		out_type_oid = TEXTOID;
@@ -1874,7 +1918,8 @@ InferProjectionExprSchema(const Expression *expr,
 		return true;
 	}
 	if (func->function_name == "+" || func->function_name == "-" ||
-		func->function_name == "*" || func->function_name == "/")
+		func->function_name == "*" || func->function_name == "/" ||
+		func->function_name == "%")
 	{
 		if (func->children.size() != 2)
 			return false;
@@ -1888,7 +1933,7 @@ InferProjectionExprSchema(const Expression *expr,
 			!InferProjectionExprSchema(func->children[1].get(), cols, schema, rhs_type, rhs_typmod, rhs_scale))
 			return false;
 		const Oid op_rettype = OidIsValid(func->op_oid) ? get_op_rettype(func->op_oid) : InvalidOid;
-		if (op_rettype == INT2OID || op_rettype == INT4OID || op_rettype == INT8OID)
+		if (op_rettype == INT2OID || op_rettype == INT4OID || op_rettype == INT8OID || op_rettype == DATEOID)
 		{
 			out_type_oid = op_rettype;
 			out_typmod = -1;
@@ -2026,30 +2071,55 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	{
 		if (!is_bare_ref || bare_col == nullptr)
 		{
-			if (pg_yaap_trace_hooks && bare_arg != nullptr && agg->is_distinct)
+			int8_t lowered_scale = 0;
+			uint8_t lowered_slot = 0;
+			Oid arg_oid = InvalidOid;
+			int32 arg_typmod = -1;
+			int8_t arg_scale = 0;
+			const bool is_str_expr =
+				InferProjectionExprSchema(arg, cols, schema, arg_oid, arg_typmod, arg_scale) &&
+				IsStringTypeOid(arg_oid);
+			if (LookupCachedOptimizerExpr(arg, &materialized_exprs, lowered_scale, lowered_slot))
 			{
-				elog(LOG,
-					 "pg_yaap: count distinct classify miss input_outputs=%zu expr=%s.%s binding=(%zu,%zu) cols=%zu schema=%zu",
-					 input_outputs != nullptr ? input_outputs->size() : 0,
-					 bare_arg->table_name.c_str(),
-					 bare_arg->column_name.c_str(),
-					 bare_arg->binding.table_index.index,
-					 bare_arg->binding.column_index.index,
-					 cols.size(),
-					 schema.size());
-				if (input_outputs != nullptr)
-				{
-					for (size_t i = 0; i < input_outputs->size(); ++i)
-						elog(LOG,
-							 "pg_yaap: count distinct input_output[%zu]=%s.%s binding=(%zu,%zu)",
-							 i,
-							 (*input_outputs)[i].table_name.c_str(),
-							 (*input_outputs)[i].column_name.c_str(),
-							 (*input_outputs)[i].binding.table_index.index,
-							 (*input_outputs)[i].binding.column_index.index);
-				}
+				out_desc.input_col_idx = lowered_slot;
+				out_input_is_string = is_str_expr;
+				out_kind = agg->is_distinct ? TdcAggKind::COUNT_DISTINCT_NONNULL : TdcAggKind::COUNT_NONNULL;
+				return true;
 			}
-			return false;
+			const uint16_t first = static_cast<uint16_t>(project_steps.size());
+			const size_t saved_str_len = project_string_consts.size();
+			const uint8_t saved_slot = next_int64_slot;
+			bool ok = false;
+			if (is_str_expr)
+			{
+				ok = LowerProjectionStringExpr(arg, project_steps, project_string_consts,
+					next_int64_slot, cols, schema, lowered_slot);
+				lowered_scale = 0;
+			}
+			else
+			{
+				ok = LowerOptimizerExpr(arg, project_steps, next_int64_slot, cols, schema,
+					&materialized_exprs, lowered_scale, lowered_slot, true, &project_string_consts);
+			}
+			if (!ok)
+			{
+				project_steps.resize(first);
+				project_string_consts.resize(saved_str_len);
+				next_int64_slot = saved_slot;
+				if (pg_yaap_trace_hooks && agg->is_distinct)
+					elog(LOG, "pg_yaap: count distinct non-bare expr lowering failed");
+				return false;
+			}
+			const uint16_t n_steps = static_cast<uint16_t>(project_steps.size() - first);
+			if (n_steps > 0)
+			{
+				project_exprs.push_back(ProjectExprDesc{first, n_steps, lowered_slot, lowered_scale, 0});
+				materialized_exprs.push_back(MaterializedOptExpr{arg, lowered_scale, lowered_slot});
+			}
+			out_desc.input_col_idx = lowered_slot;
+			out_input_is_string = is_str_expr;
+			out_kind = agg->is_distinct ? TdcAggKind::COUNT_DISTINCT_NONNULL : TdcAggKind::COUNT_NONNULL;
+			return true;
 		}
 		if (bare_col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
 			bare_col->decode_kind == ColumnDecodeKind::INT32_DATE)
@@ -2525,10 +2595,13 @@ HasOuterHashJoin(const PipelineOperator *op)
 {
 	if (op == nullptr)
 		return false;
+	if (op->type() == pg_yaap::pipeline::PhysicalOperatorType::WINDOW)
+		return true;
 	if (op->type() == pg_yaap::pipeline::PhysicalOperatorType::HASH_JOIN) {
 		const auto *join = static_cast<const PipelineHashJoin *>(op);
 		if (join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::LEFT ||
-			join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::RIGHT)
+			join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::RIGHT ||
+			join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::FULL)
 			return true;
 	}
 	for (const auto &child : op->children())

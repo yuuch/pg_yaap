@@ -4403,7 +4403,57 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	if (batch == nullptr && !partitioned_build && (!DsaPointerIsValid(payload->hash_table_dp) ||
 		!DsaPointerIsValid(payload->hash_links_dp) ||
 		!DsaPointerIsValid(payload->hash_salts_dp)))
+	{
+		if (join_mode == HashJoinMatchMode::LEFT ||
+			join_mode == HashJoinMatchMode::FULL ||
+			join_mode == HashJoinMatchMode::ANTI ||
+			join_mode == HashJoinMatchMode::MARK ||
+			join_mode == HashJoinMatchMode::MARK_FILTER_NOT)
+		{
+			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
+			out.reset();
+			if (in.count > 0)
+			{
+				uint16_t unmatched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const uint8_t *null_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const TupleDataCollection *null_build_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				for (uint16_t i = 0; i < in.count; ++i)
+				{
+					unmatched_probe_rows[i] = i;
+					null_build_rows[i] = nullptr;
+					null_build_tdcs[i] = nullptr;
+				}
+				CopyRowsByResolvedMappingBatch(in,
+					unmatched_probe_rows,
+					null_build_tdcs,
+					null_build_rows,
+					op_state.fast_probe.resolved_output_columns.data(),
+					op_state.fast_probe.output_column_count,
+					out,
+					0,
+					in.count);
+				out.count = in.count;
+				if (join_mode == HashJoinMatchMode::MARK)
+				{
+					for (uint16_t col_idx = 0; col_idx < output_column_count; ++col_idx)
+					{
+						if (output_columns[col_idx].side != HashJoinOutputSide::MARK)
+							continue;
+						const uint8_t slot = output_columns[col_idx].output_chunk_slot;
+						for (uint16_t row = 0; row < out.count; ++row)
+						{
+							out.int32_columns[slot][row] = 0;
+							out.nulls[slot][row] = 0;
+						}
+					}
+				}
+				op_state.cursor.current_input_drained = true;
+				op_state.initialized = true;
+				return OperatorResultType::HAVE_MORE_OUTPUT;
+			}
+		}
 		return OperatorResultType::NEED_MORE_INPUT;
+	}
 
 	const uint32_t *bucket_heads = partitioned_build || batch != nullptr ? nullptr :
 		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->hash_table_dp));
@@ -4809,7 +4859,9 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				if (mark_filter_not && marker_states[0] != 0)
 					batch_count = 0;
 			}
-			if ((join_mode == HashJoinMatchMode::ANTI || join_mode == HashJoinMatchMode::LEFT) &&
+			if ((join_mode == HashJoinMatchMode::ANTI ||
+				 join_mode == HashJoinMatchMode::LEFT ||
+				 join_mode == HashJoinMatchMode::FULL) &&
 				probe_complete && batch_count == 0 && !op_state.cursor.probe_matched)
 			{
 				matched_probe_rows[0] = probe_row_idx;

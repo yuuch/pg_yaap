@@ -350,14 +350,23 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (!LookupOrAddScanFilterInput(*col, inputs, step.left_idx))
 			return false;
 
-		if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+		if (col->decode_kind == ColumnDecodeKind::INT32_DATE ||
+			(col->decode_kind == ColumnDecodeKind::INT64_INT8 && col->type_oid == DATEOID))
 		{
 			DateADT date_const = 0;
 			if (!EvaluateDateExpression(const_expr, date_const) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
+			if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+			{
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
+			}
+			else
+			{
+				step.op = FilterStepOp::INT64_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(static_cast<int64_t>(date_const));
+			}
 			return true;
 		}
 		if (constant == nullptr)
@@ -618,7 +627,9 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 	}
 	auto is_integral_numeric = [](ColumnDecodeKind kind)
 	{
-		return kind == ColumnDecodeKind::INT32_INT4 || kind == ColumnDecodeKind::INT64_INT8;
+		return kind == ColumnDecodeKind::INT32_INT4 ||
+			kind == ColumnDecodeKind::INT32_DATE ||
+			kind == ColumnDecodeKind::INT64_INT8;
 	};
 	auto is_numeric_family = [&](ColumnDecodeKind kind)
 	{
@@ -1058,14 +1069,23 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		const ColumnSchema *col = nullptr;
 		if (!locate(side_expr, col_expr, source_op, step.left_idx, col) || col == nullptr)
 			return false;
-		if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+		if (col->decode_kind == ColumnDecodeKind::INT32_DATE ||
+			(col->decode_kind == ColumnDecodeKind::INT64_INT8 && col->type_oid == DATEOID))
 		{
 			DateADT date_const = 0;
 			if (!EvaluateDateExpression(constant, date_const) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
+			if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+			{
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
+			}
+			else
+			{
+				step.op = FilterStepOp::INT64_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(static_cast<int64_t>(date_const));
+			}
 			return true;
 		}
 		if (col->decode_kind == ColumnDecodeKind::INT32_INT4)
@@ -1220,7 +1240,9 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 	}
 	auto is_integral_numeric = [](ColumnDecodeKind kind)
 	{
-		return kind == ColumnDecodeKind::INT32_INT4 || kind == ColumnDecodeKind::INT64_INT8;
+		return kind == ColumnDecodeKind::INT32_INT4 ||
+			kind == ColumnDecodeKind::INT32_DATE ||
+			kind == ColumnDecodeKind::INT64_INT8;
 	};
 	auto is_numeric_family = [&](ColumnDecodeKind kind)
 	{
@@ -1249,9 +1271,11 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		}
 		if (!(left_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED ||
 			  left_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
+			  left_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
 			  left_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8) ||
 			!(right_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED ||
 			  right_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
+			  right_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
 			  right_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8))
 		{
 			log_join_compare_failure();
