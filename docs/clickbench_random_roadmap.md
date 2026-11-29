@@ -136,7 +136,8 @@ ClickBench `random/`（参见 `ClickBench/random/README.md` 与 `generate-querie
   - `meson test -C build-release --print-errorlogs`：**4/4** 全过。
   - 专项回归 `tests/batch2_window_setop_join.py`：**11/11** 全过（与原生 PG 逐行一致）。
   - 标准 ClickBench 43 条在 `test_cb_rand` 上：**43/43** 全部由 YAAP 接管执行（`0` fallback、`0` error）。
-  - TPC-H SF10（`tpch`，8 workers / `4GB`）：**22/22** 全部通过，无回归。
+  - TPC-H SF10（`tpch`，12 workers / `shared_buffers=10GB` / `memory_limit=8GB`）：**22/22 EXACT**，2 轮取优总耗时 `20,882.72 ms`（`2026-11-26` 基线 `29,045.89 ms`），无回归。
+  - TPC-H SF100（`tpch100g`，12 workers / `shared_buffers=10GB` / `memory_limit=8GB`）：**22/22 PASS**，总耗时 `428,066.97 ms` vs `2026-11-26` 基线 `428,970.12 ms`（`-0.2%`），21/22 逐字节一致且 Q01 `sum_charge` 128 位溢出已修复。
 
 ### 2.1 `PhysicalWindow` 并行窗口执行算子（最高优先级，命中 33 / 100 题）
 - **现状与样例**：
