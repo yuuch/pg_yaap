@@ -12,3 +12,10 @@ option(
   description: 'Optional path to llvm-config; required when pg_config.h enables USE_LLVM',
 )
 
+option(
+  'march',
+  type: 'string',
+  value: 'native',
+  description: 'Target CPU architecture passed to -march= (use a portable baseline like x86-64-v2 or armv8-a for release binaries, or empty to omit)',
+)
+
