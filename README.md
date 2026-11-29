@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 20.8s (22/22 exact match) vs pg_duckdb v1.2.2 63.3s; SF100: 432.6s (22/22 exact match) vs pg_duckdb v1.2.2 710.2s."
+      alt="TPC-H SF10: 20.8s (22/22) vs pg_duckdb v1.2.2 63.3s; SF100: 432.6s (22/22) vs 710.2s. TPC-DS SF10: 191.5s shared (103/103, 1.59×) vs 304.6s; SF100: 1,535.7s shared (103/103, 1.55×) vs 2,384.4s."
     />
   </picture>
 </p>
@@ -114,6 +114,12 @@ All **99 TPC-DS queries (103 SQL statements)** on the same Apple M4 Pro host and
 | **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,384.4 s (`98`) | — | DuckDB `v2.0.1`, default scan (`4GB`, `2` workers / `2` threads), `180 s` cap; `q23a`/`q23b`/`q95` TO, `q02`/`q59` filter error |
 
 `Shared Completed` sums only the queries completed by both engines (`100` at SF10, `98` at SF100). On all verified queries, `pg_yaap` matches reference outputs (`75` exact + `27` close numeric rounding at SF10; `70` exact + `28` close numeric rounding at SF100); `pg_duckdb` hit an internal filter error on `q02`/`q59` (`__internal_tablefilter_selectivity_optional`) and timed out on `q95` (SF10) and `q23a`/`q23b`/`q95` (SF100).
+
+![TPC-DS SF10 and SF100 total runtime comparison](imgs/tpcds_total.svg)
+
+![TPC-DS SF10 per-query runtime comparison](imgs/tpcds_sf10_comparison.svg)
+
+![TPC-DS SF100 per-query runtime comparison](imgs/tpcds_sf100_comparison.svg)
 
 ## Execution in Action
 

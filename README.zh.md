@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 20.8 秒（22/22 逐行一致，pg_duckdb v1.2.2 63.3 秒）；SF100: 432.6 秒（22/22 逐行一致，pg_duckdb v1.2.2 710.2 秒）。"
+      alt="TPC-H SF10: 20.8秒（22/22）vs pg_duckdb v1.2.2 63.3秒；SF100: 432.6秒（22/22）vs 710.2秒。TPC-DS SF10: 191.5秒共同完成（103/103，1.59×）vs 304.6秒；SF100: 1,535.7秒共同完成（103/103，1.55×）vs 2,384.4秒。"
     />
   </picture>
 </p>
@@ -114,6 +114,12 @@ PostgreSQL 保留解析、Catalog、原生堆表存储、MVCC 与客户端协议
 | **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 超时 / 2 报错 | 2,384.4 s（`98` 条） | — | DuckDB `v2.0.1`，默认扫描配置（`4GB`，`2` worker / `2` 线程），`180 s` 上限；`q23a`/`q23b`/`q95` 超时，`q02`/`q59` 过滤器报错 |
 
 “共同完成耗时”仅统计两套引擎均完成的查询（SF10 为 `100` 条，SF100 为 `98` 条）。所有有参考结果的查询均通过正确性校验（SF10 为 `75` 条逐行一致 + `27` 条数值精度近似一致；SF100 为 `70` 条逐行一致 + `28` 条数值精度近似一致）；`pg_duckdb` 在 `q02`/`q59` 触发内部过滤下推报错（`__internal_tablefilter_selectivity_optional`），并在 `q95`（SF10）与 `q23a`/`q23b`/`q95`（SF100）超时。
+
+![TPC-DS SF10 与 SF100 总耗时对比](imgs/tpcds_total.svg)
+
+![TPC-DS SF10 逐条查询耗时对比](imgs/tpcds_sf10_comparison.svg)
+
+![TPC-DS SF100 逐条查询耗时对比](imgs/tpcds_sf100_comparison.svg)
 
 ## Execution in Action
 
