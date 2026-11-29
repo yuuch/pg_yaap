@@ -44,10 +44,10 @@
   <text x="674" y="251" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#E6EDF3">103/103 OK</text>
   <text x="408" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#FF6B6B">1,535.7s</text>
   <text x="558" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8B949E">shared 98 queries</text>
-  <text x="558" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">1.55× vs pg_duckdb</text>
+  <text x="558" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">1.57× vs pg_duckdb</text>
   <line x1="408" y1="324" x2="718" y2="324" stroke="#30363D" stroke-width="1"/>
-  <text x="408" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#E6EDF3">pg_duckdb v1.2.2: 2,384.4s (98/103 · 3 TO, 2 Err)</text>
-  <text x="408" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8B949E">All 103: 1,818.6s · 1.77× geomean · 90/98 faster</text>
+  <text x="408" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#E6EDF3">pg_duckdb v1.2.2: 2,407.6s (98/103 · 3 TO, 2 Err)</text>
+  <text x="408" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8B949E">All 103: 1,818.6s · 1.78× geomean · 91/98 faster</text>
 
   <text x="24" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8B949E">Identical PG 18.3 server (UTF8 Heap, 4GB shared_buffers, 12 workers). 22/22 TPC-H &amp; 103/103 TPC-DS completed with 0 timeouts.</text>
 </svg>

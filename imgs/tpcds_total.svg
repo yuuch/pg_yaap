@@ -35,9 +35,9 @@
   <text x="42" y="81" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12.5" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · Identical PG 18.3 server (4GB SB, 12 workers, worker AIO) · pg_duckdb v1.2.2 vs pg_yaap</text>
   <g font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#111111">
     <rect x="218" y="111" width="14" height="14" fill="#FFB703" stroke="#111111" stroke-width="1.8"/>
-    <text x="238" y="122">pg_duckdb v1.2.2 (DuckDB v2.0.1, default scan)</text>
-    <rect x="572" y="111" width="14" height="14" fill="#FF2E63" stroke="#111111" stroke-width="1.8"/>
-    <text x="592" y="122">pg_yaap (103/103 completed, 0 timeout / 0 fail)</text>
+    <text x="238" y="122">pg_duckdb v1.2.2 (DuckDB v2.0.1; SF100 aligned 8GB / 12w)</text>
+    <rect x="598" y="111" width="14" height="14" fill="#FF2E63" stroke="#111111" stroke-width="1.8"/>
+    <text x="618" y="122">pg_yaap (103/103 completed, 0 timeout / 0 fail)</text>
   </g>
   <rect x="34" y="138" width="912" height="132" fill="#FFFDF8" stroke="#111111" stroke-width="2.2"/>
   <rect x="34" y="138" width="912" height="54" fill="#FAF6E6" fill-opacity="0.7"/>
@@ -87,9 +87,9 @@
   <text x="734.0" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">2,500s</text>
   <text x="234" y="313" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="900" fill="#111111">pg_duckdb v1.2.2</text>
   <text x="234" y="328" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#475569">98/103 OK · 3 TO (180s), 2 Err</text>
-  <rect x="251.0" y="305" width="463.5" height="22" fill="#111111"/>
-  <rect x="248.0" y="302" width="463.5" height="22" fill="#FFB703" stroke="#111111" stroke-width="2"/>
-  <text x="723.5" y="318" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">2,384.4 s</text>
+  <rect x="251.0" y="305" width="468.0" height="22" fill="#111111"/>
+  <rect x="248.0" y="302" width="468.0" height="22" fill="#FFB703" stroke="#111111" stroke-width="2"/>
+  <text x="728.0" y="318" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">2,407.6 s</text>
   <text x="234" y="367" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="900" fill="#FF2E63">pg_yaap</text>
   <text x="234" y="382" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="700" fill="#111111">103/103 OK · 1,818.6s all 103</text>
   <rect x="251.0" y="359" width="298.5" height="22" fill="#25E2FF"/>
@@ -97,7 +97,7 @@
   <g transform="translate(560.5,355)">
     <polygon points="8,4 270,4 262,27 0,27" fill="#25E2FF"/>
     <polygon points="4,0 266,0 258,23 -4,23" fill="#FFD600" stroke="#111111" stroke-width="2.4"/>
-    <text x="131.0" y="16.2" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" font-style="italic" fill="#111111">1,535.7 s · 1.55× (90/98 wins)</text>
+    <text x="131.0" y="16.2" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" font-style="italic" fill="#111111">1,535.7 s · 1.57× (91/98 wins)</text>
   </g>
   <text x="36" y="458" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">TPC-DS 99 queries (103 statements) on identical PG 18.3 server. Shared Completed sums queries finished by both engines; pg_yaap finished 103/103 at both scales.</text>
 </svg>

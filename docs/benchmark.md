@@ -149,7 +149,9 @@ All **99 official TPC-DS queries (103 SQL statements)** (with `q14a/b`, `q23a/b`
 ### Setup
 
 - **`pg_yaap` (`-Dbuildtype=release`, `-O3`):** `12` workers, `pg_yaap.memory_limit = '4GB'` (SF10) / `'8GB'` (SF100), `statement_timeout = 120s` (SF10) / `180s` (SF100).
-- **`pg_duckdb v1.2.2` (DuckDB `v2.0.1`):** default scan configuration (`duckdb.max_memory = 4096` MB, `duckdb.threads = -1`, `duckdb.max_workers_per_postgres_scan = 2`, `duckdb.threads_for_postgres_scan = 2`), `statement_timeout = 60s` (SF10) / `180s` (SF100).
+- **`pg_duckdb v1.2.2` (DuckDB `v2.0.1`):**
+  - **SF10:** `duckdb.max_memory = 4096` MB, `duckdb.threads = -1`, `duckdb.max_workers_per_postgres_scan = 2`, `duckdb.threads_for_postgres_scan = 2`, `statement_timeout = 60s`.
+  - **SF100 (aligned):** `duckdb.max_memory = 8192` MB (`8GB`), `duckdb.threads = -1` (all 14 cores), `duckdb.max_workers_per_postgres_scan = 12`, `duckdb.threads_for_postgres_scan = 2`, `statement_timeout = 180s`. *(At out-of-the-box `4GB / 2w`, `pg_duckdb` scored `2,384.36 s` across the same 98 shared queries — raising to `8GB / 12w` sped up memory-heavy `q67` from `66.4 s` to `33.0 s` while adding multi-scan coordination overhead on queries such as `q04` and `q46`.)*
 - **Databases:** SF10 `~20 GB` (`tpcds`); SF100 `~107 GB` (`tpcds`, `0` indexes, `ANALYZE`d).
 
 ### Summary
@@ -158,8 +160,8 @@ All **99 official TPC-DS queries (103 SQL statements)** (with `q14a/b`, `q23a/b`
 |---|---|---:|---:|---:|---:|---|
 | **SF10** | `pg_yaap` | **103 / 103** | 0 | **191.51 s** (`100`) | **204.46 s** | `75` exact + `27` close numeric match (`1` no ref: `q95`); **`1.59×`** total / **`2.21×`** geomean (`82/100` faster) |
 | **SF10** | `pg_duckdb v1.2.2` | 100 / 103 | 1 TO / 2 Err | 304.62 s (`100`) | — | `q95` timed out (`60 s`); `q02`, `q59` failed with `Invalid Filter: __internal_tablefilter_selectivity_optional` |
-| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.66 s** (`98`) | **1,818.64 s** | `70` exact + `28` close numeric match (`5` no `pg_duckdb` ref); **`1.55×`** total / **`1.77×`** geomean (`90/98` faster) |
-| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,384.36 s (`98`) | — | `q23a`, `q23b`, `q95` timed out (`180 s`); `q02`, `q59` failed with `Invalid Filter` |
+| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.66 s** (`98`) | **1,818.64 s** | `70` exact + `28` close numeric match (`5` no `pg_duckdb` ref); **`1.57×`** total / **`1.78×`** geomean (`91/98` faster) |
+| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,407.55 s (`98`) | — | Aligned `8GB / 12w`; `q23a`, `q23b`, `q95` timed out (`180 s`); `q02`, `q59` failed with `Invalid Filter` |
 
 > **Verification notes:** Every query executed through `pg_yaap`'s optimizer + parallel pipeline path with zero crashes, OOMs, or PostgreSQL fallbacks. `close` matches reflect intentional scale-2 / 128-bit `NUMERIC` and float rounding differences versus exact PostgreSQL/DuckDB decimals (and on `q21`, `q73`, `q78`, `q83`, `pg_yaap` matched PostgreSQL integer-division semantics rather than DuckDB's floating-point division).
 
