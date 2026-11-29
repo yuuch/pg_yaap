@@ -67,7 +67,7 @@ llvm_libs = []
 if pg_has_llvm
   llvm_config_opt = get_option('llvm_config')
   if llvm_config_opt == ''
-    llvm_config = find_program(['llvm-config', 'llvm-config-19', 'llvm-config-18'], required: true)
+    llvm_config = find_program(['llvm-config', 'llvm-config-21', 'llvm-config-20', 'llvm-config-19', 'llvm-config-18'], required: true)
   else
     llvm_config = find_program(llvm_config_opt, required: true)
   endif
@@ -101,13 +101,16 @@ endif
 
 pg_yaap_sources = []
 
+pg_yaap_march = get_option('march')
 pg_yaap_optimize_args = [
   '-O3',
-  '-march=native',
   '-ftree-vectorize',
   '-funroll-loops',
   '-ffast-math',
 ]
+if pg_yaap_march != ''
+  pg_yaap_optimize_args += ['-march=' + pg_yaap_march]
+endif
 
 pg_yaap_inc = include_directories(
   'src/bridge',
