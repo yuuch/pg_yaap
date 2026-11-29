@@ -57,8 +57,19 @@ std::unique_ptr<LogicalOperator> JoinOrderPlanEnumerator::Solve() {
     }
 
     InitializeLeafPlans();
-    if (!SolveJoinOrderExactly()) {
-        return nullptr;
+    constexpr size_t kExactDpMaxRelations = 12;
+    if (component_relation_count_ <= kExactDpMaxRelations) {
+        if (!SolveJoinOrderExactly()) {
+            plans_.clear();
+            InitializeLeafPlans();
+            if (!SolveJoinOrderApproximately()) {
+                return nullptr;
+            }
+        }
+    } else {
+        if (!SolveJoinOrderApproximately()) {
+            return nullptr;
+        }
     }
 
     auto full_plan = plans_.find(subset_mask_);
@@ -325,6 +336,62 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderExactly() {
         }
     }
     return true;
+}
+
+bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
+    query_graph_manager_.Build(conditions_);
+    std::vector<uint64_t> active;
+    active.reserve(component_relation_count_);
+    for (size_t idx = 0; idx < relations_.size(); ++idx) {
+        uint64_t mask = uint64_t{1} << idx;
+        if ((mask & subset_mask_) != 0) {
+            active.push_back(mask);
+        }
+    }
+    while (active.size() > 1) {
+        bool found = false;
+        size_t best_i = 0;
+        size_t best_j = 1;
+        double best_cost = 0.0;
+        uint64_t best_union = 0;
+        for (size_t i = 0; i < active.size(); ++i) {
+            for (size_t j = i + 1; j < active.size(); ++j) {
+                uint64_t a = active[i];
+                uint64_t b = active[j];
+                auto& set_a = query_graph_manager_.GetSetManager().GetJoinRelation(a);
+                auto& set_b = query_graph_manager_.GetSetManager().GetJoinRelation(b);
+                bool ab = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_a, set_b).empty();
+                bool ba = !query_graph_manager_.GetQueryGraphEdges().GetConnections(set_b, set_a).empty();
+                if (!ab && !ba) {
+                    continue;
+                }
+                uint64_t u = a | b;
+                plans_.erase(u);
+                if (ab) {
+                    TryEmitPair(a, b);
+                }
+                if (ba) {
+                    TryEmitPair(b, a);
+                }
+                auto it = plans_.find(u);
+                if (it != plans_.end()) {
+                    if (!found || it->second->cost < best_cost) {
+                        found = true;
+                        best_i = i;
+                        best_j = j;
+                        best_cost = it->second->cost;
+                        best_union = u;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        active[best_i] = best_union;
+        active.erase(active.begin() + static_cast<std::ptrdiff_t>(best_j));
+    }
+    return plans_.find(subset_mask_) != plans_.end();
 }
 
 size_t JoinOrderPlanEnumerator::HighestRelationIndex(uint64_t mask) const {

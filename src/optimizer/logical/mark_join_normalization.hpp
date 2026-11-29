@@ -10,7 +10,9 @@ struct TableIndex;
 class Expression;
 class LogicalOperator;
 
-void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan, std::set<size_t> table_bindings = {});
+void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan,
+                                                 std::set<size_t> table_bindings = {},
+                                                 bool allow_standalone_filter_marks = true);
 
 bool IsExistsStyleMarkJoinRHS(LogicalOperator* rhs);
 

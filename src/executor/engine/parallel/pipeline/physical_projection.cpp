@@ -1751,6 +1751,7 @@ ExecuteStep(const ProjectStep &step,
 		{
 			out.clear_wide128(step.out_chunk_slot);
 			std::memset(out_nulls, 1, count);
+			std::memset(out.string_columns[step.out_chunk_slot], 0, count * sizeof(VecStringRef));
 			return;
 		}
 

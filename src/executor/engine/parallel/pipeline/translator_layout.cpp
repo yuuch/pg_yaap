@@ -196,7 +196,7 @@ MapProjectedExprSchema(Oid type_oid,
 			cs.typmod = -1;
 			cs.typlen = 4;
 			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT32_DATE;
+			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
 			break;
 		case INT2OID:
 			cs.typmod = -1;
@@ -211,11 +211,20 @@ MapProjectedExprSchema(Oid type_oid,
 			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
 			break;
 		case NUMERICOID:
-			cs.typmod = MakeNumericTypmod(18, numeric_scale);
+		{
+			const int32_t in_prec = (typmod >= VARHDRSZ)
+				? (((typmod - VARHDRSZ) >> 16) & 0xFFFF)
+				: 0;
+			/* Preserve wide128 precision when already >18, or promote high-scale
+			 * numeric expressions (e.g. 1.3 * AVG(...) at scale 12..13) where
+			 * int64_t overflows at small integer magnitudes. */
+			const int32_t out_prec = (in_prec > 18 || numeric_scale > 6) ? 38 : 18;
+			cs.typmod = MakeNumericTypmod(out_prec, numeric_scale);
 			cs.typlen = -1;
 			cs.typbyval = false;
 			cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
 			break;
+		}
 		case BPCHAROID:
 		case TEXTOID:
 		case VARCHAROID:
@@ -354,6 +363,7 @@ BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout 
 		(void) TupleDataLayoutAppendColumn(&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale);
 	}
 	TupleDataLayoutSeal(&out);
+	TupleDataLayoutEnableValidity(&out);
 	return true;
 }
 
@@ -386,11 +396,8 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 					 bool unique_output_slots,
 					 const ColumnRef *mark_output_ref)
 {
-	uint8_t next_int32_slot = 0;
-	uint8_t next_int64_slot = 0;
-	uint8_t next_double_slot = 0;
-	uint8_t next_string_slot = 0;
 	uint8_t next_output_slot = 0;
+	(void) unique_output_slots;
 	out_mappings.clear();
 	out_schema.clear();
 	out_mappings.reserve(output_cols.size());
@@ -405,7 +412,7 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 			mark_col.typmod = -1;
 			mark_col.typlen = 1;
 			mark_col.typbyval = true;
-			mark_col.chunk_slot = unique_output_slots ? next_output_slot++ : next_int32_slot++;
+			mark_col.chunk_slot = next_output_slot++;
 			mark_col.src_attno = 0;
 			mark_col.decode_kind = ColumnDecodeKind::INT32_INT4;
 			if (mark_col.chunk_slot >= kDataChunkMaxSlots)
@@ -440,17 +447,11 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 			case ColumnDecodeKind::INT32_CHAR:
 			case ColumnDecodeKind::INT32_DATE:
 			case ColumnDecodeKind::INT32_INT4:
-				out_col.chunk_slot = unique_output_slots ? next_output_slot++ : next_int32_slot++;
-				break;
 			case ColumnDecodeKind::INT64_INT8:
 			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				out_col.chunk_slot = unique_output_slots ? next_output_slot++ : next_int64_slot++;
-				break;
 			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				out_col.chunk_slot = unique_output_slots ? next_output_slot++ : next_double_slot++;
-				break;
 			case ColumnDecodeKind::STRING_REF:
-				out_col.chunk_slot = unique_output_slots ? next_output_slot++ : next_string_slot++;
+				out_col.chunk_slot = next_output_slot++;
 				break;
 			case ColumnDecodeKind::NONE:
 				if (pg_yaap_trace_hooks)
@@ -536,6 +537,7 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			agg_numeric_scales[i]);
 	}
 	TupleDataLayoutSeal(&out);
+	TupleDataLayoutEnableValidity(&out);
 	return true;
 }
 
@@ -570,6 +572,7 @@ AppendAggOutputColumn(TdcAggKind kind,
 			cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
 			break;
 		case TdcAggKind::AVG_NUMERIC:
+		case TdcAggKind::STDDEV_SAMP:
 			cs.type_oid = NUMERICOID;
 			cs.typmod = -1;
 			cs.typlen = -1;
@@ -599,10 +602,7 @@ BuildSeqScanColumns(Oid relid,
 {
 	Relation rel = relation_open(relid, AccessShareLock);
 	TupleDesc td = RelationGetDescr(rel);
-	uint8_t i32 = 0;
-	uint8_t i64 = 0;
-	uint8_t dbl = 0;
-	uint8_t str = 0;
+	uint8_t next_slot = 0;
 	out.clear();
 	out.reserve(cols.size());
 	for (const ColumnRef &ref : cols)
@@ -627,38 +627,38 @@ BuildSeqScanColumns(Oid relid,
 				cs.decode_kind = UseInt32CharDecodeForColumn(attr->atttypid, attr->atttypmod) ?
 					ColumnDecodeKind::INT32_CHAR :
 					ColumnDecodeKind::STRING_REF;
-				cs.chunk_slot = (cs.decode_kind == ColumnDecodeKind::INT32_CHAR) ? i32++ : str++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case CHAROID:
 				cs.decode_kind = ColumnDecodeKind::INT32_CHAR;
-				cs.chunk_slot = i32++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case DATEOID:
 				cs.decode_kind = ColumnDecodeKind::INT32_DATE;
-				cs.chunk_slot = i32++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case INT2OID:
 			case INT4OID:
 				cs.decode_kind = ColumnDecodeKind::INT32_INT4;
-				cs.chunk_slot = i32++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case INT8OID:
 			case TIMESTAMPOID:
 				cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-				cs.chunk_slot = i64++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case NUMERICOID:
 				cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
-				cs.chunk_slot = i64++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case FLOAT8OID:
 				cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
-				cs.chunk_slot = dbl++;
+				cs.chunk_slot = next_slot++;
 				break;
 			case TEXTOID:
 			case VARCHAROID:
 				cs.decode_kind = ColumnDecodeKind::STRING_REF;
-				cs.chunk_slot = str++;
+				cs.chunk_slot = next_slot++;
 				break;
 			default:
 				relation_close(rel, AccessShareLock);
@@ -672,9 +672,9 @@ BuildSeqScanColumns(Oid relid,
 		out.push_back(cs);
 	}
 	relation_close(rel, AccessShareLock);
-	next_int32_slot = i32;
-	next_int64_slot = i64;
-	next_double_slot = dbl;
+	next_int32_slot = next_slot;
+	next_int64_slot = next_slot;
+	next_double_slot = next_slot;
 	return true;
 }
 

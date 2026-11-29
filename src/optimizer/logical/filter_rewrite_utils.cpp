@@ -2,12 +2,16 @@
 
 #include "../adapter/yaap_adapter.hpp"
 #include "../optimizer/optimizer_stats.hpp"
+#include "../planner/decorrelate_rewrite_utils.hpp"
+
+#include <set>
 
 namespace yaap {
 
 namespace {
 
 constexpr int kPgAndExpr = 0;
+constexpr int kPgOrExpr = 1;
 
 bool IsProjectionExpressionPushdownSafe(Expression* expression) {
     if (!expression) {
@@ -23,6 +27,38 @@ bool IsProjectionExpressionPushdownSafe(Expression* expression) {
     }
 }
 
+void FlattenDisjuncts(std::unique_ptr<Expression> expression,
+                      std::vector<std::unique_ptr<Expression>>& out) {
+    if (!expression) {
+        return;
+    }
+    if (expression->type == ExpressionType::BOUND_CONJUNCTION &&
+        static_cast<BoundConjunctionExpression*>(expression.get())->bool_expr_type == kPgOrExpr) {
+        auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
+        for (auto& child : conj->children) {
+            FlattenDisjuncts(std::move(child), out);
+        }
+        return;
+    }
+    out.push_back(std::move(expression));
+}
+
+void FlattenRawConjuncts(std::unique_ptr<Expression> expression,
+                         std::vector<std::unique_ptr<Expression>>& out) {
+    if (!expression) {
+        return;
+    }
+    if (expression->type == ExpressionType::BOUND_CONJUNCTION &&
+        static_cast<BoundConjunctionExpression*>(expression.get())->bool_expr_type == kPgAndExpr) {
+        auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
+        for (auto& child : conj->children) {
+            FlattenRawConjuncts(std::move(child), out);
+        }
+        return;
+    }
+    out.push_back(std::move(expression));
+}
+
 void AppendConjuncts(std::unique_ptr<Expression> expression,
                      std::vector<std::unique_ptr<Expression>>& output) {
     if (!expression) {
@@ -34,14 +70,99 @@ void AppendConjuncts(std::unique_ptr<Expression> expression,
     }
 
     auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
-    if (conjunction->bool_expr_type != kPgAndExpr) {
-        output.push_back(std::move(expression));
+    if (conjunction->bool_expr_type == kPgAndExpr) {
+        for (auto& child : conjunction->children) {
+            AppendConjuncts(std::move(child), output);
+        }
         return;
     }
 
-    for (auto& child : conjunction->children) {
-        AppendConjuncts(std::move(child), output);
+    if (conjunction->bool_expr_type == kPgOrExpr && conjunction->children.size() >= 2) {
+        /* Factor common AND-conjuncts out of OR branches:
+         * (X AND A) OR (X AND B) -> X AND (A OR B), which is exact under
+         * SQL 3-valued logic and enables decorrelation / pushdown of X. */
+        std::vector<std::unique_ptr<Expression>> branches;
+        FlattenDisjuncts(std::move(expression), branches);
+        if (branches.size() >= 2) {
+            std::vector<std::vector<std::unique_ptr<Expression>>> branch_conjuncts(branches.size());
+            std::vector<std::set<std::string>> branch_keys(branches.size());
+            for (size_t i = 0; i < branches.size(); ++i) {
+                FlattenRawConjuncts(std::move(branches[i]), branch_conjuncts[i]);
+                for (const auto& c : branch_conjuncts[i]) {
+                    branch_keys[i].insert(DecorrelatedExpressionFingerprint(c.get()));
+                }
+            }
+            std::set<std::string> common_keys;
+            for (const auto& k : branch_keys[0]) {
+                bool in_all = true;
+                for (size_t i = 1; i < branch_keys.size(); ++i) {
+                    if (branch_keys[i].find(k) == branch_keys[i].end()) {
+                        in_all = false;
+                        break;
+                    }
+                }
+                if (in_all) {
+                    common_keys.insert(k);
+                }
+            }
+            if (!common_keys.empty()) {
+                std::set<std::string> emitted_common;
+                bool any_branch_empty = false;
+                std::vector<std::unique_ptr<Expression>> residual_branches;
+                for (size_t i = 0; i < branch_conjuncts.size(); ++i) {
+                    std::vector<std::unique_ptr<Expression>> rem;
+                    for (auto& c : branch_conjuncts[i]) {
+                        auto key = DecorrelatedExpressionFingerprint(c.get());
+                        if (common_keys.find(key) != common_keys.end()) {
+                            if (emitted_common.insert(key).second) {
+                                AppendConjuncts(std::move(c), output);
+                            }
+                        } else {
+                            rem.push_back(std::move(c));
+                        }
+                    }
+                    if (rem.empty()) {
+                        any_branch_empty = true;
+                    } else if (rem.size() == 1) {
+                        residual_branches.push_back(std::move(rem[0]));
+                    } else {
+                        auto and_node = std::make_unique<BoundConjunctionExpression>(kPgAndExpr);
+                        and_node->children = std::move(rem);
+                        residual_branches.push_back(std::move(and_node));
+                    }
+                }
+                if (!any_branch_empty && !residual_branches.empty()) {
+                    if (residual_branches.size() == 1) {
+                        AppendConjuncts(std::move(residual_branches[0]), output);
+                    } else {
+                        auto or_node = std::make_unique<BoundConjunctionExpression>(kPgOrExpr);
+                        or_node->children = std::move(residual_branches);
+                        output.push_back(std::move(or_node));
+                    }
+                }
+                return;
+            }
+            /* No common conjuncts: rebuild original OR cleanly. */
+            auto rebuilt_or = std::make_unique<BoundConjunctionExpression>(kPgOrExpr);
+            for (size_t i = 0; i < branch_conjuncts.size(); ++i) {
+                if (branch_conjuncts[i].size() == 1) {
+                    rebuilt_or->children.push_back(std::move(branch_conjuncts[i][0]));
+                } else {
+                    auto and_node = std::make_unique<BoundConjunctionExpression>(kPgAndExpr);
+                    and_node->children = std::move(branch_conjuncts[i]);
+                    rebuilt_or->children.push_back(std::move(and_node));
+                }
+            }
+            output.push_back(std::move(rebuilt_or));
+            return;
+        }
+        if (branches.size() == 1) {
+            AppendConjuncts(std::move(branches[0]), output);
+        }
+        return;
     }
+
+    output.push_back(std::move(expression));
 }
 
 } // namespace

@@ -304,6 +304,7 @@ EmitWindow(const PhysicalWindow &op, OpDescriptor &out)
 	out.body.window.n_order_keys = op.n_order_keys();
 	out.body.window.n_window_funcs = op.n_window_funcs();
 	out.body.window._pad0 = 0;
+	out.body.window.rank_limit = op.rank_limit();
 }
 
 static void
@@ -381,7 +382,7 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 	out.body.hash_join.n_filter_steps = op.n_filter_steps();
 	out.body.hash_join.filter_bool_regs = op.filter_bool_regs();
 	out.body.hash_join.join_mode = op.join_mode();
-	out.body.hash_join._pad0[0] = 0;
+	out.body.hash_join.null_keys_match = op.null_keys_match() ? 1 : 0;
 	out.body.hash_join.filter_string_const_bytes = op.filter_string_const_bytes();
 	out.body.hash_join.max_rows = op.max_rows();
 }
@@ -517,7 +518,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					op.body.window.window_funcs,
 					op.body.window.n_window_funcs,
 					op.body.window.shared_payload,
-					const_cast<OpDescriptor *>(&op));
+					const_cast<OpDescriptor *>(&op),
+					op.body.window.rank_limit);
 
 			case OpKind::OUTPUT:
 				return std::make_unique<OutputSink>(
@@ -637,6 +639,7 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.hash_join.max_rows,
 				const_cast<OpDescriptor *>(&op));
 			join->SetRuntimeFilter(op.body.hash_join.runtime_filter);
+			join->set_null_keys_match(op.body.hash_join.null_keys_match != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
 				return std::make_unique<PhysicalHashJoinProbe>(
 					std::move(join), const_cast<OpDescriptor *>(&op));

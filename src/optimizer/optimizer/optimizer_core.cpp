@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace yaap {
 
@@ -46,6 +47,17 @@ OptimizerPass CardinalityEstimator::Pass() const {
 }
 
 RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
+    if (plan.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+        plan.children.size() == 2 && plan.children[0] && plan.children[1]) {
+        auto& cte = static_cast<LogicalMaterializedCTE&>(plan);
+        Rewrite(*plan.children[0]);
+        cte_cardinalities_[cte.table_index.index] =
+            std::max<size_t>(1, plan.children[0]->estimated_cardinality);
+        Rewrite(*plan.children[1]);
+        plan.estimated_cardinality = plan.children[1]->estimated_cardinality;
+        return statistics_helper_.Extract(plan);
+    }
+
     for (auto& child : plan.children) {
         Rewrite(*child);
     }
@@ -121,15 +133,30 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
             if (plan.children.size() == 2) {
                 size_t left = plan.children[0]->estimated_cardinality;
                 size_t right = plan.children[1]->estimated_cardinality;
-                plan.estimated_cardinality = (left == 0 || right == 0) ? 0 : left * right;
+                if (left == 0 || right == 0) {
+                    plan.estimated_cardinality = 0;
+                } else if (left > (SIZE_MAX / 4) / right) {
+                    plan.estimated_cardinality = SIZE_MAX / 4;
+                } else {
+                    plan.estimated_cardinality = left * right;
+                }
             }
             break;
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_WINDOW:
             if (plan.children.size() == 1) {
                 plan.estimated_cardinality = plan.children[0]->estimated_cardinality;
             }
             break;
+        case LogicalOperatorType::LOGICAL_CTE_REF: {
+            auto& cte_ref = static_cast<LogicalCTERef&>(plan);
+            auto it = cte_cardinalities_.find(cte_ref.cte_index.index);
+            if (it != cte_cardinalities_.end()) {
+                plan.estimated_cardinality = it->second;
+            }
+            break;
+        }
         case LogicalOperatorType::LOGICAL_DISTINCT:
             if (plan.children.size() == 1) {
                 auto input_stats = statistics_helper_.Extract(*plan.children[0]);
@@ -179,70 +206,11 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
     return statistics_helper_.Extract(plan);
 }
 
-static std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
-    Expression* expression,
-    const std::map<std::pair<size_t, size_t>, ColumnBinding>& replacements) {
-    if (!expression) {
-        return nullptr;
-    }
-
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            auto key = std::make_pair(column->binding.table_index.index, column->binding.column_index.index);
-            auto it = replacements.find(key);
-            if (it != replacements.end()) {
-                return std::make_unique<BoundColumnRefExpression>(it->second, column->table_name, column->column_name);
-            }
-            return std::make_unique<BoundColumnRefExpression>(column->binding, column->table_name, column->column_name);
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundFunctionExpression>(function->function_name, function->op_oid);
-            for (auto& child : function->children) {
-                clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            auto clone = std::make_unique<BoundAggregateExpression>(
-                aggregate->function_name, aggregate->agg_oid, aggregate->is_distinct);
-            for (auto& child : aggregate->children) {
-                clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
-            for (auto& child : conjunction->children) {
-                clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            auto clone = std::make_unique<BoundSubqueryExpression>(subquery->sublink_type, subquery->sublink_name);
-            clone->subquery_plan = nullptr;
-            for (auto& child : subquery->children) {
-                clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
-            }
-            return clone;
-        }
-        default:
-            return nullptr;
-    }
-}
-
 std::unique_ptr<LogicalOperator> CardinalityEstimator::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) {
         return nullptr;
     }
+    cte_cardinalities_.clear();
     Rewrite(*plan);
     return plan;
 }

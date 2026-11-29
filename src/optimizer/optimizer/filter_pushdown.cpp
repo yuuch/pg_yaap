@@ -1,5 +1,9 @@
 #include "optimizer_core.hpp"
 
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+
 #include "../logical/expression_rewriters.hpp"
 #include "../logical/filter_rewrite_utils.hpp"
 #include "../logical/logical_utils.hpp"
@@ -8,6 +12,328 @@
 namespace yaap {
 
 namespace {
+
+bool IsParamConstant(const BoundConstantExpression* c) {
+    return c && c->value.size() >= 6 && c->value.compare(0, 6, "param$") == 0;
+}
+
+bool IsNanConstant(const BoundConstantExpression* c) {
+    return c && (c->value == "NaN" || c->value == "nan" || c->value == "NAN");
+}
+
+bool TryParseStrictInt64(const std::string& s, int64_t& out) {
+    if (s.empty()) {
+        return false;
+    }
+    size_t start = 0;
+    if (s[0] == '-') {
+        if (s.size() == 1) {
+            return false;
+        }
+        start = 1;
+    }
+    for (size_t i = start; i < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+            return false;
+        }
+    }
+    char* end = nullptr;
+    errno = 0;
+    long long val = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0') {
+        return false;
+    }
+    out = static_cast<int64_t>(val);
+    return true;
+}
+
+bool IsKnownStringOid(uint32_t oid) {
+    return oid == 18 /* CHAROID */ || oid == 25 /* TEXTOID */ ||
+           oid == 705 /* UNKNOWNOID */ || oid == 1042 /* BPCHAROID */ ||
+           oid == 1043 /* VARCHAROID */;
+}
+
+bool HasNonNumericChar(const std::string& s) {
+    if (s.empty()) {
+        return true;
+    }
+    for (unsigned char ch : s) {
+        if (!std::isdigit(ch) && ch != '.' && ch != '+' && ch != '-' && ch != 'e' && ch != 'E') {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string TrimTrailingSpaces(const std::string& s) {
+    size_t end = s.size();
+    while (end > 0 && s[end - 1] == ' ') {
+        --end;
+    }
+    return s.substr(0, end);
+}
+
+const BoundConstantExpression* UnwrapConstantExpr(const Expression* expr) {
+    while (expr) {
+        if (expr->type == ExpressionType::BOUND_CONSTANT) {
+            return static_cast<const BoundConstantExpression*>(expr);
+        }
+        if (expr->type == ExpressionType::BOUND_FUNCTION) {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->children.size() == 1 &&
+                (fn->function_name == "text" || fn->function_name == "bpchar" ||
+                 fn->function_name == "varchar")) {
+                expr = fn->children[0].get();
+                continue;
+            }
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+bool IsExpressionStaticallyTrue(const Expression* expr) {
+    if (!expr || expr->type != ExpressionType::BOUND_FUNCTION) {
+        return false;
+    }
+    const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+    if (fn->function_name != "=" || fn->children.size() != 2) {
+        return false;
+    }
+    const auto* c0 = UnwrapConstantExpr(fn->children[0].get());
+    const auto* c1 = UnwrapConstantExpr(fn->children[1].get());
+    if (!c0 || !c1 || c0->is_null || c1->is_null ||
+        IsParamConstant(c0) || IsParamConstant(c1) ||
+        IsNanConstant(c0) || IsNanConstant(c1)) {
+        return false;
+    }
+    return c0->value == c1->value;
+}
+
+bool IsExpressionStaticallyFalse(const Expression* expr) {
+    if (!expr) {
+        return false;
+    }
+    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+        const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+        if (conj->bool_expr_type == 0 /* AND */) {
+            for (const auto& ch : conj->children) {
+                if (IsExpressionStaticallyFalse(ch.get())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (conj->bool_expr_type == 1 /* OR */ && !conj->children.empty()) {
+            for (const auto& ch : conj->children) {
+                if (!IsExpressionStaticallyFalse(ch.get())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    if (expr->type != ExpressionType::BOUND_FUNCTION) {
+        return false;
+    }
+    const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+    if (fn->children.size() != 2) {
+        return false;
+    }
+    const auto* c0 = UnwrapConstantExpr(fn->children[0].get());
+    const auto* c1 = UnwrapConstantExpr(fn->children[1].get());
+    if (!c0 || !c1 || c0->is_null || c1->is_null ||
+        IsParamConstant(c0) || IsParamConstant(c1) ||
+        IsNanConstant(c0) || IsNanConstant(c1)) {
+        return false;
+    }
+    if (fn->function_name == "=") {
+        int64_t v0 = 0, v1 = 0;
+        if (TryParseStrictInt64(c0->value, v0) && TryParseStrictInt64(c1->value, v1)) {
+            return v0 != v1;
+        }
+        const bool both_string_oids = IsKnownStringOid(c0->type_oid) && IsKnownStringOid(c1->type_oid);
+        if (both_string_oids || HasNonNumericChar(c0->value) || HasNonNumericChar(c1->value)) {
+            return TrimTrailingSpaces(c0->value) != TrimTrailingSpaces(c1->value);
+        }
+        return false;
+    }
+    if (fn->function_name == "<>" || fn->function_name == "!=") {
+        return c0->value == c1->value;
+    }
+    return false;
+}
+
+bool TryExtractBranchOutputs(const LogicalOperator* branch,
+                             size_t expected_cols,
+                             std::vector<ColumnBinding>& out_bindings,
+                             std::vector<std::string>& out_names) {
+    out_bindings.clear();
+    out_names.clear();
+    while (branch) {
+        switch (branch->type) {
+            case LogicalOperatorType::LOGICAL_FILTER:
+            case LogicalOperatorType::LOGICAL_ORDER:
+            case LogicalOperatorType::LOGICAL_DISTINCT:
+            case LogicalOperatorType::LOGICAL_LIMIT:
+                if (branch->children.size() != 1) {
+                    return false;
+                }
+                branch = branch->children[0].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                if (branch->children.size() != 2) {
+                    return false;
+                }
+                branch = branch->children[1].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_PROJECTION: {
+                const auto* proj = static_cast<const LogicalProjection*>(branch);
+                if (proj->expressions.size() != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    out_bindings.push_back(ColumnBinding{proj->table_index, ProjectionIndex{i}});
+                    out_names.push_back(i < proj->output_names.size() ? proj->output_names[i]
+                                                                      : "col" + std::to_string(i + 1));
+                }
+                return true;
+            }
+            case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+                const auto* sub = static_cast<const LogicalSetOperation*>(branch);
+                if (sub->output_names.size() != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    out_bindings.push_back(ColumnBinding{sub->table_index, ProjectionIndex{i}});
+                    out_names.push_back(sub->output_names[i]);
+                }
+                return true;
+            }
+            case LogicalOperatorType::LOGICAL_CTE_REF: {
+                const auto* cte_ref = static_cast<const LogicalCTERef*>(branch);
+                if (cte_ref->output_names.size() != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    out_bindings.push_back(ColumnBinding{cte_ref->table_index, ProjectionIndex{i}});
+                    out_names.push_back(cte_ref->output_names[i]);
+                }
+                return true;
+            }
+            case LogicalOperatorType::LOGICAL_GET: {
+                const auto* get = static_cast<const LogicalGet*>(branch);
+                if (get->projected_columns.size() != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    auto proj_idx = get->projected_columns[i];
+                    out_bindings.push_back(ColumnBinding{get->table_index, proj_idx});
+                    out_names.push_back(proj_idx.index < get->output_names.size()
+                                            ? get->output_names[proj_idx.index]
+                                            : "col" + std::to_string(i + 1));
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+bool IsBranchStaticallyFalse(const LogicalOperator* branch,
+                             const std::vector<std::unique_ptr<Expression>>& branch_filters) {
+    if (!branch || branch_filters.empty()) {
+        return false;
+    }
+    for (const auto& f : branch_filters) {
+        if (IsExpressionStaticallyFalse(f.get())) {
+            return true;
+        }
+    }
+    while (branch) {
+        if (branch->type == LogicalOperatorType::LOGICAL_FILTER ||
+            branch->type == LogicalOperatorType::LOGICAL_ORDER ||
+            branch->type == LogicalOperatorType::LOGICAL_DISTINCT ||
+            branch->type == LogicalOperatorType::LOGICAL_LIMIT) {
+            if (branch->children.size() != 1) {
+                return false;
+            }
+            branch = branch->children[0].get();
+            continue;
+        }
+        if (branch->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+            if (branch->children.size() != 2) {
+                return false;
+            }
+            branch = branch->children[1].get();
+            continue;
+        }
+        break;
+    }
+    if (!branch) {
+        return false;
+    }
+    if (branch->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        const auto* proj = static_cast<const LogicalProjection*>(branch);
+        std::map<std::pair<size_t, size_t>, Expression*> replacements;
+        for (size_t i = 0; i < proj->expressions.size(); ++i) {
+            replacements.emplace(std::make_pair(proj->table_index.index, i), proj->expressions[i].get());
+        }
+        for (const auto& f : branch_filters) {
+            if (CanRewriteProjectionFilter(f.get(), replacements)) {
+                auto rewritten = CloneExpressionWithExpressionReplacements(f.get(), replacements);
+                if (IsExpressionStaticallyFalse(rewritten.get())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (branch->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+        const auto* sub = static_cast<const LogicalSetOperation*>(branch);
+        if (sub->setop_type != SetOperationType::UNION || !sub->all ||
+            sub->children.size() != 2 || !sub->children[0] || !sub->children[1]) {
+            return false;
+        }
+        const size_t ncols = sub->output_names.size();
+        for (size_t b = 0; b < 2; ++b) {
+            std::vector<ColumnBinding> child_bindings;
+            std::vector<std::string> child_names;
+            if (!TryExtractBranchOutputs(sub->children[b].get(), ncols, child_bindings, child_names)) {
+                return false;
+            }
+            std::vector<std::unique_ptr<BoundColumnRefExpression>> refs;
+            std::map<std::pair<size_t, size_t>, Expression*> replacements;
+            refs.reserve(ncols);
+            for (size_t i = 0; i < ncols; ++i) {
+                refs.push_back(std::make_unique<BoundColumnRefExpression>(
+                    child_bindings[i], "setop_branch", child_names[i]));
+                replacements.emplace(std::make_pair(sub->table_index.index, i), refs.back().get());
+            }
+            std::vector<std::unique_ptr<Expression>> child_filters;
+            child_filters.reserve(branch_filters.size());
+            for (const auto& f : branch_filters) {
+                child_filters.push_back(CloneExpressionWithExpressionReplacements(f.get(), replacements));
+            }
+            if (!IsBranchStaticallyFalse(sub->children[b].get(), child_filters)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 void SplitFiltersByChildTables(std::vector<std::unique_ptr<Expression>>& expressions,
                                const std::set<size_t>& left_tables,
@@ -210,7 +536,10 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
     std::vector<std::unique_ptr<Expression>> push_filters;
     for (auto& expression : filter->expressions) {
         if (CanRewriteProjectionFilter(expression.get(), replacements)) {
-            push_filters.push_back(CloneExpressionWithExpressionReplacements(expression.get(), replacements));
+            auto rewritten = CloneExpressionWithExpressionReplacements(expression.get(), replacements);
+            if (!IsExpressionStaticallyTrue(rewritten.get())) {
+                push_filters.push_back(std::move(rewritten));
+            }
         } else {
             keep_filters.push_back(std::move(expression));
         }
@@ -266,6 +595,105 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoAggregate(std::unique_p
     return MakeFilterNode(std::move(aggregate_plan), std::move(keep_filters));
 }
 
+std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoSetOperation(std::unique_ptr<LogicalOperator> filter_plan) {
+    auto* filter = static_cast<LogicalFilter*>(filter_plan.get());
+    SplitConjunctions(filter->expressions);
+
+    auto setop_plan = std::move(filter_plan->children[0]);
+    auto* setop = static_cast<LogicalSetOperation*>(setop_plan.get());
+    if (setop->setop_type != SetOperationType::UNION || !setop->all ||
+        setop->children.size() != 2 || !setop->children[0] || !setop->children[1] ||
+        setop->output_names.empty()) {
+        return MakeFilterNode(std::move(setop_plan), std::move(filter->expressions));
+    }
+
+    const size_t ncols = setop->output_names.size();
+    std::vector<ColumnBinding> branch_bindings[2];
+    std::vector<std::string> branch_names[2];
+    for (size_t b = 0; b < 2; ++b) {
+        if (!TryExtractBranchOutputs(setop->children[b].get(), ncols, branch_bindings[b], branch_names[b])) {
+            return MakeFilterNode(std::move(setop_plan), std::move(filter->expressions));
+        }
+    }
+
+    std::vector<std::unique_ptr<Expression>> keep_filters;
+    std::vector<std::unique_ptr<Expression>> push_filters;
+    const std::set<size_t> setop_table{setop->table_index.index};
+    for (auto& expression : filter->expressions) {
+        std::set<size_t> referenced_tables;
+        CollectReferencedTables(expression.get(), referenced_tables);
+        if (!referenced_tables.empty() && IsSubset(referenced_tables, setop_table)) {
+            push_filters.push_back(std::move(expression));
+        } else {
+            keep_filters.push_back(std::move(expression));
+        }
+    }
+
+    if (push_filters.empty()) {
+        return MakeFilterNode(std::move(setop_plan), std::move(keep_filters));
+    }
+
+    std::vector<std::unique_ptr<Expression>> branch_filters[2];
+    bool branch_false[2] = {false, false};
+    for (size_t b = 0; b < 2; ++b) {
+        std::vector<std::unique_ptr<BoundColumnRefExpression>> refs;
+        std::map<std::pair<size_t, size_t>, Expression*> replacements;
+        refs.reserve(ncols);
+        for (size_t i = 0; i < ncols; ++i) {
+            refs.push_back(std::make_unique<BoundColumnRefExpression>(
+                branch_bindings[b][i], "setop_branch", branch_names[b][i]));
+            replacements.emplace(std::make_pair(setop->table_index.index, i), refs.back().get());
+        }
+        branch_filters[b].reserve(push_filters.size());
+        for (const auto& expression : push_filters) {
+            branch_filters[b].push_back(
+                CloneExpressionWithExpressionReplacements(expression.get(), replacements));
+        }
+        branch_false[b] = IsBranchStaticallyFalse(setop->children[b].get(), branch_filters[b]);
+    }
+
+    if (branch_false[0] != branch_false[1]) {
+        const size_t survivor = branch_false[0] ? 1 : 0;
+        auto survivor_child = std::move(setop->children[survivor]);
+        if (!branch_filters[survivor].empty()) {
+            survivor_child = Rewrite(MakeFilterNode(
+                std::move(survivor_child), std::move(branch_filters[survivor])));
+        }
+        auto proj = std::make_unique<LogicalProjection>(setop->table_index);
+        proj->output_names = setop->output_names;
+        proj->output_semantic_keys = setop->output_semantic_keys;
+        proj->expressions.reserve(ncols);
+        for (size_t i = 0; i < ncols; ++i) {
+            std::string col_name = i < setop->output_names.size()
+                                       ? setop->output_names[i]
+                                       : "col" + std::to_string(i + 1);
+            proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                branch_bindings[survivor][i], "setop", std::move(col_name)));
+        }
+        proj->estimated_cardinality = survivor_child ? survivor_child->estimated_cardinality : 0;
+        proj->children.push_back(std::move(survivor_child));
+        if (keep_filters.empty()) {
+            return proj;
+        }
+        return MakeFilterNode(std::move(proj), std::move(keep_filters));
+    }
+
+    for (size_t b = 0; b < 2; ++b) {
+        if (!branch_filters[b].empty()) {
+            setop->children[b] = Rewrite(MakeFilterNode(
+                std::move(setop->children[b]), std::move(branch_filters[b])));
+        }
+    }
+    setop->estimated_cardinality =
+        (setop->children[0] ? setop->children[0]->estimated_cardinality : 0) +
+        (setop->children[1] ? setop->children[1]->estimated_cardinality : 0);
+
+    if (keep_filters.empty()) {
+        return setop_plan;
+    }
+    return MakeFilterNode(std::move(setop_plan), std::move(keep_filters));
+}
+
 std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan) {
     for (auto& child : plan->children) {
         child = Rewrite(std::move(child));
@@ -312,11 +740,91 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         SplitFiltersByChildTables(filter->expressions, left_tables, right_tables, route_non_left_to_right,
                                   keep_filters, left_filters, right_filters);
 
+        const bool can_push_where_left =
+            join->join_type != JOIN_RIGHT && join->join_type != JOIN_FULL;
+        const bool can_push_where_right =
+            join->join_type == JOIN_INNER ||
+            join->join_type == JOIN_RIGHT ||
+            join->join_type == JOIN_SEMI ||
+            join->join_type == JOIN_ANTI;
+
         if (!left_filters.empty()) {
-            join->children[0] = Rewrite(MakeFilterNode(std::move(join->children[0]), std::move(left_filters)));
+            if (can_push_where_left) {
+                /* For LEFT JOIN, any equality L.a = const pushed to the left
+                 * side implies R.b = const on the right side whenever L.a = R.b
+                 * is a top-level ON condition: non-matching right rows can never
+                 * match a surviving left row. */
+                if (join->join_type == JOIN_LEFT) {
+                    std::map<std::pair<size_t, size_t>, const BoundConstantExpression*> left_const_eqs;
+                    for (const auto& lf : left_filters) {
+                        if (!lf || lf->type != ExpressionType::BOUND_FUNCTION) continue;
+                        const auto* fn = static_cast<const BoundFunctionExpression*>(lf.get());
+                        if (fn->function_name != "=" || fn->children.size() != 2) continue;
+                        const BoundColumnRefExpression* col = nullptr;
+                        const BoundConstantExpression* con = nullptr;
+                        if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                            fn->children[1]->type == ExpressionType::BOUND_CONSTANT) {
+                            col = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                            con = static_cast<const BoundConstantExpression*>(fn->children[1].get());
+                        } else if (fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
+                                   fn->children[0]->type == ExpressionType::BOUND_CONSTANT) {
+                            col = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+                            con = static_cast<const BoundConstantExpression*>(fn->children[0].get());
+                        }
+                        if (col && con && !con->is_null && !IsParamConstant(con)) {
+                            left_const_eqs[{col->binding.table_index.index, col->binding.column_index.index}] = con;
+                        }
+                    }
+                    if (!left_const_eqs.empty()) {
+                        SplitConjunctions(join->conditions);
+                        std::vector<std::unique_ptr<Expression>> derived_right_filters;
+                        for (const auto& cond : join->conditions) {
+                            if (!cond || cond->type != ExpressionType::BOUND_FUNCTION) continue;
+                            const auto* fn = static_cast<const BoundFunctionExpression*>(cond.get());
+                            if (fn->function_name != "=" || fn->children.size() != 2 ||
+                                fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+                                fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF) {
+                                continue;
+                            }
+                            const auto* c0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                            const auto* c1 = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+                            const BoundColumnRefExpression* rcol = nullptr;
+                            const BoundConstantExpression* con = nullptr;
+                            auto it0 = left_const_eqs.find({c0->binding.table_index.index, c0->binding.column_index.index});
+                            if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index)) {
+                                rcol = c1;
+                                con = it0->second;
+                            } else {
+                                auto it1 = left_const_eqs.find({c1->binding.table_index.index, c1->binding.column_index.index});
+                                if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index)) {
+                                    rcol = c0;
+                                    con = it1->second;
+                                }
+                            }
+                            if (rcol && con) {
+                                auto derived = std::make_unique<BoundFunctionExpression>("=", fn->op_oid);
+                                derived->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                                    rcol->binding, rcol->table_name, rcol->column_name));
+                                derived->children.push_back(std::make_unique<BoundConstantExpression>(
+                                    con->value, con->is_null, con->type_oid, con->typmod));
+                                derived_right_filters.push_back(std::move(derived));
+                            }
+                        }
+                        if (!derived_right_filters.empty()) {
+                            join->children[1] = Rewrite(MakeFilterNode(
+                                std::move(join->children[1]), std::move(derived_right_filters)));
+                        }
+                    }
+                }
+                join->children[0] = Rewrite(MakeFilterNode(std::move(join->children[0]), std::move(left_filters)));
+            } else {
+                for (auto& expression : left_filters) {
+                    keep_filters.push_back(std::move(expression));
+                }
+            }
         }
         if (!right_filters.empty()) {
-            if (push_policy.push_right) {
+            if (can_push_where_right && push_policy.push_right) {
                 join->children[1] = Rewrite(MakeFilterNode(std::move(join->children[1]), std::move(right_filters)));
             } else {
                 for (auto& expression : right_filters) {
@@ -332,10 +840,13 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 		if (keep_filters.empty()) {
 			return join_plan;
 		}
-		for (auto& expression : keep_filters) {
-			join->conditions.push_back(std::move(expression));
+		if (join->join_type == JOIN_INNER) {
+			for (auto& expression : keep_filters) {
+				join->conditions.push_back(std::move(expression));
+			}
+			return join_plan;
 		}
-		return join_plan;
+		return MakeFilterNode(std::move(join_plan), std::move(keep_filters));
 	}
 
     if (child->type == LogicalOperatorType::LOGICAL_PROJECTION &&
@@ -348,6 +859,13 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         child->children.size() == 1 &&
         child->children[0]) {
         return PushIntoAggregate(std::move(plan));
+    }
+
+    if (child->type == LogicalOperatorType::LOGICAL_SET_OPERATION &&
+        child->children.size() == 2 &&
+        child->children[0] &&
+        child->children[1]) {
+        return PushIntoSetOperation(std::move(plan));
     }
 
     if ((child->type == LogicalOperatorType::LOGICAL_ORDER ||
@@ -378,6 +896,96 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
             return wrapper_plan;
         }
         return MakeFilterNode(std::move(wrapper_plan), std::move(keep_filters));
+    }
+
+    if (child->type == LogicalOperatorType::LOGICAL_WINDOW &&
+        child->children.size() == 1 &&
+        child->children[0]) {
+        auto* win = static_cast<LogicalWindow*>(child.get());
+        if (win->window_exprs.size() == 1 && !win->orders.empty()) {
+            std::string wfn = win->window_exprs[0].function_name;
+            std::transform(wfn.begin(), wfn.end(), wfn.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (wfn == "rank" || wfn == "dense_rank" || wfn == "row_number") {
+                auto unwrap_cast = [](const Expression* e) -> const Expression* {
+                    while (e && e->type == ExpressionType::BOUND_FUNCTION) {
+                        const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+                        if (fn->children.size() == 1 &&
+                            (fn->function_name == "int4" || fn->function_name == "int8" ||
+                             fn->function_name == "numeric" || fn->function_name == "float8")) {
+                            e = fn->children[0].get();
+                            continue;
+                        }
+                        break;
+                    }
+                    return e;
+                };
+                auto parse_pos_int = [](const BoundConstantExpression* c, int64_t& out) -> bool {
+                    if (!c || c->is_null || IsParamConstant(c) || c->value.empty()) {
+                        return false;
+                    }
+                    char* end = nullptr;
+                    errno = 0;
+                    long long val = std::strtoll(c->value.c_str(), &end, 10);
+                    if (errno != 0 || end == c->value.c_str() || *end != '\0') {
+                        return false;
+                    }
+                    out = static_cast<int64_t>(val);
+                    return true;
+                };
+                for (const auto& expr : filter->expressions) {
+                    if (!expr || expr->type != ExpressionType::BOUND_FUNCTION) {
+                        continue;
+                    }
+                    const auto* fn = static_cast<const BoundFunctionExpression*>(expr.get());
+                    if (fn->children.size() != 2) {
+                        continue;
+                    }
+                    const Expression* lhs = unwrap_cast(fn->children[0].get());
+                    const Expression* rhs = unwrap_cast(fn->children[1].get());
+                    const BoundColumnRefExpression* col = nullptr;
+                    const BoundConstantExpression* con = nullptr;
+                    bool col_on_left = true;
+                    if (lhs && rhs &&
+                        lhs->type == ExpressionType::BOUND_COLUMN_REF &&
+                        rhs->type == ExpressionType::BOUND_CONSTANT) {
+                        col = static_cast<const BoundColumnRefExpression*>(lhs);
+                        con = static_cast<const BoundConstantExpression*>(rhs);
+                        col_on_left = true;
+                    } else if (lhs && rhs &&
+                               rhs->type == ExpressionType::BOUND_COLUMN_REF &&
+                               lhs->type == ExpressionType::BOUND_CONSTANT) {
+                        col = static_cast<const BoundColumnRefExpression*>(rhs);
+                        con = static_cast<const BoundConstantExpression*>(lhs);
+                        col_on_left = false;
+                    } else {
+                        continue;
+                    }
+                    if (col->binding.table_index.index != win->table_index.index || col->binding.column_index.index != 0) {
+                        continue;
+                    }
+                    int64_t k = 0;
+                    if (!parse_pos_int(con, k)) {
+                        continue;
+                    }
+                    int64_t eff_k = 0;
+                    const std::string& op = fn->function_name;
+                    if ((col_on_left && (op == "<=" || op == "=")) ||
+                        (!col_on_left && (op == ">=" || op == "="))) {
+                        eff_k = k;
+                    } else if ((col_on_left && op == "<") || (!col_on_left && op == ">")) {
+                        eff_k = k - 1;
+                    } else {
+                        continue;
+                    }
+                    if (eff_k > 0) {
+                        const uint64_t lim = static_cast<uint64_t>(eff_k);
+                        win->rank_limit = (win->rank_limit == 0) ? lim : std::min(win->rank_limit, lim);
+                    }
+                }
+            }
+        }
+        return plan;
     }
 
     return plan;

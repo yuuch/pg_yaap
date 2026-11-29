@@ -16,7 +16,9 @@ struct HashJoinResolvedOutputColumn {
 	uint8_t input_chunk_slot = 0;
 	ColumnDecodeKind decode_kind = ColumnDecodeKind::NONE;
 	uint8_t output_chunk_slot = 0;
+	uint16_t right_col_idx = UINT16_MAX;
 	const TdcColumnDesc *right_col = nullptr;
+	const TupleDataLayout *right_layout = nullptr;
 };
 
 struct HashJoinFastProbeState {
@@ -26,6 +28,7 @@ struct HashJoinFastProbeState {
 	uint8_t probe_chunk_slot = 0;
 	uint16_t build_key_offset = 0;
 	uint16_t output_column_count = 0;
+	const TupleDataLayout *build_key_layout = nullptr;
 	std::vector<HashJoinResolvedOutputColumn> resolved_output_columns;
 };
 

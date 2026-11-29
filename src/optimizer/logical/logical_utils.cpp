@@ -228,7 +228,7 @@ std::unique_ptr<Expression> CloneExpressionTree(Expression* expression) {
         }
         case ExpressionType::BOUND_CONSTANT: {
             auto* constant = static_cast<BoundConstantExpression*>(expression);
-            return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
+            return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null, constant->type_oid, constant->typmod);
         }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);

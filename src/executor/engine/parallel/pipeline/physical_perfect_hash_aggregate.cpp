@@ -54,6 +54,10 @@ CopyTdcRow(const TupleDataLayout *layout,
 		const uint16_t width = TupleDataLayoutAggregateWidth(agg.kind);
 		std::memcpy(dst_row + agg.offset, src_row + agg.offset, width);
 	}
+	if (layout->validity_width > 0)
+		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
+			src_row + TupleDataLayoutValidityOffset(layout),
+			layout->validity_width);
 }
 
 static const TupleDataLayout *

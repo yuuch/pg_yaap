@@ -138,51 +138,55 @@ SpillWindowSegments(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_desc_d
 }
 
 static void
-EnsureWindowSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp, buffer::YaapSharedSegmentDesc *segment)
+AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
+                         buffer::YaapSharedSegmentDesc *segment,
+                         buffer::YaapSharedSegmentReadLease *lease)
 {
-	if (segment == nullptr || !DsaPointerIsValid(arena_dp))
+	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || lease == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: window segment descriptor missing")));
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	auto *budget = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 10000; ++attempt)
+	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
 	{
-		const uint32_t st = pg_atomic_read_u32(&segment->state);
-		if ((st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
-			 st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::CONSUMING)) &&
-			DsaPointerIsValid(segment->payload_dp))
+		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
 			return;
+		const uint32_t st = pg_atomic_read_u32(&segment->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
 			if (ctx.control == nullptr)
 				ereport(ERROR, (errmsg("pg_yaap: window spill control missing")));
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
-			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill, segment->spill_extent))
-			{
-				if (pg_atomic_read_u32(&segment->state) ==
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-				{
-					buffer::YaapSharedSegmentSeal(segment);
-					buffer::YaapSharedSegmentPublish(segment);
-				}
+			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
+				segment->spill_extent, lease))
 				return;
-			}
 			if (budget != nullptr && ctx.control != nullptr)
 			{
-				if (DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget, ctx.control->shared_segment_arena_root);
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget, ctx.control->large_shared_segment_arena_root);
+				bool freed = false;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (freed)
+					continue;
 			}
 		}
 		else if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		{
 			buffer::YaapSharedSegmentSeal(segment);
 			buffer::YaapSharedSegmentPublish(segment);
-			return;
+			continue;
 		}
 		CHECK_FOR_INTERRUPTS();
-		pg_usleep(100L);
+		if (PipelineCancelRequested(ctx))
+			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("pg_yaap: window segment reload canceled")));
+		pg_usleep(200L);
 	}
 	ereport(ERROR, (errmsg("pg_yaap: window segment reload timed out")));
 }
@@ -339,6 +343,48 @@ ReadRowAsDouble(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 	}
 }
 
+static inline NumericWideInt
+ReadRowAsWideInt(const TupleDataLayout *layout, uint16_t col_idx, const WindowRowPtr &r, bool &is_null)
+{
+	if (TupleDataLayoutColumnIsNull(layout, r.row, col_idx))
+	{
+		is_null = true;
+		return WideIntFromInt64(0);
+	}
+	is_null = false;
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	switch (col.kind)
+	{
+		case TdcColumnKind::INT32:
+		{
+			int32_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return WideIntFromInt64(static_cast<int64_t>(v));
+		}
+		case TdcColumnKind::INT64:
+		{
+			int64_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return WideIntFromInt64(v);
+		}
+		case TdcColumnKind::INT128:
+		{
+			NumericWideInt v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return v;
+		}
+		case TdcColumnKind::DOUBLE:
+		{
+			double v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<NumericWideInt>(v);
+		}
+		default:
+			is_null = true;
+			return WideIntFromInt64(0);
+	}
+}
+
 static inline int64_t
 ReadRowAsInt64(const TupleDataLayout *layout, uint16_t col_idx, const WindowRowPtr &r, bool &is_null)
 {
@@ -362,6 +408,12 @@ ReadRowAsInt64(const TupleDataLayout *layout, uint16_t col_idx, const WindowRowP
 			int64_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return v;
+		}
+		case TdcColumnKind::INT128:
+		{
+			NumericWideInt v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<int64_t>(v);
 		}
 		case TdcColumnKind::DOUBLE:
 		{
@@ -415,6 +467,12 @@ CopyRowValueToOutput(const TupleDataLayout *layout,
 	{
 		const double v = ReadRowAsDouble(layout, src_col_idx, src_row, is_null);
 		dst.double_vals[dst_idx] = v;
+		dst.nulls[dst_idx] = is_null ? 1 : 0;
+	}
+	else if (out_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	{
+		const NumericWideInt v = ReadRowAsWideInt(layout, src_col_idx, src_row, is_null);
+		dst.wide_vals[dst_idx] = v;
 		dst.nulls[dst_idx] = is_null ? 1 : 0;
 	}
 	else
@@ -507,6 +565,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	/* Aggregate window functions: SUM, COUNT, AVG, MIN, MAX */
 	const bool is_double_out = (wf.out_decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8);
 	const bool is_string_out = (wf.out_decode_kind == ColumnDecodeKind::STRING_REF);
+	const bool is_numeric_out = (wf.out_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
 
 	auto eval_range = [&](size_t f_start, size_t f_end, size_t dst_idx) {
 		if (f_start > f_end || f_start >= run_end)
@@ -598,12 +657,12 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			return;
 		}
 		/* int64 / int32 / scaled numeric */
-		__int128 acc = 0;
+		NumericWideInt acc = 0;
 		int64_t cnt = 0;
 		for (size_t k = f_start; k <= f_end; ++k)
 		{
 			bool is_null = false;
-			const int64_t v = ReadRowAsInt64(layout, wf.arg_col_idx, rows[k], is_null);
+			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null)
 				continue;
 			if (cnt == 0)
@@ -620,20 +679,20 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			out.nulls[dst_idx] = 1;
 		else
 		{
+			NumericWideInt res = acc;
 			if (wf.kind == WindowFuncKind::AVG)
 			{
-				__int128 factor = 1;
+				NumericWideInt factor = 1;
 				for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
 					factor *= 10;
-				const __int128 scaled = acc * factor;
-				const __int128 half = cnt / 2;
-				const __int128 avg_val = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
-				out.int64_vals[dst_idx] = static_cast<int64_t>(avg_val);
+				const NumericWideInt scaled = acc * factor;
+				const NumericWideInt half = cnt / 2;
+				res = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
 			}
+			if (is_numeric_out)
+				out.wide_vals[dst_idx] = res;
 			else
-			{
-				out.int64_vals[dst_idx] = static_cast<int64_t>(acc);
-			}
+				out.int64_vals[dst_idx] = static_cast<int64_t>(res);
 			out.nulls[dst_idx] = 0;
 		}
 	};
@@ -650,6 +709,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.str_vals[i] = out.str_vals[run_start];
 			else if (is_double_out)
 				out.double_vals[i] = out.double_vals[run_start];
+			else if (is_numeric_out)
+				out.wide_vals[i] = out.wide_vals[run_start];
 			else
 				out.int64_vals[i] = out.int64_vals[run_start];
 		}
@@ -660,7 +721,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	if (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
 		wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
 	{
-		__int128 acc_i = 0;
+		NumericWideInt acc_i = 0;
 		double acc_d = 0.0;
 		int64_t cnt = 0;
 		size_t best_str_idx = run_start;
@@ -706,7 +767,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				return;
 			}
 			bool is_null = false;
-			const int64_t v = ReadRowAsInt64(layout, wf.arg_col_idx, rows[k], is_null);
+			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null) return;
 			if (cnt == 0) acc_i = v;
 			else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_i += v;
@@ -736,20 +797,20 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else
 			{
+				NumericWideInt res = acc_i;
 				if (wf.kind == WindowFuncKind::AVG)
 				{
-					__int128 factor = 1;
+					NumericWideInt factor = 1;
 					for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
 						factor *= 10;
-					const __int128 scaled = acc_i * factor;
-					const __int128 half = cnt / 2;
-					const __int128 avg_val = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
-					out.int64_vals[dst_idx] = static_cast<int64_t>(avg_val);
+					const NumericWideInt scaled = acc_i * factor;
+					const NumericWideInt half = cnt / 2;
+					res = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
 				}
+				if (is_numeric_out)
+					out.wide_vals[dst_idx] = res;
 				else
-				{
-					out.int64_vals[dst_idx] = static_cast<int64_t>(acc_i);
-				}
+					out.int64_vals[dst_idx] = static_cast<int64_t>(res);
 				out.nulls[dst_idx] = 0;
 			}
 		};
@@ -822,6 +883,445 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	}
 }
 
+static inline int
+CompareLocalColumn(const TupleDataLayout *layout,
+                   uint16_t col_idx,
+                   const uint8_t *row_a,
+                   const char *heap_a,
+                   const uint8_t *row_b,
+                   const char *heap_b,
+                   bool asc,
+                   bool nulls_first)
+{
+	const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, col_idx);
+	const bool null_b = TupleDataLayoutColumnIsNull(layout, row_b, col_idx);
+	if (null_a || null_b)
+	{
+		if (null_a && null_b)
+			return 0;
+		const int null_cmp = null_a ? -1 : 1;
+		return nulls_first ? null_cmp : -null_cmp;
+	}
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	int cmp = 0;
+	switch (col.kind)
+	{
+		case TdcColumnKind::INT32:
+		{
+			int32_t va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT64:
+		{
+			int64_t va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT128:
+		{
+			NumericWideInt va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::DOUBLE:
+		{
+			double va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			const bool nan_a = std::isnan(va);
+			const bool nan_b = std::isnan(vb);
+			if (nan_a || nan_b)
+				cmp = (nan_a && nan_b) ? 0 : (nan_a ? 1 : -1);
+			else
+				cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::STRING_REF:
+		{
+			VecStringRef ra, rb;
+			std::memcpy(&ra, row_a + col.offset, sizeof(ra));
+			std::memcpy(&rb, row_b + col.offset, sizeof(rb));
+			const char *pa = VecStringRefDataPtr(ra, heap_a);
+			const char *pb = VecStringRefDataPtr(rb, heap_b);
+			const uint32_t min_len = std::min(ra.len, rb.len);
+			cmp = min_len > 0 ? std::memcmp(pa, pb, min_len) : 0;
+			if (cmp == 0)
+				cmp = (ra.len < rb.len) ? -1 : (ra.len > rb.len ? 1 : 0);
+			break;
+		}
+	}
+	return asc ? cmp : -cmp;
+}
+
+static void
+ScatterChunkRowToLocalBuffer(const TupleDataLayout *layout,
+                             const PipelineChunk &in,
+                             uint16_t row_idx,
+                             WindowLocalTopKBuffer &buf)
+{
+	const size_t row_w = layout->row_width;
+	const size_t base = buf.row_bytes.size();
+	buf.row_bytes.resize(base + row_w, 0);
+	uint8_t *dst = buf.row_bytes.data() + base;
+
+	for (uint16_t c = 0; c < layout->column_count; ++c)
+	{
+		const TdcColumnDesc &col = layout->columns[c];
+		const uint16_t slot = col.src_col_idx;
+		if (in.nulls[slot][row_idx] != 0)
+			continue;
+		switch (col.kind)
+		{
+			case TdcColumnKind::INT32:
+			{
+				const int32_t v = in.int32_columns[slot][row_idx];
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::INT64:
+			{
+				const int64_t v = in.get_int64(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::INT128:
+			{
+				const NumericWideInt v = in.get_wide128(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::DOUBLE:
+			{
+				const double v = in.get_double(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::STRING_REF:
+			{
+				const VecStringRef src = in.get_string_ref(slot, row_idx);
+				const char *ptr = in.get_string_ptr(slot, row_idx);
+				VecStringRef ref{};
+				if (src.len == 0)
+				{
+					ref = VecStringRef{0, 0, 0};
+				}
+				else if (src.len <= 8)
+				{
+					ref = VecStringRef{src.len, kVecStringInlineOffset, 0};
+					std::memcpy(&ref.prefix, ptr, src.len);
+				}
+				else
+				{
+					const uint32_t off = static_cast<uint32_t>(buf.str_heap.size());
+					buf.str_heap.insert(buf.str_heap.end(), ptr, ptr + src.len);
+					ref = VecStringRef{src.len, off, 0};
+					std::memcpy(&ref.prefix, ptr, 8);
+				}
+				std::memcpy(dst + col.offset, &ref, sizeof(ref));
+				break;
+			}
+		}
+	}
+	if (layout->validity_width > 0)
+	{
+		uint8_t *bitmap = dst + TupleDataLayoutValidityOffset(layout);
+		for (uint16_t c = 0; c < layout->column_count; ++c)
+		{
+			if (in.nulls[layout->columns[c].src_col_idx][row_idx] != 0)
+				bitmap[c >> 3] |= static_cast<uint8_t>(1u << (c & 7u));
+		}
+	}
+	buf.row_count++;
+}
+
+static void
+PruneLocalTopKBuffer(const TupleDataLayout *layout,
+                     const uint16_t *part_keys,
+                     uint16_t n_part_keys,
+                     const SortKeyDesc *order_keys,
+                     uint16_t n_order_keys,
+                     WindowFuncKind kind,
+                     uint64_t rank_limit,
+                     WindowLocalTopKBuffer &buf)
+{
+	if (buf.row_count == 0 || rank_limit == 0)
+		return;
+	const size_t row_w = layout->row_width;
+	const uint8_t *rows_base = buf.row_bytes.data();
+	const char *heap_base = buf.str_heap.data();
+
+	std::vector<uint32_t> idx(buf.row_count);
+	for (uint32_t i = 0; i < buf.row_count; ++i)
+		idx[i] = i;
+
+	std::sort(idx.begin(), idx.end(), [&](uint32_t ia, uint32_t ib) {
+		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
+		const uint8_t *rb = rows_base + static_cast<size_t>(ib) * row_w;
+		for (uint16_t k = 0; k < n_part_keys; ++k)
+		{
+			const int c = CompareLocalColumn(layout, part_keys[k], ra, heap_base, rb, heap_base, true, false);
+			if (c != 0)
+				return c < 0;
+		}
+		for (uint16_t k = 0; k < n_order_keys; ++k)
+		{
+			const SortKeyDesc &sk = order_keys[k];
+			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first);
+			if (c != 0)
+				return c < 0;
+		}
+		return ia < ib;
+	});
+
+	auto same_part = [&](uint32_t ia, uint32_t ib) -> bool {
+		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
+		const uint8_t *rb = rows_base + static_cast<size_t>(ib) * row_w;
+		for (uint16_t k = 0; k < n_part_keys; ++k)
+			if (CompareLocalColumn(layout, part_keys[k], ra, heap_base, rb, heap_base, true, false) != 0)
+				return false;
+		return true;
+	};
+	auto same_order = [&](uint32_t ia, uint32_t ib) -> bool {
+		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
+		const uint8_t *rb = rows_base + static_cast<size_t>(ib) * row_w;
+		for (uint16_t k = 0; k < n_order_keys; ++k)
+		{
+			const SortKeyDesc &sk = order_keys[k];
+			if (CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first) != 0)
+				return false;
+		}
+		return true;
+	};
+
+	std::vector<uint32_t> keep;
+	keep.reserve(std::min<size_t>(buf.row_count, static_cast<size_t>(rank_limit) * 16));
+	size_t run_start = 0;
+	while (run_start < idx.size())
+	{
+		size_t run_end = idx.size();
+		if (n_part_keys > 0)
+		{
+			run_end = run_start + 1;
+			while (run_end < idx.size() && same_part(idx[run_start], idx[run_end]))
+				++run_end;
+		}
+		if (kind == WindowFuncKind::ROW_NUMBER)
+		{
+			const size_t lim = std::min<size_t>(run_end - run_start, static_cast<size_t>(rank_limit));
+			for (size_t j = 0; j < lim; ++j)
+				keep.push_back(idx[run_start + j]);
+		}
+		else if (kind == WindowFuncKind::RANK)
+		{
+			size_t peer_start = run_start;
+			for (size_t j = run_start; j < run_end; ++j)
+			{
+				if (j > run_start && !same_order(idx[j - 1], idx[j]))
+					peer_start = j;
+				const uint64_t rk = static_cast<uint64_t>(peer_start - run_start) + 1u;
+				if (rk > rank_limit)
+					break;
+				keep.push_back(idx[j]);
+			}
+		}
+		else /* DENSE_RANK */
+		{
+			uint64_t dr = 1;
+			for (size_t j = run_start; j < run_end; ++j)
+			{
+				if (j > run_start && !same_order(idx[j - 1], idx[j]))
+					++dr;
+				if (dr > rank_limit)
+					break;
+				keep.push_back(idx[j]);
+			}
+		}
+		run_start = run_end;
+	}
+
+	std::vector<uint8_t> new_rows(keep.size() * row_w);
+	std::vector<char> new_heap;
+	new_heap.reserve(std::min<size_t>(buf.str_heap.size(), keep.size() * 64));
+	for (size_t k = 0; k < keep.size(); ++k)
+	{
+		const uint8_t *src = rows_base + static_cast<size_t>(keep[k]) * row_w;
+		uint8_t *dst = new_rows.data() + k * row_w;
+		std::memcpy(dst, src, row_w);
+		for (uint16_t c = 0; c < layout->column_count; ++c)
+		{
+			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
+				TupleDataLayoutColumnIsNull(layout, dst, c))
+				continue;
+			VecStringRef ref{};
+			std::memcpy(&ref, dst + layout->columns[c].offset, sizeof(ref));
+			if (ref.len > 8 && !VecStringRefIsInline(ref))
+			{
+				const char *p = heap_base + ref.offset;
+				ref.offset = static_cast<uint32_t>(new_heap.size());
+				new_heap.insert(new_heap.end(), p, p + ref.len);
+				std::memcpy(dst + layout->columns[c].offset, &ref, sizeof(ref));
+			}
+		}
+	}
+	buf.row_bytes.swap(new_rows);
+	buf.str_heap.swap(new_heap);
+	buf.row_count = static_cast<uint32_t>(keep.size());
+	const size_t base_thresh = std::max<size_t>(4096u, static_cast<size_t>(std::min<uint64_t>(rank_limit, 4096u)) * 16u);
+	buf.next_prune_at = std::max<size_t>(base_thresh, keep.size() * 2u);
+}
+
+static void
+EnsureWindowWriterInitialized(ExecCtx &ctx,
+                              const WindowGlobalSinkState &global,
+                              WindowLocalSinkState &local,
+                              uint32_t part,
+                              dsa_pointer arena_dp)
+{
+	if (local.initialized[part])
+		return;
+	const TupleDataLayout *layout = global.layout;
+	const auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
+	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
+	const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
+		? arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
+	uint32_t rows = static_cast<uint32_t>(std::min<size_t>(65535u, std::max<size_t>(1u, usable / row_w)));
+	while (rows > 1 && TupleDataCollectionAllocSize(rows, layout->row_width,
+			TupleDataCollectionDefaultHeapCapacity(layout, rows)) > arena->segment_size)
+		rows = std::max<uint32_t>(1u, rows / 2u);
+	while (rows < 65535u)
+	{
+		const uint32_t next = std::min<uint32_t>(65535u, rows + std::max<uint32_t>(1u, rows / 4u));
+		if (next == rows || TupleDataCollectionAllocSize(next, layout->row_width,
+				TupleDataCollectionDefaultHeapCapacity(layout, next)) > arena->segment_size)
+			break;
+		rows = next;
+	}
+	uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout, rows);
+	if (heap_cap > 0)
+	{
+		const size_t fixed = offsetof(TupleDataCollection, rows) +
+			static_cast<size_t>(rows) * layout->row_width;
+		if (arena->segment_size > fixed)
+			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
+	}
+	buffer::YaapSegmentedTdcInit(&local.writers[part], arena_dp, global.layout_dp,
+		ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
+	local.initialized[part] = true;
+}
+
+static void
+AcquireWindowTdcAppendSlot(ExecCtx &ctx,
+                           buffer::YaapBufferSharedState *budget,
+                           buffer::YaapSegmentedTdc &writer,
+                           uint32_t heap,
+                           TupleDataCollection **out_store,
+                           uint8_t **out_row)
+{
+	if (writer.active.IsValid())
+	{
+		auto *active_store = buffer::YaapSegmentedTdcResolveStore(ctx.dsa,
+			buffer::YaapSegmentedRowHandle{writer.active, 0}, writer.arena_dp);
+		if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
+		{
+			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+			auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
+			if (first_seg != nullptr)
+				SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+		}
+	}
+	buffer::YaapSegmentedRowHandle handle{};
+	if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
+	{
+		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+		auto *first_seg = writer.first.IsValid()
+			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
+		if (first_seg != nullptr)
+			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, true);
+		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
+		{
+			if (budget != nullptr && ctx.control != nullptr)
+			{
+				uint64_t freed = 0;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+					freed += buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
+				if (freed == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+					(void) buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
+			}
+			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
+				elog(ERROR, "pg_yaap: window memory budget exhausted");
+		}
+	}
+}
+
+static void
+FlushLocalTopKBufferToWriter(ExecCtx &ctx,
+                             const WindowGlobalSinkState &global,
+                             WindowLocalSinkState &local,
+                             uint32_t part,
+                             dsa_pointer arena_dp,
+                             buffer::YaapBufferSharedState *budget)
+{
+	auto &buf = local.topk_bufs[part];
+	if (buf.row_count == 0)
+		return;
+	const TupleDataLayout *layout = global.layout;
+	EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp);
+	auto &writer = local.writers[part];
+	const size_t row_w = layout->row_width;
+	const uint8_t *rows_base = buf.row_bytes.data();
+	const char *heap_base = buf.str_heap.data();
+
+	for (uint32_t r = 0; r < buf.row_count; ++r)
+	{
+		const uint8_t *src = rows_base + static_cast<size_t>(r) * row_w;
+		uint32_t req_heap = 0;
+		for (uint16_t c = 0; c < layout->column_count; ++c)
+		{
+			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
+				TupleDataLayoutColumnIsNull(layout, src, c))
+				continue;
+			VecStringRef ref{};
+			std::memcpy(&ref, src + layout->columns[c].offset, sizeof(ref));
+			if (ref.len > 8)
+				req_heap += ref.len;
+		}
+		TupleDataCollection *store = nullptr;
+		uint8_t *dst = nullptr;
+		AcquireWindowTdcAppendSlot(ctx, budget, writer, req_heap, &store, &dst);
+		std::memcpy(dst, src, row_w);
+		for (uint16_t c = 0; c < layout->column_count; ++c)
+		{
+			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
+				TupleDataLayoutColumnIsNull(layout, dst, c))
+				continue;
+			VecStringRef ref{};
+			std::memcpy(&ref, dst + layout->columns[c].offset, sizeof(ref));
+			if (ref.len > 8)
+			{
+				const char *p = VecStringRefDataPtr(ref, heap_base);
+				VecStringRef stored{};
+				if (!TupleDataCollectionStoreStringBytes(store, p, ref.len, &stored))
+					elog(ERROR, "pg_yaap: window top-k string flush failed (len=%u)", ref.len);
+				std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
+			}
+		}
+	}
+	buf.row_bytes.clear();
+	buf.str_heap.clear();
+	buf.row_count = 0;
+}
+
 }  // namespace
 
 void
@@ -844,6 +1344,16 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 	func_outputs.clear();
 	emit_cursor = 0;
 	active = false;
+	if (holding_pinner_ && payload_ != nullptr)
+	{
+		if (reserved_pin_bytes_ > 0)
+		{
+			pg_atomic_sub_fetch_u64(&payload_->pinned_bytes, reserved_pin_bytes_);
+			reserved_pin_bytes_ = 0;
+		}
+		pg_atomic_sub_fetch_u32(&payload_->active_pinners, 1);
+		holding_pinner_ = false;
+	}
 }
 
 int
@@ -876,6 +1386,30 @@ PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 	state->partition_keys = (state->n_partition_keys > 0 && DsaPointerIsValid(state->partition_keys_dp))
 		? static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, state->partition_keys_dp)) : nullptr;
 
+	const dsa_pointer ord_dp = DsaPointerIsValid(order_keys_dp_)
+		? order_keys_dp_ : (desc_ != nullptr ? desc_->body.window.order_keys : InvalidDsaPointer);
+	state->n_order_keys = n_order_keys_ > 0
+		? n_order_keys_ : (desc_ != nullptr ? desc_->body.window.n_order_keys : 0);
+	state->order_keys = (state->n_order_keys > 0 && DsaPointerIsValid(ord_dp))
+		? static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, ord_dp)) : nullptr;
+
+	const dsa_pointer wf_dp = DsaPointerIsValid(window_funcs_dp_)
+		? window_funcs_dp_ : (desc_ != nullptr ? desc_->body.window.window_funcs : InvalidDsaPointer);
+	state->n_window_funcs = n_window_funcs_ > 0
+		? n_window_funcs_ : (desc_ != nullptr ? desc_->body.window.n_window_funcs : 0);
+	state->window_funcs = (state->n_window_funcs > 0 && DsaPointerIsValid(wf_dp))
+		? static_cast<const WindowFuncDesc *>(dsa_get_address(ctx.dsa, wf_dp)) : nullptr;
+
+	state->rank_limit = rank_limit_ > 0
+		? rank_limit_ : (desc_ != nullptr ? desc_->body.window.rank_limit : 0);
+	state->use_local_topk = (state->rank_limit > 0 &&
+		state->n_window_funcs == 1 &&
+		state->window_funcs != nullptr &&
+		state->n_order_keys > 0 &&
+		(state->window_funcs[0].kind == WindowFuncKind::ROW_NUMBER ||
+		 state->window_funcs[0].kind == WindowFuncKind::RANK ||
+		 state->window_funcs[0].kind == WindowFuncKind::DENSE_RANK));
+
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
 	if (ctx.initialize_shared_state && !DsaPointerIsValid(payload_dp))
@@ -894,6 +1428,8 @@ PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 		payload->partition_mask = parts - 1u;
 		payload->finalized = false;
 		pg_atomic_init_u32(&payload->next_partition, 0);
+		pg_atomic_init_u32(&payload->active_pinners, 0);
+		pg_atomic_init_u64(&payload->pinned_bytes, 0);
 		payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
 		payload->arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
 		auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
@@ -919,6 +1455,14 @@ PhysicalWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	const uint32_t nparts = global.payload->partition_count;
 	local->writers.resize(nparts);
 	local->initialized.assign(nparts, false);
+	if (global.use_local_topk)
+	{
+		local->topk_bufs.resize(nparts);
+		const size_t init_thresh = std::max<size_t>(
+			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+		for (auto &b : local->topk_bufs)
+			b.next_prune_at = init_thresh;
+	}
 	return local;
 }
 
@@ -937,6 +1481,34 @@ PhysicalWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &in
 	auto *budget = ResolveBufferState(ctx);
 	const uint32_t mask = global.payload->partition_mask;
 
+	if (global.use_local_topk)
+	{
+		const WindowFuncKind wf_kind = global.window_funcs[0].kind;
+		for (uint16_t i = 0; i < in.count; ++i)
+		{
+			if (PipelineCancelRequestedEvery(ctx, i))
+				return SinkResultType::FINISHED;
+			const uint32_t part = (global.n_partition_keys == 0)
+				? 0u
+				: static_cast<uint32_t>(HashChunkPartitionKeys(
+					layout, global.partition_keys, global.n_partition_keys, in, i) & mask);
+			auto &buf = local.topk_bufs[part];
+			ScatterChunkRowToLocalBuffer(layout, in, i, buf);
+			if (buf.row_count >= buf.next_prune_at)
+			{
+				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
+					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
+				if (buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
+				{
+					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
+					buf.next_prune_at = std::max<size_t>(
+						4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+				}
+			}
+		}
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+
 	for (uint16_t i = 0; i < in.count; ++i)
 	{
 		if (PipelineCancelRequestedEvery(ctx, i))
@@ -946,53 +1518,12 @@ PhysicalWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &in
 			: static_cast<uint32_t>(HashChunkPartitionKeys(
 				layout, global.partition_keys, global.n_partition_keys, in, i) & mask);
 
-		if (!local.initialized[part])
-		{
-			uint32_t rows = 256;
-			const auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
-			while (rows > 1 && TupleDataCollectionAllocSize(rows, layout->row_width,
-					TupleDataCollectionDefaultHeapCapacity(layout, rows)) > arena->segment_size)
-				rows /= 2;
-			uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout, rows);
-			if (heap_cap > 0)
-			{
-				const size_t fixed = offsetof(TupleDataCollection, rows) +
-					static_cast<size_t>(rows) * layout->row_width;
-				if (arena->segment_size > fixed)
-					heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
-			}
-			buffer::YaapSegmentedTdcInit(&local.writers[part], arena_dp, global.layout_dp,
-				ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
-			local.initialized[part] = true;
-		}
-
+		EnsureWindowWriterInitialized(ctx, global, local, part, arena_dp);
 		auto &writer = local.writers[part];
 		const uint32_t heap = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
-		if (writer.active.IsValid())
-		{
-			auto *active_store = buffer::YaapSegmentedTdcResolveStore(ctx.dsa,
-				buffer::YaapSegmentedRowHandle{writer.active, 0}, writer.arena_dp);
-			if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
-			{
-				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-				auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
-				if (first_seg != nullptr)
-					SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
-			}
-		}
-		buffer::YaapSegmentedRowHandle handle{};
 		TupleDataCollection *store = nullptr;
 		uint8_t *row = nullptr;
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, &store, &row))
-		{
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			auto *first_seg = writer.first.IsValid()
-				? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
-			if (first_seg != nullptr)
-				SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, true);
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, &store, &row))
-				elog(ERROR, "pg_yaap: window memory budget exhausted");
-		}
+		AcquireWindowTdcAppendSlot(ctx, budget, writer, heap, &store, &row);
 		Scatter(layout, store, row, in, i);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -1006,8 +1537,17 @@ PhysicalWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &global = static_cast<WindowGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
 	const uint32_t nparts = global.payload->partition_count;
+	const dsa_pointer arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t p = 0; p < nparts; ++p)
 	{
+		if (global.use_local_topk && p < local.topk_bufs.size() && local.topk_bufs[p].row_count > 0)
+		{
+			PruneLocalTopKBuffer(global.layout, global.partition_keys, global.n_partition_keys,
+				global.order_keys, global.n_order_keys, global.window_funcs[0].kind,
+				global.rank_limit, local.topk_bufs[p]);
+			FlushLocalTopKBufferToWriter(ctx, global, local, p, arena_dp, budget);
+		}
 		if (!local.initialized[p])
 			continue;
 		auto &writer = local.writers[p];
@@ -1080,8 +1620,8 @@ PhysicalWindow::GetGlobalSourceState(ExecCtx &ctx)
 std::unique_ptr<LocalSourceState>
 PhysicalWindow::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 {
-	(void) gstate;
-	return std::make_unique<WindowLocalSourceState>(ctx.dsa);
+	auto &global = static_cast<WindowGlobalSourceState &>(gstate);
+	return std::make_unique<WindowLocalSourceState>(ctx.dsa, global.payload);
 }
 
 SourceResultType
@@ -1111,6 +1651,55 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 			}
 			local.ReleaseCurrentPartition(false, nullptr);
 
+			/* Pre-compute total segment bytes in this partition so concurrent
+			 * workers admit partitions within half the soft limit and never
+			 * deadlock holding half-pinned partitions. */
+			uint64_t part_bytes = 0;
+			for (dsa_pointer ndp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
+				 DsaPointerIsValid(ndp);)
+			{
+				const auto *node = static_cast<const WindowChainNode *>(dsa_get_address(ctx.dsa, ndp));
+				const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
+				if (desc != nullptr && DsaPointerIsValid(desc->first_desc_dp))
+				{
+					for (dsa_pointer sdp = desc->first_desc_dp; DsaPointerIsValid(sdp);)
+					{
+						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, sdp));
+						part_bytes += seg->capacity;
+						sdp = seg->chain_next_dp;
+					}
+				}
+				ndp = node->next;
+			}
+
+			const uint64_t pin_cap = (budget != nullptr && budget->soft_limit > 0)
+				? (budget->soft_limit / 2u) : UINT64_MAX;
+			for (;;)
+			{
+				const uint32_t cur_pinners = pg_atomic_read_u32(&global.payload->active_pinners);
+				const uint64_t cur_pinned = pg_atomic_read_u64(&global.payload->pinned_bytes);
+				const bool under_pressure = budget != nullptr && buffer::YaapBufferOverSoftLimit(budget);
+				const bool can_admit = (cur_pinners == 0) ||
+					(!under_pressure && cur_pinned + part_bytes <= pin_cap);
+				if (can_admit)
+				{
+					uint64_t expected_bytes = cur_pinned;
+					if (pg_atomic_compare_exchange_u64(&global.payload->pinned_bytes,
+						&expected_bytes, cur_pinned + part_bytes))
+					{
+						pg_atomic_add_fetch_u32(&global.payload->active_pinners, 1);
+						local.holding_pinner_ = true;
+						local.reserved_pin_bytes_ = part_bytes;
+						break;
+					}
+					continue;
+				}
+				CHECK_FOR_INTERRUPTS();
+				if (PipelineCancelRequested(ctx))
+					return SourceResultType::FINISHED;
+				pg_usleep(500L);
+			}
+
 			/* Pin all segments in this partition and collect row pointers */
 			uint32_t seq = 0;
 			dsa_pointer node_dp = static_cast<dsa_pointer>(pg_atomic_read_u64(&global.partitions[part].chains_head));
@@ -1126,12 +1715,10 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 							dsa_get_address(ctx.dsa, seg_dp));
 						const dsa_pointer next_seg = segment->chain_next_dp;
-						EnsureWindowSegmentResident(ctx, desc->arena_dp, segment);
 						WindowPinnedSeg ps{};
 						ps.arena_dp = desc->arena_dp;
 						ps.handle = buffer::YaapSegmentHandle{segment->arena_id, segment->segment_id, segment->generation};
-						if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa, desc->arena_dp, ps.handle, &ps.lease))
-							ereport(ERROR, (errmsg("pg_yaap: window segment read lease failed")));
+						AcquireWindowSegmentRead(ctx, desc->arena_dp, segment, &ps.lease);
 						ps.leased = true;
 						const auto *store = static_cast<const TupleDataCollection *>(ps.lease.data);
 						const uint32_t nrows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
@@ -1185,6 +1772,8 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 					fo.str_vals.resize(nrows);
 				else if (dk == ColumnDecodeKind::DOUBLE_FLOAT8)
 					fo.double_vals.resize(nrows, 0.0);
+				else if (dk == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+					fo.wide_vals.resize(nrows, WideIntFromInt64(0));
 				else
 					fo.int64_vals.resize(nrows, 0);
 			}
@@ -1229,7 +1818,11 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 				const uint8_t is_null = fo.nulls[idx];
 				out.nulls[slot][dst_row] = is_null;
 				if (is_null)
+				{
+					if (wf.out_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+						out.set_wide128(slot, dst_row, WideIntFromInt64(0));
 					continue;
+				}
 				switch (wf.out_decode_kind)
 				{
 					case ColumnDecodeKind::INT32_INT4:
@@ -1238,8 +1831,10 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						out.int32_columns[slot][dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
 						break;
 					case ColumnDecodeKind::INT64_INT8:
-					case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 						out.int64_columns[slot][dst_row] = fo.int64_vals[idx];
+						break;
+					case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+						out.set_wide128(slot, dst_row, fo.wide_vals[idx]);
 						break;
 					case ColumnDecodeKind::DOUBLE_FLOAT8:
 						out.double_columns[slot][dst_row] = fo.double_vals[idx];

@@ -193,6 +193,8 @@ enum class FilterStepOp : uint8_t {
 	BOOL_NOT           = 9,
 	INT32_CMP_VAR      = 10,
 	INT64_CMP_VAR      = 11,
+	IS_NULL            = 12,
+	IS_NOT_NULL        = 13,
 };
 
 struct FilterInputDesc {
@@ -491,7 +493,7 @@ struct HashJoinOpBody {
 	uint16_t    n_filter_steps;
 	uint16_t    filter_bool_regs;
 	HashJoinMatchMode join_mode;
-	uint8_t     _pad0[1];
+	uint8_t     null_keys_match;
 	uint32_t    filter_string_const_bytes;
 	uint32_t    max_rows;
 };
@@ -853,6 +855,7 @@ struct WindowOpBody {
 	uint16_t    n_order_keys;
 	uint16_t    n_window_funcs;
 	uint16_t    _pad0;
+	uint64_t    rank_limit;          /* >0: pushed top-K rank filter limit per partition */
 };
 
 struct OutputOpBody {
