@@ -11,6 +11,7 @@ extern "C" {
 #include "../optimizer/optimizer_stats.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <cmath>
 

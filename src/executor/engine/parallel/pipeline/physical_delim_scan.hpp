@@ -6,6 +6,10 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "parallel/pipeline/aggregate_hash_table.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"

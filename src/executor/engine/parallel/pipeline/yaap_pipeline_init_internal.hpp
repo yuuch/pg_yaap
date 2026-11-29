@@ -22,7 +22,9 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <set>
 #include <string>

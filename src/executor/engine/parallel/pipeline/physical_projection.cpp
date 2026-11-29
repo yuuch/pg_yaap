@@ -15,6 +15,8 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 

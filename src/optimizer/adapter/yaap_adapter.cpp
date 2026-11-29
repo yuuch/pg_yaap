@@ -27,12 +27,14 @@ extern "C" {
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <sstream>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace yaap {
 
