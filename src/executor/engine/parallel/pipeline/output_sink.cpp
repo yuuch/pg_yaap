@@ -165,7 +165,11 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			int64_t value;
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
 			if (col.type_oid == NUMERICOID)
-                return NumericGetDatum(int64_div_fast_to_numeric(value, 0));
+				return NumericGetDatum(int64_div_fast_to_numeric(value, 0));
+			if (col.type_oid == FLOAT8OID)
+				return Float8GetDatum(static_cast<double>(value));
+			if (col.type_oid == FLOAT4OID)
+				return Float4GetDatum(static_cast<float>(value));
 			if (col.type_oid == BOOLOID)
 				return BoolGetDatum(value != 0);
 			if (col.type_oid == INT2OID)
@@ -207,15 +211,30 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			const bool is_wide = (layout_col != nullptr && layout_col->kind == TdcColumnKind::INT128) ||
 				(layout_agg != nullptr &&
 				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC || layout_agg->kind == TdcAggKind::AVG_NUMERIC));
+			Numeric num_val = nullptr;
 			if (is_wide)
 			{
 				NumericWideInt value;
 				std::memcpy(&value, row_ptr + offset, sizeof(value));
-				return NumericGetDatum(WideIntToNumeric(value, scale));
+				num_val = WideIntToNumeric(value, scale);
 			}
-			int64_t value;
-			std::memcpy(&value, row_ptr + offset, sizeof(value));
-			return NumericGetDatum(int64_div_fast_to_numeric(value, scale));
+			else
+			{
+				int64_t value;
+				std::memcpy(&value, row_ptr + offset, sizeof(value));
+				num_val = int64_div_fast_to_numeric(value, scale);
+			}
+			if (col.type_oid == FLOAT8OID)
+				return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
+			if (col.type_oid == FLOAT4OID)
+				return DirectFunctionCall1(numeric_float4, NumericGetDatum(num_val));
+			if (col.type_oid == INT8OID)
+				return DirectFunctionCall1(numeric_int8, NumericGetDatum(num_val));
+			if (col.type_oid == INT4OID)
+				return DirectFunctionCall1(numeric_int4, NumericGetDatum(num_val));
+			if (col.type_oid == INT2OID)
+				return DirectFunctionCall1(numeric_int2, NumericGetDatum(num_val));
+			return NumericGetDatum(num_val);
 		}
 		case ColumnDecodeKind::NONE:
 			elog(ERROR, "pg_yaap: output column decode_kind=NONE invalid for sink");
@@ -695,6 +714,8 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 	state->global_tdc = ResolveTdc(ctx.dsa, state->shared_payload->tdc_dp);
 	state->max_emit_rows = max_emit_rows_ > 0 ? max_emit_rows_ :
 		(desc_ ? desc_->body.output.max_emit_rows : 0);
+	state->skip_emit_rows = state->shared_payload->skip_emit_rows > 0
+		? state->shared_payload->skip_emit_rows : skip_emit_rows_;
 
 	if (state->global_tdc == nullptr)
 		elog(ERROR, "pg_yaap: output sink global TDC resolve failed");
@@ -759,15 +780,26 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 	if (global.global_tdc == nullptr || global.layout == nullptr)
 		elog(ERROR, "pg_yaap: output sink not initialized");
+	const uint64 row_cap_limit = (global.max_emit_rows > 0 && global.n_sort_keys == 0)
+		? (global.skip_emit_rows <= UINT64_MAX - global.max_emit_rows
+			? global.skip_emit_rows + global.max_emit_rows
+			: UINT64_MAX)
+		: 0;
 	if (global.shared_payload != nullptr && global.shared_payload->segment_backed)
 	{
 		if (!global.segmented_writer_initialized)
 			elog(ERROR, "pg_yaap: output segmented writer not initialized");
 		auto *buffer_state = ResolveBufferState(ctx);
+		bool hit_limit = false;
 		for (uint16_t row = 0; row < in.count; ++row)
 		{
 			if (PipelineCancelRequestedEvery(ctx, row))
 				return SinkResultType::FINISHED;
+			if (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit)
+			{
+				hit_limit = true;
+				break;
+			}
             if (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
                 TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row))) {
                 buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &global.segmented_writer);
@@ -796,11 +828,16 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		global.shared_payload->segment_generation = tail->generation;
 		global.shared_payload->tdc_dp = tail->payload_dp;
 		global.global_tdc = ResolveTdc(ctx.dsa, tail->payload_dp);
-		return SinkResultType::NEED_MORE_INPUT;
+		return (hit_limit || (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit))
+			? SinkResultType::FINISHED
+			: SinkResultType::NEED_MORE_INPUT;
 	}
 
 	for (uint16_t row = 0; row < in.count; ++row)
 	{
+		if (row_cap_limit > 0 &&
+			pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
+			return SinkResultType::FINISHED;
 		if (global.max_emit_rows > 0 && global.n_sort_keys > 0)
 		{
 			const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
@@ -836,6 +873,9 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		 * the column-decode metadata in the parallel SchemaDescriptor. */
 		AppendChunkRowToTdc(global, global.global_tdc, row_ptr, in, row);
 		++local.emitted_rows;
+		if (row_cap_limit > 0 &&
+			pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
+			return SinkResultType::FINISHED;
 	}
 
 	return SinkResultType::NEED_MORE_INPUT;
@@ -1021,9 +1061,9 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 		elog(ERROR, "pg_yaap: EmitGlobalTdcToDest invoked before TDC finalized");
 
 	const uint16_t natts = schema->n_columns;
-	if (tupdesc_ == nullptr || natts > tupdesc_->natts)
-		elog(ERROR, "pg_yaap: output schema has %u columns but tupdesc has %d",
-		     natts, tupdesc_ != nullptr ? tupdesc_->natts : 0);
+	if (tupdesc_ == nullptr)
+		elog(ERROR, "pg_yaap: output tupdesc is null");
+	const uint16_t emit_natts = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
 
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
 
@@ -1045,7 +1085,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
             ++seen;
             MemoryContext old = MemoryContextSwitchTo(row_context);
             ExecClearTuple(slot);
-            for (uint16_t c = 0; c < natts; ++c) {
+            for (uint16_t c = 0; c < emit_natts; ++c) {
                 auto col = schema->columns[c];
                 col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;
 				slot->tts_isnull[c] = TupleDataLayoutColumnIsNull(layout, row, c);
@@ -1114,7 +1154,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 
 		MemoryContext old = MemoryContextSwitchTo(row_context);
 		ExecClearTuple(slot);
-		for (uint16_t c = 0; c < natts; ++c)
+		for (uint16_t c = 0; c < emit_natts; ++c)
 		{
 			ColumnSchema col = schema->columns[c];
 			col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;

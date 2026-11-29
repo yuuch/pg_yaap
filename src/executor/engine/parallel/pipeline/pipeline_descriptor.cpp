@@ -43,6 +43,7 @@ extern "C" {
 #include "parallel/pipeline/physical_projection.hpp"
 #include "parallel/pipeline/physical_seq_scan.hpp"
 #include "parallel/pipeline/physical_top_n.hpp"
+#include "parallel/pipeline/physical_window.hpp"
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 
@@ -290,6 +291,22 @@ EmitTopN(const PhysicalTopN &op, OpDescriptor &out)
 }
 
 static void
+EmitWindow(const PhysicalWindow &op, OpDescriptor &out)
+{
+	out.kind = OpKind::WINDOW;
+	out.n_children = 0;
+	out.body.window.layout = op.layout_dp();
+	out.body.window.partition_keys = op.partition_keys_dp();
+	out.body.window.order_keys = op.order_keys_dp();
+	out.body.window.window_funcs = op.window_funcs_dp();
+	out.body.window.shared_payload = op.shared_payload_dp();
+	out.body.window.n_partition_keys = op.n_partition_keys();
+	out.body.window.n_order_keys = op.n_order_keys();
+	out.body.window.n_window_funcs = op.n_window_funcs();
+	out.body.window._pad0 = 0;
+}
+
+static void
 EmitOutput(const OutputSink &op, OpDescriptor &out)
 {
 	out.kind = OpKind::OUTPUT;
@@ -490,6 +507,18 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					op.body.top_n.max_rows,
 					const_cast<OpDescriptor *>(&op));
 
+			case OpKind::WINDOW:
+				return std::make_unique<PhysicalWindow>(
+					op.body.window.layout,
+					op.body.window.partition_keys,
+					op.body.window.n_partition_keys,
+					op.body.window.order_keys,
+					op.body.window.n_order_keys,
+					op.body.window.window_funcs,
+					op.body.window.n_window_funcs,
+					op.body.window.shared_payload,
+					const_cast<OpDescriptor *>(&op));
+
 			case OpKind::OUTPUT:
 				return std::make_unique<OutputSink>(
 				op.body.output.input_schema,
@@ -667,6 +696,9 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 		case OpKind::TOP_N:
 			AttachDescriptorAliases(static_cast<PhysicalTopN &>(*op), desc, group);
 			break;
+		case OpKind::WINDOW:
+			AttachDescriptorAliases(static_cast<PhysicalWindow &>(*op), desc, group);
+			break;
 		case OpKind::OUTPUT:
 			AttachDescriptorAliases(static_cast<OutputSink &>(*op), desc, group);
 			break;
@@ -779,6 +811,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 				static_cast<PhysicalTopN &>(*pipeline.source).AttachDescriptor(&ops[idx]);
 				idx++;
 				break;
+			case PhysicalOperatorType::WINDOW:
+				EmitWindow(static_cast<const PhysicalWindow &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalWindow &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
 			case PhysicalOperatorType::FILTER:
 				EmitFilter(static_cast<const PhysicalFilter &>(*pipeline.source), ops[idx++], dsa);
 				break;
@@ -857,6 +894,10 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 			case PhysicalOperatorType::TOP_N:
 				EmitTopN(static_cast<const PhysicalTopN &>(*pipeline.sink), ops[idx]);
 				static_cast<PhysicalTopN &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
+				break;
+			case PhysicalOperatorType::WINDOW:
+				EmitWindow(static_cast<const PhysicalWindow &>(*pipeline.sink), ops[idx]);
+				static_cast<PhysicalWindow &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
 				break;
 			case PhysicalOperatorType::OUTPUT:
 				EmitOutput(static_cast<const OutputSink &>(*pipeline.sink), ops[idx]);
@@ -996,6 +1037,20 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 				topn->desc()->body.top_n.shared_payload = payload_dp;
 			break;
 		}
+		case PhysicalOperatorType::WINDOW:
+		{
+			const auto *win = static_cast<const PhysicalWindow *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : win->descs())
+				if (desc != nullptr)
+				{
+					desc->body.window.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && win->desc() != nullptr)
+				win->desc()->body.window.shared_payload = payload_dp;
+			break;
+		}
 		case PhysicalOperatorType::OUTPUT:
 		{
 			const auto *output = static_cast<const OutputSink *>(op);
@@ -1103,6 +1158,11 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 		{
 			OpDescriptor *desc = static_cast<const PhysicalTopN *>(op)->desc();
 			return desc != nullptr ? desc->body.top_n.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::WINDOW:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalWindow *>(op)->desc();
+			return desc != nullptr ? desc->body.window.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::OUTPUT:
 		{

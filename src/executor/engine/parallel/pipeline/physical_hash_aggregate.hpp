@@ -36,6 +36,11 @@ public:
 	HashAggPartition    *distinct_partitions = nullptr;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
+	uint16_t             distinct_agg_count = 0;
+	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
+	HashAggPartition    *distinct_partitions_list[kHashAggMaxDistinctAggs]{};
+	const TupleDataLayout *distinct_layouts[kHashAggMaxDistinctAggs]{};
+	dsa_pointer          distinct_layout_dps[kHashAggMaxDistinctAggs]{};
 	uint32_t             partition_count = 0;
 	uint32_t             max_groups = 256;
 	bool                 finalized = false;
@@ -64,24 +69,40 @@ public:
 	uint32_t             partition_mask = 0;
 	uint32_t             partition_shift = 64;
 	uint32_t             max_groups = 256;
+	uint32_t             initial_partition_rows = 0;
 	bool                 use_perfect_hash = false;
 	uint32_t             perfect_capacity = 0;
 	PgVector<uint32_t>   perfect_row_indices;
 	bool                 has_distinct_count = false;
+	bool                 saw_distinct_input = false;
+	bool                 seen_empty_distinct_str = false;
 	uint16_t             distinct_agg_idx = UINT16_MAX;
+	uint16_t             distinct_agg_count = 0;
+	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
 	HashAggPartition    *distinct_partitions = nullptr;
+	uint64_t             spill_seq = 0;
 
 };
 
 class HashAggLocalSourceState final : public LocalSourceState {
 public:
+	~HashAggLocalSourceState() override {
+		if (reload_mcxt != nullptr) {
+			MemoryContextDelete(reload_mcxt);
+			reload_mcxt = nullptr;
+			reloaded_tdc = nullptr;
+		}
+	}
+
 	bool initialized = false;
 	uint32_t source_partition = UINT32_MAX;
 	uint32_t source_cursor = 0;
 	dsa_pointer source_segment_desc_dp = InvalidDsaPointer;
+	MemoryContext reload_mcxt = nullptr;
+	TupleDataCollection *reloaded_tdc = nullptr;
 };
 
 class HashAggOperatorState final : public OperatorState {

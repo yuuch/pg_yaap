@@ -88,7 +88,11 @@ pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle)
 		const std::string message = e.what() != nullptr ? e.what() : "";
 		if (message.rfind("Unsupported query shape:", 0) == 0 ||
 			message.rfind("Unsupported ", 0) == 0)
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer rejected query: %s", message.c_str());
 			return false;
+		}
 		ereport(ERROR,
 				(errmsg("pg_yaap: optimizer failed: %s", e.what())));
 	}

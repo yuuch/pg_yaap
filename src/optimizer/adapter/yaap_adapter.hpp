@@ -143,6 +143,7 @@ class BoundFunctionExpression : public Expression {
 public:
     std::string function_name;
     int op_oid; // Using PG's OID to map the function/operator
+    uint32_t winref = 0; // Non-zero when originating from a PostgreSQL WindowFunc
     std::vector<std::unique_ptr<Expression>> children;
     BoundFunctionExpression(std::string function_name, int op_oid)
         : Expression(ExpressionType::BOUND_FUNCTION), function_name(std::move(function_name)), op_oid(op_oid) {}
@@ -201,6 +202,8 @@ public:
     std::vector<std::unique_ptr<Expression>> expressions;
     std::vector<std::string> group_names;
     std::vector<std::string> aggregate_names;
+    std::vector<std::string> raw_group_keys;
+    std::vector<std::string> raw_aggregate_keys;
     LogicalAggregate(TableIndex group_index, TableIndex aggregate_index)
         : LogicalOperator(LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY),
           group_index(group_index), aggregate_index(aggregate_index) {}
@@ -255,6 +258,8 @@ public:
 class OrderByNode {
 public:
     std::unique_ptr<Expression> expression;
+    bool ascending = true;
+    bool nulls_first = false;
 };
 
 // LogicalOrder represents ORDER BY clause
@@ -264,11 +269,40 @@ public:
     LogicalOrder() : LogicalOperator(LogicalOperatorType::LOGICAL_ORDER) {}
 };
 
+enum class WindowFrameMode : uint8_t {
+    RANGE = 0,
+    ROWS = 1,
+};
+
+enum class WindowFrameBound : uint8_t {
+    UNBOUNDED_PRECEDING = 0,
+    OFFSET_PRECEDING = 1,
+    CURRENT_ROW = 2,
+    OFFSET_FOLLOWING = 3,
+    UNBOUNDED_FOLLOWING = 4,
+};
+
+struct WindowExprNode {
+    std::string function_name;
+    Oid fn_oid = InvalidOid;
+    Oid return_type_oid = InvalidOid;
+    std::string output_name;
+    std::string semantic_key;
+    std::vector<std::unique_ptr<Expression>> args;
+    WindowFrameMode frame_mode = WindowFrameMode::RANGE;
+    WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+    WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+    int64_t start_offset = 0;
+    int64_t end_offset = 0;
+};
+
 class LogicalWindow : public LogicalOperator {
 public:
     TableIndex table_index;
+    uint32_t winref = 0;
     std::vector<std::string> function_names;
     std::vector<std::string> output_names;
+    std::vector<WindowExprNode> window_exprs;
     std::vector<std::unique_ptr<Expression>> partitions;
     std::vector<OrderByNode> orders;
 
@@ -395,7 +429,7 @@ private:
     YaapAdapter* parent_ = nullptr;
     size_t next_table_index_ = 0;
     std::vector<std::pair<PGBindingKey, ColumnBinding>> pg_bindings_;
-    std::vector<::CommonTableExpr*> cte_list_;
+    std::vector<std::vector<::CommonTableExpr*>> cte_scopes_;
 };
 
 } // namespace yaap

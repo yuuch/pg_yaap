@@ -34,6 +34,7 @@ enum class PhysicalOperatorType : uint8_t {
 	FILTER,
 	PROJECTION,
 	HASH_JOIN_PROBE,
+	WINDOW,
 };
 
 class MetaPipeline;

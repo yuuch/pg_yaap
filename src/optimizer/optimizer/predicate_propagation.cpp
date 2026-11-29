@@ -100,12 +100,14 @@ void PredicatePropagation::CollectEqualities(LogicalOperator* op, std::vector<Ex
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& expression : join->conditions) {
-                std::vector<Expression*> conjuncts;
-                CollectConjuncts(expression.get(), conjuncts);
-                for (auto* conjunct : conjuncts) {
-                    if (IsEqualityPredicate(conjunct)) {
-                        equalities.push_back(conjunct);
+            if (join->join_type == JOIN_INNER) {
+                for (auto& expression : join->conditions) {
+                    std::vector<Expression*> conjuncts;
+                    CollectConjuncts(expression.get(), conjuncts);
+                    for (auto* conjunct : conjuncts) {
+                        if (IsEqualityPredicate(conjunct)) {
+                            equalities.push_back(conjunct);
+                        }
                     }
                 }
             }

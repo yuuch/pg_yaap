@@ -248,6 +248,50 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		}
 	}
 
+	/* Remap child.final_sort_keys across this projection; preserve any resjunk sort keys
+	 * not directly projected by appending them to hidden_passthrough. */
+	std::vector<SortKeyDesc> remapped_sort_keys = child.final_sort_keys;
+	if (!remapped_sort_keys.empty())
+	{
+		for (SortKeyDesc &sk : remapped_sort_keys)
+		{
+			if (sk.col_idx >= child.cols.size())
+				continue;
+			const ColumnRef &sort_ref = child.cols[sk.col_idx];
+			uint16_t mapped_idx = UINT16_MAX;
+			for (size_t out_i = 0; out_i < selected_select_list.size(); ++out_i)
+			{
+				const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(selected_select_list[out_i]);
+				if (col_expr == nullptr)
+					continue;
+				ColumnRef in_ref{};
+				const ColumnSchema *in_col = nullptr;
+				if (LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, in_ref, in_col) &&
+					SameColumnRef(in_ref, sort_ref))
+				{
+					mapped_idx = static_cast<uint16_t>(out_i);
+					break;
+				}
+			}
+			if (mapped_idx == UINT16_MAX)
+			{
+				size_t hp_idx = hidden_passthrough.size();
+				for (size_t h = 0; h < hidden_passthrough.size(); ++h)
+				{
+					if (SameColumnRef(hidden_passthrough[h], sort_ref))
+					{
+						hp_idx = h;
+						break;
+					}
+				}
+				if (hp_idx == hidden_passthrough.size())
+					hidden_passthrough.push_back(sort_ref);
+				mapped_idx = static_cast<uint16_t>(selected_select_list.size() + hp_idx);
+			}
+			sk.col_idx = mapped_idx;
+		}
+	}
+
 	if (hidden_passthrough.empty() &&
 		selected_select_list.size() == projection.select_list.size() &&
 		TryBuildPureProjection(projection, projection.children[0].get(), selected_select_list, required_output_cols, child, out))
@@ -257,8 +301,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	std::vector<ProjectExprDesc> expr_descs;
 	std::vector<char> string_consts;
 	std::vector<ColumnSchema> out_schema;
-	uint8_t next_int64_slot = NextFreeInt64Slot(child.schema);
-	uint8_t next_string_slot = NextFreeStringSlot(child.schema);
+	uint8_t next_slot = NextFreeSlot(child.schema);
 	for (Expression *expr : selected_select_list)
 	{
 		const uint16_t first_step_idx = static_cast<uint16_t>(steps.size());
@@ -287,8 +330,9 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 							 child.cols[j].attno);
 				}
 				if (expr->type == ExpressionType::BOUND_FUNCTION)
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s",
-						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str());
+					elog(LOG, "pg_yaap: optimizer projection rejected: schema infer failed fn=%s children=%zu",
+						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str(),
+						 static_cast<const BoundFunctionExpression *>(expr)->children.size());
 				else if (expr->type == ExpressionType::BOUND_AGGREGATE)
 					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed agg=%s",
 						 static_cast<const BoundAggregateExpression *>(expr)->function_name.c_str());
@@ -298,12 +342,13 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			}
 			return false;
 		}
-		if (expr->type == ExpressionType::BOUND_FUNCTION)
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		if (expect_string)
 		{
-			lowered = LowerProjectionStringExpr(expr, steps, string_consts, next_int64_slot, next_string_slot, child.cols, child.schema, result_slot);
+			lowered = LowerProjectionStringExpr(expr, steps, string_consts, next_slot, child.cols, child.schema, result_slot);
 		}
 		if (!lowered)
-			lowered = LowerOptimizerExpr(expr, steps, next_int64_slot, child.cols, child.schema, nullptr, result_scale, result_slot);
+			lowered = LowerOptimizerExpr(expr, steps, next_slot, child.cols, child.schema, nullptr, result_scale, result_slot, false, &string_consts);
 		if (!lowered)
 		{
 			if (pg_yaap_trace_hooks)
@@ -324,8 +369,9 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 							 child.cols[j].attno);
 				}
 				if (expr->type == ExpressionType::BOUND_FUNCTION)
-					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s",
-						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str());
+					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed fn=%s children=%zu",
+						 static_cast<const BoundFunctionExpression *>(expr)->function_name.c_str(),
+						 static_cast<const BoundFunctionExpression *>(expr)->children.size());
 				else if (expr->type == ExpressionType::BOUND_AGGREGATE)
 					elog(LOG, "pg_yaap: optimizer projection rejected: expr lowering failed agg=%s",
 						 static_cast<const BoundAggregateExpression *>(expr)->function_name.c_str());
@@ -477,7 +523,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 				 out.cols[i].varno,
 				 out.cols[i].attno);
 	}
-	out.final_sort_keys = std::move(child.final_sort_keys);
+	out.final_sort_keys = std::move(remapped_sort_keys);
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
 	out.estimated_groups = child.estimated_groups;
@@ -566,11 +612,35 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	std::vector<FilterExprDesc> filter_exprs;
 	std::vector<FilterStep> filter_steps;
 	std::vector<char> filter_string_consts;
+	std::vector<Expression *> deferred_scan_filters;
 	if (!LowerScanFilters(filters, &scan.outputs, all_cols, ordered_cols, filter_inputs, filter_exprs, filter_steps, filter_string_consts))
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer scan rejected: filter lowering failed n_filters=%zu", filters.size());
-		return false;
+		filter_inputs.clear();
+		filter_exprs.clear();
+		filter_steps.clear();
+		filter_string_consts.clear();
+		deferred_scan_filters = filters;
+		/* Ensure all columns referenced by deferred filters are emitted by the scan. */
+		std::vector<ColumnRef> filter_refs;
+		for (Expression *filter_expr : deferred_scan_filters)
+			CollectReferencedColumns(filter_expr, filter_refs);
+		for (const ColumnRef &fref : filter_refs)
+		{
+			bool present = false;
+			for (const ColumnRef &vc : visible_cols)
+				if (SameColumnRef(vc, fref)) { present = true; break; }
+			if (present)
+				continue;
+			for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
+			{
+				if (SameColumnRef(all_cols[i], fref))
+				{
+					visible_cols.push_back(all_cols[i]);
+					visible_schema.push_back(ordered_cols[i]);
+					break;
+				}
+			}
+		}
 	}
 
 	dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(visible_schema, state->runtime_dsa);
@@ -632,6 +702,15 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
 	out.estimated_groups = 0;
+	if (!deferred_scan_filters.empty())
+	{
+		if (!ApplyProjectionBackedFilters(std::move(out), deferred_scan_filters, state, out))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer scan rejected: projection-backed filter lowering failed n_filters=%zu", deferred_scan_filters.size());
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -669,7 +748,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 	}
 	AggBuildState agg_state;
 	TupleDataLayoutInit(&agg_state.hash_layout);
-	uint8_t next_int64_slot = NextFreeInt64Slot(child.schema);
+	uint8_t next_slot = NextFreeSlot(child.schema);
 	for (Expression *expr : agg.expressions)
 	{
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
@@ -686,8 +765,9 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 										child.schema,
 										agg_state.project_steps,
 										agg_state.project_exprs,
+										agg_state.project_string_consts,
 										agg_state.materialized_exprs,
-										next_int64_slot,
+										next_slot,
 										desc,
 										kind,
 										numeric_scale,
@@ -711,16 +791,16 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		if (kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			++distinct_agg_count;
 	}
-	if (distinct_agg_count > 1)
+	if (distinct_agg_count > pg_yaap::pipeline::kHashAggMaxDistinctAggs)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: multiple COUNT(DISTINCT) aggregates not yet supported");
+			elog(LOG, "pg_yaap: optimizer agg rejected: too many COUNT(DISTINCT) aggregates (%zu > %u)",
+				 distinct_agg_count, static_cast<unsigned>(pg_yaap::pipeline::kHashAggMaxDistinctAggs));
 		return false;
 	}
 
 	std::vector<ColumnRef> effective_cols = child.cols;
 	std::vector<ColumnSchema> effective_schema = child.schema;
-	uint8_t next_string_slot = NextFreeStringSlot(child.schema);
 
 	std::vector<ColumnRef> group_cols;
 	group_cols.reserve(agg.groups.size());
@@ -778,14 +858,14 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		const uint16_t first_step_idx = static_cast<uint16_t>(agg_state.project_steps.size());
 		uint8_t result_slot = 0;
 		bool lowered = false;
-		if (group_expr != nullptr && group_expr->type == ExpressionType::BOUND_FUNCTION)
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		if (expect_string)
 		{
 			lowered = LowerProjectionStringExpr(
 				group_expr,
 				agg_state.project_steps,
 				agg_state.project_string_consts,
-				next_int64_slot,
-				next_string_slot,
+				next_slot,
 				child.cols,
 				child.schema,
 				result_slot);
@@ -795,13 +875,14 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 			lowered = LowerOptimizerExpr(
 				group_expr,
 				agg_state.project_steps,
-				next_int64_slot,
+				next_slot,
 				child.cols,
 				child.schema,
 				&agg_state.materialized_exprs,
 				result_scale,
 				result_slot,
-				true);
+				true,
+				&agg_state.project_string_consts);
 		}
 		if (!lowered)
 		{
@@ -1244,6 +1325,852 @@ TranslateCteScanNode(const PhysicalCTEScan &scan,
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
 	out.estimated_groups = context->estimated_groups;
+	return true;
+}
+
+bool
+TranslateDistinctNode(const PhysicalDistinct &distinct,
+					  QueryDesc *queryDesc,
+					  PgYaapQueryState *state,
+					  OptimizerNodeTranslation &out)
+{
+	if (distinct.children.size() != 1 || distinct.children[0] == nullptr ||
+		state == nullptr || state->runtime_dsa == nullptr)
+		return false;
+
+	std::vector<ColumnRef> child_required;
+	for (Expression *expr : distinct.expressions)
+		CollectReferencedColumns(expr, child_required);
+	for (const auto &output : distinct.outputs)
+		AppendUniqueColumnRef(BindingToColumnRef(output.binding), child_required);
+
+	OptimizerNodeTranslation child;
+	if (!TranslateOptimizerNode(*distinct.children[0], queryDesc, state,
+								child_required.empty() ? nullptr : &child_required,
+								child) ||
+		!child.op)
+		return false;
+
+	std::vector<ColumnRef> group_cols;
+	std::vector<ColumnSchema> group_schemas;
+	std::vector<yaap::PhysicalOperator::OutputColumn> group_outputs;
+
+	auto append_group_ref = [&](const ColumnRef &ref, const ColumnSchema &col_schema,
+								const yaap::PhysicalOperator::OutputColumn *out_col) {
+		for (const auto &existing : group_cols)
+		{
+			if (SameColumnRef(existing, ref))
+				return;
+		}
+		group_cols.push_back(ref);
+		group_schemas.push_back(col_schema);
+		if (out_col != nullptr)
+			group_outputs.push_back(*out_col);
+	};
+
+	if (distinct.expressions.empty())
+	{
+		for (size_t i = 0; i < child.cols.size() && i < child.schema.size(); ++i)
+		{
+			const yaap::PhysicalOperator::OutputColumn *oc =
+				i < child.outputs.size() ? &child.outputs[i] : nullptr;
+			append_group_ref(child.cols[i], child.schema[i], oc);
+		}
+	}
+	else
+	{
+		for (Expression *expr : distinct.expressions)
+		{
+			const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
+			ColumnRef ref{};
+			const ColumnSchema *col = nullptr;
+			if (col_expr == nullptr ||
+				!LookupNamedExprInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) ||
+				col == nullptr)
+			{
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: optimizer distinct rejected: group expr not found in child");
+				return false;
+			}
+			const yaap::PhysicalOperator::OutputColumn *matched_output = nullptr;
+			for (const auto &oc : distinct.outputs)
+			{
+				if (SameColumnRef(BindingToColumnRef(oc.binding), ref))
+				{
+					matched_output = &oc;
+					break;
+				}
+			}
+			if (matched_output == nullptr)
+			{
+				for (const auto &oc : child.outputs)
+				{
+					if (SameColumnRef(BindingToColumnRef(oc.binding), ref))
+					{
+						matched_output = &oc;
+						break;
+					}
+				}
+			}
+			append_group_ref(ref, *col, matched_output);
+		}
+		for (const auto &oc : distinct.outputs)
+		{
+			const ColumnRef ref = BindingToColumnRef(oc.binding);
+			const ColumnSchema *col = nullptr;
+			if (LookupRawColumn(ref, child.cols, child.schema, col) && col != nullptr)
+				append_group_ref(ref, *col, &oc);
+		}
+	}
+
+	if (group_cols.empty())
+		return false;
+
+	TupleDataLayout hash_layout{};
+	if (!BuildHashGroupLayout(group_cols,
+							  child.cols,
+							  child.schema,
+							  {}, {}, {},
+							  hash_layout))
+		return false;
+
+	const dsa_pointer hash_layout_dp = SerializeTupleDataLayout(hash_layout, state->runtime_dsa);
+	if (!DsaPointerIsValid(hash_layout_dp))
+		return false;
+
+	PgVector<uint16_t> group_keys;
+	group_keys.reserve(group_cols.size());
+	for (const ColumnSchema &cs : group_schemas)
+		group_keys.push_back(cs.chunk_slot);
+
+	auto hash_op = std::make_unique<PipelineHashAggregate>(
+		hash_layout_dp,
+		std::move(group_keys),
+		PgVector<AggFuncDesc>{},
+		InvalidDsaPointer,
+		std::max<uint32_t>(1024u, static_cast<uint32_t>(distinct.estimated_cardinality)),
+		0);
+	hash_op->AddChild(std::move(child.op));
+
+	out.op = std::move(hash_op);
+	out.cols = group_cols;
+	out.schema = group_schemas;
+	for (size_t i = 0; i < out.schema.size(); ++i)
+		out.schema[i].chunk_slot = static_cast<uint8_t>(i);
+	if (group_outputs.size() == out.cols.size())
+		out.outputs = std::move(group_outputs);
+	else
+		out.outputs = distinct.outputs;
+	out.final_sort_keys = std::move(child.final_sort_keys);
+	out.limit_count = child.limit_count;
+	out.limit_offset = child.limit_offset;
+	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, distinct.estimated_cardinality));
+	return true;
+}
+
+static void
+CollectUnionAllBranches(const PhysicalOperator *op, std::vector<const PhysicalOperator *> &branches)
+{
+	if (op == nullptr)
+		return;
+	if (op->type == PhysicalOperatorType::SET_OPERATION)
+	{
+		const auto &setop = static_cast<const PhysicalSetOperation &>(*op);
+		if (setop.setop_type == yaap::SetOperationType::UNION && setop.all && setop.children.size() == 2)
+		{
+			CollectUnionAllBranches(setop.children[0].get(), branches);
+			CollectUnionAllBranches(setop.children[1].get(), branches);
+			return;
+		}
+	}
+	branches.push_back(op);
+}
+
+bool
+TranslateSetOperationNode(const PhysicalSetOperation &setop,
+						  QueryDesc *queryDesc,
+						  PgYaapQueryState *state,
+						  OptimizerNodeTranslation &out)
+{
+	if (setop.setop_type != yaap::SetOperationType::UNION || !setop.all ||
+		setop.children.size() != 2 || setop.outputs.empty() ||
+		state == nullptr || state->runtime_dsa == nullptr)
+		return false;
+
+	std::vector<const PhysicalOperator *> branch_nodes;
+	CollectUnionAllBranches(&setop, branch_nodes);
+	if (branch_nodes.size() < 2)
+		return false;
+
+	std::vector<OptimizerNodeTranslation> branch_outs;
+	branch_outs.resize(branch_nodes.size());
+	const size_t ncols = setop.outputs.size();
+	for (size_t b = 0; b < branch_nodes.size(); ++b)
+	{
+		if (!TranslateOptimizerNode(*branch_nodes[b], queryDesc, state, nullptr, branch_outs[b]) ||
+			!branch_outs[b].op ||
+			branch_outs[b].schema.size() != ncols ||
+			branch_outs[b].cols.size() != ncols)
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer union rejected: branch %zu translation/width mismatch (got %zu expected %zu)",
+					 b, branch_outs[b].schema.size(), ncols);
+			return false;
+		}
+	}
+
+	auto schema_numeric_scale = [](const ColumnSchema &s) -> int8_t {
+		if (s.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			return 0;
+		if (s.typmod >= VARHDRSZ)
+			return static_cast<int8_t>((s.typmod - VARHDRSZ) & 0xFFFF);
+		return 2;
+	};
+
+	std::vector<ColumnSchema> target_schema(ncols);
+	for (size_t c = 0; c < ncols; ++c)
+	{
+		ColumnSchema chosen = branch_outs[0].schema[c];
+		bool has_string = (chosen.decode_kind == ColumnDecodeKind::STRING_REF);
+		bool has_double = (chosen.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8);
+		bool has_numeric = (chosen.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
+		bool has_int64 = (chosen.decode_kind == ColumnDecodeKind::INT64_INT8);
+		int8_t max_scale = schema_numeric_scale(chosen);
+		int32 max_numeric_typmod = chosen.typmod;
+
+		for (size_t b = 1; b < branch_outs.size(); ++b)
+		{
+			const ColumnSchema &s = branch_outs[b].schema[c];
+			if (s.decode_kind == ColumnDecodeKind::STRING_REF)
+				has_string = true;
+			else if (s.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+				has_double = true;
+			else if (s.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			{
+				has_numeric = true;
+				const int8_t sc = schema_numeric_scale(s);
+				if (sc > max_scale)
+				{
+					max_scale = sc;
+					max_numeric_typmod = s.typmod;
+				}
+			}
+			else if (s.decode_kind == ColumnDecodeKind::INT64_INT8)
+				has_int64 = true;
+		}
+
+		if (has_string)
+		{
+			for (size_t b = 0; b < branch_outs.size(); ++b)
+			{
+				if (branch_outs[b].schema[c].decode_kind != ColumnDecodeKind::STRING_REF)
+					return false;
+			}
+			chosen.decode_kind = ColumnDecodeKind::STRING_REF;
+		}
+		else if (has_double)
+		{
+			chosen.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
+			chosen.type_oid = FLOAT8OID;
+			chosen.typmod = -1;
+			chosen.typlen = sizeof(double);
+			chosen.typbyval = true;
+		}
+		else if (has_numeric)
+		{
+			chosen.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
+			chosen.type_oid = NUMERICOID;
+			chosen.typmod = max_numeric_typmod;
+			chosen.typlen = sizeof(int64_t);
+			chosen.typbyval = true;
+		}
+		else if (has_int64)
+		{
+			chosen.decode_kind = ColumnDecodeKind::INT64_INT8;
+			chosen.type_oid = INT8OID;
+			chosen.typmod = -1;
+			chosen.typlen = sizeof(int64_t);
+			chosen.typbyval = true;
+		}
+		chosen.chunk_slot = static_cast<uint8_t>(c);
+		target_schema[c] = chosen;
+	}
+
+	std::vector<ColumnRef> target_cols;
+	target_cols.reserve(ncols);
+	for (size_t c = 0; c < ncols; ++c)
+		target_cols.push_back(BindingToColumnRef(setop.outputs[c].binding));
+
+	TupleDataLayout output_layout{};
+	if (!BuildHashGroupLayout(target_cols, target_cols, target_schema, {}, {}, {}, output_layout))
+		return false;
+	pipeline::TupleDataLayoutEnableValidity(&output_layout);
+	const dsa_pointer output_layout_dp = SerializeTupleDataLayout(output_layout, state->runtime_dsa);
+	const dsa_pointer payload_dp = pipeline::CreateMaterializeShared(state->runtime_dsa);
+	const dsa_pointer scan_dp = pipeline::CreateMaterializeScan(state->runtime_dsa);
+	if (!DsaPointerIsValid(output_layout_dp) || !DsaPointerIsValid(payload_dp) || !DsaPointerIsValid(scan_dp))
+		return false;
+
+	auto union_op = std::make_unique<pipeline::PhysicalMaterialize>(
+		output_layout_dp, payload_dp, nullptr, scan_dp);
+
+	for (size_t b = 0; b < branch_outs.size(); ++b)
+	{
+		auto &bo = branch_outs[b];
+		std::vector<ProjectStep> cast_steps;
+		std::vector<ProjectExprDesc> cast_exprs;
+		std::vector<ColumnSchema> effective_schema = bo.schema;
+		uint8_t next_slot = NextFreeSlot(bo.schema);
+
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			const ColumnSchema &src = bo.schema[c];
+			const ColumnSchema &dst = target_schema[c];
+			const int8_t src_scale = schema_numeric_scale(src);
+			const int8_t dst_scale = schema_numeric_scale(dst);
+			if (src.decode_kind == dst.decode_kind && src_scale == dst_scale)
+				continue;
+
+			const uint16_t first_step = static_cast<uint16_t>(cast_steps.size());
+			uint8_t cur_slot = src.chunk_slot;
+			if (src.decode_kind == ColumnDecodeKind::INT32_INT4 &&
+				(dst.decode_kind == ColumnDecodeKind::INT64_INT8 ||
+				 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
+			{
+				if (next_slot >= kDataChunkMaxSlots)
+					return false;
+				const uint8_t widened = next_slot++;
+				cast_steps.push_back(ProjectStep{ProjectOp::INT32_TO_INT64_VAR, cur_slot, 0, widened, 0});
+				cur_slot = widened;
+				if (dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED && dst_scale > 0)
+				{
+					uint8_t scaled = cur_slot;
+					if (!AppendScaleProjectStep(cur_slot, 0, dst_scale,
+												cast_steps, next_slot, scaled))
+						return false;
+					cur_slot = scaled;
+				}
+			}
+			else if (src.decode_kind == ColumnDecodeKind::INT64_INT8 &&
+					 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			{
+				if (dst_scale > 0)
+				{
+					uint8_t scaled = cur_slot;
+					if (!AppendScaleProjectStep(cur_slot, 0, dst_scale,
+												cast_steps, next_slot, scaled))
+						return false;
+					cur_slot = scaled;
+				}
+			}
+			else if (src.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
+					 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
+					 src_scale < dst_scale)
+			{
+				uint8_t scaled = cur_slot;
+				if (!AppendScaleProjectStep(cur_slot, src_scale, dst_scale,
+											cast_steps, next_slot, scaled))
+					return false;
+				cur_slot = scaled;
+			}
+			else
+			{
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast kind %d -> %d on col %zu",
+						 static_cast<int>(src.decode_kind), static_cast<int>(dst.decode_kind), c);
+				return false;
+			}
+
+			if (cast_steps.size() > first_step)
+			{
+				cast_exprs.push_back(ProjectExprDesc{
+					first_step,
+					static_cast<uint16_t>(cast_steps.size() - first_step),
+					cur_slot,
+					dst_scale,
+					0});
+			}
+			effective_schema[c] = dst;
+			effective_schema[c].chunk_slot = cur_slot;
+		}
+
+		std::unique_ptr<PipelineOperator> branch_pipe = std::move(bo.op);
+		if (!cast_exprs.empty())
+		{
+			PgVector<ProjectExprDesc> exprs_vec;
+			exprs_vec.assign(cast_exprs.begin(), cast_exprs.end());
+			PgVector<ProjectStep> steps_vec;
+			steps_vec.assign(cast_steps.begin(), cast_steps.end());
+			const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(bo.schema, state->runtime_dsa);
+			auto proj_op = std::make_unique<PipelineProjection>(
+				input_schema_dp,
+				InvalidDsaPointer,
+				std::move(exprs_vec),
+				std::move(steps_vec),
+				InvalidDsaPointer,
+				InvalidDsaPointer,
+				nullptr);
+			proj_op->AddChild(std::move(branch_pipe));
+			branch_pipe = std::move(proj_op);
+		}
+
+		TupleDataLayout branch_layout{};
+		if (!BuildHashGroupLayout(bo.cols, bo.cols, effective_schema, {}, {}, {}, branch_layout))
+			return false;
+		pipeline::TupleDataLayoutEnableValidity(&branch_layout);
+		const dsa_pointer branch_layout_dp = SerializeTupleDataLayout(branch_layout, state->runtime_dsa);
+		if (!DsaPointerIsValid(branch_layout_dp))
+			return false;
+
+		union_op->AddUnionBranch(std::move(branch_pipe), branch_layout_dp);
+	}
+
+	out.op = std::move(union_op);
+	out.cols = std::move(target_cols);
+	out.schema = std::move(target_schema);
+	out.outputs = setop.outputs;
+	out.final_sort_keys.clear();
+	out.limit_count = 0;
+	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, setop.estimated_cardinality));
+	return true;
+}
+
+static bool
+MapWindowFuncKind(const std::string &name, pg_yaap::pipeline::WindowFuncKind &out_kind)
+{
+	if (name == "row_number") { out_kind = pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER; return true; }
+	if (name == "rank") { out_kind = pg_yaap::pipeline::WindowFuncKind::RANK; return true; }
+	if (name == "dense_rank") { out_kind = pg_yaap::pipeline::WindowFuncKind::DENSE_RANK; return true; }
+	if (name == "lag") { out_kind = pg_yaap::pipeline::WindowFuncKind::LAG; return true; }
+	if (name == "lead") { out_kind = pg_yaap::pipeline::WindowFuncKind::LEAD; return true; }
+	if (name == "sum") { out_kind = pg_yaap::pipeline::WindowFuncKind::SUM; return true; }
+	if (name == "count") { out_kind = pg_yaap::pipeline::WindowFuncKind::COUNT; return true; }
+	if (name == "avg") { out_kind = pg_yaap::pipeline::WindowFuncKind::AVG; return true; }
+	if (name == "min") { out_kind = pg_yaap::pipeline::WindowFuncKind::MIN; return true; }
+	if (name == "max") { out_kind = pg_yaap::pipeline::WindowFuncKind::MAX; return true; }
+	return false;
+}
+
+static bool
+ExtractWindowIntConstant(const Expression *expr, int64_t &out_val)
+{
+	if (expr == nullptr)
+		return false;
+	if (expr->type == ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		if (c->is_null)
+			return false;
+		char *endptr = nullptr;
+		long long v = std::strtoll(c->value.c_str(), &endptr, 10);
+		if (endptr == c->value.c_str() || *endptr != '\0')
+			return false;
+		out_val = static_cast<int64_t>(v);
+		return true;
+	}
+	if (expr->type == ExpressionType::BOUND_FUNCTION)
+	{
+		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+		if (fn->children.size() == 1 &&
+			(fn->function_name == "int4" || fn->function_name == "int8" || fn->function_name == "int2"))
+			return ExtractWindowIntConstant(fn->children[0].get(), out_val);
+	}
+	return false;
+}
+
+bool
+TranslateWindowNode(const PhysicalWindow &window,
+					QueryDesc *queryDesc,
+					PgYaapQueryState *state,
+					const std::vector<ColumnRef> *required_output_cols,
+					OptimizerNodeTranslation &out)
+{
+	if (window.children.size() != 1 || window.children[0] == nullptr ||
+		state == nullptr || state->runtime_dsa == nullptr)
+		return false;
+
+	const size_t n_wfuncs = !window.window_exprs.empty()
+		? window.window_exprs.size()
+		: window.function_names.size();
+	if (n_wfuncs == 0)
+		return false;
+
+	std::vector<ColumnRef> child_required;
+	if (required_output_cols != nullptr && !required_output_cols->empty())
+	{
+		const Index win_varno = static_cast<Index>(window.table_index.index + 1);
+		for (const ColumnRef &ref : *required_output_cols)
+		{
+			if (ref.varno != win_varno)
+				AppendUniqueColumnRef(ref, child_required);
+		}
+	}
+	else
+	{
+		for (const auto &oc : window.children[0]->outputs)
+			AppendUniqueColumnRef(BindingToColumnRef(oc.binding), child_required);
+	}
+	for (Expression *p : window.partitions)
+		CollectReferencedColumns(p, child_required);
+	for (Expression *o : window.orders)
+		CollectReferencedColumns(o, child_required);
+	for (const auto &wexpr : window.window_exprs)
+	{
+		for (Expression *a : wexpr.args)
+			CollectReferencedColumns(a, child_required);
+	}
+
+	OptimizerNodeTranslation child;
+	if (!TranslateOptimizerNode(*window.children[0], queryDesc, state,
+								child_required.empty() ? nullptr : &child_required,
+								child) ||
+		!child.op)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
+		return false;
+	}
+
+	std::vector<ColumnRef> effective_cols = child.cols;
+	std::vector<ColumnSchema> effective_schema = child.schema;
+	std::vector<ProjectStep> project_steps;
+	std::vector<ProjectExprDesc> project_exprs;
+	std::vector<char> project_string_consts;
+	std::vector<MaterializedOptExpr> materialized_exprs;
+	uint8_t next_slot = NextFreeSlot(child.schema);
+	uint32_t synth_attno = 1;
+
+	auto ensure_expr_in_layout = [&](Expression *expr, uint16_t &out_layout_idx) -> bool
+	{
+		if (expr == nullptr)
+			return false;
+		if (const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr))
+		{
+			ColumnRef ref{};
+			const ColumnSchema *col = nullptr;
+			if ((LookupNamedExprInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) && col != nullptr) ||
+				(LookupBindingColumn(col_expr->binding, child.cols, child.schema, ref, col) && col != nullptr))
+			{
+				for (size_t i = 0; i < effective_cols.size(); ++i)
+				{
+					if (SameColumnRef(effective_cols[i], ref))
+					{
+						out_layout_idx = static_cast<uint16_t>(i);
+						return true;
+					}
+				}
+			}
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
+					 col_expr->binding.table_index.index, col_expr->binding.column_index.index);
+			return false;
+		}
+
+		Oid type_oid = InvalidOid;
+		int32 typmod = -1;
+		int8_t result_scale = 0;
+		if (!InferProjectionExprSchema(expr, child.cols, child.schema, type_oid, typmod, result_scale))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer window rejected: expr schema infer failed type=%d",
+					 static_cast<int>(expr->type));
+			return false;
+		}
+		const uint16_t first_step_idx = static_cast<uint16_t>(project_steps.size());
+		uint8_t result_slot = 0;
+		bool lowered = false;
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		if (expect_string)
+		{
+			lowered = LowerProjectionStringExpr(
+				expr, project_steps, project_string_consts, next_slot,
+				child.cols, child.schema, result_slot);
+		}
+		if (!lowered)
+		{
+			lowered = LowerOptimizerExpr(
+				expr, project_steps, next_slot,
+				child.cols, child.schema, &materialized_exprs,
+				result_scale, result_slot, true, &project_string_consts);
+		}
+		if (!lowered)
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer window rejected: expr lowering failed type=%d",
+					 static_cast<int>(expr->type));
+			return false;
+		}
+		if (project_steps.size() > first_step_idx)
+		{
+			project_exprs.push_back(ProjectExprDesc{
+				first_step_idx,
+				static_cast<uint16_t>(project_steps.size() - first_step_idx),
+				result_slot,
+				result_scale,
+				0});
+		}
+		ColumnSchema mapped{};
+		if (!MapProjectedExprSchema(type_oid, typmod, result_scale, result_slot, mapped))
+			return false;
+		effective_cols.push_back(ColumnRef{UINT32_MAX - 2u, static_cast<AttrNumber>(synth_attno++)});
+		effective_schema.push_back(mapped);
+		out_layout_idx = static_cast<uint16_t>(effective_cols.size() - 1);
+		return true;
+	};
+
+	std::vector<uint16_t> part_key_indices;
+	part_key_indices.reserve(window.partitions.size());
+	for (Expression *p : window.partitions)
+	{
+		uint16_t idx = 0;
+		if (!ensure_expr_in_layout(p, idx))
+			return false;
+		part_key_indices.push_back(idx);
+	}
+
+	std::vector<SortKeyDesc> order_key_descs;
+	order_key_descs.reserve(window.orders.size());
+	for (size_t i = 0; i < window.orders.size(); ++i)
+	{
+		uint16_t idx = 0;
+		if (!ensure_expr_in_layout(window.orders[i], idx))
+			return false;
+		SortKeyDesc sk{};
+		sk.collation_oid = InvalidOid;
+		sk.col_idx = idx;
+		sk.asc = i < window.order_ascending.size() ? window.order_ascending[i] : true;
+		sk.nulls_first = i < window.order_nulls_first.size() ? window.order_nulls_first[i] : !sk.asc;
+		order_key_descs.push_back(sk);
+	}
+
+	std::vector<pg_yaap::pipeline::WindowFuncDesc> wf_descs;
+	std::vector<ColumnSchema> wf_out_schemas;
+	wf_descs.reserve(n_wfuncs);
+	wf_out_schemas.reserve(n_wfuncs);
+
+	for (size_t w = 0; w < n_wfuncs; ++w)
+	{
+		const std::string &fname = w < window.window_exprs.size()
+			? window.window_exprs[w].function_name
+			: window.function_names[w];
+		pg_yaap::pipeline::WindowFuncKind kind{};
+		if (!MapWindowFuncKind(fname, kind))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer window rejected: unsupported function %s", fname.c_str());
+			return false;
+		}
+		pg_yaap::pipeline::WindowFuncDesc desc{};
+		desc.kind = kind;
+		desc.arg_col_idx = UINT16_MAX;
+		desc.default_col_idx = UINT16_MAX;
+		desc.lag_offset = 1;
+		if (w < window.window_exprs.size())
+		{
+			const auto &we = window.window_exprs[w];
+			desc.frame_mode = static_cast<pg_yaap::pipeline::WindowFrameModeDesc>(we.frame_mode);
+			desc.frame_start = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_start);
+			desc.frame_end = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_end);
+			desc.start_offset = we.start_offset;
+			desc.end_offset = we.end_offset;
+
+			if (kind == pg_yaap::pipeline::WindowFuncKind::LAG ||
+				kind == pg_yaap::pipeline::WindowFuncKind::LEAD)
+			{
+				if (we.args.empty() || !ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+					return false;
+				if (we.args.size() >= 2)
+				{
+					int64_t off = 1;
+					if (!ExtractWindowIntConstant(we.args[1], off) || off < 0)
+						return false;
+					desc.lag_offset = off;
+				}
+				if (we.args.size() >= 3)
+				{
+					if (!ensure_expr_in_layout(we.args[2], desc.default_col_idx))
+						return false;
+				}
+			}
+			else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::COUNT ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::AVG ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::MIN ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::MAX)
+			{
+				if (!we.args.empty())
+				{
+					if (!ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+						return false;
+				}
+				else if (kind != pg_yaap::pipeline::WindowFuncKind::COUNT)
+				{
+					return false;
+				}
+			}
+		}
+		else
+		{
+			desc.frame_mode = pg_yaap::pipeline::WindowFrameModeDesc::RANGE;
+			desc.frame_start = pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING;
+			desc.frame_end = window.orders.empty()
+				? pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_FOLLOWING
+				: pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW;
+		}
+
+		if (next_slot >= kDataChunkMaxSlots)
+			return false;
+		const uint8_t out_slot = next_slot++;
+		ColumnSchema out_cs{};
+		out_cs.chunk_slot = out_slot;
+		out_cs.src_attno = 0;
+
+		if (kind == pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER ||
+			kind == pg_yaap::pipeline::WindowFuncKind::RANK ||
+			kind == pg_yaap::pipeline::WindowFuncKind::DENSE_RANK ||
+			kind == pg_yaap::pipeline::WindowFuncKind::COUNT)
+		{
+			out_cs.type_oid = INT8OID;
+			out_cs.typmod = -1;
+			out_cs.typlen = sizeof(int64_t);
+			out_cs.typbyval = true;
+			out_cs.decode_kind = ColumnDecodeKind::INT64_INT8;
+		}
+		else if (kind == pg_yaap::pipeline::WindowFuncKind::AVG)
+		{
+			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
+			if (arg_cs.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			{
+				out_cs.type_oid = FLOAT8OID;
+				out_cs.typmod = -1;
+				out_cs.typlen = sizeof(double);
+				out_cs.typbyval = true;
+				out_cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
+			}
+			else
+			{
+				int8_t in_scale = 0;
+				if (arg_cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+					(void) ColumnNumericScale(arg_cs, in_scale);
+				const uint8_t extra_scale = (in_scale <= 2) ? 4
+					: static_cast<uint8_t>(std::max<int>(0, 6 - in_scale));
+				const int32 out_scale = static_cast<int32>(in_scale) + static_cast<int32>(extra_scale);
+				desc.avg_extra_scale = extra_scale;
+				out_cs.type_oid = NUMERICOID;
+				out_cs.typmod = ((38 << 16) | out_scale) + VARHDRSZ;
+				out_cs.typlen = -1;
+				out_cs.typbyval = false;
+				out_cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
+			}
+		}
+		else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM)
+		{
+			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
+			if (arg_cs.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			{
+				out_cs.type_oid = FLOAT8OID;
+				out_cs.typmod = -1;
+				out_cs.typlen = sizeof(double);
+				out_cs.typbyval = true;
+				out_cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
+			}
+			else if (arg_cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			{
+				out_cs = arg_cs;
+				out_cs.chunk_slot = out_slot;
+				out_cs.src_attno = 0;
+			}
+			else
+			{
+				out_cs.type_oid = INT8OID;
+				out_cs.typmod = -1;
+				out_cs.typlen = sizeof(int64_t);
+				out_cs.typbyval = true;
+				out_cs.decode_kind = ColumnDecodeKind::INT64_INT8;
+			}
+		}
+		else
+		{
+			/* LAG, LEAD, MIN, MAX inherit argument schema */
+			out_cs = effective_schema[desc.arg_col_idx];
+			out_cs.chunk_slot = out_slot;
+			out_cs.src_attno = 0;
+		}
+		desc.out_chunk_slot = out_slot;
+		desc.out_decode_kind = out_cs.decode_kind;
+		wf_descs.push_back(desc);
+		wf_out_schemas.push_back(out_cs);
+	}
+
+	std::unique_ptr<PipelineOperator> win_child = std::move(child.op);
+	if (!project_exprs.empty())
+	{
+		PgVector<ProjectExprDesc> expr_descs_vec;
+		expr_descs_vec.assign(project_exprs.begin(), project_exprs.end());
+		PgVector<ProjectStep> steps_vec;
+		steps_vec.assign(project_steps.begin(), project_steps.end());
+		PgVector<char> string_consts_vec;
+		string_consts_vec.assign(project_string_consts.begin(), project_string_consts.end());
+		const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
+		const dsa_pointer string_consts_dp = project_string_consts.empty() ? InvalidDsaPointer
+			: BuildFilterArray(state->runtime_dsa, project_string_consts.data(), sizeof(char), project_string_consts.size());
+		auto project_op = std::make_unique<PipelineProjection>(
+			input_schema_dp,
+			InvalidDsaPointer,
+			std::move(expr_descs_vec),
+			std::move(steps_vec),
+			InvalidDsaPointer,
+			InvalidDsaPointer,
+			nullptr,
+			std::move(string_consts_vec),
+			string_consts_dp);
+		project_op->AddChild(std::move(win_child));
+		win_child = std::move(project_op);
+	}
+
+	TupleDataLayout input_layout{};
+	if (!BuildHashGroupLayout(effective_cols, effective_cols, effective_schema, {}, {}, {}, input_layout))
+		return false;
+	pipeline::TupleDataLayoutEnableValidity(&input_layout);
+	const dsa_pointer input_layout_dp = SerializeTupleDataLayout(input_layout, state->runtime_dsa);
+	const dsa_pointer part_keys_dp = part_key_indices.empty() ? InvalidDsaPointer
+		: BuildFilterArray(state->runtime_dsa, part_key_indices.data(), sizeof(uint16_t), part_key_indices.size());
+	const dsa_pointer order_keys_dp = order_key_descs.empty() ? InvalidDsaPointer
+		: BuildFilterArray(state->runtime_dsa, order_key_descs.data(), sizeof(SortKeyDesc), order_key_descs.size());
+	const dsa_pointer wf_descs_dp = BuildFilterArray(
+		state->runtime_dsa, wf_descs.data(), sizeof(pg_yaap::pipeline::WindowFuncDesc), wf_descs.size());
+	if (!DsaPointerIsValid(input_layout_dp) || !DsaPointerIsValid(wf_descs_dp))
+		return false;
+
+	auto win_op = std::make_unique<PipelineWindow>(
+		input_layout_dp,
+		part_keys_dp,
+		static_cast<uint16_t>(part_key_indices.size()),
+		order_keys_dp,
+		static_cast<uint16_t>(order_key_descs.size()),
+		wf_descs_dp,
+		static_cast<uint16_t>(wf_descs.size()));
+	win_op->AddChild(std::move(win_child));
+
+	out.op = std::move(win_op);
+	out.cols = child.cols;
+	out.schema = child.schema;
+	out.outputs = child.outputs;
+	for (size_t w = 0; w < n_wfuncs; ++w)
+	{
+		const yaap::ColumnBinding wb{window.table_index, yaap::ProjectionIndex{w}};
+		out.cols.push_back(BindingToColumnRef(wb));
+		out.schema.push_back(wf_out_schemas[w]);
+		std::string col_name = w < window.output_names.size()
+			? window.output_names[w]
+			: ("window" + std::to_string(w + 1));
+		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			wb, "window", std::move(col_name), wf_out_schemas[w].type_oid, wf_out_schemas[w].typmod});
+	}
+	out.final_sort_keys.clear();
+	out.limit_count = 0;
+	out.limit_offset = 0;
+	out.estimated_groups = 0;
 	return true;
 }
 

@@ -3,7 +3,12 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/dsa.h"
+#include "utils/memutils.h"
 }
+
+#include <memory>
+#include <utility>
+#include <vector>
 
 #include "parallel/pipeline/aggregate_hash_table.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
@@ -18,12 +23,23 @@ class DelimScanGlobalSourceState final : public GlobalSourceState {
 public:
 	HashAggSharedPayload *payload = nullptr;
 	HashAggPartition     *partitions = nullptr;
+	dsa_pointer           layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;
 	uint32_t              partition_count = 0;
 };
 
 class DelimScanLocalSourceState final : public LocalSourceState {
 public:
+	~DelimScanLocalSourceState() override { ResetReload(); }
+
+	void ResetReload() {
+		if (reload_mcxt != nullptr) {
+			MemoryContextDelete(reload_mcxt);
+			reload_mcxt = nullptr;
+			reloaded_tdc = nullptr;
+		}
+	}
+
 	uint32_t            source_partition = UINT32_MAX;
 	uint32_t            source_cursor = 0;
 	uint32_t            row_count = 0;
@@ -31,6 +47,8 @@ public:
 	dsa_pointer         segment_desc_dp = InvalidDsaPointer;
 	uint32_t            segment_row_cursor = 0;
 	bool                segment_backed = false;
+	MemoryContext       reload_mcxt = nullptr;
+	TupleDataCollection *reloaded_tdc = nullptr;
 };
 
 class PhysicalDelimScan final : public PhysicalOperator {
@@ -103,8 +121,15 @@ public:
  std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
  SourceResultType GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;
  void ReleaseAfterConsumerRun(ExecCtx &ctx);
+ void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
+  auto sink = std::make_unique<PhysicalMaterialize>(branch_layout_dp, payload_dp, nullptr, InvalidDsaPointer);
+  sink->AddChild(std::move(branch_op));
+  union_branch_sinks.push_back(std::move(sink));
+ }
  dsa_pointer layout_dp, payload_dp, scan_dp;
  PhysicalMaterialize *producer;
  Pipeline *producer_pipeline = nullptr;
+ std::vector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
+ std::vector<Pipeline *> union_producer_pipelines;
 };
 }

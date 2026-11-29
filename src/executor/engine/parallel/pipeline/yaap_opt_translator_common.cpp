@@ -560,6 +560,145 @@ LookupPassthroughColumn(const ColumnRef &ref,
 }
 
 bool
+ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
+							 const std::vector<Expression *> &filters,
+							 PgYaapQueryState *state,
+							 OptimizerNodeTranslation &out)
+{
+	if (filters.empty())
+	{
+		out = std::move(node);
+		return true;
+	}
+	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
+		return false;
+
+	std::vector<ProjectStep> proj_steps;
+	std::vector<ProjectExprDesc> proj_exprs;
+	std::vector<char> proj_string_consts;
+	std::vector<uint8_t> cond_slots;
+	uint8_t next_slot = NextFreeSlot(node.schema);
+	for (Expression *filter_expr : filters)
+	{
+		const uint16_t first_step = static_cast<uint16_t>(proj_steps.size());
+		uint8_t cond_slot = 0;
+		if (!LowerOptimizerBoolExpr(filter_expr, proj_steps, &proj_string_consts, next_slot, node.cols, node.schema, cond_slot))
+			return false;
+		if (proj_steps.size() > first_step)
+		{
+			proj_exprs.push_back(ProjectExprDesc{
+				first_step,
+				static_cast<uint16_t>(proj_steps.size() - first_step),
+				cond_slot,
+				0,
+				0});
+		}
+		cond_slots.push_back(cond_slot);
+	}
+
+	std::vector<ColumnSchema> extended_schema = node.schema;
+	std::vector<FilterInputDesc> filter_inputs;
+	std::vector<FilterExprDesc> filter_exprs;
+	std::vector<FilterStep> filter_steps;
+	for (size_t i = 0; i < cond_slots.size(); ++i)
+	{
+		const uint8_t cond_slot = cond_slots[i];
+		bool already_in_schema = false;
+		for (const ColumnSchema &cs : extended_schema)
+		{
+			if (cs.chunk_slot == cond_slot &&
+				(cs.decode_kind == ColumnDecodeKind::INT64_INT8 || cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
+			{
+				already_in_schema = true;
+				break;
+			}
+		}
+		if (!already_in_schema)
+		{
+			ColumnSchema cond_cs{};
+			cond_cs.type_oid = INT8OID;
+			cond_cs.typmod = -1;
+			cond_cs.typlen = 8;
+			cond_cs.typbyval = true;
+			cond_cs.decode_kind = ColumnDecodeKind::INT64_INT8;
+			cond_cs.chunk_slot = cond_slot;
+			cond_cs.src_attno = static_cast<int16_t>(cond_slot + 1);
+			extended_schema.push_back(cond_cs);
+		}
+		const uint16_t input_idx = static_cast<uint16_t>(filter_inputs.size());
+		FilterInputDesc in_desc{};
+		in_desc.attno = static_cast<uint16_t>(cond_slot + 1);
+		in_desc.dst_col = static_cast<uint8_t>(input_idx);
+		in_desc.decode_kind = ColumnDecodeKind::INT64_INT8;
+		in_desc.source_decode_kind = ColumnDecodeKind::INT64_INT8;
+		in_desc.numeric_scale = 0;
+		in_desc._pad0 = 0;
+		filter_inputs.push_back(in_desc);
+
+		const uint16_t step_idx = static_cast<uint16_t>(filter_steps.size());
+		FilterStep step{};
+		step.op = FilterStepOp::INT64_CMP_CONST;
+		step.cmp_op = QualOp::EQ;
+		step.left_idx = input_idx;
+		step.right_idx = 0;
+		step.out_bool_reg = 0;
+		step.const_value = 1;
+		step.const_offset = 0;
+		step.const_len = 0;
+		filter_steps.push_back(step);
+
+		FilterExprDesc expr_desc{};
+		expr_desc.first_step_idx = step_idx;
+		expr_desc.n_steps = 1;
+		expr_desc.output_bool_reg = 0;
+		filter_exprs.push_back(expr_desc);
+	}
+
+	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
+	dsa_pointer ext_schema_dp = BuildSchemaDescriptorFromColumns(extended_schema, state->runtime_dsa);
+	if (!DsaPointerIsValid(input_schema_dp) || !DsaPointerIsValid(ext_schema_dp))
+		return false;
+
+	std::unique_ptr<PipelineOperator> cur_op = std::move(node.op);
+	if (!proj_exprs.empty())
+	{
+		PgVector<ProjectExprDesc> expr_descs_vec;
+		expr_descs_vec.assign(proj_exprs.begin(), proj_exprs.end());
+		PgVector<ProjectStep> steps_vec;
+		steps_vec.assign(proj_steps.begin(), proj_steps.end());
+		PgVector<char> string_consts_vec;
+		string_consts_vec.assign(proj_string_consts.begin(), proj_string_consts.end());
+		dsa_pointer expr_descs_dp = BuildFilterArray(state->runtime_dsa, proj_exprs.data(), sizeof(ProjectExprDesc), proj_exprs.size());
+		dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, proj_steps.data(), sizeof(ProjectStep), proj_steps.size());
+		dsa_pointer string_consts_dp = proj_string_consts.empty() ? InvalidDsaPointer
+			: BuildFilterArray(state->runtime_dsa, proj_string_consts.data(), sizeof(char), proj_string_consts.size());
+		auto project_op = std::make_unique<PipelineProjection>(
+			input_schema_dp,
+			ext_schema_dp,
+			std::move(expr_descs_vec),
+			std::move(steps_vec),
+			expr_descs_dp,
+			steps_dp,
+			nullptr,
+			std::move(string_consts_vec),
+			string_consts_dp);
+		project_op->AddChild(std::move(cur_op));
+		cur_op = std::move(project_op);
+	}
+
+	auto filter_op = std::make_unique<PipelineFilter>(
+		ext_schema_dp,
+		PgVector<FilterInputDesc>(filter_inputs.begin(), filter_inputs.end()),
+		PgVector<FilterExprDesc>(filter_exprs.begin(), filter_exprs.end()),
+		PgVector<FilterStep>(filter_steps.begin(), filter_steps.end()),
+		PgVector<char>());
+	filter_op->AddChild(std::move(cur_op));
+	node.op = std::move(filter_op);
+	out = std::move(node);
+	return true;
+}
+
+bool
 ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  const PhysicalHashAggregate &source_agg,
 						  const std::vector<Expression *> &filters,
@@ -598,7 +737,7 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  filter_exprs,
 						  filter_steps,
 						  filter_string_consts))
-		return false;
+		return ApplyProjectionBackedFilters(std::move(node), filters, state, out);
 
 	auto filter_op = std::make_unique<PipelineFilter>(
 		input_schema_dp,
@@ -663,7 +802,11 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 						  filter_exprs,
 						  filter_steps,
 						  filter_string_consts))
+	{
+		if (ApplyProjectionBackedFilters(std::move(node), filters, state, out))
+			return true;
 		return false;
+	}
 
 	auto filter_op = std::make_unique<PipelineFilter>(
 		input_schema_dp,
@@ -992,14 +1135,82 @@ ParseOrderDirections(const char *source_text, size_t nkeys)
 	std::string upper(sql);
 	std::transform(upper.begin(), upper.end(), upper.begin(),
 				   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-	size_t order_pos = upper.find("ORDER BY");
+	/* Find the LAST top-level (paren depth == 0, outside quotes) ORDER BY clause. */
+	size_t order_pos = std::string::npos;
+	int paren_depth = 0;
+	bool in_quote = false;
+	for (size_t i = 0; i < upper.size(); ++i)
+	{
+		const char ch = upper[i];
+		if (ch == '\'')
+		{
+			if (in_quote && i + 1 < upper.size() && upper[i + 1] == '\'')
+				++i;
+			else
+				in_quote = !in_quote;
+			continue;
+		}
+		if (in_quote)
+			continue;
+		if (ch == '(')
+			++paren_depth;
+		else if (ch == ')')
+			--paren_depth;
+		else if (paren_depth == 0 && i + 8 <= upper.size() &&
+				 upper.compare(i, 8, "ORDER BY") == 0 &&
+				 (i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
+				 (i + 8 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 8]))))
+		{
+			order_pos = i;
+		}
+	}
+	if (order_pos == std::string::npos)
+		order_pos = upper.rfind("ORDER BY");
 	if (order_pos == std::string::npos)
 		return out;
-	size_t end_pos = upper.find("LIMIT", order_pos);
-	if (end_pos == std::string::npos)
-		end_pos = sql.find(';', order_pos);
-	if (end_pos == std::string::npos)
-		end_pos = sql.size();
+	size_t end_pos = sql.size();
+	paren_depth = 0;
+	in_quote = false;
+	for (size_t i = order_pos + 8; i < upper.size(); ++i)
+	{
+		const char ch = upper[i];
+		if (ch == '\'')
+		{
+			if (in_quote && i + 1 < upper.size() && upper[i + 1] == '\'')
+				++i;
+			else
+				in_quote = !in_quote;
+			continue;
+		}
+		if (in_quote)
+			continue;
+		if (ch == '(')
+			++paren_depth;
+		else if (ch == ')')
+			--paren_depth;
+		else if (paren_depth == 0)
+		{
+			if (ch == ';')
+			{
+				end_pos = i;
+				break;
+			}
+			if (i + 5 <= upper.size() && upper.compare(i, 5, "LIMIT") == 0 &&
+				(i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
+				(i + 5 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 5]))))
+			{
+				end_pos = i;
+				break;
+			}
+			if (i + 6 <= upper.size() && upper.compare(i, 6, "OFFSET") == 0 &&
+				(i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
+				(i + 6 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 6]))))
+			{
+				end_pos = i;
+				break;
+			}
+		}
+	}
 	std::string clause = sql.substr(order_pos + 8, end_pos - (order_pos + 8));
 	int depth = 0;
 	size_t item_idx = 0;

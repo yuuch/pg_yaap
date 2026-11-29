@@ -86,6 +86,14 @@ struct AggregateHashTable
 	AggHtEntry entries[1];
 };
 
+struct HashAggSpilledBatch
+{
+	buffer::YaapSpillExtent extent;
+	dsa_pointer next_dp;
+	uint32_t    row_count;
+	bool        is_distinct;
+};
+
 struct HashAggPartition
 {
 	LWLock      mutex;
@@ -99,8 +107,14 @@ struct HashAggPartition
 	uint32_t    segment_generation;
 	uint32_t    segment_row_count;
 	bool        segment_backed;
-	uint8_t     _segment_pad[3];
+	bool        combine_done;
+	bool        all_spilled;
+	uint8_t     _segment_pad[1];
+	dsa_pointer local_spill_head_dp;
+	dsa_pointer flat_spill_extent_dp;
 };
+
+static constexpr uint16_t kHashAggMaxDistinctAggs = 8;
 
 struct HashAggSharedPayload
 {
@@ -110,14 +124,20 @@ struct HashAggSharedPayload
 	uint32_t    local_state_slot_count;
 	uint32_t    perfect_hash_capacity;
 	bool        finalized;
-	uint8_t     _pad[3];
+	uint8_t     _pad[1];
+	uint16_t    distinct_agg_count;
+	uint16_t    distinct_agg_indices[kHashAggMaxDistinctAggs];
 	pg_atomic_uint32 source_partition_next;
+	dsa_pointer layout_dp;      /* TupleDataLayout for grouped output rows */
 	dsa_pointer partitions_dp;  /* HashAggPartition[partition_count] */
-	dsa_pointer distinct_layout_dp; /* TupleDataLayout for COUNT(DISTINCT), optional */
-	dsa_pointer distinct_partitions_dp; /* HashAggPartition[partition_count], optional */
+	dsa_pointer distinct_layout_dp; /* TupleDataLayout for COUNT(DISTINCT) #0, optional */
+	dsa_pointer distinct_partitions_dp; /* HashAggPartition[partition_count] #0, optional */
+	dsa_pointer distinct_layout_dps[kHashAggMaxDistinctAggs];
+	dsa_pointer distinct_partitions_dps[kHashAggMaxDistinctAggs];
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
 	pg_atomic_uint32 combine_partitions_done;
+	pg_atomic_uint32 distinct_saw_input;
 };
 
 struct PerfectHashAggSharedPayload
@@ -155,6 +175,18 @@ struct AggregateHashTableBatchProbeResult
  * Allocation size. Use with dsa_allocate0; then call AggregateHashTableInit
  * to overwrite the zero-init row_index fields with AHT_INVALID_ROW_INDEX.
  */
+inline uint16_t
+AggregateHashTableSalt(uint64_t hash)
+{
+	return static_cast<uint16_t>(hash >> 48);
+}
+
+inline uint32_t
+AggregateHashTableProbeStep(uint64_t hash)
+{
+	return static_cast<uint32_t>((hash >> 59) | UINT64CONST(1));
+}
+
 inline size_t
 AggregateHashTableAllocSize(uint32_t capacity)
 {
@@ -324,7 +356,8 @@ void AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 										   const TupleDataCollection *src_tdc,
 										   uint32_t start_row,
 										   uint32_t count,
-										   const uint64_t *hashes);
+										   const uint64_t *hashes,
+										   uint8_t *inserted_out = nullptr);
 
 void AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 												dsa_area *dsa,

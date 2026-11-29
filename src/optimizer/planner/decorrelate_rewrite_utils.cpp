@@ -162,6 +162,8 @@ std::vector<OrderByNode> CloneDecorrelatedOrders(const std::vector<OrderByNode>&
     for (const auto& order : orders) {
         OrderByNode clone;
         clone.expression = CloneExpressionTree(order.expression.get());
+        clone.ascending = order.ascending;
+        clone.nulls_first = order.nulls_first;
         result.push_back(std::move(clone));
     }
     return result;

@@ -15,7 +15,10 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 				   std::vector<SortKeyDesc> &out)
 {
 	out.clear();
-	const std::vector<bool> directions = ParseOrderDirections(queryDesc != nullptr ? queryDesc->sourceText : nullptr, order.orders.size());
+	const bool have_ast_dirs = (order.ascending.size() == order.orders.size());
+	const std::vector<bool> parsed_dirs = have_ast_dirs
+		? std::vector<bool>{}
+		: ParseOrderDirections(queryDesc != nullptr ? queryDesc->sourceText : nullptr, order.orders.size());
 	for (size_t i = 0; i < order.orders.size(); ++i)
 	{
 		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(order.orders[i]);
@@ -64,7 +67,9 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 			}
 			return false;
 		}
-		out.push_back(SortKeyDesc{InvalidOid, output_col_idx, directions[i], false, 0});
+		const bool asc = have_ast_dirs ? order.ascending[i] : parsed_dirs[i];
+		const bool nf = (i < order.nulls_first.size()) ? order.nulls_first[i] : false;
+		out.push_back(SortKeyDesc{InvalidOid, output_col_idx, asc, nf, 0});
 	}
 	return true;
 }
@@ -182,6 +187,15 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 
 		case PhysicalOperatorType::HASH_GROUP_BY:
 			return TranslateHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), queryDesc, state, out);
+
+		case PhysicalOperatorType::DISTINCT:
+			return TranslateDistinctNode(static_cast<const PhysicalDistinct &>(op), queryDesc, state, out);
+
+		case PhysicalOperatorType::SET_OPERATION:
+			return TranslateSetOperationNode(static_cast<const PhysicalSetOperation &>(op), queryDesc, state, out);
+
+		case PhysicalOperatorType::WINDOW:
+			return TranslateWindowNode(static_cast<const PhysicalWindow &>(op), queryDesc, state, required_output_cols, out);
 
 		case PhysicalOperatorType::HASH_JOIN:
 			return TranslateHashJoinNode(static_cast<const PhysicalHashJoin &>(op), queryDesc, state, required_output_cols, out);

@@ -7,6 +7,7 @@ extern "C" {
 #include "catalog/pg_type.h"
 #include "access/relation.h"
 #include "access/htup_details.h"
+#include "access/stratnum.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/nodeFuncs.h"
@@ -26,12 +27,14 @@ extern "C" {
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <sstream>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace yaap {
 
@@ -277,7 +280,14 @@ bool IsSupportedWindowFunctionName(const std::string& function_name) {
            function_name == "rank" ||
            function_name == "dense_rank" ||
            function_name == "percent_rank" ||
-           function_name == "cume_dist";
+           function_name == "cume_dist" ||
+           function_name == "lag" ||
+           function_name == "lead" ||
+           function_name == "sum" ||
+           function_name == "count" ||
+           function_name == "avg" ||
+           function_name == "min" ||
+           function_name == "max";
 }
 
 std::string ExpressionSemanticKey(Expression* expression) {
@@ -434,6 +444,15 @@ std::vector<Aggref *> CollectQueryAggregates(::Query *pg_query) {
     }
     if (pg_query->havingQual != nullptr) {
         CollectAggrefNodesWalker(pg_query->havingQual, &aggrefs);
+    }
+    if (pg_query->sortClause != nullptr) {
+        foreach(lc, pg_query->sortClause) {
+            auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+            auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+            if (tle != nullptr && tle->resjunk) {
+                CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+            }
+        }
     }
     return aggrefs;
 }
@@ -606,13 +625,18 @@ std::vector<ProducedOutput> CollectProducedOutputs(LogicalOperator* input) {
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-			for (const auto& child : input->children) {
-				auto child_outputs = CollectProducedOutputs(child.get());
+			auto* join = dynamic_cast<LogicalComparisonJoin*>(input);
+			const bool left_only_output = (join != nullptr) &&
+				(join->join_type == JOIN_MARK || join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI);
+			for (size_t child_idx = 0; child_idx < input->children.size(); ++child_idx) {
+				if (left_only_output && child_idx > 0) {
+					continue;
+				}
+				auto child_outputs = CollectProducedOutputs(input->children[child_idx].get());
 				outputs.insert(outputs.end(),
 							   std::make_move_iterator(child_outputs.begin()),
 							   std::make_move_iterator(child_outputs.end()));
 			}
-			auto* join = dynamic_cast<LogicalComparisonJoin*>(input);
 			if (join != nullptr && join->has_mark_index) {
 				outputs.push_back(MakeProducedOutput(
 					ColumnBinding{join->mark_index, ProjectionIndex{0}},
@@ -990,6 +1014,11 @@ bool PromoteScalarSubqueryExpression(std::unique_ptr<Expression>& expression,
                 "subquery",
                 output.name);
 
+            if (!plan) {
+                plan = std::move(subquery_plan);
+                return true;
+            }
+
             auto join = std::make_unique<LogicalDependentJoin>(JOIN_SINGLE);
             join->dependent = true;
             join->children.push_back(std::move(plan));
@@ -1000,6 +1029,11 @@ bool PromoteScalarSubqueryExpression(std::unique_ptr<Expression>& expression,
             join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
             if (!join->correlated_columns.empty()) {
                 join->perform_delim = true;
+            } else {
+                join->dependent = false;
+                join->perform_delim = false;
+                join->any_join = false;
+                join->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
             }
             plan = std::move(join);
             return true;
@@ -1228,6 +1262,56 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
         return expression;
     }
 
+    LogicalOperator* eff_input = SkipTransparentOperators(input);
+    {
+        auto raw_fp = ExpressionSemanticKey(expression.get());
+        if (eff_input->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            auto* aggregate = static_cast<LogicalAggregate*>(eff_input);
+            for (size_t idx = 0; idx < aggregate->groups.size(); ++idx) {
+                if (ExpressionSemanticKey(aggregate->groups[idx].get()) == raw_fp ||
+                    (idx < aggregate->raw_group_keys.size() && aggregate->raw_group_keys[idx] == raw_fp)) {
+                    auto* source = aggregate->groups[idx].get();
+                    auto* source_ref = (source != nullptr && source->type == ExpressionType::BOUND_COLUMN_REF)
+                        ? static_cast<BoundColumnRefExpression*>(source)
+                        : nullptr;
+                    std::string table_name = source_ref ? source_ref->table_name : "group";
+                    std::string column_name = idx < aggregate->group_names.size()
+                        ? aggregate->group_names[idx]
+                        : (source_ref ? source_ref->column_name : DerivedColumnName(source, idx));
+                    return std::make_unique<BoundColumnRefExpression>(
+                        ColumnBinding{aggregate->group_index, ProjectionIndex{idx}},
+                        table_name,
+                        column_name);
+                }
+            }
+            for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx) {
+                if (ExpressionSemanticKey(aggregate->expressions[idx].get()) == raw_fp ||
+                    (idx < aggregate->raw_aggregate_keys.size() && aggregate->raw_aggregate_keys[idx] == raw_fp)) {
+                    auto* source = aggregate->expressions[idx].get();
+                    std::string table_name = "agg";
+                    std::string column_name = idx < aggregate->aggregate_names.size()
+                        ? aggregate->aggregate_names[idx]
+                        : DerivedColumnName(source, idx);
+                    return std::make_unique<BoundColumnRefExpression>(
+                        ColumnBinding{aggregate->aggregate_index, ProjectionIndex{idx}},
+                        table_name,
+                        column_name);
+                }
+            }
+        } else if (eff_input->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            auto* projection = static_cast<LogicalProjection*>(eff_input);
+            for (size_t idx = 0; idx < projection->expressions.size(); ++idx) {
+                if (ExpressionSemanticKey(projection->expressions[idx].get()) == raw_fp) {
+                    auto* source = projection->expressions[idx].get();
+                    return std::make_unique<BoundColumnRefExpression>(
+                        ColumnBinding{projection->table_index, ProjectionIndex{idx}},
+                        "proj",
+                        idx < projection->output_names.size() ? projection->output_names[idx] : DerivedColumnName(source, idx));
+                }
+            }
+        }
+    }
+
     if (expression->type == ExpressionType::BOUND_FUNCTION) {
         auto* function = static_cast<BoundFunctionExpression*>(expression.get());
         for (auto& child : function->children) {
@@ -1270,9 +1354,12 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
     if (input->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         auto* aggregate = static_cast<LogicalAggregate*>(input);
         for (size_t idx = 0; idx < aggregate->groups.size(); ++idx) {
-            if (ExpressionSemanticKey(aggregate->groups[idx].get()) == fingerprint) {
+            if (ExpressionSemanticKey(aggregate->groups[idx].get()) == fingerprint ||
+                (idx < aggregate->raw_group_keys.size() && aggregate->raw_group_keys[idx] == fingerprint)) {
                 auto* source = aggregate->groups[idx].get();
-                auto* source_ref = static_cast<BoundColumnRefExpression*>(source);
+                auto* source_ref = (source != nullptr && source->type == ExpressionType::BOUND_COLUMN_REF)
+                    ? static_cast<BoundColumnRefExpression*>(source)
+                    : nullptr;
                 std::string table_name = source_ref ? source_ref->table_name : "group";
                 std::string column_name = idx < aggregate->group_names.size()
                     ? aggregate->group_names[idx]
@@ -1284,7 +1371,8 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
             }
         }
         for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx) {
-            if (ExpressionSemanticKey(aggregate->expressions[idx].get()) == fingerprint) {
+            if (ExpressionSemanticKey(aggregate->expressions[idx].get()) == fingerprint ||
+                (idx < aggregate->raw_aggregate_keys.size() && aggregate->raw_aggregate_keys[idx] == fingerprint)) {
                 auto* source = aggregate->expressions[idx].get();
                 std::string table_name = "agg";
                 std::string column_name = idx < aggregate->aggregate_names.size()
@@ -1303,7 +1391,27 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
         if (expression->type == ExpressionType::BOUND_FUNCTION) {
             auto* function = static_cast<BoundFunctionExpression*>(expression.get());
             for (size_t idx = 0; idx < window->function_names.size(); ++idx) {
-                if (function->children.empty() && window->function_names[idx] == function->function_name) {
+                const bool winref_ok = (window->winref == 0 || function->winref == 0 || function->winref == window->winref);
+                if (!winref_ok || window->function_names[idx] != function->function_name) {
+                    continue;
+                }
+                bool args_match = false;
+                if (idx < window->window_exprs.size()) {
+                    const auto& wexpr = window->window_exprs[idx];
+                    if (wexpr.args.size() == function->children.size()) {
+                        args_match = true;
+                        for (size_t a = 0; a < wexpr.args.size(); ++a) {
+                            if (ExpressionSemanticKey(wexpr.args[a].get()) !=
+                                ExpressionSemanticKey(function->children[a].get())) {
+                                args_match = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    args_match = function->children.empty();
+                }
+                if (args_match) {
                     return std::make_unique<BoundColumnRefExpression>(
                         ColumnBinding{window->table_index, ProjectionIndex{idx}},
                         "window",
@@ -1311,11 +1419,27 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
                 }
             }
         }
+        if (window->children.size() == 1 && window->children[0] != nullptr) {
+            return RewriteToProducedBinding(window->children[0].get(), std::move(expression));
+        }
+    }
+
+    if (input->type == LogicalOperatorType::LOGICAL_DISTINCT && input->children.size() == 1 &&
+        input->children[0] != nullptr) {
+        return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
     }
 
     if (input->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
         auto* setop = static_cast<LogicalSetOperation*>(input);
         if (input->children.size() == 2) {
+            if (input->children[0] && input->children[0]->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+                expression = RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+                fingerprint = ExpressionSemanticKey(expression.get());
+            }
+            if (input->children[1] && input->children[1]->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+                expression = RewriteToProducedBinding(input->children[1].get(), std::move(expression));
+                fingerprint = ExpressionSemanticKey(expression.get());
+            }
             auto left_outputs = CollectProducedOutputs(input->children[0].get());
             auto right_outputs = CollectProducedOutputs(input->children[1].get());
             if (expression->type == ExpressionType::BOUND_COLUMN_REF) {
@@ -1613,7 +1737,7 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateFromNode(::Node* pg_node)
             }
             YaapAdapter child(this);
             child.next_table_index_ = next_table_index_;
-            child.cte_list_ = cte_list_;
+            child.cte_scopes_ = cte_scopes_;
             auto subquery = child.TranslatePGQuery((::Query*)rte->subquery);
             if (!subquery) {
                 throw std::runtime_error("Failed to translate subquery RTE");
@@ -1624,11 +1748,31 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateFromNode(::Node* pg_node)
         }
 
         if (rte->rtekind == RTE_CTE) {
+            if (rte->self_reference) {
+                throw std::runtime_error("Unsupported recursive CTE");
+            }
             CommonTableExpr* cte = nullptr;
-            for (auto* entry : cte_list_) {
-                if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0) {
-                    cte = entry;
-                    break;
+            size_t found_scope_idx = cte_scopes_.size();
+            if (!cte_scopes_.empty() && rte->ctelevelsup < cte_scopes_.size()) {
+                size_t target_idx = cte_scopes_.size() - 1 - rte->ctelevelsup;
+                for (auto* entry : cte_scopes_[target_idx]) {
+                    if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0) {
+                        cte = entry;
+                        found_scope_idx = target_idx;
+                        break;
+                    }
+                }
+            }
+            if (!cte) {
+                for (size_t s = cte_scopes_.size(); s-- > 0;) {
+                    for (auto* entry : cte_scopes_[s]) {
+                        if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0) {
+                            cte = entry;
+                            found_scope_idx = s;
+                            break;
+                        }
+                    }
+                    if (cte) break;
                 }
             }
             if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query)) {
@@ -1636,7 +1780,11 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateFromNode(::Node* pg_node)
             }
             YaapAdapter child(this);
             child.next_table_index_ = next_table_index_;
-            child.cte_list_ = cte_list_;
+            if (found_scope_idx < cte_scopes_.size()) {
+                child.cte_scopes_.assign(cte_scopes_.begin(), cte_scopes_.begin() + found_scope_idx + 1);
+            } else {
+                child.cte_scopes_ = cte_scopes_;
+            }
             auto cte_plan = child.TranslatePGQuery((::Query*)cte->ctequery);
             if (!cte_plan) {
                 throw std::runtime_error("Failed to translate CTE RTE");
@@ -1697,20 +1845,50 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateSetOperation(::Query* pg_
     }
 
     auto* setop_stmt = (SetOperationStmt*)setop_node;
-    if (setop_stmt->op != SETOP_UNION || !setop_stmt->all) {
-        throw std::runtime_error("Only UNION ALL set operations are supported");
+    if (setop_stmt->op != SETOP_UNION &&
+        setop_stmt->op != SETOP_INTERSECT &&
+        setop_stmt->op != SETOP_EXCEPT) {
+        throw std::runtime_error("Unsupported query shape: set operation type");
+    }
+    if ((setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT) && setop_stmt->all) {
+        throw std::runtime_error("Unsupported query shape: INTERSECT ALL / EXCEPT ALL");
     }
 
     auto left = TranslateSetOperation(pg_query, setop_stmt->larg);
     auto right = TranslateSetOperation(pg_query, setop_stmt->rarg);
     if (!left || !right) {
-        throw std::runtime_error("Failed to translate UNION ALL children");
+        throw std::runtime_error("Failed to translate set operation children");
     }
 
     auto left_outputs = CollectProducedOutputs(left.get());
     auto right_outputs = CollectProducedOutputs(right.get());
     if (left_outputs.empty() || right_outputs.empty() || left_outputs.size() != right_outputs.size()) {
-        throw std::runtime_error("UNION ALL children must expose the same output width");
+        throw std::runtime_error("Set operation children must expose the same output width");
+    }
+
+    if (setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT) {
+        auto join_op = std::make_unique<LogicalComparisonJoin>(
+            setop_stmt->op == SETOP_INTERSECT ? JOIN_SEMI : JOIN_ANTI);
+        for (size_t idx = 0; idx < left_outputs.size(); ++idx) {
+            auto eq = std::make_unique<BoundFunctionExpression>("=", InvalidOid);
+            eq->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                left_outputs[idx].binding, "setop_l", left_outputs[idx].name));
+            eq->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                right_outputs[idx].binding, "setop_r", right_outputs[idx].name));
+            join_op->conditions.push_back(std::move(eq));
+        }
+        join_op->children.push_back(std::move(left));
+        join_op->children.push_back(std::move(right));
+        join_op->estimated_cardinality = join_op->children[0] ? join_op->children[0]->estimated_cardinality : 0;
+
+        auto distinct = std::make_unique<LogicalDistinct>();
+        for (size_t idx = 0; idx < left_outputs.size(); ++idx) {
+            distinct->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                left_outputs[idx].binding, "setop_l", left_outputs[idx].name));
+        }
+        distinct->children.push_back(std::move(join_op));
+        PropagateUnaryCardinality(*distinct);
+        return distinct;
     }
 
     auto setop = std::make_unique<LogicalSetOperation>(GenerateTableIndex(), SetOperationType::UNION, true);
@@ -1723,6 +1901,18 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateSetOperation(::Query* pg_
     size_t left_cardinality = setop->children[0] ? setop->children[0]->estimated_cardinality : 0;
     size_t right_cardinality = setop->children[1] ? setop->children[1]->estimated_cardinality : 0;
     setop->estimated_cardinality = left_cardinality + right_cardinality;
+    if (!setop_stmt->all) {
+        auto distinct = std::make_unique<LogicalDistinct>();
+        for (size_t idx = 0; idx < setop->output_names.size(); ++idx) {
+            distinct->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                ColumnBinding{setop->table_index, ProjectionIndex{idx}},
+                "setop",
+                setop->output_names[idx]));
+        }
+        distinct->children.push_back(std::move(setop));
+        PropagateUnaryCardinality(*distinct);
+        return distinct;
+    }
     return setop;
 }
 
@@ -1956,12 +2146,39 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
 
     if (IsA(pg_expr, CoerceViaIO)) {
         CoerceViaIO* coercion = (CoerceViaIO*)pg_expr;
-        return TranslateExpression((::Node*)coercion->arg);
+        auto inner = TranslateExpression((::Node*)coercion->arg);
+        if (!inner) {
+            return nullptr;
+        }
+        const Oid dst_oid = coercion->resulttype;
+        const Oid src_oid = coercion->arg ? exprType((::Node*)coercion->arg) : InvalidOid;
+        const bool dst_is_string = (dst_oid == TEXTOID || dst_oid == VARCHAROID || dst_oid == BPCHAROID);
+        const bool src_is_string = (src_oid == TEXTOID || src_oid == VARCHAROID || src_oid == BPCHAROID || src_oid == UNKNOWNOID);
+        if (dst_is_string && !src_is_string && OidIsValid(src_oid)) {
+            auto cast_fn = std::make_unique<BoundFunctionExpression>("cast_to_text", InvalidOid);
+            cast_fn->children.push_back(std::move(inner));
+            return cast_fn;
+        }
+        return inner;
     }
 
     if (IsA(pg_expr, CollateExpr)) {
         CollateExpr* collate = (CollateExpr*)pg_expr;
         return TranslateExpression((::Node*)collate->arg);
+    }
+
+    if (IsA(pg_expr, CoalesceExpr)) {
+        CoalesceExpr* coalesce_expr = (CoalesceExpr*)pg_expr;
+        auto duck_expr = std::make_unique<BoundFunctionExpression>("coalesce", InvalidOid);
+        ListCell* lc;
+        foreach(lc, coalesce_expr->args) {
+            auto arg_expr = TranslateExpression((::Node*)lfirst(lc));
+            if (!arg_expr) {
+                throw std::runtime_error("Failed to translate CoalesceExpr argument");
+            }
+            duck_expr->children.push_back(std::move(arg_expr));
+        }
+        return duck_expr;
     }
 
     if (IsA(pg_expr, CaseExpr)) {
@@ -2034,10 +2251,17 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         if (!IsSupportedWindowFunctionName(function_name)) {
             throw std::runtime_error("Unsupported window function: " + function_name);
         }
-        if (window->args != nullptr && list_length(window->args) != 0) {
-            throw std::runtime_error("Window function arguments are not supported");
+        auto fn = std::make_unique<BoundFunctionExpression>(function_name, window->winfnoid);
+        fn->winref = window->winref;
+        ListCell* lc;
+        foreach(lc, window->args) {
+            auto arg_expr = TranslateExpression((::Node*)lfirst(lc));
+            if (!arg_expr) {
+                throw std::runtime_error("Failed to translate WindowFunc argument");
+            }
+            fn->children.push_back(std::move(arg_expr));
         }
-        return std::make_unique<BoundFunctionExpression>(function_name, window->winfnoid);
+        return fn;
     }
 
     if (IsA(pg_expr, SubLink)) {
@@ -2049,7 +2273,7 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         if (sublink->subselect != nullptr && IsA(sublink->subselect, Query)) {
             YaapAdapter child(this);
             child.next_table_index_ = next_table_index_;
-            child.cte_list_ = cte_list_;
+            child.cte_scopes_ = cte_scopes_;
             auto plan = child.TranslatePGQuery((::Query*)sublink->subselect);
             if (!plan) {
                 throw std::runtime_error("Failed to translate SubLink subquery");
@@ -2146,7 +2370,11 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateAggregate(::Query* pg_que
         if (!tle) {
             throw std::runtime_error("Group reference not found in targetList");
         }
-        aggregate->groups.push_back(TranslateExpression((::Node*)tle->expr));
+        auto group_expr = TranslateExpression((::Node*)tle->expr);
+        const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
+        PromoteScalarSubqueryExpression(group_expr, input, *this);
+        aggregate->groups.push_back(std::move(group_expr));
+        aggregate->raw_group_keys.push_back(raw_group_key);
         aggregate->group_names.push_back(
             tle->resname ? tle->resname : DerivedColumnName(aggregate->groups.back().get(), aggregate->group_names.size()));
     }
@@ -2155,11 +2383,13 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateAggregate(::Query* pg_que
 	std::set<std::string> aggregate_fingerprints;
     for (auto *aggref : aggrefs) {
 		auto aggregate_expr = TranslateExpression(reinterpret_cast<::Node *>(aggref));
-		const std::string fingerprint = ExpressionSemanticKey(aggregate_expr.get());
-		if (!aggregate_fingerprints.insert(fingerprint).second) {
+		const std::string raw_fingerprint = ExpressionSemanticKey(aggregate_expr.get());
+		if (!aggregate_fingerprints.insert(raw_fingerprint).second) {
 			continue;
 		}
+        PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
 		aggregate->expressions.push_back(std::move(aggregate_expr));
+        aggregate->raw_aggregate_keys.push_back(raw_fingerprint);
         aggregate->aggregate_names.push_back(
             DerivedColumnName(aggregate->expressions.back().get(), aggregate->aggregate_names.size()));
     }
@@ -2184,12 +2414,89 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateHaving(::Query* pg_query,
     if (!having_expr) {
         throw std::runtime_error("Failed to translate HAVING condition");
     }
-    PromoteScalarSubqueryExpression(having_expr, input, *this);
     having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));
+    PromoteScalarSubqueryExpression(having_expr, input, *this);
     having_filter->expressions.push_back(std::move(having_expr));
     having_filter->children.push_back(std::move(input));
     PropagateUnaryCardinality(*having_filter);
     return having_filter;
+}
+
+static void CollectWindowFuncsInNode(::Node* node,
+                                     const std::string& top_name,
+                                     std::vector<std::pair<::WindowFunc*, std::string>>& out) {
+    if (!node) return;
+    if (IsA(node, WindowFunc)) {
+        out.emplace_back((::WindowFunc*)node, top_name);
+        return;
+    }
+    if (IsA(node, OpExpr)) {
+        ListCell* lc;
+        foreach(lc, ((OpExpr*)node)->args)
+            CollectWindowFuncsInNode((::Node*)lfirst(lc), std::string{}, out);
+    } else if (IsA(node, FuncExpr)) {
+        ListCell* lc;
+        foreach(lc, ((FuncExpr*)node)->args)
+            CollectWindowFuncsInNode((::Node*)lfirst(lc), std::string{}, out);
+    } else if (IsA(node, CaseExpr)) {
+        auto* ce = (CaseExpr*)node;
+        CollectWindowFuncsInNode((::Node*)ce->arg, std::string{}, out);
+        ListCell* lc;
+        foreach(lc, ce->args) {
+            auto* cw = (CaseWhen*)lfirst(lc);
+            CollectWindowFuncsInNode((::Node*)cw->expr, std::string{}, out);
+            CollectWindowFuncsInNode((::Node*)cw->result, std::string{}, out);
+        }
+        CollectWindowFuncsInNode((::Node*)ce->defresult, std::string{}, out);
+    } else if (IsA(node, CoalesceExpr)) {
+        ListCell* lc;
+        foreach(lc, ((CoalesceExpr*)node)->args)
+            CollectWindowFuncsInNode((::Node*)lfirst(lc), std::string{}, out);
+    } else if (IsA(node, BoolExpr)) {
+        ListCell* lc;
+        foreach(lc, ((BoolExpr*)node)->args)
+            CollectWindowFuncsInNode((::Node*)lfirst(lc), std::string{}, out);
+    } else if (IsA(node, RelabelType)) {
+        CollectWindowFuncsInNode((::Node*)((RelabelType*)node)->arg, top_name, out);
+    } else if (IsA(node, NullTest)) {
+        CollectWindowFuncsInNode((::Node*)((NullTest*)node)->arg, std::string{}, out);
+    } else if (IsA(node, NullIfExpr)) {
+        ListCell* lc;
+        foreach(lc, ((OpExpr*)node)->args)
+            CollectWindowFuncsInNode((::Node*)lfirst(lc), std::string{}, out);
+    }
+}
+
+static bool ExtractFrameOffsetConst(::Node* offset_node, int64_t& out_val) {
+    if (!offset_node) return false;
+    for (;;) {
+        if (IsA(offset_node, RelabelType)) {
+            offset_node = (::Node*)((RelabelType*)offset_node)->arg;
+            continue;
+        }
+        if (IsA(offset_node, CoerceViaIO)) {
+            offset_node = (::Node*)((CoerceViaIO*)offset_node)->arg;
+            continue;
+        }
+        if (IsA(offset_node, FuncExpr)) {
+            auto* fe = (FuncExpr*)offset_node;
+            if (list_length(fe->args) == 1 &&
+                (fe->funcresulttype == INT2OID || fe->funcresulttype == INT4OID || fe->funcresulttype == INT8OID)) {
+                offset_node = (::Node*)linitial(fe->args);
+                continue;
+            }
+        }
+        break;
+    }
+    if (!IsA(offset_node, Const)) return false;
+    auto* c = (Const*)offset_node;
+    if (c->constisnull) return false;
+    switch (c->consttype) {
+        case INT2OID: out_val = DatumGetInt16(c->constvalue); return true;
+        case INT4OID: out_val = DatumGetInt32(c->constvalue); return true;
+        case INT8OID: out_val = DatumGetInt64(c->constvalue); return true;
+        default: return false;
+    }
 }
 
 std::unique_ptr<LogicalOperator> YaapAdapter::TranslateWindow(::Query* pg_query,
@@ -2198,79 +2505,182 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateWindow(::Query* pg_query,
         return input;
     }
 
-    auto window = std::make_unique<LogicalWindow>(GenerateTableIndex());
-    Index winref = 0;
+    std::vector<std::pair<::WindowFunc*, std::string>> collected;
     ListCell* lc;
-
     foreach(lc, pg_query->targetList) {
         TargetEntry* te = (TargetEntry*)lfirst(lc);
-        if (te->resjunk || !IsA(te->expr, WindowFunc)) {
-            continue;
-        }
-
-        auto* window_func = (WindowFunc*)te->expr;
-        std::string function_name = get_func_name(window_func->winfnoid);
-        if (!IsSupportedWindowFunctionName(function_name)) {
-            throw std::runtime_error("Unsupported window function: " + function_name);
-        }
-        if (window_func->args != nullptr && list_length(window_func->args) != 0) {
-            throw std::runtime_error("Window function arguments are not supported");
-        }
-
-        if (winref == 0) {
-            winref = window_func->winref;
-        } else if (winref != window_func->winref) {
-            throw std::runtime_error("Multiple window specifications are not supported");
-        }
-
-        window->function_names.push_back(function_name);
-        window->output_names.push_back(
-            te->resname ? te->resname : ("window" + std::to_string(window->output_names.size() + 1)));
+        if (!te || !te->expr) continue;
+        std::string name = (!te->resjunk && te->resname) ? std::string(te->resname) : std::string{};
+        CollectWindowFuncsInNode((::Node*)te->expr, name, collected);
     }
 
-    if (window->function_names.empty()) {
+    if (collected.empty()) {
         return input;
     }
 
-    auto* window_clause = FindWindowClause(pg_query, winref);
-    if (!window_clause) {
-        throw std::runtime_error("Window clause not found");
+    std::vector<Index> winref_order;
+    for (const auto& item : collected) {
+        if (std::find(winref_order.begin(), winref_order.end(), item.first->winref) == winref_order.end()) {
+            winref_order.push_back(item.first->winref);
+        }
     }
 
-    foreach(lc, window_clause->partitionClause) {
-        auto* sgc = (SortGroupClause*)lfirst(lc);
-        auto* tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
-        if (!tle) {
-            throw std::runtime_error("Window partition reference not found in targetList");
+    for (Index winref : winref_order) {
+        auto* window_clause = FindWindowClause(pg_query, winref);
+        if (!window_clause) {
+            throw std::runtime_error("Window clause not found");
         }
-        auto partition_expr = TranslateExpression((::Node*)tle->expr);
-        if (!partition_expr) {
-            throw std::runtime_error("Failed to translate window partition expression");
+
+        auto window = std::make_unique<LogicalWindow>(GenerateTableIndex());
+        window->winref = winref;
+
+        // Parse frame specification
+        const int fopts = window_clause->frameOptions;
+        WindowFrameMode frame_mode = (fopts & FRAMEOPTION_ROWS) ? WindowFrameMode::ROWS : WindowFrameMode::RANGE;
+        if (fopts & FRAMEOPTION_GROUPS) {
+            throw std::runtime_error("Unsupported window frame mode: GROUPS");
         }
-        PromoteScalarSubqueryExpression(partition_expr, input, *this);
-        partition_expr = RewriteToProducedBinding(input.get(), std::move(partition_expr));
-        window->partitions.push_back(std::move(partition_expr));
+        WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+        WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+        int64_t start_offset = 0;
+        int64_t end_offset = 0;
+
+        if (!(fopts & FRAMEOPTION_NONDEFAULT)) {
+            if (window_clause->orderClause == nullptr) {
+                frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+                frame_end = WindowFrameBound::UNBOUNDED_FOLLOWING;
+            } else {
+                frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+                frame_end = WindowFrameBound::CURRENT_ROW;
+            }
+        } else {
+            if (fopts & FRAMEOPTION_START_UNBOUNDED_PRECEDING) {
+                frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
+            } else if (fopts & FRAMEOPTION_START_OFFSET_PRECEDING) {
+                frame_start = WindowFrameBound::OFFSET_PRECEDING;
+                if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+                    throw std::runtime_error("Unsupported window frame start offset");
+            } else if (fopts & FRAMEOPTION_START_CURRENT_ROW) {
+                frame_start = WindowFrameBound::CURRENT_ROW;
+            } else if (fopts & FRAMEOPTION_START_OFFSET_FOLLOWING) {
+                frame_start = WindowFrameBound::OFFSET_FOLLOWING;
+                if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+                    throw std::runtime_error("Unsupported window frame start offset");
+            }
+
+            if (fopts & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) {
+                frame_end = WindowFrameBound::UNBOUNDED_FOLLOWING;
+            } else if (fopts & FRAMEOPTION_END_OFFSET_PRECEDING) {
+                frame_end = WindowFrameBound::OFFSET_PRECEDING;
+                if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+                    throw std::runtime_error("Unsupported window frame end offset");
+            } else if (fopts & FRAMEOPTION_END_CURRENT_ROW) {
+                frame_end = WindowFrameBound::CURRENT_ROW;
+            } else if (fopts & FRAMEOPTION_END_OFFSET_FOLLOWING) {
+                frame_end = WindowFrameBound::OFFSET_FOLLOWING;
+                if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+                    throw std::runtime_error("Unsupported window frame end offset");
+            }
+        }
+
+        foreach(lc, window_clause->partitionClause) {
+            auto* sgc = (SortGroupClause*)lfirst(lc);
+            auto* tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+            if (!tle) {
+                throw std::runtime_error("Window partition reference not found in targetList");
+            }
+            auto partition_expr = TranslateExpression((::Node*)tle->expr);
+            if (!partition_expr) {
+                throw std::runtime_error("Failed to translate window partition expression");
+            }
+            PromoteScalarSubqueryExpression(partition_expr, input, *this);
+            partition_expr = RewriteToProducedBinding(input.get(), std::move(partition_expr));
+            window->partitions.push_back(std::move(partition_expr));
+        }
+
+        foreach(lc, window_clause->orderClause) {
+            auto* sgc = (SortGroupClause*)lfirst(lc);
+            auto* tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+            if (!tle) {
+                throw std::runtime_error("Window order reference not found in targetList");
+            }
+            OrderByNode order_node;
+            order_node.nulls_first = sgc->nulls_first;
+            if (OidIsValid(sgc->sortop)) {
+                Oid opfamily = InvalidOid;
+                Oid opcintype = InvalidOid;
+                CompareType cmptype = COMPARE_INVALID;
+                if (get_ordering_op_properties(sgc->sortop, &opfamily, &opcintype, &cmptype)) {
+                    order_node.ascending = (cmptype == COMPARE_LT);
+                }
+            }
+            order_node.expression = TranslateExpression((::Node*)tle->expr);
+            if (!order_node.expression) {
+                throw std::runtime_error("Failed to translate window order expression");
+            }
+            PromoteScalarSubqueryExpression(order_node.expression, input, *this);
+            order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+            window->orders.push_back(std::move(order_node));
+        }
+
+        for (const auto& item : collected) {
+            ::WindowFunc* window_func = item.first;
+            if (window_func->winref != winref) continue;
+            std::string function_name = get_func_name(window_func->winfnoid);
+            if (!IsSupportedWindowFunctionName(function_name)) {
+                throw std::runtime_error("Unsupported window function: " + function_name);
+            }
+            WindowExprNode wnode;
+            wnode.function_name = function_name;
+            wnode.fn_oid = window_func->winfnoid;
+            wnode.return_type_oid = window_func->wintype;
+            wnode.output_name = !item.second.empty()
+                ? item.second
+                : ("window" + std::to_string(window->output_names.size() + 1));
+            wnode.frame_mode = frame_mode;
+            wnode.frame_start = frame_start;
+            wnode.frame_end = frame_end;
+            wnode.start_offset = start_offset;
+            wnode.end_offset = end_offset;
+            ListCell* alc;
+            foreach(alc, window_func->args) {
+                auto arg_expr = TranslateExpression((::Node*)lfirst(alc));
+                if (!arg_expr) {
+                    throw std::runtime_error("Failed to translate WindowFunc argument");
+                }
+                PromoteScalarSubqueryExpression(arg_expr, input, *this);
+                arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+                wnode.args.push_back(std::move(arg_expr));
+            }
+            // Deduplicate identical window expressions in the same winref
+            bool duplicate = false;
+            for (const auto& existing : window->window_exprs) {
+                if (existing.function_name == wnode.function_name &&
+                    existing.args.size() == wnode.args.size()) {
+                    bool all_same = true;
+                    for (size_t a = 0; a < existing.args.size(); ++a) {
+                        if (ExpressionSemanticKey(existing.args[a].get()) !=
+                            ExpressionSemanticKey(wnode.args[a].get())) {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    if (all_same) { duplicate = true; break; }
+                }
+            }
+            if (duplicate) continue;
+
+            window->function_names.push_back(wnode.function_name);
+            window->output_names.push_back(wnode.output_name);
+            window->window_exprs.push_back(std::move(wnode));
+        }
+
+        window->children.push_back(std::move(input));
+        PropagateUnaryCardinality(*window);
+        input = std::move(window);
     }
 
-    foreach(lc, window_clause->orderClause) {
-        auto* sgc = (SortGroupClause*)lfirst(lc);
-        auto* tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
-        if (!tle) {
-            throw std::runtime_error("Window order reference not found in targetList");
-        }
-        OrderByNode order_node;
-        order_node.expression = TranslateExpression((::Node*)tle->expr);
-        if (!order_node.expression) {
-            throw std::runtime_error("Failed to translate window order expression");
-        }
-        PromoteScalarSubqueryExpression(order_node.expression, input, *this);
-        order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
-        window->orders.push_back(std::move(order_node));
-    }
-
-    window->children.push_back(std::move(input));
-    PropagateUnaryCardinality(*window);
-    return window;
+    return input;
 }
 
 std::unique_ptr<LogicalOperator> YaapAdapter::TranslateProjection(::Query* pg_query,
@@ -2291,8 +2701,8 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateProjection(::Query* pg_qu
         if (!proj_expr) {
             throw std::runtime_error("Failed to translate projection expression");
         }
-        PromoteScalarSubqueryExpression(proj_expr, input, *this);
         proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
+        PromoteScalarSubqueryExpression(proj_expr, input, *this);
         projection->expressions.push_back(std::move(proj_expr));
         projection->output_names.push_back(
             te->resname ? te->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
@@ -2383,6 +2793,15 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateOrder(::Query* pg_query,
         }
 
         OrderByNode order_node;
+        order_node.nulls_first = sgc->nulls_first;
+        if (OidIsValid(sgc->sortop)) {
+            Oid opfamily = InvalidOid;
+            Oid opcintype = InvalidOid;
+            CompareType cmptype = COMPARE_INVALID;
+            if (get_ordering_op_properties(sgc->sortop, &opfamily, &opcintype, &cmptype)) {
+                order_node.ascending = (cmptype == COMPARE_LT);
+            }
+        }
         if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression)) {
             order_node.expression = TranslateExpression((::Node*)tle->expr);
             if (!order_node.expression) {
@@ -2426,11 +2845,12 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateLimit(::Query* pg_query,
 
 std::unique_ptr<LogicalOperator> YaapAdapter::TranslatePGQuery(::Query* pg_query) {
     rtable_ = pg_query->rtable;
-    cte_list_.clear();
+    std::vector<::CommonTableExpr*> current_cte_scope;
     ListCell* cte_lc;
     foreach(cte_lc, pg_query->cteList) {
-        cte_list_.push_back((CommonTableExpr*)lfirst(cte_lc));
+        current_cte_scope.push_back((CommonTableExpr*)lfirst(cte_lc));
     }
+    cte_scopes_.push_back(std::move(current_cte_scope));
 
     if (pg_query->commandType != CMD_SELECT) {
         throw std::runtime_error("Only SELECT is supported");
@@ -2443,9 +2863,52 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslatePGQuery(::Query* pg_query
     if (pg_query->setOperations != nullptr) {
         plan = TranslateSetOperation(pg_query, pg_query->setOperations);
     } else {
-        plan = TranslateFromExprList(pg_query->jointree->fromlist);
-        if (!plan) {
-             throw std::runtime_error("Failed to translate FROM list (e.g., empty FROM)");
+        if (pg_query->jointree->fromlist == nullptr || list_length(pg_query->jointree->fromlist) == 0) {
+            bool has_scalar_sublink = false;
+            if (pg_query->jointree->quals == nullptr &&
+                !pg_query->hasAggs &&
+                !pg_query->hasWindowFuncs &&
+                pg_query->groupClause == nullptr &&
+                pg_query->targetList != nullptr) {
+                std::function<bool(::Node*)> find_sublink = [&](::Node* n) -> bool {
+                    if (!n) return false;
+                    if (IsA(n, SubLink)) {
+                        auto* sl = (SubLink*)n;
+                        return sl->subLinkType == EXPR_SUBLINK;
+                    }
+                    if (IsA(n, OpExpr)) {
+                        ListCell* c;
+                        foreach(c, ((OpExpr*)n)->args) if (find_sublink((::Node*)lfirst(c))) return true;
+                    } else if (IsA(n, FuncExpr)) {
+                        ListCell* c;
+                        foreach(c, ((FuncExpr*)n)->args) if (find_sublink((::Node*)lfirst(c))) return true;
+                    } else if (IsA(n, CoalesceExpr)) {
+                        ListCell* c;
+                        foreach(c, ((CoalesceExpr*)n)->args) if (find_sublink((::Node*)lfirst(c))) return true;
+                    } else if (IsA(n, RelabelType)) {
+                        return find_sublink((::Node*)((RelabelType*)n)->arg);
+                    } else if (IsA(n, CoerceViaIO)) {
+                        return find_sublink((::Node*)((CoerceViaIO*)n)->arg);
+                    }
+                    return false;
+                };
+                ListCell* tlc;
+                foreach(tlc, pg_query->targetList) {
+                    auto* te = (TargetEntry*)lfirst(tlc);
+                    if (te && !te->resjunk && find_sublink((::Node*)te->expr)) {
+                        has_scalar_sublink = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_scalar_sublink) {
+                throw std::runtime_error("Unsupported query shape: empty FROM list");
+            }
+        } else {
+            plan = TranslateFromExprList(pg_query->jointree->fromlist);
+            if (!plan) {
+                 throw std::runtime_error("Failed to translate FROM list");
+            }
         }
     }
 
