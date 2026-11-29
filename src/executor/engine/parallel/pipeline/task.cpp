@@ -1,5 +1,6 @@
 #include "parallel/pipeline/task.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 extern "C" {

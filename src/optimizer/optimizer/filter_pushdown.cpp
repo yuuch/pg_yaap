@@ -1,8 +1,11 @@
 #include "optimizer_core.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <functional>
+#include <utility>
 
 #include "../logical/expression_rewriters.hpp"
 #include "../logical/filter_rewrite_utils.hpp"

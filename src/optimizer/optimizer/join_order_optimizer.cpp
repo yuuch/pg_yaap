@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "../adapter/yaap_adapter.hpp"
 #include "../logical/logical_utils.hpp"

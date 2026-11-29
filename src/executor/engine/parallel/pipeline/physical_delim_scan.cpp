@@ -9,6 +9,8 @@ extern int pg_yaap_parallel_max_workers;
 extern bool pg_yaap_trace_execution_path;
 }
 
+#include <algorithm>
+
 #include "parallel/pipeline/meta_pipeline.hpp"
 #include "parallel/pipeline/tuple_data_collection.hpp"
 #include "parallel/pipeline/tuple_data_ops.hpp"
