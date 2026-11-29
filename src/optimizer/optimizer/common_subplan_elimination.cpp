@@ -194,6 +194,9 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             for (auto& node : win->orders) {
                 RewriteBindingsInExpr(node.expression.get(), map);
             }
+            for (auto& wexpr : win->window_exprs) {
+                rewrite_vec(wexpr.args);
+            }
             break;
         }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -307,6 +310,9 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             collect_vec(win->partitions);
             for (const auto& node : win->orders) {
                 CollectBindingsInExpr(node.expression.get(), out);
+            }
+            for (const auto& wexpr : win->window_exprs) {
+                collect_vec(wexpr.args);
             }
             break;
         }
@@ -1658,6 +1664,32 @@ void ComputeSignatures(LogicalOperator* op,
             sig.key = ss.str();
             break;
         }
+        case LogicalOperatorType::LOGICAL_CTE_REF: {
+            auto* cte_ref = static_cast<LogicalCTERef*>(op);
+            add_table(cte_ref->table_index.index);
+            sig.eligible = true;
+            sig.has_join_or_agg = false;
+            sig.sum_base_scan_rows = std::max<size_t>(1, cte_ref->estimated_cardinality);
+            sig.key = "CTEREF(" + std::to_string(cte_ref->cte_index.index) + ")";
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_SET_OPERATION: {
+            if (op->children.size() != 2 || !op->children[0] || !op->children[1]) break;
+            auto* setop = static_cast<LogicalSetOperation*>(op);
+            if (setop->setop_type != SetOperationType::UNION || !setop->all) break;
+            const auto& lsig = sigs[op->children[0].get()];
+            const auto& rsig = sigs[op->children[1].get()];
+            if (!lsig.eligible || !rsig.eligible) break;
+            AppendChildCanonTables(sig, lsig);
+            AppendChildCanonTables(sig, rsig);
+            add_table(setop->table_index.index);
+            sig.eligible = true;
+            sig.has_join_or_agg = true;
+            sig.has_agg = lsig.has_agg || rsig.has_agg;
+            sig.sum_base_scan_rows = lsig.sum_base_scan_rows + rsig.sum_base_scan_rows;
+            sig.key = "UNION_ALL(" + lsig.key + ";" + rsig.key + ")";
+            break;
+        }
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
             if (op->children.size() != 2 || !op->children[0] || !op->children[1]) break;
             const auto& lsig = sigs[op->children[0].get()];
@@ -1807,8 +1839,10 @@ bool RunOneCseRound(std::unique_ptr<LogicalOperator>& root, size_t& next_table_i
             }
             const uint64_t est_mat_bytes =
                 static_cast<uint64_t>(disjoint[0]->estimated_cardinality) * est_row_bytes;
-            static constexpr uint64_t kMaxJoinOnlyCseMaterializeBytes = 1024ULL * 1024ULL * 1024ULL;
-            if (est_mat_bytes > kMaxJoinOnlyCseMaterializeBytes) {
+            static constexpr uint64_t kMaxJoinOnlyCseMaterializeBytes = 32ULL * 1024ULL * 1024ULL;
+            if (est_mat_bytes > kMaxJoinOnlyCseMaterializeBytes ||
+                disjoint[0]->estimated_cardinality > 1000000ULL ||
+                (sig.sum_base_scan_rows > 10000000ULL && disjoint[0]->estimated_cardinality > 100000ULL)) {
                 continue;
             }
         }
@@ -1971,7 +2005,7 @@ std::unique_ptr<LogicalOperator> CommonSubplanElimination::Optimize(std::unique_
     }
 
     // Pass 3: General common subplan elimination (e.g. TPC-H Q15, Q11, Q02, views/CTEs).
-    for (int round = 0; round < 4; ++round) {
+    for (int round = 0; round < 8; ++round) {
         if (!RunOneCseRound(plan, next_table_index)) {
             break;
         }

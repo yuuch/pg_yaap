@@ -154,6 +154,7 @@ public:
     std::vector<Expression*> orders;
     std::vector<bool> order_ascending;
     std::vector<bool> order_nulls_first;
+    uint64_t rank_limit = 0;
 
     PhysicalWindow(TableIndex table_index,
                    std::vector<std::string> function_names,
@@ -191,6 +192,7 @@ public:
     TableIndex mark_index{static_cast<size_t>(-1)};
     bool has_mark_index = false;
     bool invert_result = false;
+    bool null_keys_match = false;
     std::vector<ColumnBinding> correlated_columns;
     std::vector<Expression*> conditions;
 

@@ -323,6 +323,11 @@ CopyBuildRow(const TupleDataLayout *layout,
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
+		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
+		{
+			std::memset(dst_row + col.offset, 0, col.width);
+			continue;
+		}
 		if (col.kind != TdcColumnKind::STRING_REF)
 		{
 			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
@@ -338,6 +343,10 @@ CopyBuildRow(const TupleDataLayout *layout,
 			elog(ERROR, "pg_yaap: hash join build-row copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
+	if (layout->validity_width > 0)
+		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
+			src_row + TupleDataLayoutValidityOffset(layout),
+			layout->validity_width);
 }
 
 static buffer::YaapBufferSharedState *
@@ -491,69 +500,21 @@ static bool
 EvictOneHashJoinSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude,
 						uint64_t owner_tag)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+	if (ctx.control == nullptr)
 		return false;
-	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
-		ctx.control->large_shared_segment_arena_root);
 	auto *buffer_state = ResolveBufferState(ctx);
-	if (arena == nullptr || buffer_state == nullptr)
+	if (buffer_state == nullptr)
 		return false;
-	const dsa_pointer first = arena->first_segment_dp;
-	if (!DsaPointerIsValid(first))
-		return false;
-	SpinLockAcquire(&arena->mutex);
-	dsa_pointer start = DsaPointerIsValid(arena->eviction_cursor_dp)
-		? arena->eviction_cursor_dp : first;
-	SpinLockRelease(&arena->mutex);
-	if (dsa_get_address(ctx.dsa, start) == nullptr)
-		start = first;
-	dsa_pointer dp = start;
-	do
-	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, dp));
-		if (segment == nullptr)
-			return false;
-		const dsa_pointer next = segment->next_dp;
-		const buffer::YaapSegmentHandle handle{segment->arena_id,
-			segment->segment_id, segment->generation};
-		if (handle.segment_id != exclude.segment_id &&
-			(owner_tag == 0 || segment->owner_tag == owner_tag) &&
-			pg_atomic_read_u32(&segment->state) ==
-				static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-			pg_atomic_read_u32(&segment->readers) == 0)
-		{
-			buffer::YaapSpillExtent extent{};
-			bool evicted = false;
-			/* Published build rows are immutable.  If the segment already has
-			 * a spill image, discard only the resident copy and keep that image
-			 * as the reload source; probe-time eviction must not rewrite it. */
-			if (segment->spill_extent.file_name[0] != '\0')
-				evicted = buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-					ctx.control->large_shared_segment_arena_root, nullptr, &extent);
-			else
-			{
-				/* A never-spilled published segment needs one durable copy before
-				 * it can be evicted. Subsequent evictions use the immutable image. */
-				buffer::YaapSpillStore spill(ctx.mcxt);
-				char prefix[96];
-				std::snprintf(prefix, sizeof(prefix), "pg_yaap_hj_evict_%u_%u",
-					handle.segment_id, handle.generation);
-				spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-				evicted = buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-					ctx.control->large_shared_segment_arena_root, &spill, &extent);
-			}
-			if (evicted)
-			{
-				SpinLockAcquire(&arena->mutex);
-				arena->eviction_cursor_dp = DsaPointerIsValid(next) ? next : first;
-				SpinLockRelease(&arena->mutex);
-				return true;
-			}
-		}
-		dp = DsaPointerIsValid(next) ? next : first;
-	}
-	while (dp != start);
+	if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+		buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+			ctx.control->large_shared_segment_arena_root,
+			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, owner_tag) > 0)
+		return true;
+	if (owner_tag == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+		buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+			ctx.control->shared_segment_arena_root,
+			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, 0) > 0)
+		return true;
 	return false;
 }
 
@@ -1099,6 +1060,8 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 {
 	if (layout == nullptr || row_ptr == nullptr || layout->column_count != 1)
 		return false;
+	if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0))
+		return false;
 	const TdcColumnDesc &col = layout->columns[0];
 	switch (col.kind)
 	{
@@ -1133,7 +1096,9 @@ TryHashSingleJoinKeyChunkRow(const TupleDataLayout *layout,
 	if (layout == nullptr || layout->column_count != 1)
 		return false;
 	const TdcColumnDesc &col = layout->columns[0];
-	if (col.src_col_idx >= 16)
+	if (col.src_col_idx >= kDataChunkMaxSlots)
+		return false;
+	if (layout->validity_width > 0 && chunk.nulls[col.src_col_idx][row_idx] != 0)
 		return false;
 	switch (col.kind)
 	{
@@ -1399,7 +1364,8 @@ ColumnDecodeKindToTdcKind(ColumnDecodeKind decode_kind, TdcColumnKind &out)
 static const TdcColumnDesc *
 FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 					 uint8_t input_chunk_slot,
-					 ColumnDecodeKind decode_kind)
+					 ColumnDecodeKind decode_kind,
+					 uint16_t *out_col_idx = nullptr)
 {
 	TdcColumnKind expected_kind;
 	if (!ColumnDecodeKindToTdcKind(decode_kind, expected_kind))
@@ -1412,7 +1378,11 @@ FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 			(col.kind == expected_kind ||
 			 (decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
 			  col.kind == TdcColumnKind::INT128)))
+		{
+			if (out_col_idx != nullptr)
+				*out_col_idx = col_idx;
 			return &col;
+		}
 	}
 	return nullptr;
 }
@@ -1543,26 +1513,6 @@ Pow10Int64Local(uint8_t exp, int64_t &out)
 	return true;
 }
 
-static inline bool
-RescaleNumericForCompare(int64_t value, uint8_t from_scale, uint8_t to_scale, int64_t &out)
-{
-	if (from_scale == to_scale)
-	{
-		out = value;
-		return true;
-	}
-	if (from_scale > to_scale)
-		return false;
-	int64_t factor = 0;
-	if (!Pow10Int64Local(static_cast<uint8_t>(to_scale - from_scale), factor))
-		return false;
-	NumericWideInt widened = WideIntFromInt64(value) * WideIntFromInt64(factor);
-	if (!WideIntFitsInt64(widened))
-		return false;
-	out = WideIntToInt64Checked(widened, "pg_yaap: numeric compare rescale overflow");
-	return true;
-}
-
 struct SimpleJoinFilterInputRef {
 	const HashJoinFilterInputDesc *input = nullptr;
 	const TdcColumnDesc *right_col = nullptr;
@@ -1657,6 +1607,8 @@ TryBuildSimpleJoinFilterSpec(const HashJoinFilterInputDesc *inputs,
 		if (out.right.right_col == nullptr)
 			return false;
 	}
+	if (build_layout != nullptr && build_layout->validity_width > 0)
+		return false;
 	out.valid = true;
 	return true;
 }
@@ -1702,6 +1654,12 @@ EvaluateSimpleJoinFilter(const SimpleJoinFilterSpec &spec,
 						 const uint8_t *build_row)
 {
 	if (!spec.valid)
+		return false;
+	if (spec.left.input->side == HashJoinOutputSide::LEFT &&
+		probe_chunk.nulls[spec.left.input->input_chunk_slot][probe_row_idx] != 0)
+		return false;
+	if (spec.right.input->side == HashJoinOutputSide::LEFT &&
+		probe_chunk.nulls[spec.right.input->input_chunk_slot][probe_row_idx] != 0)
 		return false;
 	if (spec.op == FilterStepOp::INT32_CMP_VAR)
 	{
@@ -1799,31 +1757,19 @@ EvalFilterStep(const FilterStep &step,
 		{
 			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
 			{
-				int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-				int64_t r = filter_chunk.get_int64(step.right_idx, 0);
+				NumericWideInt l = filter_chunk.get_wide128(step.left_idx, 0);
+				NumericWideInt r = filter_chunk.get_wide128(step.right_idx, 0);
 				if (inputs != nullptr &&
 					inputs[step.left_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
 					inputs[step.right_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 				{
-					static int numeric_compare_debug_budget = 8;
-					const int64_t orig_l = l;
-					const int64_t orig_r = r;
-					const uint8_t target_scale = std::max(inputs[step.left_idx].numeric_scale,
-						inputs[step.right_idx].numeric_scale);
-					if (!RescaleNumericForCompare(l, inputs[step.left_idx].numeric_scale, target_scale, l) ||
-						!RescaleNumericForCompare(r, inputs[step.right_idx].numeric_scale, target_scale, r))
-						elog(ERROR, "pg_yaap: hash join numeric filter rescale failed");
-					if (pg_yaap_trace_hooks && numeric_compare_debug_budget-- > 0)
-						elog(LOG,
-							 "pg_yaap: hash join numeric compare left=%lld(scale=%u)->%lld right=%lld(scale=%u)->%lld target=%u op=%u",
-							 (long long) orig_l,
-							 (unsigned) inputs[step.left_idx].numeric_scale,
-							 (long long) l,
-							 (long long) orig_r,
-							 (unsigned) inputs[step.right_idx].numeric_scale,
-							 (long long) r,
-							 (unsigned) target_scale,
-							 (unsigned) step.cmp_op);
+					const uint8_t left_scale = inputs[step.left_idx].numeric_scale;
+					const uint8_t right_scale = inputs[step.right_idx].numeric_scale;
+					const uint8_t target_scale = std::max(left_scale, right_scale);
+					for (uint8_t s = left_scale; s < target_scale; ++s)
+						l *= 10;
+					for (uint8_t s = right_scale; s < target_scale; ++s)
+						r *= 10;
 				}
 				switch (step.cmp_op)
 				{
@@ -1906,6 +1852,12 @@ EvalFilterStep(const FilterStep &step,
 			}
 			break;
 		}
+		case FilterStepOp::IS_NULL:
+			result = filter_chunk.nulls[step.left_idx][0] != 0;
+			break;
+		case FilterStepOp::IS_NOT_NULL:
+			result = filter_chunk.nulls[step.left_idx][0] == 0;
+			break;
 		case FilterStepOp::BOOL_AND:
 			result = bool_values[step.left_idx] && bool_values[step.right_idx];
 			break;
@@ -1937,9 +1889,14 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
 		const HashJoinFilterInputDesc &input = inputs[i];
-		filter_chunk.nulls[i][0] = 0;
 		if (input.side == HashJoinOutputSide::LEFT)
 		{
+			if (probe_chunk.nulls[input.input_chunk_slot][probe_row_idx] != 0)
+			{
+				filter_chunk.nulls[i][0] = 1;
+				continue;
+			}
+			filter_chunk.nulls[i][0] = 0;
 			switch (input.decode_kind)
 			{
 				case ColumnDecodeKind::INT32_CHAR:
@@ -1949,10 +1906,19 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 					break;
 				case ColumnDecodeKind::INT64_INT8:
 				case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_columns[i][0]))
-						elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter decode kind %u->%u",
-							 static_cast<unsigned>(input.source_decode_kind),
-							 static_cast<unsigned>(input.decode_kind));
+					if (input.source_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
+						probe_chunk.has_wide128(input.input_chunk_slot))
+					{
+						filter_chunk.set_wide128(i, 0, probe_chunk.get_wide128(input.input_chunk_slot, probe_row_idx));
+					}
+					else
+					{
+						filter_chunk.clear_wide128(i);
+						if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_columns[i][0]))
+							elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter decode kind %u->%u",
+								 static_cast<unsigned>(input.source_decode_kind),
+								 static_cast<unsigned>(input.decode_kind));
+					}
 					break;
 				case ColumnDecodeKind::DOUBLE_FLOAT8:
 					filter_chunk.double_columns[i][0] = probe_chunk.get_double(input.input_chunk_slot, probe_row_idx);
@@ -1970,11 +1936,20 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 			continue;
 		}
 
+		uint16_t right_col_idx = UINT16_MAX;
 		const TdcColumnDesc *right_col = FindRightColumnBySlotAndKind(build_layout,
 			input.input_chunk_slot,
-			input.source_decode_kind);
+			input.source_decode_kind,
+			&right_col_idx);
 		if (right_col == nullptr)
 			elog(ERROR, "pg_yaap: hash join filter mapping missing right payload column");
+		if (build_row == nullptr ||
+			(right_col_idx != UINT16_MAX && TupleDataLayoutColumnIsNull(build_layout, build_row, right_col_idx)))
+		{
+			filter_chunk.nulls[i][0] = 1;
+			continue;
+		}
+		filter_chunk.nulls[i][0] = 0;
 		switch (input.decode_kind)
 		{
 			case ColumnDecodeKind::INT32_CHAR:
@@ -1984,10 +1959,20 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				break;
 			case ColumnDecodeKind::INT64_INT8:
 			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_columns[i][0]))
-					elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter decode kind %u->%u",
-						 static_cast<unsigned>(input.source_decode_kind),
-						 static_cast<unsigned>(input.decode_kind));
+				if (right_col->kind == TdcColumnKind::INT128)
+				{
+					NumericWideInt wv{};
+					std::memcpy(&wv, build_row + right_col->offset, sizeof(wv));
+					filter_chunk.set_wide128(i, 0, wv);
+				}
+				else
+				{
+					filter_chunk.clear_wide128(i);
+					if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_columns[i][0]))
+						elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter decode kind %u->%u",
+							 static_cast<unsigned>(input.source_decode_kind),
+							 static_cast<unsigned>(input.decode_kind));
+				}
 				break;
 			case ColumnDecodeKind::DOUBLE_FLOAT8:
 				std::memcpy(&filter_chunk.double_columns[i][0], build_row + right_col->offset, sizeof(double));
@@ -2649,7 +2634,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	for (uint16_t key_idx = 0; key_idx < local.build_key_layout->column_count; ++key_idx)
 	{
 		const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
-		if (slot >= 16)
+		if (slot >= kDataChunkMaxSlots)
 			elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
 		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
 			if (in.nulls[slot][row_idx] != 0)
@@ -4528,6 +4513,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool mark_mode = join_mode == HashJoinMatchMode::MARK ||
 		join_mode == HashJoinMatchMode::MARK_FILTER_NOT;
 	const bool mark_filter_not = join_mode == HashJoinMatchMode::MARK_FILTER_NOT;
+	const bool null_keys_match = null_keys_match_ ||
+		(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk_holder;
 	uint8_t filter_bool_values[FILTER_MAX_BOOL_REGS];
 	const bool has_join_filter = n_filter_inputs > 0 && n_filter_exprs > 0 && n_filter_steps > 0;
@@ -4553,7 +4540,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	uint32_t matched_rows = 0;
 
 	if (batch == nullptr && !partitioned_build && !shared_local_payload && !payload->segmented_build &&
-		!HashJoinScansBuildResults(join_mode) &&
+		!null_keys_match && !HashJoinScansBuildResults(join_mode) &&
 		TryFastInnerJoinProbe(ctx,
 			op_state.fast_probe,
 			payload->hash_table_capacity,
@@ -4569,6 +4556,26 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	{
 		op_state.initialized = true;
 		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
+	}
+
+	const bool build_semi_or_anti =
+		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
+	pg_atomic_uint32 *const build_matched_bitmap =
+		(batch != nullptr && HashJoinTracksBuildMatches(join_mode) && DsaPointerIsValid(batch->matched_bitmap_dp))
+			? static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp))
+			: nullptr;
+	auto is_build_row_matched = [&](uint32_t r) -> bool {
+		return build_matched_bitmap != nullptr &&
+			(pg_atomic_read_u32(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
+	};
+	if (build_semi_or_anti && batch != nullptr && batch->row_count > 0 &&
+		pg_atomic_read_u32(&batch->matched_build_rows) >= batch->row_count)
+	{
+		op_state.cursor.active_probe = false;
+		op_state.cursor.probe_row_idx = 0;
+		op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
+		op_state.cursor.have_build_cursor = false;
+		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
 	if (!op_state.cursor.active_probe)
@@ -4634,11 +4641,32 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					if (probe_layout->column_count != 1)
 						elog(ERROR, "pg_yaap: MARK hash join currently requires one equality key");
 					const uint16_t key_slot = probe_layout->columns[0].src_col_idx;
-					if (key_slot >= 16)
+					if (key_slot >= kDataChunkMaxSlots)
 						elog(ERROR, "pg_yaap: MARK probe key slot out of range");
 					op_state.cursor.probe_key_null = in.nulls[key_slot][probe_row_idx] != 0;
 					if (op_state.cursor.probe_key_null)
 					{
+						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
+						op_state.cursor.have_build_cursor = true;
+						op_state.cursor.probe_matched = false;
+						continue;
+					}
+				}
+				else if (!null_keys_match && probe_layout != nullptr && probe_layout->column_count > 0)
+				{
+					bool any_probe_key_null = false;
+					for (uint16_t k = 0; k < probe_layout->column_count; ++k)
+					{
+						const uint16_t key_slot = probe_layout->columns[k].src_col_idx;
+						if (key_slot < kDataChunkMaxSlots && in.nulls[key_slot][probe_row_idx] != 0)
+						{
+							any_probe_key_null = true;
+							break;
+						}
+					}
+					if (any_probe_key_null)
+					{
+						op_state.cursor.probe_key_null = true;
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						op_state.cursor.have_build_cursor = true;
 						op_state.cursor.probe_matched = false;
@@ -4670,15 +4698,30 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					? batch->bucket_offsets[HashJoinPartitionIndex(hash, payload)] +
 						(static_cast<uint32_t>(hash) & batch->bucket_masks[HashJoinPartitionIndex(hash, payload)])
 					: static_cast<uint32_t>(hash) & (hash_table_capacity - 1u);
-				op_state.cursor.build_row_idx = batch_heads != nullptr
-					? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket])) : bucket_heads[bucket];
+				if (build_semi_or_anti && build_matched_bitmap != nullptr && batch_heads != nullptr)
+				{
+					uint32_t old_head = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket]));
+					uint32_t cur = old_head;
+					while (cur != HASH_JOIN_INVALID_ROW && is_build_row_matched(cur))
+						cur = links[cur];
+					if (cur != old_head)
+						pg_atomic_compare_exchange_u32(
+							const_cast<pg_atomic_uint32 *>(&batch_heads[bucket]), &old_head, cur);
+					op_state.cursor.build_row_idx = cur;
+				}
+				else
+				{
+					op_state.cursor.build_row_idx = batch_heads != nullptr
+						? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket])) : bucket_heads[bucket];
+				}
 				op_state.cursor.have_build_cursor = true;
 				op_state.cursor.probe_matched = false;
 				op_state.cursor.probe_key_null = false;
 				if (!partitioned_build)
 					op_state.cursor.partition_id = UINT32_MAX;
 				while (op_state.cursor.build_row_idx != HASH_JOIN_INVALID_ROW &&
-					!candidate_matches(op_state.cursor.build_row_idx, probe_row_idx))
+					((build_semi_or_anti && is_build_row_matched(op_state.cursor.build_row_idx)) ||
+					 !candidate_matches(op_state.cursor.build_row_idx, probe_row_idx)))
 					op_state.cursor.build_row_idx = links[op_state.cursor.build_row_idx];
 			}
 			while (op_state.cursor.build_row_idx != HASH_JOIN_INVALID_ROW)
@@ -4686,9 +4729,11 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				const uint32_t build_row_idx = op_state.cursor.build_row_idx;
 				op_state.cursor.build_row_idx = links[build_row_idx];
 				while (op_state.cursor.build_row_idx != HASH_JOIN_INVALID_ROW &&
-					!candidate_matches(op_state.cursor.build_row_idx, probe_row_idx))
+					((build_semi_or_anti && is_build_row_matched(op_state.cursor.build_row_idx)) ||
+					 !candidate_matches(op_state.cursor.build_row_idx, probe_row_idx)))
 					op_state.cursor.build_row_idx = links[op_state.cursor.build_row_idx];
-				bool key_match = scalar_key_values != nullptr && !mark_mode;
+				bool key_match = scalar_key_values != nullptr && !mark_mode &&
+					pg_atomic_read_u32(&payload->build_has_null_key) == 0;
 				if (!key_match)
 				{
 					TupleDataCollection *key_store = build_keys;
@@ -4711,8 +4756,19 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						build_key_row = TupleDataCollectionGetRowConst(build_keys, build_row_idx);
 					if (build_key_row == nullptr)
 						ereport(ERROR, (errmsg("pg_yaap: hash join segmented key row unavailable")));
-					key_match = !(mark_mode && TupleDataLayoutColumnIsNull(build_key_layout,
-						build_key_row, 0)) && MatchGroupLayouts(build_key_layout, key_store,
+					bool build_key_has_null = false;
+					if (!null_keys_match && build_key_layout != nullptr && build_key_layout->validity_width > 0)
+					{
+						for (uint16_t k = 0; k < build_key_layout->column_count; ++k)
+						{
+							if (TupleDataLayoutColumnIsNull(build_key_layout, build_key_row, k))
+							{
+								build_key_has_null = true;
+								break;
+							}
+						}
+					}
+					key_match = !build_key_has_null && MatchGroupLayouts(build_key_layout, key_store,
 						build_key_row, probe_layout, in, probe_row_idx);
 				}
 				if (key_match)
@@ -4799,12 +4855,16 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					}
 					if (HashJoinTracksBuildMatches(join_mode))
 					{
-						auto *matched = static_cast<pg_atomic_uint32 *>(
-							dsa_get_address(ctx.dsa, batch->matched_bitmap_dp));
+						auto *matched = build_matched_bitmap != nullptr
+							? build_matched_bitmap
+							: static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp));
 						const uint32_t bit = UINT32_C(1) << (build_row_idx & 31u);
-						const uint32_t old = pg_atomic_fetch_or_u32(&matched[build_row_idx >> 5], bit);
-						if ((old & bit) == 0)
-							pg_atomic_fetch_add_u32(&batch->matched_build_rows, 1);
+						if ((pg_atomic_read_u32(&matched[build_row_idx >> 5]) & bit) == 0)
+						{
+							const uint32_t old = pg_atomic_fetch_or_u32(&matched[build_row_idx >> 5], bit);
+							if ((old & bit) == 0)
+								pg_atomic_fetch_add_u32(&batch->matched_build_rows, 1);
+						}
 					}
 					op_state.cursor.probe_matched = true;
 					++matched_rows;

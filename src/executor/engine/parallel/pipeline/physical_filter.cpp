@@ -289,6 +289,12 @@ EvalFilterStepAtRow(const FilterStep &step,
 			}
 			break;
 		}
+		case FilterStepOp::IS_NULL:
+			result = filter_chunk.nulls[step.left_idx][row_idx] != 0;
+			break;
+		case FilterStepOp::IS_NOT_NULL:
+			result = filter_chunk.nulls[step.left_idx][row_idx] == 0;
+			break;
 		case FilterStepOp::BOOL_AND:
 			result = bool_values[step.left_idx] && bool_values[step.right_idx];
 			break;
@@ -331,6 +337,8 @@ IsSimpleFilterStep(const PgVector<FilterExprDesc> &exprs,
 		case FilterStepOp::STRING_PREFIX_LIKE:
 		case FilterStepOp::STRING_CONTAINS_LIKE:
 		case FilterStepOp::STRING_SQL_LIKE:
+		case FilterStepOp::IS_NULL:
+		case FilterStepOp::IS_NOT_NULL:
 			if (simple_step != nullptr)
 				*simple_step = &step;
 			return true;
@@ -480,6 +488,10 @@ EvalSimpleFilterStepAtRow(const FilterStep &step,
 				return MatchPercentLikePattern(lhs, ref.len, rhs, step.const_len);
 			}
 			return false;
+		case FilterStepOp::IS_NULL:
+			return filter_chunk.nulls[step.left_idx][row_idx] != 0;
+		case FilterStepOp::IS_NOT_NULL:
+			return filter_chunk.nulls[step.left_idx][row_idx] == 0;
 		case FilterStepOp::BOOL_AND:
 		case FilterStepOp::BOOL_OR:
 		case FilterStepOp::BOOL_NOT:

@@ -482,6 +482,8 @@ void CopyTdcRow(const TupleDataLayout *layout,
 		const auto &col = layout->columns[i];
 		if (col.kind != TdcColumnKind::STRING_REF)
 			continue;
+		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, i))
+			continue;
 		VecStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
 		if (src_ref.len <= 8)
@@ -898,8 +900,9 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 			const uint8_t *prow = TupleDataCollectionGetRowConst(pr.tdc, pr.row++);
 			scratch_chunk->reset();
 			Gather(probe_layout, pr.tdc, prow, *scratch_chunk, 0);
-			for (uint32_t s = 0; s < 16; ++s)
-				scratch_chunk->nulls[s][0] = prow[p->null_offset + s];
+			if (probe_layout->validity_width == 0)
+				for (uint32_t s = 0; s < 16; ++s)
+					scratch_chunk->nulls[s][0] = prow[p->null_offset + s];
 			scratch_chunk->count = 1;
 			const uint64_t hash = HashGroup(probe_key_layout, *scratch_chunk, 0);
 			const uint32_t sub = RepartitionSubBucket(hash, new_depth);
@@ -910,7 +913,8 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 				probe_layout, probe_seg_rows, pheap, "hash join repartition probe rows",
 				&dst_ptdc, &dst_prow);
 			CopyTdcRow(probe_layout, pr.tdc, prow, dst_ptdc, dst_prow);
-			std::memcpy(dst_prow + p->null_offset, prow + p->null_offset, 16);
+			if (probe_layout->validity_width == 0)
+				std::memcpy(dst_prow + p->null_offset, prow + p->null_offset, 16);
 			++sub_probe_rows[sub];
 		}
 		close_reader(pr, p->arena_dp);
@@ -1133,8 +1137,9 @@ bool ReadProbeChunk(ExecCtx &ctx, PhysicalHashJoinProbe &op, ProbeSourceGlobal &
 		const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.row++);
 		const uint16_t out_row = local.chunk->count;
 		Gather(global.layout, tdc, row, *local.chunk, out_row);
-		for (uint32_t slot = 0; slot < 16; ++slot)
-			local.chunk->nulls[slot][out_row] = row[p->null_offset + slot];
+		if (global.layout->validity_width == 0)
+			for (uint32_t slot = 0; slot < 16; ++slot)
+				local.chunk->nulls[slot][out_row] = row[p->null_offset + slot];
 		++local.chunk->count;
 	}
 	return local.chunk->count != 0;
@@ -1174,9 +1179,31 @@ struct HybridProbeState final : OperatorState, PgMemoryContextObject {
 		  initial_leases(PgMemoryContextAllocator<buffer::YaapSharedSegmentReadLease>(ctx.mcxt)) {
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		if (p->initial_mask != 0 && p->initial_mask != all) {
-			if (!buffer::YaapBufferTryChargeExternalBytes(buffer_budget, sizeof(PipelineChunk)))
-				elog(ERROR, "pg_yaap: hybrid input chunk exceeds query memory limit");
-			chunk_charged_bytes = sizeof(PipelineChunk);
+			const uint64_t need = sizeof(PipelineChunk);
+			uint32_t empty_retries = 0;
+			while (!buffer::YaapBufferTryChargeExternalBytes(buffer_budget, need)) {
+				CHECK_FOR_INTERRUPTS();
+				uint64_t freed = 0;
+				if (ctx.control != nullptr) {
+					const uint64_t target = std::max<uint64_t>(need, 8u * 1024u * 1024u);
+					if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+						freed += buffer::YaapSharedSegmentArenaEvictPublished(
+							ctx.dsa, buffer_budget, ctx.control->large_shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, target);
+					if (freed < target && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+						freed += buffer::YaapSharedSegmentArenaEvictPublished(
+							ctx.dsa, buffer_budget, ctx.control->shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, target - freed);
+				}
+				if (freed > 0) {
+					empty_retries = 0;
+					continue;
+				}
+				if (++empty_retries >= 100)
+					elog(ERROR, "pg_yaap: hybrid input chunk exceeds query memory limit");
+				pg_usleep(200L);
+			}
+			chunk_charged_bytes = need;
 			stream_chunk = std::make_unique<PipelineChunk>();
 		}
 		initial_spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
@@ -1301,7 +1328,10 @@ void CopyHybridInputRow(ExecCtx &ctx, PhysicalHashJoin &join, HybridProbeState &
                         const TupleDataLayout *layout, const PipelineChunk &in,
                         uint16_t row, PipelineChunk &out) {
 	const uint16_t dst = out.count;
-	for (uint8_t slot = 0; slot < 16; ++slot) out.nulls[slot][dst] = in.nulls[slot][row];
+	const uint16_t max_null_slots = in.nulls.max_slot_count;
+	for (uint16_t slot = 0; slot < max_null_slots; ++slot)
+		if (in.nulls.has_slot(slot))
+			out.nulls[slot][dst] = in.nulls[slot][row];
 	for (uint16_t i = 0; i < layout->column_count; ++i) {
 		const auto &col = layout->columns[i];
 		const uint8_t slot = col.src_col_idx;
@@ -1370,8 +1400,12 @@ std::unique_ptr<GlobalSinkState> PhysicalHashJoinProbe::GetGlobalSinkState(ExecC
 		p->layout_dp = YaapDsaAllocate(ctx.dsa, sizeof(TupleDataLayout));
 		auto *layout = static_cast<TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
 		*layout = *input_layout;
-		p->null_offset = layout->row_width;
-		layout->row_width += 16;
+		if (layout->validity_width == 0) {
+			p->null_offset = layout->row_width;
+			layout->row_width += 16;
+		} else {
+			p->null_offset = 0;
+		}
 		p->budget = std::min(Budget(ctx)->hard_limit / 2u, Budget(ctx)->soft_limit);
 		StoreSharedPayloadOnDescriptor(this, dp);
 		global->payload = p;
@@ -1454,6 +1488,24 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 			Spill(ctx, victim.arena_dp, segment, spill);
 			--local.active_tails;
 		}
+		if (needs_segment && ctx.control != nullptr) {
+			auto *budget = Budget(ctx);
+			if (buffer::YaapBufferResidentBytes(budget) + allocation_headroom > budget->hard_limit) {
+				uint64_t freed = 0;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+					freed += buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, budget, ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom);
+				if (freed < allocation_headroom && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+					freed += buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, budget, ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+				if (freed < allocation_headroom && DsaPointerIsValid(writer.arena_dp))
+					(void) buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, budget, writer.arena_dp,
+						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+			}
+		}
 		buffer::YaapSegmentedRowHandle handle;
 		TupleDataCollection *tdc = nullptr;
 		uint8_t *row = nullptr;
@@ -1462,8 +1514,10 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 		if (needs_segment) ++local.active_tails;
 		local.last_used[part] = ++local.clock;
 		ScatterGroupOnly(global.layout, tdc, row, in, row_idx);
-		for (uint32_t slot = 0; slot < 16; ++slot)
-			row[global.payload->null_offset + slot] = in.nulls[slot][row_idx];
+		if (global.layout->validity_width == 0) {
+			for (uint32_t slot = 0; slot < 16; ++slot)
+				row[global.payload->null_offset + slot] = in.nulls[slot][row_idx];
+		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

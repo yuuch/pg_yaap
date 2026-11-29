@@ -149,6 +149,65 @@ LowerProjectionNumericCompare(const BoundFunctionExpression *func,
 	else if (func->function_name == "<>" || func->function_name == "!=") { const_op = ProjectOp::INT64_NE_VAR_CONST; var_op = ProjectOp::INT64_NE_VAR_VAR; }
 	else return false;
 
+	auto unwrap_date_or_cast = [](const Expression *e) -> const Expression *
+	{
+		while (e != nullptr)
+		{
+			e = UnwrapTransparentCastExpr(e);
+			const auto *fn = dynamic_cast<const BoundFunctionExpression *>(e);
+			if (fn != nullptr && fn->children.size() == 1 && fn->function_name == "date")
+			{
+				e = fn->children[0].get();
+				continue;
+			}
+			break;
+		}
+		return e;
+	};
+	auto flip_const_op = [](ProjectOp op) -> ProjectOp
+	{
+		switch (op)
+		{
+			case ProjectOp::INT64_LT_VAR_CONST: return ProjectOp::INT64_GT_VAR_CONST;
+			case ProjectOp::INT64_LE_VAR_CONST: return ProjectOp::INT64_GE_VAR_CONST;
+			case ProjectOp::INT64_GE_VAR_CONST: return ProjectOp::INT64_LE_VAR_CONST;
+			case ProjectOp::INT64_GT_VAR_CONST: return ProjectOp::INT64_LT_VAR_CONST;
+			default: return op;
+		}
+	};
+	auto try_lower_date_cmp = [&](const Expression *col_side, const Expression *const_side, ProjectOp op) -> bool
+	{
+		const auto *dcol_expr = dynamic_cast<const BoundColumnRefExpression *>(unwrap_date_or_cast(col_side));
+		if (dcol_expr == nullptr)
+			return false;
+		ColumnRef ref{};
+		const ColumnSchema *col = nullptr;
+		if (!LookupBindingColumn(dcol_expr->binding, cols, schema, ref, col) || col == nullptr)
+			return false;
+		if (col->decode_kind != ColumnDecodeKind::INT32_DATE &&
+			!(col->decode_kind == ColumnDecodeKind::INT64_INT8 && col->type_oid == DATEOID))
+			return false;
+		DateADT date_val = 0;
+		if (!EvaluateDateExpression(const_side, date_val))
+			return false;
+		uint8_t input_slot = col->chunk_slot;
+		if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
+		{
+			if (next_slot >= kDataChunkMaxSlots)
+				return false;
+			input_slot = next_slot++;
+			steps.push_back(ProjectStep{ProjectOp::INT32_TO_INT64_VAR, col->chunk_slot, 0, input_slot, 0});
+		}
+		if (next_slot >= kDataChunkMaxSlots)
+			return false;
+		out_slot = next_slot++;
+		steps.push_back(ProjectStep{op, input_slot, 0, out_slot, static_cast<int64_t>(date_val)});
+		return true;
+	};
+	if (try_lower_date_cmp(func->children[0].get(), func->children[1].get(), const_op) ||
+		try_lower_date_cmp(func->children[1].get(), func->children[0].get(), flip_const_op(const_op)))
+		return true;
+
 	const auto *lhs_col = dynamic_cast<const BoundColumnRefExpression *>(UnwrapTransparentCastExpr(func->children[0].get()));
 	const auto *rhs_const = dynamic_cast<const BoundConstantExpression *>(UnwrapTransparentCastExpr(func->children[1].get()));
 	if (lhs_col != nullptr && rhs_const != nullptr && !rhs_const->is_null)
@@ -559,26 +618,44 @@ LowerOptimizerBoolExpr(const Expression *expr,
 		steps.push_back(ProjectStep{ProjectOp::BOOL_NOT_VAR, child_slot, 0, out_slot, 0});
 		return true;
 	}
+	const uint8_t base_slot = next_slot;
 	uint8_t left_slot = 0;
 	if (!LowerOptimizerBoolExpr(conj->children[0].get(), steps, string_consts, next_slot, cols, schema, left_slot))
 		return false;
+	if (conj->children.size() == 1)
+	{
+		out_slot = left_slot;
+		return true;
+	}
+	uint8_t acc_slot = left_slot;
+	if (acc_slot < base_slot)
+	{
+		if (next_slot >= kDataChunkMaxSlots)
+			return false;
+		acc_slot = next_slot++;
+		steps.push_back(ProjectStep{ProjectOp::COPY_VAR, left_slot, 0, acc_slot, 0});
+	}
+	else if (acc_slot != base_slot)
+	{
+		steps.push_back(ProjectStep{ProjectOp::COPY_VAR, left_slot, 0, base_slot, 0});
+		acc_slot = base_slot;
+	}
+	const uint8_t scratch_slot = static_cast<uint8_t>(acc_slot + 1);
 	for (size_t i = 1; i < conj->children.size(); ++i)
 	{
+		next_slot = scratch_slot;
 		uint8_t right_slot = 0;
 		if (!LowerOptimizerBoolExpr(conj->children[i].get(), steps, string_consts, next_slot, cols, schema, right_slot))
 			return false;
-		if (next_slot >= kDataChunkMaxSlots)
-			return false;
-		out_slot = next_slot++;
 		steps.push_back(ProjectStep{
 			conj->bool_expr_type == AND_EXPR ? ProjectOp::BOOL_AND_VAR_VAR : ProjectOp::BOOL_OR_VAR_VAR,
-			left_slot,
+			acc_slot,
 			right_slot,
-			out_slot,
+			acc_slot,
 			0});
-		left_slot = out_slot;
 	}
-	out_slot = left_slot;
+	next_slot = scratch_slot;
+	out_slot = acc_slot;
 	return true;
 }
 
@@ -859,10 +936,46 @@ LowerProjectionStringExpr(const Expression *expr,
 	if ((func->function_name == "||" || pg_strcasecmp(func->function_name.c_str(), "textcat") == 0) &&
 		func->children.size() == 2)
 	{
+		auto expr_is_bpchar = [&](auto &&self, const Expression *e) -> bool {
+			if (e == nullptr)
+				return false;
+			if (const auto *col_e = dynamic_cast<const BoundColumnRefExpression *>(e))
+			{
+				ColumnRef r{};
+				const ColumnSchema *c = nullptr;
+				return LookupBindingColumn(col_e->binding, cols, schema, r, c) && c != nullptr && c->type_oid == BPCHAROID;
+			}
+			if (const auto *fn_e = dynamic_cast<const BoundFunctionExpression *>(e))
+			{
+				if (fn_e->children.size() == 1 && IsTransparentCastFunctionName(fn_e->function_name))
+					return self(self, fn_e->children[0].get());
+				if (pg_strcasecmp(fn_e->function_name.c_str(), "coalesce") == 0 && !fn_e->children.empty())
+					return self(self, fn_e->children[0].get());
+			}
+			return false;
+		};
 		uint8_t lhs_slot = 0, rhs_slot = 0;
-		if (!LowerStringOperand(func->children[0].get(), steps, &string_consts, next_slot, cols, schema, lhs_slot) ||
-			!LowerStringOperand(func->children[1].get(), steps, &string_consts, next_slot, cols, schema, rhs_slot) ||
-			next_slot >= kDataChunkMaxSlots)
+		bool lhs_bpchar = false, rhs_bpchar = false;
+		if (!LowerStringOperand(func->children[0].get(), steps, &string_consts, next_slot, cols, schema, lhs_slot, &lhs_bpchar) ||
+			!LowerStringOperand(func->children[1].get(), steps, &string_consts, next_slot, cols, schema, rhs_slot, &rhs_bpchar))
+			return rollback();
+		if (lhs_bpchar || expr_is_bpchar(expr_is_bpchar, func->children[0].get()))
+		{
+			if (next_slot >= kDataChunkMaxSlots)
+				return rollback();
+			const uint8_t trimmed = next_slot++;
+			steps.push_back(ProjectStep{ProjectOp::STRING_BTRIM, lhs_slot, 2, trimmed, static_cast<int64_t>(0xFFFFFFFFu)});
+			lhs_slot = trimmed;
+		}
+		if (rhs_bpchar || expr_is_bpchar(expr_is_bpchar, func->children[1].get()))
+		{
+			if (next_slot >= kDataChunkMaxSlots)
+				return rollback();
+			const uint8_t trimmed = next_slot++;
+			steps.push_back(ProjectStep{ProjectOp::STRING_BTRIM, rhs_slot, 2, trimmed, static_cast<int64_t>(0xFFFFFFFFu)});
+			rhs_slot = trimmed;
+		}
+		if (next_slot >= kDataChunkMaxSlots)
 			return rollback();
 		out_slot = next_slot++;
 		steps.push_back(ProjectStep{ProjectOp::STRING_CONCAT, lhs_slot, rhs_slot, out_slot, 0});
@@ -1295,10 +1408,27 @@ LowerNumericBinaryExpr(const BoundFunctionExpression *func,
 		if (!LowerOptimizerExpr(lhs, steps, next_slot, cols, schema, cache, lhs_scale, lhs_slot, true, string_consts) ||
 			!LowerOptimizerExpr(rhs, steps, next_slot, cols, schema, cache, rhs_scale, rhs_slot, true, string_consts))
 			return false;
+		const Oid op_rettype = OidIsValid(func->op_oid) ? get_op_rettype(func->op_oid) : InvalidOid;
+		if ((op_rettype == INT2OID || op_rettype == INT4OID || op_rettype == INT8OID) &&
+			lhs_scale == 0 && rhs_scale == 0)
+		{
+			if (next_slot >= kDataChunkMaxSlots)
+				return false;
+			out_scale = 0;
+			out_slot = next_slot++;
+			steps.push_back(ProjectStep{ProjectOp::NUMERIC_DIV_VAR_VAR, lhs_slot, rhs_slot, out_slot, 1});
+			return true;
+		}
 		int64_t factor = 0;
-		out_scale = (lhs_const != nullptr || rhs_const != nullptr)
-			? std::max<int8_t>(kProjectionConstDivisionScale, std::max(lhs_scale, rhs_scale))
-			: kProjectionDivisionScale;
+		int desired_scale = (lhs_const != nullptr || rhs_const != nullptr)
+			? static_cast<int>(std::max<int8_t>(kProjectionConstDivisionScale, std::max(lhs_scale, rhs_scale)))
+			: static_cast<int>(kProjectionDivisionScale);
+		const int max_scale = 18 + static_cast<int>(lhs_scale) - static_cast<int>(rhs_scale);
+		if (desired_scale > max_scale)
+			desired_scale = max_scale;
+		if (desired_scale < 0)
+			return false;
+		out_scale = static_cast<int8_t>(desired_scale);
 		if (!Pow10Int64(static_cast<int>(out_scale) + static_cast<int>(rhs_scale) - static_cast<int>(lhs_scale), factor) ||
 			next_slot >= kDataChunkMaxSlots)
 			return false;
@@ -1506,6 +1636,13 @@ LowerCaseExpr(const BoundFunctionExpression *func,
 	}
 
 	/* General multi-branch CASE: lower conditions, THEN values, ELSE, align scales, fold right-to-left. */
+	Oid case_oid = InvalidOid;
+	int32 case_typmod = -1;
+	int8_t case_inferred_scale = 0;
+	const bool is_string_case =
+		InferProjectionExprSchema(func, cols, schema, case_oid, case_typmod, case_inferred_scale) &&
+		(case_oid == TEXTOID || case_oid == VARCHAROID || case_oid == BPCHAROID);
+
 	std::vector<uint8_t> cond_slots(when_nodes.size());
 	std::vector<uint8_t> then_slots(when_nodes.size());
 	std::vector<int8_t> then_scales(when_nodes.size());
@@ -1523,9 +1660,9 @@ LowerCaseExpr(const BoundFunctionExpression *func,
 			if (!LowerOptimizerBoolExpr(when_nodes[i]->children[0].get(), steps, string_consts, next_slot, cols, schema, cond_slots[i]))
 				return false;
 		}
-		if (!LowerOptimizerExpr(when_nodes[i]->children[1].get(), steps, next_slot, cols, schema, cache, then_scales[i], then_slots[i], true, string_consts))
+		if (!LowerOptimizerExpr(when_nodes[i]->children[1].get(), steps, next_slot, cols, schema, cache, then_scales[i], then_slots[i], !is_string_case, string_consts))
 			return false;
-		if (then_scales[i] > max_scale)
+		if (!is_string_case && then_scales[i] > max_scale)
 			max_scale = then_scales[i];
 	}
 
@@ -1540,26 +1677,29 @@ LowerCaseExpr(const BoundFunctionExpression *func,
 	}
 	else
 	{
-		if (!LowerOptimizerExpr(else_expr, steps, next_slot, cols, schema, cache, else_scale, cur_slot, true, string_consts))
+		if (!LowerOptimizerExpr(else_expr, steps, next_slot, cols, schema, cache, else_scale, cur_slot, !is_string_case, string_consts))
 			return false;
-		if (else_scale > max_scale)
+		if (!is_string_case && else_scale > max_scale)
 			max_scale = else_scale;
 	}
 
-	if (else_expr != nullptr && !AppendScaleProjectStep(cur_slot, else_scale, max_scale, steps, next_slot, cur_slot))
+	if (!is_string_case && else_expr != nullptr && !AppendScaleProjectStep(cur_slot, else_scale, max_scale, steps, next_slot, cur_slot))
 		return false;
 
 	for (size_t i = when_nodes.size(); i-- > 0;)
 	{
 		uint8_t aligned_then = then_slots[i];
-		if (!AppendScaleProjectStep(then_slots[i], then_scales[i], max_scale, steps, next_slot, aligned_then) ||
-			next_slot >= kDataChunkMaxSlots)
+		if (!is_string_case && !AppendScaleProjectStep(then_slots[i], then_scales[i], max_scale, steps, next_slot, aligned_then))
+			return false;
+		if (next_slot >= kDataChunkMaxSlots)
 			return false;
 		const uint8_t dst = next_slot++;
-		steps.push_back(ProjectStep{ProjectOp::NUMERIC_CASE_ELSE_VAR, cond_slots[i], aligned_then, dst, cur_slot});
+		steps.push_back(ProjectStep{
+			is_string_case ? ProjectOp::STRING_CASE_ELSE_VAR : ProjectOp::NUMERIC_CASE_ELSE_VAR,
+			cond_slots[i], aligned_then, dst, cur_slot});
 		cur_slot = dst;
 	}
-	out_scale = max_scale;
+	out_scale = is_string_case ? 0 : max_scale;
 	out_slot = cur_slot;
 	return true;
 }
@@ -1620,10 +1760,48 @@ LowerOptimizerExpr(const Expression *expr,
 	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
 	if (func->children.size() == 1 && IsTransparentCastFunctionName(func->function_name))
 	{
-		const bool cast_to_int64 = require_int64_slot ||
-			func->function_name == "int8" || func->function_name == "numeric" ||
+		const bool is_int_cast =
+			func->function_name == "int2" || func->function_name == "int4" || func->function_name == "int8";
+		const bool cast_to_int64 = require_int64_slot || is_int_cast ||
+			func->function_name == "numeric" ||
 			func->function_name == "float8" || func->function_name == "float4";
-		return LowerOptimizerExpr(func->children[0].get(), steps, next_slot, cols, schema, cache, out_scale, out_slot, cast_to_int64, string_consts);
+		int8_t child_scale = 0;
+		uint8_t child_slot = 0;
+		if (!LowerOptimizerExpr(func->children[0].get(), steps, next_slot, cols, schema, cache, child_scale, child_slot, cast_to_int64, string_consts))
+			return false;
+		if (is_int_cast && child_scale > 0)
+		{
+			if (!AppendScaleProjectStep(child_slot, child_scale, 0, steps, next_slot, out_slot))
+				return false;
+			out_scale = 0;
+			return true;
+		}
+		out_scale = child_scale;
+		out_slot = child_slot;
+		return true;
+	}
+	if (func->function_name == "numeric" && func->children.size() == 2)
+	{
+		int64_t typmod_val = -1;
+		const auto *tm_const = dynamic_cast<const BoundConstantExpression *>(func->children[1].get());
+		if (tm_const != nullptr && !tm_const->is_null && TryParseInt64Const(tm_const, typmod_val))
+		{
+			int8_t child_scale = 0;
+			uint8_t child_slot = 0;
+			if (LowerOptimizerExpr(func->children[0].get(), steps, next_slot, cols, schema, cache, child_scale, child_slot, true, string_consts))
+			{
+				const int32 tm = static_cast<int32>(typmod_val);
+				const int8_t target_scale = (tm >= VARHDRSZ)
+					? static_cast<int8_t>(ExtractNumericTypmodScale(tm))
+					: child_scale;
+				if (AppendScaleProjectStep(child_slot, child_scale, target_scale, steps, next_slot, out_slot))
+				{
+					out_scale = target_scale;
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 	if (LowerExtractYearExpr(func, steps, next_slot, cols, schema, out_scale, out_slot) ||
 		LowerStringLengthExpr(func, steps, string_consts, next_slot, cols, schema, out_scale, out_slot) ||
@@ -1664,8 +1842,8 @@ InferProjectionExprSchema(const Expression *expr,
 		const auto *constant = static_cast<const BoundConstantExpression *>(expr);
 		if (constant->is_null)
 		{
-			out_type_oid = INT8OID;
-			out_typmod = -1;
+			out_type_oid = (constant->type_oid != InvalidOid) ? static_cast<Oid>(constant->type_oid) : INT8OID;
+			out_typmod = constant->typmod;
 			out_scale = 0;
 			return true;
 		}
@@ -1725,6 +1903,25 @@ InferProjectionExprSchema(const Expression *expr,
 	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
 	if (func->children.size() == 1 && IsTransparentCastFunctionName(func->function_name))
 		return InferProjectionExprSchema(func->children[0].get(), cols, schema, out_type_oid, out_typmod, out_scale);
+	if (func->function_name == "numeric" && func->children.size() == 2)
+	{
+		Oid inner_oid = InvalidOid;
+		int32 inner_typmod = -1;
+		int8_t inner_scale = 0;
+		int64_t typmod_val = -1;
+		const auto *tm_const = dynamic_cast<const BoundConstantExpression *>(func->children[1].get());
+		if (tm_const != nullptr && !tm_const->is_null && TryParseInt64Const(tm_const, typmod_val) &&
+			InferProjectionExprSchema(func->children[0].get(), cols, schema, inner_oid, inner_typmod, inner_scale))
+		{
+			out_type_oid = NUMERICOID;
+			out_typmod = static_cast<int32>(typmod_val);
+			out_scale = (out_typmod >= VARHDRSZ)
+				? static_cast<int8_t>(ExtractNumericTypmodScale(out_typmod))
+				: inner_scale;
+			return true;
+		}
+		return false;
+	}
 	if (func->function_name == "case")
 	{
 		if (func->children.empty())
@@ -1945,7 +2142,18 @@ InferProjectionExprSchema(const Expression *expr,
 		if (func->function_name == "*")
 			out_scale = static_cast<int8_t>(lhs_scale + rhs_scale);
 		else if (func->function_name == "/")
-			out_scale = kProjectionDivisionScale;
+		{
+			const bool has_const =
+				dynamic_cast<const BoundConstantExpression *>(UnwrapTransparentCastExpr(func->children[0].get())) != nullptr ||
+				dynamic_cast<const BoundConstantExpression *>(UnwrapTransparentCastExpr(func->children[1].get())) != nullptr;
+			int desired_scale = has_const
+				? static_cast<int>(std::max<int8_t>(kProjectionConstDivisionScale, std::max(lhs_scale, rhs_scale)))
+				: static_cast<int>(kProjectionDivisionScale);
+			const int max_scale = 18 + static_cast<int>(lhs_scale) - static_cast<int>(rhs_scale);
+			if (desired_scale > max_scale)
+				desired_scale = max_scale;
+			out_scale = static_cast<int8_t>(desired_scale > 0 ? desired_scale : 0);
+		}
 		else
 			out_scale = static_cast<int8_t>(Max(lhs_scale, rhs_scale));
 		return true;
@@ -2199,9 +2407,13 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 				 arg != nullptr ? static_cast<int>(arg->type) : -1);
 		out_kind = intlike_expr ? TdcAggKind::SUM_INT64 : TdcAggKind::SUM_NUMERIC;
 	}
-	else if (pg_strcasecmp(agg->function_name.c_str(), "avg") == 0)
+	else if (pg_strcasecmp(agg->function_name.c_str(), "avg") == 0 ||
+			 pg_strcasecmp(agg->function_name.c_str(), "stddev_samp") == 0 ||
+			 pg_strcasecmp(agg->function_name.c_str(), "stddev") == 0)
 	{
-		out_kind = TdcAggKind::AVG_NUMERIC;
+		out_kind = (pg_strcasecmp(agg->function_name.c_str(), "avg") == 0)
+			? TdcAggKind::AVG_NUMERIC
+			: TdcAggKind::STDDEV_SAMP;
 		if (is_bare_ref && bare_col != nullptr && bare_col->decode_kind == ColumnDecodeKind::INT32_INT4)
 		{
 			if (next_int64_slot >= kDataChunkMaxSlots)
@@ -2323,7 +2535,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			return false;
 		}
 		out_desc.input_col_idx = bare_col->chunk_slot;
-		out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC) ? static_cast<int16_t>(scale + kAvgNumericExtraScale) : scale;
+		out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC || out_kind == TdcAggKind::STDDEV_SAMP)
+			? static_cast<int16_t>(scale + kAvgNumericExtraScale) : scale;
 		return true;
 	}
 
@@ -2332,13 +2545,13 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	if (LookupCachedOptimizerExpr(arg, &materialized_exprs, lowered_scale, lowered_slot))
 	{
 		out_desc.input_col_idx = lowered_slot;
-		out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC) ? static_cast<int16_t>(lowered_scale + kAvgNumericExtraScale) : lowered_scale;
+		out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC || out_kind == TdcAggKind::STDDEV_SAMP)
+			? static_cast<int16_t>(lowered_scale + kAvgNumericExtraScale) : lowered_scale;
 		return true;
 	}
 
 	const uint16_t first_step_idx = static_cast<uint16_t>(project_steps.size());
-	if (!LowerOptimizerExpr(arg, project_steps, next_int64_slot, cols, schema, &materialized_exprs, lowered_scale, lowered_slot, true, &project_string_consts) ||
-		project_steps.size() == first_step_idx)
+	if (!LowerOptimizerExpr(arg, project_steps, next_int64_slot, cols, schema, &materialized_exprs, lowered_scale, lowered_slot, true, &project_string_consts))
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
@@ -2349,15 +2562,19 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 				 project_steps.size());
 		return false;
 	}
-	project_exprs.push_back(ProjectExprDesc{
-		first_step_idx,
-		static_cast<uint16_t>(project_steps.size() - first_step_idx),
-		lowered_slot,
-		lowered_scale,
-		0});
-	materialized_exprs.push_back(MaterializedOptExpr{arg, lowered_scale, lowered_slot});
+	if (project_steps.size() > first_step_idx)
+	{
+		project_exprs.push_back(ProjectExprDesc{
+			first_step_idx,
+			static_cast<uint16_t>(project_steps.size() - first_step_idx),
+			lowered_slot,
+			lowered_scale,
+			0});
+		materialized_exprs.push_back(MaterializedOptExpr{arg, lowered_scale, lowered_slot});
+	}
 	out_desc.input_col_idx = lowered_slot;
-	out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC) ? static_cast<int16_t>(lowered_scale + kAvgNumericExtraScale) : lowered_scale;
+	out_numeric_scale = (out_kind == TdcAggKind::AVG_NUMERIC || out_kind == TdcAggKind::STDDEV_SAMP)
+		? static_cast<int16_t>(lowered_scale + kAvgNumericExtraScale) : lowered_scale;
 	return true;
 }
 
@@ -2436,6 +2653,7 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 			}
 			case TdcAggKind::SUM_NUMERIC:
 			case TdcAggKind::AVG_NUMERIC:
+			case TdcAggKind::STDDEV_SAMP:
 				cs.type_oid = NUMERICOID;
 				cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
 				cs.typlen = -1;

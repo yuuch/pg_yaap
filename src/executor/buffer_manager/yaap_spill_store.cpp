@@ -13,6 +13,9 @@ extern "C" {
 
 #include "buffer_manager/yaap_spill_store.hpp"
 
+#include <atomic>
+#include <unistd.h>
+
 namespace pg_yaap {
 namespace buffer {
 
@@ -32,8 +35,11 @@ YaapSpillStore::AttachSharedFileSet(SharedFileSet *fileset, const char *file_pre
 	if (HasOpenStorage())
 		ereport(ERROR, (errmsg("pg_yaap: cannot attach SharedFileSet after spill storage creation")));
 	shared_fileset_ = fileset;
-	if (file_prefix != nullptr && file_prefix[0] != '\0')
-		std::snprintf(shared_file_name_, sizeof(shared_file_name_), "%s", file_prefix);
+	/* Generate a process-unique spill filename lazily in EnsureSharedFile()
+	 * unless SetSharedFileName() explicitly overrides it.  Callers may pass
+	 * static or per-task prefixes that collide across tasks or operators. */
+	(void) file_prefix;
+	shared_file_name_[0] = '\0';
 }
 
 void
@@ -108,7 +114,13 @@ YaapSpillStore::EnsureSharedFile()
 	if (shared_fileset_ == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: shared spill store missing SharedFileSet")));
 	if (shared_file_name_[0] == '\0')
-		std::snprintf(shared_file_name_, sizeof(shared_file_name_), "pg_yaap_spill_%p", this);
+	{
+		static std::atomic<uint64_t> s_spill_file_seq{0};
+		const uint64_t seq = s_spill_file_seq.fetch_add(1, std::memory_order_relaxed);
+		std::snprintf(shared_file_name_, sizeof(shared_file_name_), "pg_yaap_spill_%d_%llu",
+			static_cast<int>(getpid()),
+			static_cast<unsigned long long>(seq));
+	}
 	shared_file_ = FileSetCreate(&shared_fileset_->fs, shared_file_name_);
 	if (shared_file_ <= 0)
 		ereport(ERROR, (errmsg("pg_yaap: failed to create shared spill file")));

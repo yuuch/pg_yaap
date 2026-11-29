@@ -29,7 +29,7 @@ bool IsReorderableJoinNode(LogicalOperator* op) {
         return false;
     }
     auto* join = static_cast<LogicalComparisonJoin*>(op);
-    return !join->dependent && (join->join_type == JOIN_INNER || IsSemiOrAntiJoinType(join->join_type));
+    return !join->dependent && !join->null_keys_match && (join->join_type == JOIN_INNER || IsSemiOrAntiJoinType(join->join_type));
 }
 
 void RecomputeBinaryOperatorCardinality(LogicalOperator* plan) {
@@ -116,6 +116,12 @@ bool JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator* op) {
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_GET:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+        case LogicalOperatorType::LOGICAL_SET_OPERATION:
+        case LogicalOperatorType::LOGICAL_CTE_REF:
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+        case LogicalOperatorType::LOGICAL_WINDOW:
             return true;
         case LogicalOperatorType::LOGICAL_FILTER:
         case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -223,6 +229,11 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 		return;
 	}
 
+    for (auto& child : plan->children) {
+        if (child) {
+            child = Rewrite(std::move(child));
+        }
+    }
     std::set<size_t> output_tables;
     CollectOutputTables(plan.get(), output_tables);
     RelationStatisticsHelper statistics_helper;

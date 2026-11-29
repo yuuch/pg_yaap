@@ -30,6 +30,7 @@ private:
     bool EmitCSG(uint64_t node);
     bool EnumerateCSGRecursive(uint64_t node, uint64_t exclusion);
     bool SolveJoinOrderExactly();
+    bool SolveJoinOrderApproximately();
     size_t HighestRelationIndex(uint64_t mask) const;
     uint64_t LowerRelationsMask(size_t upper_bound) const;
     uint64_t MaskFromRelations(const std::vector<size_t>& relations) const;

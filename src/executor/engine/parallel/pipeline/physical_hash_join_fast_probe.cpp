@@ -51,7 +51,8 @@ ColumnDecodeKindToTdcKind(ColumnDecodeKind decode_kind, TdcColumnKind &out_kind)
 static inline const TdcColumnDesc *
 FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 			     uint8_t input_chunk_slot,
-			     ColumnDecodeKind decode_kind)
+			     ColumnDecodeKind decode_kind,
+			     uint16_t *out_col_idx = nullptr)
 {
 	TdcColumnKind expected_kind;
 	if (!ColumnDecodeKindToTdcKind(decode_kind, expected_kind))
@@ -64,7 +65,11 @@ FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 			(col.kind == expected_kind ||
 			 (decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
 			  col.kind == TdcColumnKind::INT128)))
+		{
+			if (out_col_idx != nullptr)
+				*out_col_idx = col_idx;
 			return &col;
+		}
 	}
 	return nullptr;
 }
@@ -107,7 +112,9 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 					}
 				}
-				else if (right_row == nullptr)
+				else if (right_row == nullptr ||
+					(desc.right_layout != nullptr && desc.right_col_idx != UINT16_MAX &&
+					 TupleDataLayoutColumnIsNull(desc.right_layout, right_row, desc.right_col_idx)))
 				{
 					out.int32_columns[desc.output_chunk_slot][out_row_idx] = 0;
 					out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
@@ -141,9 +148,13 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 					}
 				}
-				else if (right_row == nullptr)
+				else if (right_row == nullptr ||
+					(desc.right_layout != nullptr && desc.right_col_idx != UINT16_MAX &&
+					 TupleDataLayoutColumnIsNull(desc.right_layout, right_row, desc.right_col_idx)))
 				{
 					out.int64_columns[desc.output_chunk_slot][out_row_idx] = 0;
+					if (out.has_wide128(desc.output_chunk_slot))
+						out.set_wide128(desc.output_chunk_slot, out_row_idx, WideIntFromInt64(0));
 					out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 				}
 				else if (desc.right_col->kind == TdcColumnKind::INT128)
@@ -177,7 +188,9 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 					}
 				}
-				else if (right_row == nullptr)
+				else if (right_row == nullptr ||
+					(desc.right_layout != nullptr && desc.right_col_idx != UINT16_MAX &&
+					 TupleDataLayoutColumnIsNull(desc.right_layout, right_row, desc.right_col_idx)))
 				{
 					out.double_columns[desc.output_chunk_slot][out_row_idx] = 0;
 					out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
@@ -195,12 +208,19 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 				{
 					if (left_chunk != nullptr)
 					{
-						const VecStringRef src = left_chunk->get_string_ref(desc.input_chunk_slot, left_row_idx);
-					const char *ptr = left_chunk->get_string_ptr(desc.input_chunk_slot, left_row_idx);
-					out.string_columns[desc.output_chunk_slot][out_row_idx] =
-							out.store_string_bytes(ptr, src.len);
-						out.nulls[desc.output_chunk_slot][out_row_idx] =
-							left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+						const uint8_t is_null = left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+						out.nulls[desc.output_chunk_slot][out_row_idx] = is_null;
+						if (is_null != 0)
+						{
+							out.string_columns[desc.output_chunk_slot][out_row_idx] = VecStringRef{0, 0, 0};
+						}
+						else
+						{
+							const VecStringRef src = left_chunk->get_string_ref(desc.input_chunk_slot, left_row_idx);
+							const char *ptr = left_chunk->get_string_ptr(desc.input_chunk_slot, left_row_idx);
+							out.string_columns[desc.output_chunk_slot][out_row_idx] =
+								out.store_string_bytes(ptr, src.len);
+						}
 					}
 					else
 					{
@@ -208,7 +228,9 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 					}
 				}
-				else if (right_row == nullptr)
+				else if (right_row == nullptr ||
+					(desc.right_layout != nullptr && desc.right_col_idx != UINT16_MAX &&
+					 TupleDataLayoutColumnIsNull(desc.right_layout, right_row, desc.right_col_idx)))
 				{
 					out.nulls[desc.output_chunk_slot][out_row_idx] = 1;
 					out.string_columns[desc.output_chunk_slot][out_row_idx] = VecStringRef{0, 0, 0};
@@ -269,10 +291,14 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		}
 		if (output_columns[i].side == HashJoinOutputSide::RIGHT)
 		{
+			uint16_t right_col_idx = UINT16_MAX;
 			state.resolved_output_columns[i].right_col =
 				FindRightColumnBySlotAndKind(build_row_layout,
 					output_columns[i].input_chunk_slot,
-					output_columns[i].decode_kind);
+					output_columns[i].decode_kind,
+					&right_col_idx);
+			state.resolved_output_columns[i].right_col_idx = right_col_idx;
+			state.resolved_output_columns[i].right_layout = build_row_layout;
 			if (state.resolved_output_columns[i].right_col == nullptr)
 				elog(ERROR, "pg_yaap: hash join output column mapping missing right payload column");
 		}
@@ -289,7 +315,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	const TdcColumnDesc &build_col = build_key_layout->columns[0];
 	if (probe_col.kind != build_col.kind || probe_col.width != build_col.width)
 		return;
-	if (probe_col.src_col_idx >= 16)
+	if (probe_col.src_col_idx >= kDataChunkMaxSlots)
 		return;
 	if (probe_col.kind != TdcColumnKind::INT32 && probe_col.kind != TdcColumnKind::INT64)
 		return;
@@ -298,6 +324,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	state.probe_key_is_int32 = (probe_col.kind == TdcColumnKind::INT32);
 	state.probe_chunk_slot = static_cast<uint8_t>(probe_col.src_col_idx);
 	state.build_key_offset = build_col.offset;
+	state.build_key_layout = build_key_layout;
 }
 
 void
@@ -397,6 +424,9 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 				cursor.build_row_idx = links[cursor.build_row_idx];
 
 			const uint8_t *build_key_row = TupleDataCollectionGetRowConst(build_keys, build_row_idx);
+			if (state.build_key_layout != nullptr &&
+				TupleDataLayoutColumnIsNull(state.build_key_layout, build_key_row, 0))
+				continue;
 			const bool match = state.probe_key_is_int32
 				? ([&]() {
 					int32_t build_v;

@@ -511,6 +511,17 @@ std::unique_ptr<LogicalOperator> PushSelectiveSemiJoinsDown(
 	if (!FindSemiPushChild(*semi, *inner_op, projection, left_refs, push_child))
 		return plan;
 
+	/* Only push SEMI below INNER when the SEMI is at least as selective as the
+	 * INNER join (or INNER does not significantly filter the target child).
+	 * Otherwise, pushing a broad SEMI (e.g. TPC-DS Q14 cross_items) below a
+	 * highly selective dimension join (e.g. 1-month date_dim) probes the full
+	 * fact table unnecessarily. */
+	const size_t target_card = inner_op->children[push_child]->estimated_cardinality;
+	const size_t inner_card = inner_op->estimated_cardinality;
+	const size_t semi_card = semi->estimated_cardinality;
+	if (target_card > 0 && inner_card * 2 < target_card && semi_card * 2 >= inner_card)
+		return plan;
+
 	std::vector<std::unique_ptr<Expression>> rewritten_conditions;
 	rewritten_conditions.reserve(semi->conditions.size());
 	for (const auto &condition : semi->conditions) {
@@ -652,8 +663,8 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
         return result;
     }
 
-    if (relations.size() > 20) {
-        throw std::runtime_error("Join order DP currently supports up to 20 relations");
+    if (relations.size() > 63) {
+        throw std::runtime_error("Join order optimizer currently supports up to 63 relations");
     }
 
     std::vector<JoinCondition> join_conditions;
@@ -671,6 +682,50 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             condition.right_table_mask = right_table_mask;
             condition.left_relation_mask = TableMaskToRelationMask(left_table_mask, relations);
             condition.right_relation_mask = TableMaskToRelationMask(right_table_mask, relations);
+        }
+        /* Table-index bitmasks overflow once a complex query (e.g. multi-CTE/INTERSECT)
+         * allocates table_index >= 64.  Always derive relation masks directly from
+         * ReferencedRelationMask (indexed by relation_idx < 64) when needed. */
+        if (condition.left_relation_mask == 0 || condition.right_relation_mask == 0 ||
+            (condition.left_relation_mask & condition.right_relation_mask) != 0) {
+            std::function<bool(Expression*, uint64_t&, uint64_t&)> extract_rel_sides =
+                [&](Expression* expr, uint64_t& lrel, uint64_t& rrel) -> bool {
+                    if (!expr) return false;
+                    if (expr->type == ExpressionType::BOUND_FUNCTION) {
+                        auto* fn = static_cast<BoundFunctionExpression*>(expr);
+                        if (fn->children.size() != 2) return false;
+                        uint64_t m0 = ReferencedRelationMask(fn->children[0].get(), relations);
+                        uint64_t m1 = ReferencedRelationMask(fn->children[1].get(), relations);
+                        if (m0 == 0 || m1 == 0 || (m0 & m1) != 0) return false;
+                        lrel = m0;
+                        rrel = m1;
+                        return true;
+                    }
+                    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+                        auto* conj = static_cast<BoundConjunctionExpression*>(expr);
+                        if (conj->bool_expr_type != 0 || conj->children.empty()) return false;
+                        uint64_t agg_l = 0, agg_r = 0;
+                        bool init = false;
+                        for (auto& ch : conj->children) {
+                            uint64_t cl = 0, cr = 0;
+                            if (!extract_rel_sides(ch.get(), cl, cr)) return false;
+                            if (!init) { agg_l = cl; agg_r = cr; init = true; continue; }
+                            if ((cl & agg_r) == 0 && (cr & agg_l) == 0) { agg_l |= cl; agg_r |= cr; }
+                            else if ((cl & agg_l) == 0 && (cr & agg_r) == 0) { agg_l |= cr; agg_r |= cl; }
+                            else return false;
+                        }
+                        if (!init || agg_l == 0 || agg_r == 0 || (agg_l & agg_r) != 0) return false;
+                        lrel = agg_l;
+                        rrel = agg_r;
+                        return true;
+                    }
+                    return false;
+                };
+            uint64_t lrel = 0, rrel = 0;
+            if (extract_rel_sides(condition.expression.get(), lrel, rrel)) {
+                condition.left_relation_mask = lrel;
+                condition.right_relation_mask = rrel;
+            }
         }
 		join_conditions.push_back(
 			{std::move(condition.expression),

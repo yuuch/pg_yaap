@@ -164,6 +164,32 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr
         auto original_filter_count = filter->expressions.size();
         auto keep_filters = std::move(filter->expressions);
         SimplifyExistsStyleMarkJoinFilter(join_plan, keep_filters);
+        auto* join = static_cast<LogicalComparisonJoin*>(join_plan.get());
+        if (!keep_filters.empty() &&
+            join->children.size() == 2 &&
+            join->children[0] &&
+            join->join_type != JOIN_RIGHT &&
+            join->join_type != JOIN_FULL) {
+            std::set<size_t> left_tables;
+            CollectOutputTables(join->children[0].get(), left_tables);
+            std::vector<std::unique_ptr<Expression>> remaining_filters;
+            std::vector<std::unique_ptr<Expression>> push_left_filters;
+            for (auto& expression : keep_filters) {
+                std::set<size_t> referenced_tables;
+                CollectReferencedTables(expression.get(), referenced_tables);
+                if (!referenced_tables.empty() && IsSubset(referenced_tables, left_tables)) {
+                    push_left_filters.push_back(std::move(expression));
+                } else {
+                    remaining_filters.push_back(std::move(expression));
+                }
+            }
+            if (!push_left_filters.empty()) {
+                join->children[0] = NormalizeExistsStyleMarkFilters(
+                    MakeFilterNode(std::move(join->children[0]), std::move(push_left_filters)), changed);
+                MarkChanged(changed);
+            }
+            keep_filters = std::move(remaining_filters);
+        }
         if (JoinShapeChanged(before_shape, join_plan.get()) ||
             keep_filters.size() != original_filter_count) {
             MarkChanged(changed);
@@ -218,7 +244,7 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkJoins(std::unique_ptr<L
         return nullptr;
     }
     plan = NormalizeExistsStyleMarkFilters(std::move(plan), changed);
-    DisableMarkJoinConversionForConsumedMarkers(plan.get());
+    DisableMarkJoinConversionForConsumedMarkers(plan.get(), {}, false);
     return SimplifyExistsStyleMarkJoinsRecursively(std::move(plan), changed);
 }
 

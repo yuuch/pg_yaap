@@ -92,6 +92,7 @@ enum class TdcAggKind : uint8_t {
 	MAX_NUMERIC  = 9,
 	MIN_STRING   = 10,
 	MAX_STRING   = 11,
+	STDDEV_SAMP  = 12,
 };
 
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;

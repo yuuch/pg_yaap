@@ -716,10 +716,7 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 
 	std::vector<ColumnSchema> filter_schema = node.schema;
 	for (ColumnSchema &col : filter_schema)
-	{
-		if (col.src_attno <= 0)
-			col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
-	}
+		col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
 
 	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
 	if (!DsaPointerIsValid(input_schema_dp))
@@ -768,10 +765,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 
 	std::vector<ColumnSchema> filter_schema = node.schema;
 	for (ColumnSchema &col : filter_schema)
-	{
-		if (col.src_attno <= 0)
-			col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
-	}
+		col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
 
 	std::vector<std::unique_ptr<Expression>> rewritten_storage;
 	std::vector<Expression *> rewritten_filters;
@@ -1097,6 +1091,9 @@ EvaluateDateExpression(const Expression *expr, DateADT &out)
 	if (expr->type != ExpressionType::BOUND_FUNCTION)
 		return false;
 	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
+	if (func->children.size() == 1 &&
+		(func->function_name == "date" || IsTransparentCastFunctionName(func->function_name)))
+		return EvaluateDateExpression(func->children[0].get(), out);
 	if (func->children.size() != 2 || (func->function_name != "+" && func->function_name != "-"))
 		return false;
 	DateADT base = 0;

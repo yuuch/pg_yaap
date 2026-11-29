@@ -42,11 +42,11 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 {
 	switch (kind)
 	{
-		case TdcAggKind::SUM_INT64:    return 8;
+		case TdcAggKind::SUM_INT64:    return 16;
 		case TdcAggKind::COUNT_STAR:   return 8;
 		case TdcAggKind::COUNT_NONNULL:return 8;
 		case TdcAggKind::COUNT_DISTINCT_NONNULL:return 8;
-		case TdcAggKind::SUM_NUMERIC:  return 16;
+		case TdcAggKind::SUM_NUMERIC:  return 24;
 		case TdcAggKind::AVG_NUMERIC:  return 24;
 		case TdcAggKind::MIN_INT64:    return 8;
 		case TdcAggKind::MIN_NUMERIC:  return 8;
@@ -54,6 +54,7 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MAX_NUMERIC:  return 8;
 		case TdcAggKind::MIN_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::MAX_STRING:   return sizeof(VecStringRef);
+		case TdcAggKind::STDDEV_SAMP:  return 24;
 	}
 	elog(ERROR, "pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
 		 static_cast<unsigned>(kind));

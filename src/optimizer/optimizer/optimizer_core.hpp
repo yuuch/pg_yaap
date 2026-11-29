@@ -65,6 +65,7 @@ private:
     std::unique_ptr<LogicalOperator> PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_plan);
     std::unique_ptr<LogicalOperator> PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan);
     std::unique_ptr<LogicalOperator> PushIntoAggregate(std::unique_ptr<LogicalOperator> filter_plan);
+    std::unique_ptr<LogicalOperator> PushIntoSetOperation(std::unique_ptr<LogicalOperator> filter_plan);
     void CheckMarkToSemi(LogicalOperator* plan, std::set<size_t> table_bindings);
 
     void SplitConjunctions(std::vector<std::unique_ptr<Expression>>& expressions);
@@ -141,6 +142,7 @@ public:
 private:
     RelationStats Rewrite(LogicalOperator& plan);
     RelationStatisticsHelper statistics_helper_;
+    std::map<size_t, size_t> cte_cardinalities_;
 };
 
 class CommonSubplanElimination : public OptimizerRule {

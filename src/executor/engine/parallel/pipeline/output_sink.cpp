@@ -210,7 +210,9 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			const int16_t scale = layout_col != nullptr ? layout_col->numeric_scale : layout_agg->numeric_scale;
 			const bool is_wide = (layout_col != nullptr && layout_col->kind == TdcColumnKind::INT128) ||
 				(layout_agg != nullptr &&
-				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC || layout_agg->kind == TdcAggKind::AVG_NUMERIC));
+				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC ||
+				  layout_agg->kind == TdcAggKind::AVG_NUMERIC ||
+				  layout_agg->kind == TdcAggKind::STDDEV_SAMP));
 			Numeric num_val = nullptr;
 			if (is_wide)
 			{
@@ -1091,7 +1093,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 				slot->tts_isnull[c] = TupleDataLayoutColumnIsNull(layout, row, c);
 				slot->tts_values[c] = slot->tts_isnull[c]
 					? (Datum) 0 : EncodeColumnFromRow(col, layout, store, row);
-                if (TupleDescAttr(tupdesc_, c)->atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR) {
+                if (!slot->tts_isnull[c] && TupleDescAttr(tupdesc_, c)->atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR) {
                     BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
                     SET_VARSIZE(bp, VARHDRSZ + 1);
                     VARDATA(bp)[0] = DatumGetChar(slot->tts_values[c]);
@@ -1168,7 +1170,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 			 * bpcharsend which dereferences the Datum as a varlena pointer;
 			 * passing the raw byte segfaults. Wrap in a 1-char bpchar here. */
 			Oid atttypid = TupleDescAttr(tupdesc_, c)->atttypid;
-			if (atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR)
+			if (!slot->tts_isnull[c] && atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR)
 			{
 				char ch = (char) DatumGetChar(slot->tts_values[c]);
 				BpChar *bp = (BpChar *) palloc(VARHDRSZ + 1);
