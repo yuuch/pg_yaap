@@ -47,6 +47,7 @@ public:
 
 	PhysicalOperatorType type() const { return type_; }
 	const PgVector<std::unique_ptr<PhysicalOperator>> &children() const { return children_; }
+	std::unique_ptr<PhysicalOperator> TakeChild(size_t idx) { return std::move(children_[idx]); }
 
 	void AddChild(std::unique_ptr<PhysicalOperator> child) { children_.push_back(std::move(child)); }
 
