@@ -81,11 +81,13 @@ Scheduler details and worker coordination: [docs/pipeline_runtime.md](docs/pipel
 
 ## Benchmark
 
-Controlled runs on **Apple M4 Pro (14 cores, 24 GB RAM)** sharing the **same PostgreSQL 18.3 server configuration** (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, worker AIO, no secondary indexes; full setups and per-query tables in [docs/benchmark.md](docs/benchmark.md)):
+Controlled runs on **Apple M4 Pro (14 cores, 24 GB RAM)** sharing the **same PostgreSQL 18.3 server configuration** (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, worker AIO; full setups and per-query details in [docs/benchmark.md](docs/benchmark.md)):
+
+### TPC-H
 
 | Scale | Engine | Completed | Timeout / Fail | SQL Time (Completed) | Total (Timeout = Cap) | Setup / Policy |
 |---|---|---:|---:|---:|---:|---|
-| **SF10** | `pg_yaap` | **22 / 22** | 0 | **20.8 s** | **20.8 s** | `21.3 s` wall, 12 workers, `8GB` `memory_limit`, `30 s` cap |
+| **SF10** | `pg_yaap` | **22 / 22** | 0 | **20.8 s** | **20.8 s** | `21.3 s` wall, 12 workers, `8GB` `memory_limit`, `30 s` cap, no secondary indexes |
 | **SF10** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 63.3 s | 63.3 s | DuckDB `v2.0.1`, `8GB`, `8` PG scan workers / `2` threads, `30 s` cap |
 | **SF10** | PostgreSQL `18.3` | 19 / 22 | 3 TO | 56.0 s | 146.0 s+ | Native parallel (`12` workers); Q2, Q17, Q20 counted as `30 s` (`3 × 30 s`) |
 | **SF100** | `pg_yaap` | **22 / 22** | 0 | **432.6 s** | **432.6 s** | ~125 GB DB, 12 workers, `8GB`, `100 s` cap; **22/22 exact match** (`1.64×` vs DuckDB) |
@@ -99,6 +101,19 @@ Timed-out queries are billed at the `statement_timeout` cap (`30 s` at SF10, `10
 ![TPC-H SF10 per-query runtime comparison](imgs/comparison.svg)
 
 ![TPC-H SF100 per-query runtime comparison](imgs/comparison-sf100.svg)
+
+### TPC-DS
+
+All **99 TPC-DS queries (103 SQL statements)** on the same Apple M4 Pro host and PostgreSQL `18.3` instance (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, worker AIO):
+
+| Scale | Engine | Completed | Timeout / Fail | Shared Completed | All 103 Total | Setup / Policy |
+|---|---|---:|---:|---:|---:|---|
+| **SF10** | `pg_yaap` | **103 / 103** | 0 | **191.5 s** (`100`) | **204.5 s** | ~20 GB DB, 12 workers, `4GB` `memory_limit`, `120 s` cap; **`1.59×`** total / **`2.21×`** geomean (`82/100` faster) |
+| **SF10** | `pg_duckdb v1.2.2` | 100 / 103 | 1 TO / 2 Err | 304.6 s (`100`) | — | DuckDB `v2.0.1`, default scan (`4GB`, `2` workers / `2` threads); `q95` TO (`60 s`), `q02`/`q59` filter error |
+| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.7 s** (`98`) | **1,818.6 s** | ~107 GB DB (0 indexes), 12 workers, `8GB` `memory_limit`, `180 s` cap; **`1.55×`** total / **`1.77×`** geomean (`90/98` faster) |
+| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,384.4 s (`98`) | — | DuckDB `v2.0.1`, default scan (`4GB`, `2` workers / `2` threads), `180 s` cap; `q23a`/`q23b`/`q95` TO, `q02`/`q59` filter error |
+
+`Shared Completed` sums only the queries completed by both engines (`100` at SF10, `98` at SF100). On all verified queries, `pg_yaap` matches reference outputs (`75` exact + `27` close numeric rounding at SF10; `70` exact + `28` close numeric rounding at SF100); `pg_duckdb` hit an internal filter error on `q02`/`q59` (`__internal_tablefilter_selectivity_optional`) and timed out on `q95` (SF10) and `q23a`/`q23b`/`q95` (SF100).
 
 ## Execution in Action
 
@@ -183,10 +198,10 @@ Full GUC reference: [docs/configuration.md](docs/configuration.md).
 
 `pg_yaap` is an **experimental extension**—not a storage engine, OLTP accelerator, or PostgreSQL fork.
 
-- **Supported:** Analytical `SELECT` over native heap tables (`INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`/`MARK`/`SINGLE` joins, cross products, subquery decorrelation, CTE reuse, hash/perfect-hash aggregation, top-N, sort, filter, projection).
+- **Supported:** Analytical `SELECT` over native heap tables (`INNER`/`LEFT`/`RIGHT`/`FULL OUTER`/`SEMI`/`ANTI`/`MARK`/`SINGLE` joins, cross products, subquery decorrelation, CTE reuse, hash/perfect-hash aggregation, `DISTINCT`, `ROLLUP`/`GROUPING SETS`, window functions, set operations (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`), top-N, sort, filter, projection).
 - **Numeric precision:** Hot scan and expression paths encode `NUMERIC` as scaled `int64` with automatic runtime promotion to 128-bit (`__int128`) on expression overflow and 128-bit `SUM`/`AVG` accumulators (up to 38 digits); arbitrary-precision `NUMERIC` beyond 128-bit or `NaN`/`Infinity` is not supported.
 - **Execution limits:** Single-threaded final `ORDER BY`, per-query worker spawning (no worker pool), and no `TEMP TABLE` worker access.
-- **Unsupported:** `FULL OUTER` join, `DISTINCT`, window functions, set operations (`UNION`/`INTERSECT`/`EXCEPT`), `EXPLAIN ANALYZE`, special cursors (`SCROLL`/`HOLD`/`BACKWARD`/`REWIND`/`MARK`), and DML.
+- **Unsupported:** `EXPLAIN ANALYZE`, special cursors (`SCROLL`/`HOLD`/`BACKWARD`/`REWIND`/`MARK`), and DML.
 - **No silent fallback:** Before admission, non-`SELECT`, DDL, unsupported cursors, `pg_yaap.enabled = off`, and unsupported shapes stay on PostgreSQL. Once registered, runtime failures raise `ereport(ERROR)` instead of falling back silently.
 
 ## Testing
