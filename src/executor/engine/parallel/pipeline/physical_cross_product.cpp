@@ -204,6 +204,11 @@ CopyBuildRow(const TupleDataLayout *layout,
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
+		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
+		{
+			std::memset(dst_row + col.offset, 0, col.width);
+			continue;
+		}
 		if (col.kind != TdcColumnKind::STRING_REF)
 		{
 			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
@@ -219,6 +224,10 @@ CopyBuildRow(const TupleDataLayout *layout,
 			elog(ERROR, "pg_yaap: cross product build-row copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
+	if (layout->validity_width > 0)
+		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
+			src_row + TupleDataLayoutValidityOffset(layout),
+			layout->validity_width);
 }
 
 static bool

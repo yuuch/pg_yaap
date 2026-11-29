@@ -273,6 +273,8 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		if (col.kind != TdcColumnKind::STRING_REF)
 			continue;
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.nulls[col.src_col_idx][row_idx] != 0)
+			continue;
 		required += HeapBytesNeededForStringLength(
 			chunk.get_string_ref(col.src_col_idx, row_idx).len);
 	}
@@ -282,6 +284,8 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			continue;
 		required += HeapBytesNeededForStringLength(
 			chunk.get_string_ref(agg.src_col_idx, row_idx).len);
 	}
@@ -302,6 +306,8 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		if (col.kind != TdcColumnKind::STRING_REF)
+			continue;
+		if (TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 			continue;
 
 		VecStringRef ref;

@@ -251,5 +251,17 @@ uint64_t YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 												   YaapBufferSharedState *buffer_state,
 												   dsa_pointer arena_dp);
 
+/* Reclaim resident memory from free payloads and idle (readers == 0)
+ * PUBLISHED segments in the given arena until at least bytes_needed bytes
+ * have been freed or no evictable segments remain. */
+uint64_t YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
+											  YaapBufferSharedState *buffer_state,
+											  dsa_pointer arena_dp,
+											  SharedFileSet *spill_fileset,
+											  MemoryContext mcxt,
+											  uint64_t bytes_needed,
+											  const YaapSegmentHandle &exclude = YaapSegmentHandle{},
+											  uint64_t owner_tag = 0);
+
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

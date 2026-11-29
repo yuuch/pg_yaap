@@ -58,10 +58,15 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	const uint64_t bytes = SegmentAllocationBytes(arena);
 	if (!already_charged)
 	{
-		char purpose[64];
-		std::snprintf(purpose, sizeof(purpose), "shared-segment arena=%u",
-			arena->arena_id);
-		YaapBufferChargeExternalBytes(state, bytes, purpose);
+		if (!YaapBufferTryChargeExternalBytes(state, bytes))
+		{
+			(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
+				nullptr, nullptr, bytes);
+			char purpose[64];
+			std::snprintf(purpose, sizeof(purpose), "shared-segment arena=%u",
+				arena->arena_id);
+			YaapBufferChargeExternalBytes(state, bytes, purpose);
+		}
 	}
 	volatile dsa_pointer desc_dp = InvalidDsaPointer;
 	volatile dsa_pointer payload_dp = InvalidDsaPointer;
@@ -221,11 +226,7 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 		uint32_t spill_sequence = ++segment->spill_sequence;
 		if (spill_sequence == 0)
 			spill_sequence = ++segment->spill_sequence;
-		char spill_file_name[64];
-		std::snprintf(spill_file_name, sizeof(spill_file_name),
-			"pg_yaap_seg_%u_%u_%u_%u", handle.arena_id, handle.segment_id,
-			handle.generation, spill_sequence);
-		store->SetSharedFileName(spill_file_name);
+		(void) spill_sequence;
 	}
 	PG_TRY();
 	{
@@ -767,10 +768,15 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 			volatile bool charged = false;
 			PG_TRY();
 			{
-				char purpose[64];
-				std::snprintf(purpose, sizeof(purpose),
-					"shared-segment-reuse arena=%u", arena->arena_id);
-				YaapBufferChargeExternalBytes(state, bytes, purpose);
+				if (!YaapBufferTryChargeExternalBytes(state, bytes))
+				{
+					(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
+						nullptr, nullptr, bytes);
+					char purpose[64];
+					std::snprintf(purpose, sizeof(purpose),
+						"shared-segment-reuse arena=%u", arena->arena_id);
+					YaapBufferChargeExternalBytes(state, bytes, purpose);
+				}
 				charged = true;
 				segment->payload_dp = dsa_allocate0(dsa, segment->capacity);
 			}
@@ -996,7 +1002,113 @@ YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 		YaapBufferReleaseExternalBytes(buffer_state, cap_bytes);
 		released += cap_bytes;
 	}
+	if (released > 0)
+		dsa_trim(dsa);
 	return released;
+}
+
+uint64_t
+YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
+									 YaapBufferSharedState *buffer_state,
+									 dsa_pointer arena_dp,
+									 SharedFileSet *spill_fileset,
+									 MemoryContext mcxt,
+									 uint64_t bytes_needed,
+									 const YaapSegmentHandle &exclude,
+									 uint64_t owner_tag)
+{
+	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
+	if (arena == nullptr || buffer_state == nullptr)
+		return 0;
+
+	uint64_t freed = YaapSharedSegmentArenaReleaseFreePayloads(dsa, buffer_state, arena_dp);
+	if (bytes_needed > 0 && freed >= bytes_needed)
+		return freed;
+
+	SpinLockAcquire(&arena->mutex);
+	const dsa_pointer first = arena->first_segment_dp;
+	dsa_pointer start = DsaPointerIsValid(arena->eviction_cursor_dp)
+		? arena->eviction_cursor_dp : first;
+	SpinLockRelease(&arena->mutex);
+	if (!DsaPointerIsValid(first))
+		return freed;
+	if (dsa_get_address(dsa, start) == nullptr)
+		start = first;
+
+	const uint64_t kMinBatchBytes = 16ULL * 1024ULL * 1024ULL;
+	const uint64_t target_bytes = (bytes_needed > 0)
+		? (bytes_needed > kMinBatchBytes ? bytes_needed : kMinBatchBytes)
+		: 0;
+	YaapSpillStore *spill_ptr = nullptr;
+	YaapSpillStore spill_storage(mcxt != nullptr ? mcxt : CurrentMemoryContext);
+	bool spill_attached = false;
+
+	PG_TRY();
+	{
+		dsa_pointer dp = start;
+		do
+		{
+			auto *segment = ResolveDesc(dsa, dp);
+			if (segment == nullptr)
+				break;
+			const dsa_pointer next = segment->next_dp;
+			const YaapSegmentHandle handle{segment->arena_id,
+				segment->segment_id, segment->generation};
+			const bool excluded = exclude.IsValid() &&
+				handle.arena_id == exclude.arena_id &&
+				handle.segment_id == exclude.segment_id;
+			if (!excluded &&
+				(owner_tag == 0 || segment->owner_tag == owner_tag) &&
+				pg_atomic_read_u32(&segment->state) ==
+					static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED) &&
+				pg_atomic_read_u32(&segment->readers) == 0)
+			{
+				const uint64_t cap = segment->capacity;
+				YaapSpillExtent extent{};
+				bool evicted = false;
+				if (segment->spill_extent.file_name[0] != '\0')
+				{
+					evicted = YaapSharedSegmentSpill(dsa, buffer_state, handle,
+						arena_dp, nullptr, &extent);
+				}
+				else if (spill_fileset != nullptr)
+				{
+					if (!spill_attached)
+					{
+						spill_storage.AttachSharedFileSet(spill_fileset, nullptr);
+						spill_ptr = &spill_storage;
+						spill_attached = true;
+					}
+					evicted = YaapSharedSegmentSpill(dsa, buffer_state, handle,
+						arena_dp, spill_ptr, &extent);
+				}
+				if (evicted)
+				{
+					freed += cap;
+					SpinLockAcquire(&arena->mutex);
+					arena->eviction_cursor_dp = DsaPointerIsValid(next) ? next : first;
+					SpinLockRelease(&arena->mutex);
+					if (target_bytes > 0 && freed >= target_bytes)
+						break;
+				}
+			}
+			dp = DsaPointerIsValid(next) ? next : first;
+		}
+		while (dp != start);
+	}
+	PG_CATCH();
+	{
+		if (spill_attached)
+			spill_storage.Close();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	if (spill_attached)
+		spill_storage.Close();
+	if (freed > 0)
+		dsa_trim(dsa);
+	return freed;
 }
 
 void

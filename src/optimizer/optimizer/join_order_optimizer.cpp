@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "../adapter/yaap_adapter.hpp"
 #include "../logical/logical_utils.hpp"
@@ -511,6 +513,17 @@ std::unique_ptr<LogicalOperator> PushSelectiveSemiJoinsDown(
 	if (!FindSemiPushChild(*semi, *inner_op, projection, left_refs, push_child))
 		return plan;
 
+	/* Only push SEMI below INNER when the SEMI is at least as selective as the
+	 * INNER join (or INNER does not significantly filter the target child).
+	 * Otherwise, pushing a broad SEMI (e.g. TPC-DS Q14 cross_items) below a
+	 * highly selective dimension join (e.g. 1-month date_dim) probes the full
+	 * fact table unnecessarily. */
+	const size_t target_card = inner_op->children[push_child]->estimated_cardinality;
+	const size_t inner_card = inner_op->estimated_cardinality;
+	const size_t semi_card = semi->estimated_cardinality;
+	if (target_card > 0 && inner_card * 2 < target_card && semi_card * 2 >= inner_card)
+		return plan;
+
 	std::vector<std::unique_ptr<Expression>> rewritten_conditions;
 	rewritten_conditions.reserve(semi->conditions.size());
 	for (const auto &condition : semi->conditions) {
@@ -652,8 +665,8 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
         return result;
     }
 
-    if (relations.size() > 20) {
-        throw std::runtime_error("Join order DP currently supports up to 20 relations");
+    if (relations.size() > 63) {
+        throw std::runtime_error("Join order optimizer currently supports up to 63 relations");
     }
 
     std::vector<JoinCondition> join_conditions;
@@ -671,6 +684,50 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             condition.right_table_mask = right_table_mask;
             condition.left_relation_mask = TableMaskToRelationMask(left_table_mask, relations);
             condition.right_relation_mask = TableMaskToRelationMask(right_table_mask, relations);
+        }
+        /* Table-index bitmasks overflow once a complex query (e.g. multi-CTE/INTERSECT)
+         * allocates table_index >= 64.  Always derive relation masks directly from
+         * ReferencedRelationMask (indexed by relation_idx < 64) when needed. */
+        if (condition.left_relation_mask == 0 || condition.right_relation_mask == 0 ||
+            (condition.left_relation_mask & condition.right_relation_mask) != 0) {
+            std::function<bool(Expression*, uint64_t&, uint64_t&)> extract_rel_sides =
+                [&](Expression* expr, uint64_t& lrel, uint64_t& rrel) -> bool {
+                    if (!expr) return false;
+                    if (expr->type == ExpressionType::BOUND_FUNCTION) {
+                        auto* fn = static_cast<BoundFunctionExpression*>(expr);
+                        if (fn->children.size() != 2) return false;
+                        uint64_t m0 = ReferencedRelationMask(fn->children[0].get(), relations);
+                        uint64_t m1 = ReferencedRelationMask(fn->children[1].get(), relations);
+                        if (m0 == 0 || m1 == 0 || (m0 & m1) != 0) return false;
+                        lrel = m0;
+                        rrel = m1;
+                        return true;
+                    }
+                    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+                        auto* conj = static_cast<BoundConjunctionExpression*>(expr);
+                        if (conj->bool_expr_type != 0 || conj->children.empty()) return false;
+                        uint64_t agg_l = 0, agg_r = 0;
+                        bool init = false;
+                        for (auto& ch : conj->children) {
+                            uint64_t cl = 0, cr = 0;
+                            if (!extract_rel_sides(ch.get(), cl, cr)) return false;
+                            if (!init) { agg_l = cl; agg_r = cr; init = true; continue; }
+                            if ((cl & agg_r) == 0 && (cr & agg_l) == 0) { agg_l |= cl; agg_r |= cr; }
+                            else if ((cl & agg_l) == 0 && (cr & agg_r) == 0) { agg_l |= cr; agg_r |= cl; }
+                            else return false;
+                        }
+                        if (!init || agg_l == 0 || agg_r == 0 || (agg_l & agg_r) != 0) return false;
+                        lrel = agg_l;
+                        rrel = agg_r;
+                        return true;
+                    }
+                    return false;
+                };
+            uint64_t lrel = 0, rrel = 0;
+            if (extract_rel_sides(condition.expression.get(), lrel, rrel)) {
+                condition.left_relation_mask = lrel;
+                condition.right_relation_mask = rrel;
+            }
         }
 		join_conditions.push_back(
 			{std::move(condition.expression),
@@ -742,10 +799,145 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
     return result;
 }
 
+/*
+ * Standard outer-join associative rewrite:
+ *   ([FILTER_AB] (A LEFT JOIN B ON P(A,B))) INNER JOIN C ON Q(A,C)
+ *   ==>
+ *   [FILTER_AB] ((A INNER JOIN C ON Q(A,C)) LEFT JOIN B ON P(A,B))
+ *
+ * Valid whenever Q references ONLY tables in A and C (no references to B) and
+ * FILTER_AB (if present) references ONLY tables in A and B. Applying a
+ * selective INNER JOIN (e.g. date_dim[d_year=2000] in TPC-DS Q78) to A before
+ * the LEFT JOIN cuts the probe stream into B (e.g. store_returns / catalog_returns
+ * / web_returns) by 5x.
+ */
+static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(std::unique_ptr<LogicalOperator> plan) {
+	if (!plan) {
+		return nullptr;
+	}
+	for (auto &child : plan->children) {
+		child = PushInnerJoinsBelowLeftJoins(std::move(child));
+	}
+	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || plan->children.size() != 2) {
+		return plan;
+	}
+	auto *inner = static_cast<LogicalComparisonJoin *>(plan.get());
+	if (inner->join_type != JOIN_INNER || inner->dependent || inner->conditions.empty() ||
+		!inner->children[0] || !inner->children[1]) {
+		return plan;
+	}
+
+	for (size_t lj_side = 0; lj_side < 2; ++lj_side) {
+		const size_t other_side = 1 - lj_side;
+		LogicalOperator *cand = inner->children[lj_side].get();
+		LogicalFilter *wrap_filter = nullptr;
+		if (cand->type == LogicalOperatorType::LOGICAL_FILTER &&
+			cand->children.size() == 1 && cand->children[0]) {
+			wrap_filter = static_cast<LogicalFilter *>(cand);
+			cand = wrap_filter->children[0].get();
+		}
+		if (cand->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			cand->children.size() != 2 || !cand->children[0] || !cand->children[1]) {
+			continue;
+		}
+		auto *left_join = static_cast<LogicalComparisonJoin *>(cand);
+		if (left_join->join_type != JOIN_LEFT || left_join->dependent) {
+			continue;
+		}
+
+		std::set<size_t> a_tables;
+		std::set<size_t> b_tables;
+		std::set<size_t> c_tables;
+		CollectOutputTables(left_join->children[0].get(), a_tables);
+		CollectOutputTables(left_join->children[1].get(), b_tables);
+		CollectOutputTables(inner->children[other_side].get(), c_tables);
+
+		std::set<size_t> ac_tables = a_tables;
+		ac_tables.insert(c_tables.begin(), c_tables.end());
+
+		bool conds_valid = true;
+		bool refs_a = false;
+		bool refs_c = false;
+		for (const auto &cond : inner->conditions) {
+			std::set<size_t> refs;
+			CollectReferencedTables(cond.get(), refs);
+			if (refs.empty() || !IsSubset(refs, ac_tables)) {
+				conds_valid = false;
+				break;
+			}
+			for (size_t t : refs) {
+				if (a_tables.count(t)) refs_a = true;
+				if (c_tables.count(t)) refs_c = true;
+			}
+		}
+		if (!conds_valid || !refs_a || !refs_c) {
+			continue;
+		}
+
+		if (wrap_filter != nullptr) {
+			std::set<size_t> ab_tables = a_tables;
+			ab_tables.insert(b_tables.begin(), b_tables.end());
+			bool filter_valid = true;
+			for (const auto &fe : wrap_filter->expressions) {
+				std::set<size_t> refs;
+				CollectReferencedTables(fe.get(), refs);
+				if (!IsSubset(refs, ab_tables)) {
+					filter_valid = false;
+					break;
+				}
+			}
+			if (!filter_valid) {
+				continue;
+			}
+		}
+
+		/* Check that pushing INNER JOIN C below LEFT JOIN B is beneficial:
+		 * either C filters A, or A is much larger than C (avoiding blowup). */
+		RelationStatisticsHelper stats_helper;
+		auto a_stats = stats_helper.Extract(*left_join->children[0]);
+		auto c_stats = stats_helper.Extract(*inner->children[other_side]);
+		std::vector<Expression *> cond_ptrs;
+		cond_ptrs.reserve(inner->conditions.size());
+		for (const auto &c : inner->conditions) cond_ptrs.push_back(c.get());
+		const size_t ac_card = stats_helper.EstimateJoinCardinality(a_stats, c_stats, cond_ptrs);
+		if (a_stats.cardinality == 0 || ac_card >= a_stats.cardinality) {
+			continue;
+		}
+
+		/* Perform the rewrite:
+		 *   inner->children[lj_side] = A (was [FILTER ->] LEFT_JOIN(A, B))
+		 *   left_join->children[0] = inner(A, C)
+		 *   return [FILTER ->] left_join */
+		auto lj_subtree = std::move(inner->children[lj_side]);
+		auto c_subtree = std::move(inner->children[other_side]);
+		std::unique_ptr<LogicalOperator> a_subtree;
+		if (wrap_filter != nullptr) {
+			a_subtree = std::move(left_join->children[0]);
+		} else {
+			a_subtree = std::move(left_join->children[0]);
+		}
+
+		inner->children[0] = std::move(a_subtree);
+		inner->children[1] = std::move(c_subtree);
+		inner->estimated_cardinality = ac_card;
+
+		auto new_inner = PushInnerJoinsBelowLeftJoins(std::move(plan));
+		left_join->children[0] = std::move(new_inner);
+		RecomputeNonReorderableBinaryCardinality(left_join);
+		if (wrap_filter != nullptr) {
+			wrap_filter->estimated_cardinality = stats_helper.EstimateFilterCardinality(
+				stats_helper.Extract(*wrap_filter->children[0]), wrap_filter->expressions);
+		}
+		return lj_subtree;
+	}
+	return plan;
+}
+
 std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan) {
 	if (!plan) {
 		return nullptr;
 	}
+	plan = PushInnerJoinsBelowLeftJoins(std::move(plan));
 	std::set<const LogicalComparisonJoin *> pushed_semis;
 	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis);
 	if (!pushed_semis.empty())

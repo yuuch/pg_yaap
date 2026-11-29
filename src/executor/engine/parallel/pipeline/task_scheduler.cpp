@@ -354,16 +354,45 @@ TaskScheduler::Advance()
 		do
 		{
 			changed = false;
+			bool any_running = false;
 			for (EventId id = 0; id < control->event_count && !Stopping(control); ++id)
 			{
 				auto &event = events_[id];
-				if (event.phase == SharedEventPhase::WAITING && event.dependencies_remaining == 0)
+				if (event.phase == SharedEventPhase::WAITING &&
+					event.dependencies_remaining == 0 &&
+					EventKind(id) != TaskKind::RUN)
+				{
 					changed |= Activate(id);
+				}
 				if (event.phase == SharedEventPhase::RUNNING &&
 					pg_atomic_read_membarrier_u32(&event.tasks_remaining) == 0)
 				{
 					FinishEvent(id);
 					changed = true;
+				}
+				if (event.phase == SharedEventPhase::RUNNING)
+					any_running = true;
+			}
+			if (!any_running && !Stopping(control))
+			{
+				/* Depth-first / drain-first activation: start at most one RUN
+				 * pipeline at a time, preferring the highest EventId (most
+				 * downstream consumer) so finished producers drain and release
+				 * their shared memory before new producers allocate sinks. */
+				for (EventId idx = control->event_count; idx > 0 && !Stopping(control); --idx)
+				{
+					const EventId id = idx - 1;
+					auto &event = events_[id];
+					if (event.phase == SharedEventPhase::WAITING &&
+						event.dependencies_remaining == 0 &&
+						EventKind(id) == TaskKind::RUN)
+					{
+						if (Activate(id))
+						{
+							changed = true;
+							break;
+						}
+					}
 				}
 			}
 			progress |= changed;

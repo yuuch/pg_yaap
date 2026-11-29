@@ -67,7 +67,8 @@ ExpressionSemanticKey(const Expression *expression)
 		case ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expression);
-			ss << "agg:" << aggregate->function_name << "(";
+			ss << "agg:" << aggregate->function_name
+			   << (aggregate->is_distinct ? ":distinct(" : ":all(");
 			for (size_t i = 0; i < aggregate->children.size(); ++i)
 			{
 				if (i > 0)
@@ -842,6 +843,33 @@ LowerScanFilterBoolExpr(const Expression *expr,
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
+		if ((func->function_name == "is_null" || func->function_name == "is_not_null") &&
+			func->children.size() == 1 && next_bool_reg < pg_yaap::pipeline::FILTER_MAX_BOOL_REGS)
+		{
+			const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(
+				UnwrapTransparentCastExpr(func->children[0].get()));
+			ColumnRef ref{};
+			const ColumnSchema *col = nullptr;
+			uint16_t input_idx = 0;
+			if (col_expr != nullptr &&
+				ResolveScanFilterColumn(col_expr, outputs, cols, schema, ref, col) &&
+				col != nullptr &&
+				LookupOrAddScanFilterInput(*col, inputs, input_idx))
+			{
+				out_bool_reg = next_bool_reg++;
+				steps.push_back(FilterStep{
+					func->function_name == "is_null" ? FilterStepOp::IS_NULL : FilterStepOp::IS_NOT_NULL,
+					QualOp::EQ,
+					input_idx,
+					0,
+					out_bool_reg,
+					0,
+					UINT32_MAX,
+					0,
+					0});
+				return true;
+			}
+		}
 		return LowerScanFilterCompare(func, outputs, cols, schema, inputs, steps, string_consts, next_bool_reg, out_bool_reg) ||
 			   LowerScanFilterAnyOrAll(func, outputs, cols, schema, inputs, steps, string_consts, next_bool_reg, out_bool_reg);
 	}
@@ -1334,7 +1362,48 @@ LowerJoinFilterBoolExpr(const Expression *expr,
 	if (expr == nullptr)
 		return false;
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
-		return LowerJoinFilterCompare(static_cast<const BoundFunctionExpression *>(expr),
+	{
+		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
+		if ((func->function_name == "is_null" || func->function_name == "is_not_null") &&
+			func->children.size() == 1 && next_bool_reg < pg_yaap::pipeline::FILTER_MAX_BOOL_REGS)
+		{
+			const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(
+				UnwrapTransparentCastExpr(func->children[0].get()));
+			if (col_expr != nullptr)
+			{
+				uint16_t input_idx = 0;
+				const ColumnSchema *col = nullptr;
+				ColumnRef named_ref{};
+				bool found = false;
+				if (LookupNamedExprInputColumn(col_expr, left_outputs, left_cols, left_schema, named_ref, col) &&
+					col != nullptr &&
+					LookupOrAddJoinFilterInput(named_ref, left_cols, left_schema, right_cols, right_schema, inputs, input_idx, col))
+					found = true;
+				else if (LookupNamedExprInputColumn(col_expr, right_outputs, right_cols, right_schema, named_ref, col) &&
+						 col != nullptr &&
+						 LookupOrAddJoinFilterInput(named_ref, left_cols, left_schema, right_cols, right_schema, inputs, input_idx, col))
+					found = true;
+				else if (LookupOrAddJoinFilterInput(BindingToColumnRef(col_expr->binding),
+													left_cols, left_schema, right_cols, right_schema, inputs, input_idx, col))
+					found = true;
+				if (found)
+				{
+					out_bool_reg = next_bool_reg++;
+					steps.push_back(FilterStep{
+						func->function_name == "is_null" ? FilterStepOp::IS_NULL : FilterStepOp::IS_NOT_NULL,
+						QualOp::EQ,
+						input_idx,
+						0,
+						out_bool_reg,
+						0,
+						UINT32_MAX,
+						0,
+						0});
+					return true;
+				}
+			}
+		}
+		return LowerJoinFilterCompare(func,
 									  left_source_op,
 									  right_source_op,
 									  left_outputs,
@@ -1342,6 +1411,7 @@ LowerJoinFilterBoolExpr(const Expression *expr,
 									  right_outputs,
 									  right_cols, right_schema,
 									  inputs, steps, string_consts, next_bool_reg, out_bool_reg);
+	}
 	if (expr->type != ExpressionType::BOUND_CONJUNCTION)
 		return false;
 	const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);

@@ -1,5 +1,6 @@
 #include "parallel/pipeline/task.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 extern "C" {
@@ -8,6 +9,7 @@ extern "C" {
 
 #include "core/data_chunk.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
+#include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/physical_hash_join.hpp"
 #include "parallel/pipeline/physical_hash_join_probe.hpp"
@@ -73,8 +75,32 @@ EnsureRunChunks(WorkerTaskRuntime &rt, ProcessPipelineExecState &ps, Pipeline &p
 			const uint64_t bytes = pipeline.ops.size() * sizeof(PipelineChunk);
 			auto *budget = static_cast<buffer::YaapBufferSharedState *>(
 				dsa_get_address(rt.exec_ctx.dsa, rt.control->buffer_state_root));
-			if (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
-				elog(ERROR, "pg_yaap: hybrid pipeline output chunks exceed query memory limit");
+			uint32_t empty_retries = 0;
+			while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes)) {
+				CHECK_FOR_INTERRUPTS();
+				uint64_t freed = 0;
+				if (rt.control != nullptr) {
+					const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
+					if (DsaPointerIsValid(rt.control->large_shared_segment_arena_root))
+						freed += buffer::YaapSharedSegmentArenaEvictPublished(
+							rt.exec_ctx.dsa, budget, rt.control->large_shared_segment_arena_root,
+							&rt.control->spill_fileset, rt.exec_ctx.mcxt, target);
+					if (freed < target && DsaPointerIsValid(rt.control->shared_segment_arena_root))
+						freed += buffer::YaapSharedSegmentArenaEvictPublished(
+							rt.exec_ctx.dsa, budget, rt.control->shared_segment_arena_root,
+							&rt.control->spill_fileset, rt.exec_ctx.mcxt, target - freed);
+				}
+				if (freed > 0) {
+					empty_retries = 0;
+					continue;
+				}
+				if (++empty_retries >= 100)
+					elog(ERROR, "pg_yaap: hybrid pipeline output chunks exceed query memory limit (req=%llu res=%llu hard=%llu)",
+						(unsigned long long) bytes,
+						(unsigned long long) buffer::YaapBufferResidentBytes(budget),
+						(unsigned long long) budget->hard_limit);
+				pg_usleep(200L);
+			}
 			ps.run_op_output_bytes = bytes;
 			ps.run_op_outputs.resize(pipeline.ops.size());
 		}

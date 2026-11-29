@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="488" viewBox="0 0 980 488">
+  <defs>
+    <pattern id="dots_cyan" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="2.1" fill="#25E2FF" fill-opacity="0.45"/>
+    </pattern>
+    <pattern id="timeout_hatch" width="8" height="8" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#F1F5F9"/>
+      <rect width="3.5" height="8" fill="#64748B"/>
+    </pattern>
+    <pattern id="crash_hatch" width="8" height="8" patternTransform="rotate(-45)" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#FFE4E6"/>
+      <rect width="3.5" height="8" fill="#FF2E63"/>
+    </pattern>
+  </defs>
+  <rect width="980" height="488" fill="#FFFDF4"/>
+  <polygon points="0,0 240,0 130,96 0,96" fill="#FFD600"/>
+  <polygon points="240,0 264,0 154,96 130,96" fill="#25E2FF"/>
+  <rect x="810" y="0" width="170" height="86" fill="url(#dots_cyan)"/>
+  <polygon points="0,462 310,462 275,488 0,488" fill="#FF2E63"/>
+  <polygon points="720,464 980,464 980,488 692,488" fill="#FFD600"/>
+  <polygon points="42,22 950,22 968,40 968,456 950,474 42,474 24,456 24,40" fill="#111111"/>
+  <polygon points="36,16 944,16 962,34 962,450 944,468 36,468 18,450 18,34" fill="#FFFFFF"/>
+  <polygon points="36,16 944,16 962,34 962,96 18,96 18,34" fill="#25E2FF" fill-opacity="0.24"/>
+  <polygon points="740,16 944,16 962,34 962,96 740,96" fill="url(#dots_cyan)"/>
+  <line x1="18" y1="96" x2="962" y2="96" stroke="#111111" stroke-width="3"/>
+  <polygon points="36,16 944,16 962,34 962,450 944,468 36,468 18,450 18,34" fill="none" stroke="#111111" stroke-width="3.5"/>
+  <g transform="translate(42,30)">
+    <polygon points="8,4 132,4 124,34 0,34" fill="#111111"/>
+    <polygon points="4,0 128,0 120,30 -4,30" fill="#FFD600" stroke="#111111" stroke-width="2.5"/>
+    <text x="62.0" y="21.0" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="900" font-style="italic" fill="#111111">TPC-DS</text>
+  </g>
+  <polygon points="184,29 198,22 190,39" fill="#FF2E63" stroke="#111111" stroke-width="1.5"/>
+  <polygon points="196,39 214,35 200,47" fill="#FFD600" stroke="#111111" stroke-width="1.5"/>
+  <text x="224" y="52" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="21.5" font-weight="900" fill="#111111">TOTAL RUNTIME (SF10 &amp; SF100 · SHARED COMPLETED)</text>
+  <text x="42" y="81" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12.5" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · Identical PG 18.3 server (4GB SB, 12 workers, worker AIO) · pg_duckdb v1.2.2 vs pg_yaap</text>
+  <g font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#111111">
+    <rect x="218" y="111" width="14" height="14" fill="#FFB703" stroke="#111111" stroke-width="1.8"/>
+    <text x="238" y="122">pg_duckdb v1.2.2 (DuckDB v2.0.1, default scan)</text>
+    <rect x="572" y="111" width="14" height="14" fill="#FF2E63" stroke="#111111" stroke-width="1.8"/>
+    <text x="592" y="122">pg_yaap (103/103 completed, 0 timeout / 0 fail)</text>
+  </g>
+  <rect x="34" y="138" width="912" height="132" fill="#FFFDF8" stroke="#111111" stroke-width="2.2"/>
+  <rect x="34" y="138" width="912" height="54" fill="#FAF6E6" fill-opacity="0.7"/>
+  <rect x="34" y="192" width="912" height="56" fill="#FFF5F7"/>
+  <rect x="42" y="146" width="54" height="22" fill="#111111"/>
+  <text x="69" y="161" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" fill="#FFD600">SF10</text>
+  <line x1="248.0" y1="142" x2="248.0" y2="248" stroke="#111111" stroke-width="2"/>
+  <text x="248.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#111111">0s</text>
+  <line x1="386.9" y1="142" x2="386.9" y2="248" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="386.9" y="263" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">100s</text>
+  <line x1="525.7" y1="142" x2="525.7" y2="248" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="525.7" y="263" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">200s</text>
+  <line x1="664.6" y1="142" x2="664.6" y2="248" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="664.6" y="263" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">300s</text>
+  <line x1="734.0" y1="142" x2="734.0" y2="248" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="734.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">350s</text>
+  <text x="234" y="163" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="900" fill="#111111">pg_duckdb v1.2.2</text>
+  <text x="234" y="178" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#475569">100/103 OK · 1 TO (60s), 2 Err</text>
+  <rect x="251.0" y="155" width="423.0" height="22" fill="#111111"/>
+  <rect x="248.0" y="152" width="423.0" height="22" fill="#FFB703" stroke="#111111" stroke-width="2"/>
+  <text x="683.0" y="168" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">304.6 s</text>
+  <text x="234" y="217" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="900" fill="#FF2E63">pg_yaap</text>
+  <text x="234" y="232" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="700" fill="#111111">103/103 OK · 204.5s all 103</text>
+  <rect x="251.0" y="209" width="265.9" height="22" fill="#25E2FF"/>
+  <rect x="248.0" y="206" width="265.9" height="22" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
+  <g transform="translate(527.9,205)">
+    <polygon points="8,4 252,4 244,27 0,27" fill="#25E2FF"/>
+    <polygon points="4,0 248,0 240,23 -4,23" fill="#FFD600" stroke="#111111" stroke-width="2.4"/>
+    <text x="122.0" y="16.2" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" font-style="italic" fill="#111111">191.5 s · 1.59× (2.21× geo)</text>
+  </g>
+  <rect x="34" y="288" width="912" height="132" fill="#FFFDF8" stroke="#111111" stroke-width="2.2"/>
+  <rect x="34" y="288" width="912" height="54" fill="#FAF6E6" fill-opacity="0.7"/>
+  <rect x="34" y="342" width="912" height="56" fill="#FFF5F7"/>
+  <rect x="42" y="296" width="54" height="22" fill="#111111"/>
+  <text x="69" y="311" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" fill="#FFD600">SF100</text>
+  <line x1="248.0" y1="292" x2="248.0" y2="398" stroke="#111111" stroke-width="2"/>
+  <text x="248.0" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#111111">0s</text>
+  <line x1="345.2" y1="292" x2="345.2" y2="398" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="345.2" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">500s</text>
+  <line x1="442.4" y1="292" x2="442.4" y2="398" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="442.4" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">1,000s</text>
+  <line x1="539.6" y1="292" x2="539.6" y2="398" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="539.6" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">1,500s</text>
+  <line x1="636.8" y1="292" x2="636.8" y2="398" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="636.8" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">2,000s</text>
+  <line x1="734.0" y1="292" x2="734.0" y2="398" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="734.0" y="413" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#475569">2,500s</text>
+  <text x="234" y="313" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="900" fill="#111111">pg_duckdb v1.2.2</text>
+  <text x="234" y="328" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" fill="#475569">98/103 OK · 3 TO (180s), 2 Err</text>
+  <rect x="251.0" y="305" width="463.5" height="22" fill="#111111"/>
+  <rect x="248.0" y="302" width="463.5" height="22" fill="#FFB703" stroke="#111111" stroke-width="2"/>
+  <text x="723.5" y="318" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">2,384.4 s</text>
+  <text x="234" y="367" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="900" fill="#FF2E63">pg_yaap</text>
+  <text x="234" y="382" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10.5" font-weight="700" fill="#111111">103/103 OK · 1,818.6s all 103</text>
+  <rect x="251.0" y="359" width="298.5" height="22" fill="#25E2FF"/>
+  <rect x="248.0" y="356" width="298.5" height="22" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
+  <g transform="translate(560.5,355)">
+    <polygon points="8,4 270,4 262,27 0,27" fill="#25E2FF"/>
+    <polygon points="4,0 266,0 258,23 -4,23" fill="#FFD600" stroke="#111111" stroke-width="2.4"/>
+    <text x="131.0" y="16.2" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="900" font-style="italic" fill="#111111">1,535.7 s · 1.55× (90/98 wins)</text>
+  </g>
+  <text x="36" y="458" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">TPC-DS 99 queries (103 statements) on identical PG 18.3 server. Shared Completed sums queries finished by both engines; pg_yaap finished 103/103 at both scales.</text>
+</svg>

@@ -277,7 +277,7 @@ std::unique_ptr<Expression> CloneExpression(const Expression* expression) {
 		}
 		case ExpressionType::BOUND_CONSTANT: {
 			auto* constant = static_cast<const BoundConstantExpression*>(expression);
-			return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
+			return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null, constant->type_oid, constant->typmod);
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			auto* function = static_cast<const BoundFunctionExpression*>(expression);
@@ -813,7 +813,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalFilte
 		auto right = std::move(child->children[1]);
 		return MakeInnerJoin(std::move(left), std::move(right), BorrowExpressions(op.expressions), EstimateCardinality(op));
 	}
-	if (child->type == PhysicalOperatorType::HASH_JOIN) {
+	if (child->type == PhysicalOperatorType::HASH_JOIN &&
+		static_cast<PhysicalHashJoin*>(child.get())->join_type == JOIN_INNER) {
 		auto* join = static_cast<PhysicalHashJoin*>(child.get());
 		std::vector<Expression*> filters = BorrowExpressions(op.expressions);
 		join->conditions.insert(join->conditions.end(), filters.begin(), filters.end());
@@ -917,6 +918,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         std::move(order_ascending),
         std::move(order_nulls_first),
         EstimateCardinality(op));
+    window->rank_limit = op.rank_limit;
     if (child) {
         CopyOutputs(*window, *child);
         CanonicalizeAggregateRefs(*window, window->partitions, {child.get()});
@@ -954,6 +956,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
     hash_join->mark_index = op.mark_index;
     hash_join->has_mark_index = op.has_mark_index;
     hash_join->invert_result = op.invert_result;
+    hash_join->null_keys_match = op.null_keys_match;
     hash_join->children.push_back(std::move(left));
     hash_join->children.push_back(std::move(right));
     const bool semi_or_anti = op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI;

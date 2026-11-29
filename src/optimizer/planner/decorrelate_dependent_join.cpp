@@ -90,7 +90,7 @@ std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
         }
         case ExpressionType::BOUND_CONSTANT: {
             auto* constant = static_cast<BoundConstantExpression*>(expression);
-            return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
+            return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null, constant->type_oid, constant->typmod);
         }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
@@ -914,20 +914,7 @@ TableIndex DecorrelateDependentJoin::AllocateTableIndex() {
 }
 
 void DecorrelateDependentJoin::SplitConjunctions(std::vector<std::unique_ptr<Expression>>& expressions) {
-    std::vector<std::unique_ptr<Expression>> split;
-    for (auto& expression : expressions) {
-        if (expression && expression->type == ExpressionType::BOUND_CONJUNCTION) {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
-            if (conjunction->bool_expr_type == 0) {
-                for (auto& child : conjunction->children) {
-                    split.push_back(std::move(child));
-                }
-                continue;
-            }
-        }
-        split.push_back(std::move(expression));
-    }
-    expressions = std::move(split);
+    SplitConjunctionList(expressions);
 }
 
 bool DecorrelateDependentJoin::ContainsBlockingOperator(LogicalOperator* op) const {

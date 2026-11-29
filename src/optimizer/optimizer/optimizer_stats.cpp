@@ -7,6 +7,7 @@ extern "C" {
 #include "optimizer/plancat.h"
 #include "utils/rel.h"
 #include "utils/array.h"
+#include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
@@ -344,6 +345,16 @@ bool IsRangeComparison(const std::string& op_name) {
     return op_name == "<" || op_name == "<=" || op_name == ">" || op_name == ">=";
 }
 
+bool DatumEqualsForColumn(const ColumnStats& column, Datum left, Datum right) {
+    if (OidIsValid(column.equality_op)) {
+        return CompareDatums(left, right, column.equality_op, column.collation_oid);
+    }
+    if (column.type_oid == BPCHAROID) {
+        return DatumGetBool(DirectFunctionCall2Coll(bpchareq, column.collation_oid, left, right));
+    }
+    return datumIsEqual(left, right, column.type_by_val, column.type_len);
+}
+
 double EstimateEqualitySelectivity(const ColumnStats& column, BoundConstantExpression* constant) {
     Datum const_datum = 0;
     if (!ConvertConstantToDatum(constant, column.type_oid, const_datum)) {
@@ -351,7 +362,7 @@ double EstimateEqualitySelectivity(const ColumnStats& column, BoundConstantExpre
     }
 
     for (size_t i = 0; i < column.mcv_values.size() && i < column.mcv_frequencies.size(); ++i) {
-        if (DatumEquals(column.mcv_values[i], const_datum, column.type_by_val, column.type_len)) {
+        if (DatumEqualsForColumn(column, column.mcv_values[i], const_datum)) {
             return column.mcv_frequencies[i];
         }
     }
@@ -365,7 +376,8 @@ double EstimateEqualitySelectivity(const ColumnStats& column, BoundConstantExpre
     if (other_distinct == 0) {
         other_distinct = 1;
     }
-    return non_mcv / static_cast<double>(other_distinct);
+    double sel = non_mcv / static_cast<double>(other_distinct);
+    return std::max(sel, 1e-6);
 }
 
 double EstimateRangeSelectivity(const ColumnStats& column,
@@ -569,6 +581,14 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
             stats.cardinality = op.estimated_cardinality;
             return stats;
         }
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+            if (op.children.size() == 2 && op.children[1]) {
+                return Extract(*op.children[1]);
+            }
+            RelationStats stats;
+            stats.cardinality = op.estimated_cardinality;
+            return stats;
+        }
         case LogicalOperatorType::LOGICAL_LIMIT:
             return ExtractLimitStats(static_cast<LogicalLimit&>(op));
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -636,6 +656,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
 
             ExtractedStatsSlot mcv_slot;
             if (LoadStatsSlot(tuple, STATISTIC_KIND_MCV, InvalidOid, ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS, mcv_slot)) {
+                column.equality_op = mcv_slot.staop;
                 column.mcv_total_frequency = SumFrequencies(mcv_slot.numbers);
                 column.mcv_values = std::move(mcv_slot.values);
                 column.mcv_frequencies = std::move(mcv_slot.numbers);
@@ -659,9 +680,10 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
     RelationClose(rel);
 
     if (!get.filters.empty()) {
-        stats.cardinality = ClampCardinality(
-            static_cast<double>(base_cardinality) * DEFAULT_SELECTIVITY,
-            base_cardinality);
+        stats.cardinality = EstimateFilterCardinality(stats, get.filters);
+        stats.filter_strength = base_cardinality > 0
+            ? std::clamp(static_cast<double>(stats.cardinality) / static_cast<double>(base_cardinality), 0.0, 1.0)
+            : 1.0;
     }
 
     return stats;

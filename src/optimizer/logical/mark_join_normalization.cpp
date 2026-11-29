@@ -55,7 +55,9 @@ void ConvertMarkJoinToSemiOrAnti(std::unique_ptr<LogicalOperator>& plan, bool po
 
 } // namespace
 
-void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan, std::set<size_t> table_bindings) {
+void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan,
+                                                 std::set<size_t> table_bindings,
+                                                 bool allow_standalone_filter_marks) {
     if (!plan) {
         return;
     }
@@ -69,6 +71,48 @@ void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan, std::set
                 join->has_mark_index &&
                 table_bindings.find(join->mark_index.index) != table_bindings.end()) {
                 join->convert_mark_to_semi = false;
+            }
+            for (auto& condition : join->conditions) {
+                CollectReferencedTables(condition.get(), table_bindings);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto* filter = static_cast<LogicalFilter*>(plan);
+            for (auto& expression : filter->expressions) {
+                if (!expression) {
+                    continue;
+                }
+                /* Before filter pushdown (allow_standalone_filter_marks=true), a
+                 * standalone marker predicate (mark / NOT mark / mark IS TRUE)
+                 * can still be folded into SEMI/ANTI; compound expressions like
+                 * (mark1 OR mark2) or (pred OR mark) must keep JOIN_MARK intact.
+                 * After filter pushdown (allow_standalone_filter_marks=false),
+                 * any remaining filter reference to a marker means it was NOT
+                 * folded, so converting that JOIN_MARK would orphan the filter. */
+                bool is_standalone_mark_test = false;
+                if (allow_standalone_filter_marks) {
+                    if (expression->type == ExpressionType::BOUND_COLUMN_REF) {
+                        is_standalone_mark_test = true;
+                    } else if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
+                        auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
+                        if (conj->bool_expr_type == 2 && conj->children.size() == 1 &&
+                            conj->children[0] && conj->children[0]->type == ExpressionType::BOUND_COLUMN_REF) {
+                            is_standalone_mark_test = true;
+                        }
+                    } else if (expression->type == ExpressionType::BOUND_FUNCTION) {
+                        auto* fn = static_cast<BoundFunctionExpression*>(expression.get());
+                        if (fn->children.size() == 1 && fn->children[0] &&
+                            fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                            (fn->function_name == "is_true" || fn->function_name == "is_false" ||
+                             fn->function_name == "is_not_true" || fn->function_name == "is_not_false")) {
+                            is_standalone_mark_test = true;
+                        }
+                    }
+                }
+                if (!is_standalone_mark_test) {
+                    CollectReferencedTables(expression.get(), table_bindings);
+                }
             }
             break;
         }
@@ -98,7 +142,7 @@ void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan, std::set
     }
 
     for (auto& child : plan->children) {
-        DisableMarkJoinConversionForConsumedMarkers(child.get(), table_bindings);
+        DisableMarkJoinConversionForConsumedMarkers(child.get(), table_bindings, allow_standalone_filter_marks);
     }
 }
 

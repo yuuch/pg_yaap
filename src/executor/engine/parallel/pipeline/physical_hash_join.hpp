@@ -217,6 +217,8 @@ public:
 	uint16_t n_filter_steps() const { return n_filter_steps_; }
 	uint16_t filter_bool_regs() const { return filter_bool_regs_; }
 	HashJoinMatchMode join_mode() const { return join_mode_; }
+	bool null_keys_match() const { return null_keys_match_; }
+	void set_null_keys_match(bool v) { null_keys_match_ = v; }
 	uint32_t filter_string_const_bytes() const { return filter_string_const_bytes_; }
 	dsa_pointer shared_payload_dp() const;
 	dsa_pointer runtime_filter_dp() const { return runtime_filter_dp_; }
@@ -248,6 +250,7 @@ private:
 	uint16_t     n_filter_steps_;
 	uint16_t     filter_bool_regs_;
 	HashJoinMatchMode join_mode_;
+	bool null_keys_match_ = false;
 	uint32_t     filter_string_const_bytes_;
 	dsa_pointer  shared_payload_dp_;
 	dsa_pointer  runtime_filter_dp_ = InvalidDsaPointer;

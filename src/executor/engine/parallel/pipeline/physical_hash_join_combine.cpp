@@ -75,6 +75,8 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 {
 	if (layout == nullptr || tdc == nullptr || row_ptr == nullptr || layout->column_count != 1)
 		return false;
+	if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0))
+		return false;
 
 	const TdcColumnDesc &col = layout->columns[0];
 	switch (col.kind)

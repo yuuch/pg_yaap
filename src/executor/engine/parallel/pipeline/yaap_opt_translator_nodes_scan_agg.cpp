@@ -1534,9 +1534,9 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 		bool has_string = (chosen.decode_kind == ColumnDecodeKind::STRING_REF);
 		bool has_double = (chosen.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8);
 		bool has_numeric = (chosen.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
+		bool has_wide_numeric = ColumnSchemaIsWideNumeric(chosen);
 		bool has_int64 = (chosen.decode_kind == ColumnDecodeKind::INT64_INT8);
 		int8_t max_scale = schema_numeric_scale(chosen);
-		int32 max_numeric_typmod = chosen.typmod;
 
 		for (size_t b = 1; b < branch_outs.size(); ++b)
 		{
@@ -1548,12 +1548,11 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			else if (s.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 			{
 				has_numeric = true;
+				if (ColumnSchemaIsWideNumeric(s))
+					has_wide_numeric = true;
 				const int8_t sc = schema_numeric_scale(s);
 				if (sc > max_scale)
-				{
 					max_scale = sc;
-					max_numeric_typmod = s.typmod;
-				}
 			}
 			else if (s.decode_kind == ColumnDecodeKind::INT64_INT8)
 				has_int64 = true;
@@ -1580,16 +1579,19 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 		{
 			chosen.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
 			chosen.type_oid = NUMERICOID;
-			chosen.typmod = max_numeric_typmod;
+			chosen.typmod = MakeNumericTypmod(has_wide_numeric ? 38 : 18, max_scale);
 			chosen.typlen = sizeof(int64_t);
 			chosen.typbyval = true;
 		}
 		else if (has_int64)
 		{
 			chosen.decode_kind = ColumnDecodeKind::INT64_INT8;
-			chosen.type_oid = INT8OID;
+			if (chosen.type_oid != DATEOID)
+			{
+				chosen.type_oid = INT8OID;
+				chosen.typlen = sizeof(int64_t);
+			}
 			chosen.typmod = -1;
-			chosen.typlen = sizeof(int64_t);
 			chosen.typbyval = true;
 		}
 		chosen.chunk_slot = static_cast<uint8_t>(c);
@@ -1629,11 +1631,17 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			const int8_t src_scale = schema_numeric_scale(src);
 			const int8_t dst_scale = schema_numeric_scale(dst);
 			if (src.decode_kind == dst.decode_kind && src_scale == dst_scale)
+			{
+				/* Keep wide128/non-wide128 typmod aligned with target_schema so every
+				 * branch's TupleDataLayout matches output_layout byte-for-byte. */
+				effective_schema[c].typmod = dst.typmod;
 				continue;
+			}
 
 			const uint16_t first_step = static_cast<uint16_t>(cast_steps.size());
 			uint8_t cur_slot = src.chunk_slot;
-			if (src.decode_kind == ColumnDecodeKind::INT32_INT4 &&
+			if ((src.decode_kind == ColumnDecodeKind::INT32_INT4 ||
+				 src.decode_kind == ColumnDecodeKind::INT32_DATE) &&
 				(dst.decode_kind == ColumnDecodeKind::INT64_INT8 ||
 				 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
 			{
@@ -2142,6 +2150,20 @@ TranslateWindowNode(const PhysicalWindow &window,
 	if (!DsaPointerIsValid(input_layout_dp) || !DsaPointerIsValid(wf_descs_dp))
 		return false;
 
+	pipeline::PhysicalMaterialize *direct_union_mat = nullptr;
+	if (project_exprs.empty() && win_child != nullptr &&
+		win_child->type() == pg_yaap::pipeline::PhysicalOperatorType::MATERIALIZE)
+	{
+		auto *mat = static_cast<pg_yaap::pipeline::PhysicalMaterialize *>(win_child.get());
+		if (mat->producer == nullptr && !mat->union_branch_sinks.empty())
+			direct_union_mat = mat;
+	}
+
+	const dsa_pointer shared_payload_dp = (direct_union_mat != nullptr)
+		? pg_yaap::pipeline::CreateWindowSharedPayload(
+			state->runtime_dsa, static_cast<uint16_t>(part_key_indices.size()))
+		: InvalidDsaPointer;
+
 	auto win_op = std::make_unique<PipelineWindow>(
 		input_layout_dp,
 		part_keys_dp,
@@ -2149,8 +2171,22 @@ TranslateWindowNode(const PhysicalWindow &window,
 		order_keys_dp,
 		static_cast<uint16_t>(order_key_descs.size()),
 		wf_descs_dp,
-		static_cast<uint16_t>(wf_descs.size()));
-	win_op->AddChild(std::move(win_child));
+		static_cast<uint16_t>(wf_descs.size()),
+		shared_payload_dp,
+		nullptr,
+		window.rank_limit);
+	if (direct_union_mat != nullptr)
+	{
+		for (auto &branch_sink : direct_union_mat->union_branch_sinks)
+		{
+			win_op->AddUnionBranch(branch_sink->TakeChild(0), branch_sink->layout_dp);
+		}
+		win_child.reset();
+	}
+	else
+	{
+		win_op->AddChild(std::move(win_child));
+	}
 
 	out.op = std::move(win_op);
 	out.cols = child.cols;

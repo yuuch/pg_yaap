@@ -15,6 +15,7 @@ extern bool pg_yaap_trace_hooks;
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -130,6 +131,8 @@ BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
 			distinct_agg.numeric_scale);
 	}
 	TupleDataLayoutSeal(&distinct_layout);
+	if (layout->validity_width > 0)
+		TupleDataLayoutEnableValidity(&distinct_layout);
 	return SerializeTupleDataLayout(distinct_layout, dsa);
 }
 
@@ -195,6 +198,11 @@ CopyTdcGroupColumns(const TupleDataLayout *layout,
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = layout->columns[col_idx];
+		if (TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
+		{
+			std::memset(dst_row + col.offset, 0, col.width);
+			continue;
+		}
 		if (col.kind != TdcColumnKind::STRING_REF)
 		{
 			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
@@ -210,6 +218,10 @@ CopyTdcGroupColumns(const TupleDataLayout *layout,
 			elog(ERROR, "pg_yaap: hash aggregate TDC copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
+	if (layout->validity_width > 0)
+		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
+			src_row + TupleDataLayoutValidityOffset(layout),
+			layout->validity_width);
 }
 
 static void
@@ -467,6 +479,19 @@ TryInitSegmentBackedTdc(ExecCtx &ctx, HashAggPartition &part,
 			}
 		}
 	}
+	if (state != nullptr && ctx.control != nullptr && buffer::YaapBufferOverSoftLimit(state))
+	{
+		const uint64_t need = arena != nullptr ? arena->segment_size : (1024u * 1024u);
+		uint64_t freed = 0;
+		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+			freed += buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, state,
+				ctx.control->large_shared_segment_arena_root,
+				&ctx.control->spill_fileset, ctx.mcxt, need);
+		if (freed < need && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+			(void) buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, state,
+				ctx.control->shared_segment_arena_root,
+				&ctx.control->spill_fileset, ctx.mcxt, need - freed);
+	}
 	const buffer::YaapSegmentHandle handle = buffer::YaapSharedSegmentArenaAllocate(
 		ctx.dsa, state, arena_dp, ExecutionTaskSlot(ctx));
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, handle);
@@ -518,6 +543,8 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		return;
 	if (ctx.control == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: hash aggregate spill control missing")));
+	buffer::YaapSpillStore store(ctx.mcxt);
+	bool store_attached = false;
 	for (dsa_pointer dp = part.segment_first_desc_dp; DsaPointerIsValid(dp);)
 	{
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
@@ -532,15 +559,19 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 		}
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
-		char prefix[96];
-		std::snprintf(prefix, sizeof(prefix), "pg_yaap_localagg_%u_%u_%u_%u",
-			static_cast<unsigned>(MyProcPid), partition_id, segment->segment_id,
-			segment->generation);
-		buffer::YaapSpillStore store(ctx.mcxt);
-		store.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		buffer::YaapSpillStore *store_ptr = nullptr;
+		if (segment->spill_extent.file_name[0] == '\0')
+		{
+			if (!store_attached)
+			{
+				store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				store_attached = true;
+			}
+			store_ptr = &store;
+		}
 		buffer::YaapSpillExtent extent{};
 		if (!buffer::YaapSharedSegmentSpill(ctx.dsa, state, handle,
-			part.segment_arena_dp, &store, &extent))
+			part.segment_arena_dp, store_ptr, &extent))
 			ereport(ERROR, (errmsg("pg_yaap: hash aggregate local segment spill failed")));
 		dp = next;
 	}
@@ -552,6 +583,7 @@ SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 								  uint64_t target_resident,
 								  const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr)
 {
+	(void) partition_id;
 	if (!part.segment_backed || ctx.control == nullptr)
 		return;
 	auto *state = ResolveBufferState(ctx);
@@ -559,6 +591,8 @@ SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 		return;
 	if (include_tail)
 		PrepareSegmentForRead(ctx, part);
+	buffer::YaapSpillStore store(ctx.mcxt);
+	bool store_attached = false;
 	for (dsa_pointer dp = part.segment_first_desc_dp; DsaPointerIsValid(dp);)
 	{
 		if (buffer::YaapBufferResidentBytes(state) <= target_resident)
@@ -581,15 +615,19 @@ SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
 		}
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
-		char prefix[96];
-		std::snprintf(prefix, sizeof(prefix), "pg_yaap_localagg_ev_%u_%u_%u_%u",
-			static_cast<unsigned>(MyProcPid), partition_id, segment->segment_id,
-			segment->generation);
-		buffer::YaapSpillStore store(ctx.mcxt);
-		store.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		buffer::YaapSpillStore *store_ptr = nullptr;
+		if (segment->spill_extent.file_name[0] == '\0')
+		{
+			if (!store_attached)
+			{
+				store.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				store_attached = true;
+			}
+			store_ptr = &store;
+		}
 		buffer::YaapSpillExtent extent{};
 		buffer::YaapSharedSegmentSpill(ctx.dsa, state, handle,
-			part.segment_arena_dp, &store, &extent);
+			part.segment_arena_dp, store_ptr, &extent);
 		dp = next;
 	}
 }
@@ -920,6 +958,20 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 					freed = EvictIdleGlobalHashAggSegments(ctx, partitions, partition_count,
 						current_part_id, segment, 0, false) || freed;
 				}
+				if (!freed && ctx.control != nullptr)
+				{
+					const buffer::YaapSegmentHandle excl{segment->arena_id, segment->segment_id, segment->generation};
+					if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+						buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+							ctx.control->large_shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, excl) > 0)
+						freed = true;
+					if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+						buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
+							ctx.control->shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, excl) > 0)
+						freed = true;
+				}
 			}
 			if (!freed)
 				pg_usleep(200L);
@@ -1000,8 +1052,11 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 		? buffer_state->soft_limit : resident_threshold;
 	if (buffer::YaapBufferResidentBytes(buffer_state) <= limit)
 		return false;
+	(void) partition_id;
 	bool spilled_all = true;
 	bool evicted_any = false;
+	buffer::YaapSpillStore spill(ctx.mcxt);
+	bool spill_attached = false;
 	for (dsa_pointer dp = part.segment_first_desc_dp; DsaPointerIsValid(dp);)
 	{
 		if (buffer::YaapBufferResidentBytes(buffer_state) <= limit)
@@ -1024,17 +1079,22 @@ SpillHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part,
 		if (seg_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
 			pg_atomic_read_u32(&segment->readers) == 0)
 		{
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			char prefix[128];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_agg_%u_%u_%u",
-				partition_id, segment->segment_id, segment->generation);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+			buffer::YaapSpillStore *spill_ptr = nullptr;
+			if (segment->spill_extent.file_name[0] == '\0')
+			{
+				if (!spill_attached)
+				{
+					spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+					spill_attached = true;
+				}
+				spill_ptr = &spill;
+			}
 			buffer::YaapSpillExtent extent{};
 			const buffer::YaapSegmentHandle handle{segment->arena_id,
 				segment->segment_id, segment->generation};
 			const dsa_pointer old_payload_dp = segment->payload_dp;
 			if (buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-				part.segment_arena_dp, &spill, &extent))
+				part.segment_arena_dp, spill_ptr, &extent))
 			{
 				if (part.tdc_dp == old_payload_dp)
 					part.tdc_dp = InvalidDsaPointer;
@@ -1798,18 +1858,30 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 						{
 							case TdcAggKind::SUM_INT64:
 							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
 								int64_t cur = 0;
+								int64_t cnt = 0;
 								std::memcpy(&cur, row_ptr + agg.offset, sizeof(int64_t));
+								std::memcpy(&cnt, row_ptr + agg.offset + 8, sizeof(int64_t));
 								cur += in.get_int64(agg.src_col_idx, r);
+								cnt += 1;
 								std::memcpy(row_ptr + agg.offset, &cur, sizeof(int64_t));
+								std::memcpy(row_ptr + agg.offset + 8, &cnt, sizeof(int64_t));
 								break;
 							}
 							case TdcAggKind::SUM_NUMERIC:
 							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
 								NumericWideInt cur{};
+								int64_t cnt = 0;
 								std::memcpy(&cur, row_ptr + agg.offset, sizeof(NumericWideInt));
+								std::memcpy(&cnt, row_ptr + agg.offset + 16, sizeof(int64_t));
 								cur += in.get_wide128(agg.src_col_idx, r);
+								cnt += 1;
 								std::memcpy(row_ptr + agg.offset, &cur, sizeof(NumericWideInt));
+								std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(int64_t));
 								break;
 							}
 							case TdcAggKind::COUNT_STAR:
@@ -1831,6 +1903,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 								break;
 							case TdcAggKind::AVG_NUMERIC:
 							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
 								NumericWideInt cur{};
 								int64_t cnt = 0;
 								std::memcpy(&cur, row_ptr + agg.offset, sizeof(NumericWideInt));
@@ -1841,9 +1915,32 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 								std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(int64_t));
 								break;
 							}
+							case TdcAggKind::STDDEV_SAMP:
+							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
+								const double x = static_cast<double>(in.get_wide128(agg.src_col_idx, r));
+								int64_t cnt = 0;
+								double mean = 0.0;
+								double m2 = 0.0;
+								std::memcpy(&cnt, row_ptr + agg.offset, sizeof(cnt));
+								std::memcpy(&mean, row_ptr + agg.offset + 8, sizeof(mean));
+								std::memcpy(&m2, row_ptr + agg.offset + 16, sizeof(m2));
+								cnt += 1;
+								const double delta = x - mean;
+								mean += delta / static_cast<double>(cnt);
+								const double delta2 = x - mean;
+								m2 += delta * delta2;
+								std::memcpy(row_ptr + agg.offset, &cnt, sizeof(cnt));
+								std::memcpy(row_ptr + agg.offset + 8, &mean, sizeof(mean));
+								std::memcpy(row_ptr + agg.offset + 16, &m2, sizeof(m2));
+								break;
+							}
 							case TdcAggKind::MIN_INT64:
 							case TdcAggKind::MIN_NUMERIC:
 							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
 								const int64_t val = in.get_int64(agg.src_col_idx, r);
 								int64_t cur = 0;
 								std::memcpy(&cur, row_ptr + agg.offset, sizeof(int64_t));
@@ -1854,6 +1951,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 							case TdcAggKind::MAX_INT64:
 							case TdcAggKind::MAX_NUMERIC:
 							{
+								if (in.nulls[agg.src_col_idx][r] != 0)
+									break;
 								const int64_t val = in.get_int64(agg.src_col_idx, r);
 								int64_t cur = 0;
 								std::memcpy(&cur, row_ptr + agg.offset, sizeof(int64_t));
@@ -2011,6 +2110,20 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
+		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, i))
+		{
+			chunk.nulls[i][row_idx] = 1;
+			switch (col.kind)
+			{
+				case TdcColumnKind::INT32: chunk.int32_columns[i][row_idx] = 0; break;
+				case TdcColumnKind::INT64: chunk.int64_columns[i][row_idx] = 0; break;
+				case TdcColumnKind::INT128: chunk.set_wide128(i, row_idx, WideIntFromInt64(0)); break;
+				case TdcColumnKind::DOUBLE: chunk.double_columns[i][row_idx] = 0.0; break;
+				case TdcColumnKind::STRING_REF: chunk.string_columns[i][row_idx] = VecStringRef{0, 0, 0}; break;
+			}
+			continue;
+		}
+		chunk.nulls[i][row_idx] = 0;
 		switch (col.kind)
 		{
 			case TdcColumnKind::INT32:
@@ -2059,11 +2172,41 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const uint16_t out_col = static_cast<uint16_t>(layout->column_count + a);
+		if (agg.kind == TdcAggKind::SUM_INT64)
+		{
+			int64_t sum = 0;
+			int64_t count = 0;
+			std::memcpy(&sum, row_ptr + agg.offset, sizeof(sum));
+			std::memcpy(&count, row_ptr + agg.offset + 8, sizeof(count));
+			if (count != 0)
+			{
+				chunk.int64_columns[out_col][row_idx] = sum;
+				chunk.nulls[out_col][row_idx] = 0;
+			}
+			else
+			{
+				chunk.int64_columns[out_col][row_idx] = 0;
+				chunk.nulls[out_col][row_idx] = 1;
+			}
+			continue;
+		}
 		if (agg.kind == TdcAggKind::SUM_NUMERIC)
 		{
 			NumericWideInt sum;
+			int64_t count = 0;
 			std::memcpy(&sum, row_ptr + agg.offset, sizeof(sum));
-			chunk.set_wide128(layout->column_count + a, row_idx, sum);
+			std::memcpy(&count, row_ptr + agg.offset + 16, sizeof(count));
+			if (count != 0)
+			{
+				chunk.set_wide128(out_col, row_idx, sum);
+				chunk.nulls[out_col][row_idx] = 0;
+			}
+			else
+			{
+				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
+				chunk.nulls[out_col][row_idx] = 1;
+			}
 			continue;
 		}
 		if (agg.kind == TdcAggKind::AVG_NUMERIC)
@@ -2077,10 +2220,68 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 				const NumericWideInt scale = WideIntFromInt64(kDenseAggAvgScaleFactor);
 				const NumericWideInt cnt = WideIntFromInt64(count);
 				const NumericWideInt widened = (sum / cnt) * scale + ((sum % cnt) * scale) / cnt;
-				chunk.set_wide128(layout->column_count + a, row_idx, widened);
+				chunk.set_wide128(out_col, row_idx, widened);
+				chunk.nulls[out_col][row_idx] = 0;
 			}
 			else
-				chunk.set_wide128(layout->column_count + a, row_idx, WideIntFromInt64(0));
+			{
+				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
+				chunk.nulls[out_col][row_idx] = 1;
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::STDDEV_SAMP)
+		{
+			int64_t count = 0;
+			double m2 = 0.0;
+			std::memcpy(&count, row_ptr + agg.offset, sizeof(count));
+			std::memcpy(&m2, row_ptr + agg.offset + 16, sizeof(m2));
+			if (count >= 2)
+			{
+				const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
+				const double stddev = std::sqrt(var);
+				const double scaled_val = stddev * static_cast<double>(kDenseAggAvgScaleFactor);
+				const NumericWideInt widened = static_cast<NumericWideInt>(scaled_val + 0.5);
+				chunk.set_wide128(out_col, row_idx, widened);
+				chunk.nulls[out_col][row_idx] = 0;
+			}
+			else
+			{
+				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
+				chunk.nulls[out_col][row_idx] = 1;
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
+		{
+			int64_t v = 0;
+			std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
+			if (v == INT64_MAX)
+			{
+				chunk.int64_columns[out_col][row_idx] = 0;
+				chunk.nulls[out_col][row_idx] = 1;
+			}
+			else
+			{
+				chunk.int64_columns[out_col][row_idx] = v;
+				chunk.nulls[out_col][row_idx] = 0;
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
+		{
+			int64_t v = 0;
+			std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
+			if (v == INT64_MIN)
+			{
+				chunk.int64_columns[out_col][row_idx] = 0;
+				chunk.nulls[out_col][row_idx] = 1;
+			}
+			else
+			{
+				chunk.int64_columns[out_col][row_idx] = v;
+				chunk.nulls[out_col][row_idx] = 0;
+			}
 			continue;
 		}
 		if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
@@ -2089,8 +2290,8 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			std::memcpy(&ref, row_ptr + agg.offset, sizeof(ref));
 			if (ref.len == 0 && ref.offset == kTdcMinMaxStringEmptyOffset)
 			{
-				chunk.string_columns[layout->column_count + a][row_idx] = VecStringRef{0, 0, 0};
-				chunk.nulls[layout->column_count + a][row_idx] = 1;
+				chunk.string_columns[out_col][row_idx] = VecStringRef{0, 0, 0};
+				chunk.nulls[out_col][row_idx] = 1;
 			}
 			else
 			{
@@ -2099,14 +2300,16 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && ref.len != 0)
 					elog(ERROR, "pg_yaap: dense hashagg gather missing MIN/MAX string backing");
-				chunk.string_columns[layout->column_count + a][row_idx] =
+				chunk.string_columns[out_col][row_idx] =
 					chunk.store_string_bytes(ptr, ref.len);
+				chunk.nulls[out_col][row_idx] = 0;
 			}
 			continue;
 		}
 		int64_t v;
 		std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
-		chunk.int64_columns[layout->column_count + a][row_idx] = v;
+		chunk.int64_columns[out_col][row_idx] = v;
+		chunk.nulls[out_col][row_idx] = 0;
 	}
 }
 
@@ -3651,13 +3854,46 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.partition_count > 0 &&
 		!global.partitions[0].segment_backed)
 	{
+		uint64_t total_rows = 0;
+		for (uint32_t part_idx = 0; part_idx < global.partition_count; ++part_idx)
+		{
+			const HashAggPartition &part = global.partitions[part_idx];
+			if (part.segment_backed)
+				total_rows += part.segment_row_count;
+			else
+			{
+				const TupleDataCollection *ptdc = ResolveTdc(global.dsa, part.tdc_dp);
+				if (ptdc != nullptr)
+					total_rows += pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&ptdc->row_count));
+			}
+		}
 		TupleDataCollection *out_tdc = ResolveTdc(global.dsa, global.partitions[0].tdc_dp);
-		if (out_tdc != nullptr && pg_atomic_read_u32(&out_tdc->row_count) == 0)
+		if (total_rows == 0 && out_tdc != nullptr)
 		{
 			uint8_t *row_ptr = nullptr;
 			const uint32_t row_idx = TupleDataCollectionAppendRow(out_tdc, &row_ptr);
 			if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
 				elog(ERROR, "pg_yaap: ungrouped aggregate empty-input row allocation failed");
+			std::memset(row_ptr, 0, global.layout->row_width);
+			for (uint16_t a = 0; a < global.layout->aggregate_count; ++a)
+			{
+				const TdcAggregateDesc &agg = global.layout->aggregates[a];
+				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
+				{
+					const int64_t init_min = INT64_MAX;
+					std::memcpy(row_ptr + agg.offset, &init_min, sizeof(int64_t));
+				}
+				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
+				{
+					const int64_t init_max = INT64_MIN;
+					std::memcpy(row_ptr + agg.offset, &init_max, sizeof(int64_t));
+				}
+				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
+				{
+					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
+					std::memcpy(row_ptr + agg.offset, &init_str, sizeof(init_str));
+				}
+			}
 		}
 	}
 	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)
@@ -3948,6 +4184,17 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 				MemoryContextDelete(local.reload_mcxt);
 				local.reload_mcxt = nullptr;
 				local.reloaded_tdc = nullptr;
+			}
+			CleanupPartitionSpillState(ctx, part);
+			if (DsaPointerIsValid(part.aht_dp))
+			{
+				DestroyAht(ctx, part.aht_dp);
+				part.aht_dp = InvalidDsaPointer;
+			}
+			if (DsaPointerIsValid(part.tdc_dp))
+			{
+				dsa_free(ctx.dsa, part.tdc_dp);
+				part.tdc_dp = InvalidDsaPointer;
 			}
 			local.source_partition = UINT32_MAX;
 			local.source_cursor = 0;

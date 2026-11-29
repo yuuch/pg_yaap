@@ -14,6 +14,7 @@ extern "C" {
 #include "nodes/value.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/plancat.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -23,6 +24,7 @@ extern "C" {
 #include "yaap_adapter.hpp"
 
 #include <algorithm>
+#include <map>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -107,7 +109,7 @@ std::unique_ptr<Expression> CloneExpression(const Expression &expr) {
         }
         case ExpressionType::BOUND_CONSTANT: {
             const auto &constant = static_cast<const BoundConstantExpression &>(expr);
-            return std::make_unique<BoundConstantExpression>(constant.value, constant.is_null);
+            return std::make_unique<BoundConstantExpression>(constant.value, constant.is_null, constant.type_oid, constant.typmod);
         }
         case ExpressionType::BOUND_FUNCTION: {
             const auto &function = static_cast<const BoundFunctionExpression &>(expr);
@@ -321,7 +323,8 @@ std::string ExpressionSemanticKey(Expression* expression) {
         }
         case ExpressionType::BOUND_AGGREGATE: {
             auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg:" << aggregate->function_name << "(";
+            ss << "agg:" << aggregate->function_name
+               << (aggregate->is_distinct ? ":distinct(" : ":all(");
             for (size_t i = 0; i < aggregate->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -454,7 +457,66 @@ std::vector<Aggref *> CollectQueryAggregates(::Query *pg_query) {
             }
         }
     }
+    if (pg_query->windowClause != nullptr) {
+        foreach(lc, pg_query->windowClause) {
+            auto *wc = reinterpret_cast<WindowClause *>(lfirst(lc));
+            if (wc == nullptr) {
+                continue;
+            }
+            ListCell *wlc = nullptr;
+            foreach(wlc, wc->partitionClause) {
+                auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(wlc));
+                auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+                if (tle != nullptr && tle->resjunk) {
+                    CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+                }
+            }
+            foreach(wlc, wc->orderClause) {
+                auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(wlc));
+                auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+                if (tle != nullptr && tle->resjunk) {
+                    CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+                }
+            }
+        }
+    }
     return aggrefs;
+}
+
+static bool CollectGroupingFuncNodesWalker(::Node *node, void *context) {
+    if (node == nullptr) {
+        return false;
+    }
+    auto &gfuncs = *static_cast<std::vector<GroupingFunc *> *>(context);
+    if (IsA(node, GroupingFunc)) {
+        auto *gf = reinterpret_cast<GroupingFunc *>(node);
+        if (gf->agglevelsup == 0) {
+            gfuncs.push_back(gf);
+        }
+        return false;
+    }
+    if (IsA(node, SubLink)) {
+        return false;
+    }
+    return expression_tree_walker(node, CollectGroupingFuncNodesWalker, context);
+}
+
+static std::vector<GroupingFunc *> CollectQueryGroupingFuncs(::Query *pg_query) {
+    std::vector<GroupingFunc *> gfuncs;
+    if (pg_query == nullptr) {
+        return gfuncs;
+    }
+    ListCell *lc = nullptr;
+    foreach(lc, pg_query->targetList) {
+        auto *te = reinterpret_cast<TargetEntry *>(lfirst(lc));
+        if (te != nullptr && te->expr != nullptr) {
+            CollectGroupingFuncNodesWalker(reinterpret_cast<Node *>(te->expr), &gfuncs);
+        }
+    }
+    if (pg_query->havingQual != nullptr) {
+        CollectGroupingFuncNodesWalker(pg_query->havingQual, &gfuncs);
+    }
+    return gfuncs;
 }
 
 bool TryResolveTargetListBinding(::Query *pg_query,
@@ -585,10 +647,14 @@ std::vector<ProducedOutput> CollectProducedOutputs(LogicalOperator* input) {
         case LogicalOperatorType::LOGICAL_SET_OPERATION: {
             auto* setop = static_cast<LogicalSetOperation*>(input);
             for (size_t idx = 0; idx < setop->output_names.size(); ++idx) {
-				outputs.push_back(MakeProducedOutput(
+                auto out = MakeProducedOutput(
                     ColumnBinding{setop->table_index, ProjectionIndex{idx}},
-					"setop",
-					setop->output_names[idx]));
+                    "setop",
+                    setop->output_names[idx]);
+                if (idx < setop->output_semantic_keys.size() && !setop->output_semantic_keys[idx].empty()) {
+                    out.semantic_key = setop->output_semantic_keys[idx];
+                }
+                outputs.push_back(std::move(out));
             }
             break;
         }
@@ -1263,9 +1329,23 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
     }
 
     LogicalOperator* eff_input = SkipTransparentOperators(input);
+    while (eff_input && eff_input->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+           eff_input->children.size() == 2 && eff_input->children[1] != nullptr) {
+        eff_input = SkipTransparentOperators(eff_input->children[1].get());
+    }
     {
         auto raw_fp = ExpressionSemanticKey(expression.get());
-        if (eff_input->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        if (eff_input->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+            auto* setop = static_cast<LogicalSetOperation*>(eff_input);
+            for (size_t idx = 0; idx < setop->output_semantic_keys.size() && idx < setop->output_names.size(); ++idx) {
+                if (!setop->output_semantic_keys[idx].empty() && setop->output_semantic_keys[idx] == raw_fp) {
+                    return std::make_unique<BoundColumnRefExpression>(
+                        ColumnBinding{setop->table_index, ProjectionIndex{idx}},
+                        "setop",
+                        setop->output_names[idx]);
+                }
+            }
+        } else if (eff_input->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
             auto* aggregate = static_cast<LogicalAggregate*>(eff_input);
             for (size_t idx = 0; idx < aggregate->groups.size(); ++idx) {
                 if (ExpressionSemanticKey(aggregate->groups[idx].get()) == raw_fp ||
@@ -1424,6 +1504,11 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
         }
     }
 
+    if (input->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+        input->children.size() == 2 && input->children[1] != nullptr) {
+        return RewriteToProducedBinding(input->children[1].get(), std::move(expression));
+    }
+
     if (input->type == LogicalOperatorType::LOGICAL_DISTINCT && input->children.size() == 1 &&
         input->children[0] != nullptr) {
         return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
@@ -1432,11 +1517,15 @@ std::unique_ptr<Expression> RewriteToProducedBinding(LogicalOperator* input, std
     if (input->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
         auto* setop = static_cast<LogicalSetOperation*>(input);
         if (input->children.size() == 2) {
-            if (input->children[0] && input->children[0]->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+            if (input->children[0] &&
+                (input->children[0]->type == LogicalOperatorType::LOGICAL_SET_OPERATION ||
+                 input->children[0]->type == LogicalOperatorType::LOGICAL_DISTINCT)) {
                 expression = RewriteToProducedBinding(input->children[0].get(), std::move(expression));
                 fingerprint = ExpressionSemanticKey(expression.get());
             }
-            if (input->children[1] && input->children[1]->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+            if (input->children[1] &&
+                (input->children[1]->type == LogicalOperatorType::LOGICAL_SET_OPERATION ||
+                 input->children[1]->type == LogicalOperatorType::LOGICAL_DISTINCT)) {
                 expression = RewriteToProducedBinding(input->children[1].get(), std::move(expression));
                 fingerprint = ExpressionSemanticKey(expression.get());
             }
@@ -1869,6 +1958,7 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslateSetOperation(::Query* pg_
     if (setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT) {
         auto join_op = std::make_unique<LogicalComparisonJoin>(
             setop_stmt->op == SETOP_INTERSECT ? JOIN_SEMI : JOIN_ANTI);
+        join_op->null_keys_match = true;
         for (size_t idx = 0; idx < left_outputs.size(); ++idx) {
             auto eq = std::make_unique<BoundFunctionExpression>("=", InvalidOid);
             eq->children.push_back(std::make_unique<BoundColumnRefExpression>(
@@ -1974,6 +2064,12 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
              function_name == "numeric" || function_name == "float8" || function_name == "float4")) {
             return std::move(translated_args[0]);
         }
+        if (translated_args.size() == 2 &&
+            function_name == "numeric" &&
+            translated_args[0]->type == ExpressionType::BOUND_CONSTANT &&
+            translated_args[1]->type == ExpressionType::BOUND_CONSTANT) {
+            return std::move(translated_args[0]);
+        }
 
         auto duck_expr = std::make_unique<BoundFunctionExpression>(function_name, func->funcid);
         duck_expr->children = std::move(translated_args);
@@ -1982,7 +2078,8 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
 
     if (IsA(pg_expr, OpExpr)) {
         OpExpr* op = (OpExpr*)pg_expr;
-        auto duck_expr = std::make_unique<BoundFunctionExpression>(get_opname(op->opno), op->opno);
+        std::string op_name = get_opname(op->opno);
+        auto duck_expr = std::make_unique<BoundFunctionExpression>(op_name, op->opno);
         
         ListCell* lc;
         foreach(lc, op->args) {
@@ -1992,6 +2089,34 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
                 throw std::runtime_error("Failed to translate OpExpr argument");
             }
             duck_expr->children.push_back(std::move(child_expr));
+        }
+        if (duck_expr->children.size() == 2 &&
+            duck_expr->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+            duck_expr->children[1]->type == ExpressionType::BOUND_CONSTANT &&
+            (op_name == "+" || op_name == "-" || op_name == "*")) {
+            const auto* lhs = static_cast<const BoundConstantExpression*>(duck_expr->children[0].get());
+            const auto* rhs = static_cast<const BoundConstantExpression*>(duck_expr->children[1].get());
+            if (!lhs->is_null && !rhs->is_null) {
+                auto parse_i64 = [](const std::string& s, int64_t& out) -> bool {
+                    if (s.empty()) return false;
+                    char* end = nullptr;
+                    errno = 0;
+                    long long v = std::strtoll(s.c_str(), &end, 10);
+                    if (errno != 0 || end != s.c_str() + s.size()) return false;
+                    out = static_cast<int64_t>(v);
+                    return true;
+                };
+                int64_t lv = 0, rv = 0, res = 0;
+                if (parse_i64(lhs->value, lv) && parse_i64(rhs->value, rv)) {
+                    bool ok = false;
+                    if (op_name == "+") ok = !__builtin_add_overflow(lv, rv, &res);
+                    else if (op_name == "-") ok = !__builtin_sub_overflow(lv, rv, &res);
+                    else if (op_name == "*") ok = !__builtin_mul_overflow(lv, rv, &res);
+                    if (ok) {
+                        return std::make_unique<BoundConstantExpression>(std::to_string(res), false);
+                    }
+                }
+            }
         }
         return duck_expr;
     }
@@ -2048,13 +2173,47 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         ScalarArrayOpExpr* saop = (ScalarArrayOpExpr*)pg_expr;
         std::vector<std::unique_ptr<Expression>> translated_args;
         ListCell* lc;
+        int arg_idx = 0;
         foreach(lc, saop->args) {
             ::Node* arg = (::Node*)lfirst(lc);
-            auto child_expr = TranslateExpression(arg);
+            std::unique_ptr<Expression> child_expr;
+            if (arg_idx == 1 && arg != nullptr && IsA(arg, Const)) {
+                Const* con = (Const*)arg;
+                Oid elem_type = !con->constisnull ? get_element_type(con->consttype) : InvalidOid;
+                if (OidIsValid(elem_type)) {
+                    int16 typlen;
+                    bool typbyval;
+                    char typalign;
+                    get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
+                    Datum* elems = nullptr;
+                    bool* nulls = nullptr;
+                    int nelems = 0;
+                    deconstruct_array(DatumGetArrayTypeP(con->constvalue),
+                                      elem_type, typlen, typbyval, typalign,
+                                      &elems, &nulls, &nelems);
+                    Oid output_func;
+                    bool is_varlena;
+                    getTypeOutputInfo(elem_type, &output_func, &is_varlena);
+                    auto array_expr = std::make_unique<BoundFunctionExpression>("array", InvalidOid);
+                    for (int i = 0; i < nelems; ++i) {
+                        if (nulls[i]) {
+                            array_expr->children.push_back(std::make_unique<BoundConstantExpression>("NULL", true));
+                        } else {
+                            char* val = OidOutputFunctionCall(output_func, elems[i]);
+                            array_expr->children.push_back(std::make_unique<BoundConstantExpression>(val, false));
+                        }
+                    }
+                    child_expr = std::move(array_expr);
+                }
+            }
+            if (!child_expr) {
+                child_expr = TranslateExpression(arg);
+            }
             if (!child_expr) {
                 throw std::runtime_error("Failed to translate ScalarArrayOpExpr argument");
             }
             translated_args.push_back(std::move(child_expr));
+            ++arg_idx;
         }
         if (translated_args.size() == 2) {
             auto rewritten = TryRewriteScalarArrayMembership(saop->useOr,
@@ -2116,6 +2275,54 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
             array_expr->children.push_back(std::move(child_expr));
         }
         return array_expr;
+    }
+
+    if (IsA(pg_expr, ArrayCoerceExpr)) {
+        ArrayCoerceExpr* ac = (ArrayCoerceExpr*)pg_expr;
+        if (ac->arg != nullptr && IsA(ac->arg, ArrayExpr)) {
+            ArrayExpr* array = (ArrayExpr*)ac->arg;
+            auto array_expr = std::make_unique<BoundFunctionExpression>("array", InvalidOid);
+            ListCell* lc;
+            foreach(lc, array->elements) {
+                ::Node* element = (::Node*)lfirst(lc);
+                auto child_expr = TranslateExpression(element);
+                if (!child_expr) {
+                    throw std::runtime_error("Failed to translate ArrayCoerceExpr element");
+                }
+                array_expr->children.push_back(std::move(child_expr));
+            }
+            return array_expr;
+        }
+        if (ac->arg != nullptr && IsA(ac->arg, Const)) {
+            Const* con = (Const*)ac->arg;
+            Oid elem_type = !con->constisnull ? get_element_type(con->consttype) : InvalidOid;
+            if (OidIsValid(elem_type)) {
+                int16 typlen;
+                bool typbyval;
+                char typalign;
+                get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
+                Datum* elems = nullptr;
+                bool* nulls = nullptr;
+                int nelems = 0;
+                deconstruct_array(DatumGetArrayTypeP(con->constvalue),
+                                  elem_type, typlen, typbyval, typalign,
+                                  &elems, &nulls, &nelems);
+                Oid output_func;
+                bool is_varlena;
+                getTypeOutputInfo(elem_type, &output_func, &is_varlena);
+                auto array_expr = std::make_unique<BoundFunctionExpression>("array", InvalidOid);
+                for (int i = 0; i < nelems; ++i) {
+                    if (nulls[i]) {
+                        array_expr->children.push_back(std::make_unique<BoundConstantExpression>("NULL", true));
+                    } else {
+                        char* val = OidOutputFunctionCall(output_func, elems[i]);
+                        array_expr->children.push_back(std::make_unique<BoundConstantExpression>(val, false));
+                    }
+                }
+                return array_expr;
+            }
+        }
+        return TranslateExpression((::Node*)ac->arg);
     }
 
     if (IsA(pg_expr, RowCompareExpr)) {
@@ -2181,17 +2388,30 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         return duck_expr;
     }
 
+    if (IsA(pg_expr, CaseTestExpr)) {
+        if (!case_test_arg_stack_.empty() && case_test_arg_stack_.back() != nullptr) {
+            return TranslateExpression(case_test_arg_stack_.back());
+        }
+        throw std::runtime_error("Unsupported CaseTestExpr outside CaseExpr context");
+    }
+
     if (IsA(pg_expr, CaseExpr)) {
         CaseExpr* case_expr = (CaseExpr*)pg_expr;
         auto duck_expr = std::make_unique<BoundFunctionExpression>("case", InvalidOid);
 
-        if (case_expr->arg != nullptr) {
-            auto arg_expr = TranslateExpression((::Node*)case_expr->arg);
-            if (!arg_expr) {
-                throw std::runtime_error("Failed to translate CaseExpr base argument");
+        struct CaseArgGuard {
+            std::vector<::Node*>& stack;
+            bool pushed = false;
+            CaseArgGuard(std::vector<::Node*>& s, ::Node* arg) : stack(s) {
+                if (arg != nullptr) {
+                    stack.push_back(arg);
+                    pushed = true;
+                }
             }
-            duck_expr->children.push_back(std::move(arg_expr));
-        }
+            ~CaseArgGuard() {
+                if (pushed) stack.pop_back();
+            }
+        } guard(case_test_arg_stack_, (::Node*)case_expr->arg);
 
         ListCell* lc;
         foreach(lc, case_expr->args) {
@@ -2292,17 +2512,28 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         return subquery_expr;
     }
 
+    if (IsA(pg_expr, GroupingFunc)) {
+        auto* gf = (GroupingFunc*)pg_expr;
+        auto fn = std::make_unique<BoundFunctionExpression>("__grouping_func", INT4OID);
+        ListCell* lc;
+        foreach(lc, gf->refs) {
+            fn->children.push_back(std::make_unique<BoundConstantExpression>(
+                std::to_string(lfirst_int(lc)), false, INT4OID, -1));
+        }
+        return fn;
+    }
+
     if (IsA(pg_expr, Const)) {
         Const* con = (Const*)pg_expr;
         if (con->constisnull) {
-            return std::make_unique<BoundConstantExpression>("NULL", true);
+            return std::make_unique<BoundConstantExpression>("NULL", true, con->consttype, con->consttypmod);
         }
 
         Oid output_func;
         bool is_varlena;
         getTypeOutputInfo(con->consttype, &output_func, &is_varlena);
         char* value = OidOutputFunctionCall(output_func, con->constvalue);
-        return std::make_unique<BoundConstantExpression>(value, false);
+        return std::make_unique<BoundConstantExpression>(value, false, con->consttype, con->consttypmod);
     }
 
     if (IsA(pg_expr, Param)) {
@@ -2355,10 +2586,758 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
     throw std::runtime_error(std::string("Unsupported expression node type: ") + std::to_string(nodeTag(pg_expr)));
 }
 
+static std::vector<std::set<Index>> ExpandGroupingSetNode(GroupingSet* gs) {
+    if (gs == nullptr) {
+        return {{}};
+    }
+    switch (gs->kind) {
+        case GROUPING_SET_EMPTY:
+            return {{}};
+        case GROUPING_SET_SIMPLE: {
+            std::set<Index> refs;
+            ListCell* lc;
+            foreach(lc, gs->content) {
+                refs.insert(static_cast<Index>(lfirst_int(lc)));
+            }
+            return {std::move(refs)};
+        }
+        case GROUPING_SET_ROLLUP: {
+            std::vector<std::vector<std::set<Index>>> parts;
+            ListCell* lc;
+            foreach(lc, gs->content) {
+                parts.push_back(ExpandGroupingSetNode((GroupingSet*)lfirst(lc)));
+            }
+            std::vector<std::set<Index>> out;
+            for (size_t prefix_len = parts.size(); ; --prefix_len) {
+                std::vector<std::set<Index>> cur = {{}};
+                for (size_t i = 0; i < prefix_len; ++i) {
+                    std::vector<std::set<Index>> next;
+                    for (const auto& lhs : cur) {
+                        for (const auto& rhs : parts[i]) {
+                            std::set<Index> merged = lhs;
+                            merged.insert(rhs.begin(), rhs.end());
+                            next.push_back(std::move(merged));
+                        }
+                    }
+                    cur = std::move(next);
+                }
+                for (auto& s : cur) {
+                    out.push_back(std::move(s));
+                }
+                if (prefix_len == 0) {
+                    break;
+                }
+            }
+            return out;
+        }
+        case GROUPING_SET_CUBE: {
+            std::vector<std::vector<std::set<Index>>> parts;
+            ListCell* lc;
+            foreach(lc, gs->content) {
+                parts.push_back(ExpandGroupingSetNode((GroupingSet*)lfirst(lc)));
+            }
+            if (parts.size() > 16) {
+                throw std::runtime_error("CUBE with more than 16 elements is not supported");
+            }
+            std::vector<std::set<Index>> out;
+            const size_t total = size_t{1} << parts.size();
+            for (size_t mask = total; mask-- > 0;) {
+                std::vector<std::set<Index>> cur = {{}};
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (((mask >> i) & 1u) == 0) {
+                        continue;
+                    }
+                    std::vector<std::set<Index>> next;
+                    for (const auto& lhs : cur) {
+                        for (const auto& rhs : parts[i]) {
+                            std::set<Index> merged = lhs;
+                            merged.insert(rhs.begin(), rhs.end());
+                            next.push_back(std::move(merged));
+                        }
+                    }
+                    cur = std::move(next);
+                }
+                for (auto& s : cur) {
+                    out.push_back(std::move(s));
+                }
+            }
+            return out;
+        }
+        case GROUPING_SET_SETS: {
+            std::vector<std::set<Index>> out;
+            ListCell* lc;
+            foreach(lc, gs->content) {
+                auto sub = ExpandGroupingSetNode((GroupingSet*)lfirst(lc));
+                for (auto& s : sub) {
+                    out.push_back(std::move(s));
+                }
+            }
+            return out;
+        }
+        default:
+            throw std::runtime_error("Unsupported GroupingSet kind");
+    }
+}
+
+static std::vector<std::set<Index>> ExpandQueryGroupingSets(::Query* pg_query) {
+    if (pg_query == nullptr || pg_query->groupingSets == nullptr) {
+        return {};
+    }
+    std::vector<std::set<Index>> cur = {{}};
+    ListCell* lc;
+    foreach(lc, pg_query->groupingSets) {
+        auto part = ExpandGroupingSetNode((GroupingSet*)lfirst(lc));
+        std::vector<std::set<Index>> next;
+        for (const auto& lhs : cur) {
+            for (const auto& rhs : part) {
+                std::set<Index> merged = lhs;
+                merged.insert(rhs.begin(), rhs.end());
+                next.push_back(std::move(merged));
+            }
+        }
+        cur = std::move(next);
+    }
+    return cur;
+}
+
+static void CollectExprColRefs(const Expression* expr,
+                               std::vector<const BoundColumnRefExpression*>& out,
+                               std::set<std::pair<size_t, size_t>>& seen) {
+    if (!expr) {
+        return;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+            auto key = std::make_pair(col->binding.table_index.index, col->binding.column_index.index);
+            if (seen.insert(key).second) {
+                out.push_back(col);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            for (const auto& ch : fn->children) {
+                CollectExprColRefs(ch.get(), out, seen);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            auto* agg = static_cast<const BoundAggregateExpression*>(expr);
+            for (const auto& ch : agg->children) {
+                CollectExprColRefs(ch.get(), out, seen);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                CollectExprColRefs(ch.get(), out, seen);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static std::unique_ptr<Expression> CloneExprWithBindingMap(
+    const Expression* expr,
+    const std::map<std::pair<size_t, size_t>, ColumnBinding>& bmap) {
+    if (!expr) {
+        return nullptr;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+            auto it = bmap.find({col->binding.table_index.index, col->binding.column_index.index});
+            ColumnBinding new_b = (it != bmap.end()) ? it->second : col->binding;
+            auto copy = std::make_unique<BoundColumnRefExpression>(new_b, col->table_name, col->column_name);
+            copy->not_null = col->not_null;
+            return copy;
+        }
+        case ExpressionType::BOUND_CONSTANT: {
+            auto* con = static_cast<const BoundConstantExpression*>(expr);
+            return std::make_unique<BoundConstantExpression>(con->value, con->is_null, con->type_oid, con->typmod);
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            auto copy = std::make_unique<BoundFunctionExpression>(fn->function_name, fn->op_oid);
+            copy->winref = fn->winref;
+            for (const auto& ch : fn->children) {
+                copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+            }
+            return copy;
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            auto* agg = static_cast<const BoundAggregateExpression*>(expr);
+            auto copy = std::make_unique<BoundAggregateExpression>(agg->function_name, agg->agg_oid, agg->is_distinct);
+            for (const auto& ch : agg->children) {
+                copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+            }
+            return copy;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            auto copy = std::make_unique<BoundConjunctionExpression>(conj->bool_expr_type);
+            for (const auto& ch : conj->children) {
+                copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+            }
+            return copy;
+        }
+        default:
+            throw std::runtime_error("Unsupported expression inside GROUPING SETS / ROLLUP");
+    }
+}
+
 std::unique_ptr<LogicalOperator> YaapAdapter::TranslateAggregate(::Query* pg_query,
                                                                    std::unique_ptr<LogicalOperator> input) {
-    if (!pg_query->hasAggs && pg_query->groupClause == nullptr) {
+    if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr) {
         return input;
+    }
+
+    auto gsets = ExpandQueryGroupingSets(pg_query);
+    auto raw_gfuncs = CollectQueryGroupingFuncs(pg_query);
+    bool use_grouping_sets_expansion = false;
+    if (pg_query->groupingSets != nullptr && !gsets.empty()) {
+        if (gsets.size() > 1 || !raw_gfuncs.empty()) {
+            use_grouping_sets_expansion = true;
+        } else {
+            /* Single grouping set: check if it drops any groupClause column. */
+            ListCell* lc;
+            foreach(lc, pg_query->groupClause) {
+                auto* sgc = (SortGroupClause*)lfirst(lc);
+                if (gsets[0].find(sgc->tleSortGroupRef) == gsets[0].end()) {
+                    use_grouping_sets_expansion = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (use_grouping_sets_expansion) {
+        std::vector<Index> group_refs;
+        std::vector<std::unique_ptr<Expression>> group_exprs;
+        std::vector<std::string> raw_group_keys;
+        std::vector<std::string> group_names;
+        std::vector<Oid> group_type_oids;
+        std::vector<int32> group_typmods;
+
+        ListCell* lc;
+        foreach(lc, pg_query->groupClause) {
+            SortGroupClause* sgc = (SortGroupClause*)lfirst(lc);
+            TargetEntry* tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+            if (!tle) {
+                throw std::runtime_error("Group reference not found in targetList");
+            }
+            auto group_expr = TranslateExpression((::Node*)tle->expr);
+            const std::string raw_group_key = ExpressionSemanticKey(group_expr.get());
+            PromoteScalarSubqueryExpression(group_expr, input, *this);
+            group_refs.push_back(sgc->tleSortGroupRef);
+            group_names.push_back(
+                tle->resname ? tle->resname : DerivedColumnName(group_expr.get(), group_names.size()));
+            raw_group_keys.push_back(raw_group_key);
+            group_type_oids.push_back(exprType((::Node*)tle->expr));
+            group_typmods.push_back(exprTypmod((::Node*)tle->expr));
+            group_exprs.push_back(std::move(group_expr));
+        }
+
+        auto aggrefs = CollectQueryAggregates(pg_query);
+        std::set<std::string> aggregate_fingerprints;
+        std::vector<std::unique_ptr<Expression>> agg_exprs;
+        std::vector<std::string> raw_agg_keys;
+        std::vector<std::string> agg_names;
+        for (auto* aggref : aggrefs) {
+            auto aggregate_expr = TranslateExpression(reinterpret_cast<::Node*>(aggref));
+            const std::string raw_fingerprint = ExpressionSemanticKey(aggregate_expr.get());
+            if (!aggregate_fingerprints.insert(raw_fingerprint).second) {
+                continue;
+            }
+            PromoteScalarSubqueryExpression(aggregate_expr, input, *this);
+            agg_names.push_back(DerivedColumnName(aggregate_expr.get(), agg_names.size()));
+            raw_agg_keys.push_back(raw_fingerprint);
+            agg_exprs.push_back(std::move(aggregate_expr));
+        }
+
+        struct UniqueGroupingFunc {
+            std::vector<Index> refs;
+            std::string raw_key;
+            std::string name;
+        };
+        std::vector<UniqueGroupingFunc> unique_gfuncs;
+        std::set<std::string> gfunc_seen;
+        for (auto* gf : raw_gfuncs) {
+            auto gf_expr = TranslateExpression(reinterpret_cast<::Node*>(gf));
+            const std::string raw_key = ExpressionSemanticKey(gf_expr.get());
+            if (!gfunc_seen.insert(raw_key).second) {
+                continue;
+            }
+            UniqueGroupingFunc entry;
+            entry.raw_key = raw_key;
+            entry.name = "grouping_" + std::to_string(unique_gfuncs.size() + 1);
+            ListCell* rlc;
+            foreach(rlc, gf->refs) {
+                entry.refs.push_back(static_cast<Index>(lfirst_int(rlc)));
+            }
+            unique_gfuncs.push_back(std::move(entry));
+        }
+
+        /*
+         * Hierarchical ROLLUP optimization:
+         * When grouping sets form a nested superset chain S_0 >= S_1 >= ... >= S_m
+         * (true for every ROLLUP(...)) and every aggregate is a non-distinct
+         * decomposable aggregate (sum, min, max, avg), avoid materializing the raw
+         * input rows and re-aggregating them m+1 times. Instead:
+         *   input -> agg_0(S_0) -> cte_0 -> agg_1(S_1) -> cte_1 -> ... -> agg_m(S_m)
+         * Each level aggregates only the already-reduced groups of the level below.
+         */
+        auto can_chain_rollup = [&]() -> bool {
+            if (gsets.size() < 2) {
+                return false;
+            }
+            for (const auto& ae : agg_exprs) {
+                if (!ae || ae->type != ExpressionType::BOUND_AGGREGATE) {
+                    return false;
+                }
+                const auto* agg = static_cast<const BoundAggregateExpression*>(ae.get());
+                if (agg->is_distinct || agg->children.size() != 1) {
+                    return false;
+                }
+                std::string fn = agg->function_name;
+                std::transform(fn.begin(), fn.end(), fn.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (fn != "sum" && fn != "min" && fn != "max" && fn != "avg") {
+                    return false;
+                }
+            }
+            std::vector<size_t> ord(gsets.size());
+            for (size_t i = 0; i < gsets.size(); ++i) ord[i] = i;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                return gsets[a].size() > gsets[b].size();
+            });
+            for (size_t k = 1; k < ord.size(); ++k) {
+                for (Index r : gsets[ord[k]]) {
+                    if (gsets[ord[k - 1]].find(r) == gsets[ord[k - 1]].end()) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        std::vector<std::string> unified_names;
+        std::vector<std::string> unified_keys;
+        for (size_t g = 0; g < group_exprs.size(); ++g) {
+            unified_names.push_back(group_names[g]);
+            unified_keys.push_back(raw_group_keys[g]);
+        }
+        for (size_t a = 0; a < agg_exprs.size(); ++a) {
+            unified_names.push_back(agg_names[a]);
+            unified_keys.push_back(raw_agg_keys[a]);
+        }
+        for (size_t f = 0; f < unique_gfuncs.size(); ++f) {
+            unified_names.push_back(unique_gfuncs[f].name);
+            unified_keys.push_back(unique_gfuncs[f].raw_key);
+        }
+
+        if (can_chain_rollup()) {
+            std::vector<size_t> ord(gsets.size());
+            for (size_t i = 0; i < gsets.size(); ++i) ord[i] = i;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                return gsets[a].size() > gsets[b].size();
+            });
+
+            struct RollupAggPlan {
+                std::string combine_fn; /* "sum", "min", "max" */
+                bool is_avg = false;
+                size_t sum_idx = 0;
+                size_t cnt_idx = 0;
+            };
+            std::vector<RollupAggPlan> agg_plans(agg_exprs.size());
+            size_t n_partial_aggs = 0;
+            for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                const auto* agg = static_cast<const BoundAggregateExpression*>(agg_exprs[a].get());
+                std::string fn = agg->function_name;
+                std::transform(fn.begin(), fn.end(), fn.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (fn == "avg") {
+                    agg_plans[a].combine_fn = "sum";
+                    agg_plans[a].is_avg = true;
+                    agg_plans[a].sum_idx = n_partial_aggs++;
+                    agg_plans[a].cnt_idx = n_partial_aggs++;
+                } else {
+                    agg_plans[a].combine_fn = fn;
+                    agg_plans[a].is_avg = false;
+                    agg_plans[a].sum_idx = n_partial_aggs++;
+                }
+            }
+
+            const size_t n_levels = ord.size();
+            std::vector<std::unique_ptr<LogicalMaterializedCTE>> ctes;
+            ctes.reserve(n_levels - 1);
+            std::vector<TableIndex> cte_tis(n_levels - 1);
+            std::vector<std::string> cte_names(n_levels - 1);
+            std::vector<std::vector<std::string>> cte_out_names(n_levels - 1);
+            std::vector<size_t> cte_cards(n_levels - 1, 1);
+            std::vector<std::vector<ssize_t>> level_group_pos(n_levels, std::vector<ssize_t>(group_exprs.size(), -1));
+            std::vector<size_t> level_ngroups(n_levels, 0);
+            std::unique_ptr<LogicalAggregate> last_agg;
+
+            std::map<std::pair<size_t, size_t>, ColumnBinding> empty_bmap;
+            for (size_t lvl = 0; lvl < n_levels; ++lvl) {
+                const auto& gset = gsets[ord[lvl]];
+                auto agg_l = std::make_unique<LogicalAggregate>(GenerateTableIndex(), GenerateTableIndex());
+
+                if (lvl == 0) {
+                    for (size_t g = 0; g < group_exprs.size(); ++g) {
+                        if (gset.find(group_refs[g]) != gset.end()) {
+                            level_group_pos[lvl][g] = static_cast<ssize_t>(agg_l->groups.size());
+                            agg_l->groups.push_back(std::move(group_exprs[g]));
+                            agg_l->raw_group_keys.push_back(raw_group_keys[g]);
+                            agg_l->group_names.push_back(group_names[g]);
+                        }
+                    }
+                    for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                        auto* orig = static_cast<BoundAggregateExpression*>(agg_exprs[a].get());
+                        if (agg_plans[a].is_avg) {
+                            auto sum_expr = std::make_unique<BoundAggregateExpression>("sum", InvalidOid, false);
+                            auto cnt_expr = std::make_unique<BoundAggregateExpression>("count", InvalidOid, false);
+                            cnt_expr->children.push_back(CloneExprWithBindingMap(orig->children[0].get(), empty_bmap));
+                            sum_expr->children.push_back(std::move(orig->children[0]));
+                            agg_l->expressions.push_back(std::move(sum_expr));
+                            agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__sum");
+                            agg_l->aggregate_names.push_back(agg_names[a] + "__sum");
+                            agg_l->expressions.push_back(std::move(cnt_expr));
+                            agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__cnt");
+                            agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
+                        } else {
+                            agg_l->expressions.push_back(std::move(agg_exprs[a]));
+                            agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a]);
+                            agg_l->aggregate_names.push_back(agg_names[a]);
+                        }
+                    }
+                    agg_l->children.push_back(std::move(input));
+                    if (agg_l->groups.empty()) {
+                        agg_l->estimated_cardinality = 1;
+                    } else {
+                        PropagateUnaryCardinality(*agg_l);
+                    }
+                } else {
+                    const size_t prev = lvl - 1;
+                    TableIndex scan_ti = GenerateTableIndex();
+                    auto prev_ref = std::make_unique<LogicalCTERef>(scan_ti, cte_tis[prev], cte_names[prev]);
+                    prev_ref->output_names = cte_out_names[prev];
+                    prev_ref->estimated_cardinality = cte_cards[prev];
+
+                    for (size_t g = 0; g < group_exprs.size(); ++g) {
+                        if (gset.find(group_refs[g]) != gset.end()) {
+                            const size_t prev_col = static_cast<size_t>(level_group_pos[prev][g]);
+                            level_group_pos[lvl][g] = static_cast<ssize_t>(agg_l->groups.size());
+                            agg_l->groups.push_back(std::make_unique<BoundColumnRefExpression>(
+                                ColumnBinding{scan_ti, ProjectionIndex{prev_col}}, "rollup", group_names[g]));
+                            agg_l->raw_group_keys.push_back(raw_group_keys[g]);
+                            agg_l->group_names.push_back(group_names[g]);
+                        }
+                    }
+                    const size_t prev_agg_base = level_ngroups[prev];
+                    for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                        const auto& plan = agg_plans[a];
+                        auto comb = std::make_unique<BoundAggregateExpression>(plan.combine_fn, InvalidOid, false);
+                        comb->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{scan_ti, ProjectionIndex{prev_agg_base + plan.sum_idx}},
+                            "rollup",
+                            plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a]));
+                        agg_l->expressions.push_back(std::move(comb));
+                        agg_l->raw_aggregate_keys.push_back(
+                            plan.is_avg ? (raw_agg_keys[a] + "__sum") : raw_agg_keys[a]);
+                        agg_l->aggregate_names.push_back(
+                            plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a]);
+                        if (plan.is_avg) {
+                            auto cnt_comb = std::make_unique<BoundAggregateExpression>("sum", InvalidOid, false);
+                            cnt_comb->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                                ColumnBinding{scan_ti, ProjectionIndex{prev_agg_base + plan.cnt_idx}},
+                                "rollup",
+                                agg_names[a] + "__cnt"));
+                            agg_l->expressions.push_back(std::move(cnt_comb));
+                            agg_l->raw_aggregate_keys.push_back(raw_agg_keys[a] + "__cnt");
+                            agg_l->aggregate_names.push_back(agg_names[a] + "__cnt");
+                        }
+                    }
+                    agg_l->children.push_back(std::move(prev_ref));
+                    if (agg_l->groups.empty()) {
+                        agg_l->estimated_cardinality = 1;
+                    } else {
+                        agg_l->estimated_cardinality = std::max<size_t>(1, cte_cards[prev] / 4);
+                    }
+                }
+
+                level_ngroups[lvl] = agg_l->groups.size();
+                if (lvl + 1 < n_levels) {
+                    auto mat_proj = std::make_unique<LogicalProjection>(GenerateTableIndex());
+                    for (size_t k = 0; k < agg_l->groups.size(); ++k) {
+                        mat_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{agg_l->group_index, ProjectionIndex{k}},
+                            "group",
+                            agg_l->group_names[k]));
+                        mat_proj->output_names.push_back(agg_l->group_names[k]);
+                    }
+                    for (size_t k = 0; k < agg_l->expressions.size(); ++k) {
+                        mat_proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{agg_l->aggregate_index, ProjectionIndex{k}},
+                            "agg",
+                            agg_l->aggregate_names[k]));
+                        mat_proj->output_names.push_back(agg_l->aggregate_names[k]);
+                    }
+                    if (mat_proj->expressions.empty()) {
+                        mat_proj->expressions.push_back(std::make_unique<BoundConstantExpression>("1", false, INT4OID, -1));
+                        mat_proj->output_names.push_back("__dummy");
+                    }
+                    mat_proj->estimated_cardinality = agg_l->estimated_cardinality;
+                    mat_proj->children.push_back(std::move(agg_l));
+
+                    TableIndex cte_ti = GenerateTableIndex();
+                    std::string cte_name = "__yaap_rollup_" + std::to_string(cte_ti.index);
+                    auto cte_l = std::make_unique<LogicalMaterializedCTE>(cte_ti, cte_name);
+                    cte_l->output_names = mat_proj->output_names;
+                    for (size_t k = 0; k < mat_proj->expressions.size(); ++k) {
+                        cte_l->output_bindings.push_back(ColumnBinding{mat_proj->table_index, ProjectionIndex{k}});
+                    }
+                    cte_tis[lvl] = cte_ti;
+                    cte_names[lvl] = cte_name;
+                    cte_out_names[lvl] = cte_l->output_names;
+                    cte_cards[lvl] = mat_proj->estimated_cardinality;
+                    cte_l->children.push_back(std::move(mat_proj));
+                    ctes.push_back(std::move(cte_l));
+                } else {
+                    last_agg = std::move(agg_l);
+                }
+            }
+
+            std::unique_ptr<LogicalOperator> union_tree;
+            for (size_t lvl = 0; lvl < n_levels; ++lvl) {
+                const auto& gset = gsets[ord[lvl]];
+                auto proj_s = std::make_unique<LogicalProjection>(GenerateTableIndex());
+                std::unique_ptr<LogicalOperator> branch_in;
+                TableIndex grp_ti{};
+                TableIndex agg_ti{};
+                size_t agg_col_offset = 0;
+
+                if (lvl + 1 < n_levels) {
+                    TableIndex scan_ti = GenerateTableIndex();
+                    auto cte_ref = std::make_unique<LogicalCTERef>(scan_ti, cte_tis[lvl], cte_names[lvl]);
+                    cte_ref->output_names = cte_out_names[lvl];
+                    cte_ref->estimated_cardinality = cte_cards[lvl];
+                    grp_ti = scan_ti;
+                    agg_ti = scan_ti;
+                    agg_col_offset = level_ngroups[lvl];
+                    branch_in = std::move(cte_ref);
+                } else {
+                    grp_ti = last_agg->group_index;
+                    agg_ti = last_agg->aggregate_index;
+                    agg_col_offset = 0;
+                    branch_in = std::move(last_agg);
+                }
+
+                for (size_t g = 0; g < group_exprs.size(); ++g) {
+                    if (level_group_pos[lvl][g] >= 0) {
+                        proj_s->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{grp_ti, ProjectionIndex{static_cast<size_t>(level_group_pos[lvl][g])}},
+                            "group",
+                            group_names[g]));
+                    } else {
+                        proj_s->expressions.push_back(std::make_unique<BoundConstantExpression>(
+                            "NULL", true, group_type_oids[g], group_typmods[g]));
+                    }
+                }
+                for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                    const auto& plan = agg_plans[a];
+                    if (plan.is_avg) {
+                        auto sum_ref = std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{agg_ti, ProjectionIndex{agg_col_offset + plan.sum_idx}},
+                            "agg",
+                            agg_names[a] + "__sum");
+                        auto cnt_ref = std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{agg_ti, ProjectionIndex{agg_col_offset + plan.cnt_idx}},
+                            "agg",
+                            agg_names[a] + "__cnt");
+                        auto nullif_fn = std::make_unique<BoundFunctionExpression>("nullif", InvalidOid);
+                        nullif_fn->children.push_back(std::move(cnt_ref));
+                        nullif_fn->children.push_back(std::make_unique<BoundConstantExpression>("0", false, INT8OID, -1));
+                        auto div_fn = std::make_unique<BoundFunctionExpression>("/", InvalidOid);
+                        div_fn->children.push_back(std::move(sum_ref));
+                        div_fn->children.push_back(std::move(nullif_fn));
+                        proj_s->expressions.push_back(std::move(div_fn));
+                    } else {
+                        proj_s->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                            ColumnBinding{agg_ti, ProjectionIndex{agg_col_offset + plan.sum_idx}},
+                            "agg",
+                            agg_names[a]));
+                    }
+                }
+                for (size_t f = 0; f < unique_gfuncs.size(); ++f) {
+                    int64_t mask_val = 0;
+                    for (Index r : unique_gfuncs[f].refs) {
+                        mask_val = (mask_val << 1) | (gset.find(r) != gset.end() ? 0 : 1);
+                    }
+                    proj_s->expressions.push_back(std::make_unique<BoundConstantExpression>(
+                        std::to_string(mask_val), false, INT4OID, -1));
+                }
+                proj_s->output_names = unified_names;
+                proj_s->children.push_back(std::move(branch_in));
+                PropagateUnaryCardinality(*proj_s);
+
+                if (!union_tree) {
+                    union_tree = std::move(proj_s);
+                } else {
+                    auto setop = std::make_unique<LogicalSetOperation>(GenerateTableIndex(), SetOperationType::UNION, true);
+                    setop->output_names = unified_names;
+                    const size_t card = union_tree->estimated_cardinality + proj_s->estimated_cardinality;
+                    setop->children.push_back(std::move(union_tree));
+                    setop->children.push_back(std::move(proj_s));
+                    setop->estimated_cardinality = card;
+                    union_tree = std::move(setop);
+                }
+            }
+
+            if (union_tree->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+                static_cast<LogicalSetOperation*>(union_tree.get())->output_semantic_keys = unified_keys;
+            } else if (union_tree->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                static_cast<LogicalProjection*>(union_tree.get())->output_semantic_keys = unified_keys;
+            }
+
+            std::unique_ptr<LogicalOperator> wrapped = std::move(union_tree);
+            for (size_t i = ctes.size(); i > 0; --i) {
+                auto& cte_node = ctes[i - 1];
+                cte_node->estimated_cardinality = wrapped->estimated_cardinality;
+                cte_node->children.push_back(std::move(wrapped));
+                wrapped = std::move(cte_node);
+            }
+            return wrapped;
+        }
+
+        /* General GROUPING SETS fallback: materialize input once in a CTE. */
+        std::vector<const BoundColumnRefExpression*> input_refs;
+        std::set<std::pair<size_t, size_t>> seen_input_refs;
+        for (const auto& ge : group_exprs) {
+            CollectExprColRefs(ge.get(), input_refs, seen_input_refs);
+        }
+        for (const auto& ae : agg_exprs) {
+            CollectExprColRefs(ae.get(), input_refs, seen_input_refs);
+        }
+
+        auto input_proj = std::make_unique<LogicalProjection>(GenerateTableIndex());
+        if (input_refs.empty()) {
+            input_proj->expressions.push_back(std::make_unique<BoundConstantExpression>("1", false, INT4OID, -1));
+            input_proj->output_names.push_back("__dummy");
+        } else {
+            for (const auto* ref : input_refs) {
+                auto copy = std::make_unique<BoundColumnRefExpression>(ref->binding, ref->table_name, ref->column_name);
+                copy->not_null = ref->not_null;
+                input_proj->output_names.push_back(
+                    ref->column_name.empty() ? "col" + std::to_string(input_proj->output_names.size() + 1) : ref->column_name);
+                input_proj->expressions.push_back(std::move(copy));
+            }
+        }
+        input_proj->children.push_back(std::move(input));
+        PropagateUnaryCardinality(*input_proj);
+
+        TableIndex cte_ti = GenerateTableIndex();
+        std::string cte_name = "__yaap_gset_" + std::to_string(cte_ti.index);
+        auto cte = std::make_unique<LogicalMaterializedCTE>(cte_ti, cte_name);
+        cte->output_names = input_proj->output_names;
+        for (size_t k = 0; k < input_proj->expressions.size(); ++k) {
+            cte->output_bindings.push_back(ColumnBinding{input_proj->table_index, ProjectionIndex{k}});
+        }
+        const size_t cte_card = input_proj->estimated_cardinality;
+        cte->children.push_back(std::move(input_proj));
+
+        std::unique_ptr<LogicalOperator> union_tree;
+        for (size_t s = 0; s < gsets.size(); ++s) {
+            const auto& gset = gsets[s];
+            TableIndex scan_ti = GenerateTableIndex();
+            auto cte_ref = std::make_unique<LogicalCTERef>(scan_ti, cte_ti, cte_name);
+            cte_ref->output_names = cte->output_names;
+            cte_ref->estimated_cardinality = cte_card;
+
+            std::map<std::pair<size_t, size_t>, ColumnBinding> bmap;
+            for (size_t k = 0; k < input_refs.size(); ++k) {
+                bmap[{input_refs[k]->binding.table_index.index, input_refs[k]->binding.column_index.index}] =
+                    ColumnBinding{scan_ti, ProjectionIndex{k}};
+            }
+
+            auto agg_s = std::make_unique<LogicalAggregate>(GenerateTableIndex(), GenerateTableIndex());
+            std::vector<ssize_t> group_pos(group_exprs.size(), -1);
+            for (size_t g = 0; g < group_exprs.size(); ++g) {
+                if (gset.find(group_refs[g]) != gset.end()) {
+                    group_pos[g] = static_cast<ssize_t>(agg_s->groups.size());
+                    agg_s->groups.push_back(CloneExprWithBindingMap(group_exprs[g].get(), bmap));
+                    agg_s->raw_group_keys.push_back(raw_group_keys[g]);
+                    agg_s->group_names.push_back(group_names[g]);
+                }
+            }
+            for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                agg_s->expressions.push_back(CloneExprWithBindingMap(agg_exprs[a].get(), bmap));
+                agg_s->raw_aggregate_keys.push_back(raw_agg_keys[a]);
+                agg_s->aggregate_names.push_back(agg_names[a]);
+            }
+            agg_s->children.push_back(std::move(cte_ref));
+            if (agg_s->groups.empty()) {
+                agg_s->estimated_cardinality = 1;
+            } else {
+                PropagateUnaryCardinality(*agg_s);
+            }
+
+            auto proj_s = std::make_unique<LogicalProjection>(GenerateTableIndex());
+            for (size_t g = 0; g < group_exprs.size(); ++g) {
+                if (group_pos[g] >= 0) {
+                    proj_s->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                        ColumnBinding{agg_s->group_index, ProjectionIndex{static_cast<size_t>(group_pos[g])}},
+                        "group",
+                        group_names[g]));
+                } else {
+                    proj_s->expressions.push_back(std::make_unique<BoundConstantExpression>(
+                        "NULL", true, group_type_oids[g], group_typmods[g]));
+                }
+            }
+            for (size_t a = 0; a < agg_exprs.size(); ++a) {
+                proj_s->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                    ColumnBinding{agg_s->aggregate_index, ProjectionIndex{a}},
+                    "agg",
+                    agg_names[a]));
+            }
+            for (size_t f = 0; f < unique_gfuncs.size(); ++f) {
+                int64_t mask_val = 0;
+                for (Index r : unique_gfuncs[f].refs) {
+                    mask_val = (mask_val << 1) | (gset.find(r) != gset.end() ? 0 : 1);
+                }
+                proj_s->expressions.push_back(std::make_unique<BoundConstantExpression>(
+                    std::to_string(mask_val), false, INT4OID, -1));
+            }
+            proj_s->output_names = unified_names;
+            proj_s->children.push_back(std::move(agg_s));
+            PropagateUnaryCardinality(*proj_s);
+
+            if (!union_tree) {
+                union_tree = std::move(proj_s);
+            } else {
+                auto setop = std::make_unique<LogicalSetOperation>(GenerateTableIndex(), SetOperationType::UNION, true);
+                setop->output_names = unified_names;
+                const size_t card = union_tree->estimated_cardinality + proj_s->estimated_cardinality;
+                setop->children.push_back(std::move(union_tree));
+                setop->children.push_back(std::move(proj_s));
+                setop->estimated_cardinality = card;
+                union_tree = std::move(setop);
+            }
+        }
+
+        if (union_tree->type == LogicalOperatorType::LOGICAL_SET_OPERATION) {
+            static_cast<LogicalSetOperation*>(union_tree.get())->output_semantic_keys = unified_keys;
+        } else if (union_tree->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            static_cast<LogicalProjection*>(union_tree.get())->output_semantic_keys = unified_keys;
+        }
+        cte->estimated_cardinality = union_tree->estimated_cardinality;
+        cte->children.push_back(std::move(union_tree));
+        return cte;
     }
 
     auto aggregate = std::make_unique<LogicalAggregate>(GenerateTableIndex(), GenerateTableIndex());
@@ -2919,15 +3898,21 @@ std::unique_ptr<LogicalOperator> YaapAdapter::TranslatePGQuery(::Query* pg_query
              throw std::runtime_error("Failed to translate WHERE condition");
         }
         std::vector<std::unique_ptr<Expression>> where_filters;
-        if (filter_expr->type == ExpressionType::BOUND_CONJUNCTION &&
-            static_cast<BoundConjunctionExpression*>(filter_expr.get())->bool_expr_type == 0) {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(filter_expr.get());
-            for (auto& child : conjunction->children) {
-                where_filters.push_back(std::move(child));
-            }
-        } else {
-            where_filters.push_back(std::move(filter_expr));
-        }
+        std::function<void(std::unique_ptr<Expression>)> flatten_where_and =
+            [&](std::unique_ptr<Expression> expr) {
+                if (expr && expr->type == ExpressionType::BOUND_CONJUNCTION &&
+                    static_cast<BoundConjunctionExpression*>(expr.get())->bool_expr_type == 0) {
+                    auto* conjunction = static_cast<BoundConjunctionExpression*>(expr.get());
+                    for (auto& child : conjunction->children) {
+                        flatten_where_and(std::move(child));
+                    }
+                    return;
+                }
+                if (expr) {
+                    where_filters.push_back(std::move(expr));
+                }
+            };
+        flatten_where_and(std::move(filter_expr));
 
         std::vector<std::unique_ptr<Expression>> remaining_filters;
         for (auto& where_expr : where_filters) {

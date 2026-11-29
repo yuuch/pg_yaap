@@ -1,6 +1,6 @@
-# TPC-H Benchmark Methodology & Records
+# Benchmark Methodology & Records
 
-This document records the controlled environment, shared PostgreSQL server configuration, engine parameters, known correctness/stability caveats, and full per-query results for the TPC-H SF10 and SF100 benchmarks referenced in the README.
+This document records the controlled environment, shared PostgreSQL server configuration, engine parameters, known correctness/stability caveats, and results for the TPC-H (SF10 / SF100) and TPC-DS (SF10 / SF100) benchmarks referenced in the README.
 
 ---
 
@@ -84,7 +84,7 @@ All three engines (`pg_yaap`, `pg_duckdb v1.2.2`, and `PostgreSQL 18.3`) ran on 
 
 ### SF10 (`tpch`, `30 s` timeout cap)
 
-| Query | `pg_yaap` SQL (`ms`) | `pg_yaap` Wall (`ms`) | `pg_duckdb v1.2.2` SQL (`ms`) | `PostgreSQL 18.3` SQL (`ms`) | Output Match (`YAAP vs DuckDB / PG`) |
+| Query | `pg_yaap` SQL (`ms`) | `pg_yaap` Wall (`ms`) | `pg_duckdb v1.2.2` SQL (`ms`) | `PostgreSQL 18.3` SQL (`ms`) | Output Match (`YAAP vs pg_duckdb / PG`) |
 |---:|---:|---:|---:|---:|:---:|
 | Q01 | 658.66 | 677.17 | 5907.60 | 2777.15 | MATCH / MATCH |
 | Q02 | 660.95 | 680.19 | 1223.41 | 30000.00 (30 s timeout) | MATCH / TIMEOUT |
@@ -139,5 +139,28 @@ All three engines (`pg_yaap`, `pg_duckdb v1.2.2`, and `PostgreSQL 18.3`) ran on 
 | Q22 | 5267.73 | 5291.71 | 9604.27 | 21412.84 |  |
 | **Total (Completed SQL)** | **432593.93** (`22/22`) | **433403.77** | **710155.04** (`22/22`) | **501397.76** (`16/22`) | `22/22` exact match; `1.64×` vs `pg_duckdb v1.2.2`; `1.90×` vs PG on PG's 16 completed (`264.27 s` vs `501.40 s`) |
 | **Total (timeout = `100 s`)** | **432593.93** (`432.59 s`) | — | **710155.04** (`710.16 s`) | **1101397.76+** (`1,101.40 s+`) | `2.55×+` vs PG (`6 × 100 s` timeouts: `Q02, Q09, Q17, Q18, Q20, Q21`) |
+
+---
+
+## 5. TPC-DS (SF10 & SF100)
+
+All **99 official TPC-DS queries (103 SQL statements)** (with `q14a/b`, `q23a/b`, `q24a/b`, and `q39a/b` executed as separate statements) were run on the same Apple M4 Pro host and PostgreSQL `18.3` build (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, `io_method=worker`, `io_workers=16`, `effective_io_concurrency=64`).
+
+### Setup
+
+- **`pg_yaap` (`-Dbuildtype=release`, `-O3`):** `12` workers, `pg_yaap.memory_limit = '4GB'` (SF10) / `'8GB'` (SF100), `statement_timeout = 120s` (SF10) / `180s` (SF100).
+- **`pg_duckdb v1.2.2` (DuckDB `v2.0.1`):** default scan configuration (`duckdb.max_memory = 4096` MB, `duckdb.threads = -1`, `duckdb.max_workers_per_postgres_scan = 2`, `duckdb.threads_for_postgres_scan = 2`), `statement_timeout = 60s` (SF10) / `180s` (SF100).
+- **Databases:** SF10 `~20 GB` (`tpcds`); SF100 `~107 GB` (`tpcds`, `0` indexes, `ANALYZE`d).
+
+### Summary
+
+| Scale | Engine | Completed | Timeout / Fail | Shared Completed | All 103 Total | Notes |
+|---|---|---:|---:|---:|---:|---|
+| **SF10** | `pg_yaap` | **103 / 103** | 0 | **191.51 s** (`100`) | **204.46 s** | `75` exact + `27` close numeric match (`1` no ref: `q95`); **`1.59×`** total / **`2.21×`** geomean (`82/100` faster) |
+| **SF10** | `pg_duckdb v1.2.2` | 100 / 103 | 1 TO / 2 Err | 304.62 s (`100`) | — | `q95` timed out (`60 s`); `q02`, `q59` failed with `Invalid Filter: __internal_tablefilter_selectivity_optional` |
+| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.66 s** (`98`) | **1,818.64 s** | `70` exact + `28` close numeric match (`5` no `pg_duckdb` ref); **`1.55×`** total / **`1.77×`** geomean (`90/98` faster) |
+| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,384.36 s (`98`) | — | `q23a`, `q23b`, `q95` timed out (`180 s`); `q02`, `q59` failed with `Invalid Filter` |
+
+> **Verification notes:** Every query executed through `pg_yaap`'s optimizer + parallel pipeline path with zero crashes, OOMs, or PostgreSQL fallbacks. `close` matches reflect intentional scale-2 / 128-bit `NUMERIC` and float rounding differences versus exact PostgreSQL/DuckDB decimals (and on `q21`, `q73`, `q78`, `q83`, `pg_yaap` matched PostgreSQL integer-division semantics rather than DuckDB's floating-point division).
 
 *(For historical Q18 Execution Trace details, see [docs/execution_trace.md](execution_trace.md) and [docs/tpch_sf10_q18_trace.json](tpch_sf10_q18_trace.json).)*

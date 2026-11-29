@@ -109,6 +109,18 @@ void Gather(const TupleDataLayout *layout,
             uint16_t row_idx);
 
 /*
+ * GatherDense:
+ *   Variant of Gather for aggregate outputs (PhysicalPerfectHashAggregate)
+ *   that writes group column `i` into dense output slot `i` (0..N-1) and
+ *   aggregate `a` into slot `N+a`, matching BuildOptimizerAggOutput.
+ */
+void GatherDense(const TupleDataLayout *layout,
+                 const TupleDataCollection *tdc,
+                 const uint8_t *row_ptr,
+                 PipelineChunk &chunk,
+                 uint16_t row_idx);
+
+/*
  * HashGroup:
  *   Typed 64-bit hash over group columns (layout->columns[0..column_count-1])
  *   of chunk[row_idx]. Aggregate state columns are NOT hashed. INT32/INT64

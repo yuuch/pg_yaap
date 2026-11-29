@@ -135,8 +135,11 @@ class BoundConstantExpression : public Expression {
 public:
     std::string value;
     bool is_null;
-    BoundConstantExpression(std::string value, bool is_null)
-        : Expression(ExpressionType::BOUND_CONSTANT), value(std::move(value)), is_null(is_null) {}
+    uint32_t type_oid = 0;
+    int32_t typmod = -1;
+    BoundConstantExpression(std::string value, bool is_null, uint32_t type_oid = 0, int32_t typmod = -1)
+        : Expression(ExpressionType::BOUND_CONSTANT), value(std::move(value)), is_null(is_null),
+          type_oid(type_oid), typmod(typmod) {}
 };
 
 class BoundFunctionExpression : public Expression {
@@ -190,6 +193,7 @@ public:
     TableIndex table_index;
     std::vector<std::unique_ptr<Expression>> expressions;
     std::vector<std::string> output_names;
+    std::vector<std::string> output_semantic_keys;
     explicit LogicalProjection(TableIndex table_index)
         : LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
 };
@@ -221,6 +225,7 @@ public:
     SetOperationType setop_type;
     bool all = false;
     std::vector<std::string> output_names;
+    std::vector<std::string> output_semantic_keys;
 
     LogicalSetOperation(TableIndex table_index, SetOperationType setop_type, bool all)
         : LogicalOperator(LogicalOperatorType::LOGICAL_SET_OPERATION),
@@ -237,6 +242,7 @@ public:
     bool convert_mark_to_semi = true;
     bool invert_result = false;
     bool null_aware_mark = false;
+    bool null_keys_match = false;
     std::vector<std::unique_ptr<Expression>> conditions;
     LogicalComparisonJoin(int type) : LogicalOperator(LogicalOperatorType::LOGICAL_COMPARISON_JOIN), join_type(type) {}
 };
@@ -305,6 +311,7 @@ public:
     std::vector<WindowExprNode> window_exprs;
     std::vector<std::unique_ptr<Expression>> partitions;
     std::vector<OrderByNode> orders;
+    uint64_t rank_limit = 0;
 
     explicit LogicalWindow(TableIndex table_index)
         : LogicalOperator(LogicalOperatorType::LOGICAL_WINDOW), table_index(table_index) {}
@@ -430,6 +437,7 @@ private:
     size_t next_table_index_ = 0;
     std::vector<std::pair<PGBindingKey, ColumnBinding>> pg_bindings_;
     std::vector<std::vector<::CommonTableExpr*>> cte_scopes_;
+    std::vector<::Node*> case_test_arg_stack_;
 };
 
 } // namespace yaap
