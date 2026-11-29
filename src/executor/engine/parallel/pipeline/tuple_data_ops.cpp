@@ -739,36 +739,36 @@ Scatter(const TupleDataLayout *layout,
 	}
 }
 
-void
-Gather(const TupleDataLayout *layout,
-       const TupleDataCollection *tdc,
-       const uint8_t *row_ptr,
-       PipelineChunk &chunk,
-       uint16_t row_idx)
+template <bool DenseGroupSlots>
+static inline void
+GatherImpl(const TupleDataLayout *layout,
+           const TupleDataCollection *tdc,
+           const uint8_t *row_ptr,
+           PipelineChunk &chunk,
+           uint16_t row_idx)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(layout->aggregate_count == 0 || layout->column_count + layout->aggregate_count <= kDataChunkMaxSlots);
 
-	/* Group/payload columns: chunk col i = row col i. */
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		Assert(col.src_col_idx < kDataChunkMaxSlots);
+		const uint16_t dst_col = DenseGroupSlots ? i : col.src_col_idx;
+		Assert(dst_col < kDataChunkMaxSlots);
 		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 		{
-			chunk.nulls[col.src_col_idx][row_idx] = 1;
+			chunk.nulls[dst_col][row_idx] = 1;
 			switch (col.kind)
 			{
-				case TdcColumnKind::INT32: chunk.int32_columns[col.src_col_idx][row_idx] = 0; break;
-				case TdcColumnKind::INT64: chunk.int64_columns[col.src_col_idx][row_idx] = 0; break;
-				case TdcColumnKind::INT128: chunk.set_wide128(col.src_col_idx, row_idx, WideIntFromInt64(0)); break;
-				case TdcColumnKind::DOUBLE: chunk.double_columns[col.src_col_idx][row_idx] = 0.0; break;
-				case TdcColumnKind::STRING_REF: chunk.string_columns[col.src_col_idx][row_idx] = VecStringRef{0, 0, 0}; break;
+				case TdcColumnKind::INT32: chunk.int32_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT64: chunk.int64_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT128: chunk.set_wide128(dst_col, row_idx, WideIntFromInt64(0)); break;
+				case TdcColumnKind::DOUBLE: chunk.double_columns[dst_col][row_idx] = 0.0; break;
+				case TdcColumnKind::STRING_REF: chunk.string_columns[dst_col][row_idx] = VecStringRef{0, 0, 0}; break;
 			}
 			continue;
 		}
-		if (layout->validity_width > 0)
-			chunk.nulls[col.src_col_idx][row_idx] = 0;
+		chunk.nulls[dst_col][row_idx] = 0;
 
 		switch (col.kind)
 		{
@@ -776,43 +776,43 @@ Gather(const TupleDataLayout *layout,
 			{
 				int32_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int32_columns[col.src_col_idx][row_idx] = v;
+				chunk.int32_columns[dst_col][row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT64:
 			{
 				int64_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int64_columns[col.src_col_idx][row_idx] = v;
+				chunk.int64_columns[dst_col][row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT128:
 			{
 				NumericWideInt v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.set_wide128(col.src_col_idx, row_idx, v);
+				chunk.set_wide128(dst_col, row_idx, v);
 				break;
 			}
-				case TdcColumnKind::DOUBLE:
-				{
-					double v;
-					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-					chunk.double_columns[col.src_col_idx][row_idx] = v;
-					break;
-				}
-				case TdcColumnKind::STRING_REF:
-				{
-					VecStringRef v;
-					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-					const char *ptr = VecStringRefDataPtr(v,
-						tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
-					if (ptr == nullptr && v.len != 0)
-						elog(ERROR, "pg_yaap: STRING_REF gather missing backing storage");
-					chunk.string_columns[col.src_col_idx][row_idx] =
-						chunk.store_string_bytes(ptr, v.len);
-					break;
-				}
+			case TdcColumnKind::DOUBLE:
+			{
+				double v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				chunk.double_columns[dst_col][row_idx] = v;
+				break;
 			}
+			case TdcColumnKind::STRING_REF:
+			{
+				VecStringRef v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				const char *ptr = VecStringRefDataPtr(v,
+					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
+				if (ptr == nullptr && v.len != 0)
+					elog(ERROR, "pg_yaap: STRING_REF gather missing backing storage");
+				chunk.string_columns[dst_col][row_idx] =
+					chunk.store_string_bytes(ptr, v.len);
+				break;
+			}
+		}
 	}
 
 	/* Aggregate state columns: chunk col N+a = aggregate a. */
@@ -951,6 +951,26 @@ Gather(const TupleDataLayout *layout,
 		chunk.int64_columns[out_col][row_idx] = v;
 		chunk.nulls[out_col][row_idx] = 0;
 	}
+}
+
+void
+Gather(const TupleDataLayout *layout,
+       const TupleDataCollection *tdc,
+       const uint8_t *row_ptr,
+       PipelineChunk &chunk,
+       uint16_t row_idx)
+{
+	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx);
+}
+
+void
+GatherDense(const TupleDataLayout *layout,
+            const TupleDataCollection *tdc,
+            const uint8_t *row_ptr,
+            PipelineChunk &chunk,
+            uint16_t row_idx)
+{
+	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx);
 }
 
 uint64_t

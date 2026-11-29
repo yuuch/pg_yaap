@@ -658,7 +658,7 @@ PhysicalPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, Operator
 	while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
 		const uint8_t *row = TupleDataCollectionGetRowConst(global.global_tdc, global.source_cursor++);
-		Gather(global.layout, global.global_tdc, row, out, out.count);
+		GatherDense(global.layout, global.global_tdc, row, out, out.count);
 		++out.count;
 	}
 
