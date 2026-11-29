@@ -84,7 +84,7 @@ All three engines (`pg_yaap`, `pg_duckdb v1.2.2`, and `PostgreSQL 18.3`) ran on 
 
 ### SF10 (`tpch`, `30 s` timeout cap)
 
-| Query | `pg_yaap` SQL (`ms`) | `pg_yaap` Wall (`ms`) | `pg_duckdb v1.2.2` SQL (`ms`) | `PostgreSQL 18.3` SQL (`ms`) | Output Match (`YAAP vs DuckDB / PG`) |
+| Query | `pg_yaap` SQL (`ms`) | `pg_yaap` Wall (`ms`) | `pg_duckdb v1.2.2` SQL (`ms`) | `PostgreSQL 18.3` SQL (`ms`) | Output Match (`YAAP vs pg_duckdb / PG`) |
 |---:|---:|---:|---:|---:|:---:|
 | Q01 | 658.66 | 677.17 | 5907.60 | 2777.15 | MATCH / MATCH |
 | Q02 | 660.95 | 680.19 | 1223.41 | 30000.00 (30 s timeout) | MATCH / TIMEOUT |

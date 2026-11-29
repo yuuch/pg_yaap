@@ -62,7 +62,7 @@
   <polygon points="516,242 944,242 958,256 958,330 944,344 516,344 502,330 502,256" fill="none" stroke="#111111" stroke-width="3.5"/>
   <text x="526" y="262" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="900" fill="#FFFFFF">PG_YAAP (103/103 COMPLETED)</text>
   <text x="526" y="318" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="900" fill="#111111">1,535.7s</text>
-  <text x="684" y="316" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="900" fill="#111111">1.55× vs DuckDB (1,818.6s all)</text>
+  <text x="672" y="316" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" fill="#111111">1.55× vs pg_duckdb (1,818.6s all)</text>
   <polygon points="1004,248 1420,248 1434,262 1434,336 1420,350 1004,350 990,336 990,262" fill="#25E2FF"/>
   <polygon points="998,242 1414,242 1428,256 1428,330 1414,344 998,344 984,330 984,256" fill="#FFFFFF"/>
   <polygon points="998,242 1414,242 1428,256 1428,272 984,272 984,256" fill="#111111"/>

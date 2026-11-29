@@ -10,7 +10,8 @@
   <rect x="274" y="74" width="80" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
   <text x="314" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">22/22 OK</text>
   <text x="42" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">20.8s</text>
-  <text x="158" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#656D76">SQL total (21.3s wall)</text>
+  <text x="158" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total (21.3s wall)</text>
+  <text x="158" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">3.04× vs pg_duckdb</text>
   <line x1="42" y1="162" x2="352" y2="162" stroke="#D8DEE4" stroke-width="1"/>
   <text x="42" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 63.3s · PG: 146.0s+ (3 TO)</text>
   <text x="42" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Native PG Heap · 30s timeout · 22/22 exact match</text>
@@ -20,7 +21,8 @@
   <rect x="640" y="74" width="80" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
   <text x="680" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">22/22 OK</text>
   <text x="408" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">432.6s</text>
-  <text x="540" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#656D76">SQL total (1.64× vs DuckDB)</text>
+  <text x="546" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total</text>
+  <text x="546" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.64× vs pg_duckdb</text>
   <line x1="408" y1="162" x2="718" y2="162" stroke="#D8DEE4" stroke-width="1"/>
   <text x="408" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 710.2s · PG: 1,101.4s+ (6 TO)</text>
   <text x="408" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Larger-than-memory Heap · 100s timeout · 22/22 match</text>
@@ -30,7 +32,8 @@
   <rect x="262" y="236" width="92" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
   <text x="308" y="251" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">103/103 OK</text>
   <text x="42" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" fill="#CF222E">191.5s</text>
-  <text x="164" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#656D76">shared 100 (1.59× vs DuckDB)</text>
+  <text x="166" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">shared 100 queries</text>
+  <text x="166" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.59× vs pg_duckdb</text>
   <line x1="42" y1="324" x2="352" y2="324" stroke="#D8DEE4" stroke-width="1"/>
   <text x="42" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 304.6s (100/103 · 1 TO, 2 Err)</text>
   <text x="42" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">All 103: 204.5s · 2.21× geomean · 82/100 faster</text>
@@ -40,7 +43,8 @@
   <rect x="628" y="236" width="92" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
   <text x="674" y="251" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">103/103 OK</text>
   <text x="408" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#CF222E">1,535.7s</text>
-  <text x="556" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#656D76">shared 98 (1.55× vs DuckDB)</text>
+  <text x="558" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">shared 98 queries</text>
+  <text x="558" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.55× vs pg_duckdb</text>
   <line x1="408" y1="324" x2="718" y2="324" stroke="#D8DEE4" stroke-width="1"/>
   <text x="408" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 2,384.4s (98/103 · 3 TO, 2 Err)</text>
   <text x="408" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">All 103: 1,818.6s · 1.77× geomean · 90/98 faster</text>
