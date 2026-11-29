@@ -18,6 +18,8 @@ extern "C" {
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/execution_slots.hpp"
+#include "parallel/pipeline/meta_pipeline.hpp"
+#include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/tuple_data_ops.hpp"
 
 namespace pg_yaap {
@@ -1356,6 +1358,45 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 		}
 		pg_atomic_sub_fetch_u32(&payload_->active_pinners, 1);
 		holding_pinner_ = false;
+	}
+}
+
+dsa_pointer
+CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys)
+{
+	const uint32_t parts = (n_partition_keys == 0) ? 1u : 32u;
+	const dsa_pointer payload_dp = dsa_allocate0(dsa, sizeof(WindowSharedPayload));
+	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(dsa, payload_dp));
+	payload->partition_count = parts;
+	payload->partition_mask = parts - 1u;
+	payload->finalized = false;
+	pg_atomic_init_u32(&payload->next_partition, 0);
+	pg_atomic_init_u32(&payload->active_pinners, 0);
+	pg_atomic_init_u64(&payload->pinned_bytes, 0);
+	payload->partitions_dp = dsa_allocate0(dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
+	payload->arena_dp = InvalidDsaPointer;
+	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(dsa, payload->partitions_dp));
+	for (uint32_t p = 0; p < parts; ++p)
+		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
+	return payload_dp;
+}
+
+void
+PhysicalWindow::BuildPipelines(Pipeline &current, MetaPipeline &meta)
+{
+	if (union_branch_sinks_.empty())
+	{
+		PhysicalOperator::BuildPipelines(current, meta);
+		return;
+	}
+	meta.SetSource(current, *this);
+	for (auto &branch_sink : union_branch_sinks_)
+	{
+		Pipeline &producer = meta.CreateChildPipeline(current, *branch_sink);
+		meta.SetSink(producer, *branch_sink);
+		producer.source = nullptr;
+		Assert(branch_sink->children().size() == 1);
+		branch_sink->children()[0]->BuildPipelines(producer, meta);
 	}
 }
 

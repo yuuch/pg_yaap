@@ -418,6 +418,122 @@ JoinConditionPushPolicy GetJoinConditionPushPolicy(const LogicalOperator& join_p
     }
 }
 
+void CollectKnownOutputConstants(const LogicalOperator* op,
+                                 std::map<std::pair<size_t, size_t>, const BoundConstantExpression*>& out) {
+    if (!op) {
+        return;
+    }
+    auto scan_exprs = [&](const std::vector<std::unique_ptr<Expression>>& exprs) {
+        std::function<void(const Expression*)> visit = [&](const Expression* e) {
+            if (!e) return;
+            if (e->type == ExpressionType::BOUND_CONJUNCTION) {
+                const auto* conj = static_cast<const BoundConjunctionExpression*>(e);
+                if (conj->bool_expr_type == 0 /* AND */) {
+                    for (const auto& ch : conj->children) visit(ch.get());
+                }
+                return;
+            }
+            if (e->type != ExpressionType::BOUND_FUNCTION) return;
+            const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+            if (fn->function_name != "=" || fn->children.size() != 2) return;
+            const BoundColumnRefExpression* col = nullptr;
+            const BoundConstantExpression* con = nullptr;
+            if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                fn->children[1]->type == ExpressionType::BOUND_CONSTANT) {
+                col = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                con = static_cast<const BoundConstantExpression*>(fn->children[1].get());
+            } else if (fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
+                       fn->children[0]->type == ExpressionType::BOUND_CONSTANT) {
+                col = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+                con = static_cast<const BoundConstantExpression*>(fn->children[0].get());
+            }
+            if (col && con && !con->is_null && !IsParamConstant(con)) {
+                out[{col->binding.table_index.index, col->binding.column_index.index}] = con;
+            }
+        };
+        for (const auto& expr : exprs) visit(expr.get());
+    };
+
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET: {
+            const auto* get = static_cast<const LogicalGet*>(op);
+            scan_exprs(get->filters);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* f = static_cast<const LogicalFilter*>(op);
+            if (!f->children.empty()) CollectKnownOutputConstants(f->children[0].get(), out);
+            scan_exprs(f->expressions);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            const auto* proj = static_cast<const LogicalProjection*>(op);
+            if (!proj->children.empty()) CollectKnownOutputConstants(proj->children[0].get(), out);
+            for (size_t i = 0; i < proj->expressions.size(); ++i) {
+                const Expression* pe = proj->expressions[i].get();
+                if (!pe) continue;
+                if (pe->type == ExpressionType::BOUND_CONSTANT) {
+                    const auto* con = static_cast<const BoundConstantExpression*>(pe);
+                    if (!con->is_null && !IsParamConstant(con)) {
+                        out[{proj->table_index.index, i}] = con;
+                    }
+                } else if (pe->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* ref = static_cast<const BoundColumnRefExpression*>(pe);
+                    auto it = out.find({ref->binding.table_index.index, ref->binding.column_index.index});
+                    if (it != out.end()) {
+                        out[{proj->table_index.index, i}] = it->second;
+                    }
+                }
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            if (!agg->children.empty()) CollectKnownOutputConstants(agg->children[0].get(), out);
+            for (size_t i = 0; i < agg->groups.size(); ++i) {
+                const Expression* ge = agg->groups[i].get();
+                if (ge && ge->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* ref = static_cast<const BoundColumnRefExpression*>(ge);
+                    auto it = out.find({ref->binding.table_index.index, ref->binding.column_index.index});
+                    if (it != out.end()) {
+                        out[{agg->group_index.index, i}] = it->second;
+                    }
+                }
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->children.size() == 2) {
+                if (j->join_type == JOIN_INNER) {
+                    CollectKnownOutputConstants(j->children[0].get(), out);
+                    CollectKnownOutputConstants(j->children[1].get(), out);
+                } else if (j->join_type == JOIN_RIGHT) {
+                    CollectKnownOutputConstants(j->children[1].get(), out);
+                } else if (j->join_type != JOIN_FULL) {
+                    CollectKnownOutputConstants(j->children[0].get(), out);
+                }
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
+            for (const auto& ch : op->children) CollectKnownOutputConstants(ch.get(), out);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            if (!op->children.empty()) CollectKnownOutputConstants(op->children[0].get(), out);
+            return;
+        }
+        default:
+            return;
+    }
+}
+
 std::unique_ptr<LogicalOperator> PushJoinConditionFilters(FilterPushdown& rewriter,
                                                           std::unique_ptr<LogicalOperator> join_plan) {
     if (!join_plan ||
@@ -452,6 +568,51 @@ std::unique_ptr<LogicalOperator> PushJoinConditionFilters(FilterPushdown& rewrit
     } else {
         for (auto& expression : left_filters) {
             keep_conditions.push_back(std::move(expression));
+        }
+    }
+
+    if (comparison_join->join_type == JOIN_LEFT && join->children.size() == 2 && join->children[0] && join->children[1]) {
+        std::map<std::pair<size_t, size_t>, const BoundConstantExpression*> left_const_eqs;
+        CollectKnownOutputConstants(join->children[0].get(), left_const_eqs);
+        if (!left_const_eqs.empty()) {
+            std::map<std::pair<size_t, size_t>, const BoundConstantExpression*> right_const_eqs;
+            CollectKnownOutputConstants(join->children[1].get(), right_const_eqs);
+            for (const auto& cond : keep_conditions) {
+                if (!cond || cond->type != ExpressionType::BOUND_FUNCTION) continue;
+                const auto* fn = static_cast<const BoundFunctionExpression*>(cond.get());
+                if (fn->function_name != "=" || fn->children.size() != 2 ||
+                    fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+                    fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF) {
+                    continue;
+                }
+                const auto* c0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                const auto* c1 = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+                const BoundColumnRefExpression* rcol = nullptr;
+                const BoundConstantExpression* con = nullptr;
+                auto it0 = left_const_eqs.find({c0->binding.table_index.index, c0->binding.column_index.index});
+                if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index)) {
+                    rcol = c1;
+                    con = it0->second;
+                } else {
+                    auto it1 = left_const_eqs.find({c1->binding.table_index.index, c1->binding.column_index.index});
+                    if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index)) {
+                        rcol = c0;
+                        con = it1->second;
+                    }
+                }
+                if (rcol && con) {
+                    auto rit = right_const_eqs.find({rcol->binding.table_index.index, rcol->binding.column_index.index});
+                    if (rit != right_const_eqs.end() && rit->second && rit->second->value == con->value) {
+                        continue;
+                    }
+                    auto derived = std::make_unique<BoundFunctionExpression>("=", fn->op_oid);
+                    derived->children.push_back(std::make_unique<BoundColumnRefExpression>(
+                        rcol->binding, rcol->table_name, rcol->column_name));
+                    derived->children.push_back(std::make_unique<BoundConstantExpression>(
+                        con->value, con->is_null, con->type_oid, con->typmod));
+                    right_filters.push_back(std::move(derived));
+                }
+            }
         }
     }
 

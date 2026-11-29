@@ -797,10 +797,145 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
     return result;
 }
 
+/*
+ * Standard outer-join associative rewrite:
+ *   ([FILTER_AB] (A LEFT JOIN B ON P(A,B))) INNER JOIN C ON Q(A,C)
+ *   ==>
+ *   [FILTER_AB] ((A INNER JOIN C ON Q(A,C)) LEFT JOIN B ON P(A,B))
+ *
+ * Valid whenever Q references ONLY tables in A and C (no references to B) and
+ * FILTER_AB (if present) references ONLY tables in A and B. Applying a
+ * selective INNER JOIN (e.g. date_dim[d_year=2000] in TPC-DS Q78) to A before
+ * the LEFT JOIN cuts the probe stream into B (e.g. store_returns / catalog_returns
+ * / web_returns) by 5x.
+ */
+static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(std::unique_ptr<LogicalOperator> plan) {
+	if (!plan) {
+		return nullptr;
+	}
+	for (auto &child : plan->children) {
+		child = PushInnerJoinsBelowLeftJoins(std::move(child));
+	}
+	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || plan->children.size() != 2) {
+		return plan;
+	}
+	auto *inner = static_cast<LogicalComparisonJoin *>(plan.get());
+	if (inner->join_type != JOIN_INNER || inner->dependent || inner->conditions.empty() ||
+		!inner->children[0] || !inner->children[1]) {
+		return plan;
+	}
+
+	for (size_t lj_side = 0; lj_side < 2; ++lj_side) {
+		const size_t other_side = 1 - lj_side;
+		LogicalOperator *cand = inner->children[lj_side].get();
+		LogicalFilter *wrap_filter = nullptr;
+		if (cand->type == LogicalOperatorType::LOGICAL_FILTER &&
+			cand->children.size() == 1 && cand->children[0]) {
+			wrap_filter = static_cast<LogicalFilter *>(cand);
+			cand = wrap_filter->children[0].get();
+		}
+		if (cand->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			cand->children.size() != 2 || !cand->children[0] || !cand->children[1]) {
+			continue;
+		}
+		auto *left_join = static_cast<LogicalComparisonJoin *>(cand);
+		if (left_join->join_type != JOIN_LEFT || left_join->dependent) {
+			continue;
+		}
+
+		std::set<size_t> a_tables;
+		std::set<size_t> b_tables;
+		std::set<size_t> c_tables;
+		CollectOutputTables(left_join->children[0].get(), a_tables);
+		CollectOutputTables(left_join->children[1].get(), b_tables);
+		CollectOutputTables(inner->children[other_side].get(), c_tables);
+
+		std::set<size_t> ac_tables = a_tables;
+		ac_tables.insert(c_tables.begin(), c_tables.end());
+
+		bool conds_valid = true;
+		bool refs_a = false;
+		bool refs_c = false;
+		for (const auto &cond : inner->conditions) {
+			std::set<size_t> refs;
+			CollectReferencedTables(cond.get(), refs);
+			if (refs.empty() || !IsSubset(refs, ac_tables)) {
+				conds_valid = false;
+				break;
+			}
+			for (size_t t : refs) {
+				if (a_tables.count(t)) refs_a = true;
+				if (c_tables.count(t)) refs_c = true;
+			}
+		}
+		if (!conds_valid || !refs_a || !refs_c) {
+			continue;
+		}
+
+		if (wrap_filter != nullptr) {
+			std::set<size_t> ab_tables = a_tables;
+			ab_tables.insert(b_tables.begin(), b_tables.end());
+			bool filter_valid = true;
+			for (const auto &fe : wrap_filter->expressions) {
+				std::set<size_t> refs;
+				CollectReferencedTables(fe.get(), refs);
+				if (!IsSubset(refs, ab_tables)) {
+					filter_valid = false;
+					break;
+				}
+			}
+			if (!filter_valid) {
+				continue;
+			}
+		}
+
+		/* Check that pushing INNER JOIN C below LEFT JOIN B is beneficial:
+		 * either C filters A, or A is much larger than C (avoiding blowup). */
+		RelationStatisticsHelper stats_helper;
+		auto a_stats = stats_helper.Extract(*left_join->children[0]);
+		auto c_stats = stats_helper.Extract(*inner->children[other_side]);
+		std::vector<Expression *> cond_ptrs;
+		cond_ptrs.reserve(inner->conditions.size());
+		for (const auto &c : inner->conditions) cond_ptrs.push_back(c.get());
+		const size_t ac_card = stats_helper.EstimateJoinCardinality(a_stats, c_stats, cond_ptrs);
+		if (a_stats.cardinality == 0 || ac_card >= a_stats.cardinality) {
+			continue;
+		}
+
+		/* Perform the rewrite:
+		 *   inner->children[lj_side] = A (was [FILTER ->] LEFT_JOIN(A, B))
+		 *   left_join->children[0] = inner(A, C)
+		 *   return [FILTER ->] left_join */
+		auto lj_subtree = std::move(inner->children[lj_side]);
+		auto c_subtree = std::move(inner->children[other_side]);
+		std::unique_ptr<LogicalOperator> a_subtree;
+		if (wrap_filter != nullptr) {
+			a_subtree = std::move(left_join->children[0]);
+		} else {
+			a_subtree = std::move(left_join->children[0]);
+		}
+
+		inner->children[0] = std::move(a_subtree);
+		inner->children[1] = std::move(c_subtree);
+		inner->estimated_cardinality = ac_card;
+
+		auto new_inner = PushInnerJoinsBelowLeftJoins(std::move(plan));
+		left_join->children[0] = std::move(new_inner);
+		RecomputeNonReorderableBinaryCardinality(left_join);
+		if (wrap_filter != nullptr) {
+			wrap_filter->estimated_cardinality = stats_helper.EstimateFilterCardinality(
+				stats_helper.Extract(*wrap_filter->children[0]), wrap_filter->expressions);
+		}
+		return lj_subtree;
+	}
+	return plan;
+}
+
 std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan) {
 	if (!plan) {
 		return nullptr;
 	}
+	plan = PushInnerJoinsBelowLeftJoins(std::move(plan));
 	std::set<const LogicalComparisonJoin *> pushed_semis;
 	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis);
 	if (!pushed_semis.empty())

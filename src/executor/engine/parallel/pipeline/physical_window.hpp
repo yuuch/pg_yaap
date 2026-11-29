@@ -38,6 +38,8 @@ struct WindowSharedPayload {
 	dsa_pointer      arena_dp;
 };
 
+dsa_pointer CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys);
+
 class WindowGlobalSinkState final : public GlobalSinkState {
 public:
 	dsa_pointer          layout_dp = InvalidDsaPointer;
@@ -155,6 +157,18 @@ public:
 	bool IsPipelineBreaker() const override { return true; }
 	bool CombineIsTrivial() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
+	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
+
+	void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
+		auto sink = std::make_unique<PhysicalWindow>(
+			branch_layout_dp,
+			partition_keys_dp_, n_partition_keys_,
+			order_keys_dp_, n_order_keys_,
+			window_funcs_dp_, n_window_funcs_,
+			shared_payload_dp_, nullptr, rank_limit_);
+		sink->AddChild(std::move(branch_op));
+		union_branch_sinks_.push_back(std::move(sink));
+	}
 
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
@@ -191,6 +205,7 @@ private:
 	OpDescriptor *desc_;
 	uint64_t      rank_limit_ = 0;
 	PgVector<OpDescriptor *> desc_list_;
+	std::vector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
 };
 
 }  /* namespace pipeline */

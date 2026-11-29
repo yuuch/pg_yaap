@@ -2150,6 +2150,20 @@ TranslateWindowNode(const PhysicalWindow &window,
 	if (!DsaPointerIsValid(input_layout_dp) || !DsaPointerIsValid(wf_descs_dp))
 		return false;
 
+	pipeline::PhysicalMaterialize *direct_union_mat = nullptr;
+	if (project_exprs.empty() && win_child != nullptr &&
+		win_child->type() == pg_yaap::pipeline::PhysicalOperatorType::MATERIALIZE)
+	{
+		auto *mat = static_cast<pg_yaap::pipeline::PhysicalMaterialize *>(win_child.get());
+		if (mat->producer == nullptr && !mat->union_branch_sinks.empty())
+			direct_union_mat = mat;
+	}
+
+	const dsa_pointer shared_payload_dp = (direct_union_mat != nullptr)
+		? pg_yaap::pipeline::CreateWindowSharedPayload(
+			state->runtime_dsa, static_cast<uint16_t>(part_key_indices.size()))
+		: InvalidDsaPointer;
+
 	auto win_op = std::make_unique<PipelineWindow>(
 		input_layout_dp,
 		part_keys_dp,
@@ -2158,10 +2172,21 @@ TranslateWindowNode(const PhysicalWindow &window,
 		static_cast<uint16_t>(order_key_descs.size()),
 		wf_descs_dp,
 		static_cast<uint16_t>(wf_descs.size()),
-		InvalidDsaPointer,
+		shared_payload_dp,
 		nullptr,
 		window.rank_limit);
-	win_op->AddChild(std::move(win_child));
+	if (direct_union_mat != nullptr)
+	{
+		for (auto &branch_sink : direct_union_mat->union_branch_sinks)
+		{
+			win_op->AddUnionBranch(branch_sink->TakeChild(0), branch_sink->layout_dp);
+		}
+		win_child.reset();
+	}
+	else
+	{
+		win_op->AddChild(std::move(win_child));
+	}
 
 	out.op = std::move(win_op);
 	out.cols = child.cols;
