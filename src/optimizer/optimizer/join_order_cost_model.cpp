@@ -74,7 +74,7 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
 	const auto& right_set = plans.find(right)->second->set;
 	double cardinality = static_cast<double>(left_stats.cardinality) * static_cast<double>(right_stats.cardinality);
 	bool used_column_stats = false;
-	size_t max_stat_divisor = 1;
+	std::vector<JoinKeyStats> join_key_stats;
     for (const auto* connection : connections) {
         for (const auto* filter : connection->filters) {
             if (!seen_filters.insert(filter).second) {
@@ -103,8 +103,11 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
 					}
 					if (left_column.has_stats && right_column.has_stats &&
 						left_column.distinct.distinct_count > 0 && right_column.distinct.distinct_count > 0) {
-						auto divisor = std::max(left_column.distinct.distinct_count, right_column.distinct.distinct_count);
-						max_stat_divisor = std::max(max_stat_divisor, divisor);
+						join_key_stats.push_back(JoinKeyStats{
+							left_column.distinct.distinct_count,
+							right_column.distinct.distinct_count,
+							left_column.base_cardinality,
+							right_column.base_cardinality});
 						used_column_stats = true;
 						continue;
 					}
@@ -114,8 +117,12 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
 		}
 	}
 
-	if (used_column_stats && max_stat_divisor > 1) {
-		cardinality /= static_cast<double>(max_stat_divisor);
+	if (used_column_stats) {
+		double divisor = RelationStatisticsHelper::EstimateCompositeJoinDivisor(
+			join_key_stats, left_stats.cardinality, right_stats.cardinality);
+		if (divisor > 1.0) {
+			cardinality /= divisor;
+		}
 	}
 
 	int primary_join_type = 0;

@@ -16,9 +16,12 @@ extern "C" {
 #include "optimizer/plancat.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/datetime.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 }
 
 #include "yaap_adapter.hpp"
@@ -28,6 +31,7 @@ extern "C" {
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <iterator>
@@ -41,6 +45,92 @@ extern "C" {
 namespace yaap {
 
 namespace {
+
+bool TryFoldDateIntervalConst(const char* date_str,
+                              const char* interval_str,
+                              bool is_add,
+                              Oid& out_type_oid,
+                              std::string& out_value) {
+    char formatted[128];
+    formatted[0] = '\0';
+    Oid result_oid = InvalidOid;
+    bool ok = false;
+    PG_TRY();
+    {
+        Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char*>(date_str)));
+        Datum iv = DirectFunctionCall3(interval_in,
+                                       CStringGetDatum(const_cast<char*>(interval_str)),
+                                       InvalidOid,
+                                       -1);
+        Datum ts_datum = is_add
+            ? DirectFunctionCall2(date_pl_interval, d, iv)
+            : DirectFunctionCall2(date_mi_interval, d, iv);
+        Timestamp ts = DatumGetTimestamp(ts_datum);
+        Datum d_trunc = DirectFunctionCall1(timestamp_date, ts_datum);
+        Datum ts_roundtrip = DirectFunctionCall1(date_timestamp, d_trunc);
+        char* str = nullptr;
+        if (DatumGetTimestamp(ts_roundtrip) == ts) {
+            result_oid = DATEOID;
+            str = DatumGetCString(DirectFunctionCall1(date_out, d_trunc));
+        } else {
+            result_oid = TIMESTAMPOID;
+            str = DatumGetCString(DirectFunctionCall1(timestamp_out, ts_datum));
+        }
+        if (str != nullptr) {
+            std::snprintf(formatted, sizeof(formatted), "%s", str);
+            pfree(str);
+            ok = true;
+        }
+    }
+    PG_CATCH();
+    {
+        FlushErrorState();
+        ok = false;
+    }
+    PG_END_TRY();
+    if (!ok) {
+        return false;
+    }
+    out_type_oid = result_oid;
+    out_value = formatted;
+    return true;
+}
+
+bool TryFoldDateIntConst(const char* date_str, int64_t days, bool is_add, std::string& out_value) {
+    if (days < std::numeric_limits<int32_t>::min() || days > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    int64_t signed_delta = is_add ? days : -days;
+    if (signed_delta < std::numeric_limits<int32_t>::min() || signed_delta > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    char formatted[128];
+    formatted[0] = '\0';
+    bool ok = false;
+    const int32 delta = static_cast<int32>(signed_delta);
+    PG_TRY();
+    {
+        Datum d = DirectFunctionCall1(date_in, CStringGetDatum(const_cast<char*>(date_str)));
+        Datum res = DirectFunctionCall2(date_pli, d, Int32GetDatum(delta));
+        char* str = DatumGetCString(DirectFunctionCall1(date_out, res));
+        if (str != nullptr) {
+            std::snprintf(formatted, sizeof(formatted), "%s", str);
+            pfree(str);
+            ok = true;
+        }
+    }
+    PG_CATCH();
+    {
+        FlushErrorState();
+        ok = false;
+    }
+    PG_END_TRY();
+    if (!ok) {
+        return false;
+    }
+    out_value = formatted;
+    return true;
+}
 
 bool TryParsePositiveIntConstant(Expression *expr, int &out_value) {
     const auto *constant = dynamic_cast<const BoundConstantExpression *>(expr);
@@ -2114,6 +2204,48 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
                     else if (op_name == "*") ok = !__builtin_mul_overflow(lv, rv, &res);
                     if (ok) {
                         return std::make_unique<BoundConstantExpression>(std::to_string(res), false);
+                    }
+                }
+                if (op_name == "+" || op_name == "-") {
+                    const bool is_add = (op_name == "+");
+                    if (lhs->type_oid == DATEOID && rhs->type_oid == INTERVALOID) {
+                        Oid out_oid = InvalidOid;
+                        std::string out_val;
+                        if (TryFoldDateIntervalConst(lhs->value.c_str(), rhs->value.c_str(), is_add, out_oid, out_val)) {
+                            return std::make_unique<BoundConstantExpression>(std::move(out_val), false, out_oid, -1);
+                        }
+                    } else if (is_add && lhs->type_oid == INTERVALOID && rhs->type_oid == DATEOID) {
+                        Oid out_oid = InvalidOid;
+                        std::string out_val;
+                        if (TryFoldDateIntervalConst(rhs->value.c_str(), lhs->value.c_str(), true, out_oid, out_val)) {
+                            return std::make_unique<BoundConstantExpression>(std::move(out_val), false, out_oid, -1);
+                        }
+                    } else if (lhs->type_oid == DATEOID &&
+                               (rhs->type_oid == INT2OID || rhs->type_oid == INT4OID || rhs->type_oid == INT8OID)) {
+                        int64_t days = 0;
+                        if (rhs->has_int64_value) {
+                            days = rhs->int64_value;
+                        } else if (!parse_i64(rhs->value, days)) {
+                            days = std::numeric_limits<int64_t>::max();
+                        }
+                        std::string out_val;
+                        if (days != std::numeric_limits<int64_t>::max() &&
+                            TryFoldDateIntConst(lhs->value.c_str(), days, is_add, out_val)) {
+                            return std::make_unique<BoundConstantExpression>(std::move(out_val), false, DATEOID, -1);
+                        }
+                    } else if (is_add && rhs->type_oid == DATEOID &&
+                               (lhs->type_oid == INT2OID || lhs->type_oid == INT4OID || lhs->type_oid == INT8OID)) {
+                        int64_t days = 0;
+                        if (lhs->has_int64_value) {
+                            days = lhs->int64_value;
+                        } else if (!parse_i64(lhs->value, days)) {
+                            days = std::numeric_limits<int64_t>::max();
+                        }
+                        std::string out_val;
+                        if (days != std::numeric_limits<int64_t>::max() &&
+                            TryFoldDateIntConst(rhs->value.c_str(), days, true, out_val)) {
+                            return std::make_unique<BoundConstantExpression>(std::move(out_val), false, DATEOID, -1);
+                        }
                     }
                 }
             }
