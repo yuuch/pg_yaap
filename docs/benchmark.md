@@ -68,7 +68,7 @@ All three engines (`pg_yaap`, `pg_duckdb v1.2.2`, and `PostgreSQL 18.3`) ran on 
 ### Execution & Timeout Policy
 
 - **SF10 (`tpch`, UTF8)**: 1 unmeasured 22-query warmup pass, followed by an interleaved sweep (`yaap` → `duckdb` → `pg` per query) with **`30 s` `statement_timeout`** (`+8 s` client termination watchdog); `pg_yaap` SF10 numbers were subsequently re-measured on the identical host/config (`warm2`, `22/22` pass, `0` diffs vs baseline) after the pipeline/vectorization optimization (`f193ee3`).
-- **SF100 (`tpch100g`, UTF8, 125 GB)**: Interleaved sweep (`yaap` → `duckdb` → `pg` per query) with **`100 s` `statement_timeout`** (without OS cache purge; exceeds 24 GB RAM and 4 GB `shared_buffers`). PostgreSQL `Q09` initially hit `pgsql_tmp` disk exhaustion when only 35 GiB remained free before artifact cleanup and was re-run cleanly with 166 GiB free, hitting `statement_timeout` at `100 s` (`101.78 s` wall).
+- **SF100 (`tpch100g`, UTF8, 125 GB)**: Interleaved sweep (`yaap` → `duckdb` → `pg` per query) with **`100 s` `statement_timeout`** (without OS cache purge; exceeds 24 GB RAM and 4 GB `shared_buffers`). PostgreSQL `Q09` initially hit `pgsql_tmp` disk exhaustion when only 35 GiB remained free before artifact cleanup and was re-run cleanly with 166 GiB free, hitting `statement_timeout` at `100 s` (`101.78 s` wall); `pg_yaap` SF100 numbers were subsequently re-measured on the identical host/config (`tpch100g`, `22/22` pass, `22/22` row-for-row match) after the pipeline/vectorization optimization (`f193ee3`).
 
 ---
 
@@ -115,30 +115,30 @@ All three engines (`pg_yaap`, `pg_duckdb v1.2.2`, and `PostgreSQL 18.3`) ran on 
 
 | Query | `pg_yaap` SQL (`ms`) | `pg_yaap` Wall (`ms`) | `pg_duckdb v1.2.2` SQL (`ms`) | `PostgreSQL 18.3` SQL (`ms`) | Notes |
 |---:|---:|---:|---:|---:|---|
-| Q01 | 15138.38 | 15160.00 | 57623.46 | 25375.80 | Exact match (`128-bit` accumulator) |
-| Q02 | 5795.96 | 5819.32 | 9764.70 | 100000.00 (100 s timeout) |  |
-| Q03 | 20272.13 | 20390.19 | 28650.60 | 41686.89 |  |
-| Q04 | 21263.33 | 21290.00 | 39081.07 | 44138.88 |  |
-| Q05 | 20702.53 | 20728.04 | 43512.65 | 36595.09 |  |
-| Q06 | 15969.85 | 15995.68 | 15658.20 | 15807.24 |  |
-| Q07 | 22221.47 | 22244.25 | 23946.10 | 29010.25 |  |
-| Q08 | 21237.16 | 21261.51 | 48841.61 | 22802.48 |  |
-| Q09 | 40369.79 | 40398.20 | 57898.25 | 100000.00 (100 s timeout) |  |
-| Q10 | 34943.70 | 34978.43 | 23093.17 | 37245.43 |  |
-| Q11 | 2966.33 | 3023.80 | 9205.58 | 5689.96 |  |
-| Q12 | 19039.17 | 19062.39 | 24001.05 | 33884.58 |  |
-| Q13 | 10671.31 | 10701.62 | 8513.74 | 57559.12 |  |
-| Q14 | 17561.97 | 17586.47 | 17329.96 | 18080.71 |  |
-| Q15 | 15854.80 | 15879.74 | 30697.64 | 55684.14 |  |
-| Q16 | 4877.69 | 4937.89 | 4421.45 | 29330.27 |  |
-| Q17 | 15709.98 | 15732.44 | 66678.21 | 100000.00 (100 s timeout) |  |
-| Q18 | 25928.83 | 26044.57 | 70196.38 | 100000.00 (100 s timeout) |  |
-| Q19 | 16282.36 | 16418.19 | 16420.02 | 27094.08 |  |
-| Q20 | 19073.81 | 19144.61 | 19694.47 | 100000.00 (100 s timeout) |  |
-| Q21 | 61445.65 | 61470.00 | 85322.46 | 100000.00 (100 s timeout) | `100/100` rows match `pg_duckdb` |
-| Q22 | 5267.73 | 5291.71 | 9604.27 | 21412.84 |  |
-| **Total (Completed SQL)** | **432593.93** (`22/22`) | **433403.77** | **710155.04** (`22/22`) | **501397.76** (`16/22`) | `22/22` exact match; `1.64×` vs `pg_duckdb v1.2.2`; `1.90×` vs PG on PG's 16 completed (`264.27 s` vs `501.40 s`) |
-| **Total (timeout = `100 s`)** | **432593.93** (`432.59 s`) | — | **710155.04** (`710.16 s`) | **1101397.76+** (`1,101.40 s+`) | `2.55×+` vs PG (`6 × 100 s` timeouts: `Q02, Q09, Q17, Q18, Q20, Q21`) |
+| Q01 | 15043.03 | 15056.00 | 57623.46 | 25375.80 | Exact match (`128-bit` accumulator) |
+| Q02 | 3976.47 | 3988.00 | 9764.70 | 100000.00 (100 s timeout) |  |
+| Q03 | 19040.87 | 19051.00 | 28650.60 | 41686.89 |  |
+| Q04 | 20187.46 | 20199.00 | 39081.07 | 44138.88 |  |
+| Q05 | 18809.85 | 18821.00 | 43512.65 | 36595.09 |  |
+| Q06 | 14727.14 | 14738.00 | 15658.20 | 15807.24 |  |
+| Q07 | 19460.90 | 19470.00 | 23946.10 | 29010.25 |  |
+| Q08 | 19162.60 | 19173.00 | 48841.61 | 22802.48 |  |
+| Q09 | 32621.07 | 32632.00 | 57898.25 | 100000.00 (100 s timeout) |  |
+| Q10 | 20097.15 | 20111.00 | 23093.17 | 37245.43 |  |
+| Q11 | 5061.35 | 5071.00 | 9205.58 | 5689.96 |  |
+| Q12 | 18279.52 | 18291.00 | 24001.05 | 33884.58 |  |
+| Q13 | 13779.88 | 13792.00 | 8513.74 | 57559.12 |  |
+| Q14 | 15320.07 | 15331.00 | 17329.96 | 18080.71 |  |
+| Q15 | 15364.29 | 15384.00 | 30697.64 | 55684.14 |  |
+| Q16 | 3880.80 | 3918.00 | 4421.45 | 29330.27 |  |
+| Q17 | 15213.50 | 15223.00 | 66678.21 | 100000.00 (100 s timeout) |  |
+| Q18 | 28166.44 | 28176.00 | 70196.38 | 100000.00 (100 s timeout) |  |
+| Q19 | 15438.97 | 15449.00 | 16420.02 | 27094.08 |  |
+| Q20 | 17622.89 | 17650.00 | 19694.47 | 100000.00 (100 s timeout) |  |
+| Q21 | 55094.72 | 55106.00 | 85322.46 | 100000.00 (100 s timeout) | `100/100` rows match `pg_duckdb` |
+| Q22 | 5063.30 | 5078.00 | 9604.27 | 21412.84 |  |
+| **Total (Completed SQL)** | **391412.24** (`22/22`) | **391708.00** | **710155.04** (`22/22`) | **501397.76** (`16/22`) | `22/22` exact match; `1.81×` vs `pg_duckdb v1.2.2`; `2.10×` vs PG on PG's 16 completed (`238.72 s` vs `501.40 s`) |
+| **Total (timeout = `100 s`)** | **391412.24** (`391.41 s`) | — | **710155.04** (`710.16 s`) | **1101397.76+** (`1,101.40 s+`) | `2.81×+` vs PG (`6 × 100 s` timeouts: `Q02, Q09, Q17, Q18, Q20, Q21`) |
 
 ---
 

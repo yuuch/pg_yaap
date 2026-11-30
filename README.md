@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 16.6s (22/22) vs pg_duckdb v1.2.2 63.3s; SF100: 432.6s (22/22) vs 710.2s. TPC-DS SF10: 191.5s shared (103/103, 1.59×) vs 304.6s; SF100: 1,535.7s shared (103/103, 1.55×) vs 2,384.4s."
+      alt="TPC-H SF10: 16.6s (22/22) vs pg_duckdb v1.2.2 63.3s; SF100: 391.4s (22/22) vs 710.2s. TPC-DS SF10: 191.5s shared (103/103, 1.59×) vs 304.6s; SF100: 1,535.7s shared (103/103, 1.55×) vs 2,384.4s."
     />
   </picture>
 </p>
@@ -90,7 +90,7 @@ Controlled runs on **Apple M4 Pro (14 cores, 24 GB RAM)** sharing the **same Pos
 | **SF10** | `pg_yaap` | **22 / 22** | 0 | **16.6 s** | **16.6 s** | `16.8 s` wall, 12 workers, `8GB` `memory_limit`, `30 s` cap, no secondary indexes (`3.82×` vs `pg_duckdb`) |
 | **SF10** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 63.3 s | 63.3 s | DuckDB `v2.0.1`, `8GB`, `8` PG scan workers / `2` threads, `30 s` cap |
 | **SF10** | PostgreSQL `18.3` | 19 / 22 | 3 TO | 56.0 s | 146.0 s+ | Native parallel (`12` workers); Q2, Q17, Q20 counted as `30 s` (`3 × 30 s`) |
-| **SF100** | `pg_yaap` | **22 / 22** | 0 | **432.6 s** | **432.6 s** | ~125 GB DB, 12 workers, `8GB`, `100 s` cap; **22/22 exact match** (`1.64×` vs `pg_duckdb`) |
+| **SF100** | `pg_yaap` | **22 / 22** | 0 | **391.4 s** | **391.4 s** | ~125 GB DB, `391.7 s` wall, 12 workers, `8GB`, `100 s` cap; **22/22 exact match** (`1.81×` vs `pg_duckdb`) |
 | **SF100** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 710.2 s | 710.2 s | DuckDB `v2.0.1`, `8GB`, `8` PG scan workers / `2` threads, `100 s` cap |
 | **SF100** | PostgreSQL `18.3` | 16 / 22 | 6 TO | 501.4 s | 1,101.4 s+ | Native parallel (`12` workers); Q2, Q9, Q17, Q18, Q20, Q21 counted as `100 s` (`6 × 100 s`) |
 

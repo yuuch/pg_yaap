@@ -20,9 +20,9 @@
   <text x="408" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#656D76">TPC-H SF100 (~125 GB)</text>
   <rect x="640" y="74" width="80" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
   <text x="680" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">22/22 OK</text>
-  <text x="408" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">432.6s</text>
-  <text x="546" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total</text>
-  <text x="546" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.64× vs pg_duckdb</text>
+  <text x="408" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">391.4s</text>
+  <text x="546" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total (391.7s wall)</text>
+  <text x="546" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.81× vs pg_duckdb</text>
   <line x1="408" y1="162" x2="718" y2="162" stroke="#D8DEE4" stroke-width="1"/>
   <text x="408" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 710.2s · PG: 1,101.4s+ (6 TO)</text>
   <text x="408" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Larger-than-memory Heap · 100s timeout · 22/22 match</text>
