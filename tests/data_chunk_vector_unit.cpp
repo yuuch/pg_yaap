@@ -1,0 +1,334 @@
+extern "C" {
+#include "postgres.h"
+#include "utils/memutils.h"
+}
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "core/data_chunk.hpp"
+#include "parallel/pipeline/filter_eval.hpp"
+#include "parallel/pipeline/physical_filter.hpp"
+
+MemoryContext CurrentMemoryContext = nullptr;
+
+extern "C" {
+
+void *
+MemoryContextAlloc(MemoryContext, Size size)
+{
+	return std::malloc(size ? size : 1);
+}
+
+void *
+MemoryContextAllocZero(MemoryContext, Size size)
+{
+	return std::calloc(1, size ? size : 1);
+}
+
+void *
+MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
+{
+	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
+	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
+	void *ptr = nullptr;
+	if (posix_memalign(&ptr, align, rounded) != 0)
+		std::abort();
+	if (flags & MCXT_ALLOC_ZERO)
+		std::memset(ptr, 0, rounded);
+	return ptr;
+}
+
+void
+pfree(void *ptr)
+{
+	std::free(ptr);
+}
+
+#undef fprintf
+#undef vfprintf
+#undef vsnprintf
+
+void
+ExceptionalCondition(const char *cond, const char *file, int line)
+{
+	::fprintf(stderr, "ASSERT FAILED: %s at %s:%d\n", cond, file, line);
+	std::abort();
+}
+
+bool
+errstart_cold(int elevel, const char *)
+{
+	return elevel >= ERROR;
+}
+
+int
+errmsg_internal(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	::vfprintf(stderr, fmt, ap);
+	::fprintf(stderr, "\n");
+	va_end(ap);
+	return 0;
+}
+
+void
+errfinish(const char *, int, const char *)
+{
+	std::abort();
+}
+
+Datum
+numeric_in(PG_FUNCTION_ARGS)
+{
+	(void) fcinfo;
+	return 0;
+}
+
+Numeric
+int64_div_fast_to_numeric(int64, int)
+{
+	return nullptr;
+}
+
+} /* extern "C" */
+
+using Chunk = pg_yaap::DataChunk<pg_yaap::DEFAULT_CHUNK_SIZE>;
+
+static void
+TestFootprintAndSimdAlignment()
+{
+	/* Verify elimination of the 1.45 MB static inline bloat. */
+	static_assert(sizeof(Chunk) < 64u * 1024u,
+		"DataChunk<2048> should remain lightweight until slots are allocated");
+	static_assert(alignof(Chunk) == pg_yaap::kVectorSimdAlignment,
+		"DataChunk must be 64B aligned");
+
+	Chunk chunk;
+	assert(chunk.int64_columns.max_slot_count == 0);
+	int64_t *col0 = chunk.int64_columns[0];
+	double *fcol2 = chunk.double_columns[2];
+	assert(reinterpret_cast<uintptr_t>(col0) % pg_yaap::kVectorSimdAlignment == 0);
+	assert(reinterpret_cast<uintptr_t>(fcol2) % pg_yaap::kVectorSimdAlignment == 0);
+	assert(chunk.int64_columns.max_slot_count == 1);
+	assert(chunk.int32_columns.max_slot_count == 0);
+}
+
+static void
+TestValidityMaskOps()
+{
+	Chunk chunk;
+	chunk.count = 130;
+	uint8_t *n0 = chunk.nulls[0];
+	uint8_t *n1 = chunk.nulls[1];
+	std::memset(n0, 0, 130);
+	std::memset(n1, 0, 130);
+	n0[5] = 1;
+	n0[64] = 1;
+	n1[64] = 1;
+	n1[129] = 1;
+
+	auto &vm0 = chunk.sync_validity_from_nulls(0, 130);
+	auto &vm1 = chunk.sync_validity_from_nulls(1, 130);
+	assert(!vm0.all_valid && !vm1.all_valid);
+	assert(vm0.row_is_null(5) && vm0.row_is_null(64) && vm0.row_is_valid(6));
+	assert(vm1.row_is_valid(5) && vm1.row_is_null(64) && vm1.row_is_null(129));
+
+	auto &out_vm = chunk.validity(2);
+	out_vm.combine_and(vm0, vm1, 130);
+	chunk.sync_nulls_from_validity(2, 130);
+	for (uint16_t r = 0; r < 130; ++r)
+	{
+		const bool expect_null = (r == 5 || r == 64 || r == 129);
+		assert(chunk.is_null(2, r) == expect_null);
+	}
+}
+
+static void
+TestConstantAndSelectionVectors()
+{
+	Chunk chunk;
+	chunk.count = 100;
+	for (uint16_t r = 0; r < 100; ++r)
+	{
+		chunk.int32_columns[0][r] = static_cast<int32_t>(r * 10);
+		chunk.nulls[0][r] = (r == 3) ? 1 : 0;
+	}
+
+	/* O(1) Constant Vectors: zero flat array allocation for slots 1, 2, 3! */
+	chunk.set_int64_constant(1, 99999999999LL, false);
+	chunk.set_string_constant(2, "constant_payload_str", 20, false);
+	chunk.set_int64_constant(3, 0, true /* NULL constant */);
+
+	assert(chunk.is_constant(1) && chunk.is_constant(2) && chunk.is_constant(3));
+	assert(!chunk.int64_columns.has_slot(1));
+	assert(!chunk.string_columns.has_slot(2));
+	assert(chunk.string_arena.size() == 20); /* Stored ONCE, not 100 times! */
+
+	for (uint16_t r = 0; r < 100; ++r)
+	{
+		assert(chunk.get_int64(1, r) == 99999999999LL && !chunk.is_null(1, r));
+		assert(std::memcmp(chunk.get_string_ptr(2, r), "constant_payload_str", 20) == 0);
+		assert(chunk.is_null(3, r));
+	}
+
+	/* Apply lazy SelectionVector: keep rows {2, 3, 50, 99}. */
+	chunk.sel.row_ids[0] = 2;
+	chunk.sel.row_ids[1] = 3;
+	chunk.sel.row_ids[2] = 50;
+	chunk.sel.row_ids[3] = 99;
+	chunk.sel.count = 4;
+	chunk.has_selection = true;
+	assert(chunk.logical_count() == 4);
+
+	/* Copy preserves lazy selection + unexpanded constants. */
+	Chunk copy = chunk;
+	assert(copy.has_selection && copy.logical_count() == 4);
+	assert(copy.is_constant(1) && !copy.int64_columns.has_slot(1));
+
+	/* compact_selection() compacts flat slot 0 while keeping constants O(1). */
+	copy.compact_selection();
+	assert(!copy.has_selection && copy.count == 4);
+	assert(copy.is_constant(1) && !copy.int64_columns.has_slot(1));
+	assert(copy.get_int32(0, 0) == 20 && !copy.is_null(0, 0));
+	assert(copy.is_null(0, 1));
+	assert(copy.get_int32(0, 2) == 500);
+	assert(copy.get_int32(0, 3) == 990);
+
+	/* flatten() materializes constants for the 4 surviving rows. */
+	copy.flatten();
+	assert(!copy.is_encoded());
+	assert(copy.int64_columns.has_slot(1));
+	for (uint16_t r = 0; r < 4; ++r)
+	{
+		assert(copy.int64_columns[1][r] == 99999999999LL && copy.nulls[1][r] == 0);
+		assert(copy.nulls[3][r] == 1);
+		assert(std::memcmp(copy.get_string_ptr(2, r), "constant_payload_str", 20) == 0);
+	}
+}
+
+static void
+TestVectorizedKleeneFilterAndLazyChaining()
+{
+	using namespace pg_yaap::pipeline;
+
+	Chunk chunk;
+	chunk.count = 8;
+	/* Slot 0: int32 [10, NULL, 20, 30, NULL, 40, 10, 50]
+	 * Slot 1: string ["abc_ok", NULL, "abc_no", "xyz_ok", "abc_xx", "zzz", "xyz_2", NULL]
+	 * Slot 2: Constant Vector = 100 */
+	const int32_t vals[8] = {10, 0, 20, 30, 0, 40, 10, 50};
+	const uint8_t n0[8]   = {0, 1, 0, 0, 1, 0, 0, 0};
+	const char *strs[8]   = {"abc_ok", "", "abc_no", "xyz_ok", "abc_xx", "zzz", "xyz_2", ""};
+	const uint8_t n1[8]   = {0, 1, 0, 0, 0, 0, 0, 1};
+	for (uint16_t r = 0; r < 8; ++r)
+	{
+		chunk.int32_columns[0][r] = vals[r];
+		chunk.nulls[0][r] = n0[r];
+		if (n1[r] == 0)
+			chunk.string_columns[1][r] = chunk.store_string_bytes(strs[r], static_cast<uint32_t>(std::strlen(strs[r])));
+		chunk.nulls[1][r] = n1[r];
+	}
+	chunk.set_int64_constant(2, 100, false);
+
+	/* Filter 1: NOT (slot0 = 10) AND NOT (slot1 LIKE 'abc%') AND (const_slot2 = 100)
+	 * Kleene 3-valued check:
+	 *  - Row 0: 10=10 -> NOT(T)=F
+	 *  - Row 1: slot0 NULL -> NOT(UNKNOWN)=UNKNOWN -> MUST BE REJECTED!
+	 *  - Row 2: 20!=10 (T), 'abc_no' LIKE 'abc%' (T) -> NOT(T)=F
+	 *  - Row 3: 30!=10 (T), 'xyz_ok' LIKE 'abc%' (F) -> NOT(F)=T -> SURVIVES
+	 *  - Row 4: slot0 NULL -> REJECTED
+	 *  - Row 5: 40!=10 (T), 'zzz' LIKE 'abc%' (F) -> NOT(F)=T -> SURVIVES
+	 *  - Row 6: 10=10 -> F
+	 *  - Row 7: 50!=10 (T), slot1 NULL -> NOT(UNKNOWN)=UNKNOWN -> MUST BE REJECTED!
+	 * Surviving physical rows MUST be strictly {3, 5}. */
+	pg_yaap::PgVector<FilterInputDesc> f1_in;
+	f1_in.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+	f1_in.push_back(FilterInputDesc{2, 1, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
+	f1_in.push_back(FilterInputDesc{3, 2, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
+
+	pg_yaap::PgVector<char> f1_consts;
+	f1_consts.insert(f1_consts.end(), {'a', 'b', 'c'});
+
+	pg_yaap::PgVector<FilterStep> f1_steps;
+	/* Expr 0: NOT (in0 == 10) -> reg0 = (in0 == 10), reg1 = NOT reg0 */
+	f1_steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 10});
+	f1_steps.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0});
+	/* Expr 1: NOT (in1 PREFIX 'abc') -> reg2 = prefix, reg3 = NOT reg2 */
+	f1_steps.push_back(FilterStep{FilterStepOp::STRING_PREFIX_LIKE, QualOp::EQ, 1, 0, 2, 0, 0, 3, 0});
+	f1_steps.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 2, 0, 3, 0, UINT32_MAX, 0, 0});
+	/* Expr 2: in2 (Constant Vector) == 100 -> reg4 */
+	f1_steps.push_back(FilterStep{FilterStepOp::INT64_CMP_CONST, QualOp::EQ, 2, 0, 4, 0, UINT32_MAX, 0, 100});
+
+	pg_yaap::PgVector<FilterExprDesc> f1_exprs;
+	f1_exprs.push_back(FilterExprDesc{0, 2, 1, 0});
+	f1_exprs.push_back(FilterExprDesc{2, 2, 3, 0});
+	f1_exprs.push_back(FilterExprDesc{4, 1, 4, 0});
+
+	PhysicalFilter filter1(InvalidDsaPointer, f1_in, f1_exprs, f1_steps, f1_consts);
+	ExecCtx ctx{};
+	auto state1 = filter1.GetOperatorState(ctx);
+	assert(filter1.AcceptsEncodedVectors());
+	const auto res1 = filter1.ExecuteInPlace(ctx, chunk, *state1);
+	assert(res1 == OperatorResultType::HAVE_MORE_OUTPUT);
+	/* Verify lazy SelectionVector: chunk.count is STILL 8 (no column compaction!),
+	 * while logical_count() == 2 with physical rows {3, 5}. */
+	assert(chunk.count == 8);
+	assert(chunk.has_selection && chunk.logical_count() == 2);
+	assert(chunk.sel.row_ids[0] == 3 && chunk.sel.row_ids[1] == 5);
+	assert(chunk.is_constant(2) && !chunk.int64_columns.has_slot(2));
+
+	/* Filter 2 chained on lazy SelectionVector: slot0 > 35 -> keeps only physical row 5! */
+	pg_yaap::PgVector<FilterInputDesc> f2_in;
+	f2_in.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+	pg_yaap::PgVector<FilterStep> f2_steps;
+	f2_steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::GT, 0, 0, 0, 0, UINT32_MAX, 0, 35});
+	pg_yaap::PgVector<FilterExprDesc> f2_exprs;
+	f2_exprs.push_back(FilterExprDesc{0, 1, 0, 0});
+	PhysicalFilter filter2(InvalidDsaPointer, f2_in, f2_exprs, f2_steps, pg_yaap::PgVector<char>());
+	auto state2 = filter2.GetOperatorState(ctx);
+	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *state2);
+	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
+	assert(chunk.has_selection && chunk.logical_count() == 1);
+	assert(chunk.sel.row_ids[0] == 5);
+	assert(chunk.get_int32(0, chunk.physical_row(0)) == 40);
+
+	/* Also verify Join row-0 Kleene 3-valued logic: NULL OR TRUE == TRUE, NOT(NULL) == FALSE */
+	Chunk jchunk;
+	jchunk.count = 1;
+	jchunk.nulls[0][0] = 1;
+	jchunk.int32_columns[1][0] = 7;
+	jchunk.nulls[1][0] = 0;
+	HashJoinFilterInputDesc jin[2]{
+		{HashJoinOutputSide::LEFT, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0},
+		{HashJoinOutputSide::RIGHT, 1, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0},
+	};
+	FilterStep jsteps_not_null[2]{
+		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 7},
+		{FilterStepOp::BOOL_NOT, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0},
+	};
+	FilterExprDesc jexpr_not_null[1]{{0, 2, 1, 0}};
+	assert(!EvalJoinFilterProgramAtRow0(jin, 2, jexpr_not_null, 1, jsteps_not_null, 2, nullptr, jchunk));
+
+	FilterStep jsteps_null_or_true[3]{
+		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 7},
+		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 1, 0, 1, 0, UINT32_MAX, 0, 7},
+		{FilterStepOp::BOOL_OR, QualOp::EQ, 0, 1, 2, 0, UINT32_MAX, 0, 0},
+	};
+	FilterExprDesc jexpr_null_or_true[1]{{0, 3, 2, 0}};
+	assert(EvalJoinFilterProgramAtRow0(jin, 2, jexpr_null_or_true, 1, jsteps_null_or_true, 3, nullptr, jchunk));
+}
+
+int
+main()
+{
+	TestFootprintAndSimdAlignment();
+	TestValidityMaskOps();
+	TestConstantAndSelectionVectors();
+	TestVectorizedKleeneFilterAndLazyChaining();
+	return 0;
+}

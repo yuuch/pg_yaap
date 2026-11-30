@@ -8,13 +8,10 @@ extern "C" {
 }
 
 #include "core/data_chunk.hpp"
-#include "buffer_manager/yaap_buffer_shared.hpp"
-#include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
-#include "parallel/pipeline/physical_hash_join.hpp"
-#include "parallel/pipeline/physical_hash_join_probe.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline.hpp"
+#include "parallel/pipeline/runtime_dsm.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -30,111 +27,87 @@ RaiseBlockedForbidden()
 }
 
 void
-EnsureGlobalStates(ProcessPipelineExecState &ps, Pipeline &pipeline, ExecCtx &ctx)
+EnsureSharedStates(ProcessPipelineSharedState &shared, Pipeline &pipeline, ExecCtx &ctx)
 {
-	if (ps.global_source == nullptr)
-		ps.global_source = pipeline.source->GetGlobalSourceState(ctx);
-	if (ps.global_sink == nullptr)
-		ps.global_sink = pipeline.sink->GetGlobalSinkState(ctx);
-	if (ps.global_ops.empty())
+	if (shared.global_source == nullptr)
+		shared.global_source = pipeline.source->GetGlobalSourceState(ctx);
+	if (shared.global_sink == nullptr)
+		shared.global_sink = pipeline.sink->GetGlobalSinkState(ctx);
+	if (shared.global_ops.empty())
 	{
-		ps.global_ops.reserve(pipeline.ops.size());
+		shared.global_ops.reserve(pipeline.ops.size());
 		for (PhysicalOperator *op : pipeline.ops)
-			ps.global_ops.push_back(op->GetGlobalOperatorState(ctx));
+			shared.global_ops.push_back(op->GetGlobalOperatorState(ctx));
 	}
 }
 
 void
-EnsureRunLocalStates(ProcessPipelineExecState &ps, Pipeline &pipeline, ExecCtx &ctx)
+InitRunLocalStates(RunTaskExecState &run,
+                   ProcessPipelineSharedState &shared,
+                   Pipeline &pipeline,
+                   ExecCtx &ctx)
 {
-	if (ps.run_initialized)
-		return;
-	Assert(ps.global_source != nullptr);
-	Assert(ps.global_sink != nullptr);
-	ps.local_source = pipeline.source->GetLocalSourceState(ctx, *ps.global_source);
-	ps.local_sink = pipeline.sink->GetLocalSinkState(ctx, *ps.global_sink);
-	ps.local_ops.clear();
-	ps.local_ops.reserve(pipeline.ops.size());
+	Assert(shared.global_source != nullptr);
+	Assert(shared.global_sink != nullptr);
+	run.local_source = pipeline.source->GetLocalSourceState(ctx, *shared.global_source);
+	run.local_sink = pipeline.sink->GetLocalSinkState(ctx, *shared.global_sink);
+	run.local_ops.clear();
+	run.local_ops.reserve(pipeline.ops.size());
 	for (PhysicalOperator *op : pipeline.ops)
-		ps.local_ops.push_back(op->GetOperatorState(ctx));
-	ps.run_initialized = true;
+		run.local_ops.push_back(op->GetOperatorState(ctx));
 }
 
 void
-EnsureRunChunks(WorkerTaskRuntime &rt, ProcessPipelineExecState &ps, Pipeline &pipeline)
+EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline)
 {
-	if (!ps.run_src_chunk.IsValid())
-		ps.run_src_chunk = rt.chunk_pool.Acquire();
-	bool hybrid = false;
-	for (auto *op : pipeline.ops) hybrid |= op->type() == PhysicalOperatorType::HASH_JOIN_PROBE;
-	if (hybrid) {
-		/* Two alternating scratch chunks are insufficient when an upstream
-		 * join resumes after its suffix has overwritten that join's input.
-		 * Each output remains stable until its own producer resumes. */
-		if (ps.run_op_outputs.empty()) {
+	if (!run.run_src_chunk.IsValid())
+		run.run_src_chunk = rt.chunk_pool.Acquire();
+
+	const bool needs_stable_outputs = std::any_of(
+		pipeline.ops.begin(), pipeline.ops.end(),
+		[](const PhysicalOperator *op) { return op->RequiresStableOperatorOutput(); });
+
+	if (needs_stable_outputs)
+	{
+		if (run.run_op_outputs.empty())
+		{
 			const uint64_t bytes = pipeline.ops.size() * sizeof(PipelineChunk);
-			auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-				dsa_get_address(rt.exec_ctx.dsa, rt.control->buffer_state_root));
-			uint32_t empty_retries = 0;
-			while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes)) {
-				CHECK_FOR_INTERRUPTS();
-				uint64_t freed = 0;
-				if (rt.control != nullptr) {
-					const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
-					if (DsaPointerIsValid(rt.control->large_shared_segment_arena_root))
-						freed += buffer::YaapSharedSegmentArenaEvictPublished(
-							rt.exec_ctx.dsa, budget, rt.control->large_shared_segment_arena_root,
-							&rt.control->spill_fileset, rt.exec_ctx.mcxt, target);
-					if (freed < target && DsaPointerIsValid(rt.control->shared_segment_arena_root))
-						freed += buffer::YaapSharedSegmentArenaEvictPublished(
-							rt.exec_ctx.dsa, budget, rt.control->shared_segment_arena_root,
-							&rt.control->spill_fileset, rt.exec_ctx.mcxt, target - freed);
-				}
-				if (freed > 0) {
-					empty_retries = 0;
-					continue;
-				}
-				if (++empty_retries >= 100)
-					elog(ERROR, "pg_yaap: hybrid pipeline output chunks exceed query memory limit (req=%llu res=%llu hard=%llu)",
-						(unsigned long long) bytes,
-						(unsigned long long) buffer::YaapBufferResidentBytes(budget),
-						(unsigned long long) budget->hard_limit);
-				pg_usleep(200L);
-			}
-			ps.run_op_output_bytes = bytes;
-			ps.run_op_outputs.resize(pipeline.ops.size());
+			RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
+			run.run_op_output_bytes = bytes;
+			run.run_op_outputs.resize(pipeline.ops.size());
 		}
-		for (auto &lease : ps.run_op_outputs)
-			if (!lease.IsValid()) lease = rt.chunk_pool.Acquire();
-	} else {
-		if (!ps.run_scratch_a.IsValid()) ps.run_scratch_a = rt.chunk_pool.Acquire();
-		if (!ps.run_scratch_b.IsValid()) ps.run_scratch_b = rt.chunk_pool.Acquire();
+		for (auto &lease : run.run_op_outputs)
+			if (!lease.IsValid())
+				lease = rt.chunk_pool.Acquire();
+	}
+	else
+	{
+		if (!run.run_scratch_a.IsValid())
+			run.run_scratch_a = rt.chunk_pool.Acquire();
+		if (!run.run_scratch_b.IsValid())
+			run.run_scratch_b = rt.chunk_pool.Acquire();
 	}
 }
 
 void
-ReleaseRunChunks(WorkerTaskRuntime &rt, ProcessPipelineExecState &ps)
+ReleaseRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run)
 {
-	rt.chunk_pool.Release(&ps.run_src_chunk);
-	rt.chunk_pool.Release(&ps.run_scratch_a);
-	rt.chunk_pool.Release(&ps.run_scratch_b);
-	for (auto &lease : ps.run_op_outputs) rt.chunk_pool.Release(&lease);
-	if (ps.run_op_output_bytes != 0) {
-		auto *budget = static_cast<buffer::YaapBufferSharedState *>(
-			dsa_get_address(rt.exec_ctx.dsa, rt.control->buffer_state_root));
-		buffer::YaapBufferReleaseExternalBytes(budget, ps.run_op_output_bytes);
-		ps.run_op_output_bytes = 0;
+	rt.chunk_pool.Release(&run.run_src_chunk);
+	rt.chunk_pool.Release(&run.run_scratch_a);
+	rt.chunk_pool.Release(&run.run_scratch_b);
+	for (auto &lease : run.run_op_outputs)
+		rt.chunk_pool.Release(&lease);
+	if (run.run_op_output_bytes != 0)
+	{
+		RuntimeReleaseExternalBytes(rt.exec_ctx, run.run_op_output_bytes);
+		run.run_op_output_bytes = 0;
 	}
 }
 
 void
 TrimLocalScratchIfUnderPressure(WorkerTaskRuntime &rt)
 {
-	if (rt.control == nullptr || !DsaPointerIsValid(rt.control->buffer_state_root))
-		return;
-	auto *state = static_cast<buffer::YaapBufferSharedState *>(
-		dsa_get_address(rt.exec_ctx.dsa, rt.control->buffer_state_root));
-	if (buffer::YaapBufferOverSoftLimit(state))
+	if (RuntimeOverSoftMemoryLimit(rt.exec_ctx))
 		rt.chunk_pool.TrimStringArenas(256u * 1024u);
 }
 
@@ -168,7 +141,8 @@ enum class DrainResult : uint8_t {
 DrainResult
 DrainOperatorSuffix(ExecCtx &ctx,
                     Pipeline &pipeline,
-                    ProcessPipelineExecState &ps,
+                    ProcessPipelineSharedState &shared,
+                    RunTaskExecState &run,
                     size_t op_idx,
                     PipelineChunk &input,
                     PipelineChunk &scratch_a,
@@ -176,7 +150,13 @@ DrainOperatorSuffix(ExecCtx &ctx,
 {
 	if (op_idx >= pipeline.ops.size())
 	{
-		OperatorSinkInput sink_in{*ps.global_sink, *ps.local_sink};
+		if (!pipeline.sink->AcceptsEncodedVectors() && input.is_encoded())
+		{
+			input.flatten();
+			if (input.count == 0)
+				return DrainResult::NEED_MORE_INPUT;
+		}
+		OperatorSinkInput sink_in{*shared.global_sink, *run.local_sink};
 		const SinkResultType kres = pipeline.sink->SinkChunk(ctx, input, sink_in);
 		if (kres == SinkResultType::BLOCKED)
 			RaiseBlockedForbidden();
@@ -186,7 +166,13 @@ DrainOperatorSuffix(ExecCtx &ctx,
 	}
 
 	PhysicalOperator *op = pipeline.ops[op_idx];
-	OperatorState &op_state = *ps.local_ops[op_idx];
+	if (!op->AcceptsEncodedVectors() && input.is_encoded())
+	{
+		input.flatten();
+		if (input.count == 0)
+			return DrainResult::NEED_MORE_INPUT;
+	}
+	OperatorState &op_state = *run.local_ops[op_idx];
 	if (op->SupportsInPlace())
 	{
 		const OperatorResultType ores = op->ExecuteInPlace(ctx, input, op_state);
@@ -198,15 +184,16 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			return DrainResult::NEED_MORE_INPUT;
 		return DrainOperatorSuffix(ctx,
 			pipeline,
-			ps,
+			shared,
+			run,
 			op_idx + 1,
 			input,
 			scratch_a,
 			scratch_b);
 	}
-	PipelineChunk *out = ps.run_op_outputs.empty()
+	PipelineChunk *out = run.run_op_outputs.empty()
 		? ((&input == &scratch_a) ? &scratch_b : &scratch_a)
-		: ps.run_op_outputs[op_idx].chunk;
+		: run.run_op_outputs[op_idx].chunk;
 	for (;;)
 	{
 		out->reset();
@@ -220,7 +207,8 @@ DrainOperatorSuffix(ExecCtx &ctx,
 
 		DrainResult downstream = DrainOperatorSuffix(ctx,
 			pipeline,
-			ps,
+			shared,
+			run,
 			op_idx + 1,
 			*out,
 			scratch_a,
@@ -254,31 +242,31 @@ PipelineRunTask::Execute()
 	auto &ctx = rt.exec_ctx;
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	TrimLocalScratchIfUnderPressure(rt);
-	auto task_state = std::make_unique<ProcessPipelineExecState>();
-	auto &ps = *task_state;
 
-	EnsureGlobalStates(ps, *pipeline_, ctx);
-	EnsureRunLocalStates(ps, *pipeline_, ctx);
-	EnsureRunChunks(rt, ps, *pipeline_);
+	/* Re-resolve fresh process-local shared views per RUN activation, while
+	 * keeping task-owned local operators/chunks strictly isolated in `run`. */
+	ProcessPipelineSharedState shared;
+	RunTaskExecState run;
+	EnsureSharedStates(shared, *pipeline_, ctx);
+	InitRunLocalStates(run, shared, *pipeline_, ctx);
+	EnsureRunChunks(rt, run, *pipeline_);
 
+	PipelineChunk &src_chunk = *run.run_src_chunk.chunk;
+	PipelineChunk &scratch_a = *(run.run_op_outputs.empty()
+		? run.run_scratch_a.chunk : run.run_op_outputs.front().chunk);
+	PipelineChunk &scratch_b = *(run.run_op_outputs.empty()
+		? run.run_scratch_b.chunk : run.run_op_outputs.back().chunk);
 
-	PipelineChunk &src_chunk = *ps.run_src_chunk.chunk;
-	PipelineChunk &scratch_a = *(ps.run_op_outputs.empty()
-		? ps.run_scratch_a.chunk : ps.run_op_outputs.front().chunk);
-	PipelineChunk &scratch_b = *(ps.run_op_outputs.empty()
-		? ps.run_scratch_b.chunk : ps.run_op_outputs.back().chunk);
 	auto finish_run = [&]() {
 		if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
 		{
-			OperatorSinkCombineInput local{ps.local_sink.get(), *ps.global_sink, UINT32_MAX};
+			OperatorSinkCombineInput local{run.local_sink.get(), *shared.global_sink, UINT32_MAX};
 			if (pipeline_->sink->FinishLocalSink(ctx, local) != SinkCombineResultType::FINISHED)
 				RaiseBlockedForbidden();
 		}
-		/* Hybrid operator state owns scan participation and resident leases.
-		 * Release it on every terminal path, including downstream early stop. */
-		ps.local_ops.clear();
-		ps.local_source.reset();
-		ReleaseRunChunks(rt, ps);
+		run.local_ops.clear();
+		run.local_source.reset();
+		ReleaseRunChunks(rt, run);
 		return TaskExecutionResult::TASK_FINISHED;
 	};
 
@@ -291,46 +279,45 @@ PipelineRunTask::Execute()
 		}
 		CHECK_FOR_INTERRUPTS();
 
-		if (ps.source_exhausted)
+		if (run.source_exhausted)
 		{
-			/* Flush left to right: an earlier join may feed deferred rows into
-			 * a later join, so the latter cannot finish its input first. Keep
-			 * the same downstream sink state until all drains have completed. */
-			while (ps.final_op_index < pipeline_->ops.size() &&
-				pipeline_->ops[ps.final_op_index]->type() != PhysicalOperatorType::HASH_JOIN_PROBE)
-				++ps.final_op_index;
-			if (ps.final_op_index == pipeline_->ops.size())
+			/* Flush left to right via the operator FinalExecute contract. */
+			while (run.final_op_index < pipeline_->ops.size() &&
+				!pipeline_->ops[run.final_op_index]->HasFinalExecute())
+				++run.final_op_index;
+			if (run.final_op_index == pipeline_->ops.size())
 				return finish_run();
-			auto *op = static_cast<PhysicalHashJoinProbe *>(pipeline_->ops[ps.final_op_index]);
+			PhysicalOperator *op = pipeline_->ops[run.final_op_index];
 			src_chunk.reset();
-			const OperatorResultType ores = op->FinalExecute(ctx, src_chunk, *ps.local_ops[ps.final_op_index]);
+			const OperatorResultType ores = op->FinalExecute(
+				ctx, src_chunk, *run.local_ops[run.final_op_index]);
 			if (ores == OperatorResultType::BLOCKED)
 				RaiseBlockedForbidden();
 			if (ores == OperatorResultType::FINISHED)
 				return finish_run();
 			if (ores == OperatorResultType::NEED_MORE_INPUT)
 			{
-				++ps.final_op_index;
+				++run.final_op_index;
 				continue;
 			}
-			if (DrainOperatorSuffix(ctx, *pipeline_, ps, ps.final_op_index + 1,
+			if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, run.final_op_index + 1,
 				src_chunk, scratch_a, scratch_b) == DrainResult::FINISHED)
 				return finish_run();
 			continue;
 		}
 
-		OperatorSourceInput src_in{*ps.global_source, *ps.local_source};
+		OperatorSourceInput src_in{*shared.global_source, *run.local_source};
 		const SourceResultType sres = pipeline_->source->GetData(ctx, src_chunk, src_in);
 
 		if (sres == SourceResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (sres == SourceResultType::FINISHED)
 		{
-			ps.source_exhausted = true;
+			run.source_exhausted = true;
 			continue;
 		}
 
-		if (DrainOperatorSuffix(ctx, *pipeline_, ps, 0, src_chunk, scratch_a, scratch_b) ==
+		if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, 0, src_chunk, scratch_a, scratch_b) ==
 			DrainResult::FINISHED)
 		{
 			return finish_run();
@@ -351,12 +338,10 @@ PipelineCombineTask::Execute()
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
-	auto &ps = rt.GetOrCreatePipelineState(pipeline_->id);
-	/* RUN cleanup may already have retired input/operator payloads. Only
-	 * the output sink state is needed by this independently claimed stage. */
-	if (ps.global_sink == nullptr)
-		ps.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
-	OperatorSinkCombineInput in{nullptr, *ps.global_sink, partition_id_};
+	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
+	if (shared.global_sink == nullptr)
+		shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
+	OperatorSinkCombineInput in{nullptr, *shared.global_sink, partition_id_};
 	const SinkCombineResultType cres = pipeline_->sink->Combine(ctx, in);
 	if (cres == SinkCombineResultType::BLOCKED)
 		RaiseBlockedForbidden();
@@ -376,20 +361,14 @@ PipelineFinalizeTask::Execute()
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
-	/* COMBINE may have replaced shared storage. Resolve the sink again
-	 * after its publication barrier, even if this process ran COMBINE. */
-	auto global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
+	/* COMBINE may have replaced shared storage; refresh the cached sink view
+	 * after its publication barrier before invoking Finalize/FinalizePartition. */
+	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
+	shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
 
-	SinkFinalizeType fres;
-	if (partition_id_ != UINT32_MAX)
-	{
-		if (pipeline_->sink->type() != PhysicalOperatorType::HASH_JOIN)
-			elog(ERROR, "pg_yaap: partitioned FINALIZE task is only valid for hash join");
-		fres = static_cast<PhysicalHashJoin *>(pipeline_->sink)->FinalizePartition(
-			ctx, *global_sink, partition_id_);
-	}
-	else
-		fres = pipeline_->sink->Finalize(ctx, *global_sink);
+	const SinkFinalizeType fres = (partition_id_ != UINT32_MAX)
+		? pipeline_->sink->FinalizePartition(ctx, *shared.global_sink, partition_id_)
+		: pipeline_->sink->Finalize(ctx, *shared.global_sink);
 	if (fres == SinkFinalizeType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;

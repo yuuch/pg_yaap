@@ -27,10 +27,6 @@ extern "C" {
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/dsm_task_queue.hpp"
 #include "parallel/pipeline/meta_pipeline.hpp"
-#include "parallel/pipeline/output_sink.hpp"
-#include "parallel/pipeline/physical_cross_product.hpp"
-#include "parallel/pipeline/physical_hash_join.hpp"
-#include "parallel/pipeline/physical_hash_join_probe.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
@@ -243,30 +239,24 @@ FailEarly(const char **failure_reason,
 }
 
 static void
-ReleaseHashJoinPayloadsAtQueryEnd(ExecCtx &ctx, MetaPipelineBundle &bundle)
+ReleaseOperatorsAtQueryEnd(ExecCtx &ctx, MetaPipelineBundle &bundle)
 {
-	std::vector<PhysicalHashJoin *> seen;
+	std::vector<PhysicalOperator *> seen;
+	auto visit = [&](PhysicalOperator *op) {
+		if (op == nullptr)
+			return;
+		if (std::find(seen.begin(), seen.end(), op) == seen.end())
+		{
+			seen.push_back(op);
+			op->ReleaseAtQueryEnd(ctx);
+		}
+	};
 	for (auto &pipeline_uptr : bundle.pipelines)
 	{
-		std::vector<PhysicalOperator *> candidates;
-		candidates.reserve(pipeline_uptr->ops.size() + 2);
 		for (PhysicalOperator *op : pipeline_uptr->ops)
-			candidates.push_back(op);
-		if (pipeline_uptr->source != nullptr)
-			candidates.push_back(pipeline_uptr->source);
-		if (pipeline_uptr->sink != nullptr)
-			candidates.push_back(pipeline_uptr->sink);
-		for (PhysicalOperator *op : candidates)
-		{
-			if (op == nullptr || op->type() != PhysicalOperatorType::HASH_JOIN)
-				continue;
-			auto *join = static_cast<PhysicalHashJoin *>(op);
-			if (std::find(seen.begin(), seen.end(), join) == seen.end())
-			{
-				seen.push_back(join);
-				join->ReleaseBuildPayloadAtQueryEnd(ctx);
-			}
-		}
+			visit(op);
+		visit(pipeline_uptr->source);
+		visit(pipeline_uptr->sink);
 	}
 }
 
@@ -577,13 +567,6 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		queue->RegisterWorkerPids(registered_pids.data(),
 						 static_cast<uint32>(registered_pids.size()));
 
-		OutputSink *final_output = nullptr;
-		for (const auto &pipeline : bundle->pipelines)
-		{
-			if (pipeline->sink != nullptr && pipeline->sink->type() == PhysicalOperatorType::OUTPUT)
-				final_output = static_cast<OutputSink *>(pipeline->sink);
-		}
-
 		pg_atomic_write_membarrier_u32(&control->scheduler_started, 1);
 		queue->WakeRegisteredWorkers();
 
@@ -631,19 +614,19 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 * handle. Mirrors the error/PG_CATCH paths which already use it.
 		 */
 		SignalShutdownAndWait(cleanup);
-		ReleaseHashJoinPayloadsAtQueryEnd(leader_ctx, *bundle);
+		ReleaseOperatorsAtQueryEnd(leader_ctx, *bundle);
 
-		if (final_output != nullptr)
 		{
-			final_output->RefreshDestFromQueryDesc(
-				queryDesc->dest,
-				queryDesc->tupDesc,
-				static_cast<int>(queryDesc->operation));
+			YaapTraceScoped emit_scope(
+				YaapTraceEventType::OUTPUT_EMIT,
+				YaapTraceCategory::EXECUTION);
+			for (const auto &pipeline : bundle->pipelines)
 			{
-				YaapTraceScoped emit_scope(
-					YaapTraceEventType::OUTPUT_EMIT,
-					YaapTraceCategory::EXECUTION);
-				final_output->EmitGlobalTdcToDest(leader_ctx);
+				if (pipeline->sink != nullptr)
+				{
+					pipeline->sink->BindQueryDest(queryDesc);
+					(void) pipeline->sink->EmitQueryResult(leader_ctx);
+				}
 			}
 		}
 

@@ -148,6 +148,18 @@ public:
 		tupdesc_ = tupdesc;
 		operation_ = operation;
 	}
+	void BindQueryDest(QueryDesc *query_desc) override
+	{
+		if (query_desc != nullptr)
+			RefreshDestFromQueryDesc(query_desc->dest,
+				query_desc->tupDesc,
+				static_cast<int>(query_desc->operation));
+	}
+	bool EmitQueryResult(ExecCtx &ctx) override
+	{
+		EmitGlobalTdcToDest(ctx);
+		return true;
+	}
 	void SetSkipEmitRows(uint64 skip_rows) { skip_emit_rows_ = skip_rows; }
 
 private:

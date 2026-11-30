@@ -17,6 +17,10 @@
 #include "parallel/pipeline/source.hpp"
 #include "parallel/pipeline/types.hpp"
 
+extern "C" {
+struct QueryDesc;
+}
+
 namespace pg_yaap {
 namespace pipeline {
 
@@ -55,9 +59,25 @@ public:
 	virtual bool IsSink() const { return false; }
 	virtual bool ParallelSource() const { return false; }
 	virtual bool SupportsInPlace() const { return false; }
+	virtual bool AcceptsEncodedVectors() const { return false; }
+	virtual bool RequiresExclusivePipelineRun() const { return false; }
+	virtual bool RequiresStableOperatorOutput() const { return false; }
+	virtual bool HasFinalExecute() const { return false; }
 
 	/* Pipeline-breakers split MetaPipeline construction. HashAggregate / Order = true. */
 	virtual bool IsPipelineBreaker() const { return IsSink(); }
+
+	virtual void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) {
+		(void) ctx;
+		(void) run_tasks;
+	}
+	virtual void ReleaseAfterConsumerRun(ExecCtx &ctx) { (void) ctx; }
+	virtual void ReleaseAtQueryEnd(ExecCtx &ctx) { (void) ctx; }
+	virtual void BindQueryDest(QueryDesc *query_desc) { (void) query_desc; }
+	virtual bool EmitQueryResult(ExecCtx &ctx) {
+		(void) ctx;
+		return false;
+	}
 
 	virtual std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) {
 		(void) ctx;
@@ -88,6 +108,10 @@ public:
 		(void) ctx; (void) chunk; (void) state;
 		return OperatorResultType::FINISHED;
 	}
+	virtual OperatorResultType FinalExecute(ExecCtx &ctx, PipelineChunk &out, OperatorState &state) {
+		(void) ctx; (void) out; (void) state;
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
 
 	virtual std::unique_ptr<GlobalSinkState> GetGlobalSinkState(ExecCtx &ctx) {
 		(void) ctx;
@@ -114,6 +138,11 @@ public:
 	virtual SinkFinalizeType Finalize(ExecCtx &ctx, GlobalSinkState &gstate) {
 		(void) ctx; (void) gstate;
 		return SinkFinalizeType::READY;
+	}
+	virtual SinkFinalizeType FinalizePartition(ExecCtx &ctx, GlobalSinkState &gstate, uint32_t partition_id) {
+		(void) ctx; (void) gstate; (void) partition_id;
+		elog(ERROR, "pg_yaap: partitioned FINALIZE task is not supported by sink operator");
+		return SinkFinalizeType::BLOCKED;
 	}
 	/* Operators own their stage partitioning and memory-concurrency policy.
 	 * The scheduler expands this plan into freely claimable shared tasks. */

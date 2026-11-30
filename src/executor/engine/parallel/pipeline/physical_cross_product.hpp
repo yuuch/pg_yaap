@@ -75,6 +75,7 @@ public:
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
 
 	dsa_pointer left_input_schema_dp() const { return left_input_schema_dp_; }

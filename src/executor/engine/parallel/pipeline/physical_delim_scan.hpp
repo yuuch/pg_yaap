@@ -120,7 +120,7 @@ public:
  std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &) override;
  std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
  SourceResultType GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;
- void ReleaseAfterConsumerRun(ExecCtx &ctx);
+ void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
  void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
   auto sink = std::make_unique<PhysicalMaterialize>(branch_layout_dp, payload_dp, nullptr, InvalidDsaPointer);
   sink->AddChild(std::move(branch_op));

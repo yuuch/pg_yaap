@@ -25,9 +25,12 @@ extern "C" {
 
 #ifdef USE_LLVM
 
+#include <algorithm>
 #include <dlfcn.h>
 #include <cstdio>
 #include <vector>
+
+extern "C" bool pg_yaap_trace_hooks;
 
 namespace pg_yaap {
 
@@ -37,6 +40,7 @@ typedef void *(*llvm_get_function_type)(void *, const char *);
 typedef LLVMModuleRef (*llvm_mutable_module_type)(LLVMJitContext *);
 typedef LLVMTypeRef (*llvm_pg_var_type_type)(const char *);
 typedef void (*llvm_release_context_direct_type)(LLVMJitContext *);
+typedef void (*llvm_jit_provider_init_type)(JitProviderCallbacks *);
 
 static llvm_create_context_type pg_llvm_create_context = nullptr;
 static llvm_expand_funcname_type pg_llvm_expand_funcname = nullptr;
@@ -44,7 +48,36 @@ static llvm_get_function_type pg_llvm_get_function = nullptr;
 static llvm_mutable_module_type pg_llvm_mutable_module = nullptr;
 static llvm_pg_var_type_type pg_llvm_pg_var_type = nullptr;
 static llvm_release_context_direct_type pg_llvm_release_context_direct = nullptr;
+static JitProviderReleaseContextCB pg_llvm_provider_release_context = nullptr;
+static std::vector<JitContext *> pg_yaap_live_jit_contexts;
 static uint64_t pg_yaap_deform_jit_serial = 0;
+
+static void
+release_llvm_context_impl(LLVMJitContext *context)
+{
+	if (context == nullptr)
+		return;
+	if (pg_llvm_release_context_direct != nullptr)
+	{
+		pg_llvm_release_context_direct(context);
+		return;
+	}
+	if (pg_llvm_provider_release_context != nullptr)
+	{
+		pg_llvm_provider_release_context(&context->base);
+		pfree(context);
+	}
+}
+
+static void
+unregister_jit_context(JitContext *context)
+{
+	auto it = std::find(pg_yaap_live_jit_contexts.begin(),
+						pg_yaap_live_jit_contexts.end(),
+						context);
+	if (it != pg_yaap_live_jit_contexts.end())
+		pg_yaap_live_jit_contexts.erase(it);
+}
 
 static bool
 jit_symbols_resolved()
@@ -54,7 +87,8 @@ jit_symbols_resolved()
 		pg_llvm_get_function != nullptr &&
 		pg_llvm_mutable_module != nullptr &&
 		pg_llvm_pg_var_type != nullptr &&
-		pg_llvm_release_context_direct != nullptr;
+		(pg_llvm_release_context_direct != nullptr ||
+		 pg_llvm_provider_release_context != nullptr);
 }
 
 static bool
@@ -66,6 +100,8 @@ resolve_jit_symbols_from_handle(void *h)
 	llvm_mutable_module_type mutable_module;
 	llvm_pg_var_type_type pg_var_type;
 	llvm_release_context_direct_type release_context_direct;
+	llvm_jit_provider_init_type provider_init;
+	JitProviderCallbacks callbacks{};
 
 	if (!h)
 		return false;
@@ -76,12 +112,16 @@ resolve_jit_symbols_from_handle(void *h)
 	mutable_module = (llvm_mutable_module_type) dlsym(h, "llvm_mutable_module");
 	pg_var_type = (llvm_pg_var_type_type) dlsym(h, "llvm_pg_var_type");
 	release_context_direct = (llvm_release_context_direct_type) dlsym(h, "llvm_release_context_direct");
+	provider_init = (llvm_jit_provider_init_type) dlsym(h, "_PG_jit_provider_init");
+	if (provider_init != nullptr)
+		provider_init(&callbacks);
+
 	if (create_context == nullptr ||
 		expand_funcname == nullptr ||
 		get_function == nullptr ||
 		mutable_module == nullptr ||
 		pg_var_type == nullptr ||
-		release_context_direct == nullptr)
+		(release_context_direct == nullptr && callbacks.release_context == nullptr))
 		return false;
 
 	pg_llvm_create_context = create_context;
@@ -90,6 +130,7 @@ resolve_jit_symbols_from_handle(void *h)
 	pg_llvm_mutable_module = mutable_module;
 	pg_llvm_pg_var_type = pg_var_type;
 	pg_llvm_release_context_direct = release_context_direct;
+	pg_llvm_provider_release_context = callbacks.release_context;
 	return true;
 }
 
@@ -124,14 +165,16 @@ load_jit_symbols(const char **failure_reason)
 
 	if (jit_symbols_resolved())
 	{
-		elog(LOG, "pg_yaap: deform JIT pid=%d reusing already-resolved LLVM entry points",
-			 MyProcPid);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT pid=%d reusing already-resolved LLVM entry points",
+				 MyProcPid);
 		return true;
 	}
 	if (resolve_jit_symbols_from_process())
 	{
-		elog(LOG, "pg_yaap: deform JIT pid=%d resolved LLVM entry points from process",
-			 MyProcPid);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT pid=%d resolved LLVM entry points from process",
+				 MyProcPid);
 		return true;
 	}
 
@@ -150,14 +193,16 @@ load_jit_symbols(const char **failure_reason)
 	load_file(provider_path, false);
 	if (resolve_jit_symbols_from_process())
 	{
-		elog(LOG, "pg_yaap: deform JIT pid=%d loaded provider %s and resolved LLVM entry points",
-			 MyProcPid, provider_name);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT pid=%d loaded provider %s and resolved LLVM entry points",
+				 MyProcPid, provider_name);
 		return true;
 	}
 	if (resolve_jit_symbols_from_provider(provider_path))
 	{
-		elog(LOG, "pg_yaap: deform JIT pid=%d resolved LLVM entry points from provider handle %s",
-			 MyProcPid, provider_name);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT pid=%d resolved LLVM entry points from provider handle %s",
+				 MyProcPid, provider_name);
 		return true;
 	}
 
@@ -165,6 +210,60 @@ load_jit_symbols(const char **failure_reason)
 		*failure_reason = "loaded JIT provider but LLVM entry points are unavailable";
 	return false;
 }
+
+void
+pg_yaap_register_llvm_jit_context(JitContext *context)
+{
+	if (context == nullptr)
+		return;
+	if (std::find(pg_yaap_live_jit_contexts.begin(),
+				  pg_yaap_live_jit_contexts.end(),
+				  context) == pg_yaap_live_jit_contexts.end())
+		pg_yaap_live_jit_contexts.push_back(context);
+}
+
+void
+pg_yaap_release_llvm_jit_context(JitContext *context)
+{
+	if (context == nullptr)
+		return;
+	unregister_jit_context(context);
+	if (!load_jit_symbols(nullptr))
+		return;
+	release_llvm_context_impl(reinterpret_cast<LLVMJitContext *>(context));
+}
+
+static size_t
+pg_yaap_release_all_registered_llvm_jit_contexts_for_proc_exit()
+{
+	size_t released = 0;
+
+	if (!load_jit_symbols(nullptr))
+		return 0;
+	while (!pg_yaap_live_jit_contexts.empty())
+	{
+		JitContext *context = pg_yaap_live_jit_contexts.back();
+
+		pg_yaap_live_jit_contexts.pop_back();
+		if (context == nullptr)
+			continue;
+		release_llvm_context_impl(reinterpret_cast<LLVMJitContext *>(context));
+		released++;
+	}
+	return released;
+}
+
+}  /* namespace pg_yaap */
+
+extern "C" void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
+
+extern "C" void
+pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
+{
+	(void) pg_yaap::pg_yaap_release_all_registered_llvm_jit_contexts_for_proc_exit();
+}
+
+namespace pg_yaap {
 
 static inline LLVMValueRef
 pg_yaap_l_sizet_const(LLVMTypeRef type_sizet, size_t i)
@@ -1249,10 +1348,11 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			if (success)
 			{
 				pg_yaap_register_llvm_jit_context(&context->base);
-				elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
-					 MyProcPid, funcname);
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
+						 MyProcPid, funcname);
 			}
-			else
+			else if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to resolve callable symbol func=%s",
 					 MyProcPid, funcname);
 		}
@@ -1260,7 +1360,7 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	PG_CATCH();
 	{
 		if (created_context)
-			pg_llvm_release_context_direct(context);
+			release_llvm_context_impl(context);
 		if (out_context != nullptr && created_context)
 			*out_context = nullptr;
 		if (funcname != nullptr)
@@ -1270,7 +1370,7 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	PG_END_TRY();
 
 	if (!success && created_context)
-		pg_llvm_release_context_direct(context);
+		release_llvm_context_impl(context);
 	if (out_context != nullptr && created_context && !success)
 		*out_context = nullptr;
 	pfree(funcname);

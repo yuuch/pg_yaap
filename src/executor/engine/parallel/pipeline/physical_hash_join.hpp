@@ -184,7 +184,7 @@ public:
 	SinkFinalizeType                Finalize(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkFinalizeType                FinalizePartition(ExecCtx &ctx,
 										 GlobalSinkState &gstate,
-										 uint32_t partition_id);
+										 uint32_t partition_id) override;
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	void SetProbeBatch(OperatorState &state, dsa_pointer batch_dp);
@@ -193,6 +193,8 @@ public:
 	void EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx,
 						OperatorState &state, PipelineChunk &out);
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAtQueryEnd(ctx); }
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
 	void ReleaseBuildPayloadAtQueryEnd(ExecCtx &ctx);
 	bool EvictUnusedBuildSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude);

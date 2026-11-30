@@ -109,7 +109,7 @@ std::unique_ptr<Expression> CloneExpression(const Expression &expr) {
         }
         case ExpressionType::BOUND_CONSTANT: {
             const auto &constant = static_cast<const BoundConstantExpression &>(expr);
-            return std::make_unique<BoundConstantExpression>(constant.value, constant.is_null, constant.type_oid, constant.typmod);
+            return constant.Clone();
         }
         case ExpressionType::BOUND_FUNCTION: {
             const auto &function = static_cast<const BoundFunctionExpression &>(expr);
@@ -2533,7 +2533,32 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
         bool is_varlena;
         getTypeOutputInfo(con->consttype, &output_func, &is_varlena);
         char* value = OidOutputFunctionCall(output_func, con->constvalue);
-        return std::make_unique<BoundConstantExpression>(value, false, con->consttype, con->consttypmod);
+        auto out = std::make_unique<BoundConstantExpression>(value, false, con->consttype, con->consttypmod);
+        switch (con->consttype) {
+            case INT2OID:
+                out->has_int64_value = true;
+                out->int64_value = DatumGetInt16(con->constvalue);
+                break;
+            case INT4OID:
+                out->has_int64_value = true;
+                out->int64_value = DatumGetInt32(con->constvalue);
+                break;
+            case INT8OID:
+                out->has_int64_value = true;
+                out->int64_value = DatumGetInt64(con->constvalue);
+                break;
+            case FLOAT4OID:
+                out->has_float8_value = true;
+                out->float8_value = DatumGetFloat4(con->constvalue);
+                break;
+            case FLOAT8OID:
+                out->has_float8_value = true;
+                out->float8_value = DatumGetFloat8(con->constvalue);
+                break;
+            default:
+                break;
+        }
+        return out;
     }
 
     if (IsA(pg_expr, Param)) {
@@ -2543,7 +2568,11 @@ std::unique_ptr<Expression> YaapAdapter::TranslateExpression(::Node* pg_expr) {
     }
 
     if (IsA(pg_expr, Integer)) {
-        return std::make_unique<BoundConstantExpression>(std::to_string(intVal(pg_expr)), false);
+        const int64_t v = intVal(pg_expr);
+        auto out = std::make_unique<BoundConstantExpression>(std::to_string(v), false, INT4OID, -1);
+        out->has_int64_value = true;
+        out->int64_value = v;
+        return out;
     }
 
     if (IsA(pg_expr, Float)) {

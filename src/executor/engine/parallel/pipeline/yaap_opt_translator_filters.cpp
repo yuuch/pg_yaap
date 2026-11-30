@@ -17,6 +17,13 @@ TryParsePositiveIntConstant(const Expression *expr, int &out_value)
 	const auto *constant = dynamic_cast<const BoundConstantExpression *>(expr);
 	if (constant == nullptr || constant->is_null)
 		return false;
+	if (constant->has_int64_value)
+	{
+		if (constant->int64_value <= 0 || constant->int64_value > std::numeric_limits<int>::max())
+			return false;
+		out_value = static_cast<int>(constant->int64_value);
+		return true;
+	}
 	char *end = nullptr;
 	errno = 0;
 	long parsed = std::strtol(constant->value.c_str(), &end, 10);
@@ -348,6 +355,29 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		const ColumnSchema *col = nullptr;
 		if (!ResolveScanFilterColumn(col_expr, outputs, cols, schema, ref, col) || col == nullptr)
 			return false;
+
+		if (constant != nullptr && !constant->is_null &&
+			constant->value.find('.') != std::string::npos &&
+			(col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
+			 (col->decode_kind == ColumnDecodeKind::INT64_INT8 &&
+			  col->type_oid != DATEOID && col->type_oid != TIMESTAMPOID)))
+		{
+			int8_t const_scale = 0;
+			int64_t scaled_val = 0;
+			if (!ScaleNumericConstantToInt64(constant, const_scale, scaled_val) ||
+				const_scale < 0 ||
+				!MapComparisonNameToQualOp(func->function_name, step.cmp_op) ||
+				!LookupOrAddScanFilterInputAs(*col,
+											  ColumnDecodeKind::INT64_NUMERIC_SCALED,
+											  static_cast<uint8_t>(const_scale),
+											  inputs,
+											  step.left_idx))
+				return false;
+			step.op = FilterStepOp::INT64_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(scaled_val);
+			return true;
+		}
+
 		if (!LookupOrAddScanFilterInput(*col, inputs, step.left_idx))
 			return false;
 

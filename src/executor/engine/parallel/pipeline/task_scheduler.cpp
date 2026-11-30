@@ -13,13 +13,10 @@ extern "C" {
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/dsm_task_queue.hpp"
 #include "parallel/pipeline/execution_slots.hpp"
-#include "parallel/pipeline/meta_pipeline.hpp"
-#include "parallel/pipeline/physical_cross_product.hpp"
-#include "parallel/pipeline/physical_delim_scan.hpp"
-#include "parallel/pipeline/physical_hash_join.hpp"
-#include "parallel/pipeline/physical_hash_join_probe.hpp"
-#include "parallel/pipeline/pipeline_dsm_lookup.hpp"
 #include "parallel/pipeline/execution_trace.hpp"
+#include "parallel/pipeline/meta_pipeline.hpp"
+#include "parallel/pipeline/physical_operator.hpp"
+#include "parallel/pipeline/pipeline_dsm_lookup.hpp"
 #include "parallel/pipeline/worker_error.hpp"
 
 namespace pg_yaap::pipeline {
@@ -44,29 +41,22 @@ bool Stopping(PipelineSharedControl *control)
 		WorkerErrorPending(control);
 }
 
+bool PipelineNeedsExclusiveRun(const Pipeline &pipeline)
+{
+	if (pipeline.source->RequiresExclusivePipelineRun() ||
+		pipeline.sink->RequiresExclusivePipelineRun())
+		return true;
+	return std::any_of(pipeline.ops.begin(), pipeline.ops.end(),
+		[](const PhysicalOperator *op) {
+			return op->RequiresExclusivePipelineRun();
+		});
+}
+
 void ReleaseRunInputs(ExecCtx &ctx, Pipeline &pipeline)
 {
-	if (pipeline.source->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
-		static_cast<PhysicalHashJoinProbe *>(pipeline.source)->ReleaseAfterConsumerRun(ctx);
-	else if (pipeline.source->type() == PhysicalOperatorType::MATERIALIZE)
-		static_cast<PhysicalMaterialize *>(pipeline.source)->ReleaseAfterConsumerRun(ctx);
+	pipeline.source->ReleaseAfterConsumerRun(ctx);
 	for (auto *op : pipeline.ops)
-	{
-		switch (op->type())
-		{
-			case PhysicalOperatorType::HASH_JOIN_PROBE:
-				static_cast<PhysicalHashJoinProbe *>(op)->ReleaseAfterConsumerRun(ctx);
-				break;
-			case PhysicalOperatorType::HASH_JOIN:
-				static_cast<PhysicalHashJoin *>(op)->ReleaseBuildPayloadAfterConsumerRun(ctx);
-				break;
-			case PhysicalOperatorType::CROSS_PRODUCT:
-				static_cast<PhysicalCrossProduct *>(op)->ReleaseBuildPayloadAfterConsumerRun(ctx);
-				break;
-			default:
-				break;
-		}
-	}
+		op->ReleaseAfterConsumerRun(ctx);
 }
 
 }  /* namespace */
@@ -150,7 +140,7 @@ TaskScheduler::BuildEvents(const MetaPipelineBundle &bundle, ExecCtx &ctx)
 		elog(ERROR, "pg_yaap: pipeline event graph has no terminal event");
 
 	control->event_count = count;
-	control->active_probe_run = INVALID_EVENT_ID;
+	control->active_exclusive_run = INVALID_EVENT_ID;
 	pg_atomic_init_u32(&control->events_remaining, count);
 	pg_atomic_init_u32(&control->scheduler_started, 0);
 	pg_atomic_init_u32(&control->scheduler_busy, 0);
@@ -179,15 +169,12 @@ TaskScheduler::Activate(EventId id)
 	{
 		case TaskKind::RUN:
 		{
-			const bool hybrid = std::any_of(pipeline->ops.begin(), pipeline->ops.end(),
-				[](const PhysicalOperator *op) {
-					return op->type() == PhysicalOperatorType::HASH_JOIN_PROBE;
-				});
-			if (hybrid || pipeline->source->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
+			const bool exclusive = PipelineNeedsExclusiveRun(*pipeline);
+			if (exclusive)
 			{
-				if (ctx_.control->active_probe_run != INVALID_EVENT_ID)
+				if (ctx_.control->active_exclusive_run != INVALID_EVENT_ID)
 					return false;
-				ctx_.control->active_probe_run = id;
+				ctx_.control->active_exclusive_run = id;
 			}
 
 			(void) pipeline->source->GetGlobalSourceState(stage_ctx);
@@ -202,12 +189,8 @@ TaskScheduler::Activate(EventId id)
 				limit(op->MaxThreads(stage_ctx));
 			limit(pipeline->sink->MaxThreads(stage_ctx));
 			plan = {tasks, tasks, false};
-			if (hybrid)
-			{
-				for (auto *op : pipeline->ops)
-					if (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
-						static_cast<PhysicalHashJoinProbe *>(op)->InitializeHybrid(stage_ctx, tasks);
-			}
+			for (auto *op : pipeline->ops)
+				op->ActivateOperatorRun(stage_ctx, tasks);
 			YAAP_TRACE_INSTANT(YaapTraceEventType::PIPELINE_READY,
 			                   YaapTraceCategory::EXECUTION,
 			                   pid, YAAP_TRACE_INVALID_ID, 0);
@@ -254,8 +237,8 @@ TaskScheduler::FinishEvent(EventId id)
 	if (kind == TaskKind::RUN)
 	{
 		ReleaseRunInputs(ctx_, *pipelines_.Resolve(pid));
-		if (ctx_.control->active_probe_run == id)
-			ctx_.control->active_probe_run = INVALID_EVENT_ID;
+		if (ctx_.control->active_exclusive_run == id)
+			ctx_.control->active_exclusive_run = INVALID_EVENT_ID;
 		dsa_trim(ctx_.dsa);
 	}
 
@@ -350,11 +333,13 @@ TaskScheduler::Advance()
 	volatile bool progress = false;
 	PG_TRY();
 	{
+		const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
 		bool changed;
 		do
 		{
 			changed = false;
 			bool any_running = false;
+			uint32_t running_concurrency = 0;
 			for (EventId id = 0; id < control->event_count && !Stopping(control); ++id)
 			{
 				auto &event = events_[id];
@@ -371,27 +356,48 @@ TaskScheduler::Advance()
 					changed = true;
 				}
 				if (event.phase == SharedEventPhase::RUNNING)
+				{
 					any_running = true;
+					running_concurrency += event.max_concurrency;
+				}
 			}
-			if (!any_running && !Stopping(control))
+
+			const bool over_soft_memory = PipelineMemoryOverSoftLimit(ctx_.dsa, control);
+			const bool can_admit_run = !Stopping(control) &&
+				(!any_running ||
+				 (control->active_exclusive_run == INVALID_EVENT_ID &&
+				  !over_soft_memory &&
+				  running_concurrency < worker_budget));
+
+			if (can_admit_run)
 			{
-				/* Depth-first / drain-first activation: start at most one RUN
-				 * pipeline at a time, preferring the highest EventId (most
-				 * downstream consumer) so finished producers drain and release
-				 * their shared memory before new producers allocate sinks. */
+				/* Drain-first priority (highest EventId first) so downstream
+				 * consumers drain and release shared payloads first; when idle
+				 * worker slots remain and memory is below soft limit, admit
+				 * additional independent non-exclusive RUN pipelines too. */
 				for (EventId idx = control->event_count; idx > 0 && !Stopping(control); --idx)
 				{
 					const EventId id = idx - 1;
 					auto &event = events_[id];
-					if (event.phase == SharedEventPhase::WAITING &&
-						event.dependencies_remaining == 0 &&
-						EventKind(id) == TaskKind::RUN)
+					if (event.phase != SharedEventPhase::WAITING ||
+						event.dependencies_remaining != 0 ||
+						EventKind(id) != TaskKind::RUN)
+						continue;
+
+					const Pipeline *candidate = pipelines_.Resolve(EventPipeline(id));
+					const bool candidate_exclusive =
+						candidate != nullptr && PipelineNeedsExclusiveRun(*candidate);
+					if (candidate_exclusive && any_running)
+						continue;
+
+					if (Activate(id))
 					{
-						if (Activate(id))
-						{
-							changed = true;
+						changed = true;
+						any_running = true;
+						running_concurrency += event.max_concurrency;
+						if (candidate_exclusive || over_soft_memory ||
+							running_concurrency >= worker_budget)
 							break;
-						}
 					}
 				}
 			}
