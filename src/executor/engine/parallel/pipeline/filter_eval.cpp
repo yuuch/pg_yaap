@@ -14,6 +14,19 @@ namespace pipeline {
 namespace {
 
 static inline const char *
+FindSubstringFast(const char *haystack, uint32_t hlen, const char *needle, uint32_t nlen)
+{
+	if (nlen == 0)
+		return haystack;
+	if (nlen > hlen)
+		return nullptr;
+	if (nlen == 1)
+		return static_cast<const char *>(
+			std::memchr(haystack, static_cast<unsigned char>(needle[0]), hlen));
+	return static_cast<const char *>(::memmem(haystack, hlen, needle, nlen));
+}
+
+static inline const char *
 ResolveFilterConstString(const FilterStep &step, const char *string_consts)
 {
 	if (step.const_len == 0)
@@ -586,24 +599,8 @@ EvalFilterStepVector(const FilterStep &step,
 					v_word |= (uint64_t{1} << bit);
 					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
 					const char *lhs = chunk.get_string_ptr(lb.slot, row);
-					bool pass = false;
-					if (rhs != nullptr && lhs != nullptr && step.const_len <= ref.len)
-					{
-						if (step.const_len == 0)
-							pass = true;
-						else
-						{
-							for (uint32_t start = 0; start + step.const_len <= ref.len; ++start)
-							{
-								if (std::memcmp(lhs + start, rhs, step.const_len) == 0)
-								{
-									pass = true;
-									break;
-								}
-							}
-						}
-					}
-					if (pass)
+					if (rhs != nullptr && lhs != nullptr &&
+					    FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr)
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -615,6 +612,39 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const char *rhs = ResolveFilterConstString(step, string_consts);
+			struct SqlLikeToken {
+				uint32_t off;
+				uint32_t len;
+			};
+			SqlLikeToken tokens[16];
+			uint16_t n_tokens = 0;
+			bool can_fast_tokens = (rhs != nullptr && step.const_len > 0 &&
+				std::memchr(rhs, '_', step.const_len) == nullptr &&
+				std::memchr(rhs, '\\', step.const_len) == nullptr);
+			const bool anchored_start = can_fast_tokens && rhs[0] != '%';
+			const bool anchored_end = can_fast_tokens && rhs[step.const_len - 1] != '%';
+			uint32_t min_len = 0;
+			if (can_fast_tokens)
+			{
+				uint32_t tok_start = 0;
+				for (uint32_t i = 0; i <= step.const_len; ++i)
+				{
+					if (i < step.const_len && rhs[i] != '%')
+						continue;
+					const uint32_t len = i - tok_start;
+					if (len > 0)
+					{
+						if (n_tokens >= 16)
+						{
+							can_fast_tokens = false;
+							break;
+						}
+						tokens[n_tokens++] = SqlLikeToken{tok_start, len};
+						min_len += len;
+					}
+					tok_start = i + 1;
+				}
+			}
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -628,7 +658,53 @@ EvalFilterStepVector(const FilterStep &step,
 					v_word |= (uint64_t{1} << bit);
 					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
 					const char *lhs = chunk.get_string_ptr(lb.slot, row);
-					if (MatchSqlPercentLike(lhs, ref.len, rhs, step.const_len))
+					bool pass = false;
+					if (!can_fast_tokens)
+					{
+						pass = MatchSqlPercentLike(lhs, ref.len, rhs, step.const_len);
+					}
+					else if (lhs != nullptr && ref.len >= min_len)
+					{
+						if (n_tokens == 0)
+						{
+							pass = true;
+						}
+						else if (anchored_end &&
+						         std::memcmp(lhs + ref.len - tokens[n_tokens - 1].len,
+						                     rhs + tokens[n_tokens - 1].off,
+						                     tokens[n_tokens - 1].len) != 0)
+						{
+							pass = false;
+						}
+						else
+						{
+							uint32_t pos = 0;
+							pass = true;
+							uint16_t ti = 0;
+							if (anchored_start)
+							{
+								const SqlLikeToken &t0 = tokens[0];
+								if (std::memcmp(lhs, rhs + t0.off, t0.len) != 0)
+									pass = false;
+								else
+								{
+									pos = t0.len;
+									ti = 1;
+								}
+							}
+							for (; pass && ti < n_tokens; ++ti)
+							{
+								const SqlLikeToken &tk = tokens[ti];
+								const char *hit = FindSubstringFast(
+									lhs + pos, ref.len - pos, rhs + tk.off, tk.len);
+								if (hit == nullptr)
+									pass = false;
+								else
+									pos = static_cast<uint32_t>((hit - lhs) + tk.len);
+							}
+						}
+					}
+					if (pass)
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -704,18 +780,11 @@ MatchSqlPercentLike(const char *lhs, uint32_t lhs_len,
 			}
 			else
 			{
-				bool found = false;
-				for (; match_pos + token_len <= lhs_len; ++match_pos)
-				{
-					if (std::memcmp(lhs + match_pos, pattern + token_start, token_len) == 0)
-					{
-						match_pos += token_len;
-						found = true;
-						break;
-					}
-				}
-				if (!found)
+				const char *hit = FindSubstringFast(
+					lhs + match_pos, lhs_len - match_pos, pattern + token_start, token_len);
+				if (hit == nullptr)
 					return false;
+				match_pos = static_cast<uint32_t>((hit - lhs) + token_len);
 			}
 			first_token = false;
 		}
@@ -970,22 +1039,8 @@ EvalJoinFilterProgramAtRow0(const HashJoinFilterInputDesc *inputs,
 						const VecStringRef ref = filter_chunk.get_string_ref(static_cast<uint8_t>(step.left_idx), 0);
 						const char *rhs = ResolveFilterConstString(step, string_consts);
 						const char *lhs = filter_chunk.get_string_ptr(static_cast<uint8_t>(step.left_idx), 0);
-						if (rhs != nullptr && lhs != nullptr && step.const_len <= ref.len)
-						{
-							if (step.const_len == 0)
-								pass = true;
-							else
-							{
-								for (uint32_t start = 0; start + step.const_len <= ref.len; ++start)
-								{
-									if (std::memcmp(lhs + start, rhs, step.const_len) == 0)
-									{
-										pass = true;
-										break;
-									}
-								}
-							}
-						}
+						pass = (rhs != nullptr && lhs != nullptr &&
+						        FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr);
 					}
 					break;
 				case FilterStepOp::STRING_SQL_LIKE:

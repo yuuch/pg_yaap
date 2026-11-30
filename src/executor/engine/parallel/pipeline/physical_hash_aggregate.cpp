@@ -828,6 +828,13 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 	AggregateHashTable *aht = ResolveAht(ctx.dsa, global_part.aht_dp);
 	if (aht == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: segmented global hash aggregate AHT missing")));
+	const bool global_initially_empty = (global_part.segment_row_count == 0);
+	const bool fast_single_key = (layout->column_count == 1 &&
+		(layout->columns[0].kind == TdcColumnKind::INT32 ||
+		 layout->columns[0].kind == TdcColumnKind::INT64));
+	const uint64_t null_key_hash = fast_single_key && layout->validity_width > 0
+		? HashSingleGroupInt64Value(static_cast<int64_t>(UINT64CONST(0x9e3779b97f4a7c15)))
+		: 0;
 
 	for (uint32_t base = 0; base < row_count; base += kCombineBatch)
 	{
@@ -837,10 +844,48 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 			buffer::YaapBufferResidentBytes(state) > HashAggCombineResidentTarget(state))
 			EvictCompletedGlobalHashAggPartitions(ctx, *global, current_part_id);
 		const uint32_t batch = std::min(kCombineBatch, row_count - base);
-		for (uint32_t i = 0; i < batch; ++i)
+		if (fast_single_key)
 		{
-			const uint8_t *src_row = TupleDataCollectionGetRowConst(local_tdc, base + i);
-			hashes[i] = HashGroupRow(layout, local_tdc, src_row);
+			const TdcColumnDesc &col0 = layout->columns[0];
+			const bool has_val = (layout->validity_width > 0);
+			if (col0.kind == TdcColumnKind::INT64)
+			{
+				for (uint32_t i = 0; i < batch; ++i)
+				{
+					const uint8_t *src_row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+					if (has_val && TupleDataLayoutColumnIsNull(layout, src_row, 0))
+						hashes[i] = null_key_hash;
+					else
+					{
+						int64_t v;
+						std::memcpy(&v, src_row + col0.offset, sizeof(v));
+						hashes[i] = HashSingleGroupInt64Value(v);
+					}
+				}
+			}
+			else
+			{
+				for (uint32_t i = 0; i < batch; ++i)
+				{
+					const uint8_t *src_row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+					if (has_val && TupleDataLayoutColumnIsNull(layout, src_row, 0))
+						hashes[i] = null_key_hash;
+					else
+					{
+						int32_t v;
+						std::memcpy(&v, src_row + col0.offset, sizeof(v));
+						hashes[i] = HashSingleGroupInt32Value(v);
+					}
+				}
+			}
+		}
+		else
+		{
+			for (uint32_t i = 0; i < batch; ++i)
+			{
+				const uint8_t *src_row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+				hashes[i] = HashGroupRow(layout, local_tdc, src_row);
+			}
 		}
 		while (static_cast<uint64_t>(global_part.segment_row_count + batch) * 3u >=
 			   static_cast<uint64_t>(aht->capacity) * 2u)
@@ -853,7 +898,7 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 		}
 		AggregateHashTableCombineRowBatchSegmented(aht, ctx.dsa, global_part.segment_arena_dp,
 			state, &writer, &global_part.segment_row_count, layout, local_tdc, base, batch,
-			hashes.data());
+			hashes.data(), global_initially_empty);
 	}
 	global_part.segment_desc_dp = buffer::YaapSharedSegmentResolve(ctx.dsa,
 		global_part.segment_arena_dp, writer.active)->self_dp;
@@ -1661,14 +1706,24 @@ GrowTdcForPartition(ExecCtx &ctx,
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
 
-	for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+	if (old_count > 0 && !LayoutHasStringRef(layout) && !TdcLayoutHasStringAgg(layout))
 	{
-		uint8_t *dst = nullptr;
-		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
-		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: hash aggregate TDC grow copy overflow");
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		CopyTdcRow(layout, old_tdc, src, new_tdc, dst);
+		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
+			TupleDataCollectionGetRowConst(old_tdc, 0),
+			static_cast<size_t>(old_count) * layout->row_width);
+		pg_atomic_write_u32(&new_tdc->row_count, old_count);
+	}
+	else
+	{
+		for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+		{
+			uint8_t *dst = nullptr;
+			const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
+			if (copied_idx == TDC_INVALID_ROW_INDEX)
+				elog(ERROR, "pg_yaap: hash aggregate TDC grow copy overflow");
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			CopyTdcRow(layout, old_tdc, src, new_tdc, dst);
+		}
 	}
 
 	const uint32_t capacity = AggregateHashTableChooseCapacity(new_capacity);
@@ -1756,14 +1811,24 @@ GrowLocalTdc(ExecCtx &ctx,
 		layout_dp,
 		heap_capacity);
 
-	for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+	if (old_count > 0 && !LayoutHasStringRef(layout) && !TdcLayoutHasStringAgg(layout))
 	{
-		uint8_t *dst = nullptr;
-		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
-		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: local hash aggregate TDC grow copy overflow");
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		CopyTdcRow(layout, old_tdc, src, new_tdc, dst);
+		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
+			TupleDataCollectionGetRowConst(old_tdc, 0),
+			static_cast<size_t>(old_count) * layout->row_width);
+		pg_atomic_write_u32(&new_tdc->row_count, old_count);
+	}
+	else
+	{
+		for (uint32_t row_idx = 0; row_idx < old_count; ++row_idx)
+		{
+			uint8_t *dst = nullptr;
+			const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
+			if (copied_idx == TDC_INVALID_ROW_INDEX)
+				elog(ERROR, "pg_yaap: local hash aggregate TDC grow copy overflow");
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			CopyTdcRow(layout, old_tdc, src, new_tdc, dst);
+		}
 	}
 
 	const uint32_t capacity = AggregateHashTableChooseCapacity(new_capacity);
@@ -2957,17 +3022,100 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
 	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
-	for (uint16_t s = 0; s < logical_n; ++s)
+	const bool fast_single_key_hash = !in.has_selection &&
+		!in.has_any_dictionary() &&
+		!in.has_any_constant() &&
+		local.layout->column_count == 1 &&
+		(local.layout->columns[0].kind == TdcColumnKind::INT32 ||
+		 local.layout->columns[0].kind == TdcColumnKind::INT64);
+	if (fast_single_key_hash)
 	{
-		const uint16_t row_idx = in.physical_row(s);
-		if (PipelineCancelRequestedEvery(ctx, s))
+		if (PipelineCancelRequested(ctx))
 			return SinkResultType::FINISHED;
-		hashes[row_idx] = HashGroup(local.layout, in, row_idx);
-		const uint32_t p = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
-			local.partition_mask;
-		partitions[row_idx] = p;
-		if (use_radix_scatter)
-			++part_counts[p];
+		const TdcColumnDesc &col0 = local.layout->columns[0];
+		const uint8_t *__restrict nulls = in.nulls[col0.src_col_idx];
+		const bool has_nulls = (local.layout->validity_width > 0) &&
+			(std::memchr(nulls, 1, logical_n) != nullptr);
+		const uint64_t null_hash = has_nulls
+			? HashSingleGroupInt64Value(static_cast<int64_t>(UINT64CONST(0x9e3779b97f4a7c15)))
+			: 0;
+		const uint32_t shift = local.partition_shift;
+		const uint32_t mask = local.partition_mask;
+		if (col0.kind == TdcColumnKind::INT64)
+		{
+			const int64_t *__restrict vals = in.int64_columns[col0.src_col_idx];
+			if (!has_nulls)
+			{
+				for (uint16_t row_idx = 0; row_idx < logical_n; ++row_idx)
+				{
+					const uint64_t h = HashSingleGroupInt64Value(vals[row_idx]);
+					hashes[row_idx] = h;
+					const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+					partitions[row_idx] = p;
+					if (use_radix_scatter)
+						++part_counts[p];
+				}
+			}
+			else
+			{
+				for (uint16_t row_idx = 0; row_idx < logical_n; ++row_idx)
+				{
+					const uint64_t h = (nulls[row_idx] != 0)
+						? null_hash
+						: HashSingleGroupInt64Value(vals[row_idx]);
+					hashes[row_idx] = h;
+					const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+					partitions[row_idx] = p;
+					if (use_radix_scatter)
+						++part_counts[p];
+				}
+			}
+		}
+		else
+		{
+			const int32_t *__restrict vals = in.int32_columns[col0.src_col_idx];
+			if (!has_nulls)
+			{
+				for (uint16_t row_idx = 0; row_idx < logical_n; ++row_idx)
+				{
+					const uint64_t h = HashSingleGroupInt32Value(vals[row_idx]);
+					hashes[row_idx] = h;
+					const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+					partitions[row_idx] = p;
+					if (use_radix_scatter)
+						++part_counts[p];
+				}
+			}
+			else
+			{
+				for (uint16_t row_idx = 0; row_idx < logical_n; ++row_idx)
+				{
+					const uint64_t h = (nulls[row_idx] != 0)
+						? null_hash
+						: HashSingleGroupInt32Value(vals[row_idx]);
+					hashes[row_idx] = h;
+					const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+					partitions[row_idx] = p;
+					if (use_radix_scatter)
+						++part_counts[p];
+				}
+			}
+		}
+	}
+	else
+	{
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
+			if (PipelineCancelRequestedEvery(ctx, s))
+				return SinkResultType::FINISHED;
+			hashes[row_idx] = HashGroup(local.layout, in, row_idx);
+			const uint32_t p = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
+				local.partition_mask;
+			partitions[row_idx] = p;
+			if (use_radix_scatter)
+				++part_counts[p];
+		}
 	}
 
 	if (use_radix_scatter)
@@ -3183,6 +3331,13 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 	AggregateHashTable *aht = ResolveAht(ctx.dsa, global_part.aht_dp);
 	if (aht == nullptr)
 		elog(ERROR, "pg_yaap: hash aggregate partition AHT missing");
+	const bool global_initially_empty = (pg_atomic_read_u32(&tdc->row_count) == 0);
+	const bool fast_single_key = (global.layout->column_count == 1 &&
+		(global.layout->columns[0].kind == TdcColumnKind::INT32 ||
+		 global.layout->columns[0].kind == TdcColumnKind::INT64));
+	const uint64_t null_key_hash = fast_single_key && global.layout->validity_width > 0
+		? HashSingleGroupInt64Value(static_cast<int64_t>(UINT64CONST(0x9e3779b97f4a7c15)))
+		: 0;
 
 	for (uint32_t base = 0; base < count; base += kCombineBatch)
 	{
@@ -3190,12 +3345,50 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			return;
 		const uint32_t batch = std::min(kCombineBatch, count - base);
 		uint64_t req_heap_total = 0;
-		for (uint32_t i = 0; i < batch; ++i)
+		if (fast_single_key && !has_strings)
 		{
-			const uint8_t *row = TupleDataCollectionGetRowConst(local_tdc, base + i);
-			hashes[i] = HashGroupRow(global.layout, local_tdc, row);
-			if (has_strings)
-				req_heap_total += TupleDataCollectionRequiredHeapBytesForRow(global.layout, local_tdc, row);
+			const TdcColumnDesc &col0 = global.layout->columns[0];
+			const bool has_val = (global.layout->validity_width > 0);
+			if (col0.kind == TdcColumnKind::INT64)
+			{
+				for (uint32_t i = 0; i < batch; ++i)
+				{
+					const uint8_t *row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+					if (has_val && TupleDataLayoutColumnIsNull(global.layout, row, 0))
+						hashes[i] = null_key_hash;
+					else
+					{
+						int64_t v;
+						std::memcpy(&v, row + col0.offset, sizeof(v));
+						hashes[i] = HashSingleGroupInt64Value(v);
+					}
+				}
+			}
+			else
+			{
+				for (uint32_t i = 0; i < batch; ++i)
+				{
+					const uint8_t *row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+					if (has_val && TupleDataLayoutColumnIsNull(global.layout, row, 0))
+						hashes[i] = null_key_hash;
+					else
+					{
+						int32_t v;
+						std::memcpy(&v, row + col0.offset, sizeof(v));
+						hashes[i] = HashSingleGroupInt32Value(v);
+					}
+				}
+			}
+		}
+		else
+		{
+			for (uint32_t i = 0; i < batch; ++i)
+			{
+				const uint8_t *row = TupleDataCollectionGetRowConst(local_tdc, base + i);
+				hashes[i] = HashGroupRow(global.layout, local_tdc, row);
+				if (has_strings)
+					req_heap_total += TupleDataCollectionRequiredHeapBytesForRow(global.layout, local_tdc, row);
+			}
 		}
 		const uint32_t req_heap = req_heap_total > UINT32_MAX ? UINT32_MAX
 			: static_cast<uint32_t>(req_heap_total);
@@ -3228,7 +3421,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			aht = new_aht;
 		}
 		AggregateHashTableCombineRowBatchFlat(aht, tdc, global.layout, local_tdc,
-			base, batch, hashes.data());
+			base, batch, hashes.data(), nullptr, global_initially_empty);
 	}
 }
 

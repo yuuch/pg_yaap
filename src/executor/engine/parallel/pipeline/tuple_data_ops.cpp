@@ -1073,6 +1073,15 @@ HashSingleGroupInt64Value(int64_t value)
 }
 
 uint64_t
+HashPairGroupInt32Values(int32_t v0, int32_t v1)
+{
+	uint64_t h = HashStart();
+	h = HashCombine(h, static_cast<uint32_t>(v0), 0);
+	h = HashCombine(h, static_cast<uint32_t>(v1), 1);
+	return Mix64(h ^ 2u);
+}
+
+uint64_t
 HashGroupRow(const TupleDataLayout *layout,
              const TupleDataCollection *tdc,
              const uint8_t *row_ptr)
@@ -1910,6 +1919,35 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
 				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
 				int64_t acc[64]{};
+				if (std::memchr(nulls, 1, chunk.count) == nullptr)
+				{
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
+					if (row_indices == nullptr)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							acc[canonical_row_indices[i]] += src[i];
+					}
+					else
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							acc[canonical_row_indices[i]] += src[row_indices[i]];
+					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (group_counts[g] != 0)
+						{
+							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+							AddInt64At(rp, agg_off, acc[g]);
+							AddInt64At(rp, agg_off + 8, group_counts[g]);
+						}
+					}
+					break;
+				}
 				int64_t cnt[64]{};
 				if (row_indices == nullptr)
 				{
@@ -1949,9 +1987,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			{
 				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
 				NumericWideInt acc[64]{};
-				int64_t cnt[64]{};
 				if (chunk.has_wide128(agg.src_col_idx))
 				{
+					int64_t cnt[64]{};
 					const NumericWideInt *const wsrc = chunk.wide128_slot_data(agg.src_col_idx);
 					if (row_indices == nullptr)
 					{
@@ -1976,32 +2014,69 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 							++cnt[g];
 						}
 					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (cnt[g] != 0)
+						{
+							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+							AddWide128At(rp, agg_off, acc[g]);
+							AddInt64At(rp, agg_off + 16, cnt[g]);
+						}
+					}
+					break;
 				}
-				else
+				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
+				if (std::memchr(nulls, 1, chunk.count) == nullptr)
 				{
-					const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
 					if (row_indices == nullptr)
 					{
 						for (uint16_t i = 0; i < count; ++i)
-						{
-							if (nulls[i] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += WideIntFromInt64(src[i]);
-							++cnt[g];
-						}
+							acc[canonical_row_indices[i]] += WideIntFromInt64(src[i]);
 					}
 					else
 					{
 						for (uint16_t i = 0; i < count; ++i)
+							acc[canonical_row_indices[i]] += WideIntFromInt64(src[row_indices[i]]);
+					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (group_counts[g] != 0)
 						{
-							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += WideIntFromInt64(src[r]);
-							++cnt[g];
+							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+							AddWide128At(rp, agg_off, acc[g]);
+							AddInt64At(rp, agg_off + 16, group_counts[g]);
 						}
+					}
+					break;
+				}
+				int64_t cnt[64]{};
+				if (row_indices == nullptr)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (nulls[i] != 0)
+							continue;
+						const uint32_t g = canonical_row_indices[i];
+						acc[g] += WideIntFromInt64(src[i]);
+						++cnt[g];
+					}
+				}
+				else
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						const uint16_t r = row_indices[i];
+						if (nulls[r] != 0)
+							continue;
+						const uint32_t g = canonical_row_indices[i];
+						acc[g] += WideIntFromInt64(src[r]);
+						++cnt[g];
 					}
 				}
 				for (uint32_t g = 0; g < distinct_count; ++g)
@@ -2050,9 +2125,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			{
 				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
 				NumericWideInt acc[64]{};
-				int64_t cnt[64]{};
 				if (chunk.has_wide128(agg.src_col_idx))
 				{
+					int64_t cnt[64]{};
 					const NumericWideInt *const wsrc = chunk.wide128_slot_data(agg.src_col_idx);
 					if (row_indices == nullptr)
 					{
@@ -2077,32 +2152,69 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 							++cnt[g];
 						}
 					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (cnt[g] != 0)
+						{
+							uint8_t *row_ptr = tdc_base + static_cast<size_t>(g) * row_width;
+							AddWide128At(row_ptr, agg_off, acc[g]);
+							AddInt64At(row_ptr, agg_off + 16, cnt[g]);
+						}
+					}
+					break;
 				}
-				else
+				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
+				if (std::memchr(nulls, 1, chunk.count) == nullptr)
 				{
-					const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
 					if (row_indices == nullptr)
 					{
 						for (uint16_t i = 0; i < count; ++i)
-						{
-							if (nulls[i] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += WideIntFromInt64(src[i]);
-							++cnt[g];
-						}
+							acc[canonical_row_indices[i]] += WideIntFromInt64(src[i]);
 					}
 					else
 					{
 						for (uint16_t i = 0; i < count; ++i)
+							acc[canonical_row_indices[i]] += WideIntFromInt64(src[row_indices[i]]);
+					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (group_counts[g] != 0)
 						{
-							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += WideIntFromInt64(src[r]);
-							++cnt[g];
+							uint8_t *row_ptr = tdc_base + static_cast<size_t>(g) * row_width;
+							AddWide128At(row_ptr, agg_off, acc[g]);
+							AddInt64At(row_ptr, agg_off + 16, group_counts[g]);
 						}
+					}
+					break;
+				}
+				int64_t cnt[64]{};
+				if (row_indices == nullptr)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (nulls[i] != 0)
+							continue;
+						const uint32_t g = canonical_row_indices[i];
+						acc[g] += WideIntFromInt64(src[i]);
+						++cnt[g];
+					}
+				}
+				else
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						const uint16_t r = row_indices[i];
+						if (nulls[r] != 0)
+							continue;
+						const uint32_t g = canonical_row_indices[i];
+						acc[g] += WideIntFromInt64(src[r]);
+						++cnt[g];
 					}
 				}
 				for (uint32_t g = 0; g < distinct_count; ++g)

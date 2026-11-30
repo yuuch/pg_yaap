@@ -60,16 +60,30 @@ EffectiveWorkerCount(const ExecCtx &ctx)
 }
 
 static uint32_t
-HashJoinChoosePartitionCount(const ExecCtx &ctx, uint32_t workers)
+HashJoinChoosePartitionCount(const ExecCtx &ctx,
+							 uint32_t workers,
+							 uint64_t estimated_rows = 0,
+							 dsa_pointer arena_dp = InvalidDsaPointer)
 {
 	if (workers <= 1)
 		return 1;
-	/* Two radix partitions per worker keeps parallel finalize work balanced
-	 * without eagerly creating thousands of tiny per-worker segment chains. */
-	uint32_t target = std::min<uint32_t>(32u, std::max<uint32_t>(8u, workers * 2u));
-	uint32_t partitions = 1;
+	uint32_t target;
+	if (estimated_rows > 0 && estimated_rows <= 2048u)
+		target = 2u;
+	else if (estimated_rows > 0 && estimated_rows <= 16384u)
+		target = 4u;
+	else if (estimated_rows > 0 && estimated_rows <= 262144u)
+		target = 8u;
+	else if (estimated_rows > 0 && estimated_rows <= 2500000u)
+		target = 16u;
+	else
+		target = std::min<uint32_t>(32u, std::max<uint32_t>(8u, workers * 2u));
+
+	uint32_t partitions = 2u;
 	while (partitions < target)
 		partitions <<= 1;
+	partitions = std::min<uint32_t>(32u, std::max<uint32_t>(2u, partitions));
+
 	/* A producer may hold a key and payload tail for every radix partition.
 	 * These are fixed-size shared segments even when few rows were inserted.
 	 * Bound that initial working set across all execution processes, leaving
@@ -78,8 +92,9 @@ HashJoinChoosePartitionCount(const ExecCtx &ctx, uint32_t workers)
 	{
 		auto *budget = static_cast<buffer::YaapBufferSharedState *>(
 			dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-		auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
-			ctx.control->large_shared_segment_arena_root);
+		const dsa_pointer eff_arena_dp = DsaPointerIsValid(arena_dp)
+			? arena_dp : ctx.control->large_shared_segment_arena_root;
+		auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, eff_arena_dp);
 		if (budget != nullptr && arena != nullptr)
 		{
 			const uint64_t tail_bytes = static_cast<uint64_t>(workers) *
@@ -315,20 +330,47 @@ PartitionedHashJoinShouldSpill(buffer::YaapBufferSharedState *state)
 
 static bool LayoutHasStringRef(const TupleDataLayout *layout);
 
+static dsa_pointer
+SelectHashJoinSegmentArena(const ExecCtx &ctx,
+						   const TupleDataLayout *key_layout,
+						   const TupleDataLayout *row_layout)
+{
+	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
+		return InvalidDsaPointer;
+	const uint64_t key_bytes_per_row = static_cast<uint64_t>(key_layout->row_width) +
+		TupleDataCollectionDefaultHeapCapacity(key_layout, 1);
+	const uint64_t row_bytes_per_row = static_cast<uint64_t>(row_layout->row_width) +
+		TupleDataCollectionDefaultHeapCapacity(row_layout, 1);
+	const uint64_t bytes_per_row = std::max(key_bytes_per_row, row_bytes_per_row);
+	const uint64_t header_bytes = offsetof(TupleDataCollection, rows);
+	if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) && bytes_per_row > 0)
+	{
+		auto *small_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+			ctx.control->shared_segment_arena_root);
+		if (small_arena != nullptr && small_arena->segment_size > header_bytes &&
+			(small_arena->segment_size - header_bytes) / bytes_per_row >= 512u)
+			return ctx.control->shared_segment_arena_root;
+	}
+	return ctx.control->large_shared_segment_arena_root;
+}
+
 static uint32_t
 DirectHashJoinSegmentRows(const ExecCtx &ctx,
 						  const TupleDataLayout *key_layout,
-						  const TupleDataLayout *row_layout)
+						  const TupleDataLayout *row_layout,
+						  dsa_pointer arena_dp = InvalidDsaPointer,
+						  uint64_t estimated_rows = 0)
 {
 	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
 		return 0;
 	auto *buffer_state = ResolveBufferState(ctx);
-	auto *arena = buffer_state != nullptr
-		? buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
-			ctx.control->large_shared_segment_arena_root) : nullptr;
+	const dsa_pointer effective_arena_dp = DsaPointerIsValid(arena_dp)
+		? arena_dp : SelectHashJoinSegmentArena(ctx, key_layout, row_layout);
+	auto *arena = buffer_state != nullptr && DsaPointerIsValid(effective_arena_dp)
+		? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, effective_arena_dp) : nullptr;
 	if (arena == nullptr)
 		return 0;
-	/* A narrow TDC must fill its segment, rather than sealing a 1MiB
+	/* A narrow TDC must fill its segment, rather than sealing a segment
 	 * allocation after only 8192 small rows. Heap reservations are linear
 	 * in row count; use the wider of the key and payload geometries so
 	 * both writers fit without changing row-reference or spill layouts. */
@@ -344,7 +386,8 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 	/* With a small query budget, partial partition tails must fill early
 	 * enough for the existing build spill policy to reclaim them. */
 	const uint64_t tail_bytes = static_cast<uint64_t>(EffectiveWorkerCount(ctx)) *
-		HashJoinChoosePartitionCount(ctx, EffectiveWorkerCount(ctx)) * 2u * arena->segment_size;
+		HashJoinChoosePartitionCount(ctx, EffectiveWorkerCount(ctx), estimated_rows, effective_arena_dp) *
+		2u * arena->segment_size;
 	if (buffer_state->hard_limit < tail_bytes * 4u)
 	{
 		rows = std::min<uint32_t>(rows, 8192u);
@@ -452,17 +495,19 @@ EvictOneHashJoinSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude,
 			ctx.control->large_shared_segment_arena_root,
 			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, owner_tag) > 0)
 		return true;
-	if (owner_tag == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+	if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
 		buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
 			ctx.control->shared_segment_arena_root,
-			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, 0) > 0)
+			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, owner_tag) > 0)
 		return true;
 	return false;
 }
 
 static bool
 CanUseDirectSegmentedHashJoin(const ExecCtx &ctx,
-								 const HashJoinGlobalSinkState &global)
+								 const HashJoinGlobalSinkState &global,
+								 dsa_pointer arena_dp,
+								 uint64_t estimated_rows)
 {
 	if (!kEnableDirectSegmentedHashJoin)
 		return false;
@@ -472,7 +517,8 @@ CanUseDirectSegmentedHashJoin(const ExecCtx &ctx,
 		global.build_key_layout->column_count == 0 || global.build_key_layout->row_width == 0 ||
 		global.build_layout->row_width == 0)
 		return false;
-	return DirectHashJoinSegmentRows(ctx, global.build_key_layout, global.build_layout) != 0;
+	return DirectHashJoinSegmentRows(ctx, global.build_key_layout, global.build_layout,
+		arena_dp, estimated_rows) != 0;
 }
 
 static bool
@@ -1753,11 +1799,96 @@ class HashJoinOperatorState final : public OperatorState {
 public:
 	bool initialized = false;
 	dsa_pointer batch_dp = InvalidDsaPointer;
+	dsa_pointer cached_batch_dp = InvalidDsaPointer;
+	const HashJoinBatch *cached_batch = nullptr;
+	const pg_atomic_uint32 *cached_batch_heads = nullptr;
+	const uint32_t *cached_links = nullptr;
+	const uint16_t *cached_salts = nullptr;
+	const HashJoinBatchRowRef *cached_key_refs = nullptr;
+	const HashJoinBatchRowRef *cached_row_refs = nullptr;
+	pg_atomic_uint32 *cached_matched_bitmap = nullptr;
+	uint32_t cached_row_count = 0;
+	std::vector<TupleDataCollection *> cached_segment_tdcs;
+	std::vector<uint32_t> cached_segment_caps;
 	HashJoinProbeCursorState cursor;
 	HashJoinFastProbeState fast_probe;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_order{};
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_hashes{};
 };
+
+static void
+RefreshCachedBatchView(dsa_area *dsa, HashJoinOperatorState &state, HashJoinMatchMode join_mode)
+{
+	if (!DsaPointerIsValid(state.batch_dp))
+	{
+		if (DsaPointerIsValid(state.cached_batch_dp))
+		{
+			state.cached_batch_dp = InvalidDsaPointer;
+			state.cached_batch = nullptr;
+			state.cached_batch_heads = nullptr;
+			state.cached_links = nullptr;
+			state.cached_salts = nullptr;
+			state.cached_key_refs = nullptr;
+			state.cached_row_refs = nullptr;
+			state.cached_matched_bitmap = nullptr;
+			state.cached_row_count = 0;
+			state.cached_segment_tdcs.clear();
+			state.cached_segment_caps.clear();
+		}
+		return;
+	}
+	if (state.cached_batch_dp == state.batch_dp && state.cached_batch != nullptr)
+		return;
+
+	const auto *batch = static_cast<const HashJoinBatch *>(dsa_get_address(dsa, state.batch_dp));
+	state.cached_batch_dp = state.batch_dp;
+	state.cached_batch = batch;
+	state.cached_row_count = batch->row_count;
+	state.cached_batch_heads = static_cast<const pg_atomic_uint32 *>(
+		dsa_get_address(dsa, batch->hash_table_dp));
+	state.cached_links = static_cast<const uint32_t *>(
+		dsa_get_address(dsa, batch->hash_links_dp));
+	state.cached_salts = static_cast<const uint16_t *>(
+		dsa_get_address(dsa, batch->hash_salts_dp));
+	state.cached_key_refs = static_cast<const HashJoinBatchRowRef *>(
+		dsa_get_address(dsa, batch->key_refs_dp));
+	state.cached_row_refs = (batch->row_refs_dp == batch->key_refs_dp)
+		? state.cached_key_refs
+		: static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->row_refs_dp));
+	state.cached_matched_bitmap =
+		(HashJoinTracksBuildMatches(join_mode) && DsaPointerIsValid(batch->matched_bitmap_dp))
+			? static_cast<pg_atomic_uint32 *>(dsa_get_address(dsa, batch->matched_bitmap_dp))
+			: nullptr;
+	state.cached_segment_tdcs.resize(batch->segment_count);
+	state.cached_segment_caps.resize(batch->segment_count);
+	const auto *segments = batch->segment_count == 0 ? nullptr :
+		static_cast<const HashJoinBatchSegment *>(dsa_get_address(dsa, batch->segments_dp));
+	for (uint32_t i = 0; i < batch->segment_count; ++i)
+	{
+		state.cached_segment_tdcs[i] = static_cast<TupleDataCollection *>(
+			dsa_get_address(dsa, segments[i].payload_dp));
+		state.cached_segment_caps[i] = segments[i].capacity;
+	}
+}
+
+static inline const uint8_t *
+ResolveCachedBatchRow(const HashJoinOperatorState &state,
+                      const HashJoinBatchRowRef *refs,
+                      uint32_t row,
+                      TupleDataCollection **store)
+{
+	if (unlikely(row >= state.cached_row_count ||
+	             refs[row].segment_index >= state.cached_segment_tdcs.size()))
+		elog(ERROR, "pg_yaap: batch hash join row reference out of bounds");
+	const HashJoinBatchRowRef ref = refs[row];
+	TupleDataCollection *const tdc = state.cached_segment_tdcs[ref.segment_index];
+	const uint32_t cap = state.cached_segment_caps[ref.segment_index];
+	if (unlikely(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
+	             ref.row_offset > cap || tdc->row_width > cap - ref.row_offset))
+		elog(ERROR, "pg_yaap: batch hash join row offset out of bounds");
+	*store = tdc;
+	return reinterpret_cast<const uint8_t *>(tdc) + ref.row_offset;
+}
 
 static const uint8_t *
 ResolveBatchRow(dsa_area *dsa, const HashJoinBatch *batch,
@@ -1797,12 +1928,18 @@ InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 		: (join.desc() != nullptr ? join.desc()->body.hash_join.right_key_layout : InvalidDsaPointer));
 	const uint16_t output_count = join.output_column_count() > 0 ? join.output_column_count()
 		: (join.desc() != nullptr ? join.desc()->body.hash_join.output_column_count : 0);
+	const uint16_t resolved_n_filter_inputs = join.n_filter_inputs() > 0 ? join.n_filter_inputs()
+		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_inputs : 0);
+	const uint16_t resolved_n_filter_exprs = join.n_filter_exprs() > 0 ? join.n_filter_exprs()
+		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_exprs : 0);
+	const uint16_t resolved_n_filter_steps = join.n_filter_steps() > 0 ? join.n_filter_steps()
+		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_steps : 0);
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
 		elog(ERROR, "pg_yaap: hash join output state metadata is incomplete");
 	InitializeHashJoinFastProbeState(state.fast_probe, output_columns, output_count,
 		build_row_layout, probe_layout, build_key_layout, join_mode,
-		join.n_filter_inputs(), join.n_filter_exprs(), join.n_filter_steps());
+		resolved_n_filter_inputs, resolved_n_filter_exprs, resolved_n_filter_steps);
 }
 
 } // namespace
@@ -1978,8 +2115,10 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashJoinSharedPayload));
 		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 		state->payload->local_state_slot_count = EffectiveWorkerCount(ctx);
+		const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
+			state->build_key_layout, state->build_layout);
 		state->payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
-			state->payload->local_state_slot_count);
+			state->payload->local_state_slot_count, max_rows_, selected_arena_dp);
 		const HashJoinMatchMode join_mode = desc_ != nullptr
 			? desc_->body.hash_join.join_mode : join_mode_;
 		/* The worker has no planner-local probe_stage_. Its aliases retain the
@@ -2057,7 +2196,8 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		/* Keep radix partitioning when the build uses segmented storage. Each
 		 * worker owns one spillable segment chain per partition; the partition
 		 * directories are built independently after the producer barrier. */
-		state->payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, *state);
+		state->payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, *state,
+			selected_arena_dp, max_rows_);
 		state->payload->partition_probe_mode = has_partition_probe &&
 			state->payload->direct_segmented_build && state->payload->build_partition_count > 1;
 		if (pg_yaap_trace_execution_path)
@@ -2068,7 +2208,7 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 					state->payload->local_state_slot_count,
 					state->payload->direct_segmented_build ? 1 : 0)));
 		if (state->payload->direct_segmented_build)
-		state->payload->segment_arena_dp = ctx.control->large_shared_segment_arena_root;
+			state->payload->segment_arena_dp = selected_arena_dp;
 		if (state->payload->build_partition_count > 1)
 		{
 			const uint32_t partition_capacity = std::max<uint32_t>(1024u,
@@ -2223,7 +2363,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 				EvictOneHashJoinSegment(ctx, buffer::YaapSegmentHandle{}, 0))
 			;
 		const uint32_t segment_rows = DirectHashJoinSegmentRows(ctx,
-			state->build_key_layout, state->build_layout);
+			state->build_key_layout, state->build_layout, arena_dp, max_rows_);
 		if (segment_rows == 0)
 			elog(ERROR, "pg_yaap: direct segmented hash join row capacity unavailable");
 		const uint32_t key_heap = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
@@ -2478,7 +2618,8 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			}
 
 			const uint32_t segment_rows = DirectHashJoinSegmentRows(ctx,
-				local.build_key_layout, local.build_layout);
+				local.build_key_layout, local.build_layout,
+				global.payload->segment_arena_dp, max_rows_);
 			if (segment_rows == 0)
 				elog(ERROR, "pg_yaap: partitioned segmented hash join row capacity unavailable");
 			auto initialize_writer = [&](buffer::YaapSegmentedTdc &writer,
@@ -2500,7 +2641,9 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 				const uint16_t row_idx = in.physical_row(s);
 				if (PipelineCancelRequestedEvery(ctx, s))
 					return SinkResultType::FINISHED;
-				const uint64_t hash = HashGroup(local.build_key_layout, in, row_idx);
+				uint64_t hash = 0;
+				if (!TryHashSingleJoinKeyChunkRow(local.build_key_layout, in, row_idx, hash))
+					hash = HashGroup(local.build_key_layout, in, row_idx);
 				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
 				if (partition_id >= global.payload->build_partition_count)
 					elog(ERROR, "pg_yaap: hash join local radix partition out of range");
@@ -3656,8 +3799,8 @@ PhysicalHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32
 					elog(ERROR, "pg_yaap: batch hash join payload chain ended early");
 				row_refs[row_idx] = compact(&row_ref, row_cache);
 			}
-			TupleDataCollection *key_store = nullptr;
-			const uint8_t *key = ResolveBatchRow(ctx.dsa, batch, key_refs, row_idx, &key_store);
+			TupleDataCollection *key_store = key_cache.tdc;
+			const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + key_refs[row_idx].row_offset;
 			uint64_t hash = 0;
 			if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash)) hash = HashGroupRow(layout, key_store, key);
 			if (HashJoinPartitionIndex(hash, payload) != partition_id)
@@ -4189,9 +4332,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const pg_atomic_uint32 *batch_heads = nullptr;
 	if (batch != nullptr)
 	{
-		batch_heads = static_cast<const pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-		links = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, batch->hash_links_dp));
-		salts = static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, batch->hash_salts_dp));
+		RefreshCachedBatchView(ctx.dsa, op_state, join_mode);
+		batch_heads = op_state.cached_batch_heads;
+		links = op_state.cached_links;
+		salts = op_state.cached_salts;
 		hash_table_capacity = batch->hash_capacity;
 	}
 	const uint8_t *scalar_key_values = nullptr;
@@ -4296,13 +4440,40 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool build_semi_or_anti =
 		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
 	pg_atomic_uint32 *const build_matched_bitmap =
-		(batch != nullptr && HashJoinTracksBuildMatches(join_mode) && DsaPointerIsValid(batch->matched_bitmap_dp))
-			? static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->matched_bitmap_dp))
+		(batch != nullptr && HashJoinTracksBuildMatches(join_mode))
+			? op_state.cached_matched_bitmap
 			: nullptr;
 	auto is_build_row_matched = [&](uint32_t r) -> bool {
 		return build_matched_bitmap != nullptr &&
 			(pg_atomic_read_u32(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
 	};
+	if (batch != nullptr && !null_keys_match && !has_join_filter && op_state.fast_probe.fast_batch_enabled &&
+	    TryFastBatchHashJoinProbe(ctx,
+			op_state.fast_probe,
+			batch->row_count,
+			batch->partition_mask,
+			batch->bucket_offsets,
+			batch->bucket_masks,
+			payload->partition_shift,
+			payload->build_partition_count == 1 ? 0u : payload->partition_mask,
+			op_state.cached_batch_heads,
+			op_state.cached_links,
+			op_state.cached_salts,
+			op_state.cached_key_refs,
+			op_state.cached_row_refs,
+			op_state.cached_matched_bitmap,
+			&batch->matched_build_rows,
+			op_state.cached_segment_tdcs.data(),
+			op_state.cached_segment_caps.data(),
+			static_cast<uint32_t>(op_state.cached_segment_tdcs.size()),
+			in,
+			out,
+			op_state.cursor,
+			matched_rows))
+	{
+		op_state.initialized = true;
+		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
+	}
 	if (build_semi_or_anti && batch != nullptr && batch->row_count > 0 &&
 		pg_atomic_read_u32(&batch->matched_build_rows) >= batch->row_count)
 	{
@@ -4362,9 +4533,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	else if (partitioned_build && op_state.cursor.have_build_cursor)
 		select_partition(op_state.cursor.partition_id);
 
-	HashJoinReadWindow window(ctx, payload->segment_arena_dp);
-	PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
-	{
+	auto run_probe_loop = [&](HashJoinReadWindow *window_ptr) {
 		while (op_state.cursor.probe_row_idx < in_logical)
 		{
 			const uint16_t probe_row_idx = op_state.probe_order[op_state.cursor.probe_row_idx];
@@ -4479,17 +4648,17 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					const uint8_t *build_key_row = nullptr;
 					if (batch != nullptr)
 					{
-						const auto *refs = static_cast<const HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->key_refs_dp));
-						build_key_row = ResolveBatchRow(ctx.dsa, batch, refs, build_row_idx, &key_store);
+						build_key_row = ResolveCachedBatchRow(op_state, op_state.cached_key_refs,
+							build_row_idx, &key_store);
 					}
 					else if (payload->segmented_build)
 					{
 						build_key_row = payload->direct_segmented_build && partitioned_build
 							? AcquireSegmentedHashJoinPartitionRow(ctx, payload,
 								selected_partition, selected_partition_id, true,
-								build_row_idx, &window, &key_store, true)
+								build_row_idx, window_ptr, &key_store, true)
 							: AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
-								selected_key_refs_dp, build_row_idx, &window, true, &key_store, true);
+								selected_key_refs_dp, build_row_idx, window_ptr, true, &key_store, true);
 					}
 					else
 						build_key_row = TupleDataCollectionGetRowConst(build_keys, build_row_idx);
@@ -4520,8 +4689,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						build_row_tdc = build_rows;
 						if (batch != nullptr)
 						{
-							const auto *refs = static_cast<const HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->row_refs_dp));
-							build_row = ResolveBatchRow(ctx.dsa, batch, refs, build_row_idx, &resolved_row_store);
+							build_row = ResolveCachedBatchRow(op_state, op_state.cached_row_refs,
+								build_row_idx, &resolved_row_store);
 						}
 						else if (shared_local_payload)
 							build_row = ResolveSharedLocalBuildRowCached(ctx.dsa,
@@ -4536,10 +4705,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 							build_row = payload->direct_segmented_build && partitioned_build
 								? AcquireSegmentedHashJoinPartitionRow(ctx, payload,
 									selected_partition, selected_partition_id, false,
-									build_row_idx, &window, &resolved_row_store, true)
+									build_row_idx, window_ptr, &resolved_row_store, true)
 								: AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
 									selected_row_refs_dp, build_row_idx,
-									&window, false, &resolved_row_store, true);
+									window_ptr, false, &resolved_row_store, true);
 						}
 						else
 							build_row = TupleDataCollectionGetRowConst(build_rows, build_row_idx);
@@ -4707,9 +4876,22 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
 				break;
 		}
+	};
+
+	if (batch == nullptr && payload->segmented_build)
+	{
+		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
+		PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+		{
+			run_probe_loop(&window);
+		}
+		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+		window.Release();
 	}
-	PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
-	window.Release();
+	else
+	{
+		run_probe_loop(nullptr);
+	}
 	if (op_state.cursor.probe_row_idx >= in_logical)
 	{
 		op_state.cursor.active_probe = false;

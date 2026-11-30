@@ -809,7 +809,7 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 		LLVMValueRef v_frac_digit = LLVMBuildLoad2(b, type_i32, frac_digit_p, "frac_digit");
 		LLVMValueRef v_is_exact =
 			LLVMBuildICmp(b, LLVMIntEQ,
-						  LLVMBuildSRem(b, v_frac_digit, LLVMConstInt(type_i32, 100, false), ""),
+						  LLVMBuildURem(b, v_frac_digit, LLVMConstInt(type_i32, 100, false), ""),
 						  LLVMConstInt(type_i32, 0, false),
 						  "frac_exact");
 		LLVMValueRef v_start =
@@ -826,8 +826,8 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 					   LLVMBuildAdd(b,
 									LLVMBuildMul(b, LLVMBuildLoad2(b, type_i64, accum_p, "accum"),
 												 LLVMConstInt(type_i64, 100, false), ""),
-									LLVMBuildSExt(b,
-												  LLVMBuildSDiv(b, v_frac_digit, LLVMConstInt(type_i32, 100, false), ""),
+									LLVMBuildZExt(b,
+												  LLVMBuildUDiv(b, v_frac_digit, LLVMConstInt(type_i32, 100, false), ""),
 												  type_i64,
 												  ""),
 									"scaled_accum"),
@@ -998,6 +998,12 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	if (program->last_att_index < 0) {
 		LLVMBuildBr(b, b_out);
 	} else {
+		int numeric_target_count = 0;
+		for (int i = 0; i < program->ntargets; i++) {
+			if (program->targets[i].decode_kind == DeformDecodeKind::kNumeric)
+				++numeric_target_count;
+		}
+		int bpchar_block_id = 0;
 		std::vector<LLVMBasicBlockRef> attcheck(program->last_att_index + 1);
 		std::vector<LLVMBasicBlockRef> attstart(program->last_att_index + 1);
 		std::vector<LLVMBasicBlockRef> attnonnull(program->last_att_index + 1);
@@ -1082,9 +1088,56 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i32,
 						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i32), ""),
 						&v_row_idx, 1, "dest_bpchar1");
+#ifndef WORDS_BIGENDIAN
+					const int bid = bpchar_block_id++;
+					LLVMBasicBlockRef bb_fast = l_bb_append_v(v_func, "bpchar1.%d.fast", bid);
+					LLVMBasicBlockRef bb_hasbyte = l_bb_append_v(v_func, "bpchar1.%d.hasbyte", bid);
+					LLVMBasicBlockRef bb_empty = l_bb_append_v(v_func, "bpchar1.%d.empty", bid);
+					LLVMBasicBlockRef bb_slow = l_bb_append_v(v_func, "bpchar1.%d.slow", bid);
+					LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "bpchar1.%d.merge", bid);
+
+					LLVMValueRef v_hdr = LLVMBuildLoad2(b, type_i8, v_attdatap, "bpchar_hdr");
+					LLVMValueRef v_is_1b = LLVMBuildAnd(b,
+						LLVMBuildICmp(b, LLVMIntEQ,
+							LLVMBuildAnd(b, v_hdr, LLVMConstInt(type_i8, 0x01, false), ""),
+							LLVMConstInt(type_i8, 0x01, false), ""),
+						LLVMBuildICmp(b, LLVMIntNE,
+							v_hdr, LLVMConstInt(type_i8, 0x01, false), ""),
+						"bpchar_is_short1b");
+					LLVMBuildCondBr(b, v_is_1b, bb_fast, bb_slow);
+
+					LLVMPositionBuilderAtEnd(b, bb_fast);
+					LLVMValueRef v_len = LLVMBuildAnd(b,
+						LLVMBuildLShr(b, v_hdr, LLVMConstInt(type_i8, 1, false), ""),
+						LLVMConstInt(type_i8, 0x7F, false), "bpchar_len");
+					LLVMValueRef v_ge2 = LLVMBuildICmp(b, LLVMIntUGE,
+						v_len, LLVMConstInt(type_i8, 2, false), "bpchar_ge2");
+					LLVMBuildCondBr(b, v_ge2, bb_hasbyte, bb_empty);
+
+					LLVMPositionBuilderAtEnd(b, bb_hasbyte);
+					LLVMValueRef off1 = LLVMConstInt(type_i32, 1, false);
+					LLVMValueRef v_ch_ptr = LLVMBuildGEP2(b, type_i8, v_attdatap, &off1, 1, "bpchar_chp");
+					LLVMValueRef v_ch_i8 = LLVMBuildLoad2(b, type_i8, v_ch_ptr, "bpchar_ch8");
+					LLVMValueRef v_ch_i32 = LLVMBuildZExt(b, v_ch_i8, type_i32, "bpchar_ch32");
+					LLVMBuildStore(b, v_ch_i32, v_dest);
+					LLVMBuildBr(b, bb_merge);
+
+					LLVMPositionBuilderAtEnd(b, bb_empty);
+					LLVMBuildStore(b, LLVMConstInt(type_i32, 0, false), v_dest);
+					LLVMBuildBr(b, bb_merge);
+
+					LLVMPositionBuilderAtEnd(b, bb_slow);
 					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
 					LLVMValueRef args[] = {v_attdatap, v_dest_i8};
 					l_call(b, bpchar1_fn_ty, v_bpchar1_fn, args, 2, "");
+					LLVMBuildBr(b, bb_merge);
+
+					LLVMPositionBuilderAtEnd(b, bb_merge);
+#else
+					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
+					LLVMValueRef args[] = {v_attdatap, v_dest_i8};
+					l_call(b, bpchar1_fn_ty, v_bpchar1_fn, args, 2, "");
+#endif
 					break;
 				}
 				case DeformDecodeKind::kNumeric:
@@ -1097,7 +1150,8 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMValueRef v_call = l_call(b, num_fn_ty,
 										 target_scale == DEFAULT_NUMERIC_SCALE ? v_num_fast_s2_fn : v_num_fn,
 										 args, 2, "");
-					l_callsite_alwaysinline(v_call);
+					if (numeric_target_count <= 1)
+						l_callsite_alwaysinline(v_call);
 					break;
 				}
 				case DeformDecodeKind::kStringRef:
@@ -1265,39 +1319,129 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	return v_func;
 }
 
+static LLVMValueRef
+compile_deform_batch_wrapper(LLVMJitContext *context,
+							 LLVMValueRef v_scalar_fn,
+							 const char *batch_funcname)
+{
+	LLVMModuleRef mod = pg_llvm_mutable_module(context);
+	LLVMContextRef lc = LLVMGetModuleContext(mod);
+	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
+
+	LLVMTypeRef type_i8 = LLVMInt8TypeInContext(lc);
+	LLVMTypeRef type_i32 = LLVMInt32TypeInContext(lc);
+	LLVMTypeRef type_heap_tuple_header = pg_llvm_pg_var_type("StructHeapTupleHeaderData");
+	if (type_heap_tuple_header == nullptr)
+	{
+		LLVMDisposeBuilder(b);
+		return nullptr;
+	}
+
+	LLVMTypeRef type_hdr_ptr = l_ptr(type_heap_tuple_header);
+	LLVMTypeRef scalar_param_types[5] = {
+		type_hdr_ptr,
+		l_ptr(l_ptr(type_i8)),
+		l_ptr(l_ptr(type_i8)),
+		type_i32,
+		l_ptr(type_i8)
+	};
+	LLVMTypeRef scalar_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), scalar_param_types, 5, 0);
+
+	/* SIGNATURE: (const HeapTupleHeader *tuphdrs, uint32 n, void **col_data, uint8_t **col_nulls, uint32 base_row_idx, void *owner_chunk) */
+	LLVMTypeRef param_types[6] = {
+		l_ptr(type_hdr_ptr),
+		type_i32,
+		l_ptr(l_ptr(type_i8)),
+		l_ptr(l_ptr(type_i8)),
+		type_i32,
+		l_ptr(type_i8)
+	};
+	LLVMTypeRef func_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), param_types, 6, 0);
+	LLVMValueRef v_func = LLVMAddFunction(mod, batch_funcname, func_sig);
+	LLVMValueRef v_tuphdrs = LLVMGetParam(v_func, 0);
+	LLVMValueRef v_n = LLVMGetParam(v_func, 1);
+	LLVMValueRef v_col_data = LLVMGetParam(v_func, 2);
+	LLVMValueRef v_col_nulls = LLVMGetParam(v_func, 3);
+	LLVMValueRef v_base_row_idx = LLVMGetParam(v_func, 4);
+	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 5);
+
+	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
+	LLVMBasicBlockRef b_cond = LLVMAppendBasicBlockInContext(lc, v_func, "loop.cond");
+	LLVMBasicBlockRef b_body = LLVMAppendBasicBlockInContext(lc, v_func, "loop.body");
+	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
+
+	LLVMPositionBuilderAtEnd(b, b_entry);
+	LLVMValueRef v_idx_p = LLVMBuildAlloca(b, type_i32, "idx_p");
+	LLVMBuildStore(b, LLVMConstInt(type_i32, 0, false), v_idx_p);
+	LLVMBuildBr(b, b_cond);
+
+	LLVMPositionBuilderAtEnd(b, b_cond);
+	LLVMValueRef v_idx = LLVMBuildLoad2(b, type_i32, v_idx_p, "idx");
+	LLVMValueRef v_more = LLVMBuildICmp(b, LLVMIntULT, v_idx, v_n, "more");
+	LLVMBuildCondBr(b, v_more, b_body, b_out);
+
+	LLVMPositionBuilderAtEnd(b, b_body);
+	LLVMValueRef v_hdr_ptr = LLVMBuildGEP2(b, type_hdr_ptr, v_tuphdrs, &v_idx, 1, "hdr_ptr");
+	LLVMValueRef v_tuphdr = LLVMBuildLoad2(b, type_hdr_ptr, v_hdr_ptr, "tuphdr");
+	LLVMValueRef v_row_idx = LLVMBuildAdd(b, v_base_row_idx, v_idx, "row_idx");
+	LLVMValueRef args[5] = {
+		v_tuphdr,
+		v_col_data,
+		v_col_nulls,
+		v_row_idx,
+		v_owner_chunk
+	};
+	LLVMValueRef v_call = l_call(b, scalar_sig, v_scalar_fn, args, 5, "");
+	l_callsite_alwaysinline(v_call);
+	LLVMValueRef v_next_idx = LLVMBuildAdd(b, v_idx, LLVMConstInt(type_i32, 1, false), "idx_next");
+	LLVMBuildStore(b, v_next_idx, v_idx_p);
+	LLVMBuildBr(b, b_cond);
+
+	LLVMPositionBuilderAtEnd(b, b_out);
+	LLVMBuildRetVoid(b);
+	LLVMDisposeBuilder(b);
+	return v_func;
+}
+
 bool
 pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 											 const DeformProgram *program,
 											 JitDeformFunc *out_func,
 											 JitContext **out_context,
-											 const char **failure_reason)
+											 const char **failure_reason,
+											 JitDeformBatchFunc *out_batch_func)
 {
 	LLVMJitContext *context;
 	LLVMValueRef fn;
-	char *funcname;
+	char *funcname = nullptr;
+	char *batch_funcname = nullptr;
 	bool created_context = false;
 	bool success = false;
 	uint64_t serial;
 
 	if (out_func != nullptr) *out_func = nullptr;
-	elog(LOG, "pg_yaap: deform JIT compile begin pid=%d targets=%d last_att=%d",
-		 MyProcPid,
-		 program != nullptr ? program->ntargets : -1,
-		 program != nullptr ? program->last_att_index : -1);
+	if (out_batch_func != nullptr) *out_batch_func = nullptr;
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: deform JIT compile begin pid=%d targets=%d last_att=%d",
+			 MyProcPid,
+			 program != nullptr ? program->ntargets : -1,
+			 program != nullptr ? program->last_att_index : -1);
 
 	if (!load_jit_symbols(failure_reason)) {
 		if (failure_reason != nullptr && *failure_reason == nullptr)
 			*failure_reason = "failed to load PostgreSQL LLVM entry points";
-		elog(LOG, "pg_yaap: deform JIT compile pid=%d failed during symbol load reason=%s",
-			 MyProcPid,
-			 (failure_reason != nullptr && *failure_reason != nullptr) ? *failure_reason : "unknown");
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT compile pid=%d failed during symbol load reason=%s",
+				 MyProcPid,
+				 (failure_reason != nullptr && *failure_reason != nullptr) ? *failure_reason : "unknown");
 		return false;
 	}
 	if (!pg_yaap_jit_deform_supported(desc, program, failure_reason))
 	{
-		elog(LOG, "pg_yaap: deform JIT compile pid=%d rejected by support check reason=%s",
-			 MyProcPid,
-			 (failure_reason != nullptr && *failure_reason != nullptr) ? *failure_reason : "unknown");
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT compile pid=%d rejected by support check reason=%s",
+				 MyProcPid,
+				 (failure_reason != nullptr && *failure_reason != nullptr) ? *failure_reason : "unknown");
 		return false;
 	}
 
@@ -1309,8 +1453,9 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		{
 			if (failure_reason != nullptr)
 				*failure_reason = "llvm_create_context returned null";
-			elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to create LLVM context",
-				 MyProcPid);
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to create LLVM context",
+					 MyProcPid);
 			return false;
 		}
 		created_context = true;
@@ -1327,9 +1472,30 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			pg_llvm_release_context_direct(context);
 		if (failure_reason != nullptr)
 			*failure_reason = "llvm_expand_funcname returned null";
-		elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to allocate function name",
-			 MyProcPid);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to allocate function name",
+				 MyProcPid);
 		return false;
+	}
+	if (out_batch_func != nullptr)
+	{
+		char batch_base_name[96];
+		snprintf(batch_base_name, sizeof(batch_base_name), "pg_yaap_deform_batch_to_chunk_%p_%llu",
+				 (const void *) context,
+				 (unsigned long long) serial);
+		batch_funcname = pg_llvm_expand_funcname(context, batch_base_name);
+		if (batch_funcname == nullptr)
+		{
+			pfree(funcname);
+			if (created_context)
+				pg_llvm_release_context_direct(context);
+			if (failure_reason != nullptr)
+				*failure_reason = "llvm_expand_funcname returned null";
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to allocate batch function name",
+					 MyProcPid);
+			return false;
+		}
 	}
 	PG_TRY();
 	{
@@ -1338,23 +1504,42 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			if (failure_reason != nullptr) *failure_reason = "failed to build LLVM deform function";
 			success = false;
 		} else {
-			if (out_func != nullptr)
-				*out_func = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
-			if (out_context != nullptr && *out_context == nullptr)
-				*out_context = &context->base;
-			success = (out_func == nullptr || *out_func != nullptr);
-			if (!success && failure_reason != nullptr)
-				*failure_reason = "llvm_get_function returned null";
-			if (success)
+			LLVMValueRef batch_fn = nullptr;
+			if (out_batch_func != nullptr)
+				batch_fn = compile_deform_batch_wrapper(context, fn, batch_funcname);
+			if (out_batch_func != nullptr && batch_fn == nullptr)
 			{
-				pg_yaap_register_llvm_jit_context(&context->base);
-				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
+				if (failure_reason != nullptr) *failure_reason = "failed to build LLVM deform batch wrapper";
+				success = false;
+			}
+			else
+			{
+				if (out_func != nullptr)
+					*out_func = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
+				if (out_batch_func != nullptr)
+					*out_batch_func = reinterpret_cast<JitDeformBatchFunc>(pg_llvm_get_function(context, batch_funcname));
+				if (out_context != nullptr && *out_context == nullptr)
+					*out_context = &context->base;
+				success = (out_func == nullptr || *out_func != nullptr) &&
+						  (out_batch_func == nullptr || *out_batch_func != nullptr);
+				if (!success)
+				{
+					if (out_func != nullptr) *out_func = nullptr;
+					if (out_batch_func != nullptr) *out_batch_func = nullptr;
+					if (failure_reason != nullptr)
+						*failure_reason = "llvm_get_function returned null";
+				}
+				if (success)
+				{
+					pg_yaap_register_llvm_jit_context(&context->base);
+					if (pg_yaap_trace_hooks)
+						elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
+							 MyProcPid, funcname);
+				}
+				else if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to resolve callable symbol func=%s",
 						 MyProcPid, funcname);
 			}
-			else if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: deform JIT compile pid=%d failed to resolve callable symbol func=%s",
-					 MyProcPid, funcname);
 		}
 	}
 	PG_CATCH();
@@ -1365,6 +1550,8 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			*out_context = nullptr;
 		if (funcname != nullptr)
 			pfree(funcname);
+		if (batch_funcname != nullptr)
+			pfree(batch_funcname);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1374,6 +1561,8 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	if (out_context != nullptr && created_context && !success)
 		*out_context = nullptr;
 	pfree(funcname);
+	if (batch_funcname != nullptr)
+		pfree(batch_funcname);
 	return success;
 }
 

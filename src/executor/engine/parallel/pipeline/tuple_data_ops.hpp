@@ -132,6 +132,7 @@ uint64_t HashGroup(const TupleDataLayout *layout,
 
 uint64_t HashSingleGroupInt32Value(int32_t value);
 uint64_t HashSingleGroupInt64Value(int64_t value);
+uint64_t HashPairGroupInt32Values(int32_t v0, int32_t v1);
 
 /* Row-buffer variant used by HashAgg combine and AHT rehash. Must stay
  * bit-identical to HashGroup for rows produced by ScatterGroupOnly. */

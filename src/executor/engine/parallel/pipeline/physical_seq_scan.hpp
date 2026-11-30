@@ -66,14 +66,19 @@ public:
 		uint32_t word_mask = 0;
 		int64_t  min_val = 0;
 		int64_t  max_val = 0;
+		uint32_t eval_rows = 0;
+		uint32_t pass_rows = 0;
 		uint16_t attno = 0;
 		int32_t  attcacheoff = -1;
 		bool     is_int64 = false;
 		bool     bloom_usable = false;
 		bool     has_minmax = false;
+		bool     decided = false;
+		bool     disabled = false;
 	};
 	ActiveRuntimeFilter active_runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t          n_active_runtime_filters = 0;
+	bool             all_runtime_filters_disabled = false;
 	bool             runtime_filter_empty_shortcircuit = false;
 
 	/* M-Q1-PERF B.1: split deform into qual-side (1-row scratch chunk, written
@@ -97,8 +102,10 @@ public:
 	FilterEvalWorkspace                    filter_eval_ws{};
 	JitContext                            *proj_jit_context = nullptr;
 	JitDeformFunc                          proj_jit_func = nullptr;
+	JitDeformBatchFunc                     proj_jit_batch_func = nullptr;
 	JitContext                            *filter_jit_context = nullptr;
 	JitDeformFunc                          filter_jit_func = nullptr;
+	JitDeformBatchFunc                     filter_jit_batch_func = nullptr;
 
 	/* Adaptive single-pass deform: when filter survival rate >= 60% after
 	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
@@ -120,6 +127,7 @@ public:
 	uint16_t                               single_pass_extra_count = 0;
 	JitContext                            *single_pass_jit_context = nullptr;
 	JitDeformFunc                          single_pass_jit_func = nullptr;
+	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;
 
 	~SeqScanLocalState()
 	{
@@ -129,18 +137,21 @@ public:
 			pg_yaap_release_llvm_jit_context(proj_jit_context);
 			proj_jit_context = nullptr;
 			proj_jit_func = nullptr;
+			proj_jit_batch_func = nullptr;
 		}
 		if (filter_jit_context != nullptr)
 		{
 			pg_yaap_release_llvm_jit_context(filter_jit_context);
 			filter_jit_context = nullptr;
 			filter_jit_func = nullptr;
+			filter_jit_batch_func = nullptr;
 		}
 		if (single_pass_jit_context != nullptr)
 		{
 			pg_yaap_release_llvm_jit_context(single_pass_jit_context);
 			single_pass_jit_context = nullptr;
 			single_pass_jit_func = nullptr;
+			single_pass_jit_batch_func = nullptr;
 		}
 #endif
 		if (scan_desc != nullptr)
