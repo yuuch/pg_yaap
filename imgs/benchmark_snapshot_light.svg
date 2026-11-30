@@ -1,53 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="422" viewBox="0 0 760 422" role="img" aria-label="pg_yaap TPC-H and TPC-DS SF10/SF100 Benchmark Snapshot">
-  <rect x="0.5" y="0.5" width="759" height="421" rx="12" fill="#FFFFFF" stroke="#D0D7DE"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="332" viewBox="0 0 760 332" role="img" aria-label="pg_yaap benchmark snapshot across TPC-H and TPC-DS SF10/SF100 vs pg_duckdb v1.2.2">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; }
+      .num { font-variant-numeric: tabular-nums; }
+    </style>
+  </defs>
 
-  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="0.4" fill="#1F2328">BENCHMARK SNAPSHOT</text>
-  <text x="736" y="34" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#656D76">Apple M4 Pro · 24 GB RAM · 12 Workers</text>
-  <line x1="24" y1="48" x2="736" y2="48" stroke="#D8DEE4" stroke-width="1"/>
+  <!-- Card 1: TPC-H SF10 -->
+  <rect x="0.5" y="0.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
+  <circle cx="23.5" cy="22" r="3.5" fill="#336791"/>
+  <text x="33" y="26" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-H <tspan fill="#336791">SF10</tspan></text>
+  <text x="351.5" y="26" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">22/22 queries · ~13 GB</text>
 
-  <rect x="24" y="64" width="346" height="146" rx="8" fill="#F6F8FA" stroke="#D0D7DE"/>
-  <text x="42" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#656D76">TPC-H SF10 (~10 GB)</text>
-  <rect x="274" y="74" width="80" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
-  <text x="314" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">22/22 OK</text>
-  <text x="42" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">16.6s</text>
-  <text x="158" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total (16.8s wall)</text>
-  <text x="158" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">3.82× vs pg_duckdb</text>
-  <line x1="42" y1="162" x2="352" y2="162" stroke="#D8DEE4" stroke-width="1"/>
-  <text x="42" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 63.3s · PG: 146.0s+ (3 TO)</text>
-  <text x="42" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Native PG Heap · 30s timeout · 22/22 exact match</text>
+  <text x="20.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">16.6<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
+  <text x="351.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">3.82×</text>
+  <text x="351.5" y="88" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
 
-  <rect x="390" y="64" width="346" height="146" rx="8" fill="#F6F8FA" stroke="#D0D7DE"/>
-  <text x="408" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#656D76">TPC-H SF100 (~125 GB)</text>
-  <rect x="640" y="74" width="80" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
-  <text x="680" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">22/22 OK</text>
-  <text x="408" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#CF222E">391.4s</text>
-  <text x="546" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">SQL total (391.7s wall)</text>
-  <text x="546" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.81× vs pg_duckdb</text>
-  <line x1="408" y1="162" x2="718" y2="162" stroke="#D8DEE4" stroke-width="1"/>
-  <text x="408" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 710.2s · PG: 1,101.4s+ (6 TO)</text>
-  <text x="408" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Larger-than-memory Heap · 100s timeout · 22/22 match</text>
+  <rect x="20.5" y="102" width="331" height="6" rx="3" fill="#E2E8F0"/>
+  <rect x="20.5" y="102" width="86.8" height="6" rx="3" fill="#336791"/>
 
-  <rect x="24" y="226" width="346" height="146" rx="8" fill="#F6F8FA" stroke="#D0D7DE"/>
-  <text x="42" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#656D76">TPC-DS SF10 (~20 GB)</text>
-  <rect x="262" y="236" width="92" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
-  <text x="308" y="251" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">103/103 OK</text>
-  <text x="42" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" fill="#CF222E">191.5s</text>
-  <text x="166" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">shared 100 queries</text>
-  <text x="166" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.59× vs pg_duckdb</text>
-  <line x1="42" y1="324" x2="352" y2="324" stroke="#D8DEE4" stroke-width="1"/>
-  <text x="42" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 304.6s (100/103 · 1 TO, 2 Err)</text>
-  <text x="42" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">All 103: 204.5s · 2.21× geomean · 82/100 faster</text>
+  <text x="20.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 63.3s</text>
+  <text x="351.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">16.8s wall</text>
 
-  <rect x="390" y="226" width="346" height="146" rx="8" fill="#F6F8FA" stroke="#D0D7DE"/>
-  <text x="408" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#656D76">TPC-DS SF100 (~107 GB)</text>
-  <rect x="628" y="236" width="92" height="22" rx="11" fill="#FFFFFF" stroke="#D0D7DE"/>
-  <text x="674" y="251" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#1F2328">103/103 OK</text>
-  <text x="408" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#CF222E">1,535.7s</text>
-  <text x="558" y="289" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#656D76">shared 98 queries</text>
-  <text x="558" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1F2328">1.55× vs pg_duckdb</text>
-  <line x1="408" y1="324" x2="718" y2="324" stroke="#D8DEE4" stroke-width="1"/>
-  <text x="408" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#1F2328">pg_duckdb v1.2.2: 2,384.4s (98/103 · 3 TO, 2 Err)</text>
-  <text x="408" y="361" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">All 103: 1,818.6s · 1.77× geomean · 90/98 faster</text>
+  <!-- Card 2: TPC-H SF100 -->
+  <rect x="388.5" y="0.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
+  <circle cx="411.5" cy="22" r="3.5" fill="#336791"/>
+  <text x="421" y="26" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-H <tspan fill="#336791">SF100</tspan></text>
+  <text x="739.5" y="26" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">22/22 queries · ~125 GB</text>
 
-  <text x="24" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#656D76">Identical PG 18.3 server (UTF8 Heap, 4GB shared_buffers, 12 workers). 22/22 TPC-H &amp; 103/103 TPC-DS completed with 0 timeouts.</text>
+  <text x="408.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">391.4<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
+  <text x="739.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">1.81×</text>
+  <text x="739.5" y="88" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
+
+  <rect x="408.5" y="102" width="331" height="6" rx="3" fill="#E2E8F0"/>
+  <rect x="408.5" y="102" width="182.4" height="6" rx="3" fill="#336791"/>
+
+  <text x="408.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 710.2s</text>
+  <text x="739.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">391.7s wall</text>
+
+  <!-- Card 3: TPC-DS SF10 -->
+  <rect x="0.5" y="160.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
+  <circle cx="23.5" cy="182" r="3.5" fill="#336791"/>
+  <text x="33" y="186" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-DS <tspan fill="#336791">SF10</tspan></text>
+  <text x="351.5" y="186" text-anchor="end" class="sans num" font-size="10.5" font-weight="500" fill="#64748B">100 shared completed (of 103)</text>
+
+  <text x="20.5" y="239" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">191.5<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
+  <text x="351.5" y="232" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">1.59×</text>
+  <text x="351.5" y="248" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
+
+  <rect x="20.5" y="262" width="331" height="6" rx="3" fill="#E2E8F0"/>
+  <rect x="20.5" y="262" width="208.1" height="6" rx="3" fill="#336791"/>
+
+  <text x="20.5" y="288" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 304.6s</text>
+  <text x="351.5" y="288" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">all 103/103: 204.5s</text>
+
+  <!-- Card 4: TPC-DS SF100 -->
+  <rect x="388.5" y="160.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
+  <circle cx="411.5" cy="182" r="3.5" fill="#336791"/>
+  <text x="421" y="186" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-DS <tspan fill="#336791">SF100</tspan></text>
+  <text x="739.5" y="186" text-anchor="end" class="sans num" font-size="10.5" font-weight="500" fill="#64748B">98 shared completed (of 103)</text>
+
+  <text x="408.5" y="239" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">1,535.7<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
+  <text x="739.5" y="232" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">1.55×</text>
+  <text x="739.5" y="248" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
+
+  <rect x="408.5" y="262" width="331" height="6" rx="3" fill="#E2E8F0"/>
+  <rect x="408.5" y="262" width="213.2" height="6" rx="3" fill="#336791"/>
+
+  <text x="408.5" y="288" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 2,384.4s</text>
+  <text x="739.5" y="288" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">all 103/103: 1,818.6s</text>
+
+  <!-- Footer -->
+  <text x="2" y="324" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">PostgreSQL 18.3 · Native UTF8 Heap (4 GB shared_buffers, 12 workers)</text>
+  <text x="758" y="324" text-anchor="end" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">Apple M4 Pro · 14 cores · 24 GB RAM</text>
 </svg>

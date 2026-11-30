@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 16.6s (22/22) vs pg_duckdb v1.2.2 63.3s; SF100: 391.4s (22/22) vs 710.2s. TPC-DS SF10: 191.5s shared (103/103, 1.59×) vs 304.6s; SF100: 1,535.7s shared (103/103, 1.55×) vs 2,384.4s."
+      alt="TPC-H SF10: 16.6s (22/22) vs pg_duckdb v1.2.2 63.3s (3.82×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
     />
   </picture>
 </p>
