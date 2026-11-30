@@ -146,6 +146,24 @@ int main()
     assert(wake_count[2] == before_wake + 1);
     assert(q->TryPop(&out) && out.pipeline_id == 1 && out.task_index == 1000000);
     assert(wake_count[2] == before_wake + 1);
+
+    // Sleep-tracking wakes only actually sleeping workers (anti-thundering-herd).
+    q->EnableSleepTracking();
+    const pid_t track_pids[] = {11, 12, 13};
+    q->RegisterWorkerPids(track_pids, 3);
+    const int w0 = wake_count[0], w1 = wake_count[1], w2 = wake_count[2];
+    assert(q->TryPush(descriptor(1, 42), false));
+    q->WakeIdleWorkers(3); // Nobody sleeping -> 0 SetLatch calls!
+    assert(wake_count[0] == w0 && wake_count[1] == w1 && wake_count[2] == w2);
+    q->SetWorkerSleeping(1, true);
+    q->SetWorkerSleeping(2, true);
+    q->WakeIdleWorkers(1); // Only 1 sleeper woken!
+    assert(wake_count[0] == w0);
+    assert((wake_count[1] - w1) + (wake_count[2] - w2) == 1);
+    q->WakeIdleWorkers(4); // Wakes the remaining 1 sleeper!
+    assert(wake_count[1] == w1 + 1 && wake_count[2] == w2 + 1);
+    assert(q->TryPop(&out) && out.pipeline_id == 42);
+
     assert(munmap(mem, many_bytes) == 0);
     return 0;
 }

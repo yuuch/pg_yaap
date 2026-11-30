@@ -587,15 +587,9 @@ struct HashJoinBatch {
 	uint32_t bucket_offsets[64];
 	uint32_t bucket_masks[64];
 	pg_atomic_uint32 next_pin;
-	pg_atomic_uint32 pinned_workers;
-	pg_atomic_uint32 directory_ready;
 	pg_atomic_uint32 next_partition;
-	pg_atomic_uint32 built_workers;
-	pg_atomic_uint32 probe_done;
-	pg_atomic_uint32 released_workers;
-	pg_atomic_uint32 cleanup_state;
 	dsa_pointer matched_bitmap_dp; /* pg_atomic_uint32[ceil(row_count / 32)] */
-	pg_atomic_uint32 unmatched_done;
+	pg_atomic_uint32 unmatched_cursor;
 	pg_atomic_uint32 matched_build_rows;
 	uint8_t     is_subpartition;
 	uint8_t     _sub_pad[7];

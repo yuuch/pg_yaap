@@ -646,6 +646,120 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
 }
 
+static void TestMultiStageOperatorRunWaves() {
+    class MultiStageMockOp final : public PhysicalOperator {
+    public:
+        MultiStageMockOp() : PhysicalOperator(PhysicalOperatorType::FILTER) {}
+        OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &, uint32_t max_workers) override {
+            if (pre_step++ == 0)
+                return {RunSubKind::OP_PREPARE, std::min<uint32_t>(max_workers, 3)};
+            return {RunSubKind::STREAM_SOURCE, 0};
+        }
+        OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &, uint32_t max_prep, uint32_t max_emit) override {
+            ++post_step;
+            if (post_step == 1)
+                return {RunSubKind::OP_PREPARE, std::min<uint32_t>(max_prep, 2)};
+            if (post_step == 2)
+                return {RunSubKind::OP_DRAIN, std::min<uint32_t>(max_emit, 4)};
+            return {RunSubKind::STREAM_SOURCE, 0};
+        }
+        int pre_step = 0;
+        int post_step = 0;
+    };
+
+    class RecordCombineSinkOp final : public PhysicalOperator {
+    public:
+        RecordCombineSinkOp() : PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE) {}
+        bool IsSink() const override { return true; }
+        int MaxThreads(ExecCtx &) const override { return 4; }
+        SinkTaskPlan GetCombineTaskPlan(ExecCtx &, uint32_t run_tasks) const override {
+            observed_run_tasks = run_tasks;
+            return {1, 1, false};
+        }
+        SinkTaskPlan GetFinalizeTaskPlan(ExecCtx &, uint32_t) const override { return {1, 1, false}; }
+        mutable uint32_t observed_run_tasks = 0;
+    };
+
+    TestArena arena(16, 4);
+    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    MetaPipelineBundle b;
+    /* Source is non-parallel (stream_task_count = 1), while OP_DRAIN emits up to 4 tasks! */
+    MockSourceOp src(1, false);
+    MultiStageMockOp stage_op;
+    RecordCombineSinkOp sink;
+    auto p0 = std::make_unique<Pipeline>();
+    p0->id = 0;
+    p0->source = &src;
+    p0->ops.push_back(&stage_op);
+    p0->sink = &sink;
+    PipelineDsmLookup<Pipeline> lookup(nullptr);
+    lookup.Register(0, p0.get());
+    b.pipelines.push_back(std::move(p0));
+
+    TaskScheduler::BuildEvents(b, leader_ctx);
+    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+
+    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    TaskScheduler sched(wctx, *arena.queue, lookup);
+
+    /* Wave 1: Pre-stream OP_PREPARE (3 tasks). */
+    assert(sched.Advance());
+    for (uint32_t i = 0; i < 3; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(static_cast<TaskKind>(d.kind) == TaskKind::RUN);
+        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_PREPARE);
+        assert(d.stage_op == 0 && d.task_index == i);
+        sched.CompleteTask(d.event_id);
+    }
+    TaskDescriptor empty{};
+    assert(!arena.queue->TryPop(&empty));
+
+    /* Wave 2: STREAM_SOURCE (1 task because src is non-parallel). */
+    assert(sched.Advance());
+    {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::STREAM_SOURCE);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* Wave 3: Post-stream OP_PREPARE (2 tasks). */
+    assert(sched.Advance());
+    for (uint32_t i = 0; i < 2; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_PREPARE);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* Wave 4: Post-stream OP_DRAIN (4 tasks -> updates sink_task_count to 4!). */
+    assert(sched.Advance());
+    for (uint32_t i = 0; i < 4; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_DRAIN);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* RUN finishes -> COMBINE sees sink_task_count == 4 -> FINALIZE finishes! */
+    assert(sched.Advance());
+    assert(sink.observed_run_tasks == 4);
+    {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && static_cast<TaskKind>(d.kind) == TaskKind::COMBINE);
+        sched.CompleteTask(d.event_id);
+    }
+    assert(sched.Advance());
+    {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && static_cast<TaskKind>(d.kind) == TaskKind::FINALIZE);
+        sched.CompleteTask(d.event_id);
+    }
+    sched.Advance();
+    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+}
+
 } /* namespace */
 
 int main() {
@@ -656,5 +770,6 @@ int main() {
     TestAbortBlocksSuccessorRelease();
     TestDispatchPriorityFinalizeCombineRun();
     TestConcurrentPartialWidthAndExclusiveGate();
+    TestMultiStageOperatorRunWaves();
     return 0;
 }

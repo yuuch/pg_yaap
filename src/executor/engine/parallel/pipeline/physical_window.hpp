@@ -170,6 +170,7 @@ public:
 		union_branch_sinks_.push_back(std::move(sink));
 	}
 
+	void                               InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkResultType                     SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;

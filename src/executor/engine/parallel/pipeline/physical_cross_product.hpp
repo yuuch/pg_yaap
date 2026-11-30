@@ -67,6 +67,7 @@ public:
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;
 	SinkCombineResultType FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
 
+	void                             InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState> GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState> GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkResultType                  SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;

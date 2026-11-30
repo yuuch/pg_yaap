@@ -12,6 +12,7 @@
 #include <memory>
 
 #include "core/memory.hpp"
+#include "parallel/pipeline/dsm_task_queue.hpp"
 #include "parallel/pipeline/operator.hpp"
 #include "parallel/pipeline/sink.hpp"
 #include "parallel/pipeline/source.hpp"
@@ -44,6 +45,11 @@ enum class PhysicalOperatorType : uint8_t {
 class MetaPipeline;
 struct Pipeline;
 
+struct OperatorSubStagePlan {
+	RunSubKind sub_kind = RunSubKind::STREAM_SOURCE;
+	uint32_t   task_count = 0;
+};
+
 class PhysicalOperator : public PgMemoryContextObject {
 public:
 	explicit PhysicalOperator(PhysicalOperatorType type) : type_(type) {}
@@ -67,9 +73,45 @@ public:
 	/* Pipeline-breakers split MetaPipeline construction. HashAggregate / Order = true. */
 	virtual bool IsPipelineBreaker() const { return IsSink(); }
 
+	virtual void InitializeSharedSourceState(ExecCtx &ctx) { (void) ctx; }
+	virtual void InitializeSharedOperatorState(ExecCtx &ctx) { (void) ctx; }
+	virtual void InitializeSharedSinkState(ExecCtx &ctx) { (void) ctx; }
+
 	virtual void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) {
 		(void) ctx;
 		(void) run_tasks;
+	}
+	virtual OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &ctx, uint32_t max_workers) {
+		(void) ctx;
+		(void) max_workers;
+		return {RunSubKind::STREAM_SOURCE, 0};
+	}
+	virtual OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &ctx,
+	                                                    uint32_t max_prep_workers,
+	                                                    uint32_t max_emit_workers) {
+		(void) ctx;
+		(void) max_prep_workers;
+		(void) max_emit_workers;
+		return {RunSubKind::STREAM_SOURCE, 0};
+	}
+	virtual void ExecutePrepareTask(ExecCtx &ctx, uint32_t task_index) {
+		(void) ctx;
+		(void) task_index;
+	}
+	virtual std::unique_ptr<LocalSourceState> GetDrainState(ExecCtx &ctx) {
+		(void) ctx;
+		return nullptr;
+	}
+	virtual SourceResultType DrainOutput(ExecCtx &ctx, PipelineChunk &out, LocalSourceState &state) {
+		(void) ctx;
+		(void) out;
+		(void) state;
+		return SourceResultType::FINISHED;
+	}
+	virtual void AbandonPostStreamDrain(ExecCtx &ctx) { (void) ctx; }
+	virtual bool IsSinkSaturated(ExecCtx &ctx) const {
+		(void) ctx;
+		return false;
 	}
 	virtual void ReleaseAfterConsumerRun(ExecCtx &ctx) { (void) ctx; }
 	virtual void ReleaseAtQueryEnd(ExecCtx &ctx) { (void) ctx; }

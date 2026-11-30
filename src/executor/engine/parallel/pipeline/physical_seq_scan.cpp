@@ -878,6 +878,26 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 
 } // namespace
 
+void
+PhysicalSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
+{
+	dsa_pointer shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ? shared_payload_dp_ :
+		LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(shared_payload_dp))
+		return;
+
+	Relation rel = relation_open(relid_, AccessShareLock);
+	BlockNumber total = RelationGetNumberOfBlocks(rel);
+
+	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(SeqScanSharedPayload));
+	auto *payload = static_cast<SeqScanSharedPayload *>(
+		dsa_get_address(ctx.dsa, shared_payload_dp));
+	table_block_parallelscan_initialize(rel, (ParallelTableScanDesc) &payload->pbscan);
+	payload->total_blocks = total;
+	relation_close(rel, AccessShareLock);
+	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
+}
+
 std::unique_ptr<GlobalSourceState>
 PhysicalSeqScan::GetGlobalSourceState(ExecCtx &ctx)
 {
@@ -889,20 +909,6 @@ PhysicalSeqScan::GetGlobalSourceState(ExecCtx &ctx)
 	 * attaches its own scan and stream state. */
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ? shared_payload_dp_ :
 		LoadSharedPayloadFromDescriptor(this);
-
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(state->shared_payload_dp))
-	{
-		Relation rel = relation_open(relid_, AccessShareLock);
-		BlockNumber total = RelationGetNumberOfBlocks(rel);
-
-		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(SeqScanSharedPayload));
-		auto *payload = static_cast<SeqScanSharedPayload *>(
-			dsa_get_address(ctx.dsa, state->shared_payload_dp));
-		table_block_parallelscan_initialize(rel, (ParallelTableScanDesc) &payload->pbscan);
-		payload->total_blocks = total;
-		relation_close(rel, AccessShareLock);
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
 
 	state->shared = ResolveSeqScanPayload(ctx, state->shared_payload_dp);
 	if (state->shared == nullptr)

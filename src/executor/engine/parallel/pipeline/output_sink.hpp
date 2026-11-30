@@ -132,6 +132,7 @@ public:
 	SinkCombineResultType            Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
 	SinkFinalizeType                 Finalize(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	bool                             CombineIsTrivial() const override { return true; }
+	bool                             IsSinkSaturated(ExecCtx &ctx) const override;
 
 	/* Leader-only post-FINALIZE drain. Walks shared TDC → encodes columns
 	 * via input_schema → forwards to dest_. No-op when dest_ is nullptr. */

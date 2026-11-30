@@ -764,8 +764,8 @@ YaapTraceAttachProcess(PipelineSharedControl *control,
 	g_trace_local_storage.header        = hdr;
 	g_trace_local_storage.events        = events;
 	g_trace_local_storage.origin_ns     = shared->origin_ns;
-	g_trace_local_storage.event_count   = 0;
-	g_trace_local_storage.dropped_count = 0;
+	g_trace_local_storage.event_count   = pg_atomic_read_u64(&hdr->event_count);
+	g_trace_local_storage.dropped_count = pg_atomic_read_u64(&hdr->dropped_count);
 	g_trace_local_storage.capacity      = hdr->capacity;
 	g_yaap_trace_local = &g_trace_local_storage;
 	return true;

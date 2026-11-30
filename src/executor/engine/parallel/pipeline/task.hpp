@@ -103,9 +103,15 @@ protected:
 class PipelineRunTask final : public Task {
 public:
 	PipelineRunTask(EventId event_id, Pipeline *pipeline,
-	                WorkerTaskRuntime *runtime, uint32_t task_index);
+	                WorkerTaskRuntime *runtime, uint32_t task_index,
+	                RunSubKind sub_kind = RunSubKind::STREAM_SOURCE,
+	                uint8_t stage_op = 0);
 
 	TaskExecutionResult Execute() override;
+
+private:
+	RunSubKind sub_kind_ = RunSubKind::STREAM_SOURCE;
+	uint8_t stage_op_ = 0;
 };
 
 class PipelineCombineTask final : public Task {

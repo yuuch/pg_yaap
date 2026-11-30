@@ -376,6 +376,72 @@ void SpillCompletedTdcSegments(ExecCtx &ctx, dsa_pointer arena_dp,
  }
 }
 
+void
+PhysicalOrder::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	dsa_pointer payload_layout_dp = payload_layout_dp_;
+	if (!DsaPointerIsValid(payload_layout_dp) && desc_ != nullptr)
+		payload_layout_dp = desc_->body.order.payload_layout;
+	const TupleDataLayout *payload_layout = DsaPointerIsValid(payload_layout_dp)
+		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, payload_layout_dp))
+		: nullptr;
+
+	dsa_pointer shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(shared_payload_dp))
+		shared_payload_dp = shared_payload_dp_;
+	if (DsaPointerIsValid(shared_payload_dp))
+		return;
+
+	const uint32_t max_rows = desc_ != nullptr ? desc_->body.order.max_rows : 256;
+	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(OrderSharedPayload));
+	auto *shared_payload = static_cast<OrderSharedPayload *>(
+		dsa_get_address(ctx.dsa, shared_payload_dp));
+	const uint32_t row_width = payload_layout != nullptr ? payload_layout->row_width : 8;
+	uint32_t initial_rows = std::max<uint32_t>(1, std::min<uint32_t>(max_rows, 16384u));
+	uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(payload_layout,
+		initial_rows);
+	uint64_t required = offsetof(TupleDataCollection, rows) +
+		static_cast<uint64_t>(initial_rows) * row_width + heap_capacity;
+	auto *buffer_state = ResolveBufferState(ctx);
+	auto *arena = ctx.control != nullptr ? buffer::YaapSharedSegmentArenaResolve(
+		ctx.dsa, ctx.control->shared_segment_arena_root) : nullptr;
+	while (arena != nullptr && required > arena->segment_size && initial_rows > 1) {
+		initial_rows = std::max<uint32_t>(1, initial_rows / 2);
+		heap_capacity = TupleDataCollectionDefaultHeapCapacity(payload_layout, initial_rows);
+		required = offsetof(TupleDataCollection, rows) +
+			static_cast<uint64_t>(initial_rows) * row_width + heap_capacity;
+	}
+	if (kEnableOrderSegmentBacking && buffer_state != nullptr && arena != nullptr && required <= arena->segment_size)
+	{
+		const auto handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
+			ctx.control->shared_segment_arena_root, static_cast<uint32_t>(std::max(ctx.worker_index, 0)));
+		auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
+			ctx.control->shared_segment_arena_root, handle);
+		shared_payload->tdc_dp = segment->payload_dp;
+		shared_payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
+		shared_payload->segment_first_desc_dp = segment->self_dp;
+		shared_payload->segment_id = handle.segment_id;
+		shared_payload->segment_generation = handle.generation;
+		shared_payload->segment_row_count = 0;
+		shared_payload->segment_backed = true;
+	}
+	else
+	{
+		const uint32_t flat_heap_capacity = TupleDataCollectionDefaultHeapCapacity(
+			payload_layout, max_rows);
+		shared_payload->tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+			max_rows, row_width, flat_heap_capacity);
+		heap_capacity = flat_heap_capacity;
+	}
+	TupleDataCollection *payload = ResolveTdc(ctx.dsa, shared_payload->tdc_dp);
+	TupleDataCollectionInit(payload,
+		shared_payload->segment_backed ? initial_rows : max_rows,
+		row_width,
+		payload_layout_dp,
+		heap_capacity);
+	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalOrder::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -407,68 +473,12 @@ PhysicalOrder::GetGlobalSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(state->payload_layout_dp))
 		state->payload_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->payload_layout_dp));
 
-	if (!DsaPointerIsValid(state->shared_payload_dp))
-		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(state->shared_payload_dp))
-	{
-		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(OrderSharedPayload));
-		state->shared_payload = static_cast<OrderSharedPayload *>(
-			dsa_get_address(ctx.dsa, state->shared_payload_dp));
-		const uint32_t row_width = state->payload_layout != nullptr ? state->payload_layout->row_width : 8;
-		uint32_t initial_rows = std::max<uint32_t>(1, std::min<uint32_t>(state->max_rows, 16384u));
-		uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->payload_layout,
-			initial_rows);
-		uint64_t required = offsetof(TupleDataCollection, rows) +
-			static_cast<uint64_t>(initial_rows) * row_width + heap_capacity;
-		auto *buffer_state = ResolveBufferState(ctx);
-		auto *arena = ctx.control != nullptr ? buffer::YaapSharedSegmentArenaResolve(
-			ctx.dsa, ctx.control->shared_segment_arena_root) : nullptr;
-        while (arena != nullptr && required > arena->segment_size && initial_rows > 1) {
-            initial_rows = std::max<uint32_t>(1, initial_rows / 2);
-            heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->payload_layout, initial_rows);
-            required = offsetof(TupleDataCollection, rows) +
-                static_cast<uint64_t>(initial_rows) * row_width + heap_capacity;
-        }
-		if (kEnableOrderSegmentBacking && buffer_state != nullptr && arena != nullptr && required <= arena->segment_size )
-		{
-			const auto handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
-				ctx.control->shared_segment_arena_root, static_cast<uint32_t>(std::max(ctx.worker_index, 0)));
-			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
-				ctx.control->shared_segment_arena_root, handle);
-			state->shared_payload->tdc_dp = segment->payload_dp;
-			state->shared_payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
-			state->shared_payload->segment_first_desc_dp = segment->self_dp;
-			state->shared_payload->segment_id = handle.segment_id;
-			state->shared_payload->segment_generation = handle.generation;
-			state->shared_payload->segment_row_count = 0;
-			state->shared_payload->segment_backed = true;
-		}
-		else
-		{
-			const uint32_t flat_heap_capacity = TupleDataCollectionDefaultHeapCapacity(
-				state->payload_layout, state->max_rows);
-			state->shared_payload->tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-				state->max_rows, row_width, flat_heap_capacity);
-			heap_capacity = flat_heap_capacity;
-		}
-		state->payload = ResolveTdc(ctx.dsa, state->shared_payload->tdc_dp);
-		TupleDataCollectionInit(state->payload,
-			state->shared_payload->segment_backed ? initial_rows : state->max_rows,
-			row_width,
-			state->payload_layout_dp,
-			heap_capacity);
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
-	else if (DsaPointerIsValid(state->shared_payload_dp) ||
-			 (state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this), DsaPointerIsValid(state->shared_payload_dp)))
+	if (DsaPointerIsValid(state->shared_payload_dp) ||
+		(state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this), DsaPointerIsValid(state->shared_payload_dp)))
 	{
 		state->shared_payload = static_cast<OrderSharedPayload *>(
 			dsa_get_address(ctx.dsa, state->shared_payload_dp));
 		state->payload = ResolveTdc(ctx.dsa, state->shared_payload->tdc_dp);
-	}
-	else
-	{
 	}
 
 	return state;
@@ -487,13 +497,22 @@ PhysicalOrder::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		const buffer::YaapSegmentHandle tail{1, payload.segment_id, payload.segment_generation};
 		if (buffer::YaapSharedSegmentResolve(ctx.dsa, payload.segment_arena_dp, tail) == nullptr)
 			elog(ERROR, "pg_yaap: order sink segment not initialized");
+		buffer::YaapSegmentHandle first_handle = tail;
+		if (DsaPointerIsValid(payload.segment_first_desc_dp))
+		{
+			const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, payload.segment_first_desc_dp));
+			if (first_seg != nullptr)
+				first_handle = buffer::YaapSegmentHandle{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+		}
 		auto &writer = global.segmented_writer;
 		buffer::YaapSegmentedTdcInit(&writer, payload.segment_arena_dp, global.payload_layout_dp,
-			static_cast<uint32_t>(ctx.worker_index), global.payload->row_width,
+			static_cast<uint32_t>(std::max(ctx.worker_index, 0)), global.payload->row_width,
 			global.payload->row_capacity, global.payload->heap_capacity, 0, "order writer");
-		writer.first = tail;
+		writer.first = first_handle;
 		writer.active = tail;
 		writer.segment_count = 1;
+		writer.row_count = payload.segment_row_count;
 		global.segmented_writer_initialized = true;
 	}
 	return std::make_unique<OrderLocalState>();

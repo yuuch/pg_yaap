@@ -182,6 +182,171 @@ InputIsDirectFlatInt32(const PipelineChunk &chunk, const ResolvedInputBinding &b
 }
 
 template <QualOp Op, typename T>
+static inline uint64_t
+EvalSimdCmpConstWord(const T *__restrict data, T rhs, uint16_t limit)
+{
+#if defined(__aarch64__)
+	if (limit == 64u)
+	{
+		alignas(16) static constexpr uint8_t kBitWeights[16] = {
+			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+		};
+		const uint8x16_t weights = vld1q_u8(kBitWeights);
+		auto pack16 = [&](uint8x16_t m) -> uint64_t {
+			const uint8x16_t w = vandq_u8(m, weights);
+			const uint8x16_t p1 = vpaddq_u8(w, w);
+			const uint8x16_t p2 = vpaddq_u8(p1, p1);
+			const uint8x16_t p3 = vpaddq_u8(p2, p2);
+			return static_cast<uint64_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0));
+		};
+		if constexpr (sizeof(T) == 4)
+		{
+			const int32x4_t vr = vdupq_n_s32(static_cast<int32_t>(rhs));
+			auto cmp4 = [&](const int32_t *p) -> uint32x4_t {
+				const int32x4_t vl = vld1q_s32(p);
+				if constexpr (Op == QualOp::LE) return vcleq_s32(vl, vr);
+				if constexpr (Op == QualOp::LT) return vcltq_s32(vl, vr);
+				if constexpr (Op == QualOp::EQ) return vceqq_s32(vl, vr);
+				if constexpr (Op == QualOp::GE) return vcgeq_s32(vl, vr);
+				if constexpr (Op == QualOp::GT) return vcgtq_s32(vl, vr);
+				return vmvnq_u32(vceqq_s32(vl, vr));
+			};
+			auto group16 = [&](const int32_t *p) -> uint64_t {
+				const uint16x8_t n0 = vcombine_u16(vqmovn_u32(cmp4(p + 0)), vqmovn_u32(cmp4(p + 4)));
+				const uint16x8_t n1 = vcombine_u16(vqmovn_u32(cmp4(p + 8)), vqmovn_u32(cmp4(p + 12)));
+				const uint8x16_t b = vcombine_u8(vqmovn_u16(n0), vqmovn_u16(n1));
+				return pack16(b);
+			};
+			return group16(reinterpret_cast<const int32_t *>(data + 0)) |
+				(group16(reinterpret_cast<const int32_t *>(data + 16)) << 16) |
+				(group16(reinterpret_cast<const int32_t *>(data + 32)) << 32) |
+				(group16(reinterpret_cast<const int32_t *>(data + 48)) << 48);
+		}
+		else
+		{
+			const int64x2_t vr = vdupq_n_s64(static_cast<int64_t>(rhs));
+			auto cmp2 = [&](const int64_t *p) -> uint64x2_t {
+				const int64x2_t vl = vld1q_s64(p);
+				if constexpr (Op == QualOp::LE) return vcleq_s64(vl, vr);
+				if constexpr (Op == QualOp::LT) return vcltq_s64(vl, vr);
+				if constexpr (Op == QualOp::EQ) return vceqq_s64(vl, vr);
+				if constexpr (Op == QualOp::GE) return vcgeq_s64(vl, vr);
+				if constexpr (Op == QualOp::GT) return vcgtq_s64(vl, vr);
+				return vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(vl, vr))));
+			};
+			auto group16 = [&](const int64_t *p) -> uint64_t {
+				const uint32x4_t q0 = vcombine_u32(vmovn_u64(cmp2(p + 0)), vmovn_u64(cmp2(p + 2)));
+				const uint32x4_t q1 = vcombine_u32(vmovn_u64(cmp2(p + 4)), vmovn_u64(cmp2(p + 6)));
+				const uint32x4_t q2 = vcombine_u32(vmovn_u64(cmp2(p + 8)), vmovn_u64(cmp2(p + 10)));
+				const uint32x4_t q3 = vcombine_u32(vmovn_u64(cmp2(p + 12)), vmovn_u64(cmp2(p + 14)));
+				const uint16x8_t h0 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
+				const uint16x8_t h1 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
+				return pack16(vcombine_u8(vmovn_u16(h0), vmovn_u16(h1)));
+			};
+			return group16(reinterpret_cast<const int64_t *>(data + 0)) |
+				(group16(reinterpret_cast<const int64_t *>(data + 16)) << 16) |
+				(group16(reinterpret_cast<const int64_t *>(data + 32)) << 32) |
+				(group16(reinterpret_cast<const int64_t *>(data + 48)) << 48);
+		}
+	}
+#endif
+	uint8_t cmp_bytes[64];
+	for (uint16_t bit = 0; bit < limit; ++bit)
+	{
+		if constexpr (sizeof(T) == 4)
+			cmp_bytes[bit] = CompareValuesInt32(static_cast<int32_t>(data[bit]), static_cast<int32_t>(rhs), Op) ? 1u : 0u;
+		else
+			cmp_bytes[bit] = CompareValuesInt64(static_cast<int64_t>(data[bit]), static_cast<int64_t>(rhs), Op) ? 1u : 0u;
+	}
+	return ::pg_yaap::detail::PackNonZeroBytes64(cmp_bytes, limit);
+}
+
+template <QualOp Op, typename T>
+static inline uint64_t
+EvalSimdCmpVarWord(const T *__restrict lcol, const T *__restrict rcol, uint16_t limit)
+{
+#if defined(__aarch64__)
+	if (limit == 64u)
+	{
+		alignas(16) static constexpr uint8_t kBitWeights[16] = {
+			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+		};
+		const uint8x16_t weights = vld1q_u8(kBitWeights);
+		auto pack16 = [&](uint8x16_t m) -> uint64_t {
+			const uint8x16_t w = vandq_u8(m, weights);
+			const uint8x16_t p1 = vpaddq_u8(w, w);
+			const uint8x16_t p2 = vpaddq_u8(p1, p1);
+			const uint8x16_t p3 = vpaddq_u8(p2, p2);
+			return static_cast<uint64_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0));
+		};
+		if constexpr (sizeof(T) == 4)
+		{
+			auto cmp4 = [&](const int32_t *lp, const int32_t *rp) -> uint32x4_t {
+				const int32x4_t vl = vld1q_s32(lp);
+				const int32x4_t vr = vld1q_s32(rp);
+				if constexpr (Op == QualOp::LE) return vcleq_s32(vl, vr);
+				if constexpr (Op == QualOp::LT) return vcltq_s32(vl, vr);
+				if constexpr (Op == QualOp::EQ) return vceqq_s32(vl, vr);
+				if constexpr (Op == QualOp::GE) return vcgeq_s32(vl, vr);
+				if constexpr (Op == QualOp::GT) return vcgtq_s32(vl, vr);
+				return vmvnq_u32(vceqq_s32(vl, vr));
+			};
+			auto group16 = [&](const int32_t *lp, const int32_t *rp) -> uint64_t {
+				const uint16x8_t n0 = vcombine_u16(vqmovn_u32(cmp4(lp + 0, rp + 0)), vqmovn_u32(cmp4(lp + 4, rp + 4)));
+				const uint16x8_t n1 = vcombine_u16(vqmovn_u32(cmp4(lp + 8, rp + 8)), vqmovn_u32(cmp4(lp + 12, rp + 12)));
+				return pack16(vcombine_u8(vqmovn_u16(n0), vqmovn_u16(n1)));
+			};
+			const auto *lp = reinterpret_cast<const int32_t *>(lcol);
+			const auto *rp = reinterpret_cast<const int32_t *>(rcol);
+			return group16(lp + 0, rp + 0) |
+				(group16(lp + 16, rp + 16) << 16) |
+				(group16(lp + 32, rp + 32) << 32) |
+				(group16(lp + 48, rp + 48) << 48);
+		}
+		else
+		{
+			auto cmp2 = [&](const int64_t *lp, const int64_t *rp) -> uint64x2_t {
+				const int64x2_t vl = vld1q_s64(lp);
+				const int64x2_t vr = vld1q_s64(rp);
+				if constexpr (Op == QualOp::LE) return vcleq_s64(vl, vr);
+				if constexpr (Op == QualOp::LT) return vcltq_s64(vl, vr);
+				if constexpr (Op == QualOp::EQ) return vceqq_s64(vl, vr);
+				if constexpr (Op == QualOp::GE) return vcgeq_s64(vl, vr);
+				if constexpr (Op == QualOp::GT) return vcgtq_s64(vl, vr);
+				return vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(vl, vr))));
+			};
+			auto group16 = [&](const int64_t *lp, const int64_t *rp) -> uint64_t {
+				const uint32x4_t q0 = vcombine_u32(vmovn_u64(cmp2(lp + 0, rp + 0)), vmovn_u64(cmp2(lp + 2, rp + 2)));
+				const uint32x4_t q1 = vcombine_u32(vmovn_u64(cmp2(lp + 4, rp + 4)), vmovn_u64(cmp2(lp + 6, rp + 6)));
+				const uint32x4_t q2 = vcombine_u32(vmovn_u64(cmp2(lp + 8, rp + 8)), vmovn_u64(cmp2(lp + 10, rp + 10)));
+				const uint32x4_t q3 = vcombine_u32(vmovn_u64(cmp2(lp + 12, rp + 12)), vmovn_u64(cmp2(lp + 14, rp + 14)));
+				const uint16x8_t h0 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
+				const uint16x8_t h1 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
+				return pack16(vcombine_u8(vmovn_u16(h0), vmovn_u16(h1)));
+			};
+			const auto *lp = reinterpret_cast<const int64_t *>(lcol);
+			const auto *rp = reinterpret_cast<const int64_t *>(rcol);
+			return group16(lp + 0, rp + 0) |
+				(group16(lp + 16, rp + 16) << 16) |
+				(group16(lp + 32, rp + 32) << 32) |
+				(group16(lp + 48, rp + 48) << 48);
+		}
+	}
+#endif
+	uint8_t cmp_bytes[64];
+	for (uint16_t bit = 0; bit < limit; ++bit)
+	{
+		if constexpr (sizeof(T) == 4)
+			cmp_bytes[bit] = CompareValuesInt32(static_cast<int32_t>(lcol[bit]), static_cast<int32_t>(rcol[bit]), Op) ? 1u : 0u;
+		else
+			cmp_bytes[bit] = CompareValuesInt64(static_cast<int64_t>(lcol[bit]), static_cast<int64_t>(rcol[bit]), Op) ? 1u : 0u;
+	}
+	return ::pg_yaap::detail::PackNonZeroBytes64(cmp_bytes, limit);
+}
+
+template <QualOp Op, typename T>
 static void
 EvalDenseFlatCmpConst(const T *__restrict data,
                       const uint8_t *__restrict null_bytes,
@@ -190,35 +355,66 @@ EvalDenseFlatCmpConst(const T *__restrict data,
                       FilterBoolVec &out)
 {
 	const uint16_t nwords = (logical_n + 63u) / 64u;
-	uint8_t cmp_bytes[PIPELINE_DEFAULT_CHUNK_SIZE];
-	/* Tight branchless comparison loop -> auto-vectorized by Clang/LLVM SIMD! */
-	for (uint16_t r = 0; r < logical_n; ++r)
-	{
-		if constexpr (sizeof(T) == 4)
-			cmp_bytes[r] = CompareValuesInt32(static_cast<int32_t>(data[r]), static_cast<int32_t>(rhs), Op) ? 1u : 0u;
-		else
-			cmp_bytes[r] = CompareValuesInt64(static_cast<int64_t>(data[r]), static_cast<int64_t>(rhs), Op) ? 1u : 0u;
-	}
-
-	const bool any_nulls = (null_bytes != nullptr && std::memchr(null_bytes, 1, logical_n) != nullptr);
 	for (uint16_t w = 0; w < nwords; ++w)
 	{
 		const uint16_t base = static_cast<uint16_t>(w * 64u);
 		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-		uint64_t t_word = 0;
-		for (uint16_t bit = 0; bit < limit; ++bit)
-			t_word |= static_cast<uint64_t>(cmp_bytes[base + bit]) << bit;
-		uint64_t v_word = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-		if (any_nulls)
-		{
-			for (uint16_t bit = 0; bit < limit; ++bit)
-			{
-				if (null_bytes[base + bit] != 0)
-					v_word &= ~(uint64_t{1} << bit);
-			}
-		}
+		const uint64_t t_word = EvalSimdCmpConstWord<Op, T>(data + base, rhs, limit);
+		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+		const uint64_t null_mask = (null_bytes != nullptr)
+			? ::pg_yaap::detail::PackNonZeroBytes64(null_bytes + base, limit)
+			: 0;
+		const uint64_t v_word = (~null_mask) & tail;
 		out.valid_words[w] = v_word;
 		out.true_words[w] = t_word & v_word;
+	}
+}
+
+template <QualOp Op, typename T>
+static void
+EvalDenseFlatCmpVar(const T *__restrict lcol,
+                    const T *__restrict rcol,
+                    const uint8_t *__restrict ln,
+                    const uint8_t *__restrict rn,
+                    uint16_t logical_n,
+                    FilterBoolVec &out)
+{
+	const uint16_t nwords = (logical_n + 63u) / 64u;
+	for (uint16_t w = 0; w < nwords; ++w)
+	{
+		const uint16_t base = static_cast<uint16_t>(w * 64u);
+		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+		const uint64_t t_word = EvalSimdCmpVarWord<Op, T>(lcol + base, rcol + base, limit);
+		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+		uint64_t null_mask = 0;
+		if (ln != nullptr)
+			null_mask |= ::pg_yaap::detail::PackNonZeroBytes64(ln + base, limit);
+		if (rn != nullptr)
+			null_mask |= ::pg_yaap::detail::PackNonZeroBytes64(rn + base, limit);
+		const uint64_t v_word = (~null_mask) & tail;
+		out.valid_words[w] = v_word;
+		out.true_words[w] = t_word & v_word;
+	}
+}
+
+template <typename T>
+static void
+DispatchDenseFlatCmpVar(const T *lcol,
+                        const T *rcol,
+                        const uint8_t *ln,
+                        const uint8_t *rn,
+                        QualOp op,
+                        uint16_t logical_n,
+                        FilterBoolVec &out)
+{
+	switch (op)
+	{
+		case QualOp::LE: EvalDenseFlatCmpVar<QualOp::LE>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::LT: EvalDenseFlatCmpVar<QualOp::LT>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::EQ: EvalDenseFlatCmpVar<QualOp::EQ>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::GE: EvalDenseFlatCmpVar<QualOp::GE>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::GT: EvalDenseFlatCmpVar<QualOp::GT>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::NE: EvalDenseFlatCmpVar<QualOp::NE>(lcol, rcol, ln, rn, logical_n, out); break;
 	}
 }
 
@@ -393,29 +589,14 @@ EvalFilterStepVector(const FilterStep &step,
 			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
 			if (dense && InputIsDirectFlatInt32(chunk, lb) && InputIsDirectFlatInt32(chunk, rb))
 			{
-				const int32_t *__restrict lcol = chunk.int32_columns[lb.slot];
-				const int32_t *__restrict rcol = chunk.int32_columns[rb.slot];
-				const uint8_t *ln = chunk.nulls.try_get(lb.slot);
-				const uint8_t *rn = chunk.nulls.try_get(rb.slot);
-				uint8_t cmp_bytes[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t r = 0; r < logical_n; ++r)
-					cmp_bytes[r] = CompareValuesInt32(lcol[r], rcol[r], step.cmp_op) ? 1u : 0u;
-				for (uint16_t w = 0; w < nwords; ++w)
-				{
-					const uint16_t base = static_cast<uint16_t>(w * 64u);
-					const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-					uint64_t t_word = 0;
-					uint64_t v_word = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-					for (uint16_t bit = 0; bit < limit; ++bit)
-					{
-						t_word |= static_cast<uint64_t>(cmp_bytes[base + bit]) << bit;
-						if ((ln != nullptr && ln[base + bit] != 0) ||
-							(rn != nullptr && rn[base + bit] != 0))
-							v_word &= ~(uint64_t{1} << bit);
-					}
-					out.valid_words[w] = v_word;
-					out.true_words[w] = t_word & v_word;
-				}
+				DispatchDenseFlatCmpVar<int32_t>(
+					chunk.int32_columns[lb.slot],
+					chunk.int32_columns[rb.slot],
+					chunk.nulls.try_get(lb.slot),
+					chunk.nulls.try_get(rb.slot),
+					step.cmp_op,
+					logical_n,
+					out);
 				return;
 			}
 			for (uint16_t w = 0; w < nwords; ++w)
@@ -457,29 +638,14 @@ EvalFilterStepVector(const FilterStep &step,
 			if (dense && l_mul == WideIntFromInt64(1) && r_mul == WideIntFromInt64(1) &&
 				InputIsDirectFlatInt64(chunk, lb) && InputIsDirectFlatInt64(chunk, rb))
 			{
-				const int64_t *__restrict lcol = chunk.int64_columns[lb.slot];
-				const int64_t *__restrict rcol = chunk.int64_columns[rb.slot];
-				const uint8_t *ln = chunk.nulls.try_get(lb.slot);
-				const uint8_t *rn = chunk.nulls.try_get(rb.slot);
-				uint8_t cmp_bytes[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t r = 0; r < logical_n; ++r)
-					cmp_bytes[r] = CompareValuesInt64(lcol[r], rcol[r], step.cmp_op) ? 1u : 0u;
-				for (uint16_t w = 0; w < nwords; ++w)
-				{
-					const uint16_t base = static_cast<uint16_t>(w * 64u);
-					const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-					uint64_t t_word = 0;
-					uint64_t v_word = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-					for (uint16_t bit = 0; bit < limit; ++bit)
-					{
-						t_word |= static_cast<uint64_t>(cmp_bytes[base + bit]) << bit;
-						if ((ln != nullptr && ln[base + bit] != 0) ||
-							(rn != nullptr && rn[base + bit] != 0))
-							v_word &= ~(uint64_t{1} << bit);
-					}
-					out.valid_words[w] = v_word;
-					out.true_words[w] = t_word & v_word;
-				}
+				DispatchDenseFlatCmpVar<int64_t>(
+					chunk.int64_columns[lb.slot],
+					chunk.int64_columns[rb.slot],
+					chunk.nulls.try_get(lb.slot),
+					chunk.nulls.try_get(rb.slot),
+					step.cmp_op,
+					logical_n,
+					out);
 				return;
 			}
 
@@ -717,6 +883,22 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const bool want_null = (step.op == FilterStepOp::IS_NULL);
+			if (dense && !chunk.is_constant(lb.slot) && !chunk.has_any_dictionary())
+			{
+				const uint8_t *nb = chunk.nulls.try_get(lb.slot);
+				for (uint16_t w = 0; w < nwords; ++w)
+				{
+					const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+					const uint16_t base = static_cast<uint16_t>(w * 64u);
+					const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+					const uint64_t null_bits = (nb != nullptr)
+						? ::pg_yaap::detail::PackNonZeroBytes64(nb + base, limit)
+						: 0;
+					out.valid_words[w] = mask;
+					out.true_words[w] = (want_null ? null_bits : (~null_bits)) & mask;
+				}
+				return;
+			}
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
