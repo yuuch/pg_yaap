@@ -23,6 +23,7 @@ extern bool pg_yaap_hash_join_partition_probe;
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/execution_slots.hpp"
+#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/meta_pipeline.hpp"
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/physical_hash_join_combine.hpp"
@@ -252,65 +253,6 @@ EstimateTdcAllocBytes(dsa_area *dsa, dsa_pointer tdc_dp)
 	return static_cast<uint64_t>(TupleDataCollectionAllocSize(tdc->row_capacity,
 		tdc->row_width,
 		tdc->heap_capacity));
-}
-
-static bool
-MatchPercentLikePattern(const char *lhs, uint32_t lhs_len,
-						  const char *pattern, uint32_t pattern_len)
-{
-	if (pattern == nullptr)
-		return false;
-	std::string_view text(lhs != nullptr ? lhs : "", lhs_len);
-	std::string_view spec(pattern, pattern_len);
-	if (spec.empty())
-		return text.empty();
-	if (spec == "%")
-		return true;
-
-	size_t text_pos = 0;
-	size_t pat_pos = 0;
-	const bool anchored_start = spec.front() != '%';
-	const bool anchored_end = spec.back() != '%';
-	bool first_token = true;
-
-	while (pat_pos < spec.size())
-	{
-		while (pat_pos < spec.size() && spec[pat_pos] == '%')
-			++pat_pos;
-		if (pat_pos >= spec.size())
-			return true;
-
-		const size_t next_pct = spec.find('%', pat_pos);
-		const std::string_view token = spec.substr(
-			pat_pos,
-			next_pct == std::string_view::npos ? spec.size() - pat_pos : next_pct - pat_pos);
-		if (token.empty())
-		{
-			pat_pos = next_pct;
-			continue;
-		}
-
-		if (first_token && anchored_start)
-		{
-			if (text.size() < token.size() || text.substr(0, token.size()) != token)
-				return false;
-			text_pos = token.size();
-		}
-		else
-		{
-			const size_t found = text.find(token, text_pos);
-			if (found == std::string_view::npos)
-				return false;
-			text_pos = found + token.size();
-		}
-		first_token = false;
-
-		if (next_pct == std::string_view::npos)
-			return !anchored_end || text_pos == text.size();
-		pat_pos = next_pct;
-	}
-
-	return !anchored_end || text_pos == text.size();
 }
 
 static void
@@ -1478,41 +1420,6 @@ ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
 	return static_cast<HashJoinFilterInputDesc *>(dsa_get_address(dsa, dp));
 }
 
-static inline const char *
-ResolveFilterConstPtr(const FilterStep &step, const char *string_consts)
-{
-	if (step.const_len == 0)
-		return "";
-	if (step.const_offset == UINT32_MAX)
-		return reinterpret_cast<const char *>(&step.const_value);
-	if (string_consts == nullptr)
-		return nullptr;
-	return string_consts + step.const_offset;
-}
-
-static inline uint16_t
-RequiredFilterBoolRegs(const FilterExprDesc *exprs, uint16_t n_exprs)
-{
-	uint16_t max_reg = 0;
-	for (uint16_t expr_idx = 0; expr_idx < n_exprs; ++expr_idx)
-		max_reg = std::max<uint16_t>(max_reg, static_cast<uint16_t>(exprs[expr_idx].output_bool_reg + 1));
-	return max_reg;
-}
-
-static inline bool
-Pow10Int64Local(uint8_t exp, int64_t &out)
-{
-	int64_t value = 1;
-	for (uint8_t i = 0; i < exp; ++i)
-	{
-		if (value > PG_INT64_MAX / 10)
-			return false;
-		value *= 10;
-	}
-	out = value;
-	return true;
-}
-
 struct SimpleJoinFilterInputRef {
 	const HashJoinFilterInputDesc *input = nullptr;
 	const TdcColumnDesc *right_col = nullptr;
@@ -1689,191 +1596,6 @@ EvaluateSimpleJoinFilter(const SimpleJoinFilterSpec &spec,
 	return false;
 }
 
-static inline bool
-EvalFilterStep(const FilterStep &step,
-	       const HashJoinFilterInputDesc *inputs,
-	       const DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk,
-	       const char *string_consts,
-	       uint8_t *bool_values)
-{
-	bool result = false;
-	switch (step.op)
-	{
-		case FilterStepOp::INT32_CMP_CONST:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-				const int32_t r = static_cast<int32_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::INT64_CMP_CONST:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-				const int64_t r = static_cast<int64_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::INT32_CMP_VAR:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-				const int32_t r = filter_chunk.get_int32(step.right_idx, 0);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::INT64_CMP_VAR:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				NumericWideInt l = filter_chunk.get_wide128(step.left_idx, 0);
-				NumericWideInt r = filter_chunk.get_wide128(step.right_idx, 0);
-				if (inputs != nullptr &&
-					inputs[step.left_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-					inputs[step.right_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-				{
-					const uint8_t left_scale = inputs[step.left_idx].numeric_scale;
-					const uint8_t right_scale = inputs[step.right_idx].numeric_scale;
-					const uint8_t target_scale = std::max(left_scale, right_scale);
-					for (uint8_t s = left_scale; s < target_scale; ++s)
-						l *= 10;
-					for (uint8_t s = right_scale; s < target_scale; ++s)
-						r *= 10;
-				}
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::STRING_EQ_CONST:
-		case FilterStepOp::STRING_NE_CONST:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const bool eq = (lhs != nullptr || ref.len == 0) && rhs != nullptr &&
-					ref.len == step.const_len &&
-					(step.const_len == 0 || std::memcmp(lhs, rhs, step.const_len) == 0);
-				result = (step.op == FilterStepOp::STRING_EQ_CONST) ? eq : !eq;
-			}
-			break;
-		}
-		case FilterStepOp::STRING_PREFIX_LIKE:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				result = rhs != nullptr && ref.len >= step.const_len;
-				if (result && step.const_len != 0)
-				{
-					if (step.const_len <= sizeof(ref.prefix))
-						result = std::memcmp(&ref.prefix, rhs, step.const_len) == 0;
-					else
-					{
-						const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-						result = lhs != nullptr && std::memcmp(lhs, rhs, step.const_len) == 0;
-					}
-				}
-			}
-			break;
-		}
-		case FilterStepOp::STRING_CONTAINS_LIKE:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				result = rhs != nullptr && lhs != nullptr && step.const_len <= ref.len;
-				if (result)
-				{
-					for (uint32_t start = 0; start + step.const_len <= ref.len; ++start)
-					{
-						if (std::memcmp(lhs + start, rhs, step.const_len) == 0)
-						{
-							result = true;
-							break;
-						}
-						result = false;
-					}
-				}
-			}
-			break;
-		}
-		case FilterStepOp::STRING_SQL_LIKE:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				result = MatchPercentLikePattern(lhs, ref.len, rhs, step.const_len);
-			}
-			break;
-		}
-		case FilterStepOp::IS_NULL:
-			result = filter_chunk.nulls[step.left_idx][0] != 0;
-			break;
-		case FilterStepOp::IS_NOT_NULL:
-			result = filter_chunk.nulls[step.left_idx][0] == 0;
-			break;
-		case FilterStepOp::BOOL_AND:
-			result = bool_values[step.left_idx] && bool_values[step.right_idx];
-			break;
-		case FilterStepOp::BOOL_OR:
-			result = bool_values[step.left_idx] || bool_values[step.right_idx];
-			break;
-		case FilterStepOp::BOOL_NOT:
-			result = !bool_values[step.left_idx];
-			break;
-		default:
-			elog(ERROR, "pg_yaap: unsupported hash join filter step op %u", static_cast<unsigned>(step.op));
-	}
-	bool_values[step.out_bool_reg] = result ? 1 : 0;
-	return result;
-}
-
 static inline void
 PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 			       uint16_t n_inputs,
@@ -2000,14 +1722,12 @@ EvaluateJoinFilter(const HashJoinFilterInputDesc *inputs,
 			   const FilterStep *steps,
 			   uint16_t n_steps,
 			   const char *string_consts,
-			   uint16_t required_bool_regs,
 			   const PipelineChunk &probe_chunk,
 			   uint16_t probe_row_idx,
 			   const TupleDataLayout *build_layout,
 			   const TupleDataCollection *build_rows,
 			   const uint8_t *build_row,
-			   DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk,
-			   uint8_t *bool_values)
+			   DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk)
 {
 	if (n_inputs == 0 || n_exprs == 0 || n_steps == 0)
 		return true;
@@ -2019,20 +1739,14 @@ EvaluateJoinFilter(const HashJoinFilterInputDesc *inputs,
 		build_rows,
 		build_row,
 		filter_chunk);
-	if (required_bool_regs > 0)
-		std::memset(bool_values, 0, required_bool_regs * sizeof(bool_values[0]));
-	for (uint16_t expr_idx = 0; expr_idx < n_exprs; ++expr_idx)
-	{
-		const FilterExprDesc &expr = exprs[expr_idx];
-		const uint16_t end_step = static_cast<uint16_t>(expr.first_step_idx + expr.n_steps);
-		if (end_step > n_steps)
-			elog(ERROR, "pg_yaap: hash join filter expr step range out of bounds");
-		for (uint16_t step_idx = expr.first_step_idx; step_idx < end_step; ++step_idx)
-			(void) EvalFilterStep(steps[step_idx], inputs, filter_chunk, string_consts, bool_values);
-		if (expr.output_bool_reg >= required_bool_regs || bool_values[expr.output_bool_reg] == 0)
-			return false;
-	}
-	return true;
+	return EvalJoinFilterProgramAtRow0(inputs,
+		n_inputs,
+		exprs,
+		n_exprs,
+		steps,
+		n_steps,
+		string_consts,
+		filter_chunk);
 }
 
 class HashJoinOperatorState final : public OperatorState {
@@ -2630,24 +2344,34 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		(local.build_keys == nullptr || local.build_rows == nullptr)) ||
 		local.build_key_layout == nullptr || local.build_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join local build rows not initialized");
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0)
+		return SinkResultType::NEED_MORE_INPUT;
+	if (in.has_any_dictionary())
+		in.materialize_dictionaries();
+	if (in.has_any_constant())
+		in.materialize_constants();
 	bool chunk_has_null_key = false;
 	for (uint16_t key_idx = 0; key_idx < local.build_key_layout->column_count; ++key_idx)
 	{
 		const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
 		if (slot >= kDataChunkMaxSlots)
 			elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
 			if (in.nulls[slot][row_idx] != 0)
 			{
 				chunk_has_null_key = true;
 				break;
 			}
+		}
 		if (chunk_has_null_key)
 			break;
 	}
 	if (chunk_has_null_key)
 		(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
-	if (global.runtime_filter != nullptr && in.count > 0 && local.build_key_layout->column_count > 0)
+	if (global.runtime_filter != nullptr && local.build_key_layout->column_count > 0)
 	{
 		auto *rf = global.runtime_filter;
 		const auto &kcol = local.build_key_layout->columns[0];
@@ -2663,8 +2387,9 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		if (kcol.kind == TdcColumnKind::INT32)
 		{
 			const int32_t *vals = in.int32_columns[slot];
-			for (uint16_t r = 0; r < in.count; ++r)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t r = in.physical_row(s);
 				if (nulls[r] != 0)
 					continue;
 				const int64_t v = static_cast<int64_t>(vals[r]);
@@ -2684,8 +2409,9 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		else if (kcol.kind == TdcColumnKind::INT64)
 		{
 			const int64_t *vals = in.int64_columns[slot];
-			for (uint16_t r = 0; r < in.count; ++r)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t r = in.physical_row(s);
 				if (nulls[r] != 0)
 					continue;
 				const int64_t v = vals[r];
@@ -2769,9 +2495,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					layout->row_width, segment_rows, heap_capacity, 0, name);
 				writer.owner_tag = global.payload->owner_tag;
 			};
-			for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
-				if (PipelineCancelRequestedEvery(ctx, row_idx))
+				const uint16_t row_idx = in.physical_row(s);
+				if (PipelineCancelRequestedEvery(ctx, s))
 					return SinkResultType::FINISHED;
 				const uint64_t hash = HashGroup(local.build_key_layout, in, row_idx);
 				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
@@ -2827,7 +2554,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 				}
 				++part.row_count;
 			}
-			local.build_input_rows += in.count;
+			local.build_input_rows += logical_n;
 			return SinkResultType::NEED_MORE_INPUT;
 		}
 		/* Direct hash-join rows are referenced by both finalize and probe.
@@ -2845,9 +2572,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		SpillDirectHashJoinPublishedSegments(ctx, local.key_segmented, "key");
 		if (!global.payload->build_rows_use_keys)
 			SpillDirectHashJoinPublishedSegments(ctx, local.row_segmented, "row");
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
 		{
-			if (PipelineCancelRequestedEvery(ctx, row_idx))
+			const uint16_t row_idx = in.physical_row(s);
+			if (PipelineCancelRequestedEvery(ctx, s))
 				return SinkResultType::FINISHED;
 			buffer::YaapSegmentedRowHandle key_handle;
 			TupleDataCollection *key_store = nullptr;
@@ -2904,7 +2632,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join payload reference failed")));
 			}
 		}
-		local.build_input_rows += in.count;
+		local.build_input_rows += logical_n;
 		local.build_keys_dp = local.key_segmented.active.IsValid()
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, local.key_segmented.arena_dp,
 				local.key_segmented.active)->payload_dp : InvalidDsaPointer;
@@ -2918,9 +2646,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
 		EnsureJoinLocalCapacity(ctx,
 			global.payload,
@@ -2949,7 +2678,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	}
 
 	(void) ctx;
-	local.build_input_rows += in.count;
+	local.build_input_rows += logical_n;
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -4295,6 +4024,16 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
+	const uint16_t in_logical = in.logical_count();
+	if (in_logical == 0)
+	{
+		out.reset();
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	if (in.has_any_dictionary())
+		in.materialize_dictionaries();
+	if (in.has_any_constant())
+		in.materialize_constants();
 	dsa_pointer payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
@@ -4397,14 +4136,14 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
 			out.reset();
-			if (in.count > 0)
+			if (in_logical > 0)
 			{
 				uint16_t unmatched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const uint8_t *null_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const TupleDataCollection *null_build_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t i = 0; i < in.count; ++i)
+				for (uint16_t i = 0; i < in_logical; ++i)
 				{
-					unmatched_probe_rows[i] = i;
+					unmatched_probe_rows[i] = in.physical_row(i);
 					null_build_rows[i] = nullptr;
 					null_build_tdcs[i] = nullptr;
 				}
@@ -4416,8 +4155,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					op_state.fast_probe.output_column_count,
 					out,
 					0,
-					in.count);
-				out.count = in.count;
+					in_logical);
+				out.count = in_logical;
 				if (join_mode == HashJoinMatchMode::MARK)
 				{
 					for (uint16_t col_idx = 0; col_idx < output_column_count; ++col_idx)
@@ -4516,7 +4255,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool null_keys_match = null_keys_match_ ||
 		(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk_holder;
-	uint8_t filter_bool_values[FILTER_MAX_BOOL_REGS];
 	const bool has_join_filter = n_filter_inputs > 0 && n_filter_exprs > 0 && n_filter_steps > 0;
 	SimpleJoinFilterSpec simple_join_filter;
 	const bool has_simple_join_filter =
@@ -4529,9 +4267,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			n_filter_steps,
 			build_row_layout,
 			simple_join_filter);
-	const uint16_t required_bool_regs =
-		(has_join_filter && !has_simple_join_filter && filter_exprs != nullptr) ?
-			RequiredFilterBoolRegs(filter_exprs, n_filter_exprs) : 0;
 	const bool needs_build_row =
 		has_join_filter || OutputColumnsReferenceRight(output_columns, output_column_count);
 	if (has_join_filter && !has_simple_join_filter)
@@ -4595,12 +4330,13 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			PgVector<uint16_t> offsets(payload->build_partition_count, 0,
 				PgMemoryContextAllocator<uint16_t>(ctx.mcxt));
-			for (uint16_t i = 0; i < in.count; ++i)
+			for (uint16_t s = 0; s < in_logical; ++s)
 			{
+				const uint16_t row = in.physical_row(s);
 				uint64_t hash = 0;
-				if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, i, hash))
-					hash = HashGroup(probe_layout, in, i);
-				op_state.probe_hashes[i] = hash;
+				if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, row, hash))
+					hash = HashGroup(probe_layout, in, row);
+				op_state.probe_hashes[row] = hash;
 				++offsets[HashJoinPartitionIndex(hash, payload)];
 			}
 			uint16_t offset = 0;
@@ -4610,14 +4346,17 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				count = offset;
 				offset += rows;
 			}
-			for (uint16_t i = 0; i < in.count; ++i)
+			for (uint16_t s = 0; s < in_logical; ++s)
+			{
+				const uint16_t row = in.physical_row(s);
 				op_state.probe_order[offsets[HashJoinPartitionIndex(
-					op_state.probe_hashes[i], payload)]++] = i;
+					op_state.probe_hashes[row], payload)]++] = row;
+			}
 		}
 		else
 		{
-			for (uint16_t i = 0; i < in.count; ++i)
-				op_state.probe_order[i] = i;
+			for (uint16_t s = 0; s < in_logical; ++s)
+				op_state.probe_order[s] = in.physical_row(s);
 		}
 	}
 	else if (partitioned_build && op_state.cursor.have_build_cursor)
@@ -4626,7 +4365,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	HashJoinReadWindow window(ctx, payload->segment_arena_dp);
 	PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 	{
-		while (op_state.cursor.probe_row_idx < in.count)
+		while (op_state.cursor.probe_row_idx < in_logical)
 		{
 			const uint16_t probe_row_idx = op_state.probe_order[op_state.cursor.probe_row_idx];
 			uint16_t batch_count = 0;
@@ -4828,14 +4567,12 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 								 filter_steps,
 								 n_filter_steps,
 								 filter_string_consts,
-								 required_bool_regs,
 								 in,
 								 probe_row_idx,
 								 build_row_layout,
 								 build_row_tdc,
 								 build_row,
-								 *filter_chunk_holder,
-								 filter_bool_values))
+								 *filter_chunk_holder))
 						{
 							continue;
 						}
@@ -4973,7 +4710,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 	window.Release();
-	if (op_state.cursor.probe_row_idx >= in.count)
+	if (op_state.cursor.probe_row_idx >= in_logical)
 	{
 		op_state.cursor.active_probe = false;
 		op_state.cursor.current_input_drained = out.count > 0;

@@ -140,7 +140,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 		case ExpressionType::BOUND_CONSTANT:
 		{
 			const auto *constant = static_cast<const BoundConstantExpression *>(expr);
-			return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
+			return constant->Clone();
 		}
 		case ExpressionType::BOUND_AGGREGATE:
 		{
@@ -882,8 +882,15 @@ ConvertConstantToDatum(const BoundConstantExpression *constant, Oid target_type,
 	Oid input_func = InvalidOid;
 	Oid ioparam = InvalidOid;
 	getTypeInputInfo(target_type, &input_func, &ioparam);
-	out = OidInputFunctionCall(input_func, const_cast<char *>(constant->value.c_str()), ioparam, typmod);
-	return true;
+	FmgrInfo flinfo;
+	fmgr_info(input_func, &flinfo);
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	return InputFunctionCallSafe(&flinfo,
+								 const_cast<char *>(constant->value.c_str()),
+								 ioparam,
+								 typmod,
+								 reinterpret_cast<Node *>(&escontext),
+								 &out);
 }
 
 bool

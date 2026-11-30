@@ -27,20 +27,24 @@ namespace pipeline {
 struct Pipeline;
 struct PipelineSharedControl;
 
-struct ProcessPipelineExecState : PgMemoryContextObject {
+/* Process-local views over shared pipeline state (reusable across tasks). */
+struct ProcessPipelineSharedState : PgMemoryContextObject {
 	std::unique_ptr<GlobalSourceState> global_source;
 	std::unique_ptr<GlobalSinkState> global_sink;
 	PgVector<std::unique_ptr<GlobalOperatorState>> global_ops;
+};
+
+/* Private execution state owned exclusively by one claimed RUN task. */
+struct RunTaskExecState : PgMemoryContextObject {
 	std::unique_ptr<LocalSourceState> local_source;
 	std::unique_ptr<LocalSinkState> local_sink;
 	PgVector<std::unique_ptr<OperatorState>> local_ops;
 	ChunkLease run_src_chunk;
 	ChunkLease run_scratch_a;
 	ChunkLease run_scratch_b;
-	/* Fused resumable joins must not overwrite a prefix operator input. */
+	/* Resumable multi-chunk operators require stable per-operator output chunks. */
 	PgVector<ChunkLease> run_op_outputs;
 	uint64_t run_op_output_bytes = 0;
-	bool run_initialized = false;
 	bool source_exhausted = false;
 	size_t final_op_index = 0;
 };
@@ -48,20 +52,19 @@ struct ProcessPipelineExecState : PgMemoryContextObject {
 struct WorkerTaskRuntime {
 	ExecCtx exec_ctx;
 	PipelineSharedControl *control;
-	PgVector<std::unique_ptr<ProcessPipelineExecState>> per_pipeline;
+	PgVector<std::unique_ptr<ProcessPipelineSharedState>> per_pipeline;
 	LocalChunkPool chunk_pool;
 
-	ProcessPipelineExecState &GetOrCreatePipelineState(PipelineId pipeline_id)
+	ProcessPipelineSharedState &GetOrCreatePipelineState(PipelineId pipeline_id)
 	{
 		Assert(pipeline_id != INVALID_PIPELINE_ID);
 		const size_t idx = static_cast<size_t>(pipeline_id);
 		if (per_pipeline.size() <= idx)
 			per_pipeline.resize(idx + 1);
 		if (!per_pipeline[idx])
-			per_pipeline[idx] = std::make_unique<ProcessPipelineExecState>();
+			per_pipeline[idx] = std::make_unique<ProcessPipelineSharedState>();
 		return *per_pipeline[idx];
 	}
-
 };
 
 enum class TaskExecutionResult : uint8_t {

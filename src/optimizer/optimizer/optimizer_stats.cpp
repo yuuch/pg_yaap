@@ -126,6 +126,14 @@ bool ParseNumericConstant(const BoundConstantExpression* constant, double& value
     if (!constant || constant->is_null) {
         return false;
     }
+    if (constant->has_float8_value) {
+        value = constant->float8_value;
+        return true;
+    }
+    if (constant->has_int64_value) {
+        value = static_cast<double>(constant->int64_value);
+        return true;
+    }
 
     char* end = nullptr;
     const char* text = constant->value.c_str();

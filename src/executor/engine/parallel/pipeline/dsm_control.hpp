@@ -74,7 +74,7 @@ struct PipelineSharedControl
 	pg_atomic_uint32 events_remaining;
 	pg_atomic_uint32 scheduler_started;
 	pg_atomic_uint32 scheduler_busy;
-	uint32           active_probe_run;
+	uint32           active_exclusive_run;
 
 	/*
 	 * 3g.2-final bgworker handoff: bgworker entry points have signature
@@ -134,6 +134,19 @@ struct EventShmState
 	int32_t activated_by;
 	int32_t completed_by;
 };
+
+inline bool
+PipelineMemoryOverSoftLimit(dsa_area *dsa, const PipelineSharedControl *control)
+{
+	if (dsa == nullptr || control == nullptr || !DsaPointerIsValid(control->buffer_state_root))
+		return false;
+	const auto *state = static_cast<const buffer::YaapBufferSharedState *>(
+		dsa_get_address(dsa, control->buffer_state_root));
+	if (state == nullptr)
+		return false;
+	return pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&state->resident_bytes)) >=
+		state->soft_limit;
+}
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

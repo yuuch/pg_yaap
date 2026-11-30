@@ -390,23 +390,25 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 		cursor.probe_matched = false;
 	}
 
-	while (cursor.probe_row_idx < in.count)
+	const uint16_t in_logical = in.logical_count();
+	while (cursor.probe_row_idx < in_logical)
 	{
 		if (PipelineCancelRequestedEvery(ctx, cursor.probe_row_idx))
 			break;
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
 			break;
 
+		const uint16_t phys_row = in.physical_row(cursor.probe_row_idx);
 		if (!cursor.have_build_cursor)
 		{
-			if (in.nulls[state.probe_chunk_slot][cursor.probe_row_idx] != 0)
+			if (in.nulls[state.probe_chunk_slot][phys_row] != 0)
 			{
 				++cursor.probe_row_idx;
 				continue;
 			}
 			const uint64_t hash = state.probe_key_is_int32
-				? HashSingleGroupInt32Value(in.get_int32(state.probe_chunk_slot, cursor.probe_row_idx))
-				: HashSingleGroupInt64Value(in.get_int64(state.probe_chunk_slot, cursor.probe_row_idx));
+				? HashSingleGroupInt32Value(in.get_int32(state.probe_chunk_slot, phys_row))
+				: HashSingleGroupInt64Value(in.get_int64(state.probe_chunk_slot, phys_row));
 			cursor.probe_salt = HashJoinSalt(hash);
 			cursor.build_row_idx = bucket_heads[static_cast<uint32_t>(hash) & (hash_table_capacity - 1u)];
 			cursor.have_build_cursor = true;
@@ -431,19 +433,19 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 				? ([&]() {
 					int32_t build_v;
 					std::memcpy(&build_v, build_key_row + state.build_key_offset, sizeof(build_v));
-					return build_v == in.get_int32(state.probe_chunk_slot, cursor.probe_row_idx);
+					return build_v == in.get_int32(state.probe_chunk_slot, phys_row);
 				})()
 				: ([&]() {
 					int64_t build_v;
 					std::memcpy(&build_v, build_key_row + state.build_key_offset, sizeof(build_v));
-					return build_v == in.get_int64(state.probe_chunk_slot, cursor.probe_row_idx);
+					return build_v == in.get_int64(state.probe_chunk_slot, phys_row);
 				})();
 			if (!match)
 				continue;
 
 			const uint8_t *build_row = TupleDataCollectionGetRowConst(build_rows, build_row_idx);
 			CopyResolvedJoinRow(&in,
-				cursor.probe_row_idx,
+				phys_row,
 				build_rows,
 				build_row,
 				state.resolved_output_columns.data(),
@@ -466,7 +468,7 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 			break;
 	}
 
-	if (cursor.probe_row_idx >= in.count)
+	if (cursor.probe_row_idx >= in_logical)
 	{
 		cursor.active_probe = false;
 		cursor.current_input_drained = out.count > 0;

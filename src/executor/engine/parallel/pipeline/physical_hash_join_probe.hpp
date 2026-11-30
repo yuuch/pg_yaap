@@ -27,12 +27,18 @@ public:
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
 	bool ParallelSource() const override { return true; }
+	bool RequiresExclusivePipelineRun() const override { return true; }
+	bool RequiresStableOperatorOutput() const override { return true; }
+	bool HasFinalExecute() const override { return true; }
 	int MaxThreads(ExecCtx &ctx) const override;
 	void InitializeHybrid(ExecCtx &ctx, uint32_t participants);
+	void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) override {
+		InitializeHybrid(ctx, run_tasks);
+	}
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 	                           OperatorState &state) override;
-	OperatorResultType FinalExecute(ExecCtx &ctx, PipelineChunk &out, OperatorState &state);
+	OperatorResultType FinalExecute(ExecCtx &ctx, PipelineChunk &out, OperatorState &state) override;
 	std::unique_ptr<GlobalSinkState> GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState> GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &global) override;
 	SinkResultType SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;
@@ -45,7 +51,7 @@ public:
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
-	void ReleaseAfterConsumerRun(ExecCtx &ctx);
+	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
 
 	PhysicalHashJoin &join() const { return *join_; }
 	OpDescriptor *desc() const { return desc_; }

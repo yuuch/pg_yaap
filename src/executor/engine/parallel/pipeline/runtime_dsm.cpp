@@ -235,5 +235,80 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	}
 }
 
+void
+RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
+{
+	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
+		!DsaPointerIsValid(ctx.control->buffer_state_root))
+		return;
+
+	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
+		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+	if (budget == nullptr)
+		return;
+
+	uint32_t empty_retries = 0;
+	while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
+	{
+		CHECK_FOR_INTERRUPTS();
+		uint64_t freed = 0;
+		const uint64_t target = std::max<uint64_t>(bytes, 8u * 1024u * 1024u);
+		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+		{
+			freed += buffer::YaapSharedSegmentArenaEvictPublished(
+				ctx.dsa,
+				budget,
+				ctx.control->large_shared_segment_arena_root,
+				&ctx.control->spill_fileset,
+				ctx.mcxt,
+				target);
+		}
+		if (freed < target && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+		{
+			freed += buffer::YaapSharedSegmentArenaEvictPublished(
+				ctx.dsa,
+				budget,
+				ctx.control->shared_segment_arena_root,
+				&ctx.control->spill_fileset,
+				ctx.mcxt,
+				target - freed);
+		}
+		if (freed > 0)
+		{
+			empty_retries = 0;
+			continue;
+		}
+		if (++empty_retries >= 100)
+		{
+			elog(ERROR,
+				 "pg_yaap: %s exceeds query memory limit (req=%llu res=%llu hard=%llu)",
+				 what != nullptr ? what : "runtime reservation",
+				 (unsigned long long) bytes,
+				 (unsigned long long) buffer::YaapBufferResidentBytes(budget),
+				 (unsigned long long) budget->hard_limit);
+		}
+		pg_usleep(200L);
+	}
+}
+
+void
+RuntimeReleaseExternalBytes(ExecCtx &ctx, uint64_t bytes)
+{
+	if (bytes == 0 || ctx.dsa == nullptr || ctx.control == nullptr ||
+		!DsaPointerIsValid(ctx.control->buffer_state_root))
+		return;
+
+	auto *budget = static_cast<buffer::YaapBufferSharedState *>(
+		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
+	if (budget != nullptr)
+		buffer::YaapBufferReleaseExternalBytes(budget, bytes);
+}
+
+bool
+RuntimeOverSoftMemoryLimit(const ExecCtx &ctx)
+{
+	return PipelineMemoryOverSoftLimit(ctx.dsa, ctx.control);
+}
+
 }
 }

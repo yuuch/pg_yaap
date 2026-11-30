@@ -1,5 +1,4 @@
 pg_yaap_sources += files(
-  'expr.cpp',
   'parallel/pipeline/pipeline_worker_main.cpp',
   'parallel/pipeline/pipeline_leader.cpp',
   'parallel/pipeline/physical_operator.cpp',
@@ -13,7 +12,7 @@ pg_yaap_sources += files(
   'parallel/pipeline/physical_seq_scan.cpp',
   'parallel/pipeline/physical_seq_scan_read_stream.cpp',
   'parallel/pipeline/physical_delim_scan.cpp',
-  'parallel/pipeline/columnar_filter.cpp',
+  'parallel/pipeline/filter_eval.cpp',
   'parallel/pipeline/physical_filter.cpp',
   'parallel/pipeline/physical_projection.cpp',
   'parallel/pipeline/physical_hash_aggregate.cpp',
@@ -39,13 +38,11 @@ pg_yaap_sources += files(
   'parallel/pipeline/yaap_opt_translator_exprs.cpp',
   'parallel/pipeline/yaap_opt_translator_nodes_scan_agg.cpp',
   'parallel/pipeline/yaap_opt_translator_nodes_join.cpp',
-  'core/parallel_dsa_bridge.cpp',
   'core/data_chunk_deform.cpp',
 )
 
 if pg_has_llvm
   pg_yaap_sources += files(
     'llvmjit_deform_datachunk.cpp',
-    'llvmjit_expr.cpp',
   )
 endif

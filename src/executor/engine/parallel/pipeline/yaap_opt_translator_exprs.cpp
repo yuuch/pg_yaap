@@ -70,6 +70,11 @@ TryParseInt64Const(const BoundConstantExpression *c, int64_t &out)
 {
 	if (c == nullptr || c->is_null)
 		return false;
+	if (c->has_int64_value)
+	{
+		out = c->int64_value;
+		return true;
+	}
 	const char *ptr = c->value.c_str();
 	char *end = nullptr;
 	errno = 0;
@@ -1439,8 +1444,6 @@ LowerNumericBinaryExpr(const BoundFunctionExpression *func,
 
 	if (is_mul)
 	{
-		if (lhs_const != nullptr && rhs_const != nullptr)
-			return false;
 		if (lhs_const != nullptr || rhs_const != nullptr)
 		{
 			const Expression *var_expr = lhs_const != nullptr ? rhs : lhs;
@@ -1472,8 +1475,6 @@ LowerNumericBinaryExpr(const BoundFunctionExpression *func,
 		return true;
 	}
 
-	if (lhs_const != nullptr && rhs_const != nullptr)
-		return false;
 	if (lhs_const != nullptr)
 	{
 		int8_t rhs_scale = 0;

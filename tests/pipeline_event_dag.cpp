@@ -22,10 +22,6 @@ extern "C" {
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/dsm_task_queue.hpp"
 #include "parallel/pipeline/meta_pipeline.hpp"
-#include "parallel/pipeline/physical_cross_product.hpp"
-#include "parallel/pipeline/physical_delim_scan.hpp"
-#include "parallel/pipeline/physical_hash_join.hpp"
-#include "parallel/pipeline/physical_hash_join_probe.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
@@ -144,11 +140,6 @@ namespace pg_yaap::pipeline {
 
 YaapTraceLocalState *g_yaap_trace_local = nullptr;
 void YaapTraceRecordInstantImpl(YaapTraceEventType, YaapTraceCategory, uint32_t, uint32_t, uint64_t) noexcept {}
-void PhysicalHashJoinProbe::InitializeHybrid(ExecCtx &, uint32_t) {}
-void PhysicalHashJoinProbe::ReleaseAfterConsumerRun(ExecCtx &) {}
-void PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &) {}
-void PhysicalCrossProduct::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &) {}
-void PhysicalMaterialize::ReleaseAfterConsumerRun(ExecCtx &) {}
 
 } /* namespace pg_yaap::pipeline */
 
@@ -580,6 +571,81 @@ static void TestDispatchPriorityFinalizeCombineRun() {
     assert(static_cast<TaskKind>(d2.kind) == TaskKind::RUN && d2.pipeline_id == 0);
 }
 
+static void TestConcurrentPartialWidthAndExclusiveGate() {
+    class ExclusiveMockOp final : public PhysicalOperator {
+    public:
+        ExclusiveMockOp(int *activated_count, int *released_count)
+            : PhysicalOperator(PhysicalOperatorType::FILTER),
+              activated_count_(activated_count),
+              released_count_(released_count) {}
+        bool RequiresExclusivePipelineRun() const override { return true; }
+        void ActivateOperatorRun(ExecCtx &, uint32_t) override { ++(*activated_count_); }
+        void ReleaseAfterConsumerRun(ExecCtx &) override { ++(*released_count_); }
+    private:
+        int *activated_count_;
+        int *released_count_;
+    };
+
+    TestArena arena(16, 4);
+    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    MetaPipelineBundle b;
+    MockSourceOp src1(1, false);
+    MockSourceOp src2(1, false);
+    MockSourceOp src_excl(2, true);
+    MockSinkOp sink0(4, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink1(4, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink2(4, {0, 0, false}, {0, 0, false}, true);
+    int activated = 0;
+    int released = 0;
+    ExclusiveMockOp excl_op(&activated, &released);
+
+    /* P0 (exclusive, 2 tasks), P1 (1 task), P2 (1 task).
+     * Reverse EventId scan sees P2 (1/4 workers), P1 (2/4 workers) -> both
+     * activate concurrently! P0 is exclusive while P1/P2 are running -> waits! */
+    auto p0 = std::make_unique<Pipeline>();
+    p0->id = 0; p0->source = &src_excl; p0->sink = &sink0; p0->ops.push_back(&excl_op);
+    auto p1 = std::make_unique<Pipeline>();
+    p1->id = 1; p1->source = &src1; p1->sink = &sink1;
+    auto p2 = std::make_unique<Pipeline>();
+    p2->id = 2; p2->source = &src2; p2->sink = &sink2;
+    PipelineDsmLookup<Pipeline> lookup(nullptr);
+    lookup.Register(0, p0.get());
+    lookup.Register(1, p1.get());
+    lookup.Register(2, p2.get());
+    b.pipelines.push_back(std::move(p0));
+    b.pipelines.push_back(std::move(p1));
+    b.pipelines.push_back(std::move(p2));
+
+    TaskScheduler::BuildEvents(b, leader_ctx);
+    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+
+    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    TaskScheduler sched(wctx, *arena.queue, lookup);
+    assert(sched.Advance());
+
+    /* Both P1 and P2 RUN tasks should be enqueued concurrently; P0 waits. */
+    TaskDescriptor d_a{}, d_b{}, d_none{};
+    assert(arena.queue->TryPop(&d_a));
+    assert(arena.queue->TryPop(&d_b));
+    assert(!arena.queue->TryPop(&d_none));
+    assert(activated == 0);
+
+    sched.CompleteTask(d_a.event_id);
+    sched.CompleteTask(d_b.event_id);
+    assert(sched.Advance());
+    assert(activated == 1);
+    assert(released == 0);
+
+    TaskDescriptor e0{}, e1{};
+    assert(arena.queue->TryPop(&e0) && e0.pipeline_id == 0);
+    assert(arena.queue->TryPop(&e1) && e1.pipeline_id == 0);
+    sched.CompleteTask(e0.event_id);
+    sched.CompleteTask(e1.event_id);
+    sched.Advance();
+    assert(released == 1);
+    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+}
+
 } /* namespace */
 
 int main() {
@@ -589,5 +655,6 @@ int main() {
     TestDiamondAndSmallQueueMultiprocess();
     TestAbortBlocksSuccessorRelease();
     TestDispatchPriorityFinalizeCombineRun();
+    TestConcurrentPartialWidthAndExclusiveGate();
     return 0;
 }

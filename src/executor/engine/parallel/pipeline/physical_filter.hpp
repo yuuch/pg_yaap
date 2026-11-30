@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/data_chunk.hpp"
+#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 
@@ -13,8 +14,7 @@ class FilterOperatorState final : public OperatorState {
 public:
 	bool initialized = false;
 	bool current_input_drained = false;
-	std::unique_ptr<PipelineChunk> filter_chunk;
-	uint8_t bool_values[FILTER_MAX_BOOL_REGS]{};
+	FilterEvalWorkspace eval_ws{};
 };
 
 class PhysicalFilter final : public PhysicalOperator {
@@ -46,6 +46,7 @@ public:
 	bool IsSink() const override { return false; }
 	bool IsPipelineBreaker() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return true; }
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;

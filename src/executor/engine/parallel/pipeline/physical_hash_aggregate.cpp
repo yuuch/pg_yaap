@@ -1367,9 +1367,11 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> update_rows;
 	uint16_t update_count = 0;
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	const uint16_t logical_n = in.logical_count();
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return;
 		uint32_t key = 0;
 		if (!EncodePerfectHashKey(local.layout, in, row_idx, &key) ||
@@ -1424,7 +1426,8 @@ SinkChunkSingleState(ExecCtx &ctx,
 {
 	Assert(IsSingleStateAggregate(local.layout));
 
-	if (in.count == 0)
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0)
 		return;
 
 	HashAggPartition &part = local.local_partitions[0];
@@ -1449,11 +1452,12 @@ SinkChunkSingleState(ExecCtx &ctx,
 
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> canonical_rows{};
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> row_indices;
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return;
-		row_indices[row_idx] = row_idx;
+		row_indices[s] = row_idx;
 	}
 
 	tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
@@ -1462,7 +1466,7 @@ SinkChunkSingleState(ExecCtx &ctx,
 	if (LayoutHasStringRef(local.layout))
 	{
 		const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.layout, in,
-			row_indices.data(), in.count);
+			row_indices.data(), logical_n);
 		while (!TupleDataCollectionHasSpaceForAppend(tdc, req_heap))
 		{
 			GrowLocalTdc(ctx, local.layout, local.layout_dp, part, req_heap);
@@ -1477,7 +1481,7 @@ SinkChunkSingleState(ExecCtx &ctx,
 		canonical_rows.data(),
 		in,
 		row_indices.data(),
-		in.count,
+		logical_n,
 		tdc);
 	SyncSegmentUsed(ctx, part, tdc);
 }
@@ -1797,9 +1801,11 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	std::array<AggregateHashTableBatchProbeInput, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_inputs;
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_results;
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	const uint16_t logical_n = in.logical_count();
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
 		hashes[row_idx] = HashGroup(local.layout, in, row_idx);
 		partitions[row_idx] = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
@@ -1809,9 +1815,12 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 	{
 		uint16_t count = 0;
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
 			if (partitions[row_idx] == part_idx)
 				rows[count++] = row_idx;
+		}
 		if (count == 0)
 			continue;
 
@@ -2740,7 +2749,8 @@ static SinkResultType
 SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
                        HashAggGlobalSinkState &global, PipelineChunk &in)
 {
-	if (in.count == 0)
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0)
 		return SinkResultType::NEED_MORE_INPUT;
 	if (!local.saw_distinct_input && global.payload != nullptr)
 	{
@@ -2768,9 +2778,10 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
 	uint16_t null_count = 0;
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
 		if (distinct_nulls[row_idx] != 0)
 		{
@@ -2810,8 +2821,9 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 			part_write[p] = offset;
 			offset += part_counts[p];
 		}
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
 		{
+			const uint16_t row_idx = in.physical_row(s);
 			const uint32_t p = partitions[row_idx];
 			if (p != UINT32_MAX)
 				probe_rows[part_write[p]++] = row_idx;
@@ -2832,8 +2844,9 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 		}
 		else
 		{
-			for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t row_idx = in.physical_row(s);
 				if (partitions[row_idx] == part_idx)
 					probe_rows[probe_count++] = row_idx;
 			}
@@ -2901,6 +2914,13 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<HashAggLocalSinkState &>(input.local_state);
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0)
+		return SinkResultType::NEED_MORE_INPUT;
+	if (in.has_any_dictionary())
+		in.materialize_dictionaries();
+	if (in.has_any_constant())
+		in.materialize_constants();
 	if (local.has_distinct_count)
 	{
 		if (local.layout->aggregate_count == 1)
@@ -2937,9 +2957,10 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
 	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
 		hashes[row_idx] = HashGroup(local.layout, in, row_idx);
 		const uint32_t p = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
@@ -2958,8 +2979,11 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 			part_write[p] = offset;
 			offset += part_counts[p];
 		}
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
 			probe_rows[part_write[partitions[row_idx]]++] = row_idx;
+		}
 	}
 
 	const uint64_t local_flush_budget = LocalPartitionFlushBudgetBytes(ctx, local.partition_count);
@@ -2976,8 +3000,9 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 		}
 		else
 		{
-			for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t row_idx = in.physical_row(s);
 				if (partitions[row_idx] != part_idx)
 					continue;
 				probe_rows[probe_count++] = row_idx;
@@ -4223,6 +4248,8 @@ PhysicalHashAggregate::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &o
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
+	if (in.is_encoded())
+		in.flatten();
 	out = in;
 	op_state.current_input_drained = out.count > 0;
 	return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT

@@ -90,65 +90,6 @@ LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 		 (reason != nullptr && reason[0] != '\0') ? reason : "");
 }
 
-static bool
-MatchPercentLikePattern(const char *lhs, uint32_t lhs_len,
-						  const char *pattern, uint32_t pattern_len)
-{
-	if (pattern == nullptr)
-		return false;
-	std::string_view text(lhs != nullptr ? lhs : "", lhs_len);
-	std::string_view spec(pattern, pattern_len);
-	if (spec.empty())
-		return text.empty();
-	if (spec == "%")
-		return true;
-
-	size_t text_pos = 0;
-	size_t pat_pos = 0;
-	const bool anchored_start = spec.front() != '%';
-	const bool anchored_end = spec.back() != '%';
-	bool first_token = true;
-
-	while (pat_pos < spec.size())
-	{
-		while (pat_pos < spec.size() && spec[pat_pos] == '%')
-			++pat_pos;
-		if (pat_pos >= spec.size())
-			return true;
-
-		const size_t next_pct = spec.find('%', pat_pos);
-		const std::string_view token = spec.substr(
-			pat_pos,
-			next_pct == std::string_view::npos ? spec.size() - pat_pos : next_pct - pat_pos);
-		if (token.empty())
-		{
-			pat_pos = next_pct;
-			continue;
-		}
-
-		if (first_token && anchored_start)
-		{
-			if (text.size() < token.size() || text.substr(0, token.size()) != token)
-				return false;
-			text_pos = token.size();
-		}
-		else
-		{
-			const size_t found = text.find(token, text_pos);
-			if (found == std::string_view::npos)
-				return false;
-			text_pos = found + token.size();
-		}
-		first_token = false;
-
-		if (next_pct == std::string_view::npos)
-			return !anchored_end || text_pos == text.size();
-		pat_pos = next_pct;
-	}
-
-	return !anchored_end || text_pos == text.size();
-}
-
 static SchemaDescriptor *
 ResolveSchemaDescriptor(dsa_area *dsa, dsa_pointer dp)
 {
@@ -189,386 +130,6 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
 
 	uint32 want = (uint32) std::min<uint64>(shared->total_blocks, (uint64) UINT32_MAX);
 	return (uint32) std::max(1, std::min(static_cast<int>(ExecutionWorkerCount(ctx)), (int) want));
-}
-
-/*
- * Inline single-row predicate evaluator. Reads from qual_chunk at row 0
- * (the qual deformer always writes there) using the dst_col resolved at
- * build time. NULL → false; QualKind::NONE → true short-circuits before
- * any deform happens (caller skips the qual deform entirely in that
- * case). Type dispatch is the same set as EvalTypedCompare's by-value
- * Datum path (DATEOID/INT4/INT8 × 6 ops); we read pre-decoded typed
- * values from the chunk so no Datum unpacking is needed here.
- */
-static inline const char *
-ResolveFilterConstPtr(const FilterStep &step, const char *string_consts)
-{
-	if (step.const_len == 0)
-		return "";
-	if (step.const_offset == UINT32_MAX)
-		return reinterpret_cast<const char *>(&step.const_value);
-	if (string_consts == nullptr)
-		return nullptr;
-	return string_consts + step.const_offset;
-}
-
-static inline uint16_t
-RequiredFilterBoolRegs(const FilterExprDesc *exprs, uint16_t n_exprs)
-{
-	uint16_t max_reg = 0;
-	for (uint16_t expr_idx = 0; expr_idx < n_exprs; ++expr_idx)
-		max_reg = std::max<uint16_t>(max_reg, static_cast<uint16_t>(exprs[expr_idx].output_bool_reg + 1));
-	return max_reg;
-}
-
-static inline bool
-EvalFilterStep(const FilterStep &step,
-	       const DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk,
-	       const char *string_consts,
-	       uint8_t *bool_values)
-
-
-{
-	bool result = false;
-		switch (step.op)
-		{
-			case FilterStepOp::INT32_CMP_CONST:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-					const int32_t r = static_cast<int32_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-			case FilterStepOp::INT64_CMP_CONST:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-					const int64_t r = static_cast<int64_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::INT32_CMP_VAR:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-				const int32_t r = filter_chunk.get_int32(step.right_idx, 0);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::INT64_CMP_VAR:
-		{
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				const int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-				const int64_t r = filter_chunk.get_int64(step.right_idx, 0);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: result = l <= r; break;
-					case QualOp::LT: result = l <  r; break;
-					case QualOp::EQ: result = l == r; break;
-					case QualOp::GE: result = l >= r; break;
-					case QualOp::GT: result = l >  r; break;
-					case QualOp::NE: result = l != r; break;
-				}
-			}
-			break;
-		}
-		case FilterStepOp::STRING_EQ_CONST:
-			case FilterStepOp::STRING_NE_CONST:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-					const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-					const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const bool eq = (lhs != nullptr || ref.len == 0) && rhs != nullptr &&
-					ref.len == step.const_len &&
-					(step.const_len == 0 || std::memcmp(lhs, rhs, step.const_len) == 0);
-				result = (step.op == FilterStepOp::STRING_EQ_CONST) ? eq : !eq;
-			}
-			break;
-		}
-			case FilterStepOp::STRING_PREFIX_LIKE:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-					const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				result = rhs != nullptr && ref.len >= step.const_len;
-					if (result && step.const_len != 0)
-					{
-						if (step.const_len <= sizeof(ref.prefix))
-							result = std::memcmp(&ref.prefix, rhs, step.const_len) == 0;
-						else
-						{
-							const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-							result = lhs != nullptr && std::memcmp(lhs, rhs, step.const_len) == 0;
-						}
-				}
-			}
-			break;
-		}
-			case FilterStepOp::STRING_CONTAINS_LIKE:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-					const char *rhs = ResolveFilterConstPtr(step, string_consts);
-					const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-					result = rhs != nullptr && lhs != nullptr && step.const_len <= ref.len;
-					if (result)
-					{
-						for (uint32_t start = 0; start + step.const_len <= ref.len; ++start)
-						{
-							if (std::memcmp(lhs + start, rhs, step.const_len) == 0)
-							{
-								result = true;
-								break;
-							}
-							result = false;
-						}
-					}
-				}
-				break;
-			}
-			case FilterStepOp::STRING_SQL_LIKE:
-			{
-				if (!filter_chunk.nulls[step.left_idx][0])
-				{
-					const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-					const char *rhs = ResolveFilterConstPtr(step, string_consts);
-					const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-					result = MatchPercentLikePattern(lhs, ref.len, rhs, step.const_len);
-				}
-				break;
-			}
-		case FilterStepOp::IS_NULL:
-			result = filter_chunk.nulls[step.left_idx][0] != 0;
-			break;
-		case FilterStepOp::IS_NOT_NULL:
-			result = filter_chunk.nulls[step.left_idx][0] == 0;
-			break;
-		case FilterStepOp::BOOL_AND:
-			result = bool_values[step.left_idx] && bool_values[step.right_idx];
-			break;
-		case FilterStepOp::BOOL_OR:
-			result = bool_values[step.left_idx] || bool_values[step.right_idx];
-			break;
-		case FilterStepOp::BOOL_NOT:
-			result = !bool_values[step.left_idx];
-			break;
-		default:
-			elog(ERROR, "pg_yaap: unsupported filter step op %u", static_cast<unsigned>(step.op));
-	}
-	bool_values[step.out_bool_reg] = result ? 1 : 0;
-	return result;
-}
-
-static inline bool
-IsSimpleFilterStep(const FilterExprDesc *exprs,
-		   uint16_t n_exprs,
-		   const FilterStep *steps,
-		   uint16_t n_steps,
-		   const FilterStep **simple_step)
-{
-	if (simple_step != nullptr)
-		*simple_step = nullptr;
-	if (exprs == nullptr || steps == nullptr || n_exprs != 1)
-		return false;
-	const FilterExprDesc &expr = exprs[0];
-	if (expr.n_steps != 1 || expr.first_step_idx >= n_steps)
-		return false;
-	const FilterStep &step = steps[expr.first_step_idx];
-	if (expr.output_bool_reg != step.out_bool_reg)
-		return false;
-	switch (step.op)
-	{
-		case FilterStepOp::INT32_CMP_CONST:
-		case FilterStepOp::INT64_CMP_CONST:
-		case FilterStepOp::INT32_CMP_VAR:
-		case FilterStepOp::INT64_CMP_VAR:
-		case FilterStepOp::STRING_EQ_CONST:
-		case FilterStepOp::STRING_NE_CONST:
-		case FilterStepOp::STRING_PREFIX_LIKE:
-		case FilterStepOp::STRING_CONTAINS_LIKE:
-		case FilterStepOp::STRING_SQL_LIKE:
-		case FilterStepOp::IS_NULL:
-		case FilterStepOp::IS_NOT_NULL:
-			if (simple_step != nullptr)
-				*simple_step = &step;
-			return true;
-		case FilterStepOp::BOOL_AND:
-		case FilterStepOp::BOOL_OR:
-		case FilterStepOp::BOOL_NOT:
-			return false;
-	}
-	return false;
-}
-
-static inline bool
-EvalSimpleFilterStep(const FilterStep &step,
-		     const DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk,
-		     const char *string_consts)
-{
-	switch (step.op)
-	{
-		case FilterStepOp::INT32_CMP_CONST:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-				const int32_t r = static_cast<int32_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: return l <= r;
-					case QualOp::LT: return l < r;
-					case QualOp::EQ: return l == r;
-					case QualOp::GE: return l >= r;
-					case QualOp::GT: return l > r;
-					case QualOp::NE: return l != r;
-				}
-			}
-			return false;
-		case FilterStepOp::INT64_CMP_CONST:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-				const int64_t r = static_cast<int64_t>(step.const_value);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: return l <= r;
-					case QualOp::LT: return l < r;
-					case QualOp::EQ: return l == r;
-					case QualOp::GE: return l >= r;
-					case QualOp::GT: return l > r;
-					case QualOp::NE: return l != r;
-				}
-			}
-			return false;
-		case FilterStepOp::INT32_CMP_VAR:
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				const int32_t l = filter_chunk.get_int32(step.left_idx, 0);
-				const int32_t r = filter_chunk.get_int32(step.right_idx, 0);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: return l <= r;
-					case QualOp::LT: return l < r;
-					case QualOp::EQ: return l == r;
-					case QualOp::GE: return l >= r;
-					case QualOp::GT: return l > r;
-					case QualOp::NE: return l != r;
-				}
-			}
-			return false;
-		case FilterStepOp::INT64_CMP_VAR:
-			if (!filter_chunk.nulls[step.left_idx][0] && !filter_chunk.nulls[step.right_idx][0])
-			{
-				const int64_t l = filter_chunk.get_int64(step.left_idx, 0);
-				const int64_t r = filter_chunk.get_int64(step.right_idx, 0);
-				switch (step.cmp_op)
-				{
-					case QualOp::LE: return l <= r;
-					case QualOp::LT: return l < r;
-					case QualOp::EQ: return l == r;
-					case QualOp::GE: return l >= r;
-					case QualOp::GT: return l > r;
-					case QualOp::NE: return l != r;
-				}
-			}
-			return false;
-		case FilterStepOp::STRING_EQ_CONST:
-		case FilterStepOp::STRING_NE_CONST:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const bool eq = (lhs != nullptr || ref.len == 0) && rhs != nullptr &&
-					ref.len == step.const_len &&
-					(step.const_len == 0 || std::memcmp(lhs, rhs, step.const_len) == 0);
-				return step.op == FilterStepOp::STRING_EQ_CONST ? eq : !eq;
-			}
-			return false;
-		case FilterStepOp::STRING_PREFIX_LIKE:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				if (rhs == nullptr || ref.len < step.const_len)
-					return false;
-				if (step.const_len == 0)
-					return true;
-				if (step.const_len <= sizeof(ref.prefix))
-					return std::memcmp(&ref.prefix, rhs, step.const_len) == 0;
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				return lhs != nullptr && std::memcmp(lhs, rhs, step.const_len) == 0;
-			}
-			return false;
-		case FilterStepOp::STRING_CONTAINS_LIKE:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				if (rhs == nullptr || lhs == nullptr || step.const_len > ref.len)
-					return false;
-				for (uint32_t start = 0; start + step.const_len <= ref.len; ++start)
-				{
-					if (std::memcmp(lhs + start, rhs, step.const_len) == 0)
-						return true;
-				}
-			}
-			return false;
-		case FilterStepOp::STRING_SQL_LIKE:
-			if (!filter_chunk.nulls[step.left_idx][0])
-			{
-				const VecStringRef ref = filter_chunk.get_string_ref(step.left_idx, 0);
-				const char *rhs = ResolveFilterConstPtr(step, string_consts);
-				const char *lhs = filter_chunk.get_string_ptr(step.left_idx, 0);
-				return MatchPercentLikePattern(lhs, ref.len, rhs, step.const_len);
-			}
-			return false;
-		case FilterStepOp::IS_NULL:
-			return filter_chunk.nulls[step.left_idx][0] != 0;
-		case FilterStepOp::IS_NOT_NULL:
-			return filter_chunk.nulls[step.left_idx][0] == 0;
-		case FilterStepOp::BOOL_AND:
-		case FilterStepOp::BOOL_OR:
-		case FilterStepOp::BOOL_NOT:
-			break;
-	}
-	return false;
 }
 
 /*
@@ -616,6 +177,28 @@ MapColumnToDeformKind(const ColumnSchema &col, DeformDecodeKind &out_kind)
 	}
 }
 
+static inline void *
+ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKind kind)
+{
+	switch (kind)
+	{
+		case ColumnDecodeKind::INT32_CHAR:
+		case ColumnDecodeKind::INT32_DATE:
+		case ColumnDecodeKind::INT32_INT4:
+			return static_cast<void *>(chunk.int32_columns[slot_idx]);
+		case ColumnDecodeKind::INT64_INT8:
+		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+			return static_cast<void *>(chunk.int64_columns[slot_idx]);
+		case ColumnDecodeKind::DOUBLE_FLOAT8:
+			return static_cast<void *>(chunk.double_columns[slot_idx]);
+		case ColumnDecodeKind::STRING_REF:
+			return static_cast<void *>(chunk.string_columns[slot_idx]);
+		default:
+			elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
+			     static_cast<unsigned>(kind));
+	}
+}
+
 /*
  * Build per-schema-column DeformBindings for the given output chunk.
  * Invariant: BuildDeformProgramFromSchema stamps target.dst_col with the
@@ -646,31 +229,150 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
-		void *data_head;
-		switch (col.decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-				data_head = static_cast<void *>(out.int32_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				data_head = static_cast<void *>(out.int64_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				data_head = static_cast<void *>(out.double_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				data_head = static_cast<void *>(out.string_columns[slot_idx]);
-				break;
-			default:
-				elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
-				     (unsigned) col.decode_kind);
-		}
-		bindings.columns_data[s]  = data_head;
+		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.decode_kind);
 		bindings.columns_nulls[s] = out.nulls[slot_idx];
 	}
+}
+
+static bool
+MapFilterInputToDeformKind(const FilterInputDesc &input,
+                           TupleDesc tupdesc,
+                           DeformDecodeKind &out_kind)
+{
+	if (input.attno <= 0)
+		return false;
+	switch (input.source_decode_kind)
+	{
+		case ColumnDecodeKind::INT32_CHAR:
+			out_kind = DeformDecodeKind::kBpchar1;
+			return true;
+		case ColumnDecodeKind::INT32_DATE:
+			out_kind = DeformDecodeKind::kDate32;
+			return true;
+		case ColumnDecodeKind::INT32_INT4:
+			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
+			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == INT2OID)
+				? DeformDecodeKind::kInt16
+				: DeformDecodeKind::kInt32;
+			return true;
+		case ColumnDecodeKind::INT64_INT8:
+			out_kind = DeformDecodeKind::kInt64;
+			return true;
+		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+			out_kind = DeformDecodeKind::kNumeric;
+			return true;
+		case ColumnDecodeKind::STRING_REF:
+			out_kind = DeformDecodeKind::kStringRef;
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
+                             const FilterInputDesc *filter_inputs,
+                             uint16_t n_filter_inputs,
+                             TupleDesc tupdesc,
+                             SeqScanLocalState &local)
+{
+	if (out_schema == nullptr || out_schema->n_columns == 0 ||
+	    filter_inputs == nullptr || n_filter_inputs == 0 ||
+	    n_filter_inputs > FILTER_MAX_INPUTS)
+		return false;
+
+	local.single_pass_deform_program.reset();
+	local.single_pass_extra_count = 0;
+
+	bool used_slots[kDataChunkMaxSlots]{};
+	const uint16_t n_proj = out_schema->n_columns;
+	if (n_proj > kMaxDeformTargets)
+		return false;
+
+	for (uint16_t s = 0; s < n_proj; ++s)
+	{
+		const ColumnSchema &col = out_schema->columns[s];
+		DeformDecodeKind kind;
+		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
+		    !MapColumnToDeformKind(col, kind))
+			return false;
+		used_slots[col.chunk_slot] = true;
+		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind);
+	}
+
+	uint16_t next_target_idx = n_proj;
+	for (uint16_t i = 0; i < n_filter_inputs; ++i)
+	{
+		const FilterInputDesc &fi = filter_inputs[i];
+		local.single_pass_filter_inputs[i] = fi;
+
+		int matched_slot = -1;
+		for (uint16_t s = 0; s < n_proj; ++s)
+		{
+			const ColumnSchema &col = out_schema->columns[s];
+			if (col.src_attno == fi.attno && col.decode_kind == fi.source_decode_kind)
+			{
+				matched_slot = col.chunk_slot;
+				break;
+			}
+		}
+		if (matched_slot >= 0)
+		{
+			local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(matched_slot);
+			continue;
+		}
+
+		if (next_target_idx >= kMaxDeformTargets)
+			return false;
+
+		int free_slot = -1;
+		for (uint16_t slot = 0; slot < kDataChunkMaxSlots; ++slot)
+		{
+			if (!used_slots[slot])
+			{
+				free_slot = static_cast<int>(slot);
+				used_slots[slot] = true;
+				break;
+			}
+		}
+		if (free_slot < 0)
+			return false;
+
+		DeformDecodeKind kind;
+		if (!MapFilterInputToDeformKind(fi, tupdesc, kind))
+			return false;
+		local.single_pass_deform_program.add_target(
+			(int) fi.attno - 1, (int) next_target_idx, kind);
+		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
+			SeqScanLocalState::SinglePassExtraBinding{
+				static_cast<uint8_t>(free_slot),
+				fi.source_decode_kind
+			};
+		local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(free_slot);
+		++next_target_idx;
+	}
+
+	local.single_pass_deform_program.finalize();
+	return true;
+}
+
+static inline void
+BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
+                              const SeqScanLocalState &local,
+                              PipelineChunk &out,
+                              DeformBindings &bindings)
+{
+	BuildDeformBindings(out_schema, out, bindings);
+	const uint16_t base = out_schema->n_columns;
+	for (uint16_t i = 0; i < local.single_pass_extra_count; ++i)
+	{
+		const auto &extra = local.single_pass_extra_bindings[i];
+		const uint16_t target_idx = base + i;
+		bindings.columns_data[target_idx] =
+			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.decode_kind);
+		bindings.columns_nulls[target_idx] = out.nulls[extra.chunk_slot];
+	}
+	bindings.ncolumns = static_cast<uint16_t>(base + local.single_pass_extra_count);
 }
 
 /*
@@ -891,9 +593,9 @@ EnsureSeqScanPageLoaded(SeqScanLocalState &local, ExecCtx &ctx)
 	}
 }
 
-/* Build filter-side DeformBindings against per-input scratch slots. The
- * filter deformer writes one row at index 0; duplicate-column predicates share
- * the same dst_col so each published input maps to one binding slot. */
+/* Build filter-side DeformBindings against per-input scratch slots using
+ * `source_decode_kind` so physical deform stride matches `BuildFilterDeformProgram`
+ * across multi-row page batches (`filter_eval` promotes to `decode_kind` on read). */
 static inline void
 BuildFilterDeformBindings(const FilterInputDesc *inputs,
 			         uint16_t n_inputs,
@@ -902,30 +604,79 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 {
 	bindings.ncolumns = n_inputs;
 	bindings.owner_chunk = &qchunk;
-	for (uint8_t i = 0; i < bindings.ncolumns; ++i)
+	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
+		const uint8_t dst = inputs[i].dst_col;
 		void *data_head = nullptr;
-		switch (inputs[i].decode_kind)
+		switch (inputs[i].source_decode_kind)
 		{
 			case ColumnDecodeKind::INT32_CHAR:
 			case ColumnDecodeKind::INT32_DATE:
 			case ColumnDecodeKind::INT32_INT4:
-				data_head = static_cast<void *>(qchunk.int32_columns[i]);
+				data_head = static_cast<void *>(qchunk.int32_columns[dst]);
 				break;
 			case ColumnDecodeKind::INT64_INT8:
 			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				data_head = static_cast<void *>(qchunk.int64_columns[i]);
+				data_head = static_cast<void *>(qchunk.int64_columns[dst]);
 				break;
 			case ColumnDecodeKind::STRING_REF:
-				data_head = static_cast<void *>(qchunk.string_columns[i]);
+				data_head = static_cast<void *>(qchunk.string_columns[dst]);
 				break;
 			default:
-				elog(ERROR, "pg_yaap: qual decode kind=%u unsupported",
-				     (unsigned) inputs[i].decode_kind);
+				elog(ERROR, "pg_yaap: qual source_decode_kind=%u unsupported",
+				     static_cast<unsigned>(inputs[i].source_decode_kind));
 		}
-		bindings.columns_data[i]  = data_head;
-		bindings.columns_nulls[i] = qchunk.nulls[i];
+		bindings.columns_data[dst]  = data_head;
+		bindings.columns_nulls[dst] = qchunk.nulls[dst];
 	}
+}
+
+static inline bool
+PassesSeqScanRuntimeFilters(HeapTupleData &tuple, SeqScanLocalState &local)
+{
+	if (local.n_active_runtime_filters == 0)
+		return true;
+	const bool has_nulls = (tuple.t_data->t_infomask & HEAP_HASNULL) != 0;
+	const uint32_t tup_natts = HeapTupleHeaderGetNatts(tuple.t_data);
+	const char *tup_base = reinterpret_cast<const char *>(tuple.t_data) + tuple.t_data->t_hoff;
+	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
+	{
+		const auto &af = local.active_runtime_filters[rfi];
+		int64_t key_val = 0;
+		if (likely(!has_nulls && af.attcacheoff >= 0 && af.attno <= tup_natts))
+		{
+			if (af.is_int64)
+			{
+				std::memcpy(&key_val, tup_base + af.attcacheoff, sizeof(int64_t));
+			}
+			else
+			{
+				int32_t v32;
+				std::memcpy(&v32, tup_base + af.attcacheoff, sizeof(int32_t));
+				key_val = static_cast<int64_t>(v32);
+			}
+		}
+		else
+		{
+			bool isnull = false;
+			Datum d = heap_getattr(&tuple, af.attno, local.scan_tupdesc, &isnull);
+			if (isnull)
+				return false;
+			key_val = af.is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
+		}
+		if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
+			return false;
+		if (af.bloom_usable)
+		{
+			const uint64_t h = RuntimeFilterHashKey(key_val);
+			const uint32_t idx = static_cast<uint32_t>(h >> 32) & af.word_mask;
+			const uint64_t mask = RuntimeFilterWordMask(h);
+			const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[idx]);
+			if ((word & mask) != mask)
+				return false;
+		}
+	}
+	return true;
 }
 
 } // namespace
@@ -1017,8 +768,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		local.filter_string_consts_cache = DsaPointerIsValid(filter_string_consts_dp_)
 			? static_cast<const char *>(dsa_get_address(global.dsa, filter_string_consts_dp_))
 			: nullptr;
-		local.required_bool_regs_cache = local.filter_exprs_cache != nullptr ?
-			RequiredFilterBoolRegs(local.filter_exprs_cache, n_filter_exprs_) : 0;
 		if (n_filter_inputs_ > 0 && local.filter_inputs_cache == nullptr)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_inputs_dp not published");
 		if (n_filter_exprs_ > 0 && local.filter_exprs_cache == nullptr)
@@ -1028,16 +777,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		if (filter_bool_regs_ > FILTER_MAX_BOOL_REGS)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan filter bool register overflow (%u)",
 			     static_cast<unsigned>(filter_bool_regs_));
-		local.simple_filter_step_cache = nullptr;
-		if (n_filter_exprs_ > 0 && local.filter_exprs_cache != nullptr &&
-			local.filter_steps_cache != nullptr)
-		{
-			IsSimpleFilterStep(local.filter_exprs_cache,
-			                   n_filter_exprs_,
-			                   local.filter_steps_cache,
-			                   n_filter_steps_,
-			                   &local.simple_filter_step_cache);
-		}
 		local.n_active_runtime_filters = 0;
 		local.runtime_filter_empty_shortcircuit = false;
 		for (uint8_t rfi = 0; rfi < n_runtime_filters_ && rfi < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++rfi)
@@ -1090,8 +829,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	FilterExprDesc *filter_exprs = local.filter_exprs_cache;
 	FilterStep *filter_steps = local.filter_steps_cache;
 	const char *filter_string_consts = local.filter_string_consts_cache;
-	const uint16_t required_bool_regs = local.required_bool_regs_cache;
-	const FilterStep *simple_filter_step = local.simple_filter_step_cache;
 
 	(void) ctx;
 
@@ -1156,15 +893,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					local.filter_deform_program))
 				ereport(ERROR,
 				        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
-			local.filter_uses_string_arena = false;
-			for (int target_idx = 0; target_idx < local.filter_deform_program.ntargets; ++target_idx)
-			{
-				if (local.filter_deform_program.targets[target_idx].decode_kind == DeformDecodeKind::kStringRef)
-				{
-					local.filter_uses_string_arena = true;
-					break;
-				}
-			}
 			local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
 				new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
 			local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
@@ -1216,7 +944,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, *local.filter_chunk, filter_bindings);
 	DeformBindings proj_bindings;
 	BuildDeformBindings(out_schema, out, proj_bindings);
-	const bool use_simple_filter = has_filter && simple_filter_step != nullptr;
 
 	uint32_t tuple_checks = 0;
 	const bool zero_col_output = (out_schema->n_columns == 0 || local.proj_deformer == nullptr);
@@ -1243,11 +970,93 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			out.count = static_cast<uint16_t>(out.count + take);
 		}
 	}
+	else if (local.use_single_pass_deform && has_filter && !zero_col_output &&
+	         local.single_pass_deformer != nullptr && out.count == 0)
+	{
+		DeformBindings single_pass_bindings;
+		BuildSinglePassDeformBindings(out_schema, local, out, single_pass_bindings);
+		while (out.count == 0)
+		{
+			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+			{
+				if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 15u))
+				{
+					ReleaseSeqScanPage(local);
+					break;
+				}
+				if (!EnsureSeqScanPageLoaded(local, ctx))
+				{
+					local.exhausted = true;
+					break;
+				}
+
+				const uint32_t avail = static_cast<uint32_t>(
+					local.scan_desc->rs_ntuples - local.page_visible_index);
+				const uint32_t room = static_cast<uint32_t>(
+					PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+				const uint32_t take = std::min(avail, room);
+				Page page = BufferGetPage(local.scan_desc->rs_cbuf);
+				const Oid table_oid = RelationGetRelid(local.scan_desc->rs_base.rs_rd);
+				const BlockNumber blkno = local.scan_desc->rs_cblock;
+				for (uint32_t b = 0; b < take; ++b)
+				{
+					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
+					ItemId lpp = PageGetItemId(page, offnum);
+					HeapTupleData tuple;
+					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (tuple.t_data == nullptr)
+						continue;
+					if (local.n_active_runtime_filters > 0)
+					{
+						tuple.t_len = ItemIdGetLength(lpp);
+						tuple.t_tableOid = table_oid;
+						ItemPointerSet(&(tuple.t_self), blkno, offnum);
+						if (!PassesSeqScanRuntimeFilters(tuple, local))
+							continue;
+					}
+					const uint16_t row = out.count++;
+					local.single_pass_deformer->deform_tuple_header(
+						tuple.t_data, row, single_pass_bindings);
+				}
+			}
+
+			if (out.count == 0)
+				break;
+
+			uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+			const uint16_t surviving_n = EvalFilterProgramVectorized(
+				local.single_pass_filter_inputs,
+				n_filter_inputs_,
+				FilterInputSlotMode::SCRATCH_INPUT_INDEX,
+				filter_exprs,
+				n_filter_exprs_,
+				filter_steps,
+				n_filter_steps_,
+				filter_string_consts,
+				out,
+				local.filter_eval_ws,
+				surviving_ids);
+			if (surviving_n == 0)
+			{
+				out.reset_lightweight();
+				if (local.exhausted)
+					break;
+				continue;
+			}
+			if (surviving_n < out.count)
+			{
+				out.has_selection = true;
+				out.sel.count = surviving_n;
+				std::memcpy(out.sel.row_ids, surviving_ids, surviving_n * sizeof(uint16_t));
+			}
+			break;
+		}
+	}
 	else
 	{
 		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 		{
-			if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 1023u))
+			if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 15u))
 			{
 				ReleaseSeqScanPage(local);
 				break;
@@ -1258,126 +1067,151 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				break;
 			}
 
-			OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
+			const uint32_t avail = static_cast<uint32_t>(
+				local.scan_desc->rs_ntuples - local.page_visible_index);
+			const uint32_t room = static_cast<uint32_t>(
+				PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+			const uint32_t take = std::min(avail, room);
 			Page page = BufferGetPage(local.scan_desc->rs_cbuf);
-			ItemId lpp = PageGetItemId(page, offnum);
-			HeapTupleData tuple;
-			tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
-			tuple.t_len = ItemIdGetLength(lpp);
-			tuple.t_tableOid = RelationGetRelid(local.scan_desc->rs_base.rs_rd);
-			ItemPointerSet(&(tuple.t_self), local.scan_desc->rs_cblock, offnum);
+			const Oid table_oid = RelationGetRelid(local.scan_desc->rs_base.rs_rd);
+			const BlockNumber blkno = local.scan_desc->rs_cblock;
 
-			if (tuple.t_data == nullptr)
-				continue;
-
-			/* Runtime HashJoin Bloom + Min/Max filter pushdown: reject non-matching
-			 * probe keys using a single fixed-offset tuple read before running
-			 * filter_deformer, proj_deformer, or downstream hash-join probes. */
-			if (local.n_active_runtime_filters > 0)
+			if (!has_filter)
 			{
-				const bool has_nulls = (tuple.t_data->t_infomask & HEAP_HASNULL) != 0;
-				const uint32_t tup_natts = HeapTupleHeaderGetNatts(tuple.t_data);
-				const char *tup_base = reinterpret_cast<const char *>(tuple.t_data) + tuple.t_data->t_hoff;
-				bool rf_pass = true;
-				for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
+				for (uint32_t b = 0; b < take; ++b)
 				{
-					const auto &af = local.active_runtime_filters[rfi];
-					int64_t key_val = 0;
-					if (likely(!has_nulls && af.attcacheoff >= 0 && af.attno <= tup_natts))
+					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
+					ItemId lpp = PageGetItemId(page, offnum);
+					HeapTupleData tuple;
+					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (tuple.t_data == nullptr)
+						continue;
+					tuple.t_len = ItemIdGetLength(lpp);
+					tuple.t_tableOid = table_oid;
+					ItemPointerSet(&(tuple.t_self), blkno, offnum);
+					if (!PassesSeqScanRuntimeFilters(tuple, local))
+						continue;
+					if (zero_col_output)
+						out.count++;
+					else
+						AppendProjectedTupleViaDeformer(out, &tuple, proj_bindings, local);
+				}
+			}
+			else
+			{
+				HeapTupleHeader cand_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				uint16_t cand_n = 0;
+				for (uint32_t b = 0; b < take; ++b)
+				{
+					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
+					ItemId lpp = PageGetItemId(page, offnum);
+					HeapTupleData tuple;
+					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (tuple.t_data == nullptr)
+						continue;
+					if (local.n_active_runtime_filters > 0)
 					{
-						if (af.is_int64)
+						tuple.t_len = ItemIdGetLength(lpp);
+						tuple.t_tableOid = table_oid;
+						ItemPointerSet(&(tuple.t_self), blkno, offnum);
+						if (!PassesSeqScanRuntimeFilters(tuple, local))
+							continue;
+					}
+					cand_hdrs[cand_n++] = tuple.t_data;
+				}
+				if (cand_n == 0)
+					continue;
+
+				/* Vectorized page-batch filter evaluation:
+				 * 1) Deform filter attributes for all page candidates in one tight pass
+				 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
+				 * 3) Deform projected columns strictly for surviving tuples */
+				local.filter_chunk->reset_lightweight();
+				for (uint16_t c = 0; c < cand_n; ++c)
+					local.filter_deformer->deform_tuple_header(cand_hdrs[c], c, filter_bindings);
+				local.filter_chunk->count = cand_n;
+
+				uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const uint16_t surviving_n = EvalFilterProgramVectorized(
+					filter_inputs,
+					n_filter_inputs_,
+					FilterInputSlotMode::SCRATCH_INPUT_INDEX,
+					filter_exprs,
+					n_filter_exprs_,
+					filter_steps,
+					n_filter_steps_,
+					filter_string_consts,
+					*local.filter_chunk,
+					local.filter_eval_ws,
+					surviving_ids);
+
+				local.adaptive_eval_rows += cand_n;
+				local.adaptive_pass_rows += surviving_n;
+				if (!local.adaptive_decision_made && local.adaptive_eval_rows >= 512u)
+				{
+					local.adaptive_decision_made = true;
+					if (!zero_col_output && local.proj_deformer != nullptr &&
+					    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
+					    static_cast<uint64_t>(local.adaptive_eval_rows) * 60ull &&
+					    BuildSinglePassDeformProgram(
+					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, local))
+					{
+						local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
+							local.scan_tupdesc, &local.single_pass_deform_program);
+						bool single_jit_compiled = false;
+						const char *single_jit_reason = nullptr;
+#ifdef USE_LLVM
+						if (SeqScanJitDeformEnabled(ctx))
 						{
-							std::memcpy(&key_val, tup_base + af.attcacheoff, sizeof(int64_t));
+							JitDeformFunc fn = nullptr;
+							JitContext   *jc = nullptr;
+							const char   *err = nullptr;
+							if (pg_yaap_try_compile_jit_deform_to_datachunk(
+							        local.scan_tupdesc,
+							        &local.single_pass_deform_program,
+							        &fn, &jc, &err) &&
+							    fn != nullptr)
+							{
+								single_jit_compiled = true;
+								local.single_pass_jit_func = fn;
+								local.single_pass_jit_context = jc;
+								local.single_pass_deformer->set_jit_func(fn);
+								if (jc != nullptr)
+									pg_yaap_register_llvm_jit_context(jc);
+							}
+							else
+								single_jit_reason = (err != nullptr && err[0] != '\0')
+									? err : "compile returned false without failure reason";
 						}
 						else
-						{
-							int32_t v32;
-							std::memcpy(&v32, tup_base + af.attcacheoff, sizeof(int32_t));
-							key_val = static_cast<int64_t>(v32);
-						}
-					}
-					else
-					{
-						bool isnull = false;
-						Datum d = heap_getattr(&tuple, af.attno, local.scan_tupdesc, &isnull);
-						if (isnull)
-						{
-							rf_pass = false;
-							break;
-						}
-						key_val = af.is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
-					}
-					if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
-					{
-						rf_pass = false;
-						break;
-					}
-					if (af.bloom_usable)
-					{
-						const uint64_t h = RuntimeFilterHashKey(key_val);
-						const uint32_t idx = static_cast<uint32_t>(h >> 32) & af.word_mask;
-						const uint64_t mask = RuntimeFilterWordMask(h);
-						const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[idx]);
-						if ((word & mask) != mask)
-						{
-							rf_pass = false;
-							break;
-						}
+							single_jit_reason = "disabled by pg_yaap.jit_deform";
+#endif
+						LogSeqScanDeformerJitDecision(ctx,
+						                              "single_pass",
+						                              local.single_pass_deform_program,
+						                              single_jit_compiled,
+						                              single_jit_reason);
+						local.use_single_pass_deform = true;
 					}
 				}
-				if (!rf_pass)
+
+				if (surviving_n == 0)
 					continue;
-			}
 
-			/* B.1 Option C: deform filter cols first (1-row scratch at row 0),
-			 * evaluate predicate inline; only on survival do we deform the
-			 * full projection at out.count and increment. Q1 rejects ~96.6%
-			 * of rows so the projection deform is short-circuited for the
-			 * vast majority of tuples. */
-			if (has_filter)
-			{
-				if (local.filter_uses_string_arena)
-					local.filter_chunk->string_arena.clear();
-				local.filter_deformer->deform_tuple_header(tuple.t_data, 0, filter_bindings);
-
-				bool pass;
-				if (use_simple_filter)
+				if (zero_col_output)
 				{
-					pass = EvalSimpleFilterStep(*simple_filter_step,
-						*local.filter_chunk,
-						filter_string_consts);
+					out.count = static_cast<uint16_t>(out.count + surviving_n);
 				}
 				else
 				{
-					pass = true;
-					if (required_bool_regs > 0)
-						std::memset(local.filter_bool_values, 0, required_bool_regs * sizeof(local.filter_bool_values[0]));
-					for (uint16_t expr_idx = 0; expr_idx < n_filter_exprs_; ++expr_idx)
+					for (uint16_t s = 0; s < surviving_n; ++s)
 					{
-						const FilterExprDesc &expr = filter_exprs[expr_idx];
-						const uint16_t expr_end = expr.first_step_idx + expr.n_steps;
-						if (expr_end > n_filter_steps_)
-							elog(ERROR, "pg_yaap: filter expression step range overflow");
-						for (uint16_t step_idx = expr.first_step_idx; step_idx < expr_end; ++step_idx)
-							EvalFilterStep(filter_steps[step_idx],
-								*local.filter_chunk,
-								filter_string_consts,
-								local.filter_bool_values);
-						if (expr.output_bool_reg >= filter_bool_regs_ ||
-						    !local.filter_bool_values[expr.output_bool_reg])
-						{
-							pass = false;
-							break;
-						}
+						const uint16_t dst_row = out.count++;
+						local.proj_deformer->deform_tuple_header(
+							cand_hdrs[surviving_ids[s]], dst_row, proj_bindings);
 					}
 				}
-				if (!pass)
-					continue;
 			}
-			if (zero_col_output)
-				out.count++;
-			else
-				AppendProjectedTupleViaDeformer(out, &tuple, proj_bindings, local);
 		}
 	}
 

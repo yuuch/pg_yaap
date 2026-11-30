@@ -14,12 +14,13 @@ extern "C" {
 
 #include <memory>
 
+#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/physical_seq_scan_read_stream.hpp"
 #include "core/data_chunk.hpp"
 #include "core/data_chunk_deform.hpp"
-#include "expr/expr.hpp"  /* pg_yaap_release_llvm_jit_context */
+#include "llvmjit_deform_datachunk.h"
 
 extern "C" {
 #include "jit/jit.h"  /* JitContext */
@@ -58,8 +59,6 @@ public:
 	FilterExprDesc  *filter_exprs_cache = nullptr;
 	FilterStep      *filter_steps_cache = nullptr;
 	const char      *filter_string_consts_cache = nullptr;
-	uint16_t         required_bool_regs_cache = 0;
-	const FilterStep *simple_filter_step_cache = nullptr;
 	SeqScanReadStreamState read_stream_state{};
 
 	struct ActiveRuntimeFilter {
@@ -95,12 +94,32 @@ public:
 	 * clauses in a tiny fixed array, so we cache the per-clause dst columns once
 	 * during build and then reuse them for every tuple. */
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk;
-	uint8_t                                filter_bool_values[FILTER_MAX_BOOL_REGS]{};
-	bool                                   filter_uses_string_arena = false;
+	FilterEvalWorkspace                    filter_eval_ws{};
 	JitContext                            *proj_jit_context = nullptr;
 	JitDeformFunc                          proj_jit_func = nullptr;
 	JitContext                            *filter_jit_context = nullptr;
 	JitDeformFunc                          filter_jit_func = nullptr;
+
+	/* Adaptive single-pass deform: when filter survival rate >= 60% after
+	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
+	 * one JIT deformer pass into `out`, run EvalFilterProgramVectorized once per
+	 * chunk, and emit a lazy SelectionVector (`out.sel`) instead of two-pass
+	 * deform. */
+	struct SinglePassExtraBinding {
+		uint8_t          chunk_slot = 0;
+		ColumnDecodeKind decode_kind = ColumnDecodeKind::NONE;
+	};
+	uint32_t                               adaptive_eval_rows = 0;
+	uint32_t                               adaptive_pass_rows = 0;
+	bool                                   adaptive_decision_made = false;
+	bool                                   use_single_pass_deform = false;
+	DeformProgram                          single_pass_deform_program{};
+	std::unique_ptr<DataChunkDeformer>     single_pass_deformer;
+	FilterInputDesc                        single_pass_filter_inputs[FILTER_MAX_INPUTS]{};
+	SinglePassExtraBinding                 single_pass_extra_bindings[FILTER_MAX_INPUTS]{};
+	uint16_t                               single_pass_extra_count = 0;
+	JitContext                            *single_pass_jit_context = nullptr;
+	JitDeformFunc                          single_pass_jit_func = nullptr;
 
 	~SeqScanLocalState()
 	{
@@ -116,6 +135,12 @@ public:
 			pg_yaap_release_llvm_jit_context(filter_jit_context);
 			filter_jit_context = nullptr;
 			filter_jit_func = nullptr;
+		}
+		if (single_pass_jit_context != nullptr)
+		{
+			pg_yaap_release_llvm_jit_context(single_pass_jit_context);
+			single_pass_jit_context = nullptr;
+			single_pass_jit_func = nullptr;
 		}
 #endif
 		if (scan_desc != nullptr)

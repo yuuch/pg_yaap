@@ -193,3 +193,14 @@ pipeline_event_dag_test = executable('pipeline_event_dag_test',
   cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
 test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
+
+data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
+  ['tests/data_chunk_vector_unit.cpp',
+   'src/executor/engine/parallel/pipeline/physical_operator.cpp',
+   'src/executor/engine/parallel/pipeline/meta_pipeline.cpp',
+   'src/executor/engine/parallel/pipeline/filter_eval.cpp',
+   'src/executor/engine/parallel/pipeline/physical_filter.cpp'],
+  include_directories: pg_yaap_inc,
+  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
+             '-include', 'pg_yaap_postgres.h'], install: false)
+test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)

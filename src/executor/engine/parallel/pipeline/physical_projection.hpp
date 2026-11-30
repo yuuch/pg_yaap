@@ -52,6 +52,7 @@ public:
 	bool IsSink() const override { return false; }
 	bool IsPipelineBreaker() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return true; }
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;

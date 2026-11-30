@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,11 @@ struct BooleanTest;
 }
 
 namespace yaap {
+
+class UnsupportedQueryException : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // Logical Operator Types supported
 enum class LogicalOperatorType {
@@ -137,9 +143,23 @@ public:
     bool is_null;
     uint32_t type_oid = 0;
     int32_t typmod = -1;
+    bool has_int64_value = false;
+    int64_t int64_value = 0;
+    bool has_float8_value = false;
+    double float8_value = 0.0;
+
     BoundConstantExpression(std::string value, bool is_null, uint32_t type_oid = 0, int32_t typmod = -1)
         : Expression(ExpressionType::BOUND_CONSTANT), value(std::move(value)), is_null(is_null),
           type_oid(type_oid), typmod(typmod) {}
+
+    std::unique_ptr<BoundConstantExpression> Clone() const {
+        auto copy = std::make_unique<BoundConstantExpression>(value, is_null, type_oid, typmod);
+        copy->has_int64_value = has_int64_value;
+        copy->int64_value = int64_value;
+        copy->has_float8_value = has_float8_value;
+        copy->float8_value = float8_value;
+        return copy;
+    }
 };
 
 class BoundFunctionExpression : public Expression {
