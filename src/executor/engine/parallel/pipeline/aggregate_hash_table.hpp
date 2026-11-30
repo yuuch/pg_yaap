@@ -357,7 +357,8 @@ void AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 										   uint32_t start_row,
 										   uint32_t count,
 										   const uint64_t *hashes,
-										   uint8_t *inserted_out = nullptr);
+										   uint8_t *inserted_out = nullptr,
+										   bool src_rows_known_unique = false);
 
 void AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 												dsa_area *dsa,
@@ -369,7 +370,8 @@ void AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 												const TupleDataCollection *src_tdc,
 												uint32_t start_row,
 												uint32_t count,
-												const uint64_t *hashes);
+												const uint64_t *hashes,
+												bool src_rows_known_unique = false);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

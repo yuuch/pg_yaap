@@ -4,6 +4,7 @@
 extern "C" {
 #include "miscadmin.h"
 #include "storage/ipc.h"
+#include "storage/spin.h"
 }
 
 #include <algorithm>
@@ -251,13 +252,23 @@ void CompletePair(ExecCtx &ctx, PhysicalHashJoinProbe &op, ProbeSourceGlobal &gl
 uint64_t AdmissionBudget(ExecCtx &ctx, ProbePayload *p) {
 	auto *budget = Budget(ctx);
 	uint64_t evictable = 0;
-	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, ctx.control->large_shared_segment_arena_root);
-	for (dsa_pointer dp = arena->first_segment_dp; DsaPointerIsValid(dp);) {
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-		if (pg_atomic_read_u32(&segment->state) == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-			pg_atomic_read_u32(&segment->readers) == 0 && DsaPointerIsValid(segment->payload_dp))
-			evictable += segment->capacity;
-		dp = segment->next_dp;
+	auto add_evictable = [&](dsa_pointer arena_dp) {
+		if (!DsaPointerIsValid(arena_dp))
+			return;
+		auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
+		if (arena == nullptr)
+			return;
+		for (dsa_pointer dp = arena->first_segment_dp; DsaPointerIsValid(dp);) {
+			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
+			if (pg_atomic_read_u32(&segment->state) == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
+				pg_atomic_read_u32(&segment->readers) == 0 && DsaPointerIsValid(segment->payload_dp))
+				evictable += segment->capacity;
+			dp = segment->next_dp;
+		}
+	};
+	if (ctx.control != nullptr) {
+		add_evictable(ctx.control->large_shared_segment_arena_root);
+		add_evictable(ctx.control->shared_segment_arena_root);
 	}
 	const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
 	const uint64_t fixed = resident > evictable ? resident - evictable : 0;
@@ -1232,8 +1243,16 @@ bool HybridLive(ExecCtx &ctx, ProbePayload *p) {
 	return !PipelineCancelRequested(ctx) && pg_atomic_read_u32(&p->abandoned) == 0;
 }
 
-void HybridPause() {
-	pg_usleep(1000L);
+void HybridPause(uint32_t &spins) {
+	if (spins < 64u) {
+		++spins;
+		pg_spin_delay();
+	} else if (spins < 256u) {
+		++spins;
+		pg_usleep(10L);
+	} else {
+		pg_usleep(100L);
+	}
 }
 
 void PrepareBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &state, dsa_pointer dp) {
@@ -1255,7 +1274,11 @@ void PrepareBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &sta
 		Acquire(ctx, op.join(), state.build_arena, segment, state.initial_spill, &state.initial_leases.back());
 	}
 	pg_atomic_fetch_add_u32(&batch->pinned_workers, 1);
-	while (pg_atomic_read_u32(&batch->pinned_workers) < p->participants && HybridLive(ctx, p)) HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->pinned_workers) < p->participants && HybridLive(ctx, p))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 	if (!HybridLive(ctx, p)) return;
 	uint32_t expected = 0;
@@ -1270,7 +1293,11 @@ void PrepareBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &sta
 		pg_write_barrier();
 		pg_atomic_write_u32(&batch->directory_ready, 2);
 	}
-	while (pg_atomic_read_u32(&batch->directory_ready) != 2 && HybridLive(ctx, p)) HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->directory_ready) != 2 && HybridLive(ctx, p))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 	while (HybridLive(ctx, p)) {
 		const uint32_t part = pg_atomic_fetch_add_u32(&batch->next_partition, 1);
@@ -1279,7 +1306,11 @@ void PrepareBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &sta
 		op.join().BuildBatchPartition(ctx, dp, part);
 	}
 	pg_atomic_fetch_add_u32(&batch->built_workers, 1);
-	while (pg_atomic_read_u32(&batch->built_workers) < p->participants && HybridLive(ctx, p)) HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->built_workers) < p->participants && HybridLive(ctx, p))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 }
 
@@ -1290,15 +1321,20 @@ void AdvanceBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &sta
 	 * for its assigned probe chains. Other workers may still be probing. */
 	if (!HashJoinScansBuildResults(op.join().join_mode())) {
 		pg_atomic_fetch_add_u32(&batch->probe_done, 1);
+		uint32_t spins = 0;
 		while (pg_atomic_read_u32(&batch->probe_done) < p->participants && HybridLive(ctx, p))
-			HybridPause();
+			HybridPause(spins);
 		pg_read_barrier();
 	}
 	if (!HybridLive(ctx, p)) return;
 	state.drain_local.reset();
 	state.ReleaseInitial();
 	pg_atomic_fetch_add_u32(&batch->released_workers, 1);
-	while (pg_atomic_read_u32(&batch->released_workers) < p->participants && HybridLive(ctx, p)) HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->released_workers) < p->participants && HybridLive(ctx, p))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 	if (!HybridLive(ctx, p)) return;
 	uint32_t expected = 0;
@@ -1319,7 +1355,11 @@ void AdvanceBatch(ExecCtx &ctx, PhysicalHashJoinProbe &op, HybridProbeState &sta
 		pg_write_barrier();
 		pg_atomic_write_u32(&batch->cleanup_state, 2);
 	}
-	while (pg_atomic_read_u32(&batch->cleanup_state) != 2 && HybridLive(ctx, p)) HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->cleanup_state) != 2 && HybridLive(ctx, p))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 	state.active_batch_dp = p->current_batch_dp;
 }
@@ -1609,9 +1649,12 @@ SourceResultType PhysicalHashJoinProbe::GetData(ExecCtx &ctx, PipelineChunk &out
 		pg_atomic_fetch_add_u32(&batch->probe_done, 1);
 		local.probe_barrier_published = true;
 	}
-	while (pg_atomic_read_u32(&batch->probe_done) < global.payload->participants &&
-		HybridLive(ctx, global.payload))
-		HybridPause();
+	{
+		uint32_t spins = 0;
+		while (pg_atomic_read_u32(&batch->probe_done) < global.payload->participants &&
+			HybridLive(ctx, global.payload))
+			HybridPause(spins);
+	}
 	pg_read_barrier();
 	if (!HybridLive(ctx, global.payload))
 		return SourceResultType::FINISHED;
@@ -1637,9 +1680,10 @@ SourceResultType PhysicalHashJoinProbe::GetData(ExecCtx &ctx, PipelineChunk &out
 		local.unmatched_barrier_published = true;
 	}
 	if (local.unmatched_barrier_published) {
+		uint32_t spins = 0;
 		while (pg_atomic_read_u32(&batch->unmatched_done) < global.payload->participants &&
 			HybridLive(ctx, global.payload))
-			HybridPause();
+			HybridPause(spins);
 		pg_read_barrier();
 	}
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
@@ -1692,8 +1736,9 @@ std::unique_ptr<OperatorState> PhysicalHashJoinProbe::GetOperatorState(ExecCtx &
 		PrepareBatch(ctx, *this, *state, p->initial_batch_dp);
 		if (DsaPointerIsValid(p->initial_batch_dp)) join_->SetProbeBatch(*state->stream_join, p->initial_batch_dp);
 		pg_atomic_fetch_add_u32(&p->prepared_workers, 1);
+		uint32_t spins = 0;
 		while (pg_atomic_read_u32(&p->prepared_workers) < p->participants && HybridLive(ctx, p))
-			HybridPause();
+			HybridPause(spins);
 		/* Atomic reads alone do not acquire preceding DSA writes on ARM. */
 		pg_read_barrier();
 	}
@@ -1775,8 +1820,9 @@ OperatorResultType PhysicalHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChu
 			pg_atomic_fetch_add_u32(&p->scan_done, 1);
 		}
 		if (!state.initial_scan_barrier_passed) {
+			uint32_t spins = 0;
 			while (pg_atomic_read_u32(&p->scan_done) < p->participants && HybridLive(ctx, p))
-				HybridPause();
+				HybridPause(spins);
 			pg_read_barrier();
 			state.initial_scan_barrier_passed = true;
 			if (HashJoinScansBuildResults(join_->join_mode())) {
@@ -1811,8 +1857,11 @@ OperatorResultType PhysicalHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChu
 					pg_atomic_fetch_add_u32(&p->initial_unmatched_done, 1);
 					state.initial_unmatched_worker_published = true;
 				}
-				while (pg_atomic_read_u32(&p->initial_unmatched_done) < p->participants && HybridLive(ctx, p))
-					HybridPause();
+				{
+					uint32_t spins = 0;
+					while (pg_atomic_read_u32(&p->initial_unmatched_done) < p->participants && HybridLive(ctx, p))
+						HybridPause(spins);
+				}
 				pg_read_barrier();
 				if (out.count > 0)
 					result = OperatorResultType::HAVE_MORE_OUTPUT;
@@ -1826,8 +1875,9 @@ OperatorResultType PhysicalHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChu
 				state.leases_released = true;
 				pg_atomic_fetch_add_u32(&p->released_workers, 1);
 			}
+			uint32_t spins = 0;
 			while (pg_atomic_read_u32(&p->released_workers) < p->participants && HybridLive(ctx, p))
-				HybridPause();
+				HybridPause(spins);
 			pg_read_barrier();
 		}
 		if (HybridLive(ctx, p)) {
@@ -1856,7 +1906,11 @@ OperatorResultType PhysicalHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChu
 				pg_write_barrier();
 				pg_atomic_write_u32(&p->drain_phase, 2);
 			}
-			while (pg_atomic_read_u32(&p->drain_phase) != 2 && HybridLive(ctx, p)) HybridPause();
+			{
+				uint32_t spins = 0;
+				while (pg_atomic_read_u32(&p->drain_phase) != 2 && HybridLive(ctx, p))
+					HybridPause(spins);
+			}
 			pg_read_barrier();
 			while (HybridLive(ctx, p)) {
 				if (!state.drain_local) {

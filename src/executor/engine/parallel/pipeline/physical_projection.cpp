@@ -551,6 +551,8 @@ ExecuteStep(const ProjectStep &raw_step,
 
 	const uint16_t count = out.count;
 	const bool dense = !out.has_selection;
+	const bool dense_arith = dense ||
+		(static_cast<uint32_t>(out.sel.count) * 4u >= static_cast<uint32_t>(count) * 3u);
 	uint8_t *const out_nulls = out.nulls[step.out_chunk_slot];
 
 	/* ---------------------------------------------------------------------
@@ -582,7 +584,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot);
-			if (dense && !in_place)
+			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);
 				const int64_t *__restrict in_ptr = input;
@@ -595,11 +597,25 @@ ExecuteStep(const ProjectStep &raw_step,
 						overflow |= __builtin_mul_overflow(in_ptr[row], c, &out_ptr[row]);
 					if (unlikely(overflow))
 					{
-						for (uint16_t row = 0; row < count; ++row)
+						bool active_overflow = dense;
+						if (!active_overflow)
 						{
-							if (out_nulls[row] == 0)
-								StoreWideOrInt64(out, step.out_chunk_slot, row,
-									WideIntFromInt64(in_ptr[row]) * WideIntFromInt64(c));
+							ForEachActiveRow(out, [&](uint16_t row) {
+								if (out_nulls[row] == 0)
+								{
+									int64_t tmp = 0;
+									if (__builtin_mul_overflow(in_ptr[row], c, &tmp))
+										active_overflow = true;
+								}
+							});
+						}
+						if (active_overflow)
+						{
+							ForEachActiveRow(out, [&](uint16_t row) {
+								if (out_nulls[row] == 0)
+									StoreWideOrInt64(out, step.out_chunk_slot, row,
+										WideIntFromInt64(in_ptr[row]) * WideIntFromInt64(c));
+							});
 						}
 					}
 				}
@@ -673,7 +689,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot ||
 			                       step.out_chunk_slot == step.in_b_chunk_slot);
-			if (dense && !in_place)
+			if (dense_arith && !in_place)
 			{
 				bool any_null = false;
 				PropagateBinaryNulls(out_nulls, left_nulls, right_nulls, count, any_null);
@@ -686,32 +702,56 @@ ExecuteStep(const ProjectStep &raw_step,
 					case ProjectOp::NUMERIC_MUL_VAR_VAR:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_mul_overflow(l_ptr[row], r_ptr[row], &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (!any_null || out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(l_ptr[row]) * WideIntFromInt64(r_ptr[row]));
 						break;
 					case ProjectOp::NUMERIC_ADD_VAR_VAR:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_add_overflow(l_ptr[row], r_ptr[row], &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (!any_null || out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(l_ptr[row]) + WideIntFromInt64(r_ptr[row]));
 						break;
 					case ProjectOp::NUMERIC_SUB_VAR_VAR:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_sub_overflow(l_ptr[row], r_ptr[row], &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (!any_null || out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(l_ptr[row]) - WideIntFromInt64(r_ptr[row]));
 						break;
 					default:
 						break;
+				}
+				if (unlikely(overflow))
+				{
+					bool active_overflow = dense;
+					if (!active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
+							if (!any_null || out_nulls[row] == 0)
+							{
+								int64_t tmp = 0;
+								bool ov = false;
+								switch (step.op)
+								{
+									case ProjectOp::NUMERIC_MUL_VAR_VAR: ov = __builtin_mul_overflow(l_ptr[row], r_ptr[row], &tmp); break;
+									case ProjectOp::NUMERIC_ADD_VAR_VAR: ov = __builtin_add_overflow(l_ptr[row], r_ptr[row], &tmp); break;
+									case ProjectOp::NUMERIC_SUB_VAR_VAR: ov = __builtin_sub_overflow(l_ptr[row], r_ptr[row], &tmp); break;
+									default: break;
+								}
+								active_overflow |= ov;
+							}
+						});
+					}
+					if (active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
+							if (!any_null || out_nulls[row] == 0)
+							{
+								NumericWideInt wres = WideIntFromInt64(0);
+								switch (step.op)
+								{
+									case ProjectOp::NUMERIC_MUL_VAR_VAR: wres = WideIntFromInt64(l_ptr[row]) * WideIntFromInt64(r_ptr[row]); break;
+									case ProjectOp::NUMERIC_ADD_VAR_VAR: wres = WideIntFromInt64(l_ptr[row]) + WideIntFromInt64(r_ptr[row]); break;
+									case ProjectOp::NUMERIC_SUB_VAR_VAR: wres = WideIntFromInt64(l_ptr[row]) - WideIntFromInt64(r_ptr[row]); break;
+									default: break;
+								}
+								StoreWideOrInt64(out, step.out_chunk_slot, row, wres);
+							}
+						});
+					}
 				}
 				return;
 			}
@@ -786,7 +826,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot);
-			if (dense && !in_place)
+			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);
 				if (step.op == ProjectOp::COPY_VAR)
@@ -803,32 +843,56 @@ ExecuteStep(const ProjectStep &raw_step,
 					case ProjectOp::NUMERIC_MUL_VAR_CONST:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_mul_overflow(in_ptr[row], c, &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(in_ptr[row]) * WideIntFromInt64(c));
 						break;
 					case ProjectOp::NUMERIC_ADD_VAR_CONST:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_add_overflow(in_ptr[row], c, &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(in_ptr[row]) + WideIntFromInt64(c));
 						break;
 					case ProjectOp::NUMERIC_SUB_VAR_CONST:
 						for (uint16_t row = 0; row < count; ++row)
 							overflow |= __builtin_sub_overflow(in_ptr[row], c, &out_ptr[row]);
-						if (unlikely(overflow))
-							for (uint16_t row = 0; row < count; ++row)
-								if (out_nulls[row] == 0)
-									StoreWideOrInt64(out, step.out_chunk_slot, row,
-										WideIntFromInt64(in_ptr[row]) - WideIntFromInt64(c));
 						break;
 					default:
 						break;
+				}
+				if (unlikely(overflow))
+				{
+					bool active_overflow = dense;
+					if (!active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
+							if (out_nulls[row] == 0)
+							{
+								int64_t tmp = 0;
+								bool ov = false;
+								switch (step.op)
+								{
+									case ProjectOp::NUMERIC_MUL_VAR_CONST: ov = __builtin_mul_overflow(in_ptr[row], c, &tmp); break;
+									case ProjectOp::NUMERIC_ADD_VAR_CONST: ov = __builtin_add_overflow(in_ptr[row], c, &tmp); break;
+									case ProjectOp::NUMERIC_SUB_VAR_CONST: ov = __builtin_sub_overflow(in_ptr[row], c, &tmp); break;
+									default: break;
+								}
+								active_overflow |= ov;
+							}
+						});
+					}
+					if (active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
+							if (out_nulls[row] == 0)
+							{
+								NumericWideInt wres = WideIntFromInt64(0);
+								switch (step.op)
+								{
+									case ProjectOp::NUMERIC_MUL_VAR_CONST: wres = WideIntFromInt64(in_ptr[row]) * WideIntFromInt64(c); break;
+									case ProjectOp::NUMERIC_ADD_VAR_CONST: wres = WideIntFromInt64(in_ptr[row]) + WideIntFromInt64(c); break;
+									case ProjectOp::NUMERIC_SUB_VAR_CONST: wres = WideIntFromInt64(in_ptr[row]) - WideIntFromInt64(c); break;
+									default: break;
+								}
+								StoreWideOrInt64(out, step.out_chunk_slot, row, wres);
+							}
+						});
+					}
 				}
 				return;
 			}
@@ -900,7 +964,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_b_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_b_chunk_slot);
-			if (dense && !in_place)
+			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);
 				const int64_t *__restrict in_ptr = input;
@@ -911,21 +975,38 @@ ExecuteStep(const ProjectStep &raw_step,
 				{
 					for (uint16_t row = 0; row < count; ++row)
 						overflow |= __builtin_sub_overflow(c, in_ptr[row], &out_ptr[row]);
-					if (unlikely(overflow))
-						for (uint16_t row = 0; row < count; ++row)
-							if (out_nulls[row] == 0)
-								StoreWideOrInt64(out, step.out_chunk_slot, row,
-									WideIntFromInt64(c) - WideIntFromInt64(in_ptr[row]));
 				}
 				else
 				{
 					for (uint16_t row = 0; row < count; ++row)
 						overflow |= __builtin_add_overflow(c, in_ptr[row], &out_ptr[row]);
-					if (unlikely(overflow))
-						for (uint16_t row = 0; row < count; ++row)
+				}
+				if (unlikely(overflow))
+				{
+					bool active_overflow = dense;
+					if (!active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
+							if (out_nulls[row] == 0)
+							{
+								int64_t tmp = 0;
+								const bool ov = (step.op == ProjectOp::NUMERIC_SUB_CONST_VAR)
+									? __builtin_sub_overflow(c, in_ptr[row], &tmp)
+									: __builtin_add_overflow(c, in_ptr[row], &tmp);
+								active_overflow |= ov;
+							}
+						});
+					}
+					if (active_overflow)
+					{
+						ForEachActiveRow(out, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
 								StoreWideOrInt64(out, step.out_chunk_slot, row,
-									WideIntFromInt64(c) + WideIntFromInt64(in_ptr[row]));
+									(step.op == ProjectOp::NUMERIC_SUB_CONST_VAR)
+										? (WideIntFromInt64(c) - WideIntFromInt64(in_ptr[row]))
+										: (WideIntFromInt64(c) + WideIntFromInt64(in_ptr[row])));
+						});
+					}
 				}
 				return;
 			}

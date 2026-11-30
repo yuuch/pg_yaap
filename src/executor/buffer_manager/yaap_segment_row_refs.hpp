@@ -23,6 +23,16 @@ struct YaapSegmentRowRefTable
 	uint32_t _pad;
 };
 
+struct YaapSegmentRowRefCache
+{
+	dsa_pointer cached_dir_dp = InvalidDsaPointer;
+	dsa_pointer *cached_dir = nullptr;
+	uint32_t cached_append_page = UINT32_MAX;
+	YaapSegmentRowRef *cached_append_ptr = nullptr;
+	uint32_t cached_read_page = UINT32_MAX;
+	const YaapSegmentRowRef *cached_read_ptr = nullptr;
+};
+
 dsa_pointer YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity);
 void YaapSegmentRowRefTableDestroy(dsa_area *dsa, dsa_pointer table_dp);
 
@@ -30,9 +40,19 @@ YaapSegmentRowRefId YaapSegmentRowRefAppend(dsa_area *dsa,
 										YaapSegmentRowRefTable *table,
 										const YaapSegmentRowRef &ref);
 
+YaapSegmentRowRefId YaapSegmentRowRefAppendCached(dsa_area *dsa,
+											  YaapSegmentRowRefTable *table,
+											  const YaapSegmentRowRef &ref,
+											  YaapSegmentRowRefCache &cache);
+
 const YaapSegmentRowRef *YaapSegmentRowRefGet(dsa_area *dsa,
 										  const YaapSegmentRowRefTable *table,
 										  YaapSegmentRowRefId ref_id);
+
+const YaapSegmentRowRef *YaapSegmentRowRefGetCached(dsa_area *dsa,
+												const YaapSegmentRowRefTable *table,
+												YaapSegmentRowRefId ref_id,
+												YaapSegmentRowRefCache &cache);
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

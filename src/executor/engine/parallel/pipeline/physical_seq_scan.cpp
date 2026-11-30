@@ -70,6 +70,16 @@ SeqScanJitDeformEnabled(const ExecCtx &ctx)
 		: pg_yaap_jit_deform;
 }
 
+static constexpr BlockNumber kMinBlocksForSeqScanJit = 32768;
+
+static inline bool
+ShouldCompileSeqScanJit(const ExecCtx &ctx, const SeqScanGlobalState &global)
+{
+	return SeqScanJitDeformEnabled(ctx) &&
+		global.shared != nullptr &&
+		global.shared->total_blocks >= kMinBlocksForSeqScanJit;
+}
+
 static void
 LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 							 const char *kind,
@@ -88,6 +98,69 @@ LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 		 compiled ? "on" : "off",
 		 (reason != nullptr && reason[0] != '\0') ? " reason=" : "",
 		 (reason != nullptr && reason[0] != '\0') ? reason : "");
+}
+
+static void
+TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
+                            const SeqScanGlobalState &global,
+                            TupleDesc tupdesc,
+                            const DeformProgram &program,
+                            DataChunkDeformer &deformer,
+                            JitDeformFunc &out_fn,
+                            JitDeformBatchFunc &out_batch_fn,
+                            JitContext *&out_ctx,
+                            const char *role_name)
+{
+	bool compiled = false;
+	const char *reason = nullptr;
+#ifdef USE_LLVM
+	if (ShouldCompileSeqScanJit(ctx, global))
+	{
+		JitDeformFunc      fn = nullptr;
+		JitDeformBatchFunc batch_fn = nullptr;
+		JitContext        *jc = nullptr;
+		const char        *err = nullptr;
+		if (pg_yaap_try_compile_jit_deform_to_datachunk(tupdesc,
+		                                                &program,
+		                                                &fn,
+		                                                &jc,
+		                                                &err,
+		                                                &batch_fn) &&
+		    fn != nullptr)
+		{
+			compiled = true;
+			out_fn = fn;
+			out_batch_fn = batch_fn;
+			out_ctx = jc;
+			deformer.set_jit_func(fn);
+			if (batch_fn != nullptr)
+				deformer.set_jit_batch_func(batch_fn);
+			if (jc != nullptr)
+				pg_yaap_register_llvm_jit_context(jc);
+		}
+		else
+		{
+			reason = (err != nullptr && err[0] != '\0')
+				? err : "compile returned false without failure reason";
+		}
+	}
+	else if (!SeqScanJitDeformEnabled(ctx))
+	{
+		reason = "disabled by pg_yaap.jit_deform";
+	}
+	else
+	{
+		reason = "skipped below kMinBlocksForSeqScanJit";
+	}
+#else
+	(void) global;
+	(void) tupdesc;
+	(void) deformer;
+	(void) out_fn;
+	(void) out_batch_fn;
+	(void) out_ctx;
+#endif
+	LogSeqScanDeformerJitDecision(ctx, role_name, program, compiled, reason);
 }
 
 static SchemaDescriptor *
@@ -376,30 +449,6 @@ BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
 }
 
 /*
- * Native + JIT deform path. Replaces the per-column heap_getattr loop
- * (which called nocachegetattr — Q1's dominant hot leaf at 16.7K samples
- * pre-B.1) with a single offset-walking deform that emits all targets
- * in one pass. The deformer dispatches to the JIT'd function if
- * proj_jit_func is set, else interprets. Caller is responsible for
- * having qual already evaluated and survived; out.count is incremented
- * here on append.
- */
-static inline void
-AppendProjectedTupleViaDeformer(PipelineChunk &out,
-                                  HeapTuple tuple,
-                                  const DeformBindings &bindings,
-                                  SeqScanLocalState &local)
-{
-	if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
-		elog(ERROR, "pg_yaap: SeqScan output chunk overflow before append");
-	uint16_t row = out.count++;
-
-	local.proj_deformer->deform_tuple_header(tuple->t_data, row, bindings);
-	if (out.count > PIPELINE_DEFAULT_CHUNK_SIZE)
-		elog(ERROR, "pg_yaap: SeqScan output chunk overflow after append");
-}
-
-/*
  * Build DeformProgram from SchemaDescriptor (projection side). Stamps
  * target.dst_col with the SCHEMA column index s, NOT chunk_slot —
  * matches the contract used by BuildDeformBindings above and consumed
@@ -632,51 +681,199 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 }
 
 static inline bool
-PassesSeqScanRuntimeFilters(HeapTupleData &tuple, SeqScanLocalState &local)
+ExtractRuntimeFilterKey(HeapTupleHeader hdr,
+                        OffsetNumber offnum,
+                        Page page,
+                        BlockNumber blkno,
+                        Oid table_oid,
+                        TupleDesc scan_tupdesc,
+                        uint16_t attno,
+                        int32_t attcacheoff,
+                        bool is_int64,
+                        int64_t &key_val)
 {
-	if (local.n_active_runtime_filters == 0)
-		return true;
-	const bool has_nulls = (tuple.t_data->t_infomask & HEAP_HASNULL) != 0;
-	const uint32_t tup_natts = HeapTupleHeaderGetNatts(tuple.t_data);
-	const char *tup_base = reinterpret_cast<const char *>(tuple.t_data) + tuple.t_data->t_hoff;
-	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
+	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
+	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
+	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
 	{
-		const auto &af = local.active_runtime_filters[rfi];
-		int64_t key_val = 0;
-		if (likely(!has_nulls && af.attcacheoff >= 0 && af.attno <= tup_natts))
+		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
+		if (is_int64)
 		{
-			if (af.is_int64)
-			{
-				std::memcpy(&key_val, tup_base + af.attcacheoff, sizeof(int64_t));
-			}
-			else
-			{
-				int32_t v32;
-				std::memcpy(&v32, tup_base + af.attcacheoff, sizeof(int32_t));
-				key_val = static_cast<int64_t>(v32);
-			}
+			std::memcpy(&key_val, tup_base + attcacheoff, sizeof(int64_t));
 		}
 		else
 		{
-			bool isnull = false;
-			Datum d = heap_getattr(&tuple, af.attno, local.scan_tupdesc, &isnull);
-			if (isnull)
-				return false;
-			key_val = af.is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
+			int32_t v32;
+			std::memcpy(&v32, tup_base + attcacheoff, sizeof(int32_t));
+			key_val = static_cast<int64_t>(v32);
 		}
-		if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
-			return false;
-		if (af.bloom_usable)
+		return true;
+	}
+	ItemId lpp = PageGetItemId(page, offnum);
+	HeapTupleData tuple;
+	tuple.t_data = hdr;
+	tuple.t_len = ItemIdGetLength(lpp);
+	tuple.t_tableOid = table_oid;
+	ItemPointerSet(&(tuple.t_self), blkno, offnum);
+	bool isnull = false;
+	Datum d = heap_getattr(&tuple, attno, scan_tupdesc, &isnull);
+	if (isnull)
+		return false;
+	key_val = is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
+	return true;
+}
+
+static uint16_t
+FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
+                                  uint16_t n,
+                                  Page page,
+                                  OffsetNumber *offnums,
+                                  BlockNumber blkno,
+                                  Oid table_oid,
+                                  SeqScanLocalState &local)
+{
+	if (n == 0 || local.n_active_runtime_filters == 0 || local.all_runtime_filters_disabled)
+		return n;
+
+	uint32_t word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint64_t word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint16_t cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
+
+	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters && n > 0; ++rfi)
+	{
+		auto &af = local.active_runtime_filters[rfi];
+		if (af.disabled)
+			continue;
+
+		if (af.decided && af.attcacheoff >= 0)
 		{
-			const uint64_t h = RuntimeFilterHashKey(key_val);
-			const uint32_t idx = static_cast<uint32_t>(h >> 32) & af.word_mask;
-			const uint64_t mask = RuntimeFilterWordMask(h);
-			const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[idx]);
-			if ((word & mask) != mask)
-				return false;
+			uint16_t out = 0;
+			if (!af.bloom_usable)
+			{
+				for (uint16_t i = 0; i < n; ++i)
+				{
+					HeapTupleHeader hdr = hdrs[i];
+					const OffsetNumber offnum = offnums[i];
+					int64_t key_val = 0;
+					if (!ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
+							local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
+						continue;
+					if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
+					{
+						hdrs[out] = hdr;
+						offnums[out] = offnum;
+						++out;
+					}
+				}
+				n = out;
+				continue;
+			}
+
+			uint16_t m = 0;
+			for (uint16_t i = 0; i < n; ++i)
+			{
+				int64_t key_val = 0;
+				if (!ExtractRuntimeFilterKey(hdrs[i], offnums[i], page, blkno, table_oid,
+						local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
+					continue;
+				if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
+					continue;
+				const uint64_t h = RuntimeFilterHashKey(key_val);
+				word_idxs[m] = static_cast<uint32_t>(h >> 32) & af.word_mask;
+				word_masks[m] = RuntimeFilterWordMask(h);
+				cand_pos[m] = i;
+				++m;
+			}
+
+			constexpr uint16_t kPrefetchDist = 8;
+			const uint16_t pre = std::min(kPrefetchDist, m);
+			for (uint16_t p = 0; p < pre; ++p)
+				__builtin_prefetch(&af.words[word_idxs[p]], 0, 0);
+			for (uint16_t k = 0; k < m; ++k)
+			{
+				if (k + kPrefetchDist < m)
+					__builtin_prefetch(&af.words[word_idxs[k + kPrefetchDist]], 0, 0);
+				const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[word_idxs[k]]);
+				if ((word & word_masks[k]) == word_masks[k])
+				{
+					const uint16_t pos = cand_pos[k];
+					hdrs[out] = hdrs[pos];
+					offnums[out] = offnums[pos];
+					++out;
+				}
+			}
+			n = out;
+			continue;
+		}
+
+		uint16_t out = 0;
+		for (uint16_t i = 0; i < n; ++i)
+		{
+			HeapTupleHeader hdr = hdrs[i];
+			const OffsetNumber offnum = offnums[i];
+			int64_t key_val = 0;
+			bool passed = ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
+				local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val);
+			if (passed && af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
+				passed = false;
+			if (passed && af.bloom_usable)
+			{
+				const uint64_t h = RuntimeFilterHashKey(key_val);
+				const uint32_t idx = static_cast<uint32_t>(h >> 32) & af.word_mask;
+				const uint64_t mask = RuntimeFilterWordMask(h);
+				const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[idx]);
+				if ((word & mask) != mask)
+					passed = false;
+			}
+			if (!af.decided)
+			{
+				++af.eval_rows;
+				if (passed)
+					++af.pass_rows;
+				if (af.eval_rows == 4096u)
+				{
+					af.decided = true;
+					if (static_cast<uint64_t>(af.pass_rows) * 100ull >
+					    static_cast<uint64_t>(af.eval_rows) * 85ull)
+						af.disabled = true;
+				}
+			}
+			if (passed)
+			{
+				hdrs[out] = hdr;
+				offnums[out] = offnum;
+				++out;
+			}
+			if (af.disabled)
+			{
+				const uint16_t rem = static_cast<uint16_t>(n - 1u - i);
+				if (rem > 0)
+				{
+					if (out != i + 1u)
+					{
+						std::memmove(&hdrs[out], &hdrs[i + 1u], rem * sizeof(HeapTupleHeader));
+						std::memmove(&offnums[out], &offnums[i + 1u], rem * sizeof(OffsetNumber));
+					}
+					out = static_cast<uint16_t>(out + rem);
+				}
+				break;
+			}
+		}
+		n = out;
+	}
+
+	bool all_disabled = true;
+	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
+	{
+		if (!local.active_runtime_filters[rfi].disabled)
+		{
+			all_disabled = false;
+			break;
 		}
 	}
-	return true;
+	if (all_disabled)
+		local.all_runtime_filters_disabled = true;
+	return n;
 }
 
 } // namespace
@@ -778,6 +975,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			elog(ERROR, "pg_yaap: PhysicalSeqScan filter bool register overflow (%u)",
 			     static_cast<unsigned>(filter_bool_regs_));
 		local.n_active_runtime_filters = 0;
+		local.all_runtime_filters_disabled = false;
 		local.runtime_filter_empty_shortcircuit = false;
 		for (uint8_t rfi = 0; rfi < n_runtime_filters_ && rfi < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++rfi)
 		{
@@ -807,9 +1005,32 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			af.attno = rf_desc.attno;
 			af.is_int64 = (rf_desc.decode_kind == ColumnDecodeKind::INT64_INT8);
 			const int16 expected_len = af.is_int64 ? 8 : 4;
-			af.attcacheoff = (cattr->attbyval && cattr->attlen == expected_len && cattr->attcacheoff >= 0)
-				? cattr->attcacheoff
-				: -1;
+			int32_t computed_off = -1;
+			if (cattr->attbyval && cattr->attlen == expected_len)
+			{
+				if (cattr->attcacheoff >= 0)
+				{
+					computed_off = cattr->attcacheoff;
+				}
+				else
+				{
+					int32_t off = 0;
+					bool ok = true;
+					for (int a = 0; a < rf_desc.attno - 1; ++a)
+					{
+						CompactAttribute *prev = TupleDescCompactAttr(local.scan_tupdesc, a);
+						if (prev->attlen <= 0)
+						{
+							ok = false;
+							break;
+						}
+						off = att_nominal_alignby(off, prev->attalignby) + prev->attlen;
+					}
+					if (ok)
+						computed_off = static_cast<int32_t>(att_nominal_alignby(off, cattr->attalignby));
+				}
+			}
+			af.attcacheoff = computed_off;
 			af.min_val = rf->min_val;
 			af.max_val = rf->max_val;
 			af.has_minmax = (rf->has_minmax != 0);
@@ -844,48 +1065,31 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	 */
 	if (!local.deform_programs_built)
 	{
+		const bool has_filter_tape = (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 && n_filter_steps_ > 0);
 		if (out_schema->n_columns > 0 && BuildProjDeformProgramFromSchema(out_schema, local.proj_deform_program))
 		{
 			local.proj_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
 			                                                           &local.proj_deform_program);
-			bool proj_jit_compiled = false;
-			const char *proj_jit_reason = nullptr;
-#ifdef USE_LLVM
-			if (SeqScanJitDeformEnabled(ctx))
+			if (!has_filter_tape)
 			{
-				JitDeformFunc fn = nullptr;
-				JitContext   *jc = nullptr;
-				const char   *err = nullptr;
-				if (pg_yaap_try_compile_jit_deform_to_datachunk(local.scan_tupdesc,
-				                                                    &local.proj_deform_program,
-				                                                    &fn, &jc, &err) &&
-				    fn != nullptr)
-				{
-					proj_jit_compiled    = true;
-					local.proj_jit_func    = fn;
-					local.proj_jit_context = jc;
-					local.proj_deformer->set_jit_func(fn);
-					if (jc != nullptr)
-						pg_yaap_register_llvm_jit_context(jc);
-				}
-				else
-					proj_jit_reason =
-						(err != nullptr && err[0] != '\0') ?
-						err : "compile returned false without failure reason";
+				TryAttachSeqScanJitDeformer(ctx,
+				                            global,
+				                            local.scan_tupdesc,
+				                            local.proj_deform_program,
+				                            *local.proj_deformer,
+				                            local.proj_jit_func,
+				                            local.proj_jit_batch_func,
+				                            local.proj_jit_context,
+				                            "projection");
 			}
-			else
-				proj_jit_reason = "disabled by pg_yaap.jit_deform";
-#endif
-			LogSeqScanDeformerJitDecision(ctx,
-										 "projection",
-										 local.proj_deform_program,
-										 proj_jit_compiled,
-										 proj_jit_reason);
 		}
 
 		/* Filter side: only built if a real predicate exists. Empty filter tapes
-		 * skip this entire block; the inner loop calls projection directly. */
-		if (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 && n_filter_steps_ > 0)
+		 * skip this entire block; the inner loop calls projection directly.
+		 * Both filter and projection JITs are deferred until the 512-row
+		 * adaptive decision so single-pass queries don't compile throwaway
+		 * LLVM functions and ultra-selective projections skip JIT. */
+		if (has_filter_tape)
 		{
 			if (!BuildFilterDeformProgram(filter_inputs,
 					n_filter_inputs_,
@@ -897,39 +1101,6 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
 			local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
 								    &local.filter_deform_program);
-			bool filter_jit_compiled = false;
-			const char *filter_jit_reason = nullptr;
-#ifdef USE_LLVM
-			if (SeqScanJitDeformEnabled(ctx))
-			{
-				JitDeformFunc fn = nullptr;
-				JitContext   *jc = nullptr;
-				const char   *err = nullptr;
-				if (pg_yaap_try_compile_jit_deform_to_datachunk(local.scan_tupdesc,
-				                                                    &local.filter_deform_program,
-				                                                    &fn, &jc, &err) &&
-				    fn != nullptr)
-				{
-					filter_jit_compiled    = true;
-					local.filter_jit_func    = fn;
-					local.filter_jit_context = jc;
-					local.filter_deformer->set_jit_func(fn);
-					if (jc != nullptr)
-						pg_yaap_register_llvm_jit_context(jc);
-				}
-				else
-					filter_jit_reason =
-						(err != nullptr && err[0] != '\0') ?
-						err : "compile returned false without failure reason";
-			}
-			else
-				filter_jit_reason = "disabled by pg_yaap.jit_deform";
-#endif
-			LogSeqScanDeformerJitDecision(ctx,
-										 "filter",
-										 local.filter_deform_program,
-										 filter_jit_compiled,
-										 filter_jit_reason);
 		}
 		local.deform_programs_built = true;
 	}
@@ -998,25 +1169,29 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				Page page = BufferGetPage(local.scan_desc->rs_cbuf);
 				const Oid table_oid = RelationGetRelid(local.scan_desc->rs_base.rs_rd);
 				const BlockNumber blkno = local.scan_desc->rs_cblock;
+				HeapTupleHeader batch_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				OffsetNumber batch_offs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				uint16_t batch_n = 0;
 				for (uint32_t b = 0; b < take; ++b)
 				{
 					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
 					ItemId lpp = PageGetItemId(page, offnum);
-					HeapTupleData tuple;
-					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
-					if (tuple.t_data == nullptr)
+					HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (hdr == nullptr)
 						continue;
-					if (local.n_active_runtime_filters > 0)
-					{
-						tuple.t_len = ItemIdGetLength(lpp);
-						tuple.t_tableOid = table_oid;
-						ItemPointerSet(&(tuple.t_self), blkno, offnum);
-						if (!PassesSeqScanRuntimeFilters(tuple, local))
-							continue;
-					}
-					const uint16_t row = out.count++;
-					local.single_pass_deformer->deform_tuple_header(
-						tuple.t_data, row, single_pass_bindings);
+					batch_hdrs[batch_n] = hdr;
+					batch_offs[batch_n] = offnum;
+					++batch_n;
+				}
+				if (batch_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+					batch_n = FilterPageHeadersByRuntimeFilters(
+						batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
+				if (batch_n > 0)
+				{
+					const uint16_t base_row = out.count;
+					local.single_pass_deformer->deform_tuple_headers_batch(
+						batch_hdrs, batch_n, base_row, single_pass_bindings);
+					out.count = static_cast<uint16_t>(base_row + batch_n);
 				}
 			}
 
@@ -1078,47 +1253,59 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 
 			if (!has_filter)
 			{
+				HeapTupleHeader batch_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				OffsetNumber batch_offs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				uint16_t batch_n = 0;
 				for (uint32_t b = 0; b < take; ++b)
 				{
 					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
 					ItemId lpp = PageGetItemId(page, offnum);
-					HeapTupleData tuple;
-					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
-					if (tuple.t_data == nullptr)
+					HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (hdr == nullptr)
 						continue;
-					tuple.t_len = ItemIdGetLength(lpp);
-					tuple.t_tableOid = table_oid;
-					ItemPointerSet(&(tuple.t_self), blkno, offnum);
-					if (!PassesSeqScanRuntimeFilters(tuple, local))
-						continue;
+					batch_hdrs[batch_n] = hdr;
+					batch_offs[batch_n] = offnum;
+					++batch_n;
+				}
+				if (batch_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+					batch_n = FilterPageHeadersByRuntimeFilters(
+						batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
+				if (batch_n > 0)
+				{
 					if (zero_col_output)
-						out.count++;
+					{
+						out.count = static_cast<uint16_t>(out.count + batch_n);
+					}
 					else
-						AppendProjectedTupleViaDeformer(out, &tuple, proj_bindings, local);
+					{
+						const uint16_t base_row = out.count;
+						if (base_row + batch_n > PIPELINE_DEFAULT_CHUNK_SIZE)
+							elog(ERROR, "pg_yaap: SeqScan output chunk overflow after batch deform");
+						local.proj_deformer->deform_tuple_headers_batch(
+							batch_hdrs, batch_n, base_row, proj_bindings);
+						out.count = static_cast<uint16_t>(base_row + batch_n);
+					}
 				}
 			}
 			else
 			{
 				HeapTupleHeader cand_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				OffsetNumber cand_offs[PIPELINE_DEFAULT_CHUNK_SIZE];
 				uint16_t cand_n = 0;
 				for (uint32_t b = 0; b < take; ++b)
 				{
 					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
 					ItemId lpp = PageGetItemId(page, offnum);
-					HeapTupleData tuple;
-					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
-					if (tuple.t_data == nullptr)
+					HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (hdr == nullptr)
 						continue;
-					if (local.n_active_runtime_filters > 0)
-					{
-						tuple.t_len = ItemIdGetLength(lpp);
-						tuple.t_tableOid = table_oid;
-						ItemPointerSet(&(tuple.t_self), blkno, offnum);
-						if (!PassesSeqScanRuntimeFilters(tuple, local))
-							continue;
-					}
-					cand_hdrs[cand_n++] = tuple.t_data;
+					cand_hdrs[cand_n] = hdr;
+					cand_offs[cand_n] = offnum;
+					++cand_n;
 				}
+				if (cand_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+					cand_n = FilterPageHeadersByRuntimeFilters(
+						cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local);
 				if (cand_n == 0)
 					continue;
 
@@ -1127,8 +1314,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
 				 * 3) Deform projected columns strictly for surviving tuples */
 				local.filter_chunk->reset_lightweight();
-				for (uint16_t c = 0; c < cand_n; ++c)
-					local.filter_deformer->deform_tuple_header(cand_hdrs[c], c, filter_bindings);
+				local.filter_deformer->deform_tuple_headers_batch(
+					cand_hdrs, cand_n, 0, filter_bindings);
 				local.filter_chunk->count = cand_n;
 
 				uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -1158,40 +1345,42 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					{
 						local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
 							local.scan_tupdesc, &local.single_pass_deform_program);
-						bool single_jit_compiled = false;
-						const char *single_jit_reason = nullptr;
-#ifdef USE_LLVM
-						if (SeqScanJitDeformEnabled(ctx))
-						{
-							JitDeformFunc fn = nullptr;
-							JitContext   *jc = nullptr;
-							const char   *err = nullptr;
-							if (pg_yaap_try_compile_jit_deform_to_datachunk(
-							        local.scan_tupdesc,
-							        &local.single_pass_deform_program,
-							        &fn, &jc, &err) &&
-							    fn != nullptr)
-							{
-								single_jit_compiled = true;
-								local.single_pass_jit_func = fn;
-								local.single_pass_jit_context = jc;
-								local.single_pass_deformer->set_jit_func(fn);
-								if (jc != nullptr)
-									pg_yaap_register_llvm_jit_context(jc);
-							}
-							else
-								single_jit_reason = (err != nullptr && err[0] != '\0')
-									? err : "compile returned false without failure reason";
-						}
-						else
-							single_jit_reason = "disabled by pg_yaap.jit_deform";
-#endif
-						LogSeqScanDeformerJitDecision(ctx,
-						                              "single_pass",
-						                              local.single_pass_deform_program,
-						                              single_jit_compiled,
-						                              single_jit_reason);
+						TryAttachSeqScanJitDeformer(ctx,
+						                            global,
+						                            local.scan_tupdesc,
+						                            local.single_pass_deform_program,
+						                            *local.single_pass_deformer,
+						                            local.single_pass_jit_func,
+						                            local.single_pass_jit_batch_func,
+						                            local.single_pass_jit_context,
+						                            "single_pass");
 						local.use_single_pass_deform = true;
+					}
+					else
+					{
+						TryAttachSeqScanJitDeformer(ctx,
+						                            global,
+						                            local.scan_tupdesc,
+						                            local.filter_deform_program,
+						                            *local.filter_deformer,
+						                            local.filter_jit_func,
+						                            local.filter_jit_batch_func,
+						                            local.filter_jit_context,
+						                            "filter");
+						if (!zero_col_output && local.proj_deformer != nullptr &&
+						    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
+						    static_cast<uint64_t>(local.adaptive_eval_rows) * 2ull)
+						{
+							TryAttachSeqScanJitDeformer(ctx,
+							                            global,
+							                            local.scan_tupdesc,
+							                            local.proj_deform_program,
+							                            *local.proj_deformer,
+							                            local.proj_jit_func,
+							                            local.proj_jit_batch_func,
+							                            local.proj_jit_context,
+							                            "projection");
+						}
 					}
 				}
 
@@ -1204,12 +1393,13 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				}
 				else
 				{
+					HeapTupleHeader surv_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
 					for (uint16_t s = 0; s < surviving_n; ++s)
-					{
-						const uint16_t dst_row = out.count++;
-						local.proj_deformer->deform_tuple_header(
-							cand_hdrs[surviving_ids[s]], dst_row, proj_bindings);
-					}
+						surv_hdrs[s] = cand_hdrs[surviving_ids[s]];
+					const uint16_t base_row = out.count;
+					local.proj_deformer->deform_tuple_headers_batch(
+						surv_hdrs, surviving_n, base_row, proj_bindings);
+					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}
 		}

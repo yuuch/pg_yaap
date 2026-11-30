@@ -8,9 +8,12 @@ extern "C" {
 #include "utils/rel.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
+#include "utils/numeric.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 }
 
 #include "optimizer_stats.hpp"
@@ -18,6 +21,7 @@ extern "C" {
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
+#include <functional>
 #include <sstream>
 
 namespace yaap {
@@ -186,19 +190,28 @@ bool ConvertConstantToDatum(const BoundConstantExpression* constant, Oid target_
         return false;
     }
 
-    Oid input_func = InvalidOid;
-    Oid ioparam = InvalidOid;
-    getTypeInputInfo(target_type, &input_func, &ioparam);
-    value = OidInputFunctionCall(input_func, const_cast<char*>(constant->value.c_str()), ioparam, -1);
-    return true;
-}
-
-double SumFrequencies(const std::vector<double>& numbers) {
-    double total = 0.0;
-    for (double number : numbers) {
-        total += number;
+    const char* cstr = constant->value.c_str();
+    Datum parsed = 0;
+    bool ok = false;
+    PG_TRY();
+    {
+        Oid input_func = InvalidOid;
+        Oid ioparam = InvalidOid;
+        getTypeInputInfo(target_type, &input_func, &ioparam);
+        parsed = OidInputFunctionCall(input_func, const_cast<char*>(cstr), ioparam, -1);
+        ok = true;
     }
-    return total;
+    PG_CATCH();
+    {
+        FlushErrorState();
+        ok = false;
+    }
+    PG_END_TRY();
+    if (!ok) {
+        return false;
+    }
+    value = parsed;
+    return true;
 }
 
 bool CompareDatums(Datum left, Datum right, Oid opno, Oid collation) {
@@ -213,6 +226,127 @@ bool CompareDatums(Datum left, Datum right, Oid opno, Oid collation) {
 
 bool DatumEquals(Datum left, Datum right, bool typbyval, int16 typlen) {
     return datumIsEqual(left, right, typbyval, typlen);
+}
+
+bool DatumToScalarDouble(Datum value, Oid type_oid, double& out) {
+    switch (type_oid) {
+        case DATEOID:
+            out = static_cast<double>(DatumGetDateADT(value));
+            return true;
+        case TIMESTAMPOID:
+            out = static_cast<double>(DatumGetTimestamp(value));
+            return true;
+        case INT2OID:
+            out = static_cast<double>(DatumGetInt16(value));
+            return true;
+        case INT4OID:
+            out = static_cast<double>(DatumGetInt32(value));
+            return true;
+        case INT8OID:
+            out = static_cast<double>(DatumGetInt64(value));
+            return true;
+        case FLOAT4OID:
+            out = static_cast<double>(DatumGetFloat4(value));
+            return std::isfinite(out);
+        case FLOAT8OID:
+            out = DatumGetFloat8(value);
+            return std::isfinite(out);
+        case NUMERICOID: {
+            double converted = 0.0;
+            bool ok = false;
+            PG_TRY();
+            {
+                converted = DatumGetFloat8(DirectFunctionCall1(numeric_float8, value));
+                ok = std::isfinite(converted) != 0;
+            }
+            PG_CATCH();
+            {
+                FlushErrorState();
+                ok = false;
+            }
+            PG_END_TRY();
+            if (ok) {
+                out = converted;
+            }
+            return ok;
+        }
+        default:
+            return false;
+    }
+}
+
+bool EstimateHistogramCdf(const ColumnStats& column, Datum target, double& out_cdf) {
+    const size_t n = column.histogram_bounds.size();
+    if (n < 2 || !OidIsValid(column.sort_op)) {
+        return false;
+    }
+    double dummy = 0.0;
+    if (!DatumToScalarDouble(target, column.type_oid, dummy)) {
+        return false;
+    }
+    if (DatumEquals(target, column.histogram_bounds.front(), column.type_by_val, column.type_len) ||
+        CompareDatums(target, column.histogram_bounds.front(), column.sort_op, column.collation_oid)) {
+        out_cdf = 0.0;
+        return true;
+    }
+    if (DatumEquals(target, column.histogram_bounds.back(), column.type_by_val, column.type_len) ||
+        CompareDatums(column.histogram_bounds.back(), target, column.sort_op, column.collation_oid)) {
+        out_cdf = 1.0;
+        return true;
+    }
+
+    size_t lo = 0;
+    size_t hi = n - 1;
+    while (lo + 1 < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (CompareDatums(target, column.histogram_bounds[mid], column.sort_op, column.collation_oid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+
+    double lo_val = 0.0;
+    double hi_val = 0.0;
+    double target_val = 0.0;
+    if (!DatumToScalarDouble(column.histogram_bounds[lo], column.type_oid, lo_val) ||
+        !DatumToScalarDouble(column.histogram_bounds[lo + 1], column.type_oid, hi_val) ||
+        !DatumToScalarDouble(target, column.type_oid, target_val)) {
+        return false;
+    }
+    const double frac = (hi_val > lo_val)
+        ? std::clamp((target_val - lo_val) / (hi_val - lo_val), 0.0, 1.0)
+        : 0.5;
+    out_cdf = std::clamp((static_cast<double>(lo) + frac) / static_cast<double>(n - 1), 0.0, 1.0);
+    return true;
+}
+
+bool IsStatsCastFunctionName(const std::string& function_name) {
+    return function_name == "timestamp" || function_name == "date" ||
+           function_name == "numeric" || function_name == "int8" ||
+           function_name == "int4" || function_name == "int2" ||
+           function_name == "bpchar" || function_name == "text" ||
+           function_name == "varchar";
+}
+
+Expression* UnwrapStatsCastExpression(Expression* expr) {
+    while (expr && expr->type == ExpressionType::BOUND_FUNCTION) {
+        auto* func = static_cast<BoundFunctionExpression*>(expr);
+        if (func->children.size() == 1 && IsStatsCastFunctionName(func->function_name)) {
+            expr = func->children[0].get();
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+double SumFrequencies(const std::vector<double>& numbers) {
+    double total = 0.0;
+    for (double number : numbers) {
+        total += number;
+    }
+    return total;
 }
 
 bool DatumSatisfiesComparison(Datum value,
@@ -405,28 +539,37 @@ double EstimateRangeSelectivity(const ColumnStats& column,
     }
 
     double histogram_fraction = 0.0;
-    for (const auto& bound : column.histogram_bounds) {
-        bool satisfies = false;
-        bool equal = DatumEquals(bound, const_datum, column.type_by_val, column.type_len);
-        bool bound_lt_const = CompareDatums(bound, const_datum, column.sort_op, column.collation_oid);
-        bool const_lt_bound = CompareDatums(const_datum, bound, column.sort_op, column.collation_oid);
-
-        if (op_name == "<") {
-            satisfies = bound_lt_const;
-        } else if (op_name == "<=") {
-            satisfies = bound_lt_const || equal;
-        } else if (op_name == ">") {
-            satisfies = const_lt_bound;
-        } else if (op_name == ">=") {
-            satisfies = const_lt_bound || equal;
-        }
-
-        if (satisfies) {
-            histogram_fraction += 1.0;
+    bool used_cdf = false;
+    if (op_name == "<" || op_name == "<=" || op_name == ">" || op_name == ">=") {
+        double cdf = 0.0;
+        if (EstimateHistogramCdf(column, const_datum, cdf)) {
+            histogram_fraction = (op_name == "<" || op_name == "<=") ? cdf : (1.0 - cdf);
+            used_cdf = true;
         }
     }
+    if (!used_cdf) {
+        for (const auto& bound : column.histogram_bounds) {
+            bool satisfies = false;
+            bool equal = DatumEquals(bound, const_datum, column.type_by_val, column.type_len);
+            bool bound_lt_const = CompareDatums(bound, const_datum, column.sort_op, column.collation_oid);
+            bool const_lt_bound = CompareDatums(const_datum, bound, column.sort_op, column.collation_oid);
 
-    histogram_fraction /= static_cast<double>(column.histogram_bounds.size());
+            if (op_name == "<") {
+                satisfies = bound_lt_const;
+            } else if (op_name == "<=") {
+                satisfies = bound_lt_const || equal;
+            } else if (op_name == ">") {
+                satisfies = const_lt_bound;
+            } else if (op_name == ">=") {
+                satisfies = const_lt_bound || equal;
+            }
+
+            if (satisfies) {
+                histogram_fraction += 1.0;
+            }
+        }
+        histogram_fraction /= static_cast<double>(column.histogram_bounds.size());
+    }
 
     double non_null = std::max(0.0, 1.0 - column.null_fraction);
     double non_mcv = std::max(0.0, non_null - column.mcv_total_frequency);
@@ -530,19 +673,88 @@ double EstimateCombinedColumnSelectivity(const ColumnStats& column,
     }
 
     double histogram_fraction = 0.0;
-    for (const auto& bound : column.histogram_bounds) {
-        bool satisfies_all = true;
-        for (size_t i = 0; i < constraints.size(); ++i) {
-            if (!DatumSatisfiesComparison(bound, constraint_values[i], constraints[i].op_name, column)) {
-                satisfies_all = false;
-                break;
+    bool all_standard_bounds = true;
+    bool has_low = false;
+    bool low_inclusive = false;
+    Datum low_datum = 0;
+    BoundConstantExpression* low_constant = nullptr;
+    bool has_high = false;
+    bool high_inclusive = false;
+    Datum high_datum = 0;
+
+    for (size_t i = 0; i < constraints.size(); ++i) {
+        const auto& op = constraints[i].op_name;
+        const Datum d = constraint_values[i];
+        if (op == ">" || op == ">=") {
+            const bool inc = (op == ">=");
+            if (!has_low ||
+                CompareDatums(low_datum, d, column.sort_op, column.collation_oid) ||
+                (DatumEquals(low_datum, d, column.type_by_val, column.type_len) && low_inclusive && !inc)) {
+                has_low = true;
+                low_inclusive = inc;
+                low_datum = d;
+                low_constant = constraints[i].constant;
             }
-        }
-        if (satisfies_all) {
-            histogram_fraction += 1.0;
+        } else if (op == "<" || op == "<=") {
+            const bool inc = (op == "<=");
+            if (!has_high ||
+                CompareDatums(d, high_datum, column.sort_op, column.collation_oid) ||
+                (DatumEquals(d, high_datum, column.type_by_val, column.type_len) && high_inclusive && !inc)) {
+                has_high = true;
+                high_inclusive = inc;
+                high_datum = d;
+            }
+        } else {
+            all_standard_bounds = false;
         }
     }
-    histogram_fraction /= static_cast<double>(column.histogram_bounds.size());
+
+    if (has_low && has_high) {
+        const bool inverted = CompareDatums(high_datum, low_datum, column.sort_op, column.collation_oid);
+        const bool equal = DatumEquals(low_datum, high_datum, column.type_by_val, column.type_len);
+        if (inverted) {
+            return 0.0;
+        }
+        if (equal) {
+            if (low_inclusive && high_inclusive && all_standard_bounds && low_constant != nullptr) {
+                return EstimateEqualitySelectivity(column, low_constant);
+            }
+            return 0.0;
+        }
+    }
+
+    bool used_cdf = false;
+    if (all_standard_bounds && (has_low || has_high)) {
+        double cdf_low = 0.0;
+        double cdf_high = 1.0;
+        bool ok = true;
+        if (has_low) {
+            ok = ok && EstimateHistogramCdf(column, low_datum, cdf_low);
+        }
+        if (has_high) {
+            ok = ok && EstimateHistogramCdf(column, high_datum, cdf_high);
+        }
+        if (ok) {
+            histogram_fraction = std::clamp(cdf_high - cdf_low, 0.0, 1.0);
+            used_cdf = true;
+        }
+    }
+
+    if (!used_cdf) {
+        for (const auto& bound : column.histogram_bounds) {
+            bool satisfies_all = true;
+            for (size_t i = 0; i < constraints.size(); ++i) {
+                if (!DatumSatisfiesComparison(bound, constraint_values[i], constraints[i].op_name, column)) {
+                    satisfies_all = false;
+                    break;
+                }
+            }
+            if (satisfies_all) {
+                histogram_fraction += 1.0;
+            }
+        }
+        histogram_fraction /= static_cast<double>(column.histogram_bounds.size());
+    }
 
     double non_null = std::max(0.0, 1.0 - column.null_fraction);
     double non_mcv = std::max(0.0, non_null - column.mcv_total_frequency);
@@ -561,7 +773,8 @@ double EstimateCombinedColumnSelectivity(const ColumnStats& column,
         }
     }
 
-    return std::clamp(mcv_fraction + histogram_fraction * non_mcv, 0.0, 1.0);
+    double selectivity = mcv_fraction + histogram_fraction * non_mcv;
+    return used_cdf ? std::clamp(selectivity, 1e-4, 1.0) : std::clamp(selectivity, 0.0, 1.0);
 }
 
 } // namespace
@@ -648,6 +861,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
 
         ColumnStats column;
         column.binding = binding;
+        column.base_cardinality = base_cardinality;
         column.has_stats = true;
         column.table_name = get.table_name;
         column.column_name = NameStr(attr->attname);
@@ -760,6 +974,7 @@ RelationStats RelationStatisticsHelper::ExtractAggregateStats(LogicalAggregate& 
         ColumnBinding binding{aggregate.aggregate_index, ProjectionIndex{i}};
         ColumnStats column;
         column.binding = binding;
+        column.base_cardinality = stats.cardinality;
         column.has_stats = true;
         column.table_name = "agg";
         column.column_name = i < aggregate.aggregate_names.size()
@@ -1074,6 +1289,59 @@ size_t RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
     return ClampCardinality(static_cast<double>(input_cardinality) * DEFAULT_SELECTIVITY, input_cardinality);
 }
 
+double RelationStatisticsHelper::EstimateCompositeJoinDivisor(const std::vector<JoinKeyStats>& keys,
+                                                                size_t left_fallback_card,
+                                                                size_t right_fallback_card) {
+    if (keys.empty()) {
+        return 1.0;
+    }
+
+    std::vector<double> key_ndvs;
+    key_ndvs.reserve(keys.size());
+    size_t left_cap = 0;
+    size_t right_cap = 0;
+    for (const auto& k : keys) {
+        if (k.left_distinct == 0 || k.right_distinct == 0) {
+            continue;
+        }
+        key_ndvs.push_back(static_cast<double>(std::max(k.left_distinct, k.right_distinct)));
+        left_cap = std::max(left_cap, k.left_base_cardinality);
+        right_cap = std::max(right_cap, k.right_base_cardinality);
+    }
+
+    if (key_ndvs.empty()) {
+        return 1.0;
+    }
+    if (key_ndvs.size() == 1) {
+        return std::max(1.0, key_ndvs[0]);
+    }
+
+    std::sort(key_ndvs.begin(), key_ndvs.end(), std::greater<double>());
+    double raw = std::max(1.0, key_ndvs[0]);
+    double exponent = 0.5;
+    for (size_t i = 1; i < key_ndvs.size(); ++i) {
+        raw *= std::pow(std::max(1.0, key_ndvs[i]), exponent);
+        exponent *= 0.5;
+    }
+
+    if (left_cap == 0) {
+        left_cap = left_fallback_card;
+    }
+    if (right_cap == 0) {
+        right_cap = right_fallback_card;
+    }
+    size_t cap = 0;
+    if (left_cap > 0 && right_cap > 0) {
+        cap = std::min(left_cap, right_cap);
+    } else {
+        cap = std::max(left_cap, right_cap);
+    }
+    if (cap == 0) {
+        return raw;
+    }
+    return std::max(key_ndvs[0], std::min(raw, static_cast<double>(cap)));
+}
+
 size_t RelationStatisticsHelper::EstimateJoinCardinality(
     const RelationStats& left_stats,
     const RelationStats& right_stats,
@@ -1083,7 +1351,7 @@ size_t RelationStatisticsHelper::EstimateJoinCardinality(
     }
 
     double cardinality = static_cast<double>(left_stats.cardinality) * static_cast<double>(right_stats.cardinality);
-    bool used_stats = false;
+    std::vector<JoinKeyStats> join_key_stats;
 
     for (auto* condition : join_conditions) {
         ColumnBinding left_binding;
@@ -1101,13 +1369,21 @@ size_t RelationStatisticsHelper::EstimateJoinCardinality(
 
         if (left_column.has_stats && right_column.has_stats &&
             left_column.distinct.distinct_count > 0 && right_column.distinct.distinct_count > 0) {
-            auto divisor = std::max(left_column.distinct.distinct_count, right_column.distinct.distinct_count);
-            cardinality /= static_cast<double>(divisor);
-            used_stats = true;
+            join_key_stats.push_back(JoinKeyStats{
+                left_column.distinct.distinct_count,
+                right_column.distinct.distinct_count,
+                left_column.base_cardinality,
+                right_column.base_cardinality});
         }
     }
 
-    if (!used_stats && !join_conditions.empty()) {
+    if (!join_key_stats.empty()) {
+        double divisor = EstimateCompositeJoinDivisor(
+            join_key_stats, left_stats.cardinality, right_stats.cardinality);
+        if (divisor > 1.0) {
+            cardinality /= divisor;
+        }
+    } else if (!join_conditions.empty()) {
         cardinality *= DEFAULT_SELECTIVITY;
     }
 
@@ -1232,8 +1508,8 @@ bool RelationStatisticsHelper::TryExtractColumnConstantComparison(Expression* ex
         return false;
     }
 
-    auto* left = function->children[0].get();
-    auto* right = function->children[1].get();
+    auto* left = UnwrapStatsCastExpression(function->children[0].get());
+    auto* right = UnwrapStatsCastExpression(function->children[1].get());
     if (left->type == ExpressionType::BOUND_COLUMN_REF && right->type == ExpressionType::BOUND_CONSTANT) {
         binding = static_cast<BoundColumnRefExpression*>(left)->binding;
         constant = static_cast<BoundConstantExpression*>(right);

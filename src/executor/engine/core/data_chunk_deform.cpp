@@ -20,6 +20,115 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 namespace pg_yaap
 {
 
+DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *program)
+	: desc_(desc), program_(*program)
+{
+	if (desc_ == nullptr || program_.ntargets <= 0 ||
+		program_.last_att_index < 0 || program_.last_att_index >= desc_->natts)
+		return;
+
+	uint32 off = 0;
+	int next_t = 0;
+	bool fixed = true;
+	for (int a = 0; a <= program_.last_att_index; ++a)
+	{
+		CompactAttribute *att = TupleDescCompactAttr(desc_, a);
+		if (att->attlen <= 0)
+		{
+			fixed = false;
+			break;
+		}
+		off = att_nominal_alignby(off, att->attalignby);
+		while (next_t < program_.ntargets && program_.targets[next_t].att_index == a)
+		{
+			target_cacheoff_[next_t] = static_cast<int32_t>(off);
+			++next_t;
+		}
+		off += att->attlen;
+	}
+	all_targets_fixed_off_ = fixed && (next_t == program_.ntargets);
+}
+
+static inline void
+DecodeDeformTarget(TupleDesc desc,
+                   const DeformTarget &t,
+                   int attnum,
+                   const char *attptr,
+                   uint32 row_idx,
+                   const DeformBindings &bindings)
+{
+	bindings.columns_nulls[t.dst_col][row_idx] = 0;
+	switch (t.decode_kind)
+	{
+		case DeformDecodeKind::kInt16:
+			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				static_cast<int32_t>(*reinterpret_cast<const int16_t *>(attptr));
+			break;
+
+		case DeformDecodeKind::kInt32:
+		case DeformDecodeKind::kDate32:
+			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const int32_t *>(attptr);
+			break;
+
+		case DeformDecodeKind::kInt64:
+			((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const int64_t *>(attptr);
+			break;
+
+		case DeformDecodeKind::kFloat8:
+			((double *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const double *>(attptr);
+			break;
+
+		case DeformDecodeKind::kBpchar1:
+		{
+			const struct varlena *vl = (const struct varlena *) attptr;
+			const int len = VARSIZE_ANY_EXHDR(vl);
+			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				(len > 0) ? (int32_t)(unsigned char) *VARDATA_ANY(vl) : 0;
+			break;
+		}
+
+		case DeformDecodeKind::kNumeric:
+		{
+			int target_scale =
+				GetNumericScaleFromTypmod(TupleDescAttr(desc, attnum)->atttypmod);
+			int64_t scaled;
+
+			if (TryFastNumericToScaledInt64(PointerGetDatum(attptr),
+											target_scale, &scaled))
+			{
+				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] = scaled;
+			}
+			else
+			{
+				Datum hundred = DirectFunctionCall1(int8_numeric, Int64GetDatum(100));
+				Datum prod = DirectFunctionCall2(numeric_mul,
+												 PointerGetDatum(attptr), hundred);
+				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
+					DatumGetInt64(DirectFunctionCall1(numeric_int8, prod));
+			}
+			break;
+		}
+
+		case DeformDecodeKind::kStringRef:
+		{
+			const struct varlena *vl = (const struct varlena *) attptr;
+			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
+				? pg_detoast_datum_packed(const_cast<struct varlena *>(vl))
+				: const_cast<struct varlena *>(vl);
+			const char *bytes = VARDATA_ANY(detoasted);
+			uint32_t len = (uint32_t) VARSIZE_ANY_EXHDR(detoasted);
+			VecStringRef ref = bindings.owner_chunk->store_string_bytes(bytes, len);
+			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
+			if (detoasted != vl)
+				pfree(detoasted);
+			break;
+		}
+	}
+}
+
 /*
  * Native offset-walking deformer. Mirrors slot_deform_heap_tuple_internal
  * (src/backend/executor/execTuples.c) but writes directly into columnar
@@ -57,14 +166,27 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		return;
 
 	const bool		hasnulls = (tuphdr->t_infomask & HEAP_HASNULL) != 0;
-	const bits8	   *bp = tuphdr->t_bits;
-	char		   *tp = (char *) tuphdr + tuphdr->t_hoff;
-	uint32			off = 0;
-	int				next_target = 0;
 	const int		natts = desc_->natts;
 	const int		walk_to = program_.last_att_index;
+	const int		tup_natts = HeapTupleHeaderGetNatts(tuphdr);
+	const int		limit_att = (tup_natts < natts) ? tup_natts : natts;
+	char		   *tp = (char *) tuphdr + tuphdr->t_hoff;
 
-	for (int attnum = 0; attnum <= walk_to && attnum < natts; attnum++)
+	if (all_targets_fixed_off_ && !hasnulls && walk_to < limit_att)
+	{
+		for (int i = 0; i < program_.ntargets; ++i)
+		{
+			const DeformTarget &t = program_.targets[i];
+			DecodeDeformTarget(desc_, t, t.att_index, tp + target_cacheoff_[i], row_idx, bindings);
+		}
+		return;
+	}
+
+	const bits8	   *bp = tuphdr->t_bits;
+	uint32			off = 0;
+	int				next_target = 0;
+
+	for (int attnum = 0; attnum <= walk_to && attnum < limit_att; attnum++)
 	{
 		CompactAttribute *att = TupleDescCompactAttr(desc_, attnum);
 		bool		isnull = hasnulls && att_isnull(attnum, bp);
@@ -92,87 +214,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 			   program_.targets[next_target].att_index == attnum)
 		{
 			const DeformTarget &t = program_.targets[next_target];
-			bindings.columns_nulls[t.dst_col][row_idx] = 0;
-
-			switch (t.decode_kind)
-			{
-				case DeformDecodeKind::kInt16:
-					((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-						static_cast<int32_t>(*reinterpret_cast<const int16_t *>(attptr));
-					break;
-
-				case DeformDecodeKind::kInt32:
-				case DeformDecodeKind::kDate32:
-					((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-						*reinterpret_cast<const int32_t *>(attptr);
-					break;
-
-				case DeformDecodeKind::kInt64:
-					((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
-						*reinterpret_cast<const int64_t *>(attptr);
-					break;
-
-				case DeformDecodeKind::kFloat8:
-					((double *) bindings.columns_data[t.dst_col])[row_idx] =
-						*reinterpret_cast<const double *>(attptr);
-					break;
-
-				case DeformDecodeKind::kBpchar1:
-				{
-					/*
-					 * Bug G invariant: BPCHAR(1) payload is a varlena whose
-					 * data byte IS the character. Reading past the varlena
-					 * header (1- or 4-byte) is required for correctness;
-					 * a raw int32 load reads header bytes as data.
-					 */
-					((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-						(int32_t)(unsigned char) *VARDATA_ANY((const struct varlena *) attptr);
-					break;
-				}
-
-				case DeformDecodeKind::kNumeric:
-				{
-					int target_scale =
-						GetNumericScaleFromTypmod(TupleDescAttr(desc_, attnum)->atttypmod);
-					int64_t scaled;
-
-					if (TryFastNumericToScaledInt64(PointerGetDatum(attptr),
-													target_scale, &scaled))
-					{
-						((int64_t *) bindings.columns_data[t.dst_col])[row_idx] = scaled;
-					}
-					else
-					{
-						/*
-						 * Slow-path fallback for numerics outside the fast
-						 * decoder's supported shape (e.g. dscale > target,
-						 * trailing non-zero digits). Mirrors the existing
-						 * scaling helper in physical_seq_scan.cpp.
-						 */
-						Datum hundred = DirectFunctionCall1(int8_numeric, Int64GetDatum(100));
-						Datum prod = DirectFunctionCall2(numeric_mul,
-														 PointerGetDatum(attptr), hundred);
-						((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
-							DatumGetInt64(DirectFunctionCall1(numeric_int8, prod));
-					}
-					break;
-				}
-
-				case DeformDecodeKind::kStringRef:
-				{
-					const struct varlena *vl = (const struct varlena *) attptr;
-					struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
-						? pg_detoast_datum_packed(const_cast<struct varlena *>(vl))
-						: const_cast<struct varlena *>(vl);
-					const char *bytes = VARDATA_ANY(detoasted);
-					uint32_t len = (uint32_t) VARSIZE_ANY_EXHDR(detoasted);
-					VecStringRef ref = bindings.owner_chunk->store_string_bytes(bytes, len);
-					((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
-					if (detoasted != vl)
-						pfree(detoasted);
-					break;
-				}
-			}
+			DecodeDeformTarget(desc_, t, attnum, attptr, row_idx, bindings);
 			next_target++;
 		}
 
@@ -183,6 +225,57 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		else
 			off += strlen(tp + off) + 1;
 	}
+
+	while (next_target < program_.ntargets)
+	{
+		const DeformTarget &t = program_.targets[next_target];
+		bindings.columns_nulls[t.dst_col][row_idx] = 1;
+		next_target++;
+	}
+}
+
+void
+DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
+											  uint32 n,
+											  uint32 base_row_idx,
+											  const DeformBindings &bindings)
+{
+	if (n == 0 || program_.ntargets == 0)
+		return;
+
+	if (!jit_path_logged_ && pg_yaap_trace_hooks)
+	{
+		jit_path_logged_ = true;
+		elog(LOG,
+			 "pg_yaap: deformer batch dispatch targets=%d last_att=%d path=%s",
+			 program_.ntargets,
+			 program_.last_att_index,
+			 jit_batch_func_ != nullptr ? "jit-batch"
+			                            : (jit_func_ != nullptr ? "jit-row" : "interpreter"));
+	}
+
+	if (jit_batch_func_ != nullptr)
+	{
+		jit_batch_func_(tuphdrs,
+						n,
+						const_cast<void **>(bindings.columns_data),
+						const_cast<uint8_t **>(bindings.columns_nulls),
+						base_row_idx,
+						bindings.owner_chunk);
+		return;
+	}
+
+	if (jit_func_ != nullptr)
+	{
+		void **data_ptrs = const_cast<void **>(bindings.columns_data);
+		uint8_t **null_ptrs = const_cast<uint8_t **>(bindings.columns_nulls);
+		for (uint32 i = 0; i < n; ++i)
+			jit_func_(tuphdrs[i], data_ptrs, null_ptrs, base_row_idx + i, bindings.owner_chunk);
+		return;
+	}
+
+	for (uint32 i = 0; i < n; ++i)
+		deform_tuple_header(tuphdrs[i], base_row_idx + i, bindings);
 }
 
 }

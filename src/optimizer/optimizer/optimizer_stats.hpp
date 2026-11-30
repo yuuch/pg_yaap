@@ -34,6 +34,7 @@ struct ColumnBindingKey {
 struct ColumnStats {
     ColumnBinding binding;
     DistinctCount distinct;
+    size_t base_cardinality = 0;
     double null_fraction = 0.0;
     bool has_stats = false;
     bool has_catalog_stats = false;
@@ -72,9 +73,20 @@ struct RelationStats {
     std::map<ColumnBindingKey, AggregateOutputStats> aggregate_output_stats;
 };
 
+struct JoinKeyStats {
+    size_t left_distinct = 0;
+    size_t right_distinct = 0;
+    size_t left_base_cardinality = 0;
+    size_t right_base_cardinality = 0;
+};
+
 class RelationStatisticsHelper {
 public:
     static constexpr double DEFAULT_SELECTIVITY = 0.2;
+
+    static double EstimateCompositeJoinDivisor(const std::vector<JoinKeyStats>& keys,
+                                               size_t left_fallback_card,
+                                               size_t right_fallback_card);
 
     RelationStats Extract(LogicalOperator& op) const;
     size_t EstimateFilterCardinality(const RelationStats& input_stats,

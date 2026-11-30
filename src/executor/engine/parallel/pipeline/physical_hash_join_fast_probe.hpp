@@ -24,10 +24,16 @@ struct HashJoinResolvedOutputColumn {
 struct HashJoinFastProbeState {
 	bool initialized = false;
 	bool fast_inner_enabled = false;
+	bool fast_batch_enabled = false;
 	bool probe_key_is_int32 = false;
+	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32 */
 	uint8_t probe_chunk_slot = 0;
+	uint8_t probe_chunk_slot2 = 0;
 	uint16_t build_key_offset = 0;
+	uint16_t build_key_offset2 = 0;
 	uint16_t output_column_count = 0;
+	HashJoinMatchMode join_mode = HashJoinMatchMode::INNER;
+	bool needs_build_row = true;
 	const TupleDataLayout *build_key_layout = nullptr;
 	std::vector<HashJoinResolvedOutputColumn> resolved_output_columns;
 };
@@ -84,6 +90,29 @@ bool TryFastInnerJoinProbe(ExecCtx &ctx,
 			   PipelineChunk &out,
 			   HashJoinProbeCursorState &cursor,
 			   uint32_t &matched_rows);
+
+bool TryFastBatchHashJoinProbe(ExecCtx &ctx,
+			       const HashJoinFastProbeState &state,
+			       uint32_t batch_row_count,
+			       uint64_t partition_mask,
+			       const uint32_t *bucket_offsets,
+			       const uint32_t *bucket_masks,
+			       uint8_t build_partition_shift,
+			       uint32_t build_partition_mask,
+			       const pg_atomic_uint32 *batch_heads,
+			       const uint32_t *links,
+			       const uint16_t *salts,
+			       const HashJoinBatchRowRef *key_refs,
+			       const HashJoinBatchRowRef *row_refs,
+			       pg_atomic_uint32 *matched_bitmap,
+			       pg_atomic_uint32 *matched_build_rows_counter,
+			       TupleDataCollection *const *segment_tdcs,
+			       const uint32_t *segment_caps,
+			       uint32_t segment_count,
+			       const PipelineChunk &in,
+			       PipelineChunk &out,
+			       HashJoinProbeCursorState &cursor,
+			       uint32_t &matched_rows);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

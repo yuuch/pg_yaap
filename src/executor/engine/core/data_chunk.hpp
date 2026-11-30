@@ -1349,5 +1349,6 @@ struct DeformProgram {
 };
 struct DeformBindings { void *columns_data[kMaxDeformTargets]; uint8_t *columns_nulls[kMaxDeformTargets]; int ncolumns; DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk; };
 typedef void (*JitDeformFunc)(HeapTupleHeader tuphdr, void **col_data_ptrs, uint8_t **col_null_ptrs, uint32 row_idx, DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk);
+typedef void (*JitDeformBatchFunc)(const HeapTupleHeader *tuphdrs, uint32 n, void **col_data_ptrs, uint8_t **col_null_ptrs, uint32 base_row_idx, DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk);
 
 } // namespace pg_yaap

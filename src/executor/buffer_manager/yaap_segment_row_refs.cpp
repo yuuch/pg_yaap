@@ -13,7 +13,9 @@ namespace buffer {
 
 namespace {
 
-static constexpr uint32_t kRowsPerPage = 4096;
+static constexpr uint32_t kRowsPerPageShift = 14;
+static constexpr uint32_t kRowsPerPage = 1u << kRowsPerPageShift;
+static constexpr uint32_t kRowsPerPageMask = kRowsPerPage - 1u;
 
 static YaapSegmentRowRef *
 ResolvePage(dsa_area *dsa, const YaapSegmentRowRefTable *table, uint32_t page)
@@ -111,18 +113,67 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 		}
 	}
 	auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
-	const uint32_t page = id / kRowsPerPage;
+	const uint32_t page = id >> kRowsPerPageShift;
 	if (page >= table->page_count)
 		ereport(ERROR, (errmsg("pg_yaap: segment row reference page index overflow")));
 	if (!DsaPointerIsValid(directory[page]))
-		directory[page] = dsa_allocate0(dsa,
+		directory[page] = dsa_allocate(dsa,
 			static_cast<size_t>(kRowsPerPage) * sizeof(YaapSegmentRowRef));
-	auto *refs = ResolvePage(dsa, table, id / kRowsPerPage);
+	auto *refs = static_cast<YaapSegmentRowRef *>(dsa_get_address(dsa, directory[page]));
 	if (refs == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: segment row reference page is missing")));
-	refs[id % kRowsPerPage] = ref;
+	refs[id & kRowsPerPageMask] = ref;
 	pg_atomic_write_u32(&table->count, id + 1);
 	return id;
+}
+
+YaapSegmentRowRefId
+YaapSegmentRowRefAppendCached(dsa_area *dsa,
+							  YaapSegmentRowRefTable *table,
+							  const YaapSegmentRowRef &ref,
+							  YaapSegmentRowRefCache &cache)
+{
+	if (unlikely(dsa == nullptr || table == nullptr || !ref.segment.IsValid() ||
+				 ref.row_index == UINT32_MAX))
+		return YAAP_INVALID_SEGMENT_ROW_REF;
+	const uint32_t id = pg_atomic_read_u32(&table->count);
+	const uint32_t page = id >> kRowsPerPageShift;
+	if (likely(id < table->capacity &&
+			   table->refs_dp == cache.cached_dir_dp &&
+			   page == cache.cached_append_page &&
+			   cache.cached_append_ptr != nullptr))
+	{
+		cache.cached_append_ptr[id & kRowsPerPageMask] = ref;
+		pg_atomic_write_u32(&table->count, id + 1u);
+		return id;
+	}
+	const YaapSegmentRowRefId out_id = YaapSegmentRowRefAppend(dsa, table, ref);
+	if (out_id != YAAP_INVALID_SEGMENT_ROW_REF)
+	{
+		const uint32_t out_page = out_id >> kRowsPerPageShift;
+		if (cache.cached_dir_dp != table->refs_dp)
+		{
+			cache.cached_dir_dp = table->refs_dp;
+			cache.cached_dir = DsaPointerIsValid(table->refs_dp)
+				? static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp))
+				: nullptr;
+			cache.cached_read_page = UINT32_MAX;
+			cache.cached_read_ptr = nullptr;
+		}
+		if (cache.cached_dir != nullptr && out_page < table->page_count &&
+			DsaPointerIsValid(cache.cached_dir[out_page]))
+		{
+			cache.cached_append_page = out_page;
+			cache.cached_append_ptr = static_cast<YaapSegmentRowRef *>(
+				dsa_get_address(dsa, cache.cached_dir[out_page]));
+		}
+		else
+		{
+			cache.cached_append_page = UINT32_MAX;
+			cache.cached_append_ptr = nullptr;
+		}
+	}
+	return out_id;
 }
 
 const YaapSegmentRowRef *
@@ -133,8 +184,44 @@ YaapSegmentRowRefGet(dsa_area *dsa, const YaapSegmentRowRefTable *table,
 		ref_id >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
 		ref_id >= table->capacity)
 		return nullptr;
-	const auto *page = ResolvePage(dsa, table, ref_id / kRowsPerPage);
-	return page != nullptr ? &page[ref_id % kRowsPerPage] : nullptr;
+	const auto *page = ResolvePage(dsa, table, ref_id >> kRowsPerPageShift);
+	return page != nullptr ? &page[ref_id & kRowsPerPageMask] : nullptr;
+}
+
+const YaapSegmentRowRef *
+YaapSegmentRowRefGetCached(dsa_area *dsa,
+						   const YaapSegmentRowRefTable *table,
+						   YaapSegmentRowRefId ref_id,
+						   YaapSegmentRowRefCache &cache)
+{
+	if (unlikely(dsa == nullptr || table == nullptr || ref_id == YAAP_INVALID_SEGMENT_ROW_REF ||
+				 ref_id >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&table->count)) ||
+				 ref_id >= table->capacity))
+		return nullptr;
+	const uint32_t page = ref_id >> kRowsPerPageShift;
+	if (likely(table->refs_dp == cache.cached_dir_dp &&
+			   page == cache.cached_read_page &&
+			   cache.cached_read_ptr != nullptr))
+		return &cache.cached_read_ptr[ref_id & kRowsPerPageMask];
+
+	if (cache.cached_dir_dp != table->refs_dp || cache.cached_dir == nullptr)
+	{
+		if (!DsaPointerIsValid(table->refs_dp))
+			return nullptr;
+		cache.cached_dir_dp = table->refs_dp;
+		cache.cached_dir = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
+		cache.cached_append_page = UINT32_MAX;
+		cache.cached_append_ptr = nullptr;
+	}
+	if (cache.cached_dir == nullptr || page >= table->page_count ||
+		!DsaPointerIsValid(cache.cached_dir[page]))
+		return nullptr;
+	const auto *page_ptr = (page == cache.cached_append_page && cache.cached_append_ptr != nullptr)
+		? cache.cached_append_ptr
+		: static_cast<const YaapSegmentRowRef *>(dsa_get_address(dsa, cache.cached_dir[page]));
+	cache.cached_read_page = page;
+	cache.cached_read_ptr = page_ptr;
+	return &page_ptr[ref_id & kRowsPerPageMask];
 }
 
 }  /* namespace buffer */
