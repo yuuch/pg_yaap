@@ -9,9 +9,9 @@
   <text x="42" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#8B949E">TPC-H SF10 (~10 GB)</text>
   <rect x="274" y="74" width="80" height="22" rx="11" fill="#0D1117" stroke="#30363D"/>
   <text x="314" y="89" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#E6EDF3">22/22 OK</text>
-  <text x="42" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#FF6B6B">20.8s</text>
-  <text x="158" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8B949E">SQL total (21.3s wall)</text>
-  <text x="158" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">3.04× vs pg_duckdb</text>
+  <text x="42" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#FF6B6B">16.6s</text>
+  <text x="158" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#8B949E">SQL total (16.8s wall)</text>
+  <text x="158" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E6EDF3">3.82× vs pg_duckdb</text>
   <line x1="42" y1="162" x2="352" y2="162" stroke="#30363D" stroke-width="1"/>
   <text x="42" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#E6EDF3">pg_duckdb v1.2.2: 63.3s · PG: 146.0s+ (3 TO)</text>
   <text x="42" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8B949E">Native PG Heap · 30s timeout · 22/22 exact match</text>

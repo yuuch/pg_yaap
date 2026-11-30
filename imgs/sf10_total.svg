@@ -77,12 +77,12 @@
 
   <text x="214" y="266" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="900" fill="#FF2E63">pg_yaap</text>
   <text x="214" y="281" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#111111">22/22 exact · 12w / 8GB</text>
-  <rect x="233" y="256" width="70.8" height="24" fill="#25E2FF"/>
-  <rect x="230.0" y="253" width="70.8" height="24" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
-  <g transform="translate(314.757366,252)">
+  <rect x="233" y="256" width="56.4" height="24" fill="#25E2FF"/>
+  <rect x="230.0" y="253" width="56.4" height="24" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
+  <g transform="translate(300.35,252)">
     <polygon points="8,4 236,4 228,28 0,28" fill="#25E2FF"/>
     <polygon points="4,0 232,0 224,24 -4,24" fill="#FFD600" stroke="#111111" stroke-width="2.5"/>
-    <text x="114.0" y="16.8" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" font-style="italic" fill="#111111">20.8 s SQL (21.3 s wall)</text>
+    <text x="114.0" y="16.8" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" font-style="italic" fill="#111111">16.6 s SQL (16.8 s wall)</text>
   </g>
 
   <text x="36" y="347" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">Controlled run on identical PG 18.3 server (UTF8 tpch, 4GB shared_buffers, 12 parallel workers, 30s cap). See docs/benchmark.md.</text>
