@@ -177,6 +177,28 @@ MapColumnToDeformKind(const ColumnSchema &col, DeformDecodeKind &out_kind)
 	}
 }
 
+static inline void *
+ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKind kind)
+{
+	switch (kind)
+	{
+		case ColumnDecodeKind::INT32_CHAR:
+		case ColumnDecodeKind::INT32_DATE:
+		case ColumnDecodeKind::INT32_INT4:
+			return static_cast<void *>(chunk.int32_columns[slot_idx]);
+		case ColumnDecodeKind::INT64_INT8:
+		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+			return static_cast<void *>(chunk.int64_columns[slot_idx]);
+		case ColumnDecodeKind::DOUBLE_FLOAT8:
+			return static_cast<void *>(chunk.double_columns[slot_idx]);
+		case ColumnDecodeKind::STRING_REF:
+			return static_cast<void *>(chunk.string_columns[slot_idx]);
+		default:
+			elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
+			     static_cast<unsigned>(kind));
+	}
+}
+
 /*
  * Build per-schema-column DeformBindings for the given output chunk.
  * Invariant: BuildDeformProgramFromSchema stamps target.dst_col with the
@@ -207,31 +229,150 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
-		void *data_head;
-		switch (col.decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-				data_head = static_cast<void *>(out.int32_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				data_head = static_cast<void *>(out.int64_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				data_head = static_cast<void *>(out.double_columns[slot_idx]);
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				data_head = static_cast<void *>(out.string_columns[slot_idx]);
-				break;
-			default:
-				elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
-				     (unsigned) col.decode_kind);
-		}
-		bindings.columns_data[s]  = data_head;
+		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.decode_kind);
 		bindings.columns_nulls[s] = out.nulls[slot_idx];
 	}
+}
+
+static bool
+MapFilterInputToDeformKind(const FilterInputDesc &input,
+                           TupleDesc tupdesc,
+                           DeformDecodeKind &out_kind)
+{
+	if (input.attno <= 0)
+		return false;
+	switch (input.source_decode_kind)
+	{
+		case ColumnDecodeKind::INT32_CHAR:
+			out_kind = DeformDecodeKind::kBpchar1;
+			return true;
+		case ColumnDecodeKind::INT32_DATE:
+			out_kind = DeformDecodeKind::kDate32;
+			return true;
+		case ColumnDecodeKind::INT32_INT4:
+			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
+			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == INT2OID)
+				? DeformDecodeKind::kInt16
+				: DeformDecodeKind::kInt32;
+			return true;
+		case ColumnDecodeKind::INT64_INT8:
+			out_kind = DeformDecodeKind::kInt64;
+			return true;
+		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+			out_kind = DeformDecodeKind::kNumeric;
+			return true;
+		case ColumnDecodeKind::STRING_REF:
+			out_kind = DeformDecodeKind::kStringRef;
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
+                             const FilterInputDesc *filter_inputs,
+                             uint16_t n_filter_inputs,
+                             TupleDesc tupdesc,
+                             SeqScanLocalState &local)
+{
+	if (out_schema == nullptr || out_schema->n_columns == 0 ||
+	    filter_inputs == nullptr || n_filter_inputs == 0 ||
+	    n_filter_inputs > FILTER_MAX_INPUTS)
+		return false;
+
+	local.single_pass_deform_program.reset();
+	local.single_pass_extra_count = 0;
+
+	bool used_slots[kDataChunkMaxSlots]{};
+	const uint16_t n_proj = out_schema->n_columns;
+	if (n_proj > kMaxDeformTargets)
+		return false;
+
+	for (uint16_t s = 0; s < n_proj; ++s)
+	{
+		const ColumnSchema &col = out_schema->columns[s];
+		DeformDecodeKind kind;
+		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
+		    !MapColumnToDeformKind(col, kind))
+			return false;
+		used_slots[col.chunk_slot] = true;
+		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind);
+	}
+
+	uint16_t next_target_idx = n_proj;
+	for (uint16_t i = 0; i < n_filter_inputs; ++i)
+	{
+		const FilterInputDesc &fi = filter_inputs[i];
+		local.single_pass_filter_inputs[i] = fi;
+
+		int matched_slot = -1;
+		for (uint16_t s = 0; s < n_proj; ++s)
+		{
+			const ColumnSchema &col = out_schema->columns[s];
+			if (col.src_attno == fi.attno && col.decode_kind == fi.source_decode_kind)
+			{
+				matched_slot = col.chunk_slot;
+				break;
+			}
+		}
+		if (matched_slot >= 0)
+		{
+			local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(matched_slot);
+			continue;
+		}
+
+		if (next_target_idx >= kMaxDeformTargets)
+			return false;
+
+		int free_slot = -1;
+		for (uint16_t slot = 0; slot < kDataChunkMaxSlots; ++slot)
+		{
+			if (!used_slots[slot])
+			{
+				free_slot = static_cast<int>(slot);
+				used_slots[slot] = true;
+				break;
+			}
+		}
+		if (free_slot < 0)
+			return false;
+
+		DeformDecodeKind kind;
+		if (!MapFilterInputToDeformKind(fi, tupdesc, kind))
+			return false;
+		local.single_pass_deform_program.add_target(
+			(int) fi.attno - 1, (int) next_target_idx, kind);
+		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
+			SeqScanLocalState::SinglePassExtraBinding{
+				static_cast<uint8_t>(free_slot),
+				fi.source_decode_kind
+			};
+		local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(free_slot);
+		++next_target_idx;
+	}
+
+	local.single_pass_deform_program.finalize();
+	return true;
+}
+
+static inline void
+BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
+                              const SeqScanLocalState &local,
+                              PipelineChunk &out,
+                              DeformBindings &bindings)
+{
+	BuildDeformBindings(out_schema, out, bindings);
+	const uint16_t base = out_schema->n_columns;
+	for (uint16_t i = 0; i < local.single_pass_extra_count; ++i)
+	{
+		const auto &extra = local.single_pass_extra_bindings[i];
+		const uint16_t target_idx = base + i;
+		bindings.columns_data[target_idx] =
+			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.decode_kind);
+		bindings.columns_nulls[target_idx] = out.nulls[extra.chunk_slot];
+	}
+	bindings.ncolumns = static_cast<uint16_t>(base + local.single_pass_extra_count);
 }
 
 /*
@@ -829,6 +970,88 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			out.count = static_cast<uint16_t>(out.count + take);
 		}
 	}
+	else if (local.use_single_pass_deform && has_filter && !zero_col_output &&
+	         local.single_pass_deformer != nullptr && out.count == 0)
+	{
+		DeformBindings single_pass_bindings;
+		BuildSinglePassDeformBindings(out_schema, local, out, single_pass_bindings);
+		while (out.count == 0)
+		{
+			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+			{
+				if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 15u))
+				{
+					ReleaseSeqScanPage(local);
+					break;
+				}
+				if (!EnsureSeqScanPageLoaded(local, ctx))
+				{
+					local.exhausted = true;
+					break;
+				}
+
+				const uint32_t avail = static_cast<uint32_t>(
+					local.scan_desc->rs_ntuples - local.page_visible_index);
+				const uint32_t room = static_cast<uint32_t>(
+					PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+				const uint32_t take = std::min(avail, room);
+				Page page = BufferGetPage(local.scan_desc->rs_cbuf);
+				const Oid table_oid = RelationGetRelid(local.scan_desc->rs_base.rs_rd);
+				const BlockNumber blkno = local.scan_desc->rs_cblock;
+				for (uint32_t b = 0; b < take; ++b)
+				{
+					OffsetNumber offnum = local.scan_desc->rs_vistuples[local.page_visible_index++];
+					ItemId lpp = PageGetItemId(page, offnum);
+					HeapTupleData tuple;
+					tuple.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
+					if (tuple.t_data == nullptr)
+						continue;
+					if (local.n_active_runtime_filters > 0)
+					{
+						tuple.t_len = ItemIdGetLength(lpp);
+						tuple.t_tableOid = table_oid;
+						ItemPointerSet(&(tuple.t_self), blkno, offnum);
+						if (!PassesSeqScanRuntimeFilters(tuple, local))
+							continue;
+					}
+					const uint16_t row = out.count++;
+					local.single_pass_deformer->deform_tuple_header(
+						tuple.t_data, row, single_pass_bindings);
+				}
+			}
+
+			if (out.count == 0)
+				break;
+
+			uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+			const uint16_t surviving_n = EvalFilterProgramVectorized(
+				local.single_pass_filter_inputs,
+				n_filter_inputs_,
+				FilterInputSlotMode::SCRATCH_INPUT_INDEX,
+				filter_exprs,
+				n_filter_exprs_,
+				filter_steps,
+				n_filter_steps_,
+				filter_string_consts,
+				out,
+				local.filter_eval_ws,
+				surviving_ids);
+			if (surviving_n == 0)
+			{
+				out.reset_lightweight();
+				if (local.exhausted)
+					break;
+				continue;
+			}
+			if (surviving_n < out.count)
+			{
+				out.has_selection = true;
+				out.sel.count = surviving_n;
+				std::memcpy(out.sel.row_ids, surviving_ids, surviving_n * sizeof(uint16_t));
+			}
+			break;
+		}
+	}
 	else
 	{
 		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
@@ -921,6 +1144,57 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					*local.filter_chunk,
 					local.filter_eval_ws,
 					surviving_ids);
+
+				local.adaptive_eval_rows += cand_n;
+				local.adaptive_pass_rows += surviving_n;
+				if (!local.adaptive_decision_made && local.adaptive_eval_rows >= 512u)
+				{
+					local.adaptive_decision_made = true;
+					if (!zero_col_output && local.proj_deformer != nullptr &&
+					    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
+					    static_cast<uint64_t>(local.adaptive_eval_rows) * 60ull &&
+					    BuildSinglePassDeformProgram(
+					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, local))
+					{
+						local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
+							local.scan_tupdesc, &local.single_pass_deform_program);
+						bool single_jit_compiled = false;
+						const char *single_jit_reason = nullptr;
+#ifdef USE_LLVM
+						if (SeqScanJitDeformEnabled(ctx))
+						{
+							JitDeformFunc fn = nullptr;
+							JitContext   *jc = nullptr;
+							const char   *err = nullptr;
+							if (pg_yaap_try_compile_jit_deform_to_datachunk(
+							        local.scan_tupdesc,
+							        &local.single_pass_deform_program,
+							        &fn, &jc, &err) &&
+							    fn != nullptr)
+							{
+								single_jit_compiled = true;
+								local.single_pass_jit_func = fn;
+								local.single_pass_jit_context = jc;
+								local.single_pass_deformer->set_jit_func(fn);
+								if (jc != nullptr)
+									pg_yaap_register_llvm_jit_context(jc);
+							}
+							else
+								single_jit_reason = (err != nullptr && err[0] != '\0')
+									? err : "compile returned false without failure reason";
+						}
+						else
+							single_jit_reason = "disabled by pg_yaap.jit_deform";
+#endif
+						LogSeqScanDeformerJitDecision(ctx,
+						                              "single_pass",
+						                              local.single_pass_deform_program,
+						                              single_jit_compiled,
+						                              single_jit_reason);
+						local.use_single_pass_deform = true;
+					}
+				}
+
 				if (surviving_n == 0)
 					continue;
 

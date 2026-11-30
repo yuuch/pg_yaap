@@ -2344,24 +2344,34 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		(local.build_keys == nullptr || local.build_rows == nullptr)) ||
 		local.build_key_layout == nullptr || local.build_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join local build rows not initialized");
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0)
+		return SinkResultType::NEED_MORE_INPUT;
+	if (in.has_any_dictionary())
+		in.materialize_dictionaries();
+	if (in.has_any_constant())
+		in.materialize_constants();
 	bool chunk_has_null_key = false;
 	for (uint16_t key_idx = 0; key_idx < local.build_key_layout->column_count; ++key_idx)
 	{
 		const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
 		if (slot >= kDataChunkMaxSlots)
 			elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
 			if (in.nulls[slot][row_idx] != 0)
 			{
 				chunk_has_null_key = true;
 				break;
 			}
+		}
 		if (chunk_has_null_key)
 			break;
 	}
 	if (chunk_has_null_key)
 		(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
-	if (global.runtime_filter != nullptr && in.count > 0 && local.build_key_layout->column_count > 0)
+	if (global.runtime_filter != nullptr && local.build_key_layout->column_count > 0)
 	{
 		auto *rf = global.runtime_filter;
 		const auto &kcol = local.build_key_layout->columns[0];
@@ -2377,8 +2387,9 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		if (kcol.kind == TdcColumnKind::INT32)
 		{
 			const int32_t *vals = in.int32_columns[slot];
-			for (uint16_t r = 0; r < in.count; ++r)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t r = in.physical_row(s);
 				if (nulls[r] != 0)
 					continue;
 				const int64_t v = static_cast<int64_t>(vals[r]);
@@ -2398,8 +2409,9 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		else if (kcol.kind == TdcColumnKind::INT64)
 		{
 			const int64_t *vals = in.int64_columns[slot];
-			for (uint16_t r = 0; r < in.count; ++r)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
+				const uint16_t r = in.physical_row(s);
 				if (nulls[r] != 0)
 					continue;
 				const int64_t v = vals[r];
@@ -2483,9 +2495,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					layout->row_width, segment_rows, heap_capacity, 0, name);
 				writer.owner_tag = global.payload->owner_tag;
 			};
-			for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+			for (uint16_t s = 0; s < logical_n; ++s)
 			{
-				if (PipelineCancelRequestedEvery(ctx, row_idx))
+				const uint16_t row_idx = in.physical_row(s);
+				if (PipelineCancelRequestedEvery(ctx, s))
 					return SinkResultType::FINISHED;
 				const uint64_t hash = HashGroup(local.build_key_layout, in, row_idx);
 				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
@@ -2541,7 +2554,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 				}
 				++part.row_count;
 			}
-			local.build_input_rows += in.count;
+			local.build_input_rows += logical_n;
 			return SinkResultType::NEED_MORE_INPUT;
 		}
 		/* Direct hash-join rows are referenced by both finalize and probe.
@@ -2559,9 +2572,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		SpillDirectHashJoinPublishedSegments(ctx, local.key_segmented, "key");
 		if (!global.payload->build_rows_use_keys)
 			SpillDirectHashJoinPublishedSegments(ctx, local.row_segmented, "row");
-		for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+		for (uint16_t s = 0; s < logical_n; ++s)
 		{
-			if (PipelineCancelRequestedEvery(ctx, row_idx))
+			const uint16_t row_idx = in.physical_row(s);
+			if (PipelineCancelRequestedEvery(ctx, s))
 				return SinkResultType::FINISHED;
 			buffer::YaapSegmentedRowHandle key_handle;
 			TupleDataCollection *key_store = nullptr;
@@ -2618,7 +2632,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join payload reference failed")));
 			}
 		}
-		local.build_input_rows += in.count;
+		local.build_input_rows += logical_n;
 		local.build_keys_dp = local.key_segmented.active.IsValid()
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, local.key_segmented.arena_dp,
 				local.key_segmented.active)->payload_dp : InvalidDsaPointer;
@@ -2632,9 +2646,10 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
-	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
+	for (uint16_t s = 0; s < logical_n; ++s)
 	{
-		if (PipelineCancelRequestedEvery(ctx, row_idx))
+		const uint16_t row_idx = in.physical_row(s);
+		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
 		EnsureJoinLocalCapacity(ctx,
 			global.payload,
@@ -2663,7 +2678,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	}
 
 	(void) ctx;
-	local.build_input_rows += in.count;
+	local.build_input_rows += logical_n;
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -4009,6 +4024,16 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
+	const uint16_t in_logical = in.logical_count();
+	if (in_logical == 0)
+	{
+		out.reset();
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	if (in.has_any_dictionary())
+		in.materialize_dictionaries();
+	if (in.has_any_constant())
+		in.materialize_constants();
 	dsa_pointer payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
@@ -4111,14 +4136,14 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
 			out.reset();
-			if (in.count > 0)
+			if (in_logical > 0)
 			{
 				uint16_t unmatched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const uint8_t *null_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 				const TupleDataCollection *null_build_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
-				for (uint16_t i = 0; i < in.count; ++i)
+				for (uint16_t i = 0; i < in_logical; ++i)
 				{
-					unmatched_probe_rows[i] = i;
+					unmatched_probe_rows[i] = in.physical_row(i);
 					null_build_rows[i] = nullptr;
 					null_build_tdcs[i] = nullptr;
 				}
@@ -4130,8 +4155,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					op_state.fast_probe.output_column_count,
 					out,
 					0,
-					in.count);
-				out.count = in.count;
+					in_logical);
+				out.count = in_logical;
 				if (join_mode == HashJoinMatchMode::MARK)
 				{
 					for (uint16_t col_idx = 0; col_idx < output_column_count; ++col_idx)
@@ -4305,12 +4330,13 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			PgVector<uint16_t> offsets(payload->build_partition_count, 0,
 				PgMemoryContextAllocator<uint16_t>(ctx.mcxt));
-			for (uint16_t i = 0; i < in.count; ++i)
+			for (uint16_t s = 0; s < in_logical; ++s)
 			{
+				const uint16_t row = in.physical_row(s);
 				uint64_t hash = 0;
-				if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, i, hash))
-					hash = HashGroup(probe_layout, in, i);
-				op_state.probe_hashes[i] = hash;
+				if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, row, hash))
+					hash = HashGroup(probe_layout, in, row);
+				op_state.probe_hashes[row] = hash;
 				++offsets[HashJoinPartitionIndex(hash, payload)];
 			}
 			uint16_t offset = 0;
@@ -4320,14 +4346,17 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				count = offset;
 				offset += rows;
 			}
-			for (uint16_t i = 0; i < in.count; ++i)
+			for (uint16_t s = 0; s < in_logical; ++s)
+			{
+				const uint16_t row = in.physical_row(s);
 				op_state.probe_order[offsets[HashJoinPartitionIndex(
-					op_state.probe_hashes[i], payload)]++] = i;
+					op_state.probe_hashes[row], payload)]++] = row;
+			}
 		}
 		else
 		{
-			for (uint16_t i = 0; i < in.count; ++i)
-				op_state.probe_order[i] = i;
+			for (uint16_t s = 0; s < in_logical; ++s)
+				op_state.probe_order[s] = in.physical_row(s);
 		}
 	}
 	else if (partitioned_build && op_state.cursor.have_build_cursor)
@@ -4336,7 +4365,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	HashJoinReadWindow window(ctx, payload->segment_arena_dp);
 	PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 	{
-		while (op_state.cursor.probe_row_idx < in.count)
+		while (op_state.cursor.probe_row_idx < in_logical)
 		{
 			const uint16_t probe_row_idx = op_state.probe_order[op_state.cursor.probe_row_idx];
 			uint16_t batch_count = 0;
@@ -4681,7 +4710,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 	window.Release();
-	if (op_state.cursor.probe_row_idx >= in.count)
+	if (op_state.cursor.probe_row_idx >= in_logical)
 	{
 		op_state.cursor.active_probe = false;
 		op_state.cursor.current_input_drained = out.count > 0;

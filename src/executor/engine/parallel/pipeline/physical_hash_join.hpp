@@ -169,6 +169,7 @@ public:
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return true; }
 	bool IsPipelineBreaker() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
