@@ -3,12 +3,136 @@
 #include "core/types.hpp"
 #include "core/memory.hpp"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace pg_yaap
 {
 
 static constexpr size_t kVectorSimdAlignment = 64;
 static constexpr uint16_t kDataChunkInlineSlots = 16;
 static constexpr uint16_t kDataChunkMaxSlots = 192;
+
+namespace detail {
+
+#if defined(__aarch64__)
+static inline uint16_t
+SimdMoveMaskNonZeroU8x16(const uint8_t *bytes)
+{
+	alignas(16) static constexpr uint8_t kBitWeights[16] = {
+		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+	};
+	const uint8x16_t v = vld1q_u8(bytes);
+	const uint8x16_t nz = vcgtq_u8(v, vdupq_n_u8(0));
+	const uint8x16_t weighted = vandq_u8(nz, vld1q_u8(kBitWeights));
+	const uint8x16_t p1 = vpaddq_u8(weighted, weighted);
+	const uint8x16_t p2 = vpaddq_u8(p1, p1);
+	const uint8x16_t p3 = vpaddq_u8(p2, p2);
+	return vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
+}
+#elif defined(__SSE2__)
+static inline uint16_t
+SimdMoveMaskNonZeroU8x16(const uint8_t *bytes)
+{
+	const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes));
+	const __m128i eqz = _mm_cmpeq_epi8(v, _mm_setzero_si128());
+	return static_cast<uint16_t>((~_mm_movemask_epi8(eqz)) & 0xFFFF);
+}
+#endif
+
+static inline uint8_t
+SwarPackNonZeroBytes8(uint64_t raw)
+{
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+	if (raw == 0)
+		return 0;
+	const uint64_t lo7 = raw & UINT64CONST(0x7F7F7F7F7F7F7F7F);
+	const uint64_t nz_msb =
+		((lo7 + UINT64CONST(0x7F7F7F7F7F7F7F7F)) | raw) & UINT64CONST(0x8080808080808080);
+	const uint64_t chunk01 = nz_msb >> 7;
+	return static_cast<uint8_t>((chunk01 * UINT64CONST(0x0102040810204080)) >> 56);
+#else
+	uint8_t mask = 0;
+	const uint8_t *p = reinterpret_cast<const uint8_t *>(&raw);
+	for (uint8_t i = 0; i < 8; ++i)
+		if (p[i] != 0)
+			mask |= static_cast<uint8_t>(1u << i);
+	return mask;
+#endif
+}
+
+static inline uint64_t
+PackNonZeroBytes64(const uint8_t *bytes, uint16_t limit)
+{
+	if (limit == 64u)
+	{
+#if defined(__aarch64__)
+		const uint8x16_t v0 = vld1q_u8(bytes + 0);
+		const uint8x16_t v1 = vld1q_u8(bytes + 16);
+		const uint8x16_t v2 = vld1q_u8(bytes + 32);
+		const uint8x16_t v3 = vld1q_u8(bytes + 48);
+		const uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+		if (vmaxvq_u8(any) == 0)
+			return 0;
+		return static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 0)) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 16)) << 16) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 32)) << 32) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 48)) << 48);
+#elif defined(__SSE2__)
+		const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 0));
+		const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 16));
+		const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 32));
+		const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 48));
+		const __m128i any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+		if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF)
+			return 0;
+		return static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 0)) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 16)) << 16) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 32)) << 32) |
+			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 48)) << 48);
+#endif
+	}
+
+	uint64_t mask = 0;
+	uint16_t bit = 0;
+#if defined(__aarch64__) || defined(__SSE2__)
+	for (; bit + 16u <= limit; bit += 16u)
+		mask |= static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + bit)) << bit;
+#endif
+	for (; bit + 8u <= limit; bit += 8u)
+	{
+		uint64_t chunk8 = 0;
+		std::memcpy(&chunk8, bytes + bit, sizeof(chunk8));
+		mask |= static_cast<uint64_t>(SwarPackNonZeroBytes8(chunk8)) << bit;
+	}
+	for (; bit < limit; ++bit)
+	{
+		if (bytes[bit] != 0)
+			mask |= (uint64_t{1} << bit);
+	}
+	return mask;
+}
+
+static inline void
+UnpackMask8ToBytes(uint8_t mask8, uint8_t *dst)
+{
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+	const uint64_t bcast = static_cast<uint64_t>(mask8) * UINT64CONST(0x0101010101010101);
+	const uint64_t iso = bcast & UINT64CONST(0x8040201008040201);
+	const uint64_t out8 =
+		((iso + UINT64CONST(0x7F7F7F7F7F7F7F7F)) & UINT64CONST(0x8080808080808080)) >> 7;
+	std::memcpy(dst, &out8, sizeof(out8));
+#else
+	for (uint8_t i = 0; i < 8; ++i)
+		dst[i] = (mask8 >> i) & 1u;
+#endif
+}
+
+} // namespace detail
 
 struct SelectionVector {
 	uint16_t row_ids[DEFAULT_CHUNK_SIZE];
@@ -198,38 +322,17 @@ struct alignas(kVectorSimdAlignment) ValidityMask {
 			set_all_valid(n);
 			return;
 		}
-		bool any_null = false;
+		uint64_t any_null_bits = 0;
 		const uint16_t nwords = (n + 63u) / 64u;
 		for (uint16_t w = 0; w < nwords; ++w)
 		{
 			const uint16_t base = static_cast<uint16_t>(w * 64u);
 			const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(n - base));
-			uint64_t valid_word = ~uint64_t{0};
-			uint16_t bit = 0;
-			for (; bit + 8u <= limit; bit += 8u)
-			{
-				uint64_t chunk8 = 0;
-				std::memcpy(&chunk8, null_bytes + base + bit, sizeof(chunk8));
-				if (chunk8 == 0)
-					continue;
-				any_null = true;
-				for (uint16_t k = 0; k < 8u; ++k)
-				{
-					if (null_bytes[base + bit + k] != 0)
-						valid_word &= ~(uint64_t{1} << (bit + k));
-				}
-			}
-			for (; bit < limit; ++bit)
-			{
-				if (null_bytes[base + bit] != 0)
-				{
-					any_null = true;
-					valid_word &= ~(uint64_t{1} << bit);
-				}
-			}
-			words[w] = valid_word;
+			const uint64_t null_mask = detail::PackNonZeroBytes64(null_bytes + base, limit);
+			any_null_bits |= null_mask;
+			words[w] = ~null_mask;
 		}
-		all_valid = !any_null;
+		all_valid = (any_null_bits == 0);
 	}
 
 	void to_null_bytes(uint8_t *null_bytes, uint16_t n) const
@@ -252,8 +355,12 @@ struct alignas(kVectorSimdAlignment) ValidityMask {
 				std::memset(null_bytes + base, 0, limit);
 				continue;
 			}
-			for (uint16_t bit = 0; bit < limit; ++bit)
-				null_bytes[base + bit] = ((word >> bit) & uint64_t{1}) == 0 ? 1 : 0;
+			const uint64_t null_word = ~word;
+			uint16_t bit = 0;
+			for (; bit + 8u <= limit; bit += 8u)
+				detail::UnpackMask8ToBytes(static_cast<uint8_t>(null_word >> bit), null_bytes + base + bit);
+			for (; bit < limit; ++bit)
+				null_bytes[base + bit] = static_cast<uint8_t>((null_word >> bit) & uint64_t{1});
 		}
 	}
 };
@@ -402,6 +509,34 @@ struct VecConstantSlot {
 	double f64 = 0.0;
 	NumericWideInt wide = WideIntFromInt64(0);
 	VecStringRef str{0, 0, 0};
+};
+
+enum class VecPhysicalType : uint8_t {
+	INT32 = 0,
+	INT64 = 1,
+	WIDE128 = 2,
+	DOUBLE = 3,
+	STRING_REF = 4,
+};
+
+enum class VecEncodingKind : uint8_t {
+	FLAT = 0,
+	CONSTANT = 1,
+	DICTIONARY = 2,
+};
+
+/* Unified, zero-allocation descriptor over a single logical column slot so
+ * vectorized kernels resolve encoding/null/data pointers once per chunk. */
+struct ColumnVectorView {
+	VecPhysicalType physical_type = VecPhysicalType::INT32;
+	VecEncodingKind encoding = VecEncodingKind::FLAT;
+	uint8_t slot = 0;
+	uint8_t source_slot = 0;
+	const void *flat_data = nullptr;
+	const uint8_t *null_bytes = nullptr;
+	const uint16_t *dict_indices = nullptr;
+	const VecConstantSlot *constant = nullptr;
+	const char *string_arena_base = nullptr;
 };
 
 template <uint16_t Capacity>
@@ -1079,21 +1214,23 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		if (any_dict_active)
 			materialize_dictionaries();
 
-		bool is_identity_prefix = (selected <= count);
-		for (uint16_t i = 0; i < selected && is_identity_prefix; ++i)
+		uint16_t first_diff = 0;
+		if (selected <= count)
 		{
-			if (sel.row_ids[i] != i)
-				is_identity_prefix = false;
+			while (first_diff < selected && sel.row_ids[first_diff] == first_diff)
+				++first_diff;
 		}
+		const bool is_identity_prefix = (selected <= count && first_diff == selected);
 
 		if (!is_identity_prefix)
 		{
-			/* Check if row_ids are strictly increasing so in-place forward
-			 * gather never clobbers a source row needed later. */
+			const uint16_t *__restrict sids = sel.row_ids;
+			/* Check if row_ids are non-decreasing with row_ids[i] >= i so in-place
+			 * column-major forward gather never clobbers a source row needed later. */
 			bool monotonic = true;
-			for (uint16_t i = 0; i < selected; ++i)
+			for (uint16_t i = first_diff; i < selected; ++i)
 			{
-				if (sel.row_ids[i] < i || (i > 0 && sel.row_ids[i] < sel.row_ids[i - 1]))
+				if (sids[i] < i || (i > 0 && sids[i] < sids[i - 1]))
 				{
 					monotonic = false;
 					break;
@@ -1102,32 +1239,53 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 
 			if (monotonic)
 			{
-				for (uint16_t write_idx = 0; write_idx < selected; ++write_idx)
+				for (uint16_t slot = 0; slot < double_columns.max_slot_count; ++slot)
 				{
-					const uint16_t row = sel.row_ids[write_idx];
-					if (write_idx == row)
+					if (!double_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
 						continue;
-					for (uint16_t slot = 0; slot < double_columns.max_slot_count; ++slot)
-						if (double_columns.has_slot(slot) && !is_constant(static_cast<uint8_t>(slot)))
-							double_columns[slot][write_idx] = double_columns[slot][row];
-					for (uint16_t slot = 0; slot < int64_columns.max_slot_count; ++slot)
+					double *col = double_columns[slot];
+					for (uint16_t w = first_diff; w < selected; ++w)
+						col[w] = col[sids[w]];
+				}
+				for (uint16_t slot = 0; slot < int64_columns.max_slot_count; ++slot)
+				{
+					if (is_constant(static_cast<uint8_t>(slot)))
+						continue;
+					if (int64_columns.has_slot(slot))
 					{
-						if (is_constant(static_cast<uint8_t>(slot)))
-							continue;
-						if (int64_columns.has_slot(slot))
-							int64_columns[slot][write_idx] = int64_columns[slot][row];
-						if (NumericWideInt *w = wide128_slot_data(static_cast<uint8_t>(slot)))
-							w[write_idx] = w[row];
+						int64_t *col = int64_columns[slot];
+						for (uint16_t w = first_diff; w < selected; ++w)
+							col[w] = col[sids[w]];
 					}
-					for (uint16_t slot = 0; slot < int32_columns.max_slot_count; ++slot)
-						if (int32_columns.has_slot(slot) && !is_constant(static_cast<uint8_t>(slot)))
-							int32_columns[slot][write_idx] = int32_columns[slot][row];
-					for (uint16_t slot = 0; slot < string_columns.max_slot_count; ++slot)
-						if (string_columns.has_slot(slot) && !is_constant(static_cast<uint8_t>(slot)))
-							string_columns[slot][write_idx] = string_columns[slot][row];
-					for (uint16_t slot = 0; slot < nulls.max_slot_count; ++slot)
-						if (nulls.has_slot(slot) && !is_constant(static_cast<uint8_t>(slot)))
-							nulls[slot][write_idx] = nulls[slot][row];
+					if (NumericWideInt *wcol = wide128_slot_data(static_cast<uint8_t>(slot)))
+					{
+						for (uint16_t w = first_diff; w < selected; ++w)
+							wcol[w] = wcol[sids[w]];
+					}
+				}
+				for (uint16_t slot = 0; slot < int32_columns.max_slot_count; ++slot)
+				{
+					if (!int32_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+						continue;
+					int32_t *col = int32_columns[slot];
+					for (uint16_t w = first_diff; w < selected; ++w)
+						col[w] = col[sids[w]];
+				}
+				for (uint16_t slot = 0; slot < string_columns.max_slot_count; ++slot)
+				{
+					if (!string_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+						continue;
+					VecStringRef *col = string_columns[slot];
+					for (uint16_t w = first_diff; w < selected; ++w)
+						col[w] = col[sids[w]];
+				}
+				for (uint16_t slot = 0; slot < nulls.max_slot_count; ++slot)
+				{
+					if (!nulls.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+						continue;
+					uint8_t *col = nulls[slot];
+					for (uint16_t w = first_diff; w < selected; ++w)
+						col[w] = col[sids[w]];
 				}
 			}
 			else
@@ -1318,6 +1476,82 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	const char *get_string_ptr(const VecStringRef &ref) const
 	{
 		return VecStringRefDataPtr(ref, string_arena.data());
+	}
+
+	ColumnVectorView vector_view(uint8_t slot, VecPhysicalType ptype) const
+	{
+		ColumnVectorView v{};
+		v.physical_type = ptype;
+		v.slot = slot;
+		v.source_slot = slot;
+		v.string_arena_base = string_arena.data();
+		if (unlikely(any_const_active && has_constant_bit(slot)))
+		{
+			v.encoding = VecEncodingKind::CONSTANT;
+			v.constant = &constants[slot];
+			return v;
+		}
+		if (unlikely(any_dict_active))
+		{
+			switch (ptype)
+			{
+				case VecPhysicalType::INT32:
+					if (int32_dict[slot].active)
+					{
+						v.encoding = VecEncodingKind::DICTIONARY;
+						v.source_slot = int32_dict[slot].source_slot;
+						v.dict_indices = int32_dict_indices.try_get(slot);
+					}
+					break;
+				case VecPhysicalType::INT64:
+				case VecPhysicalType::WIDE128:
+					if (int64_dict[slot].active)
+					{
+						v.encoding = VecEncodingKind::DICTIONARY;
+						v.source_slot = int64_dict[slot].source_slot;
+						v.dict_indices = int64_dict_indices.try_get(slot);
+					}
+					break;
+				case VecPhysicalType::DOUBLE:
+					if (double_dict[slot].active)
+					{
+						v.encoding = VecEncodingKind::DICTIONARY;
+						v.source_slot = double_dict[slot].source_slot;
+						v.dict_indices = double_dict_indices.try_get(slot);
+					}
+					break;
+				case VecPhysicalType::STRING_REF:
+					if (string_dict[slot].active)
+					{
+						v.encoding = VecEncodingKind::DICTIONARY;
+						v.source_slot = string_dict[slot].source_slot;
+						v.dict_indices = string_dict_indices.try_get(slot);
+					}
+					break;
+			}
+		}
+		v.null_bytes = nulls.try_get(v.source_slot);
+		switch (ptype)
+		{
+			case VecPhysicalType::INT32:
+				v.flat_data = int32_columns.try_get(v.source_slot);
+				break;
+			case VecPhysicalType::INT64:
+				v.flat_data = int64_columns.try_get(v.source_slot);
+				break;
+			case VecPhysicalType::WIDE128:
+				v.flat_data = has_wide128_bit(v.source_slot)
+					? static_cast<const void *>(wide128_slot_data(v.source_slot))
+					: static_cast<const void *>(int64_columns.try_get(v.source_slot));
+				break;
+			case VecPhysicalType::DOUBLE:
+				v.flat_data = double_columns.try_get(v.source_slot);
+				break;
+			case VecPhysicalType::STRING_REF:
+				v.flat_data = string_columns.try_get(v.source_slot);
+				break;
+		}
+		return v;
 	}
 
 	void get_double_ptrs(double **out) { for (int i = 0; i < kDataChunkInlineSlots; i++) out[i] = double_columns[i]; }

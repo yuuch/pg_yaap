@@ -339,6 +339,52 @@ PhysicalCrossProduct::shared_payload_dp() const
 	return desc_ != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
 }
 
+void
+PhysicalCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	dsa_pointer right_layout_dp = right_payload_layout_dp_;
+	if (!DsaPointerIsValid(right_layout_dp) && desc_ != nullptr)
+		right_layout_dp = desc_->body.cross_product.right_payload_layout;
+	const TupleDataLayout *right_layout = ResolveLayout(ctx.dsa, right_layout_dp);
+	if (right_layout == nullptr)
+		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
+
+	dsa_pointer payload_dp = shared_payload_dp();
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(payload_dp))
+		return;
+
+	payload_dp = dsa_allocate0(ctx.dsa, sizeof(CrossProductSharedPayload));
+	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
+	payload->finalized = false;
+	pg_atomic_init_u32(&payload->release_state, 0);
+	payload->combined_row_count = 0;
+	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(payload->local_state_slot_count) * sizeof(CrossProductLocalBuildRegistryEntry));
+	const uint32_t global_row_capacity = std::min<uint32_t>(
+		std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
+	InitCrossProductGlobalSegment(ctx, payload, right_layout_dp,
+		right_layout, global_row_capacity);
+	if (!payload->segment_backed)
+	{
+		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(right_layout,
+			global_row_capacity);
+		payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
+			global_row_capacity,
+			right_layout->row_width,
+			heap_capacity);
+		TupleDataCollectionInit(ResolveTdc(ctx.dsa, payload->build_rows_dp),
+			global_row_capacity,
+			right_layout->row_width,
+			right_layout_dp,
+			heap_capacity);
+	}
+	StoreSharedPayloadOnDescriptor(this, payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -347,43 +393,13 @@ PhysicalCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 	state->desc = desc_;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
+	if (!DsaPointerIsValid(state->shared_payload_dp))
+		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(state->right_layout_dp) && desc_ != nullptr)
 		state->right_layout_dp = desc_->body.cross_product.right_payload_layout;
 	state->right_layout = ResolveLayout(ctx.dsa, state->right_layout_dp);
 	if (state->right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
-
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(state->shared_payload_dp))
-	{
-		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(CrossProductSharedPayload));
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-		state->payload->local_state_slot_count = EffectiveWorkerCount(ctx);
-		state->payload->finalized = false;
-		pg_atomic_init_u32(&state->payload->release_state, 0);
-		state->payload->combined_row_count = 0;
-		LWLockInitialize(&state->payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-		state->payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(state->payload->local_state_slot_count) * sizeof(CrossProductLocalBuildRegistryEntry));
-		const uint32_t global_row_capacity = std::min<uint32_t>(
-			std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
-		InitCrossProductGlobalSegment(ctx, state->payload, state->right_layout_dp,
-			state->right_layout, global_row_capacity);
-		if (!state->payload->segment_backed)
-		{
-			const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->right_layout,
-				global_row_capacity);
-			state->payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
-				global_row_capacity,
-				state->right_layout->row_width,
-				heap_capacity);
-			TupleDataCollectionInit(ResolveTdc(ctx.dsa, state->payload->build_rows_dp),
-				global_row_capacity,
-				state->right_layout->row_width,
-				state->right_layout_dp,
-				heap_capacity);
-		}
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
 
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 	if (state->payload == nullptr)
@@ -402,9 +418,23 @@ PhysicalCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (global.payload == nullptr || global.right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product local sink state missing global payload");
 
+	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
+	const uint32_t slot = ExecutionTaskSlot(ctx);
+	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
+		elog(ERROR, "pg_yaap: cross product local build registry missing");
+
 	auto state = std::make_unique<CrossProductLocalSinkState>();
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
+	if (DsaPointerIsValid(registry[slot].build_rows_dp))
+	{
+		state->build_rows_dp = registry[slot].build_rows_dp;
+		state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
+		if (state->build_rows == nullptr)
+			elog(ERROR, "pg_yaap: cross product registered local build rows missing");
+		return state;
+	}
+
 	const uint32_t local_slot_count = std::max<uint32_t>(1, global.payload->local_state_slot_count);
 	const uint32_t local_row_capacity =
 		std::max<uint32_t>(1024u, (max_rows_ + local_slot_count - 1) / local_slot_count);
@@ -423,12 +453,7 @@ PhysicalCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (state->build_rows == nullptr)
 		elog(ERROR, "pg_yaap: cross product local build rows allocation failed");
 
-	{
-		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: cross product local build registry missing");
-		registry[ExecutionTaskSlot(ctx)].build_rows_dp = state->build_rows_dp;
-	}
+	registry[slot].build_rows_dp = state->build_rows_dp;
 	return state;
 }
 
@@ -523,6 +548,8 @@ PhysicalCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		}
 		PG_END_TRY();
 		LWLockRelease(&global.payload->mutex);
+		pg_atomic_write_u32(&local.build_rows->row_count, 0);
+		pg_atomic_write_u32(&local.build_rows->heap_used, 0);
 		return SinkCombineResultType::FINISHED;
 	}
 	uint32_t row_idx = 0;
@@ -560,6 +587,8 @@ PhysicalCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		PG_END_TRY();
 		LWLockRelease(&global.payload->mutex);
 	}
+	pg_atomic_write_u32(&local.build_rows->row_count, 0);
+	pg_atomic_write_u32(&local.build_rows->heap_used, 0);
 	return SinkCombineResultType::FINISHED;
 }
 

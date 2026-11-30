@@ -576,7 +576,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
-		if (layout->validity_width > 0 && chunk.nulls[col.src_col_idx][row_idx] != 0)
+		if (layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx))
 		{
 			std::memset(row_ptr + col.offset, 0, col.width);
 			continue;
@@ -638,7 +638,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 		auto *bitmap = row_ptr + TupleDataLayoutValidityOffset(layout);
 		std::memset(bitmap, 0, layout->validity_width);
 		for (uint16_t i = 0; i < layout->column_count; ++i)
-			if (chunk.nulls[layout->columns[i].src_col_idx][row_idx] != 0)
+			if (chunk.is_null(static_cast<uint8_t>(layout->columns[i].src_col_idx), row_idx))
 				bitmap[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
 	}
 }
@@ -982,7 +982,7 @@ HashGroup(const TupleDataLayout *layout,
 	Assert(row_idx < chunk.count);
 
 	if (layout->column_count == 1 &&
-		!(layout->validity_width > 0 && chunk.nulls[layout->columns[0].src_col_idx][row_idx] != 0))
+		!(layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(layout->columns[0].src_col_idx), row_idx)))
 	{
 		const TdcColumnDesc &col = layout->columns[0];
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
@@ -1007,7 +1007,7 @@ HashGroup(const TupleDataLayout *layout,
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
 
 		uint64_t value = 0;
-		if (layout->validity_width > 0 && chunk.nulls[col.src_col_idx][row_idx] != 0)
+		if (layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx))
 		{
 			value = UINT64CONST(0x9e3779b97f4a7c15);
 		}
@@ -1079,6 +1079,269 @@ HashPairGroupInt32Values(int32_t v0, int32_t v1)
 	h = HashCombine(h, static_cast<uint32_t>(v0), 0);
 	h = HashCombine(h, static_cast<uint32_t>(v1), 1);
 	return Mix64(h ^ 2u);
+}
+
+void
+HashGroupBatchLogical(const TupleDataLayout *layout,
+                      const PipelineChunk &chunk,
+                      uint64_t *__restrict out_hashes)
+{
+	Assert(layout != nullptr && out_hashes != nullptr);
+	const uint16_t logical_n = chunk.logical_count();
+	if (logical_n == 0)
+		return;
+
+	const uint16_t ncols = layout->column_count;
+	const bool check_nulls = (layout->validity_width > 0);
+	const bool dense = !chunk.has_selection;
+	const uint16_t *__restrict sel = chunk.sel.row_ids;
+
+	/* Fast fused 1-column INT32 / INT64 single-pass SIMD loops. */
+	if (ncols == 1)
+	{
+		const TdcColumnDesc &col0 = layout->columns[0];
+		const uint8_t s0 = static_cast<uint8_t>(col0.src_col_idx);
+		if (col0.kind == TdcColumnKind::INT32 || col0.kind == TdcColumnKind::INT64)
+		{
+			const VecPhysicalType ptype =
+				(col0.kind == TdcColumnKind::INT32) ? VecPhysicalType::INT32 : VecPhysicalType::INT64;
+			const ColumnVectorView v0 = chunk.vector_view(s0, ptype);
+			const bool has_nulls = check_nulls && chunk.column_has_nulls(s0, chunk.count);
+			if (v0.encoding == VecEncodingKind::FLAT && v0.flat_data != nullptr && !has_nulls)
+			{
+				if (col0.kind == TdcColumnKind::INT32)
+				{
+					const auto *__restrict data = static_cast<const int32_t *>(v0.flat_data);
+					if (dense)
+					{
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = HashSingleGroupInt32Value(data[r]);
+					}
+					else
+					{
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = HashSingleGroupInt32Value(data[sel[s]]);
+					}
+				}
+				else
+				{
+					const auto *__restrict data = static_cast<const int64_t *>(v0.flat_data);
+					if (dense)
+					{
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = HashSingleGroupInt64Value(data[r]);
+					}
+					else
+					{
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = HashSingleGroupInt64Value(data[sel[s]]);
+					}
+				}
+				return;
+			}
+		}
+	}
+	else if (ncols == 2)
+	{
+		const TdcColumnDesc &c0 = layout->columns[0];
+		const TdcColumnDesc &c1 = layout->columns[1];
+		if (c0.kind == TdcColumnKind::INT32 && c1.kind == TdcColumnKind::INT32)
+		{
+			const uint8_t s0 = static_cast<uint8_t>(c0.src_col_idx);
+			const uint8_t s1 = static_cast<uint8_t>(c1.src_col_idx);
+			const ColumnVectorView v0 = chunk.vector_view(s0, VecPhysicalType::INT32);
+			const ColumnVectorView v1 = chunk.vector_view(s1, VecPhysicalType::INT32);
+			const bool has_nulls = check_nulls &&
+				(chunk.column_has_nulls(s0, chunk.count) || chunk.column_has_nulls(s1, chunk.count));
+			if (v0.encoding == VecEncodingKind::FLAT && v1.encoding == VecEncodingKind::FLAT &&
+				v0.flat_data != nullptr && v1.flat_data != nullptr && !has_nulls)
+			{
+				const auto *__restrict d0 = static_cast<const int32_t *>(v0.flat_data);
+				const auto *__restrict d1 = static_cast<const int32_t *>(v1.flat_data);
+				if (dense)
+				{
+					for (uint16_t r = 0; r < logical_n; ++r)
+						out_hashes[r] = HashPairGroupInt32Values(d0[r], d1[r]);
+				}
+				else
+				{
+					for (uint16_t s = 0; s < logical_n; ++s)
+					{
+						const uint16_t r = sel[s];
+						out_hashes[s] = HashPairGroupInt32Values(d0[r], d1[r]);
+					}
+				}
+				return;
+			}
+		}
+	}
+
+	/* General K-column column-at-a-time vectorized hashing. */
+	std::fill_n(out_hashes, logical_n, HashStart());
+	for (uint16_t i = 0; i < ncols; ++i)
+	{
+		const TdcColumnDesc &col = layout->columns[i];
+		const uint8_t slot = static_cast<uint8_t>(col.src_col_idx);
+		Assert(slot < kDataChunkMaxSlots);
+
+		VecPhysicalType ptype = VecPhysicalType::INT64;
+		switch (col.kind)
+		{
+			case TdcColumnKind::INT32: ptype = VecPhysicalType::INT32; break;
+			case TdcColumnKind::INT64: ptype = VecPhysicalType::INT64; break;
+			case TdcColumnKind::INT128: ptype = VecPhysicalType::WIDE128; break;
+			case TdcColumnKind::DOUBLE: ptype = VecPhysicalType::DOUBLE; break;
+			case TdcColumnKind::STRING_REF: ptype = VecPhysicalType::STRING_REF; break;
+		}
+		const ColumnVectorView view = chunk.vector_view(slot, ptype);
+		const uint64_t col_salt = UINT64CONST(0x9e3779b97f4a7c15) * static_cast<uint64_t>(i + 1);
+
+		if (view.encoding == VecEncodingKind::CONSTANT)
+		{
+			uint64_t cval = 0;
+			if (check_nulls && view.constant->is_null)
+			{
+				cval = UINT64CONST(0x9e3779b97f4a7c15);
+			}
+			else
+			{
+				switch (col.kind)
+				{
+					case TdcColumnKind::INT32: cval = static_cast<uint32_t>(view.constant->i32); break;
+					case TdcColumnKind::INT64: cval = static_cast<uint64_t>(view.constant->i64); break;
+					case TdcColumnKind::INT128: cval = HashWideIntValue(view.constant->wide); break;
+					case TdcColumnKind::DOUBLE: std::memcpy(&cval, &view.constant->f64, sizeof(cval)); break;
+					case TdcColumnKind::STRING_REF:
+					{
+						const VecStringRef &ref = view.constant->str;
+						const char *ptr = VecStringRefDataPtr(ref, view.string_arena_base);
+						cval = Mix64(ref.prefix ^ static_cast<uint64_t>(ref.len));
+						for (uint32_t b = 0; b < ref.len; ++b)
+							cval = HashCombine(cval, static_cast<unsigned char>(ptr[b]), static_cast<uint16_t>(i + b));
+						break;
+					}
+				}
+			}
+			const uint64_t mixed_lane = Mix64(cval + col_salt);
+			for (uint16_t s = 0; s < logical_n; ++s)
+				out_hashes[s] = Mix64(out_hashes[s] ^ mixed_lane);
+			continue;
+		}
+
+		const bool col_has_nulls = check_nulls &&
+			view.null_bytes != nullptr &&
+			std::memchr(view.null_bytes, 1, chunk.count) != nullptr;
+		if (view.encoding == VecEncodingKind::FLAT && view.flat_data != nullptr && !col_has_nulls)
+		{
+			switch (col.kind)
+			{
+				case TdcColumnKind::INT32:
+				{
+					const auto *__restrict d = static_cast<const int32_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(static_cast<uint32_t>(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint32_t>(d[sel[s]]) + col_salt));
+					continue;
+				}
+				case TdcColumnKind::INT64:
+				{
+					const auto *__restrict d = static_cast<const int64_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(static_cast<uint64_t>(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint64_t>(d[sel[s]]) + col_salt));
+					continue;
+				}
+				case TdcColumnKind::DOUBLE:
+				{
+					const auto *__restrict d = static_cast<const uint64_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(d[r] + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(d[sel[s]] + col_salt));
+					continue;
+				}
+				default:
+					break;
+			}
+		}
+
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = dense ? s : sel[s];
+			uint64_t value = 0;
+			if (check_nulls && chunk.is_null(slot, row_idx))
+			{
+				value = UINT64CONST(0x9e3779b97f4a7c15);
+			}
+			else
+			{
+				switch (col.kind)
+				{
+					case TdcColumnKind::INT32:
+						value = static_cast<uint32_t>(chunk.get_int32(slot, row_idx));
+						break;
+					case TdcColumnKind::INT64:
+						value = static_cast<uint64_t>(chunk.get_int64(slot, row_idx));
+						break;
+					case TdcColumnKind::INT128:
+						value = HashWideIntValue(chunk.get_wide128(slot, row_idx));
+						break;
+					case TdcColumnKind::DOUBLE:
+					{
+						double dv = chunk.get_double(slot, row_idx);
+						std::memcpy(&value, &dv, sizeof(value));
+						break;
+					}
+					case TdcColumnKind::STRING_REF:
+					{
+						const VecStringRef ref = chunk.get_string_ref(slot, row_idx);
+						const char *ptr = chunk.get_string_ptr(slot, row_idx);
+						if (ptr == nullptr && ref.len != 0)
+							elog(ERROR, "pg_yaap: STRING_REF chunk hashing missing arena backing");
+						value = Mix64(ref.prefix ^ static_cast<uint64_t>(ref.len));
+						for (uint32_t byte_idx = 0; byte_idx < ref.len; ++byte_idx)
+							value = HashCombine(value,
+								static_cast<unsigned char>(ptr[byte_idx]),
+								static_cast<uint16_t>(i + byte_idx));
+						break;
+					}
+				}
+			}
+			out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(value + col_salt));
+		}
+	}
+
+	const uint64_t count_tag = static_cast<uint64_t>(ncols);
+	for (uint16_t s = 0; s < logical_n; ++s)
+		out_hashes[s] = Mix64(out_hashes[s] ^ count_tag);
+}
+
+void
+HashGroupBatchPhysical(const TupleDataLayout *layout,
+                       const PipelineChunk &chunk,
+                       uint64_t *__restrict out_hashes)
+{
+	const uint16_t logical_n = chunk.logical_count();
+	if (logical_n == 0)
+		return;
+	if (!chunk.has_selection)
+	{
+		HashGroupBatchLogical(layout, chunk, out_hashes);
+		return;
+	}
+	uint64_t logical_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+	HashGroupBatchLogical(layout, chunk, logical_hashes);
+	const uint16_t *__restrict sel = chunk.sel.row_ids;
+	for (uint16_t s = 0; s < logical_n; ++s)
+		out_hashes[sel[s]] = logical_hashes[s];
 }
 
 uint64_t

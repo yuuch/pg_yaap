@@ -1415,6 +1415,41 @@ PhysicalWindow::MaxThreads(ExecCtx &ctx) const
 		static_cast<int>(payload->partition_count)));
 }
 
+void
+PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(payload_dp))
+		return;
+
+	const uint16_t n_part_keys = n_partition_keys_ > 0
+		? n_partition_keys_ : (desc_ != nullptr ? desc_->body.window.n_partition_keys : 0);
+	uint32_t parts = 1;
+	if (n_part_keys > 0)
+	{
+		const uint32_t workers = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+		parts = 1;
+		while (parts < workers * 2u && parts < 32u)
+			parts <<= 1;
+	}
+	payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
+	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	payload->partition_count = parts;
+	payload->partition_mask = parts - 1u;
+	payload->finalized = false;
+	pg_atomic_init_u32(&payload->next_partition, 0);
+	pg_atomic_init_u32(&payload->active_pinners, 0);
+	pg_atomic_init_u64(&payload->pinned_bytes, 0);
+	payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
+	payload->arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
+	for (uint32_t p = 0; p < parts; ++p)
+		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
+	shared_payload_dp_ = payload_dp;
+	StoreSharedPayloadOnDescriptor(this, payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -1456,32 +1491,6 @@ PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(payload_dp))
-	{
-		uint32_t parts = 1;
-		if (state->n_partition_keys > 0)
-		{
-			const uint32_t workers = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
-			parts = 1;
-			while (parts < workers * 2u && parts < 32u)
-				parts <<= 1;
-		}
-		payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
-		auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
-		payload->partition_count = parts;
-		payload->partition_mask = parts - 1u;
-		payload->finalized = false;
-		pg_atomic_init_u32(&payload->next_partition, 0);
-		pg_atomic_init_u32(&payload->active_pinners, 0);
-		pg_atomic_init_u64(&payload->pinned_bytes, 0);
-		payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
-		payload->arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
-		auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
-		for (uint32_t p = 0; p < parts; ++p)
-			pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
-		shared_payload_dp_ = payload_dp;
-		StoreSharedPayloadOnDescriptor(this, payload_dp);
-	}
 	if (!DsaPointerIsValid(payload_dp))
 		elog(ERROR, "pg_yaap: window shared payload not initialized");
 	state->shared_payload_dp = payload_dp;

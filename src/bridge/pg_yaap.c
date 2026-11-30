@@ -53,6 +53,8 @@ int pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = NULL;
 extern bool pg_yaap_hash_join_partition_probe;
 bool pg_yaap_hash_join_partition_probe = true;
+extern bool pg_yaap_leader_participation;
+bool pg_yaap_leader_participation = false;
 /* GUC storage is in MB so an int-valued PostgreSQL GUC can express query
  * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
 int pg_yaap_memory_limit_mb = 256;
@@ -361,6 +363,10 @@ _PG_init(void)
 	DefineCustomBoolVariable("pg_yaap.hash_join_partition_probe",
 							 "Stream probe rows against budgeted resident hash partitions and defer the remainder.",
 							 NULL, &pg_yaap_hash_join_partition_probe, true,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_yaap.leader_participation",
+							 "Allow the leader backend to execute pipeline tasks alongside (or instead of) bgworkers.",
+							 NULL, &pg_yaap_leader_participation, false,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("pg_yaap.memory_limit",
 										 "Maximum shared memory reserved by a YAAP query.",

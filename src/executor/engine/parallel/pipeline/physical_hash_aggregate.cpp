@@ -1398,6 +1398,25 @@ EncodePerfectHashKey(const TupleDataLayout *layout,
 	return true;
 }
 
+static inline bool
+EncodePerfectHashRowKey(const TupleDataLayout *layout,
+                        const uint8_t *row,
+                        uint32_t *out_key)
+{
+	uint32_t key = 0;
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		const TdcColumnDesc &col = layout->columns[i];
+		int32_t v = 0;
+		std::memcpy(&v, row + col.offset, sizeof(int32_t));
+		if (v < 0 || v > 255)
+			return false;
+		key = (key << 8) | static_cast<uint32_t>(v);
+	}
+	*out_key = key;
+	return true;
+}
+
 static void
 SinkChunkPerfectHash(ExecCtx &ctx,
                      HashAggLocalSinkState &local,
@@ -1867,12 +1886,12 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_results;
 
 	const uint16_t logical_n = in.logical_count();
+	HashGroupBatchPhysical(local.layout, in, hashes.data());
 	for (uint16_t s = 0; s < logical_n; ++s)
 	{
 		const uint16_t row_idx = in.physical_row(s);
 		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
-		hashes[row_idx] = HashGroup(local.layout, in, row_idx);
 		partitions[row_idx] = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
 			local.partition_mask;
 	}
@@ -2459,6 +2478,126 @@ PhysicalHashAggregate::PerfectHashCapacityFromDescriptor() const
 		: desc_->body.hash_agg.perfect_hash_capacity;
 }
 
+void
+PhysicalHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_) ? layout_dp_ : LayoutDpFromDescriptor();
+	const TupleDataLayout *layout = ResolveLayout(ctx.dsa, layout_dp);
+	if (layout == nullptr)
+		elog(ERROR, "pg_yaap: hash aggregate missing TupleDataLayout");
+
+	dsa_pointer shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ? shared_payload_dp_ : SharedPayloadDpFromDescriptor();
+	HashAggSharedPayload *payload = ResolvePayload(ctx.dsa, shared_payload_dp);
+	const bool needs_init =
+		payload == nullptr ||
+		!DsaPointerIsValid(payload->partitions_dp) ||
+		payload->partition_count == 0;
+	if (!needs_init)
+		return;
+
+	uint32_t max_groups = MaxGroupsFromDescriptor();
+	const uint32_t perfect_capacity = PerfectHashCapacityFromDescriptor();
+	const bool use_perfect_hash = perfect_capacity > 0 &&
+		CanEncodePerfectHashLayout(layout);
+	const bool use_single_state = !use_perfect_hash &&
+		IsSingleStateAggregate(layout);
+	const uint32_t workers = EffectiveWorkerCount(ctx);
+	if (use_single_state)
+		max_groups = 1;
+	const bool has_distinct_count = GetSingleDistinctCountAgg(layout);
+	const uint32_t max_parts = (max_groups >= 200000u || has_distinct_count ||
+		(max_groups >= 32768u && LayoutHasStringRef(layout))) ? 64u : 32u;
+	const uint32_t min_parts = (!has_distinct_count &&
+		(max_groups >= 200000u ||
+		 (max_groups >= 32768u && LayoutHasStringRef(layout)))) ? 64u : 1u;
+	const uint32_t partition_count = (use_perfect_hash || use_single_state) ? 1u :
+		std::max(min_parts, std::min(max_parts,
+			HashAggChoosePartitionCount(workers, layout->row_width)));
+	const uint32_t per_partition_groups = PartitionRowCapacity(max_groups, partition_count);
+	const uint32_t initial_global_partition_rows = InitialPartitionRows(ctx, layout,
+		max_groups, partition_count, workers);
+
+	if (!DsaPointerIsValid(shared_payload_dp))
+		shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashAggSharedPayload));
+	payload = ResolvePayload(ctx.dsa, shared_payload_dp);
+	payload->layout_dp = layout_dp;
+	payload->partition_count = partition_count;
+	payload->partition_mask = partition_count - 1u;
+	payload->max_groups = max_groups;
+	payload->local_state_slot_count = workers;
+	payload->perfect_hash_capacity = use_perfect_hash ? perfect_capacity : 0;
+	payload->finalized = false;
+	pg_atomic_init_u32(&payload->source_partition_next, 0);
+	payload->partitions_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(partition_count) * sizeof(HashAggPartition));
+	payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(payload->local_state_slot_count) * sizeof(dsa_pointer));
+	payload->publication_dp = InvalidDsaPointer;
+	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
+	pg_atomic_init_u32(&payload->distinct_saw_input, 0);
+	HashAggPartition *partitions = ResolvePartitions(ctx.dsa, payload);
+	auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
+	for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
+		registry[slot] = InvalidDsaPointer;
+
+	uint32_t global_aht_init_rows = initial_global_partition_rows;
+	if (auto *budget = ResolveBufferState(ctx);
+		budget != nullptr && budget->hard_limit > 0 && partition_count > 0)
+	{
+		const uint64_t aht_budget_divisor = max_groups >= 10000000u ? 8u : 32u;
+		const uint32_t aht_cap_rows = max_groups >= 10000000u ? 524288u : 131072u;
+		const uint64_t per_part_aht_budget =
+			std::max<uint64_t>(AggregateHashTableAllocSize(32u),
+				(budget->hard_limit / aht_budget_divisor) / partition_count);
+		uint32_t capped = std::min<uint32_t>(per_partition_groups, aht_cap_rows);
+		while (capped > initial_global_partition_rows &&
+			   AggregateHashTableAllocSize(AggregateHashTableChooseCapacity(capped)) > per_part_aht_budget)
+			capped >>= 1;
+		if (capped > global_aht_init_rows)
+			global_aht_init_rows = capped;
+	}
+	const bool prefer_large_arena = max_groups >= 200000u;
+
+	for (uint32_t part_idx = 0; part_idx < partition_count; ++part_idx)
+	{
+		HashAggPartition &part = partitions[part_idx];
+		LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+		if (!has_distinct_count && TryInitSegmentBackedTdc(ctx, part, layout_dp, layout,
+							partition_count, initial_global_partition_rows, true, prefer_large_arena))
+		{
+			AggregateHashTable *aht = nullptr;
+			AllocAhtForTdc(ctx, part.tdc_dp, global_aht_init_rows,
+					   &part.aht_dp, &aht);
+			AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows);
+			continue;
+		}
+		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
+			initial_global_partition_rows);
+		part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+			initial_global_partition_rows,
+			layout->row_width,
+			heap_capacity);
+		auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		TupleDataCollectionInit(tdc,
+			initial_global_partition_rows,
+			layout->row_width,
+			layout_dp,
+			heap_capacity);
+		AggregateHashTable *aht = nullptr;
+		AllocAhtForTdc(ctx, part.tdc_dp, initial_global_partition_rows, &part.aht_dp, &aht);
+	}
+	InitDistinctGlobalPartitions(ctx, payload, layout);
+	if (!has_distinct_count && CanUseSegmentBackedLocalTdc(layout, partition_count) &&
+		SegmentBackingFits(ctx, layout, per_partition_groups))
+	{
+		auto *buffer_state = ResolveBufferState(ctx);
+		if (buffer_state != nullptr && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+			payload->publication_dp = buffer::YaapSegmentPublicationDirectoryCreate(
+				ctx.dsa, buffer_state, 1, partition_count, workers);
+	}
+	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -2469,127 +2608,14 @@ PhysicalHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 	state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ? shared_payload_dp_ : SharedPayloadDpFromDescriptor();
 	state->max_groups = MaxGroupsFromDescriptor();
+	if (!DsaPointerIsValid(state->shared_payload_dp))
+		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
+	state->partitions = ResolvePartitions(ctx.dsa, state->payload);
+	state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
 
 	if (state->layout == nullptr)
 		elog(ERROR, "pg_yaap: hash aggregate missing TupleDataLayout");
-
-	const bool needs_init =
-		state->payload == nullptr ||
-		!DsaPointerIsValid(state->payload->partitions_dp) ||
-		state->payload->partition_count == 0;
-
-	if (ctx.initialize_shared_state && needs_init)
-	{
-		const uint32_t perfect_capacity = PerfectHashCapacityFromDescriptor();
-		const bool use_perfect_hash = perfect_capacity > 0 &&
-			CanEncodePerfectHashLayout(state->layout);
-		const bool use_single_state = !use_perfect_hash &&
-			IsSingleStateAggregate(state->layout);
-		const uint32_t workers = EffectiveWorkerCount(ctx);
-		if (use_single_state)
-			state->max_groups = 1;
-		const bool has_distinct_count = GetSingleDistinctCountAgg(state->layout);
-		const uint32_t max_parts = (state->max_groups >= 200000u || has_distinct_count ||
-			(state->max_groups >= 32768u && LayoutHasStringRef(state->layout))) ? 64u : 32u;
-		const uint32_t min_parts = (!has_distinct_count &&
-			(state->max_groups >= 200000u ||
-			 (state->max_groups >= 32768u && LayoutHasStringRef(state->layout)))) ? 64u : 1u;
-		state->partition_count = (use_perfect_hash || use_single_state) ? 1u :
-			std::max(min_parts, std::min(max_parts,
-				HashAggChoosePartitionCount(workers, state->layout->row_width)));
-		const uint32_t per_partition_groups = PartitionRowCapacity(state->max_groups, state->partition_count);
-		const uint32_t initial_global_partition_rows = InitialPartitionRows(ctx, state->layout,
-			state->max_groups, state->partition_count, workers);
-
-		if (!DsaPointerIsValid(state->shared_payload_dp))
-			state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashAggSharedPayload));
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-		state->payload->layout_dp = state->layout_dp;
-		state->payload->partition_count = state->partition_count;
-		state->payload->partition_mask = state->partition_count - 1u;
-		state->payload->max_groups = state->max_groups;
-		state->payload->local_state_slot_count = workers;
-		state->payload->perfect_hash_capacity = use_perfect_hash ? perfect_capacity : 0;
-		state->payload->finalized = false;
-		pg_atomic_init_u32(&state->payload->source_partition_next, 0);
-		state->payload->partitions_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(state->partition_count) * sizeof(HashAggPartition));
-		state->payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(state->payload->local_state_slot_count) * sizeof(dsa_pointer));
-		state->payload->publication_dp = InvalidDsaPointer;
-		pg_atomic_init_u32(&state->payload->combine_partitions_done, 0);
-		pg_atomic_init_u32(&state->payload->distinct_saw_input, 0);
-		state->partitions = ResolvePartitions(ctx.dsa, state->payload);
-		auto *registry = ResolveLocalRegistry(ctx.dsa, state->payload);
-		for (uint32_t slot = 0; slot < state->payload->local_state_slot_count; ++slot)
-			registry[slot] = InvalidDsaPointer;
-
-		uint32_t global_aht_init_rows = initial_global_partition_rows;
-		if (auto *budget = ResolveBufferState(ctx);
-			budget != nullptr && budget->hard_limit > 0 && state->partition_count > 0)
-		{
-			const uint64_t aht_budget_divisor = state->max_groups >= 10000000u ? 8u : 32u;
-			const uint32_t aht_cap_rows = state->max_groups >= 10000000u ? 524288u : 131072u;
-			const uint64_t per_part_aht_budget =
-				std::max<uint64_t>(AggregateHashTableAllocSize(32u),
-					(budget->hard_limit / aht_budget_divisor) / state->partition_count);
-			uint32_t capped = std::min<uint32_t>(per_partition_groups, aht_cap_rows);
-			while (capped > initial_global_partition_rows &&
-				   AggregateHashTableAllocSize(AggregateHashTableChooseCapacity(capped)) > per_part_aht_budget)
-				capped >>= 1;
-			if (capped > global_aht_init_rows)
-				global_aht_init_rows = capped;
-		}
-		const bool prefer_large_arena = state->max_groups >= 200000u;
-
-		for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
-		{
-			HashAggPartition &part = state->partitions[part_idx];
-			LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-			if (!has_distinct_count && TryInitSegmentBackedTdc(ctx, part, state->layout_dp, state->layout,
-								state->partition_count, initial_global_partition_rows, true, prefer_large_arena))
-			{
-				AggregateHashTable *aht = nullptr;
-				AllocAhtForTdc(ctx, part.tdc_dp, global_aht_init_rows,
-						   &part.aht_dp, &aht);
-				AggregateHashTableEnableSegmentRefs(ctx.dsa, aht, initial_global_partition_rows);
-				continue;
-			}
-			const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->layout,
-				initial_global_partition_rows);
-			part.tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-				initial_global_partition_rows,
-				state->layout->row_width,
-				heap_capacity);
-			auto *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			TupleDataCollectionInit(tdc,
-				initial_global_partition_rows,
-				state->layout->row_width,
-				state->layout_dp,
-				heap_capacity);
-			AggregateHashTable *aht = nullptr;
-			AllocAhtForTdc(ctx, part.tdc_dp, initial_global_partition_rows, &part.aht_dp, &aht);
-		}
-		InitDistinctGlobalPartitions(ctx, state->payload, state->layout);
-		if (!has_distinct_count && CanUseSegmentBackedLocalTdc(state->layout, state->partition_count) &&
-			SegmentBackingFits(ctx, state->layout, per_partition_groups))
-		{
-			auto *buffer_state = ResolveBufferState(ctx);
-			if (buffer_state != nullptr && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-				state->payload->publication_dp = buffer::YaapSegmentPublicationDirectoryCreate(
-					ctx.dsa, buffer_state, 1, state->partition_count, workers);
-		}
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
-	else
-	{
-		if (!DsaPointerIsValid(state->shared_payload_dp))
-			state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-		state->partitions = ResolvePartitions(ctx.dsa, state->payload);
-		state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
-	}
 	if (state->payload != nullptr && state->payload->distinct_agg_count > 0)
 	{
 		state->distinct_agg_count = state->payload->distinct_agg_count;
@@ -2676,6 +2702,63 @@ PhysicalHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		local_groups, state->partition_count, workers);
 	state->initial_partition_rows = initial_local_partition_rows;
 
+	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
+	const uint32_t slot = ExecutionTaskSlot(ctx);
+	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
+		elog(ERROR, "pg_yaap: hash aggregate local registry missing");
+
+	if (DsaPointerIsValid(registry[slot]))
+	{
+		state->local_partitions_dp = registry[slot];
+		state->local_partitions = static_cast<HashAggPartition *>(
+			dsa_get_address(ctx.dsa, state->local_partitions_dp));
+		state->segmented_writers.resize(state->partition_count);
+		if (state->use_perfect_hash)
+		{
+			const auto *tdc = ResolveTdc(ctx.dsa, state->local_partitions[0].tdc_dp);
+			if (tdc != nullptr)
+			{
+				const uint32_t existing = pg_atomic_read_u32(
+					const_cast<pg_atomic_uint32 *>(&tdc->row_count));
+				for (uint32_t r = 0; r < existing; ++r)
+				{
+					uint32_t key = 0;
+					if (!EncodePerfectHashRowKey(state->layout,
+						TupleDataCollectionGetRowConst(tdc, r), &key) ||
+						key >= state->perfect_capacity)
+						elog(ERROR, "pg_yaap: hash aggregate perfect reattach key out of domain");
+					state->perfect_row_indices[key] = r;
+				}
+			}
+		}
+		for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
+		{
+			HashAggPartition &part = state->local_partitions[part_idx];
+			if (!part.segment_backed)
+				continue;
+			auto *tail_seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, part.segment_desc_dp));
+			auto *first_seg = DsaPointerIsValid(part.segment_first_desc_dp)
+				? static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(ctx.dsa, part.segment_first_desc_dp))
+				: tail_seg;
+			auto *writer_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			if (tail_seg == nullptr || first_seg == nullptr || writer_tdc == nullptr)
+				elog(ERROR, "pg_yaap: hash aggregate local segmented partition missing on reattach");
+			buffer::YaapSegmentedTdcInit(&state->segmented_writers[part_idx],
+				part.segment_arena_dp, global.layout_dp, slot,
+				writer_tdc->row_width, writer_tdc->row_capacity, writer_tdc->heap_capacity,
+				0, "hash aggregate local writer");
+			state->segmented_writers[part_idx].first =
+				{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+			state->segmented_writers[part_idx].active =
+				{tail_seg->arena_id, tail_seg->segment_id, tail_seg->generation};
+			state->segmented_writers[part_idx].segment_count = 1;
+			state->segmented_writers[part_idx].row_count = part.segment_row_count;
+		}
+		return state;
+	}
+
 	state->local_partitions_dp = dsa_allocate0(ctx.dsa,
 		static_cast<size_t>(state->partition_count) * sizeof(HashAggPartition));
 	state->local_partitions = static_cast<HashAggPartition *>(
@@ -2702,7 +2785,7 @@ PhysicalHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			auto *writer_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			buffer::YaapSegmentedTdcInit(&state->segmented_writers[part_idx],
 				part.segment_arena_dp, global.layout_dp,
-				ExecutionTaskSlot(ctx),
+				slot,
 					writer_tdc->row_width, writer_tdc->row_capacity, writer_tdc->heap_capacity,
 					0, "hash aggregate local writer");
 			state->segmented_writers[part_idx].first =
@@ -2727,12 +2810,7 @@ PhysicalHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		AggregateHashTable *aht = nullptr;
 		AllocAhtForTdc(ctx, part.tdc_dp, initial_local_partition_rows, &part.aht_dp, &aht);
 	}
-	{
-		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: hash aggregate local registry missing");
-		registry[ExecutionTaskSlot(ctx)] = state->local_partitions_dp;
-	}
+	registry[slot] = state->local_partitions_dp;
 
 	return state;
 }
@@ -3104,12 +3182,12 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 	}
 	else
 	{
+		HashGroupBatchPhysical(local.layout, in, hashes.data());
 		for (uint16_t s = 0; s < logical_n; ++s)
 		{
 			const uint16_t row_idx = in.physical_row(s);
 			if (PipelineCancelRequestedEvery(ctx, s))
 				return SinkResultType::FINISHED;
-			hashes[row_idx] = HashGroup(local.layout, in, row_idx);
 			const uint32_t p = static_cast<uint32_t>(hashes[row_idx] >> local.partition_shift) &
 				local.partition_mask;
 			partitions[row_idx] = p;

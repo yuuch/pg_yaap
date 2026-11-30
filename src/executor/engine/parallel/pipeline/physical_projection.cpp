@@ -119,6 +119,35 @@ Pow10WideInt(int exp)
 	return res;
 }
 
+/*
+ * SIMD-vectorizable sign-magnitude bit fold:
+ *   fold(v) = uint64_t(v) ^ uint64_t(v >> 63)
+ * For all int64_t v: fold(v) < 2^B  <=>  -2^B <= v <= 2^B - 1 (so |v| <= 2^B).
+ * Specifically:
+ *   - ADD / SUB cannot overflow int64_t when (fold_a | fold_b) < (1ULL << 62).
+ *   - MUL cannot overflow int64_t when bits(fold_a) + bits(fold_b) <= 62.
+ */
+static inline uint64_t
+FoldInt64SignMagnitude(int64_t v)
+{
+	return static_cast<uint64_t>(v) ^ static_cast<uint64_t>(v >> 63);
+}
+
+static inline uint64_t
+MaxSignMagnitudeFold(const int64_t *__restrict arr, uint16_t count)
+{
+	uint64_t acc = 0;
+	for (uint16_t r = 0; r < count; ++r)
+		acc |= FoldInt64SignMagnitude(arr[r]);
+	return acc;
+}
+
+static inline uint8_t
+SignMagnitudeBitsFromFold(uint64_t fold)
+{
+	return fold == 0 ? 0 : static_cast<uint8_t>(64 - __builtin_clzll(fold));
+}
+
 static inline void
 StoreWideOrInt64(PipelineChunk &out, uint8_t slot, uint16_t row, NumericWideInt val)
 {
@@ -584,6 +613,56 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot);
+			if (dense_arith)
+			{
+				const int64_t c = step.const_value;
+				if (c == 0)
+				{
+					PropagateUnaryNulls(out_nulls, in_nulls, count);
+					std::memset(output, 0, count * sizeof(int64_t));
+					return;
+				}
+				if (c > 0)
+				{
+					const uint8_t b_in = SignMagnitudeBitsFromFold(MaxSignMagnitudeFold(input, count));
+					const uint8_t b_c = SignMagnitudeBitsFromFold(FoldInt64SignMagnitude(c));
+					if (likely(b_in + b_c <= 62))
+					{
+						PropagateUnaryNulls(out_nulls, in_nulls, count);
+						if (!in_place)
+						{
+							const int64_t *__restrict in_ptr = input;
+							int64_t *__restrict out_ptr = output;
+							for (uint16_t row = 0; row < count; ++row)
+								out_ptr[row] = in_ptr[row] * c;
+						}
+						else
+						{
+							for (uint16_t row = 0; row < count; ++row)
+								output[row] *= c;
+						}
+						return;
+					}
+				}
+				else if (c != PG_INT64_MIN)
+				{
+					PropagateUnaryNulls(out_nulls, in_nulls, count);
+					const int64_t div = -c;
+					if (!in_place)
+					{
+						const int64_t *__restrict in_ptr = input;
+						int64_t *__restrict out_ptr = output;
+						for (uint16_t row = 0; row < count; ++row)
+							out_ptr[row] = in_ptr[row] / div;
+					}
+					else
+					{
+						for (uint16_t row = 0; row < count; ++row)
+							output[row] /= div;
+					}
+					return;
+				}
+			}
 			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);
@@ -689,6 +768,63 @@ ExecuteStep(const ProjectStep &raw_step,
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot ||
 			                       step.out_chunk_slot == step.in_b_chunk_slot);
+			if (dense_arith)
+			{
+				const uint64_t fold_l = MaxSignMagnitudeFold(left, count);
+				const uint64_t fold_r = MaxSignMagnitudeFold(right, count);
+				const bool safe = (step.op == ProjectOp::NUMERIC_MUL_VAR_VAR)
+					? (SignMagnitudeBitsFromFold(fold_l) + SignMagnitudeBitsFromFold(fold_r) <= 62)
+					: ((fold_l | fold_r) < (UINT64CONST(1) << 62));
+				if (likely(safe))
+				{
+					bool any_null = false;
+					PropagateBinaryNulls(out_nulls, left_nulls, right_nulls, count, any_null);
+					if (!in_place)
+					{
+						const int64_t *__restrict l_ptr = left;
+						const int64_t *__restrict r_ptr = right;
+						int64_t *__restrict out_ptr = output;
+						switch (step.op)
+						{
+							case ProjectOp::NUMERIC_MUL_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = l_ptr[row] * r_ptr[row];
+								break;
+							case ProjectOp::NUMERIC_ADD_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = l_ptr[row] + r_ptr[row];
+								break;
+							case ProjectOp::NUMERIC_SUB_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = l_ptr[row] - r_ptr[row];
+								break;
+							default:
+								break;
+						}
+					}
+					else
+					{
+						switch (step.op)
+						{
+							case ProjectOp::NUMERIC_MUL_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] = left[row] * right[row];
+								break;
+							case ProjectOp::NUMERIC_ADD_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] = left[row] + right[row];
+								break;
+							case ProjectOp::NUMERIC_SUB_VAR_VAR:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] = left[row] - right[row];
+								break;
+							default:
+								break;
+						}
+					}
+					return;
+				}
+			}
 			if (dense_arith && !in_place)
 			{
 				bool any_null = false;
@@ -826,6 +962,69 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_a_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_a_chunk_slot);
+			if (dense_arith)
+			{
+				if (step.op == ProjectOp::COPY_VAR)
+				{
+					PropagateUnaryNulls(out_nulls, in_nulls, count);
+					if (!in_place)
+						std::memcpy(output, input, count * sizeof(int64_t));
+					return;
+				}
+				const int64_t c = step.const_value;
+				const uint64_t fold_in = MaxSignMagnitudeFold(input, count);
+				const uint64_t fold_c = FoldInt64SignMagnitude(c);
+				const bool safe = (step.op == ProjectOp::NUMERIC_MUL_VAR_CONST)
+					? (c == 0 || SignMagnitudeBitsFromFold(fold_in) + SignMagnitudeBitsFromFold(fold_c) <= 62)
+					: ((fold_in | fold_c) < (UINT64CONST(1) << 62));
+				if (likely(safe))
+				{
+					PropagateUnaryNulls(out_nulls, in_nulls, count);
+					if (!in_place)
+					{
+						const int64_t *__restrict in_ptr = input;
+						int64_t *__restrict out_ptr = output;
+						switch (step.op)
+						{
+							case ProjectOp::NUMERIC_MUL_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = in_ptr[row] * c;
+								break;
+							case ProjectOp::NUMERIC_ADD_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = in_ptr[row] + c;
+								break;
+							case ProjectOp::NUMERIC_SUB_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									out_ptr[row] = in_ptr[row] - c;
+								break;
+							default:
+								break;
+						}
+					}
+					else
+					{
+						switch (step.op)
+						{
+							case ProjectOp::NUMERIC_MUL_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] *= c;
+								break;
+							case ProjectOp::NUMERIC_ADD_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] += c;
+								break;
+							case ProjectOp::NUMERIC_SUB_VAR_CONST:
+								for (uint16_t row = 0; row < count; ++row)
+									output[row] -= c;
+								break;
+							default:
+								break;
+						}
+					}
+					return;
+				}
+			}
 			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);
@@ -964,6 +1163,42 @@ ExecuteStep(const ProjectStep &raw_step,
 			const int64_t *const input = out.int64_columns[step.in_b_chunk_slot];
 			int64_t *const output = out.int64_columns[step.out_chunk_slot];
 			const bool in_place = (step.out_chunk_slot == step.in_b_chunk_slot);
+			if (dense_arith)
+			{
+				const int64_t c = step.const_value;
+				const uint64_t fold_in = MaxSignMagnitudeFold(input, count);
+				const uint64_t fold_c = FoldInt64SignMagnitude(c);
+				if (likely((fold_in | fold_c) < (UINT64CONST(1) << 62)))
+				{
+					PropagateUnaryNulls(out_nulls, in_nulls, count);
+					if (!in_place)
+					{
+						const int64_t *__restrict in_ptr = input;
+						int64_t *__restrict out_ptr = output;
+						if (step.op == ProjectOp::NUMERIC_SUB_CONST_VAR)
+						{
+							for (uint16_t row = 0; row < count; ++row)
+								out_ptr[row] = c - in_ptr[row];
+						}
+						else
+						{
+							for (uint16_t row = 0; row < count; ++row)
+								out_ptr[row] = c + in_ptr[row];
+						}
+					}
+					else if (step.op == ProjectOp::NUMERIC_SUB_CONST_VAR)
+					{
+						for (uint16_t row = 0; row < count; ++row)
+							output[row] = c - output[row];
+					}
+					else
+					{
+						for (uint16_t row = 0; row < count; ++row)
+							output[row] += c;
+					}
+					return;
+				}
+			}
 			if (dense_arith && !in_place)
 			{
 				PropagateUnaryNulls(out_nulls, in_nulls, count);

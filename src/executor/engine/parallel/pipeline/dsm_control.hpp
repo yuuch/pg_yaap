@@ -74,6 +74,7 @@ struct PipelineSharedControl
 	pg_atomic_uint32 events_remaining;
 	pg_atomic_uint32 scheduler_started;
 	pg_atomic_uint32 scheduler_busy;
+	pg_atomic_uint32 scheduler_dirty;
 	uint32           active_exclusive_run;
 
 	/*
@@ -126,9 +127,15 @@ struct EventShmState
 	uint32_t dependencies_remaining;
 	SharedEventPhase phase;
 	bool partitioned;
+	uint8_t run_sub_kind;
+	uint8_t run_stage_op;
+	uint8_t run_phase;
 	uint32_t task_count;
 	uint32_t next_task;
 	uint32_t max_concurrency;
+	uint32_t stream_task_count;
+	uint32_t sink_task_count;
+	pg_atomic_uint32 sink_saturated;
 	pg_atomic_uint32 tasks_remaining;
 	pg_atomic_uint32 tasks_in_flight;
 	int32_t activated_by;

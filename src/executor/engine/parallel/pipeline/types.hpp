@@ -63,8 +63,6 @@ struct ExecCtx {
 	PipelineSharedControl *control = nullptr;
 	/* Logical task/partial identity, independent of the executing process. */
 	uint32_t       task_index = UINT32_MAX;
-	/* Only the elected scheduler may initialize a missing shared payload. */
-	bool           initialize_shared_state = false;
 };
 
 }

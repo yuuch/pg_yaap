@@ -397,25 +397,34 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				}
 				else if (desc.side == HashJoinOutputSide::LEFT)
 				{
+					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
 					if (left_no_dict && !left_chunk.is_constant(desc.input_chunk_slot))
 					{
 						const int32_t *const src = left_chunk.int32_columns[desc.input_chunk_slot];
-						const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
-						for (uint16_t b = 0; b < batch_count; ++b)
+						if (!has_left_nulls)
 						{
-							const uint16_t r = left_row_indices[b];
-							dst[b] = src[r];
-							dst_nulls[b] = src_nulls[r];
+							std::memset(dst_nulls, 0, batch_count);
+							for (uint16_t b = 0; b < batch_count; ++b)
+								dst[b] = src[left_row_indices[b]];
+						}
+						else
+						{
+							const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const uint16_t r = left_row_indices[b];
+								dst[b] = src[r];
+								dst_nulls[b] = src_nulls[r];
+							}
 						}
 					}
 					else
 					{
-						const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
 							dst[b] = left_chunk.get_int32(desc.input_chunk_slot, r);
-							dst_nulls[b] = src_nulls[r];
+							dst_nulls[b] = has_left_nulls && left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0;
 						}
 					}
 				}
@@ -447,9 +456,10 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			{
 				if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
 					if (left_chunk.has_wide128(desc.input_chunk_slot))
 					{
+						const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
@@ -463,11 +473,21 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 					{
 						int64_t *const dst = out.int64_columns[desc.output_chunk_slot] + out_row_base;
 						const int64_t *const src = left_chunk.int64_columns[desc.input_chunk_slot];
-						for (uint16_t b = 0; b < batch_count; ++b)
+						if (!has_left_nulls)
 						{
-							const uint16_t r = left_row_indices[b];
-							dst[b] = src[r];
-							dst_nulls[b] = src_nulls[r];
+							std::memset(dst_nulls, 0, batch_count);
+							for (uint16_t b = 0; b < batch_count; ++b)
+								dst[b] = src[left_row_indices[b]];
+						}
+						else
+						{
+							const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const uint16_t r = left_row_indices[b];
+								dst[b] = src[r];
+								dst_nulls[b] = src_nulls[r];
+							}
 						}
 					}
 					else
@@ -477,7 +497,7 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 						{
 							const uint16_t r = left_row_indices[b];
 							dst[b] = left_chunk.get_int64(desc.input_chunk_slot, r);
-							dst_nulls[b] = src_nulls[r];
+							dst_nulls[b] = has_left_nulls && left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0;
 						}
 					}
 				}
@@ -588,22 +608,31 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				VecStringRef *const dst = out.string_columns[desc.output_chunk_slot] + out_row_base;
 				if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
+					if (!has_left_nulls)
+						std::memset(dst_nulls, 0, batch_count);
+					const uint8_t *const src_nulls = has_left_nulls ? left_chunk.nulls.try_get(desc.input_chunk_slot) : nullptr;
 					for (uint16_t b = 0; b < batch_count; ++b)
 					{
 						const uint16_t r = left_row_indices[b];
-						const uint8_t is_null = src_nulls[r];
-						dst_nulls[b] = is_null;
-						if (is_null != 0)
+						if (has_left_nulls)
 						{
-							dst[b] = VecStringRef{0, 0, 0};
+							const uint8_t is_null = (src_nulls != nullptr)
+								? src_nulls[r]
+								: (left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0);
+							dst_nulls[b] = is_null;
+							if (is_null != 0)
+							{
+								dst[b] = VecStringRef{0, 0, 0};
+								continue;
+							}
 						}
+						const VecStringRef src = left_chunk.get_string_ref(desc.input_chunk_slot, r);
+						if (src.len <= 8u)
+							dst[b] = src;
 						else
-						{
-							const VecStringRef src = left_chunk.get_string_ref(desc.input_chunk_slot, r);
-							const char *ptr = left_chunk.get_string_ptr(desc.input_chunk_slot, r);
-							dst[b] = out.store_string_bytes(ptr, src.len);
-						}
+							dst[b] = out.store_string_bytes(
+								left_chunk.get_string_ptr(desc.input_chunk_slot, r), src.len);
 					}
 				}
 				else

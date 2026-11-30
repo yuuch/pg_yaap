@@ -157,6 +157,7 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 			lookup.Register(pipeline->id, pipeline.get());
 
 		TaskScheduler scheduler(rt.exec_ctx, *queue, lookup);
+		queue->EnableSleepTracking();
 
 		/* A ready worker has a PGPROC and can resolve every pipeline. */
 		auto *ready_array = static_cast<pg_atomic_uint32 *>(
@@ -181,6 +182,17 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 				 * immediately instead of waiting for the Latch timeout. */
 				if (advanced || scheduler.Advance())
 					continue;
+				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), true);
+				if (WorkerShutdownRequested(ctl))
+				{
+					queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+					break;
+				}
+				if (queue->HasPendingTasks() || scheduler.Advance())
+				{
+					queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+					continue;
+				}
 				int rc;
 				{
 					YaapTraceScoped idle_scope(YaapTraceEventType::WORKER_IDLE,
@@ -190,6 +202,7 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 					               1000,
 					               wait_event_extension);
 				}
+				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (rc & WL_POSTMASTER_DEATH)
 					break;
 				if (WorkerShutdownRequested(ctl))
@@ -220,7 +233,9 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 					task = std::make_unique<PipelineRunTask>(desc.event_id,
 					                                        pipeline,
 					                                        &rt,
-					                                        desc.task_index);
+					                                        desc.task_index,
+					                                        static_cast<RunSubKind>(desc.sub_kind),
+					                                        desc.stage_op);
 					break;
 				case TaskKind::COMBINE:
 					task = std::make_unique<PipelineCombineTask>(desc.event_id,

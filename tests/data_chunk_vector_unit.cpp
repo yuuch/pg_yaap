@@ -146,6 +146,24 @@ TestValidityMaskOps()
 		const bool expect_null = (r == 5 || r == 64 || r == 129);
 		assert(chunk.is_null(2, r) == expect_null);
 	}
+
+	/* Exercise full 2048-row SIMD pack/unpack across all 32 64-bit words and
+	 * non-unit null byte values (e.g. 0x02, 0x80, 0xFF). */
+	Chunk full_chunk;
+	full_chunk.count = pg_yaap::DEFAULT_CHUNK_SIZE;
+	uint8_t *fn = full_chunk.nulls[3];
+	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+		fn[r] = (r % 17 == 0) ? static_cast<uint8_t>(1 + (r % 250)) : 0;
+	auto &fvm = full_chunk.sync_validity_from_nulls(3, pg_yaap::DEFAULT_CHUNK_SIZE);
+	assert(!fvm.all_valid);
+	full_chunk.validity(4) = fvm;
+	full_chunk.sync_nulls_from_validity(4, pg_yaap::DEFAULT_CHUNK_SIZE);
+	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+	{
+		const bool exp_null = (r % 17 == 0);
+		assert(fvm.row_is_null(r) == exp_null);
+		assert(full_chunk.is_null(4, r) == exp_null);
+	}
 }
 
 static void
@@ -321,6 +339,79 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	};
 	FilterExprDesc jexpr_null_or_true[1]{{0, 3, 2, 0}};
 	assert(EvalJoinFilterProgramAtRow0(jin, 2, jexpr_null_or_true, 1, jsteps_null_or_true, 3, nullptr, jchunk));
+
+	/* Exhaustively verify 2048-row SIMD compare-const & compare-var kernels
+	 * across all 6 QualOps, signed extremes, and null masks. */
+	Chunk dchunk;
+	dchunk.count = pg_yaap::DEFAULT_CHUNK_SIZE;
+	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+	{
+		const int32_t v32 = (r == 0) ? INT32_MIN : ((r == 1) ? INT32_MAX : static_cast<int32_t>(r) - 1000);
+		const int32_t w32 = static_cast<int32_t>(500 - static_cast<int32_t>(r));
+		dchunk.int32_columns[0][r] = v32;
+		dchunk.int32_columns[1][r] = w32;
+		dchunk.int64_columns[2][r] = (r == 2) ? INT64_MIN : ((r == 3) ? INT64_MAX : static_cast<int64_t>(v32) * 100000LL);
+		dchunk.int64_columns[3][r] = static_cast<int64_t>(w32) * 100000LL;
+		dchunk.nulls[0][r] = (r % 31 == 0) ? 1 : 0;
+		dchunk.nulls[1][r] = (r % 47 == 0) ? 1 : 0;
+		dchunk.nulls[2][r] = (r % 29 == 0) ? 1 : 0;
+		dchunk.nulls[3][r] = (r % 53 == 0) ? 1 : 0;
+	}
+	pg_yaap::PgVector<FilterInputDesc> din;
+	din.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+	din.push_back(FilterInputDesc{2, 1, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+	din.push_back(FilterInputDesc{3, 2, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
+	din.push_back(FilterInputDesc{4, 3, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
+
+	const QualOp ops[6] = {QualOp::LE, QualOp::LT, QualOp::EQ, QualOp::GE, QualOp::GT, QualOp::NE};
+	auto eval_op = [](int64_t a, int64_t b, QualOp op) -> bool {
+		switch (op) {
+			case QualOp::LE: return a <= b;
+			case QualOp::LT: return a <  b;
+			case QualOp::EQ: return a == b;
+			case QualOp::GE: return a >= b;
+			case QualOp::GT: return a >  b;
+			case QualOp::NE: return a != b;
+		}
+		return false;
+	};
+	FilterEvalWorkspace ws{};
+	uint16_t out_sel[pg_yaap::DEFAULT_CHUNK_SIZE];
+	for (QualOp op : ops)
+	{
+		FilterExprDesc ex[1]{{0, 1, 0, 0}};
+		FilterStep st_c32[1]{{FilterStepOp::INT32_CMP_CONST, op, 0, 0, 0, 0, UINT32_MAX, 0, static_cast<uint64_t>(static_cast<int64_t>(-25))}};
+		uint16_t n_c32 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_c32, 1, nullptr, dchunk, ws, out_sel);
+		uint16_t exp = 0;
+		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+			if (!dchunk.is_null(0, r) && eval_op(dchunk.get_int32(0, r), -25, op))
+				assert(out_sel[exp++] == r);
+		assert(n_c32 == exp);
+
+		FilterStep st_v32[1]{{FilterStepOp::INT32_CMP_VAR, op, 0, 1, 0, 0, UINT32_MAX, 0, 0}};
+		uint16_t n_v32 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_v32, 1, nullptr, dchunk, ws, out_sel);
+		exp = 0;
+		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+			if (!dchunk.is_null(0, r) && !dchunk.is_null(1, r) && eval_op(dchunk.get_int32(0, r), dchunk.get_int32(1, r), op))
+				assert(out_sel[exp++] == r);
+		assert(n_v32 == exp);
+
+		FilterStep st_c64[1]{{FilterStepOp::INT64_CMP_CONST, op, 2, 0, 0, 0, UINT32_MAX, 0, static_cast<uint64_t>(-2500000LL)}};
+		uint16_t n_c64 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_c64, 1, nullptr, dchunk, ws, out_sel);
+		exp = 0;
+		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+			if (!dchunk.is_null(2, r) && eval_op(dchunk.get_int64(2, r), -2500000LL, op))
+				assert(out_sel[exp++] == r);
+		assert(n_c64 == exp);
+
+		FilterStep st_v64[1]{{FilterStepOp::INT64_CMP_VAR, op, 2, 3, 0, 0, UINT32_MAX, 0, 0}};
+		uint16_t n_v64 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_v64, 1, nullptr, dchunk, ws, out_sel);
+		exp = 0;
+		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+			if (!dchunk.is_null(2, r) && !dchunk.is_null(3, r) && eval_op(dchunk.get_int64(2, r), dchunk.get_int64(3, r), op))
+				assert(out_sel[exp++] == r);
+		assert(n_v64 == exp);
+	}
 }
 
 int

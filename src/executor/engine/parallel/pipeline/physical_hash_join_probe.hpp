@@ -27,14 +27,24 @@ public:
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
 	bool ParallelSource() const override { return true; }
-	bool RequiresExclusivePipelineRun() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return true; }
 	bool RequiresStableOperatorOutput() const override { return true; }
 	bool HasFinalExecute() const override { return true; }
 	int MaxThreads(ExecCtx &ctx) const override;
+	void InitializeSharedOperatorState(ExecCtx &ctx) override { InitializeSharedSinkState(ctx); }
+	void InitializeSharedSinkState(ExecCtx &ctx) override;
 	void InitializeHybrid(ExecCtx &ctx, uint32_t participants);
 	void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) override {
 		InitializeHybrid(ctx, run_tasks);
 	}
+	OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &ctx, uint32_t max_workers) override;
+	OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &ctx,
+	                                            uint32_t max_prep_workers,
+	                                            uint32_t max_emit_workers) override;
+	void ExecutePrepareTask(ExecCtx &ctx, uint32_t task_index) override;
+	std::unique_ptr<LocalSourceState> GetDrainState(ExecCtx &ctx) override;
+	SourceResultType DrainOutput(ExecCtx &ctx, PipelineChunk &out, LocalSourceState &state) override;
+	void AbandonPostStreamDrain(ExecCtx &ctx) override;
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 	                           OperatorState &state) override;

@@ -130,6 +130,17 @@ uint64_t HashGroup(const TupleDataLayout *layout,
                    const PipelineChunk &chunk,
                    uint16_t row_idx);
 
+/* Column-at-a-time vectorized hashing:
+ *  - HashGroupBatchLogical writes `out_hashes[0 .. chunk.logical_count() - 1]`.
+ *  - HashGroupBatchPhysical writes `out_hashes[chunk.physical_row(s)]` for each
+ *    active logical row `s` (matching callers that index by physical row_idx). */
+void HashGroupBatchLogical(const TupleDataLayout *layout,
+                           const PipelineChunk &chunk,
+                           uint64_t *out_hashes);
+void HashGroupBatchPhysical(const TupleDataLayout *layout,
+                            const PipelineChunk &chunk,
+                            uint64_t *out_hashes);
+
 uint64_t HashSingleGroupInt32Value(int32_t value);
 uint64_t HashSingleGroupInt64Value(int64_t value);
 uint64_t HashPairGroupInt32Values(int32_t v0, int32_t v1);

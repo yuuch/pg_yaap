@@ -26,6 +26,7 @@ public:
 
 private:
 	bool Activate(EventId id);
+	bool AdvanceRunStage(EventId id);
 	void FinishEvent(EventId id);
 	bool DispatchReadyTasks();
 

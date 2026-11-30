@@ -398,6 +398,83 @@ PhysicalPerfectHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_task
 	return {1, 1, false};
 }
 
+void
+PhysicalPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	const dsa_pointer layout_dp_val = DsaPointerIsValid(layout_dp()) ? layout_dp() : LayoutDpFromDescriptor();
+	const TupleDataLayout *layout = ResolveLayout(ctx.dsa, layout_dp_val);
+	if (layout == nullptr)
+		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
+
+	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp()) ? shared_payload_dp() : SharedPayloadDpFromDescriptor();
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(payload_dp))
+		return;
+
+	const uint32_t max_groups = MaxGroupsFromDescriptor();
+	const uint32_t local_state_slot_count = ExecutionWorkerCount(ctx);
+	const uint32_t perfect_capacity = PerfectHashCapacityFromDescriptor();
+	if (perfect_capacity == 0)
+		elog(ERROR, "pg_yaap: perfect hash aggregate missing perfect capacity");
+
+	payload_dp = dsa_allocate0(ctx.dsa, sizeof(PerfectHashAggSharedPayload));
+	PerfectHashAggSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	payload->max_groups = max_groups;
+	payload->local_state_slot_count = local_state_slot_count;
+	payload->perfect_hash_capacity = perfect_capacity;
+	payload->finalized = false;
+	payload->global_index_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(perfect_capacity) * sizeof(uint32_t));
+	payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(local_state_slot_count) * sizeof(dsa_pointer));
+	const uint32_t row_capacity = std::min<uint32_t>(max_groups, 16384u);
+	uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
+		row_capacity);
+	auto *buffer_state = ResolveBufferState(ctx);
+	auto *arena = buffer_state != nullptr && ctx.control != nullptr
+		? buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+			ctx.control->shared_segment_arena_root) : nullptr;
+	const uint64_t required = offsetof(TupleDataCollection, rows) +
+		static_cast<uint64_t>(row_capacity) * layout->row_width + heap_capacity;
+	if (buffer_state != nullptr && arena != nullptr && required <= arena->segment_size)
+	{
+		const auto handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa,
+			buffer_state, ctx.control->shared_segment_arena_root,
+			ExecutionTaskSlot(ctx));
+		auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
+			ctx.control->shared_segment_arena_root, handle);
+		if (segment == nullptr)
+			ereport(ERROR, (errmsg("pg_yaap: perfect hash segment allocation failed")));
+		payload->global_tdc_dp = segment->payload_dp;
+		payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
+		payload->segment_desc_dp = segment->self_dp;
+		payload->segment_id = handle.segment_id;
+		payload->segment_generation = handle.generation;
+		payload->segment_backed = true;
+	}
+	else
+	{
+		payload->global_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
+			max_groups, layout->row_width,
+			TupleDataCollectionDefaultHeapCapacity(layout, max_groups));
+		heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout, max_groups);
+	}
+	TupleDataCollection *global_tdc = ResolveTdc(ctx.dsa, payload->global_tdc_dp);
+	TupleDataCollectionInit(global_tdc,
+		payload->segment_backed ? row_capacity : max_groups,
+		layout->row_width,
+		layout_dp_val,
+		heap_capacity);
+	uint32_t *global_index = ResolveGlobalIndex(ctx.dsa, payload);
+	for (uint32_t i = 0; i < perfect_capacity; ++i)
+		global_index[i] = TDC_INVALID_ROW_INDEX;
+	auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
+	for (uint32_t slot = 0; slot < local_state_slot_count; ++slot)
+		registry[slot] = InvalidDsaPointer;
+	StoreSharedPayloadOnDescriptor(this, payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalPerfectHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -413,74 +490,9 @@ PhysicalPerfectHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 	if (state->layout == nullptr)
 		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
 
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(state->shared_payload_dp))
-	{
-		const uint32_t perfect_capacity = PerfectHashCapacityFromDescriptor();
-		if (perfect_capacity == 0)
-			elog(ERROR, "pg_yaap: perfect hash aggregate missing perfect capacity");
-
-		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(PerfectHashAggSharedPayload));
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-		state->payload->max_groups = state->max_groups;
-		state->payload->local_state_slot_count = state->local_state_slot_count;
-		state->payload->perfect_hash_capacity = perfect_capacity;
-		state->payload->finalized = false;
-		state->payload->global_index_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(perfect_capacity) * sizeof(uint32_t));
-		state->payload->local_partitions_registry_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(state->local_state_slot_count) * sizeof(dsa_pointer));
-		const uint32_t row_capacity = std::min<uint32_t>(state->max_groups, 16384u);
-		uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->layout,
-			row_capacity);
-		auto *buffer_state = ResolveBufferState(ctx);
-		auto *arena = buffer_state != nullptr && ctx.control != nullptr
-			? buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
-				ctx.control->shared_segment_arena_root) : nullptr;
-		const uint64_t required = offsetof(TupleDataCollection, rows) +
-			static_cast<uint64_t>(row_capacity) * state->layout->row_width + heap_capacity;
-		if (buffer_state != nullptr && arena != nullptr && required <= arena->segment_size)
-		{
-			const auto handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa,
-				buffer_state, ctx.control->shared_segment_arena_root,
-				ExecutionTaskSlot(ctx));
-			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
-				ctx.control->shared_segment_arena_root, handle);
-			if (segment == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: perfect hash segment allocation failed")));
-			state->payload->global_tdc_dp = segment->payload_dp;
-			state->payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
-			state->payload->segment_desc_dp = segment->self_dp;
-			state->payload->segment_id = handle.segment_id;
-			state->payload->segment_generation = handle.generation;
-			state->payload->segment_backed = true;
-		}
-		else
-		{
-			state->payload->global_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
-				state->max_groups, state->layout->row_width,
-				TupleDataCollectionDefaultHeapCapacity(state->layout, state->max_groups));
-			heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->layout, state->max_groups);
-		}
-		state->global_tdc = ResolveTdc(ctx.dsa, state->payload->global_tdc_dp);
-		TupleDataCollectionInit(state->global_tdc,
-			state->payload->segment_backed ? row_capacity : state->max_groups,
-			state->layout->row_width,
-			state->layout_dp,
-			heap_capacity);
-		state->global_index = ResolveGlobalIndex(ctx.dsa, state->payload);
-		for (uint32_t i = 0; i < perfect_capacity; ++i)
-			state->global_index[i] = TDC_INVALID_ROW_INDEX;
-		auto *registry = ResolveLocalRegistry(ctx.dsa, state->payload);
-		for (uint32_t slot = 0; slot < state->local_state_slot_count; ++slot)
-			registry[slot] = InvalidDsaPointer;
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
-	else
-	{
-		if (!DsaPointerIsValid(state->shared_payload_dp))
-			state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-	}
+	if (!DsaPointerIsValid(state->shared_payload_dp))
+		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
+	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 
 	if (state->payload == nullptr)
 		elog(ERROR, "pg_yaap: perfect hash aggregate global payload not initialized");
@@ -502,6 +514,30 @@ PhysicalPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &g
 	state->max_groups = global.max_groups;
 	state->perfect_capacity = global.payload->perfect_hash_capacity;
 	state->perfect_row_indices.assign(state->perfect_capacity, TDC_INVALID_ROW_INDEX);
+	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
+	const uint32_t slot = ExecutionTaskSlot(ctx);
+	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
+		elog(ERROR, "pg_yaap: perfect hash local registry missing");
+
+	if (DsaPointerIsValid(registry[slot]))
+	{
+		state->local_tdc_dp = registry[slot];
+		state->local_tdc = ResolveTdc(ctx.dsa, state->local_tdc_dp);
+		if (state->local_tdc == nullptr)
+			elog(ERROR, "pg_yaap: perfect hash registered local TDC missing");
+		const uint32_t existing = pg_atomic_read_u32(&state->local_tdc->row_count);
+		for (uint32_t r = 0; r < existing; ++r)
+		{
+			uint32_t key = 0;
+			const uint8_t *row = TupleDataCollectionGetRowConst(state->local_tdc, r);
+			if (!EncodePerfectHashRowKey(state->layout, row, &key) ||
+				key >= state->perfect_capacity)
+				elog(ERROR, "pg_yaap: perfect hash reattach row key out of domain");
+			state->perfect_row_indices[key] = r;
+		}
+		return state;
+	}
+
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->layout,
 		state->max_groups);
 	state->local_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
@@ -514,13 +550,7 @@ PhysicalPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &g
 		state->layout->row_width,
 		state->layout_dp,
 		heap_capacity);
-
-	{
-		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: perfect hash local registry missing");
-		registry[ExecutionTaskSlot(ctx)] = state->local_tdc_dp;
-	}
+	registry[slot] = state->local_tdc_dp;
 
 	return state;
 }

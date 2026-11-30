@@ -2071,6 +2071,209 @@ PhysicalHashJoin::shared_payload_dp() const
 	return desc_ != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
 }
 
+void
+PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	const dsa_pointer rf_dp = DsaPointerIsValid(runtime_filter_dp_)
+		? runtime_filter_dp_
+		: (desc_ != nullptr ? desc_->body.hash_join.runtime_filter : InvalidDsaPointer);
+	if (auto *rf = ResolveRuntimeFilter(ctx.dsa, rf_dp); rf != nullptr)
+		InitializeRuntimeFilterStorage(ctx, rf);
+
+	dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
+	dsa_pointer build_key_layout_dp = right_key_layout_dp_;
+	dsa_pointer build_layout_dp = right_payload_layout_dp_;
+	if (!DsaPointerIsValid(probe_key_layout_dp) && desc_ != nullptr)
+		probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
+	if (!DsaPointerIsValid(build_key_layout_dp) && desc_ != nullptr)
+		build_key_layout_dp = desc_->body.hash_join.right_key_layout;
+	if (!DsaPointerIsValid(build_layout_dp) && desc_ != nullptr)
+		build_layout_dp = desc_->body.hash_join.right_payload_layout;
+
+	const TupleDataLayout *probe_key_layout = ResolveLayout(ctx.dsa, probe_key_layout_dp);
+	const TupleDataLayout *build_key_layout = ResolveLayout(ctx.dsa, build_key_layout_dp);
+	const TupleDataLayout *build_layout = ResolveLayout(ctx.dsa, build_layout_dp);
+	if (probe_key_layout == nullptr)
+		elog(ERROR, "pg_yaap: hash join missing probe-side key layout");
+	if (build_key_layout == nullptr)
+		elog(ERROR, "pg_yaap: hash join missing build-side key layout");
+	if (build_layout == nullptr)
+		elog(ERROR, "pg_yaap: hash join missing build-side payload layout");
+
+	dsa_pointer payload_dp = shared_payload_dp();
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(payload_dp))
+		return;
+
+	HashJoinGlobalSinkState init_state;
+	init_state.dsa = ctx.dsa;
+	init_state.desc = desc_;
+	init_state.probe_key_layout_dp = probe_key_layout_dp;
+	init_state.build_key_layout_dp = build_key_layout_dp;
+	init_state.build_layout_dp = build_layout_dp;
+	init_state.probe_key_layout = probe_key_layout;
+	init_state.build_key_layout = build_key_layout;
+	init_state.build_layout = build_layout;
+
+	payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashJoinSharedPayload));
+	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	init_state.shared_payload_dp = payload_dp;
+	init_state.payload = payload;
+	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
+	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
+		build_key_layout, build_layout);
+	payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
+		payload->local_state_slot_count, max_rows_, selected_arena_dp);
+	const HashJoinMatchMode join_mode = desc_ != nullptr
+		? desc_->body.hash_join.join_mode : join_mode_;
+	/* The worker has no planner-local probe_stage_. Its aliases retain the
+	 * selected probe path even when fewer workers start than requested. */
+	const bool has_partition_probe = probe_stage_ != nullptr ||
+		std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
+			return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
+		});
+	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
+		payload->build_partition_count < 2)
+		payload->build_partition_count = 2;
+	payload->hash_table_capacity = 0;
+	payload->radix_bits = 64u - HashJoinPartitionShift(
+		payload->build_partition_count);
+	payload->partition_mask = payload->build_partition_count - 1u;
+	payload->partition_shift = HashJoinPartitionShift(
+		payload->build_partition_count);
+	payload->partitions_dp = InvalidDsaPointer;
+	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
+	pg_atomic_init_u32(&payload->finalize_partitions_done, 0);
+	payload->combined = false;
+	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
+		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
+		: (desc_ != nullptr && DsaPointerIsValid(desc_->body.hash_join.output_columns)
+			? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, desc_->body.hash_join.output_columns))
+			: nullptr);
+	const uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
+		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
+	const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
+		(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
+	const uint16_t n_filter_exprs = n_filter_exprs_ > 0 ? n_filter_exprs_ :
+		(desc_ != nullptr ? desc_->body.hash_join.n_filter_exprs : 0);
+	const uint16_t n_filter_steps = n_filter_steps_ > 0 ? n_filter_steps_ :
+		(desc_ != nullptr ? desc_->body.hash_join.n_filter_steps : 0);
+	const bool can_share_local_payload =
+		(join_mode == HashJoinMatchMode::ANTI ||
+		 join_mode == HashJoinMatchMode::SEMI) &&
+		!OutputColumnsReferenceRight(output_columns, output_column_count);
+	const bool payload_rows_unused =
+		can_share_local_payload &&
+		n_filter_inputs == 0 &&
+		n_filter_exprs == 0 &&
+		n_filter_steps == 0;
+	payload->build_rows_use_keys =
+		LayoutsEqual(build_key_layout, build_layout) ||
+		payload_rows_unused;
+	payload->build_rows_shared_local =
+		payload->build_partition_count == 1 &&
+		!payload_rows_unused && can_share_local_payload;
+	payload->finalized = false;
+	pg_atomic_init_u32(&payload->release_state, 0);
+	pg_atomic_init_u32(&payload->build_has_null_key, 0);
+	pg_atomic_init_u32(&payload->combine_prepare_state, 0);
+	payload->combined_row_count = 0;
+	payload->combined_key_heap_used = 0;
+	payload->combined_row_heap_used = 0;
+	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	payload->direct_segmented_build = false;
+	payload->owner_tag = static_cast<uint64_t>(payload_dp);
+	payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
+		static_cast<size_t>(payload->local_state_slot_count) * sizeof(HashJoinLocalBuildRegistryEntry));
+	const uint32_t initial_rows = HashJoinInitialRows(max_rows_);
+	const uint64_t per_worker_rows =
+		(initial_rows + payload->local_state_slot_count - 1) / payload->local_state_slot_count;
+	const uint64_t initial_global_rows = per_worker_rows * payload->local_state_slot_count;
+	const uint32_t global_row_capacity = static_cast<uint32_t>(std::max<uint64_t>(1024u, initial_global_rows));
+	const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_key_layout,
+		global_row_capacity);
+	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_layout,
+		global_row_capacity);
+	payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, init_state,
+		selected_arena_dp, max_rows_);
+	payload->partition_probe_mode = has_partition_probe &&
+		payload->direct_segmented_build && payload->build_partition_count > 1;
+	if (pg_yaap_trace_execution_path)
+		ereport(LOG,
+			(errmsg("pg_yaap hashjoin partitions=%u radix_bits=%u workers=%u segmented=%d",
+				payload->build_partition_count,
+				static_cast<unsigned>(payload->radix_bits),
+				payload->local_state_slot_count,
+				payload->direct_segmented_build ? 1 : 0)));
+	if (payload->direct_segmented_build)
+		payload->segment_arena_dp = selected_arena_dp;
+	if (payload->build_partition_count > 1)
+	{
+		const uint32_t partition_capacity = std::max<uint32_t>(1024u,
+			global_row_capacity / payload->build_partition_count);
+		payload->partitions_dp = dsa_allocate0(ctx.dsa,
+			static_cast<size_t>(payload->build_partition_count) * sizeof(HashJoinPartition));
+		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, payload);
+		if (partitions == nullptr)
+			elog(ERROR, "pg_yaap: hash join partition payload allocation failed");
+		for (uint32_t partition_id = 0; partition_id < payload->build_partition_count; ++partition_id)
+		{
+			HashJoinPartition &part = partitions[partition_id];
+			part.build_keys_dp = InvalidDsaPointer;
+			part.build_rows_dp = InvalidDsaPointer;
+			part.build_key_refs_dp = InvalidDsaPointer;
+			part.build_row_refs_dp = InvalidDsaPointer;
+			part.build_row_slots_dp = InvalidDsaPointer;
+			part.build_row_local_idxs_dp = InvalidDsaPointer;
+			part.hash_table_dp = InvalidDsaPointer;
+			part.hash_links_dp = InvalidDsaPointer;
+			part.hash_salts_dp = InvalidDsaPointer;
+			part.hash_table_capacity = 0;
+			part.row_count = 0;
+			if (payload->direct_segmented_build)
+				continue;
+			part.build_keys_dp = TupleDataCollectionAllocate(ctx.dsa, partition_capacity,
+				build_key_layout->row_width,
+				TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
+			part.build_rows_dp = payload->build_rows_use_keys ? part.build_keys_dp :
+				TupleDataCollectionAllocate(ctx.dsa, partition_capacity, build_layout->row_width,
+					TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
+			auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
+			auto *rows = payload->build_rows_use_keys ? keys : ResolveTdc(ctx.dsa, part.build_rows_dp);
+			TupleDataCollectionInit(keys, partition_capacity, build_key_layout->row_width,
+				build_key_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_key_layout, partition_capacity));
+			if (!payload->build_rows_use_keys)
+				TupleDataCollectionInit(rows, partition_capacity, build_layout->row_width,
+					build_layout_dp, TupleDataCollectionDefaultHeapCapacity(build_layout, partition_capacity));
+		}
+	}
+	else if (!payload->direct_segmented_build)
+	{
+		payload->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
+			global_row_capacity, build_key_layout->row_width, key_heap_capacity);
+		if (payload->build_rows_use_keys)
+			payload->build_rows_dp = payload->build_keys_dp;
+		else
+			payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
+				global_row_capacity, build_layout->row_width, heap_capacity);
+		auto *build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
+		auto *build_rows = payload->build_rows_use_keys
+			? build_keys : ResolveTdc(ctx.dsa, payload->build_rows_dp);
+		TupleDataCollectionInit(build_keys, global_row_capacity,
+			build_key_layout->row_width, build_key_layout_dp, key_heap_capacity);
+		if (!payload->build_rows_use_keys)
+			TupleDataCollectionInit(build_rows, global_row_capacity,
+				build_layout->row_width, build_layout_dp, heap_capacity);
+	}
+	else
+	{
+		payload->build_keys_dp = InvalidDsaPointer;
+		payload->build_rows_dp = InvalidDsaPointer;
+	}
+	StoreSharedPayloadOnDescriptor(this, payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 {
@@ -2086,8 +2289,6 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		? runtime_filter_dp_
 		: (desc_ != nullptr ? desc_->body.hash_join.runtime_filter : InvalidDsaPointer);
 	state->runtime_filter = ResolveRuntimeFilter(ctx.dsa, state->runtime_filter_dp);
-	if (ctx.initialize_shared_state && state->runtime_filter != nullptr)
-		InitializeRuntimeFilterStorage(ctx, state->runtime_filter);
 	if (!DsaPointerIsValid(state->probe_key_layout_dp) && desc_ != nullptr)
 		state->probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
 	if (!DsaPointerIsValid(state->build_key_layout_dp) && desc_ != nullptr)
@@ -2110,176 +2311,9 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 	if (state->build_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join missing build-side payload layout");
 
-	if (ctx.initialize_shared_state && !DsaPointerIsValid(state->shared_payload_dp))
-	{
-		state->shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(HashJoinSharedPayload));
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-		state->payload->local_state_slot_count = EffectiveWorkerCount(ctx);
-		const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
-			state->build_key_layout, state->build_layout);
-		state->payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
-			state->payload->local_state_slot_count, max_rows_, selected_arena_dp);
-		const HashJoinMatchMode join_mode = desc_ != nullptr
-			? desc_->body.hash_join.join_mode : join_mode_;
-		/* The worker has no planner-local probe_stage_. Its aliases retain the
-		 * selected probe path even when fewer workers start than requested. */
-		const bool has_partition_probe = probe_stage_ != nullptr ||
-			std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
-				return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
-			});
-		if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
-			state->payload->build_partition_count < 2)
-			state->payload->build_partition_count = 2;
-		state->payload->hash_table_capacity = 0;
-		state->payload->radix_bits = 64u - HashJoinPartitionShift(
-			state->payload->build_partition_count);
-		state->payload->partition_mask = state->payload->build_partition_count - 1u;
-		state->payload->partition_shift = HashJoinPartitionShift(
-			state->payload->build_partition_count);
-		state->payload->partitions_dp = InvalidDsaPointer;
-		pg_atomic_init_u32(&state->payload->combine_partitions_done, 0);
-		pg_atomic_init_u32(&state->payload->finalize_partitions_done, 0);
-		state->payload->combined = false;
-		const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
-			? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-			: (desc_ != nullptr && DsaPointerIsValid(desc_->body.hash_join.output_columns)
-				? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, desc_->body.hash_join.output_columns))
-				: nullptr);
-		const uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
-			(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
-		const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
-			(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
-		const uint16_t n_filter_exprs = n_filter_exprs_ > 0 ? n_filter_exprs_ :
-			(desc_ != nullptr ? desc_->body.hash_join.n_filter_exprs : 0);
-		const uint16_t n_filter_steps = n_filter_steps_ > 0 ? n_filter_steps_ :
-			(desc_ != nullptr ? desc_->body.hash_join.n_filter_steps : 0);
-		const bool can_share_local_payload =
-			(join_mode == HashJoinMatchMode::ANTI ||
-			 join_mode == HashJoinMatchMode::SEMI) &&
-			!OutputColumnsReferenceRight(output_columns, output_column_count);
-		const bool payload_rows_unused =
-			can_share_local_payload &&
-			n_filter_inputs == 0 &&
-			n_filter_exprs == 0 &&
-			n_filter_steps == 0;
-		state->payload->build_rows_use_keys =
-			LayoutsEqual(state->build_key_layout, state->build_layout) ||
-			payload_rows_unused;
-		/* String payloads are valid in the segmented path for bounded producer
-		 * counts; keeping them in per-worker flat stores defeats the migration. */
-		state->payload->build_rows_shared_local =
-			state->payload->build_partition_count == 1 &&
-			!payload_rows_unused && can_share_local_payload;
-		state->payload->finalized = false;
-		pg_atomic_init_u32(&state->payload->release_state, 0);
-		pg_atomic_init_u32(&state->payload->build_has_null_key, 0);
-		pg_atomic_init_u32(&state->payload->combine_prepare_state, 0);
-		state->payload->combined_row_count = 0;
-		state->payload->combined_key_heap_used = 0;
-		state->payload->combined_row_heap_used = 0;
-		LWLockInitialize(&state->payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-		state->payload->direct_segmented_build = false;
-		/* The DSA address of the shared payload is stable across attached
-		 * processes and uniquely identifies this join operator for eviction. */
-		state->payload->owner_tag = static_cast<uint64_t>(state->shared_payload_dp);
-		state->payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
-			static_cast<size_t>(state->payload->local_state_slot_count) * sizeof(HashJoinLocalBuildRegistryEntry));
-		const uint32_t initial_rows = HashJoinInitialRows(max_rows_);
-		const uint64_t per_worker_rows =
-			(initial_rows + state->payload->local_state_slot_count - 1) / state->payload->local_state_slot_count;
-		const uint64_t initial_global_rows = per_worker_rows * state->payload->local_state_slot_count;
-		const uint32_t global_row_capacity = static_cast<uint32_t>(std::max<uint64_t>(1024u, initial_global_rows));
-		const uint32_t key_heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
-			global_row_capacity);
-		const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
-			global_row_capacity);
-		/* Keep radix partitioning when the build uses segmented storage. Each
-		 * worker owns one spillable segment chain per partition; the partition
-		 * directories are built independently after the producer barrier. */
-		state->payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, *state,
-			selected_arena_dp, max_rows_);
-		state->payload->partition_probe_mode = has_partition_probe &&
-			state->payload->direct_segmented_build && state->payload->build_partition_count > 1;
-		if (pg_yaap_trace_execution_path)
-			ereport(LOG,
-				(errmsg("pg_yaap hashjoin partitions=%u radix_bits=%u workers=%u segmented=%d",
-					state->payload->build_partition_count,
-					static_cast<unsigned>(state->payload->radix_bits),
-					state->payload->local_state_slot_count,
-					state->payload->direct_segmented_build ? 1 : 0)));
-		if (state->payload->direct_segmented_build)
-			state->payload->segment_arena_dp = selected_arena_dp;
-		if (state->payload->build_partition_count > 1)
-		{
-			const uint32_t partition_capacity = std::max<uint32_t>(1024u,
-				global_row_capacity / state->payload->build_partition_count);
-			state->payload->partitions_dp = dsa_allocate0(ctx.dsa,
-				static_cast<size_t>(state->payload->build_partition_count) * sizeof(HashJoinPartition));
-			auto *partitions = ResolveHashJoinPartitions(ctx.dsa, state->payload);
-			if (partitions == nullptr)
-				elog(ERROR, "pg_yaap: hash join partition payload allocation failed");
-			for (uint32_t partition_id = 0; partition_id < state->payload->build_partition_count; ++partition_id)
-			{
-				HashJoinPartition &part = partitions[partition_id];
-				part.build_keys_dp = InvalidDsaPointer;
-				part.build_rows_dp = InvalidDsaPointer;
-				part.build_key_refs_dp = InvalidDsaPointer;
-				part.build_row_refs_dp = InvalidDsaPointer;
-				part.build_row_slots_dp = InvalidDsaPointer;
-				part.build_row_local_idxs_dp = InvalidDsaPointer;
-				part.hash_table_dp = InvalidDsaPointer;
-				part.hash_links_dp = InvalidDsaPointer;
-				part.hash_salts_dp = InvalidDsaPointer;
-				part.hash_table_capacity = 0;
-				part.row_count = 0;
-				if (state->payload->direct_segmented_build)
-					continue;
-				part.build_keys_dp = TupleDataCollectionAllocate(ctx.dsa, partition_capacity,
-					state->build_key_layout->row_width,
-					TupleDataCollectionDefaultHeapCapacity(state->build_key_layout, partition_capacity));
-				part.build_rows_dp = state->payload->build_rows_use_keys ? part.build_keys_dp :
-					TupleDataCollectionAllocate(ctx.dsa, partition_capacity, state->build_layout->row_width,
-						TupleDataCollectionDefaultHeapCapacity(state->build_layout, partition_capacity));
-				auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
-				auto *rows = state->payload->build_rows_use_keys ? keys : ResolveTdc(ctx.dsa, part.build_rows_dp);
-				TupleDataCollectionInit(keys, partition_capacity, state->build_key_layout->row_width,
-					state->build_key_layout_dp, TupleDataCollectionDefaultHeapCapacity(state->build_key_layout, partition_capacity));
-				if (!state->payload->build_rows_use_keys)
-					TupleDataCollectionInit(rows, partition_capacity, state->build_layout->row_width,
-						state->build_layout_dp, TupleDataCollectionDefaultHeapCapacity(state->build_layout, partition_capacity));
-			}
-		}
-		else if (!state->payload->direct_segmented_build)
-		{
-			state->payload->build_keys_dp = TupleDataCollectionAllocate(ctx.dsa,
-				global_row_capacity, state->build_key_layout->row_width, key_heap_capacity);
-			if (state->payload->build_rows_use_keys)
-				state->payload->build_rows_dp = state->payload->build_keys_dp;
-			else
-				state->payload->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
-					global_row_capacity, state->build_layout->row_width, heap_capacity);
-			state->build_keys = ResolveTdc(ctx.dsa, state->payload->build_keys_dp);
-			state->build_rows = state->payload->build_rows_use_keys
-				? state->build_keys : ResolveTdc(ctx.dsa, state->payload->build_rows_dp);
-			TupleDataCollectionInit(state->build_keys, global_row_capacity,
-				state->build_key_layout->row_width, state->build_key_layout_dp, key_heap_capacity);
-			if (!state->payload->build_rows_use_keys)
-				TupleDataCollectionInit(state->build_rows, global_row_capacity,
-					state->build_layout->row_width, state->build_layout_dp, heap_capacity);
-		}
-		else
-		{
-			state->payload->build_keys_dp = InvalidDsaPointer;
-			state->payload->build_rows_dp = InvalidDsaPointer;
-		}
-		StoreSharedPayloadOnDescriptor(this, state->shared_payload_dp);
-	}
-	else
-	{
-		if (!DsaPointerIsValid(state->shared_payload_dp))
-			state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-		state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
-	}
+	if (!DsaPointerIsValid(state->shared_payload_dp))
+		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
+	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 
 	if (state->payload == nullptr)
 		elog(ERROR, "pg_yaap: hash join shared payload not initialized");
@@ -2316,16 +2350,24 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		local_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_capacity);
+	const uint32_t slot = ExecutionTaskSlot(ctx);
+	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
+	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
+		elog(ERROR, "pg_yaap: hash join local build registry missing");
+
 	if (global.payload->direct_segmented_build &&
 		global.payload->build_partition_count > 1)
 	{
-		if (ExecutionTaskSlot(ctx) >=
-			global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join requires a worker-local state slot");
 		const uint32_t partition_count = global.payload->build_partition_count;
 		state->partition_key_segmented.resize(partition_count);
 		if (!global.payload->build_rows_use_keys)
 			state->partition_row_segmented.resize(partition_count);
+		if (DsaPointerIsValid(registry[slot].partition_state_dp))
+		{
+			state->partition_state_dp = registry[slot].partition_state_dp;
+			state->segmented_writer_initialized = true;
+			return state;
+		}
 		state->partition_state_dp = dsa_allocate0(ctx.dsa,
 			static_cast<size_t>(partition_count) * sizeof(HashJoinLocalPartitionState));
 		auto *partition_state = static_cast<HashJoinLocalPartitionState *>(
@@ -2340,11 +2382,18 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			partition_state[partition_id].build_row_refs_dp = InvalidDsaPointer;
 			partition_state[partition_id].row_count = 0;
 		}
-		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr)
-			elog(ERROR, "pg_yaap: segmented hash join local registry missing");
-		registry[ExecutionTaskSlot(ctx)].partition_state_dp = state->partition_state_dp;
+		registry[slot].partition_state_dp = state->partition_state_dp;
 		state->segmented_writer_initialized = true;
+		return state;
+	}
+	if (!global.payload->direct_segmented_build && DsaPointerIsValid(registry[slot].build_keys_dp))
+	{
+		state->build_keys_dp = registry[slot].build_keys_dp;
+		state->build_rows_dp = global.payload->build_rows_use_keys
+			? state->build_keys_dp : registry[slot].build_rows_dp;
+		state->build_keys = ResolveTdc(ctx.dsa, state->build_keys_dp);
+		state->build_rows = global.payload->build_rows_use_keys
+			? state->build_keys : ResolveTdc(ctx.dsa, state->build_rows_dp);
 		return state;
 	}
 	if (global.payload->direct_segmented_build)
@@ -2386,7 +2435,9 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->key_segmented.first = key_handle;
 		state->key_segmented.active = key_handle;
 		state->key_segmented.segment_count = 1;
-		state->key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
+		state->key_refs_dp = DsaPointerIsValid(registry[slot].build_key_refs_dp)
+			? registry[slot].build_key_refs_dp
+			: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
 		if (global.payload->build_rows_use_keys)
 		{
 			state->build_rows_dp = state->build_keys_dp;
@@ -2399,7 +2450,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			const uint32_t row_heap = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 				segment_rows);
 			const auto row_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
-				arena_dp, ExecutionTaskSlot(ctx),
+				arena_dp, slot,
 				global.payload->owner_tag);
 			auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, row_handle);
 			if (row_segment == nullptr)
@@ -2409,14 +2460,16 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			TupleDataCollectionInit(state->build_rows, segment_rows,
 				state->build_layout->row_width, global.build_layout_dp, row_heap);
 			buffer::YaapSegmentedTdcInit(&state->row_segmented, arena_dp, global.build_layout_dp,
-				ExecutionTaskSlot(ctx),
+				slot,
 					state->build_layout->row_width, segment_rows, row_heap,
 					0, "hash join local payload writer");
 			state->row_segmented.owner_tag = global.payload->owner_tag;
 			state->row_segmented.first = row_handle;
 			state->row_segmented.active = row_handle;
 			state->row_segmented.segment_count = 1;
-			state->row_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
+			state->row_refs_dp = DsaPointerIsValid(registry[slot].build_row_refs_dp)
+				? registry[slot].build_row_refs_dp
+				: buffer::YaapSegmentRowRefTableCreate(ctx.dsa, segment_rows);
 		}
 		state->segmented_writer_initialized = true;
 	}
@@ -2447,15 +2500,10 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	}
 
 	{
-		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: hash join local build registry missing");
-		registry[ExecutionTaskSlot(ctx)].build_keys_dp = state->build_keys_dp;
-		registry[ExecutionTaskSlot(ctx)].build_rows_dp = state->build_rows_dp;
-		registry[ExecutionTaskSlot(ctx)].build_key_segment_desc_dp = InvalidDsaPointer;
-		registry[ExecutionTaskSlot(ctx)].build_row_segment_desc_dp = InvalidDsaPointer;
-		registry[ExecutionTaskSlot(ctx)].build_key_refs_dp = state->key_refs_dp;
-		registry[ExecutionTaskSlot(ctx)].build_row_refs_dp = state->row_refs_dp;
+		registry[slot].build_keys_dp = state->build_keys_dp;
+		registry[slot].build_rows_dp = state->build_rows_dp;
+		registry[slot].build_key_refs_dp = state->key_refs_dp;
+		registry[slot].build_row_refs_dp = state->row_refs_dp;
 		registry[ExecutionTaskSlot(ctx)].row_count = 0;
 		registry[ExecutionTaskSlot(ctx)].key_heap_used = 0;
 		registry[ExecutionTaskSlot(ctx)].row_heap_used = 0;
@@ -2636,14 +2684,14 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					layout->row_width, segment_rows, heap_capacity, 0, name);
 				writer.owner_tag = global.payload->owner_tag;
 			};
+			uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+			HashGroupBatchLogical(local.build_key_layout, in, batch_hashes);
 			for (uint16_t s = 0; s < logical_n; ++s)
 			{
 				const uint16_t row_idx = in.physical_row(s);
 				if (PipelineCancelRequestedEvery(ctx, s))
 					return SinkResultType::FINISHED;
-				uint64_t hash = 0;
-				if (!TryHashSingleJoinKeyChunkRow(local.build_key_layout, in, row_idx, hash))
-					hash = HashGroup(local.build_key_layout, in, row_idx);
+				const uint64_t hash = batch_hashes[s];
 				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
 				if (partition_id >= global.payload->build_partition_count)
 					elog(ERROR, "pg_yaap: hash join local radix partition out of range");
@@ -2825,6 +2873,35 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
+static dsa_pointer
+AppendOrPublishSegmentedDesc(dsa_area *dsa,
+                             dsa_pointer existing_desc_dp,
+                             const buffer::YaapSegmentedTdc &writer)
+{
+	if (!DsaPointerIsValid(existing_desc_dp))
+		return buffer::YaapSegmentedTdcPublishDesc(dsa, writer);
+	auto *desc = static_cast<buffer::YaapSegmentedTdcSharedDesc *>(
+		dsa_get_address(dsa, existing_desc_dp));
+	auto *new_first = buffer::YaapSharedSegmentResolve(dsa, writer.arena_dp, writer.first);
+	if (desc == nullptr || new_first == nullptr)
+		elog(ERROR, "pg_yaap: hash join segmented descriptor append failed");
+	if (!DsaPointerIsValid(desc->first_desc_dp))
+	{
+		desc->first_desc_dp = new_first->self_dp;
+	}
+	else
+	{
+		auto *tail = static_cast<buffer::YaapSharedSegmentDesc *>(
+			dsa_get_address(dsa, desc->first_desc_dp));
+		while (DsaPointerIsValid(tail->chain_next_dp))
+			tail = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(dsa, tail->chain_next_dp));
+		tail->chain_next_dp = new_first->self_dp;
+	}
+	desc->row_count += writer.row_count;
+	return existing_desc_dp;
+}
+
 SinkCombineResultType
 PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
@@ -2853,8 +2930,8 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			if (key_writer.first.IsValid())
 			{
 				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &key_writer);
-				part.build_key_segment_desc_dp = buffer::YaapSegmentedTdcPublishDesc(
-					ctx.dsa, key_writer);
+				part.build_key_segment_desc_dp = AppendOrPublishSegmentedDesc(
+					ctx.dsa, part.build_key_segment_desc_dp, key_writer);
 				if (PartitionedHashJoinShouldSpill(ResolveBufferState(ctx)))
 					SpillDirectHashJoinPublishedSegments(ctx, key_writer, "radix-key", true);
 			}
@@ -2869,17 +2946,24 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				if (row_writer.first.IsValid())
 				{
 					buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &row_writer);
-					part.build_row_segment_desc_dp = buffer::YaapSegmentedTdcPublishDesc(
-						ctx.dsa, row_writer);
+					part.build_row_segment_desc_dp = AppendOrPublishSegmentedDesc(
+						ctx.dsa, part.build_row_segment_desc_dp, row_writer);
 					if (PartitionedHashJoinShouldSpill(ResolveBufferState(ctx)))
 						SpillDirectHashJoinPublishedSegments(ctx, row_writer, "radix-payload", true);
 				}
 			}
-			if (global.payload->partition_probe_mode &&
-				(key_writer.row_count != part.row_count ||
-				 (!global.payload->build_rows_use_keys &&
-				  local.partition_row_segmented[part_idx].row_count != part.row_count)))
-				elog(ERROR, "pg_yaap: local radix writer row count mismatch");
+			if (global.payload->partition_probe_mode && DsaPointerIsValid(part.build_key_segment_desc_dp))
+			{
+				const uint64_t published_key_rows =
+					buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, part.build_key_segment_desc_dp)->row_count;
+				const uint64_t published_row_rows = global.payload->build_rows_use_keys
+					? published_key_rows
+					: (DsaPointerIsValid(part.build_row_segment_desc_dp)
+						? buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, part.build_row_segment_desc_dp)->row_count
+						: 0);
+				if (published_key_rows != part.row_count || published_row_rows != part.row_count)
+					elog(ERROR, "pg_yaap: local radix writer row count mismatch");
+			}
 			if (DsaPointerIsValid(part.build_key_refs_dp))
 				part.row_count = pg_atomic_read_u32(
 					&static_cast<buffer::YaapSegmentRowRefTable *>(
@@ -3006,11 +3090,26 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: direct segmented hash join registry missing");
 		HashJoinLocalBuildRegistryEntry &entry = registry[ExecutionTaskSlot(ctx)];
-		entry.build_key_segment_desc_dp = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa,
-			local.key_segmented);
-		entry.build_row_segment_desc_dp = global.payload->build_rows_use_keys
-			? entry.build_key_segment_desc_dp
-			: buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, local.row_segmented);
+		if (local.key_segmented.row_count > 0 || !DsaPointerIsValid(entry.build_key_segment_desc_dp))
+		{
+			entry.build_key_segment_desc_dp = AppendOrPublishSegmentedDesc(ctx.dsa,
+				entry.build_key_segment_desc_dp, local.key_segmented);
+			entry.build_row_segment_desc_dp = global.payload->build_rows_use_keys
+				? entry.build_key_segment_desc_dp
+				: AppendOrPublishSegmentedDesc(ctx.dsa,
+					entry.build_row_segment_desc_dp, local.row_segmented);
+		}
+		else if (!global.payload->build_rows_use_keys && DsaPointerIsValid(local.row_segmented.arena_dp))
+		{
+			/* Retire empty preallocated wave-2 segments when wave 2 received 0 rows. */
+			auto *buf = ResolveBufferState(ctx);
+			buffer::YaapSegmentedTdcDestroy(ctx.dsa, buf, &local.key_segmented);
+			buffer::YaapSegmentedTdcDestroy(ctx.dsa, buf, &local.row_segmented);
+		}
+		else if (DsaPointerIsValid(local.key_segmented.arena_dp))
+		{
+			buffer::YaapSegmentedTdcDestroy(ctx.dsa, ResolveBufferState(ctx), &local.key_segmented);
+		}
 		entry.build_key_refs_dp = local.key_refs_dp;
 		entry.build_row_refs_dp = global.payload->build_rows_use_keys
 			? local.key_refs_dp : local.row_refs_dp;
@@ -4501,14 +4600,11 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		{
 			PgVector<uint16_t> offsets(payload->build_partition_count, 0,
 				PgMemoryContextAllocator<uint16_t>(ctx.mcxt));
+			HashGroupBatchPhysical(probe_layout, in, op_state.probe_hashes.data());
 			for (uint16_t s = 0; s < in_logical; ++s)
 			{
 				const uint16_t row = in.physical_row(s);
-				uint64_t hash = 0;
-				if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, row, hash))
-					hash = HashGroup(probe_layout, in, row);
-				op_state.probe_hashes[row] = hash;
-				++offsets[HashJoinPartitionIndex(hash, payload)];
+				++offsets[HashJoinPartitionIndex(op_state.probe_hashes[row], payload)];
 			}
 			uint16_t offset = 0;
 			for (auto &count : offsets)

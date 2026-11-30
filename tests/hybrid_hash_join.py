@@ -133,7 +133,7 @@ def main():
         result = runtime.run(
             runtime.setup(4, '256MB') + "SET pg_yaap.memory_soft_limit='1MB'; "
             '\n\\set ON_ERROR_STOP off\n'
-            "SET statement_timeout='80ms'; " + slow +
+            "SET statement_timeout='10ms'; " + slow +
             " SET statement_timeout='60s';\n\\set ON_ERROR_STOP on\n" + recovery)
         (OUT / 'cancel-reuse.out').write_text(result.stdout)
         (OUT / 'cancel-reuse.err').write_text(result.stderr)
