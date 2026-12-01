@@ -242,7 +242,9 @@ MapColumnToDeformKind(const ColumnSchema &col, DeformDecodeKind &out_kind)
 			out_kind = DeformDecodeKind::kFloat8;
 			return true;
 		case ColumnDecodeKind::STRING_REF:
-			out_kind = DeformDecodeKind::kStringRef;
+			out_kind = (col.type_oid == NAMEOID)
+				? DeformDecodeKind::kName
+				: DeformDecodeKind::kStringRef;
 			return true;
 		case ColumnDecodeKind::NONE:
 		default:
@@ -335,7 +337,10 @@ MapFilterInputToDeformKind(const FilterInputDesc &input,
 			out_kind = DeformDecodeKind::kNumeric;
 			return true;
 		case ColumnDecodeKind::STRING_REF:
-			out_kind = DeformDecodeKind::kStringRef;
+			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
+			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == NAMEOID)
+				? DeformDecodeKind::kName
+				: DeformDecodeKind::kStringRef;
 			return true;
 		default:
 			return false;
@@ -500,28 +505,8 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 			return false;
 
 		DeformDecodeKind kind;
-		switch (input.source_decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR: kind = DeformDecodeKind::kBpchar1; break;
-			case ColumnDecodeKind::INT32_DATE: kind = DeformDecodeKind::kDate32; break;
-			case ColumnDecodeKind::INT32_INT4:
-				kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
-						TupleDescAttr(tupdesc, input.attno - 1)->atttypid == INT2OID)
-					? DeformDecodeKind::kInt16
-					: DeformDecodeKind::kInt32;
-				break;
-			case ColumnDecodeKind::INT64_INT8:
-				kind = DeformDecodeKind::kInt64;
-				break;
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				kind = DeformDecodeKind::kNumeric;
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				kind = DeformDecodeKind::kStringRef;
-				break;
-			default:
-				return false;
-		}
+		if (!MapFilterInputToDeformKind(input, tupdesc, kind))
+			return false;
 		program.add_target((int) input.attno - 1, (int) input.dst_col, kind);
 	}
 	program.finalize();

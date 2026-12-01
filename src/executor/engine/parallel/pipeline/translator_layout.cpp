@@ -226,6 +226,7 @@ MapProjectedExprSchema(Oid type_oid,
 			break;
 		}
 		case BPCHAROID:
+		case NAMEOID:
 		case TEXTOID:
 		case VARCHAROID:
 			cs.typlen = -1;
@@ -655,6 +656,7 @@ BuildSeqScanColumns(Oid relid,
 				cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
 				cs.chunk_slot = next_slot++;
 				break;
+			case NAMEOID:
 			case TEXTOID:
 			case VARCHAROID:
 				cs.decode_kind = ColumnDecodeKind::STRING_REF;

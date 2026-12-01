@@ -89,6 +89,15 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		bundle->logical_plan = std::move(optimized_plan);
 		bundle->physical_plan = std::move(physical_plan);
 		bundle->output_targetlist = static_cast<List *>(copyObjectImpl(parse->targetList));
+		const OptimizerPlanSupportStatus support = AnalyzeOptimizerPlanSupport(*bundle);
+		if (!support.supported)
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer rejected plan before registration at %s: %s",
+					 support.path.c_str(),
+					 support.detail.c_str());
+			return BuildPlanOutcome::UNSUPPORTED;
+		}
 		if (pg_yaap_trace_hooks)
 		{
 			const std::string desc = DescribeOptimizerPlan(*bundle);

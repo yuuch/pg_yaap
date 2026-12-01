@@ -62,7 +62,7 @@ AppendScaleProjectStep(uint8_t input_slot,
 static inline bool
 IsStringTypeOid(Oid oid)
 {
-	return oid == TEXTOID || oid == VARCHAROID || oid == BPCHAROID;
+	return oid == TEXTOID || oid == VARCHAROID || oid == BPCHAROID || oid == NAMEOID;
 }
 
 static bool
@@ -1642,7 +1642,7 @@ LowerCaseExpr(const BoundFunctionExpression *func,
 	int8_t case_inferred_scale = 0;
 	const bool is_string_case =
 		InferProjectionExprSchema(func, cols, schema, case_oid, case_typmod, case_inferred_scale) &&
-		(case_oid == TEXTOID || case_oid == VARCHAROID || case_oid == BPCHAROID);
+		IsStringTypeOid(case_oid);
 
 	std::vector<uint8_t> cond_slots(when_nodes.size());
 	std::vector<uint8_t> then_slots(when_nodes.size());

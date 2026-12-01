@@ -121,6 +121,8 @@ EncodeStringDatum(const ColumnSchema &col, const char *ptr, uint32_t len)
 		                           CStringGetDatum(pnstrdup(ptr, len)),
 		                           ObjectIdGetDatum(InvalidOid),
 		                           Int32GetDatum(col.typmod));
+	if (col.type_oid == NAMEOID)
+		return DirectFunctionCall1(namein, CStringGetDatum(pnstrdup(ptr, len)));
 	elog(ERROR, "pg_yaap: string decode_kind unsupported for output type %u",
 	     col.type_oid);
 	return (Datum) 0;

@@ -70,6 +70,7 @@ run_duckdb() {
 
 # Create database if missing
 db_exists=$("${PSQL_ADMIN[@]}" -At -v db="$DB_NAME" <<'SQL'
+SET pg_yaap.enabled = off;
 SELECT 1 FROM pg_database WHERE datname = :'db';
 SQL
 )
@@ -82,13 +83,25 @@ fi
 
 # Check if already loaded at requested SF
 if [[ "$FORCE" -eq 0 ]]; then
-  has_meta=$("${PSQL_DB[@]}" -At -c "SELECT (to_regclass('public._yaap_tpch_meta') IS NOT NULL AND to_regclass('public.lineitem') IS NOT NULL);" 2>/dev/null || echo "f")
+  has_meta=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || echo "f"
+SET pg_yaap.enabled = off;
+SELECT (to_regclass('public._yaap_tpch_meta') IS NOT NULL AND to_regclass('public.lineitem') IS NOT NULL);
+SQL
+)
   loaded_sf=""
   if [[ "$has_meta" == "t" ]]; then
-    loaded_sf=$("${PSQL_DB[@]}" -At -c "SELECT COALESCE((SELECT sf FROM _yaap_tpch_meta WHERE id = 1), '');" 2>/dev/null || true)
+    loaded_sf=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || true
+SET pg_yaap.enabled = off;
+SELECT COALESCE((SELECT sf FROM _yaap_tpch_meta WHERE id = 1), '');
+SQL
+)
   fi
   if [[ "$loaded_sf" == "$SF" ]]; then
-    has_rows=$("${PSQL_DB[@]}" -At -c "SET pg_yaap.enabled = off; SELECT count(*) FROM (SELECT 1 FROM lineitem LIMIT 1) t;" 2>/dev/null || echo "0")
+    has_rows=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || echo "0"
+SET pg_yaap.enabled = off;
+SELECT count(*) FROM (SELECT 1 FROM lineitem LIMIT 1) t;
+SQL
+)
     if [[ "$has_rows" == "1" ]]; then
       echo "[tpch] Database '${DB_NAME}' already loaded with TPC-H SF=${SF} (pass --force to reload)."
       exit 0

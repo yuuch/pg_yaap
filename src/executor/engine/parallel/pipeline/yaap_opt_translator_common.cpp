@@ -1008,6 +1008,12 @@ StoreStringConstBytes(const BoundConstantExpression *constant,
 		ptr = VARDATA_ANY(txt);
 		len = VARSIZE_ANY_EXHDR(txt);
 	}
+	else if (type_oid == NAMEOID)
+	{
+		Name nm = DatumGetName(datum);
+		ptr = NameStr(*nm);
+		len = strnlen(ptr, NAMEDATALEN);
+	}
 	else
 	{
 		ptr = constant->value.data();
