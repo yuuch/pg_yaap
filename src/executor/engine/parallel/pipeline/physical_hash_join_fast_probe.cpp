@@ -1019,10 +1019,21 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 	}
 
 	const uint16_t in_logical = in.logical_count();
+	auto abort_probe = [&]() -> bool {
+		out.count = 0;
+		cursor.active_probe = false;
+		cursor.current_input_drained = false;
+		cursor.have_build_cursor = false;
+		cursor.build_row_idx = UINT32_MAX;
+		return true;
+	};
+	if (PipelineCancelRequested(ctx))
+		return abort_probe();
+	uint32_t probe_checks = 0;
 	while (cursor.probe_row_idx < in_logical)
 	{
-		if (PipelineCancelRequestedEvery(ctx, cursor.probe_row_idx))
-			break;
+		if (PipelineCancelRequestedEvery(ctx, ++probe_checks, 63u))
+			return abort_probe();
 		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
 			break;
 
@@ -1047,6 +1058,8 @@ TryFastInnerJoinProbe(ExecCtx &ctx,
 
 		while (cursor.build_row_idx != UINT32_MAX)
 		{
+			if (PipelineCancelRequestedEvery(ctx, ++probe_checks, 1023u))
+				return abort_probe();
 			const uint32_t build_row_idx = cursor.build_row_idx;
 			cursor.build_row_idx = links[build_row_idx];
 			while (cursor.build_row_idx != UINT32_MAX &&
@@ -1199,6 +1212,18 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	const TupleDataCollection *staged_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint16_t staged = 0;
 
+	auto abort_probe = [&]() -> bool {
+		staged = 0;
+		out.count = 0;
+		cursor.active_probe = false;
+		cursor.current_input_drained = false;
+		cursor.have_build_cursor = false;
+		cursor.build_row_idx = UINT32_MAX;
+		return true;
+	};
+	if (PipelineCancelRequested(ctx))
+		return abort_probe();
+
 	auto flush_staged = [&]() {
 		if (staged == 0)
 			return;
@@ -1299,8 +1324,11 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		uint32_t cur = cursor.build_row_idx;
 		const uint16_t salt = cursor.probe_salt;
 		bool matched_this_row = cursor.probe_matched;
+		uint32_t chain_checks = 0;
 		while (cur != UINT32_MAX)
 		{
+			if (PipelineCancelRequestedEvery(ctx, ++chain_checks, 1023u))
+				return abort_probe();
 			if (build_semi_or_anti && is_build_matched(cur))
 			{
 				cur = links[cur];
@@ -1399,10 +1427,11 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	uint16_t salt_arr[kBatch];
 	uint32_t head_arr[kBatch];
 
+	uint32_t chain_checks = 0;
 	while (cursor.probe_row_idx < in_logical)
 	{
-		if (PipelineCancelRequestedEvery(ctx, cursor.probe_row_idx))
-			break;
+		if (PipelineCancelRequested(ctx))
+			return abort_probe();
 		const uint16_t base_idx = cursor.probe_row_idx;
 		const uint16_t n = std::min<uint16_t>(kBatch, static_cast<uint16_t>(in_logical - base_idx));
 
@@ -1512,6 +1541,8 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			bool matched_this_row = false;
 			while (cur != UINT32_MAX)
 			{
+				if (PipelineCancelRequestedEvery(ctx, ++chain_checks, 1023u))
+					return abort_probe();
 				if (build_semi_or_anti && is_build_matched(cur))
 				{
 					cur = links[cur];

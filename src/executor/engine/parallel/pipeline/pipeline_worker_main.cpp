@@ -127,6 +127,32 @@ ReportWorkerFailure(PipelineSharedControl *ctl, const char *message)
 		SetLatch(&leader->procLatch);
 }
 
+static PipelineSharedControl *volatile g_active_worker_ctl = nullptr;
+
+static void
+pg_yaap_active_query_worker_shmem_exit(int /*code*/, Datum /*arg*/)
+{
+	PipelineSharedControl *ctl = g_active_worker_ctl;
+	g_active_worker_ctl = nullptr;
+	if (ctl == nullptr)
+		return;
+	YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
+	                   YaapTraceCategory::EXECUTION,
+	                   YAAP_TRACE_INVALID_ID,
+	                   YAAP_TRACE_INVALID_ID,
+	                   1);
+	YaapTraceDetachProcess(true);
+	if (pg_atomic_read_u32(&ctl->shutdown_requested) == 0)
+	{
+		ReportWorkerError(ctl, "pg_yaap worker (pid %d) terminated unexpectedly",
+		                  static_cast<int>(MyProcPid));
+		pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
+		PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+		if (leader != nullptr)
+			SetLatch(&leader->procLatch);
+	}
+}
+
 static void
 ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   shm_toc *toc,
@@ -137,6 +163,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   bool invalidate_syscache)
 {
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	g_active_worker_ctl = ctl;
 	if (!DsaPointerIsValid(ctl->snapshot_root))
 		ereport(ERROR, (errmsg("pg_yaap worker has no serialized leader snapshot")));
 	Snapshot worker_snapshot = RestoreSnapshot(
@@ -326,6 +353,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		                   YAAP_TRACE_INVALID_ID,
 		                   0);
 		YaapTraceDetachProcess(false);
+		g_active_worker_ctl = nullptr;
 
 		rt.per_pipeline.clear();
 		owned_pipelines.clear();
@@ -376,6 +404,7 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 	PG_TRY();
 	{
 		BackgroundWorkerInitializeConnectionByOid(ctl->db_oid, InvalidOid, 0);
+		before_shmem_exit(pg_yaap_active_query_worker_shmem_exit, (Datum) 0);
 		StartTransactionCommand();
 		int32_t worker_index = -1;
 		std::memcpy(&worker_index, MyBgworkerEntry->bgw_extra, sizeof(int32_t));
@@ -389,6 +418,7 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 	}
 	PG_CATCH();
 	{
+		g_active_worker_ctl = nullptr;
 		ErrorData *edata = CopyErrorData();
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
 		                   YaapTraceCategory::EXECUTION,
@@ -454,6 +484,7 @@ pg_yaap_pool_worker_main(Datum main_arg)
 	PG_TRY();
 	{
 		BackgroundWorkerInitializeConnectionByOid(db_oid, InvalidOid, 0);
+		before_shmem_exit(pg_yaap_active_query_worker_shmem_exit, (Datum) 0);
 		if (pool_idle_wait_event_id == 0)
 			pool_idle_wait_event_id = WaitEventExtensionNew("pg_yaap pool idle");
 	}
@@ -578,6 +609,7 @@ pg_yaap_pool_worker_main(Datum main_arg)
 		}
 		PG_CATCH();
 		{
+			g_active_worker_ctl = nullptr;
 			ErrorData *edata = CopyErrorData();
 			YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
 							   YaapTraceCategory::EXECUTION,

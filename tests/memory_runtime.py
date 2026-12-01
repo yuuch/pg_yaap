@@ -158,7 +158,10 @@ def main():
             raise AssertionError('parallel partition admission wait regression failed')
         # Cancellation must also interrupt workers sleeping on admission,
         # then leave the same backend usable for another YAAP query.
-        slow_query = query.replace('a.id<500 ', 'a.id<50000 ')
+        slow_query = (f'SELECT a.k,sum(a.id+b.id+c.id) FROM {SCHEMA}.a a '
+                      f'JOIN {SCHEMA}.b b ON a.k=b.k '
+                      f'JOIN {SCHEMA}.b c ON b.k=c.k '
+                      'WHERE a.id<50000 GROUP BY a.k ORDER BY a.k;')
         recovery_query = queries['aggregate']
         sql = (setup(4, '256MB') + "SET pg_yaap.memory_soft_limit='1MB'; "
                '\n\\set ON_ERROR_STOP off\n'
@@ -177,7 +180,7 @@ def main():
         # A canceled query must leave both PostgreSQL and YAAP reusable in the
         # same backend. ON_ERROR_STOP is disabled only for the expected timeout.
         sql = (setup() + '\n\\set ON_ERROR_STOP off\n'
-               "SET statement_timeout='1ms'; " + query +
+               "SET statement_timeout='1ms'; " + slow_query +
                " SET statement_timeout='60s';\n\\set ON_ERROR_STOP on\n" + query)
         result = run(sql)
         (OUT / 'cancel-and-reuse.out').write_text(result.stdout)
