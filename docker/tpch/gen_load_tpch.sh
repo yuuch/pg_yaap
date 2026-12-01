@@ -69,7 +69,10 @@ run_duckdb() {
 }
 
 # Create database if missing
-db_exists=$("${PSQL_ADMIN[@]}" -At -c "SELECT 1 FROM pg_database WHERE datname = :'db';" -v db="$DB_NAME" 2>/dev/null || true)
+db_exists=$("${PSQL_ADMIN[@]}" -At -v db="$DB_NAME" <<'SQL'
+SELECT 1 FROM pg_database WHERE datname = :'db';
+SQL
+)
 if [[ "$db_exists" != "1" ]]; then
   echo "[tpch] Creating database '${DB_NAME}'..."
   "${PSQL_ADMIN[@]}" -c "CREATE DATABASE \"${DB_NAME//\"/\"\"}\";"
@@ -79,13 +82,11 @@ fi
 
 # Check if already loaded at requested SF
 if [[ "$FORCE" -eq 0 ]]; then
-  loaded_sf=$("${PSQL_DB[@]}" -At -c "
-    SELECT CASE
-      WHEN to_regclass('public._yaap_tpch_meta') IS NOT NULL
-       AND to_regclass('public.lineitem') IS NOT NULL
-      THEN COALESCE((SELECT sf FROM _yaap_tpch_meta WHERE id = 1), '')
-      ELSE ''
-    END;" 2>/dev/null || true)
+  has_meta=$("${PSQL_DB[@]}" -At -c "SELECT (to_regclass('public._yaap_tpch_meta') IS NOT NULL AND to_regclass('public.lineitem') IS NOT NULL);" 2>/dev/null || echo "f")
+  loaded_sf=""
+  if [[ "$has_meta" == "t" ]]; then
+    loaded_sf=$("${PSQL_DB[@]}" -At -c "SELECT COALESCE((SELECT sf FROM _yaap_tpch_meta WHERE id = 1), '');" 2>/dev/null || true)
+  fi
   if [[ "$loaded_sf" == "$SF" ]]; then
     has_rows=$("${PSQL_DB[@]}" -At -c "SET pg_yaap.enabled = off; SELECT count(*) FROM (SELECT 1 FROM lineitem LIMIT 1) t;" 2>/dev/null || echo "0")
     if [[ "$has_rows" == "1" ]]; then
@@ -121,15 +122,18 @@ for tbl in "${tables[@]}"; do
   csv_file="${WORK_DIR}/${tbl}.csv"
   echo "[tpch] Loading ${tbl}..."
   run_duckdb -readonly "$duckdb_file" -c "COPY ${tbl} TO '${csv_file}' (FORMAT csv, DELIMITER '|', HEADER false);"
-  "${PSQL_DB[@]}" -c "SET synchronous_commit = off; \\copy ${tbl} FROM '${csv_file}' WITH (FORMAT csv, DELIMITER '|')" >/dev/null
+  "${PSQL_DB[@]}" >/dev/null <<SQL
+SET synchronous_commit = off;
+\copy ${tbl} FROM '${csv_file}' WITH (FORMAT csv, DELIMITER '|')
+SQL
   rm -f "$csv_file"
 done
 
-"${PSQL_DB[@]}" -c "
-  INSERT INTO _yaap_tpch_meta (id, sf)
-  VALUES (1, :'sf')
-  ON CONFLICT (id) DO UPDATE SET sf = EXCLUDED.sf, loaded_at = now();
-" -v sf="$SF" >/dev/null
+"${PSQL_DB[@]}" -v sf="$SF" >/dev/null <<'SQL'
+INSERT INTO _yaap_tpch_meta (id, sf)
+VALUES (1, :'sf')
+ON CONFLICT (id) DO UPDATE SET sf = EXCLUDED.sf, loaded_at = now();
+SQL
 
 if [[ "$SKIP_ANALYZE" -eq 0 ]]; then
   echo "[tpch] Running VACUUM ANALYZE..."
@@ -138,14 +142,14 @@ fi
 
 t_end=$(date +%s)
 echo "[tpch] Row counts in '${DB_NAME}' (loaded in $((t_end - t_start))s):"
-"${PSQL_DB[@]}" -c "
-  SET pg_yaap.enabled = off;
-  SELECT 'region' AS table_name, count(*) AS rows FROM region
-  UNION ALL SELECT 'nation', count(*) FROM nation
-  UNION ALL SELECT 'part', count(*) FROM part
-  UNION ALL SELECT 'supplier', count(*) FROM supplier
-  UNION ALL SELECT 'partsupp', count(*) FROM partsupp
-  UNION ALL SELECT 'customer', count(*) FROM customer
-  UNION ALL SELECT 'orders', count(*) FROM orders
-  UNION ALL SELECT 'lineitem', count(*) FROM lineitem;
-"
+"${PSQL_DB[@]}" <<'SQL'
+SET pg_yaap.enabled = off;
+SELECT 'region' AS table_name, count(*) AS rows FROM region
+UNION ALL SELECT 'nation', count(*) FROM nation
+UNION ALL SELECT 'part', count(*) FROM part
+UNION ALL SELECT 'supplier', count(*) FROM supplier
+UNION ALL SELECT 'partsupp', count(*) FROM partsupp
+UNION ALL SELECT 'customer', count(*) FROM customer
+UNION ALL SELECT 'orders', count(*) FROM orders
+UNION ALL SELECT 'lineitem', count(*) FROM lineitem;
+SQL
