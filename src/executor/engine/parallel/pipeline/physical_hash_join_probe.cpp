@@ -90,6 +90,7 @@ struct ProbeSinkLocal final : LocalSinkState {
 	bool selected = false;
 	uint16_t selection_count = 0;
 	uint16_t selection[PIPELINE_DEFAULT_CHUNK_SIZE];
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 struct ProbeSourceGlobal final : GlobalSourceState {
 	ProbePayload *payload = nullptr;
@@ -1365,6 +1366,16 @@ std::unique_ptr<GlobalSinkState> PhysicalHashJoinProbe::GetGlobalSinkState(ExecC
 	return global;
 }
 
+static buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeSinkLocal &local) {
+	if (ctx.control == nullptr)
+		return nullptr;
+	if (!local.spill_store) {
+		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	}
+	return local.spill_store.get();
+}
+
 std::unique_ptr<LocalSinkState> PhysicalHashJoinProbe::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &state) {
 	auto &global = static_cast<ProbeSinkGlobal &>(state);
 	auto local = std::make_unique<ProbeSinkLocal>();
@@ -1379,8 +1390,6 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
 	auto &local = static_cast<ProbeSinkLocal &>(input.local_state);
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, global.payload->arena_dp);
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	const uint32_t tail_limit = std::max<uint32_t>(1, std::min<uint64_t>(global.payload->partitions,
 		Budget(ctx)->hard_limit / (static_cast<uint64_t>(global.payload->slots) * arena->segment_size * 8u)));
 	/* Allow one concurrent segment allocation per participant. The existing
@@ -1417,7 +1426,7 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, segment->payload_dp));
 				if (!TupleDataCollectionHasSpaceForAppend(tdc, heap)) {
 					buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-					Spill(ctx, writer.arena_dp, segment, spill);
+					Spill(ctx, writer.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
 					--local.active_tails;
 				}
 			}
@@ -1439,7 +1448,7 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 			auto &victim = local.writers[oldest];
 			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, victim.arena_dp, victim.active);
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &victim);
-			Spill(ctx, victim.arena_dp, segment, spill);
+			Spill(ctx, victim.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
 			--local.active_tails;
 		}
 		if (needs_segment && ctx.control != nullptr) {
@@ -1480,15 +1489,13 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 SinkCombineResultType PhysicalHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) {
 	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
 	auto &local = static_cast<ProbeSinkLocal &>(*input.local_state);
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	auto *chains = Chains(ctx, global.payload);
 	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
 		auto &writer = local.writers[part];
 		if (!writer.first.IsValid()) continue;
 		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
 		auto *active_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-		Spill(ctx, writer.arena_dp, active_seg, spill);
+		Spill(ctx, writer.arena_dp, active_seg, *EnsureProbeLocalSpillStore(ctx, local));
 		auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
 		auto &chain = chains[local.slot * global.payload->partitions + part];
 		if (DsaPointerIsValid(chain.first)) {
@@ -1498,6 +1505,8 @@ SinkCombineResultType PhysicalHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkC
 		chain.rows += writer.row_count;
 		writer = buffer::YaapSegmentedTdc{};
 	}
+	if (local.spill_store)
+		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
 }
 

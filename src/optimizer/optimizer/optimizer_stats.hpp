@@ -6,6 +6,7 @@ extern "C" {
 
 #include "../adapter/yaap_adapter.hpp"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
@@ -29,12 +30,22 @@ struct ColumnBindingKey {
         }
         return column_index < other.column_index;
     }
+
+    bool operator==(const ColumnBindingKey& other) const {
+        return table_index == other.table_index && column_index == other.column_index;
+    }
+
+    bool operator!=(const ColumnBindingKey& other) const {
+        return !(*this == other);
+    }
 };
 
 struct ColumnStats {
     ColumnBinding binding;
     DistinctCount distinct;
+    size_t base_distinct_count = 0;
     size_t base_cardinality = 0;
+    size_t base_table_index = SIZE_MAX;
     double null_fraction = 0.0;
     bool has_stats = false;
     bool has_catalog_stats = false;
@@ -71,6 +82,7 @@ struct RelationStats {
     std::string table_name;
     std::map<ColumnBindingKey, ColumnStats> column_stats;
     std::map<ColumnBindingKey, AggregateOutputStats> aggregate_output_stats;
+    std::map<ColumnBindingKey, ColumnBindingKey> equiv_parent;
 };
 
 struct JoinKeyStats {
@@ -78,6 +90,10 @@ struct JoinKeyStats {
     size_t right_distinct = 0;
     size_t left_base_cardinality = 0;
     size_t right_base_cardinality = 0;
+    size_t left_base_distinct = 0;
+    size_t right_base_distinct = 0;
+    size_t left_table_id = 0;
+    size_t right_table_id = 0;
 };
 
 class RelationStatisticsHelper {
@@ -89,6 +105,10 @@ public:
                                                size_t right_fallback_card);
 
     RelationStats Extract(LogicalOperator& op) const;
+    void RegisterCTEStats(size_t cte_index,
+                          RelationStats stats,
+                          std::vector<ColumnBinding> output_bindings) const;
+    void UnregisterCTEStats(size_t cte_index) const;
     size_t EstimateFilterCardinality(const RelationStats& input_stats,
                                      const std::vector<std::unique_ptr<Expression>>& filters) const;
     size_t EstimateDistinctCardinality(const RelationStats& input_stats,
@@ -117,7 +137,14 @@ private:
     RelationStats ExtractLimitStats(LogicalLimit& limit) const;
     RelationStats ExtractDelimGetStats(LogicalDelimGet& delim_get) const;
     RelationStats ExtractUnaryStats(LogicalOperator& op) const;
+    RelationStats ExtractCTERefStats(LogicalCTERef& cte_ref) const;
     RelationStats ExtractJoinStats(LogicalOperator& op) const;
+
+    struct CteStatsEntry {
+        RelationStats stats;
+        std::vector<ColumnBinding> output_bindings;
+    };
+    mutable std::map<size_t, CteStatsEntry> cte_stats_;
 
     size_t EstimateSingleFilter(size_t input_cardinality,
                                 const RelationStats& input_stats,
@@ -137,5 +164,7 @@ private:
 };
 
 ColumnBindingKey MakeColumnBindingKey(ColumnBinding binding);
+ColumnBindingKey FindEquivRep(const std::map<ColumnBindingKey, ColumnBindingKey>& parent, ColumnBindingKey key);
+bool UnionEquiv(std::map<ColumnBindingKey, ColumnBindingKey>& parent, ColumnBindingKey a, ColumnBindingKey b);
 
 } // namespace yaap

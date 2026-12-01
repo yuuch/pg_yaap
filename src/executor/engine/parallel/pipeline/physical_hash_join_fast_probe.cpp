@@ -263,7 +263,12 @@ SimpleBatchFilterPasses(const HashJoinSimpleBatchFilter *simple_filter,
 {
 	if (simple_filter == nullptr || !simple_filter->active)
 		return true;
-	if (build_row == nullptr || in.nulls[simple_filter->probe_slot][probe_phys] != 0)
+	if (build_row == nullptr || in.is_null(simple_filter->probe_slot, probe_phys))
+		return false;
+	if (simple_filter->build_layout != nullptr &&
+	    simple_filter->build_layout->validity_width > 0 &&
+	    simple_filter->build_col_idx != UINT16_MAX &&
+	    TupleDataLayoutColumnIsNull(simple_filter->build_layout, build_row, simple_filter->build_col_idx))
 		return false;
 	int64_t l = 0;
 	int64_t r = 0;

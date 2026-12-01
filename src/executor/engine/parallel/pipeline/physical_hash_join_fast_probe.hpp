@@ -56,6 +56,8 @@ struct HashJoinSimpleBatchFilter {
 	QualOp cmp_op = QualOp::EQ;
 	uint8_t probe_slot = 0;
 	uint16_t build_col_offset = 0;
+	uint16_t build_col_idx = UINT16_MAX;
+	const TupleDataLayout *build_layout = nullptr;
 };
 
 void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,

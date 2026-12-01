@@ -373,7 +373,13 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 	out.body.hash_join.filter_steps = op.filter_steps_dp();
 	out.body.hash_join.filter_string_consts = op.filter_string_consts_dp();
 	out.body.hash_join.shared_payload = op.shared_payload_dp();
-	out.body.hash_join.runtime_filter = op.runtime_filter_dp();
+	out.body.hash_join.n_runtime_filters = op.n_runtime_filters();
+	for (uint8_t i = 0; i < MAX_HASH_JOIN_RUNTIME_FILTERS; ++i)
+	{
+		out.body.hash_join.runtime_filters[i] = op.runtime_filter_dp(i);
+		out.body.hash_join.runtime_filter_key_idx[i] = op.runtime_filter_key_idx(i);
+	}
+	out.body.hash_join._rf_pad0 = 0;
 	out.body.hash_join.n_left_keys = op.n_left_keys();
 	out.body.hash_join.n_right_keys = op.n_right_keys();
 	out.body.hash_join.output_column_count = op.output_column_count();
@@ -638,7 +644,13 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.hash_join.n_right_keys,
 				op.body.hash_join.max_rows,
 				const_cast<OpDescriptor *>(&op));
-			join->SetRuntimeFilter(op.body.hash_join.runtime_filter);
+			for (uint8_t i = 0;
+			     i < op.body.hash_join.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
+			     ++i)
+			{
+				join->AddRuntimeFilter(op.body.hash_join.runtime_filters[i],
+					op.body.hash_join.runtime_filter_key_idx[i]);
+			}
 			join->set_null_keys_match(op.body.hash_join.null_keys_match != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
 				return std::make_unique<PhysicalHashJoinProbe>(
