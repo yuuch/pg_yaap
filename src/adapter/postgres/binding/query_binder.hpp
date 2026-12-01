@@ -1,0 +1,85 @@
+#pragma once
+
+#include "optimizer/logical_operator.hpp"
+#include "types/external_type.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+extern "C" {
+struct CommonTableExpr;
+struct Const;
+struct List;
+struct Node;
+struct Query;
+struct RangeTblEntry;
+struct Var;
+}
+
+namespace yaap::adapter::postgres {
+
+struct PgBindingKey {
+	int varlevelsup = 0;
+	int varno = 0;
+	int varattno = 0;
+};
+
+class QueryBinder {
+public:
+	explicit QueryBinder(yaap::core::TypeRegistry &type_registry,
+						 QueryBinder *parent = nullptr);
+	~QueryBinder() = default;
+
+	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query);
+	yaap::TableIndex GenerateTableIndex();
+	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
+
+private:
+	std::unique_ptr<yaap::LogicalOperator> BindFromExprList(::List *fromlist);
+	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
+	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
+	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
+	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
+	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
+		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
+
+	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindHaving(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindWindow(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindProjection(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindDistinct(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindOrder(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+	std::unique_ptr<yaap::LogicalOperator> BindLimit(
+		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
+
+	::RangeTblEntry *GetRte(int rtindex);
+	::RangeTblEntry *GetRte(::Var *var);
+	std::string GetRteName(int rtindex);
+	std::string GetRteName(::Var *var);
+	std::string GetColumnName(::Var *var);
+	yaap::ColumnBinding BindBaseColumn(::Var *var);
+	yaap::ColumnBinding GetBaseColumnBinding(::Var *var);
+	size_t EstimateBaseCardinality(::RangeTblEntry *rte);
+	void RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::LogicalOperator *plan);
+	void PropagateUnaryCardinality(yaap::LogicalOperator &op);
+	void PropagateCrossProductCardinality(yaap::LogicalCrossProduct &op);
+
+	yaap::core::TypeRegistry &type_registry_;
+	QueryBinder *parent_ = nullptr;
+	::List *rtable_ = nullptr;
+	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
+	std::vector<::Node *> case_test_arg_stack_;
+	size_t next_table_index_ = 0;
+	std::vector<std::pair<PgBindingKey, yaap::ColumnBinding>> pg_bindings_;
+};
+
+}  // namespace yaap::adapter::postgres

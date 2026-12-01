@@ -1562,12 +1562,38 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 };
 
 static constexpr int kMaxDeformTargets = kDataChunkMaxSlots;
-enum class DeformDecodeKind : uint8_t { kInt16, kInt32, kInt64, kDate32, kFloat8, kNumeric, kStringRef, kName, kBpchar1 };
-struct DeformTarget { int att_index; uint16_t dst_col; DeformDecodeKind decode_kind; };
+enum class DeformDecodeKind : uint8_t {
+	kInt16,
+	kInt32,
+	kInt64,
+	kDate32,
+	kFloat8,
+	kNumeric,
+	kStringRef,
+	kName,
+	kBpchar1,
+	kBool1,
+	kChar1,
+	kUInt32,
+	kFloat4ToDouble,
+	kFixedBytes,
+	kVarlenaRaw,
+};
+struct DeformTarget {
+	int att_index;
+	uint16_t dst_col;
+	DeformDecodeKind decode_kind;
+	uint16_t fixed_byte_len = 0;
+};
 struct DeformProgram {
-	int ntargets; int last_att_index; DeformTarget targets[kMaxDeformTargets];
+	int ntargets;
+	int last_att_index;
+	DeformTarget targets[kMaxDeformTargets];
 	void reset() { ntargets = 0; last_att_index = -1; }
-	void add_target(int att, int dst, DeformDecodeKind k) { if (ntargets < kMaxDeformTargets) targets[ntargets++] = {att, static_cast<uint16_t>(dst), k}; }
+	void add_target(int att, int dst, DeformDecodeKind k, uint16_t fixed_len = 0) {
+		if (ntargets < kMaxDeformTargets)
+			targets[ntargets++] = {att, static_cast<uint16_t>(dst), k, fixed_len};
+	}
 	void finalize() {
 		for (int i = 1; i < ntargets; i++) {
 			DeformTarget key = targets[i];

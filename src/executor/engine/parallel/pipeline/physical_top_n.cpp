@@ -3,15 +3,18 @@
 
 extern "C" {
 #include "postgres.h"
+#include "catalog/pg_type_d.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
 #include "utils/palloc.h"
+#include "utils/varlena.h"
 
 extern int pg_yaap_parallel_max_workers;
 }
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "core/dsa_allocation.hpp"
@@ -38,6 +41,37 @@ ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
 	return DsaPointerIsValid(layout_dp)
 		? static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp))
 		: nullptr;
+}
+
+static inline int
+CompareSortStrings(const char *lhs_ptr,
+				   uint32_t lhs_len,
+				   const char *rhs_ptr,
+				   uint32_t rhs_len,
+				   Oid pg_type_oid,
+				   Oid collation_oid)
+{
+	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
+	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
+	if (pg_type_oid == BPCHAROID)
+	{
+		while (lhs_len > 0 && lptr[lhs_len - 1] == ' ')
+			--lhs_len;
+		while (rhs_len > 0 && rptr[rhs_len - 1] == ' ')
+			--rhs_len;
+	}
+	if (OidIsValid(collation_oid))
+	{
+		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
+								 rptr, static_cast<int>(rhs_len),
+								 collation_oid);
+		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+	}
+	const uint32_t cmp_len = lhs_len < rhs_len ? lhs_len : rhs_len;
+	int cmp = cmp_len > 0 ? std::memcmp(lptr, rptr, cmp_len) : 0;
+	if (cmp != 0)
+		return cmp < 0 ? -1 : 1;
+	return (lhs_len < rhs_len) ? -1 : (lhs_len > rhs_len ? 1 : 0);
 }
 
 static int
@@ -97,7 +131,12 @@ CompareStoredRows(const TupleDataLayout *layout,
 				double rhs = 0;
 				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
 				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
-				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				const bool nan_lhs = std::isnan(lhs);
+				const bool nan_rhs = std::isnan(rhs);
+				if (nan_lhs || nan_rhs)
+					cmp = (nan_lhs && nan_rhs) ? 0 : (nan_lhs ? 1 : -1);
+				else
+					cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
 			case TdcColumnKind::STRING_REF:
@@ -110,12 +149,8 @@ CompareStoredRows(const TupleDataLayout *layout,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(lhs_tdc)));
 				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rhs_tdc)));
-				const uint32_t cmp_len = lhs_ref.len < rhs_ref.len ? lhs_ref.len : rhs_ref.len;
-				cmp = cmp_len > 0 ? std::memcmp(lhs_ptr, rhs_ptr, cmp_len) : 0;
-				if (cmp != 0)
-					cmp = cmp < 0 ? -1 : 1;
-				else
-					cmp = (lhs_ref.len < rhs_ref.len) ? -1 : (lhs_ref.len > rhs_ref.len) ? 1 : 0;
+				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
+										 col.pg_type_oid, key.collation_oid);
 				break;
 			}
 		}
@@ -183,7 +218,12 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 				const double lhs = chunk.double_columns[schema_col.chunk_slot][row_idx];
 				double rhs = 0;
 				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
-				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				const bool nan_lhs = std::isnan(lhs);
+				const bool nan_rhs = std::isnan(rhs);
+				if (nan_lhs || nan_rhs)
+					cmp = (nan_lhs && nan_rhs) ? 0 : (nan_lhs ? 1 : -1);
+				else
+					cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
 			case TdcColumnKind::STRING_REF:
@@ -195,12 +235,8 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 					chunk.string_arena.empty() ? nullptr : chunk.string_arena.data());
 				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(stored_tdc)));
-				const uint32_t cmp_len = lhs_ref.len < rhs_ref.len ? lhs_ref.len : rhs_ref.len;
-				cmp = cmp_len > 0 ? std::memcmp(lhs_ptr, rhs_ptr, cmp_len) : 0;
-				if (cmp != 0)
-					cmp = cmp < 0 ? -1 : 1;
-				else
-					cmp = (lhs_ref.len < rhs_ref.len) ? -1 : (lhs_ref.len > rhs_ref.len) ? 1 : 0;
+				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
+										 col.pg_type_oid, key.collation_oid);
 				break;
 			}
 		}

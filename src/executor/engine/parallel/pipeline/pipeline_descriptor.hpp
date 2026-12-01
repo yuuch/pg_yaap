@@ -35,9 +35,13 @@ extern "C" {
 
 #include <cstdint>
 #include <memory>  // IWYU pragma: keep
+#include <type_traits>
 
+#include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "core/memory.hpp"  // IWYU pragma: keep
+#include "expression/expr_executor.hpp"
 #include "parallel/pipeline/tuple_data_layout.hpp"
+#include "types/logical_type.hpp"
 
 namespace pg_yaap {
 
@@ -116,12 +120,21 @@ struct ColumnSchema {
 	int16_t          src_attno;      /* 1-based heap attno; 0 if not from SeqScan */
 	ColumnDecodeKind decode_kind;    /* how SeqScan converts Datum -> chunk slot */
 	uint8_t          _pad0;
+	yaap::core::LogicalType logical_type{};
+	yaap::adapter::postgres::PgColumnCodecSpec codec{};
 };
+
+static_assert(std::is_trivially_copyable_v<ColumnSchema>,
+			  "ColumnSchema must remain trivially copyable for DSA descriptors");
 
 inline bool
 ColumnSchemaIsWideNumeric(const ColumnSchema &cs)
 {
-	if (cs.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED || cs.typmod < VARHDRSZ)
+	if (cs.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED)
+		return false;
+	if (cs.logical_type.IsValid() && cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+		return cs.logical_type.precision > 18;
+	if (cs.typmod < VARHDRSZ)
 		return false;
 	const int32_t precision = ((cs.typmod - VARHDRSZ) >> 16) & 0xFFFF;
 	return precision > 18;
@@ -260,106 +273,24 @@ struct ExprBytecode {
 /* -------------------------------------------------------------------------
  * Projection expression descriptor (POD).
  *
- * PhysicalProjection evaluates a small int64 opcode tape over DataChunk
- * chunk_slot inputs. Constants are pre-scaled integer payloads. The runtime
- * stays interpreter-only for now.
+ * PhysicalProjection executes a serialized yaap::core::ExprProgram over
+ * PipelineChunk slots via yaap::core::ExprExecutor.
  * ------------------------------------------------------------------------- */
-enum class ProjectOp : uint8_t {
-	NUMERIC_SCALE_VAR_CONST = 0,
-	NUMERIC_MUL_VAR_VAR   = 1,
-	NUMERIC_MUL_VAR_CONST = 2,
-	NUMERIC_SUB_CONST_VAR = 3,
-	NUMERIC_ADD_CONST_VAR = 4,
-	NUMERIC_ADD_VAR_VAR   = 5,
-	NUMERIC_SUB_VAR_VAR   = 6,
-	NUMERIC_ADD_VAR_CONST = 7,
-	NUMERIC_SUB_VAR_CONST = 8,
-	COPY_VAR              = 9,
-	NUMERIC_DIV_VAR_VAR   = 10,
-	STRING_PREFIX_LIKE    = 11,
-	NUMERIC_CASE_VAR_CONST = 12,
-	EXTRACT_YEAR_FROM_DATE = 13,
-	STRING_EQ_VAR_CONST = 14,
-	STRING_NE_VAR_CONST = 15,
-	NUMERIC_CASE_ELSE_VAR = 16,
-	BOOL_AND_VAR_VAR = 17,
-	BOOL_OR_VAR_VAR = 18,
-	BOOL_NOT_VAR = 19,
-	CONST_INT64 = 20,
-	INT32_TO_INT64_VAR = 21,
-	STRING_PREFIX_SLICE = 22,
-	INT64_LT_VAR_CONST = 23,
-	INT64_LE_VAR_CONST = 24,
-	INT64_EQ_VAR_CONST = 25,
-	INT64_GE_VAR_CONST = 26,
-	INT64_GT_VAR_CONST = 27,
-	INT64_NE_VAR_CONST = 28,
-	EXTRACT_MINUTE_FROM_TIMESTAMP = 29,
-	DATE_TRUNC_MINUTE_TIMESTAMP = 30,
-	STRING_LENGTH = 31,
-	STRING_REGEXP_REPLACE = 32,
-	STRING_CASE_VAR_CONST = 33,
-	STRING_CASE_ELSE_VAR = 34,
-	STRING_CONST = 35,
-	STRING_LIKE_PATTERN = 36,
-	STRING_EQ_VAR_VAR = 37,
-	STRING_NE_VAR_VAR = 38,
-	STRING_EQ_VAR_POOL_CONST = 39,
-	STRING_NE_VAR_POOL_CONST = 40,
-	INT64_LT_VAR_VAR = 41,
-	INT64_LE_VAR_VAR = 42,
-	INT64_EQ_VAR_VAR = 43,
-	INT64_GE_VAR_VAR = 44,
-	INT64_GT_VAR_VAR = 45,
-	INT64_NE_VAR_VAR = 46,
-	EXTRACT_FIELD_FROM_TIMESTAMP = 47,
-	EXTRACT_FIELD_FROM_DATE = 48,
-	DATE_TRUNC_TIMESTAMP = 49,
-	NUMERIC_ROUND = 50,
-	NUMERIC_FLOOR = 51,
-	NUMERIC_CEIL = 52,
-	NUMERIC_ABS = 53,
-	COALESCE_INT64 = 54,
-	NULLIF_INT64 = 55,
-	CONST_NULL_INT64 = 56,
-	STRING_BTRIM = 57,
-	STRING_REPLACE = 58,
-	STRING_LOWER = 59,
-	STRING_UPPER = 60,
-	STRING_SUBSTRING = 61,
-	STRING_CONCAT = 62,
-	COALESCE_STRING = 63,
-	IS_NULL_VAR = 64,
-	IS_NOT_NULL_VAR = 65,
-	NUMERIC_MOD_VAR_VAR = 66,
-	INT_TO_STRING = 67,
-};
-
-struct ProjectStep {
-	ProjectOp op;
-	uint8_t   in_a_chunk_slot;
-	uint8_t   in_b_chunk_slot;
-	uint8_t   out_chunk_slot;
-	int64_t   const_value;
-};
-
-struct ProjectExprDesc {
-	uint16_t first_step_idx;
-	uint16_t n_steps;
-	uint8_t  output_chunk_slot;
-	int8_t   output_scale;
-	uint16_t _pad0;
-};
-
 struct ProjectOpBody {
 	dsa_pointer input_schema;
 	dsa_pointer output_schema;
 	dsa_pointer expr_descs;
 	dsa_pointer steps;
-	dsa_pointer string_consts;
+	dsa_pointer extra_args;
+	dsa_pointer const_bytes;
+	dsa_pointer func_bindings;
+	dsa_pointer host_func_blob;
 	uint16_t    n_exprs;
-	uint16_t    n_steps_total;
-	uint32_t    string_const_bytes;
+	uint16_t    n_func_bindings;
+	uint32_t    n_steps;
+	uint32_t    n_extra_args;
+	uint32_t    const_bytes_len;
+	uint32_t    host_func_blob_len;
 };
 
 enum class HashJoinOutputSide : uint8_t {

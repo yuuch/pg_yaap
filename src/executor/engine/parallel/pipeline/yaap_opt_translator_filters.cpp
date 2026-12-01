@@ -167,7 +167,10 @@ UnwrapPrefixBaseColumn(const Expression *expr)
 	if (func->function_name != "text" &&
 		func->function_name != "varchar" &&
 		func->function_name != "bpchar" &&
-		func->function_name != "char")
+		func->function_name != "char" &&
+		!(func->function_name == "cast" &&
+		  (func->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret ||
+		   func->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastBpcharTrim)))
 		return nullptr;
 	return UnwrapPrefixBaseColumn(func->children[0].get());
 }
@@ -253,7 +256,7 @@ UnwrapTransparentConstant(const Expression *expr)
 	if (const auto *constant = dynamic_cast<const BoundConstantExpression *>(expr))
 		return constant;
 	const auto *func = dynamic_cast<const BoundFunctionExpression *>(expr);
-	if (func == nullptr || !IsTransparentCastFunctionName(func->function_name) || func->children.empty())
+	if (!IsTransparentCastExprNode(func))
 		return nullptr;
 	return UnwrapTransparentConstant(func->children[0].get());
 }
@@ -316,7 +319,8 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 					   uint16_t &next_bool_reg,
 					   uint16_t &out_bool_reg)
 {
-	const bool negate_like = func != nullptr && func->function_name == "!~~";
+	const bool negate_like = func != nullptr &&
+		(func->function_name == "!~~" || func->function_name == "not_like");
 	if (func == nullptr || func->children.size() != 2 ||
 		(!IsComparisonName(func->function_name) && !negate_like))
 		return false;
@@ -356,11 +360,20 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (!ResolveScanFilterColumn(col_expr, outputs, cols, schema, ref, col) || col == nullptr)
 			return false;
 
-		if (constant != nullptr && !constant->is_null &&
-			constant->value.find('.') != std::string::npos &&
-			(col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-			 (col->decode_kind == ColumnDecodeKind::INT64_INT8 &&
-			  col->type_oid != DATEOID && col->type_oid != TIMESTAMPOID)))
+		if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN ||
+			col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
+			col->type_oid == BOOLOID ||
+			col->type_oid == OIDOID)
+		{
+			/* Handle below via INT32_CMP_CONST without numeric fractional scaling. */
+		}
+		else if (constant != nullptr && !constant->is_null &&
+				 constant->value.find('.') != std::string::npos &&
+				 (col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
+				  (col->decode_kind == ColumnDecodeKind::INT64_INT8 &&
+				   col->type_oid != DATEOID &&
+				   col->type_oid != TIMESTAMPOID &&
+				   col->type_oid != TIMESTAMPTZOID)))
 		{
 			int8_t const_scale = 0;
 			int64_t scaled_val = 0;
@@ -405,8 +418,27 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (col->decode_kind == ColumnDecodeKind::INT32_INT4)
 		{
 			Datum datum = 0;
-			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
+			if (!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
+				return false;
+			if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN || col->type_oid == BOOLOID)
+			{
+				if (!ConvertConstantToDatum(constant, BOOLOID, -1, datum))
+					return false;
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(DatumGetBool(datum) ? 1 : 0);
+				return true;
+			}
+			if (col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER || col->type_oid == OIDOID)
+			{
+				if (step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
+					return false;
+				if (!ConvertConstantToDatum(constant, OIDOID, -1, datum))
+					return false;
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
+				return true;
+			}
+			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum))
 				return false;
 			step.op = FilterStepOp::INT32_CMP_CONST;
 			step.const_value = static_cast<uint64_t>(DatumGetInt32(datum));
@@ -424,7 +456,12 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (col->decode_kind == ColumnDecodeKind::INT64_INT8)
 		{
 			Datum datum = 0;
-			const Oid parse_oid = (col->type_oid == TIMESTAMPOID) ? TIMESTAMPOID : INT8OID;
+			const Oid parse_oid =
+				(col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ || col->type_oid == TIMESTAMPTZOID)
+					? TIMESTAMPTZOID
+					: ((col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP || col->type_oid == TIMESTAMPOID)
+						   ? TIMESTAMPOID
+						   : INT8OID);
 			if (!ConvertConstantToDatum(constant, parse_oid, -1, datum) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;
@@ -445,11 +482,15 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		}
 		if (col->decode_kind == ColumnDecodeKind::STRING_REF)
 		{
+			if (col->logical_type.IsValid() &&
+				(!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq()))
+				return false;
 			if (func->function_name == "=")
 				step.op = FilterStepOp::STRING_EQ_CONST;
 			else if (func->function_name == "<>" || func->function_name == "!=")
 				step.op = FilterStepOp::STRING_NE_CONST;
-			else if (func->function_name == "~~" || func->function_name == "!~~")
+			else if (func->function_name == "~~" || func->function_name == "!~~" ||
+					 func->function_name == "like" || func->function_name == "not_like")
 			{
 				bool prefix = false;
 				std::string match;
@@ -523,7 +564,9 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (constant == nullptr || constant->is_null)
 			return false;
 		if (!ResolveScanFilterColumn(base_col, outputs, cols, schema, ref, col) ||
-			col == nullptr || col->decode_kind != ColumnDecodeKind::STRING_REF)
+			col == nullptr || col->decode_kind != ColumnDecodeKind::STRING_REF ||
+			(col->logical_type.IsValid() &&
+			 (!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq())))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: prefix compare rejected binding attno=%d found=%d decode_kind=%d",
@@ -708,7 +751,18 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 	if (left_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
 		left_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
 		left_schema->decode_kind == ColumnDecodeKind::INT32_CHAR)
+	{
+		if ((left_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
+			 left_schema->type_oid == OIDOID ||
+			 right_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
+			 right_schema->type_oid == OIDOID) &&
+			step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
+		{
+			log_compare_failure();
+			return false;
+		}
 		step.op = FilterStepOp::INT32_CMP_VAR;
+	}
 	else if (left_schema->decode_kind == ColumnDecodeKind::INT64_INT8 ||
 			 left_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 		step.op = FilterStepOp::INT64_CMP_VAR;
@@ -737,124 +791,17 @@ LowerScanFilterAnyOrAll(const BoundFunctionExpression *func,
 						uint16_t &next_bool_reg,
 						uint16_t &out_bool_reg)
 {
-	if (func == nullptr || func->children.size() != 2 ||
-		(func->function_name != "any" && func->function_name != "all"))
-		return false;
-	if (func->children[0] == nullptr || func->children[1] == nullptr)
-		return false;
-
-	const auto *array = dynamic_cast<const BoundFunctionExpression *>(func->children[1].get());
-	if (array == nullptr || array->function_name != "array" || array->children.empty())
-	{
-		if (pg_yaap_trace_hooks && array != nullptr)
-			elog(LOG, "pg_yaap: any/all lowering unsupported rhs fn=%s children=%zu",
-				 array->function_name.c_str(), array->children.size());
-		return false;
-	}
-
-	const BoundColumnRefExpression *prefix_base = nullptr;
-	int prefix_len = 0;
-	const auto *lhs_col = dynamic_cast<const BoundColumnRefExpression *>(func->children[0].get());
-	const bool lhs_is_prefix = IsPrefixSliceExpr(func->children[0].get(), prefix_base, prefix_len);
-	if (lhs_col == nullptr && !lhs_is_prefix)
-	{
-		if (pg_yaap_trace_hooks)
-		{
-			const auto *lhs_func = dynamic_cast<const BoundFunctionExpression *>(func->children[0].get());
-			elog(LOG, "pg_yaap: any/all lowering unsupported lhs type=%d fn=%s",
-				 static_cast<int>(func->children[0]->type),
-				 lhs_func != nullptr ? lhs_func->function_name.c_str() : "<non-fn>");
-		}
-		return false;
-	}
-
-	char *compare_name_cstr = func->op_oid == InvalidOid ? nullptr : get_opname(func->op_oid);
-	if (compare_name_cstr == nullptr)
-	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: any/all lowering missing compare op oid=%d", func->op_oid);
-		return false;
-	}
-	const std::string compare_name(compare_name_cstr);
-
-	auto lower_member = [&](const BoundConstantExpression *constant, uint16_t &member_reg) -> bool
-	{
-		if (constant == nullptr || constant->is_null)
-			return false;
-		if (lhs_is_prefix)
-		{
-			if (compare_name != "=" || static_cast<int>(constant->value.size()) != prefix_len)
-			{
-				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: any/all prefix lowering rejected compare=%s const_len=%zu prefix_len=%d",
-						 compare_name.c_str(), constant->value.size(), prefix_len);
-				return false;
-			}
-			BoundFunctionExpression like_expr("~~", InvalidOid);
-			like_expr.children.push_back(
-				std::make_unique<BoundColumnRefExpression>(prefix_base->binding,
-														   prefix_base->table_name,
-														   prefix_base->column_name));
-			like_expr.children.push_back(
-				std::make_unique<BoundConstantExpression>(constant->value + "%", false));
-			return LowerScanFilterCompare(&like_expr,
-										  outputs,
-										  cols, schema, inputs, steps, string_consts,
-										  next_bool_reg, member_reg);
-		}
-
-		BoundFunctionExpression compare_expr(compare_name, func->op_oid);
-		compare_expr.children.push_back(
-			std::make_unique<BoundColumnRefExpression>(lhs_col->binding,
-													   lhs_col->table_name,
-													   lhs_col->column_name));
-		compare_expr.children.push_back(
-			std::make_unique<BoundConstantExpression>(constant->value, constant->is_null));
-		return LowerScanFilterCompare(&compare_expr,
-									  outputs,
-									  cols, schema, inputs, steps, string_consts,
-									  next_bool_reg, member_reg);
-	};
-
-	uint16_t accum_reg = 0;
-	bool first = true;
-	for (size_t member_idx = 0; member_idx < array->children.size(); ++member_idx)
-	{
-		const auto &member = array->children[member_idx];
-		const auto *constant = dynamic_cast<const BoundConstantExpression *>(member.get());
-		uint16_t member_reg = 0;
-		if (!lower_member(constant, member_reg))
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: any/all lowering failed member idx=%zu", member_idx);
-			return false;
-		}
-		if (first)
-		{
-			accum_reg = member_reg;
-			first = false;
-			continue;
-		}
-		if (next_bool_reg >= pg_yaap::pipeline::FILTER_MAX_BOOL_REGS)
-			return false;
-		const uint16_t combined_reg = next_bool_reg++;
-		steps.push_back(FilterStep{
-			func->function_name == "all" ? FilterStepOp::BOOL_AND : FilterStepOp::BOOL_OR,
-			QualOp::EQ,
-			accum_reg,
-			member_reg,
-			combined_reg,
-			0,
-			UINT32_MAX,
-			0,
-			0});
-		accum_reg = combined_reg;
-	}
-
-	if (first)
-		return false;
-	out_bool_reg = accum_reg;
-	return true;
+	/* QueryBinder rewrites ScalarArrayOpExpr into BOUND_CONJUNCTION at bind time. */
+	(void) func;
+	(void) outputs;
+	(void) cols;
+	(void) schema;
+	(void) inputs;
+	(void) steps;
+	(void) string_consts;
+	(void) next_bool_reg;
+	(void) out_bool_reg;
+	return false;
 }
 
 bool
@@ -992,7 +939,8 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 					   uint16_t &next_bool_reg,
 					   uint16_t &out_bool_reg)
 {
-	const bool negate_like = func != nullptr && func->function_name == "!~~";
+	const bool negate_like = func != nullptr &&
+		(func->function_name == "!~~" || func->function_name == "not_like");
 	if (func == nullptr || func->children.size() != 2 ||
 		(!IsComparisonName(func->function_name) && !negate_like))
 		return false;
@@ -1149,8 +1097,27 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		if (col->decode_kind == ColumnDecodeKind::INT32_INT4)
 		{
 			Datum datum = 0;
-			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
+			if (!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
+				return false;
+			if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN || col->type_oid == BOOLOID)
+			{
+				if (!ConvertConstantToDatum(constant, BOOLOID, -1, datum))
+					return false;
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(DatumGetBool(datum) ? 1 : 0);
+				return true;
+			}
+			if (col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER || col->type_oid == OIDOID)
+			{
+				if (step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
+					return false;
+				if (!ConvertConstantToDatum(constant, OIDOID, -1, datum))
+					return false;
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
+				return true;
+			}
+			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum))
 				return false;
 			step.op = FilterStepOp::INT32_CMP_CONST;
 			step.const_value = static_cast<uint64_t>(DatumGetInt32(datum));
@@ -1168,7 +1135,12 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		if (col->decode_kind == ColumnDecodeKind::INT64_INT8)
 		{
 			Datum datum = 0;
-			const Oid parse_oid = (col->type_oid == TIMESTAMPOID) ? TIMESTAMPOID : INT8OID;
+			const Oid parse_oid =
+				(col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ || col->type_oid == TIMESTAMPTZOID)
+					? TIMESTAMPTZOID
+					: ((col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP || col->type_oid == TIMESTAMPOID)
+						   ? TIMESTAMPOID
+						   : INT8OID);
 			if (!ConvertConstantToDatum(constant, parse_oid, -1, datum) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;
@@ -1189,11 +1161,15 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		}
 		if (col->decode_kind == ColumnDecodeKind::STRING_REF)
 		{
+			if (col->logical_type.IsValid() &&
+				(!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq()))
+				return false;
 			if (func->function_name == "=")
 				step.op = FilterStepOp::STRING_EQ_CONST;
 			else if (func->function_name == "<>" || func->function_name == "!=")
 				step.op = FilterStepOp::STRING_NE_CONST;
-			else if (func->function_name == "~~" || func->function_name == "!~~")
+			else if (func->function_name == "~~" || func->function_name == "!~~" ||
+					 func->function_name == "like" || func->function_name == "not_like")
 			{
 				bool prefix = false;
 				std::string match;
@@ -1361,7 +1337,18 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 	if (left_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
 		left_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
 		left_col_schema->decode_kind == ColumnDecodeKind::INT32_CHAR)
+	{
+		if ((left_col_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
+			 left_col_schema->type_oid == OIDOID ||
+			 right_col_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
+			 right_col_schema->type_oid == OIDOID) &&
+			step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
+		{
+			log_join_compare_failure();
+			return false;
+		}
 		step.op = FilterStepOp::INT32_CMP_VAR;
+	}
 	else if (left_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8 ||
 			 left_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 		step.op = FilterStepOp::INT64_CMP_VAR;
@@ -1537,9 +1524,8 @@ LowerScanFilters(const std::vector<Expression *> &filters,
 							? dynamic_cast<const BoundFunctionExpression *>(func->children[1].get())
 							: nullptr;
 						elog(LOG,
-							 "pg_yaap: scan filter lowering failed on function %s op_oid=%d nchildren=%zu lhs_type=%d rhs_type=%d rhs_fn=%s",
+							 "pg_yaap: scan filter lowering failed on function %s nchildren=%zu lhs_type=%d rhs_type=%d rhs_fn=%s",
 							 func->function_name.c_str(),
-							 func->op_oid,
 							 func->children.size(),
 							 func->children.empty() ? -1 : ExprTypeForLog(func->children[0].get()),
 							 func->children.size() > 1 ? ExprTypeForLog(func->children[1].get()) : -1,

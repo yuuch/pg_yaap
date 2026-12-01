@@ -1,17 +1,18 @@
 # pg_yaap — Agent & Developer Skeleton
 
-PostgreSQL extension that intercepts analytical `SELECT` queries and runs them through a DuckDB-inspired C++ optimizer and parallel vectorized pipeline engine (`shared_preload_libraries` or `LOAD 'pg_yaap'`).
+PostgreSQL extension (targeting PostgreSQL 18+) that intercepts analytical `SELECT` queries and runs them through a 4-layer **Engine Core + Host Adapter** architecture: a PostgreSQL extension boundary, a PostgreSQL host adapter, a DuckDB-inspired PG-independent C++17 core & optimizer (`libyaap_core.a`), and a parallel vectorized pipeline engine (`shared_preload_libraries` or `LOAD 'pg_yaap'`).
 
 ---
 
 ## Execution Path
 
 ```text
-PostgreSQL Parser -> pg_yaap_planner_hook
-  -> YaapAdapter (Query -> LogicalOperator)
-  -> LogicalPlanner::Normalize (decorrelation)
+PostgreSQL Parser -> pg_yaap_planner_hook (src/extension/)
+  -> QueryBinder / TypeBinder / FunctionBinder (src/adapter/postgres/)
+  -> LogicalPlanner::Normalize (decorrelation, src/core/optimizer/)
   -> LogicalOptimizer::Optimize (predicate pushdown, DP join order, CSE)
-  -> PhysicalPlanner::CreatePlan (YAAP PhysicalOperator tree -> OptimizerPlanBundle)
+  -> PhysicalPlanner::CreatePlan (YAAP PhysicalOperator tree)
+  -> PlanCapabilityValidator (src/adapter/postgres/) -> OptimizerPlanBundle
   -> pg_yaap_ExecutorStart -> BuildPipelineFromOptimizerPlan (yaap_opt_translator)
   -> pg_yaap_ExecutorRun   -> pipeline::PgYaapPipelineRun (Event DAG + bgworkers)
 ```
@@ -22,11 +23,14 @@ The optimizer-owned `PhysicalOperator` tree (`OptimizerPlanBundle`) lowered via 
 
 ## Core Invariants (Must Follow)
 
-1. **No silent fallback:** Non-`SELECT`, DDL, unsupported cursors (`SCROLL`/`HOLD`/`BACKWARD`/`REWIND`/`MARK`), `pg_yaap.enabled = off`, and unsupported plan shapes are rejected **before** registration and stay on PostgreSQL. Once a plan bundle/state is registered, any failure raises `ereport(ERROR)` immediately — never fall back silently to PostgreSQL.
-2. **Optimizer alignment (`src/optimizer/`):** Keep optimizer structure, query-graph/DP join ordering, and rule responsibilities aligned with DuckDB. Fix optimizer discrepancies in `src/optimizer/`, not via workarounds in `yaap_opt_translator` or `EXPLAIN`.
-3. **NUMERIC semantics:** Scan and expression hot paths encode `NUMERIC` as scale-2 `int64_t` (`DEFAULT_NUMERIC_SCALE = 2`), promoting automatically via runtime overflow checks to 128-bit (`__int128`) in arithmetic expressions; `SUM`/`AVG` accumulators use 128-bit integers internally. Wider decimals fall back to `Wide128` (interpreter-only, no JIT). Minor rounding differences vs PG exact `NUMERIC` are intentional.
-4. **C/C++ & hook boundary (`src/bridge/`):**
-   - Keep pure C hook files in `src/bridge/` only; `src/optimizer/` and `src/executor/` are C++17.
+1. **No silent fallback:** Non-`SELECT`, DDL, unsupported cursors (`SCROLL`/`HOLD`/`BACKWARD`/`REWIND`/`MARK`), `pg_yaap.enabled = off`, and unsupported plan shapes rejected by `QueryBinder` or `PlanCapabilityValidator` (`src/adapter/postgres/binding/`) stay on PostgreSQL **before** registration. Once an `OptimizerPlanBundle` / query state is registered, any failure raises `ereport(ERROR)` immediately — never fall back silently to PostgreSQL.
+2. **Engine Core + Host Adapter boundary (`src/core/` vs `src/adapter/postgres/`):**
+   - `src/core/` (`libyaap_core.a`) owns `LogicalType`, `PhysicalType`, `TypeRegistry`, `FunctionRegistry`, `BoundFunction`, `ExprProgram` / `ExprExecutor`, and `src/core/optimizer/`. It must remain free of PostgreSQL headers, `Oid`, `Datum`, `FuncExpr`, `OpExpr`, and `PG_VERSION_NUM` (enforced by `scripts/check_layer_deps.sh` / Meson `pg_yaap_layer_deps`).
+   - `src/adapter/postgres/` owns PostgreSQL catalog/type/function binding (`TypeBinder`, `FunctionBinder`, `QueryBinder`, `PgStatsProvider`, `PlanCapabilityValidator`, `PgEdgeCodec`, `PgScalarFunction`) and version compatibility (`compat/pg_compat.h` for PG 18+). `PG_VERSION_NUM` and `fmgroids.h` are restricted to `src/adapter/postgres/`.
+   - Keep optimizer structure, query-graph/DP join ordering, and rule responsibilities aligned with DuckDB; fix optimizer discrepancies in `src/core/optimizer/`, not via workarounds in `yaap_opt_translator` or `EXPLAIN`.
+3. **NUMERIC semantics:** Scan and expression hot paths encode `NUMERIC` as scale-2 `int64_t` (`kDefaultNumericScale` / `DEFAULT_NUMERIC_SCALE = 2`), promoting automatically via runtime overflow checks to 128-bit (`__int128`) in arithmetic expressions; `SUM`/`AVG` accumulators use 128-bit integers internally. Wider decimals fall back to `Wide128` (interpreter-only, no JIT). Minor rounding differences vs PG exact `NUMERIC` are intentional.
+4. **C/C++ & hook boundary (`src/extension/`):**
+   - Keep pure C hook files in `src/extension/` only (`pg_yaap.c`, `state.c`); `src/core/`, `src/adapter/postgres/`, and `src/executor/` are C++17.
    - `ExecutorStart_hook` runs `prev_ExecutorStart` / `standard_ExecutorStart` first (unless optimizer-only `EState` is built by `pg_yaap_start_optimizer_executor`) and **must early-out when `IsParallelWorker()` is true** (workers enter via `pipeline_worker_main.cpp`).
    - Catch or guard C++ scopes with `PG_TRY`/`PG_CATCH` before `ereport(ERROR)` so DSA handles, LLVM JIT contexts, and `MemoryContext`-backed C++ objects do not leak on `longjmp`.
 5. **Memory & cross-process state:**
@@ -39,11 +43,12 @@ The optimizer-owned `PhysicalOperator` tree (`OptimizerPlanBundle`) lowered via 
 
 | Component | Path | Responsibility |
 |---|---|---|
-| Bridge | `src/bridge/` | `_PG_init`, 12 GUCs, planner/EXPLAIN/executor hooks, `OptimizerPlanBundle` registry, `QueryDesc` state HTAB |
-| Optimizer | `src/optimizer/` | PG `Query` adapter, subquery decorrelation, rule-based optimizer, DP join ordering, physical planner |
-| Core & Expr | `src/executor/engine/` | `DataChunk<2048>`, tuple deform + LLVM JIT, vectorized `VecExprProgram` + JIT, PG allocator wrappers |
+| Extension Hooks | `src/extension/` | `_PG_init` (`pg_yaap.c`), 12 GUCs, planner/EXPLAIN/executor hooks, `optimizer_registry`, `execute.cpp`, `state.c` |
+| Engine Core | `src/core/` | `libyaap_core.a`: `types/`, `functions/`, `expression/` (`ExprProgram`/`ExprExecutor`), and `optimizer/` (decorrelation, optimizer rules, DP join order, physical planner) |
+| PG Host Adapter | `src/adapter/postgres/` | PG 18+ `compat/pg_compat.h`, `types/` (`TypeBinder`, `PgEdgeCodec`), `functions/` (`FunctionBinder`, `PgScalarFunction`), `binding/` (`QueryBinder`, `PlanCapabilityValidator`), `catalog/` (`PgStatsProvider`) |
+| Core & Buffer Runtime | `src/executor/` | `buffer_manager/` (`YaapBufferSharedState`, segment/page arenas, spill store), `engine/` (`DataChunk<2048>`, tuple deform + LLVM JIT) |
 | Pipeline Runtime | `src/executor/engine/parallel/pipeline/` | `yaap_opt_translator*`, `MetaPipeline` / Event DAG (`TaskScheduler`), `DsmTaskQueue`, `PipelineLeader`, bgworker `main`, parallel operators (`SeqScan`/`ReadStream`, Hybrid `HashJoin`, `HashAgg`, `TopN`, `Order`, `OutputSink`) |
-| Tests & SQL | `tests/`, `sql/`, `expected/` | Meson C++ unit tests (`meson.build`), `pg_regress` SQL fixtures, Python integration suites |
+| Tests & Scripts | `tests/`, `scripts/`, `sql/`, `expected/` | Meson C++ unit tests & `pg_yaap_layer_deps` (`scripts/check_layer_deps.sh`), `pg_regress` SQL fixtures, Python integration suites |
 
 Detailed runtime & IPC design: `docs/pipeline_runtime.md` · GUC reference: `docs/configuration.md` · Testing guide: `docs/testing.md`.
 

@@ -65,15 +65,35 @@ DecodeDeformTarget(TupleDesc desc,
 				static_cast<int32_t>(*reinterpret_cast<const int16_t *>(attptr));
 			break;
 
+		case DeformDecodeKind::kBool1:
+			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				(*reinterpret_cast<const uint8_t *>(attptr) != 0) ? 1 : 0;
+			break;
+
+		case DeformDecodeKind::kChar1:
+			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				static_cast<int32_t>(*reinterpret_cast<const signed char *>(attptr));
+			break;
+
 		case DeformDecodeKind::kInt32:
 		case DeformDecodeKind::kDate32:
 			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
 				*reinterpret_cast<const int32_t *>(attptr);
 			break;
 
+		case DeformDecodeKind::kUInt32:
+			((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				static_cast<int64_t>(*reinterpret_cast<const uint32_t *>(attptr));
+			break;
+
 		case DeformDecodeKind::kInt64:
 			((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
 				*reinterpret_cast<const int64_t *>(attptr);
+			break;
+
+		case DeformDecodeKind::kFloat4ToDouble:
+			((double *) bindings.columns_data[t.dst_col])[row_idx] =
+				static_cast<double>(*reinterpret_cast<const float *>(attptr));
 			break;
 
 		case DeformDecodeKind::kFloat8:
@@ -113,6 +133,7 @@ DecodeDeformTarget(TupleDesc desc,
 		}
 
 		case DeformDecodeKind::kStringRef:
+		case DeformDecodeKind::kVarlenaRaw:
 		{
 			const struct varlena *vl = (const struct varlena *) attptr;
 			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
@@ -124,6 +145,19 @@ DecodeDeformTarget(TupleDesc desc,
 			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
 			if (detoasted != vl)
 				pfree(detoasted);
+			break;
+		}
+
+		case DeformDecodeKind::kFixedBytes:
+		{
+			uint32_t len = t.fixed_byte_len;
+			if (len == 0)
+			{
+				CompactAttribute *att = TupleDescCompactAttr(desc, attnum);
+				len = (att->attlen > 0) ? static_cast<uint32_t>(att->attlen) : 0;
+			}
+			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
+			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
 			break;
 		}
 

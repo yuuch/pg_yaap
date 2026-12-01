@@ -176,63 +176,74 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 {
 	if (state == nullptr)
 		return;
-	if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
+	HOLD_INTERRUPTS();
+	PG_TRY();
 	{
-		shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
-			dsm_segment_address(state->runtime_dsm));
-		auto *control = static_cast<PipelineSharedControl *>(
-			shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true));
-		if (control != nullptr)
+		if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 		{
-			auto *buffer_state = DsaPointerIsValid(control->buffer_state_root)
-				? static_cast<buffer::YaapBufferSharedState *>(
-					dsa_get_address(state->runtime_dsa, control->buffer_state_root))
-				: nullptr;
-			if (buffer_state != nullptr && pg_yaap_trace_execution_path)
+			shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
+				dsm_segment_address(state->runtime_dsm));
+			auto *control = static_cast<PipelineSharedControl *>(
+				shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true));
+			if (control != nullptr)
 			{
-				auto *small_arena = buffer::YaapSharedSegmentArenaResolve(
-					state->runtime_dsa, control->shared_segment_arena_root);
-				auto *large_arena = buffer::YaapSharedSegmentArenaResolve(
-					state->runtime_dsa, control->large_shared_segment_arena_root);
-				ereport(LOG, (errmsg("pg_yaap memory resident=%llu peak=%llu committed=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
-					(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
-					(unsigned long long) pg_atomic_read_u64(&buffer_state->peak_resident_bytes),
-					(unsigned long long) pg_atomic_read_u64(&buffer_state->committed_bytes),
-					(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),
-					(unsigned long long) pg_atomic_read_u64(&buffer_state->allocation_count),
-					(unsigned long long) pg_atomic_read_u64(&buffer_state->pressure_epoch),
-					dsa_get_total_size(state->runtime_dsa),
-					(unsigned long long) buffer_state->hard_limit,
-					(unsigned long long) control->dsa_limit_bytes,
-					small_arena ? small_arena->segment_count : 0u,
-					small_arena ? small_arena->next_segment_id : 0u,
-					small_arena ? small_arena->free_segment_count : 0u,
-					large_arena ? large_arena->segment_count : 0u,
-					large_arena ? large_arena->next_segment_id : 0u,
-					large_arena ? large_arena->free_segment_count : 0u)));
+				auto *buffer_state = DsaPointerIsValid(control->buffer_state_root)
+					? static_cast<buffer::YaapBufferSharedState *>(
+						dsa_get_address(state->runtime_dsa, control->buffer_state_root))
+					: nullptr;
+				if (buffer_state != nullptr && pg_yaap_trace_execution_path)
+				{
+					auto *small_arena = buffer::YaapSharedSegmentArenaResolve(
+						state->runtime_dsa, control->shared_segment_arena_root);
+					auto *large_arena = buffer::YaapSharedSegmentArenaResolve(
+						state->runtime_dsa, control->large_shared_segment_arena_root);
+					ereport(LOG, (errmsg("pg_yaap memory resident=%llu peak=%llu committed=%llu spill=%llu allocations=%llu pressure_epoch=%llu dsa_total=%zu payload_limit=%llu dsa_limit=%llu seg256k=(cnt=%u next=%u free=%u) seg1m=(cnt=%u next=%u free=%u)",
+						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
+						(unsigned long long) pg_atomic_read_u64(&buffer_state->peak_resident_bytes),
+						(unsigned long long) pg_atomic_read_u64(&buffer_state->committed_bytes),
+						(unsigned long long) pg_atomic_read_u64(&buffer_state->spill_bytes),
+						(unsigned long long) pg_atomic_read_u64(&buffer_state->allocation_count),
+						(unsigned long long) pg_atomic_read_u64(&buffer_state->pressure_epoch),
+						dsa_get_total_size(state->runtime_dsa),
+						(unsigned long long) buffer_state->hard_limit,
+						(unsigned long long) control->dsa_limit_bytes,
+						small_arena ? small_arena->segment_count : 0u,
+						small_arena ? small_arena->next_segment_id : 0u,
+						small_arena ? small_arena->free_segment_count : 0u,
+						large_arena ? large_arena->segment_count : 0u,
+						large_arena ? large_arena->next_segment_id : 0u,
+						large_arena ? large_arena->free_segment_count : 0u)));
+				}
+				const dsa_pointer small_dp = control->shared_segment_arena_root;
+				const dsa_pointer large_dp = control->large_shared_segment_arena_root;
+				control->shared_segment_arena_root = InvalidDsaPointer;
+				control->large_shared_segment_arena_root = InvalidDsaPointer;
+				if (buffer_state != nullptr)
+				{
+					if (DsaPointerIsValid(small_dp))
+						buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state, small_dp);
+					if (DsaPointerIsValid(large_dp))
+						buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state, large_dp);
+				}
+				SharedFileSetDeleteAll(&control->spill_fileset);
 			}
-			if (buffer_state != nullptr)
-			{
-				if (DsaPointerIsValid(control->shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state,
-						control->shared_segment_arena_root);
-				if (DsaPointerIsValid(control->large_shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state,
-						control->large_shared_segment_arena_root);
-			}
-			SharedFileSetDeleteAll(&control->spill_fileset);
+		}
+		if (state->runtime_dsa != nullptr)
+		{
+			dsa_detach(state->runtime_dsa);
+			state->runtime_dsa = nullptr;
+		}
+		if (state->runtime_dsm != nullptr)
+		{
+			dsm_detach(state->runtime_dsm);
+			state->runtime_dsm = nullptr;
 		}
 	}
-	if (state->runtime_dsa != nullptr)
+	PG_FINALLY();
 	{
-		dsa_detach(state->runtime_dsa);
-		state->runtime_dsa = nullptr;
+		RESUME_INTERRUPTS();
 	}
-	if (state->runtime_dsm != nullptr)
-	{
-		dsm_detach(state->runtime_dsm);
-		state->runtime_dsm = nullptr;
-	}
+	PG_END_TRY();
 }
 
 void

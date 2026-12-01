@@ -15,6 +15,7 @@ extern "C" {
 #include "utils/dsa.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "adapter/postgres/compat/pg_compat.h"
 
 extern Datum numeric_mul(PG_FUNCTION_ARGS);
 extern Datum numeric_int8(PG_FUNCTION_ARGS);
@@ -33,7 +34,9 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 #include <vector>
 
 #include "yaap_pipeline_init.hpp"
-#include "adapter/yaap_adapter.hpp"
+#include "expression/expr_executor.hpp"
+#include "functions/function_registry.hpp"
+#include "optimizer/physical/physical_plan.hpp"
 #include "optimizer_registry.hpp"
 #include "parallel/pipeline/output_sink.hpp"
 #include "parallel/pipeline/physical_delim_scan.hpp"
@@ -113,9 +116,6 @@ using PipelineProjection = pg_yaap::pipeline::PhysicalProjection;
 using PipelineSeqScan = pg_yaap::pipeline::PhysicalSeqScan;
 using PipelineTopN = pg_yaap::pipeline::PhysicalTopN;
 using PipelineWindow = pg_yaap::pipeline::PhysicalWindow;
-using pg_yaap::pipeline::ProjectExprDesc;
-using pg_yaap::pipeline::ProjectOp;
-using pg_yaap::pipeline::ProjectStep;
 using pg_yaap::pipeline::QualOp;
 using pg_yaap::pipeline::SortKeyDesc;
 using pg_yaap::pipeline::TdcAggKind;
@@ -126,12 +126,12 @@ using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayout;
 using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayoutForRefs;
 using pg_yaap::pipeline::translator_detail::BuildHashGroupLayout;
 using pg_yaap::pipeline::translator_detail::BuildHashJoinOutputMappings;
-using pg_yaap::pipeline::translator_detail::BuildOrderedSeqScanColumns;
+using pg_yaap::pipeline::translator_detail::BuildOrderedSeqScanColumnsFromTypes;
 using pg_yaap::pipeline::translator_detail::BuildSchemaDescriptorFromColumns;
-using pg_yaap::pipeline::translator_detail::BuildSeqScanColumns;
 using pg_yaap::pipeline::translator_detail::ColumnNumericScale;
 using pg_yaap::pipeline::translator_detail::ColumnRef;
 using pg_yaap::pipeline::translator_detail::ExtractNumericTypmodScale;
+using pg_yaap::pipeline::translator_detail::MapLogicalTypeToColumnSchema;
 using pg_yaap::pipeline::translator_detail::MapProjectedExprSchema;
 using pg_yaap::pipeline::translator_detail::LookupRawColumn;
 using pg_yaap::pipeline::translator_detail::Pow10Int64;
@@ -156,13 +156,52 @@ IsTransparentCastFunctionName(const std::string &function_name)
 	       function_name == "float4";
 }
 
+inline bool
+IsTransparentCastExprNode(const BoundFunctionExpression *func)
+{
+	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+		return false;
+	if (IsTransparentCastFunctionName(func->function_name))
+		return true;
+	if (func->function_name != "cast")
+		return false;
+	const auto kid = func->bound_fn.native_kernel_id;
+	switch (kid)
+	{
+		case yaap::core::NativeKernelId::kCastReinterpret:
+		case yaap::core::NativeKernelId::kCastBpcharTrim:
+		case yaap::core::NativeKernelId::kChar1ByteToStr:
+		case yaap::core::NativeKernelId::kCastIntToDec:
+		case yaap::core::NativeKernelId::kCastDecToDec:
+		case yaap::core::NativeKernelId::kCastIntToFloat:
+		case yaap::core::NativeKernelId::kCastFloatToFloat:
+		case yaap::core::NativeKernelId::kCastDecToFloat:
+			return true;
+		case yaap::core::NativeKernelId::kCastIntToInt:
+		{
+			const auto &src = func->children[0]->return_type;
+			const auto &dst = func->return_type;
+			if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
+				dst.id == yaap::core::LogicalTypeId::BOOLEAN)
+				return false;
+			const uint16_t sw = yaap::core::PhysicalTypeByteWidth(src.physical_type);
+			const uint16_t dw = yaap::core::PhysicalTypeByteWidth(dst.physical_type);
+			return src.id == dst.id ||
+				   (src.IsSignedIntegral() && dst.IsSignedIntegral() && dw >= sw) ||
+				   (src.id == yaap::core::LogicalTypeId::UINTEGER && dst.IsSignedIntegral() && dw > 4);
+		}
+		default:
+			return false;
+	}
+}
+
 inline const Expression *
 UnwrapTransparentCastExpr(const Expression *expr)
 {
 	while (true)
 	{
 		const auto *func = dynamic_cast<const BoundFunctionExpression *>(expr);
-		if (func == nullptr || func->children.size() != 1 || !IsTransparentCastFunctionName(func->function_name))
+		if (!IsTransparentCastExprNode(func))
 			return expr;
 		expr = func->children[0].get();
 	}
@@ -174,12 +213,54 @@ UnwrapTransparentCastColumn(const Expression *expr)
 	return dynamic_cast<const BoundColumnRefExpression *>(UnwrapTransparentCastExpr(expr));
 }
 
+inline Oid
+NormalizeSortCollationOid(const yaap::core::LogicalType &expr_lt,
+						  const yaap::core::LogicalType &col_lt)
+{
+	Oid coll_oid = InvalidOid;
+	if (expr_lt.IsStringLike() && expr_lt.collation_tag != 0)
+		coll_oid = static_cast<Oid>(expr_lt.collation_tag);
+	else if (col_lt.IsStringLike() && col_lt.collation_tag != 0)
+		coll_oid = static_cast<Oid>(col_lt.collation_tag);
+	if (OidIsValid(coll_oid) && pg_yaap_compat_collation_is_c(coll_oid))
+		coll_oid = InvalidOid;
+	return coll_oid;
+}
+
+struct TypeRegistryContext {
+	static inline thread_local const yaap::core::TypeRegistry *current = nullptr;
+	const yaap::core::TypeRegistry *previous = nullptr;
+
+	explicit TypeRegistryContext(const yaap::core::TypeRegistry *reg) noexcept
+		: previous(current)
+	{
+		current = reg;
+	}
+
+	~TypeRegistryContext() noexcept
+	{
+		current = previous;
+	}
+};
+
+inline const yaap::core::TypeRegistry &
+CurrentTypeRegistry() noexcept
+{
+	if (TypeRegistryContext::current != nullptr)
+		return *TypeRegistryContext::current;
+	static const yaap::core::TypeRegistry empty_reg;
+	return empty_reg;
+}
+
 struct SupportContext {
 std::vector<std::string> stack;
+const yaap::core::TypeRegistry *type_registry = nullptr;
 };
 
 struct MaterializedOptExpr {
 const Expression *expr = nullptr;
+yaap::core::LogicalType type{};
+yaap::core::BatchVectorBank bank = yaap::core::BatchVectorBank::INT64;
 int8_t scale = 0;
 uint8_t slot = 0;
 };
@@ -188,12 +269,10 @@ struct AggBuildState {
 std::vector<AggFuncDesc> agg_funcs;
 std::vector<TdcAggKind> agg_kinds;
 std::vector<int16_t> agg_numeric_scales;
-std::vector<Oid> agg_out_type_oids;
+std::vector<yaap::core::LogicalType> agg_out_types;
 std::vector<uint8_t> agg_input_is_string;
 std::vector<ColumnSchema> group_schemas;
-std::vector<ProjectStep> project_steps;
-std::vector<ProjectExprDesc> project_exprs;
-std::vector<char> project_string_consts;
+yaap::core::ExprProgram expr_program;
 std::vector<MaterializedOptExpr> materialized_exprs;
 TupleDataLayout hash_layout{};
 uint32_t perfect_hash_capacity = 0;
@@ -650,139 +729,50 @@ LookupCachedOptimizerExpr(const Expression *expr,
 						  int8_t &out_scale,
 						  uint8_t &out_slot);
 
-bool
-AppendScaleProjectStep(uint8_t input_slot,
-					   int8_t input_scale,
-					   int8_t target_scale,
-					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_int64_slot,
-					   uint8_t &out_slot);
+struct ExprCompileResult {
+	uint8_t slot = 0;
+	yaap::core::BatchVectorBank bank = yaap::core::BatchVectorBank::INT64;
+	yaap::core::LogicalType type = yaap::core::LogicalType::Invalid();
+	int8_t numeric_scale = 0;
+};
+
+yaap::core::LogicalType
+SchemaLogicalType(const ColumnSchema &col);
 
 bool
-LowerOptimizerBoolExpr(const Expression *expr,
-					   std::vector<ProjectStep> &steps,
-					   std::vector<char> *string_consts,
-					   uint8_t &next_slot,
+InferOptimizerExprType(const Expression *expr,
+					   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 					   const std::vector<ColumnRef> &cols,
 					   const std::vector<ColumnSchema> &schema,
-					   uint8_t &out_slot);
+					   yaap::core::LogicalType &out_type);
 
 bool
-LowerProjectionConstant(const BoundConstantExpression *constant,
-						std::vector<ProjectStep> &steps,
-						uint8_t &next_slot,
-						int8_t &out_scale,
-						uint8_t &out_slot);
-
-bool
-LowerProjectionStringCompare(const BoundFunctionExpression *func,
-							 std::vector<ProjectStep> &steps,
-							 std::vector<char> *string_consts,
-							 uint8_t &next_slot,
-							 const std::vector<ColumnRef> &cols,
-							 const std::vector<ColumnSchema> &schema,
-							 uint8_t &out_slot);
-
-bool
-LowerProjectionStringLike(const BoundFunctionExpression *func,
-						  std::vector<ProjectStep> &steps,
-						  std::vector<char> *string_consts,
-						  uint8_t &next_slot,
-						  const std::vector<ColumnRef> &cols,
-						  const std::vector<ColumnSchema> &schema,
-						  uint8_t &out_slot);
-
-bool
-LowerProjectionStringPrefixSlice(const BoundFunctionExpression *func,
-								 std::vector<ProjectStep> &steps,
-								 uint8_t &next_slot,
-								 const std::vector<ColumnRef> &cols,
-								 const std::vector<ColumnSchema> &schema,
-								 uint8_t &out_slot);
-
-bool
-LowerProjectionStringExpr(const Expression *expr,
-						  std::vector<ProjectStep> &steps,
-						  std::vector<char> &string_consts,
-						  uint8_t &next_slot,
-						  const std::vector<ColumnRef> &cols,
-						  const std::vector<ColumnSchema> &schema,
-						  uint8_t &out_slot);
-
-bool
-LowerExtractYearExpr(const BoundFunctionExpression *func,
-					 std::vector<ProjectStep> &steps,
-					 uint8_t &next_slot,
+CompileOptimizerExpr(const Expression *expr,
+					 yaap::core::ExprProgram &program,
+					 uint8_t &next_output_slot,
+					 const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 					 const std::vector<ColumnRef> &cols,
 					 const std::vector<ColumnSchema> &schema,
-					 int8_t &out_scale,
-					 uint8_t &out_slot);
-
-bool
-LowerNumericBinaryExpr(const BoundFunctionExpression *func,
-					   std::vector<ProjectStep> &steps,
-					   uint8_t &next_slot,
-					   const std::vector<ColumnRef> &cols,
-					   const std::vector<ColumnSchema> &schema,
-					   const std::vector<MaterializedOptExpr> *cache,
-					   int8_t &out_scale,
-					   uint8_t &out_slot,
-					   std::vector<char> *string_consts = nullptr);
-
-bool
-LowerCaseExpr(const BoundFunctionExpression *func,
-			  std::vector<ProjectStep> &steps,
-			  uint8_t &next_slot,
-			  const std::vector<ColumnRef> &cols,
-			  const std::vector<ColumnSchema> &schema,
-			  const std::vector<MaterializedOptExpr> *cache,
-			  int8_t &out_scale,
-			  uint8_t &out_slot,
-			  std::vector<char> *string_consts = nullptr);
-
-bool
-LowerOptimizerExpr(const Expression *expr,
-				   std::vector<ProjectStep> &steps,
-				   uint8_t &next_slot,
-				   const std::vector<ColumnRef> &cols,
-				   const std::vector<ColumnSchema> &schema,
-				   const std::vector<MaterializedOptExpr> *cache,
-				   int8_t &out_scale,
-				   uint8_t &out_slot,
-				   bool require_int64_slot = false,
-				   std::vector<char> *string_consts = nullptr);
-
-bool
-InferProjectionExprSchema(const Expression *expr,
-						  const std::vector<ColumnRef> &cols,
-						  const std::vector<ColumnSchema> &schema,
-						  Oid &out_type_oid,
-						  int32 &out_typmod,
-						  int8_t &out_scale);
+					 const std::vector<MaterializedOptExpr> *cache,
+					 ExprCompileResult &out,
+					 bool force_new_output_slot = false,
+					 bool widen_int32_to_int64 = false);
 
 uint8_t
 NextFreeSlot(const std::vector<ColumnSchema> &schema);
-
-uint8_t
-NextFreeInt64Slot(const std::vector<ColumnSchema> &schema);
-
-uint8_t
-NextFreeStringSlot(const std::vector<ColumnSchema> &schema);
 
 bool
 ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 						   const std::vector<ColumnRef> &cols,
 						   const std::vector<ColumnSchema> &schema,
-						   std::vector<ProjectStep> &project_steps,
-						   std::vector<ProjectExprDesc> &project_exprs,
-						   std::vector<char> &project_string_consts,
+						   yaap::core::ExprProgram &expr_program,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
 						   AggFuncDesc &out_desc,
 						   TdcAggKind &out_kind,
 						   int16_t &out_numeric_scale,
-						   Oid &out_type_oid,
+						   yaap::core::LogicalType &out_type,
 						   bool &out_input_is_string);
 
 bool

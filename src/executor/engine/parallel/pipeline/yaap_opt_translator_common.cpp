@@ -135,7 +135,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 						return RewritePipelineFilterExpr(projection->select_list[ordinal], projection->children[0].get());
 				}
 			}
-			return std::make_unique<BoundColumnRefExpression>(column->binding, column->table_name, column->column_name);
+			return column->Clone();
 		}
 		case ExpressionType::BOUND_CONSTANT:
 		{
@@ -153,7 +153,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 		case ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *function = static_cast<const BoundFunctionExpression *>(expr);
-			auto clone = std::make_unique<BoundFunctionExpression>(function->function_name, function->op_oid);
+			auto clone = function->CloneHeader();
 			for (const auto &child : function->children)
 				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
 			return clone;
@@ -162,6 +162,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 		{
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
 			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+			clone->return_type = conjunction->return_type;
 			for (const auto &child : conjunction->children)
 				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
 			return clone;
@@ -573,41 +574,56 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
 		return false;
 
-	std::vector<ProjectStep> proj_steps;
-	std::vector<ProjectExprDesc> proj_exprs;
-	std::vector<char> proj_string_consts;
-	std::vector<uint8_t> cond_slots;
+	yaap::core::ExprProgram proj_program;
+	std::vector<std::pair<uint8_t, yaap::core::BatchVectorBank>> cond_slots;
+	cond_slots.reserve(filters.size());
 	uint8_t next_slot = NextFreeSlot(node.schema);
 	for (Expression *filter_expr : filters)
 	{
-		const uint16_t first_step = static_cast<uint16_t>(proj_steps.size());
-		uint8_t cond_slot = 0;
-		if (!LowerOptimizerBoolExpr(filter_expr, proj_steps, &proj_string_consts, next_slot, node.cols, node.schema, cond_slot))
+		ExprCompileResult res{};
+		if (!CompileOptimizerExpr(filter_expr,
+								  proj_program,
+								  next_slot,
+								  &node.outputs,
+								  node.cols,
+								  node.schema,
+								  nullptr,
+								  res,
+								  false,
+								  false))
 			return false;
-		if (proj_steps.size() > first_step)
-		{
-			proj_exprs.push_back(ProjectExprDesc{
-				first_step,
-				static_cast<uint16_t>(proj_steps.size() - first_step),
-				cond_slot,
-				0,
-				0});
-		}
-		cond_slots.push_back(cond_slot);
+		if (res.bank != yaap::core::BatchVectorBank::INT32 &&
+			res.bank != yaap::core::BatchVectorBank::INT64)
+			return false;
+		cond_slots.emplace_back(res.slot, res.bank);
 	}
 
 	std::vector<ColumnSchema> extended_schema = node.schema;
 	std::vector<FilterInputDesc> filter_inputs;
 	std::vector<FilterExprDesc> filter_exprs;
 	std::vector<FilterStep> filter_steps;
+	const auto &reg = CurrentTypeRegistry();
 	for (size_t i = 0; i < cond_slots.size(); ++i)
 	{
-		const uint8_t cond_slot = cond_slots[i];
+		const uint8_t cond_slot = cond_slots[i].first;
+		const yaap::core::BatchVectorBank cond_bank = cond_slots[i].second;
+		const ColumnDecodeKind cond_decode = (cond_bank == yaap::core::BatchVectorBank::INT32)
+			? ColumnDecodeKind::INT32_INT4
+			: ColumnDecodeKind::INT64_INT8;
 		bool already_in_schema = false;
 		for (const ColumnSchema &cs : extended_schema)
 		{
-			if (cs.chunk_slot == cond_slot &&
-				(cs.decode_kind == ColumnDecodeKind::INT64_INT8 || cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
+			if (cs.chunk_slot != cond_slot)
+				continue;
+			if (cond_bank == yaap::core::BatchVectorBank::INT32 &&
+				cs.decode_kind == ColumnDecodeKind::INT32_INT4)
+			{
+				already_in_schema = true;
+				break;
+			}
+			if (cond_bank == yaap::core::BatchVectorBank::INT64 &&
+				(cs.decode_kind == ColumnDecodeKind::INT64_INT8 ||
+				 cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
 			{
 				already_in_schema = true;
 				break;
@@ -616,28 +632,30 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 		if (!already_in_schema)
 		{
 			ColumnSchema cond_cs{};
-			cond_cs.type_oid = INT8OID;
-			cond_cs.typmod = -1;
-			cond_cs.typlen = 8;
-			cond_cs.typbyval = true;
-			cond_cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			cond_cs.chunk_slot = cond_slot;
-			cond_cs.src_attno = static_cast<int16_t>(cond_slot + 1);
+			const yaap::core::LogicalType cond_lt = (cond_bank == yaap::core::BatchVectorBank::INT32)
+				? yaap::core::LogicalType::Boolean()
+				: yaap::core::LogicalType::Bigint();
+			if (!MapLogicalTypeToColumnSchema(cond_lt, reg, cond_slot,
+											  static_cast<int16_t>(cond_slot + 1), cond_cs))
+				return false;
+			cond_cs.decode_kind = cond_decode;
 			extended_schema.push_back(cond_cs);
 		}
 		const uint16_t input_idx = static_cast<uint16_t>(filter_inputs.size());
 		FilterInputDesc in_desc{};
 		in_desc.attno = static_cast<uint16_t>(cond_slot + 1);
 		in_desc.dst_col = static_cast<uint8_t>(input_idx);
-		in_desc.decode_kind = ColumnDecodeKind::INT64_INT8;
-		in_desc.source_decode_kind = ColumnDecodeKind::INT64_INT8;
+		in_desc.decode_kind = cond_decode;
+		in_desc.source_decode_kind = cond_decode;
 		in_desc.numeric_scale = 0;
 		in_desc._pad0 = 0;
 		filter_inputs.push_back(in_desc);
 
 		const uint16_t step_idx = static_cast<uint16_t>(filter_steps.size());
 		FilterStep step{};
-		step.op = FilterStepOp::INT64_CMP_CONST;
+		step.op = (cond_bank == yaap::core::BatchVectorBank::INT32)
+			? FilterStepOp::INT32_CMP_CONST
+			: FilterStepOp::INT64_CMP_CONST;
 		step.cmp_op = QualOp::EQ;
 		step.left_idx = input_idx;
 		step.right_idx = 0;
@@ -660,28 +678,12 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 		return false;
 
 	std::unique_ptr<PipelineOperator> cur_op = std::move(node.op);
-	if (!proj_exprs.empty())
+	if (!proj_program.exprs.empty())
 	{
-		PgVector<ProjectExprDesc> expr_descs_vec;
-		expr_descs_vec.assign(proj_exprs.begin(), proj_exprs.end());
-		PgVector<ProjectStep> steps_vec;
-		steps_vec.assign(proj_steps.begin(), proj_steps.end());
-		PgVector<char> string_consts_vec;
-		string_consts_vec.assign(proj_string_consts.begin(), proj_string_consts.end());
-		dsa_pointer expr_descs_dp = BuildFilterArray(state->runtime_dsa, proj_exprs.data(), sizeof(ProjectExprDesc), proj_exprs.size());
-		dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, proj_steps.data(), sizeof(ProjectStep), proj_steps.size());
-		dsa_pointer string_consts_dp = proj_string_consts.empty() ? InvalidDsaPointer
-			: BuildFilterArray(state->runtime_dsa, proj_string_consts.data(), sizeof(char), proj_string_consts.size());
 		auto project_op = std::make_unique<PipelineProjection>(
 			input_schema_dp,
 			ext_schema_dp,
-			std::move(expr_descs_vec),
-			std::move(steps_vec),
-			expr_descs_dp,
-			steps_dp,
-			nullptr,
-			std::move(string_consts_vec),
-			string_consts_dp);
+			std::move(proj_program));
 		project_op->AddChild(std::move(cur_op));
 		cur_op = std::move(project_op);
 	}
@@ -818,7 +820,7 @@ bool
 IsComparisonName(const std::string &name)
 {
 	return name == "<" || name == "<=" || name == "=" || name == ">=" || name == ">" || name == "<>" ||
-		   name == "!=" || name == "~~";
+		   name == "!=" || name == "~~" || name == "like";
 }
 
 bool
@@ -864,11 +866,26 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 	if (expr == nullptr)
 		return false;
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
-		return TryParseUInt64(static_cast<const BoundConstantExpression *>(expr)->value, out);
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		if (c->is_null)
+			return false;
+		if (c->has_int64_value)
+		{
+			if (c->int64_value < 0)
+				return false;
+			out = static_cast<uint64_t>(c->int64_value);
+			return true;
+		}
+		return TryParseUInt64(c->value, out);
+	}
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-		if (func->children.size() == 1 && IsLimitCoercionFunction(func->function_name))
+		if (func->children.size() == 1 &&
+			(IsLimitCoercionFunction(func->function_name) ||
+			 (func->function_name == "cast" &&
+			  (func->return_type.IsNumericOrInt() || func->return_type.IsFloatingPoint()))))
 			return TryParseLimitExpression(func->children[0].get(), out);
 	}
 	return false;
@@ -1105,7 +1122,9 @@ EvaluateDateExpression(const Expression *expr, DateADT &out)
 		return false;
 	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
 	if (func->children.size() == 1 &&
-		(func->function_name == "date" || IsTransparentCastFunctionName(func->function_name)))
+		(func->function_name == "date" ||
+		 (func->function_name == "cast" && func->return_type.id == yaap::core::LogicalTypeId::DATE) ||
+		 IsTransparentCastExprNode(func)))
 		return EvaluateDateExpression(func->children[0].get(), out);
 	if (func->children.size() != 2 || (func->function_name != "+" && func->function_name != "-"))
 		return false;

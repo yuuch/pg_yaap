@@ -77,7 +77,8 @@ jobs:
             zlib1g-dev \
             libxml2-dev \
             libzstd-dev \
-            libedit-dev
+            libedit-dev \
+            ripgrep
 
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \

@@ -69,7 +69,8 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 		}
 		const bool asc = have_ast_dirs ? order.ascending[i] : parsed_dirs[i];
 		const bool nf = (i < order.nulls_first.size()) ? order.nulls_first[i] : false;
-		out.push_back(SortKeyDesc{InvalidOid, output_col_idx, asc, nf, 0});
+		const Oid sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
+		out.push_back(SortKeyDesc{sort_coll, output_col_idx, asc, nf, 0});
 	}
 	return true;
 }
@@ -82,7 +83,9 @@ AnalyzeOptimizerPlanSupport(const OptimizerPlanBundle &bundle)
 	if (bundle.physical_plan == nullptr)
 		return OptimizerPlanSupportStatus{false, "root", "optimizer physical plan is null"};
 
+	TypeRegistryContext reg_ctx(&bundle.type_registry);
 	SupportContext ctx;
+	ctx.type_registry = &bundle.type_registry;
 	ctx.stack.push_back(std::string("root(") + OptimizerOpTypeName(*bundle.physical_plan) + ")");
 	return AnalyzeOptimizerPlanNode(*bundle.physical_plan, ctx);
 }
@@ -108,6 +111,7 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr || state->runtime_dsa == nullptr)
 		return nullptr;
 
+	TypeRegistryContext reg_ctx(&bundle.type_registry);
 	const OptimizerPlanSupportStatus support = AnalyzeOptimizerPlanSupport(bundle);
 	if (!support.supported)
 		return nullptr;

@@ -416,6 +416,25 @@ static void pg_yaap_jit_store_bpchar1_int32(const char *ptr, void *dst)
 	*((int32_t *) dst) = ch;
 }
 
+static void
+jit_deform_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint32_t len)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	if (chunk == nullptr)
+	{
+		uint64_t pref = 0;
+		if (len > 0)
+			memcpy(&pref, ptr, len > 8 ? 8 : len);
+		((uint32_t *) dst)[0] = len;
+		((uint32_t *) dst)[1] = 0;
+		((uint64_t *) ((char *) dst + 8))[0] = pref;
+		return;
+	}
+	VecStringRef ref = chunk->store_string_bytes(ptr, len);
+	memcpy(dst, &ref, sizeof(ref));
+}
+
 static LLVMValueRef
 build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 										 LLVMContextRef lc,
@@ -921,6 +940,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	LLVMTypeRef type_i16 = LLVMInt16TypeInContext(lc);
 	LLVMTypeRef type_i32 = LLVMInt32TypeInContext(lc);
 	LLVMTypeRef type_i64 = LLVMInt64TypeInContext(lc);
+	LLVMTypeRef type_f32 = LLVMFloatTypeInContext(lc);
 	LLVMTypeRef type_f64 = LLVMDoubleTypeInContext(lc);
 	LLVMTypeRef type_sizet = pg_llvm_pg_var_type("TypeSizeT");
 	LLVMTypeRef type_heap_tuple_header = pg_llvm_pg_var_type("StructHeapTupleHeaderData");
@@ -947,9 +967,11 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 
 	LLVMTypeRef num_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i64) };
 	LLVMTypeRef str_fn_args[3] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8) };
+	LLVMTypeRef fixed_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8), type_i32 };
 	LLVMTypeRef bpchar1_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i8) };
 	LLVMTypeRef num_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num_fn_args, 2, 0);
 	LLVMTypeRef str_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), str_fn_args, 3, 0);
+	LLVMTypeRef fixed_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), fixed_fn_args, 4, 0);
 	LLVMTypeRef bpchar1_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), bpchar1_fn_args, 2, 0);
 
 	LLVMTypeRef varsize_any_args[1] = { l_ptr(type_i8) };
@@ -957,6 +979,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	LLVMValueRef v_num_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_numeric_int64_fast), l_ptr(num_fn_ty));
 	LLVMValueRef v_str_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_stringref_owned), l_ptr(str_fn_ty));
 	LLVMValueRef v_name_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_nameref_owned), l_ptr(str_fn_ty));
+	LLVMValueRef v_fixed_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&jit_deform_fixed_bytes), l_ptr(fixed_fn_ty));
 	LLVMValueRef v_bpchar1_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_bpchar1_int32), l_ptr(bpchar1_fn_ty));
 	LLVMValueRef v_varsize_any_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&varsize_any), l_ptr(varsize_any_ty));
 	LLVMValueRef v_num_fast_s2_fn = build_numeric_scale2_fast_store_helper(mod, lc, num_fn_ty, v_num_fn, funcname);
@@ -1062,6 +1085,28 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 			LLVMBuildStore(b, LLVMConstInt(type_i8, 0, false), v_row_null);
 
 			switch (target.decode_kind) {
+				case DeformDecodeKind::kBool1:
+				{
+					LLVMValueRef v_val8 = LLVMBuildLoad2(b, type_i8, v_attdatap, "val_bool8");
+					LLVMValueRef v_nz = LLVMBuildICmp(b, LLVMIntNE, v_val8,
+						LLVMConstInt(type_i8, 0, false), "val_bool_nz");
+					LLVMValueRef v_val = LLVMBuildZExt(b, v_nz, type_i32, "val_bool_zext");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i32,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i32), ""),
+						&v_row_idx, 1, "dest_bool");
+					LLVMBuildStore(b, v_val, v_dest);
+					break;
+				}
+				case DeformDecodeKind::kChar1:
+				{
+					LLVMValueRef v_val8 = LLVMBuildLoad2(b, type_i8, v_attdatap, "val_char8");
+					LLVMValueRef v_val = LLVMBuildSExt(b, v_val8, type_i32, "val_char_sext");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i32,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i32), ""),
+						&v_row_idx, 1, "dest_char");
+					LLVMBuildStore(b, v_val, v_dest);
+					break;
+				}
 				case DeformDecodeKind::kInt16:
 				{
 					LLVMValueRef v_val16 = LLVMBuildLoad2(b, type_i16,
@@ -1084,6 +1129,17 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
+				case DeformDecodeKind::kUInt32:
+				{
+					LLVMValueRef v_val32 = LLVMBuildLoad2(b, type_i32,
+						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i32), ""), "val_u32");
+					LLVMValueRef v_val = LLVMBuildZExt(b, v_val32, type_i64, "val_u32_zext");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""),
+						&v_row_idx, 1, "dest_u32");
+					LLVMBuildStore(b, v_val, v_dest);
+					break;
+				}
 				case DeformDecodeKind::kInt64:
 				{
 					LLVMValueRef v_val = LLVMBuildLoad2(b, type_i64,
@@ -1091,6 +1147,17 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64,
 						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""),
 						&v_row_idx, 1, "dest_i64");
+					LLVMBuildStore(b, v_val, v_dest);
+					break;
+				}
+				case DeformDecodeKind::kFloat4ToDouble:
+				{
+					LLVMValueRef v_val32 = LLVMBuildLoad2(b, type_f32,
+						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_f32), ""), "val_f32");
+					LLVMValueRef v_val = LLVMBuildFPExt(b, v_val32, type_f64, "val_f32_ext");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_f64,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_f64), ""),
+						&v_row_idx, 1, "dest_f32");
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
@@ -1176,6 +1243,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					break;
 				}
 				case DeformDecodeKind::kStringRef:
+				case DeformDecodeKind::kVarlenaRaw:
 				case DeformDecodeKind::kName:
 				{
 					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
@@ -1189,6 +1257,24 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					l_call(b, str_fn_ty,
 						   target.decode_kind == DeformDecodeKind::kName ? v_name_fn : v_str_fn,
 						   args, 3, "");
+					break;
+				}
+				case DeformDecodeKind::kFixedBytes:
+				{
+					CompactAttribute *att_meta = TupleDescCompactAttr(desc, target.att_index);
+					uint32_t flen = target.fixed_byte_len > 0
+						? static_cast<uint32_t>(target.fixed_byte_len)
+						: (att_meta->attlen > 0 ? static_cast<uint32_t>(att_meta->attlen) : 0u);
+					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_arr16), ""),
+						&v_row_idx, 1, "dest_fixed");
+					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
+					LLVMValueRef v_owner_chunk_i8 =
+						LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
+					LLVMValueRef v_flen = LLVMConstInt(type_i32, flen, false);
+					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8, v_flen};
+					l_call(b, fixed_fn_ty, v_fixed_fn, args, 4, "");
 					break;
 				}
 			}

@@ -215,36 +215,134 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
  * false for ColumnDecodeKind::NONE so caller can hard-error.
  */
 static inline bool
-MapColumnToDeformKind(const ColumnSchema &col, DeformDecodeKind &out_kind)
+MapColumnToDeformKind(const ColumnSchema &col,
+                      DeformDecodeKind &out_kind,
+                      uint16_t &out_fixed_len)
 {
+	using yaap::adapter::postgres::PgCodecKind;
+	out_fixed_len = 0;
+
+	if (col.codec.kind != PgCodecKind::kNone)
+	{
+		switch (col.codec.kind)
+		{
+			case PgCodecKind::kBool:
+				out_kind = DeformDecodeKind::kBool1;
+				return true;
+			case PgCodecKind::kChar1:
+				out_kind = DeformDecodeKind::kChar1;
+				return true;
+			case PgCodecKind::kBpchar:
+				out_kind = (col.decode_kind == ColumnDecodeKind::INT32_CHAR)
+					? DeformDecodeKind::kBpchar1
+					: DeformDecodeKind::kStringRef;
+				return true;
+			case PgCodecKind::kDate:
+				out_kind = DeformDecodeKind::kDate32;
+				return true;
+			case PgCodecKind::kInt2:
+				out_kind = DeformDecodeKind::kInt16;
+				return true;
+			case PgCodecKind::kInt4:
+				out_kind = DeformDecodeKind::kInt32;
+				return true;
+			case PgCodecKind::kUInt32Oid:
+				out_kind = DeformDecodeKind::kUInt32;
+				return true;
+			case PgCodecKind::kInt8:
+			case PgCodecKind::kTime:
+			case PgCodecKind::kTimestamp:
+			case PgCodecKind::kTimestamptz:
+				out_kind = DeformDecodeKind::kInt64;
+				return true;
+			case PgCodecKind::kNumericScaled:
+				out_kind = DeformDecodeKind::kNumeric;
+				return true;
+			case PgCodecKind::kFloat4:
+				out_kind = DeformDecodeKind::kFloat4ToDouble;
+				return true;
+			case PgCodecKind::kFloat8:
+				out_kind = DeformDecodeKind::kFloat8;
+				return true;
+			case PgCodecKind::kName:
+				out_kind = DeformDecodeKind::kName;
+				return true;
+			case PgCodecKind::kText:
+			case PgCodecKind::kVarchar:
+			case PgCodecKind::kBytea:
+			case PgCodecKind::kVarlenaPassThrough:
+				out_kind = DeformDecodeKind::kVarlenaRaw;
+				return true;
+			case PgCodecKind::kUuid:
+			case PgCodecKind::kFixedPassThrough:
+				out_kind = DeformDecodeKind::kFixedBytes;
+				out_fixed_len = col.codec.fixed_len > 0
+					? col.codec.fixed_len
+					: (col.typlen > 0 ? static_cast<uint16_t>(col.typlen) : 0);
+				return true;
+			case PgCodecKind::kByValPassThrough:
+				if (col.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+					out_kind = (col.codec.byval_len == 4)
+						? DeformDecodeKind::kFloat4ToDouble
+						: DeformDecodeKind::kFloat8;
+				else if (col.decode_kind == ColumnDecodeKind::INT64_INT8)
+					out_kind = (col.codec.byval_len == 4)
+						? DeformDecodeKind::kUInt32
+						: DeformDecodeKind::kInt64;
+				else if (col.codec.byval_len == 1)
+					out_kind = DeformDecodeKind::kChar1;
+				else if (col.codec.byval_len == 2)
+					out_kind = DeformDecodeKind::kInt16;
+				else
+					out_kind = DeformDecodeKind::kInt32;
+				return true;
+			case PgCodecKind::kCString:
+			case PgCodecKind::kNone:
+				break;
+		}
+	}
+
 	switch (col.decode_kind)
 	{
 		case ColumnDecodeKind::INT32_CHAR:
 			out_kind = (col.type_oid == BPCHAROID)
 				? DeformDecodeKind::kBpchar1
-				: DeformDecodeKind::kInt32;
+				: DeformDecodeKind::kChar1;
 			return true;
 		case ColumnDecodeKind::INT32_DATE:
 			out_kind = DeformDecodeKind::kDate32;
 			return true;
 		case ColumnDecodeKind::INT32_INT4:
-			out_kind = (col.type_oid == INT2OID)
-				? DeformDecodeKind::kInt16
-				: DeformDecodeKind::kInt32;
+			if (col.type_oid == BOOLOID)
+				out_kind = DeformDecodeKind::kBool1;
+			else if (col.type_oid == INT2OID)
+				out_kind = DeformDecodeKind::kInt16;
+			else
+				out_kind = DeformDecodeKind::kInt32;
 			return true;
 		case ColumnDecodeKind::INT64_INT8:
-			out_kind = DeformDecodeKind::kInt64;
+			out_kind = (col.type_oid == OIDOID)
+				? DeformDecodeKind::kUInt32
+				: DeformDecodeKind::kInt64;
 			return true;
 		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 			out_kind = DeformDecodeKind::kNumeric;
 			return true;
 		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out_kind = DeformDecodeKind::kFloat8;
+			out_kind = (col.type_oid == FLOAT4OID)
+				? DeformDecodeKind::kFloat4ToDouble
+				: DeformDecodeKind::kFloat8;
 			return true;
 		case ColumnDecodeKind::STRING_REF:
-			out_kind = (col.type_oid == NAMEOID)
-				? DeformDecodeKind::kName
-				: DeformDecodeKind::kStringRef;
+			if (col.type_oid == NAMEOID)
+				out_kind = DeformDecodeKind::kName;
+			else if (col.type_oid == UUIDOID)
+			{
+				out_kind = DeformDecodeKind::kFixedBytes;
+				out_fixed_len = 16;
+			}
+			else
+				out_kind = DeformDecodeKind::kStringRef;
 			return true;
 		case ColumnDecodeKind::NONE:
 		default:
@@ -312,35 +410,131 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 static bool
 MapFilterInputToDeformKind(const FilterInputDesc &input,
                            TupleDesc tupdesc,
-                           DeformDecodeKind &out_kind)
+                           DeformDecodeKind &out_kind,
+                           uint16_t &out_fixed_len)
 {
+	out_fixed_len = 0;
 	if (input.attno <= 0)
 		return false;
+
+	Form_pg_attribute attr = (tupdesc != nullptr && input.attno <= tupdesc->natts)
+		? TupleDescAttr(tupdesc, input.attno - 1)
+		: nullptr;
+	if (attr != nullptr)
+	{
+		switch (attr->atttypid)
+		{
+			case BOOLOID:
+				out_kind = DeformDecodeKind::kBool1;
+				return true;
+			case CHAROID:
+				out_kind = DeformDecodeKind::kChar1;
+				return true;
+			case BPCHAROID:
+				out_kind = (input.source_decode_kind == ColumnDecodeKind::INT32_CHAR)
+					? DeformDecodeKind::kBpchar1
+					: DeformDecodeKind::kStringRef;
+				return true;
+			case DATEOID:
+				out_kind = DeformDecodeKind::kDate32;
+				return true;
+			case INT2OID:
+				out_kind = DeformDecodeKind::kInt16;
+				return true;
+			case INT4OID:
+				out_kind = DeformDecodeKind::kInt32;
+				return true;
+			case INT8OID:
+			case TIMEOID:
+			case TIMESTAMPOID:
+			case TIMESTAMPTZOID:
+				out_kind = DeformDecodeKind::kInt64;
+				return true;
+			case OIDOID:
+			case REGPROCOID:
+			case REGPROCEDUREOID:
+			case REGOPEROID:
+			case REGOPERATOROID:
+			case REGCLASSOID:
+			case REGTYPEOID:
+			case REGROLEOID:
+			case REGNAMESPACEOID:
+			case XIDOID:
+			case CIDOID:
+				out_kind = DeformDecodeKind::kUInt32;
+				return true;
+			case NUMERICOID:
+				out_kind = DeformDecodeKind::kNumeric;
+				return true;
+			case FLOAT4OID:
+				out_kind = DeformDecodeKind::kFloat4ToDouble;
+				return true;
+			case FLOAT8OID:
+				out_kind = DeformDecodeKind::kFloat8;
+				return true;
+			case NAMEOID:
+				out_kind = DeformDecodeKind::kName;
+				return true;
+			case UUIDOID:
+				out_kind = DeformDecodeKind::kFixedBytes;
+				out_fixed_len = 16;
+				return true;
+			case TEXTOID:
+			case VARCHAROID:
+			case BYTEAOID:
+				out_kind = DeformDecodeKind::kVarlenaRaw;
+				return true;
+			default:
+				break;
+		}
+	}
+
 	switch (input.source_decode_kind)
 	{
 		case ColumnDecodeKind::INT32_CHAR:
-			out_kind = DeformDecodeKind::kBpchar1;
+			out_kind = (attr != nullptr && !attr->attbyval)
+				? DeformDecodeKind::kBpchar1
+				: DeformDecodeKind::kChar1;
 			return true;
 		case ColumnDecodeKind::INT32_DATE:
 			out_kind = DeformDecodeKind::kDate32;
 			return true;
 		case ColumnDecodeKind::INT32_INT4:
-			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
-			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == INT2OID)
-				? DeformDecodeKind::kInt16
-				: DeformDecodeKind::kInt32;
+			if (attr != nullptr && attr->attbyval)
+			{
+				if (attr->attlen == 1)
+					out_kind = DeformDecodeKind::kChar1;
+				else if (attr->attlen == 2)
+					out_kind = DeformDecodeKind::kInt16;
+				else
+					out_kind = DeformDecodeKind::kInt32;
+			}
+			else
+				out_kind = DeformDecodeKind::kInt32;
 			return true;
 		case ColumnDecodeKind::INT64_INT8:
-			out_kind = DeformDecodeKind::kInt64;
+			out_kind = (attr != nullptr && attr->attbyval && attr->attlen == 4)
+				? DeformDecodeKind::kUInt32
+				: DeformDecodeKind::kInt64;
 			return true;
 		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 			out_kind = DeformDecodeKind::kNumeric;
 			return true;
+		case ColumnDecodeKind::DOUBLE_FLOAT8:
+			out_kind = (attr != nullptr && attr->attlen == 4)
+				? DeformDecodeKind::kFloat4ToDouble
+				: DeformDecodeKind::kFloat8;
+			return true;
 		case ColumnDecodeKind::STRING_REF:
-			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
-			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == NAMEOID)
-				? DeformDecodeKind::kName
-				: DeformDecodeKind::kStringRef;
+			if (attr != nullptr && !attr->attbyval && attr->attlen > 0)
+			{
+				out_kind = DeformDecodeKind::kFixedBytes;
+				out_fixed_len = static_cast<uint16_t>(attr->attlen);
+			}
+			else
+			{
+				out_kind = DeformDecodeKind::kVarlenaRaw;
+			}
 			return true;
 		default:
 			return false;
@@ -371,11 +565,12 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	{
 		const ColumnSchema &col = out_schema->columns[s];
 		DeformDecodeKind kind;
+		uint16_t fixed_len = 0;
 		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
-		    !MapColumnToDeformKind(col, kind))
+		    !MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
 		used_slots[col.chunk_slot] = true;
-		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind);
+		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len);
 	}
 
 	uint16_t next_target_idx = n_proj;
@@ -417,10 +612,11 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 			return false;
 
 		DeformDecodeKind kind;
-		if (!MapFilterInputToDeformKind(fi, tupdesc, kind))
+		uint16_t fixed_len = 0;
+		if (!MapFilterInputToDeformKind(fi, tupdesc, kind, fixed_len))
 			return false;
 		local.single_pass_deform_program.add_target(
-			(int) fi.attno - 1, (int) next_target_idx, kind);
+			(int) fi.attno - 1, (int) next_target_idx, kind, fixed_len);
 		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
 			SeqScanLocalState::SinglePassExtraBinding{
 				static_cast<uint8_t>(free_slot),
@@ -473,11 +669,12 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 	{
 		const ColumnSchema &col = out_schema->columns[s];
 		DeformDecodeKind    kind;
+		uint16_t            fixed_len = 0;
 		if (col.src_attno <= 0)
 			return false;
-		if (!MapColumnToDeformKind(col, kind))
+		if (!MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		program.add_target((int) col.src_attno - 1, (int) s, kind);
+		program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len);
 	}
 	program.finalize();
 	return true;
@@ -505,9 +702,10 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 			return false;
 
 		DeformDecodeKind kind;
-		if (!MapFilterInputToDeformKind(input, tupdesc, kind))
+		uint16_t fixed_len = 0;
+		if (!MapFilterInputToDeformKind(input, tupdesc, kind, fixed_len))
 			return false;
-		program.add_target((int) input.attno - 1, (int) input.dst_col, kind);
+		program.add_target((int) input.attno - 1, (int) input.dst_col, kind, fixed_len);
 	}
 	program.finalize();
 	return true;
@@ -652,6 +850,9 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 			case ColumnDecodeKind::INT64_INT8:
 			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 				data_head = static_cast<void *>(qchunk.int64_columns[dst]);
+				break;
+			case ColumnDecodeKind::DOUBLE_FLOAT8:
+				data_head = static_cast<void *>(qchunk.double_columns[dst]);
 				break;
 			case ColumnDecodeKind::STRING_REF:
 				data_head = static_cast<void *>(qchunk.string_columns[dst]);

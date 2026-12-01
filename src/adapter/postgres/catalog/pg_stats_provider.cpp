@@ -1,0 +1,664 @@
+extern "C" {
+#include "postgres.h"
+#include "access/htup_details.h"
+#include "access/relation.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_type_d.h"
+#include "fmgr.h"
+#include "optimizer/plancat.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/datum.h"
+#include "utils/lsyscache.h"
+#include "utils/numeric.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
+}
+
+#include "adapter/postgres/catalog/pg_stats_provider.hpp"
+#include "optimizer/optimizer/optimizer_stats.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
+
+namespace yaap::adapter::postgres {
+
+namespace {
+
+struct PgColumnCatalogStats {
+	Oid type_oid = InvalidOid;
+	Oid collation_oid = InvalidOid;
+	Oid equality_op = InvalidOid;
+	Oid sort_op = InvalidOid;
+	int16 type_len = 0;
+	bool type_by_val = false;
+	double mcv_total_frequency = 0.0;
+	std::vector<Datum> mcv_values;
+	std::vector<double> mcv_frequencies;
+	std::vector<Datum> histogram_bounds;
+};
+
+struct ExtractedStatsSlot {
+	Oid valuetype = InvalidOid;
+	Oid stacoll = InvalidOid;
+	Oid staop = InvalidOid;
+	int16 typlen = 0;
+	bool typbyval = false;
+	std::vector<Datum> values;
+	std::vector<double> numbers;
+};
+
+inline size_t
+ClampCard(double value, size_t upper_bound)
+{
+	if (value <= 0.0)
+		return 0;
+	auto rounded = static_cast<size_t>(std::ceil(value));
+	if (upper_bound != 0)
+		rounded = std::min(rounded, upper_bound);
+	return std::max<size_t>(rounded, 1);
+}
+
+size_t
+DistinctFromPG(double stadistinct, size_t cardinality)
+{
+	if (cardinality == 0)
+		return 0;
+	if (stadistinct > 0.0)
+		return ClampCard(stadistinct, cardinality);
+	if (stadistinct < 0.0)
+		return ClampCard(std::abs(stadistinct) * static_cast<double>(cardinality), cardinality);
+	return cardinality;
+}
+
+size_t
+EstimateBaseRelationCardinality(Relation rel, size_t fallback)
+{
+	if (rel == nullptr)
+		return fallback;
+	BlockNumber pages = 0;
+	double reltuples = 0;
+	double allvisfrac = 0;
+	estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac);
+	if (reltuples <= 0)
+		return fallback;
+	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
+}
+
+double
+SumFrequencies(const std::vector<double> &numbers)
+{
+	double total = 0.0;
+	for (double number : numbers)
+		total += number;
+	return total;
+}
+
+bool
+ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target_type, Datum &value)
+{
+	if (!constant || constant->is_null || !OidIsValid(target_type))
+		return false;
+
+	const char *cstr = constant->value.c_str();
+	Datum parsed = 0;
+	bool ok = false;
+	PG_TRY();
+	{
+		Oid input_func = InvalidOid;
+		Oid ioparam = InvalidOid;
+		getTypeInputInfo(target_type, &input_func, &ioparam);
+		parsed = OidInputFunctionCall(input_func, const_cast<char *>(cstr), ioparam, -1);
+		ok = true;
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		ok = false;
+	}
+	PG_END_TRY();
+	if (!ok)
+		return false;
+	value = parsed;
+	return true;
+}
+
+bool
+CompareDatums(Datum left, Datum right, Oid opno, Oid collation)
+{
+	if (!OidIsValid(opno))
+		return false;
+	FmgrInfo cmp;
+	fmgr_info(get_opcode(opno), &cmp);
+	return DatumGetBool(FunctionCall2Coll(&cmp, collation, left, right));
+}
+
+bool
+DatumEquals(Datum left, Datum right, bool typbyval, int16 typlen)
+{
+	return datumIsEqual(left, right, typbyval, typlen);
+}
+
+bool
+DatumToScalarDouble(Datum value, Oid type_oid, double &out)
+{
+	switch (type_oid)
+	{
+		case DATEOID:      out = static_cast<double>(DatumGetDateADT(value)); return true;
+		case TIMESTAMPOID: out = static_cast<double>(DatumGetTimestamp(value)); return true;
+		case TIMESTAMPTZOID: out = static_cast<double>(DatumGetTimestampTz(value)); return true;
+		case INT2OID:      out = static_cast<double>(DatumGetInt16(value)); return true;
+		case INT4OID:      out = static_cast<double>(DatumGetInt32(value)); return true;
+		case INT8OID:      out = static_cast<double>(DatumGetInt64(value)); return true;
+		case OIDOID:       out = static_cast<double>(DatumGetObjectId(value)); return true;
+		case FLOAT4OID:    out = static_cast<double>(DatumGetFloat4(value)); return std::isfinite(out);
+		case FLOAT8OID:    out = DatumGetFloat8(value); return std::isfinite(out);
+		case NUMERICOID:
+		{
+			double converted = 0.0;
+			bool ok = false;
+			PG_TRY();
+			{
+				converted = DatumGetFloat8(DirectFunctionCall1(numeric_float8, value));
+				ok = std::isfinite(converted) != 0;
+			}
+			PG_CATCH();
+			{
+				FlushErrorState();
+				ok = false;
+			}
+			PG_END_TRY();
+			if (ok)
+				out = converted;
+			return ok;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+EstimateHistogramCdf(const PgColumnCatalogStats &pg, Datum target, double &out_cdf)
+{
+	const size_t n = pg.histogram_bounds.size();
+	if (n < 2 || !OidIsValid(pg.sort_op))
+		return false;
+	double dummy = 0.0;
+	if (!DatumToScalarDouble(target, pg.type_oid, dummy))
+		return false;
+	if (DatumEquals(target, pg.histogram_bounds.front(), pg.type_by_val, pg.type_len) ||
+		CompareDatums(target, pg.histogram_bounds.front(), pg.sort_op, pg.collation_oid))
+	{
+		out_cdf = 0.0;
+		return true;
+	}
+	if (DatumEquals(target, pg.histogram_bounds.back(), pg.type_by_val, pg.type_len) ||
+		CompareDatums(pg.histogram_bounds.back(), target, pg.sort_op, pg.collation_oid))
+	{
+		out_cdf = 1.0;
+		return true;
+	}
+
+	size_t lo = 0;
+	size_t hi = n - 1;
+	while (lo + 1 < hi)
+	{
+		const size_t mid = lo + (hi - lo) / 2;
+		if (CompareDatums(target, pg.histogram_bounds[mid], pg.sort_op, pg.collation_oid))
+			hi = mid;
+		else
+			lo = mid;
+	}
+
+	double lo_val = 0.0;
+	double hi_val = 0.0;
+	double target_val = 0.0;
+	if (!DatumToScalarDouble(pg.histogram_bounds[lo], pg.type_oid, lo_val) ||
+		!DatumToScalarDouble(pg.histogram_bounds[lo + 1], pg.type_oid, hi_val) ||
+		!DatumToScalarDouble(target, pg.type_oid, target_val))
+		return false;
+
+	const double frac = (hi_val > lo_val)
+		? std::clamp((target_val - lo_val) / (hi_val - lo_val), 0.0, 1.0)
+		: 0.5;
+	out_cdf = std::clamp((static_cast<double>(lo) + frac) / static_cast<double>(n - 1), 0.0, 1.0);
+	return true;
+}
+
+bool
+DatumSatisfiesComparison(Datum value,
+						 Datum constant,
+						 const std::string &op_name,
+						 const PgColumnCatalogStats &pg)
+{
+	const bool equal = DatumEquals(value, constant, pg.type_by_val, pg.type_len);
+	if (op_name == "=")
+		return equal;
+	if (!OidIsValid(pg.sort_op))
+		return false;
+	const bool value_lt_const = CompareDatums(value, constant, pg.sort_op, pg.collation_oid);
+	const bool const_lt_value = CompareDatums(constant, value, pg.sort_op, pg.collation_oid);
+	if (op_name == "<") return value_lt_const;
+	if (op_name == "<=") return value_lt_const || equal;
+	if (op_name == ">") return const_lt_value;
+	if (op_name == ">=") return const_lt_value || equal;
+	return false;
+}
+
+bool
+LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, ExtractedStatsSlot &out)
+{
+	AttStatsSlot slot;
+	if (!get_attstatsslot(&slot, statstuple, reqkind, reqop, flags))
+		return false;
+
+	out.valuetype = slot.valuetype;
+	out.stacoll = slot.stacoll;
+	out.staop = slot.staop;
+	get_typlenbyval(slot.valuetype, &out.typlen, &out.typbyval);
+
+	if (flags & ATTSTATSSLOT_VALUES)
+	{
+		out.values.reserve(slot.nvalues);
+		for (int i = 0; i < slot.nvalues; ++i)
+			out.values.push_back(datumCopy(slot.values[i], out.typbyval, out.typlen));
+	}
+	if (flags & ATTSTATSSLOT_NUMBERS)
+	{
+		out.numbers.reserve(slot.nnumbers);
+		for (int i = 0; i < slot.nnumbers; ++i)
+			out.numbers.push_back(slot.numbers[i]);
+	}
+
+	free_attstatsslot(&slot);
+	return true;
+}
+
+bool
+DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
+{
+	if (OidIsValid(pg.equality_op))
+		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
+	if (pg.type_oid == BPCHAROID)
+		return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
+	return datumIsEqual(left, right, pg.type_by_val, pg.type_len);
+}
+
+double
+EstimateEqualitySel(const yaap::ColumnStats &column,
+					const PgColumnCatalogStats &pg,
+					const yaap::BoundConstantExpression *constant)
+{
+	Datum const_datum = 0;
+	if (!ConvertConstantToDatum(constant, pg.type_oid, const_datum))
+		return -1.0;
+
+	for (size_t i = 0; i < pg.mcv_values.size() && i < pg.mcv_frequencies.size(); ++i)
+	{
+		if (DatumEqualsForColumn(pg, pg.mcv_values[i], const_datum))
+			return pg.mcv_frequencies[i];
+	}
+
+	const double non_null = std::max(0.0, 1.0 - column.null_fraction);
+	const double non_mcv = std::max(0.0, non_null - pg.mcv_total_frequency);
+	size_t other_distinct = 0;
+	if (column.distinct.distinct_count > pg.mcv_values.size())
+		other_distinct = column.distinct.distinct_count - pg.mcv_values.size();
+	if (other_distinct == 0)
+		other_distinct = 1;
+	const double sel = non_mcv / static_cast<double>(other_distinct);
+	return std::max(sel, 1e-6);
+}
+
+double
+EstimateRangeSel(const yaap::ColumnStats &column,
+				 const PgColumnCatalogStats &pg,
+				 const yaap::BoundConstantExpression *constant,
+				 const std::string &op_name)
+{
+	if (pg.histogram_bounds.empty())
+		return -1.0;
+	Datum const_datum = 0;
+	if (!ConvertConstantToDatum(constant, pg.type_oid, const_datum))
+		return -1.0;
+	if (!OidIsValid(pg.sort_op))
+		return -1.0;
+
+	double histogram_fraction = 0.0;
+	bool used_cdf = false;
+	double cdf = 0.0;
+	if (EstimateHistogramCdf(pg, const_datum, cdf))
+	{
+		histogram_fraction = (op_name == "<" || op_name == "<=") ? cdf : (1.0 - cdf);
+		used_cdf = true;
+	}
+	if (!used_cdf)
+	{
+		for (Datum bound : pg.histogram_bounds)
+		{
+			const bool equal = DatumEquals(bound, const_datum, pg.type_by_val, pg.type_len);
+			const bool bound_lt_const = CompareDatums(bound, const_datum, pg.sort_op, pg.collation_oid);
+			const bool const_lt_bound = CompareDatums(const_datum, bound, pg.sort_op, pg.collation_oid);
+			bool satisfies = false;
+			if (op_name == "<") satisfies = bound_lt_const;
+			else if (op_name == "<=") satisfies = bound_lt_const || equal;
+			else if (op_name == ">") satisfies = const_lt_bound;
+			else if (op_name == ">=") satisfies = const_lt_bound || equal;
+			if (satisfies)
+				histogram_fraction += 1.0;
+		}
+		histogram_fraction /= static_cast<double>(pg.histogram_bounds.size());
+	}
+
+	const double non_null = std::max(0.0, 1.0 - column.null_fraction);
+	const double non_mcv = std::max(0.0, non_null - pg.mcv_total_frequency);
+	double mcv_fraction = 0.0;
+	for (size_t i = 0; i < pg.mcv_values.size() && i < pg.mcv_frequencies.size(); ++i)
+	{
+		Datum mcv = pg.mcv_values[i];
+		const bool equal = DatumEquals(mcv, const_datum, pg.type_by_val, pg.type_len);
+		const bool mcv_lt_const = CompareDatums(mcv, const_datum, pg.sort_op, pg.collation_oid);
+		const bool const_lt_mcv = CompareDatums(const_datum, mcv, pg.sort_op, pg.collation_oid);
+		bool satisfies = false;
+		if (op_name == "<") satisfies = mcv_lt_const;
+		else if (op_name == "<=") satisfies = mcv_lt_const || equal;
+		else if (op_name == ">") satisfies = const_lt_mcv;
+		else if (op_name == ">=") satisfies = const_lt_mcv || equal;
+		if (satisfies)
+			mcv_fraction += pg.mcv_frequencies[i];
+	}
+	return std::clamp(mcv_fraction + histogram_fraction * non_mcv, 0.0, 1.0);
+}
+
+}  // namespace
+
+bool
+PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const
+{
+	if (get.relid == 0)
+		return false;
+	Relation rel = RelationIdGetRelation(static_cast<Oid>(get.relid));
+	if (rel == nullptr)
+		return false;
+
+	const size_t base_cardinality = EstimateBaseRelationCardinality(rel, get.estimated_cardinality);
+	out_stats.cardinality = base_cardinality;
+
+	TupleDesc tupdesc = RelationGetDescr(rel);
+	for (int attno = 1; attno <= tupdesc->natts; ++attno)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, attno - 1);
+		if (attr->attisdropped)
+			continue;
+
+		HeapTuple tuple = SearchSysCache3(STATRELATTINH,
+										  ObjectIdGetDatum(static_cast<Oid>(get.relid)),
+										  Int16GetDatum(attno),
+										  BoolGetDatum(false));
+		yaap::ColumnBinding binding{get.table_index, yaap::ProjectionIndex{static_cast<size_t>(attno - 1)}};
+		Oid atttype = InvalidOid;
+		int32 atttypmod = -1;
+		Oid attcollation = InvalidOid;
+		get_atttypetypmodcoll(get.relid, attno, &atttype, &atttypmod, &attcollation);
+		int16 typLen = 0;
+		bool typByVal = false;
+		char typAlign = 0;
+		get_typlenbyvalalign(atttype, &typLen, &typByVal, &typAlign);
+
+		auto pg = std::make_shared<PgColumnCatalogStats>();
+		pg->type_oid = atttype;
+		pg->collation_oid = attcollation;
+		pg->type_len = typLen;
+		pg->type_by_val = typByVal;
+
+		yaap::ColumnStats column;
+		column.binding = binding;
+		column.base_cardinality = base_cardinality;
+		column.has_stats = true;
+		column.table_name = get.table_name;
+		column.column_name = NameStr(attr->attname);
+
+		if (HeapTupleIsValid(tuple))
+		{
+			auto *pg_stats = reinterpret_cast<Form_pg_statistic>(GETSTRUCT(tuple));
+			column.has_catalog_stats = true;
+			column.distinct.distinct_count = DistinctFromPG(pg_stats->stadistinct, base_cardinality);
+			column.null_fraction = pg_stats->stanullfrac;
+
+			ExtractedStatsSlot mcv_slot;
+			if (LoadStatsSlot(tuple, STATISTIC_KIND_MCV, InvalidOid,
+							  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS, mcv_slot))
+			{
+				pg->equality_op = mcv_slot.staop;
+				pg->mcv_total_frequency = SumFrequencies(mcv_slot.numbers);
+				pg->mcv_values = std::move(mcv_slot.values);
+				pg->mcv_frequencies = std::move(mcv_slot.numbers);
+			}
+
+			ExtractedStatsSlot histogram_slot;
+			if (LoadStatsSlot(tuple, STATISTIC_KIND_HISTOGRAM, InvalidOid,
+							  ATTSTATSSLOT_VALUES, histogram_slot))
+			{
+				pg->sort_op = histogram_slot.staop;
+				pg->histogram_bounds = std::move(histogram_slot.values);
+			}
+			ReleaseSysCache(tuple);
+		}
+		else
+		{
+			column.distinct.distinct_count = std::max<size_t>(1, base_cardinality == 0 ? 1 : base_cardinality);
+		}
+
+		column.host_column_stats = pg;
+		out_stats.column_distinct_count.push_back(column.distinct);
+		out_stats.column_names.push_back(column.column_name);
+		out_stats.column_stats[yaap::MakeColumnBindingKey(binding)] = std::move(column);
+	}
+
+	RelationClose(rel);
+	return true;
+}
+
+double
+PgStatsProvider::EstimateComparisonSelectivity(
+	const yaap::ColumnStats &column,
+	const yaap::BoundConstantExpression *constant,
+	const std::string &op_name) const
+{
+	const auto pg = std::static_pointer_cast<const PgColumnCatalogStats>(column.host_column_stats);
+	if (!pg)
+		return -1.0;
+	if (op_name == "=")
+		return EstimateEqualitySel(column, *pg, constant);
+	if (op_name == "<" || op_name == "<=" || op_name == ">" || op_name == ">=")
+		return EstimateRangeSel(column, *pg, constant, op_name);
+	return -1.0;
+}
+
+double
+PgStatsProvider::EstimateCombinedSelectivity(
+	const yaap::ColumnStats &column,
+	const std::vector<yaap::ColumnFilterConstraint> &constraints) const
+{
+	if (constraints.empty())
+		return -1.0;
+	const auto pg = std::static_pointer_cast<const PgColumnCatalogStats>(column.host_column_stats);
+	if (!pg)
+		return -1.0;
+
+	Datum equality_value = 0;
+	const yaap::BoundConstantExpression *equality_constant = nullptr;
+	for (const auto &constraint : constraints)
+	{
+		if (constraint.op_name != "=")
+			continue;
+		Datum value = 0;
+		if (!ConvertConstantToDatum(constraint.constant, pg->type_oid, value))
+			return -1.0;
+		if (equality_constant != nullptr &&
+			!DatumEquals(value, equality_value, pg->type_by_val, pg->type_len))
+			return 0.0;
+		equality_constant = constraint.constant;
+		equality_value = value;
+	}
+
+	if (equality_constant != nullptr)
+	{
+		for (const auto &constraint : constraints)
+		{
+			if (!DatumSatisfiesComparison(equality_value, equality_value, constraint.op_name, *pg) &&
+				constraint.op_name == "=")
+				return 0.0;
+			if (constraint.op_name != "=")
+			{
+				Datum value = 0;
+				ConvertConstantToDatum(constraint.constant, pg->type_oid, value);
+				if (!DatumSatisfiesComparison(equality_value, value, constraint.op_name, *pg))
+					return 0.0;
+			}
+		}
+		return EstimateEqualitySel(column, *pg, equality_constant);
+	}
+
+	if (pg->histogram_bounds.empty() || !OidIsValid(pg->sort_op))
+		return -1.0;
+
+	std::vector<Datum> constraint_values;
+	constraint_values.reserve(constraints.size());
+	for (const auto &constraint : constraints)
+	{
+		Datum value = 0;
+		if (!ConvertConstantToDatum(constraint.constant, pg->type_oid, value))
+			return -1.0;
+		constraint_values.push_back(value);
+	}
+
+	double histogram_fraction = 0.0;
+	bool all_standard_bounds = true;
+	bool has_low = false;
+	bool low_inclusive = false;
+	Datum low_datum = 0;
+	const yaap::BoundConstantExpression *low_constant = nullptr;
+	bool has_high = false;
+	bool high_inclusive = false;
+	Datum high_datum = 0;
+
+	for (size_t i = 0; i < constraints.size(); ++i)
+	{
+		const auto &op = constraints[i].op_name;
+		const Datum d = constraint_values[i];
+		if (op == ">" || op == ">=")
+		{
+			const bool inc = (op == ">=");
+			if (!has_low ||
+				CompareDatums(low_datum, d, pg->sort_op, pg->collation_oid) ||
+				(DatumEquals(low_datum, d, pg->type_by_val, pg->type_len) && low_inclusive && !inc))
+			{
+				has_low = true;
+				low_inclusive = inc;
+				low_datum = d;
+				low_constant = constraints[i].constant;
+			}
+		}
+		else if (op == "<" || op == "<=")
+		{
+			const bool inc = (op == "<=");
+			if (!has_high ||
+				CompareDatums(d, high_datum, pg->sort_op, pg->collation_oid) ||
+				(DatumEquals(d, high_datum, pg->type_by_val, pg->type_len) && high_inclusive && !inc))
+			{
+				has_high = true;
+				high_inclusive = inc;
+				high_datum = d;
+			}
+		}
+		else
+		{
+			all_standard_bounds = false;
+		}
+	}
+
+	if (has_low && has_high)
+	{
+		const bool inverted = CompareDatums(high_datum, low_datum, pg->sort_op, pg->collation_oid);
+		const bool equal = DatumEquals(low_datum, high_datum, pg->type_by_val, pg->type_len);
+		if (inverted)
+			return 0.0;
+		if (equal)
+		{
+			if (low_inclusive && high_inclusive && all_standard_bounds && low_constant != nullptr)
+				return EstimateEqualitySel(column, *pg, low_constant);
+			return 0.0;
+		}
+	}
+
+	bool used_cdf = false;
+	if (all_standard_bounds && (has_low || has_high))
+	{
+		double cdf_low = 0.0;
+		double cdf_high = 1.0;
+		bool ok = true;
+		if (has_low)
+			ok = ok && EstimateHistogramCdf(*pg, low_datum, cdf_low);
+		if (has_high)
+			ok = ok && EstimateHistogramCdf(*pg, high_datum, cdf_high);
+		if (ok)
+		{
+			histogram_fraction = std::clamp(cdf_high - cdf_low, 0.0, 1.0);
+			used_cdf = true;
+		}
+	}
+
+	if (!used_cdf)
+	{
+		for (Datum bound : pg->histogram_bounds)
+		{
+			bool satisfies_all = true;
+			for (size_t i = 0; i < constraints.size(); ++i)
+			{
+				if (!DatumSatisfiesComparison(bound, constraint_values[i], constraints[i].op_name, *pg))
+				{
+					satisfies_all = false;
+					break;
+				}
+			}
+			if (satisfies_all)
+				histogram_fraction += 1.0;
+		}
+		histogram_fraction /= static_cast<double>(pg->histogram_bounds.size());
+	}
+
+	const double non_null = std::max(0.0, 1.0 - column.null_fraction);
+	const double non_mcv = std::max(0.0, non_null - pg->mcv_total_frequency);
+	double mcv_fraction = 0.0;
+	for (size_t i = 0; i < pg->mcv_values.size() && i < pg->mcv_frequencies.size(); ++i)
+	{
+		bool satisfies_all = true;
+		for (size_t j = 0; j < constraints.size(); ++j)
+		{
+			if (!DatumSatisfiesComparison(pg->mcv_values[i], constraint_values[j], constraints[j].op_name, *pg))
+			{
+				satisfies_all = false;
+				break;
+			}
+		}
+		if (satisfies_all)
+			mcv_fraction += pg->mcv_frequencies[i];
+	}
+
+	const double selectivity = mcv_fraction + histogram_fraction * non_mcv;
+	return used_cdf ? std::clamp(selectivity, 1e-4, 1.0) : std::clamp(selectivity, 0.0, 1.0);
+}
+
+void
+RegisterPgStatsProvider()
+{
+	static const PgStatsProvider instance;
+	yaap::RegisterOptimizerStatsProvider(&instance);
+}
+
+}  // namespace yaap::adapter::postgres

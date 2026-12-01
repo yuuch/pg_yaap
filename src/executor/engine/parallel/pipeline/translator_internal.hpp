@@ -12,18 +12,15 @@ extern "C" {
 
 #include <vector>
 
+#include "expression/expression.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/tuple_data_layout.hpp"
+#include "types/external_type.hpp"
+#include "types/logical_type.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 namespace translator_detail {
-
-struct MaterializedProjectExpr {
-	Expr   *expr;
-	int8_t  scale;
-	uint8_t slot;
-};
 
 struct ColumnRef {
 	Index      varno = 0;
@@ -60,42 +57,29 @@ bool CollectAggrefArgCols(const std::vector<Aggref *> &aggrefs,
 bool CollectExprVarCols(Expr *expr,
 			 Plan *context_plan,
 			 std::vector<ColumnRef> &out);
-bool ClassifyAggref(Aggref *ag,
-		    const std::vector<ColumnRef> &raw_cols_ref,
-		    const std::vector<ColumnSchema> &raw_cols,
-		    Plan *context_plan,
-		    std::vector<ProjectStep> &project_steps,
-		    std::vector<ProjectExprDesc> &project_exprs,
-		    std::vector<MaterializedProjectExpr> &materialized_exprs,
-		    uint8_t &next_int64_slot,
-		    AggFuncDesc &out_desc,
-		    TdcAggKind &out_kind,
-		    int16_t &out_numeric_scale);
-bool LowerProjectionExpr(Expr *expr,
-				std::vector<ProjectStep> &steps,
-				uint8_t &next_int64_slot,
-				const std::vector<ColumnRef> &raw_cols_ref,
-				const std::vector<ColumnSchema> &raw_cols,
-				Plan *context_plan,
-				const std::vector<MaterializedProjectExpr> *cache,
-				int8_t &out_result_scale,
-				uint8_t &out_result_slot);
 
 bool TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<ColumnRef> &input_cols,
 			     const std::vector<ColumnSchema> &input_columns,
 			     uint32_t &out_capacity);
+bool BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &table_col_types,
+					 const yaap::core::TypeRegistry &reg,
+					 const std::vector<ColumnRef> &cols,
+					 Index expected_varno,
+					 std::vector<ColumnSchema> &out);
 bool BuildOrderedSeqScanColumns(Oid relid,
 				 const std::vector<ColumnRef> &cols,
 				 Index expected_varno,
-				 std::vector<ColumnSchema> &out);
+				 std::vector<ColumnSchema> &out,
+				 yaap::core::TypeRegistry *reg = nullptr);
 bool BuildSeqScanColumns(Oid relid,
 			 const std::vector<ColumnRef> &cols,
 			 Index expected_varno,
 			 std::vector<ColumnSchema> &out,
 			 uint8_t &next_int32_slot,
 			 uint8_t &next_int64_slot,
-			 uint8_t &next_double_slot);
+			 uint8_t &next_double_slot,
+			 yaap::core::TypeRegistry *reg = nullptr);
 dsa_pointer BuildSchemaDescriptorFromColumns(const std::vector<ColumnSchema> &columns, dsa_area *dsa);
 dsa_pointer BuildAggOutputSchemaDescriptor(const std::vector<ColumnRef> &group_cols,
 					 const std::vector<ColumnRef> &available_cols,
@@ -123,6 +107,15 @@ bool BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			  const std::vector<TdcAggKind> &agg_kinds,
 			  const std::vector<int16_t> &agg_numeric_scales,
 			  TupleDataLayout &out);
+bool MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
+				  const yaap::core::TypeRegistry &reg,
+				  uint8_t slot,
+				  int16_t src_attno,
+				  ColumnSchema &out);
+bool MapProjectedExprSchema(const yaap::core::LogicalType &type,
+			 const yaap::core::TypeRegistry &reg,
+			 uint8_t slot,
+			 ColumnSchema &out);
 bool MapProjectedExprSchema(Oid type_oid,
 			 int32 typmod,
 			 int8_t numeric_scale,

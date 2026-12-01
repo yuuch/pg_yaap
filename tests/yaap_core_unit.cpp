@@ -1,0 +1,748 @@
+#include "expression/eval_batch.hpp"
+#include "expression/expr_executor.hpp"
+#include "expression/host_runtime_bridge.hpp"
+#include "functions/function_registry.hpp"
+#include "types/decimal.hpp"
+#include "types/external_type.hpp"
+#include "types/logical_type.hpp"
+
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace yaap::core;
+
+namespace {
+
+static constexpr uint16_t kTestChunkCap = 2048;
+static constexpr size_t kMaxSlots = 32;
+
+struct ConstSlotState {
+	bool is_const = false;
+	bool is_null = false;
+	bool is_wide = false;
+	BatchVectorBank bank = BatchVectorBank::INT64;
+	int32_t i32 = 0;
+	int64_t i64 = 0;
+	NumericWideInt wide = WideIntFromInt64(0);
+	double dbl = 0.0;
+	EvalStringRef str{};
+};
+
+struct DictState {
+	bool active = false;
+	uint8_t src_slot = 0;
+	uint16_t logical_count = 0;
+	std::array<uint16_t, kTestChunkCap> indices{};
+};
+
+class TestEvalBatchArena final : public EvalBatchArena {
+public:
+	uint16_t phys_count = kTestChunkCap;
+	std::vector<char> string_arena;
+
+	struct SlotBufs {
+		std::vector<int32_t> i32;
+		std::vector<int64_t> i64;
+		std::vector<double> dbl;
+		std::vector<EvalStringRef> str;
+		std::vector<uint8_t> nulls;
+		bool has_wide = false;
+		std::vector<NumericWideInt> wide;
+		ConstSlotState c;
+		std::array<DictState, 4> dict{};
+	};
+
+	std::array<SlotBufs, kMaxSlots> slots_{};
+
+	EvalStringRef StoreStringBytes(const char *data, uint32_t len) override
+	{
+		EvalStringRef ref{};
+		ref.len = len;
+		if (len == 0)
+			return ref;
+		if (len <= 8)
+		{
+			ref.offset = kEvalStringInlineOffset;
+			std::memcpy(&ref.prefix, data, len);
+			return ref;
+		}
+		ref.offset = static_cast<uint32_t>(string_arena.size());
+		string_arena.insert(string_arena.end(), data, data + len);
+		std::memcpy(&ref.prefix, data, 8);
+		return ref;
+	}
+
+	const char *StringArenaData() const noexcept override
+	{
+		return string_arena.empty() ? nullptr : string_arena.data();
+	}
+
+	int32_t *EnsureInt32Slot(uint8_t slot) override
+	{
+		auto &v = slots_[slot].i32;
+		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
+		return v.data();
+	}
+	int64_t *EnsureInt64Slot(uint8_t slot) override
+	{
+		auto &v = slots_[slot].i64;
+		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
+		return v.data();
+	}
+	double *EnsureDoubleSlot(uint8_t slot) override
+	{
+		auto &v = slots_[slot].dbl;
+		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0.0);
+		return v.data();
+	}
+	EvalStringRef *EnsureStringSlot(uint8_t slot) override
+	{
+		auto &v = slots_[slot].str;
+		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, EvalStringRef{});
+		return v.data();
+	}
+	uint8_t *EnsureNullsSlot(uint8_t slot) override
+	{
+		auto &v = slots_[slot].nulls;
+		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
+		return v.data();
+	}
+
+	const int32_t *TryInt32Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].i32.empty() ? nullptr : slots_[slot].i32.data();
+	}
+	const int64_t *TryInt64Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].i64.empty() ? nullptr : slots_[slot].i64.data();
+	}
+	const double *TryDoubleSlot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].dbl.empty() ? nullptr : slots_[slot].dbl.data();
+	}
+	const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].str.empty() ? nullptr : slots_[slot].str.data();
+	}
+	const uint8_t *TryNullsSlot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].nulls.empty() ? nullptr : slots_[slot].nulls.data();
+	}
+
+	bool IsConstant(uint8_t slot) const noexcept override { return slots_[slot].c.is_const; }
+	void ClearConstant(uint8_t slot) override { slots_[slot].c = ConstSlotState{}; }
+	void MaterializeConstant(uint8_t slot) override
+	{
+		if (!slots_[slot].c.is_const) return;
+		const ConstSlotState c = slots_[slot].c;
+		uint8_t *nulls = EnsureNullsSlot(slot);
+		std::memset(nulls, c.is_null ? 1 : 0, phys_count);
+		if (!c.is_null)
+		{
+			switch (c.bank)
+			{
+				case BatchVectorBank::INT32:
+					std::fill_n(EnsureInt32Slot(slot), phys_count, c.i32);
+					break;
+				case BatchVectorBank::INT64:
+					if (c.is_wide)
+					{
+						for (uint16_t r = 0; r < phys_count; ++r)
+							SetWide128(slot, r, c.wide);
+					}
+					else
+					{
+						std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
+					}
+					break;
+				case BatchVectorBank::DOUBLE:
+					std::fill_n(EnsureDoubleSlot(slot), phys_count, c.dbl);
+					break;
+				case BatchVectorBank::STRING:
+					std::fill_n(EnsureStringSlot(slot), phys_count, c.str);
+					break;
+			}
+		}
+		slots_[slot].c.is_const = false;
+	}
+	bool ConstantIsNull(uint8_t slot) const noexcept override { return slots_[slot].c.is_null; }
+	int32_t ConstantInt32(uint8_t slot) const noexcept override { return slots_[slot].c.i32; }
+	int64_t ConstantInt64(uint8_t slot) const noexcept override { return slots_[slot].c.i64; }
+	bool ConstantIsWide128(uint8_t slot) const noexcept override { return slots_[slot].c.is_wide; }
+	NumericWideInt ConstantWide128(uint8_t slot) const noexcept override { return slots_[slot].c.wide; }
+	double ConstantDouble(uint8_t slot) const noexcept override { return slots_[slot].c.dbl; }
+	EvalStringRef ConstantString(uint8_t slot) const noexcept override { return slots_[slot].c.str; }
+
+	void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) override
+	{
+		slots_[slot].c = ConstSlotState{};
+		slots_[slot].c.is_const = true;
+		slots_[slot].c.is_null = is_null;
+		slots_[slot].c.bank = BatchVectorBank::INT32;
+		slots_[slot].c.i32 = val;
+	}
+	void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) override
+	{
+		slots_[slot].c = ConstSlotState{};
+		slots_[slot].c.is_const = true;
+		slots_[slot].c.is_null = is_null;
+		slots_[slot].c.bank = BatchVectorBank::INT64;
+		slots_[slot].c.i64 = val;
+	}
+	void SetWide128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
+	{
+		slots_[slot].c = ConstSlotState{};
+		slots_[slot].c.is_const = true;
+		slots_[slot].c.is_null = is_null;
+		slots_[slot].c.is_wide = !is_null;
+		slots_[slot].c.bank = BatchVectorBank::INT64;
+		slots_[slot].c.wide = val;
+	}
+	void SetDoubleConstant(uint8_t slot, double val, bool is_null) override
+	{
+		slots_[slot].c = ConstSlotState{};
+		slots_[slot].c.is_const = true;
+		slots_[slot].c.is_null = is_null;
+		slots_[slot].c.bank = BatchVectorBank::DOUBLE;
+		slots_[slot].c.dbl = val;
+	}
+	void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) override
+	{
+		slots_[slot].c = ConstSlotState{};
+		slots_[slot].c.is_const = true;
+		slots_[slot].c.is_null = is_null;
+		slots_[slot].c.bank = BatchVectorBank::STRING;
+		slots_[slot].c.str = is_null ? EvalStringRef{} : StoreStringBytes(ptr, len);
+	}
+	void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) override
+	{
+		slots_[dst_slot].c = slots_[src_slot].c;
+	}
+
+	bool HasWide128(uint8_t slot) const noexcept override { return slots_[slot].has_wide; }
+	void ClearWide128(uint8_t slot) override
+	{
+		slots_[slot].has_wide = false;
+		slots_[slot].wide.clear();
+	}
+	NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
+	{
+		if (slots_[slot].has_wide)
+			return slots_[slot].wide[row];
+		return WideIntFromInt64(slots_[slot].i64[row]);
+	}
+	void SetWide128(uint8_t slot, uint16_t row, NumericWideInt val) override
+	{
+		if (!slots_[slot].has_wide)
+		{
+			slots_[slot].wide.resize(kTestChunkCap, WideIntFromInt64(0));
+			const int64_t *i64 = TryInt64Slot(slot);
+			if (i64 != nullptr)
+			{
+				for (uint16_t r = 0; r < phys_count; ++r)
+					slots_[slot].wide[r] = WideIntFromInt64(i64[r]);
+			}
+			slots_[slot].has_wide = true;
+		}
+		slots_[slot].wide[row] = val;
+	}
+
+	bool HasDictionary(uint8_t slot, BatchVectorBank bank) const noexcept override
+	{
+		return slots_[slot].dict[static_cast<size_t>(bank)].active;
+	}
+	uint8_t DictionarySourceSlot(uint8_t slot, BatchVectorBank bank) const noexcept override
+	{
+		return slots_[slot].dict[static_cast<size_t>(bank)].src_slot;
+	}
+	const uint16_t *DictionaryIndices(uint8_t slot, BatchVectorBank bank) const noexcept override
+	{
+		return slots_[slot].dict[static_cast<size_t>(bank)].indices.data();
+	}
+	void MaterializeDictionary(uint8_t slot, BatchVectorBank bank) override
+	{
+		auto &d = slots_[slot].dict[static_cast<size_t>(bank)];
+		if (!d.active) return;
+		const uint8_t src = d.src_slot;
+		const uint16_t n = d.logical_count;
+		const uint8_t *sn = EnsureNullsSlot(src);
+		uint8_t *dn = EnsureNullsSlot(slot);
+		for (uint16_t r = 0; r < n; ++r)
+			dn[r] = sn[d.indices[r]];
+		switch (bank)
+		{
+			case BatchVectorBank::INT32:
+			{
+				const int32_t *s = EnsureInt32Slot(src);
+				int32_t *dst = EnsureInt32Slot(slot);
+				for (uint16_t r = 0; r < n; ++r) dst[r] = s[d.indices[r]];
+				break;
+			}
+			case BatchVectorBank::INT64:
+			{
+				const int64_t *s = EnsureInt64Slot(src);
+				int64_t *dst = EnsureInt64Slot(slot);
+				for (uint16_t r = 0; r < n; ++r) dst[r] = s[d.indices[r]];
+				break;
+			}
+			case BatchVectorBank::DOUBLE:
+			{
+				const double *s = EnsureDoubleSlot(src);
+				double *dst = EnsureDoubleSlot(slot);
+				for (uint16_t r = 0; r < n; ++r) dst[r] = s[d.indices[r]];
+				break;
+			}
+			case BatchVectorBank::STRING:
+			{
+				const EvalStringRef *s = EnsureStringSlot(src);
+				EvalStringRef *dst = EnsureStringSlot(slot);
+				for (uint16_t r = 0; r < n; ++r) dst[r] = s[d.indices[r]];
+				break;
+			}
+		}
+		d.active = false;
+	}
+	void SetDictionary(uint8_t slot,
+					   BatchVectorBank bank,
+					   uint8_t source_slot,
+					   const uint16_t *indices,
+					   uint16_t logical_count) override
+	{
+		auto &d = slots_[slot].dict[static_cast<size_t>(bank)];
+		d.active = true;
+		d.src_slot = source_slot;
+		d.logical_count = logical_count;
+		std::memcpy(d.indices.data(), indices, logical_count * sizeof(uint16_t));
+	}
+};
+
+std::string
+ReadStr(const TestEvalBatchArena &arena, const EvalBatch &batch, uint8_t slot, uint16_t row)
+{
+	if (arena.IsConstant(slot))
+	{
+		const EvalStringRef r = arena.ConstantString(slot);
+		return std::string(batch.GetStringPtr(r), r.len);
+	}
+	const EvalStringRef r = arena.TryStringSlot(slot)[row];
+	return std::string(batch.GetStringPtr(r), r.len);
+}
+
+void
+TestTypesAndRegistry()
+{
+	static_assert(sizeof(LogicalType) == 16);
+	static_assert(std::is_trivially_copyable_v<LogicalType>);
+
+	TypeRegistry reg;
+	LogicalType name1 = reg.RegisterExternal(
+		"pg.name", PhysicalType::FIXED_BYTES, 64,
+		kCapPassThroughSafe | kCapByteHashEq | kCapByteOrderable, 0, 0, 19, -1);
+	LogicalType name2 = reg.RegisterExternal(
+		"pg.name", PhysicalType::FIXED_BYTES, 64,
+		kCapPassThroughSafe | kCapByteHashEq | kCapByteOrderable, 0, 0, 19, -1);
+	assert(name1.ext_handle >= 100);
+	assert(name1.ext_handle == name2.ext_handle);
+	assert(name1.physical_type == PhysicalType::FIXED_BYTES);
+	assert(name1.IsPassThroughSafe() && name1.SupportsByteHashEq() && name1.SupportsByteOrder());
+
+	LogicalType jsonb = reg.RegisterExternal(
+		"pg.jsonb", PhysicalType::VAR_BYTES, 0, kCapPassThroughSafe, 0, 0, 3802, -1);
+	assert(jsonb.ext_handle != name1.ext_handle);
+	assert(jsonb.IsPassThroughSafe() && !jsonb.SupportsByteHashEq() && !jsonb.SupportsByteOrder());
+
+	const ExternalTypeDescriptor *desc = reg.Find(jsonb.ext_handle);
+	assert(desc != nullptr && desc->name == "pg.jsonb" && desc->host_type_tag == 3802);
+
+	int64_t r64 = 0;
+	assert(RescaleInt64Constant(1234, 2, 4, r64) && r64 == 123400);
+	assert(FormatWideIntDecimal(WideIntFromInt64(-105), 2) == "-1.05");
+
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	assert(freg.FindBySignature("add_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}) != nullptr);
+	assert(freg.FindBySignature("add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}) != nullptr);
+	assert(freg.FindBySignature("is_null", {LogicalTypeId::INTEGER}) != nullptr);
+	assert(freg.FindBySignature("coalesce", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}) != nullptr);
+}
+
+void
+TestArithmeticAndNanComparisons()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	TestEvalBatchArena arena;
+	arena.phys_count = 4;
+	EvalBatch batch{};
+	batch.physical_count = 4;
+	batch.arena = &arena;
+	EvalCtx ctx{};
+
+	/* 1. Overflow in int32 add_checked */
+	int32_t *a = arena.EnsureInt32Slot(0);
+	uint8_t *an = arena.EnsureNullsSlot(0);
+	(void) an;
+	int32_t *b = arena.EnsureInt32Slot(1);
+	uint8_t *bn = arena.EnsureNullsSlot(1);
+	(void) bn;
+	a[0] = 10; b[0] = 20;
+	a[1] = std::numeric_limits<int32_t>::max(); b[1] = 1;
+	a[2] = -5; b[2] = 5;
+	an[3] = 1; b[3] = 9;
+
+	ExprProgram prog;
+	uint16_t fn_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kAddI32Checked, "add_checked",
+		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+	SerializedExprStep step{};
+	step.kind = StepKind::CALL_SCALAR;
+	step.func_binding_idx = fn_add;
+	step.out = StepOperand{2, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	std::vector<StepOperand> add_args{
+		StepOperand{0, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()},
+		StepOperand{1, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()},
+	};
+	prog.AppendStep(step, &add_args);
+	BoundExprDesc desc{0, 1, 2, 0, 0};
+	prog.exprs.push_back(desc);
+	prog.ResolveBindings();
+
+	bool caught_overflow = false;
+	try
+	{
+		ExprExecutor::Execute(ctx, batch, prog);
+	}
+	catch (const CoreEvalError &e)
+	{
+		assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		caught_overflow = true;
+	}
+	assert(caught_overflow);
+
+	/* 2. IEEE-754 NaN comparisons (NaN == NaN, NaN > 100) under -ffast-math */
+	double *da = arena.EnsureDoubleSlot(3);
+	arena.EnsureNullsSlot(3);
+	double *db = arena.EnsureDoubleSlot(4);
+	arena.EnsureNullsSlot(4);
+	uint64_t qnan_bits = 0x7FF8000000000000ULL;
+	double qnan = 0.0;
+	std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
+	da[0] = qnan; db[0] = qnan;
+	da[1] = qnan; db[1] = 100.0;
+	da[2] = -0.0; db[2] = 0.0;
+	da[3] = 2.5;  db[3] = 3.0;
+
+	ExprProgram cmp_prog;
+	uint16_t fn_eq = cmp_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpF64, "eq",
+		{LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN,
+		static_cast<uint64_t>(CmpKind::EQ)));
+	uint16_t fn_gt = cmp_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpF64, "gt",
+		{LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN,
+		static_cast<uint64_t>(CmpKind::GT)));
+	std::vector<StepOperand> dargs{
+		StepOperand{3, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()},
+		StepOperand{4, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()},
+	};
+	SerializedExprStep ceq{};
+	ceq.kind = StepKind::CALL_SCALAR;
+	ceq.func_binding_idx = fn_eq;
+	ceq.op_param = static_cast<uint64_t>(CmpKind::EQ);
+	ceq.out = StepOperand{5, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+	cmp_prog.AppendStep(ceq, &dargs);
+	SerializedExprStep cgt = ceq;
+	cgt.func_binding_idx = fn_gt;
+	cgt.op_param = static_cast<uint64_t>(CmpKind::GT);
+	cgt.out = StepOperand{6, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+	cmp_prog.AppendStep(cgt, &dargs);
+	cmp_prog.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+	cmp_prog.exprs.push_back(BoundExprDesc{1, 1, 6, 0, 0});
+	cmp_prog.ResolveBindings();
+	ExprExecutor::Execute(ctx, batch, cmp_prog);
+
+	const int32_t *eq_out = arena.TryInt32Slot(5);
+	const int32_t *gt_out = arena.TryInt32Slot(6);
+	assert(eq_out[0] == 1 && gt_out[0] == 0);  /* NaN == NaN */
+	assert(eq_out[1] == 0 && gt_out[1] == 1);  /* NaN > 100.0 */
+	assert(eq_out[2] == 1 && gt_out[2] == 0);  /* -0.0 == 0.0 */
+	assert(eq_out[3] == 0 && gt_out[3] == 0);  /* 2.5 < 3.0 */
+}
+
+void
+TestDatetimeCastsAndStrings()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	TestEvalBatchArena arena;
+	arena.phys_count = 3;
+	EvalBatch batch{};
+	batch.physical_count = 3;
+	batch.arena = &arena;
+	EvalCtx ctx{};
+
+	/* PG date 0 == 2000-01-01 (Saturday), 1970-01-01 -> unix epoch 0 on 1970-01-01 */
+	int32_t *dates = arena.EnsureInt32Slot(0);
+	arena.EnsureNullsSlot(0);
+	dates[0] = 0;       /* 2000-01-01 (Saturday = dow 6, doy 1) */
+	dates[1] = 366;     /* 2001-01-01 (2000 was leap year!) */
+	dates[2] = -10957;  /* 1970-01-01 -> epoch 0 */
+
+	ExprProgram prog;
+	uint16_t fn_yr = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kExtractDateField, "extract_date",
+		{LogicalTypeId::DATE}, LogicalTypeId::BIGINT,
+		static_cast<uint64_t>(DatetimeField::YEAR)));
+	uint16_t fn_ep = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kExtractDateField, "extract_date",
+		{LogicalTypeId::DATE}, LogicalTypeId::BIGINT,
+		static_cast<uint64_t>(DatetimeField::EPOCH)));
+	std::vector<StepOperand> dargs{StepOperand{0, BatchVectorBank::INT32, 0, 0, LogicalType::Date()}};
+
+	SerializedExprStep s1{};
+	s1.kind = StepKind::CALL_SCALAR;
+	s1.func_binding_idx = fn_yr;
+	s1.op_param = static_cast<uint64_t>(DatetimeField::YEAR);
+	s1.out = StepOperand{1, BatchVectorBank::INT64, 0, 0, LogicalType::Bigint()};
+	prog.AppendStep(s1, &dargs);
+
+	SerializedExprStep s2 = s1;
+	s2.func_binding_idx = fn_ep;
+	s2.op_param = static_cast<uint64_t>(DatetimeField::EPOCH);
+	s2.out = StepOperand{2, BatchVectorBank::INT64, 0, 0, LogicalType::Bigint()};
+	prog.AppendStep(s2, &dargs);
+
+	prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+	prog.exprs.push_back(BoundExprDesc{1, 1, 2, 0, 0});
+	prog.ResolveBindings();
+	ExprExecutor::Execute(ctx, batch, prog);
+
+	const int64_t *yrs = arena.TryInt64Slot(1);
+	const int64_t *eps = arena.TryInt64Slot(2);
+	assert(yrs[0] == 2000);
+	assert(yrs[1] == 2001);
+	assert(yrs[2] == 1970 && eps[2] == 0);
+
+	/* Cast decimal(2) -> integer (PG half-away-from-zero: 1.50->2, -1.50->-2, 2.49->2) */
+	int64_t *dec = arena.EnsureInt64Slot(3);
+	arena.EnsureNullsSlot(3);
+	dec[0] = 150;
+	dec[1] = -150;
+	dec[2] = 249;
+
+	ExprProgram cprog;
+	uint16_t fn_d2i = cprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCastDecToInt, "cast",
+		{LogicalTypeId::DECIMAL}, LogicalTypeId::INTEGER));
+	std::vector<StepOperand> cargs{StepOperand{3, BatchVectorBank::INT64, 0, 0, LogicalType::Decimal(10, 2)}};
+	SerializedExprStep sc{};
+	sc.kind = StepKind::CALL_SCALAR;
+	sc.func_binding_idx = fn_d2i;
+	sc.out = StepOperand{4, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	cprog.AppendStep(sc, &cargs);
+
+	/* Cast int64 -> string */
+	uint16_t fn_i2s = cprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCastIntToStr, "cast",
+		{LogicalTypeId::BIGINT}, LogicalTypeId::VARCHAR));
+	std::vector<StepOperand> iargs{StepOperand{1, BatchVectorBank::INT64, 0, 0, LogicalType::Bigint()}};
+	SerializedExprStep si{};
+	si.kind = StepKind::CALL_SCALAR;
+	si.func_binding_idx = fn_i2s;
+	si.out = StepOperand{5, BatchVectorBank::STRING, 0, 0, LogicalType::Varchar()};
+	cprog.AppendStep(si, &iargs);
+
+	cprog.exprs.push_back(BoundExprDesc{0, 1, 4, 0, 0});
+	cprog.exprs.push_back(BoundExprDesc{1, 1, 5, 0, 0});
+	cprog.ResolveBindings();
+	ExprExecutor::Execute(ctx, batch, cprog);
+
+	const int32_t *iout = arena.TryInt32Slot(4);
+	assert(iout[0] == 2 && iout[1] == -2 && iout[2] == 2);
+	assert(ReadStr(arena, batch, 5, 0) == "2000");
+	assert(ReadStr(arena, batch, 5, 2) == "1970");
+}
+
+void
+TestMaskedCaseShortCircuit()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	TestEvalBatchArena arena;
+	arena.phys_count = 4;
+	EvalBatch batch{};
+	batch.physical_count = 4;
+	batch.arena = &arena;
+	EvalCtx ctx{};
+
+	/* cond_col (slot 0): [2, 0, NULL, 5] */
+	int32_t *c = arena.EnsureInt32Slot(0);
+	uint8_t *cn = arena.EnsureNullsSlot(0);
+	c[0] = 2; c[1] = 0; cn[2] = 1; c[3] = 5;
+
+	/* Query expression: CASE WHEN c > 0 THEN 100 / c ELSE -1 END
+	 * Div-by-zero on row 1 (c=0) MUST NOT execute because MASK_CASE_THEN masks it out! */
+	ExprProgram prog;
+	uint16_t fn_gt = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI32, "gt",
+		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::BOOLEAN,
+		static_cast<uint64_t>(CmpKind::GT)));
+	uint16_t fn_div = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kDivI32Checked, "divide_checked",
+		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+
+	StepOperand op_c{0, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	StepOperand op_zero{1, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	StepOperand op_cond{2, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+	StepOperand op_100{3, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	StepOperand op_div{4, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	StepOperand op_m1{5, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+	StepOperand op_out{6, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+
+	/* step 0: MASK_CASE_BEGIN -> out slot 6 */
+	SerializedExprStep s0{};
+	s0.kind = StepKind::MASK_CASE_BEGIN;
+	s0.out = op_out;
+	prog.AppendStep(s0);
+
+	/* step 1: op_zero = 0 */
+	SerializedExprStep s1{};
+	s1.kind = StepKind::CONST_INT32;
+	s1.op_param = 0;
+	s1.out = op_zero;
+	prog.AppendStep(s1);
+
+	/* step 2: op_cond = (op_c > 0) */
+	SerializedExprStep s2{};
+	s2.kind = StepKind::CALL_SCALAR;
+	s2.func_binding_idx = fn_gt;
+	s2.op_param = static_cast<uint64_t>(CmpKind::GT);
+	s2.out = op_cond;
+	std::vector<StepOperand> gt_args{op_c, op_zero};
+	prog.AppendStep(s2, &gt_args);
+
+	/* step 3: MASK_CASE_THEN(cond=op_cond, skip_offset=3 steps -> jump to step 6 if taken==0) */
+	SerializedExprStep s3{};
+	s3.kind = StepKind::MASK_CASE_THEN;
+	s3.op_param = 3;  /* skip s4, s5, s6 */
+	s3.out = op_out;
+	std::vector<StepOperand> then_args{op_cond};
+	prog.AppendStep(s3, &then_args);
+
+	/* step 4: op_100 = 100 */
+	SerializedExprStep s4{};
+	s4.kind = StepKind::CONST_INT32;
+	s4.op_param = 100;
+	s4.out = op_100;
+	prog.AppendStep(s4);
+
+	/* step 5: op_div = 100 / op_c */
+	SerializedExprStep s5{};
+	s5.kind = StepKind::CALL_SCALAR;
+	s5.func_binding_idx = fn_div;
+	s5.out = op_div;
+	std::vector<StepOperand> div_args{op_100, op_c};
+	prog.AppendStep(s5, &div_args);
+
+	/* step 6: MASK_CASE_COMMIT_BRANCH(val=op_div) -> out */
+	SerializedExprStep s6{};
+	s6.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
+	s6.op_param = 2;  /* if remaining==0 skip ELSE steps s7, s8 */
+	s6.out = op_out;
+	std::vector<StepOperand> commit_args{op_div};
+	prog.AppendStep(s6, &commit_args);
+
+	/* step 7: op_m1 = -1 */
+	SerializedExprStep s7{};
+	s7.kind = StepKind::CONST_INT32;
+	s7.op_param = static_cast<uint64_t>(static_cast<int64_t>(-1));
+	s7.out = op_m1;
+	prog.AppendStep(s7);
+
+	/* step 8: MASK_CASE_COMMIT_BRANCH(val=op_m1) -> out */
+	SerializedExprStep s8{};
+	s8.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
+	s8.op_param = 0;
+	s8.out = op_out;
+	std::vector<StepOperand> else_args{op_m1};
+	prog.AppendStep(s8, &else_args);
+
+	/* step 9: MASK_CASE_END */
+	SerializedExprStep s9{};
+	s9.kind = StepKind::MASK_CASE_END;
+	s9.out = op_out;
+	prog.AppendStep(s9);
+
+	prog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(prog.steps.size()), op_out.slot, 0, 0});
+	prog.ResolveBindings();
+	ExprExecutor::Execute(ctx, batch, prog);
+
+	const int32_t *out = arena.TryInt32Slot(op_out.slot);
+	const uint8_t *on = arena.TryNullsSlot(op_out.slot);
+	assert(on[0] == 0 && out[0] == 50);
+	assert(on[1] == 0 && out[1] == -1);
+	assert(on[2] == 0 && out[2] == -1);
+	assert(on[3] == 0 && out[3] == 20);
+}
+
+void
+TestThreeValuedBoolean()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	TestEvalBatchArena arena;
+	arena.phys_count = 3;
+	EvalBatch batch{};
+	batch.physical_count = 3;
+	batch.arena = &arena;
+	EvalCtx ctx{};
+
+	int32_t *a = arena.EnsureInt32Slot(0);
+	uint8_t *an = arena.EnsureNullsSlot(0);
+	(void) an;
+	int32_t *b = arena.EnsureInt32Slot(1);
+	uint8_t *bn = arena.EnsureNullsSlot(1);
+	(void) bn;
+	/* row0: FALSE AND NULL -> FALSE; row1: TRUE AND NULL -> NULL; row2: TRUE AND TRUE -> TRUE */
+	a[0] = 0; bn[0] = 1;
+	a[1] = 1; bn[1] = 1;
+	a[2] = 1; b[2] = 1;
+
+	ExprProgram prog;
+	uint16_t fn_and = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kBoolAnd, "bool_and",
+		{LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+	SerializedExprStep s{};
+	s.kind = StepKind::CALL_SCALAR;
+	s.func_binding_idx = fn_and;
+	s.out = StepOperand{2, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+	std::vector<StepOperand> args{
+		StepOperand{0, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()},
+		StepOperand{1, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()},
+	};
+	prog.AppendStep(s, &args);
+	prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+	prog.ResolveBindings();
+	ExprExecutor::Execute(ctx, batch, prog);
+
+	const int32_t *out = arena.TryInt32Slot(2);
+	const uint8_t *on = arena.TryNullsSlot(2);
+	assert(on[0] == 0 && out[0] == 0);
+	assert(on[1] == 1);
+	assert(on[2] == 0 && out[2] == 1);
+}
+
+}  // namespace
+
+int
+main()
+{
+	TestTypesAndRegistry();
+	TestArithmeticAndNanComparisons();
+	TestDatetimeCastsAndStrings();
+	TestMaskedCaseShortCircuit();
+	TestThreeValuedBoolean();
+	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
+	return 0;
+}

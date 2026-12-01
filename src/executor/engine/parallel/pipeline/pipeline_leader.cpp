@@ -771,6 +771,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 */
 		SignalShutdownAndWait(cleanup);
 		ReleaseOperatorsAtQueryEnd(leader_ctx, *bundle);
+		CHECK_FOR_INTERRUPTS();
 
 		{
 			YaapTraceScoped emit_scope(
@@ -793,6 +794,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		YaapTraceEnd(&query_trace_scope);
 		YaapTraceCollectAndExport(control, dsa, true);
 
+		CHECK_FOR_INTERRUPTS();
 		DestroyRuntimeDsm(state);
 		state->parallel_scheduler = nullptr;
 		return true;

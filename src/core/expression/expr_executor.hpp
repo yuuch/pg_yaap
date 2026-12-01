@@ -1,0 +1,124 @@
+#pragma once
+
+#include "expression/eval_batch.hpp"
+#include "expression/host_runtime_bridge.hpp"
+#include "functions/bound_function.hpp"
+#include "functions/function_signature.hpp"
+#include "functions/scalar_function.hpp"
+#include "types/logical_type.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
+namespace yaap::core {
+
+static constexpr uint8_t kExprStepInlineArgs = 3;
+
+struct StepOperand {
+	uint8_t slot = 0;
+	BatchVectorBank bank = BatchVectorBank::INT64;
+	uint8_t flags = 0;
+	uint8_t _pad = 0;
+	LogicalType type{};
+};
+
+static_assert(sizeof(StepOperand) == 20, "StepOperand must stay compact");
+static_assert(std::is_trivially_copyable_v<StepOperand>);
+
+enum class StepKind : uint8_t {
+	CONST_INT32 = 0,
+	CONST_INT64 = 1,
+	CONST_WIDE128 = 2,
+	CONST_DOUBLE = 3,
+	CONST_BYTES = 4,
+	CONST_NULL = 5,
+	COPY_SLOT = 6,
+	CALL_SCALAR = 7,
+	MASK_CASE_BEGIN = 8,
+	MASK_CASE_THEN = 9,
+	MASK_CASE_COMMIT_BRANCH = 10,
+	MASK_CASE_END = 11,
+	MASK_COALESCE_COMMIT = 12,
+};
+
+struct SerializedFunctionBinding {
+	FunctionProviderKind provider = FunctionProviderKind::NATIVE;
+	NativeKernelId native_kernel_id = NativeKernelId::kNone;
+	uint8_t _pad0 = 0;
+	uint32_t host_payload_offset = 0;
+	uint32_t host_payload_len = 0;
+	uint32_t sig_name_offset = 0;
+	uint32_t sig_name_len = 0;
+	LogicalTypeId sig_return_type = LogicalTypeId::INVALID;
+	FunctionProperties properties{};
+	uint8_t sig_n_args = 0;
+	LogicalTypeId sig_arg_types[kSigMaxInlineArgs]{};
+	uint64_t op_param = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<SerializedFunctionBinding>);
+
+struct SerializedExprStep {
+	StepKind kind = StepKind::CONST_NULL;
+	uint8_t n_args = 0;
+	uint16_t func_binding_idx = 0;
+	StepOperand inline_args[kExprStepInlineArgs]{};
+	uint16_t extra_args_offset = 0;
+	uint16_t _pad0 = 0;
+	StepOperand out{};
+	uint32_t const_offset = 0;
+	uint32_t const_len = 0;
+	uint64_t op_param = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<SerializedExprStep>);
+
+struct BoundExprDesc {
+	uint16_t first_step_idx = 0;
+	uint16_t n_steps = 0;
+	uint8_t output_slot = 0;
+	int8_t output_scale = 0;
+	uint16_t _pad0 = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<BoundExprDesc>);
+
+struct ExprProgram {
+	std::vector<BoundExprDesc> exprs;
+	std::vector<SerializedExprStep> steps;
+	std::vector<StepOperand> extra_args;
+	std::vector<char> const_bytes;
+	std::vector<SerializedFunctionBinding> func_bindings;
+	std::vector<uint8_t> host_func_blob;
+
+	/* Process-local resolved targets (never serialized across DSM/DSA). */
+	std::vector<const ScalarFunction *> resolved_funcs;
+	std::vector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
+
+	const StepOperand &GetArg(const SerializedExprStep &step, uint8_t idx) const noexcept
+	{
+		return (idx < kExprStepInlineArgs)
+			? step.inline_args[idx]
+			: extra_args[static_cast<size_t>(step.extra_args_offset) + (idx - kExprStepInlineArgs)];
+	}
+
+	uint16_t AddFuncBinding(const BoundFunction &fn);
+	void AppendStep(SerializedExprStep step, const std::vector<StepOperand> *all_args = nullptr);
+	uint32_t AppendConstBytes(const void *data, uint32_t len);
+	void ResolveBindings(const HostRuntimeBridge *bridge = nullptr, void *bind_mcxt = nullptr);
+	void ClearResolvedBindings() noexcept;
+};
+
+class ExprExecutor {
+public:
+	static void Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program);
+	static void ExecuteRange(EvalCtx &ctx,
+							 EvalBatch &batch,
+							 const ExprProgram &program,
+							 uint16_t first_step,
+							 uint16_t n_steps);
+};
+
+}  // namespace yaap::core

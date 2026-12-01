@@ -5,6 +5,7 @@ extern "C" {
 #include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "utils/elog.h"
+#include "utils/varlena.h"
 }
 
 #include <algorithm>
@@ -197,12 +198,44 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 }
 
 static inline int
+CompareSortStrings(const char *lhs_ptr,
+				   uint32_t lhs_len,
+				   const char *rhs_ptr,
+				   uint32_t rhs_len,
+				   Oid pg_type_oid,
+				   Oid collation_oid)
+{
+	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
+	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
+	if (pg_type_oid == BPCHAROID)
+	{
+		while (lhs_len > 0 && lptr[lhs_len - 1] == ' ')
+			--lhs_len;
+		while (rhs_len > 0 && rptr[rhs_len - 1] == ' ')
+			--rhs_len;
+	}
+	if (OidIsValid(collation_oid))
+	{
+		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
+								 rptr, static_cast<int>(rhs_len),
+								 collation_oid);
+		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+	}
+	const uint32_t min_len = std::min(lhs_len, rhs_len);
+	int cmp = min_len > 0 ? std::memcmp(lptr, rptr, min_len) : 0;
+	if (cmp != 0)
+		return cmp < 0 ? -1 : 1;
+	return (lhs_len < rhs_len) ? -1 : (lhs_len > rhs_len ? 1 : 0);
+}
+
+static inline int
 CompareTdcColumn(const TupleDataLayout *layout,
                  uint16_t col_idx,
                  const WindowRowPtr &a,
                  const WindowRowPtr &b,
                  bool asc,
-                 bool nulls_first)
+                 bool nulls_first,
+                 Oid collation_oid = InvalidOid)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, a.row, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, b.row, col_idx);
@@ -261,10 +294,7 @@ CompareTdcColumn(const TupleDataLayout *layout,
 			std::memcpy(&rb, b.row + col.offset, sizeof(rb));
 			const char *pa = VecStringRefDataPtr(ra, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(a.tdc)));
 			const char *pb = VecStringRefDataPtr(rb, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(b.tdc)));
-			const uint32_t min_len = std::min(ra.len, rb.len);
-			cmp = min_len > 0 ? std::memcmp(pa, pb, min_len) : 0;
-			if (cmp == 0)
-				cmp = (ra.len < rb.len) ? -1 : (ra.len > rb.len ? 1 : 0);
+			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.pg_type_oid, collation_oid);
 			break;
 		}
 	}
@@ -296,7 +326,8 @@ SameOrderKeys(const TupleDataLayout *layout,
 	for (uint16_t k = 0; k < n_order_keys; ++k)
 	{
 		if (CompareTdcColumn(layout, order_keys[k].col_idx, a, b,
-				order_keys[k].asc, order_keys[k].nulls_first) != 0)
+				order_keys[k].asc, order_keys[k].nulls_first,
+				order_keys[k].collation_oid) != 0)
 			return false;
 	}
 	return true;
@@ -896,7 +927,8 @@ CompareLocalColumn(const TupleDataLayout *layout,
                    const uint8_t *row_b,
                    const char *heap_b,
                    bool asc,
-                   bool nulls_first)
+                   bool nulls_first,
+                   Oid collation_oid = InvalidOid)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, row_b, col_idx);
@@ -955,10 +987,7 @@ CompareLocalColumn(const TupleDataLayout *layout,
 			std::memcpy(&rb, row_b + col.offset, sizeof(rb));
 			const char *pa = VecStringRefDataPtr(ra, heap_a);
 			const char *pb = VecStringRefDataPtr(rb, heap_b);
-			const uint32_t min_len = std::min(ra.len, rb.len);
-			cmp = min_len > 0 ? std::memcmp(pa, pb, min_len) : 0;
-			if (cmp == 0)
-				cmp = (ra.len < rb.len) ? -1 : (ra.len > rb.len ? 1 : 0);
+			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.pg_type_oid, collation_oid);
 			break;
 		}
 	}
@@ -1078,7 +1107,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		for (uint16_t k = 0; k < n_order_keys; ++k)
 		{
 			const SortKeyDesc &sk = order_keys[k];
-			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first);
+			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid);
 			if (c != 0)
 				return c < 0;
 		}
@@ -1099,7 +1128,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		for (uint16_t k = 0; k < n_order_keys; ++k)
 		{
 			const SortKeyDesc &sk = order_keys[k];
-			if (CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first) != 0)
+			if (CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid) != 0)
 				return false;
 		}
 		return true;
@@ -1806,7 +1835,7 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						for (uint16_t k = 0; k < global.n_order_keys; ++k)
 						{
 							const SortKeyDesc &sk = global.order_keys[k];
-							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first);
+							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first, sk.collation_oid);
 							if (c != 0) return c < 0;
 						}
 						return a.seq < b.seq;

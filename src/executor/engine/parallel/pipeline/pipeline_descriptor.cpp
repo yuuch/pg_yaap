@@ -86,38 +86,23 @@ SerializeAggFuncVector(const PgVector<AggFuncDesc> &values,
 	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(AggFuncDesc) * values.size());
 }
 
+template <typename T, typename CountT>
 static void
-SerializeProjectExprVector(const PgVector<ProjectExprDesc> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
+SerializePodVector(const std::vector<T> &values,
+				   dsa_area *dsa,
+				   dsa_pointer *out_dp,
+				   CountT *out_count)
 {
-	*out_count = static_cast<uint16_t>(values.size());
+	static_assert(std::is_trivially_copyable_v<T>);
+	*out_count = static_cast<CountT>(values.size());
 	if (values.empty())
 	{
 		*out_dp = InvalidDsaPointer;
 		return;
 	}
 
-	*out_dp = dsa_allocate0(dsa, sizeof(ProjectExprDesc) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(ProjectExprDesc) * values.size());
-}
-
-static void
-SerializeProjectStepVector(const PgVector<ProjectStep> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(ProjectStep) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(ProjectStep) * values.size());
+	*out_dp = dsa_allocate0(dsa, sizeof(T) * values.size());
+	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(T) * values.size());
 }
 
 static void
@@ -345,14 +330,21 @@ EmitProjection(const PhysicalProjection &op, OpDescriptor &out, dsa_area *dsa)
 {
 	out.kind = OpKind::PROJECTION;
 	out.n_children = 0;
+	const auto &prog = op.program();
 	out.body.project.input_schema = op.input_schema_dp();
 	out.body.project.output_schema = op.output_schema_dp();
-	SerializeProjectExprVector(op.expr_descs(), dsa,
+	SerializePodVector(prog.exprs, dsa,
 		&out.body.project.expr_descs, &out.body.project.n_exprs);
-	SerializeProjectStepVector(op.steps(), dsa,
-		&out.body.project.steps, &out.body.project.n_steps_total);
-	SerializeCharVector(op.string_consts(), dsa,
-		&out.body.project.string_consts, &out.body.project.string_const_bytes);
+	SerializePodVector(prog.steps, dsa,
+		&out.body.project.steps, &out.body.project.n_steps);
+	SerializePodVector(prog.extra_args, dsa,
+		&out.body.project.extra_args, &out.body.project.n_extra_args);
+	SerializePodVector(prog.const_bytes, dsa,
+		&out.body.project.const_bytes, &out.body.project.const_bytes_len);
+	SerializePodVector(prog.func_bindings, dsa,
+		&out.body.project.func_bindings, &out.body.project.n_func_bindings);
+	SerializePodVector(prog.host_func_blob, dsa,
+		&out.body.project.host_func_blob, &out.body.project.host_func_blob_len);
 }
 
 static void
@@ -577,37 +569,27 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 
 		case OpKind::PROJECTION:
 		{
-			PgVector<ProjectExprDesc> expr_descs;
-			if (op.body.project.n_exprs > 0 && DsaPointerIsValid(op.body.project.expr_descs))
-			{
-				auto *exprs = static_cast<ProjectExprDesc *>(dsa_get_address(ctx.dsa, op.body.project.expr_descs));
-				expr_descs.assign(exprs, exprs + op.body.project.n_exprs);
-			}
-
-			PgVector<ProjectStep> steps;
-			if (op.body.project.n_steps_total > 0 && DsaPointerIsValid(op.body.project.steps))
-			{
-				auto *step_ptr = static_cast<ProjectStep *>(dsa_get_address(ctx.dsa, op.body.project.steps));
-				steps.assign(step_ptr, step_ptr + op.body.project.n_steps_total);
-			}
-
-			PgVector<char> string_consts;
-			if (op.body.project.string_const_bytes > 0 && DsaPointerIsValid(op.body.project.string_consts))
-			{
-				auto *str_ptr = static_cast<char *>(dsa_get_address(ctx.dsa, op.body.project.string_consts));
-				string_consts.assign(str_ptr, str_ptr + op.body.project.string_const_bytes);
-			}
+			yaap::core::ExprProgram prog;
+			auto load_vec = [&](dsa_pointer dp, auto &vec, size_t count) {
+				using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+				if (count > 0 && DsaPointerIsValid(dp))
+				{
+					const auto *ptr = static_cast<const ElemT *>(dsa_get_address(ctx.dsa, dp));
+					vec.assign(ptr, ptr + count);
+				}
+			};
+			load_vec(op.body.project.expr_descs, prog.exprs, op.body.project.n_exprs);
+			load_vec(op.body.project.steps, prog.steps, op.body.project.n_steps);
+			load_vec(op.body.project.extra_args, prog.extra_args, op.body.project.n_extra_args);
+			load_vec(op.body.project.const_bytes, prog.const_bytes, op.body.project.const_bytes_len);
+			load_vec(op.body.project.func_bindings, prog.func_bindings, op.body.project.n_func_bindings);
+			load_vec(op.body.project.host_func_blob, prog.host_func_blob, op.body.project.host_func_blob_len);
 
 			return std::make_unique<PhysicalProjection>(
 				op.body.project.input_schema,
 				op.body.project.output_schema,
-				std::move(expr_descs),
-				std::move(steps),
-				op.body.project.expr_descs,
-				op.body.project.steps,
-				const_cast<OpDescriptor *>(&op),
-				std::move(string_consts),
-				op.body.project.string_consts);
+				std::move(prog),
+				const_cast<OpDescriptor *>(&op));
 		}
 
 		case OpKind::HASH_JOIN:

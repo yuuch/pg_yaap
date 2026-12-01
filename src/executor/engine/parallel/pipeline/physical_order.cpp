@@ -266,7 +266,9 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
   Oid lt, gt;
   get_sort_group_operators(type, true, false, true, &lt, nullptr, &gt, nullptr);
   operators[k] = keys == nullptr || keys[k].asc ? lt : gt;
-  collations[k] = type == TEXTOID ? C_COLLATION_OID : InvalidOid;
+  collations[k] = type == TEXTOID
+   ? ((keys != nullptr && OidIsValid(keys[k].collation_oid)) ? keys[k].collation_oid : C_COLLATION_OID)
+   : InvalidOid;
   nulls_first[k] = keys != nullptr && keys[k].nulls_first;
  }
  TupleDescInitEntry(s.desc, nkeys + 1, nullptr, BYTEAOID, -1, 0);
@@ -311,7 +313,13 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
    case TdcColumnKind::STRING_REF: {
     VecStringRef ref; memcpy(&ref, value, sizeof(ref));
     const char *ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
-    s.slot->tts_values[k] = PointerGetDatum(cstring_to_text_with_len(ptr != nullptr ? ptr : "", ref.len)); break;
+    uint32_t out_len = ref.len;
+    if (col.pg_type_oid == BPCHAROID && ptr != nullptr)
+    {
+     while (out_len > 0 && ptr[out_len - 1] == ' ')
+      --out_len;
+    }
+    s.slot->tts_values[k] = PointerGetDatum(cstring_to_text_with_len(ptr != nullptr ? ptr : "", out_len)); break;
    }
   }
  }

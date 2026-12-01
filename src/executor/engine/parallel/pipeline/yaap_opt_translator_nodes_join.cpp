@@ -388,6 +388,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			size_t cond_idx;
 			const Expression *expr;
 			yaap::ColumnBinding binding{};
+			yaap::core::LogicalType type{};
 		};
 		struct RewriteEntry {
 			size_t cond_idx;
@@ -463,70 +464,43 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			return;
 
 		uint32_t synth_seq = 0;
+		const auto &reg = CurrentTypeRegistry();
 		auto apply_side = [&](OptimizerNodeTranslation &side, std::vector<PendingSideExpr> &pending) -> bool {
 			if (pending.empty())
 				return true;
 			uint8_t next_slot = NextFreeSlot(side.schema);
-			std::vector<ProjectStep> steps;
-			std::vector<ProjectExprDesc> exprs;
-			std::vector<char> string_consts;
+			yaap::core::ExprProgram prog;
 			std::vector<ColumnRef> new_cols = side.cols;
 			std::vector<ColumnSchema> new_schema = side.schema;
 			std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
 			for (PendingSideExpr &p : pending)
 			{
-				Oid type_oid = InvalidOid;
-				int32 typmod = -1;
-				int8_t result_scale = 0;
-				if (!InferProjectionExprSchema(p.expr, side.cols, side.schema, type_oid, typmod, result_scale))
-					return false;
-				const uint16_t first_step = static_cast<uint16_t>(steps.size());
-				uint8_t result_slot = 0;
-				if (!LowerOptimizerExpr(p.expr, steps, next_slot, side.cols, side.schema, nullptr,
-										result_scale, result_slot, false, &string_consts))
+				ExprCompileResult comp_res{};
+				if (!CompileOptimizerExpr(p.expr, prog, next_slot, &side.outputs,
+										  side.cols, side.schema, nullptr,
+										  comp_res, false, false))
 					return false;
 				ColumnSchema mapped{};
-				if (!MapProjectedExprSchema(type_oid, typmod, result_scale, result_slot, mapped))
+				if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 					return false;
-				mapped.src_attno = static_cast<int16_t>(result_slot + 1);
-				if (steps.size() > first_step)
-				{
-					exprs.push_back(ProjectExprDesc{
-						first_step,
-						static_cast<uint16_t>(steps.size() - first_step),
-						result_slot,
-						0,
-						0});
-				}
+				mapped.src_attno = static_cast<int16_t>(comp_res.slot + 1);
 				yaap::ColumnBinding binding{yaap::TableIndex{kSyntheticJoinKeyTableBase + synth_seq++}, yaap::ProjectionIndex{0}};
 				p.binding = binding;
+				p.type = comp_res.type;
 				new_cols.push_back(BindingToColumnRef(binding));
 				new_schema.push_back(mapped);
-				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", type_oid, typmod});
+				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", comp_res.type});
 			}
-			if (!exprs.empty())
+			if (!prog.exprs.empty())
 			{
 				dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
 				dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-				dsa_pointer exprs_dp = BuildFilterArray(state->runtime_dsa, exprs.data(), sizeof(ProjectExprDesc), exprs.size());
-				dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, steps.data(), sizeof(ProjectStep), steps.size());
-				dsa_pointer sc_dp = string_consts.empty() ? InvalidDsaPointer
-					: BuildFilterArray(state->runtime_dsa, string_consts.data(), sizeof(char), string_consts.size());
-				if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp) ||
-					!DsaPointerIsValid(exprs_dp) || !DsaPointerIsValid(steps_dp))
+				if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
 					return false;
-				PgVector<char> sc_vec(PgMemoryContextAllocator<char>(state->context));
-				sc_vec.assign(string_consts.begin(), string_consts.end());
 				auto proj = std::make_unique<PipelineProjection>(
 					in_schema_dp,
 					out_schema_dp,
-					PgVector<ProjectExprDesc>(exprs.begin(), exprs.end(), PgMemoryContextAllocator<ProjectExprDesc>(state->context)),
-					PgVector<ProjectStep>(steps.begin(), steps.end(), PgMemoryContextAllocator<ProjectStep>(state->context)),
-					exprs_dp,
-					steps_dp,
-					nullptr,
-					std::move(sc_vec),
-					sc_dp);
+					std::move(prog));
 				proj->AddChild(std::move(side.op));
 				side.op = std::move(proj);
 			}
@@ -538,20 +512,42 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 
 		if (!apply_side(left_child, left_pending) || !apply_side(right_child, right_pending))
 			return;
+		auto resolve_binding_type = [](const OptimizerNodeTranslation &side,
+									   const yaap::ColumnBinding &b) -> yaap::core::LogicalType {
+			for (const auto &oc : side.outputs)
+			{
+				if (oc.binding.table_index.index == b.table_index.index &&
+					oc.binding.column_index.index == b.column_index.index &&
+					oc.logical_type.IsValid())
+					return oc.logical_type;
+			}
+			ColumnRef ref{};
+			const ColumnSchema *cs = nullptr;
+			if (LookupBindingColumn(b, side.cols, side.schema, ref, cs) && cs != nullptr)
+				return SchemaLogicalType(*cs);
+			return yaap::core::LogicalType::Invalid();
+		};
 		for (const RewriteEntry &entry : entries)
 		{
 			yaap::ColumnBinding lb = entry.has_left_synth ? left_pending[entry.left_synth_idx].binding : entry.left_direct_binding;
 			yaap::ColumnBinding rb = entry.has_right_synth ? right_pending[entry.right_synth_idx].binding : entry.right_direct_binding;
-			auto eq = std::make_unique<BoundFunctionExpression>("=", 0);
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "expr_key", "lhs"));
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "expr_key", "rhs"));
+			yaap::core::LogicalType lhs_lt = entry.has_left_synth
+				? left_pending[entry.left_synth_idx].type
+				: resolve_binding_type(left_child, lb);
+			yaap::core::LogicalType rhs_lt = entry.has_right_synth
+				? right_pending[entry.right_synth_idx].type
+				: resolve_binding_type(right_child, rb);
+			auto eq = std::make_unique<BoundFunctionExpression>("=");
+			eq->return_type = yaap::core::LogicalType::Boolean();
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "expr_key", "lhs", lhs_lt));
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "expr_key", "rhs", rhs_lt));
 			rewritten_join_conditions[entry.cond_idx] = eq.get();
 			synthetic_eq_exprs.push_back(std::move(eq));
 		}
 	};
 	materialize_expr_equi_keys();
 
-	/* Widen INT32_INT4 / INT32_DATE join keys to INT64_INT8 when the matching
+	/* Widen INT32_INT4 / INT32_DATE / INT32_CHAR join keys to INT64_INT8 when the matching
 	 * key on the opposite side is INT64_INT8 (e.g., MIN(EventDate) = EventDate). */
 	auto widen_int32_join_keys = [&]() {
 		std::vector<size_t> widen_left_indices;
@@ -562,7 +558,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 			{
 				const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-				if (conj->bool_expr_type == AND_EXPR)
+				if (conj->bool_expr_type == yaap::CONJ_AND)
 					for (const auto &ch : conj->children)
 						scan_eq(ch.get());
 				return;
@@ -593,9 +589,17 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			auto is_int32_widenable = [](const ColumnSchema *a, const ColumnSchema *b) {
 				if (b->decode_kind != ColumnDecodeKind::INT64_INT8)
 					return false;
-				if (a->decode_kind == ColumnDecodeKind::INT32_DATE && b->type_oid == DATEOID)
+				const bool b_is_date =
+					(b->logical_type.id == yaap::core::LogicalTypeId::DATE || b->type_oid == DATEOID);
+				const bool b_is_ts =
+					(b->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP ||
+					 b->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ ||
+					 b->type_oid == TIMESTAMPOID || b->type_oid == TIMESTAMPTZOID);
+				if (a->decode_kind == ColumnDecodeKind::INT32_DATE && b_is_date)
 					return true;
-				if (a->decode_kind == ColumnDecodeKind::INT32_INT4 && b->type_oid != DATEOID && b->type_oid != TIMESTAMPOID)
+				if (a->decode_kind == ColumnDecodeKind::INT32_CHAR && b->logical_type.IsSingleByteChar())
+					return true;
+				if (a->decode_kind == ColumnDecodeKind::INT32_INT4 && !b_is_date && !b_is_ts)
 					return true;
 				return false;
 			};
@@ -627,39 +631,69 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			if (indices.empty())
 				return;
 			uint8_t next_slot = NextFreeSlot(side.schema);
-			std::vector<ProjectStep> steps;
-			std::vector<ProjectExprDesc> exprs;
+			yaap::core::ExprProgram prog;
 			std::vector<ColumnSchema> new_schema = side.schema;
+			const auto &reg = CurrentTypeRegistry();
 			for (size_t idx : indices)
 			{
 				if (next_slot >= kDataChunkMaxSlots)
 					return;
 				const uint8_t dst_slot = next_slot++;
-				const uint16_t first = static_cast<uint16_t>(steps.size());
-				steps.push_back(ProjectStep{ProjectOp::INT32_TO_INT64_VAR, side.schema[idx].chunk_slot, 0, dst_slot, 0});
-				exprs.push_back(ProjectExprDesc{first, 1, dst_slot, 0, 0});
-				new_schema[idx].decode_kind = ColumnDecodeKind::INT64_INT8;
-				new_schema[idx].chunk_slot = dst_slot;
-				if (new_schema[idx].type_oid != DATEOID)
+				const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+				const yaap::core::LogicalType src_lt = SchemaLogicalType(side.schema[idx]);
+				const yaap::core::StepOperand src_op{
+					side.schema[idx].chunk_slot, yaap::core::BatchVectorBank::INT32, 0, 0, src_lt};
+				const bool keep_logical =
+					(src_lt.id == yaap::core::LogicalTypeId::DATE ||
+					 src_lt.IsSingleByteChar());
+				const yaap::core::LogicalType dst_lt = keep_logical
+					? src_lt
+					: yaap::core::LogicalType::Bigint();
+				const yaap::core::StepOperand dst_op{
+					dst_slot, yaap::core::BatchVectorBank::INT64, 0, 0, dst_lt};
+				yaap::core::SerializedExprStep step{};
+				if (src_lt.id == yaap::core::LogicalTypeId::UINTEGER)
 				{
-					new_schema[idx].type_oid = INT8OID;
-					new_schema[idx].typlen = 8;
+					const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+						yaap::core::NativeKernelId::kCastIntToInt,
+						"cast",
+						{yaap::core::LogicalTypeId::UINTEGER},
+						yaap::core::LogicalTypeId::BIGINT);
+					step.kind = yaap::core::StepKind::CALL_SCALAR;
+					step.func_binding_idx = prog.AddFuncBinding(bf);
+					step.out = dst_op;
+					step.op_param = bf.op_param;
+				}
+				else
+				{
+					step.kind = yaap::core::StepKind::COPY_SLOT;
+					step.out = dst_op;
+				}
+				std::vector<yaap::core::StepOperand> args{src_op};
+				prog.AppendStep(step, &args);
+				prog.exprs.push_back(yaap::core::BoundExprDesc{first, 1, dst_slot, 0, 0});
+
+				if (!keep_logical)
+				{
+					ColumnSchema widened_cs{};
+					if (MapLogicalTypeToColumnSchema(
+							dst_lt, reg, dst_slot, new_schema[idx].src_attno, widened_cs))
+						new_schema[idx] = widened_cs;
+				}
+				else
+				{
+					new_schema[idx].decode_kind = ColumnDecodeKind::INT64_INT8;
+					new_schema[idx].chunk_slot = dst_slot;
 				}
 			}
 			dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
 			dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-			dsa_pointer exprs_dp = BuildFilterArray(state->runtime_dsa, exprs.data(), sizeof(ProjectExprDesc), exprs.size());
-			dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, steps.data(), sizeof(ProjectStep), steps.size());
-			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp) ||
-				!DsaPointerIsValid(exprs_dp) || !DsaPointerIsValid(steps_dp))
+			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
 				return;
 			auto proj = std::make_unique<PipelineProjection>(
 				in_schema_dp,
 				out_schema_dp,
-				PgVector<ProjectExprDesc>(exprs.begin(), exprs.end(), PgMemoryContextAllocator<ProjectExprDesc>(state->context)),
-				PgVector<ProjectStep>(steps.begin(), steps.end(), PgMemoryContextAllocator<ProjectStep>(state->context)),
-				exprs_dp,
-				steps_dp);
+				std::move(prog));
 			proj->AddChild(std::move(side.op));
 			side.op = std::move(proj);
 			side.schema = std::move(new_schema);

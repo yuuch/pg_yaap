@@ -13,11 +13,14 @@ extern "C" {
 #include "utils/timestamp.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
+#include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/builtins.h"
-#include "catalog/pg_type_d.h"
 }
 
+#include <vector>
+
+#include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "core/data_chunk.hpp"
 #include "core/dsa_allocation.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
@@ -104,36 +107,88 @@ ColumnDecodeKindToTdcKind(ColumnDecodeKind decode_kind, TdcColumnKind &out)
 	return false;
 }
 
-static inline Datum
-EncodeStringDatum(const ColumnSchema &col, const char *ptr, uint32_t len)
+static yaap::adapter::postgres::PgColumnCodecSpec
+ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 {
-	if (ptr == nullptr)
-		elog(ERROR, "pg_yaap: string output missing arena backing");
-	if (col.type_oid == TEXTOID)
-		return PointerGetDatum(cstring_to_text_with_len(ptr, len));
-	if (col.type_oid == VARCHAROID)
-		return DirectFunctionCall3(varcharin,
-		                           CStringGetDatum(pnstrdup(ptr, len)),
-		                           ObjectIdGetDatum(InvalidOid),
-		                           Int32GetDatum(col.typmod));
-	if (col.type_oid == BPCHAROID)
-		return DirectFunctionCall3(bpcharin,
-		                           CStringGetDatum(pnstrdup(ptr, len)),
-		                           ObjectIdGetDatum(InvalidOid),
-		                           Int32GetDatum(col.typmod));
-	if (col.type_oid == NAMEOID)
-		return DirectFunctionCall1(namein, CStringGetDatum(pnstrdup(ptr, len)));
-	elog(ERROR, "pg_yaap: string decode_kind unsupported for output type %u",
-	     col.type_oid);
-	return (Datum) 0;
+	using yaap::adapter::postgres::ClassifyPgTypeOidCodec;
+	using yaap::adapter::postgres::PgCodecKind;
+	using yaap::adapter::postgres::PgColumnCodecSpec;
+	using yaap::core::PhysicalType;
+
+	PgColumnCodecSpec spec = col.codec;
+	if (attr == nullptr)
+		return spec;
+
+	const Oid out_oid = attr->atttypid;
+	const int32 out_typmod = attr->atttypmod;
+	if (spec.kind != PgCodecKind::kNone &&
+		spec.pg_type_oid == static_cast<uint32_t>(out_oid) &&
+		spec.pg_typmod == out_typmod)
+		return spec;
+
+	spec.pg_type_oid = static_cast<uint32_t>(out_oid);
+	spec.pg_typmod = out_typmod;
+	if (attr->attbyval && attr->attlen > 0)
+		spec.byval_len = static_cast<uint8_t>(attr->attlen);
+	else if (!attr->attbyval && attr->attlen > 0)
+		spec.fixed_len = static_cast<uint16_t>(attr->attlen);
+
+	if (col.logical_type.IsValid())
+	{
+		spec.physical_type = static_cast<uint8_t>(col.logical_type.physical_type);
+		spec.scale = col.logical_type.scale;
+		if (col.logical_type.fixed_byte_len > 0)
+			spec.fixed_len = col.logical_type.fixed_byte_len;
+	}
+	else if (col.codec.kind == PgCodecKind::kNone)
+	{
+		switch (col.decode_kind)
+		{
+			case ColumnDecodeKind::INT32_CHAR:
+			case ColumnDecodeKind::INT32_INT4:
+			case ColumnDecodeKind::INT32_DATE:
+				spec.physical_type = static_cast<uint8_t>(PhysicalType::INT32);
+				break;
+			case ColumnDecodeKind::DOUBLE_FLOAT8:
+				spec.physical_type = static_cast<uint8_t>(PhysicalType::FLOAT64);
+				break;
+			case ColumnDecodeKind::STRING_REF:
+				spec.physical_type = static_cast<uint8_t>(PhysicalType::STRING);
+				break;
+			default:
+				spec.physical_type = static_cast<uint8_t>(PhysicalType::INT64);
+				break;
+		}
+	}
+
+	const PhysicalType phys = static_cast<PhysicalType>(spec.physical_type);
+	spec.kind = ClassifyPgTypeOidCodec(
+		static_cast<uint32_t>(out_oid), phys, spec.fixed_len, spec.byval_len);
+	if (spec.kind == PgCodecKind::kNone)
+	{
+		int32 base_mod = out_typmod;
+		Oid base_oid = getBaseTypeAndTypmod(out_oid, &base_mod);
+		if (OidIsValid(base_oid) && base_oid != out_oid)
+		{
+			spec.pg_type_oid = static_cast<uint32_t>(base_oid);
+			spec.pg_typmod = base_mod;
+			spec.kind = ClassifyPgTypeOidCodec(
+				static_cast<uint32_t>(base_oid), phys, spec.fixed_len, spec.byval_len);
+		}
+	}
+	return spec;
 }
 
 static Datum
 EncodeColumnFromRow(const ColumnSchema &col,
+	                const yaap::adapter::postgres::PgColumnCodecSpec &spec,
 	                const TupleDataLayout *layout,
 	                const TupleDataCollection *tdc,
 	                const uint8_t *row_ptr)
 {
+	using yaap::adapter::postgres::PgCodecKind;
+	using yaap::adapter::postgres::PgEdgeCodec;
+
 	const TdcColumnDesc *layout_col = nullptr;
 	const TdcAggregateDesc *layout_agg = nullptr;
 	TdcColumnKind expected_kind;
@@ -153,36 +208,16 @@ EncodeColumnFromRow(const ColumnSchema &col,
 				     static_cast<unsigned>(col.chunk_slot));
 			int32_t value;
 			std::memcpy(&value, row_ptr + layout_col->offset, sizeof(value));
-			if (col.decode_kind == ColumnDecodeKind::INT32_CHAR)
-				return CharGetDatum(static_cast<char>(value));
-			if (col.decode_kind == ColumnDecodeKind::INT32_DATE)
-				return DateADTGetDatum(static_cast<DateADT>(value));
-			if (col.type_oid == INT2OID)
-				return Int16GetDatum(static_cast<int16_t>(value));
-			return Int32GetDatum(value);
+			return PgEdgeCodec::EncodeInt32SlotDatum(spec, value);
 		}
 		case ColumnDecodeKind::INT64_INT8:
 		{
 			const uint16_t offset = layout_col != nullptr ? layout_col->offset : layout_agg->offset;
 			int64_t value;
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
-			if (col.type_oid == NUMERICOID)
-				return NumericGetDatum(int64_div_fast_to_numeric(value, 0));
-			if (col.type_oid == FLOAT8OID)
-				return Float8GetDatum(static_cast<double>(value));
-			if (col.type_oid == FLOAT4OID)
-				return Float4GetDatum(static_cast<float>(value));
-			if (col.type_oid == BOOLOID)
-				return BoolGetDatum(value != 0);
-			if (col.type_oid == INT2OID)
-				return Int16GetDatum(static_cast<int16_t>(value));
-			if (col.type_oid == INT4OID)
-				return Int32GetDatum(static_cast<int32_t>(value));
-			if (col.type_oid == DATEOID)
-				return DateADTGetDatum(static_cast<DateADT>(value));
-			if (col.type_oid == TIMESTAMPOID)
-				return TimestampGetDatum(static_cast<Timestamp>(value));
-			return Int64GetDatum(value);
+			if (spec.kind == PgCodecKind::kNumericScaled)
+				return PgEdgeCodec::EncodeScaledInt64SlotDatum(spec, value, 0);
+			return PgEdgeCodec::EncodeInt64SlotDatum(spec, value);
 		}
 		case ColumnDecodeKind::DOUBLE_FLOAT8:
 		{
@@ -191,9 +226,7 @@ EncodeColumnFromRow(const ColumnSchema &col,
 				     static_cast<unsigned>(col.chunk_slot));
 			double value;
 			std::memcpy(&value, row_ptr + layout_col->offset, sizeof(value));
-			if (col.type_oid == NUMERICOID)
-                return DirectFunctionCall1(float8_numeric, Float8GetDatum(value));
-            return Float8GetDatum(value);
+			return PgEdgeCodec::EncodeDoubleSlotDatum(spec, value);
 		}
 		case ColumnDecodeKind::STRING_REF:
 		{
@@ -204,7 +237,7 @@ EncodeColumnFromRow(const ColumnSchema &col,
 			std::memcpy(&ref, row_ptr + layout_col->offset, sizeof(ref));
 			const char *ptr = VecStringRefDataPtr(ref,
 				tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
-			return EncodeStringDatum(col, ptr, ref.len);
+			return PgEdgeCodec::EncodeStringSlotDatum(spec, ptr, ref.len);
 		}
 		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 		{
@@ -215,30 +248,15 @@ EncodeColumnFromRow(const ColumnSchema &col,
 				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC ||
 				  layout_agg->kind == TdcAggKind::AVG_NUMERIC ||
 				  layout_agg->kind == TdcAggKind::STDDEV_SAMP));
-			Numeric num_val = nullptr;
 			if (is_wide)
 			{
 				NumericWideInt value;
 				std::memcpy(&value, row_ptr + offset, sizeof(value));
-				num_val = WideIntToNumeric(value, scale);
+				return PgEdgeCodec::EncodeWide128SlotDatum(spec, value, scale);
 			}
-			else
-			{
-				int64_t value;
-				std::memcpy(&value, row_ptr + offset, sizeof(value));
-				num_val = int64_div_fast_to_numeric(value, scale);
-			}
-			if (col.type_oid == FLOAT8OID)
-				return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
-			if (col.type_oid == FLOAT4OID)
-				return DirectFunctionCall1(numeric_float4, NumericGetDatum(num_val));
-			if (col.type_oid == INT8OID)
-				return DirectFunctionCall1(numeric_int8, NumericGetDatum(num_val));
-			if (col.type_oid == INT4OID)
-				return DirectFunctionCall1(numeric_int4, NumericGetDatum(num_val));
-			if (col.type_oid == INT2OID)
-				return DirectFunctionCall1(numeric_int2, NumericGetDatum(num_val));
-			return NumericGetDatum(num_val);
+			int64_t value;
+			std::memcpy(&value, row_ptr + offset, sizeof(value));
+			return PgEdgeCodec::EncodeScaledInt64SlotDatum(spec, value, scale);
 		}
 		case ColumnDecodeKind::NONE:
 			elog(ERROR, "pg_yaap: output column decode_kind=NONE invalid for sink");
@@ -1106,6 +1124,9 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 	if (tupdesc_ == nullptr)
 		elog(ERROR, "pg_yaap: output tupdesc is null");
 	const uint16_t emit_natts = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
+	std::vector<yaap::adapter::postgres::PgColumnCodecSpec> out_specs(emit_natts);
+	for (uint16_t c = 0; c < emit_natts; ++c)
+		out_specs[c] = ResolveOutputCodecSpec(schema->columns[c], TupleDescAttr(tupdesc_, c));
 
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
 
@@ -1128,17 +1149,10 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
             MemoryContext old = MemoryContextSwitchTo(row_context);
             ExecClearTuple(slot);
             for (uint16_t c = 0; c < emit_natts; ++c) {
-                auto col = schema->columns[c];
-                col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;
+                const ColumnSchema &col = schema->columns[c];
 				slot->tts_isnull[c] = TupleDataLayoutColumnIsNull(layout, row, c);
 				slot->tts_values[c] = slot->tts_isnull[c]
-					? (Datum) 0 : EncodeColumnFromRow(col, layout, store, row);
-                if (!slot->tts_isnull[c] && TupleDescAttr(tupdesc_, c)->atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR) {
-                    BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
-                    SET_VARSIZE(bp, VARHDRSZ + 1);
-                    VARDATA(bp)[0] = DatumGetChar(slot->tts_values[c]);
-                    slot->tts_values[c] = PointerGetDatum(bp);
-                }
+					? (Datum) 0 : EncodeColumnFromRow(col, out_specs[c], layout, store, row);
             }
             ExecStoreVirtualTuple(slot);
             /* printtup builds myinfo on its first receiveSlot call and keeps
@@ -1198,26 +1212,10 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 		ExecClearTuple(slot);
 		for (uint16_t c = 0; c < emit_natts; ++c)
 		{
-			ColumnSchema col = schema->columns[c];
-			col.type_oid = TupleDescAttr(tupdesc_, c)->atttypid;
-
+			const ColumnSchema &col = schema->columns[c];
 			slot->tts_isnull[c] = TupleDataLayoutColumnIsNull(layout, row_ptr, c);
 			slot->tts_values[c] = slot->tts_isnull[c]
-				? (Datum) 0 : EncodeColumnFromRow(col, layout, tdc, row_ptr);
-
-			/* Q1 stores l_returnflag/l_linestatus as INT32_CHAR (single byte)
-			 * but the SQL column type is bpchar(1) (varlena). printtup calls
-			 * bpcharsend which dereferences the Datum as a varlena pointer;
-			 * passing the raw byte segfaults. Wrap in a 1-char bpchar here. */
-			Oid atttypid = TupleDescAttr(tupdesc_, c)->atttypid;
-			if (!slot->tts_isnull[c] && atttypid == BPCHAROID && col.decode_kind == ColumnDecodeKind::INT32_CHAR)
-			{
-				char ch = (char) DatumGetChar(slot->tts_values[c]);
-				BpChar *bp = (BpChar *) palloc(VARHDRSZ + 1);
-				SET_VARSIZE(bp, VARHDRSZ + 1);
-				VARDATA(bp)[0] = ch;
-				slot->tts_values[c] = PointerGetDatum(bp);
-			}
+				? (Datum) 0 : EncodeColumnFromRow(col, out_specs[c], layout, tdc, row_ptr);
 		}
 		ExecStoreVirtualTuple(slot);
 		MemoryContextSwitchTo(old);
