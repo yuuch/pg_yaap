@@ -1,0 +1,198 @@
+# syntax=docker/dockerfile:1
+
+ARG UBUNTU_VERSION=24.04
+ARG PG_MAJOR=18
+ARG DUCKDB_VERSION=latest
+
+# ==============================================================================
+# Stage 1: Build pg_yaap against latest PGDG PostgreSQL 18 on Ubuntu 24.04
+# ==============================================================================
+FROM ubuntu:${UBUNTU_VERSION} AS builder
+
+ARG PG_MAJOR
+ARG TARGETARCH
+ARG YAAP_MARCH=""
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+      lsb-release \
+      postgresql-common \
+      build-essential \
+      meson \
+      ninja-build \
+      pkg-config \
+      zlib1g-dev \
+      libxml2-dev \
+      libzstd-dev \
+      libedit-dev \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+         > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+         "postgresql-${PG_MAJOR}" \
+         "postgresql-server-dev-${PG_MAJOR}" \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . /src
+
+RUN set -euo pipefail; \
+    PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"; \
+    "$PG_CONFIG" --version; \
+    LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+      | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true); \
+    LLVM_CONFIG=""; \
+    if [ -n "$LLVM_VER" ] && [ -x "/usr/bin/llvm-config-${LLVM_VER}" ]; then \
+      LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"; \
+    else \
+      LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || command -v llvm-config || true); \
+    fi; \
+    MARCH="${YAAP_MARCH}"; \
+    if [ -z "$MARCH" ]; then \
+      case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) MARCH="x86-64-v2" ;; \
+        arm64) MARCH="armv8-a" ;; \
+        *) MARCH="" ;; \
+      esac; \
+    fi; \
+    MESON_ARGS=( \
+      -Dbuildtype=release \
+      "-Dpg_config=${PG_CONFIG}" \
+    ); \
+    if [ -n "$MARCH" ]; then \
+      MESON_ARGS+=("-Dmarch=${MARCH}"); \
+    fi; \
+    if [ -n "$LLVM_CONFIG" ]; then \
+      MESON_ARGS+=("-Dllvm_config=${LLVM_CONFIG}"); \
+    fi; \
+    meson setup /tmp/yaap-build /src "${MESON_ARGS[@]}"; \
+    meson compile -C /tmp/yaap-build; \
+    meson test -C /tmp/yaap-build --print-errorlogs; \
+    DESTDIR=/tmp/yaap-stage meson install -C /tmp/yaap-build; \
+    SO_PATH="/tmp/yaap-stage$(${PG_CONFIG} --pkglibdir)/pg_yaap.so"; \
+    strip --strip-unneeded "$SO_PATH"; \
+    : > /tmp/yaap-stage/runtime-apt-deps.txt; \
+    while IFS= read -r line; do \
+      if echo "$line" | grep -q "not found"; then \
+        echo "Unresolved shared library dependency: $line" >&2; \
+        exit 1; \
+      fi; \
+      lib_path=$(echo "$line" | sed -n 's/.*=>[[:space:]]*\(\/[^[:space:]]*\).*/\1/p'); \
+      if [ -n "$lib_path" ]; then \
+        real_path=$(readlink -f "$lib_path" 2>/dev/null || echo "$lib_path"); \
+        for cand in "$lib_path" "$real_path" "/usr${lib_path}" "${lib_path#/usr}" "/usr${real_path}" "${real_path#/usr}"; do \
+          pkg=$(dpkg -S "$cand" 2>/dev/null | head -n1 | cut -d: -f1 || true); \
+          if [ -n "$pkg" ]; then \
+            echo "$pkg" >> /tmp/yaap-stage/runtime-apt-deps.txt; \
+            break; \
+          fi; \
+        done; \
+      fi; \
+    done < <(ldd "$SO_PATH"); \
+    sort -u -o /tmp/yaap-stage/runtime-apt-deps.txt /tmp/yaap-stage/runtime-apt-deps.txt; \
+    cat /tmp/yaap-stage/runtime-apt-deps.txt
+
+# ==============================================================================
+# Stage 2: Runtime image (Ubuntu 24.04 + PG 18 + pg_yaap + DuckDB + TPC-H)
+# ==============================================================================
+FROM ubuntu:${UBUNTU_VERSION}
+
+ARG PG_MAJOR
+ARG DUCKDB_VERSION
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PG_MAJOR="${PG_MAJOR}" \
+    PGDATA="/var/lib/postgresql/data" \
+    POSTGRES_USER="postgres" \
+    POSTGRES_DB="postgres" \
+    PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}" \
+    YAAP_TPCH_DIR="/opt/pg_yaap/tpch" \
+    DUCKDB_HOME="/opt/duckdb"
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+COPY --from=builder /tmp/yaap-stage /tmp/yaap-stage
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+      gosu \
+      lsb-release \
+      locales \
+      postgresql-common \
+      python3 \
+    && sed -i -E 's/^#?[[:space:]]*create_main_cluster[[:space:]]*=.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+         > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && mapfile -t RUNTIME_DEPS < /tmp/yaap-stage/runtime-apt-deps.txt \
+    && apt-get install -y --no-install-recommends \
+         "postgresql-${PG_MAJOR}" \
+         ${RUNTIME_DEPS[@]+"${RUNTIME_DEPS[@]}"} \
+    && locale-gen en_US.UTF-8 C.UTF-8 \
+    && cp -a /tmp/yaap-stage/usr/. /usr/ \
+    && rm -rf /tmp/yaap-stage \
+    && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" \
+    && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then \
+         echo "Missing runtime shared library for pg_yaap.so!" >&2; \
+         exit 1; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install latest DuckDB CLI (amd64 / arm64) and pre-install the tpch extension
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$ARCH" in \
+      amd64|arm64) ;; \
+      *) echo "Unsupported architecture for DuckDB CLI: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "${DUCKDB_VERSION}" = "latest" ]; then \
+      DUCKDB_URL="https://github.com/duckdb/duckdb/releases/latest/download/duckdb-cli-linux-${ARCH}.tar.gz"; \
+    else \
+      DUCKDB_URL="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-cli-linux-${ARCH}.tar.gz"; \
+    fi; \
+    curl -fsSL "$DUCKDB_URL" -o /tmp/duckdb.tar.gz; \
+    tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin duckdb; \
+    chmod 0755 /usr/local/bin/duckdb; \
+    rm -f /tmp/duckdb.tar.gz; \
+    duckdb --version; \
+    mkdir -p "${DUCKDB_HOME}"; \
+    HOME="${DUCKDB_HOME}" duckdb -c "INSTALL tpch; LOAD tpch;"; \
+    chmod -R a+rX "${DUCKDB_HOME}"; \
+    ln -sfn "${DUCKDB_HOME}/.duckdb" /root/.duckdb; \
+    ln -sfn "${DUCKDB_HOME}/.duckdb" /var/lib/postgresql/.duckdb
+
+# Install entrypoint and TPC-H helper tooling
+COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY docker/tpch /opt/pg_yaap/tpch
+
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+      /opt/pg_yaap/tpch/gen_load_tpch.sh \
+      /opt/pg_yaap/tpch/run_tpch.sh \
+    && ln -sfn /opt/pg_yaap/tpch/gen_load_tpch.sh /usr/local/bin/pg_yaap_load_tpch \
+    && ln -sfn /opt/pg_yaap/tpch/run_tpch.sh /usr/local/bin/pg_yaap_tpch \
+    && mkdir -p /var/run/postgresql "$PGDATA" \
+    && chown -R postgres:postgres /var/run/postgresql /var/lib/postgresql
+
+EXPOSE 5432
+
+LABEL org.opencontainers.image.title="pg_yaap" \
+      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap parallel vectorized analytical engine and DuckDB TPC-H runner on Ubuntu 24.04" \
+      org.opencontainers.image.source="https://github.com/yuuch/pg_yaap" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["postgres"]

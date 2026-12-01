@@ -141,6 +141,17 @@ meson install -C build
 
 离线 Linux 构建：[docs/offline-linux-build.md](docs/offline-linux-build.md)。
 
+### Docker 快速体验（PostgreSQL 18 + pg_yaap + DuckDB TPC-H）
+
+从 GitHub Container Registry 拉取基于 Ubuntu 24.04 的多架构镜像（支持 `x86_64` 与 `aarch64`，`docker pull` 会根据宿主机架构自动选择，无需手动区分），一键生成并运行 TPC-H：
+
+```bash
+docker pull ghcr.io/yuuch/pg_yaap:latest
+docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --compare-pg
+```
+
+完整容器用法与参数说明见 [docs/docker.md](docs/docker.md)。
+
 ### 独立可运行快速开始
 
 使用常规持久化表执行（后台并行 worker 无法访问 `TEMP TABLE` 会话缓冲区）：
@@ -221,7 +232,7 @@ Python 集成测试、环境变量与 CI 见 [docs/testing.md](docs/testing.md)�
 ## 文档导航
 
 - **核心骨架：** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md)（[内部架构图](imgs/pipeline_runtime.svg)）
-- **使用与验证：** [配置文档](docs/configuration.md) · [基准测试](docs/benchmark.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
+- **使用与验证：** [配置文档](docs/configuration.md) · [Docker 与 TPC-H](docs/docker.md) · [基准测试](docs/benchmark.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
 
 ## 致谢与协议
 

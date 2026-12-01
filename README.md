@@ -141,6 +141,17 @@ meson install -C build
 
 Offline Linux builds: [docs/offline-linux-build.md](docs/offline-linux-build.md).
 
+### Docker Quick Start (PostgreSQL 18 + pg_yaap + DuckDB TPC-H)
+
+Pull the Ubuntu 24.04 multi-arch image (`x86_64` & `aarch64` — Docker automatically selects your host architecture) from GitHub Container Registry and run TPC-H out of the box:
+
+```bash
+docker pull ghcr.io/yuuch/pg_yaap:latest
+docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --compare-pg
+```
+
+Full Docker & TPC-H runner options: [docs/docker.md](docs/docker.md).
+
 ### Standalone Quick Start
 
 Use a regular persistent table (`TEMP TABLE` buffers are invisible to parallel workers):
@@ -221,7 +232,7 @@ Python suite, environment variables, and CI details: [docs/testing.md](docs/test
 ## Documentation
 
 - **Core Architecture:** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md) ([diagram](imgs/pipeline_runtime.svg))
-- **Usage & Validation:** [Configuration](docs/configuration.md) · [Benchmarks](docs/benchmark.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
+- **Usage & Validation:** [Configuration](docs/configuration.md) · [Docker & TPC-H](docs/docker.md) · [Benchmarks](docs/benchmark.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
 
 ## Acknowledgements & License
 

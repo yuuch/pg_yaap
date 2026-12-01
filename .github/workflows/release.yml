@@ -242,6 +242,7 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "docker_image=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -301,3 +302,12 @@ jobs:
             ```
 
             To enable automatically for all sessions, add `shared_preload_libraries = 'pg_yaap'` to `postgresql.conf` and restart PostgreSQL.
+
+            ### Docker Image (GHCR, Ubuntu 24.04 + PG ${{ env.PG_MAJOR }} + DuckDB TPC-H)
+
+            Multi-arch (`x86_64` and `aarch64`) container image published alongside this release:
+
+            ```bash
+            docker pull ${{ steps.meta.outputs.docker_image }}:${{ steps.meta.outputs.version }}
+            docker run --rm --shm-size=2g ${{ steps.meta.outputs.docker_image }}:${{ steps.meta.outputs.version }} tpch --sf 1 --compare-pg
+            ```

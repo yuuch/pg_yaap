@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+.DS_Store
+.cache
+.omx
+.build-current
+build
+build-*
+artifacts
+dist
+tmp
+a.txt
+*.deb
+*.tar.gz
