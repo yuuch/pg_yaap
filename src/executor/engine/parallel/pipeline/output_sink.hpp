@@ -113,7 +113,7 @@ public:
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return true; }
 	bool IsPipelineBreaker() const override { return false; }
-	int  MaxThreads(ExecCtx &ctx) const override { (void) ctx; return 1; }
+	int  MaxThreads(ExecCtx &ctx) const override;
 
 	OpDescriptor *desc() const { return desc_; }
 	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }

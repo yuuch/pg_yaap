@@ -292,20 +292,10 @@ ExtractTimestampField(int64_t ts, uint8_t field_code)
 	}
 }
 
-/* Materializes any remaining Constant Vector input slot on opcodes that read
- * flat storage arrays directly (only invoked after O(1) constant folding &
- * scalar-broadcast rewrites have already handled constant expressions). */
+template <typename Fn>
 static inline void
-MaterializeStepConstantInputs(const ProjectStep &step, PipelineChunk &out)
+ForEachStepInputSlot(const ProjectStep &step, Fn &&fn)
 {
-	if (!out.has_any_constant())
-		return;
-	const uint16_t n = out.count;
-	auto mat = [&](uint8_t s) {
-		if (out.is_constant(s))
-			out.materialize_constant_slot(s, n);
-	};
-
 	switch (step.op)
 	{
 		case ProjectOp::CONST_INT64:
@@ -314,7 +304,7 @@ MaterializeStepConstantInputs(const ProjectStep &step, PipelineChunk &out)
 			return;
 		case ProjectOp::NUMERIC_SUB_CONST_VAR:
 		case ProjectOp::NUMERIC_ADD_CONST_VAR:
-			mat(step.in_b_chunk_slot);
+			fn(step.in_b_chunk_slot);
 			return;
 		case ProjectOp::NUMERIC_MUL_VAR_VAR:
 		case ProjectOp::NUMERIC_ADD_VAR_VAR:
@@ -337,19 +327,123 @@ MaterializeStepConstantInputs(const ProjectStep &step, PipelineChunk &out)
 		case ProjectOp::NULLIF_INT64:
 		case ProjectOp::STRING_CONCAT:
 		case ProjectOp::COALESCE_STRING:
-			mat(step.in_a_chunk_slot);
-			mat(step.in_b_chunk_slot);
+			fn(step.in_a_chunk_slot);
+			fn(step.in_b_chunk_slot);
 			return;
 		case ProjectOp::NUMERIC_CASE_ELSE_VAR:
 		case ProjectOp::STRING_CASE_ELSE_VAR:
-			mat(step.in_a_chunk_slot);
-			mat(step.in_b_chunk_slot);
-			mat(static_cast<uint8_t>(step.const_value));
+			fn(step.in_a_chunk_slot);
+			fn(step.in_b_chunk_slot);
+			fn(static_cast<uint8_t>(step.const_value));
 			return;
 		default:
-			mat(step.in_a_chunk_slot);
+			fn(step.in_a_chunk_slot);
 			return;
 	}
+}
+
+/* Materializes any remaining Constant Vector input slot on opcodes that read
+ * flat storage arrays directly (only invoked after O(1) constant folding &
+ * scalar-broadcast rewrites have already handled constant expressions). */
+static inline void
+MaterializeStepConstantInputs(const ProjectStep &step, PipelineChunk &out)
+{
+	if (!out.has_any_constant())
+		return;
+	const uint16_t n = out.count;
+	ForEachStepInputSlot(step, [&](uint8_t s) {
+		if (out.is_constant(s))
+			out.materialize_constant_slot(s, n);
+	});
+}
+
+/* Materializes dictionary input slots only when needed for the step, preserving
+ * unreferenced dictionary payload columns (and inputs to dict-aware predicates). */
+static inline void
+MaterializeStepDictionaryInputs(const ProjectStep &step, PipelineChunk &out)
+{
+	if (!out.has_any_dictionary())
+		return;
+	const uint16_t n = out.count;
+	ForEachStepInputSlot(step, [&](uint8_t s) {
+		if (out.has_any_dictionary_on_slot(s))
+			out.materialize_dictionary_slot(s, n);
+	});
+}
+
+template <typename Pred>
+static inline bool
+TryExecStringDictPred(const ProjectStep &step, PipelineChunk &out, Pred &&pred)
+{
+	const uint8_t in_slot = step.in_a_chunk_slot;
+	const uint8_t out_slot = step.out_chunk_slot;
+	if (!out.has_string_dictionary(in_slot))
+		return false;
+	const VecDictionaryDesc desc = out.string_dict[in_slot];
+	const uint16_t *dindices = out.string_dict_indices.try_get(in_slot);
+	const VecStringRef *dvals = out.string_columns.try_get(desc.source_slot);
+	if (dindices == nullptr || dvals == nullptr ||
+		desc.dict_size == 0 || desc.dict_size > 1024 ||
+		(desc.source_slot != in_slot && out.is_constant(desc.source_slot)))
+		return false;
+
+	const uint8_t *dnulls = out.nulls.try_get(desc.source_slot);
+	uint8_t d_null[1024];
+	int64_t d_val[1024];
+	for (uint16_t d = 0; d < desc.dict_size; ++d)
+	{
+		if (dnulls != nullptr && dnulls[d] != 0)
+		{
+			d_null[d] = 1;
+			d_val[d] = 0;
+		}
+		else
+		{
+			d_null[d] = 0;
+			d_val[d] = pred(dvals[d]) ? 1 : 0;
+		}
+	}
+
+	uint16_t idx_copy[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const uint16_t *idx_ptr = dindices;
+	if (out_slot == in_slot)
+	{
+		std::memcpy(idx_copy, dindices, out.count * sizeof(uint16_t));
+		idx_ptr = idx_copy;
+	}
+	if (out.has_any_dictionary())
+	{
+		out.materialize_dictionaries_referencing(out_slot, out.count);
+		out.clear_dictionary_slot(out_slot);
+	}
+	out.clear_constant(out_slot);
+	out.clear_wide128(out_slot);
+
+	uint8_t *const out_nulls = out.nulls[out_slot];
+	int64_t *const dst = out.int64_columns[out_slot];
+	if (!out.has_selection)
+	{
+		const uint16_t n = out.count;
+		for (uint16_t row = 0; row < n; ++row)
+		{
+			const uint16_t c = idx_ptr[row];
+			out_nulls[row] = d_null[c];
+			dst[row] = d_val[c];
+		}
+	}
+	else
+	{
+		const uint16_t n = out.sel.count;
+		const uint16_t *__restrict sel = out.sel.row_ids;
+		for (uint16_t s = 0; s < n; ++s)
+		{
+			const uint16_t row = sel[s];
+			const uint16_t c = idx_ptr[row];
+			out_nulls[row] = d_null[c];
+			dst[row] = d_val[c];
+		}
+	}
+	return true;
 }
 
 static void
@@ -359,6 +453,13 @@ ExecuteStep(const ProjectStep &raw_step,
             ProjectionOperatorState &op_state)
 {
 	ProjectStep step = raw_step;
+	auto prepare_out_slot_for_overwrite = [&]() {
+		if (out.has_any_dictionary())
+		{
+			out.materialize_dictionaries_referencing(step.out_chunk_slot, out.count);
+			out.clear_dictionary_slot(step.out_chunk_slot);
+		}
+	};
 
 	/* ---------------------------------------------------------------------
 	 * 1. First-class O(1) Constant Vector emission & constant propagation
@@ -366,10 +467,12 @@ ExecuteStep(const ProjectStep &raw_step,
 	switch (step.op)
 	{
 		case ProjectOp::CONST_INT64:
+			prepare_out_slot_for_overwrite();
 			out.set_int64_constant(step.out_chunk_slot, step.const_value, false);
 			return;
 
 		case ProjectOp::CONST_NULL_INT64:
+			prepare_out_slot_for_overwrite();
 			out.set_int64_constant(step.out_chunk_slot, 0, true);
 			return;
 
@@ -377,6 +480,7 @@ ExecuteStep(const ProjectStep &raw_step,
 		{
 			if (step.in_a_chunk_slot != 0)
 			{
+				prepare_out_slot_for_overwrite();
 				out.set_string_constant(step.out_chunk_slot, "", 0, true);
 				return;
 			}
@@ -386,6 +490,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			if (len > 0 && off + len > string_consts.size())
 				elog(ERROR, "pg_yaap: STRING_CONST string_consts out of bounds");
 			const char *ptr = len > 0 ? (string_consts.data() + off) : "";
+			prepare_out_slot_for_overwrite();
 			out.set_string_constant(step.out_chunk_slot, ptr, len, false);
 			return;
 		}
@@ -393,6 +498,7 @@ ExecuteStep(const ProjectStep &raw_step,
 		case ProjectOp::COPY_VAR:
 			if (out.is_constant(step.in_a_chunk_slot))
 			{
+				prepare_out_slot_for_overwrite();
 				out.copy_constant_slot(step.out_chunk_slot, step.in_a_chunk_slot);
 				return;
 			}
@@ -404,6 +510,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				const bool want_null = (step.op == ProjectOp::IS_NULL_VAR);
 				const bool is_n = out.is_null(step.in_a_chunk_slot, 0);
+				prepare_out_slot_for_overwrite();
 				out.set_int64_constant(step.out_chunk_slot, (is_n == want_null) ? 1 : 0, false);
 				return;
 			}
@@ -413,10 +520,16 @@ ExecuteStep(const ProjectStep &raw_step,
 			if (out.is_constant(step.in_a_chunk_slot))
 			{
 				if (out.is_null(step.in_a_chunk_slot, 0))
+				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
+				}
 				else
-					out.set_int64_constant(step.out_chunk_slot,
-						static_cast<int64_t>(out.get_int32(step.in_a_chunk_slot, 0)), false);
+				{
+					const int64_t cv = static_cast<int64_t>(out.get_int32(step.in_a_chunk_slot, 0));
+					prepare_out_slot_for_overwrite();
+					out.set_int64_constant(step.out_chunk_slot, cv, false);
+				}
 				return;
 			}
 			break;
@@ -426,6 +539,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				if (out.is_null(step.in_a_chunk_slot, 0))
 				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
 					return;
 				}
@@ -433,6 +547,7 @@ ExecuteStep(const ProjectStep &raw_step,
 				const NumericWideInt res = (step.const_value >= 0)
 					? (v * WideIntFromInt64(step.const_value))
 					: (v / WideIntFromInt64(-step.const_value));
+				prepare_out_slot_for_overwrite();
 				out.set_wide128_constant(step.out_chunk_slot, res, false);
 				return;
 			}
@@ -445,6 +560,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				if (out.is_null(step.in_a_chunk_slot, 0))
 				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
 					return;
 				}
@@ -454,6 +570,7 @@ ExecuteStep(const ProjectStep &raw_step,
 				if (step.op == ProjectOp::NUMERIC_MUL_VAR_CONST) res = v * c;
 				else if (step.op == ProjectOp::NUMERIC_ADD_VAR_CONST) res = v + c;
 				else res = v - c;
+				prepare_out_slot_for_overwrite();
 				out.set_wide128_constant(step.out_chunk_slot, res, false);
 				return;
 			}
@@ -465,12 +582,14 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				if (out.is_null(step.in_b_chunk_slot, 0))
 				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
 					return;
 				}
 				const NumericWideInt c = WideIntFromInt64(step.const_value);
 				const NumericWideInt v = out.get_wide128(step.in_b_chunk_slot, 0);
 				const NumericWideInt res = (step.op == ProjectOp::NUMERIC_SUB_CONST_VAR) ? (c - v) : (c + v);
+				prepare_out_slot_for_overwrite();
 				out.set_wide128_constant(step.out_chunk_slot, res, false);
 				return;
 			}
@@ -486,6 +605,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				if (out.is_null(step.in_a_chunk_slot, 0) || out.is_null(step.in_b_chunk_slot, 0))
 				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
 					return;
 				}
@@ -495,12 +615,14 @@ ExecuteStep(const ProjectStep &raw_step,
 				if (step.op == ProjectOp::NUMERIC_MUL_VAR_VAR) res = l * r;
 				else if (step.op == ProjectOp::NUMERIC_ADD_VAR_VAR) res = l + r;
 				else res = l - r;
+				prepare_out_slot_for_overwrite();
 				out.set_wide128_constant(step.out_chunk_slot, res, false);
 				return;
 			}
 			if ((a_const && out.is_null(step.in_a_chunk_slot, 0)) ||
 				(b_const && out.is_null(step.in_b_chunk_slot, 0)))
 			{
+				prepare_out_slot_for_overwrite();
 				out.set_int64_constant(step.out_chunk_slot, 0, true);
 				return;
 			}
@@ -550,6 +672,7 @@ ExecuteStep(const ProjectStep &raw_step,
 			{
 				if (out.is_null(step.in_a_chunk_slot, 0))
 				{
+					prepare_out_slot_for_overwrite();
 					out.set_int64_constant(step.out_chunk_slot, 0, true);
 					return;
 				}
@@ -566,6 +689,7 @@ ExecuteStep(const ProjectStep &raw_step,
 					case ProjectOp::INT64_NE_VAR_CONST: cmp = l != r; break;
 					default: break;
 				}
+				prepare_out_slot_for_overwrite();
 				out.set_int64_constant(step.out_chunk_slot, cmp ? 1 : 0, false);
 				return;
 			}
@@ -575,7 +699,197 @@ ExecuteStep(const ProjectStep &raw_step,
 			break;
 	}
 
+	/* ---------------------------------------------------------------------
+	 * 1b. Dictionary Vector O(dict_size) fast paths & O(1) COPY_VAR
+	 * --------------------------------------------------------------------- */
+	if (out.has_any_dictionary())
+	{
+		switch (step.op)
+		{
+			case ProjectOp::COPY_VAR:
+				if (out.has_int64_dictionary(step.in_a_chunk_slot))
+				{
+					if (step.out_chunk_slot == step.in_a_chunk_slot)
+						return;
+					const VecDictionaryDesc desc = out.int64_dict[step.in_a_chunk_slot];
+					if (desc.dict_size > 0 &&
+						!out.has_wide128(desc.source_slot) &&
+						!(desc.source_slot != step.in_a_chunk_slot && out.is_constant(desc.source_slot)))
+					{
+						prepare_out_slot_for_overwrite();
+						out.clear_constant(step.out_chunk_slot);
+						out.clear_wide128(step.out_chunk_slot);
+						std::memcpy(out.int64_columns[step.out_chunk_slot],
+									out.int64_columns[desc.source_slot],
+									desc.dict_size * sizeof(int64_t));
+						if (const uint8_t *snb = out.nulls.try_get(desc.source_slot))
+							std::memcpy(out.nulls[step.out_chunk_slot], snb, desc.dict_size);
+						else
+							std::memset(out.nulls[step.out_chunk_slot], 0, desc.dict_size);
+						out.set_int64_dictionary(step.out_chunk_slot, step.out_chunk_slot,
+												 out.int64_dict_indices[step.in_a_chunk_slot],
+												 out.count, desc.dict_size);
+						return;
+					}
+				}
+				break;
+
+			case ProjectOp::STRING_PREFIX_LIKE:
+			{
+				const uint32_t prefix_len = step.in_b_chunk_slot;
+				const char *const rhs = reinterpret_cast<const char *>(&step.const_value);
+				const bool use_prefix_only = prefix_len <= sizeof(step.const_value);
+				if (TryExecStringDictPred(step, out, [&](const VecStringRef &ref) -> bool {
+					if (ref.len < prefix_len)
+						return false;
+					if (prefix_len == 0)
+						return true;
+					if (use_prefix_only)
+						return std::memcmp(&ref.prefix, rhs, prefix_len) == 0;
+					const char *const lhs = out.get_string_ptr(ref);
+					return lhs != nullptr && std::memcmp(lhs, rhs, prefix_len) == 0;
+				}))
+					return;
+				break;
+			}
+
+			case ProjectOp::STRING_EQ_VAR_CONST:
+			case ProjectOp::STRING_NE_VAR_CONST:
+			{
+				const bool bpchar_semantics = (step.in_b_chunk_slot & 0x80) != 0;
+				const uint32_t rhs_len = static_cast<uint32_t>(step.in_b_chunk_slot & 0x7f);
+				const char *const rhs = reinterpret_cast<const char *>(&step.const_value);
+				const uint32_t trimmed_rhs_len = bpchar_semantics ? TrimBpcharLength(rhs, rhs_len) : rhs_len;
+				if (TryExecStringDictPred(step, out, [&](const VecStringRef &ref) -> bool {
+					const char *lhs = out.get_string_ptr(ref);
+					bool eq = false;
+					if (lhs != nullptr)
+					{
+						if (bpchar_semantics)
+						{
+							const uint32_t lhs_len = TrimBpcharLength(lhs, ref.len);
+							eq = lhs_len == trimmed_rhs_len &&
+								(lhs_len == 0 || std::memcmp(lhs, rhs, lhs_len) == 0);
+						}
+						else
+						{
+							eq = ref.len == rhs_len && (rhs_len == 0 || std::memcmp(lhs, rhs, rhs_len) == 0);
+						}
+					}
+					return (step.op == ProjectOp::STRING_EQ_VAR_CONST) ? eq : !eq;
+				}))
+					return;
+				break;
+			}
+
+			case ProjectOp::STRING_EQ_VAR_POOL_CONST:
+			case ProjectOp::STRING_NE_VAR_POOL_CONST:
+			{
+				const bool bpchar_semantics = (step.in_b_chunk_slot & 0x80) != 0;
+				const uint64_t packed = static_cast<uint64_t>(step.const_value);
+				const uint32_t off = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+				const uint32_t rhs_len = static_cast<uint32_t>(packed >> 32);
+				if (rhs_len > 0 && off + rhs_len > string_consts.size())
+					elog(ERROR, "pg_yaap: STRING_EQ_VAR_POOL_CONST string_consts out of bounds");
+				const char *const rhs = rhs_len > 0 ? (string_consts.data() + off) : "";
+				const uint32_t cmp_rhs_len = bpchar_semantics ? TrimBpcharLength(rhs, rhs_len) : rhs_len;
+				if (TryExecStringDictPred(step, out, [&](const VecStringRef &ref) -> bool {
+					const char *lhs = out.get_string_ptr(ref);
+					bool eq = false;
+					if (lhs != nullptr || ref.len == 0)
+					{
+						const uint32_t lhs_len = bpchar_semantics
+							? TrimBpcharLength(lhs != nullptr ? lhs : "", ref.len)
+							: ref.len;
+						eq = (lhs_len == cmp_rhs_len) && (lhs_len == 0 || std::memcmp(lhs, rhs, lhs_len) == 0);
+					}
+					return (step.op == ProjectOp::STRING_EQ_VAR_POOL_CONST) ? eq : !eq;
+				}))
+					return;
+				break;
+			}
+
+			case ProjectOp::IS_NULL_VAR:
+			case ProjectOp::IS_NOT_NULL_VAR:
+				if (out.has_any_dictionary_on_slot(step.in_a_chunk_slot))
+				{
+					const uint8_t in_slot = step.in_a_chunk_slot;
+					const VecDictionaryDesc *ddesc = nullptr;
+					const uint16_t *dindices = nullptr;
+					if (out.int32_dict[in_slot].active)
+					{
+						ddesc = &out.int32_dict[in_slot];
+						dindices = out.int32_dict_indices.try_get(in_slot);
+					}
+					else if (out.int64_dict[in_slot].active)
+					{
+						ddesc = &out.int64_dict[in_slot];
+						dindices = out.int64_dict_indices.try_get(in_slot);
+					}
+					else if (out.double_dict[in_slot].active)
+					{
+						ddesc = &out.double_dict[in_slot];
+						dindices = out.double_dict_indices.try_get(in_slot);
+					}
+					else if (out.string_dict[in_slot].active)
+					{
+						ddesc = &out.string_dict[in_slot];
+						dindices = out.string_dict_indices.try_get(in_slot);
+					}
+					if (ddesc != nullptr && dindices != nullptr &&
+						ddesc->dict_size > 0 && ddesc->dict_size <= 1024 &&
+						!(ddesc->source_slot != in_slot && out.is_constant(ddesc->source_slot)))
+					{
+						const bool want_null = (step.op == ProjectOp::IS_NULL_VAR);
+						const uint8_t *dnulls = out.nulls.try_get(ddesc->source_slot);
+						int64_t d_val[1024];
+						for (uint16_t d = 0; d < ddesc->dict_size; ++d)
+						{
+							const bool is_n = (dnulls != nullptr && dnulls[d] != 0);
+							d_val[d] = (is_n == want_null) ? 1 : 0;
+						}
+						uint16_t idx_copy[PIPELINE_DEFAULT_CHUNK_SIZE];
+						const uint16_t *idx_ptr = dindices;
+						if (step.out_chunk_slot == in_slot)
+						{
+							std::memcpy(idx_copy, dindices, out.count * sizeof(uint16_t));
+							idx_ptr = idx_copy;
+						}
+						prepare_out_slot_for_overwrite();
+						out.clear_constant(step.out_chunk_slot);
+						out.clear_wide128(step.out_chunk_slot);
+						uint8_t *const out_nulls = out.nulls[step.out_chunk_slot];
+						int64_t *const output = out.int64_columns[step.out_chunk_slot];
+						if (!out.has_selection)
+						{
+							std::memset(out_nulls, 0, out.count);
+							for (uint16_t row = 0; row < out.count; ++row)
+								output[row] = d_val[idx_ptr[row]];
+						}
+						else
+						{
+							const uint16_t n = out.sel.count;
+							const uint16_t *__restrict sel = out.sel.row_ids;
+							for (uint16_t s = 0; s < n; ++s)
+							{
+								const uint16_t row = sel[s];
+								out_nulls[row] = 0;
+								output[row] = d_val[idx_ptr[row]];
+							}
+						}
+						return;
+					}
+				}
+				break;
+
+			default:
+				break;
+		}
+	}
+
 	MaterializeStepConstantInputs(step, out);
+	MaterializeStepDictionaryInputs(step, out);
+	prepare_out_slot_for_overwrite();
 	out.clear_constant(step.out_chunk_slot);
 
 	const uint16_t count = out.count;
@@ -2812,8 +3126,6 @@ PhysicalProjection::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorS
 		chunk.reset_lightweight();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (chunk.has_any_dictionary())
-		chunk.materialize_dictionaries();
 
 	for (const ProjectExprDesc &expr : expr_descs_)
 	{

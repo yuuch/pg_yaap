@@ -22,7 +22,8 @@ public:
     double ComputeCost(uint64_t left,
                        uint64_t right,
                        size_t join_cardinality,
-                       const std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>>& plans) const;
+                       const std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>>& plans,
+                       const std::vector<const JoinOrderNeighborInfo*>& connections) const;
 
     RelationStats CombineStats(uint64_t left,
                                uint64_t right,

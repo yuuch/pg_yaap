@@ -255,6 +255,7 @@ BuildOutputTdc(dsa_area *dsa,
 		payload->segment_row_count = 0;
 		payload->segment_backed = true;
 		payload->finalized = false;
+		LWLockInitialize(&payload->write_lock, LWTRANCHE_PARALLEL_QUERY_DSA);
 		return payload_dp;
 	}
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(&layout, row_capacity);
@@ -282,6 +283,7 @@ BuildOutputTdc(dsa_area *dsa,
 	payload->segment_row_count = 0;
 	payload->segment_backed = false;
 	payload->finalized = false;
+	LWLockInitialize(&payload->write_lock, LWTRANCHE_PARALLEL_QUERY_DSA);
 	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(dsa, tdc_dp));
 	TupleDataCollectionInit(tdc, row_capacity, layout.row_width, layout_dp, heap_capacity);
 	return payload_dp;

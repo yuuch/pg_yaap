@@ -1104,24 +1104,38 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI);
 	if (runtime_filter_safe_mode &&
 		!probe_keys.empty() && !build_keys.empty() &&
-		probe_key_layout.column_count >= 1 && build_key_layout.column_count >= 1 &&
-		probe_key_layout.columns[0].kind == build_key_layout.columns[0].kind)
+		probe_key_layout.column_count >= 1 && build_key_layout.column_count >= 1)
 	{
-		const ColumnSchema *probe_key_col = nullptr;
-		const ColumnSchema *build_key_col = nullptr;
-		if (LookupRawColumn(probe_keys[0], probe_cols, probe_schema, probe_key_col) &&
-			LookupRawColumn(build_keys[0], build_cols, build_schema, build_key_col) &&
-			probe_key_col != nullptr && build_key_col != nullptr &&
-			probe_key_col->decode_kind == build_key_col->decode_kind &&
-			(probe_key_col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-			 probe_key_col->decode_kind == ColumnDecodeKind::INT32_DATE ||
-			 probe_key_col->decode_kind == ColumnDecodeKind::INT64_INT8))
+		for (size_t key_idx = 0;
+		     key_idx < probe_keys.size() && key_idx < build_keys.size() &&
+		     key_idx < probe_key_layout.column_count && key_idx < build_key_layout.column_count &&
+		     join_op->n_runtime_filters() < pg_yaap::pipeline::MAX_HASH_JOIN_RUNTIME_FILTERS;
+		     ++key_idx)
 		{
+			if (probe_key_layout.columns[key_idx].kind != build_key_layout.columns[key_idx].kind)
+				continue;
+			const ColumnSchema *probe_key_col = nullptr;
+			const ColumnSchema *build_key_col = nullptr;
+			if (!LookupRawColumn(probe_keys[key_idx], probe_cols, probe_schema, probe_key_col) ||
+				!LookupRawColumn(build_keys[key_idx], build_cols, build_schema, build_key_col) ||
+				probe_key_col == nullptr || build_key_col == nullptr ||
+				probe_key_col->decode_kind != build_key_col->decode_kind ||
+				(probe_key_col->decode_kind != ColumnDecodeKind::INT32_INT4 &&
+				 probe_key_col->decode_kind != ColumnDecodeKind::INT32_DATE &&
+				 probe_key_col->decode_kind != ColumnDecodeKind::INT64_INT8))
+				continue;
 			const PhysicalOperator *opt_cur = probe_source_op;
 			PipelineOperator *pipe_cur = join_op->children()[0].get();
-			ColumnRef key_ref = probe_keys[0];
+			ColumnRef key_ref = probe_keys[key_idx];
 			while (opt_cur != nullptr && pipe_cur != nullptr)
 			{
+				while (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
+					   (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::FILTER ||
+						pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::PROJECTION) &&
+					   !pipe_cur->children().empty())
+				{
+					pipe_cur = pipe_cur->children()[0].get();
+				}
 				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
 					pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::SEQ_SCAN)
 				{
@@ -1150,14 +1164,15 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 							desc.filter_dp = rf_dp;
 							desc.attno = static_cast<uint16_t>(key_ref.attno);
 							desc.decode_kind = probe_key_col->decode_kind;
-							if (pipe_scan->AttachRuntimeFilter(desc))
+							if (pipe_scan->AttachRuntimeFilter(desc) &&
+								join_op->AddRuntimeFilter(rf_dp, static_cast<uint8_t>(key_idx)))
 							{
-								join_op->SetRuntimeFilter(rf_dp);
 								if (pg_yaap_trace_hooks)
 									elog(LOG,
-										 "pg_yaap: attached runtime filter relid=%u attno=%u est_rows=%llu mode=%d",
+										 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d",
 										 pipe_scan->relid(),
 										 static_cast<unsigned>(desc.attno),
+										 key_idx,
 										 static_cast<unsigned long long>(rf->estimated_rows),
 										 static_cast<int>(join_mode));
 							}

@@ -1339,6 +1339,24 @@ static void GrowLocalTdc(ExecCtx &ctx,
 	                         uint32_t required_heap_bytes,
 	                         uint32_t incoming_rows = 1u);
 
+static inline void
+MaterializeAggregateInputsIfEncoded(const TupleDataLayout *layout, PipelineChunk &in)
+{
+	if (!in.has_any_dictionary() && !in.has_any_constant())
+		return;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[a];
+		if (agg.kind == TdcAggKind::COUNT_STAR)
+			continue;
+		const uint8_t s = static_cast<uint8_t>(agg.src_col_idx);
+		if (in.has_any_dictionary_on_slot(s))
+			in.materialize_dictionary_slot(s, in.count);
+		if (in.is_constant(s))
+			in.materialize_constant_slot(s, in.count);
+	}
+}
+
 static uint32_t
 RequiredHeapBytesForChunkRows(const TupleDataLayout *layout,
 							  const PipelineChunk &chunk,
@@ -1512,6 +1530,30 @@ SinkChunkSingleState(ExecCtx &ctx,
 		if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
 			elog(ERROR, "pg_yaap: single-state hash aggregate row allocation failed");
 		ScatterGroupOnly(local.layout, tdc, row_ptr, in, 0);
+	}
+
+	bool all_count_star = local.layout->aggregate_count > 0;
+	for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
+	{
+		if (local.layout->aggregates[a].kind != TdcAggKind::COUNT_STAR)
+		{
+			all_count_star = false;
+			break;
+		}
+	}
+	if (all_count_star)
+	{
+		uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, 0);
+		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
+		{
+			int64_t v = 0;
+			const uint16_t off = local.layout->aggregates[a].offset;
+			std::memcpy(&v, row_ptr + off, sizeof(v));
+			v += static_cast<int64_t>(logical_n);
+			std::memcpy(row_ptr + off, &v, sizeof(v));
+		}
+		SyncSegmentUsed(ctx, part, tdc);
+		return;
 	}
 
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> canonical_rows{};
@@ -2406,6 +2448,206 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 	}
 }
 
+static bool
+CanBatchGatherDenseOutput(const TupleDataLayout *layout)
+{
+	if (layout == nullptr || layout->validity_width != 0)
+		return false;
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		if (layout->columns[i].kind == TdcColumnKind::STRING_REF)
+			return false;
+	}
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggKind kind = layout->aggregates[a].kind;
+		if (kind == TdcAggKind::AVG_NUMERIC ||
+			kind == TdcAggKind::STDDEV_SAMP ||
+			kind == TdcAggKind::MIN_STRING ||
+			kind == TdcAggKind::MAX_STRING ||
+			kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
+			return false;
+	}
+	return true;
+}
+
+static void
+GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
+								const TupleDataCollection *tdc,
+								uint32_t start_row,
+								uint16_t batch_count,
+								PipelineChunk &chunk,
+								uint16_t out_row_base)
+{
+	if (batch_count == 0)
+		return;
+	const uint32_t row_width = tdc->row_width;
+	const uint8_t *const base = TupleDataCollectionGetRowConst(tdc, start_row);
+
+	for (uint16_t c = 0; c < layout->column_count; ++c)
+	{
+		std::memset(&chunk.nulls[c][out_row_base], 0, batch_count);
+		const TdcColumnDesc &col = layout->columns[c];
+		const uint8_t *p = base + col.offset;
+		switch (col.kind)
+		{
+			case TdcColumnKind::INT32:
+			{
+				int32_t *const dst = &chunk.int32_columns[c][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int32_t v;
+					std::memcpy(&v, p, sizeof(v));
+					dst[r] = v;
+				}
+				break;
+			}
+			case TdcColumnKind::INT64:
+			{
+				int64_t *const dst = &chunk.int64_columns[c][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t v;
+					std::memcpy(&v, p, sizeof(v));
+					dst[r] = v;
+				}
+				break;
+			}
+			case TdcColumnKind::DOUBLE:
+			{
+				double *const dst = &chunk.double_columns[c][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					double v;
+					std::memcpy(&v, p, sizeof(v));
+					dst[r] = v;
+				}
+				break;
+			}
+			case TdcColumnKind::INT128:
+			{
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					NumericWideInt v;
+					std::memcpy(&v, p, sizeof(v));
+					chunk.set_wide128(c, static_cast<uint16_t>(out_row_base + r), v);
+				}
+				break;
+			}
+			case TdcColumnKind::STRING_REF:
+				break;
+		}
+	}
+
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const uint16_t out_col = static_cast<uint16_t>(layout->column_count + a);
+		uint8_t *const null_dst = &chunk.nulls[out_col][out_row_base];
+		const uint8_t *p = base + agg.offset;
+		switch (agg.kind)
+		{
+			case TdcAggKind::SUM_INT64:
+			{
+				int64_t *const dst = &chunk.int64_columns[out_col][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t sum = 0;
+					int64_t cnt = 0;
+					std::memcpy(&sum, p, sizeof(sum));
+					std::memcpy(&cnt, p + 8, sizeof(cnt));
+					if (cnt != 0)
+					{
+						dst[r] = sum;
+						null_dst[r] = 0;
+					}
+					else
+					{
+						dst[r] = 0;
+						null_dst[r] = 1;
+					}
+				}
+				break;
+			}
+			case TdcAggKind::SUM_NUMERIC:
+			{
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					NumericWideInt sum;
+					int64_t cnt = 0;
+					std::memcpy(&sum, p, sizeof(sum));
+					std::memcpy(&cnt, p + 16, sizeof(cnt));
+					if (cnt != 0)
+					{
+						chunk.set_wide128(out_col, static_cast<uint16_t>(out_row_base + r), sum);
+						null_dst[r] = 0;
+					}
+					else
+					{
+						chunk.set_wide128(out_col, static_cast<uint16_t>(out_row_base + r), WideIntFromInt64(0));
+						null_dst[r] = 1;
+					}
+				}
+				break;
+			}
+			case TdcAggKind::MIN_INT64:
+			case TdcAggKind::MIN_NUMERIC:
+			{
+				int64_t *const dst = &chunk.int64_columns[out_col][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					if (v == INT64_MAX)
+					{
+						dst[r] = 0;
+						null_dst[r] = 1;
+					}
+					else
+					{
+						dst[r] = v;
+						null_dst[r] = 0;
+					}
+				}
+				break;
+			}
+			case TdcAggKind::MAX_INT64:
+			case TdcAggKind::MAX_NUMERIC:
+			{
+				int64_t *const dst = &chunk.int64_columns[out_col][out_row_base];
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					if (v == INT64_MIN)
+					{
+						dst[r] = 0;
+						null_dst[r] = 1;
+					}
+					else
+					{
+						dst[r] = v;
+						null_dst[r] = 0;
+					}
+				}
+				break;
+			}
+			default:
+			{
+				int64_t *const dst = &chunk.int64_columns[out_col][out_row_base];
+				std::memset(null_dst, 0, batch_count);
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t v = 0;
+					std::memcpy(&v, p, sizeof(v));
+					dst[r] = v;
+				}
+				break;
+			}
+		}
+	}
+}
+
 }  /* namespace */
 
 SinkTaskPlan
@@ -2908,6 +3150,7 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 		? in.string_columns[distinct_agg.src_col_idx] : nullptr;
 
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_hashes;
+	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> group_hashes;
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> partitions;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_rows;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> null_rows;
@@ -2921,12 +3164,21 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
 	uint16_t null_count = 0;
 
+	const bool has_distinct_nulls = (std::memchr(distinct_nulls, 1, in.count) != nullptr);
+	const bool batch_hash_distinct = !has_distinct_nulls ||
+		local.distinct_layout->validity_width > 0 ||
+		distinct_agg.input_is_string == 0;
+	if (batch_hash_distinct)
+		HashGroupBatchPhysical(local.distinct_layout, in, distinct_hashes.data());
+	if (!unkeyed)
+		HashGroupBatchPhysical(local.layout, in, group_hashes.data());
+
 	for (uint16_t s = 0; s < logical_n; ++s)
 	{
 		const uint16_t row_idx = in.physical_row(s);
 		if (PipelineCancelRequestedEvery(ctx, s))
 			return SinkResultType::FINISHED;
-		if (distinct_nulls[row_idx] != 0)
+		if (has_distinct_nulls && distinct_nulls[row_idx] != 0)
 		{
 			if (!unkeyed)
 				null_rows[null_count++] = row_idx;
@@ -2942,9 +3194,10 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 			}
 			local.seen_empty_distinct_str = true;
 		}
-		const uint64_t dh = HashGroup(local.distinct_layout, in, row_idx);
-		distinct_hashes[row_idx] = dh;
-		const uint64_t ph = unkeyed ? dh : HashGroup(local.layout, in, row_idx);
+		const uint64_t dh = batch_hash_distinct
+			? distinct_hashes[row_idx]
+			: (distinct_hashes[row_idx] = HashGroup(local.distinct_layout, in, row_idx));
+		const uint64_t ph = unkeyed ? dh : group_hashes[row_idx];
 		const uint32_t p = static_cast<uint32_t>(ph >> local.partition_shift) &
 			local.partition_mask;
 		partitions[row_idx] = p;
@@ -3052,6 +3305,412 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
+static inline void
+ApplyPreAggDelta(const TdcAggregateDesc &agg,
+                 uint8_t *row_ptr,
+                 NumericWideInt sum128,
+                 int64_t sum64,
+                 int64_t cnt)
+{
+	if (cnt == 0)
+		return;
+	switch (agg.kind)
+	{
+		case TdcAggKind::SUM_NUMERIC:
+		case TdcAggKind::AVG_NUMERIC:
+		{
+			NumericWideInt s;
+			std::memcpy(&s, row_ptr + agg.offset, sizeof(s));
+			s += sum128;
+			std::memcpy(row_ptr + agg.offset, &s, sizeof(s));
+			int64_t c;
+			std::memcpy(&c, row_ptr + agg.offset + 16, sizeof(c));
+			c += cnt;
+			std::memcpy(row_ptr + agg.offset + 16, &c, sizeof(c));
+			break;
+		}
+		case TdcAggKind::SUM_INT64:
+		{
+			int64_t s;
+			std::memcpy(&s, row_ptr + agg.offset, sizeof(s));
+			s += sum64;
+			std::memcpy(row_ptr + agg.offset, &s, sizeof(s));
+			int64_t c;
+			std::memcpy(&c, row_ptr + agg.offset + 8, sizeof(c));
+			c += cnt;
+			std::memcpy(row_ptr + agg.offset + 8, &c, sizeof(c));
+			break;
+		}
+		case TdcAggKind::COUNT_STAR:
+		case TdcAggKind::COUNT_NONNULL:
+		{
+			int64_t c;
+			std::memcpy(&c, row_ptr + agg.offset, sizeof(c));
+			c += cnt;
+			std::memcpy(row_ptr + agg.offset, &c, sizeof(c));
+			break;
+		}
+		default:
+			Assert(false);
+			break;
+	}
+}
+
+template <typename InitFn, typename AccumFn, typename StoreFn>
+static uint16_t
+CollapseConsecutiveInt32Runs(uint16_t n,
+                             const int32_t *__restrict keys,
+                             const uint8_t *__restrict key_nulls,
+                             int32_t *__restrict run_keys,
+                             uint8_t *__restrict run_key_nulls,
+                             InitFn &&init_acc,
+                             AccumFn &&accum_row,
+                             StoreFn &&store_run)
+{
+	uint16_t run_n = 0;
+	if (key_nulls == nullptr)
+	{
+		for (uint16_t i = 0; i < n; )
+		{
+			const int32_t k = keys[i];
+			init_acc();
+			do
+			{
+				accum_row(i);
+				++i;
+			} while (i < n && keys[i] == k);
+			run_keys[run_n] = k;
+			run_key_nulls[run_n] = 0;
+			store_run(run_n);
+			++run_n;
+		}
+		return run_n;
+	}
+	for (uint16_t i = 0; i < n; )
+	{
+		const int32_t k = keys[i];
+		const uint8_t kn = (key_nulls[i] != 0) ? 1u : 0u;
+		init_acc();
+		do
+		{
+			accum_row(i);
+			++i;
+			if (i >= n)
+				break;
+			const uint8_t kn_i = (key_nulls[i] != 0) ? 1u : 0u;
+			if (kn_i != kn || (kn == 0 && keys[i] != k))
+				break;
+		} while (true);
+		run_keys[run_n] = k;
+		run_key_nulls[run_n] = kn;
+		store_run(run_n);
+		++run_n;
+	}
+	return run_n;
+}
+
+static SinkResultType
+SinkChunkPreAggInt32(ExecCtx &ctx,
+                     HashAggLocalSinkState &local,
+                     HashAggGlobalSinkState &global,
+                     PipelineChunk &in)
+{
+	const TdcColumnDesc &col0 = local.layout->columns[0];
+	const TdcAggregateDesc &agg = local.layout->aggregates[0];
+	const uint16_t key_slot = col0.src_col_idx;
+	const uint16_t agg_slot = agg.src_col_idx;
+	const uint16_t logical_n = in.count;
+	const int32_t *__restrict keys = in.int32_columns[key_slot];
+	const uint8_t *__restrict key_nulls =
+		local.layout->validity_width > 0 ? in.nulls[key_slot] : nullptr;
+
+	std::array<int32_t, PIPELINE_DEFAULT_CHUNK_SIZE> run_keys;
+	std::array<uint8_t, PIPELINE_DEFAULT_CHUNK_SIZE> run_key_nulls;
+	std::array<NumericWideInt, PIPELINE_DEFAULT_CHUNK_SIZE> run_sum128;
+	std::array<int64_t, PIPELINE_DEFAULT_CHUNK_SIZE> run_sum64;
+	std::array<int64_t, PIPELINE_DEFAULT_CHUNK_SIZE> run_cnt;
+
+	uint16_t run_n = 0;
+	if (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC)
+	{
+		Assert(agg_slot < kDataChunkMaxSlots);
+		const uint8_t *__restrict agg_nulls = in.nulls[agg_slot];
+		const int64_t *__restrict agg_vals = in.int64_columns[agg_slot];
+		NumericWideInt cur_sum = 0;
+		int64_t cur_cnt = 0;
+		run_n = CollapseConsecutiveInt32Runs(
+			logical_n, keys, key_nulls, run_keys.data(), run_key_nulls.data(),
+			[&]() { cur_sum = 0; cur_cnt = 0; },
+			[&](uint16_t i) {
+				if (agg_nulls[i] == 0)
+				{
+					cur_sum += static_cast<NumericWideInt>(agg_vals[i]);
+					++cur_cnt;
+				}
+			},
+			[&](uint16_t r) {
+				run_sum128[r] = cur_sum;
+				run_cnt[r] = cur_cnt;
+			});
+	}
+	else if (agg.kind == TdcAggKind::SUM_INT64)
+	{
+		Assert(agg_slot < kDataChunkMaxSlots);
+		const uint8_t *__restrict agg_nulls = in.nulls[agg_slot];
+		const int64_t *__restrict agg_vals = in.int64_columns[agg_slot];
+		int64_t cur_sum = 0;
+		int64_t cur_cnt = 0;
+		run_n = CollapseConsecutiveInt32Runs(
+			logical_n, keys, key_nulls, run_keys.data(), run_key_nulls.data(),
+			[&]() { cur_sum = 0; cur_cnt = 0; },
+			[&](uint16_t i) {
+				if (agg_nulls[i] == 0)
+				{
+					cur_sum += agg_vals[i];
+					++cur_cnt;
+				}
+			},
+			[&](uint16_t r) {
+				run_sum64[r] = cur_sum;
+				run_cnt[r] = cur_cnt;
+			});
+	}
+	else if (agg.kind == TdcAggKind::COUNT_STAR)
+	{
+		int64_t cur_cnt = 0;
+		run_n = CollapseConsecutiveInt32Runs(
+			logical_n, keys, key_nulls, run_keys.data(), run_key_nulls.data(),
+			[&]() { cur_cnt = 0; },
+			[&](uint16_t) { ++cur_cnt; },
+			[&](uint16_t r) { run_cnt[r] = cur_cnt; });
+	}
+	else
+	{
+		Assert(agg_slot < kDataChunkMaxSlots);
+		const uint8_t *__restrict agg_nulls = in.nulls[agg_slot];
+		int64_t cur_cnt = 0;
+		run_n = CollapseConsecutiveInt32Runs(
+			logical_n, keys, key_nulls, run_keys.data(), run_key_nulls.data(),
+			[&]() { cur_cnt = 0; },
+			[&](uint16_t i) {
+				if (agg_nulls[i] == 0)
+					++cur_cnt;
+			},
+			[&](uint16_t r) { run_cnt[r] = cur_cnt; });
+	}
+
+	std::memcpy(in.int32_columns[key_slot], run_keys.data(), sizeof(int32_t) * run_n);
+	if (key_nulls != nullptr)
+		std::memcpy(in.nulls[key_slot], run_key_nulls.data(), sizeof(uint8_t) * run_n);
+	else
+		std::memset(in.nulls[key_slot], 0, sizeof(uint8_t) * run_n);
+	in.count = run_n;
+	in.has_selection = false;
+
+	if (PipelineCancelRequested(ctx))
+		return SinkResultType::FINISHED;
+
+	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> hashes;
+	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> partitions;
+	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_rows;
+	std::array<AggregateHashTableBatchProbeInput, PIPELINE_DEFAULT_CHUNK_SIZE> probe_inputs;
+	std::array<AggregateHashTableBatchProbeResult, PIPELINE_DEFAULT_CHUNK_SIZE> probe_results;
+
+	constexpr uint32_t kInlinePartitionCap = 64;
+	std::array<uint16_t, kInlinePartitionCap> part_counts{};
+	std::array<uint16_t, kInlinePartitionCap> part_offsets{};
+	std::array<uint16_t, kInlinePartitionCap> part_write{};
+	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
+	const uint32_t shift = local.partition_shift;
+	const uint32_t mask = local.partition_mask;
+
+	if (key_nulls == nullptr)
+	{
+		for (uint16_t r = 0; r < run_n; ++r)
+		{
+			const uint64_t h = HashSingleGroupInt32Value(run_keys[r]);
+			hashes[r] = h;
+			const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+			partitions[r] = p;
+			if (use_radix_scatter)
+				++part_counts[p];
+		}
+	}
+	else
+	{
+		for (uint16_t r = 0; r < run_n; ++r)
+		{
+			const uint64_t h = (run_key_nulls[r] == 0)
+				? HashSingleGroupInt32Value(run_keys[r])
+				: HashGroup(local.layout, in, r);
+			hashes[r] = h;
+			const uint32_t p = static_cast<uint32_t>(h >> shift) & mask;
+			partitions[r] = p;
+			if (use_radix_scatter)
+				++part_counts[p];
+		}
+	}
+
+	if (use_radix_scatter)
+	{
+		uint16_t offset = 0;
+		for (uint32_t p = 0; p < local.partition_count; ++p)
+		{
+			part_offsets[p] = offset;
+			part_write[p] = offset;
+			offset += part_counts[p];
+		}
+		for (uint16_t r = 0; r < run_n; ++r)
+			probe_rows[part_write[partitions[r]]++] = r;
+	}
+
+	const uint64_t local_flush_budget = LocalPartitionFlushBudgetBytes(ctx, local.partition_count);
+	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
+	{
+		if (PipelineCancelRequestedEvery(ctx, part_idx))
+			return SinkResultType::FINISHED;
+		uint16_t probe_count = 0;
+		uint16_t *part_rows = probe_rows.data();
+		if (use_radix_scatter)
+		{
+			probe_count = part_counts[part_idx];
+			part_rows = probe_rows.data() + part_offsets[part_idx];
+		}
+		else
+		{
+			for (uint16_t r = 0; r < run_n; ++r)
+			{
+				if (partitions[r] == part_idx)
+					probe_rows[probe_count++] = r;
+			}
+		}
+		if (probe_count == 0)
+			continue;
+
+		HashAggPartition &part = local.local_partitions[part_idx];
+		if (part.segment_backed)
+		{
+			auto *state = ResolveBufferState(ctx);
+			if (state == nullptr)
+				elog(ERROR, "pg_yaap: local segmented hash aggregate buffer state missing");
+			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint16_t r = part_rows[i];
+				TupleDataCollection *row_store = nullptr;
+				uint8_t *row = nullptr;
+				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
+				if (aht == nullptr)
+					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
+				if (static_cast<uint64_t>(part.segment_row_count + 1u) * 3u >=
+					static_cast<uint64_t>(aht->capacity) * 2u)
+				{
+					GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
+					aht = ResolveAht(ctx.dsa, part.aht_dp);
+				}
+				const bool inserted = AggregateHashTableFindOrInsertSegmented(
+					aht, ctx.dsa, part.segment_arena_dp,
+					state, &writer, &part.segment_row_count, local.layout, in, r,
+					hashes[r], &row_store, &row);
+				(void) inserted;
+				ApplyPreAggDelta(agg, row, run_sum128[r], run_sum64[r], run_cnt[r]);
+			}
+			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
+				part.segment_arena_dp, writer.active);
+			if (tail == nullptr)
+				elog(ERROR, "pg_yaap: local segmented hash aggregate tail missing");
+			part.segment_desc_dp = tail->self_dp;
+			part.segment_id = tail->segment_id;
+			part.segment_generation = tail->generation;
+			part.tdc_dp = tail->payload_dp;
+			if (const uint64_t sink_target = state->soft_limit / 2u;
+				buffer::YaapBufferResidentBytes(state) > sink_target)
+			{
+				for (uint32_t sp = 0; sp < local.partition_count; ++sp)
+				{
+					if (buffer::YaapBufferResidentBytes(state) <= sink_target)
+						break;
+					if (local.local_partitions[sp].segment_backed)
+						SpillLocalPartitionPublishedChain(ctx, local.local_partitions[sp], sp,
+							false, sink_target);
+				}
+			}
+			continue;
+		}
+
+		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		if (tdc == nullptr)
+			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+		if (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
+		{
+			const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.layout,
+				in, part_rows, probe_count);
+			if (pg_atomic_read_u32(&tdc->row_count) > 0 &&
+				ProjectedLocalGrowBytes(local.layout, tdc, req_heap, probe_count) > local_flush_budget)
+			{
+				FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
+				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				if (tdc == nullptr)
+					elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after flush");
+			}
+		}
+		while (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
+		{
+			GrowLocalTdc(ctx,
+				local.layout,
+				local.layout_dp,
+				part,
+				RequiredHeapBytesForChunkRows(local.layout, in, part_rows, probe_count),
+				probe_count);
+			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			if (tdc == nullptr)
+				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after grow");
+		}
+		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+		for (uint16_t i = 0; i < probe_count; ++i)
+		{
+			const uint16_t r = part_rows[i];
+			probe_inputs[i].row_idx = r;
+			probe_inputs[i].hash = hashes[r];
+		}
+
+		AggregateHashTableFindOrInsertBatch(aht,
+			tdc,
+			local.layout,
+			in,
+			probe_inputs.data(),
+			probe_count,
+			probe_results.data());
+		if (AggregateHashTableShouldResize(aht, tdc))
+		{
+			ResizeAhtForTdc(ctx,
+				part.tdc_dp,
+				tdc,
+				local.layout,
+				&part.aht_dp);
+			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			if (tdc == nullptr)
+				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+		}
+
+		uint8_t *const rows_base = tdc->rows;
+		const uint32_t row_width = tdc->row_width;
+		for (uint16_t i = 0; i < probe_count; ++i)
+		{
+			const uint16_t r = probe_results[i].row_idx;
+			uint8_t *row_ptr = rows_base +
+				static_cast<size_t>(probe_results[i].canonical_row_idx) * row_width;
+			ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+		}
+	}
+
+	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
+		if (local.local_partitions[part_idx].segment_backed)
+			SyncSegmentUsed(ctx, local.local_partitions[part_idx],
+				ResolveTdc(ctx.dsa, local.local_partitions[part_idx].tdc_dp));
+	return SinkResultType::NEED_MORE_INPUT;
+}
+
 SinkResultType
 PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 {
@@ -3060,16 +3719,20 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 	const uint16_t logical_n = in.logical_count();
 	if (logical_n == 0)
 		return SinkResultType::NEED_MORE_INPUT;
-	if (in.has_any_dictionary())
-		in.materialize_dictionaries();
-	if (in.has_any_constant())
-		in.materialize_constants();
 	if (local.has_distinct_count)
 	{
 		if (local.layout->aggregate_count == 1)
+		{
+			MaterializeAggregateInputsIfEncoded(local.layout, in);
 			return SinkChunkDistinctLocal(ctx, local, global, in);
+		}
+		if (in.has_any_dictionary())
+			in.materialize_dictionaries();
+		if (in.has_any_constant())
+			in.materialize_constants();
 		return SinkChunkDistinctCountShared(ctx, local, global, in);
 	}
+	MaterializeAggregateInputsIfEncoded(local.layout, in);
 	if (pg_yaap_trace_hooks && local.layout->column_count == 0 && local.layout->aggregate_count > 0)
 		elog(LOG,
 		     "pg_yaap: HashAgg.SinkChunk in_count=%u partitions=%u perfect=%d",
@@ -3087,6 +3750,51 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
+	if (!in.has_selection &&
+		logical_n >= 32 &&
+		local.layout->column_count == 1 &&
+		local.layout->columns[0].kind == TdcColumnKind::INT32 &&
+		local.layout->aggregate_count == 1 &&
+		!in.has_any_dictionary_on_slot(static_cast<uint8_t>(local.layout->columns[0].src_col_idx)) &&
+		!in.is_constant(static_cast<uint8_t>(local.layout->columns[0].src_col_idx)))
+	{
+		const TdcAggregateDesc &agg0 = local.layout->aggregates[0];
+		const bool supported_agg =
+			(agg0.kind == TdcAggKind::SUM_NUMERIC ||
+			 agg0.kind == TdcAggKind::AVG_NUMERIC ||
+			 agg0.kind == TdcAggKind::SUM_INT64 ||
+			 agg0.kind == TdcAggKind::COUNT_STAR ||
+			 agg0.kind == TdcAggKind::COUNT_NONNULL);
+		const bool wide_block =
+			(agg0.kind == TdcAggKind::SUM_NUMERIC || agg0.kind == TdcAggKind::AVG_NUMERIC) &&
+			in.has_wide128(agg0.src_col_idx);
+		if (supported_agg && !wide_block)
+		{
+			const uint16_t key_slot = local.layout->columns[0].src_col_idx;
+			const int32_t *__restrict keys = in.int32_columns[key_slot];
+			const uint8_t *__restrict key_nulls =
+				local.layout->validity_width > 0 ? in.nulls[key_slot] : nullptr;
+			uint32_t adj_matches = 0;
+			if (key_nulls == nullptr)
+			{
+				for (uint16_t i = 1; i < 32; ++i)
+					adj_matches += static_cast<uint32_t>(keys[i] == keys[i - 1]);
+			}
+			else
+			{
+				for (uint16_t i = 1; i < 32; ++i)
+				{
+					const bool prev_null = (key_nulls[i - 1] != 0);
+					const bool cur_null = (key_nulls[i] != 0);
+					if (prev_null == cur_null && (cur_null || keys[i] == keys[i - 1]))
+						++adj_matches;
+				}
+			}
+			if (adj_matches >= 4)
+				return SinkChunkPreAggInt32(ctx, local, global, in);
+		}
+	}
+
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> hashes;
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> partitions;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_rows;
@@ -3101,11 +3809,11 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 	std::array<uint16_t, kInlinePartitionCap> part_write{};
 	const bool use_radix_scatter = local.partition_count <= kInlinePartitionCap;
 	const bool fast_single_key_hash = !in.has_selection &&
-		!in.has_any_dictionary() &&
-		!in.has_any_constant() &&
 		local.layout->column_count == 1 &&
 		(local.layout->columns[0].kind == TdcColumnKind::INT32 ||
-		 local.layout->columns[0].kind == TdcColumnKind::INT64);
+		 local.layout->columns[0].kind == TdcColumnKind::INT64) &&
+		!in.has_any_dictionary_on_slot(static_cast<uint8_t>(local.layout->columns[0].src_col_idx)) &&
+		!in.is_constant(static_cast<uint8_t>(local.layout->columns[0].src_col_idx));
 	if (fast_single_key_hash)
 	{
 		if (PipelineCancelRequested(ctx))
@@ -3350,7 +4058,7 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 				update_canonical_rows[i] = probe_results[i].canonical_row_idx;
 			}
 			const uint32_t distinct = pg_atomic_read_u32(&tdc->row_count);
-			if (probe_count > 128 && distinct <= 64u && !in.has_any_dictionary())
+			if (probe_count > 128 && distinct <= 64u)
 			{
 				UpdateAggregatesGatherDenseSmall(local.layout,
 					tdc->rows,
@@ -4398,11 +5106,24 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 				 * bytes into the output chunk, so the consumed page can retire. */
 				PG_TRY();
 				{
-					while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+					if (CanBatchGatherDenseOutput(global.layout))
 					{
-						const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
-							local.source_cursor++);
-						GatherDenseAggregateOutput(global.layout, segment_tdc, row, out, out.count++);
+						const uint32_t avail = segment_rows - local.source_cursor;
+						const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+						const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
+						GatherDenseAggregateOutputBatch(global.layout, segment_tdc,
+							local.source_cursor, take, out, out.count);
+						local.source_cursor += take;
+						out.count = static_cast<uint16_t>(out.count + take);
+					}
+					else
+					{
+						while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+						{
+							const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
+								local.source_cursor++);
+							GatherDenseAggregateOutput(global.layout, segment_tdc, row, out, out.count++);
+						}
 					}
 				}
 				PG_CATCH();
@@ -4468,10 +5189,23 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 			return SourceResultType::FINISHED;
 
 		const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
-		while (local.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+		if (local.source_cursor < row_count && CanBatchGatherDenseOutput(global.layout))
 		{
-			const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.source_cursor++);
-			GatherDenseAggregateOutput(global.layout, tdc, row, out, out.count++);
+			const uint32_t avail = row_count - local.source_cursor;
+			const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+			const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
+			GatherDenseAggregateOutputBatch(global.layout, tdc,
+				local.source_cursor, take, out, out.count);
+			local.source_cursor += take;
+			out.count = static_cast<uint16_t>(out.count + take);
+		}
+		else
+		{
+			while (local.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+			{
+				const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.source_cursor++);
+				GatherDenseAggregateOutput(global.layout, tdc, row, out, out.count++);
+			}
 		}
 		if (local.source_cursor >= row_count)
 		{

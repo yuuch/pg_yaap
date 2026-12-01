@@ -45,7 +45,8 @@ enum class OptimizerPass {
     REMOVE_UNUSED_COLUMNS,
     CARDINALITY_ESTIMATOR,
     JOIN_ORDER,
-    COMMON_SUBPLAN_ELIMINATION
+    COMMON_SUBPLAN_ELIMINATION,
+    EAGER_AGGREGATION
 };
 
 class OptimizerRule {
@@ -146,6 +147,12 @@ private:
 };
 
 class CommonSubplanElimination : public OptimizerRule {
+public:
+    OptimizerPass Pass() const override;
+    std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;
+};
+
+class EagerAggregation : public OptimizerRule {
 public:
     OptimizerPass Pass() const override;
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;

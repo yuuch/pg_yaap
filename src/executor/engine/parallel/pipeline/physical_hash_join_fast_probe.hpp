@@ -50,6 +50,16 @@ struct HashJoinProbeCursorState {
 	uint32_t partition_id = UINT32_MAX;
 };
 
+struct HashJoinSimpleBatchFilter {
+	bool active = false;
+	bool is_int64 = false;
+	QualOp cmp_op = QualOp::EQ;
+	uint8_t probe_slot = 0;
+	uint16_t build_col_offset = 0;
+	uint16_t build_col_idx = UINT16_MAX;
+	const TupleDataLayout *build_layout = nullptr;
+};
+
 void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				      const HashJoinOutputColumnDesc *output_columns,
 				      uint16_t output_column_count,
@@ -59,7 +69,8 @@ void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				      HashJoinMatchMode join_mode,
 				      uint16_t n_filter_inputs,
 				      uint16_t n_filter_exprs,
-				      uint16_t n_filter_steps);
+				      uint16_t n_filter_steps,
+				      bool allow_simple_filter = false);
 
 void CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				    const uint16_t *left_row_indices,
@@ -77,6 +88,14 @@ void CopyUnmatchedBuildRow(const TupleDataCollection *right_tdc,
 				   uint16_t output_column_count,
 				   PipelineChunk &out,
 				   uint16_t out_row_idx);
+
+void CopyUnmatchedBuildRowsBatch(const TupleDataCollection *const *right_tdcs,
+				 const uint8_t *const *right_rows,
+				 const HashJoinResolvedOutputColumn *resolved_columns,
+				 uint16_t output_column_count,
+				 PipelineChunk &out,
+				 uint16_t out_row_base,
+				 uint16_t batch_count);
 
 bool TryFastInnerJoinProbe(ExecCtx &ctx,
 			   const HashJoinFastProbeState &state,
@@ -112,7 +131,8 @@ bool TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			       const PipelineChunk &in,
 			       PipelineChunk &out,
 			       HashJoinProbeCursorState &cursor,
-			       uint32_t &matched_rows);
+			       uint32_t &matched_rows,
+			       const HashJoinSimpleBatchFilter *simple_filter = nullptr);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

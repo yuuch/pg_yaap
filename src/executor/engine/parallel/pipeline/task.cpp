@@ -203,6 +203,8 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		: run.run_op_outputs[op_idx].chunk;
 	for (;;)
 	{
+		if (PipelineCancelRequested(ctx))
+			return DrainResult::FINISHED;
 		out->reset();
 		const OperatorResultType ores = op->Execute(ctx, input, *out, op_state);
 		if (ores == OperatorResultType::BLOCKED)

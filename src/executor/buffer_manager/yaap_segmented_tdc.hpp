@@ -50,6 +50,7 @@ struct YaapSegmentedTdc
 	YaapSegmentHandle active;
 	uint32_t segment_count = 0;
 	uint64_t row_count = 0;
+	dsa_pointer spill_cursor_dp = InvalidDsaPointer;
 };
 
 struct YaapSegmentedTdcReader

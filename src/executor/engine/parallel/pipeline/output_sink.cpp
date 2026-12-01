@@ -9,6 +9,7 @@ extern "C" {
 #include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "port/atomics.h"
+#include "storage/lwlock.h"
 #include "utils/date.h"
 #include "utils/timestamp.h"
 #include "utils/dsa.h"
@@ -25,6 +26,7 @@ extern "C" {
 #include "parallel/pipeline/tuple_data_layout.hpp"
 #include "parallel/pipeline/tuple_data_ops.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
+#include "parallel/pipeline/execution_slots.hpp"
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/physical_order.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
@@ -676,19 +678,65 @@ OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 		desc_->body.output.shared_payload : shared_payload_dp_;
 	if (!DsaPointerIsValid(payload_dp))
 		return false;
-	const auto *payload = static_cast<const OutputSharedPayload *>(
+	auto *payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
 	if (payload == nullptr)
 		return false;
 	const uint64 skip_rows = payload->skip_emit_rows > 0 ? payload->skip_emit_rows : skip_emit_rows_;
 	const uint64 row_cap_limit = (skip_rows <= UINT64_MAX - max_emit)
 		? skip_rows + max_emit : UINT64_MAX;
+	bool saturated = false;
+	LWLockAcquire(&payload->write_lock, LW_SHARED);
 	if (payload->segment_backed)
-		return payload->segment_row_count >= row_cap_limit;
-	if (!DsaPointerIsValid(payload->tdc_dp))
-		return false;
-	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, payload->tdc_dp));
-	return tdc != nullptr && pg_atomic_read_u32(&tdc->row_count) >= row_cap_limit;
+		saturated = payload->segment_row_count >= row_cap_limit;
+	else if (DsaPointerIsValid(payload->tdc_dp))
+	{
+		auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, payload->tdc_dp));
+		saturated = (tdc != nullptr && pg_atomic_read_u32(&tdc->row_count) >= row_cap_limit);
+	}
+	LWLockRelease(&payload->write_lock);
+	return saturated;
+}
+
+int
+OutputSink::MaxThreads(ExecCtx &ctx) const
+{
+	const uint64 max_emit = max_emit_rows_ > 0 ? max_emit_rows_ :
+		(desc_ ? desc_->body.output.max_emit_rows : 0);
+	const uint16_t n_sort = n_final_sort_keys_ > 0 ? n_final_sort_keys_ :
+		(desc_ ? desc_->body.output.n_sort_keys : 0);
+	if (max_emit > 0 && n_sort == 0)
+		return 1;
+	return static_cast<int>(ExecutionWorkerCount(ctx));
+}
+
+static void
+SyncOutputGlobalStateFromPayload(ExecCtx &ctx, OutputGlobalState &global)
+{
+	if (global.shared_payload == nullptr)
+		return;
+	auto *payload = global.shared_payload;
+	global.global_tdc = ResolveTdc(ctx.dsa, payload->tdc_dp);
+	if (global.global_tdc == nullptr)
+		elog(ERROR, "pg_yaap: output sink global TDC resolve failed");
+	if (payload->segment_backed && global.segmented_writer_initialized &&
+		DsaPointerIsValid(payload->segment_arena_dp) && ctx.control != nullptr)
+	{
+		const uint32_t arena_id =
+			(payload->segment_arena_dp == ctx.control->shared_segment_arena_root) ? 1u : 0u;
+		if (payload->segment_id != UINT32_MAX)
+			global.segmented_writer.active = {
+				arena_id, payload->segment_id, payload->segment_generation};
+		if (DsaPointerIsValid(payload->segment_first_desc_dp))
+		{
+			const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, payload->segment_first_desc_dp));
+			if (first_seg != nullptr)
+				global.segmented_writer.first = {
+					first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+		}
+		global.segmented_writer.row_count = payload->segment_row_count;
+	}
 }
 
 std::unique_ptr<GlobalSinkState>
@@ -743,54 +791,65 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, payload_dp));
 	if (state->shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: output sink shared payload wrapper resolve failed");
-	state->global_tdc = ResolveTdc(ctx.dsa, state->shared_payload->tdc_dp);
 	state->max_emit_rows = max_emit_rows_ > 0 ? max_emit_rows_ :
 		(desc_ ? desc_->body.output.max_emit_rows : 0);
-	state->skip_emit_rows = state->shared_payload->skip_emit_rows > 0
-		? state->shared_payload->skip_emit_rows : skip_emit_rows_;
-
-	if (state->global_tdc == nullptr)
-		elog(ERROR, "pg_yaap: output sink global TDC resolve failed");
-	if (state->shared_payload->segment_backed && !state->segmented_writer_initialized)
+	LWLockAcquire(&state->shared_payload->write_lock, LW_SHARED);
+	PG_TRY();
 	{
-		if (ctx.control == nullptr || !DsaPointerIsValid(state->shared_payload->segment_arena_dp))
-			elog(ERROR, "pg_yaap: output segmented writer missing shared arena");
-		if (state->layout->row_width == 0 || state->global_tdc->row_width == 0 ||
-			state->layout->row_width != state->global_tdc->row_width)
-			ereport(ERROR, (errmsg("pg_yaap: output layout/TDC width mismatch (layout=%u columns=%u tdc=%u capacity=%u layout_dp=%llu)",
-				state->layout->row_width, state->layout->column_count,
-				state->global_tdc->row_width, state->global_tdc->row_capacity,
-				(unsigned long long) layout_dp)));
-		const uint32_t arena_id = state->shared_payload->segment_arena_dp == ctx.control->shared_segment_arena_root
-			? 1u : 0u;
-		const auto handle = buffer::YaapSegmentHandle{
-			arena_id,
-			state->shared_payload->segment_id,
-			state->shared_payload->segment_generation};
-		buffer::YaapSharedSegmentDesc *segment = buffer::YaapSharedSegmentResolve(
-			ctx.dsa, state->shared_payload->segment_arena_dp, handle);
-		if (segment == nullptr)
-			elog(ERROR, "pg_yaap: output segmented writer tail resolve failed");
-		auto first_handle = handle;
-		if (DsaPointerIsValid(state->shared_payload->segment_first_desc_dp))
+		state->global_tdc = ResolveTdc(ctx.dsa, state->shared_payload->tdc_dp);
+		state->skip_emit_rows = state->shared_payload->skip_emit_rows > 0
+			? state->shared_payload->skip_emit_rows : skip_emit_rows_;
+
+		if (state->global_tdc == nullptr)
+			elog(ERROR, "pg_yaap: output sink global TDC resolve failed");
+		if (state->shared_payload->segment_backed && !state->segmented_writer_initialized)
 		{
-			const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, state->shared_payload->segment_first_desc_dp));
-			if (first_seg != nullptr)
-				first_handle = buffer::YaapSegmentHandle{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+			if (ctx.control == nullptr || !DsaPointerIsValid(state->shared_payload->segment_arena_dp))
+				elog(ERROR, "pg_yaap: output segmented writer missing shared arena");
+			if (state->layout->row_width == 0 || state->global_tdc->row_width == 0 ||
+				state->layout->row_width != state->global_tdc->row_width)
+				ereport(ERROR, (errmsg("pg_yaap: output layout/TDC width mismatch (layout=%u columns=%u tdc=%u capacity=%u layout_dp=%llu)",
+					state->layout->row_width, state->layout->column_count,
+					state->global_tdc->row_width, state->global_tdc->row_capacity,
+					(unsigned long long) layout_dp)));
+			const uint32_t arena_id = state->shared_payload->segment_arena_dp == ctx.control->shared_segment_arena_root
+				? 1u : 0u;
+			const auto handle = buffer::YaapSegmentHandle{
+				arena_id,
+				state->shared_payload->segment_id,
+				state->shared_payload->segment_generation};
+			buffer::YaapSharedSegmentDesc *segment = buffer::YaapSharedSegmentResolve(
+				ctx.dsa, state->shared_payload->segment_arena_dp, handle);
+			if (segment == nullptr)
+				elog(ERROR, "pg_yaap: output segmented writer tail resolve failed");
+			auto first_handle = handle;
+			if (DsaPointerIsValid(state->shared_payload->segment_first_desc_dp))
+			{
+				const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(ctx.dsa, state->shared_payload->segment_first_desc_dp));
+				if (first_seg != nullptr)
+					first_handle = buffer::YaapSegmentHandle{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+			}
+			buffer::YaapSegmentedTdcInit(&state->segmented_writer,
+				state->shared_payload->segment_arena_dp, layout_dp,
+				static_cast<uint32_t>(std::max(ctx.worker_index, 0)),
+				state->layout->row_width, state->global_tdc->row_capacity,
+				TupleDataCollectionDefaultHeapCapacity(state->layout, state->global_tdc->row_capacity),
+				0, "output attach");
+			state->segmented_writer.first = first_handle;
+			state->segmented_writer.active = handle;
+			state->segmented_writer.segment_count = 1;
+			state->segmented_writer.row_count = state->shared_payload->segment_row_count;
+			state->segmented_writer_initialized = true;
 		}
-		buffer::YaapSegmentedTdcInit(&state->segmented_writer,
-			state->shared_payload->segment_arena_dp, layout_dp,
-			static_cast<uint32_t>(std::max(ctx.worker_index, 0)),
-			state->layout->row_width, state->global_tdc->row_capacity,
-			TupleDataCollectionDefaultHeapCapacity(state->layout, state->global_tdc->row_capacity),
-			0, "output attach");
-		state->segmented_writer.first = first_handle;
-		state->segmented_writer.active = handle;
-		state->segmented_writer.segment_count = 1;
-		state->segmented_writer.row_count = state->shared_payload->segment_row_count;
-		state->segmented_writer_initialized = true;
 	}
+	PG_CATCH();
+	{
+		LWLockRelease(&state->shared_payload->write_lock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	LWLockRelease(&state->shared_payload->write_lock);
 	state->shared_payload_dp = payload_dp;
 
 	/* Leader-only artifacts: dest/tupdesc/slot are owned in the leader process
@@ -820,107 +879,134 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &global = static_cast<OutputGlobalState &>(input.global_state);
 	auto &local = static_cast<OutputLocalState &>(input.local_state);
 
-	if (global.global_tdc == nullptr || global.layout == nullptr)
+	if (global.global_tdc == nullptr || global.layout == nullptr || global.shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: output sink not initialized");
+	if (in.count == 0)
+		return SinkResultType::NEED_MORE_INPUT;
 	const uint64 row_cap_limit = (global.max_emit_rows > 0 && global.n_sort_keys == 0)
 		? (global.skip_emit_rows <= UINT64_MAX - global.max_emit_rows
 			? global.skip_emit_rows + global.max_emit_rows
 			: UINT64_MAX)
 		: 0;
-	if (global.shared_payload != nullptr && global.shared_payload->segment_backed)
-	{
-		if (!global.segmented_writer_initialized)
-			elog(ERROR, "pg_yaap: output segmented writer not initialized");
-		auto *buffer_state = ResolveBufferState(ctx);
-		bool hit_limit = false;
-		for (uint16_t row = 0; row < in.count; ++row)
-		{
-			if (PipelineCancelRequestedEvery(ctx, row))
-				return SinkResultType::FINISHED;
-			if (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit)
-			{
-				hit_limit = true;
-				break;
-			}
-            if (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
-                TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row))) {
-                buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &global.segmented_writer);
-                SpillCompletedTdcSegments(ctx, global.shared_payload->segment_arena_dp,
-                    global.shared_payload->segment_first_desc_dp, "pg_yaap_output");
-            }
-			buffer::YaapSegmentedRowHandle handle;
-			TupleDataCollection *store = nullptr;
-			uint8_t *row_ptr = nullptr;
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
-				&global.segmented_writer,
-				TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row),
-				&handle, &store, &row_ptr))
-				ereport(ERROR, (errmsg("pg_yaap: output segmented row append failed")));
-			AppendChunkRowToTdc(global, store, row_ptr, in, row);
-			global.global_tdc = store;
-			++global.shared_payload->segment_row_count;
-			++local.emitted_rows;
-		}
-		auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
-			global.shared_payload->segment_arena_dp, global.segmented_writer.active);
-		if (tail == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: output segmented tail missing")));
-		global.shared_payload->segment_desc_dp = tail->self_dp;
-		global.shared_payload->segment_id = tail->segment_id;
-		global.shared_payload->segment_generation = tail->generation;
-		global.shared_payload->tdc_dp = tail->payload_dp;
-		global.global_tdc = ResolveTdc(ctx.dsa, tail->payload_dp);
-		return (hit_limit || (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit))
-			? SinkResultType::FINISHED
-			: SinkResultType::NEED_MORE_INPUT;
-	}
 
-	for (uint16_t row = 0; row < in.count; ++row)
+	SinkResultType result = SinkResultType::NEED_MORE_INPUT;
+	LWLockAcquire(&global.shared_payload->write_lock, LW_EXCLUSIVE);
+	PG_TRY();
 	{
-		if (row_cap_limit > 0 &&
-			pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
-			return SinkResultType::FINISHED;
-		if (global.max_emit_rows > 0 && global.n_sort_keys > 0)
+		SyncOutputGlobalStateFromPayload(ctx, global);
+		if (global.shared_payload->segment_backed)
 		{
-			const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
-			if (row_count >= global.max_emit_rows)
+			if (!global.segmented_writer_initialized)
+				elog(ERROR, "pg_yaap: output segmented writer not initialized");
+			auto *buffer_state = ResolveBufferState(ctx);
+			bool hit_limit = false;
+			for (uint16_t row = 0; row < in.count; ++row)
 			{
-				const uint32_t worst_idx = FindWorstTopNRowIndex(global);
-				const uint8_t *worst_row = TupleDataCollectionGetRowConst(global.global_tdc, worst_idx);
-				if (CompareChunkRowToStoredRow(global, in, row, worst_row) < 0)
+				if (PipelineCancelRequestedEvery(ctx, row))
 				{
-					shared_payload_dp_ = ReplaceWorstTopNRow(ctx, global, in, row, worst_idx);
-					StoreSharedPayloadOnDescriptor(this, shared_payload_dp_);
-					++local.emitted_rows;
+					hit_limit = true;
+					break;
 				}
-				continue;
+				if (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit)
+				{
+					hit_limit = true;
+					break;
+				}
+				if (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
+					TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row))) {
+					buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &global.segmented_writer);
+					SpillCompletedTdcSegments(ctx, global.shared_payload->segment_arena_dp,
+						global.shared_payload->segment_first_desc_dp, "pg_yaap_output");
+				}
+				buffer::YaapSegmentedRowHandle handle;
+				TupleDataCollection *store = nullptr;
+				uint8_t *row_ptr = nullptr;
+				if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
+					&global.segmented_writer,
+					TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row),
+					&handle, &store, &row_ptr))
+					ereport(ERROR, (errmsg("pg_yaap: output segmented row append failed")));
+				AppendChunkRowToTdc(global, store, row_ptr, in, row);
+				global.global_tdc = store;
+				++global.shared_payload->segment_row_count;
+				++local.emitted_rows;
+			}
+			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
+				global.shared_payload->segment_arena_dp, global.segmented_writer.active);
+			if (tail == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: output segmented tail missing")));
+			global.shared_payload->segment_desc_dp = tail->self_dp;
+			global.shared_payload->segment_id = tail->segment_id;
+			global.shared_payload->segment_generation = tail->generation;
+			global.shared_payload->tdc_dp = tail->payload_dp;
+			global.global_tdc = ResolveTdc(ctx.dsa, tail->payload_dp);
+			result = (hit_limit || (row_cap_limit > 0 && global.shared_payload->segment_row_count >= row_cap_limit))
+				? SinkResultType::FINISHED
+				: SinkResultType::NEED_MORE_INPUT;
+		}
+		else
+		{
+			for (uint16_t row = 0; row < in.count; ++row)
+			{
+				if (row_cap_limit > 0 &&
+					pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
+				{
+					result = SinkResultType::FINISHED;
+					break;
+				}
+				if (global.max_emit_rows > 0 && global.n_sort_keys > 0)
+				{
+					const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+					if (row_count >= global.max_emit_rows)
+					{
+						const uint32_t worst_idx = FindWorstTopNRowIndex(global);
+						const uint8_t *worst_row = TupleDataCollectionGetRowConst(global.global_tdc, worst_idx);
+						if (CompareChunkRowToStoredRow(global, in, row, worst_row) < 0)
+						{
+							shared_payload_dp_ = ReplaceWorstTopNRow(ctx, global, in, row, worst_idx);
+							StoreSharedPayloadOnDescriptor(this, shared_payload_dp_);
+							++local.emitted_rows;
+						}
+						continue;
+					}
+				}
+				while (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
+					TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row)))
+				{
+					shared_payload_dp_ = GrowOutputTdc(ctx,
+						global,
+						TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row));
+					StoreSharedPayloadOnDescriptor(this, shared_payload_dp_);
+				}
+				uint8_t *row_ptr = nullptr;
+				const uint32_t row_idx = TupleDataCollectionAppendRow(global.global_tdc, &row_ptr);
+				if (row_idx == TDC_INVALID_ROW_INDEX)
+					elog(ERROR, "pg_yaap: output sink row capacity %u exceeded",
+					     global.global_tdc->row_capacity);
+
+				/* OutputSink layout has columns only (no aggregates); Scatter writes
+				 * exactly layout->columns[0..N-1] from the input chunk slots, matching
+				 * the column-decode metadata in the parallel SchemaDescriptor. */
+				AppendChunkRowToTdc(global, global.global_tdc, row_ptr, in, row);
+				++local.emitted_rows;
+				if (row_cap_limit > 0 &&
+					pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
+				{
+					result = SinkResultType::FINISHED;
+					break;
+				}
 			}
 		}
-		while (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
-			TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row)))
-		{
-			shared_payload_dp_ = GrowOutputTdc(ctx,
-				global,
-				TupleDataCollectionRequiredHeapBytesForChunkRow(global.layout, in, row));
-			StoreSharedPayloadOnDescriptor(this, shared_payload_dp_);
-		}
-		uint8_t *row_ptr = nullptr;
-		const uint32_t row_idx = TupleDataCollectionAppendRow(global.global_tdc, &row_ptr);
-		if (row_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: output sink row capacity %u exceeded",
-			     global.global_tdc->row_capacity);
-
-		/* OutputSink layout has columns only (no aggregates); Scatter writes
-		 * exactly layout->columns[0..N-1] from the input chunk slots, matching
-		 * the column-decode metadata in the parallel SchemaDescriptor. */
-		AppendChunkRowToTdc(global, global.global_tdc, row_ptr, in, row);
-		++local.emitted_rows;
-		if (row_cap_limit > 0 &&
-			pg_atomic_read_u32(&global.global_tdc->row_count) >= row_cap_limit)
-			return SinkResultType::FINISHED;
 	}
+	PG_CATCH();
+	{
+		LWLockRelease(&global.shared_payload->write_lock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	LWLockRelease(&global.shared_payload->write_lock);
 
-	return SinkResultType::NEED_MORE_INPUT;
+	return result;
 }
 
 SinkCombineResultType
@@ -1037,6 +1123,7 @@ OutputSink::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &payload = *global.shared_payload;
 	if (global.n_sort_keys != 0 && global.sort_keys == nullptr)
 		elog(ERROR, "pg_yaap: output finalization missing sort keys");
+	SyncOutputGlobalStateFromPayload(ctx, global);
 
 	if (payload.segment_backed)
 	{

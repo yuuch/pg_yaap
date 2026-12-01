@@ -211,15 +211,10 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 					large_arena ? large_arena->next_segment_id : 0u,
 					large_arena ? large_arena->free_segment_count : 0u)));
 			}
-			if (buffer_state != nullptr)
-			{
-				if (DsaPointerIsValid(control->shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state,
-						control->shared_segment_arena_root);
-				if (DsaPointerIsValid(control->large_shared_segment_arena_root))
-					buffer::YaapSharedSegmentArenaDestroy(state->runtime_dsa, buffer_state,
-						control->large_shared_segment_arena_root);
-			}
+			/* state->runtime_dsa is strictly per-query; dsa_detach/dsm_detach
+			 * below reclaim all arena slabs in O(1) without walking up to 150K+
+			 * segments for individual dsa_free() calls. Only spill files need
+			 * explicit unlinking. */
 			SharedFileSetDeleteAll(&control->spill_fileset);
 		}
 	}

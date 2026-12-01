@@ -238,9 +238,33 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	if (logical_n == 0)
 		return;
 
+	if (in.has_any_dictionary() || in.has_any_constant())
+	{
+		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
+		{
+			const TdcAggregateDesc &agg = local.layout->aggregates[a];
+			if (agg.kind == TdcAggKind::COUNT_STAR)
+				continue;
+			const uint8_t s = static_cast<uint8_t>(agg.src_col_idx);
+			if (in.has_any_dictionary_on_slot(s))
+				in.materialize_dictionary_slot(s, in.count);
+			if (in.is_constant(s))
+				in.materialize_constant_slot(s, in.count);
+		}
+	}
+
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> canonical_rows;
-	const bool no_dict = !in.has_any_dictionary();
-	const bool dense_flat = !in.has_selection && no_dict && !in.any_const_active;
+	bool keys_flat = true;
+	for (uint16_t k = 0; k < local.layout->column_count; ++k)
+	{
+		const uint8_t ks = static_cast<uint8_t>(local.layout->columns[k].src_col_idx);
+		if (in.has_any_dictionary_on_slot(ks) || in.is_constant(ks))
+		{
+			keys_flat = false;
+			break;
+		}
+	}
+	const bool dense_flat = !in.has_selection && keys_flat;
 
 	auto insert_or_lookup = [&](uint16_t row_idx, uint32_t key) -> uint32_t {
 		uint32_t canonical_idx = local.perfect_row_indices[key];
@@ -289,7 +313,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			canonical_rows[row_idx] = insert_or_lookup(row_idx, key);
 		}
 	}
-	else if (in.has_selection && no_dict && !in.any_const_active && local.layout->column_count == 1)
+	else if (in.has_selection && keys_flat && local.layout->column_count == 1)
 	{
 		const int32_t *const c0 = in.int32_columns[local.layout->columns[0].src_col_idx];
 		const uint16_t *const sel = in.sel.row_ids;
@@ -303,7 +327,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			canonical_rows[s] = insert_or_lookup(row_idx, key);
 		}
 	}
-	else if (in.has_selection && no_dict && !in.any_const_active && local.layout->column_count == 2)
+	else if (in.has_selection && keys_flat && local.layout->column_count == 2)
 	{
 		const int32_t *const c0 = in.int32_columns[local.layout->columns[0].src_col_idx];
 		const int32_t *const c1 = in.int32_columns[local.layout->columns[1].src_col_idx];
@@ -319,6 +343,123 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			if (unlikely(key >= local.perfect_capacity))
 				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
 			canonical_rows[s] = insert_or_lookup(row_idx, key);
+		}
+	}
+	else if (!in.has_selection &&
+	         local.layout->column_count == 2 &&
+	         in.has_int32_dictionary(local.layout->columns[0].src_col_idx) &&
+	         in.has_int32_dictionary(local.layout->columns[1].src_col_idx) &&
+	         in.int32_dict_size(local.layout->columns[0].src_col_idx) > 0 &&
+	         in.int32_dict_size(local.layout->columns[1].src_col_idx) > 0 &&
+	         in.int32_dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
+	         in.int32_dict_size(local.layout->columns[1].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
+	         !(in.int32_dict[local.layout->columns[0].src_col_idx].source_slot != local.layout->columns[0].src_col_idx &&
+	           in.is_constant(in.int32_dict[local.layout->columns[0].src_col_idx].source_slot)) &&
+	         !(in.int32_dict[local.layout->columns[1].src_col_idx].source_slot != local.layout->columns[1].src_col_idx &&
+	           in.is_constant(in.int32_dict[local.layout->columns[1].src_col_idx].source_slot)))
+	{
+		const uint8_t s0 = static_cast<uint8_t>(local.layout->columns[0].src_col_idx);
+		const uint8_t s1 = static_cast<uint8_t>(local.layout->columns[1].src_col_idx);
+		const VecDictionaryDesc &d0 = in.int32_dict[s0];
+		const VecDictionaryDesc &d1 = in.int32_dict[s1];
+		const int32_t *const vals0 = in.int32_columns[d0.source_slot];
+		const int32_t *const vals1 = in.int32_columns[d1.source_slot];
+		const uint16_t *__restrict i0 = in.int32_dict_indices[s0];
+		const uint16_t *__restrict i1 = in.int32_dict_indices[s1];
+		uint32_t d0_shifted[PIPELINE_DEFAULT_CHUNK_SIZE];
+		uint32_t d1_vals[PIPELINE_DEFAULT_CHUNK_SIZE];
+		uint8_t d0_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
+		uint8_t d1_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
+		for (uint16_t a = 0; a < d0.dict_size; ++a)
+		{
+			const int32_t v = vals0[a];
+			const bool ok = (v >= 0 && v <= 255);
+			d0_ok[a] = ok ? 1 : 0;
+			d0_shifted[a] = ok ? (static_cast<uint32_t>(v) << 8) : 0;
+		}
+		for (uint16_t b = 0; b < d1.dict_size; ++b)
+		{
+			const int32_t v = vals1[b];
+			const bool ok = (v >= 0 && v <= 255);
+			d1_ok[b] = ok ? 1 : 0;
+			d1_vals[b] = ok ? static_cast<uint32_t>(v) : 0;
+		}
+		if (d0.dict_size <= 32 && d1.dict_size <= 32)
+		{
+			uint32_t pair_cache[1024];
+			const uint16_t stride = d1.dict_size;
+			for (uint16_t a = 0; a < d0.dict_size; ++a)
+				for (uint16_t b = 0; b < stride; ++b)
+					pair_cache[static_cast<uint32_t>(a) * stride + b] = TDC_INVALID_ROW_INDEX;
+			for (uint16_t r = 0; r < logical_n; ++r)
+			{
+				const uint16_t c0 = i0[r];
+				const uint16_t c1 = i1[r];
+				uint32_t canon = pair_cache[static_cast<uint32_t>(c0) * stride + c1];
+				if (unlikely(canon == TDC_INVALID_ROW_INDEX))
+				{
+					if (unlikely(!d0_ok[c0] || !d1_ok[c1]))
+						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					const uint32_t key = d0_shifted[c0] | d1_vals[c1];
+					if (unlikely(key >= local.perfect_capacity))
+						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					canon = insert_or_lookup(r, key);
+					pair_cache[static_cast<uint32_t>(c0) * stride + c1] = canon;
+				}
+				canonical_rows[r] = canon;
+			}
+		}
+		else
+		{
+			for (uint16_t r = 0; r < logical_n; ++r)
+			{
+				const uint16_t c0 = i0[r];
+				const uint16_t c1 = i1[r];
+				if (unlikely(!d0_ok[c0] || !d1_ok[c1]))
+					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+				const uint32_t key = d0_shifted[c0] | d1_vals[c1];
+				if (unlikely(key >= local.perfect_capacity))
+					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+				canonical_rows[r] = insert_or_lookup(r, key);
+			}
+		}
+	}
+	else if (!in.has_selection &&
+	         local.layout->column_count == 1 &&
+	         in.has_int32_dictionary(local.layout->columns[0].src_col_idx) &&
+	         in.int32_dict_size(local.layout->columns[0].src_col_idx) > 0 &&
+	         in.int32_dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
+	         !(in.int32_dict[local.layout->columns[0].src_col_idx].source_slot != local.layout->columns[0].src_col_idx &&
+	           in.is_constant(in.int32_dict[local.layout->columns[0].src_col_idx].source_slot)))
+	{
+		const uint8_t s0 = static_cast<uint8_t>(local.layout->columns[0].src_col_idx);
+		const VecDictionaryDesc &d0 = in.int32_dict[s0];
+		const int32_t *const vals0 = in.int32_columns[d0.source_slot];
+		const uint16_t *__restrict i0 = in.int32_dict_indices[s0];
+		uint32_t d0_keys[PIPELINE_DEFAULT_CHUNK_SIZE];
+		uint8_t d0_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
+		uint32_t single_cache[PIPELINE_DEFAULT_CHUNK_SIZE];
+		for (uint16_t a = 0; a < d0.dict_size; ++a)
+		{
+			const int32_t v = vals0[a];
+			const uint32_t key = static_cast<uint32_t>(v);
+			const bool ok = (v >= 0 && v <= 255 && key < local.perfect_capacity);
+			d0_ok[a] = ok ? 1 : 0;
+			d0_keys[a] = ok ? key : 0;
+			single_cache[a] = TDC_INVALID_ROW_INDEX;
+		}
+		for (uint16_t r = 0; r < logical_n; ++r)
+		{
+			const uint16_t c0 = i0[r];
+			uint32_t canon = single_cache[c0];
+			if (unlikely(canon == TDC_INVALID_ROW_INDEX))
+			{
+				if (unlikely(!d0_ok[c0]))
+					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+				canon = insert_or_lookup(r, d0_keys[c0]);
+				single_cache[c0] = canon;
+			}
+			canonical_rows[r] = canon;
 		}
 	}
 	else
@@ -350,7 +491,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 
 	const uint32_t distinct = pg_atomic_read_u32(&tdc->row_count);
 	const uint16_t *const active_rows = in.has_selection ? in.sel.row_ids : nullptr;
-	if (no_dict && distinct <= 64u)
+	if (distinct <= 64u)
 	{
 		UpdateAggregatesGatherDenseSmall(local.layout,
 			tdc->rows,

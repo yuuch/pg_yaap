@@ -23,8 +23,6 @@ PhysicalFilter::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState
 		chunk.reset_lightweight();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (chunk.has_any_dictionary())
-		chunk.materialize_dictionaries();
 	if (filter_exprs_.empty())
 		return OperatorResultType::HAVE_MORE_OUTPUT;
 

@@ -717,8 +717,30 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
                                   Oid table_oid,
                                   SeqScanLocalState &local)
 {
-	if (n == 0 || local.n_active_runtime_filters == 0 || local.all_runtime_filters_disabled)
+	if (n == 0 || local.n_active_runtime_filters == 0)
 		return n;
+
+	constexpr uint32_t kRuntimeFilterReprobeRows = 524288u;
+	if (local.all_runtime_filters_disabled)
+	{
+		local.runtime_filter_reprobe_rows += n;
+		if (local.runtime_filter_reprobe_rows < kRuntimeFilterReprobeRows)
+			return n;
+		local.runtime_filter_reprobe_rows = 0;
+		local.all_runtime_filters_disabled = false;
+		for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters; ++rfi)
+		{
+			auto &af = local.active_runtime_filters[rfi];
+			if (af.disabled)
+			{
+				af.disabled = false;
+				af.decided = false;
+				af.eval_rows = 0;
+				af.pass_rows = 0;
+				af.skip_rows = 0;
+			}
+		}
+	}
 
 	uint32_t word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint64_t word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -728,7 +750,16 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 	{
 		auto &af = local.active_runtime_filters[rfi];
 		if (af.disabled)
-			continue;
+		{
+			af.skip_rows += n;
+			if (af.skip_rows < kRuntimeFilterReprobeRows)
+				continue;
+			af.disabled = false;
+			af.decided = false;
+			af.eval_rows = 0;
+			af.pass_rows = 0;
+			af.skip_rows = 0;
+		}
 
 		if (af.decided && af.attcacheoff >= 0)
 		{
@@ -1174,7 +1205,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					batch_offs[batch_n] = offnum;
 					++batch_n;
 				}
-				if (batch_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+				if (batch_n > 0 && local.n_active_runtime_filters > 0)
 					batch_n = FilterPageHeadersByRuntimeFilters(
 						batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
 				if (batch_n > 0)
@@ -1258,7 +1289,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					batch_offs[batch_n] = offnum;
 					++batch_n;
 				}
-				if (batch_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+				if (batch_n > 0 && local.n_active_runtime_filters > 0)
 					batch_n = FilterPageHeadersByRuntimeFilters(
 						batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
 				if (batch_n > 0)
@@ -1294,7 +1325,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					cand_offs[cand_n] = offnum;
 					++cand_n;
 				}
-				if (cand_n > 0 && local.n_active_runtime_filters > 0 && !local.all_runtime_filters_disabled)
+				if (cand_n > 0 && local.n_active_runtime_filters > 0)
 					cand_n = FilterPageHeadersByRuntimeFilters(
 						cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local);
 				if (cand_n == 0)

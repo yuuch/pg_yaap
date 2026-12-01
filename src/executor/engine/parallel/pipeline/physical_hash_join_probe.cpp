@@ -90,6 +90,7 @@ struct ProbeSinkLocal final : LocalSinkState {
 	bool selected = false;
 	uint16_t selection_count = 0;
 	uint16_t selection[PIPELINE_DEFAULT_CHUNK_SIZE];
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 };
 struct ProbeSourceGlobal final : GlobalSourceState {
 	ProbePayload *payload = nullptr;
@@ -1329,7 +1330,7 @@ void PhysicalHashJoinProbe::InitializeSharedSinkState(ExecCtx &ctx) {
 	p->partitions = build->build_partition_count;
 	const uint64_t tail_page_budget = Budget(ctx)->hard_limit /
 		(static_cast<uint64_t>(p->slots) * p->partitions * 8u);
-	uint32_t page_bytes = 1024u * 1024u;
+	uint32_t page_bytes = p->partitions <= 8 ? (256u * 1024u) : (1024u * 1024u);
 	while (page_bytes > 16u * 1024u && page_bytes > tail_page_budget) page_bytes /= 2;
 	const uint32_t arena_id = pg_atomic_fetch_add_u32(&ctx.control->next_partition_probe_arena_id, 1);
 	if (arena_id < 3) elog(ERROR, "pg_yaap: probe arena identifier overflow");
@@ -1346,7 +1347,7 @@ void PhysicalHashJoinProbe::InitializeSharedSinkState(ExecCtx &ctx) {
 	} else {
 		p->null_offset = 0;
 	}
-	p->budget = std::min(Budget(ctx)->hard_limit / 2u, Budget(ctx)->soft_limit);
+	p->budget = Budget(ctx)->soft_limit;
 	StoreSharedPayloadOnDescriptor(this, dp);
 }
 
@@ -1365,6 +1366,16 @@ std::unique_ptr<GlobalSinkState> PhysicalHashJoinProbe::GetGlobalSinkState(ExecC
 	return global;
 }
 
+static buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeSinkLocal &local) {
+	if (ctx.control == nullptr)
+		return nullptr;
+	if (!local.spill_store) {
+		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	}
+	return local.spill_store.get();
+}
+
 std::unique_ptr<LocalSinkState> PhysicalHashJoinProbe::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &state) {
 	auto &global = static_cast<ProbeSinkGlobal &>(state);
 	auto local = std::make_unique<ProbeSinkLocal>();
@@ -1379,8 +1390,6 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
 	auto &local = static_cast<ProbeSinkLocal &>(input.local_state);
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, global.payload->arena_dp);
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	const uint32_t tail_limit = std::max<uint32_t>(1, std::min<uint64_t>(global.payload->partitions,
 		Budget(ctx)->hard_limit / (static_cast<uint64_t>(global.payload->slots) * arena->segment_size * 8u)));
 	/* Allow one concurrent segment allocation per participant. The existing
@@ -1417,7 +1426,7 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, segment->payload_dp));
 				if (!TupleDataCollectionHasSpaceForAppend(tdc, heap)) {
 					buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-					Spill(ctx, writer.arena_dp, segment, spill);
+					Spill(ctx, writer.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
 					--local.active_tails;
 				}
 			}
@@ -1439,7 +1448,7 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 			auto &victim = local.writers[oldest];
 			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, victim.arena_dp, victim.active);
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &victim);
-			Spill(ctx, victim.arena_dp, segment, spill);
+			Spill(ctx, victim.arena_dp, segment, *EnsureProbeLocalSpillStore(ctx, local));
 			--local.active_tails;
 		}
 		if (needs_segment && ctx.control != nullptr) {
@@ -1480,15 +1489,13 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 SinkCombineResultType PhysicalHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) {
 	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
 	auto &local = static_cast<ProbeSinkLocal &>(*input.local_state);
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	auto *chains = Chains(ctx, global.payload);
 	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
 		auto &writer = local.writers[part];
 		if (!writer.first.IsValid()) continue;
 		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
 		auto *active_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
-		Spill(ctx, writer.arena_dp, active_seg, spill);
+		Spill(ctx, writer.arena_dp, active_seg, *EnsureProbeLocalSpillStore(ctx, local));
 		auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
 		auto &chain = chains[local.slot * global.payload->partitions + part];
 		if (DsaPointerIsValid(chain.first)) {
@@ -1498,6 +1505,8 @@ SinkCombineResultType PhysicalHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkC
 		chain.rows += writer.row_count;
 		writer = buffer::YaapSegmentedTdc{};
 	}
+	if (local.spill_store)
+		local.spill_store->Close();
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -1800,11 +1809,14 @@ SourceResultType PhysicalHashJoinProbe::DrainOutput(ExecCtx &ctx, PipelineChunk 
 	if (p == nullptr || !HybridLive(ctx, p))
 		return SourceResultType::FINISHED;
 	if (state.is_unmatched_scan) {
-		if (!DsaPointerIsValid(state.batch_dp) || state.join_state == nullptr)
+		if (!DsaPointerIsValid(state.batch_dp) || state.join_state == nullptr ||
+			!HybridLive(ctx, p))
 			return SourceResultType::FINISHED;
 		auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, state.batch_dp));
-		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && HybridLive(ctx, p)) {
+		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE) {
 			if (state.cursor >= state.end) {
+				if (!HybridLive(ctx, p))
+					break;
 				const uint32_t start = pg_atomic_fetch_add_u32(
 					&batch->unmatched_cursor, PIPELINE_DEFAULT_CHUNK_SIZE);
 				if (start >= batch->row_count)
@@ -1812,11 +1824,8 @@ SourceResultType PhysicalHashJoinProbe::DrainOutput(ExecCtx &ctx, PipelineChunk 
 				state.cursor = start;
 				state.end = std::min(batch->row_count, start + PIPELINE_DEFAULT_CHUNK_SIZE);
 			}
-			const uint32_t row_idx = state.cursor++;
-			if ((row_idx & 1023u) == 0) CHECK_FOR_INTERRUPTS();
-			const bool matched = join_->IsBatchBuildRowMatched(ctx, state.batch_dp, row_idx);
-			if (HashJoinEmitsBuildMatch(join_->join_mode(), matched))
-				join_->EmitBuildResultRow(ctx, state.batch_dp, row_idx, *state.join_state, out);
+			join_->DrainBuildResultRows(ctx, state.batch_dp, state.cursor, state.end,
+				*state.join_state, out);
 		}
 		return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
 	}
@@ -1859,7 +1868,6 @@ OperatorResultType PhysicalHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &i
 			out.reset();
 			return OperatorResultType::NEED_MORE_INPUT;
 		}
-		if (in.has_any_dictionary()) in.materialize_dictionaries();
 		auto &global = static_cast<ProbeSinkGlobal &>(*state.sink_global);
 		auto &local = static_cast<ProbeSinkLocal &>(*state.sink_local);
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
@@ -1867,10 +1875,11 @@ OperatorResultType PhysicalHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &i
 		local.selection_count = 0;
 		if (p->initial_mask == all) {
 			/* All partitions fit: probe the original input (preserving any
-			 * lazy SelectionVector without compacting/flattening columns). */
+			 * lazy SelectionVector, Dictionary, or Constant vectors). */
 			state.stream_input = &in;
 			direct_rows = in_logical;
 		} else {
+			if (in.has_any_dictionary()) in.materialize_dictionaries();
 			if (in.has_any_constant()) in.materialize_constants();
 			if (p->initial_mask == 0) {
 				state.stream_input = nullptr;

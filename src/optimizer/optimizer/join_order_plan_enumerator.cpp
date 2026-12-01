@@ -155,7 +155,8 @@ void JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right) {
                           const std::vector<const JoinOrderNeighborInfo*>& candidate_connections) {
         size_t cardinality = cost_model_.EstimateCardinality(
             candidate_left, candidate_right, plans_, relations_, candidate_connections);
-        double cost = cost_model_.ComputeCost(candidate_left, candidate_right, cardinality, plans_);
+        double cost = cost_model_.ComputeCost(
+            candidate_left, candidate_right, cardinality, plans_, candidate_connections);
         uint64_t union_mask = candidate_left | candidate_right;
         auto existing = plans_.find(union_mask);
         bool replace = existing == plans_.end() || cost < existing->second->cost;
