@@ -1562,7 +1562,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 };
 
 static constexpr int kMaxDeformTargets = kDataChunkMaxSlots;
-enum class DeformDecodeKind : uint8_t { kInt16, kInt32, kInt64, kDate32, kFloat8, kNumeric, kStringRef, kBpchar1 };
+enum class DeformDecodeKind : uint8_t { kInt16, kInt32, kInt64, kDate32, kFloat8, kNumeric, kStringRef, kName, kBpchar1 };
 struct DeformTarget { int att_index; uint16_t dst_col; DeformDecodeKind decode_kind; };
 struct DeformProgram {
 	int ntargets; int last_att_index; DeformTarget targets[kMaxDeformTargets];

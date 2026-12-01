@@ -126,6 +126,15 @@ AnalyzeTableScanNode(const PhysicalTableScan &scan, SupportContext &ctx)
 		if (!status.supported)
 			return status;
 	}
+	std::vector<ColumnRef> all_cols;
+	const Index scan_varno = static_cast<Index>(scan.table_index.index + 1);
+	if (!BuildProjectedTableColumnRefs(scan.relid, scan_varno, scan.projected_columns, all_cols))
+		return MakeSupportError(ctx, "table scan projected columns are invalid");
+	for (Expression *expr : scan.filters)
+		CollectReferencedColumns(expr, all_cols);
+	std::vector<ColumnSchema> ordered_cols;
+	if (!BuildOrderedSeqScanColumns(scan.relid, all_cols, scan_varno, ordered_cols))
+		return MakeSupportError(ctx, "table scan references an unsupported column type");
 	return MakeSupportOk();
 }
 

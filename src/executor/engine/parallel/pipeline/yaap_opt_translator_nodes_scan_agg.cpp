@@ -342,7 +342,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			}
 			return false;
 		}
-		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID || type_oid == NAMEOID);
 		if (expect_string)
 		{
 			lowered = LowerProjectionStringExpr(expr, steps, string_consts, next_slot, child.cols, child.schema, result_slot);
@@ -858,7 +858,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		const uint16_t first_step_idx = static_cast<uint16_t>(agg_state.project_steps.size());
 		uint8_t result_slot = 0;
 		bool lowered = false;
-		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID || type_oid == NAMEOID);
 		if (expect_string)
 		{
 			lowered = LowerProjectionStringExpr(
@@ -1887,7 +1887,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 		const uint16_t first_step_idx = static_cast<uint16_t>(project_steps.size());
 		uint8_t result_slot = 0;
 		bool lowered = false;
-		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID);
+		const bool expect_string = (type_oid == TEXTOID || type_oid == VARCHAROID || type_oid == BPCHAROID || type_oid == NAMEOID);
 		if (expect_string)
 		{
 			lowered = LowerProjectionStringExpr(

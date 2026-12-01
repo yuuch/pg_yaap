@@ -380,6 +380,26 @@ pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
 		pfree(detoasted);
 }
 
+static void
+pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	uint32_t len = static_cast<uint32_t>(strnlen(ptr, NAMEDATALEN));
+	if (chunk == nullptr)
+	{
+		uint64_t pref = 0;
+		if (len > 0)
+			memcpy(&pref, ptr, len > 8 ? 8 : len);
+		((uint32_t *) dst)[0] = len;
+		((uint32_t *) dst)[1] = 0;
+		((uint64_t *) ((char *) dst + 8))[0] = pref;
+		return;
+	}
+	VecStringRef ref = chunk->store_string_bytes(ptr, len);
+	memcpy(dst, &ref, sizeof(ref));
+}
+
 /*
  * Bug G: BPCHAR(1) payload lives behind the varlena header; emitting the raw
  * datum byte yields garbage and breaks HashAgg dedupe. This helper performs
@@ -936,6 +956,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	LLVMTypeRef varsize_any_ty = LLVMFunctionType(type_sizet, varsize_any_args, 1, 0);
 	LLVMValueRef v_num_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_numeric_int64_fast), l_ptr(num_fn_ty));
 	LLVMValueRef v_str_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_stringref_owned), l_ptr(str_fn_ty));
+	LLVMValueRef v_name_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_nameref_owned), l_ptr(str_fn_ty));
 	LLVMValueRef v_bpchar1_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_bpchar1_int32), l_ptr(bpchar1_fn_ty));
 	LLVMValueRef v_varsize_any_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&varsize_any), l_ptr(varsize_any_ty));
 	LLVMValueRef v_num_fast_s2_fn = build_numeric_scale2_fast_store_helper(mod, lc, num_fn_ty, v_num_fn, funcname);
@@ -1155,6 +1176,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					break;
 				}
 				case DeformDecodeKind::kStringRef:
+				case DeformDecodeKind::kName:
 				{
 					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16,
@@ -1164,7 +1186,9 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMValueRef v_owner_chunk_i8 =
 						LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
 					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8};
-					l_call(b, str_fn_ty, v_str_fn, args, 3, "");
+					l_call(b, str_fn_ty,
+						   target.decode_kind == DeformDecodeKind::kName ? v_name_fn : v_str_fn,
+						   args, 3, "");
 					break;
 				}
 			}

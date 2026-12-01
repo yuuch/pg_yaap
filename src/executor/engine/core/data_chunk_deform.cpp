@@ -126,6 +126,14 @@ DecodeDeformTarget(TupleDesc desc,
 				pfree(detoasted);
 			break;
 		}
+
+		case DeformDecodeKind::kName:
+		{
+			uint32_t len = static_cast<uint32_t>(strnlen(attptr, NAMEDATALEN));
+			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
+			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
+			break;
+		}
 	}
 }
 

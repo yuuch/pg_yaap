@@ -51,9 +51,9 @@ bool TryParseStrictInt64(const std::string& s, int64_t& out) {
 }
 
 bool IsKnownStringOid(uint32_t oid) {
-    return oid == 18 /* CHAROID */ || oid == 25 /* TEXTOID */ ||
-           oid == 705 /* UNKNOWNOID */ || oid == 1042 /* BPCHAROID */ ||
-           oid == 1043 /* VARCHAROID */;
+    return oid == 18 /* CHAROID */ || oid == 19 /* NAMEOID */ ||
+           oid == 25 /* TEXTOID */ || oid == 705 /* UNKNOWNOID */ ||
+           oid == 1042 /* BPCHAROID */ || oid == 1043 /* VARCHAROID */;
 }
 
 bool HasNonNumericChar(const std::string& s) {
