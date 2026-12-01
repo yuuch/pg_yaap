@@ -14,7 +14,8 @@ QUERIES="all"
 RUNS=1
 WARMUP=0
 TIMEOUT="120s"
-COMPARE_PG=0
+PG_TIMEOUT="30s"
+COMPARE_PG=1
 TRACE=0
 EXPLAIN=0
 RELOAD=0
@@ -40,8 +41,11 @@ Options:
   --queries <spec>       Query list or ranges, e.g. '1,3,6' or '1-10' or 'all' (default: all)
   --runs <N>             Timed runs per query (default: 1)
   --warmup               Run 1 unmeasured warmup pass before timed runs
-  --timeout <dur>        statement_timeout per query (default: 120s)
-  --compare-pg           Also run each query on native PostgreSQL (pg_yaap.enabled=off)
+  --timeout <dur>        statement_timeout for pg_yaap queries (default: 120s)
+  --pg-timeout <dur>     statement_timeout for PG comparison queries (default: 30s)
+  --compare-pg           Compare against native PostgreSQL (default: on)
+  --no-compare-pg        Run pg_yaap only without native PostgreSQL comparison
+  --yaap-only            Alias for --no-compare-pg
   --trace                Enable pg_yaap.trace_execution_path = on
   --explain              Print YAAP EXPLAIN plan before executing each query
   --output-dir <dir>     Write per-query outputs and summary.json into <dir>
@@ -64,7 +68,9 @@ while (($#)); do
     --runs)         RUNS="${2:?--runs requires a value}"; shift 2 ;;
     --warmup)       WARMUP=1; shift ;;
     --timeout)      TIMEOUT="${2:?--timeout requires a value}"; shift 2 ;;
+    --pg-timeout)   PG_TIMEOUT="${2:?--pg-timeout requires a value}"; shift 2 ;;
     --compare-pg)   COMPARE_PG=1; shift ;;
+    --no-compare-pg|--yaap-only) COMPARE_PG=0; shift ;;
     --trace)        TRACE=1; shift ;;
     --explain)      EXPLAIN=1; shift ;;
     --output-dir)   OUTPUT_DIR="${2:?--output-dir requires a value}"; shift 2 ;;
@@ -99,6 +105,7 @@ exec python3 - \
   --runs "$RUNS" \
   --warmup "$WARMUP" \
   --timeout "$TIMEOUT" \
+  --pg-timeout "$PG_TIMEOUT" \
   --compare-pg "$COMPARE_PG" \
   --trace "$TRACE" \
   --explain "$EXPLAIN" \
@@ -147,14 +154,40 @@ def parse_queries(spec: str) -> list[int]:
     return out
 
 
-def parse_timeout_seconds(timeout_str: str) -> float:
+def parse_timeout_ms(timeout_str: str) -> float:
     m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|min|m|h)?\s*$", timeout_str, re.I)
     if not m:
-        return 130.0
+        return 30000.0
     val = float(m.group(1))
     unit = (m.group(2) or "ms").lower()
-    mult = {"ms": 0.001, "s": 1.0, "m": 60.0, "min": 60.0, "h": 3600.0}[unit]
-    return max(val * mult + 15.0, 30.0)
+    mult = {"ms": 1.0, "s": 1000.0, "m": 60000.0, "min": 60000.0, "h": 3600000.0}[unit]
+    return val * mult
+
+
+def parse_timeout_seconds(timeout_str: str) -> float:
+    return max(parse_timeout_ms(timeout_str) / 1000.0 + 15.0, 30.0)
+
+
+def format_ascii_table(headers: list[str], rows: list[list[str]], alignments: list[str], footer: list[str] | None = None) -> str:
+    all_rows = [headers] + rows + ([footer] if footer else [])
+    widths = [max(len(str(r[i])) for r in all_rows) for i in range(len(headers))]
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    def fmt_row(row: list[str]) -> str:
+        cells = []
+        for i, val in enumerate(row):
+            s = str(val)
+            cells.append(f" {s:>{widths[i]}} " if alignments[i] == "r" else f" {s:<{widths[i]}} ")
+        return "|" + "|".join(cells) + "|"
+
+    out = [sep, fmt_row(headers), sep]
+    for r in rows:
+        out.append(fmt_row(r))
+    if footer is not None:
+        out.append(sep)
+        out.append(fmt_row(footer))
+    out.append(sep)
+    return "\n".join(out)
 
 
 def extract_result_lines(stdout: str) -> list[str]:
@@ -247,7 +280,8 @@ def main() -> int:
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--warmup", type=int, default=0)
     p.add_argument("--timeout", default="120s")
-    p.add_argument("--compare-pg", type=int, default=0)
+    p.add_argument("--pg-timeout", default="30s")
+    p.add_argument("--compare-pg", type=int, default=1)
     p.add_argument("--trace", type=int, default=0)
     p.add_argument("--explain", type=int, default=0)
     p.add_argument("--output-dir", default="")
@@ -269,11 +303,14 @@ def main() -> int:
         "-P", "pager=off",
     ]
     watchdog_sec = parse_timeout_seconds(args.timeout)
+    pg_watchdog_sec = parse_timeout_seconds(args.pg_timeout)
+    pg_cap_ms = parse_timeout_ms(args.pg_timeout)
 
     print(
         f"[tpch] Running {len(qnums)} TPC-H queries on db='{args.db}' (SF={args.sf}, "
         f"workers={args.workers}, memory_limit={args.memory_limit or 'default'}, "
-        f"runs={args.runs}, warmup={bool(args.warmup)}, timeout={args.timeout})"
+        f"runs={args.runs}, warmup={bool(args.warmup)}, timeout={args.timeout}"
+        + (f", pg_timeout={args.pg_timeout})" if args.compare_pg else ", yaap_only)")
     )
 
     if args.warmup:
@@ -293,14 +330,6 @@ def main() -> int:
 
     summary = []
     any_failure = False
-
-    if args.compare_pg:
-        header = f"{'Query':<6} {'YAAP':<8} {'YAAP SQL(ms)':>13} {'PG':<8} {'PG SQL(ms)':>12} {'Speedup':>9} {'Match':<12}"
-    else:
-        header = f"{'Query':<6} {'Status':<8} {'SQL(ms)':>11} {'Wall(ms)':>11} {'Rows':>8}"
-    print("-" * len(header))
-    print(header)
-    print("-" * len(header))
 
     for q in qnums:
         qsql = (qdir / f"q{q}.sql").read_text()
@@ -370,17 +399,25 @@ def main() -> int:
                 yaap_enabled=False,
                 workers=args.workers,
                 memory_limit=args.memory_limit,
-                timeout=args.timeout,
+                timeout=args.pg_timeout,
                 trace=False,
                 unaligned=True,
             )
-            pg_status, pg_sql_ms, _, pg_rows, pg_out, pg_err = run_psql(base_cmd, pg_sql, watchdog_sec)
+            pg_status, pg_sql_ms, _, pg_rows, pg_out, pg_err = run_psql(base_cmd, pg_sql, pg_watchdog_sec)
             if out_dir:
                 (out_dir / f"q{q}.pg.out").write_text(pg_out)
                 (out_dir / f"q{q}.pg.err").write_text(pg_err)
 
-            if yaap_status != "PASS" or pg_status != "PASS":
-                match_str = "N/A"
+            if yaap_status != "PASS":
+                match_str = f"YAAP {yaap_status}"
+                speedup_str = "-"
+            elif pg_status == "TIMEOUT":
+                pg_sql_ms = pg_cap_ms
+                speedup = pg_sql_ms / yaap_sql_ms if yaap_sql_ms > 0 else 0.0
+                speedup_str = f">{speedup:.2f}x"
+                match_str = "PG TIMEOUT"
+            elif pg_status != "PASS":
+                match_str = f"PG {pg_status}"
                 speedup_str = "-"
             else:
                 speedup = pg_sql_ms / yaap_sql_ms if yaap_sql_ms > 0 else 0.0
@@ -395,40 +432,86 @@ def main() -> int:
             entry.update({
                 "pg_status": pg_status,
                 "pg_sql_ms": round(pg_sql_ms, 2),
+                "speedup": speedup_str,
                 "match": match_str,
             })
-            print(
-                f"Q{q:02d}   {yaap_status:<8} {yaap_sql_ms:>13.2f} "
-                f"{pg_status:<8} {pg_sql_ms:>12.2f} {speedup_str:>9} {match_str:<12}",
-                flush=True,
-            )
+            pg_disp = f"{pg_sql_ms:.2f}" if pg_status == "PASS" else (f">{pg_cap_ms:.2f} (TO)" if pg_status == "TIMEOUT" else pg_status)
+            yaap_disp = f"{yaap_sql_ms:.2f}" if yaap_status == "PASS" else yaap_status
+            print(f"[tpch] Q{q:02d}: pg_yaap={yaap_disp} ms | pg={pg_disp} ms | {speedup_str} | {match_str}", flush=True)
         else:
-            print(
-                f"Q{q:02d}   {yaap_status:<8} {yaap_sql_ms:>11.2f} {yaap_wall_ms:>11.2f} {row_cnt:>8}",
-                flush=True,
-            )
+            yaap_disp = f"{yaap_sql_ms:.2f}" if yaap_status == "PASS" else yaap_status
+            print(f"[tpch] Q{q:02d}: pg_yaap={yaap_disp} ms | wall={yaap_wall_ms:.2f} ms | rows={row_cnt}", flush=True)
 
         if yaap_status != "PASS" and last_err.strip():
             print(f"  [Q{q:02d} error] {last_err.strip().splitlines()[-1]}", file=sys.stderr)
 
         summary.append(entry)
 
-    print("-" * len(header))
+    print()
     yaap_passed = sum(1 for r in summary if r["yaap_status"] == "PASS")
     yaap_total_ms = sum(r["yaap_sql_ms"] for r in summary if r["yaap_status"] == "PASS")
     if args.compare_pg:
         pg_passed = sum(1 for r in summary if r.get("pg_status") == "PASS")
-        pg_total_ms = sum(r.get("pg_sql_ms", 0.0) for r in summary if r.get("pg_status") == "PASS")
+        pg_timeouts = sum(1 for r in summary if r.get("pg_status") == "TIMEOUT")
+        pg_total_cap_ms = sum(
+            r.get("pg_sql_ms", 0.0) for r in summary if r.get("pg_status") in ("PASS", "TIMEOUT")
+        )
         both_yaap = sum(r["yaap_sql_ms"] for r in summary if r["yaap_status"] == "PASS" and r.get("pg_status") == "PASS")
         both_pg = sum(r.get("pg_sql_ms", 0.0) for r in summary if r["yaap_status"] == "PASS" and r.get("pg_status") == "PASS")
-        shared_speedup = (both_pg / both_yaap) if both_yaap > 0 else 0.0
-        print(
-            f"Total: pg_yaap {yaap_passed}/{len(summary)} passed ({yaap_total_ms:.2f} ms), "
-            f"PG {pg_passed}/{len(summary)} passed ({pg_total_ms:.2f} ms), "
-            f"shared speedup {shared_speedup:.2f}x"
-        )
+        total_speedup = (pg_total_cap_ms / yaap_total_ms) if yaap_total_ms > 0 else 0.0
+        total_speedup_str = (f">{total_speedup:.2f}x" if pg_timeouts > 0 else f"{total_speedup:.2f}x") if yaap_passed == len(summary) else "-"
+
+        table_rows = []
+        for r in summary:
+            q_label = f"Q{r['query']:02d}"
+            y_str = f"{r['yaap_sql_ms']:.2f}" if r["yaap_status"] == "PASS" else r["yaap_status"]
+            if r.get("pg_status") == "PASS":
+                p_str = f"{r['pg_sql_ms']:.2f}"
+            elif r.get("pg_status") == "TIMEOUT":
+                p_str = f"{r['pg_sql_ms']:.2f} (TO)"
+            else:
+                p_str = r.get("pg_status", "-")
+            table_rows.append([q_label, y_str, p_str, r.get("speedup", "-"), r.get("match", "-")])
+
+        pg_total_disp = f"{pg_total_cap_ms:.2f}+" if pg_timeouts > 0 else f"{pg_total_cap_ms:.2f}"
+        footer = [
+            "TOTAL",
+            f"{yaap_total_ms:.2f}",
+            pg_total_disp,
+            total_speedup_str,
+            f"YAAP {yaap_passed}/{len(summary)}, PG {pg_passed}/{len(summary)}",
+        ]
+        print(format_ascii_table(
+            ["Query", "pg_yaap (ms)", "PG 18 (ms)", "Speedup", "Status / Match"],
+            table_rows,
+            ["l", "r", "r", "r", "l"],
+            footer=footer,
+        ))
+        if pg_timeouts > 0 and both_yaap > 0:
+            shared_speedup = both_pg / both_yaap
+            print(
+                f"Note: {pg_timeouts} PG query(s) hit --pg-timeout={args.pg_timeout} "
+                f"(counted at cap in TOTAL); shared completed speedup ({pg_passed}/{len(summary)}): {shared_speedup:.2f}x"
+            )
     else:
-        print(f"Total: pg_yaap {yaap_passed}/{len(summary)} passed, SQL time = {yaap_total_ms:.2f} ms")
+        yaap_wall_total_ms = sum(r["yaap_wall_ms"] for r in summary if r["yaap_status"] == "PASS")
+        table_rows = [
+            [
+                f"Q{r['query']:02d}",
+                r["yaap_status"],
+                f"{r['yaap_sql_ms']:.2f}" if r["yaap_status"] == "PASS" else "-",
+                f"{r['yaap_wall_ms']:.2f}",
+                str(r["rows"]),
+            ]
+            for r in summary
+        ]
+        footer = ["TOTAL", f"{yaap_passed}/{len(summary)}", f"{yaap_total_ms:.2f}", f"{yaap_wall_total_ms:.2f}", "-"]
+        print(format_ascii_table(
+            ["Query", "Status", "pg_yaap (ms)", "Wall (ms)", "Rows"],
+            table_rows,
+            ["l", "l", "r", "r", "r"],
+            footer=footer,
+        ))
 
     if out_dir:
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
