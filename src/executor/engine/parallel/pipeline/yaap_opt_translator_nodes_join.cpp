@@ -1122,6 +1122,13 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			ColumnRef key_ref = probe_keys[0];
 			while (opt_cur != nullptr && pipe_cur != nullptr)
 			{
+				while (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
+					   (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::FILTER ||
+						pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::PROJECTION) &&
+					   !pipe_cur->children().empty())
+				{
+					pipe_cur = pipe_cur->children()[0].get();
+				}
 				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
 					pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::SEQ_SCAN)
 				{

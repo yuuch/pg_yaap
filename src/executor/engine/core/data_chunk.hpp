@@ -148,7 +148,7 @@ struct SelectionVector {
 };
 
 struct VecStringRef { uint32_t len; uint32_t offset; uint64_t prefix; };
-struct VecDictionaryDesc { bool active; uint8_t source_slot; uint16_t _pad0; };
+struct VecDictionaryDesc { bool active; uint8_t source_slot; uint16_t dict_size; };
 static constexpr uint32_t kVecStringInlineOffset = UINT32_MAX;
 
 static inline bool
@@ -429,6 +429,18 @@ struct DataChunkColumnBank {
 		}
 	}
 
+	void copy_slot_rows(const DataChunkColumnBank &other, uint16_t slot, uint16_t row_limit)
+	{
+		if (slot >= other.max_slot_count || other.ptrs[slot] == nullptr)
+			return;
+		const uint16_t n = std::min<uint16_t>(row_limit, Capacity);
+		if (n > 0)
+		{
+			T *dst = (ptrs[slot] != nullptr) ? ptrs[slot] : allocate_slot(slot);
+			std::memcpy(dst, other.ptrs[slot], sizeof(T) * n);
+		}
+	}
+
 	T *allocate_slot(uint16_t slot)
 	{
 		Assert(slot < kDataChunkMaxSlots);
@@ -532,11 +544,145 @@ struct ColumnVectorView {
 	VecEncodingKind encoding = VecEncodingKind::FLAT;
 	uint8_t slot = 0;
 	uint8_t source_slot = 0;
+	uint16_t dict_size = 0;
 	const void *flat_data = nullptr;
 	const uint8_t *null_bytes = nullptr;
 	const uint16_t *dict_indices = nullptr;
 	const VecConstantSlot *constant = nullptr;
 	const char *string_arena_base = nullptr;
+};
+
+/* Raw memcpy-backed byte arena bound to a PostgreSQL MemoryContext; avoids
+ * libc++ std::vector::__insert_with_size byte-by-byte copies with stateful allocators. */
+class PgByteArena {
+public:
+	explicit PgByteArena(MemoryContext context = CurrentMemoryContext) noexcept
+		: context_(context != nullptr ? context : CurrentMemoryContext)
+	{
+	}
+
+	PgByteArena(const PgByteArena &other)
+		: context_(CurrentMemoryContext != nullptr ? CurrentMemoryContext : other.context_)
+	{
+		if (other.size_ > 0)
+		{
+			reserve(other.size_);
+			std::memcpy(data_, other.data_, other.size_);
+			size_ = other.size_;
+		}
+	}
+
+	PgByteArena(PgByteArena &&other) noexcept
+		: data_(other.data_),
+		  size_(other.size_),
+		  capacity_(other.capacity_),
+		  context_(other.context_)
+	{
+		other.data_ = nullptr;
+		other.size_ = 0;
+		other.capacity_ = 0;
+	}
+
+	PgByteArena &operator=(const PgByteArena &other)
+	{
+		if (this == &other)
+			return *this;
+		if (other.size_ == 0)
+		{
+			size_ = 0;
+			return *this;
+		}
+		if (other.size_ > capacity_)
+			reserve(other.size_);
+		std::memcpy(data_, other.data_, other.size_);
+		size_ = other.size_;
+		return *this;
+	}
+
+	PgByteArena &operator=(PgByteArena &&other) noexcept
+	{
+		if (this == &other)
+			return *this;
+		if (data_ != nullptr)
+			pfree(data_);
+		data_ = other.data_;
+		size_ = other.size_;
+		capacity_ = other.capacity_;
+		context_ = other.context_;
+		other.data_ = nullptr;
+		other.size_ = 0;
+		other.capacity_ = 0;
+		return *this;
+	}
+
+	~PgByteArena() noexcept
+	{
+		if (data_ != nullptr)
+			pfree(data_);
+	}
+
+	const char *data() const noexcept { return data_; }
+	char *data() noexcept { return data_; }
+	size_t size() const noexcept { return size_; }
+	size_t capacity() const noexcept { return capacity_; }
+	bool empty() const noexcept { return size_ == 0; }
+	void clear() noexcept { size_ = 0; }
+
+	void reserve(size_t new_cap)
+	{
+		if (new_cap <= capacity_)
+			return;
+		MemoryContext mcxt = context_ != nullptr ? context_ : CurrentMemoryContext;
+		char *next = static_cast<char *>(MemoryContextAlloc(mcxt, new_cap));
+		if (data_ != nullptr)
+		{
+			if (size_ > 0)
+				std::memcpy(next, data_, size_);
+			pfree(data_);
+		}
+		data_ = next;
+		capacity_ = new_cap;
+	}
+
+	void shrink_to_fit()
+	{
+		if (size_ == 0)
+		{
+			if (data_ != nullptr)
+			{
+				pfree(data_);
+				data_ = nullptr;
+				capacity_ = 0;
+			}
+			return;
+		}
+		if (size_ < capacity_)
+		{
+			MemoryContext mcxt = context_ != nullptr ? context_ : CurrentMemoryContext;
+			char *next = static_cast<char *>(MemoryContextAlloc(mcxt, size_));
+			std::memcpy(next, data_, size_);
+			pfree(data_);
+			data_ = next;
+			capacity_ = size_;
+		}
+	}
+
+	void append(const char *src, size_t len)
+	{
+		if (len == 0)
+			return;
+		const size_t required = size_ + len;
+		if (unlikely(required > capacity_))
+			reserve(std::max<size_t>(required, std::max<size_t>(4096u, capacity_ * 2u)));
+		std::memcpy(data_ + size_, src, len);
+		size_ = required;
+	}
+
+private:
+	char *data_ = nullptr;
+	size_t size_ = 0;
+	size_t capacity_ = 0;
+	MemoryContext context_ = nullptr;
 };
 
 template <uint16_t Capacity>
@@ -574,24 +720,28 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	VecDictionaryDesc int32_dict[kDataChunkMaxSlots];
 	VecDictionaryDesc string_dict[kDataChunkMaxSlots];
 	uint64_t constant_slot_mask[3];
+	uint64_t dict_slot_mask[3];
 	VecConstantSlot constants[kDataChunkMaxSlots];
 	SelectionVector sel;
 	bool has_selection;
 	bool any_dict_active;
+	bool any_cross_slot_dict;
 	bool any_const_active;
 	uint64_t wide128_slot_mask[3];
 	uint8_t wide128_slot_index[kDataChunkMaxSlots];
-	VolVecVector<char> string_arena;
+	PgByteArena string_arena;
 	VolVecVector<NumericWideInt> wide128_arena;
 
 	DataChunk()
 		: count(0),
 		  constant_slot_mask{0, 0, 0},
+		  dict_slot_mask{0, 0, 0},
 		  has_selection(false),
 		  any_dict_active(false),
+		  any_cross_slot_dict(false),
 		  any_const_active(false),
 		  wide128_slot_mask{0, 0, 0},
-		  string_arena(PgMemoryContextAllocator<char>(CurrentMemoryContext)),
+		  string_arena(CurrentMemoryContext),
 		  wide128_arena(PgMemoryContextAllocator<NumericWideInt>(CurrentMemoryContext))
 	{
 		std::memset(wide128_slot_index, 0xFF, sizeof(wide128_slot_index));
@@ -604,11 +754,13 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	DataChunk(const DataChunk &other)
 		: count(0),
 		  constant_slot_mask{0, 0, 0},
+		  dict_slot_mask{0, 0, 0},
 		  has_selection(false),
 		  any_dict_active(false),
+		  any_cross_slot_dict(false),
 		  any_const_active(false),
 		  wide128_slot_mask{0, 0, 0},
-		  string_arena(PgMemoryContextAllocator<char>(CurrentMemoryContext)),
+		  string_arena(CurrentMemoryContext),
 		  wide128_arena(PgMemoryContextAllocator<NumericWideInt>(CurrentMemoryContext))
 	{
 		std::memset(wide128_slot_index, 0xFF, sizeof(wide128_slot_index));
@@ -636,22 +788,65 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		nulls.copy_active_rows(other.nulls, other.count);
 		validity_masks.copy_active_rows(other.validity_masks, 1);
 
-		any_dict_active = other.any_dict_active;
+		if (any_dict_active)
+			clear_dictionaries();
 		if (other.any_dict_active)
 		{
-			const uint16_t dict_rows = other.logical_count();
-			double_dict_indices.copy_active_rows(other.double_dict_indices, dict_rows);
-			int64_dict_indices.copy_active_rows(other.int64_dict_indices, dict_rows);
-			int32_dict_indices.copy_active_rows(other.int32_dict_indices, dict_rows);
-			string_dict_indices.copy_active_rows(other.string_dict_indices, dict_rows);
-			std::memcpy(double_dict, other.double_dict, sizeof(double_dict));
-			std::memcpy(int64_dict, other.int64_dict, sizeof(int64_dict));
-			std::memcpy(int32_dict, other.int32_dict, sizeof(int32_dict));
-			std::memcpy(string_dict, other.string_dict, sizeof(string_dict));
-		}
-		else
-		{
-			clear_dictionaries();
+			const uint16_t dict_rows = other.count;
+			std::memcpy(dict_slot_mask, other.dict_slot_mask, sizeof(dict_slot_mask));
+			any_dict_active =
+				((dict_slot_mask[0] | dict_slot_mask[1] | dict_slot_mask[2]) != 0);
+			any_cross_slot_dict = other.any_cross_slot_dict;
+			other.for_each_dict_slot([&](uint8_t slot) {
+				if (other.double_dict[slot].active)
+				{
+					double_dict[slot] = other.double_dict[slot];
+					double_dict_indices.copy_slot_rows(other.double_dict_indices, slot, dict_rows);
+					if (double_dict[slot].dict_size > dict_rows)
+					{
+						const uint8_t src = double_dict[slot].source_slot;
+						const uint16_t ds = double_dict[slot].dict_size;
+						double_columns.copy_slot_rows(other.double_columns, src, ds);
+						nulls.copy_slot_rows(other.nulls, src, ds);
+					}
+				}
+				if (other.int64_dict[slot].active)
+				{
+					int64_dict[slot] = other.int64_dict[slot];
+					int64_dict_indices.copy_slot_rows(other.int64_dict_indices, slot, dict_rows);
+					if (int64_dict[slot].dict_size > dict_rows)
+					{
+						const uint8_t src = int64_dict[slot].source_slot;
+						const uint16_t ds = int64_dict[slot].dict_size;
+						int64_columns.copy_slot_rows(other.int64_columns, src, ds);
+						nulls.copy_slot_rows(other.nulls, src, ds);
+					}
+				}
+				if (other.int32_dict[slot].active)
+				{
+					int32_dict[slot] = other.int32_dict[slot];
+					int32_dict_indices.copy_slot_rows(other.int32_dict_indices, slot, dict_rows);
+					if (int32_dict[slot].dict_size > dict_rows)
+					{
+						const uint8_t src = int32_dict[slot].source_slot;
+						const uint16_t ds = int32_dict[slot].dict_size;
+						int32_columns.copy_slot_rows(other.int32_columns, src, ds);
+						nulls.copy_slot_rows(other.nulls, src, ds);
+					}
+				}
+				if (other.string_dict[slot].active)
+				{
+					string_dict[slot] = other.string_dict[slot];
+					string_dict_indices.copy_slot_rows(other.string_dict_indices, slot, dict_rows);
+					if (string_dict[slot].dict_size > dict_rows)
+					{
+						const uint8_t src = string_dict[slot].source_slot;
+						const uint16_t ds = string_dict[slot].dict_size;
+						string_columns.copy_slot_rows(other.string_columns, src, ds);
+						nulls.copy_slot_rows(other.nulls, src, ds);
+					}
+				}
+			});
 		}
 
 		any_const_active = other.any_const_active;
@@ -827,15 +1022,68 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		set_constant_bit(slot);
 	}
 
+	inline bool has_dict_bit(uint8_t slot) const
+	{
+		return (dict_slot_mask[slot >> 6] & (uint64_t{1} << (slot & 63u))) != 0;
+	}
+
+	inline void set_dict_bit(uint8_t slot)
+	{
+		dict_slot_mask[slot >> 6] |= (uint64_t{1} << (slot & 63u));
+		any_dict_active = true;
+	}
+
+	inline void clear_dict_bit(uint8_t slot)
+	{
+		dict_slot_mask[slot >> 6] &= ~(uint64_t{1} << (slot & 63u));
+		any_dict_active =
+			((dict_slot_mask[0] | dict_slot_mask[1] | dict_slot_mask[2]) != 0);
+		if (!any_dict_active)
+			any_cross_slot_dict = false;
+	}
+
+	inline void refresh_dict_bit_for_slot(uint8_t slot)
+	{
+		const bool any_on_slot =
+			int32_dict[slot].active || int64_dict[slot].active ||
+			double_dict[slot].active || string_dict[slot].active;
+		if (any_on_slot)
+			set_dict_bit(slot);
+		else
+			clear_dict_bit(slot);
+	}
+
+	template <typename Fn>
+	inline void for_each_dict_slot(Fn &&fn) const
+	{
+		for (uint16_t word_idx = 0; word_idx < 3; ++word_idx)
+		{
+			uint64_t bits = dict_slot_mask[word_idx];
+			while (bits != 0)
+			{
+				const uint8_t bit = static_cast<uint8_t>(__builtin_ctzll(bits));
+				const uint8_t slot = static_cast<uint8_t>((word_idx << 6) | bit);
+				fn(slot);
+				bits &= (bits - 1u);
+			}
+		}
+	}
+
 	void clear_dictionaries()
 	{
 		if (!any_dict_active)
 			return;
-		std::memset(double_dict, 0, sizeof(double_dict));
-		std::memset(int64_dict, 0, sizeof(int64_dict));
-		std::memset(int32_dict, 0, sizeof(int32_dict));
-		std::memset(string_dict, 0, sizeof(string_dict));
+		for_each_dict_slot([&](uint8_t s) {
+			double_dict[s] = VecDictionaryDesc{false, 0, 0};
+			int64_dict[s] = VecDictionaryDesc{false, 0, 0};
+			int32_dict[s] = VecDictionaryDesc{false, 0, 0};
+			string_dict[s] = VecDictionaryDesc{false, 0, 0};
+		});
+		dict_slot_mask[0] = 0;
+		dict_slot_mask[1] = 0;
+		dict_slot_mask[2] = 0;
 		any_dict_active = false;
+		any_cross_slot_dict = false;
 	}
 
 	inline bool has_wide128_bit(uint8_t slot) const
@@ -882,53 +1130,170 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		}
 	}
 
-	bool has_any_dictionary() const
+	inline bool has_any_dictionary() const
 	{
 		return any_dict_active;
 	}
 
-	bool is_encoded() const
+	inline bool has_any_dictionary_on_slot(uint8_t slot) const
+	{
+		return unlikely(any_dict_active && has_dict_bit(slot));
+	}
+
+	inline bool is_encoded() const
 	{
 		return has_selection || any_const_active || any_dict_active;
 	}
 
-	bool has_int32_dictionary(uint8_t slot) const { return int32_dict[slot].active; }
-	bool has_int64_dictionary(uint8_t slot) const { return int64_dict[slot].active; }
-	bool has_double_dictionary(uint8_t slot) const { return double_dict[slot].active; }
-	bool has_string_dictionary(uint8_t slot) const { return string_dict[slot].active; }
+	inline bool has_int32_dictionary(uint8_t slot) const
+	{
+		return unlikely(any_dict_active && has_dict_bit(slot)) && int32_dict[slot].active;
+	}
+	inline bool has_int64_dictionary(uint8_t slot) const
+	{
+		return unlikely(any_dict_active && has_dict_bit(slot)) && int64_dict[slot].active;
+	}
+	inline bool has_double_dictionary(uint8_t slot) const
+	{
+		return unlikely(any_dict_active && has_dict_bit(slot)) && double_dict[slot].active;
+	}
+	inline bool has_string_dictionary(uint8_t slot) const
+	{
+		return unlikely(any_dict_active && has_dict_bit(slot)) && string_dict[slot].active;
+	}
 
-	void clear_int32_dictionary(uint8_t slot) { int32_dict[slot] = VecDictionaryDesc{false, 0, 0}; }
-	void clear_int64_dictionary(uint8_t slot) { int64_dict[slot] = VecDictionaryDesc{false, 0, 0}; }
-	void clear_double_dictionary(uint8_t slot) { double_dict[slot] = VecDictionaryDesc{false, 0, 0}; }
-	void clear_string_dictionary(uint8_t slot) { string_dict[slot] = VecDictionaryDesc{false, 0, 0}; }
+	uint16_t int32_dict_size(uint8_t slot) const { return int32_dict[slot].dict_size; }
+	uint16_t int64_dict_size(uint8_t slot) const { return int64_dict[slot].dict_size; }
+	uint16_t double_dict_size(uint8_t slot) const { return double_dict[slot].dict_size; }
+	uint16_t string_dict_size(uint8_t slot) const { return string_dict[slot].dict_size; }
 
-	void set_int32_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n)
+	inline void recompute_any_dict_active()
 	{
-		clear_constant(slot);
-		int32_dict[slot] = VecDictionaryDesc{true, source_slot, 0};
-		any_dict_active = true;
-		std::memcpy(int32_dict_indices[slot], indices, logical_n * sizeof(uint16_t));
+		any_dict_active =
+			((dict_slot_mask[0] | dict_slot_mask[1] | dict_slot_mask[2]) != 0);
+		if (!any_dict_active)
+			any_cross_slot_dict = false;
 	}
-	void set_int64_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n)
+
+	void clear_int32_dictionary(uint8_t slot)
 	{
-		clear_constant(slot);
-		int64_dict[slot] = VecDictionaryDesc{true, source_slot, 0};
-		any_dict_active = true;
-		std::memcpy(int64_dict_indices[slot], indices, logical_n * sizeof(uint16_t));
+		if (!has_int32_dictionary(slot))
+			return;
+		int32_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		refresh_dict_bit_for_slot(slot);
 	}
-	void set_double_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n)
+	void clear_int64_dictionary(uint8_t slot)
 	{
-		clear_constant(slot);
-		double_dict[slot] = VecDictionaryDesc{true, source_slot, 0};
-		any_dict_active = true;
-		std::memcpy(double_dict_indices[slot], indices, logical_n * sizeof(uint16_t));
+		if (!has_int64_dictionary(slot))
+			return;
+		int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		refresh_dict_bit_for_slot(slot);
 	}
-	void set_string_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n)
+	void clear_double_dictionary(uint8_t slot)
+	{
+		if (!has_double_dictionary(slot))
+			return;
+		double_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		refresh_dict_bit_for_slot(slot);
+	}
+	void clear_string_dictionary(uint8_t slot)
+	{
+		if (!has_string_dictionary(slot))
+			return;
+		string_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		refresh_dict_bit_for_slot(slot);
+	}
+
+	void clear_dictionary_slot(uint8_t slot)
+	{
+		if (!has_any_dictionary_on_slot(slot))
+			return;
+		int32_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		double_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		string_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		clear_dict_bit(slot);
+	}
+
+	void set_int32_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n, uint16_t dict_size = 0)
 	{
 		clear_constant(slot);
-		string_dict[slot] = VecDictionaryDesc{true, source_slot, 0};
-		any_dict_active = true;
-		std::memcpy(string_dict_indices[slot], indices, logical_n * sizeof(uint16_t));
+		if (unlikely(has_dict_bit(slot)))
+		{
+			int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			double_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			string_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		}
+		int32_dict[slot] = VecDictionaryDesc{true, source_slot, dict_size};
+		set_dict_bit(slot);
+		if (source_slot != slot)
+			any_cross_slot_dict = true;
+		if (indices != nullptr && logical_n > 0)
+		{
+			uint16_t *dst = int32_dict_indices[slot];
+			if (dst != indices)
+				std::memcpy(dst, indices, logical_n * sizeof(uint16_t));
+		}
+	}
+	void set_int64_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n, uint16_t dict_size = 0)
+	{
+		clear_constant(slot);
+		if (unlikely(has_dict_bit(slot)))
+		{
+			int32_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			double_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			string_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		}
+		int64_dict[slot] = VecDictionaryDesc{true, source_slot, dict_size};
+		set_dict_bit(slot);
+		if (source_slot != slot)
+			any_cross_slot_dict = true;
+		if (indices != nullptr && logical_n > 0)
+		{
+			uint16_t *dst = int64_dict_indices[slot];
+			if (dst != indices)
+				std::memcpy(dst, indices, logical_n * sizeof(uint16_t));
+		}
+	}
+	void set_double_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n, uint16_t dict_size = 0)
+	{
+		clear_constant(slot);
+		if (unlikely(has_dict_bit(slot)))
+		{
+			int32_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			string_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		}
+		double_dict[slot] = VecDictionaryDesc{true, source_slot, dict_size};
+		set_dict_bit(slot);
+		if (source_slot != slot)
+			any_cross_slot_dict = true;
+		if (indices != nullptr && logical_n > 0)
+		{
+			uint16_t *dst = double_dict_indices[slot];
+			if (dst != indices)
+				std::memcpy(dst, indices, logical_n * sizeof(uint16_t));
+		}
+	}
+	void set_string_dictionary(uint8_t slot, uint8_t source_slot, const uint16_t *indices, uint16_t logical_n, uint16_t dict_size = 0)
+	{
+		clear_constant(slot);
+		if (unlikely(has_dict_bit(slot)))
+		{
+			int32_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+			double_dict[slot] = VecDictionaryDesc{false, 0, 0};
+		}
+		string_dict[slot] = VecDictionaryDesc{true, source_slot, dict_size};
+		set_dict_bit(slot);
+		if (source_slot != slot)
+			any_cross_slot_dict = true;
+		if (indices != nullptr && logical_n > 0)
+		{
+			uint16_t *dst = string_dict_indices[slot];
+			if (dst != indices)
+				std::memcpy(dst, indices, logical_n * sizeof(uint16_t));
+		}
 	}
 
 	inline ValidityMask<Capacity> &validity(uint8_t slot)
@@ -972,16 +1337,42 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].is_null;
-		if (unlikely(any_dict_active))
+		if (unlikely(any_dict_active && has_dict_bit(slot)))
 		{
+			uint8_t src = slot;
+			uint16_t idx = row_idx;
+			bool found = false;
 			if (int32_dict[slot].active)
-				return is_null(int32_dict[slot].source_slot, int32_dict_indices[slot][row_idx]);
-			if (int64_dict[slot].active)
-				return is_null(int64_dict[slot].source_slot, int64_dict_indices[slot][row_idx]);
-			if (double_dict[slot].active)
-				return is_null(double_dict[slot].source_slot, double_dict_indices[slot][row_idx]);
-			if (string_dict[slot].active)
-				return is_null(string_dict[slot].source_slot, string_dict_indices[slot][row_idx]);
+			{
+				src = int32_dict[slot].source_slot;
+				idx = int32_dict_indices[slot][row_idx];
+				found = true;
+			}
+			else if (int64_dict[slot].active)
+			{
+				src = int64_dict[slot].source_slot;
+				idx = int64_dict_indices[slot][row_idx];
+				found = true;
+			}
+			else if (double_dict[slot].active)
+			{
+				src = double_dict[slot].source_slot;
+				idx = double_dict_indices[slot][row_idx];
+				found = true;
+			}
+			else if (string_dict[slot].active)
+			{
+				src = string_dict[slot].source_slot;
+				idx = string_dict_indices[slot][row_idx];
+				found = true;
+			}
+			if (found)
+			{
+				if (src != slot && any_const_active && has_constant_bit(src))
+					return constants[src].is_null;
+				const uint8_t *nb = nulls.try_get(src);
+				return nb != nullptr && nb[idx] != 0;
+			}
 		}
 		const uint8_t *nb = nulls.try_get(slot);
 		return nb != nullptr && nb[row_idx] != 0;
@@ -993,6 +1384,26 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			return false;
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].is_null;
+		if (unlikely(any_dict_active && has_dict_bit(slot)))
+		{
+			const VecDictionaryDesc *desc = nullptr;
+			if (int32_dict[slot].active)
+				desc = &int32_dict[slot];
+			else if (int64_dict[slot].active)
+				desc = &int64_dict[slot];
+			else if (double_dict[slot].active)
+				desc = &double_dict[slot];
+			else if (string_dict[slot].active)
+				desc = &string_dict[slot];
+			if (desc != nullptr)
+			{
+				if (desc->source_slot != slot && is_constant(desc->source_slot))
+					return constants[desc->source_slot].is_null;
+				const uint8_t *nb = nulls.try_get(desc->source_slot);
+				const uint16_t n = desc->dict_size > 0 ? desc->dict_size : row_count;
+				return nb != nullptr && std::memchr(nb, 1, n) != nullptr;
+			}
+		}
 		const uint8_t *nb = nulls.try_get(slot);
 		return nb != nullptr && std::memchr(nb, 1, row_count) != nullptr;
 	}
@@ -1001,7 +1412,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].i32;
-		if (unlikely(any_dict_active && int32_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && int32_dict[slot].active))
 			return int32_columns[int32_dict[slot].source_slot][int32_dict_indices[slot][row_idx]];
 		return int32_columns[slot][row_idx];
 	}
@@ -1010,7 +1421,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].i64;
-		if (unlikely(any_dict_active && int64_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && int64_dict[slot].active))
 			return int64_columns[int64_dict[slot].source_slot][int64_dict_indices[slot][row_idx]];
 		return int64_columns[slot][row_idx];
 	}
@@ -1019,7 +1430,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].kind == VecConstantKind::WIDE128;
-		const uint8_t eff_slot = (any_dict_active && int64_dict[slot].active)
+		const uint8_t eff_slot = (unlikely(any_dict_active && has_dict_bit(slot)) && int64_dict[slot].active)
 			? int64_dict[slot].source_slot : slot;
 		return has_wide128_bit(eff_slot);
 	}
@@ -1079,7 +1490,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].wide;
-		if (unlikely(any_dict_active && int64_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && int64_dict[slot].active))
 		{
 			const uint8_t src = int64_dict[slot].source_slot;
 			const uint16_t idx = int64_dict_indices[slot][row_idx];
@@ -1096,7 +1507,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].f64;
-		if (unlikely(any_dict_active && double_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && double_dict[slot].active))
 			return double_columns[double_dict[slot].source_slot][double_dict_indices[slot][row_idx]];
 		return double_columns[slot][row_idx];
 	}
@@ -1105,7 +1516,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	{
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return constants[slot].str;
-		if (unlikely(any_dict_active && string_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && string_dict[slot].active))
 			return string_columns[string_dict[slot].source_slot][string_dict_indices[slot][row_idx]];
 		return string_columns[slot][row_idx];
 	}
@@ -1115,7 +1526,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		if (unlikely(any_const_active && has_constant_bit(slot)))
 			return VecStringRefDataPtr(constants[slot].str, string_arena.data());
 		const VecStringRef *ref = nullptr;
-		if (unlikely(any_dict_active && string_dict[slot].active))
+		if (unlikely(any_dict_active && has_dict_bit(slot) && string_dict[slot].active))
 			ref = &string_columns[string_dict[slot].source_slot][string_dict_indices[slot][row_idx]];
 		else
 			ref = &string_columns[slot][row_idx];
@@ -1200,7 +1611,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	}
 
 	/* Compacts flat/wide columns in-place using `sel` while leaving Constant
-	 * Vectors untouched (constants are row-position-invariant). */
+	 * Vectors and self-contained Dictionary tables untouched. */
 	void compact_selection()
 	{
 		if (!has_selection)
@@ -1211,7 +1622,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			reset_lightweight();
 			return;
 		}
-		if (any_dict_active)
+		if (unlikely(any_cross_slot_dict))
 			materialize_dictionaries();
 
 		uint16_t first_diff = 0;
@@ -1241,7 +1652,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			{
 				for (uint16_t slot = 0; slot < double_columns.max_slot_count; ++slot)
 				{
-					if (!double_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!double_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					double *col = double_columns[slot];
 					for (uint16_t w = first_diff; w < selected; ++w)
@@ -1249,7 +1661,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < int64_columns.max_slot_count; ++slot)
 				{
-					if (is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					if (int64_columns.has_slot(slot))
 					{
@@ -1257,7 +1670,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 						for (uint16_t w = first_diff; w < selected; ++w)
 							col[w] = col[sids[w]];
 					}
-					if (NumericWideInt *wcol = wide128_slot_data(static_cast<uint8_t>(slot)))
+					if (NumericWideInt *wcol = wide128_slot_data(s))
 					{
 						for (uint16_t w = first_diff; w < selected; ++w)
 							wcol[w] = wcol[sids[w]];
@@ -1265,7 +1678,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < int32_columns.max_slot_count; ++slot)
 				{
-					if (!int32_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!int32_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					int32_t *col = int32_columns[slot];
 					for (uint16_t w = first_diff; w < selected; ++w)
@@ -1273,7 +1687,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < string_columns.max_slot_count; ++slot)
 				{
-					if (!string_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!string_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					VecStringRef *col = string_columns[slot];
 					for (uint16_t w = first_diff; w < selected; ++w)
@@ -1281,18 +1696,49 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < nulls.max_slot_count; ++slot)
 				{
-					if (!nulls.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!nulls.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					uint8_t *col = nulls[slot];
 					for (uint16_t w = first_diff; w < selected; ++w)
 						col[w] = col[sids[w]];
+				}
+				if (any_dict_active)
+				{
+					for_each_dict_slot([&](uint8_t slot) {
+						if (int32_dict[slot].active)
+						{
+							uint16_t *col = int32_dict_indices[slot];
+							for (uint16_t w = first_diff; w < selected; ++w)
+								col[w] = col[sids[w]];
+						}
+						if (int64_dict[slot].active)
+						{
+							uint16_t *col = int64_dict_indices[slot];
+							for (uint16_t w = first_diff; w < selected; ++w)
+								col[w] = col[sids[w]];
+						}
+						if (double_dict[slot].active)
+						{
+							uint16_t *col = double_dict_indices[slot];
+							for (uint16_t w = first_diff; w < selected; ++w)
+								col[w] = col[sids[w]];
+						}
+						if (string_dict[slot].active)
+						{
+							uint16_t *col = string_dict_indices[slot];
+							for (uint16_t w = first_diff; w < selected; ++w)
+								col[w] = col[sids[w]];
+						}
+					});
 				}
 			}
 			else
 			{
 				for (uint16_t slot = 0; slot < double_columns.max_slot_count; ++slot)
 				{
-					if (!double_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!double_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					double tmp[Capacity];
 					for (uint16_t i = 0; i < selected; ++i)
@@ -1301,7 +1747,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < int64_columns.max_slot_count; ++slot)
 				{
-					if (is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					if (int64_columns.has_slot(slot))
 					{
@@ -1310,7 +1757,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 							tmp[i] = int64_columns[slot][sel.row_ids[i]];
 						std::memcpy(int64_columns[slot], tmp, selected * sizeof(int64_t));
 					}
-					if (NumericWideInt *w = wide128_slot_data(static_cast<uint8_t>(slot)))
+					if (NumericWideInt *w = wide128_slot_data(s))
 					{
 						NumericWideInt wtmp[Capacity];
 						for (uint16_t i = 0; i < selected; ++i)
@@ -1320,7 +1767,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < int32_columns.max_slot_count; ++slot)
 				{
-					if (!int32_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!int32_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					int32_t tmp[Capacity];
 					for (uint16_t i = 0; i < selected; ++i)
@@ -1329,7 +1777,8 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < string_columns.max_slot_count; ++slot)
 				{
-					if (!string_columns.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!string_columns.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					VecStringRef tmp[Capacity];
 					for (uint16_t i = 0; i < selected; ++i)
@@ -1338,18 +1787,57 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 				}
 				for (uint16_t slot = 0; slot < nulls.max_slot_count; ++slot)
 				{
-					if (!nulls.has_slot(slot) || is_constant(static_cast<uint8_t>(slot)))
+					const uint8_t s = static_cast<uint8_t>(slot);
+					if (!nulls.has_slot(slot) || is_constant(s) || has_any_dictionary_on_slot(s))
 						continue;
 					uint8_t tmp[Capacity];
 					for (uint16_t i = 0; i < selected; ++i)
 						tmp[i] = nulls[slot][sel.row_ids[i]];
 					std::memcpy(nulls[slot], tmp, selected * sizeof(uint8_t));
 				}
+				if (any_dict_active)
+				{
+					for_each_dict_slot([&](uint8_t slot) {
+						if (int32_dict[slot].active)
+						{
+							uint16_t *col = int32_dict_indices[slot];
+							uint16_t tmp[Capacity];
+							for (uint16_t i = 0; i < selected; ++i)
+								tmp[i] = col[sids[i]];
+							std::memcpy(col, tmp, selected * sizeof(uint16_t));
+						}
+						if (int64_dict[slot].active)
+						{
+							uint16_t *col = int64_dict_indices[slot];
+							uint16_t tmp[Capacity];
+							for (uint16_t i = 0; i < selected; ++i)
+								tmp[i] = col[sids[i]];
+							std::memcpy(col, tmp, selected * sizeof(uint16_t));
+						}
+						if (double_dict[slot].active)
+						{
+							uint16_t *col = double_dict_indices[slot];
+							uint16_t tmp[Capacity];
+							for (uint16_t i = 0; i < selected; ++i)
+								tmp[i] = col[sids[i]];
+							std::memcpy(col, tmp, selected * sizeof(uint16_t));
+						}
+						if (string_dict[slot].active)
+						{
+							uint16_t *col = string_dict_indices[slot];
+							uint16_t tmp[Capacity];
+							for (uint16_t i = 0; i < selected; ++i)
+								tmp[i] = col[sids[i]];
+							std::memcpy(col, tmp, selected * sizeof(uint16_t));
+						}
+					});
+				}
 			}
 			for (uint16_t slot = 0; slot < validity_masks.max_slot_count; ++slot)
 			{
-				if (validity_masks.has_slot(slot) && !is_constant(static_cast<uint8_t>(slot)))
-					sync_validity_from_nulls(static_cast<uint8_t>(slot), selected);
+				const uint8_t s = static_cast<uint8_t>(slot);
+				if (validity_masks.has_slot(slot) && !is_constant(s) && !has_any_dictionary_on_slot(s))
+					sync_validity_from_nulls(s, selected);
 			}
 		}
 
@@ -1358,88 +1846,223 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		has_selection = false;
 	}
 
+	void materialize_dictionaries_referencing(uint8_t target_slot, uint16_t row_count)
+	{
+		if (likely(!any_cross_slot_dict || !any_dict_active))
+			return;
+		const uint64_t snap[3] = {dict_slot_mask[0], dict_slot_mask[1], dict_slot_mask[2]};
+		for (uint16_t w = 0; w < 3; ++w)
+		{
+			uint64_t bits = snap[w];
+			while (bits != 0)
+			{
+				const uint8_t bit = static_cast<uint8_t>(__builtin_ctzll(bits));
+				const uint8_t other = static_cast<uint8_t>((w << 6) | bit);
+				bits &= (bits - 1u);
+				if (other == target_slot || !has_dict_bit(other))
+					continue;
+				if ((int32_dict[other].active && int32_dict[other].source_slot == target_slot) ||
+				    (int64_dict[other].active && int64_dict[other].source_slot == target_slot) ||
+				    (double_dict[other].active && double_dict[other].source_slot == target_slot) ||
+				    (string_dict[other].active && string_dict[other].source_slot == target_slot))
+				{
+					materialize_dictionary_slot(other, row_count);
+				}
+			}
+		}
+	}
+
+	template <typename T>
+	void materialize_typed_dict_slot(uint8_t slot,
+	                                 uint16_t n,
+	                                 VecDictionaryDesc *dict_descs,
+	                                 DataChunkColumnBank<uint16_t, Capacity> &dict_idx_bank,
+	                                 DataChunkColumnBank<T, Capacity> &col_bank,
+	                                 T VecConstantSlot::*const_field)
+	{
+		const VecDictionaryDesc d = dict_descs[slot];
+		if (d.source_slot != slot && is_constant(d.source_slot))
+		{
+			const T cv = constants[d.source_slot].*const_field;
+			const uint8_t cn = constants[d.source_slot].is_null ? 1 : 0;
+			dict_descs[slot] = VecDictionaryDesc{false, 0, 0};
+			T *__restrict dst = col_bank[slot];
+			for (uint16_t r = 0; r < n; ++r)
+				dst[r] = cv;
+			std::memset(nulls[slot], cn, n);
+			return;
+		}
+		const uint16_t *__restrict idx = dict_idx_bank[slot];
+		const T *__restrict svals = col_bank[d.source_slot];
+		const uint8_t *__restrict snb = nulls.try_get(d.source_slot);
+		const uint16_t null_check_len =
+			(d.dict_size > 0 && d.dict_size <= Capacity) ? d.dict_size : Capacity;
+		const bool has_nulls = (snb != nullptr) &&
+			std::memchr(snb, 1, null_check_len) != nullptr;
+		if (d.source_slot == slot)
+		{
+			T tmp[Capacity];
+			for (uint16_t r = 0; r < n; ++r)
+				tmp[r] = svals[idx[r]];
+			dict_descs[slot] = VecDictionaryDesc{false, 0, 0};
+			std::memcpy(col_bank[slot], tmp, n * sizeof(T));
+			if (!has_nulls)
+				std::memset(nulls[slot], 0, n);
+			else
+			{
+				uint8_t ntmp[Capacity];
+				for (uint16_t r = 0; r < n; ++r)
+					ntmp[r] = snb[idx[r]] != 0 ? 1 : 0;
+				std::memcpy(nulls[slot], ntmp, n);
+			}
+		}
+		else
+		{
+			dict_descs[slot] = VecDictionaryDesc{false, 0, 0};
+			T *__restrict dst = col_bank[slot];
+			for (uint16_t r = 0; r < n; ++r)
+				dst[r] = svals[idx[r]];
+			if (!has_nulls)
+				std::memset(nulls[slot], 0, n);
+			else
+			{
+				uint8_t *__restrict dnb = nulls[slot];
+				for (uint16_t r = 0; r < n; ++r)
+					dnb[r] = snb[idx[r]] != 0 ? 1 : 0;
+			}
+		}
+	}
+
+	void materialize_dictionary_slot(uint8_t slot, uint16_t row_count)
+	{
+		if (!has_any_dictionary_on_slot(slot))
+			return;
+		const uint16_t n = row_count;
+		if (unlikely(any_cross_slot_dict))
+			materialize_dictionaries_referencing(slot, n);
+		if (int32_dict[slot].active)
+		{
+			materialize_typed_dict_slot<int32_t>(
+				slot, n, int32_dict, int32_dict_indices, int32_columns, &VecConstantSlot::i32);
+		}
+		if (int64_dict[slot].active)
+		{
+			const VecDictionaryDesc d = int64_dict[slot];
+			if (d.source_slot != slot && is_constant(d.source_slot) &&
+				constants[d.source_slot].kind == VecConstantKind::WIDE128)
+			{
+				const NumericWideInt cw = constants[d.source_slot].wide;
+				const uint8_t cn = constants[d.source_slot].is_null ? 1 : 0;
+				int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+				NumericWideInt *slab = ensure_wide128_slot(slot, 0);
+				int64_t *dst = int64_columns[slot];
+				const int64_t lo = static_cast<int64_t>(WideIntLow64(cw));
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					slab[r] = cw;
+					dst[r] = lo;
+				}
+				std::memset(nulls[slot], cn, n);
+			}
+			else if (has_wide128_bit(d.source_slot))
+			{
+				const uint16_t *__restrict idx = int64_dict_indices[slot];
+				const NumericWideInt *wsrc = wide128_slot_data(d.source_slot);
+				const uint8_t *__restrict snb = nulls.try_get(d.source_slot);
+				const uint16_t null_check_len =
+					(d.dict_size > 0 && d.dict_size <= Capacity) ? d.dict_size : Capacity;
+				const bool has_nulls = (snb != nullptr) &&
+					std::memchr(snb, 1, null_check_len) != nullptr;
+				NumericWideInt wtmp[Capacity];
+				for (uint16_t r = 0; r < n; ++r)
+					wtmp[r] = wsrc[idx[r]];
+				uint8_t ntmp[Capacity];
+				if (has_nulls)
+				{
+					for (uint16_t r = 0; r < n; ++r)
+						ntmp[r] = snb[idx[r]] != 0 ? 1 : 0;
+				}
+				int64_dict[slot] = VecDictionaryDesc{false, 0, 0};
+				NumericWideInt *slab = ensure_wide128_slot(slot, 0);
+				int64_t *dst = int64_columns[slot];
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					slab[r] = wtmp[r];
+					dst[r] = static_cast<int64_t>(WideIntLow64(wtmp[r]));
+				}
+				if (!has_nulls)
+					std::memset(nulls[slot], 0, n);
+				else
+					std::memcpy(nulls[slot], ntmp, n);
+			}
+			else
+			{
+				clear_wide128_bit(slot);
+				materialize_typed_dict_slot<int64_t>(
+					slot, n, int64_dict, int64_dict_indices, int64_columns, &VecConstantSlot::i64);
+			}
+		}
+		if (double_dict[slot].active)
+		{
+			materialize_typed_dict_slot<double>(
+				slot, n, double_dict, double_dict_indices, double_columns, &VecConstantSlot::f64);
+		}
+		if (string_dict[slot].active)
+		{
+			materialize_typed_dict_slot<VecStringRef>(
+				slot, n, string_dict, string_dict_indices, string_columns, &VecConstantSlot::str);
+		}
+		if (ValidityMask<Capacity> *vm = validity_masks.try_get(slot))
+			vm->from_null_bytes(nulls[slot], n);
+		clear_dict_bit(slot);
+	}
+
 	void materialize_dictionaries()
 	{
 		if (!any_dict_active)
 			return;
 		const uint16_t n = count;
-		for (uint16_t slot = 0; slot < kDataChunkMaxSlots; ++slot)
+		if (unlikely(any_cross_slot_dict))
 		{
-			const uint8_t s = static_cast<uint8_t>(slot);
-			if (int32_dict[slot].active)
+			const uint64_t snap0[3] = {dict_slot_mask[0], dict_slot_mask[1], dict_slot_mask[2]};
+			for (uint16_t w = 0; w < 3; ++w)
 			{
-				int32_t tmp[Capacity];
-				uint8_t ntmp[Capacity];
-				for (uint16_t r = 0; r < n; ++r)
+				uint64_t bits = snap0[w];
+				while (bits != 0)
 				{
-					tmp[r] = get_int32(s, r);
-					ntmp[r] = is_null(s, r) ? 1 : 0;
+					const uint8_t bit = static_cast<uint8_t>(__builtin_ctzll(bits));
+					const uint8_t s = static_cast<uint8_t>((w << 6) | bit);
+					bits &= (bits - 1u);
+					if (!has_dict_bit(s))
+						continue;
+					const bool cross_slot =
+						(int32_dict[s].active && int32_dict[s].source_slot != s) ||
+						(int64_dict[s].active && int64_dict[s].source_slot != s) ||
+						(double_dict[s].active && double_dict[s].source_slot != s) ||
+						(string_dict[s].active && string_dict[s].source_slot != s);
+					if (cross_slot)
+						materialize_dictionary_slot(s, n);
 				}
-				clear_int32_dictionary(s);
-				std::memcpy(int32_columns[slot], tmp, n * sizeof(int32_t));
-				std::memcpy(nulls[slot], ntmp, n);
-			}
-			if (int64_dict[slot].active)
-			{
-				const bool wide = has_wide128(s);
-				uint8_t ntmp[Capacity];
-				if (wide)
-				{
-					NumericWideInt wtmp[Capacity];
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						wtmp[r] = get_wide128(s, r);
-						ntmp[r] = is_null(s, r) ? 1 : 0;
-					}
-					clear_int64_dictionary(s);
-					NumericWideInt *slab = ensure_wide128_slot(s, 0);
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						slab[r] = wtmp[r];
-						int64_columns[slot][r] = static_cast<int64_t>(WideIntLow64(wtmp[r]));
-					}
-				}
-				else
-				{
-					int64_t tmp[Capacity];
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						tmp[r] = get_int64(s, r);
-						ntmp[r] = is_null(s, r) ? 1 : 0;
-					}
-					clear_int64_dictionary(s);
-					std::memcpy(int64_columns[slot], tmp, n * sizeof(int64_t));
-				}
-				std::memcpy(nulls[slot], ntmp, n);
-			}
-			if (double_dict[slot].active)
-			{
-				double tmp[Capacity];
-				uint8_t ntmp[Capacity];
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					tmp[r] = get_double(s, r);
-					ntmp[r] = is_null(s, r) ? 1 : 0;
-				}
-				clear_double_dictionary(s);
-				std::memcpy(double_columns[slot], tmp, n * sizeof(double));
-				std::memcpy(nulls[slot], ntmp, n);
-			}
-			if (string_dict[slot].active)
-			{
-				VecStringRef tmp[Capacity];
-				uint8_t ntmp[Capacity];
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					tmp[r] = get_string_ref(s, r);
-					ntmp[r] = is_null(s, r) ? 1 : 0;
-				}
-				clear_string_dictionary(s);
-				std::memcpy(string_columns[slot], tmp, n * sizeof(VecStringRef));
-				std::memcpy(nulls[slot], ntmp, n);
 			}
 		}
+		const uint64_t snap1[3] = {dict_slot_mask[0], dict_slot_mask[1], dict_slot_mask[2]};
+		for (uint16_t w = 0; w < 3; ++w)
+		{
+			uint64_t bits = snap1[w];
+			while (bits != 0)
+			{
+				const uint8_t bit = static_cast<uint8_t>(__builtin_ctzll(bits));
+				const uint8_t s = static_cast<uint8_t>((w << 6) | bit);
+				bits &= (bits - 1u);
+				if (has_dict_bit(s))
+					materialize_dictionary_slot(s, n);
+			}
+		}
+		dict_slot_mask[0] = 0;
+		dict_slot_mask[1] = 0;
+		dict_slot_mask[2] = 0;
 		any_dict_active = false;
+		any_cross_slot_dict = false;
 	}
 
 	/* Normalizes any SelectionVector, Dictionary Vector, or Constant Vector
@@ -1469,7 +2092,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			return ref;
 		}
 		ref.offset = static_cast<uint32_t>(string_arena.size());
-		string_arena.insert(string_arena.end(), data, data + len);
+		string_arena.append(data, len);
 		return ref;
 	}
 
@@ -1491,7 +2114,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			v.constant = &constants[slot];
 			return v;
 		}
-		if (unlikely(any_dict_active))
+		if (unlikely(any_dict_active && has_dict_bit(slot)))
 		{
 			switch (ptype)
 			{
@@ -1500,6 +2123,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 					{
 						v.encoding = VecEncodingKind::DICTIONARY;
 						v.source_slot = int32_dict[slot].source_slot;
+						v.dict_size = int32_dict[slot].dict_size;
 						v.dict_indices = int32_dict_indices.try_get(slot);
 					}
 					break;
@@ -1509,6 +2133,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 					{
 						v.encoding = VecEncodingKind::DICTIONARY;
 						v.source_slot = int64_dict[slot].source_slot;
+						v.dict_size = int64_dict[slot].dict_size;
 						v.dict_indices = int64_dict_indices.try_get(slot);
 					}
 					break;
@@ -1517,6 +2142,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 					{
 						v.encoding = VecEncodingKind::DICTIONARY;
 						v.source_slot = double_dict[slot].source_slot;
+						v.dict_size = double_dict[slot].dict_size;
 						v.dict_indices = double_dict_indices.try_get(slot);
 					}
 					break;
@@ -1525,6 +2151,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 					{
 						v.encoding = VecEncodingKind::DICTIONARY;
 						v.source_slot = string_dict[slot].source_slot;
+						v.dict_size = string_dict[slot].dict_size;
 						v.dict_indices = string_dict_indices.try_get(slot);
 					}
 					break;

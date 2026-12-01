@@ -1937,9 +1937,32 @@ InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
 		elog(ERROR, "pg_yaap: hash join output state metadata is incomplete");
+	bool allow_simple_filter = false;
+	if (resolved_n_filter_inputs > 0 && resolved_n_filter_exprs > 0 && resolved_n_filter_steps > 0)
+	{
+		const auto *f_inputs = ResolveFilterInputs(ctx.dsa, DsaPointerIsValid(join.filter_inputs_dp())
+			? join.filter_inputs_dp()
+			: (join.desc() != nullptr ? join.desc()->body.hash_join.filter_inputs : InvalidDsaPointer));
+		const auto *f_exprs = ResolveFilterExprs(ctx.dsa, DsaPointerIsValid(join.filter_exprs_dp())
+			? join.filter_exprs_dp()
+			: (join.desc() != nullptr ? join.desc()->body.hash_join.filter_exprs : InvalidDsaPointer));
+		const auto *f_steps = ResolveFilterSteps(ctx.dsa, DsaPointerIsValid(join.filter_steps_dp())
+			? join.filter_steps_dp()
+			: (join.desc() != nullptr ? join.desc()->body.hash_join.filter_steps : InvalidDsaPointer));
+		SimpleJoinFilterSpec spec{};
+		allow_simple_filter = TryBuildSimpleJoinFilterSpec(f_inputs,
+			resolved_n_filter_inputs,
+			f_exprs,
+			resolved_n_filter_exprs,
+			f_steps,
+			resolved_n_filter_steps,
+			build_row_layout,
+			spec);
+	}
 	InitializeHashJoinFastProbeState(state.fast_probe, output_columns, output_count,
 		build_row_layout, probe_layout, build_key_layout, join_mode,
-		resolved_n_filter_inputs, resolved_n_filter_exprs, resolved_n_filter_steps);
+		resolved_n_filter_inputs, resolved_n_filter_exprs, resolved_n_filter_steps,
+		allow_simple_filter);
 }
 
 } // namespace
@@ -2123,8 +2146,6 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
 		build_key_layout, build_layout);
-	payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
-		payload->local_state_slot_count, max_rows_, selected_arena_dp);
 	const HashJoinMatchMode join_mode = desc_ != nullptr
 		? desc_->body.hash_join.join_mode : join_mode_;
 	/* The worker has no planner-local probe_stage_. Its aliases retain the
@@ -2133,6 +2154,10 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
 			return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
 		});
+	const uint32_t eff_max_rows = max_rows_ > 0 ? max_rows_
+		: (desc_ != nullptr ? desc_->body.hash_join.max_rows : 0);
+	payload->build_partition_count = HashJoinChoosePartitionCount(
+		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
 		payload->build_partition_count < 2)
 		payload->build_partition_count = 2;
@@ -2195,8 +2220,8 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		global_row_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_layout,
 		global_row_capacity);
-	payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, init_state,
-		selected_arena_dp, max_rows_);
+	payload->direct_segmented_build =
+		CanUseDirectSegmentedHashJoin(ctx, init_state, selected_arena_dp, eff_max_rows);
 	payload->partition_probe_mode = has_partition_probe &&
 		payload->direct_segmented_build && payload->build_partition_count > 1;
 	if (pg_yaap_trace_execution_path)
@@ -3976,6 +4001,99 @@ PhysicalHashJoin::EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_
 }
 
 void
+PhysicalHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
+				       uint32_t &cursor, uint32_t end,
+				       OperatorState &state, PipelineChunk &out)
+{
+	if (cursor >= end || out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+		return;
+	auto &join_state = static_cast<HashJoinOperatorState &>(state);
+	const HashJoinMatchMode mode = desc_ != nullptr ? desc_->body.hash_join.join_mode : join_mode_;
+	if (join_state.batch_dp != batch_dp || join_state.cached_batch_dp != batch_dp ||
+		join_state.cached_batch == nullptr)
+	{
+		join_state.batch_dp = batch_dp;
+		RefreshCachedBatchView(ctx.dsa, join_state, mode);
+	}
+	if (!join_state.fast_probe.initialized)
+		InitializeHashJoinOutputState(ctx, *this, join_state, mode);
+
+	const HashJoinBatch *const batch = join_state.cached_batch;
+	const pg_atomic_uint32 *const words = join_state.cached_matched_bitmap;
+	const HashJoinBatchRowRef *const refs = join_state.cached_row_refs;
+	if (batch == nullptr || words == nullptr || refs == nullptr || end > batch->row_count)
+		elog(ERROR, "pg_yaap: invalid build-output hash join drain state");
+
+	const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+	const TupleDataCollection *staged_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const uint8_t *staged_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint16_t staged = 0;
+
+	const bool want_matched = (mode == HashJoinMatchMode::BUILD_SEMI);
+	while (cursor < end && staged < room)
+	{
+		if ((cursor & 31u) == 0 && cursor + 32u <= end)
+		{
+			const uint32_t raw_word = pg_atomic_read_u32(
+				const_cast<pg_atomic_uint32 *>(&words[cursor >> 5]));
+			uint32_t emit_mask = want_matched ? raw_word : ~raw_word;
+			if (emit_mask == 0)
+			{
+				cursor += 32u;
+				continue;
+			}
+			const uint32_t word_base = cursor;
+			if (emit_mask == UINT32_MAX && static_cast<uint32_t>(room - staged) >= 32u)
+			{
+				for (uint32_t b = 0; b < 32u; ++b)
+				{
+					TupleDataCollection *store = nullptr;
+					staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, word_base + b, &store);
+					staged_tdcs[staged] = store;
+					++staged;
+				}
+				cursor += 32u;
+				continue;
+			}
+			while (emit_mask != 0 && staged < room)
+			{
+				const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(emit_mask));
+				const uint32_t ridx = word_base + bit;
+				emit_mask &= (emit_mask - 1u);
+				TupleDataCollection *store = nullptr;
+				staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, ridx, &store);
+				staged_tdcs[staged] = store;
+				++staged;
+				cursor = ridx + 1u;
+			}
+			if (emit_mask == 0)
+				cursor = word_base + 32u;
+			continue;
+		}
+		const uint32_t ridx = cursor++;
+		const uint32_t word = pg_atomic_read_u32(
+			const_cast<pg_atomic_uint32 *>(&words[ridx >> 5]));
+		const bool matched = (word & (UINT32_C(1) << (ridx & 31u))) != 0;
+		if (HashJoinEmitsBuildMatch(mode, matched))
+		{
+			TupleDataCollection *store = nullptr;
+			staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, ridx, &store);
+			staged_tdcs[staged] = store;
+			++staged;
+		}
+	}
+
+	if (staged > 0)
+	{
+		CopyUnmatchedBuildRowsBatch(staged_tdcs, staged_rows,
+			join_state.fast_probe.resolved_output_columns.data(),
+			join_state.fast_probe.output_column_count,
+			out, out.count, staged);
+		out.count = static_cast<uint16_t>(out.count + staged);
+	}
+}
+
+void
 PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 {
 	dsa_pointer payload_dp = shared_payload_dp();
@@ -4272,10 +4390,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (in.has_any_dictionary())
-		in.materialize_dictionaries();
-	if (in.has_any_constant())
-		in.materialize_constants();
 	dsa_pointer payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
@@ -4366,6 +4480,36 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		(n_filter_exprs > 0 && filter_exprs == nullptr) ||
 		(n_filter_steps > 0 && filter_steps == nullptr))
 		elog(ERROR, "pg_yaap: hash join probe missing residual join filter metadata");
+	if (in.has_any_dictionary() || in.has_any_constant())
+	{
+		for (uint16_t k = 0; k < probe_layout->column_count; ++k)
+		{
+			const uint8_t ks = static_cast<uint8_t>(probe_layout->columns[k].src_col_idx);
+			if (ks < kDataChunkMaxSlots)
+			{
+				if (in.has_any_dictionary_on_slot(ks))
+					in.materialize_dictionary_slot(ks, in.count);
+				if (in.is_constant(ks))
+					in.materialize_constant_slot(ks, in.count);
+			}
+		}
+		if (n_filter_steps > 0 && filter_inputs != nullptr)
+		{
+			for (uint16_t fi = 0; fi < n_filter_inputs; ++fi)
+			{
+				if (filter_inputs[fi].side != HashJoinOutputSide::LEFT)
+					continue;
+				const uint8_t fs = filter_inputs[fi].input_chunk_slot;
+				if (fs < kDataChunkMaxSlots)
+				{
+					if (in.has_any_dictionary_on_slot(fs))
+						in.materialize_dictionary_slot(fs, in.count);
+					if (in.is_constant(fs))
+						in.materialize_constant_slot(fs, in.count);
+				}
+			}
+		}
+	}
 	if (batch == nullptr && !partitioned_build && (!DsaPointerIsValid(payload->hash_table_dp) ||
 		!DsaPointerIsValid(payload->hash_links_dp) ||
 		!DsaPointerIsValid(payload->hash_salts_dp)))
@@ -4546,7 +4690,33 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		return build_matched_bitmap != nullptr &&
 			(pg_atomic_read_u32(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
 	};
-	if (batch != nullptr && !null_keys_match && !has_join_filter && op_state.fast_probe.fast_batch_enabled &&
+	HashJoinSimpleBatchFilter simple_batch_filter{};
+	if (has_simple_join_filter && simple_join_filter.valid)
+	{
+		simple_batch_filter.active = true;
+		simple_batch_filter.is_int64 = (simple_join_filter.op == FilterStepOp::INT64_CMP_VAR);
+		if (simple_join_filter.left.input->side == HashJoinOutputSide::LEFT)
+		{
+			simple_batch_filter.probe_slot = simple_join_filter.left.input->input_chunk_slot;
+			simple_batch_filter.build_col_offset = simple_join_filter.right.right_col->offset;
+			simple_batch_filter.cmp_op = simple_join_filter.cmp_op;
+		}
+		else
+		{
+			simple_batch_filter.probe_slot = simple_join_filter.right.input->input_chunk_slot;
+			simple_batch_filter.build_col_offset = simple_join_filter.left.right_col->offset;
+			switch (simple_join_filter.cmp_op)
+			{
+				case QualOp::LT: simple_batch_filter.cmp_op = QualOp::GT; break;
+				case QualOp::LE: simple_batch_filter.cmp_op = QualOp::GE; break;
+				case QualOp::GT: simple_batch_filter.cmp_op = QualOp::LT; break;
+				case QualOp::GE: simple_batch_filter.cmp_op = QualOp::LE; break;
+				default:         simple_batch_filter.cmp_op = simple_join_filter.cmp_op; break;
+			}
+		}
+	}
+	if (batch != nullptr && !null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
+		op_state.fast_probe.fast_batch_enabled &&
 	    TryFastBatchHashJoinProbe(ctx,
 			op_state.fast_probe,
 			batch->row_count,
@@ -4568,7 +4738,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			in,
 			out,
 			op_state.cursor,
-			matched_rows))
+			matched_rows,
+			simple_batch_filter.active ? &simple_batch_filter : nullptr))
 	{
 		op_state.initialized = true;
 		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;

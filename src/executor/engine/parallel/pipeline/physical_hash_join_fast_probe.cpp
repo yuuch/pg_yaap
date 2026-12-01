@@ -104,7 +104,7 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.int32_columns[desc.output_chunk_slot][out_row_idx] =
 							left_chunk->get_int32(desc.input_chunk_slot, left_row_idx);
 						out.nulls[desc.output_chunk_slot][out_row_idx] =
-							left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+							left_chunk->is_null(desc.input_chunk_slot, left_row_idx) ? 1 : 0;
 					}
 					else
 					{
@@ -140,7 +140,7 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 							out.int64_columns[desc.output_chunk_slot][out_row_idx] =
 								left_chunk->get_int64(desc.input_chunk_slot, left_row_idx);
 						out.nulls[desc.output_chunk_slot][out_row_idx] =
-							left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+							left_chunk->is_null(desc.input_chunk_slot, left_row_idx) ? 1 : 0;
 					}
 					else
 					{
@@ -180,7 +180,7 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 						out.double_columns[desc.output_chunk_slot][out_row_idx] =
 							left_chunk->get_double(desc.input_chunk_slot, left_row_idx);
 						out.nulls[desc.output_chunk_slot][out_row_idx] =
-							left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+							left_chunk->is_null(desc.input_chunk_slot, left_row_idx) ? 1 : 0;
 					}
 					else
 					{
@@ -208,7 +208,7 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 				{
 					if (left_chunk != nullptr)
 					{
-						const uint8_t is_null = left_chunk->nulls[desc.input_chunk_slot][left_row_idx];
+						const uint8_t is_null = left_chunk->is_null(desc.input_chunk_slot, left_row_idx) ? 1 : 0;
 						out.nulls[desc.output_chunk_slot][out_row_idx] = is_null;
 						if (is_null != 0)
 						{
@@ -255,6 +255,44 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 	}
 }
 
+static inline bool
+SimpleBatchFilterPasses(const HashJoinSimpleBatchFilter *simple_filter,
+			const PipelineChunk &in,
+			uint16_t probe_phys,
+			const uint8_t *build_row)
+{
+	if (simple_filter == nullptr || !simple_filter->active)
+		return true;
+	if (build_row == nullptr || in.nulls[simple_filter->probe_slot][probe_phys] != 0)
+		return false;
+	int64_t l = 0;
+	int64_t r = 0;
+	if (simple_filter->is_int64)
+	{
+		l = in.get_int64(simple_filter->probe_slot, probe_phys);
+		int64_t v = 0;
+		std::memcpy(&v, build_row + simple_filter->build_col_offset, sizeof(v));
+		r = v;
+	}
+	else
+	{
+		l = in.get_int32(simple_filter->probe_slot, probe_phys);
+		int32_t v = 0;
+		std::memcpy(&v, build_row + simple_filter->build_col_offset, sizeof(v));
+		r = v;
+	}
+	switch (simple_filter->cmp_op)
+	{
+		case QualOp::LE: return l <= r;
+		case QualOp::LT: return l <  r;
+		case QualOp::EQ: return l == r;
+		case QualOp::GE: return l >= r;
+		case QualOp::GT: return l >  r;
+		case QualOp::NE: return l != r;
+	}
+	return false;
+}
+
 }  // namespace
 
 void
@@ -267,7 +305,8 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				 HashJoinMatchMode join_mode,
 				 uint16_t n_filter_inputs,
 				 uint16_t n_filter_exprs,
-				 uint16_t n_filter_steps)
+				 uint16_t n_filter_steps,
+				 bool allow_simple_filter)
 {
 	if (state.initialized)
 		return;
@@ -306,12 +345,12 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		}
 	}
 
+	const bool has_filters = (n_filter_inputs != 0 || n_filter_exprs != 0 || n_filter_steps != 0);
 	state.join_mode = join_mode;
-	state.needs_build_row =
-		has_right_output || n_filter_inputs > 0 || n_filter_exprs > 0 || n_filter_steps > 0;
+	state.needs_build_row = has_right_output || has_filters;
 
 	if (has_none_output ||
-	    n_filter_inputs != 0 || n_filter_exprs != 0 || n_filter_steps != 0 ||
+	    (has_filters && !allow_simple_filter) ||
 	    probe_layout == nullptr || build_key_layout == nullptr ||
 	    probe_layout->column_count != build_key_layout->column_count)
 		return;
@@ -340,7 +379,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		state.probe_chunk_slot = static_cast<uint8_t>(probe_col.src_col_idx);
 		state.build_key_offset = build_col.offset;
 		state.build_key_layout = build_key_layout;
-		state.fast_inner_enabled = (join_mode == HashJoinMatchMode::INNER);
+		state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
 		state.fast_batch_enabled = batch_mode_ok;
 	}
 	else if (probe_layout->column_count == 2 && batch_mode_ok)
@@ -365,23 +404,30 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	}
 }
 
-void
-CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
-			       const uint16_t *left_row_indices,
-			       const TupleDataCollection *const *right_tdcs,
-			       const uint8_t *const *right_rows,
-			       const HashJoinResolvedOutputColumn *resolved_columns,
-			       uint16_t output_column_count,
-			       PipelineChunk &out,
-			       uint16_t out_row_base,
-			       uint16_t batch_count)
+static void
+CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
+				    const uint16_t *left_row_indices,
+				    const TupleDataCollection *const *right_tdcs,
+				    const uint8_t *const *right_rows,
+				    const HashJoinResolvedOutputColumn *resolved_columns,
+				    uint16_t output_column_count,
+				    PipelineChunk &out,
+				    uint16_t out_row_base,
+				    uint16_t batch_count)
 {
 	if (batch_count == 0)
 		return;
-	const bool left_no_dict = !left_chunk.has_any_dictionary();
+	const bool check_out_encoded = (out_row_base > 0) && (out.has_any_dictionary() || out.has_any_constant());
 	for (uint16_t col = 0; col < output_column_count; ++col)
 	{
 		const HashJoinResolvedOutputColumn &desc = resolved_columns[col];
+		if (unlikely(check_out_encoded))
+		{
+			if (out.has_any_dictionary_on_slot(desc.output_chunk_slot))
+				out.materialize_dictionary_slot(desc.output_chunk_slot, out_row_base);
+			if (out.is_constant(desc.output_chunk_slot))
+				out.materialize_constant_slot(desc.output_chunk_slot, out_row_base);
+		}
 		uint8_t *const dst_nulls = out.nulls[desc.output_chunk_slot] + out_row_base;
 		switch (desc.decode_kind)
 		{
@@ -389,18 +435,58 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			case ColumnDecodeKind::INT32_DATE:
 			case ColumnDecodeKind::INT32_INT4:
 			{
-				int32_t *const dst = out.int32_columns[desc.output_chunk_slot] + out_row_base;
 				if (desc.side == HashJoinOutputSide::MARK)
 				{
+					int32_t *const dst = out.int32_columns[desc.output_chunk_slot] + out_row_base;
 					std::memset(dst, 0, batch_count * sizeof(int32_t));
 					std::memset(dst_nulls, 1, batch_count);
 				}
 				else if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
-					if (left_no_dict && !left_chunk.is_constant(desc.input_chunk_slot))
+					if (left_chunk == nullptr)
 					{
-						const int32_t *const src = left_chunk.int32_columns[desc.input_chunk_slot];
+						int32_t *const dst = out.int32_columns[desc.output_chunk_slot] + out_row_base;
+						std::memset(dst, 0, batch_count * sizeof(int32_t));
+						std::memset(dst_nulls, 1, batch_count);
+						break;
+					}
+					const uint8_t in_slot = desc.input_chunk_slot;
+					const uint8_t out_slot = desc.output_chunk_slot;
+					if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+					{
+						out.set_int32_constant(out_slot, left_chunk->get_int32(in_slot, 0),
+							left_chunk->is_null(in_slot, 0));
+						break;
+					}
+					if (out_row_base == 0 && batch_count >= 128 && left_chunk->has_int32_dictionary(in_slot))
+					{
+						const VecDictionaryDesc &ddesc = left_chunk->int32_dict[in_slot];
+						const uint16_t dsize = ddesc.dict_size;
+						if (dsize > 0 && dsize <= 32 && dsize * 4u <= batch_count &&
+							!(ddesc.source_slot != in_slot && left_chunk->is_constant(ddesc.source_slot)))
+						{
+							const int32_t *src_vals = left_chunk->int32_columns.try_get(ddesc.source_slot);
+							const uint16_t *src_idx = left_chunk->int32_dict_indices.try_get(in_slot);
+							if (src_vals != nullptr && src_idx != nullptr)
+							{
+								std::memcpy(out.int32_columns[out_slot], src_vals, dsize * sizeof(int32_t));
+								if (const uint8_t *snb = left_chunk->nulls.try_get(ddesc.source_slot))
+									std::memcpy(out.nulls[out_slot], snb, dsize);
+								else
+									std::memset(out.nulls[out_slot], 0, dsize);
+								uint16_t *const dst_idx = out.int32_dict_indices[out_slot];
+								for (uint16_t b = 0; b < batch_count; ++b)
+									dst_idx[b] = src_idx[left_row_indices[b]];
+								out.set_int32_dictionary(out_slot, out_slot, nullptr, batch_count, dsize);
+								break;
+							}
+						}
+					}
+					int32_t *const dst = out.int32_columns[out_slot] + out_row_base;
+					const bool has_left_nulls = left_chunk->column_has_nulls(in_slot, left_chunk->count);
+					if (!left_chunk->has_int32_dictionary(in_slot) && !left_chunk->is_constant(in_slot))
+					{
+						const int32_t *const src = left_chunk->int32_columns[in_slot];
 						if (!has_left_nulls)
 						{
 							std::memset(dst_nulls, 0, batch_count);
@@ -409,7 +495,7 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 						}
 						else
 						{
-							const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+							const uint8_t *const src_nulls = left_chunk->nulls[in_slot];
 							for (uint16_t b = 0; b < batch_count; ++b)
 							{
 								const uint16_t r = left_row_indices[b];
@@ -423,13 +509,14 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
-							dst[b] = left_chunk.get_int32(desc.input_chunk_slot, r);
-							dst_nulls[b] = has_left_nulls && left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0;
+							dst[b] = left_chunk->get_int32(in_slot, r);
+							dst_nulls[b] = has_left_nulls && left_chunk->is_null(in_slot, r) ? 1 : 0;
 						}
 					}
 				}
 				else
 				{
+					int32_t *const dst = out.int32_columns[desc.output_chunk_slot] + out_row_base;
 					const TupleDataLayout *const rlay = desc.right_layout;
 					const uint16_t rcidx = desc.right_col_idx;
 					const uint16_t roff = desc.right_col->offset;
@@ -456,23 +543,51 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			{
 				if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
-					if (left_chunk.has_wide128(desc.input_chunk_slot))
+					if (left_chunk == nullptr)
 					{
-						const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+						std::memset(out.int64_columns[desc.output_chunk_slot] + out_row_base, 0,
+							batch_count * sizeof(int64_t));
+						if (out.has_wide128(desc.output_chunk_slot))
+						{
+							for (uint16_t b = 0; b < batch_count; ++b)
+								out.set_wide128(desc.output_chunk_slot,
+									static_cast<uint16_t>(out_row_base + b), WideIntFromInt64(0));
+						}
+						std::memset(dst_nulls, 1, batch_count);
+						break;
+					}
+					const uint8_t in_slot = desc.input_chunk_slot;
+					const uint8_t out_slot = desc.output_chunk_slot;
+					if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+					{
+						if (left_chunk->is_null(in_slot, 0))
+							out.set_int64_constant(out_slot, 0, true);
+						else if (left_chunk->has_wide128(in_slot))
+							out.set_wide128_constant(out_slot, left_chunk->get_wide128(in_slot, 0), false);
+						else
+							out.set_int64_constant(out_slot, left_chunk->get_int64(in_slot, 0), false);
+						break;
+					}
+					const bool slot_flat = !left_chunk->has_int64_dictionary(in_slot) && !left_chunk->is_constant(in_slot);
+					const bool has_left_nulls = left_chunk->column_has_nulls(in_slot, left_chunk->count);
+					if (left_chunk->has_wide128(in_slot))
+					{
+						const uint8_t *const src_nulls = slot_flat ? left_chunk->nulls[in_slot] : nullptr;
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
-							out.set_wide128(desc.output_chunk_slot,
+							out.set_wide128(out_slot,
 								static_cast<uint16_t>(out_row_base + b),
-								left_chunk.get_wide128(desc.input_chunk_slot, r));
-							dst_nulls[b] = src_nulls[r];
+								left_chunk->get_wide128(in_slot, r));
+							dst_nulls[b] = src_nulls != nullptr
+								? src_nulls[r]
+								: (has_left_nulls && left_chunk->is_null(in_slot, r) ? 1 : 0);
 						}
 					}
-					else if (left_no_dict && !left_chunk.is_constant(desc.input_chunk_slot))
+					else if (slot_flat)
 					{
-						int64_t *const dst = out.int64_columns[desc.output_chunk_slot] + out_row_base;
-						const int64_t *const src = left_chunk.int64_columns[desc.input_chunk_slot];
+						int64_t *const dst = out.int64_columns[out_slot] + out_row_base;
+						const int64_t *const src = left_chunk->int64_columns[in_slot];
 						if (!has_left_nulls)
 						{
 							std::memset(dst_nulls, 0, batch_count);
@@ -481,7 +596,7 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 						}
 						else
 						{
-							const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
+							const uint8_t *const src_nulls = left_chunk->nulls[in_slot];
 							for (uint16_t b = 0; b < batch_count; ++b)
 							{
 								const uint16_t r = left_row_indices[b];
@@ -492,12 +607,12 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 					}
 					else
 					{
-						int64_t *const dst = out.int64_columns[desc.output_chunk_slot] + out_row_base;
+						int64_t *const dst = out.int64_columns[out_slot] + out_row_base;
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
-							dst[b] = left_chunk.get_int64(desc.input_chunk_slot, r);
-							dst_nulls[b] = has_left_nulls && left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0;
+							dst[b] = left_chunk->get_int64(in_slot, r);
+							dst_nulls[b] = has_left_nulls && left_chunk->is_null(in_slot, r) ? 1 : 0;
 						}
 					}
 				}
@@ -556,13 +671,29 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			}
 			case ColumnDecodeKind::DOUBLE_FLOAT8:
 			{
-				double *const dst = out.double_columns[desc.output_chunk_slot] + out_row_base;
 				if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const uint8_t *const src_nulls = left_chunk.nulls[desc.input_chunk_slot];
-					if (left_no_dict && !left_chunk.is_constant(desc.input_chunk_slot))
+					if (left_chunk == nullptr)
 					{
-						const double *const src = left_chunk.double_columns[desc.input_chunk_slot];
+						double *const dst = out.double_columns[desc.output_chunk_slot] + out_row_base;
+						std::memset(dst, 0, batch_count * sizeof(double));
+						std::memset(dst_nulls, 1, batch_count);
+						break;
+					}
+					const uint8_t in_slot = desc.input_chunk_slot;
+					const uint8_t out_slot = desc.output_chunk_slot;
+					if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+					{
+						out.set_double_constant(out_slot, left_chunk->get_double(in_slot, 0),
+							left_chunk->is_null(in_slot, 0));
+						break;
+					}
+					double *const dst = out.double_columns[out_slot] + out_row_base;
+					const bool slot_flat = !left_chunk->has_double_dictionary(in_slot) && !left_chunk->is_constant(in_slot);
+					if (slot_flat)
+					{
+						const uint8_t *const src_nulls = left_chunk->nulls[in_slot];
+						const double *const src = left_chunk->double_columns[in_slot];
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
@@ -575,13 +706,14 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 						for (uint16_t b = 0; b < batch_count; ++b)
 						{
 							const uint16_t r = left_row_indices[b];
-							dst[b] = left_chunk.get_double(desc.input_chunk_slot, r);
-							dst_nulls[b] = src_nulls[r];
+							dst[b] = left_chunk->get_double(in_slot, r);
+							dst_nulls[b] = left_chunk->is_null(in_slot, r) ? 1 : 0;
 						}
 					}
 				}
 				else
 				{
+					double *const dst = out.double_columns[desc.output_chunk_slot] + out_row_base;
 					const TupleDataLayout *const rlay = desc.right_layout;
 					const uint16_t rcidx = desc.right_col_idx;
 					const uint16_t roff = desc.right_col->offset;
@@ -605,38 +737,177 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 			}
 			case ColumnDecodeKind::STRING_REF:
 			{
-				VecStringRef *const dst = out.string_columns[desc.output_chunk_slot] + out_row_base;
 				if (desc.side == HashJoinOutputSide::LEFT)
 				{
-					const bool has_left_nulls = left_chunk.column_has_nulls(desc.input_chunk_slot, left_chunk.count);
-					if (!has_left_nulls)
-						std::memset(dst_nulls, 0, batch_count);
-					const uint8_t *const src_nulls = has_left_nulls ? left_chunk.nulls.try_get(desc.input_chunk_slot) : nullptr;
-					for (uint16_t b = 0; b < batch_count; ++b)
+					if (left_chunk == nullptr)
 					{
-						const uint16_t r = left_row_indices[b];
-						if (has_left_nulls)
+						VecStringRef *const dst = out.string_columns[desc.output_chunk_slot] + out_row_base;
+						std::memset(dst, 0, batch_count * sizeof(VecStringRef));
+						std::memset(dst_nulls, 1, batch_count);
+						break;
+					}
+					const uint8_t in_slot = desc.input_chunk_slot;
+					const uint8_t out_slot = desc.output_chunk_slot;
+					if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
+					{
+						if (left_chunk->is_null(in_slot, 0))
+							out.set_string_constant(out_slot, nullptr, 0, true);
+						else
 						{
-							const uint8_t is_null = (src_nulls != nullptr)
-								? src_nulls[r]
-								: (left_chunk.is_null(desc.input_chunk_slot, r) ? 1 : 0);
-							dst_nulls[b] = is_null;
-							if (is_null != 0)
+							const VecStringRef ref = left_chunk->get_string_ref(in_slot, 0);
+							out.set_string_constant(out_slot, left_chunk->get_string_ptr(in_slot, 0), ref.len, false);
+						}
+						break;
+					}
+					if (out_row_base == 0 && batch_count >= 64 && left_chunk->has_string_dictionary(in_slot))
+					{
+						const VecDictionaryDesc &ddesc = left_chunk->string_dict[in_slot];
+						const uint16_t dsize = ddesc.dict_size;
+						if (dsize > 0 && dsize <= 256 && dsize * 4u <= batch_count &&
+							!(ddesc.source_slot != in_slot && left_chunk->is_constant(ddesc.source_slot)))
+						{
+							const VecStringRef *src_vals = left_chunk->string_columns.try_get(ddesc.source_slot);
+							const uint16_t *src_idx = left_chunk->string_dict_indices.try_get(in_slot);
+							if (src_vals != nullptr && src_idx != nullptr)
 							{
-								dst[b] = VecStringRef{0, 0, 0};
-								continue;
+								const uint8_t *snb = left_chunk->nulls.try_get(ddesc.source_slot);
+								VecStringRef *const dst_vals = out.string_columns[out_slot];
+								uint8_t *const dnull = out.nulls[out_slot];
+								for (uint16_t d = 0; d < dsize; ++d)
+								{
+									const uint8_t is_n = (snb != nullptr && snb[d] != 0) ? 1 : 0;
+									dnull[d] = is_n;
+									if (is_n != 0)
+									{
+										dst_vals[d] = VecStringRef{0, 0, 0};
+										continue;
+									}
+									const VecStringRef &ref = src_vals[d];
+									if (ref.len == 0)
+										dst_vals[d] = VecStringRef{0, 0, 0};
+									else if (ref.len <= 8u)
+										dst_vals[d] = ref;
+									else
+									{
+										const char *ptr = left_chunk->get_string_ptr(ref);
+										if (ptr == nullptr)
+											elog(ERROR, "pg_yaap: hash join dict string missing backing storage");
+										dst_vals[d] = out.store_string_bytes(ptr, ref.len);
+									}
+								}
+								uint16_t *const dst_idx = out.string_dict_indices[out_slot];
+								for (uint16_t b = 0; b < batch_count; ++b)
+									dst_idx[b] = src_idx[left_row_indices[b]];
+								out.set_string_dictionary(out_slot, out_slot, nullptr, batch_count, dsize);
+								break;
 							}
 						}
-						const VecStringRef src = left_chunk.get_string_ref(desc.input_chunk_slot, r);
-						if (src.len <= 8u)
-							dst[b] = src;
+					}
+					VecStringRef *const dst = out.string_columns[out_slot] + out_row_base;
+					const bool slot_flat = !left_chunk->has_string_dictionary(in_slot) && !left_chunk->is_constant(in_slot);
+					const bool has_left_nulls = left_chunk->column_has_nulls(in_slot, left_chunk->count);
+					const char *const src_arena = left_chunk->string_arena.data();
+					if (slot_flat)
+					{
+						const VecStringRef *const src_col = left_chunk->string_columns[in_slot];
+						if (!has_left_nulls)
+						{
+							std::memset(dst_nulls, 0, batch_count);
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const VecStringRef &src = src_col[left_row_indices[b]];
+								dst[b] = (src.len <= 8u)
+									? src
+									: out.store_string_bytes(VecStringRefDataPtr(src, src_arena), src.len);
+							}
+						}
 						else
-							dst[b] = out.store_string_bytes(
-								left_chunk.get_string_ptr(desc.input_chunk_slot, r), src.len);
+						{
+							const uint8_t *const src_nulls = left_chunk->nulls[in_slot];
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const uint16_t r = left_row_indices[b];
+								const uint8_t is_null = src_nulls[r];
+								dst_nulls[b] = is_null;
+								if (is_null != 0)
+								{
+									dst[b] = VecStringRef{0, 0, 0};
+									continue;
+								}
+								const VecStringRef &src = src_col[r];
+								dst[b] = (src.len <= 8u)
+									? src
+									: out.store_string_bytes(VecStringRefDataPtr(src, src_arena), src.len);
+							}
+						}
+					}
+					else if (left_chunk->has_string_dictionary(in_slot) &&
+						!(left_chunk->string_dict[in_slot].source_slot != in_slot &&
+						  left_chunk->is_constant(left_chunk->string_dict[in_slot].source_slot)))
+					{
+						const VecDictionaryDesc &ddesc = left_chunk->string_dict[in_slot];
+						const VecStringRef *const src_vals = left_chunk->string_columns[ddesc.source_slot];
+						const uint16_t *const src_idx = left_chunk->string_dict_indices[in_slot];
+						const uint8_t *const snb = has_left_nulls ? left_chunk->nulls.try_get(ddesc.source_slot) : nullptr;
+						if (!has_left_nulls || snb == nullptr)
+						{
+							std::memset(dst_nulls, 0, batch_count);
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const VecStringRef &src = src_vals[src_idx[left_row_indices[b]]];
+								dst[b] = (src.len <= 8u)
+									? src
+									: out.store_string_bytes(VecStringRefDataPtr(src, src_arena), src.len);
+							}
+						}
+						else
+						{
+							for (uint16_t b = 0; b < batch_count; ++b)
+							{
+								const uint16_t c = src_idx[left_row_indices[b]];
+								const uint8_t is_null = snb[c];
+								dst_nulls[b] = is_null;
+								if (is_null != 0)
+								{
+									dst[b] = VecStringRef{0, 0, 0};
+									continue;
+								}
+								const VecStringRef &src = src_vals[c];
+								dst[b] = (src.len <= 8u)
+									? src
+									: out.store_string_bytes(VecStringRefDataPtr(src, src_arena), src.len);
+							}
+						}
+					}
+					else
+					{
+						if (!has_left_nulls)
+							std::memset(dst_nulls, 0, batch_count);
+						for (uint16_t b = 0; b < batch_count; ++b)
+						{
+							const uint16_t r = left_row_indices[b];
+							if (has_left_nulls)
+							{
+								const uint8_t is_null = left_chunk->is_null(in_slot, r) ? 1 : 0;
+								dst_nulls[b] = is_null;
+								if (is_null != 0)
+								{
+									dst[b] = VecStringRef{0, 0, 0};
+									continue;
+								}
+							}
+							const VecStringRef src = left_chunk->get_string_ref(in_slot, r);
+							if (src.len <= 8u)
+								dst[b] = src;
+							else
+								dst[b] = out.store_string_bytes(
+									left_chunk->get_string_ptr(in_slot, r), src.len);
+						}
 					}
 				}
 				else
 				{
+					VecStringRef *const dst = out.string_columns[desc.output_chunk_slot] + out_row_base;
 					const TupleDataLayout *const rlay = desc.right_layout;
 					const uint16_t rcidx = desc.right_col_idx;
 					const uint16_t roff = desc.right_col->offset;
@@ -673,6 +944,34 @@ CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				break;
 		}
 	}
+}
+
+void
+CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
+			       const uint16_t *left_row_indices,
+			       const TupleDataCollection *const *right_tdcs,
+			       const uint8_t *const *right_rows,
+			       const HashJoinResolvedOutputColumn *resolved_columns,
+			       uint16_t output_column_count,
+			       PipelineChunk &out,
+			       uint16_t out_row_base,
+			       uint16_t batch_count)
+{
+	CopyRowsByResolvedMappingBatchImpl(&left_chunk, left_row_indices, right_tdcs, right_rows,
+		resolved_columns, output_column_count, out, out_row_base, batch_count);
+}
+
+void
+CopyUnmatchedBuildRowsBatch(const TupleDataCollection *const *right_tdcs,
+			    const uint8_t *const *right_rows,
+			    const HashJoinResolvedOutputColumn *resolved_columns,
+			    uint16_t output_column_count,
+			    PipelineChunk &out,
+			    uint16_t out_row_base,
+			    uint16_t batch_count)
+{
+	CopyRowsByResolvedMappingBatchImpl(nullptr, nullptr, right_tdcs, right_rows,
+		resolved_columns, output_column_count, out, out_row_base, batch_count);
 }
 
 void
@@ -847,11 +1146,14 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
                           const PipelineChunk &in,
                           PipelineChunk &out,
                           HashJoinProbeCursorState &cursor,
-                          uint32_t &matched_rows)
+                          uint32_t &matched_rows,
+                          const HashJoinSimpleBatchFilter *simple_filter)
 {
 	if (!state.fast_batch_enabled)
 		return false;
 
+	const bool use_simple_filter = (simple_filter != nullptr && simple_filter->active);
+	const bool need_row_ptr = state.needs_build_row || use_simple_filter;
 	const HashJoinMatchMode join_mode = state.join_mode;
 	const bool build_semi_or_anti =
 		(join_mode == HashJoinMatchMode::BUILD_SEMI || join_mode == HashJoinMatchMode::BUILD_ANTI);
@@ -928,7 +1230,12 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	const bool build_has_validity =
 		(state.build_key_layout != nullptr && state.build_key_layout->validity_width > 0);
 	const bool keys_same_as_rows = (row_refs == key_refs);
-	const bool flat_chunk = !in.has_any_dictionary() && !in.any_const_active;
+	const bool flat_chunk =
+		!in.has_any_dictionary_on_slot(state.probe_chunk_slot) &&
+		!in.is_constant(state.probe_chunk_slot) &&
+		(state.fast_key_kind != 3 ||
+		 (!in.has_any_dictionary_on_slot(state.probe_chunk_slot2) &&
+		  !in.is_constant(state.probe_chunk_slot2)));
 	const bool no_sel = !in.has_selection;
 	const uint8_t *const probe_nulls0 = in.nulls[state.probe_chunk_slot];
 	const uint8_t *const probe_nulls1 =
@@ -1002,28 +1309,33 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					segment_count, batch_row_count, key_refs, cur, &ktdc);
 				if (key_matches(kptr, pk0, pk1))
 				{
+					const TupleDataCollection *rtdc = nullptr;
+					const uint8_t *rptr = nullptr;
+					if (need_row_ptr)
+					{
+						if (keys_same_as_rows)
+						{
+							rtdc = ktdc;
+							rptr = kptr;
+						}
+						else
+						{
+							TupleDataCollection *rt = nullptr;
+							rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+								segment_count, batch_row_count, row_refs, cur, &rt);
+							rtdc = rt;
+						}
+					}
+					if (!SimpleBatchFilterPasses(simple_filter, in, phys, rptr))
+					{
+						cur = next_cur;
+						continue;
+					}
 					matched_this_row = true;
 					++matched_rows;
 					mark_build_matched(cur);
 					if (!build_semi_or_anti)
 					{
-						const TupleDataCollection *rtdc = nullptr;
-						const uint8_t *rptr = nullptr;
-						if (state.needs_build_row)
-						{
-							if (keys_same_as_rows)
-							{
-								rtdc = ktdc;
-								rptr = kptr;
-							}
-							else
-							{
-								TupleDataCollection *rt = nullptr;
-								rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
-									segment_count, batch_row_count, row_refs, cur, &rt);
-								rtdc = rt;
-							}
-						}
 						if (join_mode == HashJoinMatchMode::SEMI)
 							next_cur = UINT32_MAX;
 						staged_probe[staged] = phys;
@@ -1213,28 +1525,33 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 						segment_count, batch_row_count, key_refs, cur, &ktdc);
 					if (key_matches(kptr, pk0, pk1))
 					{
+						const TupleDataCollection *rtdc = nullptr;
+						const uint8_t *rptr = nullptr;
+						if (need_row_ptr)
+						{
+							if (keys_same_as_rows)
+							{
+								rtdc = ktdc;
+								rptr = kptr;
+							}
+							else
+							{
+								TupleDataCollection *rt = nullptr;
+								rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+									segment_count, batch_row_count, row_refs, cur, &rt);
+								rtdc = rt;
+							}
+						}
+						if (!SimpleBatchFilterPasses(simple_filter, in, phys_arr[i], rptr))
+						{
+							cur = next_cur;
+							continue;
+						}
 						matched_this_row = true;
 						++matched_rows;
 						mark_build_matched(cur);
 						if (!build_semi_or_anti)
 						{
-							const TupleDataCollection *rtdc = nullptr;
-							const uint8_t *rptr = nullptr;
-							if (state.needs_build_row)
-							{
-								if (keys_same_as_rows)
-								{
-									rtdc = ktdc;
-									rptr = kptr;
-								}
-								else
-								{
-									TupleDataCollection *rt = nullptr;
-									rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
-										segment_count, batch_row_count, row_refs, cur, &rt);
-									rtdc = rt;
-								}
-							}
 							if (join_mode == HashJoinMatchMode::SEMI)
 								next_cur = UINT32_MAX;
 							staged_probe[staged] = phys_arr[i];

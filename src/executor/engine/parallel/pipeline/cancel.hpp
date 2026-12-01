@@ -18,9 +18,13 @@ PipelineCancelRequested(ExecCtx &ctx)
 	if (ctx.control != nullptr &&
 		pg_atomic_read_u32(&ctx.control->shutdown_requested) != 0)
 		return true;
+	/* BackendPidGetProc acquires ProcArrayLock globally across backends; probe
+	 * it periodically per worker process instead of on every chunk/row check. */
+	static uint32_t s_leader_liveness_tick = 0;
 	if (ctx.control != nullptr &&
 		ctx.control->leader_pid != 0 &&
 		ctx.control->leader_pid != MyProcPid &&
+		(++s_leader_liveness_tick & 1023u) == 0 &&
 		BackendPidGetProc(ctx.control->leader_pid) == nullptr)
 		return true;
 	CHECK_FOR_INTERRUPTS();

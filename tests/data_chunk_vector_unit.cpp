@@ -414,6 +414,229 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	}
 }
 
+static void
+TestSelfContainedDictionaryOps()
+{
+	/* Self-contained dictionary: dict_size (6, including synthetic NULL at 5) > count (4). */
+	Chunk chunk;
+	chunk.count = 4;
+	const char *dict_strs[5] = {"TRUCK", "RAIL", "MAIL", "SHIP", "LONG_CARRIER_NAME_X"};
+	for (uint16_t d = 0; d < 5; ++d)
+	{
+		chunk.string_columns[0][d] = chunk.store_string_bytes(
+			dict_strs[d], static_cast<uint32_t>(std::strlen(dict_strs[d])));
+		chunk.nulls[0][d] = (d == 2) ? 1 : 0; /* dict entry 2 is NULL too */
+	}
+	/* Synthetic NULL entry at dict_size - 1 = 5. */
+	chunk.string_columns[0][5] = pg_yaap::VecStringRef{0, 0, 0};
+	chunk.nulls[0][5] = 1;
+	const uint16_t s_codes[4] = {4, 5, 0, 2};
+	chunk.set_string_dictionary(0, 0, s_codes, 4, 6);
+	assert(chunk.has_dict_bit(0) && !chunk.has_dict_bit(1));
+	assert(!chunk.any_cross_slot_dict);
+
+	/* Self-contained int32 dictionary on slot 1 (no nulls). */
+	chunk.int32_columns[1][0] = 65; /* 'A' */
+	chunk.int32_columns[1][1] = 82; /* 'R' */
+	chunk.int32_columns[1][2] = 78; /* 'N' */
+	for (uint16_t d = 0; d < 3; ++d)
+		chunk.nulls[1][d] = 0;
+	const uint16_t i_codes[4] = {1, 0, 2, 1};
+	chunk.set_int32_dictionary(1, 1, i_codes, 4, 3);
+	assert(chunk.has_dict_bit(0) && chunk.has_dict_bit(1) && !chunk.has_dict_bit(2));
+	assert(chunk.has_any_dictionary() && chunk.has_any_dictionary_on_slot(0) && chunk.has_any_dictionary_on_slot(1));
+	assert(!chunk.any_cross_slot_dict);
+
+	/* Ensure stale bits past dict_size on nulls[1] don't fool column_has_nulls(). */
+	chunk.nulls[1][3] = 1;
+	assert(!chunk.column_has_nulls(1, chunk.count));
+	assert(chunk.column_has_nulls(0, chunk.count));
+
+	/* Verify is_null() does not infinitely recurse when source_slot == slot. */
+	assert(!chunk.is_null(0, 0));
+	assert(chunk.is_null(0, 1));
+	assert(!chunk.is_null(0, 2));
+	assert(chunk.is_null(0, 3));
+	assert(std::memcmp(chunk.get_string_ptr(0, 0), "LONG_CARRIER_NAME_X", 19) == 0);
+	assert(std::memcmp(chunk.get_string_ptr(0, 2), "TRUCK", 5) == 0);
+
+	auto sview = chunk.vector_view(0, pg_yaap::VecPhysicalType::STRING_REF);
+	assert(sview.encoding == pg_yaap::VecEncodingKind::DICTIONARY);
+	assert(sview.source_slot == 0 && sview.dict_size == 6);
+	auto iview = chunk.vector_view(1, pg_yaap::VecPhysicalType::INT32);
+	assert(iview.encoding == pg_yaap::VecEncodingKind::DICTIONARY);
+	assert(iview.source_slot == 1 && iview.dict_size == 3);
+
+	/* Selection vector + copy_from preserves full [0..dict_size) when dict_size > count. */
+	chunk.sel.row_ids[0] = 2; /* s_codes[2]=0 (TRUCK), i_codes[2]=2 (78) */
+	chunk.sel.row_ids[1] = 0; /* s_codes[0]=4 (LONG_CARRIER_NAME_X), i_codes[0]=1 (82) */
+	chunk.sel.count = 2;
+	chunk.has_selection = true;
+
+	Chunk copy = chunk;
+	assert(copy.has_dict_bit(0) && copy.has_dict_bit(1) && !copy.has_dict_bit(2));
+	assert(copy.has_string_dictionary(0) && copy.string_dict_size(0) == 6);
+	assert(copy.has_int32_dictionary(1) && copy.int32_dict_size(1) == 3);
+	copy.compact_selection();
+	assert(!copy.has_selection && copy.count == 2);
+	assert(copy.has_string_dictionary(0) && copy.has_int32_dictionary(1));
+	assert(!copy.is_null(0, 0) && std::memcmp(copy.get_string_ptr(0, 0), "TRUCK", 5) == 0);
+	assert(!copy.is_null(0, 1) && std::memcmp(copy.get_string_ptr(0, 1), "LONG_CARRIER_NAME_X", 19) == 0);
+	assert(copy.get_int32(1, 0) == 78 && copy.get_int32(1, 1) == 82);
+
+	/* Selective single-slot materialization keeps sibling dictionary alive & clears bit. */
+	copy.materialize_dictionary_slot(1, copy.count);
+	assert(!copy.has_dict_bit(1) && copy.has_dict_bit(0));
+	assert(!copy.has_int32_dictionary(1) && copy.has_any_dictionary_on_slot(0));
+	assert(copy.has_string_dictionary(0));
+	assert(copy.int32_columns[1][0] == 78 && copy.int32_columns[1][1] == 82);
+
+	/* Flatten expands remaining string dictionary and clears all dict bits. */
+	copy.flatten();
+	assert(!copy.has_any_dictionary() && !copy.has_dict_bit(0) && !copy.any_cross_slot_dict);
+	assert(std::memcmp(copy.get_string_ptr(0, 0), "TRUCK", 5) == 0);
+	assert(std::memcmp(copy.get_string_ptr(0, 1), "LONG_CARRIER_NAME_X", 19) == 0);
+
+	/* Cross-slot dictionary (slot 65 > 64 word boundary referencing source_slot 2):
+	 * verify word-1 bitmask, any_cross_slot_dict, and materialize_dictionaries_referencing(). */
+	Chunk cross;
+	cross.count = 3;
+	cross.int64_columns[2][0] = 1001;
+	cross.int64_columns[2][1] = 2002;
+	cross.int64_columns[2][2] = 0;
+	cross.nulls[2][0] = 0;
+	cross.nulls[2][1] = 0;
+	cross.nulls[2][2] = 1;
+	const uint16_t cross_idx[3] = {1, 2, 0};
+	cross.set_int64_dictionary(65, 2, cross_idx, 3, 3);
+	assert(cross.any_cross_slot_dict && cross.has_any_dictionary());
+	assert(cross.has_dict_bit(65) && cross.has_int64_dictionary(65) && !cross.has_dict_bit(2));
+	assert(cross.get_int64(65, 0) == 2002 && cross.is_null(65, 1) && cross.get_int64(65, 2) == 1001);
+
+	cross.materialize_dictionaries_referencing(2, cross.count);
+	assert(!cross.has_int64_dictionary(65) && !cross.has_dict_bit(65));
+	assert(!cross.has_any_dictionary() && !cross.any_cross_slot_dict);
+	assert(!cross.is_null(65, 0) && cross.get_int64(65, 0) == 2002);
+	assert(cross.is_null(65, 1));
+	assert(!cross.is_null(65, 2) && cross.get_int64(65, 2) == 1001);
+
+	/* clear_dictionary_slot and clear_dictionaries keep bitmask consistent. */
+	cross.set_double_dictionary(130, 130, cross_idx, 3, 3);
+	cross.set_int32_dictionary(5, 5, cross_idx, 3, 3);
+	assert(cross.has_dict_bit(130) && cross.has_dict_bit(5) && cross.has_any_dictionary());
+	cross.clear_dictionary_slot(130);
+	assert(!cross.has_dict_bit(130) && cross.has_dict_bit(5) && cross.has_any_dictionary());
+	cross.clear_dictionaries();
+	assert(!cross.has_dict_bit(5) && !cross.has_any_dictionary() && !cross.any_cross_slot_dict);
+}
+
+static void
+TestDictionaryFilterDomain()
+{
+	using namespace pg_yaap::pipeline;
+
+	/* 6 logical rows over a 5-entry self-contained string dictionary (entry 4 = NULL)
+	 * and a 4-entry self-contained int32 dictionary (entry 3 = NULL). */
+	Chunk chunk;
+	chunk.count = 6;
+	const char *dict_s[4] = {"AIR", "AIR REG", "TRUCK_LONG_VALUE", "RAIL"};
+	for (uint16_t d = 0; d < 4; ++d)
+	{
+		chunk.string_columns[0][d] = chunk.store_string_bytes(
+			dict_s[d], static_cast<uint32_t>(std::strlen(dict_s[d])));
+		chunk.nulls[0][d] = 0;
+	}
+	chunk.string_columns[0][4] = pg_yaap::VecStringRef{0, 0, 0};
+	chunk.nulls[0][4] = 1;
+	const uint16_t s_codes[6] = {0, 1, 2, 4, 3, 2};
+	chunk.set_string_dictionary(0, 0, s_codes, 6, 5);
+
+	chunk.int32_columns[1][0] = 10;
+	chunk.int32_columns[1][1] = 20;
+	chunk.int32_columns[1][2] = 30;
+	chunk.int32_columns[1][3] = 0;
+	chunk.nulls[1][0] = 0;
+	chunk.nulls[1][1] = 0;
+	chunk.nulls[1][2] = 0;
+	chunk.nulls[1][3] = 1;
+	const uint16_t i_codes[6] = {0, 1, 2, 1, 3, 0};
+	chunk.set_int32_dictionary(1, 1, i_codes, 6, 4);
+
+	pg_yaap::PgVector<FilterInputDesc> fin;
+	fin.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
+	fin.push_back(FilterInputDesc{2, 1, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+
+	auto pack_c8 = [](const char *s, size_t n) -> uint64_t {
+		uint64_t v = 0;
+		std::memcpy(&v, s, n);
+		return v;
+	};
+
+	/* Predicates exercised in dictionary domain:
+	 * 0: NOT (s0 = 'AIR')              -> row 0 False, row 3 NULL->UNKNOWN, rows {1,2,4,5} True
+	 * 1: s0 LIKE '%_LONG_%'            -> rows {2,5} True, row 3 UNKNOWN, others False
+	 * 2: i1 >= 10 AND i1 IS NOT NULL   -> row 4 False, row 0/1/2/3/5 True
+	 * 3: s0 LIKE 'TRUCK%VALUE'         -> rows {2,5} True
+	 * Combined surviving rows MUST be {2, 5}, and dictionaries MUST remain active! */
+	pg_yaap::PgVector<char> consts;
+	const uint32_t off_contains = 0;
+	const char *pat_c = "_LONG_"; /* len 6 */
+	consts.insert(consts.end(), pat_c, pat_c + 6);
+	const uint32_t off_like = static_cast<uint32_t>(consts.size());
+	const char *pat_l = "TRUCK%VALUE"; /* len 11 */
+	consts.insert(consts.end(), pat_l, pat_l + 11);
+
+	pg_yaap::PgVector<FilterStep> steps;
+	/* Expr 0 */
+	steps.push_back(FilterStep{FilterStepOp::STRING_EQ_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 3, pack_c8("AIR", 3)});
+	steps.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0});
+	/* Expr 1 */
+	steps.push_back(FilterStep{FilterStepOp::STRING_CONTAINS_LIKE, QualOp::EQ, 0, 0, 2, 0, off_contains, 6, 0});
+	/* Expr 2 */
+	steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::GE, 1, 0, 3, 0, UINT32_MAX, 0, 10});
+	steps.push_back(FilterStep{FilterStepOp::IS_NOT_NULL, QualOp::EQ, 1, 0, 4, 0, UINT32_MAX, 0, 0});
+	/* Expr 3 */
+	steps.push_back(FilterStep{FilterStepOp::STRING_SQL_LIKE, QualOp::EQ, 0, 0, 5, 0, off_like, 11, 0});
+
+	pg_yaap::PgVector<FilterExprDesc> exprs;
+	exprs.push_back(FilterExprDesc{0, 2, 1, 0});
+	exprs.push_back(FilterExprDesc{2, 1, 2, 0});
+	exprs.push_back(FilterExprDesc{3, 1, 3, 0});
+	exprs.push_back(FilterExprDesc{4, 1, 4, 0});
+	exprs.push_back(FilterExprDesc{5, 1, 5, 0});
+
+	PhysicalFilter filter(InvalidDsaPointer, fin, exprs, steps, consts);
+	ExecCtx ctx{};
+	auto st = filter.GetOperatorState(ctx);
+	const auto res = filter.ExecuteInPlace(ctx, chunk, *st);
+	assert(res == OperatorResultType::HAVE_MORE_OUTPUT);
+	assert(chunk.has_selection && chunk.logical_count() == 2);
+	assert(chunk.sel.row_ids[0] == 2 && chunk.sel.row_ids[1] == 5);
+	assert(chunk.has_string_dictionary(0) && chunk.has_int32_dictionary(1));
+
+	/* Chained filter on SelectionVector + dictionary: STRING_PREFIX_LIKE('TRUCK_L') & IS_NULL check */
+	pg_yaap::PgVector<FilterInputDesc> fin2;
+	fin2.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
+	pg_yaap::PgVector<char> consts2;
+	const char *pat_p = "TRUCK_L"; /* len 7 */
+	consts2.insert(consts2.end(), pat_p, pat_p + 7);
+	pg_yaap::PgVector<FilterStep> steps2;
+	steps2.push_back(FilterStep{FilterStepOp::STRING_PREFIX_LIKE, QualOp::EQ, 0, 0, 0, 0, 0, 7, 0});
+	steps2.push_back(FilterStep{FilterStepOp::IS_NULL, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0});
+	steps2.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 1, 0, 2, 0, UINT32_MAX, 0, 0});
+	pg_yaap::PgVector<FilterExprDesc> exprs2;
+	exprs2.push_back(FilterExprDesc{0, 1, 0, 0});
+	exprs2.push_back(FilterExprDesc{1, 2, 2, 0});
+
+	PhysicalFilter filter2(InvalidDsaPointer, fin2, exprs2, steps2, consts2);
+	auto st2 = filter2.GetOperatorState(ctx);
+	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *st2);
+	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
+	assert(chunk.has_selection && chunk.logical_count() == 2);
+	assert(chunk.sel.row_ids[0] == 2 && chunk.sel.row_ids[1] == 5);
+	assert(chunk.has_string_dictionary(0) && chunk.has_int32_dictionary(1));
+}
+
 int
 main()
 {
@@ -421,5 +644,7 @@ main()
 	TestValidityMaskOps();
 	TestConstantAndSelectionVectors();
 	TestVectorizedKleeneFilterAndLazyChaining();
+	TestSelfContainedDictionaryOps();
+	TestDictionaryFilterDomain();
 	return 0;
 }

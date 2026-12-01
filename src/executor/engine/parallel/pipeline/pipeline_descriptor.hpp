@@ -696,6 +696,7 @@ struct OutputSharedPayload {
 	bool finalized;
 	uint8_t _pad[2];
 	uint64_t skip_emit_rows;
+	LWLock write_lock;
 };
 
 /*

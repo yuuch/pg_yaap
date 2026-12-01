@@ -159,6 +159,94 @@ ReadPromotedWide128(const PipelineChunk &chunk,
 	return chunk.get_wide128(b.slot, row);
 }
 
+static constexpr uint16_t kFilterDictDomainLimit = 1024;
+
+static inline void
+ScatterDictBoolToWords(const PipelineChunk &chunk,
+					   const uint16_t *__restrict dict_indices,
+					   const uint8_t *__restrict d_valid,
+					   const uint8_t *__restrict d_true,
+					   uint16_t logical_n,
+					   FilterBoolVec &out)
+{
+	const uint16_t nwords = (logical_n + 63u) / 64u;
+	if (!chunk.has_selection)
+	{
+		for (uint16_t w = 0; w < nwords; ++w)
+		{
+			const uint16_t base = static_cast<uint16_t>(w * 64u);
+			const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+			uint64_t t_word = 0;
+			uint64_t v_word = 0;
+			for (uint16_t bit = 0; bit < limit; ++bit)
+			{
+				const uint16_t code = dict_indices[base + bit];
+				v_word |= (static_cast<uint64_t>(d_valid[code]) << bit);
+				t_word |= (static_cast<uint64_t>(d_true[code]) << bit);
+			}
+			out.valid_words[w] = v_word;
+			out.true_words[w] = t_word;
+		}
+	}
+	else
+	{
+		const uint16_t *__restrict sel = chunk.sel.row_ids;
+		for (uint16_t w = 0; w < nwords; ++w)
+		{
+			const uint16_t base = static_cast<uint16_t>(w * 64u);
+			const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+			uint64_t t_word = 0;
+			uint64_t v_word = 0;
+			for (uint16_t bit = 0; bit < limit; ++bit)
+			{
+				const uint16_t code = dict_indices[sel[base + bit]];
+				v_word |= (static_cast<uint64_t>(d_valid[code]) << bit);
+				t_word |= (static_cast<uint64_t>(d_true[code]) << bit);
+			}
+			out.valid_words[w] = v_word;
+			out.true_words[w] = t_word;
+		}
+	}
+}
+
+template <typename StringPred>
+static inline bool
+TryEvalStringDictStep(const PipelineChunk &chunk,
+					  uint8_t slot,
+					  uint16_t logical_n,
+					  FilterBoolVec &out,
+					  StringPred &&pred)
+{
+	if (!chunk.has_string_dictionary(slot))
+		return false;
+	const VecDictionaryDesc &desc = chunk.string_dict[slot];
+	const uint16_t *dindices = chunk.string_dict_indices.try_get(slot);
+	const VecStringRef *dvals = chunk.string_columns.try_get(desc.source_slot);
+	if (dindices == nullptr || dvals == nullptr ||
+		desc.dict_size == 0 || desc.dict_size > kFilterDictDomainLimit ||
+		(desc.source_slot != slot && chunk.is_constant(desc.source_slot)))
+		return false;
+
+	const uint8_t *dnulls = chunk.nulls.try_get(desc.source_slot);
+	uint8_t d_valid[kFilterDictDomainLimit];
+	uint8_t d_true[kFilterDictDomainLimit];
+	for (uint16_t d = 0; d < desc.dict_size; ++d)
+	{
+		if (dnulls != nullptr && dnulls[d] != 0)
+		{
+			d_valid[d] = 0;
+			d_true[d] = 0;
+		}
+		else
+		{
+			d_valid[d] = 1;
+			d_true[d] = pred(dvals[d]) ? 1 : 0;
+		}
+	}
+	ScatterDictBoolToWords(chunk, dindices, d_valid, d_true, logical_n, out);
+	return true;
+}
+
 static inline bool
 InputIsDirectFlatInt64(const PipelineChunk &chunk, const ResolvedInputBinding &b)
 {
@@ -511,6 +599,35 @@ EvalFilterStepVector(const FilterStep &step,
 				}
 				return;
 			}
+			if (chunk.has_int32_dictionary(lb.slot))
+			{
+				const VecDictionaryDesc &desc = chunk.int32_dict[lb.slot];
+				const uint16_t *dindices = chunk.int32_dict_indices.try_get(lb.slot);
+				const int32_t *dvals = chunk.int32_columns.try_get(desc.source_slot);
+				if (dindices != nullptr && dvals != nullptr &&
+					desc.dict_size > 0 && desc.dict_size <= kFilterDictDomainLimit &&
+					!(desc.source_slot != lb.slot && chunk.is_constant(desc.source_slot)))
+				{
+					const uint8_t *dnulls = chunk.nulls.try_get(desc.source_slot);
+					uint8_t d_valid[kFilterDictDomainLimit];
+					uint8_t d_true[kFilterDictDomainLimit];
+					for (uint16_t d = 0; d < desc.dict_size; ++d)
+					{
+						if (dnulls != nullptr && dnulls[d] != 0)
+						{
+							d_valid[d] = 0;
+							d_true[d] = 0;
+						}
+						else
+						{
+							d_valid[d] = 1;
+							d_true[d] = CompareValuesInt32(dvals[d], rhs, step.cmp_op) ? 1 : 0;
+						}
+					}
+					ScatterDictBoolToWords(chunk, dindices, d_valid, d_true, logical_n, out);
+					return;
+				}
+			}
 			if (dense && InputIsDirectFlatInt32(chunk, lb))
 			{
 				DispatchDenseFlatCmpConst<int32_t>(
@@ -554,6 +671,40 @@ EvalFilterStepVector(const FilterStep &step,
 					out.true_words[w] = pass ? mask : 0;
 				}
 				return;
+			}
+			if (chunk.has_int64_dictionary(lb.slot) &&
+				!IsInt32Kind(lb.source_decode_kind) &&
+				!(lb.source_decode_kind == ColumnDecodeKind::INT64_INT8 &&
+				  lb.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
+				  lb.numeric_scale > 0))
+			{
+				const VecDictionaryDesc &desc = chunk.int64_dict[lb.slot];
+				const uint16_t *dindices = chunk.int64_dict_indices.try_get(lb.slot);
+				const int64_t *dvals = chunk.int64_columns.try_get(desc.source_slot);
+				if (dindices != nullptr && dvals != nullptr &&
+					desc.dict_size > 0 && desc.dict_size <= kFilterDictDomainLimit &&
+					!chunk.has_wide128_bit(desc.source_slot) &&
+					!(desc.source_slot != lb.slot && chunk.is_constant(desc.source_slot)))
+				{
+					const uint8_t *dnulls = chunk.nulls.try_get(desc.source_slot);
+					uint8_t d_valid[kFilterDictDomainLimit];
+					uint8_t d_true[kFilterDictDomainLimit];
+					for (uint16_t d = 0; d < desc.dict_size; ++d)
+					{
+						if (dnulls != nullptr && dnulls[d] != 0)
+						{
+							d_valid[d] = 0;
+							d_true[d] = 0;
+						}
+						else
+						{
+							d_valid[d] = 1;
+							d_true[d] = CompareValuesInt64(dvals[d], rhs64, step.cmp_op) ? 1 : 0;
+						}
+					}
+					ScatterDictBoolToWords(chunk, dindices, d_valid, d_true, logical_n, out);
+					return;
+				}
 			}
 			if (dense && InputIsDirectFlatInt64(chunk, lb))
 			{
@@ -679,6 +830,26 @@ EvalFilterStepVector(const FilterStep &step,
 			if (rhs != nullptr && step.const_len > 0)
 				std::memcpy(&rhs_prefix, rhs, std::min<uint32_t>(8u, step.const_len));
 
+			auto eval_str_eq = [&](const VecStringRef &ref) -> bool {
+				bool eq = false;
+				if (rhs != nullptr && ref.len == step.const_len)
+				{
+					if (step.const_len == 0)
+						eq = true;
+					else if (step.const_len <= 8u)
+						eq = (ref.prefix == rhs_prefix);
+					else if (ref.prefix == rhs_prefix)
+					{
+						const char *lhs = chunk.get_string_ptr(ref);
+						eq = lhs != nullptr && std::memcmp(lhs + 8, rhs + 8, step.const_len - 8u) == 0;
+					}
+				}
+				return (step.op == FilterStepOp::STRING_EQ_CONST) ? eq : !eq;
+			};
+
+			if (TryEvalStringDictStep(chunk, lb.slot, logical_n, out, eval_str_eq))
+				return;
+
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -690,22 +861,7 @@ EvalFilterStepVector(const FilterStep &step,
 					if (chunk.is_null(lb.slot, row))
 						continue;
 					v_word |= (uint64_t{1} << bit);
-					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
-					bool eq = false;
-					if (rhs != nullptr && ref.len == step.const_len)
-					{
-						if (step.const_len == 0)
-							eq = true;
-						else if (step.const_len <= 8u)
-							eq = (ref.prefix == rhs_prefix);
-						else if (ref.prefix == rhs_prefix)
-						{
-							const char *lhs = chunk.get_string_ptr(lb.slot, row);
-							eq = lhs != nullptr && std::memcmp(lhs + 8, rhs + 8, step.const_len - 8u) == 0;
-						}
-					}
-					const bool pass = (step.op == FilterStepOp::STRING_EQ_CONST) ? eq : !eq;
-					if (pass)
+					if (eval_str_eq(chunk.get_string_ref(lb.slot, row)))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -717,6 +873,24 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const char *rhs = ResolveFilterConstString(step, string_consts);
+			auto eval_str_prefix = [&](const VecStringRef &ref) -> bool {
+				bool pass = rhs != nullptr && ref.len >= step.const_len;
+				if (pass && step.const_len != 0)
+				{
+					if (step.const_len <= sizeof(ref.prefix))
+						pass = std::memcmp(&ref.prefix, rhs, step.const_len) == 0;
+					else
+					{
+						const char *lhs = chunk.get_string_ptr(ref);
+						pass = lhs != nullptr && std::memcmp(lhs, rhs, step.const_len) == 0;
+					}
+				}
+				return pass;
+			};
+
+			if (TryEvalStringDictStep(chunk, lb.slot, logical_n, out, eval_str_prefix))
+				return;
+
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -728,19 +902,7 @@ EvalFilterStepVector(const FilterStep &step,
 					if (chunk.is_null(lb.slot, row))
 						continue;
 					v_word |= (uint64_t{1} << bit);
-					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
-					bool pass = rhs != nullptr && ref.len >= step.const_len;
-					if (pass && step.const_len != 0)
-					{
-						if (step.const_len <= sizeof(ref.prefix))
-							pass = std::memcmp(&ref.prefix, rhs, step.const_len) == 0;
-						else
-						{
-							const char *lhs = chunk.get_string_ptr(lb.slot, row);
-							pass = lhs != nullptr && std::memcmp(lhs, rhs, step.const_len) == 0;
-						}
-					}
-					if (pass)
+					if (eval_str_prefix(chunk.get_string_ref(lb.slot, row)))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -752,6 +914,15 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const char *rhs = ResolveFilterConstString(step, string_consts);
+			auto eval_str_contains = [&](const VecStringRef &ref) -> bool {
+				const char *lhs = chunk.get_string_ptr(ref);
+				return rhs != nullptr && lhs != nullptr &&
+					FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr;
+			};
+
+			if (TryEvalStringDictStep(chunk, lb.slot, logical_n, out, eval_str_contains))
+				return;
+
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -763,10 +934,7 @@ EvalFilterStepVector(const FilterStep &step,
 					if (chunk.is_null(lb.slot, row))
 						continue;
 					v_word |= (uint64_t{1} << bit);
-					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
-					const char *lhs = chunk.get_string_ptr(lb.slot, row);
-					if (rhs != nullptr && lhs != nullptr &&
-					    FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr)
+					if (eval_str_contains(chunk.get_string_ref(lb.slot, row)))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -811,6 +979,45 @@ EvalFilterStepVector(const FilterStep &step,
 					tok_start = i + 1;
 				}
 			}
+
+			auto eval_sql_like = [&](const VecStringRef &ref) -> bool {
+				const char *lhs = chunk.get_string_ptr(ref);
+				if (!can_fast_tokens)
+					return MatchSqlPercentLike(lhs, ref.len, rhs, step.const_len);
+				if (lhs == nullptr || ref.len < min_len)
+					return false;
+				if (n_tokens == 0)
+					return true;
+				if (anchored_end &&
+					std::memcmp(lhs + ref.len - tokens[n_tokens - 1].len,
+								rhs + tokens[n_tokens - 1].off,
+								tokens[n_tokens - 1].len) != 0)
+					return false;
+				uint32_t pos = 0;
+				uint16_t ti = 0;
+				if (anchored_start)
+				{
+					const SqlLikeToken &t0 = tokens[0];
+					if (std::memcmp(lhs, rhs + t0.off, t0.len) != 0)
+						return false;
+					pos = t0.len;
+					ti = 1;
+				}
+				for (; ti < n_tokens; ++ti)
+				{
+					const SqlLikeToken &tk = tokens[ti];
+					const char *hit = FindSubstringFast(
+						lhs + pos, ref.len - pos, rhs + tk.off, tk.len);
+					if (hit == nullptr)
+						return false;
+					pos = static_cast<uint32_t>((hit - lhs) + tk.len);
+				}
+				return true;
+			};
+
+			if (TryEvalStringDictStep(chunk, lb.slot, logical_n, out, eval_sql_like))
+				return;
+
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -822,55 +1029,7 @@ EvalFilterStepVector(const FilterStep &step,
 					if (chunk.is_null(lb.slot, row))
 						continue;
 					v_word |= (uint64_t{1} << bit);
-					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
-					const char *lhs = chunk.get_string_ptr(lb.slot, row);
-					bool pass = false;
-					if (!can_fast_tokens)
-					{
-						pass = MatchSqlPercentLike(lhs, ref.len, rhs, step.const_len);
-					}
-					else if (lhs != nullptr && ref.len >= min_len)
-					{
-						if (n_tokens == 0)
-						{
-							pass = true;
-						}
-						else if (anchored_end &&
-						         std::memcmp(lhs + ref.len - tokens[n_tokens - 1].len,
-						                     rhs + tokens[n_tokens - 1].off,
-						                     tokens[n_tokens - 1].len) != 0)
-						{
-							pass = false;
-						}
-						else
-						{
-							uint32_t pos = 0;
-							pass = true;
-							uint16_t ti = 0;
-							if (anchored_start)
-							{
-								const SqlLikeToken &t0 = tokens[0];
-								if (std::memcmp(lhs, rhs + t0.off, t0.len) != 0)
-									pass = false;
-								else
-								{
-									pos = t0.len;
-									ti = 1;
-								}
-							}
-							for (; pass && ti < n_tokens; ++ti)
-							{
-								const SqlLikeToken &tk = tokens[ti];
-								const char *hit = FindSubstringFast(
-									lhs + pos, ref.len - pos, rhs + tk.off, tk.len);
-								if (hit == nullptr)
-									pass = false;
-								else
-									pos = static_cast<uint32_t>((hit - lhs) + tk.len);
-							}
-						}
-					}
-					if (pass)
+					if (eval_sql_like(chunk.get_string_ref(lb.slot, row)))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -883,7 +1042,7 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const bool want_null = (step.op == FilterStepOp::IS_NULL);
-			if (dense && !chunk.is_constant(lb.slot) && !chunk.has_any_dictionary())
+			if (dense && !chunk.is_constant(lb.slot) && !chunk.has_any_dictionary_on_slot(lb.slot))
 			{
 				const uint8_t *nb = chunk.nulls.try_get(lb.slot);
 				for (uint16_t w = 0; w < nwords; ++w)
@@ -898,6 +1057,47 @@ EvalFilterStepVector(const FilterStep &step,
 					out.true_words[w] = (want_null ? null_bits : (~null_bits)) & mask;
 				}
 				return;
+			}
+			if (chunk.has_any_dictionary_on_slot(lb.slot))
+			{
+				const VecDictionaryDesc *ddesc = nullptr;
+				const uint16_t *dindices = nullptr;
+				if (chunk.int32_dict[lb.slot].active)
+				{
+					ddesc = &chunk.int32_dict[lb.slot];
+					dindices = chunk.int32_dict_indices.try_get(lb.slot);
+				}
+				else if (chunk.int64_dict[lb.slot].active)
+				{
+					ddesc = &chunk.int64_dict[lb.slot];
+					dindices = chunk.int64_dict_indices.try_get(lb.slot);
+				}
+				else if (chunk.double_dict[lb.slot].active)
+				{
+					ddesc = &chunk.double_dict[lb.slot];
+					dindices = chunk.double_dict_indices.try_get(lb.slot);
+				}
+				else if (chunk.string_dict[lb.slot].active)
+				{
+					ddesc = &chunk.string_dict[lb.slot];
+					dindices = chunk.string_dict_indices.try_get(lb.slot);
+				}
+				if (ddesc != nullptr && dindices != nullptr &&
+					ddesc->dict_size > 0 && ddesc->dict_size <= kFilterDictDomainLimit &&
+					!(ddesc->source_slot != lb.slot && chunk.is_constant(ddesc->source_slot)))
+				{
+					const uint8_t *nb = chunk.nulls.try_get(ddesc->source_slot);
+					uint8_t d_valid[kFilterDictDomainLimit];
+					uint8_t d_true[kFilterDictDomainLimit];
+					std::memset(d_valid, 1, ddesc->dict_size);
+					for (uint16_t d = 0; d < ddesc->dict_size; ++d)
+					{
+						const bool is_n = (nb != nullptr && nb[d] != 0);
+						d_true[d] = (is_n == want_null) ? 1 : 0;
+					}
+					ScatterDictBoolToWords(chunk, dindices, d_valid, d_true, logical_n, out);
+					return;
+				}
 			}
 			for (uint16_t w = 0; w < nwords; ++w)
 			{

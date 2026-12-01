@@ -17,6 +17,7 @@ extern "C" {
 #include "storage/proc.h"  // IWYU pragma: keep
 #include "storage/procarray.h"
 #include "storage/shm_toc.h"
+#include "storage/spin.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
@@ -36,6 +37,7 @@ extern "C" {
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
+#include "parallel/pipeline/pipeline_worker_pool.hpp"
 #include "parallel/pipeline/execution_trace.hpp"
 #include "parallel/pipeline/task.hpp"
 #include "parallel/pipeline/task_scheduler.hpp"
@@ -48,8 +50,59 @@ namespace pipeline {
 extern "C" PGDLLEXPORT void
 pg_yaap_pipeline_worker_main(Datum main_arg);
 
+extern "C" PGDLLEXPORT void
+pg_yaap_pool_worker_main(Datum main_arg);
+
 extern "C" void
 pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
+
+namespace {
+
+static uint32 wait_event_extension = 0;
+static uint32 pool_idle_wait_event_id = 0;
+
+struct WorkerPoolExitCtx {
+	YaapWorkerPoolShared *pool;
+	uint32_t              slot_id;
+	uint32_t              generation;
+};
+
+static WorkerPoolExitCtx g_pool_exit_ctx{nullptr, 0, 0};
+
+static void
+pg_yaap_pool_worker_shmem_exit(int /*code*/, Datum /*arg*/)
+{
+	YaapWorkerPoolShared *pool = g_pool_exit_ctx.pool;
+	const uint32_t slot_id = g_pool_exit_ctx.slot_id;
+	const uint32_t gen = g_pool_exit_ctx.generation;
+	if (pool == nullptr || slot_id >= MAX_YAAP_POOL_SLOTS)
+		return;
+
+	pid_t notify_leader = 0;
+	YaapWorkerPoolSlot &slot = pool->slots[slot_id];
+	SpinLockAcquire(&pool->mutex);
+	if (slot.generation == gen && slot.worker_pid == MyProcPid)
+	{
+		notify_leader = slot.leader_pid;
+		pg_atomic_write_u32(&slot.state, YAAP_POOL_EMPTY);
+		slot.db_oid = InvalidOid;
+		slot.library_path[0] = '\0';
+		slot.worker_pid = 0;
+		slot.leader_pid = 0;
+		slot.query_dsm_handle = DSM_HANDLE_INVALID;
+		slot.query_worker_index = 0;
+		slot.dispatch_epoch = 0;
+		pg_atomic_write_u32(&slot.terminate_flag, 0);
+	}
+	SpinLockRelease(&pool->mutex);
+
+	if (notify_leader > 0)
+	{
+		PGPROC *lp = BackendPidGetProc(notify_leader);
+		if (lp != nullptr)
+			SetLatch(&lp->procLatch);
+	}
+}
 
 static inline bool
 WorkerShutdownRequested(PipelineSharedControl *ctl)
@@ -74,71 +127,44 @@ ReportWorkerFailure(PipelineSharedControl *ctl, const char *message)
 		SetLatch(&leader->procLatch);
 }
 
-extern "C" PGDLLEXPORT void
-pg_yaap_pipeline_worker_main(Datum main_arg)
+static void
+ExecuteWorkerQueryAttached(dsm_segment *seg,
+						   shm_toc *toc,
+						   PipelineSharedControl *ctl,
+						   void *dsa_buf,
+						   void *queue_buf,
+						   int32_t worker_index,
+						   bool invalidate_syscache)
 {
-	static uint32 wait_event_extension = 0;
-
-	/* Match PostgreSQL parallel workers. Defer termination to an interrupt
-	 * check so DSM teardown cannot start inside an LWLock wait. */
-	pqsignal(SIGTERM, die);
-	BackgroundWorkerUnblockSignals();
-	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
-	dsm_handle handle = DatumGetUInt32(main_arg);
-	dsm_segment *seg = dsm_attach(handle);
-	if (seg == nullptr)
-		ereport(ERROR,
-		        (errmsg("pg_yaap worker could not attach DSM segment 0x%08x",
-		                handle)));
-	dsm_pin_mapping(seg);
-
-	shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
-	if (toc == nullptr)
-		ereport(ERROR,
-		        (errmsg("pg_yaap worker shm_toc_attach failed (bad magic in DSM 0x%08x)",
-		                handle)));
-
-	PipelineSharedControl *ctl = static_cast<PipelineSharedControl *>(
-		shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, false));
-	void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
-	void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
-
-	if (ctl->magic != PIPELINE_DSM_MAGIC)
-		ereport(ERROR,
-		        (errmsg("pg_yaap worker attached to DSM with bad magic 0x%08x",
-		                ctl->magic)));
-
-	PG_TRY();
-	{
-		BackgroundWorkerInitializeConnectionByOid(ctl->db_oid, InvalidOid, 0);
-		StartTransactionCommand();
-		dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
-		if (!DsaPointerIsValid(ctl->snapshot_root))
-			ereport(ERROR, (errmsg("pg_yaap worker has no serialized leader snapshot")));
-		Snapshot worker_snapshot = RestoreSnapshot(
-			static_cast<char *>(dsa_get_address(dsa, ctl->snapshot_root)));
-		PGPROC *leader_proc = BackendPidGetProc(ctl->leader_pid);
-		if (leader_proc == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap worker could not find leader process for snapshot restore")));
-		RestoreTransactionSnapshot(worker_snapshot, leader_proc);
-		PushActiveSnapshot(worker_snapshot);
+	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	if (!DsaPointerIsValid(ctl->snapshot_root))
+		ereport(ERROR, (errmsg("pg_yaap worker has no serialized leader snapshot")));
+	Snapshot worker_snapshot = RestoreSnapshot(
+		static_cast<char *>(dsa_get_address(dsa, ctl->snapshot_root)));
+	PGPROC *leader_proc = BackendPidGetProc(ctl->leader_pid);
+	if (leader_proc == nullptr)
+		ereport(ERROR, (errmsg("pg_yaap worker could not find leader process for snapshot restore")));
+	RestoreTransactionSnapshot(worker_snapshot, leader_proc);
+	PushActiveSnapshot(worker_snapshot);
+	if (invalidate_syscache)
 		InvalidateSystemCaches();
+	else
+		AcceptInvalidationMessages();
 
-		DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
-		SharedFileSetAttach(&ctl->spill_fileset, seg);
+	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
+	SharedFileSetAttach(&ctl->spill_fileset, seg);
 
-		int32_t worker_index = -1;
-		/* TODO(Step 11c): finalize worker_index handoff via bgw_extra layout. */
-		std::memcpy(&worker_index, MyBgworkerEntry->bgw_extra, sizeof(int32_t));
-		Assert(worker_index >= 0);
+	Assert(worker_index >= 0);
 
-		MemoryContext worker_mcxt = AllocSetContextCreate(TopMemoryContext,
-		                                                 "pg_yaap worker",
-		                                                 ALLOCSET_DEFAULT_SIZES);
-		MemoryContextSwitchTo(worker_mcxt);
-		if (wait_event_extension == 0)
-			wait_event_extension = WaitEventExtensionNew("pg_yaap worker");
+	MemoryContext prev_mcxt = CurrentMemoryContext;
+	MemoryContext worker_mcxt = AllocSetContextCreate(TopMemoryContext,
+	                                                 "pg_yaap worker",
+	                                                 ALLOCSET_DEFAULT_SIZES);
+	MemoryContextSwitchTo(worker_mcxt);
+	if (wait_event_extension == 0)
+		wait_event_extension = WaitEventExtensionNew("pg_yaap worker");
 
+	{
 		WorkerTaskRuntime rt;
 		rt.exec_ctx = ExecCtx{worker_mcxt, dsa, worker_index, ctl};
 		rt.control = ctl;
@@ -303,10 +329,63 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 
 		rt.per_pipeline.clear();
 		owned_pipelines.clear();
-		dsa_detach(dsa);
-		dsm_detach(seg);
-		PopActiveSnapshot();
-		CommitTransactionCommand();
+	}
+
+	pg_yaap_proc_exit_release_jit_contexts(0, (Datum) 0);
+	MemoryContextSwitchTo(prev_mcxt);
+	MemoryContextDelete(worker_mcxt);
+
+	dsa_detach(dsa);
+	dsm_detach(seg);
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+}
+
+}  /* namespace */
+
+extern "C" PGDLLEXPORT void
+pg_yaap_pipeline_worker_main(Datum main_arg)
+{
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
+	dsm_handle handle = DatumGetUInt32(main_arg);
+	dsm_segment *seg = dsm_attach(handle);
+	if (seg == nullptr)
+		ereport(ERROR,
+				(errmsg("pg_yaap worker could not attach DSM segment 0x%08x",
+						handle)));
+	dsm_pin_mapping(seg);
+
+	shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
+	if (toc == nullptr)
+		ereport(ERROR,
+				(errmsg("pg_yaap worker shm_toc_attach failed (bad magic in DSM 0x%08x)",
+						handle)));
+
+	PipelineSharedControl *ctl = static_cast<PipelineSharedControl *>(
+		shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, false));
+	void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
+	void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
+
+	if (ctl->magic != PIPELINE_DSM_MAGIC)
+		ereport(ERROR,
+				(errmsg("pg_yaap worker attached to DSM with bad magic 0x%08x",
+						ctl->magic)));
+
+	PG_TRY();
+	{
+		BackgroundWorkerInitializeConnectionByOid(ctl->db_oid, InvalidOid, 0);
+		StartTransactionCommand();
+		int32_t worker_index = -1;
+		std::memcpy(&worker_index, MyBgworkerEntry->bgw_extra, sizeof(int32_t));
+		ExecuteWorkerQueryAttached(seg,
+								   toc,
+								   ctl,
+								   dsa_buf,
+								   queue_buf,
+								   worker_index,
+								   false);
 	}
 	PG_CATCH();
 	{
@@ -328,6 +407,209 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 		proc_exit(1);
 	}
 	PG_END_TRY();
+}
+
+extern "C" PGDLLEXPORT void
+pg_yaap_pool_worker_main(Datum main_arg)
+{
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
+
+	const uint32_t slot_id = DatumGetUInt32(main_arg);
+	if (slot_id >= MAX_YAAP_POOL_SLOTS)
+		return;
+
+	YaapWorkerPoolShared *pool = GetYaapWorkerPoolShared();
+	if (pool == nullptr)
+		return;
+
+	YaapWorkerPoolSlot &slot = pool->slots[slot_id];
+	uint32_t my_gen = 0;
+	Oid db_oid = InvalidOid;
+	bool slot_valid = false;
+	pid_t initial_notify = 0;
+
+	SpinLockAcquire(&pool->mutex);
+	if (pg_atomic_read_u32(&slot.state) == YAAP_POOL_STARTING &&
+		slot.db_oid != InvalidOid &&
+		pg_atomic_read_u32(&slot.terminate_flag) == 0)
+	{
+		my_gen = slot.generation;
+		db_oid = slot.db_oid;
+		initial_notify = slot.leader_pid;
+		slot.worker_pid = MyProcPid;
+		g_pool_exit_ctx.pool = pool;
+		g_pool_exit_ctx.slot_id = slot_id;
+		g_pool_exit_ctx.generation = my_gen;
+		slot_valid = true;
+	}
+	SpinLockRelease(&pool->mutex);
+
+	if (!slot_valid)
+		return;
+
+	before_shmem_exit(pg_yaap_pool_worker_shmem_exit, (Datum) 0);
+
+	PG_TRY();
+	{
+		BackgroundWorkerInitializeConnectionByOid(db_oid, InvalidOid, 0);
+		if (pool_idle_wait_event_id == 0)
+			pool_idle_wait_event_id = WaitEventExtensionNew("pg_yaap pool idle");
+	}
+	PG_CATCH();
+	{
+		ErrorData *edata = CopyErrorData();
+		FreeErrorData(edata);
+		FlushErrorState();
+		if (initial_notify > 0)
+		{
+			PGPROC *lp = BackendPidGetProc(initial_notify);
+			if (lp != nullptr)
+				SetLatch(&lp->procLatch);
+		}
+		pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
+		proc_exit(1);
+	}
+	PG_END_TRY();
+
+	bool caches_warmed = false;
+	for (;;)
+	{
+		if (ProcDiePending)
+			break;
+		ResetLatch(MyLatch);
+
+		dsm_handle query_handle = DSM_HANDLE_INVALID;
+		int32_t query_worker_index = 0;
+		uint64_t query_epoch = 0;
+		pid_t notify_leader = 0;
+		bool should_run = false;
+		bool should_exit = false;
+
+		SpinLockAcquire(&pool->mutex);
+		const uint32_t st = pg_atomic_read_u32(&slot.state);
+		if (slot.generation != my_gen ||
+			pg_atomic_read_u32(&slot.terminate_flag) != 0)
+		{
+			should_exit = true;
+		}
+		else if (st == YAAP_POOL_STARTING || st == YAAP_POOL_ASSIGNED)
+		{
+			query_handle = slot.query_dsm_handle;
+			query_worker_index = slot.query_worker_index;
+			query_epoch = slot.dispatch_epoch;
+			notify_leader = slot.leader_pid;
+			pg_atomic_write_u32(&slot.state, YAAP_POOL_RUNNING);
+			should_run = true;
+		}
+		SpinLockRelease(&pool->mutex);
+
+		if (should_exit || ProcDiePending)
+			break;
+
+		if (!should_run)
+		{
+			const int rc = WaitLatch(MyLatch,
+									 WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
+									 1000,
+									 pool_idle_wait_event_id);
+			if (rc & WL_POSTMASTER_DEATH)
+				break;
+			if (ProcDiePending)
+				break;
+			continue;
+		}
+
+		if (query_handle == DSM_HANDLE_INVALID)
+		{
+			SpinLockAcquire(&pool->mutex);
+			if (slot.generation == my_gen)
+			{
+				pg_atomic_write_u64(&slot.done_epoch, query_epoch);
+				pg_write_barrier();
+				pg_atomic_write_u32(&slot.state, YAAP_POOL_IDLE);
+			}
+			SpinLockRelease(&pool->mutex);
+			if (notify_leader > 0)
+			{
+				PGPROC *lp = BackendPidGetProc(notify_leader);
+				if (lp != nullptr)
+					SetLatch(&lp->procLatch);
+			}
+			continue;
+		}
+
+		PipelineSharedControl *volatile active_ctl = nullptr;
+		PG_TRY();
+		{
+			StartTransactionCommand();
+			dsm_segment *seg = dsm_attach(query_handle);
+			if (seg == nullptr)
+				ereport(ERROR,
+						(errmsg("pg_yaap pool worker could not attach DSM segment 0x%08x",
+								query_handle)));
+
+			shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
+			if (toc == nullptr)
+				ereport(ERROR,
+						(errmsg("pg_yaap pool worker shm_toc_attach failed (0x%08x)",
+								query_handle)));
+
+			PipelineSharedControl *ctl = static_cast<PipelineSharedControl *>(
+				shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, false));
+			void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
+			void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
+			if (ctl == nullptr || ctl->magic != PIPELINE_DSM_MAGIC)
+				ereport(ERROR,
+						(errmsg("pg_yaap pool worker invalid DSM control magic")));
+
+			active_ctl = ctl;
+			ExecuteWorkerQueryAttached(seg,
+									   toc,
+									   ctl,
+									   dsa_buf,
+									   queue_buf,
+									   query_worker_index,
+									   !caches_warmed);
+			caches_warmed = true;
+			active_ctl = nullptr;
+			MemoryContextSwitchTo(TopMemoryContext);
+		}
+		PG_CATCH();
+		{
+			ErrorData *edata = CopyErrorData();
+			YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
+							   YaapTraceCategory::EXECUTION,
+							   YAAP_TRACE_INVALID_ID,
+							   YAAP_TRACE_INVALID_ID,
+							   1);
+			YaapTraceDetachProcess(true);
+			ReportWorkerFailure(active_ctl, edata->message);
+			FreeErrorData(edata);
+			FlushErrorState();
+			pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
+			AbortCurrentTransaction();
+			proc_exit(1);
+		}
+		PG_END_TRY();
+
+		SpinLockAcquire(&pool->mutex);
+		if (slot.generation == my_gen)
+		{
+			pg_atomic_write_u64(&slot.done_epoch, query_epoch);
+			pg_write_barrier();
+			pg_atomic_write_u32(&slot.state, YAAP_POOL_IDLE);
+		}
+		SpinLockRelease(&pool->mutex);
+
+		if (notify_leader > 0)
+		{
+			PGPROC *lp = BackendPidGetProc(notify_leader);
+			if (lp != nullptr)
+				SetLatch(&lp->procLatch);
+		}
+	}
 }
 
 }  /* namespace pipeline */
