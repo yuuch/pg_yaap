@@ -214,7 +214,7 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		return out;
 	};
 
-	if (ctx.active_rows_override == nullptr && d_const && n_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && d_const && n_const)
 	{
 		if (arena.ConstantIsNull(date_op.slot) || arena.ConstantIsNull(days_op.slot))
 		{
@@ -226,7 +226,7 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		EmitIntConstResult(arena, step.out, static_cast<int64_t>(eval_scalar(d, delta)), false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr &&
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
 		((d_const && arena.ConstantIsNull(date_op.slot)) ||
 		 (n_const && arena.ConstantIsNull(days_op.slot))))
 	{
@@ -268,7 +268,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 {
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
-	const DatetimeField field = static_cast<DatetimeField>(step.op_param);
+	const DatetimeField field = step.bind_data.AsDatetimeField();
 	const bool in_const = arena.IsConstant(in_op.slot);
 	const int8_t out_scale = (step.out.type.id == LogicalTypeId::DECIMAL && step.out.type.scale > 0)
 		? step.out.type.scale
@@ -276,7 +276,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -398,10 +398,10 @@ DateTruncTimestampFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 {
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
-	const DateTruncUnit unit = static_cast<DateTruncUnit>(step.op_param);
+	const DateTruncUnit unit = step.bind_data.AsDateTruncUnit();
 	const InputView<int64_t> in = ExtractInputView<int64_t>(arena, in_op, batch.physical_count);
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -434,14 +434,27 @@ DateTruncTimestampFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 void
 RegisterDatetimeKernels(FunctionRegistry &reg)
 {
-	static constexpr FunctionProperties kPureThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
-	static constexpr FunctionProperties kPureNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureThrow{
+		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureNoThrow{
+		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
-	reg.RegisterKernel(NativeKernelId::kDateAddDays, DateAddSubDaysFn<DateAddOp>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDateSubDays, DateAddSubDaysFn<DateSubOp>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kExtractDateField, ExtractFieldFn<false>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kExtractTimestampField, ExtractFieldFn<true>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kDateTruncTimestamp, DateTruncTimestampFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDateAddDays, "dt.date_add_days", DateAddSubDaysFn<DateAddOp>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDateSubDays, "dt.date_sub_days", DateAddSubDaysFn<DateSubOp>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kExtractDateField, "dt.extract_date", ExtractFieldFn<false>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kExtractTimestampField, "dt.extract_timestamp", ExtractFieldFn<true>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDateTruncTimestamp, "dt.date_trunc_timestamp", DateTruncTimestampFn, kPureNoThrow);
+
+	reg.RegisterOverload("date_add", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE,
+						 NativeKernelId::kDateAddDays);
+	reg.RegisterOverload("date_sub", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE,
+						 NativeKernelId::kDateSubDays);
+	reg.RegisterOverload("extract", {LogicalTypeId::DATE}, LogicalTypeId::DOUBLE,
+						 NativeKernelId::kExtractDateField);
+	reg.RegisterOverload("extract", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::DOUBLE,
+						 NativeKernelId::kExtractTimestampField);
+	reg.RegisterOverload("date_trunc", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::TIMESTAMP,
+						 NativeKernelId::kDateTruncTimestamp);
 }
 
 }  // namespace yaap::core::kernels

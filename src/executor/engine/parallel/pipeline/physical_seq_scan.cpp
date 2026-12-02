@@ -178,22 +178,6 @@ ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
 	return static_cast<FilterInputDesc *>(dsa_get_address(dsa, dp));
 }
 
-static FilterExprDesc *
-ResolveFilterExprs(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterExprDesc *>(dsa_get_address(dsa, dp));
-}
-
-static FilterStep *
-ResolveFilterSteps(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterStep *>(dsa_get_address(dsa, dp));
-}
-
 static uint32
 ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &ctx)
 {
@@ -320,17 +304,20 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
                              const FilterInputDesc *filter_inputs,
                              uint16_t n_filter_inputs,
                              TupleDesc tupdesc,
+                             MemoryContext parent_mcxt,
                              SeqScanLocalState &local)
 {
 	if (out_schema == nullptr || out_schema->n_columns == 0 ||
 	    filter_inputs == nullptr || n_filter_inputs == 0 ||
-	    n_filter_inputs > FILTER_MAX_INPUTS)
+	    n_filter_inputs > FILTER_MAX_INPUTS ||
+	    !local.filter_eval.initialized)
 		return false;
 
 	local.single_pass_deform_program.reset();
 	local.single_pass_extra_count = 0;
 
 	bool used_slots[kDataChunkMaxSlots]{};
+	uint8_t slot_map[FILTER_MAX_INPUTS]{};
 	const uint16_t n_proj = out_schema->n_columns;
 	if (n_proj > kMaxDeformTargets)
 		return false;
@@ -352,7 +339,6 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	for (uint16_t i = 0; i < n_filter_inputs; ++i)
 	{
 		const FilterInputDesc &fi = filter_inputs[i];
-		local.single_pass_filter_inputs[i] = fi;
 
 		int matched_slot = -1;
 		for (uint16_t s = 0; s < n_proj; ++s)
@@ -369,7 +355,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		}
 		if (matched_slot >= 0)
 		{
-			local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(matched_slot);
+			slot_map[i] = static_cast<uint8_t>(matched_slot);
 			continue;
 		}
 
@@ -400,11 +386,42 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 				static_cast<uint8_t>(free_slot),
 				fi.source_phys
 			};
-		local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(free_slot);
+		slot_map[i] = static_cast<uint8_t>(free_slot);
 		++next_target_idx;
 	}
 
 	local.single_pass_deform_program.finalize();
+
+	yaap::core::ExprProgram remapped;
+	const auto &src = local.filter_eval.local_program;
+	remapped.exprs = src.exprs;
+	remapped.steps = src.steps;
+	remapped.extra_args = src.extra_args;
+	remapped.const_bytes = src.const_bytes;
+	remapped.func_bindings = src.func_bindings;
+	remapped.host_func_blob = src.host_func_blob;
+	for (yaap::core::SerializedExprStep &step : remapped.steps)
+	{
+		const uint8_t n_inline =
+			std::min<uint8_t>(step.n_args, yaap::core::kExprStepInlineArgs);
+		for (uint8_t k = 0; k < n_inline; ++k)
+		{
+			if (step.inline_args[k].slot < n_filter_inputs)
+				step.inline_args[k].slot = slot_map[step.inline_args[k].slot];
+		}
+		Assert(step.out.slot >= ExprEvalScratchState::kScratchSlotBase);
+	}
+	for (yaap::core::StepOperand &arg : remapped.extra_args)
+	{
+		if (arg.slot < n_filter_inputs)
+			arg.slot = slot_map[arg.slot];
+	}
+	for (yaap::core::BoundExprDesc &expr : remapped.exprs)
+	{
+		if (expr.n_steps == 0 && expr.output_slot < n_filter_inputs)
+			expr.output_slot = slot_map[expr.output_slot];
+	}
+	local.single_pass_filter_eval.Init(parent_mcxt, remapped);
 	return true;
 }
 
@@ -941,20 +958,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		if (local.out_schema_cache == nullptr)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan output_schema_dp not published");
 		local.filter_inputs_cache = ResolveFilterInputs(global.dsa, filter_inputs_dp_);
-		local.filter_exprs_cache = ResolveFilterExprs(global.dsa, filter_exprs_dp_);
-		local.filter_steps_cache = ResolveFilterSteps(global.dsa, filter_steps_dp_);
-		local.filter_string_consts_cache = DsaPointerIsValid(filter_string_consts_dp_)
-			? static_cast<const char *>(dsa_get_address(global.dsa, filter_string_consts_dp_))
-			: nullptr;
 		if (n_filter_inputs_ > 0 && local.filter_inputs_cache == nullptr)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_inputs_dp not published");
-		if (n_filter_exprs_ > 0 && local.filter_exprs_cache == nullptr)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_exprs_dp not published");
-		if (n_filter_steps_ > 0 && local.filter_steps_cache == nullptr)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_steps_dp not published");
-		if (filter_bool_regs_ > FILTER_MAX_BOOL_REGS)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter bool register overflow (%u)",
-			     static_cast<unsigned>(filter_bool_regs_));
 		local.n_active_runtime_filters = 0;
 		local.all_runtime_filters_disabled = false;
 		local.runtime_filter_empty_shortcircuit = false;
@@ -1038,11 +1043,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 
 	SchemaDescriptor *out_schema = local.out_schema_cache;
 	FilterInputDesc *filter_inputs = local.filter_inputs_cache;
-	FilterExprDesc *filter_exprs = local.filter_exprs_cache;
-	FilterStep *filter_steps = local.filter_steps_cache;
-	const char *filter_string_consts = local.filter_string_consts_cache;
-
-	(void) ctx;
+	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
 
 	/*
 	 * First-call deformer build. Why here (not in GetLocalSourceState):
@@ -1056,7 +1057,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	 */
 	if (!local.deform_programs_built)
 	{
-		const bool has_filter_tape = (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 && n_filter_steps_ > 0);
+		const bool has_filter_tape = (filter_program_desc_.n_exprs > 0);
 		if (out_schema->n_columns > 0 && BuildProjDeformProgramFromSchema(out_schema, local.proj_deform_program))
 		{
 			local.proj_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
@@ -1082,16 +1083,22 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		 * LLVM functions and ultra-selective projections skip JIT. */
 		if (has_filter_tape)
 		{
-			if (!BuildFilterDeformProgram(filter_inputs,
-					n_filter_inputs_,
-					local.scan_tupdesc,
-					local.filter_deform_program))
-				ereport(ERROR,
-				        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+			const yaap::core::ExprProgram prog =
+				DeserializeExprProgram(global.dsa, filter_program_desc_);
+			local.filter_eval.Init(parent_mcxt, prog);
 			local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
 				new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
-			local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
-								    &local.filter_deform_program);
+			if (n_filter_inputs_ > 0)
+			{
+				if (!BuildFilterDeformProgram(filter_inputs,
+						n_filter_inputs_,
+						local.scan_tupdesc,
+						local.filter_deform_program))
+					ereport(ERROR,
+					        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+				local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
+									    &local.filter_deform_program);
+			}
 		}
 		local.deform_programs_built = true;
 	}
@@ -1099,10 +1106,11 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	/* Pre-build filter bindings once per GetData call (heads point at row 0 of
 	 * the persistent filter_chunk; the deformer always writes there). */
 	DeformBindings filter_bindings;
-	const bool has_filter = (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 &&
-				      n_filter_steps_ > 0 && local.filter_deformer != nullptr &&
-				      local.filter_chunk != nullptr);
-	if (has_filter)
+	const bool has_filter = (filter_program_desc_.n_exprs > 0 &&
+				      local.filter_eval.initialized &&
+				      local.filter_chunk != nullptr &&
+				      (n_filter_inputs_ == 0 || local.filter_deformer != nullptr));
+	if (has_filter && n_filter_inputs_ > 0)
 		BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, *local.filter_chunk, filter_bindings);
 	DeformBindings proj_bindings;
 	BuildDeformBindings(out_schema, out, proj_bindings);
@@ -1190,18 +1198,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				break;
 
 			uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
-			const uint16_t surviving_n = EvalFilterProgramVectorized(
-				local.single_pass_filter_inputs,
-				n_filter_inputs_,
-				FilterInputSlotMode::SCRATCH_INPUT_INDEX,
-				filter_exprs,
-				n_filter_exprs_,
-				filter_steps,
-				n_filter_steps_,
-				filter_string_consts,
-				out,
-				local.filter_eval_ws,
-				surviving_ids);
+			const uint16_t surviving_n = EvalExprProgramSelect(
+				ctx, out, local.single_pass_filter_eval, surviving_ids);
 			if (surviving_n == 0)
 			{
 				out.reset_lightweight();
@@ -1305,23 +1303,16 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
 				 * 3) Deform projected columns strictly for surviving tuples */
 				local.filter_chunk->reset_lightweight();
-				local.filter_deformer->deform_tuple_headers_batch(
-					cand_hdrs, cand_n, 0, filter_bindings);
+				if (n_filter_inputs_ > 0)
+					local.filter_deformer->deform_tuple_headers_batch(
+						cand_hdrs, cand_n, 0, filter_bindings);
+				else
+					local.filter_chunk->has_selection = false;
 				local.filter_chunk->count = cand_n;
 
 				uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const uint16_t surviving_n = EvalFilterProgramVectorized(
-					filter_inputs,
-					n_filter_inputs_,
-					FilterInputSlotMode::SCRATCH_INPUT_INDEX,
-					filter_exprs,
-					n_filter_exprs_,
-					filter_steps,
-					n_filter_steps_,
-					filter_string_consts,
-					*local.filter_chunk,
-					local.filter_eval_ws,
-					surviving_ids);
+				const uint16_t surviving_n = EvalExprProgramSelect(
+					ctx, *local.filter_chunk, local.filter_eval, surviving_ids);
 
 				local.adaptive_eval_rows += cand_n;
 				local.adaptive_pass_rows += surviving_n;
@@ -1329,10 +1320,11 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				{
 					local.adaptive_decision_made = true;
 					if (!zero_col_output && local.proj_deformer != nullptr &&
+					    n_filter_inputs_ > 0 &&
 					    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
 					    static_cast<uint64_t>(local.adaptive_eval_rows) * 60ull &&
 					    BuildSinglePassDeformProgram(
-					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, local))
+					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, parent_mcxt, local))
 					{
 						local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
 							local.scan_tupdesc, &local.single_pass_deform_program);
@@ -1349,15 +1341,18 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					}
 					else
 					{
-						TryAttachSeqScanJitDeformer(ctx,
-						                            global,
-						                            local.scan_tupdesc,
-						                            local.filter_deform_program,
-						                            *local.filter_deformer,
-						                            local.filter_jit_func,
-						                            local.filter_jit_batch_func,
-						                            local.filter_jit_context,
-						                            "filter");
+						if (local.filter_deformer != nullptr)
+						{
+							TryAttachSeqScanJitDeformer(ctx,
+							                            global,
+							                            local.scan_tupdesc,
+							                            local.filter_deform_program,
+							                            *local.filter_deformer,
+							                            local.filter_jit_func,
+							                            local.filter_jit_batch_func,
+							                            local.filter_jit_context,
+							                            "filter");
+						}
 						if (!zero_col_output && local.proj_deformer != nullptr &&
 						    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
 						    static_cast<uint64_t>(local.adaptive_eval_rows) * 2ull)

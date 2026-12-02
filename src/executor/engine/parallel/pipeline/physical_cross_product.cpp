@@ -776,9 +776,7 @@ PhysicalCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &ou
 		nullptr,
 		nullptr,
 		HashJoinMatchMode::INNER,
-		0,
-		0,
-		0);
+		false);
 	if (payload->segment_backed)
 	{
 		out.reset();

@@ -122,6 +122,7 @@ enum class TdcAggKind : uint8_t {
 	STDDEV_SAMP  = 12,
 	MIN_INT128   = 13,
 	MAX_INT128   = 14,
+	GENERIC_CALLBACK = 15,
 };
 
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
@@ -172,11 +173,14 @@ struct TdcAggregateDesc {
 	uint8_t                  input_is_string;
 	uint16_t                 offset;
 	uint16_t                 width;
+	uint16_t                 state_align;
 	uint16_t                 src_col_idx;
 	int16_t                  numeric_scale;
 	yaap::core::PhysicalType input_phys;
 	yaap::core::PhysicalType output_phys;
+	uint16_t                 _pad;
 	Oid                      pg_agg_oid;
+	uint64_t                 agg_hash;
 };
 
 /*
@@ -236,7 +240,10 @@ uint16_t TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
                                         Oid pg_agg_oid,
                                         int16_t numeric_scale,
                                         yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64,
-                                        yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64);
+                                        yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64,
+                                        uint16_t custom_state_width = 0,
+                                        uint16_t custom_state_align = 8,
+                                        uint64_t agg_hash = 0);
 uint16_t TupleDataLayoutAggregateWidth(TdcAggKind kind);
 void   TupleDataLayoutSeal(TupleDataLayout *layout);
 void   TupleDataLayoutEnableValidity(TupleDataLayout *layout);

@@ -69,9 +69,7 @@ void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				      const TupleDataLayout *probe_layout,
 				      const TupleDataLayout *build_key_layout,
 				      HashJoinMatchMode join_mode,
-				      uint16_t n_filter_inputs,
-				      uint16_t n_filter_exprs,
-				      uint16_t n_filter_steps);
+				      bool has_residual_filter);
 
 void CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				    const uint16_t *left_row_indices,

@@ -106,7 +106,10 @@ bool BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			  const std::vector<AggFuncDesc> &agg_funcs,
 			  const std::vector<TdcAggKind> &agg_kinds,
 			  const std::vector<int16_t> &agg_numeric_scales,
-			  TupleDataLayout &out);
+			  TupleDataLayout &out,
+			  const std::vector<uint16_t> *agg_state_widths = nullptr,
+			  const std::vector<uint16_t> *agg_state_aligns = nullptr,
+			  const std::vector<uint64_t> *agg_hashes = nullptr);
 bool MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 				  const yaap::core::TypeRegistry &reg,
 				  uint8_t slot,
@@ -116,25 +119,6 @@ bool MapProjectedExprSchema(const yaap::core::LogicalType &type,
 			 const yaap::core::TypeRegistry &reg,
 			 uint8_t slot,
 			 ColumnSchema &out);
-
-bool ExtractFilterQual(List *qual,
-		       Oid relid,
-		       std::vector<FilterInputDesc> &inputs,
-		       std::vector<FilterExprDesc> &exprs,
-		       std::vector<FilterStep> &steps,
-		       std::vector<char> &string_consts,
-		       uint16_t &next_bool_reg);
-bool ExtractHashJoinFilterQual(List *qual,
-			      Plan *context_plan,
-			      const std::vector<ColumnRef> &left_cols,
-			      const std::vector<ColumnSchema> &left_schema,
-			      const std::vector<ColumnRef> &right_cols,
-			      const std::vector<ColumnSchema> &right_schema,
-			      std::vector<HashJoinFilterInputDesc> &inputs,
-			      std::vector<FilterExprDesc> &exprs,
-			      std::vector<FilterStep> &steps,
-			      std::vector<char> &string_consts,
-			      uint16_t &next_bool_reg);
 
 }  /* namespace translator_detail */
 }  /* namespace pipeline */

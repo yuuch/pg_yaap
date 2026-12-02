@@ -21,7 +21,7 @@ LikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
 	const InputView<EvalStringRef> p = ExtractInputView<EvalStringRef>(arena, pat_op, count);
 
-	if (ctx.active_rows_override == nullptr && s.is_const && p.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && p.is_const)
 	{
 		if (s.is_const_null || p.is_const_null)
 		{
@@ -35,7 +35,7 @@ LikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		EmitBoolConstant(arena, step.out, Negate ? !m : m, false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr && (s.is_const_null || p.is_const_null))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && (s.is_const_null || p.is_const_null))
 	{
 		EmitBoolConstant(arena, step.out, false, true);
 		return;
@@ -112,7 +112,7 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
 	const InputView<EvalStringRef> p = ExtractInputView<EvalStringRef>(arena, pref_op, count);
 
-	if (ctx.active_rows_override == nullptr && s.is_const && p.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && p.is_const)
 	{
 		if (s.is_const_null || p.is_const_null)
 		{
@@ -185,7 +185,7 @@ PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 	const bool lc_null = l_const && arena.ConstantIsNull(len_op.slot);
 	const int64_t lc_val = (l_const && !lc_null) ? ReadIntFromOperandRow(arena, len_op, 0) : 0;
 
-	if (ctx.active_rows_override == nullptr && s.is_const && l_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && l_const)
 	{
 		if (s.is_const_null || lc_null)
 		{
@@ -288,7 +288,7 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 	const bool st_cnull = st_const && arena.ConstantIsNull(start_op.slot);
 	const bool ln_cnull = has_len && ln_const && arena.ConstantIsNull(len_op->slot);
 
-	if (ctx.active_rows_override == nullptr && s.is_const && st_const && ln_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && st_const && ln_const)
 	{
 		if (s.is_const_null || st_cnull || ln_cnull)
 		{
@@ -372,7 +372,7 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 		}
 	};
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -460,7 +460,7 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 	const bool c_is_const = !has_chars || c.is_const;
 	const bool c_is_cnull = has_chars && c.is_const_null;
 
-	if (ctx.active_rows_override == nullptr && s.is_const && c_is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && c_is_const)
 	{
 		if (s.is_const_null || c_is_cnull)
 		{
@@ -560,7 +560,7 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 	const InputView<EvalStringRef> f = ExtractInputView<EvalStringRef>(arena, from_op, count);
 	const InputView<EvalStringRef> t = ExtractInputView<EvalStringRef>(arena, to_op, count);
 
-	if (ctx.active_rows_override == nullptr && s.is_const && f.is_const && t.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && s.is_const && f.is_const && t.is_const)
 	{
 		if (s.is_const_null || f.is_const_null || t.is_const_null)
 		{
@@ -634,7 +634,7 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -696,7 +696,7 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
 	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);
 
-	if (ctx.active_rows_override == nullptr && l.is_const && r.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l.is_const && r.is_const)
 	{
 		if (l.is_const_null || r.is_const_null)
 		{
@@ -707,7 +707,7 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		arena.SetStringConstant(step.out.slot, batch.GetStringPtr(res), res.len, false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr && (l.is_const_null || r.is_const_null))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && (l.is_const_null || r.is_const_null))
 	{
 		arena.SetStringConstant(step.out.slot, "", 0, true);
 		return;
@@ -743,7 +743,7 @@ Char1ByteToStrKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const bool in_const = arena.IsConstant(in_op.slot);
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -807,31 +807,180 @@ Char1ByteToStrKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	});
 }
 
+template <bool Negate, bool CaseInsensitive>
+uint16_t
+LikeSelectFn(EvalCtx &ctx,
+			 EvalBatch &batch,
+			 const SerializedExprStep &step,
+			 const ExprProgram &program,
+			 uint16_t *out_sel)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &str_op = program.GetArg(step, 0);
+	const StepOperand &pat_op = program.GetArg(step, 1);
+	const uint16_t count = batch.physical_count;
+	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
+	const InputView<EvalStringRef> p = ExtractInputView<EvalStringRef>(arena, pat_op, count);
+
+	if (s.is_const_null || p.is_const_null)
+		return 0;
+	if (s.is_const && p.is_const)
+	{
+		const bool m = MatchSqlLikePattern(
+			batch.GetStringPtr(s.const_val), s.const_val.len,
+			batch.GetStringPtr(p.const_val), p.const_val.len,
+			CaseInsensitive);
+		return (Negate ? !m : m) ? CopyActiveRowsForSelect(ctx, batch, out_sel) : 0;
+	}
+
+	const char *arena_base = arena.StringArenaData();
+	const char *s_cptr = s.is_const ? EvalStringDataPtr(s.const_val, arena_base) : nullptr;
+	const char *p_cptr = p.is_const ? EvalStringDataPtr(p.const_val, arena_base) : nullptr;
+	uint16_t out_n = 0;
+
+	if (p.is_const)
+	{
+		CompiledSqlLikePattern compiled;
+		compiled.Init(p_cptr, p.const_val.len, CaseInsensitive);
+		const EvalStringRef *sp = s.data;
+		const EvalValidityMask *sv = s.validity;
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			if (s.has_nulls && sv->row_is_null(row))
+				return;
+			const EvalStringRef &sr = s.is_const ? s.const_val : sp[row];
+			const char *str_p = s.is_const ? s_cptr : EvalStringDataPtr(sr, arena_base);
+			const bool m = compiled.Match(str_p ? str_p : "", sr.len);
+			if (Negate ? !m : m)
+				out_sel[out_n++] = row;
+		});
+		return out_n;
+	}
+
+	const EvalStringRef *sp = s.data;
+	const EvalStringRef *pp = p.data;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *pv = p.validity;
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if ((s.has_nulls && sv->row_is_null(row)) ||
+			(p.has_nulls && pv->row_is_null(row)))
+			return;
+		const EvalStringRef &sr = s.is_const ? s.const_val : sp[row];
+		const char *str_p = s.is_const ? s_cptr : EvalStringDataPtr(sr, arena_base);
+		const EvalStringRef &pr = pp[row];
+		const char *pat_p = EvalStringDataPtr(pr, arena_base);
+		const bool m = MatchSqlLikePattern(str_p ? str_p : "", sr.len, pat_p ? pat_p : "", pr.len, CaseInsensitive);
+		if (Negate ? !m : m)
+			out_sel[out_n++] = row;
+	});
+	return out_n;
+}
+
+uint16_t
+PrefixLikeSelectFn(EvalCtx &ctx,
+				   EvalBatch &batch,
+				   const SerializedExprStep &step,
+				   const ExprProgram &program,
+				   uint16_t *out_sel)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &str_op = program.GetArg(step, 0);
+	const StepOperand &pref_op = program.GetArg(step, 1);
+	const uint16_t count = batch.physical_count;
+	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
+	const InputView<EvalStringRef> p = ExtractInputView<EvalStringRef>(arena, pref_op, count);
+
+	if (s.is_const_null || p.is_const_null)
+		return 0;
+	if (s.is_const && p.is_const)
+	{
+		bool match = s.const_val.len >= p.const_val.len;
+		if (match && p.const_val.len > 0)
+			match = std::memcmp(batch.GetStringPtr(s.const_val), batch.GetStringPtr(p.const_val), p.const_val.len) == 0;
+		return match ? CopyActiveRowsForSelect(ctx, batch, out_sel) : 0;
+	}
+
+	const char *arena_base = arena.StringArenaData();
+	const char *pref_ptr = p.is_const ? EvalStringDataPtr(p.const_val, arena_base) : nullptr;
+	const bool prefix_inline = p.is_const && p.const_val.len <= 8;
+	const EvalStringRef *sp = s.data;
+	const EvalStringRef *pp = p.data;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *pv = p.validity;
+	uint16_t out_n = 0;
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if ((s.has_nulls && sv->row_is_null(row)) ||
+			(p.has_nulls && pv->row_is_null(row)))
+			return;
+		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
+		const EvalStringRef pr = p.is_const ? p.const_val : pp[row];
+		bool match = sr.len >= pr.len;
+		if (match && pr.len > 0)
+		{
+			if (prefix_inline && p.is_const)
+			{
+				match = std::memcmp(&sr.prefix, &pr.prefix, pr.len) == 0;
+			}
+			else
+			{
+				const char *str_p = EvalStringDataPtr(sr, arena_base);
+				const char *pat_p = p.is_const ? pref_ptr : EvalStringDataPtr(pr, arena_base);
+				match = (str_p != nullptr && pat_p != nullptr && std::memcmp(str_p, pat_p, pr.len) == 0);
+			}
+		}
+		if (match)
+			out_sel[out_n++] = row;
+	});
+	return out_n;
+}
+
 }  // namespace
 
 void
 RegisterStringKernels(FunctionRegistry &reg)
 {
-	static constexpr FunctionProperties kStrNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
-	static constexpr FunctionProperties kStrThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kStrNoThrow{
+		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kStrThrow{
+		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
-	reg.RegisterKernel(NativeKernelId::kChar1ByteToStr, Char1ByteToStrKernelFn, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLike, LikeKernelFn<false, false>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrILike, LikeKernelFn<false, true>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrNotLike, LikeKernelFn<true, false>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrNotILike, LikeKernelFn<true, true>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrPrefixLike, PrefixLikeKernelFn, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrPrefixSlice, PrefixSliceKernelFn, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrSubstring, SubstringKernelFn, kStrThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLength, StringLengthKernelFn<false>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrByteLen, StringLengthKernelFn<true>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrBtrim, TrimKernelFn<0>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLtrim, TrimKernelFn<1>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrRtrim, TrimKernelFn<2>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrReplace, ReplaceKernelFn, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLower, CaseFoldAsciiKernelFn<true>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrUpper, CaseFoldAsciiKernelFn<false>, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrConcat, ConcatKernelFn, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kChar1ByteToStr, "str.char1_to_str", Char1ByteToStrKernelFn, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrLike, "str.like", LikeKernelFn<false, false>, kStrNoThrow,
+					   LikeSelectFn<false, false>);
+	reg.RegisterKernel(NativeKernelId::kStrILike, "str.ilike", LikeKernelFn<false, true>, kStrNoThrow,
+					   LikeSelectFn<false, true>);
+	reg.RegisterKernel(NativeKernelId::kStrNotLike, "str.not_like", LikeKernelFn<true, false>, kStrNoThrow,
+					   LikeSelectFn<true, false>);
+	reg.RegisterKernel(NativeKernelId::kStrNotILike, "str.not_ilike", LikeKernelFn<true, true>, kStrNoThrow,
+					   LikeSelectFn<true, true>);
+	reg.RegisterKernel(NativeKernelId::kStrPrefixLike, "str.prefix_like", PrefixLikeKernelFn, kStrNoThrow,
+					   PrefixLikeSelectFn);
+	reg.RegisterKernel(NativeKernelId::kStrPrefixSlice, "str.prefix_slice", PrefixSliceKernelFn, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrSubstring, "str.substring", SubstringKernelFn, kStrThrow);
+	reg.RegisterKernel(NativeKernelId::kStrLength, "str.length", StringLengthKernelFn<false>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrByteLen, "str.byte_len", StringLengthKernelFn<true>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrBtrim, "str.btrim", TrimKernelFn<0>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrLtrim, "str.ltrim", TrimKernelFn<1>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrRtrim, "str.rtrim", TrimKernelFn<2>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrReplace, "str.replace", ReplaceKernelFn, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrLower, "str.lower_ascii", CaseFoldAsciiKernelFn<true>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrUpper, "str.upper_ascii", CaseFoldAsciiKernelFn<false>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrConcat, "str.concat", ConcatKernelFn, kStrNoThrow);
+
+	reg.RegisterOverload("like", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
+						 NativeKernelId::kStrLike);
+	reg.RegisterOverload("ilike", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
+						 NativeKernelId::kStrILike);
+	reg.RegisterOverload("not_like", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
+						 NativeKernelId::kStrNotLike);
+	reg.RegisterOverload("not_ilike", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
+						 NativeKernelId::kStrNotILike);
+	reg.RegisterOverload("length", {LogicalTypeId::VARCHAR}, LogicalTypeId::INTEGER, NativeKernelId::kStrLength);
+	reg.RegisterOverload("octet_length", {LogicalTypeId::VARCHAR}, LogicalTypeId::INTEGER, NativeKernelId::kStrByteLen);
+	reg.RegisterOverload("lower", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, NativeKernelId::kStrLower);
+	reg.RegisterOverload("upper", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, NativeKernelId::kStrUpper);
+	reg.RegisterOverload("concat", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR,
+						 NativeKernelId::kStrConcat);
 }
 
 }  // namespace yaap::core::kernels

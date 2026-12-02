@@ -39,6 +39,22 @@ ExprContainsBoundAggregate(const Expression *expr, bool allow_root_aggregate = f
 		}
 		return false;
 	}
+	if (expr->type == ExpressionType::BOUND_CASE)
+	{
+		const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+		for (const auto &chk : cs->case_checks)
+		{
+			if (ExprContainsBoundAggregate(chk.when_expr.get(), false) ||
+				ExprContainsBoundAggregate(chk.then_expr.get(), false))
+				return true;
+		}
+		return ExprContainsBoundAggregate(cs->else_expr.get(), false);
+	}
+	if (expr->type == ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const BoundCastExpression *>(expr);
+		return ExprContainsBoundAggregate(cast->child.get(), false);
+	}
 	if (expr->type == ExpressionType::BOUND_SUBQUERY)
 	{
 		const auto *subquery = static_cast<const yaap::BoundSubqueryExpression *>(expr);
@@ -478,6 +494,23 @@ CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> 
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
 			for (const auto &child : conjunction->children)
 				CollectReferencedBindings(child.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				CollectReferencedBindings(chk.when_expr.get(), out);
+				CollectReferencedBindings(chk.then_expr.get(), out);
+			}
+			CollectReferencedBindings(cs->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			CollectReferencedBindings(cast->child.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_SUBQUERY:

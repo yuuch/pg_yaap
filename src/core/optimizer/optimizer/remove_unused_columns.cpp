@@ -60,6 +60,19 @@ void CollectExpressionBindings(Expression *expression, std::set<BindingKey> &out
             }
             return;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto *c = static_cast<BoundCaseExpression *>(expression);
+            for (auto &chk : c->case_checks) {
+                CollectExpressionBindings(chk.when_expr.get(), out);
+                CollectExpressionBindings(chk.then_expr.get(), out);
+            }
+            CollectExpressionBindings(c->else_expr.get(), out);
+            return;
+        }
+        case ExpressionType::BOUND_CAST: {
+            CollectExpressionBindings(static_cast<BoundCastExpression *>(expression)->child.get(), out);
+            return;
+        }
         default:
             return;
     }

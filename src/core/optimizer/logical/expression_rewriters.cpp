@@ -19,7 +19,7 @@ std::unique_ptr<Expression> CloneExpressionWithExpressionReplacements(
             auto key = std::make_pair(column->binding.table_index.index, column->binding.column_index.index);
             auto it = replacements.find(key);
             if (it != replacements.end()) {
-                return CloneExpressionTree(it->second);
+                return it->second ? it->second->Copy() : nullptr;
             }
             return column->Clone();
         }
@@ -46,10 +46,32 @@ std::unique_ptr<Expression> CloneExpressionWithExpressionReplacements(
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
             auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
+            clone->return_type = conjunction->return_type;
             for (auto& child : conjunction->children) {
                 clone->children.push_back(CloneExpressionWithExpressionReplacements(child.get(), replacements));
             }
             return clone;
+        }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            auto clone = std::make_unique<BoundCaseExpression>(c->return_type);
+            clone->case_checks.reserve(c->case_checks.size());
+            for (auto& chk : c->case_checks) {
+                CaseCheck cc;
+                cc.when_expr = CloneExpressionWithExpressionReplacements(chk.when_expr.get(), replacements);
+                cc.then_expr = CloneExpressionWithExpressionReplacements(chk.then_expr.get(), replacements);
+                clone->case_checks.push_back(std::move(cc));
+            }
+            clone->else_expr = CloneExpressionWithExpressionReplacements(c->else_expr.get(), replacements);
+            return clone;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            return std::make_unique<BoundCastExpression>(
+                CloneExpressionWithExpressionReplacements(cast->child.get(), replacements),
+                cast->return_type,
+                cast->bound_fn,
+                cast->try_cast);
         }
         case ExpressionType::BOUND_SUBQUERY: {
             auto* subquery = static_cast<BoundSubqueryExpression*>(expression);

@@ -473,16 +473,16 @@ MakeBinaryProg(NativeKernelId kid,
 			   uint8_t lslot,
 			   uint8_t rslot,
 			   uint8_t out_slot,
-			   uint64_t op_param = 0)
+			   KernelBindData bind_data = KernelBindData::None())
 {
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 	ExprProgram prog;
 	uint16_t fn = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-		kid, name, {lt.id, rt.id}, out_lt.id, op_param));
+		kid, name, {lt, rt}, out_lt, bind_data));
 	SerializedExprStep step{};
 	step.kind = StepKind::CALL_SCALAR;
 	step.func_binding_idx = fn;
-	step.op_param = op_param;
+	step.bind_data = bind_data;
 	step.out = MakeStepOperand(out_slot, out_lt);
 	std::vector<StepOperand> args{
 		MakeStepOperand(lslot, lt),
@@ -505,7 +505,7 @@ MakeUnaryProg(NativeKernelId kid,
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 	ExprProgram prog;
 	uint16_t fn = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-		kid, name, {in_lt.id}, out_lt.id));
+		kid, name, {in_lt}, out_lt));
 	SerializedExprStep step{};
 	step.kind = StepKind::CALL_SCALAR;
 	step.func_binding_idx = fn;
@@ -577,10 +577,10 @@ main()
 	const auto p_add_f64_cc = MakeBinaryProg(NativeKernelId::kAddF64, "add_f64", lt_f64, lt_f64, lt_f64, 4, 5, 9);
 	const auto p_add_f64_cr = MakeBinaryProg(NativeKernelId::kAddF64, "add_f64", lt_f64, lt_f64, lt_f64, 4, 12, 9);
 
-	const auto p_cmp_i32_cc = MakeBinaryProg(NativeKernelId::kCmpI32, "cmp_i32", lt_i32, lt_i32, lt_bool, 0, 1, 7, static_cast<uint64_t>(CmpKind::LT));
-	const auto p_cmp_i32_cr = MakeBinaryProg(NativeKernelId::kCmpI32, "cmp_i32", lt_i32, lt_i32, lt_bool, 0, 10, 7, static_cast<uint64_t>(CmpKind::LT));
-	const auto p_cmp_i64_cc = MakeBinaryProg(NativeKernelId::kCmpI64, "cmp_i64", lt_i64, lt_i64, lt_bool, 2, 3, 8, static_cast<uint64_t>(CmpKind::LT));
-	const auto p_cmp_f64_cc = MakeBinaryProg(NativeKernelId::kCmpF64, "cmp_f64", lt_f64, lt_f64, lt_bool, 4, 5, 7, static_cast<uint64_t>(CmpKind::LT));
+	const auto p_cmp_i32_cc = MakeBinaryProg(NativeKernelId::kCmpI32, "cmp_i32", lt_i32, lt_i32, lt_bool, 0, 1, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto p_cmp_i32_cr = MakeBinaryProg(NativeKernelId::kCmpI32, "cmp_i32", lt_i32, lt_i32, lt_bool, 0, 10, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto p_cmp_i64_cc = MakeBinaryProg(NativeKernelId::kCmpI64, "cmp_i64", lt_i64, lt_i64, lt_bool, 2, 3, 8, KernelBindData::Cmp(CmpKind::LT));
+	const auto p_cmp_f64_cc = MakeBinaryProg(NativeKernelId::kCmpF64, "cmp_f64", lt_f64, lt_f64, lt_bool, 4, 5, 7, KernelBindData::Cmp(CmpKind::LT));
 
 	const auto p_cast_i32_i64 = MakeUnaryProg(NativeKernelId::kCastIntToInt, "cast_i2i", lt_i32, lt_i64, 0, 8);
 	const auto p_cast_i32_f64 = MakeUnaryProg(NativeKernelId::kCastIntToFloat, "cast_i2f", lt_i32, lt_f64, 0, 9);

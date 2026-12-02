@@ -559,7 +559,7 @@ TestArithmeticAndNanComparisons()
 	ExprProgram prog;
 	uint16_t fn_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kAddI32Checked, "add_checked",
-		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+		{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 	SerializedExprStep step{};
 	step.kind = StepKind::CALL_SCALAR;
 	step.func_binding_idx = fn_add;
@@ -601,12 +601,12 @@ TestArithmeticAndNanComparisons()
 	ExprProgram cmp_prog;
 	uint16_t fn_eq = cmp_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kCmpF64, "eq",
-		{LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN,
-		static_cast<uint64_t>(CmpKind::EQ)));
+		{LogicalType::Double(), LogicalType::Double()}, LogicalType::Boolean(),
+		KernelBindData::Cmp(CmpKind::EQ)));
 	uint16_t fn_gt = cmp_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kCmpF64, "gt",
-		{LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN,
-		static_cast<uint64_t>(CmpKind::GT)));
+		{LogicalType::Double(), LogicalType::Double()}, LogicalType::Boolean(),
+		KernelBindData::Cmp(CmpKind::GT)));
 	std::vector<StepOperand> dargs{
 		MakeStepOperand(3, LogicalType::Double()),
 		MakeStepOperand(4, LogicalType::Double()),
@@ -614,12 +614,12 @@ TestArithmeticAndNanComparisons()
 	SerializedExprStep ceq{};
 	ceq.kind = StepKind::CALL_SCALAR;
 	ceq.func_binding_idx = fn_eq;
-	ceq.op_param = static_cast<uint64_t>(CmpKind::EQ);
+	ceq.bind_data = KernelBindData::Cmp(CmpKind::EQ);
 	ceq.out = MakeStepOperand(5, LogicalType::Boolean());
 	cmp_prog.AppendStep(ceq, &dargs);
 	SerializedExprStep cgt = ceq;
 	cgt.func_binding_idx = fn_gt;
-	cgt.op_param = static_cast<uint64_t>(CmpKind::GT);
+	cgt.bind_data = KernelBindData::Cmp(CmpKind::GT);
 	cgt.out = MakeStepOperand(6, LogicalType::Boolean());
 	cmp_prog.AppendStep(cgt, &dargs);
 	cmp_prog.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
@@ -656,24 +656,24 @@ TestDatetimeCastsAndStrings()
 	ExprProgram prog;
 	uint16_t fn_yr = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kExtractDateField, "extract_date",
-		{LogicalTypeId::DATE}, LogicalTypeId::BIGINT,
-		static_cast<uint64_t>(DatetimeField::YEAR)));
+		{LogicalType::Date()}, LogicalType::Bigint(),
+		KernelBindData::Datetime(DatetimeField::YEAR)));
 	uint16_t fn_ep = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kExtractDateField, "extract_date",
-		{LogicalTypeId::DATE}, LogicalTypeId::BIGINT,
-		static_cast<uint64_t>(DatetimeField::EPOCH)));
+		{LogicalType::Date()}, LogicalType::Bigint(),
+		KernelBindData::Datetime(DatetimeField::EPOCH)));
 	std::vector<StepOperand> dargs{MakeStepOperand(0, LogicalType::Date())};
 
 	SerializedExprStep s1{};
 	s1.kind = StepKind::CALL_SCALAR;
 	s1.func_binding_idx = fn_yr;
-	s1.op_param = static_cast<uint64_t>(DatetimeField::YEAR);
+	s1.bind_data = KernelBindData::Datetime(DatetimeField::YEAR);
 	s1.out = MakeStepOperand(1, LogicalType::Bigint());
 	prog.AppendStep(s1, &dargs);
 
 	SerializedExprStep s2 = s1;
 	s2.func_binding_idx = fn_ep;
-	s2.op_param = static_cast<uint64_t>(DatetimeField::EPOCH);
+	s2.bind_data = KernelBindData::Datetime(DatetimeField::EPOCH);
 	s2.out = MakeStepOperand(2, LogicalType::Bigint());
 	prog.AppendStep(s2, &dargs);
 
@@ -698,7 +698,7 @@ TestDatetimeCastsAndStrings()
 	ExprProgram cprog;
 	uint16_t fn_d2i = cprog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kCastDecToInt, "cast",
-		{LogicalTypeId::DECIMAL}, LogicalTypeId::INTEGER));
+		{LogicalType::Decimal(10, 2)}, LogicalType::Integer()));
 	std::vector<StepOperand> cargs{MakeStepOperand(3, LogicalType::Decimal(10, 2))};
 	SerializedExprStep sc{};
 	sc.kind = StepKind::CALL_SCALAR;
@@ -709,7 +709,7 @@ TestDatetimeCastsAndStrings()
 	/* Cast int64 -> string */
 	uint16_t fn_i2s = cprog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kCastIntToStr, "cast",
-		{LogicalTypeId::BIGINT}, LogicalTypeId::VARCHAR));
+		{LogicalType::Bigint()}, LogicalType::Varchar()));
 	std::vector<StepOperand> iargs{MakeStepOperand(1, LogicalType::Bigint())};
 	SerializedExprStep si{};
 	si.kind = StepKind::CALL_SCALAR;
@@ -749,11 +749,11 @@ TestMaskedCaseShortCircuit()
 	ExprProgram prog;
 	uint16_t fn_gt = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kCmpI32, "gt",
-		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::BOOLEAN,
-		static_cast<uint64_t>(CmpKind::GT)));
+		{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+		KernelBindData::Cmp(CmpKind::GT)));
 	uint16_t fn_div = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kDivI32Checked, "divide_checked",
-		{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+		{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 
 	StepOperand op_c = MakeStepOperand(0, LogicalType::Integer());
 	StepOperand op_zero = MakeStepOperand(1, LogicalType::Integer());
@@ -772,7 +772,7 @@ TestMaskedCaseShortCircuit()
 	/* step 1: op_zero = 0 */
 	SerializedExprStep s1{};
 	s1.kind = StepKind::CONST_INT32;
-	s1.op_param = 0;
+	s1.imm_u64 = 0;
 	s1.out = op_zero;
 	prog.AppendStep(s1);
 
@@ -780,7 +780,7 @@ TestMaskedCaseShortCircuit()
 	SerializedExprStep s2{};
 	s2.kind = StepKind::CALL_SCALAR;
 	s2.func_binding_idx = fn_gt;
-	s2.op_param = static_cast<uint64_t>(CmpKind::GT);
+	s2.bind_data = KernelBindData::Cmp(CmpKind::GT);
 	s2.out = op_cond;
 	std::vector<StepOperand> gt_args{op_c, op_zero};
 	prog.AppendStep(s2, &gt_args);
@@ -788,7 +788,7 @@ TestMaskedCaseShortCircuit()
 	/* step 3: MASK_CASE_THEN(cond=op_cond, skip_offset=3 steps -> jump to step 6 if taken==0) */
 	SerializedExprStep s3{};
 	s3.kind = StepKind::MASK_CASE_THEN;
-	s3.op_param = 3;  /* skip s4, s5, s6 */
+	s3.imm_u64 = 3;  /* skip s4, s5, s6 */
 	s3.out = op_out;
 	std::vector<StepOperand> then_args{op_cond};
 	prog.AppendStep(s3, &then_args);
@@ -796,7 +796,7 @@ TestMaskedCaseShortCircuit()
 	/* step 4: op_100 = 100 */
 	SerializedExprStep s4{};
 	s4.kind = StepKind::CONST_INT32;
-	s4.op_param = 100;
+	s4.imm_u64 = 100;
 	s4.out = op_100;
 	prog.AppendStep(s4);
 
@@ -811,7 +811,7 @@ TestMaskedCaseShortCircuit()
 	/* step 6: MASK_CASE_COMMIT_BRANCH(val=op_div) -> out */
 	SerializedExprStep s6{};
 	s6.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
-	s6.op_param = 2;  /* if remaining==0 skip ELSE steps s7, s8 */
+	s6.imm_u64 = 2;  /* if remaining==0 skip ELSE steps s7, s8 */
 	s6.out = op_out;
 	std::vector<StepOperand> commit_args{op_div};
 	prog.AppendStep(s6, &commit_args);
@@ -819,14 +819,14 @@ TestMaskedCaseShortCircuit()
 	/* step 7: op_m1 = -1 */
 	SerializedExprStep s7{};
 	s7.kind = StepKind::CONST_INT32;
-	s7.op_param = static_cast<uint64_t>(static_cast<int64_t>(-1));
+	s7.imm_u64 = static_cast<uint64_t>(static_cast<int64_t>(-1));
 	s7.out = op_m1;
 	prog.AppendStep(s7);
 
 	/* step 8: MASK_CASE_COMMIT_BRANCH(val=op_m1) -> out */
 	SerializedExprStep s8{};
 	s8.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
-	s8.op_param = 0;
+	s8.imm_u64 = 0;
 	s8.out = op_out;
 	std::vector<StepOperand> else_args{op_m1};
 	prog.AppendStep(s8, &else_args);
@@ -872,7 +872,7 @@ TestThreeValuedBoolean()
 	ExprProgram prog;
 	uint16_t fn_and = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 		NativeKernelId::kBoolAnd, "bool_and",
-		{LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+		{LogicalType::Boolean(), LogicalType::Boolean()}, LogicalType::Boolean()));
 	SerializedExprStep s{};
 	s.kind = StepKind::CALL_SCALAR;
 	s.func_binding_idx = fn_and;
@@ -899,12 +899,7 @@ TestIntegerOverflowAndAliasing()
 {
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 
-	auto make_bin_prog = [&](NativeKernelId kid, const char *name, LogicalTypeId tid, PhysicalType bank) {
-		ExprProgram p;
-		uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(kid, name, {tid, tid}, tid));
-		SerializedExprStep s{};
-		s.kind = StepKind::CALL_SCALAR;
-		s.func_binding_idx = fid;
+	auto make_bin_prog = [&](NativeKernelId kid, const char *name, LogicalTypeId /*tid*/, PhysicalType bank) {
 		LogicalType lt = LogicalType::Bigint();
 		switch (bank)
 		{
@@ -916,6 +911,11 @@ TestIntegerOverflowAndAliasing()
 			case PhysicalType::FLOAT64: lt = LogicalType::Double(); break;
 			default:                    lt = LogicalType::Bigint(); break;
 		}
+		ExprProgram p;
+		uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(kid, name, {lt, lt}, lt));
+		SerializedExprStep s{};
+		s.kind = StepKind::CALL_SCALAR;
+		s.func_binding_idx = fid;
 		s.out = MakeStepOperand(2, lt);
 		std::vector<StepOperand> args{
 			MakeStepOperand(0, lt),
@@ -1037,7 +1037,7 @@ TestIntegerOverflowAndAliasing()
 
 		ExprProgram pneg;
 		uint16_t fn_neg = pneg.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kNegI32Checked, "neg", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+			NativeKernelId::kNegI32Checked, "neg", {LogicalType::Integer()}, LogicalType::Integer()));
 		SerializedExprStep s{};
 		s.kind = StepKind::CALL_SCALAR;
 		s.func_binding_idx = fn_neg;
@@ -1054,7 +1054,7 @@ TestIntegerOverflowAndAliasing()
 		ExprProgram pabs;
 		SerializedExprStep s_abs = s;
 		s_abs.func_binding_idx = pabs.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAbsI32Checked, "abs", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+			NativeKernelId::kAbsI32Checked, "abs", {LogicalType::Integer()}, LogicalType::Integer()));
 		pabs.AppendStep(s_abs, &args);
 		pabs.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
 		pabs.ResolveBindings();
@@ -1115,7 +1115,7 @@ TestIntegerOverflowAndAliasing()
 		auto run_inplace = [&](uint8_t out_slot, uint8_t l_slot, uint8_t r_slot) {
 			ExprProgram p;
 			uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-				NativeKernelId::kAddI32Checked, "add", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+				NativeKernelId::kAddI32Checked, "add", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 			SerializedExprStep s{};
 			s.kind = StepKind::CALL_SCALAR;
 			s.func_binding_idx = fid;
@@ -1201,12 +1201,12 @@ TestNanEdgeCasesAndU32AndLengths()
 		auto run_cmp = [&](CmpKind kind, uint8_t lslot, uint8_t rslot, uint8_t oslot) {
 			ExprProgram p;
 			uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-				NativeKernelId::kCmpF64, "cmp", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN,
-				static_cast<uint64_t>(kind)));
+				NativeKernelId::kCmpF64, "cmp", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Boolean(),
+				KernelBindData::Cmp(kind)));
 			SerializedExprStep s{};
 			s.kind = StepKind::CALL_SCALAR;
 			s.func_binding_idx = fid;
-			s.op_param = static_cast<uint64_t>(kind);
+			s.bind_data = KernelBindData::Cmp(kind);
 			s.out = MakeStepOperand(oslot, LogicalType::Boolean());
 			std::vector<StepOperand> args{
 				MakeStepOperand(lslot, LogicalType::Double()),
@@ -1257,12 +1257,12 @@ TestNanEdgeCasesAndU32AndLengths()
 
 		ExprProgram p;
 		uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpU32, "gt", {LogicalTypeId::UINTEGER, LogicalTypeId::UINTEGER}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::GT)));
+			NativeKernelId::kCmpU32, "gt", {LogicalType::UInteger(), LogicalType::UInteger()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
 		SerializedExprStep s{};
 		s.kind = StepKind::CALL_SCALAR;
 		s.func_binding_idx = fid;
-		s.op_param = static_cast<uint64_t>(CmpKind::GT);
+		s.bind_data = KernelBindData::Cmp(CmpKind::GT);
 		s.out = MakeStepOperand(2, LogicalType::Boolean());
 		std::vector<StepOperand> args{
 			MakeStepOperand(0, LogicalType::UInteger()),
@@ -1295,12 +1295,12 @@ TestNanEdgeCasesAndU32AndLengths()
 		}
 		ExprProgram p;
 		uint16_t f_add = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddI32Checked, "add", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+			NativeKernelId::kAddI32Checked, "add", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 		uint16_t f_cmp = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpI32, "lt", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::LT)));
+			NativeKernelId::kCmpI32, "lt", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT)));
 		uint16_t f_cast = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastIntToInt, "cast", {LogicalTypeId::INTEGER}, LogicalTypeId::BIGINT));
+			NativeKernelId::kCastIntToInt, "cast", {LogicalType::Integer()}, LogicalType::Bigint()));
 
 		StepOperand oa = MakeStepOperand(0, LogicalType::Integer());
 		StepOperand ob = MakeStepOperand(1, LogicalType::Integer());
@@ -1311,7 +1311,7 @@ TestNanEdgeCasesAndU32AndLengths()
 		SerializedExprStep s0{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, oadd, 0, 0, 0};
 		std::vector<StepOperand> ab{oa, ob};
 		p.AppendStep(s0, &ab);
-		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_cmp, {}, 0, 0, ocmp, 0, 0, static_cast<uint64_t>(CmpKind::LT)};
+		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_cmp, {}, 0, 0, ocmp, 0, 0, 0, KernelBindData::Cmp(CmpKind::LT)};
 		std::vector<StepOperand> ac{oadd, ob};
 		p.AppendStep(s1, &ac);
 		SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_cast, {}, 0, 0, ocast, 0, 0, 0};
@@ -1355,7 +1355,7 @@ TestNanEdgeCasesAndU32AndLengths()
 
 		ExprProgram p;
 		uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddI32Checked, "add", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+			NativeKernelId::kAddI32Checked, "add", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 		SerializedExprStep s{};
 		s.kind = StepKind::CALL_SCALAR;
 		s.func_binding_idx = fid;
@@ -1398,7 +1398,7 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 
 		ExprProgram p;
 		uint16_t f_t2d = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastTimestampToDate, "date", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::DATE));
+			NativeKernelId::kCastTimestampToDate, "date", {LogicalType::Timestamp()}, LogicalType::Date()));
 		SerializedExprStep s{};
 		s.kind = StepKind::CALL_SCALAR;
 		s.func_binding_idx = f_t2d;
@@ -1414,7 +1414,7 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		arena.SetInt32Constant(2, std::numeric_limits<int32_t>::max(), false);
 		ExprProgram p2;
 		uint16_t f_d2t = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalTypeId::DATE}, LogicalTypeId::TIMESTAMP));
+			NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
 		SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_d2t, {}, 0, 0, MakeStepOperand(3, LogicalType::Timestamp()), 0, 0, 0};
 		std::vector<StepOperand> a2{MakeStepOperand(2, LogicalType::Date())};
 		p2.AppendStep(s2, &a2);
@@ -1433,9 +1433,9 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		d1[2] = 0;   d2[2] = -3;
 		ExprProgram p3;
 		uint16_t f_dadd = p3.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kDateAddDays, "date_pli", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE));
+			NativeKernelId::kDateAddDays, "date_pli", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
 		uint16_t f_dsub = p3.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kDateSubDays, "date_mii", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE));
+			NativeKernelId::kDateSubDays, "date_mii", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
 		StepOperand od1 = MakeStepOperand(4, LogicalType::Date());
 		StepOperand od2 = MakeStepOperand(5, LogicalType::Integer());
 		StepOperand oadd = MakeStepOperand(6, LogicalType::Date());
@@ -1473,15 +1473,15 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		}
 		ExprProgram p;
 		uint16_t f_and = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kBoolAnd, "and", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kBoolAnd, "and", {LogicalType::Boolean(), LogicalType::Boolean()}, LogicalType::Boolean()));
 		uint16_t f_or = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kBoolOr, "or", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kBoolOr, "or", {LogicalType::Boolean(), LogicalType::Boolean()}, LogicalType::Boolean()));
 		uint16_t f_not = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kBoolNot, "not", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()}, LogicalType::Boolean()));
 		uint16_t f_isn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kIsNull, "isnull", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kIsNull, "isnull", {LogicalType::Boolean()}, LogicalType::Boolean()));
 		uint16_t f_inn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kIsNotNull, "isnotnull", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kIsNotNull, "isnotnull", {LogicalType::Boolean()}, LogicalType::Boolean()));
 
 		StepOperand oa = MakeStepOperand(0, LogicalType::Boolean());
 		StepOperand ob = MakeStepOperand(1, LogicalType::Boolean());
@@ -1606,7 +1606,8 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 			auto c = std::make_unique<yaap::BoundConstantExpression>(
 				val ? "t" : "f", false, LogicalType::Boolean());
 			auto c_clone = c->Clone();
-			assert(c_clone->value == c->value && c_clone->logical_type == LogicalType::Boolean());
+			assert(c_clone->Text() == c->Text() && c_clone->return_type == LogicalType::Boolean() &&
+				   c_clone->Equals(*c));
 			conj->children.push_back(std::move(c));
 			return conj;
 		};
@@ -1643,16 +1644,16 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 
 		ExprProgram prog;
 		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddDec, "add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kAddDec, "add", {dec2, dec2}, dec2));
 		const uint16_t f_neg = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kNegDec, "neg", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kNegDec, "neg", {dec2}, dec2));
 		const uint16_t f_gt = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpDec, "gt", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::GT)));
+			NativeKernelId::kCmpDec, "gt", {dec2, dec2}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
 		const uint16_t f_cast4 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastDecToDec, "cast_dec", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kCastDecToDec, "cast_dec", {dec2}, dec4));
 		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kSubDec, "sub", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kSubDec, "sub", {dec2, dec2}, dec2));
 
 		StepOperand oa = MakeStepOperand(0, dec2);
 		StepOperand ob = MakeStepOperand(1, dec2);
@@ -1672,7 +1673,7 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, oadd, 0, 0, 0}, &add_args);
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_neg, {}, 0, 0, oneg, 0, 0, 0}, &neg_args);
-		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_gt, {}, 0, 0, ogt, 0, 0, static_cast<uint64_t>(CmpKind::GT)}, &gt_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_gt, {}, 0, 0, ogt, 0, 0, 0, KernelBindData::Cmp(CmpKind::GT)}, &gt_args);
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_cast4, {}, 0, 0, ocast, 0, 0, 0}, &cast_args);
 		prog.AppendStep(SerializedExprStep{StepKind::COPY_SLOT, 0, 0, {}, 0, 0, ocopy, 0, 0, 0}, &copy_args);
 		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, osub, 0, 0, 0}, &sub_args);
@@ -1709,7 +1710,7 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 		EvalBatch fit_batch{N, true, sel_fit, 2, &arena};
 		ExprProgram p_i64;
 		const uint16_t f_d2i = p_i64.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastDecToInt, "cast_i64", {LogicalTypeId::DECIMAL}, LogicalTypeId::BIGINT));
+			NativeKernelId::kCastDecToInt, "cast_i64", {dec2}, LogicalType::Bigint()));
 		StepOperand oi64 = MakeStepOperand(8, LogicalType::Bigint());
 		std::vector<StepOperand> d2i_args{oadd};
 		p_i64.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_d2i, {}, 0, 0, oi64, 0, 0, 0}, &d2i_args);
@@ -1763,11 +1764,11 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 
 		ExprProgram pv;
 		const uint16_t f_addf = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddF64, "add", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE));
+			NativeKernelId::kAddF64, "add", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Double()));
 		const uint16_t f_divi = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kDivI32Checked, "div", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+			NativeKernelId::kDivI32Checked, "div", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
 		const uint16_t f_i2d = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastIntToFloat, "i2d", {LogicalTypeId::INTEGER}, LogicalTypeId::DOUBLE));
+			NativeKernelId::kCastIntToFloat, "i2d", {LogicalType::Integer()}, LogicalType::Double()));
 
 		StepOperand oda = MakeStepOperand(0, LogicalType::Double());
 		StepOperand odb = MakeStepOperand(1, LogicalType::Double());
@@ -1814,8 +1815,8 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 
 		ExprProgram ps;
 		const uint16_t f_streq = ps.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpStrEqNe, "eq", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::EQ)));
+			NativeKernelId::kCmpStrEqNe, "eq", {LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ)));
 		StepOperand osa = MakeStepOperand(7, LogicalType::Varchar());
 		StepOperand oconst = MakeStepOperand(8, LogicalType::Varchar());
 		StepOperand osout = MakeStepOperand(9, LogicalType::Boolean());
@@ -1826,7 +1827,7 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 		s_const.const_offset = ps.AppendConstBytes(long_s, s_const.const_len);
 		ps.AppendStep(s_const);
 		std::vector<StepOperand> eq_args{osa, oconst};
-		ps.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_streq, {}, 0, 0, osout, 0, 0, static_cast<uint64_t>(CmpKind::EQ)}, &eq_args);
+		ps.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_streq, {}, 0, 0, osout, 0, 0, 0, KernelBindData::Cmp(CmpKind::EQ)}, &eq_args);
 		ps.exprs.push_back(BoundExprDesc{0, 2, 9, 0, 0});
 		ps.ResolveBindings();
 
@@ -1914,16 +1915,16 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 		ExprProgram prog;
 		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 			NativeKernelId::kStrSubstring, "substr",
-			{LogicalTypeId::VARCHAR, LogicalTypeId::INTEGER, LogicalTypeId::INTEGER},
-			LogicalTypeId::VARCHAR));
+			{LogicalType::Varchar(), LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Varchar()));
 		const uint16_t f_left = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 			NativeKernelId::kStrPrefixSlice, "left",
-			{LogicalTypeId::VARCHAR, LogicalTypeId::INTEGER},
-			LogicalTypeId::VARCHAR));
+			{LogicalType::Varchar(), LogicalType::Integer()},
+			LogicalType::Varchar()));
 		const uint16_t f_trim = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
 			NativeKernelId::kStrBtrim, "btrim",
-			{LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR},
-			LogicalTypeId::VARCHAR));
+			{LogicalType::Varchar(), LogicalType::Varchar()},
+			LogicalType::Varchar()));
 
 		StepOperand oin = MakeStepOperand(0, LogicalType::Varchar());
 		StepOperand oc_start = MakeStepOperand(1, LogicalType::Integer());
@@ -1938,7 +1939,7 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 			SerializedExprStep s{};
 			s.kind = StepKind::CONST_INT32;
 			s.out = dst;
-			s.op_param = static_cast<uint64_t>(static_cast<int64_t>(v));
+			s.imm_u64 = static_cast<uint64_t>(static_cast<int64_t>(v));
 			prog.AppendStep(s);
 		};
 		append_i32_const(oc_start, 5);
@@ -2008,9 +2009,9 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 
 		ExprProgram prog;
 		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddF64, "+", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE));
+			NativeKernelId::kAddF64, "+", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Double()));
 		const uint16_t f_cast = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastFloatToFloat, "cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::REAL));
+			NativeKernelId::kCastFloatToFloat, "cast", {LogicalType::Double()}, LogicalType::Real()));
 		StepOperand oa = MakeStepOperand(0, LogicalType::Double());
 		StepOperand ob = MakeStepOperand(1, LogicalType::Double());
 		StepOperand oadd = MakeStepOperand(2, LogicalType::Double());
@@ -2072,7 +2073,7 @@ TestPhase1B2ValidityMaskKernels()
 		const NativeKernelId kid = check_is_null ? NativeKernelId::kIsNull : NativeKernelId::kIsNotNull;
 		const char *kname = check_is_null ? "isnull" : "isnotnull";
 		const uint16_t fn = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			kid, kname, {LogicalTypeId::INTEGER}, LogicalTypeId::BOOLEAN));
+			kid, kname, {LogicalType::Integer()}, LogicalType::Boolean()));
 		StepOperand op_in_out = MakeStepOperand(0, LogicalType::Integer());
 		StepOperand op_out_bool = MakeStepOperand(0, LogicalType::Boolean());
 		std::vector<StepOperand> args{op_in_out};
@@ -2120,9 +2121,9 @@ TestPhase1B2ValidityMaskKernels()
 
 		ExprProgram prog;
 		const uint16_t f_and = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kBoolAnd, "and", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kBoolAnd, "and", {LogicalType::Boolean(), LogicalType::Boolean()}, LogicalType::Boolean()));
 		const uint16_t f_or = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kBoolOr, "or", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN));
+			NativeKernelId::kBoolOr, "or", {LogicalType::Boolean(), LogicalType::Boolean()}, LogicalType::Boolean()));
 		StepOperand oa = MakeStepOperand(0, LogicalType::Boolean());
 		StepOperand ob = MakeStepOperand(1, LogicalType::Boolean());
 		StepOperand oand = MakeStepOperand(2, LogicalType::Boolean());
@@ -2190,11 +2191,11 @@ TestPhase1B2ValidityMaskKernels()
 
 		ExprProgram prog;
 		const uint16_t f_eq = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpI32, "eq", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER},
-			LogicalTypeId::BOOLEAN, static_cast<uint64_t>(CmpKind::EQ)));
+			NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
 		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddI32Checked, "add", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER},
-			LogicalTypeId::INTEGER));
+			NativeKernelId::kAddI32Checked, "add", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Integer()));
 
 		StepOperand op_c = MakeStepOperand(0, LogicalType::Integer());
 		StepOperand op_a = MakeStepOperand(1, LogicalType::Integer());
@@ -2215,7 +2216,7 @@ TestPhase1B2ValidityMaskKernels()
 		auto add_const_i32 = [&](const StepOperand &dst, int32_t v) {
 			SerializedExprStep s{};
 			s.kind = StepKind::CONST_INT32;
-			s.op_param = static_cast<uint64_t>(static_cast<int64_t>(v));
+			s.imm_u64 = static_cast<uint64_t>(static_cast<int64_t>(v));
 			s.out = dst;
 			prog.AppendStep(s);
 		};
@@ -2223,7 +2224,7 @@ TestPhase1B2ValidityMaskKernels()
 			SerializedExprStep s{};
 			s.kind = StepKind::CALL_SCALAR;
 			s.func_binding_idx = f_eq;
-			s.op_param = static_cast<uint64_t>(CmpKind::EQ);
+			s.bind_data = KernelBindData::Cmp(CmpKind::EQ);
 			s.out = dst;
 			std::vector<StepOperand> args{op_c, rhs};
 			prog.AppendStep(s, &args);
@@ -2324,13 +2325,13 @@ TestPhase1B3NativeBanksAndInt128()
 
 		ExprProgram ok_prog;
 		const uint16_t f_add = ok_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddI16Checked, "add", {LogicalTypeId::SMALLINT, LogicalTypeId::SMALLINT}, LogicalTypeId::SMALLINT));
+			NativeKernelId::kAddI16Checked, "add", {LogicalType::Smallint(), LogicalType::Smallint()}, LogicalType::Smallint()));
 		const uint16_t f_lt = ok_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpI16, "lt", {LogicalTypeId::SMALLINT, LogicalTypeId::SMALLINT}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::LT)));
+			NativeKernelId::kCmpI16, "lt", {LogicalType::Smallint(), LogicalType::Smallint()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT)));
 		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Smallint()), MakeStepOperand(1, LogicalType::Smallint())};
 		ok_prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(2, LogicalType::Smallint()), 0, 0, 0}, &args);
-		ok_prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_lt, {}, 0, 0, MakeStepOperand(3, LogicalType::Boolean()), 0, 0, static_cast<uint64_t>(CmpKind::LT)}, &args);
+		ok_prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_lt, {}, 0, 0, MakeStepOperand(3, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::LT)}, &args);
 		ok_prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
 		ok_prog.exprs.push_back(BoundExprDesc{1, 1, 3, 0, 0});
 		ok_prog.ResolveBindings();
@@ -2365,15 +2366,15 @@ TestPhase1B3NativeBanksAndInt128()
 
 		ExprProgram prog;
 		const uint16_t f_u8 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpU8, "lt", {LogicalTypeId::TINYINT, LogicalTypeId::TINYINT}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::LT)));
+			NativeKernelId::kCmpU8, "lt", {LogicalType::Tinyint(), LogicalType::Tinyint()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT)));
 		const uint16_t f_u32 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpU32, "gt", {LogicalTypeId::UINTEGER, LogicalTypeId::UINTEGER}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::GT)));
+			NativeKernelId::kCmpU32, "gt", {LogicalType::UInteger(), LogicalType::UInteger()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
 		std::vector<StepOperand> a8{MakeStepOperand(0, LogicalType::Tinyint()), MakeStepOperand(1, LogicalType::Tinyint())};
 		std::vector<StepOperand> a32{MakeStepOperand(2, LogicalType::UInteger()), MakeStepOperand(3, LogicalType::UInteger())};
-		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u8, {}, 0, 0, MakeStepOperand(4, LogicalType::Boolean()), 0, 0, static_cast<uint64_t>(CmpKind::LT)}, &a8);
-		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u32, {}, 0, 0, MakeStepOperand(5, LogicalType::Boolean()), 0, 0, static_cast<uint64_t>(CmpKind::GT)}, &a32);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u8, {}, 0, 0, MakeStepOperand(4, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::LT)}, &a8);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_u32, {}, 0, 0, MakeStepOperand(5, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::GT)}, &a32);
 		prog.exprs.push_back(BoundExprDesc{0, 1, 4, 0, 0});
 		prog.exprs.push_back(BoundExprDesc{1, 1, 5, 0, 0});
 		prog.ResolveBindings();
@@ -2400,14 +2401,14 @@ TestPhase1B3NativeBanksAndInt128()
 
 		ExprProgram cmp_p;
 		const uint16_t f_eq = cmp_p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpF32, "eq", {LogicalTypeId::REAL, LogicalTypeId::REAL}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::EQ)));
+			NativeKernelId::kCmpF32, "eq", {LogicalType::Real(), LogicalType::Real()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ)));
 		const uint16_t f_gt = cmp_p.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCmpF32, "gt", {LogicalTypeId::REAL, LogicalTypeId::REAL}, LogicalTypeId::BOOLEAN,
-			static_cast<uint64_t>(CmpKind::GT)));
+			NativeKernelId::kCmpF32, "gt", {LogicalType::Real(), LogicalType::Real()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
 		std::vector<StepOperand> fargs{MakeStepOperand(0, LogicalType::Real()), MakeStepOperand(1, LogicalType::Real())};
-		cmp_p.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_eq, {}, 0, 0, MakeStepOperand(2, LogicalType::Boolean()), 0, 0, static_cast<uint64_t>(CmpKind::EQ)}, &fargs);
-		cmp_p.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_gt, {}, 0, 0, MakeStepOperand(3, LogicalType::Boolean()), 0, 0, static_cast<uint64_t>(CmpKind::GT)}, &fargs);
+		cmp_p.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_eq, {}, 0, 0, MakeStepOperand(2, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::EQ)}, &fargs);
+		cmp_p.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_gt, {}, 0, 0, MakeStepOperand(3, LogicalType::Boolean()), 0, 0, 0, KernelBindData::Cmp(CmpKind::GT)}, &fargs);
 		cmp_p.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
 		cmp_p.exprs.push_back(BoundExprDesc{1, 1, 3, 0, 0});
 		cmp_p.ResolveBindings();
@@ -2424,7 +2425,7 @@ TestPhase1B3NativeBanksAndInt128()
 			a2.EnsureFloat32Slot(1)[0] = rv;
 			ExprProgram p2;
 			const uint16_t fk = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
-				kid, "f32", {LogicalTypeId::REAL, LogicalTypeId::REAL}, LogicalTypeId::REAL));
+				kid, "f32", {LogicalType::Real(), LogicalType::Real()}, LogicalType::Real()));
 			std::vector<StepOperand> args2{MakeStepOperand(0, LogicalType::Real()), MakeStepOperand(1, LogicalType::Real())};
 			p2.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, fk, {}, 0, 0, MakeStepOperand(2, LogicalType::Real()), 0, 0, 0}, &args2);
 			p2.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
@@ -2451,7 +2452,7 @@ TestPhase1B3NativeBanksAndInt128()
 
 		ExprProgram p18;
 		const uint16_t f_add = p18.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddDec, "add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kAddDec, "add", {dec18, dec18}, dec18));
 		std::vector<StepOperand> args18{MakeStepOperand(0, dec18), MakeStepOperand(1, dec18)};
 		p18.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(2, dec18), 0, 0, 0}, &args18);
 		p18.exprs.push_back(BoundExprDesc{0, 1, 2, 2, 0});
@@ -2466,13 +2467,817 @@ TestPhase1B3NativeBanksAndInt128()
 		arena.EnsureInt128Slot(1)[0] = WideIntFromInt64(6000000000000000000LL);
 		ExprProgram p38;
 		const uint16_t f_add38 = p38.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kAddDec, "add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+			NativeKernelId::kAddDec, "add", {dec38, dec38}, dec38));
 		std::vector<StepOperand> args38{MakeStepOperand(0, dec38), MakeStepOperand(1, dec38)};
 		p38.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_add38, {}, 0, 0, MakeStepOperand(2, dec38), 0, 0, 0}, &args38);
 		p38.exprs.push_back(BoundExprDesc{0, 1, 2, 2, 0});
 		p38.ResolveBindings();
 		ExprExecutor::Execute(ctx, batch, p38);
 		assert(arena.TryInt128Slot(2)[0] == WideIntFromInt64(6000000000000000000LL) * 2);
+	}
+}
+
+void
+TestPhase1C_T4_F5_F1()
+{
+	/* T4: Timetz, Interval, UnconstrainedDecimal, and nested TypeRegistry dedup */
+	{
+		static_assert(sizeof(LogicalType) == 16);
+		static_assert(sizeof(KernelBindData) == 16);
+
+		LogicalType tz = LogicalType::Timetz();
+		assert(tz.id == LogicalTypeId::TIMETZ);
+		assert(tz.physical_type == PhysicalType::FIXED_BYTES);
+		assert(tz.fixed_byte_len == 12);
+		assert(tz.IsDateOrTimestamp());
+
+		LogicalType iv = LogicalType::Interval();
+		assert(iv.id == LogicalTypeId::INTERVAL);
+		assert(iv.physical_type == PhysicalType::FIXED_BYTES);
+		assert(iv.fixed_byte_len == 16);
+
+		LogicalType udec = LogicalType::Decimal(18, 3);
+		assert(!udec.IsUnconstrainedDecimal());
+		udec.flags |= kFlagUnconstrainedDecimal;
+		assert(udec.IsUnconstrainedDecimal());
+
+		TypeRegistry reg;
+		LogicalType l1 = reg.RegisterList(LogicalType::Integer());
+		LogicalType l2 = reg.RegisterList(LogicalType::Integer());
+		assert(l1.IsNested() && l1.id == LogicalTypeId::LIST);
+		assert(l1.ext_handle >= kFirstNestedTypeHandle);
+		assert(l1.ext_handle == l2.ext_handle);
+		assert(reg.Find(l1.ext_handle) == nullptr);
+		const NestedTypeDescriptor *nd = reg.FindNested(l1.ext_handle);
+		assert(nd != nullptr && nd->kind == LogicalTypeId::LIST &&
+			   nd->children.size() == 1 && nd->children[0].type == LogicalType::Integer());
+
+		LogicalType a1 = reg.RegisterArray(LogicalType::Double());
+		LogicalType a2 = reg.RegisterArray(LogicalType::Double());
+		LogicalType a3 = reg.RegisterArray(LogicalType::Bigint());
+		assert(a1.IsNested() && a1.id == LogicalTypeId::ARRAY);
+		assert(a1.ext_handle == a2.ext_handle && a1.ext_handle != a3.ext_handle);
+		const NestedTypeDescriptor *ad = reg.FindNested(a1.ext_handle);
+		assert(ad != nullptr && ad->kind == LogicalTypeId::ARRAY &&
+			   ad->children.size() == 1 && ad->children[0].type == LogicalType::Double());
+
+		LogicalType s1 = reg.RegisterStruct({{"k", LogicalType::Integer()}, {"v", l1}});
+		LogicalType s2 = reg.RegisterStruct({{"k", LogicalType::Integer()}, {"v", l1}});
+		assert(s1.IsNested() && s1.id == LogicalTypeId::STRUCT);
+		assert(s1.ext_handle == s2.ext_handle);
+		const NestedTypeDescriptor *sd = reg.FindNested(s1.ext_handle);
+		assert(sd != nullptr && sd->children.size() == 2 && sd->children[1].name == "v");
+		assert(reg.NestedSize() == 4);
+	}
+
+	/* F5 + F1: leakproof, KernelBindData, full LogicalType signatures, ResolveOverload & ResolveByHash */
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	{
+		assert(freg.OverloadCount() > 0);
+		bool found = false;
+		const LogicalType dec15_2 = LogicalType::Decimal(15, 2);
+		BoundFunction bf = freg.ResolveOverload("+", {dec15_2, dec15_2}, dec15_2, KernelBindData::None(), &found);
+		assert(found && bf.IsNative() && bf.native_kernel_id == NativeKernelId::kAddDec);
+		assert(bf.kernel_hash != 0 && bf.canonical_name == "arith.add_dec");
+		assert(bf.kernel_hash == Fnv1a64(bf.canonical_name));
+		assert(bf.signature.arg_types.size() == 2 && bf.signature.arg_types[0] == dec15_2);
+		assert(bf.signature.return_type == dec15_2);
+		assert(!bf.properties.leakproof); /* checked arithmetic throws on overflow */
+
+		bool found_cmp = false;
+		BoundFunction cbf = freg.ResolveOverload(
+			"=", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::None(), &found_cmp);
+		assert(found_cmp && cbf.properties.leakproof);
+		assert(cbf.bind_data == KernelBindData::Cmp(CmpKind::EQ));
+		assert(cbf.bind_data.Hash() != KernelBindData::Cmp(CmpKind::NE).Hash());
+
+		assert(freg.ResolveByHash(cbf.kernel_hash, cbf.canonical_name) != nullptr);
+		assert(freg.ResolveByHash(cbf.kernel_hash, "wrong.name") == nullptr);
+		assert(freg.ResolveByHash(cbf.kernel_hash ^ 1ULL, cbf.canonical_name) == nullptr);
+
+		/* Verify SerializedFunctionBinding preserves hash + full Decimal LogicalType + fail-loud mismatch */
+		ExprProgram prog;
+		(void) prog.AddFuncBinding(bf);
+		assert(prog.func_bindings.size() == 1);
+		assert(prog.func_bindings[0].kernel_hash == bf.kernel_hash);
+		assert(prog.func_bindings[0].sig_return_type == dec15_2);
+		assert(prog.func_bindings[0].sig_arg_types[0] == dec15_2);
+		prog.ResolveBindings();
+
+		prog.func_bindings[0].kernel_hash ^= 0x1234ULL;
+		bool caught_mismatch = false;
+		try { prog.ResolveBindings(); }
+		catch (const CoreEvalError &) { caught_mismatch = true; }
+		assert(caught_mismatch);
+	}
+}
+
+void
+TestPhase1C_E2()
+{
+	using yaap::core::Value;
+
+	/* 1. core::Value factories, equality, and hashing */
+	{
+		Value vi = Value::Integer(42, "42");
+		Value vi2 = Value::Integer(42, "42");
+		Value vb = Value::Bigint(42, "42");
+		Value vnull = Value::Null(LogicalType::Integer());
+		assert(!vi.IsNull() && vi.HasInt64() && vi.GetInt64() == 42 && vi.Text() == "42");
+		assert(vi.Equals(vi2) && vi.Hash() == vi2.Hash());
+		assert(!vi.Equals(vb));
+		assert(vnull.IsNull() && !vnull.Equals(vi));
+		assert(Value::Null(LogicalType::Integer()).Equals(vnull));
+
+		Value vdec1 = Value::Decimal(12345, 10, 2, "123.45");
+		Value vdec2 = Value::Decimal(12345, 10, 2, "123.45");
+		Value vdec3 = Value::Decimal(12345, 12, 2, "123.45");
+		assert(vdec1.Equals(vdec2) && vdec1.Hash() == vdec2.Hash());
+		assert(!vdec1.Equals(vdec3));
+
+		const NumericWideInt huge = (static_cast<NumericWideInt>(1) << 70) + 7;
+		Value vhuge = Value::DecimalWide(huge, 38, 2, "huge");
+		assert(vhuge.HasInt128() && vhuge.GetInt128() == huge);
+		assert(vhuge.Equals(Value::DecimalWide(huge, 38, 2, "huge")));
+
+		Value vstr = Value::Varchar("hello");
+		Value vfrom = Value::FromText(LogicalType::Varchar(), "hello", false);
+		Value vraw = Value::FixedBytes(std::string("\x01\x02\x03\x04", 4), LogicalType::Interval());
+		assert(vstr.HasRawBytes() && vstr.GetRawBytes() == "hello" && vstr.Text() == "hello");
+		assert(!vfrom.HasRawBytes() && vfrom.Text() == "hello");
+		assert(vraw.HasRawBytes() && vraw.GetRawBytes().size() == 4);
+		assert(vraw.Equals(Value::FixedBytes(std::string("\x01\x02\x03\x04", 4), LogicalType::Interval())));
+	}
+
+	/* 2. BoundCaseExpression & BoundCastExpression AST Copy / Equals / Hash */
+	{
+		const FunctionRegistry &freg = FunctionRegistry::Instance();
+		bool found_add = false;
+		BoundFunction add_fn = freg.ResolveOverload(
+			"+", {LogicalType::Bigint(), LogicalType::Bigint()}, LogicalType::Bigint(),
+			KernelBindData::None(), &found_add);
+		assert(found_add);
+		bool found_eq = false;
+		BoundFunction eq_fn = freg.ResolveOverload(
+			"=", {LogicalType::Bigint(), LogicalType::Bigint()}, LogicalType::Boolean(),
+			KernelBindData::None(), &found_eq);
+		assert(found_eq);
+		BoundFunction cast_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastIntToInt, "cast", {LogicalType::Integer()}, LogicalType::Bigint());
+		assert(cast_fn.IsValid());
+
+		auto make_case = [&]() {
+			auto cs = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Bigint());
+			yaap::CaseCheck chk;
+			auto col = std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}},
+				"t", "x", LogicalType::Bigint());
+			auto zero = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(0, "0"));
+			auto eq = std::make_unique<yaap::BoundFunctionExpression>(
+				"=", eq_fn, LogicalType::Boolean());
+			eq->children.push_back(std::move(col));
+			eq->children.push_back(std::move(zero));
+			chk.when_expr = std::move(eq);
+
+			auto cast = std::make_unique<yaap::BoundCastExpression>(
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10")),
+				LogicalType::Bigint(),
+				cast_fn,
+				false);
+			chk.then_expr = std::move(cast);
+			cs->case_checks.push_back(std::move(chk));
+
+			auto else_fn = std::make_unique<yaap::BoundFunctionExpression>(
+				"+", add_fn, LogicalType::Bigint());
+			else_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{1}},
+				"t", "y", LogicalType::Bigint()));
+			else_fn->children.push_back(
+				std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1, "1")));
+			cs->else_expr = std::move(else_fn);
+			return cs;
+		};
+
+		auto c1 = make_case();
+		auto c2 = make_case();
+		std::unique_ptr<yaap::Expression> c1_copy = c1->Copy();
+		assert(c1->Equals(*c2) && c1->Hash() == c2->Hash());
+		assert(c1->Equals(*c1_copy) && c1->Hash() == c1_copy->Hash());
+
+		static_cast<yaap::BoundCaseExpression *>(c1_copy.get())->else_expr =
+			std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(99, "99"));
+		assert(!c1->Equals(*c1_copy));
+
+		auto cast1 = std::make_unique<yaap::BoundCastExpression>(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")),
+			LogicalType::Bigint(),
+			cast_fn,
+			false);
+		auto cast2 = std::make_unique<yaap::BoundCastExpression>(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")),
+			LogicalType::Bigint(),
+			cast_fn,
+			true);
+		assert(cast1->Equals(*cast1->Copy()));
+		assert(cast1->Hash() == cast1->Copy()->Hash());
+		assert(!cast1->Equals(*cast2));
+		assert(yaap::ExpressionIsUnwrappedConstant(cast1.get()));
+	}
+}
+
+void
+TestPhase1C_F3()
+{
+	using yaap::core::AggregateFunction;
+	using yaap::core::AggregateRegistry;
+	using yaap::core::BoundAggregateFunction;
+	using yaap::core::Fnv1a64;
+
+	const AggregateRegistry &areg = AggregateRegistry::Instance();
+	assert(areg.EntryCount() >= 18);
+
+	/* 1. Built-ins resolution & hash lookup */
+	{
+		bool found = false;
+		BoundAggregateFunction cs = areg.Resolve("count", {}, true, LogicalType::Bigint(), &found);
+		assert(found && cs.IsCountStar() && !cs.is_generic_callback);
+		assert(cs.agg_hash == Fnv1a64("agg.count_star"));
+		assert(areg.ResolveByHash(cs.agg_hash) != nullptr);
+
+		BoundAggregateFunction ba_every = areg.Resolve(
+			"EVERY", {LogicalType::Boolean()}, false, LogicalType::Boolean(), &found);
+		assert(found && ba_every.is_generic_callback && ba_every.state_size == 8);
+		assert(ba_every.canonical_name == "agg.bool_and");
+
+		BoundAggregateFunction ba_bad = areg.Resolve(
+			"bit_and", {LogicalType::Double()}, false, LogicalType::Double(), &found);
+		assert(!found && !ba_bad.IsValid());
+	}
+
+	/* 2. bool_and & bool_or callbacks (empty, NULLs, mixed, multi-partition combine) */
+	{
+		bool found = false;
+		BoundAggregateFunction band_b = areg.Resolve(
+			"bool_and", {LogicalType::Boolean()}, false, LogicalType::Boolean(), &found);
+		assert(found);
+		const AggregateFunction *band = areg.ResolveByHash(band_b.agg_hash);
+		assert(band != nullptr);
+
+		alignas(16) uint8_t s1[16]{}, s2[16]{};
+		band->init_state(s1);
+		band->init_state(s2);
+		uint8_t out_b = 0;
+		assert(!band->finalize(s1, &out_b));  /* empty -> SQL NULL */
+
+		band->update(s1, nullptr, true);
+		assert(!band->finalize(s1, &out_b));  /* only NULLs -> SQL NULL */
+
+		const uint8_t t = 1, f = 0;
+		band->update(s1, &t, false);
+		band->update(s1, nullptr, true);
+		assert(band->finalize(s1, &out_b) && out_b == 1);
+
+		band->update(s2, &t, false);
+		band->combine(s1, s2);
+		assert(band->finalize(s1, &out_b) && out_b == 1);
+
+		alignas(16) uint8_t s3[16]{};
+		band->init_state(s3);
+		band->update(s3, &f, false);
+		band->combine(s1, s3);
+		assert(band->finalize(s1, &out_b) && out_b == 0);
+
+		BoundAggregateFunction bor_b = areg.Resolve(
+			"bool_or", {LogicalType::Boolean()}, false, LogicalType::Boolean(), &found);
+		assert(found);
+		const AggregateFunction *bor = areg.ResolveByHash(bor_b.agg_hash);
+		assert(bor != nullptr);
+		bor->init_state(s1);
+		bor->init_state(s2);
+		bor->update(s1, &f, false);
+		bor->update(s2, nullptr, true);
+		bor->combine(s1, s2);
+		assert(bor->finalize(s1, &out_b) && out_b == 0);
+		bor->update(s2, &t, false);
+		bor->combine(s1, s2);
+		assert(bor->finalize(s1, &out_b) && out_b == 1);
+	}
+
+	/* 3. bit_and / bit_or / bit_xor for INT16 / INT32 / INT64 (including negative values) */
+	{
+		auto check_bit_i32 = [&](const char *fname, const std::vector<int32_t> &vals, int32_t expected) {
+			bool found = false;
+			BoundAggregateFunction bf = areg.Resolve(
+				fname, {LogicalType::Integer()}, false, LogicalType::Integer(), &found);
+			assert(found && bf.is_generic_callback && bf.state_size == 16);
+			const AggregateFunction *fn = areg.ResolveByHash(bf.agg_hash);
+			assert(fn != nullptr);
+
+			alignas(16) uint8_t st1[16]{}, st2[16]{}, st_empty[16]{};
+			fn->init_state(st1);
+			fn->init_state(st2);
+			fn->init_state(st_empty);
+			int32_t out = 0;
+			assert(!fn->finalize(st_empty, &out));
+
+			for (size_t i = 0; i < vals.size(); ++i)
+			{
+				uint8_t *dst = (i % 2 == 0) ? st1 : st2;
+				fn->update(dst, &vals[i], false);
+				fn->update(dst, nullptr, true);
+			}
+			fn->combine(st1, st_empty);
+			fn->combine(st1, st2);
+			assert(fn->finalize(st1, &out) && out == expected);
+		};
+
+		check_bit_i32("bit_and", {-1, -4, 7}, 4);
+		check_bit_i32("bit_or", {0x10, 0x05, -2147483648}, static_cast<int32_t>(0x80000015u));
+		check_bit_i32("bit_xor", {-1, -1, 42}, 42);
+
+		bool found = false;
+		BoundAggregateFunction b16 = areg.Resolve(
+			"bit_and", {LogicalType::Smallint()}, false, LogicalType::Smallint(), &found);
+		assert(found);
+		const AggregateFunction *fn16 = areg.ResolveByHash(b16.agg_hash);
+		alignas(16) uint8_t s16[16]{};
+		fn16->init_state(s16);
+		int16_t a16 = -2, b16v = -3, out16 = 0;
+		fn16->update(s16, &a16, false);
+		fn16->update(s16, &b16v, false);
+		assert(fn16->finalize(s16, &out16) && out16 == -4);
+
+		BoundAggregateFunction b64 = areg.Resolve(
+			"bit_xor", {LogicalType::Bigint()}, false, LogicalType::Bigint(), &found);
+		assert(found);
+		const AggregateFunction *fn64 = areg.ResolveByHash(b64.agg_hash);
+		alignas(16) uint8_t s64[16]{};
+		fn64->init_state(s64);
+		int64_t a64 = (1LL << 60), b64v = -1LL, out64 = 0;
+		fn64->update(s64, &a64, false);
+		fn64->update(s64, &b64v, false);
+		assert(fn64->finalize(s64, &out64) && out64 == (~a64));
+	}
+}
+
+void
+TestPhase1C_E1()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	auto make_call = [&](ExprProgram &prog, uint16_t fid, std::vector<StepOperand> args,
+						 StepOperand out, KernelBindData bd = KernelBindData::None()) {
+		SerializedExprStep s{};
+		s.kind = StepKind::CALL_SCALAR;
+		s.func_binding_idx = fid;
+		s.out = out;
+		s.bind_data = bd;
+		prog.AppendStep(s, &args);
+	};
+
+	auto make_const_step = [&](ExprProgram &prog, StepKind kind, StepOperand out, uint64_t imm) {
+		SerializedExprStep s{};
+		s.kind = kind;
+		s.out = out;
+		s.imm_u64 = imm;
+		prog.AppendStep(s);
+	};
+
+	auto run_sel = [](EvalCtx &ctx, EvalBatch &batch, ExprProgram &prog, uint16_t *out_sel) -> uint16_t {
+		prog.ResolveBindings();
+		return ExprExecutor::Select(ctx, batch, prog, out_sel);
+	};
+
+	/* 1. SelectFn fast paths: numeric, UINT32, DECIMAL64, DECIMAL128, FLOAT32/FLOAT64 (NaN), STRING */
+	{
+		TestEvalBatchArena arena;
+		EvalCtx ctx{};
+		EvalBatch batch{};
+		batch.physical_count = 6;
+		batch.arena = &arena;
+
+		/* Slot 0: Boolean (INT8) [F, T, F, NULL, T, F] */
+		auto *s0 = arena.EnsureUInt8Slot(0);
+		auto *s0v = arena.EnsureValiditySlot(0);
+		s0[0] = 0; s0[1] = 1; s0[2] = 0; s0[4] = 1; s0[5] = 0;
+		s0v->set_all_valid(); s0v->set_null(3);
+
+		/* Slot 1: Smallint (INT16) [-10, INT16_MIN, 0, 5, INT16_MAX, NULL] */
+		auto *s1 = arena.EnsureInt16Slot(1);
+		auto *s1v = arena.EnsureValiditySlot(1);
+		s1[0] = -10; s1[1] = INT16_MIN; s1[2] = 0; s1[3] = 5; s1[4] = INT16_MAX;
+		s1v->set_all_valid(); s1v->set_null(5);
+
+		/* Slot 2: UInteger (UINT32) [10u, 3000000000u, 100u, 4000000000u, NULL, 200u] */
+		auto *s2 = arena.EnsureUInt32Slot(2);
+		auto *s2v = arena.EnsureValiditySlot(2);
+		s2[0] = 10u; s2[1] = 3000000000u; s2[2] = 100u; s2[3] = 4000000000u; s2[5] = 200u;
+		s2v->set_all_valid(); s2v->set_null(4);
+
+		/* Slot 3: Decimal(10, 2) INT64 [100, 250, -50, 500, 250, NULL] */
+		auto *s3 = arena.EnsureInt64Slot(3);
+		auto *s3v = arena.EnsureValiditySlot(3);
+		s3[0] = 100; s3[1] = 250; s3[2] = -50; s3[3] = 500; s3[4] = 250;
+		s3v->set_all_valid(); s3v->set_null(5);
+
+		/* Slot 4: Decimal(28, 2) INT128 [10^20, -10^20, 2*10^20, NULL, 0, 10^20] */
+		const NumericWideInt big1 = WideIntFromInt64(10000000000LL) * 10000000000LL;
+		auto *s4 = arena.EnsureInt128Slot(4);
+		auto *s4v = arena.EnsureValiditySlot(4);
+		s4[0] = big1; s4[1] = -big1; s4[2] = big1 + big1; s4[4] = 0; s4[5] = big1;
+		s4v->set_all_valid(); s4v->set_null(3);
+
+		/* Slot 5: Double [-0.0, NaN, 1.5, NaN, -1e10, NULL] */
+		const double qnan = std::numeric_limits<double>::quiet_NaN();
+		auto *s5 = arena.EnsureDoubleSlot(5);
+		auto *s5v = arena.EnsureValiditySlot(5);
+		s5[0] = -0.0; s5[1] = qnan; s5[2] = 1.5; s5[3] = qnan; s5[4] = -1e10;
+		s5v->set_all_valid(); s5v->set_null(5);
+
+		/* Slot 6: Varchar ["alpha", "Alpha", "beta_long_payload", "gamma_long_payload", NULL, ""] */
+		auto *s6 = arena.EnsureStringSlot(6);
+		auto *s6v = arena.EnsureValiditySlot(6);
+		const char *sv[6] = {"alpha", "Alpha", "beta_long_payload", "gamma_long_payload", "", ""};
+		for (int i = 0; i < 6; ++i)
+			s6[i] = arena.StoreStringBytes(sv[i], static_cast<uint32_t>(std::strlen(sv[i])));
+		s6v->set_all_valid(); s6v->set_null(4);
+
+		/* Slot 7: Real (FLOAT32) [1.5f, NaN, -2.5f, 10.0f, NULL, 1.5f] */
+		auto *s7 = arena.EnsureFloat32Slot(7);
+		auto *s7v = arena.EnsureValiditySlot(7);
+		s7[0] = 1.5f; s7[1] = std::numeric_limits<float>::quiet_NaN();
+		s7[2] = -2.5f; s7[3] = 10.0f; s7[5] = 1.5f;
+		s7v->set_all_valid(); s7v->set_null(4);
+
+		uint16_t out[8]{};
+		uint16_t n = 0;
+
+		/* Bool = TRUE */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpU8, "eq", {LogicalType::Boolean(), LogicalType::Boolean()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+			make_const_step(p, StepKind::CONST_UINT8, MakeStepOperand(16, LogicalType::Boolean()), 1);
+			make_call(p, fk, {MakeStepOperand(0, LogicalType::Boolean()), MakeStepOperand(16, LogicalType::Boolean())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::EQ));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 1 && out[1] == 4);
+		}
+		/* Smallint <= 0 */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI16, "le", {LogicalType::Smallint(), LogicalType::Smallint()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::LE)));
+			make_const_step(p, StepKind::CONST_INT16, MakeStepOperand(16, LogicalType::Smallint()), 0);
+			make_call(p, fk, {MakeStepOperand(1, LogicalType::Smallint()), MakeStepOperand(16, LogicalType::Smallint())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::LE));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 3 && out[0] == 0 && out[1] == 1 && out[2] == 2);
+		}
+		/* UInteger > 2500000000u (unsigned ordering!) */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpU32, "gt", {LogicalType::UInteger(), LogicalType::UInteger()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+			make_const_step(p, StepKind::CONST_UINT32, MakeStepOperand(16, LogicalType::UInteger()), 2500000000u);
+			make_call(p, fk, {MakeStepOperand(2, LogicalType::UInteger()), MakeStepOperand(16, LogicalType::UInteger())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GT));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 1 && out[1] == 3);
+		}
+		/* Decimal(10, 2) >= 250 */
+		{
+			ExprProgram p;
+			const LogicalType d10 = LogicalType::Decimal(10, 2);
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpDec, "ge", {d10, d10}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::GE)));
+			make_const_step(p, StepKind::CONST_INT64, MakeStepOperand(16, d10), 250);
+			make_call(p, fk, {MakeStepOperand(3, d10), MakeStepOperand(16, d10)},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GE));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 3 && out[0] == 1 && out[1] == 3 && out[2] == 4);
+		}
+		/* Decimal(28, 2) INT128 IS_DISTINCT FROM big1 -> rows {1(-big1), 2(2*big1), 3(NULL), 4(0)} */
+		{
+			ExprProgram p;
+			const LogicalType d28 = LogicalType::Decimal(28, 2);
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpDec, "is_distinct", {d28, d28}, LogicalType::Boolean(),
+				KernelBindData::Cmp(CmpKind::IS_DISTINCT)));
+			arena.SetInt128Constant(16, big1, false);
+			make_call(p, fk, {MakeStepOperand(4, d28), MakeStepOperand(16, d28)},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::IS_DISTINCT));
+			p.exprs.push_back(BoundExprDesc{0, 1, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 4 && out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
+		}
+		/* Double PG NaN semantics: NaN == NaN, NaN > 1.5, -0.0 == +0.0 */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpF64, "eq", {LogicalType::Double(), LogicalType::Double()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+			uint64_t qnan_bits = 0;
+			std::memcpy(&qnan_bits, &qnan, sizeof(double));
+			make_const_step(p, StepKind::CONST_FLOAT64, MakeStepOperand(16, LogicalType::Double()), qnan_bits);
+			make_call(p, fk, {MakeStepOperand(5, LogicalType::Double()), MakeStepOperand(16, LogicalType::Double())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::EQ));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 1 && out[1] == 3);
+		}
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpF64, "eq", {LogicalType::Double(), LogicalType::Double()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+			double pos_zero = 0.0;
+			uint64_t pz_bits = 0;
+			std::memcpy(&pz_bits, &pos_zero, sizeof(double));
+			make_const_step(p, StepKind::CONST_FLOAT64, MakeStepOperand(16, LogicalType::Double()), pz_bits);
+			make_call(p, fk, {MakeStepOperand(5, LogicalType::Double()), MakeStepOperand(16, LogicalType::Double())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::EQ));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 1 && out[0] == 0);
+		}
+		/* Float32 > 5.0f (NaN > 5.0f and 10.0f > 5.0f in PG!) */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpF32, "gt", {LogicalType::Real(), LogicalType::Real()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+			float f5 = 5.0f;
+			uint32_t f5_bits = 0;
+			std::memcpy(&f5_bits, &f5, sizeof(float));
+			make_const_step(p, StepKind::CONST_FLOAT32, MakeStepOperand(16, LogicalType::Real()), f5_bits);
+			make_call(p, fk, {MakeStepOperand(7, LogicalType::Real()), MakeStepOperand(16, LogicalType::Real())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GT));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 1 && out[1] == 3);
+		}
+		/* String EQ/NE/ORDER + LIKE / ILIKE / NOT LIKE / NOT ILIKE / PREFIX_LIKE + IS NULL / IS NOT NULL */
+		{
+			ExprProgram p;
+			const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpStrOrder, "lt", {LogicalType::Varchar(), LogicalType::Varchar()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::LT)));
+			SerializedExprStep c{};
+			c.kind = StepKind::CONST_BYTES;
+			c.out = MakeStepOperand(16, LogicalType::Varchar());
+			c.const_len = 4;
+			c.const_offset = p.AppendConstBytes("beta", 4);
+			p.AppendStep(c);
+			make_call(p, fk, {MakeStepOperand(6, LogicalType::Varchar()), MakeStepOperand(16, LogicalType::Varchar())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::LT));
+			p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			n = run_sel(ctx, batch, p, out);
+			/* 'A' < 'a' < 'b', and '' < 'b', row 4 is NULL -> {0, 1, 5} */
+			assert(n == 3 && out[0] == 0 && out[1] == 1 && out[2] == 5);
+		}
+		{
+			ExprProgram p_ilike, p_not_ilike, p_not_like, p_isnull, p_isnotnull;
+			auto run_str_pat = [&](ExprProgram &p, NativeKernelId kid, const char *name, const char *pat) {
+				const uint16_t fk = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+					kid, name, {LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean()));
+				SerializedExprStep c{};
+				c.kind = StepKind::CONST_BYTES;
+				c.out = MakeStepOperand(16, LogicalType::Varchar());
+				c.const_len = static_cast<uint32_t>(std::strlen(pat));
+				c.const_offset = p.AppendConstBytes(pat, c.const_len);
+				p.AppendStep(c);
+				make_call(p, fk, {MakeStepOperand(6, LogicalType::Varchar()), MakeStepOperand(16, LogicalType::Varchar())},
+						  MakeStepOperand(17, LogicalType::Boolean()));
+				p.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+				return run_sel(ctx, batch, p, out);
+			};
+			n = run_str_pat(p_ilike, NativeKernelId::kStrILike, "ilike", "alph%");
+			assert(n == 2 && out[0] == 0 && out[1] == 1);
+			n = run_str_pat(p_not_ilike, NativeKernelId::kStrNotILike, "not_ilike", "alph%");
+			assert(n == 3 && out[0] == 2 && out[1] == 3 && out[2] == 5); /* row 4 is NULL -> excluded */
+			n = run_str_pat(p_not_like, NativeKernelId::kStrNotLike, "not_like", "alpha");
+			assert(n == 4 && out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 5);
+
+			const uint16_t fn_isn = p_isnull.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kIsNull, "is_null", {LogicalType::Varchar()}, LogicalType::Boolean()));
+			make_call(p_isnull, fn_isn, {MakeStepOperand(6, LogicalType::Varchar())},
+					  MakeStepOperand(17, LogicalType::Boolean()));
+			p_isnull.exprs.push_back(BoundExprDesc{0, 1, 17, 0, 0});
+			assert(run_sel(ctx, batch, p_isnull, out) == 1 && out[0] == 4);
+
+			const uint16_t fn_isnn = p_isnotnull.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Varchar()}, LogicalType::Boolean()));
+			make_call(p_isnotnull, fn_isnn, {MakeStepOperand(6, LogicalType::Varchar())},
+					  MakeStepOperand(17, LogicalType::Boolean()));
+			p_isnotnull.exprs.push_back(BoundExprDesc{0, 1, 17, 0, 0});
+			n = run_sel(ctx, batch, p_isnotnull, out);
+			assert(n == 5 && out[0] == 0 && out[1] == 1 && out[2] == 2 && out[3] == 3 && out[4] == 5);
+		}
+	}
+
+	/* 2. Multi-conjunct ping-pong + out_sel==batch.sel_rows aliasing + partial_selection guard + OR/CASE fallback */
+	{
+		TestEvalBatchArena arena;
+		EvalCtx ctx{};
+		EvalBatch batch{};
+		batch.physical_count = 10;
+		batch.has_selection = true;
+		batch.sel_count = 10;
+		uint16_t sel_buf[10];
+		for (uint16_t r = 0; r < 10; ++r)
+			sel_buf[r] = r;
+		batch.sel_rows = sel_buf;
+		batch.arena = &arena;
+
+		/* Slot 0: i32 [-1, 5, 2, 8, -3, 12, 1, 7, 9, 4]  -> (> 0) picks {1,2,3,5,6,7,8,9}
+		 * Slot 1: i32 [99, 15, 10, 15, 99, 15, 0, 15, 15, 15] -> (+10 == 25) picks {1,3,5,7,8,9}
+		 * Slot 2: str -> NOT LIKE 'skip%' rejects row 5 ("skip_me") -> {1,3,7,8,9}
+		 * Slot 3: i32 [0, NULL, 50, 200, 0, 300, 0, 90, 150, NULL] -> (IS NULL OR > 100) picks {1,3,8,9} */
+		auto *c0 = arena.EnsureInt32Slot(0);
+		auto *c1 = arena.EnsureInt32Slot(1);
+		auto *c2 = arena.EnsureStringSlot(2);
+		auto *c3 = arena.EnsureInt32Slot(3);
+		auto *c3v = arena.EnsureValiditySlot(3);
+		const int32_t v0[10] = {-1, 5, 2, 8, -3, 12, 1, 7, 9, 4};
+		const int32_t v1[10] = {99, 15, 10, 15, 99, 15, 0, 15, 15, 15};
+		const char *v2[10] = {"x", "ok1", "ok2", "ok3", "x", "skip_me", "ok4", "ok5", "ok6", "ok7"};
+		const int32_t v3[10] = {0, 0, 50, 200, 0, 300, 0, 90, 150, 0};
+		for (int i = 0; i < 10; ++i)
+		{
+			c0[i] = v0[i]; c1[i] = v1[i];
+			c2[i] = arena.StoreStringBytes(v2[i], static_cast<uint32_t>(std::strlen(v2[i])));
+			c3[i] = v3[i];
+		}
+		c3v->set_all_valid(); c3v->set_null(1); c3v->set_null(9);
+
+		ExprProgram prog;
+		const uint16_t f_gt = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "gt", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+		const uint16_t f_eq = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddI32Checked, "+", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Integer()));
+		const uint16_t f_like = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLike, "like", {LogicalType::Varchar(), LogicalType::Varchar()},
+			LogicalType::Boolean()));
+		const uint16_t f_not = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()}, LogicalType::Boolean()));
+		const uint16_t f_isn = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kIsNull, "is_null", {LogicalType::Integer()}, LogicalType::Boolean()));
+		const uint16_t f_or = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kBoolOr, "or", {LogicalType::Boolean(), LogicalType::Boolean()},
+			LogicalType::Boolean()));
+
+		/* Pre-seed slot 16 as a constant to verify partial_selection CONST_INT32 clears stale constant flag */
+		arena.SetInt32Constant(16, 777, false);
+
+		/* C0: slot0 > 0 */
+		make_const_step(prog, StepKind::CONST_INT32, MakeStepOperand(10, LogicalType::Integer()), 0);
+		make_call(prog, f_gt, {MakeStepOperand(0, LogicalType::Integer()), MakeStepOperand(10, LogicalType::Integer())},
+				  MakeStepOperand(11, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GT));
+		prog.exprs.push_back(BoundExprDesc{0, 2, 11, 0, 0});
+
+		/* C1: (slot1 + 10) == 25 */
+		{
+			const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+			make_const_step(prog, StepKind::CONST_INT32, MakeStepOperand(16, LogicalType::Integer()), 10);
+			make_call(prog, f_add, {MakeStepOperand(1, LogicalType::Integer()), MakeStepOperand(16, LogicalType::Integer())},
+					  MakeStepOperand(17, LogicalType::Integer()));
+			make_const_step(prog, StepKind::CONST_INT32, MakeStepOperand(18, LogicalType::Integer()), 25);
+			make_call(prog, f_eq, {MakeStepOperand(17, LogicalType::Integer()), MakeStepOperand(18, LogicalType::Integer())},
+					  MakeStepOperand(19, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::EQ));
+			prog.exprs.push_back(BoundExprDesc{first, 4, 19, 0, 0});
+		}
+
+		/* C2: NOT (slot2 LIKE 'skip%') -> non-SelectFn fallback on last step */
+		{
+			const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+			SerializedExprStep cpat{};
+			cpat.kind = StepKind::CONST_BYTES;
+			cpat.out = MakeStepOperand(20, LogicalType::Varchar());
+			cpat.const_len = 5;
+			cpat.const_offset = prog.AppendConstBytes("skip%", 5);
+			prog.AppendStep(cpat);
+			make_call(prog, f_like, {MakeStepOperand(2, LogicalType::Varchar()), MakeStepOperand(20, LogicalType::Varchar())},
+					  MakeStepOperand(21, LogicalType::Boolean()));
+			make_call(prog, f_not, {MakeStepOperand(21, LogicalType::Boolean())},
+					  MakeStepOperand(22, LogicalType::Boolean()));
+			prog.exprs.push_back(BoundExprDesc{first, 3, 22, 0, 0});
+		}
+
+		/* C3: (slot3 IS NULL) OR (slot3 > 100) */
+		{
+			const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+			make_call(prog, f_isn, {MakeStepOperand(3, LogicalType::Integer())},
+					  MakeStepOperand(23, LogicalType::Boolean()));
+			make_const_step(prog, StepKind::CONST_INT32, MakeStepOperand(24, LogicalType::Integer()), 100);
+			make_call(prog, f_gt, {MakeStepOperand(3, LogicalType::Integer()), MakeStepOperand(24, LogicalType::Integer())},
+					  MakeStepOperand(25, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GT));
+			make_call(prog, f_or, {MakeStepOperand(23, LogicalType::Boolean()), MakeStepOperand(25, LogicalType::Boolean())},
+					  MakeStepOperand(26, LogicalType::Boolean()));
+			prog.exprs.push_back(BoundExprDesc{first, 4, 26, 0, 0});
+		}
+
+		/* Alias out_sel == batch.sel_rows directly! */
+		const uint16_t n = run_sel(ctx, batch, prog, sel_buf);
+		assert(n == 4 && sel_buf[0] == 1 && sel_buf[1] == 3 &&
+			   sel_buf[2] == 8 && sel_buf[3] == 9);
+		/* Ensure partial_selection cleared stale constant flag on slot 16 */
+		assert(!arena.IsConstant(16));
+		assert(ctx.active_rows_override == nullptr && !ctx.partial_selection);
+	}
+
+	/* 3. Bare boolean column (n_steps==0, incl. dictionary), fallback INT32 bool slot, const true/false/null */
+	{
+		TestEvalBatchArena arena;
+		EvalCtx ctx{};
+		EvalBatch batch{};
+		batch.physical_count = 4;
+		batch.arena = &arena;
+		uint16_t out[4]{};
+
+		/* Dict-encoded bare bool at slot 1 referencing dict base slot 0 [F, T] -> {T, F, T, NULL} */
+		auto *base_b = arena.EnsureUInt8Slot(0);
+		base_b[0] = 0; base_b[1] = 1;
+		const uint16_t didx[4] = {1, 0, 1, 0};
+		arena.SetDictionary(1, PhysicalType::INT8, 0, didx, 4);
+		auto *dv = arena.EnsureValiditySlot(1);
+		dv->set_all_valid(); dv->set_null(3);
+		{
+			ExprProgram p;
+			p.exprs.push_back(BoundExprDesc{0, 0, 1, 0, 0});
+			const uint16_t n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 0 && out[1] == 2);
+		}
+
+		/* INT32 fallback slot via COPY_SLOT: [0, -7, 0, 1] -> rows {1, 3} */
+		auto *i32 = arena.EnsureInt32Slot(2);
+		i32[0] = 0; i32[1] = -7; i32[2] = 0; i32[3] = 1;
+		{
+			ExprProgram p;
+			SerializedExprStep cp{};
+			cp.kind = StepKind::COPY_SLOT;
+			cp.out = MakeStepOperand(16, LogicalType::Integer());
+			std::vector<StepOperand> cargs{MakeStepOperand(2, LogicalType::Integer())};
+			p.AppendStep(cp, &cargs);
+			p.exprs.push_back(BoundExprDesc{0, 1, 16, 0, 0});
+			const uint16_t n = run_sel(ctx, batch, p, out);
+			assert(n == 2 && out[0] == 1 && out[1] == 3);
+		}
+
+		/* Const true / const false / const NULL standalone & chained */
+		{
+			ExprProgram p_true;
+			make_const_step(p_true, StepKind::CONST_UINT8, MakeStepOperand(16, LogicalType::Boolean()), 1);
+			p_true.exprs.push_back(BoundExprDesc{0, 1, 16, 0, 0});
+			const uint16_t n = run_sel(ctx, batch, p_true, out);
+			assert(n == 4 && out[0] == 0 && out[1] == 1 && out[2] == 2 && out[3] == 3);
+		}
+		{
+			ExprProgram p_false;
+			make_const_step(p_false, StepKind::CONST_UINT8, MakeStepOperand(16, LogicalType::Boolean()), 0);
+			p_false.exprs.push_back(BoundExprDesc{0, 1, 16, 0, 0});
+			assert(run_sel(ctx, batch, p_false, out) == 0);
+		}
+		{
+			ExprProgram p_null;
+			SerializedExprStep cn{};
+			cn.kind = StepKind::CONST_NULL;
+			cn.out = MakeStepOperand(16, LogicalType::Boolean());
+			p_null.AppendStep(cn);
+			p_null.exprs.push_back(BoundExprDesc{0, 1, 16, 0, 0});
+			assert(run_sel(ctx, batch, p_null, out) == 0);
+		}
+		{
+			/* Selective C0 followed by const NULL under partial_selection */
+			ExprProgram p_chain_null;
+			const uint16_t fn_gt = p_chain_null.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "gt", {LogicalType::Integer(), LogicalType::Integer()},
+				LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+			make_const_step(p_chain_null, StepKind::CONST_INT32, MakeStepOperand(16, LogicalType::Integer()), 0);
+			make_call(p_chain_null, fn_gt, {MakeStepOperand(2, LogicalType::Integer()), MakeStepOperand(16, LogicalType::Integer())},
+					  MakeStepOperand(17, LogicalType::Boolean()), KernelBindData::Cmp(CmpKind::GT));
+			p_chain_null.exprs.push_back(BoundExprDesc{0, 2, 17, 0, 0});
+			SerializedExprStep cn{};
+			cn.kind = StepKind::CONST_NULL;
+			cn.out = MakeStepOperand(18, LogicalType::Boolean());
+			p_chain_null.AppendStep(cn);
+			p_chain_null.exprs.push_back(BoundExprDesc{2, 1, 18, 0, 0});
+			assert(run_sel(ctx, batch, p_chain_null, out) == 0);
+		}
 	}
 }
 
@@ -2493,6 +3298,10 @@ main()
 	TestPhase1BFlatStringWriterAndRealOverflow();
 	TestPhase1B2ValidityMaskKernels();
 	TestPhase1B3NativeBanksAndInt128();
+	TestPhase1C_T4_F5_F1();
+	TestPhase1C_E2();
+	TestPhase1C_F3();
+	TestPhase1C_E1();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

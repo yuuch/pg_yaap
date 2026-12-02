@@ -23,9 +23,9 @@ extern bool pg_yaap_hash_join_partition_probe;
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/execution_slots.hpp"
-#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/meta_pipeline.hpp"
 #include "parallel/pipeline/pipeline.hpp"
+#include "parallel/pipeline/pipeline_expr_eval.hpp"
 #include "parallel/pipeline/physical_hash_join_combine.hpp"
 #include "parallel/pipeline/physical_hash_join_fast_probe.hpp"
 #include "parallel/pipeline/physical_seq_scan.hpp"
@@ -1432,201 +1432,12 @@ ReadPromotedFilterInt64FromBuild(const HashJoinFilterInputDesc &input,
 	}
 }
 
-static FilterExprDesc *
-ResolveFilterExprs(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterExprDesc *>(dsa_get_address(dsa, dp));
-}
-
-static FilterStep *
-ResolveFilterSteps(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterStep *>(dsa_get_address(dsa, dp));
-}
-
 static HashJoinFilterInputDesc *
 ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
 {
 	if (!DsaPointerIsValid(dp))
 		return nullptr;
 	return static_cast<HashJoinFilterInputDesc *>(dsa_get_address(dsa, dp));
-}
-
-struct SimpleJoinFilterInputRef {
-	const HashJoinFilterInputDesc *input = nullptr;
-	const TdcColumnDesc *right_col = nullptr;
-};
-
-struct SimpleJoinFilterSpec {
-	bool valid = false;
-	FilterStepOp op = FilterStepOp::BOOL_NOT;
-	QualOp cmp_op = QualOp::EQ;
-	SimpleJoinFilterInputRef left;
-	SimpleJoinFilterInputRef right;
-};
-
-static inline bool
-IsSimpleInt32JoinFilterInput(const HashJoinFilterInputDesc &input)
-{
-	return input.storage_phys == input.source_phys &&
-		yaap::core::CanonicalBankType(input.storage_phys) == yaap::core::PhysicalType::INT32;
-}
-
-static inline bool
-IsSimpleInt64JoinFilterInput(const HashJoinFilterInputDesc &input)
-{
-	return input.storage_phys == input.source_phys &&
-		input.is_decimal() == input.source_is_decimal() &&
-		yaap::core::CanonicalBankType(input.storage_phys) == yaap::core::PhysicalType::INT64;
-}
-
-static bool
-TryBuildSimpleJoinFilterSpec(const HashJoinFilterInputDesc *inputs,
-							   uint16_t n_inputs,
-							   const FilterExprDesc *exprs,
-							   uint16_t n_exprs,
-							   const FilterStep *steps,
-							   uint16_t n_steps,
-							   const TupleDataLayout *build_layout,
-							   SimpleJoinFilterSpec &out)
-{
-	out = {};
-	if (inputs == nullptr || exprs == nullptr || steps == nullptr || build_layout == nullptr ||
-		n_exprs != 1 || n_steps != 1)
-		return false;
-
-	const FilterExprDesc &expr = exprs[0];
-	const FilterStep &step = steps[0];
-	if (expr.first_step_idx != 0 || expr.n_steps != 1 ||
-		step.out_bool_reg != expr.output_bool_reg ||
-		step.left_idx >= n_inputs || step.right_idx >= n_inputs ||
-		inputs[step.left_idx].side == inputs[step.right_idx].side)
-		return false;
-
-	const HashJoinFilterInputDesc &left_input = inputs[step.left_idx];
-	const HashJoinFilterInputDesc &right_input = inputs[step.right_idx];
-	if (step.op == FilterStepOp::INT32_CMP_VAR)
-	{
-		if (!IsSimpleInt32JoinFilterInput(left_input) ||
-			!IsSimpleInt32JoinFilterInput(right_input))
-			return false;
-	}
-	else if (step.op == FilterStepOp::INT64_CMP_VAR)
-	{
-		if (!IsSimpleInt64JoinFilterInput(left_input) ||
-			!IsSimpleInt64JoinFilterInput(right_input))
-			return false;
-		if (left_input.is_decimal() && right_input.is_decimal() &&
-			left_input.numeric_scale != right_input.numeric_scale)
-			return false;
-	}
-	else
-		return false;
-
-	out.op = step.op;
-	out.cmp_op = step.cmp_op;
-	out.left.input = &left_input;
-	out.right.input = &right_input;
-	if (left_input.side == HashJoinOutputSide::RIGHT)
-	{
-		out.left.right_col = FindRightColumnBySlotAndKind(build_layout,
-			left_input.input_chunk_slot,
-			left_input.source_phys);
-		if (out.left.right_col == nullptr)
-			return false;
-	}
-	if (right_input.side == HashJoinOutputSide::RIGHT)
-	{
-		out.right.right_col = FindRightColumnBySlotAndKind(build_layout,
-			right_input.input_chunk_slot,
-			right_input.source_phys);
-		if (out.right.right_col == nullptr)
-			return false;
-	}
-	if (build_layout != nullptr && build_layout->validity_width > 0)
-		return false;
-	out.valid = true;
-	return true;
-}
-
-static inline int32_t
-ReadSimpleJoinFilterInt32(const SimpleJoinFilterInputRef &input,
-						  const PipelineChunk &probe_chunk,
-						  uint16_t probe_row_idx,
-						  const uint8_t *build_row)
-{
-	if (input.input == nullptr)
-		elog(ERROR, "pg_yaap: simple hash join filter input missing");
-	if (input.input->side == HashJoinOutputSide::LEFT)
-		return probe_chunk.get_int32(input.input->input_chunk_slot, probe_row_idx);
-	if (build_row == nullptr || input.right_col == nullptr)
-		elog(ERROR, "pg_yaap: simple hash join filter build input missing");
-	int32_t value = 0;
-	std::memcpy(&value, build_row + input.right_col->offset, sizeof(value));
-	return value;
-}
-
-static inline int64_t
-ReadSimpleJoinFilterInt64(const SimpleJoinFilterInputRef &input,
-						  const PipelineChunk &probe_chunk,
-						  uint16_t probe_row_idx,
-						  const uint8_t *build_row)
-{
-	if (input.input == nullptr)
-		elog(ERROR, "pg_yaap: simple hash join filter input missing");
-	if (input.input->side == HashJoinOutputSide::LEFT)
-		return probe_chunk.get_int64(input.input->input_chunk_slot, probe_row_idx);
-	if (build_row == nullptr || input.right_col == nullptr)
-		elog(ERROR, "pg_yaap: simple hash join filter build input missing");
-	int64_t value = 0;
-	std::memcpy(&value, build_row + input.right_col->offset, sizeof(value));
-	return value;
-}
-
-static inline bool
-EvaluateSimpleJoinFilter(const SimpleJoinFilterSpec &spec,
-						 const PipelineChunk &probe_chunk,
-						 uint16_t probe_row_idx,
-						 const uint8_t *build_row)
-{
-	if (!spec.valid)
-		return false;
-	if (spec.left.input->side == HashJoinOutputSide::LEFT &&
-		probe_chunk.is_null(spec.left.input->input_chunk_slot, probe_row_idx))
-		return false;
-	if (spec.right.input->side == HashJoinOutputSide::LEFT &&
-		probe_chunk.is_null(spec.right.input->input_chunk_slot, probe_row_idx))
-		return false;
-	if (spec.op == FilterStepOp::INT32_CMP_VAR)
-	{
-		const int32_t l = ReadSimpleJoinFilterInt32(spec.left, probe_chunk, probe_row_idx, build_row);
-		const int32_t r = ReadSimpleJoinFilterInt32(spec.right, probe_chunk, probe_row_idx, build_row);
-		switch (spec.cmp_op)
-		{
-			case QualOp::LE: return l <= r;
-			case QualOp::LT: return l <  r;
-			case QualOp::EQ: return l == r;
-			case QualOp::GE: return l >= r;
-			case QualOp::GT: return l >  r;
-			case QualOp::NE: return l != r;
-		}
-	}
-	const int64_t l = ReadSimpleJoinFilterInt64(spec.left, probe_chunk, probe_row_idx, build_row);
-	const int64_t r = ReadSimpleJoinFilterInt64(spec.right, probe_chunk, probe_row_idx, build_row);
-	switch (spec.cmp_op)
-	{
-		case QualOp::LE: return l <= r;
-		case QualOp::LT: return l <  r;
-		case QualOp::EQ: return l == r;
-		case QualOp::GE: return l >= r;
-		case QualOp::GT: return l >  r;
-		case QualOp::NE: return l != r;
-	}
-	return false;
 }
 
 static inline void
@@ -1787,13 +1598,10 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 }
 
 static inline bool
-EvaluateJoinFilter(const HashJoinFilterInputDesc *inputs,
+EvaluateJoinFilter(ExecCtx &ctx,
+			   const HashJoinFilterInputDesc *inputs,
 			   uint16_t n_inputs,
-			   const FilterExprDesc *exprs,
-			   uint16_t n_exprs,
-			   const FilterStep *steps,
-			   uint16_t n_steps,
-			   const char *string_consts,
+			   ExprEvalScratchState &filter_eval,
 			   const PipelineChunk &probe_chunk,
 			   uint16_t probe_row_idx,
 			   const TupleDataLayout *build_layout,
@@ -1801,24 +1609,26 @@ EvaluateJoinFilter(const HashJoinFilterInputDesc *inputs,
 			   const uint8_t *build_row,
 			   DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk)
 {
-	if (n_inputs == 0 || n_exprs == 0 || n_steps == 0)
+	if (filter_eval.local_program.exprs.empty())
 		return true;
-	PopulateJoinFilterChunk(inputs,
-		n_inputs,
-		probe_chunk,
-		probe_row_idx,
-		build_layout,
-		build_rows,
-		build_row,
-		filter_chunk);
-	return EvalJoinFilterProgramAtRow0(inputs,
-		n_inputs,
-		exprs,
-		n_exprs,
-		steps,
-		n_steps,
-		string_consts,
-		filter_chunk);
+	if (n_inputs > 0)
+	{
+		PopulateJoinFilterChunk(inputs,
+			n_inputs,
+			probe_chunk,
+			probe_row_idx,
+			build_layout,
+			build_rows,
+			build_row,
+			filter_chunk);
+	}
+	else
+	{
+		filter_chunk.reset_lightweight();
+		filter_chunk.count = 1;
+	}
+	uint16_t selected[1];
+	return EvalExprProgramSelect(ctx, filter_chunk, filter_eval, selected) > 0;
 }
 
 class HashJoinOperatorState final : public OperatorState {
@@ -1838,6 +1648,8 @@ public:
 	std::vector<uint32_t> cached_segment_caps;
 	HashJoinProbeCursorState cursor;
 	HashJoinFastProbeState fast_probe;
+	ExprEvalScratchState filter_eval{};
+	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_order{};
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_hashes{};
 };
@@ -1954,18 +1766,15 @@ InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 		: (join.desc() != nullptr ? join.desc()->body.hash_join.right_key_layout : InvalidDsaPointer));
 	const uint16_t output_count = join.output_column_count() > 0 ? join.output_column_count()
 		: (join.desc() != nullptr ? join.desc()->body.hash_join.output_column_count : 0);
-	const uint16_t resolved_n_filter_inputs = join.n_filter_inputs() > 0 ? join.n_filter_inputs()
-		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_inputs : 0);
-	const uint16_t resolved_n_filter_exprs = join.n_filter_exprs() > 0 ? join.n_filter_exprs()
-		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_exprs : 0);
-	const uint16_t resolved_n_filter_steps = join.n_filter_steps() > 0 ? join.n_filter_steps()
-		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_steps : 0);
+	const auto filter_program_desc = (join.filter_program_desc().n_exprs > 0)
+		? join.filter_program_desc()
+		: (join.desc() != nullptr ? join.desc()->body.hash_join.filter_program : SerializedExprProgramDesc{});
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
 		elog(ERROR, "pg_yaap: hash join output state metadata is incomplete");
 	InitializeHashJoinFastProbeState(state.fast_probe, output_columns, output_count,
 		build_row_layout, probe_layout, build_key_layout, join_mode,
-		resolved_n_filter_inputs, resolved_n_filter_exprs, resolved_n_filter_steps);
+		filter_program_desc.n_exprs > 0);
 }
 
 } // namespace
@@ -2181,10 +1990,9 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
 	const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
 		(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
-	const uint16_t n_filter_exprs = n_filter_exprs_ > 0 ? n_filter_exprs_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_exprs : 0);
-	const uint16_t n_filter_steps = n_filter_steps_ > 0 ? n_filter_steps_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_steps : 0);
+	const SerializedExprProgramDesc filter_program_desc = (filter_program_desc_.n_exprs > 0)
+		? filter_program_desc_
+		: (desc_ != nullptr ? desc_->body.hash_join.filter_program : SerializedExprProgramDesc{});
 	const bool can_share_local_payload =
 		(join_mode == HashJoinMatchMode::ANTI ||
 		 join_mode == HashJoinMatchMode::SEMI) &&
@@ -2192,8 +2000,7 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	const bool payload_rows_unused =
 		can_share_local_payload &&
 		n_filter_inputs == 0 &&
-		n_filter_exprs == 0 &&
-		n_filter_steps == 0;
+		filter_program_desc.n_exprs == 0;
 	payload->build_rows_use_keys =
 		LayoutsEqual(build_key_layout, build_layout) ||
 		payload_rows_unused;
@@ -4362,33 +4169,19 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const auto *filter_inputs = DsaPointerIsValid(filter_inputs_dp_)
 		? ResolveFilterInputs(ctx.dsa, filter_inputs_dp_)
 		: (desc_ != nullptr ? ResolveFilterInputs(ctx.dsa, desc_->body.hash_join.filter_inputs) : nullptr);
-	const auto *filter_exprs = DsaPointerIsValid(filter_exprs_dp_)
-		? ResolveFilterExprs(ctx.dsa, filter_exprs_dp_)
-		: (desc_ != nullptr ? ResolveFilterExprs(ctx.dsa, desc_->body.hash_join.filter_exprs) : nullptr);
-	const auto *filter_steps = DsaPointerIsValid(filter_steps_dp_)
-		? ResolveFilterSteps(ctx.dsa, filter_steps_dp_)
-		: (desc_ != nullptr ? ResolveFilterSteps(ctx.dsa, desc_->body.hash_join.filter_steps) : nullptr);
-	const char *filter_string_consts = DsaPointerIsValid(filter_string_consts_dp_)
-		? static_cast<const char *>(dsa_get_address(ctx.dsa, filter_string_consts_dp_))
-		: (desc_ != nullptr && DsaPointerIsValid(desc_->body.hash_join.filter_string_consts)
-			? static_cast<const char *>(dsa_get_address(ctx.dsa, desc_->body.hash_join.filter_string_consts))
-			: nullptr);
 	uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
 		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
 	const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
 		(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
-	const uint16_t n_filter_exprs = n_filter_exprs_ > 0 ? n_filter_exprs_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_exprs : 0);
-	const uint16_t n_filter_steps = n_filter_steps_ > 0 ? n_filter_steps_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_steps : 0);
+	const SerializedExprProgramDesc filter_program_desc = (filter_program_desc_.n_exprs > 0)
+		? filter_program_desc_
+		: (desc_ != nullptr ? desc_->body.hash_join.filter_program : SerializedExprProgramDesc{});
 	const HashJoinMatchMode join_mode = desc_ != nullptr ? desc_->body.hash_join.join_mode : join_mode_;
 	if (HashJoinScansBuildResults(join_mode) && batch == nullptr)
 		elog(ERROR, "pg_yaap: build-output hash join requires the partitioned probe path");
 	if (output_columns == nullptr || output_column_count == 0)
 		elog(ERROR, "pg_yaap: hash join probe missing output column mapping");
-	if ((n_filter_inputs > 0 && filter_inputs == nullptr) ||
-		(n_filter_exprs > 0 && filter_exprs == nullptr) ||
-		(n_filter_steps > 0 && filter_steps == nullptr))
+	if (n_filter_inputs > 0 && filter_inputs == nullptr)
 		elog(ERROR, "pg_yaap: hash join probe missing residual join filter metadata");
 	if (batch == nullptr && !partitioned_build && (!DsaPointerIsValid(payload->hash_table_dp) ||
 		!DsaPointerIsValid(payload->hash_links_dp) ||
@@ -4521,23 +4314,18 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool mark_filter_not = join_mode == HashJoinMatchMode::MARK_FILTER_NOT;
 	const bool null_keys_match = null_keys_match_ ||
 		(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
-	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk_holder;
-	const bool has_join_filter = n_filter_inputs > 0 && n_filter_exprs > 0 && n_filter_steps > 0;
-	SimpleJoinFilterSpec simple_join_filter;
-	const bool has_simple_join_filter =
-		has_join_filter &&
-		TryBuildSimpleJoinFilterSpec(filter_inputs,
-			n_filter_inputs,
-			filter_exprs,
-			n_filter_exprs,
-			filter_steps,
-			n_filter_steps,
-			build_row_layout,
-			simple_join_filter);
+	const bool has_join_filter = (filter_program_desc.n_exprs > 0);
 	const bool needs_build_row =
-		has_join_filter || OutputColumnsReferenceRight(output_columns, output_column_count);
-	if (has_join_filter && !has_simple_join_filter)
-		filter_chunk_holder = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+		(has_join_filter && n_filter_inputs > 0) ||
+		OutputColumnsReferenceRight(output_columns, output_column_count);
+	if (has_join_filter && !op_state.filter_eval.initialized)
+	{
+		const yaap::core::ExprProgram prog =
+			DeserializeExprProgram(ctx.dsa, filter_program_desc);
+		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		op_state.filter_eval.Init(parent, prog);
+		op_state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+	}
 	out.reset();
 	uint32_t matched_rows = 0;
 
@@ -4839,29 +4627,16 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						ereport(ERROR, (errmsg("pg_yaap: hash join segmented payload row unavailable")));
 					if (has_join_filter)
 					{
-						if (has_simple_join_filter)
-						{
-							if (!EvaluateSimpleJoinFilter(simple_join_filter,
-									in,
-									probe_row_idx,
-									build_row))
-							{
-								continue;
-							}
-						}
-						else if (!EvaluateJoinFilter(filter_inputs,
-								 n_filter_inputs,
-								 filter_exprs,
-								 n_filter_exprs,
-								 filter_steps,
-								 n_filter_steps,
-								 filter_string_consts,
-								 in,
-								 probe_row_idx,
-								 build_row_layout,
-								 build_row_tdc,
-								 build_row,
-								 *filter_chunk_holder))
+						if (!EvaluateJoinFilter(ctx,
+								filter_inputs,
+								n_filter_inputs,
+								op_state.filter_eval,
+								in,
+								probe_row_idx,
+								build_row_layout,
+								build_row_tdc,
+								build_row,
+								*op_state.filter_chunk))
 						{
 							continue;
 						}

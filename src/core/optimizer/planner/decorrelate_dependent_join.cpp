@@ -109,10 +109,32 @@ std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
             auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
+            clone->return_type = conjunction->return_type;
             for (auto& child : conjunction->children) {
                 clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
             }
             return clone;
+        }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            auto clone = std::make_unique<BoundCaseExpression>(c->return_type);
+            clone->case_checks.reserve(c->case_checks.size());
+            for (auto& chk : c->case_checks) {
+                CaseCheck cc;
+                cc.when_expr = CloneExpressionWithBindingReplacements(chk.when_expr.get(), replacements);
+                cc.then_expr = CloneExpressionWithBindingReplacements(chk.then_expr.get(), replacements);
+                clone->case_checks.push_back(std::move(cc));
+            }
+            clone->else_expr = CloneExpressionWithBindingReplacements(c->else_expr.get(), replacements);
+            return clone;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            return std::make_unique<BoundCastExpression>(
+                CloneExpressionWithBindingReplacements(cast->child.get(), replacements),
+                cast->return_type,
+                cast->bound_fn,
+                cast->try_cast);
         }
         case ExpressionType::BOUND_SUBQUERY: {
             auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
@@ -1415,14 +1437,14 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
                     core::FunctionRegistry::Instance().MakeNativeBoundFunction(
                         core::NativeKernelId::kCoalesce,
                         "coalesce",
-                        {count_type.id, count_type.id},
-                        count_type.id),
+                        {count_type, count_type},
+                        count_type),
                     count_type);
                 coalesce->children.push_back(std::move(expr));
-                auto zero_c = std::make_unique<BoundConstantExpression>("0", false, count_type);
-                zero_c->has_int64_value = true;
-                zero_c->int64_value = 0;
-                coalesce->children.push_back(std::move(zero_c));
+                core::Value zero_val = core::Value::FromText(count_type, "0", false);
+                zero_val.SetInt64(0);
+                coalesce->children.push_back(
+                    std::make_unique<BoundConstantExpression>(std::move(zero_val)));
                 expr = std::move(coalesce);
             }
             return;
@@ -1447,6 +1469,22 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
                 for (auto& ch : conj->children) {
                     self(self, ch);
                 }
+                break;
+            }
+            case ExpressionType::BOUND_CASE: {
+                auto* c = static_cast<BoundCaseExpression*>(expr.get());
+                for (auto& chk : c->case_checks) {
+                    self(self, chk.when_expr);
+                    self(self, chk.then_expr);
+                }
+                if (c->else_expr) {
+                    self(self, c->else_expr);
+                }
+                break;
+            }
+            case ExpressionType::BOUND_CAST: {
+                auto* cast = static_cast<BoundCastExpression*>(expr.get());
+                self(self, cast->child);
                 break;
             }
             default:

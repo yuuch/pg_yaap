@@ -58,7 +58,7 @@ UnaryExecuteViews(EvalCtx &ctx,
 {
 	EvalBatchArena &arena = *batch.arena;
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -124,7 +124,7 @@ UnaryExecuteViews(EvalCtx &ctx,
 				ov->set_row_null(row, is_n);
 			});
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -152,7 +152,7 @@ UnaryExecuteViews(EvalCtx &ctx,
 			ov->set_valid(row);
 		});
 	}
-	else if (ctx.active_rows_override == nullptr)
+	else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 	{
 		ov->set_all_valid();
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -192,7 +192,7 @@ UnaryExecuteChecked(EvalCtx &ctx,
 	EvalBatchArena &arena = *batch.arena;
 	const InputView<In> in = ExtractInputView<In>(arena, in_op, batch.physical_count);
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -269,7 +269,7 @@ UnaryExecuteChecked(EvalCtx &ctx,
 			ov->set_valid(row);
 		});
 	}
-	else if (ctx.active_rows_override == nullptr)
+	else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 	{
 		ov->set_all_valid();
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {

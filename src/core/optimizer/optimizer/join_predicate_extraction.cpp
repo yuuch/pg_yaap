@@ -11,52 +11,7 @@ namespace yaap {
 namespace {
 
 std::string ExpressionFingerprint(Expression* expression) {
-    if (!expression) {
-        return "<null>";
-    }
-
-    std::stringstream ss;
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            ss << "col:" << column->binding.table_index.index << "."
-               << column->binding.column_index.index;
-            break;
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            ss << "const:" << (constant->is_null ? "NULL" : constant->value);
-            break;
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            ss << "fn:" << function->function_name << "(";
-            for (size_t i = 0; i < function->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(function->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-            for (size_t i = 0; i < conjunction->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(conjunction->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        default:
-            ss << "opaque";
-            break;
-    }
-    return ss.str();
+    return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
 
 void ExtractAndConjuncts(std::unique_ptr<Expression> expression,

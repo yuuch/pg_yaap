@@ -14,9 +14,9 @@ extern "C" {
 
 #include <memory>
 
-#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
+#include "parallel/pipeline/pipeline_expr_eval.hpp"
 #include "parallel/pipeline/physical_seq_scan_read_stream.hpp"
 #include "core/data_chunk.hpp"
 #include "core/data_chunk_deform.hpp"
@@ -56,9 +56,6 @@ public:
 	bool            descriptor_cache_ready = false;
 	SchemaDescriptor *out_schema_cache = nullptr;
 	FilterInputDesc *filter_inputs_cache = nullptr;
-	FilterExprDesc  *filter_exprs_cache = nullptr;
-	FilterStep      *filter_steps_cache = nullptr;
-	const char      *filter_string_consts_cache = nullptr;
 	SeqScanReadStreamState read_stream_state{};
 
 	struct ActiveRuntimeFilter {
@@ -99,7 +96,7 @@ public:
 	 * clauses in a tiny fixed array, so we cache the per-clause dst columns once
 	 * during build and then reuse them for every tuple. */
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk;
-	FilterEvalWorkspace                    filter_eval_ws{};
+	ExprEvalScratchState                   filter_eval{};
 	JitContext                            *proj_jit_context = nullptr;
 	JitDeformFunc                          proj_jit_func = nullptr;
 	JitDeformBatchFunc                     proj_jit_batch_func = nullptr;
@@ -109,7 +106,7 @@ public:
 
 	/* Adaptive single-pass deform: when filter survival rate >= 60% after
 	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
-	 * one JIT deformer pass into `out`, run EvalFilterProgramVectorized once per
+	 * one JIT deformer pass into `out`, run EvalExprProgramSelect once per
 	 * chunk, and emit a lazy SelectionVector (`out.sel`) instead of two-pass
 	 * deform. */
 	struct SinglePassExtraBinding {
@@ -122,7 +119,7 @@ public:
 	bool                                   use_single_pass_deform = false;
 	DeformProgram                          single_pass_deform_program{};
 	std::unique_ptr<DataChunkDeformer>     single_pass_deformer;
-	FilterInputDesc                        single_pass_filter_inputs[FILTER_MAX_INPUTS]{};
+	ExprEvalScratchState                   single_pass_filter_eval{};
 	SinglePassExtraBinding                 single_pass_extra_bindings[FILTER_MAX_INPUTS]{};
 	uint16_t                               single_pass_extra_count = 0;
 	JitContext                            *single_pass_jit_context = nullptr;
@@ -175,14 +172,8 @@ public:
 	                dsa_pointer input_schema_dp,
 	                dsa_pointer output_schema_dp,
 	                dsa_pointer filter_inputs_dp,
-	                dsa_pointer filter_exprs_dp,
-	                dsa_pointer filter_steps_dp,
-	                dsa_pointer filter_string_consts_dp,
 	                uint16_t n_filter_inputs,
-	                uint16_t n_filter_exprs,
-	                uint16_t n_filter_steps,
-	                uint16_t filter_bool_regs,
-	                uint32_t filter_string_const_bytes,
+	                SerializedExprProgramDesc filter_program_desc,
 	                dsa_pointer shared_payload_dp,
 	                OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::SEQ_SCAN)
@@ -190,14 +181,8 @@ public:
 		, input_schema_dp_(input_schema_dp)
 		, output_schema_dp_(output_schema_dp)
 		, filter_inputs_dp_(filter_inputs_dp)
-		, filter_exprs_dp_(filter_exprs_dp)
-		, filter_steps_dp_(filter_steps_dp)
-		, filter_string_consts_dp_(filter_string_consts_dp)
 		, n_filter_inputs_(n_filter_inputs)
-		, n_filter_exprs_(n_filter_exprs)
-		, n_filter_steps_(n_filter_steps)
-		, filter_bool_regs_(filter_bool_regs)
-		, filter_string_const_bytes_(filter_string_const_bytes)
+		, filter_program_desc_(filter_program_desc)
 		, shared_payload_dp_(shared_payload_dp)
 		, desc_(desc)
 	{}
@@ -217,14 +202,8 @@ public:
 	dsa_pointer    input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer    output_schema_dp() const { return output_schema_dp_; }
 	dsa_pointer    filter_inputs_dp() const { return filter_inputs_dp_; }
-	dsa_pointer    filter_exprs_dp() const { return filter_exprs_dp_; }
-	dsa_pointer    filter_steps_dp() const { return filter_steps_dp_; }
-	dsa_pointer    filter_string_consts_dp() const { return filter_string_consts_dp_; }
 	uint16_t       n_filter_inputs() const { return n_filter_inputs_; }
-	uint16_t       n_filter_exprs() const { return n_filter_exprs_; }
-	uint16_t       n_filter_steps() const { return n_filter_steps_; }
-	uint16_t       filter_bool_regs() const { return filter_bool_regs_; }
-	uint32_t       filter_string_const_bytes() const { return filter_string_const_bytes_; }
+	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
 	dsa_pointer    shared_payload_dp() const { return shared_payload_dp_; }
 	uint8_t        n_runtime_filters() const { return n_runtime_filters_; }
 	SeqScanRuntimeFilterDesc runtime_filter(uint8_t idx) const {
@@ -241,19 +220,13 @@ public:
 	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
 
 private:
-	Oid          relid_;
-	dsa_pointer  input_schema_dp_;
-	dsa_pointer  output_schema_dp_;
-	dsa_pointer  filter_inputs_dp_;
-	dsa_pointer  filter_exprs_dp_;
-	dsa_pointer  filter_steps_dp_;
-	dsa_pointer  filter_string_consts_dp_;
-	uint16_t     n_filter_inputs_;
-	uint16_t     n_filter_exprs_;
-	uint16_t     n_filter_steps_;
-	uint16_t     filter_bool_regs_;
-	uint32_t     filter_string_const_bytes_;
-	dsa_pointer  shared_payload_dp_;
+	Oid                       relid_;
+	dsa_pointer               input_schema_dp_;
+	dsa_pointer               output_schema_dp_;
+	dsa_pointer               filter_inputs_dp_;
+	uint16_t                  n_filter_inputs_;
+	SerializedExprProgramDesc filter_program_desc_;
+	dsa_pointer               shared_payload_dp_;
 	SeqScanRuntimeFilterDesc runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t      n_runtime_filters_ = 0;
 	OpDescriptor *desc_;

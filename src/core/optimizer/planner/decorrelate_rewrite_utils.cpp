@@ -10,79 +10,6 @@ namespace yaap {
 
 namespace {
 
-std::string ExpressionFingerprint(Expression* expression) {
-    if (!expression) {
-        return "<null>";
-    }
-
-    std::stringstream ss;
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            ss << "col:" << column->binding.table_index.index << "."
-               << column->binding.column_index.index;
-            break;
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            ss << "const:" << (constant->is_null ? "NULL" : constant->value);
-            break;
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            ss << "fn:" << function->function_name << "(";
-            for (size_t i = 0; i < function->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(function->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg:" << aggregate->function_name << "(";
-            for (size_t i = 0; i < aggregate->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(aggregate->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-            for (size_t i = 0; i < conjunction->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(conjunction->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            ss << "subquery:" << subquery->sublink_name << "(";
-            for (size_t i = 0; i < subquery->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(subquery->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        default:
-            ss << "opaque";
-            break;
-    }
-    return ss.str();
-}
-
 bool IsEqualityFunction(Expression* expression) {
     if (!expression || expression->type != ExpressionType::BOUND_FUNCTION) {
         return false;
@@ -109,7 +36,7 @@ bool ExpressionReferencesOnlyAllowedTables(Expression* expression, const std::se
 }
 
 std::string DecorrelatedExpressionFingerprint(Expression* expression) {
-    return ExpressionFingerprint(expression);
+    return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
 
 std::string DerivedDecorrelatedOutputName(Expression* expression, size_t index) {
@@ -143,11 +70,11 @@ bool ExtractDecorrelatedEquality(Expression* expression,
     }
 
     if (left_allowed) {
-        inner_expr = CloneExpressionTree(left);
-        outer_expr = CloneExpressionTree(right);
+        inner_expr = left ? left->Copy() : nullptr;
+        outer_expr = right ? right->Copy() : nullptr;
     } else {
-        inner_expr = CloneExpressionTree(right);
-        outer_expr = CloneExpressionTree(left);
+        inner_expr = right ? right->Copy() : nullptr;
+        outer_expr = left ? left->Copy() : nullptr;
     }
     return inner_expr != nullptr && outer_expr != nullptr;
 }
@@ -157,7 +84,7 @@ std::vector<OrderByNode> CloneDecorrelatedOrders(const std::vector<OrderByNode>&
     result.reserve(orders.size());
     for (const auto& order : orders) {
         OrderByNode clone;
-        clone.expression = CloneExpressionTree(order.expression.get());
+        clone.expression = order.expression ? order.expression->Copy() : nullptr;
         clone.ascending = order.ascending;
         clone.nulls_first = order.nulls_first;
         result.push_back(std::move(clone));
@@ -181,16 +108,16 @@ std::unique_ptr<Expression> BuildDecorrelatedLimitRowNumberFilter(Expression* li
         std::unique_ptr<Expression> upper_bound;
         if (limit_offset) {
             upper_bound = MakeBoundBinaryArith(
-                "+", CloneExpressionTree(limit_count), CloneExpressionTree(limit_offset));
+                "+", limit_count->Copy(), limit_offset->Copy());
         } else {
-            upper_bound = CloneExpressionTree(limit_count);
+            upper_bound = limit_count->Copy();
         }
 
         condition = MakeBoundComparison("<=", make_rownum_ref(), std::move(upper_bound));
     }
 
     if (limit_offset) {
-        auto lower = MakeBoundComparison(">", make_rownum_ref(), CloneExpressionTree(limit_offset));
+        auto lower = MakeBoundComparison(">", make_rownum_ref(), limit_offset->Copy());
         if (condition) {
             auto conjunction = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
             conjunction->children.push_back(std::move(lower));
@@ -209,11 +136,11 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
                                            std::vector<std::unique_ptr<Expression>>& lifted_filters) {
     std::map<std::string, size_t> materialized_indexes;
     for (size_t i = 0; i < projection.expressions.size(); ++i) {
-        materialized_indexes.emplace(ExpressionFingerprint(projection.expressions[i].get()), i);
+        materialized_indexes.emplace(DecorrelatedExpressionFingerprint(projection.expressions[i].get()), i);
     }
 
     auto materialize_expression = [&](std::unique_ptr<Expression> inner_expr) -> std::unique_ptr<Expression> {
-        auto fingerprint = ExpressionFingerprint(inner_expr.get());
+        auto fingerprint = DecorrelatedExpressionFingerprint(inner_expr.get());
         auto it = materialized_indexes.find(fingerprint);
         size_t projection_index;
         std::string output_name;
@@ -262,11 +189,11 @@ bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
                                           std::vector<std::unique_ptr<Expression>>& lifted_filters) {
     std::map<std::string, size_t> group_indexes;
     for (size_t i = 0; i < aggregate.groups.size(); ++i) {
-        group_indexes.emplace(ExpressionFingerprint(aggregate.groups[i].get()), i);
+        group_indexes.emplace(DecorrelatedExpressionFingerprint(aggregate.groups[i].get()), i);
     }
 
     auto materialize_group = [&](std::unique_ptr<Expression> inner_expr) -> std::unique_ptr<Expression> {
-        auto fingerprint = ExpressionFingerprint(inner_expr.get());
+        auto fingerprint = DecorrelatedExpressionFingerprint(inner_expr.get());
         auto it = group_indexes.find(fingerprint);
         size_t group_index;
         std::string output_name;
@@ -315,14 +242,14 @@ bool AddCorrelatedKeysToDistinct(LogicalDistinct& distinct,
                                  const std::vector<std::unique_ptr<Expression>>& lifted_filters) {
     std::set<std::string> distinct_fingerprints;
     for (const auto& expression : distinct.expressions) {
-        distinct_fingerprints.insert(ExpressionFingerprint(expression.get()));
+        distinct_fingerprints.insert(DecorrelatedExpressionFingerprint(expression.get()));
     }
 
     for (const auto& expression : lifted_filters) {
         std::unique_ptr<Expression> inner_expr;
         std::unique_ptr<Expression> outer_expr;
         if (ExtractDecorrelatedEquality(expression.get(), allowed_tables, inner_expr, outer_expr)) {
-            auto fingerprint = ExpressionFingerprint(inner_expr.get());
+            auto fingerprint = DecorrelatedExpressionFingerprint(inner_expr.get());
             if (distinct_fingerprints.insert(fingerprint).second) {
                 distinct.expressions.push_back(std::move(inner_expr));
             }

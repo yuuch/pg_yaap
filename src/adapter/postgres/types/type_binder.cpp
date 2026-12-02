@@ -89,8 +89,10 @@ TypeBinder::TryBindType(uint32_t type_oid,
 		case FLOAT8OID:      lt = LogicalType::Double(); break;
 		case DATEOID:        lt = LogicalType::Date(); break;
 		case TIMEOID:        lt = LogicalType::Time(); break;
+		case TIMETZOID:      lt = LogicalType::Timetz(kCapPassThroughSafe); break;
 		case TIMESTAMPOID:   lt = LogicalType::Timestamp(); break;
 		case TIMESTAMPTZOID: lt = LogicalType::Timestamptz(); break;
+		case INTERVALOID:    lt = LogicalType::Interval(kCapPassThroughSafe); break;
 		case UUIDOID:        lt = LogicalType::Uuid(); break;
 		case BYTEAOID:       lt = LogicalType::Varbinary(); break;
 		case NUMERICOID:
@@ -100,6 +102,8 @@ TypeBinder::TryBindType(uint32_t type_oid,
 			if (!ExtractNumericPrecScale(peeled_typmod, prec, scale))
 				return false;
 			lt = LogicalType::Decimal(prec, scale);
+			if (peeled_typmod < VARHDRSZ)
+				lt.flags |= kFlagUnconstrainedDecimal;
 			break;
 		}
 		case TEXTOID:

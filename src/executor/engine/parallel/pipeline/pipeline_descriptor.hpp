@@ -160,45 +160,30 @@ struct SchemaDescriptor {
 	ColumnSchema columns[FLEXIBLE_ARRAY_MEMBER];
 };
 
-enum class QualOp : uint8_t {
-	LE = 0,
-	LT = 1,
-	EQ = 2,
-	GE = 3,
-	GT = 4,
-	NE = 5,
+struct SerializedExprProgramDesc {
+	dsa_pointer expr_descs = InvalidDsaPointer;
+	dsa_pointer steps = InvalidDsaPointer;
+	dsa_pointer extra_args = InvalidDsaPointer;
+	dsa_pointer const_bytes = InvalidDsaPointer;
+	dsa_pointer func_bindings = InvalidDsaPointer;
+	dsa_pointer host_func_blob = InvalidDsaPointer;
+	uint32_t    n_exprs = 0;
+	uint32_t    n_steps = 0;
+	uint32_t    n_extra_args = 0;
+	uint32_t    const_bytes_len = 0;
+	uint32_t    n_func_bindings = 0;
+	uint32_t    host_func_blob_len = 0;
 };
+
+static_assert(std::is_trivially_copyable_v<SerializedExprProgramDesc>,
+              "SerializedExprProgramDesc must remain POD for DSA placement");
+
+SerializedExprProgramDesc SerializeExprProgram(const yaap::core::ExprProgram &program,
+                                               dsa_area *dsa);
+yaap::core::ExprProgram DeserializeExprProgram(dsa_area *dsa,
+                                               const SerializedExprProgramDesc &desc);
 
 static constexpr uint16_t FILTER_MAX_INPUTS = 16;
-static constexpr uint16_t FILTER_MAX_STEPS = 64;
-static constexpr uint16_t FILTER_MAX_BOOL_REGS = 64;
-
-enum class FilterStepOp : uint8_t {
-	INT32_CMP_CONST      = 0,
-	INT64_CMP_CONST      = 1,
-	STRING_EQ_CONST      = 2,
-	STRING_NE_CONST      = 3,
-	STRING_PREFIX_LIKE   = 4,
-	STRING_CONTAINS_LIKE = 5,
-	STRING_SQL_LIKE      = 6,
-	BOOL_AND             = 7,
-	BOOL_OR              = 8,
-	BOOL_NOT             = 9,
-	INT32_CMP_VAR        = 10,
-	INT64_CMP_VAR        = 11,
-	IS_NULL              = 12,
-	IS_NOT_NULL          = 13,
-	UINT8_CMP_CONST      = 14,
-	UINT8_CMP_VAR        = 15,
-	INT16_CMP_CONST      = 16,
-	INT16_CMP_VAR        = 17,
-	UINT32_CMP_CONST     = 18,
-	UINT32_CMP_VAR       = 19,
-	FLOAT32_CMP_CONST    = 20,
-	FLOAT32_CMP_VAR      = 21,
-	FLOAT64_CMP_CONST    = 22,
-	FLOAT64_CMP_VAR      = 23,
-};
 
 enum FilterInputFlags : uint8_t {
 	kFilterInputFlagNone                 = 0,
@@ -234,36 +219,9 @@ struct FilterInputDesc {
 	}
 };
 
-struct FilterExprDesc {
-	uint16_t first_step_idx;
-	uint16_t n_steps;
-	uint16_t output_bool_reg;
-	uint16_t _pad0;
-};
-
 struct FilterOpBody {
-	dsa_pointer input_schema;
-	dsa_pointer filter_inputs;
-	dsa_pointer filter_exprs;
-	dsa_pointer filter_steps;
-	dsa_pointer filter_string_consts;
-	uint16_t    n_filter_inputs;
-	uint16_t    n_filter_exprs;
-	uint16_t    n_filter_steps;
-	uint16_t    filter_bool_regs;
-	uint32_t    filter_string_const_bytes;
-};
-
-struct FilterStep {
-	FilterStepOp op;
-	QualOp       cmp_op;
-	uint16_t     left_idx;
-	uint16_t     right_idx;
-	uint16_t     out_bool_reg;
-	uint16_t     _pad0;
-	uint32_t     const_offset;
-	uint32_t     const_len;
-	uint64_t     const_value;
+	dsa_pointer               input_schema;
+	SerializedExprProgramDesc program;
 };
 
 /* -------------------------------------------------------------------------
@@ -273,20 +231,9 @@ struct FilterStep {
  * PipelineChunk slots via yaap::core::ExprExecutor.
  * ------------------------------------------------------------------------- */
 struct ProjectOpBody {
-	dsa_pointer input_schema;
-	dsa_pointer output_schema;
-	dsa_pointer expr_descs;
-	dsa_pointer steps;
-	dsa_pointer extra_args;
-	dsa_pointer const_bytes;
-	dsa_pointer func_bindings;
-	dsa_pointer host_func_blob;
-	uint16_t    n_exprs;
-	uint16_t    n_func_bindings;
-	uint32_t    n_steps;
-	uint32_t    n_extra_args;
-	uint32_t    const_bytes_len;
-	uint32_t    host_func_blob_len;
+	dsa_pointer               input_schema;
+	dsa_pointer               output_schema;
+	SerializedExprProgramDesc program;
 };
 
 enum class HashJoinOutputSide : uint8_t {
@@ -429,32 +376,27 @@ struct SeqScanRuntimeFilterDesc {
 };
 
 struct HashJoinOpBody {
-	dsa_pointer left_input_schema;
-	dsa_pointer right_input_schema;
-	dsa_pointer output_schema;
-	dsa_pointer left_key_layout;
-	dsa_pointer right_key_layout;
-	dsa_pointer left_payload_layout;
-	dsa_pointer right_payload_layout;
-	dsa_pointer output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
-	dsa_pointer filter_inputs; /* HashJoinFilterInputDesc[n_filter_inputs] */
-	dsa_pointer filter_exprs;  /* FilterExprDesc[n_filter_exprs] */
-	dsa_pointer filter_steps;  /* FilterStep[n_filter_steps] */
-	dsa_pointer filter_string_consts; /* char[filter_string_const_bytes] */
-	dsa_pointer shared_payload;
-	dsa_pointer probe_shared_payload;
-	dsa_pointer runtime_filter; /* optional HashJoinRuntimeFilter * */
-	uint16_t    n_left_keys;
-	uint16_t    n_right_keys;
-	uint16_t    output_column_count;
-	uint16_t    n_filter_inputs;
-	uint16_t    n_filter_exprs;
-	uint16_t    n_filter_steps;
-	uint16_t    filter_bool_regs;
-	HashJoinMatchMode join_mode;
-	uint8_t     null_keys_match;
-	uint32_t    filter_string_const_bytes;
-	uint32_t    max_rows;
+	dsa_pointer               left_input_schema;
+	dsa_pointer               right_input_schema;
+	dsa_pointer               output_schema;
+	dsa_pointer               left_key_layout;
+	dsa_pointer               right_key_layout;
+	dsa_pointer               left_payload_layout;
+	dsa_pointer               right_payload_layout;
+	dsa_pointer               output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
+	dsa_pointer               filter_inputs; /* HashJoinFilterInputDesc[n_filter_inputs] */
+	dsa_pointer               shared_payload;
+	dsa_pointer               probe_shared_payload;
+	dsa_pointer               runtime_filter; /* optional HashJoinRuntimeFilter * */
+	SerializedExprProgramDesc filter_program;
+	uint16_t                  n_left_keys;
+	uint16_t                  n_right_keys;
+	uint16_t                  output_column_count;
+	uint16_t                  n_filter_inputs;
+	HashJoinMatchMode         join_mode;
+	uint8_t                   null_keys_match;
+	uint16_t                  _pad0;
+	uint32_t                  max_rows;
 };
 
 struct CrossProductOpBody {
@@ -695,22 +637,16 @@ struct SortKeyDesc {
  * struct (HashAgg/Order use the latter, see comments at struct site).
  * ------------------------------------------------------------------------- */
 struct SeqScanOpBody {
-	Oid         relid;
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer output_schema;       /* SchemaDescriptor (may equal input_schema) */
-	dsa_pointer filter_inputs;       /* FilterInputDesc[n_filter_inputs] */
-	dsa_pointer filter_exprs;        /* FilterExprDesc[n_filter_exprs] */
-	dsa_pointer filter_steps;        /* FilterStep[n_filter_steps] */
-	dsa_pointer filter_string_consts; /* char[filter_string_const_bytes] */
-	dsa_pointer shared_payload;      /* SeqScanSharedPayload */
-	uint16_t    n_filter_inputs;
-	uint16_t    n_filter_exprs;
-	uint16_t    n_filter_steps;
-	uint16_t    filter_bool_regs;
-	uint32_t    filter_string_const_bytes;
-	SeqScanRuntimeFilterDesc runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
-	uint8_t     n_runtime_filters;
-	uint8_t     _rf_pad[7];
+	Oid                       relid;
+	dsa_pointer               input_schema;        /* SchemaDescriptor */
+	dsa_pointer               output_schema;       /* SchemaDescriptor (may equal input_schema) */
+	dsa_pointer               filter_inputs;       /* FilterInputDesc[n_filter_inputs] */
+	dsa_pointer               shared_payload;      /* SeqScanSharedPayload */
+	SerializedExprProgramDesc filter_program;
+	uint16_t                  n_filter_inputs;
+	uint8_t                   n_runtime_filters;
+	uint8_t                   _rf_pad[5];
+	SeqScanRuntimeFilterDesc  runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
 struct HashAggOpBody {

@@ -74,10 +74,6 @@ public:
 		yaap::core::TypeRegistry &reg,
 		bool force_cstring_return = false);
 
-	static yaap::AggregateKind ClassifyAggregate(
-		const std::string &agg_name,
-		bool is_star) noexcept;
-
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;
 };

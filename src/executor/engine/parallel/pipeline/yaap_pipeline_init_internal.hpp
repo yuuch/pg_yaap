@@ -50,6 +50,7 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 #include "parallel/pipeline/physical_top_n.hpp"
 #include "parallel/pipeline/physical_window.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
+#include "parallel/pipeline/pipeline_expr_eval.hpp"
 #include "parallel/pipeline/translator_internal.hpp"
 #include "parallel/pipeline/tuple_data_collection.hpp"
 
@@ -66,10 +67,13 @@ return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
 }
 
 using yaap::BoundAggregateExpression;
+using yaap::BoundCaseExpression;
+using yaap::BoundCastExpression;
 using yaap::BoundColumnRefExpression;
 using yaap::BoundConjunctionExpression;
 using yaap::BoundConstantExpression;
 using yaap::BoundFunctionExpression;
+using yaap::CaseCheck;
 using yaap::Expression;
 using yaap::ExpressionType;
 using yaap::PhysicalCrossProduct;
@@ -92,13 +96,13 @@ using yaap::SetOperationType;
 
 using pg_yaap::pipeline::AggFuncDesc;
 using pg_yaap::pipeline::ColumnSchema;
-using pg_yaap::pipeline::FilterExprDesc;
+using pg_yaap::pipeline::ExprEvalScratchState;
 using pg_yaap::pipeline::FilterInputDesc;
-using pg_yaap::pipeline::FilterStep;
-using pg_yaap::pipeline::FilterStepOp;
 using pg_yaap::pipeline::HashJoinFilterInputDesc;
 using pg_yaap::pipeline::HashJoinOutputColumnDesc;
 using pg_yaap::pipeline::HashJoinOutputSide;
+using pg_yaap::pipeline::SerializedExprProgramDesc;
+using pg_yaap::pipeline::SerializeExprProgram;
 using OutputSink = pg_yaap::pipeline::OutputSink;
 template <typename T>
 using PgVector = pg_yaap::PgVector<T>;
@@ -113,7 +117,6 @@ using PipelineProjection = pg_yaap::pipeline::PhysicalProjection;
 using PipelineSeqScan = pg_yaap::pipeline::PhysicalSeqScan;
 using PipelineTopN = pg_yaap::pipeline::PhysicalTopN;
 using PipelineWindow = pg_yaap::pipeline::PhysicalWindow;
-using pg_yaap::pipeline::QualOp;
 using pg_yaap::pipeline::SortKeyDesc;
 using pg_yaap::pipeline::TdcAggKind;
 using pg_yaap::pipeline::TupleDataCollection;
@@ -154,12 +157,15 @@ IsTransparentCastFunctionName(const std::string &function_name)
 }
 
 inline bool
-IsTransparentCastExprNode(const BoundFunctionExpression *func)
+IsTransparentCastSpec(const Expression *expr,
+					  const Expression *child_expr,
+					  yaap::core::NativeKernelId kid,
+					  bool allow_name_passthrough)
 {
-	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+	if (expr == nullptr || child_expr == nullptr)
 		return false;
-	const auto &src = func->children[0]->return_type;
-	const auto &dst = func->return_type;
+	const auto &src = child_expr->return_type;
+	const auto &dst = expr->return_type;
 	/* PG "char" (TINYINT) casts (i4tochar, chartoi4, text_char, char_text)
 	 * change signedness or octal-escape representation and are never transparent
 	 * across different LogicalTypeIds. */
@@ -167,11 +173,8 @@ IsTransparentCastExprNode(const BoundFunctionExpression *func)
 		 dst.id == yaap::core::LogicalTypeId::TINYINT) &&
 		src.id != dst.id)
 		return false;
-	if (IsTransparentCastFunctionName(func->function_name))
+	if (allow_name_passthrough)
 		return true;
-	if (func->function_name != "cast")
-		return false;
-	const auto kid = func->bound_fn.native_kernel_id;
 	switch (kid)
 	{
 		case yaap::core::NativeKernelId::kCastReinterpret:
@@ -185,8 +188,6 @@ IsTransparentCastExprNode(const BoundFunctionExpression *func)
 			return true;
 		case yaap::core::NativeKernelId::kCastIntToInt:
 		{
-			const auto &src = func->children[0]->return_type;
-			const auto &dst = func->return_type;
 			if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
 				dst.id == yaap::core::LogicalTypeId::BOOLEAN)
 				return false;
@@ -201,16 +202,50 @@ IsTransparentCastExprNode(const BoundFunctionExpression *func)
 	}
 }
 
+inline bool
+IsTransparentCastExprNode(const BoundFunctionExpression *func)
+{
+	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+		return false;
+	const bool by_name = IsTransparentCastFunctionName(func->function_name);
+	if (!by_name && func->function_name != "cast")
+		return false;
+	return IsTransparentCastSpec(func, func->children[0].get(), func->bound_fn.native_kernel_id, by_name);
+}
+
+inline bool
+IsTransparentCastExprNode(const BoundCastExpression *cast)
+{
+	if (cast == nullptr || cast->child == nullptr)
+		return false;
+	if (!cast->bound_fn.IsValid())
+	{
+		const auto &src = cast->child->return_type;
+		const auto &dst = cast->return_type;
+		return src.IsValid() && dst.IsValid() && src.id == dst.id;
+	}
+	return IsTransparentCastSpec(cast, cast->child.get(), cast->bound_fn.native_kernel_id, false);
+}
+
 inline const Expression *
 UnwrapTransparentCastExpr(const Expression *expr)
 {
-	while (true)
+	while (expr != nullptr)
 	{
+		if (expr->type == ExpressionType::BOUND_CAST)
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			if (!IsTransparentCastExprNode(cast))
+				return expr;
+			expr = cast->child.get();
+			continue;
+		}
 		const auto *func = dynamic_cast<const BoundFunctionExpression *>(expr);
 		if (!IsTransparentCastExprNode(func))
 			return expr;
 		expr = func->children[0].get();
 	}
+	return nullptr;
 }
 
 inline const BoundColumnRefExpression *
@@ -279,6 +314,9 @@ std::vector<yaap::core::LogicalType> agg_out_types;
 std::vector<yaap::core::PhysicalType> agg_input_phys;
 std::vector<yaap::core::PhysicalType> agg_output_phys;
 std::vector<uint8_t> agg_input_is_string;
+std::vector<uint16_t> agg_state_widths;
+std::vector<uint16_t> agg_state_aligns;
+std::vector<uint64_t> agg_hashes;
 std::vector<ColumnSchema> group_schemas;
 yaap::core::ExprProgram expr_program;
 std::vector<MaterializedOptExpr> materialized_exprs;
@@ -518,11 +556,12 @@ LookupPassthroughColumn(const ColumnRef &ref,
 						const std::vector<ColumnSchema> &schema,
 						const ColumnSchema *&out_col);
 
-bool
-IsComparisonName(const std::string &name);
+void
+CollectBoundColumnRefs(const Expression *expr,
+					   std::vector<const BoundColumnRefExpression *> &out);
 
 bool
-MapComparisonNameToQualOp(const std::string &name, QualOp &out);
+IsComparisonName(const std::string &name);
 
 bool
 TryParseUInt64(const std::string &text, uint64_t &out);
@@ -551,29 +590,6 @@ ScaleIntegralConstantToTargetScale(const BoundConstantExpression *constant, int8
 bool
 ScaleConstantToTargetScale(const BoundConstantExpression *constant, int8_t target_scale, int64_t &out_value);
 
-bool
-TryExtractShortStringConst(const BoundConstantExpression *constant, uint8_t &out_len, int64_t &out_value);
-
-bool
-StoreStringConstBytes(const BoundConstantExpression *constant,
-					  Oid type_oid,
-					  int32 typmod,
-					  std::vector<char> &pool,
-					  uint32_t &out_offset,
-					  uint32_t &out_len,
-					  uint64_t &out_inline_value);
-
-bool
-ExtractCharFilterConst(const BoundConstantExpression *constant, int32_t &out_value);
-
-bool
-TryExtractLikePattern(const BoundConstantExpression *constant,
-					  bool &out_prefix,
-					  std::string &out_match);
-
-bool
-EvaluateDateExpression(const Expression *expr, DateADT &out);
-
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys);
 
@@ -592,14 +608,6 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 						   uint16_t &out_idx);
 
 bool
-LookupOrAddScanFilterInputAs(const ColumnSchema &col,
-							 yaap::core::PhysicalType target_phys,
-							 bool target_is_decimal,
-							 uint8_t target_numeric_scale,
-							 std::vector<FilterInputDesc> &inputs,
-							 uint16_t &out_idx);
-
-bool
 LookupOrAddJoinFilterInput(const ColumnRef &ref,
 						  const std::vector<ColumnRef> &left_cols,
 						  const std::vector<ColumnSchema> &left_schema,
@@ -608,130 +616,6 @@ LookupOrAddJoinFilterInput(const ColumnRef &ref,
 						  std::vector<HashJoinFilterInputDesc> &inputs,
 						  uint16_t &out_idx,
 						  const ColumnSchema *&out_col);
-
-bool
-LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
-							 const std::vector<ColumnRef> &left_cols,
-							 const std::vector<ColumnSchema> &left_schema,
-							 const std::vector<ColumnRef> &right_cols,
-							 const std::vector<ColumnSchema> &right_schema,
-							 yaap::core::PhysicalType target_phys,
-							 bool target_is_decimal,
-							 uint8_t target_numeric_scale,
-							 std::vector<HashJoinFilterInputDesc> &inputs,
-							 uint16_t &out_idx,
-							 const ColumnSchema *&out_col);
-
-bool
-AppendFilterExpr(std::vector<FilterExprDesc> &exprs,
-				 const std::vector<FilterStep> &steps,
-				 size_t first_step_idx,
-				 uint16_t out_bool_reg);
-
-bool
-LowerScanFilterBoolExpr(const Expression *expr,
-						const std::vector<ColumnRef> &cols,
-						const std::vector<ColumnSchema> &schema,
-						std::vector<FilterInputDesc> &inputs,
-						std::vector<FilterStep> &steps,
-						std::vector<char> &string_consts,
-						uint16_t &next_bool_reg,
-						uint16_t &out_bool_reg);
-
-bool
-LowerJoinFilterBoolExpr(const Expression *expr,
-						const PhysicalOperator *left_source_op,
-						const PhysicalOperator *right_source_op,
-						const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
-						const std::vector<ColumnRef> &left_cols,
-						const std::vector<ColumnSchema> &left_schema,
-						const std::vector<yaap::PhysicalOperator::OutputColumn> *right_outputs,
-						const std::vector<ColumnRef> &right_cols,
-						const std::vector<ColumnSchema> &right_schema,
-						std::vector<HashJoinFilterInputDesc> &inputs,
-						std::vector<FilterStep> &steps,
-						std::vector<char> &string_consts,
-						uint16_t &next_bool_reg,
-						uint16_t &out_bool_reg);
-
-bool
-LowerScanFilterCompare(const BoundFunctionExpression *func,
-					   const std::vector<yaap::PhysicalOperator::OutputColumn> *outputs,
-					   const std::vector<ColumnRef> &cols,
-					   const std::vector<ColumnSchema> &schema,
-					   std::vector<FilterInputDesc> &inputs,
-					   std::vector<FilterStep> &steps,
-					   std::vector<char> &string_consts,
-					   uint16_t &next_bool_reg,
-					   uint16_t &out_bool_reg);
-
-bool
-LowerScanFilterBoolExpr(const Expression *expr,
-						const std::vector<ColumnRef> &cols,
-						const std::vector<ColumnSchema> &schema,
-						std::vector<FilterInputDesc> &inputs,
-						std::vector<FilterStep> &steps,
-						std::vector<char> &string_consts,
-						uint16_t &next_bool_reg,
-						uint16_t &out_bool_reg);
-
-bool
-LowerJoinFilterCompare(const BoundFunctionExpression *func,
-					   const PhysicalOperator *left_source_op,
-					   const PhysicalOperator *right_source_op,
-					   const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
-					   const std::vector<ColumnRef> &left_cols,
-					   const std::vector<ColumnSchema> &left_schema,
-					   const std::vector<yaap::PhysicalOperator::OutputColumn> *right_outputs,
-					   const std::vector<ColumnRef> &right_cols,
-					   const std::vector<ColumnSchema> &right_schema,
-					   std::vector<HashJoinFilterInputDesc> &inputs,
-					   std::vector<FilterStep> &steps,
-					   std::vector<char> &string_consts,
-					   uint16_t &next_bool_reg,
-					   uint16_t &out_bool_reg);
-
-bool
-LowerJoinFilterBoolExpr(const Expression *expr,
-						const PhysicalOperator *left_source_op,
-						const PhysicalOperator *right_source_op,
-						const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
-						const std::vector<ColumnRef> &left_cols,
-						const std::vector<ColumnSchema> &left_schema,
-						const std::vector<yaap::PhysicalOperator::OutputColumn> *right_outputs,
-						const std::vector<ColumnRef> &right_cols,
-						const std::vector<ColumnSchema> &right_schema,
-						std::vector<HashJoinFilterInputDesc> &inputs,
-						std::vector<FilterStep> &steps,
-						std::vector<char> &string_consts,
-						uint16_t &next_bool_reg,
-						uint16_t &out_bool_reg);
-
-bool
-LowerScanFilters(const std::vector<Expression *> &filters,
-				 const std::vector<yaap::PhysicalOperator::OutputColumn> *outputs,
-				 const std::vector<ColumnRef> &cols,
-				 const std::vector<ColumnSchema> &schema,
-				 std::vector<FilterInputDesc> &inputs,
-				 std::vector<FilterExprDesc> &exprs,
-				 std::vector<FilterStep> &steps,
-				 std::vector<char> &string_consts);
-
-bool
-LowerJoinFilters(const std::vector<Expression *> &filters,
-				 const PhysicalOperator *left_source_op,
-				 const PhysicalOperator *right_source_op,
-				 const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
-				 const std::vector<ColumnRef> &left_cols,
-				 const std::vector<ColumnSchema> &left_schema,
-				 const std::vector<yaap::PhysicalOperator::OutputColumn> *right_outputs,
-				 const std::vector<ColumnRef> &right_cols,
-				 const std::vector<ColumnSchema> &right_schema,
-				 std::vector<HashJoinFilterInputDesc> &inputs,
-				 std::vector<FilterExprDesc> &exprs,
-				 std::vector<FilterStep> &steps,
-				 std::vector<char> &string_consts,
-				 uint16_t &out_bool_regs);
 
 bool
 LookupCachedOptimizerExpr(const Expression *expr,
@@ -767,6 +651,13 @@ CompileOptimizerExpr(const Expression *expr,
 					 ExprCompileResult &out,
 					 bool force_new_output_slot = false);
 
+bool
+CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
+							  const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+							  const std::vector<ColumnRef> &cols,
+							  const std::vector<ColumnSchema> &schema,
+							  yaap::core::ExprProgram &out_program);
+
 uint8_t
 NextFreeSlot(const std::vector<ColumnSchema> &schema);
 
@@ -784,7 +675,10 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   yaap::core::LogicalType &out_type,
 						   yaap::core::PhysicalType &out_input_phys,
 						   yaap::core::PhysicalType &out_output_phys,
-						   bool &out_input_is_string);
+						   bool &out_input_is_string,
+						   uint16_t &out_state_width,
+						   uint16_t &out_state_align,
+						   uint64_t &out_agg_hash);
 
 bool
 BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
@@ -802,10 +696,10 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 								  std::vector<yaap::PhysicalOperator::OutputColumn> &out_bindings);
 
 bool
-ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
-							 const std::vector<Expression *> &filters,
-							 PgYaapQueryState *state,
-							 OptimizerNodeTranslation &out);
+ApplyCompiledFilters(OptimizerNodeTranslation node,
+					 const std::vector<Expression *> &filters,
+					 PgYaapQueryState *state,
+					 OptimizerNodeTranslation &out);
 
 bool
 ApplyPostAggregateFilters(OptimizerNodeTranslation node,

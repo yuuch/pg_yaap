@@ -486,7 +486,10 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<AggFuncDesc> &agg_funcs,
 			     const std::vector<TdcAggKind> &agg_kinds,
 			     const std::vector<int16_t> &agg_numeric_scales,
-			     TupleDataLayout &out)
+			     TupleDataLayout &out,
+			     const std::vector<uint16_t> *agg_state_widths,
+			     const std::vector<uint16_t> *agg_state_aligns,
+			     const std::vector<uint64_t> *agg_hashes)
 {
 	TupleDataLayoutInit(&out);
 	for (const ColumnRef &group_col : group_cols)
@@ -524,11 +527,22 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 		return false;
 	for (size_t i = 0; i < agg_funcs.size(); ++i)
 	{
+		const uint16_t custom_w = (agg_state_widths != nullptr && i < agg_state_widths->size())
+			? (*agg_state_widths)[i] : 0;
+		const uint16_t custom_al = (agg_state_aligns != nullptr && i < agg_state_aligns->size())
+			? (*agg_state_aligns)[i] : 8;
+		const uint64_t agg_h = (agg_hashes != nullptr && i < agg_hashes->size())
+			? (*agg_hashes)[i] : 0;
 		(void) TupleDataLayoutAppendAggregate(&out,
 			agg_kinds[i],
 			agg_funcs[i].input_col_idx,
 			agg_funcs[i].agg_oid,
-			agg_numeric_scales[i]);
+			agg_numeric_scales[i],
+			yaap::core::PhysicalType::INT64,
+			yaap::core::PhysicalType::INT64,
+			custom_w,
+			custom_al,
+			agg_h);
 	}
 	TupleDataLayoutSeal(&out);
 	TupleDataLayoutEnableValidity(&out);

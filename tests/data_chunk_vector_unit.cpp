@@ -10,10 +10,12 @@ extern "C" {
 #include <cstring>
 
 #include "core/data_chunk.hpp"
+#include "expression/expr_executor.hpp"
+#include "functions/function_registry.hpp"
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/like_match.hpp"
-#include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/physical_filter.hpp"
+#include "parallel/pipeline/pipeline_expr_eval.hpp"
 #include "util/bitmask_util.hpp"
 
 MemoryContext CurrentMemoryContext = nullptr;
@@ -51,9 +53,30 @@ pfree(void *ptr)
 	std::free(ptr);
 }
 
+MemoryContext
+AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
+{
+	return nullptr;
+}
+
+void
+MemoryContextDelete(MemoryContext)
+{
+}
+
 #undef fprintf
 #undef vfprintf
 #undef vsnprintf
+
+int
+pg_snprintf(char *str, size_t count, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	const int rc = ::vsnprintf(str, count, fmt, ap);
+	va_end(ap);
+	return rc;
+}
 
 void
 ExceptionalCondition(const char *cond, const char *file, int line)
@@ -66,6 +89,23 @@ bool
 errstart_cold(int elevel, const char *)
 {
 	return elevel >= ERROR;
+}
+
+int
+errcode(int)
+{
+	return 0;
+}
+
+int
+errmsg(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	::vfprintf(stderr, fmt, ap);
+	::fprintf(stderr, "\n");
+	va_end(ap);
+	return 0;
 }
 
 int
@@ -330,6 +370,20 @@ static void
 TestVectorizedKleeneFilterAndLazyChaining()
 {
 	using namespace pg_yaap::pipeline;
+	using yaap::core::BoundExprDesc;
+	using yaap::core::CmpKind;
+	using yaap::core::ExprProgram;
+	using yaap::core::FunctionRegistry;
+	using yaap::core::KernelBindData;
+	using yaap::core::LogicalType;
+	using yaap::core::MakeStepOperand;
+	using yaap::core::NativeKernelId;
+	using yaap::core::SerializedExprStep;
+	using yaap::core::StepKind;
+	using yaap::core::StepOperand;
+
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	constexpr uint8_t kS = static_cast<uint8_t>(ExprEvalScratchState::kScratchSlotBase);
 
 	Chunk chunk;
 	chunk.count = 8;
@@ -351,40 +405,100 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	chunk.set_int64_constant(2, 100, false);
 
 	/* Filter 1: NOT (slot0 = 10) AND NOT (slot1 LIKE 'abc%') AND (const_slot2 = 100)
-	 * Kleene 3-valued check:
-	 *  - Row 0: 10=10 -> NOT(T)=F
-	 *  - Row 1: slot0 NULL -> NOT(UNKNOWN)=UNKNOWN -> MUST BE REJECTED!
-	 *  - Row 2: 20!=10 (T), 'abc_no' LIKE 'abc%' (T) -> NOT(T)=F
-	 *  - Row 3: 30!=10 (T), 'xyz_ok' LIKE 'abc%' (F) -> NOT(F)=T -> SURVIVES
-	 *  - Row 4: slot0 NULL -> REJECTED
-	 *  - Row 5: 40!=10 (T), 'zzz' LIKE 'abc%' (F) -> NOT(F)=T -> SURVIVES
-	 *  - Row 6: 10=10 -> F
-	 *  - Row 7: 50!=10 (T), slot1 NULL -> NOT(UNKNOWN)=UNKNOWN -> MUST BE REJECTED!
 	 * Surviving physical rows MUST be strictly {3, 5}. */
-	pg_yaap::PgVector<FilterInputDesc> f1_in;
-	f1_in.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
-	f1_in.push_back(FilterInputDesc{2, 1, yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING, 0, 0});
-	f1_in.push_back(FilterInputDesc{3, 2, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
+	ExprProgram f1_prog;
+	const uint16_t fn_eq32 = f1_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+	const uint16_t fn_not = f1_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()}, LogicalType::Boolean()));
+	const uint16_t fn_pref = f1_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kStrPrefixLike, "prefix_like", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean()));
+	const uint16_t fn_eq64 = f1_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI64, "eq", {LogicalType::Bigint(), LogicalType::Bigint()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
 
-	pg_yaap::PgVector<char> f1_consts;
-	f1_consts.insert(f1_consts.end(), {'a', 'b', 'c'});
+	/* Conjunct 0: NOT (slot0 = 10) */
+	{
+		SerializedExprStep c10{};
+		c10.kind = StepKind::CONST_INT32;
+		c10.out = MakeStepOperand(kS + 0, LogicalType::Integer());
+		c10.imm_u64 = 10;
+		f1_prog.AppendStep(c10);
 
-	pg_yaap::PgVector<FilterStep> f1_steps;
-	/* Expr 0: NOT (in0 == 10) -> reg0 = (in0 == 10), reg1 = NOT reg0 */
-	f1_steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 10});
-	f1_steps.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0});
-	/* Expr 1: NOT (in1 PREFIX 'abc') -> reg2 = prefix, reg3 = NOT reg2 */
-	f1_steps.push_back(FilterStep{FilterStepOp::STRING_PREFIX_LIKE, QualOp::EQ, 1, 0, 2, 0, 0, 3, 0});
-	f1_steps.push_back(FilterStep{FilterStepOp::BOOL_NOT, QualOp::EQ, 2, 0, 3, 0, UINT32_MAX, 0, 0});
-	/* Expr 2: in2 (Constant Vector) == 100 -> reg4 */
-	f1_steps.push_back(FilterStep{FilterStepOp::INT64_CMP_CONST, QualOp::EQ, 2, 0, 4, 0, UINT32_MAX, 0, 100});
+		std::vector<StepOperand> eq_args{
+			MakeStepOperand(0, LogicalType::Integer()),
+			MakeStepOperand(kS + 0, LogicalType::Integer())};
+		SerializedExprStep s_eq{};
+		s_eq.kind = StepKind::CALL_SCALAR;
+		s_eq.func_binding_idx = fn_eq32;
+		s_eq.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		s_eq.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		f1_prog.AppendStep(s_eq, &eq_args);
 
-	pg_yaap::PgVector<FilterExprDesc> f1_exprs;
-	f1_exprs.push_back(FilterExprDesc{0, 2, 1, 0});
-	f1_exprs.push_back(FilterExprDesc{2, 2, 3, 0});
-	f1_exprs.push_back(FilterExprDesc{4, 1, 4, 0});
+		std::vector<StepOperand> not_args{MakeStepOperand(kS + 1, LogicalType::Boolean())};
+		SerializedExprStep s_not{};
+		s_not.kind = StepKind::CALL_SCALAR;
+		s_not.func_binding_idx = fn_not;
+		s_not.out = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		f1_prog.AppendStep(s_not, &not_args);
 
-	PhysicalFilter filter1(InvalidDsaPointer, f1_in, f1_exprs, f1_steps, f1_consts);
+		f1_prog.exprs.push_back(BoundExprDesc{0, 3, static_cast<uint8_t>(kS + 2), 0, 0});
+	}
+
+	/* Conjunct 1: NOT (slot1 PREFIX 'abc') */
+	{
+		const uint16_t first = static_cast<uint16_t>(f1_prog.steps.size());
+		SerializedExprStep cpat{};
+		cpat.kind = StepKind::CONST_BYTES;
+		cpat.out = MakeStepOperand(kS + 3, LogicalType::Varchar());
+		cpat.const_len = 3;
+		cpat.const_offset = f1_prog.AppendConstBytes("abc", 3);
+		f1_prog.AppendStep(cpat);
+
+		std::vector<StepOperand> p_args{
+			MakeStepOperand(1, LogicalType::Varchar()),
+			MakeStepOperand(kS + 3, LogicalType::Varchar())};
+		SerializedExprStep s_pref{};
+		s_pref.kind = StepKind::CALL_SCALAR;
+		s_pref.func_binding_idx = fn_pref;
+		s_pref.out = MakeStepOperand(kS + 4, LogicalType::Boolean());
+		f1_prog.AppendStep(s_pref, &p_args);
+
+		std::vector<StepOperand> not_args{MakeStepOperand(kS + 4, LogicalType::Boolean())};
+		SerializedExprStep s_not{};
+		s_not.kind = StepKind::CALL_SCALAR;
+		s_not.func_binding_idx = fn_not;
+		s_not.out = MakeStepOperand(kS + 5, LogicalType::Boolean());
+		f1_prog.AppendStep(s_not, &not_args);
+
+		f1_prog.exprs.push_back(BoundExprDesc{first, 3, static_cast<uint8_t>(kS + 5), 0, 0});
+	}
+
+	/* Conjunct 2: slot2 (Constant Vector) = 100 */
+	{
+		const uint16_t first = static_cast<uint16_t>(f1_prog.steps.size());
+		SerializedExprStep c100{};
+		c100.kind = StepKind::CONST_INT64;
+		c100.out = MakeStepOperand(kS + 6, LogicalType::Bigint());
+		c100.imm_u64 = 100;
+		f1_prog.AppendStep(c100);
+
+		std::vector<StepOperand> eq_args{
+			MakeStepOperand(2, LogicalType::Bigint()),
+			MakeStepOperand(kS + 6, LogicalType::Bigint())};
+		SerializedExprStep s_eq{};
+		s_eq.kind = StepKind::CALL_SCALAR;
+		s_eq.func_binding_idx = fn_eq64;
+		s_eq.out = MakeStepOperand(kS + 7, LogicalType::Boolean());
+		s_eq.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		f1_prog.AppendStep(s_eq, &eq_args);
+
+		f1_prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + 7), 0, 0});
+	}
+
+	PhysicalFilter filter1(InvalidDsaPointer, std::move(f1_prog));
 	ExecCtx ctx{};
 	auto state1 = filter1.GetOperatorState(ctx);
 	assert(filter1.AcceptsEncodedVectors());
@@ -398,13 +512,29 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	assert(chunk.is_constant(2) && !chunk.int64_columns.has_slot(2));
 
 	/* Filter 2 chained on lazy SelectionVector: slot0 > 35 -> keeps only physical row 5! */
-	pg_yaap::PgVector<FilterInputDesc> f2_in;
-	f2_in.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
-	pg_yaap::PgVector<FilterStep> f2_steps;
-	f2_steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::GT, 0, 0, 0, 0, UINT32_MAX, 0, 35});
-	pg_yaap::PgVector<FilterExprDesc> f2_exprs;
-	f2_exprs.push_back(FilterExprDesc{0, 1, 0, 0});
-	PhysicalFilter filter2(InvalidDsaPointer, f2_in, f2_exprs, f2_steps, pg_yaap::PgVector<char>());
+	ExprProgram f2_prog;
+	const uint16_t fn_gt32 = f2_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI32, "gt", {LogicalType::Integer(), LogicalType::Integer()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+	{
+		SerializedExprStep c35{};
+		c35.kind = StepKind::CONST_INT32;
+		c35.out = MakeStepOperand(kS + 0, LogicalType::Integer());
+		c35.imm_u64 = 35;
+		f2_prog.AppendStep(c35);
+
+		std::vector<StepOperand> gt_args{
+			MakeStepOperand(0, LogicalType::Integer()),
+			MakeStepOperand(kS + 0, LogicalType::Integer())};
+		SerializedExprStep s_gt{};
+		s_gt.kind = StepKind::CALL_SCALAR;
+		s_gt.func_binding_idx = fn_gt32;
+		s_gt.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		s_gt.bind_data = KernelBindData::Cmp(CmpKind::GT);
+		f2_prog.AppendStep(s_gt, &gt_args);
+		f2_prog.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint8_t>(kS + 1), 0, 0});
+	}
+	PhysicalFilter filter2(InvalidDsaPointer, std::move(f2_prog));
 	auto state2 = filter2.GetOperatorState(ctx);
 	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *state2);
 	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
@@ -418,27 +548,88 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	jchunk.set_null(0, 0);
 	jchunk.int32_columns[1][0] = 7;
 	jchunk.set_valid(1, 0);
-	HashJoinFilterInputDesc jin[2]{
-		{HashJoinOutputSide::LEFT, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0},
-		{HashJoinOutputSide::RIGHT, 1, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0},
-	};
-	FilterStep jsteps_not_null[2]{
-		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 7},
-		{FilterStepOp::BOOL_NOT, QualOp::EQ, 0, 0, 1, 0, UINT32_MAX, 0, 0},
-	};
-	FilterExprDesc jexpr_not_null[1]{{0, 2, 1, 0}};
-	assert(!EvalJoinFilterProgramAtRow0(jin, 2, jexpr_not_null, 1, jsteps_not_null, 2, nullptr, jchunk));
+	uint16_t row_sel[1];
+	{
+		ExprProgram jp_not;
+		const uint16_t jeq = jp_not.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+		const uint16_t jnot = jp_not.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()}, LogicalType::Boolean()));
+		SerializedExprStep c7{};
+		c7.kind = StepKind::CONST_INT32;
+		c7.out = MakeStepOperand(kS + 0, LogicalType::Integer());
+		c7.imm_u64 = 7;
+		jp_not.AppendStep(c7);
+		std::vector<StepOperand> a_eq{
+			MakeStepOperand(0, LogicalType::Integer()),
+			MakeStepOperand(kS + 0, LogicalType::Integer())};
+		SerializedExprStep seq{};
+		seq.kind = StepKind::CALL_SCALAR;
+		seq.func_binding_idx = jeq;
+		seq.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		seq.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		jp_not.AppendStep(seq, &a_eq);
+		std::vector<StepOperand> a_not{MakeStepOperand(kS + 1, LogicalType::Boolean())};
+		SerializedExprStep snot{};
+		snot.kind = StepKind::CALL_SCALAR;
+		snot.func_binding_idx = jnot;
+		snot.out = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		jp_not.AppendStep(snot, &a_not);
+		jp_not.exprs.push_back(BoundExprDesc{0, 3, static_cast<uint8_t>(kS + 2), 0, 0});
 
-	FilterStep jsteps_null_or_true[3]{
-		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 7},
-		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 1, 0, 1, 0, UINT32_MAX, 0, 7},
-		{FilterStepOp::BOOL_OR, QualOp::EQ, 0, 1, 2, 0, UINT32_MAX, 0, 0},
-	};
-	FilterExprDesc jexpr_null_or_true[1]{{0, 3, 2, 0}};
-	assert(EvalJoinFilterProgramAtRow0(jin, 2, jexpr_null_or_true, 1, jsteps_null_or_true, 3, nullptr, jchunk));
+		ExprEvalScratchState st_not{};
+		st_not.Init(nullptr, jp_not);
+		assert(EvalExprProgramSelect(ctx, jchunk, st_not, row_sel) == 0);
+	}
+	{
+		ExprProgram jp_or;
+		const uint16_t jeq = jp_or.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+		const uint16_t jor = jp_or.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kBoolOr, "or", {LogicalType::Boolean(), LogicalType::Boolean()},
+			LogicalType::Boolean()));
+		SerializedExprStep c7{};
+		c7.kind = StepKind::CONST_INT32;
+		c7.out = MakeStepOperand(kS + 0, LogicalType::Integer());
+		c7.imm_u64 = 7;
+		jp_or.AppendStep(c7);
+		std::vector<StepOperand> a_eq0{
+			MakeStepOperand(0, LogicalType::Integer()),
+			MakeStepOperand(kS + 0, LogicalType::Integer())};
+		SerializedExprStep seq0{};
+		seq0.kind = StepKind::CALL_SCALAR;
+		seq0.func_binding_idx = jeq;
+		seq0.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		seq0.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		jp_or.AppendStep(seq0, &a_eq0);
+		std::vector<StepOperand> a_eq1{
+			MakeStepOperand(1, LogicalType::Integer()),
+			MakeStepOperand(kS + 0, LogicalType::Integer())};
+		SerializedExprStep seq1{};
+		seq1.kind = StepKind::CALL_SCALAR;
+		seq1.func_binding_idx = jeq;
+		seq1.out = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		seq1.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		jp_or.AppendStep(seq1, &a_eq1);
+		std::vector<StepOperand> a_or{
+			MakeStepOperand(kS + 1, LogicalType::Boolean()),
+			MakeStepOperand(kS + 2, LogicalType::Boolean())};
+		SerializedExprStep sor{};
+		sor.kind = StepKind::CALL_SCALAR;
+		sor.func_binding_idx = jor;
+		sor.out = MakeStepOperand(kS + 3, LogicalType::Boolean());
+		jp_or.AppendStep(sor, &a_or);
+		jp_or.exprs.push_back(BoundExprDesc{0, 4, static_cast<uint8_t>(kS + 3), 0, 0});
+
+		ExprEvalScratchState st_or{};
+		st_or.Init(nullptr, jp_or);
+		assert(EvalExprProgramSelect(ctx, jchunk, st_or, row_sel) == 1 && row_sel[0] == 0);
+	}
 
 	/* Exhaustively verify 2048-row SIMD compare-const & compare-var kernels
-	 * across all 6 QualOps, signed extremes, and null masks. */
+	 * across all 6 CmpKinds, signed extremes, and null masks. */
 	Chunk dchunk;
 	dchunk.count = pg_yaap::DEFAULT_CHUNK_SIZE;
 	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
@@ -454,55 +645,130 @@ TestVectorizedKleeneFilterAndLazyChaining()
 		dchunk.set_row_null(2, r, r % 29 == 0);
 		dchunk.set_row_null(3, r, r % 53 == 0);
 	}
-	pg_yaap::PgVector<FilterInputDesc> din;
-	din.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
-	din.push_back(FilterInputDesc{2, 1, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
-	din.push_back(FilterInputDesc{3, 2, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
-	din.push_back(FilterInputDesc{4, 3, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
 
-	const QualOp ops[6] = {QualOp::LE, QualOp::LT, QualOp::EQ, QualOp::GE, QualOp::GT, QualOp::NE};
-	auto eval_op = [](int64_t a, int64_t b, QualOp op) -> bool {
+	const CmpKind ops[6] = {CmpKind::LE, CmpKind::LT, CmpKind::EQ, CmpKind::GE, CmpKind::GT, CmpKind::NE};
+	auto eval_op = [](int64_t a, int64_t b, CmpKind op) -> bool {
 		switch (op) {
-			case QualOp::LE: return a <= b;
-			case QualOp::LT: return a <  b;
-			case QualOp::EQ: return a == b;
-			case QualOp::GE: return a >= b;
-			case QualOp::GT: return a >  b;
-			case QualOp::NE: return a != b;
+			case CmpKind::LE: return a <= b;
+			case CmpKind::LT: return a <  b;
+			case CmpKind::EQ: return a == b;
+			case CmpKind::GE: return a >= b;
+			case CmpKind::GT: return a >  b;
+			case CmpKind::NE: return a != b;
+			default:          return false;
 		}
-		return false;
 	};
-	FilterEvalWorkspace ws{};
 	uint16_t out_sel[pg_yaap::DEFAULT_CHUNK_SIZE];
-	for (QualOp op : ops)
+	for (CmpKind op : ops)
 	{
-		FilterExprDesc ex[1]{{0, 1, 0, 0}};
-		FilterStep st_c32[1]{{FilterStepOp::INT32_CMP_CONST, op, 0, 0, 0, 0, UINT32_MAX, 0, static_cast<uint64_t>(static_cast<int64_t>(-25))}};
-		uint16_t n_c32 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_c32, 1, nullptr, dchunk, ws, out_sel);
+		auto run_c32 = [&]() -> uint16_t {
+			ExprProgram p;
+			const uint16_t fn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "cmp", {LogicalType::Integer(), LogicalType::Integer()},
+				LogicalType::Boolean(), KernelBindData::Cmp(op)));
+			SerializedExprStep cs{};
+			cs.kind = StepKind::CONST_INT32;
+			cs.out = MakeStepOperand(kS + 0, LogicalType::Integer());
+			cs.imm_u64 = static_cast<uint64_t>(static_cast<int64_t>(-25));
+			p.AppendStep(cs);
+			std::vector<StepOperand> args{
+				MakeStepOperand(0, LogicalType::Integer()),
+				MakeStepOperand(kS + 0, LogicalType::Integer())};
+			SerializedExprStep cmp{};
+			cmp.kind = StepKind::CALL_SCALAR;
+			cmp.func_binding_idx = fn;
+			cmp.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+			cmp.bind_data = KernelBindData::Cmp(op);
+			p.AppendStep(cmp, &args);
+			p.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint8_t>(kS + 1), 0, 0});
+			ExprEvalScratchState st{};
+			st.Init(nullptr, p);
+			return EvalExprProgramSelect(ctx, dchunk, st, out_sel);
+		};
+		const uint16_t n_c32 = run_c32();
 		uint16_t exp = 0;
 		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
 			if (!dchunk.is_null(0, r) && eval_op(dchunk.get_int32(0, r), -25, op))
 				assert(out_sel[exp++] == r);
 		assert(n_c32 == exp);
 
-		FilterStep st_v32[1]{{FilterStepOp::INT32_CMP_VAR, op, 0, 1, 0, 0, UINT32_MAX, 0, 0}};
-		uint16_t n_v32 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_v32, 1, nullptr, dchunk, ws, out_sel);
+		auto run_v32 = [&]() -> uint16_t {
+			ExprProgram p;
+			const uint16_t fn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI32, "cmp", {LogicalType::Integer(), LogicalType::Integer()},
+				LogicalType::Boolean(), KernelBindData::Cmp(op)));
+			std::vector<StepOperand> args{
+				MakeStepOperand(0, LogicalType::Integer()),
+				MakeStepOperand(1, LogicalType::Integer())};
+			SerializedExprStep cmp{};
+			cmp.kind = StepKind::CALL_SCALAR;
+			cmp.func_binding_idx = fn;
+			cmp.out = MakeStepOperand(kS + 0, LogicalType::Boolean());
+			cmp.bind_data = KernelBindData::Cmp(op);
+			p.AppendStep(cmp, &args);
+			p.exprs.push_back(BoundExprDesc{0, 1, static_cast<uint8_t>(kS + 0), 0, 0});
+			ExprEvalScratchState st{};
+			st.Init(nullptr, p);
+			return EvalExprProgramSelect(ctx, dchunk, st, out_sel);
+		};
+		const uint16_t n_v32 = run_v32();
 		exp = 0;
 		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
 			if (!dchunk.is_null(0, r) && !dchunk.is_null(1, r) && eval_op(dchunk.get_int32(0, r), dchunk.get_int32(1, r), op))
 				assert(out_sel[exp++] == r);
 		assert(n_v32 == exp);
 
-		FilterStep st_c64[1]{{FilterStepOp::INT64_CMP_CONST, op, 2, 0, 0, 0, UINT32_MAX, 0, static_cast<uint64_t>(-2500000LL)}};
-		uint16_t n_c64 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_c64, 1, nullptr, dchunk, ws, out_sel);
+		auto run_c64 = [&]() -> uint16_t {
+			ExprProgram p;
+			const uint16_t fn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI64, "cmp", {LogicalType::Bigint(), LogicalType::Bigint()},
+				LogicalType::Boolean(), KernelBindData::Cmp(op)));
+			SerializedExprStep cs{};
+			cs.kind = StepKind::CONST_INT64;
+			cs.out = MakeStepOperand(kS + 0, LogicalType::Bigint());
+			cs.imm_u64 = static_cast<uint64_t>(-2500000LL);
+			p.AppendStep(cs);
+			std::vector<StepOperand> args{
+				MakeStepOperand(2, LogicalType::Bigint()),
+				MakeStepOperand(kS + 0, LogicalType::Bigint())};
+			SerializedExprStep cmp{};
+			cmp.kind = StepKind::CALL_SCALAR;
+			cmp.func_binding_idx = fn;
+			cmp.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+			cmp.bind_data = KernelBindData::Cmp(op);
+			p.AppendStep(cmp, &args);
+			p.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint8_t>(kS + 1), 0, 0});
+			ExprEvalScratchState st{};
+			st.Init(nullptr, p);
+			return EvalExprProgramSelect(ctx, dchunk, st, out_sel);
+		};
+		const uint16_t n_c64 = run_c64();
 		exp = 0;
 		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
 			if (!dchunk.is_null(2, r) && eval_op(dchunk.get_int64(2, r), -2500000LL, op))
 				assert(out_sel[exp++] == r);
 		assert(n_c64 == exp);
 
-		FilterStep st_v64[1]{{FilterStepOp::INT64_CMP_VAR, op, 2, 3, 0, 0, UINT32_MAX, 0, 0}};
-		uint16_t n_v64 = EvalFilterProgramVectorized(din.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st_v64, 1, nullptr, dchunk, ws, out_sel);
+		auto run_v64 = [&]() -> uint16_t {
+			ExprProgram p;
+			const uint16_t fn = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCmpI64, "cmp", {LogicalType::Bigint(), LogicalType::Bigint()},
+				LogicalType::Boolean(), KernelBindData::Cmp(op)));
+			std::vector<StepOperand> args{
+				MakeStepOperand(2, LogicalType::Bigint()),
+				MakeStepOperand(3, LogicalType::Bigint())};
+			SerializedExprStep cmp{};
+			cmp.kind = StepKind::CALL_SCALAR;
+			cmp.func_binding_idx = fn;
+			cmp.out = MakeStepOperand(kS + 0, LogicalType::Boolean());
+			cmp.bind_data = KernelBindData::Cmp(op);
+			p.AppendStep(cmp, &args);
+			p.exprs.push_back(BoundExprDesc{0, 1, static_cast<uint8_t>(kS + 0), 0, 0});
+			ExprEvalScratchState st{};
+			st.Init(nullptr, p);
+			return EvalExprProgramSelect(ctx, dchunk, st, out_sel);
+		};
+		const uint16_t n_v64 = run_v64();
 		exp = 0;
 		for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
 			if (!dchunk.is_null(2, r) && !dchunk.is_null(3, r) && eval_op(dchunk.get_int64(2, r), dchunk.get_int64(3, r), op))
@@ -594,10 +860,8 @@ TestBitmaskAndGenericCompareBitExact()
 	for (uint16_t lim : {0, 1, 7, 15, 16, 63, 64})
 		check_all_ops(lim);
 
-	/* 3. STRING_SQL_LIKE filter step verification (including latent 'abc' literal fix, _, \, >16 tokens) */
+	/* 3. kStrLike SelectFn verification (including 'abc' literal bug, _, \, >16 tokens) */
 	Chunk schunk;
-	const char *rows[8] = {"abc_def_abc", "abc", "a_c_x", "a\\%b", "hello%world", "x", "", "0%1%2%3%4%5%6%7%8%9%a%b%c%d%e%f%g%h%i"};
-	(void) rows;
 	const char *inputs_s[8] = {"abc_def_abc", "abc", "axc", "a%b", "helloXYZworld", "x", "", "0A1B2C3D4E5F6G7H8I9JaKbLcMdNeOfPgQhRi"};
 	schunk.count = 8;
 	for (uint16_t r = 0; r < 8; ++r)
@@ -605,28 +869,45 @@ TestBitmaskAndGenericCompareBitExact()
 		schunk.string_columns[0][r] = schunk.store_string_bytes(inputs_s[r], static_cast<uint32_t>(std::strlen(inputs_s[r])));
 		schunk.set_row_null(0, r, r == 5); /* row 5 ('x') is NULL */
 	}
-	pg_yaap::PgVector<FilterInputDesc> sin;
-	sin.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING, 0, 0});
-	FilterEvalWorkspace ws{};
 	uint16_t out_sel[pg_yaap::DEFAULT_CHUNK_SIZE];
 	auto run_sql_like = [&](const char *pat, std::vector<uint16_t> expected_rows) {
+		using yaap::core::BoundExprDesc;
+		using yaap::core::ExprProgram;
+		using yaap::core::FunctionRegistry;
+		using yaap::core::LogicalType;
+		using yaap::core::MakeStepOperand;
+		using yaap::core::NativeKernelId;
+		using yaap::core::SerializedExprStep;
+		using yaap::core::StepKind;
+		using yaap::core::StepOperand;
+
+		constexpr uint8_t kS = static_cast<uint8_t>(ExprEvalScratchState::kScratchSlotBase);
+		ExprProgram prog;
+		const uint16_t fn_like = prog.AddFuncBinding(FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kStrLike, "like", {LogicalType::Varchar(), LogicalType::Varchar()},
+			LogicalType::Boolean()));
 		const uint32_t plen = static_cast<uint32_t>(std::strlen(pat));
-		pg_yaap::PgVector<char> consts;
-		uint32_t offset = UINT32_MAX;
-		uint64_t val = 0;
-		if (plen == 0)
-			offset = UINT32_MAX;
-		else if (plen <= 8)
-			std::memcpy(&val, pat, plen);
-		else
-		{
-			offset = 0;
-			consts.assign(pat, pat + plen);
-		}
-		FilterExprDesc ex[1]{{0, 1, 0, 0}};
-		FilterStep st[1]{{FilterStepOp::STRING_SQL_LIKE, QualOp::EQ, 0, 0, 0, 0, offset, plen, val}};
-		uint16_t n = EvalFilterProgramVectorized(sin.data(), 1, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st, 1,
-												 consts.empty() ? nullptr : consts.data(), schunk, ws, out_sel);
+		SerializedExprStep s_pat{};
+		s_pat.kind = StepKind::CONST_BYTES;
+		s_pat.out = MakeStepOperand(kS + 0, LogicalType::Varchar());
+		s_pat.const_len = plen;
+		s_pat.const_offset = plen > 0 ? prog.AppendConstBytes(pat, plen) : 0;
+		prog.AppendStep(s_pat);
+
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(kS + 0, LogicalType::Varchar())};
+		SerializedExprStep s_like{};
+		s_like.kind = StepKind::CALL_SCALAR;
+		s_like.func_binding_idx = fn_like;
+		s_like.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		prog.AppendStep(s_like, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint8_t>(kS + 1), 0, 0});
+
+		ExprEvalScratchState st{};
+		st.Init(nullptr, prog);
+		ExecCtx ctx{};
+		const uint16_t n = EvalExprProgramSelect(ctx, schunk, st, out_sel);
 		assert(n == expected_rows.size());
 		for (uint16_t i = 0; i < n; ++i)
 			assert(out_sel[i] == expected_rows[i]);
@@ -642,16 +923,22 @@ TestBitmaskAndGenericCompareBitExact()
 static void
 TestNineBankUnifiedDictionaryAndConstants()
 {
-	using pg_yaap::pipeline::EvalFilterProgramVectorized;
-	using pg_yaap::pipeline::FilterExprDesc;
-	using pg_yaap::pipeline::FilterEvalWorkspace;
-	using pg_yaap::pipeline::FilterInputDesc;
-	using pg_yaap::pipeline::FilterInputSlotMode;
-	using pg_yaap::pipeline::FilterStep;
-	using pg_yaap::pipeline::FilterStepOp;
-	using pg_yaap::pipeline::QualOp;
+	using pg_yaap::pipeline::EvalExprProgramSelect;
+	using pg_yaap::pipeline::ExecCtx;
+	using pg_yaap::pipeline::ExprEvalScratchState;
+	using yaap::core::BoundExprDesc;
+	using yaap::core::CmpKind;
+	using yaap::core::ExprProgram;
+	using yaap::core::FunctionRegistry;
+	using yaap::core::KernelBindData;
+	using yaap::core::LogicalType;
+	using yaap::core::MakeStepOperand;
+	using yaap::core::NativeKernelId;
 	using yaap::core::NumericWideInt;
 	using yaap::core::PhysicalType;
+	using yaap::core::SerializedExprStep;
+	using yaap::core::StepKind;
+	using yaap::core::StepOperand;
 	using yaap::core::WideIntFromInt64;
 
 	static_assert(sizeof(Chunk) < 64u * 1024u,
@@ -709,7 +996,7 @@ TestNineBankUnifiedDictionaryAndConstants()
 	chunk.materialize_dictionary_slot(17, chunk.count);
 	assert(!chunk.has_dictionary(17) && chunk.int128_columns[17][0] == chunk.int128_columns[15][1]);
 
-	/* 4. Native FilterStepOp: UINT8, INT16, UINT32 (>2^31 unsigned order), FLOAT32 */
+	/* 4. Native bank selection: UINT8, INT16, UINT32 (>2^31 unsigned order), FLOAT32 */
 	Chunk fchunk;
 	fchunk.count = 3;
 	fchunk.uint8_columns[0][0] = 65; fchunk.uint8_columns[0][1] = 250; fchunk.uint8_columns[0][2] = 66;
@@ -717,29 +1004,56 @@ TestNineBankUnifiedDictionaryAndConstants()
 	fchunk.uint32_columns[2][0] = 10u; fchunk.uint32_columns[2][1] = 3000000000u; fchunk.uint32_columns[2][2] = 2000000000u;
 	fchunk.float32_columns[3][0] = 1.0f; fchunk.float32_columns[3][1] = 5.5f; fchunk.float32_columns[3][2] = 2.5f;
 
-	pg_yaap::PgVector<FilterInputDesc> inputs;
-	inputs.push_back(FilterInputDesc{1, 0, PhysicalType::INT8, PhysicalType::INT8, 0, 0});
-	inputs.push_back(FilterInputDesc{2, 1, PhysicalType::INT16, PhysicalType::INT16, 0, 0});
-	inputs.push_back(FilterInputDesc{3, 2, PhysicalType::UINT32, PhysicalType::UINT32, 0, 0});
-	inputs.push_back(FilterInputDesc{4, 3, PhysicalType::FLOAT32, PhysicalType::FLOAT32, 0, 0});
+	constexpr uint8_t kS = static_cast<uint8_t>(ExprEvalScratchState::kScratchSlotBase);
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	ExprProgram prog;
+	const uint16_t fn_u8 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpU8, "gt", {LogicalType::Boolean(), LogicalType::Boolean()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+	const uint16_t fn_i16 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI16, "ge", {LogicalType::Smallint(), LogicalType::Smallint()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GE)));
+	const uint16_t fn_u32 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpU32, "gt", {LogicalType::UInteger(), LogicalType::UInteger()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+	const uint16_t fn_f32 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpF32, "gt", {LogicalType::Real(), LogicalType::Real()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+
+	auto add_cmp_const = [&](uint16_t fn_idx, StepKind ckind, uint64_t imm, uint8_t in_slot,
+							 LogicalType arg_lt, CmpKind cmp_kind, uint8_t scratch_off) {
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		SerializedExprStep cs{};
+		cs.kind = ckind;
+		cs.out = MakeStepOperand(kS + scratch_off, arg_lt);
+		cs.imm_u64 = imm;
+		prog.AppendStep(cs);
+
+		std::vector<StepOperand> args{
+			MakeStepOperand(in_slot, arg_lt),
+			MakeStepOperand(kS + scratch_off, arg_lt)};
+		SerializedExprStep cmp{};
+		cmp.kind = StepKind::CALL_SCALAR;
+		cmp.func_binding_idx = fn_idx;
+		cmp.out = MakeStepOperand(kS + scratch_off + 1, LogicalType::Boolean());
+		cmp.bind_data = KernelBindData::Cmp(cmp_kind);
+		prog.AppendStep(cmp, &args);
+		prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + scratch_off + 1), 0, 0});
+	};
 
 	float f_thresh = 2.0f;
 	uint32_t f_bits = 0;
 	std::memcpy(&f_bits, &f_thresh, sizeof(float));
-	FilterStep steps[4]{
-		{FilterStepOp::UINT8_CMP_CONST, QualOp::GT, 0, 0, 0, 0, UINT32_MAX, 0, 100},
-		{FilterStepOp::INT16_CMP_CONST, QualOp::GE, 1, 0, 1, 0, UINT32_MAX, 0, 0},
-		{FilterStepOp::UINT32_CMP_CONST, QualOp::GT, 2, 0, 2, 0, UINT32_MAX, 0, 2500000000u},
-		{FilterStepOp::FLOAT32_CMP_CONST, QualOp::GT, 3, 0, 3, 0, UINT32_MAX, 0, f_bits},
-	};
-	FilterExprDesc exprs[4]{
-		{0, 1, 0, 0}, {1, 1, 1, 0}, {2, 1, 2, 0}, {3, 1, 3, 0}
-	};
-	FilterEvalWorkspace ws{};
+	add_cmp_const(fn_u8, StepKind::CONST_UINT8, 100, 0, LogicalType::Boolean(), CmpKind::GT, 0);
+	add_cmp_const(fn_i16, StepKind::CONST_INT16, 0, 1, LogicalType::Smallint(), CmpKind::GE, 2);
+	add_cmp_const(fn_u32, StepKind::CONST_UINT32, 2500000000u, 2, LogicalType::UInteger(), CmpKind::GT, 4);
+	add_cmp_const(fn_f32, StepKind::CONST_FLOAT32, f_bits, 3, LogicalType::Real(), CmpKind::GT, 6);
+
+	ExprEvalScratchState st{};
+	st.Init(nullptr, prog);
+	ExecCtx ctx{};
 	uint16_t sel[pg_yaap::DEFAULT_CHUNK_SIZE];
-	const uint16_t matched = EvalFilterProgramVectorized(
-		inputs.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX,
-		exprs, 4, steps, 4, nullptr, fchunk, ws, sel);
+	const uint16_t matched = EvalExprProgramSelect(ctx, fchunk, st, sel);
 	assert(matched == 1 && sel[0] == 1);
 }
 

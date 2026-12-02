@@ -4,6 +4,7 @@
 #include "types/logical_type.hpp"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace yaap::core {
@@ -11,15 +12,17 @@ namespace yaap::core {
 struct BoundFunction {
 	FunctionProviderKind provider = FunctionProviderKind::NATIVE;
 	NativeKernelId native_kernel_id = NativeKernelId::kNone;
+	std::string canonical_name;
+	uint64_t kernel_hash = 0;
 	FunctionSignature signature{};
 	FunctionProperties properties{};
-	uint64_t op_param = 0;
+	KernelBindData bind_data{};
 	std::vector<uint8_t> host_payload;
 
 	bool IsValid() const noexcept
 	{
 		return provider == FunctionProviderKind::NATIVE
-			? (native_kernel_id != NativeKernelId::kNone)
+			? (native_kernel_id != NativeKernelId::kNone && kernel_hash != 0)
 			: (!host_payload.empty());
 	}
 

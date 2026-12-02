@@ -61,6 +61,20 @@ void CollectColumnBindingsByMask(Expression* expression,
         case ExpressionType::BOUND_COMPARISON:
         case ExpressionType::OPAQUE:
             return;
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            for (auto& chk : c->case_checks) {
+                CollectColumnBindingsByMask(chk.when_expr.get(), left_mask, right_mask, filter_info);
+                CollectColumnBindingsByMask(chk.then_expr.get(), left_mask, right_mask, filter_info);
+            }
+            CollectColumnBindingsByMask(c->else_expr.get(), left_mask, right_mask, filter_info);
+            return;
+        }
+        case ExpressionType::BOUND_CAST: {
+            CollectColumnBindingsByMask(
+                static_cast<BoundCastExpression*>(expression)->child.get(), left_mask, right_mask, filter_info);
+            return;
+        }
     }
 }
 
@@ -98,6 +112,18 @@ uint64_t ExtractExpressionMask(Expression* expression) {
             }
             return mask;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            uint64_t mask = 0;
+            for (auto& chk : c->case_checks) {
+                mask |= ExtractExpressionMask(chk.when_expr.get());
+                mask |= ExtractExpressionMask(chk.then_expr.get());
+            }
+            mask |= ExtractExpressionMask(c->else_expr.get());
+            return mask;
+        }
+        case ExpressionType::BOUND_CAST:
+            return ExtractExpressionMask(static_cast<BoundCastExpression*>(expression)->child.get());
         case ExpressionType::BOUND_SUBQUERY:
         case ExpressionType::BOUND_CONSTANT:
         case ExpressionType::BOUND_COMPARISON:
@@ -168,6 +194,8 @@ bool TryExtractJoinSides(Expression* expression, uint64_t& left_mask, uint64_t& 
         case ExpressionType::BOUND_COLUMN_REF:
         case ExpressionType::BOUND_CONSTANT:
         case ExpressionType::BOUND_AGGREGATE:
+        case ExpressionType::BOUND_CASE:
+        case ExpressionType::BOUND_CAST:
         case ExpressionType::BOUND_SUBQUERY:
         case ExpressionType::BOUND_COMPARISON:
         case ExpressionType::OPAQUE:

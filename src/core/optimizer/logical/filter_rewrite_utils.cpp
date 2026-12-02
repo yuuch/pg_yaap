@@ -225,6 +225,20 @@ bool CanRewriteProjectionFilter(
             }
             return true;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            for (auto& chk : c->case_checks) {
+                if (!CanRewriteProjectionFilter(chk.when_expr.get(), replacements) ||
+                    !CanRewriteProjectionFilter(chk.then_expr.get(), replacements)) {
+                    return false;
+                }
+            }
+            return !c->else_expr || CanRewriteProjectionFilter(c->else_expr.get(), replacements);
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            return CanRewriteProjectionFilter(cast->child.get(), replacements);
+        }
         default:
             return false;
     }

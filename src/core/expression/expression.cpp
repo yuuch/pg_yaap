@@ -67,12 +67,8 @@ WrapWithCastKernel(std::unique_ptr<Expression> expr,
 	if (!expr || kid == core::NativeKernelId::kNone || !target_type.IsValid())
 		return expr;
 	const auto &reg = core::FunctionRegistry::Instance();
-	auto cast_fn = std::make_unique<BoundFunctionExpression>(
-		"cast",
-		reg.MakeNativeBoundFunction(kid, "cast", {expr->return_type.id}, target_type.id),
-		target_type);
-	cast_fn->children.push_back(std::move(expr));
-	return cast_fn;
+	auto bf = reg.MakeNativeBoundFunction(kid, "cast", {expr->return_type}, target_type);
+	return std::make_unique<BoundCastExpression>(std::move(expr), target_type, std::move(bf), false);
 }
 
 inline bool
@@ -89,21 +85,355 @@ SymbolToCmpKind(const std::string &sym, core::CmpKind &out) noexcept
 	return false;
 }
 
+inline void
+HashMix(uint64_t &h, uint64_t v) noexcept
+{
+	h ^= v;
+	h *= 1099511628211ULL;
+}
+
+inline void
+HashString(uint64_t &h, const std::string &s) noexcept
+{
+	HashMix(h, static_cast<uint64_t>(s.size()));
+	for (unsigned char c : s)
+		HashMix(h, static_cast<uint64_t>(c));
+}
+
+inline void
+HashLogicalType(uint64_t &h, const core::LogicalType &t) noexcept
+{
+	HashMix(h, static_cast<uint64_t>(t.id));
+	HashMix(h, static_cast<uint64_t>(t.physical_type));
+	HashMix(h, static_cast<uint64_t>(t.precision));
+	HashMix(h, static_cast<uint64_t>(static_cast<uint8_t>(t.scale)));
+	HashMix(h, static_cast<uint64_t>(t.fixed_byte_len));
+	HashMix(h, static_cast<uint64_t>(t.ext_handle));
+}
+
+inline uint64_t
+HashBoundFunction(const core::BoundFunction &bf) noexcept
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(bf.provider));
+	HashMix(h, static_cast<uint64_t>(bf.native_kernel_id));
+	HashMix(h, bf.kernel_hash);
+	HashMix(h, bf.bind_data.Hash());
+	HashLogicalType(h, bf.signature.return_type);
+	HashMix(h, static_cast<uint64_t>(bf.signature.arg_types.size()));
+	for (const auto &at : bf.signature.arg_types)
+		HashLogicalType(h, at);
+	HashMix(h, static_cast<uint64_t>(bf.host_payload.size()));
+	for (uint8_t b : bf.host_payload)
+		HashMix(h, static_cast<uint64_t>(b));
+	return h;
+}
+
+inline bool
+BoundFunctionsEqual(const core::BoundFunction &a, const core::BoundFunction &b) noexcept
+{
+	return a.provider == b.provider &&
+		   a.native_kernel_id == b.native_kernel_id &&
+		   a.kernel_hash == b.kernel_hash &&
+		   a.bind_data == b.bind_data &&
+		   a.signature.return_type == b.signature.return_type &&
+		   a.signature.arg_types == b.signature.arg_types &&
+		   a.host_payload == b.host_payload;
+}
+
 }  // namespace
+
+std::unique_ptr<Expression>
+BoundColumnRefExpression::Copy() const
+{
+	return Clone();
+}
+
+bool
+BoundColumnRefExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_COLUMN_REF)
+		return false;
+	const auto &o = static_cast<const BoundColumnRefExpression &>(other);
+	return binding.table_index.index == o.binding.table_index.index &&
+		   binding.column_index.index == o.binding.column_index.index &&
+		   return_type == o.return_type;
+}
+
+uint64_t
+BoundColumnRefExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_COLUMN_REF));
+	HashMix(h, static_cast<uint64_t>(binding.table_index.index));
+	HashMix(h, static_cast<uint64_t>(binding.column_index.index));
+	HashLogicalType(h, return_type);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundConstantExpression::Copy() const
+{
+	return Clone();
+}
+
+bool
+BoundConstantExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto &o = static_cast<const BoundConstantExpression &>(other);
+	return val.Equals(o.val);
+}
+
+uint64_t
+BoundConstantExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CONSTANT));
+	HashMix(h, val.Hash());
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundFunctionExpression::Copy() const
+{
+	auto copy = CloneHeader();
+	copy->children.reserve(children.size());
+	for (const auto &ch : children)
+		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	return copy;
+}
+
+bool
+BoundFunctionExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_FUNCTION)
+		return false;
+	const auto &o = static_cast<const BoundFunctionExpression &>(other);
+	if (function_name != o.function_name ||
+		winref != o.winref ||
+		return_type != o.return_type ||
+		!BoundFunctionsEqual(bound_fn, o.bound_fn) ||
+		children.size() != o.children.size())
+		return false;
+	for (size_t i = 0; i < children.size(); ++i)
+	{
+		if ((children[i] == nullptr) != (o.children[i] == nullptr))
+			return false;
+		if (children[i] && !children[i]->Equals(*o.children[i]))
+			return false;
+	}
+	return true;
+}
+
+uint64_t
+BoundFunctionExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_FUNCTION));
+	HashString(h, function_name);
+	HashMix(h, static_cast<uint64_t>(winref));
+	HashLogicalType(h, return_type);
+	HashMix(h, HashBoundFunction(bound_fn));
+	HashMix(h, static_cast<uint64_t>(children.size()));
+	for (const auto &ch : children)
+		HashMix(h, ch ? ch->Hash() : 0ULL);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundAggregateExpression::Copy() const
+{
+	auto copy = CloneHeader();
+	copy->children.reserve(children.size());
+	for (const auto &ch : children)
+		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	return copy;
+}
+
+bool
+BoundAggregateExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_AGGREGATE)
+		return false;
+	const auto &o = static_cast<const BoundAggregateExpression &>(other);
+	if (function_name != o.function_name ||
+		!bound_agg.Equals(o.bound_agg) ||
+		is_distinct != o.is_distinct ||
+		return_type != o.return_type ||
+		children.size() != o.children.size())
+		return false;
+	for (size_t i = 0; i < children.size(); ++i)
+	{
+		if ((children[i] == nullptr) != (o.children[i] == nullptr))
+			return false;
+		if (children[i] && !children[i]->Equals(*o.children[i]))
+			return false;
+	}
+	return true;
+}
+
+uint64_t
+BoundAggregateExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_AGGREGATE));
+	HashString(h, function_name);
+	HashMix(h, bound_agg.Hash());
+	HashMix(h, static_cast<uint64_t>(is_distinct ? 1 : 0));
+	HashLogicalType(h, return_type);
+	HashMix(h, static_cast<uint64_t>(children.size()));
+	for (const auto &ch : children)
+		HashMix(h, ch ? ch->Hash() : 0ULL);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundConjunctionExpression::Copy() const
+{
+	auto copy = std::make_unique<BoundConjunctionExpression>(conjunction_kind);
+	copy->return_type = return_type;
+	copy->children.reserve(children.size());
+	for (const auto &ch : children)
+		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	return copy;
+}
+
+bool
+BoundConjunctionExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_CONJUNCTION)
+		return false;
+	const auto &o = static_cast<const BoundConjunctionExpression &>(other);
+	if (conjunction_kind != o.conjunction_kind ||
+		return_type != o.return_type ||
+		children.size() != o.children.size())
+		return false;
+	for (size_t i = 0; i < children.size(); ++i)
+	{
+		if ((children[i] == nullptr) != (o.children[i] == nullptr))
+			return false;
+		if (children[i] && !children[i]->Equals(*o.children[i]))
+			return false;
+	}
+	return true;
+}
+
+uint64_t
+BoundConjunctionExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CONJUNCTION));
+	HashMix(h, static_cast<uint64_t>(conjunction_kind));
+	HashLogicalType(h, return_type);
+	HashMix(h, static_cast<uint64_t>(children.size()));
+	for (const auto &ch : children)
+		HashMix(h, ch ? ch->Hash() : 0ULL);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundCaseExpression::Copy() const
+{
+	auto copy = std::make_unique<BoundCaseExpression>(return_type);
+	copy->case_checks.reserve(case_checks.size());
+	for (const auto &chk : case_checks)
+	{
+		CaseCheck cc;
+		cc.when_expr = chk.when_expr ? chk.when_expr->Copy() : nullptr;
+		cc.then_expr = chk.then_expr ? chk.then_expr->Copy() : nullptr;
+		copy->case_checks.push_back(std::move(cc));
+	}
+	copy->else_expr = else_expr ? else_expr->Copy() : nullptr;
+	return copy;
+}
+
+bool
+BoundCaseExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_CASE)
+		return false;
+	const auto &o = static_cast<const BoundCaseExpression &>(other);
+	if (return_type != o.return_type || case_checks.size() != o.case_checks.size())
+		return false;
+	for (size_t i = 0; i < case_checks.size(); ++i)
+	{
+		const auto &a = case_checks[i];
+		const auto &b = o.case_checks[i];
+		if ((a.when_expr == nullptr) != (b.when_expr == nullptr) ||
+			(a.then_expr == nullptr) != (b.then_expr == nullptr))
+			return false;
+		if (a.when_expr && !a.when_expr->Equals(*b.when_expr))
+			return false;
+		if (a.then_expr && !a.then_expr->Equals(*b.then_expr))
+			return false;
+	}
+	if ((else_expr == nullptr) != (o.else_expr == nullptr))
+		return false;
+	if (else_expr && !else_expr->Equals(*o.else_expr))
+		return false;
+	return true;
+}
+
+uint64_t
+BoundCaseExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CASE));
+	HashLogicalType(h, return_type);
+	HashMix(h, static_cast<uint64_t>(case_checks.size()));
+	for (const auto &chk : case_checks)
+	{
+		HashMix(h, chk.when_expr ? chk.when_expr->Hash() : 0ULL);
+		HashMix(h, chk.then_expr ? chk.then_expr->Hash() : 0ULL);
+	}
+	HashMix(h, else_expr ? else_expr->Hash() : 0ULL);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundCastExpression::Copy() const
+{
+	return std::make_unique<BoundCastExpression>(
+		child ? child->Copy() : nullptr,
+		return_type,
+		bound_fn,
+		try_cast);
+}
+
+bool
+BoundCastExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_CAST)
+		return false;
+	const auto &o = static_cast<const BoundCastExpression &>(other);
+	if (return_type != o.return_type ||
+		try_cast != o.try_cast ||
+		!BoundFunctionsEqual(bound_fn, o.bound_fn))
+		return false;
+	if ((child == nullptr) != (o.child == nullptr))
+		return false;
+	return child == nullptr || child->Equals(*o.child);
+}
+
+uint64_t
+BoundCastExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CAST));
+	HashLogicalType(h, return_type);
+	HashMix(h, static_cast<uint64_t>(try_cast ? 1 : 0));
+	HashMix(h, HashBoundFunction(bound_fn));
+	HashMix(h, child ? child->Hash() : 0ULL);
+	return h;
+}
 
 bool
 ExpressionIsUnwrappedConstant(const Expression *expr) noexcept
 {
-	while (expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION)
-	{
-		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-		if (fn->function_name == "cast" && fn->children.size() == 1 && fn->children[0])
-		{
-			expr = fn->children[0].get();
-			continue;
-		}
-		break;
-	}
+	while (expr != nullptr && expr->type == ExpressionType::BOUND_CAST)
+		expr = static_cast<const BoundCastExpression *>(expr)->child.get();
 	return expr != nullptr && expr->type == ExpressionType::BOUND_CONSTANT;
 }
 
@@ -284,8 +614,8 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 
 	out.return_type = core::LogicalType::Boolean();
 	out.bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-		kid, op_symbol, {common.id, common.id}, core::LogicalTypeId::BOOLEAN,
-		static_cast<uint64_t>(kind));
+		kid, op_symbol, {common, common}, core::LogicalType::Boolean(),
+		core::KernelBindData::Cmp(kind));
 	return true;
 }
 
@@ -385,7 +715,7 @@ TryResolveBinaryArithBinding(const std::string &op_symbol,
 
 	out.return_type = common;
 	out.bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-		kid, op_symbol, {common.id, common.id}, common.id);
+		kid, op_symbol, {common, common}, common);
 	return true;
 }
 
@@ -437,27 +767,6 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 	fn->children.push_back(std::move(lhs));
 	fn->children.push_back(std::move(rhs));
 	return fn;
-}
-
-std::string
-BoundFunctionFingerprint(const BoundFunctionExpression &fn)
-{
-	std::ostringstream ss;
-	ss << fn.function_name
-	   << ":k=" << static_cast<unsigned>(fn.bound_fn.native_kernel_id)
-	   << ":p=" << fn.bound_fn.op_param
-	   << ":r=" << fn.return_type.ToString();
-	if (!fn.bound_fn.host_payload.empty())
-	{
-		uint64_t h = 14695981039346656037ULL;
-		for (uint8_t b : fn.bound_fn.host_payload)
-		{
-			h ^= b;
-			h *= 1099511628211ULL;
-		}
-		ss << ":hp=" << h;
-	}
-	return ss.str();
 }
 
 }  // namespace yaap

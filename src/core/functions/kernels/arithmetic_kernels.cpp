@@ -340,7 +340,7 @@ ExecuteMixedBankIntBinary(EvalCtx &ctx,
 		}
 	};
 
-	if (ctx.active_rows_override == nullptr && l_const && r_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l_const && r_const)
 	{
 		if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
 		{
@@ -352,7 +352,7 @@ ExecuteMixedBankIntBinary(EvalCtx &ctx,
 		emit_c(fn(l, r), false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr &&
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
 		((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
 		 (r_const && arena.ConstantIsNull(rhs_op.slot))))
 	{
@@ -413,7 +413,7 @@ ExecuteMixedBankIntUnary(EvalCtx &ctx,
 		}
 	};
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -681,7 +681,7 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 		}
 	};
 
-	if (ctx.active_rows_override == nullptr && l_const && r_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l_const && r_const)
 	{
 		if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
 		{
@@ -691,7 +691,7 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 		EmitDecimalConstant(arena, step.out, eval_wide(ReadDecimalConst(arena, lhs_op), ReadDecimalConst(arena, rhs_op)));
 		return;
 	}
-	if (ctx.active_rows_override == nullptr &&
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
 		((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
 		 (r_const && arena.ConstantIsNull(rhs_op.slot))))
 	{
@@ -948,7 +948,7 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			{
 				if (arena.ConstantIsNull(dig_op.slot))
 				{
-					if (ctx.active_rows_override == nullptr)
+					if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					{
 						arena.SetNullConstant(step.out.slot, out_bank);
 					}
@@ -963,12 +963,12 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			}
 			else
 			{
-				target_digits = static_cast<int>(static_cast<int32_t>(step.op_param));
+				target_digits = step.bind_data.AsRoundDigits();
 			}
 		}
 		else
 		{
-			target_digits = static_cast<int>(static_cast<int32_t>(step.op_param));
+			target_digits = step.bind_data.AsRoundDigits();
 		}
 	}
 
@@ -1032,7 +1032,7 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		}
 	};
 
-	if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && arena.IsConstant(in_op.slot))
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -1079,67 +1079,102 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 void
 RegisterArithmeticKernels(FunctionRegistry &reg)
 {
-	static constexpr FunctionProperties kPureThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
-	static constexpr FunctionProperties kPureNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureThrow{
+		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureNoThrow{
+		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	/* SMALLINT (16-bit checked) */
-	reg.RegisterKernel(NativeKernelId::kAddI16Checked, IntCheckedBinaryFn<int16_t, PhysicalType::INT16, AddI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kSubI16Checked, IntCheckedBinaryFn<int16_t, PhysicalType::INT16, SubI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kMulI16Checked, IntCheckedBinaryFn<int16_t, PhysicalType::INT16, MulI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDivI16Checked, IntBinaryFn<int16_t, PhysicalType::INT16, DivI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kModI16Checked, IntBinaryFn<int16_t, PhysicalType::INT16, ModI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegI16Checked, IntCheckedUnaryFn<int16_t, PhysicalType::INT16, NegI16Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsI16Checked, IntCheckedUnaryFn<int16_t, PhysicalType::INT16, AbsI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAddI16Checked, "arith.add_i16_checked", IntCheckedBinaryFn<int16_t, PhysicalType::INT16, AddI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubI16Checked, "arith.sub_i16_checked", IntCheckedBinaryFn<int16_t, PhysicalType::INT16, SubI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulI16Checked, "arith.mul_i16_checked", IntCheckedBinaryFn<int16_t, PhysicalType::INT16, MulI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivI16Checked, "arith.div_i16_checked", IntBinaryFn<int16_t, PhysicalType::INT16, DivI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModI16Checked, "arith.mod_i16_checked", IntBinaryFn<int16_t, PhysicalType::INT16, ModI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegI16Checked, "arith.neg_i16_checked", IntCheckedUnaryFn<int16_t, PhysicalType::INT16, NegI16Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsI16Checked, "arith.abs_i16_checked", IntCheckedUnaryFn<int16_t, PhysicalType::INT16, AbsI16Op>, kPureThrow);
 
 	/* INTEGER (32-bit checked) */
-	reg.RegisterKernel(NativeKernelId::kAddI32Checked, IntCheckedBinaryFn<int32_t, PhysicalType::INT32, AddI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kSubI32Checked, IntCheckedBinaryFn<int32_t, PhysicalType::INT32, SubI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kMulI32Checked, IntCheckedBinaryFn<int32_t, PhysicalType::INT32, MulI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDivI32Checked, IntBinaryFn<int32_t, PhysicalType::INT32, DivI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kModI32Checked, IntBinaryFn<int32_t, PhysicalType::INT32, ModI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegI32Checked, IntCheckedUnaryFn<int32_t, PhysicalType::INT32, NegI32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsI32Checked, IntCheckedUnaryFn<int32_t, PhysicalType::INT32, AbsI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAddI32Checked, "arith.add_i32_checked", IntCheckedBinaryFn<int32_t, PhysicalType::INT32, AddI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubI32Checked, "arith.sub_i32_checked", IntCheckedBinaryFn<int32_t, PhysicalType::INT32, SubI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulI32Checked, "arith.mul_i32_checked", IntCheckedBinaryFn<int32_t, PhysicalType::INT32, MulI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivI32Checked, "arith.div_i32_checked", IntBinaryFn<int32_t, PhysicalType::INT32, DivI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModI32Checked, "arith.mod_i32_checked", IntBinaryFn<int32_t, PhysicalType::INT32, ModI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegI32Checked, "arith.neg_i32_checked", IntCheckedUnaryFn<int32_t, PhysicalType::INT32, NegI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsI32Checked, "arith.abs_i32_checked", IntCheckedUnaryFn<int32_t, PhysicalType::INT32, AbsI32Op>, kPureThrow);
 
 	/* BIGINT (64-bit checked) */
-	reg.RegisterKernel(NativeKernelId::kAddI64Checked, IntCheckedBinaryFn<int64_t, PhysicalType::INT64, AddI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kSubI64Checked, IntCheckedBinaryFn<int64_t, PhysicalType::INT64, SubI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kMulI64Checked, IntCheckedBinaryFn<int64_t, PhysicalType::INT64, MulI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDivI64Checked, IntBinaryFn<int64_t, PhysicalType::INT64, DivI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kModI64Checked, IntBinaryFn<int64_t, PhysicalType::INT64, ModI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegI64Checked, IntCheckedUnaryFn<int64_t, PhysicalType::INT64, NegI64Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsI64Checked, IntCheckedUnaryFn<int64_t, PhysicalType::INT64, AbsI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAddI64Checked, "arith.add_i64_checked", IntCheckedBinaryFn<int64_t, PhysicalType::INT64, AddI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubI64Checked, "arith.sub_i64_checked", IntCheckedBinaryFn<int64_t, PhysicalType::INT64, SubI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulI64Checked, "arith.mul_i64_checked", IntCheckedBinaryFn<int64_t, PhysicalType::INT64, MulI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivI64Checked, "arith.div_i64_checked", IntBinaryFn<int64_t, PhysicalType::INT64, DivI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModI64Checked, "arith.mod_i64_checked", IntBinaryFn<int64_t, PhysicalType::INT64, ModI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegI64Checked, "arith.neg_i64_checked", IntCheckedUnaryFn<int64_t, PhysicalType::INT64, NegI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsI64Checked, "arith.abs_i64_checked", IntCheckedUnaryFn<int64_t, PhysicalType::INT64, AbsI64Op>, kPureThrow);
 
 	/* DECIMAL (scaled int64 + native INT128) */
-	reg.RegisterKernel(NativeKernelId::kAddDec, DecimalBinaryFn<ArithOp::ADD>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kSubDec, DecimalBinaryFn<ArithOp::SUB>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kMulDec, DecimalBinaryFn<ArithOp::MUL>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDivDec, DecimalBinaryFn<ArithOp::DIV>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kModDec, DecimalBinaryFn<ArithOp::MOD>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegDec, DecimalUnaryFn<DecimalUnaryKind::NEG>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsDec, DecimalUnaryFn<DecimalUnaryKind::ABS>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kRoundDec, DecimalUnaryFn<DecimalUnaryKind::ROUND>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kFloorDec, DecimalUnaryFn<DecimalUnaryKind::FLOOR>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCeilDec, DecimalUnaryFn<DecimalUnaryKind::CEIL>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kRescaleDec, DecimalUnaryFn<DecimalUnaryKind::RESCALE>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAddDec, "arith.add_dec", DecimalBinaryFn<ArithOp::ADD>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubDec, "arith.sub_dec", DecimalBinaryFn<ArithOp::SUB>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulDec, "arith.mul_dec", DecimalBinaryFn<ArithOp::MUL>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivDec, "arith.div_dec", DecimalBinaryFn<ArithOp::DIV>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModDec, "arith.mod_dec", DecimalBinaryFn<ArithOp::MOD>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegDec, "arith.neg_dec", DecimalUnaryFn<DecimalUnaryKind::NEG>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsDec, "arith.abs_dec", DecimalUnaryFn<DecimalUnaryKind::ABS>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kRoundDec, "arith.round_dec", DecimalUnaryFn<DecimalUnaryKind::ROUND>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kFloorDec, "arith.floor_dec", DecimalUnaryFn<DecimalUnaryKind::FLOOR>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCeilDec, "arith.ceil_dec", DecimalUnaryFn<DecimalUnaryKind::CEIL>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kRescaleDec, "arith.rescale_dec", DecimalUnaryFn<DecimalUnaryKind::RESCALE>, kPureThrow);
 
 	/* REAL (FLOAT32 checked for overflow / underflow / div0) */
-	reg.RegisterKernel(NativeKernelId::kAddF32, Float32BinaryFn<AddF32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kSubF32, Float32BinaryFn<SubF32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kMulF32, Float32BinaryFn<MulF32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kDivF32, Float32BinaryFn<DivF32Op>, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegF32, Float32UnaryFn<NegF32Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsF32, Float32UnaryFn<AbsF32Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAddF32, "arith.add_f32", Float32BinaryFn<AddF32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubF32, "arith.sub_f32", Float32BinaryFn<SubF32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulF32, "arith.mul_f32", Float32BinaryFn<MulF32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivF32, "arith.div_f32", Float32BinaryFn<DivF32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegF32, "arith.neg_f32", Float32UnaryFn<NegF32Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsF32, "arith.abs_f32", Float32UnaryFn<AbsF32Op>, kPureNoThrow);
 
 	/* DOUBLE */
-	reg.RegisterKernel(NativeKernelId::kAddF64, DoubleBinaryFn<AddF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kSubF64, DoubleBinaryFn<SubF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kMulF64, DoubleBinaryFn<MulF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kDivF64, DoubleDivFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kNegF64, DoubleUnaryFn<NegF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kAbsF64, DoubleUnaryFn<AbsF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kRoundF64, DoubleUnaryFn<RoundF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kFloorF64, DoubleUnaryFn<FloorF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCeilF64, DoubleUnaryFn<CeilF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAddF64, "arith.add_f64", DoubleBinaryFn<AddF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kSubF64, "arith.sub_f64", DoubleBinaryFn<SubF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kMulF64, "arith.mul_f64", DoubleBinaryFn<MulF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDivF64, "arith.div_f64", DoubleDivFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegF64, "arith.neg_f64", DoubleUnaryFn<NegF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsF64, "arith.abs_f64", DoubleUnaryFn<AbsF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kRoundF64, "arith.round_f64", DoubleUnaryFn<RoundF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kFloorF64, "arith.floor_f64", DoubleUnaryFn<FloorF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCeilF64, "arith.ceil_f64", DoubleUnaryFn<CeilF64Op>, kPureNoThrow);
+
+	/* Core arithmetic overloads for binder / optimizer resolution */
+	auto reg_bin = [&](LogicalTypeId tid, NativeKernelId add_k, NativeKernelId sub_k,
+					   NativeKernelId mul_k, NativeKernelId div_k) {
+		reg.RegisterOverload("+", {tid, tid}, tid, add_k);
+		reg.RegisterOverload("-", {tid, tid}, tid, sub_k);
+		reg.RegisterOverload("*", {tid, tid}, tid, mul_k);
+		reg.RegisterOverload("/", {tid, tid}, tid, div_k);
+	};
+	reg_bin(LogicalTypeId::SMALLINT, NativeKernelId::kAddI16Checked, NativeKernelId::kSubI16Checked,
+			NativeKernelId::kMulI16Checked, NativeKernelId::kDivI16Checked);
+	reg_bin(LogicalTypeId::INTEGER, NativeKernelId::kAddI32Checked, NativeKernelId::kSubI32Checked,
+			NativeKernelId::kMulI32Checked, NativeKernelId::kDivI32Checked);
+	reg_bin(LogicalTypeId::BIGINT, NativeKernelId::kAddI64Checked, NativeKernelId::kSubI64Checked,
+			NativeKernelId::kMulI64Checked, NativeKernelId::kDivI64Checked);
+	reg_bin(LogicalTypeId::DECIMAL, NativeKernelId::kAddDec, NativeKernelId::kSubDec,
+			NativeKernelId::kMulDec, NativeKernelId::kDivDec);
+	reg_bin(LogicalTypeId::REAL, NativeKernelId::kAddF32, NativeKernelId::kSubF32,
+			NativeKernelId::kMulF32, NativeKernelId::kDivF32);
+	reg_bin(LogicalTypeId::DOUBLE, NativeKernelId::kAddF64, NativeKernelId::kSubF64,
+			NativeKernelId::kMulF64, NativeKernelId::kDivF64);
+	reg.RegisterOverload("%", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
+						 NativeKernelId::kModI32Checked);
+	reg.RegisterOverload("%", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
+						 NativeKernelId::kModI64Checked);
+	reg.RegisterOverload("abs", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER, NativeKernelId::kAbsI32Checked);
+	reg.RegisterOverload("abs", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT, NativeKernelId::kAbsI64Checked);
+	reg.RegisterOverload("abs", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, NativeKernelId::kAbsDec);
+	reg.RegisterOverload("abs", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE, NativeKernelId::kAbsF64);
+	reg.RegisterOverload("-", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER, NativeKernelId::kNegI32Checked);
+	reg.RegisterOverload("-", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT, NativeKernelId::kNegI64Checked);
+	reg.RegisterOverload("-", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, NativeKernelId::kNegDec);
+	reg.RegisterOverload("-", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE, NativeKernelId::kNegF64);
 }
 
 }  // namespace yaap::core::kernels

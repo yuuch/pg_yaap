@@ -13,6 +13,8 @@
 #include "tuple_data_layout.hpp"
 #include "core/data_chunk.hpp"
 
+#include <algorithm>
+
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
@@ -61,6 +63,7 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MIN_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::MAX_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::STDDEV_SAMP:  return 24;
+		case TdcAggKind::GENERIC_CALLBACK: return 0;
 	}
 	elog(ERROR, "pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
 		 static_cast<unsigned>(kind));
@@ -120,7 +123,10 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 							   Oid pg_agg_oid,
 							   int16_t numeric_scale,
 							   yaap::core::PhysicalType input_phys,
-							   yaap::core::PhysicalType output_phys)
+							   yaap::core::PhysicalType output_phys,
+							   uint16_t custom_state_width,
+							   uint16_t custom_state_align,
+							   uint64_t agg_hash)
 {
 	Assert(layout != nullptr);
 	if (layout->aggregate_count >= TUPLE_DATA_MAX_COLUMNS)
@@ -128,17 +134,32 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 			 static_cast<unsigned>(TUPLE_DATA_MAX_COLUMNS));
 
 	const uint16_t idx     = layout->aggregate_count;
-	const uint16_t width   = TupleDataLayoutAggregateWidth(kind);
+	const uint16_t width   = (kind == TdcAggKind::GENERIC_CALLBACK)
+		? custom_state_width
+		: TupleDataLayoutAggregateWidth(kind);
+	if (width == 0)
+		elog(ERROR, "pg_yaap: TupleDataLayoutAppendAggregate zero width for kind %u",
+			 static_cast<unsigned>(kind));
+	const uint16_t align   = std::max<uint16_t>(8u, custom_state_align);
+	if (align > 8u)
+	{
+		const uint16_t rem = static_cast<uint16_t>(layout->row_width % align);
+		if (rem != 0)
+			layout->row_width = static_cast<uint16_t>(layout->row_width + (align - rem));
+	}
 	const uint16_t advance = static_cast<uint16_t>((width + 7u) & ~7u);
 	TdcAggregateDesc &agg  = layout->aggregates[idx];
 	agg.kind          = kind;
 	agg.offset        = layout->row_width;
 	agg.width         = width;
+	agg.state_align   = align;
 	agg.src_col_idx   = src_col_idx;
 	agg.numeric_scale = numeric_scale;
 	agg.input_phys    = yaap::core::CanonicalBankType(input_phys);
 	agg.output_phys   = yaap::core::CanonicalBankType(output_phys);
+	agg._pad          = 0;
 	agg.pg_agg_oid    = pg_agg_oid;
+	agg.agg_hash      = agg_hash;
 
 	layout->row_width       = static_cast<uint16_t>(layout->row_width + advance);
 	layout->aggregate_count = static_cast<uint16_t>(idx + 1);

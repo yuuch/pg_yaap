@@ -23,9 +23,7 @@ Reject(std::string msg)
 inline bool
 IsStructuralControlFunction(const yaap::BoundFunctionExpression &fn) noexcept
 {
-	return fn.function_name == "case" ||
-		   fn.function_name == "when" ||
-		   fn.function_name == "coalesce";
+	return fn.function_name == "coalesce";
 }
 
 CapabilityValidationResult
@@ -60,7 +58,7 @@ ValidateExpression(const yaap::Expression *expr)
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
-			if (agg.agg_kind == yaap::AggregateKind::UNKNOWN)
+			if (!agg.bound_agg.IsValid())
 				return Reject("unsupported aggregate kind: " + agg.function_name);
 			for (const auto &ch : agg.children)
 			{
@@ -80,6 +78,35 @@ ValidateExpression(const yaap::Expression *expr)
 					return r;
 			}
 			return {true, ""};
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			if (c.case_checks.empty())
+				return Reject("empty CASE expression");
+			for (const auto &chk : c.case_checks)
+			{
+				auto rw = ValidateExpression(chk.when_expr.get());
+				if (!rw.supported)
+					return rw;
+				auto rt = ValidateExpression(chk.then_expr.get());
+				if (!rt.supported)
+					return rt;
+			}
+			if (c.else_expr)
+			{
+				auto re = ValidateExpression(c.else_expr.get());
+				if (!re.supported)
+					return re;
+			}
+			return {true, ""};
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+			if (!cast.bound_fn.IsValid())
+				return Reject("unbound cast expression");
+			return ValidateExpression(cast.child.get());
 		}
 		default:
 			return Reject("unrecognized expression variant");
@@ -175,7 +202,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		const auto &ba = static_cast<const yaap::BoundAggregateExpression &>(*e);
 		if (ba.is_distinct)
 		{
-			if (ba.agg_kind != yaap::AggregateKind::COUNT || ba.children.size() != 1)
+			if (!ba.bound_agg.IsCount() || ba.children.size() != 1)
 				return Reject("unsupported DISTINCT aggregate: " + ba.function_name);
 			if (!ba.children[0]->return_type.SupportsByteHashEq())
 				return Reject("COUNT(DISTINCT) input lacks deterministic hash equality");
@@ -183,34 +210,42 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 				return Reject("too many COUNT(DISTINCT) aggregates in one GROUP BY");
 			continue;
 		}
-		switch (ba.agg_kind)
+		if (ba.bound_agg.is_generic_callback)
 		{
-			case yaap::AggregateKind::COUNT_STAR:
-				break;
-			case yaap::AggregateKind::COUNT:
-				if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
-					return Reject("unsupported COUNT input type");
-				break;
-			case yaap::AggregateKind::SUM:
-			case yaap::AggregateKind::AVG:
-			case yaap::AggregateKind::STDDEV_SAMP:
-				if (ba.children.size() != 1 || !IsIntOrDecimalAggInput(ba.children[0]->return_type))
-					return Reject("aggregate '" + ba.function_name +
-								  "' unsupported on type " +
-								  (ba.children.empty() ? std::string("none")
-													   : ba.children[0]->return_type.ToString()));
-				break;
-			case yaap::AggregateKind::MIN:
-			case yaap::AggregateKind::MAX:
-				if (ba.children.size() != 1 || !IsMinMaxSupportedType(ba.children[0]->return_type))
-					return Reject("aggregate '" + ba.function_name +
-								  "' unsupported on type " +
-								  (ba.children.empty() ? std::string("none")
-													   : ba.children[0]->return_type.ToString()));
-				break;
-			default:
-				return Reject("unsupported aggregate kind: " + ba.function_name);
+			if (ba.children.size() != 1 ||
+				yaap::core::AggregateRegistry::Instance().ResolveByHash(ba.bound_agg.agg_hash) == nullptr)
+				return Reject("unsupported generic aggregate: " + ba.function_name);
+			continue;
 		}
+		if (ba.bound_agg.IsCountStar())
+		{
+			continue;
+		}
+		if (ba.bound_agg.IsCount())
+		{
+			if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
+				return Reject("unsupported COUNT input type");
+			continue;
+		}
+		if (ba.bound_agg.IsSum() || ba.bound_agg.IsAvg() || ba.bound_agg.IsStddevSamp())
+		{
+			if (ba.children.size() != 1 || !IsIntOrDecimalAggInput(ba.children[0]->return_type))
+				return Reject("aggregate '" + ba.function_name +
+							  "' unsupported on type " +
+							  (ba.children.empty() ? std::string("none")
+												   : ba.children[0]->return_type.ToString()));
+			continue;
+		}
+		if (ba.bound_agg.IsMin() || ba.bound_agg.IsMax())
+		{
+			if (ba.children.size() != 1 || !IsMinMaxSupportedType(ba.children[0]->return_type))
+				return Reject("aggregate '" + ba.function_name +
+							  "' unsupported on type " +
+							  (ba.children.empty() ? std::string("none")
+												   : ba.children[0]->return_type.ToString()));
+			continue;
+		}
+		return Reject("unsupported aggregate kind: " + ba.function_name);
 	}
 	return {true, ""};
 }

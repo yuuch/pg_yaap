@@ -12,7 +12,8 @@ ExprProgram::AddFuncBinding(const BoundFunction &fn)
 	SerializedFunctionBinding b{};
 	b.provider = fn.provider;
 	b.native_kernel_id = fn.native_kernel_id;
-	b.op_param = fn.op_param;
+	b.kernel_hash = fn.kernel_hash;
+	b.bind_data = fn.bind_data;
 	b.properties = fn.properties;
 	b.sig_return_type = fn.signature.return_type;
 	b.sig_n_args = static_cast<uint8_t>(
@@ -20,6 +21,12 @@ ExprProgram::AddFuncBinding(const BoundFunction &fn)
 	for (uint8_t i = 0; i < b.sig_n_args; ++i)
 		b.sig_arg_types[i] = fn.signature.arg_types[i];
 
+	if (!fn.canonical_name.empty())
+	{
+		b.canonical_name_offset = AppendConstBytes(
+			fn.canonical_name.data(), static_cast<uint32_t>(fn.canonical_name.size()));
+		b.canonical_name_len = static_cast<uint32_t>(fn.canonical_name.size());
+	}
 	if (!fn.signature.name.empty())
 	{
 		b.sig_name_offset = AppendConstBytes(
@@ -90,12 +97,28 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 		const SerializedFunctionBinding &b = func_bindings[i];
 		if (b.provider == FunctionProviderKind::NATIVE)
 		{
-			const NativeKernelMeta *meta = reg.ResolveKernel(b.native_kernel_id);
-			if (meta == nullptr || meta->fn == nullptr)
-				throw CoreEvalError(CoreErrorCode::INTERNAL,
-									"missing native kernel id " +
-										std::to_string(static_cast<unsigned>(b.native_kernel_id)));
+			std::string_view canonical_name;
+			if (b.canonical_name_len > 0 &&
+				static_cast<size_t>(b.canonical_name_offset) + b.canonical_name_len <= const_bytes.size())
+			{
+				canonical_name = std::string_view(
+					const_bytes.data() + b.canonical_name_offset, b.canonical_name_len);
+			}
+			const NativeKernelMeta *meta = (b.kernel_hash != 0 && !canonical_name.empty())
+				? reg.ResolveByHash(b.kernel_hash, canonical_name)
+				: reg.ResolveKernel(b.native_kernel_id);
+			if (meta == nullptr || meta->fn == nullptr ||
+				(b.kernel_hash != 0 && meta->kernel_hash != b.kernel_hash))
+			{
+				throw CoreEvalError(
+					CoreErrorCode::INTERNAL,
+					"missing or mismatched native kernel id=" +
+						std::to_string(static_cast<unsigned>(b.native_kernel_id)) +
+						" hash=" + std::to_string(b.kernel_hash) +
+						" name=" + std::string(canonical_name));
+			}
 			resolved_funcs[i].native_fn = meta->fn;
+			resolved_funcs[i].select_fn = meta->select_fn;
 		}
 		else
 		{
@@ -251,14 +274,14 @@ CopySlotActiveRows(const EvalCtx &ctx,
 
 	if (src.slot == dst.slot && src_bank == dst_bank)
 	{
-		if (ctx.active_rows_override == nullptr)
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			return;
 		if (arena->IsConstant(src.slot))
 			arena->MaterializeConstant(src.slot);
 		return;
 	}
 
-	if (ctx.active_rows_override == nullptr && arena->IsConstant(src.slot))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && arena->IsConstant(src.slot))
 	{
 		if (src_bank == dst_bank)
 		{
@@ -588,7 +611,272 @@ SplitCaseTakenRows(MaskFrame &frame,
 	frame.remaining_count = new_rem;
 }
 
+struct SelectionCtxGuard {
+	EvalCtx &ctx;
+	const uint16_t *saved_override;
+	uint16_t saved_count;
+	bool saved_partial;
+
+	explicit SelectionCtxGuard(EvalCtx &c) noexcept
+		: ctx(c),
+		  saved_override(c.active_rows_override),
+		  saved_count(c.active_count_override),
+		  saved_partial(c.partial_selection) {}
+
+	~SelectionCtxGuard() noexcept
+	{
+		ctx.active_rows_override = saved_override;
+		ctx.active_count_override = saved_count;
+		ctx.partial_selection = saved_partial;
+	}
+};
+
+static uint16_t
+CopyActiveRowsToSel(const EvalCtx &ctx, const EvalBatch &batch, uint16_t *dst_sel) noexcept
+{
+	if (ctx.active_rows_override != nullptr)
+	{
+		const uint16_t n = ctx.active_count_override;
+		if (n > 0 && dst_sel != ctx.active_rows_override)
+			std::memcpy(dst_sel, ctx.active_rows_override, static_cast<size_t>(n) * sizeof(uint16_t));
+		return n;
+	}
+	if (batch.has_selection)
+	{
+		const uint16_t n = batch.sel_count;
+		if (n > 0 && dst_sel != batch.sel_rows)
+			std::memcpy(dst_sel, batch.sel_rows, static_cast<size_t>(n) * sizeof(uint16_t));
+		return n;
+	}
+	const uint16_t n = batch.physical_count;
+	for (uint16_t r = 0; r < n; ++r)
+		dst_sel[r] = r;
+	return n;
+}
+
+static bool
+ReadConstantSlotAsBool(const EvalBatchArena &arena, uint8_t slot)
+{
+	if (arena.ConstantIsNull(slot))
+		return false;
+	switch (arena.ConstantBankType(slot))
+	{
+		case PhysicalType::INT8:   return arena.ConstantUInt8(slot) != 0;
+		case PhysicalType::INT16:  return arena.ConstantInt16(slot) != 0;
+		case PhysicalType::INT32:  return arena.ConstantInt32(slot) != 0;
+		case PhysicalType::UINT32: return arena.ConstantUInt32(slot) != 0;
+		case PhysicalType::INT64:  return arena.ConstantInt64(slot) != 0;
+		case PhysicalType::INT128: return WideIntLow64(arena.ConstantInt128(slot)) != 0;
+		default:                   return false;
+	}
+}
+
+template <typename SlotT>
+static uint16_t
+CompactNonZeroActiveRows(const EvalCtx &ctx,
+						 EvalBatch &batch,
+						 const EvalValidityMask *bv,
+						 bool has_nulls,
+						 const SlotT *ptr,
+						 uint16_t *dst_sel)
+{
+	uint16_t out_n = 0;
+	if (!has_nulls)
+	{
+		if (batch.IsDenseFlat(ctx))
+		{
+			const uint16_t n = batch.physical_count;
+			for (uint16_t r = 0; r < n; ++r)
+			{
+				dst_sel[out_n] = r;
+				out_n += (ptr[r] != 0) ? 1 : 0;
+			}
+			return out_n;
+		}
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			if (ptr[row] != 0)
+				dst_sel[out_n++] = row;
+		});
+		return out_n;
+	}
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (bv->row_is_valid(row) && ptr[row] != 0)
+			dst_sel[out_n++] = row;
+	});
+	return out_n;
+}
+
+static uint16_t
+SelectFromBoolSlot(const EvalCtx &ctx,
+				   EvalBatch &batch,
+				   EvalBatchArena &arena,
+				   uint8_t bool_slot,
+				   const StepOperand *out_op,
+				   uint16_t *dst_sel)
+{
+	if (arena.HasDictionary(bool_slot))
+		arena.MaterializeDictionary(bool_slot);
+	const EvalValidityMask *bv = arena.TryValiditySlot(bool_slot);
+	const bool has_nulls = (bv != nullptr && !bv->is_all_valid());
+
+	const PhysicalType hint_bank =
+		(out_op != nullptr) ? out_op->BankType() : PhysicalType::INT8;
+	if (hint_bank == PhysicalType::INT8)
+	{
+		if (const uint8_t *p = arena.TryUInt8Slot(bool_slot))
+			return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	}
+	else if (hint_bank == PhysicalType::INT16)
+	{
+		if (const int16_t *p = arena.TryInt16Slot(bool_slot))
+			return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	}
+	else if (hint_bank == PhysicalType::INT32)
+	{
+		if (const int32_t *p = arena.TryInt32Slot(bool_slot))
+			return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	}
+	else if (hint_bank == PhysicalType::UINT32)
+	{
+		if (const uint32_t *p = arena.TryUInt32Slot(bool_slot))
+			return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	}
+	else if (hint_bank == PhysicalType::INT64)
+	{
+		if (const int64_t *p = arena.TryInt64Slot(bool_slot))
+			return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	}
+
+	if (const uint8_t *p = arena.TryUInt8Slot(bool_slot))
+		return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	if (const int32_t *p = arena.TryInt32Slot(bool_slot))
+		return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	if (const int64_t *p = arena.TryInt64Slot(bool_slot))
+		return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	if (const int16_t *p = arena.TryInt16Slot(bool_slot))
+		return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	if (const uint32_t *p = arena.TryUInt32Slot(bool_slot))
+		return CompactNonZeroActiveRows(ctx, batch, bv, has_nulls, p, dst_sel);
+	return 0;
+}
+
 }  // namespace
+
+uint16_t
+ExprExecutor::Select(EvalCtx &ctx,
+					 EvalBatch &batch,
+					 const ExprProgram &program,
+					 uint16_t *out_sel)
+{
+	const uint16_t initial_count = batch.ActiveCount(ctx);
+	if (initial_count == 0 || batch.arena == nullptr || out_sel == nullptr)
+		return 0;
+	if (batch.physical_count > kMaxChunkRows)
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "EvalBatch physical_count exceeds kMaxChunkRows");
+	if (program.exprs.empty())
+		return CopyActiveRowsToSel(ctx, batch, out_sel);
+
+	SelectionCtxGuard guard(ctx);
+	EvalBatchArena &arena = *batch.arena;
+	uint16_t buf_a[kMaxChunkRows];
+	uint16_t buf_b[kMaxChunkRows];
+	uint16_t *cur_sel = nullptr;
+	uint16_t cur_count = initial_count;
+
+	const size_t n_exprs = program.exprs.size();
+	for (size_t i = 0; i < n_exprs; ++i)
+	{
+		const BoundExprDesc &expr = program.exprs[i];
+		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > program.steps.size())
+			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
+
+		const bool is_last = (i + 1 == n_exprs);
+		const bool out_aliases_input =
+			(out_sel == ctx.active_rows_override) ||
+			(ctx.active_rows_override == nullptr && batch.has_selection && out_sel == batch.sel_rows);
+		uint16_t *dst_sel = (is_last && !out_aliases_input)
+			? out_sel
+			: ((cur_sel == buf_a) ? buf_b : buf_a);
+
+		if (expr.n_steps > 0)
+		{
+			const SerializedExprStep &last_step =
+				program.steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1];
+			if (last_step.kind == StepKind::CALL_SCALAR)
+			{
+				if (last_step.func_binding_idx >= program.resolved_funcs.size())
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
+				const ResolvedFuncTarget &target = program.resolved_funcs[last_step.func_binding_idx];
+				if (target.select_fn != nullptr)
+				{
+					if (expr.n_steps > 1)
+					{
+						ExecuteRange(ctx,
+									 batch,
+									 program,
+									 expr.first_step_idx,
+									 static_cast<uint16_t>(expr.n_steps - 1));
+					}
+					const uint16_t new_count =
+						target.select_fn(ctx, batch, last_step, program, dst_sel);
+					if (new_count == 0)
+						return 0;
+					cur_sel = dst_sel;
+					cur_count = new_count;
+					if (!is_last)
+					{
+						ctx.active_rows_override = cur_sel;
+						ctx.active_count_override = cur_count;
+						ctx.partial_selection = true;
+					}
+					continue;
+				}
+			}
+			ExecuteRange(ctx, batch, program, expr.first_step_idx, expr.n_steps);
+		}
+
+		const StepOperand *last_out_op = (expr.n_steps > 0)
+			? &program.steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1].out
+			: nullptr;
+		const uint8_t bool_slot = (last_out_op != nullptr)
+			? last_out_op->slot
+			: expr.output_slot;
+
+		if (arena.IsConstant(bool_slot))
+		{
+			if (!ReadConstantSlotAsBool(arena, bool_slot))
+				return 0;
+			if (!is_last)
+				continue;
+			if (cur_sel != nullptr)
+			{
+				if (cur_sel != out_sel)
+					std::memcpy(out_sel, cur_sel, static_cast<size_t>(cur_count) * sizeof(uint16_t));
+				return cur_count;
+			}
+			return CopyActiveRowsToSel(ctx, batch, out_sel);
+		}
+
+		const uint16_t new_count =
+			SelectFromBoolSlot(ctx, batch, arena, bool_slot, last_out_op, dst_sel);
+		if (new_count == 0)
+			return 0;
+		cur_sel = dst_sel;
+		cur_count = new_count;
+		if (!is_last)
+		{
+			ctx.active_rows_override = cur_sel;
+			ctx.active_count_override = cur_count;
+			ctx.partial_selection = true;
+		}
+	}
+
+	if (cur_sel == nullptr)
+		return CopyActiveRowsToSel(ctx, batch, out_sel);
+	if (cur_sel != out_sel)
+		std::memcpy(out_sel, cur_sel, static_cast<size_t>(cur_count) * sizeof(uint16_t));
+	return cur_count;
+}
 
 void
 ExprExecutor::Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program)
@@ -634,8 +922,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		{
 			case StepKind::CONST_UINT8:
 			{
-				const uint8_t c = static_cast<uint8_t>(step.op_param);
-				if (ctx.active_rows_override == nullptr)
+				const uint8_t c = static_cast<uint8_t>(step.imm_u64);
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetUInt8Constant(step.out.slot, c, false);
 				else
 				{
@@ -648,8 +936,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_INT16:
 			{
-				const int16_t c = static_cast<int16_t>(step.op_param);
-				if (ctx.active_rows_override == nullptr)
+				const int16_t c = static_cast<int16_t>(step.imm_u64);
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetInt16Constant(step.out.slot, c, false);
 				else
 				{
@@ -662,8 +950,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_INT32:
 			{
-				const int32_t c = static_cast<int32_t>(step.op_param);
-				if (ctx.active_rows_override == nullptr)
+				const int32_t c = static_cast<int32_t>(step.imm_u64);
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetInt32Constant(step.out.slot, c, false);
 				else
 				{
@@ -676,8 +964,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_UINT32:
 			{
-				const uint32_t c = static_cast<uint32_t>(step.op_param);
-				if (ctx.active_rows_override == nullptr)
+				const uint32_t c = static_cast<uint32_t>(step.imm_u64);
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetUInt32Constant(step.out.slot, c, false);
 				else
 				{
@@ -690,8 +978,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_INT64:
 			{
-				const int64_t c = static_cast<int64_t>(step.op_param);
-				if (ctx.active_rows_override == nullptr)
+				const int64_t c = static_cast<int64_t>(step.imm_u64);
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetInt64Constant(step.out.slot, c, false);
 				else
 				{
@@ -708,7 +996,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_INT128 offset out of bounds");
 				NumericWideInt w{};
 				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
-				if (ctx.active_rows_override == nullptr)
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetInt128Constant(step.out.slot, w, false);
 				else
 				{
@@ -721,10 +1009,10 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_FLOAT32:
 			{
-				const uint32_t bits = static_cast<uint32_t>(step.op_param);
+				const uint32_t bits = static_cast<uint32_t>(step.imm_u64);
 				float f = 0.0f;
 				std::memcpy(&f, &bits, sizeof(float));
-				if (ctx.active_rows_override == nullptr)
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetFloat32Constant(step.out.slot, f, false);
 				else
 				{
@@ -738,8 +1026,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_FLOAT64:
 			{
 				double d = 0.0;
-				std::memcpy(&d, &step.op_param, sizeof(double));
-				if (ctx.active_rows_override == nullptr)
+				std::memcpy(&d, &step.imm_u64, sizeof(double));
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 					arena.SetDoubleConstant(step.out.slot, d, false);
 				else
 				{
@@ -756,7 +1044,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					static_cast<size_t>(step.const_offset) + step.const_len > program.const_bytes.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_BYTES offset out of bounds");
 				const char *ptr = step.const_len > 0 ? (program.const_bytes.data() + step.const_offset) : "";
-				if (ctx.active_rows_override == nullptr)
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 				{
 					arena.SetStringConstant(step.out.slot, ptr, step.const_len, false);
 				}
@@ -771,7 +1059,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			}
 
 			case StepKind::CONST_NULL:
-				if (ctx.active_rows_override == nullptr)
+				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 				{
 					EmitNullConstant(arena, step.out);
 				}
@@ -898,7 +1186,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 				if (frame.taken_count == 0)
 				{
-					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
+					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.imm_u64));
 					ctx.active_rows_override = frame.remaining;
 					ctx.active_count_override = frame.remaining_count;
 				}
@@ -923,8 +1211,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				}
 				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;
-				if (frame.remaining_count == 0 && step.op_param > 0)
-					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
+				if (frame.remaining_count == 0 && step.imm_u64 > 0)
+					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.imm_u64));
 				break;
 			}
 
@@ -971,8 +1259,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;
-				if (frame.remaining_count == 0 && step.op_param > 0)
-					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
+				if (frame.remaining_count == 0 && step.imm_u64 > 0)
+					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.imm_u64));
 				break;
 			}
 

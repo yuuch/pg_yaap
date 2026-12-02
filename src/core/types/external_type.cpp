@@ -62,12 +62,73 @@ TypeRegistry::RegisterExternal(const std::string &name,
 const ExternalTypeDescriptor *
 TypeRegistry::Find(TypeHandle handle) const noexcept
 {
-	if (handle < kFirstExternalTypeHandle)
+	if (handle < kFirstExternalTypeHandle || handle >= kFirstNestedTypeHandle)
 		return nullptr;
 	const size_t idx = static_cast<size_t>(handle - kFirstExternalTypeHandle);
 	if (idx >= descriptors_.size())
 		return nullptr;
 	return &descriptors_[idx];
+}
+
+TypeHandle
+TypeRegistry::RegisterNestedDesc(LogicalTypeId kind, std::vector<StructFieldDesc> children)
+{
+	for (const auto &existing : nested_descriptors_)
+	{
+		if (existing.kind != kind || existing.children.size() != children.size())
+			continue;
+		bool match = true;
+		for (size_t i = 0; i < children.size(); ++i)
+		{
+			if (existing.children[i].name != children[i].name ||
+				!existing.children[i].type.ExactEquals(children[i].type))
+			{
+				match = false;
+				break;
+			}
+		}
+		if (match)
+			return existing.handle;
+	}
+	const TypeHandle handle = kFirstNestedTypeHandle + static_cast<TypeHandle>(nested_descriptors_.size());
+	NestedTypeDescriptor desc;
+	desc.handle = handle;
+	desc.kind = kind;
+	desc.children = std::move(children);
+	nested_descriptors_.push_back(std::move(desc));
+	return handle;
+}
+
+LogicalType
+TypeRegistry::RegisterList(const LogicalType &element_type)
+{
+	const TypeHandle h = RegisterNestedDesc(LogicalTypeId::LIST, {{"element", element_type}});
+	return LogicalType::List(h);
+}
+
+LogicalType
+TypeRegistry::RegisterArray(const LogicalType &element_type)
+{
+	const TypeHandle h = RegisterNestedDesc(LogicalTypeId::ARRAY, {{"element", element_type}});
+	return LogicalType::Array(h);
+}
+
+LogicalType
+TypeRegistry::RegisterStruct(std::vector<StructFieldDesc> fields)
+{
+	const TypeHandle h = RegisterNestedDesc(LogicalTypeId::STRUCT, std::move(fields));
+	return LogicalType::Struct(h);
+}
+
+const NestedTypeDescriptor *
+TypeRegistry::FindNested(TypeHandle handle) const noexcept
+{
+	if (handle < kFirstNestedTypeHandle)
+		return nullptr;
+	const size_t idx = static_cast<size_t>(handle - kFirstNestedTypeHandle);
+	if (idx >= nested_descriptors_.size())
+		return nullptr;
+	return &nested_descriptors_[idx];
 }
 
 }  // namespace yaap::core

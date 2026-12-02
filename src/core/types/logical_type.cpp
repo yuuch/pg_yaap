@@ -29,6 +29,10 @@ LogicalTypeIdName(LogicalTypeId id) noexcept
 		case LogicalTypeId::UUID:         return "UUID";
 		case LogicalTypeId::VARBINARY:    return "VARBINARY";
 		case LogicalTypeId::EXTERNAL:     return "EXTERNAL";
+		case LogicalTypeId::TIMETZ:       return "TIMETZ";
+		case LogicalTypeId::LIST:         return "LIST";
+		case LogicalTypeId::STRUCT:       return "STRUCT";
+		case LogicalTypeId::ARRAY:        return "ARRAY";
 	}
 	return "UNKNOWN";
 }
@@ -45,7 +49,7 @@ LogicalType::ToString() const
 	{
 		s += "(" + std::to_string(fixed_byte_len) + ")";
 	}
-	else if (id == LogicalTypeId::EXTERNAL)
+	else if (id == LogicalTypeId::EXTERNAL || IsNested())
 	{
 		s += "#" + std::to_string(ext_handle) + "(" + PhysicalTypeName(physical_type);
 		if (fixed_byte_len > 0)

@@ -105,7 +105,6 @@ private:
     bool IsColumnConstantEquality(Expression* expression, ColumnBinding& binding, BoundConstantExpression*& constant) const;
     bool IsColumnColumnEquality(Expression* expression, ColumnBinding& left, ColumnBinding& right) const;
     std::string SerializeExpression(Expression* expression) const;
-    std::unique_ptr<Expression> CloneExpression(Expression* expression) const;
     std::unique_ptr<LogicalOperator> InjectFilters(
         std::unique_ptr<LogicalOperator> plan,
         std::map<size_t, std::vector<std::unique_ptr<Expression>>>& filters);

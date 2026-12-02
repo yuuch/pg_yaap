@@ -276,7 +276,7 @@ std::unique_ptr<LogicalOperator> JoinOrderReconstructor::MakeJoinNode(
     join_conditions.reserve(join_filters.size() + residual_filters.size());
     for (const auto* filter : join_filters) {
         if (join_type == JOIN_INNER) {
-            join_conditions.push_back(CloneExpressionTree(filter->condition.expression.get()));
+            join_conditions.push_back(filter->condition.expression ? filter->condition.expression->Copy() : nullptr);
         } else {
             join_conditions.push_back(CloneOrientedFilter(*filter, *left.set, *right.set));
         }
@@ -294,7 +294,8 @@ std::unique_ptr<LogicalOperator> JoinOrderReconstructor::MakeJoinNode(
         std::vector<std::unique_ptr<Expression>> residual_conditions;
         residual_conditions.reserve(residual_filters.size());
         for (const auto* residual : residual_filters) {
-            residual_conditions.push_back(CloneExpressionTree(residual->condition.expression.get()));
+            residual_conditions.push_back(
+                residual->condition.expression ? residual->condition.expression->Copy() : nullptr);
         }
         return PushResidualFilters(std::move(join), std::move(residual_conditions));
     }
@@ -306,7 +307,8 @@ std::unique_ptr<LogicalOperator> JoinOrderReconstructor::MakeJoinNode(
     std::vector<std::unique_ptr<Expression>> residual_conditions;
     residual_conditions.reserve(residual_filters.size());
     for (const auto* residual : residual_filters) {
-        residual_conditions.push_back(CloneExpressionTree(residual->condition.expression.get()));
+        residual_conditions.push_back(
+            residual->condition.expression ? residual->condition.expression->Copy() : nullptr);
     }
     return PushResidualFilters(std::move(cross_product), std::move(residual_conditions));
 }
@@ -336,7 +338,7 @@ std::unique_ptr<Expression> JoinOrderReconstructor::CloneOrientedFilter(
     const JoinOrderRelationSet& left_set,
     const JoinOrderRelationSet& right_set) const {
     bool invert = IsInvertedFilter(filter, left_set, right_set);
-    auto clone = CloneExpressionTree(filter.condition.expression.get());
+    auto clone = filter.condition.expression ? filter.condition.expression->Copy() : nullptr;
     if (!invert || !clone || clone->type != ExpressionType::BOUND_FUNCTION) {
         return clone;
     }

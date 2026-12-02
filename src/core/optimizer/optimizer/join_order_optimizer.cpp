@@ -268,6 +268,18 @@ bool RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &pr
 					return false;
 			return true;
 		}
+		case ExpressionType::BOUND_CASE: {
+			auto *c = static_cast<BoundCaseExpression *>(expr);
+			for (auto &chk : c->case_checks) {
+				if (!RemapSemiProjectionReferences(chk.when_expr.get(), projection) ||
+					!RemapSemiProjectionReferences(chk.then_expr.get(), projection))
+					return false;
+			}
+			return !c->else_expr || RemapSemiProjectionReferences(c->else_expr.get(), projection);
+		}
+		case ExpressionType::BOUND_CAST:
+			return RemapSemiProjectionReferences(
+				static_cast<BoundCastExpression *>(expr)->child.get(), projection);
 		case ExpressionType::BOUND_CONSTANT:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
@@ -311,6 +323,18 @@ bool CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 				if (!CollectSemiBindings(child.get(), bindings)) return false;
 			return true;
 		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks) {
+				if (!CollectSemiBindings(chk.when_expr.get(), bindings) ||
+					!CollectSemiBindings(chk.then_expr.get(), bindings))
+					return false;
+			}
+			return !c->else_expr || CollectSemiBindings(c->else_expr.get(), bindings);
+		}
+		case ExpressionType::BOUND_CAST:
+			return CollectSemiBindings(
+				static_cast<const BoundCastExpression *>(expr)->child.get(), bindings);
 		case ExpressionType::BOUND_CONSTANT:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
@@ -528,7 +552,7 @@ std::unique_ptr<LogicalOperator> PushSelectiveSemiJoinsDown(
 	std::vector<std::unique_ptr<Expression>> rewritten_conditions;
 	rewritten_conditions.reserve(semi->conditions.size());
 	for (const auto &condition : semi->conditions) {
-		auto rewritten = CloneExpressionTree(condition.get());
+		auto rewritten = condition ? condition->Copy() : nullptr;
 		if (!rewritten || (projection != nullptr &&
 			!RemapSemiProjectionReferences(rewritten.get(), *projection)))
 			return plan;

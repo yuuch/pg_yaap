@@ -16,6 +16,7 @@
  */
 
 #include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "functions/aggregate_function.hpp"
 #include "tuple_data_ops.hpp"
 #include "tuple_data_layout.hpp"
 #include "parallel/pipeline/types.hpp"
@@ -233,7 +234,8 @@ TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 		const TdcAggKind k = layout->aggregates[a].kind;
 		if (k == TdcAggKind::STDDEV_SAMP ||
 			k == TdcAggKind::MIN_INT128 ||
-			k == TdcAggKind::MAX_INT128)
+			k == TdcAggKind::MAX_INT128 ||
+			k == TdcAggKind::GENERIC_CALLBACK)
 			return true;
 	}
 	return false;
@@ -390,6 +392,88 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 	std::memcpy(row_ptr + agg_offset, &stored, sizeof(stored));
 }
 
+static inline const yaap::core::AggregateFunction *
+ResolveGenericCallbackAggOrError(const TdcAggregateDesc &agg)
+{
+	const auto *fn = yaap::core::AggregateRegistry::Instance().ResolveByHash(agg.agg_hash);
+	if (unlikely(fn == nullptr || !fn->is_generic_callback ||
+				 fn->init_state == nullptr || fn->update == nullptr ||
+				 fn->combine == nullptr || fn->finalize == nullptr))
+		elog(ERROR, "pg_yaap: missing generic aggregate callback for hash %llu",
+			 static_cast<unsigned long long>(agg.agg_hash));
+	return fn;
+}
+
+static inline void
+UpdateGenericCallbackFromChunkSlot(const yaap::core::AggregateFunction *fn,
+                                   uint8_t *state,
+                                   const PipelineChunk &chunk,
+                                   uint16_t col_idx,
+                                   uint16_t row_idx,
+                                   yaap::core::PhysicalType phys)
+{
+	Assert(col_idx < kDataChunkMaxSlots);
+	if (chunk.is_null(col_idx, row_idx))
+	{
+		fn->update(state, nullptr, true);
+		return;
+	}
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case yaap::core::PhysicalType::INT8:
+		{
+			const uint8_t v = chunk.get_uint8(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::INT16:
+		{
+			const int16_t v = chunk.get_int16(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::INT32:
+		{
+			const int32_t v = chunk.get_int32(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::UINT32:
+		{
+			const uint32_t v = chunk.get_uint32(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::INT64:
+		{
+			const int64_t v = chunk.get_int64(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::INT128:
+		{
+			const NumericWideInt v = chunk.get_int128(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::FLOAT32:
+		{
+			const float v = chunk.get_float32(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		case yaap::core::PhysicalType::FLOAT64:
+		{
+			const double v = chunk.get_double(col_idx, row_idx);
+			fn->update(state, &v, false);
+			break;
+		}
+		default:
+			elog(ERROR, "pg_yaap: unsupported generic aggregate input bank %u",
+				 static_cast<unsigned>(phys));
+	}
+}
+
 static inline void
 InitAggDelta(AggDelta &delta, uint8_t *row_ptr, uint16_t aggregate_count)
 {
@@ -500,6 +584,7 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::GENERIC_CALLBACK:
 				break;
 		}
 	}
@@ -562,6 +647,7 @@ ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::GENERIC_CALLBACK:
 				break;
 		}
 	}
@@ -661,6 +747,107 @@ UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
 }
 
 }  /* namespace */
+
+void
+InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr)
+{
+	Assert(layout != nullptr && row_ptr != nullptr);
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[a];
+		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
+		{
+			const int64_t init_min = INT64_MAX;
+			std::memcpy(row_ptr + agg.offset, &init_min, sizeof(int64_t));
+		}
+		else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
+		{
+			const int64_t init_max = INT64_MIN;
+			std::memcpy(row_ptr + agg.offset, &init_max, sizeof(int64_t));
+		}
+		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
+		{
+			const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
+			std::memcpy(row_ptr + agg.offset, &init_str, sizeof(init_str));
+		}
+		else if (agg.kind == TdcAggKind::GENERIC_CALLBACK)
+		{
+			const auto *fn = ResolveGenericCallbackAggOrError(agg);
+			fn->init_state(row_ptr + agg.offset);
+		}
+	}
+}
+
+void
+UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
+                         uint8_t *row_ptr,
+                         const PipelineChunk &chunk,
+                         uint16_t row_idx)
+{
+	const auto *fn = ResolveGenericCallbackAggOrError(agg);
+	UpdateGenericCallbackFromChunkSlot(fn, row_ptr + agg.offset, chunk, agg.src_col_idx, row_idx, agg.input_phys);
+}
+
+void
+GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
+                         const uint8_t *row_ptr,
+                         PipelineChunk &chunk,
+                         uint16_t out_col,
+                         uint16_t row_idx)
+{
+	const auto *fn = ResolveGenericCallbackAggOrError(agg);
+	alignas(16) uint8_t out_buf[16]{};
+	const bool is_valid = fn->finalize(row_ptr + agg.offset, out_buf);
+	const yaap::core::PhysicalType bank = yaap::core::CanonicalBankType(agg.output_phys);
+	if (!is_valid)
+	{
+		chunk.set_null(out_col, row_idx);
+		switch (bank)
+		{
+			case yaap::core::PhysicalType::INT8:    chunk.uint8_columns[out_col][row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT16:   chunk.int16_columns[out_col][row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT32:   chunk.int32_columns[out_col][row_idx] = 0; break;
+			case yaap::core::PhysicalType::UINT32:  chunk.uint32_columns[out_col][row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT64:   chunk.int64_columns[out_col][row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT128:  chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0); break;
+			case yaap::core::PhysicalType::FLOAT32: chunk.float32_columns[out_col][row_idx] = 0.0f; break;
+			case yaap::core::PhysicalType::FLOAT64: chunk.double_columns[out_col][row_idx] = 0.0; break;
+			default: break;
+		}
+		return;
+	}
+	chunk.set_valid(out_col, row_idx);
+	switch (bank)
+	{
+		case yaap::core::PhysicalType::INT8:
+			std::memcpy(&chunk.uint8_columns[out_col][row_idx], out_buf, sizeof(uint8_t));
+			break;
+		case yaap::core::PhysicalType::INT16:
+			std::memcpy(&chunk.int16_columns[out_col][row_idx], out_buf, sizeof(int16_t));
+			break;
+		case yaap::core::PhysicalType::INT32:
+			std::memcpy(&chunk.int32_columns[out_col][row_idx], out_buf, sizeof(int32_t));
+			break;
+		case yaap::core::PhysicalType::UINT32:
+			std::memcpy(&chunk.uint32_columns[out_col][row_idx], out_buf, sizeof(uint32_t));
+			break;
+		case yaap::core::PhysicalType::INT64:
+			std::memcpy(&chunk.int64_columns[out_col][row_idx], out_buf, sizeof(int64_t));
+			break;
+		case yaap::core::PhysicalType::INT128:
+			std::memcpy(&chunk.int128_columns[out_col][row_idx], out_buf, sizeof(NumericWideInt));
+			break;
+		case yaap::core::PhysicalType::FLOAT32:
+			std::memcpy(&chunk.float32_columns[out_col][row_idx], out_buf, sizeof(float));
+			break;
+		case yaap::core::PhysicalType::FLOAT64:
+			std::memcpy(&chunk.double_columns[out_col][row_idx], out_buf, sizeof(double));
+			break;
+		default:
+			elog(ERROR, "pg_yaap: unsupported generic aggregate output bank %u",
+				 static_cast<unsigned>(bank));
+	}
+}
 
 static inline void
 ScatterGroupColumns(const TupleDataLayout *layout,
@@ -771,25 +958,7 @@ ScatterGroupOnly(const TupleDataLayout *layout,
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(row_idx < chunk.count);
 	ScatterGroupColumns(layout, tdc, row_ptr, chunk, row_idx);
-	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
-	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
-		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-		{
-			const int64_t init_min = INT64_MAX;
-			std::memcpy(row_ptr + agg.offset, &init_min, sizeof(int64_t));
-		}
-		else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-		{
-			const int64_t init_max = INT64_MIN;
-			std::memcpy(row_ptr + agg.offset, &init_max, sizeof(int64_t));
-		}
-		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-		{
-			const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-			std::memcpy(row_ptr + agg.offset, &init_str, sizeof(init_str));
-		}
-	}
+	InitAggregateRowStates(layout, row_ptr);
 }
 
 void
@@ -869,6 +1038,13 @@ Scatter(const TupleDataLayout *layout,
 				!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
 				elog(ERROR, "pg_yaap: MIN/MAX STRING_REF scatter failed");
 			std::memcpy(row_ptr + agg.offset, &dst, sizeof(dst));
+		}
+		else if (agg.kind == TdcAggKind::GENERIC_CALLBACK)
+		{
+			const auto *fn = ResolveGenericCallbackAggOrError(agg);
+			fn->init_state(row_ptr + agg.offset);
+			UpdateGenericCallbackFromChunkSlot(
+				fn, row_ptr + agg.offset, chunk, agg_chunk_base + a, row_idx, agg.output_phys);
 		}
 		else
 		{
@@ -1159,6 +1335,11 @@ GatherImpl(const TupleDataLayout *layout,
 					chunk.store_string_bytes(ptr, ref.len);
 				chunk.set_valid(out_col, row_idx);
 			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::GENERIC_CALLBACK)
+		{
+			GatherGenericCallbackAgg(agg, row_ptr, chunk, out_col, row_idx);
 			continue;
 		}
 
@@ -2338,6 +2519,9 @@ UpdateAggregates(const TupleDataLayout *layout,
 				agg.kind == TdcAggKind::MAX_STRING);
 			break;
 		}
+		case TdcAggKind::GENERIC_CALLBACK:
+			UpdateGenericCallbackAgg(agg, row_ptr, chunk, row_idx);
+			break;
 		}
 }
 }
@@ -2966,6 +3150,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::GENERIC_CALLBACK:
 				break;
 		}
 	}
@@ -3046,6 +3231,12 @@ CombineAggregates(const TupleDataLayout *layout,
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
 					agg.kind == TdcAggKind::MAX_STRING);
+				break;
+			}
+			case TdcAggKind::GENERIC_CALLBACK:
+			{
+				const auto *fn = ResolveGenericCallbackAggOrError(agg);
+				fn->combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			}
 		}

@@ -1,5 +1,10 @@
 #include "parallel/pipeline/physical_filter.hpp"
 
+extern "C" {
+#include "postgres.h"
+#include "utils/memutils.h"
+}
+
 #include <cstring>
 
 namespace pg_yaap {
@@ -8,14 +13,15 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 PhysicalFilter::GetOperatorState(ExecCtx &ctx)
 {
-	(void) ctx;
-	return std::make_unique<FilterOperatorState>();
+	auto st = std::make_unique<FilterOperatorState>();
+	MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+	st->eval_state.Init(parent, program_);
+	return st;
 }
 
 OperatorResultType
 PhysicalFilter::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &state)
 {
-	(void) ctx;
 	auto &op_state = static_cast<FilterOperatorState &>(state);
 	const uint16_t in_logical = chunk.logical_count();
 	if (in_logical == 0)
@@ -23,24 +29,12 @@ PhysicalFilter::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState
 		chunk.reset_lightweight();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (chunk.has_any_dictionary())
-		chunk.materialize_dictionaries();
-	if (filter_exprs_.empty())
+	if (program_.exprs.empty())
 		return OperatorResultType::HAVE_MORE_OUTPUT;
 
 	uint16_t selected_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
-	const uint16_t selected_count = EvalFilterProgramVectorized(
-		filter_inputs_.empty() ? nullptr : filter_inputs_.data(),
-		static_cast<uint16_t>(filter_inputs_.size()),
-		FilterInputSlotMode::DIRECT_OPERATOR_CHUNK,
-		filter_exprs_.data(),
-		static_cast<uint16_t>(filter_exprs_.size()),
-		filter_steps_.empty() ? nullptr : filter_steps_.data(),
-		static_cast<uint16_t>(filter_steps_.size()),
-		filter_string_consts_.empty() ? nullptr : filter_string_consts_.data(),
-		chunk,
-		op_state.eval_ws,
-		selected_rows);
+	const uint16_t selected_count =
+		EvalExprProgramSelect(ctx, chunk, op_state.eval_state, selected_rows);
 
 	if (selected_count == 0)
 	{

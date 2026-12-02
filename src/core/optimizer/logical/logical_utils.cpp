@@ -6,83 +6,6 @@
 
 namespace yaap {
 
-namespace {
-
-std::string ExpressionFingerprint(Expression* expression) {
-    if (!expression) {
-        return "<null>";
-    }
-
-    std::stringstream ss;
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            ss << "col:" << column->binding.table_index.index << "."
-               << column->binding.column_index.index;
-            break;
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            ss << "const:" << (constant->is_null ? "NULL" : constant->value);
-            break;
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            ss << "fn:" << function->function_name << "(";
-            for (size_t i = 0; i < function->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(function->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg:" << aggregate->function_name << "(";
-            for (size_t i = 0; i < aggregate->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(aggregate->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-            for (size_t i = 0; i < conjunction->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(conjunction->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            ss << "subquery:" << subquery->sublink_name << "(";
-            for (size_t i = 0; i < subquery->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << ExpressionFingerprint(subquery->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        default:
-            ss << "opaque";
-            break;
-    }
-    return ss.str();
-}
-
-} // namespace
-
 void CollectReferencedTables(Expression* expression, std::set<size_t>& table_indexes) {
     if (!expression) {
         return;
@@ -120,6 +43,20 @@ void CollectReferencedTables(Expression* expression, std::set<size_t>& table_ind
             for (auto& child : subquery->children) {
                 CollectReferencedTables(child.get(), table_indexes);
             }
+            break;
+        }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            for (auto& chk : c->case_checks) {
+                CollectReferencedTables(chk.when_expr.get(), table_indexes);
+                CollectReferencedTables(chk.then_expr.get(), table_indexes);
+            }
+            CollectReferencedTables(c->else_expr.get(), table_indexes);
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            CollectReferencedTables(cast->child.get(), table_indexes);
             break;
         }
         default:
@@ -216,65 +153,13 @@ bool IsSubset(const std::set<size_t>& candidate, const std::set<size_t>& contain
     return true;
 }
 
-std::unique_ptr<Expression> CloneExpressionTree(Expression* expression) {
-    if (!expression) {
-        return nullptr;
-    }
-
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            return column->Clone();
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            return constant->Clone();
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            auto clone = function->CloneHeader();
-            for (auto& child : function->children) {
-                clone->children.push_back(CloneExpressionTree(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            auto clone = aggregate->CloneHeader();
-            for (auto& child : aggregate->children) {
-                clone->children.push_back(CloneExpressionTree(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
-            for (auto& child : conjunction->children) {
-                clone->children.push_back(CloneExpressionTree(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            auto clone = std::make_unique<BoundSubqueryExpression>(subquery->sublink_type, subquery->sublink_name);
-            for (auto& child : subquery->children) {
-                clone->children.push_back(CloneExpressionTree(child.get()));
-            }
-            return clone;
-        }
-        default:
-            return nullptr;
-    }
-}
-
 void AppendUniqueFilter(std::vector<std::unique_ptr<Expression>>& filters, std::unique_ptr<Expression> expression) {
     if (!expression) {
         return;
     }
 
-    auto fingerprint = ExpressionFingerprint(expression.get());
     for (const auto& existing : filters) {
-        if (ExpressionFingerprint(existing.get()) == fingerprint) {
+        if (existing && existing->Equals(*expression)) {
             return;
         }
     }

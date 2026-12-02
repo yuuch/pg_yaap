@@ -2218,6 +2218,9 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 							}
 							case TdcAggKind::COUNT_DISTINCT_NONNULL:
 								break;
+							case TdcAggKind::GENERIC_CALLBACK:
+								UpdateGenericCallbackAgg(agg, row_ptr, in, r);
+								break;
 						}
 					}
 				}
@@ -2579,6 +2582,11 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 					chunk.store_string_bytes(ptr, ref.len);
 				chunk.set_valid(out_col, row_idx);
 			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::GENERIC_CALLBACK)
+		{
+			GatherGenericCallbackAgg(agg, row_ptr, chunk, out_col, row_idx);
 			continue;
 		}
 		int64_t v;
@@ -4347,25 +4355,7 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
 				elog(ERROR, "pg_yaap: ungrouped aggregate empty-input row allocation failed");
 			std::memset(row_ptr, 0, global.layout->row_width);
-			for (uint16_t a = 0; a < global.layout->aggregate_count; ++a)
-			{
-				const TdcAggregateDesc &agg = global.layout->aggregates[a];
-				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-				{
-					const int64_t init_min = INT64_MAX;
-					std::memcpy(row_ptr + agg.offset, &init_min, sizeof(int64_t));
-				}
-				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-				{
-					const int64_t init_max = INT64_MIN;
-					std::memcpy(row_ptr + agg.offset, &init_max, sizeof(int64_t));
-				}
-				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-				{
-					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-					std::memcpy(row_ptr + agg.offset, &init_str, sizeof(init_str));
-				}
-			}
+			InitAggregateRowStates(global.layout, row_ptr);
 		}
 	}
 	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)

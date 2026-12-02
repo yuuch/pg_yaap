@@ -31,6 +31,10 @@ enum class LogicalTypeId : uint8_t {
 	UUID = 19,
 	VARBINARY = 20,
 	EXTERNAL = 21,
+	TIMETZ = 22,
+	LIST = 23,
+	STRUCT = 24,
+	ARRAY = 25,
 };
 
 enum TypeCapabilityFlags : uint8_t {
@@ -41,14 +45,16 @@ enum TypeCapabilityFlags : uint8_t {
 };
 
 enum LogicalTypeFlags : uint8_t {
-	kFlagNone = 0,
-	kFlagBpcharSingleByte = 1 << 0,
-	kFlagTrimSpaces = 1 << 1,
+	kFlagNone                 = 0,
+	kFlagBpcharSingleByte     = 1 << 0,
+	kFlagTrimSpaces           = 1 << 1,
+	kFlagUnconstrainedDecimal = 1 << 2,
 };
 
 using TypeHandle = uint32_t;
 inline constexpr TypeHandle kInvalidTypeHandle = 0;
 inline constexpr TypeHandle kFirstExternalTypeHandle = 100;
+inline constexpr TypeHandle kFirstNestedTypeHandle = 0x40000000u;
 
 struct TypeTraits {
 	uint8_t  capabilities = kCapNone;
@@ -266,6 +272,59 @@ struct LogicalType {
 		return t;
 	}
 
+	static constexpr LogicalType Interval(uint8_t caps = kCapPassThroughSafe | kCapByteHashEq) noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::INTERVAL;
+		t.physical_type = PhysicalType::FIXED_BYTES;
+		t.capabilities = caps;
+		t.fixed_byte_len = 16;
+		return t;
+	}
+
+	static constexpr LogicalType Timetz(uint8_t caps = kCapPassThroughSafe | kCapByteHashEq) noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::TIMETZ;
+		t.physical_type = PhysicalType::FIXED_BYTES;
+		t.capabilities = caps;
+		t.fixed_byte_len = 12;
+		return t;
+	}
+
+	static constexpr LogicalType List(TypeHandle child_table_handle,
+									  uint8_t caps = kCapPassThroughSafe) noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::LIST;
+		t.physical_type = PhysicalType::VAR_BYTES;
+		t.capabilities = caps;
+		t.ext_handle = child_table_handle;
+		return t;
+	}
+
+	static constexpr LogicalType Array(TypeHandle child_table_handle,
+									   uint8_t caps = kCapPassThroughSafe) noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::ARRAY;
+		t.physical_type = PhysicalType::VAR_BYTES;
+		t.capabilities = caps;
+		t.ext_handle = child_table_handle;
+		return t;
+	}
+
+	static constexpr LogicalType Struct(TypeHandle child_table_handle,
+										uint8_t caps = kCapPassThroughSafe) noexcept
+	{
+		LogicalType t;
+		t.id = LogicalTypeId::STRUCT;
+		t.physical_type = PhysicalType::VAR_BYTES;
+		t.capabilities = caps;
+		t.ext_handle = child_table_handle;
+		return t;
+	}
+
 	static constexpr LogicalType External(TypeHandle handle,
 										  PhysicalType phys,
 										  uint16_t fixed_len,
@@ -313,7 +372,16 @@ struct LogicalType {
 	constexpr bool IsDateOrTimestamp() const noexcept
 	{
 		return id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
-			   id == LogicalTypeId::TIMESTAMPTZ || id == LogicalTypeId::TIME;
+			   id == LogicalTypeId::TIMESTAMPTZ || id == LogicalTypeId::TIME ||
+			   id == LogicalTypeId::TIMETZ;
+	}
+	constexpr bool IsUnconstrainedDecimal() const noexcept
+	{
+		return id == LogicalTypeId::DECIMAL && (flags & kFlagUnconstrainedDecimal) != 0;
+	}
+	constexpr bool IsNested() const noexcept
+	{
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::STRUCT || id == LogicalTypeId::ARRAY;
 	}
 	constexpr bool IsSingleByteChar() const noexcept
 	{
@@ -356,7 +424,7 @@ struct LogicalType {
 	{
 		if (id != other.id)
 			return false;
-		if (id == LogicalTypeId::EXTERNAL)
+		if (id == LogicalTypeId::EXTERNAL || IsNested())
 			return ext_handle == other.ext_handle;
 		return true;
 	}

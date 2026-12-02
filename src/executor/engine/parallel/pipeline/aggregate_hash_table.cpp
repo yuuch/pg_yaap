@@ -474,25 +474,7 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 			 * newly claimed canonical row must start with zero aggregate state. */
 			std::memset(canonical_row, 0, layout->row_width);
 			CopyGroupColumns(layout, src_tdc, src_row, store, canonical_row);
-			for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-			{
-				const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-				{
-					const int64_t init_min = INT64_MAX;
-					std::memcpy(canonical_row + agg.offset, &init_min, sizeof(init_min));
-				}
-				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-				{
-					const int64_t init_max = INT64_MIN;
-					std::memcpy(canonical_row + agg.offset, &init_max, sizeof(init_max));
-				}
-				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-				{
-					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-					std::memcpy(canonical_row + agg.offset, &init_str, sizeof(init_str));
-				}
-			}
+			InitAggregateRowStates(layout, canonical_row);
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				global_row_index, arena_dp, segment->self_dp, handle.segment, handle.row_index))
@@ -908,25 +890,7 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 					break;
 				}
 				CopyGroupColumns(layout, src_tdc, src_row, tdc, new_row);
-				for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-				{
-					const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-					if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-					{
-						const int64_t init_min = INT64_MAX;
-						std::memcpy(new_row + agg.offset, &init_min, sizeof(int64_t));
-					}
-					else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-					{
-						const int64_t init_max = INT64_MIN;
-						std::memcpy(new_row + agg.offset, &init_max, sizeof(int64_t));
-					}
-					else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-					{
-						const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-						std::memcpy(new_row + agg.offset, &init_str, sizeof(init_str));
-					}
-				}
+				InitAggregateRowStates(layout, new_row);
 				e.value       = PackEntry(our_salt, new_idx);
 				canonical_row = new_row;
 				break;
@@ -1002,25 +966,6 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			/* A retired DSA segment may be reused with stale payload bytes. */
 			std::memset(*row, 0, layout->row_width);
 			ScatterGroupOnly(layout, *row_store, *row, chunk, input_row_idx);
-			for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-			{
-				const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-				{
-					const int64_t init_min = INT64_MAX;
-					std::memcpy(*row + agg.offset, &init_min, sizeof(init_min));
-				}
-				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-				{
-					const int64_t init_max = INT64_MIN;
-					std::memcpy(*row + agg.offset, &init_max, sizeof(init_max));
-				}
-				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-				{
-					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-					std::memcpy(*row + agg.offset, &init_str, sizeof(init_str));
-				}
-			}
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				stable_row_idx, arena_dp, segment->self_dp, handle.segment, handle.row_index))

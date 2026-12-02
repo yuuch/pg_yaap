@@ -346,9 +346,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				 const TupleDataLayout *probe_layout,
 				 const TupleDataLayout *build_key_layout,
 				 HashJoinMatchMode join_mode,
-				 uint16_t n_filter_inputs,
-				 uint16_t n_filter_exprs,
-				 uint16_t n_filter_steps)
+				 bool has_residual_filter)
 {
 	if (state.initialized)
 		return;
@@ -390,10 +388,10 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 
 	state.join_mode = join_mode;
 	state.needs_build_row =
-		has_right_output || n_filter_inputs > 0 || n_filter_exprs > 0 || n_filter_steps > 0;
+		has_right_output || has_residual_filter;
 
 	if (has_none_output ||
-	    n_filter_inputs != 0 || n_filter_exprs != 0 || n_filter_steps != 0 ||
+	    has_residual_filter ||
 	    probe_layout == nullptr || build_key_layout == nullptr ||
 	    probe_layout->column_count != build_key_layout->column_count)
 		return;

@@ -427,7 +427,7 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		return RescaleWideChecked(w, 0, to_scale);
 	};
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -506,7 +506,7 @@ CastDecToIntFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			static_cast<int64_t>(rounded), LogicalTypeId::BIGINT, step.out.type.id);
 	};
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -551,7 +551,7 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -831,7 +831,7 @@ CastDecToFloatFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool to_real = (step.out.BankType() == PhysicalType::FLOAT32 || step.out.type.id == LogicalTypeId::REAL);
 	const bool out_f32 = (step.out.BankType() == PhysicalType::FLOAT32);
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -900,7 +900,7 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
 	auto exec_typed = [&](const auto &in) {
-		if (ctx.active_rows_override == nullptr && in.is_const)
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 		{
 			if (in.is_const_null)
 			{
@@ -965,7 +965,7 @@ CastIntToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		return static_cast<uint32_t>(ptr - buf);
 	};
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -1029,7 +1029,7 @@ CastDecToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool in_const = arena.IsConstant(in_op.slot);
 	const int scale = in_op.type.scale;
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -1099,7 +1099,7 @@ CastFloatToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool in_f32 = (in_op.BankType() == PhysicalType::FLOAT32);
 
 	auto exec_typed = [&](const auto &in) {
-		if (ctx.active_rows_override == nullptr && in.is_const)
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 		{
 			if (in.is_const_null)
 			{
@@ -1145,13 +1145,13 @@ CastBoolToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const bool in_const = arena.IsConstant(in_op.slot);
-	const bool short_tf = (step.op_param == 1);
+	const bool short_tf = step.bind_data.AsBoolShortTf();
 	const char *true_s = short_tf ? "t" : "true";
 	const uint32_t true_n = short_tf ? 1u : 4u;
 	const char *false_s = short_tf ? "f" : "false";
 	const uint32_t false_n = short_tf ? 1u : 5u;
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
@@ -1225,7 +1225,7 @@ CastDateToTimestampFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 	}
 	EvalBatchArena &arena = *batch.arena;
 	const InputView<int64_t> in = ExtractInputView<int64_t>(arena, in_op, batch.physical_count);
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -1386,7 +1386,7 @@ CastStrToIntFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -1443,7 +1443,7 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		return is_wide ? w : WideIntFromInt64(i64);
 	};
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -1546,7 +1546,7 @@ CastStrToFloatFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool to_real = (step.out.type.id == LogicalTypeId::REAL);
 	const bool out_f32 = (step.out.BankType() == PhysicalType::FLOAT32);
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -1593,7 +1593,7 @@ CastBpcharTrimFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 
-	if (ctx.active_rows_override == nullptr && in.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
 		if (in.is_const_null)
 		{
@@ -1636,7 +1636,7 @@ CastReinterpretFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 	const PhysicalType out_bank = step.out.BankType();
 	const bool in_const = arena.IsConstant(in_op.slot);
 
-	if (ctx.active_rows_override == nullptr && in_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (in_bank == out_bank)
 		{
@@ -1804,29 +1804,31 @@ CastReinterpretFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 void
 RegisterCastKernels(FunctionRegistry &reg)
 {
-	static constexpr FunctionProperties kPureThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
-	static constexpr FunctionProperties kPureNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureThrow{
+		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureNoThrow{
+		true, true, false, true, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
-	reg.RegisterKernel(NativeKernelId::kCastIntToInt, CastIntToIntFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastIntToDec, CastIntToDecFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastDecToInt, CastDecToIntFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastDecToDec, CastDecToDecFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastIntToFloat, CastIntToFloatFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastFloatToInt, CastFloatToIntFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastFloatToFloat, CastFloatToFloatFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastDecToFloat, CastDecToFloatFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastFloatToDec, CastFloatToDecFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastIntToStr, CastIntToStrFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastDecToStr, CastDecToStrFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastFloatToStr, CastFloatToStrFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastBoolToStr, CastBoolToStrFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastDateToTimestamp, CastDateToTimestampFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastTimestampToDate, CastTimestampToDateFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastStrToInt, CastStrToIntFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastStrToDec, CastStrToDecFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastStrToFloat, CastStrToFloatFn, kPureThrow);
-	reg.RegisterKernel(NativeKernelId::kCastBpcharTrim, CastBpcharTrimFn, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kCastReinterpret, CastReinterpretFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastIntToInt, "cast.int_to_int", CastIntToIntFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastIntToDec, "cast.int_to_dec", CastIntToDecFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastDecToInt, "cast.dec_to_int", CastDecToIntFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastDecToDec, "cast.dec_to_dec", CastDecToDecFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastIntToFloat, "cast.int_to_float", CastIntToFloatFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastFloatToInt, "cast.float_to_int", CastFloatToIntFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastFloatToFloat, "cast.float_to_float", CastFloatToFloatFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastDecToFloat, "cast.dec_to_float", CastDecToFloatFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastFloatToDec, "cast.float_to_dec", CastFloatToDecFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastIntToStr, "cast.int_to_str", CastIntToStrFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastDecToStr, "cast.dec_to_str", CastDecToStrFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastFloatToStr, "cast.float_to_str", CastFloatToStrFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastBoolToStr, "cast.bool_to_str", CastBoolToStrFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastDateToTimestamp, "cast.date_to_timestamp", CastDateToTimestampFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastTimestampToDate, "cast.timestamp_to_date", CastTimestampToDateFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastStrToInt, "cast.str_to_int", CastStrToIntFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastStrToDec, "cast.str_to_dec", CastStrToDecFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastStrToFloat, "cast.str_to_float", CastStrToFloatFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kCastBpcharTrim, "cast.bpchar_trim", CastBpcharTrimFn, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCastReinterpret, "cast.reinterpret", CastReinterpretFn, kPureNoThrow);
 }
 
 }  // namespace yaap::core::kernels

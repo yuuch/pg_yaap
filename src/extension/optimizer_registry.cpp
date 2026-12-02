@@ -109,6 +109,32 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 				CollectExprPlanDeps(ch.get(), bundle);
 			break;
 		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : c.case_checks)
+			{
+				CollectExprPlanDeps(chk.when_expr.get(), bundle);
+				CollectExprPlanDeps(chk.then_expr.get(), bundle);
+			}
+			CollectExprPlanDeps(c.else_expr.get(), bundle);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+			if (cast.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
+				bundle.requires_leader_only = true;
+			if (cast.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
+				cast.bound_fn.host_payload.size() >= sizeof(yaap::adapter::postgres::PgFuncBindingPayload))
+			{
+				yaap::adapter::postgres::PgFuncBindingPayload payload{};
+				std::memcpy(&payload, cast.bound_fn.host_payload.data(), sizeof(payload));
+				AppendUniqueOidU32(bundle.inval_func_oids, payload.func_oid);
+			}
+			CollectExprPlanDeps(cast.child.get(), bundle);
+			break;
+		}
 		default:
 			break;
 	}

@@ -103,7 +103,7 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 	spec.fixed_len = type.fixed_byte_len;
 	spec.byval_len = static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(type.physical_type));
 
-	if (type.ext_handle != kInvalidTypeHandle)
+	if (type.ext_handle != kInvalidTypeHandle && !type.IsNested())
 	{
 		if (const ExternalTypeDescriptor *ext = reg.Find(type.ext_handle))
 		{
@@ -132,8 +132,16 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 				break;
 			case LogicalTypeId::DATE:        spec.pg_type_oid = DATEOID; break;
 			case LogicalTypeId::TIME:        spec.pg_type_oid = TIMEOID; break;
+			case LogicalTypeId::TIMETZ:
+				spec.pg_type_oid = TIMETZOID;
+				spec.fixed_len = 12;
+				break;
 			case LogicalTypeId::TIMESTAMP:   spec.pg_type_oid = TIMESTAMPOID; break;
 			case LogicalTypeId::TIMESTAMPTZ: spec.pg_type_oid = TIMESTAMPTZOID; break;
+			case LogicalTypeId::INTERVAL:
+				spec.pg_type_oid = INTERVALOID;
+				spec.fixed_len = 16;
+				break;
 			case LogicalTypeId::VARCHAR:     spec.pg_type_oid = TEXTOID; break;
 			case LogicalTypeId::BPCHAR:
 				spec.pg_type_oid = BPCHAROID;
@@ -464,6 +472,7 @@ PgEdgeCodec::PgTypeOidForLogicalType(const LogicalType &type) noexcept
 		case LogicalTypeId::DECIMAL:     return NUMERICOID;
 		case LogicalTypeId::DATE:        return DATEOID;
 		case LogicalTypeId::TIME:        return TIMEOID;
+		case LogicalTypeId::TIMETZ:      return TIMETZOID;
 		case LogicalTypeId::TIMESTAMP:   return TIMESTAMPOID;
 		case LogicalTypeId::TIMESTAMPTZ: return TIMESTAMPTZOID;
 		case LogicalTypeId::INTERVAL:    return INTERVALOID;
@@ -657,6 +666,14 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 			if (type_oid == BYTEAOID)
 				return LogicalType::Varbinary();
 			return LogicalType::Varchar();
+		case PhysicalType::FIXED_BYTES:
+			if (type_oid == INTERVALOID)
+				return LogicalType::Interval(yaap::core::kCapPassThroughSafe);
+			if (type_oid == TIMETZOID)
+				return LogicalType::Timetz(yaap::core::kCapPassThroughSafe);
+			if (type_oid == UUIDOID)
+				return LogicalType::Uuid();
+			return LogicalType::Invalid();
 		default:
 			return LogicalType::Invalid();
 	}
@@ -715,6 +732,9 @@ PgEdgeCodec::ClassifyPgOidStorageType(Oid type_oid,
 		case TEXTOID:
 		case VARCHAROID:
 			return PhysicalType::STRING;
+		case INTERVALOID:
+		case TIMETZOID:
+			return PhysicalType::FIXED_BYTES;
 		default:
 			out_supported = false;
 			return PhysicalType::INT32;

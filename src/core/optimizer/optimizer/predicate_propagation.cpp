@@ -137,7 +137,7 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
         }
         case ExpressionType::BOUND_CONSTANT: {
             auto* constant = static_cast<BoundConstantExpression*>(expression);
-            ss << "const(" << (constant->is_null ? "NULL" : constant->value) << ")";
+            ss << "const(" << (constant->IsNull() ? "NULL" : constant->Text()) << ")";
             break;
         }
         case ExpressionType::BOUND_FUNCTION: {
@@ -188,62 +188,31 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
             ss << ")";
             break;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            ss << "case(";
+            for (size_t i = 0; i < c->case_checks.size(); ++i) {
+                if (i > 0) ss << ",";
+                ss << SerializeExpression(c->case_checks[i].when_expr.get()) << "->"
+                   << SerializeExpression(c->case_checks[i].then_expr.get());
+            }
+            if (c->else_expr) {
+                ss << ",else->" << SerializeExpression(c->else_expr.get());
+            }
+            ss << ")";
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            ss << "cast:" << cast->return_type.ToString() << "("
+               << SerializeExpression(cast->child.get()) << ")";
+            break;
+        }
         default:
             ss << "opaque";
             break;
     }
     return ss.str();
-}
-
-std::unique_ptr<Expression> PredicatePropagation::CloneExpression(Expression* expression) const {
-    if (!expression) {
-        return nullptr;
-    }
-
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            return column->Clone();
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            return constant->Clone();
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            auto clone = function->CloneHeader();
-            for (auto& child : function->children) {
-                clone->children.push_back(CloneExpression(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            auto clone = aggregate->CloneHeader();
-            for (auto& child : aggregate->children) {
-                clone->children.push_back(CloneExpression(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
-            for (auto& child : conjunction->children) {
-                clone->children.push_back(CloneExpression(child.get()));
-            }
-            return clone;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            auto clone = std::make_unique<BoundSubqueryExpression>(subquery->sublink_type, subquery->sublink_name);
-            for (auto& child : subquery->children) {
-                clone->children.push_back(CloneExpression(child.get()));
-            }
-            return clone;
-        }
-        default:
-            return nullptr;
-    }
 }
 
 std::map<ColumnBindingKey, PredicatePropagation::EqualityClass>
@@ -340,7 +309,7 @@ PredicatePropagation::BuildEqualityClasses(const std::vector<Expression*>& equal
     for (auto* expression : equalities) {
         ColumnBinding binding;
         BoundConstantExpression* constant = nullptr;
-        if (!IsColumnConstantEquality(expression, binding, constant) || constant == nullptr || constant->is_null) {
+        if (!IsColumnConstantEquality(expression, binding, constant) || constant == nullptr || constant->IsNull()) {
             continue;
         }
 
@@ -383,7 +352,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
             for (auto* conjunct : conjuncts) {
                 ColumnBinding binding;
                 BoundConstantExpression* constant = nullptr;
-                if (!IsColumnConstantEquality(conjunct, binding, constant) || constant == nullptr || constant->is_null) {
+                if (!IsColumnConstantEquality(conjunct, binding, constant) || constant == nullptr || constant->IsNull()) {
                     continue;
                 }
 
@@ -427,7 +396,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
                     ColumnBinding{TableIndex{binding_key.table_index}, ProjectionIndex{binding_key.column_index}},
                     std::get<1>(disjunct_entry),
                     std::get<2>(disjunct_entry),
-                    constant->logical_type);
+                    constant->return_type);
                 derived->children.push_back(
                     MakeBoundComparison("=", std::move(column), std::move(constant)));
             }
@@ -466,7 +435,7 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
 
     for (const auto& entry : classes) {
         const auto& cls = entry.second;
-        if (!cls.has_constant || !cls.constant || cls.constant->is_null) {
+        if (!cls.has_constant || !cls.constant || cls.constant->IsNull()) {
             continue;
         }
 
@@ -486,7 +455,7 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
             auto type_it = cls.column_types.find(binding_key);
             const auto col_type = type_it != cls.column_types.end()
                 ? type_it->second
-                : cls.constant->logical_type;
+                : cls.constant->return_type;
             auto column = std::make_unique<BoundColumnRefExpression>(
                 ColumnBinding{TableIndex{binding_key.table_index}, ProjectionIndex{binding_key.column_index}},
                 table_name,
@@ -538,7 +507,7 @@ std::vector<std::unique_ptr<Expression>> PredicatePropagation::BuildPropagatedEq
                 auto right_label = cls.labels.find(columns[j]);
                 auto left_type_it = cls.column_types.find(columns[i]);
                 auto right_type_it = cls.column_types.find(columns[j]);
-                const auto fallback_type = cls.constant ? cls.constant->logical_type : core::LogicalType::Invalid();
+                const auto fallback_type = cls.constant ? cls.constant->return_type : core::LogicalType::Invalid();
                 const auto left_type = left_type_it != cls.column_types.end() ? left_type_it->second : fallback_type;
                 const auto right_type = right_type_it != cls.column_types.end() ? right_type_it->second : fallback_type;
                 auto left = std::make_unique<BoundColumnRefExpression>(
@@ -612,7 +581,7 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::Rewrite(std::unique_ptr<L
     for (auto* expression : equalities) {
         ColumnBinding binding;
         BoundConstantExpression* constant = nullptr;
-        if (IsColumnConstantEquality(expression, binding, constant) && constant != nullptr && !constant->is_null) {
+        if (IsColumnConstantEquality(expression, binding, constant) && constant != nullptr && !constant->IsNull()) {
             direct_constant_bindings.insert(MakeColumnBindingKey(binding));
             continue;
         }

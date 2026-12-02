@@ -121,6 +121,136 @@ IsScalarPhysicalNode(const PhysicalOperator *op)
 	return false;
 }
 
+static bool
+TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
+						  const std::vector<yaap::PhysicalOperator::OutputColumn> &probe_outputs,
+						  const std::vector<ColumnRef> &probe_cols,
+						  const std::vector<ColumnSchema> &probe_schema,
+						  const std::vector<yaap::PhysicalOperator::OutputColumn> &build_outputs,
+						  const std::vector<ColumnRef> &build_cols,
+						  const std::vector<ColumnSchema> &build_schema,
+						  std::vector<HashJoinFilterInputDesc> &out_inputs,
+						  yaap::core::ExprProgram &out_program)
+{
+	out_inputs.clear();
+	out_program = yaap::core::ExprProgram{};
+	if (residuals.empty())
+		return true;
+
+	std::vector<const BoundColumnRefExpression *> col_refs;
+	for (Expression *expr : residuals)
+		CollectBoundColumnRefs(expr, col_refs);
+
+	std::vector<ColumnRef> filter_cols;
+	std::vector<ColumnSchema> filter_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> filter_outputs;
+	std::vector<HashJoinFilterInputDesc> inputs;
+
+	auto has_binding = [&](const yaap::ColumnBinding &b) -> bool {
+		for (const auto &existing : filter_outputs)
+		{
+			if (existing.binding.table_index.index == b.table_index.index &&
+				existing.binding.column_index.index == b.column_index.index)
+				return true;
+		}
+		return false;
+	};
+
+	auto add_join_input = [&](HashJoinOutputSide side,
+							  const ColumnSchema &col_schema,
+							  uint16_t &out_idx) -> bool {
+		const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(col_schema);
+		const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col_schema);
+		uint8_t flags = col_is_dec
+			? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+								   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
+			: pg_yaap::pipeline::kFilterInputFlagNone;
+		if (col_is_char1)
+			flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
+		uint8_t numeric_scale = 0;
+		if (col_is_dec)
+		{
+			int8_t scale = 0;
+			if (!ColumnNumericScale(col_schema, scale))
+				return false;
+			numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
+		}
+
+		HashJoinFilterInputDesc desc{};
+		desc.side = side;
+		desc.input_chunk_slot = col_schema.chunk_slot;
+		desc.storage_phys = col_schema.storage_phys;
+		desc.source_phys = col_schema.storage_phys;
+		desc.numeric_scale = numeric_scale;
+		desc.flags = flags;
+
+		for (size_t i = 0; i < inputs.size(); ++i)
+		{
+			const auto &existing = inputs[i];
+			if (existing.side == desc.side &&
+				existing.input_chunk_slot == desc.input_chunk_slot &&
+				existing.storage_phys == desc.storage_phys &&
+				existing.source_phys == desc.source_phys &&
+				existing.flags == desc.flags &&
+				existing.numeric_scale == desc.numeric_scale)
+			{
+				out_idx = static_cast<uint16_t>(i);
+				return true;
+			}
+		}
+		if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
+			return false;
+		out_idx = static_cast<uint16_t>(inputs.size());
+		inputs.push_back(desc);
+		return true;
+	};
+
+	for (const BoundColumnRefExpression *bref : col_refs)
+	{
+		if (bref == nullptr)
+			continue;
+		if (has_binding(bref->binding))
+			continue;
+
+		ColumnRef ref{};
+		const ColumnSchema *col = nullptr;
+		HashJoinOutputSide side = HashJoinOutputSide::LEFT;
+		if (LookupNamedExprInputColumn(bref, &probe_outputs, probe_cols, probe_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::LEFT;
+		else if (LookupNamedExprInputColumn(bref, &build_outputs, build_cols, build_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::RIGHT;
+		else if (LookupBindingColumn(bref->binding, probe_cols, probe_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::LEFT;
+		else if (LookupBindingColumn(bref->binding, build_cols, build_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::RIGHT;
+		else
+			return false;
+
+		uint16_t dst_slot = 0;
+		if (!add_join_input(side, *col, dst_slot))
+			return false;
+
+		ColumnSchema filter_cs = *col;
+		filter_cs.chunk_slot = static_cast<uint8_t>(dst_slot);
+		filter_cols.push_back(ref);
+		filter_schema.push_back(filter_cs);
+		filter_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			bref->binding,
+			"",
+			"",
+			SchemaLogicalType(*col)});
+	}
+
+	yaap::core::ExprProgram program;
+	if (!CompileOptimizerFilterProgram(residuals, &filter_outputs, filter_cols, filter_schema, program))
+		return false;
+
+	out_inputs = std::move(inputs);
+	out_program = std::move(program);
+	return true;
+}
+
 bool
 TranslateHashJoinNode(const PhysicalHashJoin &join,
 					  QueryDesc *queryDesc,
@@ -928,11 +1058,11 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 					const char *fn_name =
 						(p.kid == yaap::core::NativeKernelId::kChar1ByteToStr) ? "char1_to_str" : "cast";
 					const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-						p.kid, fn_name, {src_lt.id}, p.target_lt.id);
+						p.kid, fn_name, {src_lt}, p.target_lt);
 					step.kind = yaap::core::StepKind::CALL_SCALAR;
 					step.func_binding_idx = prog.AddFuncBinding(bf);
 					step.out = dst_op;
-					step.op_param = bf.op_param;
+					step.bind_data = bf.bind_data;
 				}
 				std::vector<yaap::core::StepOperand> args{src_op};
 				prog.AppendStep(step, &args);
@@ -1112,7 +1242,6 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
 	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
 	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
-	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
 	const auto &probe_keys = swap_sides ? right_keys : left_keys;
 	const auto &build_keys = swap_sides ? left_keys : right_keys;
 
@@ -1236,27 +1365,17 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	}
 
 	std::vector<HashJoinFilterInputDesc> filter_inputs;
-	std::vector<FilterExprDesc> filter_exprs;
-	std::vector<FilterStep> filter_steps;
-	std::vector<char> filter_string_consts;
-	uint16_t filter_bool_regs = 0;
+	yaap::core::ExprProgram join_filter_program;
 	std::vector<Expression *> deferred_post_join_filters;
-	if (!LowerJoinFilters(residuals,
-						  probe_source_op,
-						  build_source_op,
-						  &probe_outputs,
-						  probe_cols, probe_schema,
-						  &build_outputs,
-						  build_cols, build_schema,
-						  filter_inputs, filter_exprs, filter_steps, filter_string_consts, filter_bool_regs))
+	if (!TryBuildJoinFilterProgram(residuals,
+								   probe_outputs, probe_cols, probe_schema,
+								   build_outputs, build_cols, build_schema,
+								   filter_inputs, join_filter_program))
 	{
 		if (join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER && !residuals.empty())
 		{
 			filter_inputs.clear();
-			filter_exprs.clear();
-			filter_steps.clear();
-			filter_string_consts.clear();
-			filter_bool_regs = 0;
+			join_filter_program = yaap::core::ExprProgram{};
 			deferred_post_join_filters = residuals;
 			/* Ensure all columns referenced by deferred post-join filters are included in join outputs. */
 			std::vector<ColumnRef> res_refs;
@@ -1307,11 +1426,10 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	}
 	if (pg_yaap_trace_hooks && scalar_residual_join)
 		elog(LOG,
-			 "pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu bool_regs=%u residuals=%zu",
+			 "pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu residuals=%zu",
 			 filter_inputs.size(),
-			 filter_exprs.size(),
-			 filter_steps.size(),
-			 filter_bool_regs,
+			 join_filter_program.exprs.size(),
+			 join_filter_program.steps.size(),
 			 residuals.size());
 
 	for (const ColumnRef &candidate : build_cols)
@@ -1356,13 +1474,12 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	dsa_pointer right_payload_layout_dp = SerializeTupleDataLayout(build_payload_layout, state->runtime_dsa);
 	dsa_pointer output_columns_dp = BuildFilterArray(state->runtime_dsa, output_mappings.data(), sizeof(HashJoinOutputColumnDesc), output_mappings.size());
 	dsa_pointer filter_inputs_dp = BuildFilterArray(state->runtime_dsa, filter_inputs.data(), sizeof(HashJoinFilterInputDesc), filter_inputs.size());
-	dsa_pointer filter_exprs_dp = BuildFilterArray(state->runtime_dsa, filter_exprs.data(), sizeof(FilterExprDesc), filter_exprs.size());
-	dsa_pointer filter_steps_dp = BuildFilterArray(state->runtime_dsa, filter_steps.data(), sizeof(FilterStep), filter_steps.size());
-	dsa_pointer filter_string_consts_dp = BuildCharArray(state->runtime_dsa, filter_string_consts);
+	SerializedExprProgramDesc filter_program_desc = SerializeExprProgram(join_filter_program, state->runtime_dsa);
 	if (!DsaPointerIsValid(left_schema_dp) || !DsaPointerIsValid(right_schema_dp) ||
 		!DsaPointerIsValid(output_schema_dp) || !DsaPointerIsValid(left_key_layout_dp) ||
 		!DsaPointerIsValid(right_key_layout_dp) || !DsaPointerIsValid(left_payload_layout_dp) ||
-		!DsaPointerIsValid(right_payload_layout_dp) || !DsaPointerIsValid(output_columns_dp))
+		!DsaPointerIsValid(right_payload_layout_dp) || !DsaPointerIsValid(output_columns_dp) ||
+		(!join_filter_program.exprs.empty() && !DsaPointerIsValid(filter_program_desc.expr_descs)))
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
@@ -1391,15 +1508,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		output_columns_dp,
 		static_cast<uint16_t>(output_mappings.size()),
 		filter_inputs_dp,
-		filter_exprs_dp,
-		filter_steps_dp,
-		filter_string_consts_dp,
 		static_cast<uint16_t>(filter_inputs.size()),
-		static_cast<uint16_t>(filter_exprs.size()),
-		static_cast<uint16_t>(filter_steps.size()),
-		filter_bool_regs,
+		filter_program_desc,
 		join_mode,
-		static_cast<uint32_t>(filter_string_consts.size()),
 		InvalidDsaPointer,
 		static_cast<uint16_t>(probe_keys.size()),
 		static_cast<uint16_t>(build_keys.size()),
@@ -1555,7 +1666,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
-		if (!ApplyProjectionBackedFilters(std::move(out), deferred_post_join_filters, state, out))
+		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, state, out))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",

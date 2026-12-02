@@ -58,15 +58,18 @@ struct SerializedFunctionBinding {
 	FunctionProviderKind provider = FunctionProviderKind::NATIVE;
 	NativeKernelId native_kernel_id = NativeKernelId::kNone;
 	uint8_t _pad0 = 0;
+	uint64_t kernel_hash = 0;
+	uint32_t canonical_name_offset = 0;
+	uint32_t canonical_name_len = 0;
 	uint32_t host_payload_offset = 0;
 	uint32_t host_payload_len = 0;
 	uint32_t sig_name_offset = 0;
 	uint32_t sig_name_len = 0;
-	LogicalTypeId sig_return_type = LogicalTypeId::INVALID;
+	LogicalType sig_return_type = LogicalType::Invalid();
 	FunctionProperties properties{};
 	uint8_t sig_n_args = 0;
-	LogicalTypeId sig_arg_types[kSigMaxInlineArgs]{};
-	uint64_t op_param = 0;
+	LogicalType sig_arg_types[kSigMaxInlineArgs]{};
+	KernelBindData bind_data{};
 };
 
 static_assert(std::is_trivially_copyable_v<SerializedFunctionBinding>);
@@ -81,7 +84,8 @@ struct SerializedExprStep {
 	StepOperand out{};
 	uint32_t const_offset = 0;
 	uint32_t const_len = 0;
-	uint64_t op_param = 0;
+	uint64_t imm_u64 = 0;
+	KernelBindData bind_data{};
 };
 
 static_assert(std::is_trivially_copyable_v<SerializedExprStep>);
@@ -99,6 +103,7 @@ static_assert(std::is_trivially_copyable_v<BoundExprDesc>);
 struct ResolvedFuncTarget {
 	KernelFn native_fn = nullptr;
 	const HostScalarFunction *host_fn = nullptr;
+	SelectFn select_fn = nullptr;
 };
 
 struct ExprProgram {
@@ -135,6 +140,10 @@ public:
 							 const ExprProgram &program,
 							 uint16_t first_step,
 							 uint16_t n_steps);
+	static uint16_t Select(EvalCtx &ctx,
+						   EvalBatch &batch,
+						   const ExprProgram &program,
+						   uint16_t *out_sel);
 };
 
 }  // namespace yaap::core

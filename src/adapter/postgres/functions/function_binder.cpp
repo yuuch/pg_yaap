@@ -71,9 +71,9 @@ inline bool
 TryParseExtractField(const yaap::Expression *expr, DatetimeField &out) noexcept
 {
 	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
-	if (c == nullptr || c->is_null)
+	if (c == nullptr || c->IsNull())
 		return false;
-	const std::string s = ToLowerAscii(c->value);
+	const std::string s = ToLowerAscii(c->Text());
 	if (s == "year") { out = DatetimeField::YEAR; return true; }
 	if (s == "month") { out = DatetimeField::MONTH; return true; }
 	if (s == "day") { out = DatetimeField::DAY; return true; }
@@ -90,9 +90,9 @@ inline bool
 TryParseDateTruncUnit(const yaap::Expression *expr, DateTruncUnit &out) noexcept
 {
 	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
-	if (c == nullptr || c->is_null)
+	if (c == nullptr || c->IsNull())
 		return false;
-	const std::string s = ToLowerAscii(c->value);
+	const std::string s = ToLowerAscii(c->Text());
 	if (s == "second") { out = DateTruncUnit::SECOND; return true; }
 	if (s == "minute") { out = DateTruncUnit::MINUTE; return true; }
 	if (s == "hour") { out = DateTruncUnit::HOUR; return true; }
@@ -107,16 +107,16 @@ inline bool
 TryExtractConstInt64(const yaap::Expression *expr, int64_t &out) noexcept
 {
 	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
-	if (c == nullptr || c->is_null)
+	if (c == nullptr || c->IsNull())
 		return false;
-	if (c->has_int64_value)
+	if (c->val.HasInt64())
 	{
-		out = c->int64_value;
+		out = c->val.GetInt64();
 		return true;
 	}
 	char *end = nullptr;
-	const long long v = std::strtoll(c->value.c_str(), &end, 10);
-	if (end == c->value.c_str() || (end != nullptr && *end != '\0'))
+	const long long v = std::strtoll(c->Text().c_str(), &end, 10);
+	if (end == c->Text().c_str() || (end != nullptr && *end != '\0'))
 		return false;
 	out = static_cast<int64_t>(v);
 	return true;
@@ -133,15 +133,15 @@ MakeNativeCall(const std::string &name,
 			   NativeKernelId kid,
 			   std::vector<std::unique_ptr<yaap::Expression>> args,
 			   const LogicalType &ret_type,
-			   uint64_t op_param = 0)
+			   KernelBindData bind_data = KernelBindData::None())
 {
-	std::vector<LogicalTypeId> arg_ids;
-	arg_ids.reserve(args.size());
+	std::vector<LogicalType> arg_lts;
+	arg_lts.reserve(args.size());
 	for (const auto &a : args)
-		arg_ids.push_back(a ? a->return_type.id : LogicalTypeId::INVALID);
+		arg_lts.push_back(a ? a->return_type : LogicalType::Invalid());
 
 	BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		kid, name, std::move(arg_ids), ret_type.id, op_param);
+		kid, name, std::move(arg_lts), ret_type, bind_data);
 	auto expr = std::make_unique<yaap::BoundFunctionExpression>(name, std::move(bf), ret_type);
 	expr->children = std::move(args);
 	return expr;
@@ -199,7 +199,7 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 		return child;
 
 	NativeKernelId kid = NativeKernelId::kNone;
-	uint64_t param = 0;
+	KernelBindData bind_data = KernelBindData::None();
 
 	if ((src.IsIntegral() || src.id == LogicalTypeId::BOOLEAN) &&
 		(target.IsIntegral() || target.id == LogicalTypeId::BOOLEAN))
@@ -251,9 +251,9 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 		throw yaap::UnsupportedQueryException(
 			"Unsupported query shape: cast from " + src.ToString() + " to " + target.ToString());
 
-	std::vector<std::unique_ptr<yaap::Expression>> args;
-	args.push_back(std::move(child));
-	return MakeNativeCall("cast", kid, std::move(args), target, param);
+	BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, "cast", {src}, target, bind_data);
+	return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
 }
 
 BoundFunction
@@ -280,6 +280,8 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	const char provol = proc->provolatile;
 	const char propar = proc->proparallel;
 	const bool is_strict = proc->proisstrict;
+	const bool is_leakproof = proc->proleakproof;
+	const bool has_support = OidIsValid(proc->prosupport);
 	const int pronargs = proc->pronargs;
 	std::vector<Oid> proc_arg_oids(pronargs);
 	for (int i = 0; i < pronargs; ++i)
@@ -319,24 +321,41 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.provolatile = static_cast<uint8_t>(provol);
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 
+	uint8_t env_deps = kFuncEnvDepNone;
+	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
+		env_deps |= kFuncEnvDepCollation;
+	if (ret_bind.logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
+		ret_bind.logical_type.id == LogicalTypeId::TIMETZ)
+		env_deps |= kFuncEnvDepTimezone;
+	if (provol != PROVOLATILE_IMMUTABLE)
+		env_deps |= kFuncEnvDepSessionGuc;
+
 	BoundFunction bf;
 	bf.provider = FunctionProviderKind::HOST_ADAPTER;
 	bf.native_kernel_id = NativeKernelId::kNone;
+	bf.canonical_name = func_name;
+	bf.kernel_hash = Fnv1a64(func_name);
 	bf.signature.name = func_name;
-	bf.signature.return_type = ret_bind.logical_type.id;
+	bf.signature.return_type = ret_bind.logical_type;
 	bf.properties.deterministic = (provol == PROVOLATILE_IMMUTABLE);
 	bf.properties.default_null_behavior = is_strict;
 	bf.properties.can_throw_on_active_row = true;
+	bf.properties.leakproof = is_leakproof;
+	bf.properties.has_support_fn = has_support;
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
 
 	for (size_t i = 0; i < arg_types.size(); ++i)
 	{
 		if (!IsPolymorphicType(proc_arg_oids[i]))
 			(void) TypeBinder::BindType(proc_arg_oids[i], -1, input_collid, reg);
+		if (arg_types[i].id == LogicalTypeId::TIMESTAMPTZ ||
+			arg_types[i].id == LogicalTypeId::TIMETZ)
+			env_deps |= kFuncEnvDepTimezone;
 		payload.arg_codecs[i] = BuildColumnCodecSpec(arg_types[i], reg);
 		payload.arg_phys[i] = static_cast<uint8_t>(arg_types[i].StoragePhysicalType());
-		bf.signature.arg_types.push_back(arg_types[i].id);
+		bf.signature.arg_types.push_back(arg_types[i]);
 	}
+	bf.properties.env_deps = env_deps;
 
 	bf.host_payload.resize(sizeof(PgFuncBindingPayload));
 	std::memcpy(bf.host_payload.data(), &payload, sizeof(PgFuncBindingPayload));
@@ -448,7 +467,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				}                                                                                       \
 				return MakeNativeCall(                                                                  \
 					SYM, NativeKernelId::KID, std::move(children),                                      \
-					LogicalType::Boolean(), static_cast<uint64_t>(CmpKind::CKIND));                     \
+					LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::CKIND));                       \
 			}                                                                                           \
 			break;                                                                                      \
 		}
@@ -556,7 +575,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			{
 				LogicalType out_t = children[0]->return_type;
 				out_t.scale = 0;
-				return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(children), out_t, 0);
+				return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(children), out_t,
+									  KernelBindData::RoundDigits(0));
 			}
 			break;
 		case F_ROUND_NUMERIC_INT4:
@@ -570,7 +590,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					LogicalType out_t = unary[0]->return_type;
 					out_t.scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
 					return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(unary), out_t,
-										  static_cast<uint64_t>(digits));
+										  KernelBindData::RoundDigits(static_cast<int32_t>(digits)));
 				}
 			}
 			break;
@@ -616,7 +636,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				return MakeNativeCall("date_sub_days", NativeKernelId::kDateSubDays, std::move(children), LogicalType::Date());
 			break;
 
-		/* Extract / Date_part / Date_trunc on non-tz DATE & TIMESTAMP */
+		/* Extract / Date_part / Date_trunc on non-tz DATE & TIMESTAMP (tz types carry kFuncEnvDepTimezone via host) */
 		case F_EXTRACT_TEXT_DATE:
 		case F_DATE_PART_TEXT_DATE:
 		{
@@ -629,7 +649,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				const bool is_part = (static_cast<Oid>(func_oid) == F_DATE_PART_TEXT_DATE);
 				auto res = MakeNativeCall(
 					"extract_date", NativeKernelId::kExtractDateField, std::move(unary),
-					LogicalType::Decimal(38, 0), static_cast<uint64_t>(field));
+					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
 				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
 			}
 			break;
@@ -638,14 +658,18 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		case F_DATE_PART_TEXT_TIMESTAMP:
 		{
 			DatetimeField field = DatetimeField::YEAR;
-			if (children.size() == 2 && TryParseExtractField(children[0].get(), field))
+			if (children.size() == 2 &&
+				children[1] &&
+				children[1]->return_type.id != LogicalTypeId::TIMESTAMPTZ &&
+				children[1]->return_type.id != LogicalTypeId::TIMETZ &&
+				TryParseExtractField(children[0].get(), field))
 			{
 				std::vector<std::unique_ptr<yaap::Expression>> unary;
 				unary.push_back(std::move(children[1]));
 				const bool is_part = (static_cast<Oid>(func_oid) == F_DATE_PART_TEXT_TIMESTAMP);
 				auto res = MakeNativeCall(
 					"extract_ts", NativeKernelId::kExtractTimestampField, std::move(unary),
-					LogicalType::Decimal(38, 0), static_cast<uint64_t>(field));
+					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
 				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
 			}
 			break;
@@ -653,13 +677,17 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		case F_DATE_TRUNC_TEXT_TIMESTAMP:
 		{
 			DateTruncUnit unit = DateTruncUnit::DAY;
-			if (children.size() == 2 && TryParseDateTruncUnit(children[0].get(), unit))
+			if (children.size() == 2 &&
+				children[1] &&
+				children[1]->return_type.id != LogicalTypeId::TIMESTAMPTZ &&
+				children[1]->return_type.id != LogicalTypeId::TIMETZ &&
+				TryParseDateTruncUnit(children[0].get(), unit))
 			{
 				std::vector<std::unique_ptr<yaap::Expression>> unary;
 				unary.push_back(std::move(children[1]));
 				return MakeNativeCall(
 					"date_trunc_ts", NativeKernelId::kDateTruncTimestamp, std::move(unary),
-					LogicalType::Timestamp(), static_cast<uint64_t>(unit));
+					LogicalType::Timestamp(), KernelBindData::DateTrunc(unit));
 			}
 			break;
 		}
@@ -673,7 +701,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			{
 				const bool eq = (static_cast<Oid>(func_oid) == F_TEXTEQ || static_cast<Oid>(func_oid) == F_BPCHAREQ);
 				return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpStrEqNe, std::move(children),
-									  LogicalType::Boolean(), static_cast<uint64_t>(eq ? CmpKind::EQ : CmpKind::NE));
+									  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
 			}
 			break;
 		case F_TEXT_LT:
@@ -696,7 +724,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					default: break;
 				}
 				return MakeNativeCall(sym, NativeKernelId::kCmpStrOrder, std::move(children),
-									  LogicalType::Boolean(), static_cast<uint64_t>(kind));
+									  LogicalType::Boolean(), KernelBindData::Cmp(kind));
 			}
 			break;
 
@@ -943,31 +971,12 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 			BoundFunction bf = MakeHostScalarBinding(
 				LookupProcName(typoutput), typoutput, dst_collid,
 				dst_type_oid, dst_typmod, dst_collid, {src}, reg, true);
-			auto expr = std::make_unique<yaap::BoundFunctionExpression>("cast", std::move(bf), dst);
-			expr->children.push_back(std::move(child));
-			return expr;
+			return std::make_unique<yaap::BoundCastExpression>(
+				std::move(child), dst, std::move(bf), false);
 		}
 	}
 	throw yaap::UnsupportedQueryException(
 		"Unsupported query shape: CoerceViaIO from " + src.ToString() + " to " + dst.ToString());
-}
-
-yaap::AggregateKind
-FunctionBinder::ClassifyAggregate(const std::string &agg_name, bool is_star) noexcept
-{
-	const std::string lower = ToLowerAscii(agg_name);
-	if (lower == "count")       return is_star ? yaap::AggregateKind::COUNT_STAR : yaap::AggregateKind::COUNT;
-	if (lower == "sum")         return yaap::AggregateKind::SUM;
-	if (lower == "avg")         return yaap::AggregateKind::AVG;
-	if (lower == "min")         return yaap::AggregateKind::MIN;
-	if (lower == "max")         return yaap::AggregateKind::MAX;
-	if (lower == "stddev_samp" || lower == "stddev") return yaap::AggregateKind::STDDEV_SAMP;
-	if (lower == "bool_and" || lower == "every")     return yaap::AggregateKind::BOOL_AND;
-	if (lower == "bool_or")     return yaap::AggregateKind::BOOL_OR;
-	if (lower == "bit_and")     return yaap::AggregateKind::BIT_AND;
-	if (lower == "bit_or")      return yaap::AggregateKind::BIT_OR;
-	if (lower == "bit_xor")     return yaap::AggregateKind::BIT_XOR;
-	return yaap::AggregateKind::UNKNOWN;
 }
 
 yaap::WindowFunctionKind

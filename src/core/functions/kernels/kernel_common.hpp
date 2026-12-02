@@ -331,6 +331,29 @@ TrimTrailingSpacesLen(const char *data, uint32_t len) noexcept
 	return len;
 }
 
+inline uint16_t
+CopyActiveRowsForSelect(const EvalCtx &ctx, const EvalBatch &batch, uint16_t *out_sel) noexcept
+{
+	if (ctx.active_rows_override != nullptr)
+	{
+		const uint16_t n = ctx.active_count_override;
+		if (n > 0 && out_sel != ctx.active_rows_override)
+			std::memcpy(out_sel, ctx.active_rows_override, static_cast<size_t>(n) * sizeof(uint16_t));
+		return n;
+	}
+	if (batch.has_selection)
+	{
+		const uint16_t n = batch.sel_count;
+		if (n > 0 && out_sel != batch.sel_rows)
+			std::memcpy(out_sel, batch.sel_rows, static_cast<size_t>(n) * sizeof(uint16_t));
+		return n;
+	}
+	const uint16_t n = batch.physical_count;
+	for (uint16_t r = 0; r < n; ++r)
+		out_sel[r] = r;
+	return n;
+}
+
 inline void
 WriteOutBool(EvalBatchArena &arena,
 			 const StepOperand &out,

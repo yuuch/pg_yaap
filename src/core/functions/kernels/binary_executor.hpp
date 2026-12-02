@@ -281,7 +281,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 {
 	EvalBatchArena &arena = *batch.arena;
 
-	if (ctx.active_rows_override == nullptr && l.is_const && r.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l.is_const && r.is_const)
 	{
 		if (l.is_const_null || r.is_const_null)
 		{
@@ -292,7 +292,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 		EmitConstant<Out>(arena, out_op.slot, res, false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr && (l.is_const_null || r.is_const_null))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && (l.is_const_null || r.is_const_null))
 	{
 		EmitConstant<Out>(arena, out_op.slot, Out{}, true);
 		return;
@@ -422,7 +422,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 					ov->set_row_null(row, is_n);
 				});
 			}
-			else if (ctx.active_rows_override == nullptr)
+			else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			{
 				ov->set_all_valid();
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -464,7 +464,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 				});
 			}
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -493,7 +493,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 					ov->set_row_null(row, is_n);
 				});
 			}
-			else if (ctx.active_rows_override == nullptr)
+			else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			{
 				ov->set_all_valid();
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -516,7 +516,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 				ov->set_valid(row);
 			});
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -543,7 +543,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 				ov->set_row_null(row, is_n);
 			});
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -566,7 +566,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 			ov->set_valid(row);
 		});
 	}
-	else if (ctx.active_rows_override == nullptr)
+	else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 	{
 		ov->set_all_valid();
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -615,7 +615,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 		return res;
 	};
 
-	if (ctx.active_rows_override == nullptr && l.is_const && r.is_const)
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l.is_const && r.is_const)
 	{
 		if (l.is_const_null || r.is_const_null)
 		{
@@ -625,7 +625,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 		EmitConstant<T>(arena, out_op.slot, eval_scalar_checked(l.const_val, r.const_val), false);
 		return;
 	}
-	if (ctx.active_rows_override == nullptr && (l.is_const_null || r.is_const_null))
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && (l.is_const_null || r.is_const_null))
 	{
 		EmitConstant<T>(arena, out_op.slot, T{}, true);
 		return;
@@ -791,7 +791,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 				ov->set_valid(row);
 			});
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -818,7 +818,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 				ov->set_valid(row);
 			});
 		}
-		else if (ctx.active_rows_override == nullptr)
+		else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 		{
 			ov->set_all_valid();
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -843,7 +843,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			ov->set_valid(row);
 		});
 	}
-	else if (ctx.active_rows_override == nullptr)
+	else if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 	{
 		ov->set_all_valid();
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {

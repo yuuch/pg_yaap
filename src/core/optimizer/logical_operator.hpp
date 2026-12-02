@@ -312,6 +312,55 @@ public:
 		: Expression(ExpressionType::BOUND_SUBQUERY),
 		  sublink_type(sublink_type),
 		  sublink_name(std::move(sublink_name)) {}
+
+	std::unique_ptr<Expression> Copy() const override
+	{
+		auto copy = std::make_unique<BoundSubqueryExpression>(sublink_type, sublink_name);
+		copy->return_type = return_type;
+		copy->children.reserve(children.size());
+		for (const auto &ch : children)
+			copy->children.push_back(ch ? ch->Copy() : nullptr);
+		return copy;
+	}
+
+	bool Equals(const Expression &other) const override
+	{
+		if (other.type != ExpressionType::BOUND_SUBQUERY)
+			return false;
+		const auto &o = static_cast<const BoundSubqueryExpression &>(other);
+		if (sublink_type != o.sublink_type ||
+			sublink_name != o.sublink_name ||
+			return_type != o.return_type ||
+			subquery_plan.get() != o.subquery_plan.get() ||
+			children.size() != o.children.size())
+			return false;
+		for (size_t i = 0; i < children.size(); ++i)
+		{
+			if ((children[i] == nullptr) != (o.children[i] == nullptr))
+				return false;
+			if (children[i] && !children[i]->Equals(*o.children[i]))
+				return false;
+		}
+		return true;
+	}
+
+	uint64_t Hash() const override
+	{
+		uint64_t h = 14695981039346656037ULL;
+		auto mix = [&](uint64_t v) noexcept {
+			h ^= v;
+			h *= 1099511628211ULL;
+		};
+		mix(static_cast<uint64_t>(ExpressionType::BOUND_SUBQUERY));
+		mix(static_cast<uint64_t>(sublink_type));
+		for (unsigned char c : sublink_name)
+			mix(static_cast<uint64_t>(c));
+		mix(reinterpret_cast<uintptr_t>(subquery_plan.get()));
+		mix(static_cast<uint64_t>(children.size()));
+		for (const auto &ch : children)
+			mix(ch ? ch->Hash() : 0ULL);
+		return h;
+	}
 };
 
 }  // namespace yaap

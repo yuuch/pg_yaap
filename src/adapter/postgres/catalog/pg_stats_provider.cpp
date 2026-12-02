@@ -101,10 +101,10 @@ SumFrequencies(const std::vector<double> &numbers)
 bool
 ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target_type, Datum &value)
 {
-	if (!constant || constant->is_null || !OidIsValid(target_type))
+	if (!constant || constant->IsNull() || !OidIsValid(target_type))
 		return false;
 
-	const char *cstr = constant->value.c_str();
+	const char *cstr = constant->Text().c_str();
 	Datum parsed = 0;
 	bool ok = false;
 	PG_TRY();

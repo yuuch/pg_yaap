@@ -78,20 +78,20 @@ bool IsArrayMembershipPredicate(Expression* expression) {
 }
 
 bool ParseNumericConstant(const BoundConstantExpression* constant, double& value) {
-    if (!constant || constant->is_null) {
+    if (!constant || constant->IsNull()) {
         return false;
     }
-    if (constant->has_float8_value) {
-        value = constant->float8_value;
+    if (constant->val.HasFloat64()) {
+        value = constant->val.GetFloat64();
         return true;
     }
-    if (constant->has_int64_value) {
-        value = static_cast<double>(constant->int64_value);
+    if (constant->val.HasInt64()) {
+        value = static_cast<double>(constant->val.GetInt64());
         return true;
     }
 
     char* end = nullptr;
-    const char* text = constant->value.c_str();
+    const char* text = constant->Text().c_str();
     value = std::strtod(text, &end);
     if (end == text || (end && *end != '\0')) {
         return false;
@@ -126,12 +126,16 @@ bool TryParseLimitExpression(Expression* expression, size_t& value) {
         return ParseLimitValue(static_cast<BoundConstantExpression*>(expression), value);
     }
 
+    if (expression->type == ExpressionType::BOUND_CAST) {
+        auto* cast = static_cast<BoundCastExpression*>(expression);
+        if (cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()) {
+            return TryParseLimitExpression(cast->child.get(), value);
+        }
+    }
+
     if (expression->type == ExpressionType::BOUND_FUNCTION) {
         auto* function = static_cast<BoundFunctionExpression*>(expression);
-        if (function->children.size() == 1 &&
-            (IsLimitCoercionFunction(function->function_name) ||
-             (function->function_name == "cast" &&
-              (function->return_type.IsNumericOrInt() || function->return_type.IsFloatingPoint())))) {
+        if (function->children.size() == 1 && IsLimitCoercionFunction(function->function_name)) {
             return TryParseLimitExpression(function->children[0].get(), value);
         }
     }
@@ -140,8 +144,7 @@ bool TryParseLimitExpression(Expression* expression, size_t& value) {
 }
 
 bool IsStatsCastFunctionName(const std::string& function_name) {
-    return function_name == "cast" ||
-           function_name == "timestamp" || function_name == "date" ||
+    return function_name == "timestamp" || function_name == "date" ||
            function_name == "numeric" || function_name == "int8" ||
            function_name == "int4" || function_name == "int2" ||
            function_name == "bpchar" || function_name == "text" ||
@@ -149,88 +152,25 @@ bool IsStatsCastFunctionName(const std::string& function_name) {
 }
 
 Expression* UnwrapStatsCastExpression(Expression* expr) {
-    while (expr && expr->type == ExpressionType::BOUND_FUNCTION) {
-        auto* func = static_cast<BoundFunctionExpression*>(expr);
-        if (func->children.size() == 1 && IsStatsCastFunctionName(func->function_name)) {
-            expr = func->children[0].get();
-        } else {
-            break;
+    while (expr) {
+        if (expr->type == ExpressionType::BOUND_CAST) {
+            expr = static_cast<BoundCastExpression*>(expr)->child.get();
+            continue;
         }
+        if (expr->type == ExpressionType::BOUND_FUNCTION) {
+            auto* func = static_cast<BoundFunctionExpression*>(expr);
+            if (func->children.size() == 1 && IsStatsCastFunctionName(func->function_name)) {
+                expr = func->children[0].get();
+                continue;
+            }
+        }
+        break;
     }
     return expr;
 }
 
 std::string DistinctExpressionKey(Expression* expression) {
-    if (!expression) {
-        return "<null>";
-    }
-
-    std::stringstream ss;
-    switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column = static_cast<BoundColumnRefExpression*>(expression);
-            ss << "col:" << column->binding.table_index.index << "."
-               << column->binding.column_index.index;
-            break;
-        }
-        case ExpressionType::BOUND_CONSTANT: {
-            auto* constant = static_cast<BoundConstantExpression*>(expression);
-            ss << "const:" << (constant->is_null ? "NULL" : constant->value);
-            break;
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* function = static_cast<BoundFunctionExpression*>(expression);
-            ss << "fn:" << function->function_name << "(";
-            for (size_t i = 0; i < function->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << DistinctExpressionKey(function->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg:" << aggregate->function_name << "(";
-            for (size_t i = 0; i < aggregate->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << DistinctExpressionKey(aggregate->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_CONJUNCTION: {
-            auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-            for (size_t i = 0; i < conjunction->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << DistinctExpressionKey(conjunction->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        case ExpressionType::BOUND_SUBQUERY: {
-            auto* subquery = static_cast<BoundSubqueryExpression*>(expression);
-            ss << "subquery:" << subquery->sublink_name << "(";
-            for (size_t i = 0; i < subquery->children.size(); ++i) {
-                if (i > 0) {
-                    ss << ",";
-                }
-                ss << DistinctExpressionKey(subquery->children[i].get());
-            }
-            ss << ")";
-            break;
-        }
-        default:
-            ss << "opaque";
-            break;
-    }
-    return ss.str();
+    return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
 
 } // namespace
@@ -558,7 +498,7 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
         BoundConstantExpression* constant = nullptr;
         std::string op_name;
         if (TryExtractColumnConstantComparison(filter.get(), binding, constant, op_name) &&
-            constant != nullptr && !constant->is_null) {
+            constant != nullptr && !constant->IsNull()) {
             grouped_constraints[MakeColumnBindingKey(binding)].push_back({constant, op_name, filter.get()});
         }
     }
@@ -603,7 +543,7 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
                     BoundConstantExpression* c = nullptr;
                     std::string op;
                     if (!TryExtractColumnConstantComparison(ch.get(), b, c, op) ||
-                        c == nullptr || c->is_null || op != "=") {
+                        c == nullptr || c->IsNull() || op != "=") {
                         all_same_col_eq = false;
                         break;
                     }
@@ -621,13 +561,13 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
                     const ColumnBindingKey key = MakeColumnBindingKey(common_binding);
                     auto same_constant = [](const BoundConstantExpression* a,
                                             const BoundConstantExpression* b) -> bool {
-                        if (!a || !b || a->is_null || b->is_null) {
+                        if (!a || !b || a->IsNull() || b->IsNull()) {
                             return false;
                         }
-                        if (a->has_int64_value && b->has_int64_value) {
-                            return a->int64_value == b->int64_value;
+                        if (a->val.HasInt64() && b->val.HasInt64()) {
+                            return a->val.GetInt64() == b->val.GetInt64();
                         }
-                        return a->value == b->value;
+                        return a->Text() == b->Text();
                     };
                     bool subsumed_by_eq = false;
                     auto git = grouped_constraints.find(key);

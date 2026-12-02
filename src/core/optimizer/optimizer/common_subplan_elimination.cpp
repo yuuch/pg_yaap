@@ -137,6 +137,19 @@ void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBi
             }
             break;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expr);
+            for (auto& chk : c->case_checks) {
+                RewriteBindingsInExpr(chk.when_expr.get(), map);
+                RewriteBindingsInExpr(chk.then_expr.get(), map);
+            }
+            RewriteBindingsInExpr(c->else_expr.get(), map);
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            RewriteBindingsInExpr(static_cast<BoundCastExpression*>(expr)->child.get(), map);
+            break;
+        }
         default:
             break;
     }
@@ -263,6 +276,19 @@ void CollectBindingsInExpr(const Expression* expr, std::set<BindingKey>& out) {
             }
             break;
         }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                CollectBindingsInExpr(chk.when_expr.get(), out);
+                CollectBindingsInExpr(chk.then_expr.get(), out);
+            }
+            CollectBindingsInExpr(c->else_expr.get(), out);
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            CollectBindingsInExpr(static_cast<const BoundCastExpression*>(expr)->child.get(), out);
+            break;
+        }
         default:
             break;
     }
@@ -365,17 +391,10 @@ bool IsTransparentCast(const std::string& fn) {
            fn == "float8" || fn == "float4";
 }
 
-bool IsTransparentCastExprNode(const BoundFunctionExpression* fn) {
-    if (fn == nullptr || fn->children.size() != 1 || !fn->children[0]) {
-        return false;
-    }
-    if (IsTransparentCast(fn->function_name)) {
-        return true;
-    }
-    if (fn->function_name != "cast") {
-        return false;
-    }
-    const auto kid = fn->bound_fn.native_kernel_id;
+bool IsTransparentCastKernelNode(const core::BoundFunction& bf,
+                                 const core::LogicalType& src,
+                                 const core::LogicalType& dst) {
+    const auto kid = bf.native_kernel_id;
     switch (kid) {
         case yaap::core::NativeKernelId::kCastReinterpret:
         case yaap::core::NativeKernelId::kCastBpcharTrim:
@@ -387,8 +406,6 @@ bool IsTransparentCastExprNode(const BoundFunctionExpression* fn) {
         case yaap::core::NativeKernelId::kCastDecToFloat:
             return true;
         case yaap::core::NativeKernelId::kCastIntToInt: {
-            const auto& src = fn->children[0]->return_type;
-            const auto& dst = fn->return_type;
             if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
                 dst.id == yaap::core::LogicalTypeId::BOOLEAN) {
                 return false;
@@ -405,11 +422,21 @@ bool IsTransparentCastExprNode(const BoundFunctionExpression* fn) {
 }
 
 const Expression* UnwrapCast(const Expression* expr) {
-    while (expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION) {
-        const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
-        if (IsTransparentCastExprNode(fn)) {
-            expr = fn->children[0].get();
-            continue;
+    while (expr != nullptr) {
+        if (expr->type == ExpressionType::BOUND_CAST) {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (cast->child && IsTransparentCastKernelNode(cast->bound_fn, cast->child->return_type, cast->return_type)) {
+                expr = cast->child.get();
+                continue;
+            }
+            break;
+        }
+        if (expr->type == ExpressionType::BOUND_FUNCTION) {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->children.size() == 1 && fn->children[0] && IsTransparentCast(fn->function_name)) {
+                expr = fn->children[0].get();
+                continue;
+            }
         }
         break;
     }
@@ -456,18 +483,44 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
         }
         case ExpressionType::BOUND_CONSTANT: {
             const auto* c = static_cast<const BoundConstantExpression*>(expr);
-            ss << "K:" << (c->is_null ? "NULL" : c->value);
+            ss << "K:" << std::to_string(c->Hash());
             break;
         }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
-            ss << "F:" << BoundFunctionFingerprint(*fn) << "(";
+            ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
+               << fn->bound_fn.bind_data.Hash() << ":" << fn->return_type.ToString() << "(";
             for (size_t i = 0; i < fn->children.size(); ++i) {
                 if (i > 0) ss << ",";
                 ss << CanonicalSingleGetFilterKey(fn->children[i].get(), get_table_index, ok);
                 if (!ok) return {};
             }
             ss << ")";
+            break;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            ss << "CASE:" << c->return_type.ToString() << "(";
+            for (size_t i = 0; i < c->case_checks.size(); ++i) {
+                if (i > 0) ss << ",";
+                ss << CanonicalSingleGetFilterKey(c->case_checks[i].when_expr.get(), get_table_index, ok);
+                if (!ok) return {};
+                ss << "->";
+                ss << CanonicalSingleGetFilterKey(c->case_checks[i].then_expr.get(), get_table_index, ok);
+                if (!ok) return {};
+            }
+            if (c->else_expr) {
+                ss << ",E:" << CanonicalSingleGetFilterKey(c->else_expr.get(), get_table_index, ok);
+                if (!ok) return {};
+            }
+            ss << ")";
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash << "("
+               << CanonicalSingleGetFilterKey(cast->child.get(), get_table_index, ok) << ")";
+            if (!ok) return {};
             break;
         }
         case ExpressionType::BOUND_CONJUNCTION: {
@@ -1424,7 +1477,7 @@ std::string CanonicalizeExpr(const Expression* expr,
         }
         case ExpressionType::BOUND_CONSTANT: {
             const auto* c = static_cast<const BoundConstantExpression*>(expr);
-            ss << "K:" << (c->is_null ? "NULL" : c->value);
+            ss << "K:" << std::to_string(c->Hash());
             break;
         }
         case ExpressionType::BOUND_FUNCTION: {
@@ -1442,7 +1495,8 @@ std::string CanonicalizeExpr(const Expression* expr,
                     std::swap(args[0], args[1]);
                 }
             }
-            ss << "F:" << BoundFunctionFingerprint(*fn) << "(";
+            ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
+               << fn->bound_fn.bind_data.Hash() << ":" << fn->return_type.ToString() << "(";
             for (size_t i = 0; i < args.size(); ++i) {
                 if (i > 0) ss << ",";
                 ss << args[i];
@@ -1450,9 +1504,34 @@ std::string CanonicalizeExpr(const Expression* expr,
             ss << ")";
             break;
         }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            ss << "CASE:" << c->return_type.ToString() << "(";
+            for (size_t i = 0; i < c->case_checks.size(); ++i) {
+                if (i > 0) ss << ",";
+                ss << CanonicalizeExpr(c->case_checks[i].when_expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+                ss << "->";
+                ss << CanonicalizeExpr(c->case_checks[i].then_expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            if (c->else_expr) {
+                ss << ",E:" << CanonicalizeExpr(c->else_expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            ss << ")";
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash << "("
+               << CanonicalizeExpr(cast->child.get(), table_to_canon, ok) << ")";
+            if (!ok) return {};
+            break;
+        }
         case ExpressionType::BOUND_AGGREGATE: {
             const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
-            ss << "A:" << agg->function_name << ":" << static_cast<unsigned>(agg->agg_kind) << ":"
+            ss << "A:" << agg->function_name << ":" << agg->bound_agg.agg_hash << ":"
                << (agg->is_distinct ? "D" : "A") << "(";
             for (size_t i = 0; i < agg->children.size(); ++i) {
                 if (i > 0) ss << ",";

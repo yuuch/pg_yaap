@@ -21,8 +21,19 @@ struct ExternalTypeDescriptor {
 	int32_t host_type_mod = -1;
 };
 
-/* Query-scoped registry for host external types. Never assigns persistent IDs
- * across queries or database restarts. */
+struct StructFieldDesc {
+	std::string name;
+	LogicalType type{};
+};
+
+struct NestedTypeDescriptor {
+	TypeHandle handle = kInvalidTypeHandle;
+	LogicalTypeId kind = LogicalTypeId::INVALID;
+	std::vector<StructFieldDesc> children;
+};
+
+/* Query-scoped registry for host external types and nested child type tables.
+ * Never assigns persistent IDs across queries or database restarts. */
 class TypeRegistry {
 public:
 	LogicalType RegisterExternal(const std::string &name,
@@ -34,8 +45,14 @@ public:
 								 uint32_t host_type_tag,
 								 int32_t host_type_mod);
 
+	LogicalType RegisterList(const LogicalType &element_type);
+	LogicalType RegisterArray(const LogicalType &element_type);
+	LogicalType RegisterStruct(std::vector<StructFieldDesc> fields);
+
 	const ExternalTypeDescriptor *Find(TypeHandle handle) const noexcept;
+	const NestedTypeDescriptor *FindNested(TypeHandle handle) const noexcept;
 	size_t Size() const noexcept { return descriptors_.size(); }
+	size_t NestedSize() const noexcept { return nested_descriptors_.size(); }
 
 private:
 	struct DedupKey {
@@ -63,8 +80,11 @@ private:
 		size_t operator()(const DedupKey &k) const noexcept;
 	};
 
+	TypeHandle RegisterNestedDesc(LogicalTypeId kind, std::vector<StructFieldDesc> children);
+
 	std::vector<ExternalTypeDescriptor> descriptors_;
 	std::unordered_map<DedupKey, TypeHandle, DedupKeyHash> dedup_;
+	std::vector<NestedTypeDescriptor> nested_descriptors_;
 };
 
 }  // namespace yaap::core

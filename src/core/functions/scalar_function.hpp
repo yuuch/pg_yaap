@@ -15,9 +15,18 @@ using KernelFn = void (*)(EvalCtx &,
 						  const SerializedExprStep &,
 						  const ExprProgram &);
 
+using SelectFn = uint16_t (*)(EvalCtx &,
+							  EvalBatch &,
+							  const SerializedExprStep &,
+							  const ExprProgram &,
+							  uint16_t *);
+
 struct NativeKernelMeta {
+	const char *canonical_name = nullptr;
+	uint64_t kernel_hash = 0;
 	KernelFn fn = nullptr;
 	FunctionProperties props{};
+	SelectFn select_fn = nullptr;
 };
 
 class HostScalarFunction {

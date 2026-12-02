@@ -4,6 +4,7 @@
 #include "expression/expr_executor.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
+#include "parallel/pipeline/pipeline_expr_eval.hpp"
 
 #include <cstdint>
 
@@ -14,53 +15,8 @@ struct OpDescriptor;
 
 class ProjectionOperatorState final : public OperatorState {
 public:
-	static constexpr uint16_t kScratchSlotBase = kDataChunkMaxSlots;
-	static constexpr uint16_t kScratchSlotCount = 64;
-
-	bool initialized = false;
 	bool current_input_drained = false;
-	MemoryContext scratch_mcxt = nullptr;
-	MemoryContext buf_mcxt = nullptr;
-	yaap::core::ExprProgram local_program;
-
-	uint8_t *scratch_u8[kScratchSlotCount]{};
-	int16_t *scratch_i16[kScratchSlotCount]{};
-	int32_t *scratch_i32[kScratchSlotCount]{};
-	uint32_t *scratch_u32[kScratchSlotCount]{};
-	int64_t *scratch_i64[kScratchSlotCount]{};
-	yaap::core::NumericWideInt *scratch_i128[kScratchSlotCount]{};
-	float *scratch_f32[kScratchSlotCount]{};
-	double *scratch_f64[kScratchSlotCount]{};
-	yaap::core::EvalStringRef *scratch_str[kScratchSlotCount]{};
-	yaap::core::EvalValidityMask *scratch_validity[kScratchSlotCount]{};
-
-	uint64_t scratch_const_mask = 0;
-	VecConstantSlot scratch_const[kScratchSlotCount]{};
-
-	void ResetScratchEphemeralState() noexcept
-	{
-		scratch_const_mask = 0;
-		for (uint16_t i = 0; i < kScratchSlotCount; ++i)
-		{
-			if (scratch_validity[i] != nullptr)
-				scratch_validity[i]->set_all_valid();
-		}
-	}
-
-	~ProjectionOperatorState() override
-	{
-		local_program.ClearResolvedBindings();
-		if (buf_mcxt != nullptr)
-		{
-			MemoryContextDelete(buf_mcxt);
-			buf_mcxt = nullptr;
-		}
-		if (scratch_mcxt != nullptr)
-		{
-			MemoryContextDelete(scratch_mcxt);
-			scratch_mcxt = nullptr;
-		}
-	}
+	ExprEvalScratchState eval_state{};
 };
 
 class PhysicalProjection final : public PhysicalOperator {

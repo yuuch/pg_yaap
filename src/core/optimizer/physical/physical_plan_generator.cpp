@@ -81,17 +81,10 @@ bool IsTransparentCastFunctionName(const std::string& function_name) {
 		   function_name == "float4";
 }
 
-bool IsTransparentCastExprNode(const BoundFunctionExpression* function) {
-	if (function == nullptr || function->children.size() != 1 || !function->children[0]) {
-		return false;
-	}
-	if (IsTransparentCastFunctionName(function->function_name)) {
-		return true;
-	}
-	if (function->function_name != "cast") {
-		return false;
-	}
-	const auto kid = function->bound_fn.native_kernel_id;
+bool IsTransparentCastKernelNode(const core::BoundFunction& bf,
+								 const core::LogicalType& src,
+								 const core::LogicalType& dst) {
+	const auto kid = bf.native_kernel_id;
 	switch (kid) {
 		case yaap::core::NativeKernelId::kCastReinterpret:
 		case yaap::core::NativeKernelId::kCastBpcharTrim:
@@ -103,8 +96,6 @@ bool IsTransparentCastExprNode(const BoundFunctionExpression* function) {
 		case yaap::core::NativeKernelId::kCastDecToFloat:
 			return true;
 		case yaap::core::NativeKernelId::kCastIntToInt: {
-			const auto& src = function->children[0]->return_type;
-			const auto& dst = function->return_type;
 			if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
 				dst.id == yaap::core::LogicalTypeId::BOOLEAN) {
 				return false;
@@ -120,14 +111,32 @@ bool IsTransparentCastExprNode(const BoundFunctionExpression* function) {
 	}
 }
 
-const Expression* UnwrapTransparentCastExpr(const Expression* expression) {
-	while (true) {
-		auto* function = dynamic_cast<const BoundFunctionExpression*>(expression);
-		if (!IsTransparentCastExprNode(function)) {
-			return expression;
-		}
-		expression = function->children[0].get();
+bool IsTransparentCastExprNode(const Expression* expr) {
+	if (expr == nullptr) {
+		return false;
 	}
+	if (expr->type == ExpressionType::BOUND_CAST) {
+		const auto* cast = static_cast<const BoundCastExpression*>(expr);
+		return cast->child &&
+			   IsTransparentCastKernelNode(cast->bound_fn, cast->child->return_type, cast->return_type);
+	}
+	if (expr->type == ExpressionType::BOUND_FUNCTION) {
+		const auto* function = static_cast<const BoundFunctionExpression*>(expr);
+		return function->children.size() == 1 && function->children[0] &&
+			   IsTransparentCastFunctionName(function->function_name);
+	}
+	return false;
+}
+
+const Expression* UnwrapTransparentCastExpr(const Expression* expression) {
+	while (expression != nullptr && IsTransparentCastExprNode(expression)) {
+		if (expression->type == ExpressionType::BOUND_CAST) {
+			expression = static_cast<const BoundCastExpression*>(expression)->child.get();
+		} else {
+			expression = static_cast<const BoundFunctionExpression*>(expression)->children[0].get();
+		}
+	}
+	return expression;
 }
 
 bool BindingEquals(const ColumnBinding& left, const ColumnBinding& right) {
@@ -232,127 +241,7 @@ void BindDelimScansToOuter(PhysicalOperator* op,
 }
 
 std::string ExpressionSemanticKey(const Expression* expression) {
-	if (expression == nullptr) {
-		return "<null>";
-	}
-
-	std::stringstream ss;
-	switch (expression->type) {
-		case ExpressionType::BOUND_COLUMN_REF: {
-			auto* column = static_cast<const BoundColumnRefExpression*>(expression);
-			ss << "col:" << column->binding.table_index.index << "." << column->binding.column_index.index;
-			break;
-		}
-		case ExpressionType::BOUND_CONSTANT: {
-			auto* constant = static_cast<const BoundConstantExpression*>(expression);
-			ss << "const:" << (constant->is_null ? "NULL" : constant->value);
-			break;
-		}
-		case ExpressionType::BOUND_FUNCTION: {
-			auto* function = static_cast<const BoundFunctionExpression*>(expression);
-			ss << "fn:" << BoundFunctionFingerprint(*function) << "(";
-			for (size_t idx = 0; idx < function->children.size(); ++idx) {
-				if (idx > 0) {
-					ss << ",";
-				}
-				ss << ExpressionSemanticKey(function->children[idx].get());
-			}
-			ss << ")";
-			break;
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			auto* aggregate = static_cast<const BoundAggregateExpression*>(expression);
-			ss << "agg:" << aggregate->function_name << ":" << static_cast<unsigned>(aggregate->agg_kind) << ":"
-			   << (aggregate->is_distinct ? "distinct" : "all") << "(";
-			for (size_t idx = 0; idx < aggregate->children.size(); ++idx) {
-				if (idx > 0) {
-					ss << ",";
-				}
-				ss << ExpressionSemanticKey(aggregate->children[idx].get());
-			}
-			ss << ")";
-			break;
-		}
-		case ExpressionType::BOUND_CONJUNCTION: {
-			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
-			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
-			for (size_t idx = 0; idx < conjunction->children.size(); ++idx) {
-				if (idx > 0) {
-					ss << ",";
-				}
-				ss << ExpressionSemanticKey(conjunction->children[idx].get());
-			}
-			ss << ")";
-			break;
-		}
-		case ExpressionType::BOUND_SUBQUERY: {
-			auto* subquery = static_cast<const BoundSubqueryExpression*>(expression);
-			ss << "subquery:" << subquery->sublink_name << "(";
-			for (size_t idx = 0; idx < subquery->children.size(); ++idx) {
-				if (idx > 0) {
-					ss << ",";
-				}
-				ss << ExpressionSemanticKey(subquery->children[idx].get());
-			}
-			ss << ")";
-			break;
-		}
-		default:
-			ss << "opaque:" << static_cast<int>(expression->type);
-			break;
-	}
-	return ss.str();
-}
-
-std::unique_ptr<Expression> CloneExpression(const Expression* expression) {
-	if (expression == nullptr) {
-		return nullptr;
-	}
-	switch (expression->type) {
-		case ExpressionType::BOUND_COLUMN_REF: {
-			auto* column = static_cast<const BoundColumnRefExpression*>(expression);
-			return column->Clone();
-		}
-		case ExpressionType::BOUND_CONSTANT: {
-			auto* constant = static_cast<const BoundConstantExpression*>(expression);
-			return constant->Clone();
-		}
-		case ExpressionType::BOUND_FUNCTION: {
-			auto* function = static_cast<const BoundFunctionExpression*>(expression);
-			auto clone = function->CloneHeader();
-			for (const auto& child : function->children) {
-				clone->children.push_back(CloneExpression(child.get()));
-			}
-			return clone;
-		}
-		case ExpressionType::BOUND_AGGREGATE: {
-			auto* aggregate = static_cast<const BoundAggregateExpression*>(expression);
-			auto clone = aggregate->CloneHeader();
-			for (const auto& child : aggregate->children) {
-				clone->children.push_back(CloneExpression(child.get()));
-			}
-			return clone;
-		}
-		case ExpressionType::BOUND_CONJUNCTION: {
-			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
-			for (const auto& child : conjunction->children) {
-				clone->children.push_back(CloneExpression(child.get()));
-			}
-			return clone;
-		}
-		case ExpressionType::BOUND_SUBQUERY: {
-			auto* subquery = static_cast<const BoundSubqueryExpression*>(expression);
-			auto clone = std::make_unique<BoundSubqueryExpression>(subquery->sublink_type, subquery->sublink_name);
-			for (const auto& child : subquery->children) {
-				clone->children.push_back(CloneExpression(child.get()));
-			}
-			return clone;
-		}
-		default:
-			throw std::runtime_error("CloneExpression missing case for expression type " +
-				std::to_string(static_cast<int>(expression->type)));
-	}
+	return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
 
 void CollectAggregateProducedColumns(
@@ -498,7 +387,7 @@ std::unique_ptr<Expression> RewriteAggregateRefs(
 				changed = true;
 				return clone;
 			}
-			return CloneExpression(expression);
+			return expression->Copy();
 		}
 		case ExpressionType::BOUND_FUNCTION: {
 			auto* function = static_cast<const BoundFunctionExpression*>(expression);
@@ -511,11 +400,12 @@ std::unique_ptr<Expression> RewriteAggregateRefs(
 				changed = true;
 				return clone;
 			}
-			return CloneExpression(expression);
+			return expression->Copy();
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
 			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
 			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
+			clone->return_type = conjunction->return_type;
 			bool child_changed = false;
 			for (const auto& child : conjunction->children) {
 				clone->children.push_back(RewriteAggregateRefs(child.get(), sources, child_changed));
@@ -524,10 +414,41 @@ std::unique_ptr<Expression> RewriteAggregateRefs(
 				changed = true;
 				return clone;
 			}
-			return CloneExpression(expression);
+			return expression->Copy();
+		}
+		case ExpressionType::BOUND_CASE: {
+			auto* c = static_cast<const BoundCaseExpression*>(expression);
+			auto clone = std::make_unique<BoundCaseExpression>(c->return_type);
+			clone->case_checks.reserve(c->case_checks.size());
+			bool child_changed = false;
+			for (const auto& chk : c->case_checks) {
+				CaseCheck cc;
+				cc.when_expr = RewriteAggregateRefs(chk.when_expr.get(), sources, child_changed);
+				cc.then_expr = RewriteAggregateRefs(chk.then_expr.get(), sources, child_changed);
+				clone->case_checks.push_back(std::move(cc));
+			}
+			if (c->else_expr) {
+				clone->else_expr = RewriteAggregateRefs(c->else_expr.get(), sources, child_changed);
+			}
+			if (child_changed) {
+				changed = true;
+				return clone;
+			}
+			return expression->Copy();
+		}
+		case ExpressionType::BOUND_CAST: {
+			auto* cast = static_cast<const BoundCastExpression*>(expression);
+			bool child_changed = false;
+			auto inner = RewriteAggregateRefs(cast->child.get(), sources, child_changed);
+			if (child_changed) {
+				changed = true;
+				return std::make_unique<BoundCastExpression>(
+					std::move(inner), cast->return_type, cast->bound_fn, cast->try_cast);
+			}
+			return expression->Copy();
 		}
 		default:
-			return CloneExpression(expression);
+			return expression->Copy();
 	}
 }
 
@@ -577,6 +498,20 @@ bool ExpressionContainsBoundAggregate(const Expression* expression, bool allow_r
 			}
 		}
 		return false;
+	}
+	if (expression->type == ExpressionType::BOUND_CASE) {
+		auto* c = static_cast<const BoundCaseExpression*>(expression);
+		for (const auto& chk : c->case_checks) {
+			if (ExpressionContainsBoundAggregate(chk.when_expr.get(), false) ||
+				ExpressionContainsBoundAggregate(chk.then_expr.get(), false)) {
+				return true;
+			}
+		}
+		return c->else_expr && ExpressionContainsBoundAggregate(c->else_expr.get(), false);
+	}
+	if (expression->type == ExpressionType::BOUND_CAST) {
+		return ExpressionContainsBoundAggregate(
+			static_cast<const BoundCastExpression*>(expression)->child.get(), false);
 	}
 	if (expression->type == ExpressionType::BOUND_SUBQUERY) {
 		auto* subquery = static_cast<const BoundSubqueryExpression*>(expression);

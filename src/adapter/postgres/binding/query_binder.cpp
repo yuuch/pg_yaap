@@ -100,7 +100,7 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr, const LogicalType &targe
 	{
 		expr->return_type = target;
 		if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
-			static_cast<yaap::BoundConstantExpression *>(expr.get())->logical_type = target;
+			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
 		return expr;
 	}
 	if (expr->return_type.id == target.id &&
@@ -231,20 +231,21 @@ bool
 TryParsePositiveIntConstant(yaap::Expression *expr, int &out_value)
 {
 	const auto *constant = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
-	if (constant == nullptr || constant->is_null)
+	if (constant == nullptr || constant->IsNull())
 		return false;
-	if (constant->has_int64_value)
+	if (constant->val.HasInt64())
 	{
-		if (constant->int64_value <= 0 ||
-			constant->int64_value > std::numeric_limits<int>::max())
+		const int64_t iv = constant->val.GetInt64();
+		if (iv <= 0 || iv > std::numeric_limits<int>::max())
 			return false;
-		out_value = static_cast<int>(constant->int64_value);
+		out_value = static_cast<int>(iv);
 		return true;
 	}
 	char *end = nullptr;
 	errno = 0;
-	long parsed = std::strtol(constant->value.c_str(), &end, 10);
-	if (errno != 0 || end == constant->value.c_str())
+	const std::string &txt = constant->Text();
+	long parsed = std::strtol(txt.c_str(), &end, 10);
+	if (errno != 0 || end == txt.c_str())
 		return false;
 	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
 		++end;
@@ -261,13 +262,18 @@ UnwrapPrefixBaseColumn(const yaap::Expression *expr)
 		return nullptr;
 	if (const auto *column = dynamic_cast<const yaap::BoundColumnRefExpression *>(expr))
 		return column;
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
+		const NativeKernelId kid = cast->bound_fn.native_kernel_id;
+		if (kid == NativeKernelId::kCastReinterpret || kid == NativeKernelId::kCastBpcharTrim)
+			return UnwrapPrefixBaseColumn(cast->child.get());
+		return nullptr;
+	}
 	const auto *func = dynamic_cast<const yaap::BoundFunctionExpression *>(expr);
 	if (func == nullptr || func->children.size() != 1)
 		return nullptr;
 	const bool transparent_cast =
-		(func->function_name == "cast" &&
-		 (func->bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret ||
-		  func->bound_fn.native_kernel_id == NativeKernelId::kCastBpcharTrim)) ||
 		func->function_name == "text" ||
 		func->function_name == "varchar" ||
 		func->function_name == "bpchar" ||
@@ -324,71 +330,22 @@ ExpressionContainsSubquery(const yaap::Expression *expr)
 					return true;
 			return false;
 		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (ExpressionContainsSubquery(chk.when_expr.get()) ||
+					ExpressionContainsSubquery(chk.then_expr.get()))
+					return true;
+			}
+			return ExpressionContainsSubquery(c->else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return ExpressionContainsSubquery(
+				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
 		default:
 			return false;
-	}
-}
-
-std::unique_ptr<yaap::Expression>
-CloneExpression(const yaap::Expression &expr)
-{
-	switch (expr.type)
-	{
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-			return static_cast<const yaap::BoundColumnRefExpression &>(expr).Clone();
-		case yaap::ExpressionType::BOUND_CONSTANT:
-			return static_cast<const yaap::BoundConstantExpression &>(expr).Clone();
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(expr);
-			auto copy = fn.CloneHeader();
-			copy->children.reserve(fn.children.size());
-			for (const auto &child : fn.children)
-			{
-				if (!child)
-					return nullptr;
-				auto cc = CloneExpression(*child);
-				if (!cc)
-					return nullptr;
-				copy->children.push_back(std::move(cc));
-			}
-			return copy;
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-		{
-			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(expr);
-			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj.conjunction_kind);
-			copy->return_type = conj.return_type;
-			copy->children.reserve(conj.children.size());
-			for (const auto &child : conj.children)
-			{
-				if (!child)
-					return nullptr;
-				auto cc = CloneExpression(*child);
-				if (!cc)
-					return nullptr;
-				copy->children.push_back(std::move(cc));
-			}
-			return copy;
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(expr);
-			auto copy = agg.CloneHeader();
-			copy->children.reserve(agg.children.size());
-			for (const auto &child : agg.children)
-			{
-				if (!child)
-					return nullptr;
-				auto cc = CloneExpression(*child);
-				if (!cc)
-					return nullptr;
-				copy->children.push_back(std::move(cc));
-			}
-			return copy;
-		}
-		default:
-			return nullptr;
 	}
 }
 
@@ -398,14 +355,13 @@ BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 {
 	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 		NativeKernelId::kStrLike, "~~",
-		{column.return_type.id, LogicalTypeId::VARCHAR},
-		LogicalTypeId::BOOLEAN);
+		{column.return_type, LogicalType::Varchar(0, LogicalType::kFullCaps)},
+		LogicalType::Boolean());
 	auto like = std::make_unique<yaap::BoundFunctionExpression>("~~", std::move(bf), LogicalType::Boolean());
 	like->children.push_back(column.Clone());
 	const std::string pat = prefix + "%";
-	auto pat_c = std::make_unique<yaap::BoundConstantExpression>(pat, false, LogicalType::Varchar(true));
-	pat_c->has_raw_bytes = true;
-	pat_c->raw_bytes = pat;
+	auto pat_c = std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Varchar(pat, LogicalType::Varchar(0, LogicalType::kFullCaps)));
 	like->children.push_back(std::move(pat_c));
 	return like;
 }
@@ -481,7 +437,7 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_CONSTANT:
 		{
 			auto *constant = static_cast<yaap::BoundConstantExpression *>(expression);
-			ss << "const:" << (constant->is_null ? "NULL" : constant->value);
+			ss << "const:" << (constant->IsNull() ? "NULL" : constant->Text());
 			break;
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
@@ -531,6 +487,28 @@ ExpressionSemanticKey(yaap::Expression *expression)
 				ss << ExpressionSemanticKey(subquery->children[i].get());
 			}
 			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
+			ss << "case(";
+			for (size_t i = 0; i < c->case_checks.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << "when(" << ExpressionSemanticKey(c->case_checks[i].when_expr.get())
+				   << "," << ExpressionSemanticKey(c->case_checks[i].then_expr.get()) << ")";
+			}
+			if (c->else_expr)
+				ss << ",else(" << ExpressionSemanticKey(c->else_expr.get()) << ")";
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			auto *cast = static_cast<yaap::BoundCastExpression *>(expression);
+			ss << "cast:" << cast->return_type.ToString() << "("
+			   << ExpressionSemanticKey(cast->child.get()) << ")";
 			break;
 		}
 		default:
@@ -1048,6 +1026,22 @@ CollectColumnBindingsInternal(yaap::Expression *expression,
 			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression)->children)
 				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
 			break;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
+			for (auto &chk : c->case_checks)
+			{
+				CollectColumnBindingsInternal(chk.when_expr.get(), allowed_tables, bindings, seen);
+				CollectColumnBindingsInternal(chk.then_expr.get(), allowed_tables, bindings, seen);
+			}
+			CollectColumnBindingsInternal(c->else_expr.get(), allowed_tables, bindings, seen);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			CollectColumnBindingsInternal(
+				static_cast<yaap::BoundCastExpression *>(expression)->child.get(),
+				allowed_tables, bindings, seen);
+			break;
 		default:
 			break;
 	}
@@ -1265,10 +1259,28 @@ RewriteSubqueryParams(std::unique_ptr<yaap::Expression> expression,
 			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
 				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
 			return expression;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+			for (auto &chk : c->case_checks)
+			{
+				chk.when_expr = RewriteSubqueryParams(std::move(chk.when_expr), outputs, output_index);
+				chk.then_expr = RewriteSubqueryParams(std::move(chk.then_expr), outputs, output_index);
+			}
+			if (c->else_expr)
+				c->else_expr = RewriteSubqueryParams(std::move(c->else_expr), outputs, output_index);
+			return expression;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			auto *cast = static_cast<yaap::BoundCastExpression *>(expression.get());
+			cast->child = RewriteSubqueryParams(std::move(cast->child), outputs, output_index);
+			return expression;
+		}
 		case yaap::ExpressionType::BOUND_CONSTANT:
 		{
 			auto *c = static_cast<yaap::BoundConstantExpression *>(expression.get());
-			if (!c->is_null && c->value.rfind("param$", 0) == 0 && output_index < outputs.size())
+			if (!c->IsNull() && c->Text().rfind("param$", 0) == 0 && output_index < outputs.size())
 			{
 				const auto &output = outputs[output_index++];
 				const LogicalType rt = output.logical_type.IsValid()
@@ -1403,6 +1415,22 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
 			return promoted;
 		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			bool promoted = false;
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+			for (auto &chk : c->case_checks)
+			{
+				promoted = PromoteScalarSubqueryExpression(chk.when_expr, plan, binder) || promoted;
+				promoted = PromoteScalarSubqueryExpression(chk.then_expr, plan, binder) || promoted;
+			}
+			if (c->else_expr)
+				promoted = PromoteScalarSubqueryExpression(c->else_expr, plan, binder) || promoted;
+			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return PromoteScalarSubqueryExpression(
+				static_cast<yaap::BoundCastExpression *>(expression.get())->child, plan, binder);
 		case yaap::ExpressionType::BOUND_SUBQUERY:
 		{
 			auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression.get());
@@ -2005,6 +2033,21 @@ CollectExprColRefs(const yaap::Expression *expr,
 			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
 				CollectExprColRefs(ch.get(), out, seen);
 			break;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				CollectExprColRefs(chk.when_expr.get(), out, seen);
+				CollectExprColRefs(chk.then_expr.get(), out, seen);
+			}
+			CollectExprColRefs(c->else_expr.get(), out, seen);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			CollectExprColRefs(
+				static_cast<const yaap::BoundCastExpression *>(expr)->child.get(), out, seen);
+			break;
 		default:
 			break;
 	}
@@ -2054,6 +2097,30 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 			for (const auto &ch : conj->children)
 				copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
 			return copy;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			auto copy = std::make_unique<yaap::BoundCaseExpression>(c->return_type);
+			copy->case_checks.reserve(c->case_checks.size());
+			for (const auto &chk : c->case_checks)
+			{
+				yaap::CaseCheck cc;
+				cc.when_expr = CloneExprWithBindingMap(chk.when_expr.get(), bmap);
+				cc.then_expr = CloneExprWithBindingMap(chk.then_expr.get(), bmap);
+				copy->case_checks.push_back(std::move(cc));
+			}
+			copy->else_expr = CloneExprWithBindingMap(c->else_expr.get(), bmap);
+			return copy;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
+			return std::make_unique<yaap::BoundCastExpression>(
+				CloneExprWithBindingMap(cast->child.get(), bmap),
+				cast->return_type,
+				cast->bound_fn,
+				cast->try_cast);
 		}
 		default:
 			throw yaap::UnsupportedQueryException("Unsupported expression inside GROUPING SETS / ROLLUP");
@@ -2245,21 +2312,15 @@ IsExecutorSupportedWindowKind(yaap::WindowFunctionKind k) noexcept
 std::unique_ptr<yaap::BoundConstantExpression>
 MakeTypedBoolConst(bool val)
 {
-	auto c = std::make_unique<yaap::BoundConstantExpression>(
-		val ? "true" : "false", false, LogicalType::Boolean());
-	c->has_int64_value = true;
-	c->int64_value = val ? 1 : 0;
-	return c;
+	return std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Boolean(val, val ? "true" : "false"));
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>
 MakeTypedInt32Const(int32_t val)
 {
-	auto c = std::make_unique<yaap::BoundConstantExpression>(
-		std::to_string(val), false, LogicalType::Integer());
-	c->has_int64_value = true;
-	c->int64_value = val;
-	return c;
+	return std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Integer(val));
 }
 
 std::unique_ptr<yaap::BoundFunctionExpression>
@@ -2268,7 +2329,7 @@ MakeNullCheckExpr(bool invert, std::unique_ptr<yaap::Expression> arg)
 	const NativeKernelId kid = invert ? NativeKernelId::kIsNotNull : NativeKernelId::kIsNull;
 	const char *nm = invert ? "is_not_null" : "is_null";
 	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		kid, nm, {arg->return_type.id}, LogicalTypeId::BOOLEAN);
+		kid, nm, {arg->return_type}, LogicalType::Boolean());
 	auto fn = std::make_unique<yaap::BoundFunctionExpression>(nm, std::move(bf), LogicalType::Boolean());
 	fn->children.push_back(std::move(arg));
 	return fn;
@@ -2278,21 +2339,10 @@ std::unique_ptr<yaap::BoundFunctionExpression>
 MakeBoolNotExpr(std::unique_ptr<yaap::Expression> arg)
 {
 	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-		NativeKernelId::kBoolNot, "bool_not", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN);
+		NativeKernelId::kBoolNot, "bool_not", {LogicalType::Boolean()}, LogicalType::Boolean());
 	auto fn = std::make_unique<yaap::BoundFunctionExpression>("bool_not", std::move(bf), LogicalType::Boolean());
 	fn->children.push_back(std::move(arg));
 	return fn;
-}
-
-std::unique_ptr<yaap::BoundFunctionExpression>
-MakeWhenBranch(std::unique_ptr<yaap::Expression> cond,
-			   std::unique_ptr<yaap::Expression> val,
-			   const LogicalType &ret_type)
-{
-	auto w = std::make_unique<yaap::BoundFunctionExpression>("when", BoundFunction{}, ret_type);
-	w->children.push_back(std::move(cond));
-	w->children.push_back(std::move(val));
-	return w;
 }
 
 }  // namespace
@@ -2505,18 +2555,15 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 		LogicalType lt = LogicalType::Varchar(
 			collid, yaap::core::kCapPassThroughSafe | yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable);
 		if (is_null)
-			return std::make_unique<yaap::BoundConstantExpression>("NULL", true, lt);
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(lt));
 		const char *cstr = DatumGetCString(value);
-		std::string text(cstr != nullptr ? cstr : "");
-		auto out = std::make_unique<yaap::BoundConstantExpression>(text, false, lt);
-		out->has_raw_bytes = true;
-		out->raw_bytes = std::move(text);
-		return out;
+		return std::make_unique<yaap::BoundConstantExpression>(
+			yaap::core::Value::Varchar(std::string(cstr != nullptr ? cstr : ""), lt));
 	}
 
 	TypeBindResult tb = TypeBinder::BindType(type_oid, typmod, collid, type_registry_);
 	if (is_null)
-		return std::make_unique<yaap::BoundConstantExpression>("NULL", true, tb.logical_type);
+		return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(tb.logical_type));
 
 	LogicalType lt = tb.logical_type;
 	std::string text_val;
@@ -2545,52 +2592,40 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 	switch (lt.id)
 	{
 		case LogicalTypeId::BOOLEAN:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetBool(value) ? 1 : 0;
+			out->val.SetInt64(DatumGetBool(value) ? 1 : 0);
 			break;
 		case LogicalTypeId::TINYINT:
-			out->has_int64_value = true;
-			out->int64_value = static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value)));
+			out->val.SetInt64(static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value))));
 			break;
 		case LogicalTypeId::SMALLINT:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetInt16(value);
+			out->val.SetInt64(DatumGetInt16(value));
 			break;
 		case LogicalTypeId::INTEGER:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetInt32(value);
+			out->val.SetInt64(DatumGetInt32(value));
 			break;
 		case LogicalTypeId::DATE:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetDateADT(value);
+			out->val.SetInt64(DatumGetDateADT(value));
 			break;
 		case LogicalTypeId::UINTEGER:
-			out->has_int64_value = true;
-			out->int64_value = static_cast<int64_t>(static_cast<uint32_t>(DatumGetUInt32(value)));
+			out->val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetUInt32(value))));
 			break;
 		case LogicalTypeId::BIGINT:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetInt64(value);
+			out->val.SetInt64(DatumGetInt64(value));
 			break;
 		case LogicalTypeId::TIME:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetTimeADT(value);
+			out->val.SetInt64(DatumGetTimeADT(value));
 			break;
 		case LogicalTypeId::TIMESTAMP:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetTimestamp(value);
+			out->val.SetInt64(DatumGetTimestamp(value));
 			break;
 		case LogicalTypeId::TIMESTAMPTZ:
-			out->has_int64_value = true;
-			out->int64_value = DatumGetTimestampTz(value);
+			out->val.SetInt64(DatumGetTimestampTz(value));
 			break;
 		case LogicalTypeId::REAL:
-			out->has_float8_value = true;
-			out->float8_value = static_cast<double>(DatumGetFloat4(value));
+			out->val.SetFloat64(static_cast<double>(DatumGetFloat4(value)));
 			break;
 		case LogicalTypeId::DOUBLE:
-			out->has_float8_value = true;
-			out->float8_value = DatumGetFloat8(value);
+			out->val.SetFloat64(DatumGetFloat8(value));
 			break;
 		case LogicalTypeId::DECIMAL:
 		{
@@ -2613,24 +2648,22 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 				if (actual_dscale < 0 || actual_dscale > 18)
 					throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant scale out of range");
 				lt.scale = static_cast<int8_t>(actual_dscale);
-				out->logical_type = lt;
+				out->val.SetType(lt);
 				out->return_type = lt;
 			}
 			core::NumericWideInt cw{};
 			if (!pg_yaap::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
-			out->has_int128_value = true;
-			out->int128_value = cw;
+			out->val.SetInt128(cw);
 			if (core::WideIntFitsInt64(cw))
 			{
-				out->has_int64_value = true;
-				out->int64_value = static_cast<int64_t>(cw);
+				out->val.SetInt64(static_cast<int64_t>(cw));
 			}
 			else
 			{
 				lt.precision = 38;
 				lt.physical_type = PhysicalType::INT128;
-				out->logical_type = lt;
+				out->val.SetType(lt);
 				out->return_type = lt;
 			}
 			break;
@@ -2641,8 +2674,7 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 		{
 			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 			struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
-			out->has_raw_bytes = true;
-			out->raw_bytes.assign(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed));
+			out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
 			if (packed != raw)
 				pfree(packed);
 			break;
@@ -2650,8 +2682,15 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 		case LogicalTypeId::UUID:
 		{
 			pg_uuid_t *u = DatumGetUUIDP(value);
-			out->has_raw_bytes = true;
-			out->raw_bytes.assign(reinterpret_cast<const char *>(u->data), UUID_LEN);
+			out->val.SetRawBytes(std::string(reinterpret_cast<const char *>(u->data), UUID_LEN));
+			break;
+		}
+		case LogicalTypeId::INTERVAL:
+		case LogicalTypeId::TIMETZ:
+		{
+			const uint16_t flen = (tb.codec.fixed_len > 0) ? tb.codec.fixed_len : lt.fixed_byte_len;
+			if (flen > 0)
+				out->val.SetRawBytes(std::string(DatumGetPointer(value), flen));
 			break;
 		}
 		case LogicalTypeId::EXTERNAL:
@@ -2659,41 +2698,37 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			if (tb.codec.kind == PgCodecKind::kName)
 			{
 				const char *s = NameStr(*DatumGetName(value));
-				out->has_raw_bytes = true;
-				out->raw_bytes.assign(s, strnlen(s, NAMEDATALEN));
+				out->val.SetRawBytes(std::string(s, strnlen(s, NAMEDATALEN)));
 			}
 			else if (tb.codec.kind == PgCodecKind::kUInt32Oid)
 			{
-				out->has_int64_value = true;
-				out->int64_value = static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(value)));
+				out->val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(value))));
 			}
 			else if (tb.codec.kind == PgCodecKind::kByValPassThrough)
 			{
-				out->has_int64_value = true;
-				if (tb.codec.byval_len == 1) out->int64_value = static_cast<int8_t>(DatumGetUInt8(value));
-				else if (tb.codec.byval_len == 2) out->int64_value = DatumGetInt16(value);
-				else if (tb.codec.byval_len == 4) out->int64_value = DatumGetInt32(value);
-				else out->int64_value = DatumGetInt64(value);
+				int64_t iv = 0;
+				if (tb.codec.byval_len == 1) iv = static_cast<int8_t>(DatumGetUInt8(value));
+				else if (tb.codec.byval_len == 2) iv = DatumGetInt16(value);
+				else if (tb.codec.byval_len == 4) iv = DatumGetInt32(value);
+				else iv = DatumGetInt64(value);
+				out->val.SetInt64(iv);
 			}
 			else if (tb.codec.kind == PgCodecKind::kFixedPassThrough)
 			{
-				out->has_raw_bytes = true;
-				out->raw_bytes.assign(DatumGetPointer(value), tb.codec.fixed_len);
+				out->val.SetRawBytes(std::string(DatumGetPointer(value), tb.codec.fixed_len));
 			}
 			else if (tb.codec.kind == PgCodecKind::kVarlenaPassThrough)
 			{
 				struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 				struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
-				out->has_raw_bytes = true;
-				out->raw_bytes.assign(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed));
+				out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
 				if (packed != raw)
 					pfree(packed);
 			}
 			else if (tb.codec.kind == PgCodecKind::kCString)
 			{
 				const char *s = DatumGetCString(value);
-				out->has_raw_bytes = true;
-				out->raw_bytes.assign(s != nullptr ? s : "");
+				out->val.SetRawBytes(std::string(s != nullptr ? s : ""));
 			}
 			break;
 		}
@@ -2782,8 +2817,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				type_registry_).logical_type;
 			auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kStrPrefixSlice, "prefix_slice",
-				{base_expr->return_type.id, len_expr->return_type.id},
-				ret_lt.id);
+				{base_expr->return_type, len_expr->return_type},
+				ret_lt);
 			auto prefix_expr = std::make_unique<yaap::BoundFunctionExpression>(
 				"prefix_slice", std::move(bf), ret_lt);
 			prefix_expr->children.push_back(std::move(base_expr));
@@ -2857,52 +2892,54 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			const auto *lhs = static_cast<const yaap::BoundConstantExpression *>(args[0].get());
 			const auto *rhs = static_cast<const yaap::BoundConstantExpression *>(args[1].get());
-			if (!lhs->is_null && !rhs->is_null)
+			if (!lhs->IsNull() && !rhs->IsNull())
 			{
 				const bool is_add = (op_name == "+");
 				if (is_add || op_name == "-")
 				{
-					const bool l_iv = (lhs->return_type.id == LogicalTypeId::EXTERNAL &&
-									   type_registry_.Find(lhs->return_type.ext_handle) &&
-									   type_registry_.Find(lhs->return_type.ext_handle)->host_type_tag == INTERVALOID);
-					const bool r_iv = (rhs->return_type.id == LogicalTypeId::EXTERNAL &&
-									   type_registry_.Find(rhs->return_type.ext_handle) &&
-									   type_registry_.Find(rhs->return_type.ext_handle)->host_type_tag == INTERVALOID);
+					const bool l_iv = (lhs->return_type.id == LogicalTypeId::INTERVAL ||
+									   (lhs->return_type.id == LogicalTypeId::EXTERNAL &&
+										type_registry_.Find(lhs->return_type.ext_handle) &&
+										type_registry_.Find(lhs->return_type.ext_handle)->host_type_tag == INTERVALOID));
+					const bool r_iv = (rhs->return_type.id == LogicalTypeId::INTERVAL ||
+									   (rhs->return_type.id == LogicalTypeId::EXTERNAL &&
+										type_registry_.Find(rhs->return_type.ext_handle) &&
+										type_registry_.Find(rhs->return_type.ext_handle)->host_type_tag == INTERVALOID));
 					if (lhs->return_type.id == LogicalTypeId::DATE && r_iv)
 					{
 						Oid out_oid = InvalidOid;
 						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntervalConst(lhs->value.c_str(), rhs->value.c_str(), is_add, out_oid, out_d))
+						if (TryFoldDateIntervalConst(lhs->Text().c_str(), rhs->Text().c_str(), is_add, out_oid, out_d))
 							return BindConstDatum(out_oid, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
 					}
 					else if (is_add && l_iv && rhs->return_type.id == LogicalTypeId::DATE)
 					{
 						Oid out_oid = InvalidOid;
 						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntervalConst(rhs->value.c_str(), lhs->value.c_str(), true, out_oid, out_d))
+						if (TryFoldDateIntervalConst(rhs->Text().c_str(), lhs->Text().c_str(), true, out_oid, out_d))
 							return BindConstDatum(out_oid, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
 					}
-					else if (lhs->return_type.id == LogicalTypeId::DATE && rhs->return_type.IsIntegral() && rhs->has_int64_value)
+					else if (lhs->return_type.id == LogicalTypeId::DATE && rhs->return_type.IsIntegral() && rhs->val.HasInt64())
 					{
 						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntConst(lhs->value.c_str(), rhs->int64_value, is_add, out_d))
+						if (TryFoldDateIntConst(lhs->Text().c_str(), rhs->val.GetInt64(), is_add, out_d))
 							return BindConstDatum(DATEOID, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
 					}
-					else if (is_add && lhs->return_type.IsIntegral() && lhs->has_int64_value && rhs->return_type.id == LogicalTypeId::DATE)
+					else if (is_add && lhs->return_type.IsIntegral() && lhs->val.HasInt64() && rhs->return_type.id == LogicalTypeId::DATE)
 					{
 						Datum out_d = (Datum) 0;
-						if (TryFoldDateIntConst(rhs->value.c_str(), lhs->int64_value, true, out_d))
+						if (TryFoldDateIntConst(rhs->Text().c_str(), lhs->val.GetInt64(), true, out_d))
 							return BindConstDatum(DATEOID, -1, InvalidOid, static_cast<uintptr_t>(out_d), false);
 					}
 				}
-				if (lhs->has_int64_value && rhs->has_int64_value &&
+				if (lhs->val.HasInt64() && rhs->val.HasInt64() &&
 					(op->opresulttype == INT2OID || op->opresulttype == INT4OID || op->opresulttype == INT8OID))
 				{
 					int64_t res = 0;
 					bool ov = false;
-					if (op_name == "+") ov = __builtin_add_overflow(lhs->int64_value, rhs->int64_value, &res);
-					else if (op_name == "-") ov = __builtin_sub_overflow(lhs->int64_value, rhs->int64_value, &res);
-					else ov = __builtin_mul_overflow(lhs->int64_value, rhs->int64_value, &res);
+					if (op_name == "+") ov = __builtin_add_overflow(lhs->val.GetInt64(), rhs->val.GetInt64(), &res);
+					else if (op_name == "-") ov = __builtin_sub_overflow(lhs->val.GetInt64(), rhs->val.GetInt64(), &res);
+					else ov = __builtin_mul_overflow(lhs->val.GetInt64(), rhs->val.GetInt64(), &res);
 					if (!ov)
 					{
 						if (op->opresulttype == INT2OID &&
@@ -2965,17 +3002,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				case NativeKernelId::kCmpStrEqNe:
 				case NativeKernelId::kCmpBytesEqNe:
 					fn->function_name = "is_distinct";
-					fn->bound_fn.op_param = static_cast<uint64_t>(CmpKind::IS_DISTINCT);
+					fn->bound_fn.bind_data = core::KernelBindData::Cmp(CmpKind::IS_DISTINCT);
 					return eq_expr;
 				default:
 					break;
 			}
 			if (ExpressionContainsSubquery(fn))
 				throw yaap::UnsupportedQueryException("Unsupported subquery inside host DistinctExpr");
-			auto lhs_c1 = CloneExpression(*fn->children[0]);
-			auto rhs_c1 = CloneExpression(*fn->children[1]);
-			auto lhs_c2 = CloneExpression(*fn->children[0]);
-			auto rhs_c2 = CloneExpression(*fn->children[1]);
+			auto lhs_c1 = fn->children[0]->Copy();
+			auto rhs_c1 = fn->children[1]->Copy();
+			auto lhs_c2 = fn->children[0]->Copy();
+			auto rhs_c2 = fn->children[1]->Copy();
 
 			auto both_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
 			both_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c1)));
@@ -2985,13 +3022,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			one_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c2)));
 			one_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c2)));
 
-			auto case_expr = std::make_unique<yaap::BoundFunctionExpression>(
-				"case", BoundFunction{}, LogicalType::Boolean());
-			case_expr->children.push_back(MakeWhenBranch(
-				std::move(both_null), MakeTypedBoolConst(false), LogicalType::Boolean()));
-			case_expr->children.push_back(MakeWhenBranch(
-				std::move(one_null), MakeTypedBoolConst(true), LogicalType::Boolean()));
-			case_expr->children.push_back(MakeBoolNotExpr(std::move(eq_expr)));
+			auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+			case_expr->case_checks.push_back(yaap::CaseCheck{std::move(both_null), MakeTypedBoolConst(false)});
+			case_expr->case_checks.push_back(yaap::CaseCheck{std::move(one_null), MakeTypedBoolConst(true)});
+			case_expr->else_expr = MakeBoolNotExpr(std::move(eq_expr));
 			return case_expr;
 		}
 		throw yaap::UnsupportedQueryException("Unsupported DistinctExpr binding");
@@ -3019,7 +3053,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (exprTypmod(pg_expr) < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 
-		auto a_else = CastOrAdoptType(CloneExpression(*a), ret_lt);
+		auto a_else = CastOrAdoptType(a->Copy(), ret_lt);
 		std::vector<std::unique_ptr<yaap::Expression>> eq_args;
 		eq_args.push_back(std::move(a));
 		eq_args.push_back(std::move(b));
@@ -3033,10 +3067,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			std::move(eq_args),
 			type_registry_);
 
-		auto null_res = std::make_unique<yaap::BoundConstantExpression>("NULL", true, ret_lt);
-		auto case_expr = std::make_unique<yaap::BoundFunctionExpression>("case", BoundFunction{}, ret_lt);
-		case_expr->children.push_back(MakeWhenBranch(std::move(cond), std::move(null_res), ret_lt));
-		case_expr->children.push_back(std::move(a_else));
+		auto null_res = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		auto case_expr = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
+		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(cond), std::move(null_res)});
+		case_expr->else_expr = std::move(a_else);
 		return case_expr;
 	}
 
@@ -3081,7 +3115,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			Const *con = reinterpret_cast<Const *>(rhs_node);
 			if (con->constisnull)
-				return std::make_unique<yaap::BoundConstantExpression>("NULL", true, LogicalType::Boolean());
+				return std::make_unique<yaap::BoundConstantExpression>(
+					yaap::core::Value::Null(LogicalType::Boolean()));
 			Oid elem_type = get_element_type(con->consttype);
 			if (!OidIsValid(elem_type))
 				throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr non-array RHS");
@@ -3146,7 +3181,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			bool prefix_ok = true;
 			for (const auto &c : elems)
 			{
-				if (c->is_null || static_cast<int>(c->value.size()) != prefix_len)
+				if (c->IsNull() || static_cast<int>(c->Text().size()) != prefix_len)
 				{
 					prefix_ok = false;
 					break;
@@ -3156,7 +3191,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
 				for (const auto &c : elems)
-					disj->children.push_back(BuildPrefixLikePredicate(*base, c->value));
+					disj->children.push_back(BuildPrefixLikePredicate(*base, c->Text()));
 				return (disj->children.size() == 1) ? std::move(disj->children[0]) : std::move(disj);
 			}
 		}
@@ -3165,7 +3200,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			saop->useOr ? yaap::ConjunctionKind::OR : yaap::ConjunctionKind::AND);
 		for (size_t i = 0; i < elems.size(); ++i)
 		{
-			auto lhs_copy = (i + 1 == elems.size()) ? std::move(lhs) : CloneExpression(*lhs);
+			auto lhs_copy = (i + 1 == elems.size()) ? std::move(lhs) : lhs->Copy();
 			if (!lhs_copy)
 				throw yaap::UnsupportedQueryException("Failed to clone LHS for ScalarArrayOpExpr");
 			std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
@@ -3212,11 +3247,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			case IS_NOT_TRUE:
 			{
 				const bool is_true = (test->booltesttype == IS_TRUE);
-				auto c = std::make_unique<yaap::BoundFunctionExpression>(
-					"case", BoundFunction{}, LogicalType::Boolean());
-				c->children.push_back(MakeWhenBranch(
-					std::move(arg), MakeTypedBoolConst(is_true), LogicalType::Boolean()));
-				c->children.push_back(MakeTypedBoolConst(!is_true));
+				auto c = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+				c->case_checks.push_back(yaap::CaseCheck{std::move(arg), MakeTypedBoolConst(is_true)});
+				c->else_expr = MakeTypedBoolConst(!is_true);
 				return c;
 			}
 			case IS_FALSE:
@@ -3225,18 +3258,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (ExpressionContainsSubquery(arg.get()))
 					throw yaap::UnsupportedQueryException("Unsupported subquery inside IS FALSE/IS NOT FALSE");
 				const bool is_false = (test->booltesttype == IS_FALSE);
-				auto arg_copy = CloneExpression(*arg);
-				auto c = std::make_unique<yaap::BoundFunctionExpression>(
-					"case", BoundFunction{}, LogicalType::Boolean());
-				c->children.push_back(MakeWhenBranch(
+				auto arg_copy = arg->Copy();
+				auto c = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+				c->case_checks.push_back(yaap::CaseCheck{
 					MakeNullCheckExpr(false, std::move(arg)),
-					MakeTypedBoolConst(!is_false),
-					LogicalType::Boolean()));
-				c->children.push_back(MakeWhenBranch(
+					MakeTypedBoolConst(!is_false)});
+				c->case_checks.push_back(yaap::CaseCheck{
 					std::move(arg_copy),
-					MakeTypedBoolConst(!is_false),
-					LogicalType::Boolean()));
-				c->children.push_back(MakeTypedBoolConst(is_false));
+					MakeTypedBoolConst(!is_false)});
+				c->else_expr = MakeTypedBoolConst(is_false);
 				return c;
 			}
 		}
@@ -3387,15 +3417,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		std::vector<LogicalTypeId> arg_ids;
 		std::vector<std::unique_ptr<yaap::Expression>> children;
 		arg_ids.reserve(raw_children.size());
+		std::vector<LogicalType> arg_lts;
+		arg_lts.reserve(raw_children.size());
 		children.reserve(raw_children.size());
 		for (auto &arg : raw_children)
 		{
 			arg = CastOrAdoptType(std::move(arg), ret_lt);
-			arg_ids.push_back(arg->return_type.id);
+			arg_lts.push_back(arg->return_type);
 			children.push_back(std::move(arg));
 		}
 		auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-			NativeKernelId::kCoalesce, "coalesce", std::move(arg_ids), ret_lt.id);
+			NativeKernelId::kCoalesce, "coalesce", std::move(arg_lts), ret_lt);
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>("coalesce", std::move(bf), ret_lt);
 		fn->children = std::move(children);
 		return fn;
@@ -3465,15 +3497,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (case_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
 
-		auto out = std::make_unique<yaap::BoundFunctionExpression>("case", BoundFunction{}, ret_lt);
+		auto out = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
+		out->case_checks.reserve(raw_whens.size());
 		for (auto &w : raw_whens)
 		{
 			auto res = CastOrAdoptType(std::move(w.res), ret_lt);
-			out->children.push_back(MakeWhenBranch(
-				std::move(w.cond), std::move(res), ret_lt));
+			out->case_checks.push_back(yaap::CaseCheck{std::move(w.cond), std::move(res)});
 		}
 		if (else_expr != nullptr)
-			out->children.push_back(CastOrAdoptType(std::move(else_expr), ret_lt));
+			out->else_expr = CastOrAdoptType(std::move(else_expr), ret_lt);
 		return out;
 	}
 
@@ -3485,19 +3517,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (ORDER BY / FILTER / VARIADIC / split)");
 
 		const std::string fname = LookupProcNameStr(agg->aggfnoid);
-		const yaap::AggregateKind kind = FunctionBinder::ClassifyAggregate(fname, agg->aggstar);
-		if (kind == yaap::AggregateKind::UNKNOWN)
-			throw yaap::UnsupportedQueryException("Unsupported aggregate function: " + fname);
-
 		const LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(agg->aggtype),
 			-1,
 			static_cast<uint32_t>(agg->aggcollid),
 			type_registry_).logical_type;
 
-		auto aggregate = std::make_unique<yaap::BoundAggregateExpression>(
-			fname, kind, agg->aggdistinct != nullptr, ret_lt);
-
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		std::vector<LogicalType> arg_types;
 		ListCell *lc;
 		foreach(lc, agg->args)
 		{
@@ -3507,29 +3534,42 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto ch = BindExpression(reinterpret_cast<::Node *>(arg_te->expr));
 			if (!ch)
 				throw yaap::UnsupportedQueryException("Failed to bind Aggref argument");
-			aggregate->children.push_back(std::move(ch));
+			arg_types.push_back(ch->return_type);
+			children.push_back(std::move(ch));
 		}
+
+		bool found_agg = false;
+		yaap::core::BoundAggregateFunction bound_agg =
+			yaap::core::AggregateRegistry::Instance().Resolve(
+				fname, arg_types, agg->aggstar, ret_lt, &found_agg);
+		if (!found_agg || !bound_agg.IsValid())
+			throw yaap::UnsupportedQueryException("Unsupported aggregate function: " + fname);
+
+		auto aggregate = std::make_unique<yaap::BoundAggregateExpression>(
+			fname, std::move(bound_agg), agg->aggdistinct != nullptr, ret_lt);
+		aggregate->children = std::move(children);
 
 		if (aggregate->return_type.id == LogicalTypeId::DECIMAL &&
 			!aggregate->children.empty() && aggregate->children[0] != nullptr)
 		{
 			const LogicalType ct = aggregate->children[0]->return_type;
 			const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
-			if (kind == yaap::AggregateKind::SUM)
+			if (aggregate->bound_agg.IsSum())
 			{
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);
 			}
-			else if (kind == yaap::AggregateKind::AVG || kind == yaap::AggregateKind::STDDEV_SAMP)
+			else if (aggregate->bound_agg.IsAvg() || aggregate->bound_agg.IsStddevSamp())
 			{
 				aggregate->return_type = LogicalType::Decimal(
 					38, static_cast<int8_t>(std::min<int>(18, static_cast<int>(in_scale) + 4)));
 			}
-			else if ((kind == yaap::AggregateKind::MIN || kind == yaap::AggregateKind::MAX) &&
+			else if ((aggregate->bound_agg.IsMin() || aggregate->bound_agg.IsMax()) &&
 					 ct.id == LogicalTypeId::DECIMAL)
 			{
 				aggregate->return_type = LogicalType::Decimal(
 					(ct.precision > 18 || ct.scale > 6) ? 38 : 18, ct.scale);
 			}
+			aggregate->bound_agg.return_type = aggregate->return_type;
 		}
 		return aggregate;
 	}
@@ -3560,11 +3600,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		const LogicalType ret_lt = ComputeWindowReturnType(kind, base_ret_lt, children);
 
-		BoundFunction placeholder;
-		placeholder.provider = core::FunctionProviderKind::NATIVE;
-		placeholder.native_kernel_id = NativeKernelId::kCopySlot;
-		placeholder.signature.name = fname;
-		placeholder.signature.return_type = ret_lt.id;
+		BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kCopySlot, fname, {}, ret_lt);
 
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(placeholder), ret_lt);
 		fn->winref = window->winref;
@@ -3901,9 +3938,9 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
 					NativeKernelId::kCmpBytesEqNe,
 					"=",
-					{left_outputs[idx].logical_type.id, right_outputs[idx].logical_type.id},
-					LogicalTypeId::BOOLEAN,
-					static_cast<uint64_t>(CmpKind::EQ));
+					{left_outputs[idx].logical_type, right_outputs[idx].logical_type},
+					LogicalType::Boolean(),
+					core::KernelBindData::Cmp(CmpKind::EQ));
 			}
 			if (!eq->bound_fn.IsValid())
 				throw yaap::UnsupportedQueryException("Unsupported INTERSECT/EXCEPT column type");
@@ -4057,10 +4094,10 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(ae.get());
 				if (agg->is_distinct || agg->children.size() != 1)
 					return false;
-				if (agg->agg_kind != yaap::AggregateKind::SUM &&
-					agg->agg_kind != yaap::AggregateKind::MIN &&
-					agg->agg_kind != yaap::AggregateKind::MAX &&
-					agg->agg_kind != yaap::AggregateKind::AVG)
+				if (!agg->bound_agg.IsSum() &&
+					!agg->bound_agg.IsMin() &&
+					!agg->bound_agg.IsMax() &&
+					!agg->bound_agg.IsAvg())
 					return false;
 			}
 			std::vector<size_t> ord(gsets.size());
@@ -4107,7 +4144,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 
 			struct RollupAggPlan {
 				std::string combine_fn;
-				yaap::AggregateKind combine_kind = yaap::AggregateKind::UNKNOWN;
+				yaap::core::BoundAggregateFunction combine_agg{};
 				LogicalType sum_type = LogicalType::Invalid();
 				LogicalType final_type = LogicalType::Invalid();
 				bool is_avg = false;
@@ -4120,10 +4157,9 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			{
 				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(agg_exprs[a].get());
 				agg_plans[a].final_type = agg->return_type;
-				if (agg->agg_kind == yaap::AggregateKind::AVG)
+				if (agg->bound_agg.IsAvg())
 				{
 					agg_plans[a].combine_fn = "sum";
-					agg_plans[a].combine_kind = yaap::AggregateKind::SUM;
 					agg_plans[a].is_avg = true;
 					const LogicalType &arg_lt = agg->children[0]->return_type;
 					if (arg_lt.id == LogicalTypeId::DECIMAL)
@@ -4134,13 +4170,15 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						agg_plans[a].sum_type = LogicalType::Bigint();
 					else
 						agg_plans[a].sum_type = LogicalType::Double();
+					agg_plans[a].combine_agg = yaap::core::AggregateRegistry::Instance().Resolve(
+						"sum", {agg_plans[a].sum_type}, false, agg_plans[a].sum_type);
 					agg_plans[a].sum_idx = n_partial_aggs++;
 					agg_plans[a].cnt_idx = n_partial_aggs++;
 				}
 				else
 				{
 					agg_plans[a].combine_fn = agg->function_name;
-					agg_plans[a].combine_kind = agg->agg_kind;
+					agg_plans[a].combine_agg = agg->bound_agg;
 					agg_plans[a].sum_type = agg->return_type;
 					agg_plans[a].sum_idx = n_partial_aggs++;
 				}
@@ -4183,10 +4221,14 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						auto *orig = static_cast<yaap::BoundAggregateExpression *>(agg_exprs[a].get());
 						if (agg_plans[a].is_avg)
 						{
+							auto partial_sum_agg = yaap::core::AggregateRegistry::Instance().Resolve(
+								"sum", {orig->children[0]->return_type}, false, agg_plans[a].sum_type);
+							auto partial_cnt_agg = yaap::core::AggregateRegistry::Instance().Resolve(
+								"count", {orig->children[0]->return_type}, false, LogicalType::Bigint());
 							auto sum_expr = std::make_unique<yaap::BoundAggregateExpression>(
-								"sum", yaap::AggregateKind::SUM, false, agg_plans[a].sum_type);
+								"sum", std::move(partial_sum_agg), false, agg_plans[a].sum_type);
 							auto cnt_expr = std::make_unique<yaap::BoundAggregateExpression>(
-								"count", yaap::AggregateKind::COUNT, false, LogicalType::Bigint());
+								"count", std::move(partial_cnt_agg), false, LogicalType::Bigint());
 							cnt_expr->children.push_back(CloneExprWithBindingMap(orig->children[0].get(), empty_bmap));
 							sum_expr->children.push_back(std::move(orig->children[0]));
 							agg_l->expressions.push_back(std::move(sum_expr));
@@ -4237,7 +4279,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					{
 						const auto &plan = agg_plans[a];
 						auto comb = std::make_unique<yaap::BoundAggregateExpression>(
-							plan.combine_fn, plan.combine_kind, false, plan.sum_type);
+							plan.combine_fn, plan.combine_agg, false, plan.sum_type);
 						comb->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 							yaap::ColumnBinding{scan_ti, yaap::ProjectionIndex{prev_agg_base + plan.sum_idx}},
 							"rollup",
@@ -4250,8 +4292,10 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 							plan.is_avg ? (agg_names[a] + "__sum") : agg_names[a]);
 						if (plan.is_avg)
 						{
+							auto cnt_comb_agg = yaap::core::AggregateRegistry::Instance().Resolve(
+								"sum", {LogicalType::Bigint()}, false, LogicalType::Bigint());
 							auto cnt_comb = std::make_unique<yaap::BoundAggregateExpression>(
-								"sum", yaap::AggregateKind::SUM, false, LogicalType::Bigint());
+								"sum", std::move(cnt_comb_agg), false, LogicalType::Bigint());
 							cnt_comb->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 								yaap::ColumnBinding{scan_ti, yaap::ProjectionIndex{prev_agg_base + plan.cnt_idx}},
 								"rollup",
@@ -4375,12 +4419,11 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						auto cnt_ref = std::make_unique<yaap::BoundColumnRefExpression>(
 							yaap::ColumnBinding{agg_ti, yaap::ProjectionIndex{agg_col_offset + plan.cnt_idx}},
 							"agg", agg_names[a] + "__cnt", LogicalType::Bigint());
-						auto zero_i8 = std::make_unique<yaap::BoundConstantExpression>("0", false, LogicalType::Bigint());
-						zero_i8->has_int64_value = true;
-						zero_i8->int64_value = 0;
+						auto zero_i8 = std::make_unique<yaap::BoundConstantExpression>(
+							yaap::core::Value::Bigint(0));
 						auto nbf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 							NativeKernelId::kNullIf, "nullif",
-							{LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT);
+							{LogicalType::Bigint(), LogicalType::Bigint()}, LogicalType::Bigint());
 						auto nullif_fn = std::make_unique<yaap::BoundFunctionExpression>(
 							"nullif", std::move(nbf), LogicalType::Bigint());
 						nullif_fn->children.push_back(std::move(cnt_ref));

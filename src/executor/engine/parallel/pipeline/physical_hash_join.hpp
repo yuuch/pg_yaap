@@ -76,14 +76,8 @@ public:
 	                 dsa_pointer output_columns_dp,
 	                 uint16_t output_column_count,
 	                 dsa_pointer filter_inputs_dp,
-	                 dsa_pointer filter_exprs_dp,
-	                 dsa_pointer filter_steps_dp,
-	                 dsa_pointer filter_string_consts_dp,
 	                 uint16_t n_filter_inputs,
-	                 uint16_t n_filter_exprs,
-	                 uint16_t n_filter_steps,
-	                 uint16_t filter_bool_regs,
-	                 uint32_t filter_string_const_bytes,
+	                 SerializedExprProgramDesc filter_program_desc,
 	                 dsa_pointer shared_payload_dp,
 	                 uint16_t n_left_keys,
 	                 uint16_t n_right_keys,
@@ -99,15 +93,9 @@ public:
 			output_columns_dp,
 			output_column_count,
 			filter_inputs_dp,
-			filter_exprs_dp,
-			filter_steps_dp,
-			filter_string_consts_dp,
 			n_filter_inputs,
-			n_filter_exprs,
-			n_filter_steps,
-			filter_bool_regs,
+			filter_program_desc,
 			HashJoinMatchMode::INNER,
-			filter_string_const_bytes,
 			shared_payload_dp,
 			n_left_keys,
 			n_right_keys,
@@ -125,15 +113,9 @@ public:
 	                 dsa_pointer output_columns_dp,
 	                 uint16_t output_column_count,
 	                 dsa_pointer filter_inputs_dp,
-	                 dsa_pointer filter_exprs_dp,
-	                 dsa_pointer filter_steps_dp,
-	                 dsa_pointer filter_string_consts_dp,
 	                 uint16_t n_filter_inputs,
-	                 uint16_t n_filter_exprs,
-	                 uint16_t n_filter_steps,
-	                 uint16_t filter_bool_regs,
+	                 SerializedExprProgramDesc filter_program_desc,
 	                 HashJoinMatchMode join_mode,
-	                 uint32_t filter_string_const_bytes,
 	                 dsa_pointer shared_payload_dp,
 	                 uint16_t n_left_keys,
 	                 uint16_t n_right_keys,
@@ -150,15 +132,9 @@ public:
 		, output_columns_dp_(output_columns_dp)
 		, output_column_count_(output_column_count)
 		, filter_inputs_dp_(filter_inputs_dp)
-		, filter_exprs_dp_(filter_exprs_dp)
-		, filter_steps_dp_(filter_steps_dp)
-		, filter_string_consts_dp_(filter_string_consts_dp)
 		, n_filter_inputs_(n_filter_inputs)
-		, n_filter_exprs_(n_filter_exprs)
-		, n_filter_steps_(n_filter_steps)
-		, filter_bool_regs_(filter_bool_regs)
+		, filter_program_desc_(filter_program_desc)
 		, join_mode_(join_mode)
-		, filter_string_const_bytes_(filter_string_const_bytes)
 		, shared_payload_dp_(shared_payload_dp)
 		, n_left_keys_(n_left_keys)
 		, n_right_keys_(n_right_keys)
@@ -213,17 +189,11 @@ public:
 	dsa_pointer output_columns_dp() const { return output_columns_dp_; }
 	uint16_t output_column_count() const { return output_column_count_; }
 	dsa_pointer filter_inputs_dp() const { return filter_inputs_dp_; }
-	dsa_pointer filter_exprs_dp() const { return filter_exprs_dp_; }
-	dsa_pointer filter_steps_dp() const { return filter_steps_dp_; }
-	dsa_pointer filter_string_consts_dp() const { return filter_string_consts_dp_; }
 	uint16_t n_filter_inputs() const { return n_filter_inputs_; }
-	uint16_t n_filter_exprs() const { return n_filter_exprs_; }
-	uint16_t n_filter_steps() const { return n_filter_steps_; }
-	uint16_t filter_bool_regs() const { return filter_bool_regs_; }
+	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
 	HashJoinMatchMode join_mode() const { return join_mode_; }
 	bool null_keys_match() const { return null_keys_match_; }
 	void set_null_keys_match(bool v) { null_keys_match_ = v; }
-	uint32_t filter_string_const_bytes() const { return filter_string_const_bytes_; }
 	dsa_pointer shared_payload_dp() const;
 	dsa_pointer runtime_filter_dp() const { return runtime_filter_dp_; }
 	void SetRuntimeFilter(dsa_pointer dp) { runtime_filter_dp_ = dp; }
@@ -236,27 +206,21 @@ public:
 
 private:
 	std::unique_ptr<PhysicalOperator> probe_stage_;
-	dsa_pointer  left_input_schema_dp_;
-	dsa_pointer  right_input_schema_dp_;
-	dsa_pointer  output_schema_dp_;
-	dsa_pointer  left_key_layout_dp_;
-	dsa_pointer  right_key_layout_dp_;
-	dsa_pointer  left_payload_layout_dp_;
-	dsa_pointer  right_payload_layout_dp_;
-	dsa_pointer  output_columns_dp_;
-	uint16_t     output_column_count_;
-	dsa_pointer  filter_inputs_dp_;
-	dsa_pointer  filter_exprs_dp_;
-	dsa_pointer  filter_steps_dp_;
-	dsa_pointer  filter_string_consts_dp_;
-	uint16_t     n_filter_inputs_;
-	uint16_t     n_filter_exprs_;
-	uint16_t     n_filter_steps_;
-	uint16_t     filter_bool_regs_;
-	HashJoinMatchMode join_mode_;
-	bool null_keys_match_ = false;
-	uint32_t     filter_string_const_bytes_;
-	dsa_pointer  shared_payload_dp_;
+	dsa_pointer               left_input_schema_dp_;
+	dsa_pointer               right_input_schema_dp_;
+	dsa_pointer               output_schema_dp_;
+	dsa_pointer               left_key_layout_dp_;
+	dsa_pointer               right_key_layout_dp_;
+	dsa_pointer               left_payload_layout_dp_;
+	dsa_pointer               right_payload_layout_dp_;
+	dsa_pointer               output_columns_dp_;
+	uint16_t                  output_column_count_;
+	dsa_pointer               filter_inputs_dp_;
+	uint16_t                  n_filter_inputs_;
+	SerializedExprProgramDesc filter_program_desc_;
+	HashJoinMatchMode         join_mode_;
+	bool                      null_keys_match_ = false;
+	dsa_pointer               shared_payload_dp_;
 	dsa_pointer  runtime_filter_dp_ = InvalidDsaPointer;
 	uint16_t     n_left_keys_;
 	uint16_t     n_right_keys_;

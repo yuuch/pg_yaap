@@ -17,11 +17,11 @@ namespace yaap {
 namespace {
 
 bool IsParamConstant(const BoundConstantExpression* c) {
-    return c && c->value.size() >= 6 && c->value.compare(0, 6, "param$") == 0;
+    return c && !c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0;
 }
 
 bool IsNanConstant(const BoundConstantExpression* c) {
-    return c && (c->value == "NaN" || c->value == "nan" || c->value == "NAN");
+    return c && !c->IsNull() && (c->Text() == "NaN" || c->Text() == "nan" || c->Text() == "NAN");
 }
 
 bool TryParseStrictInt64(const std::string& s, int64_t& out) {
@@ -82,14 +82,21 @@ const BoundConstantExpression* UnwrapConstantExpr(const Expression* expr) {
         if (expr->type == ExpressionType::BOUND_CONSTANT) {
             return static_cast<const BoundConstantExpression*>(expr);
         }
+        if (expr->type == ExpressionType::BOUND_CAST) {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            const auto kid = cast->bound_fn.native_kernel_id;
+            if (kid == yaap::core::NativeKernelId::kCastReinterpret ||
+                kid == yaap::core::NativeKernelId::kCastBpcharTrim) {
+                expr = cast->child.get();
+                continue;
+            }
+            return nullptr;
+        }
         if (expr->type == ExpressionType::BOUND_FUNCTION) {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
             if (fn->children.size() == 1 &&
                 (fn->function_name == "text" || fn->function_name == "bpchar" ||
-                 fn->function_name == "varchar" ||
-                 (fn->function_name == "cast" &&
-                  (fn->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret ||
-                   fn->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastBpcharTrim)))) {
+                 fn->function_name == "varchar")) {
                 expr = fn->children[0].get();
                 continue;
             }
@@ -109,12 +116,12 @@ bool IsExpressionStaticallyTrue(const Expression* expr) {
     }
     const auto* c0 = UnwrapConstantExpr(fn->children[0].get());
     const auto* c1 = UnwrapConstantExpr(fn->children[1].get());
-    if (!c0 || !c1 || c0->is_null || c1->is_null ||
+    if (!c0 || !c1 || c0->IsNull() || c1->IsNull() ||
         IsParamConstant(c0) || IsParamConstant(c1) ||
         IsNanConstant(c0) || IsNanConstant(c1)) {
         return false;
     }
-    return c0->value == c1->value;
+    return c0->Text() == c1->Text();
 }
 
 bool IsExpressionStaticallyFalse(const Expression* expr) {
@@ -150,24 +157,24 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
     }
     const auto* c0 = UnwrapConstantExpr(fn->children[0].get());
     const auto* c1 = UnwrapConstantExpr(fn->children[1].get());
-    if (!c0 || !c1 || c0->is_null || c1->is_null ||
+    if (!c0 || !c1 || c0->IsNull() || c1->IsNull() ||
         IsParamConstant(c0) || IsParamConstant(c1) ||
         IsNanConstant(c0) || IsNanConstant(c1)) {
         return false;
     }
     if (fn->function_name == "=") {
         int64_t v0 = 0, v1 = 0;
-        if (TryParseStrictInt64(c0->value, v0) && TryParseStrictInt64(c1->value, v1)) {
+        if (TryParseStrictInt64(c0->Text(), v0) && TryParseStrictInt64(c1->Text(), v1)) {
             return v0 != v1;
         }
-        const bool both_string_types = IsKnownStringType(c0->logical_type) && IsKnownStringType(c1->logical_type);
-        if (both_string_types || HasNonNumericChar(c0->value) || HasNonNumericChar(c1->value)) {
-            return TrimTrailingSpaces(c0->value) != TrimTrailingSpaces(c1->value);
+        const bool both_string_types = IsKnownStringType(c0->return_type) && IsKnownStringType(c1->return_type);
+        if (both_string_types || HasNonNumericChar(c0->Text()) || HasNonNumericChar(c1->Text())) {
+            return TrimTrailingSpaces(c0->Text()) != TrimTrailingSpaces(c1->Text());
         }
         return false;
     }
     if (fn->function_name == "<>" || fn->function_name == "!=") {
-        return c0->value == c1->value;
+        return c0->Text() == c1->Text();
     }
     return false;
 }
@@ -499,7 +506,7 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
                 col = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
                 con = static_cast<const BoundConstantExpression*>(fn->children[0].get());
             }
-            if (col && con && !con->is_null && !IsParamConstant(con)) {
+            if (col && con && !con->IsNull() && !IsParamConstant(con)) {
                 out[{col->binding.table_index.index, col->binding.column_index.index}] = con;
             }
         };
@@ -526,7 +533,7 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
                 if (!pe) continue;
                 if (pe->type == ExpressionType::BOUND_CONSTANT) {
                     const auto* con = static_cast<const BoundConstantExpression*>(pe);
-                    if (!con->is_null && !IsParamConstant(con)) {
+                    if (!con->IsNull() && !IsParamConstant(con)) {
                         out[{proj->table_index.index, i}] = con;
                     }
                 } else if (pe->type == ExpressionType::BOUND_COLUMN_REF) {
@@ -654,7 +661,7 @@ std::unique_ptr<LogicalOperator> PushJoinConditionFilters(FilterPushdown& rewrit
                 }
                 if (rcol && con) {
                     auto rit = right_const_eqs.find({rcol->binding.table_index.index, rcol->binding.column_index.index});
-                    if (rit != right_const_eqs.end() && rit->second && rit->second->value == con->value) {
+                    if (rit != right_const_eqs.end() && rit->second && rit->second->Text() == con->Text()) {
                         continue;
                     }
                     auto derived = fn->CloneHeader();
@@ -1000,7 +1007,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
                             col = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
                             con = static_cast<const BoundConstantExpression*>(fn->children[0].get());
                         }
-                        if (col && con && !con->is_null && !IsParamConstant(con)) {
+                        if (col && con && !con->IsNull() && !IsParamConstant(con)) {
                             left_const_eqs[{col->binding.table_index.index, col->binding.column_index.index}] = con;
                         }
                     }
@@ -1136,30 +1143,47 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (wfn == "rank" || wfn == "dense_rank" || wfn == "row_number") {
                 auto unwrap_cast = [](const Expression* e) -> const Expression* {
-                    while (e && e->type == ExpressionType::BOUND_FUNCTION) {
-                        const auto* fn = static_cast<const BoundFunctionExpression*>(e);
-                        if (fn->children.size() == 1 &&
-                            (fn->function_name == "int4" || fn->function_name == "int8" ||
-                             fn->function_name == "numeric" || fn->function_name == "float8" ||
-                             (fn->function_name == "cast" &&
-                              (fn->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToInt ||
-                               fn->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToDec ||
-                               fn->bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToFloat)))) {
-                            e = fn->children[0].get();
-                            continue;
+                    while (e) {
+                        if (e->type == ExpressionType::BOUND_CAST) {
+                            const auto* cast = static_cast<const BoundCastExpression*>(e);
+                            const auto kid = cast->bound_fn.native_kernel_id;
+                            if (kid == yaap::core::NativeKernelId::kCastIntToInt ||
+                                kid == yaap::core::NativeKernelId::kCastIntToDec ||
+                                kid == yaap::core::NativeKernelId::kCastIntToFloat) {
+                                e = cast->child.get();
+                                continue;
+                            }
+                            break;
+                        }
+                        if (e->type == ExpressionType::BOUND_FUNCTION) {
+                            const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+                            if (fn->children.size() == 1 &&
+                                (fn->function_name == "int4" || fn->function_name == "int8" ||
+                                 fn->function_name == "numeric" || fn->function_name == "float8")) {
+                                e = fn->children[0].get();
+                                continue;
+                            }
                         }
                         break;
                     }
                     return e;
                 };
                 auto parse_pos_int = [](const BoundConstantExpression* c, int64_t& out) -> bool {
-                    if (!c || c->is_null || IsParamConstant(c) || c->value.empty()) {
+                    if (!c || c->IsNull() || IsParamConstant(c)) {
+                        return false;
+                    }
+                    if (c->val.HasInt64()) {
+                        out = c->val.GetInt64();
+                        return true;
+                    }
+                    const std::string& txt = c->Text();
+                    if (txt.empty()) {
                         return false;
                     }
                     char* end = nullptr;
                     errno = 0;
-                    long long val = std::strtoll(c->value.c_str(), &end, 10);
-                    if (errno != 0 || end == c->value.c_str() || *end != '\0') {
+                    long long val = std::strtoll(txt.c_str(), &end, 10);
+                    if (errno != 0 || end == txt.c_str() || *end != '\0') {
                         return false;
                     }
                     out = static_cast<int64_t>(val);

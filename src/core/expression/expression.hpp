@@ -1,8 +1,10 @@
 #pragma once
 
+#include "functions/aggregate_function.hpp"
 #include "functions/bound_function.hpp"
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
+#include "types/value.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -27,6 +29,8 @@ enum class ExpressionType {
 	BOUND_COMPARISON,
 	BOUND_FUNCTION,
 	BOUND_CONJUNCTION,
+	BOUND_CASE,
+	BOUND_CAST,
 	BOUND_SUBQUERY,
 	OPAQUE
 };
@@ -69,50 +73,16 @@ ConjunctionKindName(ConjunctionKind kind) noexcept
 	return "unknown";
 }
 
-enum class AggregateKind : uint8_t {
-	UNKNOWN = 0,
-	COUNT_STAR,
-	COUNT,
-	SUM,
-	AVG,
-	MIN,
-	MAX,
-	STDDEV_SAMP,
-	BOOL_AND,
-	BOOL_OR,
-	BIT_AND,
-	BIT_OR,
-	BIT_XOR,
-};
-
-inline const char *
-AggregateKindName(AggregateKind kind) noexcept
-{
-	switch (kind)
-	{
-		case AggregateKind::COUNT_STAR:  return "count_star";
-		case AggregateKind::COUNT:       return "count";
-		case AggregateKind::SUM:         return "sum";
-		case AggregateKind::AVG:         return "avg";
-		case AggregateKind::MIN:         return "min";
-		case AggregateKind::MAX:         return "max";
-		case AggregateKind::STDDEV_SAMP: return "stddev_samp";
-		case AggregateKind::BOOL_AND:    return "bool_and";
-		case AggregateKind::BOOL_OR:     return "bool_or";
-		case AggregateKind::BIT_AND:     return "bit_and";
-		case AggregateKind::BIT_OR:      return "bit_or";
-		case AggregateKind::BIT_XOR:     return "bit_xor";
-		case AggregateKind::UNKNOWN:     return "unknown";
-	}
-	return "unknown";
-}
-
 class Expression {
 public:
 	ExpressionType type;
 	core::LogicalType return_type = core::LogicalType::Invalid();
 
 	virtual ~Expression() = default;
+
+	virtual std::unique_ptr<Expression> Copy() const = 0;
+	virtual bool Equals(const Expression &other) const = 0;
+	virtual uint64_t Hash() const = 0;
 
 protected:
 	explicit Expression(ExpressionType type,
@@ -143,43 +113,37 @@ public:
 		copy->not_null = not_null;
 		return copy;
 	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
 };
 
 class BoundConstantExpression : public Expression {
 public:
-	std::string value;
-	bool is_null = false;
-	core::LogicalType logical_type = core::LogicalType::Invalid();
-	bool has_int64_value = false;
-	int64_t int64_value = 0;
-	bool has_int128_value = false;
-	core::NumericWideInt int128_value = 0;
-	bool has_float8_value = false;
-	double float8_value = 0.0;
-	bool has_raw_bytes = false;
-	std::string raw_bytes;
+	core::Value val;
 
-	BoundConstantExpression(std::string value,
+	explicit BoundConstantExpression(core::Value value)
+		: Expression(ExpressionType::BOUND_CONSTANT, value.type()),
+		  val(std::move(value)) {}
+
+	BoundConstantExpression(std::string text,
 							bool is_null,
 							core::LogicalType logical_type = core::LogicalType::Invalid())
 		: Expression(ExpressionType::BOUND_CONSTANT, logical_type),
-		  value(std::move(value)),
-		  is_null(is_null),
-		  logical_type(logical_type) {}
+		  val(core::Value::FromText(logical_type, std::move(text), is_null)) {}
+
+	bool IsNull() const noexcept { return val.IsNull(); }
+	const std::string &Text() const noexcept { return val.Text(); }
 
 	std::unique_ptr<BoundConstantExpression> Clone() const
 	{
-		auto copy = std::make_unique<BoundConstantExpression>(value, is_null, logical_type);
-		copy->has_int64_value = has_int64_value;
-		copy->int64_value = int64_value;
-		copy->has_int128_value = has_int128_value;
-		copy->int128_value = int128_value;
-		copy->has_float8_value = has_float8_value;
-		copy->float8_value = float8_value;
-		copy->has_raw_bytes = has_raw_bytes;
-		copy->raw_bytes = raw_bytes;
-		return copy;
+		return std::make_unique<BoundConstantExpression>(val);
 	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
 };
 
 class BoundFunctionExpression : public Expression {
@@ -206,29 +170,37 @@ public:
 		copy->winref = winref;
 		return copy;
 	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
 };
 
 class BoundAggregateExpression : public Expression {
 public:
 	std::string function_name;
-	AggregateKind agg_kind = AggregateKind::UNKNOWN;
+	core::BoundAggregateFunction bound_agg{};
 	bool is_distinct = false;
 	std::vector<std::unique_ptr<Expression>> children;
 
 	BoundAggregateExpression(std::string function_name,
-							 AggregateKind agg_kind,
+							 core::BoundAggregateFunction bound_agg,
 							 bool is_distinct,
 							 core::LogicalType ret_type = core::LogicalType::Invalid())
 		: Expression(ExpressionType::BOUND_AGGREGATE, ret_type),
 		  function_name(std::move(function_name)),
-		  agg_kind(agg_kind),
+		  bound_agg(std::move(bound_agg)),
 		  is_distinct(is_distinct) {}
 
 	std::unique_ptr<BoundAggregateExpression> CloneHeader() const
 	{
 		return std::make_unique<BoundAggregateExpression>(
-			function_name, agg_kind, is_distinct, return_type);
+			function_name, bound_agg, is_distinct, return_type);
 	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
 };
 
 class BoundConjunctionExpression : public Expression {
@@ -239,6 +211,53 @@ public:
 	explicit BoundConjunctionExpression(ConjunctionKind kind)
 		: Expression(ExpressionType::BOUND_CONJUNCTION, core::LogicalType::Boolean()),
 		  conjunction_kind(kind) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+struct CaseCheck {
+	std::unique_ptr<Expression> when_expr;
+	std::unique_ptr<Expression> then_expr;
+};
+
+class BoundCaseExpression : public Expression {
+public:
+	std::vector<CaseCheck> case_checks;
+	std::unique_ptr<Expression> else_expr;
+
+	explicit BoundCaseExpression(core::LogicalType ret_type = core::LogicalType::Invalid())
+		: Expression(ExpressionType::BOUND_CASE, ret_type) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+class BoundCastExpression : public Expression {
+public:
+	std::unique_ptr<Expression> child;
+	bool try_cast = false;
+	core::BoundFunction bound_fn{};
+
+	BoundCastExpression(std::unique_ptr<Expression> child,
+						core::LogicalType target_type,
+						core::BoundFunction bound_fn = core::BoundFunction{},
+						bool try_cast = false)
+		: Expression(ExpressionType::BOUND_CAST, target_type),
+		  child(std::move(child)),
+		  try_cast(try_cast),
+		  bound_fn(std::move(bound_fn)) {}
+
+	core::LogicalType source_type() const noexcept
+	{
+		return child ? child->return_type : core::LogicalType::Invalid();
+	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
 };
 
 struct SynthesizedBinaryBinding {
@@ -275,7 +294,5 @@ std::unique_ptr<BoundFunctionExpression> MakeBoundComparison(const std::string &
 std::unique_ptr<BoundFunctionExpression> MakeBoundBinaryArith(const std::string &op_symbol,
 															  std::unique_ptr<Expression> lhs,
 															  std::unique_ptr<Expression> rhs);
-
-std::string BoundFunctionFingerprint(const BoundFunctionExpression &fn);
 
 }  // namespace yaap
