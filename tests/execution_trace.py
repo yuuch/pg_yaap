@@ -223,7 +223,9 @@ def test_concurrent_sessions(scan_query):
 
 
 def test_abnormal_paths():
-    heavy = f'SELECT sum(a.id + b.id) FROM {SCHEMA}.a a JOIN {SCHEMA}.b b ON a.k = b.k;'
+    heavy = (f'SELECT sum(a.id + b.id + c.id) FROM {SCHEMA}.a a '
+             f'JOIN {SCHEMA}.b b ON a.k = b.k '
+             f'JOIN {SCHEMA}.b c ON b.k = c.k;')
     for kind in ('cancel', 'worker_terminate'):
         app = f'yaap_trace_{kind}_{os.getpid()}'
         ab_dir = OUT / f'{kind}_{time.time_ns()}'
@@ -239,12 +241,16 @@ def test_abnormal_paths():
             backend = checked(f"SELECT pid FROM pg_stat_activity "
                               f"WHERE application_name={quote(app)} AND state='active';").strip()
             if backend:
-                workers = checked("SELECT pid FROM pg_stat_activity "
-                                  "WHERE backend_type ILIKE '%yaap%';").split()
+                workers = checked(
+                    "SELECT pid FROM pg_stat_activity "
+                    "WHERE backend_type ILIKE '%yaap%' "
+                    "AND xact_start IS NOT NULL "
+                    "AND wait_event IS DISTINCT FROM 'pg_yaap pool idle';"
+                ).split()
                 if workers:
                     target = backend if kind == 'cancel' else workers[0]
                     break
-            time.sleep(0.05)
+            time.sleep(0.02)
         try:
             assert target, f'{kind}: query finished before injection'
             fn = 'pg_cancel_backend' if kind == 'cancel' else 'pg_terminate_backend'

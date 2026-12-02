@@ -14,48 +14,87 @@ JoinOrderFilterInfo::JoinOrderFilterInfo(const JoinOrderJoinCondition& condition
       join_type(join_type) {
 }
 
+namespace {
+
+bool IsSimpleCastName(const std::string& function_name) {
+    return function_name == "timestamp" || function_name == "date" ||
+           function_name == "numeric" || function_name == "int8" ||
+           function_name == "int4" || function_name == "int2" ||
+           function_name == "bpchar" || function_name == "text" ||
+           function_name == "varchar";
+}
+
+Expression* UnwrapSimpleCast(Expression* expr) {
+    while (expr && expr->type == ExpressionType::BOUND_FUNCTION) {
+        auto* fn = static_cast<BoundFunctionExpression*>(expr);
+        if (fn->children.size() == 1 && IsSimpleCastName(fn->function_name)) {
+            expr = fn->children[0].get();
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+uint64_t TableBit(size_t table_index) {
+    return table_index < 64 ? (uint64_t{1} << table_index) : 0;
+}
+
+} // namespace
+
 void CollectColumnBindingsByMask(Expression* expression,
                                  uint64_t left_mask,
                                  uint64_t right_mask,
                                  JoinOrderFilterInfo& filter_info) {
-    if (!expression) {
+    if (!expression || (filter_info.has_left_binding && filter_info.has_right_binding)) {
         return;
     }
 
     switch (expression->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* column_ref = static_cast<BoundColumnRefExpression*>(expression);
-            auto table_mask = uint64_t{1} << column_ref->binding.table_index.index;
-            if (!filter_info.has_left_binding && (left_mask & table_mask) != 0) {
-                filter_info.left_binding = column_ref->binding;
-                filter_info.has_left_binding = true;
-            } else if (!filter_info.has_right_binding && (right_mask & table_mask) != 0) {
-                filter_info.right_binding = column_ref->binding;
-                filter_info.has_right_binding = true;
-            }
-            return;
-        }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
-            for (auto& child : function->children) {
-                CollectColumnBindingsByMask(child.get(), left_mask, right_mask, filter_info);
+            if (function->function_name != "=" || function->children.size() != 2) {
+                return;
+            }
+            auto* lhs = UnwrapSimpleCast(function->children[0].get());
+            auto* rhs = UnwrapSimpleCast(function->children[1].get());
+            if (!lhs || !rhs ||
+                lhs->type != ExpressionType::BOUND_COLUMN_REF ||
+                rhs->type != ExpressionType::BOUND_COLUMN_REF) {
+                return;
+            }
+            auto* lhs_col = static_cast<BoundColumnRefExpression*>(lhs);
+            auto* rhs_col = static_cast<BoundColumnRefExpression*>(rhs);
+            const uint64_t lhs_bit = TableBit(lhs_col->binding.table_index.index);
+            const uint64_t rhs_bit = TableBit(rhs_col->binding.table_index.index);
+            if ((left_mask & lhs_bit) != 0 && (right_mask & rhs_bit) != 0) {
+                filter_info.left_binding = lhs_col->binding;
+                filter_info.has_left_binding = true;
+                filter_info.right_binding = rhs_col->binding;
+                filter_info.has_right_binding = true;
+            } else if ((left_mask & rhs_bit) != 0 && (right_mask & lhs_bit) != 0) {
+                filter_info.left_binding = rhs_col->binding;
+                filter_info.has_left_binding = true;
+                filter_info.right_binding = lhs_col->binding;
+                filter_info.has_right_binding = true;
             }
             return;
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
+            if (conjunction->conjunction_kind != ConjunctionKind::AND) {
+                return;
+            }
             for (auto& child : conjunction->children) {
                 CollectColumnBindingsByMask(child.get(), left_mask, right_mask, filter_info);
+                if (filter_info.has_left_binding && filter_info.has_right_binding) {
+                    return;
+                }
             }
             return;
         }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            for (auto& child : aggregate->children) {
-                CollectColumnBindingsByMask(child.get(), left_mask, right_mask, filter_info);
-            }
-            return;
-        }
+        case ExpressionType::BOUND_COLUMN_REF:
+        case ExpressionType::BOUND_AGGREGATE:
         case ExpressionType::BOUND_SUBQUERY:
         case ExpressionType::BOUND_CONSTANT:
         case ExpressionType::BOUND_COMPARISON:

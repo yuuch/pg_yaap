@@ -173,6 +173,42 @@ std::string DistinctExpressionKey(Expression* expression) {
     return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
 
+void CapColumnDistinctCounts(RelationStats& stats) {
+    const size_t card_cap = std::max<size_t>(1, stats.cardinality);
+    for (auto& entry : stats.column_stats) {
+        if (entry.second.distinct.distinct_count > card_cap) {
+            entry.second.distinct.distinct_count = card_cap;
+        }
+    }
+    for (auto& d : stats.column_distinct_count) {
+        if (d.distinct_count > card_cap) {
+            d.distinct_count = card_cap;
+        }
+    }
+}
+
+bool IsEqualityConditionExpr(const Expression* expression) {
+    if (!expression) {
+        return false;
+    }
+    if (expression->type == ExpressionType::BOUND_FUNCTION) {
+        const auto* fn = static_cast<const BoundFunctionExpression*>(expression);
+        return fn->function_name == "=" && fn->children.size() == 2;
+    }
+    if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
+        const auto* conj = static_cast<const BoundConjunctionExpression*>(expression);
+        if (conj->conjunction_kind != ConjunctionKind::AND) {
+            return false;
+        }
+        for (const auto& child : conj->children) {
+            if (IsEqualityConditionExpr(child.get())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void
@@ -189,6 +225,45 @@ GetOptimizerStatsProvider() noexcept
 
 ColumnBindingKey MakeColumnBindingKey(ColumnBinding binding) {
     return ColumnBindingKey{binding.table_index.index, binding.column_index.index};
+}
+
+ColumnBindingKey FindEquivRep(const std::map<ColumnBindingKey, ColumnBindingKey>& parent, ColumnBindingKey key) {
+    ColumnBindingKey cur = key;
+    for (int hops = 0; hops < 64; ++hops) {
+        auto it = parent.find(cur);
+        if (it == parent.end() || it->second == cur) {
+            return cur;
+        }
+        cur = it->second;
+    }
+    return cur;
+}
+
+bool UnionEquiv(std::map<ColumnBindingKey, ColumnBindingKey>& parent, ColumnBindingKey a, ColumnBindingKey b) {
+    ColumnBindingKey ra = FindEquivRep(parent, a);
+    ColumnBindingKey rb = FindEquivRep(parent, b);
+    if (ra == rb) {
+        return false;
+    }
+    if (rb < ra) {
+        parent[ra] = rb;
+        parent.emplace(rb, rb);
+    } else {
+        parent[rb] = ra;
+        parent.emplace(ra, ra);
+    }
+    return true;
+}
+
+void RelationStatisticsHelper::RegisterCTEStats(size_t cte_index,
+                                                RelationStats stats,
+                                                std::vector<ColumnBinding> output_bindings) const {
+    CapColumnDistinctCounts(stats);
+    cte_stats_[cte_index] = CteStatsEntry{std::move(stats), std::move(output_bindings)};
+}
+
+void RelationStatisticsHelper::UnregisterCTEStats(size_t cte_index) const {
+    cte_stats_.erase(cte_index);
 }
 
 RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
@@ -211,6 +286,24 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
             return stats;
         }
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
+            if (op.children.size() == 2 && op.children[0] && op.children[1]) {
+                auto& cte = static_cast<LogicalMaterializedCTE&>(op);
+                RelationStats producer_stats = Extract(*op.children[0]);
+                auto prev_it = cte_stats_.find(cte.table_index.index);
+                bool had_prev = (prev_it != cte_stats_.end());
+                CteStatsEntry prev_entry;
+                if (had_prev) {
+                    prev_entry = std::move(prev_it->second);
+                }
+                RegisterCTEStats(cte.table_index.index, std::move(producer_stats), cte.output_bindings);
+                RelationStats consumer_stats = Extract(*op.children[1]);
+                if (had_prev) {
+                    cte_stats_[cte.table_index.index] = std::move(prev_entry);
+                } else {
+                    cte_stats_.erase(cte.table_index.index);
+                }
+                return consumer_stats;
+            }
             if (op.children.size() == 2 && op.children[1]) {
                 return Extract(*op.children[1]);
             }
@@ -218,6 +311,8 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
             stats.cardinality = op.estimated_cardinality;
             return stats;
         }
+        case LogicalOperatorType::LOGICAL_CTE_REF:
+            return ExtractCTERefStats(static_cast<LogicalCTERef&>(op));
         case LogicalOperatorType::LOGICAL_LIMIT:
             return ExtractLimitStats(static_cast<LogicalLimit&>(op));
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -226,6 +321,47 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
         default:
             return ExtractUnaryStats(op);
     }
+}
+
+RelationStats RelationStatisticsHelper::ExtractCTERefStats(LogicalCTERef& cte_ref) const {
+    RelationStats stats;
+    stats.cardinality = cte_ref.estimated_cardinality;
+    auto it = cte_stats_.find(cte_ref.cte_index.index);
+    if (it == cte_stats_.end()) {
+        return stats;
+    }
+
+    const CteStatsEntry& entry = it->second;
+    stats.stats_initialized = entry.stats.stats_initialized;
+    if (entry.stats.cardinality > 0) {
+        stats.cardinality = cte_ref.estimated_cardinality > 0
+            ? std::min(cte_ref.estimated_cardinality, entry.stats.cardinality)
+            : entry.stats.cardinality;
+    } else {
+        stats.cardinality = cte_ref.estimated_cardinality;
+    }
+    stats.table_name = !cte_ref.cte_name.empty() ? cte_ref.cte_name : entry.stats.table_name;
+
+    for (size_t idx = 0; idx < entry.output_bindings.size(); ++idx) {
+        const ColumnBinding& src_binding = entry.output_bindings[idx];
+        ColumnStats col = LookupColumnStats(entry.stats, src_binding);
+        ColumnBinding dst_binding{cte_ref.table_index, ProjectionIndex{idx}};
+        if (col.has_stats) {
+            col.binding = dst_binding;
+            if (idx < cte_ref.output_names.size() && !cte_ref.output_names[idx].empty()) {
+                col.column_name = cte_ref.output_names[idx];
+            }
+            stats.column_distinct_count.push_back(col.distinct);
+            stats.column_names.push_back(col.column_name);
+            stats.column_stats[MakeColumnBindingKey(dst_binding)] = col;
+        }
+        auto agg_it = entry.stats.aggregate_output_stats.find(MakeColumnBindingKey(src_binding));
+        if (agg_it != entry.stats.aggregate_output_stats.end()) {
+            stats.aggregate_output_stats[MakeColumnBindingKey(dst_binding)] = agg_it->second;
+        }
+    }
+    CapColumnDistinctCounts(stats);
+    return stats;
 }
 
 RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
@@ -255,6 +391,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
         col.table_name = get.table_name;
         col.column_name = get.output_names[idx];
         col.distinct.distinct_count = std::max<size_t>(1, stats.cardinality == 0 ? 1 : stats.cardinality);
+        col.base_distinct_count = col.distinct.distinct_count;
         stats.column_distinct_count.push_back(col.distinct);
         stats.column_names.push_back(col.column_name);
         stats.column_stats[MakeColumnBindingKey(col.binding)] = std::move(col);
@@ -266,6 +403,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
         stats.filter_strength = base_cardinality > 0
             ? std::clamp(static_cast<double>(stats.cardinality) / static_cast<double>(base_cardinality), 0.0, 1.0)
             : 1.0;
+        CapColumnDistinctCounts(stats);
     }
 
     return stats;
@@ -391,6 +529,7 @@ RelationStats RelationStatisticsHelper::ExtractFilterStats(LogicalFilter& filter
         stats.filter_strength *= static_cast<double>(stats.cardinality) /
             static_cast<double>(input_stats.cardinality);
     }
+    CapColumnDistinctCounts(stats);
     return stats;
 }
 
@@ -460,10 +599,10 @@ RelationStats RelationStatisticsHelper::ExtractJoinStats(LogicalOperator& op) co
             if (!TryExtractEqualityColumns(condition.get(), left_binding, right_binding)) {
                 continue;
             }
-            if (join.join_type == JOIN_INNER) {
-                UnionEquiv(stats,
-                           MakeColumnBindingKey(left_binding),
-                           MakeColumnBindingKey(right_binding));
+            if (!join.dependent && join.join_type == JOIN_INNER) {
+                ::yaap::UnionEquiv(stats.equiv_parent,
+                                   MakeColumnBindingKey(left_binding),
+                                   MakeColumnBindingKey(right_binding));
             }
 
             auto left_column = LookupColumnStats(stats, left_binding);
@@ -480,6 +619,11 @@ RelationStats RelationStatisticsHelper::ExtractJoinStats(LogicalOperator& op) co
                           std::max<size_t>(1, stats.cardinality)}));
             left_column.distinct.distinct_count = unified_distinct;
             right_column.distinct.distinct_count = unified_distinct;
+            if (left_column.base_distinct_count > 0 && right_column.base_distinct_count > 0) {
+                const size_t unified_base = std::min(left_column.base_distinct_count, right_column.base_distinct_count);
+                left_column.base_distinct_count = unified_base;
+                right_column.base_distinct_count = unified_base;
+            }
             stats.column_stats[MakeColumnBindingKey(left_binding)] = left_column;
             stats.column_stats[MakeColumnBindingKey(right_binding)] = right_column;
         }
@@ -493,13 +637,18 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
     const std::vector<std::unique_ptr<Expression>>& filters) const {
     size_t cardinality = input_stats.cardinality;
     std::map<ColumnBindingKey, std::vector<ColumnFilterConstraint>> grouped_constraints;
+    std::set<ColumnBindingKey> equality_filtered_cols;
     for (const auto& filter : filters) {
         ColumnBinding binding;
         BoundConstantExpression* constant = nullptr;
         std::string op_name;
         if (TryExtractColumnConstantComparison(filter.get(), binding, constant, op_name) &&
             constant != nullptr && !constant->IsNull()) {
-            grouped_constraints[MakeColumnBindingKey(binding)].push_back({constant, op_name, filter.get()});
+            ColumnBindingKey col_key = MakeColumnBindingKey(binding);
+            grouped_constraints[col_key].push_back({constant, op_name, filter.get()});
+            if (op_name == "=") {
+                equality_filtered_cols.insert(col_key);
+            }
         }
     }
 
@@ -525,6 +674,8 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
             handled_filters.insert(constraint.expression);
         }
     }
+
+    (void)equality_filtered_cols;
 
     for (const auto& filter : filters) {
         if (handled_filters.find(filter.get()) != handled_filters.end()) {
@@ -826,9 +977,32 @@ double RelationStatisticsHelper::EstimateCompositeJoinDivisor(const std::vector<
         if (k.left_distinct == 0 || k.right_distinct == 0) {
             continue;
         }
-        const double div = k.effective_divisor > 0.0
-            ? k.effective_divisor
-            : static_cast<double>(std::max(k.left_distinct, k.right_distinct));
+        const double base_div = static_cast<double>(std::max(k.left_distinct, k.right_distinct));
+        double div = k.effective_divisor > 0.0 ? k.effective_divisor : base_div;
+        if (div >= base_div) {
+            size_t eff_ndv = std::max(k.left_distinct, k.right_distinct);
+            static constexpr size_t kPgAnalyzeSampleRows = 30000;
+            if (k.left_base_distinct > 0 && k.right_base_distinct > 0) {
+                const size_t min_base = std::min(k.left_base_distinct, k.right_base_distinct);
+                const size_t max_base = std::max(k.left_base_distinct, k.right_base_distinct);
+                /* PG's default ANALYZE sample (30,000 rows) severely underestimates high-NDV
+                 * foreign keys (e.g. ss_customer_sk ~145K vs customer PK 2M).  Low-NDV
+                 * columns (<= 30,000, e.g. 5-year fact sold_date_sk ~1,823 vs 200-year
+                 * date_dim 73,049) are accurately measured inside the sample. */
+                const size_t ref_base = (min_base > kPgAnalyzeSampleRows) ? max_base : min_base;
+                eff_ndv = std::max(eff_ndv, ref_base);
+            }
+            if (k.right_base_distinct > k.right_distinct && eff_ndv == k.right_distinct) {
+                const size_t max_scaled = static_cast<size_t>(std::ceil(
+                    static_cast<double>(k.right_distinct) / DEFAULT_SELECTIVITY));
+                eff_ndv = std::min(k.right_base_distinct, std::max(eff_ndv, max_scaled));
+            } else if (k.left_base_distinct > k.left_distinct && eff_ndv == k.left_distinct) {
+                const size_t max_scaled = static_cast<size_t>(std::ceil(
+                    static_cast<double>(k.left_distinct) / DEFAULT_SELECTIVITY));
+                eff_ndv = std::min(k.left_base_distinct, std::max(eff_ndv, max_scaled));
+            }
+            div = std::max(div, static_cast<double>(eff_ndv));
+        }
         key_ndvs.push_back(std::max(1.0, div));
         if (k.left_base_cardinality > 0) {
             auto& cur = left_caps[k.left_table_index];
@@ -898,14 +1072,19 @@ size_t RelationStatisticsHelper::EstimateJoinCardinality(
 
     double cardinality = static_cast<double>(left_stats.cardinality) * static_cast<double>(right_stats.cardinality);
     std::vector<JoinKeyStats> join_key_stats;
-    std::map<std::pair<ColumnBindingKey, ColumnBindingKey>, size_t> seen_equiv_pairs;
+    auto cut_equiv = left_stats.equiv_parent;
+    for (const auto& kv : right_stats.equiv_parent) {
+        ::yaap::UnionEquiv(cut_equiv, kv.first, kv.second);
+    }
     size_t non_equi_count = 0;
 
     for (auto* condition : join_conditions) {
         ColumnBinding left_binding;
         ColumnBinding right_binding;
         if (!TryExtractEqualityColumns(condition, left_binding, right_binding)) {
-            non_equi_count++;
+            if (!IsEqualityConditionExpr(condition)) {
+                non_equi_count++;
+            }
             continue;
         }
 
@@ -919,30 +1098,32 @@ size_t RelationStatisticsHelper::EstimateJoinCardinality(
             right_column = LookupColumnStats(right_stats, actual_right_binding);
         }
 
+        if (!::yaap::UnionEquiv(cut_equiv,
+                                MakeColumnBindingKey(actual_left_binding),
+                                MakeColumnBindingKey(actual_right_binding))) {
+            continue;
+        }
+
         if (left_column.has_stats && right_column.has_stats &&
             left_column.distinct.distinct_count > 0 && right_column.distinct.distinct_count > 0) {
             const double eff_div = EstimateKeyJoinDivisor(
                 left_column, left_stats, right_column, right_stats);
-            const JoinKeyStats candidate{
+            const size_t left_tid = left_column.base_table_index != SIZE_MAX
+                ? left_column.base_table_index
+                : actual_left_binding.table_index.index;
+            const size_t right_tid = right_column.base_table_index != SIZE_MAX
+                ? right_column.base_table_index
+                : actual_right_binding.table_index.index;
+            join_key_stats.push_back(JoinKeyStats{
                 left_column.distinct.distinct_count,
                 right_column.distinct.distinct_count,
                 left_column.base_cardinality,
                 right_column.base_cardinality,
-                left_column.base_table_index,
-                right_column.base_table_index,
-                eff_div};
-            const auto pair_key = std::make_pair(
-                FindEquivRoot(left_stats, MakeColumnBindingKey(actual_left_binding)),
-                FindEquivRoot(right_stats, MakeColumnBindingKey(actual_right_binding)));
-            auto it = seen_equiv_pairs.find(pair_key);
-            if (it != seen_equiv_pairs.end()) {
-                if (eff_div > join_key_stats[it->second].effective_divisor) {
-                    join_key_stats[it->second] = candidate;
-                }
-            } else {
-                seen_equiv_pairs[pair_key] = join_key_stats.size();
-                join_key_stats.push_back(candidate);
-            }
+                left_tid,
+                right_tid,
+                eff_div,
+                left_column.base_distinct_count,
+                right_column.base_distinct_count});
         }
     }
 
@@ -995,13 +1176,17 @@ size_t RelationStatisticsHelper::EstimateSemiOrAntiJoinCardinality(
             continue;
         }
 
-        /* Column NDV comes from the base relation and is copied through
-         * filters. Scale it by the filtered relation's selectivity before
-         * estimating key coverage; otherwise a selective RHS (e.g. Q16's
-         * supplier comment predicate) can appear to contain every key. */
+        /* Column NDV comes from the base relation and is kept in
+         * base_distinct_count before post-filter capping. Scale it by the
+         * filtered relation's selectivity before estimating key coverage;
+         * otherwise a selective RHS (e.g. Q16's supplier comment predicate)
+         * can appear to contain every key. */
+        const size_t raw_right_ndv = right_column.base_distinct_count > 0
+            ? right_column.base_distinct_count
+            : right_column.distinct.distinct_count;
         const double filtered_right_ndv = std::min(
             static_cast<double>(right_stats.cardinality),
-            static_cast<double>(right_column.distinct.distinct_count) *
+            static_cast<double>(raw_right_ndv) *
                 std::max(0.0, std::min(1.0, right_stats.filter_strength)));
         double coverage = std::min(
             1.0,
@@ -1041,6 +1226,15 @@ RelationStats RelationStatisticsHelper::CombineReorderableStats(
     stats.stats_initialized = left_stats.stats_initialized || right_stats.stats_initialized;
     MergeColumnStats(stats, left_stats);
     MergeColumnStats(stats, right_stats);
+    for (const auto& kv : left_stats.equiv_parent) {
+        ::yaap::UnionEquiv(stats.equiv_parent, kv.first, kv.second);
+    }
+    for (const auto& kv : right_stats.equiv_parent) {
+        ::yaap::UnionEquiv(stats.equiv_parent, kv.first, kv.second);
+    }
+    if (cardinality > 0) {
+        CapColumnDistinctCounts(stats);
+    }
     return stats;
 }
 

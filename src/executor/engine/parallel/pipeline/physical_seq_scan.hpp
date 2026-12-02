@@ -65,6 +65,7 @@ public:
 		int64_t  max_val = 0;
 		uint32_t eval_rows = 0;
 		uint32_t pass_rows = 0;
+		uint32_t skip_rows = 0;
 		uint16_t attno = 0;
 		int32_t  attcacheoff = -1;
 		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
@@ -77,6 +78,7 @@ public:
 	uint8_t          n_active_runtime_filters = 0;
 	bool             all_runtime_filters_disabled = false;
 	bool             runtime_filter_empty_shortcircuit = false;
+	uint32_t         runtime_filter_reprobe_rows = 0;
 
 	/* M-Q1-PERF B.1: split deform into qual-side (1-row scratch chunk, written
 	 * at row 0 every tuple, evaluated inline) + projection-side (written at

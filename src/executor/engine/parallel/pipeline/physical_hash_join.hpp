@@ -36,12 +36,20 @@ public:
 	TupleDataCollection   *build_rows = nullptr;
 	uint32_t               local_state_slot_count = 0;
 	bool                   finalized = false;
-	dsa_pointer            runtime_filter_dp = InvalidDsaPointer;
-	HashJoinRuntimeFilter *runtime_filter = nullptr;
+	uint8_t                n_runtime_filters = 0;
+	dsa_pointer            runtime_filter_dps[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	uint8_t                runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	HashJoinRuntimeFilter *runtime_filters[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 };
 
 class HashJoinLocalSinkState final : public LocalSinkState {
 public:
+	struct LocalRuntimeFilterState {
+		int64_t  min_val = INT64_MAX;
+		int64_t  max_val = INT64_MIN;
+		uint64_t rows = 0;
+		bool     published = false;
+	};
 	dsa_pointer            build_keys_dp = InvalidDsaPointer;
 	dsa_pointer            build_rows_dp = InvalidDsaPointer;
 	const TupleDataLayout *build_key_layout = nullptr;
@@ -58,10 +66,8 @@ public:
 	bool segmented_writer_initialized = false;
 	uint32_t spill_scan_ticks = 0;
 	uint64_t build_input_rows = 0;
-	int64_t  rf_min = INT64_MAX;
-	int64_t  rf_max = INT64_MIN;
-	uint64_t rf_rows = 0;
-	bool     rf_published = false;
+	std::unique_ptr<buffer::YaapSpillStore> spill_store;
+	LocalRuntimeFilterState rf_states[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 };
 
 class PhysicalHashJoin final : public PhysicalOperator {
@@ -170,6 +176,8 @@ public:
 	bool IsBatchBuildRowMatched(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx) const;
 	void EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx,
 						OperatorState &state, PipelineChunk &out);
+	void DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t &cursor,
+						  uint32_t end, OperatorState &state, PipelineChunk &out);
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
 	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAtQueryEnd(ctx); }
@@ -195,8 +203,37 @@ public:
 	bool null_keys_match() const { return null_keys_match_; }
 	void set_null_keys_match(bool v) { null_keys_match_ = v; }
 	dsa_pointer shared_payload_dp() const;
-	dsa_pointer runtime_filter_dp() const { return runtime_filter_dp_; }
-	void SetRuntimeFilter(dsa_pointer dp) { runtime_filter_dp_ = dp; }
+	uint8_t n_runtime_filters() const {
+		return n_runtime_filters_ > 0
+			? n_runtime_filters_
+			: (desc_ != nullptr ? desc_->body.hash_join.n_runtime_filters : 0);
+	}
+	dsa_pointer runtime_filter_dp(uint8_t idx) const {
+		if (idx >= MAX_HASH_JOIN_RUNTIME_FILTERS)
+			return InvalidDsaPointer;
+		if (n_runtime_filters_ > 0)
+			return idx < n_runtime_filters_ ? runtime_filter_dps_[idx] : InvalidDsaPointer;
+		if (desc_ != nullptr && idx < desc_->body.hash_join.n_runtime_filters)
+			return desc_->body.hash_join.runtime_filters[idx];
+		return InvalidDsaPointer;
+	}
+	uint8_t runtime_filter_key_idx(uint8_t idx) const {
+		if (idx >= MAX_HASH_JOIN_RUNTIME_FILTERS)
+			return 0;
+		if (n_runtime_filters_ > 0)
+			return idx < n_runtime_filters_ ? runtime_filter_key_idx_[idx] : 0;
+		if (desc_ != nullptr && idx < desc_->body.hash_join.n_runtime_filters)
+			return desc_->body.hash_join.runtime_filter_key_idx[idx];
+		return 0;
+	}
+	bool AddRuntimeFilter(dsa_pointer dp, uint8_t key_idx) {
+		if (n_runtime_filters_ >= MAX_HASH_JOIN_RUNTIME_FILTERS || !DsaPointerIsValid(dp))
+			return false;
+		runtime_filter_dps_[n_runtime_filters_] = dp;
+		runtime_filter_key_idx_[n_runtime_filters_] = key_idx;
+		++n_runtime_filters_;
+		return true;
+	}
 	uint16_t n_left_keys() const { return n_left_keys_; }
 	uint16_t n_right_keys() const { return n_right_keys_; }
 	uint32_t max_rows() const { return max_rows_; }
@@ -221,7 +258,9 @@ private:
 	HashJoinMatchMode         join_mode_;
 	bool                      null_keys_match_ = false;
 	dsa_pointer               shared_payload_dp_;
-	dsa_pointer  runtime_filter_dp_ = InvalidDsaPointer;
+	uint8_t                   n_runtime_filters_ = 0;
+	dsa_pointer               runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	uint8_t                   runtime_filter_key_idx_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
 	uint16_t     n_left_keys_;
 	uint16_t     n_right_keys_;
 	uint32_t     max_rows_;

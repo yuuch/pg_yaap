@@ -389,8 +389,9 @@ TaskScheduler::DispatchReadyTasks()
 	};
 	for (TaskKind want_kind : kDispatchOrder)
 	{
-		for (EventId id = 0; id < ctx_.control->event_count && !Stopping(ctx_.control); ++id)
+		for (EventId idx = ctx_.control->event_count; idx > 0 && !Stopping(ctx_.control); --idx)
 		{
+			const EventId id = idx - 1;
 			if (EventKind(id) != want_kind)
 				continue;
 			auto &event = events_[id];
@@ -480,7 +481,10 @@ TaskScheduler::Advance()
 					if (event.phase == SharedEventPhase::RUNNING)
 					{
 						any_running = true;
-						running_concurrency += event.max_concurrency;
+						const uint32_t event_concurrency = (EventKind(id) == TaskKind::RUN)
+							? std::max<uint32_t>(event.max_concurrency, event.stream_task_count)
+							: event.max_concurrency;
+						running_concurrency += event_concurrency;
 					}
 				}
 
@@ -516,7 +520,10 @@ TaskScheduler::Advance()
 						{
 							changed = true;
 							any_running = true;
-							running_concurrency += event.max_concurrency;
+							const uint32_t event_concurrency = (EventKind(id) == TaskKind::RUN)
+								? std::max<uint32_t>(event.max_concurrency, event.stream_task_count)
+								: event.max_concurrency;
+							running_concurrency += event_concurrency;
 							if (candidate_exclusive || over_soft_memory ||
 								running_concurrency >= worker_budget)
 								break;

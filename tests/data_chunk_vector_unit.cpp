@@ -1057,6 +1057,345 @@ TestNineBankUnifiedDictionaryAndConstants()
 	assert(matched == 1 && sel[0] == 1);
 }
 
+static void
+TestSelfContainedDictionaryOps()
+{
+	using yaap::core::PhysicalType;
+
+	/* Self-contained dictionary: dict_size (6, including synthetic NULL at 5) > count (4). */
+	Chunk chunk;
+	chunk.count = 4;
+	const char *dict_strs[5] = {"TRUCK", "RAIL", "MAIL", "SHIP", "LONG_CARRIER_NAME_X"};
+	for (uint16_t d = 0; d < 5; ++d)
+	{
+		chunk.string_columns[0][d] = chunk.store_string_bytes(
+			dict_strs[d], static_cast<uint32_t>(std::strlen(dict_strs[d])));
+		chunk.set_row_null(0, d, d == 2); /* dict entry 2 is NULL too */
+	}
+	/* Synthetic NULL entry at dict_size - 1 = 5. */
+	chunk.string_columns[0][5] = pg_yaap::VecStringRef{0, 0, 0};
+	chunk.set_null(0, 5);
+	const uint16_t s_codes[4] = {4, 5, 0, 2};
+	chunk.set_string_dictionary(0, 0, s_codes, 4, 6);
+	assert(chunk.has_dict_bit(0) && !chunk.has_dict_bit(1));
+	assert(!chunk.any_cross_slot_dict);
+
+	/* Self-contained int32 dictionary on slot 1 (no nulls). */
+	chunk.int32_columns[1][0] = 65; /* 'A' */
+	chunk.int32_columns[1][1] = 82; /* 'R' */
+	chunk.int32_columns[1][2] = 78; /* 'N' */
+	for (uint16_t d = 0; d < 3; ++d)
+		chunk.set_valid(1, d);
+	const uint16_t i_codes[4] = {1, 0, 2, 1};
+	chunk.set_int32_dictionary(1, 1, i_codes, 4, 3);
+	assert(chunk.has_dict_bit(0) && chunk.has_dict_bit(1) && !chunk.has_dict_bit(2));
+	assert(chunk.has_any_dictionary() && chunk.has_any_dictionary_on_slot(0) && chunk.has_any_dictionary_on_slot(1));
+	assert(!chunk.any_cross_slot_dict);
+
+	/* Ensure stale bits past dict_size on validity[1] don't fool column_has_nulls(). */
+	chunk.set_null(1, 3);
+	assert(!chunk.column_has_nulls(1, chunk.count));
+	assert(chunk.column_has_nulls(0, chunk.count));
+
+	/* Verify is_null() does not infinitely recurse when source_slot == slot. */
+	assert(!chunk.is_null(0, 0));
+	assert(chunk.is_null(0, 1));
+	assert(!chunk.is_null(0, 2));
+	assert(chunk.is_null(0, 3));
+	assert(std::memcmp(chunk.get_string_ptr(0, 0), "LONG_CARRIER_NAME_X", 19) == 0);
+	assert(std::memcmp(chunk.get_string_ptr(0, 2), "TRUCK", 5) == 0);
+
+	auto sview = chunk.vector_view(0, PhysicalType::STRING);
+	assert(sview.encoding == pg_yaap::VecEncodingKind::DICTIONARY);
+	assert(sview.source_slot == 0 && sview.dict_size == 6);
+	auto iview = chunk.vector_view(1, PhysicalType::INT32);
+	assert(iview.encoding == pg_yaap::VecEncodingKind::DICTIONARY);
+	assert(iview.source_slot == 1 && iview.dict_size == 3);
+
+	/* Selection vector + copy_from preserves full [0..dict_size) when dict_size > count. */
+	chunk.sel.row_ids[0] = 2; /* s_codes[2]=0 (TRUCK), i_codes[2]=2 (78) */
+	chunk.sel.row_ids[1] = 0; /* s_codes[0]=4 (LONG_CARRIER_NAME_X), i_codes[0]=1 (82) */
+	chunk.sel.count = 2;
+	chunk.has_selection = true;
+
+	Chunk copy = chunk;
+	assert(copy.has_dict_bit(0) && copy.has_dict_bit(1) && !copy.has_dict_bit(2));
+	assert(copy.has_string_dictionary(0) && copy.string_dict_size(0) == 6);
+	assert(copy.has_int32_dictionary(1) && copy.int32_dict_size(1) == 3);
+	copy.compact_selection();
+	assert(!copy.has_selection && copy.count == 2);
+	assert(copy.has_string_dictionary(0) && copy.has_int32_dictionary(1));
+	assert(!copy.is_null(0, 0) && std::memcmp(copy.get_string_ptr(0, 0), "TRUCK", 5) == 0);
+	assert(!copy.is_null(0, 1) && std::memcmp(copy.get_string_ptr(0, 1), "LONG_CARRIER_NAME_X", 19) == 0);
+	assert(copy.get_int32(1, 0) == 78 && copy.get_int32(1, 1) == 82);
+
+	/* Selective single-slot materialization keeps sibling dictionary alive & clears bit. */
+	copy.materialize_dictionary_slot(1, copy.count);
+	assert(!copy.has_dict_bit(1) && copy.has_dict_bit(0));
+	assert(!copy.has_int32_dictionary(1) && copy.has_any_dictionary_on_slot(0));
+	assert(copy.has_string_dictionary(0));
+	assert(copy.int32_columns[1][0] == 78 && copy.int32_columns[1][1] == 82);
+
+	/* Flatten expands remaining string dictionary and clears all dict bits. */
+	copy.flatten();
+	assert(!copy.has_any_dictionary() && !copy.has_dict_bit(0) && !copy.any_cross_slot_dict);
+	assert(std::memcmp(copy.get_string_ptr(0, 0), "TRUCK", 5) == 0);
+	assert(std::memcmp(copy.get_string_ptr(0, 1), "LONG_CARRIER_NAME_X", 19) == 0);
+
+	/* Cross-slot dictionary (slot 65 > 64 word boundary referencing source_slot 2):
+	 * verify word-1 bitmask, any_cross_slot_dict, and materialize_dictionaries_referencing(). */
+	Chunk cross;
+	cross.count = 3;
+	cross.int64_columns[2][0] = 1001;
+	cross.int64_columns[2][1] = 2002;
+	cross.int64_columns[2][2] = 0;
+	cross.set_valid(2, 0);
+	cross.set_valid(2, 1);
+	cross.set_null(2, 2);
+	const uint16_t cross_idx[3] = {1, 2, 0};
+	cross.set_int64_dictionary(65, 2, cross_idx, 3, 3);
+	assert(cross.any_cross_slot_dict && cross.has_any_dictionary());
+	assert(cross.has_dict_bit(65) && cross.has_int64_dictionary(65) && !cross.has_dict_bit(2));
+	assert(cross.get_int64(65, 0) == 2002 && cross.is_null(65, 1) && cross.get_int64(65, 2) == 1001);
+
+	cross.materialize_dictionaries_referencing(2, cross.count);
+	assert(!cross.has_int64_dictionary(65) && !cross.has_dict_bit(65));
+	assert(!cross.has_any_dictionary() && !cross.any_cross_slot_dict);
+	assert(!cross.is_null(65, 0) && cross.get_int64(65, 0) == 2002);
+	assert(cross.is_null(65, 1));
+	assert(!cross.is_null(65, 2) && cross.get_int64(65, 2) == 1001);
+
+	/* clear_dictionary_slot and clear_dictionaries keep bitmask consistent. */
+	cross.set_double_dictionary(130, 130, cross_idx, 3, 3);
+	cross.set_int32_dictionary(5, 5, cross_idx, 3, 3);
+	assert(cross.has_dict_bit(130) && cross.has_dict_bit(5) && cross.has_any_dictionary());
+	cross.clear_dictionary_slot(130);
+	assert(!cross.has_dict_bit(130) && cross.has_dict_bit(5) && cross.has_any_dictionary());
+	cross.clear_dictionaries();
+	assert(!cross.has_dict_bit(5) && !cross.has_any_dictionary() && !cross.any_cross_slot_dict);
+}
+
+static void
+TestDictionaryFilterDomain()
+{
+	using namespace pg_yaap::pipeline;
+	using namespace yaap::core;
+
+	/* 6 logical rows over a 5-entry self-contained string dictionary (entry 4 = NULL)
+	 * and a 4-entry self-contained int32 dictionary (entry 3 = NULL). */
+	Chunk chunk;
+	chunk.count = 6;
+	const char *dict_s[4] = {"AIR", "AIR REG", "TRUCK_LONG_VALUE", "RAIL"};
+	for (uint16_t d = 0; d < 4; ++d)
+	{
+		chunk.string_columns[0][d] = chunk.store_string_bytes(
+			dict_s[d], static_cast<uint32_t>(std::strlen(dict_s[d])));
+		chunk.set_valid(0, d);
+	}
+	chunk.string_columns[0][4] = pg_yaap::VecStringRef{0, 0, 0};
+	chunk.set_null(0, 4);
+	const uint16_t s_codes[6] = {0, 1, 2, 4, 3, 2};
+	chunk.set_string_dictionary(0, 0, s_codes, 6, 5);
+
+	chunk.int32_columns[1][0] = 10;
+	chunk.int32_columns[1][1] = 20;
+	chunk.int32_columns[1][2] = 30;
+	chunk.int32_columns[1][3] = 0;
+	chunk.set_valid(1, 0);
+	chunk.set_valid(1, 1);
+	chunk.set_valid(1, 2);
+	chunk.set_null(1, 3);
+	const uint16_t i_codes[6] = {0, 1, 2, 1, 3, 0};
+	chunk.set_int32_dictionary(1, 1, i_codes, 6, 4);
+
+	constexpr uint8_t kS = static_cast<uint8_t>(ExprEvalScratchState::kScratchSlotBase);
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	ExprProgram prog;
+	const uint16_t fn_str_eq = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpStrEqNe, "eq", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+	const uint16_t fn_not = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()}, LogicalType::Boolean()));
+	const uint16_t fn_like = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kStrLike, "like", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean()));
+	const uint16_t fn_i32_ge = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kCmpI32, "ge", {LogicalType::Integer(), LogicalType::Integer()},
+		LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GE)));
+	const uint16_t fn_not_null = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kIsNotNull, "is_not_null", {LogicalType::Integer()},
+		LogicalType::Boolean()));
+	const uint16_t fn_is_null = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kIsNull, "is_null", {LogicalType::Varchar()},
+		LogicalType::Boolean()));
+	const uint16_t fn_prefix_like = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kStrPrefixLike, "prefix_like", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean()));
+
+	auto append_str_const = [&](uint8_t out_slot, const char *lit) {
+		const uint32_t len = static_cast<uint32_t>(std::strlen(lit));
+		const uint32_t off = prog.AppendConstBytes(lit, len);
+		SerializedExprStep cs{};
+		cs.kind = StepKind::CONST_BYTES;
+		cs.out = MakeStepOperand(out_slot, LogicalType::Varchar());
+		cs.const_offset = off;
+		cs.const_len = len;
+		prog.AppendStep(cs);
+	};
+
+	/* Predicates exercised over dictionary-encoded columns:
+	 * 0: NOT (s0 = 'AIR')              -> row 0 False, row 3 NULL->UNKNOWN, rows {1,2,4,5} True
+	 * 1: s0 LIKE '%_LONG_%'            -> rows {2,5} True, row 3 UNKNOWN, others False
+	 * 2: i1 >= 10 AND i1 IS NOT NULL   -> row 4 False, row 0/1/2/3/5 True
+	 * 3: s0 LIKE 'TRUCK%VALUE'         -> rows {2,5} True
+	 * Combined surviving rows MUST be {2, 5}. */
+	{
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		append_str_const(kS + 0, "AIR");
+		std::vector<StepOperand> eq_args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(kS + 0, LogicalType::Varchar())};
+		SerializedExprStep eq{};
+		eq.kind = StepKind::CALL_SCALAR;
+		eq.func_binding_idx = fn_str_eq;
+		eq.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		eq.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		prog.AppendStep(eq, &eq_args);
+
+		std::vector<StepOperand> not_args{MakeStepOperand(kS + 1, LogicalType::Boolean())};
+		SerializedExprStep bnot{};
+		bnot.kind = StepKind::CALL_SCALAR;
+		bnot.func_binding_idx = fn_not;
+		bnot.out = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		prog.AppendStep(bnot, &not_args);
+		prog.exprs.push_back(BoundExprDesc{first, 3, static_cast<uint8_t>(kS + 2), 0, 0});
+	}
+	{
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		append_str_const(kS + 3, "%_LONG_%");
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(kS + 3, LogicalType::Varchar())};
+		SerializedExprStep lk{};
+		lk.kind = StepKind::CALL_SCALAR;
+		lk.func_binding_idx = fn_like;
+		lk.out = MakeStepOperand(kS + 4, LogicalType::Boolean());
+		prog.AppendStep(lk, &args);
+		prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + 4), 0, 0});
+	}
+	{
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		SerializedExprStep ci{};
+		ci.kind = StepKind::CONST_INT32;
+		ci.out = MakeStepOperand(kS + 5, LogicalType::Integer());
+		ci.imm_u64 = 10;
+		prog.AppendStep(ci);
+
+		std::vector<StepOperand> args{
+			MakeStepOperand(1, LogicalType::Integer()),
+			MakeStepOperand(kS + 5, LogicalType::Integer())};
+		SerializedExprStep ge{};
+		ge.kind = StepKind::CALL_SCALAR;
+		ge.func_binding_idx = fn_i32_ge;
+		ge.out = MakeStepOperand(kS + 6, LogicalType::Boolean());
+		ge.bind_data = KernelBindData::Cmp(CmpKind::GE);
+		prog.AppendStep(ge, &args);
+		prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + 6), 0, 0});
+	}
+	{
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		std::vector<StepOperand> args{MakeStepOperand(1, LogicalType::Integer())};
+		SerializedExprStep nn{};
+		nn.kind = StepKind::CALL_SCALAR;
+		nn.func_binding_idx = fn_not_null;
+		nn.out = MakeStepOperand(kS + 7, LogicalType::Boolean());
+		prog.AppendStep(nn, &args);
+		prog.exprs.push_back(BoundExprDesc{first, 1, static_cast<uint8_t>(kS + 7), 0, 0});
+	}
+	{
+		const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+		append_str_const(kS + 8, "TRUCK%VALUE");
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(kS + 8, LogicalType::Varchar())};
+		SerializedExprStep lk{};
+		lk.kind = StepKind::CALL_SCALAR;
+		lk.func_binding_idx = fn_like;
+		lk.out = MakeStepOperand(kS + 9, LogicalType::Boolean());
+		prog.AppendStep(lk, &args);
+		prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + 9), 0, 0});
+	}
+
+	PhysicalFilter filter(InvalidDsaPointer, std::move(prog));
+	ExecCtx ctx{};
+	auto st = filter.GetOperatorState(ctx);
+	const auto res = filter.ExecuteInPlace(ctx, chunk, *st);
+	assert(res == OperatorResultType::HAVE_MORE_OUTPUT);
+	assert(chunk.has_selection && chunk.logical_count() == 2);
+	assert(chunk.sel.row_ids[0] == 2 && chunk.sel.row_ids[1] == 5);
+	assert(std::memcmp(chunk.get_string_ptr(0, 2), "TRUCK_LONG_VALUE", 16) == 0);
+	assert(chunk.get_int32(1, 2) == 30 && chunk.get_int32(1, 5) == 10);
+
+	/* Chained filter on SelectionVector + dictionary: PREFIX_LIKE('TRUCK_L') & NOT (s0 IS NULL) */
+	ExprProgram prog2;
+	prog2.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kStrPrefixLike, "prefix_like", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean()));
+	prog2.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kIsNull, "is_null", {LogicalType::Varchar()},
+		LogicalType::Boolean()));
+	prog2.AddFuncBinding(freg.MakeNativeBoundFunction(
+		NativeKernelId::kBoolNot, "not", {LogicalType::Boolean()},
+		LogicalType::Boolean()));
+	(void) fn_is_null;
+	(void) fn_prefix_like;
+	{
+		const uint32_t off = prog2.AppendConstBytes("TRUCK_L", 7);
+		SerializedExprStep cs{};
+		cs.kind = StepKind::CONST_BYTES;
+		cs.out = MakeStepOperand(kS + 0, LogicalType::Varchar());
+		cs.const_offset = off;
+		cs.const_len = 7;
+		prog2.AppendStep(cs);
+
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(kS + 0, LogicalType::Varchar())};
+		SerializedExprStep px{};
+		px.kind = StepKind::CALL_SCALAR;
+		px.func_binding_idx = 0;
+		px.out = MakeStepOperand(kS + 1, LogicalType::Boolean());
+		prog2.AppendStep(px, &args);
+		prog2.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint8_t>(kS + 1), 0, 0});
+	}
+	{
+		const uint16_t first = static_cast<uint16_t>(prog2.steps.size());
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+		SerializedExprStep isn{};
+		isn.kind = StepKind::CALL_SCALAR;
+		isn.func_binding_idx = 1;
+		isn.out = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		prog2.AppendStep(isn, &args);
+
+		std::vector<StepOperand> nargs{MakeStepOperand(kS + 2, LogicalType::Boolean())};
+		SerializedExprStep bnot{};
+		bnot.kind = StepKind::CALL_SCALAR;
+		bnot.func_binding_idx = 2;
+		bnot.out = MakeStepOperand(kS + 3, LogicalType::Boolean());
+		prog2.AppendStep(bnot, &nargs);
+		prog2.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint8_t>(kS + 3), 0, 0});
+	}
+
+	PhysicalFilter filter2(InvalidDsaPointer, std::move(prog2));
+	auto st2 = filter2.GetOperatorState(ctx);
+	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *st2);
+	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
+	assert(chunk.has_selection && chunk.logical_count() == 2);
+	assert(chunk.sel.row_ids[0] == 2 && chunk.sel.row_ids[1] == 5);
+	assert(std::memcmp(chunk.get_string_ptr(0, 5), "TRUCK_LONG_VALUE", 16) == 0);
+	assert(chunk.get_int32(1, 5) == 10);
+}
+
 int
 main()
 {
@@ -1066,5 +1405,7 @@ main()
 	TestVectorizedKleeneFilterAndLazyChaining();
 	TestBitmaskAndGenericCompareBitExact();
 	TestNineBankUnifiedDictionaryAndConstants();
+	TestSelfContainedDictionaryOps();
+	TestDictionaryFilterDomain();
 	return 0;
 }

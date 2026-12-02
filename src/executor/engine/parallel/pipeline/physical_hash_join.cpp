@@ -194,19 +194,25 @@ InitializeRuntimeFilterStorage(ExecCtx &ctx, HashJoinRuntimeFilter *rf)
 static void
 PublishLocalRuntimeFilter(HashJoinGlobalSinkState &global, HashJoinLocalSinkState &local)
 {
-	if (global.runtime_filter == nullptr || local.rf_published)
-		return;
-	local.rf_published = true;
-	if (local.rf_rows == 0)
-		return;
-	auto *rf = global.runtime_filter;
-	SpinLockAcquire(&rf->mutex);
-	if (local.rf_min < rf->min_val)
-		rf->min_val = local.rf_min;
-	if (local.rf_max > rf->max_val)
-		rf->max_val = local.rf_max;
-	rf->total_rows += local.rf_rows;
-	SpinLockRelease(&rf->mutex);
+	for (uint8_t rfi = 0;
+	     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
+	     ++rfi)
+	{
+		auto *rf = global.runtime_filters[rfi];
+		auto &lrfs = local.rf_states[rfi];
+		if (rf == nullptr || lrfs.published)
+			continue;
+		lrfs.published = true;
+		if (lrfs.rows == 0)
+			continue;
+		SpinLockAcquire(&rf->mutex);
+		if (lrfs.min_val < rf->min_val)
+			rf->min_val = lrfs.min_val;
+		if (lrfs.max_val > rf->max_val)
+			rf->max_val = lrfs.max_val;
+		rf->total_rows += lrfs.rows;
+		SpinLockRelease(&rf->mutex);
+	}
 }
 
 static void
@@ -222,6 +228,15 @@ FinalizeRuntimeFilter(HashJoinRuntimeFilter *rf)
 	                    rf->total_rows <= static_cast<uint64_t>(rf->num_words) * 24u) ? 1 : 0;
 	pg_write_barrier();
 	pg_atomic_write_u32(&rf->ready, 1u);
+}
+
+static void
+FinalizeAllRuntimeFilters(HashJoinGlobalSinkState &global)
+{
+	for (uint8_t rfi = 0;
+	     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
+	     ++rfi)
+		FinalizeRuntimeFilter(global.runtime_filters[rfi]);
 }
 
 static const TupleDataLayout *
@@ -315,15 +330,26 @@ ResolveBufferState(const ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
 }
 
+static buffer::YaapSpillStore *
+EnsureLocalSpillStore(ExecCtx &ctx, HashJoinLocalSinkState &local)
+{
+	if (ctx.control == nullptr)
+		return nullptr;
+	if (!local.spill_store)
+	{
+		local.spill_store = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+		local.spill_store->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+	}
+	return local.spill_store.get();
+}
+
 static bool
 PartitionedHashJoinShouldSpill(buffer::YaapBufferSharedState *state)
 {
 	if (state == nullptr)
 		return false;
-	/* Reserve half of the query budget for finalize directories, probe chunks,
-	 * and sibling breakers without prematurely spilling medium radix builds. */
 	const uint64_t threshold = std::min<uint64_t>(state->soft_limit,
-		state->hard_limit / 2u);
+		(state->hard_limit * 5u) / 8u);
 	return buffer::YaapBufferResidentBytes(state) > threshold;
 }
 
@@ -401,7 +427,8 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 
 static void
 SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
-						const char *kind, bool force = false)
+						const char *kind, bool force = false,
+						buffer::YaapSpillStore *shared_spill = nullptr)
 {
 	if (ctx.control == nullptr || !tdc.active.IsValid())
 		return;
@@ -421,6 +448,16 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 	 * for half a segment is unsafe at the hard limit because one input chunk
 	 * may consume the remaining space and require two resident segments. */
 	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &tdc);
+	buffer::YaapSpillExtent extent{};
+	const buffer::YaapSegmentHandle handle{segment->arena_id,
+		segment->segment_id, segment->generation};
+	if (shared_spill != nullptr)
+	{
+		if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
+			tdc.arena_dp, shared_spill, &extent))
+			ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
+		return;
+	}
 	buffer::YaapSpillStore spill(ctx.mcxt);
 	char prefix[128];
 	std::snprintf(prefix, sizeof(prefix), "pg_yaap_hj_%u_%p_%u_%u_%s",
@@ -428,9 +465,6 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		segment->segment_id, segment->generation,
 		kind != nullptr ? kind : "data");
 	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-	buffer::YaapSpillExtent extent{};
-	const buffer::YaapSegmentHandle handle{segment->arena_id,
-		segment->segment_id, segment->generation};
 	if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
 		tdc.arena_dp, &spill, &extent))
 		ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
@@ -438,45 +472,66 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 
 static void
 SpillDirectHashJoinPublishedSegments(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
-									const char *kind, bool force = false)
+									const char *kind, bool force = false,
+									buffer::YaapSpillStore *shared_spill = nullptr)
 {
 	if (ctx.control == nullptr || !tdc.first.IsValid())
 		return;
 	auto *buffer_state = ResolveBufferState(ctx);
-	/* Q10 can consume the whole hard limit between soft-limit checks when a
-	 * wide build side keeps appending to one direct chain.  Cap resident
-	 * published segments as a second safety valve; active writers remain local
-	 * while older immutable segments are safely spillable. */
-	constexpr uint32_t kMaxResidentPublishedSegments = 32;
-	if (buffer_state == nullptr ||
-		(!force && !buffer::YaapBufferOverSoftLimit(buffer_state) &&
-		 tdc.segment_count <= kMaxResidentPublishedSegments))
+	if (buffer_state == nullptr)
+		return;
+	/* Cap resident published segments so wide rows cannot outrun soft-limit
+	 * checks, while scaling with memory budget to avoid spilling at 8 MB. */
+	const uint32_t max_resident_published = std::max<uint32_t>(
+		32u,
+		static_cast<uint32_t>(std::min<uint64_t>(
+			UINT32_MAX, (buffer_state->soft_limit / 4u) / (256u * 1024u))));
+	if (!force && !buffer::YaapBufferOverSoftLimit(buffer_state) &&
+		tdc.segment_count <= max_resident_published)
 		return;
 	auto *first = buffer::YaapSharedSegmentResolve(ctx.dsa, tdc.arena_dp, tdc.first);
 	if (first == nullptr)
 		return;
-	for (dsa_pointer dp = first->self_dp; DsaPointerIsValid(dp);)
+	(void) kind;
+	dsa_pointer start_dp = DsaPointerIsValid(tdc.spill_cursor_dp)
+		? tdc.spill_cursor_dp : first->self_dp;
+	std::unique_ptr<buffer::YaapSpillStore> fallback_spill;
+	buffer::YaapSpillStore *spill_ptr = shared_spill;
+	for (dsa_pointer dp = start_dp; DsaPointerIsValid(dp);)
 	{
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 			dsa_get_address(ctx.dsa, dp));
 		if (segment == nullptr)
 			return;
 		const dsa_pointer next = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		{
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			char prefix[128];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_hj_%p_%u_%u_%s",
-				static_cast<void *>(&tdc), segment->segment_id, segment->generation,
-				kind != nullptr ? kind : "data");
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+			if (spill_ptr == nullptr)
+			{
+				fallback_spill = std::make_unique<buffer::YaapSpillStore>(ctx.mcxt);
+				fallback_spill->AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+				spill_ptr = fallback_spill.get();
+			}
 			buffer::YaapSpillExtent extent{};
 			const buffer::YaapSegmentHandle handle{segment->arena_id,
 				segment->segment_id, segment->generation};
 			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-				tdc.arena_dp, &spill, &extent))
+				tdc.arena_dp, spill_ptr, &extent))
+			{
+				tdc.spill_cursor_dp = dp;
 				return;
+			}
+			tdc.spill_cursor_dp = DsaPointerIsValid(next) ? next : dp;
+		}
+		else if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		{
+			tdc.spill_cursor_dp = dp;
+			break;
+		}
+		else
+		{
+			tdc.spill_cursor_dp = DsaPointerIsValid(next) ? next : dp;
 		}
 		dp = next;
 	}
@@ -1440,6 +1495,177 @@ ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
 	return static_cast<HashJoinFilterInputDesc *>(dsa_get_address(dsa, dp));
 }
 
+struct SimpleJoinFilterInputRef {
+	HashJoinFilterInputDesc input{};
+	const TdcColumnDesc *right_col = nullptr;
+	uint16_t right_col_idx = UINT16_MAX;
+};
+
+struct SimpleJoinFilterSpec {
+	bool valid = false;
+	bool is_int64 = false;
+	yaap::core::CmpKind cmp_op = yaap::core::CmpKind::EQ;
+	const TupleDataLayout *build_layout = nullptr;
+	SimpleJoinFilterInputRef left;
+	SimpleJoinFilterInputRef right;
+};
+
+static inline bool
+IsSimpleJoinFilterInput(const HashJoinFilterInputDesc &input, bool want_int64)
+{
+	if (input.source_phys != input.storage_phys || input.is_decimal() || input.source_is_decimal())
+		return false;
+	const yaap::core::PhysicalType bank = yaap::core::CanonicalBankType(input.storage_phys);
+	return want_int64 ? (bank == yaap::core::PhysicalType::INT64)
+	                  : (bank == yaap::core::PhysicalType::INT32);
+}
+
+static bool
+TryBuildSimpleJoinFilterSpec(const yaap::core::ExprProgram &prog,
+							   const HashJoinFilterInputDesc *inputs,
+							   uint16_t n_inputs,
+							   const TupleDataLayout *build_layout,
+							   SimpleJoinFilterSpec &out)
+{
+	out = {};
+	if (inputs == nullptr || build_layout == nullptr ||
+		prog.exprs.size() != 1 || prog.steps.size() != 1)
+		return false;
+
+	const yaap::core::BoundExprDesc &expr = prog.exprs[0];
+	const yaap::core::SerializedExprStep &step = prog.steps[0];
+	if (expr.first_step_idx != 0 || expr.n_steps != 1 ||
+		step.kind != yaap::core::StepKind::CALL_SCALAR ||
+		step.n_args != 2 ||
+		step.out.slot != expr.output_slot ||
+		step.func_binding_idx >= prog.func_bindings.size())
+		return false;
+
+	const yaap::core::SerializedFunctionBinding &fb = prog.func_bindings[step.func_binding_idx];
+	if (fb.provider != yaap::core::FunctionProviderKind::NATIVE)
+		return false;
+	bool is_int64 = false;
+	if (fb.native_kernel_id == yaap::core::NativeKernelId::kCmpI64)
+		is_int64 = true;
+	else if (fb.native_kernel_id != yaap::core::NativeKernelId::kCmpI32)
+		return false;
+
+	const yaap::core::KernelBindData &bd =
+		(step.bind_data.kind == yaap::core::BindDataKind::CMP) ? step.bind_data : fb.bind_data;
+	if (bd.kind != yaap::core::BindDataKind::CMP)
+		return false;
+	const yaap::core::CmpKind cmp = static_cast<yaap::core::CmpKind>(bd.sub_op);
+	if (cmp != yaap::core::CmpKind::EQ && cmp != yaap::core::CmpKind::NE &&
+		cmp != yaap::core::CmpKind::LT && cmp != yaap::core::CmpKind::LE &&
+		cmp != yaap::core::CmpKind::GT && cmp != yaap::core::CmpKind::GE)
+		return false;
+
+	const uint8_t lslot = step.inline_args[0].slot;
+	const uint8_t rslot = step.inline_args[1].slot;
+	if (lslot >= n_inputs || rslot >= n_inputs ||
+		inputs[lslot].side == inputs[rslot].side)
+		return false;
+
+	const HashJoinFilterInputDesc &left_input = inputs[lslot];
+	const HashJoinFilterInputDesc &right_input = inputs[rslot];
+	if (!IsSimpleJoinFilterInput(left_input, is_int64) ||
+		!IsSimpleJoinFilterInput(right_input, is_int64))
+		return false;
+	if ((left_input.is_decimal() || right_input.is_decimal()) &&
+		(!left_input.is_decimal() || !right_input.is_decimal() ||
+		 left_input.numeric_scale != right_input.numeric_scale))
+		return false;
+
+	out.is_int64 = is_int64;
+	out.cmp_op = cmp;
+	out.left.input = left_input;
+	out.right.input = right_input;
+	if (left_input.side == HashJoinOutputSide::RIGHT)
+	{
+		out.left.right_col = FindRightColumnBySlotAndKind(build_layout,
+			left_input.input_chunk_slot,
+			left_input.source_phys,
+			&out.left.right_col_idx);
+		if (out.left.right_col == nullptr)
+			return false;
+	}
+	if (right_input.side == HashJoinOutputSide::RIGHT)
+	{
+		out.right.right_col = FindRightColumnBySlotAndKind(build_layout,
+			right_input.input_chunk_slot,
+			right_input.source_phys,
+			&out.right.right_col_idx);
+		if (out.right.right_col == nullptr)
+			return false;
+	}
+	out.build_layout = build_layout;
+	out.valid = true;
+	return true;
+}
+
+static inline int64_t
+ReadSimpleJoinFilterScalar(const SimpleJoinFilterInputRef &ref,
+						   bool is_int64,
+						   const PipelineChunk &probe_chunk,
+						   uint16_t probe_row_idx,
+						   const uint8_t *build_row)
+{
+	if (ref.input.side == HashJoinOutputSide::LEFT)
+		return is_int64
+			? probe_chunk.get_int64(ref.input.input_chunk_slot, probe_row_idx)
+			: static_cast<int64_t>(probe_chunk.get_int32(ref.input.input_chunk_slot, probe_row_idx));
+	if (build_row == nullptr || ref.right_col == nullptr)
+		elog(ERROR, "pg_yaap: simple hash join filter build input missing");
+	if (is_int64)
+	{
+		int64_t v = 0;
+		std::memcpy(&v, build_row + ref.right_col->offset, sizeof(v));
+		return v;
+	}
+	int32_t v = 0;
+	std::memcpy(&v, build_row + ref.right_col->offset, sizeof(v));
+	return static_cast<int64_t>(v);
+}
+
+static inline bool
+EvaluateSimpleJoinFilter(const SimpleJoinFilterSpec &spec,
+						 const PipelineChunk &probe_chunk,
+						 uint16_t probe_row_idx,
+						 const uint8_t *build_row)
+{
+	if (!spec.valid)
+		return false;
+	if (spec.left.input.side == HashJoinOutputSide::LEFT &&
+		probe_chunk.is_null(spec.left.input.input_chunk_slot, probe_row_idx))
+		return false;
+	if (spec.right.input.side == HashJoinOutputSide::LEFT &&
+		probe_chunk.is_null(spec.right.input.input_chunk_slot, probe_row_idx))
+		return false;
+	if (spec.left.input.side == HashJoinOutputSide::RIGHT &&
+		spec.build_layout != nullptr && spec.build_layout->validity_width > 0 &&
+		spec.left.right_col_idx != UINT16_MAX &&
+		(build_row == nullptr ||
+		 TupleDataLayoutColumnIsNull(spec.build_layout, build_row, spec.left.right_col_idx)))
+		return false;
+	if (spec.right.input.side == HashJoinOutputSide::RIGHT &&
+		spec.build_layout != nullptr && spec.build_layout->validity_width > 0 &&
+		spec.right.right_col_idx != UINT16_MAX &&
+		(build_row == nullptr ||
+		 TupleDataLayoutColumnIsNull(spec.build_layout, build_row, spec.right.right_col_idx)))
+		return false;
+	const int64_t l = ReadSimpleJoinFilterScalar(spec.left, spec.is_int64, probe_chunk, probe_row_idx, build_row);
+	const int64_t r = ReadSimpleJoinFilterScalar(spec.right, spec.is_int64, probe_chunk, probe_row_idx, build_row);
+	switch (spec.cmp_op)
+	{
+		case yaap::core::CmpKind::LE: return l <= r;
+		case yaap::core::CmpKind::LT: return l <  r;
+		case yaap::core::CmpKind::EQ: return l == r;
+		case yaap::core::CmpKind::GE: return l >= r;
+		case yaap::core::CmpKind::GT: return l >  r;
+		case yaap::core::CmpKind::NE: return l != r;
+		default:                      return false;
+	}
+}
 static inline void
 PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 			       uint16_t n_inputs,
@@ -1649,6 +1875,7 @@ public:
 	HashJoinProbeCursorState cursor;
 	HashJoinFastProbeState fast_probe;
 	ExprEvalScratchState filter_eval{};
+	SimpleJoinFilterSpec simple_spec{};
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk;
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_order{};
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> probe_hashes{};
@@ -1772,9 +1999,33 @@ InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
 		elog(ERROR, "pg_yaap: hash join output state metadata is incomplete");
+	const uint16_t resolved_n_filter_inputs = (join.n_filter_inputs() > 0)
+		? join.n_filter_inputs()
+		: (join.desc() != nullptr ? join.desc()->body.hash_join.n_filter_inputs : 0);
+	bool allow_simple_filter = false;
+	if (filter_program_desc.n_exprs > 0 && !state.filter_eval.initialized)
+	{
+		const yaap::core::ExprProgram prog =
+			DeserializeExprProgram(ctx.dsa, filter_program_desc);
+		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		state.filter_eval.Init(parent, prog);
+		state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
+		if (resolved_n_filter_inputs > 0)
+		{
+			const auto *f_inputs = ResolveFilterInputs(ctx.dsa, DsaPointerIsValid(join.filter_inputs_dp())
+				? join.filter_inputs_dp()
+				: (join.desc() != nullptr ? join.desc()->body.hash_join.filter_inputs : InvalidDsaPointer));
+			allow_simple_filter = TryBuildSimpleJoinFilterSpec(
+				prog, f_inputs, resolved_n_filter_inputs, build_row_layout, state.simple_spec);
+		}
+	}
+	else if (state.filter_eval.initialized)
+	{
+		allow_simple_filter = state.simple_spec.valid;
+	}
 	InitializeHashJoinFastProbeState(state.fast_probe, output_columns, output_count,
 		build_row_layout, probe_layout, build_key_layout, join_mode,
-		filter_program_desc.n_exprs > 0);
+		filter_program_desc.n_exprs > 0, allow_simple_filter);
 }
 
 } // namespace
@@ -1909,11 +2160,13 @@ PhysicalHashJoin::shared_payload_dp() const
 void
 PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	const dsa_pointer rf_dp = DsaPointerIsValid(runtime_filter_dp_)
-		? runtime_filter_dp_
-		: (desc_ != nullptr ? desc_->body.hash_join.runtime_filter : InvalidDsaPointer);
-	if (auto *rf = ResolveRuntimeFilter(ctx.dsa, rf_dp); rf != nullptr)
-		InitializeRuntimeFilterStorage(ctx, rf);
+	const uint8_t n_rf = n_runtime_filters();
+	for (uint8_t rfi = 0; rfi < n_rf && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS; ++rfi)
+	{
+		const dsa_pointer rf_dp = runtime_filter_dp(rfi);
+		if (auto *rf = ResolveRuntimeFilter(ctx.dsa, rf_dp); rf != nullptr)
+			InitializeRuntimeFilterStorage(ctx, rf);
+	}
 
 	dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
 	dsa_pointer build_key_layout_dp = right_key_layout_dp_;
@@ -1956,10 +2209,10 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.shared_payload_dp = payload_dp;
 	init_state.payload = payload;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
+	const uint32_t eff_max_rows = max_rows_ > 0 ? max_rows_
+		: (desc_ != nullptr ? desc_->body.hash_join.max_rows : 0);
 	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
-		build_key_layout, build_layout, max_rows_);
-	payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
-		payload->local_state_slot_count, max_rows_, selected_arena_dp);
+		build_key_layout, build_layout, eff_max_rows);
 	const HashJoinMatchMode join_mode = desc_ != nullptr
 		? desc_->body.hash_join.join_mode : join_mode_;
 	/* The worker has no planner-local probe_stage_. Its aliases retain the
@@ -1968,6 +2221,8 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
 			return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
 		});
+	payload->build_partition_count = HashJoinChoosePartitionCount(
+		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
 		payload->build_partition_count < 2)
 		payload->build_partition_count = 2;
@@ -2028,8 +2283,8 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		global_row_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(build_layout,
 		global_row_capacity);
-	payload->direct_segmented_build = CanUseDirectSegmentedHashJoin(ctx, init_state,
-		selected_arena_dp, max_rows_);
+	payload->direct_segmented_build =
+		CanUseDirectSegmentedHashJoin(ctx, init_state, selected_arena_dp, eff_max_rows);
 	payload->partition_probe_mode = has_partition_probe &&
 		payload->direct_segmented_build && payload->build_partition_count > 1;
 	if (pg_yaap_trace_execution_path)
@@ -2118,10 +2373,14 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 	state->output_columns_dp = output_columns_dp_;
 	state->build_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
-	state->runtime_filter_dp = DsaPointerIsValid(runtime_filter_dp_)
-		? runtime_filter_dp_
-		: (desc_ != nullptr ? desc_->body.hash_join.runtime_filter : InvalidDsaPointer);
-	state->runtime_filter = ResolveRuntimeFilter(ctx.dsa, state->runtime_filter_dp);
+	const uint8_t n_rf = n_runtime_filters();
+	state->n_runtime_filters = n_rf;
+	for (uint8_t rfi = 0; rfi < n_rf && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS; ++rfi)
+	{
+		state->runtime_filter_dps[rfi] = runtime_filter_dp(rfi);
+		state->runtime_filter_key_idx[rfi] = runtime_filter_key_idx(rfi);
+		state->runtime_filters[rfi] = ResolveRuntimeFilter(ctx.dsa, state->runtime_filter_dps[rfi]);
+	}
 	if (!DsaPointerIsValid(state->probe_key_layout_dp) && desc_ != nullptr)
 		state->probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
 	if (!DsaPointerIsValid(state->build_key_layout_dp) && desc_ != nullptr)
@@ -2392,54 +2651,81 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 	}
 	if (chunk_has_null_key)
 		(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
-	if (global.runtime_filter != nullptr && local.build_key_layout->column_count > 0)
+	if (global.n_runtime_filters > 0 && local.build_key_layout != nullptr)
 	{
-		auto *rf = global.runtime_filter;
-		const auto &kcol = local.build_key_layout->columns[0];
-		const uint16_t slot = kcol.src_col_idx;
-		const auto *vm = in.validity_masks.try_get(slot);
-		const bool has_nulls = (vm != nullptr && !vm->all_valid);
-		auto *words = DsaPointerIsValid(rf->words_dp)
-			? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
-			: nullptr;
-		const uint32_t wmask = rf->word_mask;
-		int64_t lmin = local.rf_min;
-		int64_t lmax = local.rf_max;
-		uint64_t lrows = local.rf_rows;
-		auto insert_rf = [&](int64_t v) {
-			if (v < lmin) lmin = v;
-			if (v > lmax) lmax = v;
-			++lrows;
-			if (words != nullptr)
-			{
-				const uint64_t h = RuntimeFilterHashKey(v);
-				const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
-				const uint64_t mask = RuntimeFilterWordMask(h);
-				if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
-					(void) pg_atomic_fetch_or_u64(&words[idx], mask);
-			}
-		};
-		auto insert_rf_col = [&](const auto *vals) {
-			for (uint16_t s = 0; s < logical_n; ++s)
-			{
-				const uint16_t r = in.physical_row(s);
-				if (has_nulls && vm->row_is_null(r))
-					continue;
-				insert_rf(static_cast<int64_t>(vals[r]));
-			}
-		};
-		switch (kcol.kind)
+		for (uint8_t rfi = 0;
+		     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
+		     ++rfi)
 		{
-			case TdcColumnKind::UINT8:  insert_rf_col(in.uint8_columns[slot]); break;
-			case TdcColumnKind::INT16:  insert_rf_col(in.int16_columns[slot]); break;
-			case TdcColumnKind::INT32:  insert_rf_col(in.int32_columns[slot]); break;
-			case TdcColumnKind::UINT32: insert_rf_col(in.uint32_columns[slot]); break;
-			case TdcColumnKind::INT64:  insert_rf_col(in.int64_columns[slot]); break;
-			default: break;
+			auto *rf = global.runtime_filters[rfi];
+			const uint8_t kidx = global.runtime_filter_key_idx[rfi];
+			if (rf == nullptr || kidx >= local.build_key_layout->column_count)
+				continue;
+			const auto &kcol = local.build_key_layout->columns[kidx];
+			const uint16_t slot = kcol.src_col_idx;
+			if (slot >= kDataChunkMaxSlots)
+				continue;
+			const bool encoded = in.is_constant(slot) || in.has_any_dictionary_on_slot(slot);
+			const auto *vm = encoded ? nullptr : in.validity_masks.try_get(slot);
+			const bool has_nulls = !encoded && (vm != nullptr && !vm->all_valid);
+			auto *words = DsaPointerIsValid(rf->words_dp)
+				? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
+				: nullptr;
+			const uint32_t wmask = rf->word_mask;
+			auto &lrfs = local.rf_states[rfi];
+			int64_t lmin = lrfs.min_val;
+			int64_t lmax = lrfs.max_val;
+			uint64_t lrows = lrfs.rows;
+			auto insert_rf = [&](int64_t v) {
+				if (v < lmin) lmin = v;
+				if (v > lmax) lmax = v;
+				++lrows;
+				if (words != nullptr)
+				{
+					const uint64_t h = RuntimeFilterHashKey(v);
+					const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
+					const uint64_t mask = RuntimeFilterWordMask(h);
+					if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
+						(void) pg_atomic_fetch_or_u64(&words[idx], mask);
+				}
+			};
+			auto insert_rf_col = [&](const auto *vals, auto &&getter) {
+				for (uint16_t s = 0; s < logical_n; ++s)
+				{
+					const uint16_t r = in.physical_row(s);
+					if (encoded ? in.is_null(slot, r) : (has_nulls && vm->row_is_null(r)))
+						continue;
+					insert_rf(static_cast<int64_t>(encoded ? getter(slot, r) : vals[r]));
+				}
+			};
+			switch (kcol.kind)
+			{
+				case TdcColumnKind::UINT8:
+					insert_rf_col(encoded ? nullptr : in.uint8_columns[slot],
+						[&](uint8_t cs, uint16_t cr) { return in.get_uint8(cs, cr); });
+					break;
+				case TdcColumnKind::INT16:
+					insert_rf_col(encoded ? nullptr : in.int16_columns[slot],
+						[&](uint8_t cs, uint16_t cr) { return in.get_int16(cs, cr); });
+					break;
+				case TdcColumnKind::INT32:
+					insert_rf_col(encoded ? nullptr : in.int32_columns[slot],
+						[&](uint8_t cs, uint16_t cr) { return in.get_int32(cs, cr); });
+					break;
+				case TdcColumnKind::UINT32:
+					insert_rf_col(encoded ? nullptr : in.uint32_columns[slot],
+						[&](uint8_t cs, uint16_t cr) { return in.get_uint32(cs, cr); });
+					break;
+				case TdcColumnKind::INT64:
+					insert_rf_col(encoded ? nullptr : in.int64_columns[slot],
+						[&](uint8_t cs, uint16_t cr) { return in.get_int64(cs, cr); });
+					break;
+				default: break;
+			}
+			lrfs.min_val = lmin;
+			lrfs.max_val = lmax;
+			lrfs.rows = lrows;
 		}
-		local.rf_min = lmin;
-		local.rf_max = lmax;
-		local.rf_rows = lrows;
 	}
 	if (global.payload->direct_segmented_build)
 	{
@@ -2459,36 +2745,41 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			if ((local.spill_scan_ticks++ % 8u) == 0u &&
 				PartitionedHashJoinShouldSpill(buffer_state))
 			{
-				const bool over_soft = buffer::YaapBufferOverSoftLimit(buffer_state);
+				buffer::YaapSpillStore *local_spill = EnsureLocalSpillStore(ctx, local);
+				const bool hard_pressure =
+					buffer::YaapBufferResidentBytes(buffer_state) >=
+					(buffer_state->hard_limit * 3u) / 4u;
 				for (uint32_t part_idx = 0; part_idx < global.payload->build_partition_count; ++part_idx)
 				{
 					auto spill_writer = [&](buffer::YaapSegmentedTdc &writer,
 											const char *kind)
 					{
-						if (!writer.active.IsValid())
-							return;
-						auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
-							writer.arena_dp, writer.active);
-						if (segment != nullptr && pg_atomic_read_u32(&segment->state) ==
-							static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+						if (writer.active.IsValid())
 						{
-							auto *store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
-								segment->payload_dp));
-							if (store != nullptr)
+							auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
+								writer.arena_dp, writer.active);
+							if (segment != nullptr && pg_atomic_read_u32(&segment->state) ==
+								static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 							{
-								const uint32_t row_count = pg_atomic_read_u32(&store->row_count);
-								const uint32_t row_capacity = store->row_capacity;
-								const bool spill_tail = over_soft
-									? (row_count + PIPELINE_DEFAULT_CHUNK_SIZE >= row_capacity ||
-									   row_count * 2u >= row_capacity)
-									: (row_count * 4u >= row_capacity * 3u &&
-									   row_count + std::min<uint32_t>(PIPELINE_DEFAULT_CHUNK_SIZE,
-										   std::max<uint32_t>(1u, row_capacity / 4u)) >= row_capacity);
-								if (spill_tail)
-									SpillDirectHashJoinTail(ctx, writer, kind, true);
+								auto *store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
+									segment->payload_dp));
+								if (store != nullptr)
+								{
+									const uint32_t row_count = pg_atomic_read_u32(&store->row_count);
+									const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
+									const bool half_full =
+										(store->row_capacity > 0 &&
+										 row_count >= std::max<uint32_t>(1u, store->row_capacity / 2u)) ||
+										(store->heap_capacity > 0 && heap_used >= store->heap_capacity / 2u);
+									const bool hard_pressure_partial = hard_pressure &&
+										(row_count >= std::max<uint32_t>(1u, store->row_capacity / 8u) ||
+										 (store->heap_capacity > 0 && heap_used >= store->heap_capacity / 8u));
+									if (half_full || hard_pressure_partial)
+										SpillDirectHashJoinTail(ctx, writer, kind, true, local_spill);
+								}
 							}
 						}
-						SpillDirectHashJoinPublishedSegments(ctx, writer, kind, true);
+						SpillDirectHashJoinPublishedSegments(ctx, writer, kind, true, local_spill);
 					};
 					spill_writer(local.partition_key_segmented[part_idx], "key");
 					if (!global.payload->build_rows_use_keys)
@@ -2586,14 +2877,24 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		auto *buffer_state = ResolveBufferState(ctx);
 		if (buffer_state == nullptr)
 			elog(ERROR, "pg_yaap: direct segmented hash join buffer state missing");
-		SpillDirectHashJoinTail(ctx, local.key_segmented, "key");
+		buffer::YaapSpillStore *local_spill = nullptr;
+		const uint32_t max_resident_published = std::max<uint32_t>(
+			32u,
+			static_cast<uint32_t>(std::min<uint64_t>(
+				UINT32_MAX, (buffer_state->soft_limit / 4u) / (256u * 1024u))));
+		if (buffer::YaapBufferOverSoftLimit(buffer_state) ||
+			local.key_segmented.segment_count > max_resident_published ||
+			(!global.payload->build_rows_use_keys &&
+			 local.row_segmented.segment_count > max_resident_published))
+			local_spill = EnsureLocalSpillStore(ctx, local);
+		SpillDirectHashJoinTail(ctx, local.key_segmented, "key", false, local_spill);
 		if (!global.payload->build_rows_use_keys)
-			SpillDirectHashJoinTail(ctx, local.row_segmented, "row");
+			SpillDirectHashJoinTail(ctx, local.row_segmented, "row", false, local_spill);
 		/* Bound the resident build window at one input chunk.  Keeping dozens
 		 * of published segments resident defeats eviction for wide Q10 rows. */
-		SpillDirectHashJoinPublishedSegments(ctx, local.key_segmented, "key");
+		SpillDirectHashJoinPublishedSegments(ctx, local.key_segmented, "key", false, local_spill);
 		if (!global.payload->build_rows_use_keys)
-			SpillDirectHashJoinPublishedSegments(ctx, local.row_segmented, "row");
+			SpillDirectHashJoinPublishedSegments(ctx, local.row_segmented, "row", false, local_spill);
 		for (uint16_t s = 0; s < logical_n; ++s)
 		{
 			const uint16_t row_idx = in.physical_row(s);
@@ -2764,7 +3065,8 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				part.build_key_segment_desc_dp = AppendOrPublishSegmentedDesc(
 					ctx.dsa, part.build_key_segment_desc_dp, key_writer);
 				if (PartitionedHashJoinShouldSpill(ResolveBufferState(ctx)))
-					SpillDirectHashJoinPublishedSegments(ctx, key_writer, "radix-key", true);
+					SpillDirectHashJoinPublishedSegments(ctx, key_writer, "radix-key", true,
+						EnsureLocalSpillStore(ctx, local));
 			}
 			if (global.payload->build_rows_use_keys)
 			{
@@ -2780,7 +3082,8 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					part.build_row_segment_desc_dp = AppendOrPublishSegmentedDesc(
 						ctx.dsa, part.build_row_segment_desc_dp, row_writer);
 					if (PartitionedHashJoinShouldSpill(ResolveBufferState(ctx)))
-						SpillDirectHashJoinPublishedSegments(ctx, row_writer, "radix-payload", true);
+						SpillDirectHashJoinPublishedSegments(ctx, row_writer, "radix-payload", true,
+							EnsureLocalSpillStore(ctx, local));
 				}
 			}
 			if (global.payload->partition_probe_mode && DsaPointerIsValid(part.build_key_segment_desc_dp))
@@ -2800,6 +3103,8 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					&static_cast<buffer::YaapSegmentRowRefTable *>(
 						dsa_get_address(ctx.dsa, part.build_key_refs_dp))->count);
 		}
+		if (local.spill_store)
+			local.spill_store->Close();
 		registry[ExecutionTaskSlot(ctx)].partition_state_dp = local.partition_state_dp;
 		return SinkCombineResultType::FINISHED;
 	}
@@ -2944,6 +3249,8 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		entry.build_key_refs_dp = local.key_refs_dp;
 		entry.build_row_refs_dp = global.payload->build_rows_use_keys
 			? local.key_refs_dp : local.row_refs_dp;
+		if (local.spill_store)
+			local.spill_store->Close();
 		/* Each producer owns its registry slot. Finalize merges only after all
 		 * producers have published, avoiding allocation while holding a spinlock. */
 		return SinkCombineResultType::FINISHED;
@@ -3225,7 +3532,7 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 		payload->segmented_row_count = static_cast<uint32_t>(total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
-		FinalizeRuntimeFilter(global.runtime_filter);
+		FinalizeAllRuntimeFilters(global);
 		payload->finalized = true;
 		global.finalized = true;
 	}
@@ -3256,7 +3563,7 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			global.payload->segmented_row_count = static_cast<uint32_t>(rows);
 			global.payload->segmented_build = true;
 			global.payload->combined = true;
-			FinalizeRuntimeFilter(global.runtime_filter);
+			FinalizeAllRuntimeFilters(global);
 			global.payload->finalized = true;
 			global.finalized = true;
 			return SinkFinalizeType::READY;
@@ -3264,7 +3571,7 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		/* Partition directories were built by worker FINALIZE tasks. */
 		if (!global.payload->finalized)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join finalized on the leader before its workers");
-		FinalizeRuntimeFilter(global.runtime_filter);
+		FinalizeAllRuntimeFilters(global);
 		global.finalized = true;
 		return SinkFinalizeType::READY;
 	}
@@ -3318,7 +3625,7 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				rows->finalized = true;
 		}
 		global.payload->combined = true;
-		FinalizeRuntimeFilter(global.runtime_filter);
+		FinalizeAllRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
 		return SinkFinalizeType::READY;
@@ -3475,7 +3782,7 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			window.Release();
 		}
 		global.payload->combined = true;
-		FinalizeRuntimeFilter(global.runtime_filter);
+		FinalizeAllRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
 		return SinkFinalizeType::READY;
@@ -3586,7 +3893,7 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.build_keys->finalized = true;
 	if (global.build_rows != nullptr)
 		global.build_rows->finalized = true;
-	FinalizeRuntimeFilter(global.runtime_filter);
+	FinalizeAllRuntimeFilters(global);
 	global.payload->finalized = true;
 	global.finalized = true;
 	return SinkFinalizeType::READY;
@@ -3807,6 +4114,99 @@ PhysicalHashJoin::EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_
 }
 
 void
+PhysicalHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
+				       uint32_t &cursor, uint32_t end,
+				       OperatorState &state, PipelineChunk &out)
+{
+	if (cursor >= end || out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+		return;
+	auto &join_state = static_cast<HashJoinOperatorState &>(state);
+	const HashJoinMatchMode mode = desc_ != nullptr ? desc_->body.hash_join.join_mode : join_mode_;
+	if (join_state.batch_dp != batch_dp || join_state.cached_batch_dp != batch_dp ||
+		join_state.cached_batch == nullptr)
+	{
+		join_state.batch_dp = batch_dp;
+		RefreshCachedBatchView(ctx.dsa, join_state, mode);
+	}
+	if (!join_state.fast_probe.initialized)
+		InitializeHashJoinOutputState(ctx, *this, join_state, mode);
+
+	const HashJoinBatch *const batch = join_state.cached_batch;
+	const pg_atomic_uint32 *const words = join_state.cached_matched_bitmap;
+	const HashJoinBatchRowRef *const refs = join_state.cached_row_refs;
+	if (batch == nullptr || words == nullptr || refs == nullptr || end > batch->row_count)
+		elog(ERROR, "pg_yaap: invalid build-output hash join drain state");
+
+	const uint16_t room = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+	const TupleDataCollection *staged_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const uint8_t *staged_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint16_t staged = 0;
+
+	const bool want_matched = (mode == HashJoinMatchMode::BUILD_SEMI);
+	while (cursor < end && staged < room)
+	{
+		if ((cursor & 31u) == 0 && cursor + 32u <= end)
+		{
+			const uint32_t raw_word = pg_atomic_read_u32(
+				const_cast<pg_atomic_uint32 *>(&words[cursor >> 5]));
+			uint32_t emit_mask = want_matched ? raw_word : ~raw_word;
+			if (emit_mask == 0)
+			{
+				cursor += 32u;
+				continue;
+			}
+			const uint32_t word_base = cursor;
+			if (emit_mask == UINT32_MAX && static_cast<uint32_t>(room - staged) >= 32u)
+			{
+				for (uint32_t b = 0; b < 32u; ++b)
+				{
+					TupleDataCollection *store = nullptr;
+					staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, word_base + b, &store);
+					staged_tdcs[staged] = store;
+					++staged;
+				}
+				cursor += 32u;
+				continue;
+			}
+			while (emit_mask != 0 && staged < room)
+			{
+				const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(emit_mask));
+				const uint32_t ridx = word_base + bit;
+				emit_mask &= (emit_mask - 1u);
+				TupleDataCollection *store = nullptr;
+				staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, ridx, &store);
+				staged_tdcs[staged] = store;
+				++staged;
+				cursor = ridx + 1u;
+			}
+			if (emit_mask == 0)
+				cursor = word_base + 32u;
+			continue;
+		}
+		const uint32_t ridx = cursor++;
+		const uint32_t word = pg_atomic_read_u32(
+			const_cast<pg_atomic_uint32 *>(&words[ridx >> 5]));
+		const bool matched = (word & (UINT32_C(1) << (ridx & 31u))) != 0;
+		if (HashJoinEmitsBuildMatch(mode, matched))
+		{
+			TupleDataCollection *store = nullptr;
+			staged_rows[staged] = ResolveCachedBatchRow(join_state, refs, ridx, &store);
+			staged_tdcs[staged] = store;
+			++staged;
+		}
+	}
+
+	if (staged > 0)
+	{
+		CopyUnmatchedBuildRowsBatch(staged_tdcs, staged_rows,
+			join_state.fast_probe.resolved_output_columns.data(),
+			join_state.fast_probe.output_column_count,
+			out, out.count, staged);
+		out.count = static_cast<uint16_t>(out.count + staged);
+	}
+}
+
+void
 PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 {
 	dsa_pointer payload_dp = shared_payload_dp();
@@ -3822,17 +4222,18 @@ PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
 		return;
 
-	dsa_pointer rf_dp = DsaPointerIsValid(runtime_filter_dp_)
-		? runtime_filter_dp_
-		: (desc_ != nullptr ? desc_->body.hash_join.runtime_filter : InvalidDsaPointer);
-	if (auto *rf = ResolveRuntimeFilter(ctx.dsa, rf_dp); rf != nullptr)
+	const uint8_t n_rf = n_runtime_filters();
+	for (uint8_t rfi = 0; rfi < n_rf && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS; ++rfi)
 	{
-		if (DsaPointerIsValid(rf->words_dp))
+		if (auto *rf = ResolveRuntimeFilter(ctx.dsa, runtime_filter_dp(rfi)); rf != nullptr)
 		{
-			dsa_free(ctx.dsa, rf->words_dp);
-			rf->words_dp = InvalidDsaPointer;
+			if (DsaPointerIsValid(rf->words_dp))
+			{
+				dsa_free(ctx.dsa, rf->words_dp);
+				rf->words_dp = InvalidDsaPointer;
+			}
+			rf->bloom_usable = 0;
 		}
-		rf->bloom_usable = 0;
 	}
 
 	const uint64_t global_keys_bytes = EstimateTdcAllocBytes(ctx.dsa, payload->build_keys_dp);
@@ -4103,10 +4504,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		out.reset();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (in.has_any_dictionary())
-		in.materialize_dictionaries();
-	if (in.has_any_constant())
-		in.materialize_constants();
 	dsa_pointer payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr || !payload->finalized)
@@ -4183,6 +4580,36 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		elog(ERROR, "pg_yaap: hash join probe missing output column mapping");
 	if (n_filter_inputs > 0 && filter_inputs == nullptr)
 		elog(ERROR, "pg_yaap: hash join probe missing residual join filter metadata");
+	if (in.has_any_dictionary() || in.has_any_constant())
+	{
+		for (uint16_t k = 0; k < probe_layout->column_count; ++k)
+		{
+			const uint8_t ks = static_cast<uint8_t>(probe_layout->columns[k].src_col_idx);
+			if (ks < kDataChunkMaxSlots)
+			{
+				if (in.has_any_dictionary_on_slot(ks))
+					in.materialize_dictionary_slot(ks, in.count);
+				if (in.is_constant(ks))
+					in.materialize_constant_slot(ks, in.count);
+			}
+		}
+		if (filter_program_desc.n_exprs > 0 && filter_inputs != nullptr)
+		{
+			for (uint16_t fi = 0; fi < n_filter_inputs; ++fi)
+			{
+				if (filter_inputs[fi].side != HashJoinOutputSide::LEFT)
+					continue;
+				const uint8_t fs = filter_inputs[fi].input_chunk_slot;
+				if (fs < kDataChunkMaxSlots)
+				{
+					if (in.has_any_dictionary_on_slot(fs))
+						in.materialize_dictionary_slot(fs, in.count);
+					if (in.is_constant(fs))
+						in.materialize_constant_slot(fs, in.count);
+				}
+			}
+		}
+	}
 	if (batch == nullptr && !partitioned_build && (!DsaPointerIsValid(payload->hash_table_dp) ||
 		!DsaPointerIsValid(payload->hash_links_dp) ||
 		!DsaPointerIsValid(payload->hash_salts_dp)))
@@ -4318,14 +4745,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool needs_build_row =
 		(has_join_filter && n_filter_inputs > 0) ||
 		OutputColumnsReferenceRight(output_columns, output_column_count);
-	if (has_join_filter && !op_state.filter_eval.initialized)
-	{
-		const yaap::core::ExprProgram prog =
-			DeserializeExprProgram(ctx.dsa, filter_program_desc);
-		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
-		op_state.filter_eval.Init(parent, prog);
-		op_state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
-	}
 	out.reset();
 	uint32_t matched_rows = 0;
 
@@ -4358,7 +4777,36 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		return build_matched_bitmap != nullptr &&
 			(pg_atomic_read_u32(&build_matched_bitmap[r >> 5]) & (UINT32_C(1) << (r & 31u))) != 0;
 	};
-	if (batch != nullptr && !null_keys_match && !has_join_filter && op_state.fast_probe.fast_batch_enabled &&
+	HashJoinSimpleBatchFilter simple_batch_filter{};
+	if (op_state.simple_spec.valid)
+	{
+		simple_batch_filter.active = true;
+		simple_batch_filter.is_int64 = op_state.simple_spec.is_int64;
+		simple_batch_filter.build_layout = build_row_layout;
+		if (op_state.simple_spec.left.input.side == HashJoinOutputSide::LEFT)
+		{
+			simple_batch_filter.probe_slot = op_state.simple_spec.left.input.input_chunk_slot;
+			simple_batch_filter.build_col_offset = op_state.simple_spec.right.right_col->offset;
+			simple_batch_filter.build_col_idx = op_state.simple_spec.right.right_col_idx;
+			simple_batch_filter.cmp_op = op_state.simple_spec.cmp_op;
+		}
+		else
+		{
+			simple_batch_filter.probe_slot = op_state.simple_spec.right.input.input_chunk_slot;
+			simple_batch_filter.build_col_offset = op_state.simple_spec.left.right_col->offset;
+			simple_batch_filter.build_col_idx = op_state.simple_spec.left.right_col_idx;
+			switch (op_state.simple_spec.cmp_op)
+			{
+				case yaap::core::CmpKind::LT: simple_batch_filter.cmp_op = yaap::core::CmpKind::GT; break;
+				case yaap::core::CmpKind::LE: simple_batch_filter.cmp_op = yaap::core::CmpKind::GE; break;
+				case yaap::core::CmpKind::GT: simple_batch_filter.cmp_op = yaap::core::CmpKind::LT; break;
+				case yaap::core::CmpKind::GE: simple_batch_filter.cmp_op = yaap::core::CmpKind::LE; break;
+				default:                      simple_batch_filter.cmp_op = op_state.simple_spec.cmp_op; break;
+			}
+		}
+	}
+	if (batch != nullptr && !null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
+		op_state.fast_probe.fast_batch_enabled &&
 	    TryFastBatchHashJoinProbe(ctx,
 			op_state.fast_probe,
 			batch->row_count,
@@ -4380,7 +4828,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			in,
 			out,
 			op_state.cursor,
-			matched_rows))
+			matched_rows,
+			simple_batch_filter.active ? &simple_batch_filter : nullptr))
 	{
 		op_state.initialized = true;
 		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
@@ -4627,16 +5076,22 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						ereport(ERROR, (errmsg("pg_yaap: hash join segmented payload row unavailable")));
 					if (has_join_filter)
 					{
-						if (!EvaluateJoinFilter(ctx,
-								filter_inputs,
-								n_filter_inputs,
-								op_state.filter_eval,
-								in,
-								probe_row_idx,
-								build_row_layout,
-								build_row_tdc,
-								build_row,
-								*op_state.filter_chunk))
+						const bool passes = op_state.simple_spec.valid
+							? EvaluateSimpleJoinFilter(op_state.simple_spec,
+									in,
+									probe_row_idx,
+									build_row)
+							: EvaluateJoinFilter(ctx,
+									filter_inputs,
+									n_filter_inputs,
+									op_state.filter_eval,
+									in,
+									probe_row_idx,
+									build_row_layout,
+									build_row_tdc,
+									build_row,
+									*op_state.filter_chunk);
+						if (!passes)
 						{
 							continue;
 						}

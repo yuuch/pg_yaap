@@ -428,6 +428,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			auto *pg_stats = reinterpret_cast<Form_pg_statistic>(GETSTRUCT(tuple));
 			column.has_catalog_stats = true;
 			column.distinct.distinct_count = DistinctFromPG(pg_stats->stadistinct, base_cardinality);
+			column.base_distinct_count = column.distinct.distinct_count;
 			column.null_fraction = pg_stats->stanullfrac;
 
 			ExtractedStatsSlot mcv_slot;
@@ -485,6 +486,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		else
 		{
 			column.distinct.distinct_count = std::max<size_t>(1, base_cardinality == 0 ? 1 : base_cardinality);
+			column.base_distinct_count = column.distinct.distinct_count;
 		}
 
 		column.host_column_stats = pg;

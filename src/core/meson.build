@@ -26,6 +26,7 @@ yaap_core_sources = files(
   'optimizer/logical/logical_utils.cpp',
   'optimizer/logical/mark_join_normalization.cpp',
   'optimizer/optimizer/common_subplan_elimination.cpp',
+  'optimizer/optimizer/eager_aggregation.cpp',
   'optimizer/optimizer/filter_pushdown.cpp',
   'optimizer/optimizer/join_order_cost_model.cpp',
   'optimizer/optimizer/join_order_filter_info.cpp',

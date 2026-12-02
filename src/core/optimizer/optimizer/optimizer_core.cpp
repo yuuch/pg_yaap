@@ -50,12 +50,14 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
     if (plan.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
         plan.children.size() == 2 && plan.children[0] && plan.children[1]) {
         auto& cte = static_cast<LogicalMaterializedCTE&>(plan);
-        Rewrite(*plan.children[0]);
-        cte_cardinalities_[cte.table_index.index] =
-            std::max<size_t>(1, plan.children[0]->estimated_cardinality);
-        Rewrite(*plan.children[1]);
+        RelationStats prod_stats = Rewrite(*plan.children[0]);
+        prod_stats.cardinality = std::max<size_t>(1, plan.children[0]->estimated_cardinality);
+        cte_cardinalities_[cte.table_index.index] = prod_stats.cardinality;
+        statistics_helper_.RegisterCTEStats(cte.table_index.index, std::move(prod_stats), cte.output_bindings);
+        RelationStats cons_stats = Rewrite(*plan.children[1]);
+        statistics_helper_.UnregisterCTEStats(cte.table_index.index);
         plan.estimated_cardinality = plan.children[1]->estimated_cardinality;
-        return statistics_helper_.Extract(plan);
+        return cons_stats;
     }
 
     for (auto& child : plan.children) {
@@ -258,8 +260,15 @@ std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<Logi
 
     RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
 
+    EagerAggregation eager_aggregation;
+    RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
+
+    RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+
     CommonSubplanElimination common_subplan_elimination;
     RunOptimizer(OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination, plan);
+
+    RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
 
     return plan;
 }

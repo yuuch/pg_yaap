@@ -117,8 +117,8 @@ def main():
 
         recovery = f'SELECT count(*) FROM {aw};'
         expected_recovery = runtime.checked('SET pg_yaap.enabled=off; ' + recovery)
-        slow = f'SELECT sum(a.id+b.id) FROM {aw} a LEFT JOIN {bw} b '
-        slow += "ON a.k=b.k AND a.payload LIKE 'x%';"
+        slow = (f'SELECT sum(a.id+b.id+c.id) FROM {aw} a LEFT JOIN {bw} b '
+                f"ON a.k=b.k AND a.payload LIKE 'x%' LEFT JOIN {bw} c ON a.k=c.k;")
         cancel_sql = (runtime.setup(4, '64MB') +
                       "SET pg_yaap.memory_soft_limit='1MB';\n"
                       '\\set ON_ERROR_STOP off\n'

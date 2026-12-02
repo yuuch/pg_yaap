@@ -432,6 +432,39 @@ AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
 	return ref_id == row_index;
 }
 
+static inline const uint8_t *
+ResolveSegmentedHitRowAndStore(dsa_area *dsa,
+							   const AggregateHashTable *aht,
+							   uint32_t row_index,
+							   dsa_pointer arena_dp,
+							   const TupleDataCollection **store_out)
+{
+	if (aht == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
+		return nullptr;
+	const auto *table = static_cast<const buffer::YaapSegmentRowRefTable *>(
+		dsa_get_address(dsa, aht->row_refs_dp));
+	const auto *ref = buffer::YaapSegmentRowRefGet(dsa, table, row_index);
+	if (ref == nullptr)
+		return nullptr;
+	const auto *arena = buffer::YaapSharedSegmentArenaResolve(dsa, arena_dp);
+	const auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment);
+	if (arena == nullptr || segment == nullptr ||
+		segment->arena_id != ref->segment.arena_id ||
+		segment->segment_id != ref->segment.segment_id ||
+		segment->generation != ref->segment.generation ||
+		segment->arena_id != arena->arena_id ||
+		!DsaPointerIsValid(segment->payload_dp))
+		return nullptr;
+	const auto *store = static_cast<const TupleDataCollection *>(
+		dsa_get_address(dsa, segment->payload_dp));
+	if (store == nullptr ||
+		ref->row_index >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count)))
+		return nullptr;
+	if (store_out != nullptr)
+		*store_out = store;
+	return TupleDataCollectionGetRowConst(store, ref->row_index);
+}
+
 void
 AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 									dsa_area *dsa,
@@ -490,17 +523,9 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 		if (EntrySalt(entry) == salt)
 		{
 			const uint32_t existing_index = EntryRowIndex(entry);
-			const uint8_t *existing_row = AggregateHashTableResolveRow(dsa, aht,
-				nullptr, existing_index, arena_dp);
-			const auto *ref = DsaPointerIsValid(aht->row_refs_dp)
-				? buffer::YaapSegmentRowRefGet(dsa,
-					static_cast<const buffer::YaapSegmentRowRefTable *>(
-						dsa_get_address(dsa, aht->row_refs_dp)), existing_index) : nullptr;
-				const auto *segment = ref != nullptr
-					? buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment) : nullptr;
-			const auto *store = segment != nullptr && DsaPointerIsValid(segment->payload_dp)
-				? static_cast<const TupleDataCollection *>(
-					dsa_get_address(dsa, segment->payload_dp)) : nullptr;
+			const TupleDataCollection *store = nullptr;
+			const uint8_t *existing_row = ResolveSegmentedHitRowAndStore(
+				dsa, aht, existing_index, arena_dp, &store);
 			if (existing_row != nullptr && store != nullptr &&
 				MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
 			{
@@ -698,6 +723,135 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
 	Assert(inputs != nullptr && results != nullptr);
+
+	if (segment_dsa == nullptr &&
+		!DsaPointerIsValid(aht->row_refs_dp) &&
+		layout->column_count == 1 &&
+		layout->columns[0].kind == TdcColumnKind::INT32 &&
+		!chunk.has_any_dictionary_on_slot(static_cast<uint8_t>(layout->columns[0].src_col_idx)) &&
+		!chunk.is_constant(static_cast<uint8_t>(layout->columns[0].src_col_idx)))
+	{
+		bool has_sentinel_agg = false;
+		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+		{
+			const TdcAggKind ak = layout->aggregates[a].kind;
+			if (ak == TdcAggKind::MIN_INT64 || ak == TdcAggKind::MIN_NUMERIC ||
+				ak == TdcAggKind::MAX_INT64 || ak == TdcAggKind::MAX_NUMERIC ||
+				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING)
+			{
+				has_sentinel_agg = true;
+				break;
+			}
+		}
+		if (!has_sentinel_agg)
+		{
+			const TdcColumnDesc &col = layout->columns[0];
+			const uint16_t val_width = layout->validity_width;
+			bool any_null = false;
+			if (val_width > 0)
+			{
+				const auto *vm = chunk.validity_masks.try_get(col.src_col_idx);
+				if (vm != nullptr && !vm->all_valid)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (vm->row_is_null(inputs[i].row_idx))
+						{
+							any_null = true;
+							break;
+						}
+					}
+				}
+			}
+			if (!any_null)
+			{
+				const int32_t *__restrict key_col = chunk.int32_columns[col.src_col_idx];
+				const uint16_t key_off = col.offset;
+				const uint16_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
+				const uint32_t capacity = aht->capacity;
+				const uint32_t mask = aht->capacity_mask;
+				AggHtEntry *__restrict entries = aht->entries;
+				constexpr uint16_t kPrefetchDist = 8;
+				const uint16_t pre = count < kPrefetchDist ? count : kPrefetchDist;
+				for (uint16_t p = 0; p < pre; ++p)
+					PrefetchEntry(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
+
+				SpinLockAcquire(&aht->mutex);
+				SpinLockAcquire(&tdc->mutex);
+				uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+				const uint32_t row_cap = tdc->row_capacity;
+				const uint32_t row_width = tdc->row_width;
+				uint8_t *const rows_base = tdc->rows;
+
+				for (uint16_t i = 0; i < count; ++i)
+				{
+					if (i + kPrefetchDist < count)
+						PrefetchEntry(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
+					const uint16_t row_idx = inputs[i].row_idx;
+					const uint64_t hash = inputs[i].hash;
+					const int32_t key = key_col[row_idx];
+					const uint16_t salt = HashSalt(hash);
+					const uint32_t step = ProbeStep(hash);
+					uint32_t slot = static_cast<uint32_t>(hash) & mask;
+					uint32_t tries = 0;
+					for (; tries < capacity; ++tries)
+					{
+						const uint64_t ev = entries[slot].value;
+						if (ev == AHT_EMPTY_ENTRY_VALUE)
+						{
+							if (unlikely(row_count >= row_cap))
+							{
+								pg_atomic_write_u32(&tdc->row_count, row_count);
+								SpinLockRelease(&tdc->mutex);
+								SpinLockRelease(&aht->mutex);
+								elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
+							}
+							const uint32_t cand = row_count++;
+							uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
+							std::memcpy(dst + key_off, &key, sizeof(key));
+							if (val_width > 0)
+								std::memset(dst + val_off, 0, val_width);
+							entries[slot].value = PackEntry(salt, cand);
+							results[i].row_idx = row_idx;
+							results[i].canonical_row_idx = cand;
+							results[i].inserted = true;
+							break;
+						}
+						if (EntryValueSalt(ev) == salt)
+						{
+							const uint32_t existing = EntryValueRowIndex(ev);
+							const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
+							int32_t existing_key;
+							std::memcpy(&existing_key, erow + key_off, sizeof(existing_key));
+							if (existing_key == key && (val_width == 0 || (erow[val_off] & 1u) == 0))
+							{
+								results[i].row_idx = row_idx;
+								results[i].canonical_row_idx = existing;
+								results[i].inserted = false;
+								break;
+							}
+						}
+						slot = (slot + step) & mask;
+					}
+					if (unlikely(tries >= capacity))
+					{
+						pg_atomic_write_u32(&tdc->row_count, row_count);
+						SpinLockRelease(&tdc->mutex);
+						SpinLockRelease(&aht->mutex);
+						ereport(ERROR,
+						        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
+						                capacity)));
+					}
+				}
+				pg_atomic_write_u32(&tdc->row_count, row_count);
+				SpinLockRelease(&tdc->mutex);
+				SpinLockRelease(&aht->mutex);
+				return;
+			}
+		}
+	}
+
 	ProbeMeta probe_meta[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint32_t current_slot[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint32_t probe_tries[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -981,20 +1135,13 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 		if (EntrySalt(entry) == salt)
 		{
 			const uint32_t existing_idx = EntryRowIndex(entry);
-			const uint8_t *existing = AggregateHashTableResolveRow(dsa, aht, nullptr,
-				existing_idx, arena_dp);
-			const auto *refs = static_cast<const buffer::YaapSegmentRowRefTable *>(
-				dsa_get_address(dsa, aht->row_refs_dp));
-			const auto *ref = buffer::YaapSegmentRowRefGet(dsa, refs, existing_idx);
-				auto *segment = ref != nullptr
-					? buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment) : nullptr;
-			auto *store = segment != nullptr && DsaPointerIsValid(segment->payload_dp)
-				? static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp))
-				: nullptr;
+			const TupleDataCollection *store = nullptr;
+			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
+				dsa, aht, existing_idx, arena_dp, &store);
 			if (existing != nullptr && store != nullptr &&
 				MatchGroup(layout, store, existing, chunk, input_row_idx))
 			{
-				*row_store = store;
+				*row_store = const_cast<TupleDataCollection *>(store);
 				*row = const_cast<uint8_t *>(existing);
 				SpinLockRelease(&aht->mutex);
 				return false;

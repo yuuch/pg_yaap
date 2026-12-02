@@ -324,6 +324,7 @@ inline bool HashJoinNeedsUnmatchedBuildRows(HashJoinMatchMode mode) {
 }
 
 static constexpr uint32_t MAX_SEQ_SCAN_RUNTIME_FILTERS = 4;
+static constexpr uint32_t MAX_HASH_JOIN_RUNTIME_FILTERS = 2;
 
 /*
  * Runtime Bloom + Min/Max filter produced by a PhysicalHashJoin build pipeline
@@ -384,10 +385,10 @@ struct HashJoinOpBody {
 	dsa_pointer               left_payload_layout;
 	dsa_pointer               right_payload_layout;
 	dsa_pointer               output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
-	dsa_pointer               filter_inputs; /* HashJoinFilterInputDesc[n_filter_inputs] */
+	dsa_pointer               filter_inputs;  /* HashJoinFilterInputDesc[n_filter_inputs] */
 	dsa_pointer               shared_payload;
 	dsa_pointer               probe_shared_payload;
-	dsa_pointer               runtime_filter; /* optional HashJoinRuntimeFilter * */
+	dsa_pointer               runtime_filters[MAX_HASH_JOIN_RUNTIME_FILTERS]; /* optional HashJoinRuntimeFilter * */
 	SerializedExprProgramDesc filter_program;
 	uint16_t                  n_left_keys;
 	uint16_t                  n_right_keys;
@@ -395,6 +396,9 @@ struct HashJoinOpBody {
 	uint16_t                  n_filter_inputs;
 	HashJoinMatchMode         join_mode;
 	uint8_t                   null_keys_match;
+	uint8_t                   n_runtime_filters;
+	uint8_t                   runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS];
+	uint8_t                   _rf_pad0;
 	uint16_t                  _pad0;
 	uint32_t                  max_rows;
 };
@@ -597,6 +601,7 @@ struct OutputSharedPayload {
 	bool finalized;
 	uint8_t _pad[2];
 	uint64_t skip_emit_rows;
+	LWLock write_lock;
 };
 
 /*

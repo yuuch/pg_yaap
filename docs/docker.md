@@ -23,18 +23,14 @@ docker pull ghcr.io/yuuch/pg_yaap:latest
 
 ## 2. One-Command TPC-H Benchmark
 
-Generate TPC-H data with DuckDB, load it into PostgreSQL 18, and run all 22 queries using `pg_yaap`:
+Generate TPC-H data with DuckDB, load it into PostgreSQL 18, and run all 22 queries using both `pg_yaap` and native PostgreSQL 18 (printing a side-by-side ASCII comparison table at the end):
 
 ```bash
-# Default SF=1, all 22 queries
+# Default SF=1, all 22 queries with pg_yaap vs PG 18 ASCII summary table
 docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
-```
 
-### Compare `pg_yaap` vs Native PostgreSQL 18
-
-```bash
-docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest \
-  tpch --sf 1 --workers 8 --warmup --compare-pg
+# Run pg_yaap only (skip native PG 18 comparison)
+docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --no-compare-pg
 ```
 
 ### Persist Data Across Runs (Recommended for SF >= 10)
@@ -100,8 +96,10 @@ psql -h localhost -U postgres -d tpch
 | `--queries <spec>` | `all` | Query list/ranges, e.g. `1,6,18` or `1-10` |
 | `--runs <N>` | `1` | Timed runs per query (reports best time) |
 | `--warmup` | off | Run 1 unmeasured warmup pass before timed runs |
-| `--timeout <dur>` | `120s` | Per-query `statement_timeout` |
-| `--compare-pg` | off | Also run with `pg_yaap.enabled = off` and show speedup & match |
+| `--timeout <dur>` | `120s` | Per-query `statement_timeout` for `pg_yaap` |
+| `--pg-timeout <dur>` | `30s` | Per-query `statement_timeout` for native PG 18 comparison |
+| `--compare-pg` | on | Compare against native PG 18 and show ASCII comparison table |
+| `--no-compare-pg` | off | Run `pg_yaap` only (`--yaap-only`) |
 | `--explain` | off | Print `EXPLAIN` (`YAAP Physical Plan`) before each query |
 | `--trace` | off | Enable `pg_yaap.trace_execution_path = on` |
 | `--output-dir <dir>` | unset | Save per-query outputs and `summary.json` |
