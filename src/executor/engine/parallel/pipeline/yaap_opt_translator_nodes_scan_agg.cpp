@@ -76,7 +76,11 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 		if (ref.varno != child.cols[idx].varno ||
 			ref.attno != child.cols[idx].attno ||
 			col->chunk_slot != child.schema[idx].chunk_slot ||
-			col->decode_kind != child.schema[idx].decode_kind ||
+			col->storage_phys != child.schema[idx].storage_phys ||
+			pg_yaap::pipeline::ColumnSchemaIsDecimal(*col) !=
+				pg_yaap::pipeline::ColumnSchemaIsDecimal(child.schema[idx]) ||
+			pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*col) !=
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(child.schema[idx]) ||
 			!col->logical_type.ExactEquals(child.schema[idx].logical_type) ||
 			col->typmod != child.schema[idx].typmod)
 			return false;
@@ -199,11 +203,11 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			 hidden_passthrough_candidates.size());
 		for (size_t i = 0; i < child.cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: projection child_col[%zu]=(%u,%d) decode=%d slot=%u",
+				 "pg_yaap: projection child_col[%zu]=(%u,%d) phys=%d slot=%u",
 				 i,
 				 child.cols[i].varno,
 				 child.cols[i].attno,
-				 static_cast<int>(child.schema[i].decode_kind),
+				 static_cast<int>(child.schema[i].storage_phys),
 				 child.schema[i].chunk_slot);
 		for (size_t i = 0; i < child.outputs.size(); ++i)
 			elog(LOG,
@@ -306,7 +310,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		ExprCompileResult comp_res{};
 		if (!CompileOptimizerExpr(expr, program, next_slot, &child.outputs,
 								  child.cols, child.schema, nullptr,
-								  comp_res, false, false))
+								  comp_res, false))
 		{
 			if (pg_yaap_trace_hooks)
 			{
@@ -709,6 +713,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		TdcAggKind kind{};
 		int16_t numeric_scale = 0;
 		yaap::core::LogicalType agg_out_type = yaap::core::LogicalType::Invalid();
+		yaap::core::PhysicalType agg_in_phys = yaap::core::PhysicalType::INT64;
+		yaap::core::PhysicalType agg_out_phys = yaap::core::PhysicalType::INT64;
 		bool agg_input_is_string = false;
 		if (!ClassifyOptimizerAggregate(bound_agg,
 										&child.outputs,
@@ -721,6 +727,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 										kind,
 										numeric_scale,
 										agg_out_type,
+										agg_in_phys,
+										agg_out_phys,
 										agg_input_is_string))
 		{
 			if (pg_yaap_trace_hooks)
@@ -732,6 +740,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		agg_state.agg_kinds.push_back(kind);
 		agg_state.agg_numeric_scales.push_back(numeric_scale);
 		agg_state.agg_out_types.push_back(agg_out_type);
+		agg_state.agg_input_phys.push_back(agg_in_phys);
+		agg_state.agg_output_phys.push_back(agg_out_phys);
 		agg_state.agg_input_is_string.push_back(agg_input_is_string ? 1 : 0);
 	}
 	size_t distinct_agg_count = 0;
@@ -803,7 +813,6 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 								  child.schema,
 								  &agg_state.materialized_exprs,
 								  comp_res,
-								  false,
 								  false))
 		{
 			if (pg_yaap_trace_hooks)
@@ -814,7 +823,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		if (group_expr->type != ExpressionType::BOUND_COLUMN_REF)
 		{
 			agg_state.materialized_exprs.push_back(MaterializedOptExpr{
-				group_expr, comp_res.type, comp_res.bank, comp_res.numeric_scale, comp_res.slot});
+				group_expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
 		}
 		ColumnSchema mapped{};
 		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
@@ -823,12 +832,6 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 				elog(LOG, "pg_yaap: optimizer agg rejected: non-column group expr schema map failed type=%s",
 					 comp_res.type.ToString().c_str());
 			return false;
-		}
-		if (comp_res.bank == yaap::core::BatchVectorBank::INT64 &&
-			mapped.decode_kind != ColumnDecodeKind::INT64_INT8 &&
-			mapped.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED)
-		{
-			mapped.decode_kind = ColumnDecodeKind::INT64_INT8;
 		}
 		const ColumnRef synth_ref{UINT32_MAX - 1u, static_cast<AttrNumber>(group_idx + 1)};
 		effective_cols.push_back(synth_ref);
@@ -851,7 +854,13 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		return false;
 	}
 	for (size_t i = 0; i < agg_state.agg_input_is_string.size() && i < agg_state.hash_layout.aggregate_count; ++i)
+	{
 		agg_state.hash_layout.aggregates[i].input_is_string = agg_state.agg_input_is_string[i];
+		if (i < agg_state.agg_input_phys.size())
+			agg_state.hash_layout.aggregates[i].input_phys = agg_state.agg_input_phys[i];
+		if (i < agg_state.agg_output_phys.size())
+			agg_state.hash_layout.aggregates[i].output_phys = agg_state.agg_output_phys[i];
+	}
 	(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
 
 	std::unique_ptr<PipelineOperator> agg_child = std::move(child.op);
@@ -1007,11 +1016,11 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 				 producer_child.outputs.size());
 			for (size_t i = 0; i < producer_child.cols.size(); ++i)
 				elog(LOG,
-					 "pg_yaap: delim producer col[%zu]=(%u,%d) decode=%d",
+					 "pg_yaap: delim producer col[%zu]=(%u,%d) phys=%d",
 					 i,
 					 producer_child.cols[i].varno,
 					 producer_child.cols[i].attno,
-					 static_cast<int>(producer_child.schema[i].decode_kind));
+					 static_cast<int>(producer_child.schema[i].storage_phys));
 			for (size_t i = 0; i < producer_child.outputs.size(); ++i)
 				elog(LOG,
 					 "pg_yaap: delim producer output[%zu] binding=(%zu,%zu) name=%s.%s",
@@ -1429,7 +1438,7 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	}
 
 	auto schema_numeric_scale = [](const ColumnSchema &s) -> int8_t {
-		if (s.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED)
+		if (!pg_yaap::pipeline::ColumnSchemaIsDecimal(s))
 			return 0;
 		if (s.logical_type.IsValid() && s.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 			return s.logical_type.scale;
@@ -1440,91 +1449,171 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	std::vector<ColumnSchema> target_schema(ncols);
 	for (size_t c = 0; c < ncols; ++c)
 	{
+		using yaap::core::PhysicalType;
 		ColumnSchema chosen = branch_outs[0].schema[c];
-		bool has_string = (chosen.decode_kind == ColumnDecodeKind::STRING_REF);
-		bool has_double = (chosen.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8);
-		bool has_numeric = (chosen.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
-		bool has_wide_numeric = ColumnSchemaIsWideNumeric(chosen);
-		bool has_int64 = (chosen.decode_kind == ColumnDecodeKind::INT64_INT8);
-		int8_t max_scale = schema_numeric_scale(chosen);
+		bool has_string = false;
+		bool has_float64 = false;
+		bool has_float32 = false;
+		bool has_numeric = false;
+		bool has_wide_numeric = false;
+		bool has_int128 = false;
+		bool has_int64 = false;
+		bool has_uint32 = false;
+		bool has_int32 = false;
+		bool has_int16 = false;
+		bool has_int8 = false;
+		int8_t max_scale = 0;
 
-		for (size_t b = 1; b < branch_outs.size(); ++b)
+		for (size_t b = 0; b < branch_outs.size(); ++b)
 		{
 			const ColumnSchema &s = branch_outs[b].schema[c];
-			if (s.decode_kind == ColumnDecodeKind::STRING_REF)
+			const PhysicalType p = s.storage_phys;
+			if (p == PhysicalType::STRING)
 				has_string = true;
-			else if (s.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
-				has_double = true;
-			else if (s.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			else if (p == PhysicalType::FLOAT64)
+				has_float64 = true;
+			else if (p == PhysicalType::FLOAT32)
+				has_float32 = true;
+			else if (pg_yaap::pipeline::ColumnSchemaIsDecimal(s))
 			{
 				has_numeric = true;
-				if (ColumnSchemaIsWideNumeric(s))
+				if (p == PhysicalType::INT128 || ColumnSchemaIsWideNumeric(s))
 					has_wide_numeric = true;
 				const int8_t sc = schema_numeric_scale(s);
 				if (sc > max_scale)
 					max_scale = sc;
 			}
-			else if (s.decode_kind == ColumnDecodeKind::INT64_INT8)
+			else if (p == PhysicalType::INT128)
+				has_int128 = true;
+			else if (p == PhysicalType::INT64)
 				has_int64 = true;
+			else if (p == PhysicalType::UINT32)
+				has_uint32 = true;
+			else if (p == PhysicalType::INT32)
+				has_int32 = true;
+			else if (p == PhysicalType::INT16)
+				has_int16 = true;
+			else if (p == PhysicalType::INT8)
+				has_int8 = true;
 		}
 
 		if (has_string)
 		{
 			for (size_t b = 0; b < branch_outs.size(); ++b)
 			{
-				const auto dk = branch_outs[b].schema[c].decode_kind;
-				if (dk != ColumnDecodeKind::STRING_REF && dk != ColumnDecodeKind::INT32_CHAR)
+				const auto &bs = branch_outs[b].schema[c];
+				if (bs.storage_phys != PhysicalType::STRING &&
+					!pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(bs))
 					return false;
 			}
-			if (chosen.decode_kind != ColumnDecodeKind::STRING_REF)
+			if (chosen.storage_phys != PhysicalType::STRING)
 			{
 				for (size_t b = 1; b < branch_outs.size(); ++b)
 				{
-					if (branch_outs[b].schema[c].decode_kind == ColumnDecodeKind::STRING_REF)
+					if (branch_outs[b].schema[c].storage_phys == PhysicalType::STRING)
 					{
 						chosen = branch_outs[b].schema[c];
 						break;
 					}
 				}
 			}
-			chosen.decode_kind = ColumnDecodeKind::STRING_REF;
+			chosen.storage_phys = PhysicalType::STRING;
+			chosen.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
 		}
-		else if (has_double)
+		else if (has_float64 ||
+				 (has_float32 && (has_numeric || has_int128 || has_int64 ||
+								  has_uint32 || has_int32 || has_int16 || has_int8)))
 		{
 			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, 0, 0, chosen))
 				return false;
 		}
+		else if (has_float32)
+		{
+			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Real(), reg, 0, 0, chosen))
+				return false;
+		}
 		else if (has_numeric)
 		{
-			const uint8_t prec = (has_wide_numeric || max_scale > 6) ? 38 : 18;
+			const uint8_t prec =
+				(has_wide_numeric || has_int128 || has_int64 || max_scale > 6) ? 38 : 18;
 			const yaap::core::LogicalType dec_lt = yaap::core::LogicalType::Decimal(prec, max_scale);
 			if (!MapLogicalTypeToColumnSchema(dec_lt, reg, 0, 0, chosen))
 				return false;
 			chosen.typmod = MakeNumericTypmod(prec, max_scale);
 			chosen.codec.pg_typmod = chosen.typmod;
 		}
-		else if (has_int64)
+		else if (has_int128)
 		{
-			const bool keep_date =
-				(chosen.logical_type.id == yaap::core::LogicalTypeId::DATE || chosen.type_oid == DATEOID);
-			if (keep_date)
+			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Hugeint(), reg, 0, 0, chosen))
+				return false;
+		}
+		else if (has_int64 || (has_uint32 && (has_int32 || has_int16 || has_int8)))
+		{
+			bool all_ts_same =
+				(chosen.logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP ||
+				 chosen.logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ ||
+				 chosen.logical_type.id == yaap::core::LogicalTypeId::TIME);
+			if (all_ts_same)
 			{
-				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Date(), reg, 0, 0, chosen))
-					return false;
-				chosen.decode_kind = ColumnDecodeKind::INT64_INT8;
+				for (size_t b = 1; b < branch_outs.size(); ++b)
+				{
+					if (branch_outs[b].schema[c].logical_type.id != chosen.logical_type.id)
+					{
+						all_ts_same = false;
+						break;
+					}
+				}
 			}
-			else
+			const yaap::core::LogicalType dst_lt = all_ts_same
+				? chosen.logical_type
+				: yaap::core::LogicalType::Bigint();
+			if (!MapLogicalTypeToColumnSchema(dst_lt, reg, 0, 0, chosen))
+				return false;
+		}
+		else if (has_uint32)
+		{
+			if (!MapLogicalTypeToColumnSchema(
+					chosen.logical_type.IsValid() ? chosen.logical_type : yaap::core::LogicalType::UInteger(),
+					reg, 0, 0, chosen))
+				return false;
+		}
+		else if (has_int32)
+		{
+			bool all_date =
+				(chosen.logical_type.id == yaap::core::LogicalTypeId::DATE ||
+				 yaap::adapter::postgres::PgEdgeCodec::IsPgDateOid(chosen.type_oid));
+			if (all_date)
 			{
-				const bool keep_ts_kind =
-					(chosen.logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP ||
-					 chosen.logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ ||
-					 chosen.logical_type.id == yaap::core::LogicalTypeId::TIME);
-				const yaap::core::LogicalType dst_lt = keep_ts_kind
-					? chosen.logical_type
-					: yaap::core::LogicalType::Bigint();
-				if (!MapLogicalTypeToColumnSchema(dst_lt, reg, 0, 0, chosen))
+				for (size_t b = 1; b < branch_outs.size(); ++b)
+				{
+					const auto &bs = branch_outs[b].schema[c];
+					if (bs.logical_type.id != yaap::core::LogicalTypeId::DATE &&
+						!yaap::adapter::postgres::PgEdgeCodec::IsPgDateOid(bs.type_oid))
+					{
+						all_date = false;
+						break;
+					}
+				}
+			}
+			const yaap::core::LogicalType dst_lt = all_date
+				? yaap::core::LogicalType::Date()
+				: yaap::core::LogicalType::Integer();
+			if (!MapLogicalTypeToColumnSchema(dst_lt, reg, 0, 0, chosen))
+				return false;
+		}
+		else if (has_int16)
+		{
+			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Smallint(), reg, 0, 0, chosen))
+				return false;
+		}
+		else
+		{
+			/* Uniform INT8 (BOOL or single-byte CHAR(1)) */
+			const bool is_c1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(chosen);
+			for (size_t b = 1; b < branch_outs.size(); ++b)
+			{
+				if (pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(branch_outs[b].schema[c]) != is_c1)
 					return false;
-				chosen.decode_kind = ColumnDecodeKind::INT64_INT8;
 			}
 		}
 		chosen.chunk_slot = static_cast<uint8_t>(c);
@@ -1549,31 +1638,26 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	auto union_op = std::make_unique<pipeline::PhysicalMaterialize>(
 		output_layout_dp, payload_dp, nullptr, scan_dp);
 
-	auto decode_bank = [](ColumnDecodeKind dk) -> yaap::core::BatchVectorBank {
-		switch (dk)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-				return yaap::core::BatchVectorBank::INT32;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				return yaap::core::BatchVectorBank::INT64;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				return yaap::core::BatchVectorBank::DOUBLE;
-			case ColumnDecodeKind::STRING_REF:
-			case ColumnDecodeKind::NONE:
-			default:
-				return yaap::core::BatchVectorBank::STRING;
-		}
-	};
-
 	for (size_t b = 0; b < branch_outs.size(); ++b)
 	{
+		using yaap::core::PhysicalType;
 		auto &bo = branch_outs[b];
 		yaap::core::ExprProgram cast_prog;
 		std::vector<ColumnSchema> effective_schema = bo.schema;
 		uint8_t next_slot = NextFreeSlot(bo.schema);
+
+		auto is_int_or_uint_col = [](const ColumnSchema &cs) noexcept {
+			if (pg_yaap::pipeline::ColumnSchemaIsDecimal(cs) ||
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(cs) ||
+				cs.logical_type.id == yaap::core::LogicalTypeId::BOOLEAN ||
+				cs.logical_type.IsDateOrTimestamp())
+				return false;
+			return cs.storage_phys == PhysicalType::INT16 ||
+				   cs.storage_phys == PhysicalType::INT32 ||
+				   cs.storage_phys == PhysicalType::UINT32 ||
+				   cs.storage_phys == PhysicalType::INT64 ||
+				   cs.storage_phys == PhysicalType::INT128;
+		};
 
 		for (size_t c = 0; c < ncols; ++c)
 		{
@@ -1581,10 +1665,15 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			const ColumnSchema &dst = target_schema[c];
 			const int8_t src_scale = schema_numeric_scale(src);
 			const int8_t dst_scale = schema_numeric_scale(dst);
-			if (src.decode_kind == dst.decode_kind && src_scale == dst_scale)
+			const bool src_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(src);
+			const bool dst_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(dst);
+			const bool src_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(src);
+			const bool dst_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(dst);
+			if (src.storage_phys == dst.storage_phys &&
+				src_is_dec == dst_is_dec &&
+				src_is_char1 == dst_is_char1 &&
+				src_scale == dst_scale)
 			{
-				/* Keep wide128/non-wide128 typmod aligned with target_schema so every
-				 * branch's TupleDataLayout matches output_layout byte-for-byte. */
 				effective_schema[c].typmod = dst.typmod;
 				effective_schema[c].codec.pg_typmod = dst.typmod;
 				effective_schema[c].logical_type.precision = dst.logical_type.precision;
@@ -1597,12 +1686,11 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			const uint8_t dst_slot = next_slot++;
 			const yaap::core::LogicalType src_lt = SchemaLogicalType(src);
 			const yaap::core::LogicalType dst_lt = SchemaLogicalType(dst);
-			const yaap::core::StepOperand src_op{src.chunk_slot, decode_bank(src.decode_kind), 0, 0, src_lt};
-			const yaap::core::StepOperand dst_op{dst_slot, decode_bank(dst.decode_kind), 0, 0, dst_lt};
+			const yaap::core::StepOperand src_op = yaap::core::MakeStepOperand(src.chunk_slot, src_lt);
+			const yaap::core::StepOperand dst_op = yaap::core::MakeStepOperand(dst_slot, dst_lt);
 
 			yaap::core::SerializedExprStep step{};
-			if (src.decode_kind == ColumnDecodeKind::INT32_CHAR &&
-				dst.decode_kind == ColumnDecodeKind::STRING_REF)
+			if (src_is_char1 && dst.storage_phys == PhysicalType::STRING)
 			{
 				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
 					yaap::core::NativeKernelId::kChar1ByteToStr,
@@ -1613,12 +1701,13 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 				step.op_param = bf.op_param;
 			}
-			else if ((src.decode_kind == ColumnDecodeKind::INT32_INT4 ||
-					  src.decode_kind == ColumnDecodeKind::INT32_DATE ||
-					  src.decode_kind == ColumnDecodeKind::INT32_CHAR) &&
-					 dst.decode_kind == ColumnDecodeKind::INT64_INT8)
+			else if (is_int_or_uint_col(src) && is_int_or_uint_col(dst))
 			{
-				if (src_lt.id == yaap::core::LogicalTypeId::UINTEGER)
+				if (dst.storage_phys == PhysicalType::INT128)
+				{
+					step.kind = yaap::core::StepKind::COPY_SLOT;
+				}
+				else
 				{
 					const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
 						yaap::core::NativeKernelId::kCastIntToInt,
@@ -1629,14 +1718,8 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 					step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 					step.op_param = bf.op_param;
 				}
-				else
-				{
-					step.kind = yaap::core::StepKind::COPY_SLOT;
-				}
 			}
-			else if ((src.decode_kind == ColumnDecodeKind::INT32_INT4 ||
-					  src.decode_kind == ColumnDecodeKind::INT64_INT8) &&
-					 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			else if (is_int_or_uint_col(src) && dst_is_dec)
 			{
 				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
 					yaap::core::NativeKernelId::kCastIntToDec,
@@ -1647,9 +1730,8 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 				step.op_param = bf.op_param;
 			}
-			else if (src.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-					 dst.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-					 src_scale != dst_scale)
+			else if (src_is_dec && dst_is_dec &&
+					 (src_scale != dst_scale || src.storage_phys != dst.storage_phys))
 			{
 				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
 					yaap::core::NativeKernelId::kCastDecToDec,
@@ -1660,27 +1742,40 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 				step.op_param = bf.op_param;
 			}
-			else if ((src.decode_kind == ColumnDecodeKind::INT32_INT4 ||
-					  src.decode_kind == ColumnDecodeKind::INT64_INT8) &&
-					 dst.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			else if (src.storage_phys == PhysicalType::FLOAT32 &&
+					 dst.storage_phys == PhysicalType::FLOAT64)
 			{
 				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-					yaap::core::NativeKernelId::kCastIntToFloat,
+					yaap::core::NativeKernelId::kCastFloatToFloat,
 					"cast",
-					{src_lt.id},
+					{yaap::core::LogicalTypeId::REAL},
 					yaap::core::LogicalTypeId::DOUBLE);
 				step.kind = yaap::core::StepKind::CALL_SCALAR;
 				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 				step.op_param = bf.op_param;
 			}
-			else if (src.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-					 dst.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			else if (is_int_or_uint_col(src) &&
+					 (dst.storage_phys == PhysicalType::FLOAT32 ||
+					  dst.storage_phys == PhysicalType::FLOAT64))
+			{
+				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+					yaap::core::NativeKernelId::kCastIntToFloat,
+					"cast",
+					{src_lt.id},
+					dst_lt.id);
+				step.kind = yaap::core::StepKind::CALL_SCALAR;
+				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
+				step.op_param = bf.op_param;
+			}
+			else if (src_is_dec &&
+					 (dst.storage_phys == PhysicalType::FLOAT32 ||
+					  dst.storage_phys == PhysicalType::FLOAT64))
 			{
 				const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
 					yaap::core::NativeKernelId::kCastDecToFloat,
 					"cast",
 					{yaap::core::LogicalTypeId::DECIMAL},
-					yaap::core::LogicalTypeId::DOUBLE);
+					dst_lt.id);
 				step.kind = yaap::core::StepKind::CALL_SCALAR;
 				step.func_binding_idx = cast_prog.AddFuncBinding(bf);
 				step.op_param = bf.op_param;
@@ -1688,8 +1783,8 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			else
 			{
 				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast kind %d -> %d on col %zu",
-						 static_cast<int>(src.decode_kind), static_cast<int>(dst.decode_kind), c);
+					elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
+						 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
 				return false;
 			}
 
@@ -1881,7 +1976,6 @@ TranslateWindowNode(const PhysicalWindow &window,
 								  child.schema,
 								  &materialized_exprs,
 								  comp_res,
-								  false,
 								  false))
 		{
 			if (pg_yaap_trace_hooks)
@@ -1892,7 +1986,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 		if (expr->type != ExpressionType::BOUND_COLUMN_REF)
 		{
 			materialized_exprs.push_back(MaterializedOptExpr{
-				expr, comp_res.type, comp_res.bank, comp_res.numeric_scale, comp_res.slot});
+				expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
 		}
 		ColumnSchema mapped{};
 		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
@@ -2021,7 +2115,8 @@ TranslateWindowNode(const PhysicalWindow &window,
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::AVG)
 		{
 			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
-			if (arg_cs.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT32 ||
+				arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT64)
 			{
 				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, out_slot, 0, out_cs))
 					return false;
@@ -2029,7 +2124,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 			else
 			{
 				int8_t in_scale = 0;
-				if (arg_cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+				if (pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs))
 					(void) ColumnNumericScale(arg_cs, in_scale);
 				const uint8_t extra_scale = (in_scale <= 2) ? 4
 					: static_cast<uint8_t>(std::max<int>(0, 6 - in_scale));
@@ -2046,12 +2141,17 @@ TranslateWindowNode(const PhysicalWindow &window,
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM)
 		{
 			const ColumnSchema &arg_cs = effective_schema[desc.arg_col_idx];
-			if (arg_cs.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+			if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT64)
 			{
 				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, out_slot, 0, out_cs))
 					return false;
 			}
-			else if (arg_cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+			else if (arg_cs.storage_phys == yaap::core::PhysicalType::FLOAT32)
+			{
+				if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Real(), reg, out_slot, 0, out_cs))
+					return false;
+			}
+			else if (pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs))
 			{
 				out_cs = arg_cs;
 				out_cs.chunk_slot = out_slot;
@@ -2071,7 +2171,8 @@ TranslateWindowNode(const PhysicalWindow &window,
 			out_cs.src_attno = 0;
 		}
 		desc.out_chunk_slot = out_slot;
-		desc.out_decode_kind = out_cs.decode_kind;
+		desc.out_storage_phys = out_cs.storage_phys;
+		desc.out_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(out_cs) ? 1 : 0;
 		wf_descs.push_back(desc);
 		wf_out_schemas.push_back(out_cs);
 	}

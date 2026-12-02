@@ -2619,8 +2619,8 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			core::NumericWideInt cw{};
 			if (!pg_yaap::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
-			out->has_wide128_value = true;
-			out->wide128_value = cw;
+			out->has_int128_value = true;
+			out->int128_value = cw;
 			if (core::WideIntFitsInt64(cw))
 			{
 				out->has_int64_value = true;

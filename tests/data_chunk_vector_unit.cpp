@@ -126,47 +126,140 @@ TestValidityMaskOps()
 {
 	Chunk chunk;
 	chunk.count = 130;
-	uint8_t *n0 = chunk.nulls[0];
-	uint8_t *n1 = chunk.nulls[1];
-	std::memset(n0, 0, 130);
-	std::memset(n1, 0, 130);
-	n0[5] = 1;
-	n0[64] = 1;
-	n1[64] = 1;
-	n1[129] = 1;
 
-	auto &vm0 = chunk.sync_validity_from_nulls(0, 130);
-	auto &vm1 = chunk.sync_validity_from_nulls(1, 130);
+	/* Freshly allocated slot must satisfy Strong Invariant: all_valid == true, all 32 words == ~0ULL. */
+	auto &vm_fresh = chunk.validity(5);
+	assert(vm_fresh.all_valid);
+	for (uint16_t w = 0; w < pg_yaap::ValidityMask<pg_yaap::DEFAULT_CHUNK_SIZE>::kWordCount; ++w)
+		assert(vm_fresh.words[w] == ~uint64_t{0});
+
+	chunk.set_null(0, 5);
+	chunk.set_null(0, 64);
+	chunk.set_null(1, 64);
+	chunk.set_null(1, 129);
+	auto &vm0 = chunk.validity(0);
+	auto &vm1 = chunk.validity(1);
 	assert(!vm0.all_valid && !vm1.all_valid);
 	assert(vm0.row_is_null(5) && vm0.row_is_null(64) && vm0.row_is_valid(6));
 	assert(vm1.row_is_valid(5) && vm1.row_is_null(64) && vm1.row_is_null(129));
 
 	auto &out_vm = chunk.validity(2);
 	out_vm.combine_and(vm0, vm1, 130);
-	chunk.sync_nulls_from_validity(2, 130);
 	for (uint16_t r = 0; r < 130; ++r)
 	{
 		const bool expect_null = (r == 5 || r == 64 || r == 129);
 		assert(chunk.is_null(2, r) == expect_null);
 	}
 
-	/* Exercise full 2048-row SIMD pack/unpack across all 32 64-bit words and
-	 * non-unit null byte values (e.g. 0x02, 0x80, 0xFF). */
+	/* Self-aliasing combine_and (lhs == this and rhs == this). */
+	pg_yaap::ValidityMask<pg_yaap::DEFAULT_CHUNK_SIZE> alias_lhs;
+	alias_lhs.copy_from(vm0, 130);
+	alias_lhs.combine_and(alias_lhs, vm1, 130);
+	pg_yaap::ValidityMask<pg_yaap::DEFAULT_CHUNK_SIZE> alias_rhs;
+	alias_rhs.copy_from(vm1, 130);
+	alias_rhs.combine_and(vm0, alias_rhs, 130);
+	for (uint16_t r = 0; r < 130; ++r)
+	{
+		const bool expect_null = (r == 5 || r == 64 || r == 129);
+		assert(alias_lhs.row_is_null(r) == expect_null);
+		assert(alias_rhs.row_is_null(r) == expect_null);
+	}
+
+	/* set_range_null / set_range_valid spanning word boundaries (0, 1, 63, 64, 65, 127, 128, 2047, 2048). */
+	pg_yaap::ValidityMask<pg_yaap::DEFAULT_CHUNK_SIZE> rmask;
+	rmask.set_range_null(63, 66); /* bits 63..128 across words 0, 1, 2 */
+	assert(!rmask.all_valid);
+	assert(rmask.row_is_valid(62) && rmask.row_is_null(63) && rmask.row_is_null(64) &&
+		   rmask.row_is_null(65) && rmask.row_is_null(127) && rmask.row_is_null(128) &&
+		   rmask.row_is_valid(129));
+	rmask.set_range_valid(64, 64); /* restores bits 64..127 in word 1 */
+	assert(rmask.row_is_null(63) && rmask.row_is_valid(64) && rmask.row_is_valid(127) &&
+		   rmask.row_is_null(128));
+	rmask.set_range_valid(63, 1);
+	rmask.set_range_valid(128, 1);
+	rmask.recompute_all_valid(2048);
+	assert(rmask.all_valid);
+	for (uint16_t w = 0; w < rmask.kWordCount; ++w)
+		assert(rmask.words[w] == ~uint64_t{0});
+
+	rmask.set_range_null(2047, 1);
+	assert(!rmask.all_valid && rmask.row_is_null(2047) && rmask.row_is_valid(2046));
+	rmask.set_range_valid(0, 2048);
+	rmask.recompute_all_valid(2048);
+	assert(rmask.all_valid);
+
+	/* Exercise full 2048-row from_null_bytes / to_null_bytes round-trip across all 32 64-bit words
+	 * and non-unit byte flags (0x02, 0x80, 0xFF). */
+	uint8_t raw_flags[pg_yaap::DEFAULT_CHUNK_SIZE];
+	uint8_t unpacked_flags[pg_yaap::DEFAULT_CHUNK_SIZE];
+	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
+		raw_flags[r] = (r % 17 == 0) ? static_cast<uint8_t>(1 + (r % 250)) : 0;
 	Chunk full_chunk;
 	full_chunk.count = pg_yaap::DEFAULT_CHUNK_SIZE;
-	uint8_t *fn = full_chunk.nulls[3];
-	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
-		fn[r] = (r % 17 == 0) ? static_cast<uint8_t>(1 + (r % 250)) : 0;
-	auto &fvm = full_chunk.sync_validity_from_nulls(3, pg_yaap::DEFAULT_CHUNK_SIZE);
+	auto &fvm = full_chunk.validity(3);
+	fvm.from_null_bytes(raw_flags, pg_yaap::DEFAULT_CHUNK_SIZE);
 	assert(!fvm.all_valid);
-	full_chunk.validity(4) = fvm;
-	full_chunk.sync_nulls_from_validity(4, pg_yaap::DEFAULT_CHUNK_SIZE);
+	full_chunk.validity(4).copy_from(fvm, pg_yaap::DEFAULT_CHUNK_SIZE);
+	full_chunk.validity(4).to_null_bytes(unpacked_flags, pg_yaap::DEFAULT_CHUNK_SIZE);
 	for (uint16_t r = 0; r < pg_yaap::DEFAULT_CHUNK_SIZE; ++r)
 	{
 		const bool exp_null = (r % 17 == 0);
 		assert(fvm.row_is_null(r) == exp_null);
 		assert(full_chunk.is_null(4, r) == exp_null);
+		assert(unpacked_flags[r] == (exp_null ? 1 : 0));
 	}
+
+	/* reset_lightweight() restores all_valid == true and all 32 words == ~0ULL. */
+	full_chunk.reset_lightweight();
+	assert(full_chunk.validity(3).all_valid);
+	assert(full_chunk.validity(4).all_valid);
+	for (uint16_t w = 0; w < fvm.kWordCount; ++w)
+	{
+		assert(full_chunk.validity(3).words[w] == ~uint64_t{0});
+		assert(full_chunk.validity(4).words[w] == ~uint64_t{0});
+	}
+
+	/* copy_from from unallocated (all-valid) source overwrites previously nulled slot in dst. */
+	Chunk dst_chunk;
+	dst_chunk.count = 16;
+	dst_chunk.int64_columns[0][3] = 42;
+	dst_chunk.set_null(0, 3);
+	assert(dst_chunk.is_null(0, 3) && !dst_chunk.validity(0).all_valid);
+	Chunk valid_src;
+	valid_src.count = 16;
+	for (uint16_t r = 0; r < 16; ++r)
+		valid_src.int64_columns[0][r] = static_cast<int64_t>(r + 100);
+	dst_chunk.copy_from(valid_src);
+	assert(dst_chunk.validity(0).all_valid);
+	for (uint16_t r = 0; r < 16; ++r)
+		assert(!dst_chunk.is_null(0, r) && dst_chunk.int64_columns[0][r] == static_cast<int64_t>(r + 100));
+
+	/* compact_selection(): (a) non-identity permutation; (b) identity prefix dropping tail NULLs. */
+	Chunk cmp_chunk;
+	cmp_chunk.count = 130;
+	for (uint16_t r = 0; r < 130; ++r)
+		cmp_chunk.int32_columns[0][r] = static_cast<int32_t>(r);
+	cmp_chunk.set_null(0, 64);
+	cmp_chunk.set_null(0, 129);
+	cmp_chunk.sel.row_ids[0] = 63;
+	cmp_chunk.sel.row_ids[1] = 64;
+	cmp_chunk.sel.row_ids[2] = 129;
+	cmp_chunk.sel.count = 3;
+	cmp_chunk.has_selection = true;
+	cmp_chunk.compact_selection();
+	assert(cmp_chunk.count == 3 && !cmp_chunk.validity(0).all_valid);
+	assert(!cmp_chunk.is_null(0, 0) && cmp_chunk.is_null(0, 1) && cmp_chunk.is_null(0, 2));
+
+	Chunk id_chunk;
+	id_chunk.count = 130;
+	for (uint16_t r = 0; r < 130; ++r)
+		id_chunk.int32_columns[0][r] = static_cast<int32_t>(r);
+	id_chunk.set_null(0, 100);
+	id_chunk.sel.init_identity(65);
+	id_chunk.has_selection = true;
+	id_chunk.compact_selection();
+	assert(id_chunk.count == 65 && id_chunk.validity(0).all_valid);
+	assert(!id_chunk.column_has_nulls(0, id_chunk.count));
 }
 
 static void
@@ -177,7 +270,8 @@ TestConstantAndSelectionVectors()
 	for (uint16_t r = 0; r < 100; ++r)
 	{
 		chunk.int32_columns[0][r] = static_cast<int32_t>(r * 10);
-		chunk.nulls[0][r] = (r == 3) ? 1 : 0;
+		if (r == 3)
+			chunk.set_null(0, r);
 	}
 
 	/* O(1) Constant Vectors: zero flat array allocation for slots 1, 2, 3! */
@@ -226,8 +320,8 @@ TestConstantAndSelectionVectors()
 	assert(copy.int64_columns.has_slot(1));
 	for (uint16_t r = 0; r < 4; ++r)
 	{
-		assert(copy.int64_columns[1][r] == 99999999999LL && copy.nulls[1][r] == 0);
-		assert(copy.nulls[3][r] == 1);
+		assert(copy.int64_columns[1][r] == 99999999999LL && !copy.is_null(1, r));
+		assert(copy.is_null(3, r));
 		assert(std::memcmp(copy.get_string_ptr(2, r), "constant_payload_str", 20) == 0);
 	}
 }
@@ -249,10 +343,10 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	for (uint16_t r = 0; r < 8; ++r)
 	{
 		chunk.int32_columns[0][r] = vals[r];
-		chunk.nulls[0][r] = n0[r];
+		chunk.set_row_null(0, r, n0[r] != 0);
 		if (n1[r] == 0)
 			chunk.string_columns[1][r] = chunk.store_string_bytes(strs[r], static_cast<uint32_t>(std::strlen(strs[r])));
-		chunk.nulls[1][r] = n1[r];
+		chunk.set_row_null(1, r, n1[r] != 0);
 	}
 	chunk.set_int64_constant(2, 100, false);
 
@@ -268,9 +362,9 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	 *  - Row 7: 50!=10 (T), slot1 NULL -> NOT(UNKNOWN)=UNKNOWN -> MUST BE REJECTED!
 	 * Surviving physical rows MUST be strictly {3, 5}. */
 	pg_yaap::PgVector<FilterInputDesc> f1_in;
-	f1_in.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
-	f1_in.push_back(FilterInputDesc{2, 1, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
-	f1_in.push_back(FilterInputDesc{3, 2, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
+	f1_in.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
+	f1_in.push_back(FilterInputDesc{2, 1, yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING, 0, 0});
+	f1_in.push_back(FilterInputDesc{3, 2, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
 
 	pg_yaap::PgVector<char> f1_consts;
 	f1_consts.insert(f1_consts.end(), {'a', 'b', 'c'});
@@ -305,7 +399,7 @@ TestVectorizedKleeneFilterAndLazyChaining()
 
 	/* Filter 2 chained on lazy SelectionVector: slot0 > 35 -> keeps only physical row 5! */
 	pg_yaap::PgVector<FilterInputDesc> f2_in;
-	f2_in.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
+	f2_in.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
 	pg_yaap::PgVector<FilterStep> f2_steps;
 	f2_steps.push_back(FilterStep{FilterStepOp::INT32_CMP_CONST, QualOp::GT, 0, 0, 0, 0, UINT32_MAX, 0, 35});
 	pg_yaap::PgVector<FilterExprDesc> f2_exprs;
@@ -321,12 +415,12 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	/* Also verify Join row-0 Kleene 3-valued logic: NULL OR TRUE == TRUE, NOT(NULL) == FALSE */
 	Chunk jchunk;
 	jchunk.count = 1;
-	jchunk.nulls[0][0] = 1;
+	jchunk.set_null(0, 0);
 	jchunk.int32_columns[1][0] = 7;
-	jchunk.nulls[1][0] = 0;
+	jchunk.set_valid(1, 0);
 	HashJoinFilterInputDesc jin[2]{
-		{HashJoinOutputSide::LEFT, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0},
-		{HashJoinOutputSide::RIGHT, 1, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0},
+		{HashJoinOutputSide::LEFT, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0},
+		{HashJoinOutputSide::RIGHT, 1, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0},
 	};
 	FilterStep jsteps_not_null[2]{
 		{FilterStepOp::INT32_CMP_CONST, QualOp::EQ, 0, 0, 0, 0, UINT32_MAX, 0, 7},
@@ -355,16 +449,16 @@ TestVectorizedKleeneFilterAndLazyChaining()
 		dchunk.int32_columns[1][r] = w32;
 		dchunk.int64_columns[2][r] = (r == 2) ? INT64_MIN : ((r == 3) ? INT64_MAX : static_cast<int64_t>(v32) * 100000LL);
 		dchunk.int64_columns[3][r] = static_cast<int64_t>(w32) * 100000LL;
-		dchunk.nulls[0][r] = (r % 31 == 0) ? 1 : 0;
-		dchunk.nulls[1][r] = (r % 47 == 0) ? 1 : 0;
-		dchunk.nulls[2][r] = (r % 29 == 0) ? 1 : 0;
-		dchunk.nulls[3][r] = (r % 53 == 0) ? 1 : 0;
+		dchunk.set_row_null(0, r, r % 31 == 0);
+		dchunk.set_row_null(1, r, r % 47 == 0);
+		dchunk.set_row_null(2, r, r % 29 == 0);
+		dchunk.set_row_null(3, r, r % 53 == 0);
 	}
 	pg_yaap::PgVector<FilterInputDesc> din;
-	din.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
-	din.push_back(FilterInputDesc{2, 1, ColumnDecodeKind::INT32_INT4, ColumnDecodeKind::INT32_INT4, 0, 0});
-	din.push_back(FilterInputDesc{3, 2, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
-	din.push_back(FilterInputDesc{4, 3, ColumnDecodeKind::INT64_INT8, ColumnDecodeKind::INT64_INT8, 0, 0});
+	din.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
+	din.push_back(FilterInputDesc{2, 1, yaap::core::PhysicalType::INT32, yaap::core::PhysicalType::INT32, 0, 0});
+	din.push_back(FilterInputDesc{3, 2, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
+	din.push_back(FilterInputDesc{4, 3, yaap::core::PhysicalType::INT64, yaap::core::PhysicalType::INT64, 0, 0});
 
 	const QualOp ops[6] = {QualOp::LE, QualOp::LT, QualOp::EQ, QualOp::GE, QualOp::GT, QualOp::NE};
 	auto eval_op = [](int64_t a, int64_t b, QualOp op) -> bool {
@@ -509,10 +603,10 @@ TestBitmaskAndGenericCompareBitExact()
 	for (uint16_t r = 0; r < 8; ++r)
 	{
 		schunk.string_columns[0][r] = schunk.store_string_bytes(inputs_s[r], static_cast<uint32_t>(std::strlen(inputs_s[r])));
-		schunk.nulls[0][r] = (r == 5) ? 1 : 0; /* row 5 ('x') is NULL */
+		schunk.set_row_null(0, r, r == 5); /* row 5 ('x') is NULL */
 	}
 	pg_yaap::PgVector<FilterInputDesc> sin;
-	sin.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
+	sin.push_back(FilterInputDesc{1, 0, yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING, 0, 0});
 	FilterEvalWorkspace ws{};
 	uint16_t out_sel[pg_yaap::DEFAULT_CHUNK_SIZE];
 	auto run_sql_like = [&](const char *pat, std::vector<uint16_t> expected_rows) {
@@ -545,6 +639,110 @@ TestBitmaskAndGenericCompareBitExact()
 	run_sql_like("0%1%2%3%4%5%6%7%8%9%a%b%c%d%e%f%g%h%i", {7}); /* >16 tokens fallback */
 }
 
+static void
+TestNineBankUnifiedDictionaryAndConstants()
+{
+	using pg_yaap::pipeline::EvalFilterProgramVectorized;
+	using pg_yaap::pipeline::FilterExprDesc;
+	using pg_yaap::pipeline::FilterEvalWorkspace;
+	using pg_yaap::pipeline::FilterInputDesc;
+	using pg_yaap::pipeline::FilterInputSlotMode;
+	using pg_yaap::pipeline::FilterStep;
+	using pg_yaap::pipeline::FilterStepOp;
+	using pg_yaap::pipeline::QualOp;
+	using yaap::core::NumericWideInt;
+	using yaap::core::PhysicalType;
+	using yaap::core::WideIntFromInt64;
+
+	static_assert(sizeof(Chunk) < 64u * 1024u,
+		"9-bank DataChunk<2048> must stay below 64KB inline footprint");
+
+	Chunk chunk;
+	chunk.count = 4;
+
+	/* 1. Verify all 9 flat banks allocate & read back exact widths */
+	chunk.uint8_columns[0][0] = 200;
+	chunk.int16_columns[1][0] = -32000;
+	chunk.int32_columns[2][0] = -123456;
+	chunk.uint32_columns[3][0] = 3000000000u; /* > INT32_MAX */
+	chunk.int64_columns[4][0] = -9000000000000LL;
+	chunk.int128_columns[5][0] = WideIntFromInt64(1000000000000LL) * 1000000;
+	chunk.float32_columns[6][0] = 1.5f;
+	chunk.double_columns[7][0] = 2.25;
+	chunk.string_columns[8][0] = chunk.store_string_bytes("hello", 5);
+
+	assert(chunk.get_uint8(0, 0) == 200);
+	assert(chunk.get_int16(1, 0) == -32000);
+	assert(chunk.get_int32(2, 0) == -123456);
+	assert(chunk.get_uint32(3, 0) == 3000000000u);
+	assert(chunk.get_int64(4, 0) == -9000000000000LL);
+	assert(chunk.get_int128(5, 0) == WideIntFromInt64(1000000000000LL) * 1000000);
+	assert(chunk.get_float32(6, 0) == 1.5f);
+	assert(chunk.get_double(7, 0) == 2.25);
+	assert(std::memcmp(chunk.get_string_ptr(8, 0), "hello", 5) == 0);
+
+	/* 2. Constant slots across narrow/unsigned/wide/float32 banks */
+	chunk.set_uint8_constant(9, 42);
+	chunk.set_int16_constant(10, -77);
+	chunk.set_uint32_constant(11, 3500000000u);
+	chunk.set_int128_constant(12, WideIntFromInt64(9876543210123LL) * 1000);
+	chunk.set_float32_constant(13, -3.25f);
+	assert(chunk.get_uint8(9, 3) == 42);
+	assert(chunk.get_int16(10, 3) == -77);
+	assert(chunk.get_uint32(11, 3) == 3500000000u);
+	assert(chunk.get_int128(12, 3) == WideIntFromInt64(9876543210123LL) * 1000);
+	assert(chunk.get_float32(13, 3) == -3.25f);
+	chunk.materialize_constant_slot(12, chunk.count);
+	assert(!chunk.is_constant(12) && chunk.int128_columns.has_slot(12));
+	assert(chunk.int128_columns[12][2] == WideIntFromInt64(9876543210123LL) * 1000);
+
+	/* 3. Unified per-slot dictionary across INT16 & INT128 */
+	chunk.int16_columns[14][0] = 10;
+	chunk.int16_columns[14][1] = 20;
+	chunk.int128_columns[15][0] = WideIntFromInt64(1111111111111LL) * 100;
+	chunk.int128_columns[15][1] = WideIntFromInt64(2222222222222LL) * 100;
+	const uint16_t dict_idx[4] = {1, 0, 1, 0};
+	chunk.set_dictionary(16, PhysicalType::INT16, 14, dict_idx, 4);
+	chunk.set_dictionary(17, PhysicalType::INT128, 15, dict_idx, 4);
+	assert(chunk.has_dictionary(16) && chunk.get_int16(16, 0) == 20 && chunk.get_int16(16, 1) == 10);
+	assert(chunk.has_dictionary(17) && chunk.get_int128(17, 0) == chunk.int128_columns[15][1]);
+	chunk.materialize_dictionary_slot(17, chunk.count);
+	assert(!chunk.has_dictionary(17) && chunk.int128_columns[17][0] == chunk.int128_columns[15][1]);
+
+	/* 4. Native FilterStepOp: UINT8, INT16, UINT32 (>2^31 unsigned order), FLOAT32 */
+	Chunk fchunk;
+	fchunk.count = 3;
+	fchunk.uint8_columns[0][0] = 65; fchunk.uint8_columns[0][1] = 250; fchunk.uint8_columns[0][2] = 66;
+	fchunk.int16_columns[1][0] = -10; fchunk.int16_columns[1][1] = 5; fchunk.int16_columns[1][2] = 20;
+	fchunk.uint32_columns[2][0] = 10u; fchunk.uint32_columns[2][1] = 3000000000u; fchunk.uint32_columns[2][2] = 2000000000u;
+	fchunk.float32_columns[3][0] = 1.0f; fchunk.float32_columns[3][1] = 5.5f; fchunk.float32_columns[3][2] = 2.5f;
+
+	pg_yaap::PgVector<FilterInputDesc> inputs;
+	inputs.push_back(FilterInputDesc{1, 0, PhysicalType::INT8, PhysicalType::INT8, 0, 0});
+	inputs.push_back(FilterInputDesc{2, 1, PhysicalType::INT16, PhysicalType::INT16, 0, 0});
+	inputs.push_back(FilterInputDesc{3, 2, PhysicalType::UINT32, PhysicalType::UINT32, 0, 0});
+	inputs.push_back(FilterInputDesc{4, 3, PhysicalType::FLOAT32, PhysicalType::FLOAT32, 0, 0});
+
+	float f_thresh = 2.0f;
+	uint32_t f_bits = 0;
+	std::memcpy(&f_bits, &f_thresh, sizeof(float));
+	FilterStep steps[4]{
+		{FilterStepOp::UINT8_CMP_CONST, QualOp::GT, 0, 0, 0, 0, UINT32_MAX, 0, 100},
+		{FilterStepOp::INT16_CMP_CONST, QualOp::GE, 1, 0, 1, 0, UINT32_MAX, 0, 0},
+		{FilterStepOp::UINT32_CMP_CONST, QualOp::GT, 2, 0, 2, 0, UINT32_MAX, 0, 2500000000u},
+		{FilterStepOp::FLOAT32_CMP_CONST, QualOp::GT, 3, 0, 3, 0, UINT32_MAX, 0, f_bits},
+	};
+	FilterExprDesc exprs[4]{
+		{0, 1, 0, 0}, {1, 1, 1, 0}, {2, 1, 2, 0}, {3, 1, 3, 0}
+	};
+	FilterEvalWorkspace ws{};
+	uint16_t sel[pg_yaap::DEFAULT_CHUNK_SIZE];
+	const uint16_t matched = EvalFilterProgramVectorized(
+		inputs.data(), 4, FilterInputSlotMode::SCRATCH_INPUT_INDEX,
+		exprs, 4, steps, 4, nullptr, fchunk, ws, sel);
+	assert(matched == 1 && sel[0] == 1);
+}
+
 int
 main()
 {
@@ -553,5 +751,6 @@ main()
 	TestConstantAndSelectionVectors();
 	TestVectorizedKleeneFilterAndLazyChaining();
 	TestBitmaskAndGenericCompareBitExact();
+	TestNineBankUnifiedDictionaryAndConstants();
 	return 0;
 }

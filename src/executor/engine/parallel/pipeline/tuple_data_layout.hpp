@@ -31,38 +31,65 @@ extern "C" {
 #include "postgres.h"
 }
 
+#include "types/physical_type.hpp"
+
 #include <cstdint>
 
 namespace pg_yaap {
 namespace pipeline {
 
 /*
- * Compile-time cap on per-operator column counts. 32 covers all TPC-H
- * shapes (max ~12 cols including aggs at Q9). Layout struct size ≈ 1 KB.
+ * Compile-time cap on per-operator column counts.
  */
 static constexpr uint16_t TUPLE_DATA_MAX_COLUMNS = 192;
 
-/*
- * Column kind for fixed-width data columns. Scatter/gather dispatch on this
- * tag (no function pointers in DSA — see tuple_data_ops.cpp).
- *
- * INT32  is also used for char/bool/int16 (sign-extended to 4 bytes).
- * INT64  is also used for NUMERIC carried as scaled int64
- *        (see TdcColumnDesc::numeric_scale).
- *
- * STRING_REF stores a VecStringRef inline in the row. The pointed-to bytes
- * must remain owned by the surrounding pipeline object; current Milestone A
- * usage is limited to descriptor/output plumbing, not HashAgg/Order row-store
- * ownership.
- * TODO(Q3+): dedicated row-store string heap/ownership, INT128.
- */
 enum class TdcColumnKind : uint8_t {
-	INT32  = 0,
-	INT64  = 1,
-	DOUBLE = 2,
-	STRING_REF = 3,
-	INT128 = 4,
+	UINT8      = 0,
+	INT16      = 1,
+	INT32      = 2,
+	UINT32     = 3,
+	INT64      = 4,
+	INT128     = 5,
+	FLOAT32    = 6,
+	FLOAT64    = 7,
+	STRING_REF = 8,
 };
+
+inline TdcColumnKind
+PhysicalTypeToTdcKind(yaap::core::PhysicalType ptype) noexcept
+{
+	switch (yaap::core::CanonicalBankType(ptype))
+	{
+		case yaap::core::PhysicalType::INT8:    return TdcColumnKind::UINT8;
+		case yaap::core::PhysicalType::INT16:   return TdcColumnKind::INT16;
+		case yaap::core::PhysicalType::INT32:   return TdcColumnKind::INT32;
+		case yaap::core::PhysicalType::UINT32:  return TdcColumnKind::UINT32;
+		case yaap::core::PhysicalType::INT64:   return TdcColumnKind::INT64;
+		case yaap::core::PhysicalType::INT128:  return TdcColumnKind::INT128;
+		case yaap::core::PhysicalType::FLOAT32: return TdcColumnKind::FLOAT32;
+		case yaap::core::PhysicalType::FLOAT64: return TdcColumnKind::FLOAT64;
+		case yaap::core::PhysicalType::STRING:  return TdcColumnKind::STRING_REF;
+		default:                                return TdcColumnKind::INT64;
+	}
+}
+
+inline yaap::core::PhysicalType
+TdcKindToPhysicalType(TdcColumnKind kind) noexcept
+{
+	switch (kind)
+	{
+		case TdcColumnKind::UINT8:      return yaap::core::PhysicalType::INT8;
+		case TdcColumnKind::INT16:      return yaap::core::PhysicalType::INT16;
+		case TdcColumnKind::INT32:      return yaap::core::PhysicalType::INT32;
+		case TdcColumnKind::UINT32:     return yaap::core::PhysicalType::UINT32;
+		case TdcColumnKind::INT64:      return yaap::core::PhysicalType::INT64;
+		case TdcColumnKind::INT128:     return yaap::core::PhysicalType::INT128;
+		case TdcColumnKind::FLOAT32:    return yaap::core::PhysicalType::FLOAT32;
+		case TdcColumnKind::FLOAT64:    return yaap::core::PhysicalType::FLOAT64;
+		case TdcColumnKind::STRING_REF: return yaap::core::PhysicalType::STRING;
+		default:                        return yaap::core::PhysicalType::INVALID;
+	}
+}
 
 /*
  * Aggregate kind. Drives UpdateAggregates / CombineAggregates dispatch in
@@ -93,6 +120,8 @@ enum class TdcAggKind : uint8_t {
 	MIN_STRING   = 10,
 	MAX_STRING   = 11,
 	STDDEV_SAMP  = 12,
+	MIN_INT128   = 13,
+	MAX_INT128   = 14,
 };
 
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
@@ -111,9 +140,16 @@ static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
  *                   PG NUMERIC value and the in-row int64. Valid scales for
  *                   Q1 are 0/2/4/6.
  */
+enum TdcColFlags : uint8_t {
+	kTdcColFlagNone                = 0,
+	kTdcColFlagTrimsTrailingSpaces = 1 << 0,
+	kTdcColFlagIsSingleByteChar    = 1 << 1,
+	kTdcColFlagIsDecimal           = 1 << 2,
+};
+
 struct TdcColumnDesc {
 	TdcColumnKind kind;
-	uint8_t       _pad0;
+	uint8_t       flags;
 	uint16_t      offset;
 	uint16_t      width;
 	uint16_t      src_col_idx;
@@ -132,14 +168,15 @@ struct TdcColumnDesc {
  *   pg_agg_oid   - PG aggregate function Oid (diagnostics only in v1).
  */
 struct TdcAggregateDesc {
-	TdcAggKind kind;
-	uint8_t    input_is_string;
-	uint16_t   offset;
-	uint16_t   width;
-	uint16_t   src_col_idx;
-	int16_t    numeric_scale;
-	uint16_t   _pad1;
-	Oid        pg_agg_oid;
+	TdcAggKind               kind;
+	uint8_t                  input_is_string;
+	uint16_t                 offset;
+	uint16_t                 width;
+	uint16_t                 src_col_idx;
+	int16_t                  numeric_scale;
+	yaap::core::PhysicalType input_phys;
+	yaap::core::PhysicalType output_phys;
+	Oid                      pg_agg_oid;
 };
 
 /*
@@ -191,12 +228,15 @@ uint16_t TupleDataLayoutAppendColumn(TupleDataLayout *layout,
                                       TdcColumnKind kind,
                                       uint16_t src_col_idx,
                                       Oid pg_type_oid,
-                                      int16_t numeric_scale);
+                                      int16_t numeric_scale,
+                                      uint8_t flags = 0);
 uint16_t TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
-                                         TdcAggKind kind,
-                                         uint16_t src_col_idx,
-                                         Oid pg_agg_oid,
-								 int16_t numeric_scale);
+                                        TdcAggKind kind,
+                                        uint16_t src_col_idx,
+                                        Oid pg_agg_oid,
+                                        int16_t numeric_scale,
+                                        yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64,
+                                        yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64);
 uint16_t TupleDataLayoutAggregateWidth(TdcAggKind kind);
 void   TupleDataLayoutSeal(TupleDataLayout *layout);
 void   TupleDataLayoutEnableValidity(TupleDataLayout *layout);

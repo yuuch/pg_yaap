@@ -24,6 +24,14 @@ enum class NativeKernelId : uint16_t {
 	kNone = 0,
 
 	/* Integer / Decimal / Floating arithmetic */
+	kAddI16Checked,
+	kSubI16Checked,
+	kMulI16Checked,
+	kDivI16Checked,
+	kModI16Checked,
+	kNegI16Checked,
+	kAbsI16Checked,
+
 	kAddI32Checked,
 	kSubI32Checked,
 	kMulI32Checked,
@@ -52,6 +60,13 @@ enum class NativeKernelId : uint16_t {
 	kCeilDec,
 	kRescaleDec,
 
+	kAddF32,
+	kSubF32,
+	kMulF32,
+	kDivF32,
+	kNegF32,
+	kAbsF32,
+
 	kAddF64,
 	kSubF64,
 	kMulF64,
@@ -63,10 +78,13 @@ enum class NativeKernelId : uint16_t {
 	kCeilF64,
 
 	/* Comparisons (CmpKind encoded in step.op_param) */
+	kCmpU8,
+	kCmpI16,
 	kCmpI32,
 	kCmpI64,
 	kCmpU32,
 	kCmpDec,
+	kCmpF32,
 	kCmpF64,
 	kCmpStrEqNe,
 	kCmpStrOrder,

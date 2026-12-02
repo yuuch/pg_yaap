@@ -26,11 +26,15 @@ TupleDataLayoutColumnWidth(TdcColumnKind kind)
 {
 	switch (kind)
 	{
-	case TdcColumnKind::INT32:  return 4;
-	case TdcColumnKind::INT64:  return 8;
-	case TdcColumnKind::DOUBLE: return 8;
+	case TdcColumnKind::UINT8:      return 1;
+	case TdcColumnKind::INT16:      return 2;
+	case TdcColumnKind::INT32:      return 4;
+	case TdcColumnKind::UINT32:     return 4;
+	case TdcColumnKind::INT64:      return 8;
+	case TdcColumnKind::INT128:     return sizeof(NumericWideInt);
+	case TdcColumnKind::FLOAT32:    return 4;
+	case TdcColumnKind::FLOAT64:    return 8;
 	case TdcColumnKind::STRING_REF: return sizeof(VecStringRef);
-	case TdcColumnKind::INT128: return sizeof(NumericWideInt);
 	}
 	elog(ERROR, "pg_yaap: TupleDataLayoutColumnWidth: unknown TdcColumnKind %u",
 		 static_cast<unsigned>(kind));
@@ -52,6 +56,8 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MIN_NUMERIC:  return 8;
 		case TdcAggKind::MAX_INT64:    return 8;
 		case TdcAggKind::MAX_NUMERIC:  return 8;
+		case TdcAggKind::MIN_INT128:   return 24;
+		case TdcAggKind::MAX_INT128:   return 24;
 		case TdcAggKind::MIN_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::MAX_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::STDDEV_SAMP:  return 24;
@@ -82,7 +88,8 @@ TupleDataLayoutAppendColumn(TupleDataLayout *layout,
 							TdcColumnKind kind,
 							uint16_t src_col_idx,
 							Oid pg_type_oid,
-							int16_t numeric_scale)
+							int16_t numeric_scale,
+							uint8_t flags)
 {
 	Assert(layout != nullptr);
 	if (layout->column_count >= TUPLE_DATA_MAX_COLUMNS)
@@ -93,6 +100,7 @@ TupleDataLayoutAppendColumn(TupleDataLayout *layout,
 	const uint16_t width  = TupleDataLayoutColumnWidth(kind);
 	TdcColumnDesc &col    = layout->columns[idx];
 	col.kind          = kind;
+	col.flags         = flags;
 	col.offset        = layout->row_width;
 	col.width         = width;
 	col.src_col_idx   = src_col_idx;
@@ -110,7 +118,9 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 							   TdcAggKind kind,
 							   uint16_t src_col_idx,
 							   Oid pg_agg_oid,
-								 int16_t numeric_scale)
+							   int16_t numeric_scale,
+							   yaap::core::PhysicalType input_phys,
+							   yaap::core::PhysicalType output_phys)
 {
 	Assert(layout != nullptr);
 	if (layout->aggregate_count >= TUPLE_DATA_MAX_COLUMNS)
@@ -126,7 +136,8 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 	agg.width         = width;
 	agg.src_col_idx   = src_col_idx;
 	agg.numeric_scale = numeric_scale;
-	agg._pad1         = 0;
+	agg.input_phys    = yaap::core::CanonicalBankType(input_phys);
+	agg.output_phys   = yaap::core::CanonicalBankType(output_phys);
 	agg.pg_agg_oid    = pg_agg_oid;
 
 	layout->row_width       = static_cast<uint16_t>(layout->row_width + advance);

@@ -1,17 +1,22 @@
 extern "C" {
 #include "postgres.h"
+#include "catalog/pg_collation_d.h"
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgrprotos.h"
+#include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
+#include "utils/varlena.h"
 #include "varatt.h"
 }
 
 #include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "adapter/postgres/types/pg_numeric_layout.h"
 #include "executor/engine/core/types.hpp"
 #include "expression/expr_executor.hpp"
 
@@ -21,7 +26,7 @@ extern "C" {
 
 namespace yaap::adapter::postgres {
 
-using yaap::core::BatchVectorBank;
+using yaap::core::CanonicalBankType;
 using yaap::core::CoreErrorCode;
 using yaap::core::CoreEvalError;
 using yaap::core::EvalBatch;
@@ -149,6 +154,619 @@ BuildColumnCodecSpec(const LogicalType &type, const TypeRegistry &reg) noexcept
 	return spec;
 }
 
+bool
+BuildPgDeformSpec(const PgColumnCodecSpec &codec,
+				  uint32_t pg_type_oid,
+				  int16_t typlen,
+				  PhysicalType storage_phys,
+				  bool is_single_byte_char,
+				  bool is_decimal,
+				  const LogicalType &logical_type,
+				  PgDeformSpec &out_spec) noexcept
+{
+	const PhysicalType bank_phys = CanonicalBankType(storage_phys);
+	out_spec = PgDeformSpec{};
+	if (codec.kind != PgCodecKind::kNone)
+	{
+		switch (codec.kind)
+		{
+			case PgCodecKind::kBool:
+				out_spec.kind = PgDeformKind::kBool1;
+				return true;
+			case PgCodecKind::kChar1:
+				out_spec.kind = PgDeformKind::kChar1;
+				return true;
+			case PgCodecKind::kBpchar:
+				out_spec.kind = (bank_phys == PhysicalType::INT8)
+					? PgDeformKind::kBpchar1
+					: PgDeformKind::kStringRef;
+				return true;
+			case PgCodecKind::kDate:
+				out_spec.kind = PgDeformKind::kDate32;
+				return true;
+			case PgCodecKind::kInt2:
+				out_spec.kind = PgDeformKind::kInt16;
+				return true;
+			case PgCodecKind::kInt4:
+				out_spec.kind = PgDeformKind::kInt32;
+				return true;
+			case PgCodecKind::kUInt32Oid:
+				out_spec.kind = PgDeformKind::kUInt32;
+				return true;
+			case PgCodecKind::kInt8:
+			case PgCodecKind::kTime:
+			case PgCodecKind::kTimestamp:
+			case PgCodecKind::kTimestamptz:
+				out_spec.kind = PgDeformKind::kInt64;
+				return true;
+			case PgCodecKind::kNumericScaled:
+				out_spec.kind = (bank_phys == PhysicalType::INT128)
+					? PgDeformKind::kNumeric128
+					: PgDeformKind::kNumeric;
+				return true;
+			case PgCodecKind::kFloat4:
+				out_spec.kind = PgDeformKind::kFloat4;
+				return true;
+			case PgCodecKind::kFloat8:
+				out_spec.kind = PgDeformKind::kFloat8;
+				return true;
+			case PgCodecKind::kName:
+				out_spec.kind = PgDeformKind::kName;
+				return true;
+			case PgCodecKind::kText:
+			case PgCodecKind::kVarchar:
+			case PgCodecKind::kBytea:
+			case PgCodecKind::kVarlenaPassThrough:
+				out_spec.kind = PgDeformKind::kVarlenaRaw;
+				return true;
+			case PgCodecKind::kUuid:
+			case PgCodecKind::kFixedPassThrough:
+				out_spec.kind = PgDeformKind::kFixedBytes;
+				out_spec.fixed_byte_len = codec.fixed_len > 0
+					? codec.fixed_len
+					: (typlen > 0 ? static_cast<uint16_t>(typlen) : 0);
+				return true;
+			case PgCodecKind::kByValPassThrough:
+				if (bank_phys == PhysicalType::FLOAT32)
+					out_spec.kind = PgDeformKind::kFloat4;
+				else if (bank_phys == PhysicalType::FLOAT64)
+					out_spec.kind = (codec.byval_len == 4) ? PgDeformKind::kFloat4 : PgDeformKind::kFloat8;
+				else if (bank_phys == PhysicalType::UINT32)
+					out_spec.kind = PgDeformKind::kUInt32;
+				else if (bank_phys == PhysicalType::INT128)
+					out_spec.kind = PgDeformKind::kNumeric128;
+				else if (bank_phys == PhysicalType::INT64 && !is_decimal)
+					out_spec.kind = (codec.byval_len == 4) ? PgDeformKind::kUInt32 : PgDeformKind::kInt64;
+				else if (bank_phys == PhysicalType::INT8 || codec.byval_len == 1)
+					out_spec.kind = PgDeformKind::kChar1;
+				else if (bank_phys == PhysicalType::INT16 || codec.byval_len == 2)
+					out_spec.kind = PgDeformKind::kInt16;
+				else
+					out_spec.kind = PgDeformKind::kInt32;
+				return true;
+			case PgCodecKind::kCString:
+			case PgCodecKind::kNone:
+				break;
+		}
+	}
+
+	switch (bank_phys)
+	{
+		case PhysicalType::INT8:
+			if (is_single_byte_char)
+			{
+				out_spec.kind = (pg_type_oid == BPCHAROID)
+					? PgDeformKind::kBpchar1
+					: PgDeformKind::kChar1;
+				return true;
+			}
+			out_spec.kind = (pg_type_oid == BOOLOID) ? PgDeformKind::kBool1 : PgDeformKind::kChar1;
+			return true;
+		case PhysicalType::INT16:
+			out_spec.kind = PgDeformKind::kInt16;
+			return true;
+		case PhysicalType::INT32:
+			if (logical_type.id == LogicalTypeId::DATE || pg_type_oid == DATEOID)
+				out_spec.kind = PgDeformKind::kDate32;
+			else
+				out_spec.kind = PgDeformKind::kInt32;
+			return true;
+		case PhysicalType::UINT32:
+			out_spec.kind = PgDeformKind::kUInt32;
+			return true;
+		case PhysicalType::INT64:
+			out_spec.kind = is_decimal ? PgDeformKind::kNumeric : PgDeformKind::kInt64;
+			return true;
+		case PhysicalType::INT128:
+			out_spec.kind = PgDeformKind::kNumeric128;
+			return true;
+		case PhysicalType::FLOAT32:
+			out_spec.kind = PgDeformKind::kFloat4;
+			return true;
+		case PhysicalType::FLOAT64:
+			out_spec.kind = PgDeformKind::kFloat8;
+			return true;
+		case PhysicalType::STRING:
+			if (pg_type_oid == NAMEOID)
+				out_spec.kind = PgDeformKind::kName;
+			else if (pg_type_oid == UUIDOID)
+			{
+				out_spec.kind = PgDeformKind::kFixedBytes;
+				out_spec.fixed_byte_len = 16;
+			}
+			else
+			{
+				out_spec.kind = PgDeformKind::kStringRef;
+			}
+			return true;
+		default:
+			return false;
+	}
+}
+
+bool
+BuildPgDeformSpecFromAttr(uint32_t attr_type_oid,
+						  int16_t attr_typlen,
+						  bool attr_byval,
+						  bool has_attr,
+						  PhysicalType source_phys,
+						  bool source_is_single_byte_char,
+						  bool source_is_decimal,
+						  PgDeformSpec &out_spec) noexcept
+{
+	const PhysicalType bank_phys = CanonicalBankType(source_phys);
+	out_spec = PgDeformSpec{};
+	if (has_attr)
+	{
+		switch (attr_type_oid)
+		{
+			case BOOLOID:
+				out_spec.kind = PgDeformKind::kBool1;
+				return true;
+			case CHAROID:
+				out_spec.kind = PgDeformKind::kChar1;
+				return true;
+			case BPCHAROID:
+				out_spec.kind = (bank_phys == PhysicalType::INT8 && source_is_single_byte_char)
+					? PgDeformKind::kBpchar1
+					: PgDeformKind::kStringRef;
+				return true;
+			case DATEOID:
+				out_spec.kind = PgDeformKind::kDate32;
+				return true;
+			case INT2OID:
+				out_spec.kind = PgDeformKind::kInt16;
+				return true;
+			case INT4OID:
+				out_spec.kind = PgDeformKind::kInt32;
+				return true;
+			case INT8OID:
+			case TIMEOID:
+			case TIMESTAMPOID:
+			case TIMESTAMPTZOID:
+				out_spec.kind = PgDeformKind::kInt64;
+				return true;
+			case OIDOID:
+			case REGPROCOID:
+			case REGPROCEDUREOID:
+			case REGOPEROID:
+			case REGOPERATOROID:
+			case REGCLASSOID:
+			case REGTYPEOID:
+			case REGROLEOID:
+			case REGNAMESPACEOID:
+			case XIDOID:
+			case CIDOID:
+				out_spec.kind = PgDeformKind::kUInt32;
+				return true;
+			case NUMERICOID:
+				out_spec.kind = (bank_phys == PhysicalType::INT128)
+					? PgDeformKind::kNumeric128
+					: PgDeformKind::kNumeric;
+				return true;
+			case FLOAT4OID:
+				out_spec.kind = PgDeformKind::kFloat4;
+				return true;
+			case FLOAT8OID:
+				out_spec.kind = PgDeformKind::kFloat8;
+				return true;
+			case NAMEOID:
+				out_spec.kind = PgDeformKind::kName;
+				return true;
+			case UUIDOID:
+				out_spec.kind = PgDeformKind::kFixedBytes;
+				out_spec.fixed_byte_len = 16;
+				return true;
+			case TEXTOID:
+			case VARCHAROID:
+			case BYTEAOID:
+				out_spec.kind = PgDeformKind::kVarlenaRaw;
+				return true;
+			default:
+				break;
+		}
+	}
+
+	switch (bank_phys)
+	{
+		case PhysicalType::INT8:
+			if (source_is_single_byte_char)
+			{
+				out_spec.kind = (has_attr && !attr_byval)
+					? PgDeformKind::kBpchar1
+					: PgDeformKind::kChar1;
+				return true;
+			}
+			out_spec.kind = (has_attr && attr_byval && attr_typlen == 1)
+				? PgDeformKind::kChar1
+				: PgDeformKind::kBool1;
+			return true;
+		case PhysicalType::INT16:
+			out_spec.kind = PgDeformKind::kInt16;
+			return true;
+		case PhysicalType::INT32:
+			out_spec.kind = PgDeformKind::kInt32;
+			return true;
+		case PhysicalType::UINT32:
+			out_spec.kind = PgDeformKind::kUInt32;
+			return true;
+		case PhysicalType::INT64:
+			if (source_is_decimal)
+			{
+				out_spec.kind = PgDeformKind::kNumeric;
+				return true;
+			}
+			out_spec.kind = (has_attr && attr_byval && attr_typlen == 4)
+				? PgDeformKind::kUInt32
+				: PgDeformKind::kInt64;
+			return true;
+		case PhysicalType::INT128:
+			out_spec.kind = PgDeformKind::kNumeric128;
+			return true;
+		case PhysicalType::FLOAT32:
+			out_spec.kind = PgDeformKind::kFloat4;
+			return true;
+		case PhysicalType::FLOAT64:
+			out_spec.kind = (has_attr && attr_typlen == 4)
+				? PgDeformKind::kFloat4
+				: PgDeformKind::kFloat8;
+			return true;
+		case PhysicalType::STRING:
+			if (has_attr && !attr_byval && attr_typlen > 0)
+			{
+				out_spec.kind = PgDeformKind::kFixedBytes;
+				out_spec.fixed_byte_len = static_cast<uint16_t>(attr_typlen);
+			}
+			else
+			{
+				out_spec.kind = PgDeformKind::kVarlenaRaw;
+			}
+			return true;
+		default:
+			return false;
+	}
+}
+
+Oid
+PgEdgeCodec::PgTypeOidForLogicalType(const LogicalType &type) noexcept
+{
+	switch (type.id)
+	{
+		case LogicalTypeId::BOOLEAN:     return BOOLOID;
+		case LogicalTypeId::TINYINT:     return CHAROID;
+		case LogicalTypeId::SMALLINT:    return INT2OID;
+		case LogicalTypeId::INTEGER:     return INT4OID;
+		case LogicalTypeId::BIGINT:      return INT8OID;
+		case LogicalTypeId::HUGEINT:     return NUMERICOID;
+		case LogicalTypeId::UINTEGER:    return OIDOID;
+		case LogicalTypeId::REAL:        return FLOAT4OID;
+		case LogicalTypeId::DOUBLE:      return FLOAT8OID;
+		case LogicalTypeId::DECIMAL:     return NUMERICOID;
+		case LogicalTypeId::DATE:        return DATEOID;
+		case LogicalTypeId::TIME:        return TIMEOID;
+		case LogicalTypeId::TIMESTAMP:   return TIMESTAMPOID;
+		case LogicalTypeId::TIMESTAMPTZ: return TIMESTAMPTZOID;
+		case LogicalTypeId::INTERVAL:    return INTERVALOID;
+		case LogicalTypeId::VARCHAR:     return TEXTOID;
+		case LogicalTypeId::BPCHAR:      return BPCHAROID;
+		case LogicalTypeId::UUID:        return UUIDOID;
+		case LogicalTypeId::VARBINARY:   return BYTEAOID;
+		default:                         return InvalidOid;
+	}
+}
+
+Oid PgEdgeCodec::PgIntervalTypeOid() noexcept { return INTERVALOID; }
+Oid PgEdgeCodec::PgByteaTypeOid() noexcept { return BYTEAOID; }
+Oid PgEdgeCodec::PgDefaultCollationOid() noexcept { return DEFAULT_COLLATION_OID; }
+Oid PgEdgeCodec::PgCCollationOid() noexcept { return C_COLLATION_OID; }
+
+bool
+PgEdgeCodec::IsPgSingleByteCharType(Oid type_oid, int32 typmod) noexcept
+{
+	if (type_oid == CHAROID)
+		return true;
+	if (type_oid != BPCHAROID || typmod < VARHDRSZ)
+		return false;
+	return (typmod - VARHDRSZ) == 1;
+}
+
+bool PgEdgeCodec::IsPgDateOid(Oid oid) noexcept { return oid == DATEOID; }
+bool PgEdgeCodec::IsPgTimestampOid(Oid oid) noexcept { return oid == TIMESTAMPOID; }
+bool PgEdgeCodec::IsPgTimestamptzOid(Oid oid) noexcept { return oid == TIMESTAMPTZOID; }
+bool PgEdgeCodec::IsPgTimeOid(Oid oid) noexcept { return oid == TIMEOID; }
+bool PgEdgeCodec::IsPgBoolOid(Oid oid) noexcept { return oid == BOOLOID; }
+bool PgEdgeCodec::IsPgInt2Oid(Oid oid) noexcept { return oid == INT2OID; }
+bool PgEdgeCodec::IsPgInt4Oid(Oid oid) noexcept { return oid == INT4OID; }
+bool PgEdgeCodec::IsPgInt8Oid(Oid oid) noexcept { return oid == INT8OID; }
+bool PgEdgeCodec::IsPgFloat4Oid(Oid oid) noexcept { return oid == FLOAT4OID; }
+bool PgEdgeCodec::IsPgFloat8Oid(Oid oid) noexcept { return oid == FLOAT8OID; }
+bool PgEdgeCodec::IsPgNumericOid(Oid oid) noexcept { return oid == NUMERICOID; }
+
+bool
+PgEdgeCodec::IsPgOidTypeOid(Oid oid) noexcept
+{
+	switch (oid)
+	{
+		case OIDOID:
+		case REGPROCOID:
+		case REGPROCEDUREOID:
+		case REGOPEROID:
+		case REGOPERATOROID:
+		case REGCLASSOID:
+		case REGTYPEOID:
+		case REGROLEOID:
+		case REGNAMESPACEOID:
+		case XIDOID:
+		case CIDOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+bool PgEdgeCodec::IsPgBpcharOid(Oid oid) noexcept { return oid == BPCHAROID; }
+bool PgEdgeCodec::IsPgCharOid(Oid oid) noexcept { return oid == CHAROID; }
+bool PgEdgeCodec::IsPgNameOid(Oid oid) noexcept { return oid == NAMEOID; }
+bool PgEdgeCodec::IsPgUuidOid(Oid oid) noexcept { return oid == UUIDOID; }
+
+bool
+PgEdgeCodec::IsPgVarlenaStringOid(Oid oid) noexcept
+{
+	return oid == BPCHAROID || oid == TEXTOID || oid == VARCHAROID;
+}
+
+int
+PgEdgeCodec::CompareTextDefaultCollation(const char *a,
+										 uint32_t alen,
+										 const char *b,
+										 uint32_t blen)
+{
+	const char *sa = a != nullptr ? a : "";
+	const char *sb = b != nullptr ? b : "";
+	return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
+					  const_cast<char *>(sb), static_cast<int>(blen),
+					  DEFAULT_COLLATION_OID);
+}
+
+bool
+PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
+								   Oid target_type,
+								   int32 typmod,
+								   Datum &out)
+{
+	if (cstr == nullptr || !OidIsValid(target_type))
+		return false;
+	Oid input_func = InvalidOid;
+	Oid ioparam = InvalidOid;
+	getTypeInputInfo(target_type, &input_func, &ioparam);
+	FmgrInfo flinfo;
+	fmgr_info(input_func, &flinfo);
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	return InputFunctionCallSafe(&flinfo,
+								 const_cast<char *>(cstr),
+								 ioparam,
+								 typmod,
+								 reinterpret_cast<Node *>(&escontext),
+								 &out);
+}
+
+bool
+PgEdgeCodec::ConvertTextToDatum(const char *cstr,
+								const LogicalType &target_type,
+								int32 typmod,
+								Datum &out)
+{
+	return ConvertTextToDatumOid(cstr, PgTypeOidForLogicalType(target_type), typmod, out);
+}
+
+bool
+PgEdgeCodec::ExtractConstantStringBytes(const char *cstr,
+										bool is_null,
+										Oid type_oid,
+										int32 typmod,
+										std::vector<char> &out_bytes)
+{
+	out_bytes.clear();
+	if (cstr == nullptr || is_null)
+		return false;
+	Datum datum = 0;
+	if (!ConvertTextToDatumOid(cstr, type_oid, typmod, datum))
+		return false;
+	const char *ptr = nullptr;
+	size_t len = 0;
+	if (type_oid == BPCHAROID || type_oid == TEXTOID || type_oid == VARCHAROID)
+	{
+		text *txt = DatumGetTextPP(datum);
+		ptr = VARDATA_ANY(txt);
+		len = VARSIZE_ANY_EXHDR(txt);
+	}
+	else if (type_oid == NAMEOID)
+	{
+		Name nm = DatumGetName(datum);
+		ptr = NameStr(*nm);
+		len = strnlen(ptr, NAMEDATALEN);
+	}
+	else
+	{
+		ptr = cstr;
+		len = std::strlen(cstr);
+	}
+	out_bytes.assign(ptr, ptr + len);
+	return true;
+}
+
+LogicalType
+PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
+										int32 typmod,
+										PhysicalType storage_phys,
+										bool is_single_byte_char,
+										bool is_decimal) noexcept
+{
+	switch (CanonicalBankType(storage_phys))
+	{
+		case PhysicalType::INT8:
+			if (is_single_byte_char)
+				return (type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Bpchar(1);
+			return (type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Boolean();
+		case PhysicalType::INT16:
+			return LogicalType::Smallint();
+		case PhysicalType::INT32:
+			return (type_oid == DATEOID) ? LogicalType::Date() : LogicalType::Integer();
+		case PhysicalType::UINT32:
+			return LogicalType::UInteger();
+		case PhysicalType::INT64:
+			if (is_decimal)
+				return LogicalType::Decimal(18, static_cast<int8_t>(PgGetNumericScaleFromTypmod(typmod)));
+			if (type_oid == TIMESTAMPOID) return LogicalType::Timestamp();
+			if (type_oid == TIMESTAMPTZOID) return LogicalType::Timestamptz();
+			if (type_oid == TIMEOID) return LogicalType::Time();
+			return LogicalType::Bigint();
+		case PhysicalType::INT128:
+			if (is_decimal)
+				return LogicalType::Decimal(38, static_cast<int8_t>(PgGetNumericScaleFromTypmod(typmod)));
+			return LogicalType::Hugeint();
+		case PhysicalType::FLOAT32:
+			return LogicalType::Real();
+		case PhysicalType::FLOAT64:
+			return LogicalType::Double();
+		case PhysicalType::STRING:
+			if (type_oid == BPCHAROID)
+				return LogicalType::Bpchar(typmod >= VARHDRSZ ? static_cast<uint16_t>(typmod - VARHDRSZ) : 0);
+			if (type_oid == UUIDOID)
+				return LogicalType::Uuid();
+			if (type_oid == BYTEAOID)
+				return LogicalType::Varbinary();
+			return LogicalType::Varchar();
+		default:
+			return LogicalType::Invalid();
+	}
+}
+
+PhysicalType
+PgEdgeCodec::ClassifyPgOidStorageType(Oid type_oid,
+									  int32 typmod,
+									  bool &out_is_single_byte_char,
+									  bool &out_is_decimal,
+									  bool &out_supported) noexcept
+{
+	out_is_single_byte_char = false;
+	out_is_decimal = false;
+	out_supported = true;
+	switch (type_oid)
+	{
+		case BOOLOID:
+			return PhysicalType::INT8;
+		case CHAROID:
+			out_is_single_byte_char = true;
+			return PhysicalType::INT8;
+		case INT2OID:
+			return PhysicalType::INT16;
+		case INT4OID:
+		case DATEOID:
+			return PhysicalType::INT32;
+		case OIDOID:
+			return PhysicalType::UINT32;
+		case INT8OID:
+		case TIMEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return PhysicalType::INT64;
+		case FLOAT4OID:
+			return PhysicalType::FLOAT32;
+		case FLOAT8OID:
+			return PhysicalType::FLOAT64;
+		case NUMERICOID:
+		{
+			out_is_decimal = true;
+			uint8_t prec = 0;
+			int8_t scale = 0;
+			if (PgDecodeNumericTypmod(typmod, prec, scale) && prec > 18)
+				return PhysicalType::INT128;
+			return PhysicalType::INT64;
+		}
+		case BPCHAROID:
+			if (IsPgSingleByteCharType(type_oid, typmod))
+			{
+				out_is_single_byte_char = true;
+				return PhysicalType::INT8;
+			}
+			return PhysicalType::STRING;
+		case NAMEOID:
+		case TEXTOID:
+		case VARCHAROID:
+			return PhysicalType::STRING;
+		default:
+			out_supported = false;
+			return PhysicalType::INT32;
+	}
+}
+
+Datum
+PgEdgeCodec::EncodeUInt8SlotDatum(const PgColumnCodecSpec &spec, uint8_t val)
+{
+	switch (spec.kind)
+	{
+		case PgCodecKind::kBool:  return BoolGetDatum(val != 0);
+		case PgCodecKind::kChar1: return CharGetDatum(static_cast<char>(val));
+		case PgCodecKind::kBpchar:
+		{
+			BpChar *bp = static_cast<BpChar *>(palloc(VARHDRSZ + 1));
+			SET_VARSIZE(bp, VARHDRSZ + 1);
+			VARDATA(bp)[0] = static_cast<char>(val);
+			return PointerGetDatum(bp);
+		}
+		case PgCodecKind::kByValPassThrough:
+			if (spec.byval_len == 1)
+				return UInt8GetDatum(val);
+			return EncodeInt32SlotDatum(spec, static_cast<int32_t>(val));
+		default:
+			return EncodeInt32SlotDatum(spec, static_cast<int32_t>(val));
+	}
+}
+
+Datum
+PgEdgeCodec::EncodeInt16SlotDatum(const PgColumnCodecSpec &spec, int16_t val)
+{
+	if (spec.kind == PgCodecKind::kInt2)
+		return Int16GetDatum(val);
+	if (spec.kind == PgCodecKind::kByValPassThrough && spec.byval_len == 2)
+		return Int16GetDatum(val);
+	return EncodeInt32SlotDatum(spec, static_cast<int32_t>(val));
+}
+
+Datum
+PgEdgeCodec::EncodeUInt32SlotDatum(const PgColumnCodecSpec &spec, uint32_t val)
+{
+	if (spec.kind == PgCodecKind::kUInt32Oid)
+		return ObjectIdGetDatum(static_cast<Oid>(val));
+	if (spec.kind == PgCodecKind::kByValPassThrough && spec.byval_len == 4 &&
+		spec.physical_type == static_cast<uint8_t>(PhysicalType::UINT32))
+		return UInt32GetDatum(val);
+	if (spec.kind == PgCodecKind::kInt8)
+		return Int64GetDatum(static_cast<int64_t>(val));
+	return ObjectIdGetDatum(static_cast<Oid>(val));
+}
+
 Datum
 PgEdgeCodec::EncodeInt32SlotDatum(const PgColumnCodecSpec &spec, int32_t val)
 {
@@ -253,6 +871,14 @@ PgEdgeCodec::EncodeWide128SlotDatum(const PgColumnCodecSpec &spec,
 }
 
 Datum
+PgEdgeCodec::EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val)
+{
+	if (spec.kind == PgCodecKind::kFloat4)
+		return Float4GetDatum(val);
+	return EncodeDoubleSlotDatum(spec, static_cast<double>(val));
+}
+
+Datum
 PgEdgeCodec::EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val)
 {
 	switch (spec.kind)
@@ -345,41 +971,52 @@ PgEdgeCodec::EncodeDatumFromEvalRow(const PgColumnCodecSpec &spec,
 	const EvalBatchArena &arena = *batch.arena;
 	const bool is_const = arena.IsConstant(op.slot);
 
-	switch (op.bank)
+	switch (op.BankType())
 	{
-		case BatchVectorBank::INT32:
+		case PhysicalType::INT8:
 		{
-			const int32_t v = is_const
-				? arena.ConstantInt32(op.slot)
-				: arena.TryInt32Slot(op.slot)[row];
+			const uint8_t v = is_const ? arena.ConstantUInt8(op.slot) : arena.TryUInt8Slot(op.slot)[row];
+			return EncodeUInt8SlotDatum(spec, v);
+		}
+		case PhysicalType::INT16:
+		{
+			const int16_t v = is_const ? arena.ConstantInt16(op.slot) : arena.TryInt16Slot(op.slot)[row];
+			return EncodeInt16SlotDatum(spec, v);
+		}
+		case PhysicalType::INT32:
+		{
+			const int32_t v = is_const ? arena.ConstantInt32(op.slot) : arena.TryInt32Slot(op.slot)[row];
 			return EncodeInt32SlotDatum(spec, v);
 		}
-		case BatchVectorBank::INT64:
+		case PhysicalType::UINT32:
 		{
-			if ((is_const && arena.ConstantIsWide128(op.slot)) ||
-				(!is_const && arena.HasWide128(op.slot)))
-			{
-				const NumericWideInt w = is_const
-					? arena.ConstantWide128(op.slot)
-					: arena.GetWide128(op.slot, row);
-				return EncodeWide128SlotDatum(spec, w, op.type.scale);
-			}
-			const int64_t v = is_const
-				? arena.ConstantInt64(op.slot)
-				: arena.TryInt64Slot(op.slot)[row];
+			const uint32_t v = is_const ? arena.ConstantUInt32(op.slot) : arena.TryUInt32Slot(op.slot)[row];
+			return EncodeUInt32SlotDatum(spec, v);
+		}
+		case PhysicalType::INT64:
+		{
+			const int64_t v = is_const ? arena.ConstantInt64(op.slot) : arena.TryInt64Slot(op.slot)[row];
 			PgColumnCodecSpec tmp = spec;
 			if (op.type.id == LogicalTypeId::DECIMAL)
 				tmp.scale = op.type.scale;
 			return EncodeInt64SlotDatum(tmp, v);
 		}
-		case BatchVectorBank::DOUBLE:
+		case PhysicalType::INT128:
 		{
-			const double v = is_const
-				? arena.ConstantDouble(op.slot)
-				: arena.TryDoubleSlot(op.slot)[row];
+			const NumericWideInt w = is_const ? arena.ConstantInt128(op.slot) : arena.TryInt128Slot(op.slot)[row];
+			return EncodeWide128SlotDatum(spec, w, op.type.scale);
+		}
+		case PhysicalType::FLOAT32:
+		{
+			const float v = is_const ? arena.ConstantFloat32(op.slot) : arena.TryFloat32Slot(op.slot)[row];
+			return EncodeFloat32SlotDatum(spec, v);
+		}
+		case PhysicalType::FLOAT64:
+		{
+			const double v = is_const ? arena.ConstantDouble(op.slot) : arena.TryDoubleSlot(op.slot)[row];
 			return EncodeDoubleSlotDatum(spec, v);
 		}
-		case BatchVectorBank::STRING:
+		case PhysicalType::STRING:
 		{
 			const EvalStringRef ref = is_const
 				? arena.ConstantString(op.slot)
@@ -387,6 +1024,8 @@ PgEdgeCodec::EncodeDatumFromEvalRow(const PgColumnCodecSpec &spec,
 			const char *ptr = batch.GetStringPtr(ref);
 			return EncodeStringSlotDatum(spec, ptr, ref.len);
 		}
+		default:
+			break;
 	}
 	return (Datum) 0;
 }
@@ -441,6 +1080,140 @@ DecodeStringPayload(const PgColumnCodecSpec &spec,
 	}
 }
 
+static inline uint8_t
+DecodeUInt8Payload(const PgColumnCodecSpec &spec, Datum datum)
+{
+	switch (spec.kind)
+	{
+		case PgCodecKind::kBool:  return DatumGetBool(datum) ? 1 : 0;
+		case PgCodecKind::kChar1: return static_cast<uint8_t>(DatumGetChar(datum));
+		case PgCodecKind::kBpchar:
+		{
+			const char *ptr = nullptr;
+			uint32_t len = 0;
+			struct varlena *detoast = nullptr;
+			DecodeStringPayload(spec, datum, ptr, len, detoast);
+			const uint8_t v = (len > 0) ? static_cast<uint8_t>(ptr[0]) : static_cast<uint8_t>(' ');
+			if (detoast != nullptr)
+				pfree(detoast);
+			return v;
+		}
+		case PgCodecKind::kByValPassThrough:
+			return DatumGetUInt8(datum);
+		default:
+			return static_cast<uint8_t>(DatumGetInt32(datum));
+	}
+}
+
+static inline int32_t
+DecodeInt32Payload(const PgColumnCodecSpec &spec, Datum datum) noexcept
+{
+	switch (spec.kind)
+	{
+		case PgCodecKind::kDate: return static_cast<int32_t>(DatumGetDateADT(datum));
+		case PgCodecKind::kInt2: return static_cast<int32_t>(DatumGetInt16(datum));
+		case PgCodecKind::kByValPassThrough:
+			if (spec.byval_len == 1) return static_cast<int32_t>(static_cast<int8_t>(DatumGetUInt8(datum)));
+			if (spec.byval_len == 2) return static_cast<int32_t>(DatumGetInt16(datum));
+			return DatumGetInt32(datum);
+		default:
+			return DatumGetInt32(datum);
+	}
+}
+
+static inline uint32_t
+DecodeUInt32Payload(const PgColumnCodecSpec &spec, Datum datum) noexcept
+{
+	switch (spec.kind)
+	{
+		case PgCodecKind::kUInt32Oid:
+			return static_cast<uint32_t>(DatumGetObjectId(datum));
+		case PgCodecKind::kByValPassThrough:
+			return DatumGetUInt32(datum);
+		default:
+			return static_cast<uint32_t>(DatumGetObjectId(datum));
+	}
+}
+
+static inline NumericWideInt
+DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
+{
+	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
+	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
+	struct PackedGuard {
+		struct varlena *raw;
+		struct varlena *packed;
+		~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+	} guard{raw_vl, packed_vl};
+	Datum unpacked = PointerGetDatum(packed_vl);
+
+	NumericWideInt w{};
+	bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
+	if (!ok && !pg_yaap::VolVecNumericIsSpecial(packed_vl))
+	{
+		Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
+		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+		ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
+		if (r_packed != nullptr && r_packed != r_raw)
+			pfree(r_packed);
+		if (r_raw != nullptr)
+			pfree(r_raw);
+	}
+	if (!ok)
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+							"numeric return value exceeds 128-bit precision");
+	return w;
+}
+
+static inline int64_t
+DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
+{
+	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
+	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
+	struct PackedGuard {
+		struct varlena *raw;
+		struct varlena *packed;
+		~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+	} guard{raw_vl, packed_vl};
+	Datum unpacked = PointerGetDatum(packed_vl);
+
+	int64_t s64 = 0;
+	if (pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
+		return s64;
+
+	const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale);
+	if (!yaap::core::WideIntFitsInt64(w))
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+							"numeric return value exceeds 64-bit decimal precision");
+	return static_cast<int64_t>(WideIntLow64(w));
+}
+
+static inline int64_t
+DecodeInt64Payload(const PgColumnCodecSpec &spec, const StepOperand &out, Datum datum)
+{
+	if (spec.kind == PgCodecKind::kNumericScaled)
+	{
+		const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
+		return DecodeNumericScaled64Payload(datum, target_scale);
+	}
+	switch (spec.kind)
+	{
+		case PgCodecKind::kUInt32Oid:   return static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
+		case PgCodecKind::kTime:        return static_cast<int64_t>(DatumGetTimeADT(datum));
+		case PgCodecKind::kTimestamp:   return static_cast<int64_t>(DatumGetTimestamp(datum));
+		case PgCodecKind::kTimestamptz: return static_cast<int64_t>(DatumGetTimestampTz(datum));
+		case PgCodecKind::kByValPassThrough:
+			if (spec.byval_len == 4)
+				return (spec.physical_type == static_cast<uint8_t>(PhysicalType::UINT32))
+					? static_cast<int64_t>(DatumGetUInt32(datum))
+					: static_cast<int64_t>(DatumGetInt32(datum));
+			return DatumGetInt64(datum);
+		default:
+			return DatumGetInt64(datum);
+	}
+}
+
 void
 PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 								   Datum datum,
@@ -449,128 +1222,55 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 								   const StepOperand &out,
 								   uint16_t row)
 {
-	uint8_t *nulls = arena.EnsureNullsSlot(out.slot);
+	auto *validity = arena.EnsureValiditySlot(out.slot);
 	if (is_null)
 	{
-		nulls[row] = 1;
+		validity->set_null(row);
 		return;
 	}
-	nulls[row] = 0;
+	validity->set_valid(row);
 
-	switch (out.bank)
+	switch (out.BankType())
 	{
-		case BatchVectorBank::INT32:
-		{
-			int32_t v = 0;
-			switch (spec.kind)
-			{
-				case PgCodecKind::kBool:  v = DatumGetBool(datum) ? 1 : 0; break;
-				case PgCodecKind::kChar1: v = static_cast<int32_t>(static_cast<uint8_t>(DatumGetChar(datum))); break;
-				case PgCodecKind::kBpchar:
-				{
-					const char *ptr = nullptr;
-					uint32_t len = 0;
-					struct varlena *detoast = nullptr;
-					DecodeStringPayload(spec, datum, ptr, len, detoast);
-					v = (len > 0)
-						? static_cast<int32_t>(static_cast<uint8_t>(ptr[0]))
-						: static_cast<int32_t>(' ');
-					if (detoast != nullptr)
-						pfree(detoast);
-					break;
-				}
-				case PgCodecKind::kInt2:  v = static_cast<int32_t>(DatumGetInt16(datum)); break;
-				case PgCodecKind::kDate:  v = static_cast<int32_t>(DatumGetDateADT(datum)); break;
-				case PgCodecKind::kByValPassThrough:
-					v = (spec.byval_len == 1) ? static_cast<int32_t>(static_cast<int8_t>(DatumGetUInt8(datum)))
-						: (spec.byval_len == 2 ? static_cast<int32_t>(DatumGetInt16(datum))
-											   : DatumGetInt32(datum));
-					break;
-				default:
-					v = DatumGetInt32(datum);
-					break;
-			}
-			arena.EnsureInt32Slot(out.slot)[row] = v;
+		case PhysicalType::INT8:
+			arena.EnsureUInt8Slot(out.slot)[row] = DecodeUInt8Payload(spec, datum);
 			break;
-		}
-		case BatchVectorBank::INT64:
+		case PhysicalType::INT16:
+			arena.EnsureInt16Slot(out.slot)[row] = DatumGetInt16(datum);
+			break;
+		case PhysicalType::INT32:
+			arena.EnsureInt32Slot(out.slot)[row] = DecodeInt32Payload(spec, datum);
+			break;
+		case PhysicalType::UINT32:
+			arena.EnsureUInt32Slot(out.slot)[row] = DecodeUInt32Payload(spec, datum);
+			break;
+		case PhysicalType::INT64:
+			arena.EnsureInt64Slot(out.slot)[row] = DecodeInt64Payload(spec, out, datum);
+			break;
+		case PhysicalType::INT128:
 		{
 			if (spec.kind == PgCodecKind::kNumericScaled)
 			{
 				const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
-				struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-				struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
-				struct PackedGuard {
-					struct varlena *raw;
-					struct varlena *packed;
-					~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-				} guard{raw_vl, packed_vl};
-				Datum unpacked = PointerGetDatum(packed_vl);
-
-				int64_t s64 = 0;
-				if (!arena.HasWide128(out.slot) &&
-					pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
-				{
-					arena.EnsureInt64Slot(out.slot)[row] = s64;
-				}
-				else
-				{
-					NumericWideInt w{};
-					bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
-					if (!ok && !pg_yaap::VolVecNumericIsSpecial(packed_vl))
-					{
-						Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
-						struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-						struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-						ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
-						if (r_packed != nullptr && r_packed != r_raw)
-							pfree(r_packed);
-						if (r_raw != nullptr)
-							pfree(r_raw);
-					}
-					if (!ok)
-						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-											"numeric return value exceeds 128-bit precision");
-					if (!arena.HasWide128(out.slot) && yaap::core::WideIntFitsInt64(w))
-						arena.EnsureInt64Slot(out.slot)[row] = static_cast<int64_t>(w);
-					else
-						arena.SetWide128(out.slot, row, w);
-				}
-				break;
+				arena.EnsureInt128Slot(out.slot)[row] = DecodeNumericScaledWidePayload(datum, target_scale);
 			}
-			int64_t v = 0;
-			switch (spec.kind)
+			else
 			{
-				case PgCodecKind::kUInt32Oid:
-					v = static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
-					break;
-				case PgCodecKind::kTime:       v = static_cast<int64_t>(DatumGetTimeADT(datum)); break;
-				case PgCodecKind::kTimestamp:  v = static_cast<int64_t>(DatumGetTimestamp(datum)); break;
-				case PgCodecKind::kTimestamptz: v = static_cast<int64_t>(DatumGetTimestampTz(datum)); break;
-				case PgCodecKind::kByValPassThrough:
-					if (spec.byval_len == 4)
-						v = (spec.physical_type == static_cast<uint8_t>(PhysicalType::UINT32))
-							? static_cast<int64_t>(DatumGetUInt32(datum))
-							: static_cast<int64_t>(DatumGetInt32(datum));
-					else
-						v = DatumGetInt64(datum);
-					break;
-				default:
-					v = DatumGetInt64(datum);
-					break;
+				arena.EnsureInt128Slot(out.slot)[row] = yaap::core::WideIntFromInt64(DecodeInt64Payload(spec, out, datum));
 			}
-			arena.EnsureInt64Slot(out.slot)[row] = v;
 			break;
 		}
-		case BatchVectorBank::DOUBLE:
-		{
-			const double d = (spec.kind == PgCodecKind::kFloat4)
+		case PhysicalType::FLOAT32:
+			arena.EnsureFloat32Slot(out.slot)[row] = (spec.kind == PgCodecKind::kFloat4)
+				? DatumGetFloat4(datum)
+				: static_cast<float>(DatumGetFloat8(datum));
+			break;
+		case PhysicalType::FLOAT64:
+			arena.EnsureDoubleSlot(out.slot)[row] = (spec.kind == PgCodecKind::kFloat4)
 				? static_cast<double>(DatumGetFloat4(datum))
 				: DatumGetFloat8(datum);
-			arena.EnsureDoubleSlot(out.slot)[row] = d;
 			break;
-		}
-		case BatchVectorBank::STRING:
+		case PhysicalType::STRING:
 		{
 			const char *ptr = nullptr;
 			uint32_t len = 0;
@@ -581,6 +1281,8 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 				pfree(detoast);
 			break;
 		}
+		default:
+			break;
 	}
 }
 
@@ -591,124 +1293,55 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 									EvalBatchArena &arena,
 									const StepOperand &out)
 {
+	const PhysicalType bank = out.BankType();
 	if (is_null)
 	{
-		switch (out.bank)
-		{
-			case BatchVectorBank::INT32: arena.SetInt32Constant(out.slot, 0, true); break;
-			case BatchVectorBank::INT64: arena.SetInt64Constant(out.slot, 0, true); break;
-			case BatchVectorBank::DOUBLE: arena.SetDoubleConstant(out.slot, 0.0, true); break;
-			case BatchVectorBank::STRING: arena.SetStringConstant(out.slot, "", 0, true); break;
-		}
+		arena.SetNullConstant(out.slot, bank);
 		return;
 	}
 
-	switch (out.bank)
+	switch (bank)
 	{
-		case BatchVectorBank::INT32:
+		case PhysicalType::INT8:
+			arena.SetUInt8Constant(out.slot, DecodeUInt8Payload(spec, datum), false);
+			break;
+		case PhysicalType::INT16:
+			arena.SetInt16Constant(out.slot, DatumGetInt16(datum), false);
+			break;
+		case PhysicalType::INT32:
+			arena.SetInt32Constant(out.slot, DecodeInt32Payload(spec, datum), false);
+			break;
+		case PhysicalType::UINT32:
+			arena.SetUInt32Constant(out.slot, DecodeUInt32Payload(spec, datum), false);
+			break;
+		case PhysicalType::INT64:
+			arena.SetInt64Constant(out.slot, DecodeInt64Payload(spec, out, datum), false);
+			break;
+		case PhysicalType::INT128:
 		{
-			int32_t v = 0;
-			if (spec.kind == PgCodecKind::kBool) v = DatumGetBool(datum) ? 1 : 0;
-			else if (spec.kind == PgCodecKind::kChar1) v = static_cast<int32_t>(static_cast<uint8_t>(DatumGetChar(datum)));
-			else if (spec.kind == PgCodecKind::kBpchar)
-			{
-				const char *ptr = nullptr;
-				uint32_t len = 0;
-				struct varlena *detoast = nullptr;
-				DecodeStringPayload(spec, datum, ptr, len, detoast);
-				v = (len > 0)
-					? static_cast<int32_t>(static_cast<uint8_t>(ptr[0]))
-					: static_cast<int32_t>(' ');
-				if (detoast != nullptr)
-					pfree(detoast);
-			}
-			else if (spec.kind == PgCodecKind::kInt2) v = static_cast<int32_t>(DatumGetInt16(datum));
-			else if (spec.kind == PgCodecKind::kDate) v = static_cast<int32_t>(DatumGetDateADT(datum));
-			else if (spec.kind == PgCodecKind::kByValPassThrough)
-				v = (spec.byval_len == 1) ? static_cast<int32_t>(static_cast<int8_t>(DatumGetUInt8(datum)))
-					: (spec.byval_len == 2 ? static_cast<int32_t>(DatumGetInt16(datum))
-										   : DatumGetInt32(datum));
-			else v = DatumGetInt32(datum);
-			arena.SetInt32Constant(out.slot, v, false);
+			const NumericWideInt w = (spec.kind == PgCodecKind::kNumericScaled)
+				? DecodeNumericScaledWidePayload(datum, out.type.scale >= 0 ? out.type.scale : spec.scale)
+				: yaap::core::WideIntFromInt64(DecodeInt64Payload(spec, out, datum));
+			arena.SetInt128Constant(out.slot, w, false);
 			break;
 		}
-		case BatchVectorBank::INT64:
-		{
-			if (spec.kind == PgCodecKind::kNumericScaled)
-			{
-				const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
-				struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-				struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
-				struct PackedGuard {
-					struct varlena *raw;
-					struct varlena *packed;
-					~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-				} guard{raw_vl, packed_vl};
-				Datum unpacked = PointerGetDatum(packed_vl);
-
-				int64_t s64 = 0;
-				if (pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
-				{
-					arena.SetInt64Constant(out.slot, s64, false);
-				}
-				else
-				{
-					NumericWideInt w{};
-					bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
-					if (!ok && !pg_yaap::VolVecNumericIsSpecial(packed_vl))
-					{
-						Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
-						struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-						struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-						ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
-						if (r_packed != nullptr && r_packed != r_raw)
-							pfree(r_packed);
-						if (r_raw != nullptr)
-							pfree(r_raw);
-					}
-					if (!ok)
-						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-											"numeric return value exceeds 128-bit precision");
-					if (yaap::core::WideIntFitsInt64(w))
-						arena.SetInt64Constant(out.slot, static_cast<int64_t>(w), false);
-					else
-						arena.SetWide128Constant(out.slot, w, false);
-				}
-				break;
-			}
-			int64_t v = 0;
-			switch (spec.kind)
-			{
-				case PgCodecKind::kUInt32Oid:
-					v = static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
-					break;
-				case PgCodecKind::kTime:       v = static_cast<int64_t>(DatumGetTimeADT(datum)); break;
-				case PgCodecKind::kTimestamp:  v = static_cast<int64_t>(DatumGetTimestamp(datum)); break;
-				case PgCodecKind::kTimestamptz: v = static_cast<int64_t>(DatumGetTimestampTz(datum)); break;
-				case PgCodecKind::kByValPassThrough:
-					if (spec.byval_len == 4)
-						v = (spec.physical_type == static_cast<uint8_t>(PhysicalType::UINT32))
-							? static_cast<int64_t>(DatumGetUInt32(datum))
-							: static_cast<int64_t>(DatumGetInt32(datum));
-					else
-						v = DatumGetInt64(datum);
-					break;
-				default:
-					v = DatumGetInt64(datum);
-					break;
-			}
-			arena.SetInt64Constant(out.slot, v, false);
+		case PhysicalType::FLOAT32:
+			arena.SetFloat32Constant(
+				out.slot,
+				(spec.kind == PgCodecKind::kFloat4)
+					? DatumGetFloat4(datum)
+					: static_cast<float>(DatumGetFloat8(datum)),
+				false);
 			break;
-		}
-		case BatchVectorBank::DOUBLE:
-		{
-			const double d = (spec.kind == PgCodecKind::kFloat4)
-				? static_cast<double>(DatumGetFloat4(datum))
-				: DatumGetFloat8(datum);
-			arena.SetDoubleConstant(out.slot, d, false);
+		case PhysicalType::FLOAT64:
+			arena.SetDoubleConstant(
+				out.slot,
+				(spec.kind == PgCodecKind::kFloat4)
+					? static_cast<double>(DatumGetFloat4(datum))
+					: DatumGetFloat8(datum),
+				false);
 			break;
-		}
-		case BatchVectorBank::STRING:
+		case PhysicalType::STRING:
 		{
 			const char *ptr = nullptr;
 			uint32_t len = 0;
@@ -719,6 +1352,8 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 				pfree(detoast);
 			break;
 		}
+		default:
+			break;
 	}
 }
 

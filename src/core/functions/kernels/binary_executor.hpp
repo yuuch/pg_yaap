@@ -211,7 +211,15 @@ template <typename T>
 inline bool
 IsSafeRangeCC(const T *__restrict lp, const T *__restrict rp, uint16_t count, bool is_mul) noexcept
 {
-	if constexpr (std::is_same_v<T, int32_t>)
+	if constexpr (std::is_same_v<T, int16_t>)
+	{
+		if (!is_mul)
+			return MaxSignMagnitudeFoldOr2_16(lp, rp, count) < (uint16_t{1} << 14);
+		const uint16_t fl = MaxSignMagnitudeFold16(lp, count);
+		const uint16_t fr = MaxSignMagnitudeFold16(rp, count);
+		return SignMagnitudeBitsFromFold16(fl) + SignMagnitudeBitsFromFold16(fr) <= 14;
+	}
+	else if constexpr (std::is_same_v<T, int32_t>)
 	{
 		if (!is_mul)
 			return MaxSignMagnitudeFoldOr2_32(lp, rp, count) < (uint32_t{1} << 30);
@@ -235,7 +243,15 @@ IsSafeRangeCR(const T *__restrict lp, T rc, uint16_t count, bool is_mul) noexcep
 {
 	if (is_mul && rc == 0)
 		return true;
-	if constexpr (std::is_same_v<T, int32_t>)
+	if constexpr (std::is_same_v<T, int16_t>)
+	{
+		const uint16_t fl = MaxSignMagnitudeFold16(lp, count);
+		const uint16_t fr = FoldInt16SignMagnitude(rc);
+		return is_mul
+			? (SignMagnitudeBitsFromFold16(fl) + SignMagnitudeBitsFromFold16(fr) <= 14)
+			: ((fl | fr) < (uint16_t{1} << 14));
+	}
+	else if constexpr (std::is_same_v<T, int32_t>)
 	{
 		const uint32_t fl = MaxSignMagnitudeFold32(lp, count);
 		const uint32_t fr = FoldInt32SignMagnitude(rc);
@@ -286,8 +302,8 @@ BinaryExecuteViews(EvalCtx &ctx,
 
 	if (l.is_const_null || r.is_const_null)
 	{
-		uint8_t *on = out.nulls;
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
+		EvalValidityMask *ov = out.validity;
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) { ov->set_null(row); });
 		return;
 	}
 	if (l.is_const && r.is_const)
@@ -296,10 +312,10 @@ BinaryExecuteViews(EvalCtx &ctx,
 			return;
 		const Out res = static_cast<Out>(Op::Apply(l.const_val, r.const_val));
 		Out *op_ptr = out.data;
-		uint8_t *on = out.nulls;
+		EvalValidityMask *ov = out.validity;
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = res;
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 		return;
 	}
@@ -311,7 +327,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 			const uint16_t count = batch.physical_count;
 			if (!l.is_const && !r.is_const)
 			{
-				PropagateBinaryNullsKnown(out.nulls, l.nulls, l.has_nulls, r.nulls, r.has_nulls, count);
+				PropagateBinaryNullsKnown(out.validity, l.validity, l.has_nulls, r.validity, r.has_nulls, count);
 				const bool same_l = static_cast<const void *>(out.data) == static_cast<const void *>(l.data);
 				const bool same_r = static_cast<const void *>(out.data) == static_cast<const void *>(r.data);
 				if constexpr (std::is_same_v<L, Out> && std::is_same_v<R, Out>)
@@ -343,7 +359,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 			}
 			if (!l.is_const)
 			{
-				PropagateUnaryNullsKnown(out.nulls, l.nulls, l.has_nulls, count);
+				PropagateUnaryNullsKnown(out.validity, l.validity, l.has_nulls, count);
 				if constexpr (std::is_same_v<L, Out>)
 				{
 					if (out.data == l.data)
@@ -355,7 +371,7 @@ BinaryExecuteViews(EvalCtx &ctx,
 				detail::RunDenseBinCR<Op, L, R, Out>(l.data, r.const_val, out.data, count);
 				return;
 			}
-			PropagateUnaryNullsKnown(out.nulls, r.nulls, r.has_nulls, count);
+			PropagateUnaryNullsKnown(out.validity, r.validity, r.has_nulls, count);
 			if constexpr (std::is_same_v<R, Out>)
 			{
 				if (out.data == r.data)
@@ -371,12 +387,12 @@ BinaryExecuteViews(EvalCtx &ctx,
 
 	const L *lp = l.data;
 	const R *rp = r.data;
-	const uint8_t *ln = l.nulls;
-	const uint8_t *rn = r.nulls;
+	const EvalValidityMask *lv = l.validity;
+	const EvalValidityMask *rv = r.validity;
 	const L lc = l.const_val;
 	const R rc = r.const_val;
 	Out *op_ptr = out.data;
-	uint8_t *on = out.nulls;
+	EvalValidityMask *ov = out.validity;
 
 	if (!l.is_const && !r.is_const)
 	{
@@ -385,29 +401,39 @@ BinaryExecuteViews(EvalCtx &ctx,
 			if (l.has_nulls && r.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					const bool is_n = lv->row_is_null(row) || rv->row_is_null(row);
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = static_cast<uint8_t>(ln[row] | rn[row]);
+					ov->set_row_null(row, is_n);
 				});
 			}
 			else if (l.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					const bool is_n = lv->row_is_null(row);
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = ln[row];
+					ov->set_row_null(row, is_n);
 				});
 			}
 			else if (r.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					const bool is_n = rv->row_is_null(row);
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = rn[row];
+					ov->set_row_null(row, is_n);
+				});
+			}
+			else if (ctx.active_rows_override == nullptr)
+			{
+				ov->set_all_valid();
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
 				});
 			}
 			else
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = 0;
+					ov->set_valid(row);
 				});
 			}
 		}
@@ -416,33 +442,40 @@ BinaryExecuteViews(EvalCtx &ctx,
 			if (l.has_nulls && r.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					if ((ln[row] | rn[row]) != 0) { on[row] = 1; return; }
+					if (lv->row_is_null(row) || rv->row_is_null(row)) { ov->set_null(row); return; }
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = 0;
+					ov->set_valid(row);
 				});
 			}
 			else if (l.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					if (ln[row] != 0) { on[row] = 1; return; }
+					if (lv->row_is_null(row)) { ov->set_null(row); return; }
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = 0;
+					ov->set_valid(row);
 				});
 			}
 			else
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					if (rn[row] != 0) { on[row] = 1; return; }
+					if (rv->row_is_null(row)) { ov->set_null(row); return; }
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-					on[row] = 0;
+					ov->set_valid(row);
 				});
 			}
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
+			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		return;
@@ -455,31 +488,46 @@ BinaryExecuteViews(EvalCtx &ctx,
 			if (l.has_nulls)
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					const bool is_n = lv->row_is_null(row);
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
-					on[row] = ln[row];
+					ov->set_row_null(row, is_n);
+				});
+			}
+			else if (ctx.active_rows_override == nullptr)
+			{
+				ov->set_all_valid();
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
 				});
 			}
 			else
 			{
 				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
-					on[row] = 0;
+					ov->set_valid(row);
 				});
 			}
 		}
 		else if (l.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				if (ln[row] != 0) { on[row] = 1; return; }
+				if (lv->row_is_null(row)) { ov->set_null(row); return; }
 				op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
-				on[row] = 0;
+				ov->set_valid(row);
+			});
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
 			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		return;
@@ -490,31 +538,46 @@ BinaryExecuteViews(EvalCtx &ctx,
 		if (r.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				const bool is_n = rv->row_is_null(row);
 				op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
-				on[row] = rn[row];
+				ov->set_row_null(row, is_n);
+			});
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
 			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 	}
 	else if (r.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (rn[row] != 0) { on[row] = 1; return; }
+			if (rv->row_is_null(row)) { ov->set_null(row); return; }
 			op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
-			on[row] = 0;
+			ov->set_valid(row);
+		});
+	}
+	else if (ctx.active_rows_override == nullptr)
+	{
+		ov->set_all_valid();
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
 		});
 	}
 	else
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 	}
 }
@@ -572,8 +635,8 @@ BinaryExecuteChecked(EvalCtx &ctx,
 
 	if (l.is_const_null || r.is_const_null)
 	{
-		uint8_t *on = out.nulls;
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
+		EvalValidityMask *ov = out.validity;
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) { ov->set_null(row); });
 		return;
 	}
 	if (l.is_const && r.is_const)
@@ -582,10 +645,10 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			return;
 		const T res = eval_scalar_checked(l.const_val, r.const_val);
 		T *op_ptr = out.data;
-		uint8_t *on = out.nulls;
+		EvalValidityMask *ov = out.validity;
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = res;
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 		return;
 	}
@@ -600,7 +663,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			if (!(kSkipSafeRangeFor64BitMul && !in_place) &&
 				YAAP_LIKELY(detail::IsSafeRangeCC(l.data, r.data, count, Op::kIsMul)))
 			{
-				PropagateBinaryNullsKnown(out.nulls, l.nulls, l.has_nulls, r.nulls, r.has_nulls, count);
+				PropagateBinaryNullsKnown(out.validity, l.validity, l.has_nulls, r.validity, r.has_nulls, count);
 				using UncheckedOp = detail::UncheckedBinaryAdapter<Op>;
 				if (out.data == l.data && out.data == r.data)
 					detail::RunDenseBinInPlaceBoth<UncheckedOp, T>(out.data, count);
@@ -614,15 +677,15 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			}
 			if (!in_place)
 			{
-				PropagateBinaryNullsKnown(out.nulls, l.nulls, l.has_nulls, r.nulls, r.has_nulls, count);
-				const bool ov = detail::Stage1CheckedCC<Op, T>(l.data, r.data, out.data, count);
-				if (YAAP_UNLIKELY(ov))
+				PropagateBinaryNullsKnown(out.validity, l.validity, l.has_nulls, r.validity, r.has_nulls, count);
+				const bool ov_flag = detail::Stage1CheckedCC<Op, T>(l.data, r.data, out.data, count);
+				if (YAAP_UNLIKELY(ov_flag))
 				{
 					const T *lp = l.data;
 					const T *rp = r.data;
-					const uint8_t *on = out.nulls;
+					const EvalValidityMask *ov = out.validity;
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (on[row] == 0)
+						if (ov->row_is_valid(row))
 							(void) eval_scalar_checked(lp[row], rp[row]);
 					});
 				}
@@ -635,7 +698,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			if (!(kSkipSafeRangeFor64BitMul && !in_place) &&
 				YAAP_LIKELY(detail::IsSafeRangeCR(l.data, r.const_val, count, Op::kIsMul)))
 			{
-				PropagateUnaryNullsKnown(out.nulls, l.nulls, l.has_nulls, count);
+				PropagateUnaryNullsKnown(out.validity, l.validity, l.has_nulls, count);
 				using UncheckedOp = detail::UncheckedBinaryAdapter<Op>;
 				if (in_place)
 					detail::RunDenseBinCRInPlace<UncheckedOp, T, T>(out.data, r.const_val, count);
@@ -645,15 +708,15 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			}
 			if (!in_place)
 			{
-				PropagateUnaryNullsKnown(out.nulls, l.nulls, l.has_nulls, count);
-				const bool ov = detail::Stage1CheckedCR<Op, T>(l.data, r.const_val, out.data, count);
-				if (YAAP_UNLIKELY(ov))
+				PropagateUnaryNullsKnown(out.validity, l.validity, l.has_nulls, count);
+				const bool ov_flag = detail::Stage1CheckedCR<Op, T>(l.data, r.const_val, out.data, count);
+				if (YAAP_UNLIKELY(ov_flag))
 				{
 					const T *lp = l.data;
 					const T rc = r.const_val;
-					const uint8_t *on = out.nulls;
+					const EvalValidityMask *ov = out.validity;
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (on[row] == 0)
+						if (ov->row_is_valid(row))
 							(void) eval_scalar_checked(lp[row], rc);
 					});
 				}
@@ -666,7 +729,7 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			if (!(kSkipSafeRangeFor64BitMul && !in_place) &&
 				YAAP_LIKELY(detail::IsSafeRangeCR(r.data, l.const_val, count, Op::kIsMul)))
 			{
-				PropagateUnaryNullsKnown(out.nulls, r.nulls, r.has_nulls, count);
+				PropagateUnaryNullsKnown(out.validity, r.validity, r.has_nulls, count);
 				using UncheckedOp = detail::UncheckedBinaryAdapter<Op>;
 				if (in_place)
 					detail::RunDenseBinRCInPlace<UncheckedOp, T, T>(l.const_val, out.data, count);
@@ -676,15 +739,15 @@ BinaryExecuteChecked(EvalCtx &ctx,
 			}
 			if (!in_place)
 			{
-				PropagateUnaryNullsKnown(out.nulls, r.nulls, r.has_nulls, count);
-				const bool ov = detail::Stage1CheckedRC<Op, T>(l.const_val, r.data, out.data, count);
-				if (YAAP_UNLIKELY(ov))
+				PropagateUnaryNullsKnown(out.validity, r.validity, r.has_nulls, count);
+				const bool ov_flag = detail::Stage1CheckedRC<Op, T>(l.const_val, r.data, out.data, count);
+				if (YAAP_UNLIKELY(ov_flag))
 				{
 					const T lc = l.const_val;
 					const T *rp = r.data;
-					const uint8_t *on = out.nulls;
+					const EvalValidityMask *ov = out.validity;
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (on[row] == 0)
+						if (ov->row_is_valid(row))
 							(void) eval_scalar_checked(lc, rp[row]);
 					});
 				}
@@ -695,44 +758,51 @@ BinaryExecuteChecked(EvalCtx &ctx,
 
 	const T *lp = l.data;
 	const T *rp = r.data;
-	const uint8_t *ln = l.nulls;
-	const uint8_t *rn = r.nulls;
+	const EvalValidityMask *lv = l.validity;
+	const EvalValidityMask *rv = r.validity;
 	const T lc = l.const_val;
 	const T rc = r.const_val;
 	T *op_ptr = out.data;
-	uint8_t *on = out.nulls;
+	EvalValidityMask *ov = out.validity;
 
 	if (!l.is_const && !r.is_const)
 	{
 		if (l.has_nulls && r.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				if ((ln[row] | rn[row]) != 0) { on[row] = 1; return; }
+				if (lv->row_is_null(row) || rv->row_is_null(row)) { ov->set_null(row); return; }
 				op_ptr[row] = eval_scalar_checked(lp[row], rp[row]);
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		else if (l.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				if (ln[row] != 0) { on[row] = 1; return; }
+				if (lv->row_is_null(row)) { ov->set_null(row); return; }
 				op_ptr[row] = eval_scalar_checked(lp[row], rp[row]);
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		else if (r.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				if (rn[row] != 0) { on[row] = 1; return; }
+				if (rv->row_is_null(row)) { ov->set_null(row); return; }
 				op_ptr[row] = eval_scalar_checked(lp[row], rp[row]);
-				on[row] = 0;
+				ov->set_valid(row);
+			});
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = eval_scalar_checked(lp[row], rp[row]);
 			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = eval_scalar_checked(lp[row], rp[row]);
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		return;
@@ -743,16 +813,23 @@ BinaryExecuteChecked(EvalCtx &ctx,
 		if (l.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				if (ln[row] != 0) { on[row] = 1; return; }
+				if (lv->row_is_null(row)) { ov->set_null(row); return; }
 				op_ptr[row] = eval_scalar_checked(lp[row], rc);
-				on[row] = 0;
+				ov->set_valid(row);
+			});
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = eval_scalar_checked(lp[row], rc);
 			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = eval_scalar_checked(lp[row], rc);
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		return;
@@ -761,16 +838,23 @@ BinaryExecuteChecked(EvalCtx &ctx,
 	if (r.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (rn[row] != 0) { on[row] = 1; return; }
+			if (rv->row_is_null(row)) { ov->set_null(row); return; }
 			op_ptr[row] = eval_scalar_checked(lc, rp[row]);
-			on[row] = 0;
+			ov->set_valid(row);
+		});
+	}
+	else if (ctx.active_rows_override == nullptr)
+	{
+		ov->set_all_valid();
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			op_ptr[row] = eval_scalar_checked(lc, rp[row]);
 		});
 	}
 	else
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = eval_scalar_checked(lc, rp[row]);
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 	}
 }

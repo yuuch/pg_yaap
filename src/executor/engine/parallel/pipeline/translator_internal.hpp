@@ -116,11 +116,6 @@ bool MapProjectedExprSchema(const yaap::core::LogicalType &type,
 			 const yaap::core::TypeRegistry &reg,
 			 uint8_t slot,
 			 ColumnSchema &out);
-bool MapProjectedExprSchema(Oid type_oid,
-			 int32 typmod,
-			 int8_t numeric_scale,
-			 uint8_t slot,
-			 ColumnSchema &out);
 
 bool ExtractFilterQual(List *qual,
 		       Oid relid,

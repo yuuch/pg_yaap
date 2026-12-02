@@ -6,7 +6,6 @@ extern "C" {
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/tableam.h"
-#include "catalog/pg_type_d.h"
 #include "executor/tuptable.h"
 #include "executor/instrument.h"
 #include "fmgr.h"
@@ -206,169 +205,49 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
 }
 
 /*
- * Map planner-published per-column decode kind onto the deformer's
- * physical decode kind. The two enums are intentionally distinct:
- * ColumnDecodeKind is the projection-layer contract (lives in the
- * descriptor IR, must stay stable across processes); DeformDecodeKind
- * is the physical decoder's per-target tag and may add new kinds
- * (e.g. kBpchar1) without touching the descriptor format. Returns
- * false for ColumnDecodeKind::NONE so caller can hard-error.
+ * Map planner-published per-column schema metadata onto the deformer's
+ * physical PgDeformKind. Delegates PG OID / codec classification cleanly
+ * to the PostgreSQL adapter's BuildPgDeformSpec().
  */
 static inline bool
 MapColumnToDeformKind(const ColumnSchema &col,
-                      DeformDecodeKind &out_kind,
+                      yaap::adapter::postgres::PgDeformKind &out_kind,
                       uint16_t &out_fixed_len)
 {
-	using yaap::adapter::postgres::PgCodecKind;
-	out_fixed_len = 0;
-
-	if (col.codec.kind != PgCodecKind::kNone)
-	{
-		switch (col.codec.kind)
-		{
-			case PgCodecKind::kBool:
-				out_kind = DeformDecodeKind::kBool1;
-				return true;
-			case PgCodecKind::kChar1:
-				out_kind = DeformDecodeKind::kChar1;
-				return true;
-			case PgCodecKind::kBpchar:
-				out_kind = (col.decode_kind == ColumnDecodeKind::INT32_CHAR)
-					? DeformDecodeKind::kBpchar1
-					: DeformDecodeKind::kStringRef;
-				return true;
-			case PgCodecKind::kDate:
-				out_kind = DeformDecodeKind::kDate32;
-				return true;
-			case PgCodecKind::kInt2:
-				out_kind = DeformDecodeKind::kInt16;
-				return true;
-			case PgCodecKind::kInt4:
-				out_kind = DeformDecodeKind::kInt32;
-				return true;
-			case PgCodecKind::kUInt32Oid:
-				out_kind = DeformDecodeKind::kUInt32;
-				return true;
-			case PgCodecKind::kInt8:
-			case PgCodecKind::kTime:
-			case PgCodecKind::kTimestamp:
-			case PgCodecKind::kTimestamptz:
-				out_kind = DeformDecodeKind::kInt64;
-				return true;
-			case PgCodecKind::kNumericScaled:
-				out_kind = DeformDecodeKind::kNumeric;
-				return true;
-			case PgCodecKind::kFloat4:
-				out_kind = DeformDecodeKind::kFloat4ToDouble;
-				return true;
-			case PgCodecKind::kFloat8:
-				out_kind = DeformDecodeKind::kFloat8;
-				return true;
-			case PgCodecKind::kName:
-				out_kind = DeformDecodeKind::kName;
-				return true;
-			case PgCodecKind::kText:
-			case PgCodecKind::kVarchar:
-			case PgCodecKind::kBytea:
-			case PgCodecKind::kVarlenaPassThrough:
-				out_kind = DeformDecodeKind::kVarlenaRaw;
-				return true;
-			case PgCodecKind::kUuid:
-			case PgCodecKind::kFixedPassThrough:
-				out_kind = DeformDecodeKind::kFixedBytes;
-				out_fixed_len = col.codec.fixed_len > 0
-					? col.codec.fixed_len
-					: (col.typlen > 0 ? static_cast<uint16_t>(col.typlen) : 0);
-				return true;
-			case PgCodecKind::kByValPassThrough:
-				if (col.decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
-					out_kind = (col.codec.byval_len == 4)
-						? DeformDecodeKind::kFloat4ToDouble
-						: DeformDecodeKind::kFloat8;
-				else if (col.decode_kind == ColumnDecodeKind::INT64_INT8)
-					out_kind = (col.codec.byval_len == 4)
-						? DeformDecodeKind::kUInt32
-						: DeformDecodeKind::kInt64;
-				else if (col.codec.byval_len == 1)
-					out_kind = DeformDecodeKind::kChar1;
-				else if (col.codec.byval_len == 2)
-					out_kind = DeformDecodeKind::kInt16;
-				else
-					out_kind = DeformDecodeKind::kInt32;
-				return true;
-			case PgCodecKind::kCString:
-			case PgCodecKind::kNone:
-				break;
-		}
-	}
-
-	switch (col.decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-			out_kind = (col.type_oid == BPCHAROID)
-				? DeformDecodeKind::kBpchar1
-				: DeformDecodeKind::kChar1;
-			return true;
-		case ColumnDecodeKind::INT32_DATE:
-			out_kind = DeformDecodeKind::kDate32;
-			return true;
-		case ColumnDecodeKind::INT32_INT4:
-			if (col.type_oid == BOOLOID)
-				out_kind = DeformDecodeKind::kBool1;
-			else if (col.type_oid == INT2OID)
-				out_kind = DeformDecodeKind::kInt16;
-			else
-				out_kind = DeformDecodeKind::kInt32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-			out_kind = (col.type_oid == OIDOID)
-				? DeformDecodeKind::kUInt32
-				: DeformDecodeKind::kInt64;
-			return true;
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out_kind = DeformDecodeKind::kNumeric;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out_kind = (col.type_oid == FLOAT4OID)
-				? DeformDecodeKind::kFloat4ToDouble
-				: DeformDecodeKind::kFloat8;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			if (col.type_oid == NAMEOID)
-				out_kind = DeformDecodeKind::kName;
-			else if (col.type_oid == UUIDOID)
-			{
-				out_kind = DeformDecodeKind::kFixedBytes;
-				out_fixed_len = 16;
-			}
-			else
-				out_kind = DeformDecodeKind::kStringRef;
-			return true;
-		case ColumnDecodeKind::NONE:
-		default:
-			return false;
-	}
+	yaap::adapter::postgres::PgDeformSpec spec{};
+	if (!yaap::adapter::postgres::BuildPgDeformSpec(
+			col.codec,
+			static_cast<uint32_t>(col.type_oid),
+			col.typlen,
+			col.storage_phys,
+			ColumnSchemaIsSingleByteChar(col),
+			ColumnSchemaIsDecimal(col),
+			col.logical_type,
+			spec))
+		return false;
+	out_kind = spec.kind;
+	out_fixed_len = spec.fixed_byte_len;
+	return true;
 }
 
 static inline void *
-ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKind kind)
+ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, yaap::core::PhysicalType phys)
 {
-	switch (kind)
+	using yaap::core::PhysicalType;
+	switch (yaap::core::CanonicalBankType(phys))
 	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
-			return static_cast<void *>(chunk.int32_columns[slot_idx]);
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			return static_cast<void *>(chunk.int64_columns[slot_idx]);
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			return static_cast<void *>(chunk.double_columns[slot_idx]);
-		case ColumnDecodeKind::STRING_REF:
-			return static_cast<void *>(chunk.string_columns[slot_idx]);
+		case PhysicalType::INT8:    return static_cast<void *>(chunk.uint8_columns[slot_idx]);
+		case PhysicalType::INT16:   return static_cast<void *>(chunk.int16_columns[slot_idx]);
+		case PhysicalType::INT32:   return static_cast<void *>(chunk.int32_columns[slot_idx]);
+		case PhysicalType::UINT32:  return static_cast<void *>(chunk.uint32_columns[slot_idx]);
+		case PhysicalType::INT64:   return static_cast<void *>(chunk.int64_columns[slot_idx]);
+		case PhysicalType::INT128:  return static_cast<void *>(chunk.int128_columns[slot_idx]);
+		case PhysicalType::FLOAT32: return static_cast<void *>(chunk.float32_columns[slot_idx]);
+		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_columns[slot_idx]);
+		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_columns[slot_idx]);
 		default:
-			elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
-			     static_cast<unsigned>(kind));
+			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in SeqScan deform binding",
+			     static_cast<unsigned>(phys));
 	}
 }
 
@@ -378,7 +257,7 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKin
  * source schema column index (NOT chunk_slot), and the deformer writes
  * bindings.columns_data[dst_col]. We therefore index bindings by schema
  * column index s in [0, n_columns), and route each schema column to its
- * per-storage chunk array via columns[s].chunk_slot + decode_kind.
+ * per-storage chunk array via columns[s].chunk_slot + storage_phys.
  *
  * Heads point at row 0; the deformer offsets by row_idx.
  */
@@ -402,15 +281,15 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
-		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.decode_kind);
-		bindings.columns_nulls[s] = out.nulls[slot_idx];
+		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.storage_phys);
+		bindings.columns_validity[s] = &out.validity(slot_idx);
 	}
 }
 
 static bool
 MapFilterInputToDeformKind(const FilterInputDesc &input,
                            TupleDesc tupdesc,
-                           DeformDecodeKind &out_kind,
+                           yaap::adapter::postgres::PgDeformKind &out_kind,
                            uint16_t &out_fixed_len)
 {
 	out_fixed_len = 0;
@@ -420,125 +299,20 @@ MapFilterInputToDeformKind(const FilterInputDesc &input,
 	Form_pg_attribute attr = (tupdesc != nullptr && input.attno <= tupdesc->natts)
 		? TupleDescAttr(tupdesc, input.attno - 1)
 		: nullptr;
-	if (attr != nullptr)
-	{
-		switch (attr->atttypid)
-		{
-			case BOOLOID:
-				out_kind = DeformDecodeKind::kBool1;
-				return true;
-			case CHAROID:
-				out_kind = DeformDecodeKind::kChar1;
-				return true;
-			case BPCHAROID:
-				out_kind = (input.source_decode_kind == ColumnDecodeKind::INT32_CHAR)
-					? DeformDecodeKind::kBpchar1
-					: DeformDecodeKind::kStringRef;
-				return true;
-			case DATEOID:
-				out_kind = DeformDecodeKind::kDate32;
-				return true;
-			case INT2OID:
-				out_kind = DeformDecodeKind::kInt16;
-				return true;
-			case INT4OID:
-				out_kind = DeformDecodeKind::kInt32;
-				return true;
-			case INT8OID:
-			case TIMEOID:
-			case TIMESTAMPOID:
-			case TIMESTAMPTZOID:
-				out_kind = DeformDecodeKind::kInt64;
-				return true;
-			case OIDOID:
-			case REGPROCOID:
-			case REGPROCEDUREOID:
-			case REGOPEROID:
-			case REGOPERATOROID:
-			case REGCLASSOID:
-			case REGTYPEOID:
-			case REGROLEOID:
-			case REGNAMESPACEOID:
-			case XIDOID:
-			case CIDOID:
-				out_kind = DeformDecodeKind::kUInt32;
-				return true;
-			case NUMERICOID:
-				out_kind = DeformDecodeKind::kNumeric;
-				return true;
-			case FLOAT4OID:
-				out_kind = DeformDecodeKind::kFloat4ToDouble;
-				return true;
-			case FLOAT8OID:
-				out_kind = DeformDecodeKind::kFloat8;
-				return true;
-			case NAMEOID:
-				out_kind = DeformDecodeKind::kName;
-				return true;
-			case UUIDOID:
-				out_kind = DeformDecodeKind::kFixedBytes;
-				out_fixed_len = 16;
-				return true;
-			case TEXTOID:
-			case VARCHAROID:
-			case BYTEAOID:
-				out_kind = DeformDecodeKind::kVarlenaRaw;
-				return true;
-			default:
-				break;
-		}
-	}
-
-	switch (input.source_decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-			out_kind = (attr != nullptr && !attr->attbyval)
-				? DeformDecodeKind::kBpchar1
-				: DeformDecodeKind::kChar1;
-			return true;
-		case ColumnDecodeKind::INT32_DATE:
-			out_kind = DeformDecodeKind::kDate32;
-			return true;
-		case ColumnDecodeKind::INT32_INT4:
-			if (attr != nullptr && attr->attbyval)
-			{
-				if (attr->attlen == 1)
-					out_kind = DeformDecodeKind::kChar1;
-				else if (attr->attlen == 2)
-					out_kind = DeformDecodeKind::kInt16;
-				else
-					out_kind = DeformDecodeKind::kInt32;
-			}
-			else
-				out_kind = DeformDecodeKind::kInt32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-			out_kind = (attr != nullptr && attr->attbyval && attr->attlen == 4)
-				? DeformDecodeKind::kUInt32
-				: DeformDecodeKind::kInt64;
-			return true;
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out_kind = DeformDecodeKind::kNumeric;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out_kind = (attr != nullptr && attr->attlen == 4)
-				? DeformDecodeKind::kFloat4ToDouble
-				: DeformDecodeKind::kFloat8;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			if (attr != nullptr && !attr->attbyval && attr->attlen > 0)
-			{
-				out_kind = DeformDecodeKind::kFixedBytes;
-				out_fixed_len = static_cast<uint16_t>(attr->attlen);
-			}
-			else
-			{
-				out_kind = DeformDecodeKind::kVarlenaRaw;
-			}
-			return true;
-		default:
-			return false;
-	}
+	yaap::adapter::postgres::PgDeformSpec spec{};
+	if (!yaap::adapter::postgres::BuildPgDeformSpecFromAttr(
+			attr != nullptr ? static_cast<uint32_t>(attr->atttypid) : 0u,
+			attr != nullptr ? attr->attlen : 0,
+			attr != nullptr ? attr->attbyval : false,
+			attr != nullptr,
+			input.source_phys,
+			input.source_is_single_byte_char(),
+			input.source_is_decimal(),
+			spec))
+		return false;
+	out_kind = spec.kind;
+	out_fixed_len = spec.fixed_byte_len;
+	return true;
 }
 
 static bool
@@ -564,7 +338,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n_proj; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		DeformDecodeKind kind;
+		yaap::adapter::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
 		    !MapColumnToDeformKind(col, kind, fixed_len))
@@ -584,7 +358,10 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		for (uint16_t s = 0; s < n_proj; ++s)
 		{
 			const ColumnSchema &col = out_schema->columns[s];
-			if (col.src_attno == fi.attno && col.decode_kind == fi.source_decode_kind)
+			if (col.src_attno == fi.attno &&
+				col.storage_phys == fi.source_phys &&
+				ColumnSchemaIsDecimal(col) == fi.source_is_decimal() &&
+				ColumnSchemaIsSingleByteChar(col) == fi.source_is_single_byte_char())
 			{
 				matched_slot = col.chunk_slot;
 				break;
@@ -612,7 +389,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		if (free_slot < 0)
 			return false;
 
-		DeformDecodeKind kind;
+		yaap::adapter::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(fi, tupdesc, kind, fixed_len))
 			return false;
@@ -621,7 +398,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
 			SeqScanLocalState::SinglePassExtraBinding{
 				static_cast<uint8_t>(free_slot),
-				fi.source_decode_kind
+				fi.source_phys
 			};
 		local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(free_slot);
 		++next_target_idx;
@@ -644,8 +421,8 @@ BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
 		const auto &extra = local.single_pass_extra_bindings[i];
 		const uint16_t target_idx = base + i;
 		bindings.columns_data[target_idx] =
-			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.decode_kind);
-		bindings.columns_nulls[target_idx] = out.nulls[extra.chunk_slot];
+			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.storage_phys);
+		bindings.columns_validity[target_idx] = &out.validity(extra.chunk_slot);
 	}
 	bindings.ncolumns = static_cast<uint16_t>(base + local.single_pass_extra_count);
 }
@@ -669,7 +446,7 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		DeformDecodeKind    kind;
+		yaap::adapter::postgres::PgDeformKind kind;
 		uint16_t            fixed_len = 0;
 		if (col.src_attno <= 0)
 			return false;
@@ -702,7 +479,7 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 		if (input.attno <= 0)
 			return false;
 
-		DeformDecodeKind kind;
+		yaap::adapter::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(input, tupdesc, kind, fixed_len))
 			return false;
@@ -840,30 +617,8 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
 		const uint8_t dst = inputs[i].dst_col;
-		void *data_head = nullptr;
-		switch (inputs[i].source_decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-				data_head = static_cast<void *>(qchunk.int32_columns[dst]);
-				break;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				data_head = static_cast<void *>(qchunk.int64_columns[dst]);
-				break;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				data_head = static_cast<void *>(qchunk.double_columns[dst]);
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				data_head = static_cast<void *>(qchunk.string_columns[dst]);
-				break;
-			default:
-				elog(ERROR, "pg_yaap: qual source_decode_kind=%u unsupported",
-				     static_cast<unsigned>(inputs[i].source_decode_kind));
-		}
-		bindings.columns_data[dst]  = data_head;
-		bindings.columns_nulls[dst] = qchunk.nulls[dst];
+		bindings.columns_data[dst] = ResolveChunkSlotDataHead(qchunk, dst, inputs[i].source_phys);
+		bindings.columns_validity[dst] = &qchunk.validity(dst);
 	}
 }
 
@@ -876,25 +631,51 @@ ExtractRuntimeFilterKey(HeapTupleHeader hdr,
                         TupleDesc scan_tupdesc,
                         uint16_t attno,
                         int32_t attcacheoff,
-                        bool is_int64,
+                        yaap::core::PhysicalType storage_phys,
                         int64_t &key_val)
 {
+	using yaap::core::PhysicalType;
 	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
 	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
 	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
 	{
 		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
-		if (is_int64)
+		switch (storage_phys)
 		{
-			std::memcpy(&key_val, tup_base + attcacheoff, sizeof(int64_t));
+			case PhysicalType::INT64:
+				std::memcpy(&key_val, tup_base + attcacheoff, sizeof(int64_t));
+				return true;
+			case PhysicalType::INT32:
+			{
+				int32_t v32;
+				std::memcpy(&v32, tup_base + attcacheoff, sizeof(v32));
+				key_val = static_cast<int64_t>(v32);
+				return true;
+			}
+			case PhysicalType::UINT32:
+			{
+				uint32_t u32;
+				std::memcpy(&u32, tup_base + attcacheoff, sizeof(u32));
+				key_val = static_cast<int64_t>(u32);
+				return true;
+			}
+			case PhysicalType::INT16:
+			{
+				int16_t v16;
+				std::memcpy(&v16, tup_base + attcacheoff, sizeof(v16));
+				key_val = static_cast<int64_t>(v16);
+				return true;
+			}
+			case PhysicalType::INT8:
+			{
+				uint8_t u8;
+				std::memcpy(&u8, tup_base + attcacheoff, sizeof(u8));
+				key_val = static_cast<int64_t>(u8);
+				return true;
+			}
+			default:
+				return false;
 		}
-		else
-		{
-			int32_t v32;
-			std::memcpy(&v32, tup_base + attcacheoff, sizeof(int32_t));
-			key_val = static_cast<int64_t>(v32);
-		}
-		return true;
 	}
 	ItemId lpp = PageGetItemId(page, offnum);
 	HeapTupleData tuple;
@@ -906,8 +687,15 @@ ExtractRuntimeFilterKey(HeapTupleHeader hdr,
 	Datum d = heap_getattr(&tuple, attno, scan_tupdesc, &isnull);
 	if (isnull)
 		return false;
-	key_val = is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
-	return true;
+	switch (storage_phys)
+	{
+		case PhysicalType::INT64:  key_val = DatumGetInt64(d); return true;
+		case PhysicalType::INT32:  key_val = static_cast<int64_t>(DatumGetInt32(d)); return true;
+		case PhysicalType::UINT32: key_val = static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(d))); return true;
+		case PhysicalType::INT16:  key_val = static_cast<int64_t>(DatumGetInt16(d)); return true;
+		case PhysicalType::INT8:   key_val = static_cast<int64_t>(DatumGetUInt8(d)); return true;
+		default: return false;
+	}
 }
 
 static uint16_t
@@ -943,7 +731,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 					const OffsetNumber offnum = offnums[i];
 					int64_t key_val = 0;
 					if (!ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
-							local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
+							local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
 						continue;
 					if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
 					{
@@ -961,7 +749,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 			{
 				int64_t key_val = 0;
 				if (!ExtractRuntimeFilterKey(hdrs[i], offnums[i], page, blkno, table_oid,
-						local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
+						local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
 					continue;
 				if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
 					continue;
@@ -1000,7 +788,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 			const OffsetNumber offnum = offnums[i];
 			int64_t key_val = 0;
 			bool passed = ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
-				local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val);
+				local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val);
 			if (passed && af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
 				passed = false;
 			if (passed && af.bloom_usable)
@@ -1193,11 +981,21 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			Form_pg_attribute attr = TupleDescAttr(local.scan_tupdesc, rf_desc.attno - 1);
 			if (attr->attisdropped)
 				continue;
+			const auto rf_bank = yaap::core::CanonicalBankType(rf_desc.storage_phys);
+			int16 expected_len = 0;
+			switch (rf_bank)
+			{
+				case yaap::core::PhysicalType::INT64:  expected_len = 8; break;
+				case yaap::core::PhysicalType::INT32:
+				case yaap::core::PhysicalType::UINT32: expected_len = 4; break;
+				case yaap::core::PhysicalType::INT16:  expected_len = 2; break;
+				case yaap::core::PhysicalType::INT8:   expected_len = 1; break;
+				default: continue;
+			}
 			CompactAttribute *cattr = TupleDescCompactAttr(local.scan_tupdesc, rf_desc.attno - 1);
 			auto &af = local.active_runtime_filters[local.n_active_runtime_filters++];
 			af.attno = rf_desc.attno;
-			af.is_int64 = (rf_desc.decode_kind == ColumnDecodeKind::INT64_INT8);
-			const int16 expected_len = af.is_int64 ? 8 : 4;
+			af.storage_phys = rf_bank;
 			int32_t computed_off = -1;
 			if (cattr->attbyval && cattr->attlen == expected_len)
 			{

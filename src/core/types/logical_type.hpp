@@ -324,10 +324,10 @@ struct LogicalType {
 	{
 		return id == LogicalTypeId::BPCHAR || (flags & kFlagTrimSpaces) != 0;
 	}
-	constexpr BatchVectorBank BatchBank() const noexcept
+	constexpr PhysicalType StoragePhysicalType() const noexcept
 	{
-		return IsSingleByteChar() ? BatchVectorBank::INT32
-								  : PhysicalTypeToBatchBank(physical_type);
+		return IsSingleByteChar() ? PhysicalType::INT8
+								  : CanonicalBankType(physical_type);
 	}
 
 	constexpr TypeTraits Traits() const noexcept

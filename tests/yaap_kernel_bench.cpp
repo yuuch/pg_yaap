@@ -23,17 +23,21 @@ static constexpr size_t kMaxSlots = 16;
 struct ConstSlotState {
 	bool is_const = false;
 	bool is_null = false;
-	bool is_wide = false;
-	BatchVectorBank bank = BatchVectorBank::INT64;
+	PhysicalType bank = PhysicalType::INT64;
+	uint8_t u8 = 0;
+	int16_t i16 = 0;
 	int32_t i32 = 0;
+	uint32_t u32 = 0;
 	int64_t i64 = 0;
-	NumericWideInt wide = WideIntFromInt64(0);
+	NumericWideInt i128 = WideIntFromInt64(0);
+	float f32 = 0.0f;
 	double dbl = 0.0;
 	EvalStringRef str{};
 };
 
 struct DictState {
 	bool active = false;
+	PhysicalType bank = PhysicalType::INVALID;
 	uint8_t src_slot = 0;
 	uint16_t logical_count = 0;
 	std::array<uint16_t, kBenchCap> indices{};
@@ -45,20 +49,28 @@ public:
 	std::vector<char> string_arena;
 
 	struct SlotBufs {
+		alignas(64) std::array<uint8_t, kBenchCap> u8{};
+		alignas(64) std::array<int16_t, kBenchCap> i16{};
 		alignas(64) std::array<int32_t, kBenchCap> i32{};
+		alignas(64) std::array<uint32_t, kBenchCap> u32{};
 		alignas(64) std::array<int64_t, kBenchCap> i64{};
+		alignas(64) std::array<NumericWideInt, kBenchCap> i128{};
+		alignas(64) std::array<float, kBenchCap> f32{};
 		alignas(64) std::array<double, kBenchCap> dbl{};
 		alignas(64) std::array<EvalStringRef, kBenchCap> str{};
-		alignas(64) std::array<uint8_t, kBenchCap> nulls{};
+		EvalValidityMask validity{};
+		bool has_u8 = false;
+		bool has_i16 = false;
 		bool has_i32 = false;
+		bool has_u32 = false;
 		bool has_i64 = false;
+		bool has_i128 = false;
+		bool has_f32 = false;
 		bool has_dbl = false;
 		bool has_str = false;
-		bool has_nulls = false;
-		bool has_wide = false;
-		std::vector<NumericWideInt> wide;
+		bool has_validity = false;
 		ConstSlotState c{};
-		std::array<DictState, 4> dict{};
+		DictState dict{};
 	};
 
 	std::array<SlotBufs, kMaxSlots> slots_{};
@@ -86,15 +98,61 @@ public:
 		return string_arena.empty() ? nullptr : string_arena.data();
 	}
 
+	char *ReserveStringArena(uint32_t min_extra,
+							 uint32_t &out_offset,
+							 uint32_t &out_avail) override
+	{
+		const size_t cur = string_arena.size();
+		out_offset = static_cast<uint32_t>(cur);
+		const size_t needed = cur + static_cast<size_t>(min_extra);
+		const size_t cap = std::max<size_t>(
+			string_arena.capacity(),
+			std::max<size_t>(needed, string_arena.capacity() * 2 + 4096));
+		string_arena.resize(cap);
+		out_avail = static_cast<uint32_t>(string_arena.size() - cur);
+		return string_arena.data() + cur;
+	}
+
+	void TruncateStringArena(uint32_t used_size) noexcept override
+	{
+		if (used_size <= string_arena.size())
+			string_arena.resize(used_size);
+	}
+
+	uint8_t *EnsureUInt8Slot(uint8_t slot) override
+	{
+		slots_[slot].has_u8 = true;
+		return slots_[slot].u8.data();
+	}
+	int16_t *EnsureInt16Slot(uint8_t slot) override
+	{
+		slots_[slot].has_i16 = true;
+		return slots_[slot].i16.data();
+	}
 	int32_t *EnsureInt32Slot(uint8_t slot) override
 	{
 		slots_[slot].has_i32 = true;
 		return slots_[slot].i32.data();
 	}
+	uint32_t *EnsureUInt32Slot(uint8_t slot) override
+	{
+		slots_[slot].has_u32 = true;
+		return slots_[slot].u32.data();
+	}
 	int64_t *EnsureInt64Slot(uint8_t slot) override
 	{
 		slots_[slot].has_i64 = true;
 		return slots_[slot].i64.data();
+	}
+	NumericWideInt *EnsureInt128Slot(uint8_t slot) override
+	{
+		slots_[slot].has_i128 = true;
+		return slots_[slot].i128.data();
+	}
+	float *EnsureFloat32Slot(uint8_t slot) override
+	{
+		slots_[slot].has_f32 = true;
+		return slots_[slot].f32.data();
 	}
 	double *EnsureDoubleSlot(uint8_t slot) override
 	{
@@ -106,19 +164,43 @@ public:
 		slots_[slot].has_str = true;
 		return slots_[slot].str.data();
 	}
-	uint8_t *EnsureNullsSlot(uint8_t slot) override
+	EvalValidityMask *EnsureValiditySlot(uint8_t slot) override
 	{
-		slots_[slot].has_nulls = true;
-		return slots_[slot].nulls.data();
+		if (!slots_[slot].has_validity)
+		{
+			slots_[slot].validity.set_all_valid();
+			slots_[slot].has_validity = true;
+		}
+		return &slots_[slot].validity;
 	}
 
+	const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].has_u8 ? slots_[slot].u8.data() : nullptr;
+	}
+	const int16_t *TryInt16Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].has_i16 ? slots_[slot].i16.data() : nullptr;
+	}
 	const int32_t *TryInt32Slot(uint8_t slot) const noexcept override
 	{
 		return slots_[slot].has_i32 ? slots_[slot].i32.data() : nullptr;
 	}
+	const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].has_u32 ? slots_[slot].u32.data() : nullptr;
+	}
 	const int64_t *TryInt64Slot(uint8_t slot) const noexcept override
 	{
 		return slots_[slot].has_i64 ? slots_[slot].i64.data() : nullptr;
+	}
+	const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].has_i128 ? slots_[slot].i128.data() : nullptr;
+	}
+	const float *TryFloat32Slot(uint8_t slot) const noexcept override
+	{
+		return slots_[slot].has_f32 ? slots_[slot].f32.data() : nullptr;
 	}
 	const double *TryDoubleSlot(uint8_t slot) const noexcept override
 	{
@@ -128,9 +210,9 @@ public:
 	{
 		return slots_[slot].has_str ? slots_[slot].str.data() : nullptr;
 	}
-	const uint8_t *TryNullsSlot(uint8_t slot) const noexcept override
+	const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept override
 	{
-		return slots_[slot].has_nulls ? slots_[slot].nulls.data() : nullptr;
+		return slots_[slot].has_validity ? &slots_[slot].validity : nullptr;
 	}
 
 	bool IsConstant(uint8_t slot) const noexcept override { return slots_[slot].c.is_const; }
@@ -139,67 +221,122 @@ public:
 	{
 		if (!slots_[slot].c.is_const) return;
 		const ConstSlotState c = slots_[slot].c;
-		uint8_t *nulls = EnsureNullsSlot(slot);
-		std::memset(nulls, c.is_null ? 1 : 0, phys_count);
+		EvalValidityMask *validity = EnsureValiditySlot(slot);
+		if (c.is_null)
+			validity->set_all_null(phys_count);
+		else
+			validity->set_all_valid();
 		if (!c.is_null)
 		{
-			switch (c.bank)
+			switch (CanonicalBankType(c.bank))
 			{
-				case BatchVectorBank::INT32:
+				case PhysicalType::INT8:
+					std::fill_n(EnsureUInt8Slot(slot), phys_count, c.u8);
+					break;
+				case PhysicalType::INT16:
+					std::fill_n(EnsureInt16Slot(slot), phys_count, c.i16);
+					break;
+				case PhysicalType::INT32:
 					std::fill_n(EnsureInt32Slot(slot), phys_count, c.i32);
 					break;
-				case BatchVectorBank::INT64:
-					if (c.is_wide)
-					{
-						std::fill_n(EnsureWide128Slot(slot, 0), phys_count, c.wide);
-						std::fill_n(EnsureInt64Slot(slot), phys_count,
-									static_cast<int64_t>(WideIntLow64(c.wide)));
-					}
-					else
-					{
-						std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
-					}
+				case PhysicalType::UINT32:
+					std::fill_n(EnsureUInt32Slot(slot), phys_count, c.u32);
 					break;
-				case BatchVectorBank::DOUBLE:
+				case PhysicalType::INT64:
+					std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
+					break;
+				case PhysicalType::INT128:
+					std::fill_n(EnsureInt128Slot(slot), phys_count, c.i128);
+					break;
+				case PhysicalType::FLOAT32:
+					std::fill_n(EnsureFloat32Slot(slot), phys_count, c.f32);
+					break;
+				case PhysicalType::FLOAT64:
 					std::fill_n(EnsureDoubleSlot(slot), phys_count, c.dbl);
 					break;
-				case BatchVectorBank::STRING:
+				case PhysicalType::STRING:
 					std::fill_n(EnsureStringSlot(slot), phys_count, c.str);
+					break;
+				default:
 					break;
 			}
 		}
 		slots_[slot].c.is_const = false;
 	}
 	bool ConstantIsNull(uint8_t slot) const noexcept override { return slots_[slot].c.is_null; }
+	PhysicalType ConstantBankType(uint8_t slot) const noexcept override { return slots_[slot].c.bank; }
+	uint8_t ConstantUInt8(uint8_t slot) const noexcept override { return slots_[slot].c.u8; }
+	int16_t ConstantInt16(uint8_t slot) const noexcept override { return slots_[slot].c.i16; }
 	int32_t ConstantInt32(uint8_t slot) const noexcept override { return slots_[slot].c.i32; }
+	uint32_t ConstantUInt32(uint8_t slot) const noexcept override { return slots_[slot].c.u32; }
 	int64_t ConstantInt64(uint8_t slot) const noexcept override { return slots_[slot].c.i64; }
-	bool ConstantIsWide128(uint8_t slot) const noexcept override { return slots_[slot].c.is_wide; }
-	NumericWideInt ConstantWide128(uint8_t slot) const noexcept override { return slots_[slot].c.wide; }
+	NumericWideInt ConstantInt128(uint8_t slot) const noexcept override { return slots_[slot].c.i128; }
+	float ConstantFloat32(uint8_t slot) const noexcept override { return slots_[slot].c.f32; }
 	double ConstantDouble(uint8_t slot) const noexcept override { return slots_[slot].c.dbl; }
 	EvalStringRef ConstantString(uint8_t slot) const noexcept override { return slots_[slot].c.str; }
 
+	void SetNullConstant(uint8_t slot, PhysicalType bank_type) override
+	{
+		ConstSlotState c{};
+		c.is_const = true;
+		c.is_null = true;
+		c.bank = CanonicalBankType(bank_type);
+		slots_[slot].c = c;
+	}
+	void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null) override
+	{
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::INT8; c.u8 = val;
+		slots_[slot].c = c;
+	}
+	void SetInt16Constant(uint8_t slot, int16_t val, bool is_null) override
+	{
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::INT16; c.i16 = val;
+		slots_[slot].c = c;
+	}
 	void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) override
 	{
-		slots_[slot].c = ConstSlotState{true, is_null, false, BatchVectorBank::INT32, val, 0, WideIntFromInt64(0), 0.0, {}};
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::INT32; c.i32 = val;
+		slots_[slot].c = c;
+	}
+	void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null) override
+	{
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::UINT32; c.u32 = val;
+		slots_[slot].c = c;
 	}
 	void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) override
 	{
-		slots_[slot].c = ConstSlotState{true, is_null, false, BatchVectorBank::INT64, 0, val, WideIntFromInt64(0), 0.0, {}};
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::INT64; c.i64 = val;
+		slots_[slot].c = c;
 	}
-	void SetWide128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
+	void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
 	{
-		slots_[slot].c = ConstSlotState{true, is_null, !is_null, BatchVectorBank::INT64, 0, 0, val, 0.0, {}};
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::INT128; c.i128 = val;
+		slots_[slot].c = c;
+	}
+	void SetFloat32Constant(uint8_t slot, float val, bool is_null) override
+	{
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::FLOAT32; c.f32 = val;
+		slots_[slot].c = c;
 	}
 	void SetDoubleConstant(uint8_t slot, double val, bool is_null) override
 	{
-		slots_[slot].c = ConstSlotState{true, is_null, false, BatchVectorBank::DOUBLE, 0, 0, WideIntFromInt64(0), val, {}};
+		ConstSlotState c{};
+		c.is_const = true; c.is_null = is_null; c.bank = PhysicalType::FLOAT64; c.dbl = val;
+		slots_[slot].c = c;
 	}
 	void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) override
 	{
 		ConstSlotState c{};
 		c.is_const = true;
 		c.is_null = is_null;
-		c.bank = BatchVectorBank::STRING;
+		c.bank = PhysicalType::STRING;
 		c.str = is_null ? EvalStringRef{} : StoreStringBytes(ptr, len);
 		slots_[slot].c = c;
 	}
@@ -208,72 +345,31 @@ public:
 		slots_[dst_slot].c = slots_[src_slot].c;
 	}
 
-	bool HasWide128(uint8_t slot) const noexcept override { return slots_[slot].has_wide; }
-	void ClearWide128(uint8_t slot) override { slots_[slot].has_wide = false; }
-	NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) override
+	bool HasDictionary(uint8_t slot) const noexcept override
 	{
-		if (IsConstant(slot))
-			ClearConstant(slot);
-		slots_[slot].dict[static_cast<size_t>(BatchVectorBank::INT64)].active = false;
-		if (!slots_[slot].has_wide)
-		{
-			slots_[slot].wide.assign(kBenchCap, WideIntFromInt64(0));
-			const int64_t *i64 = TryInt64Slot(slot);
-			if (i64 != nullptr)
-			{
-				for (uint16_t r = 0; r < backfill_rows; ++r)
-					slots_[slot].wide[r] = WideIntFromInt64(i64[r]);
-			}
-			slots_[slot].has_wide = true;
-		}
-		return slots_[slot].wide.data();
+		return slots_[slot].dict.active;
 	}
-	const NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept override
+	uint8_t DictionarySourceSlot(uint8_t slot) const noexcept override
 	{
-		if (IsConstant(slot) || HasDictionary(slot, BatchVectorBank::INT64) || !slots_[slot].has_wide)
-			return nullptr;
-		return slots_[slot].wide.data();
+		return slots_[slot].dict.src_slot;
 	}
-	NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
+	const uint16_t *DictionaryIndices(uint8_t slot) const noexcept override
 	{
-		if (slots_[slot].has_wide)
-			return slots_[slot].wide[row];
-		return WideIntFromInt64(slots_[slot].i64[row]);
+		return slots_[slot].dict.indices.data();
 	}
-	void SetWide128(uint8_t slot, uint16_t row, NumericWideInt val) override
+	void MaterializeDictionary(uint8_t slot) override
 	{
-		if (!slots_[slot].has_wide)
-		{
-			slots_[slot].wide.assign(kBenchCap, WideIntFromInt64(0));
-			slots_[slot].has_wide = true;
-		}
-		slots_[slot].wide[row] = val;
-	}
-
-	bool HasDictionary(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		return slots_[slot].dict[static_cast<size_t>(bank)].active;
-	}
-	uint8_t DictionarySourceSlot(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		return slots_[slot].dict[static_cast<size_t>(bank)].src_slot;
-	}
-	const uint16_t *DictionaryIndices(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		return slots_[slot].dict[static_cast<size_t>(bank)].indices.data();
-	}
-	void MaterializeDictionary(uint8_t slot, BatchVectorBank bank) override
-	{
-		slots_[slot].dict[static_cast<size_t>(bank)].active = false;
+		slots_[slot].dict.active = false;
 	}
 	void SetDictionary(uint8_t slot,
-					   BatchVectorBank bank,
+					   PhysicalType bank_type,
 					   uint8_t source_slot,
 					   const uint16_t *indices,
 					   uint16_t logical_count) override
 	{
-		auto &d = slots_[slot].dict[static_cast<size_t>(bank)];
+		auto &d = slots_[slot].dict;
 		d.active = true;
+		d.bank = CanonicalBankType(bank_type);
 		d.src_slot = source_slot;
 		d.logical_count = logical_count;
 		std::memcpy(d.indices.data(), indices, logical_count * sizeof(uint16_t));
@@ -288,21 +384,24 @@ DoNotOptimize(T const &val)
 }
 
 void
-FillNullPattern(uint8_t *nulls, uint16_t n, int null_pct)
+FillNullPattern(EvalValidityMask *validity, uint16_t n, int null_pct)
 {
-	std::memset(nulls, 0, n);
+	validity->set_all_valid();
 	if (null_pct <= 0)
 		return;
 	if (null_pct >= 50)
 	{
 		for (uint16_t i = 0; i < n; ++i)
-			nulls[i] = (i & 1u);
+		{
+			if ((i & 1u) != 0)
+				validity->set_null(i);
+		}
 		return;
 	}
 	if (null_pct == 1)
 	{
 		for (uint16_t i = 0; i < n; i += 100)
-			nulls[i] = 1;
+			validity->set_null(i);
 	}
 }
 
@@ -352,7 +451,7 @@ RunCase(const char *name,
 	for (int i = 0; i < meas_iters; ++i)
 	{
 		ExprExecutor::Execute(ctx, batch, prog);
-		DoNotOptimize(batch.arena->TryNullsSlot(prog.exprs[0].output_slot));
+		DoNotOptimize(batch.arena->TryValiditySlot(prog.exprs[0].output_slot));
 	}
 	const auto t1 = std::chrono::steady_clock::now();
 	const double total_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
@@ -384,10 +483,10 @@ MakeBinaryProg(NativeKernelId kid,
 	step.kind = StepKind::CALL_SCALAR;
 	step.func_binding_idx = fn;
 	step.op_param = op_param;
-	step.out = StepOperand{out_slot, out_lt.BatchBank(), 0, 0, out_lt};
+	step.out = MakeStepOperand(out_slot, out_lt);
 	std::vector<StepOperand> args{
-		StepOperand{lslot, lt.BatchBank(), 0, 0, lt},
-		StepOperand{rslot, rt.BatchBank(), 0, 0, rt},
+		MakeStepOperand(lslot, lt),
+		MakeStepOperand(rslot, rt),
 	};
 	prog.AppendStep(step, &args);
 	prog.exprs.push_back(BoundExprDesc{0, 1, out_slot, 0, 0});
@@ -410,9 +509,9 @@ MakeUnaryProg(NativeKernelId kid,
 	SerializedExprStep step{};
 	step.kind = StepKind::CALL_SCALAR;
 	step.func_binding_idx = fn;
-	step.out = StepOperand{out_slot, out_lt.BatchBank(), 0, 0, out_lt};
+	step.out = MakeStepOperand(out_slot, out_lt);
 	std::vector<StepOperand> args{
-		StepOperand{in_slot, in_lt.BatchBank(), 0, 0, in_lt},
+		MakeStepOperand(in_slot, in_lt),
 	};
 	prog.AppendStep(step, &args);
 	prog.exprs.push_back(BoundExprDesc{0, 1, out_slot, 0, 0});
@@ -456,7 +555,7 @@ main()
 		ba[i] = static_cast<int32_t>(i & 1u);
 	}
 	for (uint8_t s = 0; s < 10; ++s)
-		arena.EnsureNullsSlot(s);
+		arena.EnsureValiditySlot(s);
 
 	arena.SetInt32Constant(10, 42, false);
 	arena.SetInt64Constant(11, 42000LL, false);
@@ -524,8 +623,8 @@ main()
 	std::printf("\n--- NULL ratios (AddI32Checked / CmpI32 / CastI32ToI64) ---\n");
 	for (int null_pct : {1, 50})
 	{
-		FillNullPattern(arena.EnsureNullsSlot(0), kBenchCap, null_pct);
-		FillNullPattern(arena.EnsureNullsSlot(1), kBenchCap, null_pct);
+		FillNullPattern(arena.EnsureValiditySlot(0), kBenchCap, null_pct);
+		FillNullPattern(arena.EnsureValiditySlot(1), kBenchCap, null_pct);
 		char lbl[64];
 		std::snprintf(lbl, sizeof(lbl), "AddI32Checked ColxCol (%d%% null)", null_pct);
 		RunCase(lbl, ctx, batch, p_add_i32_cc, kBenchCap, 14);
@@ -534,8 +633,8 @@ main()
 		std::snprintf(lbl, sizeof(lbl), "CastI32ToI64 (%d%% null)", null_pct);
 		RunCase(lbl, ctx, batch, p_cast_i32_i64, kBenchCap, 14);
 	}
-	FillNullPattern(arena.EnsureNullsSlot(0), kBenchCap, 0);
-	FillNullPattern(arena.EnsureNullsSlot(1), kBenchCap, 0);
+	FillNullPattern(arena.EnsureValiditySlot(0), kBenchCap, 0);
+	FillNullPattern(arena.EnsureValiditySlot(1), kBenchCap, 0);
 
 	std::printf("\n--- Selection selectivity (AddI64Checked / CmpF64 / BoolNot) ---\n");
 	std::vector<uint16_t> sel;

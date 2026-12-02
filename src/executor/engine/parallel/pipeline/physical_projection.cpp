@@ -18,14 +18,16 @@ namespace pipeline {
 
 namespace {
 
-using yaap::core::BatchVectorBank;
 using yaap::core::CoreErrorCode;
 using yaap::core::CoreEvalError;
 using yaap::core::EvalBatch;
 using yaap::core::EvalBatchArena;
 using yaap::core::EvalCtx;
 using yaap::core::EvalStringRef;
+using yaap::core::EvalValidityMask;
 using yaap::core::ExprExecutor;
+using yaap::core::NumericWideInt;
+using yaap::core::PhysicalType;
 
 static_assert(sizeof(EvalStringRef) == sizeof(VecStringRef),
 			  "EvalStringRef and VecStringRef sizes must match");
@@ -33,13 +35,6 @@ static_assert(offsetof(EvalStringRef, len) == offsetof(VecStringRef, len) &&
 			  offsetof(EvalStringRef, offset) == offsetof(VecStringRef, offset) &&
 			  offsetof(EvalStringRef, prefix) == offsetof(VecStringRef, prefix),
 			  "EvalStringRef and VecStringRef field layout must match");
-
-inline bool
-CoreWideFitsInt64(yaap::core::NumericWideInt v) noexcept
-{
-	return v >= static_cast<yaap::core::NumericWideInt>(INT64_MIN) &&
-		   v <= static_cast<yaap::core::NumericWideInt>(INT64_MAX);
-}
 
 int
 SqlStateForCoreError(CoreErrorCode code) noexcept
@@ -56,24 +51,6 @@ SqlStateForCoreError(CoreErrorCode code) noexcept
 		default:
 			return ERRCODE_INTERNAL_ERROR;
 	}
-}
-
-void
-RecomputeAnyDictActive(PipelineChunk &chunk) noexcept
-{
-	bool any = false;
-	for (uint16_t s = 0; s < kDataChunkMaxSlots; ++s)
-	{
-		if (chunk.int32_dict[s].active ||
-			chunk.int64_dict[s].active ||
-			chunk.double_dict[s].active ||
-			chunk.string_dict[s].active)
-		{
-			any = true;
-			break;
-		}
-	}
-	chunk.any_dict_active = any;
 }
 
 class PipelineChunkArenaAdapter final : public EvalBatchArena {
@@ -94,36 +71,65 @@ public:
 		return chunk_.string_arena.empty() ? nullptr : chunk_.string_arena.data();
 	}
 
+	char *ReserveStringArena(uint32_t min_extra,
+							 uint32_t &out_offset,
+							 uint32_t &out_avail) override
+	{
+		const size_t cur = chunk_.string_arena.size();
+		out_offset = static_cast<uint32_t>(cur);
+		const size_t needed = cur + static_cast<size_t>(min_extra);
+		const size_t cap = std::max<size_t>(
+			chunk_.string_arena.capacity(),
+			std::max<size_t>(needed, chunk_.string_arena.capacity() * 2 + 4096));
+		chunk_.string_arena.resize(cap);
+		out_avail = static_cast<uint32_t>(chunk_.string_arena.size() - cur);
+		return chunk_.string_arena.data() + cur;
+	}
+
+	void TruncateStringArena(uint32_t used_size) noexcept override
+	{
+		if (used_size <= chunk_.string_arena.size())
+			chunk_.string_arena.resize(used_size);
+	}
+
+	uint8_t *EnsureUInt8Slot(uint8_t slot) override
+	{
+		return EnsureTypedSlot(slot, chunk_.uint8_columns, scratch_.scratch_u8);
+	}
+
+	int16_t *EnsureInt16Slot(uint8_t slot) override
+	{
+		return EnsureTypedSlot(slot, chunk_.int16_columns, scratch_.scratch_i16);
+	}
+
 	int32_t *EnsureInt32Slot(uint8_t slot) override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.int32_columns[slot];
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		if (scratch_.scratch_i32[idx] == nullptr)
-			scratch_.scratch_i32[idx] = AllocScratchArray<int32_t>();
-		return scratch_.scratch_i32[idx];
+		return EnsureTypedSlot(slot, chunk_.int32_columns, scratch_.scratch_i32);
+	}
+
+	uint32_t *EnsureUInt32Slot(uint8_t slot) override
+	{
+		return EnsureTypedSlot(slot, chunk_.uint32_columns, scratch_.scratch_u32);
 	}
 
 	int64_t *EnsureInt64Slot(uint8_t slot) override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.int64_columns[slot];
-		const uint16_t idx = ScratchIdx(slot);
-		if (scratch_.scratch_i64[idx] == nullptr)
-			scratch_.scratch_i64[idx] = AllocScratchArray<int64_t>();
-		return scratch_.scratch_i64[idx];
+		return EnsureTypedSlot(slot, chunk_.int64_columns, scratch_.scratch_i64);
+	}
+
+	NumericWideInt *EnsureInt128Slot(uint8_t slot) override
+	{
+		return EnsureTypedSlot(slot, chunk_.int128_columns, scratch_.scratch_i128);
+	}
+
+	float *EnsureFloat32Slot(uint8_t slot) override
+	{
+		return EnsureTypedSlot(slot, chunk_.float32_columns, scratch_.scratch_f32);
 	}
 
 	double *EnsureDoubleSlot(uint8_t slot) override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.double_columns[slot];
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		if (scratch_.scratch_f64[idx] == nullptr)
-			scratch_.scratch_f64[idx] = AllocScratchArray<double>();
-		return scratch_.scratch_f64[idx];
+		return EnsureTypedSlot(slot, chunk_.double_columns, scratch_.scratch_f64);
 	}
 
 	EvalStringRef *EnsureStringSlot(uint8_t slot) override
@@ -131,41 +137,59 @@ public:
 		if (slot < kDataChunkMaxSlots)
 			return reinterpret_cast<EvalStringRef *>(chunk_.string_columns[slot]);
 		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		if (scratch_.scratch_str[idx] == nullptr)
 			scratch_.scratch_str[idx] = AllocScratchArray<EvalStringRef>();
 		return scratch_.scratch_str[idx];
 	}
 
-	uint8_t *EnsureNullsSlot(uint8_t slot) override
+	EvalValidityMask *EnsureValiditySlot(uint8_t slot) override
 	{
 		if (slot < kDataChunkMaxSlots)
-			return chunk_.nulls[slot];
+			return &chunk_.validity(slot);
 		const uint16_t idx = ScratchIdx(slot);
-		if (scratch_.scratch_nulls[idx] == nullptr)
-			scratch_.scratch_nulls[idx] = AllocScratchArray<uint8_t>();
-		return scratch_.scratch_nulls[idx];
+		if (scratch_.scratch_validity[idx] == nullptr)
+			scratch_.scratch_validity[idx] = AllocScratchValidityMask();
+		return scratch_.scratch_validity[idx];
+	}
+
+	const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept override
+	{
+		return TryTypedSlot(slot, chunk_.uint8_columns, scratch_.scratch_u8);
+	}
+
+	const int16_t *TryInt16Slot(uint8_t slot) const noexcept override
+	{
+		return TryTypedSlot(slot, chunk_.int16_columns, scratch_.scratch_i16);
 	}
 
 	const int32_t *TryInt32Slot(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.int32_columns.try_get(slot);
-		return scratch_.scratch_i32[ScratchIdx(slot)];
+		return TryTypedSlot(slot, chunk_.int32_columns, scratch_.scratch_i32);
+	}
+
+	const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept override
+	{
+		return TryTypedSlot(slot, chunk_.uint32_columns, scratch_.scratch_u32);
 	}
 
 	const int64_t *TryInt64Slot(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.int64_columns.try_get(slot);
-		return scratch_.scratch_i64[ScratchIdx(slot)];
+		return TryTypedSlot(slot, chunk_.int64_columns, scratch_.scratch_i64);
+	}
+
+	const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept override
+	{
+		return TryTypedSlot(slot, chunk_.int128_columns, scratch_.scratch_i128);
+	}
+
+	const float *TryFloat32Slot(uint8_t slot) const noexcept override
+	{
+		return TryTypedSlot(slot, chunk_.float32_columns, scratch_.scratch_f32);
 	}
 
 	const double *TryDoubleSlot(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.double_columns.try_get(slot);
-		return scratch_.scratch_f64[ScratchIdx(slot)];
+		return TryTypedSlot(slot, chunk_.double_columns, scratch_.scratch_f64);
 	}
 
 	const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept override
@@ -175,11 +199,11 @@ public:
 		return scratch_.scratch_str[ScratchIdx(slot)];
 	}
 
-	const uint8_t *TryNullsSlot(uint8_t slot) const noexcept override
+	const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept override
 	{
 		if (slot < kDataChunkMaxSlots)
-			return chunk_.nulls.try_get(slot);
-		return scratch_.scratch_nulls[ScratchIdx(slot)];
+			return chunk_.validity_masks.try_get(slot);
+		return scratch_.scratch_validity[ScratchIdx(slot)];
 	}
 
 	bool IsConstant(uint8_t slot) const noexcept override
@@ -199,8 +223,7 @@ public:
 		}
 		const uint16_t idx = ScratchIdx(slot);
 		scratch_.scratch_const_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::NONE;
-		scratch_.scratch_const_is_null[idx] = false;
+		scratch_.scratch_const[idx] = VecConstantSlot{};
 	}
 
 	void MaterializeConstant(uint8_t slot) override
@@ -214,119 +237,132 @@ public:
 			return;
 		}
 		const uint16_t idx = ScratchIdx(slot);
-		const auto kind = scratch_.scratch_const_kind[idx];
-		const bool is_null = scratch_.scratch_const_is_null[idx];
-		const int32_t ci32 = scratch_.scratch_const_i32[idx];
-		const int64_t ci64 = scratch_.scratch_const_i64[idx];
-		const auto cwide = scratch_.scratch_const_wide[idx];
-		const double cf64 = scratch_.scratch_const_f64[idx];
-		const EvalStringRef cstr = scratch_.scratch_const_str[idx];
+		const VecConstantSlot sc = scratch_.scratch_const[idx];
 		ClearConstant(slot);
 
-		uint8_t *nb = EnsureNullsSlot(slot);
-		std::memset(nb, is_null ? 1 : 0, n);
-		switch (kind)
+		if (sc.is_null)
+			EnsureValiditySlot(slot)->set_all_null(n);
+		else if (scratch_.scratch_validity[idx] != nullptr)
+			scratch_.scratch_validity[idx]->set_all_valid();
+
+		switch (yaap::core::CanonicalBankType(sc.kind))
 		{
-			case ProjectionOperatorState::ScratchConstKind::INT32:
+			case PhysicalType::INT8:    FillScratchConst(EnsureUInt8Slot(slot), sc.val.u8, n); break;
+			case PhysicalType::INT16:   FillScratchConst(EnsureInt16Slot(slot), sc.val.i16, n); break;
+			case PhysicalType::INT32:   FillScratchConst(EnsureInt32Slot(slot), sc.val.i32, n); break;
+			case PhysicalType::UINT32:  FillScratchConst(EnsureUInt32Slot(slot), sc.val.u32, n); break;
+			case PhysicalType::INT64:   FillScratchConst(EnsureInt64Slot(slot), sc.val.i64, n); break;
+			case PhysicalType::INT128:  FillScratchConst(EnsureInt128Slot(slot), sc.val.i128, n); break;
+			case PhysicalType::FLOAT32: FillScratchConst(EnsureFloat32Slot(slot), sc.val.f32, n); break;
+			case PhysicalType::FLOAT64: FillScratchConst(EnsureDoubleSlot(slot), sc.val.f64, n); break;
+			case PhysicalType::STRING:
 			{
-				int32_t *dst = EnsureInt32Slot(slot);
-				for (uint16_t r = 0; r < n; ++r)
-					dst[r] = ci32;
+				EvalStringRef er{};
+				std::memcpy(&er, &sc.val.str, sizeof(er));
+				FillScratchConst(EnsureStringSlot(slot), er, n);
 				break;
 			}
-			case ProjectionOperatorState::ScratchConstKind::INT64:
-			{
-				int64_t *dst = EnsureInt64Slot(slot);
-				for (uint16_t r = 0; r < n; ++r)
-					dst[r] = ci64;
-				break;
-			}
-			case ProjectionOperatorState::ScratchConstKind::WIDE128:
-			{
-				if (scratch_.scratch_wide[idx] == nullptr)
-					scratch_.scratch_wide[idx] = AllocScratchArray<yaap::core::NumericWideInt>();
-				scratch_.scratch_wide_mask |= (uint64_t{1} << idx);
-				yaap::core::NumericWideInt *wdst = scratch_.scratch_wide[idx];
-				int64_t *idst = EnsureInt64Slot(slot);
-				const int64_t lo = static_cast<int64_t>(yaap::core::WideIntLow64(cwide));
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					wdst[r] = cwide;
-					idst[r] = lo;
-				}
-				break;
-			}
-			case ProjectionOperatorState::ScratchConstKind::DOUBLE:
-			{
-				double *dst = EnsureDoubleSlot(slot);
-				for (uint16_t r = 0; r < n; ++r)
-					dst[r] = cf64;
-				break;
-			}
-			case ProjectionOperatorState::ScratchConstKind::STRING:
-			{
-				EvalStringRef *dst = EnsureStringSlot(slot);
-				for (uint16_t r = 0; r < n; ++r)
-					dst[r] = cstr;
-				break;
-			}
-			case ProjectionOperatorState::ScratchConstKind::NONE:
+			default:
 				break;
 		}
 	}
 
 	bool ConstantIsNull(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].is_null;
-		return scratch_.scratch_const_is_null[ScratchIdx(slot)];
+		return ConstSlotRef(slot).is_null;
+	}
+
+	PhysicalType ConstantBankType(uint8_t slot) const noexcept override
+	{
+		return yaap::core::CanonicalBankType(ConstSlotRef(slot).kind);
+	}
+
+	uint8_t ConstantUInt8(uint8_t slot) const noexcept override
+	{
+		return ConstSlotRef(slot).val.u8;
+	}
+
+	int16_t ConstantInt16(uint8_t slot) const noexcept override
+	{
+		return ConstSlotRef(slot).val.i16;
 	}
 
 	int32_t ConstantInt32(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].i32;
-		return scratch_.scratch_const_i32[ScratchIdx(slot)];
+		return ConstSlotRef(slot).val.i32;
+	}
+
+	uint32_t ConstantUInt32(uint8_t slot) const noexcept override
+	{
+		return ConstSlotRef(slot).val.u32;
 	}
 
 	int64_t ConstantInt64(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].i64;
-		return scratch_.scratch_const_i64[ScratchIdx(slot)];
+		return ConstSlotRef(slot).val.i64;
 	}
 
-	bool ConstantIsWide128(uint8_t slot) const noexcept override
+	NumericWideInt ConstantInt128(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].kind == VecConstantKind::WIDE128;
-		return scratch_.scratch_const_kind[ScratchIdx(slot)] ==
-			   ProjectionOperatorState::ScratchConstKind::WIDE128;
+		return ConstSlotRef(slot).val.i128;
 	}
 
-	yaap::core::NumericWideInt ConstantWide128(uint8_t slot) const noexcept override
+	float ConstantFloat32(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].wide;
-		return scratch_.scratch_const_wide[ScratchIdx(slot)];
+		return ConstSlotRef(slot).val.f32;
 	}
 
 	double ConstantDouble(uint8_t slot) const noexcept override
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.constants[slot].f64;
-		return scratch_.scratch_const_f64[ScratchIdx(slot)];
+		return ConstSlotRef(slot).val.f64;
 	}
 
 	EvalStringRef ConstantString(uint8_t slot) const noexcept override
 	{
+		EvalStringRef ref{};
+		std::memcpy(&ref, &ConstSlotRef(slot).val.str, sizeof(ref));
+		return ref;
+	}
+
+	void SetNullConstant(uint8_t slot, PhysicalType bank_type) override
+	{
 		if (slot < kDataChunkMaxSlots)
 		{
-			EvalStringRef ref{};
-			std::memcpy(&ref, &chunk_.constants[slot].str, sizeof(ref));
-			return ref;
+			chunk_.set_null_constant(slot, bank_type);
+			return;
 		}
-		return scratch_.scratch_const_str[ScratchIdx(slot)];
+		VecConstantSlot cs{};
+		cs.kind = yaap::core::CanonicalBankType(bank_type);
+		cs.is_null = true;
+		SetScratchConst(slot, cs);
+	}
+
+	void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null) override
+	{
+		if (slot < kDataChunkMaxSlots)
+		{
+			chunk_.set_uint8_constant(slot, val, is_null);
+			return;
+		}
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::INT8;
+		cs.is_null = is_null;
+		cs.val.u8 = is_null ? 0 : val;
+		SetScratchConst(slot, cs);
+	}
+
+	void SetInt16Constant(uint8_t slot, int16_t val, bool is_null) override
+	{
+		if (slot < kDataChunkMaxSlots)
+		{
+			chunk_.set_int16_constant(slot, val, is_null);
+			return;
+		}
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::INT16;
+		cs.is_null = is_null;
+		cs.val.i16 = is_null ? 0 : val;
+		SetScratchConst(slot, cs);
 	}
 
 	void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) override
@@ -336,14 +372,25 @@ public:
 			chunk_.set_int32_constant(slot, val, is_null);
 			return;
 		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::INT32;
-		scratch_.scratch_const_is_null[idx] = is_null;
-		scratch_.scratch_const_i32[idx] = is_null ? 0 : val;
-		scratch_.scratch_const_i64[idx] = scratch_.scratch_const_i32[idx];
-		scratch_.scratch_const_wide[idx] = yaap::core::NumericWideInt(scratch_.scratch_const_i64[idx]);
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::INT32;
+		cs.is_null = is_null;
+		cs.val.i32 = is_null ? 0 : val;
+		SetScratchConst(slot, cs);
+	}
+
+	void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null) override
+	{
+		if (slot < kDataChunkMaxSlots)
+		{
+			chunk_.set_uint32_constant(slot, val, is_null);
+			return;
+		}
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::UINT32;
+		cs.is_null = is_null;
+		cs.val.u32 = is_null ? 0 : val;
+		SetScratchConst(slot, cs);
 	}
 
 	void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) override
@@ -353,35 +400,39 @@ public:
 			chunk_.set_int64_constant(slot, val, is_null);
 			return;
 		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::INT64;
-		scratch_.scratch_const_is_null[idx] = is_null;
-		scratch_.scratch_const_i64[idx] = is_null ? 0 : val;
-		scratch_.scratch_const_i32[idx] = static_cast<int32_t>(scratch_.scratch_const_i64[idx]);
-		scratch_.scratch_const_wide[idx] = yaap::core::NumericWideInt(scratch_.scratch_const_i64[idx]);
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::INT64;
+		cs.is_null = is_null;
+		cs.val.i64 = is_null ? 0 : val;
+		SetScratchConst(slot, cs);
 	}
 
-	void SetWide128Constant(uint8_t slot, yaap::core::NumericWideInt val, bool is_null) override
+	void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
 	{
 		if (slot < kDataChunkMaxSlots)
 		{
-			chunk_.set_wide128_constant(slot, val, is_null);
+			chunk_.set_int128_constant(slot, val, is_null);
 			return;
 		}
-		if (!is_null && CoreWideFitsInt64(val))
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::INT128;
+		cs.is_null = is_null;
+		cs.val.i128 = is_null ? NumericWideInt(0) : val;
+		SetScratchConst(slot, cs);
+	}
+
+	void SetFloat32Constant(uint8_t slot, float val, bool is_null) override
+	{
+		if (slot < kDataChunkMaxSlots)
 		{
-			SetInt64Constant(slot, static_cast<int64_t>(yaap::core::WideIntLow64(val)), false);
+			chunk_.set_float32_constant(slot, val, is_null);
 			return;
 		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::WIDE128;
-		scratch_.scratch_const_is_null[idx] = is_null;
-		scratch_.scratch_const_wide[idx] = is_null ? yaap::core::NumericWideInt(0) : val;
-		scratch_.scratch_const_i64[idx] = static_cast<int64_t>(yaap::core::WideIntLow64(scratch_.scratch_const_wide[idx]));
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::FLOAT32;
+		cs.is_null = is_null;
+		cs.val.f32 = is_null ? 0.0f : val;
+		SetScratchConst(slot, cs);
 	}
 
 	void SetDoubleConstant(uint8_t slot, double val, bool is_null) override
@@ -391,12 +442,11 @@ public:
 			chunk_.set_double_constant(slot, val, is_null);
 			return;
 		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::DOUBLE;
-		scratch_.scratch_const_is_null[idx] = is_null;
-		scratch_.scratch_const_f64[idx] = is_null ? 0.0 : val;
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::FLOAT64;
+		cs.is_null = is_null;
+		cs.val.f64 = is_null ? 0.0 : val;
+		SetScratchConst(slot, cs);
 	}
 
 	void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) override
@@ -406,12 +456,15 @@ public:
 			chunk_.set_string_constant(slot, ptr, len, is_null);
 			return;
 		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::STRING;
-		scratch_.scratch_const_is_null[idx] = is_null;
-		scratch_.scratch_const_str[idx] = is_null ? EvalStringRef{} : StoreStringBytes(ptr, len);
+		VecConstantSlot cs{};
+		cs.kind = PhysicalType::STRING;
+		cs.is_null = is_null;
+		if (!is_null)
+		{
+			EvalStringRef er = StoreStringBytes(ptr, len);
+			std::memcpy(&cs.val.str, &er, sizeof(cs.val.str));
+		}
+		SetScratchConst(slot, cs);
 	}
 
 	void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) override
@@ -423,416 +476,199 @@ public:
 			chunk_.copy_constant_slot(dst_slot, src_slot);
 			return;
 		}
-		const bool is_null = ConstantIsNull(src_slot);
-		if (src_slot < kDataChunkMaxSlots)
+		const VecConstantSlot &sc = ConstSlotRef(src_slot);
+		const bool is_null = sc.is_null;
+		switch (yaap::core::CanonicalBankType(sc.kind))
 		{
-			const VecConstantSlot &sc = chunk_.constants[src_slot];
-			switch (sc.kind)
+			case PhysicalType::INT8:    SetUInt8Constant(dst_slot, sc.val.u8, is_null); break;
+			case PhysicalType::INT16:   SetInt16Constant(dst_slot, sc.val.i16, is_null); break;
+			case PhysicalType::INT32:   SetInt32Constant(dst_slot, sc.val.i32, is_null); break;
+			case PhysicalType::UINT32:  SetUInt32Constant(dst_slot, sc.val.u32, is_null); break;
+			case PhysicalType::INT64:   SetInt64Constant(dst_slot, sc.val.i64, is_null); break;
+			case PhysicalType::INT128:  SetInt128Constant(dst_slot, sc.val.i128, is_null); break;
+			case PhysicalType::FLOAT32: SetFloat32Constant(dst_slot, sc.val.f32, is_null); break;
+			case PhysicalType::FLOAT64: SetDoubleConstant(dst_slot, sc.val.f64, is_null); break;
+			case PhysicalType::STRING:
 			{
-				case VecConstantKind::INT32:   SetInt32Constant(dst_slot, sc.i32, is_null); break;
-				case VecConstantKind::INT64:   SetInt64Constant(dst_slot, sc.i64, is_null); break;
-				case VecConstantKind::WIDE128: SetWide128Constant(dst_slot, sc.wide, is_null); break;
-				case VecConstantKind::DOUBLE:  SetDoubleConstant(dst_slot, sc.f64, is_null); break;
-				case VecConstantKind::STRING:
-				{
-					EvalStringRef er{};
-					std::memcpy(&er, &sc.str, sizeof(er));
-					const char *ptr = is_null ? "" : yaap::core::EvalStringDataPtr(er, StringArenaData());
-					SetStringConstant(dst_slot, ptr, is_null ? 0 : er.len, is_null);
-					break;
-				}
-				case VecConstantKind::NONE:
-					break;
-			}
-			return;
-		}
-		const uint16_t sidx = ScratchIdx(src_slot);
-		switch (scratch_.scratch_const_kind[sidx])
-		{
-			case ProjectionOperatorState::ScratchConstKind::INT32:
-				SetInt32Constant(dst_slot, scratch_.scratch_const_i32[sidx], is_null);
-				break;
-			case ProjectionOperatorState::ScratchConstKind::INT64:
-				SetInt64Constant(dst_slot, scratch_.scratch_const_i64[sidx], is_null);
-				break;
-			case ProjectionOperatorState::ScratchConstKind::WIDE128:
-				SetWide128Constant(dst_slot, scratch_.scratch_const_wide[sidx], is_null);
-				break;
-			case ProjectionOperatorState::ScratchConstKind::DOUBLE:
-				SetDoubleConstant(dst_slot, scratch_.scratch_const_f64[sidx], is_null);
-				break;
-			case ProjectionOperatorState::ScratchConstKind::STRING:
-			{
-				const EvalStringRef &er = scratch_.scratch_const_str[sidx];
+				EvalStringRef er{};
+				std::memcpy(&er, &sc.val.str, sizeof(er));
 				const char *ptr = is_null ? "" : yaap::core::EvalStringDataPtr(er, StringArenaData());
 				SetStringConstant(dst_slot, ptr, is_null ? 0 : er.len, is_null);
 				break;
 			}
-			case ProjectionOperatorState::ScratchConstKind::NONE:
+			default:
+				SetNullConstant(dst_slot, sc.kind);
 				break;
 		}
 	}
 
-	bool HasWide128(uint8_t slot) const noexcept override
+	bool HasDictionary(uint8_t slot) const noexcept override
+	{
+		return slot < kDataChunkMaxSlots && chunk_.has_dictionary(slot);
+	}
+
+	uint8_t DictionarySourceSlot(uint8_t slot) const noexcept override
+	{
+		return slot < kDataChunkMaxSlots ? chunk_.dictionary_source_slot(slot) : slot;
+	}
+
+	const uint16_t *DictionaryIndices(uint8_t slot) const noexcept override
+	{
+		return slot < kDataChunkMaxSlots ? chunk_.dictionary_indices(slot) : nullptr;
+	}
+
+	void MaterializeDictionary(uint8_t slot) override
 	{
 		if (slot < kDataChunkMaxSlots)
-			return chunk_.has_wide128(slot);
-		const uint16_t idx = ScratchIdx(slot);
-		if (IsConstant(slot))
-			return scratch_.scratch_const_kind[idx] ==
-				   ProjectionOperatorState::ScratchConstKind::WIDE128;
-		return (scratch_.scratch_wide_mask & (uint64_t{1} << idx)) != 0;
-	}
-
-	void ClearWide128(uint8_t slot) override
-	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_.clear_wide128(slot);
-			return;
-		}
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
-	}
-
-	yaap::core::NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) override
-	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			if (IsConstant(slot))
-				chunk_.clear_constant(slot);
-			chunk_.clear_int64_dictionary(slot);
-			return chunk_.ensure_wide128_slot(slot, backfill_rows);
-		}
-		const uint16_t idx = ScratchIdx(slot);
-		if (IsConstant(slot))
-			ClearConstant(slot);
-		if (scratch_.scratch_wide[idx] == nullptr)
-			scratch_.scratch_wide[idx] = AllocScratchArray<yaap::core::NumericWideInt>();
-		yaap::core::NumericWideInt *wslab = scratch_.scratch_wide[idx];
-		const uint64_t bit = uint64_t{1} << idx;
-		if ((scratch_.scratch_wide_mask & bit) == 0)
-		{
-			const int64_t *src = scratch_.scratch_i64[idx];
-			for (uint16_t r = 0; r < backfill_rows; ++r)
-				wslab[r] = yaap::core::NumericWideInt(src != nullptr ? src[r] : 0);
-			scratch_.scratch_wide_mask |= bit;
-		}
-		return wslab;
-	}
-
-	const yaap::core::NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept override
-	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			if (IsConstant(slot) || chunk_.has_int64_dictionary(slot))
-				return nullptr;
-			return chunk_.wide128_slot_data(slot);
-		}
-		const uint16_t idx = ScratchIdx(slot);
-		if (IsConstant(slot) || (scratch_.scratch_wide_mask & (uint64_t{1} << idx)) == 0)
-			return nullptr;
-		return scratch_.scratch_wide[idx];
-	}
-
-	yaap::core::NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
-	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_.get_wide128(slot, row);
-		const uint16_t idx = ScratchIdx(slot);
-		if (IsConstant(slot))
-			return scratch_.scratch_const_wide[idx];
-		if ((scratch_.scratch_wide_mask & (uint64_t{1} << idx)) != 0 &&
-			scratch_.scratch_wide[idx] != nullptr)
-			return scratch_.scratch_wide[idx][row];
-		if (scratch_.scratch_i64[idx] != nullptr)
-			return yaap::core::NumericWideInt(scratch_.scratch_i64[idx][row]);
-		return 0;
-	}
-
-	void SetWide128(uint8_t slot, uint16_t row, yaap::core::NumericWideInt val) override
-	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_.set_wide128(slot, row, val);
-			return;
-		}
-		ClearConstant(slot);
-		const uint16_t idx = ScratchIdx(slot);
-		const uint64_t bit = uint64_t{1} << idx;
-		if ((scratch_.scratch_wide_mask & bit) == 0 && CoreWideFitsInt64(val))
-		{
-			EnsureInt64Slot(slot)[row] = static_cast<int64_t>(yaap::core::WideIntLow64(val));
-			return;
-		}
-		if (scratch_.scratch_wide[idx] == nullptr)
-			scratch_.scratch_wide[idx] = AllocScratchArray<yaap::core::NumericWideInt>();
-		yaap::core::NumericWideInt *wslab = scratch_.scratch_wide[idx];
-		if ((scratch_.scratch_wide_mask & bit) == 0)
-		{
-			const uint16_t bf = std::max<uint16_t>(row, chunk_.count);
-			const int64_t *src = scratch_.scratch_i64[idx];
-			for (uint16_t r = 0; r < bf; ++r)
-				wslab[r] = yaap::core::NumericWideInt(src != nullptr ? src[r] : 0);
-			scratch_.scratch_wide_mask |= bit;
-		}
-		wslab[row] = val;
-		EnsureInt64Slot(slot)[row] = static_cast<int64_t>(yaap::core::WideIntLow64(val));
-	}
-
-	bool HasDictionary(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		if (slot >= kDataChunkMaxSlots)
-			return false;
-		switch (bank)
-		{
-			case BatchVectorBank::INT32:  return chunk_.has_int32_dictionary(slot);
-			case BatchVectorBank::INT64:  return chunk_.has_int64_dictionary(slot);
-			case BatchVectorBank::DOUBLE: return chunk_.has_double_dictionary(slot);
-			case BatchVectorBank::STRING: return chunk_.has_string_dictionary(slot);
-		}
-		return false;
-	}
-
-	uint8_t DictionarySourceSlot(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		if (slot >= kDataChunkMaxSlots)
-			return slot;
-		switch (bank)
-		{
-			case BatchVectorBank::INT32:  return chunk_.int32_dict[slot].source_slot;
-			case BatchVectorBank::INT64:  return chunk_.int64_dict[slot].source_slot;
-			case BatchVectorBank::DOUBLE: return chunk_.double_dict[slot].source_slot;
-			case BatchVectorBank::STRING: return chunk_.string_dict[slot].source_slot;
-		}
-		return slot;
-	}
-
-	const uint16_t *DictionaryIndices(uint8_t slot, BatchVectorBank bank) const noexcept override
-	{
-		if (slot >= kDataChunkMaxSlots)
-			return nullptr;
-		switch (bank)
-		{
-			case BatchVectorBank::INT32:  return chunk_.int32_dict_indices.try_get(slot);
-			case BatchVectorBank::INT64:  return chunk_.int64_dict_indices.try_get(slot);
-			case BatchVectorBank::DOUBLE: return chunk_.double_dict_indices.try_get(slot);
-			case BatchVectorBank::STRING: return chunk_.string_dict_indices.try_get(slot);
-		}
-		return nullptr;
-	}
-
-	void MaterializeDictionary(uint8_t slot, BatchVectorBank bank) override
-	{
-		if (slot >= kDataChunkMaxSlots || !HasDictionary(slot, bank))
-			return;
-		const uint16_t n = chunk_.count;
-		uint8_t ntmp[DEFAULT_CHUNK_SIZE];
-		switch (bank)
-		{
-			case BatchVectorBank::INT32:
-			{
-				int32_t tmp[DEFAULT_CHUNK_SIZE];
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					tmp[r] = chunk_.get_int32(slot, r);
-					ntmp[r] = chunk_.is_null(slot, r) ? 1 : 0;
-				}
-				chunk_.clear_int32_dictionary(slot);
-				std::memcpy(chunk_.int32_columns[slot], tmp, n * sizeof(int32_t));
-				std::memcpy(chunk_.nulls[slot], ntmp, n);
-				break;
-			}
-			case BatchVectorBank::INT64:
-			{
-				if (chunk_.has_wide128(slot))
-				{
-					pg_yaap::NumericWideInt wtmp[DEFAULT_CHUNK_SIZE];
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						wtmp[r] = chunk_.get_wide128(slot, r);
-						ntmp[r] = chunk_.is_null(slot, r) ? 1 : 0;
-					}
-					chunk_.clear_int64_dictionary(slot);
-					pg_yaap::NumericWideInt *slab = chunk_.ensure_wide128_slot(slot, 0);
-					int64_t *idst = chunk_.int64_columns[slot];
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						slab[r] = wtmp[r];
-						idst[r] = static_cast<int64_t>(pg_yaap::WideIntLow64(wtmp[r]));
-					}
-				}
-				else
-				{
-					int64_t tmp[DEFAULT_CHUNK_SIZE];
-					for (uint16_t r = 0; r < n; ++r)
-					{
-						tmp[r] = chunk_.get_int64(slot, r);
-						ntmp[r] = chunk_.is_null(slot, r) ? 1 : 0;
-					}
-					chunk_.clear_int64_dictionary(slot);
-					std::memcpy(chunk_.int64_columns[slot], tmp, n * sizeof(int64_t));
-				}
-				std::memcpy(chunk_.nulls[slot], ntmp, n);
-				break;
-			}
-			case BatchVectorBank::DOUBLE:
-			{
-				double tmp[DEFAULT_CHUNK_SIZE];
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					tmp[r] = chunk_.get_double(slot, r);
-					ntmp[r] = chunk_.is_null(slot, r) ? 1 : 0;
-				}
-				chunk_.clear_double_dictionary(slot);
-				std::memcpy(chunk_.double_columns[slot], tmp, n * sizeof(double));
-				std::memcpy(chunk_.nulls[slot], ntmp, n);
-				break;
-			}
-			case BatchVectorBank::STRING:
-			{
-				VecStringRef tmp[DEFAULT_CHUNK_SIZE];
-				for (uint16_t r = 0; r < n; ++r)
-				{
-					tmp[r] = chunk_.get_string_ref(slot, r);
-					ntmp[r] = chunk_.is_null(slot, r) ? 1 : 0;
-				}
-				chunk_.clear_string_dictionary(slot);
-				std::memcpy(chunk_.string_columns[slot], tmp, n * sizeof(VecStringRef));
-				std::memcpy(chunk_.nulls[slot], ntmp, n);
-				break;
-			}
-		}
-		RecomputeAnyDictActive(chunk_);
+			chunk_.materialize_dictionary_slot(slot, chunk_.count);
 	}
 
 	void SetDictionary(uint8_t slot,
-					   BatchVectorBank bank,
+					   PhysicalType bank_type,
 					   uint8_t source_slot,
 					   const uint16_t *indices,
 					   uint16_t logical_count) override
 	{
 		if (slot < kDataChunkMaxSlots && source_slot < kDataChunkMaxSlots)
 		{
-			switch (bank)
-			{
-				case BatchVectorBank::INT32:
-					chunk_.set_int32_dictionary(slot, source_slot, indices, logical_count);
-					break;
-				case BatchVectorBank::INT64:
-					chunk_.set_int64_dictionary(slot, source_slot, indices, logical_count);
-					break;
-				case BatchVectorBank::DOUBLE:
-					chunk_.set_double_dictionary(slot, source_slot, indices, logical_count);
-					break;
-				case BatchVectorBank::STRING:
-					chunk_.set_string_dictionary(slot, source_slot, indices, logical_count);
-					break;
-			}
+			chunk_.set_dictionary(slot, bank_type, source_slot, indices, logical_count);
 			return;
 		}
 
 		/* Scatter into flat storage when either side is in worker scratch slots. */
 		ClearConstant(slot);
-		uint8_t *dst_nulls = EnsureNullsSlot(slot);
-		const uint8_t *src_nulls = TryNullsSlot(source_slot);
-		switch (bank)
+		const EvalValidityMask *src_vm = TryValiditySlot(source_slot);
+		const bool has_src_nulls = (src_vm != nullptr && !src_vm->all_valid);
+		if (!has_src_nulls)
 		{
-			case BatchVectorBank::INT32:
+			if (EvalValidityMask *dst_vm = (slot < kDataChunkMaxSlots)
+					? chunk_.validity_masks.try_get(slot)
+					: scratch_.scratch_validity[ScratchIdx(slot)])
 			{
-				const int32_t *src = EnsureInt32Slot(source_slot);
-				int32_t *dst = EnsureInt32Slot(slot);
-				for (uint16_t r = 0; r < logical_count; ++r)
-				{
-					const uint16_t src_r = indices[r];
-					dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-					if (dst_nulls[r] == 0)
-						dst[r] = src[src_r];
-				}
-				break;
+				dst_vm->set_all_valid();
 			}
-			case BatchVectorBank::INT64:
-			{
-				const bool wide = HasWide128(source_slot);
-				if (wide)
-				{
-					/* Allocate output wide buffer before reading source wide pointer (vector growth). */
-					yaap::core::NumericWideInt *wdst = EnsureWide128Slot(slot, 0);
-					int64_t *idst = EnsureInt64Slot(slot);
-					const yaap::core::NumericWideInt *wsrc = TryWide128Slot(source_slot);
-					if (wsrc != nullptr)
-					{
-						for (uint16_t r = 0; r < logical_count; ++r)
-						{
-							const uint16_t src_r = indices[r];
-							dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-							if (dst_nulls[r] == 0)
-							{
-								const yaap::core::NumericWideInt v = wsrc[src_r];
-								wdst[r] = v;
-								idst[r] = static_cast<int64_t>(yaap::core::WideIntLow64(v));
-							}
-						}
-					}
-					else
-					{
-						for (uint16_t r = 0; r < logical_count; ++r)
-						{
-							const uint16_t src_r = indices[r];
-							dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-							if (dst_nulls[r] == 0)
-							{
-								const yaap::core::NumericWideInt v = GetWide128(source_slot, src_r);
-								wdst[r] = v;
-								idst[r] = static_cast<int64_t>(yaap::core::WideIntLow64(v));
-							}
-						}
-					}
-				}
-				else
-				{
-					const int64_t *src = EnsureInt64Slot(source_slot);
-					int64_t *dst = EnsureInt64Slot(slot);
-					for (uint16_t r = 0; r < logical_count; ++r)
-					{
-						const uint16_t src_r = indices[r];
-						dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-						if (dst_nulls[r] == 0)
-							dst[r] = src[src_r];
-					}
-				}
+		}
+		EvalValidityMask tmp_vm;
+		switch (yaap::core::CanonicalBankType(bank_type))
+		{
+			case PhysicalType::INT8:
+				ScatterDictBank(EnsureUInt8Slot(source_slot), EnsureUInt8Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
 				break;
+			case PhysicalType::INT16:
+				ScatterDictBank(EnsureInt16Slot(source_slot), EnsureInt16Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::INT32:
+				ScatterDictBank(EnsureInt32Slot(source_slot), EnsureInt32Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::UINT32:
+				ScatterDictBank(EnsureUInt32Slot(source_slot), EnsureUInt32Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::INT64:
+				ScatterDictBank(EnsureInt64Slot(source_slot), EnsureInt64Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::INT128:
+				ScatterDictBank(EnsureInt128Slot(source_slot), EnsureInt128Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::FLOAT32:
+				ScatterDictBank(EnsureFloat32Slot(source_slot), EnsureFloat32Slot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::FLOAT64:
+				ScatterDictBank(EnsureDoubleSlot(source_slot), EnsureDoubleSlot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			case PhysicalType::STRING:
+				ScatterDictBank(EnsureStringSlot(source_slot), EnsureStringSlot(slot),
+					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
+				break;
+			default:
+				elog(ERROR, "pg_yaap: unsupported bank_type=%u in SetDictionary",
+				     static_cast<unsigned>(bank_type));
+		}
+		if (has_src_nulls)
+		{
+			if (!tmp_vm.all_valid)
+			{
+				EnsureValiditySlot(slot)->copy_from(tmp_vm, logical_count);
 			}
-			case BatchVectorBank::DOUBLE:
+			else if (EvalValidityMask *dst_vm = (slot < kDataChunkMaxSlots)
+						 ? chunk_.validity_masks.try_get(slot)
+						 : scratch_.scratch_validity[ScratchIdx(slot)])
 			{
-				const double *src = EnsureDoubleSlot(source_slot);
-				double *dst = EnsureDoubleSlot(slot);
-				for (uint16_t r = 0; r < logical_count; ++r)
-				{
-					const uint16_t src_r = indices[r];
-					dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-					if (dst_nulls[r] == 0)
-						dst[r] = src[src_r];
-				}
-				break;
-			}
-			case BatchVectorBank::STRING:
-			{
-				const EvalStringRef *src = EnsureStringSlot(source_slot);
-				EvalStringRef *dst = EnsureStringSlot(slot);
-				for (uint16_t r = 0; r < logical_count; ++r)
-				{
-					const uint16_t src_r = indices[r];
-					dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-					if (dst_nulls[r] == 0)
-						dst[r] = src[src_r];
-				}
-				break;
+				dst_vm->set_all_valid();
 			}
 		}
 	}
 
 private:
+	template <typename T>
+	T *EnsureTypedSlot(uint8_t slot,
+					   DataChunkColumnBank<T, DEFAULT_CHUNK_SIZE> &chunk_bank,
+					   T **scratch_arr)
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_bank[slot];
+		const uint16_t idx = ScratchIdx(slot);
+		if (scratch_arr[idx] == nullptr)
+			scratch_arr[idx] = AllocScratchArray<T>();
+		return scratch_arr[idx];
+	}
+
+	template <typename T>
+	const T *TryTypedSlot(uint8_t slot,
+						  const DataChunkColumnBank<T, DEFAULT_CHUNK_SIZE> &chunk_bank,
+						  T *const *scratch_arr) const noexcept
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_bank.try_get(slot);
+		return scratch_arr[ScratchIdx(slot)];
+	}
+
+	const VecConstantSlot &ConstSlotRef(uint8_t slot) const noexcept
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_.constants[slot];
+		return scratch_.scratch_const[ScratchIdx(slot)];
+	}
+
+	void SetScratchConst(uint8_t slot, const VecConstantSlot &cs) noexcept
+	{
+		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
+		scratch_.scratch_const[idx] = cs;
+	}
+
+	template <typename T>
+	static void FillScratchConst(T *dst, T val, uint16_t n) noexcept
+	{
+		for (uint16_t r = 0; r < n; ++r)
+			dst[r] = val;
+	}
+
+	template <typename T>
+	static void ScatterDictBank(const T *src,
+								T *dst,
+								const uint16_t *indices,
+								uint16_t logical_count,
+								bool has_src_nulls,
+								const EvalValidityMask *src_vm,
+								EvalValidityMask &tmp_vm) noexcept
+	{
+		for (uint16_t r = 0; r < logical_count; ++r)
+		{
+			const uint16_t src_r = indices[r];
+			if (has_src_nulls && src_vm->row_is_null(src_r))
+				tmp_vm.set_null(r);
+			else
+				dst[r] = src[src_r];
+		}
+	}
 	static uint16_t ScratchIdx(uint8_t slot) noexcept
 	{
 		Assert(slot >= ProjectionOperatorState::kScratchSlotBase);
@@ -848,6 +684,15 @@ private:
 			elog(ERROR, "pg_yaap: projection scratch buffer context missing");
 		return static_cast<T *>(
 			MemoryContextAllocZero(scratch_.buf_mcxt, sizeof(T) * DEFAULT_CHUNK_SIZE));
+	}
+
+	EvalValidityMask *AllocScratchValidityMask()
+	{
+		if (scratch_.buf_mcxt == nullptr)
+			elog(ERROR, "pg_yaap: projection scratch buffer context missing");
+		void *raw = MemoryContextAllocAligned(
+			scratch_.buf_mcxt, sizeof(EvalValidityMask), alignof(EvalValidityMask), 0);
+		return new (raw) EvalValidityMask();
 	}
 
 	PipelineChunk &chunk_;

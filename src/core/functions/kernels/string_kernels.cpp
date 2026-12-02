@@ -42,13 +42,17 @@ LikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 	}
 
 	arena.ClearConstant(step.out.slot);
-	if (step.out.bank == BatchVectorBank::INT64)
-		arena.ClearWide128(step.out.slot);
-	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
-	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+	const PhysicalType out_bank = step.out.BankType();
+	uint8_t *op8 = (out_bank == PhysicalType::INT8 || (out_bank != PhysicalType::INT32 && out_bank != PhysicalType::INT64))
+		? arena.EnsureUInt8Slot(step.out.slot) : nullptr;
+	int32_t *op32 = (out_bank == PhysicalType::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (out_bank == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 	auto write_bool = [&](uint16_t row, bool val) {
-		if (op32) op32[row] = val ? 1 : 0; else op64[row] = val ? 1 : 0;
+		const uint8_t b = val ? 1u : 0u;
+		if (op8) op8[row] = b;
+		else if (op32) op32[row] = static_cast<int32_t>(b);
+		else op64[row] = static_cast<int64_t>(b);
 	};
 
 	const char *arena_base = arena.StringArenaData();
@@ -60,32 +64,32 @@ LikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		CompiledSqlLikePattern compiled;
 		compiled.Init(p_cptr, p.const_val.len, CaseInsensitive);
 		const EvalStringRef *sp = s.data;
-		const uint8_t *sn = s.nulls;
+		const EvalValidityMask *sv = s.validity;
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (s.is_const_null || (s.has_nulls && sn[row] != 0))
+			if (s.is_const_null || (s.has_nulls && sv->row_is_null(row)))
 			{
-				out_nulls[row] = 1;
+				out_v->set_null(row);
 				return;
 			}
 			const EvalStringRef &sr = s.is_const ? s.const_val : sp[row];
 			const char *str_p = s.is_const ? s_cptr : EvalStringDataPtr(sr, arena_base);
 			const bool m = compiled.Match(str_p ? str_p : "", sr.len);
 			write_bool(row, Negate ? !m : m);
-			out_nulls[row] = 0;
+			out_v->set_valid(row);
 		});
 		return;
 	}
 
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *pp = p.data;
-	const uint8_t *sn = s.nulls;
-	const uint8_t *pn = p.nulls;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *pv = p.validity;
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || p.is_const_null ||
-			(s.has_nulls && sn[row] != 0) ||
-			(p.has_nulls && pn[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(p.has_nulls && pv->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef &sr = s.is_const ? s.const_val : sp[row];
@@ -94,7 +98,7 @@ LikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		const char *pat_p = EvalStringDataPtr(pr, arena_base);
 		const bool m = MatchSqlLikePattern(str_p ? str_p : "", sr.len, pat_p ? pat_p : "", pr.len, CaseInsensitive);
 		write_bool(row, Negate ? !m : m);
-		out_nulls[row] = 0;
+		out_v->set_valid(row);
 	});
 }
 
@@ -123,25 +127,26 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	}
 
 	arena.ClearConstant(step.out.slot);
-	if (step.out.bank == BatchVectorBank::INT64)
-		arena.ClearWide128(step.out.slot);
-	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
-	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+	const PhysicalType out_bank = step.out.BankType();
+	uint8_t *op8 = (out_bank == PhysicalType::INT8 || (out_bank != PhysicalType::INT32 && out_bank != PhysicalType::INT64))
+		? arena.EnsureUInt8Slot(step.out.slot) : nullptr;
+	int32_t *op32 = (out_bank == PhysicalType::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (out_bank == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 	const char *arena_base = arena.StringArenaData();
 	const char *pref_ptr = (p.is_const && !p.is_const_null) ? EvalStringDataPtr(p.const_val, arena_base) : nullptr;
 	const bool prefix_inline = p.is_const && !p.is_const_null && p.const_val.len <= 8;
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *pp = p.data;
-	const uint8_t *sn = s.nulls;
-	const uint8_t *pn = p.nulls;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *pv = p.validity;
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || p.is_const_null ||
-			(s.has_nulls && sn[row] != 0) ||
-			(p.has_nulls && pn[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(p.has_nulls && pv->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
@@ -160,8 +165,11 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 				match = (str_p != nullptr && pat_p != nullptr && std::memcmp(str_p, pat_p, pr.len) == 0);
 			}
 		}
-		if (op32) op32[row] = match ? 1 : 0; else op64[row] = match ? 1 : 0;
-		out_nulls[row] = 0;
+		const uint8_t b = match ? 1u : 0u;
+		if (op8) op8[row] = b;
+		else if (op32) op32[row] = static_cast<int32_t>(b);
+		else op64[row] = static_cast<int64_t>(b);
+		out_v->set_valid(row);
 	});
 }
 
@@ -193,32 +201,29 @@ PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 	OutputView<EvalStringRef> out = PrepareOutputView<EvalStringRef>(arena, step.out);
 	if (!l_const)
 		EnsureMaterializedFlat(arena, len_op);
-	const uint8_t *l_nulls = l_const ? nullptr : arena.TryNullsSlot(len_op.slot);
-	const bool l_has = !l_const && ColumnHasNulls(l_nulls, count);
-	const int32_t *lp32 = (!l_const && len_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(len_op.slot) : nullptr;
-	const int64_t *lp64 = (!l_const && len_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(len_op.slot) : nullptr;
+	const EvalValidityMask *l_v = l_const ? nullptr : arena.TryValiditySlot(len_op.slot);
+	const bool l_has = !l_const && ColumnHasNulls(l_v, count);
 	const EvalStringRef *sp = s.data;
-	const uint8_t *sn = s.nulls;
+	const EvalValidityMask *sv = s.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
-	const char *arena_base = arena.StringArenaData();
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || lc_null ||
-			(s.has_nulls && sn[row] != 0) ||
-			(l_has && l_nulls[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(l_has && l_v->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
-		const int64_t raw_len = l_const ? lc_val : (lp32 ? static_cast<int64_t>(lp32[row]) : lp64[row]);
+		const int64_t raw_len = l_const ? lc_val : ReadIntFromOperandRow(arena, len_op, row);
 		const int64_t take = std::max<int64_t>(0, raw_len);
 		const uint32_t out_len = std::min<uint32_t>(sr.len, static_cast<uint32_t>(take));
-		const char *ptr = EvalStringDataPtr(sr, arena_base);
-		out_col[row] = arena.StoreStringBytes(ptr, out_len);
-		arena_base = arena.StringArenaData();
-		out_nulls[row] = 0;
+		const char *ptr = EvalStringDataPtr(sr, writer.ArenaBase());
+		out_col[row] = writer.Store(ptr, out_len);
+		out_v->set_valid(row);
 	});
 }
 
@@ -232,10 +237,13 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 	const StepOperand *len_op = has_len ? &program.GetArg(step, 2) : nullptr;
 	const uint16_t count = batch.physical_count;
 
-	auto eval_sub = [&](const EvalStringRef &sr, int64_t raw_start, int64_t raw_len) -> EvalStringRef {
+	auto eval_sub = [&](FlatStringWriter *writer,
+						const EvalStringRef &sr,
+						int64_t raw_start,
+						int64_t raw_len) -> EvalStringRef {
 		if (has_len && raw_len < 0)
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "negative substring length not allowed");
-		const char *ptr = batch.GetStringPtr(sr);
+		const char *ptr = EvalStringDataPtr(sr, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
 		int64_t start0 = raw_start - 1;
 		int64_t take = has_len ? raw_len : -1;
 		if (start0 < 0)
@@ -267,8 +275,11 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 			end_byte = byte_pos;
 		}
 		const uint32_t sub_len = (end_byte > start_byte) ? (end_byte - start_byte) : 0;
-		return sub_len == 0 ? EvalStringRef{0, 0, 0}
-							: arena.StoreStringBytes(ptr + start_byte, sub_len);
+		if (sub_len == 0)
+			return EvalStringRef{0, 0, 0};
+		return writer != nullptr
+			? writer->Store(ptr + start_byte, sub_len)
+			: arena.StoreStringBytes(ptr + start_byte, sub_len);
 	};
 
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
@@ -285,6 +296,7 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 			return;
 		}
 		const EvalStringRef res = eval_sub(
+			nullptr,
 			s.const_val,
 			ReadIntFromOperandRow(arena, start_op, 0),
 			has_len ? ReadIntFromOperandRow(arena, *len_op, 0) : -1);
@@ -296,36 +308,33 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 	if (!st_const) EnsureMaterializedFlat(arena, start_op);
 	if (has_len && !ln_const) EnsureMaterializedFlat(arena, *len_op);
 
-	const uint8_t *st_nulls = st_const ? nullptr : arena.TryNullsSlot(start_op.slot);
-	const uint8_t *ln_nulls = (!has_len || ln_const) ? nullptr : arena.TryNullsSlot(len_op->slot);
-	const bool st_has = !st_const && ColumnHasNulls(st_nulls, count);
-	const bool ln_has = has_len && !ln_const && ColumnHasNulls(ln_nulls, count);
-	const int32_t *st32 = (!st_const && start_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(start_op.slot) : nullptr;
-	const int64_t *st64 = (!st_const && start_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(start_op.slot) : nullptr;
-	const int32_t *ln32 = (has_len && !ln_const && len_op->bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(len_op->slot) : nullptr;
-	const int64_t *ln64 = (has_len && !ln_const && len_op->bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(len_op->slot) : nullptr;
+	const EvalValidityMask *st_v = st_const ? nullptr : arena.TryValiditySlot(start_op.slot);
+	const EvalValidityMask *ln_v = (!has_len || ln_const) ? nullptr : arena.TryValiditySlot(len_op->slot);
+	const bool st_has = !st_const && ColumnHasNulls(st_v, count);
+	const bool ln_has = has_len && !ln_const && ColumnHasNulls(ln_v, count);
 	const int64_t st_cval = (st_const && !st_cnull) ? ReadIntFromOperandRow(arena, start_op, 0) : 0;
 	const int64_t ln_cval = (has_len && ln_const && !ln_cnull) ? ReadIntFromOperandRow(arena, *len_op, 0) : -1;
 
 	const EvalStringRef *sp = s.data;
-	const uint8_t *sn = s.nulls;
+	const EvalValidityMask *sv = s.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || st_cnull || ln_cnull ||
-			(s.has_nulls && sn[row] != 0) ||
-			(st_has && st_nulls[row] != 0) ||
-			(ln_has && ln_nulls[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(st_has && st_v->row_is_null(row)) ||
+			(ln_has && ln_v->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
-		const int64_t raw_start = st_const ? st_cval : (st32 ? static_cast<int64_t>(st32[row]) : st64[row]);
-		const int64_t raw_len = !has_len ? -1 : (ln_const ? ln_cval : (ln32 ? static_cast<int64_t>(ln32[row]) : ln64[row]));
-		out_col[row] = eval_sub(sr, raw_start, raw_len);
-		out_nulls[row] = 0;
+		const int64_t raw_start = st_const ? st_cval : ReadIntFromOperandRow(arena, start_op, row);
+		const int64_t raw_len = !has_len ? -1 : (ln_const ? ln_cval : ReadIntFromOperandRow(arena, *len_op, row));
+		out_col[row] = eval_sub(&writer, sr, raw_start, raw_len);
+		out_v->set_valid(row);
 	});
 }
 
@@ -367,14 +376,14 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 	{
 		if (in.is_const_null)
 		{
-			if (step.out.bank == BatchVectorBank::INT32)
+			if (step.out.BankType() == PhysicalType::INT32)
 				arena.SetInt32Constant(step.out.slot, 0, true);
 			else
 				arena.SetInt64Constant(step.out.slot, 0, true);
 			return;
 		}
 		const int64_t len = calc_len(in.const_val);
-		if (step.out.bank == BatchVectorBank::INT32)
+		if (step.out.BankType() == PhysicalType::INT32)
 			arena.SetInt32Constant(step.out.slot, static_cast<int32_t>(len), false);
 		else
 			arena.SetInt64Constant(step.out.slot, len, false);
@@ -382,23 +391,21 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 	}
 
 	arena.ClearConstant(step.out.slot);
-	if (step.out.bank == BatchVectorBank::INT64)
-		arena.ClearWide128(step.out.slot);
-	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
-	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+	int32_t *op32 = (step.out.BankType() == PhysicalType::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (step.out.BankType() == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 	const EvalStringRef *ip = in.data;
-	const uint8_t *in_n = in.nulls;
+	const EvalValidityMask *in_v = in.validity;
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-		if (in.is_const_null || (in.has_nulls && in_n[row] != 0))
+		if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const int64_t len = calc_len(in.is_const ? in.const_val : ip[row]);
 		if (op32) op32[row] = static_cast<int32_t>(len); else op64[row] = len;
-		out_nulls[row] = 0;
+		out_v->set_valid(row);
 	});
 }
 
@@ -414,8 +421,11 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 	constexpr bool trim_right = (Mode == 0 || Mode == 2);
 	const uint16_t count = batch.physical_count;
 
-	auto eval_trim = [&](const EvalStringRef &sr, const char *chars_ptr, uint32_t chars_len) -> EvalStringRef {
-		const char *ptr = batch.GetStringPtr(sr);
+	auto eval_trim = [&](FlatStringWriter *writer,
+						 const EvalStringRef &sr,
+						 const char *chars_ptr,
+						 uint32_t chars_len) -> EvalStringRef {
+		const char *ptr = EvalStringDataPtr(sr, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
 		uint32_t start = 0;
 		uint32_t end = sr.len;
 		if (chars_len == 1)
@@ -436,8 +446,11 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 					--end;
 		}
 		const uint32_t new_len = end - start;
-		return new_len == 0 ? EvalStringRef{0, 0, 0}
-							: arena.StoreStringBytes(ptr + start, new_len);
+		if (new_len == 0)
+			return EvalStringRef{0, 0, 0};
+		return writer != nullptr
+			? writer->Store(ptr + start, new_len)
+			: arena.StoreStringBytes(ptr + start, new_len);
 	};
 
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
@@ -461,40 +474,39 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 			cptr = batch.GetStringPtr(c.const_val);
 			clen = c.const_val.len;
 		}
-		const EvalStringRef res = eval_trim(s.const_val, cptr, clen);
+		const EvalStringRef res = eval_trim(nullptr, s.const_val, cptr, clen);
 		arena.SetStringConstant(step.out.slot, batch.GetStringPtr(res), res.len, false);
 		return;
 	}
 
 	OutputView<EvalStringRef> out = PrepareOutputView<EvalStringRef>(arena, step.out);
-	const char *c_cptr = has_chars ? (c.is_const ? batch.GetStringPtr(c.const_val) : nullptr) : " ";
-	const uint32_t c_clen = has_chars ? (c.is_const ? c.const_val.len : 0u) : 1u;
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *cp_arr = c.data;
-	const uint8_t *sn = s.nulls;
-	const uint8_t *cn = c.nulls;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *cv = c.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || c_is_cnull ||
-			(s.has_nulls && sn[row] != 0) ||
-			(has_chars && c.has_nulls && cn[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(has_chars && c.has_nulls && cv->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
-		const char *cp = c_cptr;
-		uint32_t cl = c_clen;
-		if (has_chars && !c.is_const)
+		const char *cp = " ";
+		uint32_t cl = 1u;
+		if (has_chars)
 		{
-			const EvalStringRef cr = cp_arr[row];
-			cp = batch.GetStringPtr(cr);
+			const EvalStringRef cr = c.is_const ? c.const_val : cp_arr[row];
+			cp = EvalStringDataPtr(cr, writer.ArenaBase());
 			cl = cr.len;
 		}
-		out_col[row] = eval_trim(sr, cp ? cp : "", cl);
-		out_nulls[row] = 0;
+		out_col[row] = eval_trim(&writer, sr, cp ? cp : "", cl);
+		out_v->set_valid(row);
 	});
 }
 
@@ -508,12 +520,13 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 	const uint16_t count = batch.physical_count;
 	std::string buf;
 
-	auto eval_repl = [&](const EvalStringRef &sr,
+	auto eval_repl = [&](FlatStringWriter *writer,
+						 const EvalStringRef &sr,
 						 const char *from_ptr, uint32_t from_len,
 						 const char *to_ptr, uint32_t to_len) -> EvalStringRef {
 		if (from_len == 0 || sr.len < from_len)
 			return sr;
-		const char *ptr = batch.GetStringPtr(sr);
+		const char *ptr = EvalStringDataPtr(sr, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
 		buf.clear();
 		uint32_t pos = 0;
 		bool replaced = false;
@@ -536,8 +549,11 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 			return sr;
 		if (pos < sr.len)
 			buf.append(ptr + pos, sr.len - pos);
-		return buf.empty() ? EvalStringRef{0, 0, 0}
-						   : arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
+		if (buf.empty())
+			return EvalStringRef{0, 0, 0};
+		return writer != nullptr
+			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
+			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
 
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
@@ -552,6 +568,7 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 			return;
 		}
 		const EvalStringRef res = eval_repl(
+			nullptr,
 			s.const_val,
 			batch.GetStringPtr(f.const_val), f.const_val.len,
 			batch.GetStringPtr(t.const_val), t.const_val.len);
@@ -563,28 +580,30 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *fp = f.data;
 	const EvalStringRef *tp = t.data;
-	const uint8_t *sn = s.nulls;
-	const uint8_t *fn = f.nulls;
-	const uint8_t *tn = t.nulls;
+	const EvalValidityMask *sv = s.validity;
+	const EvalValidityMask *fv = f.validity;
+	const EvalValidityMask *tv = t.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || f.is_const_null || t.is_const_null ||
-			(s.has_nulls && sn[row] != 0) ||
-			(f.has_nulls && fn[row] != 0) ||
-			(t.has_nulls && tn[row] != 0))
+			(s.has_nulls && sv->row_is_null(row)) ||
+			(f.has_nulls && fv->row_is_null(row)) ||
+			(t.has_nulls && tv->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
 		const EvalStringRef fr = f.is_const ? f.const_val : fp[row];
 		const EvalStringRef tr = t.is_const ? t.const_val : tp[row];
-		out_col[row] = eval_repl(sr,
-								 batch.GetStringPtr(fr), fr.len,
-								 batch.GetStringPtr(tr), tr.len);
-		out_nulls[row] = 0;
+		const char *base = writer.ArenaBase();
+		out_col[row] = eval_repl(&writer, sr,
+								 EvalStringDataPtr(fr, base), fr.len,
+								 EvalStringDataPtr(tr, base), tr.len);
+		out_v->set_valid(row);
 	});
 }
 
@@ -597,10 +616,10 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 	std::string buf;
 
-	auto fold = [&](const EvalStringRef &ref) -> EvalStringRef {
+	auto fold = [&](FlatStringWriter *writer, const EvalStringRef &ref) -> EvalStringRef {
 		if (ref.len == 0)
 			return EvalStringRef{0, 0, 0};
-		const char *ptr = batch.GetStringPtr(ref);
+		const char *ptr = EvalStringDataPtr(ref, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
 		buf.resize(ref.len);
 		for (uint32_t i = 0; i < ref.len; ++i)
 		{
@@ -610,7 +629,9 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 			else
 				buf[i] = static_cast<char>((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c);
 		}
-		return arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
+		return writer != nullptr
+			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
+			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
 
 	if (ctx.active_rows_override == nullptr && in.is_const)
@@ -620,25 +641,26 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 			arena.SetStringConstant(step.out.slot, "", 0, true);
 			return;
 		}
-		const EvalStringRef res = fold(in.const_val);
+		const EvalStringRef res = fold(nullptr, in.const_val);
 		arena.SetStringConstant(step.out.slot, batch.GetStringPtr(res), res.len, false);
 		return;
 	}
 
 	OutputView<EvalStringRef> out = PrepareOutputView<EvalStringRef>(arena, step.out);
 	const EvalStringRef *ip = in.data;
-	const uint8_t *in_n = in.nulls;
+	const EvalValidityMask *in_v = in.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-		if (in.is_const_null || (in.has_nulls && in_n[row] != 0))
+		if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
-		out_col[row] = fold(in.is_const ? in.const_val : ip[row]);
-		out_nulls[row] = 0;
+		out_col[row] = fold(&writer, in.is_const ? in.const_val : ip[row]);
+		out_v->set_valid(row);
 	});
 }
 
@@ -653,16 +675,22 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool r_trim = rhs_op.type.TrimsTrailingSpaces();
 	std::string buf;
 
-	auto eval_concat = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> EvalStringRef {
-		const char *lp = batch.GetStringPtr(lr);
-		const char *rp = batch.GetStringPtr(rr);
+	auto eval_concat = [&](FlatStringWriter *writer,
+						   const EvalStringRef &lr,
+						   const EvalStringRef &rr) -> EvalStringRef {
+		const char *base = writer != nullptr ? writer->ArenaBase() : arena.StringArenaData();
+		const char *lp = EvalStringDataPtr(lr, base);
+		const char *rp = EvalStringDataPtr(rr, base);
 		const uint32_t ll = l_trim ? TrimTrailingSpacesLen(lp ? lp : "", lr.len) : lr.len;
 		const uint32_t rl = r_trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
 		buf.clear();
 		if (ll > 0 && lp != nullptr) buf.append(lp, ll);
 		if (rl > 0 && rp != nullptr) buf.append(rp, rl);
-		return buf.empty() ? EvalStringRef{0, 0, 0}
-						   : arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
+		if (buf.empty())
+			return EvalStringRef{0, 0, 0};
+		return writer != nullptr
+			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
+			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
 
 	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
@@ -675,7 +703,7 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			arena.SetStringConstant(step.out.slot, "", 0, true);
 			return;
 		}
-		const EvalStringRef res = eval_concat(l.const_val, r.const_val);
+		const EvalStringRef res = eval_concat(nullptr, l.const_val, r.const_val);
 		arena.SetStringConstant(step.out.slot, batch.GetStringPtr(res), res.len, false);
 		return;
 	}
@@ -688,23 +716,24 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	OutputView<EvalStringRef> out = PrepareOutputView<EvalStringRef>(arena, step.out);
 	const EvalStringRef *lp = l.data;
 	const EvalStringRef *rp = r.data;
-	const uint8_t *ln = l.nulls;
-	const uint8_t *rn = r.nulls;
+	const EvalValidityMask *lv = l.validity;
+	const EvalValidityMask *rv = r.validity;
 	EvalStringRef *out_col = out.data;
-	uint8_t *out_nulls = out.nulls;
+	EvalValidityMask *out_v = out.validity;
+	FlatStringWriter writer(arena);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (l.is_const_null || r.is_const_null ||
-			(l.has_nulls && ln[row] != 0) ||
-			(r.has_nulls && rn[row] != 0))
+			(l.has_nulls && lv->row_is_null(row)) ||
+			(r.has_nulls && rv->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
 		const EvalStringRef lr = l.is_const ? l.const_val : lp[row];
 		const EvalStringRef rr = r.is_const ? r.const_val : rp[row];
-		out_col[row] = eval_concat(lr, rr);
-		out_nulls[row] = 0;
+		out_col[row] = eval_concat(&writer, lr, rr);
+		out_v->set_valid(row);
 	});
 }
 
@@ -730,34 +759,35 @@ Char1ByteToStrKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	if (!in_const)
 		EnsureMaterializedFlat(arena, in_op);
 	const uint16_t count = batch.physical_count;
-	const uint8_t *in_nulls = in_const ? nullptr : arena.TryNullsSlot(in_op.slot);
-	const bool in_has = !in_const && ColumnHasNulls(in_nulls, count);
+	const EvalValidityMask *in_v = in_const ? nullptr : arena.TryValiditySlot(in_op.slot);
+	const bool in_has = !in_const && ColumnHasNulls(in_v, count);
 	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
-	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 	EvalStringRef *out_col = arena.EnsureStringSlot(step.out.slot);
-	const int32_t *ip32 = (!in_const && in_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(in_op.slot) : nullptr;
-	const int64_t *ip64 = (!in_const && in_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(in_op.slot) : nullptr;
+	const uint8_t *ip8 = (!in_const && in_op.BankType() == PhysicalType::INT8) ? arena.EnsureUInt8Slot(in_op.slot) : nullptr;
+	const int32_t *ip32 = (!in_const && in_op.BankType() == PhysicalType::INT32) ? arena.EnsureInt32Slot(in_op.slot) : nullptr;
+	const int64_t *ip64 = (!in_const && in_op.BankType() == PhysicalType::INT64) ? arena.EnsureInt64Slot(in_op.slot) : nullptr;
 	const int64_t ic = (in_const && !ic_null) ? ReadIntFromOperandRow(arena, in_op, 0) : 0;
 
-	if (!in_const && batch.IsDenseFlat(ctx) && ip32 != nullptr)
+	if (!in_const && batch.IsDenseFlat(ctx) && ip8 != nullptr)
 	{
-		PropagateUnaryNullsKnown(out_nulls, in_nulls, in_has, count);
+		PropagateUnaryNullsKnown(out_v, in_v, in_has, count);
 		if (!in_has)
 		{
 			for (uint16_t r = 0; r < count; ++r)
 			{
-				const char ch = static_cast<char>(static_cast<uint8_t>(ip32[r]));
-				out_col[r] = arena.StoreStringBytes(&ch, 1);
+				const char ch = static_cast<char>(ip8[r]);
+				out_col[r] = MakeInlineStringRef(&ch, 1);
 			}
 		}
 		else
 		{
 			for (uint16_t r = 0; r < count; ++r)
 			{
-				if (in_nulls[r] == 0)
+				if (out_v->row_is_valid(r))
 				{
-					const char ch = static_cast<char>(static_cast<uint8_t>(ip32[r]));
-					out_col[r] = arena.StoreStringBytes(&ch, 1);
+					const char ch = static_cast<char>(ip8[r]);
+					out_col[r] = MakeInlineStringRef(&ch, 1);
 				}
 			}
 		}
@@ -765,15 +795,15 @@ Char1ByteToStrKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	}
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-		if (ic_null || (in_has && in_nulls[row] != 0))
+		if (ic_null || (in_has && in_v->row_is_null(row)))
 		{
-			out_nulls[row] = 1;
+			out_v->set_null(row);
 			return;
 		}
-		const int64_t raw = in_const ? ic : (ip32 ? static_cast<int64_t>(ip32[row]) : ip64[row]);
+		const int64_t raw = in_const ? ic : (ip8 != nullptr ? static_cast<int64_t>(ip8[row]) : (ip32 ? static_cast<int64_t>(ip32[row]) : ip64[row]));
 		const char ch = static_cast<char>(static_cast<uint8_t>(raw));
-		out_col[row] = arena.StoreStringBytes(&ch, 1);
-		out_nulls[row] = 0;
+		out_col[row] = MakeInlineStringRef(&ch, 1);
+		out_v->set_valid(row);
 	});
 }
 

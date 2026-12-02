@@ -5,13 +5,14 @@
 namespace pg_yaap
 {
 
-void DecodeNumericToChunkSlot(const char *attptr,
-                              int target_prec,
-                              int target_scale,
-                              int64_t *dst_i64,
-                              uint32_t row_idx,
-                              uint8_t chunk_slot,
-                              DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk);
+void DecodeNumeric64ToSlot(const char *attptr,
+                           int target_prec,
+                           int target_scale,
+                           int64_t *dst_i64);
+
+void DecodeNumeric128ToSlot(const char *attptr,
+                            int target_scale,
+                            NumericWideInt *dst_i128);
 
 class DataChunkDeformer {
 public:

@@ -22,7 +22,6 @@ extern "C" {
 
 namespace pg_yaap::optimizer_translator_detail {
 
-using yaap::core::BatchVectorBank;
 using yaap::core::BoundExprDesc;
 using yaap::core::BoundFunction;
 using yaap::core::CmpKind;
@@ -31,34 +30,15 @@ using yaap::core::FunctionProviderKind;
 using yaap::core::FunctionRegistry;
 using yaap::core::LogicalType;
 using yaap::core::LogicalTypeId;
+using yaap::core::MakeStepOperand;
 using yaap::core::NativeKernelId;
 using yaap::core::NumericWideInt;
+using yaap::core::PhysicalType;
 using yaap::core::SerializedExprStep;
 using yaap::core::StepKind;
 using yaap::core::StepOperand;
 
 namespace {
-
-BatchVectorBank
-ColumnDecodeKindToBank(ColumnDecodeKind dk) noexcept
-{
-	switch (dk)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
-			return BatchVectorBank::INT32;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			return BatchVectorBank::INT64;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			return BatchVectorBank::DOUBLE;
-		case ColumnDecodeKind::STRING_REF:
-		case ColumnDecodeKind::NONE:
-		default:
-			return BatchVectorBank::STRING;
-	}
-}
 
 bool
 TryParseInt64Text(const std::string &s, int64_t &out) noexcept
@@ -130,9 +110,9 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 		out_wide = yaap::core::WideIntFromInt64(c->int64_value);
 		return true;
 	}
-	if (c->has_wide128_value)
+	if (c->has_int128_value)
 	{
-		out_wide = c->wide128_value;
+		out_wide = c->int128_value;
 		out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide);
 		if (out_fits_int64)
 			out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
@@ -145,7 +125,11 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 		return true;
 	}
 	Datum nd = (Datum) 0;
-	if (!ConvertConstantToDatum(c, NUMERICOID, -1, nd))
+	if (!ConvertConstantToDatum(
+			c,
+			yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Decimal()),
+			-1,
+			nd))
 		return false;
 	if (!pg_yaap::TryFastNumericToScaledWideInt(nd, target_scale, &out_wide))
 		return false;
@@ -177,7 +161,7 @@ NormalizeConstantType(const BoundConstantExpression *c) noexcept
 	{
 		if (c->has_float8_value)
 			return LogicalType::Double();
-		if (c->has_wide128_value)
+		if (c->has_int128_value)
 			return LogicalType::Decimal(38, 2);
 		if (c->has_int64_value)
 			return LogicalType::Bigint();
@@ -210,7 +194,6 @@ public:
 
 	bool CompileRoot(const Expression *expr,
 					 bool force_new_output_slot,
-					 bool widen_int32_to_int64,
 					 ExprCompileResult &out)
 	{
 		if (expr == nullptr)
@@ -226,60 +209,25 @@ public:
 			{
 				if (entry.expr == expr)
 				{
-					if (!widen_int32_to_int64 || entry.bank != BatchVectorBank::INT32)
-					{
-						out = ExprCompileResult{entry.slot, entry.bank, entry.type, entry.scale};
-						return true;
-					}
-					if (next_output_slot_ >= kDataChunkMaxSlots ||
-						program_.steps.size() >= UINT16_MAX)
-						return false;
-					const size_t saved_steps = program_.steps.size();
-					const size_t saved_extra = program_.extra_args.size();
-					const size_t saved_bytes = program_.const_bytes.size();
-					const size_t saved_funcs = program_.func_bindings.size();
-					const size_t saved_blob = program_.host_func_blob.size();
-					const uint8_t saved_out_slot = next_output_slot_;
-					const uint16_t first_step = static_cast<uint16_t>(saved_steps);
-					StepOperand src{entry.slot, entry.bank, 0, 0, entry.type};
-					StepOperand widened = EmitWidenToOutputSlot(src);
-					const size_t n_steps_sz = program_.steps.size() - saved_steps;
-					if (!ok_ || n_steps_sz == 0 || n_steps_sz > UINT16_MAX)
-					{
-						program_.steps.resize(saved_steps);
-						program_.extra_args.resize(saved_extra);
-						program_.const_bytes.resize(saved_bytes);
-						program_.func_bindings.resize(saved_funcs);
-						program_.host_func_blob.resize(saved_blob);
-						next_output_slot_ = saved_out_slot;
-						return false;
-					}
-					program_.exprs.push_back(BoundExprDesc{
-						first_step,
-						static_cast<uint16_t>(n_steps_sz),
-						widened.slot,
-						(widened.type.id == LogicalTypeId::DECIMAL) ? widened.type.scale : int8_t{0},
-						0});
-					out = ExprCompileResult{widened.slot, widened.bank, widened.type,
-						(widened.type.id == LogicalTypeId::DECIMAL) ? widened.type.scale : int8_t{0}};
+					out = ExprCompileResult{entry.slot, entry.phys, entry.type, entry.scale};
 					return true;
 				}
 			}
 		}
 
-		if (expr->type == ExpressionType::BOUND_COLUMN_REF && !force_new_output_slot && !widen_int32_to_int64)
+		if (expr->type == ExpressionType::BOUND_COLUMN_REF && !force_new_output_slot)
 		{
 			const auto *col_expr = static_cast<const BoundColumnRefExpression *>(expr);
 			const ColumnSchema *src_col = nullptr;
 			if (!ResolveColumn(col_expr, src_col) || src_col == nullptr)
 				return false;
 			LogicalType lt = SchemaLogicalType(*src_col);
-			const BatchVectorBank bank = ColumnDecodeKindToBank(src_col->decode_kind);
-			if (bank == BatchVectorBank::STRING && lt.IsSingleByteChar())
+			const PhysicalType phys = src_col->storage_phys;
+			if (phys == PhysicalType::STRING && lt.IsSingleByteChar())
 				lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
 			out = ExprCompileResult{
 				src_col->chunk_slot,
-				bank,
+				phys,
 				lt,
 				(lt.id == LogicalTypeId::DECIMAL) ? lt.scale : int8_t{0}};
 			return true;
@@ -311,16 +259,7 @@ public:
 			return false;
 		}
 
-		if (widen_int32_to_int64 && val_op.bank == BatchVectorBank::INT32)
-		{
-			val_op = EmitWidenToOutputSlot(val_op);
-			if (!ok_)
-			{
-				rollback();
-				return false;
-			}
-		}
-		else if (val_op.slot >= kDataChunkMaxSlots || force_new_output_slot)
+		if (val_op.slot >= kDataChunkMaxSlots || force_new_output_slot)
 		{
 			if (next_output_slot_ >= kDataChunkMaxSlots)
 			{
@@ -341,7 +280,7 @@ public:
 			}
 			else
 			{
-				StepOperand dst{dst_slot, val_op.bank, 0, 0, val_op.type};
+				StepOperand dst = MakeStepOperand(dst_slot, val_op.type);
 				SerializedExprStep cp{};
 				cp.kind = StepKind::COPY_SLOT;
 				cp.out = dst;
@@ -374,7 +313,7 @@ public:
 
 		out = ExprCompileResult{
 			val_op.slot,
-			val_op.bank,
+			val_op.BankType(),
 			val_op.type,
 			(val_op.type.id == LogicalTypeId::DECIMAL) ? val_op.type.scale : int8_t{0}};
 		return true;
@@ -467,7 +406,7 @@ private:
 		const uint16_t bidx = AddFuncBindingChecked(bf);
 		if (!ok_)
 			return {};
-		StepOperand dst{dst_slot, dst_lt.BatchBank(), 0, 0, dst_lt};
+		StepOperand dst = MakeStepOperand(dst_slot, dst_lt);
 		SerializedExprStep step{};
 		step.kind = StepKind::CALL_SCALAR;
 		step.func_binding_idx = bidx;
@@ -480,59 +419,15 @@ private:
 		return dst;
 	}
 
-	StepOperand EmitWidenToOutputSlot(StepOperand src)
-	{
-		if (next_output_slot_ >= kDataChunkMaxSlots)
-		{
-			ok_ = false;
-			return {};
-		}
-		const uint8_t dst_slot = next_output_slot_++;
-		LogicalType out_lt = (src.type.id == LogicalTypeId::DATE ||
-							  src.type.id == LogicalTypeId::TINYINT ||
-							  src.type.id == LogicalTypeId::SMALLINT ||
-							  src.type.id == LogicalTypeId::INTEGER ||
-							  src.type.id == LogicalTypeId::BOOLEAN ||
-							  src.type.IsSingleByteChar())
-			? src.type
-			: LogicalType::Bigint();
-		StepOperand dst{dst_slot, BatchVectorBank::INT64, 0, 0, out_lt};
-		if (src.type.id == LogicalTypeId::UINTEGER)
-		{
-			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
-				NativeKernelId::kCastIntToInt, "cast", {LogicalTypeId::UINTEGER}, LogicalTypeId::BIGINT);
-			const uint16_t bidx = AddFuncBindingChecked(bf);
-			if (!ok_)
-				return {};
-			SerializedExprStep step{};
-			step.kind = StepKind::CALL_SCALAR;
-			step.func_binding_idx = bidx;
-			step.out = dst;
-			step.op_param = bf.op_param;
-			std::vector<StepOperand> args{src};
-			if (!EmitStep(step, &args))
-				return {};
-			ReleaseScratchOperand(src);
-			return dst;
-		}
-		SerializedExprStep cp{};
-		cp.kind = StepKind::COPY_SLOT;
-		cp.out = dst;
-		std::vector<StepOperand> args{src};
-		if (!EmitStep(cp, &args))
-			return {};
-		ReleaseScratchOperand(src);
-		return dst;
-	}
-
 	StepOperand CoerceOperandToTarget(StepOperand op, const LogicalType &target_lt)
 	{
 		if (!target_lt.IsValid())
 			return op;
 
+		const PhysicalType target_bank = target_lt.StoragePhysicalType();
 		if (op.type.id == LogicalTypeId::BPCHAR &&
-			op.bank == BatchVectorBank::INT32 &&
-			target_lt.BatchBank() == BatchVectorBank::STRING)
+			op.BankType() == PhysicalType::INT8 &&
+			target_bank == PhysicalType::STRING)
 		{
 			LogicalType str_bp = op.type;
 			str_bp.flags &= ~yaap::core::kFlagBpcharSingleByte;
@@ -543,7 +438,7 @@ private:
 
 		if (op.type.id == LogicalTypeId::DECIMAL && target_lt.id == LogicalTypeId::DECIMAL)
 		{
-			if (op.type.scale != target_lt.scale)
+			if (op.type.scale != target_lt.scale || op.BankType() != target_bank)
 				return EmitCastStep(op, NativeKernelId::kCastDecToDec, "cast", target_lt);
 			op.type = target_lt;
 			return op;
@@ -557,32 +452,22 @@ private:
 				return EmitCastStep(op, NativeKernelId::kCastIntToFloat, "cast", target_lt);
 			if (op.type.id == LogicalTypeId::DECIMAL && target_lt.IsFloatingPoint())
 				return EmitCastStep(op, NativeKernelId::kCastDecToFloat, "cast", target_lt);
+			if (op.type.IsFloatingPoint() && target_lt.id == LogicalTypeId::DECIMAL)
+				return EmitCastStep(op, NativeKernelId::kCastFloatToDec, "cast", target_lt);
+			if (op.type.IsFloatingPoint() && target_lt.IsFloatingPoint() &&
+				op.BankType() != target_bank)
+				return EmitCastStep(op, NativeKernelId::kCastFloatToFloat, "cast", target_lt);
 			if (op.type.IsIntegral() && target_lt.IsIntegral() &&
-				op.bank != target_lt.BatchBank())
-			{
-				if (op.type.id == LogicalTypeId::UINTEGER)
-					return EmitCastStep(op, NativeKernelId::kCastIntToInt, "cast", target_lt);
-				const uint8_t s = AllocScratchSlot();
-				if (!ok_)
-					return {};
-				StepOperand dst{s, target_lt.BatchBank(), 0, 0, target_lt};
-				SerializedExprStep cp{};
-				cp.kind = StepKind::COPY_SLOT;
-				cp.out = dst;
-				std::vector<StepOperand> args{op};
-				if (!EmitStep(cp, &args))
-					return {};
-				ReleaseScratchOperand(op);
-				return dst;
-			}
+				op.BankType() != target_bank)
+				return EmitCastStep(op, NativeKernelId::kCastIntToInt, "cast", target_lt);
 		}
 
-		if (op.bank == BatchVectorBank::INT64 && target_lt.BatchBank() == BatchVectorBank::INT32)
+		if (op.BankType() != target_bank)
 		{
 			const uint8_t s = AllocScratchSlot();
 			if (!ok_)
 				return {};
-			StepOperand dst{s, BatchVectorBank::INT32, 0, 0, target_lt};
+			StepOperand dst = MakeStepOperand(s, target_lt);
 			SerializedExprStep cp{};
 			cp.kind = StepKind::COPY_SLOT;
 			cp.out = dst;
@@ -601,17 +486,31 @@ private:
 		if (!ResolveColumn(col_expr, src_col) || src_col == nullptr)
 			return false;
 		LogicalType lt = SchemaLogicalType(*src_col);
-		const BatchVectorBank phys_bank = ColumnDecodeKindToBank(src_col->decode_kind);
-		if (phys_bank == BatchVectorBank::STRING && lt.IsSingleByteChar())
+		const PhysicalType phys = src_col->storage_phys;
+		if (phys == PhysicalType::STRING && lt.IsSingleByteChar())
 			lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
 
-		if (phys_bank == BatchVectorBank::INT64 && lt.BatchBank() == BatchVectorBank::INT32)
+		if (phys != lt.StoragePhysicalType())
 		{
 			const uint8_t s = AllocScratchSlot();
 			if (!ok_)
 				return false;
-			StepOperand src{src_col->chunk_slot, BatchVectorBank::INT64, 0, 0, lt};
-			StepOperand dst{s, BatchVectorBank::INT32, 0, 0, lt};
+			LogicalType src_lt = lt;
+			switch (phys)
+			{
+				case PhysicalType::INT8:    src_lt = LogicalType::Tinyint(); break;
+				case PhysicalType::INT16:   src_lt = LogicalType::Smallint(); break;
+				case PhysicalType::INT32:   src_lt = LogicalType::Integer(); break;
+				case PhysicalType::UINT32:  src_lt = LogicalType::UInteger(); break;
+				case PhysicalType::INT64:   src_lt = (lt.id == LogicalTypeId::DECIMAL) ? LogicalType::Decimal(18, lt.scale) : LogicalType::Bigint(); break;
+				case PhysicalType::INT128:  src_lt = (lt.id == LogicalTypeId::DECIMAL) ? LogicalType::Decimal(38, lt.scale) : LogicalType::Hugeint(); break;
+				case PhysicalType::FLOAT32: src_lt = LogicalType::Real(); break;
+				case PhysicalType::FLOAT64: src_lt = LogicalType::Double(); break;
+				case PhysicalType::STRING:  src_lt = LogicalType::Varchar(); break;
+				default: break;
+			}
+			StepOperand src = MakeStepOperand(src_col->chunk_slot, src_lt);
+			StepOperand dst = MakeStepOperand(s, lt);
 			SerializedExprStep cp{};
 			cp.kind = StepKind::COPY_SLOT;
 			cp.out = dst;
@@ -622,18 +521,18 @@ private:
 			return true;
 		}
 
-		out = StepOperand{src_col->chunk_slot, phys_bank, 0, 0, lt};
+		out = MakeStepOperand(src_col->chunk_slot, lt);
 		return true;
 	}
 
 	bool CompileConstant(const BoundConstantExpression *c, StepOperand &out)
 	{
-		const LogicalType lt = NormalizeConstantType(c);
-		const BatchVectorBank bank = lt.BatchBank();
+		LogicalType lt = NormalizeConstantType(c);
+		PhysicalType bank = lt.StoragePhysicalType();
 		const uint8_t slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
-		out = StepOperand{slot, bank, 0, 0, lt};
+		out = MakeStepOperand(slot, lt);
 
 		SerializedExprStep step{};
 		step.out = out;
@@ -651,14 +550,21 @@ private:
 			NumericWideInt wide{};
 			if (!TryParseDecimalWideConstant(c, lt.scale, fits_i64, s64, wide))
 				return false;
-			if (fits_i64)
+			if (bank == PhysicalType::INT64 && fits_i64)
 			{
 				step.kind = StepKind::CONST_INT64;
 				step.op_param = static_cast<uint64_t>(s64);
 			}
 			else
 			{
-				step.kind = StepKind::CONST_WIDE128;
+				if (bank != PhysicalType::INT128)
+				{
+					lt.precision = 38;
+					lt.physical_type = PhysicalType::INT128;
+					out = MakeStepOperand(slot, lt);
+					step.out = out;
+				}
+				step.kind = StepKind::CONST_INT128;
 				step.const_len = static_cast<uint32_t>(sizeof(NumericWideInt));
 				step.const_offset = program_.AppendConstBytes(&wide, sizeof(NumericWideInt));
 			}
@@ -667,7 +573,35 @@ private:
 
 		switch (bank)
 		{
-			case BatchVectorBank::DOUBLE:
+			case PhysicalType::FLOAT32:
+			{
+				float f = 0.0f;
+				if (c->has_float8_value)
+				{
+					f = static_cast<float>(c->float8_value);
+				}
+				else if (c->has_int64_value)
+				{
+					f = static_cast<float>(c->int64_value);
+				}
+				else
+				{
+					Datum fd = (Datum) 0;
+					if (!ConvertConstantToDatum(
+							c,
+							yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Real()),
+							-1,
+							fd))
+						return false;
+					f = DatumGetFloat4(fd);
+				}
+				uint32_t bits = 0;
+				std::memcpy(&bits, &f, sizeof(float));
+				step.kind = StepKind::CONST_FLOAT32;
+				step.op_param = static_cast<uint64_t>(bits);
+				return EmitStep(step);
+			}
+			case PhysicalType::FLOAT64:
 			{
 				double d = 0.0;
 				if (c->has_float8_value)
@@ -693,16 +627,20 @@ private:
 					else
 					{
 						Datum fd = (Datum) 0;
-						if (!ConvertConstantToDatum(c, FLOAT8OID, -1, fd))
+						if (!ConvertConstantToDatum(
+								c,
+								yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Double()),
+								-1,
+								fd))
 							return false;
 						d = DatumGetFloat8(fd);
 					}
 				}
-				step.kind = StepKind::CONST_DOUBLE;
+				step.kind = StepKind::CONST_FLOAT64;
 				std::memcpy(&step.op_param, &d, sizeof(double));
 				return EmitStep(step);
 			}
-			case BatchVectorBank::STRING:
+			case PhysicalType::STRING:
 			{
 				const std::string &bytes = c->has_raw_bytes ? c->raw_bytes : c->value;
 				step.kind = StepKind::CONST_BYTES;
@@ -710,20 +648,17 @@ private:
 				step.const_offset = program_.AppendConstBytes(bytes.data(), step.const_len);
 				return EmitStep(step);
 			}
-			case BatchVectorBank::INT32:
+			case PhysicalType::INT8:
 			{
-				int32_t v = 0;
+				uint8_t v = 0;
 				if (c->has_int64_value)
 				{
-					v = static_cast<int32_t>(c->int64_value);
+					v = static_cast<uint8_t>(c->int64_value);
 				}
-				else if (lt.IsSingleByteChar())
+				else if (lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
 				{
 					const std::string &bytes = c->has_raw_bytes ? c->raw_bytes : c->value;
-					const uint8_t ch = bytes.empty()
-						? static_cast<uint8_t>(lt.id == LogicalTypeId::TINYINT ? 0 : ' ')
-						: static_cast<uint8_t>(bytes[0]);
-					v = static_cast<int32_t>(ch);
+					v = bytes.empty() ? static_cast<uint8_t>(' ') : static_cast<uint8_t>(bytes[0]);
 				}
 				else if (lt.id == LogicalTypeId::BOOLEAN)
 				{
@@ -732,19 +667,52 @@ private:
 						return false;
 					v = b ? 1 : 0;
 				}
+				else
+				{
+					int64_t parsed = 0;
+					if (!TryParseInt64Text(c->value, parsed))
+						return false;
+					v = static_cast<uint8_t>(parsed);
+				}
+				step.kind = StepKind::CONST_UINT8;
+				step.op_param = static_cast<uint64_t>(v);
+				return EmitStep(step);
+			}
+			case PhysicalType::INT16:
+			{
+				int16_t v = 0;
+				if (c->has_int64_value)
+				{
+					v = static_cast<int16_t>(c->int64_value);
+				}
+				else
+				{
+					int64_t parsed = 0;
+					if (!TryParseInt64Text(c->value, parsed))
+						return false;
+					v = static_cast<int16_t>(parsed);
+				}
+				step.kind = StepKind::CONST_INT16;
+				step.op_param = static_cast<uint64_t>(static_cast<int64_t>(v));
+				return EmitStep(step);
+			}
+			case PhysicalType::INT32:
+			{
+				int32_t v = 0;
+				if (c->has_int64_value)
+				{
+					v = static_cast<int32_t>(c->int64_value);
+				}
 				else if (lt.id == LogicalTypeId::DATE)
 				{
 					Datum d = (Datum) 0;
-					if (!ConvertConstantToDatum(c, DATEOID, -1, d))
+					if (!ConvertConstantToDatum(
+							c,
+							yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Date()),
+							-1,
+							d))
 						return false;
 					v = static_cast<int32_t>(DatumGetDateADT(d));
-				}
-				else if (lt.id == LogicalTypeId::UINTEGER)
-				{
-					uint32_t u = 0;
-					if (!TryParseUInt32Text(c->value, u))
-						return false;
-					v = static_cast<int32_t>(u);
 				}
 				else
 				{
@@ -757,7 +725,22 @@ private:
 				step.op_param = static_cast<uint64_t>(static_cast<int64_t>(v));
 				return EmitStep(step);
 			}
-			case BatchVectorBank::INT64:
+			case PhysicalType::UINT32:
+			{
+				uint32_t u = 0;
+				if (c->has_int64_value)
+				{
+					u = static_cast<uint32_t>(c->int64_value);
+				}
+				else if (!TryParseUInt32Text(c->value, u))
+				{
+					return false;
+				}
+				step.kind = StepKind::CONST_UINT32;
+				step.op_param = static_cast<uint64_t>(u);
+				return EmitStep(step);
+			}
+			case PhysicalType::INT64:
 			{
 				int64_t v = 0;
 				if (c->has_int64_value)
@@ -768,9 +751,7 @@ private:
 						 lt.id == LogicalTypeId::TIMESTAMPTZ ||
 						 lt.id == LogicalTypeId::TIME)
 				{
-					Oid oid = TIMESTAMPOID;
-					if (lt.id == LogicalTypeId::TIMESTAMPTZ) oid = TIMESTAMPTZOID;
-					else if (lt.id == LogicalTypeId::TIME) oid = TIMEOID;
+					const Oid oid = yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(lt);
 					Datum d = (Datum) 0;
 					if (!ConvertConstantToDatum(c, oid, -1, d))
 						return false;
@@ -786,6 +767,31 @@ private:
 				step.op_param = static_cast<uint64_t>(v);
 				return EmitStep(step);
 			}
+			case PhysicalType::INT128:
+			{
+				NumericWideInt wide{};
+				if (c->has_int128_value)
+				{
+					wide = c->int128_value;
+				}
+				else if (c->has_int64_value)
+				{
+					wide = yaap::core::WideIntFromInt64(c->int64_value);
+				}
+				else
+				{
+					bool dummy_fits = false;
+					int64_t dummy_i64 = 0;
+					if (!TryParseDecimalWideConstant(c, 0, dummy_fits, dummy_i64, wide))
+						return false;
+				}
+				step.kind = StepKind::CONST_INT128;
+				step.const_len = static_cast<uint32_t>(sizeof(NumericWideInt));
+				step.const_offset = program_.AppendConstBytes(&wide, sizeof(NumericWideInt));
+				return EmitStep(step);
+			}
+			default:
+				break;
 		}
 		return false;
 	}
@@ -810,7 +816,7 @@ private:
 			const uint16_t bidx = AddFuncBindingChecked(bf);
 			if (!ok_)
 				return false;
-			out = StepOperand{dst_slot, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+			out = MakeStepOperand(dst_slot, LogicalType::Boolean());
 			SerializedExprStep step{};
 			step.kind = StepKind::CALL_SCALAR;
 			step.func_binding_idx = bidx;
@@ -848,7 +854,7 @@ private:
 			const uint16_t bidx = AddFuncBindingChecked(bf);
 			if (!ok_)
 				return false;
-			StepOperand combined{dst_slot, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+			StepOperand combined = MakeStepOperand(dst_slot, LogicalType::Boolean());
 			SerializedExprStep step{};
 			step.kind = StepKind::CALL_SCALAR;
 			step.func_binding_idx = bidx;
@@ -875,7 +881,7 @@ private:
 		const uint8_t case_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
-		StepOperand case_out{case_slot, out_lt.BatchBank(), 0, 0, out_lt};
+		StepOperand case_out = MakeStepOperand(case_slot, out_lt);
 
 		SerializedExprStep begin_step{};
 		begin_step.kind = StepKind::MASK_CASE_BEGIN;
@@ -966,7 +972,7 @@ private:
 		const uint8_t coal_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
-		StepOperand coal_out{coal_slot, out_lt.BatchBank(), 0, 0, out_lt};
+		StepOperand coal_out = MakeStepOperand(coal_slot, out_lt);
 
 		SerializedExprStep begin_step{};
 		begin_step.kind = StepKind::MASK_CASE_BEGIN;
@@ -1031,7 +1037,7 @@ private:
 		if (fn->function_name == "prefix_slice" && child_ops.size() == 2)
 		{
 			if (child_ops[0].type.id == LogicalTypeId::BPCHAR &&
-				child_ops[0].bank == BatchVectorBank::INT32)
+				child_ops[0].BankType() == PhysicalType::INT8)
 			{
 				LogicalType str_bp = child_ops[0].type;
 				str_bp.flags &= ~yaap::core::kFlagBpcharSingleByte;
@@ -1115,15 +1121,15 @@ private:
 
 		if (bf.provider == FunctionProviderKind::NATIVE)
 		{
-			const bool allow_single_byte_int32 =
+			const bool allow_single_byte_int8 =
 				(bf.native_kernel_id == NativeKernelId::kIsNull ||
 				 bf.native_kernel_id == NativeKernelId::kIsNotNull);
-			if (!allow_single_byte_int32)
+			if (!allow_single_byte_int8)
 			{
 				for (size_t i = 0; i < child_ops.size(); ++i)
 				{
 					if (child_ops[i].type.id == LogicalTypeId::BPCHAR &&
-						child_ops[i].bank == BatchVectorBank::INT32)
+						child_ops[i].BankType() == PhysicalType::INT8)
 					{
 						LogicalType str_bp = child_ops[i].type;
 						str_bp.flags &= ~yaap::core::kFlagBpcharSingleByte;
@@ -1144,7 +1150,7 @@ private:
 		const uint16_t bidx = AddFuncBindingChecked(bf);
 		if (!ok_)
 			return false;
-		out = StepOperand{dst_slot, ret_lt.BatchBank(), 0, 0, ret_lt};
+		out = MakeStepOperand(dst_slot, ret_lt);
 		SerializedExprStep step{};
 		step.kind = StepKind::CALL_SCALAR;
 		step.func_binding_idx = bidx;
@@ -1194,46 +1200,16 @@ SchemaLogicalType(const ColumnSchema &col)
 	if (col.logical_type.IsValid())
 	{
 		LogicalType lt = col.logical_type;
-		if (col.decode_kind == ColumnDecodeKind::STRING_REF && lt.IsSingleByteChar())
+		if (col.storage_phys == PhysicalType::STRING && lt.IsSingleByteChar())
 			lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		return lt;
 	}
-	switch (col.decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-			return (col.type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Bpchar(1);
-		case ColumnDecodeKind::INT32_DATE:
-			return LogicalType::Date();
-		case ColumnDecodeKind::INT32_INT4:
-			if (col.type_oid == BOOLOID) return LogicalType::Boolean();
-			if (col.type_oid == INT2OID) return LogicalType::Smallint();
-			if (col.type_oid == OIDOID) return LogicalType::UInteger();
-			return LogicalType::Integer();
-		case ColumnDecodeKind::INT64_INT8:
-			if (col.type_oid == DATEOID) return LogicalType::Date();
-			if (col.type_oid == TIMESTAMPOID) return LogicalType::Timestamp();
-			if (col.type_oid == TIMESTAMPTZOID) return LogicalType::Timestamptz();
-			if (col.type_oid == TIMEOID) return LogicalType::Time();
-			return LogicalType::Bigint();
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-		{
-			const int sc = yaap::adapter::postgres::PgGetNumericScaleFromTypmod(col.typmod);
-			return LogicalType::Decimal(18, static_cast<int8_t>(sc));
-		}
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			return LogicalType::Double();
-		case ColumnDecodeKind::STRING_REF:
-			if (col.type_oid == BPCHAROID)
-				return LogicalType::Bpchar(col.typmod >= VARHDRSZ ? static_cast<uint16_t>(col.typmod - VARHDRSZ) : 0);
-			if (col.type_oid == UUIDOID)
-				return LogicalType::Uuid();
-			if (col.type_oid == BYTEAOID)
-				return LogicalType::Varbinary();
-			return LogicalType::Varchar();
-		case ColumnDecodeKind::NONE:
-		default:
-			return LogicalType::Invalid();
-	}
+	return yaap::adapter::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
+		col.type_oid,
+		col.typmod,
+		col.storage_phys,
+		pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col),
+		pg_yaap::pipeline::ColumnSchemaIsDecimal(col));
 }
 
 bool
@@ -1255,7 +1231,7 @@ InferOptimizerExprType(const Expression *expr,
 			(!LookupBindingColumn(col_expr->binding, cols, schema, ref, src) || src == nullptr))
 			return false;
 		out_type = expr->return_type.IsValid() ? expr->return_type : SchemaLogicalType(*src);
-		if (src->decode_kind == ColumnDecodeKind::STRING_REF && out_type.IsSingleByteChar())
+		if (src->storage_phys == PhysicalType::STRING && out_type.IsSingleByteChar())
 			out_type.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		return out_type.IsValid();
 	}
@@ -1358,11 +1334,10 @@ CompileOptimizerExpr(const Expression *expr,
 					 const std::vector<ColumnSchema> &schema,
 					 const std::vector<MaterializedOptExpr> *cache,
 					 ExprCompileResult &out,
-					 bool force_new_output_slot,
-					 bool widen_int32_to_int64)
+					 bool force_new_output_slot)
 {
 	ExprCompiler compiler(program, next_output_slot, input_outputs, cols, schema, cache);
-	return compiler.CompileRoot(expr, force_new_output_slot, widen_int32_to_int64, out);
+	return compiler.CompileRoot(expr, force_new_output_slot, out);
 }
 
 uint8_t
@@ -1390,6 +1365,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   TdcAggKind &out_kind,
 						   int16_t &out_numeric_scale,
 						   LogicalType &out_type,
+						   PhysicalType &out_input_phys,
+						   PhysicalType &out_output_phys,
 						   bool &out_input_is_string)
 {
 	if (agg == nullptr)
@@ -1398,6 +1375,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	out_desc = AggFuncDesc{InvalidOid, InvalidOid, InvalidOid, 0, 0};
 	out_numeric_scale = 0;
 	out_type = agg->return_type;
+	out_input_phys = PhysicalType::INT64;
+	out_output_phys = PhysicalType::INT64;
 	out_input_is_string = false;
 
 	if (agg->agg_kind == yaap::AggregateKind::COUNT_STAR ||
@@ -1411,8 +1390,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		return false;
 
 	const Expression *arg = agg->children[0].get();
-	const bool is_count_non_distinct =
-		(agg->agg_kind == yaap::AggregateKind::COUNT && !agg->is_distinct);
 
 	ExprCompileResult compiled{};
 	if (!CompileOptimizerExpr(arg,
@@ -1423,8 +1400,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 							  schema,
 							  &materialized_exprs,
 							  compiled,
-							  false,
-							  !is_count_non_distinct))
+							  false))
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: classify aggregate compile failed fn=%s kind=%d",
@@ -1435,38 +1411,51 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	if (arg->type != ExpressionType::BOUND_COLUMN_REF)
 	{
 		materialized_exprs.push_back(MaterializedOptExpr{
-			arg, compiled.type, compiled.bank, compiled.numeric_scale, compiled.slot});
+			arg, compiled.type, compiled.phys, compiled.numeric_scale, compiled.slot});
 	}
 
 	out_desc.input_col_idx = compiled.slot;
+	out_input_phys = compiled.phys;
+
+	auto is_sum_avg_int_or_dec = [](PhysicalType p) noexcept {
+		return p == PhysicalType::INT16 ||
+			   p == PhysicalType::INT32 ||
+			   p == PhysicalType::UINT32 ||
+			   p == PhysicalType::INT64 ||
+			   p == PhysicalType::INT128;
+	};
 
 	switch (agg->agg_kind)
 	{
 		case yaap::AggregateKind::COUNT:
 			if (agg->is_distinct)
 			{
-				if (compiled.bank == BatchVectorBank::DOUBLE)
+				if (compiled.phys == PhysicalType::FLOAT32 ||
+					compiled.phys == PhysicalType::FLOAT64)
 					return false;
 				out_kind = TdcAggKind::COUNT_DISTINCT_NONNULL;
-				out_input_is_string = (compiled.bank == BatchVectorBank::STRING);
+				out_input_is_string = (compiled.phys == PhysicalType::STRING);
 			}
 			else
 			{
 				out_kind = TdcAggKind::COUNT_NONNULL;
-				out_input_is_string = (compiled.bank == BatchVectorBank::STRING);
+				out_input_is_string = (compiled.phys == PhysicalType::STRING);
 			}
 			out_type = LogicalType::Bigint();
+			out_output_phys = PhysicalType::INT64;
 			return true;
 
 		case yaap::AggregateKind::SUM:
-			if (compiled.bank != BatchVectorBank::INT64)
+			if (!is_sum_avg_int_or_dec(compiled.phys))
 				return false;
 			if (agg->return_type.id == LogicalTypeId::BIGINT &&
-				compiled.type.id != LogicalTypeId::DECIMAL)
+				compiled.type.id != LogicalTypeId::DECIMAL &&
+				compiled.phys != PhysicalType::INT128)
 			{
 				out_kind = TdcAggKind::SUM_INT64;
 				out_numeric_scale = 0;
 				out_type = LogicalType::Bigint();
+				out_output_phys = PhysicalType::INT64;
 			}
 			else
 			{
@@ -1474,12 +1463,13 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 				out_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
 					? compiled.type.scale : int16_t{0};
 				out_type = LogicalType::Decimal(38, static_cast<int8_t>(out_numeric_scale));
+				out_output_phys = PhysicalType::INT128;
 			}
 			return true;
 
 		case yaap::AggregateKind::AVG:
 		case yaap::AggregateKind::STDDEV_SAMP:
-			if (compiled.bank != BatchVectorBank::INT64)
+			if (!is_sum_avg_int_or_dec(compiled.phys))
 				return false;
 			out_kind = (agg->agg_kind == yaap::AggregateKind::AVG)
 				? TdcAggKind::AVG_NUMERIC
@@ -1488,6 +1478,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 				((compiled.type.id == LogicalTypeId::DECIMAL) ? compiled.type.scale : int16_t{0}) +
 				kAvgNumericExtraScale);
 			out_type = LogicalType::Decimal(38, static_cast<int8_t>(out_numeric_scale));
+			out_output_phys = PhysicalType::INT128;
 			return true;
 
 		case yaap::AggregateKind::MIN:
@@ -1496,25 +1487,50 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			const bool is_min = (agg->agg_kind == yaap::AggregateKind::MIN);
 			if (compiled.type.id == LogicalTypeId::DECIMAL)
 			{
-				out_kind = is_min ? TdcAggKind::MIN_NUMERIC : TdcAggKind::MAX_NUMERIC;
-				out_numeric_scale = compiled.type.scale;
-				out_type = LogicalType::Decimal(
-					compiled.type.precision > 18 ? 38 : 18, compiled.type.scale);
+				const bool is_wide = (compiled.phys == PhysicalType::INT128 ||
+									  compiled.type.precision > 18);
+				if (is_wide)
+				{
+					out_kind = is_min ? TdcAggKind::MIN_INT128 : TdcAggKind::MAX_INT128;
+					out_numeric_scale = compiled.type.scale;
+					out_type = LogicalType::Decimal(38, compiled.type.scale);
+					out_output_phys = PhysicalType::INT128;
+				}
+				else
+				{
+					out_kind = is_min ? TdcAggKind::MIN_NUMERIC : TdcAggKind::MAX_NUMERIC;
+					out_numeric_scale = compiled.type.scale;
+					out_type = LogicalType::Decimal(18, compiled.type.scale);
+					out_output_phys = PhysicalType::INT64;
+				}
 				return true;
 			}
-			if (compiled.bank == BatchVectorBank::STRING)
+			if (compiled.phys == PhysicalType::STRING)
 			{
 				out_kind = is_min ? TdcAggKind::MIN_STRING : TdcAggKind::MAX_STRING;
 				out_input_is_string = true;
 				out_type = compiled.type;
 				if (out_type.IsSingleByteChar())
 					out_type.flags &= ~yaap::core::kFlagBpcharSingleByte;
+				out_output_phys = PhysicalType::STRING;
 				return true;
 			}
-			if (compiled.bank == BatchVectorBank::INT64)
+			if (compiled.phys == PhysicalType::INT128)
+			{
+				out_kind = is_min ? TdcAggKind::MIN_INT128 : TdcAggKind::MAX_INT128;
+				out_type = compiled.type.IsValid() ? compiled.type : agg->return_type;
+				out_output_phys = PhysicalType::INT128;
+				return true;
+			}
+			if (compiled.phys == PhysicalType::INT8 ||
+				compiled.phys == PhysicalType::INT16 ||
+				compiled.phys == PhysicalType::INT32 ||
+				compiled.phys == PhysicalType::UINT32 ||
+				compiled.phys == PhysicalType::INT64)
 			{
 				out_kind = is_min ? TdcAggKind::MIN_INT64 : TdcAggKind::MAX_INT64;
 				out_type = compiled.type.IsValid() ? compiled.type : agg->return_type;
+				out_output_phys = compiled.phys;
 				return true;
 			}
 			return false;
@@ -1584,14 +1600,19 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
 			case TdcAggKind::SUM_INT64:
+				cs.storage_phys = PhysicalType::INT64;
+				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
+				break;
 			case TdcAggKind::MIN_INT64:
 			case TdcAggKind::MAX_INT64:
-				cs.decode_kind = ColumnDecodeKind::INT64_INT8;
+				if (i < agg_state.agg_output_phys.size())
+					cs.storage_phys = agg_state.agg_output_phys[i];
 				break;
 			case TdcAggKind::SUM_NUMERIC:
 			case TdcAggKind::AVG_NUMERIC:
 			case TdcAggKind::STDDEV_SAMP:
-				cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
+				cs.storage_phys = PhysicalType::INT128;
+				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
 				cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
 				cs.codec.pg_typmod = cs.typmod;
 				cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
@@ -1599,19 +1620,33 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 				break;
 			case TdcAggKind::MIN_NUMERIC:
 			case TdcAggKind::MAX_NUMERIC:
-			{
-				const int prec = out_lt.precision > 18 ? 38 : 18;
-				cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
-				cs.typmod = MakeNumericTypmod(prec, agg_state.agg_numeric_scales[i]);
+				cs.storage_phys = PhysicalType::INT64;
+				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
+				cs.typmod = MakeNumericTypmod(18, agg_state.agg_numeric_scales[i]);
 				cs.codec.pg_typmod = cs.typmod;
-				cs.logical_type = LogicalType::Decimal(static_cast<uint8_t>(prec),
-													   static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
+				cs.logical_type = LogicalType::Decimal(18, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
 				cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
 				break;
-			}
+			case TdcAggKind::MIN_INT128:
+			case TdcAggKind::MAX_INT128:
+				cs.storage_phys = PhysicalType::INT128;
+				if (out_lt.id == LogicalTypeId::DECIMAL)
+				{
+					cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagDecimal;
+					cs.typmod = MakeNumericTypmod(38, agg_state.agg_numeric_scales[i]);
+					cs.codec.pg_typmod = cs.typmod;
+					cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(agg_state.agg_numeric_scales[i]));
+					cs.codec.scale = static_cast<int8_t>(agg_state.agg_numeric_scales[i]);
+				}
+				else
+				{
+					cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
+				}
+				break;
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
-				cs.decode_kind = ColumnDecodeKind::STRING_REF;
+				cs.storage_phys = PhysicalType::STRING;
+				cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
 				break;
 			default:
 				return false;
@@ -1694,9 +1729,19 @@ CollectJoinKeys(const Expression *expr,
 	const bool lhs_right = LookupNamedExprInputColumn(lhs, right_outputs, right_cols, right_schema, lhs_right_ref, lhs_right_schema);
 	const bool rhs_left = LookupNamedExprInputColumn(rhs, left_outputs, left_cols, left_schema, rhs_left_ref, rhs_left_schema);
 	const bool rhs_right = LookupNamedExprInputColumn(rhs, right_outputs, right_cols, right_schema, rhs_right_ref, rhs_right_schema);
+	auto same_join_key_storage = [](const ColumnSchema &a, const ColumnSchema &b) noexcept {
+		if (a.storage_phys != b.storage_phys ||
+			pg_yaap::pipeline::ColumnSchemaIsDecimal(a) != pg_yaap::pipeline::ColumnSchemaIsDecimal(b) ||
+			pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(a) !=
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(b))
+			return false;
+		if (pg_yaap::pipeline::ColumnSchemaIsDecimal(a))
+			return a.logical_type.scale == b.logical_type.scale;
+		return true;
+	};
 	if (lhs_left && rhs_right &&
 		lhs_left_schema != nullptr && rhs_right_schema != nullptr &&
-		lhs_left_schema->decode_kind == rhs_right_schema->decode_kind)
+		same_join_key_storage(*lhs_left_schema, *rhs_right_schema))
 	{
 		left_keys.push_back(lhs_left_ref);
 		right_keys.push_back(rhs_right_ref);
@@ -1704,7 +1749,7 @@ CollectJoinKeys(const Expression *expr,
 	}
 	if (lhs_right && rhs_left &&
 		lhs_right_schema != nullptr && rhs_left_schema != nullptr &&
-		lhs_right_schema->decode_kind == rhs_left_schema->decode_kind)
+		same_join_key_storage(*lhs_right_schema, *rhs_left_schema))
 	{
 		left_keys.push_back(rhs_left_ref);
 		right_keys.push_back(lhs_right_ref);
@@ -1713,7 +1758,7 @@ CollectJoinKeys(const Expression *expr,
 	if (pg_yaap_trace_hooks &&
 		((lhs_left || lhs_right) && (rhs_left || rhs_right)))
 		elog(LOG,
-			 "pg_yaap: collect join keys schema mismatch lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d) lhs_left_decode=%d lhs_right_decode=%d rhs_left_decode=%d rhs_right_decode=%d",
+			 "pg_yaap: collect join keys schema mismatch lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d) lhs_left_phys=%d lhs_right_phys=%d rhs_left_phys=%d rhs_right_phys=%d",
 			 lhs->binding.table_index.index,
 			 lhs->binding.column_index.index,
 			 lhs_left ? 1 : 0,
@@ -1722,10 +1767,10 @@ CollectJoinKeys(const Expression *expr,
 			 rhs->binding.column_index.index,
 			 rhs_left ? 1 : 0,
 			 rhs_right ? 1 : 0,
-			 lhs_left_schema != nullptr ? static_cast<int>(lhs_left_schema->decode_kind) : -1,
-			 lhs_right_schema != nullptr ? static_cast<int>(lhs_right_schema->decode_kind) : -1,
-			 rhs_left_schema != nullptr ? static_cast<int>(rhs_left_schema->decode_kind) : -1,
-			 rhs_right_schema != nullptr ? static_cast<int>(rhs_right_schema->decode_kind) : -1);
+			 lhs_left_schema != nullptr ? static_cast<int>(lhs_left_schema->storage_phys) : -1,
+			 lhs_right_schema != nullptr ? static_cast<int>(lhs_right_schema->storage_phys) : -1,
+			 rhs_left_schema != nullptr ? static_cast<int>(rhs_left_schema->storage_phys) : -1,
+			 rhs_right_schema != nullptr ? static_cast<int>(rhs_right_schema->storage_phys) : -1);
 	if (pg_yaap_trace_hooks)
 		elog(LOG,
 			 "pg_yaap: collect join keys side miss lhs=(%zu,%zu left=%d right=%d) rhs=(%zu,%zu left=%d right=%d)",

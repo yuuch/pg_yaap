@@ -70,7 +70,7 @@ public:
 		uint32_t pass_rows = 0;
 		uint16_t attno = 0;
 		int32_t  attcacheoff = -1;
-		bool     is_int64 = false;
+		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
 		bool     bloom_usable = false;
 		bool     has_minmax = false;
 		bool     decided = false;
@@ -113,8 +113,8 @@ public:
 	 * chunk, and emit a lazy SelectionVector (`out.sel`) instead of two-pass
 	 * deform. */
 	struct SinglePassExtraBinding {
-		uint8_t          chunk_slot = 0;
-		ColumnDecodeKind decode_kind = ColumnDecodeKind::NONE;
+		uint8_t                  chunk_slot = 0;
+		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
 	};
 	uint32_t                               adaptive_eval_rows = 0;
 	uint32_t                               adaptive_pass_rows = 0;

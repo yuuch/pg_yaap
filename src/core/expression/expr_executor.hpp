@@ -18,29 +18,40 @@ static constexpr uint8_t kExprStepInlineArgs = 3;
 
 struct StepOperand {
 	uint8_t slot = 0;
-	BatchVectorBank bank = BatchVectorBank::INT64;
 	uint8_t flags = 0;
-	uint8_t _pad = 0;
+	uint16_t _pad = 0;
 	LogicalType type{};
+
+	constexpr PhysicalType BankType() const noexcept { return type.StoragePhysicalType(); }
 };
+
+inline constexpr StepOperand
+MakeStepOperand(uint8_t slot, LogicalType type, uint8_t flags = 0) noexcept
+{
+	return StepOperand{slot, flags, 0, type};
+}
 
 static_assert(sizeof(StepOperand) == 20, "StepOperand must stay compact");
 static_assert(std::is_trivially_copyable_v<StepOperand>);
 
 enum class StepKind : uint8_t {
-	CONST_INT32 = 0,
-	CONST_INT64 = 1,
-	CONST_WIDE128 = 2,
-	CONST_DOUBLE = 3,
-	CONST_BYTES = 4,
-	CONST_NULL = 5,
-	COPY_SLOT = 6,
-	CALL_SCALAR = 7,
-	MASK_CASE_BEGIN = 8,
-	MASK_CASE_THEN = 9,
-	MASK_CASE_COMMIT_BRANCH = 10,
-	MASK_CASE_END = 11,
-	MASK_COALESCE_COMMIT = 12,
+	CONST_UINT8 = 0,
+	CONST_INT16 = 1,
+	CONST_INT32 = 2,
+	CONST_UINT32 = 3,
+	CONST_INT64 = 4,
+	CONST_INT128 = 5,
+	CONST_FLOAT32 = 6,
+	CONST_FLOAT64 = 7,
+	CONST_BYTES = 8,
+	CONST_NULL = 9,
+	COPY_SLOT = 10,
+	CALL_SCALAR = 11,
+	MASK_CASE_BEGIN = 12,
+	MASK_CASE_THEN = 13,
+	MASK_CASE_COMMIT_BRANCH = 14,
+	MASK_CASE_END = 15,
+	MASK_COALESCE_COMMIT = 16,
 };
 
 struct SerializedFunctionBinding {

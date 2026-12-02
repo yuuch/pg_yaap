@@ -99,27 +99,22 @@ enum class OpKind : uint8_t {
  *     scaled DataChunk slot. CHAR -> int32; NUMERIC(15,2) -> scaled int64
  *     via DirectFunctionCall; DATE -> int32 (DateADT is int32); etc.
  * ------------------------------------------------------------------------- */
-enum class ColumnDecodeKind : uint8_t {
-	NONE                 = 0,   /* not produced by SeqScan; consumer-defined */
-	INT32_CHAR           = 1,   /* DatumGetChar -> int32_columns */
-	INT32_DATE           = 2,   /* DatumGetDateADT -> int32_columns */
-	INT32_INT4           = 3,   /* DatumGetInt32 -> int32_columns */
-	INT64_INT8           = 4,   /* DatumGetInt64 -> int64_columns */
-	INT64_NUMERIC_SCALED = 5,   /* numeric * 100 -> int64_columns */
-	DOUBLE_FLOAT8        = 6,   /* DatumGetFloat8 -> double_columns */
-	STRING_REF           = 7,   /* varlena/text-like -> string_columns */
+enum ColumnSchemaFlags : uint8_t {
+	kColumnSchemaFlagNone           = 0,
+	kColumnSchemaFlagDecimal        = 1 << 0,
+	kColumnSchemaFlagSingleByteChar = 1 << 1,
 };
 
 struct ColumnSchema {
-	Oid              type_oid;
-	int32            typmod;
-	int16_t          typlen;
-	bool             typbyval;
-	uint8_t          chunk_slot;     /* per-storage-type DataChunk slot [0, 16) */
-	int16_t          src_attno;      /* 1-based heap attno; 0 if not from SeqScan */
-	ColumnDecodeKind decode_kind;    /* how SeqScan converts Datum -> chunk slot */
-	uint8_t          _pad0;
-	yaap::core::LogicalType logical_type{};
+	Oid                         type_oid;
+	int32                       typmod;
+	int16_t                     typlen;
+	bool                        typbyval;
+	uint8_t                     chunk_slot;   /* per-storage-type DataChunk slot [0, kDataChunkMaxSlots) */
+	int16_t                     src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
+	yaap::core::PhysicalType    storage_phys; /* canonical PhysicalType storage bank */
+	uint8_t                     schema_flags; /* ColumnSchemaFlags */
+	yaap::core::LogicalType     logical_type{};
 	yaap::adapter::postgres::PgColumnCodecSpec codec{};
 };
 
@@ -127,10 +122,29 @@ static_assert(std::is_trivially_copyable_v<ColumnSchema>,
 			  "ColumnSchema must remain trivially copyable for DSA descriptors");
 
 inline bool
+ColumnSchemaIsDecimal(const ColumnSchema &cs) noexcept
+{
+	return (cs.storage_phys == yaap::core::PhysicalType::INT64 ||
+			cs.storage_phys == yaap::core::PhysicalType::INT128) &&
+		((cs.schema_flags & kColumnSchemaFlagDecimal) != 0 ||
+		 cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL);
+}
+
+inline bool
+ColumnSchemaIsSingleByteChar(const ColumnSchema &cs) noexcept
+{
+	return cs.storage_phys == yaap::core::PhysicalType::INT8 &&
+		((cs.schema_flags & kColumnSchemaFlagSingleByteChar) != 0 ||
+		 cs.logical_type.IsSingleByteChar());
+}
+
+inline bool
 ColumnSchemaIsWideNumeric(const ColumnSchema &cs)
 {
-	if (cs.decode_kind != ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	if (!ColumnSchemaIsDecimal(cs))
 		return false;
+	if (cs.storage_phys == yaap::core::PhysicalType::INT128)
+		return true;
 	if (cs.logical_type.IsValid() && cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 		return cs.logical_type.precision > 18;
 	if (cs.typmod < VARHDRSZ)
@@ -160,29 +174,64 @@ static constexpr uint16_t FILTER_MAX_STEPS = 64;
 static constexpr uint16_t FILTER_MAX_BOOL_REGS = 64;
 
 enum class FilterStepOp : uint8_t {
-	INT32_CMP_CONST    = 0,
-	INT64_CMP_CONST    = 1,
-	STRING_EQ_CONST    = 2,
-	STRING_NE_CONST    = 3,
-	STRING_PREFIX_LIKE = 4,
+	INT32_CMP_CONST      = 0,
+	INT64_CMP_CONST      = 1,
+	STRING_EQ_CONST      = 2,
+	STRING_NE_CONST      = 3,
+	STRING_PREFIX_LIKE   = 4,
 	STRING_CONTAINS_LIKE = 5,
-	STRING_SQL_LIKE    = 6,
-	BOOL_AND           = 7,
-	BOOL_OR            = 8,
-	BOOL_NOT           = 9,
-	INT32_CMP_VAR      = 10,
-	INT64_CMP_VAR      = 11,
-	IS_NULL            = 12,
-	IS_NOT_NULL        = 13,
+	STRING_SQL_LIKE      = 6,
+	BOOL_AND             = 7,
+	BOOL_OR              = 8,
+	BOOL_NOT             = 9,
+	INT32_CMP_VAR        = 10,
+	INT64_CMP_VAR        = 11,
+	IS_NULL              = 12,
+	IS_NOT_NULL          = 13,
+	UINT8_CMP_CONST      = 14,
+	UINT8_CMP_VAR        = 15,
+	INT16_CMP_CONST      = 16,
+	INT16_CMP_VAR        = 17,
+	UINT32_CMP_CONST     = 18,
+	UINT32_CMP_VAR       = 19,
+	FLOAT32_CMP_CONST    = 20,
+	FLOAT32_CMP_VAR      = 21,
+	FLOAT64_CMP_CONST    = 22,
+	FLOAT64_CMP_VAR      = 23,
+};
+
+enum FilterInputFlags : uint8_t {
+	kFilterInputFlagNone                 = 0,
+	kFilterInputFlagTargetDecimal        = 1 << 0,
+	kFilterInputFlagSourceDecimal        = 1 << 1,
+	kFilterInputFlagSourceSingleByteChar = 1 << 2,
 };
 
 struct FilterInputDesc {
-	uint16_t         attno;
-	uint8_t          dst_col;
-	ColumnDecodeKind decode_kind;
-	ColumnDecodeKind source_decode_kind;
-	uint8_t          numeric_scale;
-	uint8_t          _pad0;
+	uint16_t                 attno;
+	uint8_t                  dst_col;
+	yaap::core::PhysicalType storage_phys;
+	yaap::core::PhysicalType source_phys;
+	uint8_t                  numeric_scale;
+	uint8_t                  flags;
+
+	constexpr bool is_decimal() const noexcept
+	{
+		return (storage_phys == yaap::core::PhysicalType::INT64 ||
+				storage_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagTargetDecimal) != 0;
+	}
+	constexpr bool source_is_decimal() const noexcept
+	{
+		return (source_phys == yaap::core::PhysicalType::INT64 ||
+				source_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagSourceDecimal) != 0;
+	}
+	constexpr bool source_is_single_byte_char() const noexcept
+	{
+		return source_phys == yaap::core::PhysicalType::INT8 &&
+			(flags & kFilterInputFlagSourceSingleByteChar) != 0;
+	}
 };
 
 struct FilterExprDesc {
@@ -247,18 +296,50 @@ enum class HashJoinOutputSide : uint8_t {
 };
 
 struct HashJoinFilterInputDesc {
-	HashJoinOutputSide side;
-	uint8_t            input_chunk_slot;
-	ColumnDecodeKind   decode_kind;
-	ColumnDecodeKind   source_decode_kind;
-	uint8_t            numeric_scale;
+	HashJoinOutputSide       side;
+	uint8_t                  input_chunk_slot;
+	yaap::core::PhysicalType storage_phys;
+	yaap::core::PhysicalType source_phys;
+	uint8_t                  numeric_scale;
+	uint8_t                  flags;
+
+	constexpr bool is_decimal() const noexcept
+	{
+		return (storage_phys == yaap::core::PhysicalType::INT64 ||
+				storage_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagTargetDecimal) != 0;
+	}
+	constexpr bool source_is_decimal() const noexcept
+	{
+		return (source_phys == yaap::core::PhysicalType::INT64 ||
+				source_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagSourceDecimal) != 0;
+	}
+};
+
+enum HashJoinOutFlags : uint8_t {
+	kHashJoinOutFlagNone    = 0,
+	kHashJoinOutFlagValid   = 1 << 0,
+	kHashJoinOutFlagDecimal = 1 << 1,
 };
 
 struct HashJoinOutputColumnDesc {
-	HashJoinOutputSide side;
-	uint8_t            input_chunk_slot;
-	ColumnDecodeKind   decode_kind;
-	uint8_t            output_chunk_slot;
+	HashJoinOutputSide       side;
+	uint8_t                  input_chunk_slot;
+	yaap::core::PhysicalType storage_phys;
+	uint8_t                  output_chunk_slot;
+	uint8_t                  flags;
+
+	constexpr bool is_valid() const noexcept
+	{
+		return (flags & kHashJoinOutFlagValid) != 0;
+	}
+	constexpr bool is_decimal() const noexcept
+	{
+		return (storage_phys == yaap::core::PhysicalType::INT64 ||
+				storage_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kHashJoinOutFlagDecimal) != 0;
+	}
 };
 
 enum class HashJoinMatchMode : uint8_t {
@@ -305,19 +386,19 @@ static constexpr uint32_t MAX_SEQ_SCAN_RUNTIME_FILTERS = 4;
  * before the probe pipeline RUN event starts.
  */
 struct HashJoinRuntimeFilter {
-	slock_t          mutex;
-	pg_atomic_uint32 ready;          /* 0 = building, 1 = finalized & readable */
-	uint8_t          empty_build;    /* 1 iff total_rows == 0 */
-	uint8_t          bloom_usable;   /* 1 iff words_dp valid & not saturated */
-	uint8_t          has_minmax;     /* 1 iff total_rows > 0 */
-	uint8_t          key_is_int64;   /* 0 = INT32 (int4/date), 1 = INT64 (int8) */
-	uint32_t         num_words;      /* power of 2, 0 if bloom disabled */
-	uint32_t         word_mask;      /* num_words - 1 */
-	uint64_t         estimated_rows; /* optimizer build cardinality hint */
-	uint64_t         total_rows;     /* non-null build keys inserted */
-	int64_t          min_val;
-	int64_t          max_val;
-	dsa_pointer      words_dp;       /* pg_atomic_uint64[num_words] */
+	slock_t                  mutex;
+	pg_atomic_uint32         ready;          /* 0 = building, 1 = finalized & readable */
+	uint8_t                  empty_build;    /* 1 iff total_rows == 0 */
+	uint8_t                  bloom_usable;   /* 1 iff words_dp valid & not saturated */
+	uint8_t                  has_minmax;     /* 1 iff total_rows > 0 */
+	yaap::core::PhysicalType key_phys;       /* canonical PhysicalType of join key */
+	uint32_t                 num_words;      /* power of 2, 0 if bloom disabled */
+	uint32_t                 word_mask;      /* num_words - 1 */
+	uint64_t                 estimated_rows; /* optimizer build cardinality hint */
+	uint64_t                 total_rows;     /* non-null build keys inserted */
+	int64_t                  min_val;
+	int64_t                  max_val;
+	dsa_pointer              words_dp;       /* pg_atomic_uint64[num_words] */
 };
 
 static inline uint64_t
@@ -341,10 +422,10 @@ RuntimeFilterWordMask(uint64_t h)
 }
 
 struct SeqScanRuntimeFilterDesc {
-	dsa_pointer      filter_dp;   /* HashJoinRuntimeFilter * in DSA */
-	uint16_t         attno;       /* 1-based PG attribute number */
-	ColumnDecodeKind decode_kind; /* INT32_INT4, INT32_DATE, or INT64_INT8 */
-	uint8_t          _pad0;
+	dsa_pointer              filter_dp;    /* HashJoinRuntimeFilter * in DSA */
+	uint16_t                 attno;        /* 1-based PG attribute number */
+	yaap::core::PhysicalType storage_phys; /* canonical PhysicalType storage bank */
+	uint8_t                  _pad0;
 };
 
 struct HashJoinOpBody {
@@ -708,10 +789,10 @@ struct WindowFuncDesc {
 	WindowFrameBoundDesc frame_end;
 	uint16_t             arg_col_idx;     /* index in input TupleDataLayout; UINT16_MAX if none */
 	uint16_t             default_col_idx; /* index in input TupleDataLayout for LAG/LEAD default; UINT16_MAX if none */
-	uint8_t              out_chunk_slot;  /* destination chunk slot in output DataChunk */
-	ColumnDecodeKind     out_decode_kind; /* output slot storage kind */
-	uint8_t              avg_extra_scale; /* extra decimal digits for scaled-numeric AVG */
-	uint8_t              _pad0;
+	uint8_t                  out_chunk_slot;   /* destination chunk slot in output DataChunk */
+	yaap::core::PhysicalType out_storage_phys; /* output slot PhysicalType storage bank */
+	uint8_t                  out_is_decimal;   /* 1 if scaled decimal output */
+	uint8_t                  avg_extra_scale;  /* extra decimal digits for scaled-numeric AVG */
 	int64_t              lag_offset;      /* positive offset for LAG/LEAD (default 1) */
 	int64_t              start_offset;    /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
 	int64_t              end_offset;      /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */

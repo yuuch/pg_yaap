@@ -3,7 +3,6 @@
 
 extern "C" {
 #include "postgres.h"
-#include "catalog/pg_type_d.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
@@ -18,6 +17,7 @@ extern int pg_yaap_parallel_max_workers;
 #include <cstring>
 
 #include "core/dsa_allocation.hpp"
+#include "functions/kernels/kernel_common.hpp"
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/tuple_data_ops.hpp"
@@ -48,12 +48,12 @@ CompareSortStrings(const char *lhs_ptr,
 				   uint32_t lhs_len,
 				   const char *rhs_ptr,
 				   uint32_t rhs_len,
-				   Oid pg_type_oid,
+				   uint8_t col_flags,
 				   Oid collation_oid)
 {
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
-	if (pg_type_oid == BPCHAROID)
+	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
 	{
 		while (lhs_len > 0 && lptr[lhs_len - 1] == ' ')
 			--lhs_len;
@@ -98,10 +98,34 @@ CompareStoredRows(const TupleDataLayout *layout,
 		int cmp = 0;
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				uint8_t lhs = 0, rhs = 0;
+				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
+				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t lhs = 0, rhs = 0;
+				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
+				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
 				int32_t lhs = 0;
 				int32_t rhs = 0;
+				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
+				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t lhs = 0, rhs = 0;
 				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
 				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
@@ -125,18 +149,21 @@ CompareStoredRows(const TupleDataLayout *layout,
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
+			{
+				float lhs = 0, rhs = 0;
+				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
+				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
+				cmp = ::yaap::core::kernels::CompareFloatPg(lhs, rhs);
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
 			{
 				double lhs = 0;
 				double rhs = 0;
 				std::memcpy(&lhs, lhs_row + col.offset, sizeof(lhs));
 				std::memcpy(&rhs, rhs_row + col.offset, sizeof(rhs));
-				const bool nan_lhs = std::isnan(lhs);
-				const bool nan_rhs = std::isnan(rhs);
-				if (nan_lhs || nan_rhs)
-					cmp = (nan_lhs && nan_rhs) ? 0 : (nan_lhs ? 1 : -1);
-				else
-					cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				cmp = ::yaap::core::kernels::CompareDoublePg(lhs, rhs);
 				break;
 			}
 			case TdcColumnKind::STRING_REF:
@@ -150,7 +177,7 @@ CompareStoredRows(const TupleDataLayout *layout,
 				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rhs_tdc)));
 				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
-										 col.pg_type_oid, key.collation_oid);
+										 col.flags, key.collation_oid);
 				break;
 			}
 		}
@@ -179,7 +206,7 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 		const TdcColumnDesc &col = layout->columns[key.col_idx];
 		if (layout->validity_width > 0)
 		{
-			const bool lhs_null = chunk.nulls[schema_col.chunk_slot][row_idx] != 0;
+			const bool lhs_null = chunk.is_null(schema_col.chunk_slot, row_idx);
 			const bool rhs_null = TupleDataLayoutColumnIsNull(layout, stored_row, key.col_idx);
 			if (lhs_null != rhs_null)
 				return lhs_null == key.nulls_first ? -1 : 1;
@@ -189,17 +216,41 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 		int cmp = 0;
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				const uint8_t lhs = chunk.get_uint8(schema_col.chunk_slot, row_idx);
+				uint8_t rhs = 0;
+				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				const int16_t lhs = chunk.get_int16(schema_col.chunk_slot, row_idx);
+				int16_t rhs = 0;
+				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
-				const int32_t lhs = chunk.int32_columns[schema_col.chunk_slot][row_idx];
+				const int32_t lhs = chunk.get_int32(schema_col.chunk_slot, row_idx);
 				int32_t rhs = 0;
+				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				const uint32_t lhs = chunk.get_uint32(schema_col.chunk_slot, row_idx);
+				uint32_t rhs = 0;
 				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
 			case TdcColumnKind::INT64:
 			{
-				const int64_t lhs = chunk.int64_columns[schema_col.chunk_slot][row_idx];
+				const int64_t lhs = chunk.get_int64(schema_col.chunk_slot, row_idx);
 				int64_t rhs = 0;
 				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
@@ -207,23 +258,26 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 			}
 			case TdcColumnKind::INT128:
 			{
-				const NumericWideInt lhs = chunk.get_wide128(schema_col.chunk_slot, row_idx);
+				const NumericWideInt lhs = chunk.get_int128(schema_col.chunk_slot, row_idx);
 				NumericWideInt rhs = 0;
 				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
 			{
-				const double lhs = chunk.double_columns[schema_col.chunk_slot][row_idx];
+				const float lhs = chunk.get_float32(schema_col.chunk_slot, row_idx);
+				float rhs = 0;
+				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
+				cmp = ::yaap::core::kernels::CompareFloatPg(lhs, rhs);
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
+			{
+				const double lhs = chunk.get_double(schema_col.chunk_slot, row_idx);
 				double rhs = 0;
 				std::memcpy(&rhs, stored_row + col.offset, sizeof(rhs));
-				const bool nan_lhs = std::isnan(lhs);
-				const bool nan_rhs = std::isnan(rhs);
-				if (nan_lhs || nan_rhs)
-					cmp = (nan_lhs && nan_rhs) ? 0 : (nan_lhs ? 1 : -1);
-				else
-					cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				cmp = ::yaap::core::kernels::CompareDoublePg(lhs, rhs);
 				break;
 			}
 			case TdcColumnKind::STRING_REF:
@@ -236,7 +290,7 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(stored_tdc)));
 				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
-										 col.pg_type_oid, key.collation_oid);
+										 col.flags, key.collation_oid);
 				break;
 			}
 		}

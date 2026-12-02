@@ -1035,7 +1035,7 @@ OutputColumnsReferenceRight(const HashJoinOutputColumnDesc *output_columns,
 	for (uint16_t i = 0; i < output_column_count; ++i)
 	{
 		if (output_columns[i].side == HashJoinOutputSide::RIGHT &&
-			output_columns[i].decode_kind != ColumnDecodeKind::NONE)
+			output_columns[i].is_valid())
 			return true;
 	}
 	return false;
@@ -1069,8 +1069,9 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 			return true;
 		}
 		case TdcColumnKind::INT128:
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT64:
 		case TdcColumnKind::STRING_REF:
+		default:
 			return false;
 	}
 	return false;
@@ -1087,7 +1088,7 @@ TryHashSingleJoinKeyChunkRow(const TupleDataLayout *layout,
 	const TdcColumnDesc &col = layout->columns[0];
 	if (col.src_col_idx >= kDataChunkMaxSlots)
 		return false;
-	if (layout->validity_width > 0 && chunk.nulls[col.src_col_idx][row_idx] != 0)
+	if (layout->validity_width > 0 && chunk.is_null(col.src_col_idx, row_idx))
 		return false;
 	switch (col.kind)
 	{
@@ -1098,8 +1099,9 @@ TryHashSingleJoinKeyChunkRow(const TupleDataLayout *layout,
 			out_hash = HashSingleGroupInt64Value(chunk.get_int64(col.src_col_idx, row_idx));
 			return true;
 		case TdcColumnKind::INT128:
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT64:
 		case TdcColumnKind::STRING_REF:
+		default:
 			return false;
 	}
 	return false;
@@ -1324,49 +1326,17 @@ EnsureJoinPartitionCapacity(ExecCtx &ctx, HashJoinSharedPayload *payload,
 	}
 }
 
-static bool
-ColumnDecodeKindToTdcKind(ColumnDecodeKind decode_kind, TdcColumnKind &out)
-{
-	switch (decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
-			out = TdcColumnKind::INT32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out = TdcColumnKind::INT64;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out = TdcColumnKind::DOUBLE;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			out = TdcColumnKind::STRING_REF;
-			return true;
-		case ColumnDecodeKind::NONE:
-			return false;
-	}
-	return false;
-}
-
 static const TdcColumnDesc *
 FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 					 uint8_t input_chunk_slot,
-					 ColumnDecodeKind decode_kind,
+					 yaap::core::PhysicalType phys,
 					 uint16_t *out_col_idx = nullptr)
 {
-	TdcColumnKind expected_kind;
-	if (!ColumnDecodeKindToTdcKind(decode_kind, expected_kind))
-		elog(ERROR, "pg_yaap: invalid hash join right payload decode kind %u",
-		     static_cast<unsigned>(decode_kind));
+	const TdcColumnKind expected_kind = PhysicalTypeToTdcKind(phys);
 	for (uint16_t col_idx = 0; col_idx < right_layout->column_count; ++col_idx)
 	{
 		const TdcColumnDesc &col = right_layout->columns[col_idx];
-		if (col.src_col_idx == input_chunk_slot &&
-			(col.kind == expected_kind ||
-			 (decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-			  col.kind == TdcColumnKind::INT128)))
+		if (col.src_col_idx == input_chunk_slot && col.kind == expected_kind)
 		{
 			if (out_col_idx != nullptr)
 				*out_col_idx = col_idx;
@@ -1394,15 +1364,22 @@ ReadPromotedFilterInt64FromProbe(const HashJoinFilterInputDesc &input,
 								 uint16_t probe_row_idx,
 								 int64_t &out_value)
 {
-	switch (input.source_decode_kind)
+	using yaap::core::PhysicalType;
+	switch (yaap::core::CanonicalBankType(input.source_phys))
 	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
+		case PhysicalType::INT8:
+			out_value = static_cast<int64_t>(probe_chunk.get_uint8(input.input_chunk_slot, probe_row_idx));
+			return true;
+		case PhysicalType::INT16:
+			out_value = static_cast<int64_t>(probe_chunk.get_int16(input.input_chunk_slot, probe_row_idx));
+			return true;
+		case PhysicalType::INT32:
 			out_value = static_cast<int64_t>(probe_chunk.get_int32(input.input_chunk_slot, probe_row_idx));
 			return true;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+		case PhysicalType::UINT32:
+			out_value = static_cast<int64_t>(probe_chunk.get_uint32(input.input_chunk_slot, probe_row_idx));
+			return true;
+		case PhysicalType::INT64:
 			out_value = probe_chunk.get_int64(input.input_chunk_slot, probe_row_idx);
 			return true;
 		default:
@@ -1416,26 +1393,38 @@ ReadPromotedFilterInt64FromBuild(const HashJoinFilterInputDesc &input,
 								 const uint8_t *build_row,
 								 int64_t &out_value)
 {
-	switch (input.source_decode_kind)
+	using yaap::core::PhysicalType;
+	switch (yaap::core::CanonicalBankType(input.source_phys))
 	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
+		case PhysicalType::INT8:
+		{
+			uint8_t value = 0;
+			std::memcpy(&value, build_row + right_col->offset, sizeof(value));
+			out_value = static_cast<int64_t>(value);
+			return true;
+		}
+		case PhysicalType::INT16:
+		{
+			int16_t value = 0;
+			std::memcpy(&value, build_row + right_col->offset, sizeof(value));
+			out_value = static_cast<int64_t>(value);
+			return true;
+		}
+		case PhysicalType::INT32:
 		{
 			int32_t value = 0;
 			std::memcpy(&value, build_row + right_col->offset, sizeof(value));
 			out_value = static_cast<int64_t>(value);
 			return true;
 		}
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			if (right_col->kind == TdcColumnKind::INT128)
-			{
-				NumericWideInt wide_val;
-				std::memcpy(&wide_val, build_row + right_col->offset, sizeof(wide_val));
-				out_value = WideIntToInt64Checked(wide_val, "hash join filter build numeric");
-				return true;
-			}
+		case PhysicalType::UINT32:
+		{
+			uint32_t value = 0;
+			std::memcpy(&value, build_row + right_col->offset, sizeof(value));
+			out_value = static_cast<int64_t>(value);
+			return true;
+		}
+		case PhysicalType::INT64:
 			std::memcpy(&out_value, build_row + right_col->offset, sizeof(out_value));
 			return true;
 		default:
@@ -1483,18 +1472,16 @@ struct SimpleJoinFilterSpec {
 static inline bool
 IsSimpleInt32JoinFilterInput(const HashJoinFilterInputDesc &input)
 {
-	return input.decode_kind == input.source_decode_kind &&
-		(input.decode_kind == ColumnDecodeKind::INT32_CHAR ||
-		 input.decode_kind == ColumnDecodeKind::INT32_DATE ||
-		 input.decode_kind == ColumnDecodeKind::INT32_INT4);
+	return input.storage_phys == input.source_phys &&
+		yaap::core::CanonicalBankType(input.storage_phys) == yaap::core::PhysicalType::INT32;
 }
 
 static inline bool
 IsSimpleInt64JoinFilterInput(const HashJoinFilterInputDesc &input)
 {
-	return input.decode_kind == input.source_decode_kind &&
-		(input.decode_kind == ColumnDecodeKind::INT64_INT8 ||
-		 input.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
+	return input.storage_phys == input.source_phys &&
+		input.is_decimal() == input.source_is_decimal() &&
+		yaap::core::CanonicalBankType(input.storage_phys) == yaap::core::PhysicalType::INT64;
 }
 
 static bool
@@ -1533,8 +1520,7 @@ TryBuildSimpleJoinFilterSpec(const HashJoinFilterInputDesc *inputs,
 		if (!IsSimpleInt64JoinFilterInput(left_input) ||
 			!IsSimpleInt64JoinFilterInput(right_input))
 			return false;
-		if (left_input.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-			right_input.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
+		if (left_input.is_decimal() && right_input.is_decimal() &&
 			left_input.numeric_scale != right_input.numeric_scale)
 			return false;
 	}
@@ -1549,7 +1535,7 @@ TryBuildSimpleJoinFilterSpec(const HashJoinFilterInputDesc *inputs,
 	{
 		out.left.right_col = FindRightColumnBySlotAndKind(build_layout,
 			left_input.input_chunk_slot,
-			left_input.source_decode_kind);
+			left_input.source_phys);
 		if (out.left.right_col == nullptr)
 			return false;
 	}
@@ -1557,7 +1543,7 @@ TryBuildSimpleJoinFilterSpec(const HashJoinFilterInputDesc *inputs,
 	{
 		out.right.right_col = FindRightColumnBySlotAndKind(build_layout,
 			right_input.input_chunk_slot,
-			right_input.source_decode_kind);
+			right_input.source_phys);
 		if (out.right.right_col == nullptr)
 			return false;
 	}
@@ -1610,10 +1596,10 @@ EvaluateSimpleJoinFilter(const SimpleJoinFilterSpec &spec,
 	if (!spec.valid)
 		return false;
 	if (spec.left.input->side == HashJoinOutputSide::LEFT &&
-		probe_chunk.nulls[spec.left.input->input_chunk_slot][probe_row_idx] != 0)
+		probe_chunk.is_null(spec.left.input->input_chunk_slot, probe_row_idx))
 		return false;
 	if (spec.right.input->side == HashJoinOutputSide::LEFT &&
-		probe_chunk.nulls[spec.right.input->input_chunk_slot][probe_row_idx] != 0)
+		probe_chunk.is_null(spec.right.input->input_chunk_slot, probe_row_idx))
 		return false;
 	if (spec.op == FilterStepOp::INT32_CMP_VAR)
 	{
@@ -1660,47 +1646,65 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 		const HashJoinFilterInputDesc &input = inputs[i];
 		if (input.side == HashJoinOutputSide::LEFT)
 		{
-			if (probe_chunk.nulls[input.input_chunk_slot][probe_row_idx] != 0)
+			if (probe_chunk.is_null(input.input_chunk_slot, probe_row_idx))
 			{
-				filter_chunk.nulls[i][0] = 1;
+				filter_chunk.set_null(i, 0);
 				continue;
 			}
-			filter_chunk.nulls[i][0] = 0;
-			switch (input.decode_kind)
+			filter_chunk.set_valid(i, 0);
+			using yaap::core::PhysicalType;
+			switch (yaap::core::CanonicalBankType(input.storage_phys))
 			{
-				case ColumnDecodeKind::INT32_CHAR:
-				case ColumnDecodeKind::INT32_DATE:
-				case ColumnDecodeKind::INT32_INT4:
+				case PhysicalType::INT8:
+					filter_chunk.uint8_columns[i][0] = probe_chunk.get_uint8(input.input_chunk_slot, probe_row_idx);
+					break;
+				case PhysicalType::INT16:
+					filter_chunk.int16_columns[i][0] = probe_chunk.get_int16(input.input_chunk_slot, probe_row_idx);
+					break;
+				case PhysicalType::INT32:
 					filter_chunk.int32_columns[i][0] = probe_chunk.get_int32(input.input_chunk_slot, probe_row_idx);
 					break;
-				case ColumnDecodeKind::INT64_INT8:
-				case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-					if (input.source_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-						probe_chunk.has_wide128(input.input_chunk_slot))
-					{
-						filter_chunk.set_wide128(i, 0, probe_chunk.get_wide128(input.input_chunk_slot, probe_row_idx));
-					}
+				case PhysicalType::UINT32:
+					filter_chunk.uint32_columns[i][0] = probe_chunk.get_uint32(input.input_chunk_slot, probe_row_idx);
+					break;
+				case PhysicalType::INT64:
+					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_columns[i][0]))
+						elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
+							 static_cast<unsigned>(input.source_phys),
+							 static_cast<unsigned>(input.storage_phys));
+					break;
+				case PhysicalType::INT128:
+					if (yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::INT128)
+						filter_chunk.int128_columns[i][0] = probe_chunk.get_int128(input.input_chunk_slot, probe_row_idx);
 					else
 					{
-						filter_chunk.clear_wide128(i);
-						if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_columns[i][0]))
-							elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter decode kind %u->%u",
-								 static_cast<unsigned>(input.source_decode_kind),
-								 static_cast<unsigned>(input.decode_kind));
+						int64_t tmp = 0;
+						if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, tmp))
+							elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
+								 static_cast<unsigned>(input.source_phys),
+								 static_cast<unsigned>(input.storage_phys));
+						filter_chunk.int128_columns[i][0] = WideIntFromInt64(tmp);
 					}
 					break;
-				case ColumnDecodeKind::DOUBLE_FLOAT8:
-					filter_chunk.double_columns[i][0] = probe_chunk.get_double(input.input_chunk_slot, probe_row_idx);
+				case PhysicalType::FLOAT32:
+					filter_chunk.float32_columns[i][0] = probe_chunk.get_float32(input.input_chunk_slot, probe_row_idx);
 					break;
-				case ColumnDecodeKind::STRING_REF:
+				case PhysicalType::FLOAT64:
+					filter_chunk.double_columns[i][0] =
+						(yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::FLOAT32)
+							? static_cast<double>(probe_chunk.get_float32(input.input_chunk_slot, probe_row_idx))
+							: probe_chunk.get_double(input.input_chunk_slot, probe_row_idx);
+					break;
+				case PhysicalType::STRING:
 				{
 					const VecStringRef src = probe_chunk.get_string_ref(input.input_chunk_slot, probe_row_idx);
 					const char *ptr = probe_chunk.get_string_ptr(input.input_chunk_slot, probe_row_idx);
 					filter_chunk.string_columns[i][0] = filter_chunk.store_string_bytes(ptr, src.len);
 					break;
 				}
-				case ColumnDecodeKind::NONE:
-					elog(ERROR, "pg_yaap: invalid LEFT hash join filter decode kind NONE");
+				default:
+					elog(ERROR, "pg_yaap: unsupported LEFT hash join filter storage_phys %u",
+						 static_cast<unsigned>(input.storage_phys));
 			}
 			continue;
 		}
@@ -1708,45 +1712,65 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 		uint16_t right_col_idx = UINT16_MAX;
 		const TdcColumnDesc *right_col = FindRightColumnBySlotAndKind(build_layout,
 			input.input_chunk_slot,
-			input.source_decode_kind,
+			input.source_phys,
 			&right_col_idx);
 		if (right_col == nullptr)
 			elog(ERROR, "pg_yaap: hash join filter mapping missing right payload column");
 		if (build_row == nullptr ||
 			(right_col_idx != UINT16_MAX && TupleDataLayoutColumnIsNull(build_layout, build_row, right_col_idx)))
 		{
-			filter_chunk.nulls[i][0] = 1;
+			filter_chunk.set_null(i, 0);
 			continue;
 		}
-		filter_chunk.nulls[i][0] = 0;
-		switch (input.decode_kind)
+		filter_chunk.set_valid(i, 0);
+		using yaap::core::PhysicalType;
+		switch (yaap::core::CanonicalBankType(input.storage_phys))
 		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
+			case PhysicalType::INT8:
+				std::memcpy(&filter_chunk.uint8_columns[i][0], build_row + right_col->offset, sizeof(uint8_t));
+				break;
+			case PhysicalType::INT16:
+				std::memcpy(&filter_chunk.int16_columns[i][0], build_row + right_col->offset, sizeof(int16_t));
+				break;
+			case PhysicalType::INT32:
 				std::memcpy(&filter_chunk.int32_columns[i][0], build_row + right_col->offset, sizeof(int32_t));
 				break;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
+			case PhysicalType::UINT32:
+				std::memcpy(&filter_chunk.uint32_columns[i][0], build_row + right_col->offset, sizeof(uint32_t));
+				break;
+			case PhysicalType::INT64:
+				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_columns[i][0]))
+					elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
+						 static_cast<unsigned>(input.source_phys),
+						 static_cast<unsigned>(input.storage_phys));
+				break;
+			case PhysicalType::INT128:
 				if (right_col->kind == TdcColumnKind::INT128)
-				{
-					NumericWideInt wv{};
-					std::memcpy(&wv, build_row + right_col->offset, sizeof(wv));
-					filter_chunk.set_wide128(i, 0, wv);
-				}
+					std::memcpy(&filter_chunk.int128_columns[i][0], build_row + right_col->offset, sizeof(NumericWideInt));
 				else
 				{
-					filter_chunk.clear_wide128(i);
-					if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_columns[i][0]))
-						elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter decode kind %u->%u",
-							 static_cast<unsigned>(input.source_decode_kind),
-							 static_cast<unsigned>(input.decode_kind));
+					int64_t tmp = 0;
+					if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, tmp))
+						elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
+							 static_cast<unsigned>(input.source_phys),
+							 static_cast<unsigned>(input.storage_phys));
+					filter_chunk.int128_columns[i][0] = WideIntFromInt64(tmp);
 				}
 				break;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				std::memcpy(&filter_chunk.double_columns[i][0], build_row + right_col->offset, sizeof(double));
+			case PhysicalType::FLOAT32:
+				std::memcpy(&filter_chunk.float32_columns[i][0], build_row + right_col->offset, sizeof(float));
 				break;
-			case ColumnDecodeKind::STRING_REF:
+			case PhysicalType::FLOAT64:
+				if (yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::FLOAT32)
+				{
+					float f32 = 0.0f;
+					std::memcpy(&f32, build_row + right_col->offset, sizeof(float));
+					filter_chunk.double_columns[i][0] = static_cast<double>(f32);
+				}
+				else
+					std::memcpy(&filter_chunk.double_columns[i][0], build_row + right_col->offset, sizeof(double));
+				break;
+			case PhysicalType::STRING:
 			{
 				VecStringRef ref;
 				std::memcpy(&ref, build_row + right_col->offset, sizeof(ref));
@@ -1755,8 +1779,9 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				filter_chunk.string_columns[i][0] = filter_chunk.store_string_bytes(ptr, ref.len);
 				break;
 			}
-			case ColumnDecodeKind::NONE:
-				elog(ERROR, "pg_yaap: invalid RIGHT hash join filter decode kind NONE");
+			default:
+				elog(ERROR, "pg_yaap: unsupported RIGHT hash join filter storage_phys %u",
+					 static_cast<unsigned>(input.storage_phys));
 		}
 	}
 }
@@ -2549,7 +2574,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		for (uint16_t s = 0; s < logical_n; ++s)
 		{
 			const uint16_t row_idx = in.physical_row(s);
-			if (in.nulls[slot][row_idx] != 0)
+			if (in.is_null(slot, row_idx))
 			{
 				chunk_has_null_key = true;
 				break;
@@ -2565,7 +2590,8 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		auto *rf = global.runtime_filter;
 		const auto &kcol = local.build_key_layout->columns[0];
 		const uint16_t slot = kcol.src_col_idx;
-		const uint8_t *nulls = in.nulls[slot];
+		const auto *vm = in.validity_masks.try_get(slot);
+		const bool has_nulls = (vm != nullptr && !vm->all_valid);
 		auto *words = DsaPointerIsValid(rf->words_dp)
 			? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
 			: nullptr;
@@ -2573,49 +2599,36 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		int64_t lmin = local.rf_min;
 		int64_t lmax = local.rf_max;
 		uint64_t lrows = local.rf_rows;
-		if (kcol.kind == TdcColumnKind::INT32)
-		{
-			const int32_t *vals = in.int32_columns[slot];
+		auto insert_rf = [&](int64_t v) {
+			if (v < lmin) lmin = v;
+			if (v > lmax) lmax = v;
+			++lrows;
+			if (words != nullptr)
+			{
+				const uint64_t h = RuntimeFilterHashKey(v);
+				const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
+				const uint64_t mask = RuntimeFilterWordMask(h);
+				if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
+					(void) pg_atomic_fetch_or_u64(&words[idx], mask);
+			}
+		};
+		auto insert_rf_col = [&](const auto *vals) {
 			for (uint16_t s = 0; s < logical_n; ++s)
 			{
 				const uint16_t r = in.physical_row(s);
-				if (nulls[r] != 0)
+				if (has_nulls && vm->row_is_null(r))
 					continue;
-				const int64_t v = static_cast<int64_t>(vals[r]);
-				if (v < lmin) lmin = v;
-				if (v > lmax) lmax = v;
-				++lrows;
-				if (words != nullptr)
-				{
-					const uint64_t h = RuntimeFilterHashKey(v);
-					const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
-					const uint64_t mask = RuntimeFilterWordMask(h);
-					if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
-						(void) pg_atomic_fetch_or_u64(&words[idx], mask);
-				}
+				insert_rf(static_cast<int64_t>(vals[r]));
 			}
-		}
-		else if (kcol.kind == TdcColumnKind::INT64)
+		};
+		switch (kcol.kind)
 		{
-			const int64_t *vals = in.int64_columns[slot];
-			for (uint16_t s = 0; s < logical_n; ++s)
-			{
-				const uint16_t r = in.physical_row(s);
-				if (nulls[r] != 0)
-					continue;
-				const int64_t v = vals[r];
-				if (v < lmin) lmin = v;
-				if (v > lmax) lmax = v;
-				++lrows;
-				if (words != nullptr)
-				{
-					const uint64_t h = RuntimeFilterHashKey(v);
-					const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
-					const uint64_t mask = RuntimeFilterWordMask(h);
-					if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
-						(void) pg_atomic_fetch_or_u64(&words[idx], mask);
-				}
-			}
+			case TdcColumnKind::UINT8:  insert_rf_col(in.uint8_columns[slot]); break;
+			case TdcColumnKind::INT16:  insert_rf_col(in.int16_columns[slot]); break;
+			case TdcColumnKind::INT32:  insert_rf_col(in.int32_columns[slot]); break;
+			case TdcColumnKind::UINT32: insert_rf_col(in.uint32_columns[slot]); break;
+			case TdcColumnKind::INT64:  insert_rf_col(in.int64_columns[slot]); break;
+			default: break;
 		}
 		local.rf_min = lmin;
 		local.rf_max = lmax;
@@ -4419,8 +4432,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						const uint8_t slot = output_columns[col_idx].output_chunk_slot;
 						for (uint16_t row = 0; row < out.count; ++row)
 						{
-							out.int32_columns[slot][row] = 0;
-							out.nulls[slot][row] = 0;
+							out.uint8_columns[slot][row] = 0;
+							out.set_valid(slot, row);
 						}
 					}
 				}
@@ -4658,7 +4671,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					const uint16_t key_slot = probe_layout->columns[0].src_col_idx;
 					if (key_slot >= kDataChunkMaxSlots)
 						elog(ERROR, "pg_yaap: MARK probe key slot out of range");
-					op_state.cursor.probe_key_null = in.nulls[key_slot][probe_row_idx] != 0;
+					op_state.cursor.probe_key_null = in.is_null(key_slot, probe_row_idx);
 					if (op_state.cursor.probe_key_null)
 					{
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
@@ -4673,7 +4686,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					for (uint16_t k = 0; k < probe_layout->column_count; ++k)
 					{
 						const uint16_t key_slot = probe_layout->columns[k].src_col_idx;
-						if (key_slot < kDataChunkMaxSlots && in.nulls[key_slot][probe_row_idx] != 0)
+						if (key_slot < kDataChunkMaxSlots && in.is_null(key_slot, probe_row_idx))
 						{
 							any_probe_key_null = true;
 							break;
@@ -4964,8 +4977,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						for (uint16_t row = 0; row < batch_count; ++row)
 						{
 							const uint16_t out_row = static_cast<uint16_t>(out.count - batch_count + row);
-							out.int32_columns[slot][out_row] = marker_states[row] == 1 ? 1 : 0;
-							out.nulls[slot][out_row] = marker_states[row] == 2 ? 1 : 0;
+							out.uint8_columns[slot][out_row] = marker_states[row] == 1 ? 1 : 0;
+							out.set_row_null(slot, out_row, marker_states[row] == 2);
 						}
 					}
 				}

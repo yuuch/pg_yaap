@@ -18,6 +18,12 @@ PromoteIntTypes(core::LogicalType a, core::LogicalType b) noexcept
 	if ((a.id == core::LogicalTypeId::BIGINT || b.id == core::LogicalTypeId::BIGINT) &&
 		a.IsSignedIntegral() && b.IsSignedIntegral())
 		return core::LogicalType::Bigint();
+	if ((a.id == core::LogicalTypeId::INTEGER || b.id == core::LogicalTypeId::INTEGER) &&
+		a.IsSignedIntegral() && b.IsSignedIntegral())
+		return core::LogicalType::Integer();
+	if ((a.id == core::LogicalTypeId::SMALLINT || b.id == core::LogicalTypeId::SMALLINT) &&
+		a.IsSignedIntegral() && b.IsSignedIntegral())
+		return core::LogicalType::Smallint();
 	if (a.id == core::LogicalTypeId::DECIMAL || b.id == core::LogicalTypeId::DECIMAL)
 		return a.id == core::LogicalTypeId::DECIMAL ? a : b;
 	if (a.id == core::LogicalTypeId::DOUBLE || b.id == core::LogicalTypeId::DOUBLE)
@@ -145,25 +151,60 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 		return false;
 
 	core::NativeKernelId kid = core::NativeKernelId::kNone;
-	if (common.id == core::LogicalTypeId::TINYINT ||
-		common.id == core::LogicalTypeId::SMALLINT ||
-		common.id == core::LogicalTypeId::INTEGER ||
-		common.id == core::LogicalTypeId::BOOLEAN ||
-		common.id == core::LogicalTypeId::DATE)
+	if ((lhs_type.IsSingleByteChar() || rhs_type.IsSingleByteChar()) &&
+		lhs_type.IsStringLike() && rhs_type.IsStringLike() &&
+		!(lhs_type.IsSingleByteChar() && rhs_type.IsSingleByteChar()))
 	{
-		kid = core::NativeKernelId::kCmpI32;
+		common = lhs_type.IsSingleByteChar() ? rhs_type : lhs_type;
+		if (lhs_type.IsSingleByteChar())
+		{
+			out.lhs_cast_kernel = core::NativeKernelId::kChar1ByteToStr;
+			out.lhs_cast_type = common;
+		}
+		if (rhs_type.IsSingleByteChar())
+		{
+			out.rhs_cast_kernel = core::NativeKernelId::kChar1ByteToStr;
+			out.rhs_cast_type = common;
+		}
+		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
+							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
+		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
+	}
+	else if (common.id == core::LogicalTypeId::BOOLEAN || common.IsSingleByteChar())
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+		kid = core::NativeKernelId::kCmpU8;
+	}
+	else if (common.id == core::LogicalTypeId::SMALLINT)
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+		kid = core::NativeKernelId::kCmpI16;
+	}
+	else if (common.id == core::LogicalTypeId::INTEGER ||
+			 common.id == core::LogicalTypeId::DATE)
+	{
 		if (lhs_type.IsValid() && rhs_type.IsValid() &&
 			lhs_type.id != rhs_type.id &&
 			(lhs_type.id == core::LogicalTypeId::BIGINT ||
 			 rhs_type.id == core::LogicalTypeId::BIGINT))
 		{
 			common = core::LogicalType::Bigint();
-			if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
-				out.lhs_cast_type = common;
-			if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
-				out.rhs_cast_type = common;
 			kid = core::NativeKernelId::kCmpI64;
 		}
+		else
+		{
+			kid = core::NativeKernelId::kCmpI32;
+		}
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
 	}
 	else if (common.id == core::LogicalTypeId::BIGINT ||
 			 common.id == core::LogicalTypeId::TIMESTAMP ||
@@ -194,7 +235,9 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 			out.lhs_cast_type = common;
 		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
 			out.rhs_cast_type = common;
-		kid = core::NativeKernelId::kCmpF64;
+		kid = (common.id == core::LogicalTypeId::REAL)
+			? core::NativeKernelId::kCmpF32
+			: core::NativeKernelId::kCmpF64;
 	}
 	else if (common.IsStringLike())
 	{
@@ -216,19 +259,21 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 		{
 			kid = eq_ne ? core::NativeKernelId::kCmpBytesEqNe : core::NativeKernelId::kCmpBytesOrder;
 		}
-		else if (common.physical_type == core::PhysicalType::UINT32)
-		{
-			kid = core::NativeKernelId::kCmpU32;
-		}
 		else
 		{
-			switch (common.BatchBank())
+			switch (common.StoragePhysicalType())
 			{
-				case core::BatchVectorBank::INT32:  kid = core::NativeKernelId::kCmpI32; break;
-				case core::BatchVectorBank::INT64:  kid = core::NativeKernelId::kCmpI64; break;
-				case core::BatchVectorBank::DOUBLE: kid = core::NativeKernelId::kCmpF64; break;
-				case core::BatchVectorBank::STRING:
+				case core::PhysicalType::INT8:    kid = core::NativeKernelId::kCmpU8; break;
+				case core::PhysicalType::INT16:   kid = core::NativeKernelId::kCmpI16; break;
+				case core::PhysicalType::INT32:   kid = core::NativeKernelId::kCmpI32; break;
+				case core::PhysicalType::UINT32:  kid = core::NativeKernelId::kCmpU32; break;
+				case core::PhysicalType::INT64:   kid = core::NativeKernelId::kCmpI64; break;
+				case core::PhysicalType::FLOAT32: kid = core::NativeKernelId::kCmpF32; break;
+				case core::PhysicalType::FLOAT64: kid = core::NativeKernelId::kCmpF64; break;
+				case core::PhysicalType::STRING:
 					kid = eq_ne ? core::NativeKernelId::kCmpBytesEqNe : core::NativeKernelId::kCmpBytesOrder;
+					break;
+				default:
 					break;
 			}
 		}
@@ -295,7 +340,15 @@ TryResolveBinaryArithBinding(const std::string &op_symbol,
 		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
 			out.rhs_cast_type = common;
 
-		if (common.id == core::LogicalTypeId::INTEGER)
+		if (common.id == core::LogicalTypeId::SMALLINT)
+		{
+			if (op_symbol == "+") kid = core::NativeKernelId::kAddI16Checked;
+			else if (op_symbol == "-") kid = core::NativeKernelId::kSubI16Checked;
+			else if (op_symbol == "*") kid = core::NativeKernelId::kMulI16Checked;
+			else if (op_symbol == "/") kid = core::NativeKernelId::kDivI16Checked;
+			else if (op_symbol == "%") kid = core::NativeKernelId::kModI16Checked;
+		}
+		else if (common.id == core::LogicalTypeId::INTEGER)
 		{
 			if (op_symbol == "+") kid = core::NativeKernelId::kAddI32Checked;
 			else if (op_symbol == "-") kid = core::NativeKernelId::kSubI32Checked;
@@ -311,7 +364,14 @@ TryResolveBinaryArithBinding(const std::string &op_symbol,
 			else if (op_symbol == "/") kid = core::NativeKernelId::kDivI64Checked;
 			else if (op_symbol == "%") kid = core::NativeKernelId::kModI64Checked;
 		}
-		else if (common.IsFloatingPoint())
+		else if (common.id == core::LogicalTypeId::REAL)
+		{
+			if (op_symbol == "+") kid = core::NativeKernelId::kAddF32;
+			else if (op_symbol == "-") kid = core::NativeKernelId::kSubF32;
+			else if (op_symbol == "*") kid = core::NativeKernelId::kMulF32;
+			else if (op_symbol == "/") kid = core::NativeKernelId::kDivF32;
+		}
+		else if (common.id == core::LogicalTypeId::DOUBLE)
 		{
 			if (op_symbol == "+") kid = core::NativeKernelId::kAddF64;
 			else if (op_symbol == "-") kid = core::NativeKernelId::kSubF64;

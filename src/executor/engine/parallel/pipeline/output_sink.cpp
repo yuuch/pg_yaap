@@ -23,6 +23,7 @@ extern "C" {
 #include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "core/data_chunk.hpp"
 #include "core/dsa_allocation.hpp"
+#include "functions/kernels/kernel_common.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/tuple_data_collection.hpp"
 #include "parallel/pipeline/tuple_data_layout.hpp"
@@ -61,9 +62,7 @@ ResolveRowValueLocation(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		if (layout->columns[i].src_col_idx == chunk_slot &&
-			(layout->columns[i].kind == expected_kind ||
-			 (expected_kind == TdcColumnKind::INT64 &&
-			  layout->columns[i].kind == TdcColumnKind::INT128)))
+			layout->columns[i].kind == expected_kind)
 		{
 			column = &layout->columns[i];
 			return true;
@@ -77,32 +76,6 @@ ResolveRowValueLocation(const TupleDataLayout *layout,
 			aggregate = &layout->aggregates[agg_idx];
 			return true;
 		}
-	}
-	return false;
-}
-
-static inline bool
-ColumnDecodeKindToTdcKind(ColumnDecodeKind decode_kind, TdcColumnKind &out)
-{
-	switch (decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_INT4:
-		case ColumnDecodeKind::INT32_DATE:
-			out = TdcColumnKind::INT32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out = TdcColumnKind::INT64;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out = TdcColumnKind::DOUBLE;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			out = TdcColumnKind::STRING_REF;
-			return true;
-		case ColumnDecodeKind::NONE:
-			return false;
 	}
 	return false;
 }
@@ -142,23 +115,7 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 	}
 	else if (col.codec.kind == PgCodecKind::kNone)
 	{
-		switch (col.decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_INT4:
-			case ColumnDecodeKind::INT32_DATE:
-				spec.physical_type = static_cast<uint8_t>(PhysicalType::INT32);
-				break;
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-				spec.physical_type = static_cast<uint8_t>(PhysicalType::FLOAT64);
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				spec.physical_type = static_cast<uint8_t>(PhysicalType::STRING);
-				break;
-			default:
-				spec.physical_type = static_cast<uint8_t>(PhysicalType::INT64);
-				break;
-		}
+		spec.physical_type = static_cast<uint8_t>(yaap::core::CanonicalBankType(col.storage_phys));
 	}
 
 	const PhysicalType phys = static_cast<PhysicalType>(spec.physical_type);
@@ -188,81 +145,108 @@ EncodeColumnFromRow(const ColumnSchema &col,
 {
 	using yaap::adapter::postgres::PgCodecKind;
 	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::PhysicalType;
 
 	const TdcColumnDesc *layout_col = nullptr;
 	const TdcAggregateDesc *layout_agg = nullptr;
-	TdcColumnKind expected_kind;
-	if (!ColumnDecodeKindToTdcKind(col.decode_kind, expected_kind) ||
-		!ResolveRowValueLocation(layout, col.chunk_slot, expected_kind, layout_col, layout_agg))
+	const TdcColumnKind expected_kind = PhysicalTypeToTdcKind(col.storage_phys);
+	if (!ResolveRowValueLocation(layout, col.chunk_slot, expected_kind, layout_col, layout_agg))
 		elog(ERROR, "pg_yaap: output chunk slot %u not present in row layout",
 		     static_cast<unsigned>(col.chunk_slot));
 
-	switch (col.decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_INT4:
-		case ColumnDecodeKind::INT32_DATE:
+	const uint16_t offset = layout_col != nullptr ? layout_col->offset : layout_agg->offset;
+	auto read_agg_or_col = [&](auto *out_val) {
+		using T = std::remove_pointer_t<decltype(out_val)>;
+		if (layout_col != nullptr)
+			std::memcpy(out_val, row_ptr + offset, sizeof(T));
+		else
 		{
-			if (layout_col == nullptr)
-				elog(ERROR, "pg_yaap: int32 output slot %u missing row column",
-				     static_cast<unsigned>(col.chunk_slot));
-			int32_t value;
-			std::memcpy(&value, row_ptr + layout_col->offset, sizeof(value));
+			int64_t tmp = 0;
+			std::memcpy(&tmp, row_ptr + offset, sizeof(tmp));
+			*out_val = static_cast<T>(tmp);
+		}
+	};
+
+	switch (yaap::core::CanonicalBankType(col.storage_phys))
+	{
+		case PhysicalType::INT8:
+		{
+			uint8_t value = 0;
+			read_agg_or_col(&value);
+			return PgEdgeCodec::EncodeUInt8SlotDatum(spec, value);
+		}
+		case PhysicalType::INT16:
+		{
+			int16_t value = 0;
+			read_agg_or_col(&value);
+			return PgEdgeCodec::EncodeInt16SlotDatum(spec, value);
+		}
+		case PhysicalType::INT32:
+		{
+			int32_t value = 0;
+			read_agg_or_col(&value);
 			return PgEdgeCodec::EncodeInt32SlotDatum(spec, value);
 		}
-		case ColumnDecodeKind::INT64_INT8:
+		case PhysicalType::UINT32:
 		{
-			const uint16_t offset = layout_col != nullptr ? layout_col->offset : layout_agg->offset;
-			int64_t value;
+			uint32_t value = 0;
+			read_agg_or_col(&value);
+			return PgEdgeCodec::EncodeUInt32SlotDatum(spec, value);
+		}
+		case PhysicalType::INT64:
+		{
+			int64_t value = 0;
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
+			if (ColumnSchemaIsDecimal(col))
+			{
+				const int16_t scale = layout_col != nullptr
+					? layout_col->numeric_scale
+					: layout_agg->numeric_scale;
+				return PgEdgeCodec::EncodeScaledInt64SlotDatum(spec, value, scale);
+			}
 			if (spec.kind == PgCodecKind::kNumericScaled)
 				return PgEdgeCodec::EncodeScaledInt64SlotDatum(spec, value, 0);
 			return PgEdgeCodec::EncodeInt64SlotDatum(spec, value);
 		}
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
+		case PhysicalType::INT128:
 		{
+			NumericWideInt value{};
+			std::memcpy(&value, row_ptr + offset, sizeof(value));
+			const int16_t scale = layout_col != nullptr
+				? layout_col->numeric_scale
+				: layout_agg->numeric_scale;
+			return PgEdgeCodec::EncodeWide128SlotDatum(spec, value, scale);
+		}
+		case PhysicalType::FLOAT32:
+		{
+			float value = 0.0f;
 			if (layout_col == nullptr)
-				elog(ERROR, "pg_yaap: float8 output slot %u missing row column",
+				elog(ERROR, "pg_yaap: float32 output slot %u missing row column",
 				     static_cast<unsigned>(col.chunk_slot));
-			double value;
-			std::memcpy(&value, row_ptr + layout_col->offset, sizeof(value));
+			std::memcpy(&value, row_ptr + offset, sizeof(value));
+			return PgEdgeCodec::EncodeFloat32SlotDatum(spec, value);
+		}
+		case PhysicalType::FLOAT64:
+		{
+			double value = 0.0;
+			if (layout_col == nullptr)
+				elog(ERROR, "pg_yaap: float64 output slot %u missing row column",
+				     static_cast<unsigned>(col.chunk_slot));
+			std::memcpy(&value, row_ptr + offset, sizeof(value));
 			return PgEdgeCodec::EncodeDoubleSlotDatum(spec, value);
 		}
-		case ColumnDecodeKind::STRING_REF:
+		case PhysicalType::STRING:
 		{
-			if (layout_col == nullptr)
-				elog(ERROR, "pg_yaap: string output slot %u missing row column",
-				     static_cast<unsigned>(col.chunk_slot));
-			VecStringRef ref;
-			std::memcpy(&ref, row_ptr + layout_col->offset, sizeof(ref));
+			VecStringRef ref{};
+			std::memcpy(&ref, row_ptr + offset, sizeof(ref));
 			const char *ptr = VecStringRefDataPtr(ref,
 				tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 			return PgEdgeCodec::EncodeStringSlotDatum(spec, ptr, ref.len);
 		}
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-		{
-			const uint16_t offset = layout_col != nullptr ? layout_col->offset : layout_agg->offset;
-			const int16_t scale = layout_col != nullptr ? layout_col->numeric_scale : layout_agg->numeric_scale;
-			const bool is_wide = (layout_col != nullptr && layout_col->kind == TdcColumnKind::INT128) ||
-				(layout_agg != nullptr &&
-				 (layout_agg->kind == TdcAggKind::SUM_NUMERIC ||
-				  layout_agg->kind == TdcAggKind::AVG_NUMERIC ||
-				  layout_agg->kind == TdcAggKind::STDDEV_SAMP));
-			if (is_wide)
-			{
-				NumericWideInt value;
-				std::memcpy(&value, row_ptr + offset, sizeof(value));
-				return PgEdgeCodec::EncodeWide128SlotDatum(spec, value, scale);
-			}
-			int64_t value;
-			std::memcpy(&value, row_ptr + offset, sizeof(value));
-			return PgEdgeCodec::EncodeScaledInt64SlotDatum(spec, value, scale);
-		}
-		case ColumnDecodeKind::NONE:
-			elog(ERROR, "pg_yaap: output column decode_kind=NONE invalid for sink");
-			return (Datum) 0;
+		default:
+			break;
 	}
-	elog(ERROR, "pg_yaap: unknown decode_kind %u", static_cast<unsigned>(col.decode_kind));
+	elog(ERROR, "pg_yaap: unknown storage_phys %u", static_cast<unsigned>(col.storage_phys));
 	return (Datum) 0;
 }
 
@@ -345,11 +329,32 @@ CompareOutputKeyColumn(const TupleDataCollection *tdc,
 
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t va, vb;
+			std::memcpy(&va, a, sizeof(va));
+			std::memcpy(&vb, b, sizeof(vb));
+			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t va, vb;
+			std::memcpy(&va, a, sizeof(va));
+			std::memcpy(&vb, b, sizeof(vb));
+			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t va, vb;
 			std::memcpy(&va, a, sizeof(int32_t));
 			std::memcpy(&vb, b, sizeof(int32_t));
+			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t va, vb;
+			std::memcpy(&va, a, sizeof(va));
+			std::memcpy(&vb, b, sizeof(vb));
 			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
 		}
 		case TdcColumnKind::INT64:
@@ -366,12 +371,19 @@ CompareOutputKeyColumn(const TupleDataCollection *tdc,
 			std::memcpy(&vb, b, sizeof(NumericWideInt));
 			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float va, vb;
+			std::memcpy(&va, a, sizeof(va));
+			std::memcpy(&vb, b, sizeof(vb));
+			return ::yaap::core::kernels::CompareFloatPg(va, vb);
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double va, vb;
 			std::memcpy(&va, a, sizeof(double));
 			std::memcpy(&vb, b, sizeof(double));
-			return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+			return ::yaap::core::kernels::CompareDoublePg(va, vb);
 		}
 		case TdcColumnKind::STRING_REF:
 		{
@@ -434,7 +446,7 @@ CompareChunkRowToStoredRow(const OutputGlobalState &global,
 
 		const ColumnSchema &schema_col = global.input_schema->columns[key.col_idx];
 		const TdcColumnDesc &layout_col = global.layout->columns[key.col_idx];
-		const bool lhs_null = chunk.nulls[schema_col.chunk_slot][row_idx] != 0;
+		const bool lhs_null = chunk.is_null(schema_col.chunk_slot, row_idx);
 		const bool rhs_null = TupleDataLayoutColumnIsNull(global.layout, stored_row, key.col_idx);
 		if (lhs_null != rhs_null)
 			return lhs_null == key.nulls_first ? -1 : 1;
@@ -443,10 +455,34 @@ CompareChunkRowToStoredRow(const OutputGlobalState &global,
 		int cmp = 0;
 		switch (layout_col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				const uint8_t lhs = chunk.get_uint8(schema_col.chunk_slot, row_idx);
+				uint8_t rhs = 0;
+				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				const int16_t lhs = chunk.get_int16(schema_col.chunk_slot, row_idx);
+				int16_t rhs = 0;
+				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
 				const int32_t lhs = chunk.get_int32(schema_col.chunk_slot, row_idx);
 				int32_t rhs = 0;
+				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
+				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				const uint32_t lhs = chunk.get_uint32(schema_col.chunk_slot, row_idx);
+				uint32_t rhs = 0;
 				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
@@ -461,18 +497,26 @@ CompareChunkRowToStoredRow(const OutputGlobalState &global,
 			}
 			case TdcColumnKind::INT128:
 			{
-				const NumericWideInt lhs = chunk.get_wide128(schema_col.chunk_slot, row_idx);
+				const NumericWideInt lhs = chunk.get_int128(schema_col.chunk_slot, row_idx);
 				NumericWideInt rhs = 0;
 				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
 				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
+			{
+				const float lhs = chunk.get_float32(schema_col.chunk_slot, row_idx);
+				float rhs = 0;
+				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
+				cmp = ::yaap::core::kernels::CompareFloatPg(lhs, rhs);
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
 			{
 				const double lhs = chunk.get_double(schema_col.chunk_slot, row_idx);
 				double rhs = 0;
 				std::memcpy(&rhs, stored_row + layout_col.offset, sizeof(rhs));
-				cmp = (lhs < rhs) ? -1 : (lhs > rhs) ? 1 : 0;
+				cmp = ::yaap::core::kernels::CompareDoublePg(lhs, rhs);
 				break;
 			}
 			case TdcColumnKind::STRING_REF:

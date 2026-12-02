@@ -17,42 +17,34 @@ public:
 	static constexpr uint16_t kScratchSlotBase = kDataChunkMaxSlots;
 	static constexpr uint16_t kScratchSlotCount = 64;
 
-	enum class ScratchConstKind : uint8_t {
-		NONE = 0,
-		INT32 = 1,
-		INT64 = 2,
-		WIDE128 = 3,
-		DOUBLE = 4,
-		STRING = 5,
-	};
-
 	bool initialized = false;
 	bool current_input_drained = false;
 	MemoryContext scratch_mcxt = nullptr;
 	MemoryContext buf_mcxt = nullptr;
 	yaap::core::ExprProgram local_program;
 
+	uint8_t *scratch_u8[kScratchSlotCount]{};
+	int16_t *scratch_i16[kScratchSlotCount]{};
 	int32_t *scratch_i32[kScratchSlotCount]{};
+	uint32_t *scratch_u32[kScratchSlotCount]{};
 	int64_t *scratch_i64[kScratchSlotCount]{};
+	yaap::core::NumericWideInt *scratch_i128[kScratchSlotCount]{};
+	float *scratch_f32[kScratchSlotCount]{};
 	double *scratch_f64[kScratchSlotCount]{};
 	yaap::core::EvalStringRef *scratch_str[kScratchSlotCount]{};
-	uint8_t *scratch_nulls[kScratchSlotCount]{};
-	yaap::core::NumericWideInt *scratch_wide[kScratchSlotCount]{};
+	yaap::core::EvalValidityMask *scratch_validity[kScratchSlotCount]{};
 
 	uint64_t scratch_const_mask = 0;
-	uint64_t scratch_wide_mask = 0;
-	ScratchConstKind scratch_const_kind[kScratchSlotCount]{};
-	bool scratch_const_is_null[kScratchSlotCount]{};
-	int32_t scratch_const_i32[kScratchSlotCount]{};
-	int64_t scratch_const_i64[kScratchSlotCount]{};
-	yaap::core::NumericWideInt scratch_const_wide[kScratchSlotCount]{};
-	double scratch_const_f64[kScratchSlotCount]{};
-	yaap::core::EvalStringRef scratch_const_str[kScratchSlotCount]{};
+	VecConstantSlot scratch_const[kScratchSlotCount]{};
 
 	void ResetScratchEphemeralState() noexcept
 	{
 		scratch_const_mask = 0;
-		scratch_wide_mask = 0;
+		for (uint16_t i = 0; i < kScratchSlotCount; ++i)
+		{
+			if (scratch_validity[i] != nullptr)
+				scratch_validity[i]->set_all_valid();
+		}
 	}
 
 	~ProjectionOperatorState() override

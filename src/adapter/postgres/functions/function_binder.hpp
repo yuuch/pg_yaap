@@ -18,12 +18,12 @@ struct PgFuncBindingPayload {
 	uint32_t func_oid = 0;
 	uint32_t input_collid = 0;
 	PgColumnCodecSpec return_codec{};
-	uint8_t return_bank = 0; /* yaap::core::BatchVectorBank */
+	uint8_t return_phys = 0; /* yaap::core::PhysicalType */
 	uint8_t fn_strict = 1;
 	uint8_t provolatile = 0;
 	uint8_t n_args = 0;
 	PgColumnCodecSpec arg_codecs[yaap::core::kSigMaxInlineArgs]{};
-	uint8_t arg_banks[yaap::core::kSigMaxInlineArgs]{};
+	uint8_t arg_phys[yaap::core::kSigMaxInlineArgs]{};
 };
 
 static_assert(std::is_trivially_copyable_v<PgFuncBindingPayload>);

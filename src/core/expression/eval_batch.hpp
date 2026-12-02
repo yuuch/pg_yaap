@@ -2,6 +2,7 @@
 
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
+#include "util/validity_mask.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -62,50 +63,66 @@ public:
 
 	virtual EvalStringRef StoreStringBytes(const char *data, uint32_t len) = 0;
 	virtual const char *StringArenaData() const noexcept = 0;
+	virtual char *ReserveStringArena(uint32_t min_extra,
+									 uint32_t &out_offset,
+									 uint32_t &out_avail) = 0;
+	virtual void TruncateStringArena(uint32_t used_size) noexcept = 0;
 
+	virtual uint8_t *EnsureUInt8Slot(uint8_t slot) = 0;
+	virtual int16_t *EnsureInt16Slot(uint8_t slot) = 0;
 	virtual int32_t *EnsureInt32Slot(uint8_t slot) = 0;
+	virtual uint32_t *EnsureUInt32Slot(uint8_t slot) = 0;
 	virtual int64_t *EnsureInt64Slot(uint8_t slot) = 0;
+	virtual NumericWideInt *EnsureInt128Slot(uint8_t slot) = 0;
+	virtual float *EnsureFloat32Slot(uint8_t slot) = 0;
 	virtual double *EnsureDoubleSlot(uint8_t slot) = 0;
 	virtual EvalStringRef *EnsureStringSlot(uint8_t slot) = 0;
-	virtual uint8_t *EnsureNullsSlot(uint8_t slot) = 0;
+	virtual EvalValidityMask *EnsureValiditySlot(uint8_t slot) = 0;
 
+	virtual const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept = 0;
+	virtual const int16_t *TryInt16Slot(uint8_t slot) const noexcept = 0;
 	virtual const int32_t *TryInt32Slot(uint8_t slot) const noexcept = 0;
+	virtual const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept = 0;
 	virtual const int64_t *TryInt64Slot(uint8_t slot) const noexcept = 0;
+	virtual const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept = 0;
+	virtual const float *TryFloat32Slot(uint8_t slot) const noexcept = 0;
 	virtual const double *TryDoubleSlot(uint8_t slot) const noexcept = 0;
 	virtual const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept = 0;
-	virtual const uint8_t *TryNullsSlot(uint8_t slot) const noexcept = 0;
+	virtual const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept = 0;
 
 	virtual bool IsConstant(uint8_t slot) const noexcept = 0;
 	virtual void ClearConstant(uint8_t slot) = 0;
 	virtual void MaterializeConstant(uint8_t slot) = 0;
 	virtual bool ConstantIsNull(uint8_t slot) const noexcept = 0;
+	virtual PhysicalType ConstantBankType(uint8_t slot) const noexcept = 0;
+	virtual uint8_t ConstantUInt8(uint8_t slot) const noexcept = 0;
+	virtual int16_t ConstantInt16(uint8_t slot) const noexcept = 0;
 	virtual int32_t ConstantInt32(uint8_t slot) const noexcept = 0;
+	virtual uint32_t ConstantUInt32(uint8_t slot) const noexcept = 0;
 	virtual int64_t ConstantInt64(uint8_t slot) const noexcept = 0;
-	virtual bool ConstantIsWide128(uint8_t slot) const noexcept = 0;
-	virtual NumericWideInt ConstantWide128(uint8_t slot) const noexcept = 0;
+	virtual NumericWideInt ConstantInt128(uint8_t slot) const noexcept = 0;
+	virtual float ConstantFloat32(uint8_t slot) const noexcept = 0;
 	virtual double ConstantDouble(uint8_t slot) const noexcept = 0;
 	virtual EvalStringRef ConstantString(uint8_t slot) const noexcept = 0;
 
+	virtual void SetNullConstant(uint8_t slot, PhysicalType bank_type) = 0;
+	virtual void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null) = 0;
+	virtual void SetInt16Constant(uint8_t slot, int16_t val, bool is_null) = 0;
 	virtual void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) = 0;
+	virtual void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null) = 0;
 	virtual void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) = 0;
-	virtual void SetWide128Constant(uint8_t slot, NumericWideInt val, bool is_null) = 0;
+	virtual void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null) = 0;
+	virtual void SetFloat32Constant(uint8_t slot, float val, bool is_null) = 0;
 	virtual void SetDoubleConstant(uint8_t slot, double val, bool is_null) = 0;
 	virtual void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) = 0;
 	virtual void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) = 0;
 
-	virtual bool HasWide128(uint8_t slot) const noexcept = 0;
-	virtual void ClearWide128(uint8_t slot) = 0;
-	virtual NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) = 0;
-	virtual const NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept = 0;
-	virtual NumericWideInt GetWide128(uint8_t slot, uint16_t row) const = 0;
-	virtual void SetWide128(uint8_t slot, uint16_t row, NumericWideInt val) = 0;
-
-	virtual bool HasDictionary(uint8_t slot, BatchVectorBank bank) const noexcept = 0;
-	virtual uint8_t DictionarySourceSlot(uint8_t slot, BatchVectorBank bank) const noexcept = 0;
-	virtual const uint16_t *DictionaryIndices(uint8_t slot, BatchVectorBank bank) const noexcept = 0;
-	virtual void MaterializeDictionary(uint8_t slot, BatchVectorBank bank) = 0;
+	virtual bool HasDictionary(uint8_t slot) const noexcept = 0;
+	virtual uint8_t DictionarySourceSlot(uint8_t slot) const noexcept = 0;
+	virtual const uint16_t *DictionaryIndices(uint8_t slot) const noexcept = 0;
+	virtual void MaterializeDictionary(uint8_t slot) = 0;
 	virtual void SetDictionary(uint8_t slot,
-							   BatchVectorBank bank,
+							   PhysicalType bank_type,
 							   uint8_t source_slot,
 							   const uint16_t *indices,
 							   uint16_t logical_count) = 0;

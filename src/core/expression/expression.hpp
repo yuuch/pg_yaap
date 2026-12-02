@@ -152,8 +152,8 @@ public:
 	core::LogicalType logical_type = core::LogicalType::Invalid();
 	bool has_int64_value = false;
 	int64_t int64_value = 0;
-	bool has_wide128_value = false;
-	core::NumericWideInt wide128_value = 0;
+	bool has_int128_value = false;
+	core::NumericWideInt int128_value = 0;
 	bool has_float8_value = false;
 	double float8_value = 0.0;
 	bool has_raw_bytes = false;
@@ -172,8 +172,8 @@ public:
 		auto copy = std::make_unique<BoundConstantExpression>(value, is_null, logical_type);
 		copy->has_int64_value = has_int64_value;
 		copy->int64_value = int64_value;
-		copy->has_wide128_value = has_wide128_value;
-		copy->wide128_value = wide128_value;
+		copy->has_int128_value = has_int128_value;
+		copy->int128_value = int128_value;
 		copy->has_float8_value = has_float8_value;
 		copy->float8_value = float8_value;
 		copy->has_raw_bytes = has_raw_bytes;

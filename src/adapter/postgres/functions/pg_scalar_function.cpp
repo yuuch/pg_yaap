@@ -21,7 +21,7 @@ extern bool pg_yaap_trace_hooks;
 
 namespace yaap::adapter::postgres {
 
-using yaap::core::BatchVectorBank;
+using yaap::core::CanonicalBankType;
 using yaap::core::CoreErrorCode;
 using yaap::core::CoreEvalError;
 using yaap::core::EvalBatch;
@@ -33,6 +33,7 @@ using yaap::core::FunctionProperties;
 using yaap::core::FunctionSignature;
 using yaap::core::HostScalarFunction;
 using yaap::core::NumericWideInt;
+using yaap::core::PhysicalType;
 using yaap::core::SerializedExprStep;
 using yaap::core::StepOperand;
 using yaap::core::kSigMaxInlineArgs;
@@ -72,7 +73,7 @@ CanUseUnaryDictPeeling(const EvalCtx &ctx,
 	if (step.n_args != 1 || payload.provolatile != PROVOLATILE_IMMUTABLE)
 		return false;
 	const StepOperand &op = program.GetArg(step, 0);
-	return !arena.IsConstant(op.slot) && arena.HasDictionary(op.slot, op.bank);
+	return !arena.IsConstant(op.slot) && arena.HasDictionary(op.slot);
 }
 
 inline void
@@ -81,39 +82,65 @@ CopyDecodedOutRow(EvalBatchArena &arena,
 				  uint16_t src_row,
 				  uint16_t dst_row)
 {
-	uint8_t *nulls = arena.EnsureNullsSlot(dst.slot);
-	if (nulls[src_row] != 0)
+	auto *validity = arena.EnsureValiditySlot(dst.slot);
+	if (validity->row_is_null(src_row))
 	{
-		nulls[dst_row] = 1;
+		validity->set_null(dst_row);
 		return;
 	}
-	nulls[dst_row] = 0;
-	switch (dst.bank)
+	validity->set_valid(dst_row);
+	switch (dst.BankType())
 	{
-		case BatchVectorBank::INT32:
+		case PhysicalType::INT8:
+		{
+			uint8_t *col = arena.EnsureUInt8Slot(dst.slot);
+			col[dst_row] = col[src_row];
+			break;
+		}
+		case PhysicalType::INT16:
+		{
+			int16_t *col = arena.EnsureInt16Slot(dst.slot);
+			col[dst_row] = col[src_row];
+			break;
+		}
+		case PhysicalType::INT32:
 		{
 			int32_t *col = arena.EnsureInt32Slot(dst.slot);
 			col[dst_row] = col[src_row];
 			break;
 		}
-		case BatchVectorBank::INT64:
-			if (arena.HasWide128(dst.slot))
-			{
-				arena.SetWide128(dst.slot, dst_row, arena.GetWide128(dst.slot, src_row));
-			}
-			else
-			{
-				int64_t *col = arena.EnsureInt64Slot(dst.slot);
-				col[dst_row] = col[src_row];
-			}
+		case PhysicalType::UINT32:
+		{
+			uint32_t *col = arena.EnsureUInt32Slot(dst.slot);
+			col[dst_row] = col[src_row];
 			break;
-		case BatchVectorBank::DOUBLE:
+		}
+		case PhysicalType::INT64:
+		{
+			int64_t *col = arena.EnsureInt64Slot(dst.slot);
+			col[dst_row] = col[src_row];
+			break;
+		}
+		case PhysicalType::INT128:
+		{
+			NumericWideInt *col = arena.EnsureInt128Slot(dst.slot);
+			col[dst_row] = col[src_row];
+			break;
+		}
+		case PhysicalType::FLOAT32:
+		{
+			float *col = arena.EnsureFloat32Slot(dst.slot);
+			col[dst_row] = col[src_row];
+			break;
+		}
+		case PhysicalType::FLOAT64:
 		{
 			double *col = arena.EnsureDoubleSlot(dst.slot);
 			col[dst_row] = col[src_row];
 			break;
 		}
-		case BatchVectorBank::STRING:
+		case PhysicalType::STRING:
+		default:
 		{
 			EvalStringRef *col = arena.EnsureStringSlot(dst.slot);
 			col[dst_row] = col[src_row];
@@ -320,21 +347,19 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	}
 
 	arena->ClearConstant(step.out.slot);
-	if (step.out.bank == BatchVectorBank::INT64)
-		arena->ClearWide128(step.out.slot);
 
 	/* 2. Unary dictionary peeling for immutable functions */
 	if (CanUseUnaryDictPeeling(ctx, batch, *arena, step, program, payload_))
 	{
 		const StepOperand arg0 = program.GetArg(step, 0);
-		const uint8_t src_slot = arena->DictionarySourceSlot(arg0.slot, arg0.bank);
-		const uint16_t *sel = arena->DictionaryIndices(arg0.slot, arg0.bank);
+		const uint8_t src_slot = arena->DictionarySourceSlot(arg0.slot);
+		const uint16_t *sel = arena->DictionaryIndices(arg0.slot);
 		if (sel != nullptr && batch.physical_count <= 2048)
 		{
 			StepOperand src_op = arg0;
 			src_op.slot = src_slot;
-			const uint8_t *src_nulls = arena->EnsureNullsSlot(src_slot);
-			uint8_t *dst_nulls = arena->EnsureNullsSlot(step.out.slot);
+			const auto *src_validity = arena->TryValiditySlot(src_slot);
+			auto *dst_validity = arena->EnsureValiditySlot(step.out.slot);
 			const uint16_t count = batch.physical_count;
 			uint8_t evaluated[2048];
 			uint16_t first_out_row[2048];
@@ -349,10 +374,10 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 						CopyDecodedOutRow(*arena, step.out, first_out_row[d], row);
 						continue;
 					}
-					const bool arg_null = (src_nulls[d] != 0);
+					const bool arg_null = (src_validity != nullptr && src_validity->row_is_null(d));
 					if (payload_.fn_strict && arg_null)
 					{
-						dst_nulls[row] = 1;
+						dst_validity->set_null(row);
 					}
 					else
 					{
@@ -380,7 +405,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	StepOperand arg_ops[kSigMaxInlineArgs]{};
 	bool arg_const[kSigMaxInlineArgs]{};
 	bool arg_const_null[kSigMaxInlineArgs]{};
-	const uint8_t *arg_nulls[kSigMaxInlineArgs]{};
+	const ::yaap::core::EvalValidityMask *arg_validity[kSigMaxInlineArgs]{};
 
 	for (uint8_t a = 0; a < step.n_args; ++a)
 	{
@@ -392,9 +417,9 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 		}
 		else
 		{
-			if (arena->HasDictionary(arg_ops[a].slot, arg_ops[a].bank))
-				arena->MaterializeDictionary(arg_ops[a].slot, arg_ops[a].bank);
-			arg_nulls[a] = arena->EnsureNullsSlot(arg_ops[a].slot);
+			if (arena->HasDictionary(arg_ops[a].slot))
+				arena->MaterializeDictionary(arg_ops[a].slot);
+			arg_validity[a] = arena->TryValiditySlot(arg_ops[a].slot);
 		}
 	}
 
@@ -418,7 +443,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	if (active_count == 0)
 		return;
 
-	uint8_t *out_nulls = arena->EnsureNullsSlot(step.out.slot);
+	auto *out_validity = arena->EnsureValiditySlot(step.out.slot);
 	InvokePgWithGuard(ctx.host_scratch_context, [&]() {
 		for (uint16_t i = 0; i < active_count; ++i)
 		{
@@ -426,7 +451,9 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			bool strict_null = false;
 			for (uint8_t a = 0; a < step.n_args; ++a)
 			{
-				const bool is_null = arg_const[a] ? arg_const_null[a] : (arg_nulls[a][row] != 0);
+				const bool is_null = arg_const[a]
+					? arg_const_null[a]
+					: (arg_validity[a] != nullptr && arg_validity[a]->row_is_null(row));
 				fcinfo->args[a].isnull = is_null;
 				if (is_null)
 				{
@@ -445,7 +472,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			}
 			if (strict_null)
 			{
-				out_nulls[row] = 1;
+				out_validity->set_null(row);
 				continue;
 			}
 			fcinfo->isnull = false;

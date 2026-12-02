@@ -70,21 +70,9 @@ check_zero_matches \
   src/
 
 check_zero_matches \
-  "PostgreSQL *OID constants in src/executor/ must not spread beyond legacy files" \
+  "PostgreSQL *OID constants are not allowed in src/executor/" \
   "\b[A-Z][A-Z0-9_]*OID\b" \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/executor/engine/parallel/pipeline/yaap_opt_translator_nodes_scan_agg.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/yaap_opt_translator_nodes_join.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/yaap_opt_translator_exprs.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/yaap_opt_translator_filters.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/yaap_opt_translator_common.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/translator_layout.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/physical_seq_scan.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/physical_window.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/physical_order.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/physical_top_n.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/physical_hash_aggregate.cpp' \
-  --glob '!src/executor/engine/parallel/pipeline/tuple_data_ops.cpp' \
   src/executor/
 
 echo "OK: Engine Core and PostgreSQL Adapter layer boundaries are clean."

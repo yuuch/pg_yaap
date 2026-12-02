@@ -74,10 +74,10 @@ UnaryExecuteViews(EvalCtx &ctx,
 
 	if (in.is_const)
 	{
-		uint8_t *on = out.nulls;
+		EvalValidityMask *ov = out.validity;
 		if (in.is_const_null)
 		{
-			batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) { ov->set_null(row); });
 			return;
 		}
 		if (batch.ActiveCount(ctx) == 0)
@@ -86,7 +86,7 @@ UnaryExecuteViews(EvalCtx &ctx,
 		Out *op_ptr = out.data;
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = res;
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 		return;
 	}
@@ -96,7 +96,7 @@ UnaryExecuteViews(EvalCtx &ctx,
 		if (batch.IsDenseForArithmetic(ctx))
 		{
 			const uint16_t count = batch.physical_count;
-			PropagateUnaryNullsKnown(out.nulls, in.nulls, in.has_nulls, count);
+			PropagateUnaryNullsKnown(out.validity, in.validity, in.has_nulls, count);
 			if constexpr (std::is_same_v<In, Out>)
 			{
 				if (in.data == out.data)
@@ -111,23 +111,31 @@ UnaryExecuteViews(EvalCtx &ctx,
 	}
 
 	const In *ip = in.data;
-	const uint8_t *in_n = in.nulls;
+	const EvalValidityMask *in_v = in.validity;
 	Out *op_ptr = out.data;
-	uint8_t *on = out.nulls;
+	EvalValidityMask *ov = out.validity;
 	if constexpr (!Op::kCanThrow)
 	{
 		if (in.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				const bool is_n = in_v->row_is_null(row);
 				op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
-				on[row] = in_n[row];
+				ov->set_row_null(row, is_n);
+			});
+		}
+		else if (ctx.active_rows_override == nullptr)
+		{
+			ov->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
 			});
 		}
 		else
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
-				on[row] = 0;
+				ov->set_valid(row);
 			});
 		}
 		return;
@@ -135,20 +143,27 @@ UnaryExecuteViews(EvalCtx &ctx,
 	if (in.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_n[row] != 0)
+			if (in_v->row_is_null(row))
 			{
-				on[row] = 1;
+				ov->set_null(row);
 				return;
 			}
 			op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
-			on[row] = 0;
+			ov->set_valid(row);
+		});
+	}
+	else if (ctx.active_rows_override == nullptr)
+	{
+		ov->set_all_valid();
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
 		});
 	}
 	else
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 	}
 }
@@ -195,10 +210,10 @@ UnaryExecuteChecked(EvalCtx &ctx,
 
 	if (in.is_const)
 	{
-		uint8_t *on = out.nulls;
+		EvalValidityMask *ov = out.validity;
 		if (in.is_const_null)
 		{
-			batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) { ov->set_null(row); });
 			return;
 		}
 		if (batch.ActiveCount(ctx) > 0 && YAAP_UNLIKELY(Op::WillOverflow(in.const_val, args...)))
@@ -207,7 +222,7 @@ UnaryExecuteChecked(EvalCtx &ctx,
 		Out *op_ptr = out.data;
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			op_ptr[row] = res;
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 		return;
 	}
@@ -220,7 +235,7 @@ UnaryExecuteChecked(EvalCtx &ctx,
 			const uint8_t any_ov = detail::ScanDenseUnaryOverflow<Op, In>(in.data, count);
 			if (YAAP_LIKELY(any_ov == 0))
 			{
-				PropagateUnaryNullsKnown(out.nulls, in.nulls, in.has_nulls, count);
+				PropagateUnaryNullsKnown(out.validity, in.validity, in.has_nulls, count);
 				if constexpr (std::is_same_v<In, Out>)
 				{
 					if (in.data == out.data)
@@ -236,22 +251,32 @@ UnaryExecuteChecked(EvalCtx &ctx,
 	}
 
 	const In *ip = in.data;
-	const uint8_t *in_n = in.nulls;
+	const EvalValidityMask *in_v = in.validity;
 	Out *op_ptr = out.data;
-	uint8_t *on = out.nulls;
+	EvalValidityMask *ov = out.validity;
 	if (in.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_n[row] != 0)
+			if (in_v->row_is_null(row))
 			{
-				on[row] = 1;
+				ov->set_null(row);
 				return;
 			}
 			const In v = ip[row];
 			if (YAAP_UNLIKELY(Op::WillOverflow(v, args...)))
 				Op::ThrowOverflow();
 			op_ptr[row] = static_cast<Out>(Op::ApplyUnchecked(v, args...));
-			on[row] = 0;
+			ov->set_valid(row);
+		});
+	}
+	else if (ctx.active_rows_override == nullptr)
+	{
+		ov->set_all_valid();
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			const In v = ip[row];
+			if (YAAP_UNLIKELY(Op::WillOverflow(v, args...)))
+				Op::ThrowOverflow();
+			op_ptr[row] = static_cast<Out>(Op::ApplyUnchecked(v, args...));
 		});
 	}
 	else
@@ -261,7 +286,7 @@ UnaryExecuteChecked(EvalCtx &ctx,
 			if (YAAP_UNLIKELY(Op::WillOverflow(v, args...)))
 				Op::ThrowOverflow();
 			op_ptr[row] = static_cast<Out>(Op::ApplyUnchecked(v, args...));
-			on[row] = 0;
+			ov->set_valid(row);
 		});
 	}
 }

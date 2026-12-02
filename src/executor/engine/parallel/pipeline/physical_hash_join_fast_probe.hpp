@@ -14,11 +14,23 @@ namespace pipeline {
 struct HashJoinResolvedOutputColumn {
 	HashJoinOutputSide side = HashJoinOutputSide::LEFT;
 	uint8_t input_chunk_slot = 0;
-	ColumnDecodeKind decode_kind = ColumnDecodeKind::NONE;
+	yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
 	uint8_t output_chunk_slot = 0;
+	uint8_t flags = kHashJoinOutFlagNone;
 	uint16_t right_col_idx = UINT16_MAX;
 	const TdcColumnDesc *right_col = nullptr;
 	const TupleDataLayout *right_layout = nullptr;
+
+	constexpr bool is_valid() const noexcept
+	{
+		return (flags & kHashJoinOutFlagValid) != 0;
+	}
+	constexpr bool is_decimal() const noexcept
+	{
+		return (storage_phys == yaap::core::PhysicalType::INT64 ||
+				storage_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kHashJoinOutFlagDecimal) != 0;
+	}
 };
 
 struct HashJoinFastProbeState {

@@ -15,6 +15,7 @@
  * value — so we keep both consistently width-bound.
  */
 
+#include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "tuple_data_ops.hpp"
 #include "tuple_data_layout.hpp"
 #include "parallel/pipeline/types.hpp"
@@ -22,9 +23,7 @@
 
 extern "C" {
 #include "postgres.h"
-#include "catalog/pg_collation_d.h"
 #include "utils/elog.h"
-#include "utils/varlena.h"
 }
 
 #include <cstring>
@@ -109,6 +108,121 @@ HashWideIntValue(NumericWideInt value)
 	return Mix64(WideIntLow64(value) ^ Mix64(static_cast<uint64_t>(WideIntHigh64(value))));
 }
 
+static inline uint64_t
+HashFloat32CanonicalBits(float f) noexcept
+{
+	if (std::isnan(f))
+		return UINT64_C(0x7fc00000);
+	uint32_t bits = 0;
+	std::memcpy(&bits, &f, sizeof(bits));
+	if ((bits & 0x7FFFFFFFu) == 0u)
+		return 0u;
+	return static_cast<uint64_t>(bits);
+}
+
+static inline uint64_t
+HashFloat64CanonicalBits(double d) noexcept
+{
+	if (std::isnan(d))
+		return UINT64_C(0x7ff8000000000000);
+	uint64_t bits = 0;
+	std::memcpy(&bits, &d, sizeof(bits));
+	if ((bits & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u)
+		return 0u;
+	return bits;
+}
+
+static inline bool
+Float32EqualPg(float a, float b) noexcept
+{
+	return (std::isnan(a) && std::isnan(b)) || a == b;
+}
+
+static inline bool
+Float64EqualPg(double a, double b) noexcept
+{
+	return (std::isnan(a) && std::isnan(b)) || a == b;
+}
+
+static inline int64_t
+ReadChunkSignedInt64(const PipelineChunk &chunk,
+                     uint16_t slot,
+                     uint16_t row_idx,
+                     yaap::core::PhysicalType phys) noexcept
+{
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case yaap::core::PhysicalType::INT8:
+			return static_cast<int64_t>(chunk.get_uint8(static_cast<uint8_t>(slot), row_idx));
+		case yaap::core::PhysicalType::INT16:
+			return static_cast<int64_t>(chunk.get_int16(static_cast<uint8_t>(slot), row_idx));
+		case yaap::core::PhysicalType::INT32:
+			return static_cast<int64_t>(chunk.get_int32(static_cast<uint8_t>(slot), row_idx));
+		case yaap::core::PhysicalType::UINT32:
+			return static_cast<int64_t>(chunk.get_uint32(static_cast<uint8_t>(slot), row_idx));
+		case yaap::core::PhysicalType::INT64:
+		default:
+			return chunk.get_int64(static_cast<uint8_t>(slot), row_idx);
+	}
+}
+
+static inline NumericWideInt
+ReadChunkWideInt(const PipelineChunk &chunk,
+                 uint16_t slot,
+                 uint16_t row_idx,
+                 yaap::core::PhysicalType phys) noexcept
+{
+	if (yaap::core::CanonicalBankType(phys) == yaap::core::PhysicalType::INT128)
+		return chunk.get_int128(static_cast<uint8_t>(slot), row_idx);
+	return WideIntFromInt64(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
+}
+
+static inline void
+WriteChunkFromSignedInt64(PipelineChunk &chunk,
+                           uint16_t slot,
+                           uint16_t row_idx,
+                           yaap::core::PhysicalType phys,
+                           int64_t val)
+{
+	const uint8_t s = static_cast<uint8_t>(slot);
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case yaap::core::PhysicalType::INT8:
+			chunk.uint8_columns[s][row_idx] = static_cast<uint8_t>(val);
+			break;
+		case yaap::core::PhysicalType::INT16:
+			chunk.int16_columns[s][row_idx] = static_cast<int16_t>(val);
+			break;
+		case yaap::core::PhysicalType::INT32:
+			chunk.int32_columns[s][row_idx] = static_cast<int32_t>(val);
+			break;
+		case yaap::core::PhysicalType::UINT32:
+			chunk.uint32_columns[s][row_idx] = static_cast<uint32_t>(val);
+			break;
+		case yaap::core::PhysicalType::INT64:
+		default:
+			chunk.int64_columns[s][row_idx] = val;
+			break;
+	}
+}
+
+static inline void
+UpdateWideMinMaxAgg(uint8_t *row_ptr, uint16_t offset, NumericWideInt val, bool is_max) noexcept
+{
+	int64_t has_val = 0;
+	std::memcpy(&has_val, row_ptr + offset + 16, sizeof(has_val));
+	if (has_val == 0)
+	{
+		std::memcpy(row_ptr + offset, &val, sizeof(val));
+		has_val = 1;
+		std::memcpy(row_ptr + offset + 16, &has_val, sizeof(has_val));
+		return;
+	}
+	const NumericWideInt cur = ReadWide128At(row_ptr, offset);
+	if (is_max ? (val > cur) : (val < cur))
+		std::memcpy(row_ptr + offset, &val, sizeof(val));
+}
+
 static inline bool
 TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 {
@@ -116,7 +230,10 @@ TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 		return true;
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		if (layout->aggregates[a].kind == TdcAggKind::STDDEV_SAMP)
+		const TdcAggKind k = layout->aggregates[a].kind;
+		if (k == TdcAggKind::STDDEV_SAMP ||
+			k == TdcAggKind::MIN_INT128 ||
+			k == TdcAggKind::MAX_INT128)
 			return true;
 	}
 	return false;
@@ -187,6 +304,18 @@ LayoutHasStringColumns(const TupleDataLayout *layout)
 	return false;
 }
 
+static inline bool
+LayoutHasFloatColumns(const TupleDataLayout *layout)
+{
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		if (layout->columns[i].kind == TdcColumnKind::FLOAT32 ||
+			layout->columns[i].kind == TdcColumnKind::FLOAT64)
+			return true;
+	}
+	return false;
+}
+
 static inline uint16_t
 LayoutGroupRegionWidth(const TupleDataLayout *layout)
 {
@@ -211,11 +340,7 @@ struct AggDelta
 static inline int
 CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen)
 {
-	const char *sa = a != nullptr ? a : "";
-	const char *sb = b != nullptr ? b : "";
-	return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
-					  const_cast<char *>(sb), static_cast<int>(blen),
-					  DEFAULT_COLLATION_OID);
+	return yaap::adapter::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
 }
 
 static inline bool
@@ -286,23 +411,23 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 		{
 			case TdcAggKind::SUM_INT64:
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
-				delta.values[a] += chunk.get_int64(agg.src_col_idx, row_idx);
+				delta.values[a] += ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 				delta.counts[a] += 1;
 				break;
 			case TdcAggKind::SUM_NUMERIC:
 			{
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
-				if (chunk.has_wide128(agg.src_col_idx))
+				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
 				{
-					AddWide128At(delta.row_ptr, agg.offset, chunk.get_wide128(agg.src_col_idx, row_idx));
+					AddWide128At(delta.row_ptr, agg.offset, chunk.get_int128(agg.src_col_idx, row_idx));
 					delta.counts[a] += 1;
 					break;
 				}
-				const int64_t val = chunk.get_int64(agg.src_col_idx, row_idx);
+				const int64_t val = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 				int64_t next = 0;
 				if (__builtin_add_overflow(delta.values[a], val, &next))
 				{
@@ -320,21 +445,21 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] == 0)
+				if (!chunk.is_null(agg.src_col_idx, row_idx))
 					delta.values[a] += 1;
 				break;
 			case TdcAggKind::AVG_NUMERIC:
 			{
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
-				if (chunk.has_wide128(agg.src_col_idx))
+				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
 				{
-					AddWide128At(delta.row_ptr, agg.offset, chunk.get_wide128(agg.src_col_idx, row_idx));
+					AddWide128At(delta.row_ptr, agg.offset, chunk.get_int128(agg.src_col_idx, row_idx));
 					delta.counts[a] += 1;
 					break;
 				}
-				const int64_t val = chunk.get_int64(agg.src_col_idx, row_idx);
+				const int64_t val = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 				int64_t next = 0;
 				if (__builtin_add_overflow(delta.values[a], val, &next))
 				{
@@ -350,9 +475,9 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_NUMERIC:
 			{
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
-				const int64_t value = chunk.get_int64(agg.src_col_idx, row_idx);
+				const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 				if (delta.counts[a] == 0 || value < delta.values[a])
 					delta.values[a] = value;
 				delta.counts[a] = 1;
@@ -362,14 +487,16 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MAX_NUMERIC:
 			{
 				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+				if (chunk.is_null(agg.src_col_idx, row_idx))
 					break;
-				const int64_t value = chunk.get_int64(agg.src_col_idx, row_idx);
+				const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 				if (delta.counts[a] == 0 || value > delta.values[a])
 					delta.values[a] = value;
 				delta.counts[a] = 1;
 				break;
 			}
+			case TdcAggKind::MIN_INT128:
+			case TdcAggKind::MAX_INT128:
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
@@ -430,6 +557,8 @@ ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 						std::memcpy(delta.row_ptr + agg.offset, &delta.values[a], sizeof(int64_t));
 				}
 				break;
+			case TdcAggKind::MIN_INT128:
+			case TdcAggKind::MAX_INT128:
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
@@ -550,56 +679,77 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 			continue;
 		}
 
-			switch (col.kind)
+		switch (col.kind)
+		{
+			case TdcColumnKind::UINT8:
 			{
-				case TdcColumnKind::INT32:
+				uint8_t v = chunk.get_uint8(col.src_col_idx, row_idx);
+				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t v = chunk.get_int16(col.src_col_idx, row_idx);
+				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::INT32:
 			{
 				int32_t v = chunk.get_int32(col.src_col_idx, row_idx);
 				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
 				break;
 			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t v = chunk.get_uint32(col.src_col_idx, row_idx);
+				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
+				break;
+			}
 			case TdcColumnKind::INT64:
 			{
-				int64_t v = unlikely(chunk.has_wide128(col.src_col_idx))
-					? WideIntToInt64Checked(chunk.get_wide128(col.src_col_idx, row_idx),
-						"int64 row store scatter")
-					: chunk.get_int64(col.src_col_idx, row_idx);
+				int64_t v = chunk.get_int64(col.src_col_idx, row_idx);
 				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
 				break;
 			}
 			case TdcColumnKind::INT128:
 			{
-				NumericWideInt v = chunk.get_wide128(col.src_col_idx, row_idx);
+				NumericWideInt v = chunk.get_int128(col.src_col_idx, row_idx);
 				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
 				break;
 			}
-				case TdcColumnKind::DOUBLE:
-				{
-					double v = chunk.get_double(col.src_col_idx, row_idx);
-					std::memcpy(row_ptr + col.offset, &v, sizeof(v));
-					break;
-				}
-				case TdcColumnKind::STRING_REF:
-				{
-					const VecStringRef src = chunk.get_string_ref(col.src_col_idx, row_idx);
-					const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
-					VecStringRef dst;
-					if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
-						!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-						elog(ERROR,
-							"pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u offset=%u inline=%d arena=%zu heap_used=%u heap_capacity=%u)",
-							static_cast<unsigned>(col.src_col_idx),
-							static_cast<unsigned>(row_idx),
-							src.len,
-							src.offset,
-							VecStringRefIsInline(src) ? 1 : 0,
-							chunk.string_arena.size(),
-							tdc != nullptr ? pg_atomic_read_u32(&tdc->heap_used) : 0,
-							tdc != nullptr ? tdc->heap_capacity : 0);
-					std::memcpy(row_ptr + col.offset, &dst, sizeof(dst));
-					break;
-				}
+			case TdcColumnKind::FLOAT32:
+			{
+				float v = chunk.get_float32(col.src_col_idx, row_idx);
+				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
+				break;
 			}
+			case TdcColumnKind::FLOAT64:
+			{
+				double v = chunk.get_double(col.src_col_idx, row_idx);
+				std::memcpy(row_ptr + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::STRING_REF:
+			{
+				const VecStringRef src = chunk.get_string_ref(col.src_col_idx, row_idx);
+				const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
+				VecStringRef dst;
+				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
+					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
+					elog(ERROR,
+						"pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u offset=%u inline=%d arena=%zu heap_used=%u heap_capacity=%u)",
+						static_cast<unsigned>(col.src_col_idx),
+						static_cast<unsigned>(row_idx),
+						src.len,
+						src.offset,
+						VecStringRefIsInline(src) ? 1 : 0,
+						chunk.string_arena.size(),
+						tdc != nullptr ? pg_atomic_read_u32(&tdc->heap_used) : 0,
+						tdc != nullptr ? tdc->heap_capacity : 0);
+				std::memcpy(row_ptr + col.offset, &dst, sizeof(dst));
+				break;
+			}
+		}
 	}
 	if (layout->validity_width > 0)
 	{
@@ -658,7 +808,7 @@ Scatter(const TupleDataLayout *layout,
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		const TdcAggregateDesc &agg = layout->aggregates[a];
-		const bool is_null = chunk.nulls[agg_chunk_base + a][row_idx] != 0;
+		const bool is_null = chunk.is_null(agg_chunk_base + a, row_idx);
 		if (agg.kind == TdcAggKind::SUM_INT64)
 		{
 			const int64_t v = is_null ? 0 : chunk.get_int64(agg_chunk_base + a, row_idx);
@@ -668,14 +818,14 @@ Scatter(const TupleDataLayout *layout,
 		}
 		else if (agg.kind == TdcAggKind::SUM_NUMERIC)
 		{
-			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_wide128(agg_chunk_base + a, row_idx);
+			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_int128(agg_chunk_base + a, row_idx);
 			const int64_t cnt = is_null ? 0 : 1;
 			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
 			std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(cnt));
 		}
 		else if (agg.kind == TdcAggKind::AVG_NUMERIC)
 		{
-			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_wide128(agg_chunk_base + a, row_idx);
+			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_int128(agg_chunk_base + a, row_idx);
 			const int64_t cnt = is_null ? 0 : 1;
 			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
 			std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(cnt));
@@ -683,11 +833,32 @@ Scatter(const TupleDataLayout *layout,
 		else if (agg.kind == TdcAggKind::STDDEV_SAMP)
 		{
 			const int64_t cnt = is_null ? 0 : 1;
-			const double mean = is_null ? 0.0 : static_cast<double>(chunk.get_wide128(agg_chunk_base + a, row_idx));
+			const double mean = is_null ? 0.0 : static_cast<double>(chunk.get_int128(agg_chunk_base + a, row_idx));
 			const double m2 = 0.0;
 			std::memcpy(row_ptr + agg.offset, &cnt, sizeof(cnt));
 			std::memcpy(row_ptr + agg.offset + 8, &mean, sizeof(mean));
 			std::memcpy(row_ptr + agg.offset + 16, &m2, sizeof(m2));
+		}
+		else if (agg.kind == TdcAggKind::MIN_INT128 || agg.kind == TdcAggKind::MAX_INT128)
+		{
+			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_int128(agg_chunk_base + a, row_idx);
+			const int64_t has_val = is_null ? 0 : 1;
+			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
+			std::memcpy(row_ptr + agg.offset + 16, &has_val, sizeof(has_val));
+		}
+		else if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
+		{
+			const int64_t v = is_null
+				? (agg.kind == TdcAggKind::MIN_INT64 ? INT64_MAX : INT64_MIN)
+				: ReadChunkSignedInt64(chunk, agg_chunk_base + a, row_idx, agg.output_phys);
+			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
+		}
+		else if (agg.kind == TdcAggKind::MIN_NUMERIC || agg.kind == TdcAggKind::MAX_NUMERIC)
+		{
+			const int64_t v = is_null
+				? (agg.kind == TdcAggKind::MIN_NUMERIC ? INT64_MAX : INT64_MIN)
+				: chunk.get_int64(agg_chunk_base + a, row_idx);
+			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
 		}
 		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
 		{
@@ -725,26 +896,51 @@ GatherImpl(const TupleDataLayout *layout,
 		Assert(dst_col < kDataChunkMaxSlots);
 		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 		{
-			chunk.nulls[dst_col][row_idx] = 1;
+			chunk.set_null(dst_col, row_idx);
 			switch (col.kind)
 			{
-				case TdcColumnKind::INT32: chunk.int32_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT64: chunk.int64_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT128: chunk.set_wide128(dst_col, row_idx, WideIntFromInt64(0)); break;
-				case TdcColumnKind::DOUBLE: chunk.double_columns[dst_col][row_idx] = 0.0; break;
+				case TdcColumnKind::UINT8:      chunk.uint8_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT16:      chunk.int16_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT32:      chunk.int32_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::UINT32:     chunk.uint32_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT64:      chunk.int64_columns[dst_col][row_idx] = 0; break;
+				case TdcColumnKind::INT128:     chunk.int128_columns[dst_col][row_idx] = WideIntFromInt64(0); break;
+				case TdcColumnKind::FLOAT32:    chunk.float32_columns[dst_col][row_idx] = 0.0f; break;
+				case TdcColumnKind::FLOAT64:    chunk.double_columns[dst_col][row_idx] = 0.0; break;
 				case TdcColumnKind::STRING_REF: chunk.string_columns[dst_col][row_idx] = VecStringRef{0, 0, 0}; break;
 			}
 			continue;
 		}
-		chunk.nulls[dst_col][row_idx] = 0;
+		chunk.set_valid(dst_col, row_idx);
 
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				uint8_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				chunk.uint8_columns[dst_col][row_idx] = v;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				chunk.int16_columns[dst_col][row_idx] = v;
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
 				int32_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
 				chunk.int32_columns[dst_col][row_idx] = v;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				chunk.uint32_columns[dst_col][row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT64:
@@ -758,10 +954,17 @@ GatherImpl(const TupleDataLayout *layout,
 			{
 				NumericWideInt v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.set_wide128(dst_col, row_idx, v);
+				chunk.int128_columns[dst_col][row_idx] = v;
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
+			{
+				float v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				chunk.float32_columns[dst_col][row_idx] = v;
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
 			{
 				double v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
@@ -796,12 +999,12 @@ GatherImpl(const TupleDataLayout *layout,
 			if (count != 0)
 			{
 				chunk.int64_columns[out_col][row_idx] = sum;
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
 				chunk.int64_columns[out_col][row_idx] = 0;
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.set_null(out_col, row_idx);
 			}
 			continue;
 		}
@@ -811,13 +1014,13 @@ GatherImpl(const TupleDataLayout *layout,
 			const int64_t count = ReadInt64At(row_ptr, agg.offset + 16);
 			if (count != 0)
 			{
-				chunk.set_wide128(out_col, row_idx, sum);
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.int128_columns[out_col][row_idx] = sum;
+				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.set_null(out_col, row_idx);
 			}
 			continue;
 		}
@@ -830,13 +1033,13 @@ GatherImpl(const TupleDataLayout *layout,
 				const NumericWideInt scale = WideIntFromInt64(kAvgNumericScaleFactor);
 				const NumericWideInt cnt = WideIntFromInt64(count);
 				const NumericWideInt widened = (sum / cnt) * scale + ((sum % cnt) * scale) / cnt;
-				chunk.set_wide128(out_col, row_idx, widened);
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.int128_columns[out_col][row_idx] = widened;
+				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.set_null(out_col, row_idx);
 			}
 			continue;
 		}
@@ -852,43 +1055,88 @@ GatherImpl(const TupleDataLayout *layout,
 				const double stddev = std::sqrt(var);
 				const double scaled_val = stddev * static_cast<double>(kAvgNumericScaleFactor);
 				const NumericWideInt widened = static_cast<NumericWideInt>(scaled_val + 0.5);
-				chunk.set_wide128(out_col, row_idx, widened);
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.int128_columns[out_col][row_idx] = widened;
+				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.set_wide128(out_col, row_idx, WideIntFromInt64(0));
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.set_null(out_col, row_idx);
 			}
 			continue;
 		}
-		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
+		if (agg.kind == TdcAggKind::MIN_INT128 || agg.kind == TdcAggKind::MAX_INT128)
+		{
+			const int64_t has_val = ReadInt64At(row_ptr, agg.offset + 16);
+			if (has_val != 0)
+			{
+				chunk.int128_columns[out_col][row_idx] = ReadWide128At(row_ptr, agg.offset);
+				chunk.set_valid(out_col, row_idx);
+			}
+			else
+			{
+				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.set_null(out_col, row_idx);
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MIN_INT64)
+		{
+			const int64_t v = ReadInt64At(row_ptr, agg.offset);
+			if (v == INT64_MAX)
+			{
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, 0);
+				chunk.set_null(out_col, row_idx);
+			}
+			else
+			{
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, v);
+				chunk.set_valid(out_col, row_idx);
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MAX_INT64)
+		{
+			const int64_t v = ReadInt64At(row_ptr, agg.offset);
+			if (v == INT64_MIN)
+			{
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, 0);
+				chunk.set_null(out_col, row_idx);
+			}
+			else
+			{
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, v);
+				chunk.set_valid(out_col, row_idx);
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MIN_NUMERIC)
 		{
 			const int64_t v = ReadInt64At(row_ptr, agg.offset);
 			if (v == INT64_MAX)
 			{
 				chunk.int64_columns[out_col][row_idx] = 0;
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
 				chunk.int64_columns[out_col][row_idx] = v;
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
 		}
-		if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
+		if (agg.kind == TdcAggKind::MAX_NUMERIC)
 		{
 			const int64_t v = ReadInt64At(row_ptr, agg.offset);
 			if (v == INT64_MIN)
 			{
 				chunk.int64_columns[out_col][row_idx] = 0;
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
 				chunk.int64_columns[out_col][row_idx] = v;
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
 		}
@@ -899,7 +1147,7 @@ GatherImpl(const TupleDataLayout *layout,
 			if (IsUninitializedStringAgg(ref))
 			{
 				chunk.string_columns[out_col][row_idx] = VecStringRef{0, 0, 0};
-				chunk.nulls[out_col][row_idx] = 1;
+				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
@@ -909,7 +1157,7 @@ GatherImpl(const TupleDataLayout *layout,
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
 				chunk.string_columns[out_col][row_idx] =
 					chunk.store_string_bytes(ptr, ref.len);
-				chunk.nulls[out_col][row_idx] = 0;
+				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
 		}
@@ -917,7 +1165,7 @@ GatherImpl(const TupleDataLayout *layout,
 		int64_t v;
 		std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
 		chunk.int64_columns[out_col][row_idx] = v;
-		chunk.nulls[out_col][row_idx] = 0;
+		chunk.set_valid(out_col, row_idx);
 	}
 }
 
@@ -956,12 +1204,18 @@ HashGroup(const TupleDataLayout *layout,
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+				return HashSingleGroupInt64Value(static_cast<int64_t>(chunk.get_uint8(col.src_col_idx, row_idx)));
+			case TdcColumnKind::INT16:
+				return HashSingleGroupInt32Value(static_cast<int32_t>(static_cast<uint16_t>(chunk.get_int16(col.src_col_idx, row_idx))));
 			case TdcColumnKind::INT32:
 				return HashSingleGroupInt32Value(chunk.get_int32(col.src_col_idx, row_idx));
+			case TdcColumnKind::UINT32:
+				return HashSingleGroupInt32Value(static_cast<int32_t>(chunk.get_uint32(col.src_col_idx, row_idx)));
 			case TdcColumnKind::INT64:
 				return HashSingleGroupInt64Value(chunk.get_int64(col.src_col_idx, row_idx));
 			case TdcColumnKind::INT128:
-				return HashSingleGroupInt64Value(static_cast<int64_t>(HashWideIntValue(chunk.get_wide128(col.src_col_idx, row_idx))));
+				return HashSingleGroupInt64Value(static_cast<int64_t>(HashWideIntValue(chunk.get_int128(col.src_col_idx, row_idx))));
 			default:
 				break;
 		}
@@ -983,27 +1237,30 @@ HashGroup(const TupleDataLayout *layout,
 		{
 			switch (col.kind)
 			{
+				case TdcColumnKind::UINT8:
+					value = static_cast<uint64_t>(chunk.get_uint8(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::INT16:
+					value = static_cast<uint16_t>(chunk.get_int16(col.src_col_idx, row_idx));
+					break;
 				case TdcColumnKind::INT32:
-			{
-				value = static_cast<uint32_t>(chunk.get_int32(col.src_col_idx, row_idx));
-				break;
-			}
-			case TdcColumnKind::INT64:
-			{
-				value = static_cast<uint64_t>(chunk.get_int64(col.src_col_idx, row_idx));
-				break;
-			}
-			case TdcColumnKind::INT128:
-			{
-				value = HashWideIntValue(chunk.get_wide128(col.src_col_idx, row_idx));
-				break;
-			}
-			case TdcColumnKind::DOUBLE:
-			{
-				double v = chunk.get_double(col.src_col_idx, row_idx);
-				std::memcpy(&value, &v, sizeof(value));
-				break;
-			}
+					value = static_cast<uint32_t>(chunk.get_int32(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::UINT32:
+					value = static_cast<uint64_t>(chunk.get_uint32(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::INT64:
+					value = static_cast<uint64_t>(chunk.get_int64(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::INT128:
+					value = HashWideIntValue(chunk.get_int128(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::FLOAT32:
+					value = HashFloat32CanonicalBits(chunk.get_float32(col.src_col_idx, row_idx));
+					break;
+				case TdcColumnKind::FLOAT64:
+					value = HashFloat64CanonicalBits(chunk.get_double(col.src_col_idx, row_idx));
+					break;
 				case TdcColumnKind::STRING_REF:
 				{
 					const VecStringRef ref = chunk.get_string_ref(col.src_col_idx, row_idx);
@@ -1069,11 +1326,11 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col0 = layout->columns[0];
 		const uint8_t s0 = static_cast<uint8_t>(col0.src_col_idx);
-		if (col0.kind == TdcColumnKind::INT32 || col0.kind == TdcColumnKind::INT64)
+		if (col0.kind == TdcColumnKind::INT32 || col0.kind == TdcColumnKind::INT64 ||
+			col0.kind == TdcColumnKind::UINT32 || col0.kind == TdcColumnKind::INT16 ||
+			col0.kind == TdcColumnKind::UINT8)
 		{
-			const VecPhysicalType ptype =
-				(col0.kind == TdcColumnKind::INT32) ? VecPhysicalType::INT32 : VecPhysicalType::INT64;
-			const ColumnVectorView v0 = chunk.vector_view(s0, ptype);
+			const ColumnVectorView v0 = chunk.vector_view(s0, TdcKindToPhysicalType(col0.kind));
 			const bool has_nulls = check_nulls && chunk.column_has_nulls(s0, chunk.count);
 			if (v0.encoding == VecEncodingKind::FLAT && v0.flat_data != nullptr && !has_nulls)
 			{
@@ -1081,29 +1338,41 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict data = static_cast<const int32_t *>(v0.flat_data);
 					if (dense)
-					{
-						for (uint16_t r = 0; r < logical_n; ++r)
-							out_hashes[r] = HashSingleGroupInt32Value(data[r]);
-					}
+						for (uint16_t r = 0; r < logical_n; ++r) out_hashes[r] = HashSingleGroupInt32Value(data[r]);
 					else
-					{
-						for (uint16_t s = 0; s < logical_n; ++s)
-							out_hashes[s] = HashSingleGroupInt32Value(data[sel[s]]);
-					}
+						for (uint16_t s = 0; s < logical_n; ++s) out_hashes[s] = HashSingleGroupInt32Value(data[sel[s]]);
+				}
+				else if (col0.kind == TdcColumnKind::UINT32)
+				{
+					const auto *__restrict data = static_cast<const uint32_t *>(v0.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r) out_hashes[r] = HashSingleGroupInt32Value(static_cast<int32_t>(data[r]));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s) out_hashes[s] = HashSingleGroupInt32Value(static_cast<int32_t>(data[sel[s]]));
+				}
+				else if (col0.kind == TdcColumnKind::INT16)
+				{
+					const auto *__restrict data = static_cast<const int16_t *>(v0.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r) out_hashes[r] = HashSingleGroupInt32Value(static_cast<int32_t>(static_cast<uint16_t>(data[r])));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s) out_hashes[s] = HashSingleGroupInt32Value(static_cast<int32_t>(static_cast<uint16_t>(data[sel[s]])));
+				}
+				else if (col0.kind == TdcColumnKind::UINT8)
+				{
+					const auto *__restrict data = static_cast<const uint8_t *>(v0.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r) out_hashes[r] = HashSingleGroupInt64Value(static_cast<int64_t>(data[r]));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s) out_hashes[s] = HashSingleGroupInt64Value(static_cast<int64_t>(data[sel[s]]));
 				}
 				else
 				{
 					const auto *__restrict data = static_cast<const int64_t *>(v0.flat_data);
 					if (dense)
-					{
-						for (uint16_t r = 0; r < logical_n; ++r)
-							out_hashes[r] = HashSingleGroupInt64Value(data[r]);
-					}
+						for (uint16_t r = 0; r < logical_n; ++r) out_hashes[r] = HashSingleGroupInt64Value(data[r]);
 					else
-					{
-						for (uint16_t s = 0; s < logical_n; ++s)
-							out_hashes[s] = HashSingleGroupInt64Value(data[sel[s]]);
-					}
+						for (uint16_t s = 0; s < logical_n; ++s) out_hashes[s] = HashSingleGroupInt64Value(data[sel[s]]);
 				}
 				return;
 			}
@@ -1117,8 +1386,8 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 		{
 			const uint8_t s0 = static_cast<uint8_t>(c0.src_col_idx);
 			const uint8_t s1 = static_cast<uint8_t>(c1.src_col_idx);
-			const ColumnVectorView v0 = chunk.vector_view(s0, VecPhysicalType::INT32);
-			const ColumnVectorView v1 = chunk.vector_view(s1, VecPhysicalType::INT32);
+			const ColumnVectorView v0 = chunk.vector_view(s0, yaap::core::PhysicalType::INT32);
+			const ColumnVectorView v1 = chunk.vector_view(s1, yaap::core::PhysicalType::INT32);
 			const bool has_nulls = check_nulls &&
 				(chunk.column_has_nulls(s0, chunk.count) || chunk.column_has_nulls(s1, chunk.count));
 			if (v0.encoding == VecEncodingKind::FLAT && v1.encoding == VecEncodingKind::FLAT &&
@@ -1152,16 +1421,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 		const uint8_t slot = static_cast<uint8_t>(col.src_col_idx);
 		Assert(slot < kDataChunkMaxSlots);
 
-		VecPhysicalType ptype = VecPhysicalType::INT64;
-		switch (col.kind)
-		{
-			case TdcColumnKind::INT32: ptype = VecPhysicalType::INT32; break;
-			case TdcColumnKind::INT64: ptype = VecPhysicalType::INT64; break;
-			case TdcColumnKind::INT128: ptype = VecPhysicalType::WIDE128; break;
-			case TdcColumnKind::DOUBLE: ptype = VecPhysicalType::DOUBLE; break;
-			case TdcColumnKind::STRING_REF: ptype = VecPhysicalType::STRING_REF; break;
-		}
-		const ColumnVectorView view = chunk.vector_view(slot, ptype);
+		const ColumnVectorView view = chunk.vector_view(slot, TdcKindToPhysicalType(col.kind));
 		const uint64_t col_salt = UINT64CONST(0x9e3779b97f4a7c15) * static_cast<uint64_t>(i + 1);
 
 		if (view.encoding == VecEncodingKind::CONSTANT)
@@ -1175,13 +1435,17 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 			{
 				switch (col.kind)
 				{
-					case TdcColumnKind::INT32: cval = static_cast<uint32_t>(view.constant->i32); break;
-					case TdcColumnKind::INT64: cval = static_cast<uint64_t>(view.constant->i64); break;
-					case TdcColumnKind::INT128: cval = HashWideIntValue(view.constant->wide); break;
-					case TdcColumnKind::DOUBLE: std::memcpy(&cval, &view.constant->f64, sizeof(cval)); break;
+					case TdcColumnKind::UINT8:   cval = static_cast<uint64_t>(view.constant->val.u8); break;
+					case TdcColumnKind::INT16:   cval = static_cast<uint16_t>(view.constant->val.i16); break;
+					case TdcColumnKind::INT32:   cval = static_cast<uint32_t>(view.constant->val.i32); break;
+					case TdcColumnKind::UINT32:  cval = static_cast<uint64_t>(view.constant->val.u32); break;
+					case TdcColumnKind::INT64:   cval = static_cast<uint64_t>(view.constant->val.i64); break;
+					case TdcColumnKind::INT128:  cval = HashWideIntValue(view.constant->val.i128); break;
+					case TdcColumnKind::FLOAT32: cval = HashFloat32CanonicalBits(view.constant->val.f32); break;
+					case TdcColumnKind::FLOAT64: cval = HashFloat64CanonicalBits(view.constant->val.f64); break;
 					case TdcColumnKind::STRING_REF:
 					{
-						const VecStringRef &ref = view.constant->str;
+						const VecStringRef &ref = view.constant->val.str;
 						const char *ptr = VecStringRefDataPtr(ref, view.string_arena_base);
 						cval = Mix64(ref.prefix ^ static_cast<uint64_t>(ref.len));
 						for (uint32_t b = 0; b < ref.len; ++b)
@@ -1197,12 +1461,34 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 		}
 
 		const bool col_has_nulls = check_nulls &&
-			view.null_bytes != nullptr &&
-			std::memchr(view.null_bytes, 1, chunk.count) != nullptr;
+			view.validity != nullptr &&
+			view.validity->has_any_null(chunk.count);
 		if (view.encoding == VecEncodingKind::FLAT && view.flat_data != nullptr && !col_has_nulls)
 		{
 			switch (col.kind)
 			{
+				case TdcColumnKind::UINT8:
+				{
+					const auto *__restrict d = static_cast<const uint8_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(static_cast<uint64_t>(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint64_t>(d[sel[s]]) + col_salt));
+					continue;
+				}
+				case TdcColumnKind::INT16:
+				{
+					const auto *__restrict d = static_cast<const int16_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(static_cast<uint16_t>(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint16_t>(d[sel[s]]) + col_salt));
+					continue;
+				}
 				case TdcColumnKind::INT32:
 				{
 					const auto *__restrict d = static_cast<const int32_t *>(view.flat_data);
@@ -1212,6 +1498,17 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 					else
 						for (uint16_t s = 0; s < logical_n; ++s)
 							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint32_t>(d[sel[s]]) + col_salt));
+					continue;
+				}
+				case TdcColumnKind::UINT32:
+				{
+					const auto *__restrict d = static_cast<const uint32_t *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(static_cast<uint64_t>(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint64_t>(d[sel[s]]) + col_salt));
 					continue;
 				}
 				case TdcColumnKind::INT64:
@@ -1225,15 +1522,26 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(static_cast<uint64_t>(d[sel[s]]) + col_salt));
 					continue;
 				}
-				case TdcColumnKind::DOUBLE:
+				case TdcColumnKind::FLOAT32:
 				{
-					const auto *__restrict d = static_cast<const uint64_t *>(view.flat_data);
+					const auto *__restrict d = static_cast<const float *>(view.flat_data);
 					if (dense)
 						for (uint16_t r = 0; r < logical_n; ++r)
-							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(d[r] + col_salt));
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(HashFloat32CanonicalBits(d[r]) + col_salt));
 					else
 						for (uint16_t s = 0; s < logical_n; ++s)
-							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(d[sel[s]] + col_salt));
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(HashFloat32CanonicalBits(d[sel[s]]) + col_salt));
+					continue;
+				}
+				case TdcColumnKind::FLOAT64:
+				{
+					const auto *__restrict d = static_cast<const double *>(view.flat_data);
+					if (dense)
+						for (uint16_t r = 0; r < logical_n; ++r)
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(HashFloat64CanonicalBits(d[r]) + col_salt));
+					else
+						for (uint16_t s = 0; s < logical_n; ++s)
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(HashFloat64CanonicalBits(d[sel[s]]) + col_salt));
 					continue;
 				}
 				default:
@@ -1253,21 +1561,14 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 			{
 				switch (col.kind)
 				{
-					case TdcColumnKind::INT32:
-						value = static_cast<uint32_t>(chunk.get_int32(slot, row_idx));
-						break;
-					case TdcColumnKind::INT64:
-						value = static_cast<uint64_t>(chunk.get_int64(slot, row_idx));
-						break;
-					case TdcColumnKind::INT128:
-						value = HashWideIntValue(chunk.get_wide128(slot, row_idx));
-						break;
-					case TdcColumnKind::DOUBLE:
-					{
-						double dv = chunk.get_double(slot, row_idx);
-						std::memcpy(&value, &dv, sizeof(value));
-						break;
-					}
+					case TdcColumnKind::UINT8:   value = static_cast<uint64_t>(chunk.get_uint8(slot, row_idx)); break;
+					case TdcColumnKind::INT16:   value = static_cast<uint16_t>(chunk.get_int16(slot, row_idx)); break;
+					case TdcColumnKind::INT32:   value = static_cast<uint32_t>(chunk.get_int32(slot, row_idx)); break;
+					case TdcColumnKind::UINT32:  value = static_cast<uint64_t>(chunk.get_uint32(slot, row_idx)); break;
+					case TdcColumnKind::INT64:   value = static_cast<uint64_t>(chunk.get_int64(slot, row_idx)); break;
+					case TdcColumnKind::INT128:  value = HashWideIntValue(chunk.get_int128(slot, row_idx)); break;
+					case TdcColumnKind::FLOAT32: value = HashFloat32CanonicalBits(chunk.get_float32(slot, row_idx)); break;
+					case TdcColumnKind::FLOAT64: value = HashFloat64CanonicalBits(chunk.get_double(slot, row_idx)); break;
 					case TdcColumnKind::STRING_REF:
 					{
 						const VecStringRef ref = chunk.get_string_ref(slot, row_idx);
@@ -1325,11 +1626,29 @@ HashGroupRow(const TupleDataLayout *layout,
 		const TdcColumnDesc &col = layout->columns[0];
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				uint8_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				return HashSingleGroupInt64Value(static_cast<int64_t>(v));
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				return HashSingleGroupInt32Value(static_cast<int32_t>(static_cast<uint16_t>(v)));
+			}
 			case TdcColumnKind::INT32:
 			{
 				int32_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
 				return HashSingleGroupInt32Value(v);
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t v;
+				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+				return HashSingleGroupInt32Value(static_cast<int32_t>(v));
 			}
 			case TdcColumnKind::INT64:
 			{
@@ -1362,28 +1681,60 @@ HashGroupRow(const TupleDataLayout *layout,
 		{
 			switch (col.kind)
 			{
-				case TdcColumnKind::INT32:
-			{
-				int32_t v;
-				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				value = static_cast<uint32_t>(v);
-				break;
-			}
-			case TdcColumnKind::INT64:
-			{
-				int64_t v;
-				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				value = static_cast<uint64_t>(v);
-				break;
-			}
-			case TdcColumnKind::INT128:
-			{
-				value = HashWideIntValue(ReadWide128At(row_ptr, col.offset));
-				break;
-			}
-				case TdcColumnKind::DOUBLE:
-					std::memcpy(&value, row_ptr + col.offset, sizeof(value));
+				case TdcColumnKind::UINT8:
+				{
+					uint8_t v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = static_cast<uint64_t>(v);
 					break;
+				}
+				case TdcColumnKind::INT16:
+				{
+					int16_t v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = static_cast<uint16_t>(v);
+					break;
+				}
+				case TdcColumnKind::INT32:
+				{
+					int32_t v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = static_cast<uint32_t>(v);
+					break;
+				}
+				case TdcColumnKind::UINT32:
+				{
+					uint32_t v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = static_cast<uint64_t>(v);
+					break;
+				}
+				case TdcColumnKind::INT64:
+				{
+					int64_t v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = static_cast<uint64_t>(v);
+					break;
+				}
+				case TdcColumnKind::INT128:
+				{
+					value = HashWideIntValue(ReadWide128At(row_ptr, col.offset));
+					break;
+				}
+				case TdcColumnKind::FLOAT32:
+				{
+					float v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = HashFloat32CanonicalBits(v);
+					break;
+				}
+				case TdcColumnKind::FLOAT64:
+				{
+					double v;
+					std::memcpy(&v, row_ptr + col.offset, sizeof(v));
+					value = HashFloat64CanonicalBits(v);
+					break;
+				}
 				case TdcColumnKind::STRING_REF:
 				{
 					VecStringRef ref;
@@ -1421,20 +1772,44 @@ MatchGroup(const TupleDataLayout *layout,
 		if (layout->validity_width > 0)
 		{
 			const bool row_null = TupleDataLayoutColumnIsNull(layout, row_ptr, i);
-			const bool chunk_null = chunk.nulls[col.src_col_idx][row_idx] != 0;
+			const bool chunk_null = chunk.is_null(col.src_col_idx, row_idx);
 			if (row_null != chunk_null)
 				return false;
 			if (row_null)
 				continue;
 		}
 
-			switch (col.kind)
+		switch (col.kind)
+		{
+			case TdcColumnKind::UINT8:
 			{
-				case TdcColumnKind::INT32:
+				uint8_t row_v;
+				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
+				if (row_v != chunk.get_uint8(col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t row_v;
+				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
+				if (row_v != chunk.get_int16(col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
+			case TdcColumnKind::INT32:
 			{
 				int32_t row_v;
 				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
 				if (row_v != chunk.get_int32(col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t row_v;
+				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
+				if (row_v != chunk.get_uint32(col.src_col_idx, row_idx))
 					return false;
 				break;
 			}
@@ -1449,37 +1824,42 @@ MatchGroup(const TupleDataLayout *layout,
 			case TdcColumnKind::INT128:
 			{
 				const NumericWideInt row_v = ReadWide128At(row_ptr, col.offset);
-				if (row_v != chunk.get_wide128(col.src_col_idx, row_idx))
+				if (row_v != chunk.get_int128(col.src_col_idx, row_idx))
 					return false;
 				break;
 			}
-				case TdcColumnKind::DOUBLE:
-				{
-					uint64_t row_v;
-					uint64_t chunk_v;
-					std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
-					double chunk_value = chunk.get_double(col.src_col_idx, row_idx);
-					std::memcpy(&chunk_v, &chunk_value, sizeof(chunk_v));
-					if (row_v != chunk_v)
-						return false;
+			case TdcColumnKind::FLOAT32:
+			{
+				float row_v;
+				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
+				if (!Float32EqualPg(row_v, chunk.get_float32(col.src_col_idx, row_idx)))
+					return false;
 				break;
 			}
-				case TdcColumnKind::STRING_REF:
-				{
-					VecStringRef row_ref = *reinterpret_cast<const VecStringRef *>(row_ptr + col.offset);
-					const VecStringRef chunk_ref = chunk.get_string_ref(col.src_col_idx, row_idx);
-					if (row_ref.len != chunk_ref.len || row_ref.prefix != chunk_ref.prefix)
-						return false;
-					const char *row_ptr_data = VecStringRefDataPtr(row_ref,
-						tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
-					const char *chunk_ptr_data = chunk.get_string_ptr(col.src_col_idx, row_idx);
-					if (row_ref.len != 0 && (row_ptr_data == nullptr || chunk_ptr_data == nullptr))
-						elog(ERROR, "pg_yaap: STRING_REF row-store match missing backing storage");
-					if (row_ref.len > 8 && std::memcmp(row_ptr_data, chunk_ptr_data, row_ref.len) != 0)
-						return false;
-					break;
-				}
+			case TdcColumnKind::FLOAT64:
+			{
+				double row_v;
+				std::memcpy(&row_v, row_ptr + col.offset, sizeof(row_v));
+				if (!Float64EqualPg(row_v, chunk.get_double(col.src_col_idx, row_idx)))
+					return false;
+				break;
 			}
+			case TdcColumnKind::STRING_REF:
+			{
+				VecStringRef row_ref = *reinterpret_cast<const VecStringRef *>(row_ptr + col.offset);
+				const VecStringRef chunk_ref = chunk.get_string_ref(col.src_col_idx, row_idx);
+				if (row_ref.len != chunk_ref.len || row_ref.prefix != chunk_ref.prefix)
+					return false;
+				const char *row_ptr_data = VecStringRefDataPtr(row_ref,
+					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
+				const char *chunk_ptr_data = chunk.get_string_ptr(col.src_col_idx, row_idx);
+				if (row_ref.len != 0 && (row_ptr_data == nullptr || chunk_ptr_data == nullptr))
+					elog(ERROR, "pg_yaap: STRING_REF row-store match missing backing storage");
+				if (row_ref.len > 8 && std::memcmp(row_ptr_data, chunk_ptr_data, row_ref.len) != 0)
+					return false;
+				break;
+			}
+		}
 	}
 	return true;
 }
@@ -1501,27 +1881,34 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 	{
 		const TdcColumnDesc &row_col = row_layout->columns[0];
 		const TdcColumnDesc &chunk_col = chunk_layout->columns[0];
-		if ((row_col.kind == TdcColumnKind::INT128 || chunk_col.kind == TdcColumnKind::INT128) &&
-			(row_col.kind == TdcColumnKind::INT128 || row_col.kind == TdcColumnKind::INT64) &&
-			(chunk_col.kind == TdcColumnKind::INT128 || chunk_col.kind == TdcColumnKind::INT64))
-		{
-			Assert(chunk_col.src_col_idx < kDataChunkMaxSlots);
-			const NumericWideInt row_v = row_col.kind == TdcColumnKind::INT128
-				? ReadWide128At(row_ptr, row_col.offset)
-				: WideIntFromInt64(ReadInt64At(row_ptr, row_col.offset));
-			const NumericWideInt chunk_v = chunk.get_wide128(chunk_col.src_col_idx, row_idx);
-			return row_v == chunk_v;
-		}
 		if (row_col.kind != chunk_col.kind || row_col.width != chunk_col.width)
 			return false;
 		Assert(chunk_col.src_col_idx < kDataChunkMaxSlots);
-			switch (row_col.kind)
+		switch (row_col.kind)
+		{
+			case TdcColumnKind::UINT8:
 			{
-				case TdcColumnKind::INT32:
+				uint8_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				return row_v == chunk.get_uint8(chunk_col.src_col_idx, row_idx);
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				return row_v == chunk.get_int16(chunk_col.src_col_idx, row_idx);
+			}
+			case TdcColumnKind::INT32:
 			{
 				int32_t row_v;
 				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
 				return row_v == chunk.get_int32(chunk_col.src_col_idx, row_idx);
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				return row_v == chunk.get_uint32(chunk_col.src_col_idx, row_idx);
 			}
 			case TdcColumnKind::INT64:
 			{
@@ -1531,15 +1918,18 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 			}
 			case TdcColumnKind::INT128:
 				return ReadWide128At(row_ptr, row_col.offset) ==
-					chunk.get_wide128(chunk_col.src_col_idx, row_idx);
-			case TdcColumnKind::DOUBLE:
+					chunk.get_int128(chunk_col.src_col_idx, row_idx);
+			case TdcColumnKind::FLOAT32:
 			{
-				uint64_t row_v;
-				uint64_t chunk_v;
+				float row_v;
 				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
-				double chunk_value = chunk.get_double(chunk_col.src_col_idx, row_idx);
-				std::memcpy(&chunk_v, &chunk_value, sizeof(chunk_v));
-				return row_v == chunk_v;
+				return Float32EqualPg(row_v, chunk.get_float32(chunk_col.src_col_idx, row_idx));
+			}
+			case TdcColumnKind::FLOAT64:
+			{
+				double row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				return Float64EqualPg(row_v, chunk.get_double(chunk_col.src_col_idx, row_idx));
 			}
 			case TdcColumnKind::STRING_REF:
 				break;
@@ -1571,23 +1961,11 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 		if (row_layout->validity_width > 0)
 		{
 			const bool row_null = TupleDataLayoutColumnIsNull(row_layout, row_ptr, i);
-			const bool chunk_null = chunk.nulls[chunk_col.src_col_idx][row_idx] != 0;
+			const bool chunk_null = chunk.is_null(chunk_col.src_col_idx, row_idx);
 			if (row_null != chunk_null)
 				return false;
 			if (row_null)
 				continue;
-		}
-		if ((row_col.kind == TdcColumnKind::INT128 || chunk_col.kind == TdcColumnKind::INT128) &&
-			(row_col.kind == TdcColumnKind::INT128 || row_col.kind == TdcColumnKind::INT64) &&
-			(chunk_col.kind == TdcColumnKind::INT128 || chunk_col.kind == TdcColumnKind::INT64))
-		{
-			Assert(chunk_col.src_col_idx < kDataChunkMaxSlots);
-			const NumericWideInt row_v = row_col.kind == TdcColumnKind::INT128
-				? ReadWide128At(row_ptr, row_col.offset)
-				: WideIntFromInt64(ReadInt64At(row_ptr, row_col.offset));
-			if (row_v != chunk.get_wide128(chunk_col.src_col_idx, row_idx))
-				return false;
-			continue;
 		}
 		if (row_col.kind != chunk_col.kind || row_col.width != chunk_col.width)
 			return false;
@@ -1595,11 +1973,35 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 
 		switch (row_col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				uint8_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				if (row_v != chunk.get_uint8(chunk_col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				int16_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				if (row_v != chunk.get_int16(chunk_col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
 				int32_t row_v;
 				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
 				if (row_v != chunk.get_int32(chunk_col.src_col_idx, row_idx))
+					return false;
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				uint32_t row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				if (row_v != chunk.get_uint32(chunk_col.src_col_idx, row_idx))
 					return false;
 				break;
 			}
@@ -1613,18 +2015,23 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 			}
 			case TdcColumnKind::INT128:
 			{
-				if (ReadWide128At(row_ptr, row_col.offset) != chunk.get_wide128(chunk_col.src_col_idx, row_idx))
+				if (ReadWide128At(row_ptr, row_col.offset) != chunk.get_int128(chunk_col.src_col_idx, row_idx))
 					return false;
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
 			{
-				uint64_t row_v;
-				uint64_t chunk_v;
+				float row_v;
 				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
-				double chunk_value = chunk.get_double(chunk_col.src_col_idx, row_idx);
-				std::memcpy(&chunk_v, &chunk_value, sizeof(chunk_v));
-				if (row_v != chunk_v)
+				if (!Float32EqualPg(row_v, chunk.get_float32(chunk_col.src_col_idx, row_idx)))
+					return false;
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
+			{
+				double row_v;
+				std::memcpy(&row_v, row_ptr + row_col.offset, sizeof(row_v));
+				if (!Float64EqualPg(row_v, chunk.get_double(chunk_col.src_col_idx, row_idx)))
 					return false;
 				break;
 			}
@@ -1665,65 +2072,44 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[0];
 		const uint16_t off = col.offset;
-		if (col.kind == TdcColumnKind::INT32 &&
-			!chunk.is_constant(col.src_col_idx) &&
-			!chunk.has_int32_dictionary(col.src_col_idx) &&
-			chunk.int32_columns.has_slot(col.src_col_idx))
+		if (!chunk.is_constant(col.src_col_idx) && !chunk.has_dictionary(col.src_col_idx))
 		{
-			const int32_t *__restrict col_data = chunk.int32_columns.try_get(col.src_col_idx);
-			for (uint16_t i = 0; i < count; ++i)
+			if (col.kind == TdcColumnKind::INT32 && chunk.int32_columns.has_slot(col.src_col_idx))
 			{
-				if (row_ptrs[i] == nullptr)
+				const int32_t *__restrict col_data = chunk.int32_columns.try_get(col.src_col_idx);
+				for (uint16_t i = 0; i < count; ++i)
 				{
-					matches[i] = false;
-					continue;
+					if (row_ptrs[i] == nullptr) { matches[i] = false; continue; }
+					int32_t row_v;
+					std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+					matches[i] = (row_v == col_data[row_indices[i]]);
 				}
-				int32_t row_v;
-				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
-				matches[i] = (row_v == col_data[row_indices[i]]);
+				return;
 			}
-			return;
-		}
-		if (col.kind == TdcColumnKind::INT64 &&
-			!chunk.is_constant(col.src_col_idx) &&
-			!chunk.has_int64_dictionary(col.src_col_idx) &&
-			!chunk.has_wide128(col.src_col_idx) &&
-			chunk.int64_columns.has_slot(col.src_col_idx))
-		{
-			const int64_t *__restrict col_data = chunk.int64_columns.try_get(col.src_col_idx);
-			for (uint16_t i = 0; i < count; ++i)
+			if (col.kind == TdcColumnKind::INT64 && chunk.int64_columns.has_slot(col.src_col_idx))
 			{
-				if (row_ptrs[i] == nullptr)
+				const int64_t *__restrict col_data = chunk.int64_columns.try_get(col.src_col_idx);
+				for (uint16_t i = 0; i < count; ++i)
 				{
-					matches[i] = false;
-					continue;
+					if (row_ptrs[i] == nullptr) { matches[i] = false; continue; }
+					int64_t row_v;
+					std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+					matches[i] = (row_v == col_data[row_indices[i]]);
 				}
-				int64_t row_v;
-				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
-				matches[i] = (row_v == col_data[row_indices[i]]);
+				return;
 			}
-			return;
-		}
-		if (col.kind == TdcColumnKind::DOUBLE &&
-			!chunk.is_constant(col.src_col_idx) &&
-			!chunk.has_double_dictionary(col.src_col_idx) &&
-			chunk.double_columns.has_slot(col.src_col_idx))
-		{
-			const double *__restrict col_data = chunk.double_columns.try_get(col.src_col_idx);
-			for (uint16_t i = 0; i < count; ++i)
+			if (col.kind == TdcColumnKind::FLOAT64 && chunk.double_columns.has_slot(col.src_col_idx))
 			{
-				if (row_ptrs[i] == nullptr)
+				const double *__restrict col_data = chunk.double_columns.try_get(col.src_col_idx);
+				for (uint16_t i = 0; i < count; ++i)
 				{
-					matches[i] = false;
-					continue;
+					if (row_ptrs[i] == nullptr) { matches[i] = false; continue; }
+					double row_v;
+					std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+					matches[i] = Float64EqualPg(row_v, col_data[row_indices[i]]);
 				}
-				uint64_t row_v;
-				uint64_t chunk_v;
-				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
-				std::memcpy(&chunk_v, &col_data[row_indices[i]], sizeof(chunk_v));
-				matches[i] = (row_v == chunk_v);
+				return;
 			}
-			return;
 		}
 	}
 
@@ -1733,9 +2119,9 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col0 = layout->columns[0];
 		const TdcColumnDesc &col1 = layout->columns[1];
-		if (!chunk.is_constant(col0.src_col_idx) && !chunk.has_int32_dictionary(col0.src_col_idx) &&
+		if (!chunk.is_constant(col0.src_col_idx) && !chunk.has_dictionary(col0.src_col_idx) &&
 			chunk.int32_columns.has_slot(col0.src_col_idx) &&
-			!chunk.is_constant(col1.src_col_idx) && !chunk.has_int32_dictionary(col1.src_col_idx) &&
+			!chunk.is_constant(col1.src_col_idx) && !chunk.has_dictionary(col1.src_col_idx) &&
 			chunk.int32_columns.has_slot(col1.src_col_idx))
 		{
 			const int32_t *__restrict col0_data = chunk.int32_columns.try_get(col0.src_col_idx);
@@ -1773,7 +2159,7 @@ MatchGroupRow(const TupleDataLayout *layout,
 {
 	Assert(layout != nullptr && row_a != nullptr && row_b != nullptr);
 
-	if (!LayoutHasStringColumns(layout))
+	if (!LayoutHasStringColumns(layout) && !LayoutHasFloatColumns(layout))
 	{
 		if (layout->validity_width > 0 &&
 			std::memcmp(row_a + TupleDataLayoutValidityOffset(layout),
@@ -1799,6 +2185,24 @@ MatchGroupRow(const TupleDataLayout *layout,
 
 		switch (col.kind)
 		{
+			case TdcColumnKind::FLOAT32:
+			{
+				float a, b;
+				std::memcpy(&a, row_a + col.offset, sizeof(a));
+				std::memcpy(&b, row_b + col.offset, sizeof(b));
+				if (!Float32EqualPg(a, b))
+					return false;
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
+			{
+				double a, b;
+				std::memcpy(&a, row_a + col.offset, sizeof(a));
+				std::memcpy(&b, row_b + col.offset, sizeof(b));
+				if (!Float64EqualPg(a, b))
+					return false;
+				break;
+			}
 			case TdcColumnKind::STRING_REF:
 			{
 				VecStringRef ref_a;
@@ -1846,55 +2250,55 @@ UpdateAggregates(const TupleDataLayout *layout,
 		{
 		case TdcAggKind::SUM_INT64:
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			AddInt64At(row_ptr,
 			           agg.offset,
-			           chunk.get_int64(agg.src_col_idx, row_idx));
+			           ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 			AddInt64At(row_ptr, agg.offset + 8, 1);
 			break;
 		case TdcAggKind::SUM_NUMERIC:
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			AddWide128At(row_ptr,
 			             agg.offset,
-			             chunk.get_wide128(agg.src_col_idx, row_idx));
+			             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 			AddInt64At(row_ptr, agg.offset + 16, 1);
 			break;
-			case TdcAggKind::COUNT_STAR:
+		case TdcAggKind::COUNT_STAR:
+			AddInt64At(row_ptr, agg.offset, 1);
+			break;
+		case TdcAggKind::COUNT_NONNULL:
+		case TdcAggKind::COUNT_DISTINCT_NONNULL:
+			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			if (!chunk.is_null(agg.src_col_idx, row_idx))
 				AddInt64At(row_ptr, agg.offset, 1);
-				break;
-			case TdcAggKind::COUNT_NONNULL:
-			case TdcAggKind::COUNT_DISTINCT_NONNULL:
-				Assert(agg.src_col_idx < kDataChunkMaxSlots);
-				if (chunk.nulls[agg.src_col_idx][row_idx] == 0)
-					AddInt64At(row_ptr, agg.offset, 1);
-				break;
+			break;
 		case TdcAggKind::AVG_NUMERIC:
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			AddWide128At(row_ptr,
 			             agg.offset,
-			             chunk.get_wide128(agg.src_col_idx, row_idx));
+			             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 			AddInt64At(row_ptr, agg.offset + 16, 1);
 			break;
 		case TdcAggKind::STDDEV_SAMP:
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			UpdateStddevSampAgg(row_ptr,
 			                    agg.offset,
-			                    static_cast<double>(chunk.get_wide128(agg.src_col_idx, row_idx)));
+			                    static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
 			break;
 		case TdcAggKind::MIN_INT64:
 		case TdcAggKind::MIN_NUMERIC:
 		{
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
-			const int64_t value = chunk.get_int64(agg.src_col_idx, row_idx);
+			const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 			const int64_t current = ReadInt64At(row_ptr, agg.offset);
 			if (current == INT64_MAX || value < current)
 				std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
@@ -1904,19 +2308,29 @@ UpdateAggregates(const TupleDataLayout *layout,
 		case TdcAggKind::MAX_NUMERIC:
 		{
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
-			const int64_t value = chunk.get_int64(agg.src_col_idx, row_idx);
+			const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
 			const int64_t current = ReadInt64At(row_ptr, agg.offset);
 			if (current == INT64_MIN || value > current)
 				std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
 			break;
 		}
+		case TdcAggKind::MIN_INT128:
+		case TdcAggKind::MAX_INT128:
+			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			if (chunk.is_null(agg.src_col_idx, row_idx))
+				break;
+			UpdateWideMinMaxAgg(
+				row_ptr, agg.offset,
+				ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys),
+				agg.kind == TdcAggKind::MAX_INT128);
+			break;
 		case TdcAggKind::MIN_STRING:
 		case TdcAggKind::MAX_STRING:
 		{
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.nulls[agg.src_col_idx][row_idx] != 0)
+			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
 			const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
 			const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
@@ -1924,7 +2338,7 @@ UpdateAggregates(const TupleDataLayout *layout,
 				agg.kind == TdcAggKind::MAX_STRING);
 			break;
 		}
-	}
+		}
 }
 }
 
@@ -1982,20 +2396,24 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 	 * for small batches by updating worker-local canonical rows directly. */
 	if (count <= 128)
 	{
-		if (layout->aggregate_count == 1)
+		if (layout->aggregate_count == 1 && !chunk.has_any_constant() && !chunk.has_any_dictionary())
 		{
 			const TdcAggregateDesc &agg = layout->aggregates[0];
 			const uint16_t agg_off = agg.offset;
+			const yaap::core::PhysicalType in_bank = yaap::core::CanonicalBankType(agg.input_phys);
 			switch (agg.kind)
 			{
 				case TdcAggKind::SUM_INT64:
 				{
+					if (in_bank != yaap::core::PhysicalType::INT64)
+						break;
 					const int64_t *src = chunk.int64_columns[agg.src_col_idx];
-					const uint8_t *nulls = chunk.nulls[agg.src_col_idx];
+					const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+					const bool has_nulls = (vm != nullptr && !vm->all_valid);
 					for (uint16_t i = 0; i < count; ++i)
 					{
 						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
+						if (has_nulls && vm->row_is_null(r))
 							continue;
 						uint8_t *rp = tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width;
 						AddInt64At(rp, agg_off, src[r]);
@@ -2005,16 +2423,21 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 				}
 				case TdcAggKind::SUM_NUMERIC:
 				{
-					const uint8_t *nulls = chunk.nulls[agg.src_col_idx];
-					if (chunk.has_wide128(agg.src_col_idx))
+					if (in_bank != yaap::core::PhysicalType::INT128 &&
+						in_bank != yaap::core::PhysicalType::INT64)
+						break;
+					const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+					const bool has_nulls = (vm != nullptr && !vm->all_valid);
+					if (in_bank == yaap::core::PhysicalType::INT128)
 					{
+						const NumericWideInt *src = chunk.int128_columns[agg.src_col_idx];
 						for (uint16_t i = 0; i < count; ++i)
 						{
 							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
+							if (has_nulls && vm->row_is_null(r))
 								continue;
 							uint8_t *rp = tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width;
-							AddWide128At(rp, agg_off, chunk.get_wide128(agg.src_col_idx, r));
+							AddWide128At(rp, agg_off, src[r]);
 							AddInt64At(rp, agg_off + 16, 1);
 						}
 					}
@@ -2024,7 +2447,7 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 						for (uint16_t i = 0; i < count; ++i)
 						{
 							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
+							if (has_nulls && vm->row_is_null(r))
 								continue;
 							uint8_t *rp = tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width;
 							AddWide128At(rp, agg_off, WideIntFromInt64(src[r]));
@@ -2044,10 +2467,11 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 				case TdcAggKind::COUNT_NONNULL:
 				case TdcAggKind::COUNT_DISTINCT_NONNULL:
 				{
-					const uint8_t *nulls = chunk.nulls[agg.src_col_idx];
+					const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+					const bool has_nulls = (vm != nullptr && !vm->all_valid);
 					for (uint16_t i = 0; i < count; ++i)
 					{
-						if (nulls[row_indices[i]] == 0)
+						if (!has_nulls || vm->row_is_valid(row_indices[i]))
 							AddInt64At(tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
 							           agg_off,
 							           1);
@@ -2073,6 +2497,223 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 		chunk,
 		row_indices,
 		count);
+}
+
+template <typename T>
+static inline void
+DenseSmallSumInt(uint8_t *tdc_base,
+                 uint32_t row_width,
+                 uint16_t agg_off,
+                 const uint32_t *canonical_row_indices,
+                 const uint16_t *row_indices,
+                 uint16_t count,
+                 uint32_t distinct_count,
+                 const T *src,
+                 const ::yaap::core::EvalValidityMask *vm,
+                 bool &have_group_counts,
+                 int64_t *group_counts)
+{
+	int64_t acc[64]{};
+	if (vm == nullptr)
+	{
+		if (!have_group_counts)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				++group_counts[canonical_row_indices[i]];
+			have_group_counts = true;
+		}
+		if (row_indices == nullptr)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				acc[canonical_row_indices[i]] += static_cast<int64_t>(src[i]);
+		}
+		else
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				acc[canonical_row_indices[i]] += static_cast<int64_t>(src[row_indices[i]]);
+		}
+		for (uint32_t g = 0; g < distinct_count; ++g)
+		{
+			if (group_counts[g] != 0)
+			{
+				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+				AddInt64At(rp, agg_off, acc[g]);
+				AddInt64At(rp, agg_off + 8, group_counts[g]);
+			}
+		}
+		return;
+	}
+	int64_t cnt[64]{};
+	if (row_indices == nullptr)
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			if (vm->row_is_null(i))
+				continue;
+			const uint32_t g = canonical_row_indices[i];
+			acc[g] += static_cast<int64_t>(src[i]);
+			++cnt[g];
+		}
+	}
+	else
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			const uint16_t r = row_indices[i];
+			if (vm->row_is_null(r))
+				continue;
+			const uint32_t g = canonical_row_indices[i];
+			acc[g] += static_cast<int64_t>(src[r]);
+			++cnt[g];
+		}
+	}
+	for (uint32_t g = 0; g < distinct_count; ++g)
+	{
+		if (cnt[g] != 0)
+		{
+			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+			AddInt64At(rp, agg_off, acc[g]);
+			AddInt64At(rp, agg_off + 8, cnt[g]);
+		}
+	}
+}
+
+template <typename T>
+static inline void
+DenseSmallSumWide(uint8_t *tdc_base,
+                  uint32_t row_width,
+                  uint16_t agg_off,
+                  const uint32_t *canonical_row_indices,
+                  const uint16_t *row_indices,
+                  uint16_t count,
+                  uint32_t distinct_count,
+                  const T *src,
+                  const ::yaap::core::EvalValidityMask *vm,
+                  bool &have_group_counts,
+                  int64_t *group_counts)
+{
+	NumericWideInt acc[64]{};
+	auto widen = [](T v) -> NumericWideInt {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+			return v;
+		else
+			return WideIntFromInt64(static_cast<int64_t>(v));
+	};
+	if (vm == nullptr)
+	{
+		if (!have_group_counts)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				++group_counts[canonical_row_indices[i]];
+			have_group_counts = true;
+		}
+		if (row_indices == nullptr)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				acc[canonical_row_indices[i]] += widen(src[i]);
+		}
+		else
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				acc[canonical_row_indices[i]] += widen(src[row_indices[i]]);
+		}
+		for (uint32_t g = 0; g < distinct_count; ++g)
+		{
+			if (group_counts[g] != 0)
+			{
+				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+				AddWide128At(rp, agg_off, acc[g]);
+				AddInt64At(rp, agg_off + 16, group_counts[g]);
+			}
+		}
+		return;
+	}
+	int64_t cnt[64]{};
+	if (row_indices == nullptr)
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			if (vm->row_is_null(i))
+				continue;
+			const uint32_t g = canonical_row_indices[i];
+			acc[g] += widen(src[i]);
+			++cnt[g];
+		}
+	}
+	else
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			const uint16_t r = row_indices[i];
+			if (vm->row_is_null(r))
+				continue;
+			const uint32_t g = canonical_row_indices[i];
+			acc[g] += widen(src[r]);
+			++cnt[g];
+		}
+	}
+	for (uint32_t g = 0; g < distinct_count; ++g)
+	{
+		if (cnt[g] != 0)
+		{
+			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+			AddWide128At(rp, agg_off, acc[g]);
+			AddInt64At(rp, agg_off + 16, cnt[g]);
+		}
+	}
+}
+
+template <typename T, bool IsMax>
+static inline void
+DenseSmallMinMaxInt(uint8_t *tdc_base,
+                    uint32_t row_width,
+                    uint16_t agg_off,
+                    const uint32_t *canonical_row_indices,
+                    const uint16_t *row_indices,
+                    uint16_t count,
+                    uint32_t distinct_count,
+                    const T *src,
+                    const ::yaap::core::EvalValidityMask *vm)
+{
+	const bool has_nulls = (vm != nullptr && !vm->all_valid);
+	constexpr int64_t kSentinel = IsMax ? INT64_MIN : INT64_MAX;
+	int64_t cur[64];
+	for (uint32_t g = 0; g < distinct_count; ++g)
+		cur[g] = ReadInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off);
+	auto update = [&](uint32_t g, T raw) {
+		const int64_t v = static_cast<int64_t>(raw);
+		if constexpr (IsMax)
+		{
+			if (cur[g] == kSentinel || v > cur[g])
+				cur[g] = v;
+		}
+		else
+		{
+			if (cur[g] == kSentinel || v < cur[g])
+				cur[g] = v;
+		}
+	};
+	if (row_indices == nullptr)
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			if (has_nulls && vm->row_is_null(i))
+				continue;
+			update(canonical_row_indices[i], src[i]);
+		}
+	}
+	else
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			const uint16_t r = row_indices[i];
+			if (has_nulls && vm->row_is_null(r))
+				continue;
+			update(canonical_row_indices[i], src[r]);
+		}
+	}
+	for (uint32_t g = 0; g < distinct_count; ++g)
+		std::memcpy(tdc_base + static_cast<size_t>(g) * row_width + agg_off, &cur[g], sizeof(int64_t));
 }
 
 void
@@ -2102,7 +2743,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 		}
 		return;
 	}
-	if (distinct_count == 0 || distinct_count > 64 || chunk.has_any_dictionary())
+	if (distinct_count == 0 || distinct_count > 64 || chunk.has_any_constant() || chunk.has_any_dictionary())
 	{
 		if (row_indices != nullptr)
 		{
@@ -2135,181 +2776,87 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 	{
 		const TdcAggregateDesc &agg = layout->aggregates[a];
 		const uint16_t agg_off = agg.offset;
+		const yaap::core::PhysicalType in_bank = yaap::core::CanonicalBankType(agg.input_phys);
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:
 			{
-				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
-				int64_t acc[64]{};
-				if (std::memchr(nulls, 1, chunk.count) == nullptr)
+				const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+				const uint16_t vm_len = chunk.count;
+				const auto *eff_vm = (vm != nullptr && vm->has_any_null(vm_len)) ? vm : nullptr;
+				switch (in_bank)
 				{
-					if (!have_group_counts)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							++group_counts[canonical_row_indices[i]];
-						have_group_counts = true;
-					}
-					if (row_indices == nullptr)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += src[i];
-					}
-					else
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += src[row_indices[i]];
-					}
-					for (uint32_t g = 0; g < distinct_count; ++g)
-					{
-						if (group_counts[g] != 0)
-						{
-							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-							AddInt64At(rp, agg_off, acc[g]);
-							AddInt64At(rp, agg_off + 8, group_counts[g]);
-						}
-					}
-					break;
-				}
-				int64_t cnt[64]{};
-				if (row_indices == nullptr)
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						if (nulls[i] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += src[i];
-						++cnt[g];
-					}
-				}
-				else
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += src[r];
-						++cnt[g];
-					}
-				}
-				for (uint32_t g = 0; g < distinct_count; ++g)
-				{
-					if (cnt[g] != 0)
-					{
-						uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-						AddInt64At(rp, agg_off, acc[g]);
-						AddInt64At(rp, agg_off + 8, cnt[g]);
-					}
+					case yaap::core::PhysicalType::INT64:
+						DenseSmallSumInt(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int64_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT32:
+						DenseSmallSumInt(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int32_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT16:
+						DenseSmallSumInt(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int16_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::UINT32:
+						DenseSmallSumInt(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.uint32_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT8:
+						DenseSmallSumInt(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.uint8_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					default:
+						Assert(false);
+						break;
 				}
 				break;
 			}
 			case TdcAggKind::SUM_NUMERIC:
+			case TdcAggKind::AVG_NUMERIC:
 			{
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
-				NumericWideInt acc[64]{};
-				if (chunk.has_wide128(agg.src_col_idx))
+				const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+				const auto *eff_vm = (vm != nullptr && vm->has_any_null(chunk.count)) ? vm : nullptr;
+				switch (in_bank)
 				{
-					int64_t cnt[64]{};
-					const NumericWideInt *const wsrc = chunk.wide128_slot_data(agg.src_col_idx);
-					if (row_indices == nullptr)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-						{
-							if (nulls[i] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += wsrc[i];
-							++cnt[g];
-						}
-					}
-					else
-					{
-						for (uint16_t i = 0; i < count; ++i)
-						{
-							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += wsrc[r];
-							++cnt[g];
-						}
-					}
-					for (uint32_t g = 0; g < distinct_count; ++g)
-					{
-						if (cnt[g] != 0)
-						{
-							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-							AddWide128At(rp, agg_off, acc[g]);
-							AddInt64At(rp, agg_off + 16, cnt[g]);
-						}
-					}
-					break;
-				}
-				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
-				if (std::memchr(nulls, 1, chunk.count) == nullptr)
-				{
-					if (!have_group_counts)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							++group_counts[canonical_row_indices[i]];
-						have_group_counts = true;
-					}
-					if (row_indices == nullptr)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += WideIntFromInt64(src[i]);
-					}
-					else
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += WideIntFromInt64(src[row_indices[i]]);
-					}
-					for (uint32_t g = 0; g < distinct_count; ++g)
-					{
-						if (group_counts[g] != 0)
-						{
-							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-							AddWide128At(rp, agg_off, acc[g]);
-							AddInt64At(rp, agg_off + 16, group_counts[g]);
-						}
-					}
-					break;
-				}
-				int64_t cnt[64]{};
-				if (row_indices == nullptr)
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						if (nulls[i] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += WideIntFromInt64(src[i]);
-						++cnt[g];
-					}
-				}
-				else
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += WideIntFromInt64(src[r]);
-						++cnt[g];
-					}
-				}
-				for (uint32_t g = 0; g < distinct_count; ++g)
-				{
-					if (cnt[g] != 0)
-					{
-						uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-						AddWide128At(rp, agg_off, acc[g]);
-						AddInt64At(rp, agg_off + 16, cnt[g]);
-					}
+					case yaap::core::PhysicalType::INT128:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int128_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT64:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int64_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT32:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int32_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT16:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.int16_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::UINT32:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.uint32_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					case yaap::core::PhysicalType::INT8:
+						DenseSmallSumWide(tdc_base, row_width, agg_off, canonical_row_indices, row_indices,
+							count, distinct_count, chunk.uint8_columns[agg.src_col_idx], eff_vm,
+							have_group_counts, group_counts);
+						break;
+					default:
+						Assert(false);
+						break;
 				}
 				break;
 			}
@@ -2328,203 +2875,94 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
 			{
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
+				const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+				const bool has_nulls = (vm != nullptr && !vm->all_valid);
 				int64_t acc[64]{};
-				if (row_indices == nullptr)
+				if (!has_nulls)
 				{
 					for (uint16_t i = 0; i < count; ++i)
-						acc[canonical_row_indices[i]] += (nulls[i] == 0 ? 1 : 0);
+						++acc[canonical_row_indices[i]];
+				}
+				else if (row_indices == nullptr)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+						acc[canonical_row_indices[i]] += (vm->row_is_valid(i) ? 1 : 0);
 				}
 				else
 				{
 					for (uint16_t i = 0; i < count; ++i)
-						acc[canonical_row_indices[i]] += (nulls[row_indices[i]] == 0 ? 1 : 0);
+						acc[canonical_row_indices[i]] += (vm->row_is_valid(row_indices[i]) ? 1 : 0);
 				}
 				for (uint32_t g = 0; g < distinct_count; ++g)
 					AddInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off, acc[g]);
 				break;
 			}
-			case TdcAggKind::AVG_NUMERIC:
-			{
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
-				NumericWideInt acc[64]{};
-				if (chunk.has_wide128(agg.src_col_idx))
-				{
-					int64_t cnt[64]{};
-					const NumericWideInt *const wsrc = chunk.wide128_slot_data(agg.src_col_idx);
-					if (row_indices == nullptr)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-						{
-							if (nulls[i] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += wsrc[i];
-							++cnt[g];
-						}
-					}
-					else
-					{
-						for (uint16_t i = 0; i < count; ++i)
-						{
-							const uint16_t r = row_indices[i];
-							if (nulls[r] != 0)
-								continue;
-							const uint32_t g = canonical_row_indices[i];
-							acc[g] += wsrc[r];
-							++cnt[g];
-						}
-					}
-					for (uint32_t g = 0; g < distinct_count; ++g)
-					{
-						if (cnt[g] != 0)
-						{
-							uint8_t *row_ptr = tdc_base + static_cast<size_t>(g) * row_width;
-							AddWide128At(row_ptr, agg_off, acc[g]);
-							AddInt64At(row_ptr, agg_off + 16, cnt[g]);
-						}
-					}
-					break;
-				}
-				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
-				if (std::memchr(nulls, 1, chunk.count) == nullptr)
-				{
-					if (!have_group_counts)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							++group_counts[canonical_row_indices[i]];
-						have_group_counts = true;
-					}
-					if (row_indices == nullptr)
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += WideIntFromInt64(src[i]);
-					}
-					else
-					{
-						for (uint16_t i = 0; i < count; ++i)
-							acc[canonical_row_indices[i]] += WideIntFromInt64(src[row_indices[i]]);
-					}
-					for (uint32_t g = 0; g < distinct_count; ++g)
-					{
-						if (group_counts[g] != 0)
-						{
-							uint8_t *row_ptr = tdc_base + static_cast<size_t>(g) * row_width;
-							AddWide128At(row_ptr, agg_off, acc[g]);
-							AddInt64At(row_ptr, agg_off + 16, group_counts[g]);
-						}
-					}
-					break;
-				}
-				int64_t cnt[64]{};
-				if (row_indices == nullptr)
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						if (nulls[i] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += WideIntFromInt64(src[i]);
-						++cnt[g];
-					}
-				}
-				else
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						acc[g] += WideIntFromInt64(src[r]);
-						++cnt[g];
-					}
-				}
-				for (uint32_t g = 0; g < distinct_count; ++g)
-				{
-					if (cnt[g] != 0)
-					{
-						uint8_t *row_ptr = tdc_base + static_cast<size_t>(g) * row_width;
-						AddWide128At(row_ptr, agg_off, acc[g]);
-						AddInt64At(row_ptr, agg_off + 16, cnt[g]);
-					}
-				}
-				break;
-			}
 			case TdcAggKind::MIN_INT64:
 			case TdcAggKind::MIN_NUMERIC:
 			{
-				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
-				int64_t cur[64];
-				for (uint32_t g = 0; g < distinct_count; ++g)
-					cur[g] = ReadInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off);
-				if (row_indices == nullptr)
+				const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+				switch (in_bank)
 				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						if (nulls[i] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						const int64_t v = src[i];
-						if (cur[g] == INT64_MAX || v < cur[g])
-							cur[g] = v;
-					}
+					case yaap::core::PhysicalType::INT64:
+						DenseSmallMinMaxInt<int64_t, false>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int64_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT32:
+						DenseSmallMinMaxInt<int32_t, false>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int32_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT16:
+						DenseSmallMinMaxInt<int16_t, false>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int16_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::UINT32:
+						DenseSmallMinMaxInt<uint32_t, false>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.uint32_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT8:
+						DenseSmallMinMaxInt<uint8_t, false>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.uint8_columns[agg.src_col_idx], vm);
+						break;
+					default:
+						Assert(false);
+						break;
 				}
-				else
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						const int64_t v = src[r];
-						if (cur[g] == INT64_MAX || v < cur[g])
-							cur[g] = v;
-					}
-				}
-				for (uint32_t g = 0; g < distinct_count; ++g)
-					std::memcpy(tdc_base + static_cast<size_t>(g) * row_width + agg_off, &cur[g], sizeof(int64_t));
 				break;
 			}
 			case TdcAggKind::MAX_INT64:
 			case TdcAggKind::MAX_NUMERIC:
 			{
-				const int64_t *const src = chunk.int64_columns[agg.src_col_idx];
-				const uint8_t *const nulls = chunk.nulls[agg.src_col_idx];
-				int64_t cur[64];
-				for (uint32_t g = 0; g < distinct_count; ++g)
-					cur[g] = ReadInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off);
-				if (row_indices == nullptr)
+				const auto *vm = chunk.validity_masks.try_get(agg.src_col_idx);
+				switch (in_bank)
 				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						if (nulls[i] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						const int64_t v = src[i];
-						if (cur[g] == INT64_MIN || v > cur[g])
-							cur[g] = v;
-					}
+					case yaap::core::PhysicalType::INT64:
+						DenseSmallMinMaxInt<int64_t, true>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int64_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT32:
+						DenseSmallMinMaxInt<int32_t, true>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int32_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT16:
+						DenseSmallMinMaxInt<int16_t, true>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.int16_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::UINT32:
+						DenseSmallMinMaxInt<uint32_t, true>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.uint32_columns[agg.src_col_idx], vm);
+						break;
+					case yaap::core::PhysicalType::INT8:
+						DenseSmallMinMaxInt<uint8_t, true>(tdc_base, row_width, agg_off, canonical_row_indices,
+							row_indices, count, distinct_count, chunk.uint8_columns[agg.src_col_idx], vm);
+						break;
+					default:
+						Assert(false);
+						break;
 				}
-				else
-				{
-					for (uint16_t i = 0; i < count; ++i)
-					{
-						const uint16_t r = row_indices[i];
-						if (nulls[r] != 0)
-							continue;
-						const uint32_t g = canonical_row_indices[i];
-						const int64_t v = src[r];
-						if (cur[g] == INT64_MIN || v > cur[g])
-							cur[g] = v;
-					}
-				}
-				for (uint32_t g = 0; g < distinct_count; ++g)
-					std::memcpy(tdc_base + static_cast<size_t>(g) * row_width + agg_off, &cur[g], sizeof(int64_t));
 				break;
 			}
+			case TdcAggKind::MIN_INT128:
+			case TdcAggKind::MAX_INT128:
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
@@ -2583,6 +3021,15 @@ CombineAggregates(const TupleDataLayout *layout,
 				const int64_t dst = ReadInt64At(dst_row, agg.offset);
 				if (src != INT64_MIN && (dst == INT64_MIN || src > dst))
 					std::memcpy(dst_row + agg.offset, &src, sizeof(int64_t));
+				break;
+			}
+			case TdcAggKind::MIN_INT128:
+			case TdcAggKind::MAX_INT128:
+			{
+				const int64_t src_has = ReadInt64At(src_row, agg.offset + 16);
+				if (src_has != 0)
+					UpdateWideMinMaxAgg(dst_row, agg.offset, ReadWide128At(src_row, agg.offset),
+						agg.kind == TdcAggKind::MAX_INT128);
 				break;
 			}
 			case TdcAggKind::MIN_STRING:

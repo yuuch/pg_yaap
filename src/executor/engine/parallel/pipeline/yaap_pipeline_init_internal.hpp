@@ -91,7 +91,6 @@ using yaap::PhysicalWindow;
 using yaap::SetOperationType;
 
 using pg_yaap::pipeline::AggFuncDesc;
-using pg_yaap::pipeline::ColumnDecodeKind;
 using pg_yaap::pipeline::ColumnSchema;
 using pg_yaap::pipeline::FilterExprDesc;
 using pg_yaap::pipeline::FilterInputDesc;
@@ -267,7 +266,7 @@ const yaap::core::TypeRegistry *type_registry = nullptr;
 struct MaterializedOptExpr {
 const Expression *expr = nullptr;
 yaap::core::LogicalType type{};
-yaap::core::BatchVectorBank bank = yaap::core::BatchVectorBank::INT64;
+yaap::core::PhysicalType phys = yaap::core::PhysicalType::INT64;
 int8_t scale = 0;
 uint8_t slot = 0;
 };
@@ -277,6 +276,8 @@ std::vector<AggFuncDesc> agg_funcs;
 std::vector<TdcAggKind> agg_kinds;
 std::vector<int16_t> agg_numeric_scales;
 std::vector<yaap::core::LogicalType> agg_out_types;
+std::vector<yaap::core::PhysicalType> agg_input_phys;
+std::vector<yaap::core::PhysicalType> agg_output_phys;
 std::vector<uint8_t> agg_input_is_string;
 std::vector<ColumnSchema> group_schemas;
 yaap::core::ExprProgram expr_program;
@@ -592,7 +593,8 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 
 bool
 LookupOrAddScanFilterInputAs(const ColumnSchema &col,
-							 ColumnDecodeKind target_decode_kind,
+							 yaap::core::PhysicalType target_phys,
+							 bool target_is_decimal,
 							 uint8_t target_numeric_scale,
 							 std::vector<FilterInputDesc> &inputs,
 							 uint16_t &out_idx);
@@ -613,7 +615,8 @@ LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
 							 const std::vector<ColumnSchema> &left_schema,
 							 const std::vector<ColumnRef> &right_cols,
 							 const std::vector<ColumnSchema> &right_schema,
-							 ColumnDecodeKind target_decode_kind,
+							 yaap::core::PhysicalType target_phys,
+							 bool target_is_decimal,
 							 uint8_t target_numeric_scale,
 							 std::vector<HashJoinFilterInputDesc> &inputs,
 							 uint16_t &out_idx,
@@ -738,7 +741,7 @@ LookupCachedOptimizerExpr(const Expression *expr,
 
 struct ExprCompileResult {
 	uint8_t slot = 0;
-	yaap::core::BatchVectorBank bank = yaap::core::BatchVectorBank::INT64;
+	yaap::core::PhysicalType phys = yaap::core::PhysicalType::INT64;
 	yaap::core::LogicalType type = yaap::core::LogicalType::Invalid();
 	int8_t numeric_scale = 0;
 };
@@ -762,8 +765,7 @@ CompileOptimizerExpr(const Expression *expr,
 					 const std::vector<ColumnSchema> &schema,
 					 const std::vector<MaterializedOptExpr> *cache,
 					 ExprCompileResult &out,
-					 bool force_new_output_slot = false,
-					 bool widen_int32_to_int64 = false);
+					 bool force_new_output_slot = false);
 
 uint8_t
 NextFreeSlot(const std::vector<ColumnSchema> &schema);
@@ -780,6 +782,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   TdcAggKind &out_kind,
 						   int16_t &out_numeric_scale,
 						   yaap::core::LogicalType &out_type,
+						   yaap::core::PhysicalType &out_input_phys,
+						   yaap::core::PhysicalType &out_output_phys,
 						   bool &out_input_is_string);
 
 bool

@@ -1,5 +1,6 @@
 #include "parallel/pipeline/yaap_pipeline_init_internal.hpp"
 
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -9,6 +10,126 @@ static int
 ExprTypeForLog(const Expression *expr)
 {
 	return expr != nullptr ? static_cast<int>(expr->type) : -1;
+}
+
+static bool
+PopulateConstFilterStepCore(const ColumnSchema *col,
+							const Expression *date_expr,
+							const BoundConstantExpression *constant,
+							const std::string &fn_name,
+							std::vector<char> &string_consts,
+							FilterStep &step);
+
+static bool
+IsFilterDateCol(const ColumnSchema &cs) noexcept
+{
+	return cs.logical_type.id == yaap::core::LogicalTypeId::DATE ||
+		yaap::adapter::postgres::PgEdgeCodec::IsPgDateOid(cs.type_oid);
+}
+
+static bool
+IsPromotableIntOrDecimalCol(const ColumnSchema &cs) noexcept
+{
+	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::LogicalTypeId;
+	using yaap::core::PhysicalType;
+	if (pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(cs))
+		return false;
+	if (cs.logical_type.id == LogicalTypeId::BOOLEAN ||
+		cs.logical_type.id == LogicalTypeId::DATE ||
+		cs.logical_type.id == LogicalTypeId::TIME ||
+		cs.logical_type.id == LogicalTypeId::TIMESTAMP ||
+		cs.logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
+		PgEdgeCodec::IsPgBoolOid(cs.type_oid) ||
+		PgEdgeCodec::IsPgDateOid(cs.type_oid) ||
+		PgEdgeCodec::IsPgTimestampOid(cs.type_oid) ||
+		PgEdgeCodec::IsPgTimestamptzOid(cs.type_oid))
+		return false;
+	const PhysicalType phys = yaap::core::CanonicalBankType(cs.storage_phys);
+	if (pg_yaap::pipeline::ColumnSchemaIsDecimal(cs))
+		return phys == PhysicalType::INT64;
+	return phys == PhysicalType::INT16 ||
+		   phys == PhysicalType::INT32 ||
+		   phys == PhysicalType::UINT32 ||
+		   phys == PhysicalType::INT64;
+}
+
+static bool
+SameFilterColStorage(const ColumnSchema &a, const ColumnSchema &b) noexcept
+{
+	const bool a_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(a);
+	const bool b_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(b);
+	if (a.storage_phys != b.storage_phys ||
+		a_dec != b_dec ||
+		pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(a) !=
+			pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(b) ||
+		IsFilterDateCol(a) != IsFilterDateCol(b))
+		return false;
+	if (a_dec)
+	{
+		int8_t sa = 0;
+		int8_t sb = 0;
+		if (!ColumnNumericScale(a, sa) || !ColumnNumericScale(b, sb) || sa != sb)
+			return false;
+	}
+	return true;
+}
+
+static bool
+SelectSameBankVarFilterStep(const ColumnSchema &left_schema,
+							const ColumnSchema &right_schema,
+							const std::string &fn_name,
+							FilterStep &step) noexcept
+{
+	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::LogicalTypeId;
+	using yaap::core::PhysicalType;
+
+	if (!MapComparisonNameToQualOp(fn_name, step.cmp_op))
+		return false;
+
+	const PhysicalType phys = yaap::core::CanonicalBankType(left_schema.storage_phys);
+	switch (phys)
+	{
+		case PhysicalType::INT8:
+			if (!pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(left_schema) &&
+				left_schema.logical_type.id != LogicalTypeId::BOOLEAN &&
+				!PgEdgeCodec::IsPgBoolOid(left_schema.type_oid))
+				return false;
+			step.op = FilterStepOp::UINT8_CMP_VAR;
+			return true;
+		case PhysicalType::INT16:
+			step.op = FilterStepOp::INT16_CMP_VAR;
+			return true;
+		case PhysicalType::INT32:
+			step.op = FilterStepOp::INT32_CMP_VAR;
+			return true;
+		case PhysicalType::UINT32:
+		{
+			const bool left_is_uint =
+				(left_schema.logical_type.id == LogicalTypeId::UINTEGER ||
+				 PgEdgeCodec::IsPgOidTypeOid(left_schema.type_oid));
+			const bool right_is_uint =
+				(right_schema.logical_type.id == LogicalTypeId::UINTEGER ||
+				 PgEdgeCodec::IsPgOidTypeOid(right_schema.type_oid));
+			if (!(left_is_uint && right_is_uint) &&
+				step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
+				return false;
+			step.op = FilterStepOp::UINT32_CMP_VAR;
+			return true;
+		}
+		case PhysicalType::INT64:
+			step.op = FilterStepOp::INT64_CMP_VAR;
+			return true;
+		case PhysicalType::FLOAT32:
+			step.op = FilterStepOp::FLOAT32_CMP_VAR;
+			return true;
+		case PhysicalType::FLOAT64:
+			step.op = FilterStepOp::FLOAT64_CMP_VAR;
+			return true;
+		default:
+			return false;
+	}
 }
 
 static bool
@@ -360,20 +481,31 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (!ResolveScanFilterColumn(col_expr, outputs, cols, schema, ref, col) || col == nullptr)
 			return false;
 
-		if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN ||
-			col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
-			col->type_oid == BOOLOID ||
-			col->type_oid == OIDOID)
+		using yaap::adapter::postgres::PgEdgeCodec;
+		using yaap::core::LogicalType;
+		using yaap::core::LogicalTypeId;
+		using yaap::core::PhysicalType;
+
+		const PhysicalType phys = yaap::core::CanonicalBankType(col->storage_phys);
+		const bool is_bool = (col->logical_type.id == LogicalTypeId::BOOLEAN || PgEdgeCodec::IsPgBoolOid(col->type_oid));
+		const bool is_uint = (col->logical_type.id == LogicalTypeId::UINTEGER || PgEdgeCodec::IsPgOidTypeOid(col->type_oid));
+		const bool is_date = IsFilterDateCol(*col);
+		const bool is_ts = (col->logical_type.id == LogicalTypeId::TIMESTAMP ||
+							col->logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
+							col->logical_type.id == LogicalTypeId::TIME ||
+							PgEdgeCodec::IsPgTimestampOid(col->type_oid) ||
+							PgEdgeCodec::IsPgTimestamptzOid(col->type_oid));
+		const bool is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*col);
+
+		if (is_bool || is_uint)
 		{
-			/* Handle below via INT32_CMP_CONST without numeric fractional scaling. */
+			/* Handle below via UINT8_CMP_CONST / UINT32_CMP_CONST without numeric fractional scaling. */
 		}
 		else if (constant != nullptr && !constant->is_null &&
 				 constant->value.find('.') != std::string::npos &&
-				 (col->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-				  (col->decode_kind == ColumnDecodeKind::INT64_INT8 &&
-				   col->type_oid != DATEOID &&
-				   col->type_oid != TIMESTAMPOID &&
-				   col->type_oid != TIMESTAMPTZOID)))
+				 (phys == PhysicalType::INT16 ||
+				  (phys == PhysicalType::INT32 && !is_date) ||
+				  (phys == PhysicalType::INT64 && !is_dec && !is_date && !is_ts)))
 		{
 			int8_t const_scale = 0;
 			int64_t scaled_val = 0;
@@ -381,7 +513,8 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 				const_scale < 0 ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op) ||
 				!LookupOrAddScanFilterInputAs(*col,
-											  ColumnDecodeKind::INT64_NUMERIC_SCALED,
+											  PhysicalType::INT64,
+											  true,
 											  static_cast<uint8_t>(const_scale),
 											  inputs,
 											  step.left_idx))
@@ -394,151 +527,8 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (!LookupOrAddScanFilterInput(*col, inputs, step.left_idx))
 			return false;
 
-		if (col->decode_kind == ColumnDecodeKind::INT32_DATE ||
-			(col->decode_kind == ColumnDecodeKind::INT64_INT8 && col->type_oid == DATEOID))
-		{
-			DateADT date_const = 0;
-			if (!EvaluateDateExpression(const_expr, date_const) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
-			{
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
-			}
-			else
-			{
-				step.op = FilterStepOp::INT64_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(static_cast<int64_t>(date_const));
-			}
-			return true;
-		}
-		if (constant == nullptr)
-			return false;
-		if (col->decode_kind == ColumnDecodeKind::INT32_INT4)
-		{
-			Datum datum = 0;
-			if (!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN || col->type_oid == BOOLOID)
-			{
-				if (!ConvertConstantToDatum(constant, BOOLOID, -1, datum))
-					return false;
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(DatumGetBool(datum) ? 1 : 0);
-				return true;
-			}
-			if (col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER || col->type_oid == OIDOID)
-			{
-				if (step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
-					return false;
-				if (!ConvertConstantToDatum(constant, OIDOID, -1, datum))
-					return false;
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
-				return true;
-			}
-			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum))
-				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DatumGetInt32(datum));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT32_CHAR)
-		{
-			int32_t ch = 0;
-			if (!ExtractCharFilterConst(constant, ch) || !MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(ch));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT64_INT8)
-		{
-			Datum datum = 0;
-			const Oid parse_oid =
-				(col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ || col->type_oid == TIMESTAMPTZOID)
-					? TIMESTAMPTZOID
-					: ((col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP || col->type_oid == TIMESTAMPOID)
-						   ? TIMESTAMPOID
-						   : INT8OID);
-			if (!ConvertConstantToDatum(constant, parse_oid, -1, datum) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT64_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DatumGetInt64(datum));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-		{
-			int8_t scale = yaap::core::kDefaultNumericScale;
-			int64_t value = 0;
-			if (ColumnSchemaIsWideNumeric(*col) || !ColumnNumericScale(*col, scale))
-				return false;
-			if (!ScaleNumericConstantToTargetScale(constant, scale, value) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT64_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(value);
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::STRING_REF)
-		{
-			if (col->logical_type.IsValid() &&
-				(!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq()))
-				return false;
-			if (func->function_name == "=")
-				step.op = FilterStepOp::STRING_EQ_CONST;
-			else if (func->function_name == "<>" || func->function_name == "!=")
-				step.op = FilterStepOp::STRING_NE_CONST;
-			else if (func->function_name == "~~" || func->function_name == "!~~" ||
-					 func->function_name == "like" || func->function_name == "not_like")
-			{
-				bool prefix = false;
-				std::string match;
-				if (TryExtractLikePattern(constant, prefix, match))
-				{
-					auto pattern_const = BoundConstantExpression(match, false);
-					if (!StoreStringConstBytes(&pattern_const,
-											   TEXTOID,
-											   -1,
-											   string_consts,
-											   step.const_offset,
-											   step.const_len,
-											   step.const_value))
-						return false;
-					step.op = prefix ? FilterStepOp::STRING_PREFIX_LIKE : FilterStepOp::STRING_CONTAINS_LIKE;
-				}
-				else
-				{
-					if (!PatternUsesOnlyPercentWildcards(constant) ||
-						!StoreStringConstBytes(constant,
-											  TEXTOID,
-											  -1,
-											  string_consts,
-											  step.const_offset,
-											  step.const_len,
-											  step.const_value))
-						return false;
-					step.op = FilterStepOp::STRING_SQL_LIKE;
-				}
-				step.cmp_op = QualOp::EQ;
-				return true;
-			}
-			else
-				return false;
-			if (!StoreStringConstBytes(constant,
-									  col->type_oid,
-									  col->typmod,
-									  string_consts,
-									  step.const_offset,
-									  step.const_len,
-									  step.const_value))
-				return false;
-			step.cmp_op = QualOp::EQ;
-			return true;
-		}
-		return false;
+		return PopulateConstFilterStepCore(
+			col, const_expr, constant, func->function_name, string_consts, step);
 	};
 
 	auto build_prefix_slice_const = [&](const Expression *prefix_expr,
@@ -566,15 +556,15 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		if (constant == nullptr || constant->is_null)
 			return false;
 		if (!ResolveScanFilterColumn(base_col, outputs, cols, schema, ref, col) ||
-			col == nullptr || col->decode_kind != ColumnDecodeKind::STRING_REF ||
+			col == nullptr || col->storage_phys != yaap::core::PhysicalType::STRING ||
 			(col->logical_type.IsValid() &&
 			 (!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq())))
 		{
 			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: prefix compare rejected binding attno=%d found=%d decode_kind=%d",
+				elog(LOG, "pg_yaap: prefix compare rejected binding attno=%d found=%d phys=%d",
 					 static_cast<int>(ref.attno),
 					 col != nullptr ? 1 : 0,
-					 col != nullptr ? static_cast<int>(col->decode_kind) : -1);
+					 col != nullptr ? static_cast<int>(col->storage_phys) : -1);
 			return false;
 		}
 
@@ -593,7 +583,8 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 
 		auto pattern_const = BoundConstantExpression(prefix, false);
 		if (!StoreStringConstBytes(&pattern_const,
-								   TEXTOID,
+								   yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(
+									   yaap::core::LogicalType::Varchar()),
 								   -1,
 								   string_consts,
 								   step.const_offset,
@@ -653,7 +644,7 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 			 left_col != nullptr ? left_col->column_name.c_str() : "",
 			 lhs_ref.varno,
 			 lhs_ref.attno,
-			 lhs_schema != nullptr ? static_cast<int>(lhs_schema->decode_kind) : -1,
+			 lhs_schema != nullptr ? static_cast<int>(lhs_schema->storage_phys) : -1,
 			 rhs_found ? 1 : 0,
 			 right_col != nullptr ? right_col->binding.table_index.index : 0,
 			 right_col != nullptr ? right_col->binding.column_index.index : 0,
@@ -661,7 +652,7 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 			 right_col != nullptr ? right_col->column_name.c_str() : "",
 			 rhs_ref.varno,
 			 rhs_ref.attno,
-			 rhs_schema != nullptr ? static_cast<int>(rhs_schema->decode_kind) : -1,
+			 rhs_schema != nullptr ? static_cast<int>(rhs_schema->storage_phys) : -1,
 			 cols.size(),
 			 schema.size(),
 			 outputs != nullptr ? outputs->size() : 0);
@@ -701,48 +692,46 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		log_compare_failure();
 		return false;
 	}
-	auto is_integral_numeric = [](ColumnDecodeKind kind)
+	if (!SameFilterColStorage(*left_schema, *right_schema))
 	{
-		return kind == ColumnDecodeKind::INT32_INT4 ||
-			kind == ColumnDecodeKind::INT32_DATE ||
-			kind == ColumnDecodeKind::INT64_INT8;
-	};
-	auto is_numeric_family = [&](ColumnDecodeKind kind)
-	{
-		return is_integral_numeric(kind) || kind == ColumnDecodeKind::INT64_NUMERIC_SCALED;
-	};
-	if (left_schema->decode_kind != right_schema->decode_kind)
-	{
-		if (!(is_numeric_family(left_schema->decode_kind) && is_numeric_family(right_schema->decode_kind)))
+		if (!IsPromotableIntOrDecimalCol(*left_schema) ||
+			!IsPromotableIntOrDecimalCol(*right_schema))
 		{
 			log_compare_failure();
 			return false;
 		}
+		const bool left_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*left_schema);
+		const bool right_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*right_schema);
 		int8_t left_scale = 0;
 		int8_t right_scale = 0;
-		if (left_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-			!ColumnNumericScale(*left_schema, left_scale))
+		if (left_dec && !ColumnNumericScale(*left_schema, left_scale))
 		{
 			log_compare_failure();
 			return false;
 		}
-		if (right_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-			!ColumnNumericScale(*right_schema, right_scale))
+		if (right_dec && !ColumnNumericScale(*right_schema, right_scale))
+		{
+			log_compare_failure();
+			return false;
+		}
+		if (left_dec && right_dec && left_scale != right_scale)
 		{
 			log_compare_failure();
 			return false;
 		}
 		const uint8_t target_scale = static_cast<uint8_t>(std::max<int>(left_scale, right_scale));
 		if (!LookupOrAddScanFilterInputAs(*left_schema,
-										 ColumnDecodeKind::INT64_NUMERIC_SCALED,
-										 target_scale,
-										 inputs,
-										 step.left_idx) ||
+										  yaap::core::PhysicalType::INT64,
+										  true,
+										  target_scale,
+										  inputs,
+										  step.left_idx) ||
 			!LookupOrAddScanFilterInputAs(*right_schema,
-										 ColumnDecodeKind::INT64_NUMERIC_SCALED,
-										 target_scale,
-										 inputs,
-										 step.right_idx))
+										  yaap::core::PhysicalType::INT64,
+										  true,
+										  target_scale,
+										  inputs,
+										  step.right_idx))
 		{
 			log_compare_failure();
 			return false;
@@ -750,25 +739,7 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		step.op = FilterStepOp::INT64_CMP_VAR;
 		return finish_step();
 	}
-	if (left_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
-		left_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-		left_schema->decode_kind == ColumnDecodeKind::INT32_CHAR)
-	{
-		if ((left_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
-			 left_schema->type_oid == OIDOID ||
-			 right_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
-			 right_schema->type_oid == OIDOID) &&
-			step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
-		{
-			log_compare_failure();
-			return false;
-		}
-		step.op = FilterStepOp::INT32_CMP_VAR;
-	}
-	else if (left_schema->decode_kind == ColumnDecodeKind::INT64_INT8 ||
-			 left_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-		step.op = FilterStepOp::INT64_CMP_VAR;
-	else
+	if (!SelectSameBankVarFilterStep(*left_schema, *right_schema, func->function_name, step))
 	{
 		log_compare_failure();
 		return false;
@@ -1053,7 +1024,7 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 			(LookupRawColumn(BindingToColumnRef(right_col->binding), left_cols, left_schema, rhs_loc_schema) ||
 			 LookupRawColumn(BindingToColumnRef(right_col->binding), right_cols, right_schema, rhs_loc_schema));
 		elog(LOG,
-			 "pg_yaap: join compare lowering failed fn=%s lhs_type=%d lhs_fn=%s rhs_type=%d rhs_fn=%s lhs_binding=(%zu,%zu) rhs_binding=(%zu,%zu) lhs_found=%d rhs_found=%d lhs_decode=%d rhs_decode=%d",
+			 "pg_yaap: join compare lowering failed fn=%s lhs_type=%d lhs_fn=%s rhs_type=%d rhs_fn=%s lhs_binding=(%zu,%zu) rhs_binding=(%zu,%zu) lhs_found=%d rhs_found=%d lhs_bank=%d rhs_bank=%d",
 			 func->function_name.c_str(),
 			 ExprTypeForLog(func->children[0].get()),
 			 lhs_func != nullptr ? lhs_func->function_name.c_str() : "<non-fn>",
@@ -1065,8 +1036,8 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 			 right_col != nullptr ? right_col->binding.column_index.index : static_cast<size_t>(-1),
 			 lhs_found ? 1 : 0,
 			 rhs_found ? 1 : 0,
-			 lhs_loc_schema != nullptr ? static_cast<int>(lhs_loc_schema->decode_kind) : -1,
-			 rhs_loc_schema != nullptr ? static_cast<int>(rhs_loc_schema->decode_kind) : -1);
+			 lhs_loc_schema != nullptr ? static_cast<int>(lhs_loc_schema->storage_phys) : -1,
+			 rhs_loc_schema != nullptr ? static_cast<int>(rhs_loc_schema->storage_phys) : -1);
 	};
 
 	auto build_const = [&](const Expression *side_expr,
@@ -1077,149 +1048,8 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		const ColumnSchema *col = nullptr;
 		if (!locate(side_expr, col_expr, source_op, step.left_idx, col) || col == nullptr)
 			return false;
-		if (col->decode_kind == ColumnDecodeKind::INT32_DATE ||
-			(col->decode_kind == ColumnDecodeKind::INT64_INT8 && col->type_oid == DATEOID))
-		{
-			DateADT date_const = 0;
-			if (!EvaluateDateExpression(constant, date_const) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			if (col->decode_kind == ColumnDecodeKind::INT32_DATE)
-			{
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
-			}
-			else
-			{
-				step.op = FilterStepOp::INT64_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(static_cast<int64_t>(date_const));
-			}
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT32_INT4)
-		{
-			Datum datum = 0;
-			if (!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			if (col->logical_type.id == yaap::core::LogicalTypeId::BOOLEAN || col->type_oid == BOOLOID)
-			{
-				if (!ConvertConstantToDatum(constant, BOOLOID, -1, datum))
-					return false;
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(DatumGetBool(datum) ? 1 : 0);
-				return true;
-			}
-			if (col->logical_type.id == yaap::core::LogicalTypeId::UINTEGER || col->type_oid == OIDOID)
-			{
-				if (step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
-					return false;
-				if (!ConvertConstantToDatum(constant, OIDOID, -1, datum))
-					return false;
-				step.op = FilterStepOp::INT32_CMP_CONST;
-				step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
-				return true;
-			}
-			if (!ConvertConstantToDatum(constant, INT4OID, -1, datum))
-				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DatumGetInt32(datum));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT32_CHAR)
-		{
-			int32_t ch = 0;
-			if (!ExtractCharFilterConst(constant, ch) || !MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT32_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(ch));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT64_INT8)
-		{
-			Datum datum = 0;
-			const Oid parse_oid =
-				(col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMPTZ || col->type_oid == TIMESTAMPTZOID)
-					? TIMESTAMPTZOID
-					: ((col->logical_type.id == yaap::core::LogicalTypeId::TIMESTAMP || col->type_oid == TIMESTAMPOID)
-						   ? TIMESTAMPOID
-						   : INT8OID);
-			if (!ConvertConstantToDatum(constant, parse_oid, -1, datum) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT64_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(DatumGetInt64(datum));
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-		{
-			int8_t scale = yaap::core::kDefaultNumericScale;
-			int64_t value = 0;
-			if (ColumnSchemaIsWideNumeric(*col) || !ColumnNumericScale(*col, scale))
-				return false;
-			if (!ScaleNumericConstantToTargetScale(constant, scale, value) ||
-				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
-				return false;
-			step.op = FilterStepOp::INT64_CMP_CONST;
-			step.const_value = static_cast<uint64_t>(value);
-			return true;
-		}
-		if (col->decode_kind == ColumnDecodeKind::STRING_REF)
-		{
-			if (col->logical_type.IsValid() &&
-				(!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq()))
-				return false;
-			if (func->function_name == "=")
-				step.op = FilterStepOp::STRING_EQ_CONST;
-			else if (func->function_name == "<>" || func->function_name == "!=")
-				step.op = FilterStepOp::STRING_NE_CONST;
-			else if (func->function_name == "~~" || func->function_name == "!~~" ||
-					 func->function_name == "like" || func->function_name == "not_like")
-			{
-				bool prefix = false;
-				std::string match;
-				if (TryExtractLikePattern(constant, prefix, match))
-				{
-					auto pattern_const = BoundConstantExpression(match, false);
-					if (!StoreStringConstBytes(&pattern_const,
-											   TEXTOID,
-											   -1,
-											   string_consts,
-											   step.const_offset,
-											   step.const_len,
-											   step.const_value))
-						return false;
-					step.op = prefix ? FilterStepOp::STRING_PREFIX_LIKE : FilterStepOp::STRING_CONTAINS_LIKE;
-				}
-				else
-				{
-					if (!PatternUsesOnlyPercentWildcards(constant) ||
-						!StoreStringConstBytes(constant,
-											  TEXTOID,
-											  -1,
-											  string_consts,
-											  step.const_offset,
-											  step.const_len,
-											  step.const_value))
-						return false;
-					step.op = FilterStepOp::STRING_SQL_LIKE;
-				}
-				step.cmp_op = QualOp::EQ;
-				return true;
-			}
-			else
-				return false;
-			if (!StoreStringConstBytes(constant,
-									  col->type_oid,
-									  col->typmod,
-									  string_consts,
-									  step.const_offset,
-									  step.const_len,
-									  step.const_value))
-				return false;
-			step.cmp_op = QualOp::EQ;
-			return true;
-		}
-		return false;
+		return PopulateConstFilterStepCore(
+			col, constant, constant, func->function_name, string_consts, step);
 	};
 
 	auto source_for_column = [&](const BoundColumnRefExpression *col_expr) -> const PhysicalOperator *
@@ -1276,19 +1106,10 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		log_join_compare_failure();
 		return false;
 	}
-	auto is_integral_numeric = [](ColumnDecodeKind kind)
+	if (!SameFilterColStorage(*left_col_schema, *right_col_schema))
 	{
-		return kind == ColumnDecodeKind::INT32_INT4 ||
-			kind == ColumnDecodeKind::INT32_DATE ||
-			kind == ColumnDecodeKind::INT64_INT8;
-	};
-	auto is_numeric_family = [&](ColumnDecodeKind kind)
-	{
-		return is_integral_numeric(kind) || kind == ColumnDecodeKind::INT64_NUMERIC_SCALED;
-	};
-	if (left_col_schema->decode_kind != right_col_schema->decode_kind)
-	{
-		if (!(is_numeric_family(left_col_schema->decode_kind) && is_numeric_family(right_col_schema->decode_kind)))
+		if (!IsPromotableIntOrDecimalCol(*left_col_schema) ||
+			!IsPromotableIntOrDecimalCol(*right_col_schema))
 		{
 			log_join_compare_failure();
 			return false;
@@ -1302,35 +1123,46 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 			log_join_compare_failure();
 			return false;
 		}
-		if (!(is_numeric_family(left_col_schema->decode_kind) && is_numeric_family(right_col_schema->decode_kind)))
+		if (!IsPromotableIntOrDecimalCol(*left_col_schema) ||
+			!IsPromotableIntOrDecimalCol(*right_col_schema))
 		{
 			log_join_compare_failure();
 			return false;
 		}
-		if (!(left_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED ||
-			  left_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-			  left_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
-			  left_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8) ||
-			!(right_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED ||
-			  right_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-			  right_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
-			  right_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8))
+		const bool left_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*left_col_schema);
+		const bool right_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*right_col_schema);
+		int8_t left_scale = 0;
+		int8_t right_scale = 0;
+		if (left_dec && !ColumnNumericScale(*left_col_schema, left_scale))
 		{
 			log_join_compare_failure();
 			return false;
 		}
+		if (right_dec && !ColumnNumericScale(*right_col_schema, right_scale))
+		{
+			log_join_compare_failure();
+			return false;
+		}
+		if (left_dec && right_dec && left_scale != right_scale)
+		{
+			log_join_compare_failure();
+			return false;
+		}
+		const uint8_t target_scale = static_cast<uint8_t>(std::max<int>(left_scale, right_scale));
 		if (!LookupOrAddJoinFilterInputAs(left_ref,
-										 left_cols, left_schema,
-										 right_cols, right_schema,
-										 ColumnDecodeKind::INT64_NUMERIC_SCALED,
-										 0,
-										 inputs, step.left_idx, left_col_schema) ||
+										  left_cols, left_schema,
+										  right_cols, right_schema,
+										  yaap::core::PhysicalType::INT64,
+										  true,
+										  target_scale,
+										  inputs, step.left_idx, left_col_schema) ||
 			!LookupOrAddJoinFilterInputAs(right_ref,
-										 left_cols, left_schema,
-										 right_cols, right_schema,
-										 ColumnDecodeKind::INT64_NUMERIC_SCALED,
-										 0,
-										 inputs, step.right_idx, right_col_schema))
+										  left_cols, left_schema,
+										  right_cols, right_schema,
+										  yaap::core::PhysicalType::INT64,
+										  true,
+										  target_scale,
+										  inputs, step.right_idx, right_col_schema))
 		{
 			log_join_compare_failure();
 			return false;
@@ -1338,30 +1170,222 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		step.op = FilterStepOp::INT64_CMP_VAR;
 		return finish_step();
 	}
-	if (left_col_schema->decode_kind == ColumnDecodeKind::INT32_DATE ||
-		left_col_schema->decode_kind == ColumnDecodeKind::INT32_INT4 ||
-		left_col_schema->decode_kind == ColumnDecodeKind::INT32_CHAR)
-	{
-		if ((left_col_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
-			 left_col_schema->type_oid == OIDOID ||
-			 right_col_schema->logical_type.id == yaap::core::LogicalTypeId::UINTEGER ||
-			 right_col_schema->type_oid == OIDOID) &&
-			step.cmp_op != QualOp::EQ && step.cmp_op != QualOp::NE)
-		{
-			log_join_compare_failure();
-			return false;
-		}
-		step.op = FilterStepOp::INT32_CMP_VAR;
-	}
-	else if (left_col_schema->decode_kind == ColumnDecodeKind::INT64_INT8 ||
-			 left_col_schema->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-		step.op = FilterStepOp::INT64_CMP_VAR;
-	else
+	if (!SelectSameBankVarFilterStep(*left_col_schema, *right_col_schema, func->function_name, step))
 	{
 		log_join_compare_failure();
 		return false;
 	}
 	return finish_step();
+}
+
+static bool
+PopulateConstFilterStepCore(const ColumnSchema *col,
+							const Expression *date_expr,
+							const BoundConstantExpression *constant,
+							const std::string &fn_name,
+							std::vector<char> &string_consts,
+							FilterStep &step)
+{
+	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::LogicalType;
+	using yaap::core::LogicalTypeId;
+	using yaap::core::PhysicalType;
+
+	if (col == nullptr)
+		return false;
+	const PhysicalType phys = yaap::core::CanonicalBankType(col->storage_phys);
+	const bool is_bool = (col->logical_type.id == LogicalTypeId::BOOLEAN || PgEdgeCodec::IsPgBoolOid(col->type_oid));
+	const bool is_uint = (col->logical_type.id == LogicalTypeId::UINTEGER || PgEdgeCodec::IsPgOidTypeOid(col->type_oid));
+	const bool is_date = IsFilterDateCol(*col);
+	const bool is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*col);
+	const bool is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*col);
+
+	if (is_date &&
+		(phys == PhysicalType::INT32 ||
+		 (phys == PhysicalType::INT64 && !is_dec)))
+	{
+		DateADT date_const = 0;
+		if (!EvaluateDateExpression(date_expr, date_const) ||
+			!MapComparisonNameToQualOp(fn_name, step.cmp_op))
+			return false;
+		if (phys == PhysicalType::INT32)
+		{
+			step.op = FilterStepOp::INT32_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(DateADTGetDatum(date_const));
+		}
+		else
+		{
+			step.op = FilterStepOp::INT64_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(static_cast<int64_t>(date_const));
+		}
+		return true;
+	}
+	if (constant == nullptr)
+		return false;
+	if (is_char1)
+	{
+		int32_t ch = 0;
+		if (!ExtractCharFilterConst(constant, ch) ||
+			ch < 0 || ch > 255 ||
+			!MapComparisonNameToQualOp(fn_name, step.cmp_op))
+			return false;
+		step.op = FilterStepOp::UINT8_CMP_CONST;
+		step.const_value = static_cast<uint64_t>(static_cast<uint8_t>(ch));
+		return true;
+	}
+	if (is_dec)
+	{
+		int8_t scale = yaap::core::kDefaultNumericScale;
+		int64_t value = 0;
+		if (phys == PhysicalType::INT128 || ColumnSchemaIsWideNumeric(*col) || !ColumnNumericScale(*col, scale))
+			return false;
+		if (!ScaleNumericConstantToTargetScale(constant, scale, value) ||
+			!MapComparisonNameToQualOp(fn_name, step.cmp_op))
+			return false;
+		step.op = FilterStepOp::INT64_CMP_CONST;
+		step.const_value = static_cast<uint64_t>(value);
+		return true;
+	}
+
+	Datum datum = 0;
+	switch (phys)
+	{
+		case PhysicalType::INT8:
+			if (!is_bool || !MapComparisonNameToQualOp(fn_name, step.cmp_op))
+				return false;
+			if (!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Boolean()), -1, datum))
+				return false;
+			step.op = FilterStepOp::UINT8_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(DatumGetBool(datum) ? 1 : 0);
+			return true;
+
+		case PhysicalType::INT16:
+			if (!MapComparisonNameToQualOp(fn_name, step.cmp_op) ||
+				!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Smallint()), -1, datum))
+				return false;
+			step.op = FilterStepOp::INT16_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(static_cast<uint16_t>(DatumGetInt16(datum)));
+			return true;
+
+		case PhysicalType::INT32:
+			if (!MapComparisonNameToQualOp(fn_name, step.cmp_op) ||
+				!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Integer()), -1, datum))
+				return false;
+			step.op = FilterStepOp::INT32_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(DatumGetInt32(datum));
+			return true;
+
+		case PhysicalType::UINT32:
+			if (!is_uint || !MapComparisonNameToQualOp(fn_name, step.cmp_op) ||
+				!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::UInteger()), -1, datum))
+				return false;
+			step.op = FilterStepOp::UINT32_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(datum)));
+			return true;
+
+		case PhysicalType::INT64:
+		{
+			const Oid parse_oid =
+				(col->logical_type.id == LogicalTypeId::TIMESTAMPTZ || PgEdgeCodec::IsPgTimestamptzOid(col->type_oid))
+					? PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Timestamptz())
+					: ((col->logical_type.id == LogicalTypeId::TIMESTAMP || PgEdgeCodec::IsPgTimestampOid(col->type_oid))
+						   ? PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Timestamp())
+						   : ((col->logical_type.id == LogicalTypeId::TIME)
+								  ? PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Time())
+								  : PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Bigint())));
+			if (!ConvertConstantToDatum(constant, parse_oid, -1, datum) ||
+				!MapComparisonNameToQualOp(fn_name, step.cmp_op))
+				return false;
+			step.op = FilterStepOp::INT64_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(DatumGetInt64(datum));
+			return true;
+		}
+
+		case PhysicalType::FLOAT32:
+		{
+			if (!MapComparisonNameToQualOp(fn_name, step.cmp_op) ||
+				!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Real()), -1, datum))
+				return false;
+			const float f = DatumGetFloat4(datum);
+			uint32_t bits = 0;
+			std::memcpy(&bits, &f, sizeof(float));
+			step.op = FilterStepOp::FLOAT32_CMP_CONST;
+			step.const_value = static_cast<uint64_t>(bits);
+			return true;
+		}
+
+		case PhysicalType::FLOAT64:
+		{
+			if (!MapComparisonNameToQualOp(fn_name, step.cmp_op) ||
+				!ConvertConstantToDatum(constant, PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Double()), -1, datum))
+				return false;
+			const double d = DatumGetFloat8(datum);
+			step.op = FilterStepOp::FLOAT64_CMP_CONST;
+			std::memcpy(&step.const_value, &d, sizeof(double));
+			return true;
+		}
+
+		case PhysicalType::STRING:
+		{
+			if (col->logical_type.IsValid() &&
+				(!col->logical_type.IsStringLike() || !col->logical_type.SupportsByteHashEq()))
+				return false;
+			if (fn_name == "=")
+				step.op = FilterStepOp::STRING_EQ_CONST;
+			else if (fn_name == "<>" || fn_name == "!=")
+				step.op = FilterStepOp::STRING_NE_CONST;
+			else if (fn_name == "~~" || fn_name == "!~~" ||
+					 fn_name == "like" || fn_name == "not_like")
+			{
+				const Oid text_oid = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar());
+				bool prefix = false;
+				std::string match;
+				if (TryExtractLikePattern(constant, prefix, match))
+				{
+					auto pattern_const = BoundConstantExpression(match, false);
+					if (!StoreStringConstBytes(&pattern_const,
+											   text_oid,
+											   -1,
+											   string_consts,
+											   step.const_offset,
+											   step.const_len,
+											   step.const_value))
+						return false;
+					step.op = prefix ? FilterStepOp::STRING_PREFIX_LIKE : FilterStepOp::STRING_CONTAINS_LIKE;
+				}
+				else
+				{
+					if (!PatternUsesOnlyPercentWildcards(constant) ||
+						!StoreStringConstBytes(constant,
+											  text_oid,
+											  -1,
+											  string_consts,
+											  step.const_offset,
+											  step.const_len,
+											  step.const_value))
+						return false;
+					step.op = FilterStepOp::STRING_SQL_LIKE;
+				}
+				step.cmp_op = QualOp::EQ;
+				return true;
+			}
+			else
+				return false;
+			if (!StoreStringConstBytes(constant,
+									  col->type_oid,
+									  col->typmod,
+									  string_consts,
+									  step.const_offset,
+									  step.const_len,
+									  step.const_value))
+				return false;
+			step.cmp_op = QualOp::EQ;
+			return true;
+		}
+
+		default:
+			return false;
+	}
 }
 
 bool

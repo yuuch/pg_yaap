@@ -43,8 +43,9 @@ TailWordMask(uint16_t n)
 	return rem == 0 ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1u);
 }
 
+template <typename T>
 static inline bool
-CompareValuesInt32(int32_t l, int32_t r, QualOp op)
+CompareValuesOrdered(T l, T r, QualOp op) noexcept
 {
 	switch (op)
 	{
@@ -59,25 +60,68 @@ CompareValuesInt32(int32_t l, int32_t r, QualOp op)
 }
 
 static inline bool
-CompareValuesWide128(NumericWideInt l, NumericWideInt r, QualOp op)
+CompareValuesFloatPg(float l, float r, QualOp op) noexcept
 {
+	const int c = ::yaap::core::kernels::CompareFloatPg(l, r);
 	switch (op)
 	{
-		case QualOp::LE: return l <= r;
-		case QualOp::LT: return l <  r;
-		case QualOp::EQ: return l == r;
-		case QualOp::GE: return l >= r;
-		case QualOp::GT: return l >  r;
-		case QualOp::NE: return l != r;
+		case QualOp::LE: return c <= 0;
+		case QualOp::LT: return c <  0;
+		case QualOp::EQ: return c == 0;
+		case QualOp::GE: return c >= 0;
+		case QualOp::GT: return c >  0;
+		case QualOp::NE: return c != 0;
 	}
 	return false;
+}
+
+static inline bool
+CompareValuesDoublePg(double l, double r, QualOp op) noexcept
+{
+	const int c = ::yaap::core::kernels::CompareDoublePg(l, r);
+	switch (op)
+	{
+		case QualOp::LE: return c <= 0;
+		case QualOp::LT: return c <  0;
+		case QualOp::EQ: return c == 0;
+		case QualOp::GE: return c >= 0;
+		case QualOp::GT: return c >  0;
+		case QualOp::NE: return c != 0;
+	}
+	return false;
+}
+
+template <typename T>
+static inline bool
+CompareTypedValues(T l, T r, QualOp op) noexcept
+{
+	if constexpr (std::is_same_v<T, float>)
+		return CompareValuesFloatPg(l, r, op);
+	else if constexpr (std::is_same_v<T, double>)
+		return CompareValuesDoublePg(l, r, op);
+	else
+		return CompareValuesOrdered<T>(l, r, op);
 }
 
 struct ResolvedInputBinding {
 	uint8_t slot = 0;
-	ColumnDecodeKind decode_kind = ColumnDecodeKind::NONE;
-	ColumnDecodeKind source_decode_kind = ColumnDecodeKind::NONE;
+	yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType source_phys = yaap::core::PhysicalType::INT64;
 	uint8_t numeric_scale = 0;
+	uint8_t flags = 0;
+
+	constexpr bool is_decimal() const noexcept
+	{
+		return (storage_phys == yaap::core::PhysicalType::INT64 ||
+				storage_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagTargetDecimal) != 0;
+	}
+	constexpr bool source_is_decimal() const noexcept
+	{
+		return (source_phys == yaap::core::PhysicalType::INT64 ||
+				source_phys == yaap::core::PhysicalType::INT128) &&
+			(flags & kFilterInputFlagSourceDecimal) != 0;
+	}
 };
 
 static inline ResolvedInputBinding
@@ -97,18 +141,41 @@ ResolveInputBinding(const FilterInputDesc *inputs,
 		b.slot = in.dst_col;
 	else
 		b.slot = in.attno > 0 ? static_cast<uint8_t>(in.attno - 1) : in.dst_col;
-	b.decode_kind = in.decode_kind;
-	b.source_decode_kind = in.source_decode_kind;
+	b.storage_phys = in.storage_phys;
+	b.source_phys = in.source_phys;
 	b.numeric_scale = in.numeric_scale;
+	b.flags = in.flags;
 	return b;
 }
 
-static inline bool
-IsInt32Kind(ColumnDecodeKind k)
+static inline NumericWideInt
+ReadPromotedWide128Core(const PipelineChunk &chunk,
+                        uint8_t slot,
+                        yaap::core::PhysicalType source_phys,
+                        bool target_is_decimal,
+                        bool source_is_decimal,
+                        uint8_t numeric_scale,
+                        uint16_t row)
 {
-	return k == ColumnDecodeKind::INT32_INT4 ||
-		k == ColumnDecodeKind::INT32_DATE ||
-		k == ColumnDecodeKind::INT32_CHAR;
+	const auto bank = yaap::core::CanonicalBankType(source_phys);
+	if (bank == yaap::core::PhysicalType::INT128)
+		return chunk.get_int128(slot, row);
+
+	int64_t val = 0;
+	switch (bank)
+	{
+		case yaap::core::PhysicalType::INT8:   val = static_cast<int64_t>(chunk.get_uint8(slot, row)); break;
+		case yaap::core::PhysicalType::INT16:  val = static_cast<int64_t>(chunk.get_int16(slot, row)); break;
+		case yaap::core::PhysicalType::INT32:  val = static_cast<int64_t>(chunk.get_int32(slot, row)); break;
+		case yaap::core::PhysicalType::UINT32: val = static_cast<int64_t>(chunk.get_uint32(slot, row)); break;
+		case yaap::core::PhysicalType::INT64:  val = chunk.get_int64(slot, row); break;
+		default:
+			elog(ERROR, "pg_yaap: unsupported source_phys=%u in ReadPromotedWide128",
+			     static_cast<unsigned>(source_phys));
+	}
+	if (!source_is_decimal && target_is_decimal && numeric_scale > 0)
+		return WideIntFromInt64(val) * WideIntFromInt64(Pow10ScaleFactor(numeric_scale));
+	return WideIntFromInt64(val);
 }
 
 static inline NumericWideInt
@@ -116,43 +183,90 @@ ReadPromotedWide128(const PipelineChunk &chunk,
                     const ResolvedInputBinding &b,
                     uint16_t row)
 {
-	if (IsInt32Kind(b.source_decode_kind))
-	{
-		const int64_t v = static_cast<int64_t>(chunk.get_int32(b.slot, row));
-		if (b.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED && b.numeric_scale > 0)
-			return WideIntFromInt64(v) * WideIntFromInt64(Pow10ScaleFactor(b.numeric_scale));
-		return WideIntFromInt64(v);
-	}
-	if (b.source_decode_kind == ColumnDecodeKind::INT64_INT8 &&
-		b.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		b.numeric_scale > 0)
-	{
-		return WideIntFromInt64(chunk.get_int64(b.slot, row)) *
-			WideIntFromInt64(Pow10ScaleFactor(b.numeric_scale));
-	}
-	return chunk.get_wide128(b.slot, row);
+	return ReadPromotedWide128Core(
+		chunk, b.slot, b.source_phys, b.is_decimal(), b.source_is_decimal(), b.numeric_scale, row);
+}
+
+template <typename T>
+static inline T
+GetChunkTypedValue(const PipelineChunk &chunk, uint8_t slot, uint16_t row)
+{
+	if constexpr (std::is_same_v<T, uint8_t>)
+		return chunk.get_uint8(slot, row);
+	else if constexpr (std::is_same_v<T, int16_t>)
+		return chunk.get_int16(slot, row);
+	else if constexpr (std::is_same_v<T, int32_t>)
+		return chunk.get_int32(slot, row);
+	else if constexpr (std::is_same_v<T, uint32_t>)
+		return chunk.get_uint32(slot, row);
+	else if constexpr (std::is_same_v<T, int64_t>)
+		return chunk.get_int64(slot, row);
+	else if constexpr (std::is_same_v<T, float>)
+		return chunk.get_float32(slot, row);
+	else if constexpr (std::is_same_v<T, double>)
+		return chunk.get_double(slot, row);
+}
+
+template <typename T>
+static inline const T *
+TryGetChunkTypedColumn(const PipelineChunk &chunk, uint8_t slot) noexcept
+{
+	if constexpr (std::is_same_v<T, uint8_t>)
+		return chunk.uint8_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, int16_t>)
+		return chunk.int16_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, int32_t>)
+		return chunk.int32_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, uint32_t>)
+		return chunk.uint32_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, int64_t>)
+		return chunk.int64_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, float>)
+		return chunk.float32_columns.try_get(slot);
+	else if constexpr (std::is_same_v<T, double>)
+		return chunk.double_columns.try_get(slot);
 }
 
 static inline bool
 InputIsDirectFlatInt64(const PipelineChunk &chunk, const ResolvedInputBinding &b)
 {
-	if (chunk.is_constant(b.slot) || chunk.has_int64_dictionary(b.slot) || chunk.has_wide128(b.slot))
+	if (chunk.is_constant(b.slot) || chunk.has_dictionary(b.slot))
 		return false;
-	if (IsInt32Kind(b.source_decode_kind))
+	if (yaap::core::CanonicalBankType(b.source_phys) != yaap::core::PhysicalType::INT64)
 		return false;
-	if (b.source_decode_kind == ColumnDecodeKind::INT64_INT8 &&
-		b.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		b.numeric_scale > 0)
+	if (!b.source_is_decimal() && b.is_decimal() && b.numeric_scale > 0)
 		return false;
 	return chunk.int64_columns.has_slot(b.slot);
 }
 
+template <typename T>
 static inline bool
-InputIsDirectFlatInt32(const PipelineChunk &chunk, const ResolvedInputBinding &b)
+InputMatchesExpectedBank(const ResolvedInputBinding &b) noexcept
+{
+	const auto bank = yaap::core::CanonicalBankType(b.source_phys);
+	if constexpr (std::is_same_v<T, uint8_t>)
+		return bank == yaap::core::PhysicalType::INT8;
+	else if constexpr (std::is_same_v<T, int16_t>)
+		return bank == yaap::core::PhysicalType::INT16;
+	else if constexpr (std::is_same_v<T, int32_t>)
+		return bank == yaap::core::PhysicalType::INT32;
+	else if constexpr (std::is_same_v<T, uint32_t>)
+		return bank == yaap::core::PhysicalType::UINT32;
+	else if constexpr (std::is_same_v<T, float>)
+		return bank == yaap::core::PhysicalType::FLOAT32;
+	else if constexpr (std::is_same_v<T, double>)
+		return bank == yaap::core::PhysicalType::FLOAT64;
+	return false;
+}
+
+template <typename T>
+static inline bool
+InputIsDirectFlat(const PipelineChunk &chunk, const ResolvedInputBinding &b)
 {
 	return !chunk.is_constant(b.slot) &&
-		!chunk.has_int32_dictionary(b.slot) &&
-		chunk.int32_columns.has_slot(b.slot);
+		!chunk.has_dictionary(b.slot) &&
+		InputMatchesExpectedBank<T>(b) &&
+		TryGetChunkTypedColumn<T>(chunk, b.slot) != nullptr;
 }
 
 template <QualOp Op, typename T>
@@ -194,22 +308,20 @@ EvalSimdCmpVarWord(const T *__restrict lcol, const T *__restrict rcol, uint16_t 
 template <QualOp Op, typename T>
 static void
 EvalDenseFlatCmpConst(const T *__restrict data,
-                      const uint8_t *__restrict null_bytes,
+                      const ::yaap::core::EvalValidityMask *__restrict vm,
                       T rhs,
                       uint16_t logical_n,
                       FilterBoolVec &out)
 {
 	const uint16_t nwords = (logical_n + 63u) / 64u;
+	const bool all_valid = (vm == nullptr || vm->all_valid);
 	for (uint16_t w = 0; w < nwords; ++w)
 	{
 		const uint16_t base = static_cast<uint16_t>(w * 64u);
 		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
 		const uint64_t t_word = EvalSimdCmpConstWord<Op, T>(data + base, rhs, limit);
 		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-		const uint64_t null_mask = (null_bytes != nullptr)
-			? ::pg_yaap::detail::PackNonZeroBytes64(null_bytes + base, limit)
-			: 0;
-		const uint64_t v_word = (~null_mask) & tail;
+		const uint64_t v_word = all_valid ? tail : (vm->words[w] & tail);
 		out.valid_words[w] = v_word;
 		out.true_words[w] = t_word & v_word;
 	}
@@ -219,24 +331,25 @@ template <QualOp Op, typename T>
 static void
 EvalDenseFlatCmpVar(const T *__restrict lcol,
                     const T *__restrict rcol,
-                    const uint8_t *__restrict ln,
-                    const uint8_t *__restrict rn,
+                    const ::yaap::core::EvalValidityMask *__restrict lvm,
+                    const ::yaap::core::EvalValidityMask *__restrict rvm,
                     uint16_t logical_n,
                     FilterBoolVec &out)
 {
 	const uint16_t nwords = (logical_n + 63u) / 64u;
+	const bool l_all_valid = (lvm == nullptr || lvm->all_valid);
+	const bool r_all_valid = (rvm == nullptr || rvm->all_valid);
 	for (uint16_t w = 0; w < nwords; ++w)
 	{
 		const uint16_t base = static_cast<uint16_t>(w * 64u);
 		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
 		const uint64_t t_word = EvalSimdCmpVarWord<Op, T>(lcol + base, rcol + base, limit);
 		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-		uint64_t null_mask = 0;
-		if (ln != nullptr)
-			null_mask |= ::pg_yaap::detail::PackNonZeroBytes64(ln + base, limit);
-		if (rn != nullptr)
-			null_mask |= ::pg_yaap::detail::PackNonZeroBytes64(rn + base, limit);
-		const uint64_t v_word = (~null_mask) & tail;
+		uint64_t v_word = tail;
+		if (!l_all_valid)
+			v_word &= lvm->words[w];
+		if (!r_all_valid)
+			v_word &= rvm->words[w];
 		out.valid_words[w] = v_word;
 		out.true_words[w] = t_word & v_word;
 	}
@@ -246,27 +359,27 @@ template <typename T>
 static void
 DispatchDenseFlatCmpVar(const T *lcol,
                         const T *rcol,
-                        const uint8_t *ln,
-                        const uint8_t *rn,
+                        const ::yaap::core::EvalValidityMask *lvm,
+                        const ::yaap::core::EvalValidityMask *rvm,
                         QualOp op,
                         uint16_t logical_n,
                         FilterBoolVec &out)
 {
 	switch (op)
 	{
-		case QualOp::LE: EvalDenseFlatCmpVar<QualOp::LE>(lcol, rcol, ln, rn, logical_n, out); break;
-		case QualOp::LT: EvalDenseFlatCmpVar<QualOp::LT>(lcol, rcol, ln, rn, logical_n, out); break;
-		case QualOp::EQ: EvalDenseFlatCmpVar<QualOp::EQ>(lcol, rcol, ln, rn, logical_n, out); break;
-		case QualOp::GE: EvalDenseFlatCmpVar<QualOp::GE>(lcol, rcol, ln, rn, logical_n, out); break;
-		case QualOp::GT: EvalDenseFlatCmpVar<QualOp::GT>(lcol, rcol, ln, rn, logical_n, out); break;
-		case QualOp::NE: EvalDenseFlatCmpVar<QualOp::NE>(lcol, rcol, ln, rn, logical_n, out); break;
+		case QualOp::LE: EvalDenseFlatCmpVar<QualOp::LE>(lcol, rcol, lvm, rvm, logical_n, out); break;
+		case QualOp::LT: EvalDenseFlatCmpVar<QualOp::LT>(lcol, rcol, lvm, rvm, logical_n, out); break;
+		case QualOp::EQ: EvalDenseFlatCmpVar<QualOp::EQ>(lcol, rcol, lvm, rvm, logical_n, out); break;
+		case QualOp::GE: EvalDenseFlatCmpVar<QualOp::GE>(lcol, rcol, lvm, rvm, logical_n, out); break;
+		case QualOp::GT: EvalDenseFlatCmpVar<QualOp::GT>(lcol, rcol, lvm, rvm, logical_n, out); break;
+		case QualOp::NE: EvalDenseFlatCmpVar<QualOp::NE>(lcol, rcol, lvm, rvm, logical_n, out); break;
 	}
 }
 
 template <typename T>
 static void
 DispatchDenseFlatCmpConst(const T *data,
-                          const uint8_t *null_bytes,
+                          const ::yaap::core::EvalValidityMask *vm,
                           T rhs,
                           QualOp op,
                           uint16_t logical_n,
@@ -274,12 +387,180 @@ DispatchDenseFlatCmpConst(const T *data,
 {
 	switch (op)
 	{
-		case QualOp::LE: EvalDenseFlatCmpConst<QualOp::LE>(data, null_bytes, rhs, logical_n, out); break;
-		case QualOp::LT: EvalDenseFlatCmpConst<QualOp::LT>(data, null_bytes, rhs, logical_n, out); break;
-		case QualOp::EQ: EvalDenseFlatCmpConst<QualOp::EQ>(data, null_bytes, rhs, logical_n, out); break;
-		case QualOp::GE: EvalDenseFlatCmpConst<QualOp::GE>(data, null_bytes, rhs, logical_n, out); break;
-		case QualOp::GT: EvalDenseFlatCmpConst<QualOp::GT>(data, null_bytes, rhs, logical_n, out); break;
-		case QualOp::NE: EvalDenseFlatCmpConst<QualOp::NE>(data, null_bytes, rhs, logical_n, out); break;
+		case QualOp::LE: EvalDenseFlatCmpConst<QualOp::LE>(data, vm, rhs, logical_n, out); break;
+		case QualOp::LT: EvalDenseFlatCmpConst<QualOp::LT>(data, vm, rhs, logical_n, out); break;
+		case QualOp::EQ: EvalDenseFlatCmpConst<QualOp::EQ>(data, vm, rhs, logical_n, out); break;
+		case QualOp::GE: EvalDenseFlatCmpConst<QualOp::GE>(data, vm, rhs, logical_n, out); break;
+		case QualOp::GT: EvalDenseFlatCmpConst<QualOp::GT>(data, vm, rhs, logical_n, out); break;
+		case QualOp::NE: EvalDenseFlatCmpConst<QualOp::NE>(data, vm, rhs, logical_n, out); break;
+	}
+}
+
+template <typename T>
+static void
+EvalDenseFlatFloatCmpConstPg(const T *__restrict data,
+                             const ::yaap::core::EvalValidityMask *__restrict vm,
+                             T rhs,
+                             QualOp op,
+                             uint16_t logical_n,
+                             FilterBoolVec &out)
+{
+	const uint16_t nwords = (logical_n + 63u) / 64u;
+	const bool all_valid = (vm == nullptr || vm->all_valid);
+	for (uint16_t w = 0; w < nwords; ++w)
+	{
+		const uint16_t base = static_cast<uint16_t>(w * 64u);
+		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+		uint64_t t_word = 0;
+		for (uint16_t bit = 0; bit < limit; ++bit)
+		{
+			if (CompareTypedValues<T>(data[base + bit], rhs, op))
+				t_word |= (uint64_t{1} << bit);
+		}
+		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+		const uint64_t v_word = all_valid ? tail : (vm->words[w] & tail);
+		out.valid_words[w] = v_word;
+		out.true_words[w] = t_word & v_word;
+	}
+}
+
+template <typename T>
+static void
+EvalDenseFlatFloatCmpVarPg(const T *__restrict lcol,
+                           const T *__restrict rcol,
+                           const ::yaap::core::EvalValidityMask *__restrict lvm,
+                           const ::yaap::core::EvalValidityMask *__restrict rvm,
+                           QualOp op,
+                           uint16_t logical_n,
+                           FilterBoolVec &out)
+{
+	const uint16_t nwords = (logical_n + 63u) / 64u;
+	const bool l_all_valid = (lvm == nullptr || lvm->all_valid);
+	const bool r_all_valid = (rvm == nullptr || rvm->all_valid);
+	for (uint16_t w = 0; w < nwords; ++w)
+	{
+		const uint16_t base = static_cast<uint16_t>(w * 64u);
+		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+		uint64_t t_word = 0;
+		for (uint16_t bit = 0; bit < limit; ++bit)
+		{
+			if (CompareTypedValues<T>(lcol[base + bit], rcol[base + bit], op))
+				t_word |= (uint64_t{1} << bit);
+		}
+		const uint64_t tail = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+		uint64_t v_word = tail;
+		if (!l_all_valid)
+			v_word &= lvm->words[w];
+		if (!r_all_valid)
+			v_word &= rvm->words[w];
+		out.valid_words[w] = v_word;
+		out.true_words[w] = t_word & v_word;
+	}
+}
+
+template <typename T>
+static void
+EvalTypedCmpConstStep(const PipelineChunk &chunk,
+                      const ResolvedInputBinding &lb,
+                      T rhs,
+                      QualOp op,
+                      uint16_t logical_n,
+                      bool dense,
+                      uint16_t nwords,
+                      FilterBoolVec &out)
+{
+	if (chunk.is_constant(lb.slot))
+	{
+		const bool valid = !chunk.is_null(lb.slot, 0);
+		const bool pass = valid && CompareTypedValues<T>(GetChunkTypedValue<T>(chunk, lb.slot, 0), rhs, op);
+		for (uint16_t w = 0; w < nwords; ++w)
+		{
+			const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+			out.valid_words[w] = valid ? mask : 0;
+			out.true_words[w] = pass ? mask : 0;
+		}
+		return;
+	}
+	if (dense && InputIsDirectFlat<T>(chunk, lb))
+	{
+		if constexpr (std::is_floating_point_v<T>)
+			EvalDenseFlatFloatCmpConstPg<T>(
+				TryGetChunkTypedColumn<T>(chunk, lb.slot),
+				chunk.validity_masks.try_get(lb.slot),
+				rhs, op, logical_n, out);
+		else
+			DispatchDenseFlatCmpConst<T>(
+				TryGetChunkTypedColumn<T>(chunk, lb.slot),
+				chunk.validity_masks.try_get(lb.slot),
+				rhs, op, logical_n, out);
+		return;
+	}
+	for (uint16_t w = 0; w < nwords; ++w)
+	{
+		const uint16_t base = static_cast<uint16_t>(w * 64u);
+		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+		uint64_t t_word = 0, v_word = 0;
+		for (uint16_t bit = 0; bit < limit; ++bit)
+		{
+			const uint16_t row = chunk.physical_row(base + bit);
+			if (chunk.is_null(lb.slot, row))
+				continue;
+			v_word |= (uint64_t{1} << bit);
+			if (CompareTypedValues<T>(GetChunkTypedValue<T>(chunk, lb.slot, row), rhs, op))
+				t_word |= (uint64_t{1} << bit);
+		}
+		out.valid_words[w] = v_word;
+		out.true_words[w] = t_word;
+	}
+}
+
+template <typename T>
+static void
+EvalTypedCmpVarStep(const PipelineChunk &chunk,
+                    const ResolvedInputBinding &lb,
+                    const ResolvedInputBinding &rb,
+                    QualOp op,
+                    uint16_t logical_n,
+                    bool dense,
+                    uint16_t nwords,
+                    FilterBoolVec &out)
+{
+	if (dense && InputIsDirectFlat<T>(chunk, lb) && InputIsDirectFlat<T>(chunk, rb))
+	{
+		if constexpr (std::is_floating_point_v<T>)
+			EvalDenseFlatFloatCmpVarPg<T>(
+				TryGetChunkTypedColumn<T>(chunk, lb.slot),
+				TryGetChunkTypedColumn<T>(chunk, rb.slot),
+				chunk.validity_masks.try_get(lb.slot),
+				chunk.validity_masks.try_get(rb.slot),
+				op, logical_n, out);
+		else
+			DispatchDenseFlatCmpVar<T>(
+				TryGetChunkTypedColumn<T>(chunk, lb.slot),
+				TryGetChunkTypedColumn<T>(chunk, rb.slot),
+				chunk.validity_masks.try_get(lb.slot),
+				chunk.validity_masks.try_get(rb.slot),
+				op, logical_n, out);
+		return;
+	}
+	for (uint16_t w = 0; w < nwords; ++w)
+	{
+		const uint16_t base = static_cast<uint16_t>(w * 64u);
+		const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
+		uint64_t t_word = 0, v_word = 0;
+		for (uint16_t bit = 0; bit < limit; ++bit)
+		{
+			const uint16_t row = chunk.physical_row(base + bit);
+			if (chunk.is_null(lb.slot, row) || chunk.is_null(rb.slot, row))
+				continue;
+			v_word |= (uint64_t{1} << bit);
+			if (CompareTypedValues<T>(GetChunkTypedValue<T>(chunk, lb.slot, row),
+			                          GetChunkTypedValue<T>(chunk, rb.slot, row),
+			                          op))
+				t_word |= (uint64_t{1} << bit);
+		}
+		out.valid_words[w] = v_word;
+		out.true_words[w] = t_word;
 	}
 }
 
@@ -340,47 +621,49 @@ EvalFilterStepVector(const FilterStep &step,
 			}
 			return;
 		}
+		case FilterStepOp::UINT8_CMP_CONST:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			EvalTypedCmpConstStep<uint8_t>(
+				chunk, lb, static_cast<uint8_t>(step.const_value), step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::INT16_CMP_CONST:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			EvalTypedCmpConstStep<int16_t>(
+				chunk, lb, static_cast<int16_t>(step.const_value), step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
 		case FilterStepOp::INT32_CMP_CONST:
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
-			const int32_t rhs = static_cast<int32_t>(step.const_value);
-			if (chunk.is_constant(lb.slot))
-			{
-				const bool valid = !chunk.is_null(lb.slot, 0);
-				const bool pass = valid && CompareValuesInt32(chunk.get_int32(lb.slot, 0), rhs, step.cmp_op);
-				for (uint16_t w = 0; w < nwords; ++w)
-				{
-					const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-					out.valid_words[w] = valid ? mask : 0;
-					out.true_words[w] = pass ? mask : 0;
-				}
-				return;
-			}
-			if (dense && InputIsDirectFlatInt32(chunk, lb))
-			{
-				DispatchDenseFlatCmpConst<int32_t>(
-					chunk.int32_columns[lb.slot],
-					chunk.nulls.try_get(lb.slot),
-					rhs, step.cmp_op, logical_n, out);
-				return;
-			}
-			for (uint16_t w = 0; w < nwords; ++w)
-			{
-				const uint16_t base = static_cast<uint16_t>(w * 64u);
-				const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-				uint64_t t_word = 0, v_word = 0;
-				for (uint16_t bit = 0; bit < limit; ++bit)
-				{
-					const uint16_t row = chunk.physical_row(base + bit);
-					if (chunk.is_null(lb.slot, row))
-						continue;
-					v_word |= (uint64_t{1} << bit);
-					if (CompareValuesInt32(chunk.get_int32(lb.slot, row), rhs, step.cmp_op))
-						t_word |= (uint64_t{1} << bit);
-				}
-				out.valid_words[w] = v_word;
-				out.true_words[w] = t_word;
-			}
+			EvalTypedCmpConstStep<int32_t>(
+				chunk, lb, static_cast<int32_t>(step.const_value), step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::UINT32_CMP_CONST:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			EvalTypedCmpConstStep<uint32_t>(
+				chunk, lb, static_cast<uint32_t>(step.const_value), step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::FLOAT32_CMP_CONST:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const uint32_t bits = static_cast<uint32_t>(step.const_value);
+			float rhs = 0.0f;
+			std::memcpy(&rhs, &bits, sizeof(rhs));
+			EvalTypedCmpConstStep<float>(chunk, lb, rhs, step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::FLOAT64_CMP_CONST:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			double rhs = 0.0;
+			std::memcpy(&rhs, &step.const_value, sizeof(rhs));
+			EvalTypedCmpConstStep<double>(chunk, lb, rhs, step.cmp_op, logical_n, dense, nwords, out);
 			return;
 		}
 		case FilterStepOp::INT64_CMP_CONST:
@@ -390,7 +673,7 @@ EvalFilterStepVector(const FilterStep &step,
 			if (chunk.is_constant(lb.slot))
 			{
 				const bool valid = !chunk.is_null(lb.slot, 0);
-				const bool pass = valid && CompareValuesWide128(
+				const bool pass = valid && CompareValuesOrdered<NumericWideInt>(
 					ReadPromotedWide128(chunk, lb, 0), WideIntFromInt64(rhs64), step.cmp_op);
 				for (uint16_t w = 0; w < nwords; ++w)
 				{
@@ -404,7 +687,7 @@ EvalFilterStepVector(const FilterStep &step,
 			{
 				DispatchDenseFlatCmpConst<int64_t>(
 					chunk.int64_columns[lb.slot],
-					chunk.nulls.try_get(lb.slot),
+					chunk.validity_masks.try_get(lb.slot),
 					rhs64, step.cmp_op, logical_n, out);
 				return;
 			}
@@ -420,57 +703,61 @@ EvalFilterStepVector(const FilterStep &step,
 					if (chunk.is_null(lb.slot, row))
 						continue;
 					v_word |= (uint64_t{1} << bit);
-					if (CompareValuesWide128(ReadPromotedWide128(chunk, lb, row), rhs, step.cmp_op))
+					if (CompareValuesOrdered<NumericWideInt>(ReadPromotedWide128(chunk, lb, row), rhs, step.cmp_op))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
 				out.true_words[w] = t_word;
 			}
+			return;
+		}
+		case FilterStepOp::UINT8_CMP_VAR:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
+			EvalTypedCmpVarStep<uint8_t>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::INT16_CMP_VAR:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
+			EvalTypedCmpVarStep<int16_t>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
 			return;
 		}
 		case FilterStepOp::INT32_CMP_VAR:
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
-			if (dense && InputIsDirectFlatInt32(chunk, lb) && InputIsDirectFlatInt32(chunk, rb))
-			{
-				DispatchDenseFlatCmpVar<int32_t>(
-					chunk.int32_columns[lb.slot],
-					chunk.int32_columns[rb.slot],
-					chunk.nulls.try_get(lb.slot),
-					chunk.nulls.try_get(rb.slot),
-					step.cmp_op,
-					logical_n,
-					out);
-				return;
-			}
-			for (uint16_t w = 0; w < nwords; ++w)
-			{
-				const uint16_t base = static_cast<uint16_t>(w * 64u);
-				const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-				uint64_t t_word = 0, v_word = 0;
-				for (uint16_t bit = 0; bit < limit; ++bit)
-				{
-					const uint16_t row = chunk.physical_row(base + bit);
-					if (chunk.is_null(lb.slot, row) || chunk.is_null(rb.slot, row))
-						continue;
-					v_word |= (uint64_t{1} << bit);
-					if (CompareValuesInt32(chunk.get_int32(lb.slot, row),
-										   chunk.get_int32(rb.slot, row), step.cmp_op))
-						t_word |= (uint64_t{1} << bit);
-				}
-				out.valid_words[w] = v_word;
-				out.true_words[w] = t_word;
-			}
+			EvalTypedCmpVarStep<int32_t>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::UINT32_CMP_VAR:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
+			EvalTypedCmpVarStep<uint32_t>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::FLOAT32_CMP_VAR:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
+			EvalTypedCmpVarStep<float>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
+			return;
+		}
+		case FilterStepOp::FLOAT64_CMP_VAR:
+		{
+			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
+			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
+			EvalTypedCmpVarStep<double>(chunk, lb, rb, step.cmp_op, logical_n, dense, nwords, out);
 			return;
 		}
 		case FilterStepOp::INT64_CMP_VAR:
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const ResolvedInputBinding rb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.right_idx);
-			const bool numeric_pair =
-				(lb.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-				 rb.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
+			const bool numeric_pair = (lb.is_decimal() && rb.is_decimal());
 			const uint8_t target_scale = numeric_pair
 				? std::max(lb.numeric_scale, rb.numeric_scale) : 0;
 			const NumericWideInt l_mul = (numeric_pair && lb.numeric_scale < target_scale)
@@ -486,8 +773,8 @@ EvalFilterStepVector(const FilterStep &step,
 				DispatchDenseFlatCmpVar<int64_t>(
 					chunk.int64_columns[lb.slot],
 					chunk.int64_columns[rb.slot],
-					chunk.nulls.try_get(lb.slot),
-					chunk.nulls.try_get(rb.slot),
+					chunk.validity_masks.try_get(lb.slot),
+					chunk.validity_masks.try_get(rb.slot),
 					step.cmp_op,
 					logical_n,
 					out);
@@ -507,7 +794,7 @@ EvalFilterStepVector(const FilterStep &step,
 					v_word |= (uint64_t{1} << bit);
 					const NumericWideInt l = ReadPromotedWide128(chunk, lb, row) * l_mul;
 					const NumericWideInt r = ReadPromotedWide128(chunk, rb, row) * r_mul;
-					if (CompareValuesWide128(l, r, step.cmp_op))
+					if (CompareValuesOrdered<NumericWideInt>(l, r, step.cmp_op))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -654,17 +941,23 @@ EvalFilterStepVector(const FilterStep &step,
 			const bool want_null = (step.op == FilterStepOp::IS_NULL);
 			if (dense && !chunk.is_constant(lb.slot) && !chunk.has_any_dictionary())
 			{
-				const uint8_t *nb = chunk.nulls.try_get(lb.slot);
+				const ::yaap::core::EvalValidityMask *vm = chunk.validity_masks.try_get(lb.slot);
+				if (vm == nullptr || vm->all_valid)
+				{
+					for (uint16_t w = 0; w < nwords; ++w)
+					{
+						const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
+						out.valid_words[w] = mask;
+						out.true_words[w] = want_null ? 0 : mask;
+					}
+					return;
+				}
 				for (uint16_t w = 0; w < nwords; ++w)
 				{
 					const uint64_t mask = (w + 1 == nwords) ? TailWordMask(logical_n) : ~uint64_t{0};
-					const uint16_t base = static_cast<uint16_t>(w * 64u);
-					const uint16_t limit = std::min<uint16_t>(64u, static_cast<uint16_t>(logical_n - base));
-					const uint64_t null_bits = (nb != nullptr)
-						? ::pg_yaap::detail::PackNonZeroBytes64(nb + base, limit)
-						: 0;
+					const uint64_t v_bits = vm->words[w] & mask;
 					out.valid_words[w] = mask;
-					out.true_words[w] = (want_null ? null_bits : (~null_bits)) & mask;
+					out.true_words[w] = (want_null ? (~v_bits) : v_bits) & mask;
 				}
 				return;
 			}
@@ -859,27 +1152,124 @@ EvalJoinFilterProgramAtRow0(const HashJoinFilterInputDesc *inputs,
 					pass = valid && (((true_regs >> step.left_idx) & 1u) == 0);
 					break;
 				}
+				case FilterStepOp::UINT8_CMP_CONST:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<uint8_t>(
+							filter_chunk.get_uint8(static_cast<uint8_t>(step.left_idx), 0),
+							static_cast<uint8_t>(step.const_value), step.cmp_op);
+					break;
+				case FilterStepOp::INT16_CMP_CONST:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<int16_t>(
+							filter_chunk.get_int16(static_cast<uint8_t>(step.left_idx), 0),
+							static_cast<int16_t>(step.const_value), step.cmp_op);
+					break;
 				case FilterStepOp::INT32_CMP_CONST:
 					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
 					if (valid)
-						pass = CompareValuesInt32(
+						pass = CompareTypedValues<int32_t>(
 							filter_chunk.get_int32(static_cast<uint8_t>(step.left_idx), 0),
 							static_cast<int32_t>(step.const_value), step.cmp_op);
+					break;
+				case FilterStepOp::UINT32_CMP_CONST:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<uint32_t>(
+							filter_chunk.get_uint32(static_cast<uint8_t>(step.left_idx), 0),
+							static_cast<uint32_t>(step.const_value), step.cmp_op);
+					break;
+				case FilterStepOp::FLOAT32_CMP_CONST:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
+					if (valid)
+					{
+						const uint32_t bits = static_cast<uint32_t>(step.const_value);
+						float rhs = 0.0f;
+						std::memcpy(&rhs, &bits, sizeof(rhs));
+						pass = CompareTypedValues<float>(
+							filter_chunk.get_float32(static_cast<uint8_t>(step.left_idx), 0),
+							rhs, step.cmp_op);
+					}
+					break;
+				case FilterStepOp::FLOAT64_CMP_CONST:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
+					if (valid)
+					{
+						double rhs = 0.0;
+						std::memcpy(&rhs, &step.const_value, sizeof(rhs));
+						pass = CompareTypedValues<double>(
+							filter_chunk.get_double(static_cast<uint8_t>(step.left_idx), 0),
+							rhs, step.cmp_op);
+					}
 					break;
 				case FilterStepOp::INT64_CMP_CONST:
 					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0);
 					if (valid)
-						pass = CompareValuesWide128(
-							filter_chunk.get_wide128(static_cast<uint8_t>(step.left_idx), 0),
-							WideIntFromInt64(static_cast<int64_t>(step.const_value)), step.cmp_op);
+					{
+						const uint8_t lslot = static_cast<uint8_t>(step.left_idx);
+						const NumericWideInt lhs = (inputs != nullptr && step.left_idx < n_inputs)
+							? ReadPromotedWide128Core(
+								filter_chunk, lslot, inputs[step.left_idx].storage_phys,
+								inputs[step.left_idx].is_decimal(), inputs[step.left_idx].is_decimal(),
+								inputs[step.left_idx].numeric_scale, 0)
+							: WideIntFromInt64(filter_chunk.get_int64(lslot, 0));
+						pass = CompareValuesOrdered<NumericWideInt>(
+							lhs, WideIntFromInt64(static_cast<int64_t>(step.const_value)), step.cmp_op);
+					}
+					break;
+				case FilterStepOp::UINT8_CMP_VAR:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
+						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<uint8_t>(
+							filter_chunk.get_uint8(static_cast<uint8_t>(step.left_idx), 0),
+							filter_chunk.get_uint8(static_cast<uint8_t>(step.right_idx), 0),
+							step.cmp_op);
+					break;
+				case FilterStepOp::INT16_CMP_VAR:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
+						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<int16_t>(
+							filter_chunk.get_int16(static_cast<uint8_t>(step.left_idx), 0),
+							filter_chunk.get_int16(static_cast<uint8_t>(step.right_idx), 0),
+							step.cmp_op);
 					break;
 				case FilterStepOp::INT32_CMP_VAR:
 					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
 						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
 					if (valid)
-						pass = CompareValuesInt32(
+						pass = CompareTypedValues<int32_t>(
 							filter_chunk.get_int32(static_cast<uint8_t>(step.left_idx), 0),
 							filter_chunk.get_int32(static_cast<uint8_t>(step.right_idx), 0),
+							step.cmp_op);
+					break;
+				case FilterStepOp::UINT32_CMP_VAR:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
+						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<uint32_t>(
+							filter_chunk.get_uint32(static_cast<uint8_t>(step.left_idx), 0),
+							filter_chunk.get_uint32(static_cast<uint8_t>(step.right_idx), 0),
+							step.cmp_op);
+					break;
+				case FilterStepOp::FLOAT32_CMP_VAR:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
+						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<float>(
+							filter_chunk.get_float32(static_cast<uint8_t>(step.left_idx), 0),
+							filter_chunk.get_float32(static_cast<uint8_t>(step.right_idx), 0),
+							step.cmp_op);
+					break;
+				case FilterStepOp::FLOAT64_CMP_VAR:
+					valid = !filter_chunk.is_null(static_cast<uint8_t>(step.left_idx), 0) &&
+						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
+					if (valid)
+						pass = CompareTypedValues<double>(
+							filter_chunk.get_double(static_cast<uint8_t>(step.left_idx), 0),
+							filter_chunk.get_double(static_cast<uint8_t>(step.right_idx), 0),
 							step.cmp_op);
 					break;
 				case FilterStepOp::INT64_CMP_VAR:
@@ -887,11 +1277,23 @@ EvalJoinFilterProgramAtRow0(const HashJoinFilterInputDesc *inputs,
 						!filter_chunk.is_null(static_cast<uint8_t>(step.right_idx), 0);
 					if (valid)
 					{
-						NumericWideInt l = filter_chunk.get_wide128(static_cast<uint8_t>(step.left_idx), 0);
-						NumericWideInt r = filter_chunk.get_wide128(static_cast<uint8_t>(step.right_idx), 0);
-						if (inputs != nullptr &&
-							inputs[step.left_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-							inputs[step.right_idx].decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+						const uint8_t lslot = static_cast<uint8_t>(step.left_idx);
+						const uint8_t rslot = static_cast<uint8_t>(step.right_idx);
+						NumericWideInt l = (inputs != nullptr && step.left_idx < n_inputs)
+							? ReadPromotedWide128Core(
+								filter_chunk, lslot, inputs[step.left_idx].storage_phys,
+								inputs[step.left_idx].is_decimal(), inputs[step.left_idx].is_decimal(),
+								inputs[step.left_idx].numeric_scale, 0)
+							: WideIntFromInt64(filter_chunk.get_int64(lslot, 0));
+						NumericWideInt r = (inputs != nullptr && step.right_idx < n_inputs)
+							? ReadPromotedWide128Core(
+								filter_chunk, rslot, inputs[step.right_idx].storage_phys,
+								inputs[step.right_idx].is_decimal(), inputs[step.right_idx].is_decimal(),
+								inputs[step.right_idx].numeric_scale, 0)
+							: WideIntFromInt64(filter_chunk.get_int64(rslot, 0));
+						if (inputs != nullptr && step.left_idx < n_inputs && step.right_idx < n_inputs &&
+							inputs[step.left_idx].is_decimal() &&
+							inputs[step.right_idx].is_decimal())
 						{
 							const uint8_t target_scale = std::max(
 								inputs[step.left_idx].numeric_scale,
@@ -901,7 +1303,7 @@ EvalJoinFilterProgramAtRow0(const HashJoinFilterInputDesc *inputs,
 							if (inputs[step.right_idx].numeric_scale < target_scale)
 								r *= WideIntFromInt64(Pow10ScaleFactor(target_scale - inputs[step.right_idx].numeric_scale));
 						}
-						pass = CompareValuesWide128(l, r, step.cmp_op);
+						pass = CompareValuesOrdered<NumericWideInt>(l, r, step.cmp_op);
 					}
 					break;
 				case FilterStepOp::STRING_EQ_CONST:

@@ -143,24 +143,100 @@ struct MaskFrame {
 	uint8_t out_slot = 0;
 };
 
-static void
+static inline void
 EmitNullConstant(EvalBatchArena &arena, const StepOperand &out)
 {
-	switch (out.bank)
+	arena.SetNullConstant(out.slot, out.BankType());
+}
+
+template <typename T>
+static void
+CopySameBankRows(const EvalCtx &ctx,
+				 const EvalBatch &batch,
+				 const EvalValidityMask *src_v,
+				 EvalValidityMask *dst_v,
+				 bool src_has_nulls,
+				 const T *in_ptr,
+				 T *out_ptr)
+{
+	const uint16_t count = batch.physical_count;
+	if (batch.IsDenseFlat(ctx))
 	{
-		case BatchVectorBank::INT32:
-			arena.SetInt32Constant(out.slot, 0, true);
-			break;
-		case BatchVectorBank::INT64:
-			arena.SetInt64Constant(out.slot, 0, true);
-			break;
-		case BatchVectorBank::DOUBLE:
-			arena.SetDoubleConstant(out.slot, 0.0, true);
-			break;
-		case BatchVectorBank::STRING:
-			arena.SetStringConstant(out.slot, "", 0, true);
-			break;
+		if (src_has_nulls)
+			dst_v->copy_from(*src_v, count);
+		else
+			dst_v->set_all_valid();
+		std::memcpy(out_ptr, in_ptr, static_cast<size_t>(count) * sizeof(T));
+		return;
 	}
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		const bool is_n = src_has_nulls && src_v->row_is_null(row);
+		dst_v->set_row_null(row, is_n);
+		if (!is_n)
+			out_ptr[row] = in_ptr[row];
+	});
+}
+
+static NumericWideInt
+ReadConstantAsInt128(const EvalBatchArena &arena, const StepOperand &src) noexcept
+{
+	switch (src.BankType())
+	{
+		case PhysicalType::INT8:   return WideIntFromInt64(static_cast<int64_t>(arena.ConstantUInt8(src.slot)));
+		case PhysicalType::INT16:  return WideIntFromInt64(static_cast<int64_t>(arena.ConstantInt16(src.slot)));
+		case PhysicalType::INT32:  return WideIntFromInt64(static_cast<int64_t>(arena.ConstantInt32(src.slot)));
+		case PhysicalType::UINT32: return WideIntFromInt64(static_cast<int64_t>(arena.ConstantUInt32(src.slot)));
+		case PhysicalType::INT64:  return WideIntFromInt64(arena.ConstantInt64(src.slot));
+		case PhysicalType::INT128: return arena.ConstantInt128(src.slot);
+		default:                   return WideIntFromInt64(0);
+	}
+}
+
+static NumericWideInt
+ReadFlatAsInt128(const EvalBatchArena &arena, const StepOperand &src, uint16_t row) noexcept
+{
+	switch (src.BankType())
+	{
+		case PhysicalType::INT8:   return WideIntFromInt64(static_cast<int64_t>(arena.TryUInt8Slot(src.slot)[row]));
+		case PhysicalType::INT16:  return WideIntFromInt64(static_cast<int64_t>(arena.TryInt16Slot(src.slot)[row]));
+		case PhysicalType::INT32:  return WideIntFromInt64(static_cast<int64_t>(arena.TryInt32Slot(src.slot)[row]));
+		case PhysicalType::UINT32: return WideIntFromInt64(static_cast<int64_t>(arena.TryUInt32Slot(src.slot)[row]));
+		case PhysicalType::INT64:  return WideIntFromInt64(arena.TryInt64Slot(src.slot)[row]);
+		case PhysicalType::INT128: return arena.TryInt128Slot(src.slot)[row];
+		default:                   return WideIntFromInt64(0);
+	}
+}
+
+static double
+ReadConstantAsDouble(const EvalBatchArena &arena, const StepOperand &src) noexcept
+{
+	return (src.BankType() == PhysicalType::FLOAT32)
+		? static_cast<double>(arena.ConstantFloat32(src.slot))
+		: arena.ConstantDouble(src.slot);
+}
+
+static double
+ReadFlatAsDouble(const EvalBatchArena &arena, const StepOperand &src, uint16_t row) noexcept
+{
+	return (src.BankType() == PhysicalType::FLOAT32)
+		? static_cast<double>(arena.TryFloat32Slot(src.slot)[row])
+		: arena.TryDoubleSlot(src.slot)[row];
+}
+
+template <typename DstT, DstT *(EvalBatchArena::*EnsureFn)(uint8_t)>
+static void
+FillConstantScalarRows(EvalBatchArena &arena,
+					   const EvalBatch &batch,
+					   const EvalCtx &ctx,
+					   uint8_t slot,
+					   DstT val,
+					   EvalValidityMask *dst_v)
+{
+	DstT *out_ptr = (arena.*EnsureFn)(slot);
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		out_ptr[row] = val;
+		dst_v->set_valid(row);
+	});
 }
 
 static void
@@ -170,7 +246,10 @@ CopySlotActiveRows(const EvalCtx &ctx,
 				   const StepOperand &dst)
 {
 	EvalBatchArena *arena = batch.arena;
-	if (src.slot == dst.slot && src.bank == dst.bank)
+	const PhysicalType src_bank = src.BankType();
+	const PhysicalType dst_bank = dst.BankType();
+
+	if (src.slot == dst.slot && src_bank == dst_bank)
 	{
 		if (ctx.active_rows_override == nullptr)
 			return;
@@ -181,7 +260,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 
 	if (ctx.active_rows_override == nullptr && arena->IsConstant(src.slot))
 	{
-		if (src.bank == dst.bank)
+		if (src_bank == dst_bank)
 		{
 			arena->CopyConstantSlot(dst.slot, src.slot);
 			return;
@@ -191,296 +270,215 @@ CopySlotActiveRows(const EvalCtx &ctx,
 			EmitNullConstant(*arena, dst);
 			return;
 		}
-		if (src.bank == BatchVectorBank::INT32 && dst.bank == BatchVectorBank::INT64)
+		if (dst_bank == PhysicalType::FLOAT64)
 		{
-			arena->SetInt64Constant(dst.slot, static_cast<int64_t>(arena->ConstantInt32(src.slot)), false);
+			arena->SetDoubleConstant(dst.slot, ReadConstantAsDouble(*arena, src), false);
 			return;
 		}
-		if (src.bank == BatchVectorBank::INT64 && dst.bank == BatchVectorBank::INT32)
+		if (dst_bank == PhysicalType::FLOAT32)
 		{
-			arena->SetInt32Constant(dst.slot, static_cast<int32_t>(arena->ConstantInt64(src.slot)), false);
+			arena->SetFloat32Constant(dst.slot, static_cast<float>(ReadConstantAsDouble(*arena, src)), false);
 			return;
+		}
+		if (dst_bank != PhysicalType::STRING)
+		{
+			const NumericWideInt w = ReadConstantAsInt128(*arena, src);
+			switch (dst_bank)
+			{
+				case PhysicalType::INT8:   arena->SetUInt8Constant(dst.slot, static_cast<uint8_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::INT16:  arena->SetInt16Constant(dst.slot, static_cast<int16_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::INT32:  arena->SetInt32Constant(dst.slot, static_cast<int32_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::UINT32: arena->SetUInt32Constant(dst.slot, static_cast<uint32_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::INT64:  arena->SetInt64Constant(dst.slot, static_cast<int64_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::INT128: arena->SetInt128Constant(dst.slot, w, false); return;
+				default: break;
+			}
 		}
 	}
 
 	arena->ClearConstant(dst.slot);
-	if (ctx.active_rows_override == nullptr)
-		arena->ClearWide128(dst.slot);
-	uint8_t *dst_nulls = arena->EnsureNullsSlot(dst.slot);
+	EvalValidityMask *dst_v = arena->EnsureValiditySlot(dst.slot);
 
 	if (arena->IsConstant(src.slot))
 	{
-		const bool is_null = arena->ConstantIsNull(src.slot);
-		if (is_null)
+		if (arena->ConstantIsNull(src.slot))
 		{
-			if (dst.bank == BatchVectorBank::INT64 && arena->HasWide128(dst.slot))
-			{
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) { dst_nulls[row] = 1; });
-			}
-			else
-			{
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) { dst_nulls[row] = 1; });
-			}
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) { dst_v->set_null(row); });
 			return;
 		}
-		switch (dst.bank)
+		switch (dst_bank)
 		{
-			case BatchVectorBank::INT32:
-			{
-				const int32_t v = (src.bank == BatchVectorBank::INT32)
-					? arena->ConstantInt32(src.slot)
-					: static_cast<int32_t>(arena->ConstantInt64(src.slot));
-				int32_t *out_ptr = arena->EnsureInt32Slot(dst.slot);
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					out_ptr[row] = v;
-					dst_nulls[row] = 0;
-				});
+			case PhysicalType::INT8:
+				FillConstantScalarRows<uint8_t, &EvalBatchArena::EnsureUInt8Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<uint8_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
 				break;
-			}
-			case BatchVectorBank::INT64:
-			{
-				if (src.bank == BatchVectorBank::INT64 && arena->ConstantIsWide128(src.slot))
-				{
-					NumericWideInt *wdst = arena->EnsureWide128Slot(dst.slot, batch.physical_count);
-					int64_t *idst = arena->EnsureInt64Slot(dst.slot);
-					const NumericWideInt w = arena->ConstantWide128(src.slot);
-					const int64_t lo = static_cast<int64_t>(WideIntLow64(w));
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						wdst[row] = w;
-						idst[row] = lo;
-						dst_nulls[row] = 0;
-					});
-				}
-				else
-				{
-					const int64_t v = (src.bank == BatchVectorBank::INT32)
-						? static_cast<int64_t>(arena->ConstantInt32(src.slot))
-						: arena->ConstantInt64(src.slot);
-					if (arena->HasWide128(dst.slot))
-					{
-						NumericWideInt *wdst = arena->EnsureWide128Slot(dst.slot, batch.physical_count);
-						int64_t *idst = arena->EnsureInt64Slot(dst.slot);
-						const NumericWideInt w = WideIntFromInt64(v);
-						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-							wdst[row] = w;
-							idst[row] = v;
-							dst_nulls[row] = 0;
-						});
-					}
-					else
-					{
-						int64_t *out_ptr = arena->EnsureInt64Slot(dst.slot);
-						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-							out_ptr[row] = v;
-							dst_nulls[row] = 0;
-						});
-					}
-				}
+			case PhysicalType::INT16:
+				FillConstantScalarRows<int16_t, &EvalBatchArena::EnsureInt16Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<int16_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
 				break;
-			}
-			case BatchVectorBank::DOUBLE:
-			{
-				const double v = arena->ConstantDouble(src.slot);
-				double *out_ptr = arena->EnsureDoubleSlot(dst.slot);
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					out_ptr[row] = v;
-					dst_nulls[row] = 0;
-				});
+			case PhysicalType::INT32:
+				FillConstantScalarRows<int32_t, &EvalBatchArena::EnsureInt32Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<int32_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
 				break;
-			}
-			case BatchVectorBank::STRING:
-			{
-				const EvalStringRef v = arena->ConstantString(src.slot);
-				EvalStringRef *out_ptr = arena->EnsureStringSlot(dst.slot);
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					out_ptr[row] = v;
-					dst_nulls[row] = 0;
-				});
+			case PhysicalType::UINT32:
+				FillConstantScalarRows<uint32_t, &EvalBatchArena::EnsureUInt32Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<uint32_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
 				break;
-			}
+			case PhysicalType::INT64:
+				FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<int64_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
+				break;
+			case PhysicalType::INT128:
+				FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
+					*arena, batch, ctx, dst.slot, ReadConstantAsInt128(*arena, src), dst_v);
+				break;
+			case PhysicalType::FLOAT32:
+				FillConstantScalarRows<float, &EvalBatchArena::EnsureFloat32Slot>(
+					*arena, batch, ctx, dst.slot, static_cast<float>(ReadConstantAsDouble(*arena, src)), dst_v);
+				break;
+			case PhysicalType::FLOAT64:
+				FillConstantScalarRows<double, &EvalBatchArena::EnsureDoubleSlot>(
+					*arena, batch, ctx, dst.slot, ReadConstantAsDouble(*arena, src), dst_v);
+				break;
+			case PhysicalType::STRING:
+				FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
+					*arena, batch, ctx, dst.slot, arena->ConstantString(src.slot), dst_v);
+				break;
+			default:
+				throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported CopySlotActiveRows constant target bank");
 		}
 		return;
 	}
 
-	/* Ensure dictionary is materialized if present on source slot. */
-	if (arena->HasDictionary(src.slot, src.bank))
-		arena->MaterializeDictionary(src.slot, src.bank);
+	if (arena->HasDictionary(src.slot))
+		arena->MaterializeDictionary(src.slot);
 
-	const uint8_t *src_nulls = arena->TryNullsSlot(src.slot);
-	if (src_nulls == nullptr)
+	const EvalValidityMask *src_v = arena->TryValiditySlot(src.slot);
+	const uint16_t count = batch.physical_count;
+	const bool src_has_nulls = (src_v != nullptr) && src_v->has_any_null(count);
+
+	if (src_bank == dst_bank)
 	{
-		/* Nulls slot absent implies all valid only if slot allocated; guard cleanly. */
-		src_nulls = arena->EnsureNullsSlot(src.slot);
+		switch (dst_bank)
+		{
+			case PhysicalType::INT8:
+				CopySameBankRows<uint8_t>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureUInt8Slot(src.slot), arena->EnsureUInt8Slot(dst.slot));
+				return;
+			case PhysicalType::INT16:
+				CopySameBankRows<int16_t>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureInt16Slot(src.slot), arena->EnsureInt16Slot(dst.slot));
+				return;
+			case PhysicalType::INT32:
+				CopySameBankRows<int32_t>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureInt32Slot(src.slot), arena->EnsureInt32Slot(dst.slot));
+				return;
+			case PhysicalType::UINT32:
+				CopySameBankRows<uint32_t>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureUInt32Slot(src.slot), arena->EnsureUInt32Slot(dst.slot));
+				return;
+			case PhysicalType::INT64:
+				CopySameBankRows<int64_t>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureInt64Slot(src.slot), arena->EnsureInt64Slot(dst.slot));
+				return;
+			case PhysicalType::INT128:
+				CopySameBankRows<NumericWideInt>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureInt128Slot(src.slot), arena->EnsureInt128Slot(dst.slot));
+				return;
+			case PhysicalType::FLOAT32:
+				CopySameBankRows<float>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureFloat32Slot(src.slot), arena->EnsureFloat32Slot(dst.slot));
+				return;
+			case PhysicalType::FLOAT64:
+				CopySameBankRows<double>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureDoubleSlot(src.slot), arena->EnsureDoubleSlot(dst.slot));
+				return;
+			case PhysicalType::STRING:
+				CopySameBankRows<EvalStringRef>(ctx, batch, src_v, dst_v, src_has_nulls,
+					arena->EnsureStringSlot(src.slot), arena->EnsureStringSlot(dst.slot));
+				return;
+			default:
+				throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported CopySlotActiveRows bank");
+		}
 	}
 
-	const bool dense = batch.IsDenseFlat(ctx);
-	const uint16_t count = batch.physical_count;
+	auto copy_converted = [&](auto &&write_fn) {
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+			const bool is_n = src_has_nulls && src_v->row_is_null(row);
+			dst_v->set_row_null(row, is_n);
+			if (!is_n)
+				write_fn(row);
+		});
+	};
 
-	switch (dst.bank)
+	switch (dst_bank)
 	{
-		case BatchVectorBank::INT32:
+		case PhysicalType::INT8:
+		{
+			uint8_t *out_ptr = arena->EnsureUInt8Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<uint8_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+			});
+			break;
+		}
+		case PhysicalType::INT16:
+		{
+			int16_t *out_ptr = arena->EnsureInt16Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<int16_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+			});
+			break;
+		}
+		case PhysicalType::INT32:
 		{
 			int32_t *out_ptr = arena->EnsureInt32Slot(dst.slot);
-			if (src.bank == BatchVectorBank::INT32)
-			{
-				const int32_t *in_ptr = arena->EnsureInt32Slot(src.slot);
-				if (dense)
-				{
-					std::memcpy(dst_nulls, src_nulls, count);
-					std::memcpy(out_ptr, in_ptr, count * sizeof(int32_t));
-					return;
-				}
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					dst_nulls[row] = src_nulls[row];
-					if (src_nulls[row] == 0)
-						out_ptr[row] = in_ptr[row];
-				});
-			}
-			else
-			{
-				const int64_t *in_ptr = arena->EnsureInt64Slot(src.slot);
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					dst_nulls[row] = src_nulls[row];
-					if (src_nulls[row] == 0)
-						out_ptr[row] = static_cast<int32_t>(in_ptr[row]);
-				});
-			}
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<int32_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+			});
 			break;
 		}
-		case BatchVectorBank::INT64:
+		case PhysicalType::UINT32:
 		{
-			const bool src_wide = (src.bank == BatchVectorBank::INT64) && arena->HasWide128(src.slot);
-			const bool dst_wide = arena->HasWide128(dst.slot);
-			if (src_wide || dst_wide)
-			{
-				/* Ensure/backfill destination wide buffer before hoisting source wide pointer. */
-				NumericWideInt *wdst = arena->EnsureWide128Slot(dst.slot, count);
-				int64_t *idst = arena->EnsureInt64Slot(dst.slot);
-				const NumericWideInt *wsrc = src_wide ? arena->TryWide128Slot(src.slot) : nullptr;
-				const int32_t *i32src = (src.bank == BatchVectorBank::INT32) ? arena->TryInt32Slot(src.slot) : nullptr;
-				const int64_t *i64src = (!src_wide && src.bank == BatchVectorBank::INT64) ? arena->TryInt64Slot(src.slot) : nullptr;
-				if (dense)
-				{
-					std::memcpy(dst_nulls, src_nulls, count);
-					if (wsrc != nullptr)
-					{
-						for (uint16_t r = 0; r < count; ++r)
-						{
-							if (src_nulls[r] == 0)
-							{
-								wdst[r] = wsrc[r];
-								idst[r] = static_cast<int64_t>(WideIntLow64(wsrc[r]));
-							}
-						}
-					}
-					else if (i32src != nullptr)
-					{
-						for (uint16_t r = 0; r < count; ++r)
-						{
-							if (src_nulls[r] == 0)
-							{
-								const int64_t v = static_cast<int64_t>(i32src[r]);
-								wdst[r] = WideIntFromInt64(v);
-								idst[r] = v;
-							}
-						}
-					}
-					else if (i64src != nullptr)
-					{
-						for (uint16_t r = 0; r < count; ++r)
-						{
-							if (src_nulls[r] == 0)
-							{
-								const int64_t v = i64src[r];
-								wdst[r] = WideIntFromInt64(v);
-								idst[r] = v;
-							}
-						}
-					}
-					return;
-				}
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					dst_nulls[row] = src_nulls[row];
-					if (src_nulls[row] == 0)
-					{
-						const NumericWideInt w = (wsrc != nullptr)
-							? wsrc[row]
-							: (i32src != nullptr ? WideIntFromInt64(i32src[row])
-							   : (i64src != nullptr ? WideIntFromInt64(i64src[row]) : WideIntFromInt64(0)));
-						wdst[row] = w;
-						idst[row] = static_cast<int64_t>(WideIntLow64(w));
-					}
-				});
-				return;
-			}
-			int64_t *out_ptr = arena->EnsureInt64Slot(dst.slot);
-			if (src.bank == BatchVectorBank::INT32)
-			{
-				const int32_t *in_ptr = arena->EnsureInt32Slot(src.slot);
-				if (dense)
-				{
-					std::memcpy(dst_nulls, src_nulls, count);
-					for (uint16_t r = 0; r < count; ++r)
-						out_ptr[r] = static_cast<int64_t>(in_ptr[r]);
-					return;
-				}
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					dst_nulls[row] = src_nulls[row];
-					if (src_nulls[row] == 0)
-						out_ptr[row] = static_cast<int64_t>(in_ptr[row]);
-				});
-			}
-			else
-			{
-				const int64_t *in_ptr = arena->EnsureInt64Slot(src.slot);
-				if (dense)
-				{
-					std::memcpy(dst_nulls, src_nulls, count);
-					std::memcpy(out_ptr, in_ptr, count * sizeof(int64_t));
-					return;
-				}
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					dst_nulls[row] = src_nulls[row];
-					if (src_nulls[row] == 0)
-						out_ptr[row] = in_ptr[row];
-				});
-			}
+			uint32_t *out_ptr = arena->EnsureUInt32Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<uint32_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+			});
 			break;
 		}
-		case BatchVectorBank::DOUBLE:
+		case PhysicalType::INT64:
+		{
+			int64_t *out_ptr = arena->EnsureInt64Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<int64_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+			});
+			break;
+		}
+		case PhysicalType::INT128:
+		{
+			NumericWideInt *out_ptr = arena->EnsureInt128Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = ReadFlatAsInt128(*arena, src, row);
+			});
+			break;
+		}
+		case PhysicalType::FLOAT32:
+		{
+			float *out_ptr = arena->EnsureFloat32Slot(dst.slot);
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = static_cast<float>(ReadFlatAsDouble(*arena, src, row));
+			});
+			break;
+		}
+		case PhysicalType::FLOAT64:
 		{
 			double *out_ptr = arena->EnsureDoubleSlot(dst.slot);
-			const double *in_ptr = arena->EnsureDoubleSlot(src.slot);
-			if (dense)
-			{
-				std::memcpy(dst_nulls, src_nulls, count);
-				std::memcpy(out_ptr, in_ptr, count * sizeof(double));
-				return;
-			}
-			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				dst_nulls[row] = src_nulls[row];
-				if (src_nulls[row] == 0)
-					out_ptr[row] = in_ptr[row];
+			copy_converted([&](uint16_t row) {
+				out_ptr[row] = ReadFlatAsDouble(*arena, src, row);
 			});
 			break;
 		}
-		case BatchVectorBank::STRING:
-		{
-			EvalStringRef *out_ptr = arena->EnsureStringSlot(dst.slot);
-			const EvalStringRef *in_ptr = arena->EnsureStringSlot(src.slot);
-			if (dense)
-			{
-				std::memcpy(dst_nulls, src_nulls, count);
-				std::memcpy(out_ptr, in_ptr, count * sizeof(EvalStringRef));
-				return;
-			}
-			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-				dst_nulls[row] = src_nulls[row];
-				if (src_nulls[row] == 0)
-					out_ptr[row] = in_ptr[row];
-			});
-			break;
-		}
+		default:
+			throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported cross-bank CopySlotActiveRows");
 	}
 }
 
@@ -488,52 +486,46 @@ static void
 WriteSingleRowFromConstant(EvalBatchArena &arena,
 						   const StepOperand &src,
 						   const StepOperand &dst,
-						   uint16_t phys_count,
 						   uint16_t row,
-						   uint8_t *dst_nulls)
+						   EvalValidityMask *dst_v)
 {
 	if (arena.ConstantIsNull(src.slot))
 	{
-		dst_nulls[row] = 1;
+		dst_v->set_null(row);
 		return;
 	}
-	dst_nulls[row] = 0;
-	switch (dst.bank)
+	dst_v->set_valid(row);
+	switch (dst.BankType())
 	{
-		case BatchVectorBank::INT32:
-			arena.EnsureInt32Slot(dst.slot)[row] = (src.bank == BatchVectorBank::INT32)
-				? arena.ConstantInt32(src.slot)
-				: static_cast<int32_t>(arena.ConstantInt64(src.slot));
+		case PhysicalType::INT8:
+			arena.EnsureUInt8Slot(dst.slot)[row] = static_cast<uint8_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
 			break;
-		case BatchVectorBank::INT64:
-			if (src.bank == BatchVectorBank::INT64 && arena.ConstantIsWide128(src.slot))
-			{
-				const NumericWideInt w = arena.ConstantWide128(src.slot);
-				arena.EnsureWide128Slot(dst.slot, phys_count)[row] = w;
-				arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(w));
-			}
-			else
-			{
-				const int64_t v = (src.bank == BatchVectorBank::INT32)
-					? static_cast<int64_t>(arena.ConstantInt32(src.slot))
-					: arena.ConstantInt64(src.slot);
-				if (arena.HasWide128(dst.slot))
-				{
-					arena.EnsureWide128Slot(dst.slot, phys_count)[row] = WideIntFromInt64(v);
-					arena.EnsureInt64Slot(dst.slot)[row] = v;
-				}
-				else
-				{
-					arena.EnsureInt64Slot(dst.slot)[row] = v;
-				}
-			}
+		case PhysicalType::INT16:
+			arena.EnsureInt16Slot(dst.slot)[row] = static_cast<int16_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
 			break;
-		case BatchVectorBank::DOUBLE:
-			arena.EnsureDoubleSlot(dst.slot)[row] = arena.ConstantDouble(src.slot);
+		case PhysicalType::INT32:
+			arena.EnsureInt32Slot(dst.slot)[row] = static_cast<int32_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
 			break;
-		case BatchVectorBank::STRING:
+		case PhysicalType::UINT32:
+			arena.EnsureUInt32Slot(dst.slot)[row] = static_cast<uint32_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
+			break;
+		case PhysicalType::INT64:
+			arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
+			break;
+		case PhysicalType::INT128:
+			arena.EnsureInt128Slot(dst.slot)[row] = ReadConstantAsInt128(arena, src);
+			break;
+		case PhysicalType::FLOAT32:
+			arena.EnsureFloat32Slot(dst.slot)[row] = static_cast<float>(ReadConstantAsDouble(arena, src));
+			break;
+		case PhysicalType::FLOAT64:
+			arena.EnsureDoubleSlot(dst.slot)[row] = ReadConstantAsDouble(arena, src);
+			break;
+		case PhysicalType::STRING:
 			arena.EnsureStringSlot(dst.slot)[row] = arena.ConstantString(src.slot);
 			break;
+		default:
+			throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported WriteSingleRowFromConstant bank");
 	}
 }
 
@@ -541,49 +533,59 @@ static void
 WriteSingleRowFromFlat(EvalBatchArena &arena,
 					   const StepOperand &src,
 					   const StepOperand &dst,
-					   uint16_t phys_count,
 					   uint16_t row)
 {
-	switch (dst.bank)
+	switch (dst.BankType())
 	{
-		case BatchVectorBank::INT32:
-			arena.EnsureInt32Slot(dst.slot)[row] = (src.bank == BatchVectorBank::INT32)
-				? arena.TryInt32Slot(src.slot)[row]
-				: static_cast<int32_t>(arena.TryInt64Slot(src.slot)[row]);
+		case PhysicalType::INT8:
+			arena.EnsureUInt8Slot(dst.slot)[row] = static_cast<uint8_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
 			break;
-		case BatchVectorBank::INT64:
-			if (src.bank == BatchVectorBank::INT64 &&
-				(arena.HasWide128(src.slot) || arena.HasWide128(dst.slot)))
-			{
-				const NumericWideInt *wsrc = arena.TryWide128Slot(src.slot);
-				const NumericWideInt w = (wsrc != nullptr)
-					? wsrc[row]
-					: WideIntFromInt64(arena.TryInt64Slot(src.slot)[row]);
-				arena.EnsureWide128Slot(dst.slot, phys_count)[row] = w;
-				arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(w));
-			}
-			else if (arena.HasWide128(dst.slot))
-			{
-				const int64_t v = (src.bank == BatchVectorBank::INT32)
-					? static_cast<int64_t>(arena.TryInt32Slot(src.slot)[row])
-					: arena.TryInt64Slot(src.slot)[row];
-				arena.EnsureWide128Slot(dst.slot, phys_count)[row] = WideIntFromInt64(v);
-				arena.EnsureInt64Slot(dst.slot)[row] = v;
-			}
-			else
-			{
-				arena.EnsureInt64Slot(dst.slot)[row] = (src.bank == BatchVectorBank::INT32)
-					? static_cast<int64_t>(arena.TryInt32Slot(src.slot)[row])
-					: arena.TryInt64Slot(src.slot)[row];
-			}
+		case PhysicalType::INT16:
+			arena.EnsureInt16Slot(dst.slot)[row] = static_cast<int16_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
 			break;
-		case BatchVectorBank::DOUBLE:
-			arena.EnsureDoubleSlot(dst.slot)[row] = arena.TryDoubleSlot(src.slot)[row];
+		case PhysicalType::INT32:
+			arena.EnsureInt32Slot(dst.slot)[row] = static_cast<int32_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
 			break;
-		case BatchVectorBank::STRING:
+		case PhysicalType::UINT32:
+			arena.EnsureUInt32Slot(dst.slot)[row] = static_cast<uint32_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
+			break;
+		case PhysicalType::INT64:
+			arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
+			break;
+		case PhysicalType::INT128:
+			arena.EnsureInt128Slot(dst.slot)[row] = ReadFlatAsInt128(arena, src, row);
+			break;
+		case PhysicalType::FLOAT32:
+			arena.EnsureFloat32Slot(dst.slot)[row] = static_cast<float>(ReadFlatAsDouble(arena, src, row));
+			break;
+		case PhysicalType::FLOAT64:
+			arena.EnsureDoubleSlot(dst.slot)[row] = ReadFlatAsDouble(arena, src, row);
+			break;
+		case PhysicalType::STRING:
 			arena.EnsureStringSlot(dst.slot)[row] = arena.TryStringSlot(src.slot)[row];
 			break;
+		default:
+			throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported WriteSingleRowFromFlat bank");
 	}
+}
+
+template <typename T>
+static void
+SplitCaseTakenRows(MaskFrame &frame,
+				   const EvalValidityMask *c_v,
+				   bool c_all_valid,
+				   const T *c_vals) noexcept
+{
+	uint16_t new_rem = 0;
+	for (uint16_t i = 0; i < frame.remaining_count; ++i)
+	{
+		const uint16_t row = frame.remaining[i];
+		if ((c_all_valid || c_v->row_is_valid(row)) && c_vals[row] != 0)
+			frame.taken[frame.taken_count++] = row;
+		else
+			frame.remaining[new_rem++] = row;
+	}
+	frame.remaining_count = new_rem;
 }
 
 }  // namespace
@@ -630,86 +632,120 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		const SerializedExprStep &step = program.steps[idx];
 		switch (step.kind)
 		{
-			case StepKind::CONST_INT32:
-				if (ctx.active_rows_override == nullptr)
-				{
-					arena.SetInt32Constant(step.out.slot, static_cast<int32_t>(step.op_param), false);
-				}
-				else
-				{
-					arena.ClearConstant(step.out.slot);
-					int32_t *out_ptr = arena.EnsureInt32Slot(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					const int32_t c = static_cast<int32_t>(step.op_param);
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						out_ptr[row] = c;
-						out_nulls[row] = 0;
-					});
-				}
-				break;
-
-			case StepKind::CONST_INT64:
-				if (ctx.active_rows_override == nullptr)
-				{
-					arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(step.op_param), false);
-				}
-				else
-				{
-					arena.ClearConstant(step.out.slot);
-					arena.ClearWide128(step.out.slot);
-					int64_t *out_ptr = arena.EnsureInt64Slot(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					const int64_t c = static_cast<int64_t>(step.op_param);
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						out_ptr[row] = c;
-						out_nulls[row] = 0;
-					});
-				}
-				break;
-
-			case StepKind::CONST_WIDE128:
+			case StepKind::CONST_UINT8:
 			{
-				if (static_cast<size_t>(step.const_offset) + sizeof(NumericWideInt) > program.const_bytes.size())
-					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_WIDE128 offset out of bounds");
-				NumericWideInt w{};
-				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
+				const uint8_t c = static_cast<uint8_t>(step.op_param);
 				if (ctx.active_rows_override == nullptr)
-				{
-					arena.SetWide128Constant(step.out.slot, w, false);
-				}
+					arena.SetUInt8Constant(step.out.slot, c, false);
 				else
 				{
 					arena.ClearConstant(step.out.slot);
-					NumericWideInt *wdst = arena.EnsureWide128Slot(step.out.slot, batch.physical_count);
-					int64_t *idst = arena.EnsureInt64Slot(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					const int64_t lo = static_cast<int64_t>(WideIntLow64(w));
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						wdst[row] = w;
-						idst[row] = lo;
-						out_nulls[row] = 0;
-					});
+					FillConstantScalarRows<uint8_t, &EvalBatchArena::EnsureUInt8Slot>(
+						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
 				}
 				break;
 			}
 
-			case StepKind::CONST_DOUBLE:
+			case StepKind::CONST_INT16:
+			{
+				const int16_t c = static_cast<int16_t>(step.op_param);
+				if (ctx.active_rows_override == nullptr)
+					arena.SetInt16Constant(step.out.slot, c, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<int16_t, &EvalBatchArena::EnsureInt16Slot>(
+						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_INT32:
+			{
+				const int32_t c = static_cast<int32_t>(step.op_param);
+				if (ctx.active_rows_override == nullptr)
+					arena.SetInt32Constant(step.out.slot, c, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<int32_t, &EvalBatchArena::EnsureInt32Slot>(
+						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_UINT32:
+			{
+				const uint32_t c = static_cast<uint32_t>(step.op_param);
+				if (ctx.active_rows_override == nullptr)
+					arena.SetUInt32Constant(step.out.slot, c, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<uint32_t, &EvalBatchArena::EnsureUInt32Slot>(
+						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_INT64:
+			{
+				const int64_t c = static_cast<int64_t>(step.op_param);
+				if (ctx.active_rows_override == nullptr)
+					arena.SetInt64Constant(step.out.slot, c, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
+						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_INT128:
+			{
+				if (static_cast<size_t>(step.const_offset) + sizeof(NumericWideInt) > program.const_bytes.size())
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_INT128 offset out of bounds");
+				NumericWideInt w{};
+				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
+				if (ctx.active_rows_override == nullptr)
+					arena.SetInt128Constant(step.out.slot, w, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
+						arena, batch, ctx, step.out.slot, w, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_FLOAT32:
+			{
+				const uint32_t bits = static_cast<uint32_t>(step.op_param);
+				float f = 0.0f;
+				std::memcpy(&f, &bits, sizeof(float));
+				if (ctx.active_rows_override == nullptr)
+					arena.SetFloat32Constant(step.out.slot, f, false);
+				else
+				{
+					arena.ClearConstant(step.out.slot);
+					FillConstantScalarRows<float, &EvalBatchArena::EnsureFloat32Slot>(
+						arena, batch, ctx, step.out.slot, f, arena.EnsureValiditySlot(step.out.slot));
+				}
+				break;
+			}
+
+			case StepKind::CONST_FLOAT64:
 			{
 				double d = 0.0;
 				std::memcpy(&d, &step.op_param, sizeof(double));
 				if (ctx.active_rows_override == nullptr)
-				{
 					arena.SetDoubleConstant(step.out.slot, d, false);
-				}
 				else
 				{
 					arena.ClearConstant(step.out.slot);
-					double *out_ptr = arena.EnsureDoubleSlot(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						out_ptr[row] = d;
-						out_nulls[row] = 0;
-					});
+					FillConstantScalarRows<double, &EvalBatchArena::EnsureDoubleSlot>(
+						arena, batch, ctx, step.out.slot, d, arena.EnsureValiditySlot(step.out.slot));
 				}
 				break;
 			}
@@ -728,12 +764,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				{
 					arena.ClearConstant(step.out.slot);
 					const EvalStringRef ref = arena.StoreStringBytes(ptr, step.const_len);
-					EvalStringRef *out_ptr = arena.EnsureStringSlot(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						out_ptr[row] = ref;
-						out_nulls[row] = 0;
-					});
+					FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
+						arena, batch, ctx, step.out.slot, ref, arena.EnsureValiditySlot(step.out.slot));
 				}
 				break;
 			}
@@ -746,8 +778,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					arena.ClearConstant(step.out.slot);
-					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_nulls[row] = 1; });
+					EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 				}
 				break;
 
@@ -790,9 +822,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				frame->taken_count = 0;
 
 				arena.ClearConstant(step.out.slot);
-				if (step.out.bank == BatchVectorBank::INT64)
-					arena.ClearWide128(step.out.slot);
-				uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 
 				if (batch.IsDenseFlat(ctx))
 				{
@@ -800,7 +830,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					for (uint16_t i = 0; i < n; ++i)
 						frame->remaining[i] = i;
 					frame->remaining_count = n;
-					std::memset(out_nulls, 1, n);
+					out_v->set_all_null(n);
 				}
 				else
 				{
@@ -810,7 +840,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					});
 					frame->remaining_count = rem;
 					for (uint16_t i = 0; i < rem; ++i)
-						out_nulls[frame->remaining[i]] = 1;
+						out_v->set_null(frame->remaining[i]);
 				}
 
 				ctx.active_rows_override = frame->remaining;
@@ -831,9 +861,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (arena.IsConstant(cond_op.slot))
 				{
 					const bool cond_true = !arena.ConstantIsNull(cond_op.slot) &&
-						((cond_op.bank == BatchVectorBank::INT32)
-							 ? (arena.ConstantInt32(cond_op.slot) != 0)
-							 : (arena.ConstantInt64(cond_op.slot) != 0));
+						(WideIntLow64(ReadConstantAsInt128(arena, cond_op)) != 0);
 					if (cond_true)
 					{
 						std::memcpy(frame.taken,
@@ -845,36 +873,26 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				}
 				else
 				{
-					if (arena.HasDictionary(cond_op.slot, cond_op.bank))
-						arena.MaterializeDictionary(cond_op.slot, cond_op.bank);
-					const uint8_t *c_nulls = arena.EnsureNullsSlot(cond_op.slot);
-					if (cond_op.bank == BatchVectorBank::INT32)
+					if (arena.HasDictionary(cond_op.slot))
+						arena.MaterializeDictionary(cond_op.slot);
+					const EvalValidityMask *c_v = arena.TryValiditySlot(cond_op.slot);
+					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
+					switch (cond_op.BankType())
 					{
-						const int32_t *c_vals = arena.EnsureInt32Slot(cond_op.slot);
-						uint16_t new_rem = 0;
-						for (uint16_t i = 0; i < frame.remaining_count; ++i)
-						{
-							const uint16_t row = frame.remaining[i];
-							if (c_nulls[row] == 0 && c_vals[row] != 0)
-								frame.taken[frame.taken_count++] = row;
-							else
-								frame.remaining[new_rem++] = row;
-						}
-						frame.remaining_count = new_rem;
-					}
-					else
-					{
-						const int64_t *c_vals = arena.EnsureInt64Slot(cond_op.slot);
-						uint16_t new_rem = 0;
-						for (uint16_t i = 0; i < frame.remaining_count; ++i)
-						{
-							const uint16_t row = frame.remaining[i];
-							if (c_nulls[row] == 0 && c_vals[row] != 0)
-								frame.taken[frame.taken_count++] = row;
-							else
-								frame.remaining[new_rem++] = row;
-						}
-						frame.remaining_count = new_rem;
+						case PhysicalType::INT8:
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureUInt8Slot(cond_op.slot));
+							break;
+						case PhysicalType::INT16:
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt16Slot(cond_op.slot));
+							break;
+						case PhysicalType::INT32:
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt32Slot(cond_op.slot));
+							break;
+						case PhysicalType::INT64:
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt64Slot(cond_op.slot));
+							break;
+						default:
+							throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported MASK_CASE_THEN condition bank");
 					}
 				}
 
@@ -917,30 +935,31 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_COALESCE_COMMIT without MASK_CASE_BEGIN");
 				MaskFrame &frame = *fp;
 				const StepOperand &cand_op = program.GetArg(step, 0);
-				uint8_t *dst_nulls = arena.EnsureNullsSlot(step.out.slot);
+				EvalValidityMask *dst_v = arena.EnsureValiditySlot(step.out.slot);
 
 				if (arena.IsConstant(cand_op.slot))
 				{
 					if (!arena.ConstantIsNull(cand_op.slot))
 					{
 						for (uint16_t i = 0; i < frame.remaining_count; ++i)
-							WriteSingleRowFromConstant(arena, cand_op, step.out, batch.physical_count, frame.remaining[i], dst_nulls);
+							WriteSingleRowFromConstant(arena, cand_op, step.out, frame.remaining[i], dst_v);
 						frame.remaining_count = 0;
 					}
 				}
 				else
 				{
-					if (arena.HasDictionary(cand_op.slot, cand_op.bank))
-						arena.MaterializeDictionary(cand_op.slot, cand_op.bank);
-					const uint8_t *c_nulls = arena.EnsureNullsSlot(cand_op.slot);
+					if (arena.HasDictionary(cand_op.slot))
+						arena.MaterializeDictionary(cand_op.slot);
+					const EvalValidityMask *c_v = arena.TryValiditySlot(cand_op.slot);
+					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
 					uint16_t new_rem = 0;
 					for (uint16_t i = 0; i < frame.remaining_count; ++i)
 					{
 						const uint16_t row = frame.remaining[i];
-						if (c_nulls[row] == 0)
+						if (c_all_valid || c_v->row_is_valid(row))
 						{
-							WriteSingleRowFromFlat(arena, cand_op, step.out, batch.physical_count, row);
-							dst_nulls[row] = 0;
+							WriteSingleRowFromFlat(arena, cand_op, step.out, row);
+							dst_v->set_valid(row);
 						}
 						else
 						{

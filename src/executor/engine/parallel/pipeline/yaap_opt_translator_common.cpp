@@ -177,11 +177,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 bool
 UseInt32CharDecodeForType(Oid type_oid, int32 typmod)
 {
-	if (type_oid == CHAROID)
-		return true;
-	if (type_oid != BPCHAROID || typmod < VARHDRSZ)
-		return false;
-	return (typmod - VARHDRSZ) == 1;
+	return yaap::adapter::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
 }
 
 dsa_pointer
@@ -575,7 +571,7 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 		return false;
 
 	yaap::core::ExprProgram proj_program;
-	std::vector<std::pair<uint8_t, yaap::core::BatchVectorBank>> cond_slots;
+	std::vector<std::pair<uint8_t, yaap::core::PhysicalType>> cond_slots;
 	cond_slots.reserve(filters.size());
 	uint8_t next_slot = NextFreeSlot(node.schema);
 	for (Expression *filter_expr : filters)
@@ -589,13 +585,14 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 								  node.schema,
 								  nullptr,
 								  res,
-								  false,
 								  false))
 			return false;
-		if (res.bank != yaap::core::BatchVectorBank::INT32 &&
-			res.bank != yaap::core::BatchVectorBank::INT64)
+		if (res.phys != yaap::core::PhysicalType::INT8 &&
+			res.phys != yaap::core::PhysicalType::INT16 &&
+			res.phys != yaap::core::PhysicalType::INT32 &&
+			res.phys != yaap::core::PhysicalType::INT64)
 			return false;
-		cond_slots.emplace_back(res.slot, res.bank);
+		cond_slots.emplace_back(res.slot, res.phys);
 	}
 
 	std::vector<ColumnSchema> extended_schema = node.schema;
@@ -606,24 +603,13 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 	for (size_t i = 0; i < cond_slots.size(); ++i)
 	{
 		const uint8_t cond_slot = cond_slots[i].first;
-		const yaap::core::BatchVectorBank cond_bank = cond_slots[i].second;
-		const ColumnDecodeKind cond_decode = (cond_bank == yaap::core::BatchVectorBank::INT32)
-			? ColumnDecodeKind::INT32_INT4
-			: ColumnDecodeKind::INT64_INT8;
+		const yaap::core::PhysicalType cond_phys = cond_slots[i].second;
 		bool already_in_schema = false;
 		for (const ColumnSchema &cs : extended_schema)
 		{
 			if (cs.chunk_slot != cond_slot)
 				continue;
-			if (cond_bank == yaap::core::BatchVectorBank::INT32 &&
-				cs.decode_kind == ColumnDecodeKind::INT32_INT4)
-			{
-				already_in_schema = true;
-				break;
-			}
-			if (cond_bank == yaap::core::BatchVectorBank::INT64 &&
-				(cs.decode_kind == ColumnDecodeKind::INT64_INT8 ||
-				 cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
+			if (cs.storage_phys == cond_phys)
 			{
 				already_in_schema = true;
 				break;
@@ -632,30 +618,56 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 		if (!already_in_schema)
 		{
 			ColumnSchema cond_cs{};
-			const yaap::core::LogicalType cond_lt = (cond_bank == yaap::core::BatchVectorBank::INT32)
-				? yaap::core::LogicalType::Boolean()
-				: yaap::core::LogicalType::Bigint();
+			yaap::core::LogicalType cond_lt = yaap::core::LogicalType::Bigint();
+			switch (cond_phys)
+			{
+				case yaap::core::PhysicalType::INT8:
+					cond_lt = yaap::core::LogicalType::Boolean();
+					break;
+				case yaap::core::PhysicalType::INT16:
+					cond_lt = yaap::core::LogicalType::Smallint();
+					break;
+				case yaap::core::PhysicalType::INT32:
+					cond_lt = yaap::core::LogicalType::Integer();
+					break;
+				default:
+					cond_lt = yaap::core::LogicalType::Bigint();
+					break;
+			}
 			if (!MapLogicalTypeToColumnSchema(cond_lt, reg, cond_slot,
 											  static_cast<int16_t>(cond_slot + 1), cond_cs))
 				return false;
-			cond_cs.decode_kind = cond_decode;
+			cond_cs.storage_phys = cond_phys;
+			cond_cs.schema_flags = pg_yaap::pipeline::kColumnSchemaFlagNone;
 			extended_schema.push_back(cond_cs);
 		}
 		const uint16_t input_idx = static_cast<uint16_t>(filter_inputs.size());
 		FilterInputDesc in_desc{};
 		in_desc.attno = static_cast<uint16_t>(cond_slot + 1);
 		in_desc.dst_col = static_cast<uint8_t>(input_idx);
-		in_desc.decode_kind = cond_decode;
-		in_desc.source_decode_kind = cond_decode;
+		in_desc.storage_phys = cond_phys;
+		in_desc.source_phys = cond_phys;
 		in_desc.numeric_scale = 0;
-		in_desc._pad0 = 0;
+		in_desc.flags = pg_yaap::pipeline::kFilterInputFlagNone;
 		filter_inputs.push_back(in_desc);
 
 		const uint16_t step_idx = static_cast<uint16_t>(filter_steps.size());
 		FilterStep step{};
-		step.op = (cond_bank == yaap::core::BatchVectorBank::INT32)
-			? FilterStepOp::INT32_CMP_CONST
-			: FilterStepOp::INT64_CMP_CONST;
+		switch (cond_phys)
+		{
+			case yaap::core::PhysicalType::INT8:
+				step.op = FilterStepOp::UINT8_CMP_CONST;
+				break;
+			case yaap::core::PhysicalType::INT16:
+				step.op = FilterStepOp::INT16_CMP_CONST;
+				break;
+			case yaap::core::PhysicalType::INT32:
+				step.op = FilterStepOp::INT32_CMP_CONST;
+				break;
+			default:
+				step.op = FilterStepOp::INT64_CMP_CONST;
+				break;
+		}
 		step.cmp_op = QualOp::EQ;
 		step.left_idx = input_idx;
 		step.right_idx = 0;
@@ -894,20 +906,10 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 bool
 ConvertConstantToDatum(const BoundConstantExpression *constant, Oid target_type, int32 typmod, Datum &out)
 {
-	if (constant == nullptr || constant->is_null || !OidIsValid(target_type))
+	if (constant == nullptr || constant->is_null)
 		return false;
-	Oid input_func = InvalidOid;
-	Oid ioparam = InvalidOid;
-	getTypeInputInfo(target_type, &input_func, &ioparam);
-	FmgrInfo flinfo;
-	fmgr_info(input_func, &flinfo);
-	ErrorSaveContext escontext = {T_ErrorSaveContext};
-	return InputFunctionCallSafe(&flinfo,
-								 const_cast<char *>(constant->value.c_str()),
-								 ioparam,
-								 typmod,
-								 reinterpret_cast<Node *>(&escontext),
-								 &out);
+	return yaap::adapter::postgres::PgEdgeCodec::ConvertTextToDatumOid(
+		constant->value.c_str(), target_type, typmod, out);
 }
 
 bool
@@ -933,7 +935,9 @@ ScaleNumericConstantToInt64(const BoundConstantExpression *constant, int8_t &out
 	size_t dot = value.find('.');
 	out_scale = (dot == std::string::npos) ? 0 : static_cast<int8_t>(value.size() - dot - 1);
 	Datum numeric_datum = 0;
-	if (!ConvertConstantToDatum(constant, NUMERICOID, -1, numeric_datum))
+	const Oid numeric_oid =
+		yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Decimal());
+	if (!ConvertConstantToDatum(constant, numeric_oid, -1, numeric_datum))
 		return false;
 	return ScaleNumericDatumToTargetScale(numeric_datum, out_scale, out_value);
 }
@@ -946,7 +950,9 @@ ScaleNumericConstantToTargetScale(const BoundConstantExpression *constant, int8_
 	if (!LooksLikeNumericLiteral(constant->value))
 		return false;
 	Datum numeric_datum = 0;
-	if (!ConvertConstantToDatum(constant, NUMERICOID, -1, numeric_datum))
+	const Oid numeric_oid =
+		yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Decimal());
+	if (!ConvertConstantToDatum(constant, numeric_oid, -1, numeric_datum))
 		return false;
 	return ScaleNumericDatumToTargetScale(numeric_datum, target_scale, out_value);
 }
@@ -1014,40 +1020,23 @@ StoreStringConstBytes(const BoundConstantExpression *constant,
 {
 	if (constant == nullptr || constant->is_null)
 		return false;
-	Datum datum = 0;
-	if (!ConvertConstantToDatum(constant, type_oid, typmod, datum))
+	std::vector<char> bytes;
+	if (!yaap::adapter::postgres::PgEdgeCodec::ExtractConstantStringBytes(
+			constant->value.c_str(), constant->is_null, type_oid, typmod, bytes))
 		return false;
-	const char *ptr = nullptr;
-	size_t len = 0;
-	if (type_oid == BPCHAROID || type_oid == TEXTOID || type_oid == VARCHAROID)
-	{
-		text *txt = DatumGetTextPP(datum);
-		ptr = VARDATA_ANY(txt);
-		len = VARSIZE_ANY_EXHDR(txt);
-	}
-	else if (type_oid == NAMEOID)
-	{
-		Name nm = DatumGetName(datum);
-		ptr = NameStr(*nm);
-		len = strnlen(ptr, NAMEDATALEN);
-	}
-	else
-	{
-		ptr = constant->value.data();
-		len = constant->value.size();
-	}
+	const size_t len = bytes.size();
 	out_len = static_cast<uint32_t>(len);
 	if (len <= sizeof(out_inline_value))
 	{
 		out_offset = UINT32_MAX;
 		out_inline_value = 0;
 		if (len > 0)
-			std::memcpy(&out_inline_value, ptr, len);
+			std::memcpy(&out_inline_value, bytes.data(), len);
 		return true;
 	}
 	out_offset = static_cast<uint32_t>(pool.size());
 	out_inline_value = 0;
-	pool.insert(pool.end(), ptr, ptr + len);
+	pool.insert(pool.end(), bytes.begin(), bytes.end());
 	return true;
 }
 
@@ -1124,7 +1113,9 @@ EvaluateDateExpression(const Expression *expr, DateADT &out)
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
 	{
 		Datum datum = 0;
-		if (!ConvertConstantToDatum(static_cast<const BoundConstantExpression *>(expr), DATEOID, -1, datum))
+		const Oid date_oid =
+			yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Date());
+		if (!ConvertConstantToDatum(static_cast<const BoundConstantExpression *>(expr), date_oid, -1, datum))
 			return false;
 		out = DatumGetDateADT(datum);
 		return true;
@@ -1146,7 +1137,9 @@ EvaluateDateExpression(const Expression *expr, DateADT &out)
 	if (interval_const == nullptr || interval_const->is_null)
 		return false;
 	Datum interval_datum = 0;
-	if (!ConvertConstantToDatum(interval_const, INTERVALOID, -1, interval_datum))
+	if (!ConvertConstantToDatum(interval_const,
+								yaap::adapter::postgres::PgEdgeCodec::PgIntervalTypeOid(),
+								-1, interval_datum))
 		return false;
 	Datum result = (func->function_name == "+")
 		? DirectFunctionCall2(date_pl_interval, DateADTGetDatum(base), interval_datum)
@@ -1333,11 +1326,16 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 						   std::vector<FilterInputDesc> &inputs,
 						   uint16_t &out_idx)
 {
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col);
 	for (size_t i = 0; i < inputs.size(); ++i)
 	{
 		if (inputs[i].attno == static_cast<uint16_t>(col.src_attno) &&
-			inputs[i].decode_kind == col.decode_kind &&
-			inputs[i].source_decode_kind == col.decode_kind)
+			inputs[i].storage_phys == col.storage_phys &&
+			inputs[i].source_phys == col.storage_phys &&
+			inputs[i].is_decimal() == col_is_dec &&
+			inputs[i].source_is_decimal() == col_is_dec &&
+			inputs[i].source_is_single_byte_char() == col_is_char1)
 		{
 			out_idx = static_cast<uint16_t>(i);
 			return true;
@@ -1346,27 +1344,37 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 	if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS || col.src_attno <= 0)
 		return false;
 	uint8_t numeric_scale = 0;
-	if (col.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	if (col_is_dec)
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(col, scale))
 			return false;
 		numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
 	}
+	uint8_t flags = pg_yaap::pipeline::kFilterInputFlagNone;
+	if (col_is_dec)
+	{
+		flags |= pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+			pg_yaap::pipeline::kFilterInputFlagSourceDecimal;
+	}
+	if (col_is_char1)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
 	out_idx = static_cast<uint16_t>(inputs.size());
 	inputs.push_back(FilterInputDesc{
 		static_cast<uint16_t>(col.src_attno),
 		static_cast<uint8_t>(out_idx),
-		col.decode_kind,
-		col.decode_kind,
+		col.storage_phys,
+		col.storage_phys,
 		numeric_scale,
-		0});
+		flags});
 	return true;
 }
 
 bool
 LookupOrAddScanFilterInputAs(const ColumnSchema &col,
-							 ColumnDecodeKind target_decode_kind,
+							 yaap::core::PhysicalType target_phys,
+							 bool target_is_decimal,
 							 uint8_t target_numeric_scale,
 							 std::vector<FilterInputDesc> &inputs,
 							 uint16_t &out_idx)
@@ -1374,15 +1382,26 @@ LookupOrAddScanFilterInputAs(const ColumnSchema &col,
 	if (col.src_attno <= 0 || inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
 		return false;
 
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col);
+	uint8_t flags = pg_yaap::pipeline::kFilterInputFlagNone;
+	if ((target_phys == yaap::core::PhysicalType::INT64 ||
+		 target_phys == yaap::core::PhysicalType::INT128) &&
+		target_is_decimal)
+		flags |= pg_yaap::pipeline::kFilterInputFlagTargetDecimal;
+	if (col_is_dec)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceDecimal;
+	if (col_is_char1)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
 	FilterInputDesc desc{
 		static_cast<uint16_t>(col.src_attno),
 		0,
-		target_decode_kind,
-		col.decode_kind,
+		target_phys,
+		col.storage_phys,
 		target_numeric_scale,
-		0};
-	if (target_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		col.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+		flags};
+	if (desc.is_decimal() && desc.source_is_decimal())
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(col, scale))
@@ -1394,8 +1413,9 @@ LookupOrAddScanFilterInputAs(const ColumnSchema &col,
 	{
 		const auto &existing = inputs[i];
 		if (existing.attno == desc.attno &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
+			existing.storage_phys == desc.storage_phys &&
+			existing.source_phys == desc.source_phys &&
+			existing.flags == desc.flags &&
 			existing.numeric_scale == desc.numeric_scale)
 		{
 			out_idx = static_cast<uint16_t>(i);
@@ -1423,22 +1443,31 @@ LookupOrAddJoinFilterInput(const ColumnRef &ref,
 	{
 		desc.side = HashJoinOutputSide::LEFT;
 		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.decode_kind = out_col->decode_kind;
-		desc.source_decode_kind = out_col->decode_kind;
+		desc.storage_phys = out_col->storage_phys;
+		desc.source_phys = out_col->storage_phys;
 		desc.numeric_scale = 0;
 	}
 	else if (LookupRawColumn(ref, right_cols, right_schema, out_col))
 	{
 		desc.side = HashJoinOutputSide::RIGHT;
 		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.decode_kind = out_col->decode_kind;
-		desc.source_decode_kind = out_col->decode_kind;
+		desc.storage_phys = out_col->storage_phys;
+		desc.source_phys = out_col->storage_phys;
 		desc.numeric_scale = 0;
 	}
 	else
 		return false;
 
-	if (desc.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*out_col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*out_col);
+	desc.flags = col_is_dec
+		? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+							   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
+		: pg_yaap::pipeline::kFilterInputFlagNone;
+	if (col_is_char1)
+		desc.flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
+	if (desc.is_decimal())
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(*out_col, scale))
@@ -1451,8 +1480,9 @@ LookupOrAddJoinFilterInput(const ColumnRef &ref,
 		const auto &existing = inputs[i];
 		if (existing.side == desc.side &&
 			existing.input_chunk_slot == desc.input_chunk_slot &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
+			existing.storage_phys == desc.storage_phys &&
+			existing.source_phys == desc.source_phys &&
+			existing.flags == desc.flags &&
 			existing.numeric_scale == desc.numeric_scale)
 		{
 			out_idx = static_cast<uint16_t>(i);
@@ -1472,7 +1502,8 @@ LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
 							 const std::vector<ColumnSchema> &left_schema,
 							 const std::vector<ColumnRef> &right_cols,
 							 const std::vector<ColumnSchema> &right_schema,
-							 ColumnDecodeKind target_decode_kind,
+							 yaap::core::PhysicalType target_phys,
+							 bool target_is_decimal,
 							 uint8_t target_numeric_scale,
 							 std::vector<HashJoinFilterInputDesc> &inputs,
 							 uint16_t &out_idx,
@@ -1486,12 +1517,24 @@ LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
 	else
 		return false;
 
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*out_col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*out_col);
+	uint8_t flags = pg_yaap::pipeline::kFilterInputFlagNone;
+	if ((target_phys == yaap::core::PhysicalType::INT64 ||
+		 target_phys == yaap::core::PhysicalType::INT128) &&
+		target_is_decimal)
+		flags |= pg_yaap::pipeline::kFilterInputFlagTargetDecimal;
+	if (col_is_dec)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceDecimal;
+	if (col_is_char1)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
 	desc.input_chunk_slot = out_col->chunk_slot;
-	desc.decode_kind = target_decode_kind;
-	desc.source_decode_kind = out_col->decode_kind;
+	desc.storage_phys = target_phys;
+	desc.source_phys = out_col->storage_phys;
 	desc.numeric_scale = target_numeric_scale;
-	if (target_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		desc.source_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	desc.flags = flags;
+	if (desc.is_decimal() && desc.source_is_decimal())
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(*out_col, scale))
@@ -1504,8 +1547,9 @@ LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
 		const auto &existing = inputs[i];
 		if (existing.side == desc.side &&
 			existing.input_chunk_slot == desc.input_chunk_slot &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
+			existing.storage_phys == desc.storage_phys &&
+			existing.source_phys == desc.source_phys &&
+			existing.flags == desc.flags &&
 			existing.numeric_scale == desc.numeric_scale)
 		{
 			out_idx = static_cast<uint16_t>(i);
