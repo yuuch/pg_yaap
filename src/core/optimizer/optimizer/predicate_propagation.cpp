@@ -17,7 +17,7 @@ void PredicatePropagation::CollectConjuncts(Expression* expression, std::vector<
     }
     if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
         auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-        if (conjunction->bool_expr_type == 0) {
+        if (conjunction->conjunction_kind == ConjunctionKind::AND) {
             for (auto& child : conjunction->children) {
                 CollectConjuncts(child.get(), conjuncts);
             }
@@ -166,7 +166,7 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj(" << conjunction->bool_expr_type << ":";
+            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
             for (size_t i = 0; i < conjunction->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -227,7 +227,7 @@ std::unique_ptr<Expression> PredicatePropagation::CloneExpression(Expression* ex
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
             for (auto& child : conjunction->children) {
                 clone->children.push_back(CloneExpression(child.get()));
             }
@@ -367,7 +367,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
             return;
         }
         auto* disjunction = static_cast<BoundConjunctionExpression*>(expression);
-        if (disjunction->bool_expr_type == 0 || disjunction->children.size() < 2) {
+        if (disjunction->conjunction_kind != ConjunctionKind::OR || disjunction->children.size() < 2) {
             return;
         }
 
@@ -419,7 +419,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
                 continue;
             }
 
-            auto derived = std::make_unique<BoundConjunctionExpression>(1);
+            auto derived = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
             for (const auto& disjunct_map : disjunct_maps) {
                 const auto& disjunct_entry = disjunct_map.find(binding_key)->second;
                 auto constant = std::get<0>(disjunct_entry)->Clone();

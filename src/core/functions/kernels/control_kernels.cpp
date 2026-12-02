@@ -337,8 +337,11 @@ EqualRowValues(EvalBatchArena &arena,
 							return arena.ConstantWide128(op.slot);
 						return WideIntFromInt64(ReadIntFromOperandRow(arena, op, 0));
 					}
-					if (op.bank == BatchVectorBank::INT64 && arena.HasWide128(op.slot))
-						return arena.GetWide128(op.slot, row);
+					if (op.bank == BatchVectorBank::INT64)
+					{
+						if (const NumericWideInt *w = arena.TryWide128Slot(op.slot))
+							return w[row];
+					}
 					return WideIntFromInt64(ReadIntFromOperandRow(arena, op, row));
 				};
 				NumericWideInt lw = read_w(lhs_op);
@@ -358,9 +361,9 @@ EqualRowValues(EvalBatchArena &arena,
 					return arena.ConstantIsWide128(op.slot)
 						? arena.ConstantWide128(op.slot)
 						: WideIntFromInt64(arena.ConstantInt64(op.slot));
-				return arena.HasWide128(op.slot)
-					? arena.GetWide128(op.slot, row)
-					: WideIntFromInt64(arena.EnsureInt64Slot(op.slot)[row]);
+				if (const NumericWideInt *w = arena.TryWide128Slot(op.slot))
+					return w[row];
+				return WideIntFromInt64(arena.EnsureInt64Slot(op.slot)[row]);
 			};
 			return read_w(lhs_op) == read_w(rhs_op);
 		}
@@ -417,8 +420,20 @@ CopySingleOperandRowToOut(EvalBatchArena &arena,
 			if (src.bank == BatchVectorBank::INT64 &&
 				((s_const && arena.ConstantIsWide128(src.slot)) || (!s_const && arena.HasWide128(src.slot))))
 			{
-				const NumericWideInt w = s_const ? arena.ConstantWide128(src.slot) : arena.GetWide128(src.slot, row);
-				arena.SetWide128(dst.slot, row, w);
+				const NumericWideInt *wsrc = s_const ? nullptr : arena.TryWide128Slot(src.slot);
+				const NumericWideInt w = s_const
+					? arena.ConstantWide128(src.slot)
+					: (wsrc != nullptr ? wsrc[row] : arena.GetWide128(src.slot, row));
+				NumericWideInt *wdst = arena.EnsureWide128Slot(dst.slot, batch.physical_count);
+				wdst[row] = w;
+				arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(w));
+			}
+			else if (arena.HasWide128(dst.slot))
+			{
+				const int64_t v = ReadIntFromOperandRow(arena, src, row);
+				NumericWideInt *wdst = arena.EnsureWide128Slot(dst.slot, batch.physical_count);
+				wdst[row] = WideIntFromInt64(v);
+				arena.EnsureInt64Slot(dst.slot)[row] = v;
 			}
 			else
 			{

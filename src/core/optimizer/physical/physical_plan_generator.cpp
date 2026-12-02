@@ -275,7 +275,7 @@ std::string ExpressionSemanticKey(const Expression* expression) {
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
 			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
-			ss << "conj:" << conjunction->bool_expr_type << "(";
+			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
 			for (size_t idx = 0; idx < conjunction->children.size(); ++idx) {
 				if (idx > 0) {
 					ss << ",";
@@ -335,7 +335,7 @@ std::unique_ptr<Expression> CloneExpression(const Expression* expression) {
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
 			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
 			for (const auto& child : conjunction->children) {
 				clone->children.push_back(CloneExpression(child.get()));
 			}
@@ -515,7 +515,7 @@ std::unique_ptr<Expression> RewriteAggregateRefs(
 		}
 		case ExpressionType::BOUND_CONJUNCTION: {
 			auto* conjunction = static_cast<const BoundConjunctionExpression*>(expression);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
 			bool child_changed = false;
 			for (const auto& child : conjunction->children) {
 				clone->children.push_back(RewriteAggregateRefs(child.get(), sources, child_changed));

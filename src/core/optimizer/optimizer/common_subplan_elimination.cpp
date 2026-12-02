@@ -472,13 +472,14 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
-            ss << "B:" << conj->bool_expr_type << "(";
+            ss << "B:" << static_cast<int>(conj->conjunction_kind) << "(";
             std::vector<std::string> parts;
             for (const auto& ch : conj->children) {
                 parts.push_back(CanonicalSingleGetFilterKey(ch.get(), get_table_index, ok));
                 if (!ok) return {};
             }
-            if (conj->bool_expr_type == 0 || conj->bool_expr_type == 1) {
+            if (conj->conjunction_kind == ConjunctionKind::AND ||
+                conj->conjunction_kind == ConjunctionKind::OR) {
                 std::sort(parts.begin(), parts.end());
             }
             for (size_t i = 0; i < parts.size(); ++i) {
@@ -1468,10 +1469,11 @@ std::string CanonicalizeExpr(const Expression* expr,
                 parts.push_back(CanonicalizeExpr(ch.get(), table_to_canon, ok));
                 if (!ok) return {};
             }
-            if (conj->bool_expr_type == 0 || conj->bool_expr_type == 1) {
+            if (conj->conjunction_kind == ConjunctionKind::AND ||
+                conj->conjunction_kind == ConjunctionKind::OR) {
                 std::sort(parts.begin(), parts.end());
             }
-            ss << "B:" << conj->bool_expr_type << "(";
+            ss << "B:" << static_cast<int>(conj->conjunction_kind) << "(";
             for (size_t i = 0; i < parts.size(); ++i) {
                 if (i > 0) ss << ",";
                 ss << parts[i];

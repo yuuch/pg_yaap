@@ -20,7 +20,7 @@ bool IsEqualityJoinExpression(const Expression* expr) {
     }
     if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
         const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
-        if (conj->bool_expr_type != 0 /* CONJ_AND */ || conj->children.empty()) {
+        if (conj->conjunction_kind != ConjunctionKind::AND || conj->children.empty()) {
             return false;
         }
         for (const auto& child : conj->children) {

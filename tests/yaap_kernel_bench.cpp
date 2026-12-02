@@ -149,7 +149,16 @@ public:
 					std::fill_n(EnsureInt32Slot(slot), phys_count, c.i32);
 					break;
 				case BatchVectorBank::INT64:
-					std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
+					if (c.is_wide)
+					{
+						std::fill_n(EnsureWide128Slot(slot, 0), phys_count, c.wide);
+						std::fill_n(EnsureInt64Slot(slot), phys_count,
+									static_cast<int64_t>(WideIntLow64(c.wide)));
+					}
+					else
+					{
+						std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
+					}
 					break;
 				case BatchVectorBank::DOUBLE:
 					std::fill_n(EnsureDoubleSlot(slot), phys_count, c.dbl);
@@ -201,6 +210,30 @@ public:
 
 	bool HasWide128(uint8_t slot) const noexcept override { return slots_[slot].has_wide; }
 	void ClearWide128(uint8_t slot) override { slots_[slot].has_wide = false; }
+	NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) override
+	{
+		if (IsConstant(slot))
+			ClearConstant(slot);
+		slots_[slot].dict[static_cast<size_t>(BatchVectorBank::INT64)].active = false;
+		if (!slots_[slot].has_wide)
+		{
+			slots_[slot].wide.assign(kBenchCap, WideIntFromInt64(0));
+			const int64_t *i64 = TryInt64Slot(slot);
+			if (i64 != nullptr)
+			{
+				for (uint16_t r = 0; r < backfill_rows; ++r)
+					slots_[slot].wide[r] = WideIntFromInt64(i64[r]);
+			}
+			slots_[slot].has_wide = true;
+		}
+		return slots_[slot].wide.data();
+	}
+	const NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept override
+	{
+		if (IsConstant(slot) || HasDictionary(slot, BatchVectorBank::INT64) || !slots_[slot].has_wide)
+			return nullptr;
+		return slots_[slot].wide.data();
+	}
 	NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
 	{
 		if (slots_[slot].has_wide)

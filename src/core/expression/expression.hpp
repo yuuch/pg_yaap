@@ -51,9 +51,23 @@ struct ColumnTypeInfo {
 	explicit ColumnTypeInfo(core::LogicalType t) : logical_type(t) {}
 };
 
-inline constexpr int CONJ_AND = 0;
-inline constexpr int CONJ_OR = 1;
-inline constexpr int CONJ_NOT = 2;
+enum class ConjunctionKind : uint8_t {
+	AND = 0,
+	OR  = 1,
+	NOT = 2,
+};
+
+inline const char *
+ConjunctionKindName(ConjunctionKind kind) noexcept
+{
+	switch (kind)
+	{
+		case ConjunctionKind::AND: return "and";
+		case ConjunctionKind::OR:  return "or";
+		case ConjunctionKind::NOT: return "not";
+	}
+	return "unknown";
+}
 
 enum class AggregateKind : uint8_t {
 	UNKNOWN = 0,
@@ -219,12 +233,12 @@ public:
 
 class BoundConjunctionExpression : public Expression {
 public:
-	int bool_expr_type; /* CONJ_AND=0, CONJ_OR=1, CONJ_NOT=2 */
+	ConjunctionKind conjunction_kind;
 	std::vector<std::unique_ptr<Expression>> children;
 
-	explicit BoundConjunctionExpression(int type)
+	explicit BoundConjunctionExpression(ConjunctionKind kind)
 		: Expression(ExpressionType::BOUND_CONJUNCTION, core::LogicalType::Boolean()),
-		  bool_expr_type(type) {}
+		  conjunction_kind(kind) {}
 };
 
 struct SynthesizedBinaryBinding {

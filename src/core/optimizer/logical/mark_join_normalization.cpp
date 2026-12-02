@@ -96,7 +96,7 @@ void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan,
                         is_standalone_mark_test = true;
                     } else if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
                         auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
-                        if (conj->bool_expr_type == 2 && conj->children.size() == 1 &&
+                        if (conj->conjunction_kind == ConjunctionKind::NOT && conj->children.size() == 1 &&
                             conj->children[0] && conj->children[0]->type == ExpressionType::BOUND_COLUMN_REF) {
                             is_standalone_mark_test = true;
                         }
@@ -176,7 +176,7 @@ bool ExtractMarkerFilterPolarity(Expression* expression, TableIndex mark_index, 
 
     if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
         auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-        if (conjunction->bool_expr_type != 2 || conjunction->children.size() != 1) {
+        if (conjunction->conjunction_kind != ConjunctionKind::NOT || conjunction->children.size() != 1) {
             return false;
         }
         if (!ExtractMarkerFilterPolarity(conjunction->children[0].get(), mark_index, positive)) {

@@ -357,7 +357,7 @@ CloneExpression(const yaap::Expression &expr)
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{
 			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(expr);
-			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj.bool_expr_type);
+			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj.conjunction_kind);
 			copy->return_type = conj.return_type;
 			copy->children.reserve(conj.children.size());
 			for (const auto &child : conj.children)
@@ -512,7 +512,7 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{
 			auto *conjunction = static_cast<yaap::BoundConjunctionExpression *>(expression);
-			ss << "conj:" << conjunction->bool_expr_type << "(";
+			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
 			for (size_t i = 0; i < conjunction->children.size(); ++i)
 			{
 				if (i > 0) ss << ",";
@@ -1220,7 +1220,7 @@ IsNotConjunction(yaap::Expression *expression)
 	if (!expression || expression->type != yaap::ExpressionType::BOUND_CONJUNCTION)
 		return false;
 	auto *conj = static_cast<yaap::BoundConjunctionExpression *>(expression);
-	return conj->bool_expr_type == yaap::CONJ_NOT && conj->children.size() == 1;
+	return conj->conjunction_kind == yaap::ConjunctionKind::NOT && conj->children.size() == 1;
 }
 
 yaap::BoundSubqueryExpression *
@@ -2049,7 +2049,7 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 		{
 			auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(expr);
-			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj->bool_expr_type);
+			auto copy = std::make_unique<yaap::BoundConjunctionExpression>(conj->conjunction_kind);
 			copy->return_type = conj->return_type;
 			for (const auto &ch : conj->children)
 				copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
@@ -2977,11 +2977,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto lhs_c2 = CloneExpression(*fn->children[0]);
 			auto rhs_c2 = CloneExpression(*fn->children[1]);
 
-			auto both_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::CONJ_AND);
+			auto both_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
 			both_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c1)));
 			both_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c1)));
 
-			auto one_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::CONJ_OR);
+			auto one_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
 			one_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c2)));
 			one_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c2)));
 
@@ -3043,7 +3043,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, BoolExpr))
 	{
 		BoolExpr *b = reinterpret_cast<BoolExpr *>(pg_expr);
-		auto bool_expr = std::make_unique<yaap::BoundConjunctionExpression>(static_cast<int>(b->boolop));
+		yaap::ConjunctionKind kind = yaap::ConjunctionKind::AND;
+		switch (b->boolop)
+		{
+			case AND_EXPR: kind = yaap::ConjunctionKind::AND; break;
+			case OR_EXPR:  kind = yaap::ConjunctionKind::OR;  break;
+			case NOT_EXPR: kind = yaap::ConjunctionKind::NOT; break;
+			default:
+				throw yaap::UnsupportedQueryException("Unsupported BoolExpr operator");
+		}
+		auto bool_expr = std::make_unique<yaap::BoundConjunctionExpression>(kind);
 		ListCell *lc;
 		foreach(lc, b->args)
 		{
@@ -3145,7 +3154,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 			if (prefix_ok)
 			{
-				auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::CONJ_OR);
+				auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
 				for (const auto &c : elems)
 					disj->children.push_back(BuildPrefixLikePredicate(*base, c->value));
 				return (disj->children.size() == 1) ? std::move(disj->children[0]) : std::move(disj);
@@ -3153,7 +3162,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		auto conj = std::make_unique<yaap::BoundConjunctionExpression>(
-			saop->useOr ? yaap::CONJ_OR : yaap::CONJ_AND);
+			saop->useOr ? yaap::ConjunctionKind::OR : yaap::ConjunctionKind::AND);
 		for (size_t i = 0; i < elems.size(); ++i)
 		{
 			auto lhs_copy = (i + 1 == elems.size()) ? std::move(lhs) : CloneExpression(*lhs);
@@ -5093,7 +5102,7 @@ QueryBinder::BindQuery(::Query *pg_query)
 		std::function<void(std::unique_ptr<yaap::Expression>)> flatten_and =
 			[&](std::unique_ptr<yaap::Expression> expr) {
 				if (expr && expr->type == yaap::ExpressionType::BOUND_CONJUNCTION &&
-					static_cast<yaap::BoundConjunctionExpression *>(expr.get())->bool_expr_type == yaap::CONJ_AND)
+					static_cast<yaap::BoundConjunctionExpression *>(expr.get())->conjunction_kind == yaap::ConjunctionKind::AND)
 				{
 					for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expr.get())->children)
 						flatten_and(std::move(ch));

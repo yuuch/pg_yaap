@@ -152,7 +152,7 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 		for (auto& expression : filter->expressions) {
 			if (expression && expression->type == ExpressionType::BOUND_CONJUNCTION) {
 				auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
-				if (conjunction->bool_expr_type == 0) {
+				if (conjunction->conjunction_kind == ConjunctionKind::AND) {
 					for (auto& child : conjunction->children) {
 						conditions.push_back({std::move(child), 0, 0, false, false});
 					}

@@ -50,6 +50,24 @@ using TypeHandle = uint32_t;
 inline constexpr TypeHandle kInvalidTypeHandle = 0;
 inline constexpr TypeHandle kFirstExternalTypeHandle = 100;
 
+struct TypeTraits {
+	uint8_t  capabilities = kCapNone;
+	uint8_t  flags = kFlagNone;
+	uint32_t collation_tag = 0;
+
+	constexpr bool operator==(const TypeTraits &other) const noexcept
+	{
+		return capabilities == other.capabilities &&
+			   flags == other.flags &&
+			   collation_tag == other.collation_tag;
+	}
+
+	constexpr bool operator!=(const TypeTraits &other) const noexcept
+	{
+		return !(*this == other);
+	}
+};
+
 struct LogicalType {
 	LogicalTypeId id = LogicalTypeId::INVALID;
 	PhysicalType  physical_type = PhysicalType::INT32;
@@ -312,20 +330,27 @@ struct LogicalType {
 								  : PhysicalTypeToBatchBank(physical_type);
 	}
 
-	bool operator==(const LogicalType &other) const noexcept
+	constexpr TypeTraits Traits() const noexcept
+	{
+		return TypeTraits{capabilities, flags, collation_tag};
+	}
+
+	constexpr bool operator==(const LogicalType &other) const noexcept
 	{
 		return id == other.id &&
 			   physical_type == other.physical_type &&
-			   capabilities == other.capabilities &&
 			   precision == other.precision &&
 			   scale == other.scale &&
-			   flags == other.flags &&
 			   fixed_byte_len == other.fixed_byte_len &&
-			   ext_handle == other.ext_handle &&
-			   collation_tag == other.collation_tag;
+			   ext_handle == other.ext_handle;
 	}
 
-	bool operator!=(const LogicalType &other) const noexcept { return !(*this == other); }
+	constexpr bool operator!=(const LogicalType &other) const noexcept { return !(*this == other); }
+
+	constexpr bool ExactEquals(const LogicalType &other) const noexcept
+	{
+		return (*this == other) && (Traits() == other.Traits());
+	}
 
 	bool SameLogicalKind(const LogicalType &other) const noexcept
 	{

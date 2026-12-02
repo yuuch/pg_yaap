@@ -20,8 +20,7 @@
  *
  * Spec: docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5.4.2 (POD layout, L1079-1162),
  * §8.5.4.3 (leader serialize, L1163-1250), §8.5.4.4 (worker reconstruct,
- * L1251-1299), §8.5.4.5 (lazy GlobalSinkState, L1300-1345),
- * §8.5.4.7 (ExprBytecode constraints, L1346-1357).
+ * L1251-1299), §8.5.4.5 (lazy GlobalSinkState, L1300-1345).
  */
 
 extern "C" {
@@ -147,20 +146,6 @@ struct SchemaDescriptor {
 	ColumnSchema columns[FLEXIBLE_ARRAY_MEMBER];
 };
 
-/* -------------------------------------------------------------------------
- * Generic conjunctive qual descriptor for SeqScan.
- *
- * The translator publishes a compact AND-of-simple-clauses form so the scan
- * runtime can stay detached from PostgreSQL's planner node tree. Each clause
- * is still a single column-op-const comparison with a by-value payload; the
- * descriptor now just holds several of them so Q6-style filters avoid a
- * separate expression bytecode dependency.
- * ------------------------------------------------------------------------- */
-enum class QualKind : uint8_t {
-	NONE         = 0,   /* identically true */
-	COL_OP_CONST = 1,
-};
-
 enum class QualOp : uint8_t {
 	LE = 0,
 	LT = 1,
@@ -168,25 +153,6 @@ enum class QualOp : uint8_t {
 	GE = 3,
 	GT = 4,
 	NE = 5,
-};
-
-struct QualDescriptor {
-	static constexpr uint16_t MAX_CLAUSES = 8;
-
-	struct Clause {
-		QualOp           op;
-		ColumnDecodeKind decode_kind;     /* drives qual deform kind */
-		uint16_t         col_attno;       /* 1-based heap attno (not chunk_slot) */
-		uint16_t         _pad0;
-		Oid              const_typoid;    /* runtime compare dispatch type */
-		uint64_t         const_value;     /* by-value payload only */
-	};
-
-	QualKind kind;
-	uint8_t  n_clauses;
-	uint16_t _pad0;
-	uint32_t _pad1;
-	Clause   clauses[MAX_CLAUSES];
 };
 
 static constexpr uint16_t FILTER_MAX_INPUTS = 16;
@@ -249,25 +215,6 @@ struct FilterStep {
 	uint32_t     const_offset;
 	uint32_t     const_len;
 	uint64_t     const_value;
-};
-
-/* -------------------------------------------------------------------------
- * §8.5.4.7 Expression bytecode (POD; integer-index operands; by-value or
- * by-bytes-copied constants; Oid function dispatch via fmgr_info_cxt;
- * host byte order). 3g.2-prep ships the layout only; SerializeExprProgram
- * returns InvalidDsaPointer for nullptr quals and ereport(ERROR) for any
- * non-null qual until 3g.2-final/M-Q1-PERF lowers real expressions.
- * ------------------------------------------------------------------------- */
-struct ExprBytecode {
-	uint32_t n_insns;
-	uint32_t n_consts;
-	uint32_t const_pool_bytes;
-	uint32_t _pad0;
-	/* trailing layout (deferred to 3g.2-final implementation):
-	 *   Insn      insns[n_insns];
-	 *   ConstSlot consts[n_consts];
-	 *   uint8_t   const_pool[const_pool_bytes];
-	 */
 };
 
 /* -------------------------------------------------------------------------

@@ -161,7 +161,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 		case ExpressionType::BOUND_CONJUNCTION:
 		{
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
 			clone->return_type = conjunction->return_type;
 			for (const auto &child : conjunction->children)
 				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));

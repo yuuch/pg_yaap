@@ -379,7 +379,7 @@ void FlattenAndExpression(std::unique_ptr<Expression> expression,
 			  std::vector<std::unique_ptr<Expression>> &conjuncts) {
 	if (expression && expression->type == ExpressionType::BOUND_CONJUNCTION) {
 		auto *conjunction = static_cast<BoundConjunctionExpression *>(expression.get());
-		if (conjunction->bool_expr_type == 0) {
+		if (conjunction->conjunction_kind == ConjunctionKind::AND) {
 			for (auto &child : conjunction->children)
 				FlattenAndExpression(std::move(child), conjuncts);
 			return;
@@ -709,7 +709,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
                     }
                     if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
                         auto* conj = static_cast<BoundConjunctionExpression*>(expr);
-                        if (conj->bool_expr_type != 0 || conj->children.empty()) return false;
+                        if (conj->conjunction_kind != ConjunctionKind::AND || conj->children.empty()) return false;
                         uint64_t agg_l = 0, agg_r = 0;
                         bool init = false;
                         for (auto& ch : conj->children) {

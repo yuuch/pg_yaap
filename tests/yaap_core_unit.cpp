@@ -155,8 +155,9 @@ public:
 				case BatchVectorBank::INT64:
 					if (c.is_wide)
 					{
-						for (uint16_t r = 0; r < phys_count; ++r)
-							SetWide128(slot, r, c.wide);
+						std::fill_n(EnsureWide128Slot(slot, 0), phys_count, c.wide);
+						std::fill_n(EnsureInt64Slot(slot), phys_count,
+									static_cast<int64_t>(WideIntLow64(c.wide)));
 					}
 					else
 					{
@@ -232,6 +233,30 @@ public:
 	{
 		slots_[slot].has_wide = false;
 		slots_[slot].wide.clear();
+	}
+	NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) override
+	{
+		if (IsConstant(slot))
+			ClearConstant(slot);
+		slots_[slot].dict[static_cast<size_t>(BatchVectorBank::INT64)].active = false;
+		if (!slots_[slot].has_wide)
+		{
+			slots_[slot].wide.resize(kTestChunkCap, WideIntFromInt64(0));
+			const int64_t *i64 = TryInt64Slot(slot);
+			if (i64 != nullptr)
+			{
+				for (uint16_t r = 0; r < backfill_rows; ++r)
+					slots_[slot].wide[r] = WideIntFromInt64(i64[r]);
+			}
+			slots_[slot].has_wide = true;
+		}
+		return slots_[slot].wide.data();
+	}
+	const NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept override
+	{
+		if (IsConstant(slot) || HasDictionary(slot, BatchVectorBank::INT64) || !slots_[slot].has_wide)
+			return nullptr;
+		return slots_[slot].wide.data();
 	}
 	NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
 	{
@@ -1434,6 +1459,290 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 	test_like("0123456789abcdefghix", "0%1%2%3%4%5%6%7%8%9%a%b%c%d%e%f%g%h%i%j", false, false);
 }
 
+void
+TestPhase1ATypesConjunctionWide128AndSparse()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	/* T3: LogicalType::operator== ignores traits; Traits()/ExactEquals() expose/check them */
+	{
+		static_assert(sizeof(LogicalType) == 16);
+		static_assert(std::is_trivially_copyable_v<LogicalType>);
+
+		LogicalType a = LogicalType::Varchar();
+		LogicalType b = a;
+		b.collation_tag = 77;
+		b.flags |= 0x40;
+		b.capabilities = 0;
+
+		assert(a == b);
+		assert(!(a != b));
+		assert(!a.ExactEquals(b));
+		assert(b.ExactEquals(b));
+
+		const TypeTraits ta = a.Traits();
+		const TypeTraits tb = b.Traits();
+		assert(ta.collation_tag != tb.collation_tag && tb.collation_tag == 77);
+		assert(tb.flags == b.flags && tb.capabilities == 0);
+
+		assert(LogicalType::Decimal(18, 2) != LogicalType::Decimal(18, 3));
+		assert(LogicalType::Decimal(18, 2) != LogicalType::Decimal(19, 2));
+		LogicalType fx1 = LogicalType::Varchar();
+		fx1.id = LogicalTypeId::VARCHAR;
+		fx1.fixed_byte_len = 8;
+		LogicalType fx2 = fx1;
+		fx2.fixed_byte_len = 16;
+		assert(fx1 != fx2);
+	}
+
+	/* E2: ConjunctionKind enum replaces raw ints */
+	{
+		assert(std::strcmp(yaap::ConjunctionKindName(yaap::ConjunctionKind::AND), "and") == 0);
+		assert(std::strcmp(yaap::ConjunctionKindName(yaap::ConjunctionKind::OR), "or") == 0);
+		assert(std::strcmp(yaap::ConjunctionKindName(yaap::ConjunctionKind::NOT), "not") == 0);
+
+		auto make_conj = [](yaap::ConjunctionKind kind, bool val) {
+			auto conj = std::make_unique<yaap::BoundConjunctionExpression>(kind);
+			auto c = std::make_unique<yaap::BoundConstantExpression>(
+				val ? "t" : "f", false, LogicalType::Boolean());
+			auto c_clone = c->Clone();
+			assert(c_clone->value == c->value && c_clone->logical_type == LogicalType::Boolean());
+			conj->children.push_back(std::move(c));
+			return conj;
+		};
+		auto and_e = make_conj(yaap::ConjunctionKind::AND, true);
+		auto or_e = make_conj(yaap::ConjunctionKind::OR, true);
+		auto not_e = make_conj(yaap::ConjunctionKind::NOT, false);
+		assert(and_e->conjunction_kind == yaap::ConjunctionKind::AND);
+		assert(or_e->conjunction_kind == yaap::ConjunctionKind::OR);
+		assert(not_e->conjunction_kind == yaap::ConjunctionKind::NOT);
+		assert(and_e->conjunction_kind != or_e->conjunction_kind);
+		assert(and_e->children.size() == 1 && or_e->children.size() == 1);
+	}
+
+	/* E3 / T2: Flat Wide128 buffers + lazy promotion + arithmetic/cmp/cast/copy */
+	{
+		const uint16_t N = 4;
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+		EvalBatch batch{N, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		const LogicalType dec2 = LogicalType::Decimal(38, 2);
+		const LogicalType dec4 = LogicalType::Decimal(38, 4);
+
+		int64_t *a64 = arena.EnsureInt64Slot(0);
+		int64_t *b64 = arena.EnsureInt64Slot(1);
+		uint8_t *an = arena.EnsureNullsSlot(0);
+		uint8_t *bn = arena.EnsureNullsSlot(1);
+		const int64_t big = std::numeric_limits<int64_t>::max() - 10;
+		a64[0] = 150; b64[0] = 250; an[0] = 0; bn[0] = 0;
+		a64[1] = 300; b64[1] = -50; an[1] = 0; bn[1] = 0;
+		a64[2] = big; b64[2] = big; an[2] = 0; bn[2] = 0; /* overflows int64 on add! */
+		a64[3] = 999; b64[3] = 1;   an[3] = 1; bn[3] = 0;
+
+		ExprProgram prog;
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddDec, "add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+		const uint16_t f_neg = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kNegDec, "neg", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+		const uint16_t f_gt = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpDec, "gt", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::BOOLEAN,
+			static_cast<uint64_t>(CmpKind::GT)));
+		const uint16_t f_cast4 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastDecToDec, "cast_dec", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kSubDec, "sub", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL));
+
+		StepOperand oa{0, BatchVectorBank::INT64, 0, 0, dec2};
+		StepOperand ob{1, BatchVectorBank::INT64, 0, 0, dec2};
+		StepOperand oadd{2, BatchVectorBank::INT64, 0, 0, dec2};
+		StepOperand oneg{3, BatchVectorBank::INT64, 0, 0, dec2};
+		StepOperand ogt{4, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+		StepOperand ocast{5, BatchVectorBank::INT64, 0, 0, dec4};
+		StepOperand ocopy{6, BatchVectorBank::INT64, 0, 0, dec2};
+		StepOperand osub{7, BatchVectorBank::INT64, 0, 0, dec2};
+
+		std::vector<StepOperand> add_args{oa, ob};
+		std::vector<StepOperand> neg_args{oadd};
+		std::vector<StepOperand> gt_args{oadd, oa};
+		std::vector<StepOperand> cast_args{oadd};
+		std::vector<StepOperand> copy_args{oadd};
+		std::vector<StepOperand> sub_args{oadd, oa};
+
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, oadd, 0, 0, 0}, &add_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_neg, {}, 0, 0, oneg, 0, 0, 0}, &neg_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_gt, {}, 0, 0, ogt, 0, 0, static_cast<uint64_t>(CmpKind::GT)}, &gt_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_cast4, {}, 0, 0, ocast, 0, 0, 0}, &cast_args);
+		prog.AppendStep(SerializedExprStep{StepKind::COPY_SLOT, 0, 0, {}, 0, 0, ocopy, 0, 0, 0}, &copy_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, osub, 0, 0, 0}, &sub_args);
+		prog.exprs.push_back(BoundExprDesc{0, 6, 7, 2, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		const NumericWideInt expected2 = WideIntFromInt64(big) + WideIntFromInt64(big);
+		const NumericWideInt *w2 = arena.TryWide128Slot(2);
+		const NumericWideInt *w3 = arena.TryWide128Slot(3);
+		const NumericWideInt *w5 = arena.TryWide128Slot(5);
+		const NumericWideInt *w6 = arena.TryWide128Slot(6);
+		const NumericWideInt *w7 = arena.TryWide128Slot(7);
+		assert(w2 != nullptr && w3 != nullptr && w5 != nullptr && w6 != nullptr && w7 != nullptr);
+
+		assert(arena.TryNullsSlot(2)[0] == 0 && w2[0] == WideIntFromInt64(400));
+		assert(arena.TryNullsSlot(2)[1] == 0 && w2[1] == WideIntFromInt64(250));
+		assert(arena.TryNullsSlot(2)[2] == 0 && w2[2] == expected2);
+		assert(arena.TryNullsSlot(2)[3] == 1);
+
+		assert(arena.TryNullsSlot(3)[2] == 0 && w3[2] == -expected2);
+		assert(arena.TryNullsSlot(4)[0] == 0 && arena.TryInt32Slot(4)[0] == 1);
+		assert(arena.TryNullsSlot(4)[1] == 0 && arena.TryInt32Slot(4)[1] == 0);
+		assert(arena.TryNullsSlot(4)[2] == 0 && arena.TryInt32Slot(4)[2] == 1);
+		assert(arena.TryNullsSlot(4)[3] == 1);
+		assert(arena.TryNullsSlot(5)[2] == 0 && w5[2] == expected2 * WideIntFromInt64(100));
+		assert(arena.TryNullsSlot(6)[2] == 0 && w6[2] == expected2);
+		assert(arena.TryNullsSlot(7)[0] == 0 && w7[0] == WideIntFromInt64(250));
+		assert(arena.TryNullsSlot(7)[2] == 0 && w7[2] == WideIntFromInt64(big));
+
+		/* CastDecToInt using flat TryWide128Slot on selected non-overflow rows */
+		uint16_t sel_fit[2] = {0, 1};
+		EvalBatch fit_batch{N, true, sel_fit, 2, &arena};
+		ExprProgram p_i64;
+		const uint16_t f_d2i = p_i64.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastDecToInt, "cast_i64", {LogicalTypeId::DECIMAL}, LogicalTypeId::BIGINT));
+		StepOperand oi64{8, BatchVectorBank::INT64, 0, 0, LogicalType::Bigint()};
+		std::vector<StepOperand> d2i_args{oadd};
+		p_i64.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_d2i, {}, 0, 0, oi64, 0, 0, 0}, &d2i_args);
+		p_i64.exprs.push_back(BoundExprDesc{0, 1, 8, 0, 0});
+		p_i64.ResolveBindings();
+		ExprExecutor::Execute(ctx, fit_batch, p_i64);
+		assert(arena.TryNullsSlot(8)[0] == 0 && arena.TryInt64Slot(8)[0] == 4);
+		assert(arena.TryNullsSlot(8)[1] == 0 && arena.TryInt64Slot(8)[1] == 3);
+	}
+
+	/* V3: 25% IsDenseForArithmetic threshold, branchless sparse, StringBytesCmp selection */
+	{
+		const uint16_t N = 8;
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+
+		uint16_t sel2[2] = {1, 5}; /* 25% */
+		uint16_t sel1[1] = {1};    /* 12.5% */
+		uint16_t sel0[1] = {0};
+
+		EvalCtx plain_ctx{};
+		EvalBatch b0{N, true, sel0, 0, &arena};
+		EvalBatch b1{N, true, sel1, 1, &arena};
+		EvalBatch b2{N, true, sel2, 2, &arena};
+		assert(!b0.IsDenseForArithmetic(plain_ctx));
+		assert(!b1.IsDenseForArithmetic(plain_ctx));
+		assert(b2.IsDenseForArithmetic(plain_ctx));
+
+		uint16_t override_rows[1] = {1};
+		EvalCtx ov_ctx{};
+		ov_ctx.active_rows_override = override_rows;
+		ov_ctx.active_count_override = 1;
+		assert(!b2.IsDenseForArithmetic(ov_ctx));
+
+		/* Sparse/dense BinaryExecuteViews (!kCanThrow f64 add + kCanThrow i32 div) and UnaryExecuteViews */
+		double *da = arena.EnsureDoubleSlot(0);
+		double *db = arena.EnsureDoubleSlot(1);
+		uint8_t *dan = arena.EnsureNullsSlot(0);
+		uint8_t *dbn = arena.EnsureNullsSlot(1);
+		int32_t *ia = arena.EnsureInt32Slot(2);
+		int32_t *ib = arena.EnsureInt32Slot(3);
+		uint8_t *ian = arena.EnsureNullsSlot(2);
+		uint8_t *ibn = arena.EnsureNullsSlot(3);
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			da[i] = 1.5; db[i] = 2.5; dan[i] = 0; dbn[i] = 0;
+			ia[i] = std::numeric_limits<int32_t>::min(); ib[i] = -1; /* would throw if executed on inactive row 0! */
+			ian[i] = 0; ibn[i] = 0;
+		}
+		da[1] = 10.0; db[1] = 3.0; da[5] = 20.0; dbn[5] = 1;
+		ia[1] = 42; ib[1] = 7; ia[5] = 9; ibn[5] = 1;
+
+		ExprProgram pv;
+		const uint16_t f_addf = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddF64, "add", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE));
+		const uint16_t f_divi = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER));
+		const uint16_t f_i2d = pv.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastIntToFloat, "i2d", {LogicalTypeId::INTEGER}, LogicalTypeId::DOUBLE));
+
+		StepOperand oda{0, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()};
+		StepOperand odb{1, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()};
+		StepOperand oia{2, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+		StepOperand oib{3, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+		StepOperand odf{4, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()};
+		StepOperand odiv{5, BatchVectorBank::INT32, 0, 0, LogicalType::Integer()};
+		StepOperand oi2d{6, BatchVectorBank::DOUBLE, 0, 0, LogicalType::Double()};
+
+		std::vector<StepOperand> df_args{oda, odb};
+		std::vector<StepOperand> idiv_args{oia, oib};
+		std::vector<StepOperand> i2d_args{odiv};
+		pv.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_addf, {}, 0, 0, odf, 0, 0, 0}, &df_args);
+		pv.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_divi, {}, 0, 0, odiv, 0, 0, 0}, &idiv_args);
+		pv.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_i2d, {}, 0, 0, oi2d, 0, 0, 0}, &i2d_args);
+		pv.exprs.push_back(BoundExprDesc{0, 3, 6, 0, 0});
+		pv.ResolveBindings();
+
+		/* 25% selection (dense arithmetic fast path) */
+		ExprExecutor::Execute(plain_ctx, b2, pv);
+		assert(arena.TryNullsSlot(4)[1] == 0 && arena.TryDoubleSlot(4)[1] == 13.0);
+		assert(arena.TryNullsSlot(4)[5] == 1);
+		assert(arena.TryNullsSlot(5)[1] == 0 && arena.TryInt32Slot(5)[1] == 6);
+		assert(arena.TryNullsSlot(5)[5] == 1);
+		assert(arena.TryNullsSlot(6)[1] == 0 && arena.TryDoubleSlot(6)[1] == 6.0);
+		assert(arena.TryNullsSlot(6)[5] == 1);
+
+		/* 12.5% selection (branchless sparse path) */
+		da[1] = 7.0; db[1] = 4.0; ia[1] = -84; ib[1] = 7;
+		ExprExecutor::Execute(plain_ctx, b1, pv);
+		assert(arena.TryNullsSlot(4)[1] == 0 && arena.TryDoubleSlot(4)[1] == 11.0);
+		assert(arena.TryNullsSlot(5)[1] == 0 && arena.TryInt32Slot(5)[1] == -12);
+		assert(arena.TryNullsSlot(6)[1] == 0 && arena.TryDoubleSlot(6)[1] == -12.0);
+
+		/* StringBytesCmpKernelFn with selection and poisoned inactive string slots */
+		EvalStringRef *sa = arena.EnsureStringSlot(7);
+		uint8_t *san = arena.EnsureNullsSlot(7);
+		const char *long_s = "alpha_long_string_match";
+		const EvalStringRef valid_ref = arena.StoreStringBytes(long_s, static_cast<uint32_t>(std::strlen(long_s)));
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			sa[i] = EvalStringRef{9999, 9999999, 0}; /* invalid offset/len on inactive rows */
+			san[i] = 0;
+		}
+		sa[1] = valid_ref; san[1] = 0;
+		sa[5] = valid_ref; san[5] = 1; /* NULL active row */
+
+		ExprProgram ps;
+		const uint16_t f_streq = ps.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpStrEqNe, "eq", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
+			static_cast<uint64_t>(CmpKind::EQ)));
+		StepOperand osa{7, BatchVectorBank::STRING, 0, 0, LogicalType::Varchar()};
+		StepOperand oconst{8, BatchVectorBank::STRING, 0, 0, LogicalType::Varchar()};
+		StepOperand osout{9, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
+		SerializedExprStep s_const{};
+		s_const.kind = StepKind::CONST_BYTES;
+		s_const.out = oconst;
+		s_const.const_len = static_cast<uint32_t>(std::strlen(long_s));
+		s_const.const_offset = ps.AppendConstBytes(long_s, s_const.const_len);
+		ps.AppendStep(s_const);
+		std::vector<StepOperand> eq_args{osa, oconst};
+		ps.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_streq, {}, 0, 0, osout, 0, 0, static_cast<uint64_t>(CmpKind::EQ)}, &eq_args);
+		ps.exprs.push_back(BoundExprDesc{0, 2, 9, 0, 0});
+		ps.ResolveBindings();
+
+		ExprExecutor::Execute(plain_ctx, b2, ps);
+		assert(arena.TryNullsSlot(9)[1] == 0 && arena.TryInt32Slot(9)[1] == 1);
+		assert(arena.TryNullsSlot(9)[5] == 1);
+
+		ExprExecutor::Execute(plain_ctx, b1, ps);
+		assert(arena.TryNullsSlot(9)[1] == 0 && arena.TryInt32Slot(9)[1] == 1);
+	}
+}
+
 }  // namespace
 
 int
@@ -1447,6 +1756,7 @@ main()
 	TestIntegerOverflowAndAliasing();
 	TestNanEdgeCasesAndU32AndLengths();
 	TestDatetimeEdgeCasesAndBooleanAndLike();
+	TestPhase1ATypesConjunctionWide128AndSparse();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

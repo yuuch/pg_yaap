@@ -240,6 +240,41 @@ StoreWideOrInt64(EvalBatchArena &arena, uint8_t slot, uint16_t row, NumericWideI
 		arena.EnsureInt64Slot(slot)[row] = static_cast<int64_t>(val);
 }
 
+struct FlatWideWriter {
+	EvalBatchArena &arena;
+	uint8_t slot;
+	uint16_t physical_count;
+	int64_t *i64;
+	NumericWideInt *wide;
+
+	FlatWideWriter(EvalBatchArena &a, uint8_t s, uint16_t phys_count, bool start_wide = false)
+		: arena(a),
+		  slot(s),
+		  physical_count(phys_count),
+		  i64(a.EnsureInt64Slot(s)),
+		  wide((start_wide || a.HasWide128(s)) ? a.EnsureWide128Slot(s, phys_count) : nullptr)
+	{}
+
+	inline bool Write(uint16_t row, NumericWideInt val)
+	{
+		if (YAAP_UNLIKELY(wide != nullptr))
+		{
+			wide[row] = val;
+			i64[row] = static_cast<int64_t>(WideIntLow64(val));
+			return false;
+		}
+		if (YAAP_UNLIKELY(!WideIntFitsInt64(val)))
+		{
+			wide = arena.EnsureWide128Slot(slot, physical_count);
+			wide[row] = val;
+			i64[row] = static_cast<int64_t>(WideIntLow64(val));
+			return true;
+		}
+		i64[row] = static_cast<int64_t>(WideIntLow64(val));
+		return false;
+	}
+};
+
 /* IEEE-754 double NaN-aware comparison matching PostgreSQL float8_cmp_internal:
  * - NaN == NaN is true; NaN > any non-NaN;
  * - -0.0 == +0.0 is true (safe under -ffast-math via bit inspection). */

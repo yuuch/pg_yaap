@@ -123,7 +123,7 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
     }
     if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
         const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
-        if (conj->bool_expr_type == 0 /* AND */) {
+        if (conj->conjunction_kind == ConjunctionKind::AND) {
             for (const auto& ch : conj->children) {
                 if (IsExpressionStaticallyFalse(ch.get())) {
                     return true;
@@ -131,7 +131,7 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
             }
             return false;
         }
-        if (conj->bool_expr_type == 1 /* OR */ && !conj->children.empty()) {
+        if (conj->conjunction_kind == ConjunctionKind::OR && !conj->children.empty()) {
             for (const auto& ch : conj->children) {
                 if (!IsExpressionStaticallyFalse(ch.get())) {
                     return false;
@@ -480,7 +480,7 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
             if (!e) return;
             if (e->type == ExpressionType::BOUND_CONJUNCTION) {
                 const auto* conj = static_cast<const BoundConjunctionExpression*>(e);
-                if (conj->bool_expr_type == 0 /* AND */) {
+                if (conj->conjunction_kind == ConjunctionKind::AND) {
                     for (const auto& ch : conj->children) visit(ch.get());
                 }
                 return;

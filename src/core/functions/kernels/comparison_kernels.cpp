@@ -139,15 +139,16 @@ ExecuteCmpScalarFromViews(EvalCtx &ctx,
 	});
 }
 
-template <typename T, typename ReadFn, typename CmpFn>
+template <typename T, typename ReadLhsFn, typename ReadRhsFn, typename CmpFn>
 inline void
-ExecuteScalarCmp(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program,
-				 CmpKind kind,
-				 ReadFn &&read_val,
-				 CmpFn &&cmp_fn)
+ExecuteScalarCmpPair(EvalCtx &ctx,
+					 EvalBatch &batch,
+					 const SerializedExprStep &step,
+					 const ExprProgram &program,
+					 CmpKind kind,
+					 ReadLhsFn &&read_lhs,
+					 ReadRhsFn &&read_rhs,
+					 CmpFn &&cmp_fn)
 {
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &lhs_op = program.GetArg(step, 0);
@@ -176,8 +177,8 @@ ExecuteScalarCmp(EvalCtx &ctx,
 				EmitBoolConstant(arena, step.out, eval_nulls(ln, rn), false);
 			return;
 		}
-		const T l = read_val(lhs_op, 0);
-		const T r = read_val(rhs_op, 0);
+		const T l = read_lhs(0);
+		const T r = read_rhs(0);
 		EmitBoolConstant(arena, step.out, EvalCmpResult(cmp_fn(l, r), kind), false);
 		return;
 	}
@@ -221,13 +222,32 @@ ExecuteScalarCmp(EvalCtx &ctx,
 			out_nulls[row] = 0;
 			return;
 		}
-		const T l = read_val(lhs_op, row);
-		const T r = read_val(rhs_op, row);
+		const T l = read_lhs(row);
+		const T r = read_rhs(row);
 		const bool res = EvalCmpResult(cmp_fn(l, r), kind);
 		if (op32 != nullptr) op32[row] = res ? 1 : 0;
 		else op64[row] = res ? 1 : 0;
 		out_nulls[row] = 0;
 	});
+}
+
+template <typename T, typename ReadFn, typename CmpFn>
+inline void
+ExecuteScalarCmp(EvalCtx &ctx,
+				 EvalBatch &batch,
+				 const SerializedExprStep &step,
+				 const ExprProgram &program,
+				 CmpKind kind,
+				 ReadFn &&read_val,
+				 CmpFn &&cmp_fn)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	ExecuteScalarCmpPair<T>(
+		ctx, batch, step, program, kind,
+		[&](uint16_t row) -> T { return read_val(lhs_op, row); },
+		[&](uint16_t row) -> T { return read_val(rhs_op, row); },
+		cmp_fn);
 }
 
 template <typename IntT, bool WrapU32>
@@ -379,7 +399,7 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		(l_const ? arena.ConstantIsWide128(lhs_op.slot) : arena.HasWide128(lhs_op.slot)) ||
 		(r_const ? arena.ConstantIsWide128(rhs_op.slot) : arena.HasWide128(rhs_op.slot));
 
-	if (!null_aware && !any_wide && batch.IsDenseFlat(ctx) &&
+	if (!null_aware && !any_wide && batch.IsDenseForArithmetic(ctx) &&
 		lhs_op.bank == BatchVectorBank::INT64 &&
 		rhs_op.bank == BatchVectorBank::INT64 &&
 		step.out.bank == BatchVectorBank::INT32 &&
@@ -498,20 +518,61 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		}
 	}
 
-	ExecuteScalarCmp<NumericWideInt>(
+	if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
+	if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+
+	struct DecSideReader {
+		bool is_const = false;
+		uint8_t rescale = 0;
+		NumericWideInt cval = WideIntFromInt64(0);
+		const NumericWideInt *wide = nullptr;
+		const int64_t *i64 = nullptr;
+		const int32_t *i32 = nullptr;
+
+		inline NumericWideInt Read(uint16_t row) const noexcept
+		{
+			NumericWideInt v = is_const
+				? cval
+				: (wide != nullptr ? wide[row]
+				   : (i32 != nullptr ? WideIntFromInt64(i32[row])
+				      : (i64 != nullptr ? WideIntFromInt64(i64[row]) : WideIntFromInt64(0))));
+			return rescale > 0 ? RescaleWideIntUp(v, rescale) : v;
+		}
+	};
+	auto make_side = [&](const StepOperand &op, bool is_c) -> DecSideReader {
+		DecSideReader s;
+		s.is_const = is_c;
+		s.rescale = (op.type.scale < common_scale) ? static_cast<uint8_t>(common_scale - op.type.scale) : 0;
+		if (is_c)
+		{
+			if (!arena.ConstantIsNull(op.slot))
+			{
+				s.cval = (op.bank == BatchVectorBank::INT32)
+					? WideIntFromInt64(arena.ConstantInt32(op.slot))
+					: arena.ConstantWide128(op.slot);
+			}
+		}
+		else if (op.bank == BatchVectorBank::INT32)
+		{
+			s.i32 = arena.TryInt32Slot(op.slot);
+		}
+		else if (arena.HasWide128(op.slot))
+		{
+			s.wide = arena.TryWide128Slot(op.slot);
+		}
+		else
+		{
+			s.i64 = arena.TryInt64Slot(op.slot);
+		}
+		return s;
+	};
+	const DecSideReader lhs_side = make_side(lhs_op, l_const);
+	const DecSideReader rhs_side = make_side(rhs_op, r_const);
+
+	ExecuteScalarCmpPair<NumericWideInt>(
 		ctx, batch, step, program, kind,
-		[&](const StepOperand &op, uint16_t row) -> NumericWideInt {
-			NumericWideInt v = arena.IsConstant(op.slot)
-				? (op.bank == BatchVectorBank::INT32
-					   ? WideIntFromInt64(arena.ConstantInt32(op.slot))
-					   : arena.ConstantWide128(op.slot))
-				: (op.bank == BatchVectorBank::INT32
-					   ? WideIntFromInt64(arena.TryInt32Slot(op.slot)[row])
-					   : arena.GetWide128(op.slot, row));
-			if (op.type.scale < common_scale)
-				v = RescaleWideIntUp(v, common_scale - op.type.scale);
-			return v;
-		},
+		[&](uint16_t row) -> NumericWideInt { return lhs_side.Read(row); },
+		[&](uint16_t row) -> NumericWideInt { return rhs_side.Read(row); },
 		[](NumericWideInt l, NumericWideInt r) -> int {
 			return (l > r) ? 1 : (l < r ? -1 : 0);
 		});
@@ -533,9 +594,9 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
 	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);
 
-	/* Dense prefix-accelerated EQ/NE fast path for column-vs-constant strings/bpchar. */
+	/* Prefix-accelerated EQ/NE fast path for column-vs-constant strings/bpchar. */
 	if ((kind == CmpKind::EQ || kind == CmpKind::NE) &&
-		batch.IsDenseFlat(ctx) &&
+		ctx.active_rows_override == nullptr &&
 		l.is_const != r.is_const &&
 		step.out.bank == BatchVectorBank::INT32)
 	{
@@ -551,7 +612,6 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 		const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
 		arena.ClearConstant(step.out.slot);
 		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		PropagateUnaryNullsKnown(out_nulls, col.nulls, col.has_nulls, count);
 		const EvalStringRef *__restrict refs = col.data;
 		int32_t *__restrict out_p = arena.EnsureInt32Slot(step.out.slot);
 		const int32_t t_val = (kind == CmpKind::EQ) ? 1 : 0;
@@ -602,22 +662,53 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 			return TrimTrailingSpacesLen(lp + rlen, lr.len - rlen) == 0;
 		};
 
-		if (!col.has_nulls)
+		if (batch.IsDenseFlat(ctx))
 		{
-			for (uint16_t i = 0; i < count; ++i)
-				out_p[i] = check_eq(refs[i]) ? t_val : f_val;
-		}
-		else
-		{
-			const uint8_t *cn = col.nulls;
-			for (uint16_t i = 0; i < count; ++i)
+			PropagateUnaryNullsKnown(out_nulls, col.nulls, col.has_nulls, count);
+			if (!col.has_nulls)
 			{
-				if (cn[i] != 0)
-					continue;
-				out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				for (uint16_t i = 0; i < count; ++i)
+					out_p[i] = check_eq(refs[i]) ? t_val : f_val;
 			}
+			else
+			{
+				const uint8_t *cn = col.nulls;
+				for (uint16_t i = 0; i < count; ++i)
+				{
+					if (cn[i] != 0)
+						continue;
+					out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				}
+			}
+			return;
 		}
-		return;
+		if (batch.has_selection)
+		{
+			const uint16_t *__restrict rows = batch.sel_rows;
+			const uint16_t n = batch.sel_count;
+			if (!col.has_nulls)
+			{
+				for (uint16_t k = 0; k < n; ++k)
+				{
+					const uint16_t i = rows[k];
+					out_nulls[i] = 0;
+					out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				}
+			}
+			else
+			{
+				const uint8_t *cn = col.nulls;
+				for (uint16_t k = 0; k < n; ++k)
+				{
+					const uint16_t i = rows[k];
+					const uint8_t is_n = cn[i];
+					out_nulls[i] = is_n;
+					if (is_n == 0)
+						out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				}
+			}
+			return;
+		}
 	}
 
 	auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {

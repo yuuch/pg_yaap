@@ -10,9 +10,6 @@ namespace yaap {
 
 namespace {
 
-constexpr int kPgAndExpr = 0;
-constexpr int kPgOrExpr = 1;
-
 bool IsProjectionExpressionPushdownSafe(Expression* expression) {
     if (!expression) {
         return false;
@@ -33,7 +30,7 @@ void FlattenDisjuncts(std::unique_ptr<Expression> expression,
         return;
     }
     if (expression->type == ExpressionType::BOUND_CONJUNCTION &&
-        static_cast<BoundConjunctionExpression*>(expression.get())->bool_expr_type == kPgOrExpr) {
+        static_cast<BoundConjunctionExpression*>(expression.get())->conjunction_kind == ConjunctionKind::OR) {
         auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
         for (auto& child : conj->children) {
             FlattenDisjuncts(std::move(child), out);
@@ -49,7 +46,7 @@ void FlattenRawConjuncts(std::unique_ptr<Expression> expression,
         return;
     }
     if (expression->type == ExpressionType::BOUND_CONJUNCTION &&
-        static_cast<BoundConjunctionExpression*>(expression.get())->bool_expr_type == kPgAndExpr) {
+        static_cast<BoundConjunctionExpression*>(expression.get())->conjunction_kind == ConjunctionKind::AND) {
         auto* conj = static_cast<BoundConjunctionExpression*>(expression.get());
         for (auto& child : conj->children) {
             FlattenRawConjuncts(std::move(child), out);
@@ -70,14 +67,14 @@ void AppendConjuncts(std::unique_ptr<Expression> expression,
     }
 
     auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
-    if (conjunction->bool_expr_type == kPgAndExpr) {
+    if (conjunction->conjunction_kind == ConjunctionKind::AND) {
         for (auto& child : conjunction->children) {
             AppendConjuncts(std::move(child), output);
         }
         return;
     }
 
-    if (conjunction->bool_expr_type == kPgOrExpr && conjunction->children.size() >= 2) {
+    if (conjunction->conjunction_kind == ConjunctionKind::OR && conjunction->children.size() >= 2) {
         /* Factor common AND-conjuncts out of OR branches:
          * (X AND A) OR (X AND B) -> X AND (A OR B), which is exact under
          * SQL 3-valued logic and enables decorrelation / pushdown of X. */
@@ -126,7 +123,7 @@ void AppendConjuncts(std::unique_ptr<Expression> expression,
                     } else if (rem.size() == 1) {
                         residual_branches.push_back(std::move(rem[0]));
                     } else {
-                        auto and_node = std::make_unique<BoundConjunctionExpression>(kPgAndExpr);
+                        auto and_node = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
                         and_node->children = std::move(rem);
                         residual_branches.push_back(std::move(and_node));
                     }
@@ -135,7 +132,7 @@ void AppendConjuncts(std::unique_ptr<Expression> expression,
                     if (residual_branches.size() == 1) {
                         AppendConjuncts(std::move(residual_branches[0]), output);
                     } else {
-                        auto or_node = std::make_unique<BoundConjunctionExpression>(kPgOrExpr);
+                        auto or_node = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
                         or_node->children = std::move(residual_branches);
                         output.push_back(std::move(or_node));
                     }
@@ -143,12 +140,12 @@ void AppendConjuncts(std::unique_ptr<Expression> expression,
                 return;
             }
             /* No common conjuncts: rebuild original OR cleanly. */
-            auto rebuilt_or = std::make_unique<BoundConjunctionExpression>(kPgOrExpr);
+            auto rebuilt_or = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
             for (size_t i = 0; i < branch_conjuncts.size(); ++i) {
                 if (branch_conjuncts[i].size() == 1) {
                     rebuilt_or->children.push_back(std::move(branch_conjuncts[i][0]));
                 } else {
-                    auto and_node = std::make_unique<BoundConjunctionExpression>(kPgAndExpr);
+                    auto and_node = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
                     and_node->children = std::move(branch_conjuncts[i]);
                     rebuilt_or->children.push_back(std::move(and_node));
                 }

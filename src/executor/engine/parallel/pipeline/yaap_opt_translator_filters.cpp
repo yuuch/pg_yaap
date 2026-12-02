@@ -88,7 +88,7 @@ ExpressionSemanticKey(const Expression *expression)
 		case ExpressionType::BOUND_CONJUNCTION:
 		{
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expression);
-			ss << "conj:" << conjunction->bool_expr_type << "(";
+			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
 			for (size_t i = 0; i < conjunction->children.size(); ++i)
 			{
 				if (i > 0)
@@ -857,7 +857,7 @@ LowerScanFilterBoolExpr(const Expression *expr,
 	const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
 	if (conj->children.empty())
 		return false;
-	if (conj->bool_expr_type == NOT_EXPR)
+	if (conj->conjunction_kind == yaap::ConjunctionKind::NOT)
 	{
 		if (conj->children.size() != 1 || next_bool_reg >= pg_yaap::pipeline::FILTER_MAX_BOOL_REGS)
 			return false;
@@ -884,7 +884,7 @@ LowerScanFilterBoolExpr(const Expression *expr,
 		{
 			const auto *func = dynamic_cast<const BoundFunctionExpression *>(conj->children[0].get());
 			elog(LOG, "pg_yaap: scan conjunction first child failed bool_type=%d child_type=%d fn=%s",
-				 conj->bool_expr_type,
+				 static_cast<int>(conj->conjunction_kind),
 				 static_cast<int>(conj->children[0]->type),
 				 func != nullptr ? func->function_name.c_str() : "<non-fn>");
 		}
@@ -902,7 +902,7 @@ LowerScanFilterBoolExpr(const Expression *expr,
 				const auto *func = dynamic_cast<const BoundFunctionExpression *>(conj->children[i].get());
 				elog(LOG, "pg_yaap: scan conjunction child[%zu] failed bool_type=%d child_type=%d fn=%s",
 					 i,
-					 conj->bool_expr_type,
+					 static_cast<int>(conj->conjunction_kind),
 					 static_cast<int>(conj->children[i]->type),
 					 func != nullptr ? func->function_name.c_str() : "<non-fn>");
 			}
@@ -910,7 +910,7 @@ LowerScanFilterBoolExpr(const Expression *expr,
 		}
 		out_bool_reg = next_bool_reg++;
 		steps.push_back(FilterStep{
-			conj->bool_expr_type == AND_EXPR ? FilterStepOp::BOOL_AND : FilterStepOp::BOOL_OR,
+			conj->conjunction_kind == yaap::ConjunctionKind::AND ? FilterStepOp::BOOL_AND : FilterStepOp::BOOL_OR,
 			QualOp::EQ,
 			left_reg,
 			right_reg,
@@ -1438,7 +1438,7 @@ LowerJoinFilterBoolExpr(const Expression *expr,
 	const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
 	if (conj->children.empty())
 		return false;
-	if (conj->bool_expr_type == NOT_EXPR)
+	if (conj->conjunction_kind == yaap::ConjunctionKind::NOT)
 	{
 		if (conj->children.size() != 1 || next_bool_reg >= pg_yaap::pipeline::FILTER_MAX_BOOL_REGS)
 			return false;
@@ -1482,7 +1482,7 @@ LowerJoinFilterBoolExpr(const Expression *expr,
 			return false;
 		out_bool_reg = next_bool_reg++;
 		steps.push_back(FilterStep{
-			conj->bool_expr_type == AND_EXPR ? FilterStepOp::BOOL_AND : FilterStepOp::BOOL_OR,
+			conj->conjunction_kind == yaap::ConjunctionKind::AND ? FilterStepOp::BOOL_AND : FilterStepOp::BOOL_OR,
 			QualOp::EQ,
 			left_reg,
 			right_reg,
@@ -1543,7 +1543,7 @@ LowerScanFilters(const std::vector<Expression *> &filters,
 				}
 				else if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 					elog(LOG, "pg_yaap: scan filter lowering failed on conjunction type=%d",
-						 static_cast<BoundConjunctionExpression *>(expr)->bool_expr_type);
+						 static_cast<int>(static_cast<BoundConjunctionExpression *>(expr)->conjunction_kind));
 				else
 					elog(LOG, "pg_yaap: scan filter lowering failed on expr type=%d", static_cast<int>(expr->type));
 			}

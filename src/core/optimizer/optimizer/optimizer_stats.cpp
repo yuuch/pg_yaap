@@ -204,7 +204,7 @@ std::string DistinctExpressionKey(Expression* expression) {
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << conjunction->bool_expr_type << "(";
+            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
             for (size_t i = 0; i < conjunction->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -592,7 +592,7 @@ size_t RelationStatisticsHelper::EstimateFilterCardinality(
         }
         if (filter && filter->type == ExpressionType::BOUND_CONJUNCTION) {
             const auto* conj = static_cast<const BoundConjunctionExpression*>(filter.get());
-            if (conj->bool_expr_type == 1 /* CONJ_OR */ && !conj->children.empty()) {
+            if (conj->conjunction_kind == ConjunctionKind::OR && !conj->children.empty()) {
                 ColumnBinding common_binding{};
                 bool has_common = false;
                 bool all_same_col_eq = true;

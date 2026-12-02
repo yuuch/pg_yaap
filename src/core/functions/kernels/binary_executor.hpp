@@ -380,7 +380,38 @@ BinaryExecuteViews(EvalCtx &ctx,
 
 	if (!l.is_const && !r.is_const)
 	{
-		if (l.has_nulls || r.has_nulls)
+		if constexpr (!Op::kCanThrow)
+		{
+			if (l.has_nulls && r.has_nulls)
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
+					on[row] = static_cast<uint8_t>(ln[row] | rn[row]);
+				});
+			}
+			else if (l.has_nulls)
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
+					on[row] = ln[row];
+				});
+			}
+			else if (r.has_nulls)
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
+					on[row] = rn[row];
+				});
+			}
+			else
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rp[row]));
+					on[row] = 0;
+				});
+			}
+		}
+		else if (l.has_nulls || r.has_nulls)
 		{
 			if (l.has_nulls && r.has_nulls)
 			{
@@ -419,7 +450,24 @@ BinaryExecuteViews(EvalCtx &ctx,
 
 	if (!l.is_const)
 	{
-		if (l.has_nulls)
+		if constexpr (!Op::kCanThrow)
+		{
+			if (l.has_nulls)
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
+					on[row] = ln[row];
+				});
+			}
+			else
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+					op_ptr[row] = static_cast<Out>(Op::Apply(lp[row], rc));
+					on[row] = 0;
+				});
+			}
+		}
+		else if (l.has_nulls)
 		{
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				if (ln[row] != 0) { on[row] = 1; return; }
@@ -437,7 +485,24 @@ BinaryExecuteViews(EvalCtx &ctx,
 		return;
 	}
 
-	if (r.has_nulls)
+	if constexpr (!Op::kCanThrow)
+	{
+		if (r.has_nulls)
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
+				on[row] = rn[row];
+			});
+		}
+		else
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(lc, rp[row]));
+				on[row] = 0;
+			});
+		}
+	}
+	else if (r.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			if (rn[row] != 0) { on[row] = 1; return; }

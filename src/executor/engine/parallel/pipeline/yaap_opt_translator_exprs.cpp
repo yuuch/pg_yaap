@@ -231,16 +231,32 @@ public:
 						out = ExprCompileResult{entry.slot, entry.bank, entry.type, entry.scale};
 						return true;
 					}
-					if (next_output_slot_ >= kDataChunkMaxSlots)
+					if (next_output_slot_ >= kDataChunkMaxSlots ||
+						program_.steps.size() >= UINT16_MAX)
 						return false;
-					const uint16_t first_step = static_cast<uint16_t>(program_.steps.size());
+					const size_t saved_steps = program_.steps.size();
+					const size_t saved_extra = program_.extra_args.size();
+					const size_t saved_bytes = program_.const_bytes.size();
+					const size_t saved_funcs = program_.func_bindings.size();
+					const size_t saved_blob = program_.host_func_blob.size();
+					const uint8_t saved_out_slot = next_output_slot_;
+					const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 					StepOperand src{entry.slot, entry.bank, 0, 0, entry.type};
 					StepOperand widened = EmitWidenToOutputSlot(src);
-					if (!ok_)
+					const size_t n_steps_sz = program_.steps.size() - saved_steps;
+					if (!ok_ || n_steps_sz == 0 || n_steps_sz > UINT16_MAX)
+					{
+						program_.steps.resize(saved_steps);
+						program_.extra_args.resize(saved_extra);
+						program_.const_bytes.resize(saved_bytes);
+						program_.func_bindings.resize(saved_funcs);
+						program_.host_func_blob.resize(saved_blob);
+						next_output_slot_ = saved_out_slot;
 						return false;
+					}
 					program_.exprs.push_back(BoundExprDesc{
 						first_step,
-						static_cast<uint16_t>(program_.steps.size() - first_step),
+						static_cast<uint16_t>(n_steps_sz),
 						widened.slot,
 						(widened.type.id == LogicalTypeId::DECIMAL) ? widened.type.scale : int8_t{0},
 						0});
@@ -330,7 +346,11 @@ public:
 				cp.kind = StepKind::COPY_SLOT;
 				cp.out = dst;
 				std::vector<StepOperand> args{val_op};
-				program_.AppendStep(cp, &args);
+				if (!EmitStep(cp, &args))
+				{
+					rollback();
+					return false;
+				}
 				val_op = dst;
 			}
 			ReleaseScratchOperand(old_op);
@@ -361,6 +381,45 @@ public:
 	}
 
 private:
+	bool EmitStep(SerializedExprStep step, const std::vector<StepOperand> *all_args = nullptr)
+	{
+		if (program_.steps.size() >= UINT16_MAX)
+		{
+			ok_ = false;
+			return false;
+		}
+		if (all_args != nullptr)
+		{
+			if (all_args->size() > UINT8_MAX)
+			{
+				ok_ = false;
+				return false;
+			}
+			if (all_args->size() > yaap::core::kExprStepInlineArgs)
+			{
+				const size_t extra = all_args->size() - yaap::core::kExprStepInlineArgs;
+				if (program_.extra_args.size() > UINT16_MAX ||
+					extra > static_cast<size_t>(UINT16_MAX) - program_.extra_args.size())
+				{
+					ok_ = false;
+					return false;
+				}
+			}
+		}
+		program_.AppendStep(step, all_args);
+		return true;
+	}
+
+	uint16_t AddFuncBindingChecked(const BoundFunction &bf)
+	{
+		if (program_.func_bindings.size() >= UINT16_MAX)
+		{
+			ok_ = false;
+			return 0;
+		}
+		return program_.AddFuncBinding(bf);
+	}
+
 	uint8_t AllocScratchSlot()
 	{
 		if (free_scratch_mask_ == 0)
@@ -405,7 +464,9 @@ private:
 			return {};
 		const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 			kid, name, {src.type.id}, dst_lt.id);
-		const uint16_t bidx = program_.AddFuncBinding(bf);
+		const uint16_t bidx = AddFuncBindingChecked(bf);
+		if (!ok_)
+			return {};
 		StepOperand dst{dst_slot, dst_lt.BatchBank(), 0, 0, dst_lt};
 		SerializedExprStep step{};
 		step.kind = StepKind::CALL_SCALAR;
@@ -413,7 +474,8 @@ private:
 		step.out = dst;
 		step.op_param = bf.op_param;
 		std::vector<StepOperand> args{src};
-		program_.AppendStep(step, &args);
+		if (!EmitStep(step, &args))
+			return {};
 		ReleaseScratchOperand(src);
 		return dst;
 	}
@@ -439,14 +501,17 @@ private:
 		{
 			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kCastIntToInt, "cast", {LogicalTypeId::UINTEGER}, LogicalTypeId::BIGINT);
-			const uint16_t bidx = program_.AddFuncBinding(bf);
+			const uint16_t bidx = AddFuncBindingChecked(bf);
+			if (!ok_)
+				return {};
 			SerializedExprStep step{};
 			step.kind = StepKind::CALL_SCALAR;
 			step.func_binding_idx = bidx;
 			step.out = dst;
 			step.op_param = bf.op_param;
 			std::vector<StepOperand> args{src};
-			program_.AppendStep(step, &args);
+			if (!EmitStep(step, &args))
+				return {};
 			ReleaseScratchOperand(src);
 			return dst;
 		}
@@ -454,7 +519,8 @@ private:
 		cp.kind = StepKind::COPY_SLOT;
 		cp.out = dst;
 		std::vector<StepOperand> args{src};
-		program_.AppendStep(cp, &args);
+		if (!EmitStep(cp, &args))
+			return {};
 		ReleaseScratchOperand(src);
 		return dst;
 	}
@@ -504,7 +570,8 @@ private:
 				cp.kind = StepKind::COPY_SLOT;
 				cp.out = dst;
 				std::vector<StepOperand> args{op};
-				program_.AppendStep(cp, &args);
+				if (!EmitStep(cp, &args))
+					return {};
 				ReleaseScratchOperand(op);
 				return dst;
 			}
@@ -520,7 +587,8 @@ private:
 			cp.kind = StepKind::COPY_SLOT;
 			cp.out = dst;
 			std::vector<StepOperand> args{op};
-			program_.AppendStep(cp, &args);
+			if (!EmitStep(cp, &args))
+				return {};
 			ReleaseScratchOperand(op);
 			return dst;
 		}
@@ -548,7 +616,8 @@ private:
 			cp.kind = StepKind::COPY_SLOT;
 			cp.out = dst;
 			std::vector<StepOperand> args{src};
-			program_.AppendStep(cp, &args);
+			if (!EmitStep(cp, &args))
+				return false;
 			out = dst;
 			return true;
 		}
@@ -572,8 +641,7 @@ private:
 		if (c->is_null)
 		{
 			step.kind = StepKind::CONST_NULL;
-			program_.AppendStep(step);
-			return true;
+			return EmitStep(step);
 		}
 
 		if (lt.id == LogicalTypeId::DECIMAL)
@@ -594,8 +662,7 @@ private:
 				step.const_len = static_cast<uint32_t>(sizeof(NumericWideInt));
 				step.const_offset = program_.AppendConstBytes(&wide, sizeof(NumericWideInt));
 			}
-			program_.AppendStep(step);
-			return true;
+			return EmitStep(step);
 		}
 
 		switch (bank)
@@ -633,8 +700,7 @@ private:
 				}
 				step.kind = StepKind::CONST_DOUBLE;
 				std::memcpy(&step.op_param, &d, sizeof(double));
-				program_.AppendStep(step);
-				return true;
+				return EmitStep(step);
 			}
 			case BatchVectorBank::STRING:
 			{
@@ -642,8 +708,7 @@ private:
 				step.kind = StepKind::CONST_BYTES;
 				step.const_len = static_cast<uint32_t>(bytes.size());
 				step.const_offset = program_.AppendConstBytes(bytes.data(), step.const_len);
-				program_.AppendStep(step);
-				return true;
+				return EmitStep(step);
 			}
 			case BatchVectorBank::INT32:
 			{
@@ -690,8 +755,7 @@ private:
 				}
 				step.kind = StepKind::CONST_INT32;
 				step.op_param = static_cast<uint64_t>(static_cast<int64_t>(v));
-				program_.AppendStep(step);
-				return true;
+				return EmitStep(step);
 			}
 			case BatchVectorBank::INT64:
 			{
@@ -720,8 +784,7 @@ private:
 				}
 				step.kind = StepKind::CONST_INT64;
 				step.op_param = static_cast<uint64_t>(v);
-				program_.AppendStep(step);
-				return true;
+				return EmitStep(step);
 			}
 		}
 		return false;
@@ -732,7 +795,7 @@ private:
 		if (conj->children.empty())
 			return false;
 
-		if (conj->bool_expr_type == yaap::CONJ_NOT)
+		if (conj->conjunction_kind == yaap::ConjunctionKind::NOT)
 		{
 			if (conj->children.size() != 1)
 				return false;
@@ -744,19 +807,22 @@ private:
 				return false;
 			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				NativeKernelId::kBoolNot, "not", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN);
-			const uint16_t bidx = program_.AddFuncBinding(bf);
+			const uint16_t bidx = AddFuncBindingChecked(bf);
+			if (!ok_)
+				return false;
 			out = StepOperand{dst_slot, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
 			SerializedExprStep step{};
 			step.kind = StepKind::CALL_SCALAR;
 			step.func_binding_idx = bidx;
 			step.out = out;
 			std::vector<StepOperand> args{child_op};
-			program_.AppendStep(step, &args);
+			if (!EmitStep(step, &args))
+				return false;
 			ReleaseScratchOperand(child_op);
 			return true;
 		}
 
-		const bool is_and = (conj->bool_expr_type == yaap::CONJ_AND);
+		const bool is_and = (conj->conjunction_kind == yaap::ConjunctionKind::AND);
 		const NativeKernelId kid = is_and ? NativeKernelId::kBoolAnd : NativeKernelId::kBoolOr;
 		const char *fname = is_and ? "and" : "or";
 
@@ -779,14 +845,17 @@ private:
 				return false;
 			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 				kid, fname, {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN);
-			const uint16_t bidx = program_.AddFuncBinding(bf);
+			const uint16_t bidx = AddFuncBindingChecked(bf);
+			if (!ok_)
+				return false;
 			StepOperand combined{dst_slot, BatchVectorBank::INT32, 0, 0, LogicalType::Boolean()};
 			SerializedExprStep step{};
 			step.kind = StepKind::CALL_SCALAR;
 			step.func_binding_idx = bidx;
 			step.out = combined;
 			std::vector<StepOperand> args{cur, rhs};
-			program_.AppendStep(step, &args);
+			if (!EmitStep(step, &args))
+				return false;
 			ReleaseScratchOperand(cur);
 			ReleaseScratchOperand(rhs);
 			cur = combined;
@@ -811,7 +880,8 @@ private:
 		SerializedExprStep begin_step{};
 		begin_step.kind = StepKind::MASK_CASE_BEGIN;
 		begin_step.out = case_out;
-		program_.AppendStep(begin_step);
+		if (!EmitStep(begin_step))
+			return false;
 
 		std::vector<size_t> branch_commits;
 		for (const auto &ch : fn->children)
@@ -827,7 +897,8 @@ private:
 				SerializedExprStep then_step{};
 				then_step.kind = StepKind::MASK_CASE_THEN;
 				std::vector<StepOperand> cond_args{cond_op};
-				program_.AppendStep(then_step, &cond_args);
+				if (!EmitStep(then_step, &cond_args))
+					return false;
 				ReleaseScratchOperand(cond_op);
 
 				StepOperand val_op{};
@@ -842,7 +913,8 @@ private:
 				commit_step.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
 				commit_step.out = case_out;
 				std::vector<StepOperand> val_args{val_op};
-				program_.AppendStep(commit_step, &val_args);
+				if (!EmitStep(commit_step, &val_args))
+					return false;
 				ReleaseScratchOperand(val_op);
 
 				program_.steps[then_idx].op_param = static_cast<uint64_t>(commit_idx - then_idx);
@@ -861,7 +933,8 @@ private:
 				cp.kind = StepKind::COPY_SLOT;
 				cp.out = case_out;
 				std::vector<StepOperand> else_args{else_op};
-				program_.AppendStep(cp, &else_args);
+				if (!EmitStep(cp, &else_args))
+					return false;
 				ReleaseScratchOperand(else_op);
 			}
 		}
@@ -870,7 +943,8 @@ private:
 		SerializedExprStep end_step{};
 		end_step.kind = StepKind::MASK_CASE_END;
 		end_step.out = case_out;
-		program_.AppendStep(end_step);
+		if (!EmitStep(end_step))
+			return false;
 
 		for (size_t ci : branch_commits)
 			program_.steps[ci].op_param = static_cast<uint64_t>(end_idx - ci - 1);
@@ -897,7 +971,8 @@ private:
 		SerializedExprStep begin_step{};
 		begin_step.kind = StepKind::MASK_CASE_BEGIN;
 		begin_step.out = coal_out;
-		program_.AppendStep(begin_step);
+		if (!EmitStep(begin_step))
+			return false;
 
 		std::vector<size_t> commits;
 		commits.reserve(fn->children.size());
@@ -915,7 +990,8 @@ private:
 			commit_step.kind = StepKind::MASK_COALESCE_COMMIT;
 			commit_step.out = coal_out;
 			std::vector<StepOperand> cand_args{cand_op};
-			program_.AppendStep(commit_step, &cand_args);
+			if (!EmitStep(commit_step, &cand_args))
+				return false;
 			ReleaseScratchOperand(cand_op);
 			commits.push_back(ci);
 		}
@@ -924,7 +1000,8 @@ private:
 		SerializedExprStep end_step{};
 		end_step.kind = StepKind::MASK_CASE_END;
 		end_step.out = coal_out;
-		program_.AppendStep(end_step);
+		if (!EmitStep(end_step))
+			return false;
 
 		for (size_t ci : commits)
 			program_.steps[ci].op_param = static_cast<uint64_t>(end_idx - ci - 1);
@@ -1064,14 +1141,17 @@ private:
 		const uint8_t dst_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
-		const uint16_t bidx = program_.AddFuncBinding(bf);
+		const uint16_t bidx = AddFuncBindingChecked(bf);
+		if (!ok_)
+			return false;
 		out = StepOperand{dst_slot, ret_lt.BatchBank(), 0, 0, ret_lt};
 		SerializedExprStep step{};
 		step.kind = StepKind::CALL_SCALAR;
 		step.func_binding_idx = bidx;
 		step.out = out;
 		step.op_param = bf.op_param;
-		program_.AppendStep(step, &child_ops);
+		if (!EmitStep(step, &child_ops))
+			return false;
 		for (const auto &cop : child_ops)
 			ReleaseScratchOperand(cop);
 		return true;
@@ -1562,7 +1642,7 @@ CollectJoinKeys(const Expression *expr,
 	if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 	{
 		const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-		if (conj->bool_expr_type != yaap::CONJ_AND)
+		if (conj->conjunction_kind != yaap::ConjunctionKind::AND)
 		{
 			residuals.push_back(const_cast<Expression *>(expr));
 			return true;

@@ -54,7 +54,7 @@ std::string ExpressionFingerprint(Expression* expression) {
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << conjunction->bool_expr_type << "(";
+            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
             for (size_t i = 0; i < conjunction->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -192,7 +192,7 @@ std::unique_ptr<Expression> BuildDecorrelatedLimitRowNumberFilter(Expression* li
     if (limit_offset) {
         auto lower = MakeBoundComparison(">", make_rownum_ref(), CloneExpressionTree(limit_offset));
         if (condition) {
-            auto conjunction = std::make_unique<BoundConjunctionExpression>(0);
+            auto conjunction = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
             conjunction->children.push_back(std::move(lower));
             conjunction->children.push_back(std::move(condition));
             condition = std::move(conjunction);

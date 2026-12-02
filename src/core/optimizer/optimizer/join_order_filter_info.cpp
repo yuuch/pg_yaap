@@ -128,7 +128,7 @@ bool TryExtractJoinSides(Expression* expression, uint64_t& left_mask, uint64_t& 
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            if (conjunction->bool_expr_type != 0 || conjunction->children.empty()) {
+            if (conjunction->conjunction_kind != ConjunctionKind::AND || conjunction->children.empty()) {
                 return false;
             }
             uint64_t aggregate_left = 0;

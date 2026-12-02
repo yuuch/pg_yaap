@@ -495,6 +495,46 @@ public:
 		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 	}
 
+	yaap::core::NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) override
+	{
+		if (slot < kDataChunkMaxSlots)
+		{
+			if (IsConstant(slot))
+				chunk_.clear_constant(slot);
+			chunk_.clear_int64_dictionary(slot);
+			return chunk_.ensure_wide128_slot(slot, backfill_rows);
+		}
+		const uint16_t idx = ScratchIdx(slot);
+		if (IsConstant(slot))
+			ClearConstant(slot);
+		if (scratch_.scratch_wide[idx] == nullptr)
+			scratch_.scratch_wide[idx] = AllocScratchArray<yaap::core::NumericWideInt>();
+		yaap::core::NumericWideInt *wslab = scratch_.scratch_wide[idx];
+		const uint64_t bit = uint64_t{1} << idx;
+		if ((scratch_.scratch_wide_mask & bit) == 0)
+		{
+			const int64_t *src = scratch_.scratch_i64[idx];
+			for (uint16_t r = 0; r < backfill_rows; ++r)
+				wslab[r] = yaap::core::NumericWideInt(src != nullptr ? src[r] : 0);
+			scratch_.scratch_wide_mask |= bit;
+		}
+		return wslab;
+	}
+
+	const yaap::core::NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept override
+	{
+		if (slot < kDataChunkMaxSlots)
+		{
+			if (IsConstant(slot) || chunk_.has_int64_dictionary(slot))
+				return nullptr;
+			return chunk_.wide128_slot_data(slot);
+		}
+		const uint16_t idx = ScratchIdx(slot);
+		if (IsConstant(slot) || (scratch_.scratch_wide_mask & (uint64_t{1} << idx)) == 0)
+			return nullptr;
+		return scratch_.scratch_wide[idx];
+	}
+
 	yaap::core::NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
 	{
 		if (slot < kDataChunkMaxSlots)
@@ -716,12 +756,37 @@ public:
 				const bool wide = HasWide128(source_slot);
 				if (wide)
 				{
-					for (uint16_t r = 0; r < logical_count; ++r)
+					/* Allocate output wide buffer before reading source wide pointer (vector growth). */
+					yaap::core::NumericWideInt *wdst = EnsureWide128Slot(slot, 0);
+					int64_t *idst = EnsureInt64Slot(slot);
+					const yaap::core::NumericWideInt *wsrc = TryWide128Slot(source_slot);
+					if (wsrc != nullptr)
 					{
-						const uint16_t src_r = indices[r];
-						dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
-						if (dst_nulls[r] == 0)
-							SetWide128(slot, r, GetWide128(source_slot, src_r));
+						for (uint16_t r = 0; r < logical_count; ++r)
+						{
+							const uint16_t src_r = indices[r];
+							dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
+							if (dst_nulls[r] == 0)
+							{
+								const yaap::core::NumericWideInt v = wsrc[src_r];
+								wdst[r] = v;
+								idst[r] = static_cast<int64_t>(yaap::core::WideIntLow64(v));
+							}
+						}
+					}
+					else
+					{
+						for (uint16_t r = 0; r < logical_count; ++r)
+						{
+							const uint16_t src_r = indices[r];
+							dst_nulls[r] = src_nulls != nullptr ? src_nulls[src_r] : 0;
+							if (dst_nulls[r] == 0)
+							{
+								const yaap::core::NumericWideInt v = GetWide128(source_slot, src_r);
+								wdst[r] = v;
+								idst[r] = static_cast<int64_t>(yaap::core::WideIntLow64(v));
+							}
+						}
 					}
 				}
 				else

@@ -114,6 +114,24 @@ UnaryExecuteViews(EvalCtx &ctx,
 	const uint8_t *in_n = in.nulls;
 	Out *op_ptr = out.data;
 	uint8_t *on = out.nulls;
+	if constexpr (!Op::kCanThrow)
+	{
+		if (in.has_nulls)
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
+				on[row] = in_n[row];
+			});
+		}
+		else
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				op_ptr[row] = static_cast<Out>(Op::Apply(ip[row], args...));
+				on[row] = 0;
+			});
+		}
+		return;
+	}
 	if (in.has_nulls)
 	{
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {

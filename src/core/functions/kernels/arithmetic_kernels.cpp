@@ -746,10 +746,10 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lp[r], rp[r], &out_ptr[r]));
 					if (YAAP_UNLIKELY(ov != 0))
 					{
+						FlatWideWriter writer(arena, step.out.slot, count, true);
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
-								StoreWideOrInt64(arena, step.out.slot, row,
-												 eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(rp[row])));
+								writer.Write(row, eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(rp[row])));
 						});
 					}
 					return;
@@ -787,10 +787,10 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lp[r], rc, &out_ptr[r]));
 					if (YAAP_UNLIKELY(ov != 0))
 					{
+						FlatWideWriter writer(arena, step.out.slot, count, true);
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
-								StoreWideOrInt64(arena, step.out.slot, row,
-												 eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(r_orig)));
+								writer.Write(row, eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(r_orig)));
 						});
 					}
 					return;
@@ -828,10 +828,10 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lc, rp[r], &out_ptr[r]));
 					if (YAAP_UNLIKELY(ov != 0))
 					{
+						FlatWideWriter writer(arena, step.out.slot, count, true);
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
-								StoreWideOrInt64(arena, step.out.slot, row,
-												 eval_wide(WideIntFromInt64(l_orig), WideIntFromInt64(rp[row])));
+								writer.Write(row, eval_wide(WideIntFromInt64(l_orig), WideIntFromInt64(rp[row])));
 						});
 					}
 					return;
@@ -844,8 +844,20 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 		arena.ClearWide128(step.out.slot);
 	const bool lc_null = l_const && arena.ConstantIsNull(lhs_op.slot);
 	const bool rc_null = r_const && arena.ConstantIsNull(rhs_op.slot);
-	const int32_t *lp32 = (!l_const && lhs_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(lhs_op.slot) : nullptr;
-	const int32_t *rp32 = (!r_const && rhs_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(rhs_op.slot) : nullptr;
+	const bool l_is_wide = !l_const && lhs_op.bank == BatchVectorBank::INT64 && arena.HasWide128(lhs_op.slot);
+	const bool r_is_wide = !r_const && rhs_op.bank == BatchVectorBank::INT64 && arena.HasWide128(rhs_op.slot);
+	/* Ensure/backfill output wide buffer before hoisting input wide pointers (arena reallocation). */
+	FlatWideWriter writer(arena, step.out.slot, count, l_is_wide || r_is_wide);
+	const NumericWideInt *lw = l_is_wide ? arena.TryWide128Slot(lhs_op.slot) : nullptr;
+	const int64_t *lp64 = (!l_const && lw == nullptr && lhs_op.bank == BatchVectorBank::INT64)
+		? arena.TryInt64Slot(lhs_op.slot) : nullptr;
+	const int32_t *lp32 = (!l_const && lhs_op.bank == BatchVectorBank::INT32)
+		? arena.TryInt32Slot(lhs_op.slot) : nullptr;
+	const NumericWideInt *rw = r_is_wide ? arena.TryWide128Slot(rhs_op.slot) : nullptr;
+	const int64_t *rp64 = (!r_const && rw == nullptr && rhs_op.bank == BatchVectorBank::INT64)
+		? arena.TryInt64Slot(rhs_op.slot) : nullptr;
+	const int32_t *rp32 = (!r_const && rhs_op.bank == BatchVectorBank::INT32)
+		? arena.TryInt32Slot(rhs_op.slot) : nullptr;
 	const NumericWideInt lc_wide = (l_const && !lc_null) ? read_wide_const(lhs_op) : WideIntFromInt64(0);
 	const NumericWideInt rc_wide = (r_const && !rc_null) ? read_wide_const(rhs_op) : WideIntFromInt64(0);
 
@@ -857,11 +869,15 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 		}
 		const NumericWideInt lv = l_const
 			? lc_wide
-			: (lp32 != nullptr ? WideIntFromInt64(lp32[row]) : arena.GetWide128(lhs_op.slot, row));
+			: (lw != nullptr ? lw[row]
+			   : (lp64 != nullptr ? WideIntFromInt64(lp64[row])
+			      : (lp32 != nullptr ? WideIntFromInt64(lp32[row]) : WideIntFromInt64(0))));
 		const NumericWideInt rv = r_const
 			? rc_wide
-			: (rp32 != nullptr ? WideIntFromInt64(rp32[row]) : arena.GetWide128(rhs_op.slot, row));
-		StoreWideOrInt64(arena, step.out.slot, row, eval_wide(lv, rv));
+			: (rw != nullptr ? rw[row]
+			   : (rp64 != nullptr ? WideIntFromInt64(rp64[row])
+			      : (rp32 != nullptr ? WideIntFromInt64(rp32[row]) : WideIntFromInt64(0))));
+		writer.Write(row, eval_wide(lv, rv));
 		out_nulls[row] = 0;
 	});
 }
@@ -989,7 +1005,14 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const uint8_t *in_nulls = arena.TryNullsSlot(in_op.slot);
 	const bool in_has = ColumnHasNulls(in_nulls, batch.physical_count);
 	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-	const int32_t *ip32 = (in_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(in_op.slot) : nullptr;
+	const bool in_is_wide = (in_op.bank == BatchVectorBank::INT64) && arena.HasWide128(in_op.slot);
+	/* Ensure/backfill output wide buffer before hoisting input wide pointer. */
+	FlatWideWriter writer(arena, step.out.slot, batch.physical_count, in_is_wide);
+	const NumericWideInt *iw = in_is_wide ? arena.TryWide128Slot(in_op.slot) : nullptr;
+	const int64_t *ip64 = (!in_is_wide && in_op.bank == BatchVectorBank::INT64)
+		? arena.TryInt64Slot(in_op.slot) : nullptr;
+	const int32_t *ip32 = (in_op.bank == BatchVectorBank::INT32)
+		? arena.TryInt32Slot(in_op.slot) : nullptr;
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (in_has && in_nulls[row] != 0)
@@ -997,10 +1020,11 @@ DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			out_nulls[row] = 1;
 			return;
 		}
-		const NumericWideInt v = (ip32 != nullptr)
-			? WideIntFromInt64(ip32[row])
-			: arena.GetWide128(in_op.slot, row);
-		StoreWideOrInt64(arena, step.out.slot, row, eval_val(v));
+		const NumericWideInt v = (iw != nullptr)
+			? iw[row]
+			: (ip64 != nullptr ? WideIntFromInt64(ip64[row])
+			   : (ip32 != nullptr ? WideIntFromInt64(ip32[row]) : WideIntFromInt64(0)));
+		writer.Write(row, eval_val(v));
 		out_nulls[row] = 0;
 	});
 }

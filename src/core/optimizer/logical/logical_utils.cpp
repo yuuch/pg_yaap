@@ -52,7 +52,7 @@ std::string ExpressionFingerprint(Expression* expression) {
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << conjunction->bool_expr_type << "(";
+            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
             for (size_t i = 0; i < conjunction->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -248,7 +248,7 @@ std::unique_ptr<Expression> CloneExpressionTree(Expression* expression) {
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
             for (auto& child : conjunction->children) {
                 clone->children.push_back(CloneExpressionTree(child.get()));
             }

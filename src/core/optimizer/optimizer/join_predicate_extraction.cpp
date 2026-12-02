@@ -10,9 +10,6 @@ namespace yaap {
 
 namespace {
 
-constexpr int kPgAndExpr = 0;
-constexpr int kPgOrExpr = 1;
-
 std::string ExpressionFingerprint(Expression* expression) {
     if (!expression) {
         return "<null>";
@@ -45,7 +42,7 @@ std::string ExpressionFingerprint(Expression* expression) {
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            ss << "conj:" << conjunction->bool_expr_type << "(";
+            ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
             for (size_t i = 0; i < conjunction->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
@@ -73,7 +70,7 @@ void ExtractAndConjuncts(std::unique_ptr<Expression> expression,
     }
 
     auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
-    if (conjunction->bool_expr_type != kPgAndExpr) {
+    if (conjunction->conjunction_kind != ConjunctionKind::AND) {
         conjuncts.push_back(std::move(expression));
         return;
     }
@@ -83,7 +80,7 @@ void ExtractAndConjuncts(std::unique_ptr<Expression> expression,
     }
 }
 
-std::unique_ptr<Expression> MakeConjunction(int bool_expr_type,
+std::unique_ptr<Expression> MakeConjunction(ConjunctionKind conjunction_kind,
                                             std::vector<std::unique_ptr<Expression>> expressions) {
     if (expressions.empty()) {
         return nullptr;
@@ -92,7 +89,7 @@ std::unique_ptr<Expression> MakeConjunction(int bool_expr_type,
         return std::move(expressions[0]);
     }
 
-    auto conjunction = std::make_unique<BoundConjunctionExpression>(bool_expr_type);
+    auto conjunction = std::make_unique<BoundConjunctionExpression>(conjunction_kind);
     conjunction->children = std::move(expressions);
     return conjunction;
 }
@@ -107,7 +104,7 @@ std::unique_ptr<Expression> FactorCommonDisjunctConjuncts(std::unique_ptr<Expres
         child = FactorCommonDisjunctConjuncts(std::move(child));
     }
 
-    if (conjunction->bool_expr_type != kPgOrExpr || conjunction->children.size() < 2) {
+    if (conjunction->conjunction_kind != ConjunctionKind::OR || conjunction->children.size() < 2) {
         return expression;
     }
 
@@ -145,9 +142,9 @@ std::unique_ptr<Expression> FactorCommonDisjunctConjuncts(std::unique_ptr<Expres
         std::vector<std::unique_ptr<Expression>> rebuilt_children;
         rebuilt_children.reserve(branch_conjuncts.size());
         for (auto& conjuncts : branch_conjuncts) {
-            rebuilt_children.push_back(MakeConjunction(kPgAndExpr, std::move(conjuncts)));
+            rebuilt_children.push_back(MakeConjunction(ConjunctionKind::AND, std::move(conjuncts)));
         }
-        return MakeConjunction(kPgOrExpr, std::move(rebuilt_children));
+        return MakeConjunction(ConjunctionKind::OR, std::move(rebuilt_children));
     }
 
     std::vector<std::unique_ptr<Expression>> common_conjuncts;
@@ -165,18 +162,18 @@ std::unique_ptr<Expression> FactorCommonDisjunctConjuncts(std::unique_ptr<Expres
         }
         branch = std::move(remaining);
         if (branch.empty()) {
-            return MakeConjunction(kPgAndExpr, std::move(common_conjuncts));
+            return MakeConjunction(ConjunctionKind::AND, std::move(common_conjuncts));
         }
     }
 
     std::vector<std::unique_ptr<Expression>> rebuilt_or_children;
     rebuilt_or_children.reserve(branch_conjuncts.size());
     for (auto& branch : branch_conjuncts) {
-        rebuilt_or_children.push_back(MakeConjunction(kPgAndExpr, std::move(branch)));
+        rebuilt_or_children.push_back(MakeConjunction(ConjunctionKind::AND, std::move(branch)));
     }
 
-    common_conjuncts.push_back(MakeConjunction(kPgOrExpr, std::move(rebuilt_or_children)));
-    return MakeConjunction(kPgAndExpr, std::move(common_conjuncts));
+    common_conjuncts.push_back(MakeConjunction(ConjunctionKind::OR, std::move(rebuilt_or_children)));
+    return MakeConjunction(ConjunctionKind::AND, std::move(common_conjuncts));
 }
 
 } // namespace

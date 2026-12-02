@@ -354,7 +354,9 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 
 	double *op_dbl = (step.out.bank == BatchVectorBank::DOUBLE) ? arena.EnsureDoubleSlot(step.out.slot) : nullptr;
 	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
-	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64 && out_scale == 0) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	const bool wide_out = (out_scale > 0 && step.out.bank == BatchVectorBank::INT64);
+	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	NumericWideInt *op_wide = nullptr;
 	const NumericWideInt scale_mul = (out_scale > 0) ? Pow10WideInt(out_scale) : WideIntFromInt64(1);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
@@ -367,8 +369,15 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		const int64_t raw_val = IsTimestamp
 			? ExtractTimestampFieldVal(in_v, field)
 			: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
-		if (out_scale > 0 && step.out.bank == BatchVectorBank::INT64)
-			StoreWideOrInt64(arena, step.out.slot, row, WideIntFromInt64(raw_val) * scale_mul);
+		if (wide_out)
+		{
+			const NumericWideInt wval = WideIntFromInt64(raw_val) * scale_mul;
+			if (YAAP_UNLIKELY(op_wide == nullptr && !WideIntFitsInt64(wval)))
+				op_wide = arena.EnsureWide128Slot(step.out.slot, count);
+			if (YAAP_UNLIKELY(op_wide != nullptr))
+				op_wide[row] = wval;
+			op64[row] = static_cast<int64_t>(WideIntLow64(wval));
+		}
 		else if (op_dbl != nullptr)
 			op_dbl[row] = static_cast<double>(raw_val);
 		else if (op32 != nullptr)

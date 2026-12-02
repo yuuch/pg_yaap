@@ -95,6 +95,8 @@ public:
 
 	virtual bool HasWide128(uint8_t slot) const noexcept = 0;
 	virtual void ClearWide128(uint8_t slot) = 0;
+	virtual NumericWideInt *EnsureWide128Slot(uint8_t slot, uint16_t backfill_rows) = 0;
+	virtual const NumericWideInt *TryWide128Slot(uint8_t slot) const noexcept = 0;
 	virtual NumericWideInt GetWide128(uint8_t slot, uint16_t row) const = 0;
 	virtual void SetWide128(uint8_t slot, uint16_t row, NumericWideInt val) = 0;
 
@@ -140,8 +142,10 @@ struct EvalBatch {
 			return false;
 		if (!has_selection)
 			return true;
+		if (sel_count == 0)
+			return false;
 		return static_cast<uint32_t>(sel_count) * 4u >=
-			   static_cast<uint32_t>(physical_count) * 3u;
+			   static_cast<uint32_t>(physical_count);
 	}
 
 	inline uint16_t ActiveCount(const EvalCtx &ctx) const noexcept

@@ -77,7 +77,7 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			ref.attno != child.cols[idx].attno ||
 			col->chunk_slot != child.schema[idx].chunk_slot ||
 			col->decode_kind != child.schema[idx].decode_kind ||
-			col->logical_type != child.schema[idx].logical_type ||
+			!col->logical_type.ExactEquals(child.schema[idx].logical_type) ||
 			col->typmod != child.schema[idx].typmod)
 			return false;
 		raw_output_cols.push_back(ColumnRef{

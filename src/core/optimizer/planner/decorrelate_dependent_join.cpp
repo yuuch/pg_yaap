@@ -108,7 +108,7 @@ std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
         }
         case ExpressionType::BOUND_CONJUNCTION: {
             auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
-            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+            auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
             for (auto& child : conjunction->children) {
                 clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
             }

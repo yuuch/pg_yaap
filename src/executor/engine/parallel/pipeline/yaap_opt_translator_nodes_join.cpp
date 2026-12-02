@@ -288,7 +288,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 		{
 			auto *conj = static_cast<BoundConjunctionExpression *>(expr);
-			if (conj->bool_expr_type == AND_EXPR)
+			if (conj->conjunction_kind == yaap::ConjunctionKind::AND)
 			{
 				for (auto &ch : conj->children)
 					flatten_join_conds(ch.get());
@@ -558,7 +558,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 			{
 				const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-				if (conj->bool_expr_type == yaap::CONJ_AND)
+				if (conj->conjunction_kind == yaap::ConjunctionKind::AND)
 					for (const auto &ch : conj->children)
 						scan_eq(ch.get());
 				return;
