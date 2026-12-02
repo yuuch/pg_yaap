@@ -1081,85 +1081,49 @@ private:
 }  // namespace
 
 void
-RegisterArithmeticKernels(const RegisterKernelFn &reg)
+RegisterArithmeticKernels(FunctionRegistry &reg)
 {
 	/* INTEGER (32-bit checked) */
-	reg("add_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedBinaryKernel>(NativeKernelId::kAddI32Checked, ArithOp::ADD), false);
-	reg("subtract_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedBinaryKernel>(NativeKernelId::kSubI32Checked, ArithOp::SUB), false);
-	reg("multiply_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedBinaryKernel>(NativeKernelId::kMulI32Checked, ArithOp::MUL), false);
-	reg("divide_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedBinaryKernel>(NativeKernelId::kDivI32Checked, ArithOp::DIV), false);
-	reg("modulo_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedBinaryKernel>(NativeKernelId::kModI32Checked, ArithOp::MOD), false);
-	reg("negate_checked", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedUnaryKernel>(NativeKernelId::kNegI32Checked, false), false);
-	reg("abs", {LogicalTypeId::INTEGER}, LogicalTypeId::INTEGER,
-		std::make_shared<Int32CheckedUnaryKernel>(NativeKernelId::kAbsI32Checked, true), false);
+	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kAddI32Checked, ArithOp::ADD));
+	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kSubI32Checked, ArithOp::SUB));
+	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kMulI32Checked, ArithOp::MUL));
+	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kDivI32Checked, ArithOp::DIV));
+	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kModI32Checked, ArithOp::MOD));
+	reg.RegisterKernel(std::make_unique<Int32CheckedUnaryKernel>(NativeKernelId::kNegI32Checked, false));
+	reg.RegisterKernel(std::make_unique<Int32CheckedUnaryKernel>(NativeKernelId::kAbsI32Checked, true));
 
 	/* BIGINT (64-bit checked) */
-	reg("add_checked", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedBinaryKernel>(NativeKernelId::kAddI64Checked, ArithOp::ADD), false);
-	reg("subtract_checked", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedBinaryKernel>(NativeKernelId::kSubI64Checked, ArithOp::SUB), false);
-	reg("multiply_checked", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedBinaryKernel>(NativeKernelId::kMulI64Checked, ArithOp::MUL), false);
-	reg("divide_checked", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedBinaryKernel>(NativeKernelId::kDivI64Checked, ArithOp::DIV), false);
-	reg("modulo_checked", {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedBinaryKernel>(NativeKernelId::kModI64Checked, ArithOp::MOD), false);
-	reg("negate_checked", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedUnaryKernel>(NativeKernelId::kNegI64Checked, false), false);
-	reg("abs", {LogicalTypeId::BIGINT}, LogicalTypeId::BIGINT,
-		std::make_shared<Int64CheckedUnaryKernel>(NativeKernelId::kAbsI64Checked, true), false);
+	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kAddI64Checked, ArithOp::ADD));
+	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kSubI64Checked, ArithOp::SUB));
+	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kMulI64Checked, ArithOp::MUL));
+	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kDivI64Checked, ArithOp::DIV));
+	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kModI64Checked, ArithOp::MOD));
+	reg.RegisterKernel(std::make_unique<Int64CheckedUnaryKernel>(NativeKernelId::kNegI64Checked, false));
+	reg.RegisterKernel(std::make_unique<Int64CheckedUnaryKernel>(NativeKernelId::kAbsI64Checked, true));
 
 	/* DECIMAL (scaled int64 + automatic Wide128 overflow promotion) */
-	reg("add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalBinaryKernel>(NativeKernelId::kAddDec, ArithOp::ADD), false);
-	reg("subtract", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalBinaryKernel>(NativeKernelId::kSubDec, ArithOp::SUB), false);
-	reg("multiply", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalBinaryKernel>(NativeKernelId::kMulDec, ArithOp::MUL), false);
-	reg("divide", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalBinaryKernel>(NativeKernelId::kDivDec, ArithOp::DIV), false);
-	reg("modulo", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalBinaryKernel>(NativeKernelId::kModDec, ArithOp::MOD), false);
-	reg("negate", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kNegDec, DecimalUnaryKernel::Kind::NEG), false);
-	reg("abs", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kAbsDec, DecimalUnaryKernel::Kind::ABS), false);
-	reg("round", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kRoundDec, DecimalUnaryKernel::Kind::ROUND), false);
-	reg("round", {LogicalTypeId::DECIMAL, LogicalTypeId::INTEGER}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kRoundDec, DecimalUnaryKernel::Kind::ROUND), false);
-	reg("floor", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kFloorDec, DecimalUnaryKernel::Kind::FLOOR), false);
-	reg("ceil", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kCeilDec, DecimalUnaryKernel::Kind::CEIL), false);
-	reg("rescale", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL,
-		std::make_shared<DecimalUnaryKernel>(NativeKernelId::kRescaleDec, DecimalUnaryKernel::Kind::RESCALE), false);
+	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kAddDec, ArithOp::ADD));
+	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kSubDec, ArithOp::SUB));
+	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kMulDec, ArithOp::MUL));
+	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kDivDec, ArithOp::DIV));
+	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kModDec, ArithOp::MOD));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kNegDec, DecimalUnaryKernel::Kind::NEG));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kAbsDec, DecimalUnaryKernel::Kind::ABS));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kRoundDec, DecimalUnaryKernel::Kind::ROUND));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kFloorDec, DecimalUnaryKernel::Kind::FLOOR));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kCeilDec, DecimalUnaryKernel::Kind::CEIL));
+	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kRescaleDec, DecimalUnaryKernel::Kind::RESCALE));
 
 	/* DOUBLE */
-	reg("add", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleBinaryKernel>(NativeKernelId::kAddF64, ArithOp::ADD), false);
-	reg("subtract", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleBinaryKernel>(NativeKernelId::kSubF64, ArithOp::SUB), false);
-	reg("multiply", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleBinaryKernel>(NativeKernelId::kMulF64, ArithOp::MUL), false);
-	reg("divide", {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleBinaryKernel>(NativeKernelId::kDivF64, ArithOp::DIV), false);
-	reg("negate", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleUnaryKernel>(NativeKernelId::kNegF64, DoubleUnaryKernel::Kind::NEG), false);
-	reg("abs", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleUnaryKernel>(NativeKernelId::kAbsF64, DoubleUnaryKernel::Kind::ABS), false);
-	reg("round", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleUnaryKernel>(NativeKernelId::kRoundF64, DoubleUnaryKernel::Kind::ROUND), false);
-	reg("floor", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleUnaryKernel>(NativeKernelId::kFloorF64, DoubleUnaryKernel::Kind::FLOOR), false);
-	reg("ceil", {LogicalTypeId::DOUBLE}, LogicalTypeId::DOUBLE,
-		std::make_shared<DoubleUnaryKernel>(NativeKernelId::kCeilF64, DoubleUnaryKernel::Kind::CEIL), false);
+	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kAddF64, ArithOp::ADD));
+	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kSubF64, ArithOp::SUB));
+	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kMulF64, ArithOp::MUL));
+	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kDivF64, ArithOp::DIV));
+	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kNegF64, DoubleUnaryKernel::Kind::NEG));
+	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kAbsF64, DoubleUnaryKernel::Kind::ABS));
+	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kRoundF64, DoubleUnaryKernel::Kind::ROUND));
+	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kFloorF64, DoubleUnaryKernel::Kind::FLOOR));
+	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kCeilF64, DoubleUnaryKernel::Kind::CEIL));
 }
 
 }  // namespace yaap::core::kernels

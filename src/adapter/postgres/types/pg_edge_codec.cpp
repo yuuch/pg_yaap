@@ -239,9 +239,7 @@ PgEdgeCodec::EncodeWide128SlotDatum(const PgColumnCodecSpec &spec,
 									int16_t scale_override)
 {
 	const int scale = (scale_override >= 0) ? scale_override : spec.scale;
-	const pg_yaap::NumericWideInt pg_w =
-		pg_yaap::MakeWideIntBits(WideIntLow64(val), static_cast<uint64_t>(WideIntHigh64(val)));
-	Numeric num_val = pg_yaap::WideIntToNumeric(pg_w, scale);
+	Numeric num_val = pg_yaap::WideIntToNumeric(val, scale);
 	switch (spec.kind)
 	{
 		case PgCodecKind::kFloat8: return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
@@ -507,13 +505,10 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 				}
 				else
 				{
-					pg_yaap::NumericWideInt pg_w{};
-					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &pg_w))
+					NumericWideInt w{};
+					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &w))
 						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 											"numeric return value exceeds 128-bit precision");
-					const NumericWideInt w = yaap::core::MakeWideIntBits(
-						pg_yaap::WideIntLow64(pg_w),
-						static_cast<uint64_t>(pg_yaap::WideIntHigh64(pg_w)));
 					if (!arena.HasWide128(out.slot) && yaap::core::WideIntFitsInt64(w))
 						arena.EnsureInt64Slot(out.slot)[row] = static_cast<int64_t>(w);
 					else
@@ -627,13 +622,10 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 				}
 				else
 				{
-					pg_yaap::NumericWideInt pg_w{};
-					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &pg_w))
+					NumericWideInt w{};
+					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &w))
 						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 											"numeric return value exceeds 128-bit precision");
-					const NumericWideInt w = yaap::core::MakeWideIntBits(
-						pg_yaap::WideIntLow64(pg_w),
-						static_cast<uint64_t>(pg_yaap::WideIntHigh64(pg_w)));
 					if (yaap::core::WideIntFitsInt64(w))
 						arena.SetInt64Constant(out.slot, static_cast<int64_t>(w), false);
 					else

@@ -1590,77 +1590,28 @@ public:
 }  // namespace
 
 void
-RegisterCastKernels(const RegisterKernelFn &reg)
+RegisterCastKernels(FunctionRegistry &reg)
 {
-	auto i2i = std::make_shared<CastIntToIntKernel>();
-	auto i2d = std::make_shared<CastIntToDecKernel>();
-	auto d2i = std::make_shared<CastDecToIntKernel>();
-	auto d2d = std::make_shared<CastDecToDecKernel>();
-	auto i2f = std::make_shared<CastIntToFloatKernel>();
-	auto f2i = std::make_shared<CastFloatToIntKernel>();
-	auto f2f = std::make_shared<CastFloatToFloatKernel>();
-	auto d2f = std::make_shared<CastDecToFloatKernel>();
-	auto f2d = std::make_shared<CastFloatToDecKernel>();
-	auto i2s = std::make_shared<CastIntToStrKernel>();
-	auto d2s = std::make_shared<CastDecToStrKernel>();
-	auto f2s = std::make_shared<CastFloatToStrKernel>();
-	auto b2s = std::make_shared<CastBoolToStrKernel>();
-	auto dt2ts = std::make_shared<CastDateToTimestampKernel>();
-	auto ts2dt = std::make_shared<CastTimestampToDateKernel>();
-	auto s2i = std::make_shared<CastStrToIntKernel>();
-	auto s2d = std::make_shared<CastStrToDecKernel>();
-	auto s2f = std::make_shared<CastStrToFloatKernel>();
-	auto bptrim = std::make_shared<CastBpcharTrimKernel>();
-	auto reint = std::make_shared<CastReinterpretKernel>();
-
-	const LogicalTypeId int_types[] = {
-		LogicalTypeId::BOOLEAN, LogicalTypeId::TINYINT, LogicalTypeId::SMALLINT,
-		LogicalTypeId::INTEGER, LogicalTypeId::BIGINT, LogicalTypeId::UINTEGER
-	};
-	for (LogicalTypeId src : int_types)
-	{
-		for (LogicalTypeId dst : int_types)
-			reg("cast", {src}, dst, i2i, false);
-		if (src != LogicalTypeId::BOOLEAN)
-		{
-			reg("cast", {src}, LogicalTypeId::DECIMAL, i2d, false);
-			reg("cast", {src}, LogicalTypeId::REAL, i2f, false);
-			reg("cast", {src}, LogicalTypeId::DOUBLE, i2f, false);
-			reg("cast", {src}, LogicalTypeId::VARCHAR, i2s, false);
-		}
-	}
-
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::SMALLINT, d2i, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::INTEGER, d2i, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::BIGINT, d2i, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::DECIMAL, d2d, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::REAL, d2f, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::DOUBLE, d2f, false);
-	reg("cast", {LogicalTypeId::DECIMAL}, LogicalTypeId::VARCHAR, d2s, false);
-
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::SMALLINT, f2i, false);
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::INTEGER, f2i, false);
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::BIGINT, f2i, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::SMALLINT, f2i, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::INTEGER, f2i, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::BIGINT, f2i, false);
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::DOUBLE, f2f, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::REAL, f2f, false);
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::DECIMAL, f2d, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::DECIMAL, f2d, false);
-	reg("cast", {LogicalTypeId::REAL}, LogicalTypeId::VARCHAR, f2s, false);
-	reg("cast", {LogicalTypeId::DOUBLE}, LogicalTypeId::VARCHAR, f2s, false);
-
-	reg("cast", {LogicalTypeId::BOOLEAN}, LogicalTypeId::VARCHAR, b2s, false);
-	reg("cast", {LogicalTypeId::DATE}, LogicalTypeId::TIMESTAMP, dt2ts, false);
-	reg("cast", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::DATE, ts2dt, false);
-
-	reg("cast", {LogicalTypeId::VARCHAR}, LogicalTypeId::INTEGER, s2i, false);
-	reg("cast", {LogicalTypeId::VARCHAR}, LogicalTypeId::BIGINT, s2i, false);
-	reg("cast", {LogicalTypeId::VARCHAR}, LogicalTypeId::DECIMAL, s2d, false);
-	reg("cast", {LogicalTypeId::VARCHAR}, LogicalTypeId::DOUBLE, s2f, false);
-	reg("cast", {LogicalTypeId::BPCHAR}, LogicalTypeId::VARCHAR, bptrim, false);
-	reg("reinterpret", {LogicalTypeId::EXTERNAL}, LogicalTypeId::EXTERNAL, reint, false);
+	reg.RegisterKernel(std::make_unique<CastIntToIntKernel>());
+	reg.RegisterKernel(std::make_unique<CastIntToDecKernel>());
+	reg.RegisterKernel(std::make_unique<CastDecToIntKernel>());
+	reg.RegisterKernel(std::make_unique<CastDecToDecKernel>());
+	reg.RegisterKernel(std::make_unique<CastIntToFloatKernel>());
+	reg.RegisterKernel(std::make_unique<CastFloatToIntKernel>());
+	reg.RegisterKernel(std::make_unique<CastFloatToFloatKernel>());
+	reg.RegisterKernel(std::make_unique<CastDecToFloatKernel>());
+	reg.RegisterKernel(std::make_unique<CastFloatToDecKernel>());
+	reg.RegisterKernel(std::make_unique<CastIntToStrKernel>());
+	reg.RegisterKernel(std::make_unique<CastDecToStrKernel>());
+	reg.RegisterKernel(std::make_unique<CastFloatToStrKernel>());
+	reg.RegisterKernel(std::make_unique<CastBoolToStrKernel>());
+	reg.RegisterKernel(std::make_unique<CastDateToTimestampKernel>());
+	reg.RegisterKernel(std::make_unique<CastTimestampToDateKernel>());
+	reg.RegisterKernel(std::make_unique<CastStrToIntKernel>());
+	reg.RegisterKernel(std::make_unique<CastStrToDecKernel>());
+	reg.RegisterKernel(std::make_unique<CastStrToFloatKernel>());
+	reg.RegisterKernel(std::make_unique<CastBpcharTrimKernel>());
+	reg.RegisterKernel(std::make_unique<CastReinterpretKernel>());
 }
 
 }  // namespace yaap::core::kernels

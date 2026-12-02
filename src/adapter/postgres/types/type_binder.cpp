@@ -78,13 +78,14 @@ TypeBinder::TryBindType(uint32_t type_oid,
 	const int16 typlen = tform->typlen;
 	const bool typbyval = tform->typbyval;
 	const bool typisdefined = tform->typisdefined;
+	const Oid typcollation = tform->typcollation;
 	std::string typname(NameStr(tform->typname));
 	ReleaseSysCache(tp);
 
 	if (!typisdefined || typtype == TYPTYPE_PSEUDO || canonical == UNKNOWNOID)
 		return false;
 
-	Oid eff_coll = OidIsValid(collation_oid) ? static_cast<Oid>(collation_oid) : tform->typcollation;
+	Oid eff_coll = OidIsValid(collation_oid) ? static_cast<Oid>(collation_oid) : typcollation;
 	out.canonical_oid = static_cast<uint32_t>(canonical);
 	out.canonical_typmod = peeled_typmod;
 
@@ -111,42 +112,23 @@ TypeBinder::TryBindType(uint32_t type_oid,
 			if (!ExtractNumericPrecScale(peeled_typmod, prec, scale))
 				return false;
 			lt = LogicalType::Decimal(prec, scale);
-			if (peeled_typmod != -1)
-			{
-				const LogicalType ext = reg.RegisterExternal(
-					"pg.numeric", PhysicalType::INT64, 0,
-					LogicalType::kFullCaps, kFlagNone, 0, NUMERICOID, peeled_typmod);
-				lt.ext_handle = ext.ext_handle;
-			}
 			break;
 		}
 		case TEXTOID:
+		case VARCHAROID:
 			lt = LogicalType::Varchar(static_cast<uint32_t>(eff_coll), ComputeStringCapabilities(eff_coll));
 			break;
-		case VARCHAROID:
-		{
-			const uint8_t scaps = ComputeStringCapabilities(eff_coll);
-			lt = LogicalType::Varchar(static_cast<uint32_t>(eff_coll), scaps);
-			const LogicalType ext = reg.RegisterExternal(
-				"pg.varchar", PhysicalType::STRING, 0, scaps, kFlagNone,
-				static_cast<uint32_t>(eff_coll), VARCHAROID, peeled_typmod);
-			lt.ext_handle = ext.ext_handle;
-			break;
-		}
 		case BPCHAROID:
 		{
 			const uint16_t max_len = (peeled_typmod > VARHDRSZ)
 				? static_cast<uint16_t>(std::min<int32>(peeled_typmod - VARHDRSZ, 65535))
 				: 0;
-			const uint8_t scaps = ComputeStringCapabilities(eff_coll);
-			lt = LogicalType::Bpchar(max_len, static_cast<uint32_t>(eff_coll), scaps);
-			const LogicalType ext = reg.RegisterExternal(
-				"pg.bpchar", PhysicalType::STRING, max_len, scaps, lt.flags,
-				static_cast<uint32_t>(eff_coll), BPCHAROID, peeled_typmod);
-			lt.ext_handle = ext.ext_handle;
+			lt = LogicalType::Bpchar(max_len, static_cast<uint32_t>(eff_coll), ComputeStringCapabilities(eff_coll));
 			break;
 		}
 		case OIDOID:
+			lt = LogicalType::UInteger();
+			break;
 		case REGPROCOID:
 		case REGPROCEDUREOID:
 		case REGOPEROID:
@@ -155,19 +137,16 @@ TypeBinder::TryBindType(uint32_t type_oid,
 		case REGTYPEOID:
 		case REGROLEOID:
 		case REGNAMESPACEOID:
+			lt = reg.RegisterExternal(
+				"pg." + typname, PhysicalType::UINT32, sizeof(Oid),
+				LogicalType::kFullCaps, kFlagNone, 0, canonical, peeled_typmod);
+			break;
 		case XIDOID:
 		case CIDOID:
-		{
-			lt = LogicalType::UInteger();
-			if (canonical != OIDOID)
-			{
-				const LogicalType ext = reg.RegisterExternal(
-					"pg." + typname, PhysicalType::UINT32, sizeof(Oid),
-					LogicalType::kFullCaps, kFlagNone, 0, canonical, peeled_typmod);
-				lt.ext_handle = ext.ext_handle;
-			}
+			lt = reg.RegisterExternal(
+				"pg." + typname, PhysicalType::UINT32, sizeof(Oid),
+				kCapPassThroughSafe | kCapByteHashEq, kFlagNone, 0, canonical, peeled_typmod);
 			break;
-		}
 		case NAMEOID:
 			lt = reg.RegisterExternal(
 				"pg.name", PhysicalType::FIXED_BYTES, NAMEDATALEN,
@@ -218,13 +197,10 @@ TypeBinder::TryBindType(uint32_t type_oid,
 
 	out.logical_type = lt;
 	out.codec = BuildColumnCodecSpec(lt, reg);
-	if (out.codec.pg_type_oid == 0)
-	{
-		out.codec.pg_type_oid = static_cast<uint32_t>(canonical);
-		out.codec.pg_typmod = peeled_typmod;
-		out.codec.kind = ClassifyPgTypeOidCodec(
-			out.codec.pg_type_oid, lt.physical_type, out.codec.fixed_len, out.codec.byval_len);
-	}
+	out.codec.pg_type_oid = static_cast<uint32_t>(canonical);
+	out.codec.pg_typmod = peeled_typmod;
+	out.codec.kind = ClassifyPgTypeOidCodec(
+		out.codec.pg_type_oid, lt.physical_type, out.codec.fixed_len, out.codec.byval_len);
 	return true;
 }
 

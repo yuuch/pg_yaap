@@ -2,6 +2,7 @@
 #include "functions/kernels/builtin_kernels.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace yaap::core {
 
@@ -18,90 +19,38 @@ FunctionRegistry::FunctionRegistry()
 }
 
 void
-FunctionRegistry::Register(const std::string &name,
-						   std::vector<LogicalTypeId> arg_types,
-						   LogicalTypeId return_type,
-						   std::shared_ptr<const ScalarFunction> kernel,
-						   bool variadic_last)
+FunctionRegistry::RegisterKernel(std::unique_ptr<const ScalarFunction> kernel)
 {
-	NativeFunctionEntry entry;
-	entry.handle = static_cast<FunctionHandle>(entries_.size() + 1);
-	entry.signature.name = name;
-	entry.signature.arg_types = std::move(arg_types);
-	entry.signature.return_type = return_type;
-	entry.signature.variadic_last = variadic_last;
-	entry.properties = kernel ? kernel->Properties() : FunctionProperties{};
-	entry.kernel = std::move(kernel);
-
-	entries_.push_back(std::move(entry));
+	if (!kernel)
+		throw std::invalid_argument("FunctionRegistry::RegisterKernel received null kernel");
+	const NativeKernelId kid = kernel->KernelId();
+	const size_t idx = static_cast<size_t>(kid);
+	if (kid == NativeKernelId::kNone || idx >= kernels_.size())
+		throw std::out_of_range("FunctionRegistry::RegisterKernel invalid NativeKernelId");
+	if (kernels_[idx] != nullptr)
+		throw std::logic_error("FunctionRegistry::RegisterKernel duplicate NativeKernelId " +
+							   std::to_string(static_cast<unsigned>(kid)));
+	kernels_[idx] = std::move(kernel);
 }
 
 void
 FunctionRegistry::RegisterBuiltinKernels()
 {
-	auto reg = [this](const std::string &name,
-					  std::vector<LogicalTypeId> arg_types,
-					  LogicalTypeId return_type,
-					  std::shared_ptr<const ScalarFunction> kernel,
-					  bool variadic_last) {
-		this->Register(name, std::move(arg_types), return_type, std::move(kernel), variadic_last);
-	};
-
-	kernels::RegisterArithmeticKernels(reg);
-	kernels::RegisterComparisonKernels(reg);
-	kernels::RegisterStringKernels(reg);
-	kernels::RegisterDatetimeKernels(reg);
-	kernels::RegisterCastKernels(reg);
-	kernels::RegisterControlKernels(reg);
-
-	size_t max_kid = 0;
-	for (const auto &entry : entries_)
-	{
-		if (entry.kernel)
-		{
-			const size_t kid = static_cast<size_t>(entry.kernel->KernelId());
-			if (kid > max_kid)
-				max_kid = kid;
-		}
-	}
-	by_kernel_id_.assign(max_kid + 1, nullptr);
-	for (const auto &entry : entries_)
-	{
-		if (entry.kernel)
-		{
-			const size_t kid = static_cast<size_t>(entry.kernel->KernelId());
-			if (kid < by_kernel_id_.size() && by_kernel_id_[kid] == nullptr)
-				by_kernel_id_[kid] = &entry;
-		}
-	}
-}
-
-const NativeFunctionEntry *
-FunctionRegistry::FindBySignature(const std::string &name,
-								  const std::vector<LogicalTypeId> &arg_types) const noexcept
-{
-	for (const auto &entry : entries_)
-	{
-		if (entry.signature.Matches(name, arg_types))
-			return &entry;
-	}
-	return nullptr;
-}
-
-const NativeFunctionEntry *
-FunctionRegistry::FindByKernelId(NativeKernelId kernel_id) const noexcept
-{
-	const size_t idx = static_cast<size_t>(kernel_id);
-	if (idx >= by_kernel_id_.size())
-		return nullptr;
-	return by_kernel_id_[idx];
+	kernels::RegisterArithmeticKernels(*this);
+	kernels::RegisterComparisonKernels(*this);
+	kernels::RegisterStringKernels(*this);
+	kernels::RegisterDatetimeKernels(*this);
+	kernels::RegisterCastKernels(*this);
+	kernels::RegisterControlKernels(*this);
 }
 
 const ScalarFunction *
 FunctionRegistry::ResolveKernel(NativeKernelId kernel_id) const noexcept
 {
-	const NativeFunctionEntry *entry = FindByKernelId(kernel_id);
-	return entry != nullptr ? entry->kernel.get() : nullptr;
+	const size_t idx = static_cast<size_t>(kernel_id);
+	if (idx >= kernels_.size())
+		return nullptr;
+	return kernels_[idx].get();
 }
 
 BoundFunction
@@ -111,19 +60,18 @@ FunctionRegistry::MakeNativeBoundFunction(NativeKernelId kernel_id,
 										  LogicalTypeId return_type,
 										  uint64_t op_param) const
 {
-	const NativeFunctionEntry *entry = FindByKernelId(kernel_id);
-	if (entry == nullptr || entry->kernel == nullptr)
+	const ScalarFunction *fn = ResolveKernel(kernel_id);
+	if (fn == nullptr)
 		throw std::runtime_error("unknown NativeKernelId " +
 								 std::to_string(static_cast<unsigned>(kernel_id)));
 
 	BoundFunction bf;
-	bf.handle = entry->handle;
 	bf.provider = FunctionProviderKind::NATIVE;
 	bf.native_kernel_id = kernel_id;
 	bf.signature.name = name;
 	bf.signature.arg_types = std::move(arg_types);
 	bf.signature.return_type = return_type;
-	bf.properties = entry->properties;
+	bf.properties = fn->Properties();
 	bf.op_param = op_param;
 	return bf;
 }

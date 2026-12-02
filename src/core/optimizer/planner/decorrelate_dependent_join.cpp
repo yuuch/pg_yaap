@@ -1,6 +1,7 @@
 #include "decorrelate_dependent_join.hpp"
 #include "decorrelate_rewrite_utils.hpp"
 
+#include "functions/function_registry.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "../logical/filter_rewrite_utils.hpp"
 #include "../logical/logical_utils.hpp"
@@ -1409,8 +1410,14 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
                 const core::LogicalType count_type = expr->return_type.IsValid()
                     ? expr->return_type
                     : core::LogicalType::Bigint();
-                auto coalesce = std::make_unique<BoundFunctionExpression>("coalesce");
-                coalesce->return_type = count_type;
+                auto coalesce = std::make_unique<BoundFunctionExpression>(
+                    "coalesce",
+                    core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+                        core::NativeKernelId::kCoalesce,
+                        "coalesce",
+                        {count_type.id, count_type.id},
+                        count_type.id),
+                    count_type);
                 coalesce->children.push_back(std::move(expr));
                 auto zero_c = std::make_unique<BoundConstantExpression>("0", false, count_type);
                 zero_c->has_int64_value = true;

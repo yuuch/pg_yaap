@@ -8,11 +8,7 @@
 
 namespace yaap::core {
 
-using FunctionHandle = uint32_t;
-inline constexpr FunctionHandle kInvalidFunctionHandle = 0;
-
 struct BoundFunction {
-	FunctionHandle handle = kInvalidFunctionHandle;
 	FunctionProviderKind provider = FunctionProviderKind::NATIVE;
 	NativeKernelId native_kernel_id = NativeKernelId::kNone;
 	FunctionSignature signature{};

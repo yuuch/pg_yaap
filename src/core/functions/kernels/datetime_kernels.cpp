@@ -431,22 +431,13 @@ public:
 }  // namespace
 
 void
-RegisterDatetimeKernels(const RegisterKernelFn &reg)
+RegisterDatetimeKernels(FunctionRegistry &reg)
 {
-	auto date_add = std::make_shared<DateAddSubDaysKernel>(false);
-	auto date_sub = std::make_shared<DateAddSubDaysKernel>(true);
-	auto extract_d = std::make_shared<ExtractFieldKernel>(false);
-	auto extract_t = std::make_shared<ExtractFieldKernel>(true);
-	auto trunc_ts = std::make_shared<DateTruncTimestampKernel>();
-
-	reg("date_add_days", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE, date_add, false);
-	reg("date_sub_days", {LogicalTypeId::DATE, LogicalTypeId::INTEGER}, LogicalTypeId::DATE, date_sub, false);
-
-	reg("extract_date", {LogicalTypeId::DATE}, LogicalTypeId::BIGINT, extract_d, false);
-	reg("extract_date", {LogicalTypeId::DATE}, LogicalTypeId::DECIMAL, extract_d, false);
-	reg("extract_ts", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::BIGINT, extract_t, false);
-	reg("extract_ts", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::DECIMAL, extract_t, false);
-	reg("date_trunc_ts", {LogicalTypeId::TIMESTAMP}, LogicalTypeId::TIMESTAMP, trunc_ts, false);
+	reg.RegisterKernel(std::make_unique<DateAddSubDaysKernel>(false));
+	reg.RegisterKernel(std::make_unique<DateAddSubDaysKernel>(true));
+	reg.RegisterKernel(std::make_unique<ExtractFieldKernel>(false));
+	reg.RegisterKernel(std::make_unique<ExtractFieldKernel>(true));
+	reg.RegisterKernel(std::make_unique<DateTruncTimestampKernel>());
 }
 
 }  // namespace yaap::core::kernels

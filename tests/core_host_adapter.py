@@ -129,6 +129,8 @@ def main():
     tbl = f'{SCHEMA}.items'
     rhs = f'{SCHEMA}.items_rhs'
     nan_tbl = f'{SCHEMA}.nan_vals'
+    big_tbl = f'{SCHEMA}.big_jsonb'
+    wide_tbl = f'{SCHEMA}.wide_reg'
 
     checked_sql(
         f"SET pg_yaap.enabled = off;\n"
@@ -209,7 +211,28 @@ def main():
         f"  (3, 'NaN'::real, -2.5::double precision, 'b'),\n"
         f"  (4, -1.0::real, 'NaN'::double precision, 'b'),\n"
         f"  (5, 3.0::real, 3.0::double precision, 'c');\n"
-        f"ANALYZE {tbl}; ANALYZE {rhs}; ANALYZE {nan_tbl};\n"
+        f"CREATE TABLE {big_tbl} (\n"
+        f"    id int NOT NULL,\n"
+        f"    vc varchar(32),\n"
+        f"    num numeric(12, 2),\n"
+        f"    doc jsonb\n"
+        f");\n"
+        f"INSERT INTO {big_tbl}\n"
+        f"SELECT g, 'item_' || (g % 250), (g::numeric / 100.0)::numeric(12, 2),\n"
+        f"       jsonb_build_object('k', (g % 10)::text, 'v', g)\n"
+        f"FROM generate_series(1, 9000) g;\n"
+        f"CREATE TABLE {wide_tbl} (\n"
+        f"    id int NOT NULL,\n"
+        f"    num numeric(12, 2) NOT NULL,\n"
+        f"    rc regclass NOT NULL,\n"
+        f"    rt regtype NOT NULL\n"
+        f");\n"
+        f"INSERT INTO {wide_tbl} VALUES\n"
+        f"  (1, 12345.67, 'pg_class'::regclass, 'int4'::regtype),\n"
+        f"  (2, 99.50, 'pg_type'::regclass, 'text'::regtype),\n"
+        f"  (3, -500.25, 'pg_class'::regclass, 'numeric'::regtype),\n"
+        f"  (4, 100.01, 'pg_proc'::regclass, 'int8'::regtype);\n"
+        f"ANALYZE {tbl}; ANALYZE {rhs}; ANALYZE {nan_tbl}; ANALYZE {big_tbl}; ANALYZE {wide_tbl};\n"
     )
 
     try:
@@ -455,6 +478,35 @@ def main():
         assert_pg_fallback_explain(
             'unsupported_composite_group_by',
             f"SELECT comp, COUNT(*) FROM {tbl} WHERE id <= 5 GROUP BY comp;",
+        )
+
+        # 14. Multi-chunk (> 2048 rows/worker) PgScalarFunction evaluation across batch resets
+        assert_parity(
+            'multichunk_pg_scalar_across_batches',
+            f"""
+            SELECT COUNT(*) AS cnt,
+                   SUM(length(regexp_replace(vc, '([0-9]+)', 'X'))) AS sum_re_len,
+                   SUM(length(doc ->> 'k')) AS sum_jkey_len,
+                   SUM(length(to_char(num, 'FM99990.00'))) AS sum_fmt_len,
+                   COUNT(jsonb_typeof(doc)) AS cnt_jt
+            FROM {big_tbl};
+            """,
+        )
+
+        # 15. Wide NUMERIC(30, 6) arithmetic/comparisons & REGCLASS / REGTYPE external types
+        assert_parity(
+            'wide_numeric_30_6_and_regclass_regtype',
+            f"""
+            SELECT id,
+                   num::numeric(30, 6) + 12345678901234567890.123456::numeric(30, 6) AS add_wide,
+                   num::numeric(30, 6) * 2.50::numeric(10, 2) AS mul_wide,
+                   rc,
+                   rt
+            FROM {wide_tbl}
+            WHERE num::numeric(30, 6) >= 100.000000::numeric(30, 6)
+               OR rc = 'pg_class'::regclass
+            ORDER BY num, id;
+            """,
         )
 
         print('ALL core_host_adapter checks PASSED', flush=True)

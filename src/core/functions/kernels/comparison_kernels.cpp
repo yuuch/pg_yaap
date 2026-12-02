@@ -625,47 +625,17 @@ private:
 }  // namespace
 
 void
-RegisterComparisonKernels(const RegisterKernelFn &reg)
+RegisterComparisonKernels(FunctionRegistry &reg)
 {
-	auto int32_k = std::make_shared<Int32CmpKernel>();
-	auto int64_k = std::make_shared<Int64CmpKernel>();
-	auto uint32_k = std::make_shared<UInt32CmpKernel>();
-	auto dec_k = std::make_shared<DecimalCmpKernel>();
-	auto f64_k = std::make_shared<DoubleCmpKernel>();
-	auto str_eq_k = std::make_shared<StringBytesCmpKernel>(NativeKernelId::kCmpStrEqNe, false);
-	auto str_ord_k = std::make_shared<StringBytesCmpKernel>(NativeKernelId::kCmpStrOrder, false);
-	auto bytes_eq_k = std::make_shared<StringBytesCmpKernel>(NativeKernelId::kCmpBytesEqNe, false);
-	auto bytes_ord_k = std::make_shared<StringBytesCmpKernel>(NativeKernelId::kCmpBytesOrder, false);
-
-	const char *cmp_names[] = {"eq", "ne", "lt", "le", "gt", "ge", "is_distinct", "is_not_distinct"};
-	for (const char *name : cmp_names)
-	{
-		reg(name, {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::BOOLEAN, int32_k, false);
-		reg(name, {LogicalTypeId::DATE, LogicalTypeId::DATE}, LogicalTypeId::BOOLEAN, int32_k, false);
-		reg(name, {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, int32_k, false);
-		reg(name, {LogicalTypeId::BIGINT, LogicalTypeId::BIGINT}, LogicalTypeId::BOOLEAN, int64_k, false);
-		reg(name, {LogicalTypeId::TIMESTAMP, LogicalTypeId::TIMESTAMP}, LogicalTypeId::BOOLEAN, int64_k, false);
-		reg(name, {LogicalTypeId::TIMESTAMPTZ, LogicalTypeId::TIMESTAMPTZ}, LogicalTypeId::BOOLEAN, int64_k, false);
-		reg(name, {LogicalTypeId::TIME, LogicalTypeId::TIME}, LogicalTypeId::BOOLEAN, int64_k, false);
-		reg(name, {LogicalTypeId::UINTEGER, LogicalTypeId::UINTEGER}, LogicalTypeId::BOOLEAN, uint32_k, false);
-		reg(name, {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}, LogicalTypeId::BOOLEAN, dec_k, false);
-		reg(name, {LogicalTypeId::DOUBLE, LogicalTypeId::DOUBLE}, LogicalTypeId::BOOLEAN, f64_k, false);
-		reg(name, {LogicalTypeId::UUID, LogicalTypeId::UUID}, LogicalTypeId::BOOLEAN, bytes_ord_k, false);
-		reg(name, {LogicalTypeId::VARBINARY, LogicalTypeId::VARBINARY}, LogicalTypeId::BOOLEAN, bytes_ord_k, false);
-	}
-
-	reg("eq", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_eq_k, false);
-	reg("ne", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_eq_k, false);
-	reg("is_distinct", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_eq_k, false);
-	reg("is_not_distinct", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_eq_k, false);
-	reg("lt", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_ord_k, false);
-	reg("le", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_ord_k, false);
-	reg("gt", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_ord_k, false);
-	reg("ge", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN, str_ord_k, false);
-
-	/* Fixed/var external bytes equality/order kernels for ResolveKernel(id) lookup */
-	reg("bytes_eq", {LogicalTypeId::EXTERNAL, LogicalTypeId::EXTERNAL}, LogicalTypeId::BOOLEAN, bytes_eq_k, false);
-	reg("bytes_cmp", {LogicalTypeId::EXTERNAL, LogicalTypeId::EXTERNAL}, LogicalTypeId::BOOLEAN, bytes_ord_k, false);
+	reg.RegisterKernel(std::make_unique<Int32CmpKernel>());
+	reg.RegisterKernel(std::make_unique<Int64CmpKernel>());
+	reg.RegisterKernel(std::make_unique<UInt32CmpKernel>());
+	reg.RegisterKernel(std::make_unique<DecimalCmpKernel>());
+	reg.RegisterKernel(std::make_unique<DoubleCmpKernel>());
+	reg.RegisterKernel(std::make_unique<StringBytesCmpKernel>(NativeKernelId::kCmpStrEqNe, false));
+	reg.RegisterKernel(std::make_unique<StringBytesCmpKernel>(NativeKernelId::kCmpStrOrder, false));
+	reg.RegisterKernel(std::make_unique<StringBytesCmpKernel>(NativeKernelId::kCmpBytesEqNe, false));
+	reg.RegisterKernel(std::make_unique<StringBytesCmpKernel>(NativeKernelId::kCmpBytesOrder, false));
 }
 
 }  // namespace yaap::core::kernels

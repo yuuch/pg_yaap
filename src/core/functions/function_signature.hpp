@@ -132,6 +132,8 @@ enum class NativeKernelId : uint16_t {
 
 	/* Slot copy */
 	kCopySlot,
+
+	kCount,
 };
 
 enum class CmpKind : uint8_t {
@@ -171,40 +173,6 @@ struct FunctionSignature {
 	std::string name;
 	std::vector<LogicalTypeId> arg_types;
 	LogicalTypeId return_type = LogicalTypeId::INVALID;
-	bool variadic_last = false;
-
-	bool Matches(const std::string &target_name,
-				 const std::vector<LogicalTypeId> &call_args) const noexcept
-	{
-		if (name != target_name)
-			return false;
-		if (!variadic_last)
-		{
-			if (arg_types.size() != call_args.size())
-				return false;
-			for (size_t i = 0; i < arg_types.size(); ++i)
-			{
-				if (arg_types[i] != LogicalTypeId::INVALID && arg_types[i] != call_args[i])
-					return false;
-			}
-			return true;
-		}
-		if (arg_types.empty() || call_args.size() < arg_types.size() - 1)
-			return false;
-		const size_t fixed = arg_types.size() - 1;
-		for (size_t i = 0; i < fixed; ++i)
-		{
-			if (call_args[i] != arg_types[i])
-				return false;
-		}
-		const LogicalTypeId var_type = arg_types.back();
-		for (size_t i = fixed; i < call_args.size(); ++i)
-		{
-			if (var_type != LogicalTypeId::INVALID && call_args[i] != var_type)
-				return false;
-		}
-		return true;
-	}
 };
 
 struct FunctionProperties {

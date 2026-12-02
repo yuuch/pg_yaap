@@ -227,6 +227,33 @@ public:
 		  bool_expr_type(type) {}
 };
 
+struct SynthesizedBinaryBinding {
+	core::BoundFunction bound_fn{};
+	core::LogicalType return_type = core::LogicalType::Invalid();
+	core::NativeKernelId lhs_cast_kernel = core::NativeKernelId::kNone;
+	core::LogicalType lhs_cast_type = core::LogicalType::Invalid();
+	core::NativeKernelId rhs_cast_kernel = core::NativeKernelId::kNone;
+	core::LogicalType rhs_cast_type = core::LogicalType::Invalid();
+};
+
+bool ExpressionIsUnwrappedConstant(const Expression *expr) noexcept;
+
+core::LogicalType ComputeDecimalBinaryResultType(core::NativeKernelId kid,
+												 core::LogicalType lhs_type,
+												 core::LogicalType rhs_type,
+												 bool has_const_operand) noexcept;
+
+bool TryResolveComparisonBinding(const std::string &op_symbol,
+								 core::LogicalType lhs_type,
+								 core::LogicalType rhs_type,
+								 SynthesizedBinaryBinding &out);
+
+bool TryResolveBinaryArithBinding(const std::string &op_symbol,
+								  core::LogicalType lhs_type,
+								  core::LogicalType rhs_type,
+								  bool has_const_operand,
+								  SynthesizedBinaryBinding &out);
+
 std::unique_ptr<BoundFunctionExpression> MakeBoundComparison(const std::string &op_symbol,
 															 std::unique_ptr<Expression> lhs,
 															 std::unique_ptr<Expression> rhs);

@@ -893,50 +893,25 @@ public:
 }  // namespace
 
 void
-RegisterStringKernels(const RegisterKernelFn &reg)
+RegisterStringKernels(FunctionRegistry &reg)
 {
-	reg("char1_to_str", {LogicalTypeId::TINYINT}, LogicalTypeId::VARCHAR,
-		std::make_shared<Char1ByteToStrKernel>(), false);
-	reg("like", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-		std::make_shared<LikeKernel>(NativeKernelId::kStrLike, false, false), false);
-	reg("ilike", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-		std::make_shared<LikeKernel>(NativeKernelId::kStrILike, false, true), false);
-	reg("not_like", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-		std::make_shared<LikeKernel>(NativeKernelId::kStrNotLike, true, false), false);
-	reg("not_ilike", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-		std::make_shared<LikeKernel>(NativeKernelId::kStrNotILike, true, true), false);
-	reg("prefix_like", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::BOOLEAN,
-		std::make_shared<PrefixLikeKernel>(), false);
-	reg("prefix_slice", {LogicalTypeId::VARCHAR, LogicalTypeId::INTEGER}, LogicalTypeId::VARCHAR,
-		std::make_shared<PrefixSliceKernel>(), false);
-
-	auto substr_k = std::make_shared<SubstringKernel>();
-	reg("substr", {LogicalTypeId::VARCHAR, LogicalTypeId::INTEGER}, LogicalTypeId::VARCHAR, substr_k, false);
-	reg("substr", {LogicalTypeId::VARCHAR, LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}, LogicalTypeId::VARCHAR, substr_k, false);
-
-	auto strlen_k = std::make_shared<StringLengthKernel>(false);
-	reg("length", {LogicalTypeId::VARCHAR}, LogicalTypeId::INTEGER, strlen_k, false);
-	auto bytelen_k = std::make_shared<StringLengthKernel>(true);
-	reg("octet_length", {LogicalTypeId::VARBINARY}, LogicalTypeId::INTEGER, bytelen_k, false);
-
-	auto btrim_k = std::make_shared<TrimKernel>(NativeKernelId::kStrBtrim, 0);
-	auto ltrim_k = std::make_shared<TrimKernel>(NativeKernelId::kStrLtrim, 1);
-	auto rtrim_k = std::make_shared<TrimKernel>(NativeKernelId::kStrRtrim, 2);
-	reg("btrim", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, btrim_k, false);
-	reg("btrim", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, btrim_k, false);
-	reg("ltrim", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, ltrim_k, false);
-	reg("ltrim", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, ltrim_k, false);
-	reg("rtrim", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, rtrim_k, false);
-	reg("rtrim", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR, rtrim_k, false);
-
-	reg("replace", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR,
-		std::make_shared<ReplaceKernel>(), false);
-	reg("lower_ascii", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR,
-		std::make_shared<CaseFoldAsciiKernel>(NativeKernelId::kStrLower, true), false);
-	reg("upper_ascii", {LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR,
-		std::make_shared<CaseFoldAsciiKernel>(NativeKernelId::kStrUpper, false), false);
-	reg("concat2", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}, LogicalTypeId::VARCHAR,
-		std::make_shared<ConcatKernel>(), false);
+	reg.RegisterKernel(std::make_unique<Char1ByteToStrKernel>());
+	reg.RegisterKernel(std::make_unique<LikeKernel>(NativeKernelId::kStrLike, false, false));
+	reg.RegisterKernel(std::make_unique<LikeKernel>(NativeKernelId::kStrILike, false, true));
+	reg.RegisterKernel(std::make_unique<LikeKernel>(NativeKernelId::kStrNotLike, true, false));
+	reg.RegisterKernel(std::make_unique<LikeKernel>(NativeKernelId::kStrNotILike, true, true));
+	reg.RegisterKernel(std::make_unique<PrefixLikeKernel>());
+	reg.RegisterKernel(std::make_unique<PrefixSliceKernel>());
+	reg.RegisterKernel(std::make_unique<SubstringKernel>());
+	reg.RegisterKernel(std::make_unique<StringLengthKernel>(false));
+	reg.RegisterKernel(std::make_unique<StringLengthKernel>(true));
+	reg.RegisterKernel(std::make_unique<TrimKernel>(NativeKernelId::kStrBtrim, 0));
+	reg.RegisterKernel(std::make_unique<TrimKernel>(NativeKernelId::kStrLtrim, 1));
+	reg.RegisterKernel(std::make_unique<TrimKernel>(NativeKernelId::kStrRtrim, 2));
+	reg.RegisterKernel(std::make_unique<ReplaceKernel>());
+	reg.RegisterKernel(std::make_unique<CaseFoldAsciiKernel>(NativeKernelId::kStrLower, true));
+	reg.RegisterKernel(std::make_unique<CaseFoldAsciiKernel>(NativeKernelId::kStrUpper, false));
+	reg.RegisterKernel(std::make_unique<ConcatKernel>());
 }
 
 }  // namespace yaap::core::kernels

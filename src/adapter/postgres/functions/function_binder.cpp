@@ -160,22 +160,6 @@ IsCCollation(uint32_t collid) noexcept
 	return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
 }
 
-inline const yaap::Expression *
-UnwrapBindCast(const yaap::Expression *e) noexcept
-{
-	while (e != nullptr && e->type == yaap::ExpressionType::BOUND_FUNCTION)
-	{
-		const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-		if (fn->function_name == "cast" && fn->children.size() == 1 && fn->children[0])
-		{
-			e = fn->children[0].get();
-			continue;
-		}
-		break;
-	}
-	return e;
-}
-
 inline void
 ResolveNumericBinOpResultType(Oid result_type_oid,
 							  int32_t result_typmod,
@@ -188,32 +172,11 @@ ResolveNumericBinOpResultType(Oid result_type_oid,
 	out = TypeBinder::BindType(result_type_oid, result_typmod, InvalidOid, reg).logical_type;
 	if (out.id == LogicalTypeId::DECIMAL && result_typmod < VARHDRSZ && lhs && rhs)
 	{
-		const int8_t ls = lhs->return_type.scale;
-		const int8_t rs = rhs->return_type.scale;
-		if (kid == NativeKernelId::kAddDec || kid == NativeKernelId::kSubDec || kid == NativeKernelId::kModDec)
-		{
-			out.scale = std::max(ls, rs);
-		}
-		else if (kid == NativeKernelId::kMulDec)
-		{
-			out.scale = static_cast<int8_t>(std::min<int>(18, static_cast<int>(ls) + static_cast<int>(rs)));
-		}
-		else if (kid == NativeKernelId::kDivDec)
-		{
-			const yaap::Expression *lu = UnwrapBindCast(lhs);
-			const yaap::Expression *ru = UnwrapBindCast(rhs);
-			const bool has_const =
-				(dynamic_cast<const yaap::BoundConstantExpression *>(lu) != nullptr) ||
-				(dynamic_cast<const yaap::BoundConstantExpression *>(ru) != nullptr);
-			const int desired_scale = has_const ? std::max<int>(6, std::max<int>(ls, rs)) : 16;
-			const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
-			out.scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
-		}
-		if (out.scale > 6 || lhs->return_type.precision > 18 || rhs->return_type.precision > 18)
-		{
-			out.precision = 38;
-			out.physical_type = PhysicalType::INT128;
-		}
+		const bool has_const =
+			yaap::ExpressionIsUnwrappedConstant(lhs) ||
+			yaap::ExpressionIsUnwrappedConstant(rhs);
+		out = yaap::ComputeDecimalBinaryResultType(
+			kid, lhs->return_type, rhs->return_type, has_const);
 	}
 }
 

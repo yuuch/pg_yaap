@@ -1,4 +1,5 @@
 #include "expression/eval_batch.hpp"
+#include "expression/expression.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/host_runtime_bridge.hpp"
 #include "functions/function_registry.hpp"
@@ -365,10 +366,59 @@ TestTypesAndRegistry()
 	assert(FormatWideIntDecimal(WideIntFromInt64(-105), 2) == "-1.05");
 
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
-	assert(freg.FindBySignature("add_checked", {LogicalTypeId::INTEGER, LogicalTypeId::INTEGER}) != nullptr);
-	assert(freg.FindBySignature("add", {LogicalTypeId::DECIMAL, LogicalTypeId::DECIMAL}) != nullptr);
-	assert(freg.FindBySignature("is_null", {LogicalTypeId::INTEGER}) != nullptr);
-	assert(freg.FindBySignature("coalesce", {LogicalTypeId::VARCHAR, LogicalTypeId::VARCHAR}) != nullptr);
+	for (size_t id = 1; id < static_cast<size_t>(NativeKernelId::kCount); ++id)
+	{
+		const NativeKernelId kid = static_cast<NativeKernelId>(id);
+		const ScalarFunction *k = freg.ResolveKernel(kid);
+		assert(k != nullptr);
+		assert(k->KernelId() == kid);
+	}
+
+	assert(LogicalType::Decimal(15, 2) == LogicalType::Decimal(15, 2));
+	assert(LogicalType::Decimal(15, 2).physical_type == PhysicalType::INT64);
+	assert(LogicalType::Decimal(30, 6) == LogicalType::Decimal(30, 6));
+	assert(LogicalType::Decimal(30, 6).physical_type == PhysicalType::INT128);
+	assert(LogicalType::Decimal(15, 2) != LogicalType::Decimal(30, 6));
+
+	const LogicalType dec15_2 = LogicalType::Decimal(15, 2);
+	const LogicalType dec30_6 = LogicalType::Decimal(30, 6);
+	const LogicalType mul_res = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kMulDec, dec15_2, dec15_2, false);
+	assert(mul_res == LogicalType::Decimal(18, 4));
+	const LogicalType div_const = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kDivDec, dec15_2, dec15_2, true);
+	assert(div_const == LogicalType::Decimal(18, 6));
+	const LogicalType add_wide = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kAddDec, dec15_2, dec30_6, false);
+	assert(add_wide == LogicalType::Decimal(38, 6));
+	assert(add_wide.physical_type == PhysicalType::INT128);
+
+	yaap::SynthesizedBinaryBinding cmp_bind{};
+	assert(yaap::TryResolveComparisonBinding("=", LogicalType::Invalid(), LogicalType::Integer(), cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpI32);
+	assert(yaap::TryResolveComparisonBinding("=", LogicalType::Uuid(), LogicalType::Uuid(), cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpBytesEqNe);
+	assert(yaap::TryResolveComparisonBinding("<", LogicalType::Varbinary(), LogicalType::Varbinary(), cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpBytesOrder);
+	assert(!yaap::TryResolveComparisonBinding("=", jsonb, jsonb, cmp_bind));
+	assert(!yaap::TryResolveComparisonBinding("<", jsonb, jsonb, cmp_bind));
+	LogicalType ext_eq = reg.RegisterExternal(
+		"pg.enum_test", PhysicalType::UINT32, 4,
+		kCapPassThroughSafe | kCapByteHashEq, 0, 0, 99999, -1);
+	assert(yaap::TryResolveComparisonBinding("=", ext_eq, ext_eq, cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpU32);
+	assert(!yaap::TryResolveComparisonBinding("<", ext_eq, ext_eq, cmp_bind));
+	assert(yaap::TryResolveComparisonBinding("=", name1, name2, cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpBytesEqNe);
+	assert(yaap::TryResolveComparisonBinding("<", name1, name2, cmp_bind));
+	assert(cmp_bind.bound_fn.native_kernel_id == NativeKernelId::kCmpBytesOrder);
+
+	yaap::SynthesizedBinaryBinding arith_bind{};
+	assert(yaap::TryResolveBinaryArithBinding("+", LogicalType::Integer(), dec15_2, false, arith_bind));
+	assert(arith_bind.bound_fn.native_kernel_id == NativeKernelId::kAddDec);
+	assert(arith_bind.lhs_cast_kernel == NativeKernelId::kCastIntToDec);
+	assert(arith_bind.rhs_cast_kernel == NativeKernelId::kNone);
+	assert(arith_bind.return_type == LogicalType::Decimal(18, 2));
 }
 
 void

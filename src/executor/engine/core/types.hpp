@@ -33,6 +33,8 @@ extern "C" {
 #include "optimizer/optimizer.h"
 }
 
+#include "types/decimal.hpp"
+
 namespace pg_yaap
 {
 
@@ -42,224 +44,30 @@ static constexpr int DEFAULT_NUMERIC_SCALE = 2;
 static constexpr int VOLVEC_DEC_DIGITS = 4;
 static constexpr int VOLVEC_NBASE = 10000;
 
-enum class VecNumericWidth : uint8_t {
-	None = 0,
-	Int64 = 1,
-	Wide128 = 2
-};
-
-#if defined(__SIZEOF_INT128__)
-using NumericWideInt = __int128_t;
-
-static inline NumericWideInt
-MakeWideIntBits(uint64_t lo, uint64_t hi)
-{
-	return (((NumericWideInt) ((__int128_t) ((int64_t) hi))) << 64) |
-		(NumericWideInt) lo;
-}
-
-static inline uint64_t
-WideIntLow64(NumericWideInt value)
-{
-	return (uint64_t) value;
-}
-
-static inline int64_t
-WideIntHigh64(NumericWideInt value)
-{
-	return (int64_t) (((__int128_t) value) >> 64);
-}
-#else
-struct NumericWideInt
-{
-	uint64_t	lo;
-	int64_t		hi;
-
-	constexpr NumericWideInt() : lo(0), hi(0) {}
-	constexpr NumericWideInt(int64_t value)
-		: lo((uint64_t) value), hi(value < 0 ? -1 : 0) {}
-	constexpr NumericWideInt(uint64_t lo_bits, int64_t hi_bits)
-		: lo(lo_bits), hi(hi_bits) {}
-};
-
-static inline NumericWideInt
-MakeWideIntBits(uint64_t lo, uint64_t hi)
-{
-	return NumericWideInt(lo, (int64_t) hi);
-}
-
-static inline uint64_t
-WideIntLow64(NumericWideInt value)
-{
-	return value.lo;
-}
-
-static inline int64_t
-WideIntHigh64(NumericWideInt value)
-{
-	return value.hi;
-}
-
-static inline void
-Mul64Wide(uint64_t left, uint64_t right, uint64_t *hi, uint64_t *lo)
-{
-	uint64_t left_lo = (uint32_t) left;
-	uint64_t left_hi = left >> 32;
-	uint64_t right_lo = (uint32_t) right;
-	uint64_t right_hi = right >> 32;
-	uint64_t prod_ll = left_lo * right_lo;
-	uint64_t prod_lh = left_lo * right_hi;
-	uint64_t prod_hl = left_hi * right_lo;
-	uint64_t prod_hh = left_hi * right_hi;
-	uint64_t middle = (prod_ll >> 32) + (uint32_t) prod_lh + (uint32_t) prod_hl;
-
-	*lo = (middle << 32) | (uint32_t) prod_ll;
-	*hi = prod_hh + (prod_lh >> 32) + (prod_hl >> 32) + (middle >> 32);
-}
-
-static inline bool
-operator==(const NumericWideInt &left, const NumericWideInt &right)
-{
-	return left.hi == right.hi && left.lo == right.lo;
-}
-
-static inline bool
-operator!=(const NumericWideInt &left, const NumericWideInt &right)
-{
-	return !(left == right);
-}
-
-static inline bool
-operator<(const NumericWideInt &left, const NumericWideInt &right)
-{
-	if (left.hi != right.hi)
-		return left.hi < right.hi;
-	return left.lo < right.lo;
-}
-
-static inline bool
-operator<=(const NumericWideInt &left, const NumericWideInt &right)
-{
-	return !(right < left);
-}
-
-static inline bool
-operator>(const NumericWideInt &left, const NumericWideInt &right)
-{
-	return right < left;
-}
-
-static inline bool
-operator>=(const NumericWideInt &left, const NumericWideInt &right)
-{
-	return !(left < right);
-}
-
-static inline NumericWideInt
-operator-(const NumericWideInt &value)
-{
-	uint64_t lo = ~value.lo + 1;
-	uint64_t hi = ~((uint64_t) value.hi) + (lo == 0 ? 1 : 0);
-
-	return MakeWideIntBits(lo, hi);
-}
-
-static inline NumericWideInt
-operator+(const NumericWideInt &left, const NumericWideInt &right)
-{
-	uint64_t lo = left.lo + right.lo;
-	uint64_t carry = (lo < left.lo) ? 1 : 0;
-	uint64_t hi = (uint64_t) left.hi + (uint64_t) right.hi + carry;
-
-	return MakeWideIntBits(lo, hi);
-}
-
-static inline NumericWideInt
-operator-(const NumericWideInt &left, const NumericWideInt &right)
-{
-	uint64_t lo = left.lo - right.lo;
-	uint64_t borrow = (left.lo < right.lo) ? 1 : 0;
-	uint64_t hi = (uint64_t) left.hi - (uint64_t) right.hi - borrow;
-
-	return MakeWideIntBits(lo, hi);
-}
-
-static inline NumericWideInt
-operator*(const NumericWideInt &left, const NumericWideInt &right)
-{
-	uint64_t prod_hi = 0;
-	uint64_t prod_lo = 0;
-	uint64_t cross1_hi = 0;
-	uint64_t cross1_lo = 0;
-	uint64_t cross2_hi = 0;
-	uint64_t cross2_lo = 0;
-	uint64_t hi;
-
-	Mul64Wide(left.lo, right.lo, &prod_hi, &prod_lo);
-	Mul64Wide(left.lo, (uint64_t) right.hi, &cross1_hi, &cross1_lo);
-	Mul64Wide((uint64_t) left.hi, right.lo, &cross2_hi, &cross2_lo);
-	hi = prod_hi + cross1_lo + cross2_lo;
-	return MakeWideIntBits(prod_lo, hi);
-}
-
-static inline NumericWideInt &
-operator+=(NumericWideInt &left, const NumericWideInt &right)
-{
-	left = left + right;
-	return left;
-}
-
-static inline NumericWideInt &
-operator-=(NumericWideInt &left, const NumericWideInt &right)
-{
-	left = left - right;
-	return left;
-}
-
-static inline NumericWideInt &
-operator*=(NumericWideInt &left, const NumericWideInt &right)
-{
-	left = left * right;
-	return left;
-}
-#endif
-
-static inline NumericWideInt
-WideIntFromInt64(int64_t value)
-{
-	return NumericWideInt(value);
-}
-
-static inline bool
-WideIntFitsInt64(NumericWideInt value)
-{
-	return value >= WideIntFromInt64(PG_INT64_MIN) &&
-		   value <= WideIntFromInt64(PG_INT64_MAX);
-}
+using yaap::core::VecNumericWidth;
+using yaap::core::NumericWideInt;
+using yaap::core::MakeWideIntBits;
+using yaap::core::WideIntLow64;
+using yaap::core::WideIntHigh64;
+using yaap::core::WideIntFromInt64;
+using yaap::core::WideIntFitsInt64;
+using yaap::core::WideIntMul;
+using yaap::core::CountDecimalDigitsInt64;
+using yaap::core::WidthForNumericPrecision;
 
 static inline int64_t
 WideIntToInt64Checked(NumericWideInt value, const char *what)
 {
 	if (!WideIntFitsInt64(value))
 		elog(ERROR, "pg_yaap %s exceeds int64 range", what);
-#if defined(__SIZEOF_INT128__)
-	return (int64_t) value;
-#else
-	return (int64_t) value.lo;
-#endif
+	return static_cast<int64_t>(WideIntLow64(value));
 }
 
 static inline Numeric
 WideIntToNumeric(NumericWideInt value, int scale)
 {
 	if (WideIntFitsInt64(value))
-		return int64_div_fast_to_numeric(
-#if defined(__SIZEOF_INT128__)
-			(int64_t) value,
-#else
-			(int64_t) value.lo,
-#endif
-			scale);
+		return int64_div_fast_to_numeric(static_cast<int64_t>(WideIntLow64(value)), scale);
 
 	char buf[80];
 	char digits[48];
@@ -335,12 +143,6 @@ WideIntToNumeric(NumericWideInt value, int scale)
 }
 
 static inline NumericWideInt
-WideIntMul(NumericWideInt left, NumericWideInt right)
-{
-	return left * right;
-}
-
-static inline NumericWideInt
 RescaleWideIntUp(NumericWideInt value, int delta_scale)
 {
 	static const int64_t kPowers[] = {
@@ -386,31 +188,6 @@ GetNumericPrecisionFromTypmod(int32 typmod)
 	if (typmod < (int32) VARHDRSZ)
 		return -1;
 	return ((typmod - VARHDRSZ) >> 16) & 0xffff;
-}
-
-static inline int
-CountDecimalDigitsInt64(int64_t value)
-{
-	uint64_t magnitude;
-	int digits = 1;
-
-	if (value == PG_INT64_MIN)
-		return 19;
-	magnitude = (uint64_t) (value < 0 ? -value : value);
-	while (magnitude >= 10)
-	{
-		magnitude /= 10;
-		digits++;
-	}
-	return digits;
-}
-
-static inline VecNumericWidth
-WidthForNumericPrecision(int precision)
-{
-	if (precision <= 0)
-		return VecNumericWidth::None;
-	return precision <= 18 ? VecNumericWidth::Int64 : VecNumericWidth::Wide128;
 }
 
 struct VolVecNumericShort

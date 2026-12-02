@@ -34,22 +34,6 @@ static_assert(offsetof(EvalStringRef, len) == offsetof(VecStringRef, len) &&
 			  offsetof(EvalStringRef, prefix) == offsetof(VecStringRef, prefix),
 			  "EvalStringRef and VecStringRef field layout must match");
 
-inline yaap::core::NumericWideInt
-ToCoreWide(pg_yaap::NumericWideInt v) noexcept
-{
-	return yaap::core::MakeWideIntBits(
-		pg_yaap::WideIntLow64(v),
-		static_cast<uint64_t>(pg_yaap::WideIntHigh64(v)));
-}
-
-inline pg_yaap::NumericWideInt
-ToPgWide(yaap::core::NumericWideInt v) noexcept
-{
-	return pg_yaap::MakeWideIntBits(
-		yaap::core::WideIntLow64(v),
-		static_cast<uint64_t>(yaap::core::WideIntHigh64(v)));
-}
-
 inline bool
 CoreWideFitsInt64(yaap::core::NumericWideInt v) noexcept
 {
@@ -323,7 +307,7 @@ public:
 	yaap::core::NumericWideInt ConstantWide128(uint8_t slot) const noexcept override
 	{
 		if (slot < kDataChunkMaxSlots)
-			return ToCoreWide(chunk_.constants[slot].wide);
+			return chunk_.constants[slot].wide;
 		return scratch_.scratch_const_wide[ScratchIdx(slot)];
 	}
 
@@ -383,7 +367,7 @@ public:
 	{
 		if (slot < kDataChunkMaxSlots)
 		{
-			chunk_.set_wide128_constant(slot, ToPgWide(val), is_null);
+			chunk_.set_wide128_constant(slot, val, is_null);
 			return;
 		}
 		if (!is_null && CoreWideFitsInt64(val))
@@ -447,7 +431,7 @@ public:
 			{
 				case VecConstantKind::INT32:   SetInt32Constant(dst_slot, sc.i32, is_null); break;
 				case VecConstantKind::INT64:   SetInt64Constant(dst_slot, sc.i64, is_null); break;
-				case VecConstantKind::WIDE128: SetWide128Constant(dst_slot, ToCoreWide(sc.wide), is_null); break;
+				case VecConstantKind::WIDE128: SetWide128Constant(dst_slot, sc.wide, is_null); break;
 				case VecConstantKind::DOUBLE:  SetDoubleConstant(dst_slot, sc.f64, is_null); break;
 				case VecConstantKind::STRING:
 				{
@@ -514,7 +498,7 @@ public:
 	yaap::core::NumericWideInt GetWide128(uint8_t slot, uint16_t row) const override
 	{
 		if (slot < kDataChunkMaxSlots)
-			return ToCoreWide(chunk_.get_wide128(slot, row));
+			return chunk_.get_wide128(slot, row);
 		const uint16_t idx = ScratchIdx(slot);
 		if (IsConstant(slot))
 			return scratch_.scratch_const_wide[idx];
@@ -530,7 +514,7 @@ public:
 	{
 		if (slot < kDataChunkMaxSlots)
 		{
-			chunk_.set_wide128(slot, row, ToPgWide(val));
+			chunk_.set_wide128(slot, row, val);
 			return;
 		}
 		ClearConstant(slot);
@@ -830,7 +814,7 @@ PhysicalProjection::GetOperatorState(ExecCtx &ctx)
 	err_buf[0] = '\0';
 	try
 	{
-		st->local_program.ResolveBindings(nullptr, st->scratch_mcxt);
+		st->local_program.ResolveBindings(nullptr, st->buf_mcxt);
 		st->initialized = true;
 	}
 	catch (const CoreEvalError &e)

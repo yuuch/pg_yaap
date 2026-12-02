@@ -12,41 +12,54 @@ namespace {
 inline core::LogicalType
 PromoteIntTypes(core::LogicalType a, core::LogicalType b) noexcept
 {
-	if (a.id == core::LogicalTypeId::INVALID) return b;
-	if (b.id == core::LogicalTypeId::INVALID) return a;
+	if (a.id == core::LogicalTypeId::INVALID || a.id == core::LogicalTypeId::UNTYPED_NULL) return b;
+	if (b.id == core::LogicalTypeId::INVALID || b.id == core::LogicalTypeId::UNTYPED_NULL) return a;
 	if (a.id == b.id) return a;
 	if ((a.id == core::LogicalTypeId::BIGINT || b.id == core::LogicalTypeId::BIGINT) &&
 		a.IsSignedIntegral() && b.IsSignedIntegral())
 		return core::LogicalType::Bigint();
-	if ((a.id == core::LogicalTypeId::DECIMAL || b.id == core::LogicalTypeId::DECIMAL))
+	if (a.id == core::LogicalTypeId::DECIMAL || b.id == core::LogicalTypeId::DECIMAL)
 		return a.id == core::LogicalTypeId::DECIMAL ? a : b;
 	if (a.id == core::LogicalTypeId::DOUBLE || b.id == core::LogicalTypeId::DOUBLE)
 		return core::LogicalType::Double();
+	if (a.id == core::LogicalTypeId::REAL || b.id == core::LogicalTypeId::REAL)
+		return core::LogicalType::Real();
 	return a;
 }
 
-inline std::unique_ptr<Expression>
-WrapCastIfNeeded(std::unique_ptr<Expression> expr, core::LogicalType target_type)
+inline bool
+TrySelectImplicitCastKernel(core::LogicalType src_type,
+							core::LogicalType target_type,
+							core::NativeKernelId &out_kid) noexcept
 {
-	if (!expr || !target_type.IsValid() || !expr->return_type.IsValid() ||
-		expr->return_type.id == target_type.id)
-		return expr;
+	if (!target_type.IsValid() || !src_type.IsValid() || src_type.id == target_type.id)
+		return false;
 
 	core::NativeKernelId kid = core::NativeKernelId::kNone;
-	if (expr->return_type.IsIntegral() && target_type.IsIntegral())
+	if (src_type.IsIntegral() && target_type.IsIntegral())
 		kid = core::NativeKernelId::kCastIntToInt;
-	else if (expr->return_type.IsIntegral() && target_type.id == core::LogicalTypeId::DECIMAL)
+	else if (src_type.IsIntegral() && target_type.id == core::LogicalTypeId::DECIMAL)
 		kid = core::NativeKernelId::kCastIntToDec;
-	else if (expr->return_type.IsIntegral() && target_type.IsFloatingPoint())
+	else if (src_type.IsIntegral() && target_type.IsFloatingPoint())
 		kid = core::NativeKernelId::kCastIntToFloat;
-	else if (expr->return_type.id == core::LogicalTypeId::DECIMAL && target_type.IsFloatingPoint())
+	else if (src_type.id == core::LogicalTypeId::DECIMAL && target_type.IsFloatingPoint())
 		kid = core::NativeKernelId::kCastDecToFloat;
-	else if (expr->return_type.IsFloatingPoint() && target_type.IsFloatingPoint())
+	else if (src_type.IsFloatingPoint() && target_type.IsFloatingPoint())
 		kid = core::NativeKernelId::kCastFloatToFloat;
 
 	if (kid == core::NativeKernelId::kNone)
-		return expr;
+		return false;
+	out_kid = kid;
+	return true;
+}
 
+inline std::unique_ptr<Expression>
+WrapWithCastKernel(std::unique_ptr<Expression> expr,
+				   core::NativeKernelId kid,
+				   core::LogicalType target_type)
+{
+	if (!expr || kid == core::NativeKernelId::kNone || !target_type.IsValid())
+		return expr;
 	const auto &reg = core::FunctionRegistry::Instance();
 	auto cast_fn = std::make_unique<BoundFunctionExpression>(
 		"cast",
@@ -72,161 +85,216 @@ SymbolToCmpKind(const std::string &sym, core::CmpKind &out) noexcept
 
 }  // namespace
 
-std::unique_ptr<BoundFunctionExpression>
-MakeBoundComparison(const std::string &op_symbol,
-					std::unique_ptr<Expression> lhs,
-					std::unique_ptr<Expression> rhs)
+bool
+ExpressionIsUnwrappedConstant(const Expression *expr) noexcept
 {
-	auto fn = std::make_unique<BoundFunctionExpression>(op_symbol);
-	fn->return_type = core::LogicalType::Boolean();
-
-	core::CmpKind kind = core::CmpKind::EQ;
-	if (SymbolToCmpKind(op_symbol, kind) && lhs && rhs &&
-		lhs->return_type.IsValid() && rhs->return_type.IsValid())
+	while (expr != nullptr && expr->type == ExpressionType::BOUND_FUNCTION)
 	{
-		core::LogicalType common = PromoteIntTypes(lhs->return_type, rhs->return_type);
-		if (common.id == core::LogicalTypeId::TINYINT ||
-			common.id == core::LogicalTypeId::SMALLINT ||
-			common.id == core::LogicalTypeId::INTEGER ||
-			common.id == core::LogicalTypeId::BOOLEAN ||
-			common.id == core::LogicalTypeId::DATE)
+		const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+		if (fn->function_name == "cast" && fn->children.size() == 1 && fn->children[0])
 		{
-			core::NativeKernelId kid = core::NativeKernelId::kCmpI32;
-			if (lhs->return_type.id != rhs->return_type.id &&
-				(lhs->return_type.id == core::LogicalTypeId::BIGINT ||
-				 rhs->return_type.id == core::LogicalTypeId::BIGINT))
-			{
-				common = core::LogicalType::Bigint();
-				lhs = WrapCastIfNeeded(std::move(lhs), common);
-				rhs = WrapCastIfNeeded(std::move(rhs), common);
-				kid = core::NativeKernelId::kCmpI64;
-			}
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				kid, op_symbol, {common.id, common.id}, core::LogicalTypeId::BOOLEAN,
-				static_cast<uint64_t>(kind));
+			expr = fn->children[0].get();
+			continue;
 		}
-		else if (common.id == core::LogicalTypeId::BIGINT ||
-				 common.id == core::LogicalTypeId::TIMESTAMP ||
-				 common.id == core::LogicalTypeId::TIMESTAMPTZ ||
-				 common.id == core::LogicalTypeId::TIME)
-		{
-			lhs = WrapCastIfNeeded(std::move(lhs), common);
-			rhs = WrapCastIfNeeded(std::move(rhs), common);
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				core::NativeKernelId::kCmpI64, op_symbol, {common.id, common.id},
-				core::LogicalTypeId::BOOLEAN, static_cast<uint64_t>(kind));
-		}
-		else if (common.id == core::LogicalTypeId::UINTEGER)
-		{
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				core::NativeKernelId::kCmpU32, op_symbol, {common.id, common.id},
-				core::LogicalTypeId::BOOLEAN, static_cast<uint64_t>(kind));
-		}
-		else if (common.id == core::LogicalTypeId::DECIMAL)
-		{
-			lhs = WrapCastIfNeeded(std::move(lhs), common);
-			rhs = WrapCastIfNeeded(std::move(rhs), common);
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				core::NativeKernelId::kCmpDec, op_symbol, {common.id, common.id},
-				core::LogicalTypeId::BOOLEAN, static_cast<uint64_t>(kind));
-		}
-		else if (common.IsFloatingPoint())
-		{
-			lhs = WrapCastIfNeeded(std::move(lhs), common);
-			rhs = WrapCastIfNeeded(std::move(rhs), common);
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				core::NativeKernelId::kCmpF64, op_symbol, {common.id, common.id},
-				core::LogicalTypeId::BOOLEAN, static_cast<uint64_t>(kind));
-		}
-		else if (common.IsStringLike())
-		{
-			const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
-								kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder,
-				op_symbol, {common.id, common.id}, core::LogicalTypeId::BOOLEAN,
-				static_cast<uint64_t>(kind));
-		}
+		break;
 	}
-
-	fn->children.push_back(std::move(lhs));
-	fn->children.push_back(std::move(rhs));
-	return fn;
+	return expr != nullptr && expr->type == ExpressionType::BOUND_CONSTANT;
 }
 
-std::unique_ptr<BoundFunctionExpression>
-MakeBoundBinaryArith(const std::string &op_symbol,
-					 std::unique_ptr<Expression> lhs,
-					 std::unique_ptr<Expression> rhs)
+core::LogicalType
+ComputeDecimalBinaryResultType(core::NativeKernelId kid,
+							   core::LogicalType lhs_type,
+							   core::LogicalType rhs_type,
+							   bool has_const_operand) noexcept
 {
-	auto fn = std::make_unique<BoundFunctionExpression>(op_symbol);
-	if (lhs && rhs && lhs->return_type.IsValid() && rhs->return_type.IsValid())
+	const int8_t ls = lhs_type.scale;
+	const int8_t rs = rhs_type.scale;
+	const uint8_t lp = lhs_type.precision;
+	const uint8_t rp = rhs_type.precision;
+	int8_t out_scale = std::max(ls, rs);
+	if (kid == core::NativeKernelId::kMulDec)
 	{
-		core::LogicalType common = PromoteIntTypes(lhs->return_type, rhs->return_type);
-		if (common.id == core::LogicalTypeId::DECIMAL)
+		out_scale = static_cast<int8_t>(
+			std::min<int>(18, static_cast<int>(ls) + static_cast<int>(rs)));
+	}
+	else if (kid == core::NativeKernelId::kDivDec)
+	{
+		const int desired_scale = has_const_operand
+			? std::max<int>(6, std::max<int>(ls, rs))
+			: 16;
+		const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
+		out_scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
+	}
+	const uint8_t out_prec = (out_scale > 6 || lp > 18 || rp > 18) ? 38 : 18;
+	return core::LogicalType::Decimal(out_prec, out_scale);
+}
+
+bool
+TryResolveComparisonBinding(const std::string &op_symbol,
+							core::LogicalType lhs_type,
+							core::LogicalType rhs_type,
+							SynthesizedBinaryBinding &out)
+{
+	out = SynthesizedBinaryBinding{};
+	core::CmpKind kind = core::CmpKind::EQ;
+	if (!SymbolToCmpKind(op_symbol, kind) || (!lhs_type.IsValid() && !rhs_type.IsValid()))
+		return false;
+
+	core::LogicalType common = PromoteIntTypes(lhs_type, rhs_type);
+	if (!common.IsValid())
+		return false;
+
+	core::NativeKernelId kid = core::NativeKernelId::kNone;
+	if (common.id == core::LogicalTypeId::TINYINT ||
+		common.id == core::LogicalTypeId::SMALLINT ||
+		common.id == core::LogicalTypeId::INTEGER ||
+		common.id == core::LogicalTypeId::BOOLEAN ||
+		common.id == core::LogicalTypeId::DATE)
+	{
+		kid = core::NativeKernelId::kCmpI32;
+		if (lhs_type.IsValid() && rhs_type.IsValid() &&
+			lhs_type.id != rhs_type.id &&
+			(lhs_type.id == core::LogicalTypeId::BIGINT ||
+			 rhs_type.id == core::LogicalTypeId::BIGINT))
 		{
-			const core::LogicalType int_dec = core::LogicalType::Decimal(18, 0);
-			if (lhs->return_type.IsIntegral())
-				lhs = WrapCastIfNeeded(std::move(lhs), int_dec);
-			if (rhs->return_type.IsIntegral())
-				rhs = WrapCastIfNeeded(std::move(rhs), int_dec);
-			if (lhs->return_type.id == core::LogicalTypeId::DECIMAL &&
-				rhs->return_type.id == core::LogicalTypeId::DECIMAL)
-			{
-				const int8_t ls = lhs->return_type.scale;
-				const int8_t rs = rhs->return_type.scale;
-				const uint8_t lp = lhs->return_type.precision;
-				const uint8_t rp = rhs->return_type.precision;
-				int8_t out_scale = std::max(ls, rs);
-				if (op_symbol == "*")
-				{
-					out_scale = static_cast<int8_t>(
-						std::min<int>(18, static_cast<int>(ls) + static_cast<int>(rs)));
-				}
-				else if (op_symbol == "/")
-				{
-					auto unwrap_cast = [](const Expression *e) -> const Expression * {
-						while (e != nullptr && e->type == ExpressionType::BOUND_FUNCTION)
-						{
-							const auto *bf = static_cast<const BoundFunctionExpression *>(e);
-							if (bf->function_name == "cast" &&
-								bf->children.size() == 1 && bf->children[0])
-							{
-								e = bf->children[0].get();
-								continue;
-							}
-							break;
-						}
-						return e;
-					};
-					const Expression *lu = unwrap_cast(lhs.get());
-					const Expression *ru = unwrap_cast(rhs.get());
-					const bool has_const =
-						(dynamic_cast<const BoundConstantExpression *>(lu) != nullptr) ||
-						(dynamic_cast<const BoundConstantExpression *>(ru) != nullptr);
-					const int desired_scale = has_const
-						? std::max<int>(6, std::max<int>(ls, rs))
-						: 16;
-					const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
-					out_scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
-				}
-				const uint8_t out_prec = (out_scale > 6 || lp > 18 || rp > 18) ? 38 : 18;
-				common = core::LogicalType::Decimal(out_prec, out_scale);
-			}
-			if (op_symbol != "*" && op_symbol != "/")
-			{
-				lhs = WrapCastIfNeeded(std::move(lhs), common);
-				rhs = WrapCastIfNeeded(std::move(rhs), common);
-			}
+			common = core::LogicalType::Bigint();
+			if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+				out.lhs_cast_type = common;
+			if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+				out.rhs_cast_type = common;
+			kid = core::NativeKernelId::kCmpI64;
+		}
+	}
+	else if (common.id == core::LogicalTypeId::BIGINT ||
+			 common.id == core::LogicalTypeId::TIMESTAMP ||
+			 common.id == core::LogicalTypeId::TIMESTAMPTZ ||
+			 common.id == core::LogicalTypeId::TIME)
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+		kid = core::NativeKernelId::kCmpI64;
+	}
+	else if (common.id == core::LogicalTypeId::UINTEGER)
+	{
+		kid = core::NativeKernelId::kCmpU32;
+	}
+	else if (common.id == core::LogicalTypeId::DECIMAL)
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+		kid = core::NativeKernelId::kCmpDec;
+	}
+	else if (common.IsFloatingPoint())
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+		kid = core::NativeKernelId::kCmpF64;
+	}
+	else if (common.IsStringLike())
+	{
+		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
+							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
+		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
+	}
+	else if (common.id == core::LogicalTypeId::UUID ||
+			 common.id == core::LogicalTypeId::VARBINARY ||
+			 common.id == core::LogicalTypeId::EXTERNAL)
+	{
+		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
+							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
+		if (eq_ne ? !common.SupportsByteHashEq() : !common.SupportsByteOrder())
+			return false;
+		if (common.id == core::LogicalTypeId::UUID ||
+			common.id == core::LogicalTypeId::VARBINARY ||
+			core::PhysicalTypeUsesStringBank(common.physical_type))
+		{
+			kid = eq_ne ? core::NativeKernelId::kCmpBytesEqNe : core::NativeKernelId::kCmpBytesOrder;
+		}
+		else if (common.physical_type == core::PhysicalType::UINT32)
+		{
+			kid = core::NativeKernelId::kCmpU32;
 		}
 		else
 		{
-			lhs = WrapCastIfNeeded(std::move(lhs), common);
-			rhs = WrapCastIfNeeded(std::move(rhs), common);
+			switch (common.BatchBank())
+			{
+				case core::BatchVectorBank::INT32:  kid = core::NativeKernelId::kCmpI32; break;
+				case core::BatchVectorBank::INT64:  kid = core::NativeKernelId::kCmpI64; break;
+				case core::BatchVectorBank::DOUBLE: kid = core::NativeKernelId::kCmpF64; break;
+				case core::BatchVectorBank::STRING:
+					kid = eq_ne ? core::NativeKernelId::kCmpBytesEqNe : core::NativeKernelId::kCmpBytesOrder;
+					break;
+			}
 		}
-		fn->return_type = common;
+	}
 
-		core::NativeKernelId kid = core::NativeKernelId::kNone;
+	if (kid == core::NativeKernelId::kNone)
+		return false;
+
+	out.return_type = core::LogicalType::Boolean();
+	out.bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, op_symbol, {common.id, common.id}, core::LogicalTypeId::BOOLEAN,
+		static_cast<uint64_t>(kind));
+	return true;
+}
+
+bool
+TryResolveBinaryArithBinding(const std::string &op_symbol,
+							 core::LogicalType lhs_type,
+							 core::LogicalType rhs_type,
+							 bool has_const_operand,
+							 SynthesizedBinaryBinding &out)
+{
+	out = SynthesizedBinaryBinding{};
+	if (!lhs_type.IsValid() || !rhs_type.IsValid())
+		return false;
+
+	core::LogicalType common = PromoteIntTypes(lhs_type, rhs_type);
+	core::NativeKernelId kid = core::NativeKernelId::kNone;
+
+	if (common.id == core::LogicalTypeId::DECIMAL)
+	{
+		if (op_symbol == "+") kid = core::NativeKernelId::kAddDec;
+		else if (op_symbol == "-") kid = core::NativeKernelId::kSubDec;
+		else if (op_symbol == "*") kid = core::NativeKernelId::kMulDec;
+		else if (op_symbol == "/") kid = core::NativeKernelId::kDivDec;
+		else if (op_symbol == "%") kid = core::NativeKernelId::kModDec;
+		if (kid == core::NativeKernelId::kNone)
+			return false;
+
+		const core::LogicalType int_dec = core::LogicalType::Decimal(18, 0);
+		core::LogicalType eff_lhs = lhs_type;
+		core::LogicalType eff_rhs = rhs_type;
+		if (lhs_type.IsIntegral())
+		{
+			out.lhs_cast_kernel = core::NativeKernelId::kCastIntToDec;
+			out.lhs_cast_type = int_dec;
+			eff_lhs = int_dec;
+		}
+		if (rhs_type.IsIntegral())
+		{
+			out.rhs_cast_kernel = core::NativeKernelId::kCastIntToDec;
+			out.rhs_cast_type = int_dec;
+			eff_rhs = int_dec;
+		}
+		if (eff_lhs.id == core::LogicalTypeId::DECIMAL && eff_rhs.id == core::LogicalTypeId::DECIMAL)
+		{
+			common = ComputeDecimalBinaryResultType(kid, eff_lhs, eff_rhs, has_const_operand);
+		}
+	}
+	else
+	{
+		if (TrySelectImplicitCastKernel(lhs_type, common, out.lhs_cast_kernel))
+			out.lhs_cast_type = common;
+		if (TrySelectImplicitCastKernel(rhs_type, common, out.rhs_cast_kernel))
+			out.rhs_cast_type = common;
+
 		if (common.id == core::LogicalTypeId::INTEGER)
 		{
 			if (op_symbol == "+") kid = core::NativeKernelId::kAddI32Checked;
@@ -243,14 +311,6 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 			else if (op_symbol == "/") kid = core::NativeKernelId::kDivI64Checked;
 			else if (op_symbol == "%") kid = core::NativeKernelId::kModI64Checked;
 		}
-		else if (common.id == core::LogicalTypeId::DECIMAL)
-		{
-			if (op_symbol == "+") kid = core::NativeKernelId::kAddDec;
-			else if (op_symbol == "-") kid = core::NativeKernelId::kSubDec;
-			else if (op_symbol == "*") kid = core::NativeKernelId::kMulDec;
-			else if (op_symbol == "/") kid = core::NativeKernelId::kDivDec;
-			else if (op_symbol == "%") kid = core::NativeKernelId::kModDec;
-		}
 		else if (common.IsFloatingPoint())
 		{
 			if (op_symbol == "+") kid = core::NativeKernelId::kAddF64;
@@ -258,10 +318,60 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 			else if (op_symbol == "*") kid = core::NativeKernelId::kMulF64;
 			else if (op_symbol == "/") kid = core::NativeKernelId::kDivF64;
 		}
-		if (kid != core::NativeKernelId::kNone)
+	}
+
+	if (kid == core::NativeKernelId::kNone)
+		return false;
+
+	out.return_type = common;
+	out.bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, op_symbol, {common.id, common.id}, common.id);
+	return true;
+}
+
+std::unique_ptr<BoundFunctionExpression>
+MakeBoundComparison(const std::string &op_symbol,
+					std::unique_ptr<Expression> lhs,
+					std::unique_ptr<Expression> rhs)
+{
+	auto fn = std::make_unique<BoundFunctionExpression>(op_symbol);
+	fn->return_type = core::LogicalType::Boolean();
+
+	if (lhs && rhs && (lhs->return_type.IsValid() || rhs->return_type.IsValid()))
+	{
+		SynthesizedBinaryBinding binding{};
+		if (TryResolveComparisonBinding(op_symbol, lhs->return_type, rhs->return_type, binding))
 		{
-			fn->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-				kid, op_symbol, {common.id, common.id}, common.id);
+			lhs = WrapWithCastKernel(std::move(lhs), binding.lhs_cast_kernel, binding.lhs_cast_type);
+			rhs = WrapWithCastKernel(std::move(rhs), binding.rhs_cast_kernel, binding.rhs_cast_type);
+			fn->bound_fn = std::move(binding.bound_fn);
+		}
+	}
+
+	fn->children.push_back(std::move(lhs));
+	fn->children.push_back(std::move(rhs));
+	return fn;
+}
+
+std::unique_ptr<BoundFunctionExpression>
+MakeBoundBinaryArith(const std::string &op_symbol,
+					 std::unique_ptr<Expression> lhs,
+					 std::unique_ptr<Expression> rhs)
+{
+	auto fn = std::make_unique<BoundFunctionExpression>(op_symbol);
+	if (lhs && rhs && lhs->return_type.IsValid() && rhs->return_type.IsValid())
+	{
+		const bool has_const =
+			ExpressionIsUnwrappedConstant(lhs.get()) ||
+			ExpressionIsUnwrappedConstant(rhs.get());
+		SynthesizedBinaryBinding binding{};
+		if (TryResolveBinaryArithBinding(
+				op_symbol, lhs->return_type, rhs->return_type, has_const, binding))
+		{
+			lhs = WrapWithCastKernel(std::move(lhs), binding.lhs_cast_kernel, binding.lhs_cast_type);
+			rhs = WrapWithCastKernel(std::move(rhs), binding.rhs_cast_kernel, binding.rhs_cast_type);
+			fn->return_type = binding.return_type;
+			fn->bound_fn = std::move(binding.bound_fn);
 		}
 	}
 	fn->children.push_back(std::move(lhs));

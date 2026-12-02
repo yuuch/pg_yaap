@@ -545,36 +545,16 @@ public:
 }  // namespace
 
 void
-RegisterControlKernels(const RegisterKernelFn &reg)
+RegisterControlKernels(FunctionRegistry &reg)
 {
-	auto k_and = std::make_shared<BoolAndKernel>();
-	auto k_or = std::make_shared<BoolOrKernel>();
-	auto k_not = std::make_shared<BoolNotKernel>();
-	auto k_isnull = std::make_shared<IsNullKernel>(false);
-	auto k_isnotnull = std::make_shared<IsNullKernel>(true);
-	auto k_nullif = std::make_shared<NullIfKernel>();
-	auto k_coalesce = std::make_shared<CoalesceKernel>();
-	auto k_copy = std::make_shared<CopySlotKernel>();
-
-	reg("bool_and", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, k_and, false);
-	reg("bool_or", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, k_or, false);
-	reg("bool_not", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, k_not, false);
-	reg("is_null", {LogicalTypeId::INVALID}, LogicalTypeId::BOOLEAN, k_isnull, false);
-	reg("is_not_null", {LogicalTypeId::INVALID}, LogicalTypeId::BOOLEAN, k_isnotnull, false);
-
-	const LogicalTypeId nullif_types[] = {
-		LogicalTypeId::BOOLEAN, LogicalTypeId::SMALLINT, LogicalTypeId::INTEGER,
-		LogicalTypeId::BIGINT, LogicalTypeId::UINTEGER, LogicalTypeId::DECIMAL,
-		LogicalTypeId::REAL, LogicalTypeId::DOUBLE, LogicalTypeId::DATE,
-		LogicalTypeId::TIMESTAMP, LogicalTypeId::TIMESTAMPTZ, LogicalTypeId::TIME,
-		LogicalTypeId::VARCHAR, LogicalTypeId::BPCHAR, LogicalTypeId::UUID,
-		LogicalTypeId::VARBINARY, LogicalTypeId::EXTERNAL
-	};
-	for (LogicalTypeId t : nullif_types)
-		reg("nullif", {t, t}, t, k_nullif, false);
-
-	reg("coalesce", {LogicalTypeId::INVALID}, LogicalTypeId::INVALID, k_coalesce, true);
-	reg("copy_slot", {LogicalTypeId::INVALID}, LogicalTypeId::INVALID, k_copy, false);
+	reg.RegisterKernel(std::make_unique<BoolAndKernel>());
+	reg.RegisterKernel(std::make_unique<BoolOrKernel>());
+	reg.RegisterKernel(std::make_unique<BoolNotKernel>());
+	reg.RegisterKernel(std::make_unique<IsNullKernel>(false));
+	reg.RegisterKernel(std::make_unique<IsNullKernel>(true));
+	reg.RegisterKernel(std::make_unique<NullIfKernel>());
+	reg.RegisterKernel(std::make_unique<CoalesceKernel>());
+	reg.RegisterKernel(std::make_unique<CopySlotKernel>());
 }
 
 }  // namespace yaap::core::kernels

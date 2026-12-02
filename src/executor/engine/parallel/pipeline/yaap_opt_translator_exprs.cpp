@@ -147,12 +147,8 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 	Datum nd = (Datum) 0;
 	if (!ConvertConstantToDatum(c, NUMERICOID, -1, nd))
 		return false;
-	pg_yaap::NumericWideInt pg_w{};
-	if (!pg_yaap::TryFastNumericToScaledWideInt(nd, target_scale, &pg_w))
+	if (!pg_yaap::TryFastNumericToScaledWideInt(nd, target_scale, &out_wide))
 		return false;
-	out_wide = yaap::core::MakeWideIntBits(
-		pg_yaap::WideIntLow64(pg_w),
-		static_cast<uint64_t>(pg_yaap::WideIntHigh64(pg_w)));
 	out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide);
 	if (out_fits_int64)
 		out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
@@ -978,31 +974,33 @@ private:
 		if (child_ops.size() == 2 &&
 			(IsSynthesizedComparisonName(fn->function_name) || IsSynthesizedArithName(fn->function_name)))
 		{
-			auto dummy_l = std::make_unique<BoundColumnRefExpression>(
-				yaap::ColumnBinding{}, "", "", child_ops[0].type);
-			auto dummy_r = std::make_unique<BoundColumnRefExpression>(
-				yaap::ColumnBinding{}, "", "", child_ops[1].type);
-			auto synth = IsSynthesizedComparisonName(fn->function_name)
-				? yaap::MakeBoundComparison(fn->function_name, std::move(dummy_l), std::move(dummy_r))
-				: yaap::MakeBoundBinaryArith(fn->function_name, std::move(dummy_l), std::move(dummy_r));
-			if (!synth || !synth->bound_fn.IsValid() || synth->children.size() != 2)
+			const bool has_const =
+				yaap::ExpressionIsUnwrappedConstant(fn->children[0].get()) ||
+				yaap::ExpressionIsUnwrappedConstant(fn->children[1].get());
+			yaap::SynthesizedBinaryBinding synth{};
+			const bool resolved = IsSynthesizedComparisonName(fn->function_name)
+				? yaap::TryResolveComparisonBinding(
+					  fn->function_name, child_ops[0].type, child_ops[1].type, synth)
+				: yaap::TryResolveBinaryArithBinding(
+					  fn->function_name, child_ops[0].type, child_ops[1].type, has_const, synth);
+			if (!resolved || !synth.bound_fn.IsValid())
 				return false;
-			for (size_t i = 0; i < 2; ++i)
+			if (synth.lhs_cast_kernel != NativeKernelId::kNone)
 			{
-				const auto *cast_wrap = dynamic_cast<const BoundFunctionExpression *>(synth->children[i].get());
-				if (cast_wrap != nullptr && cast_wrap->bound_fn.IsValid())
-				{
-					child_ops[i] = EmitCastStep(
-						child_ops[i],
-						cast_wrap->bound_fn.native_kernel_id,
-						cast_wrap->function_name.c_str(),
-						cast_wrap->return_type);
-					if (!ok_)
-						return false;
-				}
+				child_ops[0] = EmitCastStep(
+					child_ops[0], synth.lhs_cast_kernel, "cast", synth.lhs_cast_type);
+				if (!ok_)
+					return false;
 			}
-			out_bf = synth->bound_fn;
-			out_ret = fn->return_type.IsValid() ? fn->return_type : synth->return_type;
+			if (synth.rhs_cast_kernel != NativeKernelId::kNone)
+			{
+				child_ops[1] = EmitCastStep(
+					child_ops[1], synth.rhs_cast_kernel, "cast", synth.rhs_cast_type);
+				if (!ok_)
+					return false;
+			}
+			out_bf = std::move(synth.bound_fn);
+			out_ret = fn->return_type.IsValid() ? fn->return_type : synth.return_type;
 			return true;
 		}
 		return false;
@@ -1256,12 +1254,14 @@ InferOptimizerExprType(const Expression *expr,
 			if (!InferOptimizerExprType(fn->children[0].get(), input_outputs, cols, schema, lt) ||
 				!InferOptimizerExprType(fn->children[1].get(), input_outputs, cols, schema, rt))
 				return false;
-			auto dl = std::make_unique<BoundColumnRefExpression>(yaap::ColumnBinding{}, "", "", lt);
-			auto dr = std::make_unique<BoundColumnRefExpression>(yaap::ColumnBinding{}, "", "", rt);
-			auto synth = yaap::MakeBoundBinaryArith(fn->function_name, std::move(dl), std::move(dr));
-			if (synth && synth->return_type.IsValid())
+			const bool has_const =
+				yaap::ExpressionIsUnwrappedConstant(fn->children[0].get()) ||
+				yaap::ExpressionIsUnwrappedConstant(fn->children[1].get());
+			yaap::SynthesizedBinaryBinding synth{};
+			if (yaap::TryResolveBinaryArithBinding(fn->function_name, lt, rt, has_const, synth) &&
+				synth.return_type.IsValid())
 			{
-				out_type = synth->return_type;
+				out_type = synth.return_type;
 				return true;
 			}
 		}

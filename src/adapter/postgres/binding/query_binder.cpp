@@ -137,11 +137,7 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	if (!saw_dec)
 		return base_ret;
 	const uint8_t out_prec = (max_scale > 6 || max_prec > 18) ? 38 : 18;
-	LogicalType out = LogicalType::Decimal(out_prec, max_scale);
-	if (base_ret.ext_handle != yaap::core::kInvalidTypeHandle &&
-		out.scale == base_ret.scale && out.precision == base_ret.precision)
-		out.ext_handle = base_ret.ext_handle;
-	return out;
+	return LogicalType::Decimal(out_prec, max_scale);
 }
 
 bool
@@ -2598,12 +2594,9 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 				out->logical_type = lt;
 				out->return_type = lt;
 			}
-			pg_yaap::NumericWideInt pg_w{};
-			if (!pg_yaap::TryFastNumericToScaledWideInt(value, lt.scale, &pg_w))
+			core::NumericWideInt cw{};
+			if (!pg_yaap::TryFastNumericToScaledWideInt(value, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
-			const core::NumericWideInt cw = core::MakeWideIntBits(
-				pg_yaap::WideIntLow64(pg_w),
-				static_cast<uint64_t>(pg_yaap::WideIntHigh64(pg_w)));
 			out->has_wide128_value = true;
 			out->wide128_value = cw;
 			if (core::WideIntFitsInt64(cw))
