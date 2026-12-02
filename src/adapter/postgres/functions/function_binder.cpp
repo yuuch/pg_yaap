@@ -826,6 +826,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			break;
 
 		/* Explicit PG cast functions */
+		case F_NUMERIC_INT2:
+		case F_NUMERIC_INT4:
 		case F_NUMERIC_INT8:
 			if (children.size() == 1)
 			{
@@ -848,8 +850,6 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		case F_INT2_NUMERIC:
 		case F_INT4_NUMERIC:
 		case F_INT8_NUMERIC:
-		case F_NUMERIC_INT2:
-		case F_NUMERIC_INT4:
 		case F_INT2_FLOAT4:
 		case F_INT2_FLOAT8:
 		case F_INT4_FLOAT4:

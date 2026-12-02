@@ -2846,6 +2846,29 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (list_length(func->args) == 1 && IsA(linitial(func->args), Const))
 		{
 			Const *c0 = static_cast<Const *>(linitial(func->args));
+			if ((func->funcid == F_NUMERIC_INT2 ||
+				 func->funcid == F_NUMERIC_INT4 ||
+				 func->funcid == F_NUMERIC_INT8) &&
+				!c0->constisnull &&
+				exprTypmod(pg_expr) < VARHDRSZ &&
+				(c0->consttype == INT2OID || c0->consttype == INT4OID || c0->consttype == INT8OID))
+			{
+				const int64_t v = (c0->consttype == INT2OID)
+					? static_cast<int64_t>(DatumGetInt16(c0->constvalue))
+					: (c0->consttype == INT4OID
+						? static_cast<int64_t>(DatumGetInt32(c0->constvalue))
+						: DatumGetInt64(c0->constvalue));
+				constexpr int64_t kDec18Max = INT64CONST(999999999999999999);
+				if (v >= -kDec18Max && v <= kDec18Max)
+				{
+					const LogicalType lt = LogicalType::Decimal(18, 0);
+					auto ce = std::make_unique<yaap::BoundConstantExpression>(
+						std::to_string(v), false, lt);
+					ce->val.SetInt128(yaap::core::WideIntFromInt64(v));
+					ce->val.SetInt64(v);
+					return ce;
+				}
+			}
 			if ((func->funcid == F_INT8_INT4 || func->funcid == F_INT8_INT2) &&
 				!c0->constisnull && (c0->consttype == INT4OID || c0->consttype == INT2OID))
 			{
