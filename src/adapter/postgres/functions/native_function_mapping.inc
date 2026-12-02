@@ -1,5 +1,5 @@
 /* Native PostgreSQL fmgroid -> Engine Core mapping macros.
- * Keep sorted by domain so both PG 17 and PG 18 fmgroids.h macros match.
+ * Keep sorted by domain for PostgreSQL 18+ fmgroids.h macros.
  */
 
 /* Same-width binary checked integer arithmetic */

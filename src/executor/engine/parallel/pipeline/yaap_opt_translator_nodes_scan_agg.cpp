@@ -1433,9 +1433,7 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			return 0;
 		if (s.logical_type.IsValid() && s.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 			return s.logical_type.scale;
-		if (s.typmod >= VARHDRSZ)
-			return static_cast<int8_t>((s.typmod - VARHDRSZ) & 0xFFFF);
-		return 2;
+		return static_cast<int8_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(s.typmod));
 	};
 
 	const auto &reg = CurrentTypeRegistry();

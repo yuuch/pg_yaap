@@ -4,7 +4,9 @@
 
 extern "C" {
 #include "postgres.h"
+#include "access/parallel.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "tcop/tcopprot.h"
@@ -19,6 +21,7 @@ extern "C" {
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/inval.h"
@@ -108,9 +111,22 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 		        (errmsg("pg_yaap worker attached to DSM with bad magic 0x%08x",
 		                ctl->magic)));
 
+	const Oid authenticated_user_id = ctl->authenticated_user_id;
+	volatile bool dsm_detached = false;
+
 	PG_TRY();
 	{
-		BackgroundWorkerInitializeConnectionByOid(ctl->db_oid, InvalidOid, 0);
+		InitializingParallelWorker = true;
+		/* Mirror PG parallel.c: establish user/role identity before InitPostgres
+		 * so InitializeSessionUserId does not overwrite session authorization,
+		 * and keep InitializingParallelWorker set while restoring GUC state. */
+		SetAuthenticatedUserId(ctl->authenticated_user_id);
+		SetSessionAuthorization(ctl->session_user_id, ctl->session_user_is_superuser);
+		SetCurrentRoleId(ctl->outer_user_id, ctl->role_is_superuser);
+		BackgroundWorkerInitializeConnectionByOid(
+			ctl->db_oid,
+			ctl->authenticated_user_id,
+			BGWORKER_BYPASS_ALLOWCONN | BGWORKER_BYPASS_ROLELOGINCHECK);
 		StartTransactionCommand();
 		dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
 		if (!DsaPointerIsValid(ctl->snapshot_root))
@@ -123,6 +139,11 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 		RestoreTransactionSnapshot(worker_snapshot, leader_proc);
 		PushActiveSnapshot(worker_snapshot);
 		InvalidateSystemCaches();
+		if (DsaPointerIsValid(ctl->guc_state_root))
+			RestoreGUCState(dsa_get_address(dsa, ctl->guc_state_root));
+		SetUserIdAndSecContext(ctl->current_user_id, ctl->sec_context);
+		SetTempNamespaceState(ctl->temp_namespace_id, ctl->temp_toast_namespace_id);
+		InitializingParallelWorker = false;
 
 		DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
 		SharedFileSetAttach(&ctl->spill_fileset, seg);
@@ -304,22 +325,29 @@ pg_yaap_pipeline_worker_main(Datum main_arg)
 		rt.per_pipeline.clear();
 		owned_pipelines.clear();
 		dsa_detach(dsa);
+		dsm_detached = true;
 		dsm_detach(seg);
+		SetUserIdAndSecContext(authenticated_user_id, 0);
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 	}
 	PG_CATCH();
 	{
+		InitializingParallelWorker = false;
 		ErrorData *edata = CopyErrorData();
-		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
-		                   YaapTraceCategory::EXECUTION,
-		                   YAAP_TRACE_INVALID_ID,
-		                   YAAP_TRACE_INVALID_ID,
-		                   1);
-		YaapTraceDetachProcess(true);
-		ReportWorkerFailure(ctl, edata->message);
+		if (!dsm_detached)
+		{
+			YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
+			                   YaapTraceCategory::EXECUTION,
+			                   YAAP_TRACE_INVALID_ID,
+			                   YAAP_TRACE_INVALID_ID,
+			                   1);
+			YaapTraceDetachProcess(true);
+			ReportWorkerFailure(ctl, edata->message);
+		}
 		FreeErrorData(edata);
 		FlushErrorState();
+		SetUserIdAndSecContext(authenticated_user_id, 0);
 		/* Drain the YAAP registry while its ResourceOwner is still alive.
 		 * Abort frees registered contexts without removing YAAP pointers;
 		 * letting the exit callback see them would double-release LLVM. */

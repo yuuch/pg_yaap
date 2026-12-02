@@ -4,6 +4,7 @@ extern "C" {
 #include "fmgr.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
@@ -464,7 +465,7 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			switch (spec.kind)
 			{
 				case PgCodecKind::kBool:  v = DatumGetBool(datum) ? 1 : 0; break;
-				case PgCodecKind::kChar1: v = static_cast<int32_t>(static_cast<signed char>(DatumGetChar(datum))); break;
+				case PgCodecKind::kChar1: v = static_cast<int32_t>(static_cast<uint8_t>(DatumGetChar(datum))); break;
 				case PgCodecKind::kBpchar:
 				{
 					const char *ptr = nullptr;
@@ -497,16 +498,37 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			if (spec.kind == PgCodecKind::kNumericScaled)
 			{
 				const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
+				struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
+				struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
+				struct PackedGuard {
+					struct varlena *raw;
+					struct varlena *packed;
+					~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+				} guard{raw_vl, packed_vl};
+				Datum unpacked = PointerGetDatum(packed_vl);
+
 				int64_t s64 = 0;
 				if (!arena.HasWide128(out.slot) &&
-					pg_yaap::TryFastNumericToScaledInt64(datum, target_scale, &s64))
+					pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
 				{
 					arena.EnsureInt64Slot(out.slot)[row] = s64;
 				}
 				else
 				{
 					NumericWideInt w{};
-					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &w))
+					bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
+					if (!ok && !pg_yaap::VolVecNumericIsSpecial(packed_vl))
+					{
+						Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
+						struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+						struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+						ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
+						if (r_packed != nullptr && r_packed != r_raw)
+							pfree(r_packed);
+						if (r_raw != nullptr)
+							pfree(r_raw);
+					}
+					if (!ok)
 						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 											"numeric return value exceeds 128-bit precision");
 					if (!arena.HasWide128(out.slot) && yaap::core::WideIntFitsInt64(w))
@@ -587,7 +609,7 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 		{
 			int32_t v = 0;
 			if (spec.kind == PgCodecKind::kBool) v = DatumGetBool(datum) ? 1 : 0;
-			else if (spec.kind == PgCodecKind::kChar1) v = static_cast<int32_t>(static_cast<signed char>(DatumGetChar(datum)));
+			else if (spec.kind == PgCodecKind::kChar1) v = static_cast<int32_t>(static_cast<uint8_t>(DatumGetChar(datum)));
 			else if (spec.kind == PgCodecKind::kBpchar)
 			{
 				const char *ptr = nullptr;
@@ -615,15 +637,36 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 			if (spec.kind == PgCodecKind::kNumericScaled)
 			{
 				const int8_t target_scale = out.type.scale >= 0 ? out.type.scale : spec.scale;
+				struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
+				struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
+				struct PackedGuard {
+					struct varlena *raw;
+					struct varlena *packed;
+					~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+				} guard{raw_vl, packed_vl};
+				Datum unpacked = PointerGetDatum(packed_vl);
+
 				int64_t s64 = 0;
-				if (pg_yaap::TryFastNumericToScaledInt64(datum, target_scale, &s64))
+				if (pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
 				{
 					arena.SetInt64Constant(out.slot, s64, false);
 				}
 				else
 				{
 					NumericWideInt w{};
-					if (!pg_yaap::TryFastNumericToScaledWideInt(datum, target_scale, &w))
+					bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
+					if (!ok && !pg_yaap::VolVecNumericIsSpecial(packed_vl))
+					{
+						Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
+						struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+						struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+						ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
+						if (r_packed != nullptr && r_packed != r_raw)
+							pfree(r_packed);
+						if (r_raw != nullptr)
+							pfree(r_raw);
+					}
+					if (!ok)
 						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 											"numeric return value exceeds 128-bit precision");
 					if (yaap::core::WideIntFitsInt64(w))

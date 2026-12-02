@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 extern "C" {
 #include "nodes/parsenodes.h"
@@ -18,7 +20,9 @@ struct OptimizerPlanBundle {
 	yaap::core::TypeRegistry type_registry;
 	std::unique_ptr<yaap::LogicalOperator> logical_plan;
 	std::unique_ptr<yaap::PhysicalOperator> physical_plan;
-	List *output_targetlist = nullptr;
+	std::vector<uint32_t> relation_oids;
+	std::vector<uint32_t> inval_func_oids;
+	bool requires_leader_only = false;
 };
 
 OptimizerPlanBundle *LookupOptimizerPlanBundle(PlannedStmt *plannedstmt);

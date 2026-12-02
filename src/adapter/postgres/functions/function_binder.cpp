@@ -895,7 +895,8 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 	(void) src_collid;
 
 	if ((src.IsStringLike() && (dst.IsIntegral() || dst.id == LogicalTypeId::BOOLEAN ||
-								dst.IsFloatingPoint() || dst.id == LogicalTypeId::DECIMAL)) ||
+								dst.IsFloatingPoint() || dst.id == LogicalTypeId::DECIMAL) &&
+		 dst.id != LogicalTypeId::TINYINT && dst.id != LogicalTypeId::UINTEGER) ||
 		(((src.IsIntegral() && src.id != LogicalTypeId::TINYINT && src.id != LogicalTypeId::UINTEGER) ||
 		  src.id == LogicalTypeId::BOOLEAN ||
 		  src.IsFloatingPoint() || src.id == LogicalTypeId::DECIMAL) &&

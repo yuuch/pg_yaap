@@ -5,14 +5,11 @@ extern "C" {
 #include "access/htup_details.h"
 #include "access/tupmacs.h"
 #include "fmgr.h"
+#include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
 #include "varatt.h"
 
 extern bool pg_yaap_trace_hooks;
-
-extern Datum int8_numeric(PG_FUNCTION_ARGS);
-extern Datum numeric_mul(PG_FUNCTION_ARGS);
-extern Datum numeric_int8(PG_FUNCTION_ARGS);
 }
 
 #include "core/types.hpp"
@@ -49,6 +46,77 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 	all_targets_fixed_off_ = fixed && (next_t == program_.ntargets);
 }
 
+void
+DecodeNumericToChunkSlot(const char *attptr,
+                         int target_prec,
+                         int target_scale,
+                         int64_t *dst_i64,
+                         uint32_t row_idx,
+                         uint8_t chunk_slot,
+                         DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk)
+{
+	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
+	struct varlena *detoasted = VARATT_IS_EXTENDED(raw_vl)
+		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+		: const_cast<struct varlena *>(raw_vl);
+	struct DetoastGuard {
+		const struct varlena *raw;
+		struct varlena *packed;
+		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+	} guard{raw_vl, detoasted};
+
+	if (VolVecNumericIsSpecial(detoasted))
+		elog(ERROR, "pg_yaap: NaN/Infinity numeric value is not supported");
+
+	const bool allow_wide128 = (target_prec > 18);
+	const Datum unpacked_datum = PointerGetDatum(detoasted);
+	int64_t scaled = 0;
+	if (TryFastNumericToScaledInt64(unpacked_datum, target_scale, &scaled))
+	{
+		if (allow_wide128 && owner_chunk != nullptr && owner_chunk->has_wide128_bit(chunk_slot))
+			owner_chunk->set_wide128(chunk_slot, static_cast<uint16_t>(row_idx), WideIntFromInt64(scaled));
+		else
+			*dst_i64 = scaled;
+		return;
+	}
+
+	NumericWideInt wide_val = 0;
+	bool ok = TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &wide_val);
+	if (!ok)
+	{
+		Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));
+		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+		ok = TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &wide_val);
+		if (r_packed != nullptr && r_packed != r_raw)
+			pfree(r_packed);
+		if (r_raw != nullptr && r_raw != detoasted && r_raw != raw_vl)
+			pfree(r_raw);
+	}
+	if (!ok)
+		elog(ERROR, "pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale);
+
+	if (allow_wide128)
+	{
+		if (owner_chunk != nullptr)
+			owner_chunk->set_wide128(chunk_slot, static_cast<uint16_t>(row_idx), wide_val);
+		else if (WideIntFitsInt64(wide_val))
+			*dst_i64 = static_cast<int64_t>(wide_val);
+		else
+			elog(ERROR, "pg_yaap: wide numeric value requires owning DataChunk slot");
+		return;
+	}
+
+	if (!WideIntFitsInt64(wide_val))
+	{
+		elog(ERROR,
+			 "pg_yaap: numeric value out of range for DECIMAL(%d,%d)",
+			 target_prec > 0 ? target_prec : yaap::core::kDefaultNumericPrecision,
+			 target_scale);
+	}
+	*dst_i64 = static_cast<int64_t>(wide_val);
+}
+
 static inline void
 DecodeDeformTarget(TupleDesc desc,
                    const DeformTarget &t,
@@ -72,7 +140,7 @@ DecodeDeformTarget(TupleDesc desc,
 
 		case DeformDecodeKind::kChar1:
 			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-				static_cast<int32_t>(*reinterpret_cast<const signed char *>(attptr));
+				static_cast<int32_t>(*reinterpret_cast<const uint8_t *>(attptr));
 			break;
 
 		case DeformDecodeKind::kInt32:
@@ -112,23 +180,15 @@ DecodeDeformTarget(TupleDesc desc,
 
 		case DeformDecodeKind::kNumeric:
 		{
-			int target_scale =
-				GetNumericScaleFromTypmod(TupleDescAttr(desc, attnum)->atttypmod);
-			int64_t scaled;
-
-			if (TryFastNumericToScaledInt64(PointerGetDatum(attptr),
-											target_scale, &scaled))
-			{
-				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] = scaled;
-			}
-			else
-			{
-				Datum hundred = DirectFunctionCall1(int8_numeric, Int64GetDatum(100));
-				Datum prod = DirectFunctionCall2(numeric_mul,
-												 PointerGetDatum(attptr), hundred);
-				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
-					DatumGetInt64(DirectFunctionCall1(numeric_int8, prod));
-			}
+			const int32 atttypmod = TupleDescAttr(desc, attnum)->atttypmod;
+			DecodeNumericToChunkSlot(
+				attptr,
+				GetNumericPrecisionFromTypmod(atttypmod),
+				GetNumericScaleFromTypmod(atttypmod),
+				&((int64_t *) bindings.columns_data[t.dst_col])[row_idx],
+				row_idx,
+				t.chunk_slot,
+				bindings.owner_chunk);
 			break;
 		}
 

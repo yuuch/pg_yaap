@@ -279,7 +279,7 @@ static std::unique_ptr<BoundConstantExpression>
 FoldNumericConstantExpression(const Expression *expr)
 {
 	if (const auto *constant = UnwrapTransparentConstant(expr))
-		return std::make_unique<BoundConstantExpression>(constant->value, constant->is_null);
+		return constant->Clone();
 
 	const auto *func = dynamic_cast<const BoundFunctionExpression *>(UnwrapTransparentCastExpr(expr));
 	if (func == nullptr || func->children.size() != 2)
@@ -471,8 +471,10 @@ LowerScanFilterCompare(const BoundFunctionExpression *func,
 		}
 		if (col->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 		{
+			int8_t scale = yaap::core::kDefaultNumericScale;
 			int64_t value = 0;
-			const int8_t scale = static_cast<int8_t>(ExtractNumericTypmodScale(col->typmod));
+			if (ColumnSchemaIsWideNumeric(*col) || !ColumnNumericScale(*col, scale))
+				return false;
 			if (!ScaleNumericConstantToTargetScale(constant, scale, value) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;
@@ -1150,8 +1152,10 @@ LowerJoinFilterCompare(const BoundFunctionExpression *func,
 		}
 		if (col->decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
 		{
+			int8_t scale = yaap::core::kDefaultNumericScale;
 			int64_t value = 0;
-			const int8_t scale = static_cast<int8_t>(ExtractNumericTypmodScale(col->typmod));
+			if (ColumnSchemaIsWideNumeric(*col) || !ColumnNumericScale(*col, scale))
+				return false;
 			if (!ScaleNumericConstantToTargetScale(constant, scale, value) ||
 				!MapComparisonNameToQualOp(func->function_name, step.cmp_op))
 				return false;

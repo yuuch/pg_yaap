@@ -9,6 +9,7 @@ extern "C" {
 }
 
 #include "adapter/postgres/compat/pg_compat.h"
+#include "adapter/postgres/types/pg_numeric_layout.h"
 #include "adapter/postgres/types/type_binder.hpp"
 #include "expression/expression.hpp"
 #include "types/decimal.hpp"
@@ -38,20 +39,7 @@ ComputeStringCapabilities(Oid coll_oid) noexcept
 bool
 TypeBinder::ExtractNumericPrecScale(int32_t typmod, uint8_t &prec, int8_t &scale) noexcept
 {
-	if (typmod < VARHDRSZ)
-	{
-		prec = 0;
-		scale = kDefaultNumericScale;
-		return true;
-	}
-	const uint32_t raw = static_cast<uint32_t>(typmod - VARHDRSZ);
-	const int raw_prec = static_cast<int>((raw >> 16) & 0xFFFF);
-	const int raw_scale = static_cast<int>(((raw & 0x7FF) ^ 1024) - 1024);
-	if (raw_scale < 0 || raw_scale > 18 || raw_prec > 38)
-		return false;
-	prec = static_cast<uint8_t>(std::max(0, raw_prec));
-	scale = static_cast<int8_t>(raw_scale);
-	return true;
+	return PgDecodeNumericTypmod(typmod, prec, scale);
 }
 
 bool
@@ -170,7 +158,7 @@ TypeBinder::TryBindType(uint32_t type_oid,
 					   : ((typlen == 4) ? PhysicalType::INT32 : PhysicalType::INT64));
 				lt = reg.RegisterExternal(
 					"pg." + typname, p, static_cast<uint16_t>(typlen),
-					kCapPassThroughSafe | kCapByteHashEq, kFlagNone,
+					kCapPassThroughSafe, kFlagNone,
 					static_cast<uint32_t>(eff_coll), canonical, peeled_typmod);
 				break;
 			}

@@ -3,6 +3,7 @@ extern "C" {
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_operator.h"
@@ -2297,7 +2298,18 @@ MakeWhenBranch(std::unique_ptr<yaap::Expression> cond,
 }  // namespace
 
 QueryBinder::QueryBinder(TypeRegistry &type_registry, QueryBinder *parent)
-	: type_registry_(type_registry), parent_(parent) {}
+	: type_registry_(type_registry),
+	  parent_(parent),
+	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_) {}
+
+void
+QueryBinder::RecordReferencedRelid(uint32_t relid)
+{
+	if (relid == 0 || referenced_relids_ == nullptr)
+		return;
+	if (std::find(referenced_relids_->begin(), referenced_relids_->end(), relid) == referenced_relids_->end())
+		referenced_relids_->push_back(relid);
+}
 
 ::RangeTblEntry *
 QueryBinder::GetRte(int rtindex)
@@ -2538,7 +2550,7 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			break;
 		case LogicalTypeId::TINYINT:
 			out->has_int64_value = true;
-			out->int64_value = static_cast<int8_t>(DatumGetChar(value));
+			out->int64_value = static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value)));
 			break;
 		case LogicalTypeId::SMALLINT:
 			out->has_int64_value = true;
@@ -2582,12 +2594,22 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			break;
 		case LogicalTypeId::DECIMAL:
 		{
-			const void *ptr = DatumGetPointer(value);
-			if (ptr == nullptr || pg_yaap::VolVecNumericIsSpecial(ptr))
+			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
+			if (raw_vl == nullptr)
+				throw yaap::UnsupportedQueryException("Unsupported query shape: null NUMERIC constant");
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(value) : raw_vl;
+			Datum unpacked_datum = PointerGetDatum(packed_vl);
+			struct PackedCleanup {
+				struct varlena *raw;
+				struct varlena *packed;
+				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
+			} cleanup{raw_vl, packed_vl};
+
+			if (pg_yaap::VolVecNumericIsSpecial(packed_vl))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: special NUMERIC constant");
 			if (tb.canonical_typmod < VARHDRSZ)
 			{
-				const int actual_dscale = pg_yaap::VolVecNumericDscale(ptr);
+				const int actual_dscale = pg_yaap::VolVecNumericDscale(packed_vl);
 				if (actual_dscale < 0 || actual_dscale > 18)
 					throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant scale out of range");
 				lt.scale = static_cast<int8_t>(actual_dscale);
@@ -2595,7 +2617,7 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 				out->return_type = lt;
 			}
 			core::NumericWideInt cw{};
-			if (!pg_yaap::TryFastNumericToScaledWideInt(value, lt.scale, &cw))
+			if (!pg_yaap::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
 			out->has_wide128_value = true;
 			out->wide128_value = cw;
@@ -3660,6 +3682,30 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (rte->rtekind == RTE_RELATION)
 		{
+			struct RelationCloseGuard {
+				Relation rel = nullptr;
+				~RelationCloseGuard()
+				{
+					if (rel != nullptr)
+						relation_close(rel, NoLock);
+				}
+			};
+			if (!OidIsValid(rte->relid))
+				throw yaap::UnsupportedQueryException("Unsupported relation RTE without valid relid");
+
+			RelationCloseGuard rel_guard{relation_open(rte->relid, NoLock)};
+			Relation rel = rel_guard.rel;
+			if (rel == nullptr || rel->rd_rel == nullptr)
+				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
+			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
+				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table or materialized view)");
+			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+				throw yaap::UnsupportedQueryException("Unsupported table access method (requires heap)");
+			/* PG sets rte->inh=true on ordinary tables too; only reject when subclasses/partitions exist. */
+			if (rte->inh && rel->rd_rel->relhassubclass)
+				throw yaap::UnsupportedQueryException("Unsupported inherited or partitioned parent relation");
+			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+
 			yaap::TableIndex table_index = GenerateTableIndex();
 			auto get = std::make_unique<yaap::LogicalGet>(
 				table_index,
@@ -3672,8 +3718,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				const size_t column_count = list_length(rte->eref->colnames);
 				get->output_names.reserve(column_count);
 				get->output_types.reserve(column_count);
-				Relation rel = OidIsValid(rte->relid) ? relation_open(rte->relid, NoLock) : nullptr;
-				TupleDesc tupdesc = rel != nullptr ? RelationGetDescr(rel) : nullptr;
+				TupleDesc tupdesc = RelationGetDescr(rel);
 				for (size_t idx = 0; idx < column_count; ++idx)
 				{
 					Node *cname = static_cast<Node *>(list_nth(rte->eref->colnames, static_cast<int>(idx)));
@@ -3696,8 +3741,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					}
 					get->output_types.push_back(type_info);
 				}
-				if (rel != nullptr)
-					relation_close(rel, NoLock);
 			}
 			get->estimated_cardinality = EstimateBaseCardinality(rte);
 			RegisterOutputBindings(rtref->rtindex, rte, get.get());
@@ -4943,17 +4986,39 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindQuery(::Query *pg_query)
 {
+	if (!pg_query)
+		throw yaap::UnsupportedQueryException("Null Query node");
+	if (pg_query->commandType != CMD_SELECT)
+		throw yaap::UnsupportedQueryException("Only SELECT is supported");
+	if (pg_query->hasRowSecurity)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: row-level security enabled");
+	if (pg_query->rowMarks != NIL)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: FOR UPDATE/SHARE row locking");
+	if (!pg_query->jointree)
+		throw yaap::UnsupportedQueryException("Query missing jointree");
+
+	ListCell *rte_check_lc = nullptr;
+	foreach(rte_check_lc, pg_query->rtable)
+	{
+		auto *rte = static_cast<RangeTblEntry *>(lfirst(rte_check_lc));
+		if (!rte)
+			continue;
+		if (rte->securityQuals != NIL)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: RTE securityQuals present");
+		if (rte->security_barrier)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
+		if (rte->tablesample != nullptr)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE clause");
+		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+	}
+
 	rtable_ = pg_query->rtable;
 	std::vector<::CommonTableExpr *> current_cte_scope;
 	ListCell *cte_lc;
 	foreach(cte_lc, pg_query->cteList)
 		current_cte_scope.push_back(static_cast<CommonTableExpr *>(lfirst(cte_lc)));
 	cte_scopes_.push_back(std::move(current_cte_scope));
-
-	if (pg_query->commandType != CMD_SELECT)
-		throw yaap::UnsupportedQueryException("Only SELECT is supported");
-	if (!pg_query->jointree)
-		throw yaap::UnsupportedQueryException("Query missing jointree");
 
 	std::unique_ptr<yaap::LogicalOperator> plan;
 	if (pg_query->setOperations != nullptr)

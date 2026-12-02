@@ -135,14 +135,6 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 	return root;
 }
 
-TupleDesc
-BuildOptimizerOutputTupleDesc(const OptimizerPlanBundle &bundle)
-{
-	if (bundle.output_targetlist == NIL)
-		return nullptr;
-	return ExecCleanTypeFromTL(bundle.output_targetlist);
-}
-
 namespace optimizer_translator_detail {
 
 bool

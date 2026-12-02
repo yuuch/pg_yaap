@@ -59,12 +59,10 @@ extern "C" bool pg_yaap_trace_hooks;
 
 namespace optimizer_translator_detail {
 
-constexpr int32 kNumericTypmodVarHdrSz = 4;
-
 inline int32
 MakeNumericTypmod(int precision, int scale)
 {
-return ((precision << 16) | (scale & 0x7ff)) + kNumericTypmodVarHdrSz;
+return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
 }
 
 using yaap::BoundAggregateExpression;
@@ -160,6 +158,15 @@ inline bool
 IsTransparentCastExprNode(const BoundFunctionExpression *func)
 {
 	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+		return false;
+	const auto &src = func->children[0]->return_type;
+	const auto &dst = func->return_type;
+	/* PG "char" (TINYINT) casts (i4tochar, chartoi4, text_char, char_text)
+	 * change signedness or octal-escape representation and are never transparent
+	 * across different LogicalTypeIds. */
+	if ((src.id == yaap::core::LogicalTypeId::TINYINT ||
+		 dst.id == yaap::core::LogicalTypeId::TINYINT) &&
+		src.id != dst.id)
 		return false;
 	if (IsTransparentCastFunctionName(func->function_name))
 		return true;

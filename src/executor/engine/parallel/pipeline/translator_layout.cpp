@@ -1,4 +1,5 @@
 #include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "adapter/postgres/types/pg_numeric_layout.h"
 #include "adapter/postgres/types/type_binder.hpp"
 #include "parallel/pipeline/translator_internal.hpp"
 #include "core/data_chunk.hpp"
@@ -23,12 +24,10 @@ namespace pg_yaap {
 namespace pipeline {
 namespace translator_detail {
 
-static constexpr int32 kNumericTypmodVarHdrSz = 4;
-
 static int32
 MakeNumericTypmod(int precision, int scale)
 {
-	return ((precision << 16) | (scale & 0x7ff)) + kNumericTypmodVarHdrSz;
+	return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
 }
 
 Expr *
@@ -101,9 +100,7 @@ LookupRawColumn(const ColumnRef &ref,
 int16_t
 ExtractNumericTypmodScale(int32 typmod)
 {
-	if (typmod < VARHDRSZ)
-		return 0;
-	return static_cast<int16_t>((((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024);
+	return static_cast<int16_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(typmod));
 }
 
 bool
@@ -118,7 +115,7 @@ ColumnNumericScale(const ColumnSchema &col, int8_t &out)
 				out = col.logical_type.scale;
 				return true;
 			}
-			out = col.typmod >= VARHDRSZ ? static_cast<int8_t>(ExtractNumericTypmodScale(col.typmod)) : 2;
+			out = static_cast<int8_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(col.typmod));
 			return true;
 		case ColumnDecodeKind::INT64_INT8:
 		case ColumnDecodeKind::INT32_INT4:

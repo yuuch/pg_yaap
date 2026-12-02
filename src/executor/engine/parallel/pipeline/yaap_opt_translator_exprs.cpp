@@ -655,10 +655,10 @@ private:
 				else if (lt.IsSingleByteChar())
 				{
 					const std::string &bytes = c->has_raw_bytes ? c->raw_bytes : c->value;
-					const uint8_t ch = bytes.empty() ? static_cast<uint8_t>(' ') : static_cast<uint8_t>(bytes[0]);
-					v = (lt.id == LogicalTypeId::TINYINT)
-						? static_cast<int32_t>(static_cast<int8_t>(ch))
-						: static_cast<int32_t>(ch);
+					const uint8_t ch = bytes.empty()
+						? static_cast<uint8_t>(lt.id == LogicalTypeId::TINYINT ? 0 : ' ')
+						: static_cast<uint8_t>(bytes[0]);
+					v = static_cast<int32_t>(ch);
 				}
 				else if (lt.id == LogicalTypeId::BOOLEAN)
 				{
@@ -1137,8 +1137,8 @@ SchemaLogicalType(const ColumnSchema &col)
 			return LogicalType::Bigint();
 		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
 		{
-			const int16_t sc = ExtractNumericTypmodScale(col.typmod);
-			return LogicalType::Decimal(18, sc >= 0 ? static_cast<int8_t>(sc) : DEFAULT_NUMERIC_SCALE);
+			const int sc = yaap::adapter::postgres::PgGetNumericScaleFromTypmod(col.typmod);
+			return LogicalType::Decimal(18, static_cast<int8_t>(sc));
 		}
 		case ColumnDecodeKind::DOUBLE_FLOAT8:
 			return LogicalType::Double();

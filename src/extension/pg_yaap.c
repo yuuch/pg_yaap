@@ -6,15 +6,22 @@
 #include "commands/explain_state.h"
 #include "executor/executor.h"
 #include "jit/jit.h"
+#include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "nodes/extensible.h"
+#include "nodes/readfuncs.h"
 #include "optimizer/planner.h"
 #include "parser/scansup.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "tcop/utility.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/snapmgr.h"
+
+#include <stdlib.h>
+#include <string.h>
 
 #include "adapter/postgres/compat/pg_compat.h"
 #include "adapter/postgres/host_adapter_init.h"
@@ -103,7 +110,7 @@ static void pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count);
 static void pg_yaap_ExecutorFinish(QueryDesc *queryDesc);
 static void pg_yaap_ExecutorEnd(QueryDesc *queryDesc);
-static PlannedStmt *pg_yaap_build_plannedstmt(Query *parse);
+static PlannedStmt *pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id);
 static void pg_yaap_start_optimizer_executor(QueryDesc *queryDesc, int eflags);
 static void pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 									  const char *queryString,
@@ -114,14 +121,197 @@ static void pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 									  DestReceiver *dest,
 									  QueryCompletion *qc);
 
+typedef struct YaapPlanTagNode
+{
+	ExtensibleNode	ext;
+	uint64			plan_id;
+} YaapPlanTagNode;
+
+static void
+yaap_plan_tag_copy(ExtensibleNode *newnode, const ExtensibleNode *oldnode)
+{
+	YaapPlanTagNode *dst = (YaapPlanTagNode *) newnode;
+	const YaapPlanTagNode *src = (const YaapPlanTagNode *) oldnode;
+
+	dst->plan_id = src->plan_id;
+	pg_yaap_retain_optimizer_plan_id(dst->plan_id, CurrentMemoryContext);
+}
+
 static bool
-pg_yaap_optimizer_bundle_has_tupdesc(void *optimizer_bundle)
+yaap_plan_tag_equal(const ExtensibleNode *a, const ExtensibleNode *b)
+{
+	const YaapPlanTagNode *na = (const YaapPlanTagNode *) a;
+	const YaapPlanTagNode *nb = (const YaapPlanTagNode *) b;
+
+	return na->plan_id == nb->plan_id;
+}
+
+static void
+yaap_plan_tag_out(StringInfo str, const ExtensibleNode *node)
+{
+	const YaapPlanTagNode *n = (const YaapPlanTagNode *) node;
+
+	appendStringInfo(str, " :plan_id " UINT64_FORMAT, n->plan_id);
+}
+
+static void
+yaap_plan_tag_read(ExtensibleNode *node)
+{
+	YaapPlanTagNode *n = (YaapPlanTagNode *) node;
+	const char *token;
+	int			length;
+
+	token = pg_strtok(&length);
+	if (token != NULL && length == 8 && strncmp(token, ":plan_id", 8) == 0)
+	{
+		token = pg_strtok(&length);
+		if (token != NULL && length > 0)
+		{
+			char	buf[32];
+			int		copy_len = length < (int) sizeof(buf) - 1 ? length : (int) sizeof(buf) - 1;
+
+			memcpy(buf, token, copy_len);
+			buf[copy_len] = '\0';
+			n->plan_id = (uint64) strtoull(buf, NULL, 10);
+			if (pg_yaap_lookup_optimizer_plan_by_id(n->plan_id) != NULL)
+				pg_yaap_retain_optimizer_plan_id(n->plan_id, CurrentMemoryContext);
+			return;
+		}
+	}
+	n->plan_id = 0;
+}
+
+static const ExtensibleNodeMethods yaap_plan_tag_methods = {
+	.extnodename = "YaapPlanTag",
+	.node_size = sizeof(YaapPlanTagNode),
+	.nodeCopy = yaap_plan_tag_copy,
+	.nodeEqual = yaap_plan_tag_equal,
+	.nodeOut = yaap_plan_tag_out,
+	.nodeRead = yaap_plan_tag_read,
+};
+
+static Node *
+yaap_fail_closed_create_custom_scan_state(CustomScan *cscan)
+{
+	(void) cscan;
+	ereport(ERROR,
+			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+	return NULL;
+}
+
+static const CustomScanMethods yaap_plan_scan_methods = {
+	.CustomName = "YaapPlan",
+	.CreateCustomScanState = yaap_fail_closed_create_custom_scan_state,
+};
+
+static void
+yaap_plan_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
+{
+	(void) node;
+	(void) estate;
+	if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0)
+		ereport(ERROR,
+				(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+}
+
+static TupleTableSlot *
+yaap_plan_exec_custom_scan(CustomScanState *node)
+{
+	(void) node;
+	ereport(ERROR,
+			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+	return NULL;
+}
+
+static void
+yaap_plan_end_custom_scan(CustomScanState *node)
+{
+	(void) node;
+}
+
+static void
+yaap_plan_rescan_custom_scan(CustomScanState *node)
+{
+	(void) node;
+	ereport(ERROR,
+			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+}
+
+static void
+yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *es)
+{
+	CustomScan *cscan;
+	ExtensibleNode *ext;
+	void	   *optimizer_bundle = NULL;
+
+	(void) ancestors;
+	if (node == NULL || es == NULL || node->ss.ps.plan == NULL ||
+		!IsA(node->ss.ps.plan, CustomScan))
+		return;
+
+	cscan = (CustomScan *) node->ss.ps.plan;
+	if (list_length(cscan->custom_private) == 1)
+	{
+		ext = (ExtensibleNode *) linitial(cscan->custom_private);
+		if (ext != NULL && IsA(ext, ExtensibleNode) &&
+			ext->extnodename != NULL &&
+			strcmp(ext->extnodename, "YaapPlanTag") == 0)
+		{
+			optimizer_bundle = pg_yaap_lookup_optimizer_plan_by_id(
+				((const YaapPlanTagNode *) ext)->plan_id);
+		}
+	}
+
+	ExplainPropertyText("Planner", "YAAP optimizer", es);
+	if (optimizer_bundle != NULL)
+	{
+		char *plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
+
+		ExplainPropertyText("YAAP Physical Plan",
+							plan_text != NULL ? plan_text : "<null>",
+							es);
+		if (plan_text != NULL)
+			pfree(plan_text);
+	}
+}
+
+static const CustomExecMethods yaap_plan_exec_methods = {
+	.CustomName = "YaapPlan",
+	.BeginCustomScan = yaap_plan_begin_custom_scan,
+	.ExecCustomScan = yaap_plan_exec_custom_scan,
+	.EndCustomScan = yaap_plan_end_custom_scan,
+	.ReScanCustomScan = yaap_plan_rescan_custom_scan,
+	.ExplainCustomScan = yaap_plan_explain_custom_scan,
+};
+
+uint64
+pg_yaap_extract_plan_id(const PlannedStmt *stmt)
+{
+	CustomScan *cscan;
+	ExtensibleNode *ext;
+
+	if (stmt == NULL || stmt->planTree == NULL || !IsA(stmt->planTree, CustomScan))
+		return 0;
+	cscan = (CustomScan *) stmt->planTree;
+	if (cscan->methods != &yaap_plan_scan_methods ||
+		list_length(cscan->custom_private) != 1)
+		return 0;
+	ext = (ExtensibleNode *) linitial(cscan->custom_private);
+	if (ext == NULL || !IsA(ext, ExtensibleNode) ||
+		ext->extnodename == NULL ||
+		strcmp(ext->extnodename, "YaapPlanTag") != 0)
+		return 0;
+	return ((const YaapPlanTagNode *) ext)->plan_id;
+}
+
+static bool
+pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
 {
 	TupleDesc	tupdesc;
 
-	if (optimizer_bundle == NULL)
+	if (plannedstmt == NULL)
 		return false;
-	tupdesc = pg_yaap_build_optimizer_tupdesc(optimizer_bundle);
+	tupdesc = pg_yaap_build_optimizer_tupdesc(plannedstmt);
 	if (tupdesc == NULL)
 		return false;
 	FreeTupleDesc(tupdesc);
@@ -172,6 +362,8 @@ pg_yaap_plan_node_name(Plan *plan)
 		return "Material";
 	if (IsA(plan, Hash))
 		return "Hash";
+	if (IsA(plan, CustomScan))
+		return "CustomScan";
 	return "Other";
 }
 
@@ -235,6 +427,10 @@ _PG_init(void)
 {
 	pg_yaap_init_host_adapter();
 	pg_yaap_capture_bgworker_library_path();
+	if (GetExtensibleNodeMethods("YaapPlanTag", true) == NULL)
+		RegisterExtensibleNodeMethods(&yaap_plan_tag_methods);
+	if (GetCustomScanMethods("YaapPlan", true) == NULL)
+		RegisterCustomScanMethods(&yaap_plan_scan_methods);
 
 	DefineCustomBoolVariable("pg_yaap.enabled",
 							 "Enable the pg_yaap planner/executor hooks.",
@@ -439,8 +635,10 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
 	{
-		result = pg_yaap_build_plannedstmt(parse);
-		pg_yaap_register_optimizer_plan(result, optimizer_bundle);
+		uint64 plan_id = pg_yaap_register_optimizer_plan_id(
+			optimizer_bundle, CurrentMemoryContext);
+		result = pg_yaap_build_plannedstmt(parse, plan_id);
+		pg_yaap_populate_plannedstmt_deps(result, parse, optimizer_bundle);
 		return result;
 	}
 
@@ -460,18 +658,41 @@ pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 						 DestReceiver *dest,
 						 QueryCompletion *qc)
 {
-	pg_yaap_utility_nesting++;
+	Node *utility_stmt = pstmt != NULL ? pstmt->utilityStmt : NULL;
+	bool is_explain_execute = false;
+	bool skip_nesting;
+
+	if (utility_stmt != NULL && IsA(utility_stmt, ExplainStmt))
+	{
+		Node *equery = ((ExplainStmt *) utility_stmt)->query;
+
+		if (equery != NULL && IsA(equery, ExecuteStmt))
+			is_explain_execute = true;
+		else if (equery != NULL && IsA(equery, Query) &&
+				 ((Query *) equery)->commandType == CMD_UTILITY &&
+				 ((Query *) equery)->utilityStmt != NULL &&
+				 IsA(((Query *) equery)->utilityStmt, ExecuteStmt))
+			is_explain_execute = true;
+	}
+
+	skip_nesting = utility_stmt != NULL &&
+		(IsA(utility_stmt, ExecuteStmt) || is_explain_execute);
+
+	if (!skip_nesting)
+		pg_yaap_utility_nesting++;
 	PG_TRY();
 	{
 		if (prev_ProcessUtility)
 			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-		pg_yaap_utility_nesting--;
+		if (!skip_nesting)
+			pg_yaap_utility_nesting--;
 	}
 	PG_CATCH();
 	{
-		pg_yaap_utility_nesting--;
+		if (!skip_nesting)
+			pg_yaap_utility_nesting--;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -531,10 +752,14 @@ pg_yaap_ExplainOneQuery(Query *query,
 }
 
 static PlannedStmt *
-pg_yaap_build_plannedstmt(Query *parse)
+pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 {
 	PlannedStmt *result = makeNode(PlannedStmt);
-	Result *plan = makeNode(Result);
+	CustomScan *plan = makeNode(CustomScan);
+	YaapPlanTagNode *tag = (YaapPlanTagNode *) newNode(sizeof(YaapPlanTagNode), T_ExtensibleNode);
+
+	tag->ext.extnodename = "YaapPlanTag";
+	tag->plan_id = plan_id;
 
 	result->commandType = parse->commandType;
 	result->queryId = parse->queryId;
@@ -546,19 +771,28 @@ pg_yaap_build_plannedstmt(Query *parse)
 	result->dependsOnRole = false;
 	result->parallelModeNeeded = false;
 	result->jitFlags = pg_yaap_forced_jit_flags();
-	plan->plan.targetlist = copyObject(parse->targetList);
-	plan->plan.qual = NIL;
-	plan->plan.lefttree = NULL;
-	plan->plan.righttree = NULL;
-	plan->plan.initPlan = NIL;
-	plan->plan.extParam = NULL;
-	plan->plan.allParam = NULL;
-	plan->plan.parallel_aware = false;
-	plan->plan.parallel_safe = false;
-	plan->plan.async_capable = false;
-	plan->plan.plan_rows = 1.0;
-	plan->plan.plan_width = list_length(parse->targetList);
-	result->planTree = &plan->plan;
+	plan->scan.scanrelid = 0;
+	plan->scan.plan.targetlist = copyObject(parse->targetList);
+	plan->scan.plan.qual = NIL;
+	plan->scan.plan.lefttree = NULL;
+	plan->scan.plan.righttree = NULL;
+	plan->scan.plan.initPlan = NIL;
+	plan->scan.plan.extParam = NULL;
+	plan->scan.plan.allParam = NULL;
+	plan->scan.plan.parallel_aware = false;
+	plan->scan.plan.parallel_safe = false;
+	plan->scan.plan.async_capable = false;
+	plan->scan.plan.total_cost = 1.0;
+	plan->scan.plan.plan_rows = 1.0;
+	plan->scan.plan.plan_width = list_length(parse->targetList);
+	plan->flags = 0;
+	plan->custom_plans = NIL;
+	plan->custom_exprs = NIL;
+	plan->custom_private = list_make1(tag);
+	plan->custom_scan_tlist = NIL;
+	plan->custom_relids = NULL;
+	plan->methods = &yaap_plan_scan_methods;
+	result->planTree = &plan->scan.plan;
 	result->partPruneInfos = NIL;
 	result->rtable = copyObject(parse->rtable);
 	result->unprunableRelids = NULL;
@@ -613,10 +847,22 @@ pg_yaap_start_optimizer_executor(QueryDesc *queryDesc, int eflags)
 							  true))
 		ereport(ERROR, (errmsg("pg_yaap: permission check failed")));
 
-	queryDesc->tupDesc = pg_yaap_build_optimizer_tupdesc(bundle_ptr);
+	queryDesc->tupDesc = pg_yaap_build_optimizer_tupdesc(queryDesc->plannedstmt);
 	if (queryDesc->tupDesc == NULL)
 		ereport(ERROR, (errmsg("pg_yaap: optimizer output tuple descriptor is null")));
-	queryDesc->planstate = NULL;
+	if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0 &&
+		queryDesc->plannedstmt->planTree != NULL &&
+		IsA(queryDesc->plannedstmt->planTree, CustomScan))
+	{
+		CustomScanState *css = makeNode(CustomScanState);
+
+		css->ss.ps.plan = queryDesc->plannedstmt->planTree;
+		css->ss.ps.state = estate;
+		css->methods = &yaap_plan_exec_methods;
+		queryDesc->planstate = &css->ss.ps;
+	}
+	else
+		queryDesc->planstate = NULL;
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -630,7 +876,7 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	bool optimizer_only = queryDesc != NULL &&
 		queryDesc->plannedstmt != NULL &&
 		optimizer_bundle != NULL &&
-		pg_yaap_optimizer_bundle_has_tupdesc(optimizer_bundle);
+		pg_yaap_optimizer_bundle_has_tupdesc(queryDesc->plannedstmt);
 	Plan *plan = queryDesc != NULL && queryDesc->plannedstmt != NULL ?
 		queryDesc->plannedstmt->planTree : NULL;
 
@@ -642,9 +888,15 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			standard_ExecutorStart(queryDesc, eflags);
 	}
 	else
+	{
+		if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0 &&
+			queryDesc->instrument_options != 0)
+			ereport(ERROR,
+					(errmsg("pg_yaap: EXPLAIN ANALYZE is not supported in optimizer-only mode")));
 		pg_yaap_start_optimizer_executor(queryDesc, eflags);
+	}
 
-	if (!pg_yaap_enabled)
+	if (!pg_yaap_enabled && !optimizer_only)
 		return;
 
 	if (pg_yaap_trace_hooks)
@@ -757,9 +1009,6 @@ pg_yaap_ExecutorEnd(QueryDesc *queryDesc)
 	if (state != NULL)
 		pg_yaap_close_query_state(state);
 	pg_yaap_unregister_state(queryDesc);
-
-	if (queryDesc != NULL && queryDesc->plannedstmt != NULL)
-		pg_yaap_unregister_optimizer_plan(queryDesc->plannedstmt);
 
 	if (optimizer_only)
 		standard_ExecutorEnd(queryDesc);

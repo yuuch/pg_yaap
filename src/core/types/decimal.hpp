@@ -8,7 +8,8 @@
 
 namespace yaap::core {
 
-static constexpr int kDefaultNumericScale = 2;
+static constexpr int kDefaultNumericPrecision = 18;
+static constexpr int kDefaultNumericScale = 3;
 
 enum class VecNumericWidth : uint8_t {
 	None = 0,

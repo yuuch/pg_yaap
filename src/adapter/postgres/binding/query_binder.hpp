@@ -42,8 +42,10 @@ public:
 	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query);
 	yaap::TableIndex GenerateTableIndex();
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
+	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
 
 private:
+	void RecordReferencedRelid(uint32_t relid);
 	std::unique_ptr<yaap::LogicalOperator> BindFromExprList(::List *fromlist);
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
@@ -87,6 +89,8 @@ private:
 	std::vector<::Node *> case_test_arg_stack_;
 	size_t next_table_index_ = 0;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
+	std::vector<uint32_t> owned_referenced_relids_;
+	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
 };
 
 }  // namespace yaap::adapter::postgres

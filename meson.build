@@ -159,7 +159,7 @@ yaap_core_unit_test = executable('yaap_core_unit_test',
   ['tests/yaap_core_unit.cpp'],
   include_directories: include_directories('src/core'),
   link_with: yaap_core,
-  cpp_args: ['-std=c++17', '-O2', '-UNDEBUG'],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
   install: false)
 test('pg_yaap_core_unit', yaap_core_unit_test, timeout: 30)
 
@@ -184,7 +184,7 @@ execution_trace_unit_test = executable('execution_trace_unit_test',
   ['tests/execution_trace_unit.cpp',
    'src/executor/engine/parallel/pipeline/execution_trace.cpp'],
   include_directories: pg_yaap_inc,
-  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
 test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
 
@@ -192,13 +192,13 @@ test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
 pipeline_task_queue_test = executable('pipeline_task_queue_test',
   ['tests/pipeline_task_queue.cpp', 'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
   include_directories: pg_yaap_inc,
-  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server], install: false)
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server], install: false)
 test('pg_yaap_pipeline_task_queue', pipeline_task_queue_test, timeout: 40)
 
 pipeline_error_protocol_test = executable('pipeline_error_protocol_test',
   'tests/pipeline_error_protocol.cpp',
   include_directories: pg_yaap_inc,
-  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
 test('pg_yaap_pipeline_error_protocol', pipeline_error_protocol_test, timeout: 30)
 
@@ -210,7 +210,7 @@ pipeline_event_dag_test = executable('pipeline_event_dag_test',
    'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
   include_directories: pg_yaap_inc,
   link_with: yaap_core,
-  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
 test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
 
@@ -222,7 +222,7 @@ data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
    'src/executor/engine/parallel/pipeline/physical_filter.cpp'],
   include_directories: pg_yaap_inc,
   link_with: yaap_core,
-  cpp_args: ['-O2', '-UNDEBUG', '-I' + pg_includedir_server,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
 test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)
 

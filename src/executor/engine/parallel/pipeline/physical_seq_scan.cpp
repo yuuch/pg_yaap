@@ -570,7 +570,8 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		    !MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
 		used_slots[col.chunk_slot] = true;
-		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len);
+		local.single_pass_deform_program.add_target(
+			(int) col.src_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
 	}
 
 	uint16_t next_target_idx = n_proj;
@@ -616,7 +617,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		if (!MapFilterInputToDeformKind(fi, tupdesc, kind, fixed_len))
 			return false;
 		local.single_pass_deform_program.add_target(
-			(int) fi.attno - 1, (int) next_target_idx, kind, fixed_len);
+			(int) fi.attno - 1, (int) next_target_idx, kind, fixed_len, static_cast<uint8_t>(free_slot));
 		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
 			SeqScanLocalState::SinglePassExtraBinding{
 				static_cast<uint8_t>(free_slot),
@@ -674,7 +675,7 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 			return false;
 		if (!MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len);
+		program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
 	}
 	program.finalize();
 	return true;
@@ -705,7 +706,7 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(input, tupdesc, kind, fixed_len))
 			return false;
-		program.add_target((int) input.attno - 1, (int) input.dst_col, kind, fixed_len);
+		program.add_target((int) input.attno - 1, (int) input.dst_col, kind, fixed_len, input.dst_col);
 	}
 	program.finalize();
 	return true;

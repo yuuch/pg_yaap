@@ -1056,6 +1056,17 @@ ExtractCharFilterConst(const BoundConstantExpression *constant, int32_t &out_val
 {
 	if (constant == nullptr || constant->is_null)
 		return false;
+	if (constant->has_int64_value &&
+		constant->return_type.id == yaap::core::LogicalTypeId::TINYINT)
+	{
+		out_value = static_cast<int32_t>(static_cast<uint8_t>(constant->int64_value));
+		return true;
+	}
+	if (constant->has_raw_bytes && !constant->raw_bytes.empty())
+	{
+		out_value = static_cast<unsigned char>(constant->raw_bytes[0]);
+		return true;
+	}
 	if (constant->value.empty())
 		return false;
 	out_value = static_cast<unsigned char>(constant->value[0]);

@@ -156,7 +156,7 @@ struct LogicalType {
 		return t;
 	}
 
-	static constexpr LogicalType Decimal(uint8_t prec = 18, int8_t sc = 2) noexcept
+	static constexpr LogicalType Decimal(uint8_t prec = 18, int8_t sc = 3) noexcept
 	{
 		LogicalType t;
 		t.id = LogicalTypeId::DECIMAL;

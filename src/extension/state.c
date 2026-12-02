@@ -13,13 +13,13 @@ struct dsm_segment;
 extern bool pg_yaap_trace_hooks;
 
 static bool
-pg_yaap_optimizer_bundle_has_tupdesc(void *optimizer_bundle)
+pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
 {
 	TupleDesc	tupdesc;
 
-	if (optimizer_bundle == NULL)
+	if (plannedstmt == NULL)
 		return false;
-	tupdesc = pg_yaap_build_optimizer_tupdesc(optimizer_bundle);
+	tupdesc = pg_yaap_build_optimizer_tupdesc(plannedstmt);
 	if (tupdesc == NULL)
 		return false;
 	FreeTupleDesc(tupdesc);
@@ -109,7 +109,7 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 
 	if (optimizer_bundle != NULL)
 	{
-		if (!pg_yaap_optimizer_bundle_has_tupdesc(optimizer_bundle))
+		if (!pg_yaap_optimizer_bundle_has_tupdesc(queryDesc->plannedstmt))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: query state admission rejected because optimizer bundle has no output tuple descriptor");

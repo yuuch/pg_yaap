@@ -34,7 +34,4 @@ AnalyzeOptimizerPlanSupport(const OptimizerPlanBundle &bundle);
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);
 
-TupleDesc
-BuildOptimizerOutputTupleDesc(const OptimizerPlanBundle &bundle);
-
 }  // namespace pg_yaap
