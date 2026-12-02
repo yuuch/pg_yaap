@@ -1,8 +1,8 @@
 #include "functions/kernels/builtin_kernels.hpp"
+#include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
 
 #include <cstdint>
-#include <limits>
 #include <string>
 
 namespace yaap::core::kernels {
@@ -62,8 +62,7 @@ inline int
 J2Day(int date) noexcept
 {
 	unsigned int julian = static_cast<unsigned int>(date) + 1;
-	int day = static_cast<int>(julian % 7);
-	return day;
+	return static_cast<int>(julian % 7);
 }
 
 inline int64_t
@@ -148,7 +147,6 @@ DateTruncTimestampVal(int64_t ts, DateTruncUnit unit)
 		--days;
 	if (unit == DateTruncUnit::WEEK)
 	{
-		/* ISO week starts Monday; PostgreSQL epoch 2000-01-01 was Saturday (offset 5). */
 		int64_t dow = (days + 5) % 7;
 		if (dow < 0)
 			dow += 7;
@@ -167,15 +165,6 @@ DateTruncTimestampVal(int64_t ts, DateTruncUnit unit)
 }
 
 inline void
-WriteIntResult(EvalBatchArena &arena, const StepOperand &out, uint16_t row, int64_t val)
-{
-	if (out.bank == BatchVectorBank::INT32)
-		arena.EnsureInt32Slot(out.slot)[row] = static_cast<int32_t>(val);
-	else
-		arena.EnsureInt64Slot(out.slot)[row] = val;
-}
-
-inline void
 EmitIntConstResult(EvalBatchArena &arena, const StepOperand &out, int64_t val, bool is_null)
 {
 	if (out.bank == BatchVectorBank::INT32)
@@ -184,260 +173,261 @@ EmitIntConstResult(EvalBatchArena &arena, const StepOperand &out, int64_t val, b
 		arena.SetInt64Constant(out.slot, val, is_null);
 }
 
-class DateAddSubDaysKernel final : public NativeScalarFunction {
-public:
-	explicit DateAddSubDaysKernel(bool is_sub)
-		: NativeScalarFunction(is_sub ? NativeKernelId::kDateSubDays : NativeKernelId::kDateAddDays,
-							   FunctionProperties{true, true, true, ExecutionPlacement::ANY_WORKER}),
-		  is_sub_(is_sub) {}
+struct DateAddOp {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
+	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) + static_cast<uint32_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "date out of range"); }
+};
 
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
+struct DateSubOp {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
+	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) - static_cast<uint32_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "date out of range"); }
+};
+
+template <typename Op>
+void
+DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &date_op = program.GetArg(step, 0);
+	const StepOperand &days_op = program.GetArg(step, 1);
+	if (date_op.bank == BatchVectorBank::INT32 &&
+		days_op.bank == BatchVectorBank::INT32 &&
+		step.out.bank == BatchVectorBank::INT32)
 	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &date_op = program.GetArg(step, 0);
-		const StepOperand &days_op = program.GetArg(step, 1);
-		const bool d_const = arena.IsConstant(date_op.slot);
-		const bool n_const = arena.IsConstant(days_op.slot);
+		BinaryExecuteChecked<Op, int32_t>(ctx, batch, date_op, days_op, step.out);
+		return;
+	}
 
-		auto eval_scalar = [&](int32_t d, int32_t delta) -> int32_t {
-			int32_t out = 0;
-			const bool ov = is_sub_ ? __builtin_sub_overflow(d, delta, &out)
-									: __builtin_add_overflow(d, delta, &out);
-			if (YAAP_UNLIKELY(ov))
-				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "date out of range");
-			return out;
-		};
+	EvalBatchArena &arena = *batch.arena;
+	const bool d_const = arena.IsConstant(date_op.slot);
+	const bool n_const = arena.IsConstant(days_op.slot);
+	auto eval_scalar = [](int32_t d, int32_t delta) -> int32_t {
+		int32_t out = 0;
+		if (YAAP_UNLIKELY(Op::Overflow(d, delta, &out)))
+			Op::ThrowOverflow();
+		return out;
+	};
 
-		if (ctx.active_rows_override == nullptr && d_const && n_const)
-		{
-			if (arena.ConstantIsNull(date_op.slot) || arena.ConstantIsNull(days_op.slot))
-			{
-				EmitIntConstResult(arena, step.out, 0, true);
-				return;
-			}
-			const int32_t d = static_cast<int32_t>(ReadIntFromOperandRow(arena, date_op, 0));
-			const int32_t delta = static_cast<int32_t>(ReadIntFromOperandRow(arena, days_op, 0));
-			EmitIntConstResult(arena, step.out, static_cast<int64_t>(eval_scalar(d, delta)), false);
-			return;
-		}
-		if (ctx.active_rows_override == nullptr &&
-			((d_const && arena.ConstantIsNull(date_op.slot)) ||
-			 (n_const && arena.ConstantIsNull(days_op.slot))))
+	if (ctx.active_rows_override == nullptr && d_const && n_const)
+	{
+		if (arena.ConstantIsNull(date_op.slot) || arena.ConstantIsNull(days_op.slot))
 		{
 			EmitIntConstResult(arena, step.out, 0, true);
 			return;
 		}
-
-		arena.ClearConstant(step.out.slot);
-		if (step.out.bank == BatchVectorBank::INT64)
-			arena.ClearWide128(step.out.slot);
-		if (!d_const) EnsureMaterializedFlat(arena, date_op);
-		if (!n_const) EnsureMaterializedFlat(arena, days_op);
-
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *d_nulls = d_const ? nullptr : arena.EnsureNullsSlot(date_op.slot);
-		const uint8_t *n_nulls = n_const ? nullptr : arena.EnsureNullsSlot(days_op.slot);
-
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((d_const && arena.ConstantIsNull(date_op.slot)) ||
-				(!d_const && d_nulls[row] != 0) ||
-				(n_const && arena.ConstantIsNull(days_op.slot)) ||
-				(!n_const && n_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int32_t d = static_cast<int32_t>(ReadIntFromOperandRow(arena, date_op, row));
-			const int32_t delta = static_cast<int32_t>(ReadIntFromOperandRow(arena, days_op, row));
-			WriteIntResult(arena, step.out, row, static_cast<int64_t>(eval_scalar(d, delta)));
-			out_nulls[row] = 0;
-		});
+		const int32_t d = static_cast<int32_t>(ReadIntFromOperandRow(arena, date_op, 0));
+		const int32_t delta = static_cast<int32_t>(ReadIntFromOperandRow(arena, days_op, 0));
+		EmitIntConstResult(arena, step.out, static_cast<int64_t>(eval_scalar(d, delta)), false);
+		return;
+	}
+	if (ctx.active_rows_override == nullptr &&
+		((d_const && arena.ConstantIsNull(date_op.slot)) ||
+		 (n_const && arena.ConstantIsNull(days_op.slot))))
+	{
+		EmitIntConstResult(arena, step.out, 0, true);
+		return;
 	}
 
-private:
-	bool is_sub_;
-};
+	arena.ClearConstant(step.out.slot);
+	if (step.out.bank == BatchVectorBank::INT64)
+		arena.ClearWide128(step.out.slot);
+	if (!d_const) EnsureMaterializedFlat(arena, date_op);
+	if (!n_const) EnsureMaterializedFlat(arena, days_op);
 
-class ExtractFieldKernel final : public NativeScalarFunction {
-public:
-	explicit ExtractFieldKernel(bool is_timestamp)
-		: NativeScalarFunction(is_timestamp ? NativeKernelId::kExtractTimestampField
-											: NativeKernelId::kExtractDateField,
-							   FunctionProperties{true, true, false, ExecutionPlacement::ANY_WORKER}),
-		  is_timestamp_(is_timestamp) {}
+	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	const uint8_t *d_nulls = d_const ? nullptr : arena.TryNullsSlot(date_op.slot);
+	const uint8_t *n_nulls = n_const ? nullptr : arena.TryNullsSlot(days_op.slot);
+	const bool d_has = !d_const && ColumnHasNulls(d_nulls, batch.physical_count);
+	const bool n_has = !n_const && ColumnHasNulls(n_nulls, batch.physical_count);
+	const bool dc_null = d_const && arena.ConstantIsNull(date_op.slot);
+	const bool nc_null = n_const && arena.ConstantIsNull(days_op.slot);
+	const int32_t *dp32 = (!d_const && date_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(date_op.slot) : nullptr;
+	const int64_t *dp64 = (!d_const && date_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(date_op.slot) : nullptr;
+	const int32_t *np32 = (!n_const && days_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(days_op.slot) : nullptr;
+	const int64_t *np64 = (!n_const && days_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(days_op.slot) : nullptr;
+	const int32_t dc = (d_const && !dc_null) ? static_cast<int32_t>(ReadIntFromOperandRow(arena, date_op, 0)) : 0;
+	const int32_t nc = (n_const && !nc_null) ? static_cast<int32_t>(ReadIntFromOperandRow(arena, days_op, 0)) : 0;
+	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		const DatetimeField field = static_cast<DatetimeField>(step.op_param);
-		const bool in_const = arena.IsConstant(in_op.slot);
-		const int8_t out_scale = (step.out.type.id == LogicalTypeId::DECIMAL && step.out.type.scale > 0)
-			? step.out.type.scale
-			: 0;
-
-		auto store_val = [&](uint16_t row, int64_t raw_val) {
-			if (out_scale > 0 && step.out.bank == BatchVectorBank::INT64)
-			{
-				NumericWideInt w = WideIntFromInt64(raw_val) * Pow10WideInt(out_scale);
-				StoreWideOrInt64(arena, step.out.slot, row, w);
-			}
-			else if (step.out.bank == BatchVectorBank::DOUBLE)
-			{
-				arena.EnsureDoubleSlot(step.out.slot)[row] = static_cast<double>(raw_val);
-			}
-			else
-			{
-				WriteIntResult(arena, step.out, row, raw_val);
-			}
-		};
-
-		if (ctx.active_rows_override == nullptr && in_const)
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (dc_null || nc_null || (d_has && d_nulls[row] != 0) || (n_has && n_nulls[row] != 0))
 		{
-			if (arena.ConstantIsNull(in_op.slot))
-			{
-				if (step.out.bank == BatchVectorBank::DOUBLE)
-					arena.SetDoubleConstant(step.out.slot, 0.0, true);
-				else
-					EmitIntConstResult(arena, step.out, 0, true);
-				return;
-			}
-			const int64_t in_v = ReadIntFromOperandRow(arena, in_op, 0);
-			const int64_t raw_val = is_timestamp_
-				? ExtractTimestampFieldVal(in_v, field)
-				: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
-			if (out_scale > 0 && step.out.bank == BatchVectorBank::INT64)
-			{
-				NumericWideInt w = WideIntFromInt64(raw_val) * Pow10WideInt(out_scale);
-				if (WideIntFitsInt64(w))
-					arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(w), false);
-				else
-					arena.SetWide128Constant(step.out.slot, w, false);
-			}
-			else if (step.out.bank == BatchVectorBank::DOUBLE)
-			{
-				arena.SetDoubleConstant(step.out.slot, static_cast<double>(raw_val), false);
-			}
-			else
-			{
-				EmitIntConstResult(arena, step.out, raw_val, false);
-			}
+			out_nulls[row] = 1;
 			return;
 		}
+		const int32_t d = d_const ? dc : (dp32 != nullptr ? dp32[row] : static_cast<int32_t>(dp64[row]));
+		const int32_t delta = n_const ? nc : (np32 != nullptr ? np32[row] : static_cast<int32_t>(np64[row]));
+		const int32_t res = eval_scalar(d, delta);
+		if (op32) op32[row] = res; else op64[row] = static_cast<int64_t>(res);
+		out_nulls[row] = 0;
+	});
+}
 
-		arena.ClearConstant(step.out.slot);
-		if (step.out.bank == BatchVectorBank::INT64)
-			arena.ClearWide128(step.out.slot);
-		if (!in_const)
-			EnsureMaterializedFlat(arena, in_op);
+template <bool IsTimestamp>
+void
+ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &in_op = program.GetArg(step, 0);
+	const DatetimeField field = static_cast<DatetimeField>(step.op_param);
+	const bool in_const = arena.IsConstant(in_op.slot);
+	const int8_t out_scale = (step.out.type.id == LogicalTypeId::DECIMAL && step.out.type.scale > 0)
+		? step.out.type.scale
+		: 0;
 
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *in_nulls = in_const ? nullptr : arena.EnsureNullsSlot(in_op.slot);
-
-		if (batch.IsDenseFlat(ctx) && !in_const &&
-			!is_timestamp_ &&
-			(field == DatetimeField::YEAR || field == DatetimeField::MONTH || field == DatetimeField::DAY) &&
-			out_scale == 0 && step.out.bank == BatchVectorBank::INT64 &&
-			in_op.bank == BatchVectorBank::INT32)
+	if (ctx.active_rows_override == nullptr && in_const)
+	{
+		if (arena.ConstantIsNull(in_op.slot))
 		{
-			const uint16_t count = batch.physical_count;
-			PropagateUnaryNulls(out_nulls, in_nulls, count);
-			const int32_t *__restrict d_ptr = arena.EnsureInt32Slot(in_op.slot);
-			int64_t *__restrict out_ptr = arena.EnsureInt64Slot(step.out.slot);
+			if (step.out.bank == BatchVectorBank::DOUBLE)
+				arena.SetDoubleConstant(step.out.slot, 0.0, true);
+			else
+				EmitIntConstResult(arena, step.out, 0, true);
+			return;
+		}
+		const int64_t in_v = ReadIntFromOperandRow(arena, in_op, 0);
+		const int64_t raw_val = IsTimestamp
+			? ExtractTimestampFieldVal(in_v, field)
+			: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
+		if (out_scale > 0 && step.out.bank == BatchVectorBank::INT64)
+		{
+			NumericWideInt w = WideIntFromInt64(raw_val) * Pow10WideInt(out_scale);
+			if (WideIntFitsInt64(w))
+				arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(w), false);
+			else
+				arena.SetWide128Constant(step.out.slot, w, false);
+		}
+		else if (step.out.bank == BatchVectorBank::DOUBLE)
+		{
+			arena.SetDoubleConstant(step.out.slot, static_cast<double>(raw_val), false);
+		}
+		else
+		{
+			EmitIntConstResult(arena, step.out, raw_val, false);
+		}
+		return;
+	}
+
+	arena.ClearConstant(step.out.slot);
+	if (step.out.bank == BatchVectorBank::INT64)
+		arena.ClearWide128(step.out.slot);
+	if (!in_const)
+		EnsureMaterializedFlat(arena, in_op);
+
+	const uint16_t count = batch.physical_count;
+	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	const uint8_t *in_nulls = in_const ? nullptr : arena.TryNullsSlot(in_op.slot);
+	const bool in_has = !in_const && ColumnHasNulls(in_nulls, count);
+	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
+	const int32_t *ip32 = (!in_const && in_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(in_op.slot) : nullptr;
+	const int64_t *ip64 = (!in_const && in_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(in_op.slot) : nullptr;
+	const int64_t ic_val = (in_const && !ic_null) ? ReadIntFromOperandRow(arena, in_op, 0) : 0;
+
+	if (batch.IsDenseFlat(ctx) && !in_const &&
+		!IsTimestamp &&
+		(field == DatetimeField::YEAR || field == DatetimeField::MONTH || field == DatetimeField::DAY) &&
+		out_scale == 0 && step.out.bank == BatchVectorBank::INT64 &&
+		in_op.bank == BatchVectorBank::INT32)
+	{
+		PropagateUnaryNullsKnown(out_nulls, in_nulls, in_has, count);
+		const int32_t *__restrict d_ptr = ip32;
+		int64_t *__restrict out_ptr = arena.EnsureInt64Slot(step.out.slot);
+		if (!in_has)
+		{
+			for (uint16_t row = 0; row < count; ++row)
+				out_ptr[row] = ExtractDateFieldVal(d_ptr[row], field);
+		}
+		else
+		{
 			for (uint16_t row = 0; row < count; ++row)
 			{
 				if (in_nulls[row] == 0)
 					out_ptr[row] = ExtractDateFieldVal(d_ptr[row], field);
 			}
-			return;
 		}
-
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((in_const && arena.ConstantIsNull(in_op.slot)) ||
-				(!in_const && in_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int64_t in_v = ReadIntFromOperandRow(arena, in_op, row);
-			const int64_t raw_val = is_timestamp_
-				? ExtractTimestampFieldVal(in_v, field)
-				: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
-			store_val(row, raw_val);
-			out_nulls[row] = 0;
-		});
+		return;
 	}
 
-private:
-	bool is_timestamp_;
-};
+	double *op_dbl = (step.out.bank == BatchVectorBank::DOUBLE) ? arena.EnsureDoubleSlot(step.out.slot) : nullptr;
+	int32_t *op32 = (step.out.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (step.out.bank == BatchVectorBank::INT64 && out_scale == 0) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+	const NumericWideInt scale_mul = (out_scale > 0) ? Pow10WideInt(out_scale) : WideIntFromInt64(1);
 
-class DateTruncTimestampKernel final : public NativeScalarFunction {
-public:
-	DateTruncTimestampKernel()
-		: NativeScalarFunction(NativeKernelId::kDateTruncTimestamp,
-							   FunctionProperties{true, true, false, ExecutionPlacement::ANY_WORKER}) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		const DateTruncUnit unit = static_cast<DateTruncUnit>(step.op_param);
-		const bool in_const = arena.IsConstant(in_op.slot);
-
-		if (ctx.active_rows_override == nullptr && in_const)
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (ic_null || (in_has && in_nulls[row] != 0))
 		{
-			if (arena.ConstantIsNull(in_op.slot))
-			{
-				arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const int64_t ts = ReadIntFromOperandRow(arena, in_op, 0);
-			arena.SetInt64Constant(step.out.slot, DateTruncTimestampVal(ts, unit), false);
+			out_nulls[row] = 1;
 			return;
 		}
+		const int64_t in_v = in_const ? ic_val : (ip32 != nullptr ? static_cast<int64_t>(ip32[row]) : ip64[row]);
+		const int64_t raw_val = IsTimestamp
+			? ExtractTimestampFieldVal(in_v, field)
+			: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
+		if (out_scale > 0 && step.out.bank == BatchVectorBank::INT64)
+			StoreWideOrInt64(arena, step.out.slot, row, WideIntFromInt64(raw_val) * scale_mul);
+		else if (op_dbl != nullptr)
+			op_dbl[row] = static_cast<double>(raw_val);
+		else if (op32 != nullptr)
+			op32[row] = static_cast<int32_t>(raw_val);
+		else
+			op64[row] = raw_val;
+		out_nulls[row] = 0;
+	});
+}
 
-		arena.ClearConstant(step.out.slot);
-		arena.ClearWide128(step.out.slot);
-		if (!in_const)
-			EnsureMaterializedFlat(arena, in_op);
+void
+DateTruncTimestampFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &in_op = program.GetArg(step, 0);
+	const DateTruncUnit unit = static_cast<DateTruncUnit>(step.op_param);
+	const InputView<int64_t> in = ExtractInputView<int64_t>(arena, in_op, batch.physical_count);
 
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *in_nulls = in_const ? nullptr : arena.EnsureNullsSlot(in_op.slot);
-
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((in_const && arena.ConstantIsNull(in_op.slot)) ||
-				(!in_const && in_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int64_t ts = ReadIntFromOperandRow(arena, in_op, row);
-			arena.EnsureInt64Slot(step.out.slot)[row] = DateTruncTimestampVal(ts, unit);
-			out_nulls[row] = 0;
-		});
+	if (ctx.active_rows_override == nullptr && in.is_const)
+	{
+		if (in.is_const_null)
+		{
+			arena.SetInt64Constant(step.out.slot, 0, true);
+			return;
+		}
+		arena.SetInt64Constant(step.out.slot, DateTruncTimestampVal(in.const_val, unit), false);
+		return;
 	}
-};
+
+	OutputView<int64_t> out = PrepareOutputView<int64_t>(arena, step.out);
+	const int64_t *ip = in.data;
+	const uint8_t *in_n = in.nulls;
+	int64_t *op = out.data;
+	uint8_t *on = out.nulls;
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (in.is_const_null || (in.has_nulls && in_n[row] != 0))
+		{
+			on[row] = 1;
+			return;
+		}
+		op[row] = DateTruncTimestampVal(in.is_const ? in.const_val : ip[row], unit);
+		on[row] = 0;
+	});
+}
 
 }  // namespace
 
 void
 RegisterDatetimeKernels(FunctionRegistry &reg)
 {
-	reg.RegisterKernel(std::make_unique<DateAddSubDaysKernel>(false));
-	reg.RegisterKernel(std::make_unique<DateAddSubDaysKernel>(true));
-	reg.RegisterKernel(std::make_unique<ExtractFieldKernel>(false));
-	reg.RegisterKernel(std::make_unique<ExtractFieldKernel>(true));
-	reg.RegisterKernel(std::make_unique<DateTruncTimestampKernel>());
+	static constexpr FunctionProperties kPureThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
+
+	reg.RegisterKernel(NativeKernelId::kDateAddDays, DateAddSubDaysFn<DateAddOp>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDateSubDays, DateAddSubDaysFn<DateSubOp>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kExtractDateField, ExtractFieldFn<false>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kExtractTimestampField, ExtractFieldFn<true>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDateTruncTimestamp, DateTruncTimestampFn, kPureNoThrow);
 }
 
 }  // namespace yaap::core::kernels

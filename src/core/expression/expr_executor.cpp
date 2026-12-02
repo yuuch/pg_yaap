@@ -82,7 +82,7 @@ void
 ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 {
 	ClearResolvedBindings();
-	resolved_funcs.resize(func_bindings.size(), nullptr);
+	resolved_funcs.resize(func_bindings.size(), ResolvedFuncTarget{});
 	const FunctionRegistry &reg = FunctionRegistry::Instance();
 
 	for (size_t i = 0; i < func_bindings.size(); ++i)
@@ -90,12 +90,12 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 		const SerializedFunctionBinding &b = func_bindings[i];
 		if (b.provider == FunctionProviderKind::NATIVE)
 		{
-			const ScalarFunction *fn = reg.ResolveKernel(b.native_kernel_id);
-			if (fn == nullptr)
+			const NativeKernelMeta *meta = reg.ResolveKernel(b.native_kernel_id);
+			if (meta == nullptr || meta->fn == nullptr)
 				throw CoreEvalError(CoreErrorCode::INTERNAL,
 									"missing native kernel id " +
 										std::to_string(static_cast<unsigned>(b.native_kernel_id)));
-			resolved_funcs[i] = fn;
+			resolved_funcs[i].native_fn = meta->fn;
 		}
 		else
 		{
@@ -122,7 +122,7 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 			if (!host_fn)
 				throw CoreEvalError(CoreErrorCode::INTERNAL,
 									"HostRuntimeBridge failed to rebind host function " + sig.name);
-			resolved_funcs[i] = host_fn.get();
+			resolved_funcs[i].host_fn = host_fn.get();
 			owned_host_funcs.push_back(std::move(host_fn));
 		}
 	}
@@ -682,10 +682,15 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CALL_SCALAR:
 			{
-				if (step.func_binding_idx >= program.resolved_funcs.size() ||
-					program.resolved_funcs[step.func_binding_idx] == nullptr)
+				if (step.func_binding_idx >= program.resolved_funcs.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
-				program.resolved_funcs[step.func_binding_idx]->Execute(ctx, batch, step, program);
+				const ResolvedFuncTarget &target = program.resolved_funcs[step.func_binding_idx];
+				if (target.native_fn != nullptr)
+					target.native_fn(ctx, batch, step, program);
+				else if (target.host_fn != nullptr)
+					target.host_fn->Execute(ctx, batch, step, program);
+				else
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
 				break;
 			}
 

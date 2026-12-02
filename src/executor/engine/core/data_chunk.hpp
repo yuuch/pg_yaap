@@ -2,12 +2,7 @@
 
 #include "core/types.hpp"
 #include "core/memory.hpp"
-
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#elif defined(__SSE2__)
-#include <emmintrin.h>
-#endif
+#include "util/bitmask_util.hpp"
 
 namespace pg_yaap
 {
@@ -18,118 +13,22 @@ static constexpr uint16_t kDataChunkMaxSlots = 192;
 
 namespace detail {
 
-#if defined(__aarch64__)
-static inline uint16_t
-SimdMoveMaskNonZeroU8x16(const uint8_t *bytes)
-{
-	alignas(16) static constexpr uint8_t kBitWeights[16] = {
-		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-		1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-	};
-	const uint8x16_t v = vld1q_u8(bytes);
-	const uint8x16_t nz = vcgtq_u8(v, vdupq_n_u8(0));
-	const uint8x16_t weighted = vandq_u8(nz, vld1q_u8(kBitWeights));
-	const uint8x16_t p1 = vpaddq_u8(weighted, weighted);
-	const uint8x16_t p2 = vpaddq_u8(p1, p1);
-	const uint8x16_t p3 = vpaddq_u8(p2, p2);
-	return vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
-}
-#elif defined(__SSE2__)
-static inline uint16_t
-SimdMoveMaskNonZeroU8x16(const uint8_t *bytes)
-{
-	const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes));
-	const __m128i eqz = _mm_cmpeq_epi8(v, _mm_setzero_si128());
-	return static_cast<uint16_t>((~_mm_movemask_epi8(eqz)) & 0xFFFF);
-}
-#endif
-
 static inline uint8_t
-SwarPackNonZeroBytes8(uint64_t raw)
+SwarPackNonZeroBytes8(uint64_t raw) noexcept
 {
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-	if (raw == 0)
-		return 0;
-	const uint64_t lo7 = raw & UINT64CONST(0x7F7F7F7F7F7F7F7F);
-	const uint64_t nz_msb =
-		((lo7 + UINT64CONST(0x7F7F7F7F7F7F7F7F)) | raw) & UINT64CONST(0x8080808080808080);
-	const uint64_t chunk01 = nz_msb >> 7;
-	return static_cast<uint8_t>((chunk01 * UINT64CONST(0x0102040810204080)) >> 56);
-#else
-	uint8_t mask = 0;
-	const uint8_t *p = reinterpret_cast<const uint8_t *>(&raw);
-	for (uint8_t i = 0; i < 8; ++i)
-		if (p[i] != 0)
-			mask |= static_cast<uint8_t>(1u << i);
-	return mask;
-#endif
+	return ::yaap::core::bitmask_util::SwarPackNonZeroBytes8(raw);
 }
 
 static inline uint64_t
-PackNonZeroBytes64(const uint8_t *bytes, uint16_t limit)
+PackNonZeroBytes64(const uint8_t *bytes, uint16_t limit) noexcept
 {
-	if (limit == 64u)
-	{
-#if defined(__aarch64__)
-		const uint8x16_t v0 = vld1q_u8(bytes + 0);
-		const uint8x16_t v1 = vld1q_u8(bytes + 16);
-		const uint8x16_t v2 = vld1q_u8(bytes + 32);
-		const uint8x16_t v3 = vld1q_u8(bytes + 48);
-		const uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
-		if (vmaxvq_u8(any) == 0)
-			return 0;
-		return static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 0)) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 16)) << 16) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 32)) << 32) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 48)) << 48);
-#elif defined(__SSE2__)
-		const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 0));
-		const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 16));
-		const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 32));
-		const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bytes + 48));
-		const __m128i any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
-		if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF)
-			return 0;
-		return static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 0)) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 16)) << 16) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 32)) << 32) |
-			(static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + 48)) << 48);
-#endif
-	}
-
-	uint64_t mask = 0;
-	uint16_t bit = 0;
-#if defined(__aarch64__) || defined(__SSE2__)
-	for (; bit + 16u <= limit; bit += 16u)
-		mask |= static_cast<uint64_t>(SimdMoveMaskNonZeroU8x16(bytes + bit)) << bit;
-#endif
-	for (; bit + 8u <= limit; bit += 8u)
-	{
-		uint64_t chunk8 = 0;
-		std::memcpy(&chunk8, bytes + bit, sizeof(chunk8));
-		mask |= static_cast<uint64_t>(SwarPackNonZeroBytes8(chunk8)) << bit;
-	}
-	for (; bit < limit; ++bit)
-	{
-		if (bytes[bit] != 0)
-			mask |= (uint64_t{1} << bit);
-	}
-	return mask;
+	return ::yaap::core::bitmask_util::PackNonZeroBytes64(bytes, limit);
 }
 
 static inline void
-UnpackMask8ToBytes(uint8_t mask8, uint8_t *dst)
+UnpackMask8ToBytes(uint8_t mask8, uint8_t *dst) noexcept
 {
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-	const uint64_t bcast = static_cast<uint64_t>(mask8) * UINT64CONST(0x0101010101010101);
-	const uint64_t iso = bcast & UINT64CONST(0x8040201008040201);
-	const uint64_t out8 =
-		((iso + UINT64CONST(0x7F7F7F7F7F7F7F7F)) & UINT64CONST(0x8080808080808080)) >> 7;
-	std::memcpy(dst, &out8, sizeof(out8));
-#else
-	for (uint8_t i = 0; i < 8; ++i)
-		dst[i] = (mask8 >> i) & 1u;
-#endif
+	::yaap::core::bitmask_util::UnpackMask8ToBytes(mask8, dst);
 }
 
 } // namespace detail

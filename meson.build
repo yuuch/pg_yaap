@@ -163,6 +163,13 @@ yaap_core_unit_test = executable('yaap_core_unit_test',
   install: false)
 test('pg_yaap_core_unit', yaap_core_unit_test, timeout: 30)
 
+yaap_kernel_bench = executable('yaap_kernel_bench',
+  ['tests/yaap_kernel_bench.cpp'],
+  include_directories: include_directories('src/core'),
+  link_with: yaap_core,
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+
 install_data(
   [
     'pg_yaap.control',

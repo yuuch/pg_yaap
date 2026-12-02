@@ -1,4 +1,6 @@
 #include "parallel/pipeline/filter_eval.hpp"
+#include "functions/kernels/binary_executor.hpp"
+#include "functions/kernels/like_match.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -12,19 +14,6 @@ namespace pg_yaap {
 namespace pipeline {
 
 namespace {
-
-static inline const char *
-FindSubstringFast(const char *haystack, uint32_t hlen, const char *needle, uint32_t nlen)
-{
-	if (nlen == 0)
-		return haystack;
-	if (nlen > hlen)
-		return nullptr;
-	if (nlen == 1)
-		return static_cast<const char *>(
-			std::memchr(haystack, static_cast<unsigned char>(needle[0]), hlen));
-	return static_cast<const char *>(::memmem(haystack, hlen, needle, nlen));
-}
 
 static inline const char *
 ResolveFilterConstString(const FilterStep &step, const char *string_consts)
@@ -56,21 +45,6 @@ TailWordMask(uint16_t n)
 
 static inline bool
 CompareValuesInt32(int32_t l, int32_t r, QualOp op)
-{
-	switch (op)
-	{
-		case QualOp::LE: return l <= r;
-		case QualOp::LT: return l <  r;
-		case QualOp::EQ: return l == r;
-		case QualOp::GE: return l >= r;
-		case QualOp::GT: return l >  r;
-		case QualOp::NE: return l != r;
-	}
-	return false;
-}
-
-static inline bool
-CompareValuesInt64(int64_t l, int64_t r, QualOp op)
 {
 	switch (op)
 	{
@@ -183,167 +157,38 @@ InputIsDirectFlatInt32(const PipelineChunk &chunk, const ResolvedInputBinding &b
 
 template <QualOp Op, typename T>
 static inline uint64_t
-EvalSimdCmpConstWord(const T *__restrict data, T rhs, uint16_t limit)
+EvalSimdCmpConstWord(const T *__restrict data, T rhs, uint16_t limit) noexcept
 {
-#if defined(__aarch64__)
-	if (limit == 64u)
-	{
-		alignas(16) static constexpr uint8_t kBitWeights[16] = {
-			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-		};
-		const uint8x16_t weights = vld1q_u8(kBitWeights);
-		auto pack16 = [&](uint8x16_t m) -> uint64_t {
-			const uint8x16_t w = vandq_u8(m, weights);
-			const uint8x16_t p1 = vpaddq_u8(w, w);
-			const uint8x16_t p2 = vpaddq_u8(p1, p1);
-			const uint8x16_t p3 = vpaddq_u8(p2, p2);
-			return static_cast<uint64_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0));
-		};
-		if constexpr (sizeof(T) == 4)
-		{
-			const int32x4_t vr = vdupq_n_s32(static_cast<int32_t>(rhs));
-			auto cmp4 = [&](const int32_t *p) -> uint32x4_t {
-				const int32x4_t vl = vld1q_s32(p);
-				if constexpr (Op == QualOp::LE) return vcleq_s32(vl, vr);
-				if constexpr (Op == QualOp::LT) return vcltq_s32(vl, vr);
-				if constexpr (Op == QualOp::EQ) return vceqq_s32(vl, vr);
-				if constexpr (Op == QualOp::GE) return vcgeq_s32(vl, vr);
-				if constexpr (Op == QualOp::GT) return vcgtq_s32(vl, vr);
-				return vmvnq_u32(vceqq_s32(vl, vr));
-			};
-			auto group16 = [&](const int32_t *p) -> uint64_t {
-				const uint16x8_t n0 = vcombine_u16(vqmovn_u32(cmp4(p + 0)), vqmovn_u32(cmp4(p + 4)));
-				const uint16x8_t n1 = vcombine_u16(vqmovn_u32(cmp4(p + 8)), vqmovn_u32(cmp4(p + 12)));
-				const uint8x16_t b = vcombine_u8(vqmovn_u16(n0), vqmovn_u16(n1));
-				return pack16(b);
-			};
-			return group16(reinterpret_cast<const int32_t *>(data + 0)) |
-				(group16(reinterpret_cast<const int32_t *>(data + 16)) << 16) |
-				(group16(reinterpret_cast<const int32_t *>(data + 32)) << 32) |
-				(group16(reinterpret_cast<const int32_t *>(data + 48)) << 48);
-		}
-		else
-		{
-			const int64x2_t vr = vdupq_n_s64(static_cast<int64_t>(rhs));
-			auto cmp2 = [&](const int64_t *p) -> uint64x2_t {
-				const int64x2_t vl = vld1q_s64(p);
-				if constexpr (Op == QualOp::LE) return vcleq_s64(vl, vr);
-				if constexpr (Op == QualOp::LT) return vcltq_s64(vl, vr);
-				if constexpr (Op == QualOp::EQ) return vceqq_s64(vl, vr);
-				if constexpr (Op == QualOp::GE) return vcgeq_s64(vl, vr);
-				if constexpr (Op == QualOp::GT) return vcgtq_s64(vl, vr);
-				return vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(vl, vr))));
-			};
-			auto group16 = [&](const int64_t *p) -> uint64_t {
-				const uint32x4_t q0 = vcombine_u32(vmovn_u64(cmp2(p + 0)), vmovn_u64(cmp2(p + 2)));
-				const uint32x4_t q1 = vcombine_u32(vmovn_u64(cmp2(p + 4)), vmovn_u64(cmp2(p + 6)));
-				const uint32x4_t q2 = vcombine_u32(vmovn_u64(cmp2(p + 8)), vmovn_u64(cmp2(p + 10)));
-				const uint32x4_t q3 = vcombine_u32(vmovn_u64(cmp2(p + 12)), vmovn_u64(cmp2(p + 14)));
-				const uint16x8_t h0 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
-				const uint16x8_t h1 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
-				return pack16(vcombine_u8(vmovn_u16(h0), vmovn_u16(h1)));
-			};
-			return group16(reinterpret_cast<const int64_t *>(data + 0)) |
-				(group16(reinterpret_cast<const int64_t *>(data + 16)) << 16) |
-				(group16(reinterpret_cast<const int64_t *>(data + 32)) << 32) |
-				(group16(reinterpret_cast<const int64_t *>(data + 48)) << 48);
-		}
-	}
-#endif
-	uint8_t cmp_bytes[64];
-	for (uint16_t bit = 0; bit < limit; ++bit)
-	{
-		if constexpr (sizeof(T) == 4)
-			cmp_bytes[bit] = CompareValuesInt32(static_cast<int32_t>(data[bit]), static_cast<int32_t>(rhs), Op) ? 1u : 0u;
-		else
-			cmp_bytes[bit] = CompareValuesInt64(static_cast<int64_t>(data[bit]), static_cast<int64_t>(rhs), Op) ? 1u : 0u;
-	}
-	return ::pg_yaap::detail::PackNonZeroBytes64(cmp_bytes, limit);
+	if constexpr (Op == QualOp::EQ)
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::EqOp, T>(data, rhs, limit);
+	else if constexpr (Op == QualOp::NE)
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::NeOp, T>(data, rhs, limit);
+	else if constexpr (Op == QualOp::LT)
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::LtOp, T>(data, rhs, limit);
+	else if constexpr (Op == QualOp::LE)
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::LeOp, T>(data, rhs, limit);
+	else if constexpr (Op == QualOp::GT)
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::GtOp, T>(data, rhs, limit);
+	else
+		return ::yaap::core::kernels::CompareConstToMask64<::yaap::core::kernels::GeOp, T>(data, rhs, limit);
 }
 
 template <QualOp Op, typename T>
 static inline uint64_t
-EvalSimdCmpVarWord(const T *__restrict lcol, const T *__restrict rcol, uint16_t limit)
+EvalSimdCmpVarWord(const T *__restrict lcol, const T *__restrict rcol, uint16_t limit) noexcept
 {
-#if defined(__aarch64__)
-	if (limit == 64u)
-	{
-		alignas(16) static constexpr uint8_t kBitWeights[16] = {
-			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-			1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
-		};
-		const uint8x16_t weights = vld1q_u8(kBitWeights);
-		auto pack16 = [&](uint8x16_t m) -> uint64_t {
-			const uint8x16_t w = vandq_u8(m, weights);
-			const uint8x16_t p1 = vpaddq_u8(w, w);
-			const uint8x16_t p2 = vpaddq_u8(p1, p1);
-			const uint8x16_t p3 = vpaddq_u8(p2, p2);
-			return static_cast<uint64_t>(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0));
-		};
-		if constexpr (sizeof(T) == 4)
-		{
-			auto cmp4 = [&](const int32_t *lp, const int32_t *rp) -> uint32x4_t {
-				const int32x4_t vl = vld1q_s32(lp);
-				const int32x4_t vr = vld1q_s32(rp);
-				if constexpr (Op == QualOp::LE) return vcleq_s32(vl, vr);
-				if constexpr (Op == QualOp::LT) return vcltq_s32(vl, vr);
-				if constexpr (Op == QualOp::EQ) return vceqq_s32(vl, vr);
-				if constexpr (Op == QualOp::GE) return vcgeq_s32(vl, vr);
-				if constexpr (Op == QualOp::GT) return vcgtq_s32(vl, vr);
-				return vmvnq_u32(vceqq_s32(vl, vr));
-			};
-			auto group16 = [&](const int32_t *lp, const int32_t *rp) -> uint64_t {
-				const uint16x8_t n0 = vcombine_u16(vqmovn_u32(cmp4(lp + 0, rp + 0)), vqmovn_u32(cmp4(lp + 4, rp + 4)));
-				const uint16x8_t n1 = vcombine_u16(vqmovn_u32(cmp4(lp + 8, rp + 8)), vqmovn_u32(cmp4(lp + 12, rp + 12)));
-				return pack16(vcombine_u8(vqmovn_u16(n0), vqmovn_u16(n1)));
-			};
-			const auto *lp = reinterpret_cast<const int32_t *>(lcol);
-			const auto *rp = reinterpret_cast<const int32_t *>(rcol);
-			return group16(lp + 0, rp + 0) |
-				(group16(lp + 16, rp + 16) << 16) |
-				(group16(lp + 32, rp + 32) << 32) |
-				(group16(lp + 48, rp + 48) << 48);
-		}
-		else
-		{
-			auto cmp2 = [&](const int64_t *lp, const int64_t *rp) -> uint64x2_t {
-				const int64x2_t vl = vld1q_s64(lp);
-				const int64x2_t vr = vld1q_s64(rp);
-				if constexpr (Op == QualOp::LE) return vcleq_s64(vl, vr);
-				if constexpr (Op == QualOp::LT) return vcltq_s64(vl, vr);
-				if constexpr (Op == QualOp::EQ) return vceqq_s64(vl, vr);
-				if constexpr (Op == QualOp::GE) return vcgeq_s64(vl, vr);
-				if constexpr (Op == QualOp::GT) return vcgtq_s64(vl, vr);
-				return vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(vl, vr))));
-			};
-			auto group16 = [&](const int64_t *lp, const int64_t *rp) -> uint64_t {
-				const uint32x4_t q0 = vcombine_u32(vmovn_u64(cmp2(lp + 0, rp + 0)), vmovn_u64(cmp2(lp + 2, rp + 2)));
-				const uint32x4_t q1 = vcombine_u32(vmovn_u64(cmp2(lp + 4, rp + 4)), vmovn_u64(cmp2(lp + 6, rp + 6)));
-				const uint32x4_t q2 = vcombine_u32(vmovn_u64(cmp2(lp + 8, rp + 8)), vmovn_u64(cmp2(lp + 10, rp + 10)));
-				const uint32x4_t q3 = vcombine_u32(vmovn_u64(cmp2(lp + 12, rp + 12)), vmovn_u64(cmp2(lp + 14, rp + 14)));
-				const uint16x8_t h0 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
-				const uint16x8_t h1 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
-				return pack16(vcombine_u8(vmovn_u16(h0), vmovn_u16(h1)));
-			};
-			const auto *lp = reinterpret_cast<const int64_t *>(lcol);
-			const auto *rp = reinterpret_cast<const int64_t *>(rcol);
-			return group16(lp + 0, rp + 0) |
-				(group16(lp + 16, rp + 16) << 16) |
-				(group16(lp + 32, rp + 32) << 32) |
-				(group16(lp + 48, rp + 48) << 48);
-		}
-	}
-#endif
-	uint8_t cmp_bytes[64];
-	for (uint16_t bit = 0; bit < limit; ++bit)
-	{
-		if constexpr (sizeof(T) == 4)
-			cmp_bytes[bit] = CompareValuesInt32(static_cast<int32_t>(lcol[bit]), static_cast<int32_t>(rcol[bit]), Op) ? 1u : 0u;
-		else
-			cmp_bytes[bit] = CompareValuesInt64(static_cast<int64_t>(lcol[bit]), static_cast<int64_t>(rcol[bit]), Op) ? 1u : 0u;
-	}
-	return ::pg_yaap::detail::PackNonZeroBytes64(cmp_bytes, limit);
+	if constexpr (Op == QualOp::EQ)
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::EqOp, T>(lcol, rcol, limit);
+	else if constexpr (Op == QualOp::NE)
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::NeOp, T>(lcol, rcol, limit);
+	else if constexpr (Op == QualOp::LT)
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::LtOp, T>(lcol, rcol, limit);
+	else if constexpr (Op == QualOp::LE)
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::LeOp, T>(lcol, rcol, limit);
+	else if constexpr (Op == QualOp::GT)
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::GtOp, T>(lcol, rcol, limit);
+	else
+		return ::yaap::core::kernels::CompareVarToMask64<::yaap::core::kernels::GeOp, T>(lcol, rcol, limit);
 }
 
 template <QualOp Op, typename T>
@@ -766,7 +611,7 @@ EvalFilterStepVector(const FilterStep &step,
 					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
 					const char *lhs = chunk.get_string_ptr(lb.slot, row);
 					if (rhs != nullptr && lhs != nullptr &&
-					    FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr)
+					    ::yaap::core::kernels::FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr)
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -778,39 +623,9 @@ EvalFilterStepVector(const FilterStep &step,
 		{
 			const ResolvedInputBinding lb = ResolveInputBinding(inputs, n_inputs, slot_mode, step.left_idx);
 			const char *rhs = ResolveFilterConstString(step, string_consts);
-			struct SqlLikeToken {
-				uint32_t off;
-				uint32_t len;
-			};
-			SqlLikeToken tokens[16];
-			uint16_t n_tokens = 0;
-			bool can_fast_tokens = (rhs != nullptr && step.const_len > 0 &&
-				std::memchr(rhs, '_', step.const_len) == nullptr &&
-				std::memchr(rhs, '\\', step.const_len) == nullptr);
-			const bool anchored_start = can_fast_tokens && rhs[0] != '%';
-			const bool anchored_end = can_fast_tokens && rhs[step.const_len - 1] != '%';
-			uint32_t min_len = 0;
-			if (can_fast_tokens)
-			{
-				uint32_t tok_start = 0;
-				for (uint32_t i = 0; i <= step.const_len; ++i)
-				{
-					if (i < step.const_len && rhs[i] != '%')
-						continue;
-					const uint32_t len = i - tok_start;
-					if (len > 0)
-					{
-						if (n_tokens >= 16)
-						{
-							can_fast_tokens = false;
-							break;
-						}
-						tokens[n_tokens++] = SqlLikeToken{tok_start, len};
-						min_len += len;
-					}
-					tok_start = i + 1;
-				}
-			}
+			::yaap::core::kernels::CompiledSqlLikePattern compiled;
+			if (rhs != nullptr)
+				compiled.Init(rhs, step.const_len, false);
 			for (uint16_t w = 0; w < nwords; ++w)
 			{
 				const uint16_t base = static_cast<uint16_t>(w * 64u);
@@ -824,53 +639,7 @@ EvalFilterStepVector(const FilterStep &step,
 					v_word |= (uint64_t{1} << bit);
 					const VecStringRef ref = chunk.get_string_ref(lb.slot, row);
 					const char *lhs = chunk.get_string_ptr(lb.slot, row);
-					bool pass = false;
-					if (!can_fast_tokens)
-					{
-						pass = MatchSqlPercentLike(lhs, ref.len, rhs, step.const_len);
-					}
-					else if (lhs != nullptr && ref.len >= min_len)
-					{
-						if (n_tokens == 0)
-						{
-							pass = true;
-						}
-						else if (anchored_end &&
-						         std::memcmp(lhs + ref.len - tokens[n_tokens - 1].len,
-						                     rhs + tokens[n_tokens - 1].off,
-						                     tokens[n_tokens - 1].len) != 0)
-						{
-							pass = false;
-						}
-						else
-						{
-							uint32_t pos = 0;
-							pass = true;
-							uint16_t ti = 0;
-							if (anchored_start)
-							{
-								const SqlLikeToken &t0 = tokens[0];
-								if (std::memcmp(lhs, rhs + t0.off, t0.len) != 0)
-									pass = false;
-								else
-								{
-									pos = t0.len;
-									ti = 1;
-								}
-							}
-							for (; pass && ti < n_tokens; ++ti)
-							{
-								const SqlLikeToken &tk = tokens[ti];
-								const char *hit = FindSubstringFast(
-									lhs + pos, ref.len - pos, rhs + tk.off, tk.len);
-								if (hit == nullptr)
-									pass = false;
-								else
-									pos = static_cast<uint32_t>((hit - lhs) + tk.len);
-							}
-						}
-					}
-					if (pass)
+					if (rhs != nullptr && lhs != nullptr && compiled.Match(lhs, ref.len))
 						t_word |= (uint64_t{1} << bit);
 				}
 				out.valid_words[w] = v_word;
@@ -938,53 +707,7 @@ MatchSqlPercentLike(const char *lhs, uint32_t lhs_len,
 {
 	if (lhs == nullptr || pattern == nullptr)
 		return false;
-	if (pattern_len == 0)
-		return lhs_len == 0;
-	if (pattern_len == 1 && pattern[0] == '%')
-		return true;
-
-	uint32_t token_start = 0;
-	uint32_t match_pos = 0;
-	const bool anchored_start = pattern[0] != '%';
-	bool first_token = true;
-	for (uint32_t i = 0; i <= pattern_len; ++i)
-	{
-		if (i < pattern_len && pattern[i] != '%')
-			continue;
-		const uint32_t token_len = i - token_start;
-		if (token_len > 0)
-		{
-			if (first_token && anchored_start)
-			{
-				if (lhs_len < token_len || std::memcmp(lhs, pattern + token_start, token_len) != 0)
-					return false;
-				match_pos = token_len;
-			}
-			else
-			{
-				const char *hit = FindSubstringFast(
-					lhs + match_pos, lhs_len - match_pos, pattern + token_start, token_len);
-				if (hit == nullptr)
-					return false;
-				match_pos = static_cast<uint32_t>((hit - lhs) + token_len);
-			}
-			first_token = false;
-		}
-		token_start = i + 1;
-	}
-
-	if (pattern_len > 0 && pattern[pattern_len - 1] != '%')
-	{
-		/* Re-verify trailing literal anchor against the end of `lhs`. */
-		uint32_t last_pct = pattern_len;
-		while (last_pct > 0 && pattern[last_pct - 1] != '%')
-			--last_pct;
-		const uint32_t suffix_len = pattern_len - last_pct;
-		if (suffix_len > lhs_len)
-			return false;
-		return std::memcmp(lhs + lhs_len - suffix_len, pattern + last_pct, suffix_len) == 0;
-	}
-	return true;
+	return ::yaap::core::kernels::MatchSqlLikePattern(lhs, lhs_len, pattern, pattern_len, false);
 }
 
 uint16_t
@@ -1222,7 +945,7 @@ EvalJoinFilterProgramAtRow0(const HashJoinFilterInputDesc *inputs,
 						const char *rhs = ResolveFilterConstString(step, string_consts);
 						const char *lhs = filter_chunk.get_string_ptr(static_cast<uint8_t>(step.left_idx), 0);
 						pass = (rhs != nullptr && lhs != nullptr &&
-						        FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr);
+						        ::yaap::core::kernels::FindSubstringFast(lhs, ref.len, rhs, step.const_len) != nullptr);
 					}
 					break;
 				case FilterStepOp::STRING_SQL_LIKE:

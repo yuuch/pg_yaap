@@ -5,7 +5,6 @@
 
 #include <array>
 #include <cstddef>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,7 +14,7 @@ class FunctionRegistry {
 public:
 	static const FunctionRegistry &Instance();
 
-	const ScalarFunction *ResolveKernel(NativeKernelId kernel_id) const noexcept;
+	const NativeKernelMeta *ResolveKernel(NativeKernelId kernel_id) const noexcept;
 
 	BoundFunction MakeNativeBoundFunction(NativeKernelId kernel_id,
 										  const std::string &name,
@@ -23,14 +22,13 @@ public:
 										  LogicalTypeId return_type,
 										  uint64_t op_param = 0) const;
 
-	void RegisterKernel(std::unique_ptr<const ScalarFunction> kernel);
+	void RegisterKernel(NativeKernelId kernel_id, KernelFn fn, FunctionProperties props);
 
 private:
 	FunctionRegistry();
 	void RegisterBuiltinKernels();
 
-	std::array<std::unique_ptr<const ScalarFunction>,
-			   static_cast<size_t>(NativeKernelId::kCount)> kernels_{};
+	std::array<NativeKernelMeta, static_cast<size_t>(NativeKernelId::kCount)> kernels_{};
 };
 
 }  // namespace yaap::core

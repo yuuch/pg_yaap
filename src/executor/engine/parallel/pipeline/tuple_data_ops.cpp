@@ -32,10 +32,6 @@ extern "C" {
 #include <cmath>
 #include <algorithm>
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-
 namespace pg_yaap {
 namespace pipeline {
 
@@ -202,34 +198,6 @@ LayoutGroupRegionWidth(const TupleDataLayout *layout)
 	}
 	return width;
 }
-
-#if defined(__aarch64__)
-static inline uint8_t
-NeonLaneMaskEqU32(uint32x4_t cmp)
-{
-	uint8_t mask = 0;
-	if (vgetq_lane_u32(cmp, 0) == UINT32_MAX)
-		mask |= 1u << 0;
-	if (vgetq_lane_u32(cmp, 1) == UINT32_MAX)
-		mask |= 1u << 1;
-	if (vgetq_lane_u32(cmp, 2) == UINT32_MAX)
-		mask |= 1u << 2;
-	if (vgetq_lane_u32(cmp, 3) == UINT32_MAX)
-		mask |= 1u << 3;
-	return mask;
-}
-
-static inline uint8_t
-NeonLaneMaskEqU64(uint64x2_t cmp)
-{
-	uint8_t mask = 0;
-	if (vgetq_lane_u64(cmp, 0) == UINT64_MAX)
-		mask |= 1u << 0;
-	if (vgetq_lane_u64(cmp, 1) == UINT64_MAX)
-		mask |= 1u << 1;
-	return mask;
-}
-#endif
 
 static constexpr uint16_t kAggDeltaMaxAggs = 32;
 
@@ -1693,68 +1661,68 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	Assert(layout != nullptr && row_ptrs != nullptr && row_indices != nullptr && matches != nullptr);
 	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 
-#if defined(__aarch64__)
 	if (layout->validity_width == 0 && !LayoutHasStringColumns(layout) && layout->column_count == 1)
 	{
 		const TdcColumnDesc &col = layout->columns[0];
-		if (col.kind == TdcColumnKind::INT32)
+		const uint16_t off = col.offset;
+		if (col.kind == TdcColumnKind::INT32 &&
+			!chunk.is_constant(col.src_col_idx) &&
+			!chunk.has_int32_dictionary(col.src_col_idx) &&
+			chunk.int32_columns.has_slot(col.src_col_idx))
 		{
-			uint16_t i = 0;
-			for (; i + 4 <= count; i += 4)
+			const int32_t *__restrict col_data = chunk.int32_columns.try_get(col.src_col_idx);
+			for (uint16_t i = 0; i < count; ++i)
 			{
-				uint32_t row_vals[4] = {};
-				uint32_t chunk_vals[4] = {};
-				uint8_t valid_mask = 0;
-				for (uint16_t lane = 0; lane < 4; ++lane)
+				if (row_ptrs[i] == nullptr)
 				{
-					const uint16_t idx = i + lane;
-					if (row_ptrs[idx] == nullptr)
-						continue;
-					int32_t row_v;
-					std::memcpy(&row_v, row_ptrs[idx] + col.offset, sizeof(row_v));
-					row_vals[lane] = static_cast<uint32_t>(row_v);
-					chunk_vals[lane] = static_cast<uint32_t>(chunk.get_int32(col.src_col_idx, row_indices[idx]));
-					valid_mask |= static_cast<uint8_t>(1u << lane);
+					matches[i] = false;
+					continue;
 				}
-				const uint8_t match_mask = NeonLaneMaskEqU32(
-					vceqq_u32(vld1q_u32(row_vals), vld1q_u32(chunk_vals))) & valid_mask;
-				for (uint16_t lane = 0; lane < 4; ++lane)
-					matches[i + lane] = (match_mask & (1u << lane)) != 0;
+				int32_t row_v;
+				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+				matches[i] = (row_v == col_data[row_indices[i]]);
 			}
-			for (; i < count; ++i)
-				matches[i] = row_ptrs[i] != nullptr && MatchGroup(layout, tdc, row_ptrs[i], chunk, row_indices[i]);
 			return;
 		}
-		if (col.kind == TdcColumnKind::INT64 || col.kind == TdcColumnKind::DOUBLE)
+		if (col.kind == TdcColumnKind::INT64 &&
+			!chunk.is_constant(col.src_col_idx) &&
+			!chunk.has_int64_dictionary(col.src_col_idx) &&
+			!chunk.has_wide128(col.src_col_idx) &&
+			chunk.int64_columns.has_slot(col.src_col_idx))
 		{
-			uint16_t i = 0;
-			for (; i + 2 <= count; i += 2)
+			const int64_t *__restrict col_data = chunk.int64_columns.try_get(col.src_col_idx);
+			for (uint16_t i = 0; i < count; ++i)
 			{
-				uint64_t row_vals[2] = {};
-				uint64_t chunk_vals[2] = {};
-				uint8_t valid_mask = 0;
-				for (uint16_t lane = 0; lane < 2; ++lane)
+				if (row_ptrs[i] == nullptr)
 				{
-					const uint16_t idx = i + lane;
-					if (row_ptrs[idx] == nullptr)
-						continue;
-					std::memcpy(&row_vals[lane], row_ptrs[idx] + col.offset, sizeof(uint64_t));
-					if (col.kind == TdcColumnKind::INT64)
-						chunk_vals[lane] = static_cast<uint64_t>(chunk.get_int64(col.src_col_idx, row_indices[idx]));
-					else
-					{
-						double chunk_value = chunk.get_double(col.src_col_idx, row_indices[idx]);
-						std::memcpy(&chunk_vals[lane], &chunk_value, sizeof(uint64_t));
-					}
-					valid_mask |= static_cast<uint8_t>(1u << lane);
+					matches[i] = false;
+					continue;
 				}
-				const uint8_t match_mask = NeonLaneMaskEqU64(
-					vceqq_u64(vld1q_u64(row_vals), vld1q_u64(chunk_vals))) & valid_mask;
-				for (uint16_t lane = 0; lane < 2; ++lane)
-					matches[i + lane] = (match_mask & (1u << lane)) != 0;
+				int64_t row_v;
+				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+				matches[i] = (row_v == col_data[row_indices[i]]);
 			}
-			for (; i < count; ++i)
-				matches[i] = row_ptrs[i] != nullptr && MatchGroup(layout, tdc, row_ptrs[i], chunk, row_indices[i]);
+			return;
+		}
+		if (col.kind == TdcColumnKind::DOUBLE &&
+			!chunk.is_constant(col.src_col_idx) &&
+			!chunk.has_double_dictionary(col.src_col_idx) &&
+			chunk.double_columns.has_slot(col.src_col_idx))
+		{
+			const double *__restrict col_data = chunk.double_columns.try_get(col.src_col_idx);
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				if (row_ptrs[i] == nullptr)
+				{
+					matches[i] = false;
+					continue;
+				}
+				uint64_t row_v;
+				uint64_t chunk_v;
+				std::memcpy(&row_v, row_ptrs[i] + off, sizeof(row_v));
+				std::memcpy(&chunk_v, &col_data[row_indices[i]], sizeof(chunk_v));
+				matches[i] = (row_v == chunk_v);
+			}
 			return;
 		}
 	}
@@ -1765,40 +1733,32 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col0 = layout->columns[0];
 		const TdcColumnDesc &col1 = layout->columns[1];
-		uint16_t i = 0;
-		for (; i + 4 <= count; i += 4)
+		if (!chunk.is_constant(col0.src_col_idx) && !chunk.has_int32_dictionary(col0.src_col_idx) &&
+			chunk.int32_columns.has_slot(col0.src_col_idx) &&
+			!chunk.is_constant(col1.src_col_idx) && !chunk.has_int32_dictionary(col1.src_col_idx) &&
+			chunk.int32_columns.has_slot(col1.src_col_idx))
 		{
-			uint32_t row0[4] = {};
-			uint32_t row1[4] = {};
-			uint32_t chunk0[4] = {};
-			uint32_t chunk1[4] = {};
-			uint8_t valid_mask = 0;
-			for (uint16_t lane = 0; lane < 4; ++lane)
+			const int32_t *__restrict col0_data = chunk.int32_columns.try_get(col0.src_col_idx);
+			const int32_t *__restrict col1_data = chunk.int32_columns.try_get(col1.src_col_idx);
+			const uint16_t off0 = col0.offset;
+			const uint16_t off1 = col1.offset;
+			for (uint16_t i = 0; i < count; ++i)
 			{
-				const uint16_t idx = i + lane;
-				if (row_ptrs[idx] == nullptr)
+				if (row_ptrs[i] == nullptr)
+				{
+					matches[i] = false;
 					continue;
+				}
 				int32_t row_v0;
 				int32_t row_v1;
-				std::memcpy(&row_v0, row_ptrs[idx] + col0.offset, sizeof(row_v0));
-				std::memcpy(&row_v1, row_ptrs[idx] + col1.offset, sizeof(row_v1));
-				row0[lane] = static_cast<uint32_t>(row_v0);
-				row1[lane] = static_cast<uint32_t>(row_v1);
-				chunk0[lane] = static_cast<uint32_t>(chunk.get_int32(col0.src_col_idx, row_indices[idx]));
-				chunk1[lane] = static_cast<uint32_t>(chunk.get_int32(col1.src_col_idx, row_indices[idx]));
-				valid_mask |= static_cast<uint8_t>(1u << lane);
+				std::memcpy(&row_v0, row_ptrs[i] + off0, sizeof(row_v0));
+				std::memcpy(&row_v1, row_ptrs[i] + off1, sizeof(row_v1));
+				const uint16_t r = row_indices[i];
+				matches[i] = (row_v0 == col0_data[r]) && (row_v1 == col1_data[r]);
 			}
-			const uint32x4_t cmp0 = vceqq_u32(vld1q_u32(row0), vld1q_u32(chunk0));
-			const uint32x4_t cmp1 = vceqq_u32(vld1q_u32(row1), vld1q_u32(chunk1));
-			const uint8_t match_mask = NeonLaneMaskEqU32(vandq_u32(cmp0, cmp1)) & valid_mask;
-			for (uint16_t lane = 0; lane < 4; ++lane)
-				matches[i + lane] = (match_mask & (1u << lane)) != 0;
+			return;
 		}
-		for (; i < count; ++i)
-			matches[i] = row_ptrs[i] != nullptr && MatchGroup(layout, tdc, row_ptrs[i], chunk, row_indices[i]);
-		return;
 	}
-#endif
 
 	for (uint16_t i = 0; i < count; ++i)
 		matches[i] = row_ptrs[i] != nullptr && MatchGroup(layout, tdc, row_ptrs[i], chunk, row_indices[i]);

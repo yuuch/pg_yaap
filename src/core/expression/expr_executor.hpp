@@ -85,6 +85,11 @@ struct BoundExprDesc {
 
 static_assert(std::is_trivially_copyable_v<BoundExprDesc>);
 
+struct ResolvedFuncTarget {
+	KernelFn native_fn = nullptr;
+	const HostScalarFunction *host_fn = nullptr;
+};
+
 struct ExprProgram {
 	std::vector<BoundExprDesc> exprs;
 	std::vector<SerializedExprStep> steps;
@@ -94,7 +99,7 @@ struct ExprProgram {
 	std::vector<uint8_t> host_func_blob;
 
 	/* Process-local resolved targets (never serialized across DSM/DSA). */
-	std::vector<const ScalarFunction *> resolved_funcs;
+	std::vector<ResolvedFuncTarget> resolved_funcs;
 	std::vector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
 
 	const StepOperand &GetArg(const SerializedExprStep &step, uint8_t idx) const noexcept

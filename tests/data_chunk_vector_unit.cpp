@@ -10,8 +10,11 @@ extern "C" {
 #include <cstring>
 
 #include "core/data_chunk.hpp"
+#include "functions/kernels/binary_executor.hpp"
+#include "functions/kernels/like_match.hpp"
 #include "parallel/pipeline/filter_eval.hpp"
 #include "parallel/pipeline/physical_filter.hpp"
+#include "util/bitmask_util.hpp"
 
 MemoryContext CurrentMemoryContext = nullptr;
 
@@ -414,6 +417,134 @@ TestVectorizedKleeneFilterAndLazyChaining()
 	}
 }
 
+static void
+TestBitmaskAndGenericCompareBitExact()
+{
+	using namespace yaap::core::bitmask_util;
+	using namespace yaap::core::kernels;
+	using namespace pg_yaap::pipeline;
+
+	/* 1. Randomized bit-exact checks for PackBoolBytes64 / PackNonZeroBytes64 / UnpackMask8ToBytes */
+	const uint16_t test_lens[] = {0, 1, 7, 8, 15, 16, 63, 64, 65, 127, 128, 2047, 2048};
+	uint32_t rng = 0x12345678u;
+	auto next_rng = [&]() -> uint32_t {
+		rng = rng * 1664525u + 1013904223u;
+		return rng;
+	};
+	alignas(64) uint8_t bytes[pg_yaap::DEFAULT_CHUNK_SIZE];
+	alignas(64) uint8_t b01[pg_yaap::DEFAULT_CHUNK_SIZE];
+	for (uint16_t n : test_lens)
+	{
+		for (int density : {0, 1, 50, 100})
+		{
+			for (uint16_t i = 0; i < n; ++i)
+			{
+				const uint32_t r = next_rng() & 0xFFu;
+				const bool nz = (density == 0) ? false : ((density == 100) ? true : ((r % 100u) < static_cast<uint32_t>(density)));
+				bytes[i] = nz ? static_cast<uint8_t>(1u + (r % 255u)) : 0u;
+				b01[i] = nz ? 1u : 0u;
+			}
+			for (uint16_t base = 0; base < n; base += 64)
+			{
+				const uint16_t lim = std::min<uint16_t>(64u, static_cast<uint16_t>(n - base));
+				uint64_t expected = 0;
+				for (uint16_t bit = 0; bit < lim; ++bit)
+					if (bytes[base + bit] != 0)
+						expected |= (uint64_t{1} << bit);
+				assert(PackNonZeroBytes64(bytes + base, lim) == expected);
+				assert(pg_yaap::detail::PackNonZeroBytes64(bytes + base, lim) == expected);
+				if (lim == 64u)
+					assert(PackBoolBytes64(b01 + base) == expected);
+				uint16_t bit = 0;
+				for (; bit + 8u <= lim; bit += 8u)
+				{
+					uint8_t unpacked[8];
+					UnpackMask8ToBytes(static_cast<uint8_t>(expected >> bit), unpacked);
+					for (uint8_t j = 0; j < 8; ++j)
+						assert(unpacked[j] == b01[base + bit + j]);
+				}
+			}
+		}
+	}
+
+	/* 2. Direct CompareConstToMask64 / CompareVarToMask64 across lengths 0..64 & 6 QualOps */
+	alignas(64) int32_t i32l[64], i32r[64];
+	alignas(64) int64_t i64l[64], i64r[64];
+	for (int i = 0; i < 64; ++i)
+	{
+		i32l[i] = (i == 0) ? INT32_MIN : ((i == 1) ? INT32_MAX : static_cast<int32_t>(next_rng()) - 100000);
+		i32r[i] = (i == 0) ? INT32_MAX : ((i == 2) ? INT32_MIN : static_cast<int32_t>(next_rng()) - 100000);
+		i64l[i] = (i == 3) ? INT64_MIN : ((i == 4) ? INT64_MAX : static_cast<int64_t>(i32l[i]) * 1000000LL);
+		i64r[i] = (i == 5) ? INT64_MIN : ((i == 6) ? INT64_MAX : static_cast<int64_t>(i32r[i]) * 1000000LL);
+	}
+	auto check_all_ops = [&](uint16_t lim) {
+		auto check = [&](auto op_tag) {
+			using Op = decltype(op_tag);
+			uint64_t exp_c32 = 0, exp_v32 = 0, exp_c64 = 0, exp_v64 = 0;
+			const int32_t c32 = i32r[17];
+			const int64_t c64 = i64r[17];
+			for (uint16_t i = 0; i < lim; ++i)
+			{
+				if (Op::Apply(i32l[i], c32)) exp_c32 |= (uint64_t{1} << i);
+				if (Op::Apply(i32l[i], i32r[i])) exp_v32 |= (uint64_t{1} << i);
+				if (Op::Apply(i64l[i], c64)) exp_c64 |= (uint64_t{1} << i);
+				if (Op::Apply(i64l[i], i64r[i])) exp_v64 |= (uint64_t{1} << i);
+			}
+			assert(CompareConstToMask64<Op>(i32l, c32, lim) == exp_c32);
+			assert(CompareVarToMask64<Op>(i32l, i32r, lim) == exp_v32);
+			assert(CompareConstToMask64<Op>(i64l, c64, lim) == exp_c64);
+			assert(CompareVarToMask64<Op>(i64l, i64r, lim) == exp_v64);
+		};
+		check(EqOp{}); check(NeOp{}); check(LtOp{}); check(LeOp{}); check(GtOp{}); check(GeOp{});
+	};
+	for (uint16_t lim : {0, 1, 7, 15, 16, 63, 64})
+		check_all_ops(lim);
+
+	/* 3. STRING_SQL_LIKE filter step verification (including latent 'abc' literal fix, _, \, >16 tokens) */
+	Chunk schunk;
+	const char *rows[8] = {"abc_def_abc", "abc", "a_c_x", "a\\%b", "hello%world", "x", "", "0%1%2%3%4%5%6%7%8%9%a%b%c%d%e%f%g%h%i"};
+	(void) rows;
+	const char *inputs_s[8] = {"abc_def_abc", "abc", "axc", "a%b", "helloXYZworld", "x", "", "0A1B2C3D4E5F6G7H8I9JaKbLcMdNeOfPgQhRi"};
+	schunk.count = 8;
+	for (uint16_t r = 0; r < 8; ++r)
+	{
+		schunk.string_columns[0][r] = schunk.store_string_bytes(inputs_s[r], static_cast<uint32_t>(std::strlen(inputs_s[r])));
+		schunk.nulls[0][r] = (r == 5) ? 1 : 0; /* row 5 ('x') is NULL */
+	}
+	pg_yaap::PgVector<FilterInputDesc> sin;
+	sin.push_back(FilterInputDesc{1, 0, ColumnDecodeKind::STRING_REF, ColumnDecodeKind::STRING_REF, 0, 0});
+	FilterEvalWorkspace ws{};
+	uint16_t out_sel[pg_yaap::DEFAULT_CHUNK_SIZE];
+	auto run_sql_like = [&](const char *pat, std::vector<uint16_t> expected_rows) {
+		const uint32_t plen = static_cast<uint32_t>(std::strlen(pat));
+		pg_yaap::PgVector<char> consts;
+		uint32_t offset = UINT32_MAX;
+		uint64_t val = 0;
+		if (plen == 0)
+			offset = UINT32_MAX;
+		else if (plen <= 8)
+			std::memcpy(&val, pat, plen);
+		else
+		{
+			offset = 0;
+			consts.assign(pat, pat + plen);
+		}
+		FilterExprDesc ex[1]{{0, 1, 0, 0}};
+		FilterStep st[1]{{FilterStepOp::STRING_SQL_LIKE, QualOp::EQ, 0, 0, 0, 0, offset, plen, val}};
+		uint16_t n = EvalFilterProgramVectorized(sin.data(), 1, FilterInputSlotMode::SCRATCH_INPUT_INDEX, ex, 1, st, 1,
+												 consts.empty() ? nullptr : consts.data(), schunk, ws, out_sel);
+		assert(n == expected_rows.size());
+		for (uint16_t i = 0; i < n; ++i)
+			assert(out_sel[i] == expected_rows[i]);
+	};
+	run_sql_like("abc", {1});                   /* row 0 ('abc_def_abc') MUST NOT match 'abc'! */
+	run_sql_like("a_c", {1, 2});                /* '_' single char */
+	run_sql_like("a\\%b", {3});                 /* escaped '%' */
+	run_sql_like("hello%world", {4});           /* multi-token */
+	run_sql_like("", {6});                      /* empty string */
+	run_sql_like("0%1%2%3%4%5%6%7%8%9%a%b%c%d%e%f%g%h%i", {7}); /* >16 tokens fallback */
+}
+
 int
 main()
 {
@@ -421,5 +552,6 @@ main()
 	TestValidityMaskOps();
 	TestConstantAndSelectionVectors();
 	TestVectorizedKleeneFilterAndLazyChaining();
+	TestBitmaskAndGenericCompareBitExact();
 	return 0;
 }

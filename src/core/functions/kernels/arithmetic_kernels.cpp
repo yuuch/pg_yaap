@@ -1,5 +1,7 @@
 #include "functions/kernels/builtin_kernels.hpp"
+#include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "functions/kernels/unary_executor.hpp"
 
 #include <cmath>
 #include <limits>
@@ -17,575 +19,661 @@ enum class ArithOp : uint8_t {
 };
 
 /* =========================================================================
- * Checked 32-bit Integer Arithmetic (matches PostgreSQL int4 overflow)
+ * Scalar Ops for Integer and Floating Arithmetic
  * ========================================================================= */
-class Int32CheckedBinaryKernel final : public NativeScalarFunction {
-public:
-	Int32CheckedBinaryKernel(NativeKernelId id, ArithOp op)
-		: NativeScalarFunction(id, FunctionProperties{true, true, true, ExecutionPlacement::ANY_WORKER}),
-		  op_(op) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &lhs_op = program.GetArg(step, 0);
-		const StepOperand &rhs_op = program.GetArg(step, 1);
-		const bool l_const = arena.IsConstant(lhs_op.slot);
-		const bool r_const = arena.IsConstant(rhs_op.slot);
-
-		if (ctx.active_rows_override == nullptr && l_const && r_const)
-		{
-			if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
-			{
-				if (step.out.bank == BatchVectorBank::INT32)
-					arena.SetInt32Constant(step.out.slot, 0, true);
-				else
-					arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const int32_t l = static_cast<int32_t>(ReadIntFromOperandRow(arena, lhs_op, 0));
-			const int32_t r = static_cast<int32_t>(ReadIntFromOperandRow(arena, rhs_op, 0));
-			const int32_t res = EvalScalar(l, r);
-			if (step.out.bank == BatchVectorBank::INT32)
-				arena.SetInt32Constant(step.out.slot, res, false);
-			else
-				arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(res), false);
-			return;
-		}
-		if (ctx.active_rows_override == nullptr &&
-			((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-			 (r_const && arena.ConstantIsNull(rhs_op.slot))))
-		{
-			if (step.out.bank == BatchVectorBank::INT32)
-				arena.SetInt32Constant(step.out.slot, 0, true);
-			else
-				arena.SetInt64Constant(step.out.slot, 0, true);
-			return;
-		}
-
-		arena.ClearConstant(step.out.slot);
-		if (step.out.bank == BatchVectorBank::INT64)
-			arena.ClearWide128(step.out.slot);
-
-		if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
-		if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
-
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *l_nulls = l_const ? nullptr : arena.EnsureNullsSlot(lhs_op.slot);
-		const uint8_t *r_nulls = r_const ? nullptr : arena.EnsureNullsSlot(rhs_op.slot);
-
-		const uint16_t count = batch.physical_count;
-		const bool dense = batch.IsDenseForArithmetic(ctx);
-
-		if (dense && !l_const && !r_const &&
-			lhs_op.bank == BatchVectorBank::INT32 &&
-			rhs_op.bank == BatchVectorBank::INT32 &&
-			step.out.bank == BatchVectorBank::INT32 &&
-			(op_ == ArithOp::ADD || op_ == ArithOp::SUB || op_ == ArithOp::MUL))
-		{
-			bool any_null = false;
-			PropagateBinaryNulls(out_nulls, l_nulls, r_nulls, count, any_null);
-			const int32_t *__restrict lp = arena.EnsureInt32Slot(lhs_op.slot);
-			const int32_t *__restrict rp = arena.EnsureInt32Slot(rhs_op.slot);
-			int32_t *__restrict op_ptr = arena.EnsureInt32Slot(step.out.slot);
-			bool ov = false;
-			if (op_ == ArithOp::ADD)
-			{
-				for (uint16_t row = 0; row < count; ++row)
-					ov |= __builtin_add_overflow(lp[row], rp[row], &op_ptr[row]);
-			}
-			else if (op_ == ArithOp::SUB)
-			{
-				for (uint16_t row = 0; row < count; ++row)
-					ov |= __builtin_sub_overflow(lp[row], rp[row], &op_ptr[row]);
-			}
-			else
-			{
-				for (uint16_t row = 0; row < count; ++row)
-					ov |= __builtin_mul_overflow(lp[row], rp[row], &op_ptr[row]);
-			}
-			if (YAAP_UNLIKELY(ov))
-			{
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					if (out_nulls[row] == 0)
-						(void) EvalScalar(lp[row], rp[row]);
-				});
-			}
-			return;
-		}
-
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-				(r_const && arena.ConstantIsNull(rhs_op.slot)) ||
-				(!l_const && l_nulls[row] != 0) ||
-				(!r_const && r_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int32_t l = static_cast<int32_t>(ReadIntFromOperandRow(arena, lhs_op, row));
-			const int32_t r = static_cast<int32_t>(ReadIntFromOperandRow(arena, rhs_op, row));
-			const int32_t res = EvalScalar(l, r);
-			if (step.out.bank == BatchVectorBank::INT32)
-				arena.EnsureInt32Slot(step.out.slot)[row] = res;
-			else
-				arena.EnsureInt64Slot(step.out.slot)[row] = static_cast<int64_t>(res);
-			out_nulls[row] = 0;
-		});
-	}
-
-private:
-	inline int32_t EvalScalar(int32_t l, int32_t r) const
-	{
-		int32_t res = 0;
-		switch (op_)
-		{
-			case ArithOp::ADD:
-				if (YAAP_UNLIKELY(__builtin_add_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
-				return res;
-			case ArithOp::SUB:
-				if (YAAP_UNLIKELY(__builtin_sub_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
-				return res;
-			case ArithOp::MUL:
-				if (YAAP_UNLIKELY(__builtin_mul_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
-				return res;
-			case ArithOp::DIV:
-				if (YAAP_UNLIKELY(r == 0))
-					throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-				if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
-				return l / r;
-			case ArithOp::MOD:
-				if (YAAP_UNLIKELY(r == 0))
-					throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-				if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
-					return 0;
-				return l % r;
-		}
-		return 0;
-	}
-
-	ArithOp op_;
+struct AddI32Op {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
+	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) + static_cast<uint32_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
-class Int32CheckedUnaryKernel final : public NativeScalarFunction {
-public:
-	Int32CheckedUnaryKernel(NativeKernelId id, bool is_abs)
-		: NativeScalarFunction(id, FunctionProperties{true, true, true, ExecutionPlacement::ANY_WORKER}),
-		  is_abs_(is_abs) {}
+struct SubI32Op {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
+	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) - static_cast<uint32_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+};
 
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
-		{
-			if (arena.ConstantIsNull(in_op.slot))
-			{
-				if (step.out.bank == BatchVectorBank::INT32)
-					arena.SetInt32Constant(step.out.slot, 0, true);
-				else
-					arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const int32_t v = static_cast<int32_t>(ReadIntFromOperandRow(arena, in_op, 0));
-			const int32_t res = EvalScalar(v);
-			if (step.out.bank == BatchVectorBank::INT32)
-				arena.SetInt32Constant(step.out.slot, res, false);
-			else
-				arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(res), false);
-			return;
-		}
-		arena.ClearConstant(step.out.slot);
-		if (step.out.bank == BatchVectorBank::INT64)
-			arena.ClearWide128(step.out.slot);
-		EnsureMaterializedFlat(arena, in_op);
-		const uint8_t *in_nulls = arena.EnsureNullsSlot(in_op.slot);
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_nulls[row] != 0)
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int32_t v = static_cast<int32_t>(ReadIntFromOperandRow(arena, in_op, row));
-			const int32_t res = EvalScalar(v);
-			if (step.out.bank == BatchVectorBank::INT32)
-				arena.EnsureInt32Slot(step.out.slot)[row] = res;
-			else
-				arena.EnsureInt64Slot(step.out.slot)[row] = static_cast<int64_t>(res);
-			out_nulls[row] = 0;
-		});
-	}
+struct MulI32Op {
+	static constexpr bool kIsMul = true;
+	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_mul_overflow(l, r, out); }
+	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) * static_cast<uint32_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+};
 
-private:
-	inline int32_t EvalScalar(int32_t v) const
+struct DivI32Op {
+	static constexpr bool kCanThrow = true;
+	static inline int32_t Apply(int32_t l, int32_t r)
 	{
-		if (YAAP_UNLIKELY(v == std::numeric_limits<int32_t>::min()))
+		if (YAAP_UNLIKELY(r == 0))
+			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+		if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
-		return is_abs_ ? (v < 0 ? -v : v) : -v;
+		return l / r;
 	}
-
-	bool is_abs_;
 };
 
-/* =========================================================================
- * Checked 64-bit Integer Arithmetic (matches PostgreSQL int8 overflow)
- * ========================================================================= */
-class Int64CheckedBinaryKernel final : public NativeScalarFunction {
-public:
-	Int64CheckedBinaryKernel(NativeKernelId id, ArithOp op)
-		: NativeScalarFunction(id, FunctionProperties{true, true, true, ExecutionPlacement::ANY_WORKER}),
-		  op_(op) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
+struct ModI32Op {
+	static constexpr bool kCanThrow = true;
+	static inline int32_t Apply(int32_t l, int32_t r)
 	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &lhs_op = program.GetArg(step, 0);
-		const StepOperand &rhs_op = program.GetArg(step, 1);
-		const bool l_const = arena.IsConstant(lhs_op.slot);
-		const bool r_const = arena.IsConstant(rhs_op.slot);
-
-		if (ctx.active_rows_override == nullptr && l_const && r_const)
-		{
-			if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
-			{
-				arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const int64_t l = ReadIntFromOperandRow(arena, lhs_op, 0);
-			const int64_t r = ReadIntFromOperandRow(arena, rhs_op, 0);
-			arena.SetInt64Constant(step.out.slot, EvalScalar(l, r), false);
-			return;
-		}
-		if (ctx.active_rows_override == nullptr &&
-			((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-			 (r_const && arena.ConstantIsNull(rhs_op.slot))))
-		{
-			arena.SetInt64Constant(step.out.slot, 0, true);
-			return;
-		}
-
-		arena.ClearConstant(step.out.slot);
-		arena.ClearWide128(step.out.slot);
-		if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
-		if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
-
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *l_nulls = l_const ? nullptr : arena.EnsureNullsSlot(lhs_op.slot);
-		const uint8_t *r_nulls = r_const ? nullptr : arena.EnsureNullsSlot(rhs_op.slot);
-		const uint16_t count = batch.physical_count;
-		const bool dense = batch.IsDenseForArithmetic(ctx);
-
-		if (dense &&
-			lhs_op.bank == BatchVectorBank::INT64 &&
-			rhs_op.bank == BatchVectorBank::INT64 &&
-			(op_ == ArithOp::ADD || op_ == ArithOp::SUB || op_ == ArithOp::MUL))
-		{
-			int64_t *__restrict out_ptr = arena.EnsureInt64Slot(step.out.slot);
-			if (!l_const && !r_const)
-			{
-				bool any_null = false;
-				PropagateBinaryNulls(out_nulls, l_nulls, r_nulls, count, any_null);
-				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
-				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
-				bool ov = false;
-				if (op_ == ArithOp::ADD)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_add_overflow(lp[row], rp[row], &out_ptr[row]);
-				else if (op_ == ArithOp::SUB)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_sub_overflow(lp[row], rp[row], &out_ptr[row]);
-				else
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_mul_overflow(lp[row], rp[row], &out_ptr[row]);
-				if (YAAP_UNLIKELY(ov))
-				{
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (out_nulls[row] == 0)
-							(void) EvalScalar(lp[row], rp[row]);
-					});
-				}
-				return;
-			}
-			if (!l_const && r_const)
-			{
-				PropagateUnaryNulls(out_nulls, l_nulls, count);
-				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
-				const int64_t rc = arena.ConstantInt64(rhs_op.slot);
-				bool ov = false;
-				if (op_ == ArithOp::ADD)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_add_overflow(lp[row], rc, &out_ptr[row]);
-				else if (op_ == ArithOp::SUB)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_sub_overflow(lp[row], rc, &out_ptr[row]);
-				else
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_mul_overflow(lp[row], rc, &out_ptr[row]);
-				if (YAAP_UNLIKELY(ov))
-				{
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (out_nulls[row] == 0)
-							(void) EvalScalar(lp[row], rc);
-					});
-				}
-				return;
-			}
-			if (l_const && !r_const)
-			{
-				PropagateUnaryNulls(out_nulls, r_nulls, count);
-				const int64_t lc = arena.ConstantInt64(lhs_op.slot);
-				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
-				bool ov = false;
-				if (op_ == ArithOp::ADD)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_add_overflow(lc, rp[row], &out_ptr[row]);
-				else if (op_ == ArithOp::SUB)
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_sub_overflow(lc, rp[row], &out_ptr[row]);
-				else
-					for (uint16_t row = 0; row < count; ++row)
-						ov |= __builtin_mul_overflow(lc, rp[row], &out_ptr[row]);
-				if (YAAP_UNLIKELY(ov))
-				{
-					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-						if (out_nulls[row] == 0)
-							(void) EvalScalar(lc, rp[row]);
-					});
-				}
-				return;
-			}
-		}
-
-		int64_t *out_ptr = arena.EnsureInt64Slot(step.out.slot);
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-				(r_const && arena.ConstantIsNull(rhs_op.slot)) ||
-				(!l_const && l_nulls[row] != 0) ||
-				(!r_const && r_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int64_t l = ReadIntFromOperandRow(arena, lhs_op, row);
-			const int64_t r = ReadIntFromOperandRow(arena, rhs_op, row);
-			out_ptr[row] = EvalScalar(l, r);
-			out_nulls[row] = 0;
-		});
+		if (YAAP_UNLIKELY(r == 0))
+			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+		if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
+			return 0;
+		return l % r;
 	}
-
-private:
-	inline int64_t EvalScalar(int64_t l, int64_t r) const
-	{
-		int64_t res = 0;
-		switch (op_)
-		{
-			case ArithOp::ADD:
-				if (YAAP_UNLIKELY(__builtin_add_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
-				return res;
-			case ArithOp::SUB:
-				if (YAAP_UNLIKELY(__builtin_sub_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
-				return res;
-			case ArithOp::MUL:
-				if (YAAP_UNLIKELY(__builtin_mul_overflow(l, r, &res)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
-				return res;
-			case ArithOp::DIV:
-				if (YAAP_UNLIKELY(r == 0))
-					throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-				if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
-				return l / r;
-			case ArithOp::MOD:
-				if (YAAP_UNLIKELY(r == 0))
-					throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-				if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
-					return 0;
-				return l % r;
-		}
-		return 0;
-	}
-
-	ArithOp op_;
 };
 
-class Int64CheckedUnaryKernel final : public NativeScalarFunction {
-public:
-	Int64CheckedUnaryKernel(NativeKernelId id, bool is_abs)
-		: NativeScalarFunction(id, FunctionProperties{true, true, true, ExecutionPlacement::ANY_WORKER}),
-		  is_abs_(is_abs) {}
+struct NegI32Op {
+	static inline bool WillOverflow(int32_t v) noexcept { return v == std::numeric_limits<int32_t>::min(); }
+	static inline int32_t ApplyUnchecked(int32_t v) noexcept { return static_cast<int32_t>(0u - static_cast<uint32_t>(v)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+};
 
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
-		{
-			if (arena.ConstantIsNull(in_op.slot))
-			{
-				arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const int64_t v = ReadIntFromOperandRow(arena, in_op, 0);
-			arena.SetInt64Constant(step.out.slot, EvalScalar(v), false);
-			return;
-		}
-		arena.ClearConstant(step.out.slot);
-		arena.ClearWide128(step.out.slot);
-		EnsureMaterializedFlat(arena, in_op);
-		const uint8_t *in_nulls = arena.EnsureNullsSlot(in_op.slot);
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		int64_t *out_ptr = arena.EnsureInt64Slot(step.out.slot);
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_nulls[row] != 0)
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const int64_t v = ReadIntFromOperandRow(arena, in_op, row);
-			out_ptr[row] = EvalScalar(v);
-			out_nulls[row] = 0;
-		});
-	}
+struct AbsI32Op {
+	static inline bool WillOverflow(int32_t v) noexcept { return v == std::numeric_limits<int32_t>::min(); }
+	static inline int32_t ApplyUnchecked(int32_t v) noexcept { return v < 0 ? static_cast<int32_t>(0u - static_cast<uint32_t>(v)) : v; }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+};
 
-private:
-	inline int64_t EvalScalar(int64_t v) const
+struct AddI64Op {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
+	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) + static_cast<uint64_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+};
+
+struct SubI64Op {
+	static constexpr bool kIsMul = false;
+	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
+	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) - static_cast<uint64_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+};
+
+struct MulI64Op {
+	static constexpr bool kIsMul = true;
+	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_mul_overflow(l, r, out); }
+	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) * static_cast<uint64_t>(r)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+};
+
+struct DivI64Op {
+	static constexpr bool kCanThrow = true;
+	static inline int64_t Apply(int64_t l, int64_t r)
 	{
-		if (YAAP_UNLIKELY(v == std::numeric_limits<int64_t>::min()))
+		if (YAAP_UNLIKELY(r == 0))
+			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+		if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
-		return is_abs_ ? (v < 0 ? -v : v) : -v;
+		return l / r;
 	}
+};
 
-	bool is_abs_;
+struct ModI64Op {
+	static constexpr bool kCanThrow = true;
+	static inline int64_t Apply(int64_t l, int64_t r)
+	{
+		if (YAAP_UNLIKELY(r == 0))
+			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+		if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
+			return 0;
+		return l % r;
+	}
+};
+
+struct NegI64Op {
+	static inline bool WillOverflow(int64_t v) noexcept { return v == std::numeric_limits<int64_t>::min(); }
+	static inline int64_t ApplyUnchecked(int64_t v) noexcept { return static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)); }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+};
+
+struct AbsI64Op {
+	static inline bool WillOverflow(int64_t v) noexcept { return v == std::numeric_limits<int64_t>::min(); }
+	static inline int64_t ApplyUnchecked(int64_t v) noexcept { return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; }
+	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+};
+
+struct AddF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double l, double r) noexcept { return l + r; }
+};
+
+struct SubF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double l, double r) noexcept { return l - r; }
+};
+
+struct MulF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double l, double r) noexcept { return l * r; }
+};
+
+struct DivF64UncheckedOp {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double l, double r) noexcept { return l / r; }
+};
+
+struct DivF64Op {
+	static constexpr bool kCanThrow = true;
+	static inline double Apply(double l, double r)
+	{
+		if (YAAP_UNLIKELY(r == 0.0))
+			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+		return l / r;
+	}
+};
+
+struct NegF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double v) noexcept { return -v; }
+};
+
+struct AbsF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double v) noexcept { return std::fabs(v); }
+};
+
+struct RoundF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double v) noexcept { return std::rint(v); }
+};
+
+struct FloorF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double v) noexcept { return std::floor(v); }
+};
+
+struct CeilF64Op {
+	static constexpr bool kCanThrow = false;
+	static inline double Apply(double v) noexcept { return std::ceil(v); }
 };
 
 /* =========================================================================
- * Decimal Scaled Int64 / Automatic Wide128 Promotion Kernels
+ * Fallback helper for mixed INT32 / INT64 operand banks on integer kernels
  * ========================================================================= */
-class DecimalBinaryKernel final : public NativeScalarFunction {
-public:
-	DecimalBinaryKernel(NativeKernelId id, ArithOp op)
-		: NativeScalarFunction(id, FunctionProperties{
-			  true, true, (op == ArithOp::DIV || op == ArithOp::MOD),
-			  ExecutionPlacement::ANY_WORKER}),
-		  op_(op) {}
+template <typename ScalarFn>
+void
+ExecuteMixedBankInt32Binary(EvalCtx &ctx,
+							EvalBatch &batch,
+							const StepOperand &lhs_op,
+							const StepOperand &rhs_op,
+							const StepOperand &out_op,
+							ScalarFn &&fn)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const bool l_const = arena.IsConstant(lhs_op.slot);
+	const bool r_const = arena.IsConstant(rhs_op.slot);
 
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
+	auto emit_c = [&](int32_t v, bool is_null) {
+		if (out_op.bank == BatchVectorBank::INT32)
+			arena.SetInt32Constant(out_op.slot, v, is_null);
+		else
+			arena.SetInt64Constant(out_op.slot, static_cast<int64_t>(v), is_null);
+	};
+
+	if (ctx.active_rows_override == nullptr && l_const && r_const)
 	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &lhs_op = program.GetArg(step, 0);
-		const StepOperand &rhs_op = program.GetArg(step, 1);
-		const bool l_const = arena.IsConstant(lhs_op.slot);
-		const bool r_const = arena.IsConstant(rhs_op.slot);
-		const int lhs_scale = lhs_op.type.scale;
-		const int rhs_scale = rhs_op.type.scale;
-		const int out_scale = step.out.type.scale;
-
-		auto eval_wide = [&](NumericWideInt l, NumericWideInt r) -> NumericWideInt {
-			switch (op_)
-			{
-				case ArithOp::ADD:
-					if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
-					if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
-					return l + r;
-				case ArithOp::SUB:
-					if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
-					if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
-					return l - r;
-				case ArithOp::MUL:
-				{
-					NumericWideInt prod = l * r;
-					const int prod_scale = lhs_scale + rhs_scale;
-					if (prod_scale > out_scale)
-						return prod / Pow10WideInt(prod_scale - out_scale);
-					if (out_scale > prod_scale)
-						return RescaleWideIntUp(prod, out_scale - prod_scale);
-					return prod;
-				}
-				case ArithOp::DIV:
-				{
-					if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
-						throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-					const int factor_exp = out_scale + rhs_scale - lhs_scale;
-					if (factor_exp >= 0)
-						return RescaleWideIntUp(l, factor_exp) / r;
-					return l / RescaleWideIntUp(r, -factor_exp);
-				}
-				case ArithOp::MOD:
-				{
-					if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
-						throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-					if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
-					if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
-					return l % r;
-				}
-			}
-			return WideIntFromInt64(0);
-		};
-
-		auto read_wide_const = [&](const StepOperand &op) -> NumericWideInt {
-			if (op.bank == BatchVectorBank::INT32)
-				return WideIntFromInt64(arena.ConstantInt32(op.slot));
-			return arena.ConstantWide128(op.slot);
-		};
-
-		if (ctx.active_rows_override == nullptr && l_const && r_const)
+		if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
 		{
-			if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
-			{
-				arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			arena.SetWide128Constant(step.out.slot,
-									 eval_wide(read_wide_const(lhs_op), read_wide_const(rhs_op)),
-									 false);
+			emit_c(0, true);
 			return;
 		}
-		if (ctx.active_rows_override == nullptr &&
-			((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-			 (r_const && arena.ConstantIsNull(rhs_op.slot))))
+		const int32_t l = static_cast<int32_t>(ReadIntFromOperandRow(arena, lhs_op, 0));
+		const int32_t r = static_cast<int32_t>(ReadIntFromOperandRow(arena, rhs_op, 0));
+		emit_c(fn(l, r), false);
+		return;
+	}
+	if (ctx.active_rows_override == nullptr &&
+		((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
+		 (r_const && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		emit_c(0, true);
+		return;
+	}
+
+	arena.ClearConstant(out_op.slot);
+	if (out_op.bank == BatchVectorBank::INT64)
+		arena.ClearWide128(out_op.slot);
+	if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
+	if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+
+	uint8_t *out_nulls = arena.EnsureNullsSlot(out_op.slot);
+	const uint8_t *l_nulls = l_const ? nullptr : arena.TryNullsSlot(lhs_op.slot);
+	const uint8_t *r_nulls = r_const ? nullptr : arena.TryNullsSlot(rhs_op.slot);
+	const bool l_has = !l_const && ColumnHasNulls(l_nulls, batch.physical_count);
+	const bool r_has = !r_const && ColumnHasNulls(r_nulls, batch.physical_count);
+	const bool lc_null = l_const && arena.ConstantIsNull(lhs_op.slot);
+	const bool rc_null = r_const && arena.ConstantIsNull(rhs_op.slot);
+	const int32_t *lp32 = (!l_const && lhs_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(lhs_op.slot) : nullptr;
+	const int64_t *lp64 = (!l_const && lhs_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(lhs_op.slot) : nullptr;
+	const int32_t *rp32 = (!r_const && rhs_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(rhs_op.slot) : nullptr;
+	const int64_t *rp64 = (!r_const && rhs_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(rhs_op.slot) : nullptr;
+	const int32_t lc = l_const && !lc_null ? static_cast<int32_t>(ReadIntFromOperandRow(arena, lhs_op, 0)) : 0;
+	const int32_t rc = r_const && !rc_null ? static_cast<int32_t>(ReadIntFromOperandRow(arena, rhs_op, 0)) : 0;
+	int32_t *op32 = (out_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(out_op.slot) : nullptr;
+	int64_t *op64 = (out_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(out_op.slot) : nullptr;
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (lc_null || rc_null || (l_has && l_nulls[row] != 0) || (r_has && r_nulls[row] != 0))
+		{
+			out_nulls[row] = 1;
+			return;
+		}
+		const int32_t l = l_const ? lc : (lp32 ? lp32[row] : static_cast<int32_t>(lp64[row]));
+		const int32_t r = r_const ? rc : (rp32 ? rp32[row] : static_cast<int32_t>(rp64[row]));
+		const int32_t res = fn(l, r);
+		if (op32 != nullptr)
+			op32[row] = res;
+		else
+			op64[row] = static_cast<int64_t>(res);
+		out_nulls[row] = 0;
+	});
+}
+
+template <typename ScalarFn>
+void
+ExecuteMixedBankInt32Unary(EvalCtx &ctx,
+						   EvalBatch &batch,
+						   const StepOperand &in_op,
+						   const StepOperand &out_op,
+						   ScalarFn &&fn)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const bool in_const = arena.IsConstant(in_op.slot);
+	auto emit_c = [&](int32_t v, bool is_null) {
+		if (out_op.bank == BatchVectorBank::INT32)
+			arena.SetInt32Constant(out_op.slot, v, is_null);
+		else
+			arena.SetInt64Constant(out_op.slot, static_cast<int64_t>(v), is_null);
+	};
+
+	if (ctx.active_rows_override == nullptr && in_const)
+	{
+		if (arena.ConstantIsNull(in_op.slot))
+		{
+			emit_c(0, true);
+			return;
+		}
+		emit_c(fn(static_cast<int32_t>(ReadIntFromOperandRow(arena, in_op, 0))), false);
+		return;
+	}
+
+	arena.ClearConstant(out_op.slot);
+	if (out_op.bank == BatchVectorBank::INT64)
+		arena.ClearWide128(out_op.slot);
+	if (!in_const) EnsureMaterializedFlat(arena, in_op);
+
+	uint8_t *out_nulls = arena.EnsureNullsSlot(out_op.slot);
+	const uint8_t *in_nulls = in_const ? nullptr : arena.TryNullsSlot(in_op.slot);
+	const bool in_has = !in_const && ColumnHasNulls(in_nulls, batch.physical_count);
+	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
+	const int32_t *ip32 = (!in_const && in_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(in_op.slot) : nullptr;
+	const int64_t *ip64 = (!in_const && in_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(in_op.slot) : nullptr;
+	const int32_t ic = in_const && !ic_null ? static_cast<int32_t>(ReadIntFromOperandRow(arena, in_op, 0)) : 0;
+	int32_t *op32 = (out_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(out_op.slot) : nullptr;
+	int64_t *op64 = (out_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(out_op.slot) : nullptr;
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (ic_null || (in_has && in_nulls[row] != 0))
+		{
+			out_nulls[row] = 1;
+			return;
+		}
+		const int32_t v = in_const ? ic : (ip32 ? ip32[row] : static_cast<int32_t>(ip64[row]));
+		const int32_t res = fn(v);
+		if (op32 != nullptr)
+			op32[row] = res;
+		else
+			op64[row] = static_cast<int64_t>(res);
+		out_nulls[row] = 0;
+	});
+}
+
+template <typename ScalarFn>
+void
+ExecuteMixedBankInt64Binary(EvalCtx &ctx,
+							EvalBatch &batch,
+							const StepOperand &lhs_op,
+							const StepOperand &rhs_op,
+							const StepOperand &out_op,
+							ScalarFn &&fn)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const bool l_const = arena.IsConstant(lhs_op.slot);
+	const bool r_const = arena.IsConstant(rhs_op.slot);
+
+	if (ctx.active_rows_override == nullptr && l_const && r_const)
+	{
+		if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
+		{
+			arena.SetInt64Constant(out_op.slot, 0, true);
+			return;
+		}
+		arena.SetInt64Constant(
+			out_op.slot,
+			fn(ReadIntFromOperandRow(arena, lhs_op, 0), ReadIntFromOperandRow(arena, rhs_op, 0)),
+			false);
+		return;
+	}
+	if (ctx.active_rows_override == nullptr &&
+		((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
+		 (r_const && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		arena.SetInt64Constant(out_op.slot, 0, true);
+		return;
+	}
+
+	arena.ClearConstant(out_op.slot);
+	arena.ClearWide128(out_op.slot);
+	if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
+	if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+
+	uint8_t *out_nulls = arena.EnsureNullsSlot(out_op.slot);
+	const uint8_t *l_nulls = l_const ? nullptr : arena.TryNullsSlot(lhs_op.slot);
+	const uint8_t *r_nulls = r_const ? nullptr : arena.TryNullsSlot(rhs_op.slot);
+	const bool l_has = !l_const && ColumnHasNulls(l_nulls, batch.physical_count);
+	const bool r_has = !r_const && ColumnHasNulls(r_nulls, batch.physical_count);
+	const bool lc_null = l_const && arena.ConstantIsNull(lhs_op.slot);
+	const bool rc_null = r_const && arena.ConstantIsNull(rhs_op.slot);
+	const int32_t *lp32 = (!l_const && lhs_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(lhs_op.slot) : nullptr;
+	const int64_t *lp64 = (!l_const && lhs_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(lhs_op.slot) : nullptr;
+	const int32_t *rp32 = (!r_const && rhs_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(rhs_op.slot) : nullptr;
+	const int64_t *rp64 = (!r_const && rhs_op.bank == BatchVectorBank::INT64) ? arena.EnsureInt64Slot(rhs_op.slot) : nullptr;
+	const int64_t lc = l_const && !lc_null ? ReadIntFromOperandRow(arena, lhs_op, 0) : 0;
+	const int64_t rc = r_const && !rc_null ? ReadIntFromOperandRow(arena, rhs_op, 0) : 0;
+	int64_t *out_ptr = arena.EnsureInt64Slot(out_op.slot);
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (lc_null || rc_null || (l_has && l_nulls[row] != 0) || (r_has && r_nulls[row] != 0))
+		{
+			out_nulls[row] = 1;
+			return;
+		}
+		const int64_t l = l_const ? lc : (lp32 ? static_cast<int64_t>(lp32[row]) : lp64[row]);
+		const int64_t r = r_const ? rc : (rp32 ? static_cast<int64_t>(rp32[row]) : rp64[row]);
+		out_ptr[row] = fn(l, r);
+		out_nulls[row] = 0;
+	});
+}
+
+/* =========================================================================
+ * Int32 / Int64 / Double KernelFn entry points
+ * ========================================================================= */
+template <typename Op>
+void
+Int32CheckedBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (lhs_op.bank == BatchVectorBank::INT32 &&
+		rhs_op.bank == BatchVectorBank::INT32 &&
+		step.out.bank == BatchVectorBank::INT32)
+	{
+		BinaryExecuteChecked<Op, int32_t>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	ExecuteMixedBankInt32Binary(ctx, batch, lhs_op, rhs_op, step.out, [](int32_t l, int32_t r) {
+		int32_t res = 0;
+		if (YAAP_UNLIKELY(Op::Overflow(l, r, &res)))
+			Op::ThrowOverflow();
+		return res;
+	});
+}
+
+template <typename Op>
+void
+Int32BinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (lhs_op.bank == BatchVectorBank::INT32 &&
+		rhs_op.bank == BatchVectorBank::INT32 &&
+		step.out.bank == BatchVectorBank::INT32)
+	{
+		BinaryExecute<Op, int32_t, int32_t, int32_t>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	ExecuteMixedBankInt32Binary(ctx, batch, lhs_op, rhs_op, step.out, Op::Apply);
+}
+
+template <typename Op>
+void
+Int32CheckedUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &in_op = program.GetArg(step, 0);
+	if (in_op.bank == BatchVectorBank::INT32 && step.out.bank == BatchVectorBank::INT32)
+	{
+		UnaryExecuteChecked<Op, int32_t, int32_t>(ctx, batch, in_op, step.out);
+		return;
+	}
+	ExecuteMixedBankInt32Unary(ctx, batch, in_op, step.out, [](int32_t v) {
+		if (YAAP_UNLIKELY(Op::WillOverflow(v)))
+			Op::ThrowOverflow();
+		return Op::ApplyUnchecked(v);
+	});
+}
+
+template <typename Op>
+void
+Int64CheckedBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (lhs_op.bank == BatchVectorBank::INT64 &&
+		rhs_op.bank == BatchVectorBank::INT64 &&
+		step.out.bank == BatchVectorBank::INT64)
+	{
+		BinaryExecuteChecked<Op, int64_t>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	ExecuteMixedBankInt64Binary(ctx, batch, lhs_op, rhs_op, step.out, [](int64_t l, int64_t r) {
+		int64_t res = 0;
+		if (YAAP_UNLIKELY(Op::Overflow(l, r, &res)))
+			Op::ThrowOverflow();
+		return res;
+	});
+}
+
+template <typename Op>
+void
+Int64BinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (lhs_op.bank == BatchVectorBank::INT64 &&
+		rhs_op.bank == BatchVectorBank::INT64 &&
+		step.out.bank == BatchVectorBank::INT64)
+	{
+		BinaryExecute<Op, int64_t, int64_t, int64_t>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	ExecuteMixedBankInt64Binary(ctx, batch, lhs_op, rhs_op, step.out, Op::Apply);
+}
+
+template <typename Op>
+void
+Int64CheckedUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &in_op = program.GetArg(step, 0);
+	if (in_op.bank == BatchVectorBank::INT64 && step.out.bank == BatchVectorBank::INT64)
+	{
+		UnaryExecuteChecked<Op, int64_t, int64_t>(ctx, batch, in_op, step.out);
+		return;
+	}
+	EvalBatchArena &arena = *batch.arena;
+	const bool in_const = arena.IsConstant(in_op.slot);
+	if (ctx.active_rows_override == nullptr && in_const)
+	{
+		if (arena.ConstantIsNull(in_op.slot))
 		{
 			arena.SetInt64Constant(step.out.slot, 0, true);
 			return;
 		}
+		const int64_t v = ReadIntFromOperandRow(arena, in_op, 0);
+		if (YAAP_UNLIKELY(Op::WillOverflow(v)))
+			Op::ThrowOverflow();
+		arena.SetInt64Constant(step.out.slot, Op::ApplyUnchecked(v), false);
+		return;
+	}
+	arena.ClearConstant(step.out.slot);
+	arena.ClearWide128(step.out.slot);
+	if (!in_const) EnsureMaterializedFlat(arena, in_op);
+	const uint8_t *in_nulls = in_const ? nullptr : arena.TryNullsSlot(in_op.slot);
+	const bool in_has = !in_const && ColumnHasNulls(in_nulls, batch.physical_count);
+	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
+	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	int64_t *out_ptr = arena.EnsureInt64Slot(step.out.slot);
+	const int32_t *ip32 = (!in_const && in_op.bank == BatchVectorBank::INT32) ? arena.EnsureInt32Slot(in_op.slot) : nullptr;
+	const int64_t ic = in_const && !ic_null ? ReadIntFromOperandRow(arena, in_op, 0) : 0;
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (ic_null || (in_has && in_nulls[row] != 0))
+		{
+			out_nulls[row] = 1;
+			return;
+		}
+		const int64_t v = in_const ? ic : static_cast<int64_t>(ip32[row]);
+		if (YAAP_UNLIKELY(Op::WillOverflow(v)))
+			Op::ThrowOverflow();
+		out_ptr[row] = Op::ApplyUnchecked(v);
+		out_nulls[row] = 0;
+	});
+}
 
-		arena.ClearConstant(step.out.slot);
-		if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
-		if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+template <typename Op>
+void
+DoubleBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	BinaryExecute<Op, double, double, double>(
+		ctx, batch, program.GetArg(step, 0), program.GetArg(step, 1), step.out);
+}
 
-		const bool any_wide =
-			(l_const ? arena.ConstantIsWide128(lhs_op.slot) : arena.HasWide128(lhs_op.slot)) ||
-			(r_const ? arena.ConstantIsWide128(rhs_op.slot) : arena.HasWide128(rhs_op.slot));
-		const bool exact_aligned =
-			(op_ == ArithOp::MUL && lhs_scale + rhs_scale == out_scale) ||
-			((op_ == ArithOp::ADD || op_ == ArithOp::SUB) &&
-			 lhs_scale == out_scale && rhs_scale == out_scale);
+void
+DoubleDivFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (arena.IsConstant(rhs_op.slot) &&
+		!arena.ConstantIsNull(rhs_op.slot) &&
+		arena.ConstantDouble(rhs_op.slot) != 0.0)
+	{
+		BinaryExecute<DivF64UncheckedOp, double, double, double>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	BinaryExecute<DivF64Op, double, double, double>(ctx, batch, lhs_op, rhs_op, step.out);
+}
 
-		int64_t lc_orig = 0, lc_scaled = 0;
-		int64_t rc_orig = 0, rc_scaled = 0;
-		bool add_sub_const_rescaled = false;
-		if ((op_ == ArithOp::ADD || op_ == ArithOp::SUB) && !any_wide && l_const != r_const)
+template <typename Op>
+void
+DoubleUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	UnaryExecute<Op, double, double>(ctx, batch, program.GetArg(step, 0), step.out);
+}
+
+/* =========================================================================
+ * Decimal Scaled Int64 / Automatic Wide128 Promotion Kernels (Specialized)
+ * ========================================================================= */
+template <ArithOp Op>
+void
+DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	const bool l_const = arena.IsConstant(lhs_op.slot);
+	const bool r_const = arena.IsConstant(rhs_op.slot);
+	const int lhs_scale = lhs_op.type.scale;
+	const int rhs_scale = rhs_op.type.scale;
+	const int out_scale = step.out.type.scale;
+
+	auto eval_wide = [&](NumericWideInt l, NumericWideInt r) -> NumericWideInt {
+		if constexpr (Op == ArithOp::ADD)
+		{
+			if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
+			if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
+			return l + r;
+		}
+		else if constexpr (Op == ArithOp::SUB)
+		{
+			if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
+			if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
+			return l - r;
+		}
+		else if constexpr (Op == ArithOp::MUL)
+		{
+			NumericWideInt prod = l * r;
+			const int prod_scale = lhs_scale + rhs_scale;
+			if (prod_scale > out_scale)
+				return prod / Pow10WideInt(prod_scale - out_scale);
+			if (out_scale > prod_scale)
+				return RescaleWideIntUp(prod, out_scale - prod_scale);
+			return prod;
+		}
+		else if constexpr (Op == ArithOp::DIV)
+		{
+			if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
+				throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			const int factor_exp = out_scale + rhs_scale - lhs_scale;
+			if (factor_exp >= 0)
+				return RescaleWideIntUp(l, factor_exp) / r;
+			return l / RescaleWideIntUp(r, -factor_exp);
+		}
+		else
+		{
+			if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
+				throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			if (lhs_scale < out_scale) l = RescaleWideIntUp(l, out_scale - lhs_scale);
+			if (rhs_scale < out_scale) r = RescaleWideIntUp(r, out_scale - rhs_scale);
+			return l % r;
+		}
+	};
+
+	auto read_wide_const = [&](const StepOperand &op) -> NumericWideInt {
+		if (op.bank == BatchVectorBank::INT32)
+			return WideIntFromInt64(arena.ConstantInt32(op.slot));
+		return arena.ConstantWide128(op.slot);
+	};
+
+	if (ctx.active_rows_override == nullptr && l_const && r_const)
+	{
+		if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
+		{
+			arena.SetInt64Constant(step.out.slot, 0, true);
+			return;
+		}
+		arena.SetWide128Constant(step.out.slot,
+								 eval_wide(read_wide_const(lhs_op), read_wide_const(rhs_op)),
+								 false);
+		return;
+	}
+	if (ctx.active_rows_override == nullptr &&
+		((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
+		 (r_const && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		arena.SetInt64Constant(step.out.slot, 0, true);
+		return;
+	}
+
+	arena.ClearConstant(step.out.slot);
+	if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
+	if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+
+	const bool any_wide =
+		(l_const ? arena.ConstantIsWide128(lhs_op.slot) : arena.HasWide128(lhs_op.slot)) ||
+		(r_const ? arena.ConstantIsWide128(rhs_op.slot) : arena.HasWide128(rhs_op.slot));
+	const bool exact_aligned =
+		(Op == ArithOp::MUL && lhs_scale + rhs_scale == out_scale) ||
+		((Op == ArithOp::ADD || Op == ArithOp::SUB) &&
+		 lhs_scale == out_scale && rhs_scale == out_scale);
+
+	int64_t lc_orig = 0, lc_scaled = 0;
+	int64_t rc_orig = 0, rc_scaled = 0;
+	bool add_sub_const_rescaled = false;
+	if constexpr (Op == ArithOp::ADD || Op == ArithOp::SUB)
+	{
+		if (!any_wide && l_const != r_const)
 		{
 			if (!l_const && r_const && lhs_scale == out_scale && rhs_scale < out_scale &&
 				!arena.ConstantIsNull(rhs_op.slot))
@@ -606,15 +694,20 @@ public:
 					!__builtin_mul_overflow(lc_orig, mult, &lc_scaled);
 			}
 		}
+	}
 
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *l_nulls = l_const ? nullptr : arena.EnsureNullsSlot(lhs_op.slot);
-		const uint8_t *r_nulls = r_const ? nullptr : arena.EnsureNullsSlot(rhs_op.slot);
-		const uint16_t count = batch.physical_count;
-		const bool dense = batch.IsDenseForArithmetic(ctx);
-		const bool in_place = (!l_const && step.out.slot == lhs_op.slot) ||
-							  (!r_const && step.out.slot == rhs_op.slot);
+	const uint16_t count = batch.physical_count;
+	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	const uint8_t *l_nulls = l_const ? nullptr : arena.TryNullsSlot(lhs_op.slot);
+	const uint8_t *r_nulls = r_const ? nullptr : arena.TryNullsSlot(rhs_op.slot);
+	const bool l_has = !l_const && ColumnHasNulls(l_nulls, count);
+	const bool r_has = !r_const && ColumnHasNulls(r_nulls, count);
+	const bool dense = batch.IsDenseForArithmetic(ctx);
+	const bool in_place = (!l_const && step.out.slot == lhs_op.slot) ||
+						  (!r_const && step.out.slot == rhs_op.slot);
 
+	if constexpr (Op == ArithOp::ADD || Op == ArithOp::SUB || Op == ArithOp::MUL)
+	{
 		if (dense && !any_wide && (exact_aligned || add_sub_const_rescaled) &&
 			lhs_op.bank == BatchVectorBank::INT64 &&
 			rhs_op.bank == BatchVectorBank::INT64)
@@ -624,20 +717,19 @@ public:
 
 			if (!l_const && !r_const)
 			{
-				bool any_null = false;
-				PropagateBinaryNulls(out_nulls, l_nulls, r_nulls, count, any_null);
+				PropagateBinaryNullsKnown(out_nulls, l_nulls, l_has, r_nulls, r_has, count);
 				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
 				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
 				const uint64_t fold_l = MaxSignMagnitudeFold(lp, count);
 				const uint64_t fold_r = MaxSignMagnitudeFold(rp, count);
-				const bool safe = (op_ == ArithOp::MUL)
+				const bool safe = (Op == ArithOp::MUL)
 					? (SignMagnitudeBitsFromFold(fold_l) + SignMagnitudeBitsFromFold(fold_r) <= 62)
 					: ((fold_l | fold_r) < (1ULL << 62));
 				if (YAAP_LIKELY(safe))
 				{
-					if (op_ == ArithOp::MUL)
+					if constexpr (Op == ArithOp::MUL)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] * rp[r];
-					else if (op_ == ArithOp::ADD)
+					else if constexpr (Op == ArithOp::ADD)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] + rp[r];
 					else
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] - rp[r];
@@ -645,14 +737,14 @@ public:
 				}
 				if (!in_place)
 				{
-					bool ov = false;
-					if (op_ == ArithOp::MUL)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_mul_overflow(lp[r], rp[r], &out_ptr[r]);
-					else if (op_ == ArithOp::ADD)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_add_overflow(lp[r], rp[r], &out_ptr[r]);
+					uint8_t ov = 0;
+					if constexpr (Op == ArithOp::MUL)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_mul_overflow(lp[r], rp[r], &out_ptr[r]));
+					else if constexpr (Op == ArithOp::ADD)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_add_overflow(lp[r], rp[r], &out_ptr[r]));
 					else
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_sub_overflow(lp[r], rp[r], &out_ptr[r]);
-					if (YAAP_UNLIKELY(ov))
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lp[r], rp[r], &out_ptr[r]));
+					if (YAAP_UNLIKELY(ov != 0))
 					{
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
@@ -665,20 +757,20 @@ public:
 			}
 			else if (!l_const && r_const)
 			{
-				PropagateUnaryNulls(out_nulls, l_nulls, count);
+				PropagateUnaryNullsKnown(out_nulls, l_nulls, l_has, count);
 				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
 				const int64_t r_orig = add_sub_const_rescaled ? rc_orig : arena.ConstantInt64(rhs_op.slot);
 				const int64_t rc = add_sub_const_rescaled ? rc_scaled : r_orig;
 				const uint64_t fold_l = MaxSignMagnitudeFold(lp, count);
 				const uint64_t fold_r = FoldInt64SignMagnitude(rc);
-				const bool safe = (op_ == ArithOp::MUL)
+				const bool safe = (Op == ArithOp::MUL)
 					? (rc == 0 || SignMagnitudeBitsFromFold(fold_l) + SignMagnitudeBitsFromFold(fold_r) <= 62)
 					: ((fold_l | fold_r) < (1ULL << 62));
 				if (YAAP_LIKELY(safe))
 				{
-					if (op_ == ArithOp::MUL)
+					if constexpr (Op == ArithOp::MUL)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] * rc;
-					else if (op_ == ArithOp::ADD)
+					else if constexpr (Op == ArithOp::ADD)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] + rc;
 					else
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] - rc;
@@ -686,14 +778,14 @@ public:
 				}
 				if (!in_place)
 				{
-					bool ov = false;
-					if (op_ == ArithOp::MUL)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_mul_overflow(lp[r], rc, &out_ptr[r]);
-					else if (op_ == ArithOp::ADD)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_add_overflow(lp[r], rc, &out_ptr[r]);
+					uint8_t ov = 0;
+					if constexpr (Op == ArithOp::MUL)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_mul_overflow(lp[r], rc, &out_ptr[r]));
+					else if constexpr (Op == ArithOp::ADD)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_add_overflow(lp[r], rc, &out_ptr[r]));
 					else
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_sub_overflow(lp[r], rc, &out_ptr[r]);
-					if (YAAP_UNLIKELY(ov))
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lp[r], rc, &out_ptr[r]));
+					if (YAAP_UNLIKELY(ov != 0))
 					{
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
@@ -706,20 +798,20 @@ public:
 			}
 			else if (l_const && !r_const)
 			{
-				PropagateUnaryNulls(out_nulls, r_nulls, count);
+				PropagateUnaryNullsKnown(out_nulls, r_nulls, r_has, count);
 				const int64_t l_orig = add_sub_const_rescaled ? lc_orig : arena.ConstantInt64(lhs_op.slot);
 				const int64_t lc = add_sub_const_rescaled ? lc_scaled : l_orig;
 				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
 				const uint64_t fold_l = FoldInt64SignMagnitude(lc);
 				const uint64_t fold_r = MaxSignMagnitudeFold(rp, count);
-				const bool safe = (op_ == ArithOp::MUL)
+				const bool safe = (Op == ArithOp::MUL)
 					? (lc == 0 || SignMagnitudeBitsFromFold(fold_l) + SignMagnitudeBitsFromFold(fold_r) <= 62)
 					: ((fold_l | fold_r) < (1ULL << 62));
 				if (YAAP_LIKELY(safe))
 				{
-					if (op_ == ArithOp::MUL)
+					if constexpr (Op == ArithOp::MUL)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lc * rp[r];
-					else if (op_ == ArithOp::ADD)
+					else if constexpr (Op == ArithOp::ADD)
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lc + rp[r];
 					else
 						for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lc - rp[r];
@@ -727,14 +819,14 @@ public:
 				}
 				if (!in_place)
 				{
-					bool ov = false;
-					if (op_ == ArithOp::MUL)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_mul_overflow(lc, rp[r], &out_ptr[r]);
-					else if (op_ == ArithOp::ADD)
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_add_overflow(lc, rp[r], &out_ptr[r]);
+					uint8_t ov = 0;
+					if constexpr (Op == ArithOp::MUL)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_mul_overflow(lc, rp[r], &out_ptr[r]));
+					else if constexpr (Op == ArithOp::ADD)
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_add_overflow(lc, rp[r], &out_ptr[r]));
 					else
-						for (uint16_t r = 0; r < count; ++r) ov |= __builtin_sub_overflow(lc, rp[r], &out_ptr[r]);
-					if (YAAP_UNLIKELY(ov))
+						for (uint16_t r = 0; r < count; ++r) ov |= static_cast<uint8_t>(__builtin_sub_overflow(lc, rp[r], &out_ptr[r]));
+					if (YAAP_UNLIKELY(ov != 0))
 					{
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
@@ -746,384 +838,222 @@ public:
 				}
 			}
 		}
-
-		if (!in_place)
-			arena.ClearWide128(step.out.slot);
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-				(r_const && arena.ConstantIsNull(rhs_op.slot)) ||
-				(!l_const && l_nulls[row] != 0) ||
-				(!r_const && r_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const NumericWideInt lv = l_const
-				? read_wide_const(lhs_op)
-				: (lhs_op.bank == BatchVectorBank::INT32
-					   ? WideIntFromInt64(arena.TryInt32Slot(lhs_op.slot)[row])
-					   : arena.GetWide128(lhs_op.slot, row));
-			const NumericWideInt rv = r_const
-				? read_wide_const(rhs_op)
-				: (rhs_op.bank == BatchVectorBank::INT32
-					   ? WideIntFromInt64(arena.TryInt32Slot(rhs_op.slot)[row])
-					   : arena.GetWide128(rhs_op.slot, row));
-			StoreWideOrInt64(arena, step.out.slot, row, eval_wide(lv, rv));
-			out_nulls[row] = 0;
-		});
 	}
 
-private:
-	ArithOp op_;
-};
+	if (!in_place)
+		arena.ClearWide128(step.out.slot);
+	const bool lc_null = l_const && arena.ConstantIsNull(lhs_op.slot);
+	const bool rc_null = r_const && arena.ConstantIsNull(rhs_op.slot);
+	const int32_t *lp32 = (!l_const && lhs_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(lhs_op.slot) : nullptr;
+	const int32_t *rp32 = (!r_const && rhs_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(rhs_op.slot) : nullptr;
+	const NumericWideInt lc_wide = (l_const && !lc_null) ? read_wide_const(lhs_op) : WideIntFromInt64(0);
+	const NumericWideInt rc_wide = (r_const && !rc_null) ? read_wide_const(rhs_op) : WideIntFromInt64(0);
 
-class DecimalUnaryKernel final : public NativeScalarFunction {
-public:
-	enum class Kind : uint8_t { NEG, ABS, ROUND, FLOOR, CEIL, RESCALE };
-
-	DecimalUnaryKernel(NativeKernelId id, Kind kind)
-		: NativeScalarFunction(id, FunctionProperties{true, true, false, ExecutionPlacement::ANY_WORKER}),
-		  kind_(kind) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		const int in_scale = in_op.type.scale;
-		const int out_scale = step.out.type.scale;
-		int target_digits = 0;
-		if (kind_ == Kind::ROUND)
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (lc_null || rc_null || (l_has && l_nulls[row] != 0) || (r_has && r_nulls[row] != 0))
 		{
-			if (step.n_args >= 2)
+			out_nulls[row] = 1;
+			return;
+		}
+		const NumericWideInt lv = l_const
+			? lc_wide
+			: (lp32 != nullptr ? WideIntFromInt64(lp32[row]) : arena.GetWide128(lhs_op.slot, row));
+		const NumericWideInt rv = r_const
+			? rc_wide
+			: (rp32 != nullptr ? WideIntFromInt64(rp32[row]) : arena.GetWide128(rhs_op.slot, row));
+		StoreWideOrInt64(arena, step.out.slot, row, eval_wide(lv, rv));
+		out_nulls[row] = 0;
+	});
+}
+
+enum class DecimalUnaryKind : uint8_t { NEG, ABS, ROUND, FLOOR, CEIL, RESCALE };
+
+template <DecimalUnaryKind Kind>
+void
+DecimalUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &in_op = program.GetArg(step, 0);
+	const int in_scale = in_op.type.scale;
+	const int out_scale = step.out.type.scale;
+	int target_digits = 0;
+	if constexpr (Kind == DecimalUnaryKind::ROUND)
+	{
+		if (step.n_args >= 2)
+		{
+			const StepOperand &dig_op = program.GetArg(step, 1);
+			if (arena.IsConstant(dig_op.slot))
 			{
-				const StepOperand &dig_op = program.GetArg(step, 1);
-				if (arena.IsConstant(dig_op.slot))
+				if (arena.ConstantIsNull(dig_op.slot))
 				{
-					if (arena.ConstantIsNull(dig_op.slot))
+					if (ctx.active_rows_override == nullptr)
+						arena.SetInt64Constant(step.out.slot, 0, true);
+					else
 					{
-						if (ctx.active_rows_override == nullptr)
-							arena.SetInt64Constant(step.out.slot, 0, true);
-						else
-						{
-							uint8_t *on = arena.EnsureNullsSlot(step.out.slot);
-							batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
-						}
-						return;
+						uint8_t *on = arena.EnsureNullsSlot(step.out.slot);
+						batch.ForEachActiveRow(ctx, [&](uint16_t row) { on[row] = 1; });
 					}
-					target_digits = static_cast<int>(ReadIntFromOperandRow(arena, dig_op, 0));
+					return;
 				}
-				else
-				{
-					target_digits = static_cast<int>(static_cast<int32_t>(step.op_param));
-				}
+				target_digits = static_cast<int>(ReadIntFromOperandRow(arena, dig_op, 0));
 			}
 			else
 			{
 				target_digits = static_cast<int>(static_cast<int32_t>(step.op_param));
 			}
 		}
-
-		auto eval_val = [&](NumericWideInt v) -> NumericWideInt {
-			switch (kind_)
-			{
-				case Kind::NEG:
-					return -v;
-				case Kind::ABS:
-					return v < WideIntFromInt64(0) ? -v : v;
-				case Kind::RESCALE:
-				{
-					if (out_scale == in_scale)
-						return v;
-					if (out_scale > in_scale)
-						return RescaleWideIntUp(v, out_scale - in_scale);
-					return v / Pow10WideInt(in_scale - out_scale);
-				}
-				case Kind::FLOOR:
-				case Kind::CEIL:
-				{
-					if (in_scale <= 0)
-						return v;
-					const NumericWideInt div = Pow10WideInt(in_scale);
-					NumericWideInt q = v / div;
-					const NumericWideInt r = v % div;
-					if (kind_ == Kind::FLOOR && r < WideIntFromInt64(0))
-						q = q - WideIntFromInt64(1);
-					else if (kind_ == Kind::CEIL && r > WideIntFromInt64(0))
-						q = q + WideIntFromInt64(1);
-					if (out_scale > 0)
-						q = RescaleWideIntUp(q, out_scale);
-					return q;
-				}
-				case Kind::ROUND:
-				{
-					if (target_digits >= in_scale)
-						return RescaleWideIntUp(v, target_digits - in_scale);
-					if (target_digits >= 0)
-					{
-						const NumericWideInt div = Pow10WideInt(in_scale - target_digits);
-						const NumericWideInt half = div / WideIntFromInt64(2);
-						return (v >= WideIntFromInt64(0))
-							? ((v + half) / div)
-							: -((-v + half) / div);
-					}
-					const int neg_digits = -target_digits;
-					const NumericWideInt div = Pow10WideInt(in_scale + neg_digits);
-					const NumericWideInt half = div / WideIntFromInt64(2);
-					const NumericWideInt q = (v >= WideIntFromInt64(0))
-						? ((v + half) / div)
-						: -((-v + half) / div);
-					return q * Pow10WideInt(neg_digits);
-				}
-			}
-			return v;
-		};
-
-		if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
+		else
 		{
-			if (arena.ConstantIsNull(in_op.slot))
-			{
-				arena.SetInt64Constant(step.out.slot, 0, true);
-				return;
-			}
-			const NumericWideInt v = (in_op.bank == BatchVectorBank::INT32)
-				? WideIntFromInt64(arena.ConstantInt32(in_op.slot))
-				: arena.ConstantWide128(in_op.slot);
-			arena.SetWide128Constant(step.out.slot, eval_val(v), false);
-			return;
+			target_digits = static_cast<int>(static_cast<int32_t>(step.op_param));
 		}
-
-		arena.ClearConstant(step.out.slot);
-		if (step.out.slot != in_op.slot)
-			arena.ClearWide128(step.out.slot);
-		EnsureMaterializedFlat(arena, in_op);
-		const uint8_t *in_nulls = arena.EnsureNullsSlot(in_op.slot);
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_nulls[row] != 0)
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			const NumericWideInt v = (in_op.bank == BatchVectorBank::INT32)
-				? WideIntFromInt64(arena.TryInt32Slot(in_op.slot)[row])
-				: arena.GetWide128(in_op.slot, row);
-			StoreWideOrInt64(arena, step.out.slot, row, eval_val(v));
-			out_nulls[row] = 0;
-		});
 	}
 
-private:
-	Kind kind_;
-};
-
-/* =========================================================================
- * IEEE-754 Double Arithmetic
- * ========================================================================= */
-class DoubleBinaryKernel final : public NativeScalarFunction {
-public:
-	DoubleBinaryKernel(NativeKernelId id, ArithOp op)
-		: NativeScalarFunction(id, FunctionProperties{true, true, op == ArithOp::DIV, ExecutionPlacement::ANY_WORKER}),
-		  op_(op) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &lhs_op = program.GetArg(step, 0);
-		const StepOperand &rhs_op = program.GetArg(step, 1);
-		const bool l_const = arena.IsConstant(lhs_op.slot);
-		const bool r_const = arena.IsConstant(rhs_op.slot);
-
-		auto eval_f64 = [&](double l, double r) -> double {
-			switch (op_)
-			{
-				case ArithOp::ADD: return l + r;
-				case ArithOp::SUB: return l - r;
-				case ArithOp::MUL: return l * r;
-				case ArithOp::DIV:
-					if (YAAP_UNLIKELY(r == 0.0))
-						throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-					return l / r;
-				default: return 0.0;
-			}
-		};
-
-		if (ctx.active_rows_override == nullptr && l_const && r_const)
+	auto eval_val = [&](NumericWideInt v) -> NumericWideInt {
+		if constexpr (Kind == DecimalUnaryKind::NEG)
 		{
-			if (arena.ConstantIsNull(lhs_op.slot) || arena.ConstantIsNull(rhs_op.slot))
-			{
-				arena.SetDoubleConstant(step.out.slot, 0.0, true);
-				return;
-			}
-			arena.SetDoubleConstant(step.out.slot,
-									eval_f64(arena.ConstantDouble(lhs_op.slot),
-											 arena.ConstantDouble(rhs_op.slot)),
-									false);
-			return;
+			return -v;
 		}
-		if (ctx.active_rows_override == nullptr &&
-			((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-			 (r_const && arena.ConstantIsNull(rhs_op.slot))))
+		else if constexpr (Kind == DecimalUnaryKind::ABS)
 		{
-			arena.SetDoubleConstant(step.out.slot, 0.0, true);
-			return;
+			return v < WideIntFromInt64(0) ? -v : v;
 		}
-
-		arena.ClearConstant(step.out.slot);
-		if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
-		if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const uint8_t *l_nulls = l_const ? nullptr : arena.EnsureNullsSlot(lhs_op.slot);
-		const uint8_t *r_nulls = r_const ? nullptr : arena.EnsureNullsSlot(rhs_op.slot);
-		double *out_ptr = arena.EnsureDoubleSlot(step.out.slot);
-		const uint16_t count = batch.physical_count;
-
-		if (batch.IsDenseForArithmetic(ctx) && op_ != ArithOp::DIV && !l_const && !r_const)
+		else if constexpr (Kind == DecimalUnaryKind::RESCALE)
 		{
-			bool any_null = false;
-			PropagateBinaryNulls(out_nulls, l_nulls, r_nulls, count, any_null);
-			const double *__restrict lp = arena.EnsureDoubleSlot(lhs_op.slot);
-			const double *__restrict rp = arena.EnsureDoubleSlot(rhs_op.slot);
-			if (op_ == ArithOp::ADD)
-				for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] + rp[r];
-			else if (op_ == ArithOp::SUB)
-				for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] - rp[r];
+			if (out_scale == in_scale)
+				return v;
+			if (out_scale > in_scale)
+				return RescaleWideIntUp(v, out_scale - in_scale);
+			return v / Pow10WideInt(in_scale - out_scale);
+		}
+		else if constexpr (Kind == DecimalUnaryKind::FLOOR || Kind == DecimalUnaryKind::CEIL)
+		{
+			if (in_scale <= 0)
+				return v;
+			const NumericWideInt div = Pow10WideInt(in_scale);
+			NumericWideInt q = v / div;
+			const NumericWideInt r = v % div;
+			if constexpr (Kind == DecimalUnaryKind::FLOOR)
+			{
+				if (r < WideIntFromInt64(0))
+					q = q - WideIntFromInt64(1);
+			}
 			else
-				for (uint16_t r = 0; r < count; ++r) out_ptr[r] = lp[r] * rp[r];
-			return;
+			{
+				if (r > WideIntFromInt64(0))
+					q = q + WideIntFromInt64(1);
+			}
+			if (out_scale > 0)
+				q = RescaleWideIntUp(q, out_scale);
+			return q;
 		}
-
-		const double *lp = l_const ? nullptr : arena.EnsureDoubleSlot(lhs_op.slot);
-		const double *rp = r_const ? nullptr : arena.EnsureDoubleSlot(rhs_op.slot);
-		const double lc = l_const ? arena.ConstantDouble(lhs_op.slot) : 0.0;
-		const double rc = r_const ? arena.ConstantDouble(rhs_op.slot) : 0.0;
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if ((l_const && arena.ConstantIsNull(lhs_op.slot)) ||
-				(r_const && arena.ConstantIsNull(rhs_op.slot)) ||
-				(!l_const && l_nulls[row] != 0) ||
-				(!r_const && r_nulls[row] != 0))
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			out_ptr[row] = eval_f64(l_const ? lc : lp[row], r_const ? rc : rp[row]);
-			out_nulls[row] = 0;
-		});
-	}
-
-private:
-	ArithOp op_;
-};
-
-class DoubleUnaryKernel final : public NativeScalarFunction {
-public:
-	enum class Kind : uint8_t { NEG, ABS, ROUND, FLOOR, CEIL };
-
-	DoubleUnaryKernel(NativeKernelId id, Kind kind)
-		: NativeScalarFunction(id, FunctionProperties{true, true, false, ExecutionPlacement::ANY_WORKER}),
-		  kind_(kind) {}
-
-	void Execute(EvalCtx &ctx,
-				 EvalBatch &batch,
-				 const SerializedExprStep &step,
-				 const ExprProgram &program) const override
-	{
-		EvalBatchArena &arena = *batch.arena;
-		const StepOperand &in_op = program.GetArg(step, 0);
-		auto eval_val = [&](double v) -> double {
-			switch (kind_)
-			{
-				case Kind::NEG:   return -v;
-				case Kind::ABS:   return std::fabs(v);
-				case Kind::ROUND: return std::rint(v);
-				case Kind::FLOOR: return std::floor(v);
-				case Kind::CEIL:  return std::ceil(v);
-			}
-			return v;
-		};
-		if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
+		else
 		{
-			if (arena.ConstantIsNull(in_op.slot))
+			if (target_digits >= in_scale)
+				return RescaleWideIntUp(v, target_digits - in_scale);
+			if (target_digits >= 0)
 			{
-				arena.SetDoubleConstant(step.out.slot, 0.0, true);
-				return;
+				const NumericWideInt div = Pow10WideInt(in_scale - target_digits);
+				const NumericWideInt half = div / WideIntFromInt64(2);
+				return (v >= WideIntFromInt64(0))
+					? ((v + half) / div)
+					: -((-v + half) / div);
 			}
-			arena.SetDoubleConstant(step.out.slot, eval_val(arena.ConstantDouble(in_op.slot)), false);
+			const int neg_digits = -target_digits;
+			const NumericWideInt div = Pow10WideInt(in_scale + neg_digits);
+			const NumericWideInt half = div / WideIntFromInt64(2);
+			const NumericWideInt q = (v >= WideIntFromInt64(0))
+				? ((v + half) / div)
+				: -((-v + half) / div);
+			return q * Pow10WideInt(neg_digits);
+		}
+	};
+
+	if (ctx.active_rows_override == nullptr && arena.IsConstant(in_op.slot))
+	{
+		if (arena.ConstantIsNull(in_op.slot))
+		{
+			arena.SetInt64Constant(step.out.slot, 0, true);
 			return;
 		}
-		arena.ClearConstant(step.out.slot);
-		EnsureMaterializedFlat(arena, in_op);
-		const uint8_t *in_nulls = arena.EnsureNullsSlot(in_op.slot);
-		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-		const double *in_ptr = arena.EnsureDoubleSlot(in_op.slot);
-		double *out_ptr = arena.EnsureDoubleSlot(step.out.slot);
-		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-			if (in_nulls[row] != 0)
-			{
-				out_nulls[row] = 1;
-				return;
-			}
-			out_ptr[row] = eval_val(in_ptr[row]);
-			out_nulls[row] = 0;
-		});
+		const NumericWideInt v = (in_op.bank == BatchVectorBank::INT32)
+			? WideIntFromInt64(arena.ConstantInt32(in_op.slot))
+			: arena.ConstantWide128(in_op.slot);
+		arena.SetWide128Constant(step.out.slot, eval_val(v), false);
+		return;
 	}
 
-private:
-	Kind kind_;
-};
+	arena.ClearConstant(step.out.slot);
+	if (step.out.slot != in_op.slot)
+		arena.ClearWide128(step.out.slot);
+	EnsureMaterializedFlat(arena, in_op);
+	const uint8_t *in_nulls = arena.TryNullsSlot(in_op.slot);
+	const bool in_has = ColumnHasNulls(in_nulls, batch.physical_count);
+	uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+	const int32_t *ip32 = (in_op.bank == BatchVectorBank::INT32) ? arena.TryInt32Slot(in_op.slot) : nullptr;
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		if (in_has && in_nulls[row] != 0)
+		{
+			out_nulls[row] = 1;
+			return;
+		}
+		const NumericWideInt v = (ip32 != nullptr)
+			? WideIntFromInt64(ip32[row])
+			: arena.GetWide128(in_op.slot, row);
+		StoreWideOrInt64(arena, step.out.slot, row, eval_val(v));
+		out_nulls[row] = 0;
+	});
+}
 
 }  // namespace
 
 void
 RegisterArithmeticKernels(FunctionRegistry &reg)
 {
+	static constexpr FunctionProperties kPureThrow{true, true, true, ExecutionPlacement::ANY_WORKER};
+	static constexpr FunctionProperties kPureNoThrow{true, true, false, ExecutionPlacement::ANY_WORKER};
+
 	/* INTEGER (32-bit checked) */
-	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kAddI32Checked, ArithOp::ADD));
-	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kSubI32Checked, ArithOp::SUB));
-	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kMulI32Checked, ArithOp::MUL));
-	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kDivI32Checked, ArithOp::DIV));
-	reg.RegisterKernel(std::make_unique<Int32CheckedBinaryKernel>(NativeKernelId::kModI32Checked, ArithOp::MOD));
-	reg.RegisterKernel(std::make_unique<Int32CheckedUnaryKernel>(NativeKernelId::kNegI32Checked, false));
-	reg.RegisterKernel(std::make_unique<Int32CheckedUnaryKernel>(NativeKernelId::kAbsI32Checked, true));
+	reg.RegisterKernel(NativeKernelId::kAddI32Checked, Int32CheckedBinaryFn<AddI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubI32Checked, Int32CheckedBinaryFn<SubI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulI32Checked, Int32CheckedBinaryFn<MulI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivI32Checked, Int32BinaryFn<DivI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModI32Checked, Int32BinaryFn<ModI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegI32Checked, Int32CheckedUnaryFn<NegI32Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsI32Checked, Int32CheckedUnaryFn<AbsI32Op>, kPureThrow);
 
 	/* BIGINT (64-bit checked) */
-	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kAddI64Checked, ArithOp::ADD));
-	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kSubI64Checked, ArithOp::SUB));
-	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kMulI64Checked, ArithOp::MUL));
-	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kDivI64Checked, ArithOp::DIV));
-	reg.RegisterKernel(std::make_unique<Int64CheckedBinaryKernel>(NativeKernelId::kModI64Checked, ArithOp::MOD));
-	reg.RegisterKernel(std::make_unique<Int64CheckedUnaryKernel>(NativeKernelId::kNegI64Checked, false));
-	reg.RegisterKernel(std::make_unique<Int64CheckedUnaryKernel>(NativeKernelId::kAbsI64Checked, true));
+	reg.RegisterKernel(NativeKernelId::kAddI64Checked, Int64CheckedBinaryFn<AddI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubI64Checked, Int64CheckedBinaryFn<SubI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulI64Checked, Int64CheckedBinaryFn<MulI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kDivI64Checked, Int64BinaryFn<DivI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModI64Checked, Int64BinaryFn<ModI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegI64Checked, Int64CheckedUnaryFn<NegI64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsI64Checked, Int64CheckedUnaryFn<AbsI64Op>, kPureThrow);
 
 	/* DECIMAL (scaled int64 + automatic Wide128 overflow promotion) */
-	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kAddDec, ArithOp::ADD));
-	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kSubDec, ArithOp::SUB));
-	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kMulDec, ArithOp::MUL));
-	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kDivDec, ArithOp::DIV));
-	reg.RegisterKernel(std::make_unique<DecimalBinaryKernel>(NativeKernelId::kModDec, ArithOp::MOD));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kNegDec, DecimalUnaryKernel::Kind::NEG));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kAbsDec, DecimalUnaryKernel::Kind::ABS));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kRoundDec, DecimalUnaryKernel::Kind::ROUND));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kFloorDec, DecimalUnaryKernel::Kind::FLOOR));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kCeilDec, DecimalUnaryKernel::Kind::CEIL));
-	reg.RegisterKernel(std::make_unique<DecimalUnaryKernel>(NativeKernelId::kRescaleDec, DecimalUnaryKernel::Kind::RESCALE));
+	reg.RegisterKernel(NativeKernelId::kAddDec, DecimalBinaryFn<ArithOp::ADD>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kSubDec, DecimalBinaryFn<ArithOp::SUB>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kMulDec, DecimalBinaryFn<ArithOp::MUL>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDivDec, DecimalBinaryFn<ArithOp::DIV>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kModDec, DecimalBinaryFn<ArithOp::MOD>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegDec, DecimalUnaryFn<DecimalUnaryKind::NEG>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsDec, DecimalUnaryFn<DecimalUnaryKind::ABS>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kRoundDec, DecimalUnaryFn<DecimalUnaryKind::ROUND>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kFloorDec, DecimalUnaryFn<DecimalUnaryKind::FLOOR>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCeilDec, DecimalUnaryFn<DecimalUnaryKind::CEIL>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kRescaleDec, DecimalUnaryFn<DecimalUnaryKind::RESCALE>, kPureNoThrow);
 
 	/* DOUBLE */
-	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kAddF64, ArithOp::ADD));
-	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kSubF64, ArithOp::SUB));
-	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kMulF64, ArithOp::MUL));
-	reg.RegisterKernel(std::make_unique<DoubleBinaryKernel>(NativeKernelId::kDivF64, ArithOp::DIV));
-	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kNegF64, DoubleUnaryKernel::Kind::NEG));
-	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kAbsF64, DoubleUnaryKernel::Kind::ABS));
-	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kRoundF64, DoubleUnaryKernel::Kind::ROUND));
-	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kFloorF64, DoubleUnaryKernel::Kind::FLOOR));
-	reg.RegisterKernel(std::make_unique<DoubleUnaryKernel>(NativeKernelId::kCeilF64, DoubleUnaryKernel::Kind::CEIL));
+	reg.RegisterKernel(NativeKernelId::kAddF64, DoubleBinaryFn<AddF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kSubF64, DoubleBinaryFn<SubF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kMulF64, DoubleBinaryFn<MulF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kDivF64, DoubleDivFn, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kNegF64, DoubleUnaryFn<NegF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kAbsF64, DoubleUnaryFn<AbsF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kRoundF64, DoubleUnaryFn<RoundF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kFloorF64, DoubleUnaryFn<FloorF64Op>, kPureNoThrow);
+	reg.RegisterKernel(NativeKernelId::kCeilF64, DoubleUnaryFn<CeilF64Op>, kPureNoThrow);
 }
 
 }  // namespace yaap::core::kernels
