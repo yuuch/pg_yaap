@@ -1121,11 +1121,32 @@ private:
 						LogicalType ret_lt,
 						StepOperand &out)
 	{
-		if (bf.provider == FunctionProviderKind::NATIVE)
+		BoundFunction effective_bf = bf;
+		if (effective_bf.provider == FunctionProviderKind::NATIVE)
 		{
+			if (effective_bf.native_kernel_id == NativeKernelId::kCmpU8 && child_ops.size() == 2)
+			{
+				const bool has_string_bank_bpchar =
+					(child_ops[0].type.id == LogicalTypeId::BPCHAR &&
+					 child_ops[0].BankType() == PhysicalType::STRING) ||
+					(child_ops[1].type.id == LogicalTypeId::BPCHAR &&
+					 child_ops[1].BankType() == PhysicalType::STRING);
+				if (has_string_bank_bpchar)
+				{
+					const CmpKind ck = (effective_bf.bind_data.AsCmpKind() == CmpKind::NE)
+						? CmpKind::NE : CmpKind::EQ;
+					effective_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+						NativeKernelId::kCmpStrEqNe,
+						(ck == CmpKind::NE) ? "<>" : "=",
+						{child_ops[0].type, child_ops[1].type},
+						ret_lt,
+						yaap::core::KernelBindData::Cmp(ck));
+				}
+			}
 			const bool allow_single_byte_int8 =
-				(bf.native_kernel_id == NativeKernelId::kIsNull ||
-				 bf.native_kernel_id == NativeKernelId::kIsNotNull);
+				(effective_bf.native_kernel_id == NativeKernelId::kIsNull ||
+				 effective_bf.native_kernel_id == NativeKernelId::kIsNotNull ||
+				 effective_bf.native_kernel_id == NativeKernelId::kCmpU8);
 			if (!allow_single_byte_int8)
 			{
 				for (size_t i = 0; i < child_ops.size(); ++i)
@@ -1149,7 +1170,7 @@ private:
 		const uint8_t dst_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
-		const uint16_t bidx = AddFuncBindingChecked(bf);
+		const uint16_t bidx = AddFuncBindingChecked(effective_bf);
 		if (!ok_)
 			return false;
 		out = MakeStepOperand(dst_slot, ret_lt);
@@ -1157,7 +1178,7 @@ private:
 		step.kind = StepKind::CALL_SCALAR;
 		step.func_binding_idx = bidx;
 		step.out = out;
-		step.bind_data = bf.bind_data;
+		step.bind_data = effective_bf.bind_data;
 		if (!EmitStep(step, &child_ops))
 			return false;
 		for (const auto &cop : child_ops)

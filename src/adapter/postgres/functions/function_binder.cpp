@@ -700,6 +700,36 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			if (children.size() == 2 && IsDeterministicCollation(input_collid))
 			{
 				const bool eq = (static_cast<Oid>(func_oid) == F_TEXTEQ || static_cast<Oid>(func_oid) == F_BPCHAREQ);
+				if (static_cast<Oid>(func_oid) == F_BPCHAREQ || static_cast<Oid>(func_oid) == F_BPCHARNE)
+				{
+					auto is_single_byte_const = [](const yaap::Expression *e) -> bool {
+						const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(e);
+						if (c == nullptr || c->IsNull())
+							return false;
+						const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
+						if (bytes.size() != 1)
+							return false;
+						const uint8_t b = static_cast<uint8_t>(bytes[0]);
+						return b != 0 && b != static_cast<uint8_t>(' ') && b < 0x80;
+					};
+					const bool lhs_col_sb = children[0] && children[0]->return_type.IsSingleByteChar();
+					const bool rhs_col_sb = children[1] && children[1]->return_type.IsSingleByteChar();
+					const int const_idx =
+						(lhs_col_sb && is_single_byte_const(children[1].get())) ? 1 :
+						((rhs_col_sb && is_single_byte_const(children[0].get())) ? 0 : -1);
+					if (const_idx >= 0)
+					{
+						auto *cst = static_cast<yaap::BoundConstantExpression *>(children[const_idx].get());
+						const auto &col_lt = children[1 - const_idx]->return_type;
+						if (!cst->return_type.IsSingleByteChar())
+						{
+							cst->val.SetType(col_lt);
+							cst->return_type = col_lt;
+						}
+						return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpU8, std::move(children),
+											  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
+					}
+				}
 				return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpStrEqNe, std::move(children),
 									  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
 			}

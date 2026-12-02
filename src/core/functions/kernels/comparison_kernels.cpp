@@ -601,8 +601,6 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 
 	/* Prefix-accelerated EQ/NE fast path for column-vs-constant strings/bpchar. */
 	if ((kind == CmpKind::EQ || kind == CmpKind::NE) &&
-		ctx.active_rows_override == nullptr &&
-		!ctx.partial_selection &&
 		l.is_const != r.is_const &&
 		step.out.BankType() == PhysicalType::INT8)
 	{
@@ -610,7 +608,14 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 		const InputView<EvalStringRef> &cst = l.is_const ? l : r;
 		if (cst.is_const_null)
 		{
-			EmitBoolConstant(arena, step.out, false, true);
+			if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+			{
+				EmitBoolConstant(arena, step.out, false, true);
+				return;
+			}
+			arena.ClearConstant(step.out.slot);
+			EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 			return;
 		}
 		const EvalStringRef rr = cst.const_val;
@@ -684,6 +689,27 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 						continue;
 					out_p[i] = check_eq(refs[i]) ? t_val : f_val;
 				}
+			}
+			return;
+		}
+		if (ctx.active_rows_override != nullptr || ctx.partial_selection)
+		{
+			if (!col.has_nulls)
+			{
+				batch.ForEachActiveRow(ctx, [&](uint16_t i) {
+					out_v->set_valid(i);
+					out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				});
+			}
+			else
+			{
+				const EvalValidityMask *cv = col.validity;
+				batch.ForEachActiveRow(ctx, [&](uint16_t i) {
+					const bool is_n = cv->row_is_null(i);
+					out_v->set_row_null(i, is_n);
+					if (!is_n)
+						out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				});
 			}
 			return;
 		}
@@ -852,6 +878,16 @@ SelectDenseBitmaskF64Hot(CmpKind kind,
 	return SelectDenseBitmaskDispatch<double>(kind, l, r, n, out_sel);
 }
 
+YAAP_SIMD_HOT_FN uint16_t
+SelectDenseBitmaskU8Hot(CmpKind kind,
+						const InputView<uint8_t> &l,
+						const InputView<uint8_t> &r,
+						uint16_t n,
+						uint16_t *__restrict out_sel) noexcept
+{
+	return SelectDenseBitmaskDispatch<uint8_t>(kind, l, r, n, out_sel);
+}
+
 template <typename CmpOp, typename T>
 inline uint16_t
 SelectCmpOpViews(EvalCtx &ctx,
@@ -902,15 +938,18 @@ SelectStandardCmpViews(CmpKind kind,
 					   const InputView<T> &r,
 					   uint16_t *out_sel)
 {
-	if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
-				  std::is_same_v<T, int64_t> || std::is_same_v<T, double>)
+	if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, int32_t> ||
+				  std::is_same_v<T, uint32_t> || std::is_same_v<T, int64_t> ||
+				  std::is_same_v<T, double>)
 	{
 		if (batch.IsDenseFlat(ctx) &&
 			!(l.is_const && r.is_const) &&
 			!l.is_const_null &&
 			!r.is_const_null)
 		{
-			if constexpr (std::is_same_v<T, int32_t>)
+			if constexpr (std::is_same_v<T, uint8_t>)
+				return SelectDenseBitmaskU8Hot(kind, l, r, batch.physical_count, out_sel);
+			else if constexpr (std::is_same_v<T, int32_t>)
 				return SelectDenseBitmaskI32Hot(kind, l, r, batch.physical_count, out_sel);
 			else if constexpr (std::is_same_v<T, uint32_t>)
 				return SelectDenseBitmaskU32Hot(kind, l, r, batch.physical_count, out_sel);
@@ -1152,6 +1191,53 @@ SelectDenseBoolCmp(uint16_t count,
 	return out_n;
 }
 
+template <typename PairFn>
+inline uint16_t
+SelectActiveRowsBoolCmp(EvalCtx &ctx,
+						EvalBatch &batch,
+						const EvalValidityMask *l_v,
+						bool l_has,
+						const EvalValidityMask *r_v,
+						bool r_has,
+						CmpKind kind,
+						PairFn &&val_pair,
+						uint16_t *__restrict out_sel)
+{
+	uint16_t out_n = 0;
+	auto run = [&](auto op_tag) {
+		using Op = decltype(op_tag);
+		if (!l_has && !r_has)
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t i) {
+				auto [l, r] = val_pair(i);
+				if (Op::Apply(l, r))
+					out_sel[out_n++] = i;
+			});
+		}
+		else
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t i) {
+				if ((l_has && l_v->row_is_null(i)) || (r_has && r_v->row_is_null(i)))
+					return;
+				auto [l, r] = val_pair(i);
+				if (Op::Apply(l, r))
+					out_sel[out_n++] = i;
+			});
+		}
+	};
+	switch (kind)
+	{
+		case CmpKind::EQ: run(EqOp{}); break;
+		case CmpKind::NE: run(NeOp{}); break;
+		case CmpKind::LT: run(LtOp{}); break;
+		case CmpKind::LE: run(LeOp{}); break;
+		case CmpKind::GT: run(GtOp{}); break;
+		case CmpKind::GE: run(GeOp{}); break;
+		default: break;
+	}
+	return out_n;
+}
+
 uint16_t
 DecimalCmpSelectFn(EvalCtx &ctx,
 				   EvalBatch &batch,
@@ -1172,13 +1258,14 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 	const PhysicalType l_bank = lhs_op.BankType();
 	const PhysicalType r_bank = rhs_op.BankType();
 
-	if (!null_aware && batch.IsDenseFlat(ctx) &&
+	if (!null_aware &&
 		l_bank == PhysicalType::INT64 &&
 		r_bank == PhysicalType::INT64 &&
 		!arena.HasDictionary(lhs_op.slot) &&
 		!arena.HasDictionary(rhs_op.slot))
 	{
 		const uint16_t count = batch.physical_count;
+		const bool dense_flat = batch.IsDenseFlat(ctx);
 		if (l_const != r_const)
 		{
 			const StepOperand &col_op = l_const ? rhs_op : lhs_op;
@@ -1215,29 +1302,39 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 
 			if (fast_ok)
 			{
-				if (!has_nulls)
+				if (dense_flat)
 				{
-					if (col_mult == 1)
+					if (!has_nulls)
 					{
+						if (col_mult == 1)
+						{
+							return SelectDenseBoolCmp(count, out_sel, eff_kind, [&](uint16_t i) {
+								return std::pair<int64_t, int64_t>{cp[i], c_scaled};
+							});
+						}
 						return SelectDenseBoolCmp(count, out_sel, eff_kind, [&](uint16_t i) {
-							return std::pair<int64_t, int64_t>{cp[i], c_scaled};
+							return std::pair<int64_t, int64_t>{cp[i] * col_mult, c_scaled};
 						});
 					}
-					return SelectDenseBoolCmp(count, out_sel, eff_kind, [&](uint16_t i) {
-						return std::pair<int64_t, int64_t>{cp[i] * col_mult, c_scaled};
-					});
+					uint16_t out_n = 0;
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (col_v->row_is_null(i))
+							continue;
+						const int64_t lv = cp[i] * col_mult;
+						const int cmp = (lv > c_scaled) - (lv < c_scaled);
+						if (EvalCmpResult(cmp, eff_kind))
+							out_sel[out_n++] = i;
+					}
+					return out_n;
 				}
-				uint16_t out_n = 0;
-				for (uint16_t i = 0; i < count; ++i)
+				if (col_mult == 1)
 				{
-					if (col_v->row_is_null(i))
-						continue;
-					const int64_t lv = cp[i] * col_mult;
-					const int cmp = (lv > c_scaled) - (lv < c_scaled);
-					if (EvalCmpResult(cmp, eff_kind))
-						out_sel[out_n++] = i;
+					return SelectActiveRowsBoolCmp(ctx, batch, col_v, has_nulls, nullptr, false,
+						eff_kind, [&](uint16_t i) { return std::pair<int64_t, int64_t>{cp[i], c_scaled}; }, out_sel);
 				}
-				return out_n;
+				return SelectActiveRowsBoolCmp(ctx, batch, col_v, has_nulls, nullptr, false,
+					eff_kind, [&](uint16_t i) { return std::pair<int64_t, int64_t>{cp[i] * col_mult, c_scaled}; }, out_sel);
 			}
 		}
 		else if (!l_const && !r_const)
@@ -1256,30 +1353,40 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 				(r_scale < l_scale && CheckSafeScaledInt64(rp, r_v, count, l_scale - r_scale, r_mult));
 			if (fast_ok)
 			{
-				if (!l_has && !r_has)
+				if (dense_flat)
 				{
-					if (l_mult == 1 && r_mult == 1)
+					if (!l_has && !r_has)
 					{
+						if (l_mult == 1 && r_mult == 1)
+						{
+							return SelectDenseBoolCmp(count, out_sel, kind, [&](uint16_t i) {
+								return std::pair<int64_t, int64_t>{lp[i], rp[i]};
+							});
+						}
 						return SelectDenseBoolCmp(count, out_sel, kind, [&](uint16_t i) {
-							return std::pair<int64_t, int64_t>{lp[i], rp[i]};
+							return std::pair<int64_t, int64_t>{lp[i] * l_mult, rp[i] * r_mult};
 						});
 					}
-					return SelectDenseBoolCmp(count, out_sel, kind, [&](uint16_t i) {
-						return std::pair<int64_t, int64_t>{lp[i] * l_mult, rp[i] * r_mult};
-					});
+					uint16_t out_n = 0;
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if ((l_has && l_v->row_is_null(i)) || (r_has && r_v->row_is_null(i)))
+							continue;
+						const int64_t lv = lp[i] * l_mult;
+						const int64_t rv = rp[i] * r_mult;
+						const int cmp = (lv > rv) - (lv < rv);
+						if (EvalCmpResult(cmp, kind))
+							out_sel[out_n++] = i;
+					}
+					return out_n;
 				}
-				uint16_t out_n = 0;
-				for (uint16_t i = 0; i < count; ++i)
+				if (l_mult == 1 && r_mult == 1)
 				{
-					if ((l_has && l_v->row_is_null(i)) || (r_has && r_v->row_is_null(i)))
-						continue;
-					const int64_t lv = lp[i] * l_mult;
-					const int64_t rv = rp[i] * r_mult;
-					const int cmp = (lv > rv) - (lv < rv);
-					if (EvalCmpResult(cmp, kind))
-						out_sel[out_n++] = i;
+					return SelectActiveRowsBoolCmp(ctx, batch, l_v, l_has, r_v, r_has,
+						kind, [&](uint16_t i) { return std::pair<int64_t, int64_t>{lp[i], rp[i]}; }, out_sel);
 				}
-				return out_n;
+				return SelectActiveRowsBoolCmp(ctx, batch, l_v, l_has, r_v, r_has,
+					kind, [&](uint16_t i) { return std::pair<int64_t, int64_t>{lp[i] * l_mult, rp[i] * r_mult}; }, out_sel);
 			}
 		}
 	}

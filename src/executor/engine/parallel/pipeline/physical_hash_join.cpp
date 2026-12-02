@@ -369,13 +369,13 @@ SelectHashJoinSegmentArena(const ExecCtx &ctx,
 		TupleDataCollectionDefaultHeapCapacity(row_layout, 1);
 	const uint64_t bytes_per_row = std::max(key_bytes_per_row, row_bytes_per_row);
 	const uint64_t header_bytes = offsetof(TupleDataCollection, rows);
-	if (estimated_rows > 0 && estimated_rows <= 262144u &&
+	if ((estimated_rows == 0 || estimated_rows <= 4000000u) &&
 		DsaPointerIsValid(ctx.control->shared_segment_arena_root) && bytes_per_row > 0)
 	{
 		auto *small_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
 			ctx.control->shared_segment_arena_root);
 		if (small_arena != nullptr && small_arena->segment_size > header_bytes &&
-			(small_arena->segment_size - header_bytes) / bytes_per_row >= 4096u)
+			(small_arena->segment_size - header_bytes) / bytes_per_row >= 512u)
 			return ctx.control->shared_segment_arena_root;
 	}
 	return ctx.control->large_shared_segment_arena_root;
@@ -635,10 +635,10 @@ BuildSegmentedHashJoinPayload(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 	buffer::YaapSegmentedTdc row_tdc;
 	buffer::YaapSegmentedTdcInit(&key_tdc, arena_dp, global.build_key_layout_dp,
 			0, global.build_key_layout->row_width, row_capacity, key_heap,
-			0, "hash join converted key writer");
+			0, "hash join converted key writer", false);
 	buffer::YaapSegmentedTdcInit(&row_tdc, arena_dp, global.build_layout_dp,
 			0, global.build_layout->row_width, row_capacity, row_heap,
-			0, "hash join converted payload writer");
+			0, "hash join converted payload writer", false);
 	/* Row-count estimates can be wildly conservative. The side table grows
 	 * geometrically as rows are actually published; do not reserve from the
 	 * plan estimate before the first build tuple arrives. */
@@ -2511,7 +2511,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			segment_rows);
 		const auto key_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
 			arena_dp, ExecutionTaskSlot(ctx),
-			global.payload->owner_tag);
+			global.payload->owner_tag, false);
 		auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, key_handle);
 		if (key_segment == nullptr)
 			elog(ERROR, "pg_yaap: direct segmented hash join key segment missing");
@@ -2522,7 +2522,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		buffer::YaapSegmentedTdcInit(&state->key_segmented, arena_dp, global.build_key_layout_dp,
 			ExecutionTaskSlot(ctx),
 				state->build_key_layout->row_width, segment_rows, key_heap,
-				0, "hash join local key writer");
+				0, "hash join local key writer", false);
 		state->key_segmented.owner_tag = global.payload->owner_tag;
 		state->key_segmented.first = key_handle;
 		state->key_segmented.active = key_handle;
@@ -2543,7 +2543,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 				segment_rows);
 			const auto row_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
 				arena_dp, slot,
-				global.payload->owner_tag);
+				global.payload->owner_tag, false);
 			auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, row_handle);
 			if (row_segment == nullptr)
 				elog(ERROR, "pg_yaap: direct segmented hash join payload segment missing");
@@ -2554,7 +2554,7 @@ PhysicalHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			buffer::YaapSegmentedTdcInit(&state->row_segmented, arena_dp, global.build_layout_dp,
 				slot,
 					state->build_layout->row_width, segment_rows, row_heap,
-					0, "hash join local payload writer");
+					0, "hash join local payload writer", false);
 			state->row_segmented.owner_tag = global.payload->owner_tag;
 			state->row_segmented.first = row_handle;
 			state->row_segmented.active = row_handle;
@@ -2803,7 +2803,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					segment_rows);
 				buffer::YaapSegmentedTdcInit(&writer, global.payload->segment_arena_dp,
 					layout_dp, ExecutionTaskSlot(ctx),
-					layout->row_width, segment_rows, heap_capacity, 0, name);
+					layout->row_width, segment_rows, heap_capacity, 0, name, false);
 				writer.owner_tag = global.payload->owner_tag;
 			};
 			uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -2831,6 +2831,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_key_layout,
 						in, row_idx), &key_handle, &key_store, &key_row))
 					ereport(ERROR, (errmsg("pg_yaap: local radix build-key append failed")));
+				std::memset(key_row, 0, local.build_key_layout->row_width);
 				ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
 				if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
 					static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
@@ -2857,6 +2858,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 						TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_layout,
 							in, row_idx), &row_handle, &row_store, &row))
 						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload append failed")));
+					std::memset(row, 0, local.build_layout->row_width);
 					ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
 					if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
 						static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
@@ -2927,6 +2929,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
 						(unsigned long long) buffer_state->hard_limit)));
 				}
+			std::memset(key_row, 0, local.build_key_layout->row_width);
 			ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
 				auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 					local.key_segmented.arena_dp, key_handle.segment);
@@ -2945,6 +2948,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 					TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_layout,
 						in, row_idx), &row_handle, &row_store, &row))
 					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join payload append failed")));
+				std::memset(row, 0, local.build_layout->row_width);
 				ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
 					auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 					local.row_segmented.arena_dp, row_handle.segment);

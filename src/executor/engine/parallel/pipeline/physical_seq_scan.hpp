@@ -79,6 +79,9 @@ public:
 	bool             all_runtime_filters_disabled = false;
 	bool             runtime_filter_empty_shortcircuit = false;
 	uint32_t         runtime_filter_reprobe_rows = 0;
+	uint32_t         rf_word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint64_t         rf_word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint16_t         rf_cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
 
 	/* M-Q1-PERF B.1: split deform into qual-side (1-row scratch chunk, written
 	 * at row 0 every tuple, evaluated inline) + projection-side (written at

@@ -639,61 +639,18 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 	}
 }
 
-static inline bool
-ExtractRuntimeFilterKey(HeapTupleHeader hdr,
-                        OffsetNumber offnum,
-                        Page page,
-                        BlockNumber blkno,
-                        Oid table_oid,
-                        TupleDesc scan_tupdesc,
-                        uint16_t attno,
-                        int32_t attcacheoff,
-                        yaap::core::PhysicalType storage_phys,
-                        int64_t &key_val)
+__attribute__((noinline)) static bool
+ExtractRuntimeFilterKeySlow(HeapTupleHeader hdr,
+                            OffsetNumber offnum,
+                            Page page,
+                            BlockNumber blkno,
+                            Oid table_oid,
+                            TupleDesc scan_tupdesc,
+                            uint16_t attno,
+                            yaap::core::PhysicalType storage_phys,
+                            int64_t &key_val)
 {
 	using yaap::core::PhysicalType;
-	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
-	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
-	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
-	{
-		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
-		switch (storage_phys)
-		{
-			case PhysicalType::INT64:
-				std::memcpy(&key_val, tup_base + attcacheoff, sizeof(int64_t));
-				return true;
-			case PhysicalType::INT32:
-			{
-				int32_t v32;
-				std::memcpy(&v32, tup_base + attcacheoff, sizeof(v32));
-				key_val = static_cast<int64_t>(v32);
-				return true;
-			}
-			case PhysicalType::UINT32:
-			{
-				uint32_t u32;
-				std::memcpy(&u32, tup_base + attcacheoff, sizeof(u32));
-				key_val = static_cast<int64_t>(u32);
-				return true;
-			}
-			case PhysicalType::INT16:
-			{
-				int16_t v16;
-				std::memcpy(&v16, tup_base + attcacheoff, sizeof(v16));
-				key_val = static_cast<int64_t>(v16);
-				return true;
-			}
-			case PhysicalType::INT8:
-			{
-				uint8_t u8;
-				std::memcpy(&u8, tup_base + attcacheoff, sizeof(u8));
-				key_val = static_cast<int64_t>(u8);
-				return true;
-			}
-			default:
-				return false;
-		}
-	}
 	ItemId lpp = PageGetItemId(page, offnum);
 	HeapTupleData tuple;
 	tuple.t_data = hdr;
@@ -712,6 +669,68 @@ ExtractRuntimeFilterKey(HeapTupleHeader hdr,
 		case PhysicalType::INT16:  key_val = static_cast<int64_t>(DatumGetInt16(d)); return true;
 		case PhysicalType::INT8:   key_val = static_cast<int64_t>(DatumGetUInt8(d)); return true;
 		default: return false;
+	}
+}
+
+template <typename KeyT>
+__attribute__((always_inline)) static inline bool
+ExtractRuntimeFilterKeyTyped(HeapTupleHeader hdr,
+                             OffsetNumber offnum,
+                             Page page,
+                             BlockNumber blkno,
+                             Oid table_oid,
+                             TupleDesc scan_tupdesc,
+                             uint16_t attno,
+                             int32_t attcacheoff,
+                             yaap::core::PhysicalType storage_phys,
+                             int64_t &key_val)
+{
+	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
+	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
+	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
+	{
+		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
+		KeyT v;
+		std::memcpy(&v, tup_base + attcacheoff, sizeof(KeyT));
+		key_val = static_cast<int64_t>(v);
+		return true;
+	}
+	return ExtractRuntimeFilterKeySlow(
+		hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, storage_phys, key_val);
+}
+
+static inline bool
+ExtractRuntimeFilterKey(HeapTupleHeader hdr,
+                        OffsetNumber offnum,
+                        Page page,
+                        BlockNumber blkno,
+                        Oid table_oid,
+                        TupleDesc scan_tupdesc,
+                        uint16_t attno,
+                        int32_t attcacheoff,
+                        yaap::core::PhysicalType storage_phys,
+                        int64_t &key_val)
+{
+	using yaap::core::PhysicalType;
+	switch (storage_phys)
+	{
+		case PhysicalType::INT64:
+			return ExtractRuntimeFilterKeyTyped<int64_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT32:
+			return ExtractRuntimeFilterKeyTyped<int32_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::UINT32:
+			return ExtractRuntimeFilterKeyTyped<uint32_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT16:
+			return ExtractRuntimeFilterKeyTyped<int16_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT8:
+			return ExtractRuntimeFilterKeyTyped<uint8_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		default:
+			return false;
 	}
 }
 
@@ -749,10 +768,6 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 		}
 	}
 
-	uint32_t word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint64_t word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint16_t cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
-
 	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters && n > 0; ++rfi)
 	{
 		auto &af = local.active_runtime_filters[rfi];
@@ -770,62 +785,79 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 
 		if (af.decided && af.attcacheoff >= 0)
 		{
-			uint16_t out = 0;
-			if (!af.bloom_usable)
-			{
+			auto filter_decided = [&](auto key_tag) {
+				using KeyT = decltype(key_tag);
+				uint16_t out = 0;
+				if (!af.bloom_usable)
+				{
+					for (uint16_t i = 0; i < n; ++i)
+					{
+						HeapTupleHeader hdr = hdrs[i];
+						const OffsetNumber offnum = offnums[i];
+						int64_t key_val = 0;
+						if (!ExtractRuntimeFilterKeyTyped<KeyT>(hdr, offnum, page, blkno, table_oid,
+								local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
+							continue;
+						if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
+						{
+							hdrs[out] = hdr;
+							offnums[out] = offnum;
+							++out;
+						}
+					}
+					n = out;
+					return;
+				}
+
+				uint16_t m = 0;
+				uint32_t *__restrict w_idxs = local.rf_word_idxs;
+				uint64_t *__restrict w_masks = local.rf_word_masks;
+				uint16_t *__restrict c_pos = local.rf_cand_pos;
 				for (uint16_t i = 0; i < n; ++i)
 				{
-					HeapTupleHeader hdr = hdrs[i];
-					const OffsetNumber offnum = offnums[i];
 					int64_t key_val = 0;
-					if (!ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
+					if (!ExtractRuntimeFilterKeyTyped<KeyT>(hdrs[i], offnums[i], page, blkno, table_oid,
 							local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
 						continue;
-					if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
+					if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
+						continue;
+					const uint64_t h = RuntimeFilterHashKey(key_val);
+					w_idxs[m] = static_cast<uint32_t>(h >> 32) & af.word_mask;
+					w_masks[m] = RuntimeFilterWordMask(h);
+					c_pos[m] = i;
+					++m;
+				}
+
+				constexpr uint16_t kPrefetchDist = 8;
+				const uint16_t pre = std::min(kPrefetchDist, m);
+				for (uint16_t p = 0; p < pre; ++p)
+					__builtin_prefetch(&af.words[w_idxs[p]], 0, 0);
+				for (uint16_t k = 0; k < m; ++k)
+				{
+					if (k + kPrefetchDist < m)
+						__builtin_prefetch(&af.words[w_idxs[k + kPrefetchDist]], 0, 0);
+					const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[w_idxs[k]]);
+					if ((word & w_masks[k]) == w_masks[k])
 					{
-						hdrs[out] = hdr;
-						offnums[out] = offnum;
+						const uint16_t pos = c_pos[k];
+						hdrs[out] = hdrs[pos];
+						offnums[out] = offnums[pos];
 						++out;
 					}
 				}
 				n = out;
-				continue;
-			}
+			};
 
-			uint16_t m = 0;
-			for (uint16_t i = 0; i < n; ++i)
+			using yaap::core::PhysicalType;
+			switch (af.storage_phys)
 			{
-				int64_t key_val = 0;
-				if (!ExtractRuntimeFilterKey(hdrs[i], offnums[i], page, blkno, table_oid,
-						local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
-					continue;
-				if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
-					continue;
-				const uint64_t h = RuntimeFilterHashKey(key_val);
-				word_idxs[m] = static_cast<uint32_t>(h >> 32) & af.word_mask;
-				word_masks[m] = RuntimeFilterWordMask(h);
-				cand_pos[m] = i;
-				++m;
+				case PhysicalType::INT64:  filter_decided(int64_t{});  break;
+				case PhysicalType::INT32:  filter_decided(int32_t{});  break;
+				case PhysicalType::UINT32: filter_decided(uint32_t{}); break;
+				case PhysicalType::INT16:  filter_decided(int16_t{});  break;
+				case PhysicalType::INT8:   filter_decided(uint8_t{});  break;
+				default: n = 0; break;
 			}
-
-			constexpr uint16_t kPrefetchDist = 8;
-			const uint16_t pre = std::min(kPrefetchDist, m);
-			for (uint16_t p = 0; p < pre; ++p)
-				__builtin_prefetch(&af.words[word_idxs[p]], 0, 0);
-			for (uint16_t k = 0; k < m; ++k)
-			{
-				if (k + kPrefetchDist < m)
-					__builtin_prefetch(&af.words[word_idxs[k + kPrefetchDist]], 0, 0);
-				const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[word_idxs[k]]);
-				if ((word & word_masks[k]) == word_masks[k])
-				{
-					const uint16_t pos = cand_pos[k];
-					hdrs[out] = hdrs[pos];
-					offnums[out] = offnums[pos];
-					++out;
-				}
-			}
-			n = out;
 			continue;
 		}
 

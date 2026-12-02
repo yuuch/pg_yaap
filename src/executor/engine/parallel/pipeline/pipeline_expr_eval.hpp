@@ -13,6 +13,7 @@ namespace pipeline {
 struct ExprEvalScratchState {
 	static constexpr uint16_t kScratchSlotBase = kDataChunkMaxSlots;
 	static constexpr uint16_t kScratchSlotCount = 64;
+	static_assert(kScratchSlotBase == 192, "ExprExecutor scratch constant rule assumes base 192");
 
 	bool initialized = false;
 	MemoryContext scratch_mcxt = nullptr;
@@ -31,6 +32,7 @@ struct ExprEvalScratchState {
 	yaap::core::EvalValidityMask *scratch_validity[kScratchSlotCount]{};
 
 	uint64_t scratch_const_mask = 0;
+	uint64_t scratch_validity_dirty_mask = 0;
 	VecConstantSlot scratch_const[kScratchSlotCount]{};
 
 	ExprEvalScratchState() = default;

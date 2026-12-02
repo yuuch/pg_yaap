@@ -14,8 +14,10 @@ extern "C" {
 #include "jit/llvmjit_emit.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/numeric.h"
+#include "utils/resowner.h"
 #include "varatt.h"
 #endif
 }
@@ -1556,6 +1558,135 @@ compile_deform_batch_wrapper(LLVMJitContext *context,
 	return v_func;
 }
 
+struct DeformJitAttMeta {
+	int16_t attlen;
+	uint8_t attalignby;
+	uint8_t attnullability;
+	uint8_t attisdropped;
+
+	bool operator==(const DeformJitAttMeta &other) const noexcept
+	{
+		return attlen == other.attlen &&
+			attalignby == other.attalignby &&
+			attnullability == other.attnullability &&
+			attisdropped == other.attisdropped;
+	}
+};
+
+struct DeformJitTargetKey {
+	int16_t att_index;
+	uint16_t dst_col;
+	uint8_t decode_kind;
+	uint16_t fixed_byte_len;
+	int32_t atttypmod;
+
+	bool operator==(const DeformJitTargetKey &other) const noexcept
+	{
+		return att_index == other.att_index &&
+			dst_col == other.dst_col &&
+			decode_kind == other.decode_kind &&
+			fixed_byte_len == other.fixed_byte_len &&
+			atttypmod == other.atttypmod;
+	}
+};
+
+struct DeformJitCacheKey {
+	bool want_batch = false;
+	int32_t last_att_index = -1;
+	std::vector<DeformJitAttMeta> atts;
+	std::vector<DeformJitTargetKey> targets;
+
+	bool operator==(const DeformJitCacheKey &other) const noexcept
+	{
+		return want_batch == other.want_batch &&
+			last_att_index == other.last_att_index &&
+			atts == other.atts &&
+			targets == other.targets;
+	}
+};
+
+struct DeformJitCacheEntry {
+	DeformJitCacheKey key;
+	LLVMJitContext *context = nullptr;
+	JitDeformFunc fn = nullptr;
+	JitDeformBatchFunc batch_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+static constexpr size_t kMaxDeformJitCacheEntries = 256;
+static std::vector<DeformJitCacheEntry> pg_yaap_deform_jit_cache;
+static uint64_t pg_yaap_deform_jit_cache_tick = 0;
+static ResourceOwner pg_yaap_deform_jit_cache_resowner = nullptr;
+static bool pg_yaap_deform_jit_exit_hook_registered = false;
+
+static DeformJitCacheKey
+BuildDeformJitCacheKey(TupleDesc desc, const DeformProgram *program, bool want_batch)
+{
+	DeformJitCacheKey key;
+	key.want_batch = want_batch;
+	key.last_att_index = program->last_att_index;
+	if (program->last_att_index >= 0)
+	{
+		key.atts.reserve(static_cast<size_t>(program->last_att_index + 1));
+		for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
+		{
+			CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+			key.atts.push_back(DeformJitAttMeta{
+				static_cast<int16_t>(att->attlen),
+				static_cast<uint8_t>(att->attalignby),
+				static_cast<uint8_t>(att->attnullability),
+				static_cast<uint8_t>(att->attisdropped ? 1 : 0)
+			});
+		}
+	}
+	key.targets.reserve(static_cast<size_t>(program->ntargets));
+	for (int i = 0; i < program->ntargets; ++i)
+	{
+		const DeformTarget &t = program->targets[i];
+		const int32_t typmod = TupleDescAttr(desc, t.att_index)->atttypmod;
+		key.targets.push_back(DeformJitTargetKey{
+			static_cast<int16_t>(t.att_index),
+			t.dst_col,
+			static_cast<uint8_t>(t.decode_kind),
+			t.fixed_byte_len,
+			typmod
+		});
+	}
+	return key;
+}
+
+static void
+pg_yaap_release_deform_jit_cache_on_exit(int /*code*/, Datum /*arg*/)
+{
+	ResourceOwner old_owner = CurrentResourceOwner;
+	if (pg_yaap_deform_jit_cache_resowner != nullptr)
+		CurrentResourceOwner = pg_yaap_deform_jit_cache_resowner;
+	if (load_jit_symbols(nullptr))
+	{
+		for (auto &entry : pg_yaap_deform_jit_cache)
+		{
+			if (entry.context != nullptr)
+				release_llvm_context_impl(entry.context);
+		}
+	}
+	pg_yaap_deform_jit_cache.clear();
+	pg_yaap_deform_jit_cache_resowner = nullptr;
+	CurrentResourceOwner = old_owner;
+}
+
+static ResourceOwner
+EnsureDeformJitCacheResOwner()
+{
+	if (!pg_yaap_deform_jit_exit_hook_registered)
+	{
+		before_shmem_exit(pg_yaap_release_deform_jit_cache_on_exit, (Datum) 0);
+		pg_yaap_deform_jit_exit_hook_registered = true;
+	}
+	if (pg_yaap_deform_jit_cache_resowner == nullptr)
+		pg_yaap_deform_jit_cache_resowner = ResourceOwnerCreate(NULL, "pg_yaap deform jit cache");
+	return pg_yaap_deform_jit_cache_resowner;
+}
+
 bool
 pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 											 const DeformProgram *program,
@@ -1564,12 +1695,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 											 const char **failure_reason,
 											 JitDeformBatchFunc *out_batch_func)
 {
-	LLVMJitContext *context;
-	LLVMValueRef fn;
-	char *funcname = nullptr;
-	char *batch_funcname = nullptr;
-	bool created_context = false;
-	bool success = false;
+	LLVMJitContext * volatile context = nullptr;
+	LLVMValueRef fn = nullptr;
+	char * volatile funcname = nullptr;
+	char * volatile batch_funcname = nullptr;
+	volatile bool created_context = false;
+	volatile bool success = false;
 	uint64_t serial;
 
 	if (out_func != nullptr) *out_func = nullptr;
@@ -1598,12 +1729,62 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		return false;
 	}
 
+	const bool use_cache = (out_context == nullptr || *out_context == nullptr);
+	DeformJitCacheKey cache_key;
+	if (use_cache)
+	{
+		cache_key = BuildDeformJitCacheKey(desc, program, out_batch_func != nullptr);
+		for (auto &entry : pg_yaap_deform_jit_cache)
+		{
+			if (entry.key == cache_key)
+			{
+				entry.last_use_tick = ++pg_yaap_deform_jit_cache_tick;
+				if (out_func != nullptr)
+					*out_func = entry.fn;
+				if (out_batch_func != nullptr)
+					*out_batch_func = entry.batch_fn;
+				if (out_context != nullptr)
+					*out_context = nullptr;
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: deform JIT cache hit pid=%d targets=%d last_att=%d",
+						 MyProcPid, program->ntargets, program->last_att_index);
+				return true;
+			}
+		}
+	}
+
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	ResourceOwner volatile saved_owner = CurrentResourceOwner;
+	if (use_cache)
+	{
+		MemoryContextSwitchTo(TopMemoryContext);
+		CurrentResourceOwner = EnsureDeformJitCacheResOwner();
+	}
+
 	if (out_context != nullptr && *out_context != nullptr)
 		context = (LLVMJitContext *) *out_context;
 	else {
-		context = (LLVMJitContext *) pg_llvm_create_context(PGJIT_PERFORM | PGJIT_DEFORM | PGJIT_OPT3);
+		PG_TRY();
+		{
+			context = (LLVMJitContext *) pg_llvm_create_context(PGJIT_PERFORM | PGJIT_DEFORM | PGJIT_OPT3);
+		}
+		PG_CATCH();
+		{
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		if (context == nullptr)
 		{
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
 			if (failure_reason != nullptr)
 				*failure_reason = "llvm_create_context returned null";
 			if (pg_yaap_trace_hooks)
@@ -1622,7 +1803,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	if (funcname == nullptr)
 	{
 		if (created_context)
-			pg_llvm_release_context_direct(context);
+			release_llvm_context_impl(context);
+		if (use_cache)
+		{
+			CurrentResourceOwner = saved_owner;
+			MemoryContextSwitchTo(saved_mcxt);
+		}
 		if (failure_reason != nullptr)
 			*failure_reason = "llvm_expand_funcname returned null";
 		if (pg_yaap_trace_hooks)
@@ -1641,7 +1827,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		{
 			pfree(funcname);
 			if (created_context)
-				pg_llvm_release_context_direct(context);
+				release_llvm_context_impl(context);
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
 			if (failure_reason != nullptr)
 				*failure_reason = "llvm_expand_funcname returned null";
 			if (pg_yaap_trace_hooks)
@@ -1650,6 +1841,8 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			return false;
 		}
 	}
+	JitDeformFunc volatile compiled_fn = nullptr;
+	JitDeformBatchFunc volatile compiled_batch_fn = nullptr;
 	PG_TRY();
 	{
 		fn = compile_deform_to_datachunk(context, desc, program, funcname);
@@ -1668,13 +1861,17 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			else
 			{
 				if (out_func != nullptr)
-					*out_func = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
+				{
+					compiled_fn = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
+					*out_func = compiled_fn;
+				}
 				if (out_batch_func != nullptr)
-					*out_batch_func = reinterpret_cast<JitDeformBatchFunc>(pg_llvm_get_function(context, batch_funcname));
-				if (out_context != nullptr && *out_context == nullptr)
-					*out_context = &context->base;
-				success = (out_func == nullptr || *out_func != nullptr) &&
-						  (out_batch_func == nullptr || *out_batch_func != nullptr);
+				{
+					compiled_batch_fn = reinterpret_cast<JitDeformBatchFunc>(pg_llvm_get_function(context, batch_funcname));
+					*out_batch_func = compiled_batch_fn;
+				}
+				success = (out_func == nullptr || compiled_fn != nullptr) &&
+						  (out_batch_func == nullptr || compiled_batch_fn != nullptr);
 				if (!success)
 				{
 					if (out_func != nullptr) *out_func = nullptr;
@@ -1684,7 +1881,40 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 				}
 				if (success)
 				{
-					pg_yaap_register_llvm_jit_context(&context->base);
+					if (use_cache)
+					{
+						if (pg_yaap_deform_jit_cache.size() >= kMaxDeformJitCacheEntries)
+						{
+							auto lru_it = std::min_element(
+								pg_yaap_deform_jit_cache.begin(),
+								pg_yaap_deform_jit_cache.end(),
+								[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
+									return a.last_use_tick < b.last_use_tick;
+								});
+							if (lru_it != pg_yaap_deform_jit_cache.end())
+							{
+								if (lru_it->context != nullptr)
+									release_llvm_context_impl(lru_it->context);
+								*lru_it = std::move(pg_yaap_deform_jit_cache.back());
+								pg_yaap_deform_jit_cache.pop_back();
+							}
+						}
+						pg_yaap_deform_jit_cache.push_back(DeformJitCacheEntry{
+							std::move(cache_key),
+							context,
+							compiled_fn,
+							compiled_batch_fn,
+							++pg_yaap_deform_jit_cache_tick
+						});
+						if (out_context != nullptr)
+							*out_context = nullptr;
+					}
+					else
+					{
+						if (out_context != nullptr && *out_context == nullptr)
+							*out_context = &context->base;
+						pg_yaap_register_llvm_jit_context(&context->base);
+					}
 					if (pg_yaap_trace_hooks)
 						elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
 							 MyProcPid, funcname);
@@ -1705,6 +1935,11 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			pfree(funcname);
 		if (batch_funcname != nullptr)
 			pfree(batch_funcname);
+		if (use_cache)
+		{
+			CurrentResourceOwner = saved_owner;
+			MemoryContextSwitchTo(saved_mcxt);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1713,6 +1948,11 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		release_llvm_context_impl(context);
 	if (out_context != nullptr && created_context && !success)
 		*out_context = nullptr;
+	if (use_cache)
+	{
+		CurrentResourceOwner = saved_owner;
+		MemoryContextSwitchTo(saved_mcxt);
+	}
 	pfree(funcname);
 	if (batch_funcname != nullptr)
 		pfree(batch_funcname);

@@ -135,6 +135,7 @@ public:
 		const uint16_t idx = ScratchIdx(slot);
 		if (scratch_.scratch_validity[idx] == nullptr)
 			scratch_.scratch_validity[idx] = AllocScratchValidityMask();
+		scratch_.scratch_validity_dirty_mask |= (uint64_t{1} << idx);
 		return scratch_.scratch_validity[idx];
 	}
 
@@ -751,10 +752,14 @@ void
 ExprEvalScratchState::ResetScratchEphemeralState() noexcept
 {
 	scratch_const_mask = 0;
-	for (uint16_t i = 0; i < kScratchSlotCount; ++i)
+	uint64_t dirty = scratch_validity_dirty_mask;
+	scratch_validity_dirty_mask = 0;
+	while (dirty != 0)
 	{
-		if (scratch_validity[i] != nullptr)
-			scratch_validity[i]->set_all_valid();
+		const unsigned idx = static_cast<unsigned>(__builtin_ctzll(dirty));
+		dirty &= (dirty - 1);
+		if (scratch_validity[idx] != nullptr)
+			scratch_validity[idx]->set_all_valid();
 	}
 }
 
@@ -948,7 +953,6 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	{
 		scratch.ResetScratchEphemeralState();
 		out_count = ExprExecutor::Select(eval_ctx, batch, scratch.local_program, out_rows);
-		scratch.ResetScratchEphemeralState();
 	}
 	catch (const CoreEvalError &e)
 	{

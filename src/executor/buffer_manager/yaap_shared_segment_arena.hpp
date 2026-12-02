@@ -220,7 +220,8 @@ YaapSegmentHandle YaapSharedSegmentArenaAllocate(dsa_area *dsa,
 														 YaapBufferSharedState *buffer_state,
 														 dsa_pointer arena_dp,
 														 uint32_t owner_worker,
-														 uint64_t owner_tag = 0);
+														 uint64_t owner_tag = 0,
+														 bool zero_payload = true);
 
 void *YaapSharedSegmentWritableAddress(dsa_area *dsa,
 												 YaapSharedSegmentDesc *segment);

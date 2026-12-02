@@ -982,6 +982,99 @@ DecimalBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 				}
 			}
 		}
+#if defined(__SIZEOF_INT128__)
+		else if (dense && out_is_128 && exact_aligned)
+		{
+			NumericWideInt *__restrict out_ptr = arena.EnsureInt128Slot(step.out.slot);
+			auto wide_fits_i64 = [](const NumericWideInt *__restrict wp, uint16_t n) noexcept -> bool {
+				uint64_t hi_or = 0;
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					const int64_t lo = static_cast<int64_t>(wp[r]);
+					const int64_t hi = static_cast<int64_t>(static_cast<unsigned __int128>(wp[r]) >> 64);
+					hi_or |= static_cast<uint64_t>(hi ^ (lo >> 63));
+				}
+				return hi_or == 0;
+			};
+
+			if constexpr (Op == ArithOp::MUL)
+			{
+				if (l_bank == PhysicalType::INT64 && r_bank == PhysicalType::INT64)
+				{
+					if (!l_const && !r_const)
+					{
+						PropagateBinaryNullsKnown(out_v, l_v, l_has, r_v, r_has, count);
+						const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
+						const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
+						for (uint16_t r = 0; r < count; ++r)
+							out_ptr[r] = static_cast<NumericWideInt>(lp[r]) * static_cast<NumericWideInt>(rp[r]);
+						return;
+					}
+					if (!l_const && r_const && !arena.ConstantIsNull(rhs_op.slot))
+					{
+						PropagateUnaryNullsKnown(out_v, l_v, l_has, count);
+						const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
+						const NumericWideInt rc = static_cast<NumericWideInt>(arena.ConstantInt64(rhs_op.slot));
+						for (uint16_t r = 0; r < count; ++r)
+							out_ptr[r] = static_cast<NumericWideInt>(lp[r]) * rc;
+						return;
+					}
+					if (l_const && !r_const && !arena.ConstantIsNull(lhs_op.slot))
+					{
+						PropagateUnaryNullsKnown(out_v, r_v, r_has, count);
+						const NumericWideInt lc = static_cast<NumericWideInt>(arena.ConstantInt64(lhs_op.slot));
+						const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
+						for (uint16_t r = 0; r < count; ++r)
+							out_ptr[r] = lc * static_cast<NumericWideInt>(rp[r]);
+						return;
+					}
+				}
+				else if (!l_const && !r_const &&
+						 ((l_bank == PhysicalType::INT128 && r_bank == PhysicalType::INT64) ||
+						  (l_bank == PhysicalType::INT64 && r_bank == PhysicalType::INT128)))
+				{
+					const NumericWideInt *__restrict wp = (l_bank == PhysicalType::INT128)
+						? arena.EnsureInt128Slot(lhs_op.slot)
+						: arena.EnsureInt128Slot(rhs_op.slot);
+					const int64_t *__restrict ip = (l_bank == PhysicalType::INT64)
+						? arena.EnsureInt64Slot(lhs_op.slot)
+						: arena.EnsureInt64Slot(rhs_op.slot);
+					if (YAAP_LIKELY(wide_fits_i64(wp, count)))
+					{
+						PropagateBinaryNullsKnown(out_v, l_v, l_has, r_v, r_has, count);
+						for (uint16_t r = 0; r < count; ++r)
+							out_ptr[r] = static_cast<NumericWideInt>(static_cast<int64_t>(wp[r])) *
+										 static_cast<NumericWideInt>(ip[r]);
+						return;
+					}
+				}
+			}
+			else if constexpr (Op == ArithOp::ADD || Op == ArithOp::SUB)
+			{
+				if (!l_const && !r_const &&
+					l_bank == PhysicalType::INT128 && r_bank == PhysicalType::INT128)
+				{
+					const NumericWideInt *__restrict lp = arena.EnsureInt128Slot(lhs_op.slot);
+					const NumericWideInt *__restrict rp = arena.EnsureInt128Slot(rhs_op.slot);
+					if (YAAP_LIKELY(wide_fits_i64(lp, count) && wide_fits_i64(rp, count)))
+					{
+						PropagateBinaryNullsKnown(out_v, l_v, l_has, r_v, r_has, count);
+						if constexpr (Op == ArithOp::ADD)
+						{
+							for (uint16_t r = 0; r < count; ++r)
+								out_ptr[r] = lp[r] + rp[r];
+						}
+						else
+						{
+							for (uint16_t r = 0; r < count; ++r)
+								out_ptr[r] = lp[r] - rp[r];
+						}
+						return;
+					}
+				}
+			}
+		}
+#endif
 	}
 
 	const bool lc_null = l_const && arena.ConstantIsNull(lhs_op.slot);

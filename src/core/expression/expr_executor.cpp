@@ -905,13 +905,22 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		return;
 
 	EvalBatchArena &arena = *batch.arena;
-	MaskFrame inline_frame;
-	bool inline_used = false;
-	std::vector<std::unique_ptr<MaskFrame>> extra_frames;
+	std::vector<std::unique_ptr<MaskFrame>> mask_frames;
 	auto active_frame = [&]() -> MaskFrame * {
-		if (!extra_frames.empty())
-			return extra_frames.back().get();
-		return inline_used ? &inline_frame : nullptr;
+		return mask_frames.empty() ? nullptr : mask_frames.back().get();
+	};
+	constexpr uint8_t kCoreScratchSlotBase = 192;
+	auto can_emit_const_slot = [&](uint8_t slot) noexcept -> bool {
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+			return true;
+		if (slot < kCoreScratchSlotBase)
+			return false;
+		for (const auto &f : mask_frames)
+		{
+			if (f->out_slot == slot)
+				return false;
+		}
+		return true;
 	};
 	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
 
@@ -923,7 +932,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_UINT8:
 			{
 				const uint8_t c = static_cast<uint8_t>(step.imm_u64);
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetUInt8Constant(step.out.slot, c, false);
 				else
 				{
@@ -937,7 +946,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_INT16:
 			{
 				const int16_t c = static_cast<int16_t>(step.imm_u64);
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt16Constant(step.out.slot, c, false);
 				else
 				{
@@ -951,7 +960,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_INT32:
 			{
 				const int32_t c = static_cast<int32_t>(step.imm_u64);
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt32Constant(step.out.slot, c, false);
 				else
 				{
@@ -965,7 +974,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_UINT32:
 			{
 				const uint32_t c = static_cast<uint32_t>(step.imm_u64);
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetUInt32Constant(step.out.slot, c, false);
 				else
 				{
@@ -979,7 +988,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_INT64:
 			{
 				const int64_t c = static_cast<int64_t>(step.imm_u64);
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt64Constant(step.out.slot, c, false);
 				else
 				{
@@ -996,7 +1005,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_INT128 offset out of bounds");
 				NumericWideInt w{};
 				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt128Constant(step.out.slot, w, false);
 				else
 				{
@@ -1012,7 +1021,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				const uint32_t bits = static_cast<uint32_t>(step.imm_u64);
 				float f = 0.0f;
 				std::memcpy(&f, &bits, sizeof(float));
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetFloat32Constant(step.out.slot, f, false);
 				else
 				{
@@ -1027,7 +1036,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			{
 				double d = 0.0;
 				std::memcpy(&d, &step.imm_u64, sizeof(double));
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 					arena.SetDoubleConstant(step.out.slot, d, false);
 				else
 				{
@@ -1044,7 +1053,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					static_cast<size_t>(step.const_offset) + step.const_len > program.const_bytes.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_BYTES offset out of bounds");
 				const char *ptr = step.const_len > 0 ? (program.const_bytes.data() + step.const_offset) : "";
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 				{
 					arena.SetStringConstant(step.out.slot, ptr, step.const_len, false);
 				}
@@ -1059,7 +1068,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			}
 
 			case StepKind::CONST_NULL:
-				if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+				if (can_emit_const_slot(step.out.slot))
 				{
 					EmitNullConstant(arena, step.out);
 				}
@@ -1092,17 +1101,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_CASE_BEGIN:
 			{
-				MaskFrame *frame = nullptr;
-				if (!inline_used)
-				{
-					inline_used = true;
-					frame = &inline_frame;
-				}
-				else
-				{
-					extra_frames.emplace_back(new MaskFrame);
-					frame = extra_frames.back().get();
-				}
+				mask_frames.emplace_back(new MaskFrame);
+				MaskFrame *frame = mask_frames.back().get();
 				frame->parent_override = ctx.active_rows_override;
 				frame->parent_count = ctx.active_count_override;
 				frame->parent_partial = ctx.partial_selection;
@@ -1272,10 +1272,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				ctx.active_rows_override = fp->parent_override;
 				ctx.active_count_override = fp->parent_count;
 				ctx.partial_selection = fp->parent_partial;
-				if (!extra_frames.empty())
-					extra_frames.pop_back();
-				else
-					inline_used = false;
+				mask_frames.pop_back();
 				break;
 			}
 		}
