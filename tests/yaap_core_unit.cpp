@@ -8,6 +8,8 @@
 #include "types/decimal.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
+#include "util/bitmask_util.hpp"
+#include "util/simd_dispatch.hpp"
 
 #include <array>
 #include <cassert>
@@ -3281,6 +3283,265 @@ TestPhase1C_E1()
 	}
 }
 
+void
+TestPhase1D_SimdSelectAndDispatch()
+{
+	/* Verify compile-time runtime-multiversion feature macro matches target platform */
+#if defined(__linux__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || \
+     (defined(__clang__) && __clang_major__ >= 14)) && \
+    !defined(__AVX2__)
+	assert(kHasRuntimeSimdMultiversion);
+#else
+	assert(!kHasRuntimeSimdMultiversion);
+#endif
+
+	/* 1. ExtractMask64ToSel across limits and mask edge cases */
+	{
+		uint32_t rng = 0x9E3779B9u;
+		auto next_u64 = [&]() -> uint64_t {
+			rng = rng * 1664525u + 1013904223u;
+			const uint64_t hi = rng;
+			rng = rng * 1664525u + 1013904223u;
+			return (hi << 32) | rng;
+		};
+		const uint64_t masks[5] = {
+			0ULL,
+			~0ULL,
+			0xAAAAAAAAAAAAAAAAULL,
+			0x8000000000000001ULL,
+			next_u64(),
+		};
+		for (uint16_t lim : {uint16_t(0), uint16_t(1), uint16_t(7), uint16_t(15), uint16_t(63), uint16_t(64)})
+		{
+			for (uint64_t mask : masks)
+			{
+				uint16_t sel[128]{};
+				uint16_t out_n = 3;
+				const uint16_t base = 128;
+				bitmask_util::ExtractMask64ToSel(mask, base, lim, sel, out_n);
+				uint16_t exp_n = 3;
+				for (uint16_t j = 0; j < lim; ++j)
+				{
+					if ((mask >> j) & uint64_t{1})
+					{
+						assert(sel[exp_n] == static_cast<uint16_t>(base + j));
+						++exp_n;
+					}
+				}
+				assert(out_n == exp_n);
+			}
+		}
+	}
+
+	/* 2. Exhaustive 64-row bitmask SelectCmpOpViews parity across lengths, CmpKinds, const orders, NULLs, and all 7 types */
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const uint16_t lens[] = {0, 1, 7, 63, 64, 65, 127, 128, 2047, 2048};
+	const CmpKind cmp_kinds[6] = {CmpKind::EQ, CmpKind::NE, CmpKind::LT, CmpKind::LE, CmpKind::GT, CmpKind::GE};
+
+	auto eval_cmp_fn = [](auto l, auto r, CmpKind k) -> bool {
+		switch (k)
+		{
+			case CmpKind::EQ: return l == r;
+			case CmpKind::NE: return l != r;
+			case CmpKind::LT: return l < r;
+			case CmpKind::LE: return l <= r;
+			case CmpKind::GT: return l > r;
+			case CmpKind::GE: return l >= r;
+			default:          return false;
+		}
+	};
+
+	auto test_typed_select = [&](auto type_tag,
+								 NativeKernelId kid,
+								 const LogicalType &lt,
+								 auto gen_l,
+								 auto gen_r,
+								 auto set_const_fn,
+								 auto ensure_slot_fn) {
+		using T = decltype(type_tag);
+		TestEvalBatchArena arena;
+		EvalCtx ctx{};
+		EvalBatch batch{};
+		batch.arena = &arena;
+		uint16_t out_sel[kTestChunkCap]{};
+
+		for (uint16_t n : lens)
+		{
+			batch.physical_count = n;
+			arena.phys_count = n;
+			T *lp = ensure_slot_fn(arena, 0);
+			T *rp = ensure_slot_fn(arena, 1);
+			EvalValidityMask *lv = arena.EnsureValiditySlot(0);
+			EvalValidityMask *rv = arena.EnsureValiditySlot(1);
+
+			for (uint16_t r = 0; r < n; ++r)
+			{
+				lp[r] = gen_l(r);
+				rp[r] = gen_r(r);
+			}
+
+			for (int null_mode = 0; null_mode < 4; ++null_mode)
+			{
+				lv->set_all_valid();
+				rv->set_all_valid();
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					if ((null_mode == 1 || null_mode == 3) && (r % 13 == 0 || r % 64 == 63))
+						lv->set_null(r);
+					if ((null_mode == 2 || null_mode == 3) && (r % 17 == 0 || r % 64 == 0))
+						rv->set_null(r);
+				}
+
+				for (int match_mode = 0; match_mode < 3; ++match_mode)
+				{
+					/* 0: ~50% threshold; 1: 0% impossible constant; 2: 100% match or column vs column */
+					const T cval = (match_mode == 0) ? gen_r(3) : ((match_mode == 1) ? gen_r(2001) : gen_r(0));
+					set_const_fn(arena, 2, cval);
+
+					for (CmpKind k : cmp_kinds)
+					{
+						/* Mode 0: col <op> const, Mode 1: const <op> col, Mode 2: col <op> col */
+						for (int arg_mode = 0; arg_mode < 3; ++arg_mode)
+						{
+							if (arg_mode == 2 && match_mode != 0)
+								continue; /* col <op> col only needs one sweep per (n, null_mode, k) */
+							const uint8_t s_l = (arg_mode == 1) ? 2 : 0;
+							const uint8_t s_r = (arg_mode == 0) ? 2 : 1;
+
+							ExprProgram prog;
+							const uint16_t fk = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+								kid, "cmp", {lt, lt}, LogicalType::Boolean(), KernelBindData::Cmp(k)));
+							std::vector<StepOperand> args{MakeStepOperand(s_l, lt), MakeStepOperand(s_r, lt)};
+							SerializedExprStep st{};
+							st.kind = StepKind::CALL_SCALAR;
+							st.func_binding_idx = fk;
+							st.out = MakeStepOperand(3, LogicalType::Boolean());
+							st.bind_data = KernelBindData::Cmp(k);
+							prog.AppendStep(st, &args);
+							prog.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+							prog.ResolveBindings();
+
+							const uint16_t got = ExprExecutor::Select(ctx, batch, prog, out_sel);
+							uint16_t exp_n = 0;
+							for (uint16_t r = 0; r < n; ++r)
+							{
+								const bool ln = (arg_mode != 1) && lv->row_is_null(r);
+								const bool rn = (arg_mode != 0) && rv->row_is_null(r);
+								if (ln || rn)
+									continue;
+								const T a = (arg_mode == 1) ? cval : lp[r];
+								const T b = (arg_mode == 0) ? cval : rp[r];
+								if (eval_cmp_fn(a, b, k))
+								{
+									assert(exp_n < got && out_sel[exp_n] == r);
+									++exp_n;
+								}
+							}
+							assert(got == exp_n);
+						}
+					}
+				}
+			}
+		}
+	};
+
+	test_typed_select(uint8_t{}, NativeKernelId::kCmpU8, LogicalType::Boolean(),
+		[](uint16_t r) -> uint8_t { return static_cast<uint8_t>(r % 4); },
+		[](uint16_t r) -> uint8_t { return static_cast<uint8_t>(r == 2001 ? 250 : (r % 3)); },
+		[](TestEvalBatchArena &a, uint8_t slot, uint8_t v) { a.SetUInt8Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureUInt8Slot(slot); });
+
+	test_typed_select(int16_t{}, NativeKernelId::kCmpI16, LogicalType::Smallint(),
+		[](uint16_t r) -> int16_t { return static_cast<int16_t>(static_cast<int>(r % 40) - 20); },
+		[](uint16_t r) -> int16_t { return static_cast<int16_t>(r == 2001 ? 30000 : (static_cast<int>(r % 19) - 9)); },
+		[](TestEvalBatchArena &a, uint8_t slot, int16_t v) { a.SetInt16Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureInt16Slot(slot); });
+
+	test_typed_select(int32_t{}, NativeKernelId::kCmpI32, LogicalType::Integer(),
+		[](uint16_t r) -> int32_t { return static_cast<int32_t>(r) - 1024; },
+		[](uint16_t r) -> int32_t { return r == 2001 ? 1000000 : static_cast<int32_t>((r * 3) % 500) - 250; },
+		[](TestEvalBatchArena &a, uint8_t slot, int32_t v) { a.SetInt32Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureInt32Slot(slot); });
+
+	test_typed_select(uint32_t{}, NativeKernelId::kCmpU32, LogicalType::UInteger(),
+		[](uint16_t r) -> uint32_t { return 2147483000u + static_cast<uint32_t>(r) * 10u; },
+		[](uint16_t r) -> uint32_t { return r == 2001 ? 4294967000u : (2147483640u + static_cast<uint32_t>(r % 20) * 50u); },
+		[](TestEvalBatchArena &a, uint8_t slot, uint32_t v) { a.SetUInt32Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureUInt32Slot(slot); });
+
+	test_typed_select(int64_t{}, NativeKernelId::kCmpI64, LogicalType::Bigint(),
+		[](uint16_t r) -> int64_t { return (static_cast<int64_t>(r) - 1024) * 1000000LL; },
+		[](uint16_t r) -> int64_t { return r == 2001 ? 9000000000000LL : ((static_cast<int64_t>(r % 100) - 50) * 1000000LL); },
+		[](TestEvalBatchArena &a, uint8_t slot, int64_t v) { a.SetInt64Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureInt64Slot(slot); });
+
+	test_typed_select(float{}, NativeKernelId::kCmpF32, LogicalType::Real(),
+		[](uint16_t r) -> float { return static_cast<float>(r) * 0.5f - 256.0f; },
+		[](uint16_t r) -> float { return r == 2001 ? 100000.0f : (static_cast<float>(r % 40) * 1.25f - 20.0f); },
+		[](TestEvalBatchArena &a, uint8_t slot, float v) { a.SetFloat32Constant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureFloat32Slot(slot); });
+
+	test_typed_select(double{}, NativeKernelId::kCmpF64, LogicalType::Double(),
+		[](uint16_t r) -> double { return static_cast<double>(r) * 0.25 - 128.0; },
+		[](uint16_t r) -> double { return r == 2001 ? 1e9 : (static_cast<double>(r % 60) * 0.75 - 22.0); },
+		[](TestEvalBatchArena &a, uint8_t slot, double v) { a.SetDoubleConstant(slot, v, false); },
+		[](TestEvalBatchArena &a, uint8_t slot) { return a.EnsureDoubleSlot(slot); });
+
+	/* 3. IsNull / IsNotNull word-based selection across edge lengths and null densities */
+	for (uint16_t n : {uint16_t(1), uint16_t(63), uint16_t(64), uint16_t(65), uint16_t(2047), uint16_t(2048)})
+	{
+		TestEvalBatchArena arena;
+		EvalCtx ctx{};
+		EvalBatch batch{};
+		batch.physical_count = n;
+		arena.phys_count = n;
+		batch.arena = &arena;
+		arena.EnsureInt32Slot(0);
+		EvalValidityMask *v = arena.EnsureValiditySlot(0);
+		uint16_t out_sel[kTestChunkCap]{};
+
+		for (int pct : {0, 10, 50, 100})
+		{
+			v->set_all_valid();
+			for (uint16_t r = 0; r < n; ++r)
+			{
+				const bool is_n = (pct == 100) || (pct == 50 && (r & 1u) != 0) || (pct == 10 && (r % 10 == 0));
+				if (is_n)
+					v->set_null(r);
+			}
+			for (bool want_not_null : {false, true})
+			{
+				ExprProgram prog;
+				const NativeKernelId kid = want_not_null ? NativeKernelId::kIsNotNull : NativeKernelId::kIsNull;
+				const uint16_t fk = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+					kid, want_not_null ? "is_not_null" : "is_null",
+					{LogicalType::Integer()}, LogicalType::Boolean()));
+				std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Integer())};
+				SerializedExprStep st{};
+				st.kind = StepKind::CALL_SCALAR;
+				st.func_binding_idx = fk;
+				st.out = MakeStepOperand(1, LogicalType::Boolean());
+				prog.AppendStep(st, &args);
+				prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+				prog.ResolveBindings();
+
+				const uint16_t got = ExprExecutor::Select(ctx, batch, prog, out_sel);
+				uint16_t exp_n = 0;
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					if (v->row_is_null(r) != want_not_null)
+					{
+						assert(exp_n < got && out_sel[exp_n] == r);
+						++exp_n;
+					}
+				}
+				assert(got == exp_n);
+			}
+		}
+	}
+}
+
 }  // namespace
 
 int
@@ -3302,6 +3563,7 @@ main()
 	TestPhase1C_E2();
 	TestPhase1C_F3();
 	TestPhase1C_E1();
+	TestPhase1D_SimdSelectAndDispatch();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -1195,6 +1195,22 @@ void RelationStatisticsHelper::CollectColumnRefs(Expression* expression, std::ve
             }
             break;
         }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expression);
+            for (auto& chk : c->case_checks) {
+                CollectColumnRefs(chk.when_expr.get(), bindings);
+                CollectColumnRefs(chk.then_expr.get(), bindings);
+            }
+            if (c->else_expr) {
+                CollectColumnRefs(c->else_expr.get(), bindings);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expression);
+            CollectColumnRefs(cast->child.get(), bindings);
+            break;
+        }
         default:
             break;
     }

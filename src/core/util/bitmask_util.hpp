@@ -135,4 +135,32 @@ UnpackMask8ToBytes(uint8_t mask8, uint8_t *dst) noexcept
 #endif
 }
 
+/* Extract set bit positions [0..lim) of `mask` (with `lim <= 64`) into `out_sel`,
+ * adding `base` to each position and advancing `out_n`. */
+inline void
+ExtractMask64ToSel(uint64_t mask,
+				   uint16_t base,
+				   uint16_t lim,
+				   uint16_t *__restrict out_sel,
+				   uint16_t &out_n) noexcept
+{
+	if (lim < 64u)
+		mask &= ((uint64_t{1} << lim) - 1u);
+	if (mask == 0)
+		return;
+	if (lim == 64u && mask == ~uint64_t{0})
+	{
+		uint16_t *__restrict dst = out_sel + out_n;
+		for (uint16_t j = 0; j < 64u; ++j)
+			dst[j] = static_cast<uint16_t>(base + j);
+		out_n = static_cast<uint16_t>(out_n + 64u);
+		return;
+	}
+	while (mask != 0)
+	{
+		out_sel[out_n++] = static_cast<uint16_t>(base + static_cast<uint16_t>(__builtin_ctzll(mask)));
+		mask &= (mask - 1u);
+	}
+}
+
 }  // namespace yaap::core::bitmask_util

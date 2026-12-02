@@ -2,6 +2,7 @@
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/unary_executor.hpp"
+#include "util/simd_dispatch.hpp"
 
 #include <cmath>
 #include <limits>
@@ -456,9 +457,9 @@ ExecuteMixedBankIntUnary(EvalCtx &ctx,
 /* =========================================================================
  * Int16 / Int32 / Int64 / Float32 / Float64 KernelFn entry points
  * ========================================================================= */
-template <typename IntT, PhysicalType ExpectedBank, typename Op>
-void
-IntCheckedBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+template <typename Op, typename IntT, PhysicalType ExpectedBank>
+inline void
+ExecIntCheckedBinaryImpl(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
 {
 	const StepOperand &lhs_op = program.GetArg(step, 0);
 	const StepOperand &rhs_op = program.GetArg(step, 1);
@@ -475,6 +476,71 @@ IntCheckedBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 			Op::ThrowOverflow();
 		return res;
 	});
+}
+
+YAAP_SIMD_HOT_FN void
+ExecAddI32Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<AddI32Op, int32_t>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecSubI32Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<SubI32Op, int32_t>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecMulI32Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<MulI32Op, int32_t>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecAddI64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<AddI64Op, int64_t>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecSubI64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<SubI64Op, int64_t>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecMulI64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecuteChecked<MulI64Op, int64_t>(ctx, batch, l, r, out);
+}
+
+template <typename IntT, PhysicalType ExpectedBank, typename Op>
+void
+IntCheckedBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	if (lhs_op.BankType() == ExpectedBank &&
+		rhs_op.BankType() == ExpectedBank &&
+		step.out.BankType() == ExpectedBank)
+	{
+		if constexpr (std::is_same_v<Op, AddI32Op>)
+			ExecAddI32Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else if constexpr (std::is_same_v<Op, SubI32Op>)
+			ExecSubI32Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else if constexpr (std::is_same_v<Op, MulI32Op>)
+			ExecMulI32Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else if constexpr (std::is_same_v<Op, AddI64Op>)
+			ExecAddI64Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else if constexpr (std::is_same_v<Op, SubI64Op>)
+			ExecSubI64Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else if constexpr (std::is_same_v<Op, MulI64Op>)
+			ExecMulI64Hot(ctx, batch, lhs_op, rhs_op, step.out);
+		else
+			BinaryExecuteChecked<Op, IntT>(ctx, batch, lhs_op, rhs_op, step.out);
+		return;
+	}
+	ExecIntCheckedBinaryImpl<Op, IntT, ExpectedBank>(ctx, batch, step, program);
 }
 
 template <typename IntT, PhysicalType ExpectedBank, typename Op>
@@ -525,12 +591,38 @@ Float32UnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	UnaryExecute<Op, float, float>(ctx, batch, program.GetArg(step, 0), step.out);
 }
 
+YAAP_SIMD_HOT_FN void
+ExecAddF64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecute<AddF64Op, double, double, double>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecSubF64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecute<SubF64Op, double, double, double>(ctx, batch, l, r, out);
+}
+
+YAAP_SIMD_HOT_FN void
+ExecMulF64Hot(EvalCtx &ctx, EvalBatch &batch, const StepOperand &l, const StepOperand &r, const StepOperand &out)
+{
+	BinaryExecute<MulF64Op, double, double, double>(ctx, batch, l, r, out);
+}
+
 template <typename Op>
 void
 DoubleBinaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
 {
-	BinaryExecute<Op, double, double, double>(
-		ctx, batch, program.GetArg(step, 0), program.GetArg(step, 1), step.out);
+	const StepOperand &l = program.GetArg(step, 0);
+	const StepOperand &r = program.GetArg(step, 1);
+	if constexpr (std::is_same_v<Op, AddF64Op>)
+		ExecAddF64Hot(ctx, batch, l, r, step.out);
+	else if constexpr (std::is_same_v<Op, SubF64Op>)
+		ExecSubF64Hot(ctx, batch, l, r, step.out);
+	else if constexpr (std::is_same_v<Op, MulF64Op>)
+		ExecMulF64Hot(ctx, batch, l, r, step.out);
+	else
+		BinaryExecute<Op, double, double, double>(ctx, batch, l, r, step.out);
 }
 
 void

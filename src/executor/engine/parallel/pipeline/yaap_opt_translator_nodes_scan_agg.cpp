@@ -929,7 +929,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		if (i < agg_state.agg_output_phys.size())
 			agg_state.hash_layout.aggregates[i].output_phys = agg_state.agg_output_phys[i];
 	}
-	(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
+	if (distinct_agg_count == 0 && !TdcLayoutHasStringAgg(&agg_state.hash_layout))
+		(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
 
 	std::unique_ptr<PipelineOperator> agg_child = std::move(child.op);
 	if (!agg_state.expr_program.exprs.empty())

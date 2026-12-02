@@ -1405,10 +1405,17 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 		if (in.has_any_dictionary()) in.materialize_dictionaries();
 		if (in.has_any_constant()) in.materialize_constants();
 	}
+	uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const bool use_batch_hashes = (!local.selected && item_count > 0);
+	if (use_batch_hashes)
+		HashGroupBatchLogical(global.keys, in, batch_hashes);
 	for (uint16_t item = 0; item < item_count; ++item) {
 		const uint16_t row_idx = local.selected ? local.selection[item] : in.physical_row(item);
 		if ((item & 1023u) == 0) CHECK_FOR_INTERRUPTS();
-		const uint32_t part = Partition(HashGroup(global.keys, in, row_idx), global.build);
+		const uint64_t hash = use_batch_hashes
+			? batch_hashes[item]
+			: HashGroup(global.keys, in, row_idx);
+		const uint32_t part = Partition(hash, global.build);
 		auto &writer = local.writers[part];
 		if (!DsaPointerIsValid(writer.arena_dp)) {
 			uint32_t capacity = 8192;

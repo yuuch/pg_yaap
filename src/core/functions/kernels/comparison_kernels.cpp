@@ -1,6 +1,8 @@
 #include "functions/kernels/builtin_kernels.hpp"
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "util/bitmask_util.hpp"
+#include "util/simd_dispatch.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -742,6 +744,114 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	ExecuteCmpScalarFromViews<EvalStringRef>(ctx, batch, l, r, step.out, kind, cmp_refs);
 }
 
+template <typename CmpOp>
+struct SwapCmpOpTrait {
+	using Swapped = CmpOp;
+};
+template <> struct SwapCmpOpTrait<LtOp> { using Swapped = GtOp; };
+template <> struct SwapCmpOpTrait<LeOp> { using Swapped = GeOp; };
+template <> struct SwapCmpOpTrait<GtOp> { using Swapped = LtOp; };
+template <> struct SwapCmpOpTrait<GeOp> { using Swapped = LeOp; };
+
+template <typename CmpOp, typename T>
+inline uint16_t
+SelectDenseBitmaskChunk(const InputView<T> &l,
+						const InputView<T> &r,
+						uint16_t n,
+						uint16_t *__restrict out_sel) noexcept
+{
+	const T *__restrict lp = l.data;
+	const T *__restrict rp = r.data;
+	const EvalValidityMask *__restrict lv = l.validity;
+	const EvalValidityMask *__restrict rv = r.validity;
+	const bool l_const = l.is_const;
+	const bool r_const = r.is_const;
+	const bool l_has_nulls = l.has_nulls;
+	const bool r_has_nulls = r.has_nulls;
+	const T lc = l.const_val;
+	const T rc = r.const_val;
+	uint16_t out_n = 0;
+
+	for (uint16_t base = 0, w = 0; base < n; base += 64u, ++w)
+	{
+		const uint16_t lim = std::min<uint16_t>(64u, static_cast<uint16_t>(n - base));
+		uint64_t mask = 0;
+		if (!l_const && r_const)
+			mask = CompareConstToMask64<CmpOp, T>(lp + base, rc, lim);
+		else if (l_const && !r_const)
+			mask = CompareConstToMask64<typename SwapCmpOpTrait<CmpOp>::Swapped, T>(rp + base, lc, lim);
+		else
+			mask = CompareVarToMask64<CmpOp, T>(lp + base, rp + base, lim);
+
+		if (l_has_nulls)
+			mask &= lv->words[w];
+		if (r_has_nulls)
+			mask &= rv->words[w];
+		bitmask_util::ExtractMask64ToSel(mask, base, lim, out_sel, out_n);
+	}
+	return out_n;
+}
+
+template <typename T>
+inline uint16_t
+SelectDenseBitmaskDispatch(CmpKind kind,
+						   const InputView<T> &l,
+						   const InputView<T> &r,
+						   uint16_t n,
+						   uint16_t *__restrict out_sel) noexcept
+{
+	switch (kind)
+	{
+		case CmpKind::EQ: return SelectDenseBitmaskChunk<EqOp, T>(l, r, n, out_sel);
+		case CmpKind::NE: return SelectDenseBitmaskChunk<NeOp, T>(l, r, n, out_sel);
+		case CmpKind::LT: return SelectDenseBitmaskChunk<LtOp, T>(l, r, n, out_sel);
+		case CmpKind::LE: return SelectDenseBitmaskChunk<LeOp, T>(l, r, n, out_sel);
+		case CmpKind::GT: return SelectDenseBitmaskChunk<GtOp, T>(l, r, n, out_sel);
+		case CmpKind::GE: return SelectDenseBitmaskChunk<GeOp, T>(l, r, n, out_sel);
+		default:          return 0;
+	}
+}
+
+YAAP_SIMD_HOT_FN uint16_t
+SelectDenseBitmaskI32Hot(CmpKind kind,
+						 const InputView<int32_t> &l,
+						 const InputView<int32_t> &r,
+						 uint16_t n,
+						 uint16_t *__restrict out_sel) noexcept
+{
+	return SelectDenseBitmaskDispatch<int32_t>(kind, l, r, n, out_sel);
+}
+
+YAAP_SIMD_HOT_FN uint16_t
+SelectDenseBitmaskU32Hot(CmpKind kind,
+						 const InputView<uint32_t> &l,
+						 const InputView<uint32_t> &r,
+						 uint16_t n,
+						 uint16_t *__restrict out_sel) noexcept
+{
+	return SelectDenseBitmaskDispatch<uint32_t>(kind, l, r, n, out_sel);
+}
+
+YAAP_SIMD_HOT_FN uint16_t
+SelectDenseBitmaskI64Hot(CmpKind kind,
+						 const InputView<int64_t> &l,
+						 const InputView<int64_t> &r,
+						 uint16_t n,
+						 uint16_t *__restrict out_sel) noexcept
+{
+	return SelectDenseBitmaskDispatch<int64_t>(kind, l, r, n, out_sel);
+}
+
+YAAP_SIMD_HOT_FN uint16_t
+SelectDenseBitmaskF64Hot(CmpKind kind,
+						 const InputView<double> &l,
+						 const InputView<double> &r,
+						 uint16_t n,
+						 uint16_t *__restrict out_sel) noexcept
+{
+	return SelectDenseBitmaskDispatch<double>(kind, l, r, n, out_sel);
+}
+
 template <typename CmpOp, typename T>
 inline uint16_t
 SelectCmpOpViews(EvalCtx &ctx,
@@ -768,82 +878,7 @@ SelectCmpOpViews(EvalCtx &ctx,
 	uint16_t out_n = 0;
 
 	if (batch.IsDenseFlat(ctx))
-	{
-		const uint16_t n = batch.physical_count;
-		if (!l.has_nulls && !r.has_nulls)
-		{
-			if (!l.is_const && r.is_const)
-			{
-				const T rc = r.const_val;
-				for (uint16_t i = 0; i < n; ++i)
-				{
-					out_sel[out_n] = i;
-					out_n += CmpOp::Apply(lp[i], rc);
-				}
-			}
-			else if (l.is_const && !r.is_const)
-			{
-				const T lc = l.const_val;
-				for (uint16_t i = 0; i < n; ++i)
-				{
-					out_sel[out_n] = i;
-					out_n += CmpOp::Apply(lc, rp[i]);
-				}
-			}
-			else
-			{
-				for (uint16_t i = 0; i < n; ++i)
-				{
-					out_sel[out_n] = i;
-					out_n += CmpOp::Apply(lp[i], rp[i]);
-				}
-			}
-			return out_n;
-		}
-		if (!l.is_const && r.is_const)
-		{
-			const T rc = r.const_val;
-			for (uint16_t i = 0; i < n; ++i)
-			{
-				if (lv->row_is_valid(i) && CmpOp::Apply(lp[i], rc))
-					out_sel[out_n++] = i;
-			}
-		}
-		else if (l.is_const && !r.is_const)
-		{
-			const T lc = l.const_val;
-			for (uint16_t i = 0; i < n; ++i)
-			{
-				if (rv->row_is_valid(i) && CmpOp::Apply(lc, rp[i]))
-					out_sel[out_n++] = i;
-			}
-		}
-		else if (l.has_nulls && r.has_nulls)
-		{
-			for (uint16_t i = 0; i < n; ++i)
-			{
-				if (lv->row_is_valid(i) && rv->row_is_valid(i) && CmpOp::Apply(lp[i], rp[i]))
-					out_sel[out_n++] = i;
-			}
-		}
-		else if (l.has_nulls)
-		{
-			for (uint16_t i = 0; i < n; ++i)
-			{
-				if (lv->row_is_valid(i) && CmpOp::Apply(lp[i], rp[i]))
-					out_sel[out_n++] = i;
-			}
-		}
-		else
-		{
-			for (uint16_t i = 0; i < n; ++i)
-			{
-				if (rv->row_is_valid(i) && CmpOp::Apply(lp[i], rp[i]))
-					out_sel[out_n++] = i;
-			}
-		}
-		return out_n;
-	}
+		return SelectDenseBitmaskChunk<CmpOp, T>(l, r, batch.physical_count, out_sel);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		const bool ln = l.is_const ? false : (l.has_nulls && lv->row_is_null(row));
@@ -867,6 +902,24 @@ SelectStandardCmpViews(CmpKind kind,
 					   const InputView<T> &r,
 					   uint16_t *out_sel)
 {
+	if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
+				  std::is_same_v<T, int64_t> || std::is_same_v<T, double>)
+	{
+		if (batch.IsDenseFlat(ctx) &&
+			!(l.is_const && r.is_const) &&
+			!l.is_const_null &&
+			!r.is_const_null)
+		{
+			if constexpr (std::is_same_v<T, int32_t>)
+				return SelectDenseBitmaskI32Hot(kind, l, r, batch.physical_count, out_sel);
+			else if constexpr (std::is_same_v<T, uint32_t>)
+				return SelectDenseBitmaskU32Hot(kind, l, r, batch.physical_count, out_sel);
+			else if constexpr (std::is_same_v<T, int64_t>)
+				return SelectDenseBitmaskI64Hot(kind, l, r, batch.physical_count, out_sel);
+			else
+				return SelectDenseBitmaskF64Hot(kind, l, r, batch.physical_count, out_sel);
+		}
+	}
 	switch (kind)
 	{
 		case CmpKind::EQ: return SelectCmpOpViews<EqOp, T>(ctx, batch, l, r, out_sel);

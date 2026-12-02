@@ -1678,6 +1678,22 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		for (auto &c : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
 			c = RewriteToProducedBinding(input, std::move(c));
 	}
+	else if (expression->type == yaap::ExpressionType::BOUND_CASE)
+	{
+		auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+		for (auto &chk : c->case_checks)
+		{
+			chk.when_expr = RewriteToProducedBinding(input, std::move(chk.when_expr));
+			chk.then_expr = RewriteToProducedBinding(input, std::move(chk.then_expr));
+		}
+		if (c->else_expr)
+			c->else_expr = RewriteToProducedBinding(input, std::move(c->else_expr));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		auto *cast = static_cast<yaap::BoundCastExpression *>(expression.get());
+		cast->child = RewriteToProducedBinding(input, std::move(cast->child));
+	}
 
 	input = SkipTransparentOperators(input);
 	std::string fingerprint = ExpressionSemanticKey(expression.get());

@@ -63,10 +63,11 @@ public:
 		const size_t cur = chunk_.string_arena.size();
 		out_offset = static_cast<uint32_t>(cur);
 		const size_t needed = cur + static_cast<size_t>(min_extra);
-		const size_t cap = std::max<size_t>(
-			chunk_.string_arena.capacity(),
-			std::max<size_t>(needed, chunk_.string_arena.capacity() * 2 + 4096));
-		chunk_.string_arena.resize(cap);
+		const size_t cur_cap = chunk_.string_arena.capacity();
+		const size_t target = (needed <= cur_cap)
+			? cur_cap
+			: std::max<size_t>(needed, cur_cap * 2 + 4096);
+		chunk_.string_arena.resize(target);
 		out_avail = static_cast<uint32_t>(chunk_.string_arena.size() - cur);
 		return chunk_.string_arena.data() + cur;
 	}

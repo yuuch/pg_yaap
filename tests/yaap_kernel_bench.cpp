@@ -3,6 +3,7 @@
 #include "expression/expr_executor.hpp"
 #include "functions/function_registry.hpp"
 #include "types/logical_type.hpp"
+#include "util/simd_dispatch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -464,6 +465,38 @@ RunCase(const char *name,
 				name, static_cast<unsigned>(rows_per_iter), ns_per_row, gb_per_s);
 }
 
+void
+RunSelectCase(const char *name,
+			  EvalCtx &ctx,
+			  EvalBatch &batch,
+			  const ExprProgram &prog,
+			  uint16_t rows_per_iter,
+			  size_t bytes_per_row,
+			  int warmup_iters = 50,
+			  int meas_iters = 2000)
+{
+	uint16_t out_sel[kBenchCap]{};
+	for (int i = 0; i < warmup_iters; ++i)
+		DoNotOptimize(ExprExecutor::Select(ctx, batch, prog, out_sel));
+
+	const auto t0 = std::chrono::steady_clock::now();
+	for (int i = 0; i < meas_iters; ++i)
+	{
+		uint16_t n = ExprExecutor::Select(ctx, batch, prog, out_sel);
+		DoNotOptimize(n);
+		DoNotOptimize(out_sel);
+	}
+	const auto t1 = std::chrono::steady_clock::now();
+	const double total_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+	const double total_rows = static_cast<double>(rows_per_iter) * static_cast<double>(meas_iters);
+	const double ns_per_row = total_ns / total_rows;
+	const double gb_per_s = (bytes_per_row > 0 && ns_per_row > 0.0)
+		? (static_cast<double>(bytes_per_row) / ns_per_row)
+		: 0.0;
+	std::printf("%-42s | rows=%4u | %7.3f ns/row | %6.2f GB/s\n",
+				name, static_cast<unsigned>(rows_per_iter), ns_per_row, gb_per_s);
+}
+
 ExprProgram
 MakeBinaryProg(NativeKernelId kid,
 			   const char *name,
@@ -524,8 +557,9 @@ MakeUnaryProg(NativeKernelId kid,
 int
 main()
 {
-	std::printf("=== pg_yaap Kernel Microbenchmark (batch_size=%u) ===\n",
-				static_cast<unsigned>(kBenchCap));
+	std::printf("=== pg_yaap Kernel Microbenchmark (batch_size=%u, runtime_multiversion=%s) ===\n",
+				static_cast<unsigned>(kBenchCap),
+				kHasRuntimeSimdMultiversion ? "on" : "off");
 
 	BenchEvalBatchArena arena;
 	EvalCtx ctx{};
@@ -662,6 +696,38 @@ main()
 		std::snprintf(lbl, sizeof(lbl), "AddI32Checked ColxCol (len=%u)", static_cast<unsigned>(len));
 		RunCase(lbl, ctx, batch, p_add_i32_cc, len, 12, 50, len < 64 ? 10000 : 2000);
 	}
+
+	std::printf("\n--- Filter SelectFn (2048 rows) ---\n");
+	batch.physical_count = kBenchCap;
+	arena.phys_count = kBenchCap;
+	FillNullPattern(arena.EnsureValiditySlot(0), kBenchCap, 0);
+	FillNullPattern(arena.EnsureValiditySlot(1), kBenchCap, 0);
+	/* 0..2047 in slot 0 for controlled selectivity thresholds */
+	for (uint16_t i = 0; i < kBenchCap; ++i)
+		i32a[i] = static_cast<int32_t>(i);
+	arena.SetInt32Constant(13, 102, false);  /* ~5% */
+	arena.SetInt32Constant(14, 1024, false); /* 50% */
+	arena.SetInt32Constant(15, 4096, false); /* 100% */
+
+	const auto sel_i32_5 = MakeBinaryProg(NativeKernelId::kCmpI32, "lt", lt_i32, lt_i32, lt_bool, 0, 13, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto sel_i32_50 = MakeBinaryProg(NativeKernelId::kCmpI32, "lt", lt_i32, lt_i32, lt_bool, 0, 14, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto sel_i32_100 = MakeBinaryProg(NativeKernelId::kCmpI32, "lt", lt_i32, lt_i32, lt_bool, 0, 15, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto sel_i32_const_lhs = MakeBinaryProg(NativeKernelId::kCmpI32, "lt", lt_i32, lt_i32, lt_bool, 14, 0, 7, KernelBindData::Cmp(CmpKind::LT));
+	const auto sel_is_not_null = MakeUnaryProg(NativeKernelId::kIsNotNull, "is_not_null", lt_i32, lt_bool, 0, 7);
+
+	RunSelectCase("Select CmpI32 (LT, 5%, 0% null)", ctx, batch, sel_i32_5, kBenchCap, 8);
+	RunSelectCase("Select CmpI32 (LT, 50%, 0% null)", ctx, batch, sel_i32_50, kBenchCap, 8);
+	RunSelectCase("Select CmpI32 (LT, 100%, 0% null)", ctx, batch, sel_i32_100, kBenchCap, 12);
+	RunSelectCase("Select CmpI32 (LT) ConstxCol", ctx, batch, sel_i32_const_lhs, kBenchCap, 8);
+	RunSelectCase("Select CmpI64 (LT) ColxCol", ctx, batch, p_cmp_i64_cc, kBenchCap, 20);
+	RunSelectCase("Select CmpF64 (LT, no NaN) ColxCol", ctx, batch, p_cmp_f64_cc, kBenchCap, 20);
+
+	FillNullPattern(arena.EnsureValiditySlot(0), kBenchCap, 5);
+	RunSelectCase("Select CmpI32 (LT, 5%, 5% null)", ctx, batch, sel_i32_5, kBenchCap, 8);
+	RunSelectCase("Select CmpI32 (LT, 50%, 5% null)", ctx, batch, sel_i32_50, kBenchCap, 8);
+	RunSelectCase("Select CmpI32 (LT, 100%, 5% null)", ctx, batch, sel_i32_100, kBenchCap, 12);
+	RunSelectCase("Select IsNull (5% null)", ctx, batch, p_is_null, kBenchCap, 4);
+	RunSelectCase("Select IsNotNull (5% null)", ctx, batch, sel_is_not_null, kBenchCap, 8);
 
 	return 0;
 }

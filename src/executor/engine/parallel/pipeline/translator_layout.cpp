@@ -241,6 +241,8 @@ TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 			     uint32_t &out_capacity)
 {
 	using yaap::adapter::postgres::PgEdgeCodec;
+	constexpr uint32_t kPerfectHashRadix = 257u; /* 0..255 byte values + 256 NULL code */
+	constexpr uint32_t kPerfectHashMaxCapacity = kPerfectHashRadix * kPerfectHashRadix;
 	if (group_cols.empty())
 		return false;
 	uint32_t capacity = 1;
@@ -253,12 +255,12 @@ TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 			(!col->logical_type.IsSingleByteChar() &&
 			 !PgEdgeCodec::IsPgBpcharOid(col->type_oid) &&
 			 !PgEdgeCodec::IsPgCharOid(col->type_oid)) ||
-			capacity > 65536u / 256u)
+			capacity > kPerfectHashMaxCapacity / kPerfectHashRadix)
 			return false;
-		capacity *= 256u;
+		capacity *= kPerfectHashRadix;
 	}
 	out_capacity = capacity;
-	return capacity > 0 && capacity <= 65536u;
+	return capacity > 0 && capacity <= kPerfectHashMaxCapacity;
 }
 
 bool

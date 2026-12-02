@@ -1,6 +1,7 @@
 #include "functions/kernels/builtin_kernels.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/unary_executor.hpp"
+#include "util/bitmask_util.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -738,11 +739,11 @@ IsNullSelectFn(EvalCtx &ctx,
 	uint16_t out_n = 0;
 	if (batch.IsDenseFlat(ctx))
 	{
-		for (uint16_t r = 0; r < count; ++r)
+		for (uint16_t base = 0, w = 0; base < count; base += 64u, ++w)
 		{
-			const bool hit = Invert ? in_v->row_is_valid(r) : in_v->row_is_null(r);
-			out_sel[out_n] = r;
-			out_n += hit ? 1u : 0u;
+			const uint16_t lim = std::min<uint16_t>(64u, static_cast<uint16_t>(count - base));
+			const uint64_t mask = Invert ? in_v->words[w] : ~in_v->words[w];
+			bitmask_util::ExtractMask64ToSel(mask, base, lim, out_sel, out_n);
 		}
 		return out_n;
 	}
