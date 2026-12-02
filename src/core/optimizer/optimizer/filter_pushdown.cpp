@@ -935,6 +935,15 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
     SplitConjunctions(filter->expressions);
 
     auto& child = plan->children[0];
+    if (child->type == LogicalOperatorType::LOGICAL_FILTER &&
+        child->children.size() == 1 &&
+        child->children[0]) {
+        auto* child_filter = static_cast<LogicalFilter*>(child.get());
+        for (auto& expression : filter->expressions) {
+            child_filter->expressions.push_back(std::move(expression));
+        }
+        return Rewrite(std::move(child));
+    }
     if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
         return PushIntoCrossProduct(std::move(plan));
     }

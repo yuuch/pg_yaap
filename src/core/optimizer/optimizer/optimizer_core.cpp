@@ -254,6 +254,7 @@ std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<Logi
     // Join-order reconstruction can surface residual filters above rebuilt
     // special joins; push them back to the owning child before physical planning.
     RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+    RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 
     RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
 

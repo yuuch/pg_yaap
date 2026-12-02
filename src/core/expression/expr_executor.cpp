@@ -2,7 +2,6 @@
 #include "functions/function_registry.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 
 namespace yaap::core {
@@ -134,8 +133,8 @@ namespace {
 static constexpr uint16_t kMaxChunkRows = 2048;
 
 struct MaskFrame {
-	std::array<uint16_t, kMaxChunkRows> remaining{};
-	std::array<uint16_t, kMaxChunkRows> taken{};
+	uint16_t remaining[kMaxChunkRows];
+	uint16_t taken[kMaxChunkRows];
 	uint16_t remaining_count = 0;
 	uint16_t taken_count = 0;
 	const uint16_t *parent_override = nullptr;
@@ -205,6 +204,8 @@ CopySlotActiveRows(const EvalCtx &ctx,
 	}
 
 	arena->ClearConstant(dst.slot);
+	if (ctx.active_rows_override == nullptr)
+		arena->ClearWide128(dst.slot);
 	uint8_t *dst_nulls = arena->EnsureNullsSlot(dst.slot);
 
 	if (arena->IsConstant(src.slot))
@@ -542,7 +543,14 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		return;
 
 	EvalBatchArena &arena = *batch.arena;
-	std::vector<std::unique_ptr<MaskFrame>> frames;
+	MaskFrame inline_frame;
+	bool inline_used = false;
+	std::vector<std::unique_ptr<MaskFrame>> extra_frames;
+	auto active_frame = [&]() -> MaskFrame * {
+		if (!extra_frames.empty())
+			return extra_frames.back().get();
+		return inline_used ? &inline_frame : nullptr;
+	};
 	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
 
 	for (uint16_t idx = first_step; idx < end_step; ++idx)
@@ -683,37 +691,59 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_CASE_BEGIN:
 			{
-				auto frame = std::make_unique<MaskFrame>();
+				MaskFrame *frame = nullptr;
+				if (!inline_used)
+				{
+					inline_used = true;
+					frame = &inline_frame;
+				}
+				else
+				{
+					extra_frames.emplace_back(new MaskFrame);
+					frame = extra_frames.back().get();
+				}
 				frame->parent_override = ctx.active_rows_override;
 				frame->parent_count = ctx.active_count_override;
 				frame->parent_partial = ctx.partial_selection;
 				frame->out_slot = step.out.slot;
-
-				uint16_t rem = 0;
-				batch.ForEachActiveRow(ctx, [&](uint16_t row) {
-					frame->remaining[rem++] = row;
-				});
-				frame->remaining_count = rem;
+				frame->taken_count = 0;
 
 				arena.ClearConstant(step.out.slot);
 				if (step.out.bank == BatchVectorBank::INT64)
 					arena.ClearWide128(step.out.slot);
 				uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
-				for (uint16_t i = 0; i < rem; ++i)
-					out_nulls[frame->remaining[i]] = 1;
 
-				ctx.active_rows_override = frame->remaining.data();
+				if (batch.IsDenseFlat(ctx))
+				{
+					const uint16_t n = batch.physical_count;
+					for (uint16_t i = 0; i < n; ++i)
+						frame->remaining[i] = i;
+					frame->remaining_count = n;
+					std::memset(out_nulls, 1, n);
+				}
+				else
+				{
+					uint16_t rem = 0;
+					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+						frame->remaining[rem++] = row;
+					});
+					frame->remaining_count = rem;
+					for (uint16_t i = 0; i < rem; ++i)
+						out_nulls[frame->remaining[i]] = 1;
+				}
+
+				ctx.active_rows_override = frame->remaining;
 				ctx.active_count_override = frame->remaining_count;
 				ctx.partial_selection = true;
-				frames.push_back(std::move(frame));
 				break;
 			}
 
 			case StepKind::MASK_CASE_THEN:
 			{
-				if (frames.empty())
+				MaskFrame *fp = active_frame();
+				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_THEN without MASK_CASE_BEGIN");
-				MaskFrame &frame = *frames.back();
+				MaskFrame &frame = *fp;
 				const StepOperand &cond_op = program.GetArg(step, 0);
 				frame.taken_count = 0;
 
@@ -725,8 +755,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 							 : (arena.ConstantInt64(cond_op.slot) != 0));
 					if (cond_true)
 					{
-						std::memcpy(frame.taken.data(),
-									frame.remaining.data(),
+						std::memcpy(frame.taken,
+									frame.remaining,
 									frame.remaining_count * sizeof(uint16_t));
 						frame.taken_count = frame.remaining_count;
 						frame.remaining_count = 0;
@@ -770,12 +800,12 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				if (frame.taken_count == 0)
 				{
 					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
-					ctx.active_rows_override = frame.remaining.data();
+					ctx.active_rows_override = frame.remaining;
 					ctx.active_count_override = frame.remaining_count;
 				}
 				else
 				{
-					ctx.active_rows_override = frame.taken.data();
+					ctx.active_rows_override = frame.taken;
 					ctx.active_count_override = frame.taken_count;
 				}
 				break;
@@ -783,15 +813,16 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_CASE_COMMIT_BRANCH:
 			{
-				if (frames.empty())
+				MaskFrame *fp = active_frame();
+				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_COMMIT_BRANCH without MASK_CASE_BEGIN");
-				MaskFrame &frame = *frames.back();
+				MaskFrame &frame = *fp;
 				if (step.n_args >= 1 && ctx.active_count_override > 0)
 				{
 					const StepOperand &val_op = program.GetArg(step, 0);
 					CopySlotActiveRows(ctx, batch, val_op, step.out);
 				}
-				ctx.active_rows_override = frame.remaining.data();
+				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;
 				if (frame.remaining_count == 0 && step.op_param > 0)
 					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
@@ -800,9 +831,10 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_COALESCE_COMMIT:
 			{
-				if (frames.empty())
+				MaskFrame *fp = active_frame();
+				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_COALESCE_COMMIT without MASK_CASE_BEGIN");
-				MaskFrame &frame = *frames.back();
+				MaskFrame &frame = *fp;
 				const StepOperand &cand_op = program.GetArg(step, 0);
 				uint8_t *dst_nulls = arena.EnsureNullsSlot(step.out.slot);
 
@@ -837,7 +869,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					frame.remaining_count = new_rem;
 				}
 
-				ctx.active_rows_override = frame.remaining.data();
+				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;
 				if (frame.remaining_count == 0 && step.op_param > 0)
 					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.op_param));
@@ -846,13 +878,16 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_CASE_END:
 			{
-				if (frames.empty())
+				MaskFrame *fp = active_frame();
+				if (fp == nullptr)
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_CASE_END without MASK_CASE_BEGIN");
-				const MaskFrame &frame = *frames.back();
-				ctx.active_rows_override = frame.parent_override;
-				ctx.active_count_override = frame.parent_count;
-				ctx.partial_selection = frame.parent_partial;
-				frames.pop_back();
+				ctx.active_rows_override = fp->parent_override;
+				ctx.active_count_override = fp->parent_count;
+				ctx.partial_selection = fp->parent_partial;
+				if (!extra_frames.empty())
+					extra_frames.pop_back();
+				else
+					inline_used = false;
 				break;
 			}
 		}

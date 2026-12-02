@@ -765,7 +765,7 @@ GrowSegmentedLocalAht(ExecCtx &ctx, HashAggPartition &part,
 static inline uint64_t
 HashAggCombineResidentTarget(const buffer::YaapBufferSharedState *state)
 {
-	return state == nullptr ? 0 : std::max<uint64_t>(state->soft_limit / 4u, 1u);
+	return state == nullptr ? 0 : std::max<uint64_t>((state->soft_limit * 3u) / 4u, 1u);
 }
 
 static bool
@@ -1274,7 +1274,7 @@ EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &glob
 	EvictIdleGlobalHashAggSegments(ctx, global.partitions, global.partition_count,
 		exclude_part_id, nullptr, target, true);
 
-	const uint64_t local_target = (target_resident == UINT64_MAX) ? 0ULL : target_resident;
+	const uint64_t local_target = target;
 	if (buffer::YaapBufferResidentBytes(buffer_state) > local_target &&
 		global.payload != nullptr &&
 		DsaPointerIsValid(global.payload->local_partitions_registry_dp))
@@ -3783,11 +3783,6 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		return;
 	}
 	MaybeSpillLocalPartition(ctx, local_part, partition_id);
-	if (auto *state = ResolveBufferState(ctx);
-		state != nullptr &&
-		buffer::YaapBufferResidentBytes(state) > HashAggCombineResidentTarget(state))
-		SpillLocalPartitionPublishedChain(ctx, local_part, partition_id, true,
-			HashAggCombineResidentTarget(state));
 	/* The local index is no longer used once the immutable chain is handed to
 	 * combine.  Release it before reserving memory for a reload/global growth. */
 	if (DsaPointerIsValid(local_part.aht_dp))

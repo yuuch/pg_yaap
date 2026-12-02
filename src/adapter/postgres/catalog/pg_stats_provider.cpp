@@ -418,6 +418,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		yaap::ColumnStats column;
 		column.binding = binding;
 		column.base_cardinality = base_cardinality;
+		column.base_table_index = get.table_index.index;
 		column.has_stats = true;
 		column.table_name = get.table_name;
 		column.column_name = NameStr(attr->attname);
@@ -445,6 +446,39 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			{
 				pg->sort_op = histogram_slot.staop;
 				pg->histogram_bounds = std::move(histogram_slot.values);
+			}
+
+			bool have_bounds = false;
+			double min_bound = 0.0;
+			double max_bound = 0.0;
+			auto record_bound = [&](Datum d) {
+				double v = 0.0;
+				if (!DatumToScalarDouble(d, atttype, v))
+					return;
+				if (!have_bounds)
+				{
+					min_bound = v;
+					max_bound = v;
+					have_bounds = true;
+				}
+				else
+				{
+					min_bound = std::min(min_bound, v);
+					max_bound = std::max(max_bound, v);
+				}
+			};
+			if (!pg->histogram_bounds.empty())
+			{
+				record_bound(pg->histogram_bounds.front());
+				record_bound(pg->histogram_bounds.back());
+			}
+			for (Datum mcv : pg->mcv_values)
+				record_bound(mcv);
+			if (have_bounds)
+			{
+				column.has_scalar_bounds = true;
+				column.scalar_min = min_bound;
+				column.scalar_max = max_bound;
 			}
 			ReleaseSysCache(tuple);
 		}

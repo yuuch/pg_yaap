@@ -162,7 +162,7 @@ def main():
         recovery_query = queries['aggregate']
         sql = (setup(4, '256MB') + "SET pg_yaap.memory_soft_limit='1MB'; "
                '\n\\set ON_ERROR_STOP off\n'
-               "SET statement_timeout='80ms'; " + slow_query +
+               "SET statement_timeout='15ms'; " + slow_query +
                " SET statement_timeout='60s';\n\\set ON_ERROR_STOP on\n" + recovery_query)
         result = run(sql)
         (OUT / 'pair-admission-cancel.out').write_text(result.stdout)

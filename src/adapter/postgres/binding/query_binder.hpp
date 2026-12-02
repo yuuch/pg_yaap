@@ -27,6 +27,12 @@ struct PgBindingKey {
 	int varattno = 0;
 };
 
+struct PgBoundColumnEntry {
+	PgBindingKey key;
+	yaap::ColumnBinding binding;
+	yaap::core::LogicalType logical_type;
+};
+
 class QueryBinder {
 public:
 	explicit QueryBinder(yaap::core::TypeRegistry &type_registry,
@@ -68,6 +74,7 @@ private:
 	std::string GetColumnName(::Var *var);
 	yaap::ColumnBinding BindBaseColumn(::Var *var);
 	yaap::ColumnBinding GetBaseColumnBinding(::Var *var);
+	bool TryLookupRegisteredColumnType(::Var *var, yaap::core::LogicalType &out_lt);
 	size_t EstimateBaseCardinality(::RangeTblEntry *rte);
 	void RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::LogicalOperator *plan);
 	void PropagateUnaryCardinality(yaap::LogicalOperator &op);
@@ -79,7 +86,7 @@ private:
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<::Node *> case_test_arg_stack_;
 	size_t next_table_index_ = 0;
-	std::vector<std::pair<PgBindingKey, yaap::ColumnBinding>> pg_bindings_;
+	std::vector<PgBoundColumnEntry> pg_bindings_;
 };
 
 }  // namespace yaap::adapter::postgres

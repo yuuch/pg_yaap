@@ -223,7 +223,7 @@ struct LogicalType {
 		t.physical_type = PhysicalType::STRING;
 		t.capabilities = caps;
 		t.flags = kFlagTrimSpaces |
-			((max_len == 1 && coll_tag == 0) ? kFlagBpcharSingleByte : kFlagNone);
+			((max_len == 1 && (caps & kCapByteOrderable) != 0) ? kFlagBpcharSingleByte : kFlagNone);
 		t.fixed_byte_len = max_len;
 		t.collation_tag = coll_tag;
 		return t;

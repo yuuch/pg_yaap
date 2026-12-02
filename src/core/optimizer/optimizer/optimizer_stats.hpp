@@ -33,9 +33,13 @@ struct ColumnStats {
 	ColumnBinding binding{};
 	DistinctCount distinct{};
 	size_t base_cardinality = 0;
+	size_t base_table_index = 0;
 	double null_fraction = 0.0;
 	bool has_stats = false;
 	bool has_catalog_stats = false;
+	bool has_scalar_bounds = false;
+	double scalar_min = 0.0;
+	double scalar_max = 0.0;
 	std::string table_name;
 	std::string column_name;
 	std::shared_ptr<const void> host_column_stats;
@@ -60,6 +64,7 @@ struct RelationStats {
 	std::string table_name;
 	std::map<ColumnBindingKey, ColumnStats> column_stats;
 	std::map<ColumnBindingKey, AggregateOutputStats> aggregate_output_stats;
+	std::map<ColumnBindingKey, ColumnBindingKey> equiv_parent;
 };
 
 struct JoinKeyStats {
@@ -67,11 +72,22 @@ struct JoinKeyStats {
 	size_t right_distinct = 0;
 	size_t left_base_cardinality = 0;
 	size_t right_base_cardinality = 0;
+	size_t left_table_index = 0;
+	size_t right_table_index = 0;
+	double effective_divisor = 0.0;
 };
 
 class RelationStatisticsHelper {
 public:
 	static constexpr double DEFAULT_SELECTIVITY = 0.2;
+
+	static ColumnBindingKey FindEquivRoot(const RelationStats &stats, ColumnBindingKey key);
+	static void UnionEquiv(RelationStats &stats, ColumnBindingKey a, ColumnBindingKey b);
+
+	static double EstimateKeyJoinDivisor(const ColumnStats &left_column,
+										 const RelationStats &left_stats,
+										 const ColumnStats &right_column,
+										 const RelationStats &right_stats);
 
 	static double EstimateCompositeJoinDivisor(const std::vector<JoinKeyStats> &keys,
 											   size_t left_fallback_card,

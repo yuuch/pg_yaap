@@ -247,6 +247,8 @@ MapProjectedExprSchema(const yaap::core::LogicalType &type,
 	{
 		const uint8_t out_prec = (effective.precision > 18 || effective.scale > 6) ? 38 : 18;
 		effective.precision = out_prec;
+		if (out_prec > 18)
+			effective.physical_type = yaap::core::PhysicalType::INT128;
 		if (!MapLogicalTypeToColumnSchema(effective, reg, slot, 0, out))
 			return false;
 		out.typmod = MakeNumericTypmod(out_prec, effective.scale);

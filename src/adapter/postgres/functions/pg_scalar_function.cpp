@@ -217,30 +217,55 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 
 		MemoryContext old_mcxt = MemoryContextSwitchTo(scratch_mcxt);
 		volatile bool pg_err = false;
-		int err_sqlstate = 0;
+		volatile bool cpp_err = false;
+		volatile uint8_t cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+		volatile int err_sqlstate = 0;
 		char err_msg[512];
 		err_msg[0] = '\0';
 		PG_TRY();
 		{
-			for (uint8_t a = 0; a < step.n_args; ++a)
+			try
 			{
-				if (!fcinfo->args[a].isnull)
+				for (uint8_t a = 0; a < step.n_args; ++a)
 				{
-					const StepOperand &op = program.GetArg(step, a);
-					fcinfo->args[a].value =
-						PgEdgeCodec::EncodeDatumFromEvalRow(payload_.arg_codecs[a], batch, op, 0);
+					if (!fcinfo->args[a].isnull)
+					{
+						const StepOperand &op = program.GetArg(step, a);
+						fcinfo->args[a].value =
+							PgEdgeCodec::EncodeDatumFromEvalRow(payload_.arg_codecs[a], batch, op, 0);
+					}
+					else
+					{
+						fcinfo->args[a].value = (Datum) 0;
+					}
 				}
-				else
-				{
-					fcinfo->args[a].value = (Datum) 0;
-				}
+				fcinfo->isnull = false;
+				Datum res = FunctionCallInvoke(fcinfo);
+				PgEdgeCodec::DecodeDatumToEvalConst(
+					payload_.return_codec, res, fcinfo->isnull, *arena, step.out);
+				MemoryContextSwitchTo(old_mcxt);
+				MemoryContextReset(scratch_mcxt);
 			}
-			fcinfo->isnull = false;
-			Datum res = FunctionCallInvoke(fcinfo);
-			PgEdgeCodec::DecodeDatumToEvalConst(
-				payload_.return_codec, res, fcinfo->isnull, *arena, step.out);
-			MemoryContextSwitchTo(old_mcxt);
-			MemoryContextReset(scratch_mcxt);
+			catch (const CoreEvalError &e)
+			{
+				MemoryContextSwitchTo(old_mcxt);
+				MemoryContextReset(scratch_mcxt);
+				cpp_err = true;
+				cpp_err_code = static_cast<uint8_t>(e.code());
+				err_sqlstate = e.host_sqlstate();
+				std::snprintf(err_msg, sizeof(err_msg), "%s",
+							  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation failed");
+			}
+			catch (const std::exception &e)
+			{
+				MemoryContextSwitchTo(old_mcxt);
+				MemoryContextReset(scratch_mcxt);
+				cpp_err = true;
+				cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+				err_sqlstate = 0;
+				std::snprintf(err_msg, sizeof(err_msg), "%s",
+							  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation exception");
+			}
 		}
 		PG_CATCH();
 		{
@@ -257,6 +282,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 		PG_END_TRY();
 		if (pg_err)
 			throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+		if (cpp_err)
+			throw CoreEvalError(static_cast<CoreErrorCode>(cpp_err_code), err_msg, err_sqlstate);
 		return;
 	}
 
@@ -283,43 +310,68 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 
 			MemoryContext old_mcxt = MemoryContextSwitchTo(scratch_mcxt);
 			volatile bool pg_err = false;
-			int err_sqlstate = 0;
+			volatile bool cpp_err = false;
+			volatile uint8_t cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+			volatile int err_sqlstate = 0;
 			char err_msg[512];
 			err_msg[0] = '\0';
 			PG_TRY();
 			{
-				for (uint16_t row = 0; row < count; ++row)
+				try
 				{
-					const uint16_t d = sel[row];
-					if (d < 2048 && evaluated[d] != 0)
+					for (uint16_t row = 0; row < count; ++row)
 					{
-						CopyDecodedOutRow(*arena, step.out, first_out_row[d], row);
-						continue;
+						const uint16_t d = sel[row];
+						if (d < 2048 && evaluated[d] != 0)
+						{
+							CopyDecodedOutRow(*arena, step.out, first_out_row[d], row);
+							continue;
+						}
+						const bool arg_null = (src_nulls[d] != 0);
+						if (payload_.fn_strict && arg_null)
+						{
+							dst_nulls[row] = 1;
+						}
+						else
+						{
+							fcinfo->args[0].isnull = arg_null;
+							fcinfo->args[0].value = arg_null
+								? (Datum) 0
+								: PgEdgeCodec::EncodeDatumFromEvalRow(payload_.arg_codecs[0], batch, src_op, d);
+							fcinfo->isnull = false;
+							Datum res = FunctionCallInvoke(fcinfo);
+							PgEdgeCodec::DecodeDatumToEvalSlot(
+								payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
+						}
+						if (d < 2048)
+						{
+							evaluated[d] = 1;
+							first_out_row[d] = row;
+						}
 					}
-					const bool arg_null = (src_nulls[d] != 0);
-					if (payload_.fn_strict && arg_null)
-					{
-						dst_nulls[row] = 1;
-					}
-					else
-					{
-						fcinfo->args[0].isnull = arg_null;
-						fcinfo->args[0].value = arg_null
-							? (Datum) 0
-							: PgEdgeCodec::EncodeDatumFromEvalRow(payload_.arg_codecs[0], batch, src_op, d);
-						fcinfo->isnull = false;
-						Datum res = FunctionCallInvoke(fcinfo);
-						PgEdgeCodec::DecodeDatumToEvalSlot(
-							payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
-					}
-					if (d < 2048)
-					{
-						evaluated[d] = 1;
-						first_out_row[d] = row;
-					}
+					MemoryContextSwitchTo(old_mcxt);
+					MemoryContextReset(scratch_mcxt);
 				}
-				MemoryContextSwitchTo(old_mcxt);
-				MemoryContextReset(scratch_mcxt);
+				catch (const CoreEvalError &e)
+				{
+					MemoryContextSwitchTo(old_mcxt);
+					MemoryContextReset(scratch_mcxt);
+					cpp_err = true;
+					cpp_err_code = static_cast<uint8_t>(e.code());
+					err_sqlstate = e.host_sqlstate();
+					std::snprintf(err_msg, sizeof(err_msg), "%s",
+								  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation failed");
+				}
+				catch (const std::exception &e)
+				{
+					MemoryContextSwitchTo(old_mcxt);
+					MemoryContextReset(scratch_mcxt);
+					cpp_err = true;
+					cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+					err_sqlstate = 0;
+					std::snprintf(err_msg, sizeof(err_msg), "%s",
+								  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation exception");
+				}
 			}
 			PG_CATCH();
 			{
@@ -336,6 +388,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			PG_END_TRY();
 			if (pg_err)
 				throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+			if (cpp_err)
+				throw CoreEvalError(static_cast<CoreErrorCode>(cpp_err_code), err_msg, err_sqlstate);
 			return;
 		}
 	}
@@ -385,46 +439,71 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	uint8_t *out_nulls = arena->EnsureNullsSlot(step.out.slot);
 	MemoryContext old_mcxt = MemoryContextSwitchTo(scratch_mcxt);
 	volatile bool pg_err = false;
-	int err_sqlstate = 0;
+	volatile bool cpp_err = false;
+	volatile uint8_t cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+	volatile int err_sqlstate = 0;
 	char err_msg[512];
 	err_msg[0] = '\0';
 	PG_TRY();
 	{
-		for (uint16_t i = 0; i < active_count; ++i)
+		try
 		{
-			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
-			bool strict_null = false;
-			for (uint8_t a = 0; a < step.n_args; ++a)
+			for (uint16_t i = 0; i < active_count; ++i)
 			{
-				const bool is_null = arg_const[a] ? arg_const_null[a] : (arg_nulls[a][row] != 0);
-				fcinfo->args[a].isnull = is_null;
-				if (is_null)
+				const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
+				bool strict_null = false;
+				for (uint8_t a = 0; a < step.n_args; ++a)
 				{
-					fcinfo->args[a].value = (Datum) 0;
-					if (payload_.fn_strict)
+					const bool is_null = arg_const[a] ? arg_const_null[a] : (arg_nulls[a][row] != 0);
+					fcinfo->args[a].isnull = is_null;
+					if (is_null)
 					{
-						strict_null = true;
-						break;
+						fcinfo->args[a].value = (Datum) 0;
+						if (payload_.fn_strict)
+						{
+							strict_null = true;
+							break;
+						}
+					}
+					else
+					{
+						fcinfo->args[a].value = PgEdgeCodec::EncodeDatumFromEvalRow(
+							payload_.arg_codecs[a], batch, arg_ops[a], arg_const[a] ? 0 : row);
 					}
 				}
-				else
+				if (strict_null)
 				{
-					fcinfo->args[a].value = PgEdgeCodec::EncodeDatumFromEvalRow(
-						payload_.arg_codecs[a], batch, arg_ops[a], arg_const[a] ? 0 : row);
+					out_nulls[row] = 1;
+					continue;
 				}
+				fcinfo->isnull = false;
+				Datum res = FunctionCallInvoke(fcinfo);
+				PgEdgeCodec::DecodeDatumToEvalSlot(
+					payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
 			}
-			if (strict_null)
-			{
-				out_nulls[row] = 1;
-				continue;
-			}
-			fcinfo->isnull = false;
-			Datum res = FunctionCallInvoke(fcinfo);
-			PgEdgeCodec::DecodeDatumToEvalSlot(
-				payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
+			MemoryContextSwitchTo(old_mcxt);
+			MemoryContextReset(scratch_mcxt);
 		}
-		MemoryContextSwitchTo(old_mcxt);
-		MemoryContextReset(scratch_mcxt);
+		catch (const CoreEvalError &e)
+		{
+			MemoryContextSwitchTo(old_mcxt);
+			MemoryContextReset(scratch_mcxt);
+			cpp_err = true;
+			cpp_err_code = static_cast<uint8_t>(e.code());
+			err_sqlstate = e.host_sqlstate();
+			std::snprintf(err_msg, sizeof(err_msg), "%s",
+						  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation failed");
+		}
+		catch (const std::exception &e)
+		{
+			MemoryContextSwitchTo(old_mcxt);
+			MemoryContextReset(scratch_mcxt);
+			cpp_err = true;
+			cpp_err_code = static_cast<uint8_t>(CoreErrorCode::INTERNAL);
+			err_sqlstate = 0;
+			std::snprintf(err_msg, sizeof(err_msg), "%s",
+						  (e.what() != nullptr) ? e.what() : "PostgreSQL function evaluation exception");
+		}
 	}
 	PG_CATCH();
 	{
@@ -441,6 +520,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	PG_END_TRY();
 	if (pg_err)
 		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+	if (cpp_err)
+		throw CoreEvalError(static_cast<CoreErrorCode>(cpp_err_code), err_msg, err_sqlstate);
 }
 
 std::unique_ptr<HostScalarFunction>

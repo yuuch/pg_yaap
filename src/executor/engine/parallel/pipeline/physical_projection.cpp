@@ -115,6 +115,7 @@ public:
 		if (slot < kDataChunkMaxSlots)
 			return chunk_.int32_columns[slot];
 		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		if (scratch_.scratch_i32[idx] == nullptr)
 			scratch_.scratch_i32[idx] = AllocScratchArray<int32_t>();
 		return scratch_.scratch_i32[idx];
@@ -135,6 +136,7 @@ public:
 		if (slot < kDataChunkMaxSlots)
 			return chunk_.double_columns[slot];
 		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		if (scratch_.scratch_f64[idx] == nullptr)
 			scratch_.scratch_f64[idx] = AllocScratchArray<double>();
 		return scratch_.scratch_f64[idx];
@@ -145,6 +147,7 @@ public:
 		if (slot < kDataChunkMaxSlots)
 			return reinterpret_cast<EvalStringRef *>(chunk_.string_columns[slot]);
 		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		if (scratch_.scratch_str[idx] == nullptr)
 			scratch_.scratch_str[idx] = AllocScratchArray<EvalStringRef>();
 		return scratch_.scratch_str[idx];
@@ -405,6 +408,7 @@ public:
 			return;
 		}
 		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
 		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::DOUBLE;
 		scratch_.scratch_const_is_null[idx] = is_null;
@@ -419,6 +423,7 @@ public:
 			return;
 		}
 		const uint16_t idx = ScratchIdx(slot);
+		scratch_.scratch_wide_mask &= ~(uint64_t{1} << idx);
 		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
 		scratch_.scratch_const_kind[idx] = ProjectionOperatorState::ScratchConstKind::STRING;
 		scratch_.scratch_const_is_null[idx] = is_null;

@@ -108,6 +108,42 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr, const LogicalType &targe
 	return FunctionBinder::MakeExplicitCast(std::move(expr), target);
 }
 
+inline LogicalType
+ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
+								const std::vector<const yaap::Expression *> &branches)
+{
+	if (base_ret.id != yaap::core::LogicalTypeId::DECIMAL)
+		return base_ret;
+	bool saw_dec = false;
+	int8_t max_scale = 0;
+	uint8_t max_prec = 0;
+	for (const yaap::Expression *b : branches)
+	{
+		if (b != nullptr && b->return_type.id == yaap::core::LogicalTypeId::DECIMAL)
+		{
+			if (!saw_dec)
+			{
+				max_scale = b->return_type.scale;
+				max_prec = b->return_type.precision;
+				saw_dec = true;
+			}
+			else
+			{
+				max_scale = std::max(max_scale, b->return_type.scale);
+				max_prec = std::max(max_prec, b->return_type.precision);
+			}
+		}
+	}
+	if (!saw_dec)
+		return base_ret;
+	const uint8_t out_prec = (max_scale > 6 || max_prec > 18) ? 38 : 18;
+	LogicalType out = LogicalType::Decimal(out_prec, max_scale);
+	if (base_ret.ext_handle != yaap::core::kInvalidTypeHandle &&
+		out.scale == base_ret.scale && out.precision == base_ret.precision)
+		out.ext_handle = base_ret.ext_handle;
+	return out;
+}
+
 bool
 TryFoldDateIntervalConst(const char *date_str,
 						 const char *interval_str,
@@ -824,11 +860,23 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 		{
 			auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
 			std::vector<ProducedOutput> left_outs;
+			std::vector<ProducedOutput> right_outs;
 			if (!setop->children.empty() && setop->children[0] != nullptr)
 				left_outs = CollectProducedOutputs(setop->children[0].get());
+			if (setop->children.size() > 1 && setop->children[1] != nullptr)
+				right_outs = CollectProducedOutputs(setop->children[1].get());
 			for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
 			{
-				const LogicalType lt = (idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid();
+				LogicalType lt = (idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid();
+				if (idx < right_outs.size() &&
+					lt.id == yaap::core::LogicalTypeId::DECIMAL &&
+					right_outs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+				{
+					const int8_t ms = std::max(lt.scale, right_outs[idx].logical_type.scale);
+					const uint8_t mp = std::max(lt.precision, right_outs[idx].logical_type.precision);
+					const uint8_t op = (ms > 6 || mp > 18) ? 38 : 18;
+					lt = LogicalType::Decimal(op, ms);
+				}
 				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
 					"setop",
@@ -2123,6 +2171,58 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 	}
 }
 
+LogicalType
+ComputeWindowReturnType(yaap::WindowFunctionKind kind,
+						const LogicalType &pg_bound_ret,
+						const std::vector<std::unique_ptr<yaap::Expression>> &args)
+{
+	switch (kind)
+	{
+		case yaap::WindowFunctionKind::ROW_NUMBER:
+		case yaap::WindowFunctionKind::RANK:
+		case yaap::WindowFunctionKind::DENSE_RANK:
+		case yaap::WindowFunctionKind::COUNT:
+		case yaap::WindowFunctionKind::COUNT_STAR:
+			return LogicalType::Bigint();
+		case yaap::WindowFunctionKind::AVG:
+		{
+			if (!args.empty() && args[0] && args[0]->return_type.IsFloatingPoint())
+				return LogicalType::Double();
+			const int8_t in_scale =
+				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL)
+					? args[0]->return_type.scale
+					: int8_t{0};
+			const uint8_t extra_scale = (in_scale <= 2)
+				? uint8_t{4}
+				: static_cast<uint8_t>(std::max<int>(0, 6 - static_cast<int>(in_scale)));
+			return LogicalType::Decimal(38, static_cast<int8_t>(in_scale + extra_scale));
+		}
+		case yaap::WindowFunctionKind::SUM:
+		{
+			if (!args.empty() && args[0])
+			{
+				const LogicalType &arg_lt = args[0]->return_type;
+				if (arg_lt.IsFloatingPoint())
+					return LogicalType::Double();
+				if (arg_lt.id == LogicalTypeId::DECIMAL)
+					return LogicalType::Decimal(38, arg_lt.scale);
+				if (arg_lt.IsIntegral() && pg_bound_ret.IsIntegral())
+					return LogicalType::Bigint();
+			}
+			return pg_bound_ret;
+		}
+		case yaap::WindowFunctionKind::MIN:
+		case yaap::WindowFunctionKind::MAX:
+		case yaap::WindowFunctionKind::LAG:
+		case yaap::WindowFunctionKind::LEAD:
+			if (!args.empty() && args[0] && args[0]->return_type.IsValid())
+				return args[0]->return_type;
+			return pg_bound_ret;
+		default:
+			return pg_bound_ret;
+	}
+}
+
 bool
 IsExecutorSupportedWindowKind(yaap::WindowFunctionKind k) noexcept
 {
@@ -2270,10 +2370,10 @@ QueryBinder::BindBaseColumn(::Var *var)
 	PgBindingKey key{static_cast<int>(var->varlevelsup), var->varno, var->varattno};
 	for (const auto &entry : pg_bindings_)
 	{
-		if (entry.first.varlevelsup == key.varlevelsup &&
-			entry.first.varno == key.varno &&
-			entry.first.varattno == key.varattno)
-			return entry.second;
+		if (entry.key.varlevelsup == key.varlevelsup &&
+			entry.key.varno == key.varno &&
+			entry.key.varattno == key.varattno)
+			return entry.binding;
 	}
 	if (var->varlevelsup > 0 && parent_)
 	{
@@ -2288,6 +2388,29 @@ yaap::ColumnBinding
 QueryBinder::GetBaseColumnBinding(::Var *var)
 {
 	return BindBaseColumn(var);
+}
+
+bool
+QueryBinder::TryLookupRegisteredColumnType(::Var *var, yaap::core::LogicalType &out_lt)
+{
+	PgBindingKey key{static_cast<int>(var->varlevelsup), var->varno, var->varattno};
+	for (const auto &entry : pg_bindings_)
+	{
+		if (entry.key.varlevelsup == key.varlevelsup &&
+			entry.key.varno == key.varno &&
+			entry.key.varattno == key.varattno)
+		{
+			out_lt = entry.logical_type;
+			return out_lt.IsValid();
+		}
+	}
+	if (var->varlevelsup > 0 && parent_)
+	{
+		Var outer = *var;
+		outer.varlevelsup -= 1;
+		return parent_->TryLookupRegisteredColumnType(&outer, out_lt);
+	}
+	return false;
 }
 
 size_t
@@ -2317,7 +2440,10 @@ QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::Log
 	if (!outputs.empty())
 	{
 		for (size_t idx = 0; idx < outputs.size(); ++idx)
-			pg_bindings_.push_back({PgBindingKey{0, rtindex, static_cast<int>(idx + 1)}, outputs[idx].binding});
+			pg_bindings_.push_back(PgBoundColumnEntry{
+				PgBindingKey{0, rtindex, static_cast<int>(idx + 1)},
+				outputs[idx].binding,
+				outputs[idx].logical_type});
 		return;
 	}
 	if (rte->eref && rte->eref->colnames)
@@ -2328,9 +2454,15 @@ QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::Log
 			auto *get = static_cast<yaap::LogicalGet *>(producer);
 			const size_t column_count = list_length(rte->eref->colnames);
 			for (size_t idx = 0; idx < column_count; ++idx)
-				pg_bindings_.push_back({
+			{
+				const LogicalType lt = idx < get->output_types.size()
+					? get->output_types[idx].logical_type
+					: LogicalType::Invalid();
+				pg_bindings_.push_back(PgBoundColumnEntry{
 					PgBindingKey{0, rtindex, static_cast<int>(idx + 1)},
-					yaap::ColumnBinding{get->table_index, yaap::ProjectionIndex{idx}}});
+					yaap::ColumnBinding{get->table_index, yaap::ProjectionIndex{idx}},
+					lt});
+			}
 		}
 	}
 }
@@ -2584,11 +2716,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
 
-		const LogicalType var_lt = TypeBinder::BindType(
+		LogicalType var_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(var->vartype),
 			var->vartypmod,
 			static_cast<uint32_t>(var->varcollid),
 			type_registry_).logical_type;
+		if (var->vartypmod < VARHDRSZ && var_lt.id == LogicalTypeId::DECIMAL)
+		{
+			LogicalType reg_lt;
+			if (TryLookupRegisteredColumnType(var, reg_lt) && reg_lt.id == LogicalTypeId::DECIMAL)
+				var_lt = reg_lt;
+		}
 
 		auto result = std::make_unique<yaap::BoundColumnRefExpression>(
 			GetBaseColumnBinding(var),
@@ -2642,7 +2780,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (list_length(func->args) == 1 && IsA(linitial(func->args), Const))
 		{
 			Const *c0 = static_cast<Const *>(linitial(func->args));
-			if ((func->funcid == F_INT4_INT8 || func->funcid == F_INT2_INT8) &&
+			if ((func->funcid == F_INT8_INT4 || func->funcid == F_INT8_INT2) &&
 				!c0->constisnull && (c0->consttype == INT4OID || c0->consttype == INT2OID))
 			{
 				const int64_t v = (c0->consttype == INT2OID)
@@ -2650,7 +2788,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					: static_cast<int64_t>(DatumGetInt32(c0->constvalue));
 				return BindConstDatum(INT8OID, -1, InvalidOid, static_cast<uintptr_t>(Int64GetDatum(v)), false);
 			}
-			if (func->funcid == F_INT2_INT4 &&
+			if (func->funcid == F_INT4_INT2 &&
 				!c0->constisnull && c0->consttype == INT2OID)
 			{
 				const int32_t v = static_cast<int32_t>(DatumGetInt16(c0->constvalue));
@@ -2858,11 +2996,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (ExpressionContainsSubquery(a.get()))
 			throw yaap::UnsupportedQueryException("Unsupported subquery inside NullIfExpr");
 
-		const LogicalType ret_lt = TypeBinder::BindType(
+		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(exprType(pg_expr)),
 			exprTypmod(pg_expr),
 			static_cast<uint32_t>(exprCollation(pg_expr)),
 			type_registry_).logical_type;
+		if (exprTypmod(pg_expr) < VARHDRSZ)
+			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 
 		auto a_else = CastOrAdoptType(CloneExpression(*a), ret_lt);
 		std::vector<std::unique_ptr<yaap::Expression>> eq_args;
@@ -2967,7 +3107,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (elems.empty())
 			return MakeTypedBoolConst(!saop->useOr);
 
-		if (elems.size() > 256 || ExpressionContainsSubquery(lhs.get()))
+		if (elems.size() > 4096 || ExpressionContainsSubquery(lhs.get()))
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold or contains subquery");
 
 		const std::string opname = LookupOpNameStr(saop->opno);
@@ -3199,20 +3339,33 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoalesceExpr))
 	{
 		CoalesceExpr *coalesce_expr = reinterpret_cast<CoalesceExpr *>(pg_expr);
-		const LogicalType ret_lt = TypeBinder::BindType(
+		const int32 coal_typmod = exprTypmod(pg_expr);
+		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(coalesce_expr->coalescetype),
-			exprTypmod(pg_expr),
+			coal_typmod,
 			static_cast<uint32_t>(coalesce_expr->coalescecollid),
 			type_registry_).logical_type;
 
-		std::vector<LogicalTypeId> arg_ids;
-		std::vector<std::unique_ptr<yaap::Expression>> children;
+		std::vector<std::unique_ptr<yaap::Expression>> raw_children;
+		std::vector<const yaap::Expression *> branch_ptrs;
 		ListCell *lc;
 		foreach(lc, coalesce_expr->args)
 		{
 			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!arg)
 				throw yaap::UnsupportedQueryException("Failed to bind CoalesceExpr argument");
+			branch_ptrs.push_back(arg.get());
+			raw_children.push_back(std::move(arg));
+		}
+		if (coal_typmod < VARHDRSZ)
+			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
+
+		std::vector<LogicalTypeId> arg_ids;
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		arg_ids.reserve(raw_children.size());
+		children.reserve(raw_children.size());
+		for (auto &arg : raw_children)
+		{
 			arg = CastOrAdoptType(std::move(arg), ret_lt);
 			arg_ids.push_back(arg->return_type.id);
 			children.push_back(std::move(arg));
@@ -3234,9 +3387,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CaseExpr))
 	{
 		CaseExpr *case_expr = reinterpret_cast<CaseExpr *>(pg_expr);
-		const LogicalType ret_lt = TypeBinder::BindType(
+		const int32 case_typmod = exprTypmod(pg_expr);
+		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(case_expr->casetype),
-			exprTypmod(pg_expr),
+			case_typmod,
 			static_cast<uint32_t>(case_expr->casecollid),
 			type_registry_).logical_type;
 
@@ -3258,7 +3412,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		} guard(case_test_arg_stack_, reinterpret_cast<::Node *>(case_expr->arg));
 
-		auto out = std::make_unique<yaap::BoundFunctionExpression>("case", BoundFunction{}, ret_lt);
+		struct RawWhen {
+			std::unique_ptr<yaap::Expression> cond;
+			std::unique_ptr<yaap::Expression> res;
+		};
+		std::vector<RawWhen> raw_whens;
+		std::vector<const yaap::Expression *> branch_ptrs;
 		ListCell *lc;
 		foreach(lc, case_expr->args)
 		{
@@ -3267,17 +3426,30 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
 			if (!cond_expr || !res_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
-			res_expr = CastOrAdoptType(std::move(res_expr), ret_lt);
-			out->children.push_back(MakeWhenBranch(
-				std::move(cond_expr), std::move(res_expr), ret_lt));
+			branch_ptrs.push_back(res_expr.get());
+			raw_whens.push_back(RawWhen{std::move(cond_expr), std::move(res_expr)});
 		}
+		std::unique_ptr<yaap::Expression> else_expr;
 		if (case_expr->defresult != nullptr)
 		{
-			auto else_expr = BindExpression(reinterpret_cast<::Node *>(case_expr->defresult));
+			else_expr = BindExpression(reinterpret_cast<::Node *>(case_expr->defresult));
 			if (!else_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr default branch");
-			out->children.push_back(CastOrAdoptType(std::move(else_expr), ret_lt));
+			branch_ptrs.push_back(else_expr.get());
 		}
+
+		if (case_typmod < VARHDRSZ)
+			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
+
+		auto out = std::make_unique<yaap::BoundFunctionExpression>("case", BoundFunction{}, ret_lt);
+		for (auto &w : raw_whens)
+		{
+			auto res = CastOrAdoptType(std::move(w.res), ret_lt);
+			out->children.push_back(MakeWhenBranch(
+				std::move(w.cond), std::move(res), ret_lt));
+		}
+		if (else_expr != nullptr)
+			out->children.push_back(CastOrAdoptType(std::move(else_expr), ret_lt));
 		return out;
 	}
 
@@ -3313,6 +3485,28 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind Aggref argument");
 			aggregate->children.push_back(std::move(ch));
 		}
+
+		if (aggregate->return_type.id == LogicalTypeId::DECIMAL &&
+			!aggregate->children.empty() && aggregate->children[0] != nullptr)
+		{
+			const LogicalType ct = aggregate->children[0]->return_type;
+			const int8_t in_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
+			if (kind == yaap::AggregateKind::SUM)
+			{
+				aggregate->return_type = LogicalType::Decimal(38, in_scale);
+			}
+			else if (kind == yaap::AggregateKind::AVG || kind == yaap::AggregateKind::STDDEV_SAMP)
+			{
+				aggregate->return_type = LogicalType::Decimal(
+					38, static_cast<int8_t>(std::min<int>(18, static_cast<int>(in_scale) + 4)));
+			}
+			else if ((kind == yaap::AggregateKind::MIN || kind == yaap::AggregateKind::MAX) &&
+					 ct.id == LogicalTypeId::DECIMAL)
+			{
+				aggregate->return_type = LogicalType::Decimal(
+					(ct.precision > 18 || ct.scale > 6) ? 38 : 18, ct.scale);
+			}
+		}
 		return aggregate;
 	}
 
@@ -3324,11 +3518,23 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (!IsExecutorSupportedWindowKind(kind))
 			throw yaap::UnsupportedQueryException("Unsupported window function: " + fname);
 
-		const LogicalType ret_lt = TypeBinder::BindType(
+		const LogicalType base_ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(window->wintype),
 			-1,
 			static_cast<uint32_t>(window->wincollid),
 			type_registry_).logical_type;
+
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		ListCell *lc;
+		foreach(lc, window->args)
+		{
+			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
+			if (!ch)
+				throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
+			children.push_back(std::move(ch));
+		}
+
+		const LogicalType ret_lt = ComputeWindowReturnType(kind, base_ret_lt, children);
 
 		BoundFunction placeholder;
 		placeholder.provider = core::FunctionProviderKind::NATIVE;
@@ -3338,14 +3544,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(placeholder), ret_lt);
 		fn->winref = window->winref;
-		ListCell *lc;
-		foreach(lc, window->args)
-		{
-			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
-			if (!ch)
-				throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
-			fn->children.push_back(std::move(ch));
-		}
+		fn->children = std::move(children);
 		return fn;
 	}
 
@@ -3881,10 +4080,15 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					agg_plans[a].combine_fn = "sum";
 					agg_plans[a].combine_kind = yaap::AggregateKind::SUM;
 					agg_plans[a].is_avg = true;
-					agg_plans[a].sum_type = (agg->children[0]->return_type.IsIntegral() &&
-											 agg->children[0]->return_type.id != LogicalTypeId::BIGINT)
-						? LogicalType::Bigint()
-						: agg->return_type;
+					const LogicalType &arg_lt = agg->children[0]->return_type;
+					if (arg_lt.id == LogicalTypeId::DECIMAL)
+						agg_plans[a].sum_type = LogicalType::Decimal(38, arg_lt.scale);
+					else if (arg_lt.id == LogicalTypeId::BIGINT)
+						agg_plans[a].sum_type = LogicalType::Decimal(38, 0);
+					else if (arg_lt.IsIntegral())
+						agg_plans[a].sum_type = LogicalType::Bigint();
+					else
+						agg_plans[a].sum_type = LogicalType::Double();
 					agg_plans[a].sum_idx = n_partial_aggs++;
 					agg_plans[a].cnt_idx = n_partial_aggs++;
 				}
@@ -4136,8 +4340,21 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 							"nullif", std::move(nbf), LogicalType::Bigint());
 						nullif_fn->children.push_back(std::move(cnt_ref));
 						nullif_fn->children.push_back(std::move(zero_i8));
+						std::unique_ptr<yaap::Expression> num_expr = std::move(sum_ref);
+						if (plan.final_type.id == LogicalTypeId::DECIMAL &&
+							num_expr->return_type.IsIntegral())
+						{
+							num_expr = FunctionBinder::MakeExplicitCast(
+								std::move(num_expr), LogicalType::Decimal(18, 0));
+						}
+						else if (plan.final_type.IsFloatingPoint() &&
+								 !num_expr->return_type.IsFloatingPoint())
+						{
+							num_expr = FunctionBinder::MakeExplicitCast(
+								std::move(num_expr), LogicalType::Double());
+						}
 						proj_s->expressions.push_back(
-							yaap::MakeBoundBinaryArith("/", std::move(sum_ref), std::move(nullif_fn)));
+							yaap::MakeBoundBinaryArith("/", std::move(num_expr), std::move(nullif_fn)));
 					}
 					else
 					{
@@ -4523,7 +4740,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			yaap::WindowExprNode wnode;
 			wnode.function_name = function_name;
 			wnode.kind = kind;
-			wnode.return_type = TypeBinder::BindType(
+			const LogicalType base_ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(window_func->wintype),
 				-1,
 				static_cast<uint32_t>(window_func->wincollid),
@@ -4546,6 +4763,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
 				wnode.args.push_back(std::move(arg_expr));
 			}
+			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
 
 			bool duplicate = false;
 			for (const auto &existing : window->window_exprs)

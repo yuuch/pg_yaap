@@ -1444,6 +1444,25 @@ PhysicalWindow::MaxThreads(ExecCtx &ctx) const
 		static_cast<int>(payload->partition_count)));
 }
 
+static dsa_pointer
+SelectWindowSegmentArena(const ExecCtx &ctx, uint32_t parts)
+{
+	if (ctx.control == nullptr)
+		return InvalidDsaPointer;
+	auto *budget = ResolveBufferState(ctx);
+	if (budget != nullptr && DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+	{
+		auto *large_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+			ctx.control->large_shared_segment_arena_root);
+		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
+		const uint64_t worst_tail_bytes = workers * std::max<uint64_t>(1u, parts) *
+			(large_arena != nullptr ? large_arena->segment_size : (1024u * 1024u));
+		if (large_arena != nullptr && worst_tail_bytes <= budget->hard_limit / 8u)
+			return ctx.control->large_shared_segment_arena_root;
+	}
+	return ctx.control->shared_segment_arena_root;
+}
+
 void
 PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
 {
@@ -1471,7 +1490,7 @@ PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u32(&payload->active_pinners, 0);
 	pg_atomic_init_u64(&payload->pinned_bytes, 0);
 	payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
-	payload->arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	payload->arena_dp = SelectWindowSegmentArena(ctx, parts);
 	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
 	for (uint32_t p = 0; p < parts; ++p)
 		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
@@ -1556,10 +1575,12 @@ PhysicalWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &in
 	const TupleDataLayout *layout = global.layout;
 	if (layout == nullptr)
 		elog(ERROR, "pg_yaap: window layout missing during sink");
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+	const dsa_pointer arena_dp =
+		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+			? global.payload->arena_dp
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
+	if (!DsaPointerIsValid(arena_dp))
 		elog(ERROR, "pg_yaap: window requires shared segment arena");
-
-	const dsa_pointer arena_dp = ctx.control->shared_segment_arena_root;
 	auto *budget = ResolveBufferState(ctx);
 	const uint32_t mask = global.payload->partition_mask;
 
@@ -1619,7 +1640,10 @@ PhysicalWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &global = static_cast<WindowGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
 	const uint32_t nparts = global.payload->partition_count;
-	const dsa_pointer arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	const dsa_pointer arena_dp =
+		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+			? global.payload->arena_dp
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
 	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t p = 0; p < nparts; ++p)
 	{

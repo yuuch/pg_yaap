@@ -1,6 +1,7 @@
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <sstream>
 
@@ -162,8 +163,67 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 	if (lhs && rhs && lhs->return_type.IsValid() && rhs->return_type.IsValid())
 	{
 		core::LogicalType common = PromoteIntTypes(lhs->return_type, rhs->return_type);
-		lhs = WrapCastIfNeeded(std::move(lhs), common);
-		rhs = WrapCastIfNeeded(std::move(rhs), common);
+		if (common.id == core::LogicalTypeId::DECIMAL)
+		{
+			const core::LogicalType int_dec = core::LogicalType::Decimal(18, 0);
+			if (lhs->return_type.IsIntegral())
+				lhs = WrapCastIfNeeded(std::move(lhs), int_dec);
+			if (rhs->return_type.IsIntegral())
+				rhs = WrapCastIfNeeded(std::move(rhs), int_dec);
+			if (lhs->return_type.id == core::LogicalTypeId::DECIMAL &&
+				rhs->return_type.id == core::LogicalTypeId::DECIMAL)
+			{
+				const int8_t ls = lhs->return_type.scale;
+				const int8_t rs = rhs->return_type.scale;
+				const uint8_t lp = lhs->return_type.precision;
+				const uint8_t rp = rhs->return_type.precision;
+				int8_t out_scale = std::max(ls, rs);
+				if (op_symbol == "*")
+				{
+					out_scale = static_cast<int8_t>(
+						std::min<int>(18, static_cast<int>(ls) + static_cast<int>(rs)));
+				}
+				else if (op_symbol == "/")
+				{
+					auto unwrap_cast = [](const Expression *e) -> const Expression * {
+						while (e != nullptr && e->type == ExpressionType::BOUND_FUNCTION)
+						{
+							const auto *bf = static_cast<const BoundFunctionExpression *>(e);
+							if (bf->function_name == "cast" &&
+								bf->children.size() == 1 && bf->children[0])
+							{
+								e = bf->children[0].get();
+								continue;
+							}
+							break;
+						}
+						return e;
+					};
+					const Expression *lu = unwrap_cast(lhs.get());
+					const Expression *ru = unwrap_cast(rhs.get());
+					const bool has_const =
+						(dynamic_cast<const BoundConstantExpression *>(lu) != nullptr) ||
+						(dynamic_cast<const BoundConstantExpression *>(ru) != nullptr);
+					const int desired_scale = has_const
+						? std::max<int>(6, std::max<int>(ls, rs))
+						: 16;
+					const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
+					out_scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
+				}
+				const uint8_t out_prec = (out_scale > 6 || lp > 18 || rp > 18) ? 38 : 18;
+				common = core::LogicalType::Decimal(out_prec, out_scale);
+			}
+			if (op_symbol != "*" && op_symbol != "/")
+			{
+				lhs = WrapCastIfNeeded(std::move(lhs), common);
+				rhs = WrapCastIfNeeded(std::move(rhs), common);
+			}
+		}
+		else
+		{
+			lhs = WrapCastIfNeeded(std::move(lhs), common);
+			rhs = WrapCastIfNeeded(std::move(rhs), common);
+		}
 		fn->return_type = common;
 
 		core::NativeKernelId kid = core::NativeKernelId::kNone;

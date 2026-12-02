@@ -1,17 +1,51 @@
 #include "join_order_cost_model.hpp"
 #include "join_order_plan_node.hpp"
 
+#include <cmath>
+#include <map>
 #include <set>
+#include <utility>
 
 namespace yaap {
 
 namespace {
 
+bool IsEqualityJoinExpression(const Expression* expr) {
+    if (!expr) {
+        return false;
+    }
+    if (expr->type == ExpressionType::BOUND_FUNCTION) {
+        const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+        return fn->function_name == "=" && fn->children.size() == 2;
+    }
+    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+        const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+        if (conj->bool_expr_type != 0 /* CONJ_AND */ || conj->children.empty()) {
+            return false;
+        }
+        for (const auto& child : conj->children) {
+            if (!IsEqualityJoinExpression(child.get())) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 void PropagateEquivalentColumnStats(RelationStats& stats,
                                     const JoinOrderFilterInfo& filter,
                                     RelationStatisticsHelper& statistics_helper) {
-    if (!filter.has_left_binding || !filter.has_right_binding) {
+    if (!filter.has_left_binding || !filter.has_right_binding ||
+        !IsEqualityJoinExpression(filter.condition.expression.get())) {
         return;
+    }
+
+    if (filter.join_type == JOIN_INNER) {
+        RelationStatisticsHelper::UnionEquiv(
+            stats,
+            MakeColumnBindingKey(filter.left_binding),
+            MakeColumnBindingKey(filter.right_binding));
     }
 
     auto left_column = statistics_helper.LookupColumnStats(stats, filter.left_binding);
@@ -75,6 +109,7 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
 	double cardinality = static_cast<double>(left_stats.cardinality) * static_cast<double>(right_stats.cardinality);
 	bool used_column_stats = false;
 	std::vector<JoinKeyStats> join_key_stats;
+	std::map<std::pair<ColumnBindingKey, ColumnBindingKey>, size_t> seen_equiv_pairs;
     for (const auto* connection : connections) {
         for (const auto* filter : connection->filters) {
             if (!seen_filters.insert(filter).second) {
@@ -89,25 +124,46 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
 			if (!(left_matches || right_matches)) {
 				continue;
 			}
-			if (filter->from_residual_predicate) {
+			if (filter->from_residual_predicate ||
+				!IsEqualityJoinExpression(filter->condition.expression.get())) {
 				residual_filter_count++;
 			} else {
 				if (filter->has_left_binding && filter->has_right_binding) {
-					auto left_binding = left_matches ? filter->left_binding : filter->right_binding;
-					auto right_binding = left_matches ? filter->right_binding : filter->left_binding;
-					auto left_column = statistics_helper.LookupColumnStats(left_stats, left_binding);
-					auto right_column = statistics_helper.LookupColumnStats(right_stats, right_binding);
+					auto actual_left_binding = left_matches ? filter->left_binding : filter->right_binding;
+					auto actual_right_binding = left_matches ? filter->right_binding : filter->left_binding;
+					auto left_column = statistics_helper.LookupColumnStats(left_stats, actual_left_binding);
+					auto right_column = statistics_helper.LookupColumnStats(right_stats, actual_right_binding);
 					if (!left_column.has_stats || !right_column.has_stats) {
-						left_column = statistics_helper.LookupColumnStats(left_stats, right_binding);
-						right_column = statistics_helper.LookupColumnStats(right_stats, left_binding);
+						std::swap(actual_left_binding, actual_right_binding);
+						left_column = statistics_helper.LookupColumnStats(left_stats, actual_left_binding);
+						right_column = statistics_helper.LookupColumnStats(right_stats, actual_right_binding);
 					}
 					if (left_column.has_stats && right_column.has_stats &&
 						left_column.distinct.distinct_count > 0 && right_column.distinct.distinct_count > 0) {
-						join_key_stats.push_back(JoinKeyStats{
+						const double eff_div = RelationStatisticsHelper::EstimateKeyJoinDivisor(
+							left_column, left_stats, right_column, right_stats);
+						const JoinKeyStats candidate{
 							left_column.distinct.distinct_count,
 							right_column.distinct.distinct_count,
 							left_column.base_cardinality,
-							right_column.base_cardinality});
+							right_column.base_cardinality,
+							left_column.base_table_index,
+							right_column.base_table_index,
+							eff_div};
+						const auto pair_key = std::make_pair(
+							RelationStatisticsHelper::FindEquivRoot(
+								left_stats, MakeColumnBindingKey(actual_left_binding)),
+							RelationStatisticsHelper::FindEquivRoot(
+								right_stats, MakeColumnBindingKey(actual_right_binding)));
+						auto it = seen_equiv_pairs.find(pair_key);
+						if (it != seen_equiv_pairs.end()) {
+							if (eff_div > join_key_stats[it->second].effective_divisor) {
+								join_key_stats[it->second] = candidate;
+							}
+						} else {
+							seen_equiv_pairs[pair_key] = join_key_stats.size();
+							join_key_stats.push_back(candidate);
+						}
 						used_column_stats = true;
 						continue;
 					}
@@ -156,6 +212,10 @@ join_type_resolved:
 	}
 	if (IsSemiOrAntiJoinType(primary_join_type)) {
 		cardinality = std::min(cardinality, static_cast<double>(left_stats.cardinality));
+	}
+	constexpr double kMaxCardinality = 1e15;
+	if (!std::isfinite(cardinality) || cardinality >= kMaxCardinality) {
+		return static_cast<size_t>(1000000000000000ULL);
 	}
     return static_cast<size_t>(cardinality);
 }

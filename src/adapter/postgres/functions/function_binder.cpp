@@ -160,6 +160,22 @@ IsCCollation(uint32_t collid) noexcept
 	return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
 }
 
+inline const yaap::Expression *
+UnwrapBindCast(const yaap::Expression *e) noexcept
+{
+	while (e != nullptr && e->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+		if (fn->function_name == "cast" && fn->children.size() == 1 && fn->children[0])
+		{
+			e = fn->children[0].get();
+			continue;
+		}
+		break;
+	}
+	return e;
+}
+
 inline void
 ResolveNumericBinOpResultType(Oid result_type_oid,
 							  int32_t result_typmod,
@@ -175,11 +191,29 @@ ResolveNumericBinOpResultType(Oid result_type_oid,
 		const int8_t ls = lhs->return_type.scale;
 		const int8_t rs = rhs->return_type.scale;
 		if (kid == NativeKernelId::kAddDec || kid == NativeKernelId::kSubDec || kid == NativeKernelId::kModDec)
+		{
 			out.scale = std::max(ls, rs);
+		}
 		else if (kid == NativeKernelId::kMulDec)
+		{
 			out.scale = static_cast<int8_t>(std::min<int>(18, static_cast<int>(ls) + static_cast<int>(rs)));
+		}
 		else if (kid == NativeKernelId::kDivDec)
-			out.scale = kDefaultNumericScale;
+		{
+			const yaap::Expression *lu = UnwrapBindCast(lhs);
+			const yaap::Expression *ru = UnwrapBindCast(rhs);
+			const bool has_const =
+				(dynamic_cast<const yaap::BoundConstantExpression *>(lu) != nullptr) ||
+				(dynamic_cast<const yaap::BoundConstantExpression *>(ru) != nullptr);
+			const int desired_scale = has_const ? std::max<int>(6, std::max<int>(ls, rs)) : 16;
+			const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
+			out.scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
+		}
+		if (out.scale > 6 || lhs->return_type.precision > 18 || rhs->return_type.precision > 18)
+		{
+			out.precision = 38;
+			out.physical_type = PhysicalType::INT128;
+		}
 	}
 }
 
@@ -464,7 +498,10 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			break;
 		case F_NUMERIC_UMINUS:
 			if (children.size() == 1)
-				return MakeNativeCall("-", NativeKernelId::kNegDec, std::move(children), children[0]->return_type);
+			{
+				const LogicalType out_t = children[0]->return_type;
+				return MakeNativeCall("-", NativeKernelId::kNegDec, std::move(children), out_t);
+			}
 			break;
 		case F_FLOAT8UM:
 		case F_FLOAT4UM:
@@ -485,27 +522,38 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 
 		case F_INT4ABS:
 		case F_INT2ABS:
+		case F_ABS_INT4:
+		case F_ABS_INT2:
 			if (children.size() == 1)
 			{
-				const bool is_i2 = (static_cast<Oid>(func_oid) == F_INT2ABS);
+				const Oid foid = static_cast<Oid>(func_oid);
+				const bool is_i2 = (foid == F_INT2ABS || foid == F_ABS_INT2);
 				children[0] = CastChildTo(std::move(children[0]), LogicalType::Integer());
 				auto e = MakeNativeCall("abs", NativeKernelId::kAbsI32Checked, std::move(children), LogicalType::Integer());
 				return is_i2 ? CastChildTo(std::move(e), LogicalType::Smallint()) : std::move(e);
 			}
 			break;
 		case F_INT8ABS:
+		case F_ABS_INT8:
 			if (children.size() == 1)
 				return MakeNativeCall("abs", NativeKernelId::kAbsI64Checked, std::move(children), LogicalType::Bigint());
 			break;
 		case F_NUMERIC_ABS:
+		case F_ABS_NUMERIC:
 			if (children.size() == 1)
-				return MakeNativeCall("abs", NativeKernelId::kAbsDec, std::move(children), children[0]->return_type);
+			{
+				const LogicalType out_t = children[0]->return_type;
+				return MakeNativeCall("abs", NativeKernelId::kAbsDec, std::move(children), out_t);
+			}
 			break;
 		case F_FLOAT8ABS:
 		case F_FLOAT4ABS:
+		case F_ABS_FLOAT8:
+		case F_ABS_FLOAT4:
 			if (children.size() == 1)
 			{
-				const bool is_f4 = (static_cast<Oid>(func_oid) == F_FLOAT4ABS);
+				const Oid foid = static_cast<Oid>(func_oid);
+				const bool is_f4 = (foid == F_FLOAT4ABS || foid == F_ABS_FLOAT4);
 				children[0] = CastChildTo(std::move(children[0]), LogicalType::Double());
 				auto e = MakeNativeCall("abs", NativeKernelId::kAbsF64, std::move(children), LogicalType::Double());
 				return is_f4 ? CastChildTo(std::move(e), LogicalType::Real()) : std::move(e);
@@ -667,13 +715,34 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		case F_TEXTNLIKE:
 		case F_TEXTICLIKE:
 		case F_TEXTICNLIKE:
+		case F_BPCHARLIKE:
+		case F_BPCHARNLIKE:
+		case F_BPCHARICLIKE:
+		case F_BPCHARICNLIKE:
+		case F_NAMELIKE:
+		case F_NAMENLIKE:
+		case F_NAMEICLIKE:
+		case F_NAMEICNLIKE:
 			if (children.size() == 2 && IsDeterministicCollation(input_collid))
 			{
 				NativeKernelId kid = NativeKernelId::kStrLike;
 				const char *nm = "like";
-				if (static_cast<Oid>(func_oid) == F_TEXTNLIKE) { kid = NativeKernelId::kStrNotLike; nm = "not_like"; }
-				else if (static_cast<Oid>(func_oid) == F_TEXTICLIKE) { kid = NativeKernelId::kStrILike; nm = "ilike"; }
-				else if (static_cast<Oid>(func_oid) == F_TEXTICNLIKE) { kid = NativeKernelId::kStrNotILike; nm = "not_ilike"; }
+				const Oid foid = static_cast<Oid>(func_oid);
+				if (foid == F_TEXTNLIKE || foid == F_BPCHARNLIKE || foid == F_NAMENLIKE)
+				{
+					kid = NativeKernelId::kStrNotLike;
+					nm = "not_like";
+				}
+				else if (foid == F_TEXTICLIKE || foid == F_BPCHARICLIKE || foid == F_NAMEICLIKE)
+				{
+					kid = NativeKernelId::kStrILike;
+					nm = "ilike";
+				}
+				else if (foid == F_TEXTICNLIKE || foid == F_BPCHARICNLIKE || foid == F_NAMEICNLIKE)
+				{
+					kid = NativeKernelId::kStrNotILike;
+					nm = "not_ilike";
+				}
 				return MakeNativeCall(nm, kid, std::move(children), LogicalType::Boolean());
 			}
 			break;
@@ -687,6 +756,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			break;
 		case F_LENGTH_TEXT:
 		case F_CHAR_LENGTH_TEXT:
+		case F_CHARACTER_LENGTH_TEXT:
 		case F_TEXTLEN:
 			if (children.size() == 1)
 				return MakeNativeCall("length", NativeKernelId::kStrLength, std::move(children), LogicalType::Integer());
@@ -738,6 +808,15 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			break;
 
 		/* Explicit PG cast functions */
+		case F_NUMERIC_INT8:
+			if (children.size() == 1)
+			{
+				const LogicalType dec_t = (result_typmod >= VARHDRSZ)
+					? TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type
+					: LogicalType::Decimal(18, 0);
+				return MakeExplicitCast(std::move(children[0]), dec_t);
+			}
+			break;
 		case F_INT4_INT2:
 		case F_INT2_INT4:
 		case F_INT8_INT4:
@@ -751,17 +830,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		case F_INT2_NUMERIC:
 		case F_INT4_NUMERIC:
 		case F_INT8_NUMERIC:
-			if (children.size() == 1)
-			{
-				const LogicalType dec_t = (result_typmod >= VARHDRSZ)
-					? TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type
-					: LogicalType::Decimal(18, 0);
-				return MakeExplicitCast(std::move(children[0]), dec_t);
-			}
-			break;
 		case F_NUMERIC_INT2:
 		case F_NUMERIC_INT4:
-		case F_NUMERIC_INT8:
 		case F_INT2_FLOAT4:
 		case F_INT2_FLOAT8:
 		case F_INT4_FLOAT4:

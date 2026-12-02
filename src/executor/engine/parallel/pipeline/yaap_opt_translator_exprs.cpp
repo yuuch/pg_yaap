@@ -220,11 +220,9 @@ public:
 		if (expr == nullptr)
 			return false;
 
-		next_scratch_ = pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase;
-		constexpr uint16_t kScratchEnd =
-			pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase +
-			pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotCount;
-		(void) kScratchEnd;
+		static_assert(pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotCount == 64,
+					  "free_scratch_mask_ assumes 64 scratch slots");
+		free_scratch_mask_ = ~uint64_t{0};
 
 		if (!force_new_output_slot && cache_ != nullptr)
 		{
@@ -281,6 +279,7 @@ public:
 		const size_t saved_funcs = program_.func_bindings.size();
 		const size_t saved_blob = program_.host_func_blob.size();
 		const uint8_t saved_out_slot = next_output_slot_;
+		const uint64_t saved_scratch_mask = free_scratch_mask_;
 		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 
 		auto rollback = [&]() {
@@ -290,6 +289,7 @@ public:
 			program_.func_bindings.resize(saved_funcs);
 			program_.host_func_blob.resize(saved_blob);
 			next_output_slot_ = saved_out_slot;
+			free_scratch_mask_ = saved_scratch_mask;
 		};
 
 		StepOperand val_op{};
@@ -315,6 +315,7 @@ public:
 				rollback();
 				return false;
 			}
+			const StepOperand old_op = val_op;
 			const uint8_t dst_slot = next_output_slot_++;
 			const bool can_retarg_last =
 				val_op.slot >= pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase &&
@@ -336,6 +337,7 @@ public:
 				program_.AppendStep(cp, &args);
 				val_op = dst;
 			}
+			ReleaseScratchOperand(old_op);
 		}
 
 		if (program_.steps.size() > saved_steps)
@@ -365,15 +367,29 @@ public:
 private:
 	uint8_t AllocScratchSlot()
 	{
-		constexpr uint16_t kLimit =
-			pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase +
-			pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotCount;
-		if (next_scratch_ >= kLimit)
+		if (free_scratch_mask_ == 0)
 		{
 			ok_ = false;
 			return 0;
 		}
-		return static_cast<uint8_t>(next_scratch_++);
+		const int idx = __builtin_ctzll(free_scratch_mask_);
+		free_scratch_mask_ &= ~(uint64_t{1} << idx);
+		return static_cast<uint8_t>(pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase + idx);
+	}
+
+	void ReleaseScratchSlot(uint8_t slot) noexcept
+	{
+		constexpr uint16_t kBase = pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase;
+		constexpr uint16_t kEnd =
+			kBase + pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotCount;
+		const uint16_t slot16 = static_cast<uint16_t>(slot);
+		if (slot16 >= kBase && slot16 < kEnd)
+			free_scratch_mask_ |= (uint64_t{1} << (slot16 - kBase));
+	}
+
+	void ReleaseScratchOperand(const StepOperand &op) noexcept
+	{
+		ReleaseScratchSlot(op.slot);
 	}
 
 	bool ResolveColumn(const BoundColumnRefExpression *col_expr, const ColumnSchema *&out_col) const
@@ -402,6 +418,7 @@ private:
 		step.op_param = bf.op_param;
 		std::vector<StepOperand> args{src};
 		program_.AppendStep(step, &args);
+		ReleaseScratchOperand(src);
 		return dst;
 	}
 
@@ -434,6 +451,7 @@ private:
 			step.op_param = bf.op_param;
 			std::vector<StepOperand> args{src};
 			program_.AppendStep(step, &args);
+			ReleaseScratchOperand(src);
 			return dst;
 		}
 		SerializedExprStep cp{};
@@ -441,6 +459,7 @@ private:
 		cp.out = dst;
 		std::vector<StepOperand> args{src};
 		program_.AppendStep(cp, &args);
+		ReleaseScratchOperand(src);
 		return dst;
 	}
 
@@ -490,6 +509,7 @@ private:
 				cp.out = dst;
 				std::vector<StepOperand> args{op};
 				program_.AppendStep(cp, &args);
+				ReleaseScratchOperand(op);
 				return dst;
 			}
 		}
@@ -505,6 +525,7 @@ private:
 			cp.out = dst;
 			std::vector<StepOperand> args{op};
 			program_.AppendStep(cp, &args);
+			ReleaseScratchOperand(op);
 			return dst;
 		}
 		return op;
@@ -735,6 +756,7 @@ private:
 			step.out = out;
 			std::vector<StepOperand> args{child_op};
 			program_.AppendStep(step, &args);
+			ReleaseScratchOperand(child_op);
 			return true;
 		}
 
@@ -769,6 +791,8 @@ private:
 			step.out = combined;
 			std::vector<StepOperand> args{cur, rhs};
 			program_.AppendStep(step, &args);
+			ReleaseScratchOperand(cur);
+			ReleaseScratchOperand(rhs);
 			cur = combined;
 		}
 		out = cur;
@@ -808,6 +832,7 @@ private:
 				then_step.kind = StepKind::MASK_CASE_THEN;
 				std::vector<StepOperand> cond_args{cond_op};
 				program_.AppendStep(then_step, &cond_args);
+				ReleaseScratchOperand(cond_op);
 
 				StepOperand val_op{};
 				if (!CompileNode(when_fn->children[1].get(), val_op) || !ok_)
@@ -822,6 +847,7 @@ private:
 				commit_step.out = case_out;
 				std::vector<StepOperand> val_args{val_op};
 				program_.AppendStep(commit_step, &val_args);
+				ReleaseScratchOperand(val_op);
 
 				program_.steps[then_idx].op_param = static_cast<uint64_t>(commit_idx - then_idx);
 				branch_commits.push_back(commit_idx);
@@ -840,6 +866,7 @@ private:
 				cp.out = case_out;
 				std::vector<StepOperand> else_args{else_op};
 				program_.AppendStep(cp, &else_args);
+				ReleaseScratchOperand(else_op);
 			}
 		}
 
@@ -893,6 +920,7 @@ private:
 			commit_step.out = coal_out;
 			std::vector<StepOperand> cand_args{cand_op};
 			program_.AppendStep(commit_step, &cand_args);
+			ReleaseScratchOperand(cand_op);
 			commits.push_back(ci);
 		}
 
@@ -1046,6 +1074,8 @@ private:
 		step.out = out;
 		step.op_param = bf.op_param;
 		program_.AppendStep(step, &child_ops);
+		for (const auto &cop : child_ops)
+			ReleaseScratchOperand(cop);
 		return true;
 	}
 
@@ -1074,7 +1104,7 @@ private:
 	const std::vector<ColumnRef> &cols_;
 	const std::vector<ColumnSchema> &schema_;
 	const std::vector<MaterializedOptExpr> *cache_;
-	uint16_t next_scratch_ = pg_yaap::pipeline::ProjectionOperatorState::kScratchSlotBase;
+	uint64_t free_scratch_mask_ = ~uint64_t{0};
 	bool ok_ = true;
 };
 

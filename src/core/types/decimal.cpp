@@ -52,9 +52,11 @@ RescaleWideIntUp(NumericWideInt value, int delta_scale)
 {
 	if (delta_scale <= 0)
 		return value;
-	if (delta_scale >= static_cast<int>(sizeof(kPowersOf10) / sizeof(kPowersOf10[0])))
+	if (delta_scale < static_cast<int>(sizeof(kPowersOf10) / sizeof(kPowersOf10[0])))
+		return WideIntMul(value, WideIntFromInt64(kPowersOf10[delta_scale]));
+	if (delta_scale > 38)
 		throw std::overflow_error("rescale delta exceeds supported range");
-	return WideIntMul(value, WideIntFromInt64(kPowersOf10[delta_scale]));
+	return WideIntMul(value, Pow10WideInt(delta_scale));
 }
 
 bool

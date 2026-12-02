@@ -216,6 +216,68 @@ public:
 	}
 };
 
+inline CmpKind
+FlipCmpKind(CmpKind kind) noexcept
+{
+	switch (kind)
+	{
+		case CmpKind::LT: return CmpKind::GT;
+		case CmpKind::LE: return CmpKind::GE;
+		case CmpKind::GT: return CmpKind::LT;
+		case CmpKind::GE: return CmpKind::LE;
+		default:          return kind;
+	}
+}
+
+template <typename CmpOp>
+inline void
+FillBoolInt32Cmp(uint16_t count, int32_t *__restrict out_p, CmpKind kind, CmpOp &&val_pair)
+{
+	switch (kind)
+	{
+		case CmpKind::EQ: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l == r) ? 1 : 0; } break;
+		case CmpKind::NE: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l != r) ? 1 : 0; } break;
+		case CmpKind::LT: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l < r) ? 1 : 0; } break;
+		case CmpKind::LE: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l <= r) ? 1 : 0; } break;
+		case CmpKind::GT: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l > r) ? 1 : 0; } break;
+		case CmpKind::GE: for (uint16_t i = 0; i < count; ++i) { auto [l, r] = val_pair(i); out_p[i] = (l >= r) ? 1 : 0; } break;
+		default: break;
+	}
+}
+
+inline bool
+CheckSafeScaledInt64(const int64_t *__restrict vals,
+					 const uint8_t *__restrict nulls,
+					 uint16_t count,
+					 int scale_diff,
+					 int64_t &mult_out) noexcept
+{
+	if (scale_diff == 0)
+	{
+		mult_out = 1;
+		return true;
+	}
+	if (scale_diff < 0 || scale_diff > 12)
+		return false;
+	if (!Pow10Int64(scale_diff, mult_out))
+		return false;
+	uint64_t fold = 0;
+	if (!ColumnHasNulls(nulls, count))
+	{
+		fold = MaxSignMagnitudeFold(vals, count);
+	}
+	else
+	{
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			if (nulls[i] == 0)
+				fold |= FoldInt64SignMagnitude(vals[i]);
+		}
+	}
+	const uint64_t mfold = FoldInt64SignMagnitude(mult_out);
+	return SignMagnitudeBitsFromFold(fold) + SignMagnitudeBitsFromFold(mfold) <= 61;
+}
+
 class DecimalCmpKernel final : public NativeScalarFunction {
 public:
 	DecimalCmpKernel()
@@ -234,6 +296,132 @@ public:
 		const int l_scale = lhs_op.type.scale;
 		const int r_scale = rhs_op.type.scale;
 		const int common_scale = std::max(l_scale, r_scale);
+		const bool null_aware = (kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT);
+		const bool l_const = arena.IsConstant(lhs_op.slot);
+		const bool r_const = arena.IsConstant(rhs_op.slot);
+		const bool any_wide =
+			(l_const ? arena.ConstantIsWide128(lhs_op.slot) : arena.HasWide128(lhs_op.slot)) ||
+			(r_const ? arena.ConstantIsWide128(rhs_op.slot) : arena.HasWide128(rhs_op.slot));
+
+		if (!null_aware && !any_wide && batch.IsDenseFlat(ctx) &&
+			lhs_op.bank == BatchVectorBank::INT64 &&
+			rhs_op.bank == BatchVectorBank::INT64 &&
+			step.out.bank == BatchVectorBank::INT32 &&
+			!arena.HasDictionary(lhs_op.slot, BatchVectorBank::INT64) &&
+			!arena.HasDictionary(rhs_op.slot, BatchVectorBank::INT64))
+		{
+			const uint16_t count = batch.physical_count;
+			if (l_const != r_const)
+			{
+				const StepOperand &col_op = l_const ? rhs_op : lhs_op;
+				const StepOperand &cst_op = l_const ? lhs_op : rhs_op;
+				const int col_scale = l_const ? r_scale : l_scale;
+				const int cst_scale = l_const ? l_scale : r_scale;
+				const CmpKind eff_kind = l_const ? FlipCmpKind(kind) : kind;
+
+				if (arena.ConstantIsNull(cst_op.slot))
+				{
+					EmitBoolConstant(arena, step.out, false, true);
+					return;
+				}
+				const uint8_t *col_nulls = arena.EnsureNullsSlot(col_op.slot);
+				const int64_t *__restrict cp = arena.EnsureInt64Slot(col_op.slot);
+				const int64_t c_orig = arena.ConstantInt64(cst_op.slot);
+				int64_t c_scaled = c_orig;
+				int64_t col_mult = 1;
+				bool fast_ok = false;
+
+				if (col_scale == cst_scale)
+				{
+					fast_ok = true;
+				}
+				else if (cst_scale < col_scale && col_scale - cst_scale <= 12)
+				{
+					int64_t m = 1;
+					fast_ok = Pow10Int64(col_scale - cst_scale, m) &&
+							  !__builtin_mul_overflow(c_orig, m, &c_scaled);
+				}
+				else if (col_scale < cst_scale &&
+						 CheckSafeScaledInt64(cp, col_nulls, count, cst_scale - col_scale, col_mult))
+				{
+					fast_ok = true;
+				}
+
+				if (fast_ok)
+				{
+					arena.ClearConstant(step.out.slot);
+					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+					PropagateUnaryNulls(out_nulls, col_nulls, count);
+					int32_t *__restrict out_p = arena.EnsureInt32Slot(step.out.slot);
+					if (col_mult == 1)
+					{
+						FillBoolInt32Cmp(count, out_p, eff_kind, [&](uint16_t i) {
+							return std::pair<int64_t, int64_t>{cp[i], c_scaled};
+						});
+					}
+					else
+					{
+						const bool has_nulls = ColumnHasNulls(col_nulls, count);
+						if (!has_nulls)
+						{
+							FillBoolInt32Cmp(count, out_p, eff_kind, [&](uint16_t i) {
+								return std::pair<int64_t, int64_t>{cp[i] * col_mult, c_scaled};
+							});
+						}
+						else
+						{
+							FillBoolInt32Cmp(count, out_p, eff_kind, [&](uint16_t i) {
+								const int64_t v = (col_nulls[i] == 0) ? (cp[i] * col_mult) : 0;
+								return std::pair<int64_t, int64_t>{v, c_scaled};
+							});
+						}
+					}
+					return;
+				}
+			}
+			else if (!l_const && !r_const)
+			{
+				const uint8_t *l_nulls = arena.EnsureNullsSlot(lhs_op.slot);
+				const uint8_t *r_nulls = arena.EnsureNullsSlot(rhs_op.slot);
+				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
+				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
+				int64_t l_mult = 1;
+				int64_t r_mult = 1;
+				const bool fast_ok =
+					(l_scale == r_scale) ||
+					(l_scale < r_scale && CheckSafeScaledInt64(lp, l_nulls, count, r_scale - l_scale, l_mult)) ||
+					(r_scale < l_scale && CheckSafeScaledInt64(rp, r_nulls, count, l_scale - r_scale, r_mult));
+				if (fast_ok)
+				{
+					arena.ClearConstant(step.out.slot);
+					uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+					bool any_null = false;
+					PropagateBinaryNulls(out_nulls, l_nulls, r_nulls, count, any_null);
+					int32_t *__restrict out_p = arena.EnsureInt32Slot(step.out.slot);
+					if (l_mult == 1 && r_mult == 1)
+					{
+						FillBoolInt32Cmp(count, out_p, kind, [&](uint16_t i) {
+							return std::pair<int64_t, int64_t>{lp[i], rp[i]};
+						});
+					}
+					else if (!any_null)
+					{
+						FillBoolInt32Cmp(count, out_p, kind, [&](uint16_t i) {
+							return std::pair<int64_t, int64_t>{lp[i] * l_mult, rp[i] * r_mult};
+						});
+					}
+					else
+					{
+						FillBoolInt32Cmp(count, out_p, kind, [&](uint16_t i) {
+							if (out_nulls[i] != 0)
+								return std::pair<int64_t, int64_t>{0, 0};
+							return std::pair<int64_t, int64_t>{lp[i] * l_mult, rp[i] * r_mult};
+						});
+					}
+					return;
+				}
+			}
+		}
 
 		ExecuteScalarCmp<NumericWideInt>(
 			ctx, batch, step, program, kind,
@@ -300,6 +488,100 @@ public:
 		const bool eq_ne_only =
 			(kind == CmpKind::EQ || kind == CmpKind::NE ||
 			 kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT);
+		const bool l_const = arena.IsConstant(lhs_op.slot);
+		const bool r_const = arena.IsConstant(rhs_op.slot);
+
+		/* Dense prefix-accelerated EQ/NE fast path for column-vs-constant strings/bpchar. */
+		if ((kind == CmpKind::EQ || kind == CmpKind::NE) &&
+			batch.IsDenseFlat(ctx) &&
+			l_const != r_const &&
+			step.out.bank == BatchVectorBank::INT32)
+		{
+			const StepOperand &col_op = l_const ? rhs_op : lhs_op;
+			const StepOperand &cst_op = l_const ? lhs_op : rhs_op;
+			if (!arena.HasDictionary(col_op.slot, BatchVectorBank::STRING))
+			{
+				if (arena.ConstantIsNull(cst_op.slot))
+				{
+					EmitBoolConstant(arena, step.out, false, true);
+					return;
+				}
+				const EvalStringRef rr = arena.ConstantString(cst_op.slot);
+				const char *rp = batch.GetStringPtr(rr);
+				const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+				const uint16_t count = batch.physical_count;
+				arena.ClearConstant(step.out.slot);
+				const uint8_t *c_nulls = arena.EnsureNullsSlot(col_op.slot);
+				uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
+				PropagateUnaryNulls(out_nulls, c_nulls, count);
+				const bool has_nulls = ColumnHasNulls(c_nulls, count);
+				const EvalStringRef *__restrict refs = arena.EnsureStringSlot(col_op.slot);
+				int32_t *__restrict out_p = arena.EnsureInt32Slot(step.out.slot);
+				const int32_t t_val = (kind == CmpKind::EQ) ? 1 : 0;
+				const int32_t f_val = 1 - t_val;
+
+				uint64_t prefix_mask = 0;
+				if (rlen > 0)
+					std::memset(&prefix_mask, 0xff, std::min<uint32_t>(rlen, 8u));
+				const uint64_t r_masked_prefix = rr.prefix & prefix_mask;
+
+				auto check_eq = [&](const EvalStringRef &lr) noexcept -> bool {
+					if (!trim)
+					{
+						if (lr.len != rlen)
+							return false;
+						if (rlen == 0)
+							return true;
+						if (lr.prefix != rr.prefix)
+							return false;
+						if (rlen <= 8)
+							return true;
+						const char *lp = batch.GetStringPtr(lr);
+						return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+					}
+					if (lr.len < rlen)
+						return false;
+					if (rlen == 0)
+					{
+						if (lr.len == 0)
+							return true;
+						const char *lp = batch.GetStringPtr(lr);
+						return TrimTrailingSpacesLen(lp ? lp : "", lr.len) == 0;
+					}
+					if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
+						return false;
+					if (lr.len == rlen)
+					{
+						if (rlen <= 8)
+							return true;
+						const char *lp = batch.GetStringPtr(lr);
+						return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+					}
+					const char *lp = batch.GetStringPtr(lr);
+					if (lp == nullptr)
+						return false;
+					if (rlen > 8 && std::memcmp(lp + 8, rp + 8, rlen - 8) != 0)
+						return false;
+					return TrimTrailingSpacesLen(lp + rlen, lr.len - rlen) == 0;
+				};
+
+				if (!has_nulls)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+						out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+				}
+				else
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (c_nulls[i] != 0)
+							continue;
+						out_p[i] = check_eq(refs[i]) ? t_val : f_val;
+					}
+				}
+				return;
+			}
+		}
 
 		auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {
 			const char *lp = batch.GetStringPtr(lr);
@@ -312,7 +594,7 @@ public:
 					return 1;
 				if (llen == 0)
 					return 0;
-				if (!trim && lr.prefix != rr.prefix)
+				if ((!trim || llen >= 8) && lr.prefix != rr.prefix)
 					return 1;
 				return std::memcmp(lp, rp, llen) == 0 ? 0 : 1;
 			}

@@ -8,7 +8,7 @@
 *.so
 *.swp
 .omx/
-
+.cache/
 # Local profiling runs and Python bytecode
 /artifacts/
 __pycache__/

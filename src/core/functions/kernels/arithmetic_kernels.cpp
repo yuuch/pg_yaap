@@ -577,10 +577,35 @@ public:
 		const bool any_wide =
 			(l_const ? arena.ConstantIsWide128(lhs_op.slot) : arena.HasWide128(lhs_op.slot)) ||
 			(r_const ? arena.ConstantIsWide128(rhs_op.slot) : arena.HasWide128(rhs_op.slot));
-		const bool aligned_add_sub_mul =
+		const bool exact_aligned =
 			(op_ == ArithOp::MUL && lhs_scale + rhs_scale == out_scale) ||
 			((op_ == ArithOp::ADD || op_ == ArithOp::SUB) &&
 			 lhs_scale == out_scale && rhs_scale == out_scale);
+
+		int64_t lc_orig = 0, lc_scaled = 0;
+		int64_t rc_orig = 0, rc_scaled = 0;
+		bool add_sub_const_rescaled = false;
+		if ((op_ == ArithOp::ADD || op_ == ArithOp::SUB) && !any_wide && l_const != r_const)
+		{
+			if (!l_const && r_const && lhs_scale == out_scale && rhs_scale < out_scale &&
+				!arena.ConstantIsNull(rhs_op.slot))
+			{
+				rc_orig = arena.ConstantInt64(rhs_op.slot);
+				int64_t mult = 1;
+				add_sub_const_rescaled =
+					Pow10Int64(out_scale - rhs_scale, mult) &&
+					!__builtin_mul_overflow(rc_orig, mult, &rc_scaled);
+			}
+			else if (l_const && !r_const && rhs_scale == out_scale && lhs_scale < out_scale &&
+					 !arena.ConstantIsNull(lhs_op.slot))
+			{
+				lc_orig = arena.ConstantInt64(lhs_op.slot);
+				int64_t mult = 1;
+				add_sub_const_rescaled =
+					Pow10Int64(out_scale - lhs_scale, mult) &&
+					!__builtin_mul_overflow(lc_orig, mult, &lc_scaled);
+			}
+		}
 
 		uint8_t *out_nulls = arena.EnsureNullsSlot(step.out.slot);
 		const uint8_t *l_nulls = l_const ? nullptr : arena.EnsureNullsSlot(lhs_op.slot);
@@ -590,7 +615,7 @@ public:
 		const bool in_place = (!l_const && step.out.slot == lhs_op.slot) ||
 							  (!r_const && step.out.slot == rhs_op.slot);
 
-		if (dense && !any_wide && aligned_add_sub_mul &&
+		if (dense && !any_wide && (exact_aligned || add_sub_const_rescaled) &&
 			lhs_op.bank == BatchVectorBank::INT64 &&
 			rhs_op.bank == BatchVectorBank::INT64)
 		{
@@ -642,7 +667,8 @@ public:
 			{
 				PropagateUnaryNulls(out_nulls, l_nulls, count);
 				const int64_t *__restrict lp = arena.EnsureInt64Slot(lhs_op.slot);
-				const int64_t rc = arena.ConstantInt64(rhs_op.slot);
+				const int64_t r_orig = add_sub_const_rescaled ? rc_orig : arena.ConstantInt64(rhs_op.slot);
+				const int64_t rc = add_sub_const_rescaled ? rc_scaled : r_orig;
 				const uint64_t fold_l = MaxSignMagnitudeFold(lp, count);
 				const uint64_t fold_r = FoldInt64SignMagnitude(rc);
 				const bool safe = (op_ == ArithOp::MUL)
@@ -672,7 +698,7 @@ public:
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
 								StoreWideOrInt64(arena, step.out.slot, row,
-												 eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(rc)));
+												 eval_wide(WideIntFromInt64(lp[row]), WideIntFromInt64(r_orig)));
 						});
 					}
 					return;
@@ -681,7 +707,8 @@ public:
 			else if (l_const && !r_const)
 			{
 				PropagateUnaryNulls(out_nulls, r_nulls, count);
-				const int64_t lc = arena.ConstantInt64(lhs_op.slot);
+				const int64_t l_orig = add_sub_const_rescaled ? lc_orig : arena.ConstantInt64(lhs_op.slot);
+				const int64_t lc = add_sub_const_rescaled ? lc_scaled : l_orig;
 				const int64_t *__restrict rp = arena.EnsureInt64Slot(rhs_op.slot);
 				const uint64_t fold_l = FoldInt64SignMagnitude(lc);
 				const uint64_t fold_r = MaxSignMagnitudeFold(rp, count);
@@ -712,7 +739,7 @@ public:
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 							if (out_nulls[row] == 0)
 								StoreWideOrInt64(arena, step.out.slot, row,
-												 eval_wide(WideIntFromInt64(lc), WideIntFromInt64(rp[row])));
+												 eval_wide(WideIntFromInt64(l_orig), WideIntFromInt64(rp[row])));
 						});
 					}
 					return;

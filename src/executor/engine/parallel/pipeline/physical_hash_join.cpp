@@ -320,11 +320,10 @@ PartitionedHashJoinShouldSpill(buffer::YaapBufferSharedState *state)
 {
 	if (state == nullptr)
 		return false;
-	/* Reserve most of the query budget for finalize directories, probe chunks,
-	 * and sibling breakers. The generic 75% soft limit leaves too little DSA
-	 * headroom for high-cardinality radix builds. */
+	/* Reserve half of the query budget for finalize directories, probe chunks,
+	 * and sibling breakers without prematurely spilling medium radix builds. */
 	const uint64_t threshold = std::min<uint64_t>(state->soft_limit,
-		state->hard_limit / 4u);
+		state->hard_limit / 2u);
 	return buffer::YaapBufferResidentBytes(state) > threshold;
 }
 
@@ -333,7 +332,8 @@ static bool LayoutHasStringRef(const TupleDataLayout *layout);
 static dsa_pointer
 SelectHashJoinSegmentArena(const ExecCtx &ctx,
 						   const TupleDataLayout *key_layout,
-						   const TupleDataLayout *row_layout)
+						   const TupleDataLayout *row_layout,
+						   uint64_t estimated_rows = 0)
 {
 	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
 		return InvalidDsaPointer;
@@ -343,12 +343,13 @@ SelectHashJoinSegmentArena(const ExecCtx &ctx,
 		TupleDataCollectionDefaultHeapCapacity(row_layout, 1);
 	const uint64_t bytes_per_row = std::max(key_bytes_per_row, row_bytes_per_row);
 	const uint64_t header_bytes = offsetof(TupleDataCollection, rows);
-	if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) && bytes_per_row > 0)
+	if (estimated_rows > 0 && estimated_rows <= 262144u &&
+		DsaPointerIsValid(ctx.control->shared_segment_arena_root) && bytes_per_row > 0)
 	{
 		auto *small_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
 			ctx.control->shared_segment_arena_root);
 		if (small_arena != nullptr && small_arena->segment_size > header_bytes &&
-			(small_arena->segment_size - header_bytes) / bytes_per_row >= 512u)
+			(small_arena->segment_size - header_bytes) / bytes_per_row >= 4096u)
 			return ctx.control->shared_segment_arena_root;
 	}
 	return ctx.control->large_shared_segment_arena_root;
@@ -365,7 +366,7 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 		return 0;
 	auto *buffer_state = ResolveBufferState(ctx);
 	const dsa_pointer effective_arena_dp = DsaPointerIsValid(arena_dp)
-		? arena_dp : SelectHashJoinSegmentArena(ctx, key_layout, row_layout);
+		? arena_dp : SelectHashJoinSegmentArena(ctx, key_layout, row_layout, estimated_rows);
 	auto *arena = buffer_state != nullptr && DsaPointerIsValid(effective_arena_dp)
 		? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, effective_arena_dp) : nullptr;
 	if (arena == nullptr)
@@ -2122,7 +2123,7 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.payload = payload;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
-		build_key_layout, build_layout);
+		build_key_layout, build_layout, max_rows_);
 	payload->build_partition_count = HashJoinChoosePartitionCount(ctx,
 		payload->local_state_slot_count, max_rows_, selected_arena_dp);
 	const HashJoinMatchMode join_mode = desc_ != nullptr
@@ -2638,6 +2639,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			if ((local.spill_scan_ticks++ % 8u) == 0u &&
 				PartitionedHashJoinShouldSpill(buffer_state))
 			{
+				const bool over_soft = buffer::YaapBufferOverSoftLimit(buffer_state);
 				for (uint32_t part_idx = 0; part_idx < global.payload->build_partition_count; ++part_idx)
 				{
 					auto spill_writer = [&](buffer::YaapSegmentedTdc &writer,
@@ -2652,12 +2654,21 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 						{
 							auto *store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
 								segment->payload_dp));
-							if (store != nullptr &&
-								pg_atomic_read_u32(&store->row_count) + PIPELINE_DEFAULT_CHUNK_SIZE >=
-									store->row_capacity)
-								SpillDirectHashJoinTail(ctx, writer, kind, true);
+							if (store != nullptr)
+							{
+								const uint32_t row_count = pg_atomic_read_u32(&store->row_count);
+								const uint32_t row_capacity = store->row_capacity;
+								const bool spill_tail = over_soft
+									? (row_count + PIPELINE_DEFAULT_CHUNK_SIZE >= row_capacity ||
+									   row_count * 2u >= row_capacity)
+									: (row_count * 4u >= row_capacity * 3u &&
+									   row_count + std::min<uint32_t>(PIPELINE_DEFAULT_CHUNK_SIZE,
+										   std::max<uint32_t>(1u, row_capacity / 4u)) >= row_capacity);
+								if (spill_tail)
+									SpillDirectHashJoinTail(ctx, writer, kind, true);
+							}
 						}
-							SpillDirectHashJoinPublishedSegments(ctx, writer, kind, true);
+						SpillDirectHashJoinPublishedSegments(ctx, writer, kind, true);
 					};
 					spill_writer(local.partition_key_segmented[part_idx], "key");
 					if (!global.payload->build_rows_use_keys)
