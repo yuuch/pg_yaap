@@ -69,11 +69,12 @@ run_duckdb() {
 }
 
 # Create database if missing
-db_exists=$("${PSQL_ADMIN[@]}" -At -v db="$DB_NAME" <<'SQL'
+db_exists=$("${PSQL_ADMIN[@]}" -q -At -v db="$DB_NAME" <<'SQL'
 SET pg_yaap.enabled = off;
 SELECT 1 FROM pg_database WHERE datname = :'db';
 SQL
 )
+db_exists=$(printf '%s\n' "$db_exists" | tail -n1)
 if [[ "$db_exists" != "1" ]]; then
   echo "[tpch] Creating database '${DB_NAME}'..."
   "${PSQL_ADMIN[@]}" -c "CREATE DATABASE \"${DB_NAME//\"/\"\"}\";"
@@ -83,25 +84,28 @@ fi
 
 # Check if already loaded at requested SF
 if [[ "$FORCE" -eq 0 ]]; then
-  has_meta=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || echo "f"
+  has_meta=$("${PSQL_DB[@]}" -q -At <<'SQL' 2>/dev/null || echo "f"
 SET pg_yaap.enabled = off;
 SELECT (to_regclass('public._yaap_tpch_meta') IS NOT NULL AND to_regclass('public.lineitem') IS NOT NULL);
 SQL
 )
+  has_meta=$(printf '%s\n' "$has_meta" | tail -n1)
   loaded_sf=""
   if [[ "$has_meta" == "t" ]]; then
-    loaded_sf=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || true
+    loaded_sf=$("${PSQL_DB[@]}" -q -At <<'SQL' 2>/dev/null || true
 SET pg_yaap.enabled = off;
 SELECT COALESCE((SELECT sf FROM _yaap_tpch_meta WHERE id = 1), '');
 SQL
 )
+    loaded_sf=$(printf '%s\n' "$loaded_sf" | tail -n1)
   fi
   if [[ "$loaded_sf" == "$SF" ]]; then
-    has_rows=$("${PSQL_DB[@]}" -At <<'SQL' 2>/dev/null || echo "0"
+    has_rows=$("${PSQL_DB[@]}" -q -At <<'SQL' 2>/dev/null || echo "0"
 SET pg_yaap.enabled = off;
 SELECT count(*) FROM (SELECT 1 FROM lineitem LIMIT 1) t;
 SQL
 )
+    has_rows=$(printf '%s\n' "$has_rows" | tail -n1)
     if [[ "$has_rows" == "1" ]]; then
       echo "[tpch] Database '${DB_NAME}' already loaded with TPC-H SF=${SF} (pass --force to reload)."
       exit 0

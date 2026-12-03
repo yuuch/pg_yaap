@@ -68,13 +68,13 @@ PostgreSQL 保留解析、Catalog、原生堆表存储、MVCC 与客户端协议
 
 ## 构建与快速开始
 
-### Docker 快速体验（PostgreSQL 18 + pg_yaap + DuckDB TPC-H）
+### Docker 快速体验（PostgreSQL 18 + pg_yaap + pg_duckdb TPC-H）
 
-从 GitHub Container Registry 拉取基于 Ubuntu 24.04 的多架构镜像（支持 `x86_64` 与 `aarch64`，`docker pull` 会根据宿主机架构自动选择，无需手动区分），一键生成并运行 TPC-H：
+从 GitHub Container Registry 拉取基于 Ubuntu 24.04 的多架构镜像（支持 `x86_64` 与 `aarch64`，`docker pull` 会根据宿主机架构自动选择，无需手动区分），一键生成并运行三方 TPC-H 隔离对比（原生 PG 18 -> `pg_yaap` -> `pg_duckdb`，单跑可加 `--yaap-only`）：
 
 ```bash
 docker pull ghcr.io/yuuch/pg_yaap:latest
-docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --compare-pg
+docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
 ```
 
 完整容器用法与参数说明见 [docs/docker.md](docs/docker.md)。
