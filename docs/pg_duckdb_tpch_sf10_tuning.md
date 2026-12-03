@@ -13,7 +13,7 @@
 | **扩展版本** | `pg_duckdb v1.2.2`（DuckDB `v2.0.1`），通过 `shared_preload_libraries = pg_duckdb` 加载 |
 | **数据集** | `tpch`（SF10 UTF-8 PostgreSQL Heap，约 `13 GB`，`lineitem` 约 `59,986,052` 行，无二级索引，已 `ANALYZE`） |
 | **正确性与执行路径校验** | 全量 22 条全部走 `Custom Scan (DuckDBScan)`；逐行/高精度校验 `22/22` 匹配参考输出；所有测试期间 `Swapins = 0` / `Swapouts = 0`、`pg.log` 零错误 |
-| **完整原始数据** | [`/Users/chenyunwen/proj/postgres/bench-instance/results/pg_duckdb_sf10_tuning_summary.json`](/Users/chenyunwen/proj/postgres/bench-instance/results/pg_duckdb_sf10_tuning_summary.json) |
+| **完整原始数据** | `<本地项目目录>/postgres/bench-instance/results/pg_duckdb_sf10_tuning_summary.json` |
 
 ### 分层调优口径
 
@@ -155,9 +155,9 @@
 
 ## 5. 架构级天花板根因分析
 
-1. **`GlobalProcessLock` + `LOCAL_STATE_SLOT_BATCH_SIZE = 32` 锁总线（[postgres_scan.cpp](file:///Users/chenyunwen/proj/pg_duckdb/src/scan/postgres_scan.cpp#L591-L631)）**
+1. **`GlobalProcessLock` + `LOCAL_STATE_SLOT_BATCH_SIZE = 32` 锁总线（`postgres_scan.cpp`（本地参考：`pg_duckdb/src/scan/postgres_scan.cpp#L591-L631`））**
    - 当 `threads_for_postgres_scan > 1` 时，每个消费线程每读 `32` 个 `MinimalTuple` 就必须获取进程全局 `std::recursive_mutex`（`GlobalProcessLock`），经 `shm_mq` 读取并 `memcpy` 到局部缓冲，然后再解锁转成 DuckDB `DataChunk`。因此只要 `t >= 3`，多表并发扫描（`Q17/Q18/Q21`）会因频繁跨表跨线程抢同一把全局锁而剧烈退化；而 `t=1` 又会触发 `ScanSingleTuple`，把整块 2048 行的 `SlotGetAllAttrs` 与类型转换都压在锁内单线程跑完，同样慢到 `~60s`。
-2. **PG `ParallelWorkerNumber` 总池抢占（[postgres_table_reader.cpp](file:///Users/chenyunwen/proj/pg_duckdb/src/scan/postgres_table_reader.cpp#L207-L219)）**
+2. **PG `ParallelWorkerNumber` 总池抢占（`postgres_table_reader.cpp`（本地参考：`pg_duckdb/src/scan/postgres_table_reader.cpp#L207-L219`））**
    - 每个 `Pgduckdb Postgres Scan` 都会为自己起一个独立 PG 执行器与 `min(duckdb_max_workers_per_postgres_scan, max_parallel_workers)` 个并行 worker。开启 `duckdb.log_pg_explain = on` 实测 Q18 可见：`customer` 先拿走 `8` 个 worker，在 `max_parallel_workers=12` 下直接导致随后的 6000 万行 `lineitem` 扫描只分到 `4` 个 worker。只有把 PG `max_parallel_workers` 提至 `32`，高 scan worker 并发才能真正生效。
 3. **`io_method=sync` 与小 `shared_buffers` 在 `pg_duckdb` 上的反向收益**
    - 由于 `pg_duckdb` 的扫描热路径瓶颈主要在并行 PG worker -> `shm_mq` 跨进程传最小元组与锁转换，在数据集完全进 OS Page Cache 后，PG 18 的 `io_method=worker` 反而给每次 read batch 增加了与 `io_worker` 进程的 IPC 往返（不如 `sync` 直接 `pread` 快）；同时把 `shared_buffers` 从 `4GB~14GB` 降到 `512MB`，可避免 PG Buffer Pool 与 OS Page Cache + DuckDB 内存池争抢 24 GB 物理内存而触发 macOS 页面压缩。
@@ -166,7 +166,7 @@
 
 ## 6. 推荐复现配置
 
-> **顺序要求（[pgduckdb_guc.cpp](file:///Users/chenyunwen/proj/pg_duckdb/src/pgduckdb_guc.cpp#L35-L42)）**：所有 `duckdb.max_memory` / `duckdb.threads` 等带有 `GucCheckDuckDBNotInitdHook` 的 PG GUC **必须在触发 `DuckDBManager::Initialize()` 之前（即在调用任何 `duckdb.raw_query()` 或 DuckDB 查询之前）完成 `SET`**。
+> **顺序要求（`pgduckdb_guc.cpp`（本地参考：`pg_duckdb/src/pgduckdb_guc.cpp#L35-L42`））**：所有 `duckdb.max_memory` / `duckdb.threads` 等带有 `GucCheckDuckDBNotInitdHook` 的 PG GUC **必须在触发 `DuckDBManager::Initialize()` 之前（即在调用任何 `duckdb.raw_query()` 或 DuckDB 查询之前）完成 `SET`**。
 
 ```sql
 -- 1. PG 服务端启动参数 (Tier 2 Ceiling)

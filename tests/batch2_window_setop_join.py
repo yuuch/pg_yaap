@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/proj/postgres/installed-bench/bin/psql')
+PSQL = os.environ.get('PSQL', 'psql')
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55432')
 PGUSER = os.environ.get('PGUSER', 'postgres')

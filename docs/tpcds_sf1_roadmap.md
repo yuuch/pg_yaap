@@ -6,10 +6,10 @@
 
 ## 0. 环境与摸底基线
 
-- **数据目录**：`/Users/chenyunwen/proj/postgres/tpcds-sf1`（端口 `55434`，socket `/tmp`，库名 `tpcds`，`shared_buffers=4GB`，预加载 `pg_yaap,pg_duckdb`）
-- **数据规模**：25 张 TPC-DS SF1 表（原始 `.dat` 来自 `/Users/chenyunwen/proj/tpcds/data-sf1/`，导入耗时 15.94s，已完成 `VACUUM ANALYZE`；最大表 `inventory` 11.75M 行 / `store_sales` 2.88M 行）
-- **查询集**：基于 `/Users/chenyunwen/proj/tpcds/query-templates-local` 使用 `dsqgen -SCALE 1 -QUALIFY Y -DIALECT netezza` 生成 99 题（共 103 条语句，其中 `q14/q23/q24/q39` 各含 2 条语句），并仅做标准 PostgreSQL 方言适配（`± N days` → `± interval 'N days'`、Q30 `c_last_review_date_sk` → `c_last_review_date`、Q36/Q70/Q86 `ORDER BY` 中展开 `lochierarchy`），存放在 `/Users/chenyunwen/proj/tpcds/queries-sf1/pg/`，**原生 PG `EXPLAIN` 99/99 全部通过**。
-- **摸底脚本与原始数据**：`/Users/chenyunwen/proj/tpcds/run_tpcds_sf1_sweep.py`、`/Users/chenyunwen/proj/tpcds/results_sf1_baseline.json`（`pg_yaap.parallel_max_workers=12`、`pg_yaap.memory_limit='4GB'`、对照原生 PG `pg_yaap.enabled=off`）。
+- **数据目录**：`<本地项目目录>/postgres/tpcds-sf1`（端口 `55434`，socket `/tmp`，库名 `tpcds`，`shared_buffers=4GB`，预加载 `pg_yaap,pg_duckdb`）
+- **数据规模**：25 张 TPC-DS SF1 表（原始 `.dat` 来自 `<本地项目目录>/tpcds/data-sf1/`，导入耗时 15.94s，已完成 `VACUUM ANALYZE`；最大表 `inventory` 11.75M 行 / `store_sales` 2.88M 行）
+- **查询集**：基于 `<本地项目目录>/tpcds/query-templates-local` 使用 `dsqgen -SCALE 1 -QUALIFY Y -DIALECT netezza` 生成 99 题（共 103 条语句，其中 `q14/q23/q24/q39` 各含 2 条语句），并仅做标准 PostgreSQL 方言适配（`± N days` → `± interval 'N days'`、Q30 `c_last_review_date_sk` → `c_last_review_date`、Q36/Q70/Q86 `ORDER BY` 中展开 `lochierarchy`），存放在 `<本地项目目录>/tpcds/queries-sf1/pg/`，**原生 PG `EXPLAIN` 99/99 全部通过**。
+- **摸底脚本与原始数据**：`<本地项目目录>/tpcds/run_tpcds_sf1_sweep.py`、`<本地项目目录>/tpcds/results_sf1_baseline.json`（`pg_yaap.parallel_max_workers=12`、`pg_yaap.memory_limit='4GB'`、对照原生 PG `pg_yaap.enabled=off`）。
 
 ### 全量 103 语句摸底汇总（0 Crash / 0 YAAP Timeout）
 
