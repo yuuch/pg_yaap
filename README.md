@@ -19,11 +19,11 @@
 <p align="center">
   <a href="README.zh.md">中文</a> ·
   <a href="#overview">Overview</a> ·
+  <a href="#build--quick-start">Quick Start</a> ·
   <a href="#key-features">Key Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#benchmark">Benchmark</a> ·
   <a href="#execution-in-action">Execution in Action</a> ·
-  <a href="#build--quick-start">Quick Start</a> ·
   <a href="#status--limitations">Limitations</a> ·
   <a href="#documentation">Documentation</a>
 </p>
@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 8.8s (22/22, Gemini Neon best-tuned) vs pg_duckdb v1.2.2 58.5s (6.65×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
+      alt="TPC-H SF10: 8.8s (22/22, independently tuned) vs pg_duckdb v1.2.2 58.5s (6.65×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
     />
   </picture>
 </p>
@@ -62,60 +62,11 @@
 
 PostgreSQL retains parsing, catalogs, native heap storage, MVCC, and client protocol; YAAP takes over optimization and execution for admitted analytical queries.
 
-## Key Features
+## Why pg_yaap?
 
-- **Independent Query Optimizer:** Subquery decorrelation, common subplan / CTE reuse, predicate pushdown, and cost-based DP join ordering ([details](docs/pipeline_runtime.md)).
-- **Vectorized Execution:** Columnar `DataChunk` batches, vectorized expression evaluation, and zero-copy in-place filtering/projection ([details](docs/pipeline_runtime.md)).
-- **Parallel Pipeline Runtime:** Event DAG (`RUN / COMBINE / FINALIZE`) scheduling across dynamic background workers via shared memory ([details](docs/pipeline_runtime.md)).
-- **Optimized Analytical Operators:** Adaptive radix-partitioned Hybrid Hash Join, runtime Bloom filters, and hash / perfect-hash aggregation ([details](docs/pipeline_runtime.md)).
-- **Larger-than-memory Execution:** Memory-aware pipeline breakers, partitioning, recursive repartitioning, and disk spilling ([details](docs/configuration.md)).
-- **Native Heap Scan Optimization:** PostgreSQL `ReadStream` prefetching and LLVM JIT tuple deformation ([details](docs/pipeline_runtime.md)).
-- **Built-in Execution Tracing:** Lock-free per-process timelines exported to Chrome Trace / Perfetto JSON ([details](docs/execution_trace.md)).
-
-## Architecture
-
-![pg_yaap system architecture](imgs/arch.png)
-
-1. **Query Optimization:** The planner hook routes admitted analytical `SELECT` queries through YAAP's logical and physical optimizer.
-2. **Pipeline Construction:** The executor hook splits the physical plan at blocking operators into Event DAG pipelines in shared memory.
-3. **Parallel Execution:** A Leader coordinates workers scanning native heap tables and processing vectorized batches.
-4. **Result Delivery:** Output batches materialize back into PostgreSQL tuple slots via the native protocol.
-
-Scheduler details and worker coordination: [docs/pipeline_runtime.md](docs/pipeline_runtime.md).
-
-## Benchmark
-
-All runs execute on **Apple M4 Pro (14 cores: 10 P-cores + 4 E-cores, 24 GB RAM)** and PostgreSQL `18.3` `UTF8` native heap tables without secondary indexes (see the top snapshot card above; full methodology, charts, and per-query breakdowns live under [docs/benchmarks/](docs/benchmarks/README.md)):
-
-- **TPC-H SF10:** Compares each engine under its **best configuration tuned by Gemini Neon** (`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`; PostgreSQL server and engine parameters are **not identical** across engines; under identical `4GB SB / 12w` server settings, `pg_yaap` runs in `13.12 s` vs `pg_duckdb 62.16 s`).
-- **TPC-H SF100 & TPC-DS (SF10 / SF100):** Controlled runs sharing the **same PostgreSQL 18.3 server configuration** (`4GB shared_buffers`, `12` workers, worker AIO). `pg_yaap.memory_limit` caps shared DSA breaker payloads rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
-
-| Suite | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | Detailed Breakdown & Charts |
-|---|---:|---:|---:|---|
-| **TPC-H SF10** (`22/22`) | **8.8 s** (`best2: 8.4 s`) | 58.5 s (`best2: 57.8 s`) | 146.0 s+ (`19/22`, `3×30s` TO) | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md) (`6.65×`; tuning: [`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)) |
-| **TPC-H SF100** (`22/22`) | **391.4 s** | 710.2 s | 1,101.4 s+ (`16/22`, `6×100s` TO) | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md) (`1.81×`) |
-| **TPC-DS SF10** (`103/103`) | **191.5 s** (`100`) / **204.5 s** (`103`) | 304.6 s (`100`, `1` TO / `2` Err) | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md) (`1.59×` total / `2.21×` geomean) |
-| **TPC-DS SF100** (`103/103`) | **1,535.7 s** (`98`) / **1,818.6 s** (`103`) | 2,384.4 s (`98`, `3` TO / `2` Err) | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md) (`1.55×` total / `1.77×` geomean) |
-
-## Execution in Action
-
-Real trace of TPC-H SF10 Q18 captured by YAAP's tracing system: **12 workers**, **8 pipelines**, **`1.287 s` query time**, **`0` dropped events**, and `RUN / COMBINE / FINALIZE` stages across parallel workers.
-
-![Parallel execution trace of TPC-H SF10 Q18](imgs/execution_trace_q18.svg)
-
-Raw trace JSON: [docs/tpch_sf10_q18_trace.json](docs/tpch_sf10_q18_trace.json) · Stage walkthrough and trace usage: [docs/execution_trace.md](docs/execution_trace.md)
+Analyze PostgreSQL native heap tables without maintaining a separate analytical database, columnar replica, or ETL pipeline. YAAP combines its own optimizer and vectorized pipeline engine with PostgreSQL’s multi-process execution and shared-memory infrastructure.
 
 ## Build & Quick Start
-
-Requires **PostgreSQL 18.x** (`18.3` tested, server headers and `pg_config`; `-Dllvm=enabled` recommended), **C++17**, **Meson**, **Ninja**, and matching **LLVM**:
-
-```bash
-meson setup build -Dpg_config=/path/to/pg_config -Dbuildtype=release
-meson compile -C build
-meson install -C build
-```
-
-Offline Linux builds: [docs/offline-linux-build.md](docs/offline-linux-build.md).
 
 ### Docker Quick Start (PostgreSQL 18 + pg_yaap + DuckDB TPC-H)
 
@@ -127,6 +78,19 @@ docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --compare
 ```
 
 Full Docker & TPC-H runner options: [docs/docker.md](docs/docker.md).
+
+### Build from Source
+
+
+Requires **PostgreSQL 18.x** (`18.3` tested, server headers and `pg_config`; `-Dllvm=enabled` recommended), **C++17**, **Meson**, **Ninja**, and matching **LLVM**:
+
+```bash
+meson setup build -Dpg_config=/path/to/pg_config -Dbuildtype=release
+meson compile -C build
+meson install -C build
+```
+
+Offline Linux builds: [docs/offline-linux-build.md](docs/offline-linux-build.md).
 
 ### Standalone Quick Start
 
@@ -183,9 +147,55 @@ Example `EXPLAIN` output (`rows` are optimizer estimates):
 |---|---|---|
 | `pg_yaap.enabled` | `on` | Enable YAAP |
 | `pg_yaap.parallel_max_workers` | `4` | Max workers per query |
+| `pg_yaap.worker_pool_enabled` | `on` | Reuse background workers |
+| `pg_yaap.leader_participation` | `off` | Let the leader participate in execution |
 | `pg_yaap.memory_limit` | `256MB` | Shared operator payload budget (`MB`, `>= 64MB`) |
 
 Full GUC reference: [docs/configuration.md](docs/configuration.md).
+
+## Key Features
+
+- **Independent Query Optimizer:** Subquery decorrelation, common subplan / CTE reuse, predicate pushdown, and cost-based DP join ordering ([details](docs/pipeline_runtime.md)).
+- **Vectorized Execution:** Columnar `DataChunk` batches, vectorized expression evaluation, and zero-copy in-place filtering/projection ([details](docs/pipeline_runtime.md)).
+- **Parallel Pipeline Runtime:** Event DAG (`RUN / COMBINE / FINALIZE`) scheduling across dynamic background workers via shared memory, with an enabled-by-default worker pool and optional leader participation ([details](docs/pipeline_runtime.md)).
+- **Optimized Analytical Operators:** Adaptive radix-partitioned Hybrid Hash Join, runtime Bloom filters, and hash / perfect-hash aggregation ([details](docs/pipeline_runtime.md)).
+- **Larger-than-memory Execution:** Memory-aware pipeline breakers, partitioning, recursive repartitioning, and disk spilling ([details](docs/configuration.md)).
+- **Native Heap Scan Optimization:** PostgreSQL `ReadStream` prefetching and LLVM JIT tuple deformation ([details](docs/pipeline_runtime.md)).
+- **Built-in Execution Tracing:** Lock-free per-process timelines exported to Chrome Trace / Perfetto JSON ([details](docs/execution_trace.md)).
+
+## Architecture
+
+![pg_yaap system architecture](imgs/arch.png)
+
+1. **Query Optimization:** The planner hook routes admitted analytical `SELECT` queries through YAAP's logical and physical optimizer.
+2. **Pipeline Construction:** The executor hook splits the physical plan at blocking operators into Event DAG pipelines in shared memory.
+3. **Parallel Execution:** A Leader coordinates workers scanning native heap tables and processing vectorized batches.
+4. **Result Delivery:** Output batches materialize back into PostgreSQL tuple slots via the native protocol.
+
+Scheduler details and worker coordination: [docs/pipeline_runtime.md](docs/pipeline_runtime.md).
+
+## Benchmark
+
+All runs execute on **Apple M4 Pro (14 cores: 10 P-cores + 4 E-cores, 24 GB RAM)** and PostgreSQL `18.3` `UTF8` native heap tables without secondary indexes (see the top snapshot card above; full methodology, charts, and per-query breakdowns live under [docs/benchmarks/](docs/benchmarks/README.md)):
+
+- **TPC-H SF10:** Compares each engine under **independently tuned configurations** (`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`; PostgreSQL server and engine parameters are **not identical** across engines; under identical `4GB SB / 12w` server settings, `pg_yaap` runs in `13.12 s` vs `pg_duckdb 62.16 s` (**4.74×**)).
+- SF10 figures are **warm-cache (`warm2`)** results, not a median of repeated full-suite runs; see the [methodology](docs/benchmarks/tpch-sf10.md).
+- **TPC-H SF100 & TPC-DS (SF10 / SF100):** Controlled runs sharing the **same PostgreSQL 18.3 server configuration** (`4GB shared_buffers`, `12` workers, worker AIO). `pg_yaap.memory_limit` caps shared DSA breaker payloads rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
+
+| Suite | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | Detailed Breakdown & Charts |
+|---|---:|---:|---:|---|
+| **TPC-H SF10** (`22/22`) | **8.8 s**  | 58.5 s | 146.0 s+ (`19/22`, `3×30s` TO) | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md) (`6.65×`; tuning: [`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)) |
+| **TPC-H SF100** (`22/22`) | **391.4 s** | 710.2 s | 1,101.4 s+ (`16/22`, `6×100s` TO) | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md) (`1.81×`) |
+| **TPC-DS SF10** (`103/103`) | **191.5 s** (`100`) / **204.5 s** (`103`) | 304.6 s (`100`, `1` TO / `2` Err) | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md) (`1.59×` total / `2.21×` geomean) |
+| **TPC-DS SF100** (`103/103`) | **1,535.7 s** (`98`) / **1,818.6 s** (`103`) | 2,384.4 s (`98`, `3` TO / `2` Err) | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md) (`1.55×` total / `1.77×` geomean) |
+
+## Execution in Action
+
+Real trace of TPC-H SF10 Q18 captured by YAAP's tracing system: **12 workers**, **8 pipelines**, **`1.287 s` query time**, **`0` dropped events**, and `RUN / COMBINE / FINALIZE` stages across parallel workers.
+
+![Parallel execution trace of TPC-H SF10 Q18](imgs/execution_trace_q18.svg)
+
+Raw trace JSON: [docs/tpch_sf10_q18_trace.json](docs/tpch_sf10_q18_trace.json) · Stage walkthrough and trace usage: [docs/execution_trace.md](docs/execution_trace.md)
 
 ## Status & Limitations
 
@@ -193,9 +203,17 @@ Full GUC reference: [docs/configuration.md](docs/configuration.md).
 
 - **Supported:** Analytical `SELECT` over native heap tables (`INNER`/`LEFT`/`RIGHT`/`FULL OUTER`/`SEMI`/`ANTI`/`MARK`/`SINGLE` joins, cross products, subquery decorrelation, CTE reuse, hash/perfect-hash aggregation, `DISTINCT`, `ROLLUP`/`GROUPING SETS`, window functions, set operations (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`), top-N, sort, filter, projection).
 - **Numeric precision:** Hot scan and expression paths encode `NUMERIC` as scaled `int64` with automatic runtime promotion to 128-bit (`__int128`) on expression overflow and 128-bit `SUM`/`AVG` accumulators (up to 38 digits); arbitrary-precision `NUMERIC` beyond 128-bit or `NaN`/`Infinity` is not supported.
-- **Execution limits:** Single-threaded final `ORDER BY`, per-query worker spawning (no worker pool), and no `TEMP TABLE` worker access.
+- **Execution limits:** Single-threaded final `ORDER BY`, and no `TEMP TABLE` worker access.
 - **Unsupported:** `EXPLAIN ANALYZE`, special cursors (`SCROLL`/`HOLD`/`BACKWARD`/`REWIND`/`MARK`), and DML.
 - **No silent fallback:** Before admission, non-`SELECT`, DDL, unsupported cursors, `pg_yaap.enabled = off`, and unsupported shapes stay on PostgreSQL. Once registered, runtime failures raise `ereport(ERROR)` instead of falling back silently.
+
+## Roadmap
+
+Areas for future work, without committed delivery dates:
+
+- PostgreSQL version support and SQL correctness coverage.
+- Linux x86_64 and ARM64 performance validation.
+- Concurrent analytical workloads, resource management, observability, and stability.
 
 ## Testing
 
