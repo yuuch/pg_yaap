@@ -68,13 +68,13 @@ Analyze PostgreSQL native heap tables without maintaining a separate analytical 
 
 ## Build & Quick Start
 
-### Docker Quick Start (PostgreSQL 18 + pg_yaap + DuckDB TPC-H)
+### Docker Quick Start (PostgreSQL 18 + pg_yaap + pg_duckdb TPC-H)
 
-Pull the Ubuntu 24.04 multi-arch image (`x86_64` & `aarch64` — Docker automatically selects your host architecture) from GitHub Container Registry and run TPC-H out of the box:
+Pull the Ubuntu 24.04 multi-arch image (`x86_64` & `aarch64` — Docker automatically selects your host architecture) from GitHub Container Registry and run a 3-way TPC-H comparison (`PG 18` -> `pg_yaap` -> `pg_duckdb`, or pass `--yaap-only`):
 
 ```bash
 docker pull ghcr.io/yuuch/pg_yaap:latest
-docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1 --compare-pg
+docker run --rm --shm-size=2g ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
 ```
 
 Full Docker & TPC-H runner options: [docs/docker.md](docs/docker.md).

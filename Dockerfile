@@ -3,6 +3,7 @@
 ARG UBUNTU_VERSION=24.04
 ARG PG_MAJOR=18
 ARG DUCKDB_VERSION=latest
+ARG PG_DUCKDB_VERSION=latest
 
 # ==============================================================================
 # Stage 1: Build pg_yaap against latest PGDG PostgreSQL 18 on Ubuntu 24.04
@@ -31,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxml2-dev \
       libzstd-dev \
       libedit-dev \
+      ripgrep \
     && install -d /usr/share/postgresql-common/pgdg \
     && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
          https://www.postgresql.org/media/keys/ACCC4CF8.asc \
@@ -108,6 +110,7 @@ FROM ubuntu:${UBUNTU_VERSION}
 
 ARG PG_MAJOR
 ARG DUCKDB_VERSION
+ARG PG_DUCKDB_VERSION
 ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -175,11 +178,36 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     ln -sfn "${DUCKDB_HOME}/.duckdb" /root/.duckdb; \
     ln -sfn "${DUCKDB_HOME}/.duckdb" /var/lib/postgresql/.duckdb
 
+# Install latest pg_duckdb extension for PostgreSQL ${PG_MAJOR} (x86_64 / aarch64)
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$ARCH" in \
+      amd64) PG_DUCKDB_ARCH="x86_64" ;; \
+      arm64) PG_DUCKDB_ARCH="aarch64" ;; \
+      *) echo "Unsupported architecture for pg_duckdb: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    PKG_DIR="pg_duckdb-pg${PG_MAJOR}-linux-${PG_DUCKDB_ARCH}"; \
+    if [ "${PG_DUCKDB_VERSION}" = "latest" ]; then \
+      PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/latest/download/${PKG_DIR}.tar.gz"; \
+    else \
+      PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/download/${PG_DUCKDB_VERSION}/${PKG_DIR}.tar.gz"; \
+    fi; \
+    curl -fsSL "$PG_DUCKDB_URL" -o /tmp/pg_duckdb.tar.gz; \
+    tar -xzf /tmp/pg_duckdb.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/${PKG_DIR}/lib/pg_duckdb.so" "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"; \
+    cp -a "/tmp/${PKG_DIR}/extension/." "/usr/share/postgresql/${PG_MAJOR}/extension/"; \
+    rm -rf /tmp/pg_duckdb.tar.gz "/tmp/${PKG_DIR}"; \
+    ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"; \
+    if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" | grep -q "not found"; then \
+      echo "Missing runtime shared library for pg_duckdb.so!" >&2; \
+      exit 1; \
+    fi
+
 # Install entrypoint and TPC-H helper tooling
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY docker/tpch /opt/pg_yaap/tpch
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+      /opt/pg_yaap/tpch/write_pg_conf.sh \
       /opt/pg_yaap/tpch/gen_load_tpch.sh \
       /opt/pg_yaap/tpch/run_tpch.sh \
     && ln -sfn /opt/pg_yaap/tpch/gen_load_tpch.sh /usr/local/bin/pg_yaap_load_tpch \
@@ -190,7 +218,7 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
 EXPOSE 5432
 
 LABEL org.opencontainers.image.title="pg_yaap" \
-      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap parallel vectorized analytical engine and DuckDB TPC-H runner on Ubuntu 24.04" \
+      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap, pg_duckdb, and DuckDB TPC-H runner on Ubuntu 24.04" \
       org.opencontainers.image.source="https://github.com/yuuch/pg_yaap" \
       org.opencontainers.image.licenses="Apache-2.0"
 

@@ -92,7 +92,7 @@ jobs:
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
-      - name: Smoke test container (PG 18 + pg_yaap + DuckDB TPC-H SF=0.01)
+      - name: Smoke test container (PG 18 + pg_yaap + pg_duckdb TPC-H SF=0.01)
         run: |
           set -euo pipefail
           if [[ "${{ steps.meta.outputs.should_push }}" == "true" ]]; then
@@ -103,7 +103,9 @@ jobs:
           fi
 
           docker run --rm --shm-size=1g "$IMAGE_REF" \
-            tpch --sf 0.01 --workers 2 --compare-pg
+            tpch --sf 0.01 --workers 2 --compare
+          docker run --rm --shm-size=1g "$IMAGE_REF" \
+            tpch --sf 0.01 --workers 2 --queries 1 --yaap-only
 
       - name: Save image digest
         if: steps.meta.outputs.should_push == 'true'
