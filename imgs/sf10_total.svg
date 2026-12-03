@@ -35,8 +35,8 @@
   </g>
   <polygon points="184,29 198,22 190,39" fill="#FF2E63" stroke="#111111" stroke-width="1.5"/>
   <polygon points="196,39 214,35 200,47" fill="#FFD600" stroke="#111111" stroke-width="1.5"/>
-  <text x="224" y="52" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="900" fill="#111111">TOTAL RUNTIME (Q1–Q22, CONTROLLED)</text>
-  <text x="42" y="81" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12.5" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · Identical PG 18.3 server (4GB SB, 12 workers, 30s timeout) · pg_duckdb v1.2.2 vs pg_yaap</text>
+  <text x="224" y="52" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="900" fill="#111111">TOTAL RUNTIME (Q1–Q22, BEST-TUNED)</text>
+  <text x="42" y="81" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="12.5" font-weight="600" fill="#1E293B">Apple M4 Pro (24 GB) · PG 18.3 UTF8 Heap · Gemini Neon best-tuned per engine (non-identical configs)</text>
 
   <g font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11.5" font-weight="700" fill="#111111">
     <rect x="230" y="112" width="14" height="14" fill="#2463B8" stroke="#111111" stroke-width="1.8"/>
@@ -70,20 +70,20 @@
   <text x="736.4" y="166" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700" fill="#111111">56.0s + 3×30s = 146.0s+</text>
 
   <text x="214" y="214" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="900" fill="#111111">pg_duckdb v1.2.2</text>
-  <text x="214" y="229" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#475569">22/22 OK · 8w scan / 8GB</text>
-  <rect x="233" y="204" width="215.1" height="24" fill="#111111"/>
-  <rect x="230.0" y="201" width="215.1" height="24" fill="#FFB703" stroke="#111111" stroke-width="2"/>
-  <text x="455.1" y="218" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">63.3 s (63.5 s wall)</text>
+  <text x="214" y="229" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11" font-weight="600" fill="#475569">22/22 OK · 512MB SB · sync · 14w</text>
+  <rect x="233" y="204" width="198.8" height="24" fill="#111111"/>
+  <rect x="230.0" y="201" width="198.8" height="24" fill="#FFB703" stroke="#111111" stroke-width="2"/>
+  <text x="438.8" y="218" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#111111">58.5 s (best2: 57.8 s)</text>
 
   <text x="214" y="266" text-anchor="end" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="900" fill="#FF2E63">pg_yaap</text>
-  <text x="214" y="281" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#111111">22/22 exact · 12w / 8GB</text>
-  <rect x="233" y="256" width="56.4" height="24" fill="#25E2FF"/>
-  <rect x="230.0" y="253" width="56.4" height="24" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
-  <g transform="translate(300.35,252)">
-    <polygon points="8,4 236,4 228,28 0,28" fill="#25E2FF"/>
-    <polygon points="4,0 232,0 224,24 -4,24" fill="#FFD600" stroke="#111111" stroke-width="2.5"/>
-    <text x="114.0" y="16.8" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" font-style="italic" fill="#111111">16.6 s SQL (16.8 s wall)</text>
+  <text x="214" y="281" text-anchor="end" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#111111">22/22 exact · 12GB SB · io=3 · 7w</text>
+  <rect x="233" y="256" width="29.9" height="24" fill="#25E2FF"/>
+  <rect x="230.0" y="253" width="29.9" height="24" fill="#FF2E63" stroke="#111111" stroke-width="2.2"/>
+  <g transform="translate(274,252)">
+    <polygon points="8,4 298,4 290,28 0,28" fill="#25E2FF"/>
+    <polygon points="4,0 294,0 286,24 -4,24" fill="#FFD600" stroke="#111111" stroke-width="2.5"/>
+    <text x="145.0" y="16.8" text-anchor="middle" font-family="'Arial Black', 'Impact', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="900" font-style="italic" fill="#111111">8.8 s warm2 (best2: 8.4 s · 6.65×)</text>
   </g>
 
-  <text x="36" y="347" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">Controlled run on identical PG 18.3 server (UTF8 tpch, 4GB shared_buffers, 12 parallel workers, 30s cap). See docs/benchmark.md.</text>
+  <text x="36" y="347" font-family="'Helvetica Neue', Arial, Helvetica, sans-serif" font-size="10" font-weight="600" fill="#475569">SF10: Gemini Neon best-tuned per engine (non-identical PG/engine params); PG 18.3 at 4GB SB, 12w, 30s cap. See docs/pg_yaap_tpch_sf10_tuning.md.</text>
 </svg>
