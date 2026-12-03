@@ -270,6 +270,19 @@ void UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
  * Group columns at dst_row are assumed already equal to src_row (caller
  * verified via MatchGroup against src's group payload).
  */
+void InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr);
+
+void UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
+                              uint8_t *row_ptr,
+                              const PipelineChunk &chunk,
+                              uint16_t row_idx);
+
+void GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
+                              const uint8_t *row_ptr,
+                              PipelineChunk &chunk,
+                              uint16_t out_col,
+                              uint16_t row_idx);
+
 void CombineAggregates(const TupleDataLayout *layout,
                        uint8_t *dst_row,
                        const uint8_t *src_row,

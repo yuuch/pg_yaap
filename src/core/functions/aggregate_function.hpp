@@ -1,0 +1,100 @@
+#pragma once
+
+#include "functions/function_signature.hpp"
+#include "types/logical_type.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace yaap::core {
+
+using AggInitFn = void (*)(uint8_t *state) noexcept;
+using AggUpdateFn = void (*)(uint8_t *state, const void *input_value, bool is_null) noexcept;
+using AggCombineFn = void (*)(uint8_t *dst_state, const uint8_t *src_state) noexcept;
+using AggFinalizeFn = bool (*)(const uint8_t *state, void *out_value) noexcept;
+
+struct AggregateFunction {
+	const char *canonical_name = nullptr;
+	uint64_t agg_hash = 0;
+	const char *name = nullptr;
+	LogicalTypeId arg_type_id = LogicalTypeId::INVALID;
+	LogicalTypeId return_type_id = LogicalTypeId::INVALID;
+	PhysicalType input_phys = PhysicalType::INVALID;
+	PhysicalType output_phys = PhysicalType::INVALID;
+	uint16_t state_size = 0;
+	uint16_t state_align = 8;
+	bool is_generic_callback = false;
+	AggInitFn init_state = nullptr;
+	AggUpdateFn update = nullptr;
+	AggCombineFn combine = nullptr;
+	AggFinalizeFn finalize = nullptr;
+};
+
+struct BoundAggregateFunction {
+	std::string canonical_name;
+	uint64_t agg_hash = 0;
+	LogicalType return_type = LogicalType::Invalid();
+	uint16_t state_size = 0;
+	uint16_t state_align = 8;
+	bool is_generic_callback = false;
+
+	bool IsValid() const noexcept { return agg_hash != 0 && !canonical_name.empty(); }
+	bool IsCountStar() const noexcept { return canonical_name == "agg.count_star"; }
+	bool IsCount() const noexcept { return canonical_name == "agg.count"; }
+	bool IsSum() const noexcept { return canonical_name == "agg.sum"; }
+	bool IsAvg() const noexcept { return canonical_name == "agg.avg"; }
+	bool IsMin() const noexcept { return canonical_name == "agg.min"; }
+	bool IsMax() const noexcept { return canonical_name == "agg.max"; }
+	bool IsStddevSamp() const noexcept { return canonical_name == "agg.stddev_samp"; }
+
+	bool Equals(const BoundAggregateFunction &other) const noexcept
+	{
+		return agg_hash == other.agg_hash &&
+			   canonical_name == other.canonical_name &&
+			   state_size == other.state_size &&
+			   state_align == other.state_align &&
+			   is_generic_callback == other.is_generic_callback &&
+			   return_type == other.return_type;
+	}
+
+	uint64_t Hash() const noexcept
+	{
+		uint64_t h = agg_hash != 0 ? agg_hash : 14695981039346656037ULL;
+		h ^= static_cast<uint64_t>(state_size) |
+			 (static_cast<uint64_t>(state_align) << 16) |
+			 (static_cast<uint64_t>(is_generic_callback ? 1 : 0) << 32);
+		h *= 1099511628211ULL;
+		h ^= static_cast<uint64_t>(return_type.id) ^
+			 (static_cast<uint64_t>(return_type.scale) << 8) ^
+			 (static_cast<uint64_t>(return_type.precision) << 16);
+		h *= 1099511628211ULL;
+		return h;
+	}
+};
+
+class AggregateRegistry {
+public:
+	static const AggregateRegistry &Instance();
+
+	BoundAggregateFunction Resolve(const std::string &name,
+								   const std::vector<LogicalType> &arg_types,
+								   bool is_star,
+								   LogicalType return_type,
+								   bool *found = nullptr) const;
+
+	const AggregateFunction *ResolveByHash(uint64_t agg_hash) const noexcept;
+
+	size_t EntryCount() const noexcept { return functions_.size(); }
+
+private:
+	AggregateRegistry();
+	void RegisterBuiltins();
+	void RegisterFunction(AggregateFunction fn);
+
+	std::vector<AggregateFunction> functions_;
+	std::unordered_map<uint64_t, size_t> hash_to_index_;
+};
+
+}  // namespace yaap::core

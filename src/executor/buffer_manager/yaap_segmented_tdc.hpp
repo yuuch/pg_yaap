@@ -51,6 +51,7 @@ struct YaapSegmentedTdc
 	uint32_t segment_count = 0;
 	uint64_t row_count = 0;
 	dsa_pointer spill_cursor_dp = InvalidDsaPointer;
+	bool zero_payload = true;
 };
 
 struct YaapSegmentedTdcReader
@@ -77,7 +78,8 @@ void YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
 							 dsa_pointer layout_dp, uint32_t owner_worker,
 								 uint32_t row_width, uint32_t row_capacity,
 								 uint32_t heap_capacity, uint64_t owner_tag = 0,
-								 const char *purpose = "unspecified");
+								 const char *purpose = "unspecified",
+								 bool zero_payload = true);
 
 bool YaapSegmentedTdcAppend(dsa_area *dsa, YaapBufferSharedState *state,
 								 YaapSegmentedTdc *tdc, YaapSegmentedRowHandle *handle,

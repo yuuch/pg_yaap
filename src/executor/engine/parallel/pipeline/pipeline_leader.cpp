@@ -1,5 +1,6 @@
 extern "C" {
 #include "postgres.h"
+#include "catalog/namespace.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "portability/instr_time.h"
@@ -12,6 +13,7 @@ extern "C" {
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
 #include "utils/elog.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
@@ -23,6 +25,8 @@ extern "C" {
 #include <cstring>
 #include <memory>
 #include <vector>
+
+#include "optimizer_registry.hpp"
 
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/dsm_task_queue.hpp"
@@ -450,7 +454,27 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		Assert(queue != nullptr);
 		Assert(control->magic == PIPELINE_DSM_MAGIC);
 		Assert(control->leader_pid == MyProcPid);
-		control->num_workers = bgworker_count;
+		OptimizerPlanBundle *opt_bundle =
+			(queryDesc != nullptr && queryDesc->plannedstmt != nullptr)
+				? LookupOptimizerPlanBundle(queryDesc->plannedstmt)
+				: nullptr;
+		const bool force_leader_only = (opt_bundle != nullptr && opt_bundle->requires_leader_only);
+		control->num_workers = force_leader_only ? 1 : bgworker_count;
+		control->authenticated_user_id = GetAuthenticatedUserId();
+		control->session_user_id = GetSessionUserId();
+		control->outer_user_id = GetCurrentRoleId();
+		GetUserIdAndSecContext(&control->current_user_id, &control->sec_context);
+		control->session_user_is_superuser = GetSessionUserIsSuperuser();
+		control->role_is_superuser = current_role_is_superuser;
+		GetTempNamespaceState(&control->temp_namespace_id, &control->temp_toast_namespace_id);
+
+		const Size guc_len = EstimateGUCStateSpace();
+		control->guc_state_root = (guc_len > 0) ? dsa_allocate(dsa, guc_len) : InvalidDsaPointer;
+		if (DsaPointerIsValid(control->guc_state_root))
+		{
+			SerializeGUCState(guc_len,
+				static_cast<char *>(dsa_get_address(dsa, control->guc_state_root)));
+		}
 
 		Snapshot leader_snapshot = queryDesc != nullptr ? queryDesc->snapshot : nullptr;
 		if (leader_snapshot == nullptr)
@@ -471,7 +495,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		TaskScheduler::BuildEvents(*bundle, leader_ctx);
 		pg_atomic_write_u32(&control->trace_execution_path,
 							 pg_yaap_trace_execution_path ? 1u : 0u);
-		YaapTraceInitQuery(control, dsa, static_cast<uint32_t>(bgworker_count));
+		YaapTraceInitQuery(control, dsa, static_cast<uint32_t>(control->num_workers));
 		YaapTraceScope query_trace_scope = YaapTraceBegin(
 			YaapTraceEventType::QUERY_EXECUTE, YaapTraceCategory::EXECUTION);
 
@@ -479,9 +503,9 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 * there is no separate leader pre-bind virtual in the current operator
 		 * base. */
 
-		const int target_bgworkers = pg_yaap_leader_participation
-			? std::max(0, bgworker_count - 1)
-			: bgworker_count;
+		const int target_bgworkers = force_leader_only
+			? 0
+			: (pg_yaap_leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
 		const bool use_worker_pool = pg_yaap_worker_pool_enabled;
 		YaapWorkerPoolShared *worker_pool = use_worker_pool ? GetYaapWorkerPoolShared() : nullptr;
 		const char *lib_path = (pg_yaap_bgworker_library_path[0] != '\0')
@@ -674,7 +698,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 			}
 		}
 
-		const bool leader_participates = pg_yaap_leader_participation ||
+		const bool leader_participates = force_leader_only || pg_yaap_leader_participation ||
 			(cleanup.pool != nullptr ? pool_leases.empty() : handles.empty());
 
 		int leader_exec_idx = LEADER_WORKER_INDEX;
@@ -896,6 +920,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 */
 		SignalShutdownAndWait(cleanup);
 		ReleaseOperatorsAtQueryEnd(leader_ctx, *bundle);
+		CHECK_FOR_INTERRUPTS();
 
 		{
 			YaapTraceScoped emit_scope(
@@ -918,6 +943,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		YaapTraceEnd(&query_trace_scope);
 		YaapTraceCollectAndExport(control, dsa, true);
 
+		CHECK_FOR_INTERRUPTS();
 		DestroyRuntimeDsm(state);
 		state->parallel_scheduler = nullptr;
 		return true;

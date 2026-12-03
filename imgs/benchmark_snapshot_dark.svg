@@ -13,15 +13,15 @@
   <text x="33" y="26" class="sans" font-size="13" font-weight="700" fill="#F0F6FC">TPC-H <tspan fill="#5897CE">SF10</tspan></text>
   <text x="351.5" y="26" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#8B949E">22/22 queries · ~13 GB</text>
 
-  <text x="20.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#F0F6FC">16.6<tspan font-size="18" font-weight="600" fill="#8B949E" dx="2">s</tspan></text>
-  <text x="351.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#3FB950">3.82×</text>
+  <text x="20.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#F0F6FC">8.8<tspan font-size="18" font-weight="600" fill="#8B949E" dx="2">s</tspan></text>
+  <text x="351.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#3FB950">6.65×</text>
   <text x="351.5" y="88" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#8B949E">vs pg_duckdb</text>
 
   <rect x="20.5" y="102" width="331" height="6" rx="3" fill="#262C36"/>
-  <rect x="20.5" y="102" width="86.8" height="6" rx="3" fill="#336791"/>
+  <rect x="20.5" y="102" width="49.8" height="6" rx="3" fill="#336791"/>
 
-  <text x="20.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#8B949E">pg_duckdb v1.2.2: 63.3s</text>
-  <text x="351.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#8B949E">16.8s wall</text>
+  <text x="20.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#8B949E">pg_duckdb v1.2.2: 58.5s</text>
+  <text x="351.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#8B949E">best2: 8.4s · tuned</text>
 
   <!-- Card 2: TPC-H SF100 -->
   <rect x="388.5" y="0.5" width="371" height="144" rx="10" fill="#161B22" stroke="#30363D"/>
@@ -72,6 +72,6 @@
   <text x="739.5" y="288" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#8B949E">all 103/103: 1,818.6s</text>
 
   <!-- Footer -->
-  <text x="2" y="324" class="sans num" font-size="11.5" font-weight="500" fill="#8B949E">PostgreSQL 18.3 · Native UTF8 Heap (4 GB shared_buffers, 12 workers)</text>
+  <text x="2" y="324" class="sans num" font-size="11.5" font-weight="500" fill="#8B949E">PG 18.3 UTF8 Heap · SF10: Gemini Neon best-tuned · Others: 4GB SB, 12w</text>
   <text x="758" y="324" text-anchor="end" class="sans num" font-size="11.5" font-weight="500" fill="#8B949E">Apple M4 Pro · 14 cores · 24 GB RAM</text>
 </svg>

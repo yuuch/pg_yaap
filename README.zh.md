@@ -41,14 +41,18 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 16.6秒（22/22）vs pg_duckdb v1.2.2 63.3秒（3.82×）；SF100: 391.4秒（22/22）vs 710.2秒（1.81×）。TPC-DS SF10（100条共同完成语句）: 191.5秒 vs 304.6秒（1.59×；pg_yaap 全量 103/103 耗时 204.5秒）；SF100（98条共同完成语句）: 1,535.7秒 vs 2,384.4秒（1.55×；pg_yaap 全量 103/103 耗时 1,818.6秒）。"
+      alt="TPC-H SF10: 8.8秒（22/22，Gemini Neon 调优最佳配置）vs pg_duckdb v1.2.2 58.5秒（6.65×）；SF100: 391.4秒（22/22）vs 710.2秒（1.81×）。TPC-DS SF10（100条共同完成语句）: 191.5秒 vs 304.6秒（1.59×；pg_yaap 全量 103/103 耗时 204.5秒）；SF100（98条共同完成语句）: 1,535.7秒 vs 2,384.4秒（1.55×；pg_yaap 全量 103/103 耗时 1,818.6秒）。"
     />
   </picture>
 </p>
 
 <p align="center">
   <sub>
-    <a href="#基准测试">查看 Benchmark 测试方法与完整结果</a>
+    <a href="docs/benchmarks/README.md">基准方法与总览</a> ·
+    <a href="docs/benchmarks/tpch-sf10.md">TPC-H SF10</a> ·
+    <a href="docs/benchmarks/tpch-sf100.md">TPC-H SF100</a> ·
+    <a href="docs/benchmarks/tpcds-sf10.md">TPC-DS SF10</a> ·
+    <a href="docs/benchmarks/tpcds-sf100.md">TPC-DS SF100</a>
   </sub>
 </p>
 
@@ -81,45 +85,17 @@ PostgreSQL 保留解析、Catalog、原生堆表存储、MVCC 与客户端协议
 
 ## 基准测试
 
-测试于 **Apple M4 Pro（14 核，24 GB 内存）** 执行，共用**同一套 PostgreSQL 18.3 服务端配置**（`UTF8` 原生堆表、`shared_buffers=4GB`、`max_parallel_workers=12`、worker AIO；完整条件与逐条数据见 [docs/benchmark.md](docs/benchmark.md)）：
+全部测试均在 **Apple M4 Pro（14 核：10 P-core + 4 E-core，24 GB 内存）** 与 PostgreSQL `18.3` `UTF8` 原生无索引堆表上完成（核心总览见页面顶部卡片；完整测试条件、图表与逐条明细已拆分至 [docs/benchmarks/](docs/benchmarks/README.md)）：
 
-### TPC-H
+- **TPC-H SF10：** 采用 **Gemini Neon 针对各自引擎调优出的最佳配置**进行对比（`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`；**两侧 PG 服务端与引擎参数不一定一致**，以各自在本机硬件下的最优吞吐为准；若固定同一套 `4GB SB / 12w` 服务端配置，结果为 `pg_yaap 13.12 s` vs `pg_duckdb 62.16 s`）。
+- **TPC-H SF100 与 TPC-DS（SF10 / SF100）：** 共用**同一套 PostgreSQL 18.3 服务端配置**（`shared_buffers=4GB`、`max_parallel_workers=12`、worker AIO）。`pg_yaap.memory_limit` 限制 DSA 共享 breaker 载荷，而非进程 RSS 或 `shared_buffers`（[docs/configuration.md](docs/configuration.md)）。
 
-| 规模 | 引擎 | 完成 | 超时 / 异常 | 已完成 SQL 耗时 | 总计（超时按上限计） | 配置与超时策略 |
-|---|---|---:|---:|---:|---:|---|
-| **SF10** | `pg_yaap` | **22 / 22** | 0 | **16.6 s** | **16.6 s** | 墙钟 `16.8 s`，12 workers，`8GB` `memory_limit`，`30 s` 上限，无二级索引（较 `pg_duckdb` `3.82×`） |
-| **SF10** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 63.3 s | 63.3 s | DuckDB `v2.0.1`，`8GB`，`8` PG 扫描 worker / `2` 拉取线程，`30 s` 上限 |
-| **SF10** | PostgreSQL `18.3` | 19 / 22 | 3 超时 | 56.0 s | 146.0 s+ | 原生并行（12 workers）；Q2、Q17、Q20 按 `30 s` 计（`3 × 30 s`） |
-| **SF100** | `pg_yaap` | **22 / 22** | 0 | **391.4 s** | **391.4 s** | ~125 GB 库，墙钟 `391.7 s`，12 workers，`8GB`，`100 s` 上限；**22/22 逐行一致**（较 `pg_duckdb` `1.81×`） |
-| **SF100** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 710.2 s | 710.2 s | DuckDB `v2.0.1`，`8GB`，`8` PG 扫描 worker / `2` 拉取线程，`100 s` 上限 |
-| **SF100** | PostgreSQL `18.3` | 16 / 22 | 6 超时 | 501.4 s | 1,101.4 s+ | 原生并行（12 workers）；Q2、Q9、Q17、Q18、Q20、Q21 按 `100 s` 计（`6 × 100 s`） |
-
-超时查询按 `statement_timeout` 上限计入总耗时（SF10 为 `30 s`、SF100 为 `100 s`），总时间后的 `+` 表示实际耗时大于该下界；`pg_yaap.memory_limit` 限制 DSA 中共享 breaker 载荷，而非进程 RSS 或 `shared_buffers`（[docs/configuration.md](docs/configuration.md)）。
-
-![TPC-H SF10 总耗时对比](imgs/sf10_total.svg)
-
-![TPC-H SF10 逐条查询耗时对比](imgs/comparison.svg)
-
-![TPC-H SF100 逐条查询耗时对比](imgs/comparison-sf100.svg)
-
-### TPC-DS
-
-在同款 Apple M4 Pro 机器与 PostgreSQL `18.3` 实例上运行全部 **99 条 TPC-DS 查询（共 103 条 SQL 语句）**（`UTF8` 原生堆表、`shared_buffers=4GB`、`max_parallel_workers=12`、worker AIO）：
-
-| 规模 | 引擎 | 完成 | 超时 / 异常 | 共同完成耗时 | 全量 103 条总计 | 配置与超时策略 |
-|---|---|---:|---:|---:|---:|---|
-| **SF10** | `pg_yaap` | **103 / 103** | 0 | **191.5 s**（`100` 条） | **204.5 s** | ~20 GB 库，12 workers，`4GB` `memory_limit`，`120 s` 上限；总耗时 **`1.59×`** / 几何均值 **`2.21×`**（`82/100` 更快） |
-| **SF10** | `pg_duckdb v1.2.2` | 100 / 103 | 1 超时 / 2 报错 | 304.6 s（`100` 条） | — | DuckDB `v2.0.1`，默认扫描配置（`4GB`，`2` worker / `2` 线程）；`q95` 超时（`60 s`），`q02`/`q59` 过滤器报错 |
-| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.7 s**（`98` 条） | **1,818.6 s** | ~107 GB 库（无索引），12 workers，`8GB` `memory_limit`，`180 s` 上限；总耗时 **`1.55×`** / 几何均值 **`1.77×`**（`90/98` 更快） |
-| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 超时 / 2 报错 | 2,384.4 s（`98` 条） | — | DuckDB `v2.0.1`，默认扫描配置（`4GB`，`2` worker / `2` 线程），`180 s` 上限；`q23a`/`q23b`/`q95` 超时，`q02`/`q59` 过滤器报错 |
-
-“共同完成耗时”仅统计两套引擎均完成的查询（SF10 为 `100` 条，SF100 为 `98` 条）。所有有参考结果的查询均通过正确性校验（SF10 为 `75` 条逐行一致 + `27` 条数值精度近似一致；SF100 为 `70` 条逐行一致 + `28` 条数值精度近似一致）；`pg_duckdb` 在 `q02`/`q59` 触发内部过滤下推报错（`__internal_tablefilter_selectivity_optional`），并在 `q95`（SF10）与 `q23a`/`q23b`/`q95`（SF100）超时。
-
-![TPC-DS SF10 与 SF100 总耗时对比](imgs/tpcds_total.svg)
-
-![TPC-DS SF10 逐条查询耗时对比](imgs/tpcds_sf10_comparison.svg)
-
-![TPC-DS SF100 逐条查询耗时对比](imgs/tpcds_sf100_comparison.svg)
+| 套件 | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | 详细报告与图表 |
+|---|---:|---:|---:|---|
+| **TPC-H SF10**（`22/22`） | **8.8 s**（`best2: 8.4 s`） | 58.5 s（`best2: 57.8 s`） | 146.0 s+（`19/22`，`3×30s` 超时） | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md)（**`6.65×`**；调优：[`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)） |
+| **TPC-H SF100**（`22/22`） | **391.4 s** | 710.2 s | 1,101.4 s+（`16/22`，`6×100s` 超时） | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md)（**`1.81×`**） |
+| **TPC-DS SF10**（`103/103`） | **191.5 s**（`100`） / **204.5 s**（`103`） | 304.6 s（`100`，`1` 超时 / `2` 报错） | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md)（总耗时 **`1.59×`** / 几何均值 `2.21×`） |
+| **TPC-DS SF100**（`103/103`） | **1,535.7 s**（`98`） / **1,818.6 s**（`103`） | 2,384.4 s（`98`，`3` 超时 / `2` 报错） | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md)（总耗时 **`1.55×`** / 几何均值 `1.77×`） |
 
 ## Execution in Action
 
@@ -232,7 +208,7 @@ Python 集成测试、环境变量与 CI 见 [docs/testing.md](docs/testing.md)�
 ## 文档导航
 
 - **核心骨架：** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md)（[内部架构图](imgs/pipeline_runtime.svg)）
-- **使用与验证：** [配置文档](docs/configuration.md) · [Docker 与 TPC-H](docs/docker.md) · [基准测试](docs/benchmark.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
+- **使用与验证：** [配置文档](docs/configuration.md) · [Docker 与 TPC-H](docs/docker.md) · [基准测试总览](docs/benchmarks/README.md)（[TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100](docs/benchmarks/tpch-sf100.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)） · [SF10 调优：pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
 
 ## 致谢与协议
 

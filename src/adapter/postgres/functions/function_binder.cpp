@@ -1,0 +1,1031 @@
+extern "C" {
+#include "postgres.h"
+#include "access/htup_details.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/pg_locale.h"
+#include "utils/syscache.h"
+}
+
+#include "adapter/postgres/compat/pg_compat.h"
+#include "adapter/postgres/functions/function_binder.hpp"
+#include "adapter/postgres/types/type_binder.hpp"
+#include "functions/function_registry.hpp"
+#include "types/decimal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <string>
+
+namespace yaap::adapter::postgres {
+
+using namespace yaap::core;
+
+namespace {
+
+[[maybe_unused]] inline bool
+EqualsIgnoreCaseAscii(const std::string &s, const char *lit) noexcept
+{
+	const size_t n = std::strlen(lit);
+	if (s.size() != n)
+		return false;
+	for (size_t i = 0; i < n; ++i)
+	{
+		unsigned char c = static_cast<unsigned char>(s[i]);
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<unsigned char>(c + ('a' - 'A'));
+		if (c != static_cast<unsigned char>(lit[i]))
+			return false;
+	}
+	return true;
+}
+
+inline std::string
+ToLowerAscii(std::string s)
+{
+	for (char &ch : s)
+	{
+		unsigned char c = static_cast<unsigned char>(ch);
+		if (c >= 'A' && c <= 'Z')
+			ch = static_cast<char>(c + ('a' - 'A'));
+	}
+	return s;
+}
+
+inline std::string
+LookupProcName(Oid func_oid)
+{
+	char *name = get_func_name(func_oid);
+	if (name == nullptr)
+		return "pg_fn_" + std::to_string(func_oid);
+	std::string out(name);
+	pfree(name);
+	return out;
+}
+
+inline bool
+TryParseExtractField(const yaap::Expression *expr, DatetimeField &out) noexcept
+{
+	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
+	if (c == nullptr || c->IsNull())
+		return false;
+	const std::string s = ToLowerAscii(c->Text());
+	if (s == "year") { out = DatetimeField::YEAR; return true; }
+	if (s == "month") { out = DatetimeField::MONTH; return true; }
+	if (s == "day") { out = DatetimeField::DAY; return true; }
+	if (s == "hour") { out = DatetimeField::HOUR; return true; }
+	if (s == "minute") { out = DatetimeField::MINUTE; return true; }
+	if (s == "second") { out = DatetimeField::SECOND; return true; }
+	if (s == "dow") { out = DatetimeField::DOW; return true; }
+	if (s == "doy") { out = DatetimeField::DOY; return true; }
+	if (s == "epoch") { out = DatetimeField::EPOCH; return true; }
+	return false;
+}
+
+inline bool
+TryParseDateTruncUnit(const yaap::Expression *expr, DateTruncUnit &out) noexcept
+{
+	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
+	if (c == nullptr || c->IsNull())
+		return false;
+	const std::string s = ToLowerAscii(c->Text());
+	if (s == "second") { out = DateTruncUnit::SECOND; return true; }
+	if (s == "minute") { out = DateTruncUnit::MINUTE; return true; }
+	if (s == "hour") { out = DateTruncUnit::HOUR; return true; }
+	if (s == "day") { out = DateTruncUnit::DAY; return true; }
+	if (s == "month") { out = DateTruncUnit::MONTH; return true; }
+	if (s == "year") { out = DateTruncUnit::YEAR; return true; }
+	if (s == "week") { out = DateTruncUnit::WEEK; return true; }
+	return false;
+}
+
+inline bool
+TryExtractConstInt64(const yaap::Expression *expr, int64_t &out) noexcept
+{
+	const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(expr);
+	if (c == nullptr || c->IsNull())
+		return false;
+	if (c->val.HasInt64())
+	{
+		out = c->val.GetInt64();
+		return true;
+	}
+	char *end = nullptr;
+	const long long v = std::strtoll(c->Text().c_str(), &end, 10);
+	if (end == c->Text().c_str() || (end != nullptr && *end != '\0'))
+		return false;
+	out = static_cast<int64_t>(v);
+	return true;
+}
+
+std::unique_ptr<yaap::Expression>
+CastChildTo(std::unique_ptr<yaap::Expression> child, const LogicalType &target)
+{
+	return FunctionBinder::MakeExplicitCast(std::move(child), target);
+}
+
+std::unique_ptr<yaap::Expression>
+MakeNativeCall(const std::string &name,
+			   NativeKernelId kid,
+			   std::vector<std::unique_ptr<yaap::Expression>> args,
+			   const LogicalType &ret_type,
+			   KernelBindData bind_data = KernelBindData::None())
+{
+	std::vector<LogicalType> arg_lts;
+	arg_lts.reserve(args.size());
+	for (const auto &a : args)
+		arg_lts.push_back(a ? a->return_type : LogicalType::Invalid());
+
+	BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, name, std::move(arg_lts), ret_type, bind_data);
+	auto expr = std::make_unique<yaap::BoundFunctionExpression>(name, std::move(bf), ret_type);
+	expr->children = std::move(args);
+	return expr;
+}
+
+inline bool
+IsDeterministicCollation(uint32_t collid) noexcept
+{
+	return !OidIsValid(static_cast<Oid>(collid)) ||
+		   get_collation_isdeterministic(static_cast<Oid>(collid));
+}
+
+inline bool
+IsCCollation(uint32_t collid) noexcept
+{
+	return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
+}
+
+inline void
+ResolveNumericBinOpResultType(Oid result_type_oid,
+							  int32_t result_typmod,
+							  const yaap::Expression *lhs,
+							  const yaap::Expression *rhs,
+							  NativeKernelId kid,
+							  TypeRegistry &reg,
+							  LogicalType &out)
+{
+	out = TypeBinder::BindType(result_type_oid, result_typmod, InvalidOid, reg).logical_type;
+	if (out.id == LogicalTypeId::DECIMAL && result_typmod < VARHDRSZ && lhs && rhs)
+	{
+		const bool has_const =
+			yaap::ExpressionIsUnwrappedConstant(lhs) ||
+			yaap::ExpressionIsUnwrappedConstant(rhs);
+		out = yaap::ComputeDecimalBinaryResultType(
+			kid, lhs->return_type, rhs->return_type, has_const);
+	}
+}
+
+}  // namespace
+
+std::unique_ptr<yaap::Expression>
+FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
+								 const LogicalType &target)
+{
+	if (!child)
+		return nullptr;
+	const LogicalType src = child->return_type;
+	if (!src.IsValid() || !target.IsValid())
+		throw yaap::UnsupportedQueryException("Unsupported query shape: untyped cast");
+
+	if (src.id == target.id && src.id != LogicalTypeId::DECIMAL)
+		return child;
+	if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::DECIMAL &&
+		src.scale == target.scale && src.physical_type == target.physical_type)
+		return child;
+
+	NativeKernelId kid = NativeKernelId::kNone;
+	KernelBindData bind_data = KernelBindData::None();
+
+	if ((src.IsIntegral() || src.id == LogicalTypeId::BOOLEAN) &&
+		(target.IsIntegral() || target.id == LogicalTypeId::BOOLEAN))
+		kid = NativeKernelId::kCastIntToInt;
+	else if ((src.IsIntegral() || src.id == LogicalTypeId::BOOLEAN) && target.id == LogicalTypeId::DECIMAL)
+		kid = NativeKernelId::kCastIntToDec;
+	else if (src.id == LogicalTypeId::DECIMAL && (target.IsIntegral() || target.id == LogicalTypeId::BOOLEAN))
+		kid = NativeKernelId::kCastDecToInt;
+	else if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::DECIMAL)
+		kid = NativeKernelId::kCastDecToDec;
+	else if ((src.IsIntegral() || src.id == LogicalTypeId::BOOLEAN) && target.IsFloatingPoint())
+		kid = NativeKernelId::kCastIntToFloat;
+	else if (src.IsFloatingPoint() && (target.IsIntegral() || target.id == LogicalTypeId::BOOLEAN))
+		kid = NativeKernelId::kCastFloatToInt;
+	else if (src.IsFloatingPoint() && target.IsFloatingPoint())
+		kid = NativeKernelId::kCastFloatToFloat;
+	else if (src.id == LogicalTypeId::DECIMAL && target.IsFloatingPoint())
+		kid = NativeKernelId::kCastDecToFloat;
+	else if (src.IsFloatingPoint() && target.id == LogicalTypeId::DECIMAL)
+		kid = NativeKernelId::kCastFloatToDec;
+	else if ((src.IsIntegral() && src.id != LogicalTypeId::BOOLEAN) && target.id == LogicalTypeId::VARCHAR)
+		kid = NativeKernelId::kCastIntToStr;
+	else if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::VARCHAR)
+		kid = NativeKernelId::kCastDecToStr;
+	else if (src.IsFloatingPoint() && target.id == LogicalTypeId::VARCHAR)
+		kid = NativeKernelId::kCastFloatToStr;
+	else if (src.id == LogicalTypeId::BOOLEAN && target.id == LogicalTypeId::VARCHAR)
+		kid = NativeKernelId::kCastBoolToStr;
+	else if (src.id == LogicalTypeId::DATE && target.id == LogicalTypeId::TIMESTAMP)
+		kid = NativeKernelId::kCastDateToTimestamp;
+	else if (src.id == LogicalTypeId::TIMESTAMP && target.id == LogicalTypeId::DATE)
+		kid = NativeKernelId::kCastTimestampToDate;
+	else if (src.IsStringLike() && (target.IsIntegral() || target.id == LogicalTypeId::BOOLEAN))
+		kid = NativeKernelId::kCastStrToInt;
+	else if (src.IsStringLike() && target.id == LogicalTypeId::DECIMAL)
+		kid = NativeKernelId::kCastStrToDec;
+	else if (src.IsStringLike() && target.IsFloatingPoint())
+		kid = NativeKernelId::kCastStrToFloat;
+	else if (src.id == LogicalTypeId::BPCHAR && target.id == LogicalTypeId::VARCHAR)
+		kid = NativeKernelId::kCastBpcharTrim;
+	else if (src.StoragePhysicalType() == target.StoragePhysicalType() &&
+			 ((src.id == LogicalTypeId::EXTERNAL && target.id == LogicalTypeId::VARCHAR) ||
+			  (src.id == LogicalTypeId::VARCHAR && target.id == LogicalTypeId::EXTERNAL) ||
+			  (src.id == LogicalTypeId::UINTEGER && target.id == LogicalTypeId::EXTERNAL) ||
+			  (src.id == LogicalTypeId::EXTERNAL && target.id == LogicalTypeId::UINTEGER)))
+		kid = NativeKernelId::kCastReinterpret;
+
+	if (kid == NativeKernelId::kNone)
+		throw yaap::UnsupportedQueryException(
+			"Unsupported query shape: cast from " + src.ToString() + " to " + target.ToString());
+
+	BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, "cast", {src}, target, bind_data);
+	return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+}
+
+BoundFunction
+FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
+									  uint32_t func_oid,
+									  uint32_t input_collid,
+									  uint32_t result_type_oid,
+									  int32_t result_typmod,
+									  uint32_t result_collid,
+									  const std::vector<LogicalType> &arg_types,
+									  TypeRegistry &reg,
+									  bool force_cstring_return)
+{
+	if (!OidIsValid(static_cast<Oid>(func_oid)) || arg_types.size() > kSigMaxInlineArgs)
+		throw yaap::UnsupportedQueryException(
+			"Unsupported query shape: host function oid/arity unsupported for " + func_name);
+
+	HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(static_cast<Oid>(func_oid)));
+	if (!HeapTupleIsValid(proc_tup))
+		throw yaap::UnsupportedQueryException("Unsupported query shape: unknown pg_proc oid " + std::to_string(func_oid));
+
+	Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup));
+	const bool is_srf = proc->proretset;
+	const char provol = proc->provolatile;
+	const char propar = proc->proparallel;
+	const bool is_strict = proc->proisstrict;
+	const bool is_leakproof = proc->proleakproof;
+	const bool has_support = OidIsValid(proc->prosupport);
+	const int pronargs = proc->pronargs;
+	std::vector<Oid> proc_arg_oids(pronargs);
+	for (int i = 0; i < pronargs; ++i)
+		proc_arg_oids[i] = proc->proargtypes.values[i];
+	ReleaseSysCache(proc_tup);
+
+	if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE)
+		throw yaap::UnsupportedQueryException(
+			"Unsupported query shape: function '" + func_name +
+			"' is not parallel-safe/non-volatile scalar");
+
+	if (static_cast<size_t>(pronargs) != arg_types.size())
+		throw yaap::UnsupportedQueryException(
+			"Unsupported query shape: variadic/mismatched proc args for " + func_name);
+
+	TypeBindResult ret_bind;
+	if (force_cstring_return)
+	{
+		ret_bind.logical_type = LogicalType::Varchar(
+			static_cast<uint32_t>(result_collid),
+			kCapPassThroughSafe | kCapByteHashEq);
+		ret_bind.codec = BuildColumnCodecSpec(ret_bind.logical_type, reg);
+		ret_bind.codec.pg_type_oid = CSTRINGOID;
+		ret_bind.codec.kind = PgCodecKind::kCString;
+	}
+	else
+	{
+		ret_bind = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg);
+	}
+
+	PgFuncBindingPayload payload{};
+	payload.func_oid = func_oid;
+	payload.input_collid = input_collid;
+	payload.return_codec = ret_bind.codec;
+	payload.return_phys = static_cast<uint8_t>(ret_bind.logical_type.StoragePhysicalType());
+	payload.fn_strict = is_strict ? 1 : 0;
+	payload.provolatile = static_cast<uint8_t>(provol);
+	payload.n_args = static_cast<uint8_t>(arg_types.size());
+
+	uint8_t env_deps = kFuncEnvDepNone;
+	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
+		env_deps |= kFuncEnvDepCollation;
+	if (ret_bind.logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
+		ret_bind.logical_type.id == LogicalTypeId::TIMETZ)
+		env_deps |= kFuncEnvDepTimezone;
+	if (provol != PROVOLATILE_IMMUTABLE)
+		env_deps |= kFuncEnvDepSessionGuc;
+
+	BoundFunction bf;
+	bf.provider = FunctionProviderKind::HOST_ADAPTER;
+	bf.native_kernel_id = NativeKernelId::kNone;
+	bf.canonical_name = func_name;
+	bf.kernel_hash = Fnv1a64(func_name);
+	bf.signature.name = func_name;
+	bf.signature.return_type = ret_bind.logical_type;
+	bf.properties.deterministic = (provol == PROVOLATILE_IMMUTABLE);
+	bf.properties.default_null_behavior = is_strict;
+	bf.properties.can_throw_on_active_row = true;
+	bf.properties.leakproof = is_leakproof;
+	bf.properties.has_support_fn = has_support;
+	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
+
+	for (size_t i = 0; i < arg_types.size(); ++i)
+	{
+		if (!IsPolymorphicType(proc_arg_oids[i]))
+			(void) TypeBinder::BindType(proc_arg_oids[i], -1, input_collid, reg);
+		if (arg_types[i].id == LogicalTypeId::TIMESTAMPTZ ||
+			arg_types[i].id == LogicalTypeId::TIMETZ)
+			env_deps |= kFuncEnvDepTimezone;
+		payload.arg_codecs[i] = BuildColumnCodecSpec(arg_types[i], reg);
+		payload.arg_phys[i] = static_cast<uint8_t>(arg_types[i].StoragePhysicalType());
+		bf.signature.arg_types.push_back(arg_types[i]);
+	}
+	bf.properties.env_deps = env_deps;
+
+	bf.host_payload.resize(sizeof(PgFuncBindingPayload));
+	std::memcpy(bf.host_payload.data(), &payload, sizeof(PgFuncBindingPayload));
+	return bf;
+}
+
+std::unique_ptr<yaap::Expression>
+FunctionBinder::BindFuncExpr(uint32_t func_oid,
+							 uint32_t result_type_oid,
+							 int32_t result_typmod,
+							 uint32_t result_collid,
+							 uint32_t input_collid,
+							 std::vector<std::unique_ptr<yaap::Expression>> children,
+							 TypeRegistry &reg)
+{
+	/* Check table-driven native binary ops & comparisons first. */
+	switch (static_cast<Oid>(func_oid))
+	{
+#define YAAP_NATIVE_BIN(FOID, SYM, KID, WORK_TID, RHS_TID, OUT_TID)                                     \
+		case FOID:                                                                                      \
+		{                                                                                               \
+			static_assert(LogicalTypeId::WORK_TID == LogicalTypeId::RHS_TID,                            \
+						  "YAAP_NATIVE_BIN work type mismatch");                                        \
+			if (children.size() == 2 && children[0] && children[1])                                     \
+			{                                                                                           \
+				LogicalType work_type = LogicalType::Invalid();                                         \
+				LogicalType out_type = LogicalType::Invalid();                                          \
+				if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::DECIMAL)                        \
+				{                                                                                       \
+					ResolveNumericBinOpResultType(                                                      \
+						result_type_oid, result_typmod, children[0].get(), children[1].get(),           \
+						NativeKernelId::KID, reg, out_type);                                            \
+					work_type = out_type;                                                               \
+				}                                                                                       \
+				else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::SMALLINT)                   \
+				{                                                                                       \
+					work_type = LogicalType::Smallint();                                                \
+					out_type = work_type;                                                               \
+				}                                                                                       \
+				else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTEGER)                   \
+				{                                                                                       \
+					work_type = LogicalType::Integer();                                                 \
+					out_type = (LogicalTypeId::OUT_TID == LogicalTypeId::SMALLINT)                      \
+						? LogicalType::Smallint() : work_type;                                          \
+				}                                                                                       \
+				else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BIGINT)                    \
+				{                                                                                       \
+					work_type = LogicalType::Bigint();                                                  \
+					out_type = work_type;                                                               \
+				}                                                                                       \
+				else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::REAL)                      \
+				{                                                                                       \
+					work_type = LogicalType::Real();                                                    \
+					out_type = work_type;                                                               \
+				}                                                                                       \
+				else                                                                                    \
+				{                                                                                       \
+					work_type = LogicalType::Double();                                                  \
+					out_type = (LogicalTypeId::OUT_TID == LogicalTypeId::REAL)                          \
+						? LogicalType::Real() : work_type;                                              \
+				}                                                                                       \
+				if (LogicalTypeId::WORK_TID != LogicalTypeId::DECIMAL)                                  \
+				{                                                                                       \
+					children[0] = CastChildTo(std::move(children[0]), work_type);                       \
+					children[1] = CastChildTo(std::move(children[1]), work_type);                       \
+				}                                                                                       \
+				auto expr = MakeNativeCall(                                                             \
+					SYM, NativeKernelId::KID, std::move(children), work_type);                          \
+				if (out_type.id != work_type.id)                                                        \
+					expr = CastChildTo(std::move(expr), out_type);                                      \
+				return expr;                                                                            \
+			}                                                                                           \
+			break;                                                                                      \
+		}
+
+#define YAAP_NATIVE_CMP(FOID, SYM, CKIND, KID, WORK_TID)                                                \
+		case FOID:                                                                                      \
+		{                                                                                               \
+			if (children.size() == 2 && children[0] && children[1])                                     \
+			{                                                                                           \
+				if (LogicalTypeId::WORK_TID == LogicalTypeId::EXTERNAL)                                 \
+				{                                                                                       \
+					if (!children[0]->return_type.SupportsByteOrder() &&                                \
+						CmpKind::CKIND != CmpKind::EQ && CmpKind::CKIND != CmpKind::NE)                 \
+						break;                                                                          \
+				}                                                                                       \
+				else                                                                                    \
+				{                                                                                       \
+					LogicalType wt = LogicalType::Invalid();                                            \
+					if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TINYINT) wt = LogicalType::Tinyint(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::SMALLINT) wt = LogicalType::Smallint(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTEGER) wt = LogicalType::Integer(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BIGINT) wt = LogicalType::Bigint(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::UINTEGER) wt = LogicalType::UInteger(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::REAL) wt = LogicalType::Real(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::DOUBLE) wt = LogicalType::Double(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::DATE) wt = LogicalType::Date(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TIMESTAMP) wt = LogicalType::Timestamp(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TIMESTAMPTZ) wt = LogicalType::Timestamptz(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TIME) wt = LogicalType::Time(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BOOLEAN) wt = LogicalType::Boolean(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::UUID) wt = LogicalType::Uuid(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::VARBINARY) wt = LogicalType::Varbinary(); \
+					if (wt.IsValid() && LogicalTypeId::WORK_TID != LogicalTypeId::DECIMAL)              \
+					{                                                                                   \
+						children[0] = CastChildTo(std::move(children[0]), wt);                          \
+						children[1] = CastChildTo(std::move(children[1]), wt);                          \
+					}                                                                                   \
+				}                                                                                       \
+				return MakeNativeCall(                                                                  \
+					SYM, NativeKernelId::KID, std::move(children),                                      \
+					LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::CKIND));                       \
+			}                                                                                           \
+			break;                                                                                      \
+		}
+
+#include "adapter/postgres/functions/native_function_mapping.inc"
+#undef YAAP_NATIVE_BIN
+#undef YAAP_NATIVE_CMP
+
+		/* Unary arithmetic */
+		case F_INT2UM:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Smallint());
+				return MakeNativeCall("-", NativeKernelId::kNegI16Checked, std::move(children), LogicalType::Smallint());
+			}
+			break;
+		case F_INT4UM:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Integer());
+				return MakeNativeCall("-", NativeKernelId::kNegI32Checked, std::move(children), LogicalType::Integer());
+			}
+			break;
+		case F_INT8UM:
+			if (children.size() == 1)
+				return MakeNativeCall("-", NativeKernelId::kNegI64Checked, std::move(children), LogicalType::Bigint());
+			break;
+		case F_NUMERIC_UMINUS:
+			if (children.size() == 1)
+			{
+				const LogicalType out_t = children[0]->return_type;
+				return MakeNativeCall("-", NativeKernelId::kNegDec, std::move(children), out_t);
+			}
+			break;
+		case F_FLOAT4UM:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Real());
+				return MakeNativeCall("-", NativeKernelId::kNegF32, std::move(children), LogicalType::Real());
+			}
+			break;
+		case F_FLOAT8UM:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Double());
+				return MakeNativeCall("-", NativeKernelId::kNegF64, std::move(children), LogicalType::Double());
+			}
+			break;
+		case F_NUMERIC_UPLUS:
+		case F_FLOAT4UP:
+		case F_FLOAT8UP:
+			if (children.size() == 1)
+				return std::move(children[0]);
+			break;
+
+		case F_INT2ABS:
+		case F_ABS_INT2:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Smallint());
+				return MakeNativeCall("abs", NativeKernelId::kAbsI16Checked, std::move(children), LogicalType::Smallint());
+			}
+			break;
+		case F_INT4ABS:
+		case F_ABS_INT4:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Integer());
+				return MakeNativeCall("abs", NativeKernelId::kAbsI32Checked, std::move(children), LogicalType::Integer());
+			}
+			break;
+		case F_INT8ABS:
+		case F_ABS_INT8:
+			if (children.size() == 1)
+				return MakeNativeCall("abs", NativeKernelId::kAbsI64Checked, std::move(children), LogicalType::Bigint());
+			break;
+		case F_NUMERIC_ABS:
+		case F_ABS_NUMERIC:
+			if (children.size() == 1)
+			{
+				const LogicalType out_t = children[0]->return_type;
+				return MakeNativeCall("abs", NativeKernelId::kAbsDec, std::move(children), out_t);
+			}
+			break;
+		case F_FLOAT4ABS:
+		case F_ABS_FLOAT4:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Real());
+				return MakeNativeCall("abs", NativeKernelId::kAbsF32, std::move(children), LogicalType::Real());
+			}
+			break;
+		case F_FLOAT8ABS:
+		case F_ABS_FLOAT8:
+			if (children.size() == 1)
+			{
+				children[0] = CastChildTo(std::move(children[0]), LogicalType::Double());
+				return MakeNativeCall("abs", NativeKernelId::kAbsF64, std::move(children), LogicalType::Double());
+			}
+			break;
+
+		/* Numeric / Float rounding */
+		case F_ROUND_NUMERIC:
+			if (children.size() == 1)
+			{
+				LogicalType out_t = children[0]->return_type;
+				out_t.scale = 0;
+				return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(children), out_t,
+									  KernelBindData::RoundDigits(0));
+			}
+			break;
+		case F_ROUND_NUMERIC_INT4:
+			if (children.size() == 2)
+			{
+				int64_t digits = 0;
+				if (TryExtractConstInt64(children[1].get(), digits) && digits >= -18 && digits <= 18)
+				{
+					std::vector<std::unique_ptr<yaap::Expression>> unary;
+					unary.push_back(std::move(children[0]));
+					LogicalType out_t = unary[0]->return_type;
+					out_t.scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
+					return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(unary), out_t,
+										  KernelBindData::RoundDigits(static_cast<int32_t>(digits)));
+				}
+			}
+			break;
+		case F_FLOOR_NUMERIC:
+			if (children.size() == 1)
+			{
+				LogicalType out_t = children[0]->return_type;
+				out_t.scale = 0;
+				return MakeNativeCall("floor", NativeKernelId::kFloorDec, std::move(children), out_t);
+			}
+			break;
+		case F_CEIL_NUMERIC:
+		case F_CEILING_NUMERIC:
+			if (children.size() == 1)
+			{
+				LogicalType out_t = children[0]->return_type;
+				out_t.scale = 0;
+				return MakeNativeCall("ceil", NativeKernelId::kCeilDec, std::move(children), out_t);
+			}
+			break;
+		case F_ROUND_FLOAT8:
+		case F_DROUND:
+			if (children.size() == 1)
+				return MakeNativeCall("round", NativeKernelId::kRoundF64, std::move(children), LogicalType::Double());
+			break;
+		case F_FLOOR_FLOAT8:
+			if (children.size() == 1)
+				return MakeNativeCall("floor", NativeKernelId::kFloorF64, std::move(children), LogicalType::Double());
+			break;
+		case F_CEIL_FLOAT8:
+		case F_CEILING_FLOAT8:
+			if (children.size() == 1)
+				return MakeNativeCall("ceil", NativeKernelId::kCeilF64, std::move(children), LogicalType::Double());
+			break;
+
+		/* Date +/- int4 */
+		case F_DATE_PLI:
+			if (children.size() == 2)
+				return MakeNativeCall("date_add_days", NativeKernelId::kDateAddDays, std::move(children), LogicalType::Date());
+			break;
+		case F_DATE_MII:
+			if (children.size() == 2)
+				return MakeNativeCall("date_sub_days", NativeKernelId::kDateSubDays, std::move(children), LogicalType::Date());
+			break;
+
+		/* Extract / Date_part / Date_trunc on non-tz DATE & TIMESTAMP (tz types carry kFuncEnvDepTimezone via host) */
+		case F_EXTRACT_TEXT_DATE:
+		case F_DATE_PART_TEXT_DATE:
+		{
+			DatetimeField field = DatetimeField::YEAR;
+			if (children.size() == 2 && TryParseExtractField(children[0].get(), field) &&
+				field != DatetimeField::HOUR && field != DatetimeField::MINUTE && field != DatetimeField::SECOND)
+			{
+				std::vector<std::unique_ptr<yaap::Expression>> unary;
+				unary.push_back(std::move(children[1]));
+				const bool is_part = (static_cast<Oid>(func_oid) == F_DATE_PART_TEXT_DATE);
+				auto res = MakeNativeCall(
+					"extract_date", NativeKernelId::kExtractDateField, std::move(unary),
+					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
+				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
+			}
+			break;
+		}
+		case F_EXTRACT_TEXT_TIMESTAMP:
+		case F_DATE_PART_TEXT_TIMESTAMP:
+		{
+			DatetimeField field = DatetimeField::YEAR;
+			if (children.size() == 2 &&
+				children[1] &&
+				children[1]->return_type.id != LogicalTypeId::TIMESTAMPTZ &&
+				children[1]->return_type.id != LogicalTypeId::TIMETZ &&
+				TryParseExtractField(children[0].get(), field))
+			{
+				std::vector<std::unique_ptr<yaap::Expression>> unary;
+				unary.push_back(std::move(children[1]));
+				const bool is_part = (static_cast<Oid>(func_oid) == F_DATE_PART_TEXT_TIMESTAMP);
+				auto res = MakeNativeCall(
+					"extract_ts", NativeKernelId::kExtractTimestampField, std::move(unary),
+					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
+				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
+			}
+			break;
+		}
+		case F_DATE_TRUNC_TEXT_TIMESTAMP:
+		{
+			DateTruncUnit unit = DateTruncUnit::DAY;
+			if (children.size() == 2 &&
+				children[1] &&
+				children[1]->return_type.id != LogicalTypeId::TIMESTAMPTZ &&
+				children[1]->return_type.id != LogicalTypeId::TIMETZ &&
+				TryParseDateTruncUnit(children[0].get(), unit))
+			{
+				std::vector<std::unique_ptr<yaap::Expression>> unary;
+				unary.push_back(std::move(children[1]));
+				return MakeNativeCall(
+					"date_trunc_ts", NativeKernelId::kDateTruncTimestamp, std::move(unary),
+					LogicalType::Timestamp(), KernelBindData::DateTrunc(unit));
+			}
+			break;
+		}
+
+		/* Collation-guarded string comparisons */
+		case F_TEXTEQ:
+		case F_TEXTNE:
+		case F_BPCHAREQ:
+		case F_BPCHARNE:
+			if (children.size() == 2 && IsDeterministicCollation(input_collid))
+			{
+				const bool eq = (static_cast<Oid>(func_oid) == F_TEXTEQ || static_cast<Oid>(func_oid) == F_BPCHAREQ);
+				if (static_cast<Oid>(func_oid) == F_BPCHAREQ || static_cast<Oid>(func_oid) == F_BPCHARNE)
+				{
+					auto is_single_byte_const = [](const yaap::Expression *e) -> bool {
+						const auto *c = dynamic_cast<const yaap::BoundConstantExpression *>(e);
+						if (c == nullptr || c->IsNull())
+							return false;
+						const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
+						if (bytes.size() != 1)
+							return false;
+						const uint8_t b = static_cast<uint8_t>(bytes[0]);
+						return b != 0 && b != static_cast<uint8_t>(' ') && b < 0x80;
+					};
+					const bool lhs_col_sb = children[0] && children[0]->return_type.IsSingleByteChar();
+					const bool rhs_col_sb = children[1] && children[1]->return_type.IsSingleByteChar();
+					const int const_idx =
+						(lhs_col_sb && is_single_byte_const(children[1].get())) ? 1 :
+						((rhs_col_sb && is_single_byte_const(children[0].get())) ? 0 : -1);
+					if (const_idx >= 0)
+					{
+						auto *cst = static_cast<yaap::BoundConstantExpression *>(children[const_idx].get());
+						const auto &col_lt = children[1 - const_idx]->return_type;
+						if (!cst->return_type.IsSingleByteChar())
+						{
+							cst->val.SetType(col_lt);
+							cst->return_type = col_lt;
+						}
+						return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpU8, std::move(children),
+											  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
+					}
+				}
+				return MakeNativeCall(eq ? "=" : "<>", NativeKernelId::kCmpStrEqNe, std::move(children),
+									  LogicalType::Boolean(), KernelBindData::Cmp(eq ? CmpKind::EQ : CmpKind::NE));
+			}
+			break;
+		case F_TEXT_LT:
+		case F_TEXT_LE:
+		case F_TEXT_GT:
+		case F_TEXT_GE:
+		case F_BPCHARLT:
+		case F_BPCHARLE:
+		case F_BPCHARGT:
+		case F_BPCHARGE:
+			if (children.size() == 2 && IsCCollation(input_collid))
+			{
+				CmpKind kind = CmpKind::LT;
+				const char *sym = "<";
+				switch (static_cast<Oid>(func_oid))
+				{
+					case F_TEXT_LE: case F_BPCHARLE: kind = CmpKind::LE; sym = "<="; break;
+					case F_TEXT_GT: case F_BPCHARGT: kind = CmpKind::GT; sym = ">"; break;
+					case F_TEXT_GE: case F_BPCHARGE: kind = CmpKind::GE; sym = ">="; break;
+					default: break;
+				}
+				return MakeNativeCall(sym, NativeKernelId::kCmpStrOrder, std::move(children),
+									  LogicalType::Boolean(), KernelBindData::Cmp(kind));
+			}
+			break;
+
+		/* LIKE / string ops */
+		case F_TEXTLIKE:
+		case F_TEXTNLIKE:
+		case F_TEXTICLIKE:
+		case F_TEXTICNLIKE:
+		case F_BPCHARLIKE:
+		case F_BPCHARNLIKE:
+		case F_BPCHARICLIKE:
+		case F_BPCHARICNLIKE:
+		case F_NAMELIKE:
+		case F_NAMENLIKE:
+		case F_NAMEICLIKE:
+		case F_NAMEICNLIKE:
+			if (children.size() == 2 && IsDeterministicCollation(input_collid))
+			{
+				NativeKernelId kid = NativeKernelId::kStrLike;
+				const char *nm = "like";
+				const Oid foid = static_cast<Oid>(func_oid);
+				if (foid == F_TEXTNLIKE || foid == F_BPCHARNLIKE || foid == F_NAMENLIKE)
+				{
+					kid = NativeKernelId::kStrNotLike;
+					nm = "not_like";
+				}
+				else if (foid == F_TEXTICLIKE || foid == F_BPCHARICLIKE || foid == F_NAMEICLIKE)
+				{
+					kid = NativeKernelId::kStrILike;
+					nm = "ilike";
+				}
+				else if (foid == F_TEXTICNLIKE || foid == F_BPCHARICNLIKE || foid == F_NAMEICNLIKE)
+				{
+					kid = NativeKernelId::kStrNotILike;
+					nm = "not_ilike";
+				}
+				return MakeNativeCall(nm, kid, std::move(children), LogicalType::Boolean());
+			}
+			break;
+		case F_SUBSTR_TEXT_INT4:
+		case F_SUBSTR_TEXT_INT4_INT4:
+		case F_SUBSTRING_TEXT_INT4:
+		case F_SUBSTRING_TEXT_INT4_INT4:
+			if (children.size() == 2 || children.size() == 3)
+				return MakeNativeCall("substr", NativeKernelId::kStrSubstring, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_LENGTH_TEXT:
+		case F_CHAR_LENGTH_TEXT:
+		case F_CHARACTER_LENGTH_TEXT:
+		case F_TEXTLEN:
+			if (children.size() == 1)
+				return MakeNativeCall("length", NativeKernelId::kStrLength, std::move(children), LogicalType::Integer());
+			break;
+		case F_OCTET_LENGTH_TEXT:
+		case F_OCTET_LENGTH_BYTEA:
+			if (children.size() == 1)
+				return MakeNativeCall("octet_length", NativeKernelId::kStrByteLen, std::move(children), LogicalType::Integer());
+			break;
+		case F_BTRIM_TEXT:
+		case F_BTRIM_TEXT_TEXT:
+			if (children.size() == 1 || children.size() == 2)
+				return MakeNativeCall("btrim", NativeKernelId::kStrBtrim, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_LTRIM_TEXT:
+		case F_LTRIM_TEXT_TEXT:
+			if (children.size() == 1 || children.size() == 2)
+				return MakeNativeCall("ltrim", NativeKernelId::kStrLtrim, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_RTRIM_TEXT:
+		case F_RTRIM_TEXT_TEXT:
+			if (children.size() == 1 || children.size() == 2)
+				return MakeNativeCall("rtrim", NativeKernelId::kStrRtrim, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_REPLACE:
+			if (children.size() == 3)
+				return MakeNativeCall("replace", NativeKernelId::kStrReplace, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_TEXTCAT:
+			if (children.size() == 2)
+				return MakeNativeCall("concat2", NativeKernelId::kStrConcat, std::move(children),
+									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_LOWER_TEXT:
+		case F_UPPER_TEXT:
+			if (children.size() == 1 && IsCCollation(input_collid))
+			{
+				const bool is_lower = (static_cast<Oid>(func_oid) == F_LOWER_TEXT);
+				return MakeNativeCall(
+					is_lower ? "lower_ascii" : "upper_ascii",
+					is_lower ? NativeKernelId::kStrLower : NativeKernelId::kStrUpper,
+					std::move(children),
+					TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			}
+			break;
+
+		/* Explicit PG cast functions */
+		case F_NUMERIC_INT2:
+		case F_NUMERIC_INT4:
+		case F_NUMERIC_INT8:
+			if (children.size() == 1)
+			{
+				const LogicalType dec_t = (result_typmod >= VARHDRSZ)
+					? TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type
+					: LogicalType::Decimal(18, 0);
+				return MakeExplicitCast(std::move(children[0]), dec_t);
+			}
+			break;
+		case F_INT4_INT2:
+		case F_INT2_INT4:
+		case F_INT8_INT4:
+		case F_INT4_INT8:
+		case F_INT8_INT2:
+		case F_INT2_INT8:
+		case F_BOOL_INT4:
+		case F_INT4_BOOL:
+		case F_INT8_OID:
+		case F_OID:
+		case F_INT2_NUMERIC:
+		case F_INT4_NUMERIC:
+		case F_INT8_NUMERIC:
+		case F_INT2_FLOAT4:
+		case F_INT2_FLOAT8:
+		case F_INT4_FLOAT4:
+		case F_INT4_FLOAT8:
+		case F_INT8_FLOAT4:
+		case F_INT8_FLOAT8:
+		case F_FLOAT4_INT2:
+		case F_FLOAT4_INT4:
+		case F_FLOAT4_INT8:
+		case F_FLOAT8_INT2:
+		case F_FLOAT8_INT4:
+		case F_FLOAT8_INT8:
+		case F_FLOAT8_FLOAT4:
+		case F_FLOAT4_FLOAT8:
+		case F_NUMERIC_FLOAT4:
+		case F_NUMERIC_FLOAT8:
+		case F_FLOAT4_NUMERIC:
+		case F_FLOAT8_NUMERIC:
+		case F_DATE_TIMESTAMP:
+		case F_TIMESTAMP_DATE:
+		case F_TEXT_BPCHAR:
+			if (children.size() == 1)
+				return MakeExplicitCast(
+					std::move(children[0]),
+					TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
+			break;
+		case F_NUMERIC_NUMERIC_INT4:
+			if (children.size() == 2)
+			{
+				int64_t tm = -1;
+				uint8_t p = 0;
+				int8_t s = 0;
+				if (TryExtractConstInt64(children[1].get(), tm) &&
+					TypeBinder::ExtractNumericPrecScale(static_cast<int32_t>(tm), p, s))
+					return MakeExplicitCast(std::move(children[0]), LogicalType::Decimal(p, s));
+			}
+			break;
+		default:
+			break;
+	}
+
+	/* Fall back to host-side pg_proc evaluation for safe non-volatile parallel-safe PG functions */
+	std::vector<LogicalType> arg_types;
+	arg_types.reserve(children.size());
+	for (const auto &ch : children)
+	{
+		if (!ch || !ch->return_type.IsValid())
+			throw yaap::UnsupportedQueryException("Unsupported query shape: invalid host func child");
+		arg_types.push_back(ch->return_type);
+	}
+	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
+	BoundFunction bf = MakeHostScalarBinding(
+		fname, func_oid, input_collid, result_type_oid, result_typmod, result_collid, arg_types, reg);
+	const LogicalType ret_lt = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type;
+	auto expr = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), ret_lt);
+	expr->children = std::move(children);
+	return expr;
+}
+
+std::unique_ptr<yaap::Expression>
+FunctionBinder::BindOpExpr(const char *op_name_fallback,
+						   uint32_t func_oid,
+						   uint32_t result_type_oid,
+						   int32_t result_typmod,
+						   uint32_t result_collid,
+						   uint32_t input_collid,
+						   std::vector<std::unique_ptr<yaap::Expression>> children,
+						   TypeRegistry &reg)
+{
+	auto bound = BindFuncExpr(
+		func_oid, result_type_oid, result_typmod, result_collid, input_collid, std::move(children), reg);
+	if (op_name_fallback != nullptr && op_name_fallback[0] != '\0')
+	{
+		if (auto *fn = dynamic_cast<yaap::BoundFunctionExpression *>(bound.get()))
+		{
+			if (fn->bound_fn.IsHost())
+				fn->function_name = op_name_fallback;
+		}
+	}
+	return bound;
+}
+
+std::unique_ptr<yaap::Expression>
+FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
+								uint32_t src_type_oid,
+								int32_t src_typmod,
+								uint32_t src_collid,
+								uint32_t dst_type_oid,
+								int32_t dst_typmod,
+								uint32_t dst_collid,
+								TypeRegistry &reg)
+{
+	if (!child)
+		return nullptr;
+	const LogicalType src = child->return_type;
+	const LogicalType dst = TypeBinder::BindType(dst_type_oid, dst_typmod, dst_collid, reg).logical_type;
+	(void) src_typmod;
+	(void) src_collid;
+
+	if ((src.IsStringLike() && (dst.IsIntegral() || dst.id == LogicalTypeId::BOOLEAN ||
+								dst.IsFloatingPoint() || dst.id == LogicalTypeId::DECIMAL) &&
+		 dst.id != LogicalTypeId::TINYINT && dst.id != LogicalTypeId::UINTEGER) ||
+		(((src.IsIntegral() && src.id != LogicalTypeId::TINYINT && src.id != LogicalTypeId::UINTEGER) ||
+		  src.id == LogicalTypeId::BOOLEAN ||
+		  src.IsFloatingPoint() || src.id == LogicalTypeId::DECIMAL) &&
+		 dst.id == LogicalTypeId::VARCHAR))
+	{
+		return MakeExplicitCast(std::move(child), dst);
+	}
+	if (dst_type_oid == TEXTOID || dst_type_oid == VARCHAROID || dst_type_oid == BPCHAROID)
+	{
+		int32 tm = src_typmod;
+		Oid canonical_src = getBaseTypeAndTypmod(static_cast<Oid>(src_type_oid), &tm);
+		Oid typoutput = InvalidOid;
+		bool typisvarlena = false;
+		getTypeOutputInfo(canonical_src, &typoutput, &typisvarlena);
+		if (OidIsValid(typoutput))
+		{
+			BoundFunction bf = MakeHostScalarBinding(
+				LookupProcName(typoutput), typoutput, dst_collid,
+				dst_type_oid, dst_typmod, dst_collid, {src}, reg, true);
+			return std::make_unique<yaap::BoundCastExpression>(
+				std::move(child), dst, std::move(bf), false);
+		}
+	}
+	throw yaap::UnsupportedQueryException(
+		"Unsupported query shape: CoerceViaIO from " + src.ToString() + " to " + dst.ToString());
+}
+
+yaap::WindowFunctionKind
+FunctionBinder::ClassifyWindow(const std::string &win_name) noexcept
+{
+	const std::string lower = ToLowerAscii(win_name);
+	if (lower == "row_number")  return yaap::WindowFunctionKind::ROW_NUMBER;
+	if (lower == "rank")        return yaap::WindowFunctionKind::RANK;
+	if (lower == "dense_rank")  return yaap::WindowFunctionKind::DENSE_RANK;
+	if (lower == "sum")         return yaap::WindowFunctionKind::SUM;
+	if (lower == "count")       return yaap::WindowFunctionKind::COUNT;
+	if (lower == "avg")         return yaap::WindowFunctionKind::AVG;
+	if (lower == "min")         return yaap::WindowFunctionKind::MIN;
+	if (lower == "max")         return yaap::WindowFunctionKind::MAX;
+	if (lower == "lag")         return yaap::WindowFunctionKind::LAG;
+	if (lower == "lead")        return yaap::WindowFunctionKind::LEAD;
+	if (lower == "first_value") return yaap::WindowFunctionKind::FIRST_VALUE;
+	if (lower == "last_value")  return yaap::WindowFunctionKind::LAST_VALUE;
+	return yaap::WindowFunctionKind::UNKNOWN;
+}
+
+}  // namespace yaap::adapter::postgres

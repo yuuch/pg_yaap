@@ -215,7 +215,7 @@ void BuildSegments(ExecCtx &ctx, PhysicalHashJoin &join, HashJoinSharedPayload *
 	bool rows_needed = join.n_filter_inputs() > 0;
 	auto *outputs = static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, join.output_columns_dp()));
 	for (uint16_t i = 0; i < join.output_column_count(); ++i)
-		rows_needed |= outputs[i].side == HashJoinOutputSide::RIGHT && outputs[i].decode_kind != ColumnDecodeKind::NONE;
+		rows_needed |= outputs[i].side == HashJoinOutputSide::RIGHT && outputs[i].is_valid();
 	for (uint32_t slot = 0; slot < build->local_state_slot_count; ++slot) {
 		if (!DsaPointerIsValid(registry[slot].partition_state_dp)) continue;
 		auto *locals = static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
@@ -919,7 +919,7 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 			Gather(probe_layout, pr.tdc, prow, *scratch_chunk, 0);
 			if (probe_layout->validity_width == 0)
 				for (uint32_t s = 0; s < 16; ++s)
-					scratch_chunk->nulls[s][0] = prow[p->null_offset + s];
+					scratch_chunk->set_row_null(static_cast<uint8_t>(s), 0, prow[p->null_offset + s] != 0);
 			scratch_chunk->count = 1;
 			const uint64_t hash = HashGroup(probe_key_layout, *scratch_chunk, 0);
 			const uint32_t sub = RepartitionSubBucket(hash, new_depth);
@@ -1156,7 +1156,7 @@ bool ReadProbeChunk(ExecCtx &ctx, PhysicalHashJoinProbe &op, ProbeSourceGlobal &
 		Gather(global.layout, tdc, row, *local.chunk, out_row);
 		if (global.layout->validity_width == 0)
 			for (uint32_t slot = 0; slot < 16; ++slot)
-				local.chunk->nulls[slot][out_row] = row[p->null_offset + slot];
+				local.chunk->set_row_null(static_cast<uint8_t>(slot), out_row, row[p->null_offset + slot] != 0);
 		++local.chunk->count;
 	}
 	return local.chunk->count != 0;
@@ -1269,20 +1269,31 @@ void CopyHybridInputRow(ExecCtx &ctx, PhysicalHashJoin &join, HybridProbeState &
                         const TupleDataLayout *layout, const PipelineChunk &in,
                         uint16_t row, PipelineChunk &out) {
 	const uint16_t dst = out.count;
-	const uint16_t max_null_slots = in.nulls.max_slot_count;
-	for (uint16_t slot = 0; slot < max_null_slots; ++slot)
-		if (in.nulls.has_slot(slot))
-			out.nulls[slot][dst] = in.nulls[slot][row];
+	const uint16_t max_vm_slots = std::max(in.validity_masks.max_slot_count,
+										   out.validity_masks.max_slot_count);
+	for (uint16_t slot = 0; slot < max_vm_slots; ++slot)
+	{
+		const auto *src_vm = in.validity_masks.try_get(slot);
+		out.set_row_null(static_cast<uint8_t>(slot), dst,
+						 src_vm != nullptr && src_vm->row_is_null(row));
+	}
 	for (uint16_t i = 0; i < layout->column_count; ++i) {
 		const auto &col = layout->columns[i];
 		const uint8_t slot = col.src_col_idx;
+		const bool row_is_null = in.is_null(slot, row);
+		if (row_is_null)
+			out.set_null(slot, dst);
 		switch (col.kind) {
-			case TdcColumnKind::INT32: out.int32_columns[slot][dst] = in.get_int32(slot, row); break;
-			case TdcColumnKind::INT64: out.int64_columns[slot][dst] = in.get_int64(slot, row); break;
-			case TdcColumnKind::INT128: out.set_wide128(slot, dst, in.get_wide128(slot, row)); break;
-			case TdcColumnKind::DOUBLE: out.double_columns[slot][dst] = in.get_double(slot, row); break;
+			case TdcColumnKind::UINT8:   out.uint8_columns[slot][dst] = in.get_uint8(slot, row); break;
+			case TdcColumnKind::INT16:   out.int16_columns[slot][dst] = in.get_int16(slot, row); break;
+			case TdcColumnKind::INT32:   out.int32_columns[slot][dst] = in.get_int32(slot, row); break;
+			case TdcColumnKind::UINT32:  out.uint32_columns[slot][dst] = in.get_uint32(slot, row); break;
+			case TdcColumnKind::INT64:   out.int64_columns[slot][dst] = in.get_int64(slot, row); break;
+			case TdcColumnKind::INT128:  out.int128_columns[slot][dst] = in.get_int128(slot, row); break;
+			case TdcColumnKind::FLOAT32: out.float32_columns[slot][dst] = in.get_float32(slot, row); break;
+			case TdcColumnKind::FLOAT64: out.double_columns[slot][dst] = in.get_double(slot, row); break;
 			case TdcColumnKind::STRING_REF:
-				if (in.nulls[slot][row]) out.string_columns[slot][dst] = out.store_string_bytes("", 0);
+				if (row_is_null) out.string_columns[slot][dst] = out.store_string_bytes("", 0);
 				else {
 					const auto ref = in.get_string_ref(slot, row);
 					if (ref.len > 8) {
@@ -1403,10 +1414,17 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 		if (in.has_any_dictionary()) in.materialize_dictionaries();
 		if (in.has_any_constant()) in.materialize_constants();
 	}
+	uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+	const bool use_batch_hashes = (!local.selected && item_count > 0);
+	if (use_batch_hashes)
+		HashGroupBatchLogical(global.keys, in, batch_hashes);
 	for (uint16_t item = 0; item < item_count; ++item) {
 		const uint16_t row_idx = local.selected ? local.selection[item] : in.physical_row(item);
 		if ((item & 1023u) == 0) CHECK_FOR_INTERRUPTS();
-		const uint32_t part = Partition(HashGroup(global.keys, in, row_idx), global.build);
+		const uint64_t hash = use_batch_hashes
+			? batch_hashes[item]
+			: HashGroup(global.keys, in, row_idx);
+		const uint32_t part = Partition(hash, global.build);
 		auto &writer = local.writers[part];
 		if (!DsaPointerIsValid(writer.arena_dp)) {
 			uint32_t capacity = 8192;

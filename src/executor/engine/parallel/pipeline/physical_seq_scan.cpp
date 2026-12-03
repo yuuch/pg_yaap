@@ -6,7 +6,6 @@ extern "C" {
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/tableam.h"
-#include "catalog/pg_type_d.h"
 #include "executor/tuptable.h"
 #include "executor/instrument.h"
 #include "fmgr.h"
@@ -179,22 +178,6 @@ ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
 	return static_cast<FilterInputDesc *>(dsa_get_address(dsa, dp));
 }
 
-static FilterExprDesc *
-ResolveFilterExprs(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterExprDesc *>(dsa_get_address(dsa, dp));
-}
-
-static FilterStep *
-ResolveFilterSteps(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterStep *>(dsa_get_address(dsa, dp));
-}
-
 static uint32
 ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &ctx)
 {
@@ -206,71 +189,49 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
 }
 
 /*
- * Map planner-published per-column decode kind onto the deformer's
- * physical decode kind. The two enums are intentionally distinct:
- * ColumnDecodeKind is the projection-layer contract (lives in the
- * descriptor IR, must stay stable across processes); DeformDecodeKind
- * is the physical decoder's per-target tag and may add new kinds
- * (e.g. kBpchar1) without touching the descriptor format. Returns
- * false for ColumnDecodeKind::NONE so caller can hard-error.
+ * Map planner-published per-column schema metadata onto the deformer's
+ * physical PgDeformKind. Delegates PG OID / codec classification cleanly
+ * to the PostgreSQL adapter's BuildPgDeformSpec().
  */
 static inline bool
-MapColumnToDeformKind(const ColumnSchema &col, DeformDecodeKind &out_kind)
+MapColumnToDeformKind(const ColumnSchema &col,
+                      yaap::adapter::postgres::PgDeformKind &out_kind,
+                      uint16_t &out_fixed_len)
 {
-	switch (col.decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-			out_kind = (col.type_oid == BPCHAROID)
-				? DeformDecodeKind::kBpchar1
-				: DeformDecodeKind::kInt32;
-			return true;
-		case ColumnDecodeKind::INT32_DATE:
-			out_kind = DeformDecodeKind::kDate32;
-			return true;
-		case ColumnDecodeKind::INT32_INT4:
-			out_kind = (col.type_oid == INT2OID)
-				? DeformDecodeKind::kInt16
-				: DeformDecodeKind::kInt32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-			out_kind = DeformDecodeKind::kInt64;
-			return true;
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out_kind = DeformDecodeKind::kNumeric;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out_kind = DeformDecodeKind::kFloat8;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			out_kind = (col.type_oid == NAMEOID)
-				? DeformDecodeKind::kName
-				: DeformDecodeKind::kStringRef;
-			return true;
-		case ColumnDecodeKind::NONE:
-		default:
-			return false;
-	}
+	yaap::adapter::postgres::PgDeformSpec spec{};
+	if (!yaap::adapter::postgres::BuildPgDeformSpec(
+			col.codec,
+			static_cast<uint32_t>(col.type_oid),
+			col.typlen,
+			col.storage_phys,
+			ColumnSchemaIsSingleByteChar(col),
+			ColumnSchemaIsDecimal(col),
+			col.logical_type,
+			spec))
+		return false;
+	out_kind = spec.kind;
+	out_fixed_len = spec.fixed_byte_len;
+	return true;
 }
 
 static inline void *
-ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKind kind)
+ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, yaap::core::PhysicalType phys)
 {
-	switch (kind)
+	using yaap::core::PhysicalType;
+	switch (yaap::core::CanonicalBankType(phys))
 	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
-			return static_cast<void *>(chunk.int32_columns[slot_idx]);
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			return static_cast<void *>(chunk.int64_columns[slot_idx]);
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			return static_cast<void *>(chunk.double_columns[slot_idx]);
-		case ColumnDecodeKind::STRING_REF:
-			return static_cast<void *>(chunk.string_columns[slot_idx]);
+		case PhysicalType::INT8:    return static_cast<void *>(chunk.uint8_columns[slot_idx]);
+		case PhysicalType::INT16:   return static_cast<void *>(chunk.int16_columns[slot_idx]);
+		case PhysicalType::INT32:   return static_cast<void *>(chunk.int32_columns[slot_idx]);
+		case PhysicalType::UINT32:  return static_cast<void *>(chunk.uint32_columns[slot_idx]);
+		case PhysicalType::INT64:   return static_cast<void *>(chunk.int64_columns[slot_idx]);
+		case PhysicalType::INT128:  return static_cast<void *>(chunk.int128_columns[slot_idx]);
+		case PhysicalType::FLOAT32: return static_cast<void *>(chunk.float32_columns[slot_idx]);
+		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_columns[slot_idx]);
+		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_columns[slot_idx]);
 		default:
-			elog(ERROR, "pg_yaap: unsupported ColumnDecodeKind=%u in SeqScan deform binding",
-			     static_cast<unsigned>(kind));
+			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in SeqScan deform binding",
+			     static_cast<unsigned>(phys));
 	}
 }
 
@@ -280,7 +241,7 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, ColumnDecodeKin
  * source schema column index (NOT chunk_slot), and the deformer writes
  * bindings.columns_data[dst_col]. We therefore index bindings by schema
  * column index s in [0, n_columns), and route each schema column to its
- * per-storage chunk array via columns[s].chunk_slot + decode_kind.
+ * per-storage chunk array via columns[s].chunk_slot + storage_phys.
  *
  * Heads point at row 0; the deformer offsets by row_idx.
  */
@@ -304,47 +265,38 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
-		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.decode_kind);
-		bindings.columns_nulls[s] = out.nulls[slot_idx];
+		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.storage_phys);
+		bindings.columns_validity[s] = &out.validity(slot_idx);
 	}
 }
 
 static bool
 MapFilterInputToDeformKind(const FilterInputDesc &input,
                            TupleDesc tupdesc,
-                           DeformDecodeKind &out_kind)
+                           yaap::adapter::postgres::PgDeformKind &out_kind,
+                           uint16_t &out_fixed_len)
 {
+	out_fixed_len = 0;
 	if (input.attno <= 0)
 		return false;
-	switch (input.source_decode_kind)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-			out_kind = DeformDecodeKind::kBpchar1;
-			return true;
-		case ColumnDecodeKind::INT32_DATE:
-			out_kind = DeformDecodeKind::kDate32;
-			return true;
-		case ColumnDecodeKind::INT32_INT4:
-			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
-			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == INT2OID)
-				? DeformDecodeKind::kInt16
-				: DeformDecodeKind::kInt32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-			out_kind = DeformDecodeKind::kInt64;
-			return true;
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out_kind = DeformDecodeKind::kNumeric;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			out_kind = (tupdesc != nullptr && input.attno <= tupdesc->natts &&
-			            TupleDescAttr(tupdesc, input.attno - 1)->atttypid == NAMEOID)
-				? DeformDecodeKind::kName
-				: DeformDecodeKind::kStringRef;
-			return true;
-		default:
-			return false;
-	}
+
+	Form_pg_attribute attr = (tupdesc != nullptr && input.attno <= tupdesc->natts)
+		? TupleDescAttr(tupdesc, input.attno - 1)
+		: nullptr;
+	yaap::adapter::postgres::PgDeformSpec spec{};
+	if (!yaap::adapter::postgres::BuildPgDeformSpecFromAttr(
+			attr != nullptr ? static_cast<uint32_t>(attr->atttypid) : 0u,
+			attr != nullptr ? attr->attlen : 0,
+			attr != nullptr ? attr->attbyval : false,
+			attr != nullptr,
+			input.source_phys,
+			input.source_is_single_byte_char(),
+			input.source_is_decimal(),
+			spec))
+		return false;
+	out_kind = spec.kind;
+	out_fixed_len = spec.fixed_byte_len;
+	return true;
 }
 
 static bool
@@ -352,17 +304,20 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
                              const FilterInputDesc *filter_inputs,
                              uint16_t n_filter_inputs,
                              TupleDesc tupdesc,
+                             MemoryContext parent_mcxt,
                              SeqScanLocalState &local)
 {
 	if (out_schema == nullptr || out_schema->n_columns == 0 ||
 	    filter_inputs == nullptr || n_filter_inputs == 0 ||
-	    n_filter_inputs > FILTER_MAX_INPUTS)
+	    n_filter_inputs > FILTER_MAX_INPUTS ||
+	    !local.filter_eval.initialized)
 		return false;
 
 	local.single_pass_deform_program.reset();
 	local.single_pass_extra_count = 0;
 
 	bool used_slots[kDataChunkMaxSlots]{};
+	uint8_t slot_map[FILTER_MAX_INPUTS]{};
 	const uint16_t n_proj = out_schema->n_columns;
 	if (n_proj > kMaxDeformTargets)
 		return false;
@@ -370,25 +325,29 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n_proj; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		DeformDecodeKind kind;
+		yaap::adapter::postgres::PgDeformKind kind;
+		uint16_t fixed_len = 0;
 		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
-		    !MapColumnToDeformKind(col, kind))
+		    !MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
 		used_slots[col.chunk_slot] = true;
-		local.single_pass_deform_program.add_target((int) col.src_attno - 1, (int) s, kind);
+		local.single_pass_deform_program.add_target(
+			(int) col.src_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
 	}
 
 	uint16_t next_target_idx = n_proj;
 	for (uint16_t i = 0; i < n_filter_inputs; ++i)
 	{
 		const FilterInputDesc &fi = filter_inputs[i];
-		local.single_pass_filter_inputs[i] = fi;
 
 		int matched_slot = -1;
 		for (uint16_t s = 0; s < n_proj; ++s)
 		{
 			const ColumnSchema &col = out_schema->columns[s];
-			if (col.src_attno == fi.attno && col.decode_kind == fi.source_decode_kind)
+			if (col.src_attno == fi.attno &&
+				col.storage_phys == fi.source_phys &&
+				ColumnSchemaIsDecimal(col) == fi.source_is_decimal() &&
+				ColumnSchemaIsSingleByteChar(col) == fi.source_is_single_byte_char())
 			{
 				matched_slot = col.chunk_slot;
 				break;
@@ -396,7 +355,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		}
 		if (matched_slot >= 0)
 		{
-			local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(matched_slot);
+			slot_map[i] = static_cast<uint8_t>(matched_slot);
 			continue;
 		}
 
@@ -416,21 +375,53 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		if (free_slot < 0)
 			return false;
 
-		DeformDecodeKind kind;
-		if (!MapFilterInputToDeformKind(fi, tupdesc, kind))
+		yaap::adapter::postgres::PgDeformKind kind;
+		uint16_t fixed_len = 0;
+		if (!MapFilterInputToDeformKind(fi, tupdesc, kind, fixed_len))
 			return false;
 		local.single_pass_deform_program.add_target(
-			(int) fi.attno - 1, (int) next_target_idx, kind);
+			(int) fi.attno - 1, (int) next_target_idx, kind, fixed_len, static_cast<uint8_t>(free_slot));
 		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
 			SeqScanLocalState::SinglePassExtraBinding{
 				static_cast<uint8_t>(free_slot),
-				fi.source_decode_kind
+				fi.source_phys
 			};
-		local.single_pass_filter_inputs[i].dst_col = static_cast<uint8_t>(free_slot);
+		slot_map[i] = static_cast<uint8_t>(free_slot);
 		++next_target_idx;
 	}
 
 	local.single_pass_deform_program.finalize();
+
+	yaap::core::ExprProgram remapped;
+	const auto &src = local.filter_eval.local_program;
+	remapped.exprs = src.exprs;
+	remapped.steps = src.steps;
+	remapped.extra_args = src.extra_args;
+	remapped.const_bytes = src.const_bytes;
+	remapped.func_bindings = src.func_bindings;
+	remapped.host_func_blob = src.host_func_blob;
+	for (yaap::core::SerializedExprStep &step : remapped.steps)
+	{
+		const uint8_t n_inline =
+			std::min<uint8_t>(step.n_args, yaap::core::kExprStepInlineArgs);
+		for (uint8_t k = 0; k < n_inline; ++k)
+		{
+			if (step.inline_args[k].slot < n_filter_inputs)
+				step.inline_args[k].slot = slot_map[step.inline_args[k].slot];
+		}
+		Assert(step.out.slot >= ExprEvalScratchState::kScratchSlotBase);
+	}
+	for (yaap::core::StepOperand &arg : remapped.extra_args)
+	{
+		if (arg.slot < n_filter_inputs)
+			arg.slot = slot_map[arg.slot];
+	}
+	for (yaap::core::BoundExprDesc &expr : remapped.exprs)
+	{
+		if (expr.n_steps == 0 && expr.output_slot < n_filter_inputs)
+			expr.output_slot = slot_map[expr.output_slot];
+	}
+	local.single_pass_filter_eval.Init(parent_mcxt, remapped);
 	return true;
 }
 
@@ -447,8 +438,8 @@ BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
 		const auto &extra = local.single_pass_extra_bindings[i];
 		const uint16_t target_idx = base + i;
 		bindings.columns_data[target_idx] =
-			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.decode_kind);
-		bindings.columns_nulls[target_idx] = out.nulls[extra.chunk_slot];
+			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.storage_phys);
+		bindings.columns_validity[target_idx] = &out.validity(extra.chunk_slot);
 	}
 	bindings.ncolumns = static_cast<uint16_t>(base + local.single_pass_extra_count);
 }
@@ -472,12 +463,13 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		DeformDecodeKind    kind;
+		yaap::adapter::postgres::PgDeformKind kind;
+		uint16_t            fixed_len = 0;
 		if (col.src_attno <= 0)
 			return false;
-		if (!MapColumnToDeformKind(col, kind))
+		if (!MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		program.add_target((int) col.src_attno - 1, (int) s, kind);
+		program.add_target((int) col.src_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
 	}
 	program.finalize();
 	return true;
@@ -504,10 +496,11 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 		if (input.attno <= 0)
 			return false;
 
-		DeformDecodeKind kind;
-		if (!MapFilterInputToDeformKind(input, tupdesc, kind))
+		yaap::adapter::postgres::PgDeformKind kind;
+		uint16_t fixed_len = 0;
+		if (!MapFilterInputToDeformKind(input, tupdesc, kind, fixed_len))
 			return false;
-		program.add_target((int) input.attno - 1, (int) input.dst_col, kind);
+		program.add_target((int) input.attno - 1, (int) input.dst_col, kind, fixed_len, input.dst_col);
 	}
 	program.finalize();
 	return true;
@@ -641,28 +634,69 @@ BuildFilterDeformBindings(const FilterInputDesc *inputs,
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
 		const uint8_t dst = inputs[i].dst_col;
-		void *data_head = nullptr;
-		switch (inputs[i].source_decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-				data_head = static_cast<void *>(qchunk.int32_columns[dst]);
-				break;
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-				data_head = static_cast<void *>(qchunk.int64_columns[dst]);
-				break;
-			case ColumnDecodeKind::STRING_REF:
-				data_head = static_cast<void *>(qchunk.string_columns[dst]);
-				break;
-			default:
-				elog(ERROR, "pg_yaap: qual source_decode_kind=%u unsupported",
-				     static_cast<unsigned>(inputs[i].source_decode_kind));
-		}
-		bindings.columns_data[dst]  = data_head;
-		bindings.columns_nulls[dst] = qchunk.nulls[dst];
+		bindings.columns_data[dst] = ResolveChunkSlotDataHead(qchunk, dst, inputs[i].source_phys);
+		bindings.columns_validity[dst] = &qchunk.validity(dst);
 	}
+}
+
+__attribute__((noinline)) static bool
+ExtractRuntimeFilterKeySlow(HeapTupleHeader hdr,
+                            OffsetNumber offnum,
+                            Page page,
+                            BlockNumber blkno,
+                            Oid table_oid,
+                            TupleDesc scan_tupdesc,
+                            uint16_t attno,
+                            yaap::core::PhysicalType storage_phys,
+                            int64_t &key_val)
+{
+	using yaap::core::PhysicalType;
+	ItemId lpp = PageGetItemId(page, offnum);
+	HeapTupleData tuple;
+	tuple.t_data = hdr;
+	tuple.t_len = ItemIdGetLength(lpp);
+	tuple.t_tableOid = table_oid;
+	ItemPointerSet(&(tuple.t_self), blkno, offnum);
+	bool isnull = false;
+	Datum d = heap_getattr(&tuple, attno, scan_tupdesc, &isnull);
+	if (isnull)
+		return false;
+	switch (storage_phys)
+	{
+		case PhysicalType::INT64:  key_val = DatumGetInt64(d); return true;
+		case PhysicalType::INT32:  key_val = static_cast<int64_t>(DatumGetInt32(d)); return true;
+		case PhysicalType::UINT32: key_val = static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(d))); return true;
+		case PhysicalType::INT16:  key_val = static_cast<int64_t>(DatumGetInt16(d)); return true;
+		case PhysicalType::INT8:   key_val = static_cast<int64_t>(DatumGetUInt8(d)); return true;
+		default: return false;
+	}
+}
+
+template <typename KeyT>
+__attribute__((always_inline)) static inline bool
+ExtractRuntimeFilterKeyTyped(HeapTupleHeader hdr,
+                             OffsetNumber offnum,
+                             Page page,
+                             BlockNumber blkno,
+                             Oid table_oid,
+                             TupleDesc scan_tupdesc,
+                             uint16_t attno,
+                             int32_t attcacheoff,
+                             yaap::core::PhysicalType storage_phys,
+                             int64_t &key_val)
+{
+	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
+	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
+	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
+	{
+		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
+		KeyT v;
+		std::memcpy(&v, tup_base + attcacheoff, sizeof(KeyT));
+		key_val = static_cast<int64_t>(v);
+		return true;
+	}
+	return ExtractRuntimeFilterKeySlow(
+		hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, storage_phys, key_val);
 }
 
 static inline bool
@@ -674,38 +708,30 @@ ExtractRuntimeFilterKey(HeapTupleHeader hdr,
                         TupleDesc scan_tupdesc,
                         uint16_t attno,
                         int32_t attcacheoff,
-                        bool is_int64,
+                        yaap::core::PhysicalType storage_phys,
                         int64_t &key_val)
 {
-	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
-	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
-	if (likely(!has_nulls && attcacheoff >= 0 && attno <= tup_natts))
+	using yaap::core::PhysicalType;
+	switch (storage_phys)
 	{
-		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
-		if (is_int64)
-		{
-			std::memcpy(&key_val, tup_base + attcacheoff, sizeof(int64_t));
-		}
-		else
-		{
-			int32_t v32;
-			std::memcpy(&v32, tup_base + attcacheoff, sizeof(int32_t));
-			key_val = static_cast<int64_t>(v32);
-		}
-		return true;
+		case PhysicalType::INT64:
+			return ExtractRuntimeFilterKeyTyped<int64_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT32:
+			return ExtractRuntimeFilterKeyTyped<int32_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::UINT32:
+			return ExtractRuntimeFilterKeyTyped<uint32_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT16:
+			return ExtractRuntimeFilterKeyTyped<int16_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		case PhysicalType::INT8:
+			return ExtractRuntimeFilterKeyTyped<uint8_t>(
+				hdr, offnum, page, blkno, table_oid, scan_tupdesc, attno, attcacheoff, storage_phys, key_val);
+		default:
+			return false;
 	}
-	ItemId lpp = PageGetItemId(page, offnum);
-	HeapTupleData tuple;
-	tuple.t_data = hdr;
-	tuple.t_len = ItemIdGetLength(lpp);
-	tuple.t_tableOid = table_oid;
-	ItemPointerSet(&(tuple.t_self), blkno, offnum);
-	bool isnull = false;
-	Datum d = heap_getattr(&tuple, attno, scan_tupdesc, &isnull);
-	if (isnull)
-		return false;
-	key_val = is_int64 ? DatumGetInt64(d) : static_cast<int64_t>(DatumGetInt32(d));
-	return true;
 }
 
 static uint16_t
@@ -742,10 +768,6 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 		}
 	}
 
-	uint32_t word_idxs[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint64_t word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint16_t cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
-
 	for (uint8_t rfi = 0; rfi < local.n_active_runtime_filters && n > 0; ++rfi)
 	{
 		auto &af = local.active_runtime_filters[rfi];
@@ -763,62 +785,79 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 
 		if (af.decided && af.attcacheoff >= 0)
 		{
-			uint16_t out = 0;
-			if (!af.bloom_usable)
-			{
+			auto filter_decided = [&](auto key_tag) {
+				using KeyT = decltype(key_tag);
+				uint16_t out = 0;
+				if (!af.bloom_usable)
+				{
+					for (uint16_t i = 0; i < n; ++i)
+					{
+						HeapTupleHeader hdr = hdrs[i];
+						const OffsetNumber offnum = offnums[i];
+						int64_t key_val = 0;
+						if (!ExtractRuntimeFilterKeyTyped<KeyT>(hdr, offnum, page, blkno, table_oid,
+								local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
+							continue;
+						if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
+						{
+							hdrs[out] = hdr;
+							offnums[out] = offnum;
+							++out;
+						}
+					}
+					n = out;
+					return;
+				}
+
+				uint16_t m = 0;
+				uint32_t *__restrict w_idxs = local.rf_word_idxs;
+				uint64_t *__restrict w_masks = local.rf_word_masks;
+				uint16_t *__restrict c_pos = local.rf_cand_pos;
 				for (uint16_t i = 0; i < n; ++i)
 				{
-					HeapTupleHeader hdr = hdrs[i];
-					const OffsetNumber offnum = offnums[i];
 					int64_t key_val = 0;
-					if (!ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
-							local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
+					if (!ExtractRuntimeFilterKeyTyped<KeyT>(hdrs[i], offnums[i], page, blkno, table_oid,
+							local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val))
 						continue;
-					if (!af.has_minmax || (key_val >= af.min_val && key_val <= af.max_val))
+					if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
+						continue;
+					const uint64_t h = RuntimeFilterHashKey(key_val);
+					w_idxs[m] = static_cast<uint32_t>(h >> 32) & af.word_mask;
+					w_masks[m] = RuntimeFilterWordMask(h);
+					c_pos[m] = i;
+					++m;
+				}
+
+				constexpr uint16_t kPrefetchDist = 8;
+				const uint16_t pre = std::min(kPrefetchDist, m);
+				for (uint16_t p = 0; p < pre; ++p)
+					__builtin_prefetch(&af.words[w_idxs[p]], 0, 0);
+				for (uint16_t k = 0; k < m; ++k)
+				{
+					if (k + kPrefetchDist < m)
+						__builtin_prefetch(&af.words[w_idxs[k + kPrefetchDist]], 0, 0);
+					const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[w_idxs[k]]);
+					if ((word & w_masks[k]) == w_masks[k])
 					{
-						hdrs[out] = hdr;
-						offnums[out] = offnum;
+						const uint16_t pos = c_pos[k];
+						hdrs[out] = hdrs[pos];
+						offnums[out] = offnums[pos];
 						++out;
 					}
 				}
 				n = out;
-				continue;
-			}
+			};
 
-			uint16_t m = 0;
-			for (uint16_t i = 0; i < n; ++i)
+			using yaap::core::PhysicalType;
+			switch (af.storage_phys)
 			{
-				int64_t key_val = 0;
-				if (!ExtractRuntimeFilterKey(hdrs[i], offnums[i], page, blkno, table_oid,
-						local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val))
-					continue;
-				if (af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
-					continue;
-				const uint64_t h = RuntimeFilterHashKey(key_val);
-				word_idxs[m] = static_cast<uint32_t>(h >> 32) & af.word_mask;
-				word_masks[m] = RuntimeFilterWordMask(h);
-				cand_pos[m] = i;
-				++m;
+				case PhysicalType::INT64:  filter_decided(int64_t{});  break;
+				case PhysicalType::INT32:  filter_decided(int32_t{});  break;
+				case PhysicalType::UINT32: filter_decided(uint32_t{}); break;
+				case PhysicalType::INT16:  filter_decided(int16_t{});  break;
+				case PhysicalType::INT8:   filter_decided(uint8_t{});  break;
+				default: n = 0; break;
 			}
-
-			constexpr uint16_t kPrefetchDist = 8;
-			const uint16_t pre = std::min(kPrefetchDist, m);
-			for (uint16_t p = 0; p < pre; ++p)
-				__builtin_prefetch(&af.words[word_idxs[p]], 0, 0);
-			for (uint16_t k = 0; k < m; ++k)
-			{
-				if (k + kPrefetchDist < m)
-					__builtin_prefetch(&af.words[word_idxs[k + kPrefetchDist]], 0, 0);
-				const uint64_t word = *reinterpret_cast<const uint64_t *>(&af.words[word_idxs[k]]);
-				if ((word & word_masks[k]) == word_masks[k])
-				{
-					const uint16_t pos = cand_pos[k];
-					hdrs[out] = hdrs[pos];
-					offnums[out] = offnums[pos];
-					++out;
-				}
-			}
-			n = out;
 			continue;
 		}
 
@@ -829,7 +868,7 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 			const OffsetNumber offnum = offnums[i];
 			int64_t key_val = 0;
 			bool passed = ExtractRuntimeFilterKey(hdr, offnum, page, blkno, table_oid,
-				local.scan_tupdesc, af.attno, af.attcacheoff, af.is_int64, key_val);
+				local.scan_tupdesc, af.attno, af.attcacheoff, af.storage_phys, key_val);
 			if (passed && af.has_minmax && (key_val < af.min_val || key_val > af.max_val))
 				passed = false;
 			if (passed && af.bloom_usable)
@@ -982,20 +1021,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		if (local.out_schema_cache == nullptr)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan output_schema_dp not published");
 		local.filter_inputs_cache = ResolveFilterInputs(global.dsa, filter_inputs_dp_);
-		local.filter_exprs_cache = ResolveFilterExprs(global.dsa, filter_exprs_dp_);
-		local.filter_steps_cache = ResolveFilterSteps(global.dsa, filter_steps_dp_);
-		local.filter_string_consts_cache = DsaPointerIsValid(filter_string_consts_dp_)
-			? static_cast<const char *>(dsa_get_address(global.dsa, filter_string_consts_dp_))
-			: nullptr;
 		if (n_filter_inputs_ > 0 && local.filter_inputs_cache == nullptr)
 			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_inputs_dp not published");
-		if (n_filter_exprs_ > 0 && local.filter_exprs_cache == nullptr)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_exprs_dp not published");
-		if (n_filter_steps_ > 0 && local.filter_steps_cache == nullptr)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_steps_dp not published");
-		if (filter_bool_regs_ > FILTER_MAX_BOOL_REGS)
-			elog(ERROR, "pg_yaap: PhysicalSeqScan filter bool register overflow (%u)",
-			     static_cast<unsigned>(filter_bool_regs_));
 		local.n_active_runtime_filters = 0;
 		local.all_runtime_filters_disabled = false;
 		local.runtime_filter_empty_shortcircuit = false;
@@ -1022,11 +1049,21 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			Form_pg_attribute attr = TupleDescAttr(local.scan_tupdesc, rf_desc.attno - 1);
 			if (attr->attisdropped)
 				continue;
+			const auto rf_bank = yaap::core::CanonicalBankType(rf_desc.storage_phys);
+			int16 expected_len = 0;
+			switch (rf_bank)
+			{
+				case yaap::core::PhysicalType::INT64:  expected_len = 8; break;
+				case yaap::core::PhysicalType::INT32:
+				case yaap::core::PhysicalType::UINT32: expected_len = 4; break;
+				case yaap::core::PhysicalType::INT16:  expected_len = 2; break;
+				case yaap::core::PhysicalType::INT8:   expected_len = 1; break;
+				default: continue;
+			}
 			CompactAttribute *cattr = TupleDescCompactAttr(local.scan_tupdesc, rf_desc.attno - 1);
 			auto &af = local.active_runtime_filters[local.n_active_runtime_filters++];
 			af.attno = rf_desc.attno;
-			af.is_int64 = (rf_desc.decode_kind == ColumnDecodeKind::INT64_INT8);
-			const int16 expected_len = af.is_int64 ? 8 : 4;
+			af.storage_phys = rf_bank;
 			int32_t computed_off = -1;
 			if (cattr->attbyval && cattr->attlen == expected_len)
 			{
@@ -1069,11 +1106,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 
 	SchemaDescriptor *out_schema = local.out_schema_cache;
 	FilterInputDesc *filter_inputs = local.filter_inputs_cache;
-	FilterExprDesc *filter_exprs = local.filter_exprs_cache;
-	FilterStep *filter_steps = local.filter_steps_cache;
-	const char *filter_string_consts = local.filter_string_consts_cache;
-
-	(void) ctx;
+	MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
 
 	/*
 	 * First-call deformer build. Why here (not in GetLocalSourceState):
@@ -1087,7 +1120,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	 */
 	if (!local.deform_programs_built)
 	{
-		const bool has_filter_tape = (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 && n_filter_steps_ > 0);
+		const bool has_filter_tape = (filter_program_desc_.n_exprs > 0);
 		if (out_schema->n_columns > 0 && BuildProjDeformProgramFromSchema(out_schema, local.proj_deform_program))
 		{
 			local.proj_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
@@ -1113,16 +1146,22 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		 * LLVM functions and ultra-selective projections skip JIT. */
 		if (has_filter_tape)
 		{
-			if (!BuildFilterDeformProgram(filter_inputs,
-					n_filter_inputs_,
-					local.scan_tupdesc,
-					local.filter_deform_program))
-				ereport(ERROR,
-				        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+			const yaap::core::ExprProgram prog =
+				DeserializeExprProgram(global.dsa, filter_program_desc_);
+			local.filter_eval.Init(parent_mcxt, prog);
 			local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
 				new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
-			local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
-								    &local.filter_deform_program);
+			if (n_filter_inputs_ > 0)
+			{
+				if (!BuildFilterDeformProgram(filter_inputs,
+						n_filter_inputs_,
+						local.scan_tupdesc,
+						local.filter_deform_program))
+					ereport(ERROR,
+					        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+				local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
+									    &local.filter_deform_program);
+			}
 		}
 		local.deform_programs_built = true;
 	}
@@ -1130,10 +1169,11 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 	/* Pre-build filter bindings once per GetData call (heads point at row 0 of
 	 * the persistent filter_chunk; the deformer always writes there). */
 	DeformBindings filter_bindings;
-	const bool has_filter = (n_filter_inputs_ > 0 && n_filter_exprs_ > 0 &&
-				      n_filter_steps_ > 0 && local.filter_deformer != nullptr &&
-				      local.filter_chunk != nullptr);
-	if (has_filter)
+	const bool has_filter = (filter_program_desc_.n_exprs > 0 &&
+				      local.filter_eval.initialized &&
+				      local.filter_chunk != nullptr &&
+				      (n_filter_inputs_ == 0 || local.filter_deformer != nullptr));
+	if (has_filter && n_filter_inputs_ > 0)
 		BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, *local.filter_chunk, filter_bindings);
 	DeformBindings proj_bindings;
 	BuildDeformBindings(out_schema, out, proj_bindings);
@@ -1221,18 +1261,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				break;
 
 			uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
-			const uint16_t surviving_n = EvalFilterProgramVectorized(
-				local.single_pass_filter_inputs,
-				n_filter_inputs_,
-				FilterInputSlotMode::SCRATCH_INPUT_INDEX,
-				filter_exprs,
-				n_filter_exprs_,
-				filter_steps,
-				n_filter_steps_,
-				filter_string_consts,
-				out,
-				local.filter_eval_ws,
-				surviving_ids);
+			const uint16_t surviving_n = EvalExprProgramSelect(
+				ctx, out, local.single_pass_filter_eval, surviving_ids);
 			if (surviving_n == 0)
 			{
 				out.reset_lightweight();
@@ -1336,23 +1366,16 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
 				 * 3) Deform projected columns strictly for surviving tuples */
 				local.filter_chunk->reset_lightweight();
-				local.filter_deformer->deform_tuple_headers_batch(
-					cand_hdrs, cand_n, 0, filter_bindings);
+				if (n_filter_inputs_ > 0)
+					local.filter_deformer->deform_tuple_headers_batch(
+						cand_hdrs, cand_n, 0, filter_bindings);
+				else
+					local.filter_chunk->has_selection = false;
 				local.filter_chunk->count = cand_n;
 
 				uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
-				const uint16_t surviving_n = EvalFilterProgramVectorized(
-					filter_inputs,
-					n_filter_inputs_,
-					FilterInputSlotMode::SCRATCH_INPUT_INDEX,
-					filter_exprs,
-					n_filter_exprs_,
-					filter_steps,
-					n_filter_steps_,
-					filter_string_consts,
-					*local.filter_chunk,
-					local.filter_eval_ws,
-					surviving_ids);
+				const uint16_t surviving_n = EvalExprProgramSelect(
+					ctx, *local.filter_chunk, local.filter_eval, surviving_ids);
 
 				local.adaptive_eval_rows += cand_n;
 				local.adaptive_pass_rows += surviving_n;
@@ -1360,10 +1383,11 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				{
 					local.adaptive_decision_made = true;
 					if (!zero_col_output && local.proj_deformer != nullptr &&
+					    n_filter_inputs_ > 0 &&
 					    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
 					    static_cast<uint64_t>(local.adaptive_eval_rows) * 60ull &&
 					    BuildSinglePassDeformProgram(
-					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, local))
+					        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, parent_mcxt, local))
 					{
 						local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
 							local.scan_tupdesc, &local.single_pass_deform_program);
@@ -1380,15 +1404,18 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					}
 					else
 					{
-						TryAttachSeqScanJitDeformer(ctx,
-						                            global,
-						                            local.scan_tupdesc,
-						                            local.filter_deform_program,
-						                            *local.filter_deformer,
-						                            local.filter_jit_func,
-						                            local.filter_jit_batch_func,
-						                            local.filter_jit_context,
-						                            "filter");
+						if (local.filter_deformer != nullptr)
+						{
+							TryAttachSeqScanJitDeformer(ctx,
+							                            global,
+							                            local.scan_tupdesc,
+							                            local.filter_deform_program,
+							                            *local.filter_deformer,
+							                            local.filter_jit_func,
+							                            local.filter_jit_batch_func,
+							                            local.filter_jit_context,
+							                            "filter");
+						}
 						if (!zero_col_output && local.proj_deformer != nullptr &&
 						    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
 						    static_cast<uint64_t>(local.adaptive_eval_rows) * 2ull)

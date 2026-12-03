@@ -1,3 +1,6 @@
+#include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "adapter/postgres/types/pg_numeric_layout.h"
+#include "adapter/postgres/types/type_binder.hpp"
 #include "parallel/pipeline/translator_internal.hpp"
 #include "core/data_chunk.hpp"
 
@@ -6,11 +9,9 @@
 extern "C" {
 #include "access/relation.h"
 #include "access/tupdesc.h"
-#include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "storage/lockdefs.h"
 #include "utils/rel.h"
-#include "utils/fmgroids.h"
 #include "utils/numeric.h"
 
 extern bool pg_yaap_trace_hooks;
@@ -22,12 +23,10 @@ namespace pg_yaap {
 namespace pipeline {
 namespace translator_detail {
 
-static constexpr int32 kNumericTypmodVarHdrSz = 4;
-
 static int32
 MakeNumericTypmod(int precision, int scale)
 {
-	return ((precision << 16) | (scale & 0x7ff)) + kNumericTypmodVarHdrSz;
+	return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
 }
 
 Expr *
@@ -100,37 +99,32 @@ LookupRawColumn(const ColumnRef &ref,
 int16_t
 ExtractNumericTypmodScale(int32 typmod)
 {
-	if (typmod < VARHDRSZ)
-		return 0;
-	return static_cast<int16_t>((((typmod - VARHDRSZ) & 0x7ff) ^ 1024) - 1024);
+	return static_cast<int16_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(typmod));
 }
 
 bool
 ColumnNumericScale(const ColumnSchema &col, int8_t &out)
 {
-	switch (col.decode_kind)
+	if (ColumnSchemaIsDecimal(col))
 	{
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out = col.typmod >= VARHDRSZ ? static_cast<int8_t>(ExtractNumericTypmodScale(col.typmod)) : 2;
+		if (col.logical_type.IsValid() &&
+			col.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+		{
+			out = col.logical_type.scale;
 			return true;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT32_INT4:
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-		case ColumnDecodeKind::STRING_REF:
-			out = 0;
-			return true;
-		case ColumnDecodeKind::NONE:
-			return false;
+		}
+		out = static_cast<int8_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(col.typmod));
+		return true;
 	}
-	return false;
+	out = 0;
+	return true;
 }
 
 bool
 ScaleNumericConstDatumToInt64(Const *c, int8_t &out_scale, int64_t &out_value)
 {
-	if (c == nullptr || c->constisnull || c->consttype != NUMERICOID)
+	if (c == nullptr || c->constisnull ||
+		!yaap::adapter::postgres::PgEdgeCodec::IsPgNumericOid(c->consttype))
 		return false;
 	out_scale = static_cast<int8_t>(ExtractNumericTypmodScale(c->consttypmod));
 	int64_t factor = 1;
@@ -145,7 +139,9 @@ ScaleNumericConstDatumToInt64(Const *c, int8_t &out_scale, int64_t &out_value)
 bool
 ScaleNumericConstDatumToTargetScale(Const *c, int8_t target_scale, int64_t &out_value)
 {
-	if (c == nullptr || c->constisnull || c->consttype != NUMERICOID || target_scale < 0)
+	if (c == nullptr || c->constisnull ||
+		!yaap::adapter::postgres::PgEdgeCodec::IsPgNumericOid(c->consttype) ||
+		target_scale < 0)
 		return false;
 	if (TryFastNumericToScaledInt64(c->constvalue, target_scale, &out_value))
 		return true;
@@ -159,97 +155,83 @@ ScaleNumericConstDatumToTargetScale(Const *c, int8_t target_scale, int64_t &out_
 }
 
 bool
-MapProjectedExprSchema(Oid type_oid,
-		       int32 typmod,
-		       int8_t numeric_scale,
-		       uint8_t slot,
-		       ColumnSchema &out)
+MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
+			     const yaap::core::TypeRegistry &reg,
+			     uint8_t slot,
+			     int16_t src_attno,
+			     ColumnSchema &out)
 {
+	using yaap::adapter::postgres::BuildColumnCodecSpec;
+	using yaap::adapter::postgres::PgCodecKind;
+	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::LogicalType;
+	using yaap::core::LogicalTypeId;
+	using yaap::core::PhysicalType;
+	using yaap::core::PhysicalTypeUsesStringBank;
+
+	if (!type.IsValid() || slot >= kDataChunkMaxSlots)
+		return false;
+
 	ColumnSchema cs{};
-	cs.type_oid = type_oid;
-	cs.typmod = typmod;
-	cs.chunk_slot = slot;
-	cs.src_attno = 0;
-	cs._pad0 = 0;
-	switch (type_oid)
+	cs.logical_type = type;
+	cs.codec = BuildColumnCodecSpec(type, reg);
+	if (type.id != LogicalTypeId::UNTYPED_NULL && cs.codec.kind == PgCodecKind::kNone)
+		return false;
+	if (type.id == LogicalTypeId::UNTYPED_NULL && cs.codec.pg_type_oid == 0)
+		cs.codec.pg_type_oid = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar());
+
+	cs.type_oid = static_cast<Oid>(cs.codec.pg_type_oid);
+	cs.typmod = cs.codec.pg_typmod;
+	if (type.id == LogicalTypeId::DECIMAL)
 	{
-		case BOOLOID:
-			cs.typmod = -1;
-			cs.typlen = 1;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			break;
-		case INT8OID:
-		case TIMESTAMPOID:
-			cs.typmod = -1;
-			cs.typlen = 8;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			break;
-		case FLOAT8OID:
-			cs.typmod = -1;
-			cs.typlen = 8;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
-			break;
-		case DATEOID:
-			cs.typmod = -1;
-			cs.typlen = 4;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			break;
-		case INT2OID:
-			cs.typmod = -1;
-			cs.typlen = 2;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			break;
-		case INT4OID:
-			cs.typmod = -1;
-			cs.typlen = 4;
-			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			break;
-		case NUMERICOID:
-		{
-			const int32_t in_prec = (typmod >= VARHDRSZ)
-				? (((typmod - VARHDRSZ) >> 16) & 0xFFFF)
-				: 0;
-			/* Preserve wide128 precision when already >18, or promote high-scale
-			 * numeric expressions (e.g. 1.3 * AVG(...) at scale 12..13) where
-			 * int64_t overflows at small integer magnitudes. */
-			const int32_t out_prec = (in_prec > 18 || numeric_scale > 6) ? 38 : 18;
-			cs.typmod = MakeNumericTypmod(out_prec, numeric_scale);
-			cs.typlen = -1;
-			cs.typbyval = false;
-			cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
-			break;
-		}
-		case BPCHAROID:
-		case NAMEOID:
-		case TEXTOID:
-		case VARCHAROID:
-			cs.typlen = -1;
-			cs.typbyval = false;
-			cs.decode_kind = ColumnDecodeKind::STRING_REF;
-			break;
-		default:
-			return false;
+		cs.typlen = -1;
+		cs.typbyval = false;
 	}
+	else if (PhysicalTypeUsesStringBank(type.physical_type) && !type.IsSingleByteChar())
+	{
+		cs.typlen = (cs.codec.fixed_len > 0) ? static_cast<int16_t>(cs.codec.fixed_len) : -1;
+		cs.typbyval = false;
+	}
+	else
+	{
+		cs.typlen = (cs.codec.byval_len > 0) ? static_cast<int16_t>(cs.codec.byval_len) : -1;
+		cs.typbyval = (cs.codec.byval_len > 0);
+	}
+	cs.chunk_slot = slot;
+	cs.src_attno = src_attno;
+	cs.storage_phys = type.StoragePhysicalType();
+	cs.schema_flags = kColumnSchemaFlagNone;
+	if ((cs.storage_phys == PhysicalType::INT64 ||
+		 cs.storage_phys == PhysicalType::INT128) &&
+		type.id == LogicalTypeId::DECIMAL)
+		cs.schema_flags |= kColumnSchemaFlagDecimal;
+	if (cs.storage_phys == PhysicalType::INT8 && type.IsSingleByteChar())
+		cs.schema_flags |= kColumnSchemaFlagSingleByteChar;
 	out = cs;
 	return true;
 }
 
-static bool
-UseInt32CharDecodeForColumn(Oid type_oid, int32 typmod)
+bool
+MapProjectedExprSchema(const yaap::core::LogicalType &type,
+		       const yaap::core::TypeRegistry &reg,
+		       uint8_t slot,
+		       ColumnSchema &out)
 {
-	if (type_oid == CHAROID)
+	yaap::core::LogicalType effective = type;
+	if (effective.id == yaap::core::LogicalTypeId::DECIMAL)
+	{
+		const uint8_t out_prec =
+			(effective.precision > 18 || effective.physical_type == yaap::core::PhysicalType::INT128) ? 38 : 18;
+		effective.precision = out_prec;
+		effective.physical_type =
+			(out_prec > 18) ? yaap::core::PhysicalType::INT128 : yaap::core::PhysicalType::INT64;
+		if (!MapLogicalTypeToColumnSchema(effective, reg, slot, 0, out))
+			return false;
+		out.typmod = MakeNumericTypmod(out_prec, effective.scale);
+		out.codec.pg_typmod = out.typmod;
 		return true;
-	if (type_oid != BPCHAROID)
-		return false;
-	if (typmod < VARHDRSZ)
-		return false;
-	return (typmod - VARHDRSZ) == 1;
+	}
+	return MapLogicalTypeToColumnSchema(effective, reg, slot, 0, out);
 }
 
 bool
@@ -258,6 +240,9 @@ TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<ColumnSchema> &input_columns,
 			     uint32_t &out_capacity)
 {
+	using yaap::adapter::postgres::PgEdgeCodec;
+	constexpr uint32_t kPerfectHashRadix = 257u; /* 0..255 byte values + 256 NULL code */
+	constexpr uint32_t kPerfectHashMaxCapacity = kPerfectHashRadix * kPerfectHashRadix;
 	if (group_cols.empty())
 		return false;
 	uint32_t capacity = 1;
@@ -266,21 +251,54 @@ TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 		const ColumnSchema *col = nullptr;
 		if (!LookupRawColumn(group_col, input_cols, input_columns, col))
 			return false;
-		if (col->decode_kind != ColumnDecodeKind::INT32_CHAR ||
-			(col->type_oid != BPCHAROID && col->type_oid != CHAROID) ||
-			capacity > 65536u / 256u)
+		if (!ColumnSchemaIsSingleByteChar(*col) ||
+			(!col->logical_type.IsSingleByteChar() &&
+			 !PgEdgeCodec::IsPgBpcharOid(col->type_oid) &&
+			 !PgEdgeCodec::IsPgCharOid(col->type_oid)) ||
+			capacity > kPerfectHashMaxCapacity / kPerfectHashRadix)
 			return false;
-		capacity *= 256u;
+		capacity *= kPerfectHashRadix;
 	}
 	out_capacity = capacity;
-	return capacity > 0 && capacity <= 65536u;
+	return capacity > 0 && capacity <= kPerfectHashMaxCapacity;
+}
+
+bool
+BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &table_col_types,
+				    const yaap::core::TypeRegistry &reg,
+				    const std::vector<ColumnRef> &cols,
+				    Index expected_varno,
+				    std::vector<ColumnSchema> &out)
+{
+	out.clear();
+	out.reserve(cols.size());
+	uint8_t next_slot = 0;
+	for (const ColumnRef &ref : cols)
+	{
+		const AttrNumber attno = ref.attno;
+		if ((expected_varno != 0 && ref.varno != expected_varno) ||
+			attno <= 0 ||
+			static_cast<size_t>(attno) > table_col_types.size())
+			return false;
+		ColumnSchema cs{};
+		if (!MapLogicalTypeToColumnSchema(
+				table_col_types[static_cast<size_t>(attno - 1)].logical_type,
+				reg,
+				next_slot++,
+				attno,
+				cs))
+			return false;
+		out.push_back(cs);
+	}
+	return true;
 }
 
 bool
 BuildOrderedSeqScanColumns(Oid relid,
 			       const std::vector<ColumnRef> &cols,
 			       Index expected_varno,
-			       std::vector<ColumnSchema> &out)
+			       std::vector<ColumnSchema> &out,
+			       yaap::core::TypeRegistry *reg)
 {
 	uint8_t next_int32_slot = 0;
 	uint8_t next_int64_slot = 0;
@@ -291,44 +309,36 @@ BuildOrderedSeqScanColumns(Oid relid,
 		out,
 		next_int32_slot,
 		next_int64_slot,
-		next_double_slot);
+		next_double_slot,
+		reg);
 }
 
-static bool
-ColumnDecodeKindToTdc(ColumnDecodeKind dk, TdcColumnKind &out)
+static uint8_t
+ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 {
-	switch (dk)
-	{
-		case ColumnDecodeKind::INT32_CHAR:
-		case ColumnDecodeKind::INT32_DATE:
-		case ColumnDecodeKind::INT32_INT4:
-			out = TdcColumnKind::INT32;
-			return true;
-		case ColumnDecodeKind::INT64_INT8:
-		case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			out = TdcColumnKind::INT64;
-			return true;
-		case ColumnDecodeKind::DOUBLE_FLOAT8:
-			out = TdcColumnKind::DOUBLE;
-			return true;
-		case ColumnDecodeKind::STRING_REF:
-			out = TdcColumnKind::STRING_REF;
-			return true;
-		case ColumnDecodeKind::NONE:
-			return false;
-	}
-	return false;
+	using yaap::adapter::postgres::PgEdgeCodec;
+	uint8_t flags = kTdcColFlagNone;
+	if (cs.logical_type.TrimsTrailingSpaces() ||
+		PgEdgeCodec::IsPgBpcharOid(cs.type_oid))
+		flags |= kTdcColFlagTrimsTrailingSpaces;
+	if (ColumnSchemaIsSingleByteChar(cs) ||
+		PgEdgeCodec::IsPgSingleByteCharType(cs.type_oid, cs.typmod))
+		flags |= kTdcColFlagIsSingleByteChar;
+	if (ColumnSchemaIsDecimal(cs) ||
+		PgEdgeCodec::IsPgNumericOid(cs.type_oid))
+		flags |= kTdcColFlagIsDecimal;
+	return flags;
 }
 
 static bool
 ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out)
 {
-	if (ColumnSchemaIsWideNumeric(cs))
-	{
-		out = TdcColumnKind::INT128;
-		return true;
-	}
-	return ColumnDecodeKindToTdc(cs.decode_kind, out);
+	const yaap::core::PhysicalType eff_phys =
+		ColumnSchemaIsWideNumeric(cs) ? yaap::core::PhysicalType::INT128 : cs.storage_phys;
+	if (eff_phys == yaap::core::PhysicalType::INVALID)
+		return false;
+	out = PhysicalTypeToTdcKind(eff_phys);
+	return true;
 }
 
 dsa_pointer
@@ -361,7 +371,8 @@ BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout 
 		int8_t numeric_scale = 0;
 		if (!ColumnSchemaToTdc(cs, tdc_kind) || !ColumnNumericScale(cs, numeric_scale))
 			return false;
-		(void) TupleDataLayoutAppendColumn(&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale);
+		(void) TupleDataLayoutAppendColumn(
+			&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale, ColumnSchemaToTdcFlags(cs));
 	}
 	TupleDataLayoutSeal(&out);
 	TupleDataLayoutEnableValidity(&out);
@@ -408,20 +419,19 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 	{
 		if (mark_output_ref != nullptr && ref == *mark_output_ref)
 		{
+			yaap::core::TypeRegistry empty_reg;
 			ColumnSchema mark_col{};
-			mark_col.type_oid = BOOLOID;
-			mark_col.typmod = -1;
-			mark_col.typlen = 1;
-			mark_col.typbyval = true;
-			mark_col.chunk_slot = next_output_slot++;
-			mark_col.src_attno = 0;
-			mark_col.decode_kind = ColumnDecodeKind::INT32_INT4;
-			if (mark_col.chunk_slot >= kDataChunkMaxSlots)
+			if (!MapLogicalTypeToColumnSchema(
+					yaap::core::LogicalType::Boolean(),
+					empty_reg,
+					next_output_slot++,
+					0,
+					mark_col))
 				return false;
 			out_schema.push_back(mark_col);
 			out_mappings.push_back(HashJoinOutputColumnDesc{
-				HashJoinOutputSide::MARK, 0, ColumnDecodeKind::INT32_INT4,
-				mark_col.chunk_slot});
+				HashJoinOutputSide::MARK, 0, yaap::core::PhysicalType::INT8,
+				mark_col.chunk_slot, kHashJoinOutFlagValid});
 			continue;
 		}
 		const ColumnSchema *src = nullptr;
@@ -443,34 +453,16 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 		}
 
 		ColumnSchema out_col = *src;
-		switch (src->decode_kind)
-		{
-			case ColumnDecodeKind::INT32_CHAR:
-			case ColumnDecodeKind::INT32_DATE:
-			case ColumnDecodeKind::INT32_INT4:
-			case ColumnDecodeKind::INT64_INT8:
-			case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-			case ColumnDecodeKind::DOUBLE_FLOAT8:
-			case ColumnDecodeKind::STRING_REF:
-				out_col.chunk_slot = next_output_slot++;
-				break;
-			case ColumnDecodeKind::NONE:
-				if (pg_yaap_trace_hooks)
-					elog(LOG,
-						 "pg_yaap: hash join output mapping unsupported decode NONE ref=(%u,%d)",
-						 ref.varno,
-						 ref.attno);
-				return false;
-		}
+		out_col.chunk_slot = next_output_slot++;
 		if (out_col.chunk_slot >= kDataChunkMaxSlots)
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG,
-					 "pg_yaap: hash join output mapping slot overflow ref=(%u,%d) slot=%u decode=%d",
+					 "pg_yaap: hash join output mapping slot overflow ref=(%u,%d) slot=%u phys=%u",
 					 ref.varno,
 					 ref.attno,
 					 out_col.chunk_slot,
-					 static_cast<int>(src->decode_kind));
+					 static_cast<unsigned>(src->storage_phys));
 			return false;
 		}
 		out_col.src_attno = 0;
@@ -479,8 +471,10 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 		HashJoinOutputColumnDesc mapping{};
 		mapping.side = side;
 		mapping.input_chunk_slot = src->chunk_slot;
-		mapping.decode_kind = src->decode_kind;
+		mapping.storage_phys = src->storage_phys;
 		mapping.output_chunk_slot = out_col.chunk_slot;
+		mapping.flags = static_cast<uint8_t>(
+			kHashJoinOutFlagValid | (ColumnSchemaIsDecimal(*src) ? kHashJoinOutFlagDecimal : 0));
 		out_mappings.push_back(mapping);
 	}
 
@@ -494,7 +488,10 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<AggFuncDesc> &agg_funcs,
 			     const std::vector<TdcAggKind> &agg_kinds,
 			     const std::vector<int16_t> &agg_numeric_scales,
-			     TupleDataLayout &out)
+			     TupleDataLayout &out,
+			     const std::vector<uint16_t> *agg_state_widths,
+			     const std::vector<uint16_t> *agg_state_aligns,
+			     const std::vector<uint64_t> *agg_hashes)
 {
 	TupleDataLayoutInit(&out);
 	for (const ColumnRef &group_col : group_cols)
@@ -525,17 +522,29 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 		int8_t numeric_scale = 0;
 		if (!ColumnSchemaToTdc(cs, tdc_kind) || !ColumnNumericScale(cs, numeric_scale))
 			return false;
-		(void) TupleDataLayoutAppendColumn(&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale);
+		(void) TupleDataLayoutAppendColumn(
+			&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale, ColumnSchemaToTdcFlags(cs));
 	}
 	if (agg_funcs.size() != agg_kinds.size() || agg_funcs.size() != agg_numeric_scales.size())
 		return false;
 	for (size_t i = 0; i < agg_funcs.size(); ++i)
 	{
+		const uint16_t custom_w = (agg_state_widths != nullptr && i < agg_state_widths->size())
+			? (*agg_state_widths)[i] : 0;
+		const uint16_t custom_al = (agg_state_aligns != nullptr && i < agg_state_aligns->size())
+			? (*agg_state_aligns)[i] : 8;
+		const uint64_t agg_h = (agg_hashes != nullptr && i < agg_hashes->size())
+			? (*agg_hashes)[i] : 0;
 		(void) TupleDataLayoutAppendAggregate(&out,
 			agg_kinds[i],
 			agg_funcs[i].input_col_idx,
 			agg_funcs[i].agg_oid,
-			agg_numeric_scales[i]);
+			agg_numeric_scales[i],
+			yaap::core::PhysicalType::INT64,
+			yaap::core::PhysicalType::INT64,
+			custom_w,
+			custom_al,
+			agg_h);
 	}
 	TupleDataLayoutSeal(&out);
 	TupleDataLayoutEnableValidity(&out);
@@ -549,46 +558,57 @@ AppendAggOutputColumn(TdcAggKind kind,
 			    ColumnSchema &out_schema_col,
 			    TupleDataLayout &out_layout)
 {
+	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::core::LogicalType;
+	using yaap::core::PhysicalType;
+	yaap::core::TypeRegistry empty_reg;
 	ColumnSchema cs{};
 	cs.chunk_slot = static_cast<uint8_t>(payload_slot);
 	cs.src_attno = 0;
-	cs._pad0 = 0;
+	cs.schema_flags = kColumnSchemaFlagNone;
 	switch (kind)
 	{
 		case TdcAggKind::COUNT_STAR:
 		case TdcAggKind::COUNT_NONNULL:
 		case TdcAggKind::COUNT_DISTINCT_NONNULL:
 		case TdcAggKind::SUM_INT64:
-			cs.type_oid = INT8OID;
+			cs.logical_type = LogicalType::Bigint();
+			cs.type_oid = PgEdgeCodec::PgTypeOidForLogicalType(cs.logical_type);
 			cs.typmod = -1;
 			cs.typlen = 8;
 			cs.typbyval = true;
-			cs.decode_kind = ColumnDecodeKind::INT64_INT8;
+			cs.storage_phys = PhysicalType::INT64;
 			break;
 		case TdcAggKind::SUM_NUMERIC:
-			cs.type_oid = NUMERICOID;
+			cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(numeric_scale));
+			cs.type_oid = PgEdgeCodec::PgTypeOidForLogicalType(cs.logical_type);
 			cs.typmod = MakeNumericTypmod(38, numeric_scale);
 			cs.typlen = -1;
 			cs.typbyval = false;
-			cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
+			cs.storage_phys = PhysicalType::INT128;
+			cs.schema_flags |= kColumnSchemaFlagDecimal;
 			break;
 		case TdcAggKind::AVG_NUMERIC:
 		case TdcAggKind::STDDEV_SAMP:
-			cs.type_oid = NUMERICOID;
+			cs.logical_type = LogicalType::Decimal(38, static_cast<int8_t>(numeric_scale));
+			cs.type_oid = PgEdgeCodec::PgTypeOidForLogicalType(cs.logical_type);
 			cs.typmod = -1;
 			cs.typlen = -1;
 			cs.typbyval = false;
-			cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
+			cs.storage_phys = PhysicalType::INT128;
+			cs.schema_flags |= kColumnSchemaFlagDecimal;
 			break;
 		default:
 			return false;
 	}
+	cs.codec = yaap::adapter::postgres::BuildColumnCodecSpec(cs.logical_type, empty_reg);
 	out_schema_col = cs;
 	(void) TupleDataLayoutAppendColumn(&out_layout,
-		kind == TdcAggKind::SUM_NUMERIC ? TdcColumnKind::INT128 : TdcColumnKind::INT64,
+		PhysicalTypeToTdcKind(cs.storage_phys),
 		payload_slot,
 		cs.type_oid,
-		numeric_scale);
+		numeric_scale,
+		ColumnSchemaToTdcFlags(cs));
 	return true;
 }
 
@@ -599,8 +619,11 @@ BuildSeqScanColumns(Oid relid,
 			 std::vector<ColumnSchema> &out,
 			 uint8_t &next_int32_slot,
 			 uint8_t &next_int64_slot,
-			 uint8_t &next_double_slot)
+			 uint8_t &next_double_slot,
+			 yaap::core::TypeRegistry *reg)
 {
+	yaap::core::TypeRegistry fallback_reg;
+	yaap::core::TypeRegistry &eff_reg = (reg != nullptr) ? *reg : fallback_reg;
 	Relation rel = relation_open(relid, AccessShareLock);
 	TupleDesc td = RelationGetDescr(rel);
 	uint8_t next_slot = 0;
@@ -615,58 +638,16 @@ BuildSeqScanColumns(Oid relid,
 			return false;
 		}
 		Form_pg_attribute attr = TupleDescAttr(td, attno - 1);
+		yaap::adapter::postgres::TypeBindResult bind_res;
 		ColumnSchema cs{};
-		cs.type_oid = attr->atttypid;
-		cs.typmod = attr->atttypmod;
-		cs.typlen = attr->attlen;
-		cs.typbyval = attr->attbyval;
-		cs.src_attno = attno;
-		cs._pad0 = 0;
-		switch (attr->atttypid)
-		{
-			case BPCHAROID:
-				cs.decode_kind = UseInt32CharDecodeForColumn(attr->atttypid, attr->atttypmod) ?
-					ColumnDecodeKind::INT32_CHAR :
-					ColumnDecodeKind::STRING_REF;
-				cs.chunk_slot = next_slot++;
-				break;
-			case CHAROID:
-				cs.decode_kind = ColumnDecodeKind::INT32_CHAR;
-				cs.chunk_slot = next_slot++;
-				break;
-			case DATEOID:
-				cs.decode_kind = ColumnDecodeKind::INT32_DATE;
-				cs.chunk_slot = next_slot++;
-				break;
-			case INT2OID:
-			case INT4OID:
-				cs.decode_kind = ColumnDecodeKind::INT32_INT4;
-				cs.chunk_slot = next_slot++;
-				break;
-			case INT8OID:
-			case TIMESTAMPOID:
-				cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-				cs.chunk_slot = next_slot++;
-				break;
-			case NUMERICOID:
-				cs.decode_kind = ColumnDecodeKind::INT64_NUMERIC_SCALED;
-				cs.chunk_slot = next_slot++;
-				break;
-			case FLOAT8OID:
-				cs.decode_kind = ColumnDecodeKind::DOUBLE_FLOAT8;
-				cs.chunk_slot = next_slot++;
-				break;
-			case NAMEOID:
-			case TEXTOID:
-			case VARCHAROID:
-				cs.decode_kind = ColumnDecodeKind::STRING_REF;
-				cs.chunk_slot = next_slot++;
-				break;
-			default:
-				relation_close(rel, AccessShareLock);
-				return false;
-		}
-		if (cs.chunk_slot >= kDataChunkMaxSlots)
+		if (!yaap::adapter::postgres::TypeBinder::TryBindType(
+				static_cast<uint32_t>(attr->atttypid),
+				attr->atttypmod,
+				static_cast<uint32_t>(attr->attcollation),
+				eff_reg,
+				bind_res) ||
+			!MapLogicalTypeToColumnSchema(
+				bind_res.logical_type, eff_reg, next_slot++, attno, cs))
 		{
 			relation_close(rel, AccessShareLock);
 			return false;
@@ -708,15 +689,9 @@ BuildAggOutputSchemaDescriptor(const std::vector<ColumnRef> &group_cols,
 			return InvalidDsaPointer;
 		if (src == nullptr)
 			return InvalidDsaPointer;
-		ColumnSchema cs{};
-		cs.type_oid = src->type_oid;
-		cs.typmod = src->typmod;
-		cs.typlen = src->typlen;
-		cs.typbyval = src->typbyval;
+		ColumnSchema cs = *src;
 		cs.chunk_slot = static_cast<uint8_t>(i);
 		cs.src_attno = 0;
-		cs.decode_kind = src->decode_kind;
-		cs._pad0 = 0;
 		schema->columns[i] = cs;
 	}
 	for (uint16_t a = 0; a < n_aggs; ++a)

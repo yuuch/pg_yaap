@@ -34,7 +34,8 @@ AddRightFilterPayloadRefs(const std::vector<HashJoinFilterInputDesc> &filter_inp
 		for (size_t i = 0; i < build_cols.size() && i < build_schema.size(); ++i)
 		{
 			if (build_schema[i].chunk_slot != input.input_chunk_slot ||
-				build_schema[i].decode_kind != input.source_decode_kind)
+				build_schema[i].storage_phys != input.source_phys ||
+				pg_yaap::pipeline::ColumnSchemaIsDecimal(build_schema[i]) != input.source_is_decimal())
 				continue;
 			found = true;
 			bool exists = false;
@@ -118,6 +119,136 @@ IsScalarPhysicalNode(const PhysicalOperator *op)
 		return IsScalarPhysicalNode(op->children[0].get());
 	}
 	return false;
+}
+
+static bool
+TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
+						  const std::vector<yaap::PhysicalOperator::OutputColumn> &probe_outputs,
+						  const std::vector<ColumnRef> &probe_cols,
+						  const std::vector<ColumnSchema> &probe_schema,
+						  const std::vector<yaap::PhysicalOperator::OutputColumn> &build_outputs,
+						  const std::vector<ColumnRef> &build_cols,
+						  const std::vector<ColumnSchema> &build_schema,
+						  std::vector<HashJoinFilterInputDesc> &out_inputs,
+						  yaap::core::ExprProgram &out_program)
+{
+	out_inputs.clear();
+	out_program = yaap::core::ExprProgram{};
+	if (residuals.empty())
+		return true;
+
+	std::vector<const BoundColumnRefExpression *> col_refs;
+	for (Expression *expr : residuals)
+		CollectBoundColumnRefs(expr, col_refs);
+
+	std::vector<ColumnRef> filter_cols;
+	std::vector<ColumnSchema> filter_schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> filter_outputs;
+	std::vector<HashJoinFilterInputDesc> inputs;
+
+	auto has_binding = [&](const yaap::ColumnBinding &b) -> bool {
+		for (const auto &existing : filter_outputs)
+		{
+			if (existing.binding.table_index.index == b.table_index.index &&
+				existing.binding.column_index.index == b.column_index.index)
+				return true;
+		}
+		return false;
+	};
+
+	auto add_join_input = [&](HashJoinOutputSide side,
+							  const ColumnSchema &col_schema,
+							  uint16_t &out_idx) -> bool {
+		const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(col_schema);
+		const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col_schema);
+		uint8_t flags = col_is_dec
+			? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+								   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
+			: pg_yaap::pipeline::kFilterInputFlagNone;
+		if (col_is_char1)
+			flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
+		uint8_t numeric_scale = 0;
+		if (col_is_dec)
+		{
+			int8_t scale = 0;
+			if (!ColumnNumericScale(col_schema, scale))
+				return false;
+			numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
+		}
+
+		HashJoinFilterInputDesc desc{};
+		desc.side = side;
+		desc.input_chunk_slot = col_schema.chunk_slot;
+		desc.storage_phys = col_schema.storage_phys;
+		desc.source_phys = col_schema.storage_phys;
+		desc.numeric_scale = numeric_scale;
+		desc.flags = flags;
+
+		for (size_t i = 0; i < inputs.size(); ++i)
+		{
+			const auto &existing = inputs[i];
+			if (existing.side == desc.side &&
+				existing.input_chunk_slot == desc.input_chunk_slot &&
+				existing.storage_phys == desc.storage_phys &&
+				existing.source_phys == desc.source_phys &&
+				existing.flags == desc.flags &&
+				existing.numeric_scale == desc.numeric_scale)
+			{
+				out_idx = static_cast<uint16_t>(i);
+				return true;
+			}
+		}
+		if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
+			return false;
+		out_idx = static_cast<uint16_t>(inputs.size());
+		inputs.push_back(desc);
+		return true;
+	};
+
+	for (const BoundColumnRefExpression *bref : col_refs)
+	{
+		if (bref == nullptr)
+			continue;
+		if (has_binding(bref->binding))
+			continue;
+
+		ColumnRef ref{};
+		const ColumnSchema *col = nullptr;
+		HashJoinOutputSide side = HashJoinOutputSide::LEFT;
+		if (LookupNamedExprInputColumn(bref, &probe_outputs, probe_cols, probe_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::LEFT;
+		else if (LookupNamedExprInputColumn(bref, &build_outputs, build_cols, build_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::RIGHT;
+		else if (LookupBindingColumn(bref->binding, probe_cols, probe_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::LEFT;
+		else if (LookupBindingColumn(bref->binding, build_cols, build_schema, ref, col) && col != nullptr)
+			side = HashJoinOutputSide::RIGHT;
+		else
+			return false;
+
+		uint16_t dst_slot = 0;
+		if (!add_join_input(side, *col, dst_slot))
+			return false;
+
+		ColumnSchema filter_cs = *col;
+		filter_cs.chunk_slot = static_cast<uint8_t>(dst_slot);
+		filter_cols.push_back(ref);
+		filter_schema.push_back(filter_cs);
+		filter_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			bref->binding,
+			"",
+			"",
+			SchemaLogicalType(*col)});
+	}
+
+	yaap::core::ExprProgram program;
+	if (!CompileOptimizerFilterProgram(residuals, &filter_outputs, filter_cols, filter_schema, program))
+		return false;
+
+	out_inputs = std::move(inputs);
+	out_program = std::move(program);
+	return true;
 }
 
 bool
@@ -288,7 +419,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		if (expr->type == ExpressionType::BOUND_CONJUNCTION)
 		{
 			auto *conj = static_cast<BoundConjunctionExpression *>(expr);
-			if (conj->bool_expr_type == AND_EXPR)
+			if (conj->conjunction_kind == yaap::ConjunctionKind::AND)
 			{
 				for (auto &ch : conj->children)
 					flatten_join_conds(ch.get());
@@ -388,6 +519,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			size_t cond_idx;
 			const Expression *expr;
 			yaap::ColumnBinding binding{};
+			yaap::core::LogicalType type{};
 		};
 		struct RewriteEntry {
 			size_t cond_idx;
@@ -463,70 +595,43 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			return;
 
 		uint32_t synth_seq = 0;
+		const auto &reg = CurrentTypeRegistry();
 		auto apply_side = [&](OptimizerNodeTranslation &side, std::vector<PendingSideExpr> &pending) -> bool {
 			if (pending.empty())
 				return true;
 			uint8_t next_slot = NextFreeSlot(side.schema);
-			std::vector<ProjectStep> steps;
-			std::vector<ProjectExprDesc> exprs;
-			std::vector<char> string_consts;
+			yaap::core::ExprProgram prog;
 			std::vector<ColumnRef> new_cols = side.cols;
 			std::vector<ColumnSchema> new_schema = side.schema;
 			std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
 			for (PendingSideExpr &p : pending)
 			{
-				Oid type_oid = InvalidOid;
-				int32 typmod = -1;
-				int8_t result_scale = 0;
-				if (!InferProjectionExprSchema(p.expr, side.cols, side.schema, type_oid, typmod, result_scale))
-					return false;
-				const uint16_t first_step = static_cast<uint16_t>(steps.size());
-				uint8_t result_slot = 0;
-				if (!LowerOptimizerExpr(p.expr, steps, next_slot, side.cols, side.schema, nullptr,
-										result_scale, result_slot, false, &string_consts))
+				ExprCompileResult comp_res{};
+				if (!CompileOptimizerExpr(p.expr, prog, next_slot, &side.outputs,
+										  side.cols, side.schema, nullptr,
+										  comp_res, false))
 					return false;
 				ColumnSchema mapped{};
-				if (!MapProjectedExprSchema(type_oid, typmod, result_scale, result_slot, mapped))
+				if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 					return false;
-				mapped.src_attno = static_cast<int16_t>(result_slot + 1);
-				if (steps.size() > first_step)
-				{
-					exprs.push_back(ProjectExprDesc{
-						first_step,
-						static_cast<uint16_t>(steps.size() - first_step),
-						result_slot,
-						0,
-						0});
-				}
+				mapped.src_attno = static_cast<int16_t>(comp_res.slot + 1);
 				yaap::ColumnBinding binding{yaap::TableIndex{kSyntheticJoinKeyTableBase + synth_seq++}, yaap::ProjectionIndex{0}};
 				p.binding = binding;
+				p.type = comp_res.type;
 				new_cols.push_back(BindingToColumnRef(binding));
 				new_schema.push_back(mapped);
-				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", type_oid, typmod});
+				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", comp_res.type});
 			}
-			if (!exprs.empty())
+			if (!prog.exprs.empty())
 			{
 				dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
 				dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-				dsa_pointer exprs_dp = BuildFilterArray(state->runtime_dsa, exprs.data(), sizeof(ProjectExprDesc), exprs.size());
-				dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, steps.data(), sizeof(ProjectStep), steps.size());
-				dsa_pointer sc_dp = string_consts.empty() ? InvalidDsaPointer
-					: BuildFilterArray(state->runtime_dsa, string_consts.data(), sizeof(char), string_consts.size());
-				if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp) ||
-					!DsaPointerIsValid(exprs_dp) || !DsaPointerIsValid(steps_dp))
+				if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
 					return false;
-				PgVector<char> sc_vec(PgMemoryContextAllocator<char>(state->context));
-				sc_vec.assign(string_consts.begin(), string_consts.end());
 				auto proj = std::make_unique<PipelineProjection>(
 					in_schema_dp,
 					out_schema_dp,
-					PgVector<ProjectExprDesc>(exprs.begin(), exprs.end(), PgMemoryContextAllocator<ProjectExprDesc>(state->context)),
-					PgVector<ProjectStep>(steps.begin(), steps.end(), PgMemoryContextAllocator<ProjectStep>(state->context)),
-					exprs_dp,
-					steps_dp,
-					nullptr,
-					std::move(sc_vec),
-					sc_dp);
+					std::move(prog));
 				proj->AddChild(std::move(side.op));
 				side.op = std::move(proj);
 			}
@@ -538,136 +643,483 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 
 		if (!apply_side(left_child, left_pending) || !apply_side(right_child, right_pending))
 			return;
+		auto resolve_binding_type = [](const OptimizerNodeTranslation &side,
+									   const yaap::ColumnBinding &b) -> yaap::core::LogicalType {
+			for (const auto &oc : side.outputs)
+			{
+				if (oc.binding.table_index.index == b.table_index.index &&
+					oc.binding.column_index.index == b.column_index.index &&
+					oc.logical_type.IsValid())
+					return oc.logical_type;
+			}
+			ColumnRef ref{};
+			const ColumnSchema *cs = nullptr;
+			if (LookupBindingColumn(b, side.cols, side.schema, ref, cs) && cs != nullptr)
+				return SchemaLogicalType(*cs);
+			return yaap::core::LogicalType::Invalid();
+		};
 		for (const RewriteEntry &entry : entries)
 		{
 			yaap::ColumnBinding lb = entry.has_left_synth ? left_pending[entry.left_synth_idx].binding : entry.left_direct_binding;
 			yaap::ColumnBinding rb = entry.has_right_synth ? right_pending[entry.right_synth_idx].binding : entry.right_direct_binding;
-			auto eq = std::make_unique<BoundFunctionExpression>("=", 0);
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "expr_key", "lhs"));
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "expr_key", "rhs"));
+			yaap::core::LogicalType lhs_lt = entry.has_left_synth
+				? left_pending[entry.left_synth_idx].type
+				: resolve_binding_type(left_child, lb);
+			yaap::core::LogicalType rhs_lt = entry.has_right_synth
+				? right_pending[entry.right_synth_idx].type
+				: resolve_binding_type(right_child, rb);
+			auto eq = std::make_unique<BoundFunctionExpression>("=");
+			eq->return_type = yaap::core::LogicalType::Boolean();
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "expr_key", "lhs", lhs_lt));
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "expr_key", "rhs", rhs_lt));
 			rewritten_join_conditions[entry.cond_idx] = eq.get();
 			synthetic_eq_exprs.push_back(std::move(eq));
 		}
 	};
 	materialize_expr_equi_keys();
 
-	/* Widen INT32_INT4 / INT32_DATE join keys to INT64_INT8 when the matching
-	 * key on the opposite side is INT64_INT8 (e.g., MIN(EventDate) = EventDate). */
-	auto widen_int32_join_keys = [&]() {
-		std::vector<size_t> widen_left_indices;
-		std::vector<size_t> widen_right_indices;
-		std::function<void(const Expression *)> scan_eq = [&](const Expression *expr) {
-			if (expr == nullptr)
-				return;
-			if (expr->type == ExpressionType::BOUND_CONJUNCTION)
+	/* Align mismatched equi-join key banks/types (e.g. INT16=INT32, INT32=INT64,
+	 * OID=INT64, CHAR(1)=TEXT, FLOAT32=FLOAT64, NUMERIC scale/width differences)
+	 * into synthetic key columns without mutating original schema widths needed
+	 * downstream. */
+	auto align_join_key_types = [&]() {
+		using yaap::adapter::postgres::PgEdgeCodec;
+		using yaap::core::LogicalType;
+		using yaap::core::LogicalTypeId;
+		using yaap::core::PhysicalType;
+
+		auto is_date_col = [](const ColumnSchema &c) noexcept {
+			return c.logical_type.id == LogicalTypeId::DATE ||
+				PgEdgeCodec::IsPgDateOid(c.type_oid);
+		};
+		auto is_bool_col = [](const ColumnSchema &c) noexcept {
+			return c.logical_type.id == LogicalTypeId::BOOLEAN ||
+				PgEdgeCodec::IsPgBoolOid(c.type_oid);
+		};
+		auto is_ts_col = [](const ColumnSchema &c) noexcept {
+			return c.logical_type.id == LogicalTypeId::TIME ||
+				c.logical_type.id == LogicalTypeId::TIMESTAMP ||
+				c.logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
+				PgEdgeCodec::IsPgTimestampOid(c.type_oid) ||
+				PgEdgeCodec::IsPgTimestamptzOid(c.type_oid);
+		};
+		auto is_plain_int = [&](const ColumnSchema &c) noexcept {
+			if (pg_yaap::pipeline::ColumnSchemaIsDecimal(c) ||
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(c) ||
+				is_bool_col(c) || is_date_col(c) || is_ts_col(c))
+				return false;
+			return c.storage_phys == PhysicalType::INT16 ||
+				   c.storage_phys == PhysicalType::INT32 ||
+				   c.storage_phys == PhysicalType::UINT32 ||
+				   c.storage_phys == PhysicalType::INT64 ||
+				   c.storage_phys == PhysicalType::INT128;
+		};
+		auto same_key_storage = [&](const ColumnSchema &a, const ColumnSchema &b) noexcept {
+			const bool a_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(a);
+			const bool b_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(b);
+			if (a.storage_phys != b.storage_phys ||
+				a_dec != b_dec ||
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(a) !=
+					pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(b) ||
+				is_date_col(a) != is_date_col(b))
+				return false;
+			if (a_dec)
 			{
-				const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-				if (conj->bool_expr_type == AND_EXPR)
-					for (const auto &ch : conj->children)
-						scan_eq(ch.get());
-				return;
+				int8_t sa = 0, sb = 0;
+				if (!ColumnNumericScale(a, sa) || !ColumnNumericScale(b, sb) || sa != sb)
+					return false;
 			}
-			if (expr->type != ExpressionType::BOUND_FUNCTION)
-				return;
+			return true;
+		};
+		auto compute_pair_targets = [&](const ColumnSchema &ls,
+										const ColumnSchema &rs,
+										bool &cast_left,
+										LogicalType &left_target,
+										yaap::core::NativeKernelId &left_kid,
+										bool &cast_right,
+										LogicalType &right_target,
+										yaap::core::NativeKernelId &right_kid) -> bool {
+			cast_left = false;
+			cast_right = false;
+			const bool l_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(ls);
+			const bool r_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(rs);
+			const bool l_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(ls);
+			const bool r_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(rs);
+
+			if (l_char1 && rs.storage_phys == PhysicalType::STRING)
+			{
+				cast_left = true;
+				left_target = SchemaLogicalType(ls);
+				left_target.flags &= ~yaap::core::kFlagBpcharSingleByte;
+				left_kid = yaap::core::NativeKernelId::kChar1ByteToStr;
+				return true;
+			}
+			if (r_char1 && ls.storage_phys == PhysicalType::STRING)
+			{
+				cast_right = true;
+				right_target = SchemaLogicalType(rs);
+				right_target.flags &= ~yaap::core::kFlagBpcharSingleByte;
+				right_kid = yaap::core::NativeKernelId::kChar1ByteToStr;
+				return true;
+			}
+			if ((ls.storage_phys == PhysicalType::FLOAT32 || ls.storage_phys == PhysicalType::FLOAT64) &&
+				(rs.storage_phys == PhysicalType::FLOAT32 || rs.storage_phys == PhysicalType::FLOAT64))
+			{
+				if (ls.storage_phys != PhysicalType::FLOAT64)
+				{
+					cast_left = true;
+					left_target = LogicalType::Double();
+					left_kid = yaap::core::NativeKernelId::kCastFloatToFloat;
+				}
+				if (rs.storage_phys != PhysicalType::FLOAT64)
+				{
+					cast_right = true;
+					right_target = LogicalType::Double();
+					right_kid = yaap::core::NativeKernelId::kCastFloatToFloat;
+				}
+				return cast_left || cast_right;
+			}
+			if (is_date_col(ls) && rs.logical_type.id == LogicalTypeId::TIMESTAMP)
+			{
+				cast_left = true;
+				left_target = LogicalType::Timestamp();
+				left_kid = yaap::core::NativeKernelId::kCastDateToTimestamp;
+				return true;
+			}
+			if (is_date_col(rs) && ls.logical_type.id == LogicalTypeId::TIMESTAMP)
+			{
+				cast_right = true;
+				right_target = LogicalType::Timestamp();
+				right_kid = yaap::core::NativeKernelId::kCastDateToTimestamp;
+				return true;
+			}
+			if (l_dec && r_dec)
+			{
+				int8_t sa = 0, sb = 0;
+				if (!ColumnNumericScale(ls, sa) || !ColumnNumericScale(rs, sb))
+					return false;
+				const int8_t max_sc = std::max(sa, sb);
+				const bool wide = (ls.storage_phys == PhysicalType::INT128 ||
+								   rs.storage_phys == PhysicalType::INT128 ||
+								   ls.logical_type.precision > 18 ||
+								   rs.logical_type.precision > 18 ||
+								   max_sc > 6);
+				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, max_sc);
+				if (ls.storage_phys != target.StoragePhysicalType() || sa != max_sc)
+				{
+					cast_left = true;
+					left_target = target;
+					left_kid = yaap::core::NativeKernelId::kCastDecToDec;
+				}
+				if (rs.storage_phys != target.StoragePhysicalType() || sb != max_sc)
+				{
+					cast_right = true;
+					right_target = target;
+					right_kid = yaap::core::NativeKernelId::kCastDecToDec;
+				}
+				return cast_left || cast_right;
+			}
+			if (l_dec && is_plain_int(rs))
+			{
+				int8_t sa = 0;
+				if (!ColumnNumericScale(ls, sa))
+					return false;
+				const bool wide = (ls.storage_phys == PhysicalType::INT128 ||
+								   ls.logical_type.precision > 18 ||
+								   sa > 6 ||
+								   rs.storage_phys == PhysicalType::INT64 ||
+								   rs.storage_phys == PhysicalType::INT128);
+				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, sa);
+				if (ls.storage_phys != target.StoragePhysicalType())
+				{
+					cast_left = true;
+					left_target = target;
+					left_kid = yaap::core::NativeKernelId::kCastDecToDec;
+				}
+				cast_right = true;
+				right_target = target;
+				right_kid = yaap::core::NativeKernelId::kCastIntToDec;
+				return true;
+			}
+			if (r_dec && is_plain_int(ls))
+			{
+				int8_t sb = 0;
+				if (!ColumnNumericScale(rs, sb))
+					return false;
+				const bool wide = (rs.storage_phys == PhysicalType::INT128 ||
+								   rs.logical_type.precision > 18 ||
+								   sb > 6 ||
+								   ls.storage_phys == PhysicalType::INT64 ||
+								   ls.storage_phys == PhysicalType::INT128);
+				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, sb);
+				cast_left = true;
+				left_target = target;
+				left_kid = yaap::core::NativeKernelId::kCastIntToDec;
+				if (rs.storage_phys != target.StoragePhysicalType())
+				{
+					cast_right = true;
+					right_target = target;
+					right_kid = yaap::core::NativeKernelId::kCastDecToDec;
+				}
+				return true;
+			}
+			if (is_plain_int(ls) && is_plain_int(rs))
+			{
+				LogicalType target = LogicalType::Integer();
+				if (ls.storage_phys == PhysicalType::INT128 || rs.storage_phys == PhysicalType::INT128)
+					target = LogicalType::Hugeint();
+				else if (ls.storage_phys == PhysicalType::INT64 || rs.storage_phys == PhysicalType::INT64 ||
+						 ((ls.storage_phys == PhysicalType::UINT32) != (rs.storage_phys == PhysicalType::UINT32)))
+					target = LogicalType::Bigint();
+				else if (ls.storage_phys == PhysicalType::UINT32 && rs.storage_phys == PhysicalType::UINT32)
+					target = LogicalType::UInteger();
+				else if (ls.storage_phys == PhysicalType::INT32 || rs.storage_phys == PhysicalType::INT32)
+					target = LogicalType::Integer();
+				else
+					target = LogicalType::Smallint();
+
+				const PhysicalType tphys = target.StoragePhysicalType();
+				if (ls.storage_phys != tphys)
+				{
+					cast_left = true;
+					left_target = target;
+					left_kid = (tphys == PhysicalType::INT128)
+						? yaap::core::NativeKernelId::kCopySlot
+						: yaap::core::NativeKernelId::kCastIntToInt;
+				}
+				if (rs.storage_phys != tphys)
+				{
+					cast_right = true;
+					right_target = target;
+					right_kid = (tphys == PhysicalType::INT128)
+						? yaap::core::NativeKernelId::kCopySlot
+						: yaap::core::NativeKernelId::kCastIntToInt;
+				}
+				return cast_left || cast_right;
+			}
+			return false;
+		};
+
+		struct PendingAlign {
+			size_t src_col_idx = 0;
+			LogicalType target_lt{};
+			yaap::core::NativeKernelId kid = yaap::core::NativeKernelId::kNone;
+			yaap::ColumnBinding binding{};
+		};
+		struct AlignRewrite {
+			size_t cond_idx = 0;
+			bool has_left_synth = false;
+			size_t left_synth_idx = 0;
+			yaap::ColumnBinding left_direct_binding{};
+			LogicalType left_lt{};
+			bool has_right_synth = false;
+			size_t right_synth_idx = 0;
+			yaap::ColumnBinding right_direct_binding{};
+			LogicalType right_lt{};
+		};
+
+		std::vector<PendingAlign> left_pending;
+		std::vector<PendingAlign> right_pending;
+		std::vector<AlignRewrite> rewrites;
+
+		auto find_col_idx = [](const OptimizerNodeTranslation &side,
+							   const ColumnRef &ref,
+							   size_t &out_idx) -> bool {
+			for (size_t i = 0; i < side.cols.size(); ++i)
+			{
+				if (SameColumnRef(side.cols[i], ref))
+				{
+					out_idx = i;
+					return true;
+				}
+			}
+			return false;
+		};
+		auto intern_pending = [](std::vector<PendingAlign> &vec,
+								 size_t src_idx,
+								 const LogicalType &target_lt,
+								 yaap::core::NativeKernelId kid) -> size_t {
+			for (size_t i = 0; i < vec.size(); ++i)
+			{
+				if (vec[i].src_col_idx == src_idx &&
+					vec[i].target_lt == target_lt &&
+					vec[i].target_lt.flags == target_lt.flags &&
+					vec[i].kid == kid)
+					return i;
+			}
+			vec.push_back(PendingAlign{src_idx, target_lt, kid, {}});
+			return vec.size() - 1;
+		};
+
+		for (size_t ci = 0; ci < rewritten_join_conditions.size(); ++ci)
+		{
+			Expression *expr = rewritten_join_conditions[ci];
+			if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION)
+				continue;
 			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
 			if (fn->function_name != "=" || fn->children.size() != 2)
-				return;
+				continue;
 			const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[0].get());
 			const auto *rhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[1].get());
 			if (lhs == nullptr || rhs == nullptr)
-				return;
+				continue;
+
 			ColumnRef lr{}, rr{};
 			const ColumnSchema *ls = nullptr;
 			const ColumnSchema *rs = nullptr;
+			bool swapped = false;
 			bool lhs_on_left = LookupNamedExprInputColumn(lhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
 			bool rhs_on_right = LookupNamedExprInputColumn(rhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
 			if (!(lhs_on_left && rhs_on_right))
 			{
+				swapped = true;
 				lhs_on_left = LookupNamedExprInputColumn(rhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
 				rhs_on_right = LookupNamedExprInputColumn(lhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
 			}
 			if (!(lhs_on_left && rhs_on_right && ls != nullptr && rs != nullptr))
-				return;
-			if (ls->decode_kind == rs->decode_kind)
-				return;
-			auto is_int32_widenable = [](const ColumnSchema *a, const ColumnSchema *b) {
-				if (b->decode_kind != ColumnDecodeKind::INT64_INT8)
-					return false;
-				if (a->decode_kind == ColumnDecodeKind::INT32_DATE && b->type_oid == DATEOID)
-					return true;
-				if (a->decode_kind == ColumnDecodeKind::INT32_INT4 && b->type_oid != DATEOID && b->type_oid != TIMESTAMPOID)
-					return true;
-				return false;
-			};
-			if (is_int32_widenable(ls, rs))
-			{
-				for (size_t i = 0; i < left_child.cols.size(); ++i)
-					if (SameColumnRef(left_child.cols[i], lr))
-					{
-						if (std::find(widen_left_indices.begin(), widen_left_indices.end(), i) == widen_left_indices.end())
-							widen_left_indices.push_back(i);
-						break;
-					}
-			}
-			else if (is_int32_widenable(rs, ls))
-			{
-				for (size_t i = 0; i < right_child.cols.size(); ++i)
-					if (SameColumnRef(right_child.cols[i], rr))
-					{
-						if (std::find(widen_right_indices.begin(), widen_right_indices.end(), i) == widen_right_indices.end())
-							widen_right_indices.push_back(i);
-						break;
-					}
-			}
-		};
-		for (Expression *expr : rewritten_join_conditions)
-			scan_eq(expr);
+				continue;
+			if (same_key_storage(*ls, *rs))
+				continue;
 
-		auto apply_widen = [&](OptimizerNodeTranslation &side, const std::vector<size_t> &indices) {
-			if (indices.empty())
-				return;
+			bool cast_left = false, cast_right = false;
+			LogicalType l_target{}, r_target{};
+			yaap::core::NativeKernelId l_kid = yaap::core::NativeKernelId::kNone;
+			yaap::core::NativeKernelId r_kid = yaap::core::NativeKernelId::kNone;
+			if (!compute_pair_targets(*ls, *rs, cast_left, l_target, l_kid, cast_right, r_target, r_kid))
+				continue;
+
+			size_t l_idx = 0, r_idx = 0;
+			if (!find_col_idx(left_child, lr, l_idx) || !find_col_idx(right_child, rr, r_idx))
+				continue;
+
+			AlignRewrite rw{};
+			rw.cond_idx = ci;
+			const auto *left_expr_node = swapped ? rhs : lhs;
+			const auto *right_expr_node = swapped ? lhs : rhs;
+			if (cast_left)
+			{
+				rw.has_left_synth = true;
+				rw.left_synth_idx = intern_pending(left_pending, l_idx, l_target, l_kid);
+				rw.left_lt = l_target;
+			}
+			else
+			{
+				rw.left_direct_binding = left_expr_node->binding;
+				rw.left_lt = SchemaLogicalType(*ls);
+			}
+			if (cast_right)
+			{
+				rw.has_right_synth = true;
+				rw.right_synth_idx = intern_pending(right_pending, r_idx, r_target, r_kid);
+				rw.right_lt = r_target;
+			}
+			else
+			{
+				rw.right_direct_binding = right_expr_node->binding;
+				rw.right_lt = SchemaLogicalType(*rs);
+			}
+			rewrites.push_back(rw);
+		}
+
+		if (rewrites.empty())
+			return;
+
+		constexpr size_t kSyntheticAlignKeyTableBase = 0x7F800000u;
+		uint32_t synth_seq = 0;
+		const auto &reg = CurrentTypeRegistry();
+
+		auto apply_align_side = [&](OptimizerNodeTranslation &side, std::vector<PendingAlign> &pending) -> bool {
+			if (pending.empty())
+				return true;
 			uint8_t next_slot = NextFreeSlot(side.schema);
-			std::vector<ProjectStep> steps;
-			std::vector<ProjectExprDesc> exprs;
+			yaap::core::ExprProgram prog;
+			std::vector<ColumnRef> new_cols = side.cols;
 			std::vector<ColumnSchema> new_schema = side.schema;
-			for (size_t idx : indices)
+			std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
+			for (PendingAlign &p : pending)
 			{
 				if (next_slot >= kDataChunkMaxSlots)
-					return;
+					return false;
 				const uint8_t dst_slot = next_slot++;
-				const uint16_t first = static_cast<uint16_t>(steps.size());
-				steps.push_back(ProjectStep{ProjectOp::INT32_TO_INT64_VAR, side.schema[idx].chunk_slot, 0, dst_slot, 0});
-				exprs.push_back(ProjectExprDesc{first, 1, dst_slot, 0, 0});
-				new_schema[idx].decode_kind = ColumnDecodeKind::INT64_INT8;
-				new_schema[idx].chunk_slot = dst_slot;
-				if (new_schema[idx].type_oid != DATEOID)
+				const uint16_t first = static_cast<uint16_t>(prog.steps.size());
+				const ColumnSchema &orig_cs = side.schema[p.src_col_idx];
+				const LogicalType src_lt = SchemaLogicalType(orig_cs);
+				const yaap::core::StepOperand src_op = yaap::core::MakeStepOperand(orig_cs.chunk_slot, src_lt);
+				const yaap::core::StepOperand dst_op = yaap::core::MakeStepOperand(dst_slot, p.target_lt);
+				yaap::core::SerializedExprStep step{};
+				if (p.kid == yaap::core::NativeKernelId::kCopySlot ||
+					p.kid == yaap::core::NativeKernelId::kNone)
 				{
-					new_schema[idx].type_oid = INT8OID;
-					new_schema[idx].typlen = 8;
+					step.kind = yaap::core::StepKind::COPY_SLOT;
+					step.out = dst_op;
 				}
+				else
+				{
+					const char *fn_name =
+						(p.kid == yaap::core::NativeKernelId::kChar1ByteToStr) ? "char1_to_str" : "cast";
+					const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+						p.kid, fn_name, {src_lt}, p.target_lt);
+					step.kind = yaap::core::StepKind::CALL_SCALAR;
+					step.func_binding_idx = prog.AddFuncBinding(bf);
+					step.out = dst_op;
+					step.bind_data = bf.bind_data;
+				}
+				std::vector<yaap::core::StepOperand> args{src_op};
+				prog.AppendStep(step, &args);
+				prog.exprs.push_back(yaap::core::BoundExprDesc{
+					first, 1, dst_slot,
+					(p.target_lt.id == LogicalTypeId::DECIMAL) ? p.target_lt.scale : int8_t{0}, 0});
+
+				ColumnSchema mapped{};
+				if (!MapProjectedExprSchema(p.target_lt, reg, dst_slot, mapped))
+					return false;
+				mapped.src_attno = static_cast<int16_t>(dst_slot + 1);
+				yaap::ColumnBinding binding{
+					yaap::TableIndex{kSyntheticAlignKeyTableBase + synth_seq++},
+					yaap::ProjectionIndex{0}};
+				p.binding = binding;
+				new_cols.push_back(BindingToColumnRef(binding));
+				new_schema.push_back(mapped);
+				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+					binding, "align_key", "key", p.target_lt});
 			}
 			dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
 			dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-			dsa_pointer exprs_dp = BuildFilterArray(state->runtime_dsa, exprs.data(), sizeof(ProjectExprDesc), exprs.size());
-			dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, steps.data(), sizeof(ProjectStep), steps.size());
-			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp) ||
-				!DsaPointerIsValid(exprs_dp) || !DsaPointerIsValid(steps_dp))
-				return;
+			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
+				return false;
 			auto proj = std::make_unique<PipelineProjection>(
 				in_schema_dp,
 				out_schema_dp,
-				PgVector<ProjectExprDesc>(exprs.begin(), exprs.end(), PgMemoryContextAllocator<ProjectExprDesc>(state->context)),
-				PgVector<ProjectStep>(steps.begin(), steps.end(), PgMemoryContextAllocator<ProjectStep>(state->context)),
-				exprs_dp,
-				steps_dp);
+				std::move(prog));
 			proj->AddChild(std::move(side.op));
 			side.op = std::move(proj);
+			side.cols = std::move(new_cols);
 			side.schema = std::move(new_schema);
+			side.outputs = std::move(new_outputs);
+			return true;
 		};
-		apply_widen(left_child, widen_left_indices);
-		apply_widen(right_child, widen_right_indices);
+
+		if (!apply_align_side(left_child, left_pending) ||
+			!apply_align_side(right_child, right_pending))
+			return;
+
+		for (const AlignRewrite &rw : rewrites)
+		{
+			const yaap::ColumnBinding lb = rw.has_left_synth
+				? left_pending[rw.left_synth_idx].binding
+				: rw.left_direct_binding;
+			const yaap::ColumnBinding rb = rw.has_right_synth
+				? right_pending[rw.right_synth_idx].binding
+				: rw.right_direct_binding;
+			auto eq = std::make_unique<BoundFunctionExpression>("=");
+			eq->return_type = LogicalType::Boolean();
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "align_key", "lhs", rw.left_lt));
+			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "align_key", "rhs", rw.right_lt));
+			rewritten_join_conditions[rw.cond_idx] = eq.get();
+			synthetic_eq_exprs.push_back(std::move(eq));
+		}
 	};
-	widen_int32_join_keys();
+	align_join_key_types();
 
 	std::vector<ColumnRef> left_keys;
 	std::vector<ColumnRef> right_keys;
@@ -790,7 +1242,6 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
 	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
 	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
-	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
 	const auto &probe_keys = swap_sides ? right_keys : left_keys;
 	const auto &build_keys = swap_sides ? left_keys : right_keys;
 
@@ -914,27 +1365,17 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	}
 
 	std::vector<HashJoinFilterInputDesc> filter_inputs;
-	std::vector<FilterExprDesc> filter_exprs;
-	std::vector<FilterStep> filter_steps;
-	std::vector<char> filter_string_consts;
-	uint16_t filter_bool_regs = 0;
+	yaap::core::ExprProgram join_filter_program;
 	std::vector<Expression *> deferred_post_join_filters;
-	if (!LowerJoinFilters(residuals,
-						  probe_source_op,
-						  build_source_op,
-						  &probe_outputs,
-						  probe_cols, probe_schema,
-						  &build_outputs,
-						  build_cols, build_schema,
-						  filter_inputs, filter_exprs, filter_steps, filter_string_consts, filter_bool_regs))
+	if (!TryBuildJoinFilterProgram(residuals,
+								   probe_outputs, probe_cols, probe_schema,
+								   build_outputs, build_cols, build_schema,
+								   filter_inputs, join_filter_program))
 	{
 		if (join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER && !residuals.empty())
 		{
 			filter_inputs.clear();
-			filter_exprs.clear();
-			filter_steps.clear();
-			filter_string_consts.clear();
-			filter_bool_regs = 0;
+			join_filter_program = yaap::core::ExprProgram{};
 			deferred_post_join_filters = residuals;
 			/* Ensure all columns referenced by deferred post-join filters are included in join outputs. */
 			std::vector<ColumnRef> res_refs;
@@ -985,11 +1426,10 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	}
 	if (pg_yaap_trace_hooks && scalar_residual_join)
 		elog(LOG,
-			 "pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu bool_regs=%u residuals=%zu",
+			 "pg_yaap: scalar residual filter counts inputs=%zu exprs=%zu steps=%zu residuals=%zu",
 			 filter_inputs.size(),
-			 filter_exprs.size(),
-			 filter_steps.size(),
-			 filter_bool_regs,
+			 join_filter_program.exprs.size(),
+			 join_filter_program.steps.size(),
 			 residuals.size());
 
 	for (const ColumnRef &candidate : build_cols)
@@ -1034,13 +1474,12 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	dsa_pointer right_payload_layout_dp = SerializeTupleDataLayout(build_payload_layout, state->runtime_dsa);
 	dsa_pointer output_columns_dp = BuildFilterArray(state->runtime_dsa, output_mappings.data(), sizeof(HashJoinOutputColumnDesc), output_mappings.size());
 	dsa_pointer filter_inputs_dp = BuildFilterArray(state->runtime_dsa, filter_inputs.data(), sizeof(HashJoinFilterInputDesc), filter_inputs.size());
-	dsa_pointer filter_exprs_dp = BuildFilterArray(state->runtime_dsa, filter_exprs.data(), sizeof(FilterExprDesc), filter_exprs.size());
-	dsa_pointer filter_steps_dp = BuildFilterArray(state->runtime_dsa, filter_steps.data(), sizeof(FilterStep), filter_steps.size());
-	dsa_pointer filter_string_consts_dp = BuildCharArray(state->runtime_dsa, filter_string_consts);
+	SerializedExprProgramDesc filter_program_desc = SerializeExprProgram(join_filter_program, state->runtime_dsa);
 	if (!DsaPointerIsValid(left_schema_dp) || !DsaPointerIsValid(right_schema_dp) ||
 		!DsaPointerIsValid(output_schema_dp) || !DsaPointerIsValid(left_key_layout_dp) ||
 		!DsaPointerIsValid(right_key_layout_dp) || !DsaPointerIsValid(left_payload_layout_dp) ||
-		!DsaPointerIsValid(right_payload_layout_dp) || !DsaPointerIsValid(output_columns_dp))
+		!DsaPointerIsValid(right_payload_layout_dp) || !DsaPointerIsValid(output_columns_dp) ||
+		(!join_filter_program.exprs.empty() && !DsaPointerIsValid(filter_program_desc.expr_descs)))
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
@@ -1069,15 +1508,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		output_columns_dp,
 		static_cast<uint16_t>(output_mappings.size()),
 		filter_inputs_dp,
-		filter_exprs_dp,
-		filter_steps_dp,
-		filter_string_consts_dp,
 		static_cast<uint16_t>(filter_inputs.size()),
-		static_cast<uint16_t>(filter_exprs.size()),
-		static_cast<uint16_t>(filter_steps.size()),
-		filter_bool_regs,
+		filter_program_desc,
 		join_mode,
-		static_cast<uint32_t>(filter_string_consts.size()),
 		InvalidDsaPointer,
 		static_cast<uint16_t>(probe_keys.size()),
 		static_cast<uint16_t>(build_keys.size()),
@@ -1119,10 +1552,16 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			if (!LookupRawColumn(probe_keys[key_idx], probe_cols, probe_schema, probe_key_col) ||
 				!LookupRawColumn(build_keys[key_idx], build_cols, build_schema, build_key_col) ||
 				probe_key_col == nullptr || build_key_col == nullptr ||
-				probe_key_col->decode_kind != build_key_col->decode_kind ||
-				(probe_key_col->decode_kind != ColumnDecodeKind::INT32_INT4 &&
-				 probe_key_col->decode_kind != ColumnDecodeKind::INT32_DATE &&
-				 probe_key_col->decode_kind != ColumnDecodeKind::INT64_INT8))
+				probe_key_col->storage_phys != build_key_col->storage_phys ||
+				pg_yaap::pipeline::ColumnSchemaIsDecimal(*probe_key_col) ||
+				pg_yaap::pipeline::ColumnSchemaIsDecimal(*build_key_col) ||
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*probe_key_col) ||
+				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*build_key_col) ||
+				(probe_key_col->storage_phys != yaap::core::PhysicalType::INT8 &&
+				 probe_key_col->storage_phys != yaap::core::PhysicalType::INT16 &&
+				 probe_key_col->storage_phys != yaap::core::PhysicalType::INT32 &&
+				 probe_key_col->storage_phys != yaap::core::PhysicalType::UINT32 &&
+				 probe_key_col->storage_phys != yaap::core::PhysicalType::INT64))
 				continue;
 			const PhysicalOperator *opt_cur = probe_source_op;
 			PipelineOperator *pipe_cur = join_op->children()[0].get();
@@ -1155,7 +1594,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 								dsa_get_address(state->runtime_dsa, rf_dp));
 							SpinLockInit(&rf->mutex);
 							pg_atomic_init_u32(&rf->ready, 0);
-							rf->key_is_int64 = (probe_key_col->decode_kind == ColumnDecodeKind::INT64_INT8) ? 1 : 0;
+							rf->key_phys = probe_key_col->storage_phys;
 							rf->estimated_rows = swap_sides ? left_rows : right_rows;
 							rf->min_val = INT64_MAX;
 							rf->max_val = INT64_MIN;
@@ -1163,7 +1602,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 							pg_yaap::pipeline::SeqScanRuntimeFilterDesc desc{};
 							desc.filter_dp = rf_dp;
 							desc.attno = static_cast<uint16_t>(key_ref.attno);
-							desc.decode_kind = probe_key_col->decode_kind;
+							desc.storage_phys = probe_key_col->storage_phys;
 							if (pipe_scan->AttachRuntimeFilter(desc) &&
 								join_op->AddRuntimeFilter(rf_dp, static_cast<uint8_t>(key_idx)))
 							{
@@ -1242,7 +1681,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
-		if (!ApplyProjectionBackedFilters(std::move(out), deferred_post_join_filters, state, out))
+		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, state, out))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",

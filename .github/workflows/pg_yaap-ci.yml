@@ -35,6 +35,7 @@ jobs:
           libicu-dev \
           bison \
           flex \
+          ripgrep \
           git
 
     - name: Install LLVM toolchain from official apt (try highest available)
@@ -130,6 +131,8 @@ jobs:
 
         # Run Python integration suites
         for t in \
+          tests/core_host_adapter.py \
+          tests/batch2_window_setop_join.py \
           tests/hybrid_hash_join.py \
           tests/right_outer_hash_join.py \
           tests/memory_runtime.py \

@@ -41,14 +41,18 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 16.6s (22/22) vs pg_duckdb v1.2.2 63.3s (3.82×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
+      alt="TPC-H SF10: 8.8s (22/22, Gemini Neon best-tuned) vs pg_duckdb v1.2.2 58.5s (6.65×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
     />
   </picture>
 </p>
 
 <p align="center">
   <sub>
-    <a href="#benchmark">Benchmark methodology and detailed results</a>
+    <a href="docs/benchmarks/README.md">Benchmark methodology</a> ·
+    <a href="docs/benchmarks/tpch-sf10.md">TPC-H SF10</a> ·
+    <a href="docs/benchmarks/tpch-sf100.md">TPC-H SF100</a> ·
+    <a href="docs/benchmarks/tpcds-sf10.md">TPC-DS SF10</a> ·
+    <a href="docs/benchmarks/tpcds-sf100.md">TPC-DS SF100</a>
   </sub>
 </p>
 
@@ -81,45 +85,17 @@ Scheduler details and worker coordination: [docs/pipeline_runtime.md](docs/pipel
 
 ## Benchmark
 
-Controlled runs on **Apple M4 Pro (14 cores, 24 GB RAM)** sharing the **same PostgreSQL 18.3 server configuration** (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, worker AIO; full setups and per-query details in [docs/benchmark.md](docs/benchmark.md)):
+All runs execute on **Apple M4 Pro (14 cores: 10 P-cores + 4 E-cores, 24 GB RAM)** and PostgreSQL `18.3` `UTF8` native heap tables without secondary indexes (see the top snapshot card above; full methodology, charts, and per-query breakdowns live under [docs/benchmarks/](docs/benchmarks/README.md)):
 
-### TPC-H
+- **TPC-H SF10:** Compares each engine under its **best configuration tuned by Gemini Neon** (`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`; PostgreSQL server and engine parameters are **not identical** across engines; under identical `4GB SB / 12w` server settings, `pg_yaap` runs in `13.12 s` vs `pg_duckdb 62.16 s`).
+- **TPC-H SF100 & TPC-DS (SF10 / SF100):** Controlled runs sharing the **same PostgreSQL 18.3 server configuration** (`4GB shared_buffers`, `12` workers, worker AIO). `pg_yaap.memory_limit` caps shared DSA breaker payloads rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
 
-| Scale | Engine | Completed | Timeout / Fail | SQL Time (Completed) | Total (Timeout = Cap) | Setup / Policy |
-|---|---|---:|---:|---:|---:|---|
-| **SF10** | `pg_yaap` | **22 / 22** | 0 | **16.6 s** | **16.6 s** | `16.8 s` wall, 12 workers, `8GB` `memory_limit`, `30 s` cap, no secondary indexes (`3.82×` vs `pg_duckdb`) |
-| **SF10** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 63.3 s | 63.3 s | DuckDB `v2.0.1`, `8GB`, `8` PG scan workers / `2` threads, `30 s` cap |
-| **SF10** | PostgreSQL `18.3` | 19 / 22 | 3 TO | 56.0 s | 146.0 s+ | Native parallel (`12` workers); Q2, Q17, Q20 counted as `30 s` (`3 × 30 s`) |
-| **SF100** | `pg_yaap` | **22 / 22** | 0 | **391.4 s** | **391.4 s** | ~125 GB DB, `391.7 s` wall, 12 workers, `8GB`, `100 s` cap; **22/22 exact match** (`1.81×` vs `pg_duckdb`) |
-| **SF100** | `pg_duckdb v1.2.2` | **22 / 22** | 0 | 710.2 s | 710.2 s | DuckDB `v2.0.1`, `8GB`, `8` PG scan workers / `2` threads, `100 s` cap |
-| **SF100** | PostgreSQL `18.3` | 16 / 22 | 6 TO | 501.4 s | 1,101.4 s+ | Native parallel (`12` workers); Q2, Q9, Q17, Q18, Q20, Q21 counted as `100 s` (`6 × 100 s`) |
-
-Timed-out queries are billed at the `statement_timeout` cap (`30 s` at SF10, `100 s` at SF100), with `+` marking lower-bound totals. `pg_yaap.memory_limit` caps shared breaker payloads in DSA rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
-
-![TPC-H SF10 total runtime comparison](imgs/sf10_total.svg)
-
-![TPC-H SF10 per-query runtime comparison](imgs/comparison.svg)
-
-![TPC-H SF100 per-query runtime comparison](imgs/comparison-sf100.svg)
-
-### TPC-DS
-
-All **99 TPC-DS queries (103 SQL statements)** on the same Apple M4 Pro host and PostgreSQL `18.3` instance (`UTF8` heap tables, `shared_buffers=4GB`, `max_parallel_workers=12`, worker AIO):
-
-| Scale | Engine | Completed | Timeout / Fail | Shared Completed | All 103 Total | Setup / Policy |
-|---|---|---:|---:|---:|---:|---|
-| **SF10** | `pg_yaap` | **103 / 103** | 0 | **191.5 s** (`100`) | **204.5 s** | ~20 GB DB, 12 workers, `4GB` `memory_limit`, `120 s` cap; **`1.59×`** total / **`2.21×`** geomean (`82/100` faster) |
-| **SF10** | `pg_duckdb v1.2.2` | 100 / 103 | 1 TO / 2 Err | 304.6 s (`100`) | — | DuckDB `v2.0.1`, default scan (`4GB`, `2` workers / `2` threads); `q95` TO (`60 s`), `q02`/`q59` filter error |
-| **SF100** | `pg_yaap` | **103 / 103** | 0 | **1,535.7 s** (`98`) | **1,818.6 s** | ~107 GB DB (0 indexes), 12 workers, `8GB` `memory_limit`, `180 s` cap; **`1.55×`** total / **`1.77×`** geomean (`90/98` faster) |
-| **SF100** | `pg_duckdb v1.2.2` | 98 / 103 | 3 TO / 2 Err | 2,384.4 s (`98`) | — | DuckDB `v2.0.1`, default scan (`4GB`, `2` workers / `2` threads), `180 s` cap; `q23a`/`q23b`/`q95` TO, `q02`/`q59` filter error |
-
-`Shared Completed` sums only the queries completed by both engines (`100` at SF10, `98` at SF100). On all verified queries, `pg_yaap` matches reference outputs (`75` exact + `27` close numeric rounding at SF10; `70` exact + `28` close numeric rounding at SF100); `pg_duckdb` hit an internal filter error on `q02`/`q59` (`__internal_tablefilter_selectivity_optional`) and timed out on `q95` (SF10) and `q23a`/`q23b`/`q95` (SF100).
-
-![TPC-DS SF10 and SF100 total runtime comparison](imgs/tpcds_total.svg)
-
-![TPC-DS SF10 per-query runtime comparison](imgs/tpcds_sf10_comparison.svg)
-
-![TPC-DS SF100 per-query runtime comparison](imgs/tpcds_sf100_comparison.svg)
+| Suite | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | Detailed Breakdown & Charts |
+|---|---:|---:|---:|---|
+| **TPC-H SF10** (`22/22`) | **8.8 s** (`best2: 8.4 s`) | 58.5 s (`best2: 57.8 s`) | 146.0 s+ (`19/22`, `3×30s` TO) | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md) (`6.65×`; tuning: [`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)) |
+| **TPC-H SF100** (`22/22`) | **391.4 s** | 710.2 s | 1,101.4 s+ (`16/22`, `6×100s` TO) | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md) (`1.81×`) |
+| **TPC-DS SF10** (`103/103`) | **191.5 s** (`100`) / **204.5 s** (`103`) | 304.6 s (`100`, `1` TO / `2` Err) | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md) (`1.59×` total / `2.21×` geomean) |
+| **TPC-DS SF100** (`103/103`) | **1,535.7 s** (`98`) / **1,818.6 s** (`103`) | 2,384.4 s (`98`, `3` TO / `2` Err) | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md) (`1.55×` total / `1.77×` geomean) |
 
 ## Execution in Action
 
@@ -232,7 +208,7 @@ Python suite, environment variables, and CI details: [docs/testing.md](docs/test
 ## Documentation
 
 - **Core Architecture:** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md) ([diagram](imgs/pipeline_runtime.svg))
-- **Usage & Validation:** [Configuration](docs/configuration.md) · [Docker & TPC-H](docs/docker.md) · [Benchmarks](docs/benchmark.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
+- **Usage & Validation:** [Configuration](docs/configuration.md) · [Docker & TPC-H](docs/docker.md) · [Benchmarks](docs/benchmarks/README.md) ([TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100](docs/benchmarks/tpch-sf100.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)) · [SF10 Tuning: pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
 
 ## Acknowledgements & License
 

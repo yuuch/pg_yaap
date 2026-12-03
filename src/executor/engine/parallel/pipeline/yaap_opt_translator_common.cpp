@@ -135,7 +135,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 						return RewritePipelineFilterExpr(projection->select_list[ordinal], projection->children[0].get());
 				}
 			}
-			return std::make_unique<BoundColumnRefExpression>(column->binding, column->table_name, column->column_name);
+			return column->Clone();
 		}
 		case ExpressionType::BOUND_CONSTANT:
 		{
@@ -153,7 +153,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 		case ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *function = static_cast<const BoundFunctionExpression *>(expr);
-			auto clone = std::make_unique<BoundFunctionExpression>(function->function_name, function->op_oid);
+			auto clone = function->CloneHeader();
 			for (const auto &child : function->children)
 				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
 			return clone;
@@ -161,10 +161,36 @@ RewritePipelineFilterExpr(const Expression *expr,
 		case ExpressionType::BOUND_CONJUNCTION:
 		{
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->bool_expr_type);
+			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
+			clone->return_type = conjunction->return_type;
 			for (const auto &child : conjunction->children)
 				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
 			return clone;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			auto clone = std::make_unique<BoundCaseExpression>(cs->return_type);
+			clone->case_checks.reserve(cs->case_checks.size());
+			for (const auto &chk : cs->case_checks)
+			{
+				yaap::CaseCheck out_chk;
+				out_chk.when_expr = RewritePipelineFilterExpr(chk.when_expr.get(), source_op);
+				out_chk.then_expr = RewritePipelineFilterExpr(chk.then_expr.get(), source_op);
+				clone->case_checks.push_back(std::move(out_chk));
+			}
+			if (cs->else_expr)
+				clone->else_expr = RewritePipelineFilterExpr(cs->else_expr.get(), source_op);
+			return clone;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			return std::make_unique<BoundCastExpression>(
+				RewritePipelineFilterExpr(cast->child.get(), source_op),
+				cast->return_type,
+				cast->bound_fn,
+				cast->try_cast);
 		}
 		default:
 			return nullptr;
@@ -176,11 +202,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 bool
 UseInt32CharDecodeForType(Oid type_oid, int32 typmod)
 {
-	if (type_oid == CHAROID)
-		return true;
-	if (type_oid != BPCHAROID || typmod < VARHDRSZ)
-		return false;
-	return (typmod - VARHDRSZ) == 1;
+	return yaap::adapter::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
 }
 
 dsa_pointer
@@ -378,6 +400,77 @@ CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out)
 				CollectReferencedColumns(child.get(), out);
 			return;
 		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				CollectReferencedColumns(chk.when_expr.get(), out);
+				CollectReferencedColumns(chk.then_expr.get(), out);
+			}
+			CollectReferencedColumns(cs->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			CollectReferencedColumns(cast->child.get(), out);
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+void
+CollectBoundColumnRefs(const Expression *expr,
+					   std::vector<const BoundColumnRefExpression *> &out)
+{
+	if (expr == nullptr)
+		return;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF:
+			out.push_back(static_cast<const BoundColumnRefExpression *>(expr));
+			return;
+		case ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *func = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &child : func->children)
+				CollectBoundColumnRefs(child.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			for (const auto &child : agg->children)
+				CollectBoundColumnRefs(child.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			for (const auto &child : conj->children)
+				CollectBoundColumnRefs(child.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				CollectBoundColumnRefs(chk.when_expr.get(), out);
+				CollectBoundColumnRefs(chk.then_expr.get(), out);
+			}
+			CollectBoundColumnRefs(cs->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			CollectBoundColumnRefs(cast->child.get(), out);
+			return;
+		}
 		default:
 			return;
 	}
@@ -417,6 +510,23 @@ CollectReferencedSourceColumns(const Expression *expr,
 			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
 			for (const auto &child : conj->children)
 				CollectReferencedSourceColumns(child.get(), source_op, out);
+			return;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				CollectReferencedSourceColumns(chk.when_expr.get(), source_op, out);
+				CollectReferencedSourceColumns(chk.then_expr.get(), source_op, out);
+			}
+			CollectReferencedSourceColumns(cs->else_expr.get(), source_op, out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			CollectReferencedSourceColumns(cast->child.get(), source_op, out);
 			return;
 		}
 		default:
@@ -562,10 +672,10 @@ LookupPassthroughColumn(const ColumnRef &ref,
 }
 
 bool
-ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
-							 const std::vector<Expression *> &filters,
-							 PgYaapQueryState *state,
-							 OptimizerNodeTranslation &out)
+ApplyCompiledFilters(OptimizerNodeTranslation node,
+					 const std::vector<Expression *> &filters,
+					 PgYaapQueryState *state,
+					 OptimizerNodeTranslation &out)
 {
 	if (filters.empty())
 	{
@@ -575,126 +685,23 @@ ApplyProjectionBackedFilters(OptimizerNodeTranslation node,
 	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
 		return false;
 
-	std::vector<ProjectStep> proj_steps;
-	std::vector<ProjectExprDesc> proj_exprs;
-	std::vector<char> proj_string_consts;
-	std::vector<uint8_t> cond_slots;
-	uint8_t next_slot = NextFreeSlot(node.schema);
-	for (Expression *filter_expr : filters)
+	yaap::core::ExprProgram filter_program;
+	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program))
+		return false;
+	if (filter_program.exprs.empty())
 	{
-		const uint16_t first_step = static_cast<uint16_t>(proj_steps.size());
-		uint8_t cond_slot = 0;
-		if (!LowerOptimizerBoolExpr(filter_expr, proj_steps, &proj_string_consts, next_slot, node.cols, node.schema, cond_slot))
-			return false;
-		if (proj_steps.size() > first_step)
-		{
-			proj_exprs.push_back(ProjectExprDesc{
-				first_step,
-				static_cast<uint16_t>(proj_steps.size() - first_step),
-				cond_slot,
-				0,
-				0});
-		}
-		cond_slots.push_back(cond_slot);
-	}
-
-	std::vector<ColumnSchema> extended_schema = node.schema;
-	std::vector<FilterInputDesc> filter_inputs;
-	std::vector<FilterExprDesc> filter_exprs;
-	std::vector<FilterStep> filter_steps;
-	for (size_t i = 0; i < cond_slots.size(); ++i)
-	{
-		const uint8_t cond_slot = cond_slots[i];
-		bool already_in_schema = false;
-		for (const ColumnSchema &cs : extended_schema)
-		{
-			if (cs.chunk_slot == cond_slot &&
-				(cs.decode_kind == ColumnDecodeKind::INT64_INT8 || cs.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED))
-			{
-				already_in_schema = true;
-				break;
-			}
-		}
-		if (!already_in_schema)
-		{
-			ColumnSchema cond_cs{};
-			cond_cs.type_oid = INT8OID;
-			cond_cs.typmod = -1;
-			cond_cs.typlen = 8;
-			cond_cs.typbyval = true;
-			cond_cs.decode_kind = ColumnDecodeKind::INT64_INT8;
-			cond_cs.chunk_slot = cond_slot;
-			cond_cs.src_attno = static_cast<int16_t>(cond_slot + 1);
-			extended_schema.push_back(cond_cs);
-		}
-		const uint16_t input_idx = static_cast<uint16_t>(filter_inputs.size());
-		FilterInputDesc in_desc{};
-		in_desc.attno = static_cast<uint16_t>(cond_slot + 1);
-		in_desc.dst_col = static_cast<uint8_t>(input_idx);
-		in_desc.decode_kind = ColumnDecodeKind::INT64_INT8;
-		in_desc.source_decode_kind = ColumnDecodeKind::INT64_INT8;
-		in_desc.numeric_scale = 0;
-		in_desc._pad0 = 0;
-		filter_inputs.push_back(in_desc);
-
-		const uint16_t step_idx = static_cast<uint16_t>(filter_steps.size());
-		FilterStep step{};
-		step.op = FilterStepOp::INT64_CMP_CONST;
-		step.cmp_op = QualOp::EQ;
-		step.left_idx = input_idx;
-		step.right_idx = 0;
-		step.out_bool_reg = 0;
-		step.const_value = 1;
-		step.const_offset = 0;
-		step.const_len = 0;
-		filter_steps.push_back(step);
-
-		FilterExprDesc expr_desc{};
-		expr_desc.first_step_idx = step_idx;
-		expr_desc.n_steps = 1;
-		expr_desc.output_bool_reg = 0;
-		filter_exprs.push_back(expr_desc);
+		out = std::move(node);
+		return true;
 	}
 
 	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
-	dsa_pointer ext_schema_dp = BuildSchemaDescriptorFromColumns(extended_schema, state->runtime_dsa);
-	if (!DsaPointerIsValid(input_schema_dp) || !DsaPointerIsValid(ext_schema_dp))
+	if (!DsaPointerIsValid(input_schema_dp))
 		return false;
 
-	std::unique_ptr<PipelineOperator> cur_op = std::move(node.op);
-	if (!proj_exprs.empty())
-	{
-		PgVector<ProjectExprDesc> expr_descs_vec;
-		expr_descs_vec.assign(proj_exprs.begin(), proj_exprs.end());
-		PgVector<ProjectStep> steps_vec;
-		steps_vec.assign(proj_steps.begin(), proj_steps.end());
-		PgVector<char> string_consts_vec;
-		string_consts_vec.assign(proj_string_consts.begin(), proj_string_consts.end());
-		dsa_pointer expr_descs_dp = BuildFilterArray(state->runtime_dsa, proj_exprs.data(), sizeof(ProjectExprDesc), proj_exprs.size());
-		dsa_pointer steps_dp = BuildFilterArray(state->runtime_dsa, proj_steps.data(), sizeof(ProjectStep), proj_steps.size());
-		dsa_pointer string_consts_dp = proj_string_consts.empty() ? InvalidDsaPointer
-			: BuildFilterArray(state->runtime_dsa, proj_string_consts.data(), sizeof(char), proj_string_consts.size());
-		auto project_op = std::make_unique<PipelineProjection>(
-			input_schema_dp,
-			ext_schema_dp,
-			std::move(expr_descs_vec),
-			std::move(steps_vec),
-			expr_descs_dp,
-			steps_dp,
-			nullptr,
-			std::move(string_consts_vec),
-			string_consts_dp);
-		project_op->AddChild(std::move(cur_op));
-		cur_op = std::move(project_op);
-	}
-
 	auto filter_op = std::make_unique<PipelineFilter>(
-		ext_schema_dp,
-		PgVector<FilterInputDesc>(filter_inputs.begin(), filter_inputs.end()),
-		PgVector<FilterExprDesc>(filter_exprs.begin(), filter_exprs.end()),
-		PgVector<FilterStep>(filter_steps.begin(), filter_steps.end()),
-		PgVector<char>());
-	filter_op->AddChild(std::move(cur_op));
+		input_schema_dp,
+		std::move(filter_program));
+	filter_op->AddChild(std::move(node.op));
 	node.op = std::move(filter_op);
 	out = std::move(node);
 	return true;
@@ -707,47 +714,8 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  PgYaapQueryState *state,
 						  OptimizerNodeTranslation &out)
 {
-	if (filters.empty())
-	{
-		out = std::move(node);
-		return true;
-	}
-	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
-		return false;
 	(void) source_agg;
-
-	std::vector<ColumnSchema> filter_schema = node.schema;
-	for (ColumnSchema &col : filter_schema)
-		col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
-
-	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
-	if (!DsaPointerIsValid(input_schema_dp))
-		return false;
-
-	std::vector<FilterInputDesc> filter_inputs;
-	std::vector<FilterExprDesc> filter_exprs;
-	std::vector<FilterStep> filter_steps;
-	std::vector<char> filter_string_consts;
-	if (!LowerScanFilters(filters,
-						  &node.outputs,
-						  node.cols,
-						  filter_schema,
-						  filter_inputs,
-						  filter_exprs,
-						  filter_steps,
-						  filter_string_consts))
-		return ApplyProjectionBackedFilters(std::move(node), filters, state, out);
-
-	auto filter_op = std::make_unique<PipelineFilter>(
-		input_schema_dp,
-		PgVector<FilterInputDesc>(filter_inputs.begin(), filter_inputs.end()),
-		PgVector<FilterExprDesc>(filter_exprs.begin(), filter_exprs.end()),
-		PgVector<FilterStep>(filter_steps.begin(), filter_steps.end()),
-		PgVector<char>(filter_string_consts.begin(), filter_string_consts.end()));
-	filter_op->AddChild(std::move(node.op));
-	node.op = std::move(filter_op);
-	out = std::move(node);
-	return true;
+	return ApplyCompiledFilters(std::move(node), filters, state, out);
 }
 
 bool
@@ -765,10 +733,6 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
 		return false;
 
-	std::vector<ColumnSchema> filter_schema = node.schema;
-	for (ColumnSchema &col : filter_schema)
-		col.src_attno = static_cast<int16_t>(col.chunk_slot + 1);
-
 	std::vector<std::unique_ptr<Expression>> rewritten_storage;
 	std::vector<Expression *> rewritten_filters;
 	rewritten_storage.reserve(filters.size());
@@ -782,58 +746,34 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 		rewritten_storage.push_back(std::move(rewritten));
 	}
 
-	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
-	if (!DsaPointerIsValid(input_schema_dp))
-		return false;
-
-	std::vector<FilterInputDesc> filter_inputs;
-	std::vector<FilterExprDesc> filter_exprs;
-	std::vector<FilterStep> filter_steps;
-	std::vector<char> filter_string_consts;
-	if (!LowerScanFilters(rewritten_filters,
-						  &node.outputs,
-						  node.cols,
-						  filter_schema,
-						  filter_inputs,
-						  filter_exprs,
-						  filter_steps,
-						  filter_string_consts))
+	yaap::core::ExprProgram rewritten_program;
+	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program))
 	{
-		if (ApplyProjectionBackedFilters(std::move(node), filters, state, out))
+		if (rewritten_program.exprs.empty())
+		{
+			out = std::move(node);
 			return true;
-		return false;
+		}
+		dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
+		if (!DsaPointerIsValid(input_schema_dp))
+			return false;
+		auto filter_op = std::make_unique<PipelineFilter>(
+			input_schema_dp,
+			std::move(rewritten_program));
+		filter_op->AddChild(std::move(node.op));
+		node.op = std::move(filter_op);
+		out = std::move(node);
+		return true;
 	}
 
-	auto filter_op = std::make_unique<PipelineFilter>(
-		input_schema_dp,
-		PgVector<FilterInputDesc>(filter_inputs.begin(), filter_inputs.end()),
-		PgVector<FilterExprDesc>(filter_exprs.begin(), filter_exprs.end()),
-		PgVector<FilterStep>(filter_steps.begin(), filter_steps.end()),
-		PgVector<char>(filter_string_consts.begin(), filter_string_consts.end()));
-	filter_op->AddChild(std::move(node.op));
-	node.op = std::move(filter_op);
-	out = std::move(node);
-	return true;
+	return ApplyCompiledFilters(std::move(node), filters, state, out);
 }
 
 bool
 IsComparisonName(const std::string &name)
 {
 	return name == "<" || name == "<=" || name == "=" || name == ">=" || name == ">" || name == "<>" ||
-		   name == "!=" || name == "~~";
-}
-
-bool
-MapComparisonNameToQualOp(const std::string &name, QualOp &out)
-{
-	if (name == "<=") out = QualOp::LE;
-	else if (name == "<") out = QualOp::LT;
-	else if (name == "=") out = QualOp::EQ;
-	else if (name == ">=") out = QualOp::GE;
-	else if (name == ">") out = QualOp::GT;
-	else if (name == "<>" || name == "!=") out = QualOp::NE;
-	else return false;
-	return true;
+		   name == "!=" || name == "~~" || name == "like";
 }
 
 bool
@@ -866,11 +806,35 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 	if (expr == nullptr)
 		return false;
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
-		return TryParseUInt64(static_cast<const BoundConstantExpression *>(expr)->value, out);
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		if (c->IsNull())
+			return false;
+		if (c->val.HasInt64())
+		{
+			const int64_t val = c->val.GetInt64();
+			if (val < 0)
+				return false;
+			out = static_cast<uint64_t>(val);
+			return true;
+		}
+		return TryParseUInt64(c->Text(), out);
+	}
+	if (expr->type == ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const BoundCastExpression *>(expr);
+		if (cast->child != nullptr &&
+			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
+			return TryParseLimitExpression(cast->child.get(), out);
+		return false;
+	}
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
 	{
 		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-		if (func->children.size() == 1 && IsLimitCoercionFunction(func->function_name))
+		if (func->children.size() == 1 &&
+			(IsLimitCoercionFunction(func->function_name) ||
+			 (func->function_name == "cast" &&
+			  (func->return_type.IsNumericOrInt() || func->return_type.IsFloatingPoint()))))
 			return TryParseLimitExpression(func->children[0].get(), out);
 	}
 	return false;
@@ -879,20 +843,10 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 bool
 ConvertConstantToDatum(const BoundConstantExpression *constant, Oid target_type, int32 typmod, Datum &out)
 {
-	if (constant == nullptr || constant->is_null || !OidIsValid(target_type))
+	if (constant == nullptr || constant->IsNull())
 		return false;
-	Oid input_func = InvalidOid;
-	Oid ioparam = InvalidOid;
-	getTypeInputInfo(target_type, &input_func, &ioparam);
-	FmgrInfo flinfo;
-	fmgr_info(input_func, &flinfo);
-	ErrorSaveContext escontext = {T_ErrorSaveContext};
-	return InputFunctionCallSafe(&flinfo,
-								 const_cast<char *>(constant->value.c_str()),
-								 ioparam,
-								 typmod,
-								 reinterpret_cast<Node *>(&escontext),
-								 &out);
+	return yaap::adapter::postgres::PgEdgeCodec::ConvertTextToDatumOid(
+		constant->Text().c_str(), target_type, typmod, out);
 }
 
 bool
@@ -910,15 +864,17 @@ ScaleNumericDatumToTargetScale(Datum numeric_datum, int8_t target_scale, int64_t
 bool
 ScaleNumericConstantToInt64(const BoundConstantExpression *constant, int8_t &out_scale, int64_t &out_value)
 {
-	if (constant == nullptr || constant->is_null)
+	if (constant == nullptr || constant->IsNull())
 		return false;
-	const std::string &value = constant->value;
+	const std::string &value = constant->Text();
 	if (!LooksLikeNumericLiteral(value))
 		return false;
 	size_t dot = value.find('.');
 	out_scale = (dot == std::string::npos) ? 0 : static_cast<int8_t>(value.size() - dot - 1);
 	Datum numeric_datum = 0;
-	if (!ConvertConstantToDatum(constant, NUMERICOID, -1, numeric_datum))
+	const Oid numeric_oid =
+		yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Decimal());
+	if (!ConvertConstantToDatum(constant, numeric_oid, -1, numeric_datum))
 		return false;
 	return ScaleNumericDatumToTargetScale(numeric_datum, out_scale, out_value);
 }
@@ -926,12 +882,14 @@ ScaleNumericConstantToInt64(const BoundConstantExpression *constant, int8_t &out
 bool
 ScaleNumericConstantToTargetScale(const BoundConstantExpression *constant, int8_t target_scale, int64_t &out_value)
 {
-	if (constant == nullptr || constant->is_null)
+	if (constant == nullptr || constant->IsNull())
 		return false;
-	if (!LooksLikeNumericLiteral(constant->value))
+	if (!LooksLikeNumericLiteral(constant->Text()))
 		return false;
 	Datum numeric_datum = 0;
-	if (!ConvertConstantToDatum(constant, NUMERICOID, -1, numeric_datum))
+	const Oid numeric_oid =
+		yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Decimal());
+	if (!ConvertConstantToDatum(constant, numeric_oid, -1, numeric_datum))
 		return false;
 	return ScaleNumericDatumToTargetScale(numeric_datum, target_scale, out_value);
 }
@@ -939,16 +897,18 @@ ScaleNumericConstantToTargetScale(const BoundConstantExpression *constant, int8_
 bool
 ScaleIntegralConstantToTargetScale(const BoundConstantExpression *constant, int8_t target_scale, int64_t &out_value)
 {
-	if (constant == nullptr || constant->is_null || target_scale < 0)
+	if (constant == nullptr || constant->IsNull() || target_scale < 0)
 		return false;
 	int64_t base_value = 0;
-	if (pg_strcasecmp(constant->value.c_str(), "true") == 0)
+	if (constant->val.HasInt64())
+		base_value = constant->val.GetInt64();
+	else if (pg_strcasecmp(constant->Text().c_str(), "true") == 0)
 		base_value = 1;
-	else if (pg_strcasecmp(constant->value.c_str(), "false") == 0)
+	else if (pg_strcasecmp(constant->Text().c_str(), "false") == 0)
 		base_value = 0;
 	else
 	{
-		const char *ptr = constant->value.c_str();
+		const char *ptr = constant->Text().c_str();
 		char *end = nullptr;
 		errno = 0;
 		long long value = std::strtoll(ptr, &end, 10);
@@ -966,175 +926,11 @@ ScaleIntegralConstantToTargetScale(const BoundConstantExpression *constant, int8
 bool
 ScaleConstantToTargetScale(const BoundConstantExpression *constant, int8_t target_scale, int64_t &out_value)
 {
-	if (constant == nullptr || constant->is_null)
+	if (constant == nullptr || constant->IsNull())
 		return false;
-	if (constant->value.find('.') != std::string::npos)
+	if (constant->Text().find('.') != std::string::npos)
 		return ScaleNumericConstantToTargetScale(constant, target_scale, out_value);
 	return ScaleIntegralConstantToTargetScale(constant, target_scale, out_value);
-}
-
-bool
-TryExtractShortStringConst(const BoundConstantExpression *constant, uint8_t &out_len, int64_t &out_value)
-{
-	if (constant == nullptr || constant->is_null)
-		return false;
-	const size_t len = constant->value.size();
-	if (len > 8)
-		return false;
-	out_len = static_cast<uint8_t>(len);
-	out_value = 0;
-	if (len > 0)
-		std::memcpy(&out_value, constant->value.data(), len);
-	return true;
-}
-
-bool
-StoreStringConstBytes(const BoundConstantExpression *constant,
-					  Oid type_oid,
-					  int32 typmod,
-					  std::vector<char> &pool,
-					  uint32_t &out_offset,
-					  uint32_t &out_len,
-					  uint64_t &out_inline_value)
-{
-	if (constant == nullptr || constant->is_null)
-		return false;
-	Datum datum = 0;
-	if (!ConvertConstantToDatum(constant, type_oid, typmod, datum))
-		return false;
-	const char *ptr = nullptr;
-	size_t len = 0;
-	if (type_oid == BPCHAROID || type_oid == TEXTOID || type_oid == VARCHAROID)
-	{
-		text *txt = DatumGetTextPP(datum);
-		ptr = VARDATA_ANY(txt);
-		len = VARSIZE_ANY_EXHDR(txt);
-	}
-	else if (type_oid == NAMEOID)
-	{
-		Name nm = DatumGetName(datum);
-		ptr = NameStr(*nm);
-		len = strnlen(ptr, NAMEDATALEN);
-	}
-	else
-	{
-		ptr = constant->value.data();
-		len = constant->value.size();
-	}
-	out_len = static_cast<uint32_t>(len);
-	if (len <= sizeof(out_inline_value))
-	{
-		out_offset = UINT32_MAX;
-		out_inline_value = 0;
-		if (len > 0)
-			std::memcpy(&out_inline_value, ptr, len);
-		return true;
-	}
-	out_offset = static_cast<uint32_t>(pool.size());
-	out_inline_value = 0;
-	pool.insert(pool.end(), ptr, ptr + len);
-	return true;
-}
-
-bool
-ExtractCharFilterConst(const BoundConstantExpression *constant, int32_t &out_value)
-{
-	if (constant == nullptr || constant->is_null)
-		return false;
-	if (constant->value.empty())
-		return false;
-	out_value = static_cast<unsigned char>(constant->value[0]);
-	return true;
-}
-
-bool
-TryExtractLikePattern(const BoundConstantExpression *constant,
-					  bool &out_prefix,
-					  std::string &out_match)
-{
-	if (constant == nullptr || constant->is_null)
-		return false;
-	const std::string &pattern = constant->value;
-	const size_t first_pct = pattern.find('%');
-	const size_t first_us = pattern.find('_');
-	if (first_us != std::string::npos)
-		return false;
-	if (first_pct == std::string::npos)
-	{
-		out_prefix = true;
-		out_match = pattern;
-		return true;
-	}
-	if (pattern.find('%', first_pct + 1) == std::string::npos)
-	{
-		if (first_pct == pattern.size() - 1)
-		{
-			out_prefix = true;
-			out_match = pattern.substr(0, pattern.size() - 1);
-			return true;
-		}
-		if (first_pct == 0)
-		{
-			out_prefix = false;
-			out_match = pattern.substr(1);
-			return !out_match.empty() && out_match.find('%') == std::string::npos;
-		}
-	}
-	if (pattern.size() >= 2 && pattern.front() == '%' && pattern.back() == '%' &&
-		pattern.substr(1, pattern.size() - 2).find('%') == std::string::npos)
-	{
-		out_prefix = false;
-		out_match = pattern.substr(1, pattern.size() - 2);
-		return !out_match.empty();
-	}
-	return false;
-}
-
-bool
-EvaluateDateExpression(const Expression *expr, DateADT &out)
-{
-	if (expr == nullptr)
-		return false;
-	if (expr->type == ExpressionType::BOUND_CONSTANT)
-	{
-		Datum datum = 0;
-		if (!ConvertConstantToDatum(static_cast<const BoundConstantExpression *>(expr), DATEOID, -1, datum))
-			return false;
-		out = DatumGetDateADT(datum);
-		return true;
-	}
-	if (expr->type != ExpressionType::BOUND_FUNCTION)
-		return false;
-	const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-	if (func->children.size() == 1 &&
-		(func->function_name == "date" || IsTransparentCastFunctionName(func->function_name)))
-		return EvaluateDateExpression(func->children[0].get(), out);
-	if (func->children.size() != 2 || (func->function_name != "+" && func->function_name != "-"))
-		return false;
-	DateADT base = 0;
-	if (!EvaluateDateExpression(func->children[0].get(), base))
-		return false;
-	const auto *interval_const = dynamic_cast<const BoundConstantExpression *>(func->children[1].get());
-	if (interval_const == nullptr || interval_const->is_null)
-		return false;
-	Datum interval_datum = 0;
-	if (!ConvertConstantToDatum(interval_const, INTERVALOID, -1, interval_datum))
-		return false;
-	Datum result = (func->function_name == "+")
-		? DirectFunctionCall2(date_pl_interval, DateADTGetDatum(base), interval_datum)
-		: DirectFunctionCall2(date_mi_interval, DateADTGetDatum(base), interval_datum);
-	Timestamp ts = DatumGetTimestamp(result);
-	int64 days = ts / USECS_PER_DAY;
-	int64 rem = ts % USECS_PER_DAY;
-	if (rem < 0)
-	{
-		days -= 1;
-		rem += USECS_PER_DAY;
-	}
-	if (rem != 0)
-		return false;
-	out = static_cast<DateADT>(days);
-	return true;
 }
 
 std::vector<bool>
@@ -1305,11 +1101,16 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 						   std::vector<FilterInputDesc> &inputs,
 						   uint16_t &out_idx)
 {
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(col);
 	for (size_t i = 0; i < inputs.size(); ++i)
 	{
 		if (inputs[i].attno == static_cast<uint16_t>(col.src_attno) &&
-			inputs[i].decode_kind == col.decode_kind &&
-			inputs[i].source_decode_kind == col.decode_kind)
+			inputs[i].storage_phys == col.storage_phys &&
+			inputs[i].source_phys == col.storage_phys &&
+			inputs[i].is_decimal() == col_is_dec &&
+			inputs[i].source_is_decimal() == col_is_dec &&
+			inputs[i].source_is_single_byte_char() == col_is_char1)
 		{
 			out_idx = static_cast<uint16_t>(i);
 			return true;
@@ -1318,65 +1119,30 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 	if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS || col.src_attno <= 0)
 		return false;
 	uint8_t numeric_scale = 0;
-	if (col.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	if (col_is_dec)
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(col, scale))
 			return false;
 		numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
 	}
+	uint8_t flags = pg_yaap::pipeline::kFilterInputFlagNone;
+	if (col_is_dec)
+	{
+		flags |= pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+			pg_yaap::pipeline::kFilterInputFlagSourceDecimal;
+	}
+	if (col_is_char1)
+		flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
 	out_idx = static_cast<uint16_t>(inputs.size());
 	inputs.push_back(FilterInputDesc{
 		static_cast<uint16_t>(col.src_attno),
 		static_cast<uint8_t>(out_idx),
-		col.decode_kind,
-		col.decode_kind,
+		col.storage_phys,
+		col.storage_phys,
 		numeric_scale,
-		0});
-	return true;
-}
-
-bool
-LookupOrAddScanFilterInputAs(const ColumnSchema &col,
-							 ColumnDecodeKind target_decode_kind,
-							 uint8_t target_numeric_scale,
-							 std::vector<FilterInputDesc> &inputs,
-							 uint16_t &out_idx)
-{
-	if (col.src_attno <= 0 || inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
-		return false;
-
-	FilterInputDesc desc{
-		static_cast<uint16_t>(col.src_attno),
-		0,
-		target_decode_kind,
-		col.decode_kind,
-		target_numeric_scale,
-		0};
-	if (target_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		col.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-	{
-		int8_t scale = 0;
-		if (!ColumnNumericScale(col, scale))
-			return false;
-		desc.numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
-	}
-
-	for (size_t i = 0; i < inputs.size(); ++i)
-	{
-		const auto &existing = inputs[i];
-		if (existing.attno == desc.attno &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
-			existing.numeric_scale == desc.numeric_scale)
-		{
-			out_idx = static_cast<uint16_t>(i);
-			return true;
-		}
-	}
-	desc.dst_col = static_cast<uint8_t>(inputs.size());
-	out_idx = static_cast<uint16_t>(inputs.size());
-	inputs.push_back(desc);
+		flags});
 	return true;
 }
 
@@ -1395,22 +1161,31 @@ LookupOrAddJoinFilterInput(const ColumnRef &ref,
 	{
 		desc.side = HashJoinOutputSide::LEFT;
 		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.decode_kind = out_col->decode_kind;
-		desc.source_decode_kind = out_col->decode_kind;
+		desc.storage_phys = out_col->storage_phys;
+		desc.source_phys = out_col->storage_phys;
 		desc.numeric_scale = 0;
 	}
 	else if (LookupRawColumn(ref, right_cols, right_schema, out_col))
 	{
 		desc.side = HashJoinOutputSide::RIGHT;
 		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.decode_kind = out_col->decode_kind;
-		desc.source_decode_kind = out_col->decode_kind;
+		desc.storage_phys = out_col->storage_phys;
+		desc.source_phys = out_col->storage_phys;
 		desc.numeric_scale = 0;
 	}
 	else
 		return false;
 
-	if (desc.decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*out_col);
+	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*out_col);
+	desc.flags = col_is_dec
+		? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
+							   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
+		: pg_yaap::pipeline::kFilterInputFlagNone;
+	if (col_is_char1)
+		desc.flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
+
+	if (desc.is_decimal())
 	{
 		int8_t scale = 0;
 		if (!ColumnNumericScale(*out_col, scale))
@@ -1423,61 +1198,9 @@ LookupOrAddJoinFilterInput(const ColumnRef &ref,
 		const auto &existing = inputs[i];
 		if (existing.side == desc.side &&
 			existing.input_chunk_slot == desc.input_chunk_slot &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
-			existing.numeric_scale == desc.numeric_scale)
-		{
-			out_idx = static_cast<uint16_t>(i);
-			return true;
-		}
-	}
-	if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
-		return false;
-	out_idx = static_cast<uint16_t>(inputs.size());
-	inputs.push_back(desc);
-	return true;
-}
-
-bool
-LookupOrAddJoinFilterInputAs(const ColumnRef &ref,
-							 const std::vector<ColumnRef> &left_cols,
-							 const std::vector<ColumnSchema> &left_schema,
-							 const std::vector<ColumnRef> &right_cols,
-							 const std::vector<ColumnSchema> &right_schema,
-							 ColumnDecodeKind target_decode_kind,
-							 uint8_t target_numeric_scale,
-							 std::vector<HashJoinFilterInputDesc> &inputs,
-							 uint16_t &out_idx,
-							 const ColumnSchema *&out_col)
-{
-	HashJoinFilterInputDesc desc{};
-	if (LookupRawColumn(ref, left_cols, left_schema, out_col))
-		desc.side = HashJoinOutputSide::LEFT;
-	else if (LookupRawColumn(ref, right_cols, right_schema, out_col))
-		desc.side = HashJoinOutputSide::RIGHT;
-	else
-		return false;
-
-	desc.input_chunk_slot = out_col->chunk_slot;
-	desc.decode_kind = target_decode_kind;
-	desc.source_decode_kind = out_col->decode_kind;
-	desc.numeric_scale = target_numeric_scale;
-	if (target_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED &&
-		desc.source_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-	{
-		int8_t scale = 0;
-		if (!ColumnNumericScale(*out_col, scale))
-			return false;
-		desc.numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
-	}
-
-	for (size_t i = 0; i < inputs.size(); ++i)
-	{
-		const auto &existing = inputs[i];
-		if (existing.side == desc.side &&
-			existing.input_chunk_slot == desc.input_chunk_slot &&
-			existing.decode_kind == desc.decode_kind &&
-			existing.source_decode_kind == desc.source_decode_kind &&
+			existing.storage_phys == desc.storage_phys &&
+			existing.source_phys == desc.source_phys &&
+			existing.flags == desc.flags &&
 			existing.numeric_scale == desc.numeric_scale)
 		{
 			out_idx = static_cast<uint16_t>(i);

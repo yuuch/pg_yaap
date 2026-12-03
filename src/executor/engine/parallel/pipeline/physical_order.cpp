@@ -9,14 +9,13 @@ extern "C" {
 #include "utils/lsyscache.h"
 #include "utils/builtins.h"
 #include "executor/tuptable.h"
-#include "catalog/pg_type_d.h"
-#include "catalog/pg_collation_d.h"
 }
 
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
+#include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "core/data_chunk.hpp"
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
@@ -256,20 +255,36 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
  Oid operators[TUPLE_DATA_MAX_COLUMNS], collations[TUPLE_DATA_MAX_COLUMNS];
  bool nulls_first[TUPLE_DATA_MAX_COLUMNS];
  for (uint16_t k = 0; k < nkeys; ++k) {
+  using yaap::adapter::postgres::PgEdgeCodec;
+  using yaap::core::LogicalType;
   const auto &col = key_layout->columns[sequential_keys ? k : keys[k].col_idx];
-  Oid type = col.kind == TdcColumnKind::INT32 ? INT4OID :
-    col.kind == TdcColumnKind::INT64 ? INT8OID :
-    col.kind == TdcColumnKind::INT128 ? NUMERICOID :
-    col.kind == TdcColumnKind::DOUBLE ? FLOAT8OID : TEXTOID;
+  Oid type = InvalidOid;
+  switch (col.kind)
+  {
+   case TdcColumnKind::UINT8:      type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Integer()); break;
+   case TdcColumnKind::INT16:      type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Smallint()); break;
+   case TdcColumnKind::INT32:      type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Integer()); break;
+   case TdcColumnKind::UINT32:     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::UInteger()); break;
+   case TdcColumnKind::INT64:      type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Bigint()); break;
+   case TdcColumnKind::INT128:     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Decimal()); break;
+   case TdcColumnKind::FLOAT32:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Real()); break;
+   case TdcColumnKind::FLOAT64:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Double()); break;
+   case TdcColumnKind::STRING_REF: type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar()); break;
+  }
   TupleDescInitEntry(s.desc, k + 1, nullptr, type, -1, 0);
   attrs[k] = k + 1;
   Oid lt, gt;
   get_sort_group_operators(type, true, false, true, &lt, nullptr, &gt, nullptr);
   operators[k] = keys == nullptr || keys[k].asc ? lt : gt;
-  collations[k] = type == TEXTOID ? C_COLLATION_OID : InvalidOid;
+  collations[k] = col.kind == TdcColumnKind::STRING_REF
+   ? ((keys != nullptr && OidIsValid(keys[k].collation_oid))
+       ? keys[k].collation_oid
+       : PgEdgeCodec::PgCCollationOid())
+   : InvalidOid;
   nulls_first[k] = keys != nullptr && keys[k].nulls_first;
  }
- TupleDescInitEntry(s.desc, nkeys + 1, nullptr, BYTEAOID, -1, 0);
+ TupleDescInitEntry(s.desc, nkeys + 1, nullptr,
+                    yaap::adapter::postgres::PgEdgeCodec::PgByteaTypeOid(), -1, 0);
  s.slot = MakeSingleTupleTableSlot(s.desc, &TTSOpsMinimalTuple);
  s.sort = tuplesort_begin_heap(s.desc, nkeys, attrs, operators, collations,
   nulls_first, static_cast<int>(s.reservation / 1024u), nullptr, TUPLESORT_NONE);
@@ -304,14 +319,24 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
   }
   const uint8_t *value = row + col.offset;
   switch (col.kind) {
-   case TdcColumnKind::INT32: { int32_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int32GetDatum(v); break; }
-   case TdcColumnKind::INT64: { int64_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int64GetDatum(v); break; }
-   case TdcColumnKind::INT128: { NumericWideInt v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = NumericGetDatum(WideIntToNumeric(v, col.numeric_scale)); break; }
-   case TdcColumnKind::DOUBLE: { double v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float8GetDatum(v); break; }
+   case TdcColumnKind::UINT8:   { uint8_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int32GetDatum(static_cast<int32_t>(v)); break; }
+   case TdcColumnKind::INT16:   { int16_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int16GetDatum(v); break; }
+   case TdcColumnKind::INT32:   { int32_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int32GetDatum(v); break; }
+   case TdcColumnKind::UINT32:  { uint32_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = ObjectIdGetDatum(static_cast<Oid>(v)); break; }
+   case TdcColumnKind::INT64:   { int64_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int64GetDatum(v); break; }
+   case TdcColumnKind::INT128:  { NumericWideInt v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = NumericGetDatum(WideIntToNumeric(v, col.numeric_scale)); break; }
+   case TdcColumnKind::FLOAT32: { float v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float4GetDatum(v); break; }
+   case TdcColumnKind::FLOAT64: { double v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float8GetDatum(v); break; }
    case TdcColumnKind::STRING_REF: {
     VecStringRef ref; memcpy(&ref, value, sizeof(ref));
     const char *ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
-    s.slot->tts_values[k] = PointerGetDatum(cstring_to_text_with_len(ptr != nullptr ? ptr : "", ref.len)); break;
+    uint32_t out_len = ref.len;
+    if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
+    {
+     while (out_len > 0 && ptr[out_len - 1] == ' ')
+      --out_len;
+    }
+    s.slot->tts_values[k] = PointerGetDatum(cstring_to_text_with_len(ptr != nullptr ? ptr : "", out_len)); break;
    }
   }
  }

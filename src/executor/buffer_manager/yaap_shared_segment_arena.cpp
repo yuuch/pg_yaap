@@ -53,7 +53,8 @@ HandleFor(const YaapSharedSegmentDesc *segment)
 static YaapSharedSegmentDesc *
 AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 				YaapSharedSegmentArena *arena, dsa_pointer arena_dp,
-				uint32_t owner_worker, uint64_t owner_tag, bool already_charged)
+				uint32_t owner_worker, uint64_t owner_tag, bool already_charged,
+				bool zero_payload = true)
 {
 	const uint64_t bytes = SegmentAllocationBytes(arena);
 	if (!already_charged)
@@ -73,7 +74,9 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	PG_TRY();
 	{
 		desc_dp = dsa_allocate0(dsa, sizeof(YaapSharedSegmentDesc));
-		payload_dp = dsa_allocate0(dsa, arena->segment_size);
+		payload_dp = zero_payload
+			? dsa_allocate0(dsa, arena->segment_size)
+			: dsa_allocate(dsa, arena->segment_size);
 		auto *segment = ResolveDesc(dsa, desc_dp);
 		if (segment == nullptr || !DsaPointerIsValid(payload_dp))
 			ereport(ERROR, (errmsg("pg_yaap: shared segment allocation failed")));
@@ -733,7 +736,7 @@ YaapSharedSegmentResolve(dsa_area *dsa, dsa_pointer arena_dp,
 YaapSegmentHandle
 YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 							   dsa_pointer arena_dp, uint32_t owner_worker,
-							   uint64_t owner_tag)
+							   uint64_t owner_tag, bool zero_payload)
 {
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
 	if (arena == nullptr || state == nullptr)
@@ -778,7 +781,9 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 					YaapBufferChargeExternalBytes(state, bytes, purpose);
 				}
 				charged = true;
-				segment->payload_dp = dsa_allocate0(dsa, segment->capacity);
+				segment->payload_dp = zero_payload
+					? dsa_allocate0(dsa, segment->capacity)
+					: dsa_allocate(dsa, segment->capacity);
 			}
 			PG_CATCH();
 			{
@@ -798,7 +803,8 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 		return HandleFor(segment);
 	}
 	SpinLockRelease(&arena->mutex);
-	segment = AllocateNew(dsa, state, arena, arena_dp, owner_worker, owner_tag, false);
+	segment = AllocateNew(dsa, state, arena, arena_dp, owner_worker, owner_tag, false,
+		zero_payload);
 	pg_atomic_write_u32(&segment->state,
 		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL));
 	return HandleFor(segment);

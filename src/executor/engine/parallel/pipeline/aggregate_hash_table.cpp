@@ -32,10 +32,6 @@ extern "C" {
 
 #include <cstring>
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-
 #include "tuple_data_ops.hpp"
 
 namespace pg_yaap {
@@ -197,50 +193,6 @@ ProbeVectorAppend(ProbeVector &vec,
 	else if (EntryValueSalt(entry_value) == wanted_salt)
 		vec.salt_match_mask |= static_cast<uint16_t>(1u << lane);
 }
-
-#if defined(__aarch64__)
-static inline uint8_t
-NeonMaskEqU64x2(uint64x2_t cmp)
-{
-	uint8_t mask = 0;
-	if (vgetq_lane_u64(cmp, 0) == UINT64_MAX)
-		mask |= 1u << 0;
-	if (vgetq_lane_u64(cmp, 1) == UINT64_MAX)
-		mask |= 1u << 1;
-	return mask;
-}
-
-static inline void
-ProbeVectorFinalizeMasks(ProbeVector &vec, const uint16_t *wanted_salts)
-{
-	vec.empty_mask = 0;
-	vec.salt_match_mask = 0;
-	uint16_t lane = 0;
-	for (; lane + 2 <= vec.count; lane += 2)
-	{
-		const uint64_t values[2] = {vec.entry_value[lane], vec.entry_value[lane + 1]};
-		const uint64_t wanted[2] = {
-			static_cast<uint64_t>(wanted_salts[lane]) << 48,
-			static_cast<uint64_t>(wanted_salts[lane + 1]) << 48,
-		};
-		const uint64x2_t loaded = vld1q_u64(values);
-		const uint64x2_t empty_cmp = vceqq_u64(loaded, vdupq_n_u64(AHT_EMPTY_ENTRY_VALUE));
-		const uint64x2_t salt_cmp = vceqq_u64(
-			vandq_u64(loaded, vdupq_n_u64(UINT64CONST(0xFFFF000000000000))),
-			vld1q_u64(wanted));
-		vec.empty_mask |= static_cast<uint16_t>(NeonMaskEqU64x2(empty_cmp) << lane);
-		vec.salt_match_mask |= static_cast<uint16_t>(NeonMaskEqU64x2(salt_cmp) << lane);
-	}
-	for (; lane < vec.count; ++lane)
-	{
-		const uint64_t entry_value = vec.entry_value[lane];
-		if (EntryValueIsEmpty(entry_value))
-			vec.empty_mask |= static_cast<uint16_t>(1u << lane);
-		else if (EntryValueSalt(entry_value) == wanted_salts[lane])
-			vec.salt_match_mask |= static_cast<uint16_t>(1u << lane);
-	}
-}
-#endif
 
 static bool FindOrInsertLocked(AggregateHashTable *aht,
                                TupleDataCollection *tdc,
@@ -555,25 +507,7 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 			 * newly claimed canonical row must start with zero aggregate state. */
 			std::memset(canonical_row, 0, layout->row_width);
 			CopyGroupColumns(layout, src_tdc, src_row, store, canonical_row);
-			for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-			{
-				const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-				{
-					const int64_t init_min = INT64_MAX;
-					std::memcpy(canonical_row + agg.offset, &init_min, sizeof(init_min));
-				}
-				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-				{
-					const int64_t init_max = INT64_MIN;
-					std::memcpy(canonical_row + agg.offset, &init_max, sizeof(init_max));
-				}
-				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-				{
-					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-					std::memcpy(canonical_row + agg.offset, &init_str, sizeof(init_str));
-				}
-			}
+			InitAggregateRowStates(layout, canonical_row);
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				global_row_index, arena_dp, segment->self_dp, handle.segment, handle.row_index))
@@ -816,11 +750,18 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			bool any_null = false;
 			if (val_width > 0)
 			{
-				const uint8_t *__restrict key_nulls = chunk.nulls[col.src_col_idx];
-				uint8_t null_acc = 0;
-				for (uint16_t i = 0; i < count; ++i)
-					null_acc |= key_nulls[inputs[i].row_idx];
-				any_null = (null_acc != 0);
+				const auto *vm = chunk.validity_masks.try_get(col.src_col_idx);
+				if (vm != nullptr && !vm->all_valid)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						if (vm->row_is_null(inputs[i].row_idx))
+						{
+							any_null = true;
+							break;
+						}
+					}
+				}
 			}
 			if (!any_null)
 			{
@@ -945,7 +886,6 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			while (pos < active_count)
 			{
 				ProbeVector vec;
-				uint16_t wanted_salts[ProbeVector::kWidth];
 				ProbeVectorInit(vec);
 				while (pos < active_count && vec.count < ProbeVector::kWidth)
 				{
@@ -956,16 +896,11 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 						         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
 						                aht->capacity)));
 					const uint32_t slot = current_slot[input_idx];
-					const uint16_t lane = vec.count;
 					ProbeVectorAppend(vec,
 						input_idx,
 						aht->entries[slot].value,
 						probe_meta[input_idx].salt);
-					wanted_salts[lane] = probe_meta[input_idx].salt;
 				}
-				#if defined(__aarch64__)
-				ProbeVectorFinalizeMasks(vec, wanted_salts);
-				#endif
 
 				uint16_t match_count = 0;
 				for (uint16_t lane = 0; lane < vec.count; ++lane)
@@ -1109,25 +1044,7 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 					break;
 				}
 				CopyGroupColumns(layout, src_tdc, src_row, tdc, new_row);
-				for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-				{
-					const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-					if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-					{
-						const int64_t init_min = INT64_MAX;
-						std::memcpy(new_row + agg.offset, &init_min, sizeof(int64_t));
-					}
-					else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-					{
-						const int64_t init_max = INT64_MIN;
-						std::memcpy(new_row + agg.offset, &init_max, sizeof(int64_t));
-					}
-					else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-					{
-						const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-						std::memcpy(new_row + agg.offset, &init_str, sizeof(init_str));
-					}
-				}
+				InitAggregateRowStates(layout, new_row);
 				e.value       = PackEntry(our_salt, new_idx);
 				canonical_row = new_row;
 				break;
@@ -1203,25 +1120,6 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 			/* A retired DSA segment may be reused with stale payload bytes. */
 			std::memset(*row, 0, layout->row_width);
 			ScatterGroupOnly(layout, *row_store, *row, chunk, input_row_idx);
-			for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-			{
-				const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
-				if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
-				{
-					const int64_t init_min = INT64_MAX;
-					std::memcpy(*row + agg.offset, &init_min, sizeof(init_min));
-				}
-				else if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
-				{
-					const int64_t init_max = INT64_MIN;
-					std::memcpy(*row + agg.offset, &init_max, sizeof(init_max));
-				}
-				else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-				{
-					const VecStringRef init_str{0, kTdcMinMaxStringEmptyOffset, 0};
-					std::memcpy(*row + agg.offset, &init_str, sizeof(init_str));
-				}
-			}
 			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, handle.segment);
 			if (segment == nullptr || !AggregateHashTableRecordSegmentRow(dsa, aht,
 				stable_row_idx, arena_dp, segment->self_dp, handle.segment, handle.row_index))

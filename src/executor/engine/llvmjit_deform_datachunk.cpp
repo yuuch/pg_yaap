@@ -14,8 +14,10 @@ extern "C" {
 #include "jit/llvmjit_emit.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/numeric.h"
+#include "utils/resowner.h"
 #include "varatt.h"
 #endif
 }
@@ -325,17 +327,23 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 		return true;
 	}
 
-static int64_t fast_numeric_to_int64_v8(Numeric num) {
-	int64_t scaled = 0;
-
-	if (!TryFastNumericToScaledInt64(PointerGetDatum(num), DEFAULT_NUMERIC_SCALE, &scaled))
-		elog(ERROR, "pg_yaap fast numeric decode failed inside deform JIT helper");
-	return scaled;
-}
+static constexpr int kJitFastNumericScale = 2;
 
 static void pg_yaap_jit_store_numeric_int64_fast(const char *ptr, int64_t *dst) {
-	Numeric num = (Numeric) ptr;
-	*dst = fast_numeric_to_int64_v8(num);
+	DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+}
+
+static void pg_yaap_jit_store_numeric64_scaled(const char *ptr,
+                                               int64_t *dst,
+                                               int32_t target_prec,
+                                               int32_t target_scale) {
+	DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+}
+
+static void pg_yaap_jit_store_numeric128_scaled(const char *ptr,
+                                                void *dst,
+                                                int32_t target_scale) {
+	DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
 }
 
 static void pg_yaap_jit_store_stringref(const char *ptr, void *dst) {
@@ -407,13 +415,31 @@ pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
  * so that l_returnflag / l_linestatus reach the int32 column as the actual
  * character byte.
  */
-static void pg_yaap_jit_store_bpchar1_int32(const char *ptr, void *dst)
+static void pg_yaap_jit_store_bpchar1_uint8(const char *ptr, uint8_t *dst)
 {
 	struct varlena *v = (struct varlena *) ptr;
 	const char *vptr = VARDATA_ANY(v);
 	int len = VARSIZE_ANY_EXHDR(v);
-	int32_t ch = (len > 0) ? (int32_t) (uint8_t) vptr[0] : 0;
-	*((int32_t *) dst) = ch;
+	*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : 0;
+}
+
+static void
+jit_deform_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint32_t len)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	if (chunk == nullptr)
+	{
+		uint64_t pref = 0;
+		if (len > 0)
+			memcpy(&pref, ptr, len > 8 ? 8 : len);
+		((uint32_t *) dst)[0] = len;
+		((uint32_t *) dst)[1] = 0;
+		((uint64_t *) ((char *) dst + 8))[0] = pref;
+		return;
+	}
+	VecStringRef ref = chunk->store_string_bytes(ptr, len);
+	memcpy(dst, &ref, sizeof(ref));
 }
 
 static LLVMValueRef
@@ -671,7 +697,7 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 								LLVMConstInt(type_i32, 0xFF, false),
 								"short_dscale");
 		v_valid = LLVMBuildAnd(b, v_valid,
-							   LLVMBuildICmp(b, LLVMIntULE, v_dscale, LLVMConstInt(type_i32, DEFAULT_NUMERIC_SCALE, false), ""),
+							   LLVMBuildICmp(b, LLVMIntULE, v_dscale, LLVMConstInt(type_i32, kJitFastNumericScale, false), ""),
 							   "short_scale_ok");
 		v_weight_bits =
 			LLVMBuildZExt(b, LLVMBuildAnd(b, v_header16, LLVMConstInt(type_i16, 0x003F, false), ""), type_i32, "short_weight_bits");
@@ -684,6 +710,9 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 							LLVMBuildOr(b, v_weight_bits, LLVMConstInt(type_i32, ~0x003F, true), ""),
 							v_weight_bits,
 							"short_weight");
+		v_valid = LLVMBuildAnd(b, v_valid,
+							   LLVMBuildICmp(b, LLVMIntSLE, v_weight_signed, LLVMConstInt(type_i32, 3, true), ""),
+							   "short_weight_ok");
 		v_negative =
 			LLVMBuildICmp(b, LLVMIntNE,
 						  LLVMBuildAnd(b, v_header16, LLVMConstInt(type_i16, 0x2000, false), ""),
@@ -729,8 +758,11 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 						 LLVMConstInt(type_i32, 0x3FFF, false),
 						 "long_dscale");
 		v_valid = LLVMBuildAnd(b, v_valid,
-							   LLVMBuildICmp(b, LLVMIntULE, v_dscale, LLVMConstInt(type_i32, DEFAULT_NUMERIC_SCALE, false), ""),
+							   LLVMBuildICmp(b, LLVMIntULE, v_dscale, LLVMConstInt(type_i32, kJitFastNumericScale, false), ""),
 							   "long_scale_ok");
+		v_valid = LLVMBuildAnd(b, v_valid,
+							   LLVMBuildICmp(b, LLVMIntSLE, v_weight, LLVMConstInt(type_i32, 3, true), ""),
+							   "long_weight_ok");
 		v_negative =
 			LLVMBuildICmp(b, LLVMIntEQ,
 						  LLVMBuildAnd(b, v_header16, LLVMConstInt(type_i16, 0xC000, false), ""),
@@ -921,6 +953,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	LLVMTypeRef type_i16 = LLVMInt16TypeInContext(lc);
 	LLVMTypeRef type_i32 = LLVMInt32TypeInContext(lc);
 	LLVMTypeRef type_i64 = LLVMInt64TypeInContext(lc);
+	LLVMTypeRef type_f32 = LLVMFloatTypeInContext(lc);
 	LLVMTypeRef type_f64 = LLVMDoubleTypeInContext(lc);
 	LLVMTypeRef type_sizet = pg_llvm_pg_var_type("TypeSizeT");
 	LLVMTypeRef type_heap_tuple_header = pg_llvm_pg_var_type("StructHeapTupleHeaderData");
@@ -929,7 +962,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 		LLVMDisposeBuilder(b); return nullptr;
 	}
 
-	/* SIGNATURE: (HeapTupleHeader tuphdr, void** col_data, uint8_t** col_nulls, uint32 row_idx, void *owner_chunk) */
+	/* SIGNATURE: (HeapTupleHeader tuphdr, void** col_data, void** col_validity, uint32 row_idx, void *owner_chunk) */
 	LLVMTypeRef param_types[5];
 	param_types[0] = l_ptr(type_heap_tuple_header);
 	param_types[1] = l_ptr(l_ptr(type_i8));
@@ -941,23 +974,32 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	LLVMValueRef v_func = LLVMAddFunction(mod, funcname, func_sig);
 	LLVMValueRef v_tuphdr = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 1);
-	LLVMValueRef v_col_nulls = LLVMGetParam(v_func, 2);
+	LLVMValueRef v_col_validity = LLVMGetParam(v_func, 2);
 	LLVMValueRef v_row_idx = LLVMGetParam(v_func, 3);
 	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 4);
 
 	LLVMTypeRef num_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i64) };
+	LLVMTypeRef num64_scaled_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i64), type_i32, type_i32 };
+	LLVMTypeRef num128_scaled_fn_args[3] = { l_ptr(type_i8), l_ptr(type_i8), type_i32 };
 	LLVMTypeRef str_fn_args[3] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8) };
+	LLVMTypeRef fixed_fn_args[4] = { l_ptr(type_i8), l_ptr(type_i8), l_ptr(type_i8), type_i32 };
 	LLVMTypeRef bpchar1_fn_args[2] = { l_ptr(type_i8), l_ptr(type_i8) };
 	LLVMTypeRef num_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num_fn_args, 2, 0);
+	LLVMTypeRef num64_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num64_scaled_fn_args, 4, 0);
+	LLVMTypeRef num128_scaled_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), num128_scaled_fn_args, 3, 0);
 	LLVMTypeRef str_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), str_fn_args, 3, 0);
+	LLVMTypeRef fixed_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), fixed_fn_args, 4, 0);
 	LLVMTypeRef bpchar1_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), bpchar1_fn_args, 2, 0);
 
 	LLVMTypeRef varsize_any_args[1] = { l_ptr(type_i8) };
 	LLVMTypeRef varsize_any_ty = LLVMFunctionType(type_sizet, varsize_any_args, 1, 0);
 	LLVMValueRef v_num_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_numeric_int64_fast), l_ptr(num_fn_ty));
+	LLVMValueRef v_num64_scaled_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_numeric64_scaled), l_ptr(num64_scaled_fn_ty));
+	LLVMValueRef v_num128_scaled_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_numeric128_scaled), l_ptr(num128_scaled_fn_ty));
 	LLVMValueRef v_str_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_stringref_owned), l_ptr(str_fn_ty));
 	LLVMValueRef v_name_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_nameref_owned), l_ptr(str_fn_ty));
-	LLVMValueRef v_bpchar1_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_bpchar1_int32), l_ptr(bpchar1_fn_ty));
+	LLVMValueRef v_fixed_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&jit_deform_fixed_bytes), l_ptr(fixed_fn_ty));
+	LLVMValueRef v_bpchar1_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&pg_yaap_jit_store_bpchar1_uint8), l_ptr(bpchar1_fn_ty));
 	LLVMValueRef v_varsize_any_fn = pg_yaap_l_ptr_const(type_sizet, reinterpret_cast<void*>(&varsize_any), l_ptr(varsize_any_ty));
 	LLVMValueRef v_num_fast_s2_fn = build_numeric_scale2_fast_store_helper(mod, lc, num_fn_ty, v_num_fn, funcname);
 
@@ -1021,7 +1063,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 	} else {
 		int numeric_target_count = 0;
 		for (int i = 0; i < program->ntargets; i++) {
-			if (program->targets[i].decode_kind == DeformDecodeKind::kNumeric)
+			if (program->targets[i].decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric)
 				++numeric_target_count;
 		}
 		int bpchar_block_id = 0;
@@ -1043,38 +1085,73 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 			attunavail[att_index] = l_bb_append_v(v_func, "att.%d.unavail", att_index);
 		}
 
+		static_assert(offsetof(ValidityMask<DEFAULT_CHUNK_SIZE>, words) == 0,
+					  "JIT assumes ValidityMask::words starts at offset 0");
+		static_assert(sizeof(bool) == 1,
+					  "JIT assumes ValidityMask::all_valid is 1 byte");
+
 		auto store_target_null = [&](const DeformTarget &target) {
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, false);
-			LLVMValueRef v_null_arr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_nulls, &v_dst_idx, 1, "");
-			LLVMValueRef v_null_arr = LLVMBuildLoad2(b, l_ptr(type_i8), v_null_arr_ptr, "");
-			LLVMValueRef v_row_null = LLVMBuildGEP2(b, type_i8, v_null_arr, &v_row_idx, 1, "");
-			LLVMBuildStore(b, LLVMConstInt(type_i8, 1, false), v_row_null);
+			LLVMValueRef v_vm_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_validity, &v_dst_idx, 1, "");
+			LLVMValueRef v_vm_ptr = LLVMBuildLoad2(b, l_ptr(type_i8), v_vm_ptr_ptr, "");
+
+			LLVMValueRef v_word_idx = LLVMBuildLShr(b, v_row_idx, LLVMConstInt(type_i32, 6, false), "");
+			LLVMValueRef v_bit_idx32 = LLVMBuildAnd(b, v_row_idx, LLVMConstInt(type_i32, 63, false), "");
+			LLVMValueRef v_bit_idx64 = LLVMBuildZExt(b, v_bit_idx32, type_i64, "");
+			LLVMValueRef v_bit_mask = LLVMBuildShl(b, LLVMConstInt(type_i64, 1, false), v_bit_idx64, "");
+			LLVMValueRef v_clear_mask = LLVMBuildNot(b, v_bit_mask, "");
+
+			LLVMValueRef v_words_ptr = LLVMBuildBitCast(b, v_vm_ptr, l_ptr(type_i64), "");
+			LLVMValueRef v_word_ptr = LLVMBuildGEP2(b, type_i64, v_words_ptr, &v_word_idx, 1, "");
+			LLVMValueRef v_old_word = LLVMBuildLoad2(b, type_i64, v_word_ptr, "");
+			LLVMValueRef v_new_word = LLVMBuildAnd(b, v_old_word, v_clear_mask, "");
+			LLVMBuildStore(b, v_new_word, v_word_ptr);
+
+			LLVMValueRef v_all_valid_off = LLVMConstInt(
+				type_i32,
+				static_cast<uint32_t>(offsetof(ValidityMask<DEFAULT_CHUNK_SIZE>, all_valid)),
+				false);
+			LLVMValueRef v_all_valid_ptr = LLVMBuildGEP2(b, type_i8, v_vm_ptr, &v_all_valid_off, 1, "");
+			LLVMBuildStore(b, LLVMConstInt(type_i8, 0, false), v_all_valid_ptr);
 		};
 
 		auto store_target_notnull = [&](const DeformTarget &target, LLVMValueRef v_attdatap) {
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, false);
-			LLVMValueRef v_null_arr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_nulls, &v_dst_idx, 1, "");
-			LLVMValueRef v_null_arr = LLVMBuildLoad2(b, l_ptr(type_i8), v_null_arr_ptr, "");
-			LLVMValueRef v_row_null = LLVMBuildGEP2(b, type_i8, v_null_arr, &v_row_idx, 1, "");
 			LLVMValueRef v_data_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_data, &v_dst_idx, 1, "");
 			LLVMValueRef v_data_array = LLVMBuildLoad2(b, l_ptr(type_i8), v_data_ptr_ptr, "");
 
-			LLVMBuildStore(b, LLVMConstInt(type_i8, 0, false), v_row_null);
-
+			using yaap::adapter::postgres::PgDeformKind;
 			switch (target.decode_kind) {
-				case DeformDecodeKind::kInt16:
+				case PgDeformKind::kBool1:
 				{
-					LLVMValueRef v_val16 = LLVMBuildLoad2(b, type_i16,
-						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i16), ""), "val_i16");
-					LLVMValueRef v_val = LLVMBuildSExt(b, v_val16, type_i32, "val_i16_sext");
-					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i32,
-						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i32), ""),
-						&v_row_idx, 1, "dest_i16");
+					LLVMValueRef v_val8 = LLVMBuildLoad2(b, type_i8, v_attdatap, "val_bool8");
+					LLVMValueRef v_nz = LLVMBuildICmp(b, LLVMIntNE, v_val8,
+						LLVMConstInt(type_i8, 0, false), "val_bool_nz");
+					LLVMValueRef v_val = LLVMBuildZExt(b, v_nz, type_i8, "val_bool_u8");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i8, v_data_array, &v_row_idx, 1, "dest_bool");
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
-				case DeformDecodeKind::kInt32:
-				case DeformDecodeKind::kDate32:
+				case PgDeformKind::kChar1:
+				{
+					LLVMValueRef v_val8 = LLVMBuildLoad2(b, type_i8, v_attdatap, "val_char8");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i8, v_data_array, &v_row_idx, 1, "dest_char");
+					LLVMBuildStore(b, v_val8, v_dest);
+					break;
+				}
+				case PgDeformKind::kInt16:
+				{
+					LLVMValueRef v_val16 = LLVMBuildLoad2(b, type_i16,
+						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i16), ""), "val_i16");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i16,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i16), ""),
+						&v_row_idx, 1, "dest_i16");
+					LLVMBuildStore(b, v_val16, v_dest);
+					break;
+				}
+				case PgDeformKind::kInt32:
+				case PgDeformKind::kDate32:
+				case PgDeformKind::kUInt32:
 				{
 					LLVMValueRef v_val = LLVMBuildLoad2(b, type_i32,
 						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i32), ""), "val_i32");
@@ -1084,7 +1161,7 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
-				case DeformDecodeKind::kInt64:
+				case PgDeformKind::kInt64:
 				{
 					LLVMValueRef v_val = LLVMBuildLoad2(b, type_i64,
 						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i64), ""), "val_i64");
@@ -1094,7 +1171,17 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
-				case DeformDecodeKind::kFloat8:
+				case PgDeformKind::kFloat4:
+				{
+					LLVMValueRef v_val32 = LLVMBuildLoad2(b, type_f32,
+						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_f32), ""), "val_f32");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_f32,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_f32), ""),
+						&v_row_idx, 1, "dest_f32");
+					LLVMBuildStore(b, v_val32, v_dest);
+					break;
+				}
+				case PgDeformKind::kFloat8:
 				{
 					LLVMValueRef v_val = LLVMBuildLoad2(b, type_f64,
 						LLVMBuildBitCast(b, v_attdatap, l_ptr(type_f64), ""), "val_f64");
@@ -1104,11 +1191,9 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMBuildStore(b, v_val, v_dest);
 					break;
 				}
-				case DeformDecodeKind::kBpchar1:
+				case PgDeformKind::kBpchar1:
 				{
-					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i32,
-						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i32), ""),
-						&v_row_idx, 1, "dest_bpchar1");
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i8, v_data_array, &v_row_idx, 1, "dest_bpchar1");
 #ifndef WORDS_BIGENDIAN
 					const int bid = bpchar_block_id++;
 					LLVMBasicBlockRef bb_fast = l_bb_append_v(v_func, "bpchar1.%d.fast", bid);
@@ -1139,44 +1224,72 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 					LLVMValueRef off1 = LLVMConstInt(type_i32, 1, false);
 					LLVMValueRef v_ch_ptr = LLVMBuildGEP2(b, type_i8, v_attdatap, &off1, 1, "bpchar_chp");
 					LLVMValueRef v_ch_i8 = LLVMBuildLoad2(b, type_i8, v_ch_ptr, "bpchar_ch8");
-					LLVMValueRef v_ch_i32 = LLVMBuildZExt(b, v_ch_i8, type_i32, "bpchar_ch32");
-					LLVMBuildStore(b, v_ch_i32, v_dest);
+					LLVMBuildStore(b, v_ch_i8, v_dest);
 					LLVMBuildBr(b, bb_merge);
 
 					LLVMPositionBuilderAtEnd(b, bb_empty);
-					LLVMBuildStore(b, LLVMConstInt(type_i32, 0, false), v_dest);
+					LLVMBuildStore(b, LLVMConstInt(type_i8, 0, false), v_dest);
 					LLVMBuildBr(b, bb_merge);
 
 					LLVMPositionBuilderAtEnd(b, bb_slow);
-					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
-					LLVMValueRef args[] = {v_attdatap, v_dest_i8};
+					LLVMValueRef args[] = {v_attdatap, v_dest};
 					l_call(b, bpchar1_fn_ty, v_bpchar1_fn, args, 2, "");
 					LLVMBuildBr(b, bb_merge);
 
 					LLVMPositionBuilderAtEnd(b, bb_merge);
 #else
-					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
-					LLVMValueRef args[] = {v_attdatap, v_dest_i8};
+					LLVMValueRef args[] = {v_attdatap, v_dest};
 					l_call(b, bpchar1_fn_ty, v_bpchar1_fn, args, 2, "");
 #endif
 					break;
 				}
-				case DeformDecodeKind::kNumeric:
+				case PgDeformKind::kNumeric:
 				{
-					int target_scale = GetNumericScaleFromTypmod(TupleDescAttr(desc, target.att_index)->atttypmod);
+					const int32 atttypmod = TupleDescAttr(desc, target.att_index)->atttypmod;
+					const int target_prec = GetNumericPrecisionFromTypmod(atttypmod);
+					const int target_scale = GetNumericScaleFromTypmod(atttypmod);
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64,
 						LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""),
 						&v_row_idx, 1, "dest_num");
-					LLVMValueRef args[] = {v_attdatap, v_dest};
-					LLVMValueRef v_call = l_call(b, num_fn_ty,
-										 target_scale == DEFAULT_NUMERIC_SCALE ? v_num_fast_s2_fn : v_num_fn,
-										 args, 2, "");
-					if (numeric_target_count <= 1)
-						l_callsite_alwaysinline(v_call);
+					if (target_scale == kJitFastNumericScale && target_prec > 0 && target_prec <= 18)
+					{
+						LLVMValueRef args[] = {v_attdatap, v_dest};
+						LLVMValueRef v_call = l_call(b, num_fn_ty, v_num_fast_s2_fn, args, 2, "");
+						if (numeric_target_count <= 1)
+							l_callsite_alwaysinline(v_call);
+					}
+					else
+					{
+						LLVMValueRef args[] = {
+							v_attdatap,
+							v_dest,
+							LLVMConstInt(type_i32, static_cast<uint64_t>(static_cast<int32_t>(target_prec)), true),
+							LLVMConstInt(type_i32, static_cast<uint64_t>(static_cast<int32_t>(target_scale)), true)
+						};
+						l_call(b, num64_scaled_fn_ty, v_num64_scaled_fn, args, 4, "");
+					}
 					break;
 				}
-				case DeformDecodeKind::kStringRef:
-				case DeformDecodeKind::kName:
+				case PgDeformKind::kNumeric128:
+				{
+					const int32 atttypmod = TupleDescAttr(desc, target.att_index)->atttypmod;
+					const int target_scale = GetNumericScaleFromTypmod(atttypmod);
+					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_arr16), ""),
+						&v_row_idx, 1, "dest_num128");
+					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
+					LLVMValueRef args[] = {
+						v_attdatap,
+						v_dest_i8,
+						LLVMConstInt(type_i32, static_cast<uint64_t>(static_cast<int32_t>(target_scale)), true)
+					};
+					l_call(b, num128_scaled_fn_ty, v_num128_scaled_fn, args, 3, "");
+					break;
+				}
+				case PgDeformKind::kStringRef:
+				case PgDeformKind::kVarlenaRaw:
+				case PgDeformKind::kName:
 				{
 					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16,
@@ -1187,8 +1300,26 @@ compile_deform_to_datachunk(LLVMJitContext *context,
 						LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
 					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8};
 					l_call(b, str_fn_ty,
-						   target.decode_kind == DeformDecodeKind::kName ? v_name_fn : v_str_fn,
+						   target.decode_kind == PgDeformKind::kName ? v_name_fn : v_str_fn,
 						   args, 3, "");
+					break;
+				}
+				case PgDeformKind::kFixedBytes:
+				{
+					CompactAttribute *att_meta = TupleDescCompactAttr(desc, target.att_index);
+					uint32_t flen = target.fixed_byte_len > 0
+						? static_cast<uint32_t>(target.fixed_byte_len)
+						: (att_meta->attlen > 0 ? static_cast<uint32_t>(att_meta->attlen) : 0u);
+					LLVMTypeRef type_arr16 = LLVMArrayType(type_i8, 16);
+					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_arr16,
+						LLVMBuildBitCast(b, v_data_array, l_ptr(type_arr16), ""),
+						&v_row_idx, 1, "dest_fixed");
+					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
+					LLVMValueRef v_owner_chunk_i8 =
+						LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
+					LLVMValueRef v_flen = LLVMConstInt(type_i32, flen, false);
+					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8, v_flen};
+					l_call(b, fixed_fn_ty, v_fixed_fn, args, 4, "");
 					break;
 				}
 			}
@@ -1371,7 +1502,7 @@ compile_deform_batch_wrapper(LLVMJitContext *context,
 	};
 	LLVMTypeRef scalar_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), scalar_param_types, 5, 0);
 
-	/* SIGNATURE: (const HeapTupleHeader *tuphdrs, uint32 n, void **col_data, uint8_t **col_nulls, uint32 base_row_idx, void *owner_chunk) */
+	/* SIGNATURE: (const HeapTupleHeader *tuphdrs, uint32 n, void **col_data, void **col_validity, uint32 base_row_idx, void *owner_chunk) */
 	LLVMTypeRef param_types[6] = {
 		l_ptr(type_hdr_ptr),
 		type_i32,
@@ -1385,7 +1516,7 @@ compile_deform_batch_wrapper(LLVMJitContext *context,
 	LLVMValueRef v_tuphdrs = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_n = LLVMGetParam(v_func, 1);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 2);
-	LLVMValueRef v_col_nulls = LLVMGetParam(v_func, 3);
+	LLVMValueRef v_col_validity = LLVMGetParam(v_func, 3);
 	LLVMValueRef v_base_row_idx = LLVMGetParam(v_func, 4);
 	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 5);
 
@@ -1411,7 +1542,7 @@ compile_deform_batch_wrapper(LLVMJitContext *context,
 	LLVMValueRef args[5] = {
 		v_tuphdr,
 		v_col_data,
-		v_col_nulls,
+		v_col_validity,
 		v_row_idx,
 		v_owner_chunk
 	};
@@ -1427,6 +1558,135 @@ compile_deform_batch_wrapper(LLVMJitContext *context,
 	return v_func;
 }
 
+struct DeformJitAttMeta {
+	int16_t attlen;
+	uint8_t attalignby;
+	uint8_t attnullability;
+	uint8_t attisdropped;
+
+	bool operator==(const DeformJitAttMeta &other) const noexcept
+	{
+		return attlen == other.attlen &&
+			attalignby == other.attalignby &&
+			attnullability == other.attnullability &&
+			attisdropped == other.attisdropped;
+	}
+};
+
+struct DeformJitTargetKey {
+	int16_t att_index;
+	uint16_t dst_col;
+	uint8_t decode_kind;
+	uint16_t fixed_byte_len;
+	int32_t atttypmod;
+
+	bool operator==(const DeformJitTargetKey &other) const noexcept
+	{
+		return att_index == other.att_index &&
+			dst_col == other.dst_col &&
+			decode_kind == other.decode_kind &&
+			fixed_byte_len == other.fixed_byte_len &&
+			atttypmod == other.atttypmod;
+	}
+};
+
+struct DeformJitCacheKey {
+	bool want_batch = false;
+	int32_t last_att_index = -1;
+	std::vector<DeformJitAttMeta> atts;
+	std::vector<DeformJitTargetKey> targets;
+
+	bool operator==(const DeformJitCacheKey &other) const noexcept
+	{
+		return want_batch == other.want_batch &&
+			last_att_index == other.last_att_index &&
+			atts == other.atts &&
+			targets == other.targets;
+	}
+};
+
+struct DeformJitCacheEntry {
+	DeformJitCacheKey key;
+	LLVMJitContext *context = nullptr;
+	JitDeformFunc fn = nullptr;
+	JitDeformBatchFunc batch_fn = nullptr;
+	uint64_t last_use_tick = 0;
+};
+
+static constexpr size_t kMaxDeformJitCacheEntries = 256;
+static std::vector<DeformJitCacheEntry> pg_yaap_deform_jit_cache;
+static uint64_t pg_yaap_deform_jit_cache_tick = 0;
+static ResourceOwner pg_yaap_deform_jit_cache_resowner = nullptr;
+static bool pg_yaap_deform_jit_exit_hook_registered = false;
+
+static DeformJitCacheKey
+BuildDeformJitCacheKey(TupleDesc desc, const DeformProgram *program, bool want_batch)
+{
+	DeformJitCacheKey key;
+	key.want_batch = want_batch;
+	key.last_att_index = program->last_att_index;
+	if (program->last_att_index >= 0)
+	{
+		key.atts.reserve(static_cast<size_t>(program->last_att_index + 1));
+		for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
+		{
+			CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+			key.atts.push_back(DeformJitAttMeta{
+				static_cast<int16_t>(att->attlen),
+				static_cast<uint8_t>(att->attalignby),
+				static_cast<uint8_t>(att->attnullability),
+				static_cast<uint8_t>(att->attisdropped ? 1 : 0)
+			});
+		}
+	}
+	key.targets.reserve(static_cast<size_t>(program->ntargets));
+	for (int i = 0; i < program->ntargets; ++i)
+	{
+		const DeformTarget &t = program->targets[i];
+		const int32_t typmod = TupleDescAttr(desc, t.att_index)->atttypmod;
+		key.targets.push_back(DeformJitTargetKey{
+			static_cast<int16_t>(t.att_index),
+			t.dst_col,
+			static_cast<uint8_t>(t.decode_kind),
+			t.fixed_byte_len,
+			typmod
+		});
+	}
+	return key;
+}
+
+static void
+pg_yaap_release_deform_jit_cache_on_exit(int /*code*/, Datum /*arg*/)
+{
+	ResourceOwner old_owner = CurrentResourceOwner;
+	if (pg_yaap_deform_jit_cache_resowner != nullptr)
+		CurrentResourceOwner = pg_yaap_deform_jit_cache_resowner;
+	if (load_jit_symbols(nullptr))
+	{
+		for (auto &entry : pg_yaap_deform_jit_cache)
+		{
+			if (entry.context != nullptr)
+				release_llvm_context_impl(entry.context);
+		}
+	}
+	pg_yaap_deform_jit_cache.clear();
+	pg_yaap_deform_jit_cache_resowner = nullptr;
+	CurrentResourceOwner = old_owner;
+}
+
+static ResourceOwner
+EnsureDeformJitCacheResOwner()
+{
+	if (!pg_yaap_deform_jit_exit_hook_registered)
+	{
+		before_shmem_exit(pg_yaap_release_deform_jit_cache_on_exit, (Datum) 0);
+		pg_yaap_deform_jit_exit_hook_registered = true;
+	}
+	if (pg_yaap_deform_jit_cache_resowner == nullptr)
+		pg_yaap_deform_jit_cache_resowner = ResourceOwnerCreate(NULL, "pg_yaap deform jit cache");
+	return pg_yaap_deform_jit_cache_resowner;
+}
+
 bool
 pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 											 const DeformProgram *program,
@@ -1435,12 +1695,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 											 const char **failure_reason,
 											 JitDeformBatchFunc *out_batch_func)
 {
-	LLVMJitContext *context;
-	LLVMValueRef fn;
-	char *funcname = nullptr;
-	char *batch_funcname = nullptr;
-	bool created_context = false;
-	bool success = false;
+	LLVMJitContext * volatile context = nullptr;
+	LLVMValueRef fn = nullptr;
+	char * volatile funcname = nullptr;
+	char * volatile batch_funcname = nullptr;
+	volatile bool created_context = false;
+	volatile bool success = false;
 	uint64_t serial;
 
 	if (out_func != nullptr) *out_func = nullptr;
@@ -1469,12 +1729,62 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		return false;
 	}
 
+	const bool use_cache = (out_context == nullptr || *out_context == nullptr);
+	DeformJitCacheKey cache_key;
+	if (use_cache)
+	{
+		cache_key = BuildDeformJitCacheKey(desc, program, out_batch_func != nullptr);
+		for (auto &entry : pg_yaap_deform_jit_cache)
+		{
+			if (entry.key == cache_key)
+			{
+				entry.last_use_tick = ++pg_yaap_deform_jit_cache_tick;
+				if (out_func != nullptr)
+					*out_func = entry.fn;
+				if (out_batch_func != nullptr)
+					*out_batch_func = entry.batch_fn;
+				if (out_context != nullptr)
+					*out_context = nullptr;
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: deform JIT cache hit pid=%d targets=%d last_att=%d",
+						 MyProcPid, program->ntargets, program->last_att_index);
+				return true;
+			}
+		}
+	}
+
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	ResourceOwner volatile saved_owner = CurrentResourceOwner;
+	if (use_cache)
+	{
+		MemoryContextSwitchTo(TopMemoryContext);
+		CurrentResourceOwner = EnsureDeformJitCacheResOwner();
+	}
+
 	if (out_context != nullptr && *out_context != nullptr)
 		context = (LLVMJitContext *) *out_context;
 	else {
-		context = (LLVMJitContext *) pg_llvm_create_context(PGJIT_PERFORM | PGJIT_DEFORM | PGJIT_OPT3);
+		PG_TRY();
+		{
+			context = (LLVMJitContext *) pg_llvm_create_context(PGJIT_PERFORM | PGJIT_DEFORM | PGJIT_OPT3);
+		}
+		PG_CATCH();
+		{
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		if (context == nullptr)
 		{
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
 			if (failure_reason != nullptr)
 				*failure_reason = "llvm_create_context returned null";
 			if (pg_yaap_trace_hooks)
@@ -1493,7 +1803,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	if (funcname == nullptr)
 	{
 		if (created_context)
-			pg_llvm_release_context_direct(context);
+			release_llvm_context_impl(context);
+		if (use_cache)
+		{
+			CurrentResourceOwner = saved_owner;
+			MemoryContextSwitchTo(saved_mcxt);
+		}
 		if (failure_reason != nullptr)
 			*failure_reason = "llvm_expand_funcname returned null";
 		if (pg_yaap_trace_hooks)
@@ -1512,7 +1827,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		{
 			pfree(funcname);
 			if (created_context)
-				pg_llvm_release_context_direct(context);
+				release_llvm_context_impl(context);
+			if (use_cache)
+			{
+				CurrentResourceOwner = saved_owner;
+				MemoryContextSwitchTo(saved_mcxt);
+			}
 			if (failure_reason != nullptr)
 				*failure_reason = "llvm_expand_funcname returned null";
 			if (pg_yaap_trace_hooks)
@@ -1521,6 +1841,8 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			return false;
 		}
 	}
+	JitDeformFunc volatile compiled_fn = nullptr;
+	JitDeformBatchFunc volatile compiled_batch_fn = nullptr;
 	PG_TRY();
 	{
 		fn = compile_deform_to_datachunk(context, desc, program, funcname);
@@ -1539,13 +1861,17 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			else
 			{
 				if (out_func != nullptr)
-					*out_func = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
+				{
+					compiled_fn = reinterpret_cast<JitDeformFunc>(pg_llvm_get_function(context, funcname));
+					*out_func = compiled_fn;
+				}
 				if (out_batch_func != nullptr)
-					*out_batch_func = reinterpret_cast<JitDeformBatchFunc>(pg_llvm_get_function(context, batch_funcname));
-				if (out_context != nullptr && *out_context == nullptr)
-					*out_context = &context->base;
-				success = (out_func == nullptr || *out_func != nullptr) &&
-						  (out_batch_func == nullptr || *out_batch_func != nullptr);
+				{
+					compiled_batch_fn = reinterpret_cast<JitDeformBatchFunc>(pg_llvm_get_function(context, batch_funcname));
+					*out_batch_func = compiled_batch_fn;
+				}
+				success = (out_func == nullptr || compiled_fn != nullptr) &&
+						  (out_batch_func == nullptr || compiled_batch_fn != nullptr);
 				if (!success)
 				{
 					if (out_func != nullptr) *out_func = nullptr;
@@ -1555,7 +1881,40 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 				}
 				if (success)
 				{
-					pg_yaap_register_llvm_jit_context(&context->base);
+					if (use_cache)
+					{
+						if (pg_yaap_deform_jit_cache.size() >= kMaxDeformJitCacheEntries)
+						{
+							auto lru_it = std::min_element(
+								pg_yaap_deform_jit_cache.begin(),
+								pg_yaap_deform_jit_cache.end(),
+								[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
+									return a.last_use_tick < b.last_use_tick;
+								});
+							if (lru_it != pg_yaap_deform_jit_cache.end())
+							{
+								if (lru_it->context != nullptr)
+									release_llvm_context_impl(lru_it->context);
+								*lru_it = std::move(pg_yaap_deform_jit_cache.back());
+								pg_yaap_deform_jit_cache.pop_back();
+							}
+						}
+						pg_yaap_deform_jit_cache.push_back(DeformJitCacheEntry{
+							std::move(cache_key),
+							context,
+							compiled_fn,
+							compiled_batch_fn,
+							++pg_yaap_deform_jit_cache_tick
+						});
+						if (out_context != nullptr)
+							*out_context = nullptr;
+					}
+					else
+					{
+						if (out_context != nullptr && *out_context == nullptr)
+							*out_context = &context->base;
+						pg_yaap_register_llvm_jit_context(&context->base);
+					}
 					if (pg_yaap_trace_hooks)
 						elog(LOG, "pg_yaap: deform JIT compile pid=%d succeeded func=%s",
 							 MyProcPid, funcname);
@@ -1576,6 +1935,11 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 			pfree(funcname);
 		if (batch_funcname != nullptr)
 			pfree(batch_funcname);
+		if (use_cache)
+		{
+			CurrentResourceOwner = saved_owner;
+			MemoryContextSwitchTo(saved_mcxt);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -1584,6 +1948,11 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		release_llvm_context_impl(context);
 	if (out_context != nullptr && created_context && !success)
 		*out_context = nullptr;
+	if (use_cache)
+	{
+		CurrentResourceOwner = saved_owner;
+		MemoryContextSwitchTo(saved_mcxt);
+	}
 	pfree(funcname);
 	if (batch_funcname != nullptr)
 		pfree(batch_funcname);

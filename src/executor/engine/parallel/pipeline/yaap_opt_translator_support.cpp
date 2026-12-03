@@ -39,6 +39,22 @@ ExprContainsBoundAggregate(const Expression *expr, bool allow_root_aggregate = f
 		}
 		return false;
 	}
+	if (expr->type == ExpressionType::BOUND_CASE)
+	{
+		const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+		for (const auto &chk : cs->case_checks)
+		{
+			if (ExprContainsBoundAggregate(chk.when_expr.get(), false) ||
+				ExprContainsBoundAggregate(chk.then_expr.get(), false))
+				return true;
+		}
+		return ExprContainsBoundAggregate(cs->else_expr.get(), false);
+	}
+	if (expr->type == ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const BoundCastExpression *>(expr);
+		return ExprContainsBoundAggregate(cast->child.get(), false);
+	}
 	if (expr->type == ExpressionType::BOUND_SUBQUERY)
 	{
 		const auto *subquery = static_cast<const yaap::BoundSubqueryExpression *>(expr);
@@ -133,7 +149,9 @@ AnalyzeTableScanNode(const PhysicalTableScan &scan, SupportContext &ctx)
 	for (Expression *expr : scan.filters)
 		CollectReferencedColumns(expr, all_cols);
 	std::vector<ColumnSchema> ordered_cols;
-	if (!BuildOrderedSeqScanColumns(scan.relid, all_cols, scan_varno, ordered_cols))
+	const yaap::core::TypeRegistry &reg =
+		ctx.type_registry != nullptr ? *ctx.type_registry : CurrentTypeRegistry();
+	if (!BuildOrderedSeqScanColumnsFromTypes(scan.column_types, reg, all_cols, scan_varno, ordered_cols))
 		return MakeSupportError(ctx, "table scan references an unsupported column type");
 	return MakeSupportOk();
 }
@@ -157,6 +175,15 @@ AnalyzeLimitNode(const PhysicalLimit &limit, SupportContext &ctx)
 {
 	if (limit.limit_count == nullptr)
 		return MakeSupportError(ctx, "LIMIT count is missing");
+	uint64_t cnt = 0;
+	if (!optimizer_translator_detail::TryParseLimitExpression(limit.limit_count, cnt) || cnt == 0)
+		return MakeSupportError(ctx, "LIMIT count is not a positive constant");
+	if (limit.limit_offset != nullptr)
+	{
+		uint64_t off = 0;
+		if (!optimizer_translator_detail::TryParseLimitExpression(limit.limit_offset, off))
+			return MakeSupportError(ctx, "LIMIT offset is not a non-negative constant");
+	}
 	return AnalyzeChildren(limit, ctx, 1);
 }
 
@@ -467,6 +494,23 @@ CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> 
 			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
 			for (const auto &child : conjunction->children)
 				CollectReferencedBindings(child.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CASE:
+		{
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				CollectReferencedBindings(chk.when_expr.get(), out);
+				CollectReferencedBindings(chk.then_expr.get(), out);
+			}
+			CollectReferencedBindings(cs->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			CollectReferencedBindings(cast->child.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_SUBQUERY:

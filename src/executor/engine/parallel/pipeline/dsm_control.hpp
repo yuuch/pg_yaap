@@ -87,11 +87,21 @@ struct PipelineSharedControl
 	 * the DSM segment. Set by leader in CreateRuntimeDsm.
 	 */
 	Oid              db_oid;
+	Oid              authenticated_user_id;
+	Oid              session_user_id;
+	Oid              outer_user_id;
+	Oid              current_user_id;
+	int              sec_context;
+	bool             session_user_is_superuser;
+	bool             role_is_superuser;
+	Oid              temp_namespace_id;
+	Oid              temp_toast_namespace_id;
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
 	uint8            jit_deform;
-	/* Serialized leader active snapshot in the query DSA. */
+	/* Serialized leader active snapshot and GUC state in the query DSA. */
 	dsa_pointer      snapshot_root;
+	dsa_pointer      guc_state_root;
 
 	/*
 	 * Optional per-query Execution Trace storage (Layer 1).

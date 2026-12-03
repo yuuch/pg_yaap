@@ -50,6 +50,63 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
+template <typename T, typename CountT>
+static void
+SerializePodVector(const std::vector<T> &values,
+				   dsa_area *dsa,
+				   dsa_pointer *out_dp,
+				   CountT *out_count)
+{
+	static_assert(std::is_trivially_copyable_v<T>);
+	*out_count = static_cast<CountT>(values.size());
+	if (values.empty())
+	{
+		*out_dp = InvalidDsaPointer;
+		return;
+	}
+
+	*out_dp = dsa_allocate0(dsa, sizeof(T) * values.size());
+	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(T) * values.size());
+}
+
+SerializedExprProgramDesc
+SerializeExprProgram(const yaap::core::ExprProgram &program, dsa_area *dsa)
+{
+	SerializedExprProgramDesc desc{};
+	if (dsa == nullptr)
+		return desc;
+	SerializePodVector(program.exprs, dsa, &desc.expr_descs, &desc.n_exprs);
+	SerializePodVector(program.steps, dsa, &desc.steps, &desc.n_steps);
+	SerializePodVector(program.extra_args, dsa, &desc.extra_args, &desc.n_extra_args);
+	SerializePodVector(program.const_bytes, dsa, &desc.const_bytes, &desc.const_bytes_len);
+	SerializePodVector(program.func_bindings, dsa, &desc.func_bindings, &desc.n_func_bindings);
+	SerializePodVector(program.host_func_blob, dsa, &desc.host_func_blob, &desc.host_func_blob_len);
+	return desc;
+}
+
+yaap::core::ExprProgram
+DeserializeExprProgram(dsa_area *dsa, const SerializedExprProgramDesc &desc)
+{
+	yaap::core::ExprProgram prog;
+	if (dsa == nullptr)
+		return prog;
+	auto load_vec = [&](dsa_pointer dp, auto &vec, uint32_t count) {
+		using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+		if (count > 0 && DsaPointerIsValid(dp))
+		{
+			const auto *ptr = static_cast<const ElemT *>(dsa_get_address(dsa, dp));
+			vec.assign(ptr, ptr + count);
+		}
+	};
+	load_vec(desc.expr_descs, prog.exprs, desc.n_exprs);
+	load_vec(desc.steps, prog.steps, desc.n_steps);
+	load_vec(desc.extra_args, prog.extra_args, desc.n_extra_args);
+	load_vec(desc.const_bytes, prog.const_bytes, desc.const_bytes_len);
+	load_vec(desc.func_bindings, prog.func_bindings, desc.n_func_bindings);
+	load_vec(desc.host_func_blob, prog.host_func_blob, desc.host_func_blob_len);
+	return prog;
+}
+
 namespace {
 
 static void
@@ -87,117 +144,6 @@ SerializeAggFuncVector(const PgVector<AggFuncDesc> &values,
 }
 
 static void
-SerializeProjectExprVector(const PgVector<ProjectExprDesc> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(ProjectExprDesc) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(ProjectExprDesc) * values.size());
-}
-
-static void
-SerializeProjectStepVector(const PgVector<ProjectStep> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(ProjectStep) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(ProjectStep) * values.size());
-}
-
-static void
-SerializeFilterInputVector(const PgVector<FilterInputDesc> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(FilterInputDesc) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(FilterInputDesc) * values.size());
-}
-
-static void
-SerializeFilterExprVector(const PgVector<FilterExprDesc> &values,
-					  dsa_area *dsa,
-					  dsa_pointer *out_dp,
-					  uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(FilterExprDesc) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(FilterExprDesc) * values.size());
-}
-
-static void
-SerializeFilterStepVector(const PgVector<FilterStep> &values,
-					  dsa_area *dsa,
-					  dsa_pointer *out_dp,
-					  uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(FilterStep) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(FilterStep) * values.size());
-}
-
-static void
-SerializeCharVector(const PgVector<char> &values,
-				dsa_area *dsa,
-				dsa_pointer *out_dp,
-				uint32_t *out_bytes)
-{
-	*out_bytes = static_cast<uint32_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), values.size());
-}
-
-static uint16_t
-RequiredFilterBoolRegs(const PgVector<FilterExprDesc> &exprs)
-{
-	uint16_t max_reg = 0;
-	for (const FilterExprDesc &expr : exprs)
-		max_reg = std::max<uint16_t>(max_reg, static_cast<uint16_t>(expr.output_bool_reg + 1));
-	return max_reg;
-}
-
-static void
 EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 {
 	out.kind = OpKind::SEQ_SCAN;
@@ -206,15 +152,9 @@ EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 	out.body.seq_scan.input_schema = op.input_schema_dp();
 	out.body.seq_scan.output_schema = op.output_schema_dp();
 	out.body.seq_scan.filter_inputs = op.filter_inputs_dp();
-	out.body.seq_scan.filter_exprs = op.filter_exprs_dp();
-	out.body.seq_scan.filter_steps = op.filter_steps_dp();
-	out.body.seq_scan.filter_string_consts = op.filter_string_consts_dp();
 	out.body.seq_scan.shared_payload = op.shared_payload_dp();
+	out.body.seq_scan.filter_program = op.filter_program_desc();
 	out.body.seq_scan.n_filter_inputs = op.n_filter_inputs();
-	out.body.seq_scan.n_filter_exprs = op.n_filter_exprs();
-	out.body.seq_scan.n_filter_steps = op.n_filter_steps();
-	out.body.seq_scan.filter_bool_regs = op.filter_bool_regs();
-	out.body.seq_scan.filter_string_const_bytes = op.filter_string_const_bytes();
 	out.body.seq_scan.n_runtime_filters = op.n_runtime_filters();
 	for (uint8_t i = 0; i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 		out.body.seq_scan.runtime_filters[i] = op.runtime_filter(i);
@@ -328,16 +268,7 @@ EmitFilter(const PhysicalFilter &op, OpDescriptor &out, dsa_area *dsa)
 	out.kind = OpKind::FILTER;
 	out.n_children = 0;
 	out.body.filter.input_schema = op.input_schema_dp();
-	SerializeFilterInputVector(op.filter_inputs(), dsa,
-		&out.body.filter.filter_inputs, &out.body.filter.n_filter_inputs);
-	SerializeFilterExprVector(op.filter_exprs(), dsa,
-		&out.body.filter.filter_exprs, &out.body.filter.n_filter_exprs);
-	SerializeFilterStepVector(op.filter_steps(), dsa,
-		&out.body.filter.filter_steps, &out.body.filter.n_filter_steps);
-	SerializeCharVector(op.filter_string_consts(), dsa,
-		&out.body.filter.filter_string_consts,
-		&out.body.filter.filter_string_const_bytes);
-	out.body.filter.filter_bool_regs = RequiredFilterBoolRegs(op.filter_exprs());
+	out.body.filter.program = SerializeExprProgram(op.program(), dsa);
 }
 
 static void
@@ -347,12 +278,7 @@ EmitProjection(const PhysicalProjection &op, OpDescriptor &out, dsa_area *dsa)
 	out.n_children = 0;
 	out.body.project.input_schema = op.input_schema_dp();
 	out.body.project.output_schema = op.output_schema_dp();
-	SerializeProjectExprVector(op.expr_descs(), dsa,
-		&out.body.project.expr_descs, &out.body.project.n_exprs);
-	SerializeProjectStepVector(op.steps(), dsa,
-		&out.body.project.steps, &out.body.project.n_steps_total);
-	SerializeCharVector(op.string_consts(), dsa,
-		&out.body.project.string_consts, &out.body.project.string_const_bytes);
+	out.body.project.program = SerializeExprProgram(op.program(), dsa);
 }
 
 static void
@@ -369,10 +295,8 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 	out.body.hash_join.right_payload_layout = op.right_payload_layout_dp();
 	out.body.hash_join.output_columns = op.output_columns_dp();
 	out.body.hash_join.filter_inputs = op.filter_inputs_dp();
-	out.body.hash_join.filter_exprs = op.filter_exprs_dp();
-	out.body.hash_join.filter_steps = op.filter_steps_dp();
-	out.body.hash_join.filter_string_consts = op.filter_string_consts_dp();
 	out.body.hash_join.shared_payload = op.shared_payload_dp();
+	out.body.hash_join.filter_program = op.filter_program_desc();
 	out.body.hash_join.n_runtime_filters = op.n_runtime_filters();
 	for (uint8_t i = 0; i < MAX_HASH_JOIN_RUNTIME_FILTERS; ++i)
 	{
@@ -384,12 +308,8 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 	out.body.hash_join.n_right_keys = op.n_right_keys();
 	out.body.hash_join.output_column_count = op.output_column_count();
 	out.body.hash_join.n_filter_inputs = op.n_filter_inputs();
-	out.body.hash_join.n_filter_exprs = op.n_filter_exprs();
-	out.body.hash_join.n_filter_steps = op.n_filter_steps();
-	out.body.hash_join.filter_bool_regs = op.filter_bool_regs();
 	out.body.hash_join.join_mode = op.join_mode();
 	out.body.hash_join.null_keys_match = op.null_keys_match() ? 1 : 0;
-	out.body.hash_join.filter_string_const_bytes = op.filter_string_const_bytes();
 	out.body.hash_join.max_rows = op.max_rows();
 }
 
@@ -430,14 +350,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.seq_scan.input_schema,
 				op.body.seq_scan.output_schema,
 				op.body.seq_scan.filter_inputs,
-				op.body.seq_scan.filter_exprs,
-				op.body.seq_scan.filter_steps,
-				op.body.seq_scan.filter_string_consts,
 				op.body.seq_scan.n_filter_inputs,
-				op.body.seq_scan.n_filter_exprs,
-				op.body.seq_scan.n_filter_steps,
-				op.body.seq_scan.filter_bool_regs,
-				op.body.seq_scan.filter_string_const_bytes,
+				op.body.seq_scan.filter_program,
 				op.body.seq_scan.shared_payload,
 				const_cast<OpDescriptor *>(&op));
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
@@ -540,80 +454,19 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 
 		case OpKind::FILTER:
 		{
-			PgVector<FilterInputDesc> filter_inputs;
-			if (op.body.filter.n_filter_inputs > 0 && DsaPointerIsValid(op.body.filter.filter_inputs))
-			{
-				auto *inputs = static_cast<FilterInputDesc *>(dsa_get_address(ctx.dsa, op.body.filter.filter_inputs));
-				filter_inputs.assign(inputs, inputs + op.body.filter.n_filter_inputs);
-			}
-
-			PgVector<FilterExprDesc> filter_exprs;
-			if (op.body.filter.n_filter_exprs > 0 && DsaPointerIsValid(op.body.filter.filter_exprs))
-			{
-				auto *exprs = static_cast<FilterExprDesc *>(dsa_get_address(ctx.dsa, op.body.filter.filter_exprs));
-				filter_exprs.assign(exprs, exprs + op.body.filter.n_filter_exprs);
-			}
-
-			PgVector<FilterStep> filter_steps;
-			if (op.body.filter.n_filter_steps > 0 && DsaPointerIsValid(op.body.filter.filter_steps))
-			{
-				auto *steps = static_cast<FilterStep *>(dsa_get_address(ctx.dsa, op.body.filter.filter_steps));
-				filter_steps.assign(steps, steps + op.body.filter.n_filter_steps);
-			}
-
-			PgVector<char> filter_string_consts;
-			if (op.body.filter.filter_string_const_bytes > 0 && DsaPointerIsValid(op.body.filter.filter_string_consts))
-			{
-				auto *bytes = static_cast<char *>(dsa_get_address(ctx.dsa, op.body.filter.filter_string_consts));
-				filter_string_consts.assign(bytes, bytes + op.body.filter.filter_string_const_bytes);
-			}
-
 			return std::make_unique<PhysicalFilter>(
 				op.body.filter.input_schema,
-				std::move(filter_inputs),
-				std::move(filter_exprs),
-				std::move(filter_steps),
-				std::move(filter_string_consts),
-				op.body.filter.filter_inputs,
-				op.body.filter.filter_exprs,
-				op.body.filter.filter_steps,
-				op.body.filter.filter_string_consts,
+				DeserializeExprProgram(ctx.dsa, op.body.filter.program),
 				const_cast<OpDescriptor *>(&op));
 		}
 
 		case OpKind::PROJECTION:
 		{
-			PgVector<ProjectExprDesc> expr_descs;
-			if (op.body.project.n_exprs > 0 && DsaPointerIsValid(op.body.project.expr_descs))
-			{
-				auto *exprs = static_cast<ProjectExprDesc *>(dsa_get_address(ctx.dsa, op.body.project.expr_descs));
-				expr_descs.assign(exprs, exprs + op.body.project.n_exprs);
-			}
-
-			PgVector<ProjectStep> steps;
-			if (op.body.project.n_steps_total > 0 && DsaPointerIsValid(op.body.project.steps))
-			{
-				auto *step_ptr = static_cast<ProjectStep *>(dsa_get_address(ctx.dsa, op.body.project.steps));
-				steps.assign(step_ptr, step_ptr + op.body.project.n_steps_total);
-			}
-
-			PgVector<char> string_consts;
-			if (op.body.project.string_const_bytes > 0 && DsaPointerIsValid(op.body.project.string_consts))
-			{
-				auto *str_ptr = static_cast<char *>(dsa_get_address(ctx.dsa, op.body.project.string_consts));
-				string_consts.assign(str_ptr, str_ptr + op.body.project.string_const_bytes);
-			}
-
 			return std::make_unique<PhysicalProjection>(
 				op.body.project.input_schema,
 				op.body.project.output_schema,
-				std::move(expr_descs),
-				std::move(steps),
-				op.body.project.expr_descs,
-				op.body.project.steps,
-				const_cast<OpDescriptor *>(&op),
-				std::move(string_consts),
-				op.body.project.string_consts);
+				DeserializeExprProgram(ctx.dsa, op.body.project.program),
+				const_cast<OpDescriptor *>(&op));
 		}
 
 		case OpKind::HASH_JOIN:
@@ -630,15 +483,9 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.hash_join.output_columns,
 				op.body.hash_join.output_column_count,
 				op.body.hash_join.filter_inputs,
-				op.body.hash_join.filter_exprs,
-				op.body.hash_join.filter_steps,
-				op.body.hash_join.filter_string_consts,
 				op.body.hash_join.n_filter_inputs,
-				op.body.hash_join.n_filter_exprs,
-				op.body.hash_join.n_filter_steps,
-				op.body.hash_join.filter_bool_regs,
+				op.body.hash_join.filter_program,
 				op.body.hash_join.join_mode,
-				op.body.hash_join.filter_string_const_bytes,
 				op.body.hash_join.shared_payload,
 				op.body.hash_join.n_left_keys,
 				op.body.hash_join.n_right_keys,

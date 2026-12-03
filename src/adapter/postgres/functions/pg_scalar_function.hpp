@@ -1,0 +1,41 @@
+#pragma once
+
+#include "adapter/postgres/functions/function_binder.hpp"
+#include "expression/host_runtime_bridge.hpp"
+#include "functions/scalar_function.hpp"
+
+extern "C" {
+#include "fmgr.h"
+#include "utils/memutils.h"
+}
+
+namespace yaap::adapter::postgres {
+
+class PgScalarFunction final : public yaap::core::HostScalarFunction {
+public:
+	PgScalarFunction(PgFuncBindingPayload payload,
+					 const yaap::core::FunctionProperties &properties,
+					 MemoryContext bind_mcxt);
+	~PgScalarFunction() override = default;
+
+	void Execute(yaap::core::EvalCtx &ctx,
+				 yaap::core::EvalBatch &batch,
+				 const yaap::core::SerializedExprStep &step,
+				 const yaap::core::ExprProgram &program) const override;
+
+private:
+	PgFuncBindingPayload payload_{};
+	FmgrInfo flinfo_{};
+};
+
+class PgHostRuntimeBridge final : public yaap::core::HostRuntimeBridge {
+public:
+	std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
+		const uint8_t *host_payload,
+		uint32_t host_payload_len,
+		const yaap::core::FunctionSignature &signature,
+		const yaap::core::FunctionProperties &properties,
+		void *bind_memory_ctx) const override;
+};
+
+}  // namespace yaap::adapter::postgres

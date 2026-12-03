@@ -2,9 +2,9 @@
 
 extern "C" {
 #include "postgres.h"
-#include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "utils/elog.h"
+#include "utils/varlena.h"
 }
 
 #include <algorithm>
@@ -15,6 +15,7 @@ extern "C" {
 #include <cstring>
 
 #include "buffer_manager/yaap_spill_store.hpp"
+#include "functions/kernels/kernel_common.hpp"
 #include "parallel/pipeline/cancel.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/execution_slots.hpp"
@@ -61,32 +62,56 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 		const uint16_t col_idx = part_keys[k];
 		const TdcColumnDesc &col = layout->columns[col_idx];
 		const uint16_t slot = col.src_col_idx;
-		if (in.nulls[slot][row] != 0)
+		if (in.is_null(slot, row))
 		{
 			h = MixHash64(h, 0x55aa55aa55aa55aaULL ^ col_idx);
 			continue;
 		}
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+				h = MixHash64(h, static_cast<uint64_t>(in.get_uint8(slot, row)));
+				break;
+			case TdcColumnKind::INT16:
+				h = MixHash64(h, static_cast<uint64_t>(static_cast<int64_t>(in.get_int16(slot, row))));
+				break;
 			case TdcColumnKind::INT32:
-				h = MixHash64(h, static_cast<uint64_t>(static_cast<uint32_t>(in.int32_columns[slot][row])));
+				h = MixHash64(h, static_cast<uint64_t>(static_cast<uint32_t>(in.get_int32(slot, row))));
+				break;
+			case TdcColumnKind::UINT32:
+				h = MixHash64(h, static_cast<uint64_t>(in.get_uint32(slot, row)));
 				break;
 			case TdcColumnKind::INT64:
-				h = MixHash64(h, static_cast<uint64_t>(in.int64_columns[slot][row]));
+				h = MixHash64(h, static_cast<uint64_t>(in.get_int64(slot, row)));
 				break;
 			case TdcColumnKind::INT128:
 			{
-				const NumericWideInt v = in.get_wide128(slot, row);
+				const NumericWideInt v = in.get_int128(slot, row);
 				h = MixHash64(h, static_cast<uint64_t>(v));
 				h = MixHash64(h, static_cast<uint64_t>(v >> 64));
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
 			{
-				double d = in.double_columns[slot][row];
+				float f = in.get_float32(slot, row);
+				if (f == 0.0f) f = 0.0f;
+				uint32_t bits = 0;
+				if (::yaap::core::kernels::FloatIsNanBits(f))
+					bits = 0x7fc00000U;
+				else
+					std::memcpy(&bits, &f, sizeof(bits));
+				h = MixHash64(h, static_cast<uint64_t>(bits));
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
+			{
+				double d = in.get_double(slot, row);
 				if (d == 0.0) d = 0.0;
 				uint64_t bits = 0;
-				std::memcpy(&bits, &d, sizeof(bits));
+				if (::yaap::core::kernels::DoubleIsNanBits(d))
+					bits = 0x7ff8000000000000ULL;
+				else
+					std::memcpy(&bits, &d, sizeof(bits));
 				h = MixHash64(h, bits);
 				break;
 			}
@@ -197,12 +222,44 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 }
 
 static inline int
+CompareSortStrings(const char *lhs_ptr,
+				   uint32_t lhs_len,
+				   const char *rhs_ptr,
+				   uint32_t rhs_len,
+				   uint8_t col_flags,
+				   Oid collation_oid)
+{
+	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
+	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
+	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+	{
+		while (lhs_len > 0 && lptr[lhs_len - 1] == ' ')
+			--lhs_len;
+		while (rhs_len > 0 && rptr[rhs_len - 1] == ' ')
+			--rhs_len;
+	}
+	if (OidIsValid(collation_oid))
+	{
+		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
+								 rptr, static_cast<int>(rhs_len),
+								 collation_oid);
+		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+	}
+	const uint32_t min_len = std::min(lhs_len, rhs_len);
+	int cmp = min_len > 0 ? std::memcmp(lptr, rptr, min_len) : 0;
+	if (cmp != 0)
+		return cmp < 0 ? -1 : 1;
+	return (lhs_len < rhs_len) ? -1 : (lhs_len > rhs_len ? 1 : 0);
+}
+
+static inline int
 CompareTdcColumn(const TupleDataLayout *layout,
                  uint16_t col_idx,
                  const WindowRowPtr &a,
                  const WindowRowPtr &b,
                  bool asc,
-                 bool nulls_first)
+                 bool nulls_first,
+                 Oid collation_oid = InvalidOid)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, a.row, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, b.row, col_idx);
@@ -217,9 +274,33 @@ CompareTdcColumn(const TupleDataLayout *layout,
 	int cmp = 0;
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t va, vb;
+			std::memcpy(&va, a.row + col.offset, sizeof(va));
+			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t va, vb;
+			std::memcpy(&va, a.row + col.offset, sizeof(va));
+			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t va, vb;
+			std::memcpy(&va, a.row + col.offset, sizeof(va));
+			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t va, vb;
 			std::memcpy(&va, a.row + col.offset, sizeof(va));
 			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
 			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
@@ -241,17 +322,20 @@ CompareTdcColumn(const TupleDataLayout *layout,
 			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
 			break;
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float va, vb;
+			std::memcpy(&va, a.row + col.offset, sizeof(va));
+			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
+			cmp = ::yaap::core::kernels::CompareFloatPg(va, vb);
+			break;
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double va, vb;
 			std::memcpy(&va, a.row + col.offset, sizeof(va));
 			std::memcpy(&vb, b.row + col.offset, sizeof(vb));
-			const bool nan_a = std::isnan(va);
-			const bool nan_b = std::isnan(vb);
-			if (nan_a || nan_b)
-				cmp = (nan_a && nan_b) ? 0 : (nan_a ? 1 : -1);
-			else
-				cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			cmp = ::yaap::core::kernels::CompareDoublePg(va, vb);
 			break;
 		}
 		case TdcColumnKind::STRING_REF:
@@ -261,10 +345,7 @@ CompareTdcColumn(const TupleDataLayout *layout,
 			std::memcpy(&rb, b.row + col.offset, sizeof(rb));
 			const char *pa = VecStringRefDataPtr(ra, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(a.tdc)));
 			const char *pb = VecStringRefDataPtr(rb, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(b.tdc)));
-			const uint32_t min_len = std::min(ra.len, rb.len);
-			cmp = min_len > 0 ? std::memcmp(pa, pb, min_len) : 0;
-			if (cmp == 0)
-				cmp = (ra.len < rb.len) ? -1 : (ra.len > rb.len ? 1 : 0);
+			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.flags, collation_oid);
 			break;
 		}
 	}
@@ -296,7 +377,8 @@ SameOrderKeys(const TupleDataLayout *layout,
 	for (uint16_t k = 0; k < n_order_keys; ++k)
 	{
 		if (CompareTdcColumn(layout, order_keys[k].col_idx, a, b,
-				order_keys[k].asc, order_keys[k].nulls_first) != 0)
+				order_keys[k].asc, order_keys[k].nulls_first,
+				order_keys[k].collation_oid) != 0)
 			return false;
 	}
 	return true;
@@ -314,9 +396,27 @@ ReadRowAsDouble(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 	const TdcColumnDesc &col = layout->columns[col_idx];
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<double>(v);
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<double>(v);
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<double>(v);
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return static_cast<double>(v);
 		}
@@ -324,7 +424,7 @@ ReadRowAsDouble(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 		{
 			int64_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
-			if (col.pg_type_oid == NUMERICOID && col.numeric_scale > 0)
+			if ((col.flags & kTdcColFlagIsDecimal) != 0 && col.numeric_scale > 0)
 				return static_cast<double>(v) / std::pow(10.0, static_cast<double>(col.numeric_scale));
 			return static_cast<double>(v);
 		}
@@ -332,11 +432,17 @@ ReadRowAsDouble(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 		{
 			NumericWideInt v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
-			if (col.pg_type_oid == NUMERICOID && col.numeric_scale > 0)
+			if ((col.flags & kTdcColFlagIsDecimal) != 0 && col.numeric_scale > 0)
 				return static_cast<double>(v) / std::pow(10.0, static_cast<double>(col.numeric_scale));
 			return static_cast<double>(v);
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<double>(v);
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
@@ -360,9 +466,27 @@ ReadRowAsWideInt(const TupleDataLayout *layout, uint16_t col_idx, const WindowRo
 	const TdcColumnDesc &col = layout->columns[col_idx];
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return WideIntFromInt64(static_cast<int64_t>(v));
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return WideIntFromInt64(static_cast<int64_t>(v));
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return WideIntFromInt64(static_cast<int64_t>(v));
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return WideIntFromInt64(static_cast<int64_t>(v));
 		}
@@ -378,7 +502,13 @@ ReadRowAsWideInt(const TupleDataLayout *layout, uint16_t col_idx, const WindowRo
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return v;
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<NumericWideInt>(v);
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
@@ -402,9 +532,27 @@ ReadRowAsInt64(const TupleDataLayout *layout, uint16_t col_idx, const WindowRowP
 	const TdcColumnDesc &col = layout->columns[col_idx];
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<int64_t>(v);
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<int64_t>(v);
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<int64_t>(v);
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return static_cast<int64_t>(v);
 		}
@@ -420,7 +568,13 @@ ReadRowAsInt64(const TupleDataLayout *layout, uint16_t col_idx, const WindowRowP
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
 			return static_cast<int64_t>(v);
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float v;
+			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			return static_cast<int64_t>(v);
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
@@ -455,12 +609,15 @@ static void
 CopyRowValueToOutput(const TupleDataLayout *layout,
                      uint16_t src_col_idx,
                      const WindowRowPtr &src_row,
-                     ColumnDecodeKind out_kind,
+                     yaap::core::PhysicalType out_phys,
+                     bool out_is_decimal,
                      WindowFuncOutputCol &dst,
                      size_t dst_idx)
 {
+	using yaap::core::PhysicalType;
+	const PhysicalType out_bank = yaap::core::CanonicalBankType(out_phys);
 	bool is_null = false;
-	if (out_kind == ColumnDecodeKind::STRING_REF)
+	if (out_bank == PhysicalType::STRING)
 	{
 		const char *p = nullptr;
 		uint32_t len = 0;
@@ -468,13 +625,14 @@ CopyRowValueToOutput(const TupleDataLayout *layout,
 		dst.str_vals[dst_idx] = {p, len};
 		dst.nulls[dst_idx] = is_null ? 1 : 0;
 	}
-	else if (out_kind == ColumnDecodeKind::DOUBLE_FLOAT8)
+	else if (out_bank == PhysicalType::FLOAT32 || out_bank == PhysicalType::FLOAT64)
 	{
 		const double v = ReadRowAsDouble(layout, src_col_idx, src_row, is_null);
 		dst.double_vals[dst_idx] = v;
 		dst.nulls[dst_idx] = is_null ? 1 : 0;
 	}
-	else if (out_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+	else if (out_bank == PhysicalType::INT128 ||
+	         (out_bank == PhysicalType::INT64 && out_is_decimal))
 	{
 		const NumericWideInt v = ReadRowAsWideInt(layout, src_col_idx, src_row, is_null);
 		dst.wide_vals[dst_idx] = v;
@@ -549,12 +707,12 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				if (target >= static_cast<int64_t>(run_start) && target < static_cast<int64_t>(run_end))
 				{
 					CopyRowValueToOutput(layout, wf.arg_col_idx, rows[static_cast<size_t>(target)],
-						wf.out_decode_kind, out, i);
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, i);
 				}
 				else if (wf.default_col_idx != UINT16_MAX)
 				{
 					CopyRowValueToOutput(layout, wf.default_col_idx, rows[i],
-						wf.out_decode_kind, out, i);
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, i);
 				}
 				else
 				{
@@ -568,9 +726,13 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	}
 
 	/* Aggregate window functions: SUM, COUNT, AVG, MIN, MAX */
-	const bool is_double_out = (wf.out_decode_kind == ColumnDecodeKind::DOUBLE_FLOAT8);
-	const bool is_string_out = (wf.out_decode_kind == ColumnDecodeKind::STRING_REF);
-	const bool is_numeric_out = (wf.out_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED);
+	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+	const bool is_double_out =
+		(out_bank == yaap::core::PhysicalType::FLOAT32 || out_bank == yaap::core::PhysicalType::FLOAT64);
+	const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
+	const bool is_numeric_out =
+		(out_bank == yaap::core::PhysicalType::INT128 ||
+		 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
 
 	auto eval_range = [&](size_t f_start, size_t f_end, size_t dst_idx) {
 		if (f_start > f_end || f_start >= run_end)
@@ -628,7 +790,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else
 			{
-				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_idx], wf.out_decode_kind, out, dst_idx);
+				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_idx],
+					wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
 			}
 			return;
 		}
@@ -793,7 +956,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else if (is_string_out)
 			{
-				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_str_idx], wf.out_decode_kind, out, dst_idx);
+				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_str_idx],
+					wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
 			}
 			else if (is_double_out)
 			{
@@ -896,7 +1060,8 @@ CompareLocalColumn(const TupleDataLayout *layout,
                    const uint8_t *row_b,
                    const char *heap_b,
                    bool asc,
-                   bool nulls_first)
+                   bool nulls_first,
+                   Oid collation_oid = InvalidOid)
 {
 	const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, col_idx);
 	const bool null_b = TupleDataLayoutColumnIsNull(layout, row_b, col_idx);
@@ -911,9 +1076,33 @@ CompareLocalColumn(const TupleDataLayout *layout,
 	int cmp = 0;
 	switch (col.kind)
 	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
 		case TdcColumnKind::INT32:
 		{
 			int32_t va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t va, vb;
 			std::memcpy(&va, row_a + col.offset, sizeof(va));
 			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
 			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
@@ -935,17 +1124,20 @@ CompareLocalColumn(const TupleDataLayout *layout,
 			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
 			break;
 		}
-		case TdcColumnKind::DOUBLE:
+		case TdcColumnKind::FLOAT32:
+		{
+			float va, vb;
+			std::memcpy(&va, row_a + col.offset, sizeof(va));
+			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
+			cmp = ::yaap::core::kernels::CompareFloatPg(va, vb);
+			break;
+		}
+		case TdcColumnKind::FLOAT64:
 		{
 			double va, vb;
 			std::memcpy(&va, row_a + col.offset, sizeof(va));
 			std::memcpy(&vb, row_b + col.offset, sizeof(vb));
-			const bool nan_a = std::isnan(va);
-			const bool nan_b = std::isnan(vb);
-			if (nan_a || nan_b)
-				cmp = (nan_a && nan_b) ? 0 : (nan_a ? 1 : -1);
-			else
-				cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			cmp = ::yaap::core::kernels::CompareDoublePg(va, vb);
 			break;
 		}
 		case TdcColumnKind::STRING_REF:
@@ -955,10 +1147,7 @@ CompareLocalColumn(const TupleDataLayout *layout,
 			std::memcpy(&rb, row_b + col.offset, sizeof(rb));
 			const char *pa = VecStringRefDataPtr(ra, heap_a);
 			const char *pb = VecStringRefDataPtr(rb, heap_b);
-			const uint32_t min_len = std::min(ra.len, rb.len);
-			cmp = min_len > 0 ? std::memcmp(pa, pb, min_len) : 0;
-			if (cmp == 0)
-				cmp = (ra.len < rb.len) ? -1 : (ra.len > rb.len ? 1 : 0);
+			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.flags, collation_oid);
 			break;
 		}
 	}
@@ -980,13 +1169,31 @@ ScatterChunkRowToLocalBuffer(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[c];
 		const uint16_t slot = col.src_col_idx;
-		if (in.nulls[slot][row_idx] != 0)
+		if (in.is_null(slot, row_idx))
 			continue;
 		switch (col.kind)
 		{
+			case TdcColumnKind::UINT8:
+			{
+				const uint8_t v = in.get_uint8(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::INT16:
+			{
+				const int16_t v = in.get_int16(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
 			case TdcColumnKind::INT32:
 			{
-				const int32_t v = in.int32_columns[slot][row_idx];
+				const int32_t v = in.get_int32(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::UINT32:
+			{
+				const uint32_t v = in.get_uint32(slot, row_idx);
 				std::memcpy(dst + col.offset, &v, sizeof(v));
 				break;
 			}
@@ -998,11 +1205,17 @@ ScatterChunkRowToLocalBuffer(const TupleDataLayout *layout,
 			}
 			case TdcColumnKind::INT128:
 			{
-				const NumericWideInt v = in.get_wide128(slot, row_idx);
+				const NumericWideInt v = in.get_int128(slot, row_idx);
 				std::memcpy(dst + col.offset, &v, sizeof(v));
 				break;
 			}
-			case TdcColumnKind::DOUBLE:
+			case TdcColumnKind::FLOAT32:
+			{
+				const float v = in.get_float32(slot, row_idx);
+				std::memcpy(dst + col.offset, &v, sizeof(v));
+				break;
+			}
+			case TdcColumnKind::FLOAT64:
 			{
 				const double v = in.get_double(slot, row_idx);
 				std::memcpy(dst + col.offset, &v, sizeof(v));
@@ -1039,7 +1252,7 @@ ScatterChunkRowToLocalBuffer(const TupleDataLayout *layout,
 		uint8_t *bitmap = dst + TupleDataLayoutValidityOffset(layout);
 		for (uint16_t c = 0; c < layout->column_count; ++c)
 		{
-			if (in.nulls[layout->columns[c].src_col_idx][row_idx] != 0)
+			if (in.is_null(layout->columns[c].src_col_idx, row_idx))
 				bitmap[c >> 3] |= static_cast<uint8_t>(1u << (c & 7u));
 		}
 	}
@@ -1078,7 +1291,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		for (uint16_t k = 0; k < n_order_keys; ++k)
 		{
 			const SortKeyDesc &sk = order_keys[k];
-			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first);
+			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid);
 			if (c != 0)
 				return c < 0;
 		}
@@ -1099,7 +1312,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		for (uint16_t k = 0; k < n_order_keys; ++k)
 		{
 			const SortKeyDesc &sk = order_keys[k];
-			if (CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first) != 0)
+			if (CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid) != 0)
 				return false;
 		}
 		return true;
@@ -1415,6 +1628,25 @@ PhysicalWindow::MaxThreads(ExecCtx &ctx) const
 		static_cast<int>(payload->partition_count)));
 }
 
+static dsa_pointer
+SelectWindowSegmentArena(const ExecCtx &ctx, uint32_t parts)
+{
+	if (ctx.control == nullptr)
+		return InvalidDsaPointer;
+	auto *budget = ResolveBufferState(ctx);
+	if (budget != nullptr && DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+	{
+		auto *large_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+			ctx.control->large_shared_segment_arena_root);
+		const uint64_t workers = std::max<uint64_t>(1u, ExecutionWorkerCount(ctx));
+		const uint64_t worst_tail_bytes = workers * std::max<uint64_t>(1u, parts) *
+			(large_arena != nullptr ? large_arena->segment_size : (1024u * 1024u));
+		if (large_arena != nullptr && worst_tail_bytes <= budget->hard_limit / 8u)
+			return ctx.control->large_shared_segment_arena_root;
+	}
+	return ctx.control->shared_segment_arena_root;
+}
+
 void
 PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
 {
@@ -1442,7 +1674,7 @@ PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u32(&payload->active_pinners, 0);
 	pg_atomic_init_u64(&payload->pinned_bytes, 0);
 	payload->partitions_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
-	payload->arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	payload->arena_dp = SelectWindowSegmentArena(ctx, parts);
 	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, payload->partitions_dp));
 	for (uint32_t p = 0; p < parts; ++p)
 		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
@@ -1527,10 +1759,12 @@ PhysicalWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &in
 	const TupleDataLayout *layout = global.layout;
 	if (layout == nullptr)
 		elog(ERROR, "pg_yaap: window layout missing during sink");
-	if (ctx.control == nullptr || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+	const dsa_pointer arena_dp =
+		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+			? global.payload->arena_dp
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
+	if (!DsaPointerIsValid(arena_dp))
 		elog(ERROR, "pg_yaap: window requires shared segment arena");
-
-	const dsa_pointer arena_dp = ctx.control->shared_segment_arena_root;
 	auto *budget = ResolveBufferState(ctx);
 	const uint32_t mask = global.payload->partition_mask;
 
@@ -1590,7 +1824,10 @@ PhysicalWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &global = static_cast<WindowGlobalSinkState &>(input.global_state);
 	auto &local = static_cast<WindowLocalSinkState &>(*input.local_state);
 	const uint32_t nparts = global.payload->partition_count;
-	const dsa_pointer arena_dp = ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer;
+	const dsa_pointer arena_dp =
+		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
+			? global.payload->arena_dp
+			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
 	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t p = 0; p < nparts; ++p)
 	{
@@ -1806,7 +2043,7 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						for (uint16_t k = 0; k < global.n_order_keys; ++k)
 						{
 							const SortKeyDesc &sk = global.order_keys[k];
-							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first);
+							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first, sk.collation_oid);
 							if (c != 0) return c < 0;
 						}
 						return a.seq < b.seq;
@@ -1819,13 +2056,17 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
 			{
 				auto &fo = local.func_outputs[w];
-				const auto dk = global.window_funcs[w].out_decode_kind;
+				const auto bank = yaap::core::CanonicalBankType(global.window_funcs[w].out_storage_phys);
+				const bool is_dec = (bank == yaap::core::PhysicalType::INT128 ||
+									 (bank == yaap::core::PhysicalType::INT64 &&
+									  global.window_funcs[w].out_is_decimal != 0));
 				fo.nulls.assign(nrows, 0);
-				if (dk == ColumnDecodeKind::STRING_REF)
+				if (bank == yaap::core::PhysicalType::STRING)
 					fo.str_vals.resize(nrows);
-				else if (dk == ColumnDecodeKind::DOUBLE_FLOAT8)
+				else if (bank == yaap::core::PhysicalType::FLOAT32 ||
+				         bank == yaap::core::PhysicalType::FLOAT64)
 					fo.double_vals.resize(nrows, 0.0);
-				else if (dk == ColumnDecodeKind::INT64_NUMERIC_SCALED)
+				else if (is_dec)
 					fo.wide_vals.resize(nrows, WideIntFromInt64(0));
 				else
 					fo.int64_vals.resize(nrows, 0);
@@ -1869,30 +2110,43 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 				const auto &fo = local.func_outputs[w];
 				const uint8_t slot = wf.out_chunk_slot;
 				const uint8_t is_null = fo.nulls[idx];
-				out.nulls[slot][dst_row] = is_null;
+				out.set_row_null(slot, dst_row, is_null != 0);
+				const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 				if (is_null)
 				{
-					if (wf.out_decode_kind == ColumnDecodeKind::INT64_NUMERIC_SCALED)
-						out.set_wide128(slot, dst_row, WideIntFromInt64(0));
+					if (out_bank == yaap::core::PhysicalType::INT128)
+						out.int128_columns[slot][dst_row] = WideIntFromInt64(0);
 					continue;
 				}
-				switch (wf.out_decode_kind)
+				switch (out_bank)
 				{
-					case ColumnDecodeKind::INT32_INT4:
-					case ColumnDecodeKind::INT32_DATE:
-					case ColumnDecodeKind::INT32_CHAR:
+					case yaap::core::PhysicalType::INT8:
+						out.uint8_columns[slot][dst_row] = static_cast<uint8_t>(fo.int64_vals[idx]);
+						break;
+					case yaap::core::PhysicalType::INT16:
+						out.int16_columns[slot][dst_row] = static_cast<int16_t>(fo.int64_vals[idx]);
+						break;
+					case yaap::core::PhysicalType::INT32:
 						out.int32_columns[slot][dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
 						break;
-					case ColumnDecodeKind::INT64_INT8:
-						out.int64_columns[slot][dst_row] = fo.int64_vals[idx];
+					case yaap::core::PhysicalType::UINT32:
+						out.uint32_columns[slot][dst_row] = static_cast<uint32_t>(fo.int64_vals[idx]);
 						break;
-					case ColumnDecodeKind::INT64_NUMERIC_SCALED:
-						out.set_wide128(slot, dst_row, fo.wide_vals[idx]);
+					case yaap::core::PhysicalType::INT64:
+						out.int64_columns[slot][dst_row] = (wf.out_is_decimal != 0)
+							? static_cast<int64_t>(fo.wide_vals[idx])
+							: fo.int64_vals[idx];
 						break;
-					case ColumnDecodeKind::DOUBLE_FLOAT8:
+					case yaap::core::PhysicalType::INT128:
+						out.int128_columns[slot][dst_row] = fo.wide_vals[idx];
+						break;
+					case yaap::core::PhysicalType::FLOAT32:
+						out.float32_columns[slot][dst_row] = static_cast<float>(fo.double_vals[idx]);
+						break;
+					case yaap::core::PhysicalType::FLOAT64:
 						out.double_columns[slot][dst_row] = fo.double_vals[idx];
 						break;
-					case ColumnDecodeKind::STRING_REF:
+					case yaap::core::PhysicalType::STRING:
 					{
 						const auto &sv = fo.str_vals[idx];
 						out.string_columns[slot][dst_row] = out.store_string_bytes(sv.first, sv.second);

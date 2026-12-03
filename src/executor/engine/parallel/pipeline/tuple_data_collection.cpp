@@ -68,6 +68,7 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 	Assert(row_width > 0);
 	Assert(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
 
+	std::memset(tdc, 0, offsetof(TupleDataCollection, rows));
 	tdc->row_width    = row_width;
 	tdc->row_capacity = row_capacity;
 	tdc->layout_dp    = layout_dp;
@@ -80,8 +81,8 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 	tdc->_pad[0] = 0;
 	tdc->_pad[1] = 0;
 	tdc->_pad[2] = 0;
-	/* tdc->rows is already zero from dsa_allocate0; do not memset
-	 * row_capacity*row_width bytes here (could be many MB). */
+	/* Do not memset row_capacity*row_width bytes here (could be many MB);
+	 * unzeroed HashJoin segments zero rows on append. */
 }
 
 uint32_t

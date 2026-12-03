@@ -48,7 +48,7 @@ AllocateActive(dsa_area *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *td
 {
 	const YaapSegmentHandle previous = tdc->active;
 	const auto handle = YaapSharedSegmentArenaAllocate(dsa, state, tdc->arena_dp,
-		tdc->owner_worker, tdc->owner_tag);
+		tdc->owner_worker, tdc->owner_tag, tdc->zero_payload);
 	auto *segment = Resolve(dsa, tdc->arena_dp, handle);
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: segmented TDC successor is missing")));
@@ -177,7 +177,7 @@ YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
 						dsa_pointer layout_dp, uint32_t owner_worker,
 								 uint32_t row_width, uint32_t row_capacity,
 								 uint32_t heap_capacity, uint64_t owner_tag,
-								 const char *purpose)
+								 const char *purpose, bool zero_payload)
 {
 	if (tdc == nullptr || !DsaPointerIsValid(arena_dp) || row_width == 0 || row_capacity == 0)
 		ereport(ERROR, (errmsg("pg_yaap: invalid segmented TDC parameters for %s (arena=%llu row_width=%u row_capacity=%u owner=%u)",
@@ -191,6 +191,7 @@ YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
 	tdc->row_width = row_width;
 	tdc->row_capacity = row_capacity;
 	tdc->heap_capacity = heap_capacity;
+	tdc->zero_payload = zero_payload;
 }
 
 bool

@@ -5,14 +5,11 @@ extern "C" {
 #include "access/htup_details.h"
 #include "access/tupmacs.h"
 #include "fmgr.h"
+#include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
 #include "varatt.h"
 
 extern bool pg_yaap_trace_hooks;
-
-extern Datum int8_numeric(PG_FUNCTION_ARGS);
-extern Datum numeric_mul(PG_FUNCTION_ARGS);
-extern Datum numeric_int8(PG_FUNCTION_ARGS);
 }
 
 #include "core/types.hpp"
@@ -49,6 +46,104 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 	all_targets_fixed_off_ = fixed && (next_t == program_.ntargets);
 }
 
+namespace {
+
+static inline bool
+TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
+									   const struct varlena *detoasted,
+									   const struct varlena *raw_vl,
+									   int target_scale,
+									   NumericWideInt &out_wide)
+{
+	if (TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &out_wide))
+		return true;
+
+	Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));
+	struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+	struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+	const bool ok = TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &out_wide);
+	if (r_packed != nullptr && r_packed != r_raw)
+		pfree(r_packed);
+	if (r_raw != nullptr && r_raw != detoasted && r_raw != raw_vl)
+		pfree(r_raw);
+	return ok;
+}
+
+}  // namespace
+
+void
+DecodeNumeric64ToSlot(const char *attptr,
+                      int target_prec,
+                      int target_scale,
+                      int64_t *dst_i64)
+{
+	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
+	struct varlena *detoasted = VARATT_IS_EXTENDED(raw_vl)
+		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+		: const_cast<struct varlena *>(raw_vl);
+	struct DetoastGuard {
+		const struct varlena *raw;
+		struct varlena *packed;
+		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+	} guard{raw_vl, detoasted};
+
+	if (VolVecNumericIsSpecial(detoasted))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("pg_yaap: NaN/Infinity numeric value is not supported")));
+
+	const Datum unpacked_datum = PointerGetDatum(detoasted);
+	if (TryFastNumericToScaledInt64(unpacked_datum, target_scale, dst_i64))
+		return;
+
+	NumericWideInt wide_val = 0;
+	if (!TryDecodeNumericWideWithRoundFallback(unpacked_datum, detoasted, raw_vl, target_scale, wide_val))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale)));
+
+	if (!WideIntFitsInt64(wide_val))
+	{
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("pg_yaap: numeric value out of range for DECIMAL(%d,%d)",
+							   target_prec > 0 ? target_prec : yaap::core::kDefaultNumericPrecision,
+							   target_scale)));
+	}
+	*dst_i64 = static_cast<int64_t>(WideIntLow64(wide_val));
+}
+
+void
+DecodeNumeric128ToSlot(const char *attptr,
+                       int target_scale,
+                       NumericWideInt *dst_i128)
+{
+	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
+	struct varlena *detoasted = VARATT_IS_EXTENDED(raw_vl)
+		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+		: const_cast<struct varlena *>(raw_vl);
+	struct DetoastGuard {
+		const struct varlena *raw;
+		struct varlena *packed;
+		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+	} guard{raw_vl, detoasted};
+
+	if (VolVecNumericIsSpecial(detoasted))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("pg_yaap: NaN/Infinity numeric value is not supported")));
+
+	const Datum unpacked_datum = PointerGetDatum(detoasted);
+	int64_t scaled = 0;
+	if (TryFastNumericToScaledInt64(unpacked_datum, target_scale, &scaled))
+	{
+		*dst_i128 = WideIntFromInt64(scaled);
+		return;
+	}
+
+	NumericWideInt wide_val = 0;
+	if (!TryDecodeNumericWideWithRoundFallback(unpacked_datum, detoasted, raw_vl, target_scale, wide_val))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale)));
+	*dst_i128 = wide_val;
+}
+
 static inline void
 DecodeDeformTarget(TupleDesc desc,
                    const DeformTarget &t,
@@ -57,62 +152,82 @@ DecodeDeformTarget(TupleDesc desc,
                    uint32 row_idx,
                    const DeformBindings &bindings)
 {
-	bindings.columns_nulls[t.dst_col][row_idx] = 0;
+	using yaap::adapter::postgres::PgDeformKind;
 	switch (t.decode_kind)
 	{
-		case DeformDecodeKind::kInt16:
-			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-				static_cast<int32_t>(*reinterpret_cast<const int16_t *>(attptr));
+		case PgDeformKind::kInt16:
+			((int16_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const int16_t *>(attptr);
 			break;
 
-		case DeformDecodeKind::kInt32:
-		case DeformDecodeKind::kDate32:
+		case PgDeformKind::kBool1:
+			((uint8_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				(*reinterpret_cast<const uint8_t *>(attptr) != 0) ? 1 : 0;
+			break;
+
+		case PgDeformKind::kChar1:
+			((uint8_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const uint8_t *>(attptr);
+			break;
+
+		case PgDeformKind::kInt32:
+		case PgDeformKind::kDate32:
 			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
 				*reinterpret_cast<const int32_t *>(attptr);
 			break;
 
-		case DeformDecodeKind::kInt64:
+		case PgDeformKind::kUInt32:
+			((uint32_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const uint32_t *>(attptr);
+			break;
+
+		case PgDeformKind::kInt64:
 			((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
 				*reinterpret_cast<const int64_t *>(attptr);
 			break;
 
-		case DeformDecodeKind::kFloat8:
+		case PgDeformKind::kFloat4:
+			((float *) bindings.columns_data[t.dst_col])[row_idx] =
+				*reinterpret_cast<const float *>(attptr);
+			break;
+
+		case PgDeformKind::kFloat8:
 			((double *) bindings.columns_data[t.dst_col])[row_idx] =
 				*reinterpret_cast<const double *>(attptr);
 			break;
 
-		case DeformDecodeKind::kBpchar1:
+		case PgDeformKind::kBpchar1:
 		{
 			const struct varlena *vl = (const struct varlena *) attptr;
 			const int len = VARSIZE_ANY_EXHDR(vl);
-			((int32_t *) bindings.columns_data[t.dst_col])[row_idx] =
-				(len > 0) ? (int32_t)(unsigned char) *VARDATA_ANY(vl) : 0;
+			((uint8_t *) bindings.columns_data[t.dst_col])[row_idx] =
+				(len > 0) ? static_cast<uint8_t>(*VARDATA_ANY(vl)) : 0;
 			break;
 		}
 
-		case DeformDecodeKind::kNumeric:
+		case PgDeformKind::kNumeric:
 		{
-			int target_scale =
-				GetNumericScaleFromTypmod(TupleDescAttr(desc, attnum)->atttypmod);
-			int64_t scaled;
-
-			if (TryFastNumericToScaledInt64(PointerGetDatum(attptr),
-											target_scale, &scaled))
-			{
-				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] = scaled;
-			}
-			else
-			{
-				Datum hundred = DirectFunctionCall1(int8_numeric, Int64GetDatum(100));
-				Datum prod = DirectFunctionCall2(numeric_mul,
-												 PointerGetDatum(attptr), hundred);
-				((int64_t *) bindings.columns_data[t.dst_col])[row_idx] =
-					DatumGetInt64(DirectFunctionCall1(numeric_int8, prod));
-			}
+			const int32 atttypmod = TupleDescAttr(desc, attnum)->atttypmod;
+			DecodeNumeric64ToSlot(
+				attptr,
+				GetNumericPrecisionFromTypmod(atttypmod),
+				GetNumericScaleFromTypmod(atttypmod),
+				&((int64_t *) bindings.columns_data[t.dst_col])[row_idx]);
 			break;
 		}
 
-		case DeformDecodeKind::kStringRef:
+		case PgDeformKind::kNumeric128:
+		{
+			const int32 atttypmod = TupleDescAttr(desc, attnum)->atttypmod;
+			DecodeNumeric128ToSlot(
+				attptr,
+				GetNumericScaleFromTypmod(atttypmod),
+				&((NumericWideInt *) bindings.columns_data[t.dst_col])[row_idx]);
+			break;
+		}
+
+		case PgDeformKind::kStringRef:
+		case PgDeformKind::kVarlenaRaw:
 		{
 			const struct varlena *vl = (const struct varlena *) attptr;
 			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
@@ -127,7 +242,20 @@ DecodeDeformTarget(TupleDesc desc,
 			break;
 		}
 
-		case DeformDecodeKind::kName:
+		case PgDeformKind::kFixedBytes:
+		{
+			uint32_t len = t.fixed_byte_len;
+			if (len == 0)
+			{
+				CompactAttribute *att = TupleDescCompactAttr(desc, attnum);
+				len = (att->attlen > 0) ? static_cast<uint32_t>(att->attlen) : 0;
+			}
+			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
+			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
+			break;
+		}
+
+		case PgDeformKind::kName:
 		{
 			uint32_t len = static_cast<uint32_t>(strnlen(attptr, NAMEDATALEN));
 			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
@@ -165,7 +293,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 	{
 		jit_func_(tuphdr,
 				  const_cast<void **>(bindings.columns_data),
-				  const_cast<uint8_t **>(bindings.columns_nulls),
+				  const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
 				  row_idx, bindings.owner_chunk);
 		return;
 	}
@@ -205,7 +333,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 				   program_.targets[next_target].att_index == attnum)
 			{
 				const DeformTarget &t = program_.targets[next_target];
-				bindings.columns_nulls[t.dst_col][row_idx] = 1;
+				bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
 				next_target++;
 			}
 			continue;
@@ -237,7 +365,7 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 	while (next_target < program_.ntargets)
 	{
 		const DeformTarget &t = program_.targets[next_target];
-		bindings.columns_nulls[t.dst_col][row_idx] = 1;
+		bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
 		next_target++;
 	}
 }
@@ -267,7 +395,7 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 		jit_batch_func_(tuphdrs,
 						n,
 						const_cast<void **>(bindings.columns_data),
-						const_cast<uint8_t **>(bindings.columns_nulls),
+						const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity)),
 						base_row_idx,
 						bindings.owner_chunk);
 		return;
@@ -276,9 +404,9 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 	if (jit_func_ != nullptr)
 	{
 		void **data_ptrs = const_cast<void **>(bindings.columns_data);
-		uint8_t **null_ptrs = const_cast<uint8_t **>(bindings.columns_nulls);
+		void **validity_ptrs = const_cast<void **>(reinterpret_cast<void * const *>(bindings.columns_validity));
 		for (uint32 i = 0; i < n; ++i)
-			jit_func_(tuphdrs[i], data_ptrs, null_ptrs, base_row_idx + i, bindings.owner_chunk);
+			jit_func_(tuphdrs[i], data_ptrs, validity_ptrs, base_row_idx + i, bindings.owner_chunk);
 		return;
 	}
 
