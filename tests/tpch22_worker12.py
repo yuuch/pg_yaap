@@ -9,8 +9,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.environ.get('YAAP_TPCH_OUTPUT', ROOT / 'artifacts/tpch22-final-w12-8gb-20261019'))
 OUT.mkdir(parents=True, exist_ok=True)
-QUERIES = Path(os.environ.get('QUERY_DIR', '/Users/chenyunwen/proj/postgres_19dev/contrib/pg_carbon/tests/tpch'))
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/proj/postgres/installed-bench/bin/psql')
+QUERIES = Path(os.environ.get('QUERY_DIR', ROOT / 'docker/tpch/queries'))
+PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build-bench/pg_yaap.dylib')).resolve()
 BASE = [PSQL, '-X', '-U', os.environ.get('PGUSER', 'postgres'), '-h', os.environ.get('PGHOST', '/tmp'), '-p', os.environ.get('PGPORT', '55432'), '-d', os.environ.get('PGDATABASE', 'tpch'), '-v', 'ON_ERROR_STOP=1', '-P', 'pager=off']
 SETUP = (f"LOAD '{str(LIBRARY)}'; SET pg_yaap.enabled=on; "

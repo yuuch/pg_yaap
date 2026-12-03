@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PG_CONFIG = os.environ.get('PG_CONFIG', '/Users/chenyunwen/proj/postgres/installed-bench/bin/pg_config')
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/proj/postgres/installed-bench/bin/psql')
+PG_CONFIG = os.environ.get('PG_CONFIG', 'pg_config')
+PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55441')

@@ -12,7 +12,7 @@
 | **PostgreSQL / `pg_yaap`** | PostgreSQL `18.3`（`-Dbuildtype=release -Dllvm=enabled`），端口 `55444` 独立 APFS CoW 克隆，`shared_preload_libraries = pg_yaap` |
 | **正确性与调度校验** | 全量 22 条均通过 `EXPLAIN` 验证走 **`Planner: YAAP optimizer`**，全部 `22/22 EXACT` 校验通过，1 轮 `trace_execution_path=on` 审计 `22/22 yaap_pipeline`、0 fallback、0 PG 日志错误、`0/0 Swap` |
 | **数据集 (`tpch`) 各表大小** | `lineitem` = **8,790.1 MiB** (~8.58 GiB)、`orders` = **2,041.2 MiB** (~1.99 GiB)、`partsupp` = **1,367.6 MiB** (~1.34 GiB)、`part` = `320.3 MiB`、`customer` = `281.1 MiB`、`supplier` = `17.7 MiB`、`region/nation` < `0.1 MiB`（合计约 **12.8 GiB**） |
-| **完整原始数据** | [`/Users/chenyunwen/proj/postgres/bench-instance/results/pg_yaap_sf10_tuning_summary.json`](/Users/chenyunwen/proj/postgres/bench-instance/results/pg_yaap_sf10_tuning_summary.json) |
+| **完整原始数据** | `<本地项目目录>/postgres/bench-instance/results/pg_yaap_sf10_tuning_summary.json` |
 
 ---
 
