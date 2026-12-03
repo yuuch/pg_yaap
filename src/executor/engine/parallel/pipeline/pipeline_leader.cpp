@@ -939,6 +939,26 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		if (WorkerErrorPending(control))
 			RaiseWorkerFailure(control, handles, state);
 
+		if (pg_yaap_trace_execution_path)
+		{
+			const uint32 jit_compiled = pg_atomic_read_u32(&control->jit_compiled_count);
+			const uint32 jit_cache_hits = pg_atomic_read_u32(&control->jit_cache_hit_count);
+			const uint32 generic_count = pg_atomic_read_u32(&control->generic_deform_count);
+			const uint64 compile_ns = pg_atomic_read_u64(&control->jit_compile_ns);
+			if (jit_compiled > 0 || generic_count > 0)
+			{
+				const char *deform_method = jit_compiled > 0 ? "LLVM JIT" : "Generic";
+				elog(LOG,
+					 "pg_yaap pipeline deform summary: Deform Method=%s, "
+					 "JIT Compilation Time=%.2f ms, compiled=%u, cache_hits=%u, generic=%u",
+					 deform_method,
+					 static_cast<double>(compile_ns) / 1e6,
+					 jit_compiled,
+					 jit_cache_hits,
+					 generic_count);
+			}
+		}
+
 		/* Close QUERY_EXECUTE before trace file export so JSON I/O is excluded. */
 		YaapTraceEnd(&query_trace_scope);
 		YaapTraceCollectAndExport(control, dsa, true);

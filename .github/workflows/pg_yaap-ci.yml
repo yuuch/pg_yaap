@@ -7,7 +7,7 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build:
+  build-llvm:
     runs-on: ubuntu-24.04
 
     steps:
@@ -71,7 +71,7 @@ jobs:
         cd postgres
         git checkout REL_18_3
 
-    - name: Build and Install PostgreSQL
+    - name: Build and Install PostgreSQL (with PG JIT)
       run: |
         cd postgres
         meson setup build \
@@ -82,23 +82,24 @@ jobs:
           -Dbuildtype=release
         ninja -C build install
 
-    - name: Build and Install pg_yaap
+    - name: Build and Install pg_yaap + yaap_llvmjit
       run: |
-        # Make pg_config available so Meson can query the installation paths
         export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        
-        # Build out-of-tree standalone
-        meson setup build -Dbuildtype=release
-        
-        # Install into the PostgreSQL installation discovered via pg_config
+        meson setup build -Dbuildtype=release -Djit=enabled
         ninja -C build install
+        # Verify core extension has zero LLVM linkage while provider links LLVM cleanly
+        if ldd "$(pg_config --pkglibdir)/pg_yaap.so" | grep -qi "libLLVM"; then
+          echo "pg_yaap.so must not link libLLVM!" >&2
+          exit 1
+        fi
+        test -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
 
     - name: Run C++ unit tests
       run: |
         export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
         meson test -C build --print-errorlogs
 
-    - name: Run smoke and Python integration tests
+    - name: Run smoke, JIT provider, and Python integration tests
       run: |
         set -euo pipefail
         export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
@@ -113,12 +114,19 @@ jobs:
         rm -rf test_db log "$YAAP_TEST_OUTPUT"
         initdb -D test_db -U postgres
 
+        # Create a broken provider .so (missing DT_NEEDED libLLVM) to test dlopen failure fallback
+        BROKEN_PROVIDER="$(pg_config --pkglibdir)/yaap_llvmjit_broken.so"
+        echo "int dummy(void) { return 0; }" | clang -x c -shared -fPIC - -Wl,--no-as-needed -Wl,-soname,libnonexistent_llvm_999.so -o /tmp/libnonexistent_llvm_999.so
+        echo "void YaapJitProviderInit(void) {}" | clang -x c -shared -fPIC - -L/tmp -lnonexistent_llvm_999 -Wl,--no-as-needed -o "$BROKEN_PROVIDER"
+        rm -f /tmp/libnonexistent_llvm_999.so
+
         cleanup() {
           status=$?
           if [ "$status" -ne 0 ] && [ -f log ]; then
             echo "=== PostgreSQL log tail ==="
             tail -n 100 log || true
           fi
+          rm -f "$BROKEN_PROVIDER" || true
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
@@ -127,7 +135,10 @@ jobs:
           "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12"
 
         # Verify extension loads cleanly
-        psql -d postgres -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled;"
+        psql -d postgres -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW yaap.jit;"
+
+        echo "=== Running tests/jit_provider.py ==="
+        python3 tests/jit_provider.py --broken-provider "$BROKEN_PROVIDER"
 
         # Run Python integration suites
         for t in \
@@ -145,3 +156,90 @@ jobs:
 
         echo "=== Running tests/execution_trace.py --abnormal ==="
         python3 tests/execution_trace.py --abnormal
+
+  build-no-llvm:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies (no LLVM)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          meson \
+          ninja-build \
+          pkg-config \
+          libreadline-dev \
+          zlib1g-dev \
+          libssl-dev \
+          libxml2-dev \
+          libxslt1-dev \
+          libperl-dev \
+          python3-dev \
+          tcl-dev \
+          libicu-dev \
+          bison \
+          flex \
+          ripgrep \
+          git
+
+    - name: Checkout PostgreSQL
+      run: |
+        git clone https://github.com/postgres/postgres.git
+        cd postgres
+        git checkout REL_18_3
+
+    - name: Build and Install Vanilla PostgreSQL (no LLVM)
+      run: |
+        cd postgres
+        meson setup build \
+          --prefix=$GITHUB_WORKSPACE/pg_install \
+          -Dllvm=disabled \
+          -Dicu=enabled \
+          -Dreadline=enabled \
+          -Dbuildtype=release
+        ninja -C build install
+
+    - name: Build and Install pg_yaap (-Djit=disabled)
+      run: |
+        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
+        meson setup build -Dbuildtype=release -Djit=disabled
+        ninja -C build install
+        test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
+
+    - name: Run C++ unit tests
+      run: |
+        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
+        meson test -C build --print-errorlogs
+
+    - name: Run no-LLVM JIT fallback and correctness tests
+      run: |
+        set -euo pipefail
+        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
+        export PSQL="$GITHUB_WORKSPACE/pg_install/bin/psql"
+        export YAAP_LIBRARY="$(pg_config --pkglibdir)/pg_yaap.so"
+        export PGHOST=/tmp
+        export PGPORT=55433
+        export PGUSER=postgres
+        export PGDATABASE=postgres
+
+        rm -rf test_db log
+        initdb -D test_db -U postgres
+
+        cleanup() {
+          status=$?
+          if [ "$status" -ne 0 ] && [ -f log ]; then
+            echo "=== PostgreSQL log tail ==="
+            tail -n 100 log || true
+          fi
+          pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
+        }
+        trap cleanup EXIT
+
+        pg_ctl -D test_db -l log -w start -o \
+          "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12"
+
+        python3 tests/jit_provider.py --expect-unavailable
+        python3 tests/phase0_correctness.py

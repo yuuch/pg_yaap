@@ -133,7 +133,9 @@ jobs:
             "-Dmarch=${{ matrix.march }}"
           )
           if [[ -n "${{ steps.toolchain.outputs.llvm_config }}" ]]; then
-            MESON_ARGS+=("-Dllvm_config=${{ steps.toolchain.outputs.llvm_config }}")
+            MESON_ARGS+=("-Djit=enabled" "-Dllvm_config=${{ steps.toolchain.outputs.llvm_config }}")
+          else
+            MESON_ARGS+=("-Djit=disabled")
           fi
 
           meson setup build "${MESON_ARGS[@]}"
@@ -158,26 +160,37 @@ jobs:
         run: |
           set -euo pipefail
           DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap_*.deb)
+          JIT_DEB_FILE=$(ls dist/postgresql-${PG_MAJOR}-pg-yaap-jit_*.deb)
           TAR_FILE=$(ls dist/pg_yaap-*.tar.gz)
 
-          echo "=== .deb metadata ==="
+          echo "=== Core .deb metadata ==="
           dpkg-deb --info "$DEB_FILE"
           dpkg-deb --contents "$DEB_FILE"
+
+          echo "=== JIT .deb metadata ==="
+          dpkg-deb --info "$JIT_DEB_FILE"
+          dpkg-deb --contents "$JIT_DEB_FILE"
 
           echo "=== .tar.gz contents ==="
           tar -tzf "$TAR_FILE"
 
-          echo "=== Installing .deb via apt-get ==="
+          echo "=== Phase 1: Installing core .deb without JIT ==="
           sudo apt-get install -y "./${DEB_FILE}"
 
-          echo "=== Checking shared library dependencies ==="
+          echo "=== Checking core shared library dependencies (must be LLVM-free) ==="
           ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
           if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then
-            echo "Found unresolved shared libraries!" >&2
+            echo "Found unresolved shared libraries in pg_yaap.so!" >&2
+            exit 1
+          fi
+          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -qi "libLLVM"; then
+            echo "pg_yaap.so must not depend directly on libLLVM!" >&2
             exit 1
           fi
 
           export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
+          export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
+          export YAAP_LIBRARY="/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so"
           export PGHOST=/tmp
           export PGPORT=55432
           export PGUSER=postgres
@@ -201,11 +214,23 @@ jobs:
           pg_ctl -D "$PGDATA" -l "$PGLOG" -w start -o \
             "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=128MB -c max_worker_processes=16 -c max_parallel_workers=4"
 
-          psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled;"
+          psql -v ON_ERROR_STOP=1 -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW yaap.jit;"
           psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_yaap;"
+          python3 tests/jit_provider.py --expect-unavailable
+
+          echo "=== Phase 2: Installing optional -jit .deb and postgresql-${PG_MAJOR}-jit ==="
+          sudo apt-get install -y "./${JIT_DEB_FILE}" "postgresql-${PG_MAJOR}-jit"
+          ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"
+          if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then
+            echo "Found unresolved shared libraries in yaap_llvmjit.so!" >&2
+            exit 1
+          fi
+
+          python3 tests/jit_provider.py
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE release_smoke (k int, v bigint); INSERT INTO release_smoke SELECT g % 10, g FROM generate_series(1, 10000) g;"
           RESULT=$(psql -q -v ON_ERROR_STOP=1 -At \
             -c "LOAD 'pg_yaap';" \
+            -c "SET yaap.jit = 'required';" \
             -c "SELECT count(*), sum(v) FROM release_smoke WHERE k < 5;")
           echo "Smoke query result: ${RESULT}"
           test "$RESULT" = "5000|24995000"
@@ -284,7 +309,14 @@ jobs:
             ```bash
             # Ensure PGDG postgresql-${{ env.PG_MAJOR }} repository is configured, then:
             sudo apt-get update
-            sudo apt-get install -y ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ steps.meta.outputs.version }}_ubuntu24.04_$(dpkg --print-architecture).deb
+            ARCH=$(dpkg --print-architecture)
+            # Install core engine + optional LLVM deform JIT provider:
+            sudo apt-get install -y \
+              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb \
+              ./postgresql-${{ env.PG_MAJOR }}-pg-yaap-jit_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
+
+            # Or install the LLVM-free core package only (runs via Generic deformer):
+            # sudo apt-get install -y ./postgresql-${{ env.PG_MAJOR }}-pg-yaap_${{ steps.meta.outputs.version }}_ubuntu24.04_${ARCH}.deb
             ```
 
             ### Install via `.tar.gz`
@@ -300,6 +332,8 @@ jobs:
             ```sql
             LOAD 'pg_yaap';
             SHOW pg_yaap.enabled;
+            SHOW yaap.jit;
+            SELECT yaap_jit_available();
             ```
 
             To enable automatically for all sessions, add `shared_preload_libraries = 'pg_yaap'` to `postgresql.conf` and restart PostgreSQL.

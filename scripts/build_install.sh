@@ -59,25 +59,21 @@ if [[ ! -f "$pg_header" ]]; then
   exit 1
 fi
 
-if grep -qE '^[[:space:]]*#define[[:space:]]+USE_LLVM[[:space:]]+1([[:space:]]|$)' "$pg_header"; then
-  llvm_config=${LLVM_CONFIG:-}
-  if [[ -z "$llvm_config" ]]; then
-    for candidate in llvm-config llvm-config-19 llvm-config-18; do
-      if command -v "$candidate" >/dev/null; then
-        llvm_config=$candidate
-        break
-      fi
-    done
-  fi
-  if [[ -z "$llvm_config" ]] || ! command -v "$llvm_config" >/dev/null; then
-    echo "$pg_version was built with LLVM, but llvm-config was not found. Install the matching LLVM development package or set LLVM_CONFIG." >&2
-    exit 1
-  fi
+llvm_config=${LLVM_CONFIG:-}
+if [[ -z "$llvm_config" ]]; then
+  for candidate in llvm-config llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18; do
+    if command -v "$candidate" >/dev/null; then
+      llvm_config=$candidate
+      break
+    fi
+  done
+fi
+if [[ -n "$llvm_config" ]] && command -v "$llvm_config" >/dev/null; then
   llvm_version=$($llvm_config --version)
-  echo "PostgreSQL LLVM support: enabled (llvm-config $llvm_version)"
+  echo "YAAP optional LLVM JIT provider: enabled (llvm-config $llvm_version)"
 else
   llvm_config=
-  echo "PostgreSQL LLVM support: disabled"
+  echo "YAAP optional LLVM JIT provider: disabled (llvm-config not found; building pg_yaap without JIT)"
 fi
 
 if [[ -z "$build_dir" ]]; then

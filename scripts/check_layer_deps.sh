@@ -52,7 +52,7 @@ check_zero_matches \
   "(access/heapam\.h|access/htup_details\.h|access/tupmacs\.h|jit/llvmjit|utils/numeric\.h)" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/adapter/postgres/**' \
-  --glob '!src/executor/engine/llvmjit_deform_datachunk.cpp' \
+  --glob '!src/executor/engine/deform_jit_host.cpp' \
   --glob '!src/executor/engine/core/types.hpp' \
   --glob '!src/executor/engine/core/data_chunk_deform.cpp' \
   --glob '!src/executor/engine/parallel/pipeline/output_sink.cpp' \

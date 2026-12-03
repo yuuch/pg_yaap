@@ -98,7 +98,12 @@ struct PipelineSharedControl
 	Oid              temp_toast_namespace_id;
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
-	uint8            jit_deform;
+	uint8            jit_mode;
+	/* Aggregate SeqScan deform JIT telemetry recorded across workers. */
+	pg_atomic_uint64 jit_compile_ns;
+	pg_atomic_uint32 jit_compiled_count;
+	pg_atomic_uint32 jit_cache_hit_count;
+	pg_atomic_uint32 generic_deform_count;
 	/* Serialized leader active snapshot and GUC state in the query DSA. */
 	dsa_pointer      snapshot_root;
 	dsa_pointer      guc_state_root;
