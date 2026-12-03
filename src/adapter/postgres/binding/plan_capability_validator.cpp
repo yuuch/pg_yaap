@@ -1,4 +1,5 @@
 #include "adapter/postgres/binding/plan_capability_validator.hpp"
+#include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 
 #include <string>
@@ -145,7 +146,13 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 	if (!t.IsValid())
 		return false;
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
-		return t.SupportsByteOrder();
+	{
+		/* Executor MIN_STRING/MAX_STRING compares via PgEdgeCodec::CompareTextDefaultCollation (varstr_cmp). */
+		return t.SupportsByteOrder() ||
+			   (t.SupportsByteHashEq() &&
+				(t.collation_tag == 0 ||
+				 t.collation_tag == static_cast<uint32_t>(PgEdgeCodec::PgDefaultCollationOid())));
+	}
 	return t.IsIntegral() ||
 		   t.id == LogicalTypeId::UINTEGER ||
 		   t.id == LogicalTypeId::DECIMAL ||
