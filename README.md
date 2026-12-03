@@ -58,7 +58,7 @@
 
 ## Overview
 
-`pg_yaap` (Yet Another Analytic Processing) accelerates analytical queries inside PostgreSQL using its own optimizer, vectorized engine, and multi-process pipeline runtime — without forking PostgreSQL or changing its storage format.
+`pg_yaap` (Yet Another Analytical Processing system) accelerates analytical queries inside PostgreSQL using its own optimizer, vectorized engine, and multi-process pipeline runtime — without forking PostgreSQL or changing its storage format.
 
 PostgreSQL retains parsing, catalogs, native heap storage, MVCC, and client protocol; YAAP takes over optimization and execution for admitted analytical queries.
 

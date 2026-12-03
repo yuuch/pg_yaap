@@ -58,7 +58,7 @@
 
 ## 概览
 
-`pg_yaap`（Yet Another Analytic Processing）在保持 PostgreSQL 原生存储与事务架构不变的前提下，通过hook优化器、向量化引擎及多进程 Pipeline 运行时加速分析查询，无需 Fork PostgreSQL。
+`pg_yaap`（Yet Another Analytical Processing system）在保持 PostgreSQL 原生存储与事务架构不变的前提下，通过hook优化器、向量化引擎及多进程 Pipeline 运行时加速分析查询，无需 Fork PostgreSQL。
 
 PostgreSQL 保留解析、Catalog、原生堆表存储、MVCC 与客户端协议；YAAP 接管受支持分析查询的优化与执行。
 
