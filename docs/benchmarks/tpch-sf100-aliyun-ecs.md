@@ -1,149 +1,78 @@
-# TPC-H SF=100 阿里云 ECS（64 物理核 EPYC / 243 GiB RAM）四趟对比测试报告
+# TPC-H SF100 on Aliyun ECS: Native PostgreSQL Heap Benchmark
 
-> 返回 [Benchmark Index](README.md) · 一键复现脚本：[`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh)
+[中文报告](tpch-sf100-aliyun-ecs.zh.md) · [Benchmark index](README.md) · [Four-pass script](../../scripts/bench_sf100_4pass.sh)
 
-本报告记录在公开可复现的阿里云 ECS 实例上，基于同一套容器镜像与同一份 `TPC-H SF=100` 数据集，对 **`pg_yaap`** 与 **`pg_duckdb`** 分别在 **真冷缓存（Cold）** 和 **全库预热（Warm）** 共四趟场景下的完整测试过程、参数调优（甜点探索）与 22 条查询对比成绩。
+## 1. Executive Summary
 
----
+This project-run benchmark compares pg_yaap and pg_duckdb on the same native PostgreSQL heap dataset. It is not an audited TPC result. The four runs each reported 22 completed queries within the 300-second per-statement timeout. Completion is not result-set verification.
 
-## 1. 硬件、镜像与数据集环境
+| Cache state | pg_yaap | pg_duckdb | Suite speedup | Per-query geometric mean |
+|---|---:|---:|---:|---:|
+| Warm | 50.80 s | 806.50 s | 15.88× | 11.40× |
+| Cold start | 414.91 s | 1,072.03 s | 2.58× | 6.10× |
 
-### 1.1 宿主机规格（阿里云 ECS）
+Suite speedup is the ratio of sums of query elapsed times; the geometric mean uses the per-query ratios. Startup, loading and explicit prewarming are excluded.
 
-| 项目 | 配置详情 |
-|---|---|
-| **CPU** | `AMD EPYC 9T34 64-Core Processor`（2 Sockets × 32 物理核，`Thread(s) per core: 1`，共 **64 物理核**，NUMA Node0: `0-31` / Node1: `32-63`） |
-| **内存** | Linux 可见 `243 GiB`（`261,541,588,992` bytes），`Swap: 0B` |
-| **磁盘** | `/dev/nvme0n1p3`（`ext4`，总容量 `492G`，导数前可用 `468G`，`SF=100` 落盘后整目录已用 `134G` / 剩余 `339G`） |
-| **操作系统 & Docker** | `Alibaba Cloud Linux 4` · `Docker 24.0.9` |
+## 2. Hardware and Software Environment
 
-### 1.2 容器镜像与组件
+The Aliyun ECS guest reported an AMD EPYC 9T34 with 64 visible CPUs, two sockets of 32 cores and one thread per core, 243 GiB RAM and no swap. The host ran Alibaba Cloud Linux 4 and Docker 24.0.9; the ext4 NVMe volume had 492G total and 468G available before loading.
 
-- **容器镜像**：
-  - GHCR 多架构镜像：`ghcr.io/yuuch/pg_yaap:main`
-  - 阿里云 ACR 镜像（本次实测使用 `cn-shanghai` VPC 内网地址）：`crpi-9ia94hsbbkz1szy1.cn-shanghai.personal.cr.aliyuncs.com/yaap/pg_yaap:v0.0.4`（Digest: `sha256:d385b963b384c20c824f7f931b6357595af93ff40ac4cb91586904f5172bc750`，对应仓库提交 `73fda70` / tag `v0.0.4`）
-- **PostgreSQL**：`18.7`（Ubuntu 24.04 PGDG）
-- **`pg_yaap`**：`pg_yaap.so` + 独立解耦 LLVM deform JIT provider `yaap_llvmjit.so`（`libLLVM.so.19.1`），`yaap_jit_available() = t`
-- **DuckDB & `pg_duckdb`**：DuckDB `v2.0.1 (Cyanoptera)` + `pg_duckdb`
+The tested ACR image was `crpi-9ia94hsbbkz1szy1.cn-shanghai.personal.cr.aliyuncs.com/yaap/pg_yaap:v0.0.4`, digest `sha256:d385b963b384c20c824f7f931b6357595af93ff40ac4cb91586904f5172bc750`, associated with commit `73fda70` and tag `v0.0.4`. Its public availability has not been established, and equivalence to the mutable GHCR `main` tag has not been verified. The image used PostgreSQL 18.7, DuckDB v2.0.1 and pg_duckdb (extension version not recorded). `yaap_llvmjit.so` used LLVM 19.1 and `yaap_jit_available()` returned true.
 
-### 1.3 TPC-H SF=100 数据规模（纯堆表、无任何索引）
+## 3. Dataset and Storage Layout
 
-> **无索引说明**：按照 [`docker/tpch/schema.sql`](../../docker/tpch/schema.sql)，TPC-H 全部 8 张业务表均为 **PostgreSQL 原生 UTF8 堆表（Heap），不建任何主键索引、外键索引或二级索引**（仅 `VACUUM ANALYZE` 更新统计信息与可见性映射），全部扫描与连接均基于全表顺序扫描完成。
+All eight TPC-H tables were unindexed native PostgreSQL UTF8 heaps, loaded once with `load-tpch --sf 100` and analyzed. SF100 is the logical scale factor, not a heap-size claim. Loading took 2,258 s; PGDATA occupied about 129.08 GiB. The volume had 339G free after loading.
 
-通过镜像内置 `load-tpch --sf 100` 一次性生成并导入（总耗时 `2258s`，`PGDATA` 占用约 `129.08 GiB`）：
-
-| 表名 | 行数 | 表体积（估算/预热观察） |
+| Table | Rows | Approximate table size / observed blocks |
 |---|---:|---:|
-| `lineitem` | 600,037,902 | `88 GB`（`11,552,592` blocks） |
-| `orders` | 150,000,000 | `20 GB` |
-| `partsupp` | 80,000,000 | `13 GB` |
-| `part` | 20,000,000 | `3.2 GB` |
-| `customer` | 15,000,000 | `2.8 GB` |
-| `supplier` | 1,000,000 | `173 MB` |
-| `nation` | 25 | `8192 bytes` |
-| `region` | 5 | `8192 bytes` |
+| lineitem | 600,037,902 | 88 GB / 11,552,592 blocks |
+| orders | 150,000,000 | 20 GB |
+| partsupp | 80,000,000 | 13 GB |
+| part | 20,000,000 | 3.2 GB |
+| customer | 15,000,000 | 2.8 GB |
+| supplier | 1,000,000 | 173 MB |
+| nation | 25 | 8,192 bytes |
+| region | 5 | 8,192 bytes |
 
----
+## 4. Benchmark Methodology
 
-## 2. 测试方法与过程设计
+The four passes shared the same PGDATA, each starting PostgreSQL in a fresh disposable container. The runner removed the other extension with `DROP EXTENSION ... CASCADE`, preloaded only the measured engine, and checked extension isolation. It checked the selected engine's Q01 plan, not every query's plan.
 
-整个压测由 [`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh) 自动串联执行：**仅导入一次数据**，四趟共用同一份宿主 `PGDATA`，但每一趟在**全新 `--rm` 容器**中独立启停 PostgreSQL。
+For cold starts, PostgreSQL was stopped, PGDATA files were synced and advised with `POSIX_FADV_DONTNEED`, and the host ran `sync` and `drop_caches`; reported host cache was 258–260 MiB before startup. No explicit prewarming was performed and Q01 EXPLAIN was deferred until after Q22. Subsequent queries can benefit from pages read by earlier queries; cache eviction depends on host privileges.
 
-### 2.1 插件与 Hook 严格隔离（避免 Hook 冲突）
+For warm runs, all eight main table forks were explicitly prewarmed into 136GB of shared buffers. The record does not include a page-residency measurement. Warm Q01 EXPLAIN showed the YAAP optimizer and LLVM JIT provider, or DuckDB's custom scan respectively.
 
-`pg_yaap` 与 `pg_duckdb` 均通过 PostgreSQL planner/executor hook 接管执行路径。为确保任一趟完全不受另一扩展残留干扰：
+## 5. Engine Configuration and Tuning
 
-1. **切换预清理（`prepare_exclusive_engine`）**：每次切引擎前，先在“另一扩展”自身 preload 环境下执行 `DROP EXTENSION IF EXISTS <other> CASCADE;`，确保对象与扩展注册彻底卸载。
-2. **独占预加载**：通过 `/opt/pg_yaap/tpch/write_pg_conf.sh` 重写 `yaap.conf`，使 `shared_preload_libraries` **仅包含当前被测引擎**（`'pg_yaap'` 或 `'pg_duckdb'`）。
-3. **运行时强断言**：每趟连接数据库后先校验 `SHOW shared_preload_libraries;` 与 `pg_extension`，确认对手扩展在 `pg_extension` 中的计数严格为 `0`，否则立即报错终止。
+Both engines used `shared_buffers=136GB`, `io_method=sync`, `--shm-size=96g`, and `statement_timeout=300s`, with independently selected engine parameters. YAAP used 56 workers, leader participation, `pg_yaap.memory_limit=64GB` and `yaap.jit=auto`; pg_duckdb used 64 threads, 16 PostgreSQL scan workers, 16 scan threads and `duckdb.max_memory=49152` (48 GiB). These memory limits have different semantics and are not directly equivalent.
 
-### 2.2 真冷缓存（Cold）控制流程
+The initial 180 s timeout was too short for the 243.09 s cold YAAP Q01. A Q01 parameter sweep then selected 64/16/16; it does not establish a workload-wide optimum. For `threads=60, scan_workers=16, scan_threads=16`, Q01 took 46.57 s. The profile reported 16 PostgreSQL parallel scan workers, 707.19 s cumulative Table Scan thread time, 24.21 s cumulative Hash Group By time and 11.48 s across two projections. These are cumulative thread times, not query wall-clock durations.
 
-仅重启 PostgreSQL 只会清空 PG 自身的 `shared_buffers`，Linux 内核 `buff/cache` 仍会缓存此前导数或预热读进来的 129 GB 数据页。脚本在每趟 `cold_*` 启动前执行两级清缓存：
+The warm Q01 sweep held `shared_buffers=136GB`, `io_method=sync`, and `duckdb.max_memory=49152`:
 
-1. **干净停库**：执行 `pg_ctl -m fast -w stop`，确保无脏页或活跃进程持有映射。
-2. **驱逐 `PGDATA` 页缓存**：在独立准备容器内遍历全部 `PGDATA` 文件（`1496 ~ 1511` 个文件，共 `129.08 GiB`），逐文件执行 `fsync + posix_fadvise(..., POSIX_FADV_DONTNEED)`。
-3. **宿主机内核全清**：执行 `sync && echo 3 > /proc/sys/vm/drop_caches`。
-4. **冷态确认与零预热**：启动前实测主机内存 `free = 241 GiB`、`buff/cache` 被压至 **`258 ~ 260 MiB`**；启动后**不调用 `pg_prewarm`**，并将 Q01 `EXPLAIN` 验证延后至 Q22 结束后再执行，保证 Q01 从完全冷盘开始。
+| Rank | `duckdb.threads` | `max_workers_per_postgres_scan` | `threads_for_postgres_scan` | Q01 time |
+|---:|---:|---:|---:|---:|
+| **#1 (selected)** | **64** | **16** | **16** | **`45.82 s`** |
+| #2 | 64 | 48 | 16 | `47.85 s` |
+| #3 | 64 | 8 | 16 | `48.11 s` |
+| #4 | 64 | 32 | 16 | `49.05 s` |
+| #5 | 32 | 16 | 16 | `49.48 s` |
+| #6 | 64 | 64 | 16 | `50.76 s` |
+| #7 | 64 | 16 | 8 | `51.19 s` |
+| #8 | 32 | 32 | 32 | `51.67 s` |
+| #9 | 64 | 64 | 32 | `52.92 s` |
+| #10 | 64 | 64 | 48 | `55.28 s` |
+| #11 | 64 | 64 | 64 | `55.29 s` |
+| #12 | 64 | 16 | 4 | `65.63 s` |
+| Timeout | 64 | 0 | 16 | `Query cancelled (>180s)` |
 
-### 2.3 全库预热（Warm）流程
+A repeat of the selected configuration after another warmup measured 40.91 s. Additional initial measurements were 49.15 s at 48/16/12, and 50.22 / 48.51 / 49.13 / 51.54 s at 60/16 with scan threads 12 / 16 / 24 / 32 respectively. The chosen 64/16/16 configuration and 300 s timeout were used for the final pg_duckdb passes.
 
-在 `warm_yaap` 与 `warm_duckdb` 轮次中，启动 PG 后对上述 **8 张 TPC-H 业务表全部执行 `pg_prewarm(tbl, 'buffer', 'main')`** 装入 `shared_buffers = 136GB`（`136GB > 127.2 GiB` 表总大小，可 100% 常驻 PG 缓冲池），并提前执行 Q01 `EXPLAIN` 验证走对计划：
-- `warm_yaap`：`Planner: YAAP optimizer` · `Deform Method: LLVM JIT` · `JIT Provider: yaap_llvmjit`
-- `warm_duckdb`：先 `SET duckdb.force_execution = false;` 完成 `pg_prewarm`（其中 `lineitem` 88 GB 预热耗时约 `47.3s ~ 48.9s`），再切回 `SET duckdb.force_execution = true;` 验证 `Custom Scan (DuckDBScan)` + `Pgduckdb Postgres Scan`。
+## 6. Complete Query Results
 
----
+Times are milliseconds except the totals. D/Y is the pg_duckdb time divided by the YAAP time.
 
-## 3. `pg_duckdb` 甜点参数探索过程
-
-### 3.1 问题发现（`180s` 超时与冷云盘带宽）
-
-初始按通用保守参数（`180s` 超时、`DUCKDB_THREADS=48` / `scan_workers=16` / `scan_threads=12`）起跑时发现两个问题：
-1. 在这台 ECS 上，**`cold_yaap` Q01 耗时 `243.09 s`**（冷盘读取 88 GB `lineitem` 吞吐约 `~362 MB/s`），因此原 `DUCKDB_TIMEOUT=180s` 下 `cold_duckdb` Q01 会必然触及 180s 超时。
-2. `pg_duckdb` 启用多维并发参数（`duckdb.threads`、`duckdb.max_workers_per_postgres_scan`、`duckdb.threads_for_postgres_scan`），不同 CPU 架构下需重新摸索甜点。
-
-### 3.2 `log_pg_explain` 瓶颈剖析
-
-在预热好的容器中开启 `SET duckdb.log_pg_explain = on;` 与 `EXPLAIN ANALYZE` 观察 Q01（`threads=60, scan_workers=16, scan_threads=16`，执行 `46.57s`）：
-- 底层 PG 侧开启了 **`16 PARALLEL WORKER(S)`** 执行 `Parallel Seq Scan on lineitem`；
-- DuckDB 算子累计线程时间中：**`Table Scan (lineitem, 591,599,349 rows)` 占 `707.19s`**，`Hash Group By` 占 `24.21s`，两层 `Projection` 合计 `11.48s`。可见主要耗时集中在跨 PG 堆表扫描与 tuple 解码。
-
-### 3.3 Q01 参数扫档实验（`lineitem` 已 `pg_prewarm` 进 `136GB shared_buffers`）
-
-在保持 `shared_buffers=136GB`、`io_method=sync`、`duckdb.max_memory=49152`（48 GiB）下对 Q01 做系统性扫档：
-
-**主扫档（13 组连续对比）：**
-
-| 排名 | `duckdb.threads` | `max_workers_per_postgres_scan` | `threads_for_postgres_scan` | Q01 耗时 | 现象说明 |
-|---:|---:|---:|---:|---:|---|
-| **#1（甜点）** | **64** | **16** | **16** | **`45.82 s`** *(第二轮预热后复测曾达 `40.91 s`)* | 扫描并发与 DuckDB 线程最均衡 |
-| #2 | 64 | 48 | 16 | `47.85 s` | 增大 PG scan worker 无额外收益 |
-| #3 | 64 | 8 | 16 | `48.11 s` | PG scan worker 偏少 |
-| #4 | 64 | 32 | 16 | `49.05 s` | — |
-| #5 | 32 | 16 | 16 | `49.48 s` | DuckDB 计算线程减半略慢 |
-| #6 | 64 | 64 | 16 | `50.76 s` | worker 过多导致竞争开销增大 |
-| #7 | 64 | 16 | 8 | `51.19 s` | 扫描线程不足 |
-| #8 | 32 | 32 | 32 | `51.67 s` | — |
-| #9 | 64 | 64 | 32 | `52.92 s` | `scan_threads` 拉太高产生严重锁/调度竞争 |
-| #10 | 64 | 64 | 48 | `55.28 s` | 同上，继续退化 |
-| #11 | 64 | 64 | 64 | `55.29 s` | 同上 |
-| #12 | 64 | 16 | 4 | `65.63 s` | 扫描线程严重不足 |
-| 失败 | 64 | 0 | 16 | `Query cancelled (>180s)` | 禁用 PG 并行扫描退化为单进程扫全表 |
-
-*(另在首轮中还验证了 `threads=48, scan_workers=16, scan_threads=12 -> 49.15 s`，以及 `threads=60, scan_workers=16` 下 `scan_threads=12/16/24/32 -> 50.22s / 48.51s / 49.13s / 51.54s`，均确认 `16 / 16` 为拐点。)*
-
-最终将 `pg_duckdb` 甜点定为 **`64 / 16 / 16`**，并将两引擎的 `statement_timeout` 统一调整为 **`300s`** 重跑 `cold_duckdb` 与 `warm_duckdb`。
-
----
-
-## 4. 最终甜点配置汇总
-
-| 配置项 | `pg_yaap`（Cold & Warm） | `pg_duckdb`（Cold & Warm） |
-|---|---|---|
-| **`shared_buffers`** | `136GB` | `136GB` |
-| **`io_method`** | `sync` | `sync` |
-| **`--shm-size`** | `96g` | `96g` |
-| **`shared_preload_libraries`** | `'pg_yaap'` *(排他)* | `'pg_duckdb'` *(排他)* |
-| **执行线程 / Workers** | `pg_yaap.parallel_max_workers = 56`<br>`pg_yaap.leader_participation = on` | `duckdb.threads = 64`<br>`duckdb.max_workers_per_postgres_scan = 16`<br>`duckdb.threads_for_postgres_scan = 16` |
-| **工作内存上限** | `pg_yaap.memory_limit = '64GB'` | `duckdb.max_memory = 49152` *(48 GiB)* |
-| **执行开关 / JIT** | `pg_yaap.enabled = on` · `yaap.jit = 'auto'` | `duckdb.force_execution = true` |
-| **`statement_timeout`** | `300s` | `300s` |
-
----
-
-## 5. 最终四趟全量成绩（TPC-H SF=100，单位：`ms`）
-
-四趟均在 `300s` 超时上限内 **`22 / 22` 全部通过（0 超时、0 报错）**：
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../imgs/tpch_sf100_ecs_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="../../imgs/tpch_sf100_ecs_light.svg" />
-    <img src="../../imgs/tpch_sf100_ecs_light.svg" width="760" alt="TPC-H SF=100 阿里云 ECS 64核 EPYC 22条查询四趟耗时柱状图（Warm: 50.80s vs 806.50s 15.88×；Cold: 414.91s vs 1072.03s 2.58×）" />
-  </picture>
-</p>
-
-| Query | `cold_yaap` (ms) | `warm_yaap` (ms) | `cold_duckdb` (ms) | `warm_duckdb` (ms) | Cold 加速比 (`D/Y`) | Warm 加速比 (`D/Y`) |
+| Query | `cold_yaap` (ms) | `warm_yaap` (ms) | `cold_duckdb` (ms) | `warm_duckdb` (ms) | Cold speedup (`D/Y`) | Warm speedup (`D/Y`) |
 |---|---:|---:|---:|---:|---:|---:|
 | Q01 | 243,093.44 | 1,811.46 | 243,315.67 | 49,140.46 | 1.00× | 27.13× |
 | Q02 | 46,341.11 | 640.77 | 51,470.51 | 12,800.07 | 1.11× | 19.98× |
@@ -168,46 +97,35 @@
 | Q21 | 7,434.25 | 5,035.11 | 136,926.77 | 139,367.65 | 18.42× | 27.68× |
 | Q22 | 856.33 | 802.75 | 12,644.30 | 13,229.32 | 14.77× | 16.48× |
 | **PASS** | **22 / 22** | **22 / 22** | **22 / 22** | **22 / 22** | — | — |
-| **TOTAL** | **414.91 s** | **50.80 s** | **1,072.03 s** | **806.50 s** | **2.58×** *(几何均值 **6.10×**)* | **15.88×** *(几何均值 **11.40×**)* |
+| **TOTAL** | **414.91 s** | **50.80 s** | **1,072.03 s** | **806.50 s** | **2.58×** *(geomean **6.10×**)* | **15.88×** *(geomean **11.40×**)* |
 
-### 关键结论
 
-1. **全预热（Warm）对比**：`pg_yaap` 跑完 22 条总计仅 **`50.80 s`**，相比甜点配置下的 `pg_duckdb`（`806.50 s`）**端到端总耗时快 `15.88×`**（单条几何平均快 **`11.40×`**）。其中多表关联/子查询优势极为显著：**Q17（`113.43×`）**、**Q08（`33.07×`）**、**Q21（`27.68×`）**、**Q01（`27.13×`）**、**Q05（`24.28×`）**。
-2. **真冷缓存（Cold）特征**：
-   - 前 3 条查询（Q01–Q03）把 `lineitem` / `partsupp` / `orders` 共 ~121 GB 主表首次从云盘拉入内存，`pg_yaap` 前 3 条耗费 `356.40 s`（占整轮 `414.91 s` 的 **`85.9%`**）；Q01 两者均受限于云盘冷读物理带宽，耗时几乎打平（`243.09 s` vs `243.32 s`）。
-   - 从 **Q04–Q22** 起数据逐渐在缓冲中命中，`pg_yaap` 仅需 **`58.51 s`**，而 `pg_duckdb` 仍需 **`686.70 s`**（慢 **`11.74×`**）。
-3. **跨引擎扫描瓶颈对比**：在全表预热进 `shared_buffers` 后，`pg_duckdb` 仍需经由 PG Parallel Seq Scan 逐行读取并转换堆表 tuple，因此扫描重查询（如 Q01 `49.14 s`、Q17 `99.28 s`、Q18 `106.29 s`、Q21 `139.37 s`）受限于跨引擎扫描转换开销；而 `pg_yaap` 直接在 PostgreSQL buffer pool 内以零拷贝批量化页面扫描 + LLVM JIT tuple deform 执行，充分释放 64 物理核并行算力（Q01 仅 `1.81 s`）。
+## 7. Observations and Limitations
 
----
+Cold Q01 took approximately 243 s on both engines, consistent with a shared storage I/O bottleneck; after prewarming it took 1.81 s on YAAP and 49.14 s on pg_duckdb. The first three queries account for approximately 85.9% of YAAP's cold-start suite time. The remaining 19 took 58.51 s on YAAP and 686.70 s on pg_duckdb. Storage I/O can mask engine differences.
 
-## 6. 一键复现命令
+The Q01 profile shows substantial cumulative time in the PostgreSQL table-scan path. Scan integration, tuple conversion, synchronization, plan differences and parallel efficiency are possible contributors, requiring further profiling. In particular, the Q17 ratio alone does not establish its cause.
 
-[`scripts/bench_sf100_4pass.sh`](../../scripts/bench_sf100_4pass.sh) 已内置上述全部甜点配置为默认值，在同规格（64 vCPU / ≥256 GB RAM / ≥300 GB 可用磁盘）的 Linux + Docker 机器上直接运行即可完整复现四趟测试：
+A PASS indicates completion without a reported SQL error or timeout; the timing script alone does not establish result-set correctness for this run. Differential correctness testing is separate; see [testing](../testing.md). The runner's output parsing also has limitations, including unchecked process exit status and potentially treating a missing timing line as zero; inspect the script before relying on a new run.
 
-```bash
-BASE_DIR=/root/yaap_sf100_bench ./scripts/bench_sf100_4pass.sh
-```
+## 8. Reproduction
 
-完整显式参数等价于：
+> **Warning**
+>
+> Run the four-pass benchmark only on a dedicated test machine with an isolated PostgreSQL data directory. The runner restarts PostgreSQL, changes extension state with `DROP EXTENSION ... CASCADE`, may evict host filesystem caches, initializes or imports data, clears its temporary directory and uses `seccomp=unconfined` for some containers. Do not use a production data directory or a shared production server.
+
+The reference environment is Linux x86_64, 64 guest-visible CPUs, 256 GiB-class RAM, Docker and host privileges for the documented cold-cache procedure. Data generation and loading require additional temporary disk space beyond the approximately 129 GiB final PGDATA; the script warns below 280 GiB free. If host cache eviction cannot run, report the actual cache-clearing procedure.
+
+The following tests the current development image; `main` is mutable and is not a reproduction of the recorded binary:
 
 ```bash
 IMAGE=ghcr.io/yuuch/pg_yaap:main \
-BASE_DIR=/root/yaap_sf100_bench \
-PG_SHARED_BUFFERS=136GB \
-SHM_SIZE=96g \
-PG_MAX_WORKER_PROCESSES=128 \
-PG_MAX_PARALLEL_WORKERS=96 \
-PG_IO_METHOD=sync \
-YAAP_WORKERS=56 \
-YAAP_MEMORY_LIMIT=64GB \
-YAAP_JIT=auto \
-YAAP_TIMEOUT=300s \
-DUCKDB_THREADS=64 \
-DUCKDB_SCAN_WORKERS=16 \
-DUCKDB_SCAN_THREADS=16 \
-DUCKDB_MEMORY_MB=49152 \
-DUCKDB_TIMEOUT=300s \
+BASE_DIR="$PWD/yaap_sf100_bench" \
 ./scripts/bench_sf100_4pass.sh
 ```
 
-*(国内阿里云环境可将 `IMAGE` 替换为 `crpi-9ia94hsbbkz1szy1.cn-shanghai.personal.cr.aliyuncs.com/yaap/pg_yaap:v0.0.4` 或对应同地域 VPC 内网地址；若数据集已提前导入完毕，追加 `SKIP_LOAD=1` 即可跳过导数阶段。)*
+The ACR digest above identifies the recorded image, but its public access and equivalence to a public GHCR digest are unverified. Exact binary reproducibility is therefore not established. The original explicit configuration and tuning record remain in the [Chinese report](tpch-sf100-aliyun-ecs.zh.md).
+
+## 9. Raw Results and Validation
+
+The per-query table above records the available timings; the original four raw JSON logs were not found in the repository. Successful execution is not a correctness comparison. The runner also does not independently validate result sets or establish the actual execution engine for all 22 queries.
