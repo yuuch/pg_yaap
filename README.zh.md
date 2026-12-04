@@ -5,8 +5,9 @@
 </p>
 
 <p align="center">
-  <strong>Modern OLAP. Native PostgreSQL Storage.</strong><br />
-  面向 PostgreSQL 原生存储的 OLAP 查询引擎，拥有独立查询优化器和多进程向量化执行框架。
+  <strong>原生 PostgreSQL，极速 OLAP。</strong>
+  <br />
+  为 PostgreSQL 打造的独立查询优化器与多进程向量化执行引擎。
 </p>
 
 <p align="center">
@@ -18,6 +19,7 @@
 
 <p align="center">
   <a href="README.md">English</a> ·
+  <a href="#概览">概览</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#系统架构">系统架构</a> ·
   <a href="#基准测试">基准测试</a> ·
@@ -39,9 +41,17 @@
 
 ## 概览
 
-**pg_yaap**（Yet Another Analytical Processing system）是以 PostgreSQL 扩展形式实现的分析查询引擎。它通过独立查询优化器和多进程向量化执行引擎，直接在 PostgreSQL 原生堆表上加速符合条件的分析查询。
+pg_yaap 是基于 PostgreSQL 原生多进程架构构建的高性能 OLAP 查询引擎。
 
-PostgreSQL 继续负责解析、系统目录、存储、MVCC、缓冲区管理和客户端协议；YAAP 接管符合条件的查询优化与执行。无需 Fork PostgreSQL、修改存储格式、维护额外分析副本或建立独立 ETL 流程。
+**数据不动，数据库不换，分析全面提速。**
+
+- **无需 ETL** —— 直接分析现有 PostgreSQL 数据。
+- **无需列存副本** —— 不必维护额外的分析数据副本。
+- **无需修改存储** —— 保留 PostgreSQL 原生堆表。
+- **无需独立分析库** —— 在 PostgreSQL 内完成分析查询。
+- **无需 Fork PostgreSQL** —— 以扩展形式部署。
+
+保留原生 PostgreSQL，赋予它现代 OLAP 能力。
 
 ## 快速开始
 

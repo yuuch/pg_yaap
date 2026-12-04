@@ -5,8 +5,10 @@
 </p>
 
 <p align="center">
-  <strong>Modern OLAP. Native PostgreSQL Storage.</strong><br />
-  A native OLAP query engine for PostgreSQL, featuring an independent optimizer and multi-process vectorized execution.
+  <strong>Blazing-fast OLAP. Native PostgreSQL.</strong>
+  <br />
+  An independent query optimizer and multi-process
+  vectorized execution engine for PostgreSQL.
 </p>
 
 <p align="center">
@@ -17,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="README.zh.md">中文</a> · <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#status--limitations">Limitations</a> · <a href="#documentation">Docs</a>
+  <a href="README.zh.md">中文</a> · <a href="#overview">Overview</a> · <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#status--limitations">Limitations</a> · <a href="#documentation">Docs</a>
 </p>
 
 <p align="center">
@@ -34,9 +36,17 @@
 
 ## Overview
 
-**pg_yaap** (Yet Another Analytical Processing system) is an analytical query engine implemented as a PostgreSQL extension. YAAP introduces an independent query optimizer and a multi-process vectorized execution engine for analytical queries over PostgreSQL's native heap tables.
+pg_yaap is a high-performance OLAP query engine built around PostgreSQL's native multi-process architecture.
 
-PostgreSQL continues to provide SQL parsing, catalogs, storage, MVCC, buffer management, and the client protocol. YAAP takes over optimization and execution for eligible analytical queries. No PostgreSQL fork, additional columnar storage, or separate data synchronization pipeline is required.
+**Keep your data. Keep your database. Accelerate your analytics.**
+
+- **No ETL** — analyze existing PostgreSQL data directly.
+- **No Columnar Replicas** — no additional analytical copies to maintain.
+- **No Storage Changes** — retain native PostgreSQL heap tables.
+- **No Separate Database** — analytics within PostgreSQL.
+- **No PostgreSQL Fork** — deploy as an extension.
+
+Just PostgreSQL, with a modern analytical query engine.
 
 ## Quick Start
 
