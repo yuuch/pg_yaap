@@ -1,77 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="332" viewBox="0 0 760 332" role="img" aria-label="pg_yaap benchmark snapshot across TPC-H and TPC-DS SF10/SF100 vs pg_duckdb v1.2.2">
-  <defs>
-    <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-      .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; }
-      .num { font-variant-numeric: tabular-nums; }
-    </style>
-  </defs>
-
-  <!-- Card 1: TPC-H SF10 -->
-  <rect x="0.5" y="0.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
-  <circle cx="23.5" cy="22" r="3.5" fill="#336791"/>
-  <text x="33" y="26" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-H <tspan fill="#336791">SF10</tspan></text>
-  <text x="351.5" y="26" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">22/22 queries · ~13 GB</text>
-
-  <text x="20.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">8.8<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
-  <text x="351.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">6.65×</text>
-  <text x="351.5" y="88" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
-
-  <rect x="20.5" y="102" width="331" height="6" rx="3" fill="#E2E8F0"/>
-  <rect x="20.5" y="102" width="49.8" height="6" rx="3" fill="#336791"/>
-
-  <text x="20.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 58.5s</text>
-  <text x="351.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">warm cache · tuned</text>
-
-  <!-- Card 2: TPC-H SF100 -->
-  <rect x="388.5" y="0.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
-  <circle cx="411.5" cy="22" r="3.5" fill="#336791"/>
-  <text x="421" y="26" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-H <tspan fill="#336791">SF100</tspan></text>
-  <text x="739.5" y="26" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">22/22 · ECS 64C · ~129 GiB</text>
-
-  <text x="408.5" y="79" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">50.8<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
-  <text x="739.5" y="72" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">15.88×</text>
-  <text x="739.5" y="88" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb (warm)</text>
-
-  <rect x="408.5" y="102" width="331" height="6" rx="3" fill="#E2E8F0"/>
-  <rect x="408.5" y="102" width="20.8" height="6" rx="3" fill="#336791"/>
-
-  <text x="408.5" y="128" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb: 806.5s (warm)</text>
-  <text x="739.5" y="128" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">cold: 414.9s vs 1,072.0s</text>
-
-  <!-- Card 3: TPC-DS SF10 -->
-  <rect x="0.5" y="160.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
-  <circle cx="23.5" cy="182" r="3.5" fill="#336791"/>
-  <text x="33" y="186" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-DS <tspan fill="#336791">SF10</tspan></text>
-  <text x="351.5" y="186" text-anchor="end" class="sans num" font-size="10.5" font-weight="500" fill="#64748B">100 shared completed (of 103)</text>
-
-  <text x="20.5" y="239" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">191.5<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
-  <text x="351.5" y="232" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">1.59×</text>
-  <text x="351.5" y="248" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
-
-  <rect x="20.5" y="262" width="331" height="6" rx="3" fill="#E2E8F0"/>
-  <rect x="20.5" y="262" width="208.1" height="6" rx="3" fill="#336791"/>
-
-  <text x="20.5" y="288" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 304.6s</text>
-  <text x="351.5" y="288" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">all 103/103: 204.5s</text>
-
-  <!-- Card 4: TPC-DS SF100 -->
-  <rect x="388.5" y="160.5" width="371" height="144" rx="10" fill="#FAFAFB" stroke="#E2E8F0"/>
-  <circle cx="411.5" cy="182" r="3.5" fill="#336791"/>
-  <text x="421" y="186" class="sans" font-size="13" font-weight="700" fill="#0F172A">TPC-DS <tspan fill="#336791">SF100</tspan></text>
-  <text x="739.5" y="186" text-anchor="end" class="sans num" font-size="10.5" font-weight="500" fill="#64748B">98 shared completed (of 103)</text>
-
-  <text x="408.5" y="239" class="sans num" font-size="40" font-weight="800" letter-spacing="-0.8" fill="#0F172A">1,535.7<tspan font-size="18" font-weight="600" fill="#64748B" dx="2">s</tspan></text>
-  <text x="739.5" y="232" text-anchor="end" class="sans num" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#15803D">1.55×</text>
-  <text x="739.5" y="248" text-anchor="end" class="sans" font-size="11" font-weight="500" fill="#64748B">vs pg_duckdb</text>
-
-  <rect x="408.5" y="262" width="331" height="6" rx="3" fill="#E2E8F0"/>
-  <rect x="408.5" y="262" width="213.2" height="6" rx="3" fill="#336791"/>
-
-  <text x="408.5" y="288" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">pg_duckdb v1.2.2: 2,384.4s</text>
-  <text x="739.5" y="288" text-anchor="end" class="sans num" font-size="11" font-weight="500" fill="#64748B">all 103/103: 1,818.6s</text>
-
-  <!-- Footer -->
-  <text x="2" y="324" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">PG 18.3 UTF8 Heap · SF10: independently tuned · Others: 4GB SB, 12w</text>
-  <text x="758" y="324" text-anchor="end" class="sans num" font-size="11.5" font-weight="500" fill="#64748B">Apple M4 Pro · 14 cores · 24 GB RAM</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="300" viewBox="0 0 840 300" role="img" aria-labelledby="title description">
+<title id="title">pg_yaap benchmark snapshot</title>
+<desc id="description">TPC-H SF100 warm and cold query-suite comparison on native PostgreSQL heap tables; all 22 queries completed by both engines.</desc>
+<g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+<rect x="0.5" y="0.5" width="839" height="299" rx="14" fill="#FFFFFF" stroke="#D8DEE4"/>
+<text x="420" y="28" font-size="15" font-weight="600" fill="#59636E" text-anchor="middle">TPC-H SF100 · Native PostgreSQL Heap</text>
+<text x="420" y="79" font-size="48" font-weight="700" fill="#087F5B" text-anchor="middle">50.80 seconds</text>
+<text x="420" y="105" font-size="13" font-weight="400" fill="#59636E" text-anchor="middle">22/22 queries completed by both engines · Aliyun ECS</text>
+<rect x="20" y="122" width="392" height="145" rx="12" fill="#F6F8FA" stroke="#D8DEE4"/>
+<text x="36" y="148" font-size="16" font-weight="600" fill="#1F2328" text-anchor="start">Warm-cache run</text>
+<text x="396" y="153" font-size="29" font-weight="700" fill="#087F5B" text-anchor="end">15.88×</text>
+<text x="36" y="181" font-size="13" font-weight="600" fill="#1F2328" text-anchor="start">pg_yaap</text>
+<text x="396" y="181" font-size="13" font-weight="400" fill="#1F2328" text-anchor="end">50.80s</text>
+<rect x="36" y="188" width="360" height="10" rx="3" fill="#E7EBEF"/>
+<rect x="36" y="189" width="22.674" height="10" rx="3" fill="#14966E"/>
+<text x="36" y="223" font-size="13" font-weight="600" fill="#1F2328" text-anchor="start">pg_duckdb</text>
+<text x="396" y="223" font-size="13" font-weight="400" fill="#1F2328" text-anchor="end">806.50s</text>
+<rect x="36" y="230" width="360" height="10" rx="3" fill="#E7EBEF"/>
+<rect x="36" y="231" width="360.0" height="10" rx="3" fill="#8C959F"/>
+<rect x="428" y="122" width="392" height="145" rx="12" fill="#F6F8FA" stroke="#D8DEE4"/>
+<text x="444" y="148" font-size="16" font-weight="600" fill="#1F2328" text-anchor="start">Cold-start run</text>
+<text x="804" y="153" font-size="29" font-weight="700" fill="#087F5B" text-anchor="end">2.58×</text>
+<text x="444" y="181" font-size="13" font-weight="600" fill="#1F2328" text-anchor="start">pg_yaap</text>
+<text x="804" y="181" font-size="13" font-weight="400" fill="#1F2328" text-anchor="end">414.91s</text>
+<rect x="444" y="188" width="360" height="10" rx="3" fill="#E7EBEF"/>
+<rect x="444" y="189" width="139.331" height="10" rx="3" fill="#14966E"/>
+<text x="444" y="223" font-size="13" font-weight="600" fill="#1F2328" text-anchor="start">pg_duckdb</text>
+<text x="804" y="223" font-size="13" font-weight="400" fill="#1F2328" text-anchor="end">1,072.03s</text>
+<rect x="444" y="230" width="360" height="10" rx="3" fill="#E7EBEF"/>
+<rect x="444" y="231" width="360.0" height="10" rx="3" fill="#8C959F"/>
+<text x="420" y="286" font-size="11" font-weight="400" fill="#59636E" text-anchor="middle">Lower query time is better · Project-run benchmarks</text>
+</g>
 </svg>
