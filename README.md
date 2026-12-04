@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 8.8s (22/22, independently tuned) vs pg_duckdb v1.2.2 58.5s (6.65×); SF100: 391.4s (22/22) vs 710.2s (1.81×). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
+      alt="TPC-H SF10 (Apple M4 Pro): 8.8s (22/22, independently tuned) vs pg_duckdb v1.2.2 58.5s (6.65×); TPC-H SF100 (Aliyun ECS 64-core EPYC / 243 GiB RAM): 50.8s warm (22/22) vs pg_duckdb 806.5s (15.88×; cold: 414.9s vs 1,072.0s). TPC-DS SF10 (100 shared completed statements): 191.5s vs 304.6s (1.59×; pg_yaap all 103/103 in 204.5s); SF100 (98 shared completed statements): 1,535.7s vs 2,384.4s (1.55×; pg_yaap all 103/103 in 1,818.6s)."
     />
   </picture>
 </p>
@@ -50,7 +50,7 @@
   <sub>
     <a href="docs/benchmarks/README.md">Benchmark methodology</a> ·
     <a href="docs/benchmarks/tpch-sf10.md">TPC-H SF10</a> ·
-    <a href="docs/benchmarks/tpch-sf100.md">TPC-H SF100</a> ·
+    <a href="docs/benchmarks/tpch-sf100-aliyun-ecs.md">TPC-H SF100 (ECS)</a> ·
     <a href="docs/benchmarks/tpcds-sf10.md">TPC-DS SF10</a> ·
     <a href="docs/benchmarks/tpcds-sf100.md">TPC-DS SF100</a>
   </sub>
@@ -176,18 +176,19 @@ Scheduler details and worker coordination: [docs/pipeline_runtime.md](docs/pipel
 
 ## Benchmark
 
-All runs execute on **Apple M4 Pro (14 cores: 10 P-cores + 4 E-cores, 24 GB RAM)** and PostgreSQL `18.3` `UTF8` native heap tables without secondary indexes (see the top snapshot card above; full methodology, charts, and per-query breakdowns live under [docs/benchmarks/](docs/benchmarks/README.md)):
+See the top snapshot card above; full methodology, charts, and per-query breakdowns live under [docs/benchmarks/](docs/benchmarks/README.md):
 
-- **TPC-H SF10:** Compares each engine under **independently tuned configurations** (`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`; PostgreSQL server and engine parameters are **not identical** across engines; under identical `4GB SB / 12w` server settings, `pg_yaap` runs in `13.12 s` vs `pg_duckdb 62.16 s` (**4.74×**)).
-- SF10 figures are **warm-cache (`warm2`)** results, not a median of repeated full-suite runs; see the [methodology](docs/benchmarks/tpch-sf10.md).
-- **TPC-H SF100 & TPC-DS (SF10 / SF100):** Controlled runs sharing the **same PostgreSQL 18.3 server configuration** (`4GB shared_buffers`, `12` workers, worker AIO). `pg_yaap.memory_limit` caps shared DSA breaker payloads rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
+- **TPC-H SF10 & TPC-DS (SF10 / SF100):** Executed on **Apple M4 Pro (14 cores: 10 P-cores + 4 E-cores, 24 GB RAM)** against PostgreSQL `18.3` `UTF8` native heap tables without secondary indexes.
+  - **TPC-H SF10:** Compares each engine under **independently tuned configurations** (`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`; under identical `4GB SB / 12w` server settings, `pg_yaap` runs in `13.12 s` vs `pg_duckdb 62.16 s` (**4.74×**)). Figures are **warm-cache (`warm2`)** results; see [tpch-sf10.md](docs/benchmarks/tpch-sf10.md).
+  - **TPC-DS (SF10 / SF100):** Controlled runs sharing the **same PostgreSQL 18.3 server configuration** (`4GB shared_buffers`, `12` workers, worker AIO). `pg_yaap.memory_limit` caps shared DSA breaker payloads rather than process RSS or `shared_buffers` ([docs/configuration.md](docs/configuration.md)).
+- **TPC-H SF100 (`~129 GiB`):** Executed on a publicly reproducible **Aliyun ECS (`AMD EPYC 9T34` 64 physical cores, `243 GiB` RAM, NVMe, PostgreSQL `18.7`, Docker image `v0.0.4`)** over **unindexed native PostgreSQL UTF8 heap tables (zero primary, foreign, or secondary indexes — pure seq-scan workload; see [`docker/tpch/schema.sql`](docker/tpch/schema.sql))** using [`scripts/bench_sf100_4pass.sh`](scripts/bench_sf100_4pass.sh) across **Cold** (OS page cache evicted via `posix_fadvise` + `drop_caches`, no `pg_prewarm`) and **Warm** (all 8 tables `pg_prewarm`ed into `136GB shared_buffers`) passes with strict single-engine hook isolation (`io_method=sync`, `300s` timeout; `pg_yaap` `56` workers / `64GB`, tuned `pg_duckdb` `threads=64 / scan_workers=16 / scan_threads=16 / 48GiB`). See [tpch-sf100-aliyun-ecs.md](docs/benchmarks/tpch-sf100-aliyun-ecs.md).
 
-| Suite | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | Detailed Breakdown & Charts |
+| Suite | `pg_yaap` | `pg_duckdb` | `PostgreSQL 18.3` | Detailed Breakdown & Charts |
 |---|---:|---:|---:|---|
-| **TPC-H SF10** (`22/22`) | **8.8 s**  | 58.5 s | 146.0 s+ (`19/22`, `3×30s` TO) | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md) (`6.65×`; tuning: [`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)) |
-| **TPC-H SF100** (`22/22`) | **391.4 s** | 710.2 s | 1,101.4 s+ (`16/22`, `6×100s` TO) | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md) (`1.81×`) |
-| **TPC-DS SF10** (`103/103`) | **191.5 s** (`100`) / **204.5 s** (`103`) | 304.6 s (`100`, `1` TO / `2` Err) | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md) (`1.59×` total / `2.21×` geomean) |
-| **TPC-DS SF100** (`103/103`) | **1,535.7 s** (`98`) / **1,818.6 s** (`103`) | 2,384.4 s (`98`, `3` TO / `2` Err) | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md) (`1.55×` total / `1.77×` geomean) |
+| **TPC-H SF10** (`22/22`, M4 Pro) | **8.8 s** | 58.5 s (`v1.2.2`) | 146.0 s+ (`19/22`, `3×30s` TO) | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md) (`6.65×`; tuning: [`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)) |
+| **TPC-H SF100** (`22/22`, ECS 64C) | **50.8 s** (warm) / **414.9 s** (cold) | 806.5 s (warm) / 1,072.0 s (cold) | — | [tpch-sf100-aliyun-ecs.md](docs/benchmarks/tpch-sf100-aliyun-ecs.md) (**`15.88×`** warm / **`2.58×`** cold; geomean **`11.40×`** / **`6.10×`**) |
+| **TPC-DS SF10** (`103/103`, M4 Pro) | **191.5 s** (`100`) / **204.5 s** (`103`) | 304.6 s (`100`, `1` TO / `2` Err) | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md) (`1.59×` total / `2.21×` geomean) |
+| **TPC-DS SF100** (`103/103`, M4 Pro) | **1,535.7 s** (`98`) / **1,818.6 s** (`103`) | 2,384.4 s (`98`, `3` TO / `2` Err) | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md) (`1.55×` total / `1.77×` geomean) |
 
 ## Execution in Action
 
@@ -226,7 +227,7 @@ Python suite, environment variables, and CI details: [docs/testing.md](docs/test
 ## Documentation
 
 - **Core Architecture:** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md) ([diagram](imgs/pipeline_runtime.svg))
-- **Usage & Validation:** [Configuration](docs/configuration.md) · [Docker & TPC-H](docs/docker.md) · [Benchmarks](docs/benchmarks/README.md) ([TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100](docs/benchmarks/tpch-sf100.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)) · [SF10 Tuning: pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
+- **Usage & Validation:** [Configuration](docs/configuration.md) · [Docker & TPC-H](docs/docker.md) · [Benchmarks](docs/benchmarks/README.md) ([TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100 (ECS)](docs/benchmarks/tpch-sf100-aliyun-ecs.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)) · [SF10 Tuning: pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [Execution Tracing](docs/execution_trace.md) · [Testing](docs/testing.md) · [Offline Linux Build](docs/offline-linux-build.md)
 
 ## Acknowledgements & License
 

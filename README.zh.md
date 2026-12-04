@@ -41,7 +41,7 @@
     <img
       src="imgs/benchmark_snapshot_light.svg"
       width="760"
-      alt="TPC-H SF10: 8.8秒（22/22，分别调优配置）vs pg_duckdb v1.2.2 58.5秒（6.65×）；SF100: 391.4秒（22/22）vs 710.2秒（1.81×）。TPC-DS SF10（100条共同完成语句）: 191.5秒 vs 304.6秒（1.59×；pg_yaap 全量 103/103 耗时 204.5秒）；SF100（98条共同完成语句）: 1,535.7秒 vs 2,384.4秒（1.55×；pg_yaap 全量 103/103 耗时 1,818.6秒）。"
+      alt="TPC-H SF10（Apple M4 Pro）: 8.8秒（22/22，分别调优配置）vs pg_duckdb v1.2.2 58.5秒（6.65×）；TPC-H SF100（阿里云 ECS 64核 EPYC / 243 GiB 内存）: Warm 50.8秒（22/22）vs pg_duckdb 806.5秒（15.88×；Cold: 414.9秒 vs 1,072.0秒）。TPC-DS SF10（100条共同完成语句）: 191.5秒 vs 304.6秒（1.59×；pg_yaap 全量 103/103 耗时 204.5秒）；SF100（98条共同完成语句）: 1,535.7秒 vs 2,384.4秒（1.55×；pg_yaap 全量 103/103 耗时 1,818.6秒）。"
     />
   </picture>
 </p>
@@ -50,7 +50,7 @@
   <sub>
     <a href="docs/benchmarks/README.md">基准方法与总览</a> ·
     <a href="docs/benchmarks/tpch-sf10.md">TPC-H SF10</a> ·
-    <a href="docs/benchmarks/tpch-sf100.md">TPC-H SF100</a> ·
+    <a href="docs/benchmarks/tpch-sf100-aliyun-ecs.md">TPC-H SF100 (ECS)</a> ·
     <a href="docs/benchmarks/tpcds-sf10.md">TPC-DS SF10</a> ·
     <a href="docs/benchmarks/tpcds-sf100.md">TPC-DS SF100</a>
   </sub>
@@ -176,18 +176,19 @@ SET pg_yaap.enabled = off;
 
 ## 基准测试
 
-全部测试均在 **Apple M4 Pro（14 核：10 P-core + 4 E-core，24 GB 内存）** 与 PostgreSQL `18.3` `UTF8` 原生无索引堆表上完成（核心总览见页面顶部卡片；完整测试条件、图表与逐条明细已拆分至 [docs/benchmarks/](docs/benchmarks/README.md)）：
+核心总览见页面顶部卡片；完整测试条件、图表与逐条明细已拆分至 [docs/benchmarks/](docs/benchmarks/README.md)：
 
-- **TPC-H SF10：** 采用 **分别调优的配置**进行对比（`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`；**两侧 PG 服务端与引擎参数不一定一致**，以各自在本机硬件下的最优吞吐为准；若固定同一套 `4GB SB / 12w` 服务端配置，结果为 `pg_yaap 13.12 s` vs `pg_duckdb 62.16 s`（**4.74×**））。
-- SF10 数据为**热缓存（`warm2`）**结果，并非多轮完整测试的中位数；详见[测试方法](docs/benchmarks/tpch-sf10.md)。
-- **TPC-H SF100 与 TPC-DS（SF10 / SF100）：** 共用**同一套 PostgreSQL 18.3 服务端配置**（`shared_buffers=4GB`、`max_parallel_workers=12`、worker AIO）。`pg_yaap.memory_limit` 限制 DSA 共享 breaker 载荷，而非进程 RSS 或 `shared_buffers`（[docs/configuration.md](docs/configuration.md)）。
+- **TPC-H SF10 与 TPC-DS（SF10 / SF100）：** 在 **Apple M4 Pro（14 核：10 P-core + 4 E-core，24 GB 内存）** 与 PostgreSQL `18.3` `UTF8` 原生无索引堆表上完成。
+  - **TPC-H SF10：** 采用 **分别调优的配置**进行对比（`pg_yaap` `12GB SB / io=3 / 7w` vs `pg_duckdb v1.2.2` `512MB SB / sync / 14w`；若固定同一套 `4GB SB / 12w` 服务端配置，结果为 `pg_yaap 13.12 s` vs `pg_duckdb 62.16 s`（**4.74×**））。SF10 数据为**热缓存（`warm2`）**结果，详见[测试方法](docs/benchmarks/tpch-sf10.md)。
+  - **TPC-DS（SF10 / SF100）：** 共用**同一套 PostgreSQL 18.3 服务端配置**（`shared_buffers=4GB`、`max_parallel_workers=12`、worker AIO）。`pg_yaap.memory_limit` 限制 DSA 共享 breaker 载荷，而非进程 RSS 或 `shared_buffers`（[docs/configuration.md](docs/configuration.md)）。
+- **TPC-H SF100（`~129 GiB`）：** 迁移至公开可复现的 **阿里云 ECS（`AMD EPYC 9T34` 64 物理核、`243 GiB` 内存、NVMe、PostgreSQL `18.7`、Docker 镜像 `v0.0.4`）** 运行 [`scripts/bench_sf100_4pass.sh`](scripts/bench_sf100_4pass.sh)，避免 24 GB 本机 I/O 瓶颈。全部 8 张 TPC-H 业务表均采用 **纯原生 UTF8 堆表、无任何索引（不建主键、外键或二级索引，见 [`docker/tpch/schema.sql`](docker/tpch/schema.sql)）**；两引擎严格做扩展/Hook 排他隔离（`io_method=sync`、`300s` 超时），覆盖 **真冷缓存 Cold**（`posix_fadvise` + `drop_caches` 清缓存，不做 `pg_prewarm`）与 **全预热 Warm**（8 表全部 `pg_prewarm` 进 `136GB shared_buffers`；`pg_yaap` `56 workers / 64GB`，调优 `pg_duckdb` `threads=64 / scan_workers=16 / scan_threads=16 / 48GiB`）。详见 [tpch-sf100-aliyun-ecs.md](docs/benchmarks/tpch-sf100-aliyun-ecs.md)。
 
-| 套件 | `pg_yaap` | `pg_duckdb v1.2.2` | `PostgreSQL 18.3` | 详细报告与图表 |
+| 套件 | `pg_yaap` | `pg_duckdb` | `PostgreSQL 18.3` | 详细报告与图表 |
 |---|---:|---:|---:|---|
-| **TPC-H SF10**（`22/22`） | **8.8 s** | 58.5 s | 146.0 s+（`19/22`，`3×30s` 超时） | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md)（**`6.65×`**；调优：[`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)） |
-| **TPC-H SF100**（`22/22`） | **391.4 s** | 710.2 s | 1,101.4 s+（`16/22`，`6×100s` 超时） | [tpch-sf100.md](docs/benchmarks/tpch-sf100.md)（**`1.81×`**） |
-| **TPC-DS SF10**（`103/103`） | **191.5 s**（`100`） / **204.5 s**（`103`） | 304.6 s（`100`，`1` 超时 / `2` 报错） | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md)（总耗时 **`1.59×`** / 几何均值 `2.21×`） |
-| **TPC-DS SF100**（`103/103`） | **1,535.7 s**（`98`） / **1,818.6 s**（`103`） | 2,384.4 s（`98`，`3` 超时 / `2` 报错） | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md)（总耗时 **`1.55×`** / 几何均值 `1.77×`） |
+| **TPC-H SF10**（`22/22`，M4 Pro） | **8.8 s** | 58.5 s（`v1.2.2`） | 146.0 s+（`19/22`，`3×30s` 超时） | [tpch-sf10.md](docs/benchmarks/tpch-sf10.md)（**`6.65×`**；调优：[`pg_yaap`](docs/pg_yaap_tpch_sf10_tuning.md) / [`pg_duckdb`](docs/pg_duckdb_tpch_sf10_tuning.md)） |
+| **TPC-H SF100**（`22/22`，ECS 64核） | **50.8 s**（Warm）/ **414.9 s**（Cold） | 806.5 s（Warm）/ 1,072.0 s（Cold） | — | [tpch-sf100-aliyun-ecs.md](docs/benchmarks/tpch-sf100-aliyun-ecs.md)（Warm **`15.88×`** / Cold **`2.58×`**；几何均值 **`11.40×`** / **`6.10×`**） |
+| **TPC-DS SF10**（`103/103`，M4 Pro） | **191.5 s**（`100`） / **204.5 s**（`103`） | 304.6 s（`100`，`1` 超时 / `2` 报错） | — | [tpcds-sf10.md](docs/benchmarks/tpcds-sf10.md)（总耗时 **`1.59×`** / 几何均值 `2.21×`） |
+| **TPC-DS SF100**（`103/103`，M4 Pro） | **1,535.7 s**（`98`） / **1,818.6 s**（`103`） | 2,384.4 s（`98`，`3` 超时 / `2` 报错） | — | [tpcds-sf100.md](docs/benchmarks/tpcds-sf100.md)（总耗时 **`1.55×`** / 几何均值 `1.77×`） |
 
 ## Execution in Action
 
@@ -226,7 +227,7 @@ Python 集成测试、环境变量与 CI 见 [docs/testing.md](docs/testing.md)�
 ## 文档导航
 
 - **核心骨架：** [AGENTS.md](AGENTS.md) · [Pipeline Runtime](docs/pipeline_runtime.md)（[内部架构图](imgs/pipeline_runtime.svg)）
-- **使用与验证：** [配置文档](docs/configuration.md) · [Docker 与 TPC-H](docs/docker.md) · [基准测试总览](docs/benchmarks/README.md)（[TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100](docs/benchmarks/tpch-sf100.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)） · [SF10 调优：pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
+- **使用与验证：** [配置文档](docs/configuration.md) · [Docker 与 TPC-H](docs/docker.md) · [基准测试总览](docs/benchmarks/README.md)（[TPC-H SF10](docs/benchmarks/tpch-sf10.md) / [SF100 (ECS)](docs/benchmarks/tpch-sf100-aliyun-ecs.md) · [TPC-DS SF10](docs/benchmarks/tpcds-sf10.md) / [SF100](docs/benchmarks/tpcds-sf100.md)） · [SF10 调优：pg_yaap](docs/pg_yaap_tpch_sf10_tuning.md) / [pg_duckdb](docs/pg_duckdb_tpch_sf10_tuning.md) · [执行追踪](docs/execution_trace.md) · [测试指南](docs/testing.md) · [离线 Linux 构建](docs/offline-linux-build.md)
 
 ## 致谢与协议
 
