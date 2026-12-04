@@ -23,7 +23,7 @@ extern int pg_yaap_parallel_max_workers;
 extern int pg_yaap_memory_limit_mb;
 extern int pg_yaap_memory_soft_limit_mb;
 extern int pg_yaap_dsa_memory_limit_mb;
-extern bool pg_yaap_jit_deform;
+extern int pg_yaap_jit_mode;
 extern bool pg_yaap_trace_execution_path;
 extern int pg_yaap_runtime_dsa_tranche_id(void);
 }
@@ -119,7 +119,11 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->event_count = 0;
 	control->db_oid = MyDatabaseId;
 	control->num_workers = num_workers;
-	control->jit_deform = pg_yaap_jit_deform ? 1 : 0;
+	control->jit_mode = static_cast<uint8>(pg_yaap_jit_mode);
+	pg_atomic_init_u64(&control->jit_compile_ns, 0);
+	pg_atomic_init_u32(&control->jit_compiled_count, 0);
+	pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
+	pg_atomic_init_u32(&control->generic_deform_count, 0);
 	control->snapshot_root = InvalidDsaPointer;
 	pg_atomic_init_u32(&control->trace_enabled, 0);
 	pg_atomic_init_u32(&control->trace_execution_path, 0);

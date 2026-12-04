@@ -22,10 +22,6 @@ extern "C" {
 #include "core/data_chunk_deform.hpp"
 #include "llvmjit_deform_datachunk.h"
 
-extern "C" {
-#include "jit/jit.h"  /* JitContext */
-}
-
 namespace pg_yaap {
 
 namespace pipeline {
@@ -102,10 +98,10 @@ public:
 	 * during build and then reuse them for every tuple. */
 	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> filter_chunk;
 	ExprEvalScratchState                   filter_eval{};
-	JitContext                            *proj_jit_context = nullptr;
+	void                                  *proj_jit_context = nullptr;
 	JitDeformFunc                          proj_jit_func = nullptr;
 	JitDeformBatchFunc                     proj_jit_batch_func = nullptr;
-	JitContext                            *filter_jit_context = nullptr;
+	void                                  *filter_jit_context = nullptr;
 	JitDeformFunc                          filter_jit_func = nullptr;
 	JitDeformBatchFunc                     filter_jit_batch_func = nullptr;
 
@@ -127,13 +123,12 @@ public:
 	ExprEvalScratchState                   single_pass_filter_eval{};
 	SinglePassExtraBinding                 single_pass_extra_bindings[FILTER_MAX_INPUTS]{};
 	uint16_t                               single_pass_extra_count = 0;
-	JitContext                            *single_pass_jit_context = nullptr;
+	void                                  *single_pass_jit_context = nullptr;
 	JitDeformFunc                          single_pass_jit_func = nullptr;
 	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;
 
 	~SeqScanLocalState()
 	{
-#ifdef USE_LLVM
 		if (proj_jit_context != nullptr)
 		{
 			pg_yaap_release_llvm_jit_context(proj_jit_context);
@@ -155,7 +150,6 @@ public:
 			single_pass_jit_func = nullptr;
 			single_pass_jit_batch_func = nullptr;
 		}
-#endif
 		if (scan_desc != nullptr)
 		{
 			if (read_stream != nullptr)

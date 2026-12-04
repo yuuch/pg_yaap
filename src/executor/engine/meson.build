@@ -39,10 +39,5 @@ pg_yaap_sources += files(
   'parallel/pipeline/yaap_opt_translator_nodes_scan_agg.cpp',
   'parallel/pipeline/yaap_opt_translator_nodes_join.cpp',
   'core/data_chunk_deform.cpp',
+  'deform_jit_host.cpp',
 )
-
-if pg_has_llvm
-  pg_yaap_sources += files(
-    'llvmjit_deform_datachunk.cpp',
-  )
-endif

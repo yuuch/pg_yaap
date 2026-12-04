@@ -19,7 +19,7 @@ extern "C" {
 #include "varatt.h"
 
 extern int  pg_yaap_parallel_max_workers;
-extern bool pg_yaap_jit_deform;
+extern int  pg_yaap_jit_mode;
 extern bool pg_yaap_trace_hooks;
 extern bool pg_yaap_trace_execution_path;
 
@@ -36,9 +36,7 @@ extern Datum numeric_int8(PG_FUNCTION_ARGS);
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/physical_seq_scan_page_prepare.hpp"
 #include "parallel/pipeline/physical_seq_scan_read_stream.hpp"
-#ifdef USE_LLVM
 #include "llvmjit_deform_datachunk.h"
-#endif
 
 namespace pg_yaap {
 namespace pipeline {
@@ -60,13 +58,18 @@ SeqScanTraceEnabled(const ExecCtx &ctx)
 		pg_atomic_read_u32(&ctx.control->trace_execution_path) != 0;
 }
 
-static inline bool
-SeqScanJitDeformEnabled(const ExecCtx &ctx)
+static inline YaapJitMode
+SeqScanJitMode(const ExecCtx &ctx)
 {
 	/* The session GUC is not propagated to PostgreSQL bgworker processes. */
-	return ctx.control != nullptr
-		? ctx.control->jit_deform != 0
-		: pg_yaap_jit_deform;
+	const int raw = ctx.control != nullptr
+		? static_cast<int>(ctx.control->jit_mode)
+		: pg_yaap_jit_mode;
+	if (raw == YAAP_JIT_REQUIRED)
+		return YAAP_JIT_REQUIRED;
+	if (raw == YAAP_JIT_OFF)
+		return YAAP_JIT_OFF;
+	return YAAP_JIT_AUTO;
 }
 
 static constexpr BlockNumber kMinBlocksForSeqScanJit = 32768;
@@ -74,8 +77,12 @@ static constexpr BlockNumber kMinBlocksForSeqScanJit = 32768;
 static inline bool
 ShouldCompileSeqScanJit(const ExecCtx &ctx, const SeqScanGlobalState &global)
 {
-	return SeqScanJitDeformEnabled(ctx) &&
-		global.shared != nullptr &&
+	const YaapJitMode mode = SeqScanJitMode(ctx);
+	if (mode == YAAP_JIT_OFF)
+		return false;
+	if (mode == YAAP_JIT_REQUIRED)
+		return true;
+	return global.shared != nullptr &&
 		global.shared->total_blocks >= kMinBlocksForSeqScanJit;
 }
 
@@ -84,17 +91,21 @@ LogSeqScanDeformerJitDecision(const ExecCtx &ctx,
 							 const char *kind,
 							 const DeformProgram &program,
 							 bool compiled,
+							 uint64_t compile_ns,
+							 bool cache_hit,
 							 const char *reason)
 {
 	if (!pg_yaap_trace_hooks && !SeqScanTraceEnabled(ctx))
 		return;
 	elog(LOG,
-		 "pg_yaap: SeqScan %s deformer worker=%d targets=%d last_att=%d jit=%s%s%s",
+		 "pg_yaap: SeqScan %s deformer worker=%d targets=%d last_att=%d method=%s compile_ms=%.2f cache_hit=%d%s%s",
 		 kind,
 		 ctx.worker_index,
 		 program.ntargets,
 		 program.last_att_index,
-		 compiled ? "on" : "off",
+		 compiled ? "LLVM JIT" : "Generic",
+		 static_cast<double>(compile_ns) / 1e6,
+		 cache_hit ? 1 : 0,
 		 (reason != nullptr && reason[0] != '\0') ? " reason=" : "",
 		 (reason != nullptr && reason[0] != '\0') ? reason : "");
 }
@@ -107,24 +118,30 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
                             DataChunkDeformer &deformer,
                             JitDeformFunc &out_fn,
                             JitDeformBatchFunc &out_batch_fn,
-                            JitContext *&out_ctx,
+                            void *&out_ctx,
                             const char *role_name)
 {
 	bool compiled = false;
+	bool cache_hit = false;
+	uint64_t compile_ns = 0;
 	const char *reason = nullptr;
-#ifdef USE_LLVM
-	if (ShouldCompileSeqScanJit(ctx, global))
+	const YaapJitMode mode = SeqScanJitMode(ctx);
+	const bool should_compile = ShouldCompileSeqScanJit(ctx, global);
+
+	if (should_compile)
 	{
 		JitDeformFunc      fn = nullptr;
 		JitDeformBatchFunc batch_fn = nullptr;
-		JitContext        *jc = nullptr;
+		void              *jc = nullptr;
 		const char        *err = nullptr;
 		if (pg_yaap_try_compile_jit_deform_to_datachunk(tupdesc,
 		                                                &program,
 		                                                &fn,
 		                                                &jc,
 		                                                &err,
-		                                                &batch_fn) &&
+		                                                &batch_fn,
+		                                                &compile_ns,
+		                                                &cache_hit) &&
 		    fn != nullptr)
 		{
 			compiled = true;
@@ -134,8 +151,14 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 			deformer.set_jit_func(fn);
 			if (batch_fn != nullptr)
 				deformer.set_jit_batch_func(batch_fn);
-			if (jc != nullptr)
-				pg_yaap_register_llvm_jit_context(jc);
+			if (ctx.control != nullptr)
+			{
+				pg_atomic_fetch_add_u32(&ctx.control->jit_compiled_count, 1);
+				if (cache_hit)
+					pg_atomic_fetch_add_u32(&ctx.control->jit_cache_hit_count, 1);
+				else if (compile_ns > 0)
+					pg_atomic_fetch_add_u64(&ctx.control->jit_compile_ns, compile_ns);
+			}
 		}
 		else
 		{
@@ -143,23 +166,44 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 				? err : "compile returned false without failure reason";
 		}
 	}
-	else if (!SeqScanJitDeformEnabled(ctx))
+	else if (mode == YAAP_JIT_OFF)
 	{
-		reason = "disabled by pg_yaap.jit_deform";
+		reason = "disabled by yaap.jit = 'off'";
 	}
 	else
 	{
 		reason = "skipped below kMinBlocksForSeqScanJit";
 	}
-#else
-	(void) global;
-	(void) tupdesc;
-	(void) deformer;
-	(void) out_fn;
-	(void) out_batch_fn;
-	(void) out_ctx;
-#endif
-	LogSeqScanDeformerJitDecision(ctx, role_name, program, compiled, reason);
+
+	if (!compiled)
+	{
+		if (ctx.control != nullptr)
+			pg_atomic_fetch_add_u32(&ctx.control->generic_deform_count, 1);
+
+		const char *detail = (reason != nullptr && reason[0] != '\0')
+			? reason : "unknown reason";
+		if (mode == YAAP_JIT_REQUIRED)
+		{
+			ereport(ERROR,
+					(errmsg("pg_yaap: yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
+							role_name,
+							ctx.worker_index,
+							detail)));
+		}
+		if (should_compile)
+		{
+			static bool warned_seqscan_jit_fallback = false;
+			if (!warned_seqscan_jit_fallback)
+			{
+				warned_seqscan_jit_fallback = true;
+				ereport(WARNING,
+						(errmsg("pg_yaap: SeqScan deform JIT unavailable/failed (worker=%d), falling back to Generic deformer: %s",
+								ctx.worker_index,
+								detail)));
+			}
+		}
+	}
+	LogSeqScanDeformerJitDecision(ctx, role_name, program, compiled, compile_ns, cache_hit, reason);
 }
 
 static SchemaDescriptor *

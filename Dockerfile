@@ -82,24 +82,37 @@ RUN set -euo pipefail; \
     DESTDIR=/tmp/yaap-stage meson install -C /tmp/yaap-build; \
     SO_PATH="/tmp/yaap-stage$(${PG_CONFIG} --pkglibdir)/pg_yaap.so"; \
     strip --strip-unneeded "$SO_PATH"; \
+    if ldd "$SO_PATH" | grep -qi "libLLVM"; then \
+      echo "pg_yaap.so must not link libLLVM directly!" >&2; \
+      ldd "$SO_PATH" >&2; \
+      exit 1; \
+    fi; \
+    JIT_SO_PATH="/tmp/yaap-stage$(${PG_CONFIG} --pkglibdir)/yaap_llvmjit.so"; \
+    SCAN_LIBS=("$SO_PATH"); \
+    if [ -f "$JIT_SO_PATH" ]; then \
+      strip --strip-unneeded "$JIT_SO_PATH"; \
+      SCAN_LIBS+=("$JIT_SO_PATH"); \
+    fi; \
     : > /tmp/yaap-stage/runtime-apt-deps.txt; \
-    while IFS= read -r line; do \
-      if echo "$line" | grep -q "not found"; then \
-        echo "Unresolved shared library dependency: $line" >&2; \
-        exit 1; \
-      fi; \
-      lib_path=$(echo "$line" | sed -n 's/.*=>[[:space:]]*\(\/[^[:space:]]*\).*/\1/p'); \
-      if [ -n "$lib_path" ]; then \
-        real_path=$(readlink -f "$lib_path" 2>/dev/null || echo "$lib_path"); \
-        for cand in "$lib_path" "$real_path" "/usr${lib_path}" "${lib_path#/usr}" "/usr${real_path}" "${real_path#/usr}"; do \
-          pkg=$(dpkg -S "$cand" 2>/dev/null | head -n1 | cut -d: -f1 || true); \
-          if [ -n "$pkg" ]; then \
-            echo "$pkg" >> /tmp/yaap-stage/runtime-apt-deps.txt; \
-            break; \
-          fi; \
-        done; \
-      fi; \
-    done < <(ldd "$SO_PATH"); \
+    for target_so in "${SCAN_LIBS[@]}"; do \
+      while IFS= read -r line; do \
+        if echo "$line" | grep -q "not found"; then \
+          echo "Unresolved shared library dependency in ${target_so}: $line" >&2; \
+          exit 1; \
+        fi; \
+        lib_path=$(echo "$line" | sed -n 's/.*=>[[:space:]]*\(\/[^[:space:]]*\).*/\1/p'); \
+        if [ -n "$lib_path" ]; then \
+          real_path=$(readlink -f "$lib_path" 2>/dev/null || echo "$lib_path"); \
+          for cand in "$lib_path" "$real_path" "/usr${lib_path}" "${lib_path#/usr}" "/usr${real_path}" "${real_path#/usr}"; do \
+            pkg=$(dpkg -S "$cand" 2>/dev/null | head -n1 | cut -d: -f1 || true); \
+            if [ -n "$pkg" ]; then \
+              echo "$pkg" >> /tmp/yaap-stage/runtime-apt-deps.txt; \
+              break; \
+            fi; \
+          done; \
+        fi; \
+      done < <(ldd "$target_so"); \
+    done; \
     sort -u -o /tmp/yaap-stage/runtime-apt-deps.txt /tmp/yaap-stage/runtime-apt-deps.txt; \
     cat /tmp/yaap-stage/runtime-apt-deps.txt
 
@@ -145,11 +158,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mapfile -t RUNTIME_DEPS < /tmp/yaap-stage/runtime-apt-deps.txt \
     && apt-get install -y --no-install-recommends \
          "postgresql-${PG_MAJOR}" \
+         "postgresql-${PG_MAJOR}-jit" \
          ${RUNTIME_DEPS[@]+"${RUNTIME_DEPS[@]}"} \
     && locale-gen en_US.UTF-8 C.UTF-8 \
     && cp -a /tmp/yaap-stage/usr/. /usr/ \
     && rm -rf /tmp/yaap-stage \
+    && test -f "/usr/lib/postgresql/${PG_MAJOR}/lib/llvmjit.so" \
     && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" \
+    && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -qi "libLLVM"; then \
+         echo "pg_yaap.so must remain free of libLLVM dependencies!" >&2; \
+         exit 1; \
+       fi \
+    && if [ -f "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" ]; then \
+         ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so"; \
+         if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/yaap_llvmjit.so" | grep -q "not found"; then \
+           echo "Missing runtime shared library for yaap_llvmjit.so!" >&2; \
+           exit 1; \
+         fi; \
+       fi \
+    && ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/llvmjit.so" \
     && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_yaap.so" | grep -q "not found"; then \
          echo "Missing runtime shared library for pg_yaap.so!" >&2; \
          exit 1; \

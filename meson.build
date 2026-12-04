@@ -61,30 +61,40 @@ endif
 
 pg_has_llvm = run_command(grep, '-q', 'USE_LLVM 1', pg_config_header, check: false).returncode() == 0
 
+jit_opt = get_option('jit')
+yaap_jit_enabled = false
 llvm_cppflags = []
 llvm_ldflags = []
 llvm_libs = []
-if pg_has_llvm
+
+if jit_opt != 'disabled'
   llvm_config_opt = get_option('llvm_config')
+  llvm_required = (jit_opt == 'enabled')
   if llvm_config_opt == ''
-    llvm_config = find_program(['llvm-config', 'llvm-config-21', 'llvm-config-20', 'llvm-config-19', 'llvm-config-18'], required: true)
+    llvm_config = find_program(
+      ['llvm-config', 'llvm-config-22', 'llvm-config-21', 'llvm-config-20', 'llvm-config-19', 'llvm-config-18'],
+      required: llvm_required,
+    )
   else
-    llvm_config = find_program(llvm_config_opt, required: true)
+    llvm_config = find_program(llvm_config_opt, required: llvm_required)
   endif
 
-  llvm_cppflags_raw = run_command(llvm_config, '--cflags', check: true).stdout().strip()
-  if llvm_cppflags_raw != ''
-    llvm_cppflags = llvm_cppflags_raw.split()
-  endif
+  if llvm_config.found()
+    llvm_cppflags_raw = run_command(llvm_config, '--cflags', check: true).stdout().strip()
+    if llvm_cppflags_raw != ''
+      llvm_cppflags = llvm_cppflags_raw.split()
+    endif
 
-  llvm_ldflags_raw = run_command(llvm_config, '--ldflags', check: true).stdout().strip()
-  if llvm_ldflags_raw != ''
-    llvm_ldflags = llvm_ldflags_raw.split()
-  endif
+    llvm_ldflags_raw = run_command(llvm_config, '--ldflags', check: true).stdout().strip()
+    if llvm_ldflags_raw != ''
+      llvm_ldflags = llvm_ldflags_raw.split()
+    endif
 
-  llvm_libs_raw = run_command(llvm_config, '--libs', '--system-libs', 'core', 'orcjit', 'native', check: true).stdout().strip()
-  if llvm_libs_raw != ''
-    llvm_libs = llvm_libs_raw.split()
+    llvm_libs_raw = run_command(llvm_config, '--libs', '--system-libs', 'core', 'orcjit', 'native', check: true).stdout().strip()
+    if llvm_libs_raw != ''
+      llvm_libs = llvm_libs_raw.split()
+    endif
+    yaap_jit_enabled = true
   endif
 endif
 
@@ -93,11 +103,8 @@ message('PostgreSQL include dir: ' + pg_includedir_server)
 message('PostgreSQL module install dir: ' + pg_pkglibdir)
 message('PostgreSQL shared dir: ' + pg_sharedir)
 message('PostgreSQL binary dir: ' + pg_bindir)
-if pg_has_llvm
-  message('PostgreSQL built with LLVM: yes')
-else
-  message('PostgreSQL built with LLVM: no')
-endif
+message('PostgreSQL built with LLVM: ' + (pg_has_llvm ? 'yes' : 'no'))
+message('Building optional yaap_llvmjit provider: ' + (yaap_jit_enabled ? 'yes' : 'no'))
 
 pg_yaap_sources = []
 
@@ -132,12 +139,7 @@ common_cpp_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + ['-
 common_cpp_args += ['-include', 'pg_yaap_postgres.h']
 common_c_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + pg_yaap_optimize_args + ['-I' + pg_includedir_server]
 
-if pg_has_llvm
-  common_cpp_args += llvm_cppflags
-  common_c_args += llvm_cppflags
-endif
-
-pg_yaap_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
+pg_yaap_link_args = pg_ldflags_sl
 if host_machine.system() == 'darwin'
   pg_yaap_link_args += pg_ldflags + ['-bundle_loader', join_paths(pg_bindir, 'postgres')]
 endif
@@ -154,6 +156,21 @@ pg_yaap = shared_module(
   install: true,
   install_dir: pg_pkglibdir,
 )
+
+if yaap_jit_enabled
+  yaap_llvmjit_cpp_args = visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags
+  yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
+  yaap_llvmjit = shared_module(
+    'yaap_llvmjit',
+    ['src/executor/engine/yaap_llvmjit.cpp'],
+    include_directories: include_directories('src/executor/engine'),
+    cpp_args: yaap_llvmjit_cpp_args,
+    link_args: yaap_llvmjit_link_args,
+    name_prefix: '',
+    install: true,
+    install_dir: pg_pkglibdir,
+  )
+endif
 
 yaap_core_unit_test = executable('yaap_core_unit_test',
   ['tests/yaap_core_unit.cpp'],
