@@ -1,6 +1,5 @@
 pg_yaap_sources += files(
   'parallel/pipeline/pipeline_worker_main.cpp',
-  'parallel/pipeline/pipeline_worker_pool.cpp',
   'parallel/pipeline/pipeline_leader.cpp',
   'parallel/pipeline/physical_operator.cpp',
   'parallel/pipeline/meta_pipeline.cpp',

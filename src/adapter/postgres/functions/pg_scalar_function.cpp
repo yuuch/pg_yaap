@@ -1,7 +1,9 @@
 extern "C" {
 #include "postgres.h"
+#include "access/parallel.h"
 #include "catalog/pg_proc.h"
 #include "fmgr.h"
+#include "postmaster/bgworker.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 
@@ -290,6 +292,11 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 						  const SerializedExprStep &step,
 						  const ExprProgram &program) const
 {
+	/* Persistent generic background workers lack the session environment.
+	 * PostgreSQL parallel workers have already restored that environment. */
+	if (MyBgworkerEntry != nullptr && !IsParallelWorker())
+		throw CoreEvalError(CoreErrorCode::INTERNAL,
+			"pg_yaap host function cannot execute in a background worker");
 	EvalBatchArena *arena = batch.arena;
 	if (arena == nullptr)
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "PgScalarFunction missing EvalBatchArena");

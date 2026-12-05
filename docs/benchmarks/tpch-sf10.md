@@ -1,5 +1,8 @@
 # TPC-H SF10 (`tpch`, ~13 GB)
 
+> Historical benchmark: the worker pool setting shown below has been removed from current pg_yaap versions. The original configuration is retained to describe the measured revision.
+
+
 > Back to [Benchmark Index](README.md) · Tuning logs: [`pg_yaap` Tuning](../pg_yaap_tpch_sf10_tuning.md) · [`pg_duckdb` Tuning](../pg_duckdb_tpch_sf10_tuning.md)
 
 ## Methodology & Configurations

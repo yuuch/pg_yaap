@@ -169,8 +169,8 @@ def main():
         print(json.dumps(results[-1]), flush=True)
 
         exp_an_res = runtime.run(runtime.setup(4, '256MB') + f'EXPLAIN ANALYZE SELECT count(*) FROM {SCHEMA}.hj_a;')
-        assert exp_an_res.returncode != 0 and 'EXPLAIN ANALYZE is not supported' in exp_an_res.stderr, exp_an_res.stderr
-        results.append({'case': 'pg-explain-analyze-rejected', 'pass': True})
+        assert exp_an_res.returncode == 0 and 'Custom Scan (YaapPlan)' in exp_an_res.stdout and 'actual time=' in exp_an_res.stdout, exp_an_res.stderr + exp_an_res.stdout
+        results.append({'case': 'pg-explain-analyze', 'pass': True})
         print(json.dumps(results[-1]), flush=True)
 
         cursor_sql = (

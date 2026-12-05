@@ -1,5 +1,7 @@
 extern "C" {
 #include "postgres.h"
+#include "access/parallel.h"
+#include "access/xact.h"
 #include "catalog/namespace.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -36,7 +38,6 @@ extern "C" {
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
 #include "parallel/pipeline/pipeline_leader.hpp"
-#include "parallel/pipeline/pipeline_worker_pool.hpp"
 #include "parallel/pipeline/execution_trace.hpp"
 #include "parallel/pipeline/query_state.hpp"
 #include "parallel/pipeline/runtime_dsm.hpp"
@@ -48,7 +49,6 @@ extern "C" {
 extern "C" {
 extern int pg_yaap_parallel_max_workers;
 extern bool pg_yaap_leader_participation;
-extern bool pg_yaap_worker_pool_enabled;
 extern bool pg_yaap_trace_hooks;
 extern char pg_yaap_bgworker_library_path[];
 extern bool pg_yaap_trace_execution_path;
@@ -61,10 +61,10 @@ namespace pipeline {
 namespace {
 
 struct LeaderCleanupState {
+    ParallelContext *parallel_context = nullptr;
+    bool parallel_mode = false;
 	PipelineSharedControl *control = nullptr;
 	PgVector<BackgroundWorkerHandle *> *handles = nullptr;
-	YaapWorkerPoolShared *pool = nullptr;
-	std::vector<YaapPoolWorkerLease> *leases = nullptr;
 	uint32 wait_event_id = 0;
 	PgYaapQueryState *state = nullptr;
 };
@@ -134,38 +134,13 @@ DetectUnexpectedWorkerExit(PipelineSharedControl *control,
 }
 
 static void
-DetectUnexpectedPooledWorkerExit(PipelineSharedControl *control,
-								 YaapWorkerPoolShared *pool,
-								 const std::vector<YaapPoolWorkerLease> &leases)
-{
-	if (control == nullptr || pool == nullptr || WorkerErrorPending(control))
-		return;
-	if (pg_atomic_read_u32(&control->events_remaining) == 0)
-		return;
-	for (size_t i = 0; i < leases.size(); ++i)
-	{
-		if (IsPooledWorkerSlotLive(pool, leases[i]))
-			continue;
-		ReportWorkerError(control,
-			"pg_yaap pooled worker %zu (slot %u, pid %d) exited unexpectedly",
-			i, leases[i].slot_id, static_cast<int>(leases[i].pid));
-		return;
-	}
-}
-
-static void
 SignalShutdownAndWait(const LeaderCleanupState &cleanup,
 					  bool terminate_workers = false)
 {
 	if (cleanup.control != nullptr)
 		pg_atomic_write_u32(&cleanup.control->shutdown_requested, 1u);
 
-	if (cleanup.pool != nullptr && cleanup.leases != nullptr && !cleanup.leases->empty())
-	{
-		WaitPooledWorkersDone(cleanup.pool, *cleanup.leases, terminate_workers,
-							  cleanup.wait_event_id);
-	}
-	else if (cleanup.handles != nullptr)
+	if (cleanup.handles != nullptr)
 	{
 		WakeStartedWorkers(*cleanup.handles);
 		if (terminate_workers)
@@ -193,6 +168,17 @@ SignalShutdownAndWait(const LeaderCleanupState &cleanup,
 			WaitForBackgroundWorkerShutdown(handle);
 		}
 	}
+
+    if (cleanup.parallel_context != nullptr)
+    {
+        DestroyParallelContext(cleanup.parallel_context);
+        const_cast<LeaderCleanupState &>(cleanup).parallel_context = nullptr;
+    }
+    if (cleanup.parallel_mode)
+    {
+        ExitParallelMode();
+        const_cast<LeaderCleanupState &>(cleanup).parallel_mode = false;
+    }
 
 	/* Invariant: DSA stays mapped after this returns. The success path drains
 	 * the global TDC via OutputSink::EmitGlobalTdcToDest after worker join,
@@ -365,7 +351,6 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 	}
 
 	MemoryContext old_mcxt = CurrentMemoryContext;
-	std::vector<YaapPoolWorkerLease> pool_leases;
 	MemoryContext leader_mcxt = AllocSetContextCreate(CurrentMemoryContext,
 									 "pg_yaap leader",
 									 ALLOCSET_DEFAULT_SIZES);
@@ -375,7 +360,6 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 
 	LeaderCleanupState cleanup{};
 	cleanup.state = state;
-	cleanup.leases = &pool_leases;
 
 	auto *root = static_cast<PhysicalOperator *>(state->parallel_plan);
 	state->parallel_plan = nullptr;
@@ -460,29 +444,9 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				: nullptr;
 		const bool force_leader_only = (opt_bundle != nullptr && opt_bundle->requires_leader_only);
 		control->num_workers = force_leader_only ? 1 : bgworker_count;
-		control->authenticated_user_id = GetAuthenticatedUserId();
-		control->session_user_id = GetSessionUserId();
-		control->outer_user_id = GetCurrentRoleId();
-		GetUserIdAndSecContext(&control->current_user_id, &control->sec_context);
-		control->session_user_is_superuser = GetSessionUserIsSuperuser();
-		control->role_is_superuser = current_role_is_superuser;
-		GetTempNamespaceState(&control->temp_namespace_id, &control->temp_toast_namespace_id);
-
-		const Size guc_len = EstimateGUCStateSpace();
-		control->guc_state_root = (guc_len > 0) ? dsa_allocate(dsa, guc_len) : InvalidDsaPointer;
-		if (DsaPointerIsValid(control->guc_state_root))
-		{
-			SerializeGUCState(guc_len,
-				static_cast<char *>(dsa_get_address(dsa, control->guc_state_root)));
-		}
-
 		Snapshot leader_snapshot = queryDesc != nullptr ? queryDesc->snapshot : nullptr;
 		if (leader_snapshot == nullptr)
 			return FailEarly(failure_reason, "pg_yaap: query has no snapshot to share with workers", cleanup, state);
-		Size snapshot_size = EstimateSnapshotSpace(leader_snapshot);
-		control->snapshot_root = dsa_allocate(dsa, snapshot_size);
-		SerializeSnapshot(leader_snapshot,
-			static_cast<char *>(dsa_get_address(dsa, control->snapshot_root)));
 
 		control->pipelines_root = LeaderSerializePipelines(*bundle, dsa);
 		control->num_pipelines = static_cast<int32>(bundle->pipelines.size());
@@ -506,8 +470,6 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		const int target_bgworkers = force_leader_only
 			? 0
 			: (pg_yaap_leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
-		const bool use_worker_pool = pg_yaap_worker_pool_enabled;
-		YaapWorkerPoolShared *worker_pool = use_worker_pool ? GetYaapWorkerPoolShared() : nullptr;
 		const char *lib_path = (pg_yaap_bgworker_library_path[0] != '\0')
 			? pg_yaap_bgworker_library_path
 			: "pg_yaap";
@@ -516,112 +478,24 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
 		Assert(ready_array != nullptr);
 
-		if (target_bgworkers > 0 && use_worker_pool && worker_pool != nullptr)
 		{
-			cleanup.pool = worker_pool;
-			AcquirePooledWorkers(MyDatabaseId,
-								 lib_path,
-								 target_bgworkers,
-								 dsm_segment_handle(state->runtime_dsm),
-								 MyProcPid,
-								 pool_leases);
-			if (pool_leases.empty() && !pg_yaap_leader_participation)
-				return FailEarly(failure_reason, "pg_yaap: no pipeline worker slots available", cleanup, state);
-
-			registered_pids.assign(pool_leases.size(), 0);
-			for (size_t i = 0; i < pool_leases.size(); ++i)
-			{
-				YaapPoolWorkerLease &lease = pool_leases[i];
-				if (lease.from_spawn)
-				{
-					pid_t worker_pid = 0;
-					BgwHandleStatus status = WaitForBackgroundWorkerStartup(lease.handle, &worker_pid);
-					if (status != BGWH_STARTED)
-					{
-						const char *reason = (status == BGWH_POSTMASTER_DIED)
-							? "pg_yaap: postmaster died while starting pooled pipeline worker"
-							: "pg_yaap: pooled pipeline worker exited before startup completed";
-						return FailEarly(failure_reason, reason, cleanup, state);
-					}
-					lease.pid = worker_pid;
-				}
-
-				const int32_t widx = lease.worker_index;
-				while (pg_atomic_read_membarrier_u32(&ready_array[widx]) == 0)
-				{
-					ResetLatch(MyLatch);
-					CHECK_FOR_INTERRUPTS();
-
-					if (!IsPooledWorkerSlotLive(worker_pool, lease))
-					{
-						const char *message = WorkerErrorMessage(control);
-						if (message != nullptr && message[0] != '\0')
-							return FailEarly(failure_reason, message, cleanup, state);
-						return FailEarly(failure_reason, "pg_yaap: pooled pipeline worker exited before reporting ready", cleanup, state);
-					}
-
-					if (pg_atomic_read_membarrier_u32(&ready_array[widx]) != 0)
-						break;
-
-					int rc;
-					{
-						YaapTraceScoped wait_scope(
-							YaapTraceEventType::LEADER_WAIT,
-							YaapTraceCategory::SCHEDULER,
-							YAAP_TRACE_INVALID_ID,
-							YAAP_TRACE_INVALID_ID,
-							static_cast<uint64_t>(YaapTraceLeaderWaitKind::WORKER_READY));
-						rc = WaitLatch(MyLatch,
-									   WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-									   1000,
-									   wait_event_id);
-					}
-					if (rc & WL_POSTMASTER_DEATH)
-						return FailEarly(failure_reason, "pg_yaap: postmaster died while waiting for pooled worker ready", cleanup, state);
-				}
-
-				if (lease.pid <= 0 && lease.slot_id < MAX_YAAP_POOL_SLOTS)
-					lease.pid = worker_pool->slots[lease.slot_id].worker_pid;
-
-				PGPROC *proc = BackendPidGetProc(lease.pid);
-				if (proc == nullptr)
-					return FailEarly(failure_reason, "pg_yaap: BackendPidGetProc returned null after pooled worker ready", cleanup, state);
-
-				registered_pids[static_cast<size_t>(widx)] = lease.pid;
-			}
-		}
-		else
-		{
-			handles.reserve(static_cast<size_t>(target_bgworkers));
-			for (int worker_index = 0; worker_index < target_bgworkers; ++worker_index)
-			{
-				BackgroundWorker bgw{};
-				BackgroundWorkerHandle *handle = nullptr;
-
-				bgw.bgw_flags = BGWORKER_SHMEM_ACCESS |
-							BGWORKER_BACKEND_DATABASE_CONNECTION;
-				bgw.bgw_start_time = BgWorkerStart_RecoveryFinished;
-				bgw.bgw_restart_time = BGW_NEVER_RESTART;
-				std::snprintf(bgw.bgw_library_name,
-						  MAXPGPATH,
-						  "%s",
-						  lib_path);
-				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: launching worker with library=%s", bgw.bgw_library_name);
-				std::snprintf(bgw.bgw_function_name, BGW_MAXLEN,
-						  "pg_yaap_pipeline_worker_main");
-				std::snprintf(bgw.bgw_name, BGW_MAXLEN,
-						  "pg_yaap worker %d", worker_index);
-				std::snprintf(bgw.bgw_type, BGW_MAXLEN, "pg_yaap worker");
-				bgw.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(state->runtime_dsm));
-				bgw.bgw_notify_pid = MyProcPid;
-				std::memcpy(bgw.bgw_extra, &worker_index, sizeof(int32_t));
-
-				if (!RegisterDynamicBackgroundWorker(&bgw, &handle))
-					break;
-
-				handles.push_back(handle);
-			}
+            if (target_bgworkers > 0)
+            {
+                EnterParallelMode();
+                cleanup.parallel_mode = true;
+                ParallelContext *pcxt = CreateParallelContext(lib_path,
+                    "pg_yaap_parallel_worker_main", target_bgworkers);
+                cleanup.parallel_context = pcxt;
+                shm_toc_estimate_chunk(&pcxt->estimator, sizeof(dsm_handle));
+                shm_toc_estimate_keys(&pcxt->estimator, 1);
+                InitializeParallelDSM(pcxt);
+                dsm_handle *runtime_handle = static_cast<dsm_handle *>(shm_toc_allocate(pcxt->toc, sizeof(dsm_handle)));
+                *runtime_handle = dsm_segment_handle(state->runtime_dsm);
+                shm_toc_insert(pcxt->toc, 0x59414150, runtime_handle);
+                LaunchParallelWorkers(pcxt);
+                for (int i = 0; i < pcxt->nworkers_launched; ++i)
+                    handles.push_back(pcxt->worker[i].bgwhandle);
+            }
 
 			registered_pids.reserve(handles.size() + 1u);
 
@@ -699,7 +573,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		}
 
 		const bool leader_participates = force_leader_only || pg_yaap_leader_participation ||
-			(cleanup.pool != nullptr ? pool_leases.empty() : handles.empty());
+			handles.empty();
 
 		int leader_exec_idx = LEADER_WORKER_INDEX;
 		if (leader_participates)
@@ -748,10 +622,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 			{
 				ResetLatch(MyLatch);
 				CHECK_FOR_INTERRUPTS();
-				if (cleanup.pool != nullptr && !pool_leases.empty())
-					DetectUnexpectedPooledWorkerExit(control, cleanup.pool, pool_leases);
-				else
-					DetectUnexpectedWorkerExit(control, handles);
+				DetectUnexpectedWorkerExit(control, handles);
 				if (WorkerErrorPending(control))
 					RaiseWorkerFailure(control, handles, state);
 				if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
@@ -766,10 +637,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 					if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 						break;
 					queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), true);
-					if (cleanup.pool != nullptr && !pool_leases.empty())
-						DetectUnexpectedPooledWorkerExit(control, cleanup.pool, pool_leases);
-					else
-						DetectUnexpectedWorkerExit(control, handles);
+					DetectUnexpectedWorkerExit(control, handles);
 					if (WorkerErrorPending(control))
 					{
 						queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), false);
@@ -873,10 +741,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				ResetLatch(MyLatch);
 				CHECK_FOR_INTERRUPTS();
 
-				if (cleanup.pool != nullptr && !pool_leases.empty())
-					DetectUnexpectedPooledWorkerExit(control, cleanup.pool, pool_leases);
-				else
-					DetectUnexpectedWorkerExit(control, handles);
+				DetectUnexpectedWorkerExit(control, handles);
 				if (WorkerErrorPending(control))
 					RaiseWorkerFailure(control, handles, state);
 				if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
@@ -994,6 +859,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				error_control = static_cast<PipelineSharedControl *>(shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, false));
 			cleanup.control = error_control;
 		}
+        HOLD_INTERRUPTS();
 		SignalShutdownAndWait(cleanup, true);
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		if (cleanup.state != nullptr)
@@ -1007,6 +873,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 * never pfree(). leader_mcxt is a child of the caller's context
 		 * and dies on AbortCurrentTransaction / ExecutorEnd cleanup.
 		 */
+        RESUME_INTERRUPTS();
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();

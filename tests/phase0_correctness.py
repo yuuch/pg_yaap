@@ -178,6 +178,9 @@ def main():
         f"CREATE FUNCTION p0_worker_env(x int) RETURNS text LANGUAGE plpgsql STABLE PARALLEL SAFE AS "
         f"$$ BEGIN RETURN current_user || '|' || session_user || '|' || current_setting('TimeZone') || '|' || current_setting('DateStyle') || '|' || x::text; END $$;\n"
         f"GRANT EXECUTE ON FUNCTION p0_worker_env(int) TO {role};\n"
+        f"CREATE FUNCTION p0_backend_pid(x int) RETURNS int LANGUAGE plpgsql STABLE PARALLEL SAFE AS "
+        f"$$ BEGIN RETURN pg_backend_pid(); END $$;\n"
+        f"GRANT EXECUTE ON FUNCTION p0_backend_pid(int) TO {role};\n"
         # S3/S4/S5/S6 numeric test table (> 5000 rows so JIT deform compiles past kMinBlocksForSeqScanJit)
         f"CREATE TABLE num_tbl (\n"
         f"  id int NOT NULL,\n"
@@ -257,6 +260,48 @@ def main():
             ),
         )
 
+        assert_parity(
+            'S2_session_authorization_and_gucs',
+            "SELECT id, p0_worker_env(id) FROM guc_tbl WHERE id IN (1, 2500, 5000) ORDER BY id;",
+            extra_setup=(
+                f"SET SESSION AUTHORIZATION {role};\n"
+                "SET TimeZone = 'Asia/Tokyo';\n"
+                "SET DateStyle = 'SQL, DMY';\n"
+            ),
+        )
+
+        # Assert the host callback executes in actual PostgreSQL parallel workers.
+        setup = setup_prefix(
+            workers=4,
+            extra=(f"SET ROLE {role};\n"
+                   "SET pg_yaap.leader_participation = off;\n"),
+        )
+        query = "SELECT count(*) FROM guc_tbl WHERE p0_backend_pid(id) <> :leader_pid;\n"
+        prefix = setup + "SELECT pg_backend_pid() AS leader_pid \\gset\n"
+        explain = checked_sql(prefix + 'EXPLAIN (COSTS OFF) ' + query)
+        if 'Planner: YAAP optimizer' not in explain:
+            raise AssertionError(f'S2 placement unexpectedly fell back to PG: {explain}')
+        actual = checked_sql(prefix + query).strip()
+        if int(actual) == 0:
+            raise AssertionError(f'S2 host function did not run in a parallel worker: {actual}')
+        print('[PASS] S2_host_function_parallel_placement', flush=True)
+
+        for auth, session in ((f"SET ROLE {role};", "postgres"),
+                              (f"SET SESSION AUTHORIZATION {role};", role)):
+            prefix = setup_prefix(workers=4, extra=(auth + "\n"
+                "SET TimeZone = 'America/New_York';\n"
+                "SET DateStyle = 'German, DMY';\n"
+                "SET pg_yaap.leader_participation = off;\n"))
+            prefix += "SELECT pg_backend_pid() AS leader_pid \u005cgset\n"
+            sql = ("SELECT id, p0_worker_env(id), p0_backend_pid(id) <> :leader_pid "
+                   "FROM guc_tbl WHERE id IN (1, 2500, 5000) ORDER BY id;\n")
+            rows = checked_sql(prefix + sql).strip().splitlines()
+            expected = [f"{i}\t{role}|{session}|America/New_York|German, DMY|{i}\tt"
+                        for i in (1, 2500, 5000)]
+            if rows != expected:
+                raise AssertionError(f"S2 worker identity/GUC mismatch: {rows!r}, expected {expected!r}")
+        print('[PASS] S2_parallel_worker_identity_and_gucs', flush=True)
+
         # S3 + S4 + S6: Scale != 2, wide numeric, 18-digit scale=2 boundary under JIT on/off
         assert_parity(
             'S3_S4_S6_numeric_scales_and_wide128_jit_parity',
@@ -285,6 +330,30 @@ def main():
 
         # S6: Huge 1e50 numeric errors cleanly without silent UB wrap
         assert_error('S6_numeric_1e50_overflow_error', 'SELECT SUM(val) FROM num_ovf;', 'out of')
+
+        # Standard CustomScan initialization must preserve tuple descriptors when
+        # the parser adds a hidden sort column, and check privileges every run.
+        assert_parity(
+            'custom_scan_hidden_sort_column',
+            'SELECT val FROM prep_tbl WHERE id <= 3 ORDER BY id;',
+        )
+        permission_run = run_sql(
+            setup_prefix(workers=1, enabled=True)
+            + f"GRANT SELECT ON prep_tbl TO {role};\n"
+            + f"SET ROLE {role};\n"
+            + "PREPARE p_acl AS SELECT id FROM prep_tbl WHERE id <= 3;\n"
+            + "EXPLAIN (COSTS OFF) EXECUTE p_acl;\n"
+            + "EXECUTE p_acl;\n"
+            + "RESET ROLE;\n"
+            + f"REVOKE SELECT ON prep_tbl FROM {role};\n"
+            + f"SET ROLE {role};\n"
+            + "EXECUTE p_acl;\n"
+        )
+        assert 'Planner: YAAP optimizer' in permission_run.stdout, permission_run.stdout
+        assert permission_run.returncode != 0 and 'permission denied' in permission_run.stderr, (
+            permission_run.stdout, permission_run.stderr
+        )
+        print('[PASS] custom_scan_prepared_permission_recheck', flush=True)
 
         # S7: Prepared statement reuse, DDL invalidation, function invalidation, toggle enabled=off after prepare
         prep_out = checked_sql(
@@ -318,6 +387,15 @@ def main():
         )
         assert 'v1_1' in prep_inval and 'v2_1' in prep_inval, f'S7 func invalidation failed:\n{prep_inval}'
         print('[PASS] S7_prepared_reuse_and_ddl_func_invalidation', flush=True)
+
+        temp_sql = (setup_prefix(workers=4) +
+                    "CREATE TEMP TABLE yaap_p0_temp AS SELECT generate_series(1, 10) AS n;\n"
+                    "EXPLAIN (COSTS OFF) SELECT sum(n) FROM yaap_p0_temp;\n"
+                    "SELECT sum(n) FROM yaap_p0_temp;\n")
+        temp_result = checked_sql(temp_sql)
+        if 'Planner: YAAP optimizer' in temp_result or '55' not in temp_result:
+            raise AssertionError(f'parallel temporary table fallback failed: {temp_result}')
+        print('[PASS] parallel_temporary_table_falls_back', flush=True)
 
         # S8: Partitioned, inherited, TABLESAMPLE, FOR UPDATE rejected; normal table still accepted
         assert_pg_rejected('S8_partitioned_parent', 'SELECT SUM(v) FROM part_tbl;')

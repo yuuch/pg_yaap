@@ -1,5 +1,8 @@
 # `pg_yaap` TPC-H SF10 (PostgreSQL 18.3 Heap) 系统调优记录
 
+> 历史基准记录：文中的 worker pool 及其 GUC 已从当前版本删除；历史测量和当时的配置保留用于对照。
+
+
 本文档记录 `pg_yaap`（提交 [`9dc8889`](https://github.com/yuuch/pg_yaap/commit/9dc8889)）在 Apple Silicon M4 Pro（**10 P-core + 4 E-core / 24 GB 统一内存**）平台上的 PostgreSQL 18.3 原生 Heap 表（TPC-H SF10）系统参数调优过程、参数敏感度规律、诊断踩坑与最终推荐配置。
 
 ---

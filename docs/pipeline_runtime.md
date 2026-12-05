@@ -18,7 +18,7 @@ RUN -> COMBINE -> FINALIZE -> dependent pipeline's RUN
 
 ## Process & Cross-Process State Ownership
 
-The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), spawning up to `pg_yaap.parallel_max_workers` dynamic background workers (`0..N-1`) per query (no persistent worker pool; at least 1 worker is required). Workers attach DSM/DSA, restore the leader snapshot, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
+The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers (`0..N-1`) per query. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
 
 | State | Storage / Scope |
 |---|---|

@@ -243,7 +243,7 @@ def test_abnormal_paths():
             if backend:
                 workers = checked(
                     "SELECT pid FROM pg_stat_activity "
-                    "WHERE backend_type ILIKE '%yaap%' "
+                    f"WHERE backend_type = 'parallel worker' AND leader_pid = {int(backend)} "
                     "AND xact_start IS NOT NULL "
                     "AND wait_event IS DISTINCT FROM 'pg_yaap pool idle';"
                 ).split()

@@ -342,6 +342,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	bf.properties.can_throw_on_active_row = true;
 	bf.properties.leakproof = is_leakproof;
 	bf.properties.has_support_fn = has_support;
+	/* PostgreSQL parallel workers inherit the session execution environment. */
 	bf.properties.placement = ExecutionPlacement::ANY_WORKER;
 
 	for (size_t i = 0; i < arg_types.size(); ++i)
