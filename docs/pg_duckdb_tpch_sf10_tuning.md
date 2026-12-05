@@ -1,5 +1,8 @@
 # `pg_duckdb` TPC-H SF10 (PostgreSQL 18.3 Heap) 系统调优记录
 
+> 历史基准记录：文中 pg_yaap worker pool 已从当前版本删除，旧配置仅用于说明当时的测量条件。
+
+
 本文档记录 `pg_duckdb v1.2.2`（内置 DuckDB `v2.0.1`）在 Apple Silicon 平台上的 PostgreSQL 18.3 原生 Heap 表（TPC-H SF10）系统参数调优过程、敏感度测试数据、最终推荐配置与源码级瓶颈分析。
 
 ---

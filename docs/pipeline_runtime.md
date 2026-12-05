@@ -4,6 +4,11 @@
 
 `src/executor/engine/parallel/pipeline/` executes optimizer-owned physical plans lowered via `yaap_pipeline_init` / `yaap_opt_translator*`.
 
+Known limitation: for queries registered with YAAP, its `ExecutorRun` hook does
+not call previously installed `ExecutorRun` hooks. Extensions that rely on those
+hooks, including nested execution accounting in `pg_stat_statements`, may miss
+those calls. Queries not registered with YAAP retain the normal hook chain.
+
 ## Pipelines & Event DAG
 
 A pipeline runs `Source -> Operator(s) -> Sink` on `DataChunk<2048>` batches inside an executor process. Blocking operators (`HashAggregate`, `HashJoin` build, `Order`, `TopN`, `Materialize`, `OutputSink`) split the plan into producer and consumer pipelines.
@@ -18,7 +23,7 @@ RUN -> COMBINE -> FINALIZE -> dependent pipeline's RUN
 
 ## Process & Cross-Process State Ownership
 
-The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), spawning up to `pg_yaap.parallel_max_workers` dynamic background workers (`0..N-1`) per query (no persistent worker pool; at least 1 worker is required). Workers attach DSM/DSA, restore the leader snapshot, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
+The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers per query. These share `max_parallel_workers` and `max_worker_processes` capacity with other PostgreSQL workers. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
 
 | State | Storage / Scope |
 |---|---|
@@ -33,7 +38,7 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), spawning 
 
 - **`DsmTaskQueue`:** Single bounded ring in DSM protected by 64-bit CAS cursors and per-cell `pg_atomic_write_membarrier_u64` / `pg_atomic_read_membarrier_u64` sequences. Any idle worker can claim any ready `RUN`, `COMBINE`, or `FINALIZE` descriptor (`task_index` identifies the logical partial slot independently of `worker_index`).
 - **Whole-task RUN & `FinishLocalSink()`:** A worker executes a claimed RUN from first chunk to EOF, then seals/publishes process-local state in `FinishLocalSink()`. Segmented `HashJoin`, `CrossProduct`, and `Materialize` finish all producer work there (zero-task `COMBINE`); partitioned `HashAggregate` / `PerfectHashAggregate` schedule partition-owned `COMBINE` tasks after the RUN barrier.
-- **Error protocol (`worker_error.hpp`):** CAS `NONE -> WRITING` claims the 512-byte diagnostic buffer, publishes `READY` with a barrier, and triggers query-wide shutdown.
+- **Error propagation:** workers request shutdown through shared state; PostgreSQL parallel messages carry errors and diagnostics to the leader.
 
 ## Core Operators & Current Limits
 

@@ -3784,6 +3784,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
 			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
 				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table or materialized view)");
+			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+				throw yaap::UnsupportedQueryException("Temporary tables cannot be scanned by parallel workers");
 			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
 				throw yaap::UnsupportedQueryException("Unsupported table access method (requires heap)");
 			/* PG sets rte->inh=true on ordinary tables too; only reject when subclasses/partitions exist. */

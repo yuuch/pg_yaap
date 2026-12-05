@@ -15,13 +15,6 @@ namespace pg_yaap {
 namespace pipeline {
 
 /*
- * 3g.2-final extension (Oracle C7 design): worker-error message buffer length.
- * worker_error.hpp claims the diagnostic buffer, writes it, then publishes
- * READY with a memory barrier. Readers acquire READY before reading text.
- */
-static constexpr int PIPELINE_WORKER_ERROR_MSG_LEN = 512;
-
-/*
  * shm_toc keys for the MetaPipeline runtime DSM segment.
  *
  * Per docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5.2 / §8.6 (HEAD eb7901b022a),
@@ -61,12 +54,10 @@ struct PipelineSharedControl
 {
 	uint32           magic;             /* == PIPELINE_DSM_MAGIC */
 	int32            num_pipelines;     /* length of PipelineDescriptor[] at pipelines_root */
-	pg_atomic_uint32 worker_error;      /* WorkerErrorState: NONE / WRITING / READY */
 	dsa_pointer      pipelines_root;    /* DSA pointer to PipelineDescriptor[num_pipelines] */
 
 	pid_t            leader_pid;
 	pg_atomic_uint32 shutdown_requested;
-	char             worker_error_msg[PIPELINE_WORKER_ERROR_MSG_LEN];
 
 	dsa_pointer      event_states_root;
 	dsa_pointer      event_successors_root;
@@ -77,25 +68,6 @@ struct PipelineSharedControl
 	pg_atomic_uint32 scheduler_dirty;
 	uint32           active_exclusive_run;
 
-	/*
-	 * 3g.2-final bgworker handoff: bgworker entry points have signature
-	 *   void(Datum main_arg)
-	 * (see bgworker.h:79 bgworker_main_type). We therefore cannot pass both
-	 * the dsm_handle and MyDatabaseId through bgw_main_arg. Convention:
-	 *   bgw_main_arg = UInt32GetDatum(dsm_segment_handle(runtime_dsm))
-	 * and the worker reads db_oid from this control block after attaching
-	 * the DSM segment. Set by leader in CreateRuntimeDsm.
-	 */
-	Oid              db_oid;
-	Oid              authenticated_user_id;
-	Oid              session_user_id;
-	Oid              outer_user_id;
-	Oid              current_user_id;
-	int              sec_context;
-	bool             session_user_is_superuser;
-	bool             role_is_superuser;
-	Oid              temp_namespace_id;
-	Oid              temp_toast_namespace_id;
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
 	uint8            jit_mode;
@@ -104,9 +76,6 @@ struct PipelineSharedControl
 	pg_atomic_uint32 jit_compiled_count;
 	pg_atomic_uint32 jit_cache_hit_count;
 	pg_atomic_uint32 generic_deform_count;
-	/* Serialized leader active snapshot and GUC state in the query DSA. */
-	dsa_pointer      snapshot_root;
-	dsa_pointer      guc_state_root;
 
 	/*
 	 * Optional per-query Execution Trace storage (Layer 1).

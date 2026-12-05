@@ -5,10 +5,15 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
+#include "executor/tstoreReceiver.h"
+#include "utils/tuplestore.h"
 #include "jit/jit.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/readfuncs.h"
 #include "optimizer/planner.h"
 #include "parser/scansup.h"
@@ -73,8 +78,6 @@ extern bool pg_yaap_hash_join_partition_probe;
 bool pg_yaap_hash_join_partition_probe = true;
 extern bool pg_yaap_leader_participation;
 bool pg_yaap_leader_participation = false;
-extern bool pg_yaap_worker_pool_enabled;
-bool pg_yaap_worker_pool_enabled = true;
 /* GUC storage is in MB so an int-valued PostgreSQL GUC can express query
  * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
 int pg_yaap_memory_limit_mb = 256;
@@ -83,6 +86,7 @@ extern int pg_yaap_dsa_memory_limit_mb;
 int pg_yaap_dsa_memory_limit_mb = -1;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 static int pg_yaap_utility_nesting = 0;
+static int pg_yaap_explain_nesting = -1;
 
 static bool
 pg_yaap_check_trace_output_dir(char **newval, void **extra, GucSource source)
@@ -122,7 +126,6 @@ static void pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, u
 static void pg_yaap_ExecutorFinish(QueryDesc *queryDesc);
 static void pg_yaap_ExecutorEnd(QueryDesc *queryDesc);
 static PlannedStmt *pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id);
-static void pg_yaap_start_optimizer_executor(QueryDesc *queryDesc, int eflags);
 static void pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 									  const char *queryString,
 									  bool readOnlyTree,
@@ -201,18 +204,28 @@ static const ExtensibleNodeMethods yaap_plan_tag_methods = {
 	.nodeRead = yaap_plan_tag_read,
 };
 
-static Node *
-yaap_fail_closed_create_custom_scan_state(CustomScan *cscan)
+typedef struct YaapScanState
 {
+	CustomScanState css;
+	Tuplestorestate *store;
+	TupleTableSlot *slot;
+} YaapScanState;
+
+static const CustomExecMethods yaap_plan_exec_methods;
+
+static Node *
+yaap_create_custom_scan_state(CustomScan *cscan)
+{
+	YaapScanState *state = (YaapScanState *) newNode(sizeof(YaapScanState), T_CustomScanState);
+
 	(void) cscan;
-	ereport(ERROR,
-			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
-	return NULL;
+	state->css.methods = &yaap_plan_exec_methods;
+	return (Node *) state;
 }
 
 static const CustomScanMethods yaap_plan_scan_methods = {
 	.CustomName = "YaapPlan",
-	.CreateCustomScanState = yaap_fail_closed_create_custom_scan_state,
+	.CreateCustomScanState = yaap_create_custom_scan_state,
 };
 
 static void
@@ -220,24 +233,26 @@ yaap_plan_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
 {
 	(void) node;
 	(void) estate;
-	if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0)
-		ereport(ERROR,
-				(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+	(void) eflags;
 }
 
 static TupleTableSlot *
 yaap_plan_exec_custom_scan(CustomScanState *node)
 {
 	(void) node;
-	ereport(ERROR,
-			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+	ereport(ERROR, (errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
 	return NULL;
 }
 
 static void
 yaap_plan_end_custom_scan(CustomScanState *node)
 {
-	(void) node;
+	YaapScanState *scan = (YaapScanState *) node;
+
+	if (scan->slot != NULL)
+		ExecDropSingleTupleTableSlot(scan->slot);
+	if (scan->store != NULL)
+		tuplestore_end(scan->store);
 }
 
 static void
@@ -775,10 +790,6 @@ _PG_init(void)
 							 "Allow the leader backend to execute pipeline tasks alongside (or instead of) bgworkers.",
 							 NULL, &pg_yaap_leader_participation, false,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("pg_yaap.worker_pool_enabled",
-							 "Reuse persistent background workers across queries via a shared worker pool.",
-							 NULL, &pg_yaap_worker_pool_enabled, true,
-							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("pg_yaap.memory_limit",
 										 "Maximum shared memory reserved by a YAAP query.",
 										 NULL,
@@ -860,7 +871,8 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
 	}
 
-	if (pg_yaap_utility_nesting > 0)
+	if (pg_yaap_utility_nesting > 0 &&
+		pg_yaap_utility_nesting != pg_yaap_explain_nesting)
 	{
 		if (prev_planner_hook)
 			return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);
@@ -966,7 +978,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 		return;
 	}
 
-	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT)
+	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT && !(es != NULL && es->analyze))
 		(void) pg_yaap_try_build_optimizer_plan(query, &optimizer_bundle);
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
@@ -994,6 +1006,24 @@ pg_yaap_ExplainOneQuery(Query *query,
 		return;
 	}
 
+	if (es != NULL && es->analyze)
+	{
+		int saved_nesting = pg_yaap_explain_nesting;
+		pg_yaap_explain_nesting = pg_yaap_utility_nesting;
+		PG_TRY();
+		{
+			if (prev_ExplainOneQuery)
+				prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
+			else
+				standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
+		}
+		PG_FINALLY();
+		{
+			pg_yaap_explain_nesting = saved_nesting;
+		}
+		PG_END_TRY();
+		return;
+	}
 	if (prev_ExplainOneQuery)
 		prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 	else
@@ -1021,7 +1051,26 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->parallelModeNeeded = false;
 	result->jitFlags = pg_yaap_forced_jit_flags();
 	plan->scan.scanrelid = 0;
-	plan->scan.plan.targetlist = copyObject(parse->targetList);
+	/* The standard CustomScan initializer expects INDEX_VAR references into
+	 * custom_scan_tlist, even though YAAP materializes rows via its pipeline. */
+	plan->custom_scan_tlist = copyObject(parse->targetList);
+	{
+		ListCell *lc;
+		int attno = 0;
+
+		foreach(lc, parse->targetList)
+		{
+			TargetEntry *source = (TargetEntry *) lfirst(lc);
+			TargetEntry *target = copyObject(source);
+			Expr *expr = source->expr;
+
+			attno++;
+			target->expr = (Expr *) makeVar(INDEX_VAR, attno,
+				exprType((Node *) expr), exprTypmod((Node *) expr),
+				exprCollation((Node *) expr), 0);
+			plan->scan.plan.targetlist = lappend(plan->scan.plan.targetlist, target);
+		}
+	}
 	plan->scan.plan.qual = NIL;
 	plan->scan.plan.lefttree = NULL;
 	plan->scan.plan.righttree = NULL;
@@ -1038,7 +1087,6 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	plan->custom_plans = NIL;
 	plan->custom_exprs = NIL;
 	plan->custom_private = list_make1(tag);
-	plan->custom_scan_tlist = NIL;
 	plan->custom_relids = NULL;
 	plan->methods = &yaap_plan_scan_methods;
 	result->planTree = &plan->scan.plan;
@@ -1062,61 +1110,6 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 }
 
 static void
-pg_yaap_start_optimizer_executor(QueryDesc *queryDesc, int eflags)
-{
-	void *bundle_ptr;
-	EState *estate;
-	MemoryContext oldcontext;
-
-	if (queryDesc == NULL || queryDesc->plannedstmt == NULL)
-		ereport(ERROR, (errmsg("pg_yaap: optimizer-only executor start missing PlannedStmt")));
-
-	bundle_ptr = pg_yaap_lookup_optimizer_plan(queryDesc->plannedstmt);
-	if (bundle_ptr == NULL)
-		ereport(ERROR, (errmsg("pg_yaap: optimizer-only executor start missing optimizer bundle")));
-
-	Assert(queryDesc->estate == NULL);
-	estate = CreateExecutorState();
-	queryDesc->estate = estate;
-
-	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
-	estate->es_param_list_info = queryDesc->params;
-	estate->es_sourceText = queryDesc->sourceText;
-	estate->es_queryEnv = queryDesc->queryEnv;
-	estate->es_snapshot = RegisterSnapshot(queryDesc->snapshot);
-	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
-	estate->es_top_eflags = eflags | EXEC_FLAG_SKIP_TRIGGERS;
-	estate->es_instrument = queryDesc->instrument_options;
-	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags != 0 ?
-		queryDesc->plannedstmt->jitFlags :
-		pg_yaap_forced_jit_flags();
-
-	if (!ExecCheckPermissions(queryDesc->plannedstmt->rtable,
-							  queryDesc->plannedstmt->permInfos,
-							  true))
-		ereport(ERROR, (errmsg("pg_yaap: permission check failed")));
-
-	queryDesc->tupDesc = pg_yaap_build_optimizer_tupdesc(queryDesc->plannedstmt);
-	if (queryDesc->tupDesc == NULL)
-		ereport(ERROR, (errmsg("pg_yaap: optimizer output tuple descriptor is null")));
-	if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0 &&
-		queryDesc->plannedstmt->planTree != NULL &&
-		IsA(queryDesc->plannedstmt->planTree, CustomScan))
-	{
-		CustomScanState *css = makeNode(CustomScanState);
-
-		css->ss.ps.plan = queryDesc->plannedstmt->planTree;
-		css->ss.ps.state = estate;
-		css->methods = &yaap_plan_exec_methods;
-		queryDesc->planstate = &css->ss.ps;
-	}
-	else
-		queryDesc->planstate = NULL;
-
-	MemoryContextSwitchTo(oldcontext);
-}
-
-static void
 pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	PgYaapQueryState *state;
@@ -1129,21 +1122,11 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	Plan *plan = queryDesc != NULL && queryDesc->plannedstmt != NULL ?
 		queryDesc->plannedstmt->planTree : NULL;
 
-	if (!optimizer_only)
-	{
-		if (prev_ExecutorStart)
-			prev_ExecutorStart(queryDesc, eflags);
-		else
-			standard_ExecutorStart(queryDesc, eflags);
-	}
+	if (prev_ExecutorStart)
+		prev_ExecutorStart(queryDesc, eflags);
 	else
-	{
-		if ((eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0 &&
-			queryDesc->instrument_options != 0)
-			ereport(ERROR,
-					(errmsg("pg_yaap: EXPLAIN ANALYZE is not supported in optimizer-only mode")));
-		pg_yaap_start_optimizer_executor(queryDesc, eflags);
-	}
+		standard_ExecutorStart(queryDesc, eflags);
+
 
 	if (!pg_yaap_enabled && !optimizer_only)
 		return;
@@ -1215,6 +1198,37 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	}
 }
 
+typedef struct YaapCountingReceiver
+{
+	DestReceiver receiver;
+	DestReceiver *target;
+	uint64 rows;
+} YaapCountingReceiver;
+
+static bool
+yaap_receive_slot(TupleTableSlot *slot, DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	bool accepted = receiver->target->receiveSlot(slot, receiver->target);
+	if (accepted)
+		receiver->rows++;
+	return accepted;
+}
+
+static void
+yaap_receiver_start(DestReceiver *dest, int operation, TupleDesc tupdesc)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rStartup(receiver->target, operation, tupdesc);
+}
+
+static void
+yaap_receiver_shutdown(DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rShutdown(receiver->target);
+}
+
 static void
 pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
@@ -1229,13 +1243,98 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		return;
 	}
 
+	if (state != NULL && direction != ForwardScanDirection && direction != NoMovementScanDirection)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("pg_yaap: only forward scan direction is supported")));
+
 	if (state != NULL)
 	{
-		if (queryDesc->estate->es_snapshot == NULL)
-			queryDesc->estate->es_snapshot = GetActiveSnapshot();
+		DestReceiver *original = queryDesc->dest;
+		Instrumentation *instrument = queryDesc->planstate->instrument;
+		YaapScanState *scan;
+		YaapCountingReceiver receiver = {{0}, original, 0};
+		MemoryContext oldcontext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
 
-		if (pg_yaap_execute_query(queryDesc, state, direction, count))
-			return;
+		Assert(IsA(queryDesc->planstate, CustomScanState) &&
+			   ((CustomScanState *) queryDesc->planstate)->methods == &yaap_plan_exec_methods);
+		scan = (YaapScanState *) queryDesc->planstate;
+		receiver.receiver.receiveSlot = yaap_receive_slot;
+		receiver.receiver.rStartup = yaap_receiver_start;
+		receiver.receiver.rShutdown = yaap_receiver_shutdown;
+		receiver.receiver.mydest = original->mydest;
+		queryDesc->estate->es_processed = 0;
+		PG_TRY();
+		{
+			if (queryDesc->totaltime != NULL)
+				InstrStartNode(queryDesc->totaltime);
+			if (instrument != NULL && direction != NoMovementScanDirection)
+				InstrStartNode(instrument);
+
+			/* A bounded portal materializes the entire result on its first call,
+			 * spilling to disk beyond work_mem, to preserve its position across calls.
+			 * An unbounded first call keeps the direct, no-extra-copy path. */
+			if (direction != NoMovementScanDirection && count > 0 && scan->store == NULL)
+			{
+				DestReceiver *store_receiver;
+				scan->store = tuplestore_begin_heap(false, false, work_mem);
+				store_receiver = CreateTuplestoreDestReceiver();
+				SetTuplestoreDestReceiverParams(store_receiver, scan->store,
+					queryDesc->estate->es_query_cxt, false, NULL, NULL);
+				queryDesc->dest = store_receiver;
+				PG_TRY();
+				{
+					if (!pg_yaap_execute_query(queryDesc, state, direction, 0))
+						ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+				}
+				PG_FINALLY();
+				{
+					queryDesc->dest = original;
+					store_receiver->rDestroy(store_receiver);
+				}
+				PG_END_TRY();
+			}
+			if (scan->store != NULL)
+			{
+				original->rStartup(original, queryDesc->operation, queryDesc->tupDesc);
+				if (direction != NoMovementScanDirection)
+				{
+					if (scan->slot == NULL)
+						scan->slot = MakeSingleTupleTableSlot(queryDesc->tupDesc, &TTSOpsMinimalTuple);
+					while ((count == 0 || receiver.rows < count) &&
+						   tuplestore_gettupleslot(scan->store, true, false, scan->slot))
+					{
+						if (!yaap_receive_slot(scan->slot, &receiver.receiver))
+							break;
+						ExecClearTuple(scan->slot);
+					}
+					ExecClearTuple(scan->slot);
+				}
+				original->rShutdown(original);
+			}
+			else if (direction == NoMovementScanDirection)
+			{
+				original->rStartup(original, queryDesc->operation, queryDesc->tupDesc);
+				original->rShutdown(original);
+			}
+			else
+			{
+				queryDesc->dest = &receiver.receiver;
+				if (!pg_yaap_execute_query(queryDesc, state, direction, count))
+					ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+			}
+			if (instrument != NULL && direction != NoMovementScanDirection)
+				InstrStopNode(instrument, (double) receiver.rows);
+			queryDesc->estate->es_processed = receiver.rows;
+			queryDesc->estate->es_total_processed += receiver.rows;
+			if (queryDesc->totaltime != NULL)
+				InstrStopNode(queryDesc->totaltime, (double) receiver.rows);
+		}
+		PG_FINALLY();
+		{
+			queryDesc->dest = original;
+			MemoryContextSwitchTo(oldcontext);
+		}
+		PG_END_TRY();
+		return;
 	}
 
 	if (prev_ExecutorRun)
@@ -1256,12 +1355,6 @@ pg_yaap_ExecutorFinish(QueryDesc *queryDesc)
 		return;
 	}
 
-	if (queryDesc != NULL && queryDesc->plannedstmt != NULL &&
-		pg_yaap_lookup_optimizer_plan(queryDesc->plannedstmt) != NULL)
-	{
-		standard_ExecutorFinish(queryDesc);
-		return;
-	}
 	if (prev_ExecutorFinish)
 		prev_ExecutorFinish(queryDesc);
 	else
@@ -1272,9 +1365,6 @@ static void
 pg_yaap_ExecutorEnd(QueryDesc *queryDesc)
 {
 	PgYaapQueryState *state = pg_yaap_lookup_state(queryDesc);
-	bool optimizer_only = queryDesc != NULL && queryDesc->plannedstmt != NULL &&
-		pg_yaap_lookup_optimizer_plan(queryDesc->plannedstmt) != NULL;
-
 	if (IsParallelWorker())
 	{
 		if (prev_ExecutorEnd)
@@ -1288,9 +1378,7 @@ pg_yaap_ExecutorEnd(QueryDesc *queryDesc)
 		pg_yaap_close_query_state(state);
 	pg_yaap_unregister_state(queryDesc);
 
-	if (optimizer_only)
-		standard_ExecutorEnd(queryDesc);
-	else if (prev_ExecutorEnd)
+	if (prev_ExecutorEnd)
 		prev_ExecutorEnd(queryDesc);
 	else
 		standard_ExecutorEnd(queryDesc);

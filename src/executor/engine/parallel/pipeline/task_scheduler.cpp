@@ -17,7 +17,6 @@ extern "C" {
 #include "parallel/pipeline/meta_pipeline.hpp"
 #include "parallel/pipeline/physical_operator.hpp"
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
-#include "parallel/pipeline/worker_error.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -37,8 +36,7 @@ TaskKind EventKind(EventId id)
 
 bool Stopping(PipelineSharedControl *control)
 {
-	return pg_atomic_read_u32(&control->shutdown_requested) != 0 ||
-		WorkerErrorPending(control);
+	return pg_atomic_read_u32(&control->shutdown_requested) != 0;
 }
 
 bool PipelineNeedsExclusiveRun(const Pipeline &pipeline)
