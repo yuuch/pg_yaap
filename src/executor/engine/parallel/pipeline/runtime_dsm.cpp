@@ -110,11 +110,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	auto *control = new (control_mem) PipelineSharedControl();
 	control->magic = PIPELINE_DSM_MAGIC;
 	control->num_pipelines = 0;
-	pg_atomic_init_u32(&control->worker_error, 0);
 	control->pipelines_root = InvalidDsaPointer;
 	control->leader_pid = MyProcPid;
 	pg_atomic_init_u32(&control->shutdown_requested, 0);
-	std::memset(control->worker_error_msg, 0, sizeof(control->worker_error_msg));
 	control->event_states_root = InvalidDsaPointer;
 	control->event_count = 0;
 	control->num_workers = num_workers;

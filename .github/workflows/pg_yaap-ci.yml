@@ -156,6 +156,15 @@ jobs:
 
         echo "=== Running tests/execution_trace.py --abnormal ==="
         python3 tests/execution_trace.py --abnormal
+        python3 tests/parallel_worker_messages.py
+        python3 tests/bgworker_host_function.py
+        python3 tests/snapshot_mismatch.py
+        python3 tests/independent_workers_output.py
+        python3 tests/direct_output.py
+        pg_ctl -D test_db -m fast -w stop
+        pg_ctl -D test_db -l log -w start -o \
+          "-p 55432 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=0 -c pg_yaap.max_workers=2"
+        python3 tests/independent_worker_quota.py
 
   build-no-llvm:
     runs-on: ubuntu-24.04
@@ -243,3 +252,12 @@ jobs:
 
         python3 tests/jit_provider.py --expect-unavailable
         python3 tests/phase0_correctness.py
+        python3 tests/parallel_worker_messages.py
+        python3 tests/bgworker_host_function.py
+        python3 tests/snapshot_mismatch.py
+        python3 tests/independent_workers_output.py
+        python3 tests/direct_output.py
+        pg_ctl -D test_db -m fast -w stop
+        pg_ctl -D test_db -l log -w start -o \
+          "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=0 -c pg_yaap.max_workers=2"
+        python3 tests/independent_worker_quota.py

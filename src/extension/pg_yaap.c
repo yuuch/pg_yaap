@@ -5,8 +5,7 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "executor/executor.h"
-#include "executor/tstoreReceiver.h"
-#include "utils/tuplestore.h"
+#include "executor/instrument.h"
 #include "jit/jit.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -67,6 +66,7 @@ char *pg_yaap_jit_provider = NULL;
 static bool pg_yaap_jit_gucs_initialized = false;
 static bool pg_yaap_jit_init_source_non_default = false;
 int pg_yaap_parallel_max_workers = 4;
+int pg_yaap_max_workers = 32;
 extern bool pg_yaap_trace_enabled;
 extern int pg_yaap_trace_buffer_mb;
 extern char *pg_yaap_trace_output_dir;
@@ -203,23 +203,15 @@ static const ExtensibleNodeMethods yaap_plan_tag_methods = {
 	.nodeRead = yaap_plan_tag_read,
 };
 
-typedef struct YaapScanState
-{
-	CustomScanState css;
-	QueryDesc *query_desc;
-	Tuplestorestate *store;
-	TupleTableSlot *output_slot;
-} YaapScanState;
-
 static const CustomExecMethods yaap_plan_exec_methods;
 
 static Node *
 yaap_create_custom_scan_state(CustomScan *cscan)
 {
-	YaapScanState *state = (YaapScanState *) newNode(sizeof(YaapScanState), T_CustomScanState);
+	CustomScanState *state = makeNode(CustomScanState);
 
 	(void) cscan;
-	state->css.methods = &yaap_plan_exec_methods;
+	state->methods = &yaap_plan_exec_methods;
 	return (Node *) state;
 }
 
@@ -239,53 +231,15 @@ yaap_plan_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
 static TupleTableSlot *
 yaap_plan_exec_custom_scan(CustomScanState *node)
 {
-	YaapScanState *scan = (YaapScanState *) node;
-	TupleTableSlot *slot;
-	if (scan->query_desc == NULL)
-		ereport(ERROR, (errmsg("pg_yaap: CustomScan has no query state")));
-	if (scan->store == NULL)
-	{
-		QueryDesc *qd = scan->query_desc;
-		PgYaapQueryState *state = pg_yaap_lookup_state(qd);
-		DestReceiver *original = qd->dest;
-		DestReceiver *receiver;
-		MemoryContext old = MemoryContextSwitchTo(qd->estate->es_query_cxt);
-		scan->store = tuplestore_begin_heap(false, false, work_mem);
-		receiver = CreateTuplestoreDestReceiver();
-		SetTuplestoreDestReceiverParams(receiver, scan->store, qd->estate->es_query_cxt, false, NULL, NULL);
-		MemoryContextSwitchTo(old);
-		if (state == NULL)
-			ereport(ERROR, (errmsg("pg_yaap: CustomScan missing registered query state")));
-		qd->dest = receiver;
-		PG_TRY();
-		{
-			if (!pg_yaap_execute_query(qd, state, ForwardScanDirection, 0))
-				ereport(ERROR, (errmsg("pg_yaap: CustomScan pipeline failed")));
-		}
-		PG_FINALLY();
-		{
-			qd->dest = original;
-			receiver->rDestroy(receiver);
-		}
-		PG_END_TRY();
-	}
-	if (scan->output_slot == NULL)
-		scan->output_slot = MakeSingleTupleTableSlot(node->ss.ss_ScanTupleSlot->tts_tupleDescriptor, &TTSOpsMinimalTuple);
-	slot = scan->output_slot;
-	ExecClearTuple(slot);
-	if (tuplestore_gettupleslot(scan->store, true, false, slot))
-		return slot;
-	return NULL;
+    (void) node;
+    ereport(ERROR, (errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+    return NULL;
 }
 
 static void
 yaap_plan_end_custom_scan(CustomScanState *node)
 {
-	YaapScanState *scan = (YaapScanState *) node;
-	if (scan->output_slot != NULL)
-		ExecDropSingleTupleTableSlot(scan->output_slot);
-	if (scan->store != NULL)
-		tuplestore_end(scan->store);
+    (void) node;
 }
 
 static void
@@ -781,6 +735,11 @@ _PG_init(void)
 							NULL,
 							NULL);
 
+	DefineCustomIntVariable("pg_yaap.max_workers",
+                            "Maximum number of YAAP background workers across all queries.",
+                            NULL, &pg_yaap_max_workers, 32, 0, 1024,
+                            PGC_SIGHUP, 0, NULL, NULL, NULL);
+
 	DefineCustomBoolVariable("pg_yaap.trace_enabled",
 							 "Enable lightweight per-process Execution Trace recording.",
 							 NULL,
@@ -1160,8 +1119,6 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	else
 		standard_ExecutorStart(queryDesc, eflags);
 
-	if (optimizer_only && queryDesc->planstate != NULL)
-		((YaapScanState *) queryDesc->planstate)->query_desc = queryDesc;
 
 	if (!pg_yaap_enabled && !optimizer_only)
 		return;
@@ -1233,6 +1190,37 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	}
 }
 
+typedef struct YaapCountingReceiver
+{
+	DestReceiver receiver;
+	DestReceiver *target;
+	uint64 rows;
+} YaapCountingReceiver;
+
+static bool
+yaap_receive_slot(TupleTableSlot *slot, DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	bool accepted = receiver->target->receiveSlot(slot, receiver->target);
+	if (accepted)
+		receiver->rows++;
+	return accepted;
+}
+
+static void
+yaap_receiver_start(DestReceiver *dest, int operation, TupleDesc tupdesc)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rStartup(receiver->target, operation, tupdesc);
+}
+
+static void
+yaap_receiver_shutdown(DestReceiver *dest)
+{
+	YaapCountingReceiver *receiver = (YaapCountingReceiver *) dest;
+	receiver->target->rShutdown(receiver->target);
+}
+
 static void
 pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
@@ -1249,6 +1237,36 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 
 	if (state != NULL && direction != ForwardScanDirection && direction != NoMovementScanDirection)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("pg_yaap: only forward scan direction is supported")));
+
+	if (state != NULL)
+	{
+		DestReceiver *original = queryDesc->dest;
+		Instrumentation *instrument = queryDesc->planstate->instrument;
+		YaapCountingReceiver receiver = {{0}, original, 0};
+
+		receiver.receiver.receiveSlot = yaap_receive_slot;
+		receiver.receiver.rStartup = yaap_receiver_start;
+		receiver.receiver.rShutdown = yaap_receiver_shutdown;
+		receiver.receiver.mydest = original->mydest;
+		queryDesc->estate->es_processed = 0;
+		queryDesc->dest = &receiver.receiver;
+		PG_TRY();
+		{
+			if (instrument != NULL && direction != NoMovementScanDirection)
+				InstrStartNode(instrument);
+			if (!pg_yaap_execute_query(queryDesc, state, direction, count))
+				ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+			if (instrument != NULL && direction != NoMovementScanDirection)
+				InstrStopNode(instrument, (double) receiver.rows);
+			queryDesc->estate->es_processed = receiver.rows;
+		}
+		PG_FINALLY();
+		{
+			queryDesc->dest = original;
+		}
+		PG_END_TRY();
+		return;
+	}
 
 	if (prev_ExecutorRun)
 		prev_ExecutorRun(queryDesc, direction, count);

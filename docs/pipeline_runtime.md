@@ -18,7 +18,7 @@ RUN -> COMBINE -> FINALIZE -> dependent pipeline's RUN
 
 ## Process & Cross-Process State Ownership
 
-The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers (`0..N-1`) per query. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
+The PostgreSQL query backend acts as **Leader** (`worker_index = -1`). YAAP registers ordinary dynamic background workers running PostgreSQL's `ParallelWorkerMain`, using `ParallelContext` for the transaction, session environment and messages. YAAP workers share the instance-wide `pg_yaap.max_workers` quota and `max_worker_processes`, but do not consume `max_parallel_workers`. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
 
 | State | Storage / Scope |
 |---|---|
@@ -33,7 +33,7 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using Pos
 
 - **`DsmTaskQueue`:** Single bounded ring in DSM protected by 64-bit CAS cursors and per-cell `pg_atomic_write_membarrier_u64` / `pg_atomic_read_membarrier_u64` sequences. Any idle worker can claim any ready `RUN`, `COMBINE`, or `FINALIZE` descriptor (`task_index` identifies the logical partial slot independently of `worker_index`).
 - **Whole-task RUN & `FinishLocalSink()`:** A worker executes a claimed RUN from first chunk to EOF, then seals/publishes process-local state in `FinishLocalSink()`. Segmented `HashJoin`, `CrossProduct`, and `Materialize` finish all producer work there (zero-task `COMBINE`); partitioned `HashAggregate` / `PerfectHashAggregate` schedule partition-owned `COMBINE` tasks after the RUN barrier.
-- **Error protocol (`worker_error.hpp`):** CAS `NONE -> WRITING` claims the 512-byte diagnostic buffer, publishes `READY` with a barrier, and triggers query-wide shutdown.
+- **Error propagation:** workers request shutdown through shared state; PostgreSQL parallel messages carry errors and diagnostics to the leader.
 
 ## Core Operators & Current Limits
 

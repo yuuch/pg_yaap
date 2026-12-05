@@ -27,7 +27,6 @@ extern "C" {
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
 #include "parallel/pipeline/execution_trace.hpp"
 #include "parallel/pipeline/task_scheduler.hpp"
-#include "parallel/pipeline/worker_error.hpp"
 
 /* ---- Minimal PostgreSQL backend stubs ---- */
 
@@ -237,7 +236,6 @@ struct TestArena {
         control->leader_pid = 100;
         control->num_workers = num_workers;
         pg_atomic_init_u32(&control->shutdown_requested, 0);
-        pg_atomic_init_u32(&control->worker_error, 0);
         pid_t pids[7] = {101, 102, 103, 104, 105, 106, 107};
         queue->RegisterWorkerPids(pids, static_cast<uint32_t>(num_workers));
     }
@@ -492,7 +490,7 @@ static void TestAbortBlocksSuccessorRelease() {
     assert(arena.queue->TryPop(&desc) && desc.pipeline_id == 0);
 
     /* Abort before completing P0's RUN; successor P1 must never become ready. */
-    ReportWorkerError(arena.control, "injected abort");
+    pg_atomic_write_u32(&arena.control->shutdown_requested, 1);
     assert(!sched.Advance());
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
     assert(events[3].phase == SharedEventPhase::WAITING);

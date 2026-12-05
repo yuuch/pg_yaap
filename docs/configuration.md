@@ -1,6 +1,6 @@
 # Configuration Reference
 
-All `pg_yaap` runtime GUCs are registered in [`src/bridge/pg_yaap.c`](../src/bridge/pg_yaap.c) inside `_PG_init()`.
+All `pg_yaap` runtime GUCs are registered in [`src/extension/pg_yaap.c`](../src/extension/pg_yaap.c) inside `_PG_init()`.
 
 ## Complete GUC Reference
 
@@ -8,6 +8,7 @@ All `pg_yaap` runtime GUCs are registered in [`src/bridge/pg_yaap.c`](../src/bri
 |---|---|---|---|---|---|---|
 | `pg_yaap.enabled` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Master switch for YAAP planner, EXPLAIN, and executor hooks. |
 | `pg_yaap.parallel_max_workers` | `int` | `4` | `0`–`1024` | workers | `PGC_USERSET` | Maximum dynamic PostgreSQL background workers requested per query (`>= 1` required at execution). |
+| `pg_yaap.max_workers` | `int` | `32` | `0`–`1024` | workers | `PGC_SIGHUP` | Instance-wide YAAP background worker limit. |
 | `pg_yaap.jit_deform` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Enables LLVM JIT heap tuple deformation into `DataChunk` columns. |
 | `pg_yaap.hash_join_partition_probe` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Uses radix-partitioned Hybrid Hash Join when running with multiple workers; `off` uses the non-hybrid probe path. |
 | `pg_yaap.memory_limit` | `int` | `256` (`256MB`) | `64`–`INT_MAX / 1024` | MB | `PGC_USERSET` | Hard shared budget for operator breaker payloads in DSA (not whole-query RSS). |
@@ -22,5 +23,5 @@ All `pg_yaap` runtime GUCs are registered in [`src/bridge/pg_yaap.c`](../src/bri
 ## Memory & Server Settings Interaction
 
 - **`pg_yaap.memory_limit` vs. `pg_yaap.dsa_memory_limit` vs. RSS:** `pg_yaap.memory_limit` caps shared pipeline-breaker payloads (`> 1 GiB` single allocations automatically use PG's `DSA_ALLOC_HUGE`); `pg_yaap.dsa_memory_limit` caps total active DSA segment capacity. Worker-private `MemoryContext`s, LLVM JIT state, `shared_buffers`, and OS caches are outside both limits.
-- **`max_worker_processes` / `max_parallel_workers`:** Dynamic background workers requested via `pg_yaap.parallel_max_workers` require free PostgreSQL worker slots (e.g., set `max_worker_processes = 32` or higher when running 12-worker queries).
+- **Worker limits:** YAAP workers share the instance-wide `pg_yaap.max_workers` quota and PostgreSQL's overall `max_worker_processes` slots with other background workers. They do not consume `max_parallel_workers`. When slots are unavailable, a query can run with fewer workers or on its leader. If a leader is killed between registering a worker and recording its PID, the affected YAAP quota slot is conservatively retained until PostgreSQL restarts; PID reuse can also delay recovery.
 - **`shared_buffers` & `io_method`:** Heap scans consume PostgreSQL's native Buffer Manager and `ReadStream` API and honor standard PG I/O GUCs (`io_method`, `effective_io_concurrency`, `io_combine_limit`, `io_max_concurrency`).

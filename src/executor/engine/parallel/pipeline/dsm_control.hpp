@@ -15,13 +15,6 @@ namespace pg_yaap {
 namespace pipeline {
 
 /*
- * 3g.2-final extension (Oracle C7 design): worker-error message buffer length.
- * worker_error.hpp claims the diagnostic buffer, writes it, then publishes
- * READY with a memory barrier. Readers acquire READY before reading text.
- */
-static constexpr int PIPELINE_WORKER_ERROR_MSG_LEN = 512;
-
-/*
  * shm_toc keys for the MetaPipeline runtime DSM segment.
  *
  * Per docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5.2 / §8.6 (HEAD eb7901b022a),
@@ -61,12 +54,10 @@ struct PipelineSharedControl
 {
 	uint32           magic;             /* == PIPELINE_DSM_MAGIC */
 	int32            num_pipelines;     /* length of PipelineDescriptor[] at pipelines_root */
-	pg_atomic_uint32 worker_error;      /* WorkerErrorState: NONE / WRITING / READY */
 	dsa_pointer      pipelines_root;    /* DSA pointer to PipelineDescriptor[num_pipelines] */
 
 	pid_t            leader_pid;
 	pg_atomic_uint32 shutdown_requested;
-	char             worker_error_msg[PIPELINE_WORKER_ERROR_MSG_LEN];
 
 	dsa_pointer      event_states_root;
 	dsa_pointer      event_successors_root;

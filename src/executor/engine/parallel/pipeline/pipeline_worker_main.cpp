@@ -44,7 +44,6 @@ extern "C" {
 #include "parallel/pipeline/task.hpp"
 #include "parallel/pipeline/task_scheduler.hpp"
 #include "parallel/pipeline/types.hpp"
-#include "parallel/pipeline/worker_error.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -63,18 +62,15 @@ WorkerShutdownRequested(PipelineSharedControl *ctl)
 {
 	if (pg_atomic_read_u32(&ctl->shutdown_requested) != 0)
 		return true;
-	if (WorkerErrorPending(ctl))
-		return true;
 	return ctl->leader_pid != 0 && BackendPidGetProc(ctl->leader_pid) == nullptr;
 }
 
 static void
-ReportWorkerFailure(PipelineSharedControl *ctl, const char *message)
+ReportWorkerFailure(PipelineSharedControl *ctl)
 {
 	if (ctl == nullptr)
 		return;
 
-	ReportWorkerError(ctl, "%s", message != nullptr ? message : "(no message)");
 	pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 	PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
 	if (leader != nullptr)
@@ -191,9 +187,8 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
 			if (pipeline == nullptr)
 			{
-				ReportWorkerError(ctl, "pg_yaap worker %d: unknown pipeline_id %u",
-					worker_index, desc.pipeline_id);
-				break;
+				ereport(ERROR, (errmsg("pg_yaap worker %d: unknown pipeline_id %u",
+					worker_index, desc.pipeline_id)));
 			}
 
 			std::unique_ptr<Task> task;
@@ -248,12 +243,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					: YaapTraceTaskOutcome::FAILED;
 				YaapTraceEnd(&task_trace_scope,
 				             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
-				ReportWorkerError(ctl,
-					"worker=%d kind=%u pipeline=%u partition=%u: %s%s%s",
-					worker_index, desc.kind, desc.pipeline_id, desc.partition_id,
-					edata->message ? edata->message : "(no message)",
-					edata->detail ? " | " : "",
-					edata->detail ? edata->detail : "");
 				FreeErrorData(edata);
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 				PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
@@ -312,10 +301,8 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     }
     PG_CATCH();
     {
-        ErrorData *edata = CopyErrorData();
         if (!detached)
-            ReportWorkerFailure(ctl, edata->message);
-        FreeErrorData(edata);
+            ReportWorkerFailure(ctl);
         pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
         PG_RE_THROW();
     }

@@ -13,7 +13,6 @@ meson test -C build --print-errorlogs
 Included targets:
 - `pg_yaap_execution_trace_unit` (`tests/execution_trace_unit.cpp`): shared-memory trace buffers, overflow accounting, abnormal exit handling, and JSON export.
 - `pg_yaap_pipeline_task_queue` (`tests/pipeline_task_queue.cpp`): cross-process `DsmTaskQueue` correctness using PostgreSQL atomics in `mmap` memory.
-- `pg_yaap_pipeline_error_protocol` (`tests/pipeline_error_protocol.cpp`): first-writer-wins cross-process error publication protocol (`worker_error.hpp`).
 - `pg_yaap_pipeline_event_dag` (`tests/pipeline_event_dag.cpp`): `TaskScheduler` Event DAG validation (cycles, bounds, duplicate-edge coalescing, shared-sink guard, multi-process fan-in/fan-out, and abort safety).
 
 ## 2. Python Integration Suites
