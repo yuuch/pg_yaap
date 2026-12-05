@@ -40,6 +40,7 @@ extern "C" {
 #include "parallel/pipeline/pipeline.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "parallel/pipeline/pipeline_dsm_lookup.hpp"
+#include "parallel/pipeline/runtime_dsm.hpp"
 #include "parallel/pipeline/execution_trace.hpp"
 #include "parallel/pipeline/task.hpp"
 #include "parallel/pipeline/task_scheduler.hpp"
@@ -282,7 +283,7 @@ extern "C" PGDLLEXPORT void
 pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
 {
     (void) parallel_seg;
-    dsm_handle handle = *static_cast<dsm_handle *>(shm_toc_lookup(parallel_toc, 0x59414150, false));
+    dsm_handle handle = *static_cast<dsm_handle *>(shm_toc_lookup(parallel_toc, kRuntimeDsmTocKey, false));
     dsm_segment *seg = dsm_attach(handle);
     if (seg == nullptr)
         ereport(ERROR, (errmsg("pg_yaap parallel worker could not attach runtime DSM")));

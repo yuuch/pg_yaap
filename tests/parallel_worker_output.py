@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check YAAP worker independence from PG's parallel quota and output spilling."""
+"""Check PG parallel-worker quota behavior and output spilling."""
 import hashlib
 import os
 import re
@@ -8,7 +8,7 @@ import subprocess
 
 PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ['YAAP_LIBRARY']).resolve()
-SCHEMA = f'yaap_independent_{os.getpid()}'
+SCHEMA = f'yaap_parallel_{os.getpid()}'
 BASE = [PSQL, '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-P', 'pager=off']
 
 
@@ -39,9 +39,16 @@ def main():
             raise AssertionError(f'query did not use YAAP: {plan}')
         result = run(setup + query)
         match = re.search(r'workers requested=(\d+) ready=(\d+)', result.stderr)
-        if not match or int(match.group(2)) < 1 or result.stdout != expected:
-            raise AssertionError(f'no YAAP worker with PG parallel limit zero: {result.stderr}')
-        print(f'PASS max_parallel_workers=0, YAAP workers ready={match.group(2)}', flush=True)
+        if not match or result.stdout != expected:
+            raise AssertionError(f'zero parallel-worker quota returned incorrect result: {result.stderr}')
+        if not re.search(r'workers requested=\d+ ready=1 leader_exec=1', result.stderr):
+            raise AssertionError(f'zero parallel-worker quota did not fall back to leader: {result.stderr}')
+        print('PASS max_parallel_workers=0 uses leader', flush=True)
+        positive = run(setup + 'SET max_parallel_workers=4; ' + query)
+        match = re.search(r'workers requested=\d+ ready=(\d+) leader_exec=(\d+)', positive.stderr)
+        if not match or int(match.group(1)) - int(match.group(2)) < 1 or positive.stdout != expected:
+            raise AssertionError(f'parallel-worker quota did not launch workers: {positive.stderr}')
+        print('PASS max_parallel_workers=4 launches workers', flush=True)
 
         # A plain heap scan with no sort/hash avoids operator spill.  The output
         # exceeds work_mem; a CustomScan-wide tuplestore emits a temp-file log.

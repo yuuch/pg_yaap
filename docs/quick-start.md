@@ -57,7 +57,6 @@ The `EXPLAIN` plan indicates whether the YAAP optimizer was selected. The execut
 |---|---|---|
 | `pg_yaap.enabled` | `on` | Enable YAAP for eligible queries |
 | `pg_yaap.parallel_max_workers` | `4` | Maximum workers requested per query |
-| `pg_yaap.max_workers` | `32` | Instance-wide YAAP background worker limit; reload the server configuration to change it |
 | `pg_yaap.leader_participation` | `off` | Allow the leader to participate in execution |
 | `pg_yaap.memory_limit` | `256MB` | Shared operator payload budget; not a whole-query or process RSS limit |
 

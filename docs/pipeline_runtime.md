@@ -4,6 +4,11 @@
 
 `src/executor/engine/parallel/pipeline/` executes optimizer-owned physical plans lowered via `yaap_pipeline_init` / `yaap_opt_translator*`.
 
+Known limitation: for queries registered with YAAP, its `ExecutorRun` hook does
+not call previously installed `ExecutorRun` hooks. Extensions that rely on those
+hooks, including nested execution accounting in `pg_stat_statements`, may miss
+those calls. Queries not registered with YAAP retain the normal hook chain.
+
 ## Pipelines & Event DAG
 
 A pipeline runs `Source -> Operator(s) -> Sink` on `DataChunk<2048>` batches inside an executor process. Blocking operators (`HashAggregate`, `HashJoin` build, `Order`, `TopN`, `Materialize`, `OutputSink`) split the plan into producer and consumer pipelines.
@@ -18,7 +23,7 @@ RUN -> COMBINE -> FINALIZE -> dependent pipeline's RUN
 
 ## Process & Cross-Process State Ownership
 
-The PostgreSQL query backend acts as **Leader** (`worker_index = -1`). YAAP registers ordinary dynamic background workers running PostgreSQL's `ParallelWorkerMain`, using `ParallelContext` for the transaction, session environment and messages. YAAP workers share the instance-wide `pg_yaap.max_workers` quota and `max_worker_processes`, but do not consume `max_parallel_workers`. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
+The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers per query. These share `max_parallel_workers` and `max_worker_processes` capacity with other PostgreSQL workers. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
 
 | State | Storage / Scope |
 |---|---|

@@ -8,9 +8,6 @@ extern "C" {
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "storage/dsm.h"
-#include "storage/dsm_registry.h"
-#include "storage/shm_mq.h"
-#include "storage/spin.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
@@ -26,8 +23,6 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <cerrno>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -52,7 +47,6 @@ extern "C" {
 
 extern "C" {
 extern int pg_yaap_parallel_max_workers;
-extern int pg_yaap_max_workers;
 extern bool pg_yaap_leader_participation;
 extern bool pg_yaap_trace_hooks;
 extern char pg_yaap_bgworker_library_path[];
@@ -65,149 +59,14 @@ namespace pipeline {
 
 namespace {
 
-/* The limit is independent of PostgreSQL's parallel-worker counter, but all
- * workers still consume normal max_worker_processes slots. Reservations live
- * in named DSM so LOAD works without shared_preload_libraries. */
-constexpr int kYaapQuotaSlots = 1024;
-struct YaapWorkerQuota {
-    slock_t lock;
-    pg_atomic_uint32 owners[kYaapQuotaSlots];
-    pg_atomic_uint32 workers[kYaapQuotaSlots];
-};
-
-static void InitWorkerQuota(void *ptr)
-{
-    auto *quota = static_cast<YaapWorkerQuota *>(ptr);
-    SpinLockInit(&quota->lock);
-    for (int i = 0; i < kYaapQuotaSlots; ++i)
-    {
-        pg_atomic_init_u32(&quota->owners[i], 0);
-        pg_atomic_init_u32(&quota->workers[i], 0);
-    }
-}
-
 struct LeaderCleanupState {
-    ParallelContext *parallel_context = nullptr;
-    bool parallel_mode = false;
-    YaapWorkerQuota *quota = nullptr;
-    int quota_count = 0;
-    int quota_slots[kYaapQuotaSlots] = {};
+	ParallelContext *parallel_context = nullptr;
+	bool parallel_mode = false;
 	PipelineSharedControl *control = nullptr;
 	PgVector<BackgroundWorkerHandle *> *handles = nullptr;
 	uint32 wait_event_id = 0;
 	PgYaapQueryState *state = nullptr;
 };
-
-static void
-ReserveWorkerQuota(LeaderCleanupState &cleanup, int requested)
-{
-    bool found;
-    auto *quota = static_cast<YaapWorkerQuota *>(GetNamedDSMSegment(
-        "pg_yaap_parallel_quota_v1", sizeof(YaapWorkerQuota), InitWorkerQuota, &found));
-    cleanup.quota = quota;
-
-    /* A dead leader is insufficient evidence: a launched worker may still
-     * exist. An unknown worker PID is retained until postmaster restart (the
-     * leader may have died between registration and recording the PID). */
-    for (int i = 0; i < kYaapQuotaSlots; ++i)
-    {
-        uint32 owner = pg_atomic_read_u32(&quota->owners[i]);
-        uint32 worker = pg_atomic_read_u32(&quota->workers[i]);
-        if (owner == 0 || worker == 0 || owner == static_cast<uint32>(MyProcPid) ||
-            BackendPidGetProc(static_cast<int>(owner)) != nullptr)
-            continue;
-        errno = 0;
-        if (kill(static_cast<pid_t>(worker), 0) == 0 || errno != ESRCH)
-            continue;
-        SpinLockAcquire(&quota->lock);
-        if (pg_atomic_read_u32(&quota->owners[i]) == owner &&
-            pg_atomic_read_u32(&quota->workers[i]) == worker)
-        {
-            pg_atomic_write_u32(&quota->workers[i], 0);
-            pg_atomic_write_u32(&quota->owners[i], 0);
-        }
-        SpinLockRelease(&quota->lock);
-    }
-
-    SpinLockAcquire(&quota->lock);
-    int active = 0;
-    for (int i = 0; i < kYaapQuotaSlots; ++i)
-        if (pg_atomic_read_u32(&quota->owners[i]) != 0)
-            ++active;
-    const int wanted = std::max(0, std::min(requested, pg_yaap_max_workers - active));
-    for (int i = 0; i < kYaapQuotaSlots && cleanup.quota_count < wanted; ++i)
-    {
-        if (pg_atomic_read_u32(&quota->owners[i]) == 0)
-        {
-            pg_atomic_write_u32(&quota->workers[i], 0);
-            pg_atomic_write_u32(&quota->owners[i], static_cast<uint32>(MyProcPid));
-            cleanup.quota_slots[cleanup.quota_count++] = i;
-        }
-    }
-    SpinLockRelease(&quota->lock);
-}
-
-static void
-ReleaseWorkerQuota(LeaderCleanupState &cleanup, int keep = 0)
-{
-    if (cleanup.quota == nullptr)
-        return;
-    SpinLockAcquire(&cleanup.quota->lock);
-    while (cleanup.quota_count > keep)
-    {
-        int slot = cleanup.quota_slots[--cleanup.quota_count];
-        pg_atomic_write_u32(&cleanup.quota->workers[slot], 0);
-        pg_atomic_write_u32(&cleanup.quota->owners[slot], 0);
-    }
-    SpinLockRelease(&cleanup.quota->lock);
-}
-
-/* Adapted from PostgreSQL src/backend/access/transam/parallel.c,
- * Copyright (c) 1996-2025, PostgreSQL Global Development Group.
- * LaunchParallelWorkers: use ParallelWorkerMain and
- * its native context and message queues, but register as an extension worker
- * so YAAP is counted separately from max_parallel_workers. */
-static void
-LaunchYaapParallelWorkers(ParallelContext *pcxt)
-{
-    if (pcxt->nworkers == 0 || pcxt->nworkers_to_launch == 0)
-        return;
-    BecomeLockGroupLeader();
-    MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
-    BackgroundWorker worker{};
-    snprintf(worker.bgw_name, BGW_MAXLEN, "YAAP parallel worker for PID %d", MyProcPid);
-    snprintf(worker.bgw_type, BGW_MAXLEN, "YAAP parallel worker");
-    worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-    worker.bgw_start_time = BgWorkerStart_ConsistentState;
-    worker.bgw_restart_time = BGW_NEVER_RESTART;
-    snprintf(worker.bgw_library_name, BGW_MAXLEN, "postgres");
-    snprintf(worker.bgw_function_name, BGW_MAXLEN, "ParallelWorkerMain");
-    worker.bgw_main_arg = UInt32GetDatum(dsm_segment_handle(pcxt->seg));
-    worker.bgw_notify_pid = MyProcPid;
-    bool failed = false;
-    for (int i = 0; i < pcxt->nworkers_to_launch; ++i)
-    {
-        memcpy(worker.bgw_extra, &i, sizeof(i));
-        if (!failed && RegisterDynamicBackgroundWorker(&worker, &pcxt->worker[i].bgwhandle))
-        {
-            shm_mq_set_handle(pcxt->worker[i].error_mqh, pcxt->worker[i].bgwhandle);
-            ++pcxt->nworkers_launched;
-        }
-        else
-        {
-            failed = true;
-            pcxt->worker[i].bgwhandle = nullptr;
-            shm_mq_detach(pcxt->worker[i].error_mqh);
-            pcxt->worker[i].error_mqh = nullptr;
-        }
-    }
-    if (pcxt->nworkers_launched > 0)
-    {
-        pcxt->known_attached_workers = static_cast<bool *>(palloc0(sizeof(bool) * pcxt->nworkers_launched));
-        pcxt->nknown_attached_workers = 0;
-    }
-    MemoryContextSwitchTo(oldcontext);
-}
 
 static void
 WakeStartedWorkers(const PgVector<BackgroundWorkerHandle *> &handles)
@@ -228,7 +87,7 @@ WakeStartedWorkers(const PgVector<BackgroundWorkerHandle *> &handles)
 }
 
 static void
-SignalShutdownAndWait(const LeaderCleanupState &cleanup,
+SignalShutdownAndWait(LeaderCleanupState &cleanup,
 					  bool terminate_workers = false)
 {
 	if (cleanup.control != nullptr)
@@ -243,14 +102,13 @@ SignalShutdownAndWait(const LeaderCleanupState &cleanup,
 			WaitForParallelWorkersToFinish(cleanup.parallel_context);
 		}
 		DestroyParallelContext(cleanup.parallel_context);
-		const_cast<LeaderCleanupState &>(cleanup).parallel_context = nullptr;
+		cleanup.parallel_context = nullptr;
 	}
-    ReleaseWorkerQuota(const_cast<LeaderCleanupState &>(cleanup));
-    if (cleanup.parallel_mode)
-    {
-        ExitParallelMode();
-        const_cast<LeaderCleanupState &>(cleanup).parallel_mode = false;
-    }
+	if (cleanup.parallel_mode)
+	{
+		ExitParallelMode();
+		cleanup.parallel_mode = false;
+	}
 
 	/* Invariant: DSA stays mapped after this returns. The success path drains
 	 * the global TDC via OutputSink::EmitGlobalTdcToDest after worker join,
@@ -259,7 +117,7 @@ SignalShutdownAndWait(const LeaderCleanupState &cleanup,
 }
 
 static void
-ShutdownAndDestroy(const LeaderCleanupState &cleanup,
+ShutdownAndDestroy(LeaderCleanupState &cleanup,
 				   bool terminate_workers = false)
 {
 	SignalShutdownAndWait(cleanup, terminate_workers);
@@ -315,7 +173,7 @@ private:
 static bool
 FailEarly(const char **failure_reason,
 		  const char *reason,
-		  const LeaderCleanupState &cleanup,
+		  LeaderCleanupState &cleanup,
 		  PgYaapQueryState *state)
 {
 	if (failure_reason != nullptr)
@@ -358,7 +216,7 @@ ReleaseOperatorsAtQueryEnd(ExecCtx &ctx, MetaPipelineBundle &bundle)
 static void
 CheckWorkerFailure(PipelineSharedControl *control,
                    const PgVector<BackgroundWorkerHandle *> &handles,
-                   const LeaderCleanupState &cleanup)
+                   LeaderCleanupState &cleanup)
 {
 	bool failed = pg_atomic_read_u32(&control->shutdown_requested) != 0;
 	for (BackgroundWorkerHandle *handle : handles)
@@ -536,35 +394,32 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		Assert(ready_array != nullptr);
 
 		{
-            if (target_bgworkers > 0)
-                ReserveWorkerQuota(cleanup, target_bgworkers);
-            if (cleanup.quota_count > 0)
-            {
-                EnterParallelMode();
-                cleanup.parallel_mode = true;
-                ParallelContext *pcxt = CreateParallelContext(lib_path,
-                    "pg_yaap_parallel_worker_main", cleanup.quota_count);
-                cleanup.parallel_context = pcxt;
-                shm_toc_estimate_chunk(&pcxt->estimator, sizeof(dsm_handle));
-                shm_toc_estimate_keys(&pcxt->estimator, 1);
-                PushActiveSnapshot(leader_snapshot);
-                PG_TRY();
-                {
-                    InitializeParallelDSM(pcxt);
-                }
-                PG_FINALLY();
-                {
-                    PopActiveSnapshot();
-                }
-                PG_END_TRY();
-                dsm_handle *runtime_handle = static_cast<dsm_handle *>(shm_toc_allocate(pcxt->toc, sizeof(dsm_handle)));
-                *runtime_handle = dsm_segment_handle(state->runtime_dsm);
-                shm_toc_insert(pcxt->toc, 0x59414150, runtime_handle);
-                LaunchYaapParallelWorkers(pcxt);
-                ReleaseWorkerQuota(cleanup, pcxt->nworkers_launched);
-                for (int i = 0; i < pcxt->nworkers_launched; ++i)
-                    handles.push_back(pcxt->worker[i].bgwhandle);
-            }
+			if (target_bgworkers > 0)
+			{
+				EnterParallelMode();
+				cleanup.parallel_mode = true;
+				ParallelContext *pcxt = CreateParallelContext(lib_path,
+					"pg_yaap_parallel_worker_main", target_bgworkers);
+				cleanup.parallel_context = pcxt;
+				shm_toc_estimate_chunk(&pcxt->estimator, sizeof(dsm_handle));
+				shm_toc_estimate_keys(&pcxt->estimator, 1);
+				PushActiveSnapshot(leader_snapshot);
+				PG_TRY();
+				{
+					InitializeParallelDSM(pcxt);
+				}
+				PG_FINALLY();
+				{
+					PopActiveSnapshot();
+				}
+				PG_END_TRY();
+				dsm_handle *runtime_handle = static_cast<dsm_handle *>(shm_toc_allocate(pcxt->toc, sizeof(dsm_handle)));
+				*runtime_handle = dsm_segment_handle(state->runtime_dsm);
+				shm_toc_insert(pcxt->toc, kRuntimeDsmTocKey, runtime_handle);
+				LaunchParallelWorkers(pcxt);
+				for (int i = 0; i < pcxt->nworkers_launched; ++i)
+					handles.push_back(pcxt->worker[i].bgwhandle);
+			}
 
 			registered_pids.reserve(handles.size() + 1u);
 
@@ -573,10 +428,6 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				BackgroundWorkerHandle *handle = handles[worker_idx];
 				pid_t worker_pid = 0;
 				BgwHandleStatus status = WaitForBackgroundWorkerStartup(handle, &worker_pid);
-
-                if (status == BGWH_STARTED && cleanup.quota != nullptr)
-                    pg_atomic_write_u32(&cleanup.quota->workers[cleanup.quota_slots[worker_idx]],
-                                        static_cast<uint32>(worker_pid));
 
 				if (status != BGWH_STARTED)
 				{
@@ -917,7 +768,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				error_control = static_cast<PipelineSharedControl *>(shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, false));
 			cleanup.control = error_control;
 		}
-        HOLD_INTERRUPTS();
+		HOLD_INTERRUPTS();
 		SignalShutdownAndWait(cleanup, true);
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		if (cleanup.state != nullptr)
@@ -931,7 +782,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 * never pfree(). leader_mcxt is a child of the caller's context
 		 * and dies on AbortCurrentTransaction / ExecutorEnd cleanup.
 		 */
-        RESUME_INTERRUPTS();
+		RESUME_INTERRUPTS();
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();
