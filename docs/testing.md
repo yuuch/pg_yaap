@@ -15,6 +15,8 @@ Included targets:
 - `pg_yaap_pipeline_task_queue` (`tests/pipeline_task_queue.cpp`): cross-process `DsmTaskQueue` correctness using PostgreSQL atomics in `mmap` memory.
 - `pg_yaap_pipeline_event_dag` (`tests/pipeline_event_dag.cpp`): `TaskScheduler` Event DAG validation (cycles, bounds, duplicate-edge coalescing, shared-sink guard, multi-process fan-in/fan-out, and abort safety).
 
+Not tests but built with them: `yaap_kernel_bench` (kernel microbenchmark, with DECIMAL cases) and `yaap_decimal_special_bench` (the same kernels with and without special NUMERIC values in their vectors).
+
 ## 2. Python Integration Suites
 
 All core Python suites use only the Python 3 standard library and `psql` subprocesses against a running PostgreSQL instance.
@@ -51,6 +53,7 @@ pg_ctl -D /path/to/data -l server.log -w start -o \
 | [`tests/pipeline_stage3_4.py`](../tests/pipeline_stage3_4.py) | Concurrent `PhysicalTopN` & `CrossProduct`, Materialize spill/reload, `EXPLAIN`/`EXPLAIN ANALYZE`/cursor boundaries, worker shortage degradation, leak checks | Standalone Stage 3–4 checks. |
 | [`tests/delim_reuse.py`](../tests/delim_reuse.py) | Correlated aggregate result equivalence vs PostgreSQL | Uses isolated schema. |
 | [`tests/read_stream.py`](../tests/read_stream.py) | `ReadStream` heap scan with deleted tuples vs PostgreSQL | Uses isolated schema. |
+| [`tests/decimal_special_values.py`](../tests/decimal_special_values.py) | NUMERIC `-Infinity` / `Infinity` / `NaN` against PostgreSQL in both DECIMAL banks: arithmetic, comparisons, casts, `EXTRACT`, `SUM`/`AVG`/`MIN`/`MAX`, `GROUP BY`/`DISTINCT`, joins, subqueries, window functions, spills under a tight budget; every planned query must show `Planner: YAAP optimizer` in `EXPLAIN` | 1 and 4 workers. |
 | [`tests/test_ssd_read_bench.py`](../tests/test_ssd_read_bench.py) | CLI / correctness unit checks for standalone `ssd_read_bench` helper | Set `SSD_READ_BENCH` to binary path. |
 | [`tests/tpch22_worker12.py`](../tests/tpch22_worker12.py) | Runs 22 TPC-H queries against a loaded TPC-H database | Requires external `QUERY_DIR` (`q1.sql`..`q22.sql`) and preloaded TPC-H tables (`PGDATABASE=tpch`). |
 

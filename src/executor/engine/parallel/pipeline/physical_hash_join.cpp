@@ -363,6 +363,11 @@ SelectHashJoinSegmentArena(const ExecCtx &ctx,
 {
 	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
 		return InvalidDsaPointer;
+	if ((LayoutHasStringRef(key_layout) || LayoutHasStringRef(row_layout)) &&
+		DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+	{
+		return ctx.control->large_shared_segment_arena_root;
+	}
 	const uint64_t key_bytes_per_row = static_cast<uint64_t>(key_layout->row_width) +
 		TupleDataCollectionDefaultHeapCapacity(key_layout, 1);
 	const uint64_t row_bytes_per_row = static_cast<uint64_t>(row_layout->row_width) +
@@ -1720,7 +1725,10 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 							elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
 								 static_cast<unsigned>(input.source_phys),
 								 static_cast<unsigned>(input.storage_phys));
-						filter_chunk.int128_columns[i][0] = WideIntFromInt64(tmp);
+						/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
+						filter_chunk.int128_columns[i][0] = input.source_is_decimal()
+							? yaap::core::DecimalWiden(tmp)
+							: WideIntFromInt64(tmp);
 					}
 					break;
 				case PhysicalType::FLOAT32:
@@ -1791,7 +1799,10 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 						elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
 							 static_cast<unsigned>(input.source_phys),
 							 static_cast<unsigned>(input.storage_phys));
-					filter_chunk.int128_columns[i][0] = WideIntFromInt64(tmp);
+					/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
+					filter_chunk.int128_columns[i][0] = input.source_is_decimal()
+						? yaap::core::DecimalWiden(tmp)
+						: WideIntFromInt64(tmp);
 				}
 				break;
 			case PhysicalType::FLOAT32:

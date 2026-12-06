@@ -124,6 +124,8 @@ class PhysicalLimit : public PhysicalOperator {
 public:
     Expression* limit_count;
     Expression* limit_offset;
+    /* `FETCH FIRST n ROWS WITH TIES`: peers of the n-th ordered row are returned too. */
+    bool with_ties = false;
 
     PhysicalLimit(Expression* limit_count, Expression* limit_offset, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::LIMIT, estimated_cardinality),

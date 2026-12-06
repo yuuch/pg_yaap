@@ -12,6 +12,7 @@ extern "C" {
 
 #include "adapter/postgres/compat/pg_compat.h"
 #include "adapter/postgres/functions/function_binder.hpp"
+#include "adapter/postgres/types/pg_numeric_layout.h"
 #include "adapter/postgres/types/type_binder.hpp"
 #include "functions/function_registry.hpp"
 #include "types/decimal.hpp"
@@ -160,6 +161,23 @@ IsCCollation(uint32_t collid) noexcept
 	return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
 }
 
+/*
+ * Whether PostgreSQL folds case with plain ASCII rules for this collation
+ * (str_tolower/str_toupper test pg_locale_t.ctype_is_c).  That is a property
+ * of the locale's ctype, not of its sort order: pg_c_utf8 orders bytes like C
+ * (collate_is_c is true, so IsCCollation() is true) but maps case with the
+ * C.UTF-8 ctype.  The ASCII lower/upper/ILIKE kernels are only equivalent to
+ * PostgreSQL when this returns true; otherwise the host function must run.
+ */
+inline bool
+IsAsciiCaseCollation(uint32_t collid)
+{
+	if (!OidIsValid(static_cast<Oid>(collid)))
+		return false;
+	const pg_locale_t loc = pg_newlocale_from_collation(static_cast<Oid>(collid));
+	return loc != nullptr && loc->ctype_is_c;
+}
+
 inline void
 ResolveNumericBinOpResultType(Oid result_type_oid,
 							  int32_t result_typmod,
@@ -197,6 +215,32 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::DECIMAL &&
 		src.scale == target.scale && src.physical_type == target.physical_type)
 		return child;
+
+	if ((src.id == LogicalTypeId::REAL || src.id == LogicalTypeId::DOUBLE) &&
+		target.id == LogicalTypeId::VARCHAR)
+	{
+		/*
+		 * PostgreSQL prints floating point values as the shortest decimal that
+		 * reads back as the same value (and honours extra_float_digits).  Route
+		 * the cast through the type output function to get exactly that: the
+		 * native kernel printed %.15g, which silently changed every value that
+		 * needs 16-17 digits (0.1 + 0.2 became "0.3", 1e15 + 1 became "1e+15",
+		 * 1735689599.999999 became "1735689600").
+		 */
+		const bool is_real = (src.id == LogicalTypeId::REAL);
+		yaap::core::TypeRegistry scratch_reg;
+		BoundFunction bf = MakeHostScalarBinding(
+			is_real ? "float4out" : "float8out",
+			static_cast<uint32_t>(is_real ? F_FLOAT4OUT : F_FLOAT8OUT),
+			target.collation_tag,
+			TEXTOID,
+			-1,
+			target.collation_tag,
+			{src},
+			scratch_reg,
+			true);
+		return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+	}
 
 	NativeKernelId kid = NativeKernelId::kNone;
 	KernelBindData bind_data = KernelBindData::None();
@@ -310,6 +354,22 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	else
 	{
 		ret_bind = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg);
+		/*
+		 * A function returning an unconstrained NUMERIC keeps the wide (128-bit)
+		 * representation when it is fed a wide decimal: it may pass an infinite
+		 * argument through (round(EXTRACT(year FROM 'infinity'::timestamp), 2) is
+		 * Infinity in PostgreSQL), which the 64-bit bank cannot hold.
+		 */
+		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
+			ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
+		{
+			bool wide_arg = false;
+			for (const LogicalType &at : arg_types)
+				wide_arg = wide_arg || (at.id == LogicalTypeId::DECIMAL && at.precision > 18);
+			if (wide_arg)
+				ret_bind = TypeBinder::BindType(
+					NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
+		}
 	}
 
 	PgFuncBindingPayload payload{};
@@ -363,6 +423,46 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	return bf;
 }
 
+/*
+ * Result typmod for an EXTRACT() that the native kernels do not cover and that
+ * therefore runs as a host function: every unit of a timestamptz / timetz (the
+ * session time zone decides) and the units left to PostgreSQL for a date /
+ * timestamp (julian, isoyear, decade, century, millennium, microseconds,
+ * milliseconds).
+ *
+ * PostgreSQL reports EXTRACT() with six decimals for second and epoch, three
+ * for milliseconds, none for every other unit and for any unit of a date --
+ * except julian of a timestamp / timestamptz, which adds the time of day as a
+ * fraction of a day (PostgreSQL prints that division with 20 to 28 decimal
+ * places, the more the smaller the numerator).  It gets the largest scale a
+ * DECIMAL accepts, 18: a microsecond is 1.2e-11 of a day, so nothing of the
+ * input is lost, and only the places beyond the 18th decimal differ from
+ * PostgreSQL (12:00 rounded to whole days became the next day).  The monotonic units (year, epoch, julian, isoyear, decade, century, millennium)
+ * of an infinite input are numeric +/-Infinity.  The wide NUMERIC carries both;
+ * the default unconstrained NUMERIC(18,3) would print three decimals, round
+ * julian to them, and cannot hold an infinity.  Units that are not a constant
+ * keep the default.
+ */
+inline int32_t
+ExtractHostResultTypmod(uint32_t func_oid,
+						const std::vector<std::unique_ptr<yaap::Expression>> &children)
+{
+	int32_t scale = 0;
+	if (static_cast<Oid>(func_oid) != F_EXTRACT_TEXT_DATE && children.size() == 2 && children[0] &&
+		children[0]->type == yaap::ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *unit = static_cast<const yaap::BoundConstantExpression *>(children[0].get());
+		if (!unit->IsNull())
+		{
+			const std::string u = ToLowerAscii(unit->Text());
+			scale = (u == "julian") ? 18
+				: ((u == "second" || u == "seconds" || u == "epoch") ? 6
+				   : ((u == "millisecond" || u == "milliseconds") ? 3 : 0));
+		}
+	}
+	return PgMakeNumericTypmod(38, scale);
+}
+
 std::unique_ptr<yaap::Expression>
 FunctionBinder::BindFuncExpr(uint32_t func_oid,
 							 uint32_t result_type_oid,
@@ -372,6 +472,9 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 							 std::vector<std::unique_ptr<yaap::Expression>> children,
 							 TypeRegistry &reg)
 {
+	/* Result typmod used when the call falls through to the host adapter. */
+	int32_t host_result_typmod = result_typmod;
+
 	/* Check table-driven native binary ops & comparisons first. */
 	switch (static_cast<Oid>(func_oid))
 	{
@@ -653,6 +756,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
 				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
 			}
+			if (static_cast<Oid>(func_oid) == F_EXTRACT_TEXT_DATE)
+				host_result_typmod = ExtractHostResultTypmod(func_oid, children);
 			break;
 		}
 		case F_EXTRACT_TEXT_TIMESTAMP:
@@ -668,11 +773,17 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				std::vector<std::unique_ptr<yaap::Expression>> unary;
 				unary.push_back(std::move(children[1]));
 				const bool is_part = (static_cast<Oid>(func_oid) == F_DATE_PART_TEXT_TIMESTAMP);
+				/* PostgreSQL reports second and epoch with the microsecond fraction
+				 * (EXTRACT returns numeric with six decimals); every other field is a
+				 * whole number. */
+				const bool fractional = (field == DatetimeField::SECOND || field == DatetimeField::EPOCH);
 				auto res = MakeNativeCall(
 					"extract_ts", NativeKernelId::kExtractTimestampField, std::move(unary),
-					LogicalType::Decimal(38, 0), KernelBindData::Datetime(field));
+					LogicalType::Decimal(38, fractional ? 6 : 0), KernelBindData::Datetime(field));
 				return is_part ? CastChildTo(std::move(res), LogicalType::Double()) : std::move(res);
 			}
+			if (static_cast<Oid>(func_oid) == F_EXTRACT_TEXT_TIMESTAMP)
+				host_result_typmod = ExtractHostResultTypmod(func_oid, children);
 			break;
 		}
 		case F_DATE_TRUNC_TEXT_TIMESTAMP:
@@ -692,6 +803,26 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			}
 			break;
 		}
+
+		/* EXTRACT() from timestamptz / timetz runs as a host function (it depends
+		 * on the session time zone).  PostgreSQL reports it with a fixed number
+		 * of decimals -- six for second and epoch, three for milliseconds, none
+		 * for every other unit -- and as numeric +/-Infinity for the monotonic
+		 * units of an infinite input; the wide NUMERIC with that scale carries both. */
+		/* EXTRACT() that the native kernels do not cover -- every unit of a
+		 * timestamptz / timetz (they depend on the session time zone), and the
+		 * units the date / timestamp kernels leave to PostgreSQL (julian, isoyear,
+		 * decade, century, millennium, microseconds, milliseconds) -- runs as a
+		 * host function.  PostgreSQL reports it with a fixed number of decimals
+		 * -- six for second and epoch, three for milliseconds, none for every
+		 * other unit and for any unit of a date -- and as numeric +/-Infinity for
+		 * the monotonic units of an infinite input; the wide NUMERIC with that
+		 * scale carries both. */
+		case F_EXTRACT_TEXT_TIMESTAMPTZ:
+		case F_EXTRACT_TEXT_TIMETZ:
+		case F_EXTRACT_TEXT_INTERVAL:
+			host_result_typmod = ExtractHostResultTypmod(func_oid, children);
+			break;
 
 		/* Collation-guarded string comparisons */
 		case F_TEXTEQ:
@@ -777,6 +908,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				NativeKernelId kid = NativeKernelId::kStrLike;
 				const char *nm = "like";
 				const Oid foid = static_cast<Oid>(func_oid);
+				bool case_insensitive = false;
 				if (foid == F_TEXTNLIKE || foid == F_BPCHARNLIKE || foid == F_NAMENLIKE)
 				{
 					kid = NativeKernelId::kStrNotLike;
@@ -786,13 +918,17 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				{
 					kid = NativeKernelId::kStrILike;
 					nm = "ilike";
+					case_insensitive = true;
 				}
 				else if (foid == F_TEXTICNLIKE || foid == F_BPCHARICNLIKE || foid == F_NAMEICNLIKE)
 				{
 					kid = NativeKernelId::kStrNotILike;
 					nm = "not_ilike";
+					case_insensitive = true;
 				}
-				return MakeNativeCall(nm, kid, std::move(children), LogicalType::Boolean());
+				/* ILIKE folds case with the collation's ctype; the kernel only folds ASCII. */
+				if (!case_insensitive || IsAsciiCaseCollation(input_collid))
+					return MakeNativeCall(nm, kid, std::move(children), LogicalType::Boolean());
 			}
 			break;
 		case F_SUBSTR_TEXT_INT4:
@@ -845,7 +981,9 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			break;
 		case F_LOWER_TEXT:
 		case F_UPPER_TEXT:
-			if (children.size() == 1 && IsCCollation(input_collid))
+			/* lower_ascii/upper_ascii are only PostgreSQL's answer for a C ctype
+			 * (pg_c_utf8 sorts like C but does not fold case like C). */
+			if (children.size() == 1 && IsAsciiCaseCollation(input_collid))
 			{
 				const bool is_lower = (static_cast<Oid>(func_oid) == F_LOWER_TEXT);
 				return MakeNativeCall(
@@ -933,8 +1071,12 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	}
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
 	BoundFunction bf = MakeHostScalarBinding(
-		fname, func_oid, input_collid, result_type_oid, result_typmod, result_collid, arg_types, reg);
-	const LogicalType ret_lt = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type;
+		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid, arg_types, reg);
+	/* The binding's own result type: MakeHostScalarBinding may have widened an
+	 * unconstrained NUMERIC result to the 128-bit bank. */
+	const LogicalType ret_lt = bf.signature.return_type.IsValid()
+		? bf.signature.return_type
+		: TypeBinder::BindType(result_type_oid, host_result_typmod, result_collid, reg).logical_type;
 	auto expr = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), ret_lt);
 	expr->children = std::move(children);
 	return expr;

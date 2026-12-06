@@ -76,6 +76,13 @@ struct PipelineSharedControl
 	pg_atomic_uint32 jit_compiled_count;
 	pg_atomic_uint32 jit_cache_hit_count;
 	pg_atomic_uint32 generic_deform_count;
+	/*
+	 * Set (once) by whichever process of the query first decodes or computes a
+	 * special NUMERIC value (-Infinity / Infinity / NaN); see
+	 * yaap::core::decimal_special.  While it is 0 the DECIMAL kernels skip
+	 * their special-value paths.
+	 */
+	pg_atomic_uint32 decimal_special_seen;
 
 	/*
 	 * Optional per-query Execution Trace storage (Layer 1).
@@ -98,6 +105,16 @@ struct PipelineSharedControl
 	/* Query-scoped spill namespace; initialized by the leader in DSM. */
 	SharedFileSet    spill_fileset;
 };
+
+/*
+ * The query's "a special NUMERIC value was produced" word for
+ * yaap::core::decimal_special::Attach(); nullptr detaches a thread.
+ */
+inline uint32_t *
+DecimalSpecialSharedFlag(PipelineSharedControl *control) noexcept
+{
+	return control != nullptr ? const_cast<uint32_t *>(&control->decimal_special_seen.value) : nullptr;
+}
 
 /* Scheduler-owned event state. The elected worker is the only writer of the
  * graph, phase progress and backlog. Execution workers release atomic task

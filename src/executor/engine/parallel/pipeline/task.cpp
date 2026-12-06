@@ -254,6 +254,8 @@ PipelineRunTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
+	/* This thread reports and reads the query's special NUMERIC values. */
+	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 
 	if (sub_kind_ == RunSubKind::OP_PREPARE)
@@ -472,6 +474,7 @@ PipelineCombineTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
+	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
 	if (shared.global_sink == nullptr)
@@ -495,6 +498,7 @@ PipelineFinalizeTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
+	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	/* COMBINE may have replaced shared storage; refresh the cached sink view
 	 * after its publication barrier before invoking Finalize/FinalizePartition. */

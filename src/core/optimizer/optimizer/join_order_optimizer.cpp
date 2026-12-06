@@ -757,6 +757,18 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
                 condition.right_relation_mask = rrel;
             }
         }
+        /* A predicate whose two inputs cannot be separated (e.g. `a.x + b.y > 20`,
+         * `a.s LIKE b.s`) cannot become a join-graph edge: no plan can be built
+         * from it and the whole optimization would fail.  For INNER joins and
+         * WHERE predicates it is equivalent to keep it as a residual filter that
+         * is re-applied above the rebuilt join tree. */
+        if (condition.left_relation_mask == 0 || condition.right_relation_mask == 0 ||
+            (condition.left_relation_mask & condition.right_relation_mask) != 0) {
+            if (condition.join_type == JOIN_INNER) {
+                residual_filters.push_back(std::move(condition.expression));
+                continue;
+            }
+        }
 		join_conditions.push_back(
 			{std::move(condition.expression),
              condition.relation_mask,
@@ -771,7 +783,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
 
     auto components = FindJoinComponents(relations, join_conditions);
     if (components.empty()) {
-        return nullptr;
+        throw UnsupportedQueryException("Unsupported query shape: join-order component extraction failed");
     }
 
     if (OptimizerTraceEnabled()) {
@@ -783,7 +795,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
     for (auto component_mask : components) {
 		auto component_plan = OptimizeJoinSubset(component_mask, relations, join_conditions);
         if (!component_plan) {
-            return nullptr;
+            throw UnsupportedQueryException("Unsupported query shape: join-order plan enumeration failed");
         }
         component_plans.push_back(std::move(component_plan));
     }

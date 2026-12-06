@@ -90,6 +90,29 @@ pg_yaap_unregister_state(QueryDesc *queryDesc)
 	hash_search(state_table, &queryDesc, HASH_REMOVE, NULL);
 }
 
+typedef struct StateCleanupCallback
+{
+	MemoryContextCallback cb;
+	QueryDesc  *queryDesc;
+	PgYaapQueryState *state;
+} StateCleanupCallback;
+
+static void
+pg_yaap_state_context_cleanup(void *arg)
+{
+	StateCleanupCallback *cleanup = (StateCleanupCallback *) arg;
+	QueryDesc  *queryDesc = cleanup->queryDesc;
+	PgYaapQueryState *state = cleanup->state;
+
+	cleanup->queryDesc = NULL;
+	cleanup->state = NULL;
+	if (state == NULL)
+		return;
+	if (queryDesc != NULL && pg_yaap_lookup_state(queryDesc) == state)
+		pg_yaap_unregister_state(queryDesc);
+	pg_yaap_delete_plan(state);
+}
+
 void
 pg_yaap_close_query_state(PgYaapQueryState *state)
 {
@@ -109,16 +132,29 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 
 	if (optimizer_bundle != NULL)
 	{
+		MemoryContext parent_cxt;
+		StateCleanupCallback *cleanup;
+
 		if (!pg_yaap_optimizer_bundle_has_tupdesc(queryDesc->plannedstmt))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: query state admission rejected because optimizer bundle has no output tuple descriptor");
 			return NULL;
 		}
-		state = (PgYaapQueryState *) palloc0(sizeof(PgYaapQueryState));
-		state->context = AllocSetContextCreate(CurrentMemoryContext,
+		parent_cxt = (queryDesc->estate != NULL && queryDesc->estate->es_query_cxt != NULL)
+			? queryDesc->estate->es_query_cxt
+			: CurrentMemoryContext;
+		state = (PgYaapQueryState *) MemoryContextAllocZero(parent_cxt, sizeof(PgYaapQueryState));
+		state->context = AllocSetContextCreate(parent_cxt,
 											   "pg_yaap query context",
 											   ALLOCSET_DEFAULT_SIZES);
+		cleanup = (StateCleanupCallback *) MemoryContextAllocZero(state->context,
+																  sizeof(StateCleanupCallback));
+		cleanup->cb.func = pg_yaap_state_context_cleanup;
+		cleanup->cb.arg = cleanup;
+		cleanup->queryDesc = queryDesc;
+		cleanup->state = state;
+		MemoryContextRegisterResetCallback(state->context, &cleanup->cb);
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
 				 "pg_yaap: query state admitted via optimizer bundle (context=%p)",

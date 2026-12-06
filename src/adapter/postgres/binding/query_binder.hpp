@@ -85,6 +85,9 @@ private:
 	yaap::core::TypeRegistry &type_registry_;
 	QueryBinder *parent_ = nullptr;
 	::List *rtable_ = nullptr;
+	/* rteperminfos of the query rtable_ belongs to: RTEPermissionInfo.selectedCols tells which
+	 * relation columns the parse tree references. */
+	::List *rteperminfos_ = nullptr;
 	std::vector<std::vector<::CommonTableExpr *>> cte_scopes_;
 	std::vector<::Node *> case_test_arg_stack_;
 	size_t next_table_index_ = 0;

@@ -24,6 +24,25 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 		program_.last_att_index < 0 || program_.last_att_index >= desc_->natts)
 		return;
 
+	/*
+	 * Numeric targets decode straight into the column's declared scale.  The
+	 * attribute's own typmod is -1 for domain columns, so peel it here once
+	 * (see PgEffectiveAttTypmod) instead of consulting the raw atttypmod per
+	 * row, which decoded domain-over-NUMERIC(p,s) at the default scale.
+	 */
+	for (int i = 0; i < program_.ntargets; ++i)
+	{
+		const DeformTarget &t = program_.targets[i];
+		if (t.decode_kind != yaap::adapter::postgres::PgDeformKind::kNumeric &&
+			t.decode_kind != yaap::adapter::postgres::PgDeformKind::kNumeric128)
+			continue;
+		Form_pg_attribute att = TupleDescAttr(desc_, t.att_index);
+		const int32_t typmod =
+			yaap::adapter::postgres::PgEffectiveAttTypmod(att->atttypid, att->atttypmod);
+		target_num_prec_[i] = GetNumericPrecisionFromTypmod(typmod);
+		target_num_scale_[i] = GetNumericScaleFromTypmod(typmod);
+	}
+
 	uint32 off = 0;
 	int next_t = 0;
 	bool fixed = true;
@@ -48,6 +67,16 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 
 namespace {
 
+/* Set by the decoders of this thread for -Infinity / Infinity / NaN; taken by
+ * NoteDeformDecimalSpecial right after the deform call. */
+thread_local bool tls_deform_decimal_special = false;
+
+inline void
+DeformDecimalSpecialSeen() noexcept
+{
+	tls_deform_decimal_special = true;
+}
+
 static inline bool
 TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 									   const struct varlena *detoasted,
@@ -69,7 +98,62 @@ TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 	return ok;
 }
 
+/* The special value of a NUMERIC datum as the code of its DECIMAL bank. */
+inline int64_t
+DeformSpecial64(const struct varlena *num) noexcept
+{
+	using yaap::core::kDecimal64Infinity;
+	using yaap::core::kDecimal64NegInfinity;
+	using yaap::core::kDecimal64NaN;
+	DeformDecimalSpecialSeen();
+	const int sign = yaap::adapter::postgres::PgNumericInfinitySign(num);
+	return (sign > 0) ? kDecimal64Infinity : (sign < 0) ? kDecimal64NegInfinity : kDecimal64NaN;
+}
+
+inline NumericWideInt
+DeformSpecialWide(const struct varlena *num) noexcept
+{
+	DeformDecimalSpecialSeen();
+	const int sign = yaap::adapter::postgres::PgNumericInfinitySign(num);
+	return (sign > 0) ? yaap::core::kDecimalInfinity
+					  : (sign < 0) ? yaap::core::kDecimalNegInfinity : yaap::core::kDecimalNaN;
+}
+
 }  // namespace
+
+void
+ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
+                          const DeformProgram &first,
+                          const DeformProgram &second)
+{
+	for (const DeformProgram *program : {&first, &second})
+	{
+		for (int i = 0; i < program->ntargets; ++i)
+		{
+			const DeformTarget &t = program->targets[i];
+			if (t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric ||
+				t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric128)
+				chunk.clear_dec_special_bit(t.chunk_slot);
+		}
+	}
+	tls_deform_decimal_special = false;
+}
+
+void
+NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgram &program)
+{
+	if (!tls_deform_decimal_special)
+		return;
+	tls_deform_decimal_special = false;
+	for (int i = 0; i < program.ntargets; ++i)
+	{
+		const DeformTarget &t = program.targets[i];
+		if (t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric ||
+			t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric128)
+			chunk.set_dec_may_have_special(t.chunk_slot);
+	}
+	yaap::core::decimal_special::Note();
+}
 
 void
 DecodeNumeric64ToSlot(const char *attptr,
@@ -87,20 +171,24 @@ DecodeNumeric64ToSlot(const char *attptr,
 		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
 	} guard{raw_vl, detoasted};
 
-	if (VolVecNumericIsSpecial(detoasted))
-		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						errmsg("pg_yaap: NaN/Infinity numeric value is not supported")));
-
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
+	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
 	if (TryFastNumericToScaledInt64(unpacked_datum, target_scale, dst_i64))
 		return;
+
+	if (yaap::adapter::postgres::PgNumericIsSpecial(detoasted))
+	{
+		*dst_i64 = DeformSpecial64(detoasted);
+		return;
+	}
 
 	NumericWideInt wide_val = 0;
 	if (!TryDecodeNumericWideWithRoundFallback(unpacked_datum, detoasted, raw_vl, target_scale, wide_val))
 		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 						errmsg("pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale)));
 
-	if (!WideIntFitsInt64(wide_val))
+	if (!WideIntFitsInt64(wide_val) ||
+		!yaap::core::Decimal64IsFinite(static_cast<int64_t>(WideIntLow64(wide_val))))
 	{
 		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 						errmsg("pg_yaap: numeric value out of range for DECIMAL(%d,%d)",
@@ -125,15 +213,18 @@ DecodeNumeric128ToSlot(const char *attptr,
 		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
 	} guard{raw_vl, detoasted};
 
-	if (VolVecNumericIsSpecial(detoasted))
-		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						errmsg("pg_yaap: NaN/Infinity numeric value is not supported")));
-
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
+	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
 	int64_t scaled = 0;
 	if (TryFastNumericToScaledInt64(unpacked_datum, target_scale, &scaled))
 	{
 		*dst_i128 = WideIntFromInt64(scaled);
+		return;
+	}
+
+	if (yaap::adapter::postgres::PgNumericIsSpecial(detoasted))
+	{
+		*dst_i128 = DeformSpecialWide(detoasted);
 		return;
 	}
 
@@ -150,6 +241,8 @@ DecodeDeformTarget(TupleDesc desc,
                    int attnum,
                    const char *attptr,
                    uint32 row_idx,
+                   int32_t num_prec,
+                   int32_t num_scale,
                    const DeformBindings &bindings)
 {
 	using yaap::adapter::postgres::PgDeformKind;
@@ -207,21 +300,19 @@ DecodeDeformTarget(TupleDesc desc,
 
 		case PgDeformKind::kNumeric:
 		{
-			const int32 atttypmod = TupleDescAttr(desc, attnum)->atttypmod;
 			DecodeNumeric64ToSlot(
 				attptr,
-				GetNumericPrecisionFromTypmod(atttypmod),
-				GetNumericScaleFromTypmod(atttypmod),
+				num_prec,
+				num_scale,
 				&((int64_t *) bindings.columns_data[t.dst_col])[row_idx]);
 			break;
 		}
 
 		case PgDeformKind::kNumeric128:
 		{
-			const int32 atttypmod = TupleDescAttr(desc, attnum)->atttypmod;
 			DecodeNumeric128ToSlot(
 				attptr,
-				GetNumericScaleFromTypmod(atttypmod),
+				num_scale,
 				&((NumericWideInt *) bindings.columns_data[t.dst_col])[row_idx]);
 			break;
 		}
@@ -313,7 +404,8 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 		for (int i = 0; i < program_.ntargets; ++i)
 		{
 			const DeformTarget &t = program_.targets[i];
-			DecodeDeformTarget(desc_, t, t.att_index, tp + target_cacheoff_[i], row_idx, bindings);
+			DecodeDeformTarget(desc_, t, t.att_index, tp + target_cacheoff_[i], row_idx,
+							   target_num_prec_[i], target_num_scale_[i], bindings);
 		}
 		return;
 	}
@@ -350,7 +442,9 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 			   program_.targets[next_target].att_index == attnum)
 		{
 			const DeformTarget &t = program_.targets[next_target];
-			DecodeDeformTarget(desc_, t, attnum, attptr, row_idx, bindings);
+			DecodeDeformTarget(desc_, t, attnum, attptr, row_idx,
+							   target_num_prec_[next_target], target_num_scale_[next_target],
+							   bindings);
 			next_target++;
 		}
 
@@ -365,7 +459,32 @@ DataChunkDeformer::deform_tuple_header(HeapTupleHeader tuphdr,
 	while (next_target < program_.ntargets)
 	{
 		const DeformTarget &t = program_.targets[next_target];
-		bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
+		CompactAttribute *att = TupleDescCompactAttr(desc_, t.att_index);
+		bool isnull = true;
+		Datum missing = (Datum) 0;
+		if (att->atthasmissing)
+			missing = getmissingattr(desc_, t.att_index + 1, &isnull);
+		if (isnull)
+		{
+			bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
+		}
+		else
+		{
+			alignas(8) char byval_buf[sizeof(Datum)] = {0};
+			const char *attptr;
+			if (att->attbyval)
+			{
+				store_att_byval(byval_buf, missing, att->attlen);
+				attptr = byval_buf;
+			}
+			else
+			{
+				attptr = reinterpret_cast<const char *>(DatumGetPointer(missing));
+			}
+			DecodeDeformTarget(desc_, t, t.att_index, attptr, row_idx,
+							   target_num_prec_[next_target], target_num_scale_[next_target],
+							   bindings);
+		}
 		next_target++;
 	}
 }

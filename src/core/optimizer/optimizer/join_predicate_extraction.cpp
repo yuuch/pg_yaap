@@ -181,17 +181,30 @@ std::unique_ptr<LogicalOperator> JoinPredicateExtraction::ExtractFromFilter(std:
     }
     SplitConjunctionList(filter->expressions);
 
-    for (auto& expression : filter->expressions) {
-        if (IsEquiJoinPredicate(expression.get(), left_tables, right_tables)) {
-            join_conditions.push_back(std::move(expression));
+    // Classify before moving anything.  When no equi-join condition can be
+    // extracted the original filter is kept as-is; moving the predicates first
+    // would hand back a filter whose expressions are all moved-from (i.e. a
+    // cross product with its WHERE clause silently dropped).
+    std::vector<size_t> join_condition_indices;
+    std::vector<size_t> remaining_filter_indices;
+    for (size_t idx = 0; idx < filter->expressions.size(); ++idx) {
+        if (IsEquiJoinPredicate(filter->expressions[idx].get(), left_tables, right_tables)) {
+            join_condition_indices.push_back(idx);
         } else {
-            remaining_filters.push_back(std::move(expression));
+            remaining_filter_indices.push_back(idx);
         }
     }
 
-    if (join_conditions.empty()) {
+    if (join_condition_indices.empty()) {
         filter_plan->children[0] = std::move(cross_product);
         return filter_plan;
+    }
+
+    for (size_t idx : join_condition_indices) {
+        join_conditions.push_back(std::move(filter->expressions[idx]));
+    }
+    for (size_t idx : remaining_filter_indices) {
+        remaining_filters.push_back(std::move(filter->expressions[idx]));
     }
 
     auto join = std::make_unique<LogicalComparisonJoin>(0);

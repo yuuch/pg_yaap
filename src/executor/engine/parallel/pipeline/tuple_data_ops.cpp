@@ -137,6 +137,37 @@ ReadWide128At(const uint8_t *row_ptr, uint16_t offset)
 	return value;
 }
 
+/* One input for the count word of a SUM / AVG state: a finite one is counted,
+ * a special one only sets its flag. */
+static inline void
+AddDecimalSumCountAt(uint8_t *row_ptr, uint16_t offset, int64_t add_count, int64_t add_flags) noexcept
+{
+	int64_t word = ReadInt64At(row_ptr, offset);
+	word = ((word & kDecSumCountMask) + add_count) | (word & kDecSumFlags) | add_flags;
+	std::memcpy(row_ptr + offset, &word, sizeof(word));
+}
+
+/* Another state's count word merged into this one. */
+static inline void
+MergeDecimalSumCountAt(uint8_t *row_ptr, uint16_t offset, int64_t src_word) noexcept
+{
+	int64_t word = ReadInt64At(row_ptr, offset);
+	word = ((word & kDecSumCountMask) + (src_word & kDecSumCountMask)) |
+		   (word & kDecSumFlags) | (src_word & kDecSumFlags);
+	std::memcpy(row_ptr + offset, &word, sizeof(word));
+}
+
+/* STDDEV_SAMP saw a special NUMERIC value: PostgreSQL's result is NaN. */
+static inline void
+MarkStddevSpecialAgg(uint8_t *row_ptr, uint16_t offset) noexcept
+{
+	int64_t count = ReadInt64At(row_ptr, offset);
+	count += 1;
+	double m2 = std::numeric_limits<double>::quiet_NaN();
+	std::memcpy(row_ptr + offset, &count, sizeof(count));
+	std::memcpy(row_ptr + offset + 16, &m2, sizeof(m2));
+}
+
 static inline uint64_t
 HashWideIntValue(NumericWideInt value)
 {
@@ -214,6 +245,21 @@ ReadChunkWideInt(const PipelineChunk &chunk,
 	return WideIntFromInt64(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
 }
 
+/*
+ * A SUM / AVG / STDDEV input read in the 128-bit bank: a DECIMAL of the 64-bit
+ * bank keeps -Infinity / Infinity / NaN instead of becoming a huge number.
+ */
+static inline NumericWideInt
+ReadChunkDecimal(const PipelineChunk &chunk,
+                 uint16_t slot,
+                 uint16_t row_idx,
+                 yaap::core::PhysicalType phys) noexcept
+{
+	if (yaap::core::CanonicalBankType(phys) == yaap::core::PhysicalType::INT128)
+		return chunk.get_int128(static_cast<uint8_t>(slot), row_idx);
+	return yaap::core::DecimalWiden(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
+}
+
 static inline void
 WriteChunkFromSignedInt64(PipelineChunk &chunk,
                            uint16_t slot,
@@ -278,8 +324,13 @@ TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 }
 
 static inline void
-UpdateStddevSampAgg(uint8_t *row_ptr, uint16_t offset, double x)
+UpdateStddevSampAgg(uint8_t *row_ptr, uint16_t offset, double x, bool special = false)
 {
+	if (special)
+	{
+		MarkStddevSpecialAgg(row_ptr, offset);
+		return;
+	}
 	int64_t count = 0;
 	double mean = 0.0;
 	double m2 = 0.0;
@@ -1021,24 +1072,31 @@ Scatter(const TupleDataLayout *layout,
 			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
 			std::memcpy(row_ptr + agg.offset + 8, &cnt, sizeof(cnt));
 		}
-		else if (agg.kind == TdcAggKind::SUM_NUMERIC)
+		else if (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC)
 		{
-			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_int128(agg_chunk_base + a, row_idx);
-			const int64_t cnt = is_null ? 0 : 1;
+			/* A special value is the state's flag, as if it had been summed. */
+			NumericWideInt v = WideIntFromInt64(0);
+			int64_t word = 0;
+			if (!is_null)
+			{
+				v = chunk.get_int128(agg_chunk_base + a, row_idx);
+				const int64_t flag = DecimalSumFlagOf(v);
+				if (flag != 0)
+					v = WideIntFromInt64(0);
+				word = 1 | flag;
+			}
 			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
-			std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(cnt));
-		}
-		else if (agg.kind == TdcAggKind::AVG_NUMERIC)
-		{
-			const NumericWideInt v = is_null ? WideIntFromInt64(0) : chunk.get_int128(agg_chunk_base + a, row_idx);
-			const int64_t cnt = is_null ? 0 : 1;
-			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
-			std::memcpy(row_ptr + agg.offset + 16, &cnt, sizeof(cnt));
+			std::memcpy(row_ptr + agg.offset + 16, &word, sizeof(word));
 		}
 		else if (agg.kind == TdcAggKind::STDDEV_SAMP)
 		{
 			const int64_t cnt = is_null ? 0 : 1;
-			const double mean = is_null ? 0.0 : static_cast<double>(chunk.get_int128(agg_chunk_base + a, row_idx));
+			NumericWideInt raw = WideIntFromInt64(0);
+			if (!is_null)
+				raw = chunk.get_int128(agg_chunk_base + a, row_idx);
+			const double mean = (is_null || !yaap::core::IsDecimalSpecial(raw))
+				? static_cast<double>(raw)
+				: std::numeric_limits<double>::quiet_NaN();
 			const double m2 = 0.0;
 			std::memcpy(row_ptr + agg.offset, &cnt, sizeof(cnt));
 			std::memcpy(row_ptr + agg.offset + 8, &mean, sizeof(mean));
@@ -1222,10 +1280,19 @@ GatherImpl(const TupleDataLayout *layout,
 		}
 		if (agg.kind == TdcAggKind::SUM_NUMERIC)
 		{
-			const NumericWideInt sum = ReadWide128At(row_ptr, agg.offset);
+			NumericWideInt sum = ReadWide128At(row_ptr, agg.offset);
 			const int64_t count = ReadInt64At(row_ptr, agg.offset + 16);
 			if (count != 0)
 			{
+				if (DecimalSumHasSpecial(count))
+				{
+					sum = DecimalSumSpecialResult(count);
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					sum = DecimalSumFiniteResult(sum);
+				}
 				chunk.int128_columns[out_col][row_idx] = sum;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -1242,9 +1309,16 @@ GatherImpl(const TupleDataLayout *layout,
 			const int64_t count = ReadInt64At(row_ptr, agg.offset + 16);
 			if (count != 0)
 			{
-				const NumericWideInt scale = WideIntFromInt64(kAvgNumericScaleFactor);
-				const NumericWideInt cnt = WideIntFromInt64(count);
-				const NumericWideInt widened = (sum / cnt) * scale + ((sum % cnt) * scale) / cnt;
+				NumericWideInt widened = WideIntFromInt64(0);
+				if (DecimalSumHasSpecial(count))
+				{
+					widened = DecimalSumSpecialResult(count);
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					widened = DecimalSumAverage(sum, DecimalSumCount(count), kAvgNumericScaleFactor);
+				}
 				chunk.int128_columns[out_col][row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -1263,10 +1337,20 @@ GatherImpl(const TupleDataLayout *layout,
 			std::memcpy(&m2, row_ptr + agg.offset + 16, sizeof(m2));
 			if (count >= 2)
 			{
-				const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
-				const double stddev = std::sqrt(var);
-				const double scaled_val = stddev * static_cast<double>(kAvgNumericScaleFactor);
-				const NumericWideInt widened = static_cast<NumericWideInt>(scaled_val + 0.5);
+				NumericWideInt widened = WideIntFromInt64(0);
+				if (std::isnan(m2))
+				{
+					/* A special input: PostgreSQL's stddev is NaN. */
+					widened = yaap::core::kDecimalNaN;
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
+					const double stddev = std::sqrt(var);
+					const double scaled_val = stddev * static_cast<double>(kAvgNumericScaleFactor);
+					widened = static_cast<NumericWideInt>(scaled_val + 0.5);
+				}
 				chunk.int128_columns[out_col][row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -1282,7 +1366,10 @@ GatherImpl(const TupleDataLayout *layout,
 			const int64_t has_val = ReadInt64At(row_ptr, agg.offset + 16);
 			if (has_val != 0)
 			{
-				chunk.int128_columns[out_col][row_idx] = ReadWide128At(row_ptr, agg.offset);
+				const NumericWideInt v = ReadWide128At(row_ptr, agg.offset);
+				chunk.int128_columns[out_col][row_idx] = v;
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
@@ -1333,6 +1420,8 @@ GatherImpl(const TupleDataLayout *layout,
 			else
 			{
 				chunk.int64_columns[out_col][row_idx] = v;
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -1348,6 +1437,8 @@ GatherImpl(const TupleDataLayout *layout,
 			else
 			{
 				chunk.int64_columns[out_col][row_idx] = v;
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -3105,6 +3196,122 @@ MatchGroupRow(const TupleDataLayout *layout,
 	return true;
 }
 
+/*
+ * One aggregate, one input row.  Its SUM / AVG / STDDEV cases are for finite
+ * inputs; a chunk that may hold a special NUMERIC value in one of them goes
+ * through UpdateAggregatesSpecial.
+ *
+ * always_inline: the switch has to stand inside the row loops of UpdateAggregates
+ * and its callers, where the compiler hoists it out of the loop (the aggregate
+ * kind does not change per row).  Left to its own judgement the compiler kept
+ * it as one call per aggregate per row, which cost up to 6% in grouped
+ * aggregates.
+ */
+static inline __attribute__((always_inline)) void
+UpdateOneAggregate(const TdcAggregateDesc &agg,
+                   uint8_t *row_ptr,
+                   const PipelineChunk &chunk,
+                   uint16_t row_idx,
+                   TupleDataCollection *tdc)
+{
+	switch (agg.kind)
+	{
+	case TdcAggKind::SUM_INT64:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		AddInt64At(row_ptr,
+		           agg.offset,
+		           ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys));
+		AddInt64At(row_ptr, agg.offset + 8, 1);
+		break;
+	case TdcAggKind::SUM_NUMERIC:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		AddWide128At(row_ptr,
+		             agg.offset,
+		             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
+		AddInt64At(row_ptr, agg.offset + 16, 1);
+		break;
+	case TdcAggKind::COUNT_STAR:
+		AddInt64At(row_ptr, agg.offset, 1);
+		break;
+	case TdcAggKind::COUNT_NONNULL:
+	case TdcAggKind::COUNT_DISTINCT_NONNULL:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (!chunk.is_null(agg.src_col_idx, row_idx))
+			AddInt64At(row_ptr, agg.offset, 1);
+		break;
+	case TdcAggKind::AVG_NUMERIC:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		AddWide128At(row_ptr,
+		             agg.offset,
+		             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
+		AddInt64At(row_ptr, agg.offset + 16, 1);
+		break;
+	case TdcAggKind::STDDEV_SAMP:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		UpdateStddevSampAgg(row_ptr,
+		                    agg.offset,
+		                    static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
+		break;
+	case TdcAggKind::MIN_INT64:
+	case TdcAggKind::MIN_NUMERIC:
+	{
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
+		const int64_t current = ReadInt64At(row_ptr, agg.offset);
+		if (current == INT64_MAX || value < current)
+			std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
+		break;
+	}
+	case TdcAggKind::MAX_INT64:
+	case TdcAggKind::MAX_NUMERIC:
+	{
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
+		const int64_t current = ReadInt64At(row_ptr, agg.offset);
+		if (current == INT64_MIN || value > current)
+			std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
+		break;
+	}
+	case TdcAggKind::MIN_INT128:
+	case TdcAggKind::MAX_INT128:
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		UpdateWideMinMaxAgg(
+			row_ptr, agg.offset,
+			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys),
+			agg.kind == TdcAggKind::MAX_INT128);
+		break;
+	case TdcAggKind::MIN_STRING:
+	case TdcAggKind::MAX_STRING:
+	{
+		Assert(agg.src_col_idx < kDataChunkMaxSlots);
+		if (chunk.is_null(agg.src_col_idx, row_idx))
+			break;
+		const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
+		const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
+		UpdateStringMinMaxAgg(tdc, row_ptr, agg.offset, cand_ptr, cand_ref.len,
+			agg.kind == TdcAggKind::MAX_STRING);
+		break;
+	}
+	case TdcAggKind::GENERIC_CALLBACK:
+		UpdateGenericCallbackAgg(agg, row_ptr, chunk, row_idx);
+		break;
+	}
+}
+
 void
 UpdateAggregates(const TupleDataLayout *layout,
                  uint8_t *row_ptr,
@@ -3116,106 +3323,88 @@ UpdateAggregates(const TupleDataLayout *layout,
 	Assert(row_idx < chunk.count);
 
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+		UpdateOneAggregate(layout->aggregates[a], row_ptr, chunk, row_idx, tdc);
+}
+
+bool
+DecimalAggInputMayHaveSpecial(const TupleDataLayout *layout, const PipelineChunk &chunk) noexcept
+{
+	if (!yaap::core::decimal_special::Seen())
+		return false;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		const TdcAggregateDesc &agg = layout->aggregates[a];
-
-		switch (agg.kind)
-		{
-		case TdcAggKind::SUM_INT64:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			AddInt64At(row_ptr,
-			           agg.offset,
-			           ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys));
-			AddInt64At(row_ptr, agg.offset + 8, 1);
-			break;
-		case TdcAggKind::SUM_NUMERIC:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			AddWide128At(row_ptr,
-			             agg.offset,
-			             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
-			AddInt64At(row_ptr, agg.offset + 16, 1);
-			break;
-		case TdcAggKind::COUNT_STAR:
-			AddInt64At(row_ptr, agg.offset, 1);
-			break;
-		case TdcAggKind::COUNT_NONNULL:
-		case TdcAggKind::COUNT_DISTINCT_NONNULL:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (!chunk.is_null(agg.src_col_idx, row_idx))
-				AddInt64At(row_ptr, agg.offset, 1);
-			break;
-		case TdcAggKind::AVG_NUMERIC:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			AddWide128At(row_ptr,
-			             agg.offset,
-			             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
-			AddInt64At(row_ptr, agg.offset + 16, 1);
-			break;
-		case TdcAggKind::STDDEV_SAMP:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			UpdateStddevSampAgg(row_ptr,
-			                    agg.offset,
-			                    static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
-			break;
-		case TdcAggKind::MIN_INT64:
-		case TdcAggKind::MIN_NUMERIC:
-		{
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-			const int64_t current = ReadInt64At(row_ptr, agg.offset);
-			if (current == INT64_MAX || value < current)
-				std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
-			break;
-		}
-		case TdcAggKind::MAX_INT64:
-		case TdcAggKind::MAX_NUMERIC:
-		{
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-			const int64_t current = ReadInt64At(row_ptr, agg.offset);
-			if (current == INT64_MIN || value > current)
-				std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
-			break;
-		}
-		case TdcAggKind::MIN_INT128:
-		case TdcAggKind::MAX_INT128:
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			UpdateWideMinMaxAgg(
-				row_ptr, agg.offset,
-				ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys),
-				agg.kind == TdcAggKind::MAX_INT128);
-			break;
-		case TdcAggKind::MIN_STRING:
-		case TdcAggKind::MAX_STRING:
-		{
-			Assert(agg.src_col_idx < kDataChunkMaxSlots);
-			if (chunk.is_null(agg.src_col_idx, row_idx))
-				break;
-			const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
-			const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
-			UpdateStringMinMaxAgg(tdc, row_ptr, agg.offset, cand_ptr, cand_ref.len,
-				agg.kind == TdcAggKind::MAX_STRING);
-			break;
-		}
-		case TdcAggKind::GENERIC_CALLBACK:
-			UpdateGenericCallbackAgg(agg, row_ptr, chunk, row_idx);
-			break;
-		}
+		if ((agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC ||
+			 agg.kind == TdcAggKind::STDDEV_SAMP) &&
+			agg.src_col_idx < kDataChunkMaxSlots && chunk.has_dec_special_bit(agg.src_col_idx))
+			return true;
+	}
+	return false;
 }
+
+void
+UpdateAggregateSpecial(const TdcAggregateDesc &agg,
+                       uint8_t *row_ptr,
+                       const PipelineChunk &chunk,
+                       uint16_t row_idx,
+                       TupleDataCollection *tdc)
+{
+	switch (agg.kind)
+	{
+		case TdcAggKind::SUM_NUMERIC:
+		case TdcAggKind::AVG_NUMERIC:
+		{
+			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			if (chunk.is_null(agg.src_col_idx, row_idx))
+				break;
+			const NumericWideInt v = ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys);
+			const int64_t flag = DecimalSumFlagOf(v);
+			if (flag == 0)
+				AddWide128At(row_ptr, agg.offset, v);
+			AddDecimalSumCountAt(row_ptr, agg.offset + 16, flag == 0 ? 1 : 0, flag);
+			break;
+		}
+		case TdcAggKind::STDDEV_SAMP:
+		{
+			Assert(agg.src_col_idx < kDataChunkMaxSlots);
+			if (chunk.is_null(agg.src_col_idx, row_idx))
+				break;
+			const NumericWideInt v = ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys);
+			UpdateStddevSampAgg(row_ptr, agg.offset, static_cast<double>(v),
+								yaap::core::IsDecimalSpecial(v));
+			break;
+		}
+		default:
+		UpdateOneAggregate(agg, row_ptr, chunk, row_idx, tdc);
+		break;
+	}
+}
+
+void
+UpdateAggregatesSpecial(const TupleDataLayout *layout,
+                        uint8_t *row_ptr,
+                        const PipelineChunk &chunk,
+                        uint16_t row_idx,
+                        TupleDataCollection *tdc)
+{
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+		UpdateAggregateSpecial(layout->aggregates[a], row_ptr, chunk, row_idx, tdc);
+}
+
+void
+ResetAggregateOutputDecimalSpecial(const TupleDataLayout *layout, PipelineChunk &chunk) noexcept
+{
+	if (!yaap::core::decimal_special::Seen())
+		return;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggKind kind = layout->aggregates[a].kind;
+		if (kind == TdcAggKind::SUM_NUMERIC || kind == TdcAggKind::AVG_NUMERIC ||
+			kind == TdcAggKind::STDDEV_SAMP || kind == TdcAggKind::MIN_NUMERIC ||
+			kind == TdcAggKind::MAX_NUMERIC || kind == TdcAggKind::MIN_INT128 ||
+			kind == TdcAggKind::MAX_INT128)
+			chunk.clear_dec_special_bit(static_cast<uint8_t>(layout->column_count + a));
+	}
 }
 
 void
@@ -3230,6 +3419,12 @@ UpdateAggregatesBatch(const TupleDataLayout *layout,
 	Assert(row_indices != nullptr);
 	Assert(count <= chunk.count);
 
+	if (DecimalAggInputMayHaveSpecial(layout, chunk))
+	{
+		for (uint16_t i = 0; i < count; ++i)
+			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc);
+		return;
+	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
 	{
 		for (uint16_t i = 0; i < count; ++i)
@@ -3256,6 +3451,14 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 	if (count == 0 || layout->aggregate_count == 0)
 		return;
 
+	if (DecimalAggInputMayHaveSpecial(layout, chunk))
+	{
+		for (uint16_t i = 0; i < count; ++i)
+			UpdateAggregatesSpecial(layout,
+			                        tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
+			                        chunk, row_indices[i], tdc);
+		return;
+	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
 	{
 		for (uint16_t i = 0; i < count; ++i)
@@ -3608,6 +3811,16 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (count == 0 || layout->aggregate_count == 0)
 		return;
+	if (DecimalAggInputMayHaveSpecial(layout, chunk))
+	{
+		for (uint16_t i = 0; i < count; ++i)
+			UpdateAggregatesSpecial(layout,
+			                        tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
+			                        chunk,
+			                        row_indices != nullptr ? row_indices[i] : i,
+			                        tdc);
+		return;
+	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
 	{
 		for (uint16_t i = 0; i < count; ++i)
@@ -3972,12 +4185,9 @@ CombineAggregates(const TupleDataLayout *layout,
 				AddInt64At(dst_row, agg.offset, ReadInt64At(src_row, agg.offset));
 				break;
 			case TdcAggKind::SUM_NUMERIC:
-				AddWide128At(dst_row, agg.offset, ReadWide128At(src_row, agg.offset));
-				AddInt64At(dst_row, agg.offset + 16, ReadInt64At(src_row, agg.offset + 16));
-				break;
 			case TdcAggKind::AVG_NUMERIC:
 				AddWide128At(dst_row, agg.offset, ReadWide128At(src_row, agg.offset));
-				AddInt64At(dst_row, agg.offset + 16, ReadInt64At(src_row, agg.offset + 16));
+				MergeDecimalSumCountAt(dst_row, agg.offset + 16, ReadInt64At(src_row, agg.offset + 16));
 				break;
 			case TdcAggKind::STDDEV_SAMP:
 				CombineStddevSampAgg(dst_row, src_row, agg.offset);

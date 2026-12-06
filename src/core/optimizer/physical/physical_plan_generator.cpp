@@ -1,5 +1,7 @@
 #include "physical_plan_generator.hpp"
 
+#include "functions/aggregate_function.hpp"
+
 #include <stdexcept>
 #include <sstream>
 #include <string_view>
@@ -251,6 +253,40 @@ void CollectAggregateProducedColumns(
 	std::vector<std::unique_ptr<Expression>>& matches) {
 	if (aggregate_expr == nullptr || source_op == nullptr) {
 		return;
+	}
+	if (source_op->type == PhysicalOperatorType::PROJECTION &&
+		source_op->children.size() == 1 &&
+		source_op->children[0] != nullptr) {
+		const auto* projection = static_cast<const PhysicalProjection*>(source_op);
+		std::vector<std::unique_ptr<Expression>> child_matches;
+		CollectAggregateProducedColumns(
+			aggregate_expr, projection->children[0].get(), projection->children[0]->outputs, child_matches);
+		for (const auto& child_match : child_matches) {
+			if (!child_match || child_match->type != ExpressionType::BOUND_COLUMN_REF) {
+				continue;
+			}
+			const auto& target_ref = static_cast<const BoundColumnRefExpression&>(*child_match);
+			for (size_t idx = 0; idx < projection->select_list.size(); ++idx) {
+				const Expression* sel = projection->select_list[idx];
+				if (sel != nullptr && sel->type == ExpressionType::BOUND_COLUMN_REF) {
+					const auto& sel_ref = static_cast<const BoundColumnRefExpression&>(*sel);
+					if (sel_ref.binding.table_index.index == target_ref.binding.table_index.index &&
+						sel_ref.binding.column_index.index == target_ref.binding.column_index.index) {
+						const ColumnBinding proj_binding{projection->table_index, ProjectionIndex{idx}};
+						if (OutputBindingVisible(proj_binding, visible_outputs)) {
+							matches.push_back(std::make_unique<BoundColumnRefExpression>(
+								proj_binding,
+								target_ref.table_name,
+								target_ref.column_name,
+								target_ref.return_type));
+						}
+					}
+				}
+			}
+		}
+		if (!matches.empty()) {
+			return;
+		}
 	}
 	if ((source_op->type == PhysicalOperatorType::FILTER ||
 		 source_op->type == PhysicalOperatorType::PROJECTION ||
@@ -529,7 +565,7 @@ void VerifyNoBoundAggregateExpressions(const std::vector<Expression*>& expressio
 									   bool allow_root_aggregate = false) {
 	for (const Expression* expression : expressions) {
 		if (ExpressionContainsBoundAggregate(expression, allow_root_aggregate)) {
-			throw std::runtime_error(std::string("Uncanonicalized aggregate expression remains in ") + context);
+			throw UnsupportedQueryException(std::string("Unsupported query shape: uncanonicalized aggregate expression remains in ") + context);
 		}
 	}
 }
@@ -850,6 +886,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalLimit
     }
     auto child = CreatePlan(*op.children[0]);
     auto limit = std::make_unique<PhysicalLimit>(op.limit_count.get(), op.limit_offset.get(), EstimateCardinality(op));
+    limit->with_ties = op.limit_with_ties;
     limit->children.push_back(std::move(child));
     CopyOutputs(*limit, *limit->children[0]);
     return limit;
@@ -1076,6 +1113,24 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalAggre
         throw std::runtime_error("LogicalAggregate expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
+    /* SQL: an aggregate without GROUP BY always produces exactly one row, even
+     * when the query has no aggregate function at all (e.g. `SELECT 1 FROM t
+     * HAVING <const>`).  The pipeline hash aggregate carries that row in an
+     * aggregate state and cannot build a zero-width row, so add an internal
+     * count(*).  No expression above the aggregate references its binding, so it
+     * is invisible in the query result.  The expression is owned by the logical
+     * node, which outlives the physical plan (bundle->logical_plan). */
+    if (op.groups.empty() && op.expressions.empty()) {
+        bool found = false;
+        auto count_star = core::AggregateRegistry::Instance().Resolve(
+            "count", {}, true, core::LogicalType::Bigint(), &found);
+        if (!found) {
+            throw std::runtime_error("count(*) aggregate is not registered");
+        }
+        op.expressions.push_back(std::make_unique<BoundAggregateExpression>(
+            "count", std::move(count_star), false, core::LogicalType::Bigint()));
+        op.aggregate_names.push_back("count_star_internal");
+    }
     auto hash_aggregate = std::make_unique<PhysicalHashAggregate>(
         op.group_index,
         op.aggregate_index,

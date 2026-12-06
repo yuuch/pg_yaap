@@ -41,6 +41,19 @@ bool OrdersReferenceOnlyAllowedTables(const LogicalOrder& order, const std::set<
     return true;
 }
 
+void RestoreLiftedFiltersToChild(std::unique_ptr<LogicalOperator>& child,
+                                 size_t fallback_cardinality,
+                                 std::vector<std::unique_ptr<Expression>>& child_lifted_filters) {
+    if (child_lifted_filters.empty()) {
+        return;
+    }
+    auto restored_filter = std::make_unique<LogicalFilter>();
+    restored_filter->estimated_cardinality = child ? child->estimated_cardinality : fallback_cardinality;
+    restored_filter->expressions = std::move(child_lifted_filters);
+    restored_filter->children.push_back(std::move(child));
+    child = std::move(restored_filter);
+}
+
 size_t FindBindingDistinctUpperBound(LogicalOperator& op,
                                      ColumnBinding binding,
                                      const RelationStatisticsHelper& statistics_helper) {
@@ -794,11 +807,13 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
              join->join_type == JOIN_ANTI ||
              join->join_type == JOIN_SINGLE)
                 ? LogicalOperatorType::LOGICAL_DELIM_JOIN
-                : (dependent_join->correlated_columns.empty() || !dependent_join->perform_delim
+                : (dependent_join == nullptr ||
+                   dependent_join->correlated_columns.empty() ||
+                   !dependent_join->perform_delim
                        ? LogicalOperatorType::LOGICAL_COMPARISON_JOIN
                        : LogicalOperatorType::LOGICAL_DELIM_JOIN);
         plan->type = decorrelated_type;
-        if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && dependent_join != nullptr) {
             dependent_join->correlated_columns.clear();
             dependent_join->perform_delim = false;
         }
@@ -1032,10 +1047,16 @@ bool DecorrelateDependentJoin::PushDownAggregate(
         plan->children.size() != 1) {
         return false;
     }
-    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters) ||
+        !RewriteLiftedFiltersThroughAggregate(*aggregate, allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
         return false;
     }
-    return RewriteLiftedFiltersThroughAggregate(*aggregate, allowed_tables, lifted_filters);
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownDistinct(
@@ -1047,10 +1068,16 @@ bool DecorrelateDependentJoin::PushDownDistinct(
         plan->children.size() != 1) {
         return false;
     }
-    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters) ||
+        !AddCorrelatedKeysToDistinct(*distinct, allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
         return false;
     }
-    return AddCorrelatedKeysToDistinct(*distinct, allowed_tables, lifted_filters);
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownSetOperation(
@@ -1193,20 +1220,48 @@ bool DecorrelateDependentJoin::PushDownLimit(
 
     std::vector<OrderByNode> orders;
     std::unique_ptr<LogicalOperator> child = std::move(plan->children[0]);
+    std::unique_ptr<LogicalOperator> order_holder;
     if (child && child->type == LogicalOperatorType::LOGICAL_ORDER) {
         auto* order = static_cast<LogicalOrder*>(child.get());
         orders = CloneDecorrelatedOrders(order->orders);
+        order_holder = std::move(child);
         child = std::move(order->children[0]);
     }
 
     std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    auto restore_child = [&]() {
+        if (!child_lifted_filters.empty()) {
+            auto restored_filter = std::make_unique<LogicalFilter>();
+            restored_filter->estimated_cardinality = child ? child->estimated_cardinality : plan->estimated_cardinality;
+            restored_filter->expressions = std::move(child_lifted_filters);
+            restored_filter->children.push_back(std::move(child));
+            child = std::move(restored_filter);
+        }
+        if (order_holder) {
+            order_holder->children[0] = std::move(child);
+            plan->children[0] = std::move(order_holder);
+        } else {
+            plan->children[0] = std::move(child);
+        }
+    };
+
     if (!PushDownCorrelatedNode(child, allowed_tables, child_lifted_filters)) {
+        restore_child();
         return false;
     }
 
-    std::vector<std::unique_ptr<Expression>> partitions;
-    std::vector<std::unique_ptr<Expression>> remaining_lifted;
-    for (auto& expression : child_lifted_filters) {
+    auto rownum_filter = BuildDecorrelatedLimitRowNumberFilter(
+        limit->limit_count.get(),
+        limit->limit_offset.get(),
+        AllocateTableIndex());
+    if (!rownum_filter) {
+        next_table_index_--;
+        restore_child();
+        return false;
+    }
+
+    size_t partition_count = 0;
+    for (const auto& expression : child_lifted_filters) {
         std::set<size_t> referenced_tables;
         CollectReferencedTables(expression.get(), referenced_tables);
 
@@ -1221,22 +1276,38 @@ bool DecorrelateDependentJoin::PushDownLimit(
         std::unique_ptr<Expression> inner_expr;
         std::unique_ptr<Expression> outer_expr;
         if (ExtractDecorrelatedEquality(expression.get(), allowed_tables, inner_expr, outer_expr)) {
+            partition_count++;
+            continue;
+        }
+        if (!has_allowed_ref) {
+            continue;
+        }
+        next_table_index_--;
+        restore_child();
+        return false;
+    }
+
+    if (partition_count == 0) {
+        next_table_index_--;
+        restore_child();
+        return false;
+    }
+
+    const TableIndex window_table_index{next_table_index_ - 1};
+    std::vector<std::unique_ptr<Expression>> partitions;
+    std::vector<std::unique_ptr<Expression>> remaining_lifted;
+    for (auto& expression : child_lifted_filters) {
+        std::unique_ptr<Expression> inner_expr;
+        std::unique_ptr<Expression> outer_expr;
+        if (ExtractDecorrelatedEquality(expression.get(), allowed_tables, inner_expr, outer_expr)) {
             partitions.push_back(std::move(inner_expr));
             remaining_lifted.push_back(std::move(expression));
             continue;
         }
-        if (!has_allowed_ref) {
-            remaining_lifted.push_back(std::move(expression));
-            continue;
-        }
-        return false;
+        remaining_lifted.push_back(std::move(expression));
     }
 
-    if (partitions.empty()) {
-        return false;
-    }
-
-    auto window = std::make_unique<LogicalWindow>(AllocateTableIndex());
+    auto window = std::make_unique<LogicalWindow>(window_table_index);
     window->estimated_cardinality = child->estimated_cardinality;
     window->function_names.push_back("row_number");
     window->output_names.push_back("limit_rownum");
@@ -1246,13 +1317,6 @@ bool DecorrelateDependentJoin::PushDownLimit(
 
     auto filter = std::make_unique<LogicalFilter>();
     filter->estimated_cardinality = plan->estimated_cardinality;
-    auto rownum_filter = BuildDecorrelatedLimitRowNumberFilter(
-        limit->limit_count.get(),
-        limit->limit_offset.get(),
-        window->table_index);
-    if (!rownum_filter) {
-        return false;
-    }
     filter->expressions.push_back(std::move(rownum_filter));
     filter->children.push_back(std::move(window));
     plan = std::move(filter);
@@ -1557,7 +1621,10 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
     }
 
     auto* join = static_cast<LogicalComparisonJoin*>(plan.get());
-    auto* dependent_join = static_cast<LogicalDependentJoin*>(plan.get());
+    auto* dependent_join = (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                            plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+        ? static_cast<LogicalDependentJoin*>(plan.get())
+        : nullptr;
     if (!join->dependent || plan->children.size() != 2) {
         return plan;
     }
@@ -1592,11 +1659,13 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
              join->join_type == JOIN_ANTI ||
              join->join_type == JOIN_SINGLE)
                 ? LogicalOperatorType::LOGICAL_DELIM_JOIN
-                : (dependent_join->correlated_columns.empty() || !dependent_join->perform_delim
+                : (dependent_join == nullptr ||
+                   dependent_join->correlated_columns.empty() ||
+                   !dependent_join->perform_delim
                        ? LogicalOperatorType::LOGICAL_COMPARISON_JOIN
                        : LogicalOperatorType::LOGICAL_DELIM_JOIN);
         plan->type = decorrelated_type;
-        if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && dependent_join != nullptr) {
             dependent_join->correlated_columns.clear();
             dependent_join->perform_delim = false;
         }

@@ -15,6 +15,7 @@ class LogicalDistinct;
 class OrderByNode;
 
 bool ExpressionReferencesOnlyAllowedTables(Expression* expression, const std::set<size_t>& allowed_tables);
+bool ExpressionReferencesAnyAllowedTable(Expression* expression, const std::set<size_t>& allowed_tables);
 
 std::string DecorrelatedExpressionFingerprint(Expression* expression);
 

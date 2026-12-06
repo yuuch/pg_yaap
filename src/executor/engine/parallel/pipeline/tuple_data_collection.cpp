@@ -197,14 +197,17 @@ TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 	                                uint32_t required_heap_bytes,
 	                                uint32_t minimum_row_capacity)
 {
-	if (row_width == 0)
-		elog(ERROR, "pg_yaap: TDC clamp received zero row width");
+	/* A zero-width layout is legitimate: a join whose build side carries no
+	 * columns (e.g. COUNT(*) over a non-equi join) still stores one row per
+	 * build tuple.  Such a collection only needs the header, so size the limit
+	 * as if a row were one byte wide instead of failing to grow. */
+	const uint32_t limit_row_width = row_width == 0 ? 1u : row_width;
 	if (required_heap_bytes >= kTupleDataCollectionMaxFlatAllocBytes)
 		elog(ERROR, "pg_yaap: TDC required heap exceeds flat allocation limit");
 	const uint64_t max_row_bytes = kTupleDataCollectionMaxFlatAllocBytes -
 		offsetof(TupleDataCollection, rows) -
 		static_cast<uint64_t>(required_heap_bytes);
-	const uint64_t max_rows = max_row_bytes / static_cast<uint64_t>(row_width);
+	const uint64_t max_rows = max_row_bytes / static_cast<uint64_t>(limit_row_width);
 	if (max_rows < minimum_row_capacity)
 		elog(ERROR,
 			 "pg_yaap: TDC row buffer exceeds flat allocation limit (min_rows=%u row_width=%u required_heap=%u max_rows=%llu)",

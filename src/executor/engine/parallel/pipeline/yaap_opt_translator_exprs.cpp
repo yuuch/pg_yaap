@@ -107,20 +107,28 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 	{
 		out_fits_int64 = true;
 		out_i64 = c->val.GetInt64();
-		out_wide = yaap::core::WideIntFromInt64(out_i64);
+		/* A DECIMAL of the 64-bit bank keeps -Infinity / Infinity / NaN when it
+		 * is read in the 128-bit bank. */
+		const LogicalType const_type = c->return_type.IsValid() ? c->return_type : c->val.type();
+		out_wide = (const_type.id == LogicalTypeId::DECIMAL) ? yaap::core::DecimalWiden(out_i64)
+															 : yaap::core::WideIntFromInt64(out_i64);
 		return true;
 	}
 	if (c->val.HasInt128())
 	{
 		out_wide = c->val.GetInt128();
-		out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide);
+		out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide) &&
+						 !yaap::core::IsDecimalSpecial(out_wide);
 		if (out_fits_int64)
 			out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
 		return true;
 	}
+	/* A finite number whose int64 would be the code of -Infinity / Infinity /
+	 * NaN in the 64-bit bank (see DecimalFitsBank64) is not stored there: it
+	 * goes to the 128-bit bank. */
 	if (ScaleConstantToTargetScale(c, target_scale, out_i64))
 	{
-		out_fits_int64 = true;
+		out_fits_int64 = !yaap::core::IsDecimalSpecial(out_i64);
 		out_wide = yaap::core::WideIntFromInt64(out_i64);
 		return true;
 	}
@@ -133,7 +141,8 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 		return false;
 	if (!pg_yaap::TryFastNumericToScaledWideInt(nd, target_scale, &out_wide))
 		return false;
-	out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide);
+	out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide) &&
+					 !yaap::core::IsDecimalSpecial(static_cast<int64_t>(out_wide));
 	if (out_fits_int64)
 		out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
 	return true;
@@ -807,7 +816,9 @@ private:
 				}
 				else if (c->val.HasInt64())
 				{
-					wide = yaap::core::WideIntFromInt64(c->val.GetInt64());
+					/* A DECIMAL constant keeps -Infinity / Infinity / NaN. */
+					wide = (lt.id == LogicalTypeId::DECIMAL) ? yaap::core::DecimalWiden(c->val.GetInt64())
+															 : yaap::core::WideIntFromInt64(c->val.GetInt64());
 				}
 				else
 				{
@@ -2013,6 +2024,18 @@ BuildOutputContract(OptimizerNodeTranslation &node,
 	const bool unsorted_limit_output =
 		node.final_sort_keys.empty() &&
 		node.limit_count > 0;
+	/* `FETCH FIRST n ROWS WITH TIES`: the ordered output is cut by the sink,
+	 * which then extends the window with the peers of the last row. */
+	const bool with_ties_output =
+		node.limit_with_ties &&
+		node.limit_count > 0 &&
+		!node.final_sort_keys.empty();
+	if (node.limit_with_ties && !with_ties_output)
+		return nullptr;
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: output contract limit_count=%llu offset=%llu with_ties=%d sort_keys=%zu",
+			 (unsigned long long) node.limit_count, (unsigned long long) node.limit_offset,
+			 with_ties_output ? 1 : 0, node.final_sort_keys.size());
 	const uint64_t keep_rows_u64 = (node.limit_count > 0)
 		? (node.limit_offset <= UINT64_MAX - node.limit_count
 			? node.limit_offset + node.limit_count
@@ -2040,7 +2063,9 @@ BuildOutputContract(OptimizerNodeTranslation &node,
 			}
 		}
 	}
-	if ((topn_output && node.limit_count <= 4096) ||
+	/* WITH TIES may return more rows than the limit (peers are unbounded), so it
+	 * keeps the segment-backed output path available. */
+	if ((topn_output && node.limit_count <= 4096 && !with_ties_output) ||
 		(unsorted_limit_output && keep_rows_u64 <= 4096))
 	{
 		segment_arena_dp = InvalidDsaPointer;
@@ -2052,7 +2077,10 @@ BuildOutputContract(OptimizerNodeTranslation &node,
 		return nullptr;
 	if (auto *output_payload = static_cast<pipeline::OutputSharedPayload *>(
 			dsa_get_address(state->runtime_dsa, output_payload_dp)))
+	{
 		output_payload->skip_emit_rows = node.limit_offset;
+		output_payload->limit_with_ties = with_ties_output;
+	}
 	const dsa_pointer final_sort_keys_dp = BuildFilterArray(state->runtime_dsa,
 		node.final_sort_keys.data(),
 		sizeof(SortKeyDesc),
@@ -2073,6 +2101,7 @@ BuildOutputContract(OptimizerNodeTranslation &node,
 		node.limit_count,
 		nullptr);
 	output_op->SetSkipEmitRows(node.limit_offset);
+	output_op->SetLimitWithTies(with_ties_output);
 	output_op->AddChild(std::move(node.op));
 	return output_op;
 }

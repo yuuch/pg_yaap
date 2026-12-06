@@ -428,7 +428,13 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 			int64_t col_mult = 1;
 			bool fast_ok = false;
 
-			if (col_scale == cst_scale)
+			/* -Infinity / Infinity / NaN order the same at every scale: a special
+			 * constant is compared as it is (its code must not be rescaled).  The
+			 * column is only rescaled when every one of its values survives that,
+			 * so a special code in it never is. */
+			const bool cst_special = (cst_op.type.id == LogicalTypeId::DECIMAL &&
+									  IsDecimalSpecial(c_orig));
+			if (col_scale == cst_scale || cst_special)
 			{
 				fast_ok = true;
 			}
@@ -531,18 +537,23 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		const int16_t *i16 = nullptr;
 		const uint8_t *u8 = nullptr;
 		const uint32_t *u32 = nullptr;
+		/* A DECIMAL of the 64-bit bank: -Infinity / Infinity / NaN are coded
+		 * there too and become the 128-bit-bank codes when read. */
+		bool dec64 = false;
 
 		inline NumericWideInt Read(uint16_t row) const noexcept
 		{
 			NumericWideInt v = WideIntFromInt64(0);
 			if (is_const)            v = cval;
 			else if (wide != nullptr) v = wide[row];
-			else if (i64 != nullptr)  v = WideIntFromInt64(i64[row]);
+			else if (i64 != nullptr)  v = dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
 			else if (i32 != nullptr)  v = WideIntFromInt64(i32[row]);
 			else if (i16 != nullptr)  v = WideIntFromInt64(i16[row]);
 			else if (u8 != nullptr)   v = WideIntFromInt64(u8[row]);
 			else if (u32 != nullptr)  v = WideIntFromInt64(u32[row]);
-			return rescale > 0 ? RescaleWideIntUp(v, rescale) : v;
+			/* -Infinity / Infinity / NaN order the same at every scale, and
+			 * rescaling their codes would overflow: compare them as they are. */
+			return (rescale > 0 && !IsDecimalSpecial(v)) ? RescaleWideIntUp(v, rescale) : v;
 		}
 	};
 	auto make_side = [&](const StepOperand &op, bool is_c) -> DecSideReader {
@@ -553,9 +564,7 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		{
 			if (!arena.ConstantIsNull(op.slot))
 			{
-				s.cval = (op.BankType() == PhysicalType::INT128)
-					? arena.ConstantInt128(op.slot)
-					: WideIntFromInt64(ReadIntFromOperandRow(arena, op, 0));
+				s.cval = ReadDecimalOperandConst(arena, op);
 			}
 			return s;
 		}
@@ -569,6 +578,7 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 			case PhysicalType::UINT32: s.u32 = arena.TryUInt32Slot(op.slot); break;
 			default: break;
 		}
+		s.dec64 = (op.type.id == LogicalTypeId::DECIMAL && op.BankType() == PhysicalType::INT64);
 		return s;
 	};
 	const DecSideReader lhs_side = make_side(lhs_op, l_const);
@@ -1284,7 +1294,13 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 			int64_t col_mult = 1;
 			bool fast_ok = false;
 
-			if (col_scale == cst_scale)
+			/* -Infinity / Infinity / NaN order the same at every scale: a special
+			 * constant is compared as it is (its code must not be rescaled).  The
+			 * column is only rescaled when every one of its values survives that,
+			 * so a special code in it never is. */
+			const bool cst_special = (cst_op.type.id == LogicalTypeId::DECIMAL &&
+									  IsDecimalSpecial(c_orig));
+			if (col_scale == cst_scale || cst_special)
 			{
 				fast_ok = true;
 			}
@@ -1404,18 +1420,23 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 		const int16_t *i16 = nullptr;
 		const uint8_t *u8 = nullptr;
 		const uint32_t *u32 = nullptr;
+		/* A DECIMAL of the 64-bit bank: -Infinity / Infinity / NaN are coded
+		 * there too and become the 128-bit-bank codes when read. */
+		bool dec64 = false;
 
 		inline NumericWideInt Read(uint16_t row) const noexcept
 		{
 			NumericWideInt v = WideIntFromInt64(0);
 			if (is_const)             v = cval;
 			else if (wide != nullptr) v = wide[row];
-			else if (i64 != nullptr)  v = WideIntFromInt64(i64[row]);
+			else if (i64 != nullptr)  v = dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
 			else if (i32 != nullptr)  v = WideIntFromInt64(i32[row]);
 			else if (i16 != nullptr)  v = WideIntFromInt64(i16[row]);
 			else if (u8 != nullptr)   v = WideIntFromInt64(u8[row]);
 			else if (u32 != nullptr)  v = WideIntFromInt64(u32[row]);
-			return rescale > 0 ? RescaleWideIntUp(v, rescale) : v;
+			/* -Infinity / Infinity / NaN order the same at every scale, and
+			 * rescaling their codes would overflow: compare them as they are. */
+			return (rescale > 0 && !IsDecimalSpecial(v)) ? RescaleWideIntUp(v, rescale) : v;
 		}
 	};
 	auto make_side = [&](const StepOperand &op, bool is_c) -> DecSideReader {
@@ -1426,9 +1447,7 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 		{
 			if (!arena.ConstantIsNull(op.slot))
 			{
-				s.cval = (op.BankType() == PhysicalType::INT128)
-					? arena.ConstantInt128(op.slot)
-					: WideIntFromInt64(ReadIntFromOperandRow(arena, op, 0));
+				s.cval = ReadDecimalOperandConst(arena, op);
 			}
 			return s;
 		}
@@ -1442,6 +1461,7 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 			case PhysicalType::UINT32: s.u32 = arena.TryUInt32Slot(op.slot); break;
 			default: break;
 		}
+		s.dec64 = (op.type.id == LogicalTypeId::DECIMAL && op.BankType() == PhysicalType::INT64);
 		return s;
 	};
 	const DecSideReader lhs_side = make_side(lhs_op, l_const);

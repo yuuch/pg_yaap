@@ -494,6 +494,9 @@ ReadRowAsWideInt(const TupleDataLayout *layout, uint16_t col_idx, const WindowRo
 		{
 			int64_t v;
 			std::memcpy(&v, r.row + col.offset, sizeof(v));
+			/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
+			if ((col.flags & kTdcColFlagIsDecimal) != 0)
+				return yaap::core::DecimalWiden(v);
 			return WideIntFromInt64(v);
 		}
 		case TdcColumnKind::INT128:
@@ -599,8 +602,15 @@ ReadRowAsString(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 	}
 	is_null = false;
 	const TdcColumnDesc &col = layout->columns[col_idx];
-	VecStringRef ref;
-	std::memcpy(&ref, r.row + col.offset, sizeof(ref));
+	/*
+	 * Resolve through the ref stored in the row, not through a copy of it: an
+	 * inline string (up to 8 bytes) lives inside the VecStringRef itself, so a
+	 * copy would hand out a pointer into this stack frame.  Callers keep the
+	 * pointer around (LAG/LEAD/MIN/MAX store it and read it when the chunk is
+	 * emitted), which turned every short string they produced into garbage of
+	 * the right length.
+	 */
+	const VecStringRef &ref = *reinterpret_cast<const VecStringRef *>(r.row + col.offset);
 	out_ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(r.tdc)));
 	out_len = ref.len;
 }
@@ -643,6 +653,125 @@ CopyRowValueToOutput(const TupleDataLayout *layout,
 		const int64_t v = ReadRowAsInt64(layout, src_col_idx, src_row, is_null);
 		dst.int64_vals[dst_idx] = v;
 		dst.nulls[dst_idx] = is_null ? 1 : 0;
+	}
+}
+
+/*
+ * SUM / AVG of a frame of DECIMAL values: the sum of the finite values and, apart
+ * from it like PostgreSQL's NumericAggState, how many NaN / +Infinity /
+ * -Infinity the frame holds.  (The frames are re-evaluated or extended, never
+ * shrunk by subtraction, so counters only ever grow within one frame.)
+ */
+struct DecimalFrameSum {
+	NumericWideInt sum = WideIntFromInt64(0);
+	int64_t finite = 0;
+	int64_t nans = 0;
+	int64_t pos_infs = 0;
+	int64_t neg_infs = 0;
+
+	bool Empty() const noexcept
+	{
+		return (finite | nans | pos_infs | neg_infs) == 0;
+	}
+
+	bool HasSpecial() const noexcept
+	{
+		return (nans | pos_infs | neg_infs) != 0;
+	}
+
+	/* The PostgreSQL result of the frame's SUM (AVG of a special input is the
+	 * same special value). */
+	NumericWideInt SumResult() const noexcept
+	{
+		if ((nans | pos_infs | neg_infs) != 0)
+			return DecimalSumSpecialResult(finite | (nans != 0 ? kDecSumFlagNaN : 0) |
+			                               (pos_infs != 0 ? kDecSumFlagPosInf : 0) |
+			                               (neg_infs != 0 ? kDecSumFlagNegInf : 0));
+		return sum;
+	}
+};
+
+/* The SUM (or, rounded half away from zero at its extra decimals, the AVG) of
+ * `cnt` finite DECIMAL values whose sum is `acc`.  The average is checked at
+ * every step: one of large values does not fit the bank once it is brought to
+ * the extra decimals of the result, and used to wrap onto a wrong number. */
+inline NumericWideInt
+DecimalFrameAverage(const WindowFuncDesc &wf, NumericWideInt acc, int64_t cnt, bool is_avg)
+{
+	if (!is_avg)
+		return acc;
+	NumericWideInt factor = 1;
+	for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
+		factor *= 10;
+	NumericWideInt scaled = 0;
+	NumericWideInt num = 0;
+	NumericWideInt res = 0;
+	bool overflow = false;
+#if defined(__SIZEOF_INT128__)
+	overflow = __builtin_mul_overflow(acc, factor, &scaled) ||
+			   __builtin_add_overflow(scaled >= 0 ? scaled : -scaled, cnt / 2, &num);
+	if (!overflow)
+	{
+		res = (scaled >= 0) ? (num / cnt) : -(num / cnt);
+		overflow = !yaap::core::DecimalFitsBank128(res);
+	}
+#else
+	scaled = acc * factor;
+	num = (scaled >= 0 ? scaled : -scaled) + cnt / 2;
+	res = (scaled >= 0) ? (num / cnt) : -(num / cnt);
+#endif
+	if (overflow)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("numeric value out of range for 128-bit decimal")));
+	return res;
+}
+
+/* A DECIMAL value of the 128-bit bank stored in the 64-bit bank.  A finite
+ * value that would take one of that bank's special codes (see
+ * DecimalFitsBank64) is out of range. */
+inline int64_t
+WindowDecimalTo64(NumericWideInt v)
+{
+	if (yaap::core::IsDecimalSpecial(v))
+	{
+		switch (yaap::core::DecimalClassify(v))
+		{
+			case yaap::core::DecimalSpecial::kNegInf: return yaap::core::kDecimal64NegInfinity;
+			case yaap::core::DecimalSpecial::kPosInf: return yaap::core::kDecimal64Infinity;
+			default:                                   return yaap::core::kDecimal64NaN;
+		}
+	}
+	if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank64(v)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("numeric value out of range for 64-bit decimal")));
+	return static_cast<int64_t>(v);
+}
+
+/* A DECIMAL result of a window function stored in the 128-bit bank (the same
+ * check as above for that bank). */
+inline NumericWideInt
+WindowDecimal128(NumericWideInt v)
+{
+	if (YAAP_UNLIKELY(!yaap::core::IsDecimalSpecial(v) && !yaap::core::DecimalFitsBank128(v)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("numeric value out of range for 128-bit decimal")));
+	return v;
+}
+
+/* One input row of a SUM / AVG over DECIMAL: false when it was a special value
+ * (kept in `special`, not in the finite accumulator). */
+inline bool
+WindowFoldDecimalSum(DecimalFrameSum &special, NumericWideInt v) noexcept
+{
+	switch (yaap::core::DecimalClassify(v))
+	{
+		case yaap::core::DecimalSpecial::kNone:  ++special.finite; return true;
+		case yaap::core::DecimalSpecial::kNaN:   ++special.nans; return false;
+		case yaap::core::DecimalSpecial::kPosInf: ++special.pos_infs; return false;
+		default:                                 ++special.neg_infs; return false;
 	}
 }
 
@@ -733,6 +862,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	const bool is_numeric_out =
 		(out_bank == yaap::core::PhysicalType::INT128 ||
 		 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
+	const bool is_decimal_sum = is_numeric_out &&
+								(wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
 
 	auto eval_range = [&](size_t f_start, size_t f_end, size_t dst_idx) {
 		if (f_start > f_end || f_start >= run_end)
@@ -778,7 +909,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				}
 				else
 				{
-					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_idx], true, false);
+					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_idx], true, false,
+						wf.arg_collation_oid);
 					if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
 						(wf.kind == WindowFuncKind::MAX && cmp > 0))
 						best_idx = k;
@@ -827,11 +959,14 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		/* int64 / int32 / scaled numeric */
 		NumericWideInt acc = 0;
 		int64_t cnt = 0;
+		DecimalFrameSum special;
 		for (size_t k = f_start; k <= f_end; ++k)
 		{
 			bool is_null = false;
 			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null)
+				continue;
+			if (is_decimal_sum && !WindowFoldDecimalSum(special, v))
 				continue;
 			if (cnt == 0)
 				acc = v;
@@ -843,20 +978,28 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				acc = (v > acc) ? v : acc;
 			++cnt;
 		}
+		if (is_decimal_sum)
+		{
+			if (special.Empty())
+			{
+				out.nulls[dst_idx] = 1;
+			}
+			else
+			{
+				out.wide_vals[dst_idx] = special.HasSpecial()
+					? special.SumResult()
+					: DecimalFrameAverage(wf, acc, cnt, wf.kind == WindowFuncKind::AVG);
+				out.nulls[dst_idx] = 0;
+			}
+			return;
+		}
 		if (cnt == 0)
 			out.nulls[dst_idx] = 1;
 		else
 		{
-			NumericWideInt res = acc;
-			if (wf.kind == WindowFuncKind::AVG)
-			{
-				NumericWideInt factor = 1;
-				for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
-					factor *= 10;
-				const NumericWideInt scaled = acc * factor;
-				const NumericWideInt half = cnt / 2;
-				res = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
-			}
+			const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
+				? DecimalFrameAverage(wf, acc, cnt, true)
+				: acc;
 			if (is_numeric_out)
 				out.wide_vals[dst_idx] = res;
 			else
@@ -892,6 +1035,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		NumericWideInt acc_i = 0;
 		double acc_d = 0.0;
 		int64_t cnt = 0;
+		DecimalFrameSum special_i;
 		size_t best_str_idx = run_start;
 		bool has_best_str = false;
 
@@ -914,7 +1058,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				}
 				else
 				{
-					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_str_idx], true, false);
+					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_str_idx], true, false,
+						wf.arg_collation_oid);
 					if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
 						(wf.kind == WindowFuncKind::MAX && cmp > 0))
 						best_str_idx = k;
@@ -937,6 +1082,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			bool is_null = false;
 			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null) return;
+			if (is_decimal_sum && !WindowFoldDecimalSum(special_i, v))
+				return;
 			if (cnt == 0) acc_i = v;
 			else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_i += v;
 			else if (wf.kind == WindowFuncKind::MIN) acc_i = (v < acc_i) ? v : acc_i;
@@ -950,7 +1097,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.int64_vals[dst_idx] = cnt;
 				out.nulls[dst_idx] = 0;
 			}
-			else if (cnt == 0)
+			else if (cnt == 0 && !(is_decimal_sum && !special_i.Empty()))
 			{
 				out.nulls[dst_idx] = 1;
 			}
@@ -964,18 +1111,19 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.double_vals[dst_idx] = (wf.kind == WindowFuncKind::AVG) ? (acc_d / static_cast<double>(cnt)) : acc_d;
 				out.nulls[dst_idx] = 0;
 			}
+			else if (is_decimal_sum)
+			{
+				/* A special value seen by this prefix decides, as in PostgreSQL. */
+				out.wide_vals[dst_idx] = special_i.HasSpecial()
+					? special_i.SumResult()
+					: DecimalFrameAverage(wf, acc_i, cnt, wf.kind == WindowFuncKind::AVG);
+				out.nulls[dst_idx] = 0;
+			}
 			else
 			{
-				NumericWideInt res = acc_i;
-				if (wf.kind == WindowFuncKind::AVG)
-				{
-					NumericWideInt factor = 1;
-					for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
-						factor *= 10;
-					const NumericWideInt scaled = acc_i * factor;
-					const NumericWideInt half = cnt / 2;
-					res = (scaled >= 0) ? ((scaled + half) / cnt) : -((-scaled + half) / cnt);
-				}
+				const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
+					? DecimalFrameAverage(wf, acc_i, cnt, true)
+					: acc_i;
 				if (is_numeric_out)
 					out.wide_vals[dst_idx] = res;
 				else
@@ -2111,6 +2259,9 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 				const uint8_t slot = wf.out_chunk_slot;
 				const uint8_t is_null = fo.nulls[idx];
 				out.set_row_null(slot, dst_row, is_null != 0);
+				/* A new output chunk: no special value until a row writes one. */
+				if (dst_row == 0 && wf.out_is_decimal != 0)
+					out.clear_dec_special_bit(slot);
 				const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 				if (is_null)
 				{
@@ -2118,6 +2269,11 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						out.int128_columns[slot][dst_row] = WideIntFromInt64(0);
 					continue;
 				}
+				if (wf.out_is_decimal != 0 &&
+					(out_bank == yaap::core::PhysicalType::INT128 ||
+					 out_bank == yaap::core::PhysicalType::INT64) &&
+					yaap::core::IsDecimalSpecial(fo.wide_vals[idx]))
+					out.set_dec_may_have_special(slot);
 				switch (out_bank)
 				{
 					case yaap::core::PhysicalType::INT8:
@@ -2134,11 +2290,13 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 						break;
 					case yaap::core::PhysicalType::INT64:
 						out.int64_columns[slot][dst_row] = (wf.out_is_decimal != 0)
-							? static_cast<int64_t>(fo.wide_vals[idx])
+							? WindowDecimalTo64(fo.wide_vals[idx])
 							: fo.int64_vals[idx];
 						break;
 					case yaap::core::PhysicalType::INT128:
-						out.int128_columns[slot][dst_row] = fo.wide_vals[idx];
+						out.int128_columns[slot][dst_row] = (wf.out_is_decimal != 0)
+							? WindowDecimal128(fo.wide_vals[idx])
+							: fo.wide_vals[idx];
 						break;
 					case yaap::core::PhysicalType::FLOAT32:
 						out.float32_columns[slot][dst_row] = static_cast<float>(fo.double_vals[idx]);

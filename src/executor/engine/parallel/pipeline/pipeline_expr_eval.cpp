@@ -41,7 +41,11 @@ static_assert(offsetof(EvalStringRef, len) == offsetof(VecStringRef, len) &&
 class PipelineChunkArenaAdapter final : public EvalBatchArena {
 public:
 	PipelineChunkArenaAdapter(PipelineChunk &chunk, ExprEvalScratchState &scratch) noexcept
-		: chunk_(chunk), scratch_(scratch) {}
+		: chunk_(chunk), scratch_(scratch)
+	{
+		BindDecimalSpecialMasks(chunk.dec_special_slot_mask, &scratch.dec_special_mask,
+								kDataChunkMaxSlots);
+	}
 
 	EvalStringRef StoreStringBytes(const char *data, uint32_t len) override
 	{
@@ -524,6 +528,7 @@ public:
 
 		/* Scatter into flat storage when either side is in worker scratch slots. */
 		ClearConstant(slot);
+		SetDecimalMayHaveSpecial(slot, DecimalMayHaveSpecial(source_slot));
 		const EvalValidityMask *src_vm = TryValiditySlot(source_slot);
 		const bool has_src_nulls = (src_vm != nullptr && !src_vm->all_valid);
 		if (!has_src_nulls)
@@ -629,6 +634,14 @@ private:
 		const uint16_t idx = ScratchIdx(slot);
 		scratch_.scratch_const_mask |= (uint64_t{1} << idx);
 		scratch_.scratch_const[idx] = cs;
+		/* An INT64 / INT128 constant is special exactly when its value is one. */
+		const PhysicalType kind = yaap::core::CanonicalBankType(cs.kind);
+		const bool may = !cs.is_null &&
+						 ((kind == PhysicalType::INT64 &&
+						   yaap::core::IsDecimalSpecial(cs.val.i64)) ||
+						  (kind == PhysicalType::INT128 &&
+						   yaap::core::IsDecimalSpecial(cs.val.i128)));
+		SetDecimalMayHaveSpecial(slot, may);
 	}
 
 	template <typename T>

@@ -35,6 +35,21 @@ bool ExpressionReferencesOnlyAllowedTables(Expression* expression, const std::se
     return true;
 }
 
+bool ExpressionReferencesAnyAllowedTable(Expression* expression, const std::set<size_t>& allowed_tables) {
+    if (!expression) {
+        return false;
+    }
+
+    std::set<size_t> referenced_tables;
+    CollectReferencedTables(expression, referenced_tables);
+    for (auto table_index : referenced_tables) {
+        if (allowed_tables.find(table_index) != allowed_tables.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string DecorrelatedExpressionFingerprint(Expression* expression) {
     return expression ? ("h:" + std::to_string(expression->Hash())) : "<null>";
 }
@@ -187,6 +202,10 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
 bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
                                           const std::set<size_t>& allowed_tables,
                                           std::vector<std::unique_ptr<Expression>>& lifted_filters) {
+    const size_t initial_group_count = aggregate.groups.size();
+    const size_t initial_name_count = aggregate.group_names.size();
+    const bool originally_ungrouped = aggregate.groups.empty();
+
     std::map<std::string, size_t> group_indexes;
     for (size_t i = 0; i < aggregate.groups.size(); ++i) {
         group_indexes.emplace(DecorrelatedExpressionFingerprint(aggregate.groups[i].get()), i);
@@ -228,7 +247,10 @@ bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
             rewritten_filters.push_back(std::move(equality));
             continue;
         }
-        if (ExpressionReferencesOnlyAllowedTables(expression.get(), allowed_tables)) {
+        if (originally_ungrouped ||
+            ExpressionReferencesAnyAllowedTable(expression.get(), allowed_tables)) {
+            aggregate.groups.resize(initial_group_count);
+            aggregate.group_names.resize(initial_name_count);
             return false;
         }
         rewritten_filters.push_back(std::move(expression));
@@ -240,6 +262,8 @@ bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
 bool AddCorrelatedKeysToDistinct(LogicalDistinct& distinct,
                                  const std::set<size_t>& allowed_tables,
                                  const std::vector<std::unique_ptr<Expression>>& lifted_filters) {
+    const size_t initial_expr_count = distinct.expressions.size();
+
     std::set<std::string> distinct_fingerprints;
     for (const auto& expression : distinct.expressions) {
         distinct_fingerprints.insert(DecorrelatedExpressionFingerprint(expression.get()));
@@ -255,7 +279,8 @@ bool AddCorrelatedKeysToDistinct(LogicalDistinct& distinct,
             }
             continue;
         }
-        if (ExpressionReferencesOnlyAllowedTables(expression.get(), allowed_tables)) {
+        if (ExpressionReferencesAnyAllowedTable(expression.get(), allowed_tables)) {
+            distinct.expressions.resize(initial_expr_count);
             return false;
         }
     }

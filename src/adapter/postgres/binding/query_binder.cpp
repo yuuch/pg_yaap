@@ -162,22 +162,17 @@ TryFoldDateIntervalConst(const char *date_str,
 									   CStringGetDatum(const_cast<char *>(istr)),
 									   InvalidOid,
 									   -1);
-		Datum ts_datum = add_flag
+		/*
+		 * The type of date +/- interval is timestamp whatever the value is.  A
+		 * midnight result used to be folded to a date instead, and everything
+		 * that goes by the operator's declared type read the day number as
+		 * microseconds: `select date '2020-01-02' + interval '1 day'` printed
+		 * `2000-01-01 00:00:00.007307`.
+		 */
+		result_oid = TIMESTAMPOID;
+		result_datum = add_flag
 			? DirectFunctionCall2(date_pl_interval, d, iv)
 			: DirectFunctionCall2(date_mi_interval, d, iv);
-		Timestamp ts = DatumGetTimestamp(ts_datum);
-		Datum d_trunc = DirectFunctionCall1(timestamp_date, ts_datum);
-		Datum ts_roundtrip = DirectFunctionCall1(date_timestamp, d_trunc);
-		if (DatumGetTimestamp(ts_roundtrip) == ts)
-		{
-			result_oid = DATEOID;
-			result_datum = d_trunc;
-		}
-		else
-		{
-			result_oid = TIMESTAMPOID;
-			result_datum = ts_datum;
-		}
 		ok = true;
 	}
 	PG_CATCH();
@@ -1309,7 +1304,7 @@ BuildDependentJoin(QueryBinder &binder,
 	int join_type = yaap::JOIN_SEMI;
 	if (subquery->sublink_name == "EXISTS")
 		join_type = yaap::JOIN_MARK;
-	else if (subquery->sublink_name == "ANY" || subquery->sublink_name == "ARRAY")
+	else if (subquery->sublink_name == "ANY")
 		join_type = yaap::JOIN_MARK;
 	else if (subquery->sublink_name == "ALL")
 		join_type = negated ? yaap::JOIN_SEMI : yaap::JOIN_ANTI;
@@ -1436,7 +1431,7 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 			auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression.get());
 			if (!subquery->subquery_plan)
 				return false;
-			if (subquery->sublink_type == 0 || subquery->sublink_type == 2 || subquery->sublink_type == 6)
+			if (subquery->sublink_type == 0 || subquery->sublink_type == 2)
 			{
 				auto join_plan = BuildDependentJoin(binder, std::move(plan), subquery, false);
 				auto *join = static_cast<yaap::LogicalComparisonJoin *>(join_plan.get());
@@ -1819,21 +1814,40 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		input->children.size() == 1 && input->children[0] != nullptr)
 		return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
 
+	auto is_setop_chain = [](yaap::LogicalOperator *node) -> bool {
+		auto *eff = SkipTransparentOperators(node);
+		if (eff == nullptr)
+			return false;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+			return true;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		{
+			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff);
+			return j->join_type == yaap::JOIN_SEMI || j->join_type == yaap::JOIN_ANTI;
+		}
+		return false;
+	};
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		input->children.size() == 2 && input->children[0] != nullptr)
+	{
+		auto *join = static_cast<yaap::LogicalComparisonJoin *>(input);
+		if ((join->join_type == yaap::JOIN_SEMI || join->join_type == yaap::JOIN_ANTI) &&
+			is_setop_chain(input->children[0].get()))
+			return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+	}
+
 	if (input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 	{
 		auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
 		if (input->children.size() == 2)
 		{
-			if (input->children[0] &&
-				(input->children[0]->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION ||
-				 input->children[0]->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT))
+			if (is_setop_chain(input->children[0].get()))
 			{
 				expression = RewriteToProducedBinding(input->children[0].get(), std::move(expression));
 				fingerprint = ExpressionSemanticKey(expression.get());
 			}
-			if (input->children[1] &&
-				(input->children[1]->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION ||
-				 input->children[1]->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT))
+			if (is_setop_chain(input->children[1].get()))
 			{
 				expression = RewriteToProducedBinding(input->children[1].get(), std::move(expression));
 				fingerprint = ExpressionSemanticKey(expression.get());
@@ -2143,6 +2157,51 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 	}
 }
 
+/*
+ * Context for collecting the window functions of a target-list entry.
+ *
+ * `at_top` is still true while the walk has only passed through relabels, i.e.
+ * while the window function is the whole entry: only then does the entry's name
+ * become the window output's name.
+ */
+struct YaapWindowFuncCollectContext
+{
+	std::vector<std::pair<::WindowFunc *, std::string>> *out;
+	std::string name;
+	bool		at_top = true;
+};
+
+/*
+ * Walks every expression node with expression_tree_walker, so a window function
+ * is found however deeply it is wrapped.  The previous hand-written walker only
+ * descended through operators, functions, CASE, COALESCE, boolean tests,
+ * relabels, null tests and NULLIF: under anything else (an I/O conversion cast
+ * such as lag(x)::text, GREATEST/LEAST, an array constructor, a domain
+ * coercion, ...) the window function was never registered, no window operator
+ * was built, and its placeholder -- a plain copy of the first argument -- was
+ * evaluated instead: lag(id) OVER (...)::text returned id, rank() OVER (...)::text
+ * returned the first column of the row.
+ */
+static bool
+pg_yaap_collect_window_funcs_walker(::Node *node, void *cptr)
+{
+	auto *ctx = static_cast<YaapWindowFuncCollectContext *>(cptr);
+
+	if (node == nullptr)
+		return false;
+	if (IsA(node, WindowFunc))
+	{
+		ctx->out->emplace_back(reinterpret_cast<::WindowFunc *>(node),
+							   ctx->at_top ? ctx->name : std::string{});
+		return false;
+	}
+	const bool saved_at_top = ctx->at_top;
+	ctx->at_top = saved_at_top && IsA(node, RelabelType);
+	const bool stop = expression_tree_walker(node, pg_yaap_collect_window_funcs_walker, cptr);
+	ctx->at_top = saved_at_top;
+	return stop;
+}
+
 void
 CollectWindowFuncsInNode(::Node *node,
 						 const std::string &top_name,
@@ -2150,62 +2209,11 @@ CollectWindowFuncsInNode(::Node *node,
 {
 	if (!node)
 		return;
-	if (IsA(node, WindowFunc))
-	{
-		out.emplace_back(reinterpret_cast<::WindowFunc *>(node), top_name);
-		return;
-	}
-	if (IsA(node, OpExpr))
-	{
-		ListCell *lc;
-		foreach(lc, reinterpret_cast<OpExpr *>(node)->args)
-			CollectWindowFuncsInNode(static_cast<::Node *>(lfirst(lc)), {}, out);
-	}
-	else if (IsA(node, FuncExpr))
-	{
-		ListCell *lc;
-		foreach(lc, reinterpret_cast<FuncExpr *>(node)->args)
-			CollectWindowFuncsInNode(static_cast<::Node *>(lfirst(lc)), {}, out);
-	}
-	else if (IsA(node, CaseExpr))
-	{
-		auto *ce = reinterpret_cast<CaseExpr *>(node);
-		CollectWindowFuncsInNode(reinterpret_cast<::Node *>(ce->arg), {}, out);
-		ListCell *lc;
-		foreach(lc, ce->args)
-		{
-			auto *cw = static_cast<CaseWhen *>(lfirst(lc));
-			CollectWindowFuncsInNode(reinterpret_cast<::Node *>(cw->expr), {}, out);
-			CollectWindowFuncsInNode(reinterpret_cast<::Node *>(cw->result), {}, out);
-		}
-		CollectWindowFuncsInNode(reinterpret_cast<::Node *>(ce->defresult), {}, out);
-	}
-	else if (IsA(node, CoalesceExpr))
-	{
-		ListCell *lc;
-		foreach(lc, reinterpret_cast<CoalesceExpr *>(node)->args)
-			CollectWindowFuncsInNode(static_cast<::Node *>(lfirst(lc)), {}, out);
-	}
-	else if (IsA(node, BoolExpr))
-	{
-		ListCell *lc;
-		foreach(lc, reinterpret_cast<BoolExpr *>(node)->args)
-			CollectWindowFuncsInNode(static_cast<::Node *>(lfirst(lc)), {}, out);
-	}
-	else if (IsA(node, RelabelType))
-	{
-		CollectWindowFuncsInNode(reinterpret_cast<::Node *>(reinterpret_cast<RelabelType *>(node)->arg), top_name, out);
-	}
-	else if (IsA(node, NullTest))
-	{
-		CollectWindowFuncsInNode(reinterpret_cast<::Node *>(reinterpret_cast<NullTest *>(node)->arg), {}, out);
-	}
-	else if (IsA(node, NullIfExpr))
-	{
-		ListCell *lc;
-		foreach(lc, reinterpret_cast<OpExpr *>(node)->args)
-			CollectWindowFuncsInNode(static_cast<::Node *>(lfirst(lc)), {}, out);
-	}
+	YaapWindowFuncCollectContext ctx;
+	ctx.out = &out;
+	ctx.name = top_name;
+	ctx.at_top = true;
+	(void) pg_yaap_collect_window_funcs_walker(node, &ctx);
 }
 
 bool
@@ -2657,7 +2665,28 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			} cleanup{raw_vl, packed_vl};
 
 			if (pg_yaap::VolVecNumericIsSpecial(packed_vl))
-				throw yaap::UnsupportedQueryException("Unsupported query shape: special NUMERIC constant");
+			{
+				/*
+				 * NaN / Infinity have no digits.  Like any NUMERIC constant they
+				 * take the type it is cast to; an unconstrained one is the default
+				 * DECIMAL(18, 3).  The value is the code of the special value in
+				 * the bank of that type (see types/decimal.hpp).
+				 */
+				const int sign = yaap::adapter::postgres::PgNumericInfinitySign(packed_vl);
+				if (lt.physical_type == yaap::core::PhysicalType::INT128)
+				{
+					out->val.SetInt128(sign > 0 ? yaap::core::kDecimalInfinity
+									 : (sign < 0) ? yaap::core::kDecimalNegInfinity
+												  : yaap::core::kDecimalNaN);
+				}
+				else
+				{
+					out->val.SetInt64(sign > 0 ? yaap::core::kDecimal64Infinity
+									 : (sign < 0) ? yaap::core::kDecimal64NegInfinity
+												  : yaap::core::kDecimal64NaN);
+				}
+				break;
+			}
 			if (tb.canonical_typmod < VARHDRSZ)
 			{
 				const int actual_dscale = pg_yaap::VolVecNumericDscale(packed_vl);
@@ -2671,7 +2700,11 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			if (!pg_yaap::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
 			out->val.SetInt128(cw);
-			if (core::WideIntFitsInt64(cw))
+			/* The 64-bit bank keeps three codes next to INT64_MAX for -Infinity /
+			 * Infinity / NaN: a finite constant that would take one goes to the
+			 * 128-bit bank, like one that does not fit an int64. */
+			if (core::WideIntFitsInt64(cw) &&
+				!core::IsDecimalSpecial(static_cast<int64_t>(cw)))
 			{
 				out->val.SetInt64(static_cast<int64_t>(cw));
 			}
@@ -3370,6 +3403,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			relabel->resulttypmod,
 			static_cast<uint32_t>(relabel->resultcollid),
 			type_registry_).logical_type;
+		/*
+		 * A RelabelType is a no-op on the value.  The parser wraps every domain
+		 * column passed where its base type is expected in one, so a domain over
+		 * NUMERIC(p,s) arrives as DECIMAL(p,s) relabelled to the unconstrained
+		 * NUMERIC.  PostgreSQL keeps the value's digits, so keep the operand's
+		 * own type and let the column behave exactly like a plain NUMERIC(p,s)
+		 * column: retagging it as DECIMAL(18,3) used to reinterpret the scaled
+		 * integer at another scale (values off by a power of ten), and rescaling
+		 * would round away digits beyond scale 3.
+		 */
+		if (inner->return_type.id == LogicalTypeId::DECIMAL && dst.id == LogicalTypeId::DECIMAL)
+			return inner;
 		if (inner->return_type.id == dst.id &&
 			inner->return_type.physical_type == dst.physical_type)
 		{
@@ -3620,6 +3665,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const yaap::WindowFunctionKind kind = FunctionBinder::ClassifyWindow(fname);
 		if (!IsExecutorSupportedWindowKind(kind))
 			throw yaap::UnsupportedQueryException("Unsupported window function: " + fname);
+		/*
+		 * The window operator has no notion of a FILTER clause: binding the
+		 * call anyway computed the aggregate over every row of the frame
+		 * (sum(x) FILTER (WHERE ok) OVER () returned the unfiltered sum).
+		 */
+		if (window->aggfilter != nullptr)
+			throw yaap::UnsupportedQueryException(
+				"Unsupported query shape: window function with FILTER clause: " + fname);
 
 		const LogicalType base_ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(window->wintype),
@@ -3651,6 +3704,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, SubLink))
 	{
 		SubLink *sublink = reinterpret_cast<SubLink *>(pg_expr);
+		if (sublink->subLinkType == ARRAY_SUBLINK || sublink->subLinkType == CTE_SUBLINK)
+			throw yaap::UnsupportedQueryException(
+				"Unsupported SubLink type: " + SubLinkName(static_cast<int>(sublink->subLinkType)));
 		LogicalType sublink_lt = LogicalType::Boolean();
 		if (sublink->subLinkType == EXPR_SUBLINK || sublink->subLinkType == ROWCOMPARE_SUBLINK ||
 			sublink->subLinkType == MULTIEXPR_SUBLINK)
@@ -3784,6 +3840,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
 			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
 				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table or materialized view)");
+			if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
+				throw yaap::UnsupportedQueryException("Materialized view has not been populated");
 			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
 				throw yaap::UnsupportedQueryException("Temporary tables cannot be scanned by parallel workers");
 			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
@@ -3792,6 +3850,40 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (rte->inh && rel->rd_rel->relhassubclass)
 				throw yaap::UnsupportedQueryException("Unsupported inherited or partitioned parent relation");
 			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+
+			/*
+			 * VIRTUAL generated columns are not stored in the heap.  PostgreSQL's
+			 * planner substitutes the generation expression for every reference
+			 * (expand_virtual_generated_columns), but that runs inside
+			 * standard_planner, i.e. after this hook received the parse tree.  A
+			 * scan here would read the column's NULL placeholder instead of its
+			 * value, so reject the shape before registration and let PostgreSQL
+			 * run the query.
+			 */
+			if (rel->rd_att != nullptr && rel->rd_att->constr != nullptr &&
+				rel->rd_att->constr->has_generated_virtual)
+			{
+				const RTEPermissionInfo *perminfo = nullptr;
+				if (rte->perminfoindex > 0 && rteperminfos_ != nullptr &&
+					rte->perminfoindex <= list_length(rteperminfos_))
+					perminfo = static_cast<const RTEPermissionInfo *>(
+						list_nth(rteperminfos_, rte->perminfoindex - 1));
+				TupleDesc tupdesc = RelationGetDescr(rel);
+				for (int attno = 1; attno <= tupdesc->natts; ++attno)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, attno - 1);
+					/* selectedCols stores attno offset by
+					 * FirstLowInvalidHeapAttributeNumber.  Without the permission
+					 * info, be conservative and reject the scan. */
+					if (!attr->attisdropped &&
+						attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL &&
+						(perminfo == nullptr ||
+						 bms_is_member(attno - FirstLowInvalidHeapAttributeNumber, perminfo->selectedCols)))
+						throw yaap::UnsupportedQueryException(
+							std::string("Unsupported query shape: virtual generated column \"") +
+							NameStr(attr->attname) + "\" is referenced");
+				}
+			}
 
 			yaap::TableIndex table_index = GenerateTableIndex();
 			auto get = std::make_unique<yaap::LogicalGet>(
@@ -4033,8 +4125,23 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
 {
+	/*
+	 * SQL semantics: a HAVING clause without GROUP BY is one implicit group even
+	 * when the query has no aggregate function.  PostgreSQL never looks at the
+	 * table for it: the HAVING is a one-time filter over a single dummy row, so
+	 * the WHERE clause is not evaluated either (SELECT 1 FROM t WHERE 1/a = 1
+	 * HAVING true returns one row).  pg_yaap has no such dummy input: binding
+	 * the shape as an aggregate over the scan would evaluate the WHERE (and
+	 * raise where PostgreSQL does not), and dropping the aggregate node applied
+	 * the HAVING once per input row.  It stays on PostgreSQL.
+	 */
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
+	{
+		if (pg_query->havingQual != nullptr)
+			throw yaap::UnsupportedQueryException(
+				"Unsupported query shape: HAVING without aggregates or GROUP BY");
 		return input;
+	}
 
 	auto gsets = ExpandQueryGroupingSets(pg_query);
 	auto raw_gfuncs = CollectQueryGroupingFuncs(pg_query);
@@ -4774,6 +4881,10 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			: yaap::WindowFrameMode::RANGE;
 		if (fopts & FRAMEOPTION_GROUPS)
 			throw yaap::UnsupportedQueryException("Unsupported window frame mode: GROUPS");
+		if (fopts & (FRAMEOPTION_EXCLUDE_CURRENT_ROW |
+					 FRAMEOPTION_EXCLUDE_GROUP |
+					 FRAMEOPTION_EXCLUDE_TIES))
+			throw yaap::UnsupportedQueryException("Unsupported window frame EXCLUDE clause");
 		yaap::WindowFrameBound frame_start = yaap::WindowFrameBound::UNBOUNDED_PRECEDING;
 		yaap::WindowFrameBound frame_end = yaap::WindowFrameBound::CURRENT_ROW;
 		int64_t start_offset = 0;
@@ -5058,6 +5169,10 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		return input;
 
 	auto limit = std::make_unique<yaap::LogicalLimit>();
+	/* LIMITOPTION_WITH_TIES is only accepted by the parser together with an
+	 * ORDER BY clause; the final ordered emission extends the window by all
+	 * peers of the last row. */
+	limit->limit_with_ties = (pg_query->limitOption == LIMIT_OPTION_WITH_TIES);
 	if (pg_query->limitCount != nullptr)
 	{
 		limit->limit_count = BindExpression(pg_query->limitCount);
@@ -5102,11 +5217,14 @@ QueryBinder::BindQuery(::Query *pg_query)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
 		if (rte->tablesample != nullptr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE clause");
+		if (rte->lateral)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: LATERAL RTE");
 		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
 			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
 	}
 
 	rtable_ = pg_query->rtable;
+	rteperminfos_ = pg_query->rteperminfos;
 	std::vector<::CommonTableExpr *> current_cte_scope;
 	ListCell *cte_lc;
 	foreach(cte_lc, pg_query->cteList)

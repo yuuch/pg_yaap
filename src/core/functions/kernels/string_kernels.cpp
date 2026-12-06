@@ -173,6 +173,34 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	});
 }
 
+static inline uint32_t
+ComputeUtf8PrefixByteLen(const char *ptr, uint32_t byte_len, int64_t take_chars)
+{
+	if (take_chars <= 0 || byte_len == 0)
+		return 0;
+	const uint32_t ascii_check_len = static_cast<uint32_t>(
+		std::min<uint64_t>(byte_len, static_cast<uint64_t>(take_chars)));
+	uint32_t i = 0;
+	while (i < ascii_check_len && static_cast<unsigned char>(ptr[i]) < 0x80u)
+		++i;
+	if (i == ascii_check_len)
+		return ascii_check_len;
+
+	const auto *uptr = reinterpret_cast<const unsigned char *>(ptr);
+	uint32_t byte_pos = i;
+	int64_t char_idx = static_cast<int64_t>(i);
+	while (byte_pos < byte_len && char_idx < take_chars)
+	{
+		const uint32_t step = Utf8ValidatedCharLen(uptr + byte_pos, byte_len - byte_pos);
+		if (step == 0)
+			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+								"invalid byte sequence for encoding \"UTF8\"");
+		byte_pos += step;
+		++char_idx;
+	}
+	return byte_pos;
+}
+
 void
 PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
 {
@@ -192,9 +220,9 @@ PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 			arena.SetStringConstant(step.out.slot, "", 0, true);
 			return;
 		}
-		const int64_t take = std::max<int64_t>(0, lc_val);
-		const uint32_t out_len = std::min<uint32_t>(s.const_val.len, static_cast<uint32_t>(take));
-		arena.SetStringConstant(step.out.slot, batch.GetStringPtr(s.const_val), out_len, false);
+		const char *ptr = batch.GetStringPtr(s.const_val);
+		const uint32_t out_len = ComputeUtf8PrefixByteLen(ptr, s.const_val.len, lc_val);
+		arena.SetStringConstant(step.out.slot, ptr, out_len, false);
 		return;
 	}
 
@@ -219,9 +247,8 @@ PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 		}
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
 		const int64_t raw_len = l_const ? lc_val : ReadIntFromOperandRow(arena, len_op, row);
-		const int64_t take = std::max<int64_t>(0, raw_len);
-		const uint32_t out_len = std::min<uint32_t>(sr.len, static_cast<uint32_t>(take));
 		const char *ptr = EvalStringDataPtr(sr, writer.ArenaBase());
+		const uint32_t out_len = ComputeUtf8PrefixByteLen(ptr, sr.len, raw_len);
 		out_col[row] = writer.Store(ptr, out_len);
 		out_v->set_valid(row);
 	});
@@ -255,11 +282,16 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 		if ((has_len && take <= 0) || sr.len == 0)
 			return EvalStringRef{0, 0, 0};
 
+		const auto *uptr = reinterpret_cast<const unsigned char *>(ptr);
 		uint32_t byte_pos = 0;
 		int64_t char_idx = 0;
 		while (byte_pos < sr.len && char_idx < start0)
 		{
-			byte_pos = std::min<uint32_t>(sr.len, byte_pos + Utf8CharLen(static_cast<unsigned char>(ptr[byte_pos])));
+			const uint32_t step_len = Utf8ValidatedCharLen(uptr + byte_pos, sr.len - byte_pos);
+			if (step_len == 0)
+				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+									"invalid byte sequence for encoding \"UTF8\"");
+			byte_pos += step_len;
 			++char_idx;
 		}
 		const uint32_t start_byte = byte_pos;
@@ -269,10 +301,25 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 			int64_t taken = 0;
 			while (byte_pos < sr.len && taken < take)
 			{
-				byte_pos = std::min<uint32_t>(sr.len, byte_pos + Utf8CharLen(static_cast<unsigned char>(ptr[byte_pos])));
+				const uint32_t step_len = Utf8ValidatedCharLen(uptr + byte_pos, sr.len - byte_pos);
+				if (step_len == 0)
+					throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+										"invalid byte sequence for encoding \"UTF8\"");
+				byte_pos += step_len;
 				++taken;
 			}
 			end_byte = byte_pos;
+		}
+		else
+		{
+			while (byte_pos < sr.len)
+			{
+				const uint32_t step_len = Utf8ValidatedCharLen(uptr + byte_pos, sr.len - byte_pos);
+				if (step_len == 0)
+					throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+										"invalid byte sequence for encoding \"UTF8\"");
+				byte_pos += step_len;
+			}
 		}
 		const uint32_t sub_len = (end_byte > start_byte) ? (end_byte - start_byte) : 0;
 		if (sub_len == 0)
@@ -368,7 +415,14 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 					break;
 				}
 			}
-			return ascii ? static_cast<int64_t>(eff_len) : CountUtf8Codepoints(ptr, eff_len);
+			if (ascii)
+				return static_cast<int64_t>(eff_len);
+			bool utf8_ok = true;
+			const int64_t cp = CountUtf8Codepoints(ptr, eff_len, &utf8_ok);
+			if (!utf8_ok)
+				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+									"invalid byte sequence for encoding \"UTF8\"");
+			return cp;
 		}
 	};
 
@@ -438,12 +492,62 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		}
 		else if (chars_len > 1)
 		{
-			if constexpr (trim_left)
-				while (start < end && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[start]), chars_len) != nullptr)
-					++start;
-			if constexpr (trim_right)
-				while (end > start && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[end - 1]), chars_len) != nullptr)
-					--end;
+			/* The trim set is a set of characters, not of bytes.  For an all-ASCII
+			 * set byte membership equals character membership in UTF-8 and memchr
+			 * is the cheapest test.  A set holding multibyte characters has to be
+			 * matched character by character: testing its individual bytes tears
+			 * unrelated characters apart (btrim('Ǆab', 'ǅ') must leave the string
+			 * alone, and used to return invalid UTF-8). */
+			bool chars_ascii = true;
+			for (uint32_t i = 0; i < chars_len; ++i)
+			{
+				if (static_cast<unsigned char>(chars_ptr[i]) >= 0x80u)
+				{
+					chars_ascii = false;
+					break;
+				}
+			}
+			if (chars_ascii)
+			{
+				if constexpr (trim_left)
+					while (start < end && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[start]), chars_len) != nullptr)
+						++start;
+				if constexpr (trim_right)
+					while (end > start && std::memchr(chars_ptr, static_cast<unsigned char>(ptr[end - 1]), chars_len) != nullptr)
+						--end;
+			}
+			else
+			{
+				auto char_len_at = [&](uint32_t pos) {
+					return std::min<uint32_t>(sr.len - pos, Utf8CharLen(static_cast<unsigned char>(ptr[pos])));
+				};
+				/* Whether the character starting at pos is one of the set's characters. */
+				auto in_set = [&](uint32_t pos, uint32_t clen) {
+					for (uint32_t co = 0; co < chars_len;)
+					{
+						const uint32_t sl = std::min<uint32_t>(chars_len - co,
+							Utf8CharLen(static_cast<unsigned char>(chars_ptr[co])));
+						if (clen == sl && std::memcmp(ptr + pos, chars_ptr + co, sl) == 0)
+							return true;
+						co += sl;
+					}
+					return false;
+				};
+				if constexpr (trim_left)
+					while (start < end && in_set(start, char_len_at(start)))
+						start += char_len_at(start);
+				if constexpr (trim_right)
+					while (end > start)
+					{
+						/* Step back over continuation bytes to the last character's lead byte. */
+						uint32_t lead = end - 1;
+						while (lead > start && (static_cast<unsigned char>(ptr[lead]) & 0xC0u) == 0x80u)
+							--lead;
+						if (!in_set(lead, end - lead))
+							break;
+						end = lead;
+					}
+			}
 		}
 		const uint32_t new_len = end - start;
 		if (new_len == 0)
@@ -955,9 +1059,9 @@ RegisterStringKernels(FunctionRegistry &reg)
 					   LikeSelectFn<true, true>);
 	reg.RegisterKernel(NativeKernelId::kStrPrefixLike, "str.prefix_like", PrefixLikeKernelFn, kStrNoThrow,
 					   PrefixLikeSelectFn);
-	reg.RegisterKernel(NativeKernelId::kStrPrefixSlice, "str.prefix_slice", PrefixSliceKernelFn, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrPrefixSlice, "str.prefix_slice", PrefixSliceKernelFn, kStrThrow);
 	reg.RegisterKernel(NativeKernelId::kStrSubstring, "str.substring", SubstringKernelFn, kStrThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLength, "str.length", StringLengthKernelFn<false>, kStrNoThrow);
+	reg.RegisterKernel(NativeKernelId::kStrLength, "str.length", StringLengthKernelFn<false>, kStrThrow);
 	reg.RegisterKernel(NativeKernelId::kStrByteLen, "str.byte_len", StringLengthKernelFn<true>, kStrNoThrow);
 	reg.RegisterKernel(NativeKernelId::kStrBtrim, "str.btrim", TrimKernelFn<0>, kStrNoThrow);
 	reg.RegisterKernel(NativeKernelId::kStrLtrim, "str.ltrim", TrimKernelFn<1>, kStrNoThrow);

@@ -109,6 +109,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		WorkerTaskRuntime rt;
 		rt.exec_ctx = ExecCtx{worker_mcxt, dsa, worker_index, ctl};
 		rt.control = ctl;
+		/* This thread reports and reads the query's special NUMERIC values
+		 * (yaap::core::decimal_special) until it detaches below. */
+		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(ctl));
 		YaapTraceAttachProcess(ctl, dsa, worker_index, MyProcPid);
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_START,
 		                   YaapTraceCategory::EXECUTION,
@@ -246,9 +249,13 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
 				FreeErrorData(edata);
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
-				PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-				if (leader != nullptr)
-					SetLatch(&leader->procLatch);
+				/* The control block goes away with this query: stop writing to it. */
+				yaap::core::decimal_special::Detach();
+				{
+					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+					if (leader != nullptr)
+						SetLatch(&leader->procLatch);
+				}
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
@@ -259,6 +266,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		                   YAAP_TRACE_INVALID_ID,
 		                   YAAP_TRACE_INVALID_ID,
 		                   0);
+		yaap::core::decimal_special::Detach();
 		YaapTraceDetachProcess(false);
 
 		rt.per_pipeline.clear();

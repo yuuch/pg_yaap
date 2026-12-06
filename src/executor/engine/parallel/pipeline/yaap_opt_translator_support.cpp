@@ -184,6 +184,10 @@ AnalyzeLimitNode(const PhysicalLimit &limit, SupportContext &ctx)
 		if (!optimizer_translator_detail::TryParseLimitExpression(limit.limit_offset, off))
 			return MakeSupportError(ctx, "LIMIT offset is not a non-negative constant");
 	}
+	if (limit.with_ties &&
+		(limit.children.size() != 1 || !limit.children[0] ||
+		 limit.children[0]->type != PhysicalOperatorType::ORDER_BY))
+		return MakeSupportError(ctx, "WITH TIES limit requires the ORDER BY directly below it");
 	return AnalyzeChildren(limit, ctx, 1);
 }
 
@@ -389,7 +393,12 @@ const char *
 OptimizerOpTypeName(const PhysicalOperator &op)
 {
 	if (IsTopNNode(op))
-		return "TOP_N";
+	{
+		/* A WITH TIES limit is cut from the sorted output (peers of the last row
+		 * are added), it is not a fixed-size Top-N. */
+		const auto &limit = static_cast<const PhysicalLimit &>(op);
+		return limit.with_ties ? "LIMIT_WITH_TIES" : "TOP_N";
+	}
 
 	switch (op.type)
 	{
@@ -662,6 +671,8 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		uint64_t limit_count = 0;
 		if (TryParseLimitExpression(limit.limit_count, limit_count))
 			details.push_back("top=" + std::to_string(limit_count));
+		if (limit.with_ties)
+			details.push_back("with_ties");
 		details.push_back("keys=" + std::to_string(order.orders.size()));
 		return details;
 	}

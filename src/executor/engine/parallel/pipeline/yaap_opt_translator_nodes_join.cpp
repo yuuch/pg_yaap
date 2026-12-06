@@ -273,10 +273,15 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
+	/* A correlated scalar subquery yields one result row for every outer row, so
+	 * the SINGLE join must keep outer rows without a match (NULL-extended).  The
+	 * right input only guarantees a row per outer row when it is itself scalar
+	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
+	 * no matter how many conditions are attached to the join. */
 	const bool left_outer_single =
 		scalar_delim_join &&
 		!join.correlated_columns.empty() &&
-		join.conditions.size() == join.correlated_columns.size();
+		!IsScalarPhysicalNode(join.children[1].get());
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
 	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;
@@ -1678,6 +1683,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.outputs = std::move(output_bindings);
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_offset = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
@@ -1803,6 +1810,8 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	out.outputs = std::move(output_bindings);
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_offset = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	return true;
 }

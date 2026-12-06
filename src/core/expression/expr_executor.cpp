@@ -200,6 +200,49 @@ CopySameBankRows(const EvalCtx &ctx,
 	});
 }
 
+/*
+ * Copies into the 64-bit bank: a DECIMAL source keeps -Infinity / Infinity / NaN
+ * as their 64-bit-bank codes (and must fit when finite); a value of another
+ * type is cut to its low 64 bits as it always was.
+ *
+ * The row loops only need the first test, so the error and the special codes
+ * stay out of line.
+ */
+static int64_t
+NarrowCopyToInt64Slow(NumericWideInt w)
+{
+	if (IsDecimalSpecial(w))
+	{
+		switch (DecimalClassify(w))
+		{
+			case DecimalSpecial::kNegInf: return kDecimal64NegInfinity;
+			case DecimalSpecial::kPosInf: return kDecimal64Infinity;
+			default:                      return kDecimal64NaN;
+		}
+	}
+	throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+						"numeric value out of range for 64-bit decimal");
+}
+
+static inline int64_t
+NarrowCopyToInt64(const StepOperand &src, NumericWideInt w)
+{
+	const int64_t low = static_cast<int64_t>(WideIntLow64(w));
+	if (src.type.id != LogicalTypeId::DECIMAL)
+		return low;
+	if (WideIntFitsInt64(w) && !IsDecimalSpecial(low))
+		return low;
+	return NarrowCopyToInt64Slow(w);
+}
+
+/* Read a 64-bit-bank value in the 128-bit bank; a DECIMAL keeps the meaning of
+ * its -Infinity / Infinity / NaN codes instead of becoming a huge number. */
+inline NumericWideInt
+WidenCopyFromInt64(const StepOperand &src, int64_t v) noexcept
+{
+	return src.type.id == LogicalTypeId::DECIMAL ? DecimalWiden(v) : WideIntFromInt64(v);
+}
+
 static NumericWideInt
 ReadConstantAsInt128(const EvalBatchArena &arena, const StepOperand &src) noexcept
 {
@@ -209,7 +252,7 @@ ReadConstantAsInt128(const EvalBatchArena &arena, const StepOperand &src) noexce
 		case PhysicalType::INT16:  return WideIntFromInt64(static_cast<int64_t>(arena.ConstantInt16(src.slot)));
 		case PhysicalType::INT32:  return WideIntFromInt64(static_cast<int64_t>(arena.ConstantInt32(src.slot)));
 		case PhysicalType::UINT32: return WideIntFromInt64(static_cast<int64_t>(arena.ConstantUInt32(src.slot)));
-		case PhysicalType::INT64:  return WideIntFromInt64(arena.ConstantInt64(src.slot));
+		case PhysicalType::INT64:  return WidenCopyFromInt64(src, arena.ConstantInt64(src.slot));
 		case PhysicalType::INT128: return arena.ConstantInt128(src.slot);
 		default:                   return WideIntFromInt64(0);
 	}
@@ -224,7 +267,7 @@ ReadFlatAsInt128(const EvalBatchArena &arena, const StepOperand &src, uint16_t r
 		case PhysicalType::INT16:  return WideIntFromInt64(static_cast<int64_t>(arena.TryInt16Slot(src.slot)[row]));
 		case PhysicalType::INT32:  return WideIntFromInt64(static_cast<int64_t>(arena.TryInt32Slot(src.slot)[row]));
 		case PhysicalType::UINT32: return WideIntFromInt64(static_cast<int64_t>(arena.TryUInt32Slot(src.slot)[row]));
-		case PhysicalType::INT64:  return WideIntFromInt64(arena.TryInt64Slot(src.slot)[row]);
+		case PhysicalType::INT64:  return WidenCopyFromInt64(src, arena.TryInt64Slot(src.slot)[row]);
 		case PhysicalType::INT128: return arena.TryInt128Slot(src.slot)[row];
 		default:                   return WideIntFromInt64(0);
 	}
@@ -272,6 +315,22 @@ CopySlotActiveRows(const EvalCtx &ctx,
 	const PhysicalType src_bank = src.BankType();
 	const PhysicalType dst_bank = dst.BankType();
 
+	/*
+	 * The DECIMAL special-value property travels with the copied rows.  A copy
+	 * over the whole batch hands the destination the source's promise; inside a
+	 * CASE mask it only adds rows, so it can only turn "may" on: a branch that
+	 * holds no special value must not undo what another branch promised.
+	 */
+	if (dst.type.id == LogicalTypeId::DECIMAL)
+	{
+		const bool src_may = src.type.id == LogicalTypeId::DECIMAL && ctx.decimal_special_seen &&
+							 arena->DecimalMayHaveSpecial(src.slot);
+		if (ctx.active_rows_override == nullptr)
+			arena->SetDecimalMayHaveSpecial(dst.slot, src_may);
+		else if (src_may)
+			arena->SetDecimalMayHaveSpecial(dst.slot, true);
+	}
+
 	if (src.slot == dst.slot && src_bank == dst_bank)
 	{
 		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
@@ -312,7 +371,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 				case PhysicalType::INT16:  arena->SetInt16Constant(dst.slot, static_cast<int16_t>(WideIntLow64(w)), false); return;
 				case PhysicalType::INT32:  arena->SetInt32Constant(dst.slot, static_cast<int32_t>(WideIntLow64(w)), false); return;
 				case PhysicalType::UINT32: arena->SetUInt32Constant(dst.slot, static_cast<uint32_t>(WideIntLow64(w)), false); return;
-				case PhysicalType::INT64:  arena->SetInt64Constant(dst.slot, static_cast<int64_t>(WideIntLow64(w)), false); return;
+				case PhysicalType::INT64:  arena->SetInt64Constant(dst.slot, NarrowCopyToInt64(src, w), false); return;
 				case PhysicalType::INT128: arena->SetInt128Constant(dst.slot, w, false); return;
 				default: break;
 			}
@@ -349,7 +408,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 				break;
 			case PhysicalType::INT64:
 				FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
-					*arena, batch, ctx, dst.slot, static_cast<int64_t>(WideIntLow64(ReadConstantAsInt128(*arena, src))), dst_v);
+					*arena, batch, ctx, dst.slot, NarrowCopyToInt64(src, ReadConstantAsInt128(*arena, src)), dst_v);
 				break;
 			case PhysicalType::INT128:
 				FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
@@ -472,7 +531,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 		{
 			int64_t *out_ptr = arena->EnsureInt64Slot(dst.slot);
 			copy_converted([&](uint16_t row) {
-				out_ptr[row] = static_cast<int64_t>(WideIntLow64(ReadFlatAsInt128(*arena, src, row)));
+				out_ptr[row] = NarrowCopyToInt64(src, ReadFlatAsInt128(*arena, src, row));
 			});
 			break;
 		}
@@ -533,7 +592,7 @@ WriteSingleRowFromConstant(EvalBatchArena &arena,
 			arena.EnsureUInt32Slot(dst.slot)[row] = static_cast<uint32_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
 			break;
 		case PhysicalType::INT64:
-			arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(ReadConstantAsInt128(arena, src)));
+			arena.EnsureInt64Slot(dst.slot)[row] = NarrowCopyToInt64(src, ReadConstantAsInt128(arena, src));
 			break;
 		case PhysicalType::INT128:
 			arena.EnsureInt128Slot(dst.slot)[row] = ReadConstantAsInt128(arena, src);
@@ -573,7 +632,7 @@ WriteSingleRowFromFlat(EvalBatchArena &arena,
 			arena.EnsureUInt32Slot(dst.slot)[row] = static_cast<uint32_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
 			break;
 		case PhysicalType::INT64:
-			arena.EnsureInt64Slot(dst.slot)[row] = static_cast<int64_t>(WideIntLow64(ReadFlatAsInt128(arena, src, row)));
+			arena.EnsureInt64Slot(dst.slot)[row] = NarrowCopyToInt64(src, ReadFlatAsInt128(arena, src, row));
 			break;
 		case PhysicalType::INT128:
 			arena.EnsureInt128Slot(dst.slot)[row] = ReadFlatAsInt128(arena, src, row);
@@ -776,6 +835,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 	if (program.exprs.empty())
 		return CopyActiveRowsToSel(ctx, batch, out_sel);
 
+	ctx.decimal_special_seen = decimal_special::Seen();
 	SelectionCtxGuard guard(ctx);
 	EvalBatchArena &arena = *batch.arena;
 	uint16_t buf_a[kMaxChunkRows];
@@ -904,6 +964,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	if (n_steps == 0 || batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
 		return;
 
+	ctx.decimal_special_seen = decimal_special::Seen();
 	EvalBatchArena &arena = *batch.arena;
 	std::vector<std::unique_ptr<MaskFrame>> mask_frames;
 	auto active_frame = [&]() -> MaskFrame * {
@@ -923,6 +984,25 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		return true;
 	};
 	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
+
+	/* Defense in depth for the per-vector property: once the query has a special
+	 * NUMERIC value, every DECIMAL step output starts as "may hold one" and the
+	 * kernels promise "holds none" as they write.  An output slot that is also an
+	 * input of its own step (in place) keeps the promise of its producer. */
+	if (ctx.decimal_special_seen)
+	{
+		for (uint16_t idx = first_step; idx < end_step; ++idx)
+		{
+			const SerializedExprStep &step = program.steps[idx];
+			if (step.out.type.id != LogicalTypeId::DECIMAL)
+				continue;
+			bool in_place = false;
+			for (uint8_t a = 0; a < step.n_args; ++a)
+				in_place |= (program.GetArg(step, a).slot == step.out.slot);
+			if (!in_place)
+				arena.SetDecimalMayHaveSpecial(step.out.slot, true);
+		}
+	}
 
 	for (uint16_t idx = first_step; idx < end_step; ++idx)
 	{
@@ -988,6 +1068,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_INT64:
 			{
 				const int64_t c = static_cast<int64_t>(step.imm_u64);
+				const bool is_decimal = (step.out.type.id == LogicalTypeId::DECIMAL);
+				if (is_decimal && IsDecimalSpecial(c))
+					decimal_special::Note();
 				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt64Constant(step.out.slot, c, false);
 				else
@@ -995,7 +1078,11 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					arena.ClearConstant(step.out.slot);
 					FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
 						arena, batch, ctx, step.out.slot, c, arena.EnsureValiditySlot(step.out.slot));
+					if (is_decimal)
+						arena.SetDecimalMayHaveSpecial(step.out.slot, IsDecimalSpecial(c));
 				}
+				if (is_decimal && IsDecimalSpecial(c))
+					ctx.decimal_special_seen = true;
 				break;
 			}
 
@@ -1005,6 +1092,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_INT128 offset out of bounds");
 				NumericWideInt w{};
 				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
+				const bool is_decimal = (step.out.type.id == LogicalTypeId::DECIMAL);
+				if (is_decimal && IsDecimalSpecial(w))
+					decimal_special::Note();
 				if (can_emit_const_slot(step.out.slot))
 					arena.SetInt128Constant(step.out.slot, w, false);
 				else
@@ -1012,7 +1102,11 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					arena.ClearConstant(step.out.slot);
 					FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
 						arena, batch, ctx, step.out.slot, w, arena.EnsureValiditySlot(step.out.slot));
+					if (is_decimal)
+						arena.SetDecimalMayHaveSpecial(step.out.slot, IsDecimalSpecial(w));
 				}
+				if (is_decimal && IsDecimalSpecial(w))
+					ctx.decimal_special_seen = true;
 				break;
 			}
 
@@ -1111,6 +1205,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 				arena.ClearConstant(step.out.slot);
 				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+				/* Every row starts out NULL; each commit merges what its branch may hold. */
+				arena.SetDecimalMayHaveSpecial(step.out.slot, false);
 
 				if (batch.IsDenseFlat(ctx))
 				{
@@ -1208,6 +1304,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				{
 					const StepOperand &val_op = program.GetArg(step, 0);
 					CopySlotActiveRows(ctx, batch, val_op, step.out);
+					if ((ctx.decimal_special_seen && val_op.type.id == LogicalTypeId::DECIMAL &&
+						   arena.DecimalMayHaveSpecial(val_op.slot)))
+						arena.SetDecimalMayHaveSpecial(step.out.slot, true);
 				}
 				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;
@@ -1256,6 +1355,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					}
 					frame.remaining_count = new_rem;
 				}
+				if ((ctx.decimal_special_seen && cand_op.type.id == LogicalTypeId::DECIMAL &&
+						   arena.DecimalMayHaveSpecial(cand_op.slot)))
+					arena.SetDecimalMayHaveSpecial(step.out.slot, true);
 
 				ctx.active_rows_override = frame.remaining;
 				ctx.active_count_override = frame.remaining_count;

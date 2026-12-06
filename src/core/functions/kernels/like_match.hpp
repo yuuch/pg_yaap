@@ -26,16 +26,64 @@ Utf8CharLen(unsigned char lead) noexcept
 	return 1;
 }
 
-inline int64_t
-CountUtf8Codepoints(const char *ptr, uint32_t len) noexcept
+inline uint32_t
+Utf8ValidatedCharLen(const unsigned char *ptr, uint32_t remaining) noexcept
 {
+	if (remaining == 0)
+		return 0;
+	const unsigned char b0 = ptr[0];
+	if (b0 < 0x80u)
+		return 1;
+	if (b0 >= 0xC2u && b0 <= 0xDFu)
+	{
+		if (remaining < 2 || (ptr[1] & 0xC0u) != 0x80u)
+			return 0;
+		return 2;
+	}
+	if (b0 >= 0xE0u && b0 <= 0xEFu)
+	{
+		if (remaining < 3 || (ptr[1] & 0xC0u) != 0x80u || (ptr[2] & 0xC0u) != 0x80u)
+			return 0;
+		if (b0 == 0xE0u && ptr[1] < 0xA0u)
+			return 0;
+		if (b0 == 0xEDu && ptr[1] > 0x9Fu)
+			return 0;
+		return 3;
+	}
+	if (b0 >= 0xF0u && b0 <= 0xF4u)
+	{
+		if (remaining < 4 || (ptr[1] & 0xC0u) != 0x80u ||
+			(ptr[2] & 0xC0u) != 0x80u || (ptr[3] & 0xC0u) != 0x80u)
+			return 0;
+		if (b0 == 0xF0u && ptr[1] < 0x90u)
+			return 0;
+		if (b0 == 0xF4u && ptr[1] > 0x8Fu)
+			return 0;
+		return 4;
+	}
+	return 0;
+}
+
+inline int64_t
+CountUtf8Codepoints(const char *ptr, uint32_t len, bool *out_valid = nullptr) noexcept
+{
+	const auto *uptr = reinterpret_cast<const unsigned char *>(ptr);
 	uint32_t pos = 0;
 	int64_t chars = 0;
 	while (pos < len)
 	{
-		pos = std::min<uint32_t>(len, pos + Utf8CharLen(static_cast<unsigned char>(ptr[pos])));
+		const uint32_t step = Utf8ValidatedCharLen(uptr + pos, len - pos);
+		if (step == 0)
+		{
+			if (out_valid != nullptr)
+				*out_valid = false;
+			return chars;
+		}
+		pos += step;
 		++chars;
 	}
+	if (out_valid != nullptr)
+		*out_valid = true;
 	return chars;
 }
 

@@ -272,6 +272,42 @@ void UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
  */
 void InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr);
 
+/*
+ * True when a SUM / AVG / STDDEV input of `chunk` may hold a special NUMERIC
+ * value: only once the query has produced one, and only for a vector whose
+ * producer has not promised the contrary.  The aggregate update entry points
+ * test it once per chunk and switch from their tight loops to
+ * UpdateAggregatesSpecial, a row at a time.
+ */
+bool DecimalAggInputMayHaveSpecial(const TupleDataLayout *layout,
+                                   const PipelineChunk &chunk) noexcept;
+
+/*
+ * The aggregates of one input row for a chunk with a special SUM / AVG / STDDEV
+ * input: -Infinity / Infinity / NaN go to the flags of the SUM / AVG state
+ * (see kDecSumFlagNaN) and make STDDEV NaN; every other aggregate is updated as
+ * UpdateAggregates does it.
+ */
+void UpdateAggregatesSpecial(const TupleDataLayout *layout,
+                             uint8_t *row_ptr,
+                             const PipelineChunk &chunk,
+                             uint16_t row_idx,
+                             TupleDataCollection *tdc = nullptr);
+
+/* UpdateAggregatesSpecial for one aggregate. */
+void UpdateAggregateSpecial(const TdcAggregateDesc &agg,
+                            uint8_t *row_ptr,
+                            const PipelineChunk &chunk,
+                            uint16_t row_idx,
+                            TupleDataCollection *tdc);
+
+/*
+ * An aggregate source starting a new output chunk: its DECIMAL result vectors
+ * hold no special NUMERIC value unless the gather of a row writes one.
+ */
+void ResetAggregateOutputDecimalSpecial(const TupleDataLayout *layout,
+                                        PipelineChunk &chunk) noexcept;
+
 void UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
                               uint8_t *row_ptr,
                               const PipelineChunk &chunk,
