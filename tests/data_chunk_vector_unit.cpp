@@ -1,6 +1,8 @@
 extern "C" {
 #include "postgres.h"
+#include "fmgr.h"
 #include "utils/memutils.h"
+#include "utils/numeric.h"
 }
 
 #include <cassert>
@@ -9,13 +11,13 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 
-#include "core/data_chunk.hpp"
+#include "vector/data_chunk.hpp"
 #include "expression/expr_executor.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/like_match.hpp"
-#include "parallel/pipeline/physical_filter.hpp"
-#include "parallel/pipeline/pipeline_expr_eval.hpp"
+#include "operators/filter_proj/physical_filter.hpp"
+#include "runtime/pipeline_expr_eval.hpp"
 #include "util/bitmask_util.hpp"
 
 MemoryContext CurrentMemoryContext = nullptr;

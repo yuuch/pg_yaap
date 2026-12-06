@@ -30,7 +30,7 @@
 
 #include "adapter/postgres/compat/pg_compat.h"
 #include "adapter/postgres/host_adapter_init.h"
-#include "executor/engine/yaap_jit_provider.h"
+#include "executor/vector/yaap_jit_provider.h"
 #include "execute.h"
 #include "optimizer_registry.h"
 #include "state.h"

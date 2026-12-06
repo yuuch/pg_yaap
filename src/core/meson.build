@@ -6,6 +6,7 @@ yaap_core_sources = files(
   'expression/expression.cpp',
   'expression/host_runtime_bridge.cpp',
   'expression/expr_executor.cpp',
+  'expression/expr_compiler.cpp',
   'functions/aggregate_function.cpp',
   'functions/function_registry.cpp',
   'functions/kernels/arithmetic_kernels.cpp',

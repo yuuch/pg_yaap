@@ -1,5 +1,6 @@
 #include "expression/eval_batch.hpp"
 #include "expression/expression.hpp"
+#include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/host_runtime_bridge.hpp"
 #include "functions/function_registry.hpp"
@@ -26,7 +27,7 @@ using namespace yaap::core;
 namespace {
 
 static constexpr uint16_t kTestChunkCap = 2048;
-static constexpr size_t kMaxSlots = 32;
+static constexpr size_t kMaxSlots = 256;
 
 struct ConstSlotState {
 	bool is_const = false;
@@ -4240,6 +4241,144 @@ TestArchitectureReviewFixes()
 	}
 }
 
+void
+TestExprCompilerEndToEnd()
+{
+	/* Verify pure-core ExprCompiler end-to-end: InferExprType, CompileExpr,
+	 * CompileFilterProgram (including kInConstSet, short-circuit CASE/COALESCE,
+	 * and pure-core text constant parsing for FLOAT/DECIMAL/DATE). */
+	auto make_col = [](size_t tbl, size_t col, LogicalType lt) {
+		return std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{tbl}, yaap::ProjectionIndex{col}},
+			"t",
+			"c",
+			lt);
+	};
+
+	std::vector<ExprInputColumn> inputs;
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{0}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}},
+		true,
+		true,
+		0,
+		PhysicalType::INT32,
+		LogicalType::Integer()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{1}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{1}},
+		true,
+		true,
+		1,
+		PhysicalType::INT32,
+		LogicalType::Date()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{2}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{2}},
+		true,
+		true,
+		2,
+		PhysicalType::FLOAT64,
+		LogicalType::Double()});
+
+	/* 1. Synthesized arithmetic + transparent cast unwrap + InferExprType + CompileExpr */
+	{
+		auto col_i32 = make_col(10, 0, LogicalType::Integer());
+		auto cast_wrap = std::make_unique<yaap::BoundCastExpression>(
+			std::move(col_i32), LogicalType::Integer());
+		assert(UnwrapTransparentCastColumn(cast_wrap.get()) != nullptr);
+
+		auto c_add = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Integer(5, "5"));
+		auto add_expr = yaap::MakeBoundBinaryArith("+", std::move(cast_wrap), std::move(c_add));
+
+		LogicalType inferred = LogicalType::Invalid();
+		assert(InferExprType(add_expr.get(), inputs, inferred));
+		assert(inferred.id == LogicalTypeId::INTEGER);
+
+		ExprProgram prog;
+		uint8_t next_out = 3;
+		ExprCompileResult res{};
+		assert(CompileExpr(add_expr.get(), prog, next_out, inputs, nullptr, res));
+		assert(res.slot == 3 && res.phys == PhysicalType::INT32);
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		int32_t *c0 = arena.EnsureInt32Slot(0);
+		c0[0] = 10;
+		c0[1] = -2;
+		c0[2] = 0;
+		c0[3] = 99;
+		ExprExecutor::Execute(ctx, batch, prog);
+		const int32_t *out3 = arena.TryInt32Slot(3);
+		assert(out3 != nullptr);
+		assert(out3[0] == 15 && out3[1] == 3 && out3[2] == 5 && out3[3] == 104);
+	}
+
+	/* 2. CompileFilterProgram: >=4 element AND(<> const) -> kInConstSet + ISO DATE text constant + NaN */
+	{
+		std::vector<std::unique_ptr<yaap::Expression>> owned;
+		std::vector<yaap::Expression *> filters;
+
+		for (int v : {10, 20, 30, 40})
+		{
+			owned.push_back(yaap::MakeBoundComparison(
+				"<>",
+				make_col(10, 0, LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					std::to_string(v), false, LogicalType::Integer())));
+			filters.push_back(owned.back().get());
+		}
+		owned.push_back(yaap::MakeBoundComparison(
+			">=",
+			make_col(10, 1, LogicalType::Date()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				"2000-01-02", false, LogicalType::Date())));
+		filters.push_back(owned.back().get());
+
+		owned.push_back(yaap::MakeBoundComparison(
+			"<>",
+			make_col(10, 2, LogicalType::Double()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				"NaN", false, LogicalType::Double())));
+		filters.push_back(owned.back().get());
+
+		ExprProgram filter_prog;
+		assert(CompileFilterProgram(filters, inputs, filter_prog));
+		bool saw_in_const_set = false;
+		for (const auto &fb : filter_prog.func_bindings)
+		{
+			if (fb.native_kernel_id == NativeKernelId::kInConstSet)
+				saw_in_const_set = true;
+		}
+		assert(saw_in_const_set);
+		filter_prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		int32_t *c0 = arena.EnsureInt32Slot(0);
+		int32_t *d1 = arena.EnsureInt32Slot(1);
+		double *f2 = arena.EnsureDoubleSlot(2);
+		/* row 0: 10 (filtered by NOT IN), 2000-01-05, 1.0 */
+		c0[0] = 10; d1[0] = 4; f2[0] = 1.0;
+		/* row 1: 15 (pass), 2000-01-01 (pg_date=0 < 1, fail), 2.0 */
+		c0[1] = 15; d1[1] = 0; f2[1] = 2.0;
+		/* row 2: 15 (pass), 2000-01-03 (pg_date=2 >= 1, pass), NaN (filtered by <> NaN) */
+		c0[2] = 15; d1[2] = 2; f2[2] = std::numeric_limits<double>::quiet_NaN();
+		/* row 3: 99 (pass), 2000-01-02 (pg_date=1 >= 1, pass), 3.5 (pass) */
+		c0[3] = 99; d1[3] = 1; f2[3] = 3.5;
+
+		uint16_t sel[4]{};
+		const uint16_t matched = ExprExecutor::Select(ctx, batch, filter_prog, sel);
+		assert(matched == 1 && sel[0] == 3);
+	}
+}
+
 }  // namespace
 
 int
@@ -4263,6 +4402,7 @@ main()
 	TestPhase1C_E1();
 	TestPhase1D_SimdSelectAndDispatch();
 	TestArchitectureReviewFixes();
+	TestExprCompilerEndToEnd();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

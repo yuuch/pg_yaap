@@ -11,6 +11,9 @@ extern "C" {
 #include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <utility>
@@ -146,6 +149,74 @@ TryGetNonNegativeIntConstant(const yaap::Expression *expr, int64_t &out_val)
 		default:
 			return false;
 	}
+}
+
+bool
+TryParseLimitUInt64Text(const std::string &text, uint64_t &out) noexcept
+{
+	const char *ptr = text.c_str();
+	while (*ptr != '\0' && std::isspace(static_cast<unsigned char>(*ptr)))
+		++ptr;
+	if (*ptr == '\0' || *ptr == '-')
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	unsigned long long value = std::strtoull(ptr, &end, 10);
+	if (errno != 0 || end == ptr)
+		return false;
+	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+		++end;
+	if (*end != '\0')
+		return false;
+	out = static_cast<uint64_t>(value);
+	return true;
+}
+
+bool
+IsLimitCoercionFunctionName(const std::string &name) noexcept
+{
+	return name == "int8" || name == "int4" || name == "int2" ||
+		   name == "numeric" || name == "float8" || name == "float4";
+}
+
+bool
+TryParseLimitValue(const yaap::Expression *expr, uint64_t &out)
+{
+	if (expr == nullptr)
+		return false;
+	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+	{
+		const auto &c = static_cast<const yaap::BoundConstantExpression &>(*expr);
+		if (c.IsNull())
+			return false;
+		if (c.val.HasInt64())
+		{
+			const int64_t val = c.val.GetInt64();
+			if (val < 0)
+				return false;
+			out = static_cast<uint64_t>(val);
+			return true;
+		}
+		return TryParseLimitUInt64Text(c.Text(), out);
+	}
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+		if (cast.child != nullptr &&
+			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			return TryParseLimitValue(cast.child.get(), out);
+		return false;
+	}
+	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunctionName(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return TryParseLimitValue(func.children[0].get(), out);
+	}
+	return false;
 }
 
 bool
@@ -411,7 +482,7 @@ IsSingleJoinBuildUnique(const yaap::PhysicalHashJoin &j,
 }
 
 CapabilityValidationResult
-ValidateExpression(const yaap::Expression *expr)
+ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = false)
 {
 	if (expr == nullptr)
 		return Reject("null expression node");
@@ -433,7 +504,7 @@ ValidateExpression(const yaap::Expression *expr)
 				return Reject("unbound scalar function: " + fn.function_name);
 			for (const auto &ch : fn.children)
 			{
-				auto r = ValidateExpression(ch.get());
+				auto r = ValidateExpression(ch.get(), false);
 				if (!r.supported)
 					return r;
 			}
@@ -441,12 +512,14 @@ ValidateExpression(const yaap::Expression *expr)
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
+			if (!allow_root_aggregate)
+				return Reject("unexpected BOUND_AGGREGATE outside aggregate operator");
 			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
 			if (!agg.bound_agg.IsValid())
 				return Reject("unsupported aggregate kind: " + agg.function_name);
 			for (const auto &ch : agg.children)
 			{
-				auto r = ValidateExpression(ch.get());
+				auto r = ValidateExpression(ch.get(), false);
 				if (!r.supported)
 					return r;
 			}
@@ -457,7 +530,7 @@ ValidateExpression(const yaap::Expression *expr)
 			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(*expr);
 			for (const auto &ch : conj.children)
 			{
-				auto r = ValidateExpression(ch.get());
+				auto r = ValidateExpression(ch.get(), false);
 				if (!r.supported)
 					return r;
 			}
@@ -470,16 +543,16 @@ ValidateExpression(const yaap::Expression *expr)
 				return Reject("empty CASE expression");
 			for (const auto &chk : c.case_checks)
 			{
-				auto rw = ValidateExpression(chk.when_expr.get());
+				auto rw = ValidateExpression(chk.when_expr.get(), false);
 				if (!rw.supported)
 					return rw;
-				auto rt = ValidateExpression(chk.then_expr.get());
+				auto rt = ValidateExpression(chk.then_expr.get(), false);
 				if (!rt.supported)
 					return rt;
 			}
 			if (c.else_expr)
 			{
-				auto re = ValidateExpression(c.else_expr.get());
+				auto re = ValidateExpression(c.else_expr.get(), false);
 				if (!re.supported)
 					return re;
 			}
@@ -490,7 +563,7 @@ ValidateExpression(const yaap::Expression *expr)
 			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
 			if (!cast.bound_fn.IsValid())
 				return Reject("unbound cast expression");
-			return ValidateExpression(cast.child.get());
+			return ValidateExpression(cast.child.get(), false);
 		}
 		default:
 			return Reject("unrecognized expression variant");
@@ -561,24 +634,133 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 }
 
 CapabilityValidationResult
+ValidateScanFilterColRefs(const yaap::Expression *expr, const yaap::PhysicalTableScan &scan)
+{
+	if (expr == nullptr)
+		return {true, ""};
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		{
+			const auto &col = static_cast<const yaap::BoundColumnRefExpression &>(*expr);
+			if (col.binding.table_index.index == scan.table_index.index)
+			{
+				const size_t idx = col.binding.column_index.index;
+				if (idx >= scan.column_types.size())
+					return Reject("table scan filter references out-of-range column index");
+				const LogicalType &lt = scan.column_types[idx].logical_type;
+				if (!lt.IsValid() || !lt.IsPassThroughSafe())
+					return Reject("table scan filter references unsupported column type");
+			}
+			return {true, ""};
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+			for (const auto &ch : static_cast<const yaap::BoundFunctionExpression &>(*expr).children)
+			{
+				auto r = ValidateScanFilterColRefs(ch.get(), scan);
+				if (!r.supported) return r;
+			}
+			return {true, ""};
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression &>(*expr).children)
+			{
+				auto r = ValidateScanFilterColRefs(ch.get(), scan);
+				if (!r.supported) return r;
+			}
+			return {true, ""};
+		case yaap::ExpressionType::BOUND_CAST:
+			return ValidateScanFilterColRefs(
+				static_cast<const yaap::BoundCastExpression &>(*expr).child.get(), scan);
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &c = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : c.case_checks)
+			{
+				auto rw = ValidateScanFilterColRefs(chk.when_expr.get(), scan);
+				if (!rw.supported) return rw;
+				auto rt = ValidateScanFilterColRefs(chk.then_expr.get(), scan);
+				if (!rt.supported) return rt;
+			}
+			return ValidateScanFilterColRefs(c.else_expr.get(), scan);
+		}
+		default:
+			return {true, ""};
+	}
+}
+
+CapabilityValidationResult
 ValidateTableScan(const yaap::PhysicalTableScan &scan)
 {
+	if (!scan.children.empty())
+		return Reject("TABLE_SCAN should not have children");
 	if (scan.relid == 0)
 		return Reject("table scan relid is invalid");
 
-	for (const yaap::ProjectionIndex &proj : scan.projected_columns)
+	Relation rel = relation_open(scan.relid, AccessShareLock);
+	if (rel == nullptr)
+		return Reject("table scan relation_open failed");
+	TupleDesc tupdesc = RelationGetDescr(rel);
+
+	if (scan.projected_columns.empty())
 	{
-		if (proj.index >= scan.column_types.size())
-			return Reject("projected column index out of range");
-		const LogicalType &lt = scan.column_types[proj.index].logical_type;
-		if (!lt.IsValid() || !lt.IsPassThroughSafe())
-			return Reject("table scan projects unsupported column type");
+		size_t non_dropped = 0;
+		for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
+			if (attr->attisdropped)
+				continue;
+			++non_dropped;
+			if (static_cast<size_t>(attidx) >= scan.column_types.size())
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("table scan column index out of range");
+			}
+			const LogicalType &lt = scan.column_types[attidx].logical_type;
+			if (!lt.IsValid() || !lt.IsPassThroughSafe())
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("table scan projects unsupported column type");
+			}
+		}
+		if (non_dropped == 0)
+		{
+			relation_close(rel, AccessShareLock);
+			return Reject("table scan relation has no non-dropped columns");
+		}
 	}
+	else
+	{
+		for (const yaap::ProjectionIndex &proj : scan.projected_columns)
+		{
+			if (proj.index >= static_cast<size_t>(tupdesc->natts) ||
+				TupleDescAttr(tupdesc, static_cast<int>(proj.index))->attisdropped)
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("table scan projected column index invalid or dropped");
+			}
+			if (proj.index >= scan.column_types.size())
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("projected column index out of range");
+			}
+			const LogicalType &lt = scan.column_types[proj.index].logical_type;
+			if (!lt.IsValid() || !lt.IsPassThroughSafe())
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("table scan projects unsupported column type");
+			}
+		}
+	}
+	relation_close(rel, AccessShareLock);
+
 	for (const yaap::Expression *f : scan.filters)
 	{
 		auto r = ValidateExpression(f);
 		if (!r.supported)
 			return r;
+		auto cr = ValidateScanFilterColRefs(f, scan);
+		if (!cr.supported)
+			return cr;
 	}
 	return {true, ""};
 }
@@ -599,7 +781,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 	size_t distinct_count = 0;
 	for (const yaap::Expression *e : agg.expressions)
 	{
-		auto r = ValidateExpression(e);
+		auto r = ValidateExpression(e, /*allow_root_aggregate=*/true);
 		if (!r.supported)
 			return r;
 		if (e->type != yaap::ExpressionType::BOUND_AGGREGATE)
@@ -665,6 +847,8 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::FILTER:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("FILTER requires one non-null child");
 			const auto &f = static_cast<const yaap::PhysicalFilter &>(op);
 			for (const yaap::Expression *e : f.expressions)
 			{
@@ -676,6 +860,8 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::PROJECTION:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("PROJECTION requires one non-null child");
 			const auto &p = static_cast<const yaap::PhysicalProjection &>(op);
 			for (const yaap::Expression *e : p.select_list)
 			{
@@ -687,6 +873,8 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::DISTINCT:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("DISTINCT requires one non-null child");
 			const auto &d = static_cast<const yaap::PhysicalDistinct &>(op);
 			for (const yaap::Expression *e : d.expressions)
 			{
@@ -754,6 +942,8 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("HASH_GROUP_BY requires one non-null child");
 			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op));
 			if (!r.supported) return r;
 			break;
@@ -761,6 +951,8 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::ORDER_BY:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("ORDER_BY requires one non-null child");
 			const auto &o = static_cast<const yaap::PhysicalOrderBy &>(op);
 			for (const yaap::Expression *e : o.orders)
 			{
@@ -775,7 +967,11 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("WINDOW requires one non-null child");
 			const auto &w = static_cast<const yaap::PhysicalWindow &>(op);
+			if (w.window_exprs.empty() && w.function_names.empty())
+				return Reject("WINDOW has no window functions");
 			for (const yaap::Expression *p : w.partitions)
 			{
 				auto r = ValidateExpression(p);
@@ -842,26 +1038,73 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 		case yaap::PhysicalOperatorType::LIMIT:
 		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("LIMIT requires one non-null child");
 			const auto &lim = static_cast<const yaap::PhysicalLimit &>(op);
-			if (lim.limit_count != nullptr)
-			{
-				auto r = ValidateExpression(lim.limit_count);
-				if (!r.supported) return r;
-			}
+			if (lim.limit_count == nullptr)
+				return Reject("LIMIT count is missing");
+			auto r = ValidateExpression(lim.limit_count);
+			if (!r.supported) return r;
+			uint64_t cnt = 0;
+			if (!TryParseLimitValue(lim.limit_count, cnt) || cnt == 0)
+				return Reject("LIMIT count is not a positive constant");
 			if (lim.limit_offset != nullptr)
 			{
-				auto r = ValidateExpression(lim.limit_offset);
-				if (!r.supported) return r;
+				auto ro = ValidateExpression(lim.limit_offset);
+				if (!ro.supported) return ro;
+				uint64_t off = 0;
+				if (!TryParseLimitValue(lim.limit_offset, off))
+					return Reject("LIMIT offset is not a non-negative constant");
 			}
 			break;
 		}
 
 		case yaap::PhysicalOperatorType::SET_OPERATION:
-		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
-		case yaap::PhysicalOperatorType::DELIM_SCAN:
-		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
-		case yaap::PhysicalOperatorType::CTE_SCAN:
+		{
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return Reject("SET_OPERATION requires two non-null children");
+			const auto &setop = static_cast<const yaap::PhysicalSetOperation &>(op);
+			if (setop.setop_type != yaap::SetOperationType::UNION || !setop.all)
+				return Reject("only UNION ALL physical set operations are supported");
+			if (setop.outputs.empty())
+				return Reject("SET_OPERATION missing output bindings");
 			break;
+		}
+
+		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return Reject("CROSS_PRODUCT expects two non-null children");
+			break;
+
+		case yaap::PhysicalOperatorType::DELIM_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("DELIM_SCAN should not have children");
+			const auto &scan = static_cast<const yaap::PhysicalDelimScan &>(op);
+			if (scan.correlated_columns.empty())
+				return Reject("DELIM_SCAN missing correlated columns");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
+		{
+			if (op.children.size() != 2 || !op.children[0] || !op.children[1])
+				return Reject("MATERIALIZED_CTE expects two non-null children");
+			const auto &cte = static_cast<const yaap::PhysicalMaterializedCTE &>(op);
+			if (cte.output_bindings.empty())
+				return Reject("MATERIALIZED_CTE missing output bindings");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::CTE_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("CTE_SCAN should not have children");
+			const auto &scan = static_cast<const yaap::PhysicalCTEScan &>(op);
+			if (scan.outputs.empty())
+				return Reject("CTE_SCAN missing outputs");
+			break;
+		}
 	}
 
 	for (const auto &ch : op.children)

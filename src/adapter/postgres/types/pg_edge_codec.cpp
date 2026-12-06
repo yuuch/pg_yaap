@@ -17,7 +17,6 @@ extern "C" {
 
 #include "adapter/postgres/types/pg_edge_codec.hpp"
 #include "adapter/postgres/types/pg_numeric_layout.h"
-#include "executor/engine/core/types.hpp"
 #include "expression/expr_executor.hpp"
 
 #include <algorithm>
@@ -831,7 +830,7 @@ PgEdgeCodec::EncodeInt64SlotDatum(const PgColumnCodecSpec &spec, int64_t val)
 	{
 		case PgCodecKind::kNumericScaled:
 			if (yaap::core::IsDecimalSpecial(val))
-				return EncodeNumericAs(spec, pg_yaap::MakePgNumericSpecial(yaap::core::DecimalClassify(val)));
+				return EncodeNumericAs(spec, MakePgNumericSpecial(yaap::core::DecimalClassify(val)));
 			return NumericGetDatum(::int64_div_fast_to_numeric(val, spec.scale));
 		case PgCodecKind::kFloat8:     return Float8GetDatum(static_cast<double>(val));
 		case PgCodecKind::kFloat4:     return Float4GetDatum(static_cast<float>(val));
@@ -865,7 +864,7 @@ PgEdgeCodec::EncodeScaledInt64SlotDatum(const PgColumnCodecSpec &spec,
 {
 	const int scale = (scale_override >= 0) ? scale_override : spec.scale;
 	const Numeric num_val = yaap::core::IsDecimalSpecial(val)
-		? pg_yaap::MakePgNumericSpecial(yaap::core::DecimalClassify(val))
+		? MakePgNumericSpecial(yaap::core::DecimalClassify(val))
 		: ::int64_div_fast_to_numeric(val, scale);
 	return EncodeNumericAs(spec, num_val);
 }
@@ -894,7 +893,13 @@ PgEdgeCodec::EncodeWide128SlotDatum(const PgColumnCodecSpec &spec,
 {
 	const int scale = (scale_override >= 0) ? scale_override : spec.scale;
 	/* NaN / +/-Infinity are PostgreSQL's own; they cast like any numeric. */
-	return EncodeNumericAs(spec, pg_yaap::WideIntToNumeric(val, scale));
+	return EncodeNumericAs(spec, WideIntToNumeric(val, scale));
+}
+
+Datum
+PgEdgeCodec::EncodeWideDecimalDatum(NumericWideInt val, int scale)
+{
+	return NumericGetDatum(WideIntToNumeric(val, scale));
 }
 
 Datum
@@ -1176,7 +1181,7 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 
 	/* NaN / Infinity have no digits to decode: they are carried as the special
 	 * values of the 128-bit bank and mark the query. */
-	if (pg_yaap::VolVecNumericIsSpecial(packed_vl))
+	if (PgNumericIsSpecial(packed_vl))
 	{
 		const int sign = PgNumericInfinitySign(packed_vl);
 		const yaap::core::DecimalSpecial kind = (sign > 0) ? yaap::core::DecimalSpecial::kPosInf
@@ -1186,13 +1191,13 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 	}
 
 	NumericWideInt w{};
-	bool ok = pg_yaap::TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
+	bool ok = TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
 	if (!ok)
 	{
 		Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
 		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
 		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-		ok = pg_yaap::TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
+		ok = TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
 		if (r_packed != nullptr && r_packed != r_raw)
 			pfree(r_packed);
 		if (r_raw != nullptr)
@@ -1217,7 +1222,7 @@ DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
 	Datum unpacked = PointerGetDatum(packed_vl);
 
 	int64_t s64 = 0;
-	if (pg_yaap::TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
+	if (TryFastNumericToScaledInt64(unpacked, target_scale, &s64))
 		return s64;
 
 	const NumericWideInt w = DecodeNumericScaledWidePayload(datum, target_scale);

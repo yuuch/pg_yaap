@@ -365,10 +365,8 @@ bool TryPushAggregateBelowJoin(LogicalAggregate& agg,
                         ret_type),
                     ret_type);
                 coalesce->children.push_back(std::move(ref));
-                core::Value zero_val = core::Value::FromText(ret_type, "0", false);
-                zero_val.SetInt64(0);
                 coalesce->children.push_back(
-                    std::make_unique<BoundConstantExpression>(std::move(zero_val)));
+                    std::make_unique<BoundConstantExpression>(core::Value::Zero(ret_type)));
                 outer_agg->children.push_back(std::move(coalesce));
             } else {
                 outer_agg->children.push_back(std::move(ref));

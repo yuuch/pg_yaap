@@ -2,7 +2,7 @@
 
 ![Internal pipeline runtime architecture](../imgs/pipeline_runtime.svg)
 
-`src/executor/engine/parallel/pipeline/` executes optimizer-owned physical plans lowered via `yaap_pipeline_init` / `yaap_opt_translator*`.
+`src/executor/` (`translator/`, `runtime/`, `operators/`) executes optimizer-owned physical plans lowered via `yaap_pipeline_init` / `yaap_opt_translator*`.
 
 Known limitation: for queries registered with YAAP, its `ExecutorRun` hook does
 not call previously installed `ExecutorRun` hooks. Extensions that rely on those

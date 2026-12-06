@@ -1,0 +1,770 @@
+extern "C" {
+#include "postgres.h"
+
+#include "access/htup_details.h"
+#include "access/tupdesc_details.h"
+#include "access/tupmacs.h"
+#include "miscadmin.h"
+#include "storage/fd.h"
+#include "storage/ipc.h"
+#include "utils/builtins.h"
+#include "varatt.h"
+}
+
+#include "vector/llvmjit_deform_datachunk.h"
+#include "vector/yaap_jit_provider.h"
+
+#include "adapter/postgres/types/pg_numeric_layout.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <vector>
+
+extern "C" {
+extern bool pg_yaap_trace_hooks;
+extern char *pg_yaap_jit_provider;
+}
+
+namespace pg_yaap {
+
+namespace {
+
+using yaap::adapter::postgres::PgDeformKind;
+
+static_assert(static_cast<uint8_t>(PgDeformKind::kInt16) == YAAP_JIT_DECODE_INT16);
+static_assert(static_cast<uint8_t>(PgDeformKind::kInt32) == YAAP_JIT_DECODE_INT32);
+static_assert(static_cast<uint8_t>(PgDeformKind::kInt64) == YAAP_JIT_DECODE_INT64);
+static_assert(static_cast<uint8_t>(PgDeformKind::kDate32) == YAAP_JIT_DECODE_DATE32);
+static_assert(static_cast<uint8_t>(PgDeformKind::kFloat8) == YAAP_JIT_DECODE_FLOAT8);
+static_assert(static_cast<uint8_t>(PgDeformKind::kNumeric) == YAAP_JIT_DECODE_NUMERIC);
+static_assert(static_cast<uint8_t>(PgDeformKind::kNumeric128) == YAAP_JIT_DECODE_NUMERIC128);
+static_assert(static_cast<uint8_t>(PgDeformKind::kStringRef) == YAAP_JIT_DECODE_STRING_REF);
+static_assert(static_cast<uint8_t>(PgDeformKind::kName) == YAAP_JIT_DECODE_NAME);
+static_assert(static_cast<uint8_t>(PgDeformKind::kBpchar1) == YAAP_JIT_DECODE_BPCHAR1);
+static_assert(static_cast<uint8_t>(PgDeformKind::kBool1) == YAAP_JIT_DECODE_BOOL1);
+static_assert(static_cast<uint8_t>(PgDeformKind::kChar1) == YAAP_JIT_DECODE_CHAR1);
+static_assert(static_cast<uint8_t>(PgDeformKind::kUInt32) == YAAP_JIT_DECODE_UINT32);
+static_assert(static_cast<uint8_t>(PgDeformKind::kFloat4) == YAAP_JIT_DECODE_FLOAT4);
+static_assert(static_cast<uint8_t>(PgDeformKind::kFixedBytes) == YAAP_JIT_DECODE_FIXED_BYTES);
+static_assert(static_cast<uint8_t>(PgDeformKind::kVarlenaRaw) == YAAP_JIT_DECODE_VARLENA_RAW);
+
+static constexpr int kJitFastNumericScale = 2;
+
+static void
+pg_yaap_jit_store_numeric_int64_fast(const char *ptr, int64_t *dst)
+{
+	DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+}
+
+static void
+pg_yaap_jit_store_numeric64_scaled(const char *ptr,
+								   int64_t *dst,
+								   int32_t target_prec,
+								   int32_t target_scale)
+{
+	DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+}
+
+static void
+pg_yaap_jit_store_numeric128_scaled(const char *ptr,
+									void *dst,
+									int32_t target_scale)
+{
+	DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+}
+
+static void
+pg_yaap_jit_store_stringref_fallback(const char *ptr, void *dst)
+{
+	struct varlena *v = (struct varlena *) ptr;
+	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
+	char *vptr = VARDATA_ANY(detoasted);
+	int len = VARSIZE_ANY_EXHDR(detoasted);
+	uint64_t pref = 0;
+	if (len > 0)
+		std::memcpy(&pref, vptr, len > 8 ? 8 : len);
+	reinterpret_cast<uint32_t *>(dst)[0] = static_cast<uint32_t>(len);
+	reinterpret_cast<uint32_t *>(dst)[1] = 0;
+	reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+	if (detoasted != v)
+		pfree(detoasted);
+}
+
+static void
+pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	if (chunk == nullptr)
+	{
+		pg_yaap_jit_store_stringref_fallback(ptr, dst);
+		return;
+	}
+
+	struct varlena *v = (struct varlena *) ptr;
+	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
+	char *vptr = VARDATA_ANY(detoasted);
+	int len = VARSIZE_ANY_EXHDR(detoasted);
+	VecStringRef ref = chunk->store_string_bytes(vptr, static_cast<uint32_t>(len));
+	std::memcpy(dst, &ref, sizeof(ref));
+	if (detoasted != v)
+		pfree(detoasted);
+}
+
+static void
+pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	uint32_t len = static_cast<uint32_t>(strnlen(ptr, NAMEDATALEN));
+	if (chunk == nullptr)
+	{
+		uint64_t pref = 0;
+		if (len > 0)
+			std::memcpy(&pref, ptr, len > 8 ? 8 : len);
+		reinterpret_cast<uint32_t *>(dst)[0] = len;
+		reinterpret_cast<uint32_t *>(dst)[1] = 0;
+		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+		return;
+	}
+	VecStringRef ref = chunk->store_string_bytes(ptr, len);
+	std::memcpy(dst, &ref, sizeof(ref));
+}
+
+static void
+pg_yaap_jit_store_bpchar1_uint8(const char *ptr, uint8_t *dst)
+{
+	struct varlena *v = (struct varlena *) ptr;
+	const char *vptr = VARDATA_ANY(v);
+	int len = VARSIZE_ANY_EXHDR(v);
+	*dst = (len > 0) ? static_cast<uint8_t>(vptr[0]) : 0;
+}
+
+static void
+pg_yaap_jit_store_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint32_t len)
+{
+	DataChunk<DEFAULT_CHUNK_SIZE> *chunk =
+		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
+	if (chunk == nullptr)
+	{
+		uint64_t pref = 0;
+		if (len > 0)
+			std::memcpy(&pref, ptr, len > 8 ? 8 : len);
+		reinterpret_cast<uint32_t *>(dst)[0] = len;
+		reinterpret_cast<uint32_t *>(dst)[1] = 0;
+		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+		return;
+	}
+	VecStringRef ref = chunk->store_string_bytes(ptr, len);
+	std::memcpy(dst, &ref, sizeof(ref));
+}
+
+static size_t
+pg_yaap_jit_varsize_any(const void *ptr)
+{
+	return varsize_any(const_cast<void *>(ptr));
+}
+
+static const YaapJitRuntimeHelpers kRuntimeHelpers = {
+	pg_yaap_jit_store_numeric_int64_fast,
+	pg_yaap_jit_store_numeric64_scaled,
+	pg_yaap_jit_store_numeric128_scaled,
+	pg_yaap_jit_store_stringref_owned,
+	pg_yaap_jit_store_nameref_owned,
+	pg_yaap_jit_store_fixed_bytes,
+	pg_yaap_jit_store_bpchar1_uint8,
+	pg_yaap_jit_varsize_any
+};
+
+static const YaapJitLayoutInfo kLayoutInfo = {
+	sizeof(void *),
+	static_cast<uint16_t>(offsetof(HeapTupleHeaderData, t_ctid)),
+	static_cast<uint16_t>(offsetof(HeapTupleHeaderData, t_infomask2)),
+	static_cast<uint16_t>(offsetof(HeapTupleHeaderData, t_infomask)),
+	static_cast<uint16_t>(offsetof(HeapTupleHeaderData, t_hoff)),
+	static_cast<uint16_t>(offsetof(HeapTupleHeaderData, t_bits)),
+	static_cast<uint16_t>(HEAP_HASNULL),
+	static_cast<uint16_t>(HEAP_NATTS_MASK),
+	static_cast<uint16_t>(offsetof(ValidityMask<DEFAULT_CHUNK_SIZE>, all_valid)),
+	kJitFastNumericScale,
+#ifdef WORDS_BIGENDIAN
+	true
+#else
+	false
+#endif
+};
+
+static_assert(offsetof(ValidityMask<DEFAULT_CHUNK_SIZE>, words) == 0,
+			  "JIT assumes ValidityMask::words starts at offset 0");
+static_assert(sizeof(bool) == 1,
+			  "JIT assumes ValidityMask::all_valid is 1 byte");
+
+struct DeformJitCacheKey {
+	bool want_batch = false;
+	int32_t last_att_index = -1;
+	std::vector<YaapJitAttMeta> atts;
+	std::vector<YaapJitTargetMeta> targets;
+
+	bool operator==(const DeformJitCacheKey &other) const noexcept
+	{
+		if (want_batch != other.want_batch ||
+			last_att_index != other.last_att_index ||
+			atts.size() != other.atts.size() ||
+			targets.size() != other.targets.size())
+			return false;
+		for (size_t i = 0; i < atts.size(); ++i)
+		{
+			if (std::memcmp(&atts[i], &other.atts[i], sizeof(YaapJitAttMeta)) != 0)
+				return false;
+		}
+		for (size_t i = 0; i < targets.size(); ++i)
+		{
+			if (std::memcmp(&targets[i], &other.targets[i], sizeof(YaapJitTargetMeta)) != 0)
+				return false;
+		}
+		return true;
+	}
+};
+
+struct DeformJitCacheEntry {
+	DeformJitCacheKey key;
+	void *context = nullptr;
+	JitDeformFunc fn = nullptr;
+	JitDeformBatchFunc batch_fn = nullptr;
+	uint64_t compile_ns = 0;
+	uint64_t last_use_tick = 0;
+};
+
+struct ProviderState {
+	bool probed = false;
+	bool available = false;
+	std::string configured_provider;
+	std::string resolved_path;
+	std::string unavailable_reason;
+	void *dl_handle = nullptr;
+	YaapJitProviderVTable vtable{};
+};
+
+static constexpr size_t kMaxDeformJitCacheEntries = 256;
+static ProviderState g_provider;
+static std::vector<DeformJitCacheEntry> g_deform_jit_cache;
+static uint64_t g_deform_jit_cache_tick = 0;
+static std::vector<void *> g_live_noncached_contexts;
+static bool g_exit_hook_registered = false;
+static std::string g_last_compile_error;
+
+static void
+release_provider_context(void *context)
+{
+	if (context == nullptr)
+		return;
+	if (g_provider.available && g_provider.vtable.release_context != nullptr)
+		g_provider.vtable.release_context(context);
+}
+
+static void
+clear_all_jit_contexts()
+{
+	for (auto &entry : g_deform_jit_cache)
+	{
+		if (entry.context != nullptr)
+		{
+			release_provider_context(entry.context);
+			entry.context = nullptr;
+		}
+	}
+	g_deform_jit_cache.clear();
+
+	while (!g_live_noncached_contexts.empty())
+	{
+		void *ctx = g_live_noncached_contexts.back();
+		g_live_noncached_contexts.pop_back();
+		release_provider_context(ctx);
+	}
+}
+
+static void
+unload_provider()
+{
+	clear_all_jit_contexts();
+	if (g_provider.available && g_provider.vtable.shutdown != nullptr)
+		g_provider.vtable.shutdown();
+	if (g_provider.dl_handle != nullptr)
+	{
+		dlclose(g_provider.dl_handle);
+		g_provider.dl_handle = nullptr;
+	}
+	std::memset(&g_provider.vtable, 0, sizeof(g_provider.vtable));
+	g_provider.probed = false;
+	g_provider.available = false;
+	g_provider.resolved_path.clear();
+	g_provider.unavailable_reason.clear();
+}
+
+static void
+pg_yaap_release_jit_on_exit(int /*code*/, Datum /*arg*/)
+{
+	unload_provider();
+}
+
+static void
+ensure_exit_hook_registered()
+{
+	if (g_exit_hook_registered)
+		return;
+	before_shmem_exit(pg_yaap_release_jit_on_exit, (Datum) 0);
+	g_exit_hook_registered = true;
+}
+
+static std::string
+current_provider_name()
+{
+	if (pg_yaap_jit_provider != nullptr && pg_yaap_jit_provider[0] != '\0')
+		return std::string(pg_yaap_jit_provider);
+	return std::string(YAAP_JIT_DEFAULT_PROVIDER);
+}
+
+static std::string
+sibling_provider_path(const std::string &provider_name)
+{
+	Dl_info dl_info{};
+	if (dladdr(reinterpret_cast<const void *>(&pg_yaap_jit_deform_is_available), &dl_info) == 0 ||
+		dl_info.dli_fname == nullptr)
+		return {};
+	const char *last_slash = std::strrchr(dl_info.dli_fname, '/');
+	if (last_slash == nullptr)
+		return {};
+	std::string dir(dl_info.dli_fname, static_cast<size_t>(last_slash - dl_info.dli_fname));
+	return dir + "/" + provider_name + DLSUFFIX;
+}
+
+static std::vector<std::string>
+candidate_provider_paths(const std::string &provider_name)
+{
+	std::vector<std::string> paths;
+	if (provider_name.find('/') != std::string::npos)
+	{
+		paths.push_back(provider_name);
+		return paths;
+	}
+
+	std::string sibling = sibling_provider_path(provider_name);
+	if (!sibling.empty())
+		paths.push_back(sibling);
+
+	if (pkglib_path[0] != '\0')
+	{
+		std::string pkglib = std::string(pkglib_path) + "/" + provider_name + DLSUFFIX;
+		if (std::find(paths.begin(), paths.end(), pkglib) == paths.end())
+			paths.push_back(pkglib);
+	}
+	return paths;
+}
+
+static bool
+ensure_jit_provider_loaded(const char **failure_reason, const char **backend_name)
+{
+	const std::string wanted = current_provider_name();
+	if (g_provider.probed && g_provider.configured_provider == wanted)
+	{
+		if (backend_name != nullptr)
+		{
+			*backend_name = (g_provider.available && g_provider.vtable.backend_name != nullptr)
+				? g_provider.vtable.backend_name
+				: "unavailable";
+		}
+		if (failure_reason != nullptr)
+			*failure_reason = g_provider.available ? nullptr : g_provider.unavailable_reason.c_str();
+		return g_provider.available;
+	}
+
+	if (g_provider.probed)
+		unload_provider();
+
+	ensure_exit_hook_registered();
+	g_provider.probed = true;
+	g_provider.configured_provider = wanted;
+
+	std::vector<std::string> candidates = candidate_provider_paths(wanted);
+	std::string chosen_path;
+	for (const auto &cand : candidates)
+	{
+		if (pg_file_exists(cand.c_str()))
+		{
+			chosen_path = cand;
+			break;
+		}
+	}
+
+	if (chosen_path.empty())
+	{
+		g_provider.available = false;
+		g_provider.unavailable_reason = wanted + DLSUFFIX + " not found";
+		if (!candidates.empty())
+			g_provider.unavailable_reason += " (searched " + candidates[0] + ")";
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: JIT provider unavailable pid=%d reason=%s",
+				 MyProcPid, g_provider.unavailable_reason.c_str());
+		if (backend_name != nullptr)
+			*backend_name = "unavailable";
+		if (failure_reason != nullptr)
+			*failure_reason = g_provider.unavailable_reason.c_str();
+		return false;
+	}
+
+	g_provider.resolved_path = chosen_path;
+	dlerror();
+	void *handle = dlopen(chosen_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	if (handle == nullptr)
+	{
+		const char *dl_err = dlerror();
+		g_provider.available = false;
+		g_provider.unavailable_reason = (dl_err != nullptr && dl_err[0] != '\0')
+			? std::string(dl_err)
+			: ("dlopen failed for " + chosen_path);
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: JIT provider dlopen failed pid=%d path=%s reason=%s",
+				 MyProcPid, chosen_path.c_str(), g_provider.unavailable_reason.c_str());
+		if (backend_name != nullptr)
+			*backend_name = "unavailable";
+		if (failure_reason != nullptr)
+			*failure_reason = g_provider.unavailable_reason.c_str();
+		return false;
+	}
+
+	auto init_fn = reinterpret_cast<YaapJitProviderInitFn>(
+		dlsym(handle, YAAP_JIT_PROVIDER_INIT_SYMBOL));
+	if (init_fn == nullptr)
+	{
+		const char *dl_err = dlerror();
+		g_provider.available = false;
+		g_provider.unavailable_reason = std::string("symbol ") + YAAP_JIT_PROVIDER_INIT_SYMBOL +
+			" missing in " + chosen_path +
+			((dl_err != nullptr && dl_err[0] != '\0') ? (std::string(": ") + dl_err) : "");
+		dlclose(handle);
+		if (backend_name != nullptr)
+			*backend_name = "unavailable";
+		if (failure_reason != nullptr)
+			*failure_reason = g_provider.unavailable_reason.c_str();
+		return false;
+	}
+
+	char init_err[512] = {0};
+	YaapJitProviderVTable vt{};
+	if (!init_fn(&vt, init_err, sizeof(init_err)) ||
+		vt.abi_version != YAAP_JIT_PROVIDER_ABI_VERSION ||
+		vt.compile_deform == nullptr ||
+		vt.release_context == nullptr)
+	{
+		g_provider.available = false;
+		g_provider.unavailable_reason = (init_err[0] != '\0')
+			? std::string(init_err)
+			: ("provider init failed or ABI mismatch in " + chosen_path);
+		dlclose(handle);
+		if (backend_name != nullptr)
+			*backend_name = "unavailable";
+		if (failure_reason != nullptr)
+			*failure_reason = g_provider.unavailable_reason.c_str();
+		return false;
+	}
+
+	g_provider.dl_handle = handle;
+	g_provider.vtable = vt;
+	g_provider.available = true;
+	g_provider.unavailable_reason.clear();
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: loaded JIT provider pid=%d name=%s path=%s",
+			 MyProcPid,
+			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : wanted.c_str(),
+			 chosen_path.c_str());
+
+	if (backend_name != nullptr)
+		*backend_name = (g_provider.vtable.backend_name != nullptr)
+			? g_provider.vtable.backend_name
+			: wanted.c_str();
+	if (failure_reason != nullptr)
+		*failure_reason = nullptr;
+	return true;
+}
+
+static bool
+pg_yaap_jit_deform_supported(TupleDesc desc,
+							 const DeformProgram *program,
+							 const char **failure_reason)
+{
+	if (desc == nullptr || program == nullptr)
+	{
+		if (failure_reason != nullptr)
+			*failure_reason = "missing tuple descriptor or deform program";
+		return false;
+	}
+	if (program->ntargets <= 0)
+	{
+		if (failure_reason != nullptr)
+			*failure_reason = "deform program has no target columns";
+		return false;
+	}
+	if (program->last_att_index < 0 || program->last_att_index >= desc->natts)
+	{
+		if (failure_reason != nullptr)
+			*failure_reason = "deform program references attribute outside tuple descriptor";
+		return false;
+	}
+	for (int i = 0; i < program->ntargets; i++)
+	{
+		const DeformTarget &target = program->targets[i];
+		CompactAttribute *att = TupleDescCompactAttr(desc, target.att_index);
+
+		if (i > 0 && program->targets[i - 1].att_index > target.att_index)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "deform targets must be sorted by attribute number";
+			return false;
+		}
+		if (target.att_index < 0 || target.att_index >= desc->natts || target.dst_col >= kMaxDeformTargets)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "deform target exceeds fixed column limit";
+			return false;
+		}
+		if (att->attisdropped)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "dropped attributes are not supported by deform JIT";
+			return false;
+		}
+		if (att->atthasmissing)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "missing default attributes are not supported by deform JIT";
+			return false;
+		}
+		if (att->attlen == -2)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "cstring attributes are not supported by deform JIT";
+			return false;
+		}
+	}
+	return true;
+}
+
+static DeformJitCacheKey
+build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
+{
+	DeformJitCacheKey key;
+	key.want_batch = want_batch;
+	key.last_att_index = program->last_att_index;
+	if (program->last_att_index >= 0)
+	{
+		key.atts.reserve(static_cast<size_t>(program->last_att_index + 1));
+		for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
+		{
+			CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+			key.atts.push_back(YaapJitAttMeta{
+				static_cast<int16_t>(att->attlen),
+				static_cast<uint8_t>(att->attalignby),
+				static_cast<uint8_t>(att->attnullability != ATTNULLABLE_VALID ? 1 : 0),
+				static_cast<uint8_t>(att->attisdropped ? 1 : 0)
+			});
+		}
+	}
+	key.targets.reserve(static_cast<size_t>(program->ntargets));
+	for (int i = 0; i < program->ntargets; ++i)
+	{
+		const DeformTarget &t = program->targets[i];
+		const Form_pg_attribute tatt = TupleDescAttr(desc, t.att_index);
+		/* Domain columns carry atttypmod = -1; decode at the base typmod. */
+		const int32_t typmod =
+			yaap::adapter::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
+		key.targets.push_back(YaapJitTargetMeta{
+			static_cast<int16_t>(t.att_index),
+			t.dst_col,
+			static_cast<uint8_t>(t.decode_kind),
+			0,
+			t.fixed_byte_len,
+			static_cast<int32_t>(yaap::adapter::postgres::PgGetNumericPrecisionFromTypmod(typmod)),
+			static_cast<int32_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(typmod))
+		});
+	}
+	return key;
+}
+
+}  // namespace
+
+bool
+pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
+											 const DeformProgram *program,
+											 JitDeformFunc *out_func,
+											 void **out_context,
+											 const char **failure_reason,
+											 JitDeformBatchFunc *out_batch_func,
+											 uint64_t *out_compile_ns,
+											 bool *out_cache_hit)
+{
+	if (out_func != nullptr)
+		*out_func = nullptr;
+	if (out_batch_func != nullptr)
+		*out_batch_func = nullptr;
+	if (out_compile_ns != nullptr)
+		*out_compile_ns = 0;
+	if (out_cache_hit != nullptr)
+		*out_cache_hit = false;
+
+	if (!ensure_jit_provider_loaded(failure_reason, nullptr))
+		return false;
+
+	if (!pg_yaap_jit_deform_supported(desc, program, failure_reason))
+		return false;
+
+	const bool want_batch = (out_batch_func != nullptr);
+	const bool use_cache = (out_context == nullptr || *out_context == nullptr);
+	DeformJitCacheKey cache_key = build_cache_key(desc, program, want_batch);
+
+	if (use_cache)
+	{
+		for (auto &entry : g_deform_jit_cache)
+		{
+			if (entry.key == cache_key)
+			{
+				entry.last_use_tick = ++g_deform_jit_cache_tick;
+				if (out_func != nullptr)
+					*out_func = entry.fn;
+				if (out_batch_func != nullptr)
+					*out_batch_func = entry.batch_fn;
+				if (out_context != nullptr)
+					*out_context = nullptr;
+				if (out_compile_ns != nullptr)
+					*out_compile_ns = 0;
+				if (out_cache_hit != nullptr)
+					*out_cache_hit = true;
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: deform JIT cache hit pid=%d targets=%d last_att=%d",
+						 MyProcPid, program->ntargets, program->last_att_index);
+				return true;
+			}
+		}
+	}
+
+	YaapJitCompileRequest req{};
+	req.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
+	req.layout = &kLayoutInfo;
+	req.helpers = &kRuntimeHelpers;
+	req.atts = cache_key.atts.data();
+	req.natts = static_cast<int32_t>(cache_key.atts.size());
+	req.targets = cache_key.targets.data();
+	req.ntargets = static_cast<int32_t>(cache_key.targets.size());
+	req.last_att_index = program->last_att_index;
+	req.want_batch = want_batch;
+
+	YaapJitCompileResult res{};
+	char err_buf[512] = {0};
+	if (!g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf)) ||
+		res.scalar_fn == nullptr ||
+		(want_batch && res.batch_fn == nullptr))
+	{
+		if (res.context != nullptr)
+			release_provider_context(res.context);
+		g_last_compile_error = (err_buf[0] != '\0') ? err_buf : "JIT compilation failed";
+		if (failure_reason != nullptr)
+			*failure_reason = g_last_compile_error.c_str();
+		return false;
+	}
+
+	JitDeformFunc scalar_fn = reinterpret_cast<JitDeformFunc>(res.scalar_fn);
+	JitDeformBatchFunc batch_fn = reinterpret_cast<JitDeformBatchFunc>(res.batch_fn);
+
+	if (out_func != nullptr)
+		*out_func = scalar_fn;
+	if (out_batch_func != nullptr)
+		*out_batch_func = batch_fn;
+	if (out_compile_ns != nullptr)
+		*out_compile_ns = res.compile_ns;
+
+	if (use_cache)
+	{
+		if (g_deform_jit_cache.size() >= kMaxDeformJitCacheEntries)
+		{
+			auto lru_it = std::min_element(
+				g_deform_jit_cache.begin(),
+				g_deform_jit_cache.end(),
+				[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
+					return a.last_use_tick < b.last_use_tick;
+				});
+			if (lru_it != g_deform_jit_cache.end())
+			{
+				if (lru_it->context != nullptr)
+					release_provider_context(lru_it->context);
+				*lru_it = std::move(g_deform_jit_cache.back());
+				g_deform_jit_cache.pop_back();
+			}
+		}
+		g_deform_jit_cache.push_back(DeformJitCacheEntry{
+			std::move(cache_key),
+			res.context,
+			scalar_fn,
+			batch_fn,
+			res.compile_ns,
+			++g_deform_jit_cache_tick
+		});
+		if (out_context != nullptr)
+			*out_context = nullptr;
+	}
+	else
+	{
+		if (out_context != nullptr)
+			*out_context = res.context;
+		if (res.context != nullptr)
+			g_live_noncached_contexts.push_back(res.context);
+	}
+
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: deform JIT compile pid=%d provider=%s compile_ms=%.3f",
+			 MyProcPid,
+			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : "yaap_llvmjit",
+			 static_cast<double>(res.compile_ns) / 1e6);
+
+	return true;
+}
+
+void
+pg_yaap_release_llvm_jit_context(void *context)
+{
+	if (context == nullptr)
+		return;
+	auto it = std::find(g_live_noncached_contexts.begin(),
+						g_live_noncached_contexts.end(),
+						context);
+	if (it != g_live_noncached_contexts.end())
+		g_live_noncached_contexts.erase(it);
+	release_provider_context(context);
+}
+
+}  // namespace pg_yaap
+
+extern "C" void
+pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
+{
+	while (!pg_yaap::g_live_noncached_contexts.empty())
+	{
+		void *ctx = pg_yaap::g_live_noncached_contexts.back();
+		pg_yaap::g_live_noncached_contexts.pop_back();
+		pg_yaap::release_provider_context(ctx);
+	}
+}
+
+extern "C" bool
+pg_yaap_jit_deform_is_available(const char **failure_reason, const char **backend_name)
+{
+	return pg_yaap::ensure_jit_provider_loaded(failure_reason, backend_name);
+}
+
+extern "C" void
+pg_yaap_jit_invalidate_cache(void)
+{
+	pg_yaap::unload_provider();
+}

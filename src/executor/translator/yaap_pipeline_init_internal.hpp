@@ -1,0 +1,642 @@
+#pragma once
+
+extern "C" {
+#include "postgres.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_type_d.h"
+#include "datatype/timestamp.h"
+#include "executor/executor.h"
+#include "fmgr.h"
+#include "nodes/miscnodes.h"
+#include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/dsa.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "adapter/postgres/compat/pg_compat.h"
+}
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "translator/yaap_pipeline_init.hpp"
+#include "adapter/postgres/types/pg_numeric_layout.h"
+#include "expression/expr_compiler.hpp"
+#include "functions/function_registry.hpp"
+#include "optimizer/physical/physical_plan.hpp"
+#include "optimizer_registry.hpp"
+#include "operators/sink/output_sink.hpp"
+#include "operators/scan/physical_delim_scan.hpp"
+#include "operators/join/physical_cross_product.hpp"
+#include "operators/filter_proj/physical_filter.hpp"
+#include "operators/aggregate/physical_hash_aggregate.hpp"
+#include "operators/join/physical_hash_join.hpp"
+#include "operators/aggregate/physical_perfect_hash_aggregate.hpp"
+#include "operators/filter_proj/physical_projection.hpp"
+#include "operators/scan/physical_seq_scan.hpp"
+#include "operators/sort_window/physical_top_n.hpp"
+#include "operators/sort_window/physical_window.hpp"
+#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/pipeline_expr_eval.hpp"
+#include "translator/translator_internal.hpp"
+#include "row_store/tuple_data_collection.hpp"
+
+namespace pg_yaap {
+
+extern "C" bool pg_yaap_trace_hooks;
+
+namespace optimizer_translator_detail {
+
+inline int32
+MakeNumericTypmod(int precision, int scale)
+{
+return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
+}
+
+using yaap::BoundAggregateExpression;
+using yaap::BoundCaseExpression;
+using yaap::BoundCastExpression;
+using yaap::BoundColumnRefExpression;
+using yaap::BoundConjunctionExpression;
+using yaap::BoundConstantExpression;
+using yaap::BoundFunctionExpression;
+using yaap::CaseCheck;
+using yaap::Expression;
+using yaap::ExpressionType;
+using yaap::PhysicalCrossProduct;
+using yaap::PhysicalCTEScan;
+using yaap::PhysicalDelimScan;
+using yaap::PhysicalDistinct;
+using yaap::PhysicalFilter;
+using yaap::PhysicalHashAggregate;
+using yaap::PhysicalHashJoin;
+using yaap::PhysicalLimit;
+using yaap::PhysicalMaterializedCTE;
+using yaap::PhysicalOperator;
+using yaap::PhysicalOperatorType;
+using yaap::PhysicalOrderBy;
+using yaap::PhysicalProjection;
+using yaap::PhysicalSetOperation;
+using yaap::PhysicalTableScan;
+using yaap::PhysicalWindow;
+using yaap::SetOperationType;
+
+using pg_yaap::pipeline::AggFuncDesc;
+using pg_yaap::pipeline::ColumnSchema;
+using pg_yaap::pipeline::ExprEvalScratchState;
+using pg_yaap::pipeline::FilterInputDesc;
+using pg_yaap::pipeline::HashJoinFilterInputDesc;
+using pg_yaap::pipeline::HashJoinOutputColumnDesc;
+using pg_yaap::pipeline::HashJoinOutputSide;
+using pg_yaap::pipeline::SerializedExprProgramDesc;
+using pg_yaap::pipeline::SerializeExprProgram;
+using OutputSink = pg_yaap::pipeline::OutputSink;
+template <typename T>
+using PgVector = pg_yaap::PgVector<T>;
+using PipelineOperator = pg_yaap::pipeline::PhysicalOperator;
+using PipelineDelimScan = pg_yaap::pipeline::PhysicalDelimScan;
+using PipelineCrossProduct = pg_yaap::pipeline::PhysicalCrossProduct;
+using PipelineFilter = pg_yaap::pipeline::PhysicalFilter;
+using PipelineHashAggregate = pg_yaap::pipeline::PhysicalHashAggregate;
+using PipelineHashJoin = pg_yaap::pipeline::PhysicalHashJoin;
+using PipelinePerfectHashAggregate = pg_yaap::pipeline::PhysicalPerfectHashAggregate;
+using PipelineProjection = pg_yaap::pipeline::PhysicalProjection;
+using PipelineSeqScan = pg_yaap::pipeline::PhysicalSeqScan;
+using PipelineTopN = pg_yaap::pipeline::PhysicalTopN;
+using PipelineWindow = pg_yaap::pipeline::PhysicalWindow;
+using pg_yaap::pipeline::SortKeyDesc;
+using pg_yaap::pipeline::TdcAggKind;
+using pg_yaap::pipeline::TupleDataCollection;
+using pg_yaap::pipeline::TupleDataLayout;
+using pg_yaap::pipeline::translator_detail::BuildAggOutputSchemaDescriptor;
+using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayout;
+using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayoutForRefs;
+using pg_yaap::pipeline::translator_detail::BuildHashGroupLayout;
+using pg_yaap::pipeline::translator_detail::BuildHashJoinOutputMappings;
+using pg_yaap::pipeline::translator_detail::BuildOrderedSeqScanColumnsFromTypes;
+using pg_yaap::pipeline::translator_detail::BuildSchemaDescriptorFromColumns;
+using pg_yaap::pipeline::translator_detail::ColumnNumericScale;
+using pg_yaap::pipeline::translator_detail::ColumnRef;
+using pg_yaap::pipeline::translator_detail::ExtractNumericTypmodScale;
+using pg_yaap::pipeline::translator_detail::MapLogicalTypeToColumnSchema;
+using pg_yaap::pipeline::translator_detail::MapProjectedExprSchema;
+using pg_yaap::pipeline::translator_detail::LookupRawColumn;
+
+using yaap::core::kProjectionDivisionScale;
+using yaap::core::kProjectionConstDivisionScale;
+constexpr int16_t kAvgNumericExtraScale = 12;
+
+using yaap::core::IsTransparentCastFunctionName;
+using yaap::core::IsTransparentCastSpec;
+using yaap::core::IsTransparentCastExprNode;
+using yaap::core::UnwrapTransparentCastExpr;
+using yaap::core::UnwrapTransparentCastColumn;
+
+inline Oid
+NormalizeSortCollationOid(const yaap::core::LogicalType &expr_lt,
+						  const yaap::core::LogicalType &col_lt)
+{
+	Oid coll_oid = InvalidOid;
+	if (expr_lt.IsStringLike() && expr_lt.collation_tag != 0)
+		coll_oid = static_cast<Oid>(expr_lt.collation_tag);
+	else if (col_lt.IsStringLike() && col_lt.collation_tag != 0)
+		coll_oid = static_cast<Oid>(col_lt.collation_tag);
+	if (OidIsValid(coll_oid) && pg_yaap_compat_collation_is_c(coll_oid))
+		coll_oid = InvalidOid;
+	return coll_oid;
+}
+
+struct OptimizerNodeTranslation;
+
+struct DelimScopeEntry {
+	const yaap::PhysicalOperator *outer = nullptr;
+	OptimizerNodeTranslation *translation = nullptr;
+	pipeline::PhysicalMaterialize *producer = nullptr;
+	DelimScopeEntry *previous = nullptr;
+};
+
+struct CteScopeEntry {
+	size_t cte_index = 0;
+	std::vector<ColumnSchema> output_schema;
+	uint32_t estimated_groups = 0;
+	std::unique_ptr<pipeline::PhysicalMaterialize> producer_owner;
+	pipeline::PhysicalMaterialize *producer_raw = nullptr;
+	CteScopeEntry *previous = nullptr;
+};
+
+struct LoweringContext {
+	QueryDesc *query_desc = nullptr;
+	PgYaapQueryState *state = nullptr;
+	const yaap::core::TypeRegistry &type_registry;
+	DelimScopeEntry *delim_head = nullptr;
+	CteScopeEntry *cte_head = nullptr;
+};
+
+struct ScopedDelimScope {
+	LoweringContext &lctx;
+	DelimScopeEntry entry;
+
+	ScopedDelimScope(LoweringContext &ctx,
+					 const yaap::PhysicalOperator *outer,
+					 OptimizerNodeTranslation *translation,
+					 pipeline::PhysicalMaterialize *producer)
+		: lctx(ctx),
+		  entry{outer, translation, producer, ctx.delim_head}
+	{
+		lctx.delim_head = &entry;
+	}
+
+	~ScopedDelimScope()
+	{
+		lctx.delim_head = entry.previous;
+	}
+
+	ScopedDelimScope(const ScopedDelimScope &) = delete;
+	ScopedDelimScope &operator=(const ScopedDelimScope &) = delete;
+};
+
+struct ScopedCteScope {
+	LoweringContext &lctx;
+	CteScopeEntry entry;
+
+	ScopedCteScope(LoweringContext &ctx,
+				   size_t cte_index,
+				   std::vector<ColumnSchema> output_schema,
+				   uint32_t estimated_groups,
+				   std::unique_ptr<pipeline::PhysicalMaterialize> producer_owner)
+		: lctx(ctx),
+		  entry{cte_index,
+				std::move(output_schema),
+				estimated_groups,
+				std::move(producer_owner),
+				nullptr,
+				ctx.cte_head}
+	{
+		entry.producer_raw = entry.producer_owner.get();
+		lctx.cte_head = &entry;
+	}
+
+	~ScopedCteScope()
+	{
+		lctx.cte_head = entry.previous;
+	}
+
+	ScopedCteScope(const ScopedCteScope &) = delete;
+	ScopedCteScope &operator=(const ScopedCteScope &) = delete;
+};
+
+using MaterializedOptExpr = yaap::core::MaterializedExprSlot;
+
+struct AggBuildState {
+std::vector<AggFuncDesc> agg_funcs;
+std::vector<TdcAggKind> agg_kinds;
+std::vector<int16_t> agg_numeric_scales;
+std::vector<yaap::core::LogicalType> agg_out_types;
+std::vector<yaap::core::PhysicalType> agg_input_phys;
+std::vector<yaap::core::PhysicalType> agg_output_phys;
+std::vector<uint8_t> agg_input_is_string;
+std::vector<uint16_t> agg_state_widths;
+std::vector<uint16_t> agg_state_aligns;
+std::vector<uint64_t> agg_hashes;
+std::vector<ColumnSchema> group_schemas;
+yaap::core::ExprProgram expr_program;
+std::vector<MaterializedOptExpr> materialized_exprs;
+TupleDataLayout hash_layout{};
+uint32_t perfect_hash_capacity = 0;
+};
+
+struct OptimizerNodeTranslation {
+std::unique_ptr<PipelineOperator> op;
+std::vector<ColumnRef> cols;
+std::vector<ColumnSchema> schema;
+std::vector<yaap::PhysicalOperator::OutputColumn> outputs;
+std::vector<SortKeyDesc> final_sort_keys;
+uint64_t limit_count = 0;
+uint64_t limit_offset = 0;
+bool limit_with_ties = false;   /* FETCH FIRST n ROWS WITH TIES: travels with limit_count */
+uint32_t estimated_groups = 0;
+};
+
+const char *
+OptimizerJoinOpTypeName(const PhysicalHashJoin &join);
+
+bool
+IsTopNNode(const PhysicalOperator &op);
+
+const char *
+OptimizerOpTypeName(const PhysicalOperator &op);
+
+void
+AppendPlanDetailList(std::string &out, const std::vector<std::string> &details);
+
+const char *
+OptimizerJoinTypeName(const PhysicalHashJoin &join);
+
+const char *
+OptimizerSetOperationName(SetOperationType setop_type);
+
+void
+CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> &out);
+
+bool
+HasComplexAggregateInputs(const PhysicalHashAggregate &agg);
+
+bool
+HasSimpleAggregateInputs(const PhysicalHashAggregate &agg);
+
+std::vector<std::string>
+SyntheticProjectionDetails(size_t rows, size_t exprs);
+
+bool
+IsSimplePassThroughProjection(const PhysicalOperator &op);
+
+const PhysicalOperator *
+StripSimplePassThroughProjections(const PhysicalOperator *op);
+
+const PhysicalOperator *
+StripSingleExprProjectionOnAggregate(const PhysicalOperator *op);
+
+const PhysicalOperator *
+UnwrapScalarSubqueryPayload(const PhysicalOperator *op);
+
+void
+AppendSyntheticPlanNode(const std::string &name,
+						   const std::vector<std::string> &details,
+						   const std::string &prefix,
+						   bool is_last,
+						   std::string &out);
+
+std::vector<std::string>
+OptimizerPlanNodeDetails(const PhysicalOperator &op);
+
+void
+AppendOptimizerPlanNodeTree(const PhysicalOperator &op,
+							 const std::string &prefix,
+							 bool is_last,
+							 bool is_root,
+							 std::string &out,
+							 const PhysicalOperator *parent = nullptr);
+
+bool
+UseInt32CharDecodeForType(Oid type_oid, int32 typmod);
+
+dsa_pointer
+BuildFilterArray(dsa_area *dsa, const void *data, size_t elem_size, size_t count);
+
+dsa_pointer
+BuildCharArray(dsa_area *dsa, const std::vector<char> &bytes);
+
+dsa_pointer
+BuildOutputTdc(dsa_area *dsa,
+			   dsa_pointer layout_dp,
+			   const TupleDataLayout &layout,
+			   uint32_t row_capacity,
+			   dsa_pointer segment_arena_dp = InvalidDsaPointer,
+			   dsa_pointer buffer_state_dp = InvalidDsaPointer);
+
+uint32_t
+EstimateOutputRows(QueryDesc *qd);
+
+uint32_t
+EstimateResultRows(QueryDesc *qd, uint32_t estimated_groups);
+
+uint32_t
+EstimateInitialResultRows(QueryDesc *qd, uint32_t estimated_groups);
+
+uint32_t
+EstimateHashJoinBuildRows(size_t estimated_rows);
+
+ColumnRef
+BindingToColumnRef(const yaap::ColumnBinding &binding);
+
+bool
+SameColumnRef(const ColumnRef &lhs, const ColumnRef &rhs);
+
+void
+AppendUniqueColumnRef(const ColumnRef &ref, std::vector<ColumnRef> &out);
+
+void
+CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out);
+
+void
+CollectReferencedSourceColumns(const Expression *expr,
+							   const PhysicalOperator *source_op,
+							   std::vector<ColumnRef> &out);
+
+void
+FilterRequestedColumns(const std::vector<ColumnRef> &available,
+					   const std::vector<ColumnRef> *required,
+					   std::vector<ColumnRef> &out);
+
+bool
+InferSyntheticParentVarno(const std::vector<ColumnRef> *required,
+						  Index &out_varno);
+
+std::vector<ColumnRef>
+BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_cols,
+							const std::vector<ColumnRef> *required_output_cols);
+
+bool
+LookupBindingColumn(const yaap::ColumnBinding &binding,
+					const std::vector<ColumnRef> &cols,
+					const std::vector<ColumnSchema> &schema,
+					ColumnRef &out_ref,
+					const ColumnSchema *&out_col);
+
+bool
+LookupNamedExprInputColumn(const BoundColumnRefExpression *expr,
+						   const std::vector<yaap::PhysicalOperator::OutputColumn> *outputs,
+						   const std::vector<ColumnRef> &cols,
+						   const std::vector<ColumnSchema> &schema,
+						   ColumnRef &out_ref,
+						   const ColumnSchema *&out_col);
+
+bool
+LookupPassthroughColumn(const ColumnRef &ref,
+						const std::vector<ColumnRef> &cols,
+						const std::vector<ColumnSchema> &schema,
+						const ColumnSchema *&out_col);
+
+void
+CollectBoundColumnRefs(const Expression *expr,
+					   std::vector<const BoundColumnRefExpression *> &out);
+
+bool
+IsComparisonName(const std::string &name);
+
+bool
+TryParseUInt64(const std::string &text, uint64_t &out);
+
+bool
+IsLimitCoercionFunction(const std::string &name);
+
+bool
+TryParseLimitExpression(const Expression *expr, uint64_t &out);
+
+std::vector<bool>
+ParseOrderDirections(const char *source_text, size_t nkeys);
+
+bool
+BuildAllTableColumnRefs(Oid relid, Index varno, std::vector<ColumnRef> &out_cols);
+
+bool
+BuildProjectedTableColumnRefs(Oid relid,
+							  Index varno,
+							  const std::vector<yaap::ProjectionIndex> &projected_columns,
+							  std::vector<ColumnRef> &out_cols);
+
+bool
+LookupOrAddScanFilterInput(const ColumnSchema &col,
+						   std::vector<FilterInputDesc> &inputs,
+						   uint16_t &out_idx);
+
+bool
+LookupOrAddJoinFilterInput(const ColumnRef &ref,
+						  const std::vector<ColumnRef> &left_cols,
+						  const std::vector<ColumnSchema> &left_schema,
+						  const std::vector<ColumnRef> &right_cols,
+						  const std::vector<ColumnSchema> &right_schema,
+						  std::vector<HashJoinFilterInputDesc> &inputs,
+						  uint16_t &out_idx,
+						  const ColumnSchema *&out_col);
+
+using ExprCompileResult = yaap::core::ExprCompileResult;
+
+yaap::core::LogicalType
+SchemaLogicalType(const ColumnSchema &col);
+
+bool
+InferOptimizerExprType(const Expression *expr,
+					   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+					   const std::vector<ColumnRef> &cols,
+					   const std::vector<ColumnSchema> &schema,
+					   yaap::core::LogicalType &out_type);
+
+bool
+CompileOptimizerExpr(const Expression *expr,
+					 yaap::core::ExprProgram &program,
+					 uint8_t &next_output_slot,
+					 const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+					 const std::vector<ColumnRef> &cols,
+					 const std::vector<ColumnSchema> &schema,
+					 const std::vector<MaterializedOptExpr> *cache,
+					 ExprCompileResult &out,
+					 bool force_new_output_slot = false);
+
+bool
+CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
+							  const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+							  const std::vector<ColumnRef> &cols,
+							  const std::vector<ColumnSchema> &schema,
+							  yaap::core::ExprProgram &out_program);
+
+uint8_t
+NextFreeSlot(const std::vector<ColumnSchema> &schema);
+
+bool
+ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
+						   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+						   const std::vector<ColumnRef> &cols,
+						   const std::vector<ColumnSchema> &schema,
+						   yaap::core::ExprProgram &expr_program,
+						   std::vector<MaterializedOptExpr> &materialized_exprs,
+						   uint8_t &next_slot,
+						   AggFuncDesc &out_desc,
+						   TdcAggKind &out_kind,
+						   int16_t &out_numeric_scale,
+						   yaap::core::LogicalType &out_type,
+						   yaap::core::PhysicalType &out_input_phys,
+						   yaap::core::PhysicalType &out_output_phys,
+						   bool &out_input_is_string,
+						   uint16_t &out_state_width,
+						   uint16_t &out_state_align,
+						   uint64_t &out_agg_hash);
+
+bool
+BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
+						const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
+						const std::vector<ColumnRef> &input_cols,
+						const std::vector<ColumnSchema> &input_schema,
+						const AggBuildState &agg_state,
+						const yaap::core::TypeRegistry &reg,
+						std::vector<ColumnRef> &out_cols,
+						std::vector<ColumnSchema> &out_schema);
+
+bool
+BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
+								  const std::vector<ColumnRef> &raw_refs,
+								  const std::vector<yaap::PhysicalOperator::OutputColumn> &raw_outputs,
+								  std::vector<yaap::PhysicalOperator::OutputColumn> &out_bindings);
+
+bool
+ApplyCompiledFilters(OptimizerNodeTranslation node,
+					 const std::vector<Expression *> &filters,
+					 PgYaapQueryState *state,
+					 OptimizerNodeTranslation &out);
+
+bool
+ApplyPostAggregateFilters(OptimizerNodeTranslation node,
+						  const PhysicalHashAggregate &source_agg,
+						  const std::vector<Expression *> &filters,
+						  PgYaapQueryState *state,
+						  OptimizerNodeTranslation &out);
+
+bool
+ApplyPipelineFilters(OptimizerNodeTranslation node,
+					const PhysicalOperator *source_op,
+					const std::vector<Expression *> &filters,
+					PgYaapQueryState *state,
+					OptimizerNodeTranslation &out);
+
+bool
+CollectJoinKeys(const Expression *expr,
+				const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
+				const std::vector<ColumnRef> &left_cols,
+				const std::vector<ColumnSchema> &left_schema,
+				const std::vector<yaap::PhysicalOperator::OutputColumn> *right_outputs,
+				const std::vector<ColumnRef> &right_cols,
+				const std::vector<ColumnSchema> &right_schema,
+				std::vector<ColumnRef> &left_keys,
+				std::vector<ColumnRef> &right_keys,
+				std::vector<Expression *> &residuals);
+
+std::unique_ptr<PipelineOperator>
+BuildOutputContract(OptimizerNodeTranslation &node,
+					QueryDesc *queryDesc,
+					PgYaapQueryState *state);
+
+bool
+TryBuildPureProjection(const PhysicalProjection &projection,
+					   OptimizerNodeTranslation &child,
+					   OptimizerNodeTranslation &out);
+
+bool
+TranslateProjectionNode(const PhysicalProjection &projection,
+						LoweringContext &lctx,
+						const std::vector<ColumnRef> *required_output_cols,
+						OptimizerNodeTranslation &out);
+
+bool
+TranslateTableScanNode(const PhysicalTableScan &scan,
+					   LoweringContext &lctx,
+					   const std::vector<ColumnRef> *required_output_cols,
+					   OptimizerNodeTranslation &out);
+
+bool
+TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
+						   LoweringContext &lctx,
+						   OptimizerNodeTranslation &out);
+
+bool
+TranslateDistinctNode(const PhysicalDistinct &distinct,
+					  LoweringContext &lctx,
+					  OptimizerNodeTranslation &out);
+
+bool
+TranslateSetOperationNode(const PhysicalSetOperation &setop,
+						  LoweringContext &lctx,
+						  OptimizerNodeTranslation &out);
+
+bool
+TranslateWindowNode(const PhysicalWindow &window,
+					LoweringContext &lctx,
+					const std::vector<ColumnRef> *required_output_cols,
+					OptimizerNodeTranslation &out);
+
+bool
+TranslateDelimScanNode(const PhysicalDelimScan &scan,
+					   LoweringContext &lctx,
+					   OptimizerNodeTranslation &out);
+
+bool
+TranslateMaterializedCteNode(const PhysicalMaterializedCTE &cte,
+							 LoweringContext &lctx,
+							 const std::vector<ColumnRef> *required_output_cols,
+							 OptimizerNodeTranslation &out);
+
+bool
+TranslateCteScanNode(const PhysicalCTEScan &scan,
+					 LoweringContext &lctx,
+					 OptimizerNodeTranslation &out);
+
+bool
+TranslateHashJoinNode(const PhysicalHashJoin &join,
+					  LoweringContext &lctx,
+					  const std::vector<ColumnRef> *required_output_cols,
+					  OptimizerNodeTranslation &out);
+
+bool
+TranslateCrossProductNode(const PhysicalCrossProduct &join,
+						  LoweringContext &lctx,
+						  const std::vector<ColumnRef> *required_output_cols,
+						  OptimizerNodeTranslation &out);
+
+bool
+TranslateOptimizerNode(const PhysicalOperator &op,
+					   LoweringContext &lctx,
+					   const std::vector<ColumnRef> *required_output_cols,
+					   OptimizerNodeTranslation &out);
+
+bool
+BuildAllProjectionColumnRefs(const PhysicalProjection &projection,
+							 const PhysicalTableScan &scan,
+							 std::vector<ColumnRef> &out_cols);
+
+bool
+ExtractScanShape(const PhysicalOperator &op,
+				 const PhysicalTableScan *&out_scan,
+				 std::vector<ColumnRef> &out_cols);
+
+}  // namespace optimizer_translator_detail
+}  // namespace pg_yaap

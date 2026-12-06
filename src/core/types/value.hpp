@@ -33,6 +33,7 @@ public:
 	static Value Varbinary(std::string bytes);
 	static Value FixedBytes(std::string bytes, LogicalType type);
 	static Value FromText(LogicalType type, std::string text, bool is_null = false);
+	static Value Zero(LogicalType type);
 
 	const LogicalType &type() const noexcept { return type_; }
 	void SetType(LogicalType t) noexcept { type_ = t; }

@@ -125,7 +125,6 @@ pg_yaap_inc = include_directories(
   'src/core/optimizer',
   'src/extension',
   'src/executor',
-  'src/executor/engine',
 )
 
 subdir('src/core')
@@ -162,8 +161,8 @@ if yaap_jit_enabled
   yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
   yaap_llvmjit = shared_module(
     'yaap_llvmjit',
-    ['src/executor/engine/yaap_llvmjit.cpp'],
-    include_directories: include_directories('src/executor/engine'),
+    ['src/executor/vector/yaap_llvmjit.cpp'],
+    include_directories: include_directories('src/executor', 'src/executor/vector'),
     cpp_args: yaap_llvmjit_cpp_args,
     link_args: yaap_llvmjit_link_args,
     name_prefix: '',
@@ -206,7 +205,7 @@ install_data(
 # overflow accounting, abnormal exit handling, and Chrome Trace JSON export.
 execution_trace_unit_test = executable('execution_trace_unit_test',
   ['tests/execution_trace_unit.cpp',
-   'src/executor/engine/parallel/pipeline/execution_trace.cpp'],
+   'src/executor/runtime/execution_trace.cpp'],
   include_directories: pg_yaap_inc,
   cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
              '-include', 'pg_yaap_postgres.h'], install: false)
@@ -214,17 +213,17 @@ test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
 
 # The queue test uses the production PG atomics in fork/mmap memory.
 pipeline_task_queue_test = executable('pipeline_task_queue_test',
-  ['tests/pipeline_task_queue.cpp', 'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
+  ['tests/pipeline_task_queue.cpp', 'src/executor/runtime/dsm_task_queue.cpp'],
   include_directories: pg_yaap_inc,
   cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server], install: false)
 test('pg_yaap_pipeline_task_queue', pipeline_task_queue_test, timeout: 40)
 
 pipeline_event_dag_test = executable('pipeline_event_dag_test',
   ['tests/pipeline_event_dag.cpp',
-   'src/executor/engine/parallel/pipeline/physical_operator.cpp',
-   'src/executor/engine/parallel/pipeline/meta_pipeline.cpp',
-   'src/executor/engine/parallel/pipeline/task_scheduler.cpp',
-   'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
+   'src/executor/runtime/physical_operator.cpp',
+   'src/executor/runtime/meta_pipeline.cpp',
+   'src/executor/runtime/task_scheduler.cpp',
+   'src/executor/runtime/dsm_task_queue.cpp'],
   include_directories: pg_yaap_inc,
   link_with: yaap_core,
   cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
@@ -233,10 +232,10 @@ test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
 
 data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
   ['tests/data_chunk_vector_unit.cpp',
-   'src/executor/engine/parallel/pipeline/physical_operator.cpp',
-   'src/executor/engine/parallel/pipeline/meta_pipeline.cpp',
-   'src/executor/engine/parallel/pipeline/pipeline_expr_eval.cpp',
-   'src/executor/engine/parallel/pipeline/physical_filter.cpp'],
+   'src/executor/runtime/physical_operator.cpp',
+   'src/executor/runtime/meta_pipeline.cpp',
+   'src/executor/runtime/pipeline_expr_eval.cpp',
+   'src/executor/operators/filter_proj/physical_filter.cpp'],
   include_directories: pg_yaap_inc,
   link_with: yaap_core,
   cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,

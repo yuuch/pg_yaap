@@ -15,6 +15,9 @@
 namespace yaap::core {
 
 static constexpr uint8_t kExprStepInlineArgs = 3;
+inline constexpr uint16_t kExprMaxChunkSlots = 192;
+inline constexpr uint16_t kExprScratchSlotBase = 192;
+inline constexpr uint16_t kExprScratchSlotCount = 64;
 
 struct StepOperand {
 	uint8_t slot = 0;

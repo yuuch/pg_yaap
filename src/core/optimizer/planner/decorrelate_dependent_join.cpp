@@ -1505,10 +1505,8 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
                         count_type),
                     count_type);
                 coalesce->children.push_back(std::move(expr));
-                core::Value zero_val = core::Value::FromText(count_type, "0", false);
-                zero_val.SetInt64(0);
                 coalesce->children.push_back(
-                    std::make_unique<BoundConstantExpression>(std::move(zero_val)));
+                    std::make_unique<BoundConstantExpression>(core::Value::Zero(count_type)));
                 expr = std::move(coalesce);
             }
             return;

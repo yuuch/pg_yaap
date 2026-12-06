@@ -35,11 +35,11 @@ extern "C" {
 #include "execute.h"
 
 #include "optimizer_registry.hpp"
-#include "parallel/pipeline/physical_operator.hpp"
-#include "parallel/pipeline/pipeline_leader.hpp"
-#include "parallel/pipeline/query_state.hpp"
-#include "parallel/pipeline/runtime_dsm.hpp"
-#include "parallel/pipeline/yaap_pipeline_init.hpp"
+#include "runtime/physical_operator.hpp"
+#include "runtime/pipeline_leader.hpp"
+#include "common/query_state.hpp"
+#include "runtime/runtime_dsm.hpp"
+#include "translator/yaap_pipeline_init.hpp"
 
 extern "C" {
 extern bool pg_yaap_trace_hooks;
@@ -74,27 +74,6 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state_ptr)
 
 	state->parallel_plan = nullptr;
 	state->parallel_scheduler = nullptr;
-
-	if (queryDesc->plannedstmt != nullptr)
-	{
-		if (pg_yaap::OptimizerPlanBundle *bundle =
-				pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt))
-		{
-			{
-				pg_yaap::OptimizerPlanSupportStatus support =
-					pg_yaap::AnalyzeOptimizerPlanSupport(*bundle);
-				if (!support.supported)
-				{
-					const char *errmsg_cstr = pstrdup(psprintf(
-						"pg_yaap: unsupported optimizer node at %s: %s",
-						support.path.c_str(),
-						support.detail.c_str()));
-					MemoryContextSwitchTo(old_context);
-					ereport(ERROR, (errmsg("%s", errmsg_cstr)));
-				}
-			}
-		}
-	}
 
 	{
 		const char *dsm_err = nullptr;

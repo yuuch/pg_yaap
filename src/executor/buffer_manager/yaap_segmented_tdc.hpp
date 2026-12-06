@@ -1,7 +1,7 @@
 #pragma once
 
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
-#include "parallel/pipeline/tuple_data_collection.hpp"
+#include "row_store/tuple_data_collection.hpp"
 
 namespace pg_yaap {
 namespace buffer {

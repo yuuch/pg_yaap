@@ -46,8 +46,8 @@ The optimizer-owned `PhysicalOperator` tree (`OptimizerPlanBundle`) lowered via 
 | Extension Hooks | `src/extension/` | `_PG_init` (`pg_yaap.c`), 12 GUCs, planner/EXPLAIN/executor hooks, `optimizer_registry`, `execute.cpp`, `state.c` |
 | Engine Core | `src/core/` | `libyaap_core.a`: `types/`, `functions/`, `expression/` (`ExprProgram`/`ExprExecutor`), and `optimizer/` (decorrelation, optimizer rules, DP join order, physical planner) |
 | PG Host Adapter | `src/adapter/postgres/` | PG 18+ `compat/pg_compat.h`, `types/` (`TypeBinder`, `PgEdgeCodec`), `functions/` (`FunctionBinder`, `PgScalarFunction`), `binding/` (`QueryBinder`, `PlanCapabilityValidator`), `catalog/` (`PgStatsProvider`) |
-| Core & Buffer Runtime | `src/executor/` | `buffer_manager/` (`YaapBufferSharedState`, segment/page arenas, spill store), `engine/` (`DataChunk<2048>`, tuple deform + LLVM JIT) |
-| Pipeline Runtime | `src/executor/engine/parallel/pipeline/` | `yaap_opt_translator*`, `MetaPipeline` / Event DAG (`TaskScheduler`), `DsmTaskQueue`, `PipelineLeader`, bgworker `main`, parallel operators (`SeqScan`/`ReadStream`, Hybrid `HashJoin`, `HashAgg`, `TopN`, `Order`, `OutputSink`) |
+| Vector & Storage Runtime | `src/executor/` | `common/` (`memory`, `pipeline_types`, `query_state`, `cancel`), `vector/` (`DataChunk<2048>`, tuple deform + LLVM JIT), `buffer_manager/` (`YaapBufferSharedState`, segment/page arenas, spill store), `row_store/` (`TupleDataLayout`, `TupleDataCollection`, `AggregateHashTable`) |
+| Pipeline & Operator Runtime | `src/executor/` | `translator/` (`yaap_pipeline_init`, `yaap_opt_translator*`), `runtime/` (`MetaPipeline` / Event DAG `TaskScheduler`, `DsmTaskQueue`, `PipelineLeader`, bgworker `main`), `operators/` (`scan/`, `filter_proj/`, `aggregate/`, `join/`, `sort_window/`, `sink/`) |
 | Tests & Scripts | `tests/`, `scripts/`, `sql/`, `expected/` | Meson C++ unit tests & `pg_yaap_layer_deps` (`scripts/check_layer_deps.sh`), `pg_regress` SQL fixtures, Python integration suites |
 
 Detailed runtime & IPC design: `docs/pipeline_runtime.md` · GUC reference: `docs/configuration.md` · Testing guide: `docs/testing.md`.

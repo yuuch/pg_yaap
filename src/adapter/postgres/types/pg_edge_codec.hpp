@@ -182,6 +182,7 @@ public:
 	static Datum EncodeWide128SlotDatum(const PgColumnCodecSpec &spec,
 										yaap::core::NumericWideInt val,
 										int16_t scale_override = -1);
+	static Datum EncodeWideDecimalDatum(yaap::core::NumericWideInt val, int scale);
 	static Datum EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val);
 	static Datum EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val);
 	static Datum EncodeStringSlotDatum(const PgColumnCodecSpec &spec,

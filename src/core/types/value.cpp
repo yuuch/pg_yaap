@@ -274,6 +274,23 @@ Value::FromText(LogicalType type, std::string text, bool is_null)
 	return v;
 }
 
+Value
+Value::Zero(LogicalType type)
+{
+	Value v;
+	v.type_ = type;
+	v.is_null_ = false;
+	v.text_ = "0";
+	const PhysicalType phys = type.StoragePhysicalType();
+	if (phys == PhysicalType::INT128)
+		v.SetInt128(WideIntFromInt64(0));
+	else if (phys == PhysicalType::FLOAT32 || phys == PhysicalType::FLOAT64)
+		v.SetFloat64(0.0);
+	else
+		v.SetInt64(0);
+	return v;
+}
+
 bool
 Value::Equals(const Value &other) const noexcept
 {

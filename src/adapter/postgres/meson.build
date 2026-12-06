@@ -5,5 +5,7 @@ pg_yaap_sources += files(
   'functions/function_binder.cpp',
   'functions/pg_scalar_function.cpp',
   'binding/query_binder.cpp',
+  'binding/query_binder_expr.cpp',
+  'binding/query_binder_agg_window.cpp',
   'binding/plan_capability_validator.cpp',
 )

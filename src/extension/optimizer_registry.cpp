@@ -23,7 +23,7 @@ extern "C" {
 #include "optimizer/optimizer_core.hpp"
 #include "physical/physical_planner.hpp"
 #include "planner/logical_planner.hpp"
-#include "parallel/pipeline/yaap_pipeline_init.hpp"
+#include "translator/yaap_pipeline_init.hpp"
 
 #include "optimizer_registry.hpp"
 
@@ -294,16 +294,6 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: capability validator rejected plan before registration: %s",
 					 cap.reason.c_str());
-			return BuildPlanOutcome::UNSUPPORTED;
-		}
-
-		const OptimizerPlanSupportStatus support = AnalyzeOptimizerPlanSupport(*bundle);
-		if (!support.supported)
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer rejected plan before registration at %s: %s",
-					 support.path.c_str(),
-					 support.detail.c_str());
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
 		if (pg_yaap_trace_hooks)
