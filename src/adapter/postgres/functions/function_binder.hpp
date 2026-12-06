@@ -32,7 +32,8 @@ class FunctionBinder {
 public:
 	static std::unique_ptr<yaap::Expression> MakeExplicitCast(
 		std::unique_ptr<yaap::Expression> child,
-		const yaap::core::LogicalType &target_type);
+		const yaap::core::LogicalType &target_type,
+		yaap::core::TypeRegistry &reg);
 
 	static std::unique_ptr<yaap::Expression> BindFuncExpr(
 		uint32_t func_oid,

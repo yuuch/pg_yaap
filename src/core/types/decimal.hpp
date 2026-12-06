@@ -327,29 +327,27 @@ DecimalWiden(int64_t value) noexcept
 	return kind == DecimalSpecial::kNone ? WideIntFromInt64(value) : DecimalSpecialValue(kind);
 }
 
-/* A finite 64-bit-bank value (neither a number out of range nor a special code). */
+/* A finite 64-bit-bank value (clear of the special codes and sentinel limits). */
 inline bool
 Decimal64IsFinite(int64_t value) noexcept
 {
-	return !IsDecimalSpecial(value);
+	return value > kDecimal64NegInfinity && value < kDecimal64Infinity;
 }
 
 /*
  * A number computed in the 128-bit bank (a DECIMAL kernel works there) can be
- * stored in a bank only if it is none of that bank's special codes.  The codes
- * are the three largest (and, in the 128-bit bank, the smallest) integers, so a
- * finite result can reach them: only with values far beyond the declared
- * precision (19 digits in the 64-bit bank, 39 in the 128-bit bank), but such a
- * result would otherwise be read as -Infinity / Infinity / NaN.  It is out of
- * range then; the producers raise instead of storing it.  INT64_MIN and
- * INT64_MAX are not special codes and stay what they always were.
+ * stored in a bank only if it fits strictly between the bank's special codes.
+ * In the 64-bit bank this also excludes INT64_MIN and INT64_MAX so the 8-byte
+ * MIN_NUMERIC / MAX_NUMERIC aggregate states can reserve them as sentinels
+ * without colliding with finite numbers or special codes.  A finite
+ * DECIMAL(18, s) is below 10^18 in magnitude, so these checks only reject
+ * out-of-range values (>= ~9.22e18); producers raise instead of storing them.
  */
 inline bool
 DecimalFitsBank64(NumericWideInt value) noexcept
 {
-	if (!WideIntFitsInt64(value))
-		return false;
-	return !IsDecimalSpecial(static_cast<int64_t>(WideIntLow64(value)));
+	return value > WideIntFromInt64(kDecimal64NegInfinity) &&
+		   value < WideIntFromInt64(kDecimal64Infinity);
 }
 
 inline bool

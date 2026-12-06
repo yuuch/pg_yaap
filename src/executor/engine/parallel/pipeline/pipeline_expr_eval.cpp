@@ -681,11 +681,12 @@ private:
 	template <typename T>
 	T *AllocScratchArray()
 	{
+		const size_t align =
+			std::max<size_t>(kVectorSimdAlignment, std::max<size_t>(alignof(T), alignof(void *)));
 		if (scratch_.buf_mcxt != nullptr)
 			return static_cast<T *>(
-				MemoryContextAllocZero(scratch_.buf_mcxt, sizeof(T) * DEFAULT_CHUNK_SIZE));
+				MemoryContextAllocAligned(scratch_.buf_mcxt, sizeof(T) * DEFAULT_CHUNK_SIZE, align, MCXT_ALLOC_ZERO));
 		void *raw = nullptr;
-		const size_t align = std::max<size_t>(alignof(T), alignof(void *));
 		if (::posix_memalign(&raw, align, sizeof(T) * DEFAULT_CHUNK_SIZE) != 0 || raw == nullptr)
 			throw std::bad_alloc();
 		std::memset(raw, 0, sizeof(T) * DEFAULT_CHUNK_SIZE);
@@ -726,11 +727,12 @@ MakeEvalBatch(PipelineChunk &chunk, PipelineChunkArenaAdapter &arena) noexcept
 }
 
 static EvalCtx
-MakeEvalCtx(ExecCtx &ctx, const PipelineChunk &chunk, const ExprEvalScratchState &scratch) noexcept
+MakeEvalCtx(ExecCtx &ctx, const PipelineChunk &chunk, ExprEvalScratchState &scratch) noexcept
 {
 	EvalCtx eval_ctx;
 	eval_ctx.host_scratch_context = scratch.scratch_mcxt;
 	eval_ctx.host_exec_state = ctx.control;
+	eval_ctx.mask_frame_pool = &scratch.mask_frame_pool;
 	eval_ctx.active_rows_override = nullptr;
 	eval_ctx.active_count_override = 0;
 	eval_ctx.partial_selection = chunk.has_selection;
@@ -765,6 +767,7 @@ void
 ExprEvalScratchState::ResetScratchEphemeralState() noexcept
 {
 	scratch_const_mask = 0;
+	mask_frame_pool.depth = 0;
 	uint64_t dirty = scratch_validity_dirty_mask;
 	scratch_validity_dirty_mask = 0;
 	while (dirty != 0)
@@ -824,6 +827,8 @@ ExprEvalScratchState::Destroy() noexcept
 	std::memset(scratch_str, 0, sizeof(scratch_str));
 	std::memset(scratch_validity, 0, sizeof(scratch_validity));
 	scratch_const_mask = 0;
+	mask_frame_pool.depth = 0;
+	mask_frame_pool.frames.clear();
 	initialized = false;
 }
 

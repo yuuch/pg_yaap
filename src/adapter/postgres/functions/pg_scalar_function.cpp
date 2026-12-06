@@ -192,7 +192,7 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 	{
 		try
 		{
-			body();
+			body(eval_mcxt);
 			CleanupEvalMemoryContext(old_mcxt, eval_mcxt, owns_temp_mcxt);
 		}
 		catch (const CoreEvalError &e)
@@ -359,7 +359,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			return;
 		}
 
-		InvokePgWithGuard(ctx.host_scratch_context, [&]() {
+		InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext) {
 			for (uint8_t a = 0; a < step.n_args; ++a)
 			{
 				if (!fcinfo->args[a].isnull)
@@ -400,7 +400,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			uint16_t first_out_row[2048];
 			std::memset(evaluated, 0, sizeof(evaluated));
 
-			InvokePgWithGuard(ctx.host_scratch_context, [&]() {
+			InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
+				uint16_t eval_iter = 0;
 				for (uint16_t row = 0; row < count; ++row)
 				{
 					const uint16_t d = sel[row];
@@ -424,6 +425,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 						Datum res = FunctionCallInvoke(fcinfo);
 						PgEdgeCodec::DecodeDatumToEvalSlot(
 							payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
+						if (((++eval_iter) & 127u) == 0u)
+							MemoryContextReset(eval_mcxt);
 					}
 					if (d < 2048)
 					{
@@ -479,7 +482,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 		return;
 
 	auto *out_validity = arena->EnsureValiditySlot(step.out.slot);
-	InvokePgWithGuard(ctx.host_scratch_context, [&]() {
+	InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
 		for (uint16_t i = 0; i < active_count; ++i)
 		{
 			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
@@ -514,6 +517,8 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 			Datum res = FunctionCallInvoke(fcinfo);
 			PgEdgeCodec::DecodeDatumToEvalSlot(
 				payload_.return_codec, res, fcinfo->isnull, *arena, step.out, row);
+			if (((i + 1u) & 127u) == 0u)
+				MemoryContextReset(eval_mcxt);
 		}
 	});
 }

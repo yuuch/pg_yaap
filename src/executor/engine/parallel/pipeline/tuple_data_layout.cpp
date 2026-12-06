@@ -54,9 +54,9 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::COUNT_DISTINCT_NONNULL:return 8;
 		case TdcAggKind::SUM_NUMERIC:  return 24;
 		case TdcAggKind::AVG_NUMERIC:  return 24;
-		case TdcAggKind::MIN_INT64:    return 8;
+		case TdcAggKind::MIN_INT64:    return 16;
 		case TdcAggKind::MIN_NUMERIC:  return 8;
-		case TdcAggKind::MAX_INT64:    return 8;
+		case TdcAggKind::MAX_INT64:    return 16;
 		case TdcAggKind::MAX_NUMERIC:  return 8;
 		case TdcAggKind::MIN_INT128:   return 24;
 		case TdcAggKind::MAX_INT128:   return 24;

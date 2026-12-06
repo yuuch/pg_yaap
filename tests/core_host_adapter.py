@@ -1093,6 +1093,198 @@ def main():
         assert_error_propagated('failed_statement_cleans_state', f"SELECT 1 / 0 FROM {ji_t};", '22012', 'division by zero')
         assert_parity('session_healthy_after_failed_portal', f"SELECT count(*) FROM {ji_t};")
 
+        # Architecture review regressions (Step 1-5 coverage):
+        # 1) 16-byte MIN_INT64 / MAX_INT64 state with INT64_MIN, INT64_MAX, and +/-infinity timestamps.
+        mm_t = f'{SCHEMA}.arch_minmax_int64'
+        mm_big_t = f'{SCHEMA}.arch_minmax_int64_big'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {mm_t} (g int, x bigint, ts timestamp, tstz timestamptz);\n"
+            f"INSERT INTO {mm_t} VALUES "
+            f"(1, 9223372036854775807, 'infinity', 'infinity'), "
+            f"(1, '-9223372036854775808'::bigint, '-infinity', '-infinity'), "
+            f"(1, NULL, NULL, NULL), "
+            f"(2, 42, '2025-01-01 00:00:00', '2025-01-01 00:00:00+00'), "
+            f"(2, -7, '2024-01-01 00:00:00', '2024-01-01 00:00:00+00'), "
+            f"(3, NULL, NULL, NULL);\n"
+            f"ANALYZE {mm_t};\n"
+            f"CREATE TABLE {mm_big_t} AS SELECT g, "
+            f"CASE WHEN g % 3 = 0 THEN 9223372036854775807::bigint "
+            f"WHEN g % 3 = 1 THEN '-9223372036854775808'::bigint ELSE NULL::bigint END AS x "
+            f"FROM generate_series(1, 120) AS g;\n"
+            f"ANALYZE {mm_big_t};\n"
+        )
+        assert_parity(
+            'minmax_int64_bounds_ungrouped',
+            f"SELECT MIN(x), MAX(x), MIN(ts), MAX(ts), MIN(tstz), MAX(tstz) FROM {mm_t};",
+        )
+        assert_parity(
+            'minmax_int64_bounds_dense_grouped',
+            f"SELECT g, MIN(x), MAX(x), MIN(ts), MAX(ts), MIN(tstz), MAX(tstz) FROM {mm_t} GROUP BY g ORDER BY g;",
+        )
+        assert_parity(
+            'minmax_int64_bounds_hash_grouped',
+            f"SELECT g, MIN(x), MAX(x) FROM {mm_big_t} GROUP BY g ORDER BY g;",
+        )
+
+        # 2) 3VL AND / OR short-circuiting with b=0 and NULLs.
+        sc_t = f'{SCHEMA}.arch_short_circuit'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {sc_t} (id int, b int, flag boolean);\n"
+            f"INSERT INTO {sc_t} VALUES "
+            f"(1, 0, false), (2, 0, NULL), (3, 2, true), (4, 5, false), (5, 0, true);\n"
+            f"ANALYZE {sc_t};\n"
+        )
+        assert_parity(
+            'short_circuit_select_exprs',
+            f"SELECT id, (b <> 0 AND 100 / b > 1) AS c1, (b = 0 OR 100 / b > 1) AS c2, "
+            f"CASE WHEN b = 0 THEN -1 ELSE 100 / b END AS c3 FROM {sc_t} ORDER BY id;",
+        )
+        assert_parity(
+            'short_circuit_where_pred',
+            f"SELECT id FROM {sc_t} WHERE (b <> 0 AND 100 / b > 10) OR (flag IS FALSE AND b = 0) ORDER BY id;",
+        )
+        assert_parity(
+            'short_circuit_false_and_div0',
+            f"SELECT id, (flag AND 100 / b > 10) AS res FROM {sc_t} WHERE id IN (1, 3, 4) ORDER BY id;",
+        )
+        assert_error_propagated(
+            'short_circuit_null_and_div0_throws',
+            f"SELECT id, (flag AND 100 / b > 10) AS res FROM {sc_t} WHERE id = 2;",
+            '22012',
+            'division by zero',
+        )
+
+        # 3) DOUBLE / REAL overflow, underflow, and NaN / 0 semantics.
+        fl_t = f'{SCHEMA}.arch_float_sem'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {fl_t} (id int, x double precision, y double precision, r real, zr real);\n"
+            f"INSERT INTO {fl_t} VALUES "
+            f"(1, 1e308, 1e308, 1.0, 2.0), "
+            f"(2, 1e-300, 1e-300, 1.0, 2.0), "
+            f"(3, 1e-300, 1e300, 1.0, 2.0), "
+            f"(4, 'NaN'::double precision, 0.0::double precision, 'NaN'::real, 0.0::real);\n"
+            f"ANALYZE {fl_t};\n"
+        )
+        assert_error_propagated('float8_add_overflow', f"SELECT x + y FROM {fl_t} WHERE id = 1;", '22003', 'out of range')
+        assert_error_propagated('float8_mul_underflow', f"SELECT x * y FROM {fl_t} WHERE id = 2;", '22003', 'out of range')
+        assert_error_propagated('float8_div_underflow', f"SELECT x / y FROM {fl_t} WHERE id = 3;", '22003', 'out of range')
+        assert_error_propagated('float8_div_const_underflow', f"SELECT x / 1e300::double precision FROM {fl_t} WHERE id = 3;", '22003', 'out of range')
+        assert_parity('float_nan_div_zero', f"SELECT id, x / y, r / zr FROM {fl_t} WHERE id = 4 ORDER BY id;")
+
+        # 4) BOOL / SMALLINT / REAL IS [NOT] DISTINCT FROM.
+        df_t = f'{SCHEMA}.arch_distinct_types'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {df_t} (id int, b1 boolean, b2 boolean, s1 smallint, s2 smallint, f1 real, f2 real);\n"
+            f"INSERT INTO {df_t} VALUES "
+            f"(1, true, true, 10, 10, 1.5, 1.5), "
+            f"(2, true, false, 10, 20, 1.5, 2.5), "
+            f"(3, NULL, NULL, NULL, NULL, NULL, NULL), "
+            f"(4, true, NULL, 10, NULL, 'NaN'::real, 'NaN'::real), "
+            f"(5, NULL, false, NULL, 20, 'NaN'::real, NULL);\n"
+            f"ANALYZE {df_t};\n"
+        )
+        assert_parity(
+            'distinct_bool_smallint_real_proj',
+            f"SELECT id, b1 IS DISTINCT FROM b2, b1 IS NOT DISTINCT FROM b2, "
+            f"s1 IS DISTINCT FROM s2, s1 IS NOT DISTINCT FROM s2, "
+            f"f1 IS DISTINCT FROM f2, f1 IS NOT DISTINCT FROM f2 FROM {df_t} ORDER BY id;",
+        )
+        assert_parity(
+            'distinct_bool_smallint_real_where',
+            f"SELECT id FROM {df_t} WHERE (b1 IS DISTINCT FROM b2) AND (f1 IS NOT DISTINCT FROM f2) ORDER BY id;",
+        )
+
+        # 5) Intra-expression CSE & >= 8-element IN / NOT IN const-set lowering.
+        in_t = f'{SCHEMA}.arch_in_const_set'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {in_t} (id int, big bigint, d numeric, d2 numeric(10, 2), t text, c char(8));\n"
+            f"INSERT INTO {in_t} VALUES "
+            f"(1, 10000000001, 1.25, 1.25, 'alpha', 'alpha   '), "
+            f"(2, 10000000002, 'Infinity'::numeric, 2.50, 'beta', 'beta    '), "
+            f"(3, 10000000003, 'NaN'::numeric, 3.75, 'gamma', 'gamma   '), "
+            f"(4, 10000000099, 9.99, 9.99, 'other', 'other   '), "
+            f"(5, NULL, NULL, NULL, NULL, NULL);\n"
+            f"ANALYZE {in_t};\n"
+        )
+        assert_parity(
+            'intra_expr_cse_case',
+            f"SELECT id, CASE (id * 2 + 1) WHEN 3 THEN 100 WHEN 5 THEN 200 ELSE (id * 2 + 1) END AS v FROM {in_t} ORDER BY id;",
+        )
+        assert_parity(
+            'in_const_set_where_and_proj',
+            f"SELECT id, "
+            f"big IN (10000000001, 10000000002, 10000000004, 10000000005, 10000000006, 10000000007, 10000000008, 10000000009) AS big_in, "
+            f"big NOT IN (10000000001, 10000000002, 10000000004, 10000000005, 10000000006, 10000000007, 10000000008, NULL) AS big_notin_null, "
+            f"d IN (1.25, 2.50, 3.75, 4.00, 5.00, 6.00, 7.00, 'Infinity'::numeric, 'NaN'::numeric) AS dec_in, "
+            f"d2 IN (1.25, 2.50, 4.00, 5.00, 6.00, 7.00, 8.00, 9.00) AS dec2_in, "
+            f"t IN ('alpha', 'beta', 'd', 'e', 'f', 'g', 'h', 'i') AS txt_in, "
+            f"c IN ('alpha', 'delta', 'd', 'e', 'f', 'g', 'h', 'i') AS bp_in "
+            f"FROM {in_t} ORDER BY id;",
+        )
+        assert_parity(
+            'in_const_set_where_filter',
+            f"SELECT id FROM {in_t} WHERE id <> 101 AND id <> 102 AND id <> 103 AND id <> 104 AND id <> 105 AND id <> 106 AND id <> 107 AND id <> 4 ORDER BY id;",
+        )
+
+        # 6) Non-UTF8 (SQL_ASCII) database fallback parity for text functions & LIKE/ILIKE.
+        ascii_db = f'yaap_sql_ascii_{os.getpid()}'
+        checked_sql(f"SET pg_yaap.enabled = off;\nDROP DATABASE IF EXISTS {ascii_db};\n")
+        subprocess.run(
+            [PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE,
+             '-v', 'ON_ERROR_STOP=1', '-c',
+             f"CREATE DATABASE {ascii_db} ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;"],
+            check=True, text=True, capture_output=True, timeout=60,
+        )
+        try:
+            def run_ascii_sql(sql, workers=4, enabled=True):
+                res = subprocess.run(
+                    [PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', ascii_db,
+                     '-qAtF', '\t', '-v', 'ON_ERROR_STOP=1', '-P', 'pager=off'],
+                    input=setup_prefix(workers=workers, enabled=enabled) + sql,
+                    text=True, capture_output=True, timeout=60,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f'SQL_ASCII query failed:\n{res.stderr}\nSQL:\n{sql}')
+                return res.stdout
+
+            run_ascii_sql(
+                "CREATE TABLE t_ascii (id int, s text);\n"
+                "INSERT INTO t_ascii VALUES "
+                "(1, convert_from(decode('8081', 'hex'), 'SQL_ASCII')), "
+                "(2, '  abc  '), "
+                "(3, 'ABcde'), "
+                "(4, convert_from(decode('618062', 'hex'), 'SQL_ASCII'));\n"
+                "ANALYZE t_ascii;\n",
+                workers=1, enabled=False,
+            )
+            ascii_query = (
+                "SELECT id, length(s), substr(s, 1, 2) = convert_from(decode('8081', 'hex'), 'SQL_ASCII'), "
+                "s LIKE '__', s ILIKE 'ab%', "
+                "encode(convert_to(replace(btrim(s), 'a', 'z'), 'SQL_ASCII'), 'hex'), "
+                "substr(s, 1, 1) IN ('a', 'A', 'b', ' ') "
+                "FROM t_ascii ORDER BY id;"
+            )
+            ascii_expected = run_ascii_sql(ascii_query, workers=1, enabled=False)
+            for w in (1, 4):
+                ascii_actual = run_ascii_sql(ascii_query, workers=w, enabled=True)
+                if ascii_actual != ascii_expected:
+                    raise AssertionError(
+                        f'sql_ascii_fallback (workers={w}) mismatch:\n'
+                        f'expected:\n{ascii_expected}\nactual:\n{ascii_actual}'
+                    )
+            print('[PASS] sql_ascii_fallback', flush=True)
+        finally:
+            subprocess.run(
+                [PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE,
+                 '-v', 'ON_ERROR_STOP=1', '-c', f"DROP DATABASE IF EXISTS {ascii_db};"],
+                check=False, text=True, capture_output=True, timeout=60,
+            )
+
         # A3. Privileges of relations referenced from a lower query level: only
         # the top-level rangetable was checked, so a derived table, a CTE, a set
         # operation arm, a SubLink or a security_invoker view let a user read a

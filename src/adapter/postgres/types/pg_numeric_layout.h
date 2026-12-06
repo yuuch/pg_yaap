@@ -297,10 +297,10 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 	{
 		*out = static_cast<int64_t>(uaccum);
 	}
-	/* The three codes next to the int64 limits are -Infinity / Infinity / NaN in
+	/* INT64_MIN, INT64_MAX and the three codes next to them are reserved in
 	 * the 64-bit decimal bank: a finite number there cannot be stored, so this
 	 * is left to the caller's fallback (which reports it out of range). */
-	if (yaap::core::IsDecimalSpecial(*out))
+	if (!yaap::core::Decimal64IsFinite(*out))
 		return false;
 	return true;
 }

@@ -1231,10 +1231,9 @@ DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
 			default:                                   return yaap::core::kDecimal64NaN;
 		}
 	}
-	/* The fast decoder refuses a finite number that would take the code of a
-	 * special value in the 64-bit bank: such a return value is out of range. */
-	if (!yaap::core::WideIntFitsInt64(w) ||
-		yaap::core::IsDecimalSpecial(static_cast<int64_t>(yaap::core::WideIntLow64(w))))
+	/* The fast decoder refuses a finite number that would land on INT64_MIN,
+	 * INT64_MAX or a special value code in the 64-bit bank: out of range. */
+	if (!yaap::core::DecimalFitsBank64(w))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 							"numeric return value exceeds 64-bit decimal precision");
 	return static_cast<int64_t>(WideIntLow64(w));

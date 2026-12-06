@@ -894,6 +894,20 @@ def main():
                     f"select 170141183460469231731687303715884105725::numeric * 2 from {fd} where id = 1")
     finite_or_error('avg of two 38-digit values does not fit the result scale', f"select avg(w) from {fd} where id in (1, 2)")
 
+    # 64-bit DECIMAL finite bounds (INT64_MIN / INT64_MAX excluded from 64-bit bank, promoted cleanly when unconstrained).
+    parity('unconstrained INT64_MAX and INT64_MIN numeric constants promote to 128-bit bank',
+           f"select min(9223372036854775807::numeric), max(-9223372036854775808::numeric), "
+           f"max('-9223372036854775808'::bigint::numeric), min(4611686018427387.903::numeric) from {fd}")
+    parity('unconstrained INT64_MAX and INT64_MIN scaled(3) constants compare finite vs +/-Infinity',
+           f"select 9223372036854775.807::numeric < 'Infinity'::numeric, (-9223372036854775.808::numeric) > '-Infinity'::numeric from {fd} where id = 1")
+    parity('bigint on 64-bit special codes cast to numeric(38,0)',
+           f"select 9223372036854775805::bigint::numeric(38,0), 9223372036854775806::bigint::numeric(38,0), "
+           f"('-9223372036854775807'::bigint)::numeric(38,0) from {fd} where id = 1")
+    finite_or_error('64-bit bank: column sum lands on INT64_MAX and INT64_MIN',
+                    f"select wide + wide + 0.001::numeric, -(wide + wide) - 0.002::numeric from {fd} where id = 1")
+    finite_or_error('64-bit bank: min/max over expressions landing on INT64_MAX and INT64_MIN',
+                    f"select min(wide + wide + 0.001::numeric), max(-(wide + wide) - 0.002::numeric) from {fd} where id = 1")
+
     print(f'\nchecks={CHECKS} pass={PASS} fail={len(FAILURES)}')
     if FAILURES:
         print('failed: ' + ', '.join(FAILURES))

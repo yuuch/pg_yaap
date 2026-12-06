@@ -37,6 +37,7 @@ struct ExprEvalScratchState {
 	 * all of them until the kernel that writes one promises otherwise. */
 	uint64_t dec_special_mask = ~uint64_t{0};
 	VecConstantSlot scratch_const[kScratchSlotCount]{};
+	yaap::core::MaskFramePool mask_frame_pool;
 
 	ExprEvalScratchState() = default;
 	ExprEvalScratchState(const ExprEvalScratchState &) = delete;

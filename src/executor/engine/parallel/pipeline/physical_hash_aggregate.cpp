@@ -2201,6 +2201,25 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 								break;
 							}
 							case TdcAggKind::MIN_INT64:
+							case TdcAggKind::MAX_INT64:
+							{
+								if (in.is_null(agg.src_col_idx, r))
+									break;
+								const int64_t val = HashAggReadSignedInt64(in, agg.src_col_idx, r, agg.input_phys);
+								int64_t cur = 0;
+								int64_t has_val = 0;
+								std::memcpy(&cur, row_ptr + agg.offset, sizeof(int64_t));
+								std::memcpy(&has_val, row_ptr + agg.offset + 8, sizeof(int64_t));
+								const bool take = (has_val == 0) ||
+									(agg.kind == TdcAggKind::MAX_INT64 ? (val > cur) : (val < cur));
+								if (take)
+								{
+									const int64_t one = 1;
+									std::memcpy(row_ptr + agg.offset, &val, sizeof(int64_t));
+									std::memcpy(row_ptr + agg.offset + 8, &one, sizeof(int64_t));
+								}
+								break;
+							}
 							case TdcAggKind::MIN_NUMERIC:
 							{
 								if (in.is_null(agg.src_col_idx, r))
@@ -2212,7 +2231,6 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 									std::memcpy(row_ptr + agg.offset, &val, sizeof(int64_t));
 								break;
 							}
-							case TdcAggKind::MAX_INT64:
 							case TdcAggKind::MAX_NUMERIC:
 							{
 								if (in.is_null(agg.src_col_idx, r))
@@ -2594,7 +2612,25 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			}
 			continue;
 		}
-		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MIN_NUMERIC)
+		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
+		{
+			int64_t v = 0;
+			int64_t has_val = 0;
+			std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
+			std::memcpy(&has_val, row_ptr + agg.offset + 8, sizeof(has_val));
+			if (has_val == 0)
+			{
+				HashAggWriteSignedToBank(chunk, out_col, row_idx, agg.output_phys, 0);
+				chunk.set_null(out_col, row_idx);
+			}
+			else
+			{
+				HashAggWriteSignedToBank(chunk, out_col, row_idx, agg.output_phys, v);
+				chunk.set_valid(out_col, row_idx);
+			}
+			continue;
+		}
+		if (agg.kind == TdcAggKind::MIN_NUMERIC)
 		{
 			int64_t v = 0;
 			std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
@@ -2612,7 +2648,7 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			}
 			continue;
 		}
-		if (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC)
+		if (agg.kind == TdcAggKind::MAX_NUMERIC)
 		{
 			int64_t v = 0;
 			std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
@@ -2856,6 +2892,28 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 				break;
 			}
 			case TdcAggKind::MIN_INT64:
+			case TdcAggKind::MAX_INT64:
+			{
+				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
+				{
+					int64_t v = 0;
+					int64_t has_val = 0;
+					std::memcpy(&v, p, sizeof(v));
+					std::memcpy(&has_val, p + 8, sizeof(has_val));
+					const uint16_t out_row = static_cast<uint16_t>(out_row_base + r);
+					if (has_val == 0)
+					{
+						HashAggWriteSignedToBank(chunk, out_col, out_row, agg.output_phys, 0);
+						chunk.set_null(out_col, out_row);
+					}
+					else
+					{
+						HashAggWriteSignedToBank(chunk, out_col, out_row, agg.output_phys, v);
+						chunk.set_valid(out_col, out_row);
+					}
+				}
+				break;
+			}
 			case TdcAggKind::MIN_NUMERIC:
 			{
 				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)
@@ -2878,7 +2936,6 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 				}
 				break;
 			}
-			case TdcAggKind::MAX_INT64:
 			case TdcAggKind::MAX_NUMERIC:
 			{
 				for (uint16_t r = 0; r < batch_count; ++r, p += row_width)

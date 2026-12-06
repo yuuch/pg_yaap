@@ -9,6 +9,7 @@ extern "C" {
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "mb/pg_wchar.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -91,7 +92,9 @@ LookupOpNameStr(Oid opno)
 }
 
 inline std::unique_ptr<yaap::Expression>
-CastOrAdoptType(std::unique_ptr<yaap::Expression> expr, const LogicalType &target)
+CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
+				const LogicalType &target,
+				yaap::core::TypeRegistry &reg)
 {
 	if (!expr || !target.IsValid())
 		return expr;
@@ -106,7 +109,7 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr, const LogicalType &targe
 	if (expr->return_type.id == target.id &&
 		expr->return_type.scale == target.scale)
 		return expr;
-	return FunctionBinder::MakeExplicitCast(std::move(expr), target);
+	return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
 }
 
 inline LogicalType
@@ -2700,11 +2703,10 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			if (!pg_yaap::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
 			out->val.SetInt128(cw);
-			/* The 64-bit bank keeps three codes next to INT64_MAX for -Infinity /
-			 * Infinity / NaN: a finite constant that would take one goes to the
-			 * 128-bit bank, like one that does not fit an int64. */
-			if (core::WideIntFitsInt64(cw) &&
-				!core::IsDecimalSpecial(static_cast<int64_t>(cw)))
+			/* The 64-bit bank reserves INT64_MIN, INT64_MAX and three special codes:
+			 * a finite constant that does not fit DecimalFitsBank64 goes to the
+			 * 128-bit bank. */
+			if (core::DecimalFitsBank64(cw))
 			{
 				out->val.SetInt64(static_cast<int64_t>(cw));
 			}
@@ -2853,7 +2855,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning function");
 
 		const std::string function_name = LookupProcNameStr(func->funcid);
-		if (IsPrefixSliceFunc(function_name, func->args))
+		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(function_name, func->args))
 		{
 			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 0)));
 			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 2)));
@@ -2899,6 +2901,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						std::to_string(v), false, lt);
 					ce->val.SetInt128(yaap::core::WideIntFromInt64(v));
 					ce->val.SetInt64(v);
+					return ce;
+				}
+				else
+				{
+					const LogicalType lt = LogicalType::Decimal(38, 0);
+					auto ce = std::make_unique<yaap::BoundConstantExpression>(
+						std::to_string(v), false, lt);
+					ce->val.SetInt128(yaap::core::WideIntFromInt64(v));
 					return ce;
 				}
 			}
@@ -3066,10 +3076,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		{
 			switch (fn->bound_fn.native_kernel_id)
 			{
+				case NativeKernelId::kCmpU8:
+				case NativeKernelId::kCmpI16:
 				case NativeKernelId::kCmpI32:
 				case NativeKernelId::kCmpI64:
 				case NativeKernelId::kCmpU32:
 				case NativeKernelId::kCmpDec:
+				case NativeKernelId::kCmpF32:
 				case NativeKernelId::kCmpF64:
 				case NativeKernelId::kCmpStrEqNe:
 				case NativeKernelId::kCmpBytesEqNe:
@@ -3125,7 +3138,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (exprTypmod(pg_expr) < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 
-		auto a_else = CastOrAdoptType(a->Copy(), ret_lt);
+		auto a_else = CastOrAdoptType(a->Copy(), ret_lt, type_registry_);
 		std::vector<std::unique_ptr<yaap::Expression>> eq_args;
 		eq_args.push_back(std::move(a));
 		eq_args.push_back(std::move(b));
@@ -3238,7 +3251,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (elems.empty())
 			return MakeTypedBoolConst(!saop->useOr);
 
-		if (elems.size() > 4096 || ExpressionContainsSubquery(lhs.get()))
+		if (elems.size() > 65536 || ExpressionContainsSubquery(lhs.get()))
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold or contains subquery");
 
 		const std::string opname = LookupOpNameStr(saop->opno);
@@ -3248,7 +3261,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		const yaap::BoundColumnRefExpression *base = nullptr;
 		int prefix_len = 0;
-		if (saop->useOr && opname == "=" && IsPrefixSliceExpr(lhs.get(), base, prefix_len))
+		if (saop->useOr && opname == "=" && GetDatabaseEncoding() == PG_UTF8 &&
+			IsPrefixSliceExpr(lhs.get(), base, prefix_len))
 		{
 			bool prefix_ok = true;
 			for (const auto &c : elems)
@@ -3419,9 +3433,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			inner->return_type.physical_type == dst.physical_type)
 		{
 			inner->return_type = dst;
+			if (inner->type == yaap::ExpressionType::BOUND_CONSTANT)
+				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
 			return inner;
 		}
-		return FunctionBinder::MakeExplicitCast(std::move(inner), dst);
+		return FunctionBinder::MakeExplicitCast(std::move(inner), dst, type_registry_);
 	}
 
 	if (IsA(pg_expr, CoerceViaIO))
@@ -3454,7 +3470,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			ctd->resulttypmod,
 			static_cast<uint32_t>(ctd->resultcollid),
 			type_registry_).logical_type;
-		return CastOrAdoptType(std::move(inner), dst);
+		return CastOrAdoptType(std::move(inner), dst, type_registry_);
 	}
 
 	if (IsA(pg_expr, CollateExpr))
@@ -3470,7 +3486,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_).logical_type;
 		if (inner->return_type.id == dst.id &&
 			inner->return_type.physical_type == dst.physical_type)
+		{
 			inner->return_type = dst;
+			if (inner->type == yaap::ExpressionType::BOUND_CONSTANT)
+				static_cast<yaap::BoundConstantExpression *>(inner.get())->val.SetType(dst);
+		}
 		return inner;
 	}
 
@@ -3506,7 +3526,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		children.reserve(raw_children.size());
 		for (auto &arg : raw_children)
 		{
-			arg = CastOrAdoptType(std::move(arg), ret_lt);
+			arg = CastOrAdoptType(std::move(arg), ret_lt, type_registry_);
 			arg_lts.push_back(arg->return_type);
 			children.push_back(std::move(arg));
 		}
@@ -3585,11 +3605,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		out->case_checks.reserve(raw_whens.size());
 		for (auto &w : raw_whens)
 		{
-			auto res = CastOrAdoptType(std::move(w.res), ret_lt);
+			auto res = CastOrAdoptType(std::move(w.res), ret_lt, type_registry_);
 			out->case_checks.push_back(yaap::CaseCheck{std::move(w.cond), std::move(res)});
 		}
 		if (else_expr != nullptr)
-			out->else_expr = CastOrAdoptType(std::move(else_expr), ret_lt);
+			out->else_expr = CastOrAdoptType(std::move(else_expr), ret_lt, type_registry_);
 		return out;
 	}
 
@@ -4581,13 +4601,13 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 							num_expr->return_type.IsIntegral())
 						{
 							num_expr = FunctionBinder::MakeExplicitCast(
-								std::move(num_expr), LogicalType::Decimal(18, 0));
+								std::move(num_expr), LogicalType::Decimal(18, 0), type_registry_);
 						}
 						else if (plan.final_type.IsFloatingPoint() &&
 								 !num_expr->return_type.IsFloatingPoint())
 						{
 							num_expr = FunctionBinder::MakeExplicitCast(
-								std::move(num_expr), LogicalType::Double());
+								std::move(num_expr), LogicalType::Double(), type_registry_);
 						}
 						proj_s->expressions.push_back(
 							yaap::MakeBoundBinaryArith("/", std::move(num_expr), std::move(nullif_fn)));

@@ -203,6 +203,14 @@ Float32IsInfBits(float f) noexcept
 	return (bits & 0x7FFFFFFFU) == 0x7F800000U;
 }
 
+inline bool
+DoubleIsInfBits(double d) noexcept
+{
+	uint64_t bits = 0;
+	std::memcpy(&bits, &d, sizeof(bits));
+	return (bits & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL;
+}
+
 struct AddF32Op {
 	static constexpr bool kCanThrow = true;
 	static inline float Apply(float l, float r)
@@ -242,7 +250,7 @@ struct DivF32Op {
 	static constexpr bool kCanThrow = true;
 	static inline float Apply(float l, float r)
 	{
-		if (YAAP_UNLIKELY(r == 0.0f))
+		if (YAAP_UNLIKELY(r == 0.0f && !FloatIsNanBits(l)))
 			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const float res = l / r;
 		if (YAAP_UNLIKELY(Float32IsInfBits(res) && !Float32IsInfBits(l)))
@@ -264,32 +272,65 @@ struct AbsF32Op {
 };
 
 struct AddF64Op {
-	static constexpr bool kCanThrow = false;
-	static inline double Apply(double l, double r) noexcept { return l + r; }
+	static constexpr bool kCanThrow = true;
+	static inline double Apply(double l, double r)
+	{
+		const double res = l + r;
+		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+		return res;
+	}
 };
 
 struct SubF64Op {
-	static constexpr bool kCanThrow = false;
-	static inline double Apply(double l, double r) noexcept { return l - r; }
+	static constexpr bool kCanThrow = true;
+	static inline double Apply(double l, double r)
+	{
+		const double res = l - r;
+		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+		return res;
+	}
 };
 
 struct MulF64Op {
-	static constexpr bool kCanThrow = false;
-	static inline double Apply(double l, double r) noexcept { return l * r; }
+	static constexpr bool kCanThrow = true;
+	static inline double Apply(double l, double r)
+	{
+		const double res = l * r;
+		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && r != 0.0))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+		return res;
+	}
 };
 
-struct DivF64UncheckedOp {
-	static constexpr bool kCanThrow = false;
-	static inline double Apply(double l, double r) noexcept { return l / r; }
+struct DivF64NonZeroRhsOp {
+	static constexpr bool kCanThrow = true;
+	static inline double Apply(double l, double r)
+	{
+		const double res = l / r;
+		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && !DoubleIsInfBits(r)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+		return res;
+	}
 };
 
 struct DivF64Op {
 	static constexpr bool kCanThrow = true;
 	static inline double Apply(double l, double r)
 	{
-		if (YAAP_UNLIKELY(r == 0.0))
+		if (YAAP_UNLIKELY(r == 0.0 && !DoubleIsNanBits(l)))
 			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
-		return l / r;
+		const double res = l / r;
+		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && !DoubleIsInfBits(r)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+		return res;
 	}
 };
 
@@ -637,7 +678,7 @@ DoubleDivFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, cons
 		!arena.ConstantIsNull(rhs_op.slot) &&
 		arena.ConstantDouble(rhs_op.slot) != 0.0)
 	{
-		BinaryExecute<DivF64UncheckedOp, double, double, double>(ctx, batch, lhs_op, rhs_op, step.out);
+		BinaryExecute<DivF64NonZeroRhsOp, double, double, double>(ctx, batch, lhs_op, rhs_op, step.out);
 		return;
 	}
 	BinaryExecute<DivF64Op, double, double, double>(ctx, batch, lhs_op, rhs_op, step.out);
@@ -702,7 +743,7 @@ DecimalFitsBank(NumericWideInt value, bool bank128) noexcept
 	if (WideIntFitsInt64(value))
 	{
 		const int64_t low = static_cast<int64_t>(WideIntLow64(value));
-		return bank128 || !IsDecimalSpecial(low);
+		return bank128 || Decimal64IsFinite(low);
 	}
 	return bank128 && value > kDecimalNegInfinity && value < kDecimalInfinity;
 }
@@ -1926,10 +1967,10 @@ RegisterArithmeticKernels(FunctionRegistry &reg)
 	reg.RegisterKernel(NativeKernelId::kNegF32, "arith.neg_f32", Float32UnaryFn<NegF32Op>, kPureNoThrow);
 	reg.RegisterKernel(NativeKernelId::kAbsF32, "arith.abs_f32", Float32UnaryFn<AbsF32Op>, kPureNoThrow);
 
-	/* DOUBLE */
-	reg.RegisterKernel(NativeKernelId::kAddF64, "arith.add_f64", DoubleBinaryFn<AddF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kSubF64, "arith.sub_f64", DoubleBinaryFn<SubF64Op>, kPureNoThrow);
-	reg.RegisterKernel(NativeKernelId::kMulF64, "arith.mul_f64", DoubleBinaryFn<MulF64Op>, kPureNoThrow);
+	/* DOUBLE (checked for overflow / underflow / div0 matching PostgreSQL) */
+	reg.RegisterKernel(NativeKernelId::kAddF64, "arith.add_f64", DoubleBinaryFn<AddF64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kSubF64, "arith.sub_f64", DoubleBinaryFn<SubF64Op>, kPureThrow);
+	reg.RegisterKernel(NativeKernelId::kMulF64, "arith.mul_f64", DoubleBinaryFn<MulF64Op>, kPureThrow);
 	reg.RegisterKernel(NativeKernelId::kDivF64, "arith.div_f64", DoubleDivFn, kPureThrow);
 	reg.RegisterKernel(NativeKernelId::kNegF64, "arith.neg_f64", DoubleUnaryFn<NegF64Op>, kPureNoThrow);
 	reg.RegisterKernel(NativeKernelId::kAbsF64, "arith.abs_f64", DoubleUnaryFn<AbsF64Op>, kPureNoThrow);

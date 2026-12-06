@@ -9,6 +9,7 @@ extern "C" {
 
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
+#include "functions/kernels/in_const_set.hpp"
 #include "parallel/pipeline/dsm_control.hpp"
 #include "parallel/pipeline/pipeline_descriptor.hpp"
 #include "types/decimal.hpp"
@@ -117,18 +118,16 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 	if (c->val.HasInt128())
 	{
 		out_wide = c->val.GetInt128();
-		out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide) &&
-						 !yaap::core::IsDecimalSpecial(out_wide);
+		out_fits_int64 = yaap::core::DecimalFitsBank64(out_wide);
 		if (out_fits_int64)
 			out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
 		return true;
 	}
-	/* A finite number whose int64 would be the code of -Infinity / Infinity /
-	 * NaN in the 64-bit bank (see DecimalFitsBank64) is not stored there: it
-	 * goes to the 128-bit bank. */
+	/* A finite number outside DecimalFitsBank64 (including INT64_MIN/INT64_MAX
+	 * and the 64-bit special codes) goes to the 128-bit bank. */
 	if (ScaleConstantToTargetScale(c, target_scale, out_i64))
 	{
-		out_fits_int64 = !yaap::core::IsDecimalSpecial(out_i64);
+		out_fits_int64 = yaap::core::Decimal64IsFinite(out_i64);
 		out_wide = yaap::core::WideIntFromInt64(out_i64);
 		return true;
 	}
@@ -141,8 +140,7 @@ TryParseDecimalWideConstant(const BoundConstantExpression *c,
 		return false;
 	if (!pg_yaap::TryFastNumericToScaledWideInt(nd, target_scale, &out_wide))
 		return false;
-	out_fits_int64 = yaap::core::WideIntFitsInt64(out_wide) &&
-					 !yaap::core::IsDecimalSpecial(static_cast<int64_t>(out_wide));
+	out_fits_int64 = yaap::core::DecimalFitsBank64(out_wide);
 	if (out_fits_int64)
 		out_i64 = static_cast<int64_t>(yaap::core::WideIntLow64(out_wide));
 	return true;
@@ -212,6 +210,10 @@ public:
 		static_assert(ExprEvalScratchState::kScratchSlotCount == 64,
 					  "free_scratch_mask_ assumes 64 scratch slots");
 		free_scratch_mask_ = ~uint64_t{0};
+		pinned_cse_mask_ = 0;
+		mask_branch_depth_ = 0;
+		local_cse_.clear();
+		cse_candidates_.clear();
 
 		if (!force_new_output_slot && cache_ != nullptr)
 		{
@@ -272,7 +274,19 @@ public:
 			program_.host_func_blob.resize(saved_blob);
 			next_output_slot_ = saved_out_slot;
 			free_scratch_mask_ = saved_scratch_mask;
+			pinned_cse_mask_ = 0;
+			mask_branch_depth_ = 0;
+			local_cse_.clear();
+			cse_candidates_.clear();
 		};
+
+		PreScanCse(expr, 0, 0);
+		cse_candidates_.erase(
+			std::remove_if(cse_candidates_.begin(), cse_candidates_.end(),
+				[](const CseCandidate &c) { return c.uses < 2; }),
+			cse_candidates_.end());
+		if (cse_candidates_.size() > 16)
+			cse_candidates_.resize(16);
 
 		StepOperand val_op{};
 		if (!CompileNode(expr, val_op) || !ok_)
@@ -292,6 +306,7 @@ public:
 			const uint8_t dst_slot = next_output_slot_++;
 			const bool can_retarg_last =
 				val_op.slot >= ExprEvalScratchState::kScratchSlotBase &&
+				!IsCsePinnedSlot(val_op.slot) &&
 				program_.steps.size() > saved_steps &&
 				program_.steps.back().kind != StepKind::MASK_CASE_END &&
 				program_.steps.back().out.slot == val_op.slot;
@@ -351,6 +366,12 @@ public:
 		if (keep_output_in_scratch)
 			ReleaseScratchOperand(val_op);
 
+		free_scratch_mask_ |= pinned_cse_mask_;
+		pinned_cse_mask_ = 0;
+		local_cse_.clear();
+		cse_candidates_.clear();
+		mask_branch_depth_ = 0;
+
 		out = ExprCompileResult{
 			val_op.slot,
 			val_op.BankType(),
@@ -359,7 +380,323 @@ public:
 		return true;
 	}
 
+	static size_t CountNotInRun(const Expression *const *exprs, size_t max_count)
+	{
+		if (exprs == nullptr || max_count < 4)
+			return 0;
+		const Expression *lhs0 = nullptr;
+		const BoundConstantExpression *c0 = nullptr;
+		if (!MatchCmpEqNeConst(exprs[0], true, lhs0, c0))
+			return 0;
+		const uint64_t h0 = lhs0->Hash();
+		size_t n = 1;
+		while (n < max_count)
+		{
+			const Expression *lhsi = nullptr;
+			const BoundConstantExpression *ci = nullptr;
+			if (!MatchCmpEqNeConst(exprs[n], true, lhsi, ci) ||
+				lhsi->Hash() != h0 || !lhs0->Equals(*lhsi))
+				break;
+			++n;
+		}
+		return (n >= 4) ? n : 0;
+	}
+
+	bool CompileInConstSetRoot(const Expression *const *exprs,
+							   size_t count,
+							   bool is_not_in,
+							   ExprCompileResult &out,
+							   bool keep_output_in_scratch = true)
+	{
+		if (exprs == nullptr || count < 4)
+			return false;
+
+		static_assert(ExprEvalScratchState::kScratchSlotCount == 64,
+					  "free_scratch_mask_ assumes 64 scratch slots");
+		free_scratch_mask_ = ~uint64_t{0};
+		pinned_cse_mask_ = 0;
+		mask_branch_depth_ = 0;
+		local_cse_.clear();
+		cse_candidates_.clear();
+
+		const size_t saved_steps = program_.steps.size();
+		const size_t saved_extra = program_.extra_args.size();
+		const size_t saved_bytes = program_.const_bytes.size();
+		const size_t saved_funcs = program_.func_bindings.size();
+		const size_t saved_blob = program_.host_func_blob.size();
+		const uint8_t saved_out_slot = next_output_slot_;
+		const uint64_t saved_scratch_mask = free_scratch_mask_;
+		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
+
+		auto rollback = [&]() {
+			program_.steps.resize(saved_steps);
+			program_.extra_args.resize(saved_extra);
+			program_.const_bytes.resize(saved_bytes);
+			program_.func_bindings.resize(saved_funcs);
+			program_.host_func_blob.resize(saved_blob);
+			next_output_slot_ = saved_out_slot;
+			free_scratch_mask_ = saved_scratch_mask;
+			pinned_cse_mask_ = 0;
+			mask_branch_depth_ = 0;
+			local_cse_.clear();
+			cse_candidates_.clear();
+			ok_ = true;
+		};
+
+		StepOperand val_op{};
+		if (!TryCompileInConstSet(exprs, count, is_not_in, val_op) || !ok_)
+		{
+			rollback();
+			return false;
+		}
+
+		if (!keep_output_in_scratch && val_op.slot >= kDataChunkMaxSlots)
+		{
+			if (next_output_slot_ >= kDataChunkMaxSlots)
+			{
+				rollback();
+				return false;
+			}
+			const StepOperand old_op = val_op;
+			const uint8_t dst_slot = next_output_slot_++;
+			if (val_op.slot >= ExprEvalScratchState::kScratchSlotBase &&
+				program_.steps.size() > saved_steps &&
+				program_.steps.back().out.slot == val_op.slot)
+			{
+				program_.steps.back().out.slot = dst_slot;
+				val_op.slot = dst_slot;
+			}
+			else
+			{
+				StepOperand dst = MakeStepOperand(dst_slot, val_op.type);
+				SerializedExprStep cp{};
+				cp.kind = StepKind::COPY_SLOT;
+				cp.out = dst;
+				std::vector<StepOperand> args{val_op};
+				if (!EmitStep(cp, &args))
+				{
+					rollback();
+					return false;
+				}
+				val_op = dst;
+			}
+			ReleaseScratchOperand(old_op);
+		}
+
+		const size_t n_steps_sz = program_.steps.size() - saved_steps;
+		if (n_steps_sz > UINT16_MAX || saved_steps > UINT16_MAX)
+		{
+			rollback();
+			return false;
+		}
+		program_.exprs.push_back(BoundExprDesc{
+			first_step,
+			static_cast<uint16_t>(n_steps_sz),
+			val_op.slot,
+			0,
+			0});
+
+		if (keep_output_in_scratch)
+			ReleaseScratchOperand(val_op);
+
+		out = ExprCompileResult{
+			val_op.slot,
+			val_op.BankType(),
+			val_op.type,
+			0};
+		return true;
+	}
+
 private:
+	struct CseCandidate {
+		const Expression *expr = nullptr;
+		uint64_t hash = 0;
+		uint32_t uses = 0;
+	};
+
+	struct LocalCseEntry {
+		const Expression *expr = nullptr;
+		uint64_t hash = 0;
+		StepOperand op{};
+	};
+
+	struct DepthBumpGuard {
+		uint32_t &depth;
+		bool active = false;
+		explicit DepthBumpGuard(uint32_t &d) noexcept : depth(d) {}
+		void Bump() noexcept
+		{
+			if (!active)
+			{
+				++depth;
+				active = true;
+			}
+		}
+		~DepthBumpGuard() noexcept
+		{
+			if (active)
+				--depth;
+		}
+	};
+
+	bool IsCsePinnedSlot(uint8_t slot) const noexcept
+	{
+		constexpr uint16_t kBase = ExprEvalScratchState::kScratchSlotBase;
+		constexpr uint16_t kEnd = kBase + ExprEvalScratchState::kScratchSlotCount;
+		const uint16_t slot16 = static_cast<uint16_t>(slot);
+		if (slot16 < kBase || slot16 >= kEnd)
+			return false;
+		return (pinned_cse_mask_ & (uint64_t{1} << (slot16 - kBase))) != 0;
+	}
+
+	bool IsCseCandidate(const Expression *e, uint64_t hash) const
+	{
+		for (const auto &c : cse_candidates_)
+		{
+			if (c.hash == hash && c.expr->Equals(*e))
+				return true;
+		}
+		return false;
+	}
+
+	static bool IsSubtreeDeterministic(const Expression *e, uint32_t depth = 0) noexcept
+	{
+		if (e == nullptr || depth > 64)
+			return false;
+		switch (e->type)
+		{
+			case ExpressionType::BOUND_CONSTANT:
+			case ExpressionType::BOUND_COLUMN_REF:
+				return true;
+			case ExpressionType::BOUND_CONJUNCTION:
+			{
+				const auto *c = static_cast<const BoundConjunctionExpression *>(e);
+				for (const auto &ch : c->children)
+				{
+					if (!IsSubtreeDeterministic(ch.get(), depth + 1))
+						return false;
+				}
+				return true;
+			}
+			case ExpressionType::BOUND_CASE:
+			{
+				const auto *cs = static_cast<const BoundCaseExpression *>(e);
+				for (const auto &chk : cs->case_checks)
+				{
+					if (!IsSubtreeDeterministic(chk.when_expr.get(), depth + 1) ||
+						!IsSubtreeDeterministic(chk.then_expr.get(), depth + 1))
+						return false;
+				}
+				return cs->else_expr == nullptr ||
+					   IsSubtreeDeterministic(cs->else_expr.get(), depth + 1);
+			}
+			case ExpressionType::BOUND_CAST:
+			{
+				const auto *cast = static_cast<const BoundCastExpression *>(e);
+				if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
+					return false;
+				return IsSubtreeDeterministic(cast->child.get(), depth + 1);
+			}
+			case ExpressionType::BOUND_FUNCTION:
+			{
+				const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+				if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+					return false;
+				for (const auto &ch : fn->children)
+				{
+					if (!IsSubtreeDeterministic(ch.get(), depth + 1))
+						return false;
+				}
+				return true;
+			}
+			default:
+				return false;
+		}
+	}
+
+	void PreScanCse(const Expression *e, uint32_t mask_depth, uint32_t tree_depth)
+	{
+		if (e == nullptr || tree_depth > 64)
+			return;
+		const bool eligible =
+			(e->type == ExpressionType::BOUND_FUNCTION ||
+			 e->type == ExpressionType::BOUND_CAST ||
+			 e->type == ExpressionType::BOUND_CONJUNCTION) &&
+			IsSubtreeDeterministic(e);
+		if (eligible)
+		{
+			const uint64_t h = e->Hash();
+			for (auto &cand : cse_candidates_)
+			{
+				if (cand.hash == h && cand.expr->Equals(*e))
+				{
+					++cand.uses;
+					return;
+				}
+			}
+			if (mask_depth == 0 && cse_candidates_.size() < 64)
+				cse_candidates_.push_back(CseCandidate{e, h, 1});
+		}
+
+		switch (e->type)
+		{
+			case ExpressionType::BOUND_CASE:
+			{
+				const auto *cs = static_cast<const BoundCaseExpression *>(e);
+				for (size_t i = 0; i < cs->case_checks.size(); ++i)
+				{
+					const uint32_t w_depth = (i == 0) ? mask_depth : (mask_depth + 1);
+					PreScanCse(cs->case_checks[i].when_expr.get(), w_depth, tree_depth + 1);
+					PreScanCse(cs->case_checks[i].then_expr.get(), mask_depth + 1, tree_depth + 1);
+				}
+				if (cs->else_expr != nullptr)
+					PreScanCse(cs->else_expr.get(), mask_depth + 1, tree_depth + 1);
+				break;
+			}
+			case ExpressionType::BOUND_CONJUNCTION:
+			{
+				const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+				bool sc = false;
+				if (conj->conjunction_kind != yaap::ConjunctionKind::NOT && conj->children.size() >= 2)
+				{
+					for (size_t i = 1; i < conj->children.size(); ++i)
+					{
+						if (ExprSubtreeNeedsShortCircuit(conj->children[i].get()))
+						{
+							sc = true;
+							break;
+						}
+					}
+				}
+				for (size_t i = 0; i < conj->children.size(); ++i)
+				{
+					const uint32_t d = (sc && i >= 1) ? (mask_depth + 1) : mask_depth;
+					PreScanCse(conj->children[i].get(), d, tree_depth + 1);
+				}
+				break;
+			}
+			case ExpressionType::BOUND_FUNCTION:
+			{
+				const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+				const bool is_coal = (fn->function_name == "coalesce" ||
+					(fn->bound_fn.IsNative() && fn->bound_fn.native_kernel_id == NativeKernelId::kCoalesce));
+				for (size_t i = 0; i < fn->children.size(); ++i)
+				{
+					const uint32_t d = (is_coal && i >= 1) ? (mask_depth + 1) : mask_depth;
+					PreScanCse(fn->children[i].get(), d, tree_depth + 1);
+				}
+				break;
+			}
+			case ExpressionType::BOUND_CAST:
+			{
+				const auto *cast = static_cast<const BoundCastExpression *>(e);
+				PreScanCse(cast->child.get(), mask_depth, tree_depth + 1);
+				break;
+			}
+			default:
+				break;
+		}
+	}
 	bool EmitStep(SerializedExprStep step, const std::vector<StepOperand> *all_args = nullptr)
 	{
 		if (program_.steps.size() >= UINT16_MAX)
@@ -418,7 +755,11 @@ private:
 			kBase + ExprEvalScratchState::kScratchSlotCount;
 		const uint16_t slot16 = static_cast<uint16_t>(slot);
 		if (slot16 >= kBase && slot16 < kEnd)
-			free_scratch_mask_ |= (uint64_t{1} << (slot16 - kBase));
+		{
+			const uint64_t bit = uint64_t{1} << (slot16 - kBase);
+			if ((pinned_cse_mask_ & bit) == 0)
+				free_scratch_mask_ |= bit;
+		}
 	}
 
 	void ReleaseScratchOperand(const StepOperand &op) noexcept
@@ -838,6 +1179,657 @@ private:
 		return false;
 	}
 
+	static bool ExprSubtreeNeedsShortCircuit(const Expression *e) noexcept
+	{
+		if (e == nullptr)
+			return false;
+		switch (e->type)
+		{
+			case ExpressionType::BOUND_CONSTANT:
+			case ExpressionType::BOUND_COLUMN_REF:
+				return false;
+			case ExpressionType::BOUND_CONJUNCTION:
+			{
+				const auto *c = static_cast<const BoundConjunctionExpression *>(e);
+				for (const auto &ch : c->children)
+				{
+					if (ExprSubtreeNeedsShortCircuit(ch.get()))
+						return true;
+				}
+				return false;
+			}
+			case ExpressionType::BOUND_CASE:
+			{
+				const auto *cs = static_cast<const BoundCaseExpression *>(e);
+				for (const auto &chk : cs->case_checks)
+				{
+					if (ExprSubtreeNeedsShortCircuit(chk.when_expr.get()) ||
+						ExprSubtreeNeedsShortCircuit(chk.then_expr.get()))
+						return true;
+				}
+				return ExprSubtreeNeedsShortCircuit(cs->else_expr.get());
+			}
+			case ExpressionType::BOUND_CAST:
+			{
+				const auto *cast = static_cast<const BoundCastExpression *>(e);
+				if (!cast->bound_fn.IsValid() ||
+					cast->bound_fn.IsHost() ||
+					cast->bound_fn.properties.can_throw_on_active_row)
+					return true;
+				return ExprSubtreeNeedsShortCircuit(cast->child.get());
+			}
+			case ExpressionType::BOUND_FUNCTION:
+			{
+				const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+				if (fn->bound_fn.IsValid())
+				{
+					if (fn->bound_fn.IsHost() ||
+						fn->bound_fn.properties.can_throw_on_active_row)
+						return true;
+				}
+				else
+				{
+					const bool safe_synth =
+						IsSynthesizedComparisonName(fn->function_name) ||
+						fn->function_name == "is_null" ||
+						fn->function_name == "is_not_null" ||
+						fn->function_name == "~~" || fn->function_name == "!~~" ||
+						fn->function_name == "~~*" || fn->function_name == "!~~*" ||
+						fn->function_name == "like" || fn->function_name == "not_like" ||
+						fn->function_name == "ilike" || fn->function_name == "not_ilike";
+					if (!safe_synth)
+						return true;
+				}
+				for (const auto &ch : fn->children)
+				{
+					if (ExprSubtreeNeedsShortCircuit(ch.get()))
+						return true;
+				}
+				return false;
+			}
+			default:
+				return true;
+		}
+	}
+
+	static bool MatchCmpEqNeConst(const Expression *e,
+									bool expect_ne,
+									const Expression *&out_lhs,
+									const BoundConstantExpression *&out_rhs)
+	{
+		if (e == nullptr || e->type != ExpressionType::BOUND_FUNCTION)
+			return false;
+		const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+		if (fn->children.size() != 2 || !fn->children[0] || !fn->children[1])
+			return false;
+
+		if (fn->bound_fn.IsValid())
+		{
+			if (!fn->bound_fn.IsNative())
+				return false;
+			if (fn->bound_fn.bind_data.AsCmpKind() != (expect_ne ? CmpKind::NE : CmpKind::EQ))
+				return false;
+			switch (fn->bound_fn.native_kernel_id)
+			{
+				case NativeKernelId::kCmpU8:
+					if (fn->children[0]->return_type.id == LogicalTypeId::BOOLEAN ||
+						fn->children[1]->return_type.id == LogicalTypeId::BOOLEAN)
+						return false;
+					break;
+				case NativeKernelId::kCmpI16:
+				case NativeKernelId::kCmpI32:
+				case NativeKernelId::kCmpU32:
+				case NativeKernelId::kCmpI64:
+				case NativeKernelId::kCmpDec:
+				case NativeKernelId::kCmpStrEqNe:
+				case NativeKernelId::kCmpBytesEqNe:
+					break;
+				default:
+					return false;
+			}
+		}
+		else
+		{
+			if (expect_ne)
+			{
+				if (fn->function_name != "<>" && fn->function_name != "!=")
+					return false;
+			}
+			else
+			{
+				if (fn->function_name != "=" && fn->function_name != "==")
+					return false;
+			}
+		}
+
+		if (fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
+			fn->children[0]->type != ExpressionType::BOUND_CONSTANT)
+		{
+			out_lhs = fn->children[0].get();
+			out_rhs = static_cast<const BoundConstantExpression *>(fn->children[1].get());
+			return true;
+		}
+		if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+			fn->children[1]->type != ExpressionType::BOUND_CONSTANT)
+		{
+			out_lhs = fn->children[1].get();
+			out_rhs = static_cast<const BoundConstantExpression *>(fn->children[0].get());
+			return true;
+		}
+		return false;
+	}
+
+	bool ExtractInt64ConstForIn(const BoundConstantExpression *c, LogicalType lt, int64_t &out_v)
+	{
+		if (c->val.HasInt64())
+		{
+			out_v = c->val.GetInt64();
+			return true;
+		}
+		switch (lt.StoragePhysicalType())
+		{
+			case PhysicalType::INT8:
+				if (lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
+				{
+					const std::string &bytes = c->val.HasRawBytes() ? c->val.GetRawBytes() : c->Text();
+					out_v = bytes.empty() ? static_cast<int64_t>(' ') : static_cast<int64_t>(static_cast<uint8_t>(bytes[0]));
+					return true;
+				}
+				return TryParseInt64Text(c->Text(), out_v);
+			case PhysicalType::INT16:
+			case PhysicalType::INT32:
+				if (lt.id == LogicalTypeId::DATE)
+				{
+					Datum d = (Datum) 0;
+					if (!ConvertConstantToDatum(
+							c,
+							yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Date()),
+							-1,
+							d))
+						return false;
+					out_v = static_cast<int64_t>(DatumGetDateADT(d));
+					return true;
+				}
+				return TryParseInt64Text(c->Text(), out_v);
+			case PhysicalType::UINT32:
+			{
+				uint32_t u = 0;
+				if (!TryParseUInt32Text(c->Text(), u))
+					return false;
+				out_v = static_cast<int64_t>(u);
+				return true;
+			}
+			case PhysicalType::INT64:
+				if (lt.id == LogicalTypeId::TIMESTAMP ||
+					lt.id == LogicalTypeId::TIMESTAMPTZ ||
+					lt.id == LogicalTypeId::TIME)
+				{
+					Datum d = (Datum) 0;
+					if (!ConvertConstantToDatum(
+							c,
+							yaap::adapter::postgres::PgEdgeCodec::PgTypeOidForLogicalType(lt),
+							-1,
+							d))
+						return false;
+					if (lt.id == LogicalTypeId::TIME) out_v = static_cast<int64_t>(DatumGetTimeADT(d));
+					else if (lt.id == LogicalTypeId::TIMESTAMPTZ) out_v = static_cast<int64_t>(DatumGetTimestampTz(d));
+					else out_v = static_cast<int64_t>(DatumGetTimestamp(d));
+					return true;
+				}
+				return TryParseInt64Text(c->Text(), out_v);
+			default:
+				return false;
+		}
+	}
+
+	bool TryCompileInConstSet(const Expression *const *exprs,
+							  size_t count,
+							  bool is_not_in,
+							  StepOperand &out)
+	{
+		using yaap::core::kernels::InConstHash64;
+		using yaap::core::kernels::InConstHashBytes;
+		using yaap::core::kernels::InConstHashWide128;
+		using yaap::core::kernels::InConstRtrimmedLen;
+		using yaap::core::kernels::InConstSetBytesSlot;
+		using yaap::core::kernels::InConstSetElemKind;
+		using yaap::core::kernels::InConstSetHeader;
+
+		if (exprs == nullptr || count < 4)
+			return false;
+
+		const Expression *lhs0 = nullptr;
+		const BoundConstantExpression *c0 = nullptr;
+		if (!MatchCmpEqNeConst(exprs[0], is_not_in, lhs0, c0) || !IsSubtreeDeterministic(lhs0))
+			return false;
+		const uint64_t lhs0_hash = lhs0->Hash();
+
+		std::vector<const BoundConstantExpression *> consts;
+		consts.reserve(count);
+		consts.push_back(c0);
+		for (size_t i = 1; i < count; ++i)
+		{
+			const Expression *lhsi = nullptr;
+			const BoundConstantExpression *ci = nullptr;
+			if (!MatchCmpEqNeConst(exprs[i], is_not_in, lhsi, ci))
+				return false;
+			if (lhsi->Hash() != lhs0_hash || !lhs0->Equals(*lhsi))
+				return false;
+			consts.push_back(ci);
+		}
+
+		LogicalType lhs_lt = lhs0->return_type;
+		if (!lhs_lt.IsValid() && !InferOptimizerExprType(lhs0, input_outputs_, cols_, schema_, lhs_lt))
+			return false;
+		if (!lhs_lt.IsValid() ||
+			lhs_lt.id == LogicalTypeId::BOOLEAN ||
+			lhs_lt.IsFloatingPoint() ||
+			lhs_lt.id == LogicalTypeId::UNTYPED_NULL)
+			return false;
+		if (lhs_lt.IsStringLike() && !lhs_lt.SupportsByteHashEq())
+			return false;
+		if ((lhs_lt.id == LogicalTypeId::UUID || lhs_lt.id == LogicalTypeId::VARBINARY ||
+			 lhs_lt.id == LogicalTypeId::EXTERNAL) &&
+			!lhs_lt.SupportsByteHashEq())
+			return false;
+
+		bool has_null = false;
+		bool has_decimal_const = false;
+		for (const BoundConstantExpression *ci : consts)
+		{
+			if (ci->IsNull())
+			{
+				has_null = true;
+				continue;
+			}
+			const LogicalType ct = ci->return_type.IsValid() ? ci->return_type : ci->val.type();
+			if (!ct.IsValid())
+				return false;
+			if (ct.id == LogicalTypeId::DECIMAL)
+				has_decimal_const = true;
+		}
+
+		InConstSetElemKind elem_kind = InConstSetElemKind::INT64;
+		uint8_t rtrim_spaces = 0;
+		bool need_128 = false;
+		int8_t common_scale = 0;
+		bool promote_lhs_char1_to_str = false;
+
+		std::vector<int64_t> i64_vals;
+		std::vector<NumericWideInt> i128_vals;
+		std::vector<std::string> str_vals;
+
+		const PhysicalType lhs_bank = lhs_lt.StoragePhysicalType();
+		if (lhs_bank == PhysicalType::STRING || lhs_lt.IsSingleByteChar())
+		{
+			elem_kind = InConstSetElemKind::BYTES;
+			const bool trims = lhs_lt.TrimsTrailingSpaces();
+			rtrim_spaces = trims ? 1 : 0;
+			promote_lhs_char1_to_str = (lhs_lt.id == LogicalTypeId::BPCHAR && lhs_lt.IsSingleByteChar());
+			const bool fixed_bytes_raw =
+				(lhs_lt.id == LogicalTypeId::UUID || lhs_lt.id == LogicalTypeId::VARBINARY ||
+				 (lhs_lt.id == LogicalTypeId::EXTERNAL && !lhs_lt.IsStringLike()));
+
+			for (const BoundConstantExpression *ci : consts)
+			{
+				if (ci->IsNull())
+					continue;
+				const LogicalType ct = NormalizeConstantType(ci);
+				if (fixed_bytes_raw)
+				{
+					if (ct.id != lhs_lt.id || !ci->val.HasRawBytes())
+						return false;
+				}
+				else
+				{
+					if (!ct.IsStringLike() || !ct.SupportsByteHashEq() || ct.TrimsTrailingSpaces() != trims)
+						return false;
+				}
+				const std::string &raw = ci->val.HasRawBytes() ? ci->val.GetRawBytes() : ci->Text();
+				const uint32_t len = trims
+					? InConstRtrimmedLen(raw.data(), static_cast<uint32_t>(raw.size()))
+					: static_cast<uint32_t>(raw.size());
+				str_vals.emplace_back(raw.data(), len);
+			}
+		}
+		else if (lhs_lt.id == LogicalTypeId::DECIMAL || (has_decimal_const && lhs_lt.IsIntegral()))
+		{
+			if (lhs_lt.id != LogicalTypeId::DECIMAL && !lhs_lt.IsIntegral())
+				return false;
+			if (lhs_lt.id == LogicalTypeId::HUGEINT)
+				return false;
+			common_scale = (lhs_lt.id == LogicalTypeId::DECIMAL) ? lhs_lt.scale : int8_t{0};
+			if (common_scale < 0 || common_scale > 18)
+				return false;
+
+			auto is_const_dec_special = [](const BoundConstantExpression *ci, NumericWideInt &out_sp) -> bool {
+				const LogicalType ct = ci->return_type.IsValid() ? ci->return_type : ci->val.type();
+				if (ct.id != LogicalTypeId::DECIMAL)
+					return false;
+				if (ci->val.HasInt64() && yaap::core::IsDecimalSpecial(ci->val.GetInt64()))
+				{
+					out_sp = yaap::core::DecimalWiden(ci->val.GetInt64());
+					return true;
+				}
+				if (ci->val.HasInt128() && yaap::core::IsDecimalSpecial(ci->val.GetInt128()))
+				{
+					out_sp = ci->val.GetInt128();
+					return true;
+				}
+				return false;
+			};
+
+			for (const BoundConstantExpression *ci : consts)
+			{
+				if (ci->IsNull())
+					continue;
+				NumericWideInt sp{};
+				if (is_const_dec_special(ci, sp))
+					continue;
+				const LogicalType ct = NormalizeConstantType(ci);
+				if (ct.id == LogicalTypeId::DECIMAL)
+				{
+					if (ct.scale < 0 || ct.scale > 18)
+						return false;
+					if (ct.scale > common_scale)
+						common_scale = ct.scale;
+				}
+				else if (!ct.IsIntegral() || ct.id == LogicalTypeId::HUGEINT)
+				{
+					return false;
+				}
+			}
+
+			need_128 = (lhs_lt.id == LogicalTypeId::DECIMAL && lhs_bank == PhysicalType::INT128) ||
+					   (common_scale > 6 && lhs_lt.scale != common_scale);
+
+			std::vector<NumericWideInt> dec_wides;
+			dec_wides.reserve(consts.size());
+			for (const BoundConstantExpression *ci : consts)
+			{
+				if (ci->IsNull())
+					continue;
+				NumericWideInt sp{};
+				if (is_const_dec_special(ci, sp))
+				{
+					dec_wides.push_back(sp);
+					continue;
+				}
+				const LogicalType ct = NormalizeConstantType(ci);
+				const int8_t c_scale = (ct.id == LogicalTypeId::DECIMAL) ? ct.scale : int8_t{0};
+				NumericWideInt wide{};
+				if (ct.id == LogicalTypeId::DECIMAL)
+				{
+					bool dummy_fits = false;
+					int64_t dummy_i64 = 0;
+					if (!TryParseDecimalWideConstant(ci, c_scale, dummy_fits, dummy_i64, wide))
+						return false;
+				}
+				else
+				{
+					int64_t iv = 0;
+					if (!ExtractInt64ConstForIn(ci, ct, iv))
+						return false;
+					wide = yaap::core::WideIntFromInt64(iv);
+				}
+				if (common_scale > c_scale)
+				{
+					const int delta = static_cast<int>(common_scale - c_scale);
+					const NumericWideInt factor = yaap::core::Pow10WideSmall(delta);
+					NumericWideInt scaled{};
+#if defined(__SIZEOF_INT128__)
+					if (__builtin_mul_overflow(wide, factor, &scaled))
+						return false;
+#else
+					scaled = wide * factor;
+#endif
+					wide = scaled;
+				}
+				if (!yaap::core::DecimalFitsBank128(wide))
+					return false;
+				if (!yaap::core::DecimalFitsBank64(wide))
+					need_128 = true;
+				dec_wides.push_back(wide);
+			}
+
+			if (need_128)
+			{
+				elem_kind = InConstSetElemKind::INT128;
+				i128_vals = std::move(dec_wides);
+			}
+			else
+			{
+				elem_kind = InConstSetElemKind::INT64;
+				i64_vals.reserve(dec_wides.size());
+				for (NumericWideInt w : dec_wides)
+				{
+					if (yaap::core::IsDecimalSpecial(w))
+					{
+						switch (yaap::core::DecimalClassify(w))
+						{
+							case yaap::core::DecimalSpecial::kNegInf:
+								i64_vals.push_back(yaap::core::kDecimal64NegInfinity);
+								break;
+							case yaap::core::DecimalSpecial::kPosInf:
+								i64_vals.push_back(yaap::core::kDecimal64Infinity);
+								break;
+							default:
+								i64_vals.push_back(yaap::core::kDecimal64NaN);
+								break;
+						}
+					}
+					else
+					{
+						i64_vals.push_back(static_cast<int64_t>(yaap::core::WideIntLow64(w)));
+					}
+				}
+			}
+		}
+		else if (lhs_lt.IsSignedIntegral() || lhs_lt.id == LogicalTypeId::UINTEGER ||
+				 lhs_lt.id == LogicalTypeId::DATE || lhs_lt.id == LogicalTypeId::TIME ||
+				 lhs_lt.id == LogicalTypeId::TIMESTAMP || lhs_lt.id == LogicalTypeId::TIMESTAMPTZ)
+		{
+			elem_kind = InConstSetElemKind::INT64;
+			i64_vals.reserve(consts.size());
+			for (const BoundConstantExpression *ci : consts)
+			{
+				if (ci->IsNull())
+					continue;
+				const LogicalType ct = NormalizeConstantType(ci);
+				if (lhs_lt.IsDateOrTimestamp())
+				{
+					if (ct.id != lhs_lt.id)
+						return false;
+				}
+				else
+				{
+					if (!ct.IsIntegral() || ct.id == LogicalTypeId::HUGEINT)
+						return false;
+					if ((lhs_lt.id == LogicalTypeId::UINTEGER) != (ct.id == LogicalTypeId::UINTEGER))
+						return false;
+				}
+				int64_t cv = 0;
+				if (!ExtractInt64ConstForIn(ci, ct, cv))
+					return false;
+				i64_vals.push_back(cv);
+			}
+		}
+		else
+		{
+			return false;
+		}
+
+		/* Build deduplicated open-addressed hash table in temporary byte buffer before emitting steps. */
+		size_t raw_unique = 0;
+		switch (elem_kind)
+		{
+			case InConstSetElemKind::INT64:  raw_unique = i64_vals.size(); break;
+			case InConstSetElemKind::INT128: raw_unique = i128_vals.size(); break;
+			case InConstSetElemKind::BYTES:  raw_unique = str_vals.size(); break;
+		}
+
+		uint32_t table_cap = 0;
+		uint32_t table_mask = 0;
+		uint32_t elem_count = 0;
+		if (raw_unique > 0)
+		{
+			table_cap = 8u;
+			while (static_cast<size_t>(table_cap) < raw_unique * 2u)
+				table_cap <<= 1;
+			table_mask = table_cap - 1u;
+		}
+
+		std::vector<uint8_t> occ(table_cap, 0);
+		std::vector<int64_t> slots64(elem_kind == InConstSetElemKind::INT64 ? table_cap : 0, 0);
+		std::vector<NumericWideInt> slots128(elem_kind == InConstSetElemKind::INT128 ? table_cap : 0);
+		std::vector<InConstSetBytesSlot> slots_str(elem_kind == InConstSetElemKind::BYTES ? table_cap : 0);
+		std::string str_blob;
+
+		if (elem_kind == InConstSetElemKind::INT64)
+		{
+			for (int64_t v : i64_vals)
+			{
+				uint32_t s = static_cast<uint32_t>(InConstHash64(static_cast<uint64_t>(v))) & table_mask;
+				while (occ[s] != 0 && slots64[s] != v)
+					s = (s + 1u) & table_mask;
+				if (occ[s] == 0)
+				{
+					occ[s] = 1;
+					slots64[s] = v;
+					++elem_count;
+				}
+			}
+		}
+		else if (elem_kind == InConstSetElemKind::INT128)
+		{
+			for (NumericWideInt v : i128_vals)
+			{
+				uint32_t s = static_cast<uint32_t>(InConstHashWide128(v)) & table_mask;
+				while (occ[s] != 0 && slots128[s] != v)
+					s = (s + 1u) & table_mask;
+				if (occ[s] == 0)
+				{
+					occ[s] = 1;
+					slots128[s] = v;
+					++elem_count;
+				}
+			}
+		}
+		else
+		{
+			for (const std::string &sv : str_vals)
+			{
+				const uint32_t len = static_cast<uint32_t>(sv.size());
+				const uint32_t h = InConstHashBytes(sv.data(), len);
+				uint32_t s = h & table_mask;
+				while (occ[s] != 0)
+				{
+					if (slots_str[s].hash == h && slots_str[s].byte_len == len &&
+						(len == 0 || std::memcmp(str_blob.data() + slots_str[s].byte_off, sv.data(), len) == 0))
+						break;
+					s = (s + 1u) & table_mask;
+				}
+				if (occ[s] == 0)
+				{
+					occ[s] = 1;
+					const uint32_t off = static_cast<uint32_t>(str_blob.size());
+					if (len > 0)
+						str_blob.append(sv.data(), len);
+					slots_str[s] = InConstSetBytesSlot{h, off, len};
+					++elem_count;
+				}
+			}
+		}
+
+		StepOperand lhs_op{};
+		if (!CompileNode(lhs0, lhs_op) || !ok_)
+			return false;
+
+		if (promote_lhs_char1_to_str &&
+			lhs_op.type.id == LogicalTypeId::BPCHAR &&
+			lhs_op.BankType() == PhysicalType::INT8)
+		{
+			LogicalType str_bp = lhs_op.type;
+			str_bp.flags &= ~yaap::core::kFlagBpcharSingleByte;
+			lhs_op = EmitCastStep(lhs_op, NativeKernelId::kChar1ByteToStr, "char1_to_str", str_bp);
+			if (!ok_)
+				return false;
+		}
+		else if (elem_kind == InConstSetElemKind::INT128 &&
+				 (lhs_op.type.id == LogicalTypeId::DECIMAL || has_decimal_const))
+		{
+			const LogicalType target_dec = LogicalType::Decimal(38, common_scale);
+			if (lhs_op.type.id != LogicalTypeId::DECIMAL ||
+				lhs_op.type.scale != common_scale ||
+				lhs_op.BankType() != PhysicalType::INT128)
+			{
+				lhs_op = CoerceOperandToTarget(lhs_op, target_dec);
+				if (!ok_)
+					return false;
+			}
+		}
+		else if (elem_kind == InConstSetElemKind::INT64 &&
+				 (lhs_op.type.id == LogicalTypeId::DECIMAL || has_decimal_const))
+		{
+			const LogicalType target_dec = LogicalType::Decimal(18, common_scale);
+			if (lhs_op.type.id != LogicalTypeId::DECIMAL || lhs_op.type.scale != common_scale)
+			{
+				lhs_op = CoerceOperandToTarget(lhs_op, target_dec);
+				if (!ok_)
+					return false;
+			}
+		}
+
+		InConstSetHeader hdr{};
+		hdr.table_mask = table_mask;
+		hdr.table_cap = table_cap;
+		hdr.elem_count = elem_count;
+		hdr.elem_kind = static_cast<uint8_t>(elem_kind);
+		hdr.is_not_in = is_not_in ? 1 : 0;
+		hdr.has_null = has_null ? 1 : 0;
+		hdr.rtrim_spaces = rtrim_spaces;
+
+		const uint32_t const_off = program_.AppendConstBytes(&hdr, sizeof(hdr));
+		if (table_cap > 0)
+		{
+			program_.AppendConstBytes(occ.data(), table_cap);
+			if (elem_kind == InConstSetElemKind::INT64)
+				program_.AppendConstBytes(slots64.data(), static_cast<uint32_t>(table_cap * sizeof(int64_t)));
+			else if (elem_kind == InConstSetElemKind::INT128)
+				program_.AppendConstBytes(slots128.data(), static_cast<uint32_t>(table_cap * sizeof(NumericWideInt)));
+			else
+			{
+				program_.AppendConstBytes(slots_str.data(), static_cast<uint32_t>(table_cap * sizeof(InConstSetBytesSlot)));
+				if (!str_blob.empty())
+					program_.AppendConstBytes(str_blob.data(), static_cast<uint32_t>(str_blob.size()));
+			}
+		}
+		const uint32_t const_len = static_cast<uint32_t>(program_.const_bytes.size()) - const_off;
+
+		const uint8_t dst_slot = AllocScratchSlot();
+		if (!ok_)
+			return false;
+		const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kInConstSet, is_not_in ? "not_in_set" : "in_set",
+			{lhs_op.type}, LogicalType::Boolean());
+		const uint16_t bidx = AddFuncBindingChecked(bf);
+		if (!ok_)
+			return false;
+
+		out = MakeStepOperand(dst_slot, LogicalType::Boolean());
+		SerializedExprStep step{};
+		step.kind = StepKind::CALL_SCALAR;
+		step.func_binding_idx = bidx;
+		step.out = out;
+		step.const_offset = const_off;
+		step.const_len = const_len;
+		std::vector<StepOperand> args{lhs_op};
+		if (!EmitStep(step, &args))
+			return false;
+		ReleaseScratchOperand(lhs_op);
+		return true;
+	}
+
 	bool CompileConjunction(const BoundConjunctionExpression *conj, StepOperand &out)
 	{
 		if (conj->children.empty())
@@ -871,17 +1863,103 @@ private:
 		}
 
 		const bool is_and = (conj->conjunction_kind == yaap::ConjunctionKind::AND);
+		if (conj->children.size() == 1)
+			return CompileNode(conj->children[0].get(), out) && ok_;
+
+		if (conj->children.size() >= 4)
+		{
+			std::vector<const Expression *> raw_ptrs;
+			raw_ptrs.reserve(conj->children.size());
+			for (const auto &ch : conj->children)
+				raw_ptrs.push_back(ch.get());
+			const size_t ck_steps = program_.steps.size();
+			const size_t ck_extra = program_.extra_args.size();
+			const size_t ck_bytes = program_.const_bytes.size();
+			const size_t ck_funcs = program_.func_bindings.size();
+			const size_t ck_blob = program_.host_func_blob.size();
+			const uint64_t ck_mask = free_scratch_mask_;
+			const uint64_t ck_pinned = pinned_cse_mask_;
+			const size_t ck_local_cse = local_cse_.size();
+			if (TryCompileInConstSet(raw_ptrs.data(), raw_ptrs.size(), is_and, out) && ok_)
+				return true;
+			program_.steps.resize(ck_steps);
+			program_.extra_args.resize(ck_extra);
+			program_.const_bytes.resize(ck_bytes);
+			program_.func_bindings.resize(ck_funcs);
+			program_.host_func_blob.resize(ck_blob);
+			free_scratch_mask_ = ck_mask;
+			pinned_cse_mask_ = ck_pinned;
+			local_cse_.resize(ck_local_cse);
+			ok_ = true;
+		}
+
+		bool needs_short_circuit = false;
+		for (size_t i = 1; i < conj->children.size(); ++i)
+		{
+			if (ExprSubtreeNeedsShortCircuit(conj->children[i].get()))
+			{
+				needs_short_circuit = true;
+				break;
+			}
+		}
+
+		if (needs_short_circuit)
+		{
+			const uint8_t bool_slot = AllocScratchSlot();
+			if (!ok_)
+				return false;
+			StepOperand bool_out = MakeStepOperand(bool_slot, LogicalType::Boolean());
+
+			SerializedExprStep begin_step{};
+			begin_step.kind = StepKind::MASK_BOOL_BEGIN;
+			begin_step.out = bool_out;
+			begin_step.imm_u64 = is_and ? 0 : 1;
+			if (!EmitStep(begin_step))
+				return false;
+
+			DepthBumpGuard depth_guard(mask_branch_depth_);
+			std::vector<size_t> commits;
+			commits.reserve(conj->children.size());
+			for (size_t i = 0; i < conj->children.size(); ++i)
+			{
+				if (i == 1)
+					depth_guard.Bump();
+				StepOperand cand_op{};
+				if (!CompileNode(conj->children[i].get(), cand_op) || !ok_)
+					return false;
+
+				const size_t ci = program_.steps.size();
+				SerializedExprStep step{};
+				step.kind = StepKind::MASK_BOOL_STEP;
+				step.out = bool_out;
+				step.out.flags = is_and ? 0 : 1;
+				std::vector<StepOperand> args{cand_op};
+				if (!EmitStep(step, &args))
+					return false;
+				ReleaseScratchOperand(cand_op);
+				commits.push_back(ci);
+			}
+
+			const size_t end_idx = program_.steps.size();
+			SerializedExprStep end_step{};
+			end_step.kind = StepKind::MASK_CASE_END;
+			end_step.out = bool_out;
+			if (!EmitStep(end_step))
+				return false;
+
+			for (size_t ci : commits)
+				program_.steps[ci].imm_u64 = static_cast<uint64_t>(end_idx - ci - 1);
+
+			out = bool_out;
+			return true;
+		}
+
 		const NativeKernelId kid = is_and ? NativeKernelId::kBoolAnd : NativeKernelId::kBoolOr;
 		const char *fname = is_and ? "and" : "or";
 
 		StepOperand cur{};
 		if (!CompileNode(conj->children[0].get(), cur) || !ok_)
 			return false;
-		if (conj->children.size() == 1)
-		{
-			out = cur;
-			return true;
-		}
 
 		for (size_t i = 1; i < conj->children.size(); ++i)
 		{
@@ -931,16 +2009,19 @@ private:
 		if (!EmitStep(begin_step))
 			return false;
 
+		DepthBumpGuard depth_guard(mask_branch_depth_);
 		std::vector<size_t> branch_commits;
 		for (const auto &chk : cs->case_checks)
 		{
 			StepOperand cond_op{};
 			if (!CompileNode(chk.when_expr.get(), cond_op) || !ok_)
 				return false;
+			depth_guard.Bump();
 
 			const size_t then_idx = program_.steps.size();
 			SerializedExprStep then_step{};
 			then_step.kind = StepKind::MASK_CASE_THEN;
+			then_step.out = case_out;
 			std::vector<StepOperand> cond_args{cond_op};
 			if (!EmitStep(then_step, &cond_args))
 				return false;
@@ -1018,12 +2099,15 @@ private:
 		if (!EmitStep(begin_step))
 			return false;
 
+		DepthBumpGuard depth_guard(mask_branch_depth_);
 		std::vector<size_t> commits;
 		commits.reserve(fn->children.size());
-		for (const auto &ch : fn->children)
+		for (size_t i = 0; i < fn->children.size(); ++i)
 		{
+			if (i == 1)
+				depth_guard.Bump();
 			StepOperand cand_op{};
-			if (!CompileNode(ch.get(), cand_op) || !ok_)
+			if (!CompileNode(fn->children[i].get(), cand_op) || !ok_)
 				return false;
 			cand_op = CoerceOperandToTarget(cand_op, out_lt);
 			if (!ok_)
@@ -1254,23 +2338,58 @@ private:
 	{
 		if (expr == nullptr)
 			return false;
+		uint64_t cse_hash = 0;
+		bool check_cse = false;
+		if (!cse_candidates_.empty() &&
+			(expr->type == ExpressionType::BOUND_FUNCTION ||
+			 expr->type == ExpressionType::BOUND_CAST ||
+			 expr->type == ExpressionType::BOUND_CONJUNCTION))
+		{
+			check_cse = true;
+			cse_hash = expr->Hash();
+			for (const auto &entry : local_cse_)
+			{
+				if (entry.hash == cse_hash && entry.expr->Equals(*expr))
+				{
+					out = entry.op;
+					return true;
+				}
+			}
+		}
+		bool compiled = false;
 		switch (expr->type)
 		{
 			case ExpressionType::BOUND_COLUMN_REF:
-				return CompileColumnRef(static_cast<const BoundColumnRefExpression *>(expr), out);
+				compiled = CompileColumnRef(static_cast<const BoundColumnRefExpression *>(expr), out);
+				break;
 			case ExpressionType::BOUND_CONSTANT:
-				return CompileConstant(static_cast<const BoundConstantExpression *>(expr), out);
+				compiled = CompileConstant(static_cast<const BoundConstantExpression *>(expr), out);
+				break;
 			case ExpressionType::BOUND_CONJUNCTION:
-				return CompileConjunction(static_cast<const BoundConjunctionExpression *>(expr), out);
+				compiled = CompileConjunction(static_cast<const BoundConjunctionExpression *>(expr), out);
+				break;
 			case ExpressionType::BOUND_FUNCTION:
-				return CompileFunction(static_cast<const BoundFunctionExpression *>(expr), out);
+				compiled = CompileFunction(static_cast<const BoundFunctionExpression *>(expr), out);
+				break;
 			case ExpressionType::BOUND_CASE:
-				return CompileCase(static_cast<const BoundCaseExpression *>(expr), out);
+				compiled = CompileCase(static_cast<const BoundCaseExpression *>(expr), out);
+				break;
 			case ExpressionType::BOUND_CAST:
-				return CompileCast(static_cast<const BoundCastExpression *>(expr), out);
+				compiled = CompileCast(static_cast<const BoundCastExpression *>(expr), out);
+				break;
 			default:
 				return false;
 		}
+		if (compiled && ok_ && check_cse && mask_branch_depth_ == 0 &&
+			out.slot >= ExprEvalScratchState::kScratchSlotBase &&
+			IsCseCandidate(expr, cse_hash))
+		{
+			const uint16_t slot16 = static_cast<uint16_t>(out.slot);
+			constexpr uint16_t kBase = ExprEvalScratchState::kScratchSlotBase;
+			pinned_cse_mask_ |= (uint64_t{1} << (slot16 - kBase));
+			local_cse_.push_back(LocalCseEntry{expr, cse_hash, out});
+		}
+		return compiled;
 	}
 
 	ExprProgram &program_;
@@ -1280,6 +2399,10 @@ private:
 	const std::vector<ColumnSchema> &schema_;
 	const std::vector<MaterializedOptExpr> *cache_;
 	uint64_t free_scratch_mask_ = ~uint64_t{0};
+	uint64_t pinned_cse_mask_ = 0;
+	uint32_t mask_branch_depth_ = 0;
+	std::vector<CseCandidate> cse_candidates_;
+	std::vector<LocalCseEntry> local_cse_;
 	bool ok_ = true;
 };
 
@@ -1488,9 +2611,17 @@ CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 
 	uint8_t next_output_slot = 0;
 	ExprCompiler compiler(out_program, next_output_slot, input_outputs, cols, schema, nullptr);
-	for (const Expression *conjunct : conjuncts)
+	for (size_t i = 0; i < conjuncts.size();)
 	{
 		ExprCompileResult res{};
+		const size_t run_len = ExprCompiler::CountNotInRun(&conjuncts[i], conjuncts.size() - i);
+		if (run_len >= 4 &&
+			compiler.CompileInConstSetRoot(&conjuncts[i], run_len, true, res, true))
+		{
+			i += run_len;
+			continue;
+		}
+		const Expression *conjunct = conjuncts[i++];
 		if (!compiler.CompileRoot(conjunct, false, res, true))
 		{
 			out_program = ExprProgram{};

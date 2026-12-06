@@ -735,9 +735,9 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 		{
 			const TdcAggKind ak = layout->aggregates[a].kind;
-			if (ak == TdcAggKind::MIN_INT64 || ak == TdcAggKind::MIN_NUMERIC ||
-				ak == TdcAggKind::MAX_INT64 || ak == TdcAggKind::MAX_NUMERIC ||
-				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING)
+			if (ak == TdcAggKind::MIN_NUMERIC || ak == TdcAggKind::MAX_NUMERIC ||
+				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING ||
+				ak == TdcAggKind::GENERIC_CALLBACK)
 			{
 				has_sentinel_agg = true;
 				break;

@@ -6,8 +6,10 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace yaap::core {
 
@@ -187,9 +189,51 @@ public:
 							   uint16_t logical_count) = 0;
 };
 
+inline constexpr uint16_t kMaxMaskChunkRows = 2048;
+
+struct MaskFrame {
+	uint16_t remaining[kMaxMaskChunkRows];
+	uint16_t taken[kMaxMaskChunkRows];
+	uint16_t remaining_count = 0;
+	uint16_t taken_count = 0;
+	const uint16_t *parent_override = nullptr;
+	uint16_t parent_count = 0;
+	bool parent_partial = false;
+	uint8_t out_slot = 0;
+};
+
+struct MaskFramePool {
+	std::vector<std::unique_ptr<MaskFrame>> frames;
+	size_t depth = 0;
+
+	MaskFrame *Push()
+	{
+		if (depth >= frames.size())
+			frames.emplace_back(std::make_unique<MaskFrame>());
+		return frames[depth++].get();
+	}
+
+	MaskFrame *Top(size_t base_depth) const noexcept
+	{
+		return (depth > base_depth) ? frames[depth - 1].get() : nullptr;
+	}
+
+	void Pop(size_t base_depth) noexcept
+	{
+		if (depth > base_depth)
+			--depth;
+	}
+
+	void ResetDepth(size_t base_depth) noexcept
+	{
+		depth = base_depth;
+	}
+};
+
 struct EvalCtx {
 	void *host_scratch_context = nullptr;
 	void *host_exec_state = nullptr;
+	MaskFramePool *mask_frame_pool = nullptr;
 	const uint16_t *active_rows_override = nullptr;
 	uint16_t active_count_override = 0;
 	bool partial_selection = false;
