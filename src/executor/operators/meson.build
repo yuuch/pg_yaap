@@ -1,0 +1,6 @@
+subdir('scan')
+subdir('filter_proj')
+subdir('aggregate')
+subdir('join')
+subdir('sort_window')
+subdir('sink')

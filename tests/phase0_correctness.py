@@ -114,7 +114,7 @@ def assert_error(name, query, expected_substr, extra_setup='', test_jit_modes=Tr
 def verify_f2_native_mapping():
     incdir = subprocess.check_output([PG_CONFIG, '--includedir-server'], text=True).strip()
     fmgroids_path = Path(incdir) / 'utils' / 'fmgroids.h'
-    mapping_path = ROOT / 'src/adapter/postgres/functions/native_function_mapping.inc'
+    mapping_path = ROOT / 'src/postgres/functions/native_function_mapping.inc'
     fmgroids_text = fmgroids_path.read_text()
     mapping_text = mapping_path.read_text()
 

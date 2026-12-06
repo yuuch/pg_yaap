@@ -121,22 +121,17 @@ endif
 
 pg_yaap_inc = include_directories(
   'src',
-  'src/core',
-  'src/core/optimizer',
-  'src/extension',
   'src/executor',
-  'src/executor/engine',
+  'src/optimizer',
+  'src/core',
 )
 
-subdir('src/core')
-subdir('src/extension')
-subdir('src/executor')
-subdir('src/adapter/postgres')
+subdir('src')
 
 visibility_args = ['-fvisibility=hidden']
 common_cpp_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + ['-I' + pg_includedir_server]
 # Force-include a header that includes postgres.h and undefines gettext macros
-common_cpp_args += ['-include', 'pg_yaap_postgres.h']
+common_cpp_args += ['-include', 'postgres/compat/pg_yaap_postgres.h']
 common_c_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + pg_yaap_optimize_args + ['-I' + pg_includedir_server]
 
 pg_yaap_link_args = pg_ldflags_sl
@@ -148,7 +143,7 @@ pg_yaap = shared_module(
   'pg_yaap',
   pg_yaap_sources,
   include_directories: pg_yaap_inc,
-  link_with: yaap_core,
+  link_with: [yaap_core, yaap_optimizer],
   c_args: common_c_args,
   cpp_args: common_cpp_args,
   link_args: pg_yaap_link_args,
@@ -162,8 +157,8 @@ if yaap_jit_enabled
   yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
   yaap_llvmjit = shared_module(
     'yaap_llvmjit',
-    ['src/executor/engine/yaap_llvmjit.cpp'],
-    include_directories: include_directories('src/executor/engine'),
+    yaap_llvmjit_sources,
+    include_directories: yaap_llvmjit_inc,
     cpp_args: yaap_llvmjit_cpp_args,
     link_args: yaap_llvmjit_link_args,
     name_prefix: '',
@@ -171,28 +166,6 @@ if yaap_jit_enabled
     install_dir: pg_pkglibdir,
   )
 endif
-
-yaap_core_unit_test = executable('yaap_core_unit_test',
-  ['tests/yaap_core_unit.cpp'],
-  include_directories: include_directories('src/core'),
-  link_with: yaap_core,
-  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
-  install: false)
-test('pg_yaap_core_unit', yaap_core_unit_test, timeout: 30)
-
-yaap_kernel_bench = executable('yaap_kernel_bench',
-  ['tests/yaap_kernel_bench.cpp'],
-  include_directories: include_directories('src/core'),
-  link_with: yaap_core,
-  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
-  install: false)
-
-yaap_decimal_special_bench = executable('yaap_decimal_special_bench',
-  ['tests/decimal_special_bench.cpp'],
-  include_directories: include_directories('src/core'),
-  link_with: yaap_core,
-  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
-  install: false)
 
 install_data(
   [
@@ -202,48 +175,4 @@ install_data(
   install_dir: join_paths(pg_sharedir, 'extension'),
 )
 
-# Execution trace unit tests exercise shared-memory per-worker buffers,
-# overflow accounting, abnormal exit handling, and Chrome Trace JSON export.
-execution_trace_unit_test = executable('execution_trace_unit_test',
-  ['tests/execution_trace_unit.cpp',
-   'src/executor/engine/parallel/pipeline/execution_trace.cpp'],
-  include_directories: pg_yaap_inc,
-  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
-             '-include', 'pg_yaap_postgres.h'], install: false)
-test('pg_yaap_execution_trace_unit', execution_trace_unit_test, timeout: 30)
-
-# The queue test uses the production PG atomics in fork/mmap memory.
-pipeline_task_queue_test = executable('pipeline_task_queue_test',
-  ['tests/pipeline_task_queue.cpp', 'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
-  include_directories: pg_yaap_inc,
-  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server], install: false)
-test('pg_yaap_pipeline_task_queue', pipeline_task_queue_test, timeout: 40)
-
-pipeline_event_dag_test = executable('pipeline_event_dag_test',
-  ['tests/pipeline_event_dag.cpp',
-   'src/executor/engine/parallel/pipeline/physical_operator.cpp',
-   'src/executor/engine/parallel/pipeline/meta_pipeline.cpp',
-   'src/executor/engine/parallel/pipeline/task_scheduler.cpp',
-   'src/executor/engine/parallel/pipeline/dsm_task_queue.cpp'],
-  include_directories: pg_yaap_inc,
-  link_with: yaap_core,
-  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
-             '-include', 'pg_yaap_postgres.h'], install: false)
-test('pg_yaap_pipeline_event_dag', pipeline_event_dag_test, timeout: 30)
-
-data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
-  ['tests/data_chunk_vector_unit.cpp',
-   'src/executor/engine/parallel/pipeline/physical_operator.cpp',
-   'src/executor/engine/parallel/pipeline/meta_pipeline.cpp',
-   'src/executor/engine/parallel/pipeline/pipeline_expr_eval.cpp',
-   'src/executor/engine/parallel/pipeline/physical_filter.cpp'],
-  include_directories: pg_yaap_inc,
-  link_with: yaap_core,
-  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
-             '-include', 'pg_yaap_postgres.h'], install: false)
-test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)
-
-test('pg_yaap_layer_deps',
-  find_program('scripts/check_layer_deps.sh'),
-  workdir: meson.current_source_dir(),
-  timeout: 15)
+subdir('tests')

@@ -26,9 +26,9 @@ extern "C" {
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "parallel/pipeline/dsm_control.hpp"
-#include "parallel/pipeline/dsm_task_queue.hpp"
-#include "parallel/pipeline/execution_trace.hpp"
+#include "runtime/dsm_control.hpp"
+#include "runtime/dsm_task_queue.hpp"
+#include "runtime/execution_trace.hpp"
 
 /* ---- Minimal PostgreSQL backend stubs ---- */
 

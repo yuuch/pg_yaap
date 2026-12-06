@@ -19,14 +19,14 @@ extern "C" {
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "parallel/pipeline/dsm_control.hpp"
-#include "parallel/pipeline/dsm_task_queue.hpp"
-#include "parallel/pipeline/meta_pipeline.hpp"
-#include "parallel/pipeline/physical_operator.hpp"
-#include "parallel/pipeline/pipeline.hpp"
-#include "parallel/pipeline/pipeline_dsm_lookup.hpp"
-#include "parallel/pipeline/execution_trace.hpp"
-#include "parallel/pipeline/task_scheduler.hpp"
+#include "runtime/dsm_control.hpp"
+#include "runtime/dsm_task_queue.hpp"
+#include "runtime/meta_pipeline.hpp"
+#include "runtime/physical_operator.hpp"
+#include "runtime/pipeline.hpp"
+#include "runtime/pipeline_dsm_lookup.hpp"
+#include "runtime/execution_trace.hpp"
+#include "runtime/task_scheduler.hpp"
 
 /* ---- Minimal PostgreSQL backend stubs ---- */
 

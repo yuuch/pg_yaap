@@ -1,8 +1,13 @@
 #include "expression/eval_batch.hpp"
 #include "expression/expression.hpp"
+#include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
+#include "optimizer/logical_operator.hpp"
+#include "rules/optimizer_core.hpp"
 #include "expression/host_runtime_bridge.hpp"
 #include "functions/function_registry.hpp"
+#include "functions/kernels/agg_state_kernels.hpp"
+#include "functions/kernels/in_const_set.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/like_match.hpp"
 #include "types/decimal.hpp"
@@ -24,411 +29,29 @@ using namespace yaap::core;
 
 namespace {
 
-static constexpr uint16_t kTestChunkCap = 2048;
-static constexpr size_t kMaxSlots = 32;
+static constexpr uint16_t kTestChunkCap = kDefaultChunkCapacity;
 
-struct ConstSlotState {
-	bool is_const = false;
-	bool is_null = false;
-	PhysicalType bank = PhysicalType::INT64;
-	uint8_t u8 = 0;
-	int16_t i16 = 0;
-	int32_t i32 = 0;
-	uint32_t u32 = 0;
-	int64_t i64 = 0;
-	NumericWideInt i128 = WideIntFromInt64(0);
-	float f32 = 0.0f;
-	double dbl = 0.0;
-	EvalStringRef str{};
+struct TestEvalBatchArenaStorage {
+	DataChunk<kDefaultChunkCapacity> chunk;
+	ExprScratchBank scratch;
+
+	TestEvalBatchArenaStorage()
+	{
+		chunk.count = kTestChunkCap;
+	}
 };
 
-struct DictState {
-	bool active = false;
-	PhysicalType bank = PhysicalType::INVALID;
-	uint8_t src_slot = 0;
-	uint16_t logical_count = 0;
-	std::array<uint16_t, kTestChunkCap> indices{};
-};
-
-class TestEvalBatchArena final : public EvalBatchArena {
+class TestEvalBatchArena final : private TestEvalBatchArenaStorage, public EvalBatchArena {
 public:
-	uint16_t phys_count = kTestChunkCap;
-	std::vector<char> string_arena;
+	uint16_t &phys_count;
+	ChunkByteArena &string_arena;
 
-	struct SlotBufs {
-		std::vector<uint8_t> u8;
-		std::vector<int16_t> i16;
-		std::vector<int32_t> i32;
-		std::vector<uint32_t> u32;
-		std::vector<int64_t> i64;
-		std::vector<NumericWideInt> i128;
-		std::vector<float> f32;
-		std::vector<double> dbl;
-		std::vector<EvalStringRef> str;
-		EvalValidityMask validity{};
-		bool has_validity = false;
-		ConstSlotState c;
-		DictState dict{};
-	};
-
-	std::array<SlotBufs, kMaxSlots> slots_{};
-
-	EvalStringRef StoreStringBytes(const char *data, uint32_t len) override
+	TestEvalBatchArena()
+		: TestEvalBatchArenaStorage(),
+		  EvalBatchArena(chunk, &scratch),
+		  phys_count(chunk.count),
+		  string_arena(chunk.string_arena)
 	{
-		EvalStringRef ref{};
-		ref.len = len;
-		if (len == 0)
-			return ref;
-		if (len <= 8)
-		{
-			ref.offset = kEvalStringInlineOffset;
-			std::memcpy(&ref.prefix, data, len);
-			return ref;
-		}
-		ref.offset = static_cast<uint32_t>(string_arena.size());
-		string_arena.insert(string_arena.end(), data, data + len);
-		std::memcpy(&ref.prefix, data, 8);
-		return ref;
-	}
-
-	const char *StringArenaData() const noexcept override
-	{
-		return string_arena.empty() ? nullptr : string_arena.data();
-	}
-
-	char *ReserveStringArena(uint32_t min_extra,
-							 uint32_t &out_offset,
-							 uint32_t &out_avail) override
-	{
-		const size_t cur = string_arena.size();
-		out_offset = static_cast<uint32_t>(cur);
-		const size_t needed = cur + static_cast<size_t>(min_extra);
-		const size_t cap = std::max<size_t>(
-			string_arena.capacity(),
-			std::max<size_t>(needed, string_arena.capacity() * 2 + 4096));
-		string_arena.resize(cap);
-		out_avail = static_cast<uint32_t>(string_arena.size() - cur);
-		return string_arena.data() + cur;
-	}
-
-	void TruncateStringArena(uint32_t used_size) noexcept override
-	{
-		if (used_size <= string_arena.size())
-			string_arena.resize(used_size);
-	}
-
-	uint8_t *EnsureUInt8Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].u8;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int16_t *EnsureInt16Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i16;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int32_t *EnsureInt32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	uint32_t *EnsureUInt32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].u32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int64_t *EnsureInt64Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i64;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	NumericWideInt *EnsureInt128Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i128;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, WideIntFromInt64(0));
-		return v.data();
-	}
-	float *EnsureFloat32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].f32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0.0f);
-		return v.data();
-	}
-	double *EnsureDoubleSlot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].dbl;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0.0);
-		return v.data();
-	}
-	EvalStringRef *EnsureStringSlot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].str;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, EvalStringRef{});
-		return v.data();
-	}
-	EvalValidityMask *EnsureValiditySlot(uint8_t slot) override
-	{
-		if (!slots_[slot].has_validity)
-		{
-			slots_[slot].validity.set_all_valid();
-			slots_[slot].has_validity = true;
-		}
-		return &slots_[slot].validity;
-	}
-
-	const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].u8.empty() ? nullptr : slots_[slot].u8.data();
-	}
-	const int16_t *TryInt16Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i16.empty() ? nullptr : slots_[slot].i16.data();
-	}
-	const int32_t *TryInt32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i32.empty() ? nullptr : slots_[slot].i32.data();
-	}
-	const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].u32.empty() ? nullptr : slots_[slot].u32.data();
-	}
-	const int64_t *TryInt64Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i64.empty() ? nullptr : slots_[slot].i64.data();
-	}
-	const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i128.empty() ? nullptr : slots_[slot].i128.data();
-	}
-	const float *TryFloat32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].f32.empty() ? nullptr : slots_[slot].f32.data();
-	}
-	const double *TryDoubleSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dbl.empty() ? nullptr : slots_[slot].dbl.data();
-	}
-	const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].str.empty() ? nullptr : slots_[slot].str.data();
-	}
-	const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].has_validity ? &slots_[slot].validity : nullptr;
-	}
-
-	bool IsConstant(uint8_t slot) const noexcept override { return slots_[slot].c.is_const; }
-	void ClearConstant(uint8_t slot) override { slots_[slot].c = ConstSlotState{}; }
-	void MaterializeConstant(uint8_t slot) override
-	{
-		if (!slots_[slot].c.is_const) return;
-		const ConstSlotState c = slots_[slot].c;
-		EvalValidityMask *validity = EnsureValiditySlot(slot);
-		if (c.is_null)
-			validity->set_all_null(phys_count);
-		else
-			validity->set_all_valid();
-		if (!c.is_null)
-		{
-			switch (CanonicalBankType(c.bank))
-			{
-				case PhysicalType::INT8:
-					std::fill_n(EnsureUInt8Slot(slot), phys_count, c.u8);
-					break;
-				case PhysicalType::INT16:
-					std::fill_n(EnsureInt16Slot(slot), phys_count, c.i16);
-					break;
-				case PhysicalType::INT32:
-					std::fill_n(EnsureInt32Slot(slot), phys_count, c.i32);
-					break;
-				case PhysicalType::UINT32:
-					std::fill_n(EnsureUInt32Slot(slot), phys_count, c.u32);
-					break;
-				case PhysicalType::INT64:
-					std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
-					break;
-				case PhysicalType::INT128:
-					std::fill_n(EnsureInt128Slot(slot), phys_count, c.i128);
-					break;
-				case PhysicalType::FLOAT32:
-					std::fill_n(EnsureFloat32Slot(slot), phys_count, c.f32);
-					break;
-				case PhysicalType::FLOAT64:
-					std::fill_n(EnsureDoubleSlot(slot), phys_count, c.dbl);
-					break;
-				case PhysicalType::STRING:
-					std::fill_n(EnsureStringSlot(slot), phys_count, c.str);
-					break;
-				default:
-					break;
-			}
-		}
-		slots_[slot].c.is_const = false;
-	}
-	bool ConstantIsNull(uint8_t slot) const noexcept override { return slots_[slot].c.is_null; }
-	PhysicalType ConstantBankType(uint8_t slot) const noexcept override { return slots_[slot].c.bank; }
-	uint8_t ConstantUInt8(uint8_t slot) const noexcept override { return slots_[slot].c.u8; }
-	int16_t ConstantInt16(uint8_t slot) const noexcept override { return slots_[slot].c.i16; }
-	int32_t ConstantInt32(uint8_t slot) const noexcept override { return slots_[slot].c.i32; }
-	uint32_t ConstantUInt32(uint8_t slot) const noexcept override { return slots_[slot].c.u32; }
-	int64_t ConstantInt64(uint8_t slot) const noexcept override { return slots_[slot].c.i64; }
-	NumericWideInt ConstantInt128(uint8_t slot) const noexcept override { return slots_[slot].c.i128; }
-	float ConstantFloat32(uint8_t slot) const noexcept override { return slots_[slot].c.f32; }
-	double ConstantDouble(uint8_t slot) const noexcept override { return slots_[slot].c.dbl; }
-	EvalStringRef ConstantString(uint8_t slot) const noexcept override { return slots_[slot].c.str; }
-
-	void SetNullConstant(uint8_t slot, PhysicalType bank_type) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = true;
-		slots_[slot].c.bank = CanonicalBankType(bank_type);
-	}
-	void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT8;
-		slots_[slot].c.u8 = val;
-	}
-	void SetInt16Constant(uint8_t slot, int16_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT16;
-		slots_[slot].c.i16 = val;
-	}
-	void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT32;
-		slots_[slot].c.i32 = val;
-	}
-	void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::UINT32;
-		slots_[slot].c.u32 = val;
-	}
-	void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT64;
-		slots_[slot].c.i64 = val;
-	}
-	void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT128;
-		slots_[slot].c.i128 = val;
-	}
-	void SetFloat32Constant(uint8_t slot, float val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::FLOAT32;
-		slots_[slot].c.f32 = val;
-	}
-	void SetDoubleConstant(uint8_t slot, double val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::FLOAT64;
-		slots_[slot].c.dbl = val;
-	}
-	void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::STRING;
-		slots_[slot].c.str = is_null ? EvalStringRef{} : StoreStringBytes(ptr, len);
-	}
-	void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) override
-	{
-		slots_[dst_slot].c = slots_[src_slot].c;
-	}
-
-	bool HasDictionary(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.active;
-	}
-	uint8_t DictionarySourceSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.src_slot;
-	}
-	const uint16_t *DictionaryIndices(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.indices.data();
-	}
-	void MaterializeDictionary(uint8_t slot) override
-	{
-		auto &d = slots_[slot].dict;
-		if (!d.active) return;
-		const uint8_t src = d.src_slot;
-		const uint16_t n = d.logical_count;
-		const EvalValidityMask *sv = TryValiditySlot(src);
-		EvalValidityMask vtmp;
-		if (sv != nullptr && !sv->all_valid)
-		{
-			for (uint16_t r = 0; r < n; ++r)
-			{
-				if (sv->row_is_null(d.indices[r]))
-					vtmp.set_null(r);
-			}
-		}
-		if (!vtmp.all_valid)
-			EnsureValiditySlot(slot)->copy_from(vtmp, n);
-		else if (slots_[slot].has_validity)
-			slots_[slot].validity.set_all_valid();
-		auto mat_typed = [&](auto *dst, const auto *s) {
-			for (uint16_t r = 0; r < n; ++r)
-				dst[r] = s[d.indices[r]];
-		};
-		switch (CanonicalBankType(d.bank))
-		{
-			case PhysicalType::INT8:    mat_typed(EnsureUInt8Slot(slot), EnsureUInt8Slot(src)); break;
-			case PhysicalType::INT16:   mat_typed(EnsureInt16Slot(slot), EnsureInt16Slot(src)); break;
-			case PhysicalType::INT32:   mat_typed(EnsureInt32Slot(slot), EnsureInt32Slot(src)); break;
-			case PhysicalType::UINT32:  mat_typed(EnsureUInt32Slot(slot), EnsureUInt32Slot(src)); break;
-			case PhysicalType::INT64:   mat_typed(EnsureInt64Slot(slot), EnsureInt64Slot(src)); break;
-			case PhysicalType::INT128:  mat_typed(EnsureInt128Slot(slot), EnsureInt128Slot(src)); break;
-			case PhysicalType::FLOAT32: mat_typed(EnsureFloat32Slot(slot), EnsureFloat32Slot(src)); break;
-			case PhysicalType::FLOAT64: mat_typed(EnsureDoubleSlot(slot), EnsureDoubleSlot(src)); break;
-			case PhysicalType::STRING:  mat_typed(EnsureStringSlot(slot), EnsureStringSlot(src)); break;
-			default: break;
-		}
-		d.active = false;
-	}
-	void SetDictionary(uint8_t slot,
-					   PhysicalType bank_type,
-					   uint8_t source_slot,
-					   const uint16_t *indices,
-					   uint16_t logical_count) override
-	{
-		auto &d = slots_[slot].dict;
-		d.active = true;
-		d.bank = CanonicalBankType(bank_type);
-		d.src_slot = source_slot;
-		d.logical_count = logical_count;
-		std::memcpy(d.indices.data(), indices, logical_count * sizeof(uint16_t));
 	}
 };
 
@@ -3619,6 +3242,914 @@ TestPhase1D_SimdSelectAndDispatch()
 	}
 }
 
+void
+TestArchitectureReviewFixes()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	/* 1. 64-bit DECIMAL bank finite bounds (exclude INT64_MIN / INT64_MAX) */
+	{
+		const int64_t i64_min = std::numeric_limits<int64_t>::min();
+		const int64_t i64_max = std::numeric_limits<int64_t>::max();
+		assert(!Decimal64IsFinite(i64_min));
+		assert(!Decimal64IsFinite(i64_max));
+		assert(!Decimal64IsFinite(kDecimal64NegInfinity));
+		assert(!Decimal64IsFinite(kDecimal64Infinity));
+		assert(!Decimal64IsFinite(kDecimal64NaN));
+		assert(Decimal64IsFinite(kDecimal64NegInfinity + 1));
+		assert(Decimal64IsFinite(kDecimal64Infinity - 1));
+
+		assert(!DecimalFitsBank64(WideIntFromInt64(i64_min)));
+		assert(!DecimalFitsBank64(WideIntFromInt64(i64_max)));
+		assert(!DecimalFitsBank64(WideIntFromInt64(kDecimal64NegInfinity)));
+		assert(!DecimalFitsBank64(WideIntFromInt64(kDecimal64Infinity)));
+		assert(DecimalFitsBank64(WideIntFromInt64(kDecimal64NegInfinity + 1)));
+		assert(DecimalFitsBank64(WideIntFromInt64(kDecimal64Infinity - 1)));
+
+		/* 128-bit bank keeps INT64_MIN / INT64_MAX finite and special codes exact */
+		assert(DecimalClassify<int64_t>(i64_min) == DecimalSpecial::kNone);
+		assert(DecimalClassify<int64_t>(i64_max) == DecimalSpecial::kNone);
+		assert(DecimalFitsBank128(WideIntFromInt64(i64_min)));
+		assert(DecimalFitsBank128(WideIntFromInt64(i64_max)));
+	}
+
+	/* 2. DOUBLE / REAL overflow, underflow, and NaN / 0 semantics */
+	{
+		auto expect_throw = [&](NativeKernelId kid, const char *name, LogicalType t,
+								auto fill_fn, CoreErrorCode code) {
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			fill_fn(arena);
+			ExprProgram p;
+			const uint16_t fid = p.AddFuncBinding(
+				freg.MakeNativeBoundFunction(kid, name, {t, t}, t));
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = fid;
+			s.out = MakeStepOperand(2, t);
+			std::vector<StepOperand> args{MakeStepOperand(0, t), MakeStepOperand(1, t)};
+			p.AppendStep(s, &args);
+			p.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+			p.ResolveBindings();
+			bool caught = false;
+			try {
+				ExprExecutor::Execute(ctx, batch, p);
+			} catch (const CoreEvalError &e) {
+				assert(e.code() == code);
+				caught = true;
+			}
+			assert(caught);
+		};
+
+		/* 1e308 + 1e308 -> NUMERIC_OUT_OF_RANGE */
+		expect_throw(NativeKernelId::kAddF64, "add", LogicalType::Double(),
+					 [](TestEvalBatchArena &arena) {
+						 double *a = arena.EnsureDoubleSlot(0);
+						 double *b = arena.EnsureDoubleSlot(1);
+						 a[0] = 1.0; b[0] = 2.0;
+						 a[1] = 1e308; b[1] = 1e308;
+					 },
+					 CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		/* 1e-300 * 1e-300 -> underflow -> NUMERIC_OUT_OF_RANGE */
+		expect_throw(NativeKernelId::kMulF64, "mul", LogicalType::Double(),
+					 [](TestEvalBatchArena &arena) {
+						 double *a = arena.EnsureDoubleSlot(0);
+						 double *b = arena.EnsureDoubleSlot(1);
+						 a[0] = 1.0; b[0] = 2.0;
+						 a[1] = 1e-300; b[1] = 1e-300;
+					 },
+					 CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		/* 1e-300 / 1e300 (vector RHS) -> underflow -> NUMERIC_OUT_OF_RANGE */
+		expect_throw(NativeKernelId::kDivF64, "div", LogicalType::Double(),
+					 [](TestEvalBatchArena &arena) {
+						 double *a = arena.EnsureDoubleSlot(0);
+						 double *b = arena.EnsureDoubleSlot(1);
+						 a[0] = 1.0; b[0] = 2.0;
+						 a[1] = 1e-300; b[1] = 1e300;
+					 },
+					 CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		/* 1e-300 / 1e300 (constant non-zero RHS) -> underflow -> NUMERIC_OUT_OF_RANGE */
+		expect_throw(NativeKernelId::kDivF64, "div", LogicalType::Double(),
+					 [](TestEvalBatchArena &arena) {
+						 double *a = arena.EnsureDoubleSlot(0);
+						 a[0] = 1.0;
+						 a[1] = 1e-300;
+						 arena.SetDoubleConstant(1, 1e300, false);
+					 },
+					 CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		/* Infinity / 0.0 -> DIVISION_BY_ZERO */
+		expect_throw(NativeKernelId::kDivF64, "div", LogicalType::Double(),
+					 [](TestEvalBatchArena &arena) {
+						 double *a = arena.EnsureDoubleSlot(0);
+						 double *b = arena.EnsureDoubleSlot(1);
+						 a[0] = 1.0; b[0] = 2.0;
+						 a[1] = std::numeric_limits<double>::infinity(); b[1] = 0.0;
+					 },
+					 CoreErrorCode::DIVISION_BY_ZERO);
+
+		/* NaN / 0.0 -> NaN without throwing for both float and double */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			double *da = arena.EnsureDoubleSlot(0);
+			double *db = arena.EnsureDoubleSlot(1);
+			da[0] = std::numeric_limits<double>::quiet_NaN(); db[0] = 0.0;
+			da[1] = 6.0; db[1] = 2.0;
+
+			float *fa = arena.EnsureFloat32Slot(3);
+			float *fb = arena.EnsureFloat32Slot(4);
+			fa[0] = std::numeric_limits<float>::quiet_NaN(); fb[0] = 0.0f;
+			fa[1] = 6.0f; fb[1] = 2.0f;
+
+			ExprProgram p;
+			const uint16_t fd64 = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kDivF64, "div", {LogicalType::Double(), LogicalType::Double()}, LogicalType::Double()));
+			const uint16_t fd32 = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kDivF32, "div", {LogicalType::Real(), LogicalType::Real()}, LogicalType::Real()));
+			SerializedExprStep s0{};
+			s0.kind = StepKind::CALL_SCALAR;
+			s0.func_binding_idx = fd64;
+			s0.out = MakeStepOperand(2, LogicalType::Double());
+			std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Double()), MakeStepOperand(1, LogicalType::Double())};
+			p.AppendStep(s0, &a0);
+
+			SerializedExprStep s1{};
+			s1.kind = StepKind::CALL_SCALAR;
+			s1.func_binding_idx = fd32;
+			s1.out = MakeStepOperand(5, LogicalType::Real());
+			std::vector<StepOperand> a1{MakeStepOperand(3, LogicalType::Real()), MakeStepOperand(4, LogicalType::Real())};
+			p.AppendStep(s1, &a1);
+
+			p.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+			p.exprs.push_back(BoundExprDesc{1, 1, 5, 0, 0});
+			p.ResolveBindings();
+			ExprExecutor::Execute(ctx, batch, p);
+			assert(!SlotIsNull(arena, 2, 0) && std::isnan(arena.TryDoubleSlot(2)[0]));
+			assert(!SlotIsNull(arena, 2, 1) && arena.TryDoubleSlot(2)[1] == 3.0);
+			assert(!SlotIsNull(arena, 5, 0) && std::isnan(arena.TryFloat32Slot(5)[0]));
+			assert(!SlotIsNull(arena, 5, 1) && arena.TryFloat32Slot(5)[1] == 3.0f);
+		}
+	}
+
+	/* 3. 3VL AND / OR short-circuit (MASK_BOOL_BEGIN / MASK_BOOL_STEP / MASK_CASE_END) & MaskFramePool */
+	{
+		MaskFramePool pool;
+		EvalCtx ctx{};
+		ctx.mask_frame_pool = &pool;
+
+		/* 3a. Truth table over all 9 combinations of {F, T, NULL} x {F, T, NULL} */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 9;
+			EvalBatch batch{9, false, nullptr, 0, &arena};
+			uint8_t *lhs = arena.EnsureUInt8Slot(0);
+			auto *lv = arena.EnsureValiditySlot(0);
+			uint8_t *rhs = arena.EnsureUInt8Slot(1);
+			auto *rv = arena.EnsureValiditySlot(1);
+			lv->set_all_valid();
+			rv->set_all_valid();
+			const int states[3] = {0, 1, -1}; /* F, T, NULL */
+			uint16_t row = 0;
+			for (int ls : states)
+			{
+				for (int rs : states)
+				{
+					if (ls < 0) lv->set_null(row); else lhs[row] = static_cast<uint8_t>(ls);
+					if (rs < 0) rv->set_null(row); else rhs[row] = static_cast<uint8_t>(rs);
+					++row;
+				}
+			}
+
+			auto build_bool_prog = [&](bool is_or, uint8_t out_slot) {
+				ExprProgram p;
+				StepOperand out_op = MakeStepOperand(out_slot, LogicalType::Boolean());
+				SerializedExprStep b{};
+				b.kind = StepKind::MASK_BOOL_BEGIN;
+				b.out = out_op;
+				b.imm_u64 = is_or ? 1 : 0;
+				p.AppendStep(b);
+
+				SerializedExprStep s0{};
+				s0.kind = StepKind::MASK_BOOL_STEP;
+				s0.out = out_op;
+				s0.out.flags = is_or ? 1 : 0;
+				s0.imm_u64 = 1; /* jump over s1 straight to end */
+				std::vector<StepOperand> args0{MakeStepOperand(0, LogicalType::Boolean())};
+				p.AppendStep(s0, &args0);
+
+				SerializedExprStep s1{};
+				s1.kind = StepKind::MASK_BOOL_STEP;
+				s1.out = out_op;
+				s1.out.flags = is_or ? 1 : 0;
+				s1.imm_u64 = 0;
+				std::vector<StepOperand> args1{MakeStepOperand(1, LogicalType::Boolean())};
+				p.AppendStep(s1, &args1);
+
+				SerializedExprStep e{};
+				e.kind = StepKind::MASK_CASE_END;
+				e.out = out_op;
+				p.AppendStep(e);
+
+				p.exprs.push_back(BoundExprDesc{0, 4, out_slot, 0, 0});
+				p.ResolveBindings();
+				return p;
+			};
+
+			ExprProgram pand = build_bool_prog(false, 2);
+			ExprProgram por = build_bool_prog(true, 3);
+			ExprExecutor::Execute(ctx, batch, pand);
+			assert(pool.depth == 0);
+			ExprExecutor::Execute(ctx, batch, por);
+			assert(pool.depth == 0);
+			assert(pool.frames.size() <= 1);
+
+			for (uint16_t i = 0; i < 9; ++i)
+			{
+				const bool ln = lv->row_is_null(i), rn = rv->row_is_null(i);
+				const bool lval = !ln && (lhs[i] != 0), rval = !rn && (rhs[i] != 0);
+				if ((!ln && !lval) || (!rn && !rval))
+					assert(!SlotIsNull(arena, 2, i) && arena.TryUInt8Slot(2)[i] == 0);
+				else if (ln || rn)
+					assert(SlotIsNull(arena, 2, i));
+				else
+					assert(!SlotIsNull(arena, 2, i) && arena.TryUInt8Slot(2)[i] == 1);
+
+				if ((!ln && lval) || (!rn && rval))
+					assert(!SlotIsNull(arena, 3, i) && arena.TryUInt8Slot(3)[i] == 1);
+				else if (ln || rn)
+					assert(SlotIsNull(arena, 3, i));
+				else
+					assert(!SlotIsNull(arena, 3, i) && arena.TryUInt8Slot(3)[i] == 0);
+			}
+		}
+
+		/* 3b. Short-circuit guards division-by-zero and MaskFramePool stays clean on throw */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 4;
+			EvalBatch batch{4, false, nullptr, 0, &arena};
+
+			/* Row 0: F AND (100/0 > 0) -> F (no throw)
+			 * Row 1: T AND (100/2 > 0) -> T
+			 * Row 2: NULL AND (100/500 > 0) -> NULL (0 > 0 is F! No: 100/500 is 0 -> F!) */
+			uint8_t *flag = arena.EnsureUInt8Slot(0);
+			auto *fv = arena.EnsureValiditySlot(0);
+			fv->set_all_valid();
+			int32_t *denom = arena.EnsureInt32Slot(1);
+			auto *dv = arena.EnsureValiditySlot(1);
+			dv->set_all_valid();
+			uint8_t *trail = arena.EnsureUInt8Slot(2);
+			auto *tv = arena.EnsureValiditySlot(2);
+			tv->set_all_valid();
+
+			/* Row 0: FALSE AND (100/0 > 0) AND TRUE -> FALSE */
+			flag[0] = 0; denom[0] = 0; trail[0] = 1;
+			/* Row 1: TRUE AND (100/2 > 0) AND TRUE -> TRUE */
+			flag[1] = 1; denom[1] = 2; trail[1] = 1;
+			/* Row 2: NULL AND (100/2 > 0) AND FALSE -> FALSE */
+			fv->set_null(2); denom[2] = 2; trail[2] = 0;
+			/* Row 3: NULL AND (100/200 > 0) AND TRUE -> FALSE (since 100/200 == 0) */
+			fv->set_null(3); denom[3] = 200; trail[3] = 1;
+
+			auto make_guard_prog = [&](bool is_or, uint8_t out_slot) {
+				ExprProgram p;
+				const uint16_t f_div = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+					NativeKernelId::kDivI32Checked, "div", {LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
+				const uint16_t f_gt = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+					NativeKernelId::kCmpI32, "gt", {LogicalType::Integer(), LogicalType::Integer()},
+					LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::GT)));
+				StepOperand out_op = MakeStepOperand(out_slot, LogicalType::Boolean());
+
+				SerializedExprStep b{};
+				b.kind = StepKind::MASK_BOOL_BEGIN;
+				b.out = out_op;
+				b.imm_u64 = is_or ? 1 : 0;
+				p.AppendStep(b);
+
+				SerializedExprStep s0{};
+				s0.kind = StepKind::MASK_BOOL_STEP;
+				s0.out = out_op;
+				s0.out.flags = is_or ? 1 : 0;
+				s0.imm_u64 = 6; /* jump over c100, c0, div, cmp, step1, step2 -> end (step 8) */
+				std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Boolean())};
+				p.AppendStep(s0, &a0);
+
+				SerializedExprStep c100{};
+				c100.kind = StepKind::CONST_INT32;
+				c100.out = MakeStepOperand(16, LogicalType::Integer());
+				c100.imm_u64 = 100;
+				p.AppendStep(c100);
+
+				SerializedExprStep c0{};
+				c0.kind = StepKind::CONST_INT32;
+				c0.out = MakeStepOperand(17, LogicalType::Integer());
+				c0.imm_u64 = 0;
+				p.AppendStep(c0);
+
+				SerializedExprStep dv_step{};
+				dv_step.kind = StepKind::CALL_SCALAR;
+				dv_step.func_binding_idx = f_div;
+				dv_step.out = MakeStepOperand(18, LogicalType::Integer());
+				std::vector<StepOperand> dv_args{MakeStepOperand(16, LogicalType::Integer()), MakeStepOperand(1, LogicalType::Integer())};
+				p.AppendStep(dv_step, &dv_args);
+
+				SerializedExprStep gt_step{};
+				gt_step.kind = StepKind::CALL_SCALAR;
+				gt_step.func_binding_idx = f_gt;
+				gt_step.bind_data = KernelBindData::Cmp(CmpKind::GT);
+				gt_step.out = MakeStepOperand(19, LogicalType::Boolean());
+				std::vector<StepOperand> gt_args{MakeStepOperand(18, LogicalType::Integer()), MakeStepOperand(17, LogicalType::Integer())};
+				p.AppendStep(gt_step, &gt_args);
+
+				SerializedExprStep s1{};
+				s1.kind = StepKind::MASK_BOOL_STEP;
+				s1.out = out_op;
+				s1.out.flags = is_or ? 1 : 0;
+				s1.imm_u64 = 1; /* jump over step2 -> end (step 7) */
+				std::vector<StepOperand> a1{MakeStepOperand(19, LogicalType::Boolean())};
+				p.AppendStep(s1, &a1);
+
+				SerializedExprStep s2{};
+				s2.kind = StepKind::MASK_BOOL_STEP;
+				s2.out = out_op;
+				s2.out.flags = is_or ? 1 : 0;
+				s2.imm_u64 = 0;
+				std::vector<StepOperand> a2{MakeStepOperand(2, LogicalType::Boolean())};
+				p.AppendStep(s2, &a2);
+
+				SerializedExprStep e{};
+				e.kind = StepKind::MASK_CASE_END;
+				e.out = out_op;
+				p.AppendStep(e);
+
+				p.exprs.push_back(BoundExprDesc{0, 9, out_slot, 0, 0});
+				p.ResolveBindings();
+				return p;
+			};
+
+			ExprProgram p_and = make_guard_prog(false, 3);
+			ExprExecutor::Execute(ctx, batch, p_and);
+			assert(pool.depth == 0);
+			assert(!SlotIsNull(arena, 3, 0) && arena.TryUInt8Slot(3)[0] == 0);
+			assert(!SlotIsNull(arena, 3, 1) && arena.TryUInt8Slot(3)[1] == 1);
+			assert(!SlotIsNull(arena, 3, 2) && arena.TryUInt8Slot(3)[2] == 0);
+			assert(!SlotIsNull(arena, 3, 3) && arena.TryUInt8Slot(3)[3] == 0);
+
+			/* Now OR with row 0 = TRUE, denom[0] = 0 -> must short-circuit TRUE and not throw */
+			flag[0] = 1;
+			flag[1] = 0;
+			ExprProgram p_or = make_guard_prog(true, 4);
+			ExprExecutor::Execute(ctx, batch, p_or);
+			assert(pool.depth == 0);
+			assert(!SlotIsNull(arena, 4, 0) && arena.TryUInt8Slot(4)[0] == 1);
+			assert(!SlotIsNull(arena, 4, 1) && arena.TryUInt8Slot(4)[1] == 1);
+			assert(!SlotIsNull(arena, 4, 2) && arena.TryUInt8Slot(4)[2] == 1);
+
+			/* NULL AND (100/0 > 0) MUST throw DIVISION_BY_ZERO and reset pool.depth == 0 */
+			fv->set_null(0);
+			denom[0] = 0;
+			bool caught = false;
+			try {
+				ExprExecutor::Execute(ctx, batch, p_and);
+			} catch (const CoreEvalError &e) {
+				assert(e.code() == CoreErrorCode::DIVISION_BY_ZERO);
+				caught = true;
+			}
+			assert(caught);
+			assert(pool.depth == 0);
+			assert(pool.frames.size() <= 2);
+		}
+	}
+
+	/* 4. Expression Equals / Hash distinguish LogicalType collation/capabilities while operator== stays intact */
+	{
+		LogicalType t1 = LogicalType::Varchar();
+		t1.collation_tag = 100;
+		t1.capabilities = kCapPassThroughSafe | kCapByteHashEq | kCapByteOrderable;
+
+		LogicalType t2 = LogicalType::Varchar();
+		t2.collation_tag = 200;
+		t2.capabilities = kCapPassThroughSafe;
+
+		assert(t1 == t2);
+		assert(!t1.ExactEquals(t2));
+
+		yaap::ColumnBinding cb{yaap::TableIndex{1}, yaap::ProjectionIndex{0}};
+		yaap::BoundColumnRefExpression c1(cb, "t", "s", t1);
+		yaap::BoundColumnRefExpression c2(cb, "t", "s", t2);
+		assert(!c1.Equals(c2));
+		assert(c1.Hash() != c2.Hash());
+
+		yaap::BoundConstantExpression k1("abc", false, t1);
+		yaap::BoundConstantExpression k2("abc", false, t2);
+		assert(!k1.Equals(k2));
+		assert(k1.Hash() != k2.Hash());
+	}
+
+	/* 5. NativeKernelId::kInConstSet (Execute + Select) across INT64, INT128 decimal, and BYTES (BPCHAR) */
+	{
+		auto pack_in_set = [](ExprProgram &prog,
+							  kernels::InConstSetElemKind kind,
+							  bool is_not_in,
+							  bool has_null,
+							  bool rtrim_spaces,
+							  const std::vector<int64_t> &i64s,
+							  const std::vector<NumericWideInt> &i128s,
+							  const std::vector<std::string> &strs,
+							  uint32_t &out_off,
+							  uint32_t &out_len) {
+			using namespace yaap::core::kernels;
+			size_t raw_n = (kind == InConstSetElemKind::INT64) ? i64s.size()
+						   : (kind == InConstSetElemKind::INT128) ? i128s.size() : strs.size();
+			uint32_t cap = 8u;
+			while (static_cast<size_t>(cap) < raw_n * 2u)
+				cap <<= 1;
+			const uint32_t mask = cap - 1u;
+			std::vector<uint8_t> occ(cap, 0);
+			std::vector<int64_t> t64(kind == InConstSetElemKind::INT64 ? cap : 0, 0);
+			std::vector<NumericWideInt> t128(kind == InConstSetElemKind::INT128 ? cap : 0);
+			std::vector<InConstSetBytesSlot> tstr(kind == InConstSetElemKind::BYTES ? cap : 0);
+			std::string blob;
+			uint32_t cnt = 0;
+			if (kind == InConstSetElemKind::INT64)
+			{
+				for (int64_t v : i64s)
+				{
+					uint32_t s = static_cast<uint32_t>(InConstHash64(static_cast<uint64_t>(v))) & mask;
+					while (occ[s] && t64[s] != v) s = (s + 1u) & mask;
+					if (!occ[s]) { occ[s] = 1; t64[s] = v; ++cnt; }
+				}
+			}
+			else if (kind == InConstSetElemKind::INT128)
+			{
+				for (NumericWideInt v : i128s)
+				{
+					uint32_t s = static_cast<uint32_t>(InConstHashWide128(v)) & mask;
+					while (occ[s] && t128[s] != v) s = (s + 1u) & mask;
+					if (!occ[s]) { occ[s] = 1; t128[s] = v; ++cnt; }
+				}
+			}
+			else
+			{
+				for (const std::string &sv : strs)
+				{
+					const uint32_t len = static_cast<uint32_t>(sv.size());
+					const uint32_t h = InConstHashBytes(sv.data(), len);
+					uint32_t s = h & mask;
+					while (occ[s])
+					{
+						if (tstr[s].hash == h && tstr[s].byte_len == len &&
+							(len == 0 || std::memcmp(blob.data() + tstr[s].byte_off, sv.data(), len) == 0))
+							break;
+						s = (s + 1u) & mask;
+					}
+					if (!occ[s])
+					{
+						occ[s] = 1;
+						const uint32_t boff = static_cast<uint32_t>(blob.size());
+						if (len > 0) blob.append(sv.data(), len);
+						tstr[s] = InConstSetBytesSlot{h, boff, len};
+						++cnt;
+					}
+				}
+			}
+			InConstSetHeader hdr{};
+			hdr.table_mask = mask;
+			hdr.table_cap = cap;
+			hdr.elem_count = cnt;
+			hdr.elem_kind = static_cast<uint8_t>(kind);
+			hdr.is_not_in = is_not_in ? 1 : 0;
+			hdr.has_null = has_null ? 1 : 0;
+			hdr.rtrim_spaces = rtrim_spaces ? 1 : 0;
+
+			out_off = prog.AppendConstBytes(&hdr, sizeof(hdr));
+			prog.AppendConstBytes(occ.data(), cap);
+			if (kind == InConstSetElemKind::INT64)
+				prog.AppendConstBytes(t64.data(), static_cast<uint32_t>(cap * sizeof(int64_t)));
+			else if (kind == InConstSetElemKind::INT128)
+				prog.AppendConstBytes(t128.data(), static_cast<uint32_t>(cap * sizeof(NumericWideInt)));
+			else
+			{
+				prog.AppendConstBytes(tstr.data(), static_cast<uint32_t>(cap * sizeof(InConstSetBytesSlot)));
+				if (!blob.empty())
+					prog.AppendConstBytes(blob.data(), static_cast<uint32_t>(blob.size()));
+			}
+			out_len = static_cast<uint32_t>(prog.const_bytes.size()) - out_off;
+		};
+
+		/* 5a. INT64 IN / NOT IN with and without has_null + NULL input rows (Execute & Select) */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 4;
+			EvalBatch batch{4, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			int64_t *lhs = arena.EnsureInt64Slot(0);
+			auto *lv = arena.EnsureValiditySlot(0);
+			lv->set_all_valid();
+			lhs[0] = 10; lhs[1] = 20; lhs[2] = 99; lv->set_null(3);
+
+			auto run_case = [&](bool is_not_in, bool has_null, uint8_t out_slot, uint16_t *sel_out) -> uint16_t {
+				ExprProgram p;
+				uint32_t off = 0, len = 0;
+				pack_in_set(p, kernels::InConstSetElemKind::INT64, is_not_in, has_null, false,
+							{10, 20, 30, 40}, {}, {}, off, len);
+				const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+					NativeKernelId::kInConstSet, "in_set", {LogicalType::Bigint()}, LogicalType::Boolean()));
+				SerializedExprStep s{};
+				s.kind = StepKind::CALL_SCALAR;
+				s.func_binding_idx = fid;
+				s.out = MakeStepOperand(out_slot, LogicalType::Boolean());
+				s.const_offset = off;
+				s.const_len = len;
+				std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Bigint())};
+				p.AppendStep(s, &args);
+				p.exprs.push_back(BoundExprDesc{0, 1, out_slot, 0, 0});
+				p.ResolveBindings();
+				ExprExecutor::Execute(ctx, batch, p);
+				return ExprExecutor::Select(ctx, batch, p, sel_out);
+			};
+
+			uint16_t sel[4]{};
+			assert(run_case(false, false, 1, sel) == 2 && sel[0] == 0 && sel[1] == 1);
+			assert(!SlotIsNull(arena, 1, 2) && arena.TryUInt8Slot(1)[2] == 0);
+			assert(SlotIsNull(arena, 1, 3));
+
+			assert(run_case(false, true, 2, sel) == 2 && sel[0] == 0 && sel[1] == 1);
+			assert(SlotIsNull(arena, 2, 2));
+			assert(SlotIsNull(arena, 2, 3));
+
+			assert(run_case(true, false, 3, sel) == 1 && sel[0] == 2);
+			assert(!SlotIsNull(arena, 3, 0) && arena.TryUInt8Slot(3)[0] == 0);
+			assert(SlotIsNull(arena, 3, 3));
+
+			assert(run_case(true, true, 4, sel) == 0);
+			assert(!SlotIsNull(arena, 4, 0) && arena.TryUInt8Slot(4)[0] == 0);
+			assert(SlotIsNull(arena, 4, 2));
+			assert(SlotIsNull(arena, 4, 3));
+		}
+
+		/* 5b. INT128 decimal IN against 64-bit DECIMAL input via DecimalWiden + special codes */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 4;
+			EvalBatch batch{4, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			int64_t *dec64 = arena.EnsureInt64Slot(0);
+			dec64[0] = 250; /* 2.50 */
+			dec64[1] = kDecimal64Infinity;
+			dec64[2] = kDecimal64NaN;
+			dec64[3] = 999;
+
+			LogicalType dec_lt = LogicalType::Decimal(10, 2);
+			ExprProgram p;
+			uint32_t off = 0, len = 0;
+			pack_in_set(p, kernels::InConstSetElemKind::INT128, false, false, false,
+						{}, {WideIntFromInt64(250), kDecimalInfinity, kDecimalNaN}, {}, off, len);
+			const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kInConstSet, "in_set", {dec_lt}, LogicalType::Boolean()));
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = fid;
+			s.out = MakeStepOperand(1, LogicalType::Boolean());
+			s.const_offset = off;
+			s.const_len = len;
+			std::vector<StepOperand> args{MakeStepOperand(0, dec_lt)};
+			p.AppendStep(s, &args);
+			p.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			p.ResolveBindings();
+			uint16_t sel[4]{};
+			assert(ExprExecutor::Select(ctx, batch, p, sel) == 3 && sel[0] == 0 && sel[1] == 1 && sel[2] == 2);
+		}
+
+		/* 5c. BYTES with rtrim_spaces = 1 (BPCHAR trailing spaces match) */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 3;
+			EvalBatch batch{3, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			EvalStringRef *sref = arena.EnsureStringSlot(0);
+			sref[0] = arena.StoreStringBytes("abc   ", 6);
+			sref[1] = arena.StoreStringBytes("  abc", 5);
+			sref[2] = arena.StoreStringBytes("xyz ", 4);
+
+			ExprProgram p;
+			uint32_t off = 0, len = 0;
+			pack_in_set(p, kernels::InConstSetElemKind::BYTES, false, false, true,
+						{}, {}, {"abc", "def"}, off, len);
+			const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kInConstSet, "in_set", {LogicalType::Varchar()}, LogicalType::Boolean()));
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = fid;
+			s.out = MakeStepOperand(1, LogicalType::Boolean());
+			s.const_offset = off;
+			s.const_len = len;
+			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+			p.AppendStep(s, &args);
+			p.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			p.ResolveBindings();
+			uint16_t sel[3]{};
+			assert(ExprExecutor::Select(ctx, batch, p, sel) == 1 && sel[0] == 0);
+		}
+	}
+}
+
+void
+TestExprCompilerEndToEnd()
+{
+	/* Verify pure-core ExprCompiler end-to-end: InferExprType, CompileExpr,
+	 * CompileFilterProgram (including kInConstSet, short-circuit CASE/COALESCE,
+	 * and pure-core text constant parsing for FLOAT/DECIMAL/DATE). */
+	auto make_col = [](size_t tbl, size_t col, LogicalType lt) {
+		return std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{tbl}, yaap::ProjectionIndex{col}},
+			"t",
+			"c",
+			lt);
+	};
+
+	std::vector<ExprInputColumn> inputs;
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{0}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}},
+		true,
+		true,
+		0,
+		PhysicalType::INT32,
+		LogicalType::Integer()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{1}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{1}},
+		true,
+		true,
+		1,
+		PhysicalType::INT32,
+		LogicalType::Date()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{10}, yaap::ProjectionIndex{2}},
+		yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{2}},
+		true,
+		true,
+		2,
+		PhysicalType::FLOAT64,
+		LogicalType::Double()});
+
+	/* 1. Synthesized arithmetic + transparent cast unwrap + InferExprType + CompileExpr */
+	{
+		auto col_i32 = make_col(10, 0, LogicalType::Integer());
+		auto cast_wrap = std::make_unique<yaap::BoundCastExpression>(
+			std::move(col_i32), LogicalType::Integer());
+		assert(UnwrapTransparentCastColumn(cast_wrap.get()) != nullptr);
+
+		auto c_add = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Integer(5, "5"));
+		auto add_expr = yaap::MakeBoundBinaryArith("+", std::move(cast_wrap), std::move(c_add));
+
+		LogicalType inferred = LogicalType::Invalid();
+		assert(InferExprType(add_expr.get(), inputs, inferred));
+		assert(inferred.id == LogicalTypeId::INTEGER);
+
+		ExprProgram prog;
+		uint8_t next_out = 3;
+		ExprCompileResult res{};
+		assert(CompileExpr(add_expr.get(), prog, next_out, inputs, nullptr, res));
+		assert(res.slot == 3 && res.phys == PhysicalType::INT32);
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		int32_t *c0 = arena.EnsureInt32Slot(0);
+		c0[0] = 10;
+		c0[1] = -2;
+		c0[2] = 0;
+		c0[3] = 99;
+		ExprExecutor::Execute(ctx, batch, prog);
+		const int32_t *out3 = arena.TryInt32Slot(3);
+		assert(out3 != nullptr);
+		assert(out3[0] == 15 && out3[1] == 3 && out3[2] == 5 && out3[3] == 104);
+	}
+
+	/* 2. CompileFilterProgram: >=4 element AND(<> const) -> kInConstSet + ISO DATE text constant + NaN */
+	{
+		std::vector<std::unique_ptr<yaap::Expression>> owned;
+		std::vector<yaap::Expression *> filters;
+
+		for (int v : {10, 20, 30, 40})
+		{
+			owned.push_back(yaap::MakeBoundComparison(
+				"<>",
+				make_col(10, 0, LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					std::to_string(v), false, LogicalType::Integer())));
+			filters.push_back(owned.back().get());
+		}
+		owned.push_back(yaap::MakeBoundComparison(
+			">=",
+			make_col(10, 1, LogicalType::Date()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				"2000-01-02", false, LogicalType::Date())));
+		filters.push_back(owned.back().get());
+
+		owned.push_back(yaap::MakeBoundComparison(
+			"<>",
+			make_col(10, 2, LogicalType::Double()),
+			std::make_unique<yaap::BoundConstantExpression>(
+				"NaN", false, LogicalType::Double())));
+		filters.push_back(owned.back().get());
+
+		ExprProgram filter_prog;
+		assert(CompileFilterProgram(filters, inputs, filter_prog));
+		bool saw_in_const_set = false;
+		for (const auto &fb : filter_prog.func_bindings)
+		{
+			if (fb.native_kernel_id == NativeKernelId::kInConstSet)
+				saw_in_const_set = true;
+		}
+		assert(saw_in_const_set);
+		filter_prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		int32_t *c0 = arena.EnsureInt32Slot(0);
+		int32_t *d1 = arena.EnsureInt32Slot(1);
+		double *f2 = arena.EnsureDoubleSlot(2);
+		/* row 0: 10 (filtered by NOT IN), 2000-01-05, 1.0 */
+		c0[0] = 10; d1[0] = 4; f2[0] = 1.0;
+		/* row 1: 15 (pass), 2000-01-01 (pg_date=0 < 1, fail), 2.0 */
+		c0[1] = 15; d1[1] = 0; f2[1] = 2.0;
+		/* row 2: 15 (pass), 2000-01-03 (pg_date=2 >= 1, pass), NaN (filtered by <> NaN) */
+		c0[2] = 15; d1[2] = 2; f2[2] = std::numeric_limits<double>::quiet_NaN();
+		/* row 3: 99 (pass), 2000-01-02 (pg_date=1 >= 1, pass), 3.5 (pass) */
+		c0[3] = 99; d1[3] = 1; f2[3] = 3.5;
+
+		uint16_t sel[4]{};
+		const uint16_t matched = ExprExecutor::Select(ctx, batch, filter_prog, sel);
+		assert(matched == 1 && sel[0] == 3);
+	}
+}
+
+void
+TestOptimizerExplicitStatsProvider()
+{
+	class MockStatsProvider final : public yaap::StatsProvider {
+	public:
+		mutable int populate_calls = 0;
+		mutable int sel_calls = 0;
+
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override
+		{
+			++populate_calls;
+			out_stats.cardinality = 4200;
+			out_stats.stats_initialized = true;
+			out_stats.table_name = get.table_name;
+			for (size_t i = 0; i < get.output_names.size(); ++i)
+			{
+				yaap::ColumnStats col{};
+				col.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+				col.base_cardinality = 4200;
+				col.base_table_index = get.table_index.index;
+				col.has_stats = true;
+				col.has_catalog_stats = true;
+				col.distinct.distinct_count = 100;
+				col.base_distinct_count = 100;
+				out_stats.column_distinct_count.push_back(col.distinct);
+				out_stats.column_names.push_back(get.output_names[i]);
+				out_stats.column_stats[yaap::MakeColumnBindingKey(col.binding)] = col;
+			}
+			return true;
+		}
+
+		double EstimateComparisonSelectivity(
+			const yaap::ColumnStats &,
+			const yaap::BoundConstantExpression *,
+			const std::string &) const override
+		{
+			++sel_calls;
+			return 0.10;
+		}
+
+		double EstimateCombinedSelectivity(
+			const yaap::ColumnStats &,
+			const std::vector<yaap::ColumnFilterConstraint> &) const override
+		{
+			return -1.0;
+		}
+	};
+
+	auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1001, "t");
+	get->estimated_cardinality = 10;
+	get->output_names = {"k"};
+	get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+	get->projected_columns = {yaap::ProjectionIndex{0}};
+
+	auto col = std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+		"t", "k", LogicalType::Integer());
+	auto rhs = std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Integer(5, "5"));
+	auto cmp = yaap::MakeBoundComparison("=", std::move(col), std::move(rhs));
+
+	auto filter = std::make_unique<yaap::LogicalFilter>();
+	filter->expressions.push_back(std::move(cmp));
+	filter->children.push_back(std::move(get));
+
+	MockStatsProvider mock;
+	assert(yaap::GetOptimizerStatsProvider() == nullptr);
+	yaap::LogicalOptimizer opt(&mock);
+	auto optimized = opt.Optimize(std::move(filter));
+	assert(optimized != nullptr);
+	assert(mock.populate_calls > 0);
+	assert(mock.sel_calls > 0);
+	assert(optimized->estimated_cardinality == 420);
+	assert(yaap::GetOptimizerStatsProvider() == nullptr);
+}
+
+void
+TestAggStateKernels()
+{
+	using yaap::core::agg_kernels::DecimalSumStateOps;
+	using yaap::core::agg_kernels::Int64MinMaxOps;
+	using yaap::core::agg_kernels::WelfordStddevStateOps;
+	using yaap::core::agg_kernels::Wide128MinMaxOps;
+
+	/* Int64MinMaxOps WithFlag */
+	alignas(8) uint8_t i64_min[Int64MinMaxOps::kWithFlagStateSize];
+	alignas(8) uint8_t i64_min2[Int64MinMaxOps::kWithFlagStateSize];
+	Int64MinMaxOps::InitWithFlag(i64_min);
+	Int64MinMaxOps::InitWithFlag(i64_min2);
+	int64_t out64 = 0;
+	assert(!Int64MinMaxOps::FinalizeWithFlag(i64_min, out64));
+	Int64MinMaxOps::UpdateWithFlag(i64_min, 10, false);
+	Int64MinMaxOps::UpdateWithFlag(i64_min, -5, false);
+	Int64MinMaxOps::UpdateWithFlag(i64_min2, -20, false);
+	Int64MinMaxOps::CombineWithFlag(i64_min, i64_min2, false);
+	assert(Int64MinMaxOps::FinalizeWithFlag(i64_min, out64) && out64 == -20);
+
+	/* Int64MinMaxOps Sentinel */
+	alignas(8) uint8_t sent_max[Int64MinMaxOps::kSentinelStateSize];
+	Int64MinMaxOps::InitSentinel(sent_max, true);
+	assert(!Int64MinMaxOps::FinalizeSentinel(sent_max, true, out64));
+	Int64MinMaxOps::UpdateSentinel(sent_max, -100, true);
+	Int64MinMaxOps::UpdateSentinel(sent_max, 50, true);
+	assert(Int64MinMaxOps::FinalizeSentinel(sent_max, true, out64) && out64 == 50);
+
+	/* Wide128MinMaxOps */
+	alignas(16) uint8_t w_state[Wide128MinMaxOps::kStateSize];
+	Wide128MinMaxOps::Init(w_state);
+	NumericWideInt w_out = 0;
+	assert(!Wide128MinMaxOps::Finalize(w_state, w_out));
+	Wide128MinMaxOps::Update(w_state, WideIntFromInt64(42), true);
+	Wide128MinMaxOps::Update(w_state, kDecimalInfinity, true);
+	assert(Wide128MinMaxOps::Finalize(w_state, w_out) && w_out == kDecimalInfinity);
+
+	/* DecimalSumStateOps finite + special rules */
+	alignas(16) uint8_t dec1[DecimalSumStateOps::kStateSize]{};
+	alignas(16) uint8_t dec2[DecimalSumStateOps::kStateSize]{};
+	bool has_val = false;
+	bool is_special = false;
+	NumericWideInt dec_out = 0;
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out) && !has_val);
+	DecimalSumStateOps::AddValue(dec1, WideIntFromInt64(100));
+	DecimalSumStateOps::AddValue(dec1, WideIntFromInt64(200));
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(300));
+	assert(DecimalSumStateOps::TryFinalizeAvg(dec1, 10000, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(1500000));
+
+	DecimalSumStateOps::AddValue(dec1, kDecimalInfinity);
+	DecimalSumStateOps::AddValue(dec2, kDecimalNegInfinity);
+	DecimalSumStateOps::Combine(dec1, dec2);
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+
+	/* WelfordStddevStateOps */
+	alignas(8) uint8_t sd1[WelfordStddevStateOps::kStateSize];
+	alignas(8) uint8_t sd2[WelfordStddevStateOps::kStateSize];
+	WelfordStddevStateOps::Init(sd1);
+	WelfordStddevStateOps::Init(sd2);
+	WelfordStddevStateOps::UpdateFinite(sd1, 10.0);
+	WelfordStddevStateOps::UpdateFinite(sd1, 20.0);
+	WelfordStddevStateOps::UpdateFinite(sd2, 30.0);
+	WelfordStddevStateOps::Combine(sd1, sd2);
+	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(10000));
+	WelfordStddevStateOps::MarkSpecial(sd1);
+	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+}
+
 }  // namespace
 
 int
@@ -3641,6 +4172,10 @@ main()
 	TestPhase1C_F3();
 	TestPhase1C_E1();
 	TestPhase1D_SimdSelectAndDispatch();
+	TestArchitectureReviewFixes();
+	TestExprCompilerEndToEnd();
+	TestOptimizerExplicitStatsProvider();
+	TestAggStateKernels();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

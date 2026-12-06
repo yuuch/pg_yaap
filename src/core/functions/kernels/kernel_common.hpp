@@ -317,10 +317,9 @@ DecimalNarrowTo64(NumericWideInt value)
 			default:                      return kDecimal64NaN;
 		}
 	}
-	if (YAAP_UNLIKELY(!WideIntFitsInt64(value) ||
-					  IsDecimalSpecial(static_cast<int64_t>(WideIntLow64(value)))))
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-							"numeric value out of range for 64-bit decimal");
+	if (YAAP_UNLIKELY(!DecimalFitsBank64(value)))
+		ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+						   "numeric value out of range for 64-bit decimal");
 	return static_cast<int64_t>(WideIntLow64(value));
 }
 

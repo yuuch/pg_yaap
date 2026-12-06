@@ -4,7 +4,7 @@
 
 ## 1. C++ Unit Tests (Meson)
 
-Defined in [`meson.build`](../meson.build):
+Defined in [`tests/meson.build`](../tests/meson.build):
 
 ```bash
 meson test -C build --print-errorlogs

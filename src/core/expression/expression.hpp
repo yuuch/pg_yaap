@@ -37,15 +37,55 @@ enum class ExpressionType {
 
 struct TableIndex {
 	size_t index = 0;
+
+	constexpr bool operator==(const TableIndex &other) const noexcept
+	{
+		return index == other.index;
+	}
+	constexpr bool operator!=(const TableIndex &other) const noexcept
+	{
+		return index != other.index;
+	}
 };
 
 struct ProjectionIndex {
 	size_t index = 0;
+
+	constexpr bool operator==(const ProjectionIndex &other) const noexcept
+	{
+		return index == other.index;
+	}
+	constexpr bool operator!=(const ProjectionIndex &other) const noexcept
+	{
+		return index != other.index;
+	}
 };
 
 struct ColumnBinding {
+	static constexpr size_t kInvalidIndex = SIZE_MAX;
+
 	TableIndex table_index;
 	ProjectionIndex column_index;
+
+	static constexpr ColumnBinding Invalid() noexcept
+	{
+		return ColumnBinding{TableIndex{kInvalidIndex}, ProjectionIndex{kInvalidIndex}};
+	}
+
+	constexpr bool IsValid() const noexcept
+	{
+		return table_index.index != kInvalidIndex && column_index.index != kInvalidIndex;
+	}
+
+	constexpr bool operator==(const ColumnBinding &other) const noexcept
+	{
+		return table_index == other.table_index && column_index == other.column_index;
+	}
+
+	constexpr bool operator!=(const ColumnBinding &other) const noexcept
+	{
+		return !(*this == other);
+	}
 };
 
 struct ColumnTypeInfo {

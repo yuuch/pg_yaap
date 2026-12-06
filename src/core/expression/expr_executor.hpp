@@ -52,6 +52,8 @@ enum class StepKind : uint8_t {
 	MASK_CASE_COMMIT_BRANCH = 14,
 	MASK_CASE_END = 15,
 	MASK_COALESCE_COMMIT = 16,
+	MASK_BOOL_BEGIN = 17,
+	MASK_BOOL_STEP = 18,
 };
 
 struct SerializedFunctionBinding {

@@ -5,7 +5,7 @@ extern "C" {
 #include "storage/proc.h"
 #include "storage/procarray.h"
 }
-#include "parallel/pipeline/dsm_task_queue.hpp"
+#include "runtime/dsm_task_queue.hpp"
 #include <cassert>
 #include <cstdlib>
 #include <sys/mman.h>

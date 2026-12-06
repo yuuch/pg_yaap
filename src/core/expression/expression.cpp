@@ -105,10 +105,13 @@ HashLogicalType(uint64_t &h, const core::LogicalType &t) noexcept
 {
 	HashMix(h, static_cast<uint64_t>(t.id));
 	HashMix(h, static_cast<uint64_t>(t.physical_type));
+	HashMix(h, static_cast<uint64_t>(t.capabilities));
 	HashMix(h, static_cast<uint64_t>(t.precision));
 	HashMix(h, static_cast<uint64_t>(static_cast<uint8_t>(t.scale)));
+	HashMix(h, static_cast<uint64_t>(t.flags));
 	HashMix(h, static_cast<uint64_t>(t.fixed_byte_len));
 	HashMix(h, static_cast<uint64_t>(t.ext_handle));
+	HashMix(h, static_cast<uint64_t>(t.collation_tag));
 }
 
 inline uint64_t
@@ -132,13 +135,20 @@ HashBoundFunction(const core::BoundFunction &bf) noexcept
 inline bool
 BoundFunctionsEqual(const core::BoundFunction &a, const core::BoundFunction &b) noexcept
 {
-	return a.provider == b.provider &&
-		   a.native_kernel_id == b.native_kernel_id &&
-		   a.kernel_hash == b.kernel_hash &&
-		   a.bind_data == b.bind_data &&
-		   a.signature.return_type == b.signature.return_type &&
-		   a.signature.arg_types == b.signature.arg_types &&
-		   a.host_payload == b.host_payload;
+	if (a.provider != b.provider ||
+		a.native_kernel_id != b.native_kernel_id ||
+		a.kernel_hash != b.kernel_hash ||
+		a.bind_data != b.bind_data ||
+		!a.signature.return_type.ExactEquals(b.signature.return_type) ||
+		a.signature.arg_types.size() != b.signature.arg_types.size() ||
+		a.host_payload != b.host_payload)
+		return false;
+	for (size_t i = 0; i < a.signature.arg_types.size(); ++i)
+	{
+		if (!a.signature.arg_types[i].ExactEquals(b.signature.arg_types[i]))
+			return false;
+	}
+	return true;
 }
 
 }  // namespace
@@ -157,7 +167,7 @@ BoundColumnRefExpression::Equals(const Expression &other) const
 	const auto &o = static_cast<const BoundColumnRefExpression &>(other);
 	return binding.table_index.index == o.binding.table_index.index &&
 		   binding.column_index.index == o.binding.column_index.index &&
-		   return_type == o.return_type;
+		   return_type.ExactEquals(o.return_type);
 }
 
 uint64_t
@@ -183,7 +193,9 @@ BoundConstantExpression::Equals(const Expression &other) const
 	if (other.type != ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto &o = static_cast<const BoundConstantExpression &>(other);
-	return val.Equals(o.val);
+	return return_type.ExactEquals(o.return_type) &&
+		   val.type().ExactEquals(o.val.type()) &&
+		   val.Equals(o.val);
 }
 
 uint64_t
@@ -191,6 +203,8 @@ BoundConstantExpression::Hash() const
 {
 	uint64_t h = 14695981039346656037ULL;
 	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_CONSTANT));
+	HashLogicalType(h, return_type);
+	HashLogicalType(h, val.type());
 	HashMix(h, val.Hash());
 	return h;
 }
@@ -213,7 +227,7 @@ BoundFunctionExpression::Equals(const Expression &other) const
 	const auto &o = static_cast<const BoundFunctionExpression &>(other);
 	if (function_name != o.function_name ||
 		winref != o.winref ||
-		return_type != o.return_type ||
+		!return_type.ExactEquals(o.return_type) ||
 		!BoundFunctionsEqual(bound_fn, o.bound_fn) ||
 		children.size() != o.children.size())
 		return false;
@@ -261,7 +275,7 @@ BoundAggregateExpression::Equals(const Expression &other) const
 	if (function_name != o.function_name ||
 		!bound_agg.Equals(o.bound_agg) ||
 		is_distinct != o.is_distinct ||
-		return_type != o.return_type ||
+		!return_type.ExactEquals(o.return_type) ||
 		children.size() != o.children.size())
 		return false;
 	for (size_t i = 0; i < children.size(); ++i)
@@ -307,7 +321,7 @@ BoundConjunctionExpression::Equals(const Expression &other) const
 		return false;
 	const auto &o = static_cast<const BoundConjunctionExpression &>(other);
 	if (conjunction_kind != o.conjunction_kind ||
-		return_type != o.return_type ||
+		!return_type.ExactEquals(o.return_type) ||
 		children.size() != o.children.size())
 		return false;
 	for (size_t i = 0; i < children.size(); ++i)
@@ -355,7 +369,7 @@ BoundCaseExpression::Equals(const Expression &other) const
 	if (other.type != ExpressionType::BOUND_CASE)
 		return false;
 	const auto &o = static_cast<const BoundCaseExpression &>(other);
-	if (return_type != o.return_type || case_checks.size() != o.case_checks.size())
+	if (!return_type.ExactEquals(o.return_type) || case_checks.size() != o.case_checks.size())
 		return false;
 	for (size_t i = 0; i < case_checks.size(); ++i)
 	{
@@ -408,7 +422,7 @@ BoundCastExpression::Equals(const Expression &other) const
 	if (other.type != ExpressionType::BOUND_CAST)
 		return false;
 	const auto &o = static_cast<const BoundCastExpression &>(other);
-	if (return_type != o.return_type ||
+	if (!return_type.ExactEquals(o.return_type) ||
 		try_cast != o.try_cast ||
 		!BoundFunctionsEqual(bound_fn, o.bound_fn))
 		return false;
@@ -486,6 +500,13 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 		!(lhs_type.IsSingleByteChar() && rhs_type.IsSingleByteChar()))
 	{
 		common = lhs_type.IsSingleByteChar() ? rhs_type : lhs_type;
+		const uint8_t eff_caps = lhs_type.capabilities & rhs_type.capabilities;
+		common.capabilities = eff_caps;
+		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
+							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
+		if (eq_ne ? ((eff_caps & core::kCapByteHashEq) == 0)
+				  : ((eff_caps & core::kCapByteOrderable) == 0))
+			return false;
 		if (lhs_type.IsSingleByteChar())
 		{
 			out.lhs_cast_kernel = core::NativeKernelId::kChar1ByteToStr;
@@ -496,8 +517,6 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 			out.rhs_cast_kernel = core::NativeKernelId::kChar1ByteToStr;
 			out.rhs_cast_type = common;
 		}
-		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
-							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
 		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
 	}
 	else if (common.id == core::LogicalTypeId::BOOLEAN || common.IsSingleByteChar())
@@ -571,8 +590,15 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 	}
 	else if (common.IsStringLike())
 	{
+		uint8_t eff_caps = common.capabilities;
+		if (lhs_type.IsStringLike()) eff_caps &= lhs_type.capabilities;
+		if (rhs_type.IsStringLike()) eff_caps &= rhs_type.capabilities;
+		common.capabilities = eff_caps;
 		const bool eq_ne = (kind == core::CmpKind::EQ || kind == core::CmpKind::NE ||
 							kind == core::CmpKind::IS_DISTINCT || kind == core::CmpKind::IS_NOT_DISTINCT);
+		if (eq_ne ? ((eff_caps & core::kCapByteHashEq) == 0)
+				  : ((eff_caps & core::kCapByteOrderable) == 0))
+			return false;
 		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
 	}
 	else if (common.id == core::LogicalTypeId::UUID ||

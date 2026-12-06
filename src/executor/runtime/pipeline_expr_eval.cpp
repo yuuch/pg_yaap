@@ -1,0 +1,266 @@
+#include "runtime/pipeline_expr_eval.hpp"
+
+extern "C" {
+#include "postgres.h"
+#include "utils/elog.h"
+#include "utils/memutils.h"
+}
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+
+namespace pg_yaap {
+namespace pipeline {
+
+namespace {
+
+using yaap::core::CoreErrorCode;
+using yaap::core::CoreEvalError;
+using yaap::core::EvalBatch;
+using yaap::core::EvalBatchArena;
+using yaap::core::EvalCtx;
+using yaap::core::ExprExecutor;
+
+static EvalBatch
+MakeEvalBatch(PipelineChunk &chunk, EvalBatchArena &arena) noexcept
+{
+	EvalBatch batch;
+	batch.physical_count = chunk.count;
+	batch.has_selection = chunk.has_selection;
+	batch.sel_rows = chunk.has_selection ? chunk.sel.row_ids : nullptr;
+	batch.sel_count = chunk.sel.count;
+	batch.arena = &arena;
+	return batch;
+}
+
+static EvalCtx
+MakeEvalCtx(ExecCtx &ctx, const PipelineChunk &chunk, ExprEvalScratchState &scratch) noexcept
+{
+	EvalCtx eval_ctx;
+	eval_ctx.host_scratch_context = scratch.scratch_mcxt;
+	eval_ctx.host_exec_state = ctx.control;
+	eval_ctx.mask_frame_pool = &scratch.bank.mask_frame_pool;
+	eval_ctx.active_rows_override = nullptr;
+	eval_ctx.active_count_override = 0;
+	eval_ctx.partial_selection = chunk.has_selection;
+	return eval_ctx;
+}
+
+}  /* namespace */
+
+int
+SqlStateForCoreError(CoreErrorCode code) noexcept
+{
+	switch (code)
+	{
+		case CoreErrorCode::DIVISION_BY_ZERO:
+			return ERRCODE_DIVISION_BY_ZERO;
+		case CoreErrorCode::NUMERIC_OUT_OF_RANGE:
+			return ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
+		case CoreErrorCode::INVALID_TEXT_REPRESENTATION:
+			return ERRCODE_INVALID_TEXT_REPRESENTATION;
+		case CoreErrorCode::INTERNAL:
+		default:
+			return ERRCODE_INTERNAL_ERROR;
+	}
+}
+
+ExprEvalScratchState::~ExprEvalScratchState()
+{
+	Destroy();
+}
+
+void
+ExprEvalScratchState::ResetScratchEphemeralState() noexcept
+{
+	bank.ResetEphemeralState();
+}
+
+void
+ExprEvalScratchState::Destroy() noexcept
+{
+	local_program.ClearResolvedBindings();
+	/* When buf_mcxt is active, bank does not own buffers (owns_buffers = false),
+	 * so resetting bank metadata first and deleting buf_mcxt frees all slabs cleanly. */
+	bank.Destroy();
+	if (buf_mcxt != nullptr)
+	{
+		MemoryContextDelete(buf_mcxt);
+		buf_mcxt = nullptr;
+	}
+	if (scratch_mcxt != nullptr)
+	{
+		MemoryContextDelete(scratch_mcxt);
+		scratch_mcxt = nullptr;
+	}
+	initialized = false;
+}
+
+void
+ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProgram &program)
+{
+	Destroy();
+	if (parent_mcxt != nullptr)
+	{
+		scratch_mcxt = AllocSetContextCreate(
+			parent_mcxt, "YAAP expr scratch", ALLOCSET_DEFAULT_SIZES);
+		buf_mcxt = AllocSetContextCreate(
+			parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
+	}
+	bank.Init(&PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr));
+	local_program.exprs = program.exprs;
+	local_program.steps = program.steps;
+	local_program.extra_args = program.extra_args;
+	local_program.const_bytes = program.const_bytes;
+	local_program.func_bindings = program.func_bindings;
+	local_program.host_func_blob = program.host_func_blob;
+
+	bool ok = true;
+	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
+	int host_sqlstate = 0;
+	char err_buf[512];
+	err_buf[0] = '\0';
+	try
+	{
+		local_program.ResolveBindings(nullptr, buf_mcxt);
+		initialized = true;
+	}
+	catch (const CoreEvalError &e)
+	{
+		ok = false;
+		err_code = e.code();
+		host_sqlstate = e.host_sqlstate();
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "expr binding failed");
+	}
+	catch (const std::exception &e)
+	{
+		ok = false;
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "expr init failed");
+	}
+	if (!ok)
+	{
+		Destroy();
+		ereport(ERROR,
+				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
+				 errmsg("pg_yaap: %s", err_buf)));
+	}
+}
+
+void
+EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState &scratch)
+{
+	if (chunk.logical_count() == 0)
+		return;
+	if (!scratch.initialized)
+		elog(ERROR, "pg_yaap: ExprProgram executed before state initialization");
+
+	EvalBatchArena arena(chunk, &scratch.bank);
+	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
+	EvalBatch batch = MakeEvalBatch(chunk, arena);
+
+	bool ok = true;
+	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
+	int host_sqlstate = 0;
+	char err_buf[512];
+	err_buf[0] = '\0';
+	try
+	{
+		const auto &prog = scratch.local_program;
+		for (const auto &expr : prog.exprs)
+		{
+			if (static_cast<size_t>(expr.first_step_idx) + static_cast<size_t>(expr.n_steps) >
+				prog.steps.size())
+			{
+				throw CoreEvalError(CoreErrorCode::INTERNAL,
+									"projection step range exceeds program step tape");
+			}
+			scratch.ResetScratchEphemeralState();
+			if (expr.n_steps == 0)
+				continue;
+			ExprExecutor::ExecuteRange(
+				eval_ctx, batch, prog, expr.first_step_idx, expr.n_steps);
+		}
+		scratch.ResetScratchEphemeralState();
+	}
+	catch (const CoreEvalError &e)
+	{
+		ok = false;
+		err_code = e.code();
+		host_sqlstate = e.host_sqlstate();
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "expression evaluation failed");
+	}
+	catch (const std::exception &e)
+	{
+		ok = false;
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "expression evaluation exception");
+	}
+	if (!ok)
+	{
+		ereport(ERROR,
+				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
+				 errmsg("%s", err_buf)));
+	}
+
+	if (chunk.has_any_dictionary())
+		chunk.materialize_dictionaries();
+	if (chunk.has_any_constant())
+		chunk.materialize_constants();
+}
+
+uint16_t
+EvalExprProgramSelect(ExecCtx &ctx,
+					  PipelineChunk &chunk,
+					  ExprEvalScratchState &scratch,
+					  uint16_t *out_rows)
+{
+	if (chunk.logical_count() == 0 || out_rows == nullptr)
+		return 0;
+	if (!scratch.initialized)
+		elog(ERROR, "pg_yaap: ExprProgram selected before state initialization");
+
+	EvalBatchArena arena(chunk, &scratch.bank);
+	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
+	EvalBatch batch = MakeEvalBatch(chunk, arena);
+
+	uint16_t out_count = 0;
+	bool ok = true;
+	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
+	int host_sqlstate = 0;
+	char err_buf[512];
+	err_buf[0] = '\0';
+	try
+	{
+		scratch.ResetScratchEphemeralState();
+		out_count = ExprExecutor::Select(eval_ctx, batch, scratch.local_program, out_rows);
+	}
+	catch (const CoreEvalError &e)
+	{
+		ok = false;
+		err_code = e.code();
+		host_sqlstate = e.host_sqlstate();
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "filter selection evaluation failed");
+	}
+	catch (const std::exception &e)
+	{
+		ok = false;
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "filter selection evaluation exception");
+	}
+	if (!ok)
+	{
+		ereport(ERROR,
+				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
+				 errmsg("%s", err_buf)));
+	}
+	return out_count;
+}
+
+}  /* namespace pipeline */
+}  /* namespace pg_yaap */

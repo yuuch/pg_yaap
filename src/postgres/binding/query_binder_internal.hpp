@@ -1,0 +1,164 @@
+#pragma once
+
+extern "C" {
+#include "postgres.h"
+#include "access/htup_details.h"
+#include "access/relation.h"
+#include "catalog/pg_aggregate.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_operator.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
+#include "mb/pg_wchar.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "nodes/parsenodes.h"
+#include "nodes/primnodes.h"
+#include "nodes/value.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/plancat.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/numeric.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
+#include "utils/typcache.h"
+#include "utils/uuid.h"
+#include "varatt.h"
+}
+
+#include "postgres/binding/query_binder.hpp"
+#include "postgres/compat/pg_compat.h"
+#include "postgres/functions/function_binder.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_numeric_layout.h"
+#include "postgres/types/type_binder.hpp"
+#include "functions/function_registry.hpp"
+#include "types/decimal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace yaap::postgres {
+
+using yaap::core::BoundFunction;
+using yaap::core::CmpKind;
+using yaap::core::FunctionRegistry;
+using yaap::core::LogicalType;
+using yaap::core::LogicalTypeId;
+using yaap::core::NativeKernelId;
+using yaap::core::PhysicalType;
+using yaap::core::TypeRegistry;
+
+
+namespace binder_detail {
+
+inline std::string
+LookupProcNameStr(Oid fn_oid)
+{
+	char *nm = get_func_name(fn_oid);
+	if (nm == nullptr)
+		return "";
+	std::string out(nm);
+	pfree(nm);
+	return out;
+}
+
+
+inline bool
+IsExecutorSupportedWindowKind(yaap::WindowFunctionKind k) noexcept
+{
+	switch (k)
+	{
+		case yaap::WindowFunctionKind::ROW_NUMBER:
+		case yaap::WindowFunctionKind::RANK:
+		case yaap::WindowFunctionKind::DENSE_RANK:
+		case yaap::WindowFunctionKind::LAG:
+		case yaap::WindowFunctionKind::LEAD:
+		case yaap::WindowFunctionKind::SUM:
+		case yaap::WindowFunctionKind::COUNT:
+		case yaap::WindowFunctionKind::COUNT_STAR:
+		case yaap::WindowFunctionKind::AVG:
+		case yaap::WindowFunctionKind::MIN:
+		case yaap::WindowFunctionKind::MAX:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+inline std::unique_ptr<yaap::BoundConstantExpression>
+MakeTypedBoolConst(bool val)
+{
+	return std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Boolean(val, val ? "true" : "false"));
+}
+
+
+inline std::unique_ptr<yaap::BoundConstantExpression>
+MakeTypedInt32Const(int32_t val)
+{
+	return std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Integer(val));
+}
+
+
+inline std::unique_ptr<yaap::BoundFunctionExpression>
+MakeNullCheckExpr(bool invert, std::unique_ptr<yaap::Expression> arg)
+{
+	const NativeKernelId kid = invert ? NativeKernelId::kIsNotNull : NativeKernelId::kIsNull;
+	const char *nm = invert ? "is_not_null" : "is_null";
+	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, nm, {arg->return_type}, LogicalType::Boolean());
+	auto fn = std::make_unique<yaap::BoundFunctionExpression>(nm, std::move(bf), LogicalType::Boolean());
+	fn->children.push_back(std::move(arg));
+	return fn;
+}
+
+
+inline std::unique_ptr<yaap::BoundFunctionExpression>
+MakeBoolNotExpr(std::unique_ptr<yaap::Expression> arg)
+{
+	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		NativeKernelId::kBoolNot, "bool_not", {LogicalType::Boolean()}, LogicalType::Boolean());
+	auto fn = std::make_unique<yaap::BoundFunctionExpression>("bool_not", std::move(bf), LogicalType::Boolean());
+	fn->children.push_back(std::move(arg));
+	return fn;
+}
+
+
+std::string ExpressionSemanticKey(yaap::Expression *expression);
+std::string DerivedColumnName(yaap::Expression *expression, size_t index);
+LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
+                                    const LogicalType &pg_bound_ret,
+                                    const std::vector<std::unique_ptr<yaap::Expression>> &args);
+bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
+                                     std::unique_ptr<yaap::LogicalOperator> &input,
+                                     QueryBinder &binder);
+std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
+    yaap::LogicalOperator *input,
+    std::unique_ptr<yaap::Expression> expression);
+
+}  // namespace binder_detail
+
+}  // namespace yaap::postgres

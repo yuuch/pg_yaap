@@ -153,18 +153,7 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 
 namespace {
 
-static constexpr uint16_t kMaxChunkRows = 2048;
-
-struct MaskFrame {
-	uint16_t remaining[kMaxChunkRows];
-	uint16_t taken[kMaxChunkRows];
-	uint16_t remaining_count = 0;
-	uint16_t taken_count = 0;
-	const uint16_t *parent_override = nullptr;
-	uint16_t parent_count = 0;
-	bool parent_partial = false;
-	uint8_t out_slot = 0;
-};
+static constexpr uint16_t kMaxChunkRows = kMaxMaskChunkRows;
 
 static inline void
 EmitNullConstant(EvalBatchArena &arena, const StepOperand &out)
@@ -230,7 +219,7 @@ NarrowCopyToInt64(const StepOperand &src, NumericWideInt w)
 	const int64_t low = static_cast<int64_t>(WideIntLow64(w));
 	if (src.type.id != LogicalTypeId::DECIMAL)
 		return low;
-	if (WideIntFitsInt64(w) && !IsDecimalSpecial(low))
+	if (DecimalFitsBank64(w))
 		return low;
 	return NarrowCopyToInt64Slow(w);
 }
@@ -965,10 +954,18 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		return;
 
 	ctx.decimal_special_seen = decimal_special::Seen();
+	SelectionCtxGuard sel_guard(ctx);
 	EvalBatchArena &arena = *batch.arena;
-	std::vector<std::unique_ptr<MaskFrame>> mask_frames;
+	MaskFramePool local_mask_pool;
+	MaskFramePool *pool = (ctx.mask_frame_pool != nullptr) ? ctx.mask_frame_pool : &local_mask_pool;
+	const size_t base_mask_depth = pool->depth;
+	struct MaskFrameDepthGuard {
+		MaskFramePool *p;
+		size_t d;
+		~MaskFrameDepthGuard() noexcept { p->ResetDepth(d); }
+	} mask_depth_guard{pool, base_mask_depth};
 	auto active_frame = [&]() -> MaskFrame * {
-		return mask_frames.empty() ? nullptr : mask_frames.back().get();
+		return pool->Top(base_mask_depth);
 	};
 	constexpr uint8_t kCoreScratchSlotBase = 192;
 	auto can_emit_const_slot = [&](uint8_t slot) noexcept -> bool {
@@ -976,9 +973,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			return true;
 		if (slot < kCoreScratchSlotBase)
 			return false;
-		for (const auto &f : mask_frames)
+		for (size_t fi = base_mask_depth; fi < pool->depth; ++fi)
 		{
-			if (f->out_slot == slot)
+			if (pool->frames[fi]->out_slot == slot)
 				return false;
 		}
 		return true;
@@ -1195,8 +1192,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::MASK_CASE_BEGIN:
 			{
-				mask_frames.emplace_back(new MaskFrame);
-				MaskFrame *frame = mask_frames.back().get();
+				MaskFrame *frame = pool->Push();
 				frame->parent_override = ctx.active_rows_override;
 				frame->parent_count = ctx.active_count_override;
 				frame->parent_partial = ctx.partial_selection;
@@ -1374,7 +1370,122 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				ctx.active_rows_override = fp->parent_override;
 				ctx.active_count_override = fp->parent_count;
 				ctx.partial_selection = fp->parent_partial;
-				mask_frames.pop_back();
+				pool->Pop(base_mask_depth);
+				break;
+			}
+
+			case StepKind::MASK_BOOL_BEGIN:
+			{
+				const bool is_or = (step.imm_u64 != 0);
+				const uint8_t init_val = is_or ? uint8_t{0} : uint8_t{1};
+				MaskFrame *frame = pool->Push();
+				frame->parent_override = ctx.active_rows_override;
+				frame->parent_count = ctx.active_count_override;
+				frame->parent_partial = ctx.partial_selection;
+				frame->out_slot = step.out.slot;
+				frame->taken_count = 0;
+
+				arena.ClearConstant(step.out.slot);
+				uint8_t *dst = arena.EnsureUInt8Slot(step.out.slot);
+				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+
+				if (batch.IsDenseFlat(ctx))
+				{
+					const uint16_t n = batch.physical_count;
+					for (uint16_t i = 0; i < n; ++i)
+						frame->remaining[i] = i;
+					if (n > 0)
+						std::memset(dst, init_val, n);
+					frame->remaining_count = n;
+					out_v->set_all_valid(n);
+				}
+				else
+				{
+					uint16_t rem = 0;
+					batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+						frame->remaining[rem++] = row;
+						dst[row] = init_val;
+						out_v->set_valid(row);
+					});
+					frame->remaining_count = rem;
+				}
+
+				ctx.active_rows_override = frame->remaining;
+				ctx.active_count_override = frame->remaining_count;
+				ctx.partial_selection = true;
+				break;
+			}
+
+			case StepKind::MASK_BOOL_STEP:
+			{
+				MaskFrame *fp = active_frame();
+				if (fp == nullptr)
+					throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP without MASK_BOOL_BEGIN");
+				MaskFrame &frame = *fp;
+				const bool is_or = (step.out.flags != 0);
+				const StepOperand &cand_op = program.GetArg(step, 0);
+				uint8_t *dst = arena.EnsureUInt8Slot(step.out.slot);
+				EvalValidityMask *dst_v = arena.EnsureValiditySlot(step.out.slot);
+
+				if (arena.IsConstant(cand_op.slot))
+				{
+					if (arena.ConstantIsNull(cand_op.slot))
+					{
+						for (uint16_t i = 0; i < frame.remaining_count; ++i)
+							dst_v->set_null(frame.remaining[i]);
+					}
+					else
+					{
+						const bool b = ReadConstantSlotAsBool(arena, cand_op.slot);
+						if (is_or ? b : !b)
+						{
+							const uint8_t done_val = is_or ? uint8_t{1} : uint8_t{0};
+							for (uint16_t i = 0; i < frame.remaining_count; ++i)
+							{
+								const uint16_t row = frame.remaining[i];
+								dst[row] = done_val;
+								dst_v->set_valid(row);
+							}
+							frame.remaining_count = 0;
+						}
+					}
+				}
+				else
+				{
+					if (arena.HasDictionary(cand_op.slot))
+						arena.MaterializeDictionary(cand_op.slot);
+					const EvalValidityMask *c_v = arena.TryValiditySlot(cand_op.slot);
+					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
+					const uint8_t *c_vals = arena.TryUInt8Slot(cand_op.slot);
+					if (c_vals == nullptr)
+						throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP requires UINT8 operand");
+					const uint8_t done_val = is_or ? uint8_t{1} : uint8_t{0};
+					uint16_t new_rem = 0;
+					for (uint16_t i = 0; i < frame.remaining_count; ++i)
+					{
+						const uint16_t row = frame.remaining[i];
+						if (!c_all_valid && c_v->row_is_null(row))
+						{
+							dst_v->set_null(row);
+							frame.remaining[new_rem++] = row;
+						}
+						else if (is_or ? (c_vals[row] != 0) : (c_vals[row] == 0))
+						{
+							dst[row] = done_val;
+							dst_v->set_valid(row);
+						}
+						else
+						{
+							frame.remaining[new_rem++] = row;
+						}
+					}
+					frame.remaining_count = new_rem;
+				}
+
+				ctx.active_rows_override = frame.remaining;
+				ctx.active_count_override = frame.remaining_count;
+				if (frame.remaining_count == 0 && step.imm_u64 > 0)
+					idx = static_cast<uint16_t>(idx + static_cast<uint16_t>(step.imm_u64));
 				break;
 			}
 		}
