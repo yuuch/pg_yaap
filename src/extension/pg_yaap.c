@@ -1030,6 +1030,102 @@ pg_yaap_ExplainOneQuery(Query *query,
 		standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 }
 
+/*
+ * pg_yaap_flatten_subquery_permissions
+ *
+ * PostgreSQL's planner copies the rangetable entries and RTEPermissionInfos of
+ * every query level (derived tables, CTE bodies, set-operation arms, expanded
+ * views, SubLink subqueries) into PlannedStmt->rtable / ->permInfos, and the
+ * executor checks that flat list once (setrefs.c, add_rte_to_flat_rtable).
+ * The optimizer-only PlannedStmt built here only carried the top-level query's
+ * entries, so relations referenced from a lower query level were executed
+ * without any privilege check: `SELECT * FROM (SELECT * FROM t) s`, a CTE, a
+ * UNION arm or a security_invoker view let a user read tables it holds no
+ * SELECT privilege on.
+ *
+ * Append copies of the lower-level entries.  Top-level RTE indexes are kept, so
+ * every varno that references the top-level rtable stays valid.
+ */
+typedef struct YaapPermissionFlattenContext
+{
+	List	  **rtable;			/* PlannedStmt->rtable being extended */
+	List	  **permInfos;		/* PlannedStmt->permInfos being extended */
+	List	   *current_rteperminfos;	/* rteperminfos of the query level being walked */
+	int			query_level;	/* 1 = top-level query */
+} YaapPermissionFlattenContext;
+
+static bool
+pg_yaap_flatten_permissions_walker(Node *node, void *context)
+{
+	YaapPermissionFlattenContext *ctx = (YaapPermissionFlattenContext *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+		List	   *saved_rteperminfos = ctx->current_rteperminfos;
+		int			saved_level = ctx->query_level;
+		bool		stop;
+
+		ctx->current_rteperminfos = query->rteperminfos;
+		ctx->query_level++;
+		stop = query_tree_walker(query, pg_yaap_flatten_permissions_walker, context,
+								 QTW_EXAMINE_RTES_BEFORE);
+		ctx->current_rteperminfos = saved_rteperminfos;
+		ctx->query_level = saved_level;
+		return stop;
+	}
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		if (ctx->query_level > 1 &&
+			rte->perminfoindex > 0 &&
+			rte->perminfoindex <= list_length(ctx->current_rteperminfos))
+		{
+			RTEPermissionInfo *perminfo = list_nth_node(RTEPermissionInfo,
+														ctx->current_rteperminfos,
+														rte->perminfoindex - 1);
+			RangeTblEntry  *flat_rte = copyObject(rte);
+			RTEPermissionInfo *flat_perminfo = copyObject(perminfo);
+
+			/* Only the permission check reads the appended entries: drop the
+			 * sub-structure so the plan does not carry a second copy of every
+			 * subquery (same as PostgreSQL's flat rangetable). */
+			flat_rte->subquery = NULL;
+			flat_rte->joinaliasvars = NIL;
+			flat_rte->joinleftcols = NIL;
+			flat_rte->joinrightcols = NIL;
+			flat_rte->join_using_alias = NULL;
+			flat_rte->functions = NIL;
+			flat_rte->tablefunc = NULL;
+			flat_rte->values_lists = NIL;
+			flat_rte->coltypes = NIL;
+			flat_rte->coltypmods = NIL;
+			flat_rte->colcollations = NIL;
+			flat_rte->securityQuals = NIL;
+			*ctx->rtable = lappend(*ctx->rtable, flat_rte);
+			flat_rte->perminfoindex = list_length(*ctx->permInfos) + 1;
+			*ctx->permInfos = lappend(*ctx->permInfos, flat_perminfo);
+		}
+		return false;
+	}
+	return expression_tree_walker(node, pg_yaap_flatten_permissions_walker, context);
+}
+
+static void
+pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
+{
+	YaapPermissionFlattenContext ctx;
+
+	ctx.rtable = &result->rtable;
+	ctx.permInfos = &result->permInfos;
+	ctx.current_rteperminfos = NIL;
+	ctx.query_level = 0;
+	pg_yaap_flatten_permissions_walker((Node *) parse, &ctx);
+}
+
 static PlannedStmt *
 pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 {
@@ -1094,6 +1190,7 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->rtable = copyObject(parse->rtable);
 	result->unprunableRelids = NULL;
 	result->permInfos = copyObject(parse->rteperminfos);
+	pg_yaap_flatten_subquery_permissions(parse, result);
 	result->resultRelations = NIL;
 	result->appendRelations = NIL;
 	result->subplans = NIL;
@@ -1374,9 +1471,9 @@ pg_yaap_ExecutorEnd(QueryDesc *queryDesc)
 		return;
 	}
 
+	pg_yaap_unregister_state(queryDesc);
 	if (state != NULL)
 		pg_yaap_close_query_state(state);
-	pg_yaap_unregister_state(queryDesc);
 
 	if (prev_ExecutorEnd)
 		prev_ExecutorEnd(queryDesc);

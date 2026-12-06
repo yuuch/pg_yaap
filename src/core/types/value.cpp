@@ -131,7 +131,8 @@ Value::Decimal(int64_t scaled, uint8_t precision, int8_t scale, std::string text
 	v.type_ = LogicalType::Decimal(precision, scale);
 	v.is_null_ = false;
 	v.SetInt64(scaled);
-	v.text_ = text.empty() ? FormatWideIntDecimal(WideIntFromInt64(scaled), scale) : std::move(text);
+	/* DecimalWiden keeps the meaning of the 64-bit codes of -Infinity / Infinity / NaN. */
+	v.text_ = text.empty() ? FormatWideIntDecimal(DecimalWiden(scaled), scale) : std::move(text);
 	return v;
 }
 
@@ -350,7 +351,7 @@ Value::ToString() const
 	if (has_i64_)
 	{
 		if (type_.id == LogicalTypeId::DECIMAL)
-			return FormatWideIntDecimal(WideIntFromInt64(i64_), type_.scale);
+			return FormatWideIntDecimal(DecimalWiden(i64_), type_.scale);
 		return std::to_string(i64_);
 	}
 	if (has_f64_)

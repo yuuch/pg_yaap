@@ -607,11 +607,6 @@ PhysicalCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	global.payload->combined_row_count = global.payload->segment_backed
 		? global.payload->segment_row_count
 		: pg_atomic_read_u32(&global.build_rows->row_count);
-	if (global.payload->combined_row_count > max_rows_)
-		elog(ERROR,
-		     "pg_yaap: cross product build side exceeded max rows (%u > %u)",
-		     global.payload->combined_row_count,
-		     max_rows_);
 	if (global.payload->segment_backed)
 	{
 		for (dsa_pointer desc_dp = global.payload->segment_first_desc_dp;

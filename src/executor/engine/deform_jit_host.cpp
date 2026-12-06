@@ -13,6 +13,8 @@ extern "C" {
 #include "llvmjit_deform_datachunk.h"
 #include "yaap_jit_provider.h"
 
+#include "adapter/postgres/types/pg_numeric_layout.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -534,6 +536,12 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 				*failure_reason = "dropped attributes are not supported by deform JIT";
 			return false;
 		}
+		if (att->atthasmissing)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "missing default attributes are not supported by deform JIT";
+			return false;
+		}
 		if (att->attlen == -2)
 		{
 			if (failure_reason != nullptr)
@@ -568,7 +576,10 @@ build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
 	for (int i = 0; i < program->ntargets; ++i)
 	{
 		const DeformTarget &t = program->targets[i];
-		const int32_t typmod = TupleDescAttr(desc, t.att_index)->atttypmod;
+		const Form_pg_attribute tatt = TupleDescAttr(desc, t.att_index);
+		/* Domain columns carry atttypmod = -1; decode at the base typmod. */
+		const int32_t typmod =
+			yaap::adapter::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
 		key.targets.push_back(YaapJitTargetMeta{
 			static_cast<int16_t>(t.att_index),
 			t.dst_col,

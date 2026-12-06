@@ -415,7 +415,8 @@ ReadWideRowOrConst(EvalBatchArena &arena, const StepOperand &op, uint16_t row) n
 			? arena.ConstantInt128(op.slot)
 			: arena.TryInt128Slot(op.slot)[row];
 	}
-	return WideIntFromInt64(ReadIntFromOperandRow(arena, op, row));
+	/* A 64-bit-bank DECIMAL keeps the meaning of -Infinity / Infinity / NaN. */
+	return DecimalOperandWiden(op, ReadIntFromOperandRow(arena, op, row));
 }
 
 inline double
@@ -456,6 +457,10 @@ EqualRowValues(EvalBatchArena &arena,
 	{
 		NumericWideInt lw = ReadWideRowOrConst(arena, lhs_op, row);
 		NumericWideInt rw = ReadWideRowOrConst(arena, rhs_op, row);
+		/* -Infinity / Infinity / NaN are the same value at every scale: NaN
+		 * equals NaN, an infinity equals nothing but itself. */
+		if (IsDecimalSpecial(lw) || IsDecimalSpecial(rw))
+			return lw == rw;
 		if (lhs_op.type.scale < rhs_op.type.scale)
 			lw = RescaleWideIntUp(lw, rhs_op.type.scale - lhs_op.type.scale);
 		else if (rhs_op.type.scale < lhs_op.type.scale)
@@ -570,6 +575,8 @@ NullIfFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 	const StepOperand &rhs_op = program.GetArg(step, 1);
 	const bool l_const = arena.IsConstant(lhs_op.slot);
 	const bool r_const = arena.IsConstant(rhs_op.slot);
+	/* The output is the left operand or NULL: it has the left operand's property. */
+	const bool l_may = DecimalOperandMayHaveSpecial(ctx, arena, lhs_op);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l_const && r_const)
 	{
@@ -577,6 +584,7 @@ NullIfFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 			(!arena.ConstantIsNull(rhs_op.slot) && EqualRowValues(arena, batch, lhs_op, rhs_op, 0)))
 		{
 			arena.SetNullConstant(step.out.slot, step.out.BankType());
+			arena.SetDecimalMayHaveSpecial(step.out.slot, false);
 			return;
 		}
 		if (lhs_op.BankType() == step.out.BankType())
@@ -589,6 +597,7 @@ NullIfFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 	arena.ClearConstant(step.out.slot);
 	if (!l_const) EnsureMaterializedFlat(arena, lhs_op);
 	if (!r_const) EnsureMaterializedFlat(arena, rhs_op);
+	arena.SetDecimalMayHaveSpecial(step.out.slot, l_may);
 
 	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 	const EvalValidityMask *l_v = l_const ? nullptr : arena.TryValiditySlot(lhs_op.slot);
@@ -656,6 +665,12 @@ CoalesceFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const
 		}
 	}
 
+	/* Every output value is the value of one of the arguments. */
+	bool any_may = false;
+	for (uint8_t i = 0; i < step.n_args; ++i)
+		any_may |= DecimalOperandMayHaveSpecial(ctx, arena, *metas[i].op);
+	arena.SetDecimalMayHaveSpecial(step.out.slot, any_may);
+
 	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		for (uint8_t i = 0; i < step.n_args; ++i)
@@ -679,6 +694,7 @@ CopySlotFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const bool in_const = arena.IsConstant(in_op.slot);
+	const bool in_may = DecimalOperandMayHaveSpecial(ctx, arena, in_op);
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (in_op.BankType() == step.out.BankType())
@@ -689,6 +705,7 @@ CopySlotFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const
 		if (arena.ConstantIsNull(in_op.slot))
 		{
 			arena.SetNullConstant(step.out.slot, step.out.BankType());
+			arena.SetDecimalMayHaveSpecial(step.out.slot, false);
 			return;
 		}
 	}
@@ -696,6 +713,7 @@ CopySlotFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const
 	arena.ClearConstant(step.out.slot);
 	if (!in_const)
 		EnsureMaterializedFlat(arena, in_op);
+	arena.SetDecimalMayHaveSpecial(step.out.slot, in_may);
 
 	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 	const EvalValidityMask *in_v = in_const ? nullptr : arena.TryValiditySlot(in_op.slot);

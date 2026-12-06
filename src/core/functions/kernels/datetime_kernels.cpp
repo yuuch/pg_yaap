@@ -3,7 +3,9 @@
 #include "functions/kernels/kernel_common.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <type_traits>
 
 namespace yaap::core::kernels {
 
@@ -15,6 +17,98 @@ inline constexpr int64_t kUsecPerSec = 1000000LL;
 inline constexpr int64_t kUsecPerMin = 60LL * kUsecPerSec;
 inline constexpr int64_t kUsecPerHour = 3600LL * kUsecPerSec;
 inline constexpr int64_t kUsecPerDay = 86400LL * kUsecPerSec;
+/* Offset from PostgreSQL's timestamp origin (2000-01-01) to the Unix epoch. */
+inline constexpr int64_t kUnixEpochOffsetUs =
+	(static_cast<int64_t>(kPostgresEpochJDate) - kUnixEpochJDate) * kUsecPerDay;
+
+/* PostgreSQL stores the infinite date / timestamp values as these sentinels,
+ * and the host passes them through unchanged. */
+inline constexpr int32_t kPgDateInfinity = std::numeric_limits<int32_t>::max();
+inline constexpr int32_t kPgDateNegInfinity = std::numeric_limits<int32_t>::min();
+inline constexpr int64_t kPgTimestampInfinity = std::numeric_limits<int64_t>::max();
+inline constexpr int64_t kPgTimestampNegInfinity = std::numeric_limits<int64_t>::min();
+
+inline bool
+PgDateIsInfinite(int32_t pg_date) noexcept
+{
+	return pg_date == kPgDateInfinity || pg_date == kPgDateNegInfinity;
+}
+
+inline bool
+PgTimestampIsInfinite(int64_t ts) noexcept
+{
+	return ts == kPgTimestampInfinity || ts == kPgTimestampNegInfinity;
+}
+
+/*
+ * The dates PostgreSQL accepts, in its own numbering (days since 2000-01-01).
+ * Its date +/- integer functions reject any result outside this range with
+ * "date out of range" (IS_VALID_DATE: [DATETIME_MIN_JULIAN, DATE_END_JULIAN)).
+ * The int32 overflow check alone is not enough: DATE_END_JULIAN is a few days
+ * short of INT32_MAX, and INT32_MAX / INT32_MIN themselves are the sentinels.
+ */
+inline constexpr int64_t kPgDateMin = -static_cast<int64_t>(kPostgresEpochJDate);
+inline constexpr int64_t kPgDateEnd = 2147483494LL - kPostgresEpochJDate; /* exclusive */
+
+inline bool
+PgDateIsInValidRange(int64_t pg_date) noexcept
+{
+	return pg_date >= kPgDateMin && pg_date < kPgDateEnd;
+}
+
+/*
+ * EXTRACT from an infinite timestamp reports NULL for the units that oscillate
+ * (month, day, clock fields, weekday, ...) and +/-Infinity for the monotonically
+ * increasing ones (year, epoch), exactly like PostgreSQL.  The infinite results
+ * are carried as the DECIMAL infinities of the 128-bit bank; a 64-bit output
+ * bank cannot hold them.
+ */
+inline bool
+ExtractFieldIsMonotonic(DatetimeField field) noexcept
+{
+	return field == DatetimeField::YEAR || field == DatetimeField::EPOCH;
+}
+
+inline const char *
+DatetimeFieldName(DatetimeField field) noexcept
+{
+	switch (field)
+	{
+		case DatetimeField::YEAR:   return "year";
+		case DatetimeField::MONTH:  return "month";
+		case DatetimeField::DAY:    return "day";
+		case DatetimeField::HOUR:   return "hour";
+		case DatetimeField::MINUTE: return "minute";
+		case DatetimeField::SECOND: return "second";
+		case DatetimeField::DOW:    return "dow";
+		case DatetimeField::DOY:    return "doy";
+		case DatetimeField::EPOCH:  return "epoch";
+	}
+	return "field";
+}
+
+inline NumericWideInt
+InfiniteExtractValue(int64_t in_v) noexcept
+{
+	return DecimalInfinity(in_v > 0);
+}
+
+/* The same infinity in the 64-bit DECIMAL bank. */
+inline int64_t
+InfiniteExtractValue64(int64_t in_v) noexcept
+{
+	return (in_v > 0) ? kDecimal64Infinity : kDecimal64NegInfinity;
+}
+
+/* Only for a result that is not a DECIMAL (those carry the infinity). */
+[[noreturn]] inline void
+ThrowInfiniteExtractNarrow(DatetimeField field, bool is_timestamp)
+{
+	throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+						std::string("EXTRACT(") + DatetimeFieldName(field) +
+							") from an infinite " + (is_timestamp ? "timestamp" : "date") +
+							" is infinite, which an integer result cannot hold");
+}
 
 /* Exact PostgreSQL datetime.c Julian calendar conversions. */
 inline int32_t
@@ -73,7 +167,10 @@ ExtractDateFieldVal(int32_t pg_date, DatetimeField field)
 	J2Date(jdate, &year, &month, &day);
 	switch (field)
 	{
-		case DatetimeField::YEAR:  return year;
+		/* J2Date yields the internal calendar year, where 1 BC is 0 and 2 BC is
+		 * -1 (PostgreSQL: "there is no year zero in AD/BC notation").  EXTRACT
+		 * reports the AD/BC year instead: 1 BC is -1, 2 BC is -2, and so on. */
+		case DatetimeField::YEAR:  return (year > 0) ? year : year - 1;
 		case DatetimeField::MONTH: return month;
 		case DatetimeField::DAY:   return day;
 		case DatetimeField::DOW:   return J2Day(jdate);
@@ -123,9 +220,43 @@ ExtractTimestampFieldVal(int64_t ts, DatetimeField field)
 	}
 }
 
+/*
+ * EXTRACT result of `field` in a timestamp, already scaled by 10^out_scale.
+ *
+ * SECOND and EPOCH keep the microsecond fraction: PostgreSQL reports both with
+ * six decimals (EXTRACT(second FROM '12:05:06.789') = 6.789000, and the epoch
+ * of '1970-01-01 00:00:00.000001' is 0.000001).  Dropping it used to move
+ * values by up to a second, in the wrong direction for pre-2000 timestamps
+ * because the integer division truncated toward zero.  Any other scale keeps
+ * the whole-unit value.
+ */
+inline NumericWideInt
+ExtractTimestampFieldScaledVal(int64_t ts, DatetimeField field, int8_t out_scale)
+{
+	if (out_scale == 6 &&
+		(field == DatetimeField::SECOND || field == DatetimeField::EPOCH))
+	{
+		/* Value in microseconds.  The epoch of the last representable timestamp
+		 * (9.2e18 us) overflows int64, hence 128-bit arithmetic. */
+		if (field == DatetimeField::SECOND)
+		{
+			int64_t sec_us = ts % kUsecPerMin;
+			if (sec_us < 0)
+				sec_us += kUsecPerMin;
+			return WideIntFromInt64(sec_us);
+		}
+		return WideIntFromInt64(ts) + WideIntFromInt64(kUnixEpochOffsetUs);
+	}
+	const NumericWideInt w = WideIntFromInt64(ExtractTimestampFieldVal(ts, field));
+	return (out_scale > 0) ? (w * Pow10WideInt(out_scale)) : w;
+}
+
 inline int64_t
 DateTruncTimestampVal(int64_t ts, DateTruncUnit unit)
 {
+	/* date_trunc() of an infinite timestamp is the timestamp itself. */
+	if (PgTimestampIsInfinite(ts))
+		return ts;
 	int64_t unit_us = 0;
 	switch (unit)
 	{
@@ -196,23 +327,73 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 {
 	const StepOperand &date_op = program.GetArg(step, 0);
 	const StepOperand &days_op = program.GetArg(step, 1);
-	if (date_op.BankType() == PhysicalType::INT32 &&
-		days_op.BankType() == PhysicalType::INT32 &&
-		step.out.BankType() == PhysicalType::INT32)
-	{
-		BinaryExecuteChecked<Op, int32_t>(ctx, batch, date_op, days_op, step.out);
-		return;
-	}
-
 	EvalBatchArena &arena = *batch.arena;
 	const bool d_const = arena.IsConstant(date_op.slot);
 	const bool n_const = arena.IsConstant(days_op.slot);
 	auto eval_scalar = [](int32_t d, int32_t delta) -> int32_t {
+		/* Adding or subtracting days leaves an infinite date unchanged. */
+		if (PgDateIsInfinite(d))
+			return d;
 		int32_t out = 0;
-		if (YAAP_UNLIKELY(Op::Overflow(d, delta, &out)))
+		if (YAAP_UNLIKELY(Op::Overflow(d, delta, &out)) ||
+			YAAP_UNLIKELY(!PgDateIsInValidRange(out)))
 			Op::ThrowOverflow();
 		return out;
 	};
+	/*
+	 * Smallest and largest non-null value of an int32 operand (a constant counts
+	 * as one value).  False if the slot is not readable as a flat int32 column.
+	 */
+	auto operand_range = [&](const StepOperand &op, bool is_const, int64_t &lo, int64_t &hi) -> bool {
+		lo = INT64_MAX;
+		hi = INT64_MIN;
+		if (is_const)
+		{
+			if (!arena.ConstantIsNull(op.slot))
+			{
+				const int64_t v = static_cast<int32_t>(ReadIntFromOperandRow(arena, op, 0));
+				lo = hi = v;
+			}
+			return true;
+		}
+		EnsureMaterializedFlat(arena, op);
+		const int32_t *vals = arena.TryInt32Slot(op.slot);
+		if (vals == nullptr)
+			return false;
+		const EvalValidityMask *v = arena.TryValiditySlot(op.slot);
+		const bool has_nulls = ColumnHasNulls(v, batch.physical_count);
+		for (uint16_t row = 0; row < batch.physical_count; ++row)
+		{
+			if (has_nulls && v->row_is_null(row))
+				continue;
+			const int64_t val = vals[row];
+			lo = (val < lo) ? val : lo;
+			hi = (val > hi) ? val : hi;
+		}
+		return true;
+	};
+	/*
+	 * The generic vectorized path applies the operation unchecked, so it is
+	 * only correct when every result of the batch is a finite, valid date that
+	 * cannot overflow int32: that excludes the +/-infinity sentinels and dates
+	 * pushed past the ends of the range, which need the checks above.
+	 */
+	int64_t d_lo = 0, d_hi = 0, n_lo = 0, n_hi = 0;
+	if (date_op.BankType() == PhysicalType::INT32 &&
+		days_op.BankType() == PhysicalType::INT32 &&
+		step.out.BankType() == PhysicalType::INT32 &&
+		operand_range(date_op, d_const, d_lo, d_hi) &&
+		operand_range(days_op, n_const, n_lo, n_hi))
+	{
+		const bool is_add = std::is_same_v<Op, DateAddOp>;
+		const int64_t lo = is_add ? d_lo + n_lo : d_lo - n_hi;
+		const int64_t hi = is_add ? d_hi + n_hi : d_hi - n_lo;
+		if (PgDateIsInValidRange(lo) && PgDateIsInValidRange(hi))
+		{
+			BinaryExecuteChecked<Op, int32_t>(ctx, batch, date_op, days_op, step.out);
+			return;
+		}
+	}
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && d_const && n_const)
 	{
@@ -276,6 +457,23 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
+	auto input_is_infinite = [](int64_t in_v) {
+		return IsTimestamp ? PgTimestampIsInfinite(in_v)
+						   : PgDateIsInfinite(static_cast<int32_t>(in_v));
+	};
+	/* Whole-unit value, used by the non-decimal output banks. */
+	auto whole_val = [field](int64_t in_v) -> int64_t {
+		return IsTimestamp ? ExtractTimestampFieldVal(in_v, field)
+						   : ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
+	};
+	/* DECIMAL value, already scaled by 10^out_scale. */
+	auto scaled_val = [field, out_scale](int64_t in_v) -> NumericWideInt {
+		if (IsTimestamp)
+			return ExtractTimestampFieldScaledVal(in_v, field, out_scale);
+		const NumericWideInt w = WideIntFromInt64(ExtractDateFieldVal(static_cast<int32_t>(in_v), field));
+		return (out_scale > 0) ? (w * Pow10WideInt(out_scale)) : w;
+	};
+
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
@@ -284,30 +482,51 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			return;
 		}
 		const int64_t in_v = ReadIntFromOperandRow(arena, in_op, 0);
-		const int64_t raw_val = IsTimestamp
-			? ExtractTimestampFieldVal(in_v, field)
-			: ExtractDateFieldVal(static_cast<int32_t>(in_v), field);
+		if (YAAP_UNLIKELY(input_is_infinite(in_v)))
+		{
+			if (!ExtractFieldIsMonotonic(field))
+			{
+				arena.SetNullConstant(step.out.slot, out_bank);
+				return;
+			}
+			if (out_is_128)
+			{
+				arena.SetInt128Constant(step.out.slot, InfiniteExtractValue(in_v), false);
+				return;
+			}
+			if (out_bank == PhysicalType::FLOAT64)
+			{
+				arena.SetDoubleConstant(step.out.slot, (in_v > 0) ? std::numeric_limits<double>::infinity()
+																  : -std::numeric_limits<double>::infinity(), false);
+				return;
+			}
+			if (out_bank == PhysicalType::INT64 && step.out.type.id == LogicalTypeId::DECIMAL)
+			{
+				/* An infinity has a code of its own in the 64-bit bank too. */
+				arena.SetInt64Constant(step.out.slot, InfiniteExtractValue64(in_v), false);
+				NoteDecimalSpecialProduced(ctx);
+				return;
+			}
+			ThrowInfiniteExtractNarrow(field, IsTimestamp);
+		}
 		if (out_is_128)
 		{
-			const NumericWideInt w = (out_scale > 0)
-				? (WideIntFromInt64(raw_val) * Pow10WideInt(out_scale))
-				: WideIntFromInt64(raw_val);
-			arena.SetInt128Constant(step.out.slot, w, false);
+			arena.SetInt128Constant(step.out.slot, scaled_val(in_v), false);
 		}
 		else if (out_scale > 0 && out_bank == PhysicalType::INT64)
 		{
-			NumericWideInt w = WideIntFromInt64(raw_val) * Pow10WideInt(out_scale);
+			const NumericWideInt w = scaled_val(in_v);
 			if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "extract decimal out of int64 range");
 			arena.SetInt64Constant(step.out.slot, static_cast<int64_t>(WideIntLow64(w)), false);
 		}
 		else if (out_bank == PhysicalType::FLOAT64)
 		{
-			arena.SetDoubleConstant(step.out.slot, static_cast<double>(raw_val), false);
+			arena.SetDoubleConstant(step.out.slot, static_cast<double>(whole_val(in_v)), false);
 		}
 		else
 		{
-			EmitIntConstResult(arena, step.out, raw_val, false);
+			EmitIntConstResult(arena, step.out, whole_val(in_v), false);
 		}
 		return;
 	}
@@ -332,14 +551,28 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		ip32 != nullptr)
 	{
 		PropagateUnaryNullsKnown(out_v, in_v, in_has, count);
+		bool saw_special = false;
 		const int32_t *__restrict d_ptr = ip32;
 		if (out_is_128)
 		{
 			NumericWideInt *__restrict out_ptr = arena.EnsureInt128Slot(step.out.slot);
 			for (uint16_t row = 0; row < count; ++row)
 			{
-				if (!in_has || out_v->row_is_valid(row))
-					out_ptr[row] = WideIntFromInt64(ExtractDateFieldVal(d_ptr[row], field));
+				if (in_has && !out_v->row_is_valid(row))
+					continue;
+				const int32_t dv = d_ptr[row];
+				if (YAAP_UNLIKELY(PgDateIsInfinite(dv)))
+				{
+					/* EXTRACT from an infinite date: year is infinite, month/day are NULL. */
+					if (field != DatetimeField::YEAR)
+					{
+						out_v->set_null(row);
+						continue;
+					}
+					out_ptr[row] = InfiniteExtractValue(dv);
+					continue;
+				}
+				out_ptr[row] = WideIntFromInt64(ExtractDateFieldVal(dv, field));
 			}
 		}
 		else
@@ -347,10 +580,28 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			int64_t *__restrict out_ptr = arena.EnsureInt64Slot(step.out.slot);
 			for (uint16_t row = 0; row < count; ++row)
 			{
-				if (!in_has || out_v->row_is_valid(row))
-					out_ptr[row] = ExtractDateFieldVal(d_ptr[row], field);
+				if (in_has && !out_v->row_is_valid(row))
+					continue;
+				const int32_t dv = d_ptr[row];
+				if (YAAP_UNLIKELY(PgDateIsInfinite(dv)))
+				{
+					if (field != DatetimeField::YEAR)
+					{
+						out_v->set_null(row);
+						continue;
+					}
+					if (step.out.type.id != LogicalTypeId::DECIMAL)
+						ThrowInfiniteExtractNarrow(field, false);
+					out_ptr[row] = InfiniteExtractValue64(dv);
+					saw_special = true;
+					continue;
+				}
+				out_ptr[row] = ExtractDateFieldVal(dv, field);
 			}
 		}
+		arena.SetDecimalMayHaveSpecial(step.out.slot, saw_special);
+		if (saw_special)
+			NoteDecimalSpecialProduced(ctx);
 		return;
 	}
 
@@ -358,7 +609,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	int32_t *op32 = (out_bank == PhysicalType::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
 	int64_t *op64 = (out_bank == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 	NumericWideInt *op128 = out_is_128 ? arena.EnsureInt128Slot(step.out.slot) : nullptr;
-	const NumericWideInt scale_mul = (out_scale > 0) ? Pow10WideInt(out_scale) : WideIntFromInt64(1);
+	bool saw_special = false;
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (ic_null || (in_has && in_v->row_is_null(row)))
@@ -367,30 +618,61 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			return;
 		}
 		const int64_t in_v_scalar = in_const ? ic_val : (ip32 != nullptr ? static_cast<int64_t>(ip32[row]) : ip64[row]);
-		const int64_t raw_val = IsTimestamp
-			? ExtractTimestampFieldVal(in_v_scalar, field)
-			: ExtractDateFieldVal(static_cast<int32_t>(in_v_scalar), field);
+		if (YAAP_UNLIKELY(input_is_infinite(in_v_scalar)))
+		{
+			/* EXTRACT from an infinite value: monotonic units are infinite, the rest NULL. */
+			if (!ExtractFieldIsMonotonic(field))
+			{
+				out_v->set_null(row);
+				return;
+			}
+			if (op128 != nullptr)
+			{
+				op128[row] = InfiniteExtractValue(in_v_scalar);
+				saw_special = true;
+				out_v->set_valid(row);
+				return;
+			}
+			if (op_dbl != nullptr)
+			{
+				op_dbl[row] = (in_v_scalar > 0) ? std::numeric_limits<double>::infinity()
+												 : -std::numeric_limits<double>::infinity();
+				out_v->set_valid(row);
+				return;
+			}
+			if (op64 != nullptr && step.out.type.id == LogicalTypeId::DECIMAL)
+			{
+				op64[row] = InfiniteExtractValue64(in_v_scalar);
+				saw_special = true;
+				out_v->set_valid(row);
+				return;
+			}
+			ThrowInfiniteExtractNarrow(field, IsTimestamp);
+		}
 		if (op128 != nullptr)
 		{
-			op128[row] = (out_scale > 0) ? (WideIntFromInt64(raw_val) * scale_mul) : WideIntFromInt64(raw_val);
+			op128[row] = scaled_val(in_v_scalar);
 		}
 		else if (op_dbl != nullptr)
 		{
-			op_dbl[row] = static_cast<double>(raw_val);
+			op_dbl[row] = static_cast<double>(whole_val(in_v_scalar));
 		}
 		else if (op32 != nullptr)
 		{
-			op32[row] = static_cast<int32_t>(raw_val);
+			op32[row] = static_cast<int32_t>(whole_val(in_v_scalar));
 		}
 		else
 		{
-			const NumericWideInt wval = (out_scale > 0) ? (WideIntFromInt64(raw_val) * scale_mul) : WideIntFromInt64(raw_val);
+			const NumericWideInt wval = scaled_val(in_v_scalar);
 			if (YAAP_UNLIKELY(!WideIntFitsInt64(wval)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "extract decimal out of int64 range");
 			op64[row] = static_cast<int64_t>(WideIntLow64(wval));
 		}
 		out_v->set_valid(row);
 	});
+	arena.SetDecimalMayHaveSpecial(step.out.slot, saw_special);
+	if (saw_special)
+		NoteDecimalSpecialProduced(ctx);
 }
 
 void

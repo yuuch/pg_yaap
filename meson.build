@@ -187,6 +187,13 @@ yaap_kernel_bench = executable('yaap_kernel_bench',
   cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
   install: false)
 
+yaap_decimal_special_bench = executable('yaap_decimal_special_bench',
+  ['tests/decimal_special_bench.cpp'],
+  include_directories: include_directories('src/core'),
+  link_with: yaap_core,
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+
 install_data(
   [
     'pg_yaap.control',

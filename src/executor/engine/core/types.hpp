@@ -64,9 +64,24 @@ WideIntToInt64Checked(NumericWideInt value, const char *what)
 	return static_cast<int64_t>(WideIntLow64(value));
 }
 
+/* PostgreSQL's NUMERIC NaN / Infinity, as numeric_in builds it. */
+static inline Numeric
+MakePgNumericSpecial(yaap::core::DecimalSpecial kind)
+{
+	const char *text = (kind == yaap::core::DecimalSpecial::kNaN)    ? "NaN"
+						: (kind == yaap::core::DecimalSpecial::kPosInf) ? "Infinity"
+																		 : "-Infinity";
+	return DatumGetNumeric(DirectFunctionCall3(numeric_in,
+		CStringGetDatum(text),
+		ObjectIdGetDatum(InvalidOid),
+		Int32GetDatum(-1)));
+}
+
 static inline Numeric
 WideIntToNumeric(NumericWideInt value, int scale)
 {
+	if (yaap::core::IsDecimalSpecial(value))
+		return MakePgNumericSpecial(yaap::core::DecimalClassify(value));
 	if (WideIntFitsInt64(value))
 		return int64_div_fast_to_numeric(static_cast<int64_t>(WideIntLow64(value)), scale);
 

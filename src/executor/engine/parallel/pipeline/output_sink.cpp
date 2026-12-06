@@ -39,6 +39,10 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
+extern "C" {
+extern bool pg_yaap_trace_hooks;
+}
+
 namespace {
 
 static inline bool
@@ -321,7 +325,8 @@ EnsureOutputSegmentResident(ExecCtx &ctx, OutputSharedPayload *payload,
 }
 
 static int
-CompareOutputKeyColumn(const TupleDataCollection *tdc,
+CompareOutputKeyColumns(const TupleDataCollection *tdc_a,
+	                   const TupleDataCollection *tdc_b,
 	                   const TdcColumnDesc &col,
 	                   const uint8_t *row_a,
 	                   const uint8_t *row_b)
@@ -393,9 +398,10 @@ CompareOutputKeyColumn(const TupleDataCollection *tdc,
 			VecStringRef ref_b;
 			std::memcpy(&ref_a, a, sizeof(ref_a));
 			std::memcpy(&ref_b, b, sizeof(ref_b));
-			const char *base = tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr;
-			const char *ptr_a = VecStringRefDataPtr(ref_a, base);
-			const char *ptr_b = VecStringRefDataPtr(ref_b, base);
+			const char *base_a = tdc_a != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_a)) : nullptr;
+			const char *base_b = tdc_b != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_b)) : nullptr;
+			const char *ptr_a = VecStringRefDataPtr(ref_a, base_a);
+			const char *ptr_b = VecStringRefDataPtr(ref_b, base_b);
 			const uint32_t cmp_len = ref_a.len < ref_b.len ? ref_a.len : ref_b.len;
 			const int cmp = cmp_len > 0 ? std::memcmp(ptr_a, ptr_b, cmp_len) : 0;
 			if (cmp != 0)
@@ -408,29 +414,70 @@ CompareOutputKeyColumn(const TupleDataCollection *tdc,
 }
 
 static int
-CompareStoredOutputRows(const OutputGlobalState &global,
-	                    const uint8_t *row_a,
-	                    const uint8_t *row_b)
+CompareStoredOutputRowsBySortKey(const TupleDataLayout *layout,
+	                             const SortKeyDesc *sort_keys,
+	                             uint16_t n_sort_keys,
+	                             const TupleDataCollection *tdc_a,
+	                             const uint8_t *row_a,
+	                             const TupleDataCollection *tdc_b,
+	                             const uint8_t *row_b)
 {
-	for (uint16_t i = 0; i < global.n_sort_keys; ++i)
+	for (uint16_t i = 0; i < n_sort_keys; ++i)
 	{
-		const SortKeyDesc &key = global.sort_keys[i];
-		if (key.col_idx >= global.layout->column_count)
+		const SortKeyDesc &key = sort_keys[i];
+		if (key.col_idx >= layout->column_count)
 			continue;
-		const bool null_a = TupleDataLayoutColumnIsNull(global.layout, row_a, key.col_idx);
-		const bool null_b = TupleDataLayoutColumnIsNull(global.layout, row_b, key.col_idx);
+		const bool null_a = TupleDataLayoutColumnIsNull(layout, row_a, key.col_idx);
+		const bool null_b = TupleDataLayoutColumnIsNull(layout, row_b, key.col_idx);
 		if (null_a != null_b)
 			return null_a == key.nulls_first ? -1 : 1;
 		if (null_a)
 			continue;
-		const int cmp = CompareOutputKeyColumn(global.global_tdc,
-			global.layout->columns[key.col_idx],
+		const int cmp = CompareOutputKeyColumns(tdc_a,
+			tdc_b,
+			layout->columns[key.col_idx],
 			row_a,
 			row_b);
 		if (cmp != 0)
 			return key.asc ? cmp : -cmp;
 	}
 	return 0;
+}
+
+static int
+CompareStoredOutputRows(const OutputGlobalState &global,
+	                    const uint8_t *row_a,
+	                    const uint8_t *row_b)
+{
+	return CompareStoredOutputRowsBySortKey(global.layout,
+		global.sort_keys,
+		global.n_sort_keys,
+		global.global_tdc,
+		row_a,
+		global.global_tdc,
+		row_b);
+}
+
+/* Two rows are peers when every final sort key compares equal.  Peers are the
+ * rows `FETCH FIRST n ROWS WITH TIES` adds to the LIMIT window; the rows may
+ * live in different collections (sorted output vs. a snapshot of the window's
+ * last row). */
+static inline bool
+StoredOutputRowsArePeers(const TupleDataLayout *layout,
+	                       const SortKeyDesc *sort_keys,
+	                       uint16_t n_sort_keys,
+	                       const TupleDataCollection *tdc_a,
+	                       const uint8_t *row_a,
+	                       const TupleDataCollection *tdc_b,
+	                       const uint8_t *row_b)
+{
+	return CompareStoredOutputRowsBySortKey(layout,
+		sort_keys,
+		n_sort_keys,
+		tdc_a,
+		row_a,
+		tdc_b,
+		row_b) == 0;
 }
 
 static int
@@ -853,6 +900,10 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, payload_dp));
 	if (state->shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: output sink shared payload wrapper resolve failed");
+	/* WITH TIES is also published with the shared payload: the sink state that
+	 * finalizes the output can belong to a reconstructed (descriptor-built)
+	 * instance that never saw the translator's setter. */
+	state->limit_with_ties = limit_with_ties_ || state->shared_payload->limit_with_ties;
 	state->max_emit_rows = max_emit_rows_ > 0 ? max_emit_rows_ :
 		(desc_ ? desc_->body.output.max_emit_rows : 0);
 	LWLockAcquire(&state->shared_payload->write_lock, LW_SHARED);
@@ -1016,10 +1067,19 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 					result = SinkResultType::FINISHED;
 					break;
 				}
-				if (global.max_emit_rows > 0 && global.n_sort_keys > 0)
+				/* In-memory top-N pruning keeps the best rows of the final order.
+				 * It cannot be used for WITH TIES: a row ranked below the current
+				 * window may still be a peer of the window's last row, so every
+				 * row has to survive until the final sort.  The window covers
+				 * the OFFSET rows as well, because emission starts after
+				 * skip_emit_rows. */
+				if (global.max_emit_rows > 0 && global.n_sort_keys > 0 && !global.limit_with_ties)
 				{
 					const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
-					if (row_count >= global.max_emit_rows)
+					const uint64 keep_rows = global.skip_emit_rows <= UINT64_MAX - global.max_emit_rows
+						? global.skip_emit_rows + global.max_emit_rows
+						: UINT64_MAX;
+					if (row_count >= keep_rows)
 					{
 						const uint32_t worst_idx = FindWorstTopNRowIndex(global);
 						const uint8_t *worst_row = TupleDataCollectionGetRowConst(global.global_tdc, worst_idx);
@@ -1144,13 +1204,60 @@ SortOutputSegments(ExecCtx &ctx, OutputGlobalState &global)
 	dsa_pointer first_dp = InvalidDsaPointer;
 	TupleDataCollection *target = nullptr;
 	sorter.Perform();
-	while (global.max_emit_rows == 0 || writer.row_count < global.max_emit_rows)
+	/* Rows are now in final order, so this is where a LIMIT cuts: keep the
+	 * OFFSET window plus the LIMIT window.  With WITH TIES every peer of the
+	 * window's last row is kept too; the anchor row is snapshotted into a
+	 * one-row collection because the source collection is recycled by the
+	 * sorter. */
+	uint64 window_rows = UINT64_MAX;
+	if (global.max_emit_rows > 0)
+		window_rows = global.skip_emit_rows <= UINT64_MAX - global.max_emit_rows
+			? global.skip_emit_rows + global.max_emit_rows
+			: UINT64_MAX;
+	dsa_pointer tie_anchor_dp = InvalidDsaPointer;
+	while (window_rows == UINT64_MAX || writer.row_count < window_rows ||
+	       DsaPointerIsValid(tie_anchor_dp))
 	{
 		CHECK_FOR_INTERRUPTS();
 		const auto *source = sorter.Next();
 		if (source == nullptr)
 			break;
 		const uint8_t *row = TupleDataCollectionGetRowConst(source, 0);
+		if (DsaPointerIsValid(tie_anchor_dp))
+		{
+			const auto *anchor = static_cast<const TupleDataCollection *>(
+				dsa_get_address(ctx.dsa, tie_anchor_dp));
+			if (!StoredOutputRowsArePeers(global.layout,
+			                              global.sort_keys,
+			                              global.n_sort_keys,
+			                              anchor,
+			                              TupleDataCollectionGetRowConst(anchor, 0),
+			                              source,
+			                              row))
+				break;
+		}
+		else if (global.limit_with_ties && writer.row_count + 1 == window_rows)
+		{
+			const uint32_t heap_capacity = TupleDataCollectionRequiredHeapBytesForRow(
+				global.layout, source, row);
+			tie_anchor_dp = TupleDataCollectionAllocate(ctx.dsa,
+				1,
+				global.layout->row_width,
+				heap_capacity);
+			if (!DsaPointerIsValid(tie_anchor_dp))
+				elog(ERROR, "pg_yaap: output WITH TIES anchor allocation failed");
+			auto *anchor = static_cast<TupleDataCollection *>(
+				dsa_get_address(ctx.dsa, tie_anchor_dp));
+			TupleDataCollectionInit(anchor,
+				1,
+				global.layout->row_width,
+				input_writer.layout_dp,
+				heap_capacity);
+			uint8_t *anchor_row = nullptr;
+			if (TupleDataCollectionAppendRow(anchor, &anchor_row) == TDC_INVALID_ROW_INDEX)
+				elog(ERROR, "pg_yaap: output WITH TIES anchor append failed");
+			CopyTdcRow(global.layout, source, row, anchor, anchor_row);
+		}
 		const uint32_t heap_bytes = TupleDataCollectionRequiredHeapBytesForRow(global.layout, source, row);
 		if (target != nullptr && !TupleDataCollectionHasSpaceForAppend(target, heap_bytes))
 		{
@@ -1165,6 +1272,13 @@ SortOutputSegments(ExecCtx &ctx, OutputGlobalState &global)
 		if (!DsaPointerIsValid(first_dp))
 			first_dp = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, writer.first)->self_dp;
 	}
+	if (DsaPointerIsValid(tie_anchor_dp))
+		dsa_free(ctx.dsa, tie_anchor_dp);
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: sorted output window_rows=%llu kept=%llu first_valid=%d layout_cols=%u row_width=%u",
+			 (unsigned long long) window_rows, (unsigned long long) writer.row_count,
+			 DsaPointerIsValid(first_dp) ? 1 : 0,
+			 (unsigned) global.layout->column_count, global.layout->row_width);
 	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
 	payload.segment_first_desc_dp = first_dp;
 	payload.segment_row_count = writer.row_count;
@@ -1183,6 +1297,10 @@ OutputSink::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &global = static_cast<OutputGlobalState &>(gstate);
 
 	auto &payload = *global.shared_payload;
+	if (pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: output finalize max_emit=%llu skip=%llu with_ties=%d sort_keys=%u segment=%d",
+			 (unsigned long long) global.max_emit_rows, (unsigned long long) global.skip_emit_rows,
+			 global.limit_with_ties ? 1 : 0, (unsigned) global.n_sort_keys, payload.segment_backed ? 1 : 0);
 	if (global.n_sort_keys != 0 && global.sort_keys == nullptr)
 		elog(ERROR, "pg_yaap: output finalization missing sort keys");
 	SyncOutputGlobalStateFromPayload(ctx, global);
@@ -1250,6 +1368,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 		elog(ERROR, "pg_yaap: EmitGlobalTdcToDest resolve failed");
 	if (!shared_payload->finalized || (!shared_payload->segment_backed && !tdc->finalized))
 		elog(ERROR, "pg_yaap: EmitGlobalTdcToDest invoked before TDC finalized");
+	const bool limit_with_ties = limit_with_ties_ || shared_payload->limit_with_ties;
 
 	const uint16_t natts = schema->n_columns;
 	if (tupdesc_ == nullptr)
@@ -1274,7 +1393,10 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
         MemoryContext row_context = AllocSetContextCreate(ctx.mcxt,
             "YAAP output row", ALLOCSET_SMALL_SIZES);
 		auto emit_row = [&](const TupleDataCollection *store, const uint8_t *row) {
-            if (receiver_done || (max_emit_rows_ > 0 && emitted >= max_emit_rows_)) return;
+            /* WITH TIES rows were already selected when the sorted output was
+			 * cut: after the OFFSET everything that remains is emitted. */
+			if (receiver_done ||
+			    (!limit_with_ties && max_emit_rows_ > 0 && emitted >= max_emit_rows_)) return;
             if (seen < skip_emit_rows_) { ++seen; return; }
             ++seen;
             MemoryContext old = MemoryContextSwitchTo(row_context);
@@ -1302,7 +1424,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
         ConsumeOutputSegments(ctx, *shared_payload, [&](const TupleDataCollection *store) {
             const uint32_t count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
             for (uint32_t r = 0; r < count && !receiver_done &&
-                 (max_emit_rows_ == 0 || emitted < max_emit_rows_); ++r) {
+                 (limit_with_ties || max_emit_rows_ == 0 || emitted < max_emit_rows_); ++r) {
                 CHECK_FOR_INTERRUPTS();
                 emit_row(store, TupleDataCollectionGetRowConst(store, r));
             }
@@ -1327,10 +1449,27 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 	const uint32_t start_idx =
 		(skip_emit_rows_ < row_count) ? static_cast<uint32_t>(skip_emit_rows_) : row_count;
 	const uint32_t remaining_rows = row_count - start_idx;
-	const uint32_t emit_count =
+	uint32_t emit_count =
 		(max_emit_rows_ > 0 && max_emit_rows_ < remaining_rows)
 			? static_cast<uint32_t>(max_emit_rows_)
 			: remaining_rows;
+	/* `FETCH FIRST n ROWS WITH TIES`: extend the window with every row that
+	 * follows and compares equal to its last row on all sort keys. */
+	if (limit_with_ties && order != nullptr && emit_count > 0 && emit_count < remaining_rows &&
+	    n_final_sort_keys_ > 0 && DsaPointerIsValid(final_sort_keys_dp_))
+	{
+		const auto *sort_keys = static_cast<const SortKeyDesc *>(
+			dsa_get_address(ctx.dsa, final_sort_keys_dp_));
+		while (emit_count < remaining_rows &&
+		       StoredOutputRowsArePeers(layout,
+		                                sort_keys,
+		                                n_final_sort_keys_,
+		                                tdc,
+		                                TupleDataCollectionGetRowConst(tdc, order->indices[start_idx + emit_count]),
+		                                tdc,
+		                                TupleDataCollectionGetRowConst(tdc, order->indices[start_idx + emit_count - 1])))
+			++emit_count;
+	}
 	MemoryContext row_context = AllocSetContextCreate(ctx.mcxt,
 		"YAAP flat output row", ALLOCSET_SMALL_SIZES);
 	for (uint32_t i = 0; i < emit_count; ++i)

@@ -332,6 +332,7 @@ std::vector<yaap::PhysicalOperator::OutputColumn> outputs;
 std::vector<SortKeyDesc> final_sort_keys;
 uint64_t limit_count = 0;
 uint64_t limit_offset = 0;
+bool limit_with_ties = false;   /* FETCH FIRST n ROWS WITH TIES: travels with limit_count */
 uint32_t estimated_groups = 0;
 };
 

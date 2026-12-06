@@ -38,6 +38,20 @@ static constexpr uint32_t kSharedSegmentSizeBytes    = 256u * 1024u;
 static constexpr uint32_t kLargeSharedSegmentSizeBytes = 1u * 1024u * 1024u;
 static constexpr int      kRuntimeTocNumKeys        = 4;
 
+static void
+RuntimeDsmOnDetach(dsm_segment *seg, Datum arg)
+{
+	auto *state = reinterpret_cast<PgYaapQueryState *>(DatumGetPointer(arg));
+	if (state == nullptr || state->runtime_dsm != seg)
+		return;
+	if (state->runtime_dsa != nullptr)
+	{
+		dsa_detach(state->runtime_dsa);
+		state->runtime_dsa = nullptr;
+	}
+	state->runtime_dsm = nullptr;
+}
+
 bool
 CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 {
@@ -121,6 +135,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	pg_atomic_init_u32(&control->jit_compiled_count, 0);
 	pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
 	pg_atomic_init_u32(&control->generic_deform_count, 0);
+	pg_atomic_init_u32(&control->decimal_special_seen, 0);
 	pg_atomic_init_u32(&control->trace_enabled, 0);
 	pg_atomic_init_u32(&control->trace_execution_path, 0);
 	control->trace_root = InvalidDsaPointer;
@@ -168,6 +183,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 
 	state->runtime_dsm = seg;
 	state->runtime_dsa = area;
+	on_dsm_detach(seg, RuntimeDsmOnDetach, PointerGetDatum(state));
 	return true;
 }
 
@@ -181,6 +197,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 	{
 		if (state->runtime_dsm != nullptr && state->runtime_dsa != nullptr)
 		{
+			cancel_on_dsm_detach(state->runtime_dsm, RuntimeDsmOnDetach, PointerGetDatum(state));
 			shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC,
 				dsm_segment_address(state->runtime_dsm));
 			auto *control = static_cast<PipelineSharedControl *>(

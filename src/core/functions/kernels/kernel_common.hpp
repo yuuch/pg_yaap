@@ -246,6 +246,84 @@ ReadIntFromOperandRow(const EvalBatchArena &arena, const StepOperand &op, uint16
 	}
 }
 
+/*
+ * Special NUMERIC values (-Infinity / Infinity / NaN) of DECIMAL operands.
+ *
+ * DecimalOperandMayHaveSpecial() is the batch-level switch between a kernel's
+ * fast path and its special-aware path.  It is false for a non-DECIMAL operand,
+ * false while the query has not produced a special value (then no vector can
+ * hold one: EvalCtx::decimal_special_seen) and false for a vector whose producer
+ * promised that it holds none.  The common case costs one byte test.
+ */
+inline bool
+DecimalOperandMayHaveSpecial(const EvalCtx &ctx,
+							 const EvalBatchArena &arena,
+							 const StepOperand &op) noexcept
+{
+	return ctx.decimal_special_seen && op.type.id == LogicalTypeId::DECIMAL &&
+		   arena.DecimalMayHaveSpecial(op.slot);
+}
+
+/*
+ * A kernel that created -Infinity / Infinity / NaN from a value of another type
+ * (a timestamp, a float, a text).  Marks the query, for every process of it,
+ * and the steps that follow in this program.  Propagating a special value from
+ * a DECIMAL operand needs no such note: the query is marked already.
+ */
+inline void
+NoteDecimalSpecialProduced(EvalCtx &ctx) noexcept
+{
+	decimal_special::Note();
+	ctx.decimal_special_seen = true;
+}
+
+/*
+ * A DECIMAL value of the 64-bit bank read in the 128-bit bank: a special value
+ * keeps its meaning (a plain widening would turn its code into a huge finite
+ * number).  A 64-bit value of another logical type (BIGINT, DATE, ...) widens
+ * as is.
+ */
+inline NumericWideInt
+DecimalOperandWiden(const StepOperand &op, int64_t value) noexcept
+{
+	return op.type.id == LogicalTypeId::DECIMAL ? DecimalWiden(value) : WideIntFromInt64(value);
+}
+
+/* A DECIMAL constant (or any integer-bank constant) read in the 128-bit bank. */
+inline NumericWideInt
+ReadDecimalOperandConst(const EvalBatchArena &arena, const StepOperand &op) noexcept
+{
+	switch (op.BankType())
+	{
+		case PhysicalType::INT128: return arena.ConstantInt128(op.slot);
+		case PhysicalType::INT64:  return DecimalOperandWiden(op, arena.ConstantInt64(op.slot));
+		default:                   return WideIntFromInt64(ReadIntFromOperandRow(arena, op, 0));
+	}
+}
+
+/*
+ * Store a DECIMAL result computed in the 128-bit bank into the 64-bit bank: a
+ * special value gets its 64-bit code, a finite value must fit.
+ */
+inline int64_t
+DecimalNarrowTo64(NumericWideInt value)
+{
+	if (YAAP_UNLIKELY(IsDecimalSpecial(value)))
+	{
+		switch (DecimalClassify(value))
+		{
+			case DecimalSpecial::kNegInf: return kDecimal64NegInfinity;
+			case DecimalSpecial::kPosInf: return kDecimal64Infinity;
+			default:                      return kDecimal64NaN;
+		}
+	}
+	if (YAAP_UNLIKELY(!WideIntFitsInt64(value) ||
+					  IsDecimalSpecial(static_cast<int64_t>(WideIntLow64(value)))))
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+							"numeric value out of range for 64-bit decimal");
+	return static_cast<int64_t>(WideIntLow64(value));
+}
+
 /* IEEE-754 float/double NaN-aware comparisons matching PostgreSQL
  * float4_cmp_internal / float8_cmp_internal:
  * - NaN == NaN is true; NaN > any non-NaN;

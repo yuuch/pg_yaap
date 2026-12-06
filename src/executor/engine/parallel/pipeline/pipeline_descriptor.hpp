@@ -599,7 +599,10 @@ struct OutputSharedPayload {
 	uint32_t segment_row_count;
 	bool segment_backed;
 	bool finalized;
-	uint8_t _pad[2];
+	/* FETCH FIRST n ROWS WITH TIES: published with the payload because the sink
+	 * state that finalizes the sorted output may be built by any process. */
+	bool limit_with_ties;
+	uint8_t _pad[1];
 	uint64_t skip_emit_rows;
 	LWLock write_lock;
 };
@@ -737,6 +740,10 @@ struct WindowFuncDesc {
 	int64_t              lag_offset;      /* positive offset for LAG/LEAD (default 1) */
 	int64_t              start_offset;    /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
 	int64_t              end_offset;      /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
+	/* Collation ordering MIN/MAX over a string argument (InvalidOid: bytewise).
+	 * Partition rows are compared with it, like ORDER BY does for sort keys. */
+	Oid                  arg_collation_oid;
+	uint32_t             _pad1;
 };
 
 struct WindowOpBody {

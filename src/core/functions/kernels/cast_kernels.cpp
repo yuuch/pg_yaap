@@ -41,7 +41,8 @@ ReadWideFromOperand(const EvalBatchArena &arena, const StepOperand &op, uint16_t
 			? arena.ConstantInt128(op.slot)
 			: arena.TryInt128Slot(op.slot)[row];
 	}
-	return WideIntFromInt64(ReadIntFromOperandRow(arena, op, row));
+	/* A 64-bit-bank DECIMAL keeps the meaning of -Infinity / Infinity / NaN. */
+	return DecimalOperandWiden(op, ReadIntFromOperandRow(arena, op, row));
 }
 
 inline int64_t
@@ -161,10 +162,21 @@ RoundHalfAwayDivWide(NumericWideInt v, int scale_diff)
 #endif
 }
 
+/* A finite number that may take none of the 128-bit bank's special codes
+ * (see DecimalFitsBank128): beyond the bank it is out of range. */
+inline void
+CheckDecimalFitsBank128(NumericWideInt v)
+{
+	if (YAAP_UNLIKELY(!DecimalFitsBank128(v)))
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+							"numeric value out of range for 128-bit decimal");
+}
+
 inline NumericWideInt
 RescaleWideChecked(NumericWideInt v, int8_t from_scale, int8_t to_scale)
 {
-	if (from_scale == to_scale)
+	/* -Infinity / Infinity / NaN are the same value at every scale. */
+	if (from_scale == to_scale || IsDecimalSpecial(v))
 		return v;
 	if (to_scale < from_scale)
 		return RoundHalfAwayDivWide(v, from_scale - to_scale);
@@ -176,8 +188,10 @@ RescaleWideChecked(NumericWideInt v, int8_t from_scale, int8_t to_scale)
 	NumericWideInt res = 0;
 	if (__builtin_mul_overflow(v, factor, &res))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow");
+	CheckDecimalFitsBank128(res);
 	return res;
 #else
+	CheckDecimalFitsBank128(v * factor);
 	return v * factor;
 #endif
 }
@@ -204,10 +218,24 @@ struct CastToBoolOp {
 	static inline uint8_t Apply(In v) noexcept { return v != 0 ? 1u : 0u; }
 };
 
-struct TruncToU32Op {
-	static constexpr bool kCanThrow = false;
-	template <typename In>
-	static inline uint32_t Apply(In v) noexcept { return static_cast<uint32_t>(v); }
+/* PostgreSQL: `int8 -> oid` is a real cast function (i8tooid) that rejects
+ * values outside [0, 2^32-1] with "OID out of range", whereas `int4 -> oid`
+ * (and int2 via int4) is a plain binary coercion that wraps.  Truncating a
+ * bigint silently would hand back a different, valid-looking OID. */
+template <typename In>
+struct CheckedToU32Op {
+	static inline bool WillOverflow(In v) noexcept
+	{
+		if constexpr (std::is_same_v<In, int64_t>)
+			return v < 0 || v > static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+		else
+			return false;
+	}
+	static inline uint32_t ApplyUnchecked(In v) noexcept { return static_cast<uint32_t>(v); }
+	[[noreturn]] static inline void ThrowOverflow()
+	{
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "OID out of range");
+	}
 };
 
 struct U32ToI32TruncOp {
@@ -350,7 +378,7 @@ ExecuteCastIntToIntTyped(EvalCtx &ctx,
 				UnaryExecuteChecked<NarrowToI32Op<DecodePolicy>, In, int32_t>(ctx, batch, in_op, out_op);
 			return;
 		case PhysicalType::UINT32:
-			UnaryExecute<TruncToU32Op, In, uint32_t>(ctx, batch, in_op, out_op);
+			UnaryExecuteChecked<CheckedToU32Op<In>, In, uint32_t>(ctx, batch, in_op, out_op);
 			return;
 		case PhysicalType::INT64:
 		default:
@@ -401,9 +429,11 @@ WriteDecResultChecked(EvalBatchArena &arena,
 	{
 		if (out.BankType() == PhysicalType::INT128)
 			arena.SetInt128Constant(out.slot, w, false);
+		else if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+			arena.SetInt64Constant(out.slot, DecimalNarrowTo64(w), false);
 		else
 		{
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
+			if (YAAP_UNLIKELY(!DecimalFitsBank64(w)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
 			arena.SetInt64Constant(out.slot, static_cast<int64_t>(WideIntLow64(w)), false);
 		}
@@ -419,6 +449,8 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const int8_t to_scale = step.out.type.scale;
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
+	/* An integer is always a finite decimal. */
+	arena.SetDecimalMayHaveSpecial(step.out.slot, false);
 
 	auto convert = [&](int64_t v) -> NumericWideInt {
 		const NumericWideInt w = (in_op.type.id == LogicalTypeId::UINTEGER)
@@ -482,12 +514,23 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		}
 		else
 		{
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
+			if (YAAP_UNLIKELY(!DecimalFitsBank64(w)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
 			idst[row] = static_cast<int64_t>(WideIntLow64(w));
 		}
 		out_v->set_valid(row);
 	});
+}
+
+/* PostgreSQL names the target type when it refuses an infinite numeric. */
+inline const char *
+IntTargetTypeName(const LogicalType &t) noexcept
+{
+	if (t.id == LogicalTypeId::SMALLINT)
+		return "smallint";
+	if (t.id == LogicalTypeId::BIGINT)
+		return "bigint";
+	return "integer";
 }
 
 void
@@ -499,6 +542,15 @@ CastDecToIntFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const int8_t from_scale = in_op.type.scale;
 
 	auto convert = [&](NumericWideInt w) -> int64_t {
+		if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+		{
+			/* PostgreSQL: "cannot convert infinity to integer",
+			 * "cannot convert NaN to bi" "gint". */
+			const char *what = IsDecimalNaN(w) ? "NaN" : "infinity";
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+								std::string("cannot convert ") + what + " to " +
+									IntTargetTypeName(step.out.type));
+		}
 		const NumericWideInt rounded = RoundHalfAwayDivWide(w, from_scale);
 		if (!WideIntFitsInt64(rounded))
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric out of integer range");
@@ -550,12 +602,16 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const int8_t to_scale = step.out.type.scale;
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
+	/* A rescale keeps -Infinity / Infinity / NaN and every finite value finite:
+	 * the output has the input's property. */
+	const bool in_may = DecimalOperandMayHaveSpecial(ctx, arena, in_op);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
 	{
 		if (arena.ConstantIsNull(in_op.slot))
 		{
 			arena.SetNullConstant(step.out.slot, out_bank);
+			arena.SetDecimalMayHaveSpecial(step.out.slot, false);
 			return;
 		}
 		const NumericWideInt res = RescaleWideChecked(
@@ -567,6 +623,7 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	arena.ClearConstant(step.out.slot);
 	if (!in_const)
 		EnsureMaterializedFlat(arena, in_op);
+	arena.SetDecimalMayHaveSpecial(step.out.slot, in_may);
 
 	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 	const EvalValidityMask *in_v = in_const ? nullptr : arena.TryValiditySlot(in_op.slot);
@@ -588,9 +645,14 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		{
 			wdst[row] = res;
 		}
+		else if (YAAP_UNLIKELY(IsDecimalSpecial(res)))
+		{
+			/* The 64-bit bank has its own codes for -Infinity / Infinity / NaN. */
+			idst[row] = DecimalNarrowTo64(res);
+		}
 		else
 		{
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(res)))
+			if (YAAP_UNLIKELY(!DecimalFitsBank64(res)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
 			idst[row] = static_cast<int64_t>(WideIntLow64(res));
 		}
@@ -793,6 +855,13 @@ CastFloatToFloatFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 inline double
 DecimalWideToDouble(NumericWideInt w, int8_t scale, bool to_real)
 {
+	if (IsDecimalSpecial(w))
+	{
+		if (IsDecimalNaN(w))
+			return std::numeric_limits<double>::quiet_NaN();
+		return (w > WideIntFromInt64(0)) ? std::numeric_limits<double>::infinity()
+										  : -std::numeric_limits<double>::infinity();
+	}
 	if (scale >= 0 && scale <= 15 && WideIntFitsInt64(w))
 	{
 		int64_t p10 = 1;
@@ -875,8 +944,13 @@ CastDecToFloatFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 inline NumericWideInt
 DoubleToDecimalWide(double d, int8_t target_scale, bool is_real)
 {
+	/* PostgreSQL: 'NaN'::float8::numeric is NaN, 'inf'::float8::numeric is Infinity. */
 	if (DoubleIsNonFiniteBits(d))
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "cannot cast non-finite float to decimal");
+	{
+		if (std::isnan(d))
+			return kDecimalNaN;
+		return (d > 0.0) ? kDecimalInfinity : kDecimalNegInfinity;
+	}
 	char buf[64];
 	std::snprintf(buf, sizeof(buf), is_real ? "%.7g" : "%.17g", d);
 	int8_t out_scale = 0;
@@ -885,7 +959,9 @@ DoubleToDecimalWide(double d, int8_t target_scale, bool is_real)
 	bool is_wide = false;
 	if (!ParseDecimalStringScaled(std::string(buf), target_scale, false, out_scale, i64, w, is_wide))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "float to decimal conversion overflow");
-	return is_wide ? w : WideIntFromInt64(i64);
+	const NumericWideInt result = is_wide ? w : WideIntFromInt64(i64);
+	CheckDecimalFitsBank128(result);
+	return result;
 }
 
 void
@@ -908,6 +984,8 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 				return;
 			}
 			const NumericWideInt w = DoubleToDecimalWide(static_cast<double>(in.const_val), to_scale, is_real);
+			if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+				NoteDecimalSpecialProduced(ctx);
 			WriteDecResultChecked(arena, step.out, w, true);
 			return;
 		}
@@ -917,6 +995,7 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		const EvalValidityMask *in_v = in.validity;
 		NumericWideInt *wdst = out_is_128 ? arena.EnsureInt128Slot(step.out.slot) : nullptr;
 		int64_t *idst = out_is_128 ? nullptr : arena.EnsureInt64Slot(step.out.slot);
+		bool saw_special = false;
 
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
@@ -932,12 +1011,21 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 			}
 			else
 			{
-				if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
-					throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
-				idst[row] = static_cast<int64_t>(WideIntLow64(w));
+				if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+					idst[row] = DecimalNarrowTo64(w);
+				else
+				{
+					if (YAAP_UNLIKELY(!DecimalFitsBank64(w)))
+						throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
+					idst[row] = static_cast<int64_t>(WideIntLow64(w));
+				}
 			}
+			saw_special |= IsDecimalSpecial(w);
 			out_v->set_valid(row);
 		});
+		arena.SetDecimalMayHaveSpecial(step.out.slot, saw_special);
+		if (saw_special)
+			NoteDecimalSpecialProduced(ctx);
 	};
 
 	if (in_f32)
@@ -1432,6 +1520,10 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	auto parse_dec = [&](const char *ptr, uint32_t len) -> NumericWideInt {
 		if (ptr == nullptr)
 			ptr = "";
+		/* PostgreSQL numeric_in reads NaN / Infinity (also "inf") in any case. */
+		DecimalSpecial kind = DecimalSpecial::kNone;
+		if (ParseDecimalSpecial(std::string(ptr, len), kind))
+			return DecimalSpecialValue(kind);
 		int8_t out_scale = 0;
 		int64_t i64 = 0;
 		NumericWideInt w = WideIntFromInt64(0);
@@ -1440,7 +1532,9 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								"invalid input syntax for type numeric: \"" +
 									std::string(ptr, len) + "\"");
-		return is_wide ? w : WideIntFromInt64(i64);
+		const NumericWideInt result = is_wide ? w : WideIntFromInt64(i64);
+		CheckDecimalFitsBank128(result);
+		return result;
 	};
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
@@ -1450,7 +1544,10 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			arena.SetNullConstant(step.out.slot, out_bank);
 			return;
 		}
-		WriteDecResultChecked(arena, step.out, parse_dec(batch.GetStringPtr(in.const_val), in.const_val.len), true);
+		const NumericWideInt w = parse_dec(batch.GetStringPtr(in.const_val), in.const_val.len);
+		if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+			NoteDecimalSpecialProduced(ctx);
+		WriteDecResultChecked(arena, step.out, w, true);
 		return;
 	}
 
@@ -1460,6 +1557,7 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const EvalValidityMask *in_v = in.validity;
 	NumericWideInt *wdst = out_is_128 ? arena.EnsureInt128Slot(step.out.slot) : nullptr;
 	int64_t *idst = out_is_128 ? nullptr : arena.EnsureInt64Slot(step.out.slot);
+	bool saw_special = false;
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
@@ -1473,14 +1571,23 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		{
 			wdst[row] = w;
 		}
+		else if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
+		{
+			/* The 64-bit bank has its own codes for -Infinity / Infinity / NaN. */
+			idst[row] = DecimalNarrowTo64(w);
+		}
 		else
 		{
-			if (YAAP_UNLIKELY(!WideIntFitsInt64(w)))
+			if (YAAP_UNLIKELY(!DecimalFitsBank64(w)))
 				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow for 64-bit decimal");
 			idst[row] = static_cast<int64_t>(WideIntLow64(w));
 		}
+		saw_special |= IsDecimalSpecial(w);
 		out_v->set_valid(row);
 	});
+	arena.SetDecimalMayHaveSpecial(step.out.slot, saw_special);
+	if (saw_special)
+		NoteDecimalSpecialProduced(ctx);
 }
 
 inline double

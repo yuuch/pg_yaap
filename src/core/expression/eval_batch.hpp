@@ -61,6 +61,14 @@ class EvalBatchArena {
 public:
 	virtual ~EvalBatchArena() = default;
 
+protected:
+	/* Storage of the per-vector property, see DecimalMayHaveSpecial(). */
+	uint64_t *dec_chunk_mask_ = nullptr;
+	uint64_t *dec_scratch_mask_ = nullptr;
+	uint8_t dec_scratch_base_ = UINT8_MAX;
+
+public:
+
 	virtual EvalStringRef StoreStringBytes(const char *data, uint32_t len) = 0;
 	virtual const char *StringArenaData() const noexcept = 0;
 	virtual char *ReserveStringArena(uint32_t min_extra,
@@ -117,6 +125,57 @@ public:
 	virtual void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) = 0;
 	virtual void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) = 0;
 
+	/*
+	 * Per-vector property "this DECIMAL vector may hold a special NUMERIC value".
+	 * False is a promise by the producer of the vector that it holds none; true
+	 * (also the state of a freshly reset vector) means "unknown or some".  It is
+	 * consulted only once the query has produced a special value
+	 * (EvalCtx::decimal_special_seen), so both accessors are plain inline code:
+	 * the hot DECIMAL kernels call them once per batch.  An arena that binds no
+	 * masks reports "may" for every slot and ignores the promises.
+	 */
+	void BindDecimalSpecialMasks(uint64_t *chunk_mask_words,
+								 uint64_t *scratch_mask_words,
+								 uint8_t scratch_base) noexcept
+	{
+		dec_chunk_mask_ = chunk_mask_words;
+		dec_scratch_mask_ = scratch_mask_words;
+		dec_scratch_base_ = scratch_base;
+	}
+
+	bool DecimalMayHaveSpecial(uint8_t slot) const noexcept
+	{
+		if (slot >= dec_scratch_base_)
+		{
+			return dec_scratch_mask_ == nullptr ||
+				   ((*dec_scratch_mask_ >> (slot - dec_scratch_base_)) & uint64_t{1}) != 0;
+		}
+		return dec_chunk_mask_ == nullptr ||
+			   ((dec_chunk_mask_[slot >> 6] >> (slot & 63u)) & uint64_t{1}) != 0;
+	}
+
+	void SetDecimalMayHaveSpecial(uint8_t slot, bool may) noexcept
+	{
+		uint64_t *word = nullptr;
+		unsigned shift = 0;
+		if (slot >= dec_scratch_base_)
+		{
+			if (dec_scratch_mask_ == nullptr)
+				return;
+			word = dec_scratch_mask_;
+			shift = static_cast<unsigned>(slot - dec_scratch_base_);
+		}
+		else
+		{
+			if (dec_chunk_mask_ == nullptr)
+				return;
+			word = dec_chunk_mask_ + (slot >> 6);
+			shift = slot & 63u;
+		}
+		const uint64_t bit = uint64_t{1} << shift;
+		*word = may ? (*word | bit) : (*word & ~bit);
+	}
+
 	virtual bool HasDictionary(uint8_t slot) const noexcept = 0;
 	virtual uint8_t DictionarySourceSlot(uint8_t slot) const noexcept = 0;
 	virtual const uint16_t *DictionaryIndices(uint8_t slot) const noexcept = 0;
@@ -134,6 +193,15 @@ struct EvalCtx {
 	const uint16_t *active_rows_override = nullptr;
 	uint16_t active_count_override = 0;
 	bool partial_selection = false;
+	/*
+	 * True once the query has produced a special NUMERIC value (-Infinity,
+	 * Infinity, NaN); see decimal_special::Seen().  While it is false the DECIMAL
+	 * kernels know that no vector holds one and skip their special-value paths.
+	 * The executor sets it at entry; a kernel that produces one sets it for the
+	 * steps after it.  The default is the conservative value for kernels that are
+	 * called directly.
+	 */
+	bool decimal_special_seen = true;
 };
 
 struct EvalBatch {

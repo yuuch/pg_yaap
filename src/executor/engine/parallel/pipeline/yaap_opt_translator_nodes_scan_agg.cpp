@@ -119,6 +119,7 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 	out.final_sort_keys = child.final_sort_keys;
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
+	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -458,6 +459,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	out.final_sort_keys = std::move(remapped_sort_keys);
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
+	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -711,6 +713,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	}
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	if (!deferred_scan_filters.empty())
 	{
@@ -992,6 +995,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 	out.final_sort_keys = std::move(child.final_sort_keys);
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
+	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, agg.estimated_cardinality));
 	if (!BuildOptimizerAggOutput(agg, &child.outputs, child.cols, child.schema, agg_state, out.cols, out.schema))
 		return false;
@@ -1181,6 +1185,7 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 	}
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	return true;
 }
@@ -1311,6 +1316,7 @@ TranslateCteScanNode(const PhysicalCTEScan &scan,
 	out.outputs = scan.outputs;
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = context->estimated_groups;
 	return true;
 }
@@ -1451,6 +1457,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 	out.final_sort_keys = std::move(child.final_sort_keys);
 	out.limit_count = child.limit_count;
 	out.limit_offset = child.limit_offset;
+	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, distinct.estimated_cardinality));
 	return true;
 }
@@ -1896,6 +1903,7 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	out.outputs = setop.outputs;
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_with_ties = false;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, setop.estimated_cardinality));
 	return true;
 }
@@ -2248,6 +2256,22 @@ TranslateWindowNode(const PhysicalWindow &window,
 		desc.out_chunk_slot = out_slot;
 		desc.out_storage_phys = out_cs.storage_phys;
 		desc.out_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(out_cs) ? 1 : 0;
+		if (kind == pg_yaap::pipeline::WindowFuncKind::MIN ||
+			kind == pg_yaap::pipeline::WindowFuncKind::MAX)
+		{
+			/* MIN/MAX over strings order the partition rows with the argument's
+			 * collation; comparing bytes answered with the wrong row wherever
+			 * the database locale does not sort by bytes. */
+			const yaap::core::LogicalType arg_lt =
+				(w < window.window_exprs.size() && !window.window_exprs[w].args.empty() &&
+				 window.window_exprs[w].args[0] != nullptr)
+					? window.window_exprs[w].args[0]->return_type
+					: yaap::core::LogicalType::Invalid();
+			desc.arg_collation_oid = NormalizeSortCollationOid(
+				arg_lt, desc.arg_col_idx < effective_schema.size()
+					? effective_schema[desc.arg_col_idx].logical_type
+					: yaap::core::LogicalType::Invalid());
+		}
 		wf_descs.push_back(desc);
 		wf_out_schemas.push_back(out_cs);
 	}
@@ -2334,6 +2358,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 	}
 	out.final_sort_keys.clear();
 	out.limit_count = 0;
+	out.limit_with_ties = false;
 	out.limit_offset = 0;
 	out.estimated_groups = 0;
 	return true;

@@ -1994,6 +1994,83 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 		}
 	}
 
+	/* 2b. Multibyte UTF-8 prefix_slice (kStrPrefixSlice) counts codepoints, not bytes,
+	 * and invalid UTF-8 sequences in length/prefix_slice/substring raise INVALID_TEXT_REPRESENTATION. */
+	{
+		TestEvalBatchArena arena;
+		EvalStringRef *in_col = arena.EnsureStringSlot(0);
+		arena.EnsureValiditySlot(0);
+		const std::string utf8_src = "\xe2\x80\xa6" "\xf0\x9f\x9a\x80" "x"; /* 3-byte ellipsis + 4-byte rocket + ASCII */
+		in_col[0] = arena.StoreStringBytes(utf8_src.data(), static_cast<uint32_t>(utf8_src.size()));
+		const std::string mixed = "caf\xc3\xa9"; /* 4 codepoints, 5 bytes */
+		in_col[1] = arena.StoreStringBytes(mixed.data(), static_cast<uint32_t>(mixed.size()));
+
+		EvalBatch batch{};
+		batch.arena = &arena;
+		batch.physical_count = 2;
+		EvalCtx ctx{};
+		auto &freg = FunctionRegistry::Instance();
+
+		ExprProgram prog;
+		const uint16_t f_left = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrPrefixSlice, "left",
+			{LogicalType::Varchar(), LogicalType::Integer()},
+			LogicalType::Varchar()));
+		const uint16_t f_len = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLength, "length",
+			{LogicalType::Varchar()},
+			LogicalType::Integer()));
+		StepOperand oin = MakeStepOperand(0, LogicalType::Varchar());
+		StepOperand olen1 = MakeStepOperand(1, LogicalType::Integer());
+		StepOperand oleft = MakeStepOperand(2, LogicalType::Varchar());
+		StepOperand olen = MakeStepOperand(3, LogicalType::Integer());
+		SerializedExprStep s_c{};
+		s_c.kind = StepKind::CONST_INT32;
+		s_c.out = olen1;
+		s_c.imm_u64 = 1;
+		prog.AppendStep(s_c);
+		std::vector<StepOperand> left_args{oin, olen1};
+		std::vector<StepOperand> len_args{oin};
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_left, {}, 0, 0, oleft, 0, 0, 0}, &left_args);
+		prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_len, {}, 0, 0, olen, 0, 0, 0}, &len_args);
+		prog.exprs.push_back(BoundExprDesc{0, 2, 2, 0, 0});
+		prog.exprs.push_back(BoundExprDesc{2, 1, 3, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		const char *base = arena.StringArenaData();
+		const EvalStringRef *r_left = arena.TryStringSlot(2);
+		const int32_t *r_len = arena.TryInt32Slot(3);
+		assert(r_left != nullptr);
+		assert(r_len != nullptr);
+		assert(r_left[0].len == 3);
+		assert(std::memcmp(EvalStringDataPtr(r_left[0], base), "\xe2\x80\xa6", 3) == 0);
+		assert(r_left[1].len == 1);
+		assert(std::memcmp(EvalStringDataPtr(r_left[1], base), "c", 1) == 0);
+		assert(r_len[0] == 3);
+		assert(r_len[1] == 4);
+
+		/* Invalid UTF-8 trailing sequence triggers INVALID_TEXT_REPRESENTATION. */
+		TestEvalBatchArena bad_arena;
+		EvalStringRef *bad_in = bad_arena.EnsureStringSlot(0);
+		bad_arena.EnsureValiditySlot(0);
+		const std::string trunc = "caf\xc3";
+		bad_in[0] = bad_arena.StoreStringBytes(trunc.data(), static_cast<uint32_t>(trunc.size()));
+		EvalBatch bad_batch{};
+		bad_batch.arena = &bad_arena;
+		bad_batch.physical_count = 1;
+		bool threw_invalid_utf8 = false;
+		try
+		{
+			ExprExecutor::Execute(ctx, bad_batch, prog);
+		}
+		catch (const CoreEvalError &e)
+		{
+			threw_invalid_utf8 = (e.code() == CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+		}
+		assert(threw_invalid_utf8);
+	}
+
 	/* 3. REAL overflow via kCastFloatToFloat throws CoreErrorCode::NUMERIC_OUT_OF_RANGE. */
 	{
 		TestEvalBatchArena arena;

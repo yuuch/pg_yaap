@@ -36,6 +36,7 @@ public:
 	uint16_t                n_sort_keys = 0;
 	uint64                  max_emit_rows = 0;
 	uint64                  skip_emit_rows = 0;
+	bool                    limit_with_ties = false;
 	buffer::YaapSegmentedTdc segmented_writer;
 	bool                    segmented_writer_initialized = false;
 };
@@ -162,6 +163,10 @@ public:
 		return true;
 	}
 	void SetSkipEmitRows(uint64 skip_rows) { skip_emit_rows_ = skip_rows; }
+	/* `FETCH FIRST n ROWS WITH TIES`: after the LIMIT window, every row that
+	 * compares equal to the last emitted row on all final sort keys is emitted
+	 * too.  Only meaningful together with final sort keys. */
+	void SetLimitWithTies(bool with_ties) { limit_with_ties_ = with_ties; }
 
 private:
 	DestReceiver *dest_;
@@ -175,6 +180,7 @@ private:
 	uint32_t      tdc_max_rows_;
 	uint64        max_emit_rows_;
 	uint64        skip_emit_rows_ = 0;
+	bool          limit_with_ties_ = false;
 	OpDescriptor *desc_;
 	PgVector<OpDescriptor *> desc_list_;
 };

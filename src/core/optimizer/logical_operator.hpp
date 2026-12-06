@@ -235,6 +235,9 @@ class LogicalLimit : public LogicalOperator {
 public:
 	std::unique_ptr<Expression> limit_count;
 	std::unique_ptr<Expression> limit_offset;
+	/* SQL `FETCH FIRST n ROWS WITH TIES`: after the first n rows (per the
+	 * ORDER BY below the limit) every peer of the n-th row is also returned. */
+	bool limit_with_ties = false;
 
 	LogicalLimit() : LogicalOperator(LogicalOperatorType::LOGICAL_LIMIT) {}
 };

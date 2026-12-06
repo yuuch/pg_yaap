@@ -970,6 +970,7 @@ PhysicalPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, Operator
 	(void) input.local_state;
 	(void) ctx;
 	out.reset();
+	ResetAggregateOutputDecimalSpecial(global.layout, out);
 	if (!global.payload->finalized)
 		return SourceResultType::FINISHED;
 	if (global.global_tdc == nullptr || !global.global_tdc->finalized)

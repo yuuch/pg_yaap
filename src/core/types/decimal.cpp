@@ -1,5 +1,6 @@
 #include "types/decimal.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <stdexcept>
 
@@ -99,8 +100,22 @@ CountDecimalDigitsInt64(int64_t value) noexcept
 }
 
 std::string
+FormatDecimalSpecial(DecimalSpecial kind)
+{
+	switch (kind)
+	{
+		case DecimalSpecial::kNegInf: return "-Infinity";
+		case DecimalSpecial::kPosInf: return "Infinity";
+		default:                      return "NaN";
+	}
+}
+
+std::string
 FormatWideIntDecimal(NumericWideInt value, int scale)
 {
+	if (IsDecimalSpecial(value))
+		return FormatDecimalSpecial(DecimalClassify(value));
+
 	char digits[48];
 	int ndigits = 0;
 	const bool neg = value < WideIntFromInt64(0);
@@ -168,6 +183,43 @@ FormatWideIntDecimal(NumericWideInt value, int scale)
 			out.push_back(digits[i]);
 	}
 	return out;
+}
+
+bool
+ParseDecimalSpecial(const std::string &text, DecimalSpecial &out_kind)
+{
+	size_t pos = 0;
+	const size_t n = text.size();
+	while (pos < n && std::isspace(static_cast<unsigned char>(text[pos])))
+		++pos;
+	bool negative = false;
+	bool has_sign = false;
+	if (pos < n && (text[pos] == '-' || text[pos] == '+'))
+	{
+		negative = text[pos] == '-';
+		has_sign = true;
+		++pos;
+	}
+	size_t end = n;
+	while (end > pos && std::isspace(static_cast<unsigned char>(text[end - 1])))
+		--end;
+	const size_t len = end - pos;
+	const char *s = text.data() + pos;
+	auto is_word = [&](const char *word, size_t word_len) {
+		return len == word_len && std::equal(s, s + len, word,
+			[](char a, char b) {
+				return std::tolower(static_cast<unsigned char>(a)) ==
+					   std::tolower(static_cast<unsigned char>(b));
+			});
+	};
+	/* PostgreSQL reads "NaN" only without a sign: '-nan' is invalid input. */
+	if (is_word("nan", 3) && !has_sign)
+		out_kind = DecimalSpecial::kNaN;
+	else if (is_word("inf", 3) || is_word("infinity", 8))
+		out_kind = negative ? DecimalSpecial::kNegInf : DecimalSpecial::kPosInf;
+	else
+		return false;
+	return true;
 }
 
 bool
@@ -269,5 +321,48 @@ ParseDecimalStringScaled(const std::string &text,
 	out_i64 = out_is_wide ? 0 : static_cast<int64_t>(WideIntLow64(accum));
 	return true;
 }
+
+namespace decimal_special {
+
+namespace {
+/* The query's shared word once this thread attached to it, and a word of the
+ * thread's own for what it produced before that (or without attaching). */
+thread_local uint32_t *tls_shared_flag = nullptr;
+thread_local uint32_t tls_thread_flag = 0;
+}  // namespace
+
+void
+Attach(uint32_t *shared_flag) noexcept
+{
+	/* A note taken before attaching (or without a Detach in between) belongs to
+	 * the query being attached to as far as anyone can tell: keep it. */
+	if (tls_thread_flag != 0 && shared_flag != nullptr)
+		__atomic_store_n(shared_flag, 1u, __ATOMIC_RELEASE);
+	tls_shared_flag = shared_flag;
+}
+
+void
+Detach() noexcept
+{
+	tls_shared_flag = nullptr;
+	tls_thread_flag = 0;
+}
+
+void
+Note() noexcept
+{
+	tls_thread_flag = 1;
+	if (tls_shared_flag != nullptr)
+		__atomic_store_n(tls_shared_flag, 1u, __ATOMIC_RELEASE);
+}
+
+bool
+Seen() noexcept
+{
+	return tls_thread_flag != 0 ||
+		   (tls_shared_flag != nullptr && __atomic_load_n(tls_shared_flag, __ATOMIC_ACQUIRE) != 0);
+}
+
+}  // namespace decimal_special
 
 }  // namespace yaap::core

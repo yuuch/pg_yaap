@@ -2095,11 +2095,24 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			if (local.layout->aggregate_count > global.distinct_agg_count)
 			{
 				group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
+				/* A SUM / AVG / STDDEV input that may hold a special NUMERIC value
+				 * is updated the row-at-a-time way (UpdateAggregateSpecial). */
+				const bool decimal_special_input = DecimalAggInputMayHaveSpecial(local.layout, in);
 				for (uint16_t i = 0; i < count; ++i)
 				{
 					uint8_t *row_ptr = group_tdc->rows +
 						static_cast<size_t>(results[i].canonical_row_idx) * group_tdc->row_width;
 					const uint16_t r = results[i].row_idx;
+					if (decimal_special_input)
+					{
+						for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
+						{
+							const TdcAggregateDesc &agg = local.layout->aggregates[a];
+							if (agg.kind != TdcAggKind::COUNT_DISTINCT_NONNULL)
+								UpdateAggregateSpecial(agg, row_ptr, in, r, group_tdc);
+						}
+						continue;
+					}
 					for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
 					{
 						const TdcAggregateDesc &agg = local.layout->aggregates[a];
@@ -2501,6 +2514,16 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			std::memcpy(&count, row_ptr + agg.offset + 16, sizeof(count));
 			if (count != 0)
 			{
+				if (DecimalSumHasSpecial(count))
+				{
+					/* NaN / +Infinity / -Infinity was summed: PostgreSQL's result. */
+					sum = DecimalSumSpecialResult(count);
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					sum = DecimalSumFiniteResult(sum);
+				}
 				chunk.int128_columns[out_col][row_idx] = sum;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -2519,9 +2542,16 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			std::memcpy(&count, row_ptr + agg.offset + 16, sizeof(count));
 			if (count != 0)
 			{
-				const NumericWideInt scale = WideIntFromInt64(kDenseAggAvgScaleFactor);
-				const NumericWideInt cnt = WideIntFromInt64(count);
-				const NumericWideInt widened = (sum / cnt) * scale + ((sum % cnt) * scale) / cnt;
+				NumericWideInt widened = WideIntFromInt64(0);
+				if (DecimalSumHasSpecial(count))
+				{
+					widened = DecimalSumSpecialResult(count);
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					widened = DecimalSumAverage(sum, DecimalSumCount(count), kDenseAggAvgScaleFactor);
+				}
 				chunk.int128_columns[out_col][row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -2540,10 +2570,20 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			std::memcpy(&m2, row_ptr + agg.offset + 16, sizeof(m2));
 			if (count >= 2)
 			{
-				const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
-				const double stddev = std::sqrt(var);
-				const double scaled_val = stddev * static_cast<double>(kDenseAggAvgScaleFactor);
-				const NumericWideInt widened = static_cast<NumericWideInt>(scaled_val + 0.5);
+				NumericWideInt widened = WideIntFromInt64(0);
+				if (std::isnan(m2))
+				{
+					/* A special input: PostgreSQL's stddev is NaN. */
+					widened = yaap::core::kDecimalNaN;
+					chunk.set_dec_may_have_special(out_col);
+				}
+				else
+				{
+					const double var = (m2 > 0.0 ? m2 : 0.0) / static_cast<double>(count - 1);
+					const double stddev = std::sqrt(var);
+					const double scaled_val = stddev * static_cast<double>(kDenseAggAvgScaleFactor);
+					widened = static_cast<NumericWideInt>(scaled_val + 0.5);
+				}
 				chunk.int128_columns[out_col][row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
@@ -2566,6 +2606,8 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			else
 			{
 				HashAggWriteSignedToBank(chunk, out_col, row_idx, agg.output_phys, v);
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -2582,6 +2624,8 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			else
 			{
 				HashAggWriteSignedToBank(chunk, out_col, row_idx, agg.output_phys, v);
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -2600,6 +2644,8 @@ GatherDenseAggregateOutput(const TupleDataLayout *layout,
 			else
 			{
 				chunk.int128_columns[out_col][row_idx] = v;
+				if (yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -2788,6 +2834,16 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 					const uint16_t out_row = static_cast<uint16_t>(out_row_base + r);
 					if (cnt != 0)
 					{
+						if (DecimalSumHasSpecial(cnt))
+						{
+							/* NaN / +Infinity / -Infinity was summed: PostgreSQL's result. */
+							sum = DecimalSumSpecialResult(cnt);
+							chunk.set_dec_may_have_special(out_col);
+						}
+						else
+						{
+							sum = DecimalSumFiniteResult(sum);
+						}
 						dst[r] = sum;
 						chunk.set_valid(out_col, out_row);
 					}
@@ -2815,6 +2871,8 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 					else
 					{
 						HashAggWriteSignedToBank(chunk, out_col, out_row, agg.output_phys, v);
+						if (yaap::core::IsDecimalSpecial(v))
+							chunk.set_dec_may_have_special(out_col);
 						chunk.set_valid(out_col, out_row);
 					}
 				}
@@ -2836,6 +2894,8 @@ GatherDenseAggregateOutputBatch(const TupleDataLayout *layout,
 					else
 					{
 						HashAggWriteSignedToBank(chunk, out_col, out_row, agg.output_phys, v);
+						if (yaap::core::IsDecimalSpecial(v))
+							chunk.set_dec_may_have_special(out_col);
 						chunk.set_valid(out_col, out_row);
 					}
 				}
@@ -3987,7 +4047,7 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 		const bool input_bank_ok =
 			(agg0.kind == TdcAggKind::COUNT_STAR || agg0.kind == TdcAggKind::COUNT_NONNULL) ||
 			yaap::core::CanonicalBankType(agg0.input_phys) == yaap::core::PhysicalType::INT64;
-		if (supported_agg && input_bank_ok)
+		if (supported_agg && input_bank_ok && !DecimalAggInputMayHaveSpecial(local.layout, in))
 		{
 			const uint16_t key_slot = local.layout->columns[0].src_col_idx;
 			const int32_t *__restrict keys = in.int32_columns[key_slot];
@@ -4173,6 +4233,7 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 			if (state == nullptr)
 				elog(ERROR, "pg_yaap: local segmented hash aggregate buffer state missing");
 			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
+			const bool decimal_special_input = DecimalAggInputMayHaveSpecial(local.layout, in);
 			for (uint16_t i = 0; i < probe_count; ++i)
 			{
 				const uint16_t row_idx = part_rows[i];
@@ -4192,7 +4253,10 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 					state, &writer, &part.segment_row_count, local.layout, in, row_idx,
 					hashes[row_idx], &row_store, &row);
 				(void) inserted;
-				UpdateAggregates(local.layout, row, in, row_idx, row_store);
+				if (decimal_special_input)
+					UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store);
+				else
+					UpdateAggregates(local.layout, row, in, row_idx, row_store);
 			}
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
@@ -5258,6 +5322,7 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 	auto &global = static_cast<HashAggGlobalSourceState &>(input.global_state);
 	auto &local = static_cast<HashAggLocalSourceState &>(input.local_state);
 	out.reset();
+	ResetAggregateOutputDecimalSpecial(global.layout, out);
 
 	/* global.finalized is a stale snapshot from GetGlobalSourceState() time;
 	 * only the DSA-resident wrapper flag is authoritative across runtimes. */

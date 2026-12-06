@@ -29,8 +29,11 @@
 
 extern "C" {
 #include "postgres.h"
+#include "utils/elog.h"
+#include "utils/errcodes.h"
 }
 
+#include "types/decimal.hpp"
 #include "types/physical_type.hpp"
 
 #include <cstdint>
@@ -126,6 +129,113 @@ enum class TdcAggKind : uint8_t {
 };
 
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
+
+/*
+ * SUM_NUMERIC / AVG_NUMERIC state: the 128-bit sum of the finite inputs at
+ * `offset`, then a 64-bit word at offset + 16.  Its low 61 bits count the finite
+ * inputs; the top three say that an input was NaN, +Infinity or -Infinity.
+ *
+ * PostgreSQL keeps those apart from the finite sum too (NumericAggState): a NaN
+ * input makes the result NaN, so does meeting both infinities, one kind of
+ * infinity alone makes the result that infinity, and otherwise the finite inputs
+ * decide (SUM is their sum, AVG their average).  The state stays 24 bytes and
+ * needs no alignment change.
+ *
+ * An update that knows its input is finite only adds to the sum and to the low
+ * bits of the word, which keeps flags that are already there.
+ */
+constexpr int64_t kDecSumFlagNaN    = INT64_C(1) << 63;
+constexpr int64_t kDecSumFlagPosInf = INT64_C(1) << 62;
+constexpr int64_t kDecSumFlagNegInf = INT64_C(1) << 61;
+constexpr int64_t kDecSumCountMask  = (INT64_C(1) << 61) - 1;
+constexpr int64_t kDecSumFlags      = kDecSumFlagNaN | kDecSumFlagPosInf | kDecSumFlagNegInf;
+
+/* The flag of a special value (a 128-bit-bank code); 0 for a finite one. */
+inline int64_t
+DecimalSumFlagOf(yaap::core::NumericWideInt value) noexcept
+{
+	switch (yaap::core::DecimalClassify(value))
+	{
+		case yaap::core::DecimalSpecial::kNaN:    return kDecSumFlagNaN;
+		case yaap::core::DecimalSpecial::kPosInf: return kDecSumFlagPosInf;
+		case yaap::core::DecimalSpecial::kNegInf: return kDecSumFlagNegInf;
+		default:                                  return 0;
+	}
+}
+
+/* The state saw a special input: the result is a special value, not the sum. */
+inline bool
+DecimalSumHasSpecial(int64_t word) noexcept
+{
+	return (word & kDecSumFlags) != 0;
+}
+
+inline int64_t
+DecimalSumCount(int64_t word) noexcept
+{
+	return word & kDecSumCountMask;
+}
+
+/*
+ * The finite sum of a SUM / AVG state as a result.  A sum this large is beyond
+ * the 128-bit bank: it would take the code of -Infinity / Infinity / NaN (or has
+ * wrapped onto one), so it is reported out of range instead of being read as a
+ * special value.
+ */
+inline yaap::core::NumericWideInt
+DecimalSumFiniteResult(yaap::core::NumericWideInt sum)
+{
+	if (!yaap::core::DecimalFitsBank128(sum))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("numeric value out of range for 128-bit decimal")));
+	return sum;
+}
+
+/*
+ * AVG of `cnt` finite inputs whose sum is `sum`:
+ * (sum / cnt) * scale_factor + ((sum % cnt) * scale_factor) / cnt.
+ * Every step is checked: an average of large 128-bit values does not fit the
+ * bank once it is brought to the extra decimals of the result (it used to wrap
+ * onto a wrong number).
+ */
+inline yaap::core::NumericWideInt
+DecimalSumAverage(yaap::core::NumericWideInt sum, int64_t cnt, int64_t scale_factor)
+{
+	const yaap::core::NumericWideInt cnt_w = yaap::core::WideIntFromInt64(cnt);
+	const yaap::core::NumericWideInt factor = yaap::core::WideIntFromInt64(scale_factor);
+	yaap::core::NumericWideInt whole = yaap::core::WideIntFromInt64(0);
+	yaap::core::NumericWideInt rest = yaap::core::WideIntFromInt64(0);
+	yaap::core::NumericWideInt res = yaap::core::WideIntFromInt64(0);
+	bool overflow = false;
+#if defined(__SIZEOF_INT128__)
+	overflow = __builtin_mul_overflow(sum / cnt_w, factor, &whole) ||
+			   __builtin_mul_overflow(sum % cnt_w, factor, &rest) ||
+			   __builtin_add_overflow(whole, rest / cnt_w, &res);
+	if (!overflow)
+		overflow = !yaap::core::DecimalFitsBank128(res);
+#else
+	res = (sum / cnt_w) * factor + ((sum % cnt_w) * factor) / cnt_w;
+#endif
+	if (overflow)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("numeric value out of range for 128-bit decimal")));
+	return res;
+}
+
+/* The special value PostgreSQL returns for this state (128-bit-bank code). */
+inline yaap::core::NumericWideInt
+DecimalSumSpecialResult(int64_t word) noexcept
+{
+	const bool both_infinities =
+		(word & kDecSumFlagPosInf) != 0 && (word & kDecSumFlagNegInf) != 0;
+	if ((word & kDecSumFlagNaN) != 0 || both_infinities)
+		return yaap::core::kDecimalNaN;
+	if ((word & kDecSumFlagPosInf) != 0)
+		return yaap::core::kDecimalInfinity;
+	return yaap::core::kDecimalNegInfinity;
+}
 
 /*
  * Per-column descriptor.

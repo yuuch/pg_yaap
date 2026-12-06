@@ -197,6 +197,185 @@ WideIntFitsInt64(NumericWideInt value) noexcept
 		   value <= WideIntFromInt64(std::numeric_limits<int64_t>::max());
 }
 
+/*
+ * Special NUMERIC values (-Infinity, Infinity, NaN) of a DECIMAL value.
+ *
+ * PostgreSQL's NUMERIC has them: EXTRACT(year FROM 'infinity'::timestamp) is
+ * Infinity, a column holds 'NaN'.  Each DECIMAL bank codes them as the integers
+ * just outside every representable finite number, so the plain signed integer
+ * order is PostgreSQL's order (-Infinity < finite < Infinity < NaN) and NaN
+ * equals NaN.  Sorts, comparisons of equally scaled operands, GROUP BY /
+ * DISTINCT / hash joins and MIN / MAX therefore need no special casing; only
+ * arithmetic, casts and SUM / AVG look at the codes.
+ *
+ *   128-bit bank:  -Infinity = INT128_MIN,  Infinity = INT128_MAX - 1,
+ *                  NaN = INT128_MAX
+ *   64-bit bank:   -Infinity = INT64_MIN + 1,  Infinity = INT64_MAX - 2,
+ *                  NaN = INT64_MAX - 1
+ *
+ * The 64-bit bank keeps INT64_MIN and INT64_MAX unused because the 8-byte
+ * MIN_NUMERIC / MAX_NUMERIC aggregate states use them as "no value yet".
+ * A finite DECIMAL(18, s) is below 10^18 in magnitude and the arithmetic is
+ * overflow checked, so an ordinary value can never look special.
+ */
+enum class DecimalSpecial : uint8_t {
+	kNone = 0,
+	kNegInf = 1,
+	kPosInf = 2,
+	kNaN = 3,
+};
+
+#if defined(__SIZEOF_INT128__)
+inline constexpr NumericWideInt kDecimalNegInfinity =
+	static_cast<NumericWideInt>(static_cast<unsigned __int128>(1) << 127);
+inline constexpr NumericWideInt kDecimalInfinity =
+	static_cast<NumericWideInt>((~static_cast<unsigned __int128>(0) >> 1) - 1);
+inline constexpr NumericWideInt kDecimalNaN =
+	static_cast<NumericWideInt>(~static_cast<unsigned __int128>(0) >> 1);
+#else
+inline const NumericWideInt kDecimalNegInfinity = MakeWideIntBits(0, INT64_MIN);
+inline const NumericWideInt kDecimalInfinity = MakeWideIntBits(UINT64_MAX - 1, INT64_MAX);
+inline const NumericWideInt kDecimalNaN = MakeWideIntBits(UINT64_MAX, INT64_MAX);
+#endif
+
+inline constexpr int64_t kDecimal64NegInfinity = std::numeric_limits<int64_t>::min() + 1;
+inline constexpr int64_t kDecimal64Infinity = std::numeric_limits<int64_t>::max() - 2;
+inline constexpr int64_t kDecimal64NaN = std::numeric_limits<int64_t>::max() - 1;
+
+template <typename Bank>
+struct DecimalSpecialCodes;
+
+template <>
+struct DecimalSpecialCodes<int64_t> {
+	static constexpr int64_t kNegInf = kDecimal64NegInfinity;
+	static constexpr int64_t kPosInf = kDecimal64Infinity;
+	static constexpr int64_t kNaN = kDecimal64NaN;
+};
+
+template <>
+struct DecimalSpecialCodes<NumericWideInt> {
+	static constexpr NumericWideInt kNegInf = kDecimalNegInfinity;
+	static constexpr NumericWideInt kPosInf = kDecimalInfinity;
+	static constexpr NumericWideInt kNaN = kDecimalNaN;
+};
+
+/* Which special value `value` is; kNone for every finite number. */
+template <typename Bank>
+inline DecimalSpecial
+DecimalClassify(Bank value) noexcept
+{
+	return value <= DecimalSpecialCodes<Bank>::kNegInf
+			   ? DecimalSpecial::kNegInf
+			   : (value >= DecimalSpecialCodes<Bank>::kPosInf
+					  ? (value == DecimalSpecialCodes<Bank>::kNaN ? DecimalSpecial::kNaN
+																  : DecimalSpecial::kPosInf)
+					  : DecimalSpecial::kNone);
+}
+
+/*
+ * In the 64-bit bank the three codes are not the extremes of the type: exactly
+ * they are special, and INT64_MIN / INT64_MAX stay the finite numbers they
+ * always were (below and above the codes).
+ */
+template <>
+inline DecimalSpecial
+DecimalClassify<int64_t>(int64_t value) noexcept
+{
+	return value == kDecimal64NegInfinity ? DecimalSpecial::kNegInf
+		   : value == kDecimal64Infinity ? DecimalSpecial::kPosInf
+		   : value == kDecimal64NaN ? DecimalSpecial::kNaN
+		   : DecimalSpecial::kNone;
+}
+
+template <typename Bank>
+inline bool
+IsDecimalSpecial(Bank value) noexcept
+{
+	return DecimalClassify(value) != DecimalSpecial::kNone;
+}
+
+constexpr bool
+IsDecimalInfinity(NumericWideInt value) noexcept
+{
+	return value == kDecimalInfinity || value == kDecimalNegInfinity;
+}
+
+constexpr bool
+IsDecimalNaN(NumericWideInt value) noexcept
+{
+	return value == kDecimalNaN;
+}
+
+constexpr NumericWideInt
+DecimalInfinity(bool positive) noexcept
+{
+	return positive ? kDecimalInfinity : kDecimalNegInfinity;
+}
+
+constexpr NumericWideInt
+DecimalSpecialValue(DecimalSpecial kind) noexcept
+{
+	return kind == DecimalSpecial::kNaN ? kDecimalNaN : DecimalInfinity(kind == DecimalSpecial::kPosInf);
+}
+
+/* 64-bit bank -> 128-bit bank: a special code becomes the 128-bit code of the
+ * same value.  Numeric widening alone would turn it into a huge finite number. */
+inline NumericWideInt
+DecimalWiden(int64_t value) noexcept
+{
+	const DecimalSpecial kind = DecimalClassify(value);
+	return kind == DecimalSpecial::kNone ? WideIntFromInt64(value) : DecimalSpecialValue(kind);
+}
+
+/* A finite 64-bit-bank value (neither a number out of range nor a special code). */
+inline bool
+Decimal64IsFinite(int64_t value) noexcept
+{
+	return !IsDecimalSpecial(value);
+}
+
+/*
+ * A number computed in the 128-bit bank (a DECIMAL kernel works there) can be
+ * stored in a bank only if it is none of that bank's special codes.  The codes
+ * are the three largest (and, in the 128-bit bank, the smallest) integers, so a
+ * finite result can reach them: only with values far beyond the declared
+ * precision (19 digits in the 64-bit bank, 39 in the 128-bit bank), but such a
+ * result would otherwise be read as -Infinity / Infinity / NaN.  It is out of
+ * range then; the producers raise instead of storing it.  INT64_MIN and
+ * INT64_MAX are not special codes and stay what they always were.
+ */
+inline bool
+DecimalFitsBank64(NumericWideInt value) noexcept
+{
+	if (!WideIntFitsInt64(value))
+		return false;
+	return !IsDecimalSpecial(static_cast<int64_t>(WideIntLow64(value)));
+}
+
+inline bool
+DecimalFitsBank128(NumericWideInt value) noexcept
+{
+	return value > kDecimalNegInfinity && value < kDecimalInfinity;
+}
+
+/*
+ * Query-wide marker: has this query produced a special NUMERIC value yet?
+ *
+ * It starts false, is set (once) by the code that decodes or computes the first
+ * special value and is shared by every process of the query.  While it is
+ * false no DECIMAL vector can hold a special value, so the DECIMAL kernels skip
+ * their special-value handling without looking at any per-vector property.
+ * A thread attaches to the shared word of its query (Attach); before that, and
+ * in code that never attaches, the marker is kept per thread.
+ */
+namespace decimal_special {
+void Attach(uint32_t *shared_flag) noexcept;
+void Detach() noexcept;
+/* A special value was produced: sticky for the rest of the query. */
+void Note() noexcept;
+bool Seen() noexcept;
+}  // namespace decimal_special
+
 inline int64_t
 WideIntToInt64Checked(NumericWideInt value, const char *what)
 {
@@ -218,9 +397,34 @@ WideIntMul(NumericWideInt left, NumericWideInt right) noexcept
 bool Pow10Int64(int exp, int64_t &out) noexcept;
 NumericWideInt Pow10WideInt(int exp);
 NumericWideInt RescaleWideIntUp(NumericWideInt value, int delta_scale);
+
+/*
+ * 10^exp for 0 <= exp <= 18, from a table and without a call: the DECIMAL
+ * division kernel needs it for every row (the dividend is brought to the scale
+ * of the quotient), and there it sat between two other calls per row.
+ */
+inline NumericWideInt
+Pow10WideSmall(int exp) noexcept
+{
+	static constexpr int64_t kPow10[] = {
+		1,                    10,                    100,                     1000,
+		10000,                100000,                1000000,                 10000000,
+		100000000,            1000000000,            10000000000,             100000000000,
+		1000000000000,        10000000000000,        100000000000000,         1000000000000000,
+		10000000000000000,    100000000000000000,    1000000000000000000};
+	return WideIntFromInt64(kPow10[exp]);
+}
 bool RescaleInt64Constant(int64_t value, int8_t from_scale, int8_t to_scale, int64_t &out) noexcept;
 int CountDecimalDigitsInt64(int64_t value) noexcept;
+/* Renders Infinity / -Infinity / NaN the way PostgreSQL's numeric_out does. */
 std::string FormatWideIntDecimal(NumericWideInt value, int scale);
+std::string FormatDecimalSpecial(DecimalSpecial kind);
+/*
+ * PostgreSQL numeric_in: after optional surrounding spaces it reads "nan", or
+ * with an optional sign "inf" or "infinity", case-insensitively, as the special
+ * value.  Returns false for every other input (digits, "-nan", trailing junk).
+ */
+bool ParseDecimalSpecial(const std::string &text, DecimalSpecial &out_kind);
 bool ParseDecimalStringScaled(const std::string &text,
 							  int8_t target_scale,
 							  bool auto_scale,

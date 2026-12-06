@@ -464,6 +464,9 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 	VecDictionaryDesc dict[kDataChunkMaxSlots];
 	uint64_t constant_slot_mask[3];
 	uint64_t dict_slot_mask[3];
+	/* DECIMAL vectors that may hold a special NUMERIC value: bit set = may.
+	 * Unknown producers and every reset leave a slot marked "may". */
+	uint64_t dec_special_slot_mask[3];
 	VecConstantSlot constants[kDataChunkMaxSlots];
 	SelectionVector sel;
 	bool has_selection;
@@ -476,6 +479,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		: count(0),
 		  constant_slot_mask{0, 0, 0},
 		  dict_slot_mask{0, 0, 0},
+		  dec_special_slot_mask{~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}},
 		  has_selection(false),
 		  any_dict_active(false),
 		  any_cross_slot_dict(false),
@@ -491,6 +495,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		: count(0),
 		  constant_slot_mask{0, 0, 0},
 		  dict_slot_mask{0, 0, 0},
+		  dec_special_slot_mask{~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}},
 		  has_selection(false),
 		  any_dict_active(false),
 		  any_cross_slot_dict(false),
@@ -570,6 +575,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 
 		any_const_active = other.any_const_active;
 		std::memcpy(constant_slot_mask, other.constant_slot_mask, sizeof(constant_slot_mask));
+		std::memcpy(dec_special_slot_mask, other.dec_special_slot_mask, sizeof(dec_special_slot_mask));
 		if (other.any_const_active)
 		{
 			for (uint16_t slot = 0; slot < kDataChunkMaxSlots; ++slot)
@@ -656,6 +662,23 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		return any_const_active;
 	}
 
+	inline bool has_dec_special_bit(uint8_t slot) const
+	{
+		return (dec_special_slot_mask[slot >> 6] & (uint64_t{1} << (slot & 63u))) != 0;
+	}
+
+	/* This DECIMAL vector may hold a special NUMERIC value. */
+	inline void set_dec_may_have_special(uint8_t slot)
+	{
+		dec_special_slot_mask[slot >> 6] |= (uint64_t{1} << (slot & 63u));
+	}
+
+	/* Promise: this DECIMAL vector holds no special NUMERIC value. */
+	inline void clear_dec_special_bit(uint8_t slot)
+	{
+		dec_special_slot_mask[slot >> 6] &= ~(uint64_t{1} << (slot & 63u));
+	}
+
 	void set_null_constant(uint8_t slot, ::yaap::core::PhysicalType ptype)
 	{
 		clear_dictionary(slot);
@@ -719,6 +742,9 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		cs.is_null = null_flag;
 		cs.val.i64 = null_flag ? 0 : value;
 		set_constant_bit(slot);
+		dec_special_slot_mask[slot >> 6] &= ~(uint64_t{1} << (slot & 63u));
+		if (!null_flag && ::yaap::core::IsDecimalSpecial(value))
+			set_dec_may_have_special(slot);
 	}
 
 	void set_int128_constant(uint8_t slot, NumericWideInt value, bool null_flag = false)
@@ -730,6 +756,9 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		cs.is_null = null_flag;
 		cs.val.i128 = null_flag ? WideIntFromInt64(0) : value;
 		set_constant_bit(slot);
+		dec_special_slot_mask[slot >> 6] &= ~(uint64_t{1} << (slot & 63u));
+		if (!null_flag && ::yaap::core::IsDecimalSpecial(value))
+			set_dec_may_have_special(slot);
 	}
 
 	void set_float32_constant(uint8_t slot, float value, bool null_flag = false)
@@ -773,6 +802,10 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		clear_dictionary(dst_slot);
 		constants[dst_slot] = constants[src_slot];
 		set_constant_bit(dst_slot);
+		if (has_dec_special_bit(src_slot))
+			set_dec_may_have_special(dst_slot);
+		else
+			clear_dec_special_bit(dst_slot);
 	}
 
 	inline bool has_dict_bit(uint8_t slot) const
@@ -848,6 +881,10 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 			if (ValidityMask<Capacity> *vm = validity_masks.try_get(slot))
 				vm->set_all_valid();
 		}
+		/* A new batch: nobody has promised anything about the DECIMAL vectors. */
+		dec_special_slot_mask[0] = ~uint64_t{0};
+		dec_special_slot_mask[1] = ~uint64_t{0};
+		dec_special_slot_mask[2] = ~uint64_t{0};
 	}
 
 	void reset()
@@ -924,6 +961,11 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		dict[slot] = VecDictionaryDesc{
 			true, source_slot, ::yaap::core::CanonicalBankType(ptype), 0, dict_size_in};
 		set_dict_bit(slot);
+		/* The values are the source slot's, so is their special-value property. */
+		if (has_dec_special_bit(source_slot))
+			set_dec_may_have_special(slot);
+		else
+			clear_dec_special_bit(slot);
 		if (source_slot != slot)
 			any_cross_slot_dict = true;
 		else if (any_cross_slot_dict)
@@ -1530,7 +1572,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 
 		if (len == 0 || data == nullptr)
 			return ref;
-		if (len > 65536)
+		if (len > (16u * 1024u * 1024u))
 			elog(ERROR, "pg_yaap suspicious string length %u while materializing DataChunk", len);
 		std::memcpy(&ref.prefix, data, len > 8 ? 8 : len);
 		if (len <= 8)

@@ -348,6 +348,10 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 
 		cleanup.control = control;
 
+		/* The leader thread reports and reads the query's special NUMERIC values
+		 * (yaap::core::decimal_special) from here to the end of the query. */
+		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(control));
+
 		Assert(control != nullptr);
 		Assert(dsa != nullptr);
 		Assert(queue != nullptr);
@@ -776,6 +780,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		/* PG_RE_THROW skips operator destructors. Drain the raw-pointer
 		 * registry before transaction abort releases its ResourceOwner. */
 		pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
+		yaap::core::decimal_special::Detach();
 		/*
 		 * Bug L: do NOT DestroyLeaderMemoryContext here. PG_RE_THROW
 		 * longjmps over C++ destructors, so PgVector containers above
@@ -786,6 +791,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();
+	yaap::core::decimal_special::Detach();
 	return success;
 }
 

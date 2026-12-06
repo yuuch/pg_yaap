@@ -2,6 +2,8 @@
 
 extern "C" {
 #include "postgres.h"
+#include "catalog/pg_type_d.h"
+#include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "varatt.h"
 }
@@ -16,6 +18,26 @@ namespace yaap::adapter::postgres {
 
 inline constexpr int kPgNumericDecDigits = 4;
 inline constexpr int kPgNumericNBase = 10000;
+
+/*
+ * Typmod that governs the on-disk representation of an attribute.
+ *
+ * A domain column always carries atttypmod = -1; the typmod of its base type
+ * lives on the domain itself (pg_type.typtypmod).  TypeBinder::TryBindType
+ * peels it with getBaseTypeAndTypmod(), so anything that decodes tuple data
+ * has to derive precision/scale from the same value, otherwise the column is
+ * decoded at one scale and interpreted at another.  This does a syscache
+ * lookup for domain types: callers on a per-row path must precompute.
+ */
+inline int32_t
+PgEffectiveAttTypmod(Oid atttypid, int32_t atttypmod)
+{
+	int32_t typmod = atttypmod;
+
+	if (typmod < 0 && atttypid != NUMERICOID)
+		(void) getBaseTypeAndTypmod(atttypid, &typmod);
+	return typmod;
+}
 
 struct PgNumericShort
 {
@@ -85,6 +107,24 @@ PgNumericIsSpecial(const void *datum_ptr) noexcept
 	const auto *num =
 		reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
 	return (num->n_header & 0xC000) == 0xC000;
+}
+
+/*
+ * +1 for Infinity, -1 for -Infinity, 0 for anything else (NaN included).
+ * PostgreSQL encodes the kind in the sign nibble: NUMERIC_PINF 0xD, NUMERIC_NINF 0xF.
+ */
+inline int
+PgNumericInfinitySign(const void *datum_ptr) noexcept
+{
+	const void *data = VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr));
+	const int nibble = PgNumericHeaderIsShort(datum_ptr)
+		? (reinterpret_cast<const PgNumericShort *>(data)->n_header >> 12)
+		: (reinterpret_cast<const PgNumericLong *>(data)->n_sign_dscale >> 12);
+	if (nibble == 0xD)
+		return 1;
+	if (nibble == 0xF)
+		return -1;
+	return 0;
 }
 
 inline int
@@ -257,6 +297,11 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 	{
 		*out = static_cast<int64_t>(uaccum);
 	}
+	/* The three codes next to the int64 limits are -Infinity / Infinity / NaN in
+	 * the 64-bit decimal bank: a finite number there cannot be stored, so this
+	 * is left to the caller's fallback (which reports it out of range). */
+	if (yaap::core::IsDecimalSpecial(*out))
+		return false;
 	return true;
 }
 
@@ -362,6 +407,10 @@ TryFastNumericToScaledWideInt(Datum value,
 	{
 		*out = static_cast<yaap::core::NumericWideInt>(uaccum);
 	}
+	/* Likewise for the 128-bit bank (its special codes are INT128_MIN and the
+	 * two largest values): a number of 39 digits may reach them. */
+	if (yaap::core::IsDecimalSpecial(*out))
+		return false;
 	return true;
 #else
 	(void) is_neg;

@@ -33,6 +33,9 @@ struct ExprEvalScratchState {
 
 	uint64_t scratch_const_mask = 0;
 	uint64_t scratch_validity_dirty_mask = 0;
+	/* Scratch DECIMAL vectors that may hold a special NUMERIC value (bit set):
+	 * all of them until the kernel that writes one promises otherwise. */
+	uint64_t dec_special_mask = ~uint64_t{0};
 	VecConstantSlot scratch_const[kScratchSlotCount]{};
 
 	ExprEvalScratchState() = default;

@@ -986,6 +986,16 @@ PhysicalSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 		return;
 
 	Relation rel = relation_open(relid_, AccessShareLock);
+	if (rel->rd_rel != nullptr && rel->rd_rel->relkind == RELKIND_MATVIEW &&
+		!RelationIsPopulated(rel))
+	{
+		char *relname = pstrdup(RelationGetRelationName(rel));
+		relation_close(rel, AccessShareLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("materialized view \"%s\" has not been populated", relname),
+				 errhint("Use the REFRESH MATERIALIZED VIEW command.")));
+	}
 	BlockNumber total = RelationGetNumberOfBlocks(rel);
 
 	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(SeqScanSharedPayload));
@@ -1055,6 +1065,9 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		local.diag_first_call_logged = true;
 
 	out.reset_lightweight();
+	/* The numeric vectors of this chunk are written by the deformer alone: they
+	 * hold no special NUMERIC value unless a decoder notes one (below). */
+	ResetDeformDecimalSpecial(out, local.proj_deform_program, local.single_pass_deform_program);
 
 	if (local.exhausted || global.shared == nullptr)
 		return SourceResultType::FINISHED;
@@ -1297,6 +1310,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					const uint16_t base_row = out.count;
 					local.single_pass_deformer->deform_tuple_headers_batch(
 						batch_hdrs, batch_n, base_row, single_pass_bindings);
+					NoteDeformDecimalSpecial(out, local.single_pass_deform_program);
 					out.count = static_cast<uint16_t>(base_row + batch_n);
 				}
 			}
@@ -1310,6 +1324,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			if (surviving_n == 0)
 			{
 				out.reset_lightweight();
+				ResetDeformDecimalSpecial(out, local.proj_deform_program, local.single_pass_deform_program);
 				if (local.exhausted)
 					break;
 				continue;
@@ -1379,6 +1394,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 							elog(ERROR, "pg_yaap: SeqScan output chunk overflow after batch deform");
 						local.proj_deformer->deform_tuple_headers_batch(
 							batch_hdrs, batch_n, base_row, proj_bindings);
+						NoteDeformDecimalSpecial(out, local.proj_deform_program);
 						out.count = static_cast<uint16_t>(base_row + batch_n);
 					}
 				}
@@ -1410,9 +1426,14 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
 				 * 3) Deform projected columns strictly for surviving tuples */
 				local.filter_chunk->reset_lightweight();
+				ResetDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program,
+				                          local.filter_deform_program);
 				if (n_filter_inputs_ > 0)
+				{
 					local.filter_deformer->deform_tuple_headers_batch(
 						cand_hdrs, cand_n, 0, filter_bindings);
+					NoteDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program);
+				}
 				else
 					local.filter_chunk->has_selection = false;
 				local.filter_chunk->count = cand_n;
@@ -1492,6 +1513,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 					const uint16_t base_row = out.count;
 					local.proj_deformer->deform_tuple_headers_batch(
 						surv_hdrs, surviving_n, base_row, proj_bindings);
+					NoteDeformDecimalSpecial(out, local.proj_deform_program);
 					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}

@@ -2,6 +2,8 @@ extern "C" {
 #include "postgres.h"
 #include "catalog/pg_proc.h"
 #include "fmgr.h"
+#include "nodes/pg_list.h"
+#include "nodes/primnodes.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 
@@ -264,12 +266,41 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	char err_msg[512];
 	err_msg[0] = '\0';
 
+	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
+		if (OidIsValid(static_cast<Oid>(payload_.return_codec.pg_type_oid)))
+		{
+			MemoryContextSwitchTo(target_mcxt);
+			FuncExpr *fexpr = makeNode(FuncExpr);
+			fexpr->funcid = fn_oid;
+			fexpr->funcresulttype = static_cast<Oid>(payload_.return_codec.pg_type_oid);
+			fexpr->funcretset = false;
+			fexpr->funcvariadic = false;
+			fexpr->funcformat = COERCE_EXPLICIT_CALL;
+			fexpr->funccollid = InvalidOid;
+			fexpr->inputcollid = static_cast<Oid>(payload_.input_collid);
+			fexpr->args = NIL;
+			fexpr->location = -1;
+			for (uint8_t a = 0; a < payload_.n_args; ++a)
+			{
+				Param *p = makeNode(Param);
+				p->paramkind = PARAM_EXTERN;
+				p->paramid = static_cast<int>(a + 1);
+				p->paramtype = static_cast<Oid>(payload_.arg_codecs[a].pg_type_oid);
+				p->paramtypmod = payload_.arg_codecs[a].pg_typmod;
+				p->paramcollid = static_cast<Oid>(payload_.input_collid);
+				p->location = -1;
+				fexpr->args = lappend(fexpr->args, p);
+			}
+			flinfo_ptr->fn_expr = reinterpret_cast<Node *>(fexpr);
+			MemoryContextSwitchTo(old_mcxt);
+		}
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(old_mcxt);
 		pg_err = true;
 		ErrorData *edata = CopyErrorData();
 		FlushErrorState();
@@ -295,6 +326,10 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "PgScalarFunction missing EvalBatchArena");
 	if (step.n_args != payload_.n_args || step.n_args > kSigMaxInlineArgs)
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "PgScalarFunction argument count mismatch");
+	/* A DECIMAL result vector holds no special NUMERIC value unless a decoded
+	 * row turns out to be one (PgEdgeCodec::DecodeDatumToEvalSlot marks it). */
+	if (step.out.type.id == yaap::core::LogicalTypeId::DECIMAL)
+		arena->SetDecimalMayHaveSpecial(step.out.slot, false);
 
 	alignas(std::max_align_t) uint8_t fcinfo_buf[SizeForFunctionCallInfo(kSigMaxInlineArgs)];
 	std::memset(fcinfo_buf, 0, SizeForFunctionCallInfo(step.n_args));

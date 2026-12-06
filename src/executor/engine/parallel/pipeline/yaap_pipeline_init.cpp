@@ -244,7 +244,11 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			uint64_t limit_offset = 0;
 			if (limit.limit_offset != nullptr && !TryParseLimitExpression(limit.limit_offset, limit_offset))
 				return false;
-			if (IsTopNNode(op))
+			/* Top-N keeps a fixed number of rows, which cannot express `WITH TIES`;
+			 * such limits take the generic path: the ordered output is cut at
+			 * emission time, extending the window with the peers of the last
+			 * row. */
+			if (IsTopNNode(op) && !limit.with_ties)
 			{
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
 				std::vector<ColumnRef> order_required;
@@ -327,6 +331,20 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			out = std::move(child);
 			out.limit_count = limit_count;
 			out.limit_offset = limit_offset;
+			out.limit_with_ties = limit.with_ties;
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: limit translation count=%llu offset=%llu with_ties=%d sort_keys=%zu",
+					 (unsigned long long) limit_count, (unsigned long long) limit_offset,
+					 limit.with_ties ? 1 : 0, out.final_sort_keys.size());
+			if (out.limit_with_ties && out.final_sort_keys.empty())
+			{
+				/* Peers are defined by the final ORDER BY; without its keys the
+				 * tie window cannot be evaluated.  Refuse rather than silently
+				 * returning the plain LIMIT result. */
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without final sort keys");
+				return false;
+			}
 			return true;
 		}
 
