@@ -28,21 +28,21 @@ struct AddI16Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int16_t l, int16_t r, int16_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
 	static inline int16_t ApplyUnchecked(int16_t l, int16_t r) noexcept { return static_cast<int16_t>(static_cast<uint16_t>(l) + static_cast<uint16_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
 };
 
 struct SubI16Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int16_t l, int16_t r, int16_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
 	static inline int16_t ApplyUnchecked(int16_t l, int16_t r) noexcept { return static_cast<int16_t>(static_cast<uint16_t>(l) - static_cast<uint16_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
 };
 
 struct MulI16Op {
 	static constexpr bool kIsMul = true;
 	static inline bool Overflow(int16_t l, int16_t r, int16_t *out) noexcept { return __builtin_mul_overflow(l, r, out); }
 	static inline int16_t ApplyUnchecked(int16_t l, int16_t r) noexcept { return static_cast<int16_t>(static_cast<uint16_t>(l) * static_cast<uint16_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
 };
 
 struct DivI16Op {
@@ -50,9 +50,9 @@ struct DivI16Op {
 	static inline int16_t Apply(int16_t l, int16_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int16_t>::min() && r == -1))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range");
 		return static_cast<int16_t>(l / r);
 	}
 };
@@ -62,7 +62,7 @@ struct ModI16Op {
 	static inline int16_t Apply(int16_t l, int16_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int16_t>::min() && r == -1))
 			return 0;
 		return static_cast<int16_t>(l % r);
@@ -72,34 +72,34 @@ struct ModI16Op {
 struct NegI16Op {
 	static inline bool WillOverflow(int16_t v) noexcept { return v == std::numeric_limits<int16_t>::min(); }
 	static inline int16_t ApplyUnchecked(int16_t v) noexcept { return static_cast<int16_t>(0u - static_cast<uint16_t>(v)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
 };
 
 struct AbsI16Op {
 	static inline bool WillOverflow(int16_t v) noexcept { return v == std::numeric_limits<int16_t>::min(); }
 	static inline int16_t ApplyUnchecked(int16_t v) noexcept { return v < 0 ? static_cast<int16_t>(0u - static_cast<uint16_t>(v)) : v; }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint out of range"); }
 };
 
 struct AddI32Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
 	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) + static_cast<uint32_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
 struct SubI32Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
 	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) - static_cast<uint32_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
 struct MulI32Op {
 	static constexpr bool kIsMul = true;
 	static inline bool Overflow(int32_t l, int32_t r, int32_t *out) noexcept { return __builtin_mul_overflow(l, r, out); }
 	static inline int32_t ApplyUnchecked(int32_t l, int32_t r) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(l) * static_cast<uint32_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
 struct DivI32Op {
@@ -107,9 +107,9 @@ struct DivI32Op {
 	static inline int32_t Apply(int32_t l, int32_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range");
 		return l / r;
 	}
 };
@@ -119,7 +119,7 @@ struct ModI32Op {
 	static inline int32_t Apply(int32_t l, int32_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int32_t>::min() && r == -1))
 			return 0;
 		return l % r;
@@ -129,34 +129,34 @@ struct ModI32Op {
 struct NegI32Op {
 	static inline bool WillOverflow(int32_t v) noexcept { return v == std::numeric_limits<int32_t>::min(); }
 	static inline int32_t ApplyUnchecked(int32_t v) noexcept { return static_cast<int32_t>(0u - static_cast<uint32_t>(v)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
 struct AbsI32Op {
 	static inline bool WillOverflow(int32_t v) noexcept { return v == std::numeric_limits<int32_t>::min(); }
 	static inline int32_t ApplyUnchecked(int32_t v) noexcept { return v < 0 ? static_cast<int32_t>(0u - static_cast<uint32_t>(v)) : v; }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "integer out of range"); }
 };
 
 struct AddI64Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_add_overflow(l, r, out); }
 	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) + static_cast<uint64_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
 };
 
 struct SubI64Op {
 	static constexpr bool kIsMul = false;
 	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_sub_overflow(l, r, out); }
 	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) - static_cast<uint64_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
 };
 
 struct MulI64Op {
 	static constexpr bool kIsMul = true;
 	static inline bool Overflow(int64_t l, int64_t r, int64_t *out) noexcept { return __builtin_mul_overflow(l, r, out); }
 	static inline int64_t ApplyUnchecked(int64_t l, int64_t r) noexcept { return static_cast<int64_t>(static_cast<uint64_t>(l) * static_cast<uint64_t>(r)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
 };
 
 struct DivI64Op {
@@ -164,9 +164,9 @@ struct DivI64Op {
 	static inline int64_t Apply(int64_t l, int64_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range");
 		return l / r;
 	}
 };
@@ -176,7 +176,7 @@ struct ModI64Op {
 	static inline int64_t Apply(int64_t l, int64_t r)
 	{
 		if (YAAP_UNLIKELY(r == 0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (YAAP_UNLIKELY(l == std::numeric_limits<int64_t>::min() && r == -1))
 			return 0;
 		return l % r;
@@ -186,13 +186,13 @@ struct ModI64Op {
 struct NegI64Op {
 	static inline bool WillOverflow(int64_t v) noexcept { return v == std::numeric_limits<int64_t>::min(); }
 	static inline int64_t ApplyUnchecked(int64_t v) noexcept { return static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)); }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
 };
 
 struct AbsI64Op {
 	static inline bool WillOverflow(int64_t v) noexcept { return v == std::numeric_limits<int64_t>::min(); }
 	static inline int64_t ApplyUnchecked(int64_t v) noexcept { return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; }
-	[[noreturn]] static inline void ThrowOverflow() { throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
+	[[noreturn]] static inline void ThrowOverflow() { ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "bigint out of range"); }
 };
 
 inline bool
@@ -217,7 +217,7 @@ struct AddF32Op {
 	{
 		const float res = l + r;
 		if (YAAP_UNLIKELY(Float32IsInfBits(res) && !Float32IsInfBits(l) && !Float32IsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		return res;
 	}
 };
@@ -228,7 +228,7 @@ struct SubF32Op {
 	{
 		const float res = l - r;
 		if (YAAP_UNLIKELY(Float32IsInfBits(res) && !Float32IsInfBits(l) && !Float32IsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		return res;
 	}
 };
@@ -239,9 +239,9 @@ struct MulF32Op {
 	{
 		const float res = l * r;
 		if (YAAP_UNLIKELY(Float32IsInfBits(res) && !Float32IsInfBits(l) && !Float32IsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		if (YAAP_UNLIKELY(res == 0.0f && l != 0.0f && r != 0.0f))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
 		return res;
 	}
 };
@@ -251,12 +251,12 @@ struct DivF32Op {
 	static inline float Apply(float l, float r)
 	{
 		if (YAAP_UNLIKELY(r == 0.0f && !FloatIsNanBits(l)))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const float res = l / r;
 		if (YAAP_UNLIKELY(Float32IsInfBits(res) && !Float32IsInfBits(l)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		if (YAAP_UNLIKELY(res == 0.0f && l != 0.0f && !Float32IsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
 		return res;
 	}
 };
@@ -277,7 +277,7 @@ struct AddF64Op {
 	{
 		const double res = l + r;
 		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		return res;
 	}
 };
@@ -288,7 +288,7 @@ struct SubF64Op {
 	{
 		const double res = l - r;
 		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		return res;
 	}
 };
@@ -299,9 +299,9 @@ struct MulF64Op {
 	{
 		const double res = l * r;
 		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l) && !DoubleIsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && r != 0.0))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
 		return res;
 	}
 };
@@ -312,9 +312,9 @@ struct DivF64NonZeroRhsOp {
 	{
 		const double res = l / r;
 		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && !DoubleIsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
 		return res;
 	}
 };
@@ -324,12 +324,12 @@ struct DivF64Op {
 	static inline double Apply(double l, double r)
 	{
 		if (YAAP_UNLIKELY(r == 0.0 && !DoubleIsNanBits(l)))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const double res = l / r;
 		if (YAAP_UNLIKELY(DoubleIsInfBits(res) && !DoubleIsInfBits(l)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: overflow");
 		if (YAAP_UNLIKELY(res == 0.0 && l != 0.0 && !DoubleIsInfBits(r)))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
+			ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range: underflow");
 		return res;
 	}
 };
@@ -708,8 +708,8 @@ DoubleUnaryFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, co
 [[noreturn]] static inline void
 ThrowDecOverflow64()
 {
-	throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-						"numeric value out of range for 64-bit decimal");
+	ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+					   "numeric value out of range for 64-bit decimal");
 }
 
 /* Overflow of the 128-bit bank (a result beyond DECIMAL(38), or one that would
@@ -718,8 +718,8 @@ ThrowDecOverflow64()
 [[noreturn]] static inline void
 ThrowDecOverflow128()
 {
-	throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-						"numeric value out of range for 128-bit decimal");
+	ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+					   "numeric value out of range for 128-bit decimal");
 }
 
 /* The row loops test one pair of bounds and leave the choice of the message to
@@ -1002,7 +1002,7 @@ DecimalBinOpEvalFiniteRaw(NumericWideInt l, NumericWideInt r, int lhs_scale, int
 	else if constexpr (Op == ArithOp::DIV)
 	{
 		if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const int factor_exp = out_scale + rhs_scale - lhs_scale;
 #if defined(__SIZEOF_INT128__)
 		/* (l * 10^factor_exp) / r as it always was when that product cannot
@@ -1019,7 +1019,7 @@ DecimalBinOpEvalFiniteRaw(NumericWideInt l, NumericWideInt r, int lhs_scale, int
 	else
 	{
 		if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (lhs_scale < out_scale)
 			l = RescaleDecimalUpChecked(l, out_scale - lhs_scale);
 		if (rhs_scale < out_scale)
@@ -1103,7 +1103,7 @@ DecimalSpecialArith(NumericWideInt l, NumericWideInt r, int lhs_scale, int out_s
 		if (any_nan)
 			return kNaN;
 		if (r == WideIntFromInt64(0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (l_special)
 			return r_special ? kNaN : DecimalInfinity(l_pos == r_pos);
 		return WideIntFromInt64(0);
@@ -1113,7 +1113,7 @@ DecimalSpecialArith(NumericWideInt l, NumericWideInt r, int lhs_scale, int out_s
 		if (any_nan)
 			return kNaN;
 		if (r == WideIntFromInt64(0))
-			throw CoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
+			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		if (l_special)
 			return kNaN;
 		/* finite % Infinity is the finite value, at the scale of the result. */

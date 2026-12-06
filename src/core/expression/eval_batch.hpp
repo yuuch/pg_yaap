@@ -48,6 +48,8 @@ class CoreEvalError : public std::runtime_error {
 public:
 	CoreEvalError(CoreErrorCode code, const std::string &msg, int host_sqlstate = 0)
 		: std::runtime_error(msg), code_(code), host_sqlstate_(host_sqlstate) {}
+	CoreEvalError(CoreErrorCode code, const char *msg, int host_sqlstate = 0)
+		: std::runtime_error(msg != nullptr ? msg : ""), code_(code), host_sqlstate_(host_sqlstate) {}
 	CoreErrorCode code() const noexcept { return code_; }
 	int host_sqlstate() const noexcept { return host_sqlstate_; }
 
@@ -55,6 +57,8 @@ private:
 	CoreErrorCode code_;
 	int host_sqlstate_ = 0;
 };
+
+[[noreturn]] void ThrowCoreEvalError(CoreErrorCode code, const char *msg, int host_sqlstate = 0);
 
 inline constexpr uint16_t kMaxMaskChunkRows = kDefaultChunkCapacity;
 
@@ -766,8 +770,8 @@ public:
 					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
 				break;
 			default:
-				throw CoreEvalError(CoreErrorCode::INTERNAL,
-									"unsupported bank_type in SetDictionary");
+				ThrowCoreEvalError(CoreErrorCode::INTERNAL,
+								   "unsupported bank_type in SetDictionary");
 		}
 		if (has_src_nulls)
 		{

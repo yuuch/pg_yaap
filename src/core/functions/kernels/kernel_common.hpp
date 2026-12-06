@@ -318,8 +318,8 @@ DecimalNarrowTo64(NumericWideInt value)
 		}
 	}
 	if (YAAP_UNLIKELY(!DecimalFitsBank64(value)))
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-							"numeric value out of range for 64-bit decimal");
+		ThrowCoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+						   "numeric value out of range for 64-bit decimal");
 	return static_cast<int64_t>(WideIntLow64(value));
 }
 
