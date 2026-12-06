@@ -1372,6 +1372,13 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 	}
 	else
 	{
+		struct ResolvedDistinctExpr {
+			ColumnRef ref{};
+			const ColumnSchema *col = nullptr;
+			const yaap::PhysicalOperator::OutputColumn *output = nullptr;
+		};
+		std::vector<ResolvedDistinctExpr> resolved_exprs;
+		resolved_exprs.reserve(distinct.expressions.size());
 		for (Expression *expr : distinct.expressions)
 		{
 			const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
@@ -1405,15 +1412,31 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 					}
 				}
 			}
-			append_group_ref(ref, *col, matched_output);
+			resolved_exprs.push_back(ResolvedDistinctExpr{ref, col, matched_output});
 		}
 		for (const auto &oc : distinct.outputs)
 		{
-			const ColumnRef ref = BindingToColumnRef(oc.binding);
-			const ColumnSchema *col = nullptr;
-			if (LookupRawColumn(ref, child.cols, child.schema, col) && col != nullptr)
-				append_group_ref(ref, *col, &oc);
+			bool matched = false;
+			for (size_t i = 0; i < child.outputs.size() && i < child.cols.size() && i < child.schema.size(); ++i)
+			{
+				if (child.outputs[i].binding.table_index.index == oc.binding.table_index.index &&
+					child.outputs[i].binding.column_index.index == oc.binding.column_index.index)
+				{
+					append_group_ref(child.cols[i], child.schema[i], &oc);
+					matched = true;
+					break;
+				}
+			}
+			if (!matched)
+			{
+				const ColumnRef ref = BindingToColumnRef(oc.binding);
+				const ColumnSchema *col = nullptr;
+				if (LookupRawColumn(ref, child.cols, child.schema, col) && col != nullptr)
+					append_group_ref(ref, *col, &oc);
+			}
 		}
+		for (const auto &resolved : resolved_exprs)
+			append_group_ref(resolved.ref, *resolved.col, resolved.output);
 	}
 
 	if (group_cols.empty())

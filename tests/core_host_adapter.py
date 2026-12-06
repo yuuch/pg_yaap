@@ -1038,6 +1038,57 @@ def main():
             'having_exists_outer_agg_rejected',
             f"SELECT q1, sum(distinct q2) FROM {ji_t} GROUP BY GROUPING SETS ((q1, q2), (q1)) HAVING EXISTS (SELECT 1 FROM {ji_t} b WHERE sum(distinct {ji_t}.q2) = b.q2) ORDER BY 1, 2;",
         )
+        assert_pg_fallback_explain(
+            'lateral_subquery_rejected',
+            f"SELECT a.q1, ss.x FROM {ji_t} a LEFT JOIN LATERAL (SELECT a.q2 + b.q1 AS x, b.q2 FROM {ji_t} b) ss ON a.q2 = ss.q2 ORDER BY 1, 2;",
+        )
+        assert_pg_fallback_explain(
+            'non_equi_correlated_min_rejected',
+            f"SELECT a.q1, (SELECT min(b.q2) FROM {ji_t} b WHERE b.q2 > a.q1) AS gt FROM {ji_t} a ORDER BY 1;",
+        )
+        assert_pg_fallback_explain(
+            'non_equi_correlated_sum_in_subquery_rejected',
+            f"SELECT q1, ss1 FROM (SELECT q1, (SELECT sum(b.q1) FROM {ji_t} b WHERE b.q1 >= a.q1) AS ss1 FROM {ji_t} a) ss ORDER BY 1;",
+        )
+        assert_parity(
+            'union_all_except_order_by',
+            f"SELECT q1 FROM {ji_t} UNION ALL SELECT q2 FROM {ji_t} EXCEPT SELECT q1 FROM {ji_t} ORDER BY 1;",
+        )
+        assert_parity(
+            'paren_union_all_except_order_by',
+            f"(((SELECT q1 FROM {ji_t} UNION ALL SELECT q2 FROM {ji_t}))) EXCEPT SELECT q1 FROM {ji_t} ORDER BY 1;",
+        )
+        assert_parity(
+            'union_all_intersect_order_by',
+            f"(SELECT q1 FROM {ji_t} UNION ALL SELECT q2 FROM {ji_t}) INTERSECT SELECT q1 FROM {ji_t} ORDER BY 1;",
+        )
+        dist_t = f'{SCHEMA}.audit_distinct_ord'
+        checked_sql(
+            f"{off}"
+            f"CREATE TABLE {dist_t} (rowdt timestamp, attribute text);\n"
+            f"INSERT INTO {dist_t} VALUES "
+            f"('2003-03-01 00:00:00', 'temperature'), "
+            f"('2003-03-01 00:00:00', 'temperature'), "
+            f"('2003-03-02 00:00:00', 'test_result'), "
+            f"('2003-03-01 00:00:00', 'volts');\n"
+            f"ANALYZE {dist_t};\n"
+        )
+        assert_parity(
+            'distinct_mixed_types_order_by_2',
+            f"SELECT DISTINCT rowdt, attribute FROM {dist_t} ORDER BY 2, 1;",
+        )
+        assert_parity(
+            'distinct_mixed_types_order_by_2_desc',
+            f"SELECT DISTINCT rowdt, attribute FROM {dist_t} ORDER BY 2 DESC, 1 ASC;",
+        )
+        assert_parity(
+            'distinct_same_types_order_by_2',
+            f"SELECT DISTINCT q1, q2 FROM {ji_t} ORDER BY 2, 1;",
+        )
+        assert_parity(
+            'distinct_same_types_order_by_2_desc',
+            f"SELECT DISTINCT q1, q2 FROM {ji_t} ORDER BY 2 DESC, 1 ASC;",
+        )
         # Failed portal / statement cleanup: division by zero must clean state_table so the next query works cleanly.
         assert_error_propagated('failed_statement_cleans_state', f"SELECT 1 / 0 FROM {ji_t};", '22012', 'division by zero')
         assert_parity('session_healthy_after_failed_portal', f"SELECT count(*) FROM {ji_t};")

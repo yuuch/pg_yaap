@@ -41,6 +41,19 @@ bool OrdersReferenceOnlyAllowedTables(const LogicalOrder& order, const std::set<
     return true;
 }
 
+void RestoreLiftedFiltersToChild(std::unique_ptr<LogicalOperator>& child,
+                                 size_t fallback_cardinality,
+                                 std::vector<std::unique_ptr<Expression>>& child_lifted_filters) {
+    if (child_lifted_filters.empty()) {
+        return;
+    }
+    auto restored_filter = std::make_unique<LogicalFilter>();
+    restored_filter->estimated_cardinality = child ? child->estimated_cardinality : fallback_cardinality;
+    restored_filter->expressions = std::move(child_lifted_filters);
+    restored_filter->children.push_back(std::move(child));
+    child = std::move(restored_filter);
+}
+
 size_t FindBindingDistinctUpperBound(LogicalOperator& op,
                                      ColumnBinding binding,
                                      const RelationStatisticsHelper& statistics_helper) {
@@ -1034,10 +1047,16 @@ bool DecorrelateDependentJoin::PushDownAggregate(
         plan->children.size() != 1) {
         return false;
     }
-    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters) ||
+        !RewriteLiftedFiltersThroughAggregate(*aggregate, allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
         return false;
     }
-    return RewriteLiftedFiltersThroughAggregate(*aggregate, allowed_tables, lifted_filters);
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownDistinct(
@@ -1049,10 +1068,16 @@ bool DecorrelateDependentJoin::PushDownDistinct(
         plan->children.size() != 1) {
         return false;
     }
-    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters) ||
+        !AddCorrelatedKeysToDistinct(*distinct, allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
         return false;
     }
-    return AddCorrelatedKeysToDistinct(*distinct, allowed_tables, lifted_filters);
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownSetOperation(

@@ -1814,21 +1814,40 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		input->children.size() == 1 && input->children[0] != nullptr)
 		return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
 
+	auto is_setop_chain = [](yaap::LogicalOperator *node) -> bool {
+		auto *eff = SkipTransparentOperators(node);
+		if (eff == nullptr)
+			return false;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+			return true;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		{
+			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff);
+			return j->join_type == yaap::JOIN_SEMI || j->join_type == yaap::JOIN_ANTI;
+		}
+		return false;
+	};
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		input->children.size() == 2 && input->children[0] != nullptr)
+	{
+		auto *join = static_cast<yaap::LogicalComparisonJoin *>(input);
+		if ((join->join_type == yaap::JOIN_SEMI || join->join_type == yaap::JOIN_ANTI) &&
+			is_setop_chain(input->children[0].get()))
+			return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+	}
+
 	if (input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
 	{
 		auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
 		if (input->children.size() == 2)
 		{
-			if (input->children[0] &&
-				(input->children[0]->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION ||
-				 input->children[0]->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT))
+			if (is_setop_chain(input->children[0].get()))
 			{
 				expression = RewriteToProducedBinding(input->children[0].get(), std::move(expression));
 				fingerprint = ExpressionSemanticKey(expression.get());
 			}
-			if (input->children[1] &&
-				(input->children[1]->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION ||
-				 input->children[1]->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT))
+			if (is_setop_chain(input->children[1].get()))
 			{
 				expression = RewriteToProducedBinding(input->children[1].get(), std::move(expression));
 				fingerprint = ExpressionSemanticKey(expression.get());
@@ -5198,6 +5217,8 @@ QueryBinder::BindQuery(::Query *pg_query)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
 		if (rte->tablesample != nullptr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE clause");
+		if (rte->lateral)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: LATERAL RTE");
 		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
 			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
 	}
