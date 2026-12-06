@@ -683,10 +683,12 @@ struct DecimalFrameSum {
 	 * same special value). */
 	NumericWideInt SumResult() const noexcept
 	{
+		using yaap::core::agg_kernels::DecimalSumStateOps;
 		if ((nans | pos_infs | neg_infs) != 0)
-			return DecimalSumSpecialResult(finite | (nans != 0 ? kDecSumFlagNaN : 0) |
-			                               (pos_infs != 0 ? kDecSumFlagPosInf : 0) |
-			                               (neg_infs != 0 ? kDecSumFlagNegInf : 0));
+			return DecimalSumStateOps::SpecialResult(
+				finite | (nans != 0 ? DecimalSumStateOps::kFlagNaN : 0) |
+				(pos_infs != 0 ? DecimalSumStateOps::kFlagPosInf : 0) |
+				(neg_infs != 0 ? DecimalSumStateOps::kFlagNegInf : 0));
 		return sum;
 	}
 };

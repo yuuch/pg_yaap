@@ -1,0 +1,5 @@
+subdir('catalog')
+subdir('types')
+subdir('functions')
+subdir('binding')
+subdir('extension')

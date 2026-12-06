@@ -7,7 +7,7 @@ extern "C" {
 #include "executor/execdesc.h"
 }
 
-#include "optimizer_registry.hpp"
+#include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "runtime/physical_operator.hpp"
 #include "common/query_state.hpp"
 

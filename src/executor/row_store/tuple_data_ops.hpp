@@ -1,36 +1,15 @@
 #pragma once
 
 /*
- * pipeline/tuple_data_ops.hpp
+ * row_store/tuple_data_ops.hpp
  *
- * 3g.2-final — stateless row<->chunk codec + hash/match/agg-update primitives
- * over TupleDataLayout-described row buffers. No DSA awareness, no allocation,
- * no PhysicalOperator coupling: every function takes a layout + raw row bytes
- * + a PipelineChunk. Reusable by HashAggregate sink (TDC + AHT), Sort sink
- * (TDC), and the Output sink's gather-then-materialize path.
+ * Stateless row<->chunk codec + hash/match/agg-update primitives over
+ * TupleDataLayout-described row buffers (fixed-width columns, INT128,
+ * STRING_REF arenas, validity bitmaps, and aggregate states).
  *
- * Modeled on duckdb::TupleDataCollection::{Scatter,Gather} +
- * GroupedAggregateHashTable::{HashGroup,MatchGroup,Update,Combine}, collapsed
- * for v1 (fixed-width-only, NOT NULL only, no validity bitmap, no heap).
- *
- * Chunk layout convention (set by translator + SeqScan, see
- * .sisyphus/plans/3g2-tuple-data-collection-design.md §6):
- *
- *   Input chunk for HashAggregate sink =
- *     [ group_col_0, ..., group_col_{N-1}, agg_input_0, ..., agg_input_{M-1} ]
- *
- *   - layout->columns[i] (i = 0..N-1) sources from chunk col
- *     `columns[i].src_col_idx`.
- *   - layout->aggregates[j] (j = 0..M-1) sources its update value from
- *     chunk col `aggregates[j].src_col_idx` (typically N+j, but the
-	 *     translator may share one input col across multiple aggs, e.g. when
-	 *     separate SUM/AVG aggregates read the same projected value).
- *
- * All functions are header-stable across operators. v1 dispatch is on
- * TdcColumnKind / TdcAggKind (no fn-ptrs, DSA-portable).
- *
- * Spec: .sisyphus/plans/3g2-tuple-data-collection-design.md §3.2, §4, §10
- *       step 2.
+ * Input chunk convention for HashAggregate sink:
+ *   - layout->columns[i] sources from chunk slot `columns[i].src_col_idx`.
+ *   - layout->aggregates[j] sources from chunk slot `aggregates[j].src_col_idx`.
  */
 
 #include "row_store/tuple_data_layout.hpp"

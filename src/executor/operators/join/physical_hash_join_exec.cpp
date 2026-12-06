@@ -120,32 +120,6 @@ TryHashSingleJoinKeyChunkRow(const TupleDataLayout *layout,
 	return false;
 }
 
-static const uint8_t *
-ResolveSharedLocalBuildRowCached(dsa_area *dsa,
-						 const HashJoinSharedPayload *payload,
-						 const HashJoinLocalBuildRegistryEntry *registry,
-						 const uint32_t *slots,
-						 const uint32_t *local_idxs,
-						 uint32_t build_row_idx,
-						 const TupleDataCollection **out_rows_tdc)
-{
-	if (payload == nullptr || !payload->build_rows_shared_local ||
-		registry == nullptr || slots == nullptr || local_idxs == nullptr)
-		elog(ERROR, "pg_yaap: shared-local hash join payload mappings missing");
-	const uint32_t slot = slots[build_row_idx];
-	if (slot >= payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: shared-local hash join registry slot out of range");
-	const TupleDataCollection *rows_tdc = ResolveTdc(dsa, registry[slot].build_rows_dp);
-	if (rows_tdc == nullptr)
-		elog(ERROR, "pg_yaap: shared-local hash join row store missing");
-	const uint32_t local_row_idx = local_idxs[build_row_idx];
-	if (local_row_idx >= pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&rows_tdc->row_count)))
-		elog(ERROR, "pg_yaap: shared-local hash join local row index out of range");
-	if (out_rows_tdc != nullptr)
-		*out_rows_tdc = rows_tdc;
-	return TupleDataCollectionGetRowConst(rows_tdc, local_row_idx);
-}
-
 static const TdcColumnDesc *
 FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
 					 uint8_t input_chunk_slot,
@@ -1202,8 +1176,6 @@ PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 	FreeDsaPointerIfValid(ctx.dsa, &payload->hash_salts_dp);
 	buffer::YaapBufferReleaseExternalBytes(ResolveBufferState(ctx), payload->directory_charged_bytes);
 	payload->directory_charged_bytes = 0;
-	FreeDsaPointerIfValid(ctx.dsa, &payload->build_row_slots_dp);
-	FreeDsaPointerIfValid(ctx.dsa, &payload->build_row_local_idxs_dp);
 	if (direct_segmented_build)
 	{
 		if (registry != nullptr)
@@ -1264,24 +1236,6 @@ PhysicalHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 		payload->build_key_refs_dp = InvalidDsaPointer;
 		payload->build_row_refs_dp = InvalidDsaPointer;
 		payload->direct_segmented_build = false;
-		payload->segmented_build = false;
-	}
-	else if (payload->segmented_build)
-	{
-		ReleaseSegmentedHashJoinChain(ctx, payload->build_key_segment_desc_dp,
-			payload->segment_arena_dp);
-		if (payload->build_row_segment_desc_dp != payload->build_key_segment_desc_dp)
-			ReleaseSegmentedHashJoinChain(ctx, payload->build_row_segment_desc_dp,
-				payload->segment_arena_dp);
-		if (DsaPointerIsValid(payload->build_key_refs_dp))
-			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, payload->build_key_refs_dp);
-		if (DsaPointerIsValid(payload->build_row_refs_dp) &&
-			payload->build_row_refs_dp != payload->build_key_refs_dp)
-			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, payload->build_row_refs_dp);
-		payload->build_key_segment_desc_dp = InvalidDsaPointer;
-		payload->build_row_segment_desc_dp = InvalidDsaPointer;
-		payload->build_key_refs_dp = InvalidDsaPointer;
-		payload->build_row_refs_dp = InvalidDsaPointer;
 		payload->segmented_build = false;
 	}
 	if (!direct_segmented_build)
@@ -1412,31 +1366,15 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			 payload->finalized ? 1 : 0);
 	TupleDataCollection *build_keys = payload->segmented_build ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_keys_dp);
-	const bool shared_local_payload = batch == nullptr && payload->build_rows_shared_local;
-	TupleDataCollection *build_rows = shared_local_payload || payload->segmented_build ? nullptr :
+	TupleDataCollection *build_rows = payload->segmented_build ? nullptr :
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	dsa_pointer selected_key_refs_dp = payload->build_key_refs_dp;
 	dsa_pointer selected_row_refs_dp = payload->build_row_refs_dp;
 	HashJoinPartition *selected_partition = nullptr;
 	uint32_t selected_partition_id = UINT32_MAX;
 	if (batch == nullptr && ((!partitioned_build && !payload->segmented_build && build_keys == nullptr) ||
-		(!partitioned_build && !shared_local_payload && !payload->segmented_build && build_rows == nullptr)))
+		(!partitioned_build && !payload->segmented_build && build_rows == nullptr)))
 		elog(ERROR, "pg_yaap: hash join probe missing finalized build-side rows");
-	const HashJoinLocalBuildRegistryEntry *shared_local_registry = nullptr;
-	const uint32_t *shared_local_slots = nullptr;
-	const uint32_t *shared_local_idxs = nullptr;
-	if (shared_local_payload)
-	{
-		shared_local_registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
-		if (shared_local_registry == nullptr ||
-			!DsaPointerIsValid(payload->build_row_slots_dp) ||
-			!DsaPointerIsValid(payload->build_row_local_idxs_dp))
-			elog(ERROR, "pg_yaap: shared-local hash join payload mappings missing");
-		shared_local_slots = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->build_row_slots_dp));
-		shared_local_idxs = static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, payload->build_row_local_idxs_dp));
-		if (shared_local_slots == nullptr || shared_local_idxs == nullptr)
-			elog(ERROR, "pg_yaap: shared-local hash join payload mappings unresolved");
-	}
 	const TupleDataLayout *probe_layout = ResolveLayout(ctx.dsa,
 		DsaPointerIsValid(left_key_layout_dp_) ? left_key_layout_dp_ :
 		(desc_ != nullptr ? desc_->body.hash_join.left_key_layout : InvalidDsaPointer));
@@ -1638,7 +1576,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	out.reset();
 	uint32_t matched_rows = 0;
 
-	if (batch == nullptr && !partitioned_build && !shared_local_payload && !payload->segmented_build &&
+	if (batch == nullptr && !partitioned_build && !payload->segmented_build &&
 		!null_keys_match && !HashJoinScansBuildResults(join_mode) &&
 		TryFastInnerJoinProbe(ctx,
 			op_state.fast_probe,
@@ -1939,14 +1877,6 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 							build_row = ResolveCachedBatchRow(op_state, op_state.cached_row_refs,
 								build_row_idx, &resolved_row_store);
 						}
-						else if (shared_local_payload)
-							build_row = ResolveSharedLocalBuildRowCached(ctx.dsa,
-								payload,
-								shared_local_registry,
-								shared_local_slots,
-								shared_local_idxs,
-								build_row_idx,
-								&build_row_tdc);
 						else if (payload->segmented_build)
 						{
 							build_row = payload->direct_segmented_build && partitioned_build

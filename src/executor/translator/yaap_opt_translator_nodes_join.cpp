@@ -41,7 +41,7 @@ AddRightFilterPayloadRefs(const std::vector<HashJoinFilterInputDesc> &filter_inp
 			bool exists = false;
 			for (const ColumnRef &existing : build_payload_refs)
 			{
-				if (SameColumnRef(existing, build_cols[i]))
+				if (existing == build_cols[i])
 				{
 					exists = true;
 					break;
@@ -83,7 +83,7 @@ CountSourceOutputMatches(const PhysicalOperator *source_op,
 	{
 		for (const auto &output : source_op->outputs)
 		{
-			if (SameColumnRef(required_ref, BindingToColumnRef(output.binding)))
+			if (required_ref == output.binding)
 			{
 				++matched_count;
 				break;
@@ -268,8 +268,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool scalar_delim_join = join.delim_join && single_join;
 	const bool semi_or_anti_join = join.join_type == yaap::JOIN_SEMI || join.join_type == yaap::JOIN_ANTI;
 	const bool mark_join = join.join_type == yaap::JOIN_MARK;
-	const ColumnRef mark_output_ref = BindingToColumnRef(
-		yaap::ColumnBinding{join.mark_index, yaap::ProjectionIndex{0}});
+	const ColumnRef mark_output_ref{join.mark_index, yaap::ProjectionIndex{0}};
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
@@ -349,7 +348,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	else
 	{
 		for (const auto &out_col : join.outputs)
-			AppendUniqueColumnRef(BindingToColumnRef(out_col.binding), effective_required_cols);
+			AppendUniqueColumnRef(out_col.binding, effective_required_cols);
 	}
 	if (!semi_or_anti_join && !mark_join)
 	{
@@ -373,13 +372,13 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	}
 	if (mark_join)
 		for (const auto &output : join.children[0]->outputs)
-			AppendUniqueColumnRef(BindingToColumnRef(output.binding), left_required_cols);
+			AppendUniqueColumnRef(output.binding, left_required_cols);
 	if (!semi_or_anti_join && !mark_join && required_output_cols == nullptr)
 	{
 		for (const auto &output : join.children[0]->outputs)
-			AppendUniqueColumnRef(BindingToColumnRef(output.binding), left_required_cols);
+			AppendUniqueColumnRef(output.binding, left_required_cols);
 		for (const auto &output : join.children[1]->outputs)
-			AppendUniqueColumnRef(BindingToColumnRef(output.binding), right_required_cols);
+			AppendUniqueColumnRef(output.binding, right_required_cols);
 	}
 	const bool left_child_scalar = join.children[0] != nullptr && IsScalarPhysicalNode(join.children[0].get());
 	const bool right_child_scalar = join.children[1] != nullptr && IsScalarPhysicalNode(join.children[1].get());
@@ -623,7 +622,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 				yaap::ColumnBinding binding{yaap::TableIndex{kSyntheticJoinKeyTableBase + synth_seq++}, yaap::ProjectionIndex{0}};
 				p.binding = binding;
 				p.type = comp_res.type;
-				new_cols.push_back(BindingToColumnRef(binding));
+				new_cols.push_back(binding);
 				new_schema.push_back(mapped);
 				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", comp_res.type});
 			}
@@ -688,7 +687,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	 * into synthetic key columns without mutating original schema widths needed
 	 * downstream. */
 	auto align_join_key_types = [&]() {
-		using yaap::adapter::postgres::PgEdgeCodec;
+		using yaap::postgres::PgEdgeCodec;
 		using yaap::core::LogicalType;
 		using yaap::core::LogicalTypeId;
 		using yaap::core::PhysicalType;
@@ -932,7 +931,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 							   size_t &out_idx) -> bool {
 			for (size_t i = 0; i < side.cols.size(); ++i)
 			{
-				if (SameColumnRef(side.cols[i], ref))
+				if (side.cols[i] == ref)
 				{
 					out_idx = i;
 					return true;
@@ -1083,7 +1082,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 					yaap::TableIndex{kSyntheticAlignKeyTableBase + synth_seq++},
 					yaap::ProjectionIndex{0}};
 				p.binding = binding;
-				new_cols.push_back(BindingToColumnRef(binding));
+				new_cols.push_back(binding);
 				new_schema.push_back(mapped);
 				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
 					binding, "align_key", "key", p.target_lt});
@@ -1186,16 +1185,16 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		{
 			for (size_t i = 0; i < left_child.cols.size(); ++i)
 				elog(LOG,
-					 "pg_yaap: optimizer hash join left_col[%zu]=(%u,%d)",
+					 "pg_yaap: optimizer hash join left_col[%zu]=(%zu,%zu)",
 					 i,
-					 left_child.cols[i].varno,
-					 left_child.cols[i].attno);
+					 left_child.cols[i].table_index.index,
+					 left_child.cols[i].column_index.index);
 			for (size_t i = 0; i < right_child.cols.size(); ++i)
 				elog(LOG,
-					 "pg_yaap: optimizer hash join right_col[%zu]=(%u,%d)",
+					 "pg_yaap: optimizer hash join right_col[%zu]=(%zu,%zu)",
 					 i,
-					 right_child.cols[i].varno,
-					 right_child.cols[i].attno);
+					 right_child.cols[i].table_index.index,
+					 right_child.cols[i].column_index.index);
 			for (size_t i = 0; i < join.conditions.size(); ++i)
 			{
 				const Expression *expr = join.conditions[i];
@@ -1261,7 +1260,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		raw_output_cols.erase(
 			std::remove_if(raw_output_cols.begin(), raw_output_cols.end(),
 				[&](const ColumnRef &ref) {
-					return ref.varno >= static_cast<Index>(kSyntheticJoinKeyTableBase + 1);
+					return ref.table_index.index >= kSyntheticJoinKeyTableBase &&
+						   ref.table_index.index < yaap::ColumnBinding::kInvalidIndex - 16u;
 				}),
 			raw_output_cols.end());
 	}
@@ -1275,18 +1275,18 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			 required_output_cols != nullptr ? required_output_cols->size() : 0);
 		for (size_t i = 0; i < raw_output_cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: scalar delim join raw_output_col[%zu]=(%u,%d)",
+				 "pg_yaap: scalar delim join raw_output_col[%zu]=(%zu,%zu)",
 				 i,
-				 raw_output_cols[i].varno,
-				 raw_output_cols[i].attno);
+				 raw_output_cols[i].table_index.index,
+				 raw_output_cols[i].column_index.index);
 		if (required_output_cols != nullptr)
 		{
 			for (size_t i = 0; i < required_output_cols->size(); ++i)
 				elog(LOG,
-					 "pg_yaap: scalar delim join required_output_col[%zu]=(%u,%d)",
+					 "pg_yaap: scalar delim join required_output_col[%zu]=(%zu,%zu)",
 					 i,
-					 (*required_output_cols)[i].varno,
-					 (*required_output_cols)[i].attno);
+					 (*required_output_cols)[i].table_index.index,
+					 (*required_output_cols)[i].column_index.index);
 		}
 	}
 	std::vector<ColumnRef> requested_output_cols;
@@ -1391,12 +1391,12 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			{
 				bool present = false;
 				for (const ColumnRef &req : requested_output_cols)
-					if (SameColumnRef(req, rref)) { present = true; break; }
+					if (req == rref) { present = true; break; }
 				if (present)
 					continue;
 				for (const ColumnRef &raw : raw_output_cols)
 				{
-					if (SameColumnRef(raw, rref))
+					if (raw == rref)
 					{
 						requested_output_cols.push_back(raw);
 						added_col = true;
@@ -1441,7 +1441,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	{
 		for (const ColumnRef &requested_ref : requested_output_cols)
 		{
-			if (SameColumnRef(candidate, requested_ref))
+			if (candidate == requested_ref)
 			{
 				build_payload_refs.push_back(candidate);
 				break;
@@ -1586,8 +1586,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 					const auto *opt_scan = static_cast<const PhysicalTableScan *>(opt_cur);
 					auto *pipe_scan = static_cast<PipelineSeqScan *>(pipe_cur);
 					if (pipe_scan->relid() == opt_scan->relid &&
-						key_ref.varno == static_cast<Index>(opt_scan->table_index.index + 1) &&
-						key_ref.attno >= 1)
+						key_ref.table_index == opt_scan->table_index &&
+						key_ref.IsValid())
 					{
 						dsa_pointer rf_dp = dsa_allocate_extended(
 							state->runtime_dsa,
@@ -1606,7 +1606,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 							rf->words_dp = InvalidDsaPointer;
 							pg_yaap::pipeline::SeqScanRuntimeFilterDesc desc{};
 							desc.filter_dp = rf_dp;
-							desc.attno = static_cast<uint16_t>(key_ref.attno);
+							desc.attno = static_cast<uint16_t>(key_ref.column_index.index + 1);
 							desc.storage_phys = probe_key_col->storage_phys;
 							if (pipe_scan->AttachRuntimeFilter(desc) &&
 								join_op->AddRuntimeFilter(rf_dp, static_cast<uint8_t>(key_idx)))
@@ -1637,16 +1637,15 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 				if (opt_cur->type == PhysicalOperatorType::PROJECTION && opt_cur->children.size() == 1)
 				{
 					const auto *opt_proj = static_cast<const PhysicalProjection *>(opt_cur);
-					if (key_ref.varno == static_cast<Index>(opt_proj->table_index.index + 1))
+					if (key_ref.table_index == opt_proj->table_index)
 					{
-						if (key_ref.attno < 1 ||
-							static_cast<size_t>(key_ref.attno) > opt_proj->select_list.size())
+						if (key_ref.column_index.index >= opt_proj->select_list.size())
 							break;
 						const auto *cr = dynamic_cast<const BoundColumnRefExpression *>(
-							opt_proj->select_list[static_cast<size_t>(key_ref.attno - 1)]);
+							opt_proj->select_list[key_ref.column_index.index]);
 						if (cr == nullptr)
 							break;
-						key_ref = BindingToColumnRef(cr->binding);
+						key_ref = cr->binding;
 					}
 					if (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::PROJECTION &&
 						!pipe_cur->children().empty())
@@ -1728,9 +1727,8 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	{
 		for (const auto &output : join.outputs)
 		{
-			ColumnRef ref = BindingToColumnRef(output.binding);
-			AppendUniqueColumnRef(ref, left_required_cols);
-			AppendUniqueColumnRef(ref, right_required_cols);
+			AppendUniqueColumnRef(output.binding, left_required_cols);
+			AppendUniqueColumnRef(output.binding, right_required_cols);
 		}
 	}
 
@@ -1811,50 +1809,6 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	return true;
-}
-
-bool
-BuildAllProjectionColumnRefs(const PhysicalProjection &projection,
-							 const PhysicalTableScan &scan,
-							 std::vector<ColumnRef> &out_cols)
-{
-	out_cols.clear();
-	for (Expression *expr : projection.select_list)
-	{
-		const auto *colref = dynamic_cast<const BoundColumnRefExpression *>(expr);
-		if (colref == nullptr || colref->binding.table_index.index != scan.table_index.index)
-			return false;
-		out_cols.push_back(BindingToColumnRef(colref->binding));
-	}
-	return !out_cols.empty();
-}
-
-bool
-ExtractScanShape(const PhysicalOperator &op,
-				 const PhysicalTableScan *&out_scan,
-				 std::vector<ColumnRef> &out_cols)
-{
-	out_scan = nullptr;
-	switch (op.type)
-	{
-		case PhysicalOperatorType::TABLE_SCAN:
-			out_scan = static_cast<const PhysicalTableScan *>(&op);
-			return BuildProjectedTableColumnRefs(out_scan->relid,
-												 static_cast<Index>(out_scan->table_index.index + 1),
-												 out_scan->projected_columns,
-												 out_cols);
-		case PhysicalOperatorType::PROJECTION:
-		{
-			const auto &projection = static_cast<const PhysicalProjection &>(op);
-			if (projection.children.size() != 1 || projection.children[0] == nullptr ||
-				projection.children[0]->type != PhysicalOperatorType::TABLE_SCAN)
-				return false;
-			out_scan = static_cast<const PhysicalTableScan *>(projection.children[0].get());
-			return BuildAllProjectionColumnRefs(projection, *out_scan, out_cols);
-		}
-		default:
-			return false;
-	}
 }
 
 }  // namespace pg_yaap::optimizer_translator_detail

@@ -1,32 +1,12 @@
 #pragma once
 
 /*
- * pipeline/aggregate_hash_table.hpp
+ * row_store/aggregate_hash_table.hpp
  *
- * 3g.2-final — DSA-resident open-addressing hash table that maps a tuple of
- * group-by column values to a row index in a TupleDataCollection. The TDC
- * stores the materialized group + aggregate state row; the AHT only stores
- * directory entries (8 bytes each) for fast probe.
- *
- * v1 scope (per design §3.4, §10 step 4):
- *   - Single global AHT under a coarse spinlock — workers contend directly.
- *     Per-thread local AHTs land at Q3+.
- *   - Capacity is fixed at Init time (power of two, sized from estimated
- *     groups). Overflow on insert = elog(ERROR) in v1.
- *   - DuckDB-style odd-step probing on collision; Robin-Hood deferred.
- *   - Hash function = FNV-1a over col.width bytes per group col (consistent
- *     with TupleDataMatchGroup's typed compare width).
- *   - 16-bit salt stored alongside row_index for early reject during probe.
- *
- * Memory layout (single dsa_allocate0):
- *
- *   | AggregateHashTable header | entries[capacity] |
- *
- * Each entry is 8 bytes; UINT64_MAX marks empty. Caller MUST re-init
- * entries[] after dsa_allocate0 (which gives 0, a valid [salt=0,row=0]
- * encoding — bug landmine).
- *
- * Spec: .sisyphus/plans/3g2-tuple-data-collection-design.md §3.4, §10 step 4.
+ * DSA-resident open-addressing hash table mapping group-by tuples to row
+ * indices in a flat TupleDataCollection or segmented row-reference table.
+ * Each directory entry packs a 16-bit salt with row_index (`UINT64_MAX`
+ * marks empty; callers initialize entries[] after dsa_allocate0).
  */
 
 extern "C" {

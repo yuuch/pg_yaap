@@ -1,13 +1,8 @@
 /*
- * pipeline/tuple_data_layout.cpp
+ * row_store/tuple_data_layout.cpp
  *
- * Implementation of TupleDataLayout helpers. See tuple_data_layout.hpp for
- * the design contract. Spec: §3.1, §10 step 1 of
- * .sisyphus/plans/3g2-tuple-data-collection-design.md.
- *
- * Width policy: each column advances by its 8-byte-aligned physical width.
- * This matters for STRING_REF, whose in-row descriptor is wider than 8 bytes;
- * advancing by a fixed 8 bytes silently overlaps following columns.
+ * TupleDataLayout offset/alignment helpers (columns, optional validity
+ * bitmap, and aggregate states).
  */
 
 #include "row_store/tuple_data_layout.hpp"

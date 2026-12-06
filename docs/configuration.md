@@ -1,6 +1,6 @@
 # Configuration Reference
 
-All `pg_yaap` runtime GUCs are registered in [`src/extension/pg_yaap.c`](../src/extension/pg_yaap.c) inside `_PG_init()`.
+All `pg_yaap` runtime GUCs are registered in [`src/postgres/extension/pg_yaap.c`](../src/postgres/extension/pg_yaap.c) inside `_PG_init()`.
 
 ## Complete GUC Reference
 

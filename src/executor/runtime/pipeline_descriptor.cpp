@@ -1,21 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * pipeline_descriptor.cpp
- *	  Cross-process IR helpers (3g.2-final step 5/6).
- *
- * Q1 runtime model after the Step 6 refactor:
- *   - Exactly two pipelines are serialized.
- *       P0: SeqScan(lineitem)+qual -> HashAggregate(sink)
- *       P1: HashAggregate(source) -> Order(sink+source) -> OutputSink
- *   - HashAggregate is one operator instance; the PARTIAL/FINAL split is gone.
- *   - A COMBINE event runs between Sink Finalize and Source GetData on that
- *     same PhysicalHashAggregate, DuckDB-faithful and leader-driven.
- *
- * Step 5 scope here is descriptor-only: we serialize already-built operator
- * metadata (schemas, group keys, aggregate descriptors, TupleDataLayout DSA
- * pointers) and reconstruct process-local operator objects on workers. Layout
- * construction itself moves to Step 10 translator work, where Plan* is in
- * scope; descriptor code remains plan-agnostic.
+ *	  Cross-process pipeline & operator descriptor serialization and worker
+ *	  reconstruction helpers.
  *
  *-------------------------------------------------------------------------
  */

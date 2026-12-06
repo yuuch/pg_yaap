@@ -43,7 +43,6 @@ namespace pipeline {
 namespace hash_join_detail {
 
 inline constexpr bool kEnableDirectSegmentedHashJoin = true;
-inline constexpr bool kEnablePostCombineSegmentConversion = false;
 inline constexpr long kHashJoinSegmentWaitPollUs = 100L;
 inline constexpr uint32_t HASH_JOIN_INVALID_ROW = UINT32_MAX;
 inline constexpr uint32_t HASH_JOIN_MAX_INITIAL_ROWS = 1u << 16;

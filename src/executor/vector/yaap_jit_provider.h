@@ -25,7 +25,7 @@ typedef enum YaapJitMode {
 	YAAP_JIT_REQUIRED = 2
 } YaapJitMode;
 
-/* Must stay 1:1 with yaap::adapter::postgres::PgDeformKind. */
+/* Must stay 1:1 with yaap::postgres::PgDeformKind. */
 typedef enum YaapJitDecodeKind {
 	YAAP_JIT_DECODE_INT16 = 0,
 	YAAP_JIT_DECODE_INT32 = 1,

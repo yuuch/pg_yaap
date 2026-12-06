@@ -1,33 +1,12 @@
 #pragma once
 
 /*
- * pipeline/tuple_data_collection.hpp
+ * row_store/tuple_data_collection.hpp
  *
- * 3g.2-final — DSA-resident, append-only row buffer used by HashAggregate
- * (sink) and Order (sink). Row format is described by a separately-allocated
- * TupleDataLayout (see tuple_data_layout.hpp); TDC itself is layout-agnostic
- * and just hands out byte ranges.
- *
- * v1 scope (per design §3.3):
- *   - Single segment, single chunk: one flat row buffer with a fixed cap
- *     (`row_capacity`) chosen at allocation time; overflow is elog(ERROR).
- *   - Coarse spinlock around the bump allocator (slock_t) — workers contend
- *     directly on the global TDC. Per-thread locals land at Q3+.
- *   - No heap area (fixed-width rows only — see TupleDataLayout v1 scope).
- *   - Atomic scan cursor for cooperative parallel scan in the source phase
- *     of the next pipeline (HashAgg as source).
- *
- * Memory layout (single dsa_allocate0):
- *
- *   | TupleDataCollection header | row 0 | row 1 | ... | row K-1 |
- *
- * `rows` is a flexible array member-style trailing buffer; total alloc =
- * `sizeof(TupleDataCollection) + row_capacity * row_width`. 3g.2 step 5/6
- * extends the header with `layout_dp` and `finalized` so source-side scans can
- * reconstruct the row codec and observe the sink->source hand-off without any
- * Q1-specific row POD.
- *
- * Spec: .sisyphus/plans/3g2-tuple-data-collection-design.md §3.3, §10 step 3.
+ * DSA-resident, append-only row buffer used by HashAggregate, Order, TopN,
+ * Materialize, HashJoin, and Output sinks. Row layout is described by a
+ * separately published TupleDataLayout (`layout_dp`), with optional trailing
+ * validity bitmap and variable-length string heap plus atomic scan cursors.
  */
 
 extern "C" {

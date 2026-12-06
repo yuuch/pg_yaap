@@ -16,16 +16,10 @@ namespace pipeline {
 
 /*
  * shm_toc keys for the MetaPipeline runtime DSM segment.
- *
- * Per docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5.2 / §8.6 (HEAD eb7901b022a),
- * the segment publishes EXACTLY THREE keys -- no PlannedStmt, no query text,
- * no partial fileset, no param-exec, no per-source ParallelTableScanDesc.
- * Workers reconstruct PhysicalOperator instances from the DSA-resident
- * OpDescriptor[] reachable via PipelineSharedControl::pipelines_root.
- *
- * Keys remain in the 0xD800000000000000 high-bit range to make accidental
- * cross-attach to a stale (pre-greenfield) DSM segment impossible. Old key
- * IDs 0x...0002..0007 are intentionally retired and MUST NOT be re-used.
+ * Workers attach to the shared segment and reconstruct PhysicalOperator
+ * instances from the DSA-resident OpDescriptor[] reachable via
+ * PipelineSharedControl::pipelines_root. Keys use the 0xD800000000000000
+ * high-bit range; retired keys 0x...0002..0007 must not be reused.
  */
 static constexpr uint64 PIPELINE_DSM_KEY_CONTROL      = UINT64CONST(0xD800000000000001);
 static constexpr uint64 PIPELINE_DSM_KEY_DSA          = UINT64CONST(0xD800000000000008);

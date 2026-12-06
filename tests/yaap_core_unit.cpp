@@ -2,8 +2,11 @@
 #include "expression/expression.hpp"
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
+#include "optimizer/logical_operator.hpp"
+#include "rules/optimizer_core.hpp"
 #include "expression/host_runtime_bridge.hpp"
 #include "functions/function_registry.hpp"
+#include "functions/kernels/agg_state_kernels.hpp"
 #include "functions/kernels/in_const_set.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/like_match.hpp"
@@ -26,411 +29,29 @@ using namespace yaap::core;
 
 namespace {
 
-static constexpr uint16_t kTestChunkCap = 2048;
-static constexpr size_t kMaxSlots = 256;
+static constexpr uint16_t kTestChunkCap = kDefaultChunkCapacity;
 
-struct ConstSlotState {
-	bool is_const = false;
-	bool is_null = false;
-	PhysicalType bank = PhysicalType::INT64;
-	uint8_t u8 = 0;
-	int16_t i16 = 0;
-	int32_t i32 = 0;
-	uint32_t u32 = 0;
-	int64_t i64 = 0;
-	NumericWideInt i128 = WideIntFromInt64(0);
-	float f32 = 0.0f;
-	double dbl = 0.0;
-	EvalStringRef str{};
+struct TestEvalBatchArenaStorage {
+	DataChunk<kDefaultChunkCapacity> chunk;
+	ExprScratchBank scratch;
+
+	TestEvalBatchArenaStorage()
+	{
+		chunk.count = kTestChunkCap;
+	}
 };
 
-struct DictState {
-	bool active = false;
-	PhysicalType bank = PhysicalType::INVALID;
-	uint8_t src_slot = 0;
-	uint16_t logical_count = 0;
-	std::array<uint16_t, kTestChunkCap> indices{};
-};
-
-class TestEvalBatchArena final : public EvalBatchArena {
+class TestEvalBatchArena final : private TestEvalBatchArenaStorage, public EvalBatchArena {
 public:
-	uint16_t phys_count = kTestChunkCap;
-	std::vector<char> string_arena;
+	uint16_t &phys_count;
+	ChunkByteArena &string_arena;
 
-	struct SlotBufs {
-		std::vector<uint8_t> u8;
-		std::vector<int16_t> i16;
-		std::vector<int32_t> i32;
-		std::vector<uint32_t> u32;
-		std::vector<int64_t> i64;
-		std::vector<NumericWideInt> i128;
-		std::vector<float> f32;
-		std::vector<double> dbl;
-		std::vector<EvalStringRef> str;
-		EvalValidityMask validity{};
-		bool has_validity = false;
-		ConstSlotState c;
-		DictState dict{};
-	};
-
-	std::array<SlotBufs, kMaxSlots> slots_{};
-
-	EvalStringRef StoreStringBytes(const char *data, uint32_t len) override
+	TestEvalBatchArena()
+		: TestEvalBatchArenaStorage(),
+		  EvalBatchArena(chunk, &scratch),
+		  phys_count(chunk.count),
+		  string_arena(chunk.string_arena)
 	{
-		EvalStringRef ref{};
-		ref.len = len;
-		if (len == 0)
-			return ref;
-		if (len <= 8)
-		{
-			ref.offset = kEvalStringInlineOffset;
-			std::memcpy(&ref.prefix, data, len);
-			return ref;
-		}
-		ref.offset = static_cast<uint32_t>(string_arena.size());
-		string_arena.insert(string_arena.end(), data, data + len);
-		std::memcpy(&ref.prefix, data, 8);
-		return ref;
-	}
-
-	const char *StringArenaData() const noexcept override
-	{
-		return string_arena.empty() ? nullptr : string_arena.data();
-	}
-
-	char *ReserveStringArena(uint32_t min_extra,
-							 uint32_t &out_offset,
-							 uint32_t &out_avail) override
-	{
-		const size_t cur = string_arena.size();
-		out_offset = static_cast<uint32_t>(cur);
-		const size_t needed = cur + static_cast<size_t>(min_extra);
-		const size_t cap = std::max<size_t>(
-			string_arena.capacity(),
-			std::max<size_t>(needed, string_arena.capacity() * 2 + 4096));
-		string_arena.resize(cap);
-		out_avail = static_cast<uint32_t>(string_arena.size() - cur);
-		return string_arena.data() + cur;
-	}
-
-	void TruncateStringArena(uint32_t used_size) noexcept override
-	{
-		if (used_size <= string_arena.size())
-			string_arena.resize(used_size);
-	}
-
-	uint8_t *EnsureUInt8Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].u8;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int16_t *EnsureInt16Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i16;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int32_t *EnsureInt32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	uint32_t *EnsureUInt32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].u32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	int64_t *EnsureInt64Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i64;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0);
-		return v.data();
-	}
-	NumericWideInt *EnsureInt128Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].i128;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, WideIntFromInt64(0));
-		return v.data();
-	}
-	float *EnsureFloat32Slot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].f32;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0.0f);
-		return v.data();
-	}
-	double *EnsureDoubleSlot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].dbl;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, 0.0);
-		return v.data();
-	}
-	EvalStringRef *EnsureStringSlot(uint8_t slot) override
-	{
-		auto &v = slots_[slot].str;
-		if (v.size() < kTestChunkCap) v.resize(kTestChunkCap, EvalStringRef{});
-		return v.data();
-	}
-	EvalValidityMask *EnsureValiditySlot(uint8_t slot) override
-	{
-		if (!slots_[slot].has_validity)
-		{
-			slots_[slot].validity.set_all_valid();
-			slots_[slot].has_validity = true;
-		}
-		return &slots_[slot].validity;
-	}
-
-	const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].u8.empty() ? nullptr : slots_[slot].u8.data();
-	}
-	const int16_t *TryInt16Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i16.empty() ? nullptr : slots_[slot].i16.data();
-	}
-	const int32_t *TryInt32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i32.empty() ? nullptr : slots_[slot].i32.data();
-	}
-	const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].u32.empty() ? nullptr : slots_[slot].u32.data();
-	}
-	const int64_t *TryInt64Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i64.empty() ? nullptr : slots_[slot].i64.data();
-	}
-	const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].i128.empty() ? nullptr : slots_[slot].i128.data();
-	}
-	const float *TryFloat32Slot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].f32.empty() ? nullptr : slots_[slot].f32.data();
-	}
-	const double *TryDoubleSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dbl.empty() ? nullptr : slots_[slot].dbl.data();
-	}
-	const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].str.empty() ? nullptr : slots_[slot].str.data();
-	}
-	const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].has_validity ? &slots_[slot].validity : nullptr;
-	}
-
-	bool IsConstant(uint8_t slot) const noexcept override { return slots_[slot].c.is_const; }
-	void ClearConstant(uint8_t slot) override { slots_[slot].c = ConstSlotState{}; }
-	void MaterializeConstant(uint8_t slot) override
-	{
-		if (!slots_[slot].c.is_const) return;
-		const ConstSlotState c = slots_[slot].c;
-		EvalValidityMask *validity = EnsureValiditySlot(slot);
-		if (c.is_null)
-			validity->set_all_null(phys_count);
-		else
-			validity->set_all_valid();
-		if (!c.is_null)
-		{
-			switch (CanonicalBankType(c.bank))
-			{
-				case PhysicalType::INT8:
-					std::fill_n(EnsureUInt8Slot(slot), phys_count, c.u8);
-					break;
-				case PhysicalType::INT16:
-					std::fill_n(EnsureInt16Slot(slot), phys_count, c.i16);
-					break;
-				case PhysicalType::INT32:
-					std::fill_n(EnsureInt32Slot(slot), phys_count, c.i32);
-					break;
-				case PhysicalType::UINT32:
-					std::fill_n(EnsureUInt32Slot(slot), phys_count, c.u32);
-					break;
-				case PhysicalType::INT64:
-					std::fill_n(EnsureInt64Slot(slot), phys_count, c.i64);
-					break;
-				case PhysicalType::INT128:
-					std::fill_n(EnsureInt128Slot(slot), phys_count, c.i128);
-					break;
-				case PhysicalType::FLOAT32:
-					std::fill_n(EnsureFloat32Slot(slot), phys_count, c.f32);
-					break;
-				case PhysicalType::FLOAT64:
-					std::fill_n(EnsureDoubleSlot(slot), phys_count, c.dbl);
-					break;
-				case PhysicalType::STRING:
-					std::fill_n(EnsureStringSlot(slot), phys_count, c.str);
-					break;
-				default:
-					break;
-			}
-		}
-		slots_[slot].c.is_const = false;
-	}
-	bool ConstantIsNull(uint8_t slot) const noexcept override { return slots_[slot].c.is_null; }
-	PhysicalType ConstantBankType(uint8_t slot) const noexcept override { return slots_[slot].c.bank; }
-	uint8_t ConstantUInt8(uint8_t slot) const noexcept override { return slots_[slot].c.u8; }
-	int16_t ConstantInt16(uint8_t slot) const noexcept override { return slots_[slot].c.i16; }
-	int32_t ConstantInt32(uint8_t slot) const noexcept override { return slots_[slot].c.i32; }
-	uint32_t ConstantUInt32(uint8_t slot) const noexcept override { return slots_[slot].c.u32; }
-	int64_t ConstantInt64(uint8_t slot) const noexcept override { return slots_[slot].c.i64; }
-	NumericWideInt ConstantInt128(uint8_t slot) const noexcept override { return slots_[slot].c.i128; }
-	float ConstantFloat32(uint8_t slot) const noexcept override { return slots_[slot].c.f32; }
-	double ConstantDouble(uint8_t slot) const noexcept override { return slots_[slot].c.dbl; }
-	EvalStringRef ConstantString(uint8_t slot) const noexcept override { return slots_[slot].c.str; }
-
-	void SetNullConstant(uint8_t slot, PhysicalType bank_type) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = true;
-		slots_[slot].c.bank = CanonicalBankType(bank_type);
-	}
-	void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT8;
-		slots_[slot].c.u8 = val;
-	}
-	void SetInt16Constant(uint8_t slot, int16_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT16;
-		slots_[slot].c.i16 = val;
-	}
-	void SetInt32Constant(uint8_t slot, int32_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT32;
-		slots_[slot].c.i32 = val;
-	}
-	void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::UINT32;
-		slots_[slot].c.u32 = val;
-	}
-	void SetInt64Constant(uint8_t slot, int64_t val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT64;
-		slots_[slot].c.i64 = val;
-	}
-	void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::INT128;
-		slots_[slot].c.i128 = val;
-	}
-	void SetFloat32Constant(uint8_t slot, float val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::FLOAT32;
-		slots_[slot].c.f32 = val;
-	}
-	void SetDoubleConstant(uint8_t slot, double val, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::FLOAT64;
-		slots_[slot].c.dbl = val;
-	}
-	void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null) override
-	{
-		slots_[slot].c = ConstSlotState{};
-		slots_[slot].c.is_const = true;
-		slots_[slot].c.is_null = is_null;
-		slots_[slot].c.bank = PhysicalType::STRING;
-		slots_[slot].c.str = is_null ? EvalStringRef{} : StoreStringBytes(ptr, len);
-	}
-	void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot) override
-	{
-		slots_[dst_slot].c = slots_[src_slot].c;
-	}
-
-	bool HasDictionary(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.active;
-	}
-	uint8_t DictionarySourceSlot(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.src_slot;
-	}
-	const uint16_t *DictionaryIndices(uint8_t slot) const noexcept override
-	{
-		return slots_[slot].dict.indices.data();
-	}
-	void MaterializeDictionary(uint8_t slot) override
-	{
-		auto &d = slots_[slot].dict;
-		if (!d.active) return;
-		const uint8_t src = d.src_slot;
-		const uint16_t n = d.logical_count;
-		const EvalValidityMask *sv = TryValiditySlot(src);
-		EvalValidityMask vtmp;
-		if (sv != nullptr && !sv->all_valid)
-		{
-			for (uint16_t r = 0; r < n; ++r)
-			{
-				if (sv->row_is_null(d.indices[r]))
-					vtmp.set_null(r);
-			}
-		}
-		if (!vtmp.all_valid)
-			EnsureValiditySlot(slot)->copy_from(vtmp, n);
-		else if (slots_[slot].has_validity)
-			slots_[slot].validity.set_all_valid();
-		auto mat_typed = [&](auto *dst, const auto *s) {
-			for (uint16_t r = 0; r < n; ++r)
-				dst[r] = s[d.indices[r]];
-		};
-		switch (CanonicalBankType(d.bank))
-		{
-			case PhysicalType::INT8:    mat_typed(EnsureUInt8Slot(slot), EnsureUInt8Slot(src)); break;
-			case PhysicalType::INT16:   mat_typed(EnsureInt16Slot(slot), EnsureInt16Slot(src)); break;
-			case PhysicalType::INT32:   mat_typed(EnsureInt32Slot(slot), EnsureInt32Slot(src)); break;
-			case PhysicalType::UINT32:  mat_typed(EnsureUInt32Slot(slot), EnsureUInt32Slot(src)); break;
-			case PhysicalType::INT64:   mat_typed(EnsureInt64Slot(slot), EnsureInt64Slot(src)); break;
-			case PhysicalType::INT128:  mat_typed(EnsureInt128Slot(slot), EnsureInt128Slot(src)); break;
-			case PhysicalType::FLOAT32: mat_typed(EnsureFloat32Slot(slot), EnsureFloat32Slot(src)); break;
-			case PhysicalType::FLOAT64: mat_typed(EnsureDoubleSlot(slot), EnsureDoubleSlot(src)); break;
-			case PhysicalType::STRING:  mat_typed(EnsureStringSlot(slot), EnsureStringSlot(src)); break;
-			default: break;
-		}
-		d.active = false;
-	}
-	void SetDictionary(uint8_t slot,
-					   PhysicalType bank_type,
-					   uint8_t source_slot,
-					   const uint16_t *indices,
-					   uint16_t logical_count) override
-	{
-		auto &d = slots_[slot].dict;
-		d.active = true;
-		d.bank = CanonicalBankType(bank_type);
-		d.src_slot = source_slot;
-		d.logical_count = logical_count;
-		std::memcpy(d.indices.data(), indices, logical_count * sizeof(uint16_t));
 	}
 };
 
@@ -4379,6 +4000,156 @@ TestExprCompilerEndToEnd()
 	}
 }
 
+void
+TestOptimizerExplicitStatsProvider()
+{
+	class MockStatsProvider final : public yaap::StatsProvider {
+	public:
+		mutable int populate_calls = 0;
+		mutable int sel_calls = 0;
+
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override
+		{
+			++populate_calls;
+			out_stats.cardinality = 4200;
+			out_stats.stats_initialized = true;
+			out_stats.table_name = get.table_name;
+			for (size_t i = 0; i < get.output_names.size(); ++i)
+			{
+				yaap::ColumnStats col{};
+				col.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+				col.base_cardinality = 4200;
+				col.base_table_index = get.table_index.index;
+				col.has_stats = true;
+				col.has_catalog_stats = true;
+				col.distinct.distinct_count = 100;
+				col.base_distinct_count = 100;
+				out_stats.column_distinct_count.push_back(col.distinct);
+				out_stats.column_names.push_back(get.output_names[i]);
+				out_stats.column_stats[yaap::MakeColumnBindingKey(col.binding)] = col;
+			}
+			return true;
+		}
+
+		double EstimateComparisonSelectivity(
+			const yaap::ColumnStats &,
+			const yaap::BoundConstantExpression *,
+			const std::string &) const override
+		{
+			++sel_calls;
+			return 0.10;
+		}
+
+		double EstimateCombinedSelectivity(
+			const yaap::ColumnStats &,
+			const std::vector<yaap::ColumnFilterConstraint> &) const override
+		{
+			return -1.0;
+		}
+	};
+
+	auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1001, "t");
+	get->estimated_cardinality = 10;
+	get->output_names = {"k"};
+	get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+	get->projected_columns = {yaap::ProjectionIndex{0}};
+
+	auto col = std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+		"t", "k", LogicalType::Integer());
+	auto rhs = std::make_unique<yaap::BoundConstantExpression>(
+		yaap::core::Value::Integer(5, "5"));
+	auto cmp = yaap::MakeBoundComparison("=", std::move(col), std::move(rhs));
+
+	auto filter = std::make_unique<yaap::LogicalFilter>();
+	filter->expressions.push_back(std::move(cmp));
+	filter->children.push_back(std::move(get));
+
+	MockStatsProvider mock;
+	assert(yaap::GetOptimizerStatsProvider() == nullptr);
+	yaap::LogicalOptimizer opt(&mock);
+	auto optimized = opt.Optimize(std::move(filter));
+	assert(optimized != nullptr);
+	assert(mock.populate_calls > 0);
+	assert(mock.sel_calls > 0);
+	assert(optimized->estimated_cardinality == 420);
+	assert(yaap::GetOptimizerStatsProvider() == nullptr);
+}
+
+void
+TestAggStateKernels()
+{
+	using yaap::core::agg_kernels::DecimalSumStateOps;
+	using yaap::core::agg_kernels::Int64MinMaxOps;
+	using yaap::core::agg_kernels::WelfordStddevStateOps;
+	using yaap::core::agg_kernels::Wide128MinMaxOps;
+
+	/* Int64MinMaxOps WithFlag */
+	alignas(8) uint8_t i64_min[Int64MinMaxOps::kWithFlagStateSize];
+	alignas(8) uint8_t i64_min2[Int64MinMaxOps::kWithFlagStateSize];
+	Int64MinMaxOps::InitWithFlag(i64_min);
+	Int64MinMaxOps::InitWithFlag(i64_min2);
+	int64_t out64 = 0;
+	assert(!Int64MinMaxOps::FinalizeWithFlag(i64_min, out64));
+	Int64MinMaxOps::UpdateWithFlag(i64_min, 10, false);
+	Int64MinMaxOps::UpdateWithFlag(i64_min, -5, false);
+	Int64MinMaxOps::UpdateWithFlag(i64_min2, -20, false);
+	Int64MinMaxOps::CombineWithFlag(i64_min, i64_min2, false);
+	assert(Int64MinMaxOps::FinalizeWithFlag(i64_min, out64) && out64 == -20);
+
+	/* Int64MinMaxOps Sentinel */
+	alignas(8) uint8_t sent_max[Int64MinMaxOps::kSentinelStateSize];
+	Int64MinMaxOps::InitSentinel(sent_max, true);
+	assert(!Int64MinMaxOps::FinalizeSentinel(sent_max, true, out64));
+	Int64MinMaxOps::UpdateSentinel(sent_max, -100, true);
+	Int64MinMaxOps::UpdateSentinel(sent_max, 50, true);
+	assert(Int64MinMaxOps::FinalizeSentinel(sent_max, true, out64) && out64 == 50);
+
+	/* Wide128MinMaxOps */
+	alignas(16) uint8_t w_state[Wide128MinMaxOps::kStateSize];
+	Wide128MinMaxOps::Init(w_state);
+	NumericWideInt w_out = 0;
+	assert(!Wide128MinMaxOps::Finalize(w_state, w_out));
+	Wide128MinMaxOps::Update(w_state, WideIntFromInt64(42), true);
+	Wide128MinMaxOps::Update(w_state, kDecimalInfinity, true);
+	assert(Wide128MinMaxOps::Finalize(w_state, w_out) && w_out == kDecimalInfinity);
+
+	/* DecimalSumStateOps finite + special rules */
+	alignas(16) uint8_t dec1[DecimalSumStateOps::kStateSize]{};
+	alignas(16) uint8_t dec2[DecimalSumStateOps::kStateSize]{};
+	bool has_val = false;
+	bool is_special = false;
+	NumericWideInt dec_out = 0;
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out) && !has_val);
+	DecimalSumStateOps::AddValue(dec1, WideIntFromInt64(100));
+	DecimalSumStateOps::AddValue(dec1, WideIntFromInt64(200));
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(300));
+	assert(DecimalSumStateOps::TryFinalizeAvg(dec1, 10000, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(1500000));
+
+	DecimalSumStateOps::AddValue(dec1, kDecimalInfinity);
+	DecimalSumStateOps::AddValue(dec2, kDecimalNegInfinity);
+	DecimalSumStateOps::Combine(dec1, dec2);
+	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+
+	/* WelfordStddevStateOps */
+	alignas(8) uint8_t sd1[WelfordStddevStateOps::kStateSize];
+	alignas(8) uint8_t sd2[WelfordStddevStateOps::kStateSize];
+	WelfordStddevStateOps::Init(sd1);
+	WelfordStddevStateOps::Init(sd2);
+	WelfordStddevStateOps::UpdateFinite(sd1, 10.0);
+	WelfordStddevStateOps::UpdateFinite(sd1, 20.0);
+	WelfordStddevStateOps::UpdateFinite(sd2, 30.0);
+	WelfordStddevStateOps::Combine(sd1, sd2);
+	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
+	assert(has_val && !is_special && dec_out == WideIntFromInt64(10000));
+	WelfordStddevStateOps::MarkSpecial(sd1);
+	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+}
+
 }  // namespace
 
 int
@@ -4403,6 +4174,8 @@ main()
 	TestPhase1D_SimdSelectAndDispatch();
 	TestArchitectureReviewFixes();
 	TestExprCompilerEndToEnd();
+	TestOptimizerExplicitStatsProvider();
+	TestAggStateKernels();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

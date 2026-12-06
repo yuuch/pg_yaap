@@ -15,7 +15,7 @@ extern "C" {
 #include <cstring>
 #include <vector>
 
-#include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -255,7 +255,7 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
  Oid operators[TUPLE_DATA_MAX_COLUMNS], collations[TUPLE_DATA_MAX_COLUMNS];
  bool nulls_first[TUPLE_DATA_MAX_COLUMNS];
  for (uint16_t k = 0; k < nkeys; ++k) {
-  using yaap::adapter::postgres::PgEdgeCodec;
+  using yaap::postgres::PgEdgeCodec;
   using yaap::core::LogicalType;
   const auto &col = key_layout->columns[sequential_keys ? k : keys[k].col_idx];
   Oid type = InvalidOid;
@@ -284,7 +284,7 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
   nulls_first[k] = keys != nullptr && keys[k].nulls_first;
  }
  TupleDescInitEntry(s.desc, nkeys + 1, nullptr,
-                    yaap::adapter::postgres::PgEdgeCodec::PgByteaTypeOid(), -1, 0);
+                    yaap::postgres::PgEdgeCodec::PgByteaTypeOid(), -1, 0);
  s.slot = MakeSingleTupleTableSlot(s.desc, &TTSOpsMinimalTuple);
  s.sort = tuplesort_begin_heap(s.desc, nkeys, attrs, operators, collations,
   nulls_first, static_cast<int>(s.reservation / 1024u), nullptr, TUPLESORT_NONE);
@@ -324,7 +324,7 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
    case TdcColumnKind::INT32:   { int32_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int32GetDatum(v); break; }
    case TdcColumnKind::UINT32:  { uint32_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = ObjectIdGetDatum(static_cast<Oid>(v)); break; }
    case TdcColumnKind::INT64:   { int64_t v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Int64GetDatum(v); break; }
-   case TdcColumnKind::INT128:  { NumericWideInt v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = yaap::adapter::postgres::PgEdgeCodec::EncodeWideDecimalDatum(v, col.numeric_scale); break; }
+   case TdcColumnKind::INT128:  { NumericWideInt v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = yaap::postgres::PgEdgeCodec::EncodeWideDecimalDatum(v, col.numeric_scale); break; }
    case TdcColumnKind::FLOAT32: { float v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float4GetDatum(v); break; }
    case TdcColumnKind::FLOAT64: { double v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float8GetDatum(v); break; }
    case TdcColumnKind::STRING_REF: {

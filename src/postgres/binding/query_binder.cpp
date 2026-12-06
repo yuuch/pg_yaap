@@ -1,0 +1,2292 @@
+#include "postgres/binding/query_binder_internal.hpp"
+
+namespace yaap::postgres {
+
+using namespace binder_detail;
+
+namespace {
+
+int
+MapPGJoinType(::JoinType join_type)
+{
+	switch (join_type)
+	{
+		case ::JOIN_INNER: return yaap::JOIN_INNER;
+		case ::JOIN_LEFT:  return yaap::JOIN_LEFT;
+		case ::JOIN_FULL:  return yaap::JOIN_FULL;
+		case ::JOIN_RIGHT: return yaap::JOIN_RIGHT;
+		case ::JOIN_SEMI:  return yaap::JOIN_SEMI;
+		case ::JOIN_ANTI:  return yaap::JOIN_ANTI;
+		default:
+			throw yaap::UnsupportedQueryException("Unsupported PostgreSQL join type");
+	}
+}
+
+struct ProducedOutput {
+	yaap::ColumnBinding binding;
+	std::string name;
+	std::string semantic_key;
+	std::string table_name;
+	bool has_source_binding = false;
+	bool not_null = false;
+	LogicalType logical_type = LogicalType::Invalid();
+	yaap::ColumnBinding source_binding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+};
+
+std::vector<yaap::ColumnBinding> CollectColumnBindings(yaap::Expression *expression,
+													   const std::set<size_t> &allowed_tables);
+void CollectColumnBindingsInternal(yaap::Expression *expression,
+								   const std::set<size_t> &allowed_tables,
+								   std::vector<yaap::ColumnBinding> &bindings,
+								   std::set<std::pair<size_t, size_t>> &seen);
+
+std::string
+DerivedTableName(yaap::Expression *expression, const std::string &fallback)
+{
+	if (expression != nullptr && expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+		return static_cast<yaap::BoundColumnRefExpression *>(expression)->table_name;
+	return fallback;
+}
+
+ProducedOutput
+MakeProducedOutput(yaap::ColumnBinding binding,
+				   std::string table_name,
+				   std::string name,
+				   LogicalType lt = LogicalType::Invalid(),
+				   yaap::Expression *source_expression = nullptr)
+{
+	ProducedOutput output;
+	output.binding = binding;
+	output.name = std::move(name);
+	output.semantic_key = source_expression != nullptr ? ExpressionSemanticKey(source_expression) : std::string();
+	output.table_name = std::move(table_name);
+	output.logical_type = lt;
+	if (source_expression != nullptr)
+	{
+		if (!output.logical_type.IsValid())
+			output.logical_type = source_expression->return_type;
+		if (source_expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+		{
+			auto *column = static_cast<yaap::BoundColumnRefExpression *>(source_expression);
+			output.has_source_binding = true;
+			output.source_binding = column->binding;
+			output.not_null = column->not_null;
+		}
+	}
+	return output;
+}
+
+bool
+SameBinding(yaap::ColumnBinding left, yaap::ColumnBinding right)
+{
+	return left.table_index.index == right.table_index.index &&
+		   left.column_index.index == right.column_index.index;
+}
+
+yaap::LogicalOperator *SkipTransparentOperators(yaap::LogicalOperator *input);
+
+yaap::LogicalOperator *
+SkipTransparentOperators(yaap::LogicalOperator *input)
+{
+	while (input && (
+			   (input->type == yaap::LogicalOperatorType::LOGICAL_FILTER && input->children.size() == 1) ||
+			   (input->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT && input->children.size() == 1) ||
+			   (input->type == yaap::LogicalOperatorType::LOGICAL_ORDER && input->children.size() == 1) ||
+			   (input->type == yaap::LogicalOperatorType::LOGICAL_LIMIT && input->children.size() == 1)))
+	{
+		input = input->children[0].get();
+	}
+	return input;
+}
+
+bool
+TryResolveTargetListBinding(::Query *pg_query,
+							TargetEntry *target_entry,
+							yaap::LogicalOperator *input,
+							std::unique_ptr<yaap::Expression> &out_expression)
+{
+	if (pg_query == nullptr || target_entry == nullptr || input == nullptr)
+		return false;
+
+	auto *producer = SkipTransparentOperators(input);
+	if (producer == nullptr || producer->type != yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+		return false;
+
+	auto *projection = static_cast<yaap::LogicalProjection *>(producer);
+	size_t projected_idx = 0;
+	ListCell *lc = nullptr;
+	foreach(lc, pg_query->targetList)
+	{
+		auto *candidate = reinterpret_cast<TargetEntry *>(lfirst(lc));
+		if (candidate == nullptr || candidate->resjunk)
+			continue;
+		if (candidate == target_entry)
+		{
+			if (projected_idx >= projection->output_names.size() ||
+				projected_idx >= projection->expressions.size())
+				return false;
+			out_expression = std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{projection->table_index, yaap::ProjectionIndex{projected_idx}},
+				"proj",
+				projection->output_names[projected_idx],
+				projection->expressions[projected_idx]->return_type);
+			return true;
+		}
+		++projected_idx;
+	}
+	if (target_entry->resjunk && pg_query->sortClause != nullptr && pg_query->distinctClause == nullptr)
+	{
+		std::vector<TargetEntry *> seen_junk;
+		foreach(lc, pg_query->sortClause)
+		{
+			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+			if (tle == nullptr || !tle->resjunk)
+				continue;
+			bool dup = false;
+			for (TargetEntry *prev : seen_junk)
+			{
+				if (prev == tle) { dup = true; break; }
+			}
+			if (dup)
+				continue;
+			const size_t idx = projected_idx + seen_junk.size();
+			seen_junk.push_back(tle);
+			if (tle == target_entry &&
+				idx < projection->output_names.size() &&
+				idx < projection->expressions.size())
+			{
+				out_expression = std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{projection->table_index, yaap::ProjectionIndex{idx}},
+					"proj",
+					projection->output_names[idx],
+					projection->expressions[idx]->return_type);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+std::vector<ProducedOutput>
+CollectProducedOutputs(yaap::LogicalOperator *input)
+{
+	std::vector<ProducedOutput> outputs;
+	input = SkipTransparentOperators(input);
+	if (!input)
+		return outputs;
+
+	switch (input->type)
+	{
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+		{
+			auto *projection = static_cast<yaap::LogicalProjection *>(input);
+			for (size_t idx = 0; idx < projection->expressions.size(); ++idx)
+			{
+				auto *source = projection->expressions[idx].get();
+				std::string name = idx < projection->output_names.size()
+					? projection->output_names[idx]
+					: "col" + std::to_string(idx + 1);
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{projection->table_index, yaap::ProjectionIndex{idx}},
+					DerivedTableName(source, "proj"),
+					std::move(name),
+					source != nullptr ? source->return_type : LogicalType::Invalid(),
+					source));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		{
+			auto *aggregate = static_cast<yaap::LogicalAggregate *>(input);
+			for (size_t idx = 0; idx < aggregate->groups.size(); ++idx)
+			{
+				auto *source = aggregate->groups[idx].get();
+				std::string name = idx < aggregate->group_names.size()
+					? aggregate->group_names[idx]
+					: "group" + std::to_string(idx + 1);
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{aggregate->group_index, yaap::ProjectionIndex{idx}},
+					DerivedTableName(source, "group"),
+					std::move(name),
+					source != nullptr ? source->return_type : LogicalType::Invalid(),
+					source));
+			}
+			for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx)
+			{
+				auto *source = aggregate->expressions[idx].get();
+				std::string name = idx < aggregate->aggregate_names.size()
+					? aggregate->aggregate_names[idx]
+					: "agg" + std::to_string(idx + 1);
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{aggregate->aggregate_index, yaap::ProjectionIndex{idx}},
+					"agg",
+					std::move(name),
+					source != nullptr ? source->return_type : LogicalType::Invalid(),
+					source));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
+		{
+			auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
+			std::vector<ProducedOutput> left_outs;
+			std::vector<ProducedOutput> right_outs;
+			if (!setop->children.empty() && setop->children[0] != nullptr)
+				left_outs = CollectProducedOutputs(setop->children[0].get());
+			if (setop->children.size() > 1 && setop->children[1] != nullptr)
+				right_outs = CollectProducedOutputs(setop->children[1].get());
+			for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
+			{
+				LogicalType lt = (idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid();
+				if (idx < right_outs.size() &&
+					lt.id == yaap::core::LogicalTypeId::DECIMAL &&
+					right_outs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
+				{
+					const int8_t ms = std::max(lt.scale, right_outs[idx].logical_type.scale);
+					const uint8_t mp = std::max(lt.precision, right_outs[idx].logical_type.precision);
+					const uint8_t op = (ms > 6 || mp > 18) ? 38 : 18;
+					lt = LogicalType::Decimal(op, ms);
+				}
+				auto out = MakeProducedOutput(
+					yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+					"setop",
+					setop->output_names[idx],
+					lt);
+				if (idx < setop->output_semantic_keys.size() && !setop->output_semantic_keys[idx].empty())
+					out.semantic_key = setop->output_semantic_keys[idx];
+				outputs.push_back(std::move(out));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+		{
+			auto *window = static_cast<yaap::LogicalWindow *>(input);
+			if (window->children.size() == 1 && window->children[0] != nullptr)
+			{
+				auto child_outputs = CollectProducedOutputs(window->children[0].get());
+				outputs.insert(outputs.end(),
+							   std::make_move_iterator(child_outputs.begin()),
+							   std::make_move_iterator(child_outputs.end()));
+			}
+			for (size_t idx = 0; idx < window->function_names.size(); ++idx)
+			{
+				const LogicalType lt = idx < window->window_exprs.size()
+					? window->window_exprs[idx].return_type
+					: LogicalType::Invalid();
+				std::string name = idx < window->output_names.size()
+					? window->output_names[idx]
+					: "window" + std::to_string(idx + 1);
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{window->table_index, yaap::ProjectionIndex{idx}},
+					"window",
+					std::move(name),
+					lt));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
+		{
+			auto *delim_get = static_cast<yaap::LogicalDelimGet *>(input);
+			for (size_t idx = 0; idx < delim_get->correlated_columns.size(); ++idx)
+			{
+				std::string name = idx < delim_get->output_names.size()
+					? delim_get->output_names[idx]
+					: "delim" + std::to_string(idx + 1);
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{delim_get->table_index, yaap::ProjectionIndex{idx}},
+					"delim",
+					std::move(name)));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		{
+			if (input->children.size() == 2)
+				return CollectProducedOutputs(input->children[1].get());
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
+		{
+			auto *cte_ref = static_cast<yaap::LogicalCTERef *>(input);
+			for (size_t idx = 0; idx < cte_ref->output_names.size(); ++idx)
+			{
+				const LogicalType lt = idx < cte_ref->output_types.size()
+					? cte_ref->output_types[idx].logical_type
+					: LogicalType::Invalid();
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{cte_ref->table_index, yaap::ProjectionIndex{idx}},
+					cte_ref->cte_name.empty() ? "cte" : cte_ref->cte_name,
+					cte_ref->output_names[idx],
+					lt));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		{
+			auto *join = dynamic_cast<yaap::LogicalComparisonJoin *>(input);
+			const bool left_only_output = (join != nullptr) &&
+				(join->join_type == yaap::JOIN_MARK ||
+				 join->join_type == yaap::JOIN_SEMI ||
+				 join->join_type == yaap::JOIN_ANTI);
+			for (size_t child_idx = 0; child_idx < input->children.size(); ++child_idx)
+			{
+				if (left_only_output && child_idx > 0)
+					continue;
+				auto child_outputs = CollectProducedOutputs(input->children[child_idx].get());
+				outputs.insert(outputs.end(),
+							   std::make_move_iterator(child_outputs.begin()),
+							   std::make_move_iterator(child_outputs.end()));
+			}
+			if (join != nullptr && join->has_mark_index)
+			{
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{join->mark_index, yaap::ProjectionIndex{0}},
+					"subquery",
+					"mark",
+					LogicalType::Boolean()));
+			}
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+		{
+			auto *get = static_cast<yaap::LogicalGet *>(input);
+			for (size_t idx = 0; idx < get->output_names.size(); ++idx)
+			{
+				const LogicalType lt = idx < get->output_types.size()
+					? get->output_types[idx].logical_type
+					: LogicalType::Invalid();
+				outputs.push_back(MakeProducedOutput(
+					yaap::ColumnBinding{get->table_index, yaap::ProjectionIndex{idx}},
+					get->table_name,
+					get->output_names[idx],
+					lt));
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	return outputs;
+}
+
+void
+CollectColumnBindingsInternal(yaap::Expression *expression,
+							  const std::set<size_t> &allowed_tables,
+							  std::vector<yaap::ColumnBinding> &bindings,
+							  std::set<std::pair<size_t, size_t>> &seen)
+{
+	if (!expression)
+		return;
+	switch (expression->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		{
+			auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
+			if (allowed_tables.empty() ||
+				allowed_tables.find(column->binding.table_index.index) != allowed_tables.end())
+			{
+				auto key = std::make_pair(column->binding.table_index.index,
+										  column->binding.column_index.index);
+				if (seen.insert(key).second)
+					bindings.push_back(column->binding);
+			}
+			break;
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+			for (auto &ch : static_cast<yaap::BoundFunctionExpression *>(expression)->children)
+				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
+			break;
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+			for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(expression)->children)
+				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
+			break;
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+			for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expression)->children)
+				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
+			break;
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression)->children)
+				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
+			break;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
+			for (auto &chk : c->case_checks)
+			{
+				CollectColumnBindingsInternal(chk.when_expr.get(), allowed_tables, bindings, seen);
+				CollectColumnBindingsInternal(chk.then_expr.get(), allowed_tables, bindings, seen);
+			}
+			CollectColumnBindingsInternal(c->else_expr.get(), allowed_tables, bindings, seen);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			CollectColumnBindingsInternal(
+				static_cast<yaap::BoundCastExpression *>(expression)->child.get(),
+				allowed_tables, bindings, seen);
+			break;
+		default:
+			break;
+	}
+}
+
+std::vector<yaap::ColumnBinding>
+CollectColumnBindings(yaap::Expression *expression, const std::set<size_t> &allowed_tables)
+{
+	std::vector<yaap::ColumnBinding> bindings;
+	std::set<std::pair<size_t, size_t>> seen;
+	CollectColumnBindingsInternal(expression, allowed_tables, bindings, seen);
+	return bindings;
+}
+
+void
+CollectCorrelatedColumnsFromPlan(yaap::LogicalOperator *op,
+								 const std::set<size_t> &allowed_tables,
+								 std::vector<yaap::ColumnBinding> &bindings,
+								 std::set<std::pair<size_t, size_t>> &seen)
+{
+	if (!op)
+		return;
+	auto collect_list = [&](std::vector<std::unique_ptr<yaap::Expression>> &exprs) {
+		for (auto &e : exprs)
+		{
+			for (const auto &b : CollectColumnBindings(e.get(), allowed_tables))
+			{
+				if (seen.insert({b.table_index.index, b.column_index.index}).second)
+					bindings.push_back(b);
+			}
+		}
+	};
+	switch (op->type)
+	{
+		case yaap::LogicalOperatorType::LOGICAL_FILTER:
+			collect_list(static_cast<yaap::LogicalFilter *>(op)->expressions);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+			collect_list(static_cast<yaap::LogicalProjection *>(op)->expressions);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		{
+			auto *agg = static_cast<yaap::LogicalAggregate *>(op);
+			collect_list(agg->groups);
+			collect_list(agg->expressions);
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
+			collect_list(static_cast<yaap::LogicalDistinct *>(op)->expressions);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_ORDER:
+			for (auto &o : static_cast<yaap::LogicalOrder *>(op)->orders)
+				CollectColumnBindingsInternal(o.expression.get(), allowed_tables, bindings, seen);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+		{
+			auto *w = static_cast<yaap::LogicalWindow *>(op);
+			collect_list(w->partitions);
+			for (auto &o : w->orders)
+				CollectColumnBindingsInternal(o.expression.get(), allowed_tables, bindings, seen);
+			for (auto &we : w->window_exprs)
+				collect_list(we.args);
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_LIMIT:
+		{
+			auto *lim = static_cast<yaap::LogicalLimit *>(op);
+			CollectColumnBindingsInternal(lim->limit_count.get(), allowed_tables, bindings, seen);
+			CollectColumnBindingsInternal(lim->limit_offset.get(), allowed_tables, bindings, seen);
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+			collect_list(static_cast<yaap::LogicalComparisonJoin *>(op)->conditions);
+			break;
+		default:
+			break;
+	}
+	for (auto &ch : op->children)
+		CollectCorrelatedColumnsFromPlan(ch.get(), allowed_tables, bindings, seen);
+}
+
+std::vector<yaap::ColumnBinding>
+CollectCorrelatedColumnsFromPlan(yaap::LogicalOperator *op, const std::set<size_t> &allowed_tables)
+{
+	std::vector<yaap::ColumnBinding> bindings;
+	std::set<std::pair<size_t, size_t>> seen;
+	CollectCorrelatedColumnsFromPlan(op, allowed_tables, bindings, seen);
+	return bindings;
+}
+
+void
+CollectOutputTables(yaap::LogicalOperator *op, std::set<size_t> &table_indexes)
+{
+	if (!op)
+		return;
+	switch (op->type)
+	{
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+			table_indexes.insert(static_cast<yaap::LogicalGet *>(op)->table_index.index);
+			return;
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+			table_indexes.insert(static_cast<yaap::LogicalProjection *>(op)->table_index.index);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		{
+			auto *agg = static_cast<yaap::LogicalAggregate *>(op);
+			table_indexes.insert(agg->group_index.index);
+			table_indexes.insert(agg->aggregate_index.index);
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
+			table_indexes.insert(static_cast<yaap::LogicalSetOperation *>(op)->table_index.index);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+			table_indexes.insert(static_cast<yaap::LogicalWindow *>(op)->table_index.index);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
+			table_indexes.insert(static_cast<yaap::LogicalDelimGet *>(op)->table_index.index);
+			return;
+		case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			if (op->children.size() == 2)
+				CollectOutputTables(op->children[1].get(), table_indexes);
+			return;
+		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
+			table_indexes.insert(static_cast<yaap::LogicalCTERef *>(op)->table_index.index);
+			return;
+		default:
+			break;
+	}
+	for (auto &ch : op->children)
+		CollectOutputTables(ch.get(), table_indexes);
+}
+
+bool
+IsNotConjunction(yaap::Expression *expression)
+{
+	if (!expression || expression->type != yaap::ExpressionType::BOUND_CONJUNCTION)
+		return false;
+	auto *conj = static_cast<yaap::BoundConjunctionExpression *>(expression);
+	return conj->conjunction_kind == yaap::ConjunctionKind::NOT && conj->children.size() == 1;
+}
+
+yaap::BoundSubqueryExpression *
+ExtractTopLevelSubquery(yaap::Expression *expression)
+{
+	if (!expression)
+		return nullptr;
+	if (expression->type == yaap::ExpressionType::BOUND_SUBQUERY)
+		return static_cast<yaap::BoundSubqueryExpression *>(expression);
+	if (IsNotConjunction(expression))
+	{
+		auto *conj = static_cast<yaap::BoundConjunctionExpression *>(expression);
+		if (conj->children[0] &&
+			conj->children[0]->type == yaap::ExpressionType::BOUND_SUBQUERY)
+			return static_cast<yaap::BoundSubqueryExpression *>(conj->children[0].get());
+	}
+	return nullptr;
+}
+
+std::unique_ptr<yaap::Expression>
+RewriteSubqueryParams(std::unique_ptr<yaap::Expression> expression,
+					  const std::vector<ProducedOutput> &outputs,
+					  size_t &output_index)
+{
+	if (!expression)
+		return nullptr;
+	switch (expression->type)
+	{
+		case yaap::ExpressionType::BOUND_FUNCTION:
+			for (auto &ch : static_cast<yaap::BoundFunctionExpression *>(expression.get())->children)
+				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
+			return expression;
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+			for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
+			return expression;
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+			for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expression.get())->children)
+				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
+			return expression;
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
+				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
+			return expression;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+			for (auto &chk : c->case_checks)
+			{
+				chk.when_expr = RewriteSubqueryParams(std::move(chk.when_expr), outputs, output_index);
+				chk.then_expr = RewriteSubqueryParams(std::move(chk.then_expr), outputs, output_index);
+			}
+			if (c->else_expr)
+				c->else_expr = RewriteSubqueryParams(std::move(c->else_expr), outputs, output_index);
+			return expression;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			auto *cast = static_cast<yaap::BoundCastExpression *>(expression.get());
+			cast->child = RewriteSubqueryParams(std::move(cast->child), outputs, output_index);
+			return expression;
+		}
+		case yaap::ExpressionType::BOUND_CONSTANT:
+		{
+			auto *c = static_cast<yaap::BoundConstantExpression *>(expression.get());
+			if (!c->IsNull() && c->Text().rfind("param$", 0) == 0 && output_index < outputs.size())
+			{
+				const auto &output = outputs[output_index++];
+				const LogicalType rt = output.logical_type.IsValid()
+					? output.logical_type
+					: c->return_type;
+				return std::make_unique<yaap::BoundColumnRefExpression>(
+					output.binding, "subquery", output.name, rt);
+			}
+			return expression;
+		}
+		default:
+			return expression;
+	}
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+BuildDependentJoin(QueryBinder &binder,
+				   std::unique_ptr<yaap::LogicalOperator> left,
+				   yaap::BoundSubqueryExpression *subquery,
+				   bool negated)
+{
+	if (!subquery || !subquery->subquery_plan)
+		throw yaap::UnsupportedQueryException("Unsupported subquery predicate");
+
+	std::unique_ptr<yaap::LogicalOperator> right = std::move(subquery->subquery_plan);
+	int join_type = yaap::JOIN_SEMI;
+	if (subquery->sublink_name == "EXISTS")
+		join_type = yaap::JOIN_MARK;
+	else if (subquery->sublink_name == "ANY")
+		join_type = yaap::JOIN_MARK;
+	else if (subquery->sublink_name == "ALL")
+		join_type = negated ? yaap::JOIN_SEMI : yaap::JOIN_ANTI;
+	else if (subquery->sublink_name == "ROWCOMPARE" ||
+			 subquery->sublink_name == "EXPR" ||
+			 subquery->sublink_name == "MULTIEXPR")
+		join_type = yaap::JOIN_SINGLE;
+
+	auto join = std::make_unique<yaap::LogicalDependentJoin>(join_type);
+	join->dependent = true;
+	join->invert_result = negated;
+	join->null_aware_mark = false;
+	if (join_type == yaap::JOIN_MARK)
+	{
+		join->mark_index = binder.GenerateTableIndex();
+		join->has_mark_index = true;
+	}
+	join->children.push_back(std::move(left));
+	join->children.push_back(std::move(right));
+
+	if (!subquery->children.empty())
+	{
+		auto outputs = CollectProducedOutputs(join->children[1].get());
+		if (!outputs.empty())
+		{
+			size_t output_index = 0;
+			auto condition = RewriteSubqueryParams(std::move(subquery->children[0]), outputs, output_index);
+			if (condition)
+				join->conditions.push_back(std::move(condition));
+		}
+	}
+
+	if (subquery->sublink_name == "ANY" && negated)
+	{
+		bool has_equality = false;
+		bool keys_proven_not_null = true;
+		for (const auto &condition : join->conditions)
+		{
+			if (!condition || condition->type != yaap::ExpressionType::BOUND_FUNCTION)
+				continue;
+			auto *function = static_cast<yaap::BoundFunctionExpression *>(condition.get());
+			if (function->function_name != "=" || function->children.size() != 2 ||
+				function->children[0]->type != yaap::ExpressionType::BOUND_COLUMN_REF ||
+				function->children[1]->type != yaap::ExpressionType::BOUND_COLUMN_REF)
+				continue;
+			has_equality = true;
+			keys_proven_not_null = keys_proven_not_null &&
+				static_cast<yaap::BoundColumnRefExpression *>(function->children[0].get())->not_null &&
+				static_cast<yaap::BoundColumnRefExpression *>(function->children[1].get())->not_null;
+		}
+		join->null_aware_mark = !has_equality || !keys_proven_not_null;
+	}
+
+	if (!join->children.empty() && join->children[0] != nullptr)
+		join->estimated_cardinality = join->children[0]->estimated_cardinality;
+
+	std::set<size_t> left_tables;
+	CollectOutputTables(join->children[0].get(), left_tables);
+	join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
+	if (!join->correlated_columns.empty())
+	{
+		join->perform_delim = true;
+		join->any_join = (join_type == yaap::JOIN_MARK);
+	}
+	else
+	{
+		join->dependent = false;
+		join->perform_delim = false;
+		join->any_join = false;
+		join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+	}
+	return join;
+}
+
+inline LogicalType
+MergeRewrittenColumnType(const LogicalType &produced_lt, const LogicalType &expr_lt) noexcept
+{
+	if (!produced_lt.IsValid())
+		return expr_lt;
+	if (expr_lt.IsValid() &&
+		expr_lt.id == produced_lt.id &&
+		expr_lt.physical_type == produced_lt.physical_type &&
+		expr_lt.collation_tag != 0 &&
+		expr_lt.collation_tag != produced_lt.collation_tag)
+	{
+		LogicalType out = produced_lt;
+		out.collation_tag = expr_lt.collation_tag;
+		out.capabilities = expr_lt.capabilities;
+		out.flags = expr_lt.flags;
+		return out;
+	}
+	return produced_lt;
+}
+
+std::unique_ptr<yaap::Expression>
+TryRewriteToProducedOutput(yaap::LogicalOperator *input,
+						   yaap::Expression *expression,
+						   const std::string &fingerprint)
+{
+	if (input == nullptr || expression == nullptr)
+		return nullptr;
+
+	auto outputs = CollectProducedOutputs(input);
+	auto find_unique = [&](auto predicate) -> const ProducedOutput * {
+		const ProducedOutput *matched_output = nullptr;
+		for (const auto &output : outputs)
+		{
+			if (!predicate(output))
+				continue;
+			if (matched_output != nullptr)
+				return nullptr;
+			matched_output = &output;
+		}
+		return matched_output;
+	};
+
+	const ProducedOutput *matched_output = nullptr;
+	if (expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+	{
+		auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
+		matched_output = find_unique([&](const ProducedOutput &output) {
+			return SameBinding(output.binding, column->binding);
+		});
+		if (matched_output == nullptr)
+		{
+			matched_output = find_unique([&](const ProducedOutput &output) {
+				return output.has_source_binding && SameBinding(output.source_binding, column->binding);
+			});
+		}
+	}
+	if (matched_output == nullptr)
+	{
+		matched_output = find_unique([&](const ProducedOutput &output) {
+			return !output.semantic_key.empty() && output.semantic_key == fingerprint;
+		});
+	}
+	if (matched_output == nullptr)
+		return nullptr;
+
+	const LogicalType col_lt = MergeRewrittenColumnType(
+		matched_output->logical_type, expression->return_type);
+	auto result = std::make_unique<yaap::BoundColumnRefExpression>(
+		matched_output->binding,
+		matched_output->table_name.empty() ? "output" : matched_output->table_name,
+		matched_output->name,
+		col_lt);
+	result->not_null = matched_output->not_null;
+	return result;
+}
+
+}  // namespace
+
+namespace binder_detail {
+
+std::string
+ExpressionSemanticKey(yaap::Expression *expression)
+{
+	if (!expression)
+		return "<null>";
+
+	std::stringstream ss;
+	switch (expression->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		{
+			auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
+			ss << "col:" << column->table_name << "." << column->column_name;
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CONSTANT:
+		{
+			auto *constant = static_cast<yaap::BoundConstantExpression *>(expression);
+			ss << "const:" << (constant->IsNull() ? "NULL" : constant->Text());
+			break;
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression);
+			ss << "fn:" << function->function_name << "(";
+			for (size_t i = 0; i < function->children.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << ExpressionSemanticKey(function->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			auto *aggregate = static_cast<yaap::BoundAggregateExpression *>(expression);
+			ss << "agg:" << aggregate->function_name
+			   << (aggregate->is_distinct ? ":distinct(" : ":all(");
+			for (size_t i = 0; i < aggregate->children.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << ExpressionSemanticKey(aggregate->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			auto *conjunction = static_cast<yaap::BoundConjunctionExpression *>(expression);
+			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
+			for (size_t i = 0; i < conjunction->children.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << ExpressionSemanticKey(conjunction->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+		{
+			auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression);
+			ss << "subquery:" << subquery->sublink_name << "(";
+			for (size_t i = 0; i < subquery->children.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << ExpressionSemanticKey(subquery->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
+			ss << "case(";
+			for (size_t i = 0; i < c->case_checks.size(); ++i)
+			{
+				if (i > 0) ss << ",";
+				ss << "when(" << ExpressionSemanticKey(c->case_checks[i].when_expr.get())
+				   << "," << ExpressionSemanticKey(c->case_checks[i].then_expr.get()) << ")";
+			}
+			if (c->else_expr)
+				ss << ",else(" << ExpressionSemanticKey(c->else_expr.get()) << ")";
+			ss << ")";
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			auto *cast = static_cast<yaap::BoundCastExpression *>(expression);
+			ss << "cast:" << cast->return_type.ToString() << "("
+			   << ExpressionSemanticKey(cast->child.get()) << ")";
+			break;
+		}
+		default:
+			ss << "opaque";
+			break;
+	}
+	return ss.str();
+}
+
+std::string
+DerivedColumnName(yaap::Expression *expression, size_t index)
+{
+	if (!expression)
+		return "col" + std::to_string(index + 1);
+	switch (expression->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+			return static_cast<yaap::BoundColumnRefExpression *>(expression)->column_name;
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+			return static_cast<yaap::BoundAggregateExpression *>(expression)->function_name;
+		case yaap::ExpressionType::BOUND_CONSTANT:
+			return "const";
+		default:
+			return "col" + std::to_string(index + 1);
+	}
+}
+
+bool
+PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
+								std::unique_ptr<yaap::LogicalOperator> &plan,
+								QueryBinder &binder)
+{
+	if (!expression)
+		return false;
+
+	switch (expression->type)
+	{
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			bool promoted = false;
+			for (auto &c : static_cast<yaap::BoundFunctionExpression *>(expression.get())->children)
+				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
+			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			bool promoted = false;
+			for (auto &c : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
+			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			bool promoted = false;
+			for (auto &c : static_cast<yaap::BoundConjunctionExpression *>(expression.get())->children)
+				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
+			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			bool promoted = false;
+			auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+			for (auto &chk : c->case_checks)
+			{
+				promoted = PromoteScalarSubqueryExpression(chk.when_expr, plan, binder) || promoted;
+				promoted = PromoteScalarSubqueryExpression(chk.then_expr, plan, binder) || promoted;
+			}
+			if (c->else_expr)
+				promoted = PromoteScalarSubqueryExpression(c->else_expr, plan, binder) || promoted;
+			return promoted;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return PromoteScalarSubqueryExpression(
+				static_cast<yaap::BoundCastExpression *>(expression.get())->child, plan, binder);
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+		{
+			auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression.get());
+			if (!subquery->subquery_plan)
+				return false;
+			if (subquery->sublink_type == 0 || subquery->sublink_type == 2)
+			{
+				auto join_plan = BuildDependentJoin(binder, std::move(plan), subquery, false);
+				auto *join = static_cast<yaap::LogicalComparisonJoin *>(join_plan.get());
+				if (!join->has_mark_index)
+					return false;
+				expression = std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{join->mark_index, yaap::ProjectionIndex{0}},
+					"subquery", "mark", LogicalType::Boolean());
+				plan = std::move(join_plan);
+				return true;
+			}
+			if (subquery->sublink_type != 3 && subquery->sublink_type != 4 && subquery->sublink_type != 5)
+				return false;
+
+			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get());
+			if (outputs.size() != 1)
+				return false;
+
+			auto subquery_plan = std::move(subquery->subquery_plan);
+			auto output = outputs.front();
+			const LogicalType col_lt = output.logical_type.IsValid()
+				? output.logical_type
+				: expression->return_type;
+			expression = std::make_unique<yaap::BoundColumnRefExpression>(
+				output.binding, "subquery", output.name, col_lt);
+
+			if (!plan)
+			{
+				plan = std::move(subquery_plan);
+				return true;
+			}
+
+			auto join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
+			join->dependent = true;
+			join->children.push_back(std::move(plan));
+			join->children.push_back(std::move(subquery_plan));
+			join->estimated_cardinality = join->children[0]->estimated_cardinality;
+			std::set<size_t> left_tables;
+			CollectOutputTables(join->children[0].get(), left_tables);
+			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
+			if (!join->correlated_columns.empty())
+			{
+				join->perform_delim = true;
+			}
+			else
+			{
+				join->dependent = false;
+				join->perform_delim = false;
+				join->any_join = false;
+				join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+			}
+			plan = std::move(join);
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+std::unique_ptr<yaap::Expression>
+RewriteToProducedBinding(yaap::LogicalOperator *input,
+						 std::unique_ptr<yaap::Expression> expression)
+{
+	if (!input || !expression)
+		return expression;
+
+	yaap::LogicalOperator *eff_input = SkipTransparentOperators(input);
+	while (eff_input && eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+		   eff_input->children.size() == 2 && eff_input->children[1] != nullptr)
+		eff_input = SkipTransparentOperators(eff_input->children[1].get());
+
+	{
+		const std::string raw_fp = ExpressionSemanticKey(expression.get());
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+		{
+			auto *setop = static_cast<yaap::LogicalSetOperation *>(eff_input);
+			for (size_t idx = 0; idx < setop->output_semantic_keys.size() && idx < setop->output_names.size(); ++idx)
+			{
+				if (!setop->output_semantic_keys[idx].empty() && setop->output_semantic_keys[idx] == raw_fp)
+				{
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+						"setop", setop->output_names[idx], expression->return_type);
+				}
+			}
+		}
+		else if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+		{
+			auto *agg = static_cast<yaap::LogicalAggregate *>(eff_input);
+			for (size_t idx = 0; idx < agg->groups.size(); ++idx)
+			{
+				if (ExpressionSemanticKey(agg->groups[idx].get()) == raw_fp ||
+					(idx < agg->raw_group_keys.size() && agg->raw_group_keys[idx] == raw_fp))
+				{
+					auto *src = agg->groups[idx].get();
+					auto *src_ref = (src && src->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+						? static_cast<yaap::BoundColumnRefExpression *>(src) : nullptr;
+					const LogicalType lt = MergeRewrittenColumnType(
+						src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{agg->group_index, yaap::ProjectionIndex{idx}},
+						src_ref ? src_ref->table_name : "group",
+						idx < agg->group_names.size() ? agg->group_names[idx]
+							: (src_ref ? src_ref->column_name : DerivedColumnName(src, idx)),
+						lt);
+				}
+			}
+			for (size_t idx = 0; idx < agg->expressions.size(); ++idx)
+			{
+				if (ExpressionSemanticKey(agg->expressions[idx].get()) == raw_fp ||
+					(idx < agg->raw_aggregate_keys.size() && agg->raw_aggregate_keys[idx] == raw_fp))
+				{
+					auto *src = agg->expressions[idx].get();
+					const LogicalType lt = MergeRewrittenColumnType(
+						src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{agg->aggregate_index, yaap::ProjectionIndex{idx}},
+						"agg",
+						idx < agg->aggregate_names.size() ? agg->aggregate_names[idx]
+							: DerivedColumnName(src, idx),
+						lt);
+				}
+			}
+		}
+		else if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+		{
+			auto *proj = static_cast<yaap::LogicalProjection *>(eff_input);
+			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
+			{
+				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp)
+				{
+					auto *src = proj->expressions[idx].get();
+					const LogicalType lt = MergeRewrittenColumnType(
+						src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{proj->table_index, yaap::ProjectionIndex{idx}},
+						"proj",
+						idx < proj->output_names.size() ? proj->output_names[idx]
+							: DerivedColumnName(src, idx),
+						lt);
+				}
+			}
+		}
+	}
+
+	if (expression->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		for (auto &c : static_cast<yaap::BoundFunctionExpression *>(expression.get())->children)
+			c = RewriteToProducedBinding(input, std::move(c));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_AGGREGATE)
+	{
+		for (auto &c : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+			c = RewriteToProducedBinding(input, std::move(c));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_CONJUNCTION)
+	{
+		for (auto &c : static_cast<yaap::BoundConjunctionExpression *>(expression.get())->children)
+			c = RewriteToProducedBinding(input, std::move(c));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_SUBQUERY)
+	{
+		for (auto &c : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
+			c = RewriteToProducedBinding(input, std::move(c));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_CASE)
+	{
+		auto *c = static_cast<yaap::BoundCaseExpression *>(expression.get());
+		for (auto &chk : c->case_checks)
+		{
+			chk.when_expr = RewriteToProducedBinding(input, std::move(chk.when_expr));
+			chk.then_expr = RewriteToProducedBinding(input, std::move(chk.then_expr));
+		}
+		if (c->else_expr)
+			c->else_expr = RewriteToProducedBinding(input, std::move(c->else_expr));
+	}
+	else if (expression->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		auto *cast = static_cast<yaap::BoundCastExpression *>(expression.get());
+		cast->child = RewriteToProducedBinding(input, std::move(cast->child));
+	}
+
+	input = SkipTransparentOperators(input);
+	std::string fingerprint = ExpressionSemanticKey(expression.get());
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+	{
+		auto *proj = static_cast<yaap::LogicalProjection *>(input);
+		for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
+		{
+			if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint)
+			{
+				auto *src = proj->expressions[idx].get();
+				const LogicalType lt = MergeRewrittenColumnType(
+					src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+				return std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{proj->table_index, yaap::ProjectionIndex{idx}},
+					"proj",
+					idx < proj->output_names.size() ? proj->output_names[idx]
+						: DerivedColumnName(src, idx),
+					lt);
+			}
+		}
+	}
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)
+	{
+		auto *agg = static_cast<yaap::LogicalAggregate *>(input);
+		for (size_t idx = 0; idx < agg->groups.size(); ++idx)
+		{
+			if (ExpressionSemanticKey(agg->groups[idx].get()) == fingerprint ||
+				(idx < agg->raw_group_keys.size() && agg->raw_group_keys[idx] == fingerprint))
+			{
+				auto *src = agg->groups[idx].get();
+				auto *src_ref = (src && src->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+					? static_cast<yaap::BoundColumnRefExpression *>(src) : nullptr;
+				const LogicalType lt = MergeRewrittenColumnType(
+					src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+				return std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{agg->group_index, yaap::ProjectionIndex{idx}},
+					src_ref ? src_ref->table_name : "group",
+					idx < agg->group_names.size() ? agg->group_names[idx]
+						: (src_ref ? src_ref->column_name : DerivedColumnName(src, idx)),
+					lt);
+			}
+		}
+		for (size_t idx = 0; idx < agg->expressions.size(); ++idx)
+		{
+			if (ExpressionSemanticKey(agg->expressions[idx].get()) == fingerprint ||
+				(idx < agg->raw_aggregate_keys.size() && agg->raw_aggregate_keys[idx] == fingerprint))
+			{
+				auto *src = agg->expressions[idx].get();
+				const LogicalType lt = MergeRewrittenColumnType(
+					src ? src->return_type : LogicalType::Invalid(), expression->return_type);
+				return std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{agg->aggregate_index, yaap::ProjectionIndex{idx}},
+					"agg",
+					idx < agg->aggregate_names.size() ? agg->aggregate_names[idx]
+						: DerivedColumnName(src, idx),
+					lt);
+			}
+		}
+	}
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_WINDOW)
+	{
+		auto *window = static_cast<yaap::LogicalWindow *>(input);
+		if (expression->type == yaap::ExpressionType::BOUND_FUNCTION)
+		{
+			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression.get());
+			for (size_t idx = 0; idx < window->function_names.size(); ++idx)
+			{
+				const bool winref_ok =
+					(window->winref == 0 || function->winref == 0 || function->winref == window->winref);
+				if (!winref_ok || window->function_names[idx] != function->function_name)
+					continue;
+				bool args_match = false;
+				if (idx < window->window_exprs.size())
+				{
+					const auto &wexpr = window->window_exprs[idx];
+					if (wexpr.args.size() == function->children.size())
+					{
+						args_match = true;
+						for (size_t a = 0; a < wexpr.args.size(); ++a)
+						{
+							if (ExpressionSemanticKey(wexpr.args[a].get()) !=
+								ExpressionSemanticKey(function->children[a].get()))
+							{
+								args_match = false;
+								break;
+							}
+						}
+					}
+				}
+				else
+				{
+					args_match = function->children.empty();
+				}
+				if (args_match)
+				{
+					const LogicalType lt = MergeRewrittenColumnType(
+						idx < window->window_exprs.size()
+							? window->window_exprs[idx].return_type
+							: LogicalType::Invalid(),
+						expression->return_type);
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{window->table_index, yaap::ProjectionIndex{idx}},
+						"window",
+						idx < window->output_names.size()
+							? window->output_names[idx] : "window" + std::to_string(idx + 1),
+						lt);
+				}
+			}
+		}
+		if (window->children.size() == 1 && window->children[0] != nullptr)
+			return RewriteToProducedBinding(window->children[0].get(), std::move(expression));
+	}
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+		input->children.size() == 2 && input->children[1] != nullptr)
+		return RewriteToProducedBinding(input->children[1].get(), std::move(expression));
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT &&
+		input->children.size() == 1 && input->children[0] != nullptr)
+		return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+
+	auto is_setop_chain = [](yaap::LogicalOperator *node) -> bool {
+		auto *eff = SkipTransparentOperators(node);
+		if (eff == nullptr)
+			return false;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+			return true;
+		if (eff->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+		{
+			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff);
+			return j->join_type == yaap::JOIN_SEMI || j->join_type == yaap::JOIN_ANTI;
+		}
+		return false;
+	};
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		input->children.size() == 2 && input->children[0] != nullptr)
+	{
+		auto *join = static_cast<yaap::LogicalComparisonJoin *>(input);
+		if ((join->join_type == yaap::JOIN_SEMI || join->join_type == yaap::JOIN_ANTI) &&
+			is_setop_chain(input->children[0].get()))
+			return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+	}
+
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
+	{
+		auto *setop = static_cast<yaap::LogicalSetOperation *>(input);
+		if (input->children.size() == 2)
+		{
+			if (is_setop_chain(input->children[0].get()))
+			{
+				expression = RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+				fingerprint = ExpressionSemanticKey(expression.get());
+			}
+			if (is_setop_chain(input->children[1].get()))
+			{
+				expression = RewriteToProducedBinding(input->children[1].get(), std::move(expression));
+				fingerprint = ExpressionSemanticKey(expression.get());
+			}
+			auto left_outputs = CollectProducedOutputs(input->children[0].get());
+			auto right_outputs = CollectProducedOutputs(input->children[1].get());
+			if (expression->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+			{
+				auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression.get());
+				for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
+				{
+					const bool ml = idx < left_outputs.size() &&
+						SameBinding(left_outputs[idx].binding, column->binding);
+					const bool mr = idx < right_outputs.size() &&
+						SameBinding(right_outputs[idx].binding, column->binding);
+					if (ml || mr)
+					{
+						const LogicalType lt = MergeRewrittenColumnType(
+							idx < left_outputs.size()
+								? left_outputs[idx].logical_type
+								: LogicalType::Invalid(),
+							expression->return_type);
+						return std::make_unique<yaap::BoundColumnRefExpression>(
+							yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+							"setop", setop->output_names[idx], lt);
+					}
+				}
+			}
+			for (size_t idx = 0; idx < left_outputs.size() && idx < setop->output_names.size(); ++idx)
+			{
+				yaap::BoundColumnRefExpression lprobe(
+					left_outputs[idx].binding, "setop_child", left_outputs[idx].name);
+				if (ExpressionSemanticKey(&lprobe) == fingerprint)
+				{
+					const LogicalType lt = MergeRewrittenColumnType(
+						left_outputs[idx].logical_type, expression->return_type);
+					return std::make_unique<yaap::BoundColumnRefExpression>(
+						yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+						"setop", setop->output_names[idx], lt);
+				}
+				if (idx < right_outputs.size())
+				{
+					yaap::BoundColumnRefExpression rprobe(
+						right_outputs[idx].binding, "setop_child", right_outputs[idx].name);
+					if (ExpressionSemanticKey(&rprobe) == fingerprint)
+					{
+						const LogicalType lt = MergeRewrittenColumnType(
+							left_outputs[idx].logical_type, expression->return_type);
+						return std::make_unique<yaap::BoundColumnRefExpression>(
+							yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+							"setop", setop->output_names[idx], lt);
+					}
+				}
+			}
+		}
+	}
+
+	if (auto produced = TryRewriteToProducedOutput(input, expression.get(), fingerprint))
+		return produced;
+
+	return expression;
+}
+
+}  // namespace binder_detail
+
+QueryBinder::QueryBinder(TypeRegistry &type_registry, QueryBinder *parent)
+	: type_registry_(type_registry),
+	  parent_(parent),
+	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_) {}
+
+void
+QueryBinder::RecordReferencedRelid(uint32_t relid)
+{
+	if (relid == 0 || referenced_relids_ == nullptr)
+		return;
+	if (std::find(referenced_relids_->begin(), referenced_relids_->end(), relid) == referenced_relids_->end())
+		referenced_relids_->push_back(relid);
+}
+
+::RangeTblEntry *
+QueryBinder::GetRte(int rtindex)
+{
+	if (rtindex <= 0 || rtable_ == nullptr || rtindex > list_length(rtable_))
+		throw yaap::UnsupportedQueryException("Var references invalid range table index");
+	return static_cast<::RangeTblEntry *>(list_nth(rtable_, rtindex - 1));
+}
+
+::RangeTblEntry *
+QueryBinder::GetRte(::Var *var)
+{
+	if (!var)
+		throw yaap::UnsupportedQueryException("Null Var in GetRte");
+	if (var->varlevelsup == 0)
+		return GetRte(var->varno);
+	if (!parent_)
+		throw yaap::UnsupportedQueryException("Outer query reference without parent QueryBinder");
+	Var outer = *var;
+	outer.varlevelsup -= 1;
+	return parent_->GetRte(&outer);
+}
+
+std::string
+QueryBinder::GetRteName(int rtindex)
+{
+	RangeTblEntry *rte = GetRte(rtindex);
+	if (rte->eref && rte->eref->aliasname)
+		return rte->eref->aliasname;
+	return "rt" + std::to_string(rtindex);
+}
+
+std::string
+QueryBinder::GetRteName(::Var *var)
+{
+	RangeTblEntry *rte = GetRte(var);
+	if (rte->eref && rte->eref->aliasname)
+		return rte->eref->aliasname;
+	return "rt" + std::to_string(var->varno);
+}
+
+std::string
+QueryBinder::GetColumnName(::Var *var)
+{
+	if (var->varattno <= 0)
+		throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
+	RangeTblEntry *rte = GetRte(var);
+	if (rte->eref && rte->eref->colnames && var->varattno <= list_length(rte->eref->colnames))
+	{
+		Node *col_name = static_cast<Node *>(list_nth(rte->eref->colnames, var->varattno - 1));
+		if (col_name != nullptr)
+			return strVal(col_name);
+	}
+	return "col" + std::to_string(var->varattno);
+}
+
+yaap::TableIndex
+QueryBinder::GenerateTableIndex()
+{
+	return yaap::TableIndex{next_table_index_++};
+}
+
+yaap::ColumnBinding
+QueryBinder::BindBaseColumn(::Var *var)
+{
+	PgBindingKey key{static_cast<int>(var->varlevelsup), var->varno, var->varattno};
+	for (const auto &entry : pg_bindings_)
+	{
+		if (entry.key.varlevelsup == key.varlevelsup &&
+			entry.key.varno == key.varno &&
+			entry.key.varattno == key.varattno)
+			return entry.binding;
+	}
+	if (var->varlevelsup > 0 && parent_)
+	{
+		Var outer = *var;
+		outer.varlevelsup -= 1;
+		return parent_->BindBaseColumn(&outer);
+	}
+	throw yaap::UnsupportedQueryException("Var references range table entry before it is bound");
+}
+
+yaap::ColumnBinding
+QueryBinder::GetBaseColumnBinding(::Var *var)
+{
+	return BindBaseColumn(var);
+}
+
+bool
+QueryBinder::TryLookupRegisteredColumnType(::Var *var, yaap::core::LogicalType &out_lt)
+{
+	PgBindingKey key{static_cast<int>(var->varlevelsup), var->varno, var->varattno};
+	for (const auto &entry : pg_bindings_)
+	{
+		if (entry.key.varlevelsup == key.varlevelsup &&
+			entry.key.varno == key.varno &&
+			entry.key.varattno == key.varattno)
+		{
+			out_lt = entry.logical_type;
+			return out_lt.IsValid();
+		}
+	}
+	if (var->varlevelsup > 0 && parent_)
+	{
+		Var outer = *var;
+		outer.varlevelsup -= 1;
+		return parent_->TryLookupRegisteredColumnType(&outer, out_lt);
+	}
+	return false;
+}
+
+size_t
+QueryBinder::EstimateBaseCardinality(::RangeTblEntry *rte)
+{
+	if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
+		return 0;
+	Relation rel = relation_open(rte->relid, NoLock);
+	if (rel == nullptr)
+		return 0;
+	BlockNumber pages = 0;
+	double reltuples = 0;
+	double allvisfrac = 0;
+	estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac);
+	relation_close(rel, NoLock);
+	if (reltuples <= 0)
+		return 0;
+	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
+}
+
+void
+QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::LogicalOperator *plan)
+{
+	if (!rte || !plan)
+		return;
+	auto outputs = CollectProducedOutputs(plan);
+	if (!outputs.empty())
+	{
+		for (size_t idx = 0; idx < outputs.size(); ++idx)
+			pg_bindings_.push_back(PgBoundColumnEntry{
+				PgBindingKey{0, rtindex, static_cast<int>(idx + 1)},
+				outputs[idx].binding,
+				outputs[idx].logical_type});
+		return;
+	}
+	if (rte->eref && rte->eref->colnames)
+	{
+		yaap::LogicalOperator *producer = SkipTransparentOperators(plan);
+		if (producer && producer->type == yaap::LogicalOperatorType::LOGICAL_GET)
+		{
+			auto *get = static_cast<yaap::LogicalGet *>(producer);
+			const size_t column_count = list_length(rte->eref->colnames);
+			for (size_t idx = 0; idx < column_count; ++idx)
+			{
+				const LogicalType lt = idx < get->output_types.size()
+					? get->output_types[idx].logical_type
+					: LogicalType::Invalid();
+				pg_bindings_.push_back(PgBoundColumnEntry{
+					PgBindingKey{0, rtindex, static_cast<int>(idx + 1)},
+					yaap::ColumnBinding{get->table_index, yaap::ProjectionIndex{idx}},
+					lt});
+			}
+		}
+	}
+}
+
+void
+QueryBinder::PropagateUnaryCardinality(yaap::LogicalOperator &op)
+{
+	if (op.children.size() == 1 && op.children[0] != nullptr)
+		op.estimated_cardinality = op.children[0]->estimated_cardinality;
+}
+
+void
+QueryBinder::PropagateCrossProductCardinality(yaap::LogicalCrossProduct &op)
+{
+	if (op.children.size() != 2)
+		return;
+	const size_t l = op.children[0]->estimated_cardinality;
+	const size_t r = op.children[1]->estimated_cardinality;
+	op.estimated_cardinality = (l == 0 || r == 0) ? 0 : l * r;
+}
+
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindFromExprList(::List *fromlist)
+{
+	if (fromlist == nullptr || list_length(fromlist) == 0)
+		return nullptr;
+
+	ListCell *lc;
+	std::unique_ptr<yaap::LogicalOperator> left_child;
+	foreach(lc, fromlist)
+	{
+		auto child = BindFromNode(static_cast<::Node *>(lfirst(lc)));
+		if (!child)
+			return nullptr;
+		if (!left_child)
+		{
+			left_child = std::move(child);
+		}
+		else
+		{
+			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+			cp->children.push_back(std::move(left_child));
+			cp->children.push_back(std::move(child));
+			PropagateCrossProductCardinality(*cp);
+			left_child = std::move(cp);
+		}
+	}
+	return left_child;
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindFromNode(::Node *pg_node)
+{
+	if (!pg_node)
+		return nullptr;
+
+	if (IsA(pg_node, RangeTblRef))
+	{
+		RangeTblRef *rtref = reinterpret_cast<RangeTblRef *>(pg_node);
+		RangeTblEntry *rte = GetRte(rtref->rtindex);
+
+		if (rte->rtekind == RTE_RELATION)
+		{
+			struct RelationCloseGuard {
+				Relation rel = nullptr;
+				~RelationCloseGuard()
+				{
+					if (rel != nullptr)
+						relation_close(rel, NoLock);
+				}
+			};
+			if (!OidIsValid(rte->relid))
+				throw yaap::UnsupportedQueryException("Unsupported relation RTE without valid relid");
+
+			RelationCloseGuard rel_guard{relation_open(rte->relid, NoLock)};
+			Relation rel = rel_guard.rel;
+			if (rel == nullptr || rel->rd_rel == nullptr)
+				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
+			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
+				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table or materialized view)");
+			if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
+				throw yaap::UnsupportedQueryException("Materialized view has not been populated");
+			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+				throw yaap::UnsupportedQueryException("Temporary tables cannot be scanned by parallel workers");
+			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+				throw yaap::UnsupportedQueryException("Unsupported table access method (requires heap)");
+			/* PG sets rte->inh=true on ordinary tables too; only reject when subclasses/partitions exist. */
+			if (rte->inh && rel->rd_rel->relhassubclass)
+				throw yaap::UnsupportedQueryException("Unsupported inherited or partitioned parent relation");
+			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+
+			/*
+			 * VIRTUAL generated columns are not stored in the heap.  PostgreSQL's
+			 * planner substitutes the generation expression for every reference
+			 * (expand_virtual_generated_columns), but that runs inside
+			 * standard_planner, i.e. after this hook received the parse tree.  A
+			 * scan here would read the column's NULL placeholder instead of its
+			 * value, so reject the shape before registration and let PostgreSQL
+			 * run the query.
+			 */
+			if (rel->rd_att != nullptr && rel->rd_att->constr != nullptr &&
+				rel->rd_att->constr->has_generated_virtual)
+			{
+				const RTEPermissionInfo *perminfo = nullptr;
+				if (rte->perminfoindex > 0 && rteperminfos_ != nullptr &&
+					rte->perminfoindex <= list_length(rteperminfos_))
+					perminfo = static_cast<const RTEPermissionInfo *>(
+						list_nth(rteperminfos_, rte->perminfoindex - 1));
+				TupleDesc tupdesc = RelationGetDescr(rel);
+				for (int attno = 1; attno <= tupdesc->natts; ++attno)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, attno - 1);
+					/* selectedCols stores attno offset by
+					 * FirstLowInvalidHeapAttributeNumber.  Without the permission
+					 * info, be conservative and reject the scan. */
+					if (!attr->attisdropped &&
+						attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL &&
+						(perminfo == nullptr ||
+						 bms_is_member(attno - FirstLowInvalidHeapAttributeNumber, perminfo->selectedCols)))
+						throw yaap::UnsupportedQueryException(
+							std::string("Unsupported query shape: virtual generated column \"") +
+							NameStr(attr->attname) + "\" is referenced");
+				}
+			}
+
+			yaap::TableIndex table_index = GenerateTableIndex();
+			auto get = std::make_unique<yaap::LogicalGet>(
+				table_index,
+				rtref->rtindex,
+				static_cast<unsigned int>(rte->relid),
+				GetRteName(rtref->rtindex));
+
+			if (rte->eref && rte->eref->colnames)
+			{
+				const size_t column_count = list_length(rte->eref->colnames);
+				get->output_names.reserve(column_count);
+				get->output_types.reserve(column_count);
+				TupleDesc tupdesc = RelationGetDescr(rel);
+				for (size_t idx = 0; idx < column_count; ++idx)
+				{
+					Node *cname = static_cast<Node *>(list_nth(rte->eref->colnames, static_cast<int>(idx)));
+					get->output_names.push_back(cname ? strVal(cname) : "col" + std::to_string(idx + 1));
+					yaap::ColumnTypeInfo type_info{};
+					if (tupdesc != nullptr && idx < static_cast<size_t>(tupdesc->natts))
+					{
+						Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(idx));
+						if (!attr->attisdropped)
+						{
+							TypeBindResult res;
+							if (TypeBinder::TryBindType(
+									static_cast<uint32_t>(attr->atttypid),
+									attr->atttypmod,
+									static_cast<uint32_t>(attr->attcollation),
+									type_registry_,
+									res))
+								type_info.logical_type = res.logical_type;
+						}
+					}
+					get->output_types.push_back(type_info);
+				}
+			}
+			get->estimated_cardinality = EstimateBaseCardinality(rte);
+			RegisterOutputBindings(rtref->rtindex, rte, get.get());
+			return get;
+		}
+
+		if (rte->rtekind == RTE_SUBQUERY)
+		{
+			if (!rte->subquery || !IsA(rte->subquery, Query))
+				throw yaap::UnsupportedQueryException("Unsupported subquery RTE");
+			QueryBinder child(type_registry_, this);
+			child.next_table_index_ = next_table_index_;
+			child.cte_scopes_ = cte_scopes_;
+			auto subquery = child.BindQuery(reinterpret_cast<::Query *>(rte->subquery));
+			if (!subquery)
+				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
+			next_table_index_ = child.next_table_index_;
+			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
+			return subquery;
+		}
+
+		if (rte->rtekind == RTE_CTE)
+		{
+			if (rte->self_reference)
+				throw yaap::UnsupportedQueryException("Unsupported recursive CTE");
+			CommonTableExpr *cte = nullptr;
+			size_t found_scope_idx = cte_scopes_.size();
+			if (!cte_scopes_.empty() && rte->ctelevelsup < cte_scopes_.size())
+			{
+				const size_t target_idx = cte_scopes_.size() - 1 - rte->ctelevelsup;
+				for (auto *entry : cte_scopes_[target_idx])
+				{
+					if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0)
+					{
+						cte = entry;
+						found_scope_idx = target_idx;
+						break;
+					}
+				}
+			}
+			if (!cte)
+			{
+				for (size_t s = cte_scopes_.size(); s-- > 0;)
+				{
+					for (auto *entry : cte_scopes_[s])
+					{
+						if (entry && entry->ctename && rte->ctename && strcmp(entry->ctename, rte->ctename) == 0)
+						{
+							cte = entry;
+							found_scope_idx = s;
+							break;
+						}
+					}
+					if (cte)
+						break;
+				}
+			}
+			if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query))
+				throw yaap::UnsupportedQueryException("Unsupported CTE RTE");
+			QueryBinder child(type_registry_, this);
+			child.next_table_index_ = next_table_index_;
+			if (found_scope_idx < cte_scopes_.size())
+				child.cte_scopes_.assign(cte_scopes_.begin(), cte_scopes_.begin() + found_scope_idx + 1);
+			else
+				child.cte_scopes_ = cte_scopes_;
+			auto cte_plan = child.BindQuery(reinterpret_cast<::Query *>(cte->ctequery));
+			if (!cte_plan)
+				throw yaap::UnsupportedQueryException("Failed to bind CTE RTE");
+			next_table_index_ = child.next_table_index_;
+			RegisterOutputBindings(rtref->rtindex, rte, cte_plan.get());
+			return cte_plan;
+		}
+
+		throw yaap::UnsupportedQueryException("Unsupported range table entry kind");
+	}
+
+	if (IsA(pg_node, JoinExpr))
+	{
+		JoinExpr *jexpr = reinterpret_cast<JoinExpr *>(pg_node);
+		auto left_child = BindFromNode(jexpr->larg);
+		auto right_child = BindFromNode(jexpr->rarg);
+		if (!left_child || !right_child)
+			throw yaap::UnsupportedQueryException("Failed to bind JoinExpr children");
+
+		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(MapPGJoinType(jexpr->jointype));
+		join_op->children.push_back(std::move(left_child));
+		join_op->children.push_back(std::move(right_child));
+		if (join_op->children[0]->estimated_cardinality != 0 &&
+			join_op->children[1]->estimated_cardinality != 0)
+			join_op->estimated_cardinality =
+				join_op->children[0]->estimated_cardinality * join_op->children[1]->estimated_cardinality;
+
+		if (jexpr->quals != nullptr)
+		{
+			auto join_cond = BindExpression(jexpr->quals);
+			if (!join_cond)
+				throw yaap::UnsupportedQueryException("Failed to bind JoinExpr quals");
+			join_op->conditions.push_back(std::move(join_cond));
+		}
+		return join_op;
+	}
+
+	throw yaap::UnsupportedQueryException(
+		std::string("Unsupported FROM node type: ") + std::to_string(nodeTag(pg_node)));
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
+{
+	if (!setop_node)
+		throw yaap::UnsupportedQueryException("Set operation missing setOperations tree");
+	if (IsA(setop_node, RangeTblRef))
+		return BindFromNode(setop_node);
+	if (!IsA(setop_node, SetOperationStmt))
+		throw yaap::UnsupportedQueryException("Unsupported set operation node type");
+
+	auto *setop_stmt = reinterpret_cast<SetOperationStmt *>(setop_node);
+	if (setop_stmt->op != SETOP_UNION &&
+		setop_stmt->op != SETOP_INTERSECT &&
+		setop_stmt->op != SETOP_EXCEPT)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: set operation type");
+	if ((setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT) && setop_stmt->all)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: INTERSECT ALL / EXCEPT ALL");
+
+	auto left = BindSetOperation(pg_query, setop_stmt->larg);
+	auto right = BindSetOperation(pg_query, setop_stmt->rarg);
+	if (!left || !right)
+		throw yaap::UnsupportedQueryException("Failed to bind set operation children");
+
+	auto left_outputs = CollectProducedOutputs(left.get());
+	auto right_outputs = CollectProducedOutputs(right.get());
+	if (left_outputs.empty() || right_outputs.empty() || left_outputs.size() != right_outputs.size())
+		throw yaap::UnsupportedQueryException("Set operation children must expose equal width");
+
+	if (setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT)
+	{
+		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(
+			setop_stmt->op == SETOP_INTERSECT ? yaap::JOIN_SEMI : yaap::JOIN_ANTI);
+		join_op->null_keys_match = true;
+		for (size_t idx = 0; idx < left_outputs.size(); ++idx)
+		{
+			auto lref = std::make_unique<yaap::BoundColumnRefExpression>(
+				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, left_outputs[idx].logical_type);
+			auto rref = std::make_unique<yaap::BoundColumnRefExpression>(
+				right_outputs[idx].binding, "setop_r", right_outputs[idx].name, right_outputs[idx].logical_type);
+			auto eq = yaap::MakeBoundComparison("=", std::move(lref), std::move(rref));
+			if (!eq->bound_fn.IsValid() && left_outputs[idx].logical_type.SupportsByteHashEq())
+			{
+				eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCmpBytesEqNe,
+					"=",
+					{left_outputs[idx].logical_type, right_outputs[idx].logical_type},
+					LogicalType::Boolean(),
+					core::KernelBindData::Cmp(CmpKind::EQ));
+			}
+			if (!eq->bound_fn.IsValid())
+				throw yaap::UnsupportedQueryException("Unsupported INTERSECT/EXCEPT column type");
+			join_op->conditions.push_back(std::move(eq));
+		}
+		join_op->children.push_back(std::move(left));
+		join_op->children.push_back(std::move(right));
+		join_op->estimated_cardinality = join_op->children[0]->estimated_cardinality;
+
+		auto distinct = std::make_unique<yaap::LogicalDistinct>();
+		for (size_t idx = 0; idx < left_outputs.size(); ++idx)
+		{
+			distinct->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, left_outputs[idx].logical_type));
+		}
+		distinct->children.push_back(std::move(join_op));
+		PropagateUnaryCardinality(*distinct);
+		return distinct;
+	}
+
+	auto setop = std::make_unique<yaap::LogicalSetOperation>(
+		GenerateTableIndex(), yaap::SetOperationType::UNION, true);
+	setop->output_names.reserve(left_outputs.size());
+	for (const auto &output : left_outputs)
+		setop->output_names.push_back(output.name);
+	setop->children.push_back(std::move(left));
+	setop->children.push_back(std::move(right));
+	setop->estimated_cardinality =
+		setop->children[0]->estimated_cardinality + setop->children[1]->estimated_cardinality;
+
+	if (!setop_stmt->all)
+	{
+		auto distinct = std::make_unique<yaap::LogicalDistinct>();
+		for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
+		{
+			distinct->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
+				"setop",
+				setop->output_names[idx],
+				left_outputs[idx].logical_type));
+		}
+		distinct->children.push_back(std::move(setop));
+		PropagateUnaryCardinality(*distinct);
+		return distinct;
+	}
+	return setop;
+}
+
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+{
+	if (pg_query->targetList == nullptr)
+		return input;
+
+	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+	ListCell *lc;
+	foreach(lc, pg_query->targetList)
+	{
+		TargetEntry *te = static_cast<TargetEntry *>(lfirst(lc));
+		if (te->resjunk)
+			continue;
+
+		auto proj_expr = BindExpression(reinterpret_cast<::Node *>(te->expr));
+		if (!proj_expr)
+			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
+		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
+		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		projection->expressions.push_back(std::move(proj_expr));
+		projection->output_names.push_back(
+			te->resname ? te->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
+	}
+
+	if (pg_query->sortClause != nullptr && pg_query->distinctClause == nullptr)
+	{
+		std::vector<TargetEntry *> seen_junk;
+		foreach(lc, pg_query->sortClause)
+		{
+			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+			if (tle == nullptr || !tle->resjunk)
+				continue;
+			bool dup = false;
+			for (TargetEntry *prev : seen_junk)
+			{
+				if (prev == tle) { dup = true; break; }
+			}
+			if (dup)
+				continue;
+			seen_junk.push_back(tle);
+			auto proj_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			if (!proj_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind sort-junk projection expression");
+			PromoteScalarSubqueryExpression(proj_expr, input, *this);
+			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
+			projection->expressions.push_back(std::move(proj_expr));
+			projection->output_names.push_back(
+				tle->resname ? tle->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
+		}
+	}
+
+	projection->children.push_back(std::move(input));
+	PropagateUnaryCardinality(*projection);
+	return projection;
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+{
+	if (pg_query->distinctClause == nullptr)
+		return input;
+	if (pg_query->hasDistinctOn)
+		throw yaap::UnsupportedQueryException("DISTINCT ON is not supported");
+
+	auto distinct = std::make_unique<yaap::LogicalDistinct>();
+	ListCell *lc;
+	foreach(lc, pg_query->distinctClause)
+	{
+		SortGroupClause *sgc = static_cast<SortGroupClause *>(lfirst(lc));
+		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+		if (!tle)
+			throw yaap::UnsupportedQueryException("Distinct reference not found in targetList");
+
+		auto distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+		if (!distinct_expr)
+			throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
+		PromoteScalarSubqueryExpression(distinct_expr, input, *this);
+		distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
+		distinct->expressions.push_back(std::move(distinct_expr));
+	}
+
+	distinct->children.push_back(std::move(input));
+	PropagateUnaryCardinality(*distinct);
+	return distinct;
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+{
+	if (pg_query->sortClause == nullptr)
+		return input;
+
+	auto order_op = std::make_unique<yaap::LogicalOrder>();
+	ListCell *lc;
+	foreach(lc, pg_query->sortClause)
+	{
+		SortGroupClause *sgc = static_cast<SortGroupClause *>(lfirst(lc));
+		TargetEntry *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+		if (!tle)
+			throw yaap::UnsupportedQueryException("Sort reference not found in targetList");
+
+		yaap::OrderByNode order_node;
+		order_node.nulls_first = sgc->nulls_first;
+		bool asc = true;
+		if (pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+			order_node.ascending = asc;
+		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
+		{
+			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			if (!order_node.expression)
+				throw yaap::UnsupportedQueryException("Failed to bind order by expression");
+			PromoteScalarSubqueryExpression(order_node.expression, input, *this);
+			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+		}
+		order_op->orders.push_back(std::move(order_node));
+	}
+
+	order_op->children.push_back(std::move(input));
+	PropagateUnaryCardinality(*order_op);
+	return order_op;
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input)
+{
+	if (pg_query->limitCount == nullptr && pg_query->limitOffset == nullptr)
+		return input;
+
+	auto limit = std::make_unique<yaap::LogicalLimit>();
+	/* LIMITOPTION_WITH_TIES is only accepted by the parser together with an
+	 * ORDER BY clause; the final ordered emission extends the window by all
+	 * peers of the last row. */
+	limit->limit_with_ties = (pg_query->limitOption == LIMIT_OPTION_WITH_TIES);
+	if (pg_query->limitCount != nullptr)
+	{
+		limit->limit_count = BindExpression(pg_query->limitCount);
+		if (!limit->limit_count)
+			throw yaap::UnsupportedQueryException("Failed to bind LIMIT count");
+	}
+	if (pg_query->limitOffset != nullptr)
+	{
+		limit->limit_offset = BindExpression(pg_query->limitOffset);
+		if (!limit->limit_offset)
+			throw yaap::UnsupportedQueryException("Failed to bind LIMIT offset");
+	}
+
+	limit->children.push_back(std::move(input));
+	PropagateUnaryCardinality(*limit);
+	return limit;
+}
+
+std::unique_ptr<yaap::LogicalOperator>
+QueryBinder::BindQuery(::Query *pg_query)
+{
+	if (!pg_query)
+		throw yaap::UnsupportedQueryException("Null Query node");
+	if (pg_query->commandType != CMD_SELECT)
+		throw yaap::UnsupportedQueryException("Only SELECT is supported");
+	if (pg_query->hasRowSecurity)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: row-level security enabled");
+	if (pg_query->rowMarks != NIL)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: FOR UPDATE/SHARE row locking");
+	if (!pg_query->jointree)
+		throw yaap::UnsupportedQueryException("Query missing jointree");
+
+	ListCell *rte_check_lc = nullptr;
+	foreach(rte_check_lc, pg_query->rtable)
+	{
+		auto *rte = static_cast<RangeTblEntry *>(lfirst(rte_check_lc));
+		if (!rte)
+			continue;
+		if (rte->securityQuals != NIL)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: RTE securityQuals present");
+		if (rte->security_barrier)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
+		if (rte->tablesample != nullptr)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE clause");
+		if (rte->lateral)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: LATERAL RTE");
+		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+	}
+
+	rtable_ = pg_query->rtable;
+	rteperminfos_ = pg_query->rteperminfos;
+	std::vector<::CommonTableExpr *> current_cte_scope;
+	ListCell *cte_lc;
+	foreach(cte_lc, pg_query->cteList)
+		current_cte_scope.push_back(static_cast<CommonTableExpr *>(lfirst(cte_lc)));
+	cte_scopes_.push_back(std::move(current_cte_scope));
+
+	std::unique_ptr<yaap::LogicalOperator> plan;
+	if (pg_query->setOperations != nullptr)
+	{
+		plan = BindSetOperation(pg_query, pg_query->setOperations);
+	}
+	else if (pg_query->jointree->fromlist == nullptr ||
+			 list_length(pg_query->jointree->fromlist) == 0)
+	{
+		bool has_scalar_sublink = false;
+		if (pg_query->jointree->quals == nullptr &&
+			!pg_query->hasAggs &&
+			!pg_query->hasWindowFuncs &&
+			pg_query->groupClause == nullptr &&
+			pg_query->targetList != nullptr)
+		{
+			std::function<bool(::Node *)> find_sublink = [&](::Node *n) -> bool {
+				if (!n) return false;
+				if (IsA(n, SubLink))
+					return reinterpret_cast<SubLink *>(n)->subLinkType == EXPR_SUBLINK;
+				if (IsA(n, OpExpr))
+				{
+					ListCell *c;
+					foreach(c, reinterpret_cast<OpExpr *>(n)->args)
+						if (find_sublink(static_cast<::Node *>(lfirst(c)))) return true;
+				}
+				else if (IsA(n, FuncExpr))
+				{
+					ListCell *c;
+					foreach(c, reinterpret_cast<FuncExpr *>(n)->args)
+						if (find_sublink(static_cast<::Node *>(lfirst(c)))) return true;
+				}
+				else if (IsA(n, CoalesceExpr))
+				{
+					ListCell *c;
+					foreach(c, reinterpret_cast<CoalesceExpr *>(n)->args)
+						if (find_sublink(static_cast<::Node *>(lfirst(c)))) return true;
+				}
+				else if (IsA(n, RelabelType))
+					return find_sublink(reinterpret_cast<::Node *>(reinterpret_cast<RelabelType *>(n)->arg));
+				else if (IsA(n, CoerceViaIO))
+					return find_sublink(reinterpret_cast<::Node *>(reinterpret_cast<CoerceViaIO *>(n)->arg));
+				return false;
+			};
+			ListCell *tlc;
+			foreach(tlc, pg_query->targetList)
+			{
+				auto *te = static_cast<TargetEntry *>(lfirst(tlc));
+				if (te && !te->resjunk && find_sublink(reinterpret_cast<::Node *>(te->expr)))
+				{
+					has_scalar_sublink = true;
+					break;
+				}
+			}
+		}
+		if (!has_scalar_sublink)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: empty FROM list");
+	}
+	else
+	{
+		plan = BindFromExprList(pg_query->jointree->fromlist);
+		if (!plan)
+			throw yaap::UnsupportedQueryException("Failed to bind FROM list");
+	}
+
+	if (pg_query->jointree->quals != nullptr)
+	{
+		auto filter_expr = BindExpression(pg_query->jointree->quals);
+		if (!filter_expr)
+			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
+		std::vector<std::unique_ptr<yaap::Expression>> where_filters;
+		std::function<void(std::unique_ptr<yaap::Expression>)> flatten_and =
+			[&](std::unique_ptr<yaap::Expression> expr) {
+				if (expr && expr->type == yaap::ExpressionType::BOUND_CONJUNCTION &&
+					static_cast<yaap::BoundConjunctionExpression *>(expr.get())->conjunction_kind == yaap::ConjunctionKind::AND)
+				{
+					for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expr.get())->children)
+						flatten_and(std::move(ch));
+					return;
+				}
+				if (expr)
+					where_filters.push_back(std::move(expr));
+			};
+		flatten_and(std::move(filter_expr));
+
+		std::vector<std::unique_ptr<yaap::Expression>> remaining_filters;
+		for (auto &we : where_filters)
+		{
+			auto *top_subq = ExtractTopLevelSubquery(we.get());
+			if (top_subq)
+			{
+				const bool negated = IsNotConjunction(we.get());
+				plan = BuildDependentJoin(*this, std::move(plan), top_subq, negated);
+				continue;
+			}
+			PromoteScalarSubqueryExpression(we, plan, *this);
+			remaining_filters.push_back(std::move(we));
+		}
+		if (!remaining_filters.empty())
+		{
+			auto wf = std::make_unique<yaap::LogicalFilter>();
+			wf->expressions = std::move(remaining_filters);
+			wf->children.push_back(std::move(plan));
+			PropagateUnaryCardinality(*wf);
+			plan = std::move(wf);
+		}
+	}
+
+	plan = BindAggregate(pg_query, std::move(plan));
+	plan = BindHaving(pg_query, std::move(plan));
+	plan = BindWindow(pg_query, std::move(plan));
+	plan = BindProjection(pg_query, std::move(plan));
+
+	yaap::LogicalProjection *inner_proj =
+		(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+			? static_cast<yaap::LogicalProjection *>(plan.get())
+			: nullptr;
+	size_t visible_proj_count = 0;
+	if (pg_query->targetList != nullptr)
+	{
+		ListCell *vlc = nullptr;
+		foreach(vlc, pg_query->targetList)
+		{
+			auto *te = reinterpret_cast<TargetEntry *>(lfirst(vlc));
+			if (te != nullptr && !te->resjunk)
+				++visible_proj_count;
+		}
+	}
+	const bool need_strip_sort_junk =
+		inner_proj != nullptr &&
+		visible_proj_count > 0 &&
+		inner_proj->expressions.size() > visible_proj_count;
+	const yaap::TableIndex inner_proj_table =
+		inner_proj != nullptr ? inner_proj->table_index : yaap::TableIndex{0};
+	std::vector<std::string> visible_names;
+	std::vector<LogicalType> visible_types;
+	if (need_strip_sort_junk)
+	{
+		visible_names.assign(
+			inner_proj->output_names.begin(),
+			inner_proj->output_names.begin() + static_cast<ptrdiff_t>(visible_proj_count));
+		for (size_t i = 0; i < visible_proj_count; ++i)
+			visible_types.push_back(inner_proj->expressions[i]->return_type);
+	}
+
+	plan = BindDistinct(pg_query, std::move(plan));
+	plan = BindOrder(pg_query, std::move(plan));
+	plan = BindLimit(pg_query, std::move(plan));
+
+	if (need_strip_sort_junk)
+	{
+		auto outer_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+		for (size_t i = 0; i < visible_proj_count; ++i)
+		{
+			outer_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{inner_proj_table, yaap::ProjectionIndex{i}},
+				"proj", visible_names[i], visible_types[i]));
+			outer_proj->output_names.push_back(visible_names[i]);
+		}
+		outer_proj->children.push_back(std::move(plan));
+		PropagateUnaryCardinality(*outer_proj);
+		plan = std::move(outer_proj);
+	}
+
+	return plan;
+}
+
+}  // namespace yaap::postgres

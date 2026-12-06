@@ -15,7 +15,7 @@ extern "C" {
 #include "utils/dsa.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
-#include "adapter/postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include <algorithm>
@@ -31,11 +31,11 @@ extern "C" {
 #include <vector>
 
 #include "translator/yaap_pipeline_init.hpp"
-#include "adapter/postgres/types/pg_numeric_layout.h"
+#include "postgres/types/pg_numeric_layout.h"
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan.hpp"
-#include "optimizer_registry.hpp"
+#include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "operators/sink/output_sink.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
 #include "operators/join/physical_cross_product.hpp"
@@ -61,7 +61,7 @@ namespace optimizer_translator_detail {
 inline int32
 MakeNumericTypmod(int precision, int scale)
 {
-return yaap::adapter::postgres::PgMakeNumericTypmod(precision, scale);
+return yaap::postgres::PgMakeNumericTypmod(precision, scale);
 }
 
 using yaap::BoundAggregateExpression;
@@ -119,7 +119,6 @@ using pg_yaap::pipeline::SortKeyDesc;
 using pg_yaap::pipeline::TdcAggKind;
 using pg_yaap::pipeline::TupleDataCollection;
 using pg_yaap::pipeline::TupleDataLayout;
-using pg_yaap::pipeline::translator_detail::BuildAggOutputSchemaDescriptor;
 using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayout;
 using pg_yaap::pipeline::translator_detail::BuildColumnOnlyLayoutForRefs;
 using pg_yaap::pipeline::translator_detail::BuildHashGroupLayout;
@@ -357,12 +356,6 @@ EstimateInitialResultRows(QueryDesc *qd, uint32_t estimated_groups);
 uint32_t
 EstimateHashJoinBuildRows(size_t estimated_rows);
 
-ColumnRef
-BindingToColumnRef(const yaap::ColumnBinding &binding);
-
-bool
-SameColumnRef(const ColumnRef &lhs, const ColumnRef &rhs);
-
 void
 AppendUniqueColumnRef(const ColumnRef &ref, std::vector<ColumnRef> &out);
 
@@ -380,8 +373,8 @@ FilterRequestedColumns(const std::vector<ColumnRef> &available,
 					   std::vector<ColumnRef> &out);
 
 bool
-InferSyntheticParentVarno(const std::vector<ColumnRef> *required,
-						  Index &out_varno);
+InferSyntheticParentTableIndex(const std::vector<ColumnRef> *required,
+							   yaap::TableIndex &out_table_index);
 
 std::vector<ColumnRef>
 BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_cols,
@@ -401,12 +394,6 @@ LookupNamedExprInputColumn(const BoundColumnRefExpression *expr,
 						   const std::vector<ColumnSchema> &schema,
 						   ColumnRef &out_ref,
 						   const ColumnSchema *&out_col);
-
-bool
-LookupPassthroughColumn(const ColumnRef &ref,
-						const std::vector<ColumnRef> &cols,
-						const std::vector<ColumnSchema> &schema,
-						const ColumnSchema *&out_col);
 
 void
 CollectBoundColumnRefs(const Expression *expr,
@@ -428,11 +415,11 @@ std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys);
 
 bool
-BuildAllTableColumnRefs(Oid relid, Index varno, std::vector<ColumnRef> &out_cols);
+BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols);
 
 bool
 BuildProjectedTableColumnRefs(Oid relid,
-							  Index varno,
+							  yaap::TableIndex table_index,
 							  const std::vector<yaap::ProjectionIndex> &projected_columns,
 							  std::vector<ColumnRef> &out_cols);
 
@@ -440,16 +427,6 @@ bool
 LookupOrAddScanFilterInput(const ColumnSchema &col,
 						   std::vector<FilterInputDesc> &inputs,
 						   uint16_t &out_idx);
-
-bool
-LookupOrAddJoinFilterInput(const ColumnRef &ref,
-						  const std::vector<ColumnRef> &left_cols,
-						  const std::vector<ColumnSchema> &left_schema,
-						  const std::vector<ColumnRef> &right_cols,
-						  const std::vector<ColumnSchema> &right_schema,
-						  std::vector<HashJoinFilterInputDesc> &inputs,
-						  uint16_t &out_idx,
-						  const ColumnSchema *&out_col);
 
 using ExprCompileResult = yaap::core::ExprCompileResult;
 
@@ -627,16 +604,6 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					   LoweringContext &lctx,
 					   const std::vector<ColumnRef> *required_output_cols,
 					   OptimizerNodeTranslation &out);
-
-bool
-BuildAllProjectionColumnRefs(const PhysicalProjection &projection,
-							 const PhysicalTableScan &scan,
-							 std::vector<ColumnRef> &out_cols);
-
-bool
-ExtractScanShape(const PhysicalOperator &op,
-				 const PhysicalTableScan *&out_scan,
-				 std::vector<ColumnRef> &out_cols);
 
 }  // namespace optimizer_translator_detail
 }  // namespace pg_yaap

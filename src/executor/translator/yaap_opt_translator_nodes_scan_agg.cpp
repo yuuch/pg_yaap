@@ -28,7 +28,7 @@ LookupProjectionPassthroughColumn(const ColumnRef &ref,
 	out_output = nullptr;
 	for (size_t i = 0; i < cols.size() && i < schema.size(); ++i)
 	{
-		if (SameColumnRef(ref, cols[i]))
+		if (ref == cols[i])
 		{
 			out_col = &schema[i];
 			if (i < outputs.size())
@@ -38,8 +38,7 @@ LookupProjectionPassthroughColumn(const ColumnRef &ref,
 	}
 	for (size_t i = 0; i < outputs.size() && i < schema.size(); ++i)
 	{
-		const ColumnRef output_ref = BindingToColumnRef(outputs[i].binding);
-		if (!SameColumnRef(ref, output_ref))
+		if (ref != outputs[i].binding)
 			continue;
 		out_col = &schema[i];
 		out_output = &outputs[i];
@@ -73,8 +72,7 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 		const ColumnSchema *col = nullptr;
 		if (!LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) || col == nullptr)
 			return false;
-		if (ref.varno != child.cols[idx].varno ||
-			ref.attno != child.cols[idx].attno ||
+		if (ref != child.cols[idx] ||
 			col->chunk_slot != child.schema[idx].chunk_slot ||
 			col->storage_phys != child.schema[idx].storage_phys ||
 			pg_yaap::pipeline::ColumnSchemaIsDecimal(*col) !=
@@ -85,8 +83,8 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			col->typmod != child.schema[idx].typmod)
 			return false;
 		raw_output_cols.push_back(ColumnRef{
-			static_cast<Index>(projection.table_index.index + 1),
-			static_cast<AttrNumber>(raw_output_cols.size() + 1)});
+			projection.table_index,
+			yaap::ProjectionIndex{raw_output_cols.size()}});
 		new_schema.push_back(*col);
 	}
 	out.op = std::move(child.op);
@@ -103,10 +101,10 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			 out.cols.size());
 		for (size_t i = 0; i < out.cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: pure projection out_col[%zu]=(%u,%d)",
+				 "pg_yaap: pure projection out_col[%zu]=(%zu,%zu)",
 				 i,
-				 out.cols[i].varno,
-				 out.cols[i].attno);
+				 out.cols[i].table_index.index,
+				 out.cols[i].column_index.index);
 	}
 	if (pg_yaap_trace_hooks && out.outputs.size() != out.cols.size())
 		elog(LOG,
@@ -141,7 +139,6 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	std::vector<ColumnRef> child_required;
 	std::vector<Expression *> selected_select_list;
 	std::vector<size_t> selected_select_indices;
-	const Index projection_varno = static_cast<Index>(projection.table_index.index + 1);
 	if (required_output_cols == nullptr || required_output_cols->empty())
 	{
 		for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
@@ -155,11 +152,11 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
 		{
 			const ColumnRef projected_ref{
-				projection_varno,
-				static_cast<AttrNumber>(idx + 1)};
+				projection.table_index,
+				yaap::ProjectionIndex{idx}};
 			for (const ColumnRef &required : *required_output_cols)
 			{
-				if (SameColumnRef(required, projected_ref))
+				if (required == projected_ref)
 				{
 					selected_select_indices.push_back(idx);
 					selected_select_list.push_back(projection.select_list[idx]);
@@ -173,9 +170,8 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	{
 		for (const ColumnRef &ref : *required_output_cols)
 		{
-			if (ref.varno == projection_varno &&
-				ref.attno > 0 &&
-				ref.attno <= static_cast<AttrNumber>(projection.select_list.size()))
+			if (ref.table_index == projection.table_index &&
+				ref.column_index.index < projection.select_list.size())
 				continue;
 			AppendUniqueColumnRef(ref, hidden_passthrough_candidates);
 		}
@@ -204,10 +200,10 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			 hidden_passthrough_candidates.size());
 		for (size_t i = 0; i < child.cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: projection child_col[%zu]=(%u,%d) phys=%d slot=%u",
+				 "pg_yaap: projection child_col[%zu]=(%zu,%zu) phys=%d slot=%u",
 				 i,
-				 child.cols[i].varno,
-				 child.cols[i].attno,
+				 child.cols[i].table_index.index,
+				 child.cols[i].column_index.index,
 				 static_cast<int>(child.schema[i].storage_phys),
 				 child.schema[i].chunk_slot);
 		for (size_t i = 0; i < child.outputs.size(); ++i)
@@ -235,10 +231,10 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		}
 		for (size_t i = 0; i < hidden_passthrough_candidates.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: projection hidden_candidate[%zu]=(%u,%d)",
+				 "pg_yaap: projection hidden_candidate[%zu]=(%zu,%zu)",
 				 i,
-				 hidden_passthrough_candidates[i].varno,
-				 hidden_passthrough_candidates[i].attno);
+				 hidden_passthrough_candidates[i].table_index.index,
+				 hidden_passthrough_candidates[i].column_index.index);
 	}
 	std::vector<ColumnRef> hidden_passthrough;
 	if (!hidden_passthrough_candidates.empty())
@@ -272,7 +268,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 				ColumnRef in_ref{};
 				const ColumnSchema *in_col = nullptr;
 				if (LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, in_ref, in_col) &&
-					SameColumnRef(in_ref, sort_ref))
+					in_ref == sort_ref)
 				{
 					mapped_idx = static_cast<uint16_t>(out_i);
 					break;
@@ -283,7 +279,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 				size_t hp_idx = hidden_passthrough.size();
 				for (size_t h = 0; h < hidden_passthrough.size(); ++h)
 				{
-					if (SameColumnRef(hidden_passthrough[h], sort_ref))
+					if (hidden_passthrough[h] == sort_ref)
 					{
 						hp_idx = h;
 						break;
@@ -410,8 +406,8 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 	raw_output_cols.reserve(selected_select_indices.size() + hidden_passthrough.size());
 	for (size_t idx : selected_select_indices)
 		raw_output_cols.push_back(ColumnRef{
-			projection_varno,
-			static_cast<AttrNumber>(idx + 1)});
+			projection.table_index,
+			yaap::ProjectionIndex{idx}});
 	for (const ColumnRef &ref : hidden_passthrough)
 		raw_output_cols.push_back(ref);
 	out.cols = BuildParentFacingOutputCols(raw_output_cols, required_output_cols);
@@ -451,10 +447,10 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			 hidden_passthrough.size());
 		for (size_t i = 0; i < out.cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: projection out_col[%zu]=(%u,%d)",
+				 "pg_yaap: projection out_col[%zu]=(%zu,%zu)",
 				 i,
-				 out.cols[i].varno,
-				 out.cols[i].attno);
+				 out.cols[i].table_index.index,
+				 out.cols[i].column_index.index);
 	}
 	out.final_sort_keys = std::move(remapped_sort_keys);
 	out.limit_count = child.limit_count;
@@ -549,7 +545,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 
 	std::vector<ColumnRef> all_cols;
 	if (!BuildProjectedTableColumnRefs(scan.relid,
-									   static_cast<Index>(scan.table_index.index + 1),
+									   scan.table_index,
 									   scan.projected_columns,
 									   all_cols))
 	{
@@ -564,20 +560,18 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		CollectReferencedColumns(filter_expr, all_cols);
 	if (required_output_cols != nullptr)
 	{
-		const Index scan_varno = static_cast<Index>(scan.table_index.index + 1);
 		for (const ColumnRef &ref : *required_output_cols)
 		{
-			if (ref.varno == scan_varno)
+			if (ref.table_index == scan.table_index)
 				AppendUniqueColumnRef(ref, all_cols);
 		}
 	}
 
 	std::vector<ColumnSchema> ordered_cols;
-	const Index scan_varno = static_cast<Index>(scan.table_index.index + 1);
 	if (!BuildOrderedSeqScanColumnsFromTypes(scan.column_types,
 											 lctx.type_registry,
 											 all_cols,
-											 scan_varno,
+											 scan.table_index.index,
 											 ordered_cols))
 	{
 		if (pg_yaap_trace_hooks)
@@ -596,11 +590,11 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		pruned_schema.reserve(required_output_cols->size());
 		for (const ColumnRef &required : *required_output_cols)
 		{
-			if (required.varno != scan_varno)
+			if (required.table_index != scan.table_index)
 				continue;
 			for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
 			{
-				if (!SameColumnRef(required, all_cols[i]))
+				if (required != all_cols[i])
 					continue;
 				const size_t before = pruned_cols.size();
 				AppendUniqueColumnRef(all_cols[i], pruned_cols);
@@ -648,12 +642,12 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		{
 			bool present = false;
 			for (const ColumnRef &vc : visible_cols)
-				if (SameColumnRef(vc, fref)) { present = true; break; }
+				if (vc == fref) { present = true; break; }
 			if (present)
 				continue;
 			for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
 			{
-				if (SameColumnRef(all_cols[i], fref))
+				if (all_cols[i] == fref)
 				{
 					visible_cols.push_back(all_cols[i]);
 					visible_schema.push_back(ordered_cols[i]);
@@ -691,7 +685,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		bool matched = false;
 		for (const auto &output : scan.outputs)
 		{
-			if (SameColumnRef(ref, BindingToColumnRef(output.binding)))
+			if (ref == output.binding)
 			{
 				out.outputs.push_back(output);
 				matched = true;
@@ -700,14 +694,15 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		}
 		if (matched)
 			continue;
-		if (ref.varno != scan_varno || ref.attno <= 0)
+		if (ref.table_index != scan.table_index || !ref.IsValid())
 			continue;
-		const char *attname = get_attname(scan.relid, ref.attno, true);
-		const size_t column_idx = static_cast<size_t>(ref.attno - 1);
+		const size_t column_idx = ref.column_index.index;
+		const AttrNumber pg_attno = static_cast<AttrNumber>(column_idx + 1);
+		const char *attname = get_attname(scan.relid, pg_attno, true);
 		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
-			yaap::ColumnBinding{scan.table_index, yaap::ProjectionIndex{column_idx}},
+			ref,
 			scan.table_name,
-			attname != nullptr ? std::string(attname) : ("col" + std::to_string(ref.attno)),
+			attname != nullptr ? std::string(attname) : ("col" + std::to_string(pg_attno)),
 			column_idx < scan.column_types.size()
 				? scan.column_types[column_idx].logical_type
 				: yaap::core::LogicalType::Invalid()});
@@ -902,7 +897,9 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 					 comp_res.type.ToString().c_str());
 			return false;
 		}
-		const ColumnRef synth_ref{UINT32_MAX - 1u, static_cast<AttrNumber>(group_idx + 1)};
+		const ColumnRef synth_ref{
+			yaap::TableIndex{yaap::ColumnBinding::kInvalidIndex - 1u},
+			yaap::ProjectionIndex{group_idx}};
 		effective_cols.push_back(synth_ref);
 		effective_schema.push_back(mapped);
 		group_cols.push_back(synth_ref);
@@ -1003,7 +1000,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 	std::vector<ColumnRef> raw_output_cols;
 	raw_output_cols.reserve(agg.outputs.size());
 	for (const auto &output : agg.outputs)
-		raw_output_cols.push_back(BindingToColumnRef(output.binding));
+		raw_output_cols.push_back(output.binding);
 	if (!BuildOrderedOutputBindingsForRefs(out.cols, raw_output_cols, agg.outputs, out.outputs))
 		return false;
 	return true;
@@ -1027,7 +1024,7 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 			? &scan.delim_outer_bindings
 			: &scan.correlated_columns;
 	for (const auto &binding : *outer_bindings)
-		AppendUniqueColumnRef(BindingToColumnRef(binding), required_cols);
+		AppendUniqueColumnRef(binding, required_cols);
 
 	OptimizerNodeTranslation producer_child;
 	std::vector<ColumnRef> selected_cols;
@@ -1090,10 +1087,10 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 				 producer_child.outputs.size());
 			for (size_t i = 0; i < producer_child.cols.size(); ++i)
 				elog(LOG,
-					 "pg_yaap: delim producer col[%zu]=(%u,%d) phys=%d",
+					 "pg_yaap: delim producer col[%zu]=(%zu,%zu) phys=%d",
 					 i,
-					 producer_child.cols[i].varno,
-					 producer_child.cols[i].attno,
+					 producer_child.cols[i].table_index.index,
+					 producer_child.cols[i].column_index.index,
 					 static_cast<int>(producer_child.schema[i].storage_phys));
 			for (size_t i = 0; i < producer_child.outputs.size(); ++i)
 				elog(LOG,
@@ -1155,8 +1152,8 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 	for (size_t i = 0; i < selected_schema.size(); ++i)
 	{
 		out.cols.push_back(ColumnRef{
-			static_cast<Index>(scan.table_index.index + 1),
-			static_cast<AttrNumber>(i + 1)});
+			scan.table_index,
+			yaap::ProjectionIndex{i}});
 	}
 	out.schema = std::move(selected_schema);
 	out.outputs = std::move(selected_outputs);
@@ -1171,10 +1168,10 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 			 out.outputs.size());
 		for (size_t i = 0; i < out.cols.size(); ++i)
 			elog(LOG,
-				 "pg_yaap: delim scan out_col[%zu]=(%u,%d)",
+				 "pg_yaap: delim scan out_col[%zu]=(%zu,%zu)",
 				 i,
-				 out.cols[i].varno,
-				 out.cols[i].attno);
+				 out.cols[i].table_index.index,
+				 out.cols[i].column_index.index);
 		for (size_t i = 0; i < out.outputs.size(); ++i)
 			elog(LOG,
 				 "pg_yaap: delim scan out_output[%zu] binding=(%zu,%zu) name=%s.%s",
@@ -1205,7 +1202,7 @@ TranslateMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 	std::vector<ColumnRef> producer_required;
 	producer_required.reserve(cte.output_bindings.size());
 	for (const auto &binding : cte.output_bindings)
-		AppendUniqueColumnRef(BindingToColumnRef(binding), producer_required);
+		AppendUniqueColumnRef(binding, producer_required);
 
 	OptimizerNodeTranslation producer_out;
 	if (!TranslateOptimizerNode(*cte.children[0], lctx,
@@ -1314,7 +1311,7 @@ TranslateCteScanNode(const PhysicalCTEScan &scan,
 	out.cols.clear();
 	out.cols.reserve(scan.outputs.size());
 	for (const auto &output : scan.outputs)
-		out.cols.push_back(BindingToColumnRef(output.binding));
+		out.cols.push_back(output.binding);
 	out.schema = context->output_schema;
 	out.outputs = scan.outputs;
 	out.final_sort_keys.clear();
@@ -1338,7 +1335,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 	for (Expression *expr : distinct.expressions)
 		CollectReferencedColumns(expr, child_required);
 	for (const auto &output : distinct.outputs)
-		AppendUniqueColumnRef(BindingToColumnRef(output.binding), child_required);
+		AppendUniqueColumnRef(output.binding, child_required);
 
 	OptimizerNodeTranslation child;
 	if (!TranslateOptimizerNode(*distinct.children[0], lctx,
@@ -1355,7 +1352,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 								const yaap::PhysicalOperator::OutputColumn *out_col) {
 		for (const auto &existing : group_cols)
 		{
-			if (SameColumnRef(existing, ref))
+			if (existing == ref)
 				return;
 		}
 		group_cols.push_back(ref);
@@ -1398,7 +1395,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 			const yaap::PhysicalOperator::OutputColumn *matched_output = nullptr;
 			for (const auto &oc : distinct.outputs)
 			{
-				if (SameColumnRef(BindingToColumnRef(oc.binding), ref))
+				if (oc.binding == ref)
 				{
 					matched_output = &oc;
 					break;
@@ -1408,7 +1405,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 			{
 				for (const auto &oc : child.outputs)
 				{
-					if (SameColumnRef(BindingToColumnRef(oc.binding), ref))
+					if (oc.binding == ref)
 					{
 						matched_output = &oc;
 						break;
@@ -1422,8 +1419,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 			bool matched = false;
 			for (size_t i = 0; i < child.outputs.size() && i < child.cols.size() && i < child.schema.size(); ++i)
 			{
-				if (child.outputs[i].binding.table_index.index == oc.binding.table_index.index &&
-					child.outputs[i].binding.column_index.index == oc.binding.column_index.index)
+				if (child.outputs[i].binding == oc.binding)
 				{
 					append_group_ref(child.cols[i], child.schema[i], &oc);
 					matched = true;
@@ -1432,7 +1428,7 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 			}
 			if (!matched)
 			{
-				const ColumnRef ref = BindingToColumnRef(oc.binding);
+				const ColumnRef ref = oc.binding;
 				const ColumnSchema *col = nullptr;
 				if (LookupRawColumn(ref, child.cols, child.schema, col) && col != nullptr)
 					append_group_ref(ref, *col, &oc);
@@ -1544,7 +1540,7 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 			return 0;
 		if (s.logical_type.IsValid() && s.logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 			return s.logical_type.scale;
-		return static_cast<int8_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(s.typmod));
+		return static_cast<int8_t>(yaap::postgres::PgGetNumericScaleFromTypmod(s.typmod));
 	};
 
 	const auto &reg = lctx.type_registry;
@@ -1683,14 +1679,14 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 		{
 			bool all_date =
 				(chosen.logical_type.id == yaap::core::LogicalTypeId::DATE ||
-				 yaap::adapter::postgres::PgEdgeCodec::IsPgDateOid(chosen.type_oid));
+				 yaap::postgres::PgEdgeCodec::IsPgDateOid(chosen.type_oid));
 			if (all_date)
 			{
 				for (size_t b = 1; b < branch_outs.size(); ++b)
 				{
 					const auto &bs = branch_outs[b].schema[c];
 					if (bs.logical_type.id != yaap::core::LogicalTypeId::DATE &&
-						!yaap::adapter::postgres::PgEdgeCodec::IsPgDateOid(bs.type_oid))
+						!yaap::postgres::PgEdgeCodec::IsPgDateOid(bs.type_oid))
 					{
 						all_date = false;
 						break;
@@ -1725,7 +1721,7 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	std::vector<ColumnRef> target_cols;
 	target_cols.reserve(ncols);
 	for (size_t c = 0; c < ncols; ++c)
-		target_cols.push_back(BindingToColumnRef(setop.outputs[c].binding));
+		target_cols.push_back(setop.outputs[c].binding);
 
 	TupleDataLayout output_layout{};
 	if (!BuildHashGroupLayout(target_cols, target_cols, target_schema, {}, {}, {}, output_layout))
@@ -2009,17 +2005,16 @@ TranslateWindowNode(const PhysicalWindow &window,
 	std::vector<ColumnRef> child_required;
 	if (required_output_cols != nullptr && !required_output_cols->empty())
 	{
-		const Index win_varno = static_cast<Index>(window.table_index.index + 1);
 		for (const ColumnRef &ref : *required_output_cols)
 		{
-			if (ref.varno != win_varno)
+			if (ref.table_index != window.table_index)
 				AppendUniqueColumnRef(ref, child_required);
 		}
 	}
 	else
 	{
 		for (const auto &oc : window.children[0]->outputs)
-			AppendUniqueColumnRef(BindingToColumnRef(oc.binding), child_required);
+			AppendUniqueColumnRef(oc.binding, child_required);
 	}
 	for (Expression *p : window.partitions)
 		CollectReferencedColumns(p, child_required);
@@ -2047,7 +2042,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 	yaap::core::ExprProgram project_prog;
 	std::vector<MaterializedOptExpr> materialized_exprs;
 	uint8_t next_slot = NextFreeSlot(child.schema);
-	uint32_t synth_attno = 1;
+	size_t synth_col_idx = 0;
 	const auto &reg = lctx.type_registry;
 
 	auto ensure_expr_in_layout = [&](Expression *expr, uint16_t &out_layout_idx) -> bool
@@ -2063,7 +2058,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 			{
 				for (size_t i = 0; i < effective_cols.size(); ++i)
 				{
-					if (SameColumnRef(effective_cols[i], ref))
+					if (effective_cols[i] == ref)
 					{
 						out_layout_idx = static_cast<uint16_t>(i);
 						return true;
@@ -2100,7 +2095,9 @@ TranslateWindowNode(const PhysicalWindow &window,
 		ColumnSchema mapped{};
 		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 			return false;
-		effective_cols.push_back(ColumnRef{UINT32_MAX - 2u, static_cast<AttrNumber>(synth_attno++)});
+		effective_cols.push_back(ColumnRef{
+			yaap::TableIndex{yaap::ColumnBinding::kInvalidIndex - 2u},
+			yaap::ProjectionIndex{synth_col_idx++}});
 		effective_schema.push_back(mapped);
 		out_layout_idx = static_cast<uint16_t>(effective_cols.size() - 1);
 		return true;
@@ -2374,7 +2371,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 	for (size_t w = 0; w < n_wfuncs; ++w)
 	{
 		const yaap::ColumnBinding wb{window.table_index, yaap::ProjectionIndex{w}};
-		out.cols.push_back(BindingToColumnRef(wb));
+		out.cols.push_back(wb);
 		out.schema.push_back(wf_out_schemas[w]);
 		std::string col_name = w < window.output_names.size()
 			? window.output_names[w]

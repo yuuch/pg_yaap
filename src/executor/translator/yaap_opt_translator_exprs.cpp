@@ -30,7 +30,7 @@ SchemaLogicalType(const ColumnSchema &col)
 			lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
 		return lt;
 	}
-	return yaap::adapter::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
+	return yaap::postgres::PgEdgeCodec::TryBindLogicalTypeFallback(
 		col.type_oid,
 		col.typmod,
 		col.storage_phys,
@@ -56,12 +56,10 @@ BuildExprInputColumns(const std::vector<yaap::PhysicalOperator::OutputColumn> *i
 			ec.has_primary = true;
 			ec.primary_binding = (*input_outputs)[i].binding;
 		}
-		if (cols[i].varno > 0 && cols[i].attno > 0)
+		if (cols[i].IsValid())
 		{
 			ec.has_fallback = true;
-			ec.fallback_binding = yaap::ColumnBinding{
-				yaap::TableIndex{static_cast<size_t>(cols[i].varno - 1)},
-				yaap::ProjectionIndex{static_cast<size_t>(cols[i].attno - 1)}};
+			ec.fallback_binding = cols[i];
 		}
 		ec.chunk_slot = schema[i].chunk_slot;
 		ec.storage_phys = schema[i].storage_phys;
@@ -371,9 +369,9 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 		cs.chunk_slot = static_cast<uint8_t>(i);
 		cs.src_attno = 0;
 		out_schema.push_back(cs);
-		out_cols.push_back(BindingToColumnRef(yaap::ColumnBinding{
+		out_cols.push_back(ColumnRef{
 			agg.group_index,
-			yaap::ProjectionIndex{i}}));
+			yaap::ProjectionIndex{i}});
 	}
 
 	for (size_t i = 0; i < agg_state.agg_kinds.size(); ++i)
@@ -449,8 +447,8 @@ BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
 		}
 		out_schema.push_back(cs);
 		out_cols.push_back(ColumnRef{
-			static_cast<Index>(agg.aggregate_index.index + 1),
-			static_cast<AttrNumber>(i + 1)});
+			agg.aggregate_index,
+			yaap::ProjectionIndex{i}});
 	}
 
 	return out_cols.size() == out_schema.size();

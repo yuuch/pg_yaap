@@ -32,16 +32,16 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		bool identical = true;
 		for (size_t i = 0; i < requested_refs.size(); ++i)
 		{
-			if (!SameColumnRef(requested_refs[i], raw_refs[i]))
+			if (requested_refs[i] != raw_refs[i])
 			{
 				if (pg_yaap_trace_hooks)
 					elog(LOG,
-						 "pg_yaap: output binding alignment order mismatch idx=%zu requested=(%u,%d) raw=(%u,%d)",
+						 "pg_yaap: output binding alignment order mismatch idx=%zu requested=(%zu,%zu) raw=(%zu,%zu)",
 						 i,
-						 requested_refs[i].varno,
-						 requested_refs[i].attno,
-						 raw_refs[i].varno,
-						 raw_refs[i].attno);
+						 requested_refs[i].table_index.index,
+						 requested_refs[i].column_index.index,
+						 raw_refs[i].table_index.index,
+						 raw_refs[i].column_index.index);
 				identical = false;
 				break;
 			}
@@ -61,7 +61,7 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		bool matched = false;
 		for (size_t i = 0; i < raw_refs.size(); ++i)
 		{
-			if (used[i] || !SameColumnRef(ref, raw_refs[i]))
+			if (used[i] || ref != raw_refs[i])
 				continue;
 			out_bindings.push_back(raw_outputs[i]);
 			used[i] = true;
@@ -72,9 +72,9 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG,
-					 "pg_yaap: output binding alignment missing requested=(%u,%d) raw_refs=%zu",
-					 ref.varno,
-					 ref.attno,
+					 "pg_yaap: output binding alignment missing requested=(%zu,%zu) raw_refs=%zu",
+					 ref.table_index.index,
+					 ref.column_index.index,
 					 raw_refs.size());
 			return false;
 		}
@@ -184,7 +184,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 bool
 UseInt32CharDecodeForType(Oid type_oid, int32 typmod)
 {
-	return yaap::adapter::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
+	return yaap::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
 }
 
 dsa_pointer
@@ -325,27 +325,12 @@ EstimateHashJoinBuildRows(size_t estimated_rows)
 	return static_cast<uint32_t>(std::min(static_cast<double>(1u << 26), with_margin));
 }
 
-ColumnRef
-BindingToColumnRef(const yaap::ColumnBinding &binding)
-{
-	return ColumnRef{
-		static_cast<Index>(binding.table_index.index + 1),
-		static_cast<AttrNumber>(binding.column_index.index + 1)
-	};
-}
-
-bool
-SameColumnRef(const ColumnRef &lhs, const ColumnRef &rhs)
-{
-	return lhs.varno == rhs.varno && lhs.attno == rhs.attno;
-}
-
 void
 AppendUniqueColumnRef(const ColumnRef &ref, std::vector<ColumnRef> &out)
 {
 	for (const ColumnRef &existing : out)
 	{
-		if (SameColumnRef(existing, ref))
+		if (existing == ref)
 			return;
 	}
 	out.push_back(ref);
@@ -359,7 +344,7 @@ CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out)
 	switch (expr->type)
 	{
 		case ExpressionType::BOUND_COLUMN_REF:
-			AppendUniqueColumnRef(BindingToColumnRef(static_cast<const BoundColumnRefExpression *>(expr)->binding), out);
+			AppendUniqueColumnRef(static_cast<const BoundColumnRefExpression *>(expr)->binding, out);
 			return;
 		case ExpressionType::BOUND_FUNCTION:
 		{
@@ -470,7 +455,7 @@ CollectReferencedSourceColumns(const Expression *expr,
 		case ExpressionType::BOUND_COLUMN_REF:
 		{
 			const auto *column = static_cast<const BoundColumnRefExpression *>(expr);
-			AppendUniqueColumnRef(BindingToColumnRef(column->binding), out);
+			AppendUniqueColumnRef(column->binding, out);
 			return;
 		}
 		case ExpressionType::BOUND_FUNCTION:
@@ -531,7 +516,7 @@ FilterRequestedColumns(const std::vector<ColumnRef> &available,
 	{
 		for (const ColumnRef &candidate : available)
 		{
-			if (SameColumnRef(ref, candidate))
+			if (ref == candidate)
 			{
 				AppendUniqueColumnRef(candidate, out);
 				break;
@@ -541,28 +526,28 @@ FilterRequestedColumns(const std::vector<ColumnRef> &available,
 }
 
 bool
-InferSyntheticParentVarno(const std::vector<ColumnRef> *required,
-						  Index &out_varno)
+InferSyntheticParentTableIndex(const std::vector<ColumnRef> *required,
+							   yaap::TableIndex &out_table_index)
 {
 	if (required == nullptr || required->empty())
 		return false;
 
-	const Index varno = required->front().varno;
-	if (varno == 0)
+	const yaap::TableIndex table_index = required->front().table_index;
+	if (table_index.index == yaap::ColumnBinding::kInvalidIndex)
 		return false;
 
 	for (const ColumnRef &ref : *required)
 	{
-		if (ref.varno != varno)
+		if (ref.table_index != table_index)
 			return false;
 	}
 	for (size_t i = 0; i < required->size(); ++i)
 	{
-		if ((*required)[i].attno != static_cast<AttrNumber>(i + 1))
+		if ((*required)[i].column_index.index != i)
 			return false;
 	}
 
-	out_varno = varno;
+	out_table_index = table_index;
 	return true;
 }
 
@@ -570,7 +555,7 @@ std::vector<ColumnRef>
 BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_cols,
 							const std::vector<ColumnRef> *required_output_cols)
 {
-	Index synthetic_varno = 0;
+	yaap::TableIndex synthetic_table_index{};
 	/*
 	 * Only retag outputs when the parent requested the full projected shape.
 	 * If the parent asked for a strict subset, preserving the raw child
@@ -579,7 +564,7 @@ BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_co
 	 */
 	if (required_output_cols == nullptr ||
 		required_output_cols->size() != selected_raw_output_cols.size() ||
-		!InferSyntheticParentVarno(required_output_cols, synthetic_varno))
+		!InferSyntheticParentTableIndex(required_output_cols, synthetic_table_index))
 		return selected_raw_output_cols;
 
 	std::vector<ColumnRef> out_cols;
@@ -587,8 +572,8 @@ BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_co
 	for (size_t i = 0; i < selected_raw_output_cols.size(); ++i)
 	{
 		out_cols.push_back(ColumnRef{
-			synthetic_varno,
-			static_cast<AttrNumber>(i + 1)});
+			synthetic_table_index,
+			yaap::ProjectionIndex{i}});
 	}
 	return out_cols;
 }
@@ -600,7 +585,7 @@ LookupBindingColumn(const yaap::ColumnBinding &binding,
 					ColumnRef &out_ref,
 					const ColumnSchema *&out_col)
 {
-	out_ref = BindingToColumnRef(binding);
+	out_ref = binding;
 	return LookupRawColumn(out_ref, cols, schema, out_col);
 }
 
@@ -632,25 +617,6 @@ LookupNamedExprInputColumn(const BoundColumnRefExpression *expr,
 		return false;
 	}
 	return LookupBindingColumn(expr->binding, cols, schema, out_ref, out_col) && out_col != nullptr;
-}
-
-bool
-LookupPassthroughColumn(const ColumnRef &ref,
-						const std::vector<ColumnRef> &cols,
-						const std::vector<ColumnSchema> &schema,
-						const ColumnSchema *&out_col)
-{
-	if (LookupRawColumn(ref, cols, schema, out_col))
-		return true;
-	if (cols.size() != schema.size())
-		return false;
-	if (ref.attno <= 0)
-		return false;
-	const size_t ordinal = static_cast<size_t>(ref.attno - 1);
-	if (ordinal >= schema.size())
-		return false;
-	out_col = &schema[ordinal];
-	return true;
 }
 
 bool
@@ -935,7 +901,7 @@ ParseOrderDirections(const char *source_text, size_t nkeys)
 }
 
 bool
-BuildAllTableColumnRefs(Oid relid, Index varno, std::vector<ColumnRef> &out_cols)
+BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols)
 {
 	Relation rel = relation_open(relid, AccessShareLock);
 	TupleDesc tupdesc = RelationGetDescr(rel);
@@ -945,7 +911,7 @@ BuildAllTableColumnRefs(Oid relid, Index varno, std::vector<ColumnRef> &out_cols
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
 		if (attr->attisdropped)
 			continue;
-		out_cols.push_back(ColumnRef{varno, static_cast<AttrNumber>(attidx + 1)});
+		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{static_cast<size_t>(attidx)}});
 	}
 	relation_close(rel, AccessShareLock);
 	return !out_cols.empty();
@@ -953,12 +919,12 @@ BuildAllTableColumnRefs(Oid relid, Index varno, std::vector<ColumnRef> &out_cols
 
 bool
 BuildProjectedTableColumnRefs(Oid relid,
-							  Index varno,
+							  yaap::TableIndex table_index,
 							  const std::vector<yaap::ProjectionIndex> &projected_columns,
 							  std::vector<ColumnRef> &out_cols)
 {
 	if (projected_columns.empty())
-		return BuildAllTableColumnRefs(relid, varno, out_cols);
+		return BuildAllTableColumnRefs(relid, table_index, out_cols);
 
 	Relation rel = relation_open(relid, AccessShareLock);
 	TupleDesc tupdesc = RelationGetDescr(rel);
@@ -979,7 +945,7 @@ BuildProjectedTableColumnRefs(Oid relid,
 			out_cols.clear();
 			return false;
 		}
-		out_cols.push_back(ColumnRef{varno, static_cast<AttrNumber>(attidx + 1)});
+		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{attidx}});
 	}
 	relation_close(rel, AccessShareLock);
 	return !out_cols.empty();
@@ -1032,74 +998,6 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 		col.storage_phys,
 		numeric_scale,
 		flags});
-	return true;
-}
-
-bool
-LookupOrAddJoinFilterInput(const ColumnRef &ref,
-						   const std::vector<ColumnRef> &left_cols,
-						   const std::vector<ColumnSchema> &left_schema,
-						   const std::vector<ColumnRef> &right_cols,
-						   const std::vector<ColumnSchema> &right_schema,
-						   std::vector<HashJoinFilterInputDesc> &inputs,
-						   uint16_t &out_idx,
-						   const ColumnSchema *&out_col)
-{
-	HashJoinFilterInputDesc desc{};
-	if (LookupRawColumn(ref, left_cols, left_schema, out_col))
-	{
-		desc.side = HashJoinOutputSide::LEFT;
-		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.storage_phys = out_col->storage_phys;
-		desc.source_phys = out_col->storage_phys;
-		desc.numeric_scale = 0;
-	}
-	else if (LookupRawColumn(ref, right_cols, right_schema, out_col))
-	{
-		desc.side = HashJoinOutputSide::RIGHT;
-		desc.input_chunk_slot = out_col->chunk_slot;
-		desc.storage_phys = out_col->storage_phys;
-		desc.source_phys = out_col->storage_phys;
-		desc.numeric_scale = 0;
-	}
-	else
-		return false;
-
-	const bool col_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(*out_col);
-	const bool col_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*out_col);
-	desc.flags = col_is_dec
-		? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
-							   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
-		: pg_yaap::pipeline::kFilterInputFlagNone;
-	if (col_is_char1)
-		desc.flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
-
-	if (desc.is_decimal())
-	{
-		int8_t scale = 0;
-		if (!ColumnNumericScale(*out_col, scale))
-			return false;
-		desc.numeric_scale = static_cast<uint8_t>(std::max<int>(0, scale));
-	}
-
-	for (size_t i = 0; i < inputs.size(); ++i)
-	{
-		const auto &existing = inputs[i];
-		if (existing.side == desc.side &&
-			existing.input_chunk_slot == desc.input_chunk_slot &&
-			existing.storage_phys == desc.storage_phys &&
-			existing.source_phys == desc.source_phys &&
-			existing.flags == desc.flags &&
-			existing.numeric_scale == desc.numeric_scale)
-		{
-			out_idx = static_cast<uint16_t>(i);
-			return true;
-		}
-	}
-	if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
-		return false;
-	out_idx = static_cast<uint16_t>(inputs.size());
-	inputs.push_back(desc);
 	return true;
 }
 

@@ -8,9 +8,16 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
-namespace pg_yaap {
+namespace yaap::core {
 
 template <uint16_t Capacity> struct DataChunk;
+
+}  // namespace yaap::core
+
+namespace pg_yaap {
+
+template <uint16_t Capacity = 2048>
+using DataChunk = ::yaap::core::DataChunk<Capacity>;
 
 constexpr uint16_t PIPELINE_DEFAULT_CHUNK_SIZE = 2048;
 

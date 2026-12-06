@@ -17,15 +17,7 @@ namespace pg_yaap {
 namespace pipeline {
 namespace translator_detail {
 
-struct ColumnRef {
-	Index      varno = 0;
-	AttrNumber attno = InvalidAttrNumber;
-
-	bool operator==(const ColumnRef &other) const
-	{
-		return varno == other.varno && attno == other.attno;
-	}
-};
+using ColumnRef = yaap::ColumnBinding;
 
 bool LookupRawColumn(const ColumnRef &ref,
 			     const std::vector<ColumnRef> &raw_cols_ref,
@@ -41,14 +33,9 @@ bool TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 bool BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &table_col_types,
 					 const yaap::core::TypeRegistry &reg,
 					 const std::vector<ColumnRef> &cols,
-					 Index expected_varno,
+					 size_t expected_table_index,
 					 std::vector<ColumnSchema> &out);
 dsa_pointer BuildSchemaDescriptorFromColumns(const std::vector<ColumnSchema> &columns, dsa_area *dsa);
-dsa_pointer BuildAggOutputSchemaDescriptor(const std::vector<ColumnRef> &group_cols,
-					 const std::vector<ColumnRef> &available_cols,
-					 const std::vector<ColumnSchema> &available_schema,
-					 const std::vector<TdcAggKind> &agg_kinds,
-					 dsa_area *dsa);
 bool BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout &out);
 bool BuildColumnOnlyLayoutForRefs(const std::vector<ColumnRef> &refs,
 				  const std::vector<ColumnRef> &available_cols,

@@ -1,5 +1,5 @@
 #include "vector/data_chunk_deform.hpp"
-#include "adapter/postgres/types/pg_numeric_layout.h"
+#include "postgres/types/pg_numeric_layout.h"
 
 extern "C" {
 #include "postgres.h"
@@ -35,14 +35,14 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 	for (int i = 0; i < program_.ntargets; ++i)
 	{
 		const DeformTarget &t = program_.targets[i];
-		if (t.decode_kind != yaap::adapter::postgres::PgDeformKind::kNumeric &&
-			t.decode_kind != yaap::adapter::postgres::PgDeformKind::kNumeric128)
+		if (t.decode_kind != yaap::postgres::PgDeformKind::kNumeric &&
+			t.decode_kind != yaap::postgres::PgDeformKind::kNumeric128)
 			continue;
 		Form_pg_attribute att = TupleDescAttr(desc_, t.att_index);
 		const int32_t typmod =
-			yaap::adapter::postgres::PgEffectiveAttTypmod(att->atttypid, att->atttypmod);
-		target_num_prec_[i] = yaap::adapter::postgres::PgGetNumericPrecisionFromTypmod(typmod);
-		target_num_scale_[i] = yaap::adapter::postgres::PgGetNumericScaleFromTypmod(typmod);
+			yaap::postgres::PgEffectiveAttTypmod(att->atttypid, att->atttypmod);
+		target_num_prec_[i] = yaap::postgres::PgGetNumericPrecisionFromTypmod(typmod);
+		target_num_scale_[i] = yaap::postgres::PgGetNumericScaleFromTypmod(typmod);
 	}
 
 	uint32 off = 0;
@@ -86,13 +86,13 @@ TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 									   int target_scale,
 									   NumericWideInt &out_wide)
 {
-	if (yaap::adapter::postgres::TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &out_wide))
+	if (yaap::postgres::TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &out_wide))
 		return true;
 
 	Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));
 	struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
 	struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-	const bool ok = yaap::adapter::postgres::TryFastNumericToScaledWideInt(
+	const bool ok = yaap::postgres::TryFastNumericToScaledWideInt(
 		PointerGetDatum(r_packed), target_scale, &out_wide);
 	if (r_packed != nullptr && r_packed != r_raw)
 		pfree(r_packed);
@@ -109,7 +109,7 @@ DeformSpecial64(const struct varlena *num) noexcept
 	using yaap::core::kDecimal64NegInfinity;
 	using yaap::core::kDecimal64NaN;
 	DeformDecimalSpecialSeen();
-	const int sign = yaap::adapter::postgres::PgNumericInfinitySign(num);
+	const int sign = yaap::postgres::PgNumericInfinitySign(num);
 	return (sign > 0) ? kDecimal64Infinity : (sign < 0) ? kDecimal64NegInfinity : kDecimal64NaN;
 }
 
@@ -117,7 +117,7 @@ inline NumericWideInt
 DeformSpecialWide(const struct varlena *num) noexcept
 {
 	DeformDecimalSpecialSeen();
-	const int sign = yaap::adapter::postgres::PgNumericInfinitySign(num);
+	const int sign = yaap::postgres::PgNumericInfinitySign(num);
 	return (sign > 0) ? yaap::core::kDecimalInfinity
 					  : (sign < 0) ? yaap::core::kDecimalNegInfinity : yaap::core::kDecimalNaN;
 }
@@ -134,8 +134,8 @@ ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 		for (int i = 0; i < program->ntargets; ++i)
 		{
 			const DeformTarget &t = program->targets[i];
-			if (t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric ||
-				t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric128)
+			if (t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
+				t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128)
 				chunk.clear_dec_special_bit(t.chunk_slot);
 		}
 	}
@@ -151,8 +151,8 @@ NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgr
 	for (int i = 0; i < program.ntargets; ++i)
 	{
 		const DeformTarget &t = program.targets[i];
-		if (t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric ||
-			t.decode_kind == yaap::adapter::postgres::PgDeformKind::kNumeric128)
+		if (t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
+			t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128)
 			chunk.set_dec_may_have_special(t.chunk_slot);
 	}
 	yaap::core::decimal_special::Note();
@@ -176,10 +176,10 @@ DecodeNumeric64ToSlot(const char *attptr,
 
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
 	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
-	if (yaap::adapter::postgres::TryFastNumericToScaledInt64(unpacked_datum, target_scale, dst_i64))
+	if (yaap::postgres::TryFastNumericToScaledInt64(unpacked_datum, target_scale, dst_i64))
 		return;
 
-	if (yaap::adapter::postgres::PgNumericIsSpecial(detoasted))
+	if (yaap::postgres::PgNumericIsSpecial(detoasted))
 	{
 		*dst_i64 = DeformSpecial64(detoasted);
 		return;
@@ -219,13 +219,13 @@ DecodeNumeric128ToSlot(const char *attptr,
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
 	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
 	int64_t scaled = 0;
-	if (yaap::adapter::postgres::TryFastNumericToScaledInt64(unpacked_datum, target_scale, &scaled))
+	if (yaap::postgres::TryFastNumericToScaledInt64(unpacked_datum, target_scale, &scaled))
 	{
 		*dst_i128 = WideIntFromInt64(scaled);
 		return;
 	}
 
-	if (yaap::adapter::postgres::PgNumericIsSpecial(detoasted))
+	if (yaap::postgres::PgNumericIsSpecial(detoasted))
 	{
 		*dst_i128 = DeformSpecialWide(detoasted);
 		return;
@@ -248,7 +248,7 @@ DecodeDeformTarget(TupleDesc desc,
                    int32_t num_scale,
                    const DeformBindings &bindings)
 {
-	using yaap::adapter::postgres::PgDeformKind;
+	using yaap::postgres::PgDeformKind;
 	switch (t.decode_kind)
 	{
 		case PgDeformKind::kInt16:

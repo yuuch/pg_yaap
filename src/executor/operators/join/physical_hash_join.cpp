@@ -416,159 +416,12 @@ CanUseDirectSegmentedHashJoin(const ExecCtx &ctx,
 	if (!kEnableDirectSegmentedHashJoin)
 		return false;
 	if (ctx.control == nullptr || global.payload == nullptr ||
-		global.payload->build_rows_shared_local ||
 		global.build_key_layout == nullptr || global.build_layout == nullptr ||
 		global.build_key_layout->column_count == 0 || global.build_key_layout->row_width == 0 ||
 		global.build_layout->row_width == 0)
 		return false;
 	return DirectHashJoinSegmentRows(ctx, global.build_key_layout, global.build_layout,
 		arena_dp, estimated_rows) != 0;
-}
-
-static bool
-BuildSegmentedHashJoinPayload(ExecCtx &ctx, HashJoinGlobalSinkState &global)
-{
-	if (!kEnablePostCombineSegmentConversion)
-		return false;
-	HashJoinSharedPayload *payload = global.payload;
-	if (payload == nullptr || payload->build_rows_shared_local ||
-		global.build_keys == nullptr || global.build_rows == nullptr ||
-		global.build_key_layout == nullptr || global.build_layout == nullptr ||
-		global.build_key_layout->column_count == 0 || global.build_key_layout->row_width == 0 ||
-		global.build_layout->row_width == 0 ||
-		LayoutHasStringRef(global.build_key_layout) || LayoutHasStringRef(global.build_layout) ||
-		!DsaPointerIsValid(ctx.control != nullptr
-			? ctx.control->shared_segment_arena_root : InvalidDsaPointer))
-		return false;
-	if (payload->direct_segmented_build || payload->segmented_build)
-		return true;
-	auto *buffer_state = ResolveBufferState(ctx);
-	if (buffer_state == nullptr)
-		return false;
-	/* Building the immutable segment copy temporarily overlaps the combine
-	 * TDC.  Under a tight query budget, keep the flat representation rather
-	 * than exceeding the hard limit before the copy can be reclaimed. */
-	if (buffer_state->hard_limit < 512u * 1024u * 1024u)
-		return false;
-	const uint32_t row_count = pg_atomic_read_u32(&global.build_keys->row_count);
-	/* Segment conversion is also the out-of-core escape hatch; do not reject
-	 * a large build merely because its flat staging TDC crossed the old
-	 * safety threshold. The input is already fully materialized here, so the
-	 * segment path must be allowed to take ownership and release it. */
-	if (row_count == 0 || row_count > 2000000u)
-		return false;
-	dsa_pointer arena_dp = ctx.control->large_shared_segment_arena_root;
-	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
-	if (arena == nullptr)
-		return false;
-	uint32_t row_capacity = std::min<uint32_t>(8192u,
-		std::max<uint32_t>(256u, row_count));
-	uint32_t key_heap = 0;
-	uint32_t row_heap = 0;
-	for (;;)
-	{
-		key_heap = TupleDataCollectionDefaultHeapCapacity(global.build_key_layout, row_capacity);
-		row_heap = TupleDataCollectionDefaultHeapCapacity(global.build_layout, row_capacity);
-		const uint64_t key_bytes = offsetof(TupleDataCollection, rows) +
-			static_cast<uint64_t>(row_capacity) * global.build_key_layout->row_width + key_heap;
-		const uint64_t row_bytes = offsetof(TupleDataCollection, rows) +
-			static_cast<uint64_t>(row_capacity) * global.build_layout->row_width + row_heap;
-		if (key_bytes <= arena->segment_size && row_bytes <= arena->segment_size)
-			break;
-		if (row_capacity <= 256u)
-			return false;
-		row_capacity = std::max<uint32_t>(256u, row_capacity / 2u);
-	}
-	buffer::YaapSegmentedTdc key_tdc;
-	buffer::YaapSegmentedTdc row_tdc;
-	buffer::YaapSegmentedTdcInit(&key_tdc, arena_dp, global.build_key_layout_dp,
-			0, global.build_key_layout->row_width, row_capacity, key_heap,
-			0, "hash join converted key writer", false);
-	buffer::YaapSegmentedTdcInit(&row_tdc, arena_dp, global.build_layout_dp,
-			0, global.build_layout->row_width, row_capacity, row_heap,
-			0, "hash join converted payload writer", false);
-	/* Row-count estimates can be wildly conservative. The side table grows
-	 * geometrically as rows are actually published; do not reserve from the
-	 * plan estimate before the first build tuple arrives. */
-	const uint32_t initial_ref_capacity = std::min<uint32_t>(row_count, 8192u);
-	payload->build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa,
-		std::max<uint32_t>(1, initial_ref_capacity));
-	payload->build_row_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa,
-		std::max<uint32_t>(1, initial_ref_capacity));
-	auto *key_refs = static_cast<buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(ctx.dsa, payload->build_key_refs_dp));
-	auto *row_refs = static_cast<buffer::YaapSegmentRowRefTable *>(
-		dsa_get_address(ctx.dsa, payload->build_row_refs_dp));
-	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
-	{
-		const uint8_t *src_key = TupleDataCollectionGetRowConst(global.build_keys, row_idx);
-		const uint8_t *src_row = TupleDataCollectionGetRowConst(global.build_rows, row_idx);
-		buffer::YaapSegmentedRowHandle key_handle;
-		TupleDataCollection *key_store = nullptr;
-		uint8_t *dst_key = nullptr;
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state, &key_tdc,
-			TupleDataCollectionRequiredHeapBytesForRow(global.build_key_layout,
-				global.build_keys, src_key), &key_handle, &key_store, &dst_key))
-			ereport(ERROR, (errmsg("pg_yaap: hash join segmented key append failed")));
-		CopyBuildRow(global.build_key_layout, global.build_keys, src_key, key_store, dst_key);
-		auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp,
-			key_handle.segment);
-		if (key_segment == nullptr || buffer::YaapSegmentRowRefAppend(ctx.dsa, key_refs,
-			buffer::YaapSegmentRowRef{key_handle.segment, key_handle.row_index}) != row_idx)
-			ereport(ERROR, (errmsg("pg_yaap: hash join segmented key reference append failed")));
-		buffer::YaapSegmentedRowHandle row_handle;
-		TupleDataCollection *row_store = nullptr;
-		uint8_t *dst_row = nullptr;
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state, &row_tdc,
-			TupleDataCollectionRequiredHeapBytesForRow(global.build_layout,
-				global.build_rows, src_row), &row_handle, &row_store, &dst_row))
-			ereport(ERROR, (errmsg("pg_yaap: hash join segmented payload append failed")));
-		CopyBuildRow(global.build_layout, global.build_rows, src_row, row_store, dst_row);
-		auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp,
-			row_handle.segment);
-		if (row_segment == nullptr || buffer::YaapSegmentRowRefAppend(ctx.dsa, row_refs,
-			buffer::YaapSegmentRowRef{row_handle.segment, row_handle.row_index}) != row_idx)
-			ereport(ERROR, (errmsg("pg_yaap: hash join segmented payload reference append failed")));
-	}
-	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &key_tdc);
-	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &row_tdc);
-	if (buffer::YaapBufferOverSoftLimit(buffer_state))
-	{
-		buffer::YaapSpillStore spill(ctx.mcxt);
-		char prefix[96];
-		std::snprintf(prefix, sizeof(prefix), "pg_yaap_hashjoin_%u",
-			static_cast<unsigned>(MyProcPid));
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-		auto spill_chain = [&](const buffer::YaapSegmentedTdc &segmented)
-		{
-			for (dsa_pointer dp = segmented.first.IsValid()
-				? buffer::YaapSharedSegmentResolve(ctx.dsa, segmented.arena_dp,
-					segmented.first)->self_dp : InvalidDsaPointer;
-				DsaPointerIsValid(dp);)
-			{
-				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, dp));
-				if (segment == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: hash join spill segment descriptor missing")));
-				const dsa_pointer next = segment->chain_next_dp;
-				const buffer::YaapSegmentHandle handle{segment->arena_id,
-					segment->segment_id, segment->generation};
-				buffer::YaapSpillExtent extent{};
-				if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-					segmented.arena_dp, &spill, &extent))
-					ereport(ERROR, (errmsg("pg_yaap: hash join segment spill failed")));
-				dp = next;
-			}
-		};
-		spill_chain(key_tdc);
-		spill_chain(row_tdc);
-	}
-	payload->segment_arena_dp = arena_dp;
-	payload->build_key_segment_desc_dp = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, key_tdc);
-	payload->build_row_segment_desc_dp = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, row_tdc);
-	payload->segmented_row_count = row_count;
-	payload->segmented_build = true;
-	return true;
 }
 
 static bool
@@ -1203,20 +1056,15 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	const SerializedExprProgramDesc filter_program_desc = (filter_program_desc_.n_exprs > 0)
 		? filter_program_desc_
 		: (desc_ != nullptr ? desc_->body.hash_join.filter_program : SerializedExprProgramDesc{});
-	const bool can_share_local_payload =
+	const bool payload_rows_unused =
 		(join_mode == HashJoinMatchMode::ANTI ||
 		 join_mode == HashJoinMatchMode::SEMI) &&
-		!OutputColumnsReferenceRight(output_columns, output_column_count);
-	const bool payload_rows_unused =
-		can_share_local_payload &&
+		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
 		n_filter_inputs == 0 &&
 		filter_program_desc.n_exprs == 0;
 	payload->build_rows_use_keys =
 		LayoutsEqual(build_key_layout, build_layout) ||
 		payload_rows_unused;
-	payload->build_rows_shared_local =
-		payload->build_partition_count == 1 &&
-		!payload_rows_unused && can_share_local_payload;
 	payload->finalized = false;
 	pg_atomic_init_u32(&payload->release_state, 0);
 	pg_atomic_init_u32(&payload->build_has_null_key, 0);
@@ -2215,9 +2063,6 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	}
 
-	if (global.payload != nullptr && global.payload->build_rows_shared_local)
-		return ExecuteHashJoinSharedPayloadCombine(ctx, global, local);
-
 	if (LayoutHasStringRef(global.build_key_layout))
 	{
 		const uint32_t local_row_count = pg_atomic_read_u32(&local.build_keys->row_count);
@@ -2752,12 +2597,10 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.build_keys = ResolveTdc(ctx.dsa, global.payload->build_keys_dp);
 		global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 	}
-	if (global.build_keys == nullptr ||
-		(!global.payload->build_rows_shared_local && global.build_rows == nullptr))
+	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join finalize missing global build rows");
 	const uint32_t row_count = pg_atomic_read_u32(&global.build_keys->row_count);
-	if (!global.payload->build_rows_shared_local &&
-		!global.payload->build_rows_use_keys &&
+	if (!global.payload->build_rows_use_keys &&
 		row_count != pg_atomic_read_u32(&global.build_rows->row_count))
 		elog(ERROR, "pg_yaap: hash join finalize key/payload row counts diverged");
 	if (pg_yaap_trace_execution_path)
@@ -2835,14 +2678,6 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.payload->hash_buckets_dp = InvalidDsaPointer;
 		global.payload->hash_links_dp = InvalidDsaPointer;
 		global.payload->hash_salts_dp = InvalidDsaPointer;
-	}
-	if (row_count > 0 && BuildSegmentedHashJoinPayload(ctx, global))
-	{
-		FreeDsaPointerIfValid(ctx.dsa, &global.payload->build_keys_dp);
-		if (!global.payload->build_rows_use_keys)
-			FreeDsaPointerIfValid(ctx.dsa, &global.payload->build_rows_dp);
-		global.build_keys = nullptr;
-		global.build_rows = nullptr;
 	}
 	if (global.build_keys != nullptr)
 		TupleDataCollectionResetScan(global.build_keys);

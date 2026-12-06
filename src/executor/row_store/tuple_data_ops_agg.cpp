@@ -1,3 +1,4 @@
+#include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 
 namespace pg_yaap {
@@ -31,36 +32,6 @@ AddWide128At(uint8_t *row_ptr, uint16_t offset, NumericWideInt add)
 }
 
 
-static inline void
-AddDecimalSumCountAt(uint8_t *row_ptr, uint16_t offset, int64_t add_count, int64_t add_flags) noexcept
-{
-	int64_t word = ReadInt64At(row_ptr, offset);
-	word = ((word & kDecSumCountMask) + add_count) | (word & kDecSumFlags) | add_flags;
-	std::memcpy(row_ptr + offset, &word, sizeof(word));
-}
-
-/* Another state's count word merged into this one. */
-static inline void
-MergeDecimalSumCountAt(uint8_t *row_ptr, uint16_t offset, int64_t src_word) noexcept
-{
-	int64_t word = ReadInt64At(row_ptr, offset);
-	word = ((word & kDecSumCountMask) + (src_word & kDecSumCountMask)) |
-		   (word & kDecSumFlags) | (src_word & kDecSumFlags);
-	std::memcpy(row_ptr + offset, &word, sizeof(word));
-}
-
-/* STDDEV_SAMP saw a special NUMERIC value: PostgreSQL's result is NaN. */
-static inline void
-MarkStddevSpecialAgg(uint8_t *row_ptr, uint16_t offset) noexcept
-{
-	int64_t count = ReadInt64At(row_ptr, offset);
-	count += 1;
-	double m2 = std::numeric_limits<double>::quiet_NaN();
-	std::memcpy(row_ptr + offset, &count, sizeof(count));
-	std::memcpy(row_ptr + offset + 16, &m2, sizeof(m2));
-}
-
-
 static inline NumericWideInt
 ReadChunkWideInt(const PipelineChunk &chunk,
                  uint16_t slot,
@@ -87,24 +58,6 @@ ReadChunkDecimal(const PipelineChunk &chunk,
 	return yaap::core::DecimalWiden(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
 }
 
-
-static inline void
-UpdateWideMinMaxAgg(uint8_t *row_ptr, uint16_t offset, NumericWideInt val, bool is_max) noexcept
-{
-	int64_t has_val = 0;
-	std::memcpy(&has_val, row_ptr + offset + 16, sizeof(has_val));
-	if (has_val == 0)
-	{
-		std::memcpy(row_ptr + offset, &val, sizeof(val));
-		has_val = 1;
-		std::memcpy(row_ptr + offset + 16, &has_val, sizeof(has_val));
-		return;
-	}
-	const NumericWideInt cur = ReadWide128At(row_ptr, offset);
-	if (is_max ? (val > cur) : (val < cur))
-		std::memcpy(row_ptr + offset, &val, sizeof(val));
-}
-
 static inline bool
 TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 {
@@ -122,65 +75,6 @@ TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 	return false;
 }
 
-static inline void
-UpdateStddevSampAgg(uint8_t *row_ptr, uint16_t offset, double x, bool special = false)
-{
-	if (special)
-	{
-		MarkStddevSpecialAgg(row_ptr, offset);
-		return;
-	}
-	int64_t count = 0;
-	double mean = 0.0;
-	double m2 = 0.0;
-	std::memcpy(&count, row_ptr + offset, sizeof(count));
-	std::memcpy(&mean, row_ptr + offset + 8, sizeof(mean));
-	std::memcpy(&m2, row_ptr + offset + 16, sizeof(m2));
-	count += 1;
-	const double delta = x - mean;
-	mean += delta / static_cast<double>(count);
-	const double delta2 = x - mean;
-	m2 += delta * delta2;
-	std::memcpy(row_ptr + offset, &count, sizeof(count));
-	std::memcpy(row_ptr + offset + 8, &mean, sizeof(mean));
-	std::memcpy(row_ptr + offset + 16, &m2, sizeof(m2));
-}
-
-static inline void
-CombineStddevSampAgg(uint8_t *dst_row, const uint8_t *src_row, uint16_t offset)
-{
-	int64_t n_b = 0;
-	double mean_b = 0.0;
-	double m2_b = 0.0;
-	std::memcpy(&n_b, src_row + offset, sizeof(n_b));
-	if (n_b == 0)
-		return;
-	std::memcpy(&mean_b, src_row + offset + 8, sizeof(mean_b));
-	std::memcpy(&m2_b, src_row + offset + 16, sizeof(m2_b));
-
-	int64_t n_a = 0;
-	double mean_a = 0.0;
-	double m2_a = 0.0;
-	std::memcpy(&n_a, dst_row + offset, sizeof(n_a));
-	if (n_a == 0)
-	{
-		std::memcpy(dst_row + offset, &n_b, sizeof(n_b));
-		std::memcpy(dst_row + offset + 8, &mean_b, sizeof(mean_b));
-		std::memcpy(dst_row + offset + 16, &m2_b, sizeof(m2_b));
-		return;
-	}
-	std::memcpy(&mean_a, dst_row + offset + 8, sizeof(mean_a));
-	std::memcpy(&m2_a, dst_row + offset + 16, sizeof(m2_a));
-
-	const int64_t n = n_a + n_b;
-	const double delta = mean_b - mean_a;
-	const double mean = mean_a + delta * (static_cast<double>(n_b) / static_cast<double>(n));
-	const double m2 = m2_a + m2_b + delta * delta * (static_cast<double>(n_a) * static_cast<double>(n_b) / static_cast<double>(n));
-	std::memcpy(dst_row + offset, &n, sizeof(n));
-	std::memcpy(dst_row + offset + 8, &mean, sizeof(mean));
-	std::memcpy(dst_row + offset + 16, &m2, sizeof(m2));
-}
-
 
 static constexpr uint16_t kAggDeltaMaxAggs = 32;
 
@@ -194,7 +88,7 @@ struct AggDelta
 static inline int
 CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen)
 {
-	return yaap::adapter::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
+	return yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
 }
 
 
@@ -377,52 +271,22 @@ ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 				AddInt64At(delta.row_ptr, agg.offset, delta.values[a]);
 				break;
 			case TdcAggKind::SUM_NUMERIC:
-				if (delta.counts[a] != 0)
-				{
-					AddWide128At(delta.row_ptr, agg.offset, WideIntFromInt64(delta.values[a]));
-					AddInt64At(delta.row_ptr, agg.offset + 16, delta.counts[a]);
-				}
-				break;
 			case TdcAggKind::AVG_NUMERIC:
 				if (delta.counts[a] != 0)
-				{
-					AddWide128At(delta.row_ptr, agg.offset, WideIntFromInt64(delta.values[a]));
-					AddInt64At(delta.row_ptr, agg.offset + 16, delta.counts[a]);
-				}
+					yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+						delta.row_ptr + agg.offset, WideIntFromInt64(delta.values[a]), delta.counts[a]);
 				break;
 			case TdcAggKind::MIN_INT64:
 			case TdcAggKind::MAX_INT64:
 				if (delta.counts[a] != 0)
-				{
-					const int64_t has_val = ReadInt64At(delta.row_ptr, agg.offset + 8);
-					const int64_t current = ReadInt64At(delta.row_ptr, agg.offset);
-					const bool take = (has_val == 0) ||
-						(agg.kind == TdcAggKind::MAX_INT64
-							? (delta.values[a] > current)
-							: (delta.values[a] < current));
-					if (take)
-					{
-						const int64_t one = 1;
-						std::memcpy(delta.row_ptr + agg.offset, &delta.values[a], sizeof(int64_t));
-						std::memcpy(delta.row_ptr + agg.offset + 8, &one, sizeof(int64_t));
-					}
-				}
+					yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
+						delta.row_ptr + agg.offset, delta.values[a], agg.kind == TdcAggKind::MAX_INT64);
 				break;
 			case TdcAggKind::MIN_NUMERIC:
-				if (delta.counts[a] != 0)
-				{
-					int64_t current = ReadInt64At(delta.row_ptr, agg.offset);
-					if (current == INT64_MAX || delta.values[a] < current)
-						std::memcpy(delta.row_ptr + agg.offset, &delta.values[a], sizeof(int64_t));
-				}
-				break;
 			case TdcAggKind::MAX_NUMERIC:
 				if (delta.counts[a] != 0)
-				{
-					int64_t current = ReadInt64At(delta.row_ptr, agg.offset);
-					if (current == INT64_MIN || delta.values[a] > current)
-						std::memcpy(delta.row_ptr + agg.offset, &delta.values[a], sizeof(int64_t));
-				}
+					yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
+						delta.row_ptr + agg.offset, delta.values[a], agg.kind == TdcAggKind::MAX_NUMERIC);
 				break;
 			case TdcAggKind::MIN_INT128:
 			case TdcAggKind::MAX_INT128:
@@ -540,17 +404,12 @@ InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr)
 		const TdcAggregateDesc &agg = layout->aggregates[a];
 		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
 		{
-			std::memset(row_ptr + agg.offset, 0, 16);
+			yaap::core::agg_kernels::Int64MinMaxOps::InitWithFlag(row_ptr + agg.offset);
 		}
-		else if (agg.kind == TdcAggKind::MIN_NUMERIC)
+		else if (agg.kind == TdcAggKind::MIN_NUMERIC || agg.kind == TdcAggKind::MAX_NUMERIC)
 		{
-			const int64_t init_min = INT64_MAX;
-			std::memcpy(row_ptr + agg.offset, &init_min, sizeof(int64_t));
-		}
-		else if (agg.kind == TdcAggKind::MAX_NUMERIC)
-		{
-			const int64_t init_max = INT64_MIN;
-			std::memcpy(row_ptr + agg.offset, &init_max, sizeof(int64_t));
+			yaap::core::agg_kernels::Int64MinMaxOps::InitSentinel(
+				row_ptr + agg.offset, agg.kind == TdcAggKind::MAX_NUMERIC);
 		}
 		else if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
 		{
@@ -636,9 +495,9 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		UpdateStddevSampAgg(row_ptr,
-		                    agg.offset,
-		                    static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
+		yaap::core::agg_kernels::WelfordStddevStateOps::UpdateFinite(
+			row_ptr + agg.offset,
+			static_cast<double>(ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys)));
 		break;
 	case TdcAggKind::MIN_INT64:
 	case TdcAggKind::MAX_INT64:
@@ -646,39 +505,22 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-		const int64_t has_val = ReadInt64At(row_ptr, agg.offset + 8);
-		const int64_t current = ReadInt64At(row_ptr, agg.offset);
-		const bool take = (has_val == 0) ||
-			(agg.kind == TdcAggKind::MAX_INT64 ? (value > current) : (value < current));
-		if (take)
-		{
-			const int64_t one = 1;
-			std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
-			std::memcpy(row_ptr + agg.offset + 8, &one, sizeof(int64_t));
-		}
+		yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
+			row_ptr + agg.offset,
+			ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys),
+			agg.kind == TdcAggKind::MAX_INT64);
 		break;
 	}
 	case TdcAggKind::MIN_NUMERIC:
-	{
-		Assert(agg.src_col_idx < kDataChunkMaxSlots);
-		if (chunk.is_null(agg.src_col_idx, row_idx))
-			break;
-		const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-		const int64_t current = ReadInt64At(row_ptr, agg.offset);
-		if (current == INT64_MAX || value < current)
-			std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
-		break;
-	}
 	case TdcAggKind::MAX_NUMERIC:
 	{
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		const int64_t value = ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-		const int64_t current = ReadInt64At(row_ptr, agg.offset);
-		if (current == INT64_MIN || value > current)
-			std::memcpy(row_ptr + agg.offset, &value, sizeof(int64_t));
+		yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
+			row_ptr + agg.offset,
+			ReadChunkSignedInt64(chunk, agg.src_col_idx, row_idx, agg.input_phys),
+			agg.kind == TdcAggKind::MAX_NUMERIC);
 		break;
 	}
 	case TdcAggKind::MIN_INT128:
@@ -686,8 +528,8 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		UpdateWideMinMaxAgg(
-			row_ptr, agg.offset,
+		yaap::core::agg_kernels::Wide128MinMaxOps::Update(
+			row_ptr + agg.offset,
 			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys),
 			agg.kind == TdcAggKind::MAX_INT128);
 		break;
@@ -754,11 +596,8 @@ UpdateAggregateSpecial(const TdcAggregateDesc &agg,
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
 			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
-			const NumericWideInt v = ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-			const int64_t flag = DecimalSumFlagOf(v);
-			if (flag == 0)
-				AddWide128At(row_ptr, agg.offset, v);
-			AddDecimalSumCountAt(row_ptr, agg.offset + 16, flag == 0 ? 1 : 0, flag);
+			yaap::core::agg_kernels::DecimalSumStateOps::AddValue(
+				row_ptr + agg.offset, ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 			break;
 		}
 		case TdcAggKind::STDDEV_SAMP:
@@ -766,9 +605,8 @@ UpdateAggregateSpecial(const TdcAggregateDesc &agg,
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
 			if (chunk.is_null(agg.src_col_idx, row_idx))
 				break;
-			const NumericWideInt v = ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys);
-			UpdateStddevSampAgg(row_ptr, agg.offset, static_cast<double>(v),
-								yaap::core::IsDecimalSpecial(v));
+			yaap::core::agg_kernels::WelfordStddevStateOps::UpdateDecimal(
+				row_ptr + agg.offset, ReadChunkDecimal(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 			break;
 		}
 		default:
@@ -1714,57 +1552,26 @@ CombineAggregates(const TupleDataLayout *layout,
 				break;
 			case TdcAggKind::SUM_NUMERIC:
 			case TdcAggKind::AVG_NUMERIC:
-				AddWide128At(dst_row, agg.offset, ReadWide128At(src_row, agg.offset));
-				MergeDecimalSumCountAt(dst_row, agg.offset + 16, ReadInt64At(src_row, agg.offset + 16));
+				yaap::core::agg_kernels::DecimalSumStateOps::Combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::STDDEV_SAMP:
-				CombineStddevSampAgg(dst_row, src_row, agg.offset);
+				yaap::core::agg_kernels::WelfordStddevStateOps::Combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::MIN_INT64:
 			case TdcAggKind::MAX_INT64:
-			{
-				const int64_t src_has = ReadInt64At(src_row, agg.offset + 8);
-				if (src_has != 0)
-				{
-					const int64_t src = ReadInt64At(src_row, agg.offset);
-					const int64_t dst_has = ReadInt64At(dst_row, agg.offset + 8);
-					const int64_t dst = ReadInt64At(dst_row, agg.offset);
-					const bool take = (dst_has == 0) ||
-						(agg.kind == TdcAggKind::MAX_INT64 ? (src > dst) : (src < dst));
-					if (take)
-					{
-						const int64_t one = 1;
-						std::memcpy(dst_row + agg.offset, &src, sizeof(int64_t));
-						std::memcpy(dst_row + agg.offset + 8, &one, sizeof(int64_t));
-					}
-				}
+				yaap::core::agg_kernels::Int64MinMaxOps::CombineWithFlag(
+					dst_row + agg.offset, src_row + agg.offset, agg.kind == TdcAggKind::MAX_INT64);
 				break;
-			}
 			case TdcAggKind::MIN_NUMERIC:
-			{
-				const int64_t src = ReadInt64At(src_row, agg.offset);
-				const int64_t dst = ReadInt64At(dst_row, agg.offset);
-				if (src != INT64_MAX && (dst == INT64_MAX || src < dst))
-					std::memcpy(dst_row + agg.offset, &src, sizeof(int64_t));
-				break;
-			}
 			case TdcAggKind::MAX_NUMERIC:
-			{
-				const int64_t src = ReadInt64At(src_row, agg.offset);
-				const int64_t dst = ReadInt64At(dst_row, agg.offset);
-				if (src != INT64_MIN && (dst == INT64_MIN || src > dst))
-					std::memcpy(dst_row + agg.offset, &src, sizeof(int64_t));
+				yaap::core::agg_kernels::Int64MinMaxOps::CombineSentinel(
+					dst_row + agg.offset, src_row + agg.offset, agg.kind == TdcAggKind::MAX_NUMERIC);
 				break;
-			}
 			case TdcAggKind::MIN_INT128:
 			case TdcAggKind::MAX_INT128:
-			{
-				const int64_t src_has = ReadInt64At(src_row, agg.offset + 16);
-				if (src_has != 0)
-					UpdateWideMinMaxAgg(dst_row, agg.offset, ReadWide128At(src_row, agg.offset),
-						agg.kind == TdcAggKind::MAX_INT128);
+				yaap::core::agg_kernels::Wide128MinMaxOps::Combine(
+					dst_row + agg.offset, src_row + agg.offset, agg.kind == TdcAggKind::MAX_INT128);
 				break;
-			}
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			{

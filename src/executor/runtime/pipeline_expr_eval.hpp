@@ -13,31 +13,14 @@ namespace pipeline {
 struct ExprEvalScratchState {
 	static constexpr uint16_t kScratchSlotBase = ::yaap::core::kExprScratchSlotBase;
 	static constexpr uint16_t kScratchSlotCount = ::yaap::core::kExprScratchSlotCount;
-	static_assert(kScratchSlotBase == kDataChunkMaxSlots, "ExprExecutor scratch base must match chunk slot count");
+	static_assert(kScratchSlotBase == kDataChunkMaxSlots,
+				  "ExprExecutor scratch base must match chunk slot count");
 
 	bool initialized = false;
 	MemoryContext scratch_mcxt = nullptr;
 	MemoryContext buf_mcxt = nullptr;
 	yaap::core::ExprProgram local_program;
-
-	uint8_t *scratch_u8[kScratchSlotCount]{};
-	int16_t *scratch_i16[kScratchSlotCount]{};
-	int32_t *scratch_i32[kScratchSlotCount]{};
-	uint32_t *scratch_u32[kScratchSlotCount]{};
-	int64_t *scratch_i64[kScratchSlotCount]{};
-	yaap::core::NumericWideInt *scratch_i128[kScratchSlotCount]{};
-	float *scratch_f32[kScratchSlotCount]{};
-	double *scratch_f64[kScratchSlotCount]{};
-	yaap::core::EvalStringRef *scratch_str[kScratchSlotCount]{};
-	yaap::core::EvalValidityMask *scratch_validity[kScratchSlotCount]{};
-
-	uint64_t scratch_const_mask = 0;
-	uint64_t scratch_validity_dirty_mask = 0;
-	/* Scratch DECIMAL vectors that may hold a special NUMERIC value (bit set):
-	 * all of them until the kernel that writes one promises otherwise. */
-	uint64_t dec_special_mask = ~uint64_t{0};
-	VecConstantSlot scratch_const[kScratchSlotCount]{};
-	yaap::core::MaskFramePool mask_frame_pool;
+	yaap::core::ExprScratchBank bank;
 
 	ExprEvalScratchState() = default;
 	ExprEvalScratchState(const ExprEvalScratchState &) = delete;

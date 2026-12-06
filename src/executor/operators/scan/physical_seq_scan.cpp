@@ -239,11 +239,11 @@ ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &
  */
 static inline bool
 MapColumnToDeformKind(const ColumnSchema &col,
-                      yaap::adapter::postgres::PgDeformKind &out_kind,
+                      yaap::postgres::PgDeformKind &out_kind,
                       uint16_t &out_fixed_len)
 {
-	yaap::adapter::postgres::PgDeformSpec spec{};
-	if (!yaap::adapter::postgres::BuildPgDeformSpec(
+	yaap::postgres::PgDeformSpec spec{};
+	if (!yaap::postgres::BuildPgDeformSpec(
 			col.codec,
 			static_cast<uint32_t>(col.type_oid),
 			col.typlen,
@@ -317,7 +317,7 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 static bool
 MapFilterInputToDeformKind(const FilterInputDesc &input,
                            TupleDesc tupdesc,
-                           yaap::adapter::postgres::PgDeformKind &out_kind,
+                           yaap::postgres::PgDeformKind &out_kind,
                            uint16_t &out_fixed_len)
 {
 	out_fixed_len = 0;
@@ -327,8 +327,8 @@ MapFilterInputToDeformKind(const FilterInputDesc &input,
 	Form_pg_attribute attr = (tupdesc != nullptr && input.attno <= tupdesc->natts)
 		? TupleDescAttr(tupdesc, input.attno - 1)
 		: nullptr;
-	yaap::adapter::postgres::PgDeformSpec spec{};
-	if (!yaap::adapter::postgres::BuildPgDeformSpecFromAttr(
+	yaap::postgres::PgDeformSpec spec{};
+	if (!yaap::postgres::BuildPgDeformSpecFromAttr(
 			attr != nullptr ? static_cast<uint32_t>(attr->atttypid) : 0u,
 			attr != nullptr ? attr->attlen : 0,
 			attr != nullptr ? attr->attbyval : false,
@@ -369,7 +369,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n_proj; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		yaap::adapter::postgres::PgDeformKind kind;
+		yaap::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (col.src_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
 		    !MapColumnToDeformKind(col, kind, fixed_len))
@@ -419,7 +419,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		if (free_slot < 0)
 			return false;
 
-		yaap::adapter::postgres::PgDeformKind kind;
+		yaap::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(fi, tupdesc, kind, fixed_len))
 			return false;
@@ -507,7 +507,7 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		yaap::adapter::postgres::PgDeformKind kind;
+		yaap::postgres::PgDeformKind kind;
 		uint16_t            fixed_len = 0;
 		if (col.src_attno <= 0)
 			return false;
@@ -540,7 +540,7 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 		if (input.attno <= 0)
 			return false;
 
-		yaap::adapter::postgres::PgDeformKind kind;
+		yaap::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(input, tupdesc, kind, fixed_len))
 			return false;

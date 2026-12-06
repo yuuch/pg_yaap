@@ -1,22 +1,87 @@
 #pragma once
 
+#include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 
 extern "C" {
+#include "access/htup.h"
 #include "access/tupdesc.h"
 }
+
+#include <cstdint>
 
 namespace pg_yaap
 {
 
+static constexpr int kMaxDeformTargets = kDataChunkMaxSlots;
+
+struct DeformTarget {
+	int att_index;
+	uint16_t dst_col;
+	yaap::postgres::PgDeformKind decode_kind;
+	uint16_t fixed_byte_len = 0;
+	uint8_t chunk_slot = 0;
+};
+
+struct DeformProgram {
+	int ntargets;
+	int last_att_index;
+	DeformTarget targets[kMaxDeformTargets];
+
+	void reset() { ntargets = 0; last_att_index = -1; }
+
+	void add_target(int att, int dst, yaap::postgres::PgDeformKind k,
+					uint16_t fixed_len = 0, uint8_t chunk_slot = 0)
+	{
+		if (ntargets < kMaxDeformTargets)
+			targets[ntargets++] = {att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot};
+	}
+
+	void finalize()
+	{
+		for (int i = 1; i < ntargets; i++)
+		{
+			DeformTarget key = targets[i];
+			int j = i - 1;
+			while (j >= 0 && targets[j].att_index > key.att_index)
+			{
+				targets[j + 1] = targets[j];
+				j--;
+			}
+			targets[j + 1] = key;
+		}
+		last_att_index = (ntargets > 0) ? targets[ntargets - 1].att_index : -1;
+	}
+};
+
+struct DeformBindings {
+	void *columns_data[kMaxDeformTargets];
+	ValidityMask<DEFAULT_CHUNK_SIZE> *columns_validity[kMaxDeformTargets];
+	int ncolumns;
+	DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk;
+};
+
+typedef void (*JitDeformFunc)(HeapTupleHeader tuphdr,
+							  void **col_data_ptrs,
+							  void **col_validity_ptrs,
+							  uint32 row_idx,
+							  DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk);
+
+typedef void (*JitDeformBatchFunc)(const HeapTupleHeader *tuphdrs,
+								   uint32 n,
+								   void **col_data_ptrs,
+								   void **col_validity_ptrs,
+								   uint32 base_row_idx,
+								   DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk);
+
 void DecodeNumeric64ToSlot(const char *attptr,
-                           int target_prec,
-                           int target_scale,
-                           int64_t *dst_i64);
+						   int target_prec,
+						   int target_scale,
+						   int64_t *dst_i64);
 
 void DecodeNumeric128ToSlot(const char *attptr,
-                            int target_scale,
-                            NumericWideInt *dst_i128);
+							int target_scale,
+							NumericWideInt *dst_i128);
 
 /*
  * Special NUMERIC values in a deformed batch.
@@ -29,8 +94,8 @@ void DecodeNumeric128ToSlot(const char *attptr,
  * vectors of the deformer that ran and the query.
  */
 void ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
-                               const DeformProgram &first,
-                               const DeformProgram &second);
+							   const DeformProgram &first,
+							   const DeformProgram &second);
 void NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgram &program);
 
 class DataChunkDeformer {

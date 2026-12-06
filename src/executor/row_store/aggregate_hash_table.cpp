@@ -1,25 +1,7 @@
 /*
- * pipeline/aggregate_hash_table.cpp
+ * row_store/aggregate_hash_table.cpp
  *
- * Open-addressing hash table over TupleDataCollection. See header for the
- * design contract. Spec: §3.4, §10 step 4 of
- * .sisyphus/plans/3g2-tuple-data-collection-design.md.
- *
- * Probe algorithm:
- *   slot = hash & mask
- *   step = ((hash >> 59) | 1)  # odd, covers power-of-two table
- *   for tries = 0 .. capacity:
- *     entry = entries[slot]
- *     if entry is empty:
- *         claim: write [salt:16 | row_idx:48], return INSERTED
- *     elif entry.salt == our_salt and MatchGroup(our_row, entry.row):
- *         existing match: return EXISTING with entry.row_index
- *     else:
- *         slot = (slot + step) & mask
- *   elog(ERROR, "AHT full")
- *
- * The whole probe is under the mutex in v1 — coarse but trivially correct.
- * Q3+ moves to per-thread local AHTs + merge phase, eliminating the lock.
+ * Open-addressing hash table over flat or segmented TupleDataCollection stores.
  */
 
 #include "row_store/aggregate_hash_table.hpp"

@@ -37,21 +37,32 @@ check_zero_matches() {
 }
 
 check_zero_matches \
-  "src/core/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, or PG_VERSION_NUM" \
+  "src/core/ and src/optimizer/ must not reference PostgreSQL headers, OIDs, Datum, FuncExpr, OpExpr, or PG_VERSION_NUM" \
   "(postgres\.h|pg_yaap_postgres\.h|catalog/pg_|fmgroids\.h|PG_VERSION_NUM|\bOid\b|\bDatum\b|\bFuncExpr\b|\bOpExpr\b)" \
+  --glob '*.{h,hpp,c,cpp}' src/core/ src/optimizer/
+
+check_zero_matches \
+  "src/core/ must not depend on src/optimizer/" \
+  '(optimizer/|logical_operator\.hpp|stats_provider\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' src/core/
 
 check_zero_matches \
-  "PG_VERSION_NUM and fmgroids.h are restricted to src/adapter/postgres/" \
+  "PG_VERSION_NUM and fmgroids.h are restricted to lower src/postgres/ (excluding extension/)" \
   "(PG_VERSION_NUM|fmgroids\.h)" \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/adapter/postgres/**' src/
+  --glob '!src/postgres/**' src/
+
+check_zero_matches \
+  "PG_VERSION_NUM and fmgroids.h are not allowed in src/postgres/extension/" \
+  "(PG_VERSION_NUM|fmgroids\.h)" \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/extension/
 
 check_zero_matches \
   "PG internal heapam/htup/tupmacs/llvmjit/numeric headers must stay within approved allowlist (no new executor sprawl)" \
   "(access/heapam\.h|access/htup_details\.h|access/tupmacs\.h|jit/llvmjit|utils/numeric\.h)" \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/adapter/postgres/**' \
+  --glob '!src/postgres/**' \
   --glob '!src/executor/vector/deform_jit_host.cpp' \
   --glob '!src/executor/vector/data_chunk_deform.cpp' \
   --glob '!src/executor/operators/sink/output_sink.cpp' \
@@ -59,6 +70,12 @@ check_zero_matches \
   --glob '!src/executor/operators/scan/physical_seq_scan.hpp' \
   --glob '!src/executor/operators/scan/physical_seq_scan_read_stream.hpp' \
   src/
+
+check_zero_matches \
+  "PG internal heapam/htup/tupmacs/llvmjit/numeric headers are not allowed in src/postgres/extension/" \
+  "(access/heapam\.h|access/htup_details\.h|access/tupmacs\.h|jit/llvmjit|utils/numeric\.h)" \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/extension/
 
 check_zero_matches \
   "HeapScanDesc internal rs_* fields are restricted to physical_seq_scan*" \
@@ -74,9 +91,17 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
-  "src/adapter/ must not depend on src/executor/" \
-  "\bexecutor/" \
+  "Lower src/postgres/ modules must not depend on src/executor/" \
+  '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|translator|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
-  src/adapter/
+  --glob '!src/postgres/extension/**' \
+  src/postgres/
 
-echo "OK: Engine Core and PostgreSQL Adapter layer boundaries are clean."
+check_zero_matches \
+  "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
+  '(postgres/extension/|#include\s+"(optimizer_registry\.hpp|optimizer_registry\.h|execute\.h|state\.h)")' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/postgres/extension/**' \
+  src/
+
+echo "OK: Core, Executor, and Postgres host layer boundaries are clean."

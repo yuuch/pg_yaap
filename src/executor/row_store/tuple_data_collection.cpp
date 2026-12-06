@@ -1,26 +1,8 @@
 #include "common/dsa_allocation.hpp"
 /*
- * pipeline/tuple_data_collection.cpp
+ * row_store/tuple_data_collection.cpp
  *
- * Implementation of the DSA-resident append-only row buffer. See header
- * for the design contract. Spec: §3.3, §10 step 3 of
- * .sisyphus/plans/3g2-tuple-data-collection-design.md.
- *
- * Concurrency model:
- *   - AppendRow grabs the slock_t, bumps an internal index, releases.
- *     Atomic store on row_count is published AFTER the row is materialized
- *     so concurrent scanners observing row_count see fully-written rows.
- *     (The mutex serializes appenders; the atomic publish is for readers.)
- *   - ClaimScanRow uses fetch_add on scan_cursor and bounds against an
- *     atomic-load snapshot of row_count. No lock on the read path.
- *   - GetRow has no synchronization; caller bounds by row_count snapshot.
- *
- * The slock_t covers the bump (we need atomicity between "decide my index"
- * and "publish row_count >= my_index+1" only insofar as readers need a
- * monotonic row_count; pg_atomic_fetch_add would suffice for the count
- * itself, but the spinlock is cheap at v1 contention levels and gives a
- * single obvious append-side serialization point. Q3+ moves to per-thread
- * local TDCs where this lock disappears entirely.).
+ * Implementation of the DSA-resident append-only row buffer and heap arena.
  */
 
 #include "row_store/tuple_data_collection.hpp"

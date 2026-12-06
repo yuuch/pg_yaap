@@ -1,12 +1,10 @@
 #pragma once
 
 /*
- * pipeline/physical_operator.hpp
+ * runtime/physical_operator.hpp
  *
- * PhysicalOperator IR (M-IR-MIN). DuckDB-faithful unified operator base that
- * fuses Source / Operator / Sink roles via IsSource()/IsSink() flags.
- *
- * Spec: PIPELINE_PORT_PLAN.md §15.4 (P3X-Q1).
+ * Unified PhysicalOperator base class fusing Source / Operator / Sink roles
+ * via IsSource() / IsSink() flags.
  */
 
 #include <memory>
@@ -221,8 +219,8 @@ public:
 	 *   - I am a streaming Operator (single child, neither Sink nor Source):
 	 *     append me to the current pipeline's ops and recurse into my child.
 	 *
-	 * Concrete operators only override this when they need custom dependency
-	 * wiring beyond the standard child-walk (none in M-FRAME-MIN).
+	 * Concrete operators override this when they need custom dependency
+	 * wiring beyond the standard child-walk (e.g. joins, aggregates, CTEs).
 	 *
 	 * Defined out-of-line in physical_operator.cpp because the body needs the
 	 * full MetaPipeline definition.

@@ -28,8 +28,6 @@ extern "C" {
 #include <memory>
 #include <vector>
 
-#include "optimizer_registry.hpp"
-
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/meta_pipeline.hpp"
@@ -357,11 +355,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		Assert(queue != nullptr);
 		Assert(control->magic == PIPELINE_DSM_MAGIC);
 		Assert(control->leader_pid == MyProcPid);
-		OptimizerPlanBundle *opt_bundle =
-			(queryDesc != nullptr && queryDesc->plannedstmt != nullptr)
-				? LookupOptimizerPlanBundle(queryDesc->plannedstmt)
-				: nullptr;
-		const bool force_leader_only = (opt_bundle != nullptr && opt_bundle->requires_leader_only);
+		const bool force_leader_only = state->requires_leader_only;
 		control->num_workers = force_leader_only ? 1 : bgworker_count;
 		Snapshot leader_snapshot = queryDesc != nullptr ? queryDesc->snapshot : nullptr;
 		if (leader_snapshot == nullptr)

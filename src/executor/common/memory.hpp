@@ -86,7 +86,7 @@ private:
 };
 
 /*
- * MemoryContext-aware STL aliases (M-FRAME-MIN A1).
+ * MemoryContext-aware STL aliases.
  *
  * Use these in place of bare std::vector / std::unordered_map / std::make_shared
  * anywhere the container's lifetime is bounded by a per-query MemoryContext.

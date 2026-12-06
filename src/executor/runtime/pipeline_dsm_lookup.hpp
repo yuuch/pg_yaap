@@ -1,28 +1,12 @@
 #pragma once
 
 /*
- * pipeline/pipeline_dsm_lookup.hpp  (M-FRAME-MIN step 3f)
+ * runtime/pipeline_dsm_lookup.hpp
  *
- * Process-local id -> object resolver. Locked by:
- *   docs/PIPELINE_PORT_PLAN.md §15.5
- *   docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5
- *
- * Why this exists:
- *   TaskDescriptor (dsm_task_queue.hpp) carries scheduler-assigned u32 ids
- *   (event_id, pipeline_id) instead of C++ pointers, because DSM is shared
- *   across processes and pointers are NOT portable. Each process therefore
- *   needs a private map from id -> local C++ object. That map is THIS class.
- *
- * Lifetime:
- *   - One PipelineDsmLookup<Pipeline> and one PipelineDsmLookup<Event> per
- *     query, owned by TaskScheduler (3g).
- *   - Lives in the per-query MemoryContext. NOT in DSM. NOT in DSA.
- *   - Leader populates at Schedule() time; workers populate during
- *     pipeline_worker_main setup after locally reconstructing the
- *     PhysicalOperator tree from the serialized PlannedStmt + id manifest.
- *
- * Non-owning: stored T* are owned by the per-query arena (MetaPipeline /
- * scheduler), never freed by this lookup.
+ * Process-local id -> object resolver. TaskDescriptor carries u32 ids
+ * (event_id, pipeline_id) instead of non-portable C++ pointers; each process
+ * resolves ids into local objects via this map in its per-query MemoryContext.
+ * Non-owning: stored T* are owned by MetaPipelineBundle / TaskScheduler.
  */
 
 #include <cstdint>

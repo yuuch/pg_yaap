@@ -1,26 +1,11 @@
 #pragma once
 
 /*
- * pipeline/pipeline_descriptor.hpp
+ * runtime/pipeline_descriptor.hpp
  *
- * Cross-process IR descriptors for a single MetaPipeline bundle, plus the
- * leader-side serialize / worker-side reconstruct entry points.
- *
- * This header ships the POD layout that §8.5.4.2 of
- * `docs/GLOBAL_LOCAL_STATE_DESIGN.md` (HEAD eb7901b022a) locks down, plus the
- * leader-side serialize / worker-side reconstruct entry points used by the
- * MetaPipeline runtime cut-over.
- *
- * Anti-pattern compliance (pipeline/AGENTS.md + core/AGENTS.md):
- *   - No palloc'd pointer is ever stored in any *Body field. Only POD
- *     primitives, Oid, and dsa_pointer. Any pointer that crosses the
- *     leader/worker boundary is a DSA offset.
- *   - All `dsa_allocate` happens leader-side under
- *     `MemoryContextSwitchTo(per-query-mcxt)`.
- *
- * Spec: docs/GLOBAL_LOCAL_STATE_DESIGN.md §8.5.4.2 (POD layout, L1079-1162),
- * §8.5.4.3 (leader serialize, L1163-1250), §8.5.4.4 (worker reconstruct,
- * L1251-1299), §8.5.4.5 (lazy GlobalSinkState, L1300-1345).
+ * Cross-process POD IR descriptors for a MetaPipeline bundle plus leader
+ * serialization and worker reconstruction entry points. No palloc'd pointer
+ * may appear in any *Body field; cross-process handles use dsa_pointer.
  */
 
 extern "C" {
@@ -36,7 +21,7 @@ extern "C" {
 #include <memory>  // IWYU pragma: keep
 #include <type_traits>
 
-#include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "expression/expr_executor.hpp"
 #include "row_store/tuple_data_layout.hpp"
@@ -46,9 +31,7 @@ namespace pg_yaap {
 
 /*
  * Forward declarations only -- pipeline_descriptor.hpp must not pull in the
- * full operator/pipeline headers. That keeps the descriptor IR a leaf of the
- * include graph and avoids circular dependencies once 3g.2-final wires
- * physical_*.hpp to call StoreSharedPayloadOnDescriptor() on themselves.
+ * full operator/pipeline headers so it remains a leaf of the include graph.
  */
 namespace pipeline {
 
@@ -78,27 +61,12 @@ enum class OpKind : uint8_t {
 	WINDOW = 13,
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 Schema descriptor (POD with FAM).
- *
- * `columns` is a flexible-array trailer; total dsa_allocate size =
- *   offsetof(SchemaDescriptor, columns) + n_columns * sizeof(ColumnSchema).
- *
- * 3g.2-final Step 7 contract additions (descriptor-driven SeqScan projection):
- *   - `src_attno` is the 1-based heap attno that PhysicalSeqScan reads via
- *     heap_getattr(tuple, src_attno, tupdesc, &isnull). It is meaningful
- *     ONLY for SeqScan output_schema. For HashAgg / Order / Output schemas
- *     the translator MUST set src_attno = 0 and consumers MUST NOT read it.
- *   - `chunk_slot` is the per-storage-type DataChunk column index in
- *     [0, 16). DataChunk has int32_columns[16], int64_columns[16],
- *     double_columns[16], string_columns[16], nulls[16] (see
- *     core/data_chunk.hpp lines 66-69). Two columns of different storage
- *     kinds may legitimately share the same chunk_slot (one in int32,
- *     another in int64). Translator owns the assignment.
- *   - `decode_kind` selects how SeqScan converts a heap Datum to the
- *     scaled DataChunk slot. CHAR -> int32; NUMERIC(15,2) -> scaled int64
- *     via DirectFunctionCall; DATE -> int32 (DateADT is int32); etc.
- * ------------------------------------------------------------------------- */
+/*
+ * Schema descriptor (POD with flexible array trailer):
+ *   - `src_attno`: 1-based heap attno for PhysicalSeqScan (0 otherwise).
+ *   - `chunk_slot`: per-bank DataChunk slot [0, kDataChunkMaxSlots).
+ *   - `storage_phys` & `codec`: storage bank and PostgreSQL edge codec.
+ */
 enum ColumnSchemaFlags : uint8_t {
 	kColumnSchemaFlagNone           = 0,
 	kColumnSchemaFlagDecimal        = 1 << 0,
@@ -115,7 +83,7 @@ struct ColumnSchema {
 	yaap::core::PhysicalType    storage_phys; /* canonical PhysicalType storage bank */
 	uint8_t                     schema_flags; /* ColumnSchemaFlags */
 	yaap::core::LogicalType     logical_type{};
-	yaap::adapter::postgres::PgColumnCodecSpec codec{};
+	yaap::postgres::PgColumnCodecSpec codec{};
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
@@ -527,11 +495,10 @@ struct HashJoinSharedPayload {
 	uint32_t    hash_table_capacity;
 	uint8_t     radix_bits;
 	bool        combined;
-	bool        build_rows_shared_local;
 	bool        build_rows_use_keys;
 	bool        finalized;
 	bool        partition_probe_mode;
-	uint8_t     _pad0[2];
+	uint8_t     _pad0[3];
 	pg_atomic_uint32 release_state;       /* 0=live, 1=releasing, 2=released */
 	pg_atomic_uint32 build_has_null_key;
 	pg_atomic_uint32 combine_prepare_state; /* 0=pending, 1=preparing, 2=ready */
@@ -541,8 +508,6 @@ struct HashJoinSharedPayload {
 	dsa_pointer local_build_registry_dp; /* HashJoinLocalBuildRegistryEntry[local_state_slot_count] */
 	dsa_pointer build_keys_dp;           /* global build-side key row store */
 	dsa_pointer build_rows_dp;           /* future global build-side row store */
-	dsa_pointer build_row_slots_dp;      /* uint32_t[combined_row_count] -> registry slot */
-	dsa_pointer build_row_local_idxs_dp; /* uint32_t[combined_row_count] -> row index within slot-local payload TDC */
 	dsa_pointer hash_table_dp;           /* uint32_t[hash_table_capacity] bucket heads */
 	dsa_pointer hash_buckets_dp;         /* uint32_t[build_rows.row_count] cached bucket indices */
 	dsa_pointer hash_links_dp;           /* uint32_t[build_rows.row_count] next indices */
@@ -552,10 +517,8 @@ struct HashJoinSharedPayload {
 	uint32_t    partition_shift;
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 finalize_partitions_done;
-	/* Immutable segmented build representation, installed after hash finalize. */
+	/* Immutable segmented build representation installed via direct_segmented_build. */
 	dsa_pointer segment_arena_dp;
-	dsa_pointer build_key_segment_desc_dp;
-	dsa_pointer build_row_segment_desc_dp;
 	dsa_pointer build_key_refs_dp;
 	dsa_pointer build_row_refs_dp;
 	uint32_t    segmented_row_count;
@@ -607,15 +570,9 @@ struct OutputSharedPayload {
 	LWLock write_lock;
 };
 
-/*
- * 3g.2-final step 5 removes the Q1-specific payload aliases entirely. Shared
- * row storage is now described by TupleDataLayout and materialized either as a
- * TupleDataCollection (Order) or an AggregateHashTable over a TDC (HashAgg).
- */
+/* Shared row storage descriptors use TupleDataLayout + TupleDataCollection/AggregateHashTable. */
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 L1133 Aggregate function descriptor (POD per-agg).
- * ------------------------------------------------------------------------- */
+/* Aggregate function descriptor (POD per aggregate). */
 struct AggFuncDesc {
 	Oid      agg_oid;
 	Oid      transtype;
@@ -829,26 +786,12 @@ struct PipelineDescriptor {
 	uint32_t           _pad;
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.5 Helper API for lazy GlobalSinkState publication.
- *
- * Each PhysicalOperator instance carries a raw `OpDescriptor *desc_` field
- * (added in 3g.2-final when ctors are wired), populated when the worker
- * placement-news the operator in §8.5.4.4 L1264. These two helpers translate
- * between that pointer and the descriptor's `global_sink_state` slot.
- *
- * 3g.2-prep ships declarations only; bodies land in 3g.2-final next to the
- * GetGlobalSinkState/GetGlobalSourceState factories that call them.
- * ------------------------------------------------------------------------- */
+/* Lazy GlobalSinkState publication helpers using `OpDescriptor *desc_`. */
 void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
 dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
 void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
 
-/*
- * Step 5 contract delta: HashAggregate / Order descriptor bodies now publish
- * serialized TupleDataLayout PODs so workers reconstruct the exact row codec
- * the leader derived from the real PostgreSQL plan tree.
- */
+/* Serialize a TupleDataLayout POD into DSA for worker reconstruction. */
 dsa_pointer     SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa);
 
 /* -------------------------------------------------------------------------

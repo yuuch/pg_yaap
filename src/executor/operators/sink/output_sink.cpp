@@ -21,7 +21,7 @@ extern "C" {
 
 #include <vector>
 
-#include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/dsa_allocation.hpp"
 #include "functions/kernels/kernel_common.hpp"
@@ -86,12 +86,12 @@ ResolveRowValueLocation(const TupleDataLayout *layout,
 	return false;
 }
 
-static yaap::adapter::postgres::PgColumnCodecSpec
+static yaap::postgres::PgColumnCodecSpec
 ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 {
-	using yaap::adapter::postgres::ClassifyPgTypeOidCodec;
-	using yaap::adapter::postgres::PgCodecKind;
-	using yaap::adapter::postgres::PgColumnCodecSpec;
+	using yaap::postgres::ClassifyPgTypeOidCodec;
+	using yaap::postgres::PgCodecKind;
+	using yaap::postgres::PgColumnCodecSpec;
 	using yaap::core::PhysicalType;
 
 	PgColumnCodecSpec spec = col.codec;
@@ -144,13 +144,13 @@ ResolveOutputCodecSpec(const ColumnSchema &col, Form_pg_attribute attr)
 
 static Datum
 EncodeColumnFromRow(const ColumnSchema &col,
-	                const yaap::adapter::postgres::PgColumnCodecSpec &spec,
+	                const yaap::postgres::PgColumnCodecSpec &spec,
 	                const TupleDataLayout *layout,
 	                const TupleDataCollection *tdc,
 	                const uint8_t *row_ptr)
 {
-	using yaap::adapter::postgres::PgCodecKind;
-	using yaap::adapter::postgres::PgEdgeCodec;
+	using yaap::postgres::PgCodecKind;
+	using yaap::postgres::PgEdgeCodec;
 	using yaap::core::PhysicalType;
 
 	const TdcColumnDesc *layout_col = nullptr;
@@ -1374,7 +1374,7 @@ OutputSink::EmitGlobalTdcToDest(ExecCtx &ctx)
 	if (tupdesc_ == nullptr)
 		elog(ERROR, "pg_yaap: output tupdesc is null");
 	const uint16_t emit_natts = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
-	std::vector<yaap::adapter::postgres::PgColumnCodecSpec> out_specs(emit_natts);
+	std::vector<yaap::postgres::PgColumnCodecSpec> out_specs(emit_natts);
 	for (uint16_t c = 0; c < emit_natts; ++c)
 		out_specs[c] = ResolveOutputCodecSpec(schema->columns[c], TupleDescAttr(tupdesc_, c));
 

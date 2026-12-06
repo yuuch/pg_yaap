@@ -19,7 +19,7 @@ extern bool pg_yaap_trace_hooks;
 #include <cstdio>
 #include <cstring>
 
-#include "adapter/postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"

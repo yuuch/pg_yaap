@@ -161,18 +161,6 @@ LinkPrecomputedJoinHashes(HashJoinSharedPayload *payload,
 }
 
 static void
-EnsureBuildRowMappingCapacity(ExecCtx &ctx,
-                              HashJoinSharedPayload *payload,
-                              uint32_t target_rows)
-{
-	size_t bytes = static_cast<size_t>(std::max(1u, target_rows)) * sizeof(uint32_t);
-	if (!DsaPointerIsValid(payload->build_row_slots_dp))
-		payload->build_row_slots_dp = YaapDsaAllocate(ctx.dsa, bytes);
-	if (!DsaPointerIsValid(payload->build_row_local_idxs_dp))
-		payload->build_row_local_idxs_dp = YaapDsaAllocate(ctx.dsa, bytes);
-}
-
-static void
 EnsureEmptyJoinGlobalCapacity(ExecCtx &ctx,
                               const TupleDataLayout *layout,
                               dsa_pointer layout_dp,
@@ -266,7 +254,7 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 			static_cast<uint32_t>(total_key_heap));
 		if (payload->build_rows_use_keys)
 			payload->build_rows_dp = payload->build_keys_dp;
-		if (!payload->build_rows_shared_local && !payload->build_rows_use_keys)
+		else
 		{
 			EnsureEmptyJoinGlobalCapacity(ctx,
 				global.build_layout,
@@ -274,10 +262,6 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 				&payload->build_rows_dp,
 				static_cast<uint32_t>(total_rows),
 				static_cast<uint32_t>(total_row_heap));
-		}
-		else if (payload->build_rows_shared_local)
-		{
-			EnsureBuildRowMappingCapacity(ctx, payload, static_cast<uint32_t>(total_rows));
 		}
 		if (static_cast<uint32_t>(total_rows) > 0)
 		{
@@ -321,7 +305,7 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 
 	global.build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
 	global.build_rows = ResolveTdc(ctx.dsa, payload->build_rows_dp);
-	if (global.build_keys == nullptr || (!payload->build_rows_shared_local && global.build_rows == nullptr))
+	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join combine global TDC missing after prepare");
 }
 
@@ -437,54 +421,6 @@ ExecuteHashJoinCombine(ExecCtx &ctx,
 	return SinkCombineResultType::FINISHED;
 }
 
-SinkCombineResultType
-ExecuteHashJoinSharedPayloadCombine(ExecCtx &ctx,
-                                    HashJoinGlobalSinkState &global,
-                                    HashJoinLocalSinkState &local)
-{
-	if (local.build_keys == nullptr || local.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join shared-payload combine local build rows missing");
-
-	PrepareHashJoinCombine(ctx, global);
-
-	HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-	if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: hash join shared-payload combine registry slot missing");
-	HashJoinLocalBuildRegistryEntry &entry = registry[ExecutionTaskSlot(ctx)];
-
-	CopyLocalTdcIntoGlobal(global.build_key_layout,
-		local.build_keys,
-		global.build_keys,
-		entry.global_row_offset,
-		entry.global_key_heap_offset);
-	PrecomputeJoinHashes(global.build_key_layout,
-		local.build_keys,
-		global.payload,
-		ctx.dsa,
-		entry.global_row_offset,
-		entry.row_count);
-	LinkPrecomputedJoinHashes(global.payload,
-		ctx.dsa,
-		entry.global_row_offset,
-		entry.row_count);
-
-	auto *slots = DsaPointerIsValid(global.payload->build_row_slots_dp)
-		? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->build_row_slots_dp))
-		: nullptr;
-	auto *local_idxs = DsaPointerIsValid(global.payload->build_row_local_idxs_dp)
-		? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->build_row_local_idxs_dp))
-		: nullptr;
-	if (slots == nullptr || local_idxs == nullptr)
-		elog(ERROR, "pg_yaap: hash join shared-payload combine mapping arrays missing");
-	for (uint32_t row_idx = 0; row_idx < entry.row_count; ++row_idx)
-	{
-		const uint32_t global_row_idx = entry.global_row_offset + row_idx;
-		slots[global_row_idx] = ExecutionTaskSlot(ctx);
-		local_idxs[global_row_idx] = row_idx;
-	}
-	return SinkCombineResultType::FINISHED;
-}
-
 void
 PublishHashJoinCombinedRows(HashJoinGlobalSinkState &global)
 {
@@ -496,12 +432,12 @@ PublishHashJoinCombinedRows(HashJoinGlobalSinkState &global)
 	global.build_rows = global.payload->build_rows_use_keys
 		? global.build_keys
 		: ResolveTdc(global.dsa, global.payload->build_rows_dp);
-	if (global.build_keys == nullptr || (!global.payload->build_rows_shared_local && global.build_rows == nullptr))
+	if (global.build_keys == nullptr || global.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join finalize missing combined global TDC");
 
 	pg_atomic_write_u32(&global.build_keys->row_count, global.payload->combined_row_count);
 	pg_atomic_write_u32(&global.build_keys->heap_used, global.payload->combined_key_heap_used);
-	if (!global.payload->build_rows_shared_local && !global.payload->build_rows_use_keys)
+	if (!global.payload->build_rows_use_keys)
 	{
 		pg_atomic_write_u32(&global.build_rows->row_count, global.payload->combined_row_count);
 		pg_atomic_write_u32(&global.build_rows->heap_used, global.payload->combined_row_heap_used);

@@ -14,7 +14,7 @@ extern "C" {
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/yaap_jit_provider.h"
 
-#include "adapter/postgres/types/pg_numeric_layout.h"
+#include "postgres/types/pg_numeric_layout.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,7 +32,7 @@ namespace pg_yaap {
 
 namespace {
 
-using yaap::adapter::postgres::PgDeformKind;
+using yaap::postgres::PgDeformKind;
 
 static_assert(static_cast<uint8_t>(PgDeformKind::kInt16) == YAAP_JIT_DECODE_INT16);
 static_assert(static_cast<uint8_t>(PgDeformKind::kInt32) == YAAP_JIT_DECODE_INT32);
@@ -580,15 +580,15 @@ build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
 		const Form_pg_attribute tatt = TupleDescAttr(desc, t.att_index);
 		/* Domain columns carry atttypmod = -1; decode at the base typmod. */
 		const int32_t typmod =
-			yaap::adapter::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
+			yaap::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
 		key.targets.push_back(YaapJitTargetMeta{
 			static_cast<int16_t>(t.att_index),
 			t.dst_col,
 			static_cast<uint8_t>(t.decode_kind),
 			0,
 			t.fixed_byte_len,
-			static_cast<int32_t>(yaap::adapter::postgres::PgGetNumericPrecisionFromTypmod(typmod)),
-			static_cast<int32_t>(yaap::adapter::postgres::PgGetNumericScaleFromTypmod(typmod))
+			static_cast<int32_t>(yaap::postgres::PgGetNumericPrecisionFromTypmod(typmod)),
+			static_cast<int32_t>(yaap::postgres::PgGetNumericScaleFromTypmod(typmod))
 		});
 	}
 	return key;
