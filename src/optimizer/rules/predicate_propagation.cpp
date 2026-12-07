@@ -17,6 +17,10 @@ bool CanPropagateNativeEquality(const BoundFunctionExpression* fn) {
     if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
         return false;
     }
+    if (fn->children[0]->return_type.TrimsTrailingSpaces() !=
+        fn->children[1]->return_type.TrimsTrailingSpaces()) {
+        return false;
+    }
     for (const auto& ch : fn->children) {
         const auto& t = ch->return_type;
         if (t.IsStringLike() && !t.SupportsByteHashEq()) {
@@ -521,7 +525,8 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
                 ? type_it->second
                 : cls.constant->return_type;
             if ((col_type.IsStringLike() && !col_type.SupportsByteHashEq()) ||
-                (cls.constant->return_type.IsStringLike() && !cls.constant->return_type.SupportsByteHashEq())) {
+                (cls.constant->return_type.IsStringLike() && !cls.constant->return_type.SupportsByteHashEq()) ||
+                col_type.TrimsTrailingSpaces() != cls.constant->return_type.TrimsTrailingSpaces()) {
                 continue;
             }
             auto column = std::make_unique<BoundColumnRefExpression>(
@@ -579,7 +584,8 @@ std::vector<std::unique_ptr<Expression>> PredicatePropagation::BuildPropagatedEq
                 const auto left_type = left_type_it != cls.column_types.end() ? left_type_it->second : fallback_type;
                 const auto right_type = right_type_it != cls.column_types.end() ? right_type_it->second : fallback_type;
                 if ((left_type.IsStringLike() && !left_type.SupportsByteHashEq()) ||
-                    (right_type.IsStringLike() && !right_type.SupportsByteHashEq())) {
+                    (right_type.IsStringLike() && !right_type.SupportsByteHashEq()) ||
+                    left_type.TrimsTrailingSpaces() != right_type.TrimsTrailingSpaces()) {
                     continue;
                 }
                 auto left = std::make_unique<BoundColumnRefExpression>(
