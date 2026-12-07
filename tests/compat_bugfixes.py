@@ -1188,6 +1188,41 @@ INSERT INTO t_coll_r VALUES
     )
 
 
+def test_bug20():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE t_time_ext (id int, tm time, ts timestamp);
+INSERT INTO t_time_ext VALUES
+  (1, '08:00:00', '2024-01-01 08:00:00'),
+  (2, '23:59:59.123456', '2024-06-15 23:59:59.123456'),
+  (3, '00:00:00.000001', '2024-06-15 00:00:00.000001'),
+  (4, NULL, NULL);
+""")
+    assert_parity(
+        'bug20_extract_time_all_units_precision',
+        'SELECT id, '
+        '  EXTRACT(hour FROM tm), '
+        '  EXTRACT(minute FROM tm), '
+        '  EXTRACT(second FROM tm), '
+        '  EXTRACT(milliseconds FROM tm), '
+        '  EXTRACT(microseconds FROM tm), '
+        '  EXTRACT(epoch FROM tm) '
+        'FROM t_time_ext ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug20_extract_abbreviations_time_and_timestamp',
+        'SELECT id, '
+        '  EXTRACT(s FROM tm), EXTRACT(sec FROM tm), EXTRACT(secs FROM tm), '
+        '  EXTRACT(ms FROM tm), EXTRACT(msec FROM tm), EXTRACT(msecs FROM tm), '
+        '  EXTRACT(msecond FROM tm), EXTRACT(mseconds FROM tm), '
+        '  EXTRACT(s FROM ts), EXTRACT(sec FROM ts), EXTRACT(secs FROM ts), '
+        '  EXTRACT(ms FROM ts), EXTRACT(msec FROM ts), ROUND(EXTRACT(j FROM ts), 18) '
+        'FROM t_time_ext WHERE id <= 3 ORDER BY id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1210,6 +1245,7 @@ def main():
         test_bug17()
         test_bug18()
         test_bug19()
+        test_bug20()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

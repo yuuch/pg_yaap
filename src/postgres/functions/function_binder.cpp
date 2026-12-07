@@ -496,9 +496,10 @@ ExtractHostResultTypmod(uint32_t func_oid,
 		if (!unit->IsNull())
 		{
 			const std::string u = ToLowerAscii(unit->Text());
-			scale = (u == "julian") ? 18
-				: ((u == "second" || u == "seconds" || u == "epoch") ? 6
-				   : ((u == "millisecond" || u == "milliseconds") ? 3 : 0));
+			scale = (u == "julian" || u == "j") ? 18
+				: ((u == "second" || u == "seconds" || u == "s" || u == "sec" || u == "secs" || u == "epoch") ? 6
+				   : ((u == "millisecond" || u == "milliseconds" || u == "ms" || u == "msec" || u == "msecs" ||
+					   u == "msecond" || u == "mseconds") ? 3 : 0));
 		}
 	}
 	return PgMakeNumericTypmod(38, scale);
@@ -867,6 +868,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		 * other unit and for any unit of a date -- and as numeric +/-Infinity for
 		 * the monotonic units of an infinite input; the wide NUMERIC with that
 		 * scale carries both. */
+		case F_EXTRACT_TEXT_TIME:
 		case F_EXTRACT_TEXT_TIMESTAMPTZ:
 		case F_EXTRACT_TEXT_TIMETZ:
 		case F_EXTRACT_TEXT_INTERVAL:
