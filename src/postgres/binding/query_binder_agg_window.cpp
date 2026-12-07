@@ -256,6 +256,18 @@ ExpandQueryGroupingSets(::Query *pg_query)
 		}
 		cur = std::move(next);
 	}
+	if (pg_query->groupDistinct)
+	{
+		std::set<std::set<Index>> seen;
+		std::vector<std::set<Index>> deduped;
+		deduped.reserve(cur.size());
+		for (auto &gs : cur)
+		{
+			if (seen.insert(gs).second)
+				deduped.push_back(std::move(gs));
+		}
+		cur = std::move(deduped);
+	}
 	return cur;
 }
 

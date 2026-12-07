@@ -1482,6 +1482,50 @@ def test_bug26():
     )
 
 
+def test_bug27():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w12_gs (a int, b int, c int, v int);
+CREATE TABLE w12_gs_empty (a int, b int, v int);
+INSERT INTO w12_gs VALUES
+  (1, 10, 100, 1),
+  (1, 10, 200, 2),
+  (1, 20, 100, 3),
+  (2, 10, 100, 4),
+  (2, NULL, 200, 5),
+  (NULL, 10, 100, 6);
+ANALYZE w12_gs;
+ANALYZE w12_gs_empty;
+""")
+    assert_parity(
+        'bug27_group_by_distinct_grouping_sets',
+        'SELECT a, COUNT(*), SUM(v) FROM w12_gs GROUP BY DISTINCT GROUPING SETS ((a), (a), ()) ORDER BY a NULLS LAST, 2, 3;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug27_group_by_distinct_double_rollup',
+        'SELECT a, b, c, SUM(v) FROM w12_gs GROUP BY DISTINCT ROLLUP(a, b), ROLLUP(a, c) '
+        'ORDER BY a NULLS LAST, b NULLS LAST, c NULLS LAST, 4;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug27_group_by_distinct_cube_rollup',
+        'SELECT a, b, SUM(v) FROM w12_gs GROUP BY DISTINCT CUBE(a, b), ROLLUP(a, b) '
+        'ORDER BY a NULLS LAST, b NULLS LAST, 3;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug27_group_by_all_grouping_sets_preserves_dups',
+        'SELECT a, COUNT(*), SUM(v) FROM w12_gs GROUP BY ALL GROUPING SETS ((a), (a), ()) ORDER BY a NULLS LAST, 2, 3;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug27_group_by_distinct_empty_table_grand_total',
+        'SELECT COUNT(*) FROM w12_gs_empty GROUP BY DISTINCT GROUPING SETS ((), ());',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1511,6 +1555,7 @@ def main():
         test_bug24()
         test_bug25()
         test_bug26()
+        test_bug27()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
