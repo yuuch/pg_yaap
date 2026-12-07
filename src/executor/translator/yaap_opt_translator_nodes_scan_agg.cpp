@@ -2358,6 +2358,12 @@ MapWindowFuncKind(const std::string &name, pg_yaap::pipeline::WindowFuncKind &ou
 	if (name == "avg") { out_kind = pg_yaap::pipeline::WindowFuncKind::AVG; return true; }
 	if (name == "min") { out_kind = pg_yaap::pipeline::WindowFuncKind::MIN; return true; }
 	if (name == "max") { out_kind = pg_yaap::pipeline::WindowFuncKind::MAX; return true; }
+	if (name == "first_value") { out_kind = pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE; return true; }
+	if (name == "last_value") { out_kind = pg_yaap::pipeline::WindowFuncKind::LAST_VALUE; return true; }
+	if (name == "nth_value") { out_kind = pg_yaap::pipeline::WindowFuncKind::NTH_VALUE; return true; }
+	if (name == "ntile") { out_kind = pg_yaap::pipeline::WindowFuncKind::NTILE; return true; }
+	if (name == "percent_rank") { out_kind = pg_yaap::pipeline::WindowFuncKind::PERCENT_RANK; return true; }
+	if (name == "cume_dist") { out_kind = pg_yaap::pipeline::WindowFuncKind::CUME_DIST; return true; }
 	return false;
 }
 
@@ -2566,8 +2572,10 @@ TranslateWindowNode(const PhysicalWindow &window,
 		}
 		pg_yaap::pipeline::WindowFuncDesc desc{};
 		desc.kind = kind;
+		desc.frame_exclude = pg_yaap::pipeline::WindowFrameExcludeDesc::NO_OTHERS;
 		desc.arg_col_idx = UINT16_MAX;
 		desc.default_col_idx = UINT16_MAX;
+		desc.arg2_col_idx = UINT16_MAX;
 		desc.filter_col_idx = UINT16_MAX;
 		desc.lag_offset = 1;
 		if (!order_key_descs.empty() && order_key_descs[0].col_idx < effective_schema.size())
@@ -2587,6 +2595,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 			desc.frame_mode = static_cast<pg_yaap::pipeline::WindowFrameModeDesc>(we.frame_mode);
 			desc.frame_start = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_start);
 			desc.frame_end = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_end);
+			desc.frame_exclude = static_cast<pg_yaap::pipeline::WindowFrameExcludeDesc>(we.frame_exclude);
 			desc.start_offset = we.start_offset;
 			desc.end_offset = we.end_offset;
 			desc.start_range_offset = we.start_range_offset;
@@ -2609,6 +2618,20 @@ TranslateWindowNode(const PhysicalWindow &window,
 					if (!ensure_expr_in_layout(we.args[2], desc.default_col_idx))
 						return false;
 				}
+			}
+			else if (kind == pg_yaap::pipeline::WindowFuncKind::NTH_VALUE)
+			{
+				if (we.args.size() < 2 ||
+					!ensure_expr_in_layout(we.args[0], desc.arg_col_idx) ||
+					!ensure_expr_in_layout(we.args[1], desc.arg2_col_idx))
+					return false;
+			}
+			else if (kind == pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::LAST_VALUE ||
+					 kind == pg_yaap::pipeline::WindowFuncKind::NTILE)
+			{
+				if (we.args.empty() || !ensure_expr_in_layout(we.args[0], desc.arg_col_idx))
+					return false;
 			}
 			else if (kind == pg_yaap::pipeline::WindowFuncKind::SUM ||
 					 kind == pg_yaap::pipeline::WindowFuncKind::COUNT ||
@@ -2652,6 +2675,17 @@ TranslateWindowNode(const PhysicalWindow &window,
 			kind == pg_yaap::pipeline::WindowFuncKind::COUNT)
 		{
 			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Bigint(), reg, out_slot, 0, out_cs))
+				return false;
+		}
+		else if (kind == pg_yaap::pipeline::WindowFuncKind::NTILE)
+		{
+			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Integer(), reg, out_slot, 0, out_cs))
+				return false;
+		}
+		else if (kind == pg_yaap::pipeline::WindowFuncKind::PERCENT_RANK ||
+				 kind == pg_yaap::pipeline::WindowFuncKind::CUME_DIST)
+		{
+			if (!MapLogicalTypeToColumnSchema(yaap::core::LogicalType::Double(), reg, out_slot, 0, out_cs))
 				return false;
 		}
 		else if (kind == pg_yaap::pipeline::WindowFuncKind::AVG)

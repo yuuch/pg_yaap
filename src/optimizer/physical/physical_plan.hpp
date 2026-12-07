@@ -183,6 +183,7 @@ struct PhysicalWindowExpr {
     WindowFrameMode frame_mode = WindowFrameMode::RANGE;
     WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
     WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+    WindowFrameExclude frame_exclude = WindowFrameExclude::NO_OTHERS;
     int64_t start_offset = 0;
     int64_t end_offset = 0;
     WindowRangeOffset start_range_offset{};

@@ -982,13 +982,56 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 							return Reject("LAG/LEAD default expression type/scale must match value expression");
 					}
 				}
+				if ((we.kind == yaap::WindowFunctionKind::FIRST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::LAST_VALUE) &&
+					(we.args.size() != 1 || we.args[0] == nullptr))
+					return Reject("FIRST_VALUE/LAST_VALUE requires one non-null argument");
+				if (we.kind == yaap::WindowFunctionKind::NTH_VALUE &&
+					(we.args.size() != 2 || we.args[0] == nullptr || we.args[1] == nullptr ||
+					 !we.args[1]->return_type.IsIntegral()))
+					return Reject("NTH_VALUE requires (expr, integral_expr) arguments");
+				if (we.kind == yaap::WindowFunctionKind::NTILE &&
+					(we.args.size() != 1 || we.args[0] == nullptr ||
+					 !we.args[0]->return_type.IsIntegral()))
+					return Reject("NTILE requires one integral argument");
+				if ((we.kind == yaap::WindowFunctionKind::PERCENT_RANK ||
+					 we.kind == yaap::WindowFunctionKind::CUME_DIST) &&
+					!we.args.empty())
+					return Reject("PERCENT_RANK/CUME_DIST takes zero arguments");
+				if (we.frame_mode == yaap::WindowFrameMode::GROUPS)
+				{
+					if (w.orders.empty())
+						return Reject("GROUPS window frame requires ORDER BY");
+					if ((we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.start_offset < 0)
+						return Reject("GROUPS start offset cannot be negative");
+					if ((we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.end_offset < 0)
+						return Reject("GROUPS end offset cannot be negative");
+				}
+				if (we.frame_mode == yaap::WindowFrameMode::ROWS)
+				{
+					if ((we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.start_offset < 0)
+						return Reject("ROWS start offset cannot be negative");
+					if ((we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.end_offset < 0)
+						return Reject("ROWS end offset cannot be negative");
+				}
 				if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
 					(we.kind == yaap::WindowFunctionKind::SUM ||
 					 we.kind == yaap::WindowFunctionKind::COUNT ||
 					 we.kind == yaap::WindowFunctionKind::COUNT_STAR ||
 					 we.kind == yaap::WindowFunctionKind::AVG ||
 					 we.kind == yaap::WindowFunctionKind::MIN ||
-					 we.kind == yaap::WindowFunctionKind::MAX))
+					 we.kind == yaap::WindowFunctionKind::MAX ||
+					 we.kind == yaap::WindowFunctionKind::FIRST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::LAST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::NTH_VALUE))
 				{
 					const bool has_start_off =
 						we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||

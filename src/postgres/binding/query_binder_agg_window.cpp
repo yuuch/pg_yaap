@@ -483,42 +483,24 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 {
 	if (!offset_node)
 		return false;
-	for (;;)
-	{
-		if (IsA(offset_node, RelabelType))
-		{
-			offset_node = reinterpret_cast<::Node *>(reinterpret_cast<RelabelType *>(offset_node)->arg);
-			continue;
-		}
-		if (IsA(offset_node, CoerceViaIO))
-		{
-			offset_node = reinterpret_cast<::Node *>(reinterpret_cast<CoerceViaIO *>(offset_node)->arg);
-			continue;
-		}
-		if (IsA(offset_node, FuncExpr))
-		{
-			auto *fe = reinterpret_cast<FuncExpr *>(offset_node);
-			if (list_length(fe->args) == 1 &&
-				(fe->funcresulttype == INT2OID || fe->funcresulttype == INT4OID || fe->funcresulttype == INT8OID))
-			{
-				offset_node = static_cast<::Node *>(linitial(fe->args));
-				continue;
-			}
-		}
-		break;
-	}
-	if (!IsA(offset_node, Const))
+	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	if (folded == nullptr || !IsA(folded, Const))
 		return false;
-	auto *c = reinterpret_cast<Const *>(offset_node);
+	auto *c = reinterpret_cast<Const *>(folded);
 	if (c->constisnull)
 		return false;
+	int64_t v = 0;
 	switch (c->consttype)
 	{
-		case INT2OID: out_val = DatumGetInt16(c->constvalue); return true;
-		case INT4OID: out_val = DatumGetInt32(c->constvalue); return true;
-		case INT8OID: out_val = DatumGetInt64(c->constvalue); return true;
+		case INT2OID: v = DatumGetInt16(c->constvalue); break;
+		case INT4OID: v = DatumGetInt32(c->constvalue); break;
+		case INT8OID: v = DatumGetInt64(c->constvalue); break;
 		default:      return false;
 	}
+	if (v < 0)
+		return false;
+	out_val = v;
+	return true;
 }
 
 bool
@@ -716,10 +698,18 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 			}
 			return pg_bound_ret;
 		}
+		case yaap::WindowFunctionKind::NTILE:
+			return LogicalType::Integer();
+		case yaap::WindowFunctionKind::PERCENT_RANK:
+		case yaap::WindowFunctionKind::CUME_DIST:
+			return LogicalType::Double();
 		case yaap::WindowFunctionKind::MIN:
 		case yaap::WindowFunctionKind::MAX:
 		case yaap::WindowFunctionKind::LAG:
 		case yaap::WindowFunctionKind::LEAD:
+		case yaap::WindowFunctionKind::FIRST_VALUE:
+		case yaap::WindowFunctionKind::LAST_VALUE:
+		case yaap::WindowFunctionKind::NTH_VALUE:
 			if (!args.empty() && args[0] && args[0]->return_type.IsValid())
 				return args[0]->return_type;
 			return pg_bound_ret;
@@ -1483,15 +1473,20 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 		window->winref = winref;
 
 		const int fopts = window_clause->frameOptions;
-		yaap::WindowFrameMode frame_mode = (fopts & FRAMEOPTION_ROWS)
-			? yaap::WindowFrameMode::ROWS
-			: yaap::WindowFrameMode::RANGE;
+		yaap::WindowFrameMode frame_mode = yaap::WindowFrameMode::RANGE;
 		if (fopts & FRAMEOPTION_GROUPS)
-			throw yaap::UnsupportedQueryException("Unsupported window frame mode: GROUPS");
-		if (fopts & (FRAMEOPTION_EXCLUDE_CURRENT_ROW |
-					 FRAMEOPTION_EXCLUDE_GROUP |
-					 FRAMEOPTION_EXCLUDE_TIES))
-			throw yaap::UnsupportedQueryException("Unsupported window frame EXCLUDE clause");
+			frame_mode = yaap::WindowFrameMode::GROUPS;
+		else if (fopts & FRAMEOPTION_ROWS)
+			frame_mode = yaap::WindowFrameMode::ROWS;
+
+		yaap::WindowFrameExclude frame_exclude = yaap::WindowFrameExclude::NO_OTHERS;
+		if (fopts & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
+			frame_exclude = yaap::WindowFrameExclude::CURRENT_ROW;
+		else if (fopts & FRAMEOPTION_EXCLUDE_GROUP)
+			frame_exclude = yaap::WindowFrameExclude::GROUP;
+		else if (fopts & FRAMEOPTION_EXCLUDE_TIES)
+			frame_exclude = yaap::WindowFrameExclude::TIES;
+
 		yaap::WindowFrameBound frame_start = yaap::WindowFrameBound::UNBOUNDED_PRECEDING;
 		yaap::WindowFrameBound frame_end = yaap::WindowFrameBound::CURRENT_ROW;
 		int64_t start_offset = 0;
@@ -1624,6 +1619,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.frame_mode = frame_mode;
 			wnode.frame_start = frame_start;
 			wnode.frame_end = frame_end;
+			wnode.frame_exclude = frame_exclude;
 			wnode.start_offset = start_offset;
 			wnode.end_offset = end_offset;
 			wnode.start_range_offset = start_range_offset;

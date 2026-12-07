@@ -108,6 +108,12 @@ IsExecutorSupportedWindowKind(yaap::WindowFunctionKind k) noexcept
 		case yaap::WindowFunctionKind::AVG:
 		case yaap::WindowFunctionKind::MIN:
 		case yaap::WindowFunctionKind::MAX:
+		case yaap::WindowFunctionKind::FIRST_VALUE:
+		case yaap::WindowFunctionKind::LAST_VALUE:
+		case yaap::WindowFunctionKind::NTH_VALUE:
+		case yaap::WindowFunctionKind::NTILE:
+		case yaap::WindowFunctionKind::PERCENT_RANK:
+		case yaap::WindowFunctionKind::CUME_DIST:
 			return true;
 		default:
 			return false;

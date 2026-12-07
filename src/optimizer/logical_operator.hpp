@@ -179,6 +179,7 @@ public:
 enum class WindowFrameMode : uint8_t {
 	RANGE = 0,
 	ROWS = 1,
+	GROUPS = 2,
 };
 
 enum class WindowFrameBound : uint8_t {
@@ -187,6 +188,13 @@ enum class WindowFrameBound : uint8_t {
 	CURRENT_ROW = 2,
 	OFFSET_FOLLOWING = 3,
 	UNBOUNDED_FOLLOWING = 4,
+};
+
+enum class WindowFrameExclude : uint8_t {
+	NO_OTHERS = 0,
+	CURRENT_ROW = 1,
+	GROUP = 2,
+	TIES = 3,
 };
 
 enum class WindowFunctionKind : uint8_t {
@@ -204,6 +212,10 @@ enum class WindowFunctionKind : uint8_t {
 	LEAD,
 	FIRST_VALUE,
 	LAST_VALUE,
+	NTH_VALUE,
+	NTILE,
+	PERCENT_RANK,
+	CUME_DIST,
 };
 
 using core::WindowRangeOffset;
@@ -221,6 +233,7 @@ struct WindowExprNode {
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
 	WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+	WindowFrameExclude frame_exclude = WindowFrameExclude::NO_OTHERS;
 	int64_t start_offset = 0;
 	int64_t end_offset = 0;
 	WindowRangeOffset start_range_offset{};

@@ -1023,6 +1023,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         pw.frame_mode = wexpr.frame_mode;
         pw.frame_start = wexpr.frame_start;
         pw.frame_end = wexpr.frame_end;
+        pw.frame_exclude = wexpr.frame_exclude;
         pw.start_offset = wexpr.start_offset;
         pw.end_offset = wexpr.end_offset;
         pw.start_range_offset = wexpr.start_range_offset;

@@ -727,21 +727,28 @@ struct TopNOpBody {
 };
 
 enum class WindowFuncKind : uint8_t {
-	ROW_NUMBER = 0,
-	RANK       = 1,
-	DENSE_RANK = 2,
-	LAG        = 3,
-	LEAD       = 4,
-	SUM        = 5,
-	COUNT      = 6,
-	AVG        = 7,
-	MIN        = 8,
-	MAX        = 9,
+	ROW_NUMBER   = 0,
+	RANK         = 1,
+	DENSE_RANK   = 2,
+	LAG          = 3,
+	LEAD         = 4,
+	SUM          = 5,
+	COUNT        = 6,
+	AVG          = 7,
+	MIN          = 8,
+	MAX          = 9,
+	FIRST_VALUE  = 10,
+	LAST_VALUE   = 11,
+	NTH_VALUE    = 12,
+	NTILE        = 13,
+	PERCENT_RANK = 14,
+	CUME_DIST    = 15,
 };
 
 enum class WindowFrameModeDesc : uint8_t {
-	RANGE = 0,
-	ROWS  = 1,
+	RANGE  = 0,
+	ROWS   = 1,
+	GROUPS = 2,
 };
 
 enum class WindowFrameBoundDesc : uint8_t {
@@ -752,13 +759,22 @@ enum class WindowFrameBoundDesc : uint8_t {
 	UNBOUNDED_FOLLOWING = 4,
 };
 
+enum class WindowFrameExcludeDesc : uint8_t {
+	NO_OTHERS   = 0,
+	CURRENT_ROW = 1,
+	GROUP       = 2,
+	TIES        = 3,
+};
+
 struct WindowFuncDesc {
-	WindowFuncKind       kind;
-	WindowFrameModeDesc  frame_mode;
-	WindowFrameBoundDesc frame_start;
-	WindowFrameBoundDesc frame_end;
+	WindowFuncKind         kind;
+	WindowFrameModeDesc    frame_mode;
+	WindowFrameBoundDesc   frame_start;
+	WindowFrameBoundDesc   frame_end;
+	WindowFrameExcludeDesc frame_exclude;
 	uint16_t             arg_col_idx;     /* index in input TupleDataLayout; UINT16_MAX if none */
 	uint16_t             default_col_idx; /* index in input TupleDataLayout for LAG/LEAD default; UINT16_MAX if none */
+	uint16_t             arg2_col_idx;    /* index in input TupleDataLayout for NTH_VALUE n; UINT16_MAX if none */
 	uint8_t                  out_chunk_slot;   /* destination chunk slot in output DataChunk */
 	yaap::core::PhysicalType out_storage_phys; /* output slot PhysicalType storage bank */
 	uint8_t                  out_is_decimal;   /* 1 if scaled decimal output */

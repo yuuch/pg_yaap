@@ -2629,6 +2629,245 @@ FROM generate_series(1, 5000) AS g;
     )
 
 
+def test_item16():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS t_win16, t_win16_big;
+
+CREATE TABLE t_win16 (
+    id int,
+    grp int,
+    k int,
+    v int,
+    nth_idx int,
+    nb int,
+    d numeric(10, 2),
+    d30 numeric(30, 4),
+    f8 float8,
+    flg bool,
+    txt text,
+    bp char(4),
+    c1 char(1),
+    dt date,
+    iv interval
+);
+INSERT INTO t_win16 VALUES
+    (1,  1, 10,   100, 1,    3, 10.50, 100000000000000000000.1000, 1.5, true,  'short1', 'aa  ', 'a', '2026-01-01', '1 day'::interval),
+    (2,  1, 10,   200, 2,    3, 20.25, 200000000000000000000.2000, 2.5, false, 'long_string_alpha', 'ab  ', 'b', '2026-01-02', '2 days'::interval),
+    (3,  1, 20,   NULL, 2,   3, NULL,  NULL,                       NULL, true,  NULL, NULL, NULL, '2026-01-03', '3 days'::interval),
+    (4,  1, 20,   300, 3,    3, 30.00, 300000000000000000000.3000, 3.5, true,  'long_string_beta!', 'bb  ', 'c', '2026-01-04', '4 days'::interval),
+    (5,  1, 20,   400, 10,   3, 40.75, -50.2500,                   4.5, false, 'mid', 'cc  ', 'd', '2026-01-05', '5 days'::interval),
+    (6,  1, 30,   500, NULL, 3, 50.00, 60.0000,                    5.5, true,  'z9', 'zz  ', 'z', '2026-01-06', '10 days'::interval),
+    (7,  1, NULL, 600, 2,    3, 60.50, 70.0000,                    6.5, true,  'nullk1', 'nk  ', 'n', '2026-01-07', '12 days'::interval),
+    (8,  1, NULL, 700, 1,    3, 70.50, 80.0000,                    7.5, false, 'nullk2', 'nk2 ', 'm', '2026-01-08', '15 days'::interval),
+    (9,  2, 5,    10,  2,    NULL, 5.00, 5.0000,                   0.5, true,  'g2a', 'g2  ', 'x', '2026-02-01', '1 hour'::interval),
+    (10, 2, 5,    20,  1,    3,    5.50, 5.5000,                   1.5, true,  'g2b_very_long_string', 'g2b ', 'y', '2026-02-02', '2 hours'::interval),
+    (11, 2, 15,   30,  2,    3,   15.00, 15.0000,                  2.5, false, 'g2c', 'g2c ', 'z', '2026-02-03', '3 hours'::interval),
+    (12, 2, 25,   40,  3,    3,   25.00, 25.0000,                  3.5, true,  'g2d', 'g2d ', 'w', '2026-02-04', '4 hours'::interval),
+    (13, 3, 1,    999, 1,    5,   99.99, 99.9900,                  9.0, true,  'solo', 's   ', 's', '2026-03-01', '1 second'::interval),
+    (14, 4, 1,    11,  1,    NULL, 1.00, 1.0000,                   1.0, false, 'n4a', 'n4a ', 'p', '2026-04-01', '5 minutes'::interval),
+    (15, 4, 2,    22,  1,    NULL, 2.00, 2.0000,                   2.0, true,  'n4b', 'n4b ', 'q', '2026-04-02', '10 minutes'::interval);
+
+CREATE TABLE t_win16_big AS
+SELECT
+    g AS id,
+    (g % 80) AS grp,
+    ((g / 3) % 25) AS k,
+    CASE WHEN g % 11 = 0 THEN NULL ELSE (g % 500) END AS v,
+    'wval_' || (g % 31)::text || '_' || repeat('w', 36) AS txt,
+    (g % 100)::numeric(10, 2) AS d
+FROM generate_series(1, 4000) AS g;
+""")
+
+    # 1. FIRST_VALUE, LAST_VALUE, NTH_VALUE across ROWS, RANGE (with offsets), GROUPS, and multiple types
+    assert_parity(
+        'item16_value_funcs_frames_and_types',
+        """
+        SELECT
+            id, grp,
+            FIRST_VALUE(v) OVER w_rows AS fv_v_rows,
+            LAST_VALUE(v) OVER w_rows AS lv_v_rows,
+            NTH_VALUE(v, 1) OVER w_rows AS nv1_v_rows,
+            NTH_VALUE(v, 2) OVER w_rows AS nv2_v_rows,
+            NTH_VALUE(v, 100) OVER w_rows AS nv100_v_rows,
+            NTH_VALUE(v, nth_idx) OVER w_rows AS nvdyn_v_rows,
+            NTH_VALUE(v, NULL::int) OVER w_rows AS nvnull_v_rows,
+            FIRST_VALUE(txt) OVER w_def_det AS fv_txt_def,
+            LAST_VALUE(txt) OVER w_def_det AS lv_txt_def,
+            NTH_VALUE(txt, 2) OVER w_def_det AS nv2_txt_def,
+            FIRST_VALUE(k) OVER w_def_ties AS fv_k_ties,
+            LAST_VALUE(k) OVER w_def_ties AS lv_k_ties,
+            FIRST_VALUE(bp) OVER w_rows AS fv_bp,
+            LAST_VALUE(c1) OVER w_rows AS lv_c1,
+            NTH_VALUE(d30, 2) OVER w_rows AS nv2_d30,
+            FIRST_VALUE(d) OVER (PARTITION BY grp ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS fv_full,
+            LAST_VALUE(iv) OVER (PARTITION BY grp ORDER BY dt RANGE BETWEEN '2 days'::interval PRECEDING AND '1 day'::interval FOLLOWING) AS lv_iv_range_off,
+            FIRST_VALUE(dt) OVER (PARTITION BY grp ORDER BY d NULLS FIRST RANGE BETWEEN 10.0 PRECEDING AND 15.0 FOLLOWING) AS fv_dt_range_num,
+            LAST_VALUE(flg) OVER (PARTITION BY grp ORDER BY k, id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS lv_flg_groups
+        FROM t_win16
+        WINDOW
+            w_rows AS (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+            w_def_det AS (PARTITION BY grp ORDER BY k NULLS FIRST, id),
+            w_def_ties AS (PARTITION BY grp ORDER BY k NULLS FIRST)
+        ORDER BY id;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 2. NTILE, PERCENT_RANK, CUME_DIST
+    assert_parity(
+        'item16_ntile_percent_rank_cume_dist',
+        """
+        SELECT
+            id, grp, k,
+            NTILE(3) OVER (PARTITION BY grp ORDER BY id) AS nt3,
+            NTILE(1) OVER (PARTITION BY grp ORDER BY id) AS nt1,
+            NTILE(10) OVER (PARTITION BY grp ORDER BY id) AS nt10,
+            NTILE(nb) OVER (PARTITION BY grp ORDER BY id) AS nt_col,
+            ROUND(PERCENT_RANK() OVER (PARTITION BY grp ORDER BY k NULLS FIRST)::numeric(20, 10), 10) AS pr_nf,
+            ROUND(CUME_DIST() OVER (PARTITION BY grp ORDER BY k NULLS FIRST)::numeric(20, 10), 10) AS cd_nf,
+            ROUND(PERCENT_RANK() OVER (PARTITION BY grp ORDER BY k DESC NULLS LAST)::numeric(20, 10), 10) AS pr_desc,
+            ROUND(CUME_DIST() OVER (PARTITION BY grp ORDER BY k DESC NULLS LAST)::numeric(20, 10), 10) AS cd_desc,
+            ROUND(PERCENT_RANK() OVER ()::numeric(20, 10), 10) AS pr_unord,
+            ROUND(CUME_DIST() OVER ()::numeric(20, 10), 10) AS cd_unord
+        FROM t_win16
+        ORDER BY id;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 3. GROUPS frame mode (bounds, folded expr offsets, INT64_MAX overflow boundary, NULLs)
+    assert_parity(
+        'item16_groups_frame_mode',
+        """
+        SELECT
+            id, grp, k,
+            SUM(v) OVER (PARTITION BY grp ORDER BY k NULLS FIRST GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS g_sum_1_1,
+            COUNT(*) OVER (PARTITION BY grp ORDER BY k NULLS FIRST GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS g_cnt_p2_p1,
+            COUNT(v) OVER (PARTITION BY grp ORDER BY k NULLS FIRST GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS g_cntv_f1_f2,
+            MIN(txt) OVER (PARTITION BY grp ORDER BY k NULLS LAST GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS g_min_cr_f1,
+            MAX(d) OVER (PARTITION BY grp ORDER BY k DESC NULLS FIRST GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS g_max_up_cr,
+            AVG(v) OVER (PARTITION BY grp ORDER BY k NULLS FIRST GROUPS BETWEEN (1 + 1) PRECEDING AND 0 FOLLOWING)::numeric(18, 4) AS g_avg_folded,
+            SUM(v) OVER (PARTITION BY grp ORDER BY k GROUPS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING) AS g_sum_i64max,
+            SUM(v) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING) AS r_sum_i64max
+        FROM t_win16
+        ORDER BY id;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 4. EXCLUDE (NO OTHERS, CURRENT ROW, GROUP, TIES) across ROWS, RANGE (with offset + unordered), GROUPS, and FILTER
+    assert_parity(
+        'item16_exclude_all_modes_and_frames',
+        """
+        SELECT
+            id, grp, k,
+            SUM(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE NO OTHERS) AS r_ex_no,
+            SUM(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) AS r_ex_cr,
+            SUM(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP) AS r_ex_grp,
+            SUM(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES) AS r_ex_ties,
+            COUNT(*) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) AS r_cnt_ex_cr,
+            COUNT(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP) AS r_cntv_ex_grp,
+            FIRST_VALUE(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) AS r_fv_ex_cr,
+            LAST_VALUE(v) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES) AS r_lv_ex_ties,
+            NTH_VALUE(v, 2) OVER (w_rows ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) AS r_nv2_ex_cr,
+            NTH_VALUE(txt, nth_idx) OVER (w_groups_det GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS g_nv_ex_ties,
+            SUM(d) OVER (w_range_off RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE CURRENT ROW) AS ro_sum_ex_cr,
+            COUNT(*) OVER (w_range_off RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE GROUP) AS ro_cnt_ex_grp,
+            SUM(v) FILTER (WHERE flg) OVER (w_range_off RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE TIES) AS ro_sum_ex_ties_f,
+            SUM(v) OVER (w_groups GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS g_sum_ex_grp,
+            AVG(v) OVER (w_groups GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)::numeric(18, 4) AS g_avg_ex_ties,
+            COUNT(*) OVER (PARTITION BY grp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS unord_ex_cr,
+            COUNT(*) OVER (PARTITION BY grp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS unord_ex_grp,
+            COUNT(*) OVER (PARTITION BY grp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) AS unord_ex_ties
+        FROM t_win16
+        WINDOW
+            w_rows AS (PARTITION BY grp ORDER BY k, id),
+            w_range_off AS (PARTITION BY grp ORDER BY k),
+            w_groups AS (PARTITION BY grp ORDER BY k NULLS FIRST),
+            w_groups_det AS (PARTITION BY grp ORDER BY k NULLS FIRST, id)
+        ORDER BY id;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 5. Error & boundary behavior parity (zero/negative nth_value & ntile, negative/null frame offsets)
+    assert_error(
+        'item16_nth_value_zero_error',
+        'SELECT NTH_VALUE(v, 0) OVER (ORDER BY id) FROM t_win16;',
+        'argument of nth_value must be greater than zero',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item16_nth_value_neg_on_empty_excluded_frame_error',
+        'SELECT NTH_VALUE(v, -1) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP) FROM t_win16;',
+        'argument of nth_value must be greater than zero',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item16_ntile_zero_error',
+        'SELECT NTILE(0) OVER (ORDER BY id) FROM t_win16;',
+        'argument of ntile must be greater than zero',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item16_ntile_negative_error',
+        'SELECT NTILE(-2) OVER (ORDER BY id) FROM t_win16;',
+        'argument of ntile must be greater than zero',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item16_ntile_zero_empty_table',
+        'SELECT NTILE(0) OVER (ORDER BY id), NTH_VALUE(val, 0) OVER (ORDER BY id) FROM t_empty;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item16_negative_rows_offset_fallback_error',
+        'SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t_win16;',
+        'frame starting offset must not be negative',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item16_negative_groups_offset_fallback_error',
+        'SELECT SUM(v) OVER (ORDER BY k GROUPS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t_win16;',
+        'frame starting offset must not be negative',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item16_null_groups_offset_fallback_error',
+        'SELECT SUM(v) OVER (ORDER BY k GROUPS BETWEEN NULL::int PRECEDING AND CURRENT ROW) FROM t_win16;',
+        'frame starting offset must not be null',
+        expect_yaap=False,
+    )
+
+    # 6. Parallel 1MB soft-limit spill stress over multi-thousand rows
+    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    assert_parity(
+        'item16_spill_1mb_parallel_window_all',
+        """
+        SELECT
+            id, grp,
+            SUM(v) OVER (w_grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_ex_cr,
+            SUM(d) OVER (w_grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS sum_ex_grp,
+            COUNT(*) OVER (w_grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS cnt_ex_ties,
+            FIRST_VALUE(txt) OVER (w_grp_det GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS fv_ex_cr,
+            LAST_VALUE(d) OVER (w_grp_det GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS lv_ex_ties,
+            NTH_VALUE(v, 2) OVER (w_grp_det GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS nv2_ex_grp,
+            NTILE(4) OVER (PARTITION BY grp ORDER BY id) AS nt4,
+            ROUND(PERCENT_RANK() OVER (PARTITION BY grp ORDER BY k)::numeric(20, 8), 8) AS pr,
+            ROUND(CUME_DIST() OVER (PARTITION BY grp ORDER BY k)::numeric(20, 8), 8) AS cd
+        FROM t_win16_big
+        WINDOW
+            w_grp AS (PARTITION BY grp ORDER BY k),
+            w_grp_det AS (PARTITION BY grp ORDER BY k, id)
+        ORDER BY id
+        LIMIT 250;
+        """,
+        extra_setup=spill_guc,
+        workers_list=(1, 4),
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2647,6 +2886,7 @@ def main():
         test_item13()
         test_item14()
         test_item15()
+        test_item16()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

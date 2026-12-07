@@ -546,11 +546,12 @@ def main():
            f"select id, lag(v) over (order by id), lead(v) over (order by id), lag(v + 1) over (order by id), "
            f"lag(n38) over (order by id), lag(n10) over (partition by g order by id), "
            f"lead(n38, 2) over (order by id) from {s} order by id")
-    # first_value / last_value / nth_value are not pg_yaap's yet (independent of special values).
     parity('first_value / last_value / nth_value',
-           f"select id, first_value(v) over (), last_value(v) over (), nth_value(v, 2) over (), "
-           f"first_value(n38) over (partition by g), last_value(n20) over (partition by g order by id) "
-           f"from {s} order by id", any_planner=True)
+           f"select id, first_value(v) over (order by id), "
+           f"last_value(v) over (order by id rows between unbounded preceding and unbounded following), "
+           f"nth_value(v, 2) over (order by id rows between unbounded preceding and unbounded following), "
+           f"first_value(n38) over (partition by g order by id), last_value(n20) over (partition by g order by id) "
+           f"from {s} order by id")
     parity('lag with a special default', f"select id, lag(v, 2, 'NaN') over (order by id), "
                                           f"lag(v, 1, '-Infinity') over (order by id), lead(v, 1, v) over (order by id) "
                                           f"from {s} order by id", any_planner=True)
