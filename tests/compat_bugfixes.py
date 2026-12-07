@@ -1613,6 +1613,128 @@ ANALYZE w13_dt_tz;
     )
 
 
+def test_bug30():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w13_j1 (id int, c4 char(4));
+CREATE TABLE w13_j2 (id int, c6 char(6));
+INSERT INTO w13_j1 VALUES (1, 'ab'), (2, 'ab  '), (3, 'x'), (4, NULL), (5, 'cd');
+INSERT INTO w13_j2 VALUES (10, 'ab    '), (20, 'ab'), (30, 'y'), (40, NULL), (50, 'cd  ');
+CREATE TABLE w13_bp (id int, c bpchar);
+INSERT INTO w13_bp VALUES (1, 'ab'), (2, 'ab  '), (3, 'ab    '), (4, 'x');
+CREATE TABLE w13_bp_minmax (id int, g int, c bpchar);
+INSERT INTO w13_bp_minmax VALUES
+  (1, 1, 'ab    '),
+  (2, 1, 'ab' || chr(9)),
+  (3, 1, 'ab'),
+  (4, 2, '  '),
+  (5, 2, '    '),
+  (6, 2, 'a');
+ANALYZE w13_j1;
+ANALYZE w13_j2;
+ANALYZE w13_bp;
+ANALYZE w13_bp_minmax;
+""")
+    assert_parity(
+        'bug30_char4_char6_inner_join',
+        'SELECT a.id, b.id FROM w13_j1 a JOIN w13_j2 b ON a.c4 = b.c6 ORDER BY a.id, b.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_left_join',
+        'SELECT a.id, b.id FROM w13_j1 a LEFT JOIN w13_j2 b ON a.c4 = b.c6 ORDER BY a.id, b.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_exists',
+        'SELECT a.id FROM w13_j1 a WHERE EXISTS (SELECT 1 FROM w13_j2 b WHERE a.c4 = b.c6) ORDER BY a.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_not_exists',
+        'SELECT a.id FROM w13_j1 a WHERE NOT EXISTS (SELECT 1 FROM w13_j2 b WHERE a.c4 = b.c6) ORDER BY a.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_in_subquery',
+        'SELECT a.id FROM w13_j1 a WHERE a.c4 IN (SELECT b.c6 FROM w13_j2 b) ORDER BY a.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_intersect',
+        'SELECT c4 FROM w13_j1 INTERSECT SELECT c6 FROM w13_j2 ORDER BY 1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_except',
+        'SELECT c4 FROM w13_j1 EXCEPT SELECT c6 FROM w13_j2 ORDER BY 1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_char6_union',
+        'SELECT rtrim(u) FROM (SELECT c4 AS u FROM w13_j1 UNION SELECT c6 AS u FROM w13_j2) t ORDER BY 1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_group_by',
+        'SELECT rtrim(c), cnt FROM (SELECT c, COUNT(*) AS cnt FROM w13_bp GROUP BY c) t ORDER BY 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_distinct',
+        'SELECT rtrim(c) FROM (SELECT DISTINCT c FROM w13_bp) t ORDER BY 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_count_distinct',
+        'SELECT COUNT(DISTINCT c) FROM w13_bp;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_shared_distinct_and_minmax',
+        'SELECT g, cd, rtrim(mn), rtrim(mx) FROM ('
+        '  SELECT g, COUNT(DISTINCT c) AS cd, MIN(c) AS mn, MAX(c) AS mx '
+        '  FROM w13_bp_minmax GROUP BY g'
+        ') t ORDER BY g;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_minmax_ungrouped',
+        'SELECT rtrim(MIN(c)), rtrim(MAX(c)) FROM w13_bp_minmax WHERE g = 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_window_partition_by',
+        'SELECT id, COUNT(*) OVER (PARTITION BY c) FROM w13_bp ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_fetch_first_1_with_ties',
+        'SELECT id, c FROM (SELECT id, c FROM w13_bp ORDER BY c FETCH FIRST 1 ROW WITH TIES) t ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_bpchar_fetch_first_1_with_ties_peers_only',
+        'SELECT COUNT(*) OVER (), id FROM (SELECT id, c FROM w13_bp ORDER BY c FETCH FIRST 1 ROW WITH TIES) t ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_vs_text_mixed_eq',
+        "SELECT id FROM w13_j1 WHERE c4 = 'ab'::text ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_vs_text_trailing_space_eq',
+        "SELECT id FROM w13_j1 WHERE c4 = 'ab  '::text ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug30_char4_like_ilike_preserves_trailing_spaces',
+        "SELECT id, c4 LIKE 'ab', c4 LIKE 'ab  ', c4 ILIKE 'AB', c4 ILIKE 'AB  ' FROM w13_j1 ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1645,6 +1767,7 @@ def main():
         test_bug27()
         test_bug28()
         test_bug29()
+        test_bug30()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

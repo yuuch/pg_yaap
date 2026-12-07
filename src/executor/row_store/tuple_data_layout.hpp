@@ -243,7 +243,8 @@ struct TdcAggregateDesc {
 	int16_t                  numeric_scale;
 	yaap::core::PhysicalType input_phys;
 	yaap::core::PhysicalType output_phys;
-	uint16_t                 _pad;
+	uint8_t                  input_flags;
+	uint8_t                  _pad;
 	Oid                      pg_agg_oid;
 	uint64_t                 agg_hash;
 };

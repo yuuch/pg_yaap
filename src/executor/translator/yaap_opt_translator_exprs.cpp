@@ -136,6 +136,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   PhysicalType &out_input_phys,
 						   PhysicalType &out_output_phys,
 						   bool &out_input_is_string,
+						   uint8_t &out_input_flags,
 						   uint16_t &out_state_width,
 						   uint16_t &out_state_align,
 						   uint64_t &out_agg_hash)
@@ -149,6 +150,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	out_input_phys = PhysicalType::INT64;
 	out_output_phys = PhysicalType::INT64;
 	out_input_is_string = false;
+	out_input_flags = 0;
 	out_state_width = 0;
 	out_state_align = 8;
 	out_agg_hash = agg->bound_agg.agg_hash;
@@ -191,6 +193,9 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 
 	out_desc.input_col_idx = compiled.slot;
 	out_input_phys = compiled.phys;
+	out_input_flags = compiled.type.TrimsTrailingSpaces()
+		? static_cast<uint8_t>(buffer::kTdcColFlagTrimsTrailingSpaces)
+		: uint8_t{0};
 
 	if (agg->bound_agg.is_generic_callback)
 	{

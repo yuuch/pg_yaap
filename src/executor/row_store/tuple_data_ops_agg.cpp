@@ -75,9 +75,24 @@ struct AggDelta
 	int64_t counts[kAggDeltaMaxAggs];
 };
 
-static inline int
-CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen)
+static inline uint32_t
+TrimAggTrailingSpacesLen(const char *p, uint32_t len) noexcept
 {
+	if (p == nullptr)
+		return len;
+	while (len > 0 && p[len - 1] == ' ')
+		--len;
+	return len;
+}
+
+static inline int
+CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen, bool trim_spaces)
+{
+	if (trim_spaces)
+	{
+		alen = TrimAggTrailingSpacesLen(a, alen);
+		blen = TrimAggTrailingSpacesLen(b, blen);
+	}
 	return yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
 }
 
@@ -88,7 +103,8 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
                       uint16_t agg_offset,
                       const char *cand_ptr,
                       uint32_t cand_len,
-                      bool is_max)
+                      bool is_max,
+                      bool trim_spaces)
 {
 	VecStringRef cur{};
 	std::memcpy(&cur, row_ptr + agg_offset, sizeof(cur));
@@ -100,7 +116,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (cur.len != 0 && cur_ptr == nullptr)
 			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF update missing heap backing");
-		const int cmp = CompareStringAggBytes(cand_ptr, cand_len, cur_ptr, cur.len);
+		const int cmp = CompareStringAggBytes(cand_ptr, cand_len, cur_ptr, cur.len, trim_spaces);
 		take = is_max ? (cmp > 0) : (cmp < 0);
 	}
 	if (!take)
@@ -534,7 +550,8 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
 		const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
 		UpdateStringMinMaxAgg(tdc, row_ptr, agg.offset, cand_ptr, cand_ref.len,
-			agg.kind == TdcAggKind::MAX_STRING);
+			agg.kind == TdcAggKind::MAX_STRING,
+			(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 		break;
 	}
 	case TdcAggKind::GENERIC_CALLBACK:
@@ -1596,7 +1613,8 @@ CombineAggregates(const TupleDataLayout *layout,
 				if (src_ref.len != 0 && src_ptr == nullptr)
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
-					agg.kind == TdcAggKind::MAX_STRING);
+					agg.kind == TdcAggKind::MAX_STRING,
+					(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 				break;
 			}
 			case TdcAggKind::GENERIC_CALLBACK:

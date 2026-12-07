@@ -4792,6 +4792,118 @@ TestBug29ExtractInfiniteYearSpecial()
 	}
 }
 
+void
+TestBug30BpcharMixedComparisons()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType bp = LogicalType::Bpchar(0);
+	const LogicalType vc = LogicalType::Varchar();
+
+	auto make_eq_prog = [&](LogicalType l_t, LogicalType r_t) {
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpStrEqNe, "eq", {l_t, r_t}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		st.out = MakeStepOperand(2, LogicalType::Boolean());
+		std::vector<StepOperand> args{MakeStepOperand(0, l_t), MakeStepOperand(1, r_t)};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		return prog;
+	};
+
+	auto check_pair = [&](LogicalType col_t, LogicalType cst_t,
+						  const std::vector<const char *> &col_vals,
+						  const char *cst_val,
+						  const std::vector<bool> &expected,
+						  bool col_on_left) {
+		const uint16_t N = static_cast<uint16_t>(col_vals.size());
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+		EvalBatch batch{N, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		const uint8_t col_slot = col_on_left ? 0 : 1;
+		const uint8_t cst_slot = col_on_left ? 1 : 0;
+		EvalStringRef *col_refs = arena.EnsureStringSlot(col_slot);
+		arena.EnsureValiditySlot(col_slot);
+		for (uint16_t i = 0; i < N; ++i)
+			col_refs[i] = arena.StoreStringBytes(col_vals[i], static_cast<uint32_t>(std::strlen(col_vals[i])));
+		arena.SetStringConstant(cst_slot, cst_val, static_cast<uint32_t>(std::strlen(cst_val)), false);
+
+		ExprProgram prog = col_on_left ? make_eq_prog(col_t, cst_t) : make_eq_prog(cst_t, col_t);
+		ExprExecutor::Execute(ctx, batch, prog);
+		const uint8_t *out = arena.TryUInt8Slot(2);
+		for (uint16_t i = 0; i < N; ++i)
+			assert((out[i] != 0) == expected[i]);
+
+		uint16_t sel[16]{};
+		const uint16_t got = ExprExecutor::Select(ctx, batch, prog, sel);
+		size_t exp_cnt = 0;
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			if (expected[i])
+			{
+				assert(exp_cnt < got && sel[exp_cnt] == i);
+				++exp_cnt;
+			}
+		}
+		assert(got == exp_cnt);
+	};
+
+	/* 1. col(BPCHAR) vs const(VARCHAR) */
+	const std::vector<const char *> bp_vals{"ab", "ab  ", "    ", "abcdefghij  ", "ab c  "};
+	check_pair(bp, vc, bp_vals, "ab",         {true, true, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "ab  ",       {false, false, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "",           {false, false, true, false, false}, true);
+	check_pair(bp, vc, bp_vals, "  ",         {false, false, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "abcdefghij", {false, false, false, true, false}, true);
+	check_pair(bp, vc, bp_vals, "abcdefghij ",{false, false, false, false, false}, true);
+
+	/* 2. const(BPCHAR) vs col(VARCHAR) (col on right) */
+	const std::vector<const char *> vc_vals{"ab", "ab  ", "", "  ", "abcdefghij", "abcdefghij  "};
+	check_pair(vc, bp, vc_vals, "ab  ",         {true, false, false, false, false, false}, false);
+	check_pair(vc, bp, vc_vals, "    ",         {false, false, true, false, false, false}, false);
+	check_pair(vc, bp, vc_vals, "abcdefghij  ", {false, false, false, false, true, false}, false);
+
+	/* 3. col(BPCHAR) vs col(VARCHAR) in both orders */
+	for (bool bp_left : {true, false})
+	{
+		const std::vector<const char *> lhs{"ab  ", "ab  ", "  ", "  ", "abcdefghij  ", "abcdefghij  "};
+		const std::vector<const char *> rhs{"ab",   "ab  ", "",   "  ", "abcdefghij",   "abcdefghij  "};
+		const std::vector<bool> expected{true, false, true, false, true, false};
+		const uint16_t N = static_cast<uint16_t>(lhs.size());
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+		EvalBatch batch{N, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		EvalStringRef *s0 = arena.EnsureStringSlot(0);
+		EvalStringRef *s1 = arena.EnsureStringSlot(1);
+		arena.EnsureValiditySlot(0);
+		arena.EnsureValiditySlot(1);
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			const char *a = bp_left ? lhs[i] : rhs[i];
+			const char *b = bp_left ? rhs[i] : lhs[i];
+			s0[i] = arena.StoreStringBytes(a, static_cast<uint32_t>(std::strlen(a)));
+			s1[i] = arena.StoreStringBytes(b, static_cast<uint32_t>(std::strlen(b)));
+		}
+		ExprProgram prog = bp_left ? make_eq_prog(bp, vc) : make_eq_prog(vc, bp);
+		ExprExecutor::Execute(ctx, batch, prog);
+		const uint8_t *out = arena.TryUInt8Slot(2);
+		for (uint16_t i = 0; i < N; ++i)
+			assert((out[i] != 0) == expected[i]);
+
+		uint16_t sel[16]{};
+		const uint16_t got = ExprExecutor::Select(ctx, batch, prog, sel);
+		assert(got == 3 && sel[0] == 0 && sel[1] == 2 && sel[2] == 4);
+	}
+}
+
 }  // namespace
 
 int
@@ -4823,6 +4935,7 @@ main()
 	TestLikeTrailingEscape();
 	TestBug28InfinityDateAddSub();
 	TestBug29ExtractInfiniteYearSpecial();
+	TestBug30BpcharMixedComparisons();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

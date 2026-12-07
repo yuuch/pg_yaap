@@ -249,6 +249,7 @@ std::vector<yaap::core::LogicalType> agg_out_types;
 std::vector<yaap::core::PhysicalType> agg_input_phys;
 std::vector<yaap::core::PhysicalType> agg_output_phys;
 std::vector<uint8_t> agg_input_is_string;
+std::vector<uint8_t> agg_input_flags;
 std::vector<uint16_t> agg_state_widths;
 std::vector<uint16_t> agg_state_aligns;
 std::vector<uint64_t> agg_hashes;
@@ -468,6 +469,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   yaap::core::PhysicalType &out_input_phys,
 						   yaap::core::PhysicalType &out_output_phys,
 						   bool &out_input_is_string,
+						   uint8_t &out_input_flags,
 						   uint16_t &out_state_width,
 						   uint16_t &out_state_align,
 						   uint64_t &out_agg_hash);

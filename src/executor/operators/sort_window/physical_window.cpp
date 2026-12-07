@@ -117,15 +117,21 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				const VecStringRef &ref = in.string_columns[slot][row];
-				const char *ptr = VecStringRefDataPtr(ref, in.string_arena.data());
+				const VecStringRef ref = in.get_string_ref(slot, row);
+				const char *ptr = in.get_string_ptr(slot, row);
+				uint32_t len = ref.len;
+				if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
+				{
+					while (len > 0 && ptr[len - 1] == ' ')
+						--len;
+				}
 				uint64_t sh = 14695981039346656037ULL;
-				for (uint32_t j = 0; j < ref.len; ++j)
+				for (uint32_t j = 0; j < len; ++j)
 				{
 					sh ^= static_cast<uint8_t>(ptr[j]);
 					sh *= 1099511628211ULL;
 				}
-				h = MixHash64(h, sh ^ ref.len);
+				h = MixHash64(h, sh ^ len);
 				break;
 			}
 		}

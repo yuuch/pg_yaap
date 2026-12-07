@@ -108,7 +108,7 @@ BuildDistinctLayout(dsa_area *dsa, const TupleDataLayout *layout,
 			distinct_agg.src_col_idx,
 			yaap::postgres::PgEdgeCodec::PgTypeOidForLogicalType(yaap::core::LogicalType::Varchar()),
 			0,
-			0);
+			distinct_agg.input_flags);
 	}
 	else
 	{
@@ -652,8 +652,23 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 								{
 									const char *cur_ptr = VecStringRefDataPtr(
 										cur, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(group_tdc)));
+									uint32_t cand_cmp_len = cand_ref.len;
+									uint32_t cur_cmp_len = cur.len;
+									if ((agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+									{
+										if (cand_ptr != nullptr)
+										{
+											while (cand_cmp_len > 0 && cand_ptr[cand_cmp_len - 1] == ' ')
+												--cand_cmp_len;
+										}
+										if (cur_ptr != nullptr)
+										{
+											while (cur_cmp_len > 0 && cur_ptr[cur_cmp_len - 1] == ' ')
+												--cur_cmp_len;
+										}
+									}
 									const int cmp = yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(
-										cand_ptr, cand_ref.len, cur_ptr, cur.len);
+										cand_ptr, cand_cmp_len, cur_ptr, cur_cmp_len);
 									take = (agg.kind == TdcAggKind::MAX_STRING) ? (cmp > 0) : (cmp < 0);
 								}
 								if (take)
