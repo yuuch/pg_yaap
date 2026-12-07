@@ -230,6 +230,17 @@ INSERT INTO str_edge VALUES
   (9, '中X文y', 'xy    '),
   (10, NULL, NULL);
 ANALYZE str_edge;
+
+-- Bug 9: Window SUM(bigint) and SUM(numeric<=18) 128-bit promotion
+CREATE TABLE win_of (id int, grp int, v bigint, d numeric(18, 2));
+INSERT INTO win_of VALUES
+  (1, 1, 5000000000000000000, 9000000000000000.00),
+  (2, 1, 5000000000000000000, 9000000000000000.00),
+  (3, 1, 100, 0.25),
+  (4, 2, -9223372036854775807, -9000000000000000.00),
+  (5, 2, -9223372036854775807, -9000000000000000.00),
+  (6, 2, NULL, NULL);
+ANALYZE win_of;
 """)
 
 
@@ -648,6 +659,26 @@ def test_bug8():
     )
 
 
+def test_bug9():
+    assert_parity(
+        'bug9_window_sum_bigint_and_dec18_running',
+        'SELECT id, '
+        '  SUM(v) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s_i8, '
+        '  SUM(d) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s_dec, '
+        '  SUM(v) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + 1 AS s_plus_1 '
+        'FROM win_of ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug9_window_sum_bigint_and_dec18_full_and_sliding',
+        'SELECT id, '
+        '  SUM(v) OVER (PARTITION BY grp) AS s_full, '
+        '  SUM(d) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s_slide '
+        'FROM win_of ORDER BY id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -659,6 +690,7 @@ def main():
         test_bug6()
         test_bug7()
         test_bug8()
+        test_bug9()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

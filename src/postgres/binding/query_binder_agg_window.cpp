@@ -516,6 +516,8 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 					return LogicalType::Double();
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
 					return LogicalType::Decimal(38, arg_lt.scale);
+				if (arg_lt.id == LogicalTypeId::BIGINT)
+					return LogicalType::Decimal(38, 0);
 				if (arg_lt.IsIntegral() && pg_bound_ret.IsIntegral())
 					return LogicalType::Bigint();
 			}

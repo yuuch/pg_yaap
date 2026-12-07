@@ -2187,9 +2187,23 @@ TranslateWindowNode(const PhysicalWindow &window,
 			}
 			else if (pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs))
 			{
-				out_cs = arg_cs;
-				out_cs.chunk_slot = out_slot;
-				out_cs.src_attno = 0;
+				int8_t in_scale = 0;
+				(void) ColumnNumericScale(arg_cs, in_scale);
+				const yaap::core::LogicalType sum_lt =
+					yaap::core::LogicalType::Decimal(38, in_scale);
+				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
+					return false;
+				out_cs.typmod = MakeNumericTypmod(38, in_scale);
+				out_cs.codec.pg_typmod = out_cs.typmod;
+			}
+			else if (arg_cs.storage_phys == yaap::core::PhysicalType::INT64)
+			{
+				const yaap::core::LogicalType sum_lt =
+					yaap::core::LogicalType::Decimal(38, 0);
+				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
+					return false;
+				out_cs.typmod = MakeNumericTypmod(38, 0);
+				out_cs.codec.pg_typmod = out_cs.typmod;
 			}
 			else
 			{
