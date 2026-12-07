@@ -201,6 +201,20 @@ ANALYZE t_num_parse;
 ANALYZE t_num_cast_scale;
 ANALYZE t_bug6_floats;
 ANALYZE t_bug6_arith;
+
+-- Bug 7: ALL SubLink & non-equality correlated ANY SubLink
+CREATE TABLE cse_l (id int, k int);
+INSERT INTO cse_l VALUES (1, 1), (2, 2), (3, 3), (4, NULL);
+CREATE TABLE cse_r (k int, v int);
+INSERT INTO cse_r VALUES (1, 100), (1, 200), (2, 50), (NULL, 300);
+CREATE TABLE cse_r_nullv (k int, v int);
+INSERT INTO cse_r_nullv VALUES (1, 100), (1, NULL), (2, 200), (2, NULL);
+CREATE TABLE w5_all_null (v int);
+INSERT INTO w5_all_null VALUES (100), (NULL), (50);
+ANALYZE cse_l;
+ANALYZE cse_r;
+ANALYZE cse_r_nullv;
+ANALYZE w5_all_null;
 """)
 
 
@@ -514,6 +528,78 @@ def test_bug6():
     )
 
 
+def test_bug7():
+    assert_parity(
+        'bug7_corr_all_lt_150',
+        'SELECT l.id FROM cse_l l WHERE 150 < ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_all_eq_50',
+        'SELECT l.id FROM cse_l l WHERE 50 = ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_all_ge_gt_ne',
+        'SELECT l.id FROM cse_l l '
+        'WHERE 150 >= ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) '
+        '  AND 150 > ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) '
+        '  AND 999 <> ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) '
+        'ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_all_with_null_values',
+        'SELECT l.id FROM cse_l l WHERE 150 > ALL (SELECT r.v FROM cse_r_nullv r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_not_all_with_null_values',
+        'SELECT l.id FROM cse_l l WHERE NOT (150 > ALL (SELECT r.v FROM cse_r_nullv r WHERE r.k = l.k)) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_all_both_sides_expr',
+        'SELECT l.id FROM cse_l l WHERE l.id * 100 < ALL (SELECT r.v + 1 FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_uncorr_all_with_null_no_dups',
+        'SELECT l.id FROM cse_l l WHERE l.id <= 2 AND 150 > ALL (SELECT r.v FROM w5_all_null r) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_uncorr_not_all_with_null',
+        'SELECT l.id FROM cse_l l WHERE l.id <= 2 AND NOT (20 > ALL (SELECT r.v FROM w5_all_null r)) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_uncorr_not_all_unknown_with_null',
+        'SELECT l.id FROM cse_l l WHERE l.id <= 2 AND NOT (150 > ALL (SELECT r.v FROM w5_all_null r)) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_noneq_any',
+        'SELECT l.id FROM cse_l l WHERE 150 > ANY (SELECT r.v FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_not_noneq_any',
+        'SELECT l.id FROM cse_l l WHERE NOT (150 > ANY (SELECT r.v FROM cse_r_nullv r WHERE r.k = l.k)) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_corr_noneq_any_proj_outer_ref',
+        'SELECT l.id FROM cse_l l WHERE l.id * 100 > ANY (SELECT r.v + 1 FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug7_all_outside_top_where_fallback',
+        'SELECT l.id FROM cse_l l WHERE l.id = 3 OR 150 < ALL (SELECT r.v FROM cse_r r WHERE r.k = l.k) ORDER BY l.id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -523,6 +609,7 @@ def main():
         test_bug4()
         test_bug5()
         test_bug6()
+        test_bug7()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

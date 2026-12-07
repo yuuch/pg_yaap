@@ -1169,10 +1169,16 @@ bool DecorrelateDependentJoin::PushDownProjection(
         plan->children.size() != 1) {
         return false;
     }
-    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters)) {
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters) ||
+        !RewriteLiftedFiltersThroughProjection(*projection, allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
         return false;
     }
-    return RewriteLiftedFiltersThroughProjection(*projection, allowed_tables, lifted_filters);
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownAggregate(

@@ -3,6 +3,7 @@
 #include "optimizer/logical_operator.hpp"
 #include "../logical/logical_utils.hpp"
 
+#include <functional>
 #include <map>
 #include <sstream>
 
@@ -149,6 +150,10 @@ std::unique_ptr<Expression> BuildDecorrelatedLimitRowNumberFilter(Expression* li
 bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
                                            const std::set<size_t>& allowed_tables,
                                            std::vector<std::unique_ptr<Expression>>& lifted_filters) {
+    std::set<size_t> child_allowed_tables = allowed_tables;
+    child_allowed_tables.erase(projection.table_index.index);
+    const size_t initial_expr_count = projection.expressions.size();
+    const size_t initial_name_count = projection.output_names.size();
     std::map<std::string, size_t> materialized_indexes;
     for (size_t i = 0; i < projection.expressions.size(); ++i) {
         materialized_indexes.emplace(DecorrelatedExpressionFingerprint(projection.expressions[i].get()), i);
@@ -181,6 +186,51 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
             expr_type);
     };
 
+    std::function<void(std::unique_ptr<Expression>&)> rewrite_allowed_refs =
+        [&](std::unique_ptr<Expression>& expr) {
+            if (!expr) {
+                return;
+            }
+            switch (expr->type) {
+                case ExpressionType::BOUND_COLUMN_REF: {
+                    auto* col_ref = static_cast<BoundColumnRefExpression*>(expr.get());
+                    if (child_allowed_tables.find(col_ref->binding.table_index.index) != child_allowed_tables.end()) {
+                        expr = materialize_expression(std::move(expr));
+                    }
+                    break;
+                }
+                case ExpressionType::BOUND_FUNCTION:
+                    for (auto& ch : static_cast<BoundFunctionExpression*>(expr.get())->children) {
+                        rewrite_allowed_refs(ch);
+                    }
+                    break;
+                case ExpressionType::BOUND_CONJUNCTION:
+                    for (auto& ch : static_cast<BoundConjunctionExpression*>(expr.get())->children) {
+                        rewrite_allowed_refs(ch);
+                    }
+                    break;
+                case ExpressionType::BOUND_CASE: {
+                    auto* c = static_cast<BoundCaseExpression*>(expr.get());
+                    for (auto& chk : c->case_checks) {
+                        rewrite_allowed_refs(chk.when_expr);
+                        rewrite_allowed_refs(chk.then_expr);
+                    }
+                    rewrite_allowed_refs(c->else_expr);
+                    break;
+                }
+                case ExpressionType::BOUND_CAST:
+                    rewrite_allowed_refs(static_cast<BoundCastExpression*>(expr.get())->child);
+                    break;
+                case ExpressionType::BOUND_AGGREGATE:
+                    for (auto& ch : static_cast<BoundAggregateExpression*>(expr.get())->children) {
+                        rewrite_allowed_refs(ch);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        };
+
     std::vector<std::unique_ptr<Expression>> rewritten_filters;
     for (auto& expression : lifted_filters) {
         std::unique_ptr<Expression> inner_expr;
@@ -191,7 +241,20 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
             continue;
         }
         if (ExpressionReferencesOnlyAllowedTables(expression.get(), allowed_tables)) {
+            projection.expressions.resize(initial_expr_count);
+            projection.output_names.resize(initial_name_count);
             return false;
+        }
+        if (ExpressionReferencesAnyAllowedTable(expression.get(), child_allowed_tables)) {
+            auto candidate = expression->Copy();
+            rewrite_allowed_refs(candidate);
+            if (ExpressionReferencesAnyAllowedTable(candidate.get(), child_allowed_tables)) {
+                projection.expressions.resize(initial_expr_count);
+                projection.output_names.resize(initial_name_count);
+                return false;
+            }
+            rewritten_filters.push_back(std::move(candidate));
+            continue;
         }
         rewritten_filters.push_back(std::move(expression));
     }

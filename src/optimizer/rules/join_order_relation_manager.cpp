@@ -29,7 +29,9 @@ bool IsReorderableJoinNode(LogicalOperator* op) {
         return false;
     }
     auto* join = static_cast<LogicalComparisonJoin*>(op);
-    return !join->dependent && !join->null_keys_match && (join->join_type == JOIN_INNER || IsSemiOrAntiJoinType(join->join_type));
+    return !join->dependent && !join->null_keys_match &&
+           (join->join_type == JOIN_INNER ||
+            (IsSemiOrAntiJoinType(join->join_type) && !join->conditions.empty()));
 }
 
 void RecomputeBinaryOperatorCardinality(LogicalOperator* plan) {

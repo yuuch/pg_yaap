@@ -660,28 +660,64 @@ BuildDependentJoin(QueryBinder &binder,
 	if (!subquery || !subquery->subquery_plan)
 		throw yaap::UnsupportedQueryException("Unsupported subquery predicate");
 
+	if (subquery->sublink_name == "ALL" && !top_level_where)
+		throw yaap::UnsupportedQueryException("Unsupported ALL subquery outside top-level WHERE");
+
+	auto make_bool_test_case = [](int booltesttype, std::unique_ptr<yaap::Expression> cond)
+		-> std::unique_ptr<yaap::Expression> {
+		if (!cond)
+			return nullptr;
+		if (booltesttype == IS_NOT_TRUE)
+		{
+			auto c = std::make_unique<yaap::BoundCaseExpression>(yaap::core::LogicalType::Boolean());
+			c->case_checks.push_back(yaap::CaseCheck{std::move(cond), MakeTypedBoolConst(false)});
+			c->else_expr = MakeTypedBoolConst(true);
+			return c;
+		}
+		const bool is_false = (booltesttype == IS_FALSE);
+		auto cond_copy = cond->Copy();
+		auto c = std::make_unique<yaap::BoundCaseExpression>(yaap::core::LogicalType::Boolean());
+		c->case_checks.push_back(yaap::CaseCheck{
+			MakeNullCheckExpr(false, std::move(cond)),
+			MakeTypedBoolConst(!is_false)});
+		c->case_checks.push_back(yaap::CaseCheck{
+			std::move(cond_copy),
+			MakeTypedBoolConst(!is_false)});
+		c->else_expr = MakeTypedBoolConst(is_false);
+		return c;
+	};
+
 	std::unique_ptr<yaap::LogicalOperator> right = std::move(subquery->subquery_plan);
 	int join_type = yaap::JOIN_SEMI;
 	if (subquery->sublink_name == "EXISTS")
-		join_type = yaap::JOIN_MARK;
+	{
+		if (top_level_where)
+			join_type = negated ? yaap::JOIN_ANTI : yaap::JOIN_SEMI;
+		else
+			join_type = yaap::JOIN_MARK;
+	}
 	else if (subquery->sublink_name == "ANY")
-		join_type = yaap::JOIN_MARK;
+	{
+		if (top_level_where && !negated)
+			join_type = yaap::JOIN_SEMI;
+		else
+			join_type = yaap::JOIN_MARK;
+	}
 	else if (subquery->sublink_name == "ALL")
+	{
 		join_type = negated ? yaap::JOIN_SEMI : yaap::JOIN_ANTI;
+	}
 	else if (subquery->sublink_name == "ROWCOMPARE" ||
 			 subquery->sublink_name == "EXPR" ||
 			 subquery->sublink_name == "MULTIEXPR")
+	{
 		join_type = yaap::JOIN_SINGLE;
+	}
 
 	auto join = std::make_unique<yaap::LogicalDependentJoin>(join_type);
 	join->dependent = true;
-	join->invert_result = negated;
+	join->invert_result = (join_type == yaap::JOIN_MARK) ? negated : false;
 	join->null_aware_mark = false;
-	if (join_type == yaap::JOIN_MARK)
-	{
-		join->mark_index = binder.GenerateTableIndex();
-		join->has_mark_index = true;
-	}
 	join->children.push_back(std::move(left));
 	join->children.push_back(std::move(right));
 
@@ -693,9 +729,15 @@ BuildDependentJoin(QueryBinder &binder,
 			size_t output_index = 0;
 			auto condition = RewriteSubqueryParams(std::move(subquery->children[0]), outputs, output_index);
 			if (condition)
+			{
+				if (subquery->sublink_name == "ALL")
+					condition = make_bool_test_case(negated ? IS_FALSE : IS_NOT_TRUE, std::move(condition));
 				join->conditions.push_back(std::move(condition));
+			}
 		}
 	}
+	if (subquery->sublink_name == "ALL" && join->conditions.empty())
+		throw yaap::UnsupportedQueryException("Unsupported ALL subquery without comparison condition");
 
 	if (subquery->sublink_name == "ANY" && (negated || !top_level_where))
 	{
@@ -715,7 +757,28 @@ BuildDependentJoin(QueryBinder &binder,
 				static_cast<yaap::BoundColumnRefExpression *>(function->children[0].get())->not_null &&
 				static_cast<yaap::BoundColumnRefExpression *>(function->children[1].get())->not_null;
 		}
-		join->null_aware_mark = !has_equality || !keys_proven_not_null;
+		if (top_level_where && negated && !has_equality)
+		{
+			/* Non-equality `NOT (x op ANY (subq))` lowers to ANTI join with
+			 * `(x op y) IS NOT FALSE` so any NULL comparison rejects the row. */
+			join->join_type = yaap::JOIN_ANTI;
+			join->invert_result = false;
+			join->null_aware_mark = false;
+			for (auto &condition : join->conditions)
+				condition = make_bool_test_case(IS_NOT_FALSE, std::move(condition));
+			if (join->conditions.empty())
+				throw yaap::UnsupportedQueryException("Unsupported negated ANY subquery without condition");
+		}
+		else
+		{
+			join->null_aware_mark = !has_equality || !keys_proven_not_null;
+		}
+	}
+
+	if (join->join_type == yaap::JOIN_MARK)
+	{
+		join->mark_index = binder.GenerateTableIndex();
+		join->has_mark_index = true;
 	}
 
 	if (!join->children.empty() && join->children[0] != nullptr)
@@ -727,7 +790,7 @@ BuildDependentJoin(QueryBinder &binder,
 	if (!join->correlated_columns.empty())
 	{
 		join->perform_delim = true;
-		join->any_join = (join_type == yaap::JOIN_MARK);
+		join->any_join = (join->join_type == yaap::JOIN_MARK);
 	}
 	else
 	{

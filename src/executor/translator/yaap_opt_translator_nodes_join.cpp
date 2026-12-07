@@ -478,13 +478,13 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	 * executor normally emits SEMI/ANTI matches from the probe side. When the
 	 * preserved output side is also the smaller build side, use a bitmap-backed
 	 * build-output mode so a large correlated subquery can be streamed as probe. */
-	const bool swap_sides = build_left;
+	bool swap_sides = build_left;
 	const bool semi_anti_output_right = right_output_semi_or_anti;
-	const bool semi_anti_output_on_build = semi_or_anti_join &&
+	bool semi_anti_output_on_build = semi_or_anti_join &&
 		(build_left != semi_anti_output_right);
-	const bool preserve_probe_side =
+	bool preserve_probe_side =
 		(left_outer_join && !swap_sides) || (right_outer_join && swap_sides);
-	const pg_yaap::pipeline::HashJoinMatchMode join_mode =
+	pg_yaap::pipeline::HashJoinMatchMode join_mode =
 		mark_join ? (join.invert_result && !mark_output_requested
 			? pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT
 			: pg_yaap::pipeline::HashJoinMatchMode::MARK) :
@@ -1173,12 +1173,20 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		left_keys.empty() &&
 		right_keys.empty() &&
 		residuals.empty();
-	const bool residual_only_semi_anti_join =
+	const bool zero_key_semi_anti_join =
 		semi_or_anti_join &&
 		left_keys.empty() &&
-		right_keys.empty() &&
-		!residuals.empty();
-	if ((!scalar_residual_join && !scalar_zero_key_join && !residual_only_semi_anti_join && left_keys.empty()) ||
+		right_keys.empty();
+	if (zero_key_semi_anti_join && semi_anti_output_on_build)
+	{
+		swap_sides = semi_anti_output_right;
+		semi_anti_output_on_build = false;
+		preserve_probe_side = false;
+		join_mode = (join.join_type == yaap::JOIN_SEMI)
+			? pg_yaap::pipeline::HashJoinMatchMode::SEMI
+			: pg_yaap::pipeline::HashJoinMatchMode::ANTI;
+	}
+	if ((!scalar_residual_join && !scalar_zero_key_join && !zero_key_semi_anti_join && left_keys.empty()) ||
 		left_keys.size() != right_keys.size())
 	{
 		if (pg_yaap_trace_hooks)
