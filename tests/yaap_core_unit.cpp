@@ -1056,20 +1056,95 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		ExprExecutor::Execute(ctx, batch, p);
 		assert(arena.TryInt32Slot(1)[0] == -1 && arena.TryInt32Slot(1)[1] == -1 && arena.TryInt32Slot(1)[2] == -2);
 
-		/* CastDateToTimestamp overflow */
-		arena.SetInt32Constant(2, std::numeric_limits<int32_t>::max(), false);
-		ExprProgram p2;
-		uint16_t f_d2t = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
-		SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_d2t, {}, 0, 0, MakeStepOperand(3, LogicalType::Timestamp()), 0, 0, 0};
-		std::vector<StepOperand> a2{MakeStepOperand(2, LogicalType::Date())};
-		p2.AppendStep(s2, &a2);
-		p2.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
-		p2.ResolveBindings();
-		bool caught_dt_ov = false;
-		try { ExprExecutor::Execute(ctx, batch, p2); }
-		catch (const CoreEvalError &e) { assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); caught_dt_ov = true; }
-		assert(caught_dt_ov);
+		/* CastDateToTimestamp & CastTimestampToDate: +/-infinity sentinels preserved, finite edges, PG range overflow */
+		{
+			TestEvalBatchArena cast_arena;
+			cast_arena.phys_count = 3;
+			EvalBatch cast_batch{3, false, nullptr, 0, &cast_arena};
+			EvalCtx cast_ctx{};
+
+			cast_arena.SetInt32Constant(0, std::numeric_limits<int32_t>::max(), false);
+			ExprProgram p2;
+			uint16_t f_d2t = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
+			SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_d2t, {}, 0, 0, MakeStepOperand(1, LogicalType::Timestamp()), 0, 0, 0};
+			std::vector<StepOperand> a2{MakeStepOperand(0, LogicalType::Date())};
+			p2.AppendStep(s2, &a2);
+			p2.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			p2.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == std::numeric_limits<int64_t>::max());
+
+			cast_arena.SetInt32Constant(0, std::numeric_limits<int32_t>::min(), false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == std::numeric_limits<int64_t>::min());
+
+			cast_arena.SetInt32Constant(0, -2451545, false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == int64_t{-2451545} * 86400000000LL);
+
+			cast_arena.SetInt32Constant(0, 106751982, false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == int64_t{106751982} * 86400000000LL);
+
+			cast_arena.SetInt32Constant(0, 106751983, false);
+			bool caught_dt_ov = false;
+			try { ExprExecutor::Execute(cast_ctx, cast_batch, p2); }
+			catch (const CoreEvalError &e) { assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); caught_dt_ov = true; }
+			assert(caught_dt_ov);
+
+			auto *dvec = cast_arena.EnsureInt32Slot(2);
+			cast_arena.EnsureValiditySlot(2);
+			dvec[0] = std::numeric_limits<int32_t>::max();
+			dvec[1] = std::numeric_limits<int32_t>::min();
+			dvec[2] = 0;
+			ExprProgram p2v;
+			uint16_t f_d2tv = p2v.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
+			SerializedExprStep s2v{StepKind::CALL_SCALAR, 0, f_d2tv, {}, 0, 0, MakeStepOperand(3, LogicalType::Timestamp()), 0, 0, 0};
+			std::vector<StepOperand> a2v{MakeStepOperand(2, LogicalType::Date())};
+			p2v.AppendStep(s2v, &a2v);
+			p2v.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+			p2v.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2v);
+			assert(cast_arena.TryInt64Slot(3)[0] == std::numeric_limits<int64_t>::max());
+			assert(cast_arena.TryInt64Slot(3)[1] == std::numeric_limits<int64_t>::min());
+			assert(cast_arena.TryInt64Slot(3)[2] == 0);
+
+			cast_arena.SetInt64Constant(4, std::numeric_limits<int64_t>::max(), false);
+			ExprProgram p2b;
+			uint16_t f_t2d_inf = p2b.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastTimestampToDate, "date", {LogicalType::Timestamp()}, LogicalType::Date()));
+			SerializedExprStep s2b{StepKind::CALL_SCALAR, 0, f_t2d_inf, {}, 0, 0, MakeStepOperand(5, LogicalType::Date()), 0, 0, 0};
+			std::vector<StepOperand> a2b{MakeStepOperand(4, LogicalType::Timestamp())};
+			p2b.AppendStep(s2b, &a2b);
+			p2b.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+			p2b.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2b);
+			assert(cast_arena.IsConstant(5) && cast_arena.ConstantInt32(5) == std::numeric_limits<int32_t>::max());
+
+			cast_arena.SetInt64Constant(4, std::numeric_limits<int64_t>::min(), false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2b);
+			assert(cast_arena.IsConstant(5) && cast_arena.ConstantInt32(5) == std::numeric_limits<int32_t>::min());
+
+			auto *tvec = cast_arena.EnsureInt64Slot(6);
+			cast_arena.EnsureValiditySlot(6);
+			tvec[0] = std::numeric_limits<int64_t>::max();
+			tvec[1] = std::numeric_limits<int64_t>::min();
+			tvec[2] = -1LL;
+			ExprProgram p2bv;
+			uint16_t f_t2dv = p2bv.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastTimestampToDate, "date", {LogicalType::Timestamp()}, LogicalType::Date()));
+			SerializedExprStep s2bv{StepKind::CALL_SCALAR, 0, f_t2dv, {}, 0, 0, MakeStepOperand(7, LogicalType::Date()), 0, 0, 0};
+			std::vector<StepOperand> a2bv{MakeStepOperand(6, LogicalType::Timestamp())};
+			p2bv.AppendStep(s2bv, &a2bv);
+			p2bv.exprs.push_back(BoundExprDesc{0, 1, 7, 0, 0});
+			p2bv.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2bv);
+			assert(cast_arena.TryInt32Slot(7)[0] == std::numeric_limits<int32_t>::max());
+			assert(cast_arena.TryInt32Slot(7)[1] == std::numeric_limits<int32_t>::min());
+			assert(cast_arena.TryInt32Slot(7)[2] == -1);
+		}
 
 		/* DateAddDays & DateSubDays */
 		auto *d1 = arena.EnsureInt32Slot(4);

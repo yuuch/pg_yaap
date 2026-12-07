@@ -848,7 +848,7 @@ def test_bug13():
     )
     assert_parity(
         'bug13_union_all_bpchar_varchar',
-        "SELECT k, ch FROM (SELECT k, ch FROM s1 UNION ALL SELECT k, ch FROM s2) u ORDER BY k NULLS LAST, ch NULLS LAST, length(ch || 'x');",
+        "SELECT src, k, ch FROM (SELECT 1 AS src, k, ch FROM s1 UNION ALL SELECT 2 AS src, k, ch FROM s2) u ORDER BY k NULLS LAST, ch NULLS LAST, src;",
         expect_yaap=True,
     )
     assert_parity(
@@ -985,6 +985,37 @@ def test_bug15():
     )
 
 
+def test_bug16():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE t_dt_cast (id int, dt date, ts timestamp);
+INSERT INTO t_dt_cast VALUES
+  (1, '2024-06-15', '2024-06-15 12:34:56.789'),
+  (2, 'infinity', 'infinity'),
+  (3, '-infinity', '-infinity'),
+  (4, '4714-11-24 BC', '4714-11-24 00:00:00 BC'),
+  (5, '294276-12-31', '294276-12-31 23:59:59.999999'),
+  (6, NULL, NULL),
+  (7, '294277-01-01', '294276-12-31 00:00:00');
+""")
+    assert_parity(
+        'bug16_timestamp_to_date_infinity_and_edges',
+        'SELECT id, ts::date, ts::date::text FROM t_dt_cast WHERE id <= 6 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug16_date_to_timestamp_infinity_and_edges',
+        'SELECT id, dt::timestamp, dt::timestamp::text FROM t_dt_cast WHERE id <= 6 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug16_date_to_timestamp_out_of_range',
+        'SELECT id, dt::timestamp FROM t_dt_cast WHERE id = 7;',
+        'out of range for timestamp',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1003,6 +1034,7 @@ def main():
         test_bug13()
         test_bug14()
         test_bug15()
+        test_bug16()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

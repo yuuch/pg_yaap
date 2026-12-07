@@ -1287,18 +1287,28 @@ CastBoolToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 
 struct DateToTimestampOp {
 	static constexpr int64_t kUsecPerDay = 86400000000LL;
+	/* Match PostgreSQL date2timestamp_opt_overflow:
+	 * [DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE)
+	 * = [-2451545, 106751983). Infinity sentinels map directly to timestamp +/-infinity. */
+	static constexpr int32_t kPgTimestampMinDay = -2451545;
+	static constexpr int32_t kPgTimestampEndDay = 106751983;
 	static inline bool WillOverflow(int32_t d) noexcept
 	{
-		int64_t tmp = 0;
-		return __builtin_mul_overflow(static_cast<int64_t>(d), kUsecPerDay, &tmp);
+		if (d == std::numeric_limits<int32_t>::min() || d == std::numeric_limits<int32_t>::max())
+			return false;
+		return d < kPgTimestampMinDay || d >= kPgTimestampEndDay;
 	}
 	static inline int64_t ApplyUnchecked(int32_t d) noexcept
 	{
+		if (d == std::numeric_limits<int32_t>::min())
+			return std::numeric_limits<int64_t>::min();
+		if (d == std::numeric_limits<int32_t>::max())
+			return std::numeric_limits<int64_t>::max();
 		return static_cast<int64_t>(d) * kUsecPerDay;
 	}
 	[[noreturn]] static inline void ThrowOverflow()
 	{
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "timestamp out of range");
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "date out of range for timestamp");
 	}
 };
 
@@ -1346,6 +1356,10 @@ struct TimestampToDateOp {
 	static constexpr int64_t kUsecPerDay = 86400000000LL;
 	static inline int32_t Apply(int64_t ts) noexcept
 	{
+		if (ts == std::numeric_limits<int64_t>::min())
+			return std::numeric_limits<int32_t>::min();
+		if (ts == std::numeric_limits<int64_t>::max())
+			return std::numeric_limits<int32_t>::max();
 		int64_t days = ts / kUsecPerDay;
 		if (ts < 0 && (ts % kUsecPerDay) != 0)
 			--days;
