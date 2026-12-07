@@ -97,6 +97,7 @@ void CollectColumnBindingsByMask(Expression* expression,
         case ExpressionType::BOUND_AGGREGATE:
         case ExpressionType::BOUND_SUBQUERY:
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
         case ExpressionType::BOUND_COMPARISON:
         case ExpressionType::OPAQUE:
             return;
@@ -165,6 +166,7 @@ uint64_t ExtractExpressionMask(Expression* expression) {
             return ExtractExpressionMask(static_cast<BoundCastExpression*>(expression)->child.get());
         case ExpressionType::BOUND_SUBQUERY:
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
         case ExpressionType::BOUND_COMPARISON:
         case ExpressionType::OPAQUE:
             return 0;
@@ -232,6 +234,7 @@ bool TryExtractJoinSides(Expression* expression, uint64_t& left_mask, uint64_t& 
         }
         case ExpressionType::BOUND_COLUMN_REF:
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
         case ExpressionType::BOUND_AGGREGATE:
         case ExpressionType::BOUND_CASE:
         case ExpressionType::BOUND_CAST:

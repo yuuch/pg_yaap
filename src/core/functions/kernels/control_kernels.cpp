@@ -1,6 +1,7 @@
 #include "functions/kernels/builtin_kernels.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/unary_executor.hpp"
+#include "expression/host_runtime_bridge.hpp"
 #include "util/bitmask_util.hpp"
 
 #include <algorithm>
@@ -767,6 +768,165 @@ CoalesceFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const
 }
 
 void
+MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	arena.ClearConstant(step.out.slot);
+	if (step.n_args == 0)
+	{
+		EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
+		return;
+	}
+
+	struct ArgMeta {
+		const StepOperand *op = nullptr;
+		const EvalValidityMask *validity = nullptr;
+		const EvalStringRef *str_col = nullptr;
+		bool is_const = false;
+		bool const_null = false;
+		bool has_nulls = false;
+	};
+	ArgMeta inline_metas[kSigMaxInlineArgs]{};
+	std::vector<ArgMeta> extra_metas;
+	ArgMeta *metas = inline_metas;
+	if (step.n_args > kSigMaxInlineArgs)
+	{
+		extra_metas.resize(step.n_args);
+		metas = extra_metas.data();
+	}
+
+	const PhysicalType bank = step.out.BankType();
+	bool any_may = false;
+	for (uint8_t i = 0; i < step.n_args; ++i)
+	{
+		const StepOperand &op = program.GetArg(step, i);
+		ArgMeta &m = metas[i];
+		m.op = &op;
+		m.is_const = arena.IsConstant(op.slot);
+		if (m.is_const)
+		{
+			m.const_null = arena.ConstantIsNull(op.slot);
+		}
+		else
+		{
+			EnsureMaterializedFlat(arena, op);
+			m.validity = arena.TryValiditySlot(op.slot);
+			m.has_nulls = ColumnHasNulls(m.validity, batch.physical_count);
+			if (bank == PhysicalType::STRING)
+				m.str_col = arena.EnsureStringSlot(op.slot);
+		}
+		any_may |= DecimalOperandMayHaveSpecial(ctx, arena, op);
+	}
+	arena.SetDecimalMayHaveSpecial(step.out.slot, any_may);
+
+	const bool is_least = (step.bind_data.sub_op != 0);
+	const bool trim_spaces = ((step.bind_data.flags & 0x1u) != 0);
+	const bool use_collation = ((step.bind_data.flags & 0x2u) != 0);
+	const uint32_t coll_tag = static_cast<uint32_t>(step.bind_data.i64);
+	const HostRuntimeBridge *bridge = use_collation ? GetHostRuntimeBridge() : nullptr;
+
+	auto cmp_rows = [&](uint8_t a_idx, uint8_t b_idx, uint16_t row) -> int {
+		const StepOperand &aop = *metas[a_idx].op;
+		const StepOperand &bop = *metas[b_idx].op;
+		switch (bank)
+		{
+			case PhysicalType::INT8:
+			{
+				const uint8_t av = static_cast<uint8_t>(ReadIntFromOperandRow(arena, aop, row));
+				const uint8_t bv = static_cast<uint8_t>(ReadIntFromOperandRow(arena, bop, row));
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::INT16:
+			{
+				const int16_t av = static_cast<int16_t>(ReadIntFromOperandRow(arena, aop, row));
+				const int16_t bv = static_cast<int16_t>(ReadIntFromOperandRow(arena, bop, row));
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::INT32:
+			{
+				const int32_t av = static_cast<int32_t>(ReadIntFromOperandRow(arena, aop, row));
+				const int32_t bv = static_cast<int32_t>(ReadIntFromOperandRow(arena, bop, row));
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::UINT32:
+			{
+				const uint32_t av = static_cast<uint32_t>(ReadIntFromOperandRow(arena, aop, row));
+				const uint32_t bv = static_cast<uint32_t>(ReadIntFromOperandRow(arena, bop, row));
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::INT64:
+			{
+				const int64_t av = ReadIntFromOperandRow(arena, aop, row);
+				const int64_t bv = ReadIntFromOperandRow(arena, bop, row);
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::INT128:
+			{
+				const NumericWideInt av = ReadWideRowOrConst(arena, aop, row);
+				const NumericWideInt bv = ReadWideRowOrConst(arena, bop, row);
+				return (av < bv) ? -1 : (av > bv ? 1 : 0);
+			}
+			case PhysicalType::FLOAT32:
+				return CompareFloatPg(ReadFloat32RowOrConst(arena, aop, row),
+									  ReadFloat32RowOrConst(arena, bop, row));
+			case PhysicalType::FLOAT64:
+				return CompareDoublePg(ReadDoubleRowOrConst(arena, aop, row),
+									   ReadDoubleRowOrConst(arena, bop, row));
+			case PhysicalType::STRING:
+			{
+				const EvalStringRef aref = metas[a_idx].is_const
+					? arena.ConstantString(aop.slot)
+					: metas[a_idx].str_col[row];
+				const EvalStringRef bref = metas[b_idx].is_const
+					? arena.ConstantString(bop.slot)
+					: metas[b_idx].str_col[row];
+				const char *ap = batch.GetStringPtr(aref);
+				const char *bp = batch.GetStringPtr(bref);
+				const uint32_t alen = trim_spaces ? TrimTrailingSpacesLen(ap, aref.len) : aref.len;
+				const uint32_t blen = trim_spaces ? TrimTrailingSpacesLen(bp, bref.len) : bref.len;
+				if (use_collation && bridge != nullptr)
+					return bridge->CompareTextCollation(ap, alen, bp, blen, coll_tag);
+				const uint32_t mlen = std::min(alen, blen);
+				const int c = mlen > 0 ? std::memcmp(ap, bp, mlen) : 0;
+				if (c != 0)
+					return c < 0 ? -1 : 1;
+				return (alen < blen) ? -1 : (alen > blen ? 1 : 0);
+			}
+			default:
+				throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported MinMaxFn bank");
+		}
+	};
+
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		int best = -1;
+		for (uint8_t i = 0; i < step.n_args; ++i)
+		{
+			const ArgMeta &m = metas[i];
+			const bool is_null = m.is_const ? m.const_null : (m.has_nulls && m.validity->row_is_null(row));
+			if (is_null)
+				continue;
+			if (best < 0)
+			{
+				best = static_cast<int>(i);
+				continue;
+			}
+			const int cmp = cmp_rows(i, static_cast<uint8_t>(best), row);
+			if (is_least ? (cmp < 0) : (cmp > 0))
+				best = static_cast<int>(i);
+		}
+		if (best < 0)
+		{
+			out_v->set_null(row);
+			return;
+		}
+		CopySingleOperandRowToOut(arena, batch, *metas[best].op, step.out, row);
+		out_v->set_valid(row);
+	});
+}
+
+void
 CopySlotFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
 {
 	EvalBatchArena &arena = *batch.arena;
@@ -871,6 +1031,7 @@ RegisterControlKernels(FunctionRegistry &reg)
 	reg.RegisterKernel(NativeKernelId::kIsNotFalse, "ctrl.is_not_false", IsFalseFn<true>, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kNullIf, "ctrl.nullif", NullIfFn, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kCoalesce, "ctrl.coalesce", CoalesceFn, kNullAwareProps);
+	reg.RegisterKernel(NativeKernelId::kMinMax, "ctrl.min_max", MinMaxFn, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kCopySlot, "ctrl.copy_slot", CopySlotFn, kStrictProps);
 
 	reg.RegisterOverload("and", {LogicalTypeId::BOOLEAN, LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN,

@@ -208,6 +208,11 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
             ss << "const(" << (constant->IsNull() ? "NULL" : constant->Text()) << ")";
             break;
         }
+        case ExpressionType::BOUND_SQL_VALUE: {
+            auto* sv = static_cast<BoundSqlValueExpression*>(expression);
+            ss << "sqlval(" << sv->name << ")";
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             ss << "fn(" << function->function_name << ":";

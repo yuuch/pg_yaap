@@ -266,6 +266,59 @@ SubLinkName(int sublink_type)
 	}
 }
 
+const char *
+SqlValueOpName(SQLValueFunctionOp op) noexcept
+{
+	switch (op)
+	{
+		case SVFOP_CURRENT_DATE:        return "CURRENT_DATE";
+		case SVFOP_CURRENT_TIME:        return "CURRENT_TIME";
+		case SVFOP_CURRENT_TIME_N:      return "CURRENT_TIME(n)";
+		case SVFOP_CURRENT_TIMESTAMP:   return "CURRENT_TIMESTAMP";
+		case SVFOP_CURRENT_TIMESTAMP_N: return "CURRENT_TIMESTAMP(n)";
+		case SVFOP_LOCALTIME:           return "LOCALTIME";
+		case SVFOP_LOCALTIME_N:         return "LOCALTIME(n)";
+		case SVFOP_LOCALTIMESTAMP:      return "LOCALTIMESTAMP";
+		case SVFOP_LOCALTIMESTAMP_N:    return "LOCALTIMESTAMP(n)";
+		case SVFOP_CURRENT_ROLE:        return "CURRENT_ROLE";
+		case SVFOP_CURRENT_USER:        return "CURRENT_USER";
+		case SVFOP_USER:                return "USER";
+		case SVFOP_SESSION_USER:        return "SESSION_USER";
+		case SVFOP_CURRENT_CATALOG:     return "CURRENT_CATALOG";
+		case SVFOP_CURRENT_SCHEMA:      return "CURRENT_SCHEMA";
+	}
+	return "SQLVALUE";
+}
+
+bool
+IsSupportedMinMaxType(const LogicalType &lt) noexcept
+{
+	switch (lt.id)
+	{
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::UINTEGER:
+		case LogicalTypeId::REAL:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIME:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMPTZ:
+		case LogicalTypeId::UUID:
+		case LogicalTypeId::VARBINARY:
+			return true;
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BPCHAR:
+			return lt.SupportsByteHashEq();
+		default:
+			return false;
+	}
+}
+
 }  // namespace
 
 namespace binder_detail {
@@ -509,218 +562,23 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 							uintptr_t datum_bits,
 							bool is_null)
 {
-	const Datum value = static_cast<Datum>(datum_bits);
-	if (static_cast<Oid>(type_oid) == UNKNOWNOID)
+	yaap::core::Value val;
+	std::string err;
+	if (!yaap::postgres::PgEdgeCodec::DatumToValue(
+			static_cast<Oid>(type_oid),
+			typmod,
+			static_cast<Oid>(collid),
+			static_cast<Datum>(datum_bits),
+			is_null,
+			type_registry_,
+			&type_registry_,
+			val,
+			&err))
 	{
-		LogicalType lt = LogicalType::Varchar(
-			collid, yaap::core::kCapPassThroughSafe | yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable);
-		if (is_null)
-			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(lt));
-		const char *cstr = DatumGetCString(value);
-		return std::make_unique<yaap::BoundConstantExpression>(
-			yaap::core::Value::Varchar(std::string(cstr != nullptr ? cstr : ""), lt));
+		throw yaap::UnsupportedQueryException(
+			!err.empty() ? err : "Unsupported constant datum conversion");
 	}
-
-	TypeBindResult tb = TypeBinder::BindType(type_oid, typmod, collid, type_registry_);
-	if (is_null)
-		return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(tb.logical_type));
-
-	LogicalType lt = tb.logical_type;
-	std::string text_val;
-	if (tb.canonical_oid == BOOLOID)
-	{
-		text_val = DatumGetBool(value) ? "true" : "false";
-	}
-	else
-	{
-		Oid out_fn = InvalidOid;
-		bool is_varlena = false;
-		getTypeOutputInfo(static_cast<Oid>(tb.canonical_oid), &out_fn, &is_varlena);
-		if (OidIsValid(out_fn))
-		{
-			char *printed = OidOutputFunctionCall(out_fn, value);
-			if (printed != nullptr)
-			{
-				text_val.assign(printed);
-				pfree(printed);
-			}
-		}
-	}
-
-	auto out = std::make_unique<yaap::BoundConstantExpression>(text_val, false, lt);
-
-	switch (lt.id)
-	{
-		case LogicalTypeId::BOOLEAN:
-			out->val.SetInt64(DatumGetBool(value) ? 1 : 0);
-			break;
-		case LogicalTypeId::TINYINT:
-			out->val.SetInt64(static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value))));
-			break;
-		case LogicalTypeId::SMALLINT:
-			out->val.SetInt64(DatumGetInt16(value));
-			break;
-		case LogicalTypeId::INTEGER:
-			out->val.SetInt64(DatumGetInt32(value));
-			break;
-		case LogicalTypeId::DATE:
-			out->val.SetInt64(DatumGetDateADT(value));
-			break;
-		case LogicalTypeId::UINTEGER:
-			out->val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetUInt32(value))));
-			break;
-		case LogicalTypeId::BIGINT:
-			out->val.SetInt64(DatumGetInt64(value));
-			break;
-		case LogicalTypeId::TIME:
-			out->val.SetInt64(DatumGetTimeADT(value));
-			break;
-		case LogicalTypeId::TIMESTAMP:
-			out->val.SetInt64(DatumGetTimestamp(value));
-			break;
-		case LogicalTypeId::TIMESTAMPTZ:
-			out->val.SetInt64(DatumGetTimestampTz(value));
-			break;
-		case LogicalTypeId::REAL:
-			out->val.SetFloat64(static_cast<double>(DatumGetFloat4(value)));
-			break;
-		case LogicalTypeId::DOUBLE:
-			out->val.SetFloat64(DatumGetFloat8(value));
-			break;
-		case LogicalTypeId::DECIMAL:
-		{
-			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-			if (raw_vl == nullptr)
-				throw yaap::UnsupportedQueryException("Unsupported query shape: null NUMERIC constant");
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(value) : raw_vl;
-			Datum unpacked_datum = PointerGetDatum(packed_vl);
-			struct PackedCleanup {
-				struct varlena *raw;
-				struct varlena *packed;
-				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
-			} cleanup{raw_vl, packed_vl};
-
-			if (yaap::postgres::PgNumericIsSpecial(packed_vl))
-			{
-				/*
-				 * NaN / Infinity have no digits.  Like any NUMERIC constant they
-				 * take the type it is cast to; an unconstrained one is the default
-				 * DECIMAL(18, 3).  The value is the code of the special value in
-				 * the bank of that type (see types/decimal.hpp).
-				 */
-				const int sign = yaap::postgres::PgNumericInfinitySign(packed_vl);
-				if (lt.physical_type == yaap::core::PhysicalType::INT128)
-				{
-					out->val.SetInt128(sign > 0 ? yaap::core::kDecimalInfinity
-									 : (sign < 0) ? yaap::core::kDecimalNegInfinity
-												  : yaap::core::kDecimalNaN);
-				}
-				else
-				{
-					out->val.SetInt64(sign > 0 ? yaap::core::kDecimal64Infinity
-									 : (sign < 0) ? yaap::core::kDecimal64NegInfinity
-												  : yaap::core::kDecimal64NaN);
-				}
-				break;
-			}
-			if (tb.canonical_typmod < VARHDRSZ)
-			{
-				const int actual_dscale = yaap::postgres::PgNumericDscale(packed_vl);
-				if (actual_dscale < 0 || actual_dscale > 18)
-					throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant scale out of range");
-				lt.scale = static_cast<int8_t>(actual_dscale);
-				out->val.SetType(lt);
-				out->return_type = lt;
-			}
-			core::NumericWideInt cw{};
-			if (!yaap::postgres::TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
-				throw yaap::UnsupportedQueryException("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
-			out->val.SetInt128(cw);
-			/* The 64-bit bank reserves INT64_MIN, INT64_MAX and three special codes:
-			 * a finite constant that does not fit DecimalFitsBank64 goes to the
-			 * 128-bit bank. */
-			if (core::DecimalFitsBank64(cw))
-			{
-				out->val.SetInt64(static_cast<int64_t>(cw));
-			}
-			else
-			{
-				lt.precision = 38;
-				lt.physical_type = PhysicalType::INT128;
-				out->val.SetType(lt);
-				out->return_type = lt;
-			}
-			break;
-		}
-		case LogicalTypeId::VARCHAR:
-		case LogicalTypeId::BPCHAR:
-		case LogicalTypeId::VARBINARY:
-		{
-			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-			struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
-			out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
-			if (packed != raw)
-				pfree(packed);
-			break;
-		}
-		case LogicalTypeId::UUID:
-		{
-			pg_uuid_t *u = DatumGetUUIDP(value);
-			out->val.SetRawBytes(std::string(reinterpret_cast<const char *>(u->data), UUID_LEN));
-			break;
-		}
-		case LogicalTypeId::INTERVAL:
-		case LogicalTypeId::TIMETZ:
-		{
-			const uint16_t flen = (tb.codec.fixed_len > 0) ? tb.codec.fixed_len : lt.fixed_byte_len;
-			if (flen > 0)
-				out->val.SetRawBytes(std::string(DatumGetPointer(value), flen));
-			break;
-		}
-		case LogicalTypeId::EXTERNAL:
-		{
-			if (tb.codec.kind == PgCodecKind::kName)
-			{
-				const char *s = NameStr(*DatumGetName(value));
-				out->val.SetRawBytes(std::string(s, strnlen(s, NAMEDATALEN)));
-			}
-			else if (tb.codec.kind == PgCodecKind::kUInt32Oid)
-			{
-				out->val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(value))));
-			}
-			else if (tb.codec.kind == PgCodecKind::kByValPassThrough)
-			{
-				int64_t iv = 0;
-				if (tb.codec.byval_len == 1) iv = static_cast<int8_t>(DatumGetUInt8(value));
-				else if (tb.codec.byval_len == 2) iv = DatumGetInt16(value);
-				else if (tb.codec.byval_len == 4) iv = DatumGetInt32(value);
-				else iv = DatumGetInt64(value);
-				out->val.SetInt64(iv);
-			}
-			else if (tb.codec.kind == PgCodecKind::kFixedPassThrough)
-			{
-				out->val.SetRawBytes(std::string(DatumGetPointer(value), tb.codec.fixed_len));
-			}
-			else if (tb.codec.kind == PgCodecKind::kVarlenaPassThrough)
-			{
-				struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-				struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
-				out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
-				if (packed != raw)
-					pfree(packed);
-			}
-			else if (tb.codec.kind == PgCodecKind::kCString)
-			{
-				const char *s = DatumGetCString(value);
-				out->val.SetRawBytes(std::string(s != nullptr ? s : ""));
-			}
-			break;
-		}
-		default:
-			break;
-	}
-
-	return out;
+	return std::make_unique<yaap::BoundConstantExpression>(std::move(val));
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>
@@ -1721,6 +1579,83 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		ListCell *lc;
 		foreach(lc, gf->refs)
 			fn->children.push_back(MakeTypedInt32Const(lfirst_int(lc)));
+		return fn;
+	}
+
+	if (IsA(pg_expr, SQLValueFunction))
+	{
+		SQLValueFunction *svf = reinterpret_cast<SQLValueFunction *>(pg_expr);
+		const LogicalType ret_lt = TypeBinder::BindType(
+			static_cast<uint32_t>(svf->type),
+			svf->typmod,
+			InvalidOid,
+			type_registry_).logical_type;
+		if (!ret_lt.IsValid() || !ret_lt.IsPassThroughSafe())
+			throw yaap::UnsupportedQueryException("Unsupported SQLValueFunction return type");
+		return std::make_unique<yaap::BoundSqlValueExpression>(
+			static_cast<uint16_t>(svf->op),
+			static_cast<uint32_t>(svf->type),
+			svf->typmod,
+			SqlValueOpName(svf->op),
+			ret_lt);
+	}
+
+	if (IsA(pg_expr, MinMaxExpr))
+	{
+		MinMaxExpr *mm = reinterpret_cast<MinMaxExpr *>(pg_expr);
+		if (mm->args == nullptr || list_length(mm->args) == 0)
+			throw yaap::UnsupportedQueryException("Unsupported empty MinMaxExpr");
+
+		const Oid eff_coll = OidIsValid(mm->inputcollid) ? mm->inputcollid : mm->minmaxcollid;
+		const int32 mm_typmod = exprTypmod(pg_expr);
+		LogicalType ret_lt = TypeBinder::BindType(
+			static_cast<uint32_t>(mm->minmaxtype),
+			mm_typmod,
+			static_cast<uint32_t>(eff_coll),
+			type_registry_).logical_type;
+		if (!IsSupportedMinMaxType(ret_lt))
+			throw yaap::UnsupportedQueryException("Unsupported MinMaxExpr argument/return type");
+
+		std::vector<std::unique_ptr<yaap::Expression>> raw_children;
+		std::vector<const yaap::Expression *> branch_ptrs;
+		ListCell *lc;
+		foreach(lc, mm->args)
+		{
+			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
+			if (!arg)
+				throw yaap::UnsupportedQueryException("Failed to bind MinMaxExpr argument");
+			branch_ptrs.push_back(arg.get());
+			raw_children.push_back(std::move(arg));
+		}
+		if (mm_typmod < VARHDRSZ)
+			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
+		if (ret_lt.id == LogicalTypeId::BPCHAR && ret_lt.IsSingleByteChar())
+			ret_lt.flags &= ~yaap::core::kFlagBpcharSingleByte;
+
+		std::vector<LogicalType> arg_lts;
+		arg_lts.reserve(raw_children.size());
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		children.reserve(raw_children.size());
+		for (auto &arg : raw_children)
+		{
+			arg = CastOrAdoptType(std::move(arg), ret_lt, type_registry_);
+			arg_lts.push_back(arg->return_type);
+			children.push_back(std::move(arg));
+		}
+
+		const char *fname = (mm->op == IS_LEAST) ? "least" : "greatest";
+		auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+			NativeKernelId::kMinMax, fname, std::move(arg_lts), ret_lt);
+		bf.bind_data.sub_op = (mm->op == IS_LEAST) ? 1 : 0;
+		if (ret_lt.TrimsTrailingSpaces())
+			bf.bind_data.flags |= 0x1;
+		if (ret_lt.IsStringLike() && !ret_lt.SupportsByteOrder())
+		{
+			bf.bind_data.flags |= 0x2;
+			bf.bind_data.i64 = static_cast<int64_t>(eff_coll);
+		}
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), ret_lt);
+		fn->children = std::move(children);
 		return fn;
 	}
 

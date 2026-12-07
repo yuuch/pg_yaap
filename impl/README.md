@@ -32,7 +32,7 @@ Baseline branch: `origin/main` (`6dfe84a`, including PR #35 `feat/streaming-outp
 | 07 | §3.6 | [07_window_filter_clause.md](./07_window_filter_clause.md) | Support `WindowFunc::aggfilter` (`FILTER (WHERE ...)`) for window aggregate functions | Implemented |
 | 08 | §3.7 | [08_window_range_offset_frames.md](./08_window_range_offset_frames.md) | Support `RANGE` forward `CURRENT ROW .. UNBOUNDED FOLLOWING` and numeric/date/interval offset frames | Implemented |
 | 09 | §3.10 | [09_explain_analyze_and_ddl_hook.md](./09_explain_analyze_and_ddl_hook.md) | Per-operator `EXPLAIN ANALYZE` actual rows/timing telemetry + clean removal of ASCII DDL prefix skip | Implemented |
-| 10 | §4.3.1–4.3.2 | [10_sql_value_function_and_minmax_expr.md](./10_sql_value_function_and_minmax_expr.md) | Fold `SQLValueFunction` (with `transientPlan`/`dependsOnRole`) + native `MinMaxExpr` (`GREATEST`/`LEAST`) kernels | Pending |
+| 10 | §4.3.1–4.3.2 | [10_sql_value_function_and_minmax_expr.md](./10_sql_value_function_and_minmax_expr.md) | Resolve `SQLValueFunction` via runtime leaf at `ExecutorStart` + native `MinMaxExpr` (`GREATEST`/`LEAST`) kernels | Implemented |
 | 11 | §4.1 + §8 | [11_param_extern_prepared_queries.md](./11_param_extern_prepared_queries.md) | Support `PARAM_EXTERN` (`$1, $2`) via both Custom Plan constant binding and Generic Plan runtime param slots | Pending |
 | 12 | §5.1–5.2 | [12_virtual_generated_columns_and_temp_tables.md](./12_virtual_generated_columns_and_temp_tables.md) | Inline PG 18 `VIRTUAL` generated columns in `QueryBinder` + scan `TEMP TABLE` under `requires_leader_only` | Pending |
 

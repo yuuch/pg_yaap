@@ -36,6 +36,13 @@ public:
 		const yaap::core::FunctionSignature &signature,
 		const yaap::core::FunctionProperties &properties,
 		void *bind_memory_ctx) const override;
+
+	int CompareTextCollation(
+		const char *a,
+		uint32_t alen,
+		const char *b,
+		uint32_t blen,
+		uint32_t collation_tag) const override;
 };
 
 }  // namespace yaap::postgres

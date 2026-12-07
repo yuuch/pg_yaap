@@ -5,6 +5,7 @@
 #include "types/logical_type.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -175,6 +176,20 @@ LogicalType NormalizeConstantType(const yaap::BoundConstantExpression *c) noexce
 bool InferExprType(const yaap::Expression *expr,
 				   const std::vector<ExprInputColumn> &inputs,
 				   LogicalType &out_type);
+
+/* Optional thread-local resolver for runtime-only leaf expressions (e.g., BOUND_SQL_VALUE / BOUND_PARAM). */
+using RuntimeValueResolver = std::function<bool(const yaap::Expression &, Value &)>;
+
+class ScopedRuntimeValueResolver {
+public:
+	explicit ScopedRuntimeValueResolver(RuntimeValueResolver resolver) noexcept;
+	~ScopedRuntimeValueResolver() noexcept;
+	ScopedRuntimeValueResolver(const ScopedRuntimeValueResolver &) = delete;
+	ScopedRuntimeValueResolver &operator=(const ScopedRuntimeValueResolver &) = delete;
+
+private:
+	RuntimeValueResolver prev_;
+};
 
 /* Compile `expr` into `program`, allocating output slots starting from `next_output_slot`. */
 bool CompileExpr(const yaap::Expression *expr,

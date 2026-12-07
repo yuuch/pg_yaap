@@ -25,6 +25,7 @@ public:
 enum class ExpressionType {
 	BOUND_COLUMN_REF,
 	BOUND_CONSTANT,
+	BOUND_SQL_VALUE,
 	BOUND_AGGREGATE,
 	BOUND_COMPARISON,
 	BOUND_FUNCTION,
@@ -180,6 +181,29 @@ public:
 	{
 		return std::make_unique<BoundConstantExpression>(val);
 	}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+class BoundSqlValueExpression : public Expression {
+public:
+	uint16_t op_tag = 0;
+	uint32_t type_tag = 0;
+	int32_t typmod = -1;
+	std::string name;
+
+	BoundSqlValueExpression(uint16_t op_tag,
+							uint32_t type_tag,
+							int32_t typmod,
+							std::string name,
+							core::LogicalType ret_type)
+		: Expression(ExpressionType::BOUND_SQL_VALUE, ret_type),
+		  op_tag(op_tag),
+		  type_tag(type_tag),
+		  typmod(typmod),
+		  name(std::move(name)) {}
 
 	std::unique_ptr<Expression> Copy() const override;
 	bool Equals(const Expression &other) const override;

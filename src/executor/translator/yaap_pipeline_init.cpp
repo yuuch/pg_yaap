@@ -1,4 +1,5 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
+#include "expression/expr_compiler.hpp"
 
 namespace pg_yaap {
 
@@ -75,6 +76,46 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 	return true;
 }
 
+bool
+EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
+					 const yaap::core::TypeRegistry &reg,
+					 yaap::core::Value &out_val)
+{
+	if (sv == nullptr)
+		return false;
+	SQLValueFunction svf{};
+	svf.xpr.type = T_SQLValueFunction;
+	svf.op = static_cast<SQLValueFunctionOp>(sv->op_tag);
+	svf.type = static_cast<Oid>(sv->type_tag);
+	svf.typmod = sv->typmod;
+	svf.location = -1;
+
+	EState *volatile estate = CreateExecutorState();
+	MemoryContext old_mcxt = MemoryContextSwitchTo(estate->es_query_cxt);
+	bool ok = false;
+	PG_TRY();
+	{
+		ExprState *exprstate = ExecInitExpr(reinterpret_cast<Expr *>(&svf), nullptr);
+		bool isnull = false;
+		Datum d = ExecEvalExprSwitchContext(exprstate, GetPerTupleExprContext(estate), &isnull);
+		std::string err;
+		ok = yaap::postgres::PgEdgeCodec::DatumToValue(
+			svf.type, svf.typmod, InvalidOid, d, isnull, reg, nullptr, out_val, &err, &sv->return_type);
+		MemoryContextSwitchTo(old_mcxt);
+		FreeExecutorState(estate);
+		estate = nullptr;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		if (estate != nullptr)
+			FreeExecutorState(estate);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return ok;
+}
+
 }  // namespace
 
 std::string
@@ -104,6 +145,15 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 	OptimizerNodeTranslation node;
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: optimizer pipeline builder entering node lowering");
+	yaap::core::ScopedRuntimeValueResolver runtime_resolver(
+		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
+			if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
+				return EvalSqlValueFunction(
+					static_cast<const yaap::BoundSqlValueExpression *>(&expr),
+					bundle.type_registry,
+					out_val);
+			return false;
+		});
 	LoweringContext lctx{queryDesc, state, bundle.type_registry};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
 		return nullptr;

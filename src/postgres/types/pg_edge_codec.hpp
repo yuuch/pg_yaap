@@ -4,6 +4,7 @@
 #include "types/decimal.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
+#include "types/value.hpp"
 
 #include <cstdint>
 #include <type_traits>
@@ -219,6 +220,17 @@ public:
 									   bool is_null,
 									   yaap::core::EvalBatchArena &arena,
 									   const yaap::core::StepOperand &out);
+
+	static bool DatumToValue(Oid type_oid,
+							 int32 typmod,
+							 Oid collid,
+							 Datum value,
+							 bool is_null,
+							 const yaap::core::TypeRegistry &const_reg,
+							 yaap::core::TypeRegistry *mutable_reg,
+							 yaap::core::Value &out_val,
+							 std::string *out_err = nullptr,
+							 const yaap::core::LogicalType *fixed_target_type = nullptr);
 };
 #endif
 

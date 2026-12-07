@@ -116,6 +116,7 @@ enum class NativeKernelId : uint16_t {
 	kIsNotFalse,
 	kNullIf,
 	kCoalesce,
+	kMinMax,
 
 	/* String & byte-slice kernels */
 	kStrLike,

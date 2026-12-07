@@ -968,6 +968,12 @@ ExpressionSemanticKey(yaap::Expression *expression)
 			ss << "const:" << (constant->IsNull() ? "NULL" : constant->Text());
 			break;
 		}
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		{
+			auto *sv = static_cast<yaap::BoundSqlValueExpression *>(expression);
+			ss << "sqlval:" << sv->name;
+			break;
+		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression);

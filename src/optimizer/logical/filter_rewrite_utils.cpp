@@ -18,6 +18,7 @@ bool IsProjectionExpressionPushdownSafe(Expression* expression) {
     switch (expression->type) {
         case ExpressionType::BOUND_COLUMN_REF:
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
             return true;
         default:
             return false;
@@ -206,6 +207,7 @@ bool CanRewriteProjectionFilter(
             return IsProjectionExpressionPushdownSafe(it->second);
         }
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
             return true;
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);

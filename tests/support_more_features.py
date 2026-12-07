@@ -839,6 +839,158 @@ CREATE VIEW {SCHEMA}.v_ctas AS SELECT id, val FROM t_base WHERE val IS NOT NULL;
     print('[PASS] item09_structural_ddl_routing', flush=True)
 
 
+def test_item10():
+    # Static session/role SQLValueFunction variants via assert_parity
+    for workers in (1, 4):
+        exp = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + 'EXPLAIN (COSTS OFF) SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(2), '
+              'LOCALTIMESTAMP, LOCALTIMESTAMP(0), CURRENT_TIME, LOCALTIME, CURRENT_USER, '
+              'CURRENT_ROLE, USER, SESSION_USER, CURRENT_CATALOG, CURRENT_SCHEMA FROM t_base;'
+        )
+        if 'Planner: YAAP optimizer' not in exp:
+            raise AssertionError(f'item10_sqlvalue_explain (workers={workers}) fell back to PG:\n{exp}')
+    assert_parity(
+        'item10_sqlvalue_role_catalog_schema',
+        'SELECT id, CURRENT_USER, CURRENT_ROLE, USER, SESSION_USER, CURRENT_CATALOG, CURRENT_SCHEMA '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Time-dependent SQLValueFunctions: run PG and YAAP inside ONE transaction so transaction_timestamp() matches
+    svf_sql = (
+        setup_prefix(workers=4, enabled=True)
+        + """
+SET TIME ZONE 'UTC';
+BEGIN;
+SET LOCAL pg_yaap.enabled = off;
+SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(2), LOCALTIMESTAMP, LOCALTIMESTAMP(0), CURRENT_TIME, LOCALTIME;
+SET LOCAL pg_yaap.enabled = on;
+SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(2), LOCALTIMESTAMP, LOCALTIMESTAMP(0), CURRENT_TIME, LOCALTIME;
+COMMIT;
+"""
+    )
+    svf_rows = [r.split('\t') for r in checked_sql(svf_sql).strip('\x1e\n').splitlines() if r]
+    if len(svf_rows) != 2 or svf_rows[0] != svf_rows[1]:
+        raise AssertionError(f'item10_sqlvalue_datetime_tx_parity mismatch: {svf_rows}')
+    print('[PASS] item10_sqlvalue_datetime_tx_parity', flush=True)
+
+    # Prepared statement cache freshness across separate transactions + SET TIME ZONE change
+    prep_exp = checked_sql(
+        setup_prefix(workers=1, enabled=True)
+        + "PREPARE p_svf_exp AS SELECT CURRENT_TIMESTAMP, LOCALTIMESTAMP; EXPLAIN (COSTS OFF) EXECUTE p_svf_exp; DEALLOCATE p_svf_exp;"
+    )
+    if 'Planner: YAAP optimizer' not in prep_exp:
+        raise AssertionError(f'item10_sqlvalue_prepared_freshness EXPLAIN fell back to PG:\n{prep_exp}')
+    prep_sql = (
+        setup_prefix(workers=1, enabled=True)
+        + """
+SET TIME ZONE 'UTC';
+PREPARE p_svf_ts AS SELECT CURRENT_TIMESTAMP, LOCALTIMESTAMP;
+BEGIN; EXECUTE p_svf_ts; COMMIT;
+SELECT pg_sleep(0.05);
+SET TIME ZONE 'America/New_York';
+BEGIN; EXECUTE p_svf_ts; COMMIT;
+DEALLOCATE p_svf_ts;
+"""
+    )
+    prep_rows = [r.split('\t') for r in checked_sql(prep_sql).strip('\x1e\n').splitlines() if r]
+    # Row 0 = first execute (UTC), Row 1 = second execute (America/New_York); pg_sleep outputs empty line
+    if (
+        len(prep_rows) != 2
+        or prep_rows[0][0] == prep_rows[1][0]
+        or prep_rows[0][1] == prep_rows[1][1]
+        or not prep_rows[0][0].endswith('+00')
+        or prep_rows[1][0].endswith('+00')
+    ):
+        raise AssertionError(f'item10_sqlvalue_prepared_freshness stuck on stale plan cache: {prep_rows}')
+    print('[PASS] item10_sqlvalue_prepared_freshness', flush=True)
+
+    # MinMaxExpr (GREATEST / LEAST) across ints, bool, partial/all NULLs, 6+ args
+    assert_parity(
+        'item10_minmax_int_bool_nulls_extra_args',
+        'SELECT id, '
+        'GREATEST(id, val, grp, 150, NULL, -10, 42) AS g7, '
+        'LEAST(id, val, grp, NULL, 999, 5, 12) AS l7, '
+        'GREATEST(NULL::int, NULL::int) AS g_all_null, '
+        'LEAST(flag, false, NULL::boolean) AS l_bool, '
+        'GREATEST(flag, NULL::boolean) AS g_bool '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # DECIMAL 64-bit & 128-bit with mixed scales & specials
+    assert_numeric_parity(
+        'item10_minmax_decimal_scales_and_specials',
+        "SELECT id, "
+        "GREATEST(num10_2, 15.1234, 5, NULL) AS g_dec64, "
+        "LEAST(num10_2, 15.1234, 'NaN'::numeric) AS l_dec64_nan, "
+        "GREATEST(num30_4, '-Infinity'::numeric, 100.5) AS g_dec128, "
+        "LEAST(num30_4, 'Infinity'::numeric, -1000.0001) AS l_dec128 "
+        "FROM t_base ORDER BY id;",
+        expect_yaap=True,
+    )
+    # FLOAT8 specials (-0.0 / +0.0 / +/-Infinity / NaN) + temporal + UUID + BYTEA
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_bin (id int, u uuid, b bytea);
+INSERT INTO {SCHEMA}.t_bin VALUES
+    (1, '00000000-0000-0000-0000-000000000001', E'\\\\x31'),
+    (2, '00000000-0000-0000-0000-000000000004', E'\\\\x3400'),
+    (3, NULL, NULL),
+    (4, '00000000-0000-0000-0000-000000000002', E'\\\\x32ff');
+""")
+    assert_parity(
+        'item10_minmax_float_temporal_uuid_bytea',
+        "SELECT t_base.id, "
+        "GREATEST(flt, -0.0::float8, 2.0::float8, NULL::float8) AS g_flt, "
+        "LEAST(flt, 'NaN'::float8, '-Infinity'::float8) AS l_flt, "
+        "GREATEST(dt, DATE '2026-01-03') AS g_dt, "
+        "LEAST(ts, TIMESTAMP '2026-01-03 00:00:00', NULL::timestamp) AS l_ts, "
+        "GREATEST(b, E'\\\\x33'::bytea, NULL::bytea) AS g_bytes, "
+        "LEAST(u, '00000000-0000-0000-0000-000000000003'::uuid) AS l_uuid "
+        "FROM t_base LEFT JOIN t_bin ON t_base.id = t_bin.id ORDER BY t_base.id;",
+        expect_yaap=True,
+    )
+    # Strings under C, en_US.UTF-8, ICU deterministic, BPCHAR trailing spaces, CHAR(1), and non-det ICU fallback
+    assert_parity(
+        'item10_minmax_strings_c_and_bpchar_char1',
+        "SELECT id, "
+        "GREATEST(s COLLATE \"C\", 'az') AS g_c, "
+        "LEAST(s COLLATE \"C\", NULL, 'mm') AS l_c, "
+        "GREATEST(bp COLLATE \"C\", 'ab'::char(4), c1) AS g_bp_c1, "
+        "LEAST(c1, 'c'::char(1), NULL) AS l_c1 "
+        "FROM t_base ORDER BY id;",
+        expect_yaap=True,
+    )
+    checked_sql(f"""
+DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;
+CREATE SCHEMA {SCHEMA};
+SET search_path TO {SCHEMA}, public;
+CREATE COLLATION icu_det (provider = icu, locale = 'en-US');
+CREATE COLLATION icu_ndet (provider = icu, locale = 'en-US-u-ks-level2', deterministic = false);
+CREATE TABLE t_coll (id int, s text, bp char(5));
+INSERT INTO t_coll VALUES (1, 'apple', 'ab   '), (2, 'Banana', 'ab'), (3, 'cherry', NULL), (4, NULL, 'Ba   ');
+""", dbname='test_utf8')
+    try:
+        assert_parity(
+            'item10_minmax_utf8_and_det_icu',
+            "SELECT id, "
+            "GREATEST(s, 'mango') AS g_utf8, "
+            "LEAST(s, 'Mango', NULL) AS l_utf8, "
+            "GREATEST(s COLLATE icu_det, 'banana') AS g_icu, "
+            "LEAST(bp COLLATE \"en_US.UTF-8\", 'ab'::char(2)) AS l_bp_utf8 "
+            "FROM t_coll ORDER BY id;",
+            expect_yaap=True,
+            dbname='test_utf8',
+        )
+        assert_parity(
+            'item10_minmax_nondet_icu_fallback',
+            "SELECT id, GREATEST(s COLLATE icu_ndet, 'banana') FROM t_coll ORDER BY id;",
+            expect_yaap=False,
+            dbname='test_utf8',
+        )
+    finally:
+        teardown_schema(dbname='test_utf8')
+
+
 def main():
     setup_schema()
     try:
@@ -851,6 +1003,7 @@ def main():
         test_item07()
         test_item08()
         test_item09()
+        test_item10()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

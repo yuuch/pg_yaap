@@ -57,6 +57,7 @@ bool IsSafeEmptyGroupEvalExpr(const Expression* expr, const std::set<size_t>& va
             return valid_tables.count(cr->binding.table_index.index) > 0;
         }
         case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
             return true;
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
@@ -172,6 +173,8 @@ std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
             auto* constant = static_cast<BoundConstantExpression*>(expression);
             return constant->Clone();
         }
+        case ExpressionType::BOUND_SQL_VALUE:
+            return expression->Copy();
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             auto clone = function->CloneHeader();

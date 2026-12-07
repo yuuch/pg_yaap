@@ -27,6 +27,8 @@ std::unique_ptr<Expression> CloneExpressionWithExpressionReplacements(
             auto* constant = static_cast<BoundConstantExpression*>(expression);
             return constant->Clone();
         }
+        case ExpressionType::BOUND_SQL_VALUE:
+            return expression->Copy();
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             auto clone = function->CloneHeader();

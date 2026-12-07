@@ -18,6 +18,7 @@ extern "C" {
 
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
+#include "postgres/types/type_binder.hpp"
 #include "expression/expr_executor.hpp"
 
 #include <algorithm>
@@ -1496,6 +1497,274 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 		}
 		default:
 			break;
+	}
+}
+
+bool
+PgEdgeCodec::DatumToValue(Oid type_oid,
+						  int32 typmod,
+						  Oid collid,
+						  Datum value,
+						  bool is_null,
+						  const TypeRegistry &const_reg,
+						  TypeRegistry *mutable_reg,
+						  yaap::core::Value &out_val,
+						  std::string *out_err,
+						  const LogicalType *fixed_target_type)
+{
+	auto fail = [&](const char *msg) -> bool {
+		if (out_err != nullptr)
+			*out_err = msg != nullptr ? msg : "unsupported Datum conversion";
+		return false;
+	};
+
+	if (type_oid == UNKNOWNOID)
+	{
+		LogicalType lt = fixed_target_type != nullptr && fixed_target_type->IsValid()
+			? *fixed_target_type
+			: LogicalType::Varchar(
+				static_cast<uint32_t>(collid),
+				yaap::core::kCapPassThroughSafe | yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable);
+		if (is_null)
+		{
+			out_val = yaap::core::Value::Null(lt);
+			return true;
+		}
+		const char *cstr = DatumGetCString(value);
+		out_val = yaap::core::Value::Varchar(std::string(cstr != nullptr ? cstr : ""), lt);
+		return true;
+	}
+
+	LogicalType lt = LogicalType::Invalid();
+	Oid canonical_oid = type_oid;
+	int32 canonical_typmod = typmod;
+	PgColumnCodecSpec codec{};
+
+	if (fixed_target_type != nullptr)
+	{
+		if (!fixed_target_type->IsValid())
+			return fail("Unsupported query shape: invalid fixed target type for Datum");
+		lt = *fixed_target_type;
+		canonical_oid = getBaseTypeAndTypmod(type_oid, &canonical_typmod);
+		if (!OidIsValid(canonical_oid))
+			canonical_oid = type_oid;
+		codec = BuildColumnCodecSpec(lt, const_reg);
+	}
+	else
+	{
+		if (mutable_reg == nullptr)
+			return fail("DatumToValue missing TypeRegistry for dynamic type binding");
+		TypeBindResult tb = TypeBinder::BindType(
+			static_cast<uint32_t>(type_oid), typmod, static_cast<uint32_t>(collid), *mutable_reg);
+		lt = tb.logical_type;
+		canonical_oid = static_cast<Oid>(tb.canonical_oid);
+		canonical_typmod = tb.canonical_typmod;
+		codec = tb.codec;
+	}
+
+	if (is_null)
+	{
+		out_val = yaap::core::Value::Null(lt);
+		return true;
+	}
+
+	std::string text_val;
+	if (canonical_oid == BOOLOID)
+	{
+		text_val = DatumGetBool(value) ? "true" : "false";
+	}
+	else
+	{
+		Oid out_fn = InvalidOid;
+		bool is_varlena = false;
+		getTypeOutputInfo(canonical_oid, &out_fn, &is_varlena);
+		if (OidIsValid(out_fn))
+		{
+			char *printed = OidOutputFunctionCall(out_fn, value);
+			if (printed != nullptr)
+			{
+				text_val.assign(printed);
+				pfree(printed);
+			}
+		}
+	}
+
+	out_val = yaap::core::Value::FromText(lt, std::move(text_val), false);
+
+	switch (lt.id)
+	{
+		case LogicalTypeId::BOOLEAN:
+			out_val.SetInt64(DatumGetBool(value) ? 1 : 0);
+			return true;
+		case LogicalTypeId::TINYINT:
+			out_val.SetInt64(static_cast<int64_t>(static_cast<uint8_t>(DatumGetChar(value))));
+			return true;
+		case LogicalTypeId::SMALLINT:
+			out_val.SetInt64(DatumGetInt16(value));
+			return true;
+		case LogicalTypeId::INTEGER:
+			out_val.SetInt64(DatumGetInt32(value));
+			return true;
+		case LogicalTypeId::DATE:
+			out_val.SetInt64(DatumGetDateADT(value));
+			return true;
+		case LogicalTypeId::UINTEGER:
+			out_val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetUInt32(value))));
+			return true;
+		case LogicalTypeId::BIGINT:
+			out_val.SetInt64(DatumGetInt64(value));
+			return true;
+		case LogicalTypeId::TIME:
+			out_val.SetInt64(DatumGetTimeADT(value));
+			return true;
+		case LogicalTypeId::TIMESTAMP:
+			out_val.SetInt64(DatumGetTimestamp(value));
+			return true;
+		case LogicalTypeId::TIMESTAMPTZ:
+			out_val.SetInt64(DatumGetTimestampTz(value));
+			return true;
+		case LogicalTypeId::REAL:
+			out_val.SetFloat64(static_cast<double>(DatumGetFloat4(value)));
+			return true;
+		case LogicalTypeId::DOUBLE:
+			out_val.SetFloat64(DatumGetFloat8(value));
+			return true;
+		case LogicalTypeId::DECIMAL:
+		{
+			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
+			if (raw_vl == nullptr)
+				return fail("Unsupported query shape: null NUMERIC constant");
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(value) : raw_vl;
+			Datum unpacked_datum = PointerGetDatum(packed_vl);
+			struct PackedCleanup {
+				struct varlena *raw;
+				struct varlena *packed;
+				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
+			} cleanup{raw_vl, packed_vl};
+
+			if (PgNumericIsSpecial(packed_vl))
+			{
+				const int sign = PgNumericInfinitySign(packed_vl);
+				if (lt.physical_type == PhysicalType::INT128)
+				{
+					out_val.SetInt128(sign > 0 ? yaap::core::kDecimalInfinity
+									  : (sign < 0) ? yaap::core::kDecimalNegInfinity
+												   : yaap::core::kDecimalNaN);
+				}
+				else
+				{
+					out_val.SetInt64(sign > 0 ? yaap::core::kDecimal64Infinity
+									 : (sign < 0) ? yaap::core::kDecimal64NegInfinity
+												  : yaap::core::kDecimal64NaN);
+				}
+				return true;
+			}
+			if (fixed_target_type == nullptr && canonical_typmod < VARHDRSZ)
+			{
+				const int actual_dscale = PgNumericDscale(packed_vl);
+				if (actual_dscale < 0 || actual_dscale > 18)
+					return fail("Unsupported query shape: NUMERIC constant scale out of range");
+				lt.scale = static_cast<int8_t>(actual_dscale);
+				out_val.SetType(lt);
+			}
+			NumericWideInt cw{};
+			if (!TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
+				return fail("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
+			if (fixed_target_type != nullptr && lt.physical_type == PhysicalType::INT64)
+			{
+				if (!yaap::core::DecimalFitsBank64(cw))
+					return fail("Unsupported query shape: NUMERIC parameter overflows 64-bit decimal bank");
+				out_val.SetInt64(static_cast<int64_t>(cw));
+				return true;
+			}
+			out_val.SetInt128(cw);
+			if (yaap::core::DecimalFitsBank64(cw))
+			{
+				out_val.SetInt64(static_cast<int64_t>(cw));
+			}
+			else if (fixed_target_type == nullptr)
+			{
+				lt.precision = 38;
+				lt.physical_type = PhysicalType::INT128;
+				out_val.SetType(lt);
+			}
+			return true;
+		}
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BPCHAR:
+		case LogicalTypeId::VARBINARY:
+		{
+			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
+			struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+			std::string bytes(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed));
+			if (packed != raw)
+				pfree(packed);
+			if (fixed_target_type != nullptr && lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
+			{
+				if (bytes.size() > 1)
+					return fail("Unsupported query shape: multibyte BPCHAR(1) value");
+				out_val.SetInt64(bytes.empty()
+					? static_cast<int64_t>(' ')
+					: static_cast<int64_t>(static_cast<uint8_t>(bytes[0])));
+			}
+			out_val.SetRawBytes(std::move(bytes));
+			return true;
+		}
+		case LogicalTypeId::UUID:
+		{
+			pg_uuid_t *u = DatumGetUUIDP(value);
+			out_val.SetRawBytes(std::string(reinterpret_cast<const char *>(u->data), UUID_LEN));
+			return true;
+		}
+		case LogicalTypeId::INTERVAL:
+		case LogicalTypeId::TIMETZ:
+		{
+			const uint16_t flen = (codec.fixed_len > 0) ? codec.fixed_len : lt.fixed_byte_len;
+			if (flen > 0)
+				out_val.SetRawBytes(std::string(DatumGetPointer(value), flen));
+			return true;
+		}
+		case LogicalTypeId::EXTERNAL:
+		{
+			if (codec.kind == PgCodecKind::kName)
+			{
+				const char *s = NameStr(*DatumGetName(value));
+				out_val.SetRawBytes(std::string(s, strnlen(s, NAMEDATALEN)));
+			}
+			else if (codec.kind == PgCodecKind::kUInt32Oid)
+			{
+				out_val.SetInt64(static_cast<int64_t>(static_cast<uint32_t>(DatumGetObjectId(value))));
+			}
+			else if (codec.kind == PgCodecKind::kByValPassThrough)
+			{
+				int64_t iv = 0;
+				if (codec.byval_len == 1) iv = static_cast<int8_t>(DatumGetUInt8(value));
+				else if (codec.byval_len == 2) iv = DatumGetInt16(value);
+				else if (codec.byval_len == 4) iv = DatumGetInt32(value);
+				else iv = DatumGetInt64(value);
+				out_val.SetInt64(iv);
+			}
+			else if (codec.kind == PgCodecKind::kFixedPassThrough)
+			{
+				out_val.SetRawBytes(std::string(DatumGetPointer(value), codec.fixed_len));
+			}
+			else if (codec.kind == PgCodecKind::kVarlenaPassThrough)
+			{
+				struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
+				struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+				out_val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
+				if (packed != raw)
+					pfree(packed);
+			}
+			else if (codec.kind == PgCodecKind::kCString)
+			{
+				const char *s = DatumGetCString(value);
+				out_val.SetRawBytes(std::string(s != nullptr ? s : ""));
+			}
+			return true;
+		}
+		default:
+			return true;
 	}
 }
 

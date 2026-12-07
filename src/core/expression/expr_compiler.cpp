@@ -864,6 +864,7 @@ private:
 		switch (e->type)
 		{
 			case ExpressionType::BOUND_CONSTANT:
+			case ExpressionType::BOUND_SQL_VALUE:
 			case ExpressionType::BOUND_COLUMN_REF:
 				return true;
 			case ExpressionType::BOUND_CONJUNCTION:
@@ -1447,6 +1448,7 @@ private:
 		switch (e->type)
 		{
 			case ExpressionType::BOUND_CONSTANT:
+			case ExpressionType::BOUND_SQL_VALUE:
 			case ExpressionType::BOUND_COLUMN_REF:
 				return false;
 			case ExpressionType::BOUND_CONJUNCTION:
@@ -2618,6 +2620,9 @@ private:
 			case ExpressionType::BOUND_CONSTANT:
 				compiled = CompileConstant(static_cast<const BoundConstantExpression *>(expr), out);
 				break;
+			case ExpressionType::BOUND_SQL_VALUE:
+				compiled = CompileRuntimeValueLeaf(expr, out);
+				break;
 			case ExpressionType::BOUND_CONJUNCTION:
 				compiled = CompileConjunction(static_cast<const BoundConjunctionExpression *>(expr), out);
 				break;
@@ -2655,7 +2660,25 @@ private:
 	std::vector<CseCandidate> cse_candidates_;
 	std::vector<LocalCseEntry> local_cse_;
 	bool ok_ = true;
+
+	bool CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out);
 };
+
+thread_local RuntimeValueResolver g_runtime_value_resolver{};
+
+bool
+ExprCompiler::CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out)
+{
+	if (!g_runtime_value_resolver)
+		return false;
+	Value val;
+	if (!g_runtime_value_resolver(*expr, val))
+		return false;
+	BoundConstantExpression resolved(std::move(val));
+	if (expr->return_type.IsValid())
+		resolved.return_type = expr->return_type;
+	return CompileConstant(&resolved, out);
+}
 
 void
 CollectFlattenedAndConjuncts(const Expression *expr, std::vector<const Expression *> &out)
@@ -2676,6 +2699,17 @@ CollectFlattenedAndConjuncts(const Expression *expr, std::vector<const Expressio
 }
 
 }  // namespace
+
+ScopedRuntimeValueResolver::ScopedRuntimeValueResolver(RuntimeValueResolver resolver) noexcept
+	: prev_(std::move(g_runtime_value_resolver))
+{
+	g_runtime_value_resolver = std::move(resolver);
+}
+
+ScopedRuntimeValueResolver::~ScopedRuntimeValueResolver() noexcept
+{
+	g_runtime_value_resolver = std::move(prev_);
+}
 
 LogicalType
 NormalizeConstantType(const BoundConstantExpression *c) noexcept

@@ -124,6 +124,8 @@ RewritePipelineFilterExpr(const Expression *expr,
 			const auto *constant = static_cast<const BoundConstantExpression *>(expr);
 			return constant->Clone();
 		}
+		case ExpressionType::BOUND_SQL_VALUE:
+			return expr->Copy();
 		case ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expr);

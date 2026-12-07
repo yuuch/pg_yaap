@@ -339,6 +339,8 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 		}
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return static_cast<const yaap::BoundConstantExpression *>(expr)->Clone();
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+			return expr->Copy();
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);

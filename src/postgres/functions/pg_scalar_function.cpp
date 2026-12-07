@@ -540,6 +540,17 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 		payload, properties, static_cast<MemoryContext>(bind_memory_ctx));
 }
 
+int
+PgHostRuntimeBridge::CompareTextCollation(const char *a,
+										  uint32_t alen,
+										  const char *b,
+										  uint32_t blen,
+										  uint32_t collation_tag) const
+{
+	return PgEdgeCodec::CompareTextCollation(
+		a, alen, b, blen, static_cast<Oid>(collation_tag));
+}
+
 }  // namespace yaap::postgres
 
 extern "C" void
