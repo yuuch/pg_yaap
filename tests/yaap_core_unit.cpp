@@ -4347,29 +4347,72 @@ TestAggStateKernels()
 	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
 	assert(has_val && is_special && dec_out == kDecimalNaN);
 
-	/* DecimalSumStateOps 128-bit signed overflow detection */
+	/* DecimalSumStateOps 192-bit signed accumulator & 128-bit bank finalize check */
 	const NumericWideInt huge_pos = (kDecimalInfinity / 3) * 2;
-	alignas(16) uint8_t ov1[DecimalSumStateOps::kStateSize]{};
+	alignas(8) uint8_t ov1[DecimalSumStateOps::kStateSize]{};
 	DecimalSumStateOps::AddFinite(ov1, huge_pos);
 	DecimalSumStateOps::AddFinite(ov1, huge_pos);
 	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
-	assert(!DecimalSumStateOps::TryFinalizeAvg(ov1, 1, has_val, is_special, dec_out));
-	/* Wrapping all the way back into positive range must still be caught */
+	/* AVG of 2 * huge_pos divided by 2 still fits 128-bit when factor = 1, overflows when factor = 10000 */
+	assert(DecimalSumStateOps::TryFinalizeAvg(ov1, 1, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeAvg(ov1, 10000, has_val, is_special, dec_out));
+	/* Even adding 4 copies must remain overflowed at finalize for SUM */
 	DecimalSumStateOps::AddFinite(ov1, huge_pos);
 	DecimalSumStateOps::AddFinite(ov1, huge_pos);
 	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	/* Exact + / - cancellation regardless of order or parallel Combine */
+	alignas(8) uint8_t can1[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(can1, huge_pos);
+	DecimalSumStateOps::AddFinite(can1, huge_pos);
+	DecimalSumStateOps::AddFinite(can1, -huge_pos);
+	assert(DecimalSumStateOps::TryFinalizeSum(can1, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == huge_pos);
+	alignas(8) uint8_t can_neg[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(can_neg, -huge_pos);
+	DecimalSumStateOps::AddFinite(can_neg, -huge_pos);
+	DecimalSumStateOps::AddFinite(can_neg, huge_pos);
+	assert(DecimalSumStateOps::TryFinalizeSum(can_neg, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == -huge_pos);
+	alignas(8) uint8_t can_c1[DecimalSumStateOps::kStateSize]{};
+	alignas(8) uint8_t can_c2[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(can_c1, huge_pos);
+	DecimalSumStateOps::AddFinite(can_c1, huge_pos);
+	DecimalSumStateOps::AddFinite(can_c2, -huge_pos);
+	DecimalSumStateOps::Combine(can_c1, can_c2);
+	assert(DecimalSumStateOps::TryFinalizeSum(can_c1, has_val, is_special, dec_out));
+	assert(has_val && !is_special && dec_out == huge_pos);
 	/* Negative overflow via AddValue */
-	alignas(16) uint8_t ov_neg[DecimalSumStateOps::kStateSize]{};
+	alignas(8) uint8_t ov_neg[DecimalSumStateOps::kStateSize]{};
 	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
 	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
 	assert(!DecimalSumStateOps::TryFinalizeSum(ov_neg, has_val, is_special, dec_out));
 	/* Overflow during Combine */
-	alignas(16) uint8_t ov_c1[DecimalSumStateOps::kStateSize]{};
-	alignas(16) uint8_t ov_c2[DecimalSumStateOps::kStateSize]{};
+	alignas(8) uint8_t ov_c1[DecimalSumStateOps::kStateSize]{};
+	alignas(8) uint8_t ov_c2[DecimalSumStateOps::kStateSize]{};
 	DecimalSumStateOps::AddFinite(ov_c1, huge_pos);
 	DecimalSumStateOps::AddFinite(ov_c2, huge_pos);
 	DecimalSumStateOps::Combine(ov_c1, ov_c2);
 	assert(!DecimalSumStateOps::TryFinalizeSum(ov_c1, has_val, is_special, dec_out));
+	/* Quotient-remainder 192-bit AVG avoids premature sum * factor overflow (Finding 4) */
+	{
+		NumericWideInt nine_e33 = WideIntFromInt64(9);
+		for (int i = 0; i < 33; ++i)
+			nine_e33 *= WideIntFromInt64(10);
+		yaap::core::agg_kernels::DecimalAccum192 acc192{};
+		acc192.AddWide(nine_e33);
+		acc192.AddWide(nine_e33);
+		NumericWideInt avg_out = WideIntFromInt64(0);
+		assert(DecimalSumStateOps::TryAverage192(acc192, 2, 10000, true, avg_out));
+		assert(avg_out == nine_e33 * WideIntFromInt64(10000));
+		/* Half-away-from-zero tie check */
+		assert(DecimalSumStateOps::TryAverage192(
+			yaap::core::agg_kernels::DecimalAccum192::FromWide(WideIntFromInt64(1)),
+			2, 1, true, avg_out) && avg_out == WideIntFromInt64(1));
+		assert(DecimalSumStateOps::TryAverage192(
+			yaap::core::agg_kernels::DecimalAccum192::FromWide(WideIntFromInt64(-1)),
+			2, 1, true, avg_out) && avg_out == WideIntFromInt64(-1));
+	}
 	/* Special values still dominate over finite overflow */
 	DecimalSumStateOps::AddValue(ov1, kDecimalInfinity);
 	assert(DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
@@ -4904,6 +4947,170 @@ TestBug30BpcharMixedComparisons()
 	}
 }
 
+void
+TestReviewFindingsCoreKernels()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	/* Finding 3A: DoubleToDecimalWide matches PG 18.3 FLT_DIG / DBL_DIG */
+	{
+		const LogicalType dec20_18 = LogicalType::Decimal(20, 18);
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastFloatToDec, "cast", {LogicalType::Double()}, dec20_18));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(1, dec20_18);
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Double())};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		arena.SetDoubleConstant(0, 0.1, false);
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(arena.IsConstant(1));
+		NumericWideInt expect = WideIntFromInt64(1);
+		for (int i = 0; i < 17; ++i)
+			expect *= WideIntFromInt64(10);
+		assert(arena.ConstantInt128(1) == expect);
+	}
+	{
+		const LogicalType dec10_4 = LogicalType::Decimal(10, 4);
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastFloatToDec, "cast", {LogicalType::Real()}, dec10_4));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(1, dec10_4);
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Real())};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		arena.SetFloat32Constant(0, 1.234549f, false);
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(arena.IsConstant(1) && arena.ConstantInt64(1) == 12346);
+	}
+
+	/* Finding 3B: Explicit NumericTypmod precision check on CastIntToDecFn */
+	{
+		const LogicalType dec18_0 = LogicalType::Decimal(18, 0);
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastIntToDec, "cast", {LogicalType::Bigint()}, dec18_0,
+			KernelBindData::NumericTypmod(18, 0)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::NumericTypmod(18, 0);
+		st.out = MakeStepOperand(1, dec18_0);
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Bigint())};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		arena.SetInt64Constant(0, 999999999999999999LL, false);
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(arena.ConstantInt64(1) == 999999999999999999LL);
+
+		for (int64_t bad : {1000000000000000000LL, -1000000000000000000LL})
+		{
+			bool threw = false;
+			arena.SetInt64Constant(0, bad, false);
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, prog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+	}
+
+	/* Finding 6: 0x/0o/0b int literals, underscore rules, and target-type error messages */
+	{
+		auto eval_str_to_int = [&](const char *s, LogicalType dst_t, int64_t &out_v) {
+			ExprProgram prog;
+			const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastStrToInt, "cast", {LogicalType::Varchar()}, dst_t));
+			SerializedExprStep st{};
+			st.kind = StepKind::CALL_SCALAR;
+			st.func_binding_idx = fid;
+			st.out = MakeStepOperand(1, dst_t);
+			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+			prog.AppendStep(st, &args);
+			prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			prog.ResolveBindings();
+
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			ExprExecutor::Execute(ctx, batch, prog);
+			out_v = (dst_t.id == LogicalTypeId::SMALLINT)
+				? static_cast<int64_t>(arena.ConstantInt16(1))
+				: ((dst_t.id == LogicalTypeId::INTEGER)
+					   ? static_cast<int64_t>(arena.ConstantInt32(1))
+					   : arena.ConstantInt64(1));
+		};
+
+		int64_t v = 0;
+		eval_str_to_int("0x10", LogicalType::Integer(), v);
+		assert(v == 16);
+		eval_str_to_int("-0X_1a_F", LogicalType::Integer(), v);
+		assert(v == -0x1af);
+		eval_str_to_int("0o20", LogicalType::Integer(), v);
+		assert(v == 16);
+		eval_str_to_int("0o_7", LogicalType::Integer(), v);
+		assert(v == 7);
+		eval_str_to_int("0b1010", LogicalType::Integer(), v);
+		assert(v == 10);
+		eval_str_to_int("0b_101", LogicalType::Integer(), v);
+		assert(v == 5);
+		eval_str_to_int("-0x8000", LogicalType::Smallint(), v);
+		assert(v == -32768);
+
+		auto expect_err = [&](const char *s, LogicalType dst_t, CoreErrorCode code, const char *substr) {
+			bool threw = false;
+			int64_t dummy = 0;
+			try
+			{
+				eval_str_to_int(s, dst_t, dummy);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == code && std::string(e.what()).find(substr) != std::string::npos);
+			}
+			assert(threw);
+		};
+
+		expect_err("0x8000", LogicalType::Smallint(), CoreErrorCode::NUMERIC_OUT_OF_RANGE, "smallint");
+		expect_err("abc", LogicalType::Smallint(), CoreErrorCode::INVALID_TEXT_REPRESENTATION, "smallint");
+		expect_err("abc", LogicalType::Bigint(), CoreErrorCode::INVALID_TEXT_REPRESENTATION, "bigint");
+		expect_err("abc", LogicalType::Integer(), CoreErrorCode::INVALID_TEXT_REPRESENTATION, "integer");
+		for (const char *bad : {"0x", "0x_", "0x__1", "0x1_", "_123", "0o8", "0b2"})
+			expect_err(bad, LogicalType::Integer(), CoreErrorCode::INVALID_TEXT_REPRESENTATION, "integer");
+	}
+}
+
 }  // namespace
 
 int
@@ -4936,6 +5143,7 @@ main()
 	TestBug28InfinityDateAddSub();
 	TestBug29ExtractInfiniteYearSpecial();
 	TestBug30BpcharMixedComparisons();
+	TestReviewFindingsCoreKernels();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }
