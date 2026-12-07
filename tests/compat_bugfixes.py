@@ -1375,6 +1375,68 @@ def test_bug24():
     )
 
 
+def test_bug25():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w11_l (id int, k int, v int);
+CREATE TABLE w11_r (id int, k int, grp text, v int);
+INSERT INTO w11_l VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 4, 40), (5, NULL, 50);
+INSERT INTO w11_r VALUES
+  (10, 1, 'a', 100),
+  (11, 1, 'b', 200),
+  (12, 2, 'a', 50),
+  (13, 2, 'a', 150),
+  (14, 3, 'a', 10),
+  (15, NULL, 'a', 999);
+""")
+    assert_parity(
+        'bug25_corr_in_window_sum_over',
+        'SELECT l.id FROM w11_l l '
+        'WHERE l.v * 10 IN (SELECT SUM(r.v) OVER () FROM w11_r r WHERE r.k = l.k) '
+        'ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug25_corr_exists_window_row_number',
+        'SELECT l.id FROM w11_l l '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM ('
+        '    SELECT r.k, r.v, ROW_NUMBER() OVER (ORDER BY r.v DESC) AS rn '
+        '    FROM w11_r r WHERE r.k = l.k'
+        '  ) s WHERE s.rn = 1 AND s.v >= 100'
+        ') ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug25_corr_scalar_agg_over_window_row_number',
+        'SELECT l.id, ('
+        '  SELECT MAX(rn) FROM ('
+        '    SELECT ROW_NUMBER() OVER (ORDER BY r.v) AS rn FROM w11_r r WHERE r.k = l.k'
+        '  ) s'
+        ') AS max_rn FROM w11_l l ORDER BY l.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug25_corr_window_with_existing_partition_by',
+        'SELECT l.id FROM w11_l l '
+        'WHERE l.v * 10 IN ('
+        '  SELECT SUM(r.v) OVER (PARTITION BY r.grp) FROM w11_r r WHERE r.k = l.k'
+        ') ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug25_corr_window_nonequality_fallback',
+        'SELECT l.id FROM w11_l l '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM ('
+        '    SELECT ROW_NUMBER() OVER (ORDER BY r.v DESC) AS rn, r.v '
+        '    FROM w11_r r WHERE r.v < l.v * 10'
+        '  ) s WHERE s.rn = 1 AND s.v >= 50'
+        ') ORDER BY l.id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1402,6 +1464,7 @@ def main():
         test_bug22()
         test_bug23()
         test_bug24()
+        test_bug25()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

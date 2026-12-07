@@ -1340,7 +1340,52 @@ bool DecorrelateDependentJoin::PushDownWindow(
             return false;
         }
     }
-    return PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters);
+    for (const auto& we : window->window_exprs) {
+        if (!ExpressionsReferenceOnlyAllowedTables(we.args, allowed_tables)) {
+            return false;
+        }
+    }
+
+    std::vector<std::unique_ptr<Expression>> child_lifted_filters;
+    if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, child_lifted_filters)) {
+        RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
+        return false;
+    }
+
+    const size_t initial_part_count = window->partitions.size();
+    std::set<std::string> partition_fingerprints;
+    for (const auto& part : window->partitions) {
+        partition_fingerprints.insert(DecorrelatedExpressionFingerprint(part.get()));
+    }
+
+    for (const auto& expression : child_lifted_filters) {
+        std::unique_ptr<Expression> inner_expr;
+        std::unique_ptr<Expression> outer_expr;
+        if (ExtractDecorrelatedEquality(expression.get(), allowed_tables, inner_expr, outer_expr)) {
+            auto* fn = static_cast<BoundFunctionExpression*>(expression.get());
+            if ((fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) ||
+                !inner_expr->return_type.SupportsByteHashEq()) {
+                window->partitions.resize(initial_part_count);
+                RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
+                return false;
+            }
+            const auto fp = DecorrelatedExpressionFingerprint(inner_expr.get());
+            if (partition_fingerprints.insert(fp).second) {
+                window->partitions.push_back(std::move(inner_expr));
+            }
+            continue;
+        }
+        if (ExpressionReferencesAnyAllowedTable(expression.get(), allowed_tables)) {
+            window->partitions.resize(initial_part_count);
+            RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
+            return false;
+        }
+    }
+
+    for (auto& expression : child_lifted_filters) {
+        lifted_filters.push_back(std::move(expression));
+    }
+    return true;
 }
 
 bool DecorrelateDependentJoin::PushDownLimit(
