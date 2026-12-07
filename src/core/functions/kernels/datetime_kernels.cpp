@@ -494,6 +494,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			if (out_is_128)
 			{
 				arena.SetInt128Constant(step.out.slot, InfiniteExtractValue(in_v), false);
+				NoteDecimalSpecialProduced(ctx);
 				return;
 			}
 			if (out_bank == PhysicalType::FLOAT64)
@@ -572,6 +573,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 						continue;
 					}
 					out_ptr[row] = InfiniteExtractValue(dv);
+					saw_special = true;
 					continue;
 				}
 				out_ptr[row] = WideIntFromInt64(ExtractDateFieldVal(dv, field));

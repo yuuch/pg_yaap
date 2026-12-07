@@ -1575,6 +1575,44 @@ ANALYZE w13_dt;
     )
 
 
+def test_bug29():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w13_dt_tz (id int, ts timestamptz);
+INSERT INTO w13_dt_tz VALUES
+  (1, 'infinity'::timestamptz),
+  (2, '-infinity'::timestamptz),
+  (3, '2024-06-15 00:00:00+00'::timestamptz),
+  (4, NULL);
+ANALYZE w13_dt_tz;
+""")
+    assert_parity(
+        'bug29_sum_extract_year_inf_date',
+        'SELECT SUM(EXTRACT(YEAR FROM d)) FROM w13_dt WHERE id IN (1, 3);',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug29_extract_year_inf_date_plus_one',
+        'SELECT id, EXTRACT(YEAR FROM d) + 1 FROM w13_dt ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug29_extract_year_const_inf_date_plus_one',
+        "SELECT id, EXTRACT(YEAR FROM 'infinity'::date) + 1 FROM w13_dt ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug29_extract_year_timestamptz_inf_plus_one',
+        'SELECT id, EXTRACT(YEAR FROM ts) + 1 FROM w13_dt_tz ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug29_sum_extract_year_timestamptz_inf',
+        'SELECT SUM(EXTRACT(YEAR FROM ts)) FROM w13_dt_tz WHERE id IN (1, 3);',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1606,6 +1644,7 @@ def main():
         test_bug26()
         test_bug27()
         test_bug28()
+        test_bug29()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

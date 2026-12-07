@@ -4696,6 +4696,102 @@ TestBug28InfinityDateAddSub()
 	}
 }
 
+void
+TestBug29ExtractInfiniteYearSpecial()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+	const int32_t kInf = std::numeric_limits<int32_t>::max();
+	const int32_t kNegInf = std::numeric_limits<int32_t>::min();
+
+	/* 1. Dense flat batch: EXTRACT(YEAR FROM +/-infinity::date) + 1 */
+	{
+		uint32_t special_flag = 0;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		int32_t *d = arena.EnsureInt32Slot(0);
+		arena.EnsureValiditySlot(0);
+		d[0] = kInf;
+		d[1] = kNegInf;
+		d[2] = 0; /* 2000-01-01 */
+		arena.SetInt128Constant(2, WideIntFromInt64(1), false);
+
+		ExprProgram prog;
+		const uint16_t f_ext = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kExtractDateField, "extract_date",
+			{LogicalType::Date()}, dec38_0,
+			KernelBindData::Datetime(DatetimeField::YEAR)));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddDec, "add", {dec38_0, dec38_0}, dec38_0));
+		SerializedExprStep s0{};
+		s0.kind = StepKind::CALL_SCALAR;
+		s0.func_binding_idx = f_ext;
+		s0.bind_data = KernelBindData::Datetime(DatetimeField::YEAR);
+		s0.out = MakeStepOperand(1, dec38_0);
+		std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Date())};
+		prog.AppendStep(s0, &a0);
+		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, dec38_0), 0, 0, 0};
+		std::vector<StepOperand> a1{MakeStepOperand(1, dec38_0), MakeStepOperand(2, dec38_0)};
+		prog.AppendStep(s1, &a1);
+		prog.exprs.push_back(BoundExprDesc{0, 2, 3, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		decimal_special::Detach();
+		assert(special_flag == 1);
+		assert(ctx.decimal_special_seen);
+		assert(arena.DecimalMayHaveSpecial(1));
+		const NumericWideInt *out = arena.TryInt128Slot(3);
+		assert(out[0] == kDecimalInfinity);
+		assert(out[1] == kDecimalNegInfinity);
+		assert(out[2] == WideIntFromInt64(2001));
+	}
+
+	/* 2. Constant infinite date: EXTRACT(YEAR FROM 'infinity'::date) + 1 */
+	{
+		uint32_t special_flag = 0;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		arena.SetInt32Constant(0, kInf, false);
+		arena.SetInt128Constant(2, WideIntFromInt64(1), false);
+
+		ExprProgram prog;
+		const uint16_t f_ext = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kExtractDateField, "extract_date",
+			{LogicalType::Date()}, dec38_0,
+			KernelBindData::Datetime(DatetimeField::YEAR)));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddDec, "add", {dec38_0, dec38_0}, dec38_0));
+		SerializedExprStep s0{};
+		s0.kind = StepKind::CALL_SCALAR;
+		s0.func_binding_idx = f_ext;
+		s0.bind_data = KernelBindData::Datetime(DatetimeField::YEAR);
+		s0.out = MakeStepOperand(1, dec38_0);
+		std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Date())};
+		prog.AppendStep(s0, &a0);
+		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, dec38_0), 0, 0, 0};
+		std::vector<StepOperand> a1{MakeStepOperand(1, dec38_0), MakeStepOperand(2, dec38_0)};
+		prog.AppendStep(s1, &a1);
+		prog.exprs.push_back(BoundExprDesc{0, 2, 3, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		decimal_special::Detach();
+		assert(special_flag == 1);
+		assert(ctx.decimal_special_seen);
+		assert(arena.DecimalMayHaveSpecial(1));
+		assert(arena.IsConstant(3) && arena.ConstantInt128(3) == kDecimalInfinity);
+	}
+}
+
 }  // namespace
 
 int
@@ -4726,6 +4822,7 @@ main()
 	TestDecimalRoundOverflowAndScalePromotion();
 	TestLikeTrailingEscape();
 	TestBug28InfinityDateAddSub();
+	TestBug29ExtractInfiniteYearSpecial();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }
