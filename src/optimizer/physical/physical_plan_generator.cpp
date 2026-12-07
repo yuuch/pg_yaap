@@ -234,8 +234,10 @@ void BindDelimScansToOuter(PhysicalOperator* op,
 	}
 	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
 		auto* scan = static_cast<PhysicalDelimScan*>(op);
-		scan->delim_outer_child = outer_child;
-		scan->delim_outer_bindings = outer_bindings;
+		if (scan->delim_outer_child == nullptr) {
+			scan->delim_outer_child = outer_child;
+			scan->delim_outer_bindings = outer_bindings;
+		}
 	}
 	for (auto& child : op->children) {
 		BindDelimScansToOuter(child.get(), outer_child, outer_bindings);
@@ -671,10 +673,8 @@ bool IsScalarPhysicalNode(const PhysicalOperator* op) {
 	if (op->type == PhysicalOperatorType::MATERIALIZED_CTE && op->children.size() == 2) {
 		return IsScalarPhysicalNode(op->children[1].get());
 	}
-	if ((op->type == PhysicalOperatorType::FILTER ||
-		 op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY ||
-		 op->type == PhysicalOperatorType::LIMIT) &&
+	if ((op->type == PhysicalOperatorType::PROJECTION ||
+		 op->type == PhysicalOperatorType::ORDER_BY) &&
 		op->children.size() == 1) {
 		return IsScalarPhysicalNode(op->children[0].get());
 	}
@@ -865,15 +865,17 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalSetOp
         EstimateCardinality(op));
     setop->outputs.reserve(op.output_names.size());
     for (size_t idx = 0; idx < op.output_names.size(); ++idx) {
-        core::LogicalType out_t = (idx < setop->children.size()) ? core::LogicalType::Invalid() : core::LogicalType::Invalid();
-        (void) out_t;
-        const core::LogicalType ltype =
-            (left != nullptr && idx < left->outputs.size()) ? left->outputs[idx].logical_type : core::LogicalType::Invalid();
+        const core::LogicalType out_t =
+            (idx < op.output_types.size() && op.output_types[idx].IsValid())
+                ? op.output_types[idx]
+                : ((left != nullptr && idx < left->outputs.size())
+                       ? left->outputs[idx].logical_type
+                       : core::LogicalType::Invalid());
         setop->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "setop",
             op.output_names[idx],
-            ltype});
+            out_t});
     }
     setop->children.push_back(std::move(left));
     setop->children.push_back(std::move(right));
@@ -973,6 +975,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
     hash_join->has_mark_index = op.has_mark_index;
     hash_join->invert_result = op.invert_result;
     hash_join->null_keys_match = op.null_keys_match;
+    hash_join->null_aware_mark = op.null_aware_mark;
     hash_join->children.push_back(std::move(left));
     hash_join->children.push_back(std::move(right));
     const bool semi_or_anti = op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI;

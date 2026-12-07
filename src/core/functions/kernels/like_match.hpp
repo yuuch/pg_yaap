@@ -1,5 +1,7 @@
 #pragma once
 
+#include "expression/eval_batch.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -113,7 +115,7 @@ MatchSqlLikePattern(const char *str,
 					uint32_t str_len,
 					const char *pat,
 					uint32_t pat_len,
-					bool case_insensitive) noexcept
+					bool case_insensitive)
 {
 	if (str == nullptr) str = "";
 	if (pat == nullptr) pat = "";
@@ -141,8 +143,14 @@ MatchSqlLikePattern(const char *str,
 		if (pi < pat_len)
 		{
 			uint32_t next_pi = pi;
-			if (pat[next_pi] == '\\' && next_pi + 1 < pat_len)
+			if (pat[next_pi] == '\\')
+			{
+				if (next_pi + 1 >= pat_len)
+					throw CoreEvalError(
+						CoreErrorCode::INVALID_ESCAPE_SEQUENCE,
+						"LIKE pattern must not end with escape character");
 				++next_pi;
+			}
 			unsigned char sc = static_cast<unsigned char>(str[si]);
 			unsigned char pc = static_cast<unsigned char>(pat[next_pi]);
 			if (case_insensitive)
@@ -168,6 +176,22 @@ MatchSqlLikePattern(const char *str,
 	}
 	while (pi < pat_len && pat[pi] == '%')
 		++pi;
+	if (star_pi != UINT32_MAX && pi < pat_len && pat[pi] == '\\' && pi + 1 == pat_len)
+	{
+		bool only_wildcards_since_star = true;
+		for (uint32_t k = star_pi; k < pi; ++k)
+		{
+			if (pat[k] != '%' && pat[k] != '_')
+			{
+				only_wildcards_since_star = false;
+				break;
+			}
+		}
+		if (only_wildcards_since_star)
+			throw CoreEvalError(
+				CoreErrorCode::INVALID_ESCAPE_SEQUENCE,
+				"LIKE pattern must not end with escape character");
+	}
 	return pi == pat_len;
 }
 
@@ -228,7 +252,7 @@ struct CompiledSqlLikePattern {
 		use_fast_tokens = true;
 	}
 
-	inline bool Match(const char *str, uint32_t str_len) const noexcept
+	inline bool Match(const char *str, uint32_t str_len) const
 	{
 		if (!use_fast_tokens)
 			return MatchSqlLikePattern(str, str_len, pat, pat_len, case_insensitive);

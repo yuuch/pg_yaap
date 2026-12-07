@@ -142,17 +142,16 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			if (filter.children.size() != 1 || filter.children[0] == nullptr)
 				return false;
 			std::vector<ColumnRef> child_required;
-			if (required_output_cols != nullptr)
+			const std::vector<ColumnRef> *child_required_ptr = nullptr;
+			if (required_output_cols != nullptr && !required_output_cols->empty())
 			{
 				for (const ColumnRef &ref : *required_output_cols)
 					AppendUniqueColumnRef(ref, child_required);
+				for (Expression *expr : filter.expressions)
+					CollectReferencedColumns(expr, child_required);
+				child_required_ptr = &child_required;
 			}
-			for (Expression *expr : filter.expressions)
-				CollectReferencedColumns(expr, child_required);
-
 			OptimizerNodeTranslation child;
-			const std::vector<ColumnRef> *child_required_ptr =
-				child_required.empty() ? required_output_cols : &child_required;
 			if (!TranslateOptimizerNode(*filter.children[0], lctx, child_required_ptr, child))
 				return false;
 			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
@@ -299,7 +298,7 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				const uint64_t keep_rows_u64 = (limit_offset <= UINT64_MAX - limit_count)
 					? (limit_count + limit_offset)
 					: UINT64_MAX;
-				if (!limit.with_ties && keep_rows_u64 <= 65536)
+				if (!limit.with_ties && keep_rows_u64 <= 4096)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 					const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);

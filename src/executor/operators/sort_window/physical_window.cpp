@@ -117,15 +117,21 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				const VecStringRef &ref = in.string_columns[slot][row];
-				const char *ptr = VecStringRefDataPtr(ref, in.string_arena.data());
+				const VecStringRef ref = in.get_string_ref(slot, row);
+				const char *ptr = in.get_string_ptr(slot, row);
+				uint32_t len = ref.len;
+				if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
+				{
+					while (len > 0 && ptr[len - 1] == ' ')
+						--len;
+				}
 				uint64_t sh = 14695981039346656037ULL;
-				for (uint32_t j = 0; j < ref.len; ++j)
+				for (uint32_t j = 0; j < len; ++j)
 				{
 					sh ^= static_cast<uint8_t>(ptr[j]);
 					sh *= 1099511628211ULL;
 				}
-				h = MixHash64(h, sh ^ ref.len);
+				h = MixHash64(h, sh ^ len);
 				break;
 			}
 		}
@@ -668,6 +674,7 @@ struct DecimalFrameSum {
 	int64_t nans = 0;
 	int64_t pos_infs = 0;
 	int64_t neg_infs = 0;
+	bool overflow = false;
 
 	bool Empty() const noexcept
 	{
@@ -677,6 +684,26 @@ struct DecimalFrameSum {
 	bool HasSpecial() const noexcept
 	{
 		return (nans | pos_infs | neg_infs) != 0;
+	}
+
+	void AddFinite(NumericWideInt v) noexcept
+	{
+		/* WindowFoldDecimalSum already incremented finite. */
+		if (overflow)
+			return;
+#if defined(__SIZEOF_INT128__)
+		NumericWideInt next = 0;
+		if (__builtin_add_overflow(sum, v, &next) || !yaap::core::DecimalFitsBank128(next))
+		{
+			overflow = true;
+			return;
+		}
+		sum = next;
+#else
+		sum += v;
+		if (!yaap::core::DecimalFitsBank128(sum))
+			overflow = true;
+#endif
 	}
 
 	/* The PostgreSQL result of the frame's SUM (AVG of a special input is the
@@ -701,26 +728,36 @@ inline NumericWideInt
 DecimalFrameAverage(const WindowFuncDesc &wf, NumericWideInt acc, int64_t cnt, bool is_avg)
 {
 	if (!is_avg)
+	{
+		if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank128(acc)))
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					 errmsg("numeric value out of range for 128-bit decimal")));
 		return acc;
+	}
 	NumericWideInt factor = 1;
 	for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
 		factor *= 10;
 	NumericWideInt scaled = 0;
-	NumericWideInt num = 0;
 	NumericWideInt res = 0;
 	bool overflow = false;
 #if defined(__SIZEOF_INT128__)
 	overflow = __builtin_mul_overflow(acc, factor, &scaled) ||
-			   __builtin_add_overflow(scaled >= 0 ? scaled : -scaled, cnt / 2, &num);
+			   !yaap::core::DecimalFitsBank128(scaled);
 	if (!overflow)
 	{
-		res = (scaled >= 0) ? (num / cnt) : -(num / cnt);
+		const NumericWideInt abs_scaled = (scaled >= 0) ? scaled : -scaled;
+		NumericWideInt q = abs_scaled / cnt;
+		if (abs_scaled % cnt >= cnt - cnt / 2)
+			q += 1;
+		res = (scaled >= 0) ? q : -q;
 		overflow = !yaap::core::DecimalFitsBank128(res);
 	}
 #else
 	scaled = acc * factor;
-	num = (scaled >= 0 ? scaled : -scaled) + cnt / 2;
+	const NumericWideInt num = (scaled >= 0 ? scaled : -scaled) + cnt / 2;
 	res = (scaled >= 0) ? (num / cnt) : -(num / cnt);
+	overflow = !yaap::core::DecimalFitsBank128(res);
 #endif
 	if (overflow)
 		ereport(ERROR,
@@ -944,9 +981,15 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
 					acc += v;
 				else if (wf.kind == WindowFuncKind::MIN)
-					acc = std::min(acc, v);
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
+						acc = v;
+				}
 				else if (wf.kind == WindowFuncKind::MAX)
-					acc = std::max(acc, v);
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc) > 0)
+						acc = v;
+				}
 				++cnt;
 			}
 			if (cnt == 0)
@@ -958,17 +1001,49 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			return;
 		}
+		if (is_decimal_sum)
+		{
+			DecimalFrameSum special;
+			for (size_t k = f_start; k <= f_end; ++k)
+			{
+				bool is_null = false;
+				const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
+				if (is_null)
+					continue;
+				if (WindowFoldDecimalSum(special, v))
+					special.AddFinite(v);
+			}
+			if (special.Empty())
+			{
+				out.nulls[dst_idx] = 1;
+			}
+			else if (special.HasSpecial())
+			{
+				out.wide_vals[dst_idx] = special.SumResult();
+				out.nulls[dst_idx] = 0;
+			}
+			else if (special.overflow)
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("numeric value out of range for 128-bit decimal")));
+			}
+			else
+			{
+				out.wide_vals[dst_idx] =
+					DecimalFrameAverage(wf, special.sum, special.finite, wf.kind == WindowFuncKind::AVG);
+				out.nulls[dst_idx] = 0;
+			}
+			return;
+		}
 		/* int64 / int32 / scaled numeric */
 		NumericWideInt acc = 0;
 		int64_t cnt = 0;
-		DecimalFrameSum special;
 		for (size_t k = f_start; k <= f_end; ++k)
 		{
 			bool is_null = false;
 			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null)
-				continue;
-			if (is_decimal_sum && !WindowFoldDecimalSum(special, v))
 				continue;
 			if (cnt == 0)
 				acc = v;
@@ -979,21 +1054,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			else if (wf.kind == WindowFuncKind::MAX)
 				acc = (v > acc) ? v : acc;
 			++cnt;
-		}
-		if (is_decimal_sum)
-		{
-			if (special.Empty())
-			{
-				out.nulls[dst_idx] = 1;
-			}
-			else
-			{
-				out.wide_vals[dst_idx] = special.HasSpecial()
-					? special.SumResult()
-					: DecimalFrameAverage(wf, acc, cnt, wf.kind == WindowFuncKind::AVG);
-				out.nulls[dst_idx] = 0;
-			}
-			return;
 		}
 		if (cnt == 0)
 			out.nulls[dst_idx] = 1;
@@ -1076,16 +1136,29 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				if (is_null) return;
 				if (cnt == 0) acc_d = v;
 				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_d += v;
-				else if (wf.kind == WindowFuncKind::MIN) acc_d = std::min(acc_d, v);
-				else if (wf.kind == WindowFuncKind::MAX) acc_d = std::max(acc_d, v);
+				else if (wf.kind == WindowFuncKind::MIN)
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) < 0)
+						acc_d = v;
+				}
+				else if (wf.kind == WindowFuncKind::MAX)
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) > 0)
+						acc_d = v;
+				}
 				++cnt;
 				return;
 			}
 			bool is_null = false;
 			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null) return;
-			if (is_decimal_sum && !WindowFoldDecimalSum(special_i, v))
+			if (is_decimal_sum)
+			{
+				if (WindowFoldDecimalSum(special_i, v))
+					special_i.AddFinite(v);
+				++cnt;
 				return;
+			}
 			if (cnt == 0) acc_i = v;
 			else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_i += v;
 			else if (wf.kind == WindowFuncKind::MIN) acc_i = (v < acc_i) ? v : acc_i;
@@ -1116,9 +1189,15 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			else if (is_decimal_sum)
 			{
 				/* A special value seen by this prefix decides, as in PostgreSQL. */
-				out.wide_vals[dst_idx] = special_i.HasSpecial()
-					? special_i.SumResult()
-					: DecimalFrameAverage(wf, acc_i, cnt, wf.kind == WindowFuncKind::AVG);
+				if (special_i.HasSpecial())
+					out.wide_vals[dst_idx] = special_i.SumResult();
+				else if (special_i.overflow)
+					ereport(ERROR,
+							(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							 errmsg("numeric value out of range for 128-bit decimal")));
+				else
+					out.wide_vals[dst_idx] =
+						DecimalFrameAverage(wf, special_i.sum, special_i.finite, wf.kind == WindowFuncKind::AVG);
 				out.nulls[dst_idx] = 0;
 			}
 			else

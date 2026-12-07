@@ -20,7 +20,10 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 		return false;
 	}
 	if (IsA(node, SubLink))
-		return false;
+	{
+		auto *sublink = reinterpret_cast<SubLink *>(node);
+		return CollectAggrefNodesWalker(sublink->testexpr, context);
+	}
 	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
 }
 
@@ -92,7 +95,10 @@ CollectGroupingFuncNodesWalker(::Node *node, void *context)
 		return false;
 	}
 	if (IsA(node, SubLink))
-		return false;
+	{
+		auto *sublink = reinterpret_cast<SubLink *>(node);
+		return CollectAggrefNodesWalker(sublink->testexpr, context);
+	}
 	return expression_tree_walker(node, CollectGroupingFuncNodesWalker, context);
 }
 
@@ -249,6 +255,18 @@ ExpandQueryGroupingSets(::Query *pg_query)
 			}
 		}
 		cur = std::move(next);
+	}
+	if (pg_query->groupDistinct)
+	{
+		std::set<std::set<Index>> seen;
+		std::vector<std::set<Index>> deduped;
+		deduped.reserve(cur.size());
+		for (auto &gs : cur)
+		{
+			if (seen.insert(gs).second)
+				deduped.push_back(std::move(gs));
+		}
+		cur = std::move(deduped);
 	}
 	return cur;
 }
@@ -516,6 +534,8 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 					return LogicalType::Double();
 				if (arg_lt.id == LogicalTypeId::DECIMAL)
 					return LogicalType::Decimal(38, arg_lt.scale);
+				if (arg_lt.id == LogicalTypeId::BIGINT)
+					return LogicalType::Decimal(38, 0);
 				if (arg_lt.IsIntegral() && pg_bound_ret.IsIntegral())
 					return LogicalType::Bigint();
 			}
@@ -1241,16 +1261,11 @@ QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 	if (pg_query->havingQual == nullptr)
 		return input;
 
-	auto having_filter = std::make_unique<yaap::LogicalFilter>();
 	auto having_expr = BindExpression(pg_query->havingQual);
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));
-	PromoteScalarSubqueryExpression(having_expr, input, *this);
-	having_filter->expressions.push_back(std::move(having_expr));
-	having_filter->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*having_filter);
-	return having_filter;
+	return BindFilterWithSubqueries(*this, std::move(input), std::move(having_expr));
 }
 
 std::unique_ptr<yaap::LogicalOperator>

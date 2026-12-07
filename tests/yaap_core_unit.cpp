@@ -119,14 +119,35 @@ TestTypesAndRegistry()
 	assert(LogicalType::Decimal(30, 6).physical_type == PhysicalType::INT128);
 	assert(LogicalType::Decimal(15, 2) != LogicalType::Decimal(30, 6));
 
+	const LogicalType dec8_2 = LogicalType::Decimal(8, 2);
 	const LogicalType dec15_2 = LogicalType::Decimal(15, 2);
+	const LogicalType dec18_2 = LogicalType::Decimal(18, 2);
+	const LogicalType dec18_0 = LogicalType::Decimal(18, 0);
 	const LogicalType dec30_6 = LogicalType::Decimal(30, 6);
+	const LogicalType mul_small = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kMulDec, dec8_2, dec8_2, false);
+	assert(mul_small == LogicalType::Decimal(18, 4));
+	assert(mul_small.physical_type == PhysicalType::INT64);
 	const LogicalType mul_res = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kMulDec, dec15_2, dec15_2, false);
-	assert(mul_res == LogicalType::Decimal(18, 4));
+	assert(mul_res == LogicalType::Decimal(38, 4));
+	assert(mul_res.physical_type == PhysicalType::INT128);
+	const LogicalType mul_18_2 = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kMulDec, dec18_2, dec18_2, false);
+	assert(mul_18_2 == LogicalType::Decimal(38, 4));
+	assert(mul_18_2.physical_type == PhysicalType::INT128);
+	const LogicalType add_18_0 = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kAddDec, dec18_0, dec18_0, false);
+	assert(add_18_0 == LogicalType::Decimal(38, 0));
+	assert(add_18_0.physical_type == PhysicalType::INT128);
+	const LogicalType div_small = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kDivDec, dec8_2, dec8_2, true);
+	assert(div_small == LogicalType::Decimal(18, 6));
+	assert(div_small.physical_type == PhysicalType::INT64);
 	const LogicalType div_const = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kDivDec, dec15_2, dec15_2, true);
-	assert(div_const == LogicalType::Decimal(18, 6));
+	assert(div_const == LogicalType::Decimal(38, 6));
+	assert(div_const.physical_type == PhysicalType::INT128);
 	const LogicalType add_wide = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kAddDec, dec15_2, dec30_6, false);
 	assert(add_wide == LogicalType::Decimal(38, 6));
@@ -1035,20 +1056,95 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		ExprExecutor::Execute(ctx, batch, p);
 		assert(arena.TryInt32Slot(1)[0] == -1 && arena.TryInt32Slot(1)[1] == -1 && arena.TryInt32Slot(1)[2] == -2);
 
-		/* CastDateToTimestamp overflow */
-		arena.SetInt32Constant(2, std::numeric_limits<int32_t>::max(), false);
-		ExprProgram p2;
-		uint16_t f_d2t = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
-			NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
-		SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_d2t, {}, 0, 0, MakeStepOperand(3, LogicalType::Timestamp()), 0, 0, 0};
-		std::vector<StepOperand> a2{MakeStepOperand(2, LogicalType::Date())};
-		p2.AppendStep(s2, &a2);
-		p2.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
-		p2.ResolveBindings();
-		bool caught_dt_ov = false;
-		try { ExprExecutor::Execute(ctx, batch, p2); }
-		catch (const CoreEvalError &e) { assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); caught_dt_ov = true; }
-		assert(caught_dt_ov);
+		/* CastDateToTimestamp & CastTimestampToDate: +/-infinity sentinels preserved, finite edges, PG range overflow */
+		{
+			TestEvalBatchArena cast_arena;
+			cast_arena.phys_count = 3;
+			EvalBatch cast_batch{3, false, nullptr, 0, &cast_arena};
+			EvalCtx cast_ctx{};
+
+			cast_arena.SetInt32Constant(0, std::numeric_limits<int32_t>::max(), false);
+			ExprProgram p2;
+			uint16_t f_d2t = p2.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
+			SerializedExprStep s2{StepKind::CALL_SCALAR, 0, f_d2t, {}, 0, 0, MakeStepOperand(1, LogicalType::Timestamp()), 0, 0, 0};
+			std::vector<StepOperand> a2{MakeStepOperand(0, LogicalType::Date())};
+			p2.AppendStep(s2, &a2);
+			p2.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			p2.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == std::numeric_limits<int64_t>::max());
+
+			cast_arena.SetInt32Constant(0, std::numeric_limits<int32_t>::min(), false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == std::numeric_limits<int64_t>::min());
+
+			cast_arena.SetInt32Constant(0, -2451545, false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == int64_t{-2451545} * 86400000000LL);
+
+			cast_arena.SetInt32Constant(0, 106751982, false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2);
+			assert(cast_arena.IsConstant(1) && cast_arena.ConstantInt64(1) == int64_t{106751982} * 86400000000LL);
+
+			cast_arena.SetInt32Constant(0, 106751983, false);
+			bool caught_dt_ov = false;
+			try { ExprExecutor::Execute(cast_ctx, cast_batch, p2); }
+			catch (const CoreEvalError &e) { assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); caught_dt_ov = true; }
+			assert(caught_dt_ov);
+
+			auto *dvec = cast_arena.EnsureInt32Slot(2);
+			cast_arena.EnsureValiditySlot(2);
+			dvec[0] = std::numeric_limits<int32_t>::max();
+			dvec[1] = std::numeric_limits<int32_t>::min();
+			dvec[2] = 0;
+			ExprProgram p2v;
+			uint16_t f_d2tv = p2v.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastDateToTimestamp, "timestamp", {LogicalType::Date()}, LogicalType::Timestamp()));
+			SerializedExprStep s2v{StepKind::CALL_SCALAR, 0, f_d2tv, {}, 0, 0, MakeStepOperand(3, LogicalType::Timestamp()), 0, 0, 0};
+			std::vector<StepOperand> a2v{MakeStepOperand(2, LogicalType::Date())};
+			p2v.AppendStep(s2v, &a2v);
+			p2v.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+			p2v.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2v);
+			assert(cast_arena.TryInt64Slot(3)[0] == std::numeric_limits<int64_t>::max());
+			assert(cast_arena.TryInt64Slot(3)[1] == std::numeric_limits<int64_t>::min());
+			assert(cast_arena.TryInt64Slot(3)[2] == 0);
+
+			cast_arena.SetInt64Constant(4, std::numeric_limits<int64_t>::max(), false);
+			ExprProgram p2b;
+			uint16_t f_t2d_inf = p2b.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastTimestampToDate, "date", {LogicalType::Timestamp()}, LogicalType::Date()));
+			SerializedExprStep s2b{StepKind::CALL_SCALAR, 0, f_t2d_inf, {}, 0, 0, MakeStepOperand(5, LogicalType::Date()), 0, 0, 0};
+			std::vector<StepOperand> a2b{MakeStepOperand(4, LogicalType::Timestamp())};
+			p2b.AppendStep(s2b, &a2b);
+			p2b.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+			p2b.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2b);
+			assert(cast_arena.IsConstant(5) && cast_arena.ConstantInt32(5) == std::numeric_limits<int32_t>::max());
+
+			cast_arena.SetInt64Constant(4, std::numeric_limits<int64_t>::min(), false);
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2b);
+			assert(cast_arena.IsConstant(5) && cast_arena.ConstantInt32(5) == std::numeric_limits<int32_t>::min());
+
+			auto *tvec = cast_arena.EnsureInt64Slot(6);
+			cast_arena.EnsureValiditySlot(6);
+			tvec[0] = std::numeric_limits<int64_t>::max();
+			tvec[1] = std::numeric_limits<int64_t>::min();
+			tvec[2] = -1LL;
+			ExprProgram p2bv;
+			uint16_t f_t2dv = p2bv.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastTimestampToDate, "date", {LogicalType::Timestamp()}, LogicalType::Date()));
+			SerializedExprStep s2bv{StepKind::CALL_SCALAR, 0, f_t2dv, {}, 0, 0, MakeStepOperand(7, LogicalType::Date()), 0, 0, 0};
+			std::vector<StepOperand> a2bv{MakeStepOperand(6, LogicalType::Timestamp())};
+			p2bv.AppendStep(s2bv, &a2bv);
+			p2bv.exprs.push_back(BoundExprDesc{0, 1, 7, 0, 0});
+			p2bv.ResolveBindings();
+			ExprExecutor::Execute(cast_ctx, cast_batch, p2bv);
+			assert(cast_arena.TryInt32Slot(7)[0] == std::numeric_limits<int32_t>::max());
+			assert(cast_arena.TryInt32Slot(7)[1] == std::numeric_limits<int32_t>::min());
+			assert(cast_arena.TryInt32Slot(7)[2] == -1);
+		}
 
 		/* DateAddDays & DateSubDays */
 		auto *d1 = arena.EnsureInt32Slot(4);
@@ -1740,6 +1836,123 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 		da[0] = 1.5; db[0] = 2.25;
 		ExprExecutor::Execute(ctx, batch, prog);
 		assert(!SlotIsNull(arena, 3, 0) && arena.TryFloat32Slot(3)[0] == 3.75f);
+
+		/* float8 -> real underflow throws NUMERIC_OUT_OF_RANGE, while 0.0 and -0.0 succeed. */
+		arena.SetDoubleConstant(4, 1e-50, false);
+		ExprProgram uflow_prog;
+		const uint16_t f_d2f = uflow_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastFloatToFloat, "cast", {LogicalType::Double()}, LogicalType::Real()));
+		std::vector<StepOperand> d2f_args{MakeStepOperand(4, LogicalType::Double())};
+		uflow_prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_d2f, {}, 0, 0, MakeStepOperand(5, LogicalType::Real()), 0, 0, 0}, &d2f_args);
+		uflow_prog.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+		uflow_prog.ResolveBindings();
+		bool threw_underflow = false;
+		try { ExprExecutor::Execute(ctx, batch, uflow_prog); }
+		catch (const CoreEvalError &e) { threw_underflow = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); }
+		assert(threw_underflow);
+
+		arena.SetDoubleConstant(4, -0.0, false);
+		ExprExecutor::Execute(ctx, batch, uflow_prog);
+		assert(!arena.ConstantIsNull(5) && arena.ConstantFloat32(5) == 0.0f);
+
+		/* String -> float8 and String -> real underflow, overflow, subnormals, NaN/Inf. */
+		TestEvalBatchArena sarena;
+		sarena.phys_count = 1;
+		EvalBatch sbatch{1, false, nullptr, 0, &sarena};
+		ExprProgram sp8, sp4;
+		const uint16_t f_s2d = sp8.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToFloat, "float8", {LogicalType::Varchar()}, LogicalType::Double()));
+		const uint16_t f_s2r = sp4.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToFloat, "float4", {LogicalType::Varchar()}, LogicalType::Real()));
+		std::vector<StepOperand> sargs{MakeStepOperand(0, LogicalType::Varchar())};
+		sp8.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2d, {}, 0, 0, MakeStepOperand(1, LogicalType::Double()), 0, 0, 0}, &sargs);
+		sp8.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		sp8.ResolveBindings();
+		sp4.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2r, {}, 0, 0, MakeStepOperand(2, LogicalType::Real()), 0, 0, 0}, &sargs);
+		sp4.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		sp4.ResolveBindings();
+
+		auto expect_s2f_err = [&](ExprProgram &ep, const char *s, CoreErrorCode code) {
+			sarena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			bool caught = false;
+			try { ExprExecutor::Execute(ctx, sbatch, ep); }
+			catch (const CoreEvalError &e) { caught = (e.code() == code); }
+			assert(caught);
+		};
+		expect_s2f_err(sp8, "1e-400", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp8, "1e400", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp4, "1e-46", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp4, "1e40", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		sarena.SetStringConstant(0, "1e-320", 6, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(sarena.ConstantDouble(1) > 0.0 && sarena.ConstantDouble(1) < 1e-319);
+
+		sarena.SetStringConstant(0, "1e-45", 5, false);
+		ExprExecutor::Execute(ctx, sbatch, sp4);
+		assert(sarena.ConstantFloat32(2) > 0.0f && sarena.ConstantFloat32(2) < 1e-44f);
+
+		sarena.SetStringConstant(0, "+nan", 4, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(std::isnan(sarena.ConstantDouble(1)));
+
+		sarena.SetStringConstant(0, "-NaN", 4, false);
+		ExprExecutor::Execute(ctx, sbatch, sp4);
+		assert(std::isnan(sarena.ConstantFloat32(2)));
+
+		sarena.SetStringConstant(0, "inf", 3, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(std::isinf(sarena.ConstantDouble(1)) && sarena.ConstantDouble(1) > 0.0);
+
+		/* String -> integer (PG underscore separators) & String -> boolean (PG prefixes) */
+		ExprProgram sp_i4, sp_i8, sp_u32, sp_b;
+		const uint16_t f_s2i4 = sp_i4.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "int4", {LogicalType::Varchar()}, LogicalType::Integer()));
+		const uint16_t f_s2i8 = sp_i8.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "int8", {LogicalType::Varchar()}, LogicalType::Bigint()));
+		const uint16_t f_s2u32 = sp_u32.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "oid", {LogicalType::Varchar()}, LogicalType::UInteger()));
+		const uint16_t f_s2b = sp_b.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "bool", {LogicalType::Varchar()}, LogicalType::Boolean()));
+		sp_i4.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2i4, {}, 0, 0, MakeStepOperand(3, LogicalType::Integer()), 0, 0, 0}, &sargs);
+		sp_i4.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+		sp_i4.ResolveBindings();
+		sp_i8.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2i8, {}, 0, 0, MakeStepOperand(4, LogicalType::Bigint()), 0, 0, 0}, &sargs);
+		sp_i8.exprs.push_back(BoundExprDesc{0, 1, 4, 0, 0});
+		sp_i8.ResolveBindings();
+		sp_u32.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2u32, {}, 0, 0, MakeStepOperand(5, LogicalType::UInteger()), 0, 0, 0}, &sargs);
+		sp_u32.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+		sp_u32.ResolveBindings();
+		sp_b.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2b, {}, 0, 0, MakeStepOperand(6, LogicalType::Boolean()), 0, 0, 0}, &sargs);
+		sp_b.exprs.push_back(BoundExprDesc{0, 1, 6, 0, 0});
+		sp_b.ResolveBindings();
+
+		sarena.SetStringConstant(0, "1_000", 5, false);
+		ExprExecutor::Execute(ctx, sbatch, sp_i4);
+		assert(sarena.ConstantInt32(3) == 1000);
+
+		sarena.SetStringConstant(0, " -1_000_000 ", 12, false);
+		ExprExecutor::Execute(ctx, sbatch, sp_i8);
+		assert(sarena.ConstantInt64(4) == -1000000LL);
+
+		for (const char *bad_int : {"_1", "1_", "1__0", "+_1", "-_1"})
+			expect_s2f_err(sp_i4, bad_int, CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+		expect_s2f_err(sp_u32, "1_0", CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+
+		for (const char *tb : {"t", "tr", "tru", "true", " tR ", "y", "yE", "yes", "on", "1"})
+		{
+			sarena.SetStringConstant(0, tb, static_cast<uint32_t>(std::strlen(tb)), false);
+			ExprExecutor::Execute(ctx, sbatch, sp_b);
+			assert(sarena.ConstantUInt8(6) == 1);
+		}
+		for (const char *fb : {"f", "fa", "fal", "fals", "false", "fAl", "n", "no", "oF", "off", "0"})
+		{
+			sarena.SetStringConstant(0, fb, static_cast<uint32_t>(std::strlen(fb)), false);
+			ExprExecutor::Execute(ctx, sbatch, sp_b);
+			assert(sarena.ConstantUInt8(6) == 0);
+		}
+		for (const char *bad_b : {"o", "truee", "offf", "yesno"})
+			expect_s2f_err(sp_b, bad_b, CoreErrorCode::INVALID_TEXT_REPRESENTATION);
 	}
 }
 
@@ -4134,6 +4347,37 @@ TestAggStateKernels()
 	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
 	assert(has_val && is_special && dec_out == kDecimalNaN);
 
+	/* DecimalSumStateOps 128-bit signed overflow detection */
+	const NumericWideInt huge_pos = (kDecimalInfinity / 3) * 2;
+	alignas(16) uint8_t ov1[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(!DecimalSumStateOps::TryFinalizeAvg(ov1, 1, has_val, is_special, dec_out));
+	/* Wrapping all the way back into positive range must still be caught */
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	/* Negative overflow via AddValue */
+	alignas(16) uint8_t ov_neg[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
+	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov_neg, has_val, is_special, dec_out));
+	/* Overflow during Combine */
+	alignas(16) uint8_t ov_c1[DecimalSumStateOps::kStateSize]{};
+	alignas(16) uint8_t ov_c2[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(ov_c1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov_c2, huge_pos);
+	DecimalSumStateOps::Combine(ov_c1, ov_c2);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov_c1, has_val, is_special, dec_out));
+	/* Special values still dominate over finite overflow */
+	DecimalSumStateOps::AddValue(ov1, kDecimalInfinity);
+	assert(DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalInfinity);
+	DecimalSumStateOps::AddValue(ov1, kDecimalNaN);
+	assert(DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+
 	/* WelfordStddevStateOps */
 	alignas(8) uint8_t sd1[WelfordStddevStateOps::kStateSize];
 	alignas(8) uint8_t sd2[WelfordStddevStateOps::kStateSize];
@@ -4148,6 +4392,516 @@ TestAggStateKernels()
 	WelfordStddevStateOps::MarkSpecial(sd1);
 	WelfordStddevStateOps::FinalizeScaledSampleStddev(sd1, 1000, has_val, is_special, dec_out);
 	assert(has_val && is_special && dec_out == kDecimalNaN);
+}
+
+void
+TestDecimalStringParsing()
+{
+	int8_t scale = -1;
+	int64_t i64 = 0;
+	NumericWideInt w = 0;
+	bool is_wide = false;
+	bool overflow = false;
+
+	/* Scientific notation + underscores */
+	assert(ParseDecimalStringScaled("1.5e2", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 15000);
+
+	assert(ParseDecimalStringScaled("-2.5e-1", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == -25);
+
+	assert(ParseDecimalStringScaled("+1_000.2_5e1_0", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 0 && !is_wide && i64 == 10002500000000LL);
+
+	assert(ParseDecimalStringScaled(" .5e2 ", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 5000);
+
+	assert(ParseDecimalStringScaled("1.e2", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 10000);
+
+	/* Zero with large valid int32 exponent vs overflowing exponent */
+	assert(ParseDecimalStringScaled("0e100000", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 0);
+
+	assert(!ParseDecimalStringScaled("0e99999999999", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+
+	assert(!ParseDecimalStringScaled("0e-99999999999", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+
+	/* Syntax errors must NOT report overflow */
+	assert(!ParseDecimalStringScaled("0e99999999999abc", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow);
+
+	/* Underflow / rounding */
+	assert(ParseDecimalStringScaled("1e-300", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 0);
+
+	assert(ParseDecimalStringScaled("5e-4", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 1);
+
+	assert(ParseDecimalStringScaled("-4.99e-4", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 0);
+
+	/* Invalid underscore placements */
+	for (const char *bad : {"_1", "1_", "1__0", "1_.5", "1._5", "1._", "._5",
+							"1_e2", "1e_2", "1e2_", "1e+_", "1e2__3", "1e", ".e2", "-0_"})
+	{
+		assert(!ParseDecimalStringScaled(bad, 2, false, scale, i64, w, is_wide, &overflow));
+		assert(!overflow);
+	}
+
+	/* Huge magnitude overflow */
+	assert(!ParseDecimalStringScaled("1e40", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+	assert(!ParseDecimalStringScaled("170141183460469231731687303715884105726", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+	assert(ParseDecimalStringScaled("170141183460469231731687303715884105725", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && is_wide && w == kDecimalInfinity - WideIntFromInt64(1));
+	assert(ParseDecimalStringScaled("-170141183460469231731687303715884105727", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && is_wide && w == -kDecimalNaN);
+}
+
+void
+TestDecimalRoundOverflowAndScalePromotion()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType dec38_25 = LogicalType::Decimal(38, 25);
+	const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+	const LogicalType dec38_38 = LogicalType::Decimal(38, 38);
+
+	auto eval_round = [&](LogicalType in_t, LogicalType out_t, NumericWideInt val, int32_t digits) -> NumericWideInt {
+		uint32_t special_flag = 1;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		NumericWideInt *src = arena.EnsureInt128Slot(0);
+		auto *sv = arena.EnsureValiditySlot(0);
+		sv->set_all_valid();
+		src[0] = val;
+		src[1] = kDecimalInfinity;
+		src[2] = kDecimalNaN;
+		arena.SetDecimalMayHaveSpecial(0, true);
+
+		ExprProgram p;
+		const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kRoundDec, "round", {in_t}, out_t,
+			KernelBindData::RoundDigits(digits)));
+		SerializedExprStep s{};
+		s.kind = StepKind::CALL_SCALAR;
+		s.func_binding_idx = fid;
+		s.bind_data = KernelBindData::RoundDigits(digits);
+		s.out = MakeStepOperand(1, out_t);
+		std::vector<StepOperand> args{MakeStepOperand(0, in_t)};
+		p.AppendStep(s, &args);
+		p.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		p.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, p);
+		decimal_special::Detach();
+		assert(arena.TryInt128Slot(1)[1] == kDecimalInfinity);
+		assert(arena.TryInt128Slot(1)[2] == kDecimalNaN);
+		return arena.TryInt128Slot(1)[0];
+	};
+
+	/* in_scale + (-target_digits) = 25 + 14 = 39 >= 39 -> 0 (no Pow10WideInt overflow), preserving Infinity/NaN */
+	assert(eval_round(dec38_25, dec38_0, Pow10WideInt(36), -14) == WideIntFromInt64(0));
+	assert(eval_round(dec38_25, dec38_0, -Pow10WideInt(36), -40) == WideIntFromInt64(0));
+	/* Scale-38 near bank128 ceiling (abs_v + half would overflow without quotient/rem split): ~1.7014 -> 2 */
+	assert(eval_round(dec38_38, dec38_0, kDecimalInfinity - WideIntFromInt64(2), 0) == WideIntFromInt64(2));
+	assert(eval_round(dec38_38, dec38_0, -(kDecimalInfinity - WideIntFromInt64(2)), 0) == WideIntFromInt64(-2));
+}
+
+void
+TestLikeTrailingEscape()
+{
+	auto expect_throws = [](const char *s, const char *pat, bool ci = false) {
+		bool threw = false;
+		try
+		{
+			(void) kernels::MatchSqlLikePattern(
+				s, static_cast<uint32_t>(std::strlen(s)),
+				pat, static_cast<uint32_t>(std::strlen(pat)), ci);
+		}
+		catch (const CoreEvalError &err)
+		{
+			threw = (err.code() == CoreErrorCode::INVALID_ESCAPE_SEQUENCE);
+		}
+		assert(threw);
+	};
+	auto expect_bool = [](const char *s, const char *pat, bool expected, bool ci = false) {
+		assert(kernels::MatchSqlLikePattern(
+			s, static_cast<uint32_t>(std::strlen(s)),
+			pat, static_cast<uint32_t>(std::strlen(pat)), ci) == expected);
+	};
+
+	/* Error cases matching PostgreSQL */
+	expect_throws("abc\\", "abc\\");
+	expect_throws("a", "\\");
+	expect_throws("ab", "a\\");
+	expect_throws("a", "%_\\");
+	expect_throws("ab", "a%\\");
+	expect_throws("aa", "%a\\");
+	expect_throws("ABC\\", "abc\\", true);
+
+	/* Valid false cases matching PostgreSQL */
+	expect_bool("", "\\", false);
+	expect_bool("a", "b\\", false);
+	expect_bool("a", "a\\", false);
+	expect_bool("", "%\\", false);
+	expect_bool("", "%_\\", false);
+	expect_bool("a", "_\\", false);
+	expect_bool("a", "%a\\", false);
+	expect_bool("a", "a%\\", false);
+	expect_bool("ab", "a_%", true);
+
+	/* Escaped trailing backslash works normally */
+	expect_bool("abc\\", "abc\\\\", true);
+	expect_bool("x\\y\\", "%\\\\", true);
+
+	/* NULL input with trailing backslash pattern must return NULL without throwing */
+	{
+		const FunctionRegistry &freg = FunctionRegistry::Instance();
+		assert(freg.ResolveOverload("like", {LogicalType::Varchar(), LogicalType::Varchar()},
+									LogicalType::Boolean(), KernelBindData::None()).properties.can_throw_on_active_row);
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		(void) arena.EnsureStringSlot(0);
+		arena.EnsureValiditySlot(0)->set_null(0);
+		arena.SetStringConstant(1, "\\", 1, false);
+
+		ExprProgram p;
+		const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLike, "like",
+			{LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean()));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(2, LogicalType::Boolean());
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(1, LogicalType::Varchar())};
+		p.AppendStep(st, &args);
+		p.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		p.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, p);
+		assert(SlotIsNull(arena, 2, 0));
+	}
+}
+
+void
+TestBug28InfinityDateAddSub()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const int32_t kInf = std::numeric_limits<int32_t>::max();
+	const int32_t kNegInf = std::numeric_limits<int32_t>::min();
+
+	/* 1. Mixed +/-infinity + finite column batch: large offsets must preserve infinity sentinels */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		int32_t *d = arena.EnsureInt32Slot(0);
+		int32_t *n_add = arena.EnsureInt32Slot(1);
+		int32_t *n_sub = arena.EnsureInt32Slot(2);
+		arena.EnsureValiditySlot(0);
+		arena.EnsureValiditySlot(1);
+		arena.EnsureValiditySlot(2);
+
+		d[0] = kInf;     n_add[0] = -10000000;   n_sub[0] = 10000000;
+		d[1] = kNegInf;  n_add[1] = 2147483647;  n_sub[1] = -2147483647;
+		d[2] = 100;      n_add[2] = 5;           n_sub[2] = 5;
+
+		ExprProgram prog;
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateAddDays, "date_pli", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateSubDays, "date_mii", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_add{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_add{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_add, &a_add);
+		SerializedExprStep s_sub{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, MakeStepOperand(4, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_sub{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(2, LogicalType::Integer())};
+		prog.AppendStep(s_sub, &a_sub);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+		prog.exprs.push_back(BoundExprDesc{1, 1, 4, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		const int32_t *out_add = arena.TryInt32Slot(3);
+		const int32_t *out_sub = arena.TryInt32Slot(4);
+		assert(out_add[0] == kInf && out_sub[0] == kInf);
+		assert(out_add[1] == kNegInf && out_sub[1] == kNegInf);
+		assert(out_add[2] == 105 && out_sub[2] == 95);
+	}
+
+	/* 2. All-NULL batch must produce NULL cleanly without signed overflow UB */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 2;
+		EvalBatch batch{2, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		(void) arena.EnsureInt32Slot(0);
+		EvalValidityMask *dv = arena.EnsureValiditySlot(0);
+		dv->set_null(0);
+		dv->set_null(1);
+		arena.SetInt32Constant(1, 10, false);
+
+		ExprProgram prog;
+		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateSubDays, "date_mii", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_sub{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, MakeStepOperand(2, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_sub{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_sub, &a_sub);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(SlotIsNull(arena, 2, 0) && SlotIsNull(arena, 2, 1));
+	}
+
+	/* 3. Finite date out-of-range overflow must still throw */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		arena.EnsureInt32Slot(0)[0] = 2145031940;
+		arena.EnsureValiditySlot(0);
+		arena.SetInt32Constant(1, 100, false);
+
+		ExprProgram prog;
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateAddDays, "date_pli", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_add{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(2, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_add{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_add, &a_add);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		bool threw = false;
+		try
+		{
+			ExprExecutor::Execute(ctx, batch, prog);
+		}
+		catch (const CoreEvalError &)
+		{
+			threw = true;
+		}
+		assert(threw);
+	}
+}
+
+void
+TestBug29ExtractInfiniteYearSpecial()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+	const int32_t kInf = std::numeric_limits<int32_t>::max();
+	const int32_t kNegInf = std::numeric_limits<int32_t>::min();
+
+	/* 1. Dense flat batch: EXTRACT(YEAR FROM +/-infinity::date) + 1 */
+	{
+		uint32_t special_flag = 0;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		int32_t *d = arena.EnsureInt32Slot(0);
+		arena.EnsureValiditySlot(0);
+		d[0] = kInf;
+		d[1] = kNegInf;
+		d[2] = 0; /* 2000-01-01 */
+		arena.SetInt128Constant(2, WideIntFromInt64(1), false);
+
+		ExprProgram prog;
+		const uint16_t f_ext = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kExtractDateField, "extract_date",
+			{LogicalType::Date()}, dec38_0,
+			KernelBindData::Datetime(DatetimeField::YEAR)));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddDec, "add", {dec38_0, dec38_0}, dec38_0));
+		SerializedExprStep s0{};
+		s0.kind = StepKind::CALL_SCALAR;
+		s0.func_binding_idx = f_ext;
+		s0.bind_data = KernelBindData::Datetime(DatetimeField::YEAR);
+		s0.out = MakeStepOperand(1, dec38_0);
+		std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Date())};
+		prog.AppendStep(s0, &a0);
+		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, dec38_0), 0, 0, 0};
+		std::vector<StepOperand> a1{MakeStepOperand(1, dec38_0), MakeStepOperand(2, dec38_0)};
+		prog.AppendStep(s1, &a1);
+		prog.exprs.push_back(BoundExprDesc{0, 2, 3, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		decimal_special::Detach();
+		assert(special_flag == 1);
+		assert(ctx.decimal_special_seen);
+		assert(arena.DecimalMayHaveSpecial(1));
+		const NumericWideInt *out = arena.TryInt128Slot(3);
+		assert(out[0] == kDecimalInfinity);
+		assert(out[1] == kDecimalNegInfinity);
+		assert(out[2] == WideIntFromInt64(2001));
+	}
+
+	/* 2. Constant infinite date: EXTRACT(YEAR FROM 'infinity'::date) + 1 */
+	{
+		uint32_t special_flag = 0;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		arena.SetInt32Constant(0, kInf, false);
+		arena.SetInt128Constant(2, WideIntFromInt64(1), false);
+
+		ExprProgram prog;
+		const uint16_t f_ext = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kExtractDateField, "extract_date",
+			{LogicalType::Date()}, dec38_0,
+			KernelBindData::Datetime(DatetimeField::YEAR)));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddDec, "add", {dec38_0, dec38_0}, dec38_0));
+		SerializedExprStep s0{};
+		s0.kind = StepKind::CALL_SCALAR;
+		s0.func_binding_idx = f_ext;
+		s0.bind_data = KernelBindData::Datetime(DatetimeField::YEAR);
+		s0.out = MakeStepOperand(1, dec38_0);
+		std::vector<StepOperand> a0{MakeStepOperand(0, LogicalType::Date())};
+		prog.AppendStep(s0, &a0);
+		SerializedExprStep s1{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, dec38_0), 0, 0, 0};
+		std::vector<StepOperand> a1{MakeStepOperand(1, dec38_0), MakeStepOperand(2, dec38_0)};
+		prog.AppendStep(s1, &a1);
+		prog.exprs.push_back(BoundExprDesc{0, 2, 3, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		decimal_special::Detach();
+		assert(special_flag == 1);
+		assert(ctx.decimal_special_seen);
+		assert(arena.DecimalMayHaveSpecial(1));
+		assert(arena.IsConstant(3) && arena.ConstantInt128(3) == kDecimalInfinity);
+	}
+}
+
+void
+TestBug30BpcharMixedComparisons()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType bp = LogicalType::Bpchar(0);
+	const LogicalType vc = LogicalType::Varchar();
+
+	auto make_eq_prog = [&](LogicalType l_t, LogicalType r_t) {
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpStrEqNe, "eq", {l_t, r_t}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		st.out = MakeStepOperand(2, LogicalType::Boolean());
+		std::vector<StepOperand> args{MakeStepOperand(0, l_t), MakeStepOperand(1, r_t)};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		return prog;
+	};
+
+	auto check_pair = [&](LogicalType col_t, LogicalType cst_t,
+						  const std::vector<const char *> &col_vals,
+						  const char *cst_val,
+						  const std::vector<bool> &expected,
+						  bool col_on_left) {
+		const uint16_t N = static_cast<uint16_t>(col_vals.size());
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+		EvalBatch batch{N, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		const uint8_t col_slot = col_on_left ? 0 : 1;
+		const uint8_t cst_slot = col_on_left ? 1 : 0;
+		EvalStringRef *col_refs = arena.EnsureStringSlot(col_slot);
+		arena.EnsureValiditySlot(col_slot);
+		for (uint16_t i = 0; i < N; ++i)
+			col_refs[i] = arena.StoreStringBytes(col_vals[i], static_cast<uint32_t>(std::strlen(col_vals[i])));
+		arena.SetStringConstant(cst_slot, cst_val, static_cast<uint32_t>(std::strlen(cst_val)), false);
+
+		ExprProgram prog = col_on_left ? make_eq_prog(col_t, cst_t) : make_eq_prog(cst_t, col_t);
+		ExprExecutor::Execute(ctx, batch, prog);
+		const uint8_t *out = arena.TryUInt8Slot(2);
+		for (uint16_t i = 0; i < N; ++i)
+			assert((out[i] != 0) == expected[i]);
+
+		uint16_t sel[16]{};
+		const uint16_t got = ExprExecutor::Select(ctx, batch, prog, sel);
+		size_t exp_cnt = 0;
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			if (expected[i])
+			{
+				assert(exp_cnt < got && sel[exp_cnt] == i);
+				++exp_cnt;
+			}
+		}
+		assert(got == exp_cnt);
+	};
+
+	/* 1. col(BPCHAR) vs const(VARCHAR) */
+	const std::vector<const char *> bp_vals{"ab", "ab  ", "    ", "abcdefghij  ", "ab c  "};
+	check_pair(bp, vc, bp_vals, "ab",         {true, true, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "ab  ",       {false, false, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "",           {false, false, true, false, false}, true);
+	check_pair(bp, vc, bp_vals, "  ",         {false, false, false, false, false}, true);
+	check_pair(bp, vc, bp_vals, "abcdefghij", {false, false, false, true, false}, true);
+	check_pair(bp, vc, bp_vals, "abcdefghij ",{false, false, false, false, false}, true);
+
+	/* 2. const(BPCHAR) vs col(VARCHAR) (col on right) */
+	const std::vector<const char *> vc_vals{"ab", "ab  ", "", "  ", "abcdefghij", "abcdefghij  "};
+	check_pair(vc, bp, vc_vals, "ab  ",         {true, false, false, false, false, false}, false);
+	check_pair(vc, bp, vc_vals, "    ",         {false, false, true, false, false, false}, false);
+	check_pair(vc, bp, vc_vals, "abcdefghij  ", {false, false, false, false, true, false}, false);
+
+	/* 3. col(BPCHAR) vs col(VARCHAR) in both orders */
+	for (bool bp_left : {true, false})
+	{
+		const std::vector<const char *> lhs{"ab  ", "ab  ", "  ", "  ", "abcdefghij  ", "abcdefghij  "};
+		const std::vector<const char *> rhs{"ab",   "ab  ", "",   "  ", "abcdefghij",   "abcdefghij  "};
+		const std::vector<bool> expected{true, false, true, false, true, false};
+		const uint16_t N = static_cast<uint16_t>(lhs.size());
+		TestEvalBatchArena arena;
+		arena.phys_count = N;
+		EvalBatch batch{N, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		EvalStringRef *s0 = arena.EnsureStringSlot(0);
+		EvalStringRef *s1 = arena.EnsureStringSlot(1);
+		arena.EnsureValiditySlot(0);
+		arena.EnsureValiditySlot(1);
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			const char *a = bp_left ? lhs[i] : rhs[i];
+			const char *b = bp_left ? rhs[i] : lhs[i];
+			s0[i] = arena.StoreStringBytes(a, static_cast<uint32_t>(std::strlen(a)));
+			s1[i] = arena.StoreStringBytes(b, static_cast<uint32_t>(std::strlen(b)));
+		}
+		ExprProgram prog = bp_left ? make_eq_prog(bp, vc) : make_eq_prog(vc, bp);
+		ExprExecutor::Execute(ctx, batch, prog);
+		const uint8_t *out = arena.TryUInt8Slot(2);
+		for (uint16_t i = 0; i < N; ++i)
+			assert((out[i] != 0) == expected[i]);
+
+		uint16_t sel[16]{};
+		const uint16_t got = ExprExecutor::Select(ctx, batch, prog, sel);
+		assert(got == 3 && sel[0] == 0 && sel[1] == 2 && sel[2] == 4);
+	}
 }
 
 }  // namespace
@@ -4176,6 +4930,12 @@ main()
 	TestExprCompilerEndToEnd();
 	TestOptimizerExplicitStatsProvider();
 	TestAggStateKernels();
+	TestDecimalStringParsing();
+	TestDecimalRoundOverflowAndScalePromotion();
+	TestLikeTrailingEscape();
+	TestBug28InfinityDateAddSub();
+	TestBug29ExtractInfiniteYearSpecial();
+	TestBug30BpcharMixedComparisons();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

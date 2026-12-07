@@ -574,7 +574,7 @@ inline bool
 IsHashJoinKeySupportedType(const LogicalType &t) noexcept
 {
 	return t.IsValid() &&
-		   (t.SupportsByteHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint() || t.IsStringLike());
+		   (t.SupportsByteHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint());
 }
 
 inline bool
@@ -931,8 +931,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				if (!has_equi_key)
 					return Reject("outer hash join requires at least one equi-join key");
 			}
-			else if (j.join_type == yaap::JOIN_SINGLE &&
-					 (j.delim_join || !j.correlated_columns.empty()))
+			else if (j.join_type == yaap::JOIN_SINGLE)
 			{
 				if (!IsSingleJoinBuildUnique(j, left_tables, right_tables))
 					return Reject("scalar subquery join without guaranteed single-row build cardinality is not supported");
@@ -993,6 +992,12 @@ ValidateNode(const yaap::PhysicalOperator &op)
 					return Reject("unsupported window function: " + we.function_name);
 				if (!we.return_type.IsValid())
 					return Reject("window expression missing bound return_type");
+				if ((we.kind == yaap::WindowFunctionKind::MIN ||
+					 we.kind == yaap::WindowFunctionKind::MAX) &&
+					!we.args.empty() && we.args[0] != nullptr &&
+					!IsOrderableOutputType(we.args[0]->return_type))
+					return Reject("WINDOW MIN/MAX argument type is not orderable in engine: " +
+								  we.args[0]->return_type.ToString());
 				if ((we.kind == yaap::WindowFunctionKind::LAG ||
 					 we.kind == yaap::WindowFunctionKind::LEAD) &&
 					we.args.size() >= 2)
@@ -1083,6 +1088,18 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			const auto &scan = static_cast<const yaap::PhysicalDelimScan &>(op);
 			if (scan.correlated_columns.empty())
 				return Reject("DELIM_SCAN missing correlated columns");
+			if (scan.delim_outer_child == nullptr)
+				return Reject("DELIM_SCAN missing bound outer input");
+			if (scan.delim_outer_bindings.size() != scan.correlated_columns.size())
+				return Reject("DELIM_SCAN outer binding count mismatch");
+			std::set<std::pair<size_t, size_t>> outer_cols;
+			for (const auto &oc : scan.delim_outer_child->outputs)
+				outer_cols.insert({oc.binding.table_index.index, oc.binding.column_index.index});
+			for (const auto &cb : scan.delim_outer_bindings)
+			{
+				if (outer_cols.find({cb.table_index.index, cb.column_index.index}) == outer_cols.end())
+					return Reject("DELIM_SCAN correlated column not exposed by outer input");
+			}
 			break;
 		}
 

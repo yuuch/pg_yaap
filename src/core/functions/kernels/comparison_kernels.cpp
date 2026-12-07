@@ -601,7 +601,8 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	const CmpKind kind = step.bind_data.AsCmpKind();
 	const StepOperand &lhs_op = program.GetArg(step, 0);
 	const StepOperand &rhs_op = program.GetArg(step, 1);
-	const bool trim = lhs_op.type.TrimsTrailingSpaces() || rhs_op.type.TrimsTrailingSpaces();
+	const bool l_trim = lhs_op.type.TrimsTrailingSpaces();
+	const bool r_trim = rhs_op.type.TrimsTrailingSpaces();
 	const bool eq_ne_only =
 		(kind == CmpKind::EQ || kind == CmpKind::NE ||
 		 kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT);
@@ -631,7 +632,10 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 		}
 		const EvalStringRef rr = cst.const_val;
 		const char *rp = batch.GetStringPtr(rr);
-		const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const bool col_trim = l.is_const ? r_trim : l_trim;
+		const bool cst_trim = l.is_const ? l_trim : r_trim;
+		const uint32_t rlen = cst_trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const bool cst_ends_space = (rlen > 0 && rp != nullptr && rp[rlen - 1] == ' ');
 		arena.ClearConstant(step.out.slot);
 		EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 		const EvalStringRef *__restrict refs = col.data;
@@ -645,19 +649,21 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 		const uint64_t r_masked_prefix = rr.prefix & prefix_mask;
 
 		auto check_eq = [&](const EvalStringRef &lr) noexcept -> bool {
-			if (!trim)
+			if (!col_trim)
 			{
 				if (lr.len != rlen)
 					return false;
 				if (rlen == 0)
 					return true;
-				if (lr.prefix != rr.prefix)
+				if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
 					return false;
 				if (rlen <= 8)
 					return true;
 				const char *lp = batch.GetStringPtr(lr);
 				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
 			}
+			if (cst_ends_space)
+				return false;
 			if (lr.len < rlen)
 				return false;
 			if (rlen == 0)
@@ -756,15 +762,15 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 	auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {
 		const char *lp = batch.GetStringPtr(lr);
 		const char *rp = batch.GetStringPtr(rr);
-		const uint32_t llen = trim ? TrimTrailingSpacesLen(lp ? lp : "", lr.len) : lr.len;
-		const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const uint32_t llen = l_trim ? TrimTrailingSpacesLen(lp ? lp : "", lr.len) : lr.len;
+		const uint32_t rlen = r_trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
 		if (eq_ne_only)
 		{
 			if (llen != rlen)
 				return 1;
 			if (llen == 0)
 				return 0;
-			if ((!trim || llen >= 8) && lr.prefix != rr.prefix)
+			if (((!l_trim && !r_trim) || llen >= 8) && lr.prefix != rr.prefix)
 				return 1;
 			return std::memcmp(lp, rp, llen) == 0 ? 0 : 1;
 		}
@@ -1489,7 +1495,8 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 	const CmpKind kind = step.bind_data.AsCmpKind();
 	const StepOperand &lhs_op = program.GetArg(step, 0);
 	const StepOperand &rhs_op = program.GetArg(step, 1);
-	const bool trim = lhs_op.type.TrimsTrailingSpaces() || rhs_op.type.TrimsTrailingSpaces();
+	const bool l_trim = lhs_op.type.TrimsTrailingSpaces();
+	const bool r_trim = rhs_op.type.TrimsTrailingSpaces();
 	const bool eq_ne_only =
 		(kind == CmpKind::EQ || kind == CmpKind::NE ||
 		 kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT);
@@ -1508,7 +1515,10 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 
 		const EvalStringRef rr = cst.const_val;
 		const char *rp = batch.GetStringPtr(rr);
-		const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const bool col_trim = l.is_const ? r_trim : l_trim;
+		const bool cst_trim = l.is_const ? l_trim : r_trim;
+		const uint32_t rlen = cst_trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const bool cst_ends_space = (rlen > 0 && rp != nullptr && rp[rlen - 1] == ' ');
 		const EvalStringRef *__restrict refs = col.data;
 		const bool want_eq = (kind == CmpKind::EQ);
 
@@ -1518,19 +1528,21 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 		const uint64_t r_masked_prefix = rr.prefix & prefix_mask;
 
 		auto check_eq = [&](const EvalStringRef &lr) noexcept -> bool {
-			if (!trim)
+			if (!col_trim)
 			{
 				if (lr.len != rlen)
 					return false;
 				if (rlen == 0)
 					return true;
-				if (lr.prefix != rr.prefix)
+				if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
 					return false;
 				if (rlen <= 8)
 					return true;
 				const char *lp = batch.GetStringPtr(lr);
 				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
 			}
+			if (cst_ends_space)
+				return false;
 			if (lr.len < rlen)
 				return false;
 			if (rlen == 0)
@@ -1591,15 +1603,15 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 	auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {
 		const char *lp = batch.GetStringPtr(lr);
 		const char *rp = batch.GetStringPtr(rr);
-		const uint32_t llen = trim ? TrimTrailingSpacesLen(lp ? lp : "", lr.len) : lr.len;
-		const uint32_t rlen = trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
+		const uint32_t llen = l_trim ? TrimTrailingSpacesLen(lp ? lp : "", lr.len) : lr.len;
+		const uint32_t rlen = r_trim ? TrimTrailingSpacesLen(rp ? rp : "", rr.len) : rr.len;
 		if (eq_ne_only)
 		{
 			if (llen != rlen)
 				return 1;
 			if (llen == 0)
 				return 0;
-			if ((!trim || llen >= 8) && lr.prefix != rr.prefix)
+			if (((!l_trim && !r_trim) || llen >= 8) && lr.prefix != rr.prefix)
 				return 1;
 			return std::memcmp(lp, rp, llen) == 0 ? 0 : 1;
 		}

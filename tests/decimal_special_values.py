@@ -589,13 +589,13 @@ def main():
                                     f"where a.id in (1, 2, 3) and b.id in (1, 3, 4) order by 1, 2, 3")
     parity('scalar subquery of sum', f"select id, v, (select sum(v) from {s}), (select max(v) from {s}) "
                                      f"from {s} where id in (2, 3) order by id")
-    parity('scalar subquery NaN + 1', f"select id, (select v from {s} where id = 1) + 1, "
-                                      f"(select v from {s} where id = 2) * 2 from {s} where id = 4 order by id")
+    parity('scalar subquery NaN + 1', f"select id, (select v from {s} where id = 1 limit 1) + 1, "
+                                      f"(select v from {s} where id = 2 limit 1) * 2 from {s} where id = 4 order by id")
     parity('IN subquery with NaN', f"select id from {s} where v in (select v from {s} where id in (1, 2)) order by id")
     parity('NOT IN subquery', f"select id from {s} where v not in (select v from {s} where id in (1, 2)) "
                               f"and v is not null order by id")
     parity('comparison with scalar subquery', f"select id from {s} where v > (select avg(v) from {s} where id in (4, 5, 6)) order by id")
-    parity('comparison with NaN subquery', f"select id from {s} where v = (select v from {s} where id = 1) order by id")
+    parity('comparison with NaN subquery', f"select id from {s} where v = (select v from {s} where id = 1 limit 1) order by id")
     parity('EXISTS with NaN equality', f"select a.id from {s} a where exists (select 1 from {s} b where b.v = a.v and b.id = 1) order by 1")
     parity('derived table order by limit, then arithmetic',
            f"select s.v + 1, s.v * 2, -s.v, s.v = 'NaN' from (select v from {s} where id in (1, 2, 3, 4) order by v limit 3) s order by 1")

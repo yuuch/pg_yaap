@@ -33,7 +33,7 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 {
 	if (IsTopNNode(op))
 	{
-		/* A WITH TIES limit or an oversized Top-N window (> 65536 rows) lowers
+		/* A WITH TIES limit or an oversized Top-N window (> 4096 rows) lowers
 		 * to PhysicalOrder rather than a fixed-size heap PhysicalTopN. */
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
 		if (limit.with_ties)
@@ -46,7 +46,7 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 			const uint64_t keep_rows = (limit_offset <= UINT64_MAX - limit_count)
 				? (limit_count + limit_offset)
 				: UINT64_MAX;
-			if (keep_rows > 65536)
+			if (keep_rows > 4096)
 				return "ORDER_LIMIT";
 		}
 		return "TOP_N";

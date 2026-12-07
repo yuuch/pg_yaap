@@ -152,6 +152,7 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 	agg.numeric_scale = numeric_scale;
 	agg.input_phys    = yaap::core::CanonicalBankType(input_phys);
 	agg.output_phys   = yaap::core::CanonicalBankType(output_phys);
+	agg.input_flags   = 0;
 	agg._pad          = 0;
 	agg.pg_agg_oid    = pg_agg_oid;
 	agg.agg_hash      = agg_hash;

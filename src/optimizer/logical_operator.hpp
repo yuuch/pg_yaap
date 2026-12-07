@@ -121,6 +121,7 @@ public:
 	SetOperationType setop_type;
 	bool all = false;
 	std::vector<std::string> output_names;
+	std::vector<core::LogicalType> output_types;
 	std::vector<std::string> output_semantic_keys;
 
 	LogicalSetOperation(TableIndex table_index, SetOperationType setop_type, bool all)

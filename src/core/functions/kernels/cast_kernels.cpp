@@ -824,7 +824,7 @@ struct CastDoubleToRealOp {
 		if (DoubleIsNonFiniteBits(d))
 			return false;
 		const float f = static_cast<float>(d);
-		return Float32IsNonFiniteBits(f);
+		return Float32IsNonFiniteBits(f) || (f == 0.0f && d != 0.0);
 	}
 	static inline float ApplyUnchecked(double d) noexcept
 	{
@@ -832,7 +832,7 @@ struct CastDoubleToRealOp {
 	}
 	[[noreturn]] static inline void ThrowOverflow()
 	{
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "type real out of range");
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range for type real");
 	}
 };
 
@@ -1287,18 +1287,28 @@ CastBoolToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 
 struct DateToTimestampOp {
 	static constexpr int64_t kUsecPerDay = 86400000000LL;
+	/* Match PostgreSQL date2timestamp_opt_overflow:
+	 * [DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE)
+	 * = [-2451545, 106751983). Infinity sentinels map directly to timestamp +/-infinity. */
+	static constexpr int32_t kPgTimestampMinDay = -2451545;
+	static constexpr int32_t kPgTimestampEndDay = 106751983;
 	static inline bool WillOverflow(int32_t d) noexcept
 	{
-		int64_t tmp = 0;
-		return __builtin_mul_overflow(static_cast<int64_t>(d), kUsecPerDay, &tmp);
+		if (d == std::numeric_limits<int32_t>::min() || d == std::numeric_limits<int32_t>::max())
+			return false;
+		return d < kPgTimestampMinDay || d >= kPgTimestampEndDay;
 	}
 	static inline int64_t ApplyUnchecked(int32_t d) noexcept
 	{
+		if (d == std::numeric_limits<int32_t>::min())
+			return std::numeric_limits<int64_t>::min();
+		if (d == std::numeric_limits<int32_t>::max())
+			return std::numeric_limits<int64_t>::max();
 		return static_cast<int64_t>(d) * kUsecPerDay;
 	}
 	[[noreturn]] static inline void ThrowOverflow()
 	{
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "timestamp out of range");
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "date out of range for timestamp");
 	}
 };
 
@@ -1346,6 +1356,10 @@ struct TimestampToDateOp {
 	static constexpr int64_t kUsecPerDay = 86400000000LL;
 	static inline int32_t Apply(int64_t ts) noexcept
 	{
+		if (ts == std::numeric_limits<int64_t>::min())
+			return std::numeric_limits<int32_t>::min();
+		if (ts == std::numeric_limits<int64_t>::max())
+			return std::numeric_limits<int32_t>::max();
 		int64_t days = ts / kUsecPerDay;
 		if (ts < 0 && (ts % kUsecPerDay) != 0)
 			--days;
@@ -1380,6 +1394,23 @@ EqualsIgnoreCaseAscii(const char *p, size_t n, const char *lit) noexcept
 	return true;
 }
 
+inline bool
+IsPrefixIgnoreCaseAscii(const char *p, size_t n, const char *lit, size_t min_len) noexcept
+{
+	const size_t ln = std::strlen(lit);
+	if (n < min_len || n > ln)
+		return false;
+	for (size_t i = 0; i < n; ++i)
+	{
+		unsigned char a = static_cast<unsigned char>(p[i]);
+		if (a >= 'A' && a <= 'Z')
+			a = static_cast<unsigned char>(a + ('a' - 'A'));
+		if (a != static_cast<unsigned char>(lit[i]))
+			return false;
+	}
+	return true;
+}
+
 inline int64_t
 ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 {
@@ -1398,13 +1429,15 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 	{
 		const size_t n = e - b;
 		const char *p = data + b;
-		if (EqualsIgnoreCaseAscii(p, n, "t") || EqualsIgnoreCaseAscii(p, n, "true") ||
-			EqualsIgnoreCaseAscii(p, n, "y") || EqualsIgnoreCaseAscii(p, n, "yes") ||
-			EqualsIgnoreCaseAscii(p, n, "on") || EqualsIgnoreCaseAscii(p, n, "1"))
+		if (IsPrefixIgnoreCaseAscii(p, n, "true", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "yes", 1) ||
+			EqualsIgnoreCaseAscii(p, n, "on") ||
+			(n == 1 && p[0] == '1'))
 			return 1;
-		if (EqualsIgnoreCaseAscii(p, n, "f") || EqualsIgnoreCaseAscii(p, n, "false") ||
-			EqualsIgnoreCaseAscii(p, n, "n") || EqualsIgnoreCaseAscii(p, n, "no") ||
-			EqualsIgnoreCaseAscii(p, n, "off") || EqualsIgnoreCaseAscii(p, n, "0"))
+		if (IsPrefixIgnoreCaseAscii(p, n, "false", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "no", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "off", 2) ||
+			(n == 1 && p[0] == '0'))
 			return 0;
 		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 							"invalid input syntax for type boolean: \"" + std::string(p, n) + "\"");
@@ -1448,13 +1481,24 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 	const uint64_t limit = neg
 		? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
 		: static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+	bool prev_digit = false;
 	for (size_t i = b; i < e; ++i)
 	{
 		unsigned char ch = static_cast<unsigned char>(data[i]);
+		if (ch == '_')
+		{
+			if (!prev_digit || (i + 1 >= e) || !std::isdigit(static_cast<unsigned char>(data[i + 1])))
+				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+									"invalid input syntax for type integer: \"" +
+										std::string(data, len) + "\"");
+			prev_digit = false;
+			continue;
+		}
 		if (!std::isdigit(ch))
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								"invalid input syntax for type integer: \"" +
 									std::string(data, len) + "\"");
+		prev_digit = true;
 		const uint64_t digit = static_cast<uint64_t>(ch - '0');
 		if (mag > (limit - digit) / 10ULL)
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
@@ -1528,10 +1572,17 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		int64_t i64 = 0;
 		NumericWideInt w = WideIntFromInt64(0);
 		bool is_wide = false;
-		if (!ParseDecimalStringScaled(std::string(ptr, len), to_scale, false, out_scale, i64, w, is_wide))
+		bool overflow = false;
+		if (!ParseDecimalStringScaled(std::string(ptr, len), to_scale, false,
+									  out_scale, i64, w, is_wide, &overflow))
+		{
+			if (overflow)
+				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+									"value overflows numeric format");
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								"invalid input syntax for type numeric: \"" +
 									std::string(ptr, len) + "\"");
+		}
 		const NumericWideInt result = is_wide ? w : WideIntFromInt64(i64);
 		CheckDecimalFitsBank128(result);
 		return result;
@@ -1614,7 +1665,9 @@ ParseStringToFloat(const char *data, uint32_t len, bool to_real)
 
 	const size_t n = e - b;
 	const char *p = data + b;
-	if (EqualsIgnoreCaseAscii(p, n, "nan"))
+	if (EqualsIgnoreCaseAscii(p, n, "nan") ||
+		EqualsIgnoreCaseAscii(p, n, "+nan") ||
+		EqualsIgnoreCaseAscii(p, n, "-nan"))
 		return MakeDoubleFromBits(0x7FF8000000000000ULL);
 	if (EqualsIgnoreCaseAscii(p, n, "inf") || EqualsIgnoreCaseAscii(p, n, "+inf") ||
 		EqualsIgnoreCaseAscii(p, n, "infinity") || EqualsIgnoreCaseAscii(p, n, "+infinity"))
@@ -1625,23 +1678,26 @@ ParseStringToFloat(const char *data, uint32_t len, bool to_real)
 	std::string tmp(p, n);
 	errno = 0;
 	char *endptr = nullptr;
+	if (to_real)
+	{
+		const float val = std::strtof(tmp.c_str(), &endptr);
+		if (endptr == tmp.c_str() || *endptr != '\0')
+			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+								"invalid input syntax for type real: \"" + tmp + "\"");
+		if (errno == ERANGE && (val == 0.0f || std::isinf(val)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+								"\"" + tmp + "\" is out of range for type real");
+		return std::isnan(val) ? MakeDoubleFromBits(0x7FF8000000000000ULL)
+							   : static_cast<double>(val);
+	}
 	const double val = std::strtod(tmp.c_str(), &endptr);
 	if (endptr == tmp.c_str() || *endptr != '\0')
 		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 							"invalid input syntax for type double precision: \"" + tmp + "\"");
-	if (errno == ERANGE && DoubleIsNonFiniteBits(val))
+	if (errno == ERANGE && (val == 0.0 || std::isinf(val)))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-							"\"" + tmp + "\" is out of range for double precision");
-	if (to_real)
-	{
-		const float f = static_cast<float>(val);
-		const double df = static_cast<double>(f);
-		if (!DoubleIsNonFiniteBits(val) && DoubleIsNonFiniteBits(df))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-								"\"" + tmp + "\" is out of range for real");
-		return df;
-	}
-	return val;
+							"\"" + tmp + "\" is out of range for type double precision");
+	return std::isnan(val) ? MakeDoubleFromBits(0x7FF8000000000000ULL) : val;
 }
 
 void

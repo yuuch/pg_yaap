@@ -214,14 +214,34 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 {
 	if (!child)
 		return nullptr;
-	const LogicalType src = child->return_type;
+	LogicalType src = child->return_type;
 	if (!src.IsValid() || !target.IsValid())
 		throw yaap::UnsupportedQueryException("Unsupported query shape: untyped cast");
 
 	if (src.id == target.id && src.id != LogicalTypeId::DECIMAL)
-		return child;
+	{
+		if (src.collation_tag == target.collation_tag &&
+			src.capabilities == target.capabilities &&
+			src.IsSingleByteChar() == target.IsSingleByteChar() &&
+			src.fixed_byte_len == target.fixed_byte_len)
+			return child;
+		if (src.id == LogicalTypeId::BPCHAR && src.IsSingleByteChar() && !target.IsSingleByteChar())
+		{
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kChar1ByteToStr, "cast", {src}, target, KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+		}
+		if (src.StoragePhysicalType() == target.StoragePhysicalType())
+		{
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCastReinterpret, "cast", {src}, target, KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+		}
+	}
 	if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::DECIMAL &&
-		src.scale == target.scale && src.physical_type == target.physical_type)
+		src.scale == target.scale && src.physical_type == target.physical_type &&
+		src.precision == target.precision &&
+		src.IsUnconstrainedDecimal() == target.IsUnconstrainedDecimal())
 		return child;
 
 	if ((src.id == LogicalTypeId::REAL || src.id == LogicalTypeId::DOUBLE) &&
@@ -290,7 +310,21 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	else if (src.IsStringLike() && target.IsFloatingPoint())
 		kid = NativeKernelId::kCastStrToFloat;
 	else if (src.id == LogicalTypeId::BPCHAR && target.id == LogicalTypeId::VARCHAR)
+	{
+		if (src.IsSingleByteChar())
+		{
+			LogicalType mid = LogicalType::Bpchar(0, src.collation_tag, src.capabilities);
+			BoundFunction char_to_str = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kChar1ByteToStr, "cast", {src}, mid, KernelBindData::None());
+			child = std::make_unique<yaap::BoundCastExpression>(
+				std::move(child), mid, std::move(char_to_str), false);
+			src = mid;
+		}
 		kid = NativeKernelId::kCastBpcharTrim;
+	}
+	else if (src.id == LogicalTypeId::VARCHAR && target.id == LogicalTypeId::BPCHAR &&
+			 target.fixed_byte_len == 0 && !target.IsSingleByteChar())
+		kid = NativeKernelId::kCastReinterpret;
 	else if (src.StoragePhysicalType() == target.StoragePhysicalType() &&
 			 ((src.id == LogicalTypeId::EXTERNAL && target.id == LogicalTypeId::VARCHAR) ||
 			  (src.id == LogicalTypeId::VARCHAR && target.id == LogicalTypeId::EXTERNAL) ||
@@ -462,9 +496,10 @@ ExtractHostResultTypmod(uint32_t func_oid,
 		if (!unit->IsNull())
 		{
 			const std::string u = ToLowerAscii(unit->Text());
-			scale = (u == "julian") ? 18
-				: ((u == "second" || u == "seconds" || u == "epoch") ? 6
-				   : ((u == "millisecond" || u == "milliseconds") ? 3 : 0));
+			scale = (u == "julian" || u == "j") ? 18
+				: ((u == "second" || u == "seconds" || u == "s" || u == "sec" || u == "secs" || u == "epoch") ? 6
+				   : ((u == "millisecond" || u == "milliseconds" || u == "ms" || u == "msec" || u == "msecs" ||
+					   u == "msecond" || u == "mseconds") ? 3 : 0));
 		}
 	}
 	return PgMakeNumericTypmod(38, scale);
@@ -694,12 +729,20 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			if (children.size() == 2)
 			{
 				int64_t digits = 0;
-				if (TryExtractConstInt64(children[1].get(), digits) && digits >= -18 && digits <= 18)
+				if (TryExtractConstInt64(children[1].get(), digits) &&
+					digits >= std::numeric_limits<int32_t>::min() && digits <= 18)
 				{
 					std::vector<std::unique_ptr<yaap::Expression>> unary;
 					unary.push_back(std::move(children[0]));
-					LogicalType out_t = unary[0]->return_type;
-					out_t.scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
+					const LogicalType &in_t = unary[0]->return_type;
+					const int8_t out_scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
+					const int in_int = std::max<int>(
+						0, static_cast<int>(in_t.precision) - static_cast<int>(in_t.scale));
+					const int carry = (digits < static_cast<int64_t>(in_t.scale)) ? 1 : 0;
+					const int needed_prec = in_int + carry + static_cast<int>(out_scale);
+					const uint8_t out_prec =
+						(in_t.precision > 18 || needed_prec > 18) ? 38 : 18;
+					const LogicalType out_t = LogicalType::Decimal(out_prec, out_scale);
 					return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(unary), out_t,
 										  KernelBindData::RoundDigits(static_cast<int32_t>(digits)));
 				}
@@ -825,6 +868,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		 * other unit and for any unit of a date -- and as numeric +/-Infinity for
 		 * the monotonic units of an infinite input; the wide NUMERIC with that
 		 * scale carries both. */
+		case F_EXTRACT_TEXT_TIME:
 		case F_EXTRACT_TEXT_TIMESTAMPTZ:
 		case F_EXTRACT_TEXT_TIMETZ:
 		case F_EXTRACT_TEXT_INTERVAL:
@@ -1061,7 +1105,39 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				int8_t s = 0;
 				if (TryExtractConstInt64(children[1].get(), tm) &&
 					TypeBinder::ExtractNumericPrecScale(static_cast<int32_t>(tm), p, s))
-					return MakeExplicitCast(std::move(children[0]), LogicalType::Decimal(p, s), reg);
+				{
+					/*
+					 * PostgreSQL parses float/text/int :: numeric(p, s) as an
+					 * inner unconstrained numeric cast wrapped in
+					 * numeric(numeric, typmod).  Fuse that wrapper away so
+					 * precision and scale (e.g. scale > 3 or precision > 18)
+					 * are applied directly without intermediate rounding or
+					 * bank64 overflow at default (18, 3).  Explicitly
+					 * constrained casts like (x::numeric(10,2))::numeric(10,4)
+					 * keep both steps.
+					 */
+					std::unique_ptr<yaap::Expression> src_expr = std::move(children[0]);
+					if (src_expr && src_expr->type == yaap::ExpressionType::BOUND_CAST)
+					{
+						auto *inner = static_cast<yaap::BoundCastExpression *>(src_expr.get());
+						if (inner->bound_fn.IsNative())
+						{
+							const NativeKernelId ikid = inner->bound_fn.native_kernel_id;
+							const bool can_fuse =
+								((ikid == NativeKernelId::kCastFloatToDec ||
+								  ikid == NativeKernelId::kCastStrToDec) &&
+								 inner->return_type.IsUnconstrainedDecimal()) ||
+								(ikid == NativeKernelId::kCastIntToDec &&
+								 inner->return_type.scale == 0);
+							if (can_fuse && inner->child)
+							{
+								auto unwrapped = std::move(inner->child);
+								src_expr = std::move(unwrapped);
+							}
+						}
+					}
+					return MakeExplicitCast(std::move(src_expr), LogicalType::Decimal(p, s), reg);
+				}
 			}
 			break;
 		default:
@@ -1125,7 +1201,7 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 {
 	if (!child)
 		return nullptr;
-	const LogicalType src = child->return_type;
+	LogicalType src = child->return_type;
 	const LogicalType dst = TypeBinder::BindType(dst_type_oid, dst_typmod, dst_collid, reg).logical_type;
 	(void) src_typmod;
 	(void) src_collid;

@@ -475,7 +475,18 @@ ComputeDecimalBinaryResultType(core::NativeKernelId kid,
 		const int max_scale = 18 + static_cast<int>(ls) - static_cast<int>(rs);
 		out_scale = static_cast<int8_t>(std::max(0, std::min(desired_scale, max_scale)));
 	}
-	const uint8_t out_prec = (out_scale > 6 || lp > 18 || rp > 18) ? 38 : 18;
+	const int li = std::max<int>(0, static_cast<int>(lp) - static_cast<int>(ls));
+	const int ri = std::max<int>(0, static_cast<int>(rp) - static_cast<int>(rs));
+	int worst_prec = std::max(li, ri) + 1 + static_cast<int>(out_scale);
+	if (kid == core::NativeKernelId::kMulDec)
+		worst_prec = li + ri + static_cast<int>(out_scale);
+	else if (kid == core::NativeKernelId::kDivDec)
+		worst_prec = li + static_cast<int>(rs) + static_cast<int>(out_scale);
+	else if (kid == core::NativeKernelId::kModDec)
+		worst_prec = ri + static_cast<int>(out_scale);
+
+	const uint8_t out_prec =
+		(out_scale > 6 || lp > 18 || rp > 18 || worst_prec > 18) ? 38 : 18;
 	return core::LogicalType::Decimal(out_prec, out_scale);
 }
 
@@ -669,17 +680,32 @@ TryResolveBinaryArithBinding(const std::string &op_symbol,
 		if (kid == core::NativeKernelId::kNone)
 			return false;
 
-		const core::LogicalType int_dec = core::LogicalType::Decimal(18, 0);
+		auto integral_dec_type = [](core::LogicalType t) noexcept {
+			switch (t.id)
+			{
+				case core::LogicalTypeId::BOOLEAN:
+				case core::LogicalTypeId::TINYINT:
+				case core::LogicalTypeId::SMALLINT:
+					return core::LogicalType::Decimal(5, 0);
+				case core::LogicalTypeId::INTEGER:
+				case core::LogicalTypeId::UINTEGER:
+					return core::LogicalType::Decimal(10, 0);
+				default:
+					return core::LogicalType::Decimal(18, 0);
+			}
+		};
 		core::LogicalType eff_lhs = lhs_type;
 		core::LogicalType eff_rhs = rhs_type;
 		if (lhs_type.IsIntegral())
 		{
+			const core::LogicalType int_dec = integral_dec_type(lhs_type);
 			out.lhs_cast_kernel = core::NativeKernelId::kCastIntToDec;
 			out.lhs_cast_type = int_dec;
 			eff_lhs = int_dec;
 		}
 		if (rhs_type.IsIntegral())
 		{
+			const core::LogicalType int_dec = integral_dec_type(rhs_type);
 			out.rhs_cast_kernel = core::NativeKernelId::kCastIntToDec;
 			out.rhs_cast_type = int_dec;
 			eff_rhs = int_dec;

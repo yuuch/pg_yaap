@@ -7,6 +7,76 @@
 
 namespace yaap {
 
+namespace {
+
+bool CanPropagateNativeEquality(const BoundFunctionExpression* fn) {
+    if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
+        !fn->children[0] || !fn->children[1]) {
+        return false;
+    }
+    if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
+        return false;
+    }
+    for (const auto& ch : fn->children) {
+        const auto& t = ch->return_type;
+        if (t.IsStringLike() && !t.SupportsByteHashEq()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Callback>
+void VisitSafePredicateChildren(LogicalOperator* op, Callback&& cb) {
+    if (!op) {
+        return;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_FILTER:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (auto& child : op->children) {
+                if (child) {
+                    cb(child);
+                }
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* join = static_cast<LogicalComparisonJoin*>(op);
+            switch (join->join_type) {
+                case JOIN_INNER:
+                    for (auto& child : op->children) {
+                        if (child) {
+                            cb(child);
+                        }
+                    }
+                    break;
+                case JOIN_LEFT:
+                case JOIN_SEMI:
+                case JOIN_ANTI:
+                case JOIN_SINGLE:
+                case JOIN_MARK:
+                    if (!op->children.empty() && op->children[0]) {
+                        cb(op->children[0]);
+                    }
+                    break;
+                case JOIN_RIGHT:
+                    if (op->children.size() >= 2 && op->children[1]) {
+                        cb(op->children[1]);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+} // namespace
+
 OptimizerPass PredicatePropagation::Pass() const {
     return OptimizerPass::PREDICATE_PROPAGATION;
 }
@@ -96,9 +166,7 @@ void PredicatePropagation::CollectEqualities(LogicalOperator* op, std::vector<Ex
             }
             break;
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op);
             if (join->join_type == JOIN_INNER) {
                 for (auto& expression : join->conditions) {
@@ -117,9 +185,9 @@ void PredicatePropagation::CollectEqualities(LogicalOperator* op, std::vector<Ex
             break;
     }
 
-    for (auto& child : op->children) {
+    VisitSafePredicateChildren(op, [&](std::unique_ptr<LogicalOperator>& child) {
         CollectEqualities(child.get(), equalities);
-    }
+    });
 }
 
 std::string PredicatePropagation::SerializeExpression(Expression* expression) const {
@@ -252,6 +320,10 @@ PredicatePropagation::BuildEqualityClasses(const std::vector<Expression*>& equal
     };
 
     for (auto* expression : equalities) {
+        if (!IsEqualityPredicate(expression) ||
+            !CanPropagateNativeEquality(static_cast<BoundFunctionExpression*>(expression))) {
+            continue;
+        }
         ColumnBinding left;
         ColumnBinding right;
         BoundConstantExpression* constant = nullptr;
@@ -307,6 +379,10 @@ PredicatePropagation::BuildEqualityClasses(const std::vector<Expression*>& equal
     }
 
     for (auto* expression : equalities) {
+        if (!IsEqualityPredicate(expression) ||
+            !CanPropagateNativeEquality(static_cast<BoundFunctionExpression*>(expression))) {
+            continue;
+        }
         ColumnBinding binding;
         BoundConstantExpression* constant = nullptr;
         if (!IsColumnConstantEquality(expression, binding, constant) || constant == nullptr || constant->IsNull()) {
@@ -340,7 +416,7 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
             return;
         }
 
-        using DisjunctEntry = std::tuple<BoundConstantExpression*, std::string, std::string>;
+        using DisjunctEntry = BoundFunctionExpression*;
         std::vector<std::map<ColumnBindingKey, DisjunctEntry>> disjunct_maps;
         disjunct_maps.reserve(disjunction->children.size());
 
@@ -356,14 +432,9 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
                     continue;
                 }
 
-                auto* function = static_cast<BoundFunctionExpression*>(conjunct);
-                auto* column_ref = static_cast<BoundColumnRefExpression*>(
-                    function->children[0]->type == ExpressionType::BOUND_COLUMN_REF
-                        ? function->children[0].get()
-                        : function->children[1].get());
                 local.emplace(
                     MakeColumnBindingKey(binding),
-                    std::make_tuple(constant, column_ref->table_name, column_ref->column_name));
+                    static_cast<BoundFunctionExpression*>(conjunct));
             }
             if (local.empty()) {
                 return;
@@ -390,15 +461,8 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
 
             auto derived = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
             for (const auto& disjunct_map : disjunct_maps) {
-                const auto& disjunct_entry = disjunct_map.find(binding_key)->second;
-                auto constant = std::get<0>(disjunct_entry)->Clone();
-                auto column = std::make_unique<BoundColumnRefExpression>(
-                    ColumnBinding{TableIndex{binding_key.table_index}, ProjectionIndex{binding_key.column_index}},
-                    std::get<1>(disjunct_entry),
-                    std::get<2>(disjunct_entry),
-                    constant->return_type);
-                derived->children.push_back(
-                    MakeBoundComparison("=", std::move(column), std::move(constant)));
+                const auto* orig_eq = disjunct_map.find(binding_key)->second;
+                derived->children.push_back(orig_eq->Copy());
             }
             filters[binding_key.table_index].push_back(std::move(derived));
         }
@@ -412,12 +476,12 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
             }
             break;
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& expression : join->conditions) {
-                process_expression(expression.get());
+            if (join->join_type == JOIN_INNER) {
+                for (auto& expression : join->conditions) {
+                    process_expression(expression.get());
+                }
             }
             break;
         }
@@ -456,6 +520,10 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
             const auto col_type = type_it != cls.column_types.end()
                 ? type_it->second
                 : cls.constant->return_type;
+            if ((col_type.IsStringLike() && !col_type.SupportsByteHashEq()) ||
+                (cls.constant->return_type.IsStringLike() && !cls.constant->return_type.SupportsByteHashEq())) {
+                continue;
+            }
             auto column = std::make_unique<BoundColumnRefExpression>(
                 ColumnBinding{TableIndex{binding_key.table_index}, ProjectionIndex{binding_key.column_index}},
                 table_name,
@@ -510,6 +578,10 @@ std::vector<std::unique_ptr<Expression>> PredicatePropagation::BuildPropagatedEq
                 const auto fallback_type = cls.constant ? cls.constant->return_type : core::LogicalType::Invalid();
                 const auto left_type = left_type_it != cls.column_types.end() ? left_type_it->second : fallback_type;
                 const auto right_type = right_type_it != cls.column_types.end() ? right_type_it->second : fallback_type;
+                if ((left_type.IsStringLike() && !left_type.SupportsByteHashEq()) ||
+                    (right_type.IsStringLike() && !right_type.SupportsByteHashEq())) {
+                    continue;
+                }
                 auto left = std::make_unique<BoundColumnRefExpression>(
                     ColumnBinding{TableIndex{columns[i].table_index}, ProjectionIndex{columns[i].column_index}},
                     left_label != cls.labels.end() ? left_label->second.first : "t" + std::to_string(columns[i].table_index),
@@ -535,9 +607,9 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::InjectFilters(
         return nullptr;
     }
 
-    for (auto& child : plan->children) {
+    VisitSafePredicateChildren(plan.get(), [&](std::unique_ptr<LogicalOperator>& child) {
         child = InjectFilters(std::move(child), filters);
-    }
+    });
 
     if (plan->type == LogicalOperatorType::LOGICAL_GET) {
         auto* get = static_cast<LogicalGet*>(plan.get());
@@ -563,6 +635,10 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::Rewrite(std::unique_ptr<L
         plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
         return plan;
     }
+    if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+        static_cast<LogicalComparisonJoin*>(plan.get())->join_type != JOIN_INNER) {
+        return plan;
+    }
 
     std::vector<Expression*> equalities;
     CollectEqualities(plan.get(), equalities);
@@ -579,6 +655,10 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::Rewrite(std::unique_ptr<L
                std::to_string(second.table_index) + "." + std::to_string(second.column_index);
     };
     for (auto* expression : equalities) {
+        if (!IsEqualityPredicate(expression) ||
+            !CanPropagateNativeEquality(static_cast<BoundFunctionExpression*>(expression))) {
+            continue;
+        }
         ColumnBinding binding;
         BoundConstantExpression* constant = nullptr;
         if (IsColumnConstantEquality(expression, binding, constant) && constant != nullptr && !constant->IsNull()) {

@@ -202,16 +202,42 @@ struct Wide128MinMaxOps {
 /*
  * 24-byte SUM_NUMERIC / AVG_NUMERIC state:
  *   bytes [0..15]:  128-bit sum of finite inputs
- *   bytes [16..23]: low 61 bits = finite count, top 3 bits = special flags
+ *   bytes [16..23]: low 60 bits = finite count, bit 60 = finite overflow flag,
+ *                   top 3 bits = special flags (NaN, +Inf, -Inf)
  */
 struct DecimalSumStateOps {
 	static constexpr size_t kStateSize = 24;
 	static constexpr int64_t kAvgScaleFactor = 1000000000000LL;
-	static constexpr int64_t kFlagNaN = INT64_C(1) << 63;
-	static constexpr int64_t kFlagPosInf = INT64_C(1) << 62;
-	static constexpr int64_t kFlagNegInf = INT64_C(1) << 61;
-	static constexpr int64_t kCountMask = (INT64_C(1) << 61) - 1;
-	static constexpr int64_t kFlagsMask = kFlagNaN | kFlagPosInf | kFlagNegInf;
+	static constexpr int64_t kFlagNaN = static_cast<int64_t>(UINT64_C(1) << 63);
+	static constexpr int64_t kFlagPosInf = static_cast<int64_t>(UINT64_C(1) << 62);
+	static constexpr int64_t kFlagNegInf = static_cast<int64_t>(UINT64_C(1) << 61);
+	static constexpr int64_t kFlagOverflow = static_cast<int64_t>(UINT64_C(1) << 60);
+	static constexpr int64_t kCountMask = (INT64_C(1) << 60) - 1;
+	static constexpr int64_t kSpecialFlagsMask = kFlagNaN | kFlagPosInf | kFlagNegInf;
+	static constexpr int64_t kFlagsMask = kSpecialFlagsMask | kFlagOverflow;
+
+	static inline bool
+	AddWideChecked(NumericWideInt a, NumericWideInt b, NumericWideInt &out) noexcept
+	{
+#if defined(__SIZEOF_INT128__)
+		return !__builtin_add_overflow(a, b, &out);
+#else
+		const uint64_t lo = a.lo + b.lo;
+		const uint64_t carry = (lo < a.lo) ? 1ULL : 0ULL;
+		const uint64_t hi_u = static_cast<uint64_t>(a.hi) + static_cast<uint64_t>(b.hi) + carry;
+		const int64_t hi = static_cast<int64_t>(hi_u);
+		if ((a.hi >= 0 && b.hi >= 0 && hi < 0) || (a.hi < 0 && b.hi < 0 && hi >= 0))
+			return false;
+		out = MakeWideIntBits(lo, hi_u);
+		return true;
+#endif
+	}
+
+	static inline void
+	MarkOverflow(uint8_t *state) noexcept
+	{
+		detail::WriteI64(state + 16, detail::ReadI64(state + 16) | kFlagOverflow);
+	}
 
 	static inline int64_t
 	FlagOf(NumericWideInt value) noexcept
@@ -228,7 +254,7 @@ struct DecimalSumStateOps {
 	static constexpr bool
 	HasSpecial(int64_t word) noexcept
 	{
-		return (word & kFlagsMask) != 0;
+		return (word & kSpecialFlagsMask) != 0;
 	}
 
 	static constexpr int64_t
@@ -280,9 +306,14 @@ struct DecimalSumStateOps {
 	static inline void
 	AddFinite(uint8_t *state, NumericWideInt val, int64_t count_delta = 1) noexcept
 	{
-		detail::WriteWide(state, detail::ReadWide(state) + val);
+		NumericWideInt sum = WideIntFromInt64(0);
+		int64_t overflow_bit = 0;
+		if (AddWideChecked(detail::ReadWide(state), val, sum))
+			detail::WriteWide(state, sum);
+		else
+			overflow_bit = kFlagOverflow;
 		const int64_t word = detail::ReadI64(state + 16);
-		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask);
+		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask) | overflow_bit;
 		detail::WriteI64(state + 16, next);
 	}
 
@@ -298,9 +329,16 @@ struct DecimalSumStateOps {
 	AddValue(uint8_t *state, NumericWideInt val) noexcept
 	{
 		const int64_t flag = FlagOf(val);
+		int64_t extra_flag = flag;
 		if (flag == 0)
-			detail::WriteWide(state, detail::ReadWide(state) + val);
-		AddCountWord(state, flag == 0 ? 1 : 0, flag);
+		{
+			NumericWideInt sum = WideIntFromInt64(0);
+			if (AddWideChecked(detail::ReadWide(state), val, sum))
+				detail::WriteWide(state, sum);
+			else
+				extra_flag |= kFlagOverflow;
+		}
+		AddCountWord(state, flag == 0 ? 1 : 0, extra_flag);
 	}
 
 	static inline void
@@ -320,9 +358,14 @@ struct DecimalSumStateOps {
 	static inline void
 	Combine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 	{
-		detail::WriteWide(dst_state, detail::ReadWide(dst_state) + detail::ReadWide(src_state));
+		NumericWideInt sum = WideIntFromInt64(0);
+		int64_t overflow_bit = 0;
+		if (AddWideChecked(detail::ReadWide(dst_state), detail::ReadWide(src_state), sum))
+			detail::WriteWide(dst_state, sum);
+		else
+			overflow_bit = kFlagOverflow;
 		const int64_t src_word = detail::ReadI64(src_state + 16);
-		AddCountWord(dst_state, src_word & kCountMask, src_word & kFlagsMask);
+		AddCountWord(dst_state, src_word & kCountMask, (src_word & kFlagsMask) | overflow_bit);
 	}
 
 	[[nodiscard]] static inline bool
@@ -347,6 +390,8 @@ struct DecimalSumStateOps {
 			return true;
 		}
 		out_is_special = false;
+		if ((word & kFlagOverflow) != 0)
+			return false;
 		const NumericWideInt sum = detail::ReadWide(state);
 		if (!DecimalFitsBank128(sum))
 			return false;
@@ -377,7 +422,12 @@ struct DecimalSumStateOps {
 			return true;
 		}
 		out_is_special = false;
-		return TryAverage(detail::ReadWide(state), CountOf(word), scale_factor, out_val);
+		if ((word & kFlagOverflow) != 0)
+			return false;
+		const NumericWideInt sum = detail::ReadWide(state);
+		if (!DecimalFitsBank128(sum))
+			return false;
+		return TryAverage(sum, CountOf(word), scale_factor, out_val);
 	}
 };
 

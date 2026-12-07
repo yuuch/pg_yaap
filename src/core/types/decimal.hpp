@@ -429,7 +429,8 @@ bool ParseDecimalStringScaled(const std::string &text,
 							  int8_t &out_scale,
 							  int64_t &out_i64,
 							  NumericWideInt &out_wide,
-							  bool &out_is_wide);
+							  bool &out_is_wide,
+							  bool *out_overflow = nullptr);
 
 inline VecNumericWidth
 WidthForNumericPrecision(int precision) noexcept

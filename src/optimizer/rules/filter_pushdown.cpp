@@ -106,6 +106,34 @@ const BoundConstantExpression* UnwrapConstantExpr(const Expression* expr) {
     return nullptr;
 }
 
+bool CanFoldStaticComparison(const BoundFunctionExpression* fn,
+                             const BoundConstantExpression* c0,
+                             const BoundConstantExpression* c1,
+                             std::string& out_s0,
+                             std::string& out_s1) {
+    if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
+        return false;
+    }
+    const core::LogicalType types[4] = {
+        fn->children[0]->return_type,
+        fn->children[1]->return_type,
+        c0->return_type,
+        c1->return_type,
+    };
+    for (const auto& t : types) {
+        if (t.IsStringLike() && !t.SupportsByteHashEq()) {
+            return false;
+        }
+    }
+    const bool trim0 = fn->children[0]->return_type.TrimsTrailingSpaces() ||
+                       c0->return_type.TrimsTrailingSpaces();
+    const bool trim1 = fn->children[1]->return_type.TrimsTrailingSpaces() ||
+                       c1->return_type.TrimsTrailingSpaces();
+    out_s0 = trim0 ? TrimTrailingSpaces(c0->Text()) : c0->Text();
+    out_s1 = trim1 ? TrimTrailingSpaces(c1->Text()) : c1->Text();
+    return true;
+}
+
 bool IsExpressionStaticallyTrue(const Expression* expr) {
     if (!expr || expr->type != ExpressionType::BOUND_FUNCTION) {
         return false;
@@ -121,7 +149,11 @@ bool IsExpressionStaticallyTrue(const Expression* expr) {
         IsNanConstant(c0) || IsNanConstant(c1)) {
         return false;
     }
-    return c0->Text() == c1->Text();
+    std::string s0, s1;
+    if (!CanFoldStaticComparison(fn, c0, c1, s0, s1)) {
+        return false;
+    }
+    return s0 == s1;
 }
 
 bool IsExpressionStaticallyFalse(const Expression* expr) {
@@ -162,6 +194,10 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
         IsNanConstant(c0) || IsNanConstant(c1)) {
         return false;
     }
+    std::string s0, s1;
+    if (!CanFoldStaticComparison(fn, c0, c1, s0, s1)) {
+        return false;
+    }
     if (fn->function_name == "=") {
         int64_t v0 = 0, v1 = 0;
         if (TryParseStrictInt64(c0->Text(), v0) && TryParseStrictInt64(c1->Text(), v1)) {
@@ -169,12 +205,12 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
         }
         const bool both_string_types = IsKnownStringType(c0->return_type) && IsKnownStringType(c1->return_type);
         if (both_string_types || HasNonNumericChar(c0->Text()) || HasNonNumericChar(c1->Text())) {
-            return TrimTrailingSpaces(c0->Text()) != TrimTrailingSpaces(c1->Text());
+            return s0 != s1;
         }
         return false;
     }
     if (fn->function_name == "<>" || fn->function_name == "!=") {
-        return c0->Text() == c1->Text();
+        return s0 == s1;
     }
     return false;
 }
@@ -447,6 +483,10 @@ struct JoinConditionPushPolicy {
 JoinConditionPushPolicy GetJoinConditionPushPolicy(const LogicalOperator& join_plan) {
     if (join_plan.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
         join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+        auto& dep = static_cast<const LogicalComparisonJoin&>(join_plan);
+        if (dep.join_type == JOIN_MARK && dep.null_aware_mark) {
+            return {false, false, false};
+        }
         return {false, true, false};
     }
     if (join_plan.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -470,6 +510,7 @@ JoinConditionPushPolicy GetJoinConditionPushPolicy(const LogicalOperator& join_p
         case JOIN_ANTI:
             return {false, true, false};
         case JOIN_MARK:
+            return {false, !join.null_aware_mark, false};
         case JOIN_SINGLE:
             return {false, true, false};
         default:

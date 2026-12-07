@@ -383,7 +383,9 @@ DateAddSubDaysFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		days_op.BankType() == PhysicalType::INT32 &&
 		step.out.BankType() == PhysicalType::INT32 &&
 		operand_range(date_op, d_const, d_lo, d_hi) &&
-		operand_range(days_op, n_const, n_lo, n_hi))
+		operand_range(days_op, n_const, n_lo, n_hi) &&
+		d_lo <= d_hi && n_lo <= n_hi &&
+		PgDateIsInValidRange(d_lo) && PgDateIsInValidRange(d_hi))
 	{
 		const bool is_add = std::is_same_v<Op, DateAddOp>;
 		const int64_t lo = is_add ? d_lo + n_lo : d_lo - n_hi;
@@ -492,6 +494,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			if (out_is_128)
 			{
 				arena.SetInt128Constant(step.out.slot, InfiniteExtractValue(in_v), false);
+				NoteDecimalSpecialProduced(ctx);
 				return;
 			}
 			if (out_bank == PhysicalType::FLOAT64)
@@ -570,6 +573,7 @@ ExtractFieldFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 						continue;
 					}
 					out_ptr[row] = InfiniteExtractValue(dv);
+					saw_special = true;
 					continue;
 				}
 				out_ptr[row] = WideIntFromInt64(ExtractDateFieldVal(dv, field));

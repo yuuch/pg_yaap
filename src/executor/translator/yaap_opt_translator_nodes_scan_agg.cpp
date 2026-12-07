@@ -716,6 +716,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		yaap::core::PhysicalType agg_in_phys = yaap::core::PhysicalType::INT64;
 		yaap::core::PhysicalType agg_out_phys = yaap::core::PhysicalType::INT64;
 		bool agg_input_is_string = false;
+		uint8_t agg_input_flags = 0;
 		uint16_t state_width = 0;
 		uint16_t state_align = 8;
 		uint64_t agg_hash = 0;
@@ -733,6 +734,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 										agg_in_phys,
 										agg_out_phys,
 										agg_input_is_string,
+										agg_input_flags,
 										state_width,
 										state_align,
 										agg_hash))
@@ -749,6 +751,7 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		agg_state.agg_input_phys.push_back(agg_in_phys);
 		agg_state.agg_output_phys.push_back(agg_out_phys);
 		agg_state.agg_input_is_string.push_back(agg_input_is_string ? 1 : 0);
+		agg_state.agg_input_flags.push_back(agg_input_flags);
 		agg_state.agg_state_widths.push_back(state_width);
 		agg_state.agg_state_aligns.push_back(state_align);
 		agg_state.agg_hashes.push_back(agg_hash);
@@ -874,6 +877,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 			agg_state.hash_layout.aggregates[i].input_phys = agg_state.agg_input_phys[i];
 		if (i < agg_state.agg_output_phys.size())
 			agg_state.hash_layout.aggregates[i].output_phys = agg_state.agg_output_phys[i];
+		if (i < agg_state.agg_input_flags.size())
+			agg_state.hash_layout.aggregates[i].input_flags = agg_state.agg_input_flags[i];
 	}
 	if (distinct_agg_count == 0 && !TdcLayoutHasStringAgg(&agg_state.hash_layout))
 		(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
@@ -2187,9 +2192,23 @@ TranslateWindowNode(const PhysicalWindow &window,
 			}
 			else if (pg_yaap::pipeline::ColumnSchemaIsDecimal(arg_cs))
 			{
-				out_cs = arg_cs;
-				out_cs.chunk_slot = out_slot;
-				out_cs.src_attno = 0;
+				int8_t in_scale = 0;
+				(void) ColumnNumericScale(arg_cs, in_scale);
+				const yaap::core::LogicalType sum_lt =
+					yaap::core::LogicalType::Decimal(38, in_scale);
+				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
+					return false;
+				out_cs.typmod = MakeNumericTypmod(38, in_scale);
+				out_cs.codec.pg_typmod = out_cs.typmod;
+			}
+			else if (arg_cs.storage_phys == yaap::core::PhysicalType::INT64)
+			{
+				const yaap::core::LogicalType sum_lt =
+					yaap::core::LogicalType::Decimal(38, 0);
+				if (!MapLogicalTypeToColumnSchema(sum_lt, reg, out_slot, 0, out_cs))
+					return false;
+				out_cs.typmod = MakeNumericTypmod(38, 0);
+				out_cs.codec.pg_typmod = out_cs.typmod;
 			}
 			else
 			{

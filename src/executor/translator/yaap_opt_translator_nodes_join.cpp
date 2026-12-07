@@ -110,10 +110,8 @@ IsScalarPhysicalNode(const PhysicalOperator *op)
 	{
 		return IsScalarPhysicalNode(op->children[1].get());
 	}
-	if ((op->type == PhysicalOperatorType::FILTER ||
-		 op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY ||
-		 op->type == PhysicalOperatorType::LIMIT) &&
+	if ((op->type == PhysicalOperatorType::PROJECTION ||
+		 op->type == PhysicalOperatorType::ORDER_BY) &&
 		op->children.size() == 1 && op->children[0] != nullptr)
 	{
 		return IsScalarPhysicalNode(op->children[0].get());
@@ -278,8 +276,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
 	 * no matter how many conditions are attached to the join. */
 	const bool left_outer_single =
-		scalar_delim_join &&
-		!join.correlated_columns.empty() &&
+		single_join &&
 		!IsScalarPhysicalNode(join.children[1].get());
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
@@ -373,6 +370,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	if (mark_join)
 		for (const auto &output : join.children[0]->outputs)
 			AppendUniqueColumnRef(output.binding, left_required_cols);
+	if (join.delim_join)
+		for (const auto &corr : join.correlated_columns)
+			AppendUniqueColumnRef(corr, left_required_cols);
 	if (!semi_or_anti_join && !mark_join && required_output_cols == nullptr)
 	{
 		for (const auto &output : join.children[0]->outputs)
@@ -473,18 +473,18 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		return false;
 	const size_t left_rows = join.children[0]->estimated_cardinality;
 	const size_t right_rows = join.children[1]->estimated_cardinality;
-	const bool build_left = join.build_left;
+	const bool build_left = left_outer_single ? false : join.build_left;
 	/* `swap_sides` makes the logical left input the hash build side. The
 	 * executor normally emits SEMI/ANTI matches from the probe side. When the
 	 * preserved output side is also the smaller build side, use a bitmap-backed
 	 * build-output mode so a large correlated subquery can be streamed as probe. */
-	const bool swap_sides = build_left;
+	bool swap_sides = build_left;
 	const bool semi_anti_output_right = right_output_semi_or_anti;
-	const bool semi_anti_output_on_build = semi_or_anti_join &&
+	bool semi_anti_output_on_build = semi_or_anti_join &&
 		(build_left != semi_anti_output_right);
-	const bool preserve_probe_side =
+	bool preserve_probe_side =
 		(left_outer_join && !swap_sides) || (right_outer_join && swap_sides);
-	const pg_yaap::pipeline::HashJoinMatchMode join_mode =
+	pg_yaap::pipeline::HashJoinMatchMode join_mode =
 		mark_join ? (join.invert_result && !mark_output_requested
 			? pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT
 			: pg_yaap::pipeline::HashJoinMatchMode::MARK) :
@@ -1173,12 +1173,20 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		left_keys.empty() &&
 		right_keys.empty() &&
 		residuals.empty();
-	const bool residual_only_semi_anti_join =
+	const bool zero_key_semi_anti_join =
 		semi_or_anti_join &&
 		left_keys.empty() &&
-		right_keys.empty() &&
-		!residuals.empty();
-	if ((!scalar_residual_join && !scalar_zero_key_join && !residual_only_semi_anti_join && left_keys.empty()) ||
+		right_keys.empty();
+	if (zero_key_semi_anti_join && semi_anti_output_on_build)
+	{
+		swap_sides = semi_anti_output_right;
+		semi_anti_output_on_build = false;
+		preserve_probe_side = false;
+		join_mode = (join.join_type == yaap::JOIN_SEMI)
+			? pg_yaap::pipeline::HashJoinMatchMode::SEMI
+			: pg_yaap::pipeline::HashJoinMatchMode::ANTI;
+	}
+	if ((!scalar_residual_join && !scalar_zero_key_join && !zero_key_semi_anti_join && left_keys.empty()) ||
 		left_keys.size() != right_keys.size())
 	{
 		if (pg_yaap_trace_hooks)
@@ -1521,6 +1529,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		static_cast<uint16_t>(build_keys.size()),
 		EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows));
 	join_op->set_null_keys_match(join.null_keys_match);
+	join_op->set_null_aware_mark(join.null_aware_mark);
 	if (swap_sides)
 	{
 		join_op->AddChild(std::move(right_child.op));

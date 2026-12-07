@@ -202,6 +202,8 @@ public:
 	HashJoinMatchMode join_mode() const { return join_mode_; }
 	bool null_keys_match() const { return null_keys_match_; }
 	void set_null_keys_match(bool v) { null_keys_match_ = v; }
+	bool null_aware_mark() const { return null_aware_mark_; }
+	void set_null_aware_mark(bool v) { null_aware_mark_ = v; }
 	dsa_pointer shared_payload_dp() const;
 	uint8_t n_runtime_filters() const {
 		return n_runtime_filters_ > 0
@@ -257,6 +259,7 @@ private:
 	SerializedExprProgramDesc filter_program_desc_;
 	HashJoinMatchMode         join_mode_;
 	bool                      null_keys_match_ = false;
+	bool                      null_aware_mark_ = false;
 	dsa_pointer               shared_payload_dp_;
 	uint8_t                   n_runtime_filters_ = 0;
 	dsa_pointer               runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};

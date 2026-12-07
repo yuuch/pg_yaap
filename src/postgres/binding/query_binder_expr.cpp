@@ -190,7 +190,9 @@ UnwrapPrefixBaseColumn(const yaap::Expression *expr)
 	{
 		const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
 		const NativeKernelId kid = cast->bound_fn.native_kernel_id;
-		if (kid == NativeKernelId::kCastReinterpret || kid == NativeKernelId::kCastBpcharTrim)
+		/* Never strip kCastBpcharTrim: rewriting substring(char(n), 1, k) to
+		 * LIKE on the raw padded column would skip trailing-space trimming. */
+		if (kid == NativeKernelId::kCastReinterpret)
 			return UnwrapPrefixBaseColumn(cast->child.get());
 		return nullptr;
 	}
@@ -199,9 +201,7 @@ UnwrapPrefixBaseColumn(const yaap::Expression *expr)
 		return nullptr;
 	const bool transparent_cast =
 		func->function_name == "text" ||
-		func->function_name == "varchar" ||
-		func->function_name == "bpchar" ||
-		func->function_name == "char";
+		func->function_name == "varchar";
 	if (!transparent_cast)
 		return nullptr;
 	return UnwrapPrefixBaseColumn(func->children[0].get());
@@ -283,7 +283,15 @@ BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 		LogicalType::Boolean());
 	auto like = std::make_unique<yaap::BoundFunctionExpression>("~~", std::move(bf), LogicalType::Boolean());
 	like->children.push_back(column.Clone());
-	const std::string pat = prefix + "%";
+	std::string pat;
+	pat.reserve(prefix.size() + 1);
+	for (char ch : prefix)
+	{
+		if (ch == '\\' || ch == '%' || ch == '_')
+			pat.push_back('\\');
+		pat.push_back(ch);
+	}
+	pat.push_back('%');
 	auto pat_c = std::make_unique<yaap::BoundConstantExpression>(
 		yaap::core::Value::Varchar(pat, LogicalType::Varchar(0, LogicalType::kFullCaps)));
 	like->children.push_back(std::move(pat_c));
@@ -291,11 +299,15 @@ BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 }
 
 bool
-IsPrefixSliceFunc(const std::string &function_name, ::List *args)
+IsPrefixSliceFunc(Oid funcid, ::List *args)
 {
-	if (function_name != "substring" && function_name != "substr")
+	if (funcid != F_SUBSTR_TEXT_INT4_INT4 && funcid != F_SUBSTRING_TEXT_INT4_INT4)
 		return false;
 	if (args == nullptr || list_length(args) != 3)
+		return false;
+	::Node *str_arg = static_cast<::Node *>(list_nth(args, 0));
+	const Oid arg0_oid = exprType(str_arg);
+	if (arg0_oid != TEXTOID && arg0_oid != VARCHAROID)
 		return false;
 	::Node *start_arg = static_cast<::Node *>(list_nth(args, 1));
 	::Node *len_arg = static_cast<::Node *>(list_nth(args, 2));
@@ -303,7 +315,8 @@ IsPrefixSliceFunc(const std::string &function_name, ::List *args)
 		return false;
 	Const *start_const = reinterpret_cast<Const *>(start_arg);
 	Const *len_const = reinterpret_cast<Const *>(len_arg);
-	if (start_const->constisnull || len_const->constisnull)
+	if (start_const->constisnull || len_const->constisnull ||
+		start_const->consttype != INT4OID || len_const->consttype != INT4OID)
 		return false;
 	return DatumGetInt32(start_const->constvalue) == 1 &&
 		   DatumGetInt32(len_const->constvalue) > 0;
@@ -571,7 +584,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		Var *var = reinterpret_cast<Var *>(pg_expr);
 		RangeTblEntry *rte = GetRte(var);
 		if (Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))
-			return BindExpression(gexpr);
+		{
+			QueryBinder *owner = this;
+			for (Index sup = 0; sup < var->varlevelsup; ++sup)
+			{
+				if (!owner)
+					break;
+				owner = owner->parent_;
+			}
+			if (!owner)
+				throw yaap::UnsupportedQueryException("Correlated RTE_GROUP Var missing parent binder");
+			return owner->BindExpression(gexpr);
+		}
 
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
@@ -613,8 +637,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (func->funcretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning function");
 
-		const std::string function_name = LookupProcNameStr(func->funcid);
-		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(function_name, func->args))
+		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, func->args))
 		{
 			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 0)));
 			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 2)));
@@ -1020,13 +1043,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		const yaap::BoundColumnRefExpression *base = nullptr;
 		int prefix_len = 0;
-		if (saop->useOr && opname == "=" && GetDatabaseEncoding() == PG_UTF8 &&
-			IsPrefixSliceExpr(lhs.get(), base, prefix_len))
+		const bool det_coll =
+			!OidIsValid(saop->inputcollid) || get_collation_isdeterministic(saop->inputcollid);
+		if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
+			GetDatabaseEncoding() == PG_UTF8 &&
+			IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
+			base->return_type.id == LogicalTypeId::VARCHAR &&
+			base->return_type.SupportsByteHashEq())
 		{
 			bool prefix_ok = true;
 			for (const auto &c : elems)
 			{
-				if (c->IsNull() || static_cast<int>(c->Text().size()) != prefix_len)
+				if (c->IsNull() ||
+					c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+					pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size())) != prefix_len)
 				{
 					prefix_ok = false;
 					break;
@@ -1375,6 +1405,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, Aggref))
 	{
 		Aggref *agg = reinterpret_cast<Aggref *>(pg_expr);
+		if (agg->agglevelsup > 0)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: correlated outer aggregate in subquery");
 		if (agg->aggorder != nullptr || agg->aggfilter != nullptr ||
 			agg->aggvariadic || agg->aggsplit != AGGSPLIT_SIMPLE)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (ORDER BY / FILTER / VARIADIC / split)");
@@ -1525,6 +1557,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, GroupingFunc))
 	{
 		GroupingFunc *gf = reinterpret_cast<GroupingFunc *>(pg_expr);
+		if (gf->agglevelsup > 0)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: correlated outer GROUPING in subquery");
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(
 			"__grouping_func", BoundFunction{}, LogicalType::Integer());
 		ListCell *lc;

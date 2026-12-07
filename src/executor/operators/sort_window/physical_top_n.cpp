@@ -338,6 +338,27 @@ CopyStoredRow(const TupleDataLayout *layout,
 	}
 }
 
+static inline bool
+TdcHasHeapSpace(const TupleDataCollection *tdc, uint32_t required_heap_bytes)
+{
+	if (required_heap_bytes == 0)
+		return true;
+	const uint32_t heap_used = pg_atomic_read_u32(
+		const_cast<pg_atomic_uint32 *>(&tdc->heap_used));
+	return heap_used <= tdc->heap_capacity &&
+		required_heap_bytes <= tdc->heap_capacity - heap_used;
+}
+
+static uint32_t
+AmortizedTopNHeapCapacity(const TupleDataLayout *layout, uint32_t max_rows, uint64_t heap_needed)
+{
+	const uint64_t default_cap = TupleDataCollectionDefaultHeapCapacity(layout, max_rows);
+	const uint64_t amortized_cap = std::min<uint64_t>(
+		UINT32_MAX,
+		std::max<uint64_t>(default_cap, std::max<uint64_t>(heap_needed * 2ULL, heap_needed + 4096ULL)));
+	return static_cast<uint32_t>(amortized_cap);
+}
+
 static TupleDataCollection *
 AllocateLocalTdc(const TupleDataLayout *layout,
                  dsa_pointer layout_dp,
@@ -373,9 +394,7 @@ RebuildLocalTdc(const TupleDataLayout *layout,
 	if (append_chunk != nullptr)
 		heap_needed += TupleDataCollectionRequiredHeapBytesForChunkRow(layout, *append_chunk, append_row_idx);
 
-	uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout, max_rows);
-	if (heap_needed > heap_capacity)
-		heap_capacity = static_cast<uint32_t>(heap_needed);
+	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(layout, max_rows, heap_needed);
 
 	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(max_rows, layout->row_width, heap_capacity);
 	auto *new_tdc = static_cast<TupleDataCollection *>(palloc0(alloc_bytes));
@@ -421,9 +440,7 @@ RebuildGlobalTdc(ExecCtx &ctx,
 	else if (append_tdc != nullptr && append_row_ptr != nullptr)
 		heap_needed += TupleDataCollectionRequiredHeapBytesForRow(global.layout, append_tdc, append_row_ptr);
 
-	uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(global.layout, global.max_rows);
-	if (heap_needed > heap_capacity)
-		heap_capacity = static_cast<uint32_t>(heap_needed);
+	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(global.layout, global.max_rows, heap_needed);
 
 	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
 		global.max_rows,
@@ -459,6 +476,67 @@ RebuildGlobalTdc(ExecCtx &ctx,
 	global.payload->tdc_dp = new_tdc_dp;
 	global.global_tdc = new_tdc;
 	return new_tdc_dp;
+}
+
+static void
+HeapSiftDown(PgVector<uint32_t> &heap,
+             size_t start_pos,
+             const TupleDataLayout *layout,
+             const SortKeyDesc *sort_keys,
+             uint16_t n_sort_keys,
+             const TupleDataCollection *tdc)
+{
+	const size_t n = heap.size();
+	size_t pos = start_pos;
+	while (true)
+	{
+		const size_t left = 2 * pos + 1;
+		if (left >= n)
+			break;
+		size_t worst = left;
+		const size_t right = left + 1;
+		if (right < n &&
+			CompareStoredRows(layout,
+				sort_keys,
+				n_sort_keys,
+				tdc,
+				TupleDataCollectionGetRowConst(tdc, heap[right]),
+				tdc,
+				TupleDataCollectionGetRowConst(tdc, heap[left])) > 0)
+		{
+			worst = right;
+		}
+		if (CompareStoredRows(layout,
+				sort_keys,
+				n_sort_keys,
+				tdc,
+				TupleDataCollectionGetRowConst(tdc, heap[worst]),
+				tdc,
+				TupleDataCollectionGetRowConst(tdc, heap[pos])) <= 0)
+		{
+			break;
+		}
+		std::swap(heap[pos], heap[worst]);
+		pos = worst;
+	}
+}
+
+static void
+BuildMaxHeap(PgVector<uint32_t> &heap,
+             uint32_t row_count,
+             const TupleDataLayout *layout,
+             const SortKeyDesc *sort_keys,
+             uint16_t n_sort_keys,
+             const TupleDataCollection *tdc)
+{
+	heap.clear();
+	if (row_count == 0)
+		return;
+	heap.reserve(row_count);
+	for (uint32_t i = 0; i < row_count; ++i)
+		heap.push_back(i);
+	for (size_t pos = row_count / 2; pos > 0; --pos)
+		HeapSiftDown(heap, pos - 1, layout, sort_keys, n_sort_keys, tdc);
 }
 
 static uint32_t
@@ -555,10 +633,11 @@ PhysicalTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			const uint32_t row_count = pg_atomic_read_u32(&local.local_tdc->row_count);
 			if (row_count >= global.max_rows)
 			{
-				if (local.worst_idx == UINT32_MAX)
-					local.worst_idx = FindWorstStoredRowIndex(global.layout,
+				if (local.heap.size() != row_count)
+					BuildMaxHeap(local.heap, row_count, global.layout,
 						global.sort_keys, global.n_sort_keys, local.local_tdc);
-				const uint8_t *worst_row = TupleDataCollectionGetRowConst(local.local_tdc, local.worst_idx);
+				const uint32_t worst_idx = local.heap[0];
+				const uint8_t *worst_row = TupleDataCollectionGetRowConst(local.local_tdc, worst_idx);
 				if (CompareChunkRowToStoredRow(global.input_schema,
 					global.layout,
 					global.sort_keys,
@@ -568,16 +647,31 @@ PhysicalTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					local.local_tdc,
 					worst_row) < 0)
 				{
-					TupleDataCollection *old_tdc = local.local_tdc;
-					local.local_tdc = RebuildLocalTdc(global.layout,
-						global.layout_dp,
-						global.max_rows,
-						old_tdc,
-						&in,
-						row_idx,
-						local.worst_idx);
-					pfree(old_tdc);
-					local.worst_idx = UINT32_MAX;
+					const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+						global.layout, in, row_idx);
+					if (TdcHasHeapSpace(local.local_tdc, req_heap))
+					{
+						uint8_t *dst = TupleDataCollectionGetRow(local.local_tdc, worst_idx);
+						std::memset(dst, 0, global.layout->row_width);
+						Scatter(global.layout, local.local_tdc, dst, in, row_idx);
+						HeapSiftDown(local.heap, 0, global.layout,
+							global.sort_keys, global.n_sort_keys, local.local_tdc);
+					}
+					else
+					{
+						TupleDataCollection *old_tdc = local.local_tdc;
+						local.local_tdc = RebuildLocalTdc(global.layout,
+							global.layout_dp,
+							global.max_rows,
+							old_tdc,
+							&in,
+							row_idx,
+							worst_idx);
+						pfree(old_tdc);
+						const uint32_t new_count = pg_atomic_read_u32(&local.local_tdc->row_count);
+						BuildMaxHeap(local.heap, new_count, global.layout,
+							global.sort_keys, global.n_sort_keys, local.local_tdc);
+					}
 				}
 				continue;
 			}
@@ -593,10 +687,12 @@ PhysicalTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					row_idx,
 					UINT32_MAX);
 				pfree(old_tdc);
+				local.heap.clear();
 				continue;
 			}
 			uint8_t *dst = nullptr;
-			if (TupleDataCollectionAppendRow(local.local_tdc, &dst) == TDC_INVALID_ROW_INDEX)
+			const uint32_t appended_idx = TupleDataCollectionAppendRow(local.local_tdc, &dst);
+			if (appended_idx == TDC_INVALID_ROW_INDEX)
 				elog(ERROR, "pg_yaap: local top-N row capacity exceeded");
 			Scatter(global.layout, local.local_tdc, dst, in, row_idx);
 		}
@@ -701,6 +797,7 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	}
 
 	/* Merge at most max_rows local candidates into the shared TopN TDC once. */
+	PgVector<uint32_t> gheap;
 	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
@@ -709,16 +806,16 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			: nullptr;
 		if (global.global_tdc == nullptr)
 			elog(ERROR, "pg_yaap: top-N finish missing global TDC");
-		uint32_t worst_idx = UINT32_MAX;
 		for (uint32_t i = 0; i < local_count; ++i)
 		{
 			const uint8_t *src_row = TupleDataCollectionGetRowConst(local.local_tdc, i);
 			const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
 			if (row_count >= global.max_rows)
 			{
-				if (worst_idx == UINT32_MAX)
-					worst_idx = FindWorstStoredRowIndex(global.layout,
+				if (gheap.size() != row_count)
+					BuildMaxHeap(gheap, row_count, global.layout,
 						global.sort_keys, global.n_sort_keys, global.global_tdc);
+				const uint32_t worst_idx = gheap[0];
 				const uint8_t *worst_row = TupleDataCollectionGetRowConst(global.global_tdc, worst_idx);
 				if (CompareStoredRows(global.layout,
 					global.sort_keys,
@@ -728,19 +825,34 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					global.global_tdc,
 					worst_row) < 0)
 				{
-					dsa_pointer old_tdc_dp = global.payload->tdc_dp;
-					dsa_pointer new_tdc_dp = RebuildGlobalTdc(ctx,
-						global,
-						nullptr,
-						0,
-						worst_idx,
-						local.local_tdc,
-						src_row);
-					global.payload->tdc_dp = new_tdc_dp;
-					global.global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_tdc_dp));
-					if (DsaPointerIsValid(old_tdc_dp))
-						dsa_free(ctx.dsa, old_tdc_dp);
-					worst_idx = UINT32_MAX;
+					const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
+						global.layout, local.local_tdc, src_row);
+					if (TdcHasHeapSpace(global.global_tdc, req_heap))
+					{
+						uint8_t *dst = TupleDataCollectionGetRow(global.global_tdc, worst_idx);
+						std::memset(dst, 0, global.layout->row_width);
+						CopyStoredRow(global.layout, local.local_tdc, src_row, global.global_tdc, dst);
+						HeapSiftDown(gheap, 0, global.layout,
+							global.sort_keys, global.n_sort_keys, global.global_tdc);
+					}
+					else
+					{
+						dsa_pointer old_tdc_dp = global.payload->tdc_dp;
+						dsa_pointer new_tdc_dp = RebuildGlobalTdc(ctx,
+							global,
+							nullptr,
+							0,
+							worst_idx,
+							local.local_tdc,
+							src_row);
+						global.payload->tdc_dp = new_tdc_dp;
+						global.global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_tdc_dp));
+						if (DsaPointerIsValid(old_tdc_dp))
+							dsa_free(ctx.dsa, old_tdc_dp);
+						const uint32_t new_count = pg_atomic_read_u32(&global.global_tdc->row_count);
+						BuildMaxHeap(gheap, new_count, global.layout,
+							global.sort_keys, global.n_sort_keys, global.global_tdc);
+					}
 				}
 			}
 			else if (!TupleDataCollectionHasSpaceForAppend(global.global_tdc,
@@ -758,6 +870,7 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				global.global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_tdc_dp));
 				if (DsaPointerIsValid(old_tdc_dp))
 					dsa_free(ctx.dsa, old_tdc_dp);
+				gheap.clear();
 			}
 			else
 			{
@@ -776,6 +889,7 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	PG_END_TRY();
 	LWLockRelease(&global.payload->mutex);
 
+	local.heap.clear();
 	pfree(local.local_tdc);
 	local.local_tdc = nullptr;
 	return SinkCombineResultType::FINISHED;

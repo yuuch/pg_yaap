@@ -22,16 +22,6 @@ AddInt64At(uint8_t *row_ptr, uint16_t offset, int64_t add)
 }
 
 
-static inline void
-AddWide128At(uint8_t *row_ptr, uint16_t offset, NumericWideInt add)
-{
-	NumericWideInt acc;
-	std::memcpy(&acc, row_ptr + offset, sizeof(acc));
-	acc += add;
-	std::memcpy(row_ptr + offset, &acc, sizeof(acc));
-}
-
-
 static inline NumericWideInt
 ReadChunkWideInt(const PipelineChunk &chunk,
                  uint16_t slot,
@@ -85,9 +75,24 @@ struct AggDelta
 	int64_t counts[kAggDeltaMaxAggs];
 };
 
-static inline int
-CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen)
+static inline uint32_t
+TrimAggTrailingSpacesLen(const char *p, uint32_t len) noexcept
 {
+	if (p == nullptr)
+		return len;
+	while (len > 0 && p[len - 1] == ' ')
+		--len;
+	return len;
+}
+
+static inline int
+CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen, bool trim_spaces)
+{
+	if (trim_spaces)
+	{
+		alen = TrimAggTrailingSpacesLen(a, alen);
+		blen = TrimAggTrailingSpacesLen(b, blen);
+	}
 	return yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
 }
 
@@ -98,7 +103,8 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
                       uint16_t agg_offset,
                       const char *cand_ptr,
                       uint32_t cand_len,
-                      bool is_max)
+                      bool is_max,
+                      bool trim_spaces)
 {
 	VecStringRef cur{};
 	std::memcpy(&cur, row_ptr + agg_offset, sizeof(cur));
@@ -110,7 +116,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (cur.len != 0 && cur_ptr == nullptr)
 			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF update missing heap backing");
-		const int cmp = CompareStringAggBytes(cand_ptr, cand_len, cur_ptr, cur.len);
+		const int cmp = CompareStringAggBytes(cand_ptr, cand_len, cur_ptr, cur.len, trim_spaces);
 		take = is_max ? (cmp > 0) : (cmp < 0);
 	}
 	if (!take)
@@ -167,7 +173,8 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 					break;
 				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
 				{
-					AddWide128At(delta.row_ptr, agg.offset, chunk.get_int128(agg.src_col_idx, row_idx));
+					yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+						delta.row_ptr + agg.offset, chunk.get_int128(agg.src_col_idx, row_idx), 0);
 					delta.counts[a] += 1;
 					break;
 				}
@@ -175,7 +182,8 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 				int64_t next = 0;
 				if (__builtin_add_overflow(delta.values[a], val, &next))
 				{
-					AddWide128At(delta.row_ptr, agg.offset, WideIntFromInt64(delta.values[a]));
+					yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+						delta.row_ptr + agg.offset, WideIntFromInt64(delta.values[a]), 0);
 					delta.values[a] = val;
 				}
 				else
@@ -199,7 +207,8 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 					break;
 				if (yaap::core::CanonicalBankType(agg.input_phys) == yaap::core::PhysicalType::INT128)
 				{
-					AddWide128At(delta.row_ptr, agg.offset, chunk.get_int128(agg.src_col_idx, row_idx));
+					yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+						delta.row_ptr + agg.offset, chunk.get_int128(agg.src_col_idx, row_idx), 0);
 					delta.counts[a] += 1;
 					break;
 				}
@@ -207,7 +216,8 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 				int64_t next = 0;
 				if (__builtin_add_overflow(delta.values[a], val, &next))
 				{
-					AddWide128At(delta.row_ptr, agg.offset, WideIntFromInt64(delta.values[a]));
+					yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+						delta.row_ptr + agg.offset, WideIntFromInt64(delta.values[a]), 0);
 					delta.values[a] = val;
 				}
 				else
@@ -468,10 +478,9 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		AddWide128At(row_ptr,
-		             agg.offset,
-		             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
-		AddInt64At(row_ptr, agg.offset + 16, 1);
+		yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+			row_ptr + agg.offset,
+			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 		break;
 	case TdcAggKind::COUNT_STAR:
 		AddInt64At(row_ptr, agg.offset, 1);
@@ -486,10 +495,9 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
-		AddWide128At(row_ptr,
-		             agg.offset,
-		             ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
-		AddInt64At(row_ptr, agg.offset + 16, 1);
+		yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+			row_ptr + agg.offset,
+			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 		break;
 	case TdcAggKind::STDDEV_SAMP:
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
@@ -542,7 +550,8 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		const VecStringRef cand_ref = chunk.get_string_ref(agg.src_col_idx, row_idx);
 		const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
 		UpdateStringMinMaxAgg(tdc, row_ptr, agg.offset, cand_ptr, cand_ref.len,
-			agg.kind == TdcAggKind::MAX_STRING);
+			agg.kind == TdcAggKind::MAX_STRING,
+			(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 		break;
 	}
 	case TdcAggKind::GENERIC_CALLBACK:
@@ -751,8 +760,7 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 							if (has_nulls && vm->row_is_null(r))
 								continue;
 							uint8_t *rp = tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width;
-							AddWide128At(rp, agg_off, src[r]);
-							AddInt64At(rp, agg_off + 16, 1);
+							yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, src[r]);
 						}
 					}
 					else
@@ -764,8 +772,8 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 							if (has_nulls && vm->row_is_null(r))
 								continue;
 							uint8_t *rp = tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width;
-							AddWide128At(rp, agg_off, WideIntFromInt64(src[r]));
-							AddInt64At(rp, agg_off + 16, 1);
+							yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+								rp + agg_off, WideIntFromInt64(src[r]));
 						}
 					}
 					return;
@@ -907,11 +915,23 @@ DenseSmallSumWide(uint8_t *tdc_base,
                   int64_t *group_counts)
 {
 	NumericWideInt acc[64]{};
+	bool ov[64]{};
 	auto widen = [](T v) -> NumericWideInt {
 		if constexpr (std::is_same_v<T, NumericWideInt>)
 			return v;
 		else
 			return WideIntFromInt64(static_cast<int64_t>(v));
+	};
+	auto add_to_group = [&](uint32_t g, NumericWideInt v) {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+		{
+			if (!yaap::core::agg_kernels::DecimalSumStateOps::AddWideChecked(acc[g], v, acc[g]))
+				ov[g] = true;
+		}
+		else
+		{
+			acc[g] += v;
+		}
 	};
 	if (vm == nullptr)
 	{
@@ -924,20 +944,24 @@ DenseSmallSumWide(uint8_t *tdc_base,
 		if (row_indices == nullptr)
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				acc[canonical_row_indices[i]] += widen(src[i]);
+				add_to_group(canonical_row_indices[i], widen(src[i]));
 		}
 		else
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				acc[canonical_row_indices[i]] += widen(src[row_indices[i]]);
+				add_to_group(canonical_row_indices[i], widen(src[row_indices[i]]));
 		}
 		for (uint32_t g = 0; g < distinct_count; ++g)
 		{
 			if (group_counts[g] != 0)
 			{
 				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-				AddWide128At(rp, agg_off, acc[g]);
-				AddInt64At(rp, agg_off + 16, group_counts[g]);
+				yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], group_counts[g]);
+				if constexpr (std::is_same_v<T, NumericWideInt>)
+				{
+					if (ov[g])
+						yaap::core::agg_kernels::DecimalSumStateOps::MarkOverflow(rp + agg_off);
+				}
 			}
 		}
 		return;
@@ -950,7 +974,7 @@ DenseSmallSumWide(uint8_t *tdc_base,
 			if (vm->row_is_null(i))
 				continue;
 			const uint32_t g = canonical_row_indices[i];
-			acc[g] += widen(src[i]);
+			add_to_group(g, widen(src[i]));
 			++cnt[g];
 		}
 	}
@@ -962,7 +986,7 @@ DenseSmallSumWide(uint8_t *tdc_base,
 			if (vm->row_is_null(r))
 				continue;
 			const uint32_t g = canonical_row_indices[i];
-			acc[g] += widen(src[r]);
+			add_to_group(g, widen(src[r]));
 			++cnt[g];
 		}
 	}
@@ -971,8 +995,12 @@ DenseSmallSumWide(uint8_t *tdc_base,
 		if (cnt[g] != 0)
 		{
 			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-			AddWide128At(rp, agg_off, acc[g]);
-			AddInt64At(rp, agg_off + 16, cnt[g]);
+			yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], cnt[g]);
+			if constexpr (std::is_same_v<T, NumericWideInt>)
+			{
+				if (ov[g])
+					yaap::core::agg_kernels::DecimalSumStateOps::MarkOverflow(rp + agg_off);
+			}
 		}
 	}
 }
@@ -1269,8 +1297,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 									if (group_counts[g] != 0)
 									{
 										uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-										AddWide128At(rp, agg_off, WideIntFromInt64(cached[g]));
-										AddInt64At(rp, agg_off + 16, group_counts[g]);
+										yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+											rp + agg_off, WideIntFromInt64(cached[g]), group_counts[g]);
 									}
 								}
 								break;
@@ -1317,8 +1345,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 									if (group_counts[g] != 0)
 									{
 										uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-										AddWide128At(rp, agg_off, WideIntFromInt64(acc64[g]));
-										AddInt64At(rp, agg_off + 16, group_counts[g]);
+										yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+											rp + agg_off, WideIntFromInt64(acc64[g]), group_counts[g]);
 									}
 								}
 								break;
@@ -1585,7 +1613,8 @@ CombineAggregates(const TupleDataLayout *layout,
 				if (src_ref.len != 0 && src_ptr == nullptr)
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
-					agg.kind == TdcAggKind::MAX_STRING);
+					agg.kind == TdcAggKind::MAX_STRING,
+					(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 				break;
 			}
 			case TdcAggKind::GENERIC_CALLBACK:
