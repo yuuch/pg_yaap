@@ -292,6 +292,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::TOP_N:                  return "TOP_N";
 		case OpKind::OUTPUT:                 return "OUTPUT";
 		case OpKind::FILTER:                 return "FILTER";
+		case OpKind::LIMIT:                  return "LIMIT";
 		case OpKind::PROJECTION:             return "PROJECTION";
 		case OpKind::WINDOW:                 return "WINDOW";
 	}

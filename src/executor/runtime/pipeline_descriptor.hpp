@@ -57,8 +57,9 @@ enum class OpKind : uint8_t {
 	FILTER         = 9,
 	PROJECTION     = 10,
 	HASH_JOIN_PROBE = 11,
- MATERIALIZE = 12,
+	MATERIALIZE = 12,
 	WINDOW = 13,
+	LIMIT = 14,
 };
 
 /*
@@ -551,23 +552,25 @@ struct CrossProductSharedPayload {
 	uint8_t     _segment_pad[3];
 };
 
+inline constexpr uint32_t kMaxOutputRingSlots = 32;
+
 struct OutputSharedPayload {
-	dsa_pointer tdc_dp;
-	dsa_pointer sort_indices_dp;
-	dsa_pointer segment_arena_dp;
-	dsa_pointer segment_first_desc_dp;
-	dsa_pointer segment_desc_dp;
-	uint32_t segment_id;
-	uint32_t segment_generation;
-	uint32_t segment_row_count;
-	bool segment_backed;
-	bool finalized;
-	/* FETCH FIRST n ROWS WITH TIES: published with the payload because the sink
-	 * state that finalizes the sorted output may be built by any process. */
-	bool limit_with_ties;
-	uint8_t _pad[1];
-	uint64_t skip_emit_rows;
-	LWLock write_lock;
+	LWLock           mutex;
+	uint32_t         slot_count;
+	uint32_t         default_heap_capacity;
+	uint32_t         free_count;
+	uint32_t         ready_head;
+	uint32_t         ready_tail;
+	uint32_t         ready_count;
+	uint32_t         waiting_workers;
+	uint8_t          ring_needed;
+	uint8_t          ring_initialized;
+	uint8_t          _pad0[2];
+	pg_atomic_uint32 ready_slots_approx;
+	pg_atomic_uint32 receiver_done;
+	dsa_pointer      slot_tdcs[kMaxOutputRingSlots];
+	uint32_t         free_stack[kMaxOutputRingSlots];
+	uint32_t         ready_ring[kMaxOutputRingSlots];
 };
 
 /* Shared row storage descriptors use TupleDataLayout + TupleDataCollection/AggregateHashTable. */
@@ -639,11 +642,13 @@ struct OrderOpBody {
 	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] */
 	dsa_pointer key_layout;          /* TupleDataLayout for sort-key row storage */
 	dsa_pointer payload_layout;      /* TupleDataLayout for full payload row storage */
-	dsa_pointer shared_payload;      /* TupleDataCollection; may be Invalid until leader attach */
-	dsa_pointer sort_indices;        /* OrderSortIndices; populated in Finalize, consumed in GetData */
-	uint16_t    n_sort_keys;
-	uint16_t    _pad0;
+	dsa_pointer shared_payload;      /* OrderSharedPayload; may be Invalid until activation */
+	uint64_t    limit_count;         /* >0: emit at most limit_count rows (after offset) */
+	uint64_t    limit_offset;        /* >0: skip limit_offset rows before emitting */
 	uint32_t    max_rows;
+	uint16_t    n_sort_keys;
+	bool        limit_with_ties;
+	uint8_t     _pad0;
 };
 
 struct TopNOpBody {
@@ -716,15 +721,15 @@ struct WindowOpBody {
 	uint64_t    rank_limit;          /* >0: pushed top-K rank filter limit per partition */
 };
 
+struct LimitOpBody {
+	dsa_pointer shared_payload;
+	uint64_t    limit_count;
+	uint64_t    limit_offset;
+};
 struct OutputOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
 	dsa_pointer layout;              /* TupleDataLayout serialized from input_schema */
-	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] for final top-N pruning */
-	dsa_pointer shared_payload;      /* OutputSharedPayload; lazy-init on first GetGlobalSinkState */
-	uint16_t    n_sort_keys;
-	uint16_t    _pad0;
-	uint32_t    tdc_max_rows;        /* row capacity bound (clamp(plan_rows*1.5, 1024, 1<<20)) */
-	uint64_t    max_emit_rows;
+	dsa_pointer shared_payload;      /* OutputSharedPayload; bound in BuildOutputContract */
 };
 
 /* -------------------------------------------------------------------------
@@ -760,6 +765,7 @@ struct OpDescriptor {
 		TopNOpBody    top_n;
 		OutputOpBody  output;
 		FilterOpBody  filter;
+		LimitOpBody   limit;
 		ProjectOpBody project;
 		WindowOpBody  window;
 	} body;

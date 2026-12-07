@@ -33,10 +33,23 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 {
 	if (IsTopNNode(op))
 	{
-		/* A WITH TIES limit is cut from the sorted output (peers of the last row
-		 * are added), it is not a fixed-size Top-N. */
+		/* A WITH TIES limit or an oversized Top-N window (> 65536 rows) lowers
+		 * to PhysicalOrder rather than a fixed-size heap PhysicalTopN. */
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
-		return limit.with_ties ? "LIMIT_WITH_TIES" : "TOP_N";
+		if (limit.with_ties)
+			return "LIMIT_WITH_TIES";
+		uint64_t limit_count = 0;
+		uint64_t limit_offset = 0;
+		if (TryParseLimitExpression(limit.limit_count, limit_count) &&
+			(limit.limit_offset == nullptr || TryParseLimitExpression(limit.limit_offset, limit_offset)))
+		{
+			const uint64_t keep_rows = (limit_offset <= UINT64_MAX - limit_count)
+				? (limit_count + limit_offset)
+				: UINT64_MAX;
+			if (keep_rows > 65536)
+				return "ORDER_LIMIT";
+		}
+		return "TOP_N";
 	}
 
 	switch (op.type)
@@ -310,6 +323,11 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		uint64_t limit_count = 0;
 		if (TryParseLimitExpression(limit.limit_count, limit_count))
 			details.push_back("top=" + std::to_string(limit_count));
+		uint64_t limit_offset = 0;
+		if (limit.limit_offset != nullptr &&
+			TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+			limit_offset > 0)
+			details.push_back("offset=" + std::to_string(limit_offset));
 		if (limit.with_ties)
 			details.push_back("with_ties");
 		details.push_back("keys=" + std::to_string(order.orders.size()));
@@ -352,7 +370,18 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 			break;
 		}
 		case PhysicalOperatorType::LIMIT:
+		{
+			const auto &limit = static_cast<const PhysicalLimit &>(op);
+			uint64_t limit_count = 0;
+			if (TryParseLimitExpression(limit.limit_count, limit_count))
+				details.push_back("limit=" + std::to_string(limit_count));
+			uint64_t limit_offset = 0;
+			if (limit.limit_offset != nullptr &&
+				TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+				limit_offset > 0)
+				details.push_back("offset=" + std::to_string(limit_offset));
 			break;
+		}
 		case PhysicalOperatorType::WINDOW:
 		{
 			const auto &window = static_cast<const PhysicalWindow &>(op);

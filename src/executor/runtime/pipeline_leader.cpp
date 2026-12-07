@@ -41,6 +41,7 @@ extern "C" {
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/task.hpp"
 #include "runtime/task_scheduler.hpp"
+#include "operators/sink/output_sink.hpp"
 #include "common/pipeline_types.hpp"
 
 extern "C" {
@@ -289,6 +290,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 
 	cleanup.handles = &handles;
 	volatile bool leader_snapshot_pushed = false;
+	LeaderOutputSession leader_session;
 
 	bool success = false;
 	PG_TRY();
@@ -376,16 +378,41 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		YaapTraceScope query_trace_scope = YaapTraceBegin(
 			YaapTraceEventType::QUERY_EXECUTE, YaapTraceCategory::EXECUTION);
 
-		/* Shared payload publication happens during descriptor serialization;
-		 * there is no separate leader pre-bind virtual in the current operator
-		 * base. */
-
 		const int target_bgworkers = force_leader_only
 			? 0
 			: (pg_yaap_leader_participation ? std::max(0, bgworker_count - 1) : bgworker_count);
 		const char *lib_path = (pg_yaap_bgworker_library_path[0] != '\0')
 			? pg_yaap_bgworker_library_path
 			: "pg_yaap";
+
+		OutputSink *bundle_output_sink = nullptr;
+		uint32_t output_run_event_id = 0;
+		for (size_t i = 0; i < bundle->pipelines.size(); ++i)
+		{
+			Pipeline *p = bundle->pipelines[i].get();
+			if (p != nullptr && p->sink != nullptr &&
+				p->sink->type() == PhysicalOperatorType::OUTPUT)
+			{
+				bundle_output_sink = static_cast<OutputSink *>(p->sink);
+				output_run_event_id = static_cast<uint32_t>(p->id) * 3u;
+				break;
+			}
+		}
+		if (bundle_output_sink != nullptr)
+		{
+			leader_session.Init(
+				leader_ctx,
+				queryDesc,
+				control,
+				queue,
+				output_run_event_id,
+				target_bgworkers > 0,
+				bundle_output_sink->input_schema_dp(),
+				bundle_output_sink->layout_dp(),
+				bundle_output_sink->shared_payload_dp());
+			bundle_output_sink->BindLeaderOutputSession(&leader_session);
+			leader_session.Startup();
+		}
 
 		auto *ready_array = static_cast<pg_atomic_uint32 *>(
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
@@ -494,6 +521,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 
 		const bool leader_participates = force_leader_only || pg_yaap_leader_participation ||
 			handles.empty();
+		leader_session.SetRingNeeded(!handles.empty());
 
 		int leader_exec_idx = LEADER_WORKER_INDEX;
 		if (leader_participates)
@@ -525,7 +553,15 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(leader_mcxt)};
 			WorkerReconstructPipelines(control, leader_rt.exec_ctx, exec_pipelines);
 			for (auto &p : exec_pipelines)
+			{
+				if (p != nullptr && p->sink != nullptr)
+					p->sink->BindLeaderOutputSession(&leader_session);
 				exec_lookup.Register(p->id, p.get());
+			}
+			leader_rt.poll_leader_arg = &leader_session;
+			leader_rt.poll_leader_hook = [](void *arg) {
+				(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
+			};
 			TaskScheduler scheduler(leader_rt.exec_ctx, *queue, exec_lookup);
 
 			YaapTraceAttachProcess(control, dsa, leader_exec_idx, MyProcPid);
@@ -543,6 +579,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				ResetLatch(MyLatch);
 				CHECK_FOR_INTERRUPTS();
 				CheckWorkerFailure(control, handles, cleanup);
+				(void) leader_session.DrainReadyRingSlots();
 				if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 					break;
 
@@ -556,6 +593,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 						break;
 					queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), true);
 					CheckWorkerFailure(control, handles, cleanup);
+					(void) leader_session.DrainReadyRingSlots();
 					if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0 ||
 						queue->HasPendingTasks() || scheduler.Advance())
 					{
@@ -626,6 +664,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
 				                                  YaapTraceTaskOutcome::OK));
 				scheduler.CompleteTask(desc.event_id);
+				(void) leader_session.DrainReadyRingSlots();
 			}
 
 			PopActiveSnapshot();
@@ -655,11 +694,13 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 				CHECK_FOR_INTERRUPTS();
 
 				CheckWorkerFailure(control, handles, cleanup);
+				(void) leader_session.DrainReadyRingSlots();
 				if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 					break;
 				(void) leader_sched.Advance();
 				if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 					break;
+				(void) leader_session.DrainReadyRingSlots();
 
 				int rc;
 				{
@@ -693,22 +734,10 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		 * waiting for clean exit.
 		 */
 		SignalShutdownAndWait(cleanup);
-		ReleaseOperatorsAtQueryEnd(leader_ctx, *bundle);
 		CHECK_FOR_INTERRUPTS();
-
-		{
-			YaapTraceScoped emit_scope(
-				YaapTraceEventType::OUTPUT_EMIT,
-				YaapTraceCategory::EXECUTION);
-			for (const auto &pipeline : bundle->pipelines)
-			{
-				if (pipeline->sink != nullptr)
-				{
-					pipeline->sink->BindQueryDest(queryDesc);
-					(void) pipeline->sink->EmitQueryResult(leader_ctx);
-				}
-			}
-		}
+		(void) leader_session.DrainReadyRingSlots();
+		ReleaseOperatorsAtQueryEnd(leader_ctx, *bundle);
+		leader_session.Shutdown();
 
 
 		if (pg_yaap_trace_execution_path)
@@ -754,6 +783,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 			PopActiveSnapshot();
 			leader_snapshot_pushed = false;
 		}
+		leader_session.CleanupOnError();
 		state->parallel_plan = nullptr;
 		state->parallel_scheduler = nullptr;
 		/* These handles live in escaped cleanup/query state; stack locals

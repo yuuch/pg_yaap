@@ -40,8 +40,10 @@ extern "C" {
 #include "operators/scan/physical_delim_scan.hpp"
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
+#include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
 #include "operators/join/physical_hash_join.hpp"
+#include "operators/sort_window/physical_order.hpp"
 #include "operators/aggregate/physical_perfect_hash_aggregate.hpp"
 #include "operators/filter_proj/physical_projection.hpp"
 #include "operators/scan/physical_seq_scan.hpp"
@@ -108,8 +110,10 @@ using PipelineOperator = pg_yaap::pipeline::PhysicalOperator;
 using PipelineDelimScan = pg_yaap::pipeline::PhysicalDelimScan;
 using PipelineCrossProduct = pg_yaap::pipeline::PhysicalCrossProduct;
 using PipelineFilter = pg_yaap::pipeline::PhysicalFilter;
+using PipelineLimit = pg_yaap::pipeline::PhysicalLimit;
 using PipelineHashAggregate = pg_yaap::pipeline::PhysicalHashAggregate;
 using PipelineHashJoin = pg_yaap::pipeline::PhysicalHashJoin;
+using PipelineOrder = pg_yaap::pipeline::PhysicalOrder;
 using PipelinePerfectHashAggregate = pg_yaap::pipeline::PhysicalPerfectHashAggregate;
 using PipelineProjection = pg_yaap::pipeline::PhysicalProjection;
 using PipelineSeqScan = pg_yaap::pipeline::PhysicalSeqScan;
@@ -260,10 +264,6 @@ std::unique_ptr<PipelineOperator> op;
 std::vector<ColumnRef> cols;
 std::vector<ColumnSchema> schema;
 std::vector<yaap::PhysicalOperator::OutputColumn> outputs;
-std::vector<SortKeyDesc> final_sort_keys;
-uint64_t limit_count = 0;
-uint64_t limit_offset = 0;
-bool limit_with_ties = false;   /* FETCH FIRST n ROWS WITH TIES: travels with limit_count */
 uint32_t estimated_groups = 0;
 };
 
@@ -335,14 +335,6 @@ BuildFilterArray(dsa_area *dsa, const void *data, size_t elem_size, size_t count
 
 dsa_pointer
 BuildCharArray(dsa_area *dsa, const std::vector<char> &bytes);
-
-dsa_pointer
-BuildOutputTdc(dsa_area *dsa,
-			   dsa_pointer layout_dp,
-			   const TupleDataLayout &layout,
-			   uint32_t row_capacity,
-			   dsa_pointer segment_arena_dp = InvalidDsaPointer,
-			   dsa_pointer buffer_state_dp = InvalidDsaPointer);
 
 uint32_t
 EstimateOutputRows(QueryDesc *qd);

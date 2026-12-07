@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "postgres.h"
+#include "storage/lwlock.h"
 #include "utils/dsa.h"
 }
 
@@ -40,16 +41,17 @@ void SpillCompletedTdcSegments(ExecCtx &ctx, dsa_pointer arena_dp,
 
 struct OrderSharedPayload
 {
+	LWLock mutex;
 	dsa_pointer tdc_dp = InvalidDsaPointer;
 	dsa_pointer segment_arena_dp = InvalidDsaPointer;
 	dsa_pointer segment_first_desc_dp = InvalidDsaPointer;
-	dsa_pointer sorted_refs_dp = InvalidDsaPointer;
 	uint32_t segment_id = UINT32_MAX;
 	uint32_t segment_generation = 0;
 	uint32_t segment_row_count = 0;
 	bool segment_backed = false;
 	bool finalized = false;
-	uint8_t _pad[2] = {0, 0};
+	bool segments_retired = false;
+	uint8_t _pad[1] = {0};
 };
 
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
@@ -61,13 +63,15 @@ public:
 	dsa_pointer           payload_layout_dp = InvalidDsaPointer;
 	dsa_pointer           shared_payload_dp = InvalidDsaPointer;
 	OrderSharedPayload   *shared_payload = nullptr;
-	dsa_pointer           sort_indices_dp = InvalidDsaPointer;
 	const SortKeyDesc    *sort_keys = nullptr;
 	uint16_t              n_sort_keys = 0;
 	const TupleDataLayout *key_layout = nullptr;
 	const TupleDataLayout *payload_layout = nullptr;
 	TupleDataCollection  *payload = nullptr;
 	uint32_t              max_rows = 256;
+	uint64_t              limit_count = 0;
+	uint64_t              limit_offset = 0;
+	bool                  limit_with_ties = false;
 	bool                  segment_retired = false;
 	buffer::YaapSegmentedTdc segmented_writer;
 	bool                  segmented_writer_initialized = false;
@@ -75,8 +79,21 @@ public:
 
 class OrderLocalState final : public LocalSinkState, public LocalSourceState {
 public:
+	~OrderLocalState() override
+	{
+		if (tie_anchor != nullptr)
+		{
+			pfree(tie_anchor);
+			tie_anchor = nullptr;
+		}
+	}
+
 	uint32_t source_cursor = 0;
- std::unique_ptr<TdcExternalSorter> sorter;
+	uint64_t seen_rows = 0;
+	uint64_t emitted_rows = 0;
+	bool done = false;
+	TupleDataCollection *tie_anchor = nullptr;
+	std::unique_ptr<TdcExternalSorter> sorter;
 };
 
 /*
@@ -87,11 +104,6 @@ struct OrderSortIndices {
 	uint32_t count;
 	uint32_t _pad;
 	uint32_t indices[];
-};
-
-struct OrderSortedRowRef {
-	dsa_pointer segment_desc_dp;
-	uint32_t row_index;
 };
 
 class PhysicalOrder final : public PhysicalOperator {
@@ -107,7 +119,10 @@ public:
 	                       dsa_pointer payload_layout_dp = InvalidDsaPointer,
 	                       dsa_pointer shared_payload_dp = InvalidDsaPointer,
 	                       uint32_t max_rows = 256,
-	                       OpDescriptor *desc = nullptr)
+	                       OpDescriptor *desc = nullptr,
+	                       uint64_t limit_count = 0,
+	                       uint64_t limit_offset = 0,
+	                       bool limit_with_ties = false)
 		: PhysicalOperator(PhysicalOperatorType::ORDER)
 		, sort_keys_dp_(sort_keys_dp)
 		, n_sort_keys_(n_sort_keys)
@@ -115,13 +130,17 @@ public:
 		, payload_layout_dp_(payload_layout_dp)
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
+		, limit_count_(limit_count)
+		, limit_offset_(limit_offset)
+		, limit_with_ties_(limit_with_ties)
 		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
 	bool IsPipelineBreaker() const override { return true; }
-	int  MaxThreads(ExecCtx &ctx) const override { (void) ctx; return 1; }
+	int  MaxThreads(ExecCtx &ctx) const override;
+	bool CombineIsTrivial() const override { return true; }
 
 	void                               InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
@@ -133,6 +152,9 @@ public:
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType                   GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
+	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
+	void                               ClearSharedPayloadHandle() { shared_payload_dp_ = InvalidDsaPointer; }
 
 	dsa_pointer                        sort_keys_dp() const { return sort_keys_dp_; }
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
@@ -140,6 +162,9 @@ public:
 	dsa_pointer                        payload_layout_dp() const { return payload_layout_dp_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
+	uint64_t                           limit_count() const { return limit_count_; }
+	uint64_t                           limit_offset() const { return limit_offset_; }
+	bool                               limit_with_ties() const { return limit_with_ties_; }
 	OpDescriptor                      *desc() const { return desc_; }
 	const PgVector<OpDescriptor *>    &descs() const { return desc_list_; }
 	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
@@ -151,6 +176,9 @@ private:
 	dsa_pointer   payload_layout_dp_;
 	dsa_pointer   shared_payload_dp_;
 	uint32_t      max_rows_;
+	uint64_t      limit_count_;
+	uint64_t      limit_offset_;
+	bool          limit_with_ties_;
 	OpDescriptor *desc_;
 	PgVector<OpDescriptor *> desc_list_;
 };

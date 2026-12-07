@@ -197,20 +197,52 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				return false;
 			std::vector<ColumnRef> order_required;
 			const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
-			if (required_output_cols != nullptr && !required_output_cols->empty())
+			if (required_output_cols != nullptr)
 			{
 				order_required = *required_output_cols;
 				for (const auto *node : order.orders)
 					CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
-				order_required_ptr = &order_required;
+				order_required_ptr = order_required.empty() ? nullptr : &order_required;
 			}
-			if (!TranslateOptimizerNode(*order.children[0], lctx, order_required_ptr, out))
+			OptimizerNodeTranslation child;
+			if (!TranslateOptimizerNode(*order.children[0], lctx, order_required_ptr, child) || child.op == nullptr)
 			{
 				if (pg_yaap_trace_hooks)
 					elog(LOG, "pg_yaap: optimizer order rejected: child translation failed");
 				return false;
 			}
-			return BuildFinalSortKeys(order, queryDesc, &out.outputs, out.cols, out.schema, out.final_sort_keys);
+			std::vector<SortKeyDesc> sort_keys;
+			if (!BuildFinalSortKeys(order, queryDesc, &child.outputs, child.cols, child.schema, sort_keys))
+				return false;
+			TupleDataLayout payload_layout;
+			if (!BuildColumnOnlyLayout(child.schema, payload_layout))
+				return false;
+			const dsa_pointer payload_layout_dp = SerializeTupleDataLayout(payload_layout, state->runtime_dsa);
+			const dsa_pointer sort_keys_dp = BuildFilterArray(state->runtime_dsa,
+				sort_keys.data(), sizeof(SortKeyDesc), sort_keys.size());
+			if (!DsaPointerIsValid(payload_layout_dp) ||
+				(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
+				return false;
+			const uint32_t max_rows = std::max<uint32_t>(256u,
+				std::min<uint32_t>(16384u,
+					std::max<uint32_t>(
+						EstimateInitialResultRows(queryDesc, child.estimated_groups),
+						static_cast<uint32_t>(std::min<size_t>(order.estimated_cardinality, 16384u)))));
+			auto order_op = std::make_unique<PipelineOrder>(
+				sort_keys_dp,
+				static_cast<uint16_t>(sort_keys.size()),
+				payload_layout_dp,
+				payload_layout_dp,
+				InvalidDsaPointer,
+				max_rows,
+				nullptr,
+				0,
+				0,
+				false);
+			order_op->AddChild(std::move(child.op));
+			child.op = std::move(order_op);
+			out = std::move(child);
+			return true;
 		}
 
 		case PhysicalOperatorType::LIMIT:
@@ -226,106 +258,128 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			uint64_t limit_offset = 0;
 			if (limit.limit_offset != nullptr && !TryParseLimitExpression(limit.limit_offset, limit_offset))
 				return false;
-			/* Top-N keeps a fixed number of rows, which cannot express `WITH TIES`;
-			 * such limits take the generic path: the ordered output is cut at
-			 * emission time, extending the window with the peers of the last
-			 * row. */
-			if (IsTopNNode(op) && !limit.with_ties)
+
+			if (IsTopNNode(op))
 			{
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
 				std::vector<ColumnRef> order_required;
 				const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
-				if (required_output_cols != nullptr && !required_output_cols->empty())
+				if (required_output_cols != nullptr)
 				{
 					order_required = *required_output_cols;
 					for (const auto *node : order.orders)
 						CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
-					order_required_ptr = &order_required;
+					order_required_ptr = order_required.empty() ? nullptr : &order_required;
 				}
 				OptimizerNodeTranslation child;
 				if (!TranslateOptimizerNode(*order.children[0],
 						lctx,
 						order_required_ptr,
-						child))
+						child) || child.op == nullptr)
 					return false;
+				std::vector<SortKeyDesc> sort_keys;
 				if (!BuildFinalSortKeys(order,
 						queryDesc,
 						&child.outputs,
 						child.cols,
 						child.schema,
-						child.final_sort_keys))
+						sort_keys))
 					return false;
-				const uint64_t keep_rows_u64 = limit_count + limit_offset;
-				if (keep_rows_u64 > UINT32_MAX)
-					return false;
-				const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 				TupleDataLayout payload_layout;
 				if (!BuildColumnOnlyLayout(child.schema, payload_layout))
 					return false;
-				const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
-				const dsa_pointer layout_dp = SerializeTupleDataLayout(payload_layout, state->runtime_dsa);
+				const dsa_pointer payload_layout_dp = SerializeTupleDataLayout(payload_layout, state->runtime_dsa);
 				const dsa_pointer sort_keys_dp = BuildFilterArray(state->runtime_dsa,
-					child.final_sort_keys.data(),
+					sort_keys.data(),
 					sizeof(SortKeyDesc),
-					child.final_sort_keys.size());
-				const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
-					sizeof(pipeline::TopNSharedPayload));
-				if (!DsaPointerIsValid(input_schema_dp) ||
-					!DsaPointerIsValid(layout_dp) ||
-					!DsaPointerIsValid(sort_keys_dp) ||
-					!DsaPointerIsValid(shared_payload_dp))
+					sort_keys.size());
+				if (!DsaPointerIsValid(payload_layout_dp) ||
+					(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
 					return false;
-				auto *shared_payload = static_cast<pipeline::TopNSharedPayload *>(
-					dsa_get_address(state->runtime_dsa, shared_payload_dp));
-				LWLockInitialize(&shared_payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-				shared_payload->sort_indices_dp = InvalidDsaPointer;
-				shared_payload->finalized = false;
-				shared_payload->offset_rows = static_cast<uint32_t>(limit_offset);
-				shared_payload->tdc_dp = pipeline::TupleDataCollectionAllocate(state->runtime_dsa,
-					keep_rows,
-					payload_layout.row_width,
-					TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
-				auto *global_tdc = static_cast<TupleDataCollection *>(
-					dsa_get_address(state->runtime_dsa, shared_payload->tdc_dp));
-				TupleDataCollectionInit(global_tdc,
-					keep_rows,
-					payload_layout.row_width,
-					layout_dp,
-					TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
-				auto topn = std::make_unique<PipelineTopN>(
-					input_schema_dp,
-					layout_dp,
+				const uint64_t keep_rows_u64 = (limit_offset <= UINT64_MAX - limit_count)
+					? (limit_count + limit_offset)
+					: UINT64_MAX;
+				if (!limit.with_ties && keep_rows_u64 <= 65536)
+				{
+					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
+					const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
+					const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
+						sizeof(pipeline::TopNSharedPayload));
+					if (!DsaPointerIsValid(input_schema_dp) ||
+						!DsaPointerIsValid(shared_payload_dp))
+						return false;
+					auto *shared_payload = static_cast<pipeline::TopNSharedPayload *>(
+						dsa_get_address(state->runtime_dsa, shared_payload_dp));
+					LWLockInitialize(&shared_payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+					shared_payload->sort_indices_dp = InvalidDsaPointer;
+					shared_payload->finalized = false;
+					shared_payload->offset_rows = static_cast<uint32_t>(limit_offset);
+					shared_payload->tdc_dp = pipeline::TupleDataCollectionAllocate(state->runtime_dsa,
+						keep_rows,
+						payload_layout.row_width,
+						TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
+					auto *global_tdc = static_cast<TupleDataCollection *>(
+						dsa_get_address(state->runtime_dsa, shared_payload->tdc_dp));
+					TupleDataCollectionInit(global_tdc,
+						keep_rows,
+						payload_layout.row_width,
+						payload_layout_dp,
+						TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
+					auto topn = std::make_unique<PipelineTopN>(
+						input_schema_dp,
+						payload_layout_dp,
+						sort_keys_dp,
+						static_cast<uint16_t>(sort_keys.size()),
+						shared_payload_dp,
+						keep_rows);
+					topn->AddChild(std::move(child.op));
+					child.op = std::move(topn);
+					out = std::move(child);
+					return true;
+				}
+				const uint32_t max_rows = std::max<uint32_t>(256u,
+					std::min<uint32_t>(16384u,
+						std::max<uint32_t>(
+							EstimateInitialResultRows(queryDesc, child.estimated_groups),
+							static_cast<uint32_t>(std::min<size_t>(order.estimated_cardinality, 16384u)))));
+				auto order_op = std::make_unique<PipelineOrder>(
 					sort_keys_dp,
-					static_cast<uint16_t>(child.final_sort_keys.size()),
-					shared_payload_dp,
-					keep_rows);
-				topn->AddChild(std::move(child.op));
-				child.op = std::move(topn);
-				child.final_sort_keys.clear();
-				child.limit_count = 0;
+					static_cast<uint16_t>(sort_keys.size()),
+					payload_layout_dp,
+					payload_layout_dp,
+					InvalidDsaPointer,
+					max_rows,
+					nullptr,
+					limit_count,
+					limit_offset,
+					limit.with_ties);
+				order_op->AddChild(std::move(child.op));
+				child.op = std::move(order_op);
 				out = std::move(child);
 				return true;
 			}
-			OptimizerNodeTranslation child;
-			if (!TranslateOptimizerNode(*limit.children[0], lctx, required_output_cols, child))
-				return false;
-			out = std::move(child);
-			out.limit_count = limit_count;
-			out.limit_offset = limit_offset;
-			out.limit_with_ties = limit.with_ties;
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: limit translation count=%llu offset=%llu with_ties=%d sort_keys=%zu",
-					 (unsigned long long) limit_count, (unsigned long long) limit_offset,
-					 limit.with_ties ? 1 : 0, out.final_sort_keys.size());
-			if (out.limit_with_ties && out.final_sort_keys.empty())
+
+			if (limit.with_ties)
 			{
-				/* Peers are defined by the final ORDER BY; without its keys the
-				 * tie window cannot be evaluated.  Refuse rather than silently
-				 * returning the plain LIMIT result. */
 				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without final sort keys");
+					elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
 				return false;
 			}
+			OptimizerNodeTranslation child;
+			if (!TranslateOptimizerNode(*limit.children[0], lctx, required_output_cols, child) || child.op == nullptr)
+				return false;
+			const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
+				sizeof(pipeline::LimitSharedPayload));
+			if (!DsaPointerIsValid(shared_payload_dp))
+				return false;
+			auto *shared_payload = static_cast<pipeline::LimitSharedPayload *>(
+				dsa_get_address(state->runtime_dsa, shared_payload_dp));
+			pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
+			auto limit_op = std::make_unique<PipelineLimit>(
+				limit_count, limit_offset, shared_payload_dp);
+			limit_op->AddChild(std::move(child.op));
+			child.op = std::move(limit_op);
+			out = std::move(child);
 			return true;
 		}
 
