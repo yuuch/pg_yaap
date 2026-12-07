@@ -234,8 +234,10 @@ void BindDelimScansToOuter(PhysicalOperator* op,
 	}
 	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
 		auto* scan = static_cast<PhysicalDelimScan*>(op);
-		scan->delim_outer_child = outer_child;
-		scan->delim_outer_bindings = outer_bindings;
+		if (scan->delim_outer_child == nullptr) {
+			scan->delim_outer_child = outer_child;
+			scan->delim_outer_bindings = outer_bindings;
+		}
 	}
 	for (auto& child : op->children) {
 		BindDelimScansToOuter(child.get(), outer_child, outer_bindings);

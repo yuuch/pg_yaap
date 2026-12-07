@@ -353,8 +353,10 @@ bool BuildSemiJoinVisibleBindingReplacements(
     std::map<std::pair<size_t, size_t>, ColumnBinding>& replacements) {
     hidden_tables.clear();
     replacements.clear();
-    if ((join.join_type != JOIN_SEMI && join.join_type != JOIN_ANTI) || join.children.size() != 2 ||
-        !join.children[0] || !join.children[1]) {
+    if ((join.join_type != JOIN_SEMI &&
+         join.join_type != JOIN_ANTI &&
+         join.join_type != JOIN_MARK) ||
+        join.children.size() != 2 || !join.children[0] || !join.children[1]) {
         return true;
     }
 
@@ -386,7 +388,7 @@ bool RewriteSemiJoinExpressionsToVisibleOutputs(
     const std::map<std::pair<size_t, size_t>, ColumnBinding>& replacements,
     std::vector<std::unique_ptr<Expression>>& expressions,
     bool drop_tautologies) {
-    if (expressions.empty() || replacements.empty()) {
+    if (expressions.empty() || (hidden_tables.empty() && replacements.empty())) {
         return true;
     }
 
@@ -423,7 +425,10 @@ void KeepSemiJoinHiddenLiftedFiltersOnRight(
     LogicalComparisonJoin& join,
     std::unique_ptr<LogicalOperator>& right_child,
     std::vector<std::unique_ptr<Expression>>& lifted_filters) {
-    if ((join.join_type != JOIN_SEMI && join.join_type != JOIN_ANTI) || !right_child || lifted_filters.empty()) {
+    if ((join.join_type != JOIN_SEMI &&
+         join.join_type != JOIN_ANTI &&
+         join.join_type != JOIN_MARK) ||
+        !right_child || lifted_filters.empty()) {
         return;
     }
 
@@ -1804,6 +1809,22 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
     if (DecorrelateScalarAggregateJoin(plan)) {
         MarkChanged(changed);
         return plan;
+    }
+
+    if (join->join_type == JOIN_SINGLE) {
+        auto* agg_check = plan->children[1].get();
+        while (agg_check &&
+               agg_check->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+               agg_check->children.size() == 1) {
+            agg_check = agg_check->children[0].get();
+        }
+        if (agg_check &&
+            agg_check->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+            static_cast<LogicalAggregate*>(agg_check)->groups.empty()) {
+            /* Ungrouped scalar aggregates require empty-group count/fallback handling
+             * from DecorrelateScalarAggregateJoin; never convert them via PushDownAggregate. */
+            return plan;
+        }
     }
 
     std::set<size_t> allowed_tables;

@@ -932,6 +932,59 @@ def test_bug14():
     )
 
 
+def test_bug15():
+    # Multi-level nested EXISTS referencing outer + middle must either execute accurately
+    # on YAAP or cleanly fall back to PG — never crash or return wrong rows.
+    assert_parity(
+        'bug15_nested_exists_cross_level_corr',
+        'SELECT a.id FROM c_a a WHERE EXISTS ('
+        '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v)'
+        ') ORDER BY a.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug15_nested_or_exists_mark_join_cross_level_corr',
+        'SELECT a.id FROM c_a a WHERE EXISTS ('
+        '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND (EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) OR b.v = 999)'
+        ') ORDER BY a.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug15_nested_exists_chain_single_level_corr',
+        'SELECT a.id FROM c_a a WHERE EXISTS ('
+        '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND EXISTS (SELECT 1 FROM c_c c WHERE c.z = b.v)'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug15_nested_scalar_count_in_exists_same_level',
+        'SELECT a.id FROM c_a a WHERE EXISTS ('
+        '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND (SELECT COUNT(*) FROM c_c c WHERE c.z = b.v) > 0'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug15_nested_scalar_count_delim_in_delim',
+        'SELECT a.id, ('
+        '  SELECT COUNT(*) FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND (SELECT COUNT(*) FROM c_c c WHERE c.z = b.v) > 0'
+        ') AS cnt FROM c_a a ORDER BY a.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug15_nested_scalar_count_in_exists_cross_level',
+        'SELECT a.id FROM c_a a WHERE EXISTS ('
+        '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
+        '    AND (SELECT COUNT(*) FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) > 0'
+        ') ORDER BY a.id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -949,6 +1002,7 @@ def main():
         test_bug12()
         test_bug13()
         test_bug14()
+        test_bug15()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

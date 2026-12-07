@@ -373,6 +373,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	if (mark_join)
 		for (const auto &output : join.children[0]->outputs)
 			AppendUniqueColumnRef(output.binding, left_required_cols);
+	if (join.delim_join)
+		for (const auto &corr : join.correlated_columns)
+			AppendUniqueColumnRef(corr, left_required_cols);
 	if (!semi_or_anti_join && !mark_join && required_output_cols == nullptr)
 	{
 		for (const auto &output : join.children[0]->outputs)
