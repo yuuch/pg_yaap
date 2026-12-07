@@ -975,9 +975,15 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
 					acc += v;
 				else if (wf.kind == WindowFuncKind::MIN)
-					acc = std::min(acc, v);
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
+						acc = v;
+				}
 				else if (wf.kind == WindowFuncKind::MAX)
-					acc = std::max(acc, v);
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc) > 0)
+						acc = v;
+				}
 				++cnt;
 			}
 			if (cnt == 0)
@@ -1124,8 +1130,16 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				if (is_null) return;
 				if (cnt == 0) acc_d = v;
 				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_d += v;
-				else if (wf.kind == WindowFuncKind::MIN) acc_d = std::min(acc_d, v);
-				else if (wf.kind == WindowFuncKind::MAX) acc_d = std::max(acc_d, v);
+				else if (wf.kind == WindowFuncKind::MIN)
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) < 0)
+						acc_d = v;
+				}
+				else if (wf.kind == WindowFuncKind::MAX)
+				{
+					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) > 0)
+						acc_d = v;
+				}
 				++cnt;
 				return;
 			}

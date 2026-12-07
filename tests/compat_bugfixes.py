@@ -241,6 +241,19 @@ INSERT INTO win_of VALUES
   (5, 2, -9223372036854775807, -9000000000000000.00),
   (6, 2, NULL, NULL);
 ANALYZE win_of;
+
+-- Bug 12: Window MIN/MAX on float4/float8 NaN semantics
+CREATE TABLE win_float (id int, grp int, f8 float8, f4 float4);
+INSERT INTO win_float VALUES
+  (1, 1, 'NaN'::float8, 'NaN'::float4),
+  (2, 1, 0.0::float8, 0.0::float4),
+  (3, 1, 2.5::float8, 2.5::float4),
+  (4, 2, 1.0::float8, 1.0::float4),
+  (5, 2, 'NaN'::float8, 'NaN'::float4),
+  (6, 2, 'Infinity'::float8, '-Infinity'::float4),
+  (7, 2, '-Infinity'::float8, 'Infinity'::float4),
+  (8, 2, NULL, NULL);
+ANALYZE win_float;
 """)
 
 
@@ -767,6 +780,27 @@ def test_bug11():
     )
 
 
+def test_bug12():
+    assert_parity(
+        'bug12_window_minmax_float_nan_first_full_and_running',
+        'SELECT id, '
+        '  MIN(f8) OVER (PARTITION BY grp), '
+        '  MAX(f8) OVER (PARTITION BY grp), '
+        '  MIN(f4) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), '
+        '  MAX(f4) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) '
+        'FROM win_float ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug12_window_minmax_float_sliding_frame',
+        'SELECT id, '
+        '  MIN(f8) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), '
+        '  MAX(f4) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) '
+        'FROM win_float ORDER BY id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -781,6 +815,7 @@ def main():
         test_bug9()
         test_bug10()
         test_bug11()
+        test_bug12()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
