@@ -345,6 +345,108 @@ ExpressionContainsSubquery(const yaap::Expression *expr)
 	}
 }
 
+std::unique_ptr<yaap::Expression>
+ExpandDistinctExprCase(std::unique_ptr<yaap::Expression> eq_expr)
+{
+	auto *fn = dynamic_cast<yaap::BoundFunctionExpression *>(eq_expr.get());
+	if (fn == nullptr || fn->children.size() != 2 || !fn->children[0] || !fn->children[1])
+		throw yaap::UnsupportedQueryException("Unsupported DistinctExpr equality shape");
+
+	auto lhs_c1 = fn->children[0]->Copy();
+	auto rhs_c1 = fn->children[1]->Copy();
+	auto lhs_c2 = fn->children[0]->Copy();
+	auto rhs_c2 = fn->children[1]->Copy();
+	if (!lhs_c1 || !rhs_c1 || !lhs_c2 || !rhs_c2)
+		throw yaap::UnsupportedQueryException("Failed to clone DistinctExpr operands");
+
+	auto both_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+	both_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c1)));
+	both_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c1)));
+
+	auto one_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+	one_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c2)));
+	one_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c2)));
+
+	auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+	case_expr->case_checks.push_back(yaap::CaseCheck{std::move(both_null), MakeTypedBoolConst(false)});
+	case_expr->case_checks.push_back(yaap::CaseCheck{std::move(one_null), MakeTypedBoolConst(true)});
+	case_expr->else_expr = MakeBoolNotExpr(std::move(eq_expr));
+	return case_expr;
+}
+
+std::unique_ptr<yaap::Expression>
+ExpandNullIfCase(std::unique_ptr<yaap::Expression> a,
+				 std::unique_ptr<yaap::Expression> b,
+				 uint32_t opfuncid,
+				 uint32_t inputcollid,
+				 bool reconcile_untyped_dec,
+				 LogicalType ret_lt,
+				 TypeRegistry &reg)
+{
+	if (!a || !b)
+		throw yaap::UnsupportedQueryException("Failed to expand NullIfExpr operands");
+	if (reconcile_untyped_dec)
+		ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
+
+	auto a_else = CastOrAdoptType(a->Copy(), ret_lt, reg);
+	if (!a_else)
+		throw yaap::UnsupportedQueryException("Failed to clone NullIfExpr operand");
+
+	std::vector<std::unique_ptr<yaap::Expression>> eq_args;
+	eq_args.push_back(std::move(a));
+	eq_args.push_back(std::move(b));
+	auto cond = FunctionBinder::BindOpExpr(
+		"=",
+		opfuncid,
+		BOOLOID,
+		-1,
+		InvalidOid,
+		inputcollid,
+		std::move(eq_args),
+		reg);
+
+	auto null_res = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+	auto case_expr = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
+	case_expr->case_checks.push_back(yaap::CaseCheck{std::move(cond), std::move(null_res)});
+	case_expr->else_expr = std::move(a_else);
+	return case_expr;
+}
+
+std::unique_ptr<yaap::Expression>
+ExpandScalarArrayOp(std::unique_ptr<yaap::Expression> lhs,
+					std::vector<std::unique_ptr<yaap::Expression>> elems,
+					bool use_or,
+					const std::string &opname,
+					uint32_t opfuncid,
+					uint32_t inputcollid,
+					TypeRegistry &reg)
+{
+	if (elems.empty())
+		return MakeTypedBoolConst(!use_or);
+
+	auto conj = std::make_unique<yaap::BoundConjunctionExpression>(
+		use_or ? yaap::ConjunctionKind::OR : yaap::ConjunctionKind::AND);
+	for (size_t i = 0; i < elems.size(); ++i)
+	{
+		auto lhs_copy = (i + 1 == elems.size()) ? std::move(lhs) : lhs->Copy();
+		if (!lhs_copy)
+			throw yaap::UnsupportedQueryException("Failed to clone LHS for ScalarArrayOpExpr");
+		std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
+		cmp_args.push_back(std::move(lhs_copy));
+		cmp_args.push_back(std::move(elems[i]));
+		conj->children.push_back(FunctionBinder::BindOpExpr(
+			opname.c_str(),
+			opfuncid,
+			BOOLOID,
+			-1,
+			InvalidOid,
+			inputcollid,
+			std::move(cmp_args),
+			reg));
+	}
+	return (conj->children.size() == 1) ? std::move(conj->children[0]) : std::move(conj);
+}
+
 void
 CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 				  std::vector<std::unique_ptr<yaap::Expression>> &args,
@@ -934,25 +1036,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					break;
 			}
 			if (ExpressionContainsSubquery(fn))
-				throw yaap::UnsupportedQueryException("Unsupported subquery inside host DistinctExpr");
-			auto lhs_c1 = fn->children[0]->Copy();
-			auto rhs_c1 = fn->children[1]->Copy();
-			auto lhs_c2 = fn->children[0]->Copy();
-			auto rhs_c2 = fn->children[1]->Copy();
-
-			auto both_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
-			both_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c1)));
-			both_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c1)));
-
-			auto one_null = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
-			one_null->children.push_back(MakeNullCheckExpr(false, std::move(lhs_c2)));
-			one_null->children.push_back(MakeNullCheckExpr(false, std::move(rhs_c2)));
-
-			auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
-			case_expr->case_checks.push_back(yaap::CaseCheck{std::move(both_null), MakeTypedBoolConst(false)});
-			case_expr->case_checks.push_back(yaap::CaseCheck{std::move(one_null), MakeTypedBoolConst(true)});
-			case_expr->else_expr = MakeBoolNotExpr(std::move(eq_expr));
-			return case_expr;
+			{
+				BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCopySlot, "__deferred_distinct_from", {}, LogicalType::Boolean());
+				auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
+					"__deferred_distinct_from", std::move(placeholder), LogicalType::Boolean());
+				deferred->children.push_back(std::move(eq_expr));
+				return deferred;
+			}
+			return ExpandDistinctExprCase(std::move(eq_expr));
 		}
 		throw yaap::UnsupportedQueryException("Unsupported DistinctExpr binding");
 	}
@@ -968,36 +1060,34 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto b = BindExpression(static_cast<::Node *>(list_nth(op->args, 1)));
 		if (!a || !b)
 			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
-		if (ExpressionContainsSubquery(a.get()))
-			throw yaap::UnsupportedQueryException("Unsupported subquery inside NullIfExpr");
 
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(exprType(pg_expr)),
 			exprTypmod(pg_expr),
 			static_cast<uint32_t>(exprCollation(pg_expr)),
 			type_registry_).logical_type;
-		if (exprTypmod(pg_expr) < VARHDRSZ)
-			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
-
-		auto a_else = CastOrAdoptType(a->Copy(), ret_lt, type_registry_);
-		std::vector<std::unique_ptr<yaap::Expression>> eq_args;
-		eq_args.push_back(std::move(a));
-		eq_args.push_back(std::move(b));
-		auto cond = FunctionBinder::BindOpExpr(
-			"=",
+		const bool reconcile_untyped = (exprTypmod(pg_expr) < VARHDRSZ);
+		if (ExpressionContainsSubquery(a.get()))
+		{
+			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCopySlot, "__deferred_nullif", {}, ret_lt);
+			placeholder.bind_data.flags = reconcile_untyped ? 1u : 0u;
+			placeholder.bind_data.i32 = static_cast<int32_t>(op->opfuncid);
+			placeholder.bind_data.i64 = static_cast<int64_t>(op->inputcollid);
+			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
+				"__deferred_nullif", std::move(placeholder), ret_lt);
+			deferred->children.push_back(std::move(a));
+			deferred->children.push_back(std::move(b));
+			return deferred;
+		}
+		return ExpandNullIfCase(
+			std::move(a),
+			std::move(b),
 			static_cast<uint32_t>(op->opfuncid),
-			BOOLOID,
-			-1,
-			InvalidOid,
 			static_cast<uint32_t>(op->inputcollid),
-			std::move(eq_args),
+			reconcile_untyped,
+			ret_lt,
 			type_registry_);
-
-		auto null_res = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
-		auto case_expr = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
-		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(cond), std::move(null_res)});
-		case_expr->else_expr = std::move(a_else);
-		return case_expr;
 	}
 
 	if (IsA(pg_expr, BoolExpr))
@@ -1092,13 +1182,30 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (elems.empty())
 			return MakeTypedBoolConst(!saop->useOr);
 
-		if (elems.size() > 65536 || ExpressionContainsSubquery(lhs.get()))
-			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold or contains subquery");
+		if (elems.size() > 65536)
+			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold");
 
 		const std::string opname = LookupOpNameStr(saop->opno);
 		const Oid opfuncid = get_opcode(saop->opno);
 		if (opname.empty() || !OidIsValid(opfuncid))
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing operator proc");
+
+		if (ExpressionContainsSubquery(lhs.get()))
+		{
+			const std::string deferred_name = "__deferred_saop:" + opname;
+			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCopySlot, deferred_name, {}, LogicalType::Boolean());
+			placeholder.bind_data.flags = saop->useOr ? 1u : 0u;
+			placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
+			placeholder.bind_data.i64 = static_cast<int64_t>(saop->inputcollid);
+			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
+				deferred_name, std::move(placeholder), LogicalType::Boolean());
+			deferred->children.reserve(1 + elems.size());
+			deferred->children.push_back(std::move(lhs));
+			for (auto &ec : elems)
+				deferred->children.push_back(std::move(ec));
+			return deferred;
+		}
 
 		const yaap::BoundColumnRefExpression *base = nullptr;
 		int prefix_len = 0;
@@ -1130,27 +1237,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
-		auto conj = std::make_unique<yaap::BoundConjunctionExpression>(
-			saop->useOr ? yaap::ConjunctionKind::OR : yaap::ConjunctionKind::AND);
-		for (size_t i = 0; i < elems.size(); ++i)
-		{
-			auto lhs_copy = (i + 1 == elems.size()) ? std::move(lhs) : lhs->Copy();
-			if (!lhs_copy)
-				throw yaap::UnsupportedQueryException("Failed to clone LHS for ScalarArrayOpExpr");
-			std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
-			cmp_args.push_back(std::move(lhs_copy));
-			cmp_args.push_back(std::move(elems[i]));
-			conj->children.push_back(FunctionBinder::BindOpExpr(
-				opname.c_str(),
-				static_cast<uint32_t>(opfuncid),
-				BOOLOID,
-				-1,
-				InvalidOid,
-				static_cast<uint32_t>(saop->inputcollid),
-				std::move(cmp_args),
-				type_registry_));
-		}
-		return (conj->children.size() == 1) ? std::move(conj->children[0]) : std::move(conj);
+		std::vector<std::unique_ptr<yaap::Expression>> elem_exprs;
+		elem_exprs.reserve(elems.size());
+		for (auto &ec : elems)
+			elem_exprs.push_back(std::move(ec));
+		return ExpandScalarArrayOp(
+			std::move(lhs),
+			std::move(elem_exprs),
+			saop->useOr,
+			opname,
+			static_cast<uint32_t>(opfuncid),
+			static_cast<uint32_t>(saop->inputcollid),
+			type_registry_);
 	}
 
 	if (IsA(pg_expr, NullTest))
@@ -1188,21 +1286,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 			case IS_FALSE:
 			case IS_NOT_FALSE:
-			{
-				if (ExpressionContainsSubquery(arg.get()))
-					throw yaap::UnsupportedQueryException("Unsupported subquery inside IS FALSE/IS NOT FALSE");
-				const bool is_false = (test->booltesttype == IS_FALSE);
-				auto arg_copy = arg->Copy();
-				auto c = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
-				c->case_checks.push_back(yaap::CaseCheck{
-					MakeNullCheckExpr(false, std::move(arg)),
-					MakeTypedBoolConst(!is_false)});
-				c->case_checks.push_back(yaap::CaseCheck{
-					std::move(arg_copy),
-					MakeTypedBoolConst(!is_false)});
-				c->else_expr = MakeTypedBoolConst(is_false);
-				return c;
-			}
+				return MakeBoolIsFalseExpr(test->booltesttype == IS_NOT_FALSE, std::move(arg));
 		}
 	}
 

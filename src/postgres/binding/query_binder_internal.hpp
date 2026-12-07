@@ -146,6 +146,37 @@ MakeBoolNotExpr(std::unique_ptr<yaap::Expression> arg)
 	return fn;
 }
 
+inline std::unique_ptr<yaap::BoundFunctionExpression>
+MakeBoolIsFalseExpr(bool invert, std::unique_ptr<yaap::Expression> arg)
+{
+	const NativeKernelId kid = invert ? NativeKernelId::kIsNotFalse : NativeKernelId::kIsFalse;
+	const char *nm = invert ? "is_not_false" : "is_false";
+	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, nm, {LogicalType::Boolean()}, LogicalType::Boolean());
+	auto fn = std::make_unique<yaap::BoundFunctionExpression>(nm, std::move(bf), LogicalType::Boolean());
+	fn->children.push_back(std::move(arg));
+	return fn;
+}
+
+std::unique_ptr<yaap::Expression> ExpandDistinctExprCase(
+    std::unique_ptr<yaap::Expression> eq_expr);
+std::unique_ptr<yaap::Expression> ExpandNullIfCase(
+    std::unique_ptr<yaap::Expression> a,
+    std::unique_ptr<yaap::Expression> b,
+    uint32_t opfuncid,
+    uint32_t inputcollid,
+    bool reconcile_untyped_dec,
+    LogicalType ret_lt,
+    TypeRegistry &reg);
+std::unique_ptr<yaap::Expression> ExpandScalarArrayOp(
+    std::unique_ptr<yaap::Expression> lhs,
+    std::vector<std::unique_ptr<yaap::Expression>> elems,
+    bool use_or,
+    const std::string &opname,
+    uint32_t opfuncid,
+    uint32_t inputcollid,
+    TypeRegistry &reg);
+
 
 std::unique_ptr<yaap::Expression> CastOrAdoptType(
     std::unique_ptr<yaap::Expression> expr,

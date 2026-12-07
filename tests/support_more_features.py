@@ -394,6 +394,113 @@ def test_item05():
     )
 
 
+def test_item06():
+    # NULLIF with subquery LHS (exact match -> NULL, mismatch -> value, 0-row -> NULL, RHS NULL)
+    assert_parity(
+        'item06_nullif_corr_scalar',
+        'SELECT l.id, NULLIF((SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1), 200) '
+        'FROM t4_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_nullif_subquery_rhs_null',
+        'SELECT l.id, NULLIF((SELECT max(r.v) FROM t4_r r WHERE r.k = l.k), NULL) '
+        'FROM t4_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_numeric_parity(
+        'item06_nullif_decimal_subquery',
+        'SELECT t.id, NULLIF((SELECT b.num10_2 FROM t_base b WHERE b.id = t.id), 10.50) '
+        'FROM t_base t ORDER BY t.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_nullif_both_subqueries',
+        'SELECT l.id, NULLIF((SELECT max(r.v) FROM t4_r r WHERE r.k = l.k), '
+        '(SELECT min(r2.v) FROM t4_r r2 WHERE r2.k = l.k)) FROM t4_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+
+    # IS FALSE / IS NOT FALSE (native kernels) with subquery arg in SELECT and WHERE
+    assert_parity(
+        'item06_is_false_is_not_false_select',
+        'SELECT t.id, '
+        '(SELECT b.flag FROM t_base b WHERE b.id = t.id) IS FALSE AS is_f, '
+        '(SELECT b.flag FROM t_base b WHERE b.id = t.id) IS NOT FALSE AS is_nf, '
+        '(SELECT b.flag FROM t_base b WHERE b.id = t.id + 100) IS FALSE AS zero_f, '
+        '(SELECT b.flag FROM t_base b WHERE b.id = t.id + 100) IS NOT FALSE AS zero_nf '
+        'FROM t_base t ORDER BY t.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_is_false_in_where',
+        'SELECT t.id FROM t_base t WHERE (SELECT b.flag FROM t_base b WHERE b.id = t.id) IS FALSE ORDER BY t.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_is_not_false_in_where',
+        'SELECT t.id FROM t_base t WHERE (SELECT b.flag FROM t_base b WHERE b.id = t.id) IS NOT FALSE ORDER BY t.id;',
+        expect_yaap=True,
+    )
+
+    # ScalarArrayOpExpr (= ANY / <> ALL) with subquery LHS
+    assert_parity(
+        'item06_saop_in_subquery_lhs',
+        'SELECT l.id FROM t4_l l WHERE (SELECT max(r.v) FROM t4_r r WHERE r.k = l.k) IN (100, 205, NULL) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_saop_ne_all_subquery_lhs',
+        'SELECT l.id FROM t4_l l WHERE (SELECT min(r.v) FROM t4_r r WHERE r.k = l.k) <> ALL(ARRAY[100, 400]) ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_saop_in_select_list',
+        'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1) IN (100, 200, NULL) '
+        'FROM t4_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+
+    # Host-adapter IS DISTINCT FROM with subquery (INTERVAL and non-C UTF-8 string)
+    assert_parity(
+        'item06_distinct_from_interval_subquery',
+        "SELECT l.id, (SELECT r.iv FROM (VALUES (10, INTERVAL '1 day'), (20, INTERVAL '2 days'), (30, NULL)) r(k, iv) WHERE r.k = l.k) "
+        "IS DISTINCT FROM INTERVAL '1 day' FROM t4_l l ORDER BY l.id;",
+        expect_yaap=True,
+    )
+    utf8_db = 'test_utf8'
+    setup_schema(dbname=utf8_db)
+    try:
+        assert_parity(
+            'item06_distinct_from_utf8_subquery',
+            'SELECT a.id, (SELECT b.s FROM t_base b WHERE b.id = a.id) IS DISTINCT FROM a.bp::text '
+            'FROM t_base a ORDER BY a.id;',
+            expect_yaap=True,
+            dbname=utf8_db,
+        )
+    finally:
+        teardown_schema(dbname=utf8_db)
+
+    # Nested macro + GROUP BY + fallback guard on JOIN ON
+    assert_parity(
+        'item06_nested_nullif_saop',
+        'SELECT l.id, NULLIF((SELECT max(r.v) FROM t4_r r WHERE r.k = l.k) IN (100, 401), false) '
+        'FROM t4_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_groupby_nullif_subquery',
+        'SELECT NULLIF((SELECT max(r.v) FROM t4_r r WHERE r.k = l.k), 205) AS g, count(*) '
+        'FROM t4_l l GROUP BY NULLIF((SELECT max(r.v) FROM t4_r r WHERE r.k = l.k), 205) ORDER BY 1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item06_join_on_nullif_subquery_fallback',
+        'SELECT l.id, r.v FROM t4_l l JOIN t4_r r ON NULLIF((SELECT count(*) FROM t_base b WHERE b.id = l.id), 0) = r.flag ORDER BY l.id, r.v;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -402,6 +509,7 @@ def main():
         test_item03()
         test_item04()
         test_item05()
+        test_item06()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

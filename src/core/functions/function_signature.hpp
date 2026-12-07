@@ -112,6 +112,8 @@ enum class NativeKernelId : uint16_t {
 	kBoolNot,
 	kIsNull,
 	kIsNotNull,
+	kIsFalse,
+	kIsNotFalse,
 	kNullIf,
 	kCoalesce,
 

@@ -292,6 +292,8 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			if (fn.function_name.rfind("__deferred_", 0) == 0)
+				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
 				return Reject("unbound scalar function: " + fn.function_name);
 			for (const auto &ch : fn.children)

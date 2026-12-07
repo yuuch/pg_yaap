@@ -183,6 +183,84 @@ IsNullFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 	});
 }
 
+template <bool Invert>
+void
+IsFalseFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const StepOperand &in_op = program.GetArg(step, 0);
+	const bool in_const = arena.IsConstant(in_op.slot);
+
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
+	{
+		const bool ic_null = arena.ConstantIsNull(in_op.slot);
+		const bool ic_val = !ic_null && ReadBoolRow(arena, in_op, 0);
+		const bool res = Invert ? (ic_null || ic_val) : (!ic_null && !ic_val);
+		EmitBoolConstant(arena, step.out, res, false);
+		return;
+	}
+
+	arena.ClearConstant(step.out.slot);
+	if (!in_const)
+		EnsureMaterializedFlat(arena, in_op);
+
+	const uint16_t count = batch.physical_count;
+	const EvalValidityMask *in_v = in_const ? nullptr : arena.TryValiditySlot(in_op.slot);
+	const bool in_has = !in_const && ColumnHasNulls(in_v, count);
+	EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+	const PhysicalType out_bank = step.out.BankType();
+	uint8_t *op8 = (out_bank == PhysicalType::INT8 || (out_bank != PhysicalType::INT32 && out_bank != PhysicalType::INT64))
+		? arena.EnsureUInt8Slot(step.out.slot) : nullptr;
+	int32_t *op32 = (out_bank == PhysicalType::INT32) ? arena.EnsureInt32Slot(step.out.slot) : nullptr;
+	int64_t *op64 = (out_bank == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
+
+	auto write_res = [&](uint16_t row, bool val) {
+		const uint8_t b = val ? 1u : 0u;
+		if (op8 != nullptr) op8[row] = b;
+		else if (op32 != nullptr) op32[row] = static_cast<int32_t>(b);
+		else op64[row] = static_cast<int64_t>(b);
+	};
+
+	if (in_const)
+	{
+		const bool ic_null = arena.ConstantIsNull(in_op.slot);
+		const bool ic_val = !ic_null && ReadBoolRow(arena, in_op, 0);
+		const bool res = Invert ? (ic_null || ic_val) : (!ic_null && !ic_val);
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
+		{
+			out_v->set_all_valid();
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) { write_res(row, res); });
+		}
+		else
+		{
+			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+				write_res(row, res);
+				out_v->set_valid(row);
+			});
+		}
+		return;
+	}
+
+	if (batch.IsDenseForArithmetic(ctx))
+	{
+		for (uint16_t row = 0; row < count; ++row)
+		{
+			const bool is_null = in_has && in_v->row_is_null(row);
+			const bool bval = !is_null && ReadBoolRow(arena, in_op, row);
+			write_res(row, Invert ? (is_null || bval) : (!is_null && !bval));
+		}
+		out_v->set_all_valid();
+		return;
+	}
+
+	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
+		const bool is_null = in_has && in_v->row_is_null(row);
+		const bool bval = !is_null && ReadBoolRow(arena, in_op, row);
+		write_res(row, Invert ? (is_null || bval) : (!is_null && !bval));
+		out_v->set_valid(row);
+	});
+}
+
 template <typename In, typename Out>
 inline void
 RunDenseBoolAndNoNulls(const In *__restrict lp, const In *__restrict rp, Out *__restrict op, uint16_t count) noexcept
@@ -789,6 +867,8 @@ RegisterControlKernels(FunctionRegistry &reg)
 					   IsNullSelectFn<false>);
 	reg.RegisterKernel(NativeKernelId::kIsNotNull, "ctrl.is_not_null", IsNullFn<true>, kNullAwareProps,
 					   IsNullSelectFn<true>);
+	reg.RegisterKernel(NativeKernelId::kIsFalse, "ctrl.is_false", IsFalseFn<false>, kNullAwareProps);
+	reg.RegisterKernel(NativeKernelId::kIsNotFalse, "ctrl.is_not_false", IsFalseFn<true>, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kNullIf, "ctrl.nullif", NullIfFn, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kCoalesce, "ctrl.coalesce", CoalesceFn, kNullAwareProps);
 	reg.RegisterKernel(NativeKernelId::kCopySlot, "ctrl.copy_slot", CopySlotFn, kStrictProps);
@@ -800,6 +880,8 @@ RegisterControlKernels(FunctionRegistry &reg)
 	reg.RegisterOverload("not", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, NativeKernelId::kBoolNot);
 	reg.RegisterOverload("is_null", {LogicalTypeId::INVALID}, LogicalTypeId::BOOLEAN, NativeKernelId::kIsNull);
 	reg.RegisterOverload("is_not_null", {LogicalTypeId::INVALID}, LogicalTypeId::BOOLEAN, NativeKernelId::kIsNotNull);
+	reg.RegisterOverload("is_false", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, NativeKernelId::kIsFalse);
+	reg.RegisterOverload("is_not_false", {LogicalTypeId::BOOLEAN}, LogicalTypeId::BOOLEAN, NativeKernelId::kIsNotFalse);
 }
 
 }  // namespace yaap::core::kernels

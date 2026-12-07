@@ -729,17 +729,7 @@ BuildDependentJoin(QueryBinder &binder,
 			c->else_expr = MakeTypedBoolConst(true);
 			return c;
 		}
-		const bool is_false = (booltesttype == IS_FALSE);
-		auto cond_copy = cond->Copy();
-		auto c = std::make_unique<yaap::BoundCaseExpression>(yaap::core::LogicalType::Boolean());
-		c->case_checks.push_back(yaap::CaseCheck{
-			MakeNullCheckExpr(false, std::move(cond)),
-			MakeTypedBoolConst(!is_false)});
-		c->case_checks.push_back(yaap::CaseCheck{
-			std::move(cond_copy),
-			MakeTypedBoolConst(!is_false)});
-		c->else_expr = MakeTypedBoolConst(is_false);
-		return c;
+		return MakeBoolIsFalseExpr(booltesttype == IS_NOT_FALSE, std::move(cond));
 	};
 
 	std::unique_ptr<yaap::LogicalOperator> right = std::move(subquery->subquery_plan);
@@ -1067,8 +1057,53 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			bool promoted = false;
-			for (auto &c : static_cast<yaap::BoundFunctionExpression *>(expression.get())->children)
+			auto *fn = static_cast<yaap::BoundFunctionExpression *>(expression.get());
+			for (auto &c : fn->children)
 				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
+
+			if (fn->function_name == "__deferred_distinct_from" && fn->children.size() == 1)
+			{
+				expression = ExpandDistinctExprCase(std::move(fn->children[0]));
+				return true;
+			}
+			if (fn->function_name == "__deferred_nullif" && fn->children.size() == 2)
+			{
+				const uint32_t opfuncid = static_cast<uint32_t>(fn->bound_fn.bind_data.i32);
+				const uint32_t inputcollid = static_cast<uint32_t>(fn->bound_fn.bind_data.i64);
+				const bool reconcile_untyped = (fn->bound_fn.bind_data.flags != 0);
+				expression = ExpandNullIfCase(
+					std::move(fn->children[0]),
+					std::move(fn->children[1]),
+					opfuncid,
+					inputcollid,
+					reconcile_untyped,
+					fn->return_type,
+					binder.GetTypeRegistry());
+				return true;
+			}
+			static constexpr const char kDeferredSaopPrefix[] = "__deferred_saop:";
+			static constexpr size_t kDeferredSaopPrefixLen = sizeof(kDeferredSaopPrefix) - 1;
+			if (fn->function_name.rfind(kDeferredSaopPrefix, 0) == 0 && !fn->children.empty())
+			{
+				const std::string opname = fn->function_name.substr(kDeferredSaopPrefixLen);
+				const bool use_or = (fn->bound_fn.bind_data.flags != 0);
+				const uint32_t opfuncid = static_cast<uint32_t>(fn->bound_fn.bind_data.i32);
+				const uint32_t inputcollid = static_cast<uint32_t>(fn->bound_fn.bind_data.i64);
+				auto lhs = std::move(fn->children[0]);
+				std::vector<std::unique_ptr<yaap::Expression>> elems;
+				elems.reserve(fn->children.size() - 1);
+				for (size_t i = 1; i < fn->children.size(); ++i)
+					elems.push_back(std::move(fn->children[i]));
+				expression = ExpandScalarArrayOp(
+					std::move(lhs),
+					std::move(elems),
+					use_or,
+					opname,
+					opfuncid,
+					inputcollid,
+					binder.GetTypeRegistry());
+				return true;
+			}
 			return promoted;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:

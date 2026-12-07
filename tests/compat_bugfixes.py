@@ -377,7 +377,7 @@ def test_bug2():
     assert_parity(
         'bug2_in_is_false_with_nulls',
         'SELECT d.k FROM repro_d d WHERE (d.k IN (SELECT e.k FROM repro_e e)) IS FALSE ORDER BY d.k NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug2_proj_in_nonull_inner',
