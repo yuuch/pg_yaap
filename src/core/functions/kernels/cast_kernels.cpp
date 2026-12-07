@@ -173,12 +173,15 @@ CheckDecimalFitsBank128(NumericWideInt v)
 							"numeric value out of range for 128-bit decimal");
 }
 
-/* Enforce explicit declared NUMERIC(p, s) precision when attached via typmod. */
+/* Enforce explicit declared NUMERIC(p, s) precision when attached via typmod.
+ * PostgreSQL (apply_typmod_special) permits NaN in NUMERIC(p, s) but rejects
+ * +/-Infinity with "numeric field overflow". */
 inline void
 CheckDecimalTypmodPrecision(NumericWideInt w, bool check_prec, NumericWideInt prec_limit)
 {
-	if (YAAP_UNLIKELY(check_prec && !IsDecimalSpecial(w) &&
-					  (w >= prec_limit || w <= -prec_limit)))
+	if (YAAP_UNLIKELY(check_prec &&
+					  (IsDecimalInfinity(w) ||
+					   (!IsDecimalNaN(w) && (w >= prec_limit || w <= -prec_limit)))))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric field overflow");
 }
 
@@ -1688,7 +1691,11 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		/* PostgreSQL numeric_in reads NaN / Infinity (also "inf") in any case. */
 		DecimalSpecial kind = DecimalSpecial::kNone;
 		if (ParseDecimalSpecial(std::string(ptr, len), kind))
-			return DecimalSpecialValue(kind);
+		{
+			const NumericWideInt sp = DecimalSpecialValue(kind);
+			CheckDecimalTypmodPrecision(sp, check_prec, prec_limit);
+			return sp;
+		}
 		int8_t out_scale = 0;
 		int64_t i64 = 0;
 		NumericWideInt w = WideIntFromInt64(0);

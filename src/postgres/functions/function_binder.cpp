@@ -205,25 +205,13 @@ ResolveNumericBinOpResultType(Oid result_type_oid,
 	}
 }
 
-inline void
-AttachNumericTypmod(std::unique_ptr<yaap::Expression> &expr,
-					uint8_t precision,
-					int8_t scale) noexcept
-{
-	if (expr && expr->type == yaap::ExpressionType::BOUND_CAST)
-	{
-		auto *bc = static_cast<yaap::BoundCastExpression *>(expr.get());
-		if (bc->bound_fn.IsNative())
-			bc->bound_fn.bind_data = KernelBindData::NumericTypmod(precision, scale);
-	}
-}
-
 }  // namespace
 
 std::unique_ptr<yaap::Expression>
 FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 								 const LogicalType &target,
-								 TypeRegistry &reg)
+								 TypeRegistry &reg,
+								 bool enforce_numeric_typmod)
 {
 	if (!child)
 		return nullptr;
@@ -263,7 +251,24 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 		src.scale == target.scale && src.physical_type == target.physical_type &&
 		src.precision == target.precision &&
 		src.IsUnconstrainedDecimal() == target.IsUnconstrainedDecimal())
-		return child;
+	{
+		/* Same-slot DECIMAL expressions (e.g. a + b, SUM, COALESCE, CASE) can hold
+		 * values exceeding 10^p - 1 or +/-Infinity inside the 64/128-bit bank, so
+		 * explicit ::numeric(p, s) casts must still run typmod validation unless
+		 * the child already validated an equal or tighter typmod. */
+		if (!enforce_numeric_typmod)
+			return child;
+		if (child->type == yaap::ExpressionType::BOUND_CAST)
+		{
+			const auto *bc = static_cast<const yaap::BoundCastExpression *>(child.get());
+			if (bc->bound_fn.IsNative())
+			{
+				const uint8_t checked_prec = bc->bound_fn.bind_data.AsNumericTypmodPrecision();
+				if (checked_prec >= 1 && checked_prec <= target.precision)
+					return child;
+			}
+		}
+	}
 
 	if ((src.id == LogicalTypeId::REAL || src.id == LogicalTypeId::DOUBLE) &&
 		target.id == LogicalTypeId::VARCHAR)
@@ -356,6 +361,14 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	if (kid == NativeKernelId::kNone)
 		throw yaap::UnsupportedQueryException(
 			"Unsupported query shape: cast from " + src.ToString() + " to " + target.ToString());
+
+	if (enforce_numeric_typmod &&
+		target.id == LogicalTypeId::DECIMAL &&
+		!target.IsUnconstrainedDecimal() &&
+		target.precision >= 1 && target.precision <= 38)
+	{
+		bind_data = KernelBindData::NumericTypmod(target.precision, target.scale);
+	}
 
 	BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
 		kid, "cast", {src}, target, bind_data);
@@ -1091,10 +1104,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 						(static_cast<Oid>(func_oid) == F_NUMERIC_INT8) ? 38 : 18, 0);
 					dec_t.flags |= yaap::core::kFlagUnconstrainedDecimal;
 				}
-				auto cast_expr = MakeExplicitCast(std::move(children[0]), dec_t, reg);
-				if (result_typmod >= VARHDRSZ)
-					AttachNumericTypmod(cast_expr, dec_t.precision, dec_t.scale);
-				return cast_expr;
+				return MakeExplicitCast(
+					std::move(children[0]), dec_t, reg, result_typmod >= VARHDRSZ);
 			}
 			break;
 		case F_INT4_INT2:
@@ -1135,10 +1146,11 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			{
 				const LogicalType target =
 					TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type;
-				auto cast_expr = MakeExplicitCast(std::move(children[0]), target, reg);
-				if (target.id == LogicalTypeId::DECIMAL && result_typmod >= VARHDRSZ)
-					AttachNumericTypmod(cast_expr, target.precision, target.scale);
-				return cast_expr;
+				return MakeExplicitCast(
+					std::move(children[0]),
+					target,
+					reg,
+					target.id == LogicalTypeId::DECIMAL && result_typmod >= VARHDRSZ);
 			}
 			break;
 		case F_NUMERIC_NUMERIC_INT4:
@@ -1148,6 +1160,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				uint8_t p = 0;
 				int8_t s = 0;
 				if (TryExtractConstInt64(children[1].get(), tm) &&
+					tm >= VARHDRSZ &&
 					TypeBinder::ExtractNumericPrecScale(static_cast<int32_t>(tm), p, s))
 				{
 					/*
@@ -1179,9 +1192,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 							}
 						}
 					}
-					auto cast_expr = MakeExplicitCast(std::move(src_expr), LogicalType::Decimal(p, s), reg);
-					AttachNumericTypmod(cast_expr, p, s);
-					return cast_expr;
+					return MakeExplicitCast(std::move(src_expr), LogicalType::Decimal(p, s), reg, true);
 				}
 			}
 			break;
@@ -1259,10 +1270,11 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 		  src.IsFloatingPoint() || src.id == LogicalTypeId::DECIMAL) &&
 		 dst.id == LogicalTypeId::VARCHAR))
 	{
-		auto cast_expr = MakeExplicitCast(std::move(child), dst, reg);
-		if (dst.id == LogicalTypeId::DECIMAL && dst_typmod >= VARHDRSZ)
-			AttachNumericTypmod(cast_expr, dst.precision, dst.scale);
-		return cast_expr;
+		return MakeExplicitCast(
+			std::move(child),
+			dst,
+			reg,
+			dst.id == LogicalTypeId::DECIMAL && dst_typmod >= VARHDRSZ);
 	}
 	if (dst_type_oid == TEXTOID ||
 		((dst_type_oid == VARCHAROID || dst_type_oid == BPCHAROID) && dst_typmod < VARHDRSZ))
