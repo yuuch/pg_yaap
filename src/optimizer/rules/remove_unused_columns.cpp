@@ -288,6 +288,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             CollectOrderBindings(window.orders, child_required);
             for (const auto &wexpr : window.window_exprs) {
                 CollectExpressionListBindings(wexpr.args, child_required);
+                CollectExpressionBindings(wexpr.filter_expr.get(), child_required);
             }
             PruneRequiredColumns(*op.children[0], child_required, false);
             return;

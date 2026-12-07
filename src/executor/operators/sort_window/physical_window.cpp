@@ -904,6 +904,17 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	const bool is_decimal_sum = is_numeric_out &&
 								(wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
 
+	auto row_passes_filter = [&](const uint8_t *row) noexcept -> bool {
+		if (wf.filter_col_idx == UINT16_MAX)
+			return true;
+		if (TupleDataLayoutColumnIsNull(layout, row, wf.filter_col_idx))
+			return false;
+		const TdcColumnDesc &fc = layout->columns[wf.filter_col_idx];
+		uint8_t b = 0;
+		std::memcpy(&b, row + fc.offset, sizeof(b));
+		return b != 0;
+	};
+
 	auto eval_range = [&](size_t f_start, size_t f_end, size_t dst_idx) {
 		if (f_start > f_end || f_start >= run_end)
 		{
@@ -921,13 +932,18 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (wf.kind == WindowFuncKind::COUNT)
 		{
 			int64_t cnt = 0;
-			if (wf.arg_col_idx == UINT16_MAX)
+			if (wf.arg_col_idx == UINT16_MAX && wf.filter_col_idx == UINT16_MAX)
 				cnt = static_cast<int64_t>(f_end - f_start + 1);
 			else
 			{
 				for (size_t k = f_start; k <= f_end; ++k)
-					if (!TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+				{
+					if (!row_passes_filter(rows[k].row))
+						continue;
+					if (wf.arg_col_idx == UINT16_MAX ||
+						!TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
 						++cnt;
+				}
 			}
 			out.int64_vals[dst_idx] = cnt;
 			out.nulls[dst_idx] = 0;
@@ -939,6 +955,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			size_t best_idx = f_start;
 			for (size_t k = f_start; k <= f_end; ++k)
 			{
+				if (!row_passes_filter(rows[k].row))
+					continue;
 				if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
 					continue;
 				if (!found)
@@ -972,6 +990,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			int64_t cnt = 0;
 			for (size_t k = f_start; k <= f_end; ++k)
 			{
+				if (!row_passes_filter(rows[k].row))
+					continue;
 				bool is_null = false;
 				const double v = ReadRowAsDouble(layout, wf.arg_col_idx, rows[k], is_null);
 				if (is_null)
@@ -1006,6 +1026,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			DecimalFrameSum special;
 			for (size_t k = f_start; k <= f_end; ++k)
 			{
+				if (!row_passes_filter(rows[k].row))
+					continue;
 				bool is_null = false;
 				const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 				if (is_null)
@@ -1041,6 +1063,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		int64_t cnt = 0;
 		for (size_t k = f_start; k <= f_end; ++k)
 		{
+			if (!row_passes_filter(rows[k].row))
+				continue;
 			bool is_null = false;
 			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
 			if (is_null)
@@ -1102,6 +1126,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		bool has_best_str = false;
 
 		auto fold_one = [&](size_t k) {
+			if (!row_passes_filter(rows[k].row))
+				return;
 			if (wf.kind == WindowFuncKind::COUNT)
 			{
 				if (wf.arg_col_idx == UINT16_MAX ||

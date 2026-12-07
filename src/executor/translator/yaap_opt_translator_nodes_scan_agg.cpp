@@ -2387,6 +2387,8 @@ TranslateWindowNode(const PhysicalWindow &window,
 	{
 		for (Expression *a : wexpr.args)
 			CollectReferencedColumns(a, child_required);
+		if (wexpr.filter_expr != nullptr)
+			CollectReferencedColumns(wexpr.filter_expr, child_required);
 	}
 
 	OptimizerNodeTranslation child;
@@ -2514,6 +2516,7 @@ TranslateWindowNode(const PhysicalWindow &window,
 		desc.kind = kind;
 		desc.arg_col_idx = UINT16_MAX;
 		desc.default_col_idx = UINT16_MAX;
+		desc.filter_col_idx = UINT16_MAX;
 		desc.lag_offset = 1;
 		if (w < window.window_exprs.size())
 		{
@@ -2557,6 +2560,11 @@ TranslateWindowNode(const PhysicalWindow &window,
 				{
 					return false;
 				}
+			}
+			if (we.filter_expr != nullptr)
+			{
+				if (!ensure_expr_in_layout(we.filter_expr, desc.filter_col_idx))
+					return false;
 			}
 		}
 		else

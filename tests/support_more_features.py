@@ -501,6 +501,107 @@ def test_item06():
     )
 
 
+def test_item07():
+    # Basic FILTER (WHERE ...) across running prefix, full partition, and distinct filters on same winref
+    assert_parity(
+        'item07_two_filters_same_winref',
+        'SELECT id, '
+        'SUM(val) FILTER (WHERE flag) OVER (ORDER BY id) AS sum_t, '
+        'SUM(val) FILTER (WHERE NOT flag) OVER (ORDER BY id) AS sum_f, '
+        'SUM(val) OVER (ORDER BY id) AS sum_all '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item07_count_star_and_col_partition_sliding',
+        'SELECT id, grp, '
+        'COUNT(*) FILTER (WHERE val >= 200) OVER (PARTITION BY grp) AS cnt_star, '
+        'COUNT(val) FILTER (WHERE flag IS TRUE) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS cnt_win, '
+        'MIN(s) FILTER (WHERE flag) OVER (PARTITION BY grp ORDER BY id) AS min_s, '
+        'MAX(s) FILTER (WHERE NOT flag) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS max_s '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # All filtered out: COUNT returns 0, SUM/AVG/MIN/MAX return NULL (both fast paths and sliding frame)
+    assert_parity(
+        'item07_all_filtered_out',
+        'SELECT id, '
+        'COUNT(*) FILTER (WHERE false) OVER () AS c_full, '
+        'COUNT(*) FILTER (WHERE false) OVER (ORDER BY id) AS c_run, '
+        'COUNT(*) FILTER (WHERE false) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c_slide, '
+        'SUM(val) FILTER (WHERE false) OVER (ORDER BY id) AS s_run, '
+        'AVG(flt) FILTER (WHERE false) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a_slide, '
+        'MIN(val) FILTER (WHERE false) OVER () AS min_full, '
+        'MAX(s) FILTER (WHERE false) OVER () AS max_full '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # NULL boolean predicate column excludes NULL rows
+    assert_parity(
+        'item07_nullable_filter_predicate_and_floats',
+        'SELECT id, '
+        'SUM(flt) FILTER (WHERE flag) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS f_full, '
+        'AVG(flt) FILTER (WHERE flag IS FALSE) OVER (ORDER BY id) AS f_avg, '
+        'MIN(flt) FILTER (WHERE id <> 4) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS f_min_no_nan '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # DECIMAL specials excluded by FILTER must NOT taint SUM/AVG
+    assert_numeric_parity(
+        'item07_decimal_special_excluded_by_filter',
+        "SELECT id, "
+        "SUM(n) FILTER (WHERE keep) OVER (ORDER BY id) AS run_sum, "
+        "AVG(n) FILTER (WHERE keep) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_avg, "
+        "SUM(n) FILTER (WHERE NOT keep) OVER () AS special_sum "
+        "FROM (VALUES "
+        "(1, 10.50::numeric, true), "
+        "(2, 'NaN'::numeric, false), "
+        "(3, 20.25::numeric, true), "
+        "(4, 'Infinity'::numeric, false)) v(id, n, keep) ORDER BY id;",
+        expect_yaap=True,
+    )
+    # Subquery inside FILTER (WHERE ...)
+    assert_parity(
+        'item07_subquery_inside_filter',
+        'SELECT l.id, '
+        'SUM(l.val) FILTER (WHERE l.val > (SELECT avg(b.val) FROM t_base b)) OVER (ORDER BY l.id), '
+        'COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM t4_r r WHERE r.k = l.grp * 10 AND r.flag = 1)) OVER () '
+        'FROM t_base l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    # Peer-group RANGE running prefix with FILTER
+    assert_parity(
+        'item07_range_running_peer_ties_with_filter',
+        'SELECT id, grp, '
+        'SUM(val) FILTER (WHERE id <> 2) OVER (ORDER BY grp), '
+        'COUNT(*) FILTER (WHERE flag IS NOT FALSE) OVER (ORDER BY grp) '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Regression for stacked LOGICAL_WINDOW rewrite over VALUES (2 and 3 windows)
+    assert_numeric_parity(
+        'item07_stacked_windows_over_values',
+        'SELECT id, '
+        'SUM(v) OVER (ORDER BY id) AS s_run, '
+        'AVG(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a_slide, '
+        'SUM(v) OVER () AS s_full '
+        'FROM (VALUES (1, 10), (2, 20), (3, 30)) t(id, v) ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Reject volatile/unsupported FILTER cleanly back to PG, and preserve PG error on non-aggregate FILTER
+    assert_error(
+        'item07_row_number_filter_pg_error',
+        'SELECT id, ROW_NUMBER() FILTER (WHERE flag) OVER (ORDER BY id) FROM t_base ORDER BY id;',
+        'FILTER is not implemented',
+        expect_yaap=None,
+    )
+    assert_parity(
+        'item07_volatile_filter_fallback',
+        'SELECT id, COUNT(*) FILTER (WHERE val + (random() * 0)::int >= 200) OVER () FROM t_base ORDER BY id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -510,6 +611,7 @@ def main():
         test_item04()
         test_item05()
         test_item06()
+        test_item07()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

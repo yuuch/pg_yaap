@@ -331,6 +331,12 @@ void CollectSubtreeReferencedTables(LogicalOperator* op, std::set<size_t>& out) 
             for (auto& entry : window->orders) {
                 CollectReferencedTables(entry.expression.get(), out);
             }
+            for (auto& we : window->window_exprs) {
+                for (auto& a : we.args) {
+                    CollectReferencedTables(a.get(), out);
+                }
+                CollectReferencedTables(we.filter_expr.get(), out);
+            }
             break;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -1044,6 +1050,12 @@ bool DecorrelateDependentJoin::SubtreeHasCorrelatedReferences(
                     return true;
                 }
             }
+            for (const auto& we : window->window_exprs) {
+                if (!ExpressionsReferenceOnlyAllowedTables(we.args, allowed_tables) ||
+                    !ExpressionReferencesAllowedTables(we.filter_expr.get(), allowed_tables)) {
+                    return true;
+                }
+            }
             break;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -1353,7 +1365,8 @@ bool DecorrelateDependentJoin::PushDownWindow(
         }
     }
     for (const auto& we : window->window_exprs) {
-        if (!ExpressionsReferenceOnlyAllowedTables(we.args, allowed_tables)) {
+        if (!ExpressionsReferenceOnlyAllowedTables(we.args, allowed_tables) ||
+            !ExpressionReferencesAllowedTables(we.filter_expr.get(), allowed_tables)) {
             return false;
         }
     }
@@ -1820,6 +1833,7 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
             for (auto& o : win->orders) wrap_expr(wrap_expr, o.expression);
             for (auto& w : win->window_exprs) {
                 for (auto& a : w.args) wrap_expr(wrap_expr, a);
+                if (w.filter_expr) wrap_expr(wrap_expr, w.filter_expr);
             }
             break;
         }

@@ -292,6 +292,8 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			if (fn.winref != 0)
+				return Reject("unresolved window function expression: " + fn.function_name);
 			if (fn.function_name.rfind("__deferred_", 0) == 0)
 				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
@@ -805,6 +807,22 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				for (const yaap::Expression *a : we.args)
 				{
 					auto r = ValidateExpression(a);
+					if (!r.supported) return r;
+				}
+				if (we.filter_expr != nullptr)
+				{
+					if (we.kind != yaap::WindowFunctionKind::SUM &&
+						we.kind != yaap::WindowFunctionKind::COUNT &&
+						we.kind != yaap::WindowFunctionKind::COUNT_STAR &&
+						we.kind != yaap::WindowFunctionKind::AVG &&
+						we.kind != yaap::WindowFunctionKind::MIN &&
+						we.kind != yaap::WindowFunctionKind::MAX)
+					{
+						return Reject("FILTER clause is only supported on aggregate window functions");
+					}
+					if (we.filter_expr->return_type.id != LogicalTypeId::BOOLEAN)
+						return Reject("window FILTER expression must be boolean");
+					auto r = ValidateExpression(we.filter_expr);
 					if (!r.supported) return r;
 				}
 			}

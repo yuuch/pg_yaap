@@ -215,6 +215,7 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             }
             for (auto& wexpr : win->window_exprs) {
                 rewrite_vec(wexpr.args);
+                RewriteBindingsInExpr(wexpr.filter_expr.get(), map);
             }
             break;
         }
@@ -345,6 +346,7 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             }
             for (const auto& wexpr : win->window_exprs) {
                 collect_vec(wexpr.args);
+                CollectBindingsInExpr(wexpr.filter_expr.get(), out);
             }
             break;
         }

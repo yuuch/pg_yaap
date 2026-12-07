@@ -216,6 +216,8 @@ BoundFunctionExpression::Copy() const
 	copy->children.reserve(children.size());
 	for (const auto &ch : children)
 		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	if (filter_expr)
+		copy->filter_expr = filter_expr->Copy();
 	return copy;
 }
 
@@ -230,6 +232,10 @@ BoundFunctionExpression::Equals(const Expression &other) const
 		!return_type.ExactEquals(o.return_type) ||
 		!BoundFunctionsEqual(bound_fn, o.bound_fn) ||
 		children.size() != o.children.size())
+		return false;
+	if ((filter_expr == nullptr) != (o.filter_expr == nullptr))
+		return false;
+	if (filter_expr && !filter_expr->Equals(*o.filter_expr))
 		return false;
 	for (size_t i = 0; i < children.size(); ++i)
 	{
@@ -253,6 +259,7 @@ BoundFunctionExpression::Hash() const
 	HashMix(h, static_cast<uint64_t>(children.size()));
 	for (const auto &ch : children)
 		HashMix(h, ch ? ch->Hash() : 0ULL);
+	HashMix(h, filter_expr ? filter_expr->Hash() : 0ULL);
 	return h;
 }
 

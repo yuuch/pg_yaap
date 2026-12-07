@@ -152,6 +152,8 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			{
 				for (const yaap::Expression *e : we.args)
 					CollectExprPlanDeps(e, bundle);
+				if (we.filter_expr != nullptr)
+					CollectExprPlanDeps(we.filter_expr, bundle);
 			}
 			for (const yaap::Expression *e : win.partitions)
 				CollectExprPlanDeps(e, bundle);

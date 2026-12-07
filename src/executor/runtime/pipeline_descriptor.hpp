@@ -732,7 +732,8 @@ struct WindowFuncDesc {
 	/* Collation ordering MIN/MAX over a string argument (InvalidOid: bytewise).
 	 * Partition rows are compared with it, like ORDER BY does for sort keys. */
 	Oid                  arg_collation_oid;
-	uint32_t             _pad1;
+	uint16_t             filter_col_idx;  /* index in input TupleDataLayout for FILTER (WHERE ...); UINT16_MAX if none */
+	uint16_t             _pad1;
 };
 
 struct WindowOpBody {

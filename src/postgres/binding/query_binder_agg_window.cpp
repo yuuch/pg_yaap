@@ -1432,12 +1432,34 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			}
 			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
 			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
+			if (window_func->aggfilter != nullptr)
+			{
+				if (kind != yaap::WindowFunctionKind::SUM &&
+					kind != yaap::WindowFunctionKind::COUNT &&
+					kind != yaap::WindowFunctionKind::COUNT_STAR &&
+					kind != yaap::WindowFunctionKind::AVG &&
+					kind != yaap::WindowFunctionKind::MIN &&
+					kind != yaap::WindowFunctionKind::MAX)
+				{
+					throw yaap::UnsupportedQueryException(
+						"Unsupported query shape: window function with FILTER clause: " + function_name);
+				}
+				auto filter_expr = BindExpression(reinterpret_cast<::Node *>(window_func->aggfilter));
+				if (!filter_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				wnode.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
+				PromoteScalarSubqueryExpression(filter_expr, input, *this);
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				wnode.filter_expr = std::move(filter_expr);
+			}
 
 			bool duplicate = false;
 			for (const auto &existing : window->window_exprs)
 			{
 				if (existing.function_name == wnode.function_name &&
-					existing.args.size() == wnode.args.size())
+					existing.args.size() == wnode.args.size() &&
+					(existing.filter_expr == nullptr) == (wnode.filter_expr == nullptr))
 				{
 					bool all_same = true;
 					for (size_t a = 0; a < existing.args.size(); ++a)
@@ -1448,6 +1470,12 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 							all_same = false;
 							break;
 						}
+					}
+					if (all_same && existing.filter_expr != nullptr && wnode.filter_expr != nullptr)
+					{
+						if (ExpressionSemanticKey(existing.filter_expr.get()) !=
+							ExpressionSemanticKey(wnode.filter_expr.get()))
+							all_same = false;
 					}
 					if (all_same) { duplicate = true; break; }
 				}

@@ -211,6 +211,8 @@ struct WindowExprNode {
 	std::string output_name;
 	std::string semantic_key;
 	std::vector<std::unique_ptr<Expression>> args;
+	std::unique_ptr<Expression> filter_expr;
+	std::string raw_filter_key;
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
 	WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;

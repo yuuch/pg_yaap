@@ -1620,14 +1620,25 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const yaap::WindowFunctionKind kind = FunctionBinder::ClassifyWindow(fname);
 		if (!IsExecutorSupportedWindowKind(kind))
 			throw yaap::UnsupportedQueryException("Unsupported window function: " + fname);
-		/*
-		 * The window operator has no notion of a FILTER clause: binding the
-		 * call anyway computed the aggregate over every row of the frame
-		 * (sum(x) FILTER (WHERE ok) OVER () returned the unfiltered sum).
-		 */
-		if (window->aggfilter != nullptr)
+		if (window->aggfilter != nullptr &&
+			kind != yaap::WindowFunctionKind::SUM &&
+			kind != yaap::WindowFunctionKind::COUNT &&
+			kind != yaap::WindowFunctionKind::COUNT_STAR &&
+			kind != yaap::WindowFunctionKind::AVG &&
+			kind != yaap::WindowFunctionKind::MIN &&
+			kind != yaap::WindowFunctionKind::MAX)
+		{
 			throw yaap::UnsupportedQueryException(
 				"Unsupported query shape: window function with FILTER clause: " + fname);
+		}
+
+		std::unique_ptr<yaap::Expression> filter_expr;
+		if (window->aggfilter != nullptr)
+		{
+			filter_expr = BindExpression(reinterpret_cast<::Node *>(window->aggfilter));
+			if (!filter_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
+		}
 
 		const LogicalType base_ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(window->wintype),
@@ -1654,6 +1665,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(placeholder), ret_lt);
 		fn->winref = window->winref;
 		fn->children = std::move(children);
+		fn->filter_expr = std::move(filter_expr);
 		return fn;
 	}
 

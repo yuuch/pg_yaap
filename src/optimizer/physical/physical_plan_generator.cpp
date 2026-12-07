@@ -635,9 +635,23 @@ void FinalizeAggregateCanonicalization(PhysicalOperator& op) {
 			if (window.children.size() == 1 && window.children[0] != nullptr) {
 				CanonicalizeAggregateRefs(op, window.partitions, {window.children[0].get()});
 				CanonicalizeAggregateRefs(op, window.orders, {window.children[0].get()});
+				for (auto& pw : window.window_exprs) {
+					CanonicalizeAggregateRefs(op, pw.args, {window.children[0].get()});
+					if (pw.filter_expr != nullptr) {
+						std::vector<Expression*> fvec{pw.filter_expr};
+						CanonicalizeAggregateRefs(op, fvec, {window.children[0].get()});
+						pw.filter_expr = fvec[0];
+					}
+				}
 			}
 			VerifyNoBoundAggregateExpressions(window.partitions, "PhysicalWindow.partitions");
 			VerifyNoBoundAggregateExpressions(window.orders, "PhysicalWindow.orders");
+			for (const auto& pw : window.window_exprs) {
+				VerifyNoBoundAggregateExpressions(pw.args, "PhysicalWindow.window_exprs.args");
+				if (pw.filter_expr != nullptr) {
+					VerifyNoBoundAggregateExpressions(std::vector<Expression*>{pw.filter_expr}, "PhysicalWindow.window_exprs.filter_expr");
+				}
+			}
 			return;
 		}
 		case PhysicalOperatorType::HASH_JOIN: {
@@ -976,6 +990,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         pw.return_type = wexpr.return_type;
         pw.output_name = wexpr.output_name;
         pw.args = BorrowExpressions(wexpr.args);
+        pw.filter_expr = wexpr.filter_expr.get();
         pw.frame_mode = wexpr.frame_mode;
         pw.frame_start = wexpr.frame_start;
         pw.frame_end = wexpr.frame_end;
@@ -1000,6 +1015,11 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         CanonicalizeAggregateRefs(*window, window->orders, {child.get()});
         for (auto& pw : window->window_exprs) {
             CanonicalizeAggregateRefs(*window, pw.args, {child.get()});
+            if (pw.filter_expr != nullptr) {
+                std::vector<Expression*> fvec{pw.filter_expr};
+                CanonicalizeAggregateRefs(*window, fvec, {child.get()});
+                pw.filter_expr = fvec[0];
+            }
         }
     }
     for (size_t idx = 0; idx < op.function_names.size(); ++idx) {

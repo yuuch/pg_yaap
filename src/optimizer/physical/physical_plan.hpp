@@ -177,6 +177,7 @@ struct PhysicalWindowExpr {
     core::LogicalType return_type = core::LogicalType::Invalid();
     std::string output_name;
     std::vector<Expression*> args;
+    Expression* filter_expr = nullptr;
     WindowFrameMode frame_mode = WindowFrameMode::RANGE;
     WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
     WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;

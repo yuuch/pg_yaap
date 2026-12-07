@@ -192,6 +192,7 @@ public:
 	core::BoundFunction bound_fn{};
 	uint32_t winref = 0;  /* Non-zero when originating from a window expression reference */
 	std::vector<std::unique_ptr<Expression>> children;
+	std::unique_ptr<Expression> filter_expr; /* Optional FILTER (WHERE ...) on window calls */
 
 	explicit BoundFunctionExpression(std::string function_name)
 		: Expression(ExpressionType::BOUND_FUNCTION),
