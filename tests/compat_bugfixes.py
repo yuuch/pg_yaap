@@ -1437,6 +1437,51 @@ INSERT INTO w11_r VALUES
     )
 
 
+def test_bug26():
+    # Uncorrelated zero-row scalar subqueries without guaranteed single row must fall back to PG
+    # and preserve all outer rows with NULL.
+    assert_parity(
+        'bug26_uncorr_scalar_zero_row_proj',
+        'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 999) AS val FROM w11_l l ORDER BY l.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug26_uncorr_scalar_zero_row_coalesce',
+        'SELECT l.id, COALESCE((SELECT r.v FROM w11_r r WHERE r.k = 999), -1) AS val FROM w11_l l ORDER BY l.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug26_uncorr_scalar_zero_row_where_is_null',
+        'SELECT l.id FROM w11_l l WHERE (SELECT r.v FROM w11_r r WHERE r.k = 999) IS NULL ORDER BY l.id;',
+        expect_yaap=False,
+    )
+    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error.
+    assert_error(
+        'bug26_uncorr_scalar_multirow_proj_error',
+        'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 1) AS val FROM w11_l l ORDER BY l.id;',
+        'more than one row',
+        expect_yaap=False,
+    )
+    assert_error(
+        'bug26_uncorr_scalar_multirow_where_eq_error',
+        'SELECT l.id FROM w11_l l WHERE l.v * 10 = (SELECT r.v FROM w11_r r WHERE r.k = 1) ORDER BY l.id;',
+        'more than one row',
+        expect_yaap=False,
+    )
+    # Guaranteed <=1-row uncorrelated scalar subqueries (LIMIT 1 / HAVING) may produce 0 rows
+    # and MUST preserve outer rows via LEFT JOIN_SINGLE on YAAP.
+    assert_parity(
+        'bug26_uncorr_scalar_limit1_zero_row_left_single',
+        'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 999 LIMIT 1) AS val FROM w11_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug26_uncorr_scalar_having_zero_row_left_single',
+        'SELECT l.id, (SELECT SUM(r.v) FROM w11_r r HAVING SUM(r.v) < 0) AS val FROM w11_l l ORDER BY l.id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1465,6 +1510,7 @@ def main():
         test_bug23()
         test_bug24()
         test_bug25()
+        test_bug26()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

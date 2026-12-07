@@ -110,10 +110,8 @@ IsScalarPhysicalNode(const PhysicalOperator *op)
 	{
 		return IsScalarPhysicalNode(op->children[1].get());
 	}
-	if ((op->type == PhysicalOperatorType::FILTER ||
-		 op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY ||
-		 op->type == PhysicalOperatorType::LIMIT) &&
+	if ((op->type == PhysicalOperatorType::PROJECTION ||
+		 op->type == PhysicalOperatorType::ORDER_BY) &&
 		op->children.size() == 1 && op->children[0] != nullptr)
 	{
 		return IsScalarPhysicalNode(op->children[0].get());
@@ -278,8 +276,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
 	 * no matter how many conditions are attached to the join. */
 	const bool left_outer_single =
-		scalar_delim_join &&
-		!join.correlated_columns.empty() &&
+		single_join &&
 		!IsScalarPhysicalNode(join.children[1].get());
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
@@ -476,7 +473,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		return false;
 	const size_t left_rows = join.children[0]->estimated_cardinality;
 	const size_t right_rows = join.children[1]->estimated_cardinality;
-	const bool build_left = join.build_left;
+	const bool build_left = left_outer_single ? false : join.build_left;
 	/* `swap_sides` makes the logical left input the hash build side. The
 	 * executor normally emits SEMI/ANTI matches from the probe side. When the
 	 * preserved output side is also the smaller build side, use a bitmap-backed

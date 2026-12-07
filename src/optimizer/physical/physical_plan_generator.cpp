@@ -673,10 +673,8 @@ bool IsScalarPhysicalNode(const PhysicalOperator* op) {
 	if (op->type == PhysicalOperatorType::MATERIALIZED_CTE && op->children.size() == 2) {
 		return IsScalarPhysicalNode(op->children[1].get());
 	}
-	if ((op->type == PhysicalOperatorType::FILTER ||
-		 op->type == PhysicalOperatorType::PROJECTION ||
-		 op->type == PhysicalOperatorType::ORDER_BY ||
-		 op->type == PhysicalOperatorType::LIMIT) &&
+	if ((op->type == PhysicalOperatorType::PROJECTION ||
+		 op->type == PhysicalOperatorType::ORDER_BY) &&
 		op->children.size() == 1) {
 		return IsScalarPhysicalNode(op->children[0].get());
 	}

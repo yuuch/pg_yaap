@@ -931,8 +931,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				if (!has_equi_key)
 					return Reject("outer hash join requires at least one equi-join key");
 			}
-			else if (j.join_type == yaap::JOIN_SINGLE &&
-					 (j.delim_join || !j.correlated_columns.empty()))
+			else if (j.join_type == yaap::JOIN_SINGLE)
 			{
 				if (!IsSingleJoinBuildUnique(j, left_tables, right_tables))
 					return Reject("scalar subquery join without guaranteed single-row build cardinality is not supported");
