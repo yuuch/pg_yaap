@@ -1680,10 +1680,6 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.cols = std::move(parent_facing_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_offset = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
@@ -1803,10 +1799,6 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	out.cols = BuildParentFacingOutputCols(output_cols, required_output_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_offset = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	return true;
 }

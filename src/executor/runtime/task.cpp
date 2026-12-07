@@ -185,7 +185,29 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
+		{
+			if (op->type() == PhysicalOperatorType::LIMIT &&
+				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
+			{
+				bool has_stateful_downstream = false;
+				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
+				{
+					const PhysicalOperator *down = pipeline.ops[k];
+					const PhysicalOperatorType dtype = down->type();
+					if (down->HasFinalExecute() ||
+						dtype == PhysicalOperatorType::HASH_JOIN_PROBE ||
+						dtype == PhysicalOperatorType::HASH_JOIN ||
+						dtype == PhysicalOperatorType::CROSS_PRODUCT)
+					{
+						has_stateful_downstream = true;
+						break;
+					}
+				}
+				if (!has_stateful_downstream)
+					*out_sink_saturated = true;
+			}
 			return DrainResult::FINISHED;
+		}
 		if (ores == OperatorResultType::NEED_MORE_INPUT)
 			return DrainResult::NEED_MORE_INPUT;
 		return DrainOperatorSuffix(ctx,
@@ -210,7 +232,29 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
+		{
+			if (op->type() == PhysicalOperatorType::LIMIT &&
+				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
+			{
+				bool has_stateful_downstream = false;
+				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
+				{
+					const PhysicalOperator *down = pipeline.ops[k];
+					const PhysicalOperatorType dtype = down->type();
+					if (down->HasFinalExecute() ||
+						dtype == PhysicalOperatorType::HASH_JOIN_PROBE ||
+						dtype == PhysicalOperatorType::HASH_JOIN ||
+						dtype == PhysicalOperatorType::CROSS_PRODUCT)
+					{
+						has_stateful_downstream = true;
+						break;
+					}
+				}
+				if (!has_stateful_downstream)
+					*out_sink_saturated = true;
+			}
 			return DrainResult::FINISHED;
+		}
 		if (ores == OperatorResultType::NEED_MORE_INPUT)
 			return DrainResult::NEED_MORE_INPUT;
 
@@ -280,6 +324,18 @@ PipelineRunTask::Execute()
 		}
 	};
 
+	auto is_sink_saturated = [&]() -> bool {
+		if (rt.control != nullptr && DsaPointerIsValid(rt.control->event_states_root))
+		{
+			auto *events = static_cast<EventShmState *>(
+				dsa_get_address(ctx.dsa, rt.control->event_states_root));
+			if (event_id_ < rt.control->event_count &&
+				pg_atomic_read_u32(&events[event_id_].sink_saturated) != 0)
+				return true;
+		}
+		return false;
+	};
+
 	if (sub_kind_ == RunSubKind::OP_DRAIN)
 	{
 		Assert(stage_op_ < pipeline_->ops.size());
@@ -321,6 +377,10 @@ PipelineRunTask::Execute()
 				pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
 				return finish_drain();
 			CHECK_FOR_INTERRUPTS();
+			if (rt.poll_leader_hook != nullptr)
+				rt.poll_leader_hook(rt.poll_leader_arg);
+			if (is_sink_saturated())
+				return finish_drain();
 
 			if (run.source_exhausted)
 			{
@@ -409,6 +469,10 @@ PipelineRunTask::Execute()
 			return finish_run();
 		}
 		CHECK_FOR_INTERRUPTS();
+		if (rt.poll_leader_hook != nullptr)
+			rt.poll_leader_hook(rt.poll_leader_arg);
+		if (is_sink_saturated())
+			return finish_run();
 
 		if (run.source_exhausted)
 		{

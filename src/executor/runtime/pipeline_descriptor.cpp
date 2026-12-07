@@ -21,6 +21,7 @@ extern "C" {
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
+#include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
 #include "operators/join/physical_hash_join.hpp"
 #include "operators/join/physical_hash_join_probe.hpp"
@@ -198,6 +199,9 @@ EmitOrder(const PhysicalOrder &op, OpDescriptor &out, dsa_area *dsa)
 	out.body.order.key_layout = op.key_layout_dp();
 	out.body.order.payload_layout = op.payload_layout_dp();
 	out.body.order.shared_payload = op.shared_payload_dp();
+	out.body.order.limit_count = op.limit_count();
+	out.body.order.limit_offset = op.limit_offset();
+	out.body.order.limit_with_ties = op.limit_with_ties();
 	out.body.order._pad0 = 0;
 	out.body.order.max_rows = op.max_rows();
 }
@@ -241,12 +245,7 @@ EmitOutput(const OutputSink &op, OpDescriptor &out)
 	out.n_children = 0;
 	out.body.output.input_schema = op.input_schema_dp();
 	out.body.output.layout = op.layout_dp();
-	out.body.output.sort_keys = op.final_sort_keys_dp();
-	out.body.output.n_sort_keys = op.n_final_sort_keys();
 	out.body.output.shared_payload = op.shared_payload_dp();
-	out.body.output.tdc_max_rows = op.tdc_max_rows();
-	out.body.output._pad0 = 0;
-	out.body.output.max_emit_rows = op.max_emit_rows();
 }
 
 static void
@@ -256,6 +255,16 @@ EmitFilter(const PhysicalFilter &op, OpDescriptor &out, dsa_area *dsa)
 	out.n_children = 0;
 	out.body.filter.input_schema = op.input_schema_dp();
 	out.body.filter.program = SerializeExprProgram(op.program(), dsa);
+}
+
+static void
+EmitLimit(const PhysicalLimit &op, OpDescriptor &out)
+{
+	out.kind = OpKind::LIMIT;
+	out.n_children = 0;
+	out.body.limit.shared_payload = op.shared_payload_dp();
+	out.body.limit.limit_count = op.limit_count();
+	out.body.limit.limit_offset = op.limit_offset();
 }
 
 static void
@@ -403,7 +412,10 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					op.body.order.payload_layout,
 					op.body.order.shared_payload,
 					op.body.order.max_rows,
-					const_cast<OpDescriptor *>(&op));
+					const_cast<OpDescriptor *>(&op),
+					op.body.order.limit_count,
+					op.body.order.limit_offset,
+					op.body.order.limit_with_ties);
 
 			case OpKind::TOP_N:
 				return std::make_unique<PhysicalTopN>(
@@ -432,11 +444,7 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				return std::make_unique<OutputSink>(
 				op.body.output.input_schema,
 				op.body.output.layout,
-				op.body.output.sort_keys,
-				op.body.output.n_sort_keys,
 				op.body.output.shared_payload,
-				op.body.output.tdc_max_rows,
-				op.body.output.max_emit_rows,
 				const_cast<OpDescriptor *>(&op));
 
 		case OpKind::FILTER:
@@ -444,6 +452,15 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 			return std::make_unique<PhysicalFilter>(
 				op.body.filter.input_schema,
 				DeserializeExprProgram(ctx.dsa, op.body.filter.program),
+				const_cast<OpDescriptor *>(&op));
+		}
+
+		case OpKind::LIMIT:
+		{
+			return std::make_unique<PhysicalLimit>(
+				op.body.limit.limit_count,
+				op.body.limit.limit_offset,
+				op.body.limit.shared_payload,
 				const_cast<OpDescriptor *>(&op));
 		}
 
@@ -563,6 +580,9 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 		}
 		case OpKind::CROSS_PRODUCT:
 			AttachDescriptorAliases(static_cast<PhysicalCrossProduct &>(*op), desc, group);
+			break;
+		case OpKind::LIMIT:
+			AttachDescriptorAliases(static_cast<PhysicalLimit &>(*op), desc, group);
 			break;
 		case OpKind::FILTER:
 		case OpKind::PROJECTION:
@@ -702,6 +722,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 					break;
 				case PhysicalOperatorType::FILTER:
 					EmitFilter(static_cast<const PhysicalFilter &>(*mid), ops[idx++], dsa);
+					break;
+				case PhysicalOperatorType::LIMIT:
+					EmitLimit(static_cast<const PhysicalLimit &>(*mid), ops[idx]);
+					static_cast<PhysicalLimit *>(mid)->AttachDescriptor(&ops[idx]);
+					idx++;
 					break;
 				case PhysicalOperatorType::PROJECTION:
 					EmitProjection(static_cast<const PhysicalProjection &>(*mid), ops[idx++], dsa);
@@ -956,6 +981,20 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 				join->desc()->body.cross_product.shared_payload = payload_dp;
 			break;
 		}
+		case PhysicalOperatorType::LIMIT:
+		{
+			const auto *limit = static_cast<const PhysicalLimit *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : limit->descs())
+				if (desc != nullptr)
+				{
+					desc->body.limit.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && limit->desc() != nullptr)
+				limit->desc()->body.limit.shared_payload = payload_dp;
+			break;
+		}
 		case PhysicalOperatorType::FILTER:
 		case PhysicalOperatorType::PROJECTION:
 		case PhysicalOperatorType::MATERIALIZE:
@@ -1032,6 +1071,11 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 		{
 			OpDescriptor *desc = static_cast<const PhysicalCrossProduct *>(op)->desc();
 			return desc != nullptr ? desc->body.cross_product.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::LIMIT:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalLimit *>(op)->desc();
+			return desc != nullptr ? desc->body.limit.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::FILTER:
 		case PhysicalOperatorType::PROJECTION:

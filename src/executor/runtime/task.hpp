@@ -54,6 +54,8 @@ struct WorkerTaskRuntime {
 	PipelineSharedControl *control;
 	PgVector<std::unique_ptr<ProcessPipelineSharedState>> per_pipeline;
 	LocalChunkPool chunk_pool;
+	void (*poll_leader_hook)(void *arg) = nullptr;
+	void *poll_leader_arg = nullptr;
 
 	ProcessPipelineSharedState &GetOrCreatePipelineState(PipelineId pipeline_id)
 	{

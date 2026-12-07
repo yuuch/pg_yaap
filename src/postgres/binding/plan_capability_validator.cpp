@@ -1118,37 +1118,28 @@ ValidateNode(const yaap::PhysicalOperator &op)
 	return {true, ""};
 }
 
-/* `FETCH FIRST n ROWS WITH TIES` is materialised by the final ordered output:
- * the sink sorts, cuts the OFFSET + LIMIT window and then adds the peers of the
- * window's last row.  That only evaluates the clause correctly when nothing but
- * pass-through projections sit above the limit, so a WITH TIES limit nested
- * under another operator (an aggregate, join, set operation, a second limit,
- * ...) is rejected here and stays on PostgreSQL instead of silently losing its
- * tie rows (or its limit).  Top-N cannot be used either: a fixed-size heap
- * cannot hold an unbounded number of peers.
- */
+/* `FETCH FIRST n ROWS WITH TIES` is evaluated by `PhysicalOrder` directly
+ * above the `ORDER BY`, so it works both at top level and inside subqueries.
+ * Top-N cannot be used because a fixed-size heap cannot hold an unbounded
+ * number of peers. */
 CapabilityValidationResult
-ValidateWithTiesLimits(const yaap::PhysicalOperator &op, bool pass_through_above)
+ValidateWithTiesLimits(const yaap::PhysicalOperator &op)
 {
 	if (op.type == yaap::PhysicalOperatorType::LIMIT)
 	{
 		const auto &lim = static_cast<const yaap::PhysicalLimit &>(op);
 		if (lim.with_ties)
 		{
-			if (!pass_through_above)
-				return Reject("WITH TIES limit is only supported at the top level of the plan");
 			if (op.children.size() != 1 || !op.children[0] ||
 				op.children[0]->type != yaap::PhysicalOperatorType::ORDER_BY)
 				return Reject("WITH TIES limit requires the ORDER BY directly below it");
 		}
 	}
-	const bool still_pass_through =
-		pass_through_above && op.type == yaap::PhysicalOperatorType::PROJECTION;
 	for (const auto &ch : op.children)
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateWithTiesLimits(*ch, still_pass_through);
+		auto r = ValidateWithTiesLimits(*ch);
 		if (!r.supported)
 			return r;
 	}
@@ -1161,7 +1152,7 @@ CapabilityValidationResult
 PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const TypeRegistry &reg)
 {
 	(void) reg;
-	auto ties = ValidateWithTiesLimits(root, true);
+	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
 	return ValidateNode(root);

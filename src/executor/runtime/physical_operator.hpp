@@ -35,6 +35,7 @@ enum class PhysicalOperatorType : uint8_t {
 	TOP_N,
 	OUTPUT,
 	FILTER,
+	LIMIT,
 	PROJECTION,
 	HASH_JOIN_PROBE,
 	WINDOW,
@@ -113,10 +114,8 @@ public:
 	}
 	virtual void ReleaseAfterConsumerRun(ExecCtx &ctx) { (void) ctx; }
 	virtual void ReleaseAtQueryEnd(ExecCtx &ctx) { (void) ctx; }
-	virtual void BindQueryDest(QueryDesc *query_desc) { (void) query_desc; }
-	virtual bool EmitQueryResult(ExecCtx &ctx) {
-		(void) ctx;
-		return false;
+	virtual void BindLeaderOutputSession(class LeaderOutputSession *session) {
+		(void) session;
 	}
 
 	virtual std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) {

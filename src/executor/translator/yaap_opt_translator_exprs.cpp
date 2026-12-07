@@ -580,126 +580,36 @@ CollectJoinKeys(const Expression *expr,
 	return true;
 }
 
-static bool
-HasOuterHashJoin(const PipelineOperator *op)
-{
-	if (op == nullptr)
-		return false;
-	if (op->type() == pg_yaap::pipeline::PhysicalOperatorType::WINDOW)
-		return true;
-	if (op->type() == pg_yaap::pipeline::PhysicalOperatorType::HASH_JOIN) {
-		const auto *join = static_cast<const PipelineHashJoin *>(op);
-		if (join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::LEFT ||
-			join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::RIGHT ||
-			join->join_mode() == pg_yaap::pipeline::HashJoinMatchMode::FULL)
-			return true;
-	}
-	for (const auto &child : op->children())
-		if (HasOuterHashJoin(child.get()))
-			return true;
-	return false;
-}
-
 std::unique_ptr<PipelineOperator>
 BuildOutputContract(OptimizerNodeTranslation &node,
 					QueryDesc *queryDesc,
 					PgYaapQueryState *state)
 {
+	(void) queryDesc;
 	if (node.op == nullptr || state == nullptr || state->runtime_dsa == nullptr || node.schema.empty())
 		return nullptr;
 	TupleDataLayout output_layout;
 	if (!BuildColumnOnlyLayout(node.schema, output_layout))
 		return nullptr;
-	if (HasOuterHashJoin(node.op.get()))
-		TupleDataLayoutEnableValidity(&output_layout);
 	dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
 	dsa_pointer output_layout_dp = SerializeTupleDataLayout(output_layout, state->runtime_dsa);
 	if (!DsaPointerIsValid(output_schema_dp) || !DsaPointerIsValid(output_layout_dp))
 		return nullptr;
-	const bool topn_output =
-		!node.final_sort_keys.empty() &&
-		node.limit_count > 0;
-	const bool unsorted_limit_output =
-		node.final_sort_keys.empty() &&
-		node.limit_count > 0;
-	/* `FETCH FIRST n ROWS WITH TIES`: the ordered output is cut by the sink,
-	 * which then extends the window with the peers of the last row. */
-	const bool with_ties_output =
-		node.limit_with_ties &&
-		node.limit_count > 0 &&
-		!node.final_sort_keys.empty();
-	if (node.limit_with_ties && !with_ties_output)
-		return nullptr;
-	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: output contract limit_count=%llu offset=%llu with_ties=%d sort_keys=%zu",
-			 (unsigned long long) node.limit_count, (unsigned long long) node.limit_offset,
-			 with_ties_output ? 1 : 0, node.final_sort_keys.size());
-	const uint64_t keep_rows_u64 = (node.limit_count > 0)
-		? (node.limit_offset <= UINT64_MAX - node.limit_count
-			? node.limit_offset + node.limit_count
-			: UINT64_MAX)
-		: 0;
-	uint32_t row_capacity = EstimateInitialResultRows(queryDesc, node.estimated_groups);
-	if (topn_output)
-		row_capacity = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(row_capacity, node.limit_count)));
-	else if (unsorted_limit_output && keep_rows_u64 <= 4096)
-		row_capacity = static_cast<uint32_t>(std::max<uint64_t>(1, keep_rows_u64));
-	dsa_pointer segment_arena_dp = InvalidDsaPointer;
-	dsa_pointer buffer_state_dp = InvalidDsaPointer;
-	if (state->runtime_dsm != nullptr)
-	{
-		shm_toc *toc = shm_toc_attach(pipeline::PIPELINE_DSM_MAGIC,
-			dsm_segment_address(state->runtime_dsm));
-		if (toc != nullptr)
-		{
-			auto *control = static_cast<pipeline::PipelineSharedControl *>(
-				shm_toc_lookup(toc, pipeline::PIPELINE_DSM_KEY_CONTROL, true));
-			if (control != nullptr)
-			{
-				segment_arena_dp = control->shared_segment_arena_root;
-				buffer_state_dp = control->buffer_state_root;
-			}
-		}
-	}
-	/* WITH TIES may return more rows than the limit (peers are unbounded), so it
-	 * keeps the segment-backed output path available. */
-	if ((topn_output && node.limit_count <= 4096 && !with_ties_output) ||
-		(unsorted_limit_output && keep_rows_u64 <= 4096))
-	{
-		segment_arena_dp = InvalidDsaPointer;
-		buffer_state_dp = InvalidDsaPointer;
-	}
-	const dsa_pointer output_payload_dp = BuildOutputTdc(state->runtime_dsa,
-		output_layout_dp, output_layout, row_capacity, segment_arena_dp, buffer_state_dp);
+	const dsa_pointer output_payload_dp = dsa_allocate0(
+		state->runtime_dsa, sizeof(pipeline::OutputSharedPayload));
 	if (!DsaPointerIsValid(output_payload_dp))
 		return nullptr;
-	if (auto *output_payload = static_cast<pipeline::OutputSharedPayload *>(
-			dsa_get_address(state->runtime_dsa, output_payload_dp)))
-	{
-		output_payload->skip_emit_rows = node.limit_offset;
-		output_payload->limit_with_ties = with_ties_output;
-	}
-	const dsa_pointer final_sort_keys_dp = BuildFilterArray(state->runtime_dsa,
-		node.final_sort_keys.data(),
-		sizeof(SortKeyDesc),
-		node.final_sort_keys.size());
-	if (!node.final_sort_keys.empty() && !DsaPointerIsValid(final_sort_keys_dp))
-		return nullptr;
+	auto *output_payload = static_cast<pipeline::OutputSharedPayload *>(
+		dsa_get_address(state->runtime_dsa, output_payload_dp));
+	LWLockInitialize(&output_payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	pg_atomic_init_u32(&output_payload->ready_slots_approx, 0);
+	pg_atomic_init_u32(&output_payload->receiver_done, 0);
 
 	auto output_op = std::make_unique<OutputSink>(
-		queryDesc->dest,
-		queryDesc->tupDesc,
-		static_cast<int>(queryDesc->operation),
 		output_schema_dp,
 		output_layout_dp,
-		final_sort_keys_dp,
-		static_cast<uint16_t>(node.final_sort_keys.size()),
 		output_payload_dp,
-		row_capacity,
-		node.limit_count,
 		nullptr);
-	output_op->SetSkipEmitRows(node.limit_offset);
-	output_op->SetLimitWithTies(with_ties_output);
 	output_op->AddChild(std::move(node.op));
 	return output_op;
 }

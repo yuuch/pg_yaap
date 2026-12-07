@@ -583,11 +583,9 @@ def main():
             f"SELECT g, txt FROM {adup} ORDER BY g DESC OFFSET 5 ROWS FETCH FIRST 2 ROWS WITH TIES;",
         )
         assert_parity('with_ties_unique_key', f"SELECT id FROM {at} ORDER BY id FETCH FIRST 5 ROWS WITH TIES;")
-        # A WITH TIES limit nested under another operator cannot be evaluated by
-        # the final ordered output: it is rejected before registration (never a
-        # silent loss of tie rows) and runs on PostgreSQL.
-        assert_pg_fallback_explain(
-            'with_ties_nested_is_rejected_cleanly',
+        # Nested WITH TIES limits evaluate accurately inside PhysicalOrder.
+        assert_parity(
+            'with_ties_nested_in_subquery',
             f"SELECT count(*) FROM (SELECT id FROM {at} ORDER BY g FETCH FIRST 2 ROWS WITH TIES) s;",
         )
 

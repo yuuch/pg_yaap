@@ -11,7 +11,7 @@ those calls. Queries not registered with YAAP retain the normal hook chain.
 
 ## Pipelines & Event DAG
 
-A pipeline runs `Source -> Operator(s) -> Sink` on `DataChunk<2048>` batches inside an executor process. Blocking operators (`HashAggregate`, `HashJoin` build, `Order`, `TopN`, `Materialize`, `OutputSink`) split the plan into producer and consumer pipelines.
+A pipeline runs `Source -> Operator(s) -> Sink` on `DataChunk<2048>` batches inside an executor process. Blocking operators (`HashAggregate`, `HashJoin` build, `Order`, `TopN`, `Materialize`) split the plan into producer and consumer pipelines.
 
 Each pipeline registers three events (`event_id = pipeline_id * 3 + {0, 1, 2}`):
 
@@ -44,4 +44,4 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using Pos
 
 - **Scan (`PhysicalSeqScan`):** Parallel atomic block pool over PostgreSQL `ReadStream` + buffer manager (`SO_ALLOW_STRAT`), paired with optional LLVM JIT tuple deformation (`pg_yaap.jit_deform`).
 - **Hash Join (`PhysicalHashJoin`):** Supports `INNER`, `LEFT`, `RIGHT`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins; multi-worker equality joins use radix-partitioned Hybrid Hash Join (batches bounded by `memory_limit`, recursive repartitioning on oversized partitions, spill/prefetch via `SharedFileSet`, and runtime Bloom + Min/Max filter pushdown).
-- **Aggregate / Top-N / Sort / Output:** Partitioned `HashAggregate` + direct-mapped `PerfectHashAggregate`, `LWLock`-merged `TopN`, single-threaded `PhysicalOrder` (`MaxThreads = 1`, PG `tuplesort` with spill), and single-reader `OutputSink::EmitGlobalTdcToDest()` drained by the Leader after worker shutdown.
+- **Aggregate / Top-N / Sort / Limit / Output:** Partitioned `HashAggregate` + direct-mapped `PerfectHashAggregate`, `LWLock`-merged `TopN`, parallel-sink `PhysicalOrder` (sorting via `TdcExternalSorter` / shared segments with optional `LIMIT` / `OFFSET` / `WITH TIES`), parallel zero-copy `PhysicalLimit`, and streaming `OutputSink` paired with `LeaderOutputSession` (zero-copy direct emission when the Leader runs `SinkChunk`, plus bounded DSA ring buffer streaming when background workers produce chunks).

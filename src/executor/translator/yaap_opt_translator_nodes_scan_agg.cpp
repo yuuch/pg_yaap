@@ -114,10 +114,6 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			 out.outputs.size(),
 			 child.cols.size(),
 			 child.outputs.size());
-	out.final_sort_keys = child.final_sort_keys;
-	out.limit_count = child.limit_count;
-	out.limit_offset = child.limit_offset;
-	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -246,50 +242,6 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 			if (LookupProjectionPassthroughColumn(ref, child.outputs, child.cols, child.schema, col, output) &&
 				col != nullptr)
 				AppendUniqueColumnRef(ref, hidden_passthrough);
-		}
-	}
-
-	/* Remap child.final_sort_keys across this projection; preserve any resjunk sort keys
-	 * not directly projected by appending them to hidden_passthrough. */
-	std::vector<SortKeyDesc> remapped_sort_keys = child.final_sort_keys;
-	if (!remapped_sort_keys.empty())
-	{
-		for (SortKeyDesc &sk : remapped_sort_keys)
-		{
-			if (sk.col_idx >= child.cols.size())
-				continue;
-			const ColumnRef &sort_ref = child.cols[sk.col_idx];
-			uint16_t mapped_idx = UINT16_MAX;
-			for (size_t out_i = 0; out_i < selected_select_list.size(); ++out_i)
-			{
-				const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(selected_select_list[out_i]);
-				if (col_expr == nullptr)
-					continue;
-				ColumnRef in_ref{};
-				const ColumnSchema *in_col = nullptr;
-				if (LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, in_ref, in_col) &&
-					in_ref == sort_ref)
-				{
-					mapped_idx = static_cast<uint16_t>(out_i);
-					break;
-				}
-			}
-			if (mapped_idx == UINT16_MAX)
-			{
-				size_t hp_idx = hidden_passthrough.size();
-				for (size_t h = 0; h < hidden_passthrough.size(); ++h)
-				{
-					if (hidden_passthrough[h] == sort_ref)
-					{
-						hp_idx = h;
-						break;
-					}
-				}
-				if (hp_idx == hidden_passthrough.size())
-					hidden_passthrough.push_back(sort_ref);
-				mapped_idx = static_cast<uint16_t>(selected_select_list.size() + hp_idx);
-			}
-			sk.col_idx = mapped_idx;
 		}
 	}
 
@@ -452,10 +404,6 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 				 out.cols[i].table_index.index,
 				 out.cols[i].column_index.index);
 	}
-	out.final_sort_keys = std::move(remapped_sort_keys);
-	out.limit_count = child.limit_count;
-	out.limit_offset = child.limit_offset;
-	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -707,9 +655,6 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 				? scan.column_types[column_idx].logical_type
 				: yaap::core::LogicalType::Invalid()});
 	}
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	if (!deferred_scan_filters.empty())
 	{
@@ -990,10 +935,6 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 	hash_op->AddChild(std::move(agg_child));
 
 	out.op = std::move(hash_op);
-	out.final_sort_keys = std::move(child.final_sort_keys);
-	out.limit_count = child.limit_count;
-	out.limit_offset = child.limit_offset;
-	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, agg.estimated_cardinality));
 	if (!BuildOptimizerAggOutput(agg, &child.outputs, child.cols, child.schema, agg_state, reg, out.cols, out.schema))
 		return false;
@@ -1181,9 +1122,6 @@ TranslateDelimScanNode(const PhysicalDelimScan &scan,
 				 out.outputs[i].table_name.c_str(),
 				 out.outputs[i].column_name.c_str());
 	}
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = 0;
 	return true;
 }
@@ -1314,9 +1252,6 @@ TranslateCteScanNode(const PhysicalCTEScan &scan,
 		out.cols.push_back(output.binding);
 	out.schema = context->output_schema;
 	out.outputs = scan.outputs;
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = context->estimated_groups;
 	return true;
 }
@@ -1476,10 +1411,6 @@ TranslateDistinctNode(const PhysicalDistinct &distinct,
 		out.outputs = std::move(group_outputs);
 	else
 		out.outputs = distinct.outputs;
-	out.final_sort_keys = std::move(child.final_sort_keys);
-	out.limit_count = child.limit_count;
-	out.limit_offset = child.limit_offset;
-	out.limit_with_ties = child.limit_with_ties;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, distinct.estimated_cardinality));
 	return true;
 }
@@ -1923,9 +1854,6 @@ TranslateSetOperationNode(const PhysicalSetOperation &setop,
 	out.cols = std::move(target_cols);
 	out.schema = std::move(target_schema);
 	out.outputs = setop.outputs;
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_with_ties = false;
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, setop.estimated_cardinality));
 	return true;
 }
@@ -2379,10 +2307,6 @@ TranslateWindowNode(const PhysicalWindow &window,
 		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
 			wb, "window", std::move(col_name), wf_out_schemas[w].logical_type});
 	}
-	out.final_sort_keys.clear();
-	out.limit_count = 0;
-	out.limit_with_ties = false;
-	out.limit_offset = 0;
 	out.estimated_groups = 0;
 	return true;
 }
