@@ -215,6 +215,21 @@ ANALYZE cse_l;
 ANALYZE cse_r;
 ANALYZE cse_r_nullv;
 ANALYZE w5_all_null;
+
+-- Bug 8: substring(col, 1, N) IN (...) LIKE prefix rewrite wildcard escaping & UTF-8
+CREATE TABLE str_edge (id int, s text, ch char(6));
+INSERT INTO str_edge VALUES
+  (1, 'a%b123', 'a%b   '),
+  (2, 'aXb123', 'aXb   '),
+  (3, 'a_b123', 'a_b   '),
+  (4, 'a\\b123', 'a\\b   '),
+  (5, 'abc\\', 'ab    '),
+  (6, 'ab%cd_ef', 'xyz   '),
+  (7, '中文ab', '中文    '),
+  (8, '中_文x', '中X文   '),
+  (9, '中X文y', 'xy    '),
+  (10, NULL, NULL);
+ANALYZE str_edge;
 """)
 
 
@@ -600,6 +615,39 @@ def test_bug7():
     )
 
 
+def test_bug8():
+    assert_parity(
+        'bug8_prefix_in_percent_escaped',
+        "SELECT id, s FROM str_edge WHERE substring(s, 1, 3) IN ('a%b', 'xyz') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug8_prefix_in_underscore_escaped',
+        "SELECT id, s FROM str_edge WHERE substring(s, 1, 3) IN ('a_b', 'xyz') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug8_prefix_in_backslash_escaped',
+        r"SELECT id, s FROM str_edge WHERE substring(s, 1, 3) IN ('a\b', 'xyz') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug8_prefix_in_utf8_multibyte',
+        "SELECT id, s FROM str_edge WHERE substring(s, 1, 3) IN ('中文a', '中_文', 'xyz') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug8_prefix_in_bpchar_no_unsafe_unwrap',
+        "SELECT id, ch FROM str_edge WHERE substring(ch, 1, 2) IN ('ab', 'xy') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug8_prefix_not_in_wildcards',
+        r"SELECT id, s FROM str_edge WHERE substring(s, 1, 3) NOT IN ('a%b', 'a_b', 'a\b') ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -610,6 +658,7 @@ def main():
         test_bug5()
         test_bug6()
         test_bug7()
+        test_bug8()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
