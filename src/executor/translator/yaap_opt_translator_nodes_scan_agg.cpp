@@ -1636,6 +1636,13 @@ TranslateMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 		state == nullptr || state->runtime_dsa == nullptr || cte.output_bindings.empty())
 		return false;
 
+	if (lctx.external_ctes != nullptr &&
+		lctx.external_ctes->count(cte.table_index.index) != 0)
+	{
+		return TranslateOptimizerNode(*cte.children[1], lctx, required_output_cols, out) &&
+			   out.op != nullptr;
+	}
+
 	std::vector<ColumnRef> producer_required;
 	producer_required.reserve(cte.output_bindings.size());
 	for (const auto &binding : cte.output_bindings)
@@ -1719,7 +1726,40 @@ TranslateCteScanNode(const PhysicalCTEScan &scan,
 	while (context != nullptr && context->cte_index != scan.cte_index.index)
 		context = context->previous;
 	if (context == nullptr || context->producer_raw == nullptr)
+	{
+		if (lctx.external_ctes != nullptr)
+		{
+			auto it = lctx.external_ctes->find(scan.cte_index.index);
+			if (it != lctx.external_ctes->end())
+			{
+				const auto &ext = it->second;
+				if (ext.output_schema.size() != scan.outputs.size())
+				{
+					if (pg_yaap_trace_hooks)
+						elog(LOG, "pg_yaap: CTE_SCAN '%s' external schema size mismatch (%zu vs %zu)",
+							 scan.cte_name.c_str(), ext.output_schema.size(), scan.outputs.size());
+					return false;
+				}
+				const dsa_pointer scan_dp = pipeline::CreateMaterializeScan(state->runtime_dsa);
+				if (!DsaPointerIsValid(scan_dp))
+					return false;
+				out.op = std::make_unique<pipeline::PhysicalMaterialize>(
+					ext.layout_dp,
+					ext.payload_dp,
+					nullptr,
+					scan_dp);
+				out.cols.clear();
+				out.cols.reserve(scan.outputs.size());
+				for (const auto &output : scan.outputs)
+					out.cols.push_back(output.binding);
+				out.schema = ext.output_schema;
+				out.outputs = scan.outputs;
+				out.estimated_groups = ext.estimated_groups;
+				return true;
+			}
+		}
 		elog(ERROR, "pg_yaap: CTE_SCAN '%s' has no materialized producer", scan.cte_name.c_str());
+	}
 
 	if (context->output_schema.size() != scan.outputs.size())
 	{

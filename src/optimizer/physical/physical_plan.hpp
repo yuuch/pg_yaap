@@ -21,6 +21,7 @@ enum class PhysicalOperatorType {
     HASH_JOIN,
     DELIM_SCAN,
     MATERIALIZED_CTE,
+    RECURSIVE_CTE,
     CTE_SCAN,
     CROSS_PRODUCT,
     HASH_GROUP_BY,
@@ -284,6 +285,37 @@ public:
           table_index(table_index),
           cte_name(std::move(cte_name)),
           output_bindings(std::move(output_bindings)) {}
+};
+
+class PhysicalRecursiveCTE : public PhysicalOperator {
+public:
+    TableIndex table_index;
+    TableIndex working_table_index;
+    std::string cte_name;
+    bool union_all = true;
+    std::vector<ColumnBinding> output_bindings;
+    std::vector<ColumnBinding> recursive_output_bindings;
+    std::vector<std::string> output_names;
+    std::vector<core::LogicalType> output_types;
+
+    PhysicalRecursiveCTE(TableIndex table_index,
+                         TableIndex working_table_index,
+                         std::string cte_name,
+                         bool union_all,
+                         std::vector<ColumnBinding> output_bindings,
+                         std::vector<ColumnBinding> recursive_output_bindings,
+                         std::vector<std::string> output_names,
+                         std::vector<core::LogicalType> output_types,
+                         size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::RECURSIVE_CTE, estimated_cardinality),
+          table_index(table_index),
+          working_table_index(working_table_index),
+          cte_name(std::move(cte_name)),
+          union_all(union_all),
+          output_bindings(std::move(output_bindings)),
+          recursive_output_bindings(std::move(recursive_output_bindings)),
+          output_names(std::move(output_names)),
+          output_types(std::move(output_types)) {}
 };
 
 class PhysicalCTEScan : public PhysicalOperator {

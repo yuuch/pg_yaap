@@ -243,6 +243,12 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
                 }
                 branch = branch->children[1].get();
                 continue;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+                if (branch->children.size() != 3) {
+                    return false;
+                }
+                branch = branch->children[2].get();
+                continue;
             case LogicalOperatorType::LOGICAL_PROJECTION: {
                 const auto* proj = static_cast<const LogicalProjection*>(branch);
                 if (proj->expressions.size() != expected_cols) {
@@ -399,6 +405,13 @@ bool IsBranchStaticallyFalse(const LogicalOperator* branch,
                 return false;
             }
             branch = branch->children[1].get();
+            continue;
+        }
+        if (branch->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+            if (branch->children.size() != 3) {
+                return false;
+            }
+            branch = branch->children[2].get();
             continue;
         }
         break;
@@ -1148,7 +1161,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 		if (keep_filters.empty()) {
 			return join_plan;
 		}
-		if (join->join_type == JOIN_INNER) {
+		if (join->join_type == JOIN_INNER && !join->null_keys_match) {
 			for (auto& expression : keep_filters) {
 				join->conditions.push_back(std::move(expression));
 			}

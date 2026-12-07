@@ -58,6 +58,12 @@ size_t FindMaxTableIndexInPlan(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             bump(static_cast<const LogicalMaterializedCTE*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            bump(rec->table_index);
+            bump(rec->working_table_index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF:
             bump(static_cast<const LogicalCTERef*>(op)->table_index);
             break;

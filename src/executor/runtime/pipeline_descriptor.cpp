@@ -14,6 +14,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 #include "runtime/dsm_control.hpp"
 #include "runtime/meta_pipeline.hpp"
@@ -902,6 +903,186 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 	}
 
 	return root_dp;
+}
+
+static void
+MarkExprProgramDps(const SerializedExprProgramDesc &p,
+				   std::unordered_set<dsa_pointer> &to_free)
+{
+	auto mark = [&](dsa_pointer dp) {
+		if (DsaPointerIsValid(dp))
+			to_free.insert(dp);
+	};
+	mark(p.expr_descs);
+	mark(p.steps);
+	mark(p.extra_args);
+	mark(p.const_bytes);
+	mark(p.func_bindings);
+	mark(p.host_func_blob);
+}
+
+void
+FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines)
+{
+	if (dsa == nullptr || !DsaPointerIsValid(pipelines_root) || num_pipelines <= 0)
+		return;
+
+	std::unordered_set<dsa_pointer> to_free;
+	auto mark = [&](dsa_pointer dp) {
+		if (DsaPointerIsValid(dp))
+			to_free.insert(dp);
+	};
+
+	auto *root = static_cast<PipelineDescriptor *>(dsa_get_address(dsa, pipelines_root));
+	if (root != nullptr)
+	{
+		for (int32 idx = 0; idx < num_pipelines; ++idx)
+		{
+			if (!DsaPointerIsValid(root[idx].ops))
+				continue;
+			auto *ops = static_cast<const OpDescriptor *>(dsa_get_address(dsa, root[idx].ops));
+			if (ops != nullptr)
+			{
+				for (int32 op_idx = 0; op_idx < root[idx].op_count; ++op_idx)
+				{
+					const OpDescriptor &d = ops[op_idx];
+					switch (d.kind)
+					{
+						case OpKind::SEQ_SCAN:
+						{
+							const auto &s = d.body.seq_scan;
+							mark(s.input_schema);
+							mark(s.output_schema);
+							mark(s.filter_inputs);
+							mark(s.shared_payload);
+							if (DsaPointerIsValid(s.partitions) && s.n_partitions > 0)
+							{
+								const auto *parts = static_cast<const SeqScanPartitionDesc *>(
+									dsa_get_address(dsa, s.partitions));
+								if (parts != nullptr)
+								{
+									for (uint32_t p = 0; p < s.n_partitions; ++p)
+										mark(parts[p].attno_map);
+								}
+								mark(s.partitions);
+							}
+							MarkExprProgramDps(s.filter_program, to_free);
+							for (uint8_t i = 0;
+								 i < s.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS;
+								 ++i)
+								mark(s.runtime_filters[i].filter_dp);
+							break;
+						}
+						case OpKind::MATERIALIZE:
+							mark(d.body.materialize.scan);
+							break;
+						case OpKind::DELIM_SCAN:
+							mark(d.body.delim_scan.input_schema);
+							break;
+						case OpKind::DUMMY_SCAN:
+							mark(d.body.dummy_scan.output_schema);
+							mark(d.body.dummy_scan.shared_payload);
+							break;
+						case OpKind::VALUES_SCAN:
+							mark(d.body.values_scan.output_schema);
+							mark(d.body.values_scan.layout);
+							mark(d.body.values_scan.tdc);
+							mark(d.body.values_scan.shared_payload);
+							break;
+						case OpKind::HASH_AGGREGATE:
+						case OpKind::PERFECT_HASH_AGGREGATE:
+						{
+							const auto &h = (d.kind == OpKind::PERFECT_HASH_AGGREGATE)
+								? d.body.perfect_hash_agg
+								: d.body.hash_agg;
+							mark(h.layout);
+							mark(h.group_keys);
+							mark(h.agg_funcs);
+							break;
+						}
+						case OpKind::ORDER:
+							mark(d.body.order.sort_keys);
+							mark(d.body.order.key_layout);
+							mark(d.body.order.payload_layout);
+							break;
+						case OpKind::TOP_N:
+						{
+							const auto &t = d.body.top_n;
+							mark(t.input_schema);
+							mark(t.layout);
+							mark(t.sort_keys);
+							if (DsaPointerIsValid(t.shared_payload))
+							{
+								const auto *sp = static_cast<const TopNSharedPayload *>(
+									dsa_get_address(dsa, t.shared_payload));
+								if (sp != nullptr)
+								{
+									mark(sp->tdc_dp);
+									mark(sp->sort_indices_dp);
+								}
+								mark(t.shared_payload);
+							}
+							break;
+						}
+						case OpKind::WINDOW:
+							mark(d.body.window.layout);
+							mark(d.body.window.partition_keys);
+							mark(d.body.window.order_keys);
+							mark(d.body.window.window_funcs);
+							break;
+						case OpKind::FILTER:
+							mark(d.body.filter.input_schema);
+							MarkExprProgramDps(d.body.filter.program, to_free);
+							break;
+						case OpKind::EXPAND_ROWS:
+							mark(d.body.expand_rows.schema);
+							break;
+						case OpKind::PROJECTION:
+							mark(d.body.project.input_schema);
+							mark(d.body.project.output_schema);
+							MarkExprProgramDps(d.body.project.program, to_free);
+							break;
+						case OpKind::HASH_JOIN:
+						{
+							const auto &hj = d.body.hash_join;
+							mark(hj.left_input_schema);
+							mark(hj.right_input_schema);
+							mark(hj.output_schema);
+							mark(hj.left_key_layout);
+							mark(hj.right_key_layout);
+							mark(hj.left_payload_layout);
+							mark(hj.right_payload_layout);
+							mark(hj.output_columns);
+							mark(hj.filter_inputs);
+							MarkExprProgramDps(hj.filter_program, to_free);
+							for (uint8_t i = 0;
+								 i < hj.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
+								 ++i)
+								mark(hj.runtime_filters[i]);
+							break;
+						}
+						case OpKind::CROSS_PRODUCT:
+							mark(d.body.cross_product.left_input_schema);
+							mark(d.body.cross_product.right_input_schema);
+							mark(d.body.cross_product.output_schema);
+							mark(d.body.cross_product.right_payload_layout);
+							mark(d.body.cross_product.output_columns);
+							break;
+						case OpKind::LIMIT:
+						case OpKind::HASH_JOIN_PROBE:
+						case OpKind::OUTPUT:
+							break;
+					}
+				}
+			}
+			mark(root[idx].ops);
+			root[idx].ops = InvalidDsaPointer;
+		}
+	}
+	mark(pipelines_root);
+
+	for (dsa_pointer dp : to_free)
+		dsa_free(dsa, dp);
 }
 
 void

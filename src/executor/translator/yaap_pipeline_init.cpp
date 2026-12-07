@@ -173,6 +173,38 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 							   PgYaapQueryState *state,
 							   const OptimizerPlanBundle &bundle)
 {
+	return BuildPipelineFromOptimizerPlanWithExternalCtes(queryDesc, state, bundle, nullptr);
+}
+
+namespace optimizer_translator_detail {
+
+bool
+EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
+						 const yaap::core::TypeRegistry &reg,
+						 const yaap::Expression &expr,
+						 yaap::core::Value &out_val)
+{
+	if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
+		return EvalSqlValueFunction(
+			static_cast<const yaap::BoundSqlValueExpression *>(&expr),
+			reg,
+			out_val);
+	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
+		return EvalBoundParam(
+			static_cast<const yaap::BoundParamExpression *>(&expr),
+			queryDesc != nullptr ? queryDesc->params : nullptr,
+			reg,
+			out_val);
+	return false;
+}
+
+std::unique_ptr<PipelineOperator>
+BuildPipelineFromOptimizerPlanWithExternalCtes(
+	QueryDesc *queryDesc,
+	PgYaapQueryState *state,
+	const OptimizerPlanBundle &bundle,
+	const std::map<size_t, ExternalCteSpool> *external_ctes)
+{
 	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr || state->runtime_dsa == nullptr)
 		return nullptr;
 
@@ -184,20 +216,9 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 		elog(LOG, "pg_yaap: optimizer pipeline builder entering node lowering");
 	yaap::core::ScopedRuntimeValueResolver runtime_resolver(
 		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
-			if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
-				return EvalSqlValueFunction(
-					static_cast<const yaap::BoundSqlValueExpression *>(&expr),
-					bundle.type_registry,
-					out_val);
-			if (expr.type == yaap::ExpressionType::BOUND_PARAM)
-				return EvalBoundParam(
-					static_cast<const yaap::BoundParamExpression *>(&expr),
-					queryDesc->params,
-					bundle.type_registry,
-					out_val);
-			return false;
+			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
 		});
-	LoweringContext lctx{queryDesc, state, bundle.type_registry};
+	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
 		return nullptr;
 	if (pg_yaap_trace_hooks)
@@ -208,8 +229,6 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 		elog(LOG, "pg_yaap: optimizer pipeline builder built output contract root=%p", static_cast<void *>(root.get()));
 	return root;
 }
-
-namespace optimizer_translator_detail {
 
 bool
 TranslateOptimizerNode(const PhysicalOperator &op,
@@ -282,6 +301,16 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 
 		case PhysicalOperatorType::MATERIALIZED_CTE:
 			return TranslateMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, required_output_cols, out);
+
+		case PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			if (rec.children.size() != 3 || rec.children[2] == nullptr ||
+				lctx.external_ctes == nullptr ||
+				lctx.external_ctes->count(rec.table_index.index) == 0)
+				return false;
+			return TranslateOptimizerNode(*rec.children[2], lctx, required_output_cols, out);
+		}
 
 		case PhysicalOperatorType::CTE_SCAN:
 			return TranslateCteScanNode(static_cast<const PhysicalCTEScan &>(op), lctx, out);

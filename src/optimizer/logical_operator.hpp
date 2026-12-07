@@ -25,6 +25,7 @@ enum class LogicalOperatorType {
 	LOGICAL_DELIM_JOIN,
 	LOGICAL_DELIM_GET,
 	LOGICAL_MATERIALIZED_CTE,
+	LOGICAL_RECURSIVE_CTE,
 	LOGICAL_CTE_REF,
 	LOGICAL_ORDER,
 	LOGICAL_WINDOW,
@@ -283,7 +284,9 @@ class LogicalDelimGet : public LogicalOperator {
 public:
 	TableIndex table_index;
 	std::vector<ColumnBinding> correlated_columns;
+	std::vector<ColumnBinding> outer_bindings;
 	std::vector<std::string> output_names;
+	std::vector<core::LogicalType> output_types;
 
 	explicit LogicalDelimGet(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_DELIM_GET), table_index(table_index) {}
@@ -300,6 +303,26 @@ public:
 		: LogicalOperator(LogicalOperatorType::LOGICAL_MATERIALIZED_CTE),
 		  table_index(table_index),
 		  cte_name(std::move(cte_name)) {}
+};
+
+class LogicalRecursiveCTE : public LogicalOperator {
+public:
+	TableIndex table_index;
+	TableIndex working_table_index;
+	std::string cte_name;
+	bool union_all = true;
+	std::vector<ColumnBinding> output_bindings;
+	std::vector<ColumnBinding> recursive_output_bindings;
+	std::vector<std::string> output_names;
+	std::vector<core::LogicalType> output_types;
+
+	LogicalRecursiveCTE(TableIndex table_index, TableIndex working_table_index,
+	                    std::string cte_name, bool union_all)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_RECURSIVE_CTE),
+		  table_index(table_index),
+		  working_table_index(working_table_index),
+		  cte_name(std::move(cte_name)),
+		  union_all(union_all) {}
 };
 
 class LogicalCTERef : public LogicalOperator {

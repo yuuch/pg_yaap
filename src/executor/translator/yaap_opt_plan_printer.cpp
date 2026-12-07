@@ -70,6 +70,7 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 		case PhysicalOperatorType::HASH_JOIN: return OptimizerJoinOpTypeName(static_cast<const PhysicalHashJoin &>(op));
 		case PhysicalOperatorType::DELIM_SCAN: return "DELIM_SCAN";
 		case PhysicalOperatorType::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
+		case PhysicalOperatorType::RECURSIVE_CTE: return "RECURSIVE_CTE";
 		case PhysicalOperatorType::CTE_SCAN: return "CTE_SCAN";
 		case PhysicalOperatorType::CROSS_PRODUCT: return "CROSS_PRODUCT";
 		case PhysicalOperatorType::HASH_GROUP_BY:
@@ -472,6 +473,14 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 			const auto &cte = static_cast<const PhysicalMaterializedCTE &>(op);
 			details.push_back("cte=" + cte.cte_name);
 			details.push_back("cols=" + std::to_string(cte.output_bindings.size()));
+			break;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			details.push_back("cte=" + rec.cte_name);
+			details.push_back(std::string("union=") + (rec.union_all ? "ALL" : "DISTINCT"));
+			details.push_back("cols=" + std::to_string(rec.output_bindings.size()));
 			break;
 		}
 		case PhysicalOperatorType::CTE_SCAN:

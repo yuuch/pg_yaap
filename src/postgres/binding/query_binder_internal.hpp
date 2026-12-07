@@ -235,6 +235,11 @@ std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
     std::unique_ptr<yaap::Expression> expression);
+std::unique_ptr<yaap::LogicalOperator> WrapArraySublinkPlan(
+    QueryBinder &binder,
+    std::unique_ptr<yaap::LogicalOperator> sub_plan,
+    const LogicalType &sublink_lt,
+    std::unique_ptr<yaap::BoundConstantExpression> empty_arr_const);
 
 }  // namespace binder_detail
 

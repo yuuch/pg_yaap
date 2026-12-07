@@ -1,5 +1,6 @@
 pg_yaap_sources += files(
   'yaap_pipeline_init.cpp',
+  'yaap_recursive_executor.cpp',
   'yaap_opt_plan_printer.cpp',
   'yaap_opt_translator_common.cpp',
   'yaap_opt_translator_exprs.cpp',

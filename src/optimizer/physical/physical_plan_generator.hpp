@@ -27,6 +27,7 @@ private:
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDependentJoin& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDelimGet& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalMaterializedCTE& op);
+    std::unique_ptr<PhysicalOperator> CreatePlan(LogicalRecursiveCTE& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalCTERef& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalCrossProduct& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalAggregate& op);

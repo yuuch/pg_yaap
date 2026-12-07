@@ -909,8 +909,15 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 
 			if (j.join_type == yaap::JOIN_MARK)
 			{
-				if (j.conditions.size() != 1 || !has_equi_key)
-					return Reject("MARK hash join requires exactly one equality key and no residuals");
+				if (j.null_aware_mark)
+				{
+					if (j.conditions.size() != 1 || !has_equi_key)
+						return Reject("null-aware MARK hash join requires exactly one equality key and no residuals");
+				}
+				else if (!has_equi_key)
+				{
+					return Reject("MARK hash join requires at least one equi-join key");
+				}
 			}
 			else if (j.join_type == yaap::JOIN_LEFT ||
 					 j.join_type == yaap::JOIN_RIGHT ||
@@ -1200,6 +1207,42 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 			const auto &cte = static_cast<const yaap::PhysicalMaterializedCTE &>(op);
 			if (cte.output_bindings.empty())
 				return Reject("MATERIALIZED_CTE missing output bindings");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			if (op.children.size() != 3 || !op.children[0] || !op.children[1] || !op.children[2])
+				return Reject("RECURSIVE_CTE expects three non-null children");
+			const auto &rec = static_cast<const yaap::PhysicalRecursiveCTE &>(op);
+			if (rec.output_bindings.empty() ||
+				rec.output_bindings.size() != rec.recursive_output_bindings.size() ||
+				rec.output_bindings.size() != rec.output_types.size())
+				return Reject("RECURSIVE_CTE column metadata mismatch");
+			if (rec.output_types.size() > yaap::core::kDataChunkMaxSlots)
+				return Reject("RECURSIVE_CTE exceeds maximum DataChunk column capacity");
+			for (const auto &lt : rec.output_types)
+			{
+				if (!lt.IsValid() || !lt.IsPassThroughSafe())
+					return Reject("RECURSIVE_CTE unsupported column type: " + lt.ToString());
+				if (!rec.union_all && !lt.SupportsHashEq())
+					return Reject("RECURSIVE_CTE UNION requires hash/equality-capable column types");
+			}
+			std::function<bool(const yaap::PhysicalOperator *)> has_delim_scan =
+				[&](const yaap::PhysicalOperator *node) -> bool {
+					if (!node)
+						return false;
+					if (node->type == yaap::PhysicalOperatorType::DELIM_SCAN)
+						return true;
+					for (const auto &ch : node->children)
+					{
+						if (has_delim_scan(ch.get()))
+							return true;
+					}
+					return false;
+				};
+			if (has_delim_scan(rec.children[0].get()) || has_delim_scan(rec.children[1].get()))
+				return Reject("RECURSIVE_CTE does not support outer DELIM_SCAN correlation");
 			break;
 		}
 

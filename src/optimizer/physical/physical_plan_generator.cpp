@@ -2,6 +2,7 @@
 
 #include "functions/aggregate_function.hpp"
 
+#include <set>
 #include <stdexcept>
 #include <sstream>
 #include <string_view>
@@ -229,14 +230,31 @@ std::vector<Expression*> BorrowJoinConditionsForPhysical(
 void BindDelimScansToOuter(PhysicalOperator* op,
 						   const PhysicalOperator* outer_child,
 						   const std::vector<ColumnBinding>& outer_bindings) {
-	if (op == nullptr) {
+	if (op == nullptr || outer_child == nullptr) {
 		return;
 	}
 	if (op->type == PhysicalOperatorType::DELIM_SCAN) {
 		auto* scan = static_cast<PhysicalDelimScan*>(op);
 		if (scan->delim_outer_child == nullptr) {
-			scan->delim_outer_child = outer_child;
-			scan->delim_outer_bindings = outer_bindings;
+			if (!scan->delim_outer_bindings.empty()) {
+				std::set<std::pair<size_t, size_t>> exposed;
+				for (const auto& oc : outer_child->outputs) {
+					exposed.insert({oc.binding.table_index.index, oc.binding.column_index.index});
+				}
+				bool all_present = true;
+				for (const auto& b : scan->delim_outer_bindings) {
+					if (exposed.find({b.table_index.index, b.column_index.index}) == exposed.end()) {
+						all_present = false;
+						break;
+					}
+				}
+				if (all_present) {
+					scan->delim_outer_child = outer_child;
+				}
+			} else {
+				scan->delim_outer_child = outer_child;
+				scan->delim_outer_bindings = outer_bindings;
+			}
 		}
 	}
 	for (auto& child : op->children) {
@@ -720,6 +738,7 @@ void FinalizeAggregateCanonicalization(PhysicalOperator& op) {
 		case PhysicalOperatorType::SET_OPERATION:
 		case PhysicalOperatorType::DELIM_SCAN:
 		case PhysicalOperatorType::MATERIALIZED_CTE:
+		case PhysicalOperatorType::RECURSIVE_CTE:
 		case PhysicalOperatorType::CTE_SCAN:
 		case PhysicalOperatorType::CROSS_PRODUCT:
 			return;
@@ -736,6 +755,9 @@ bool IsScalarPhysicalNode(const PhysicalOperator* op) {
 	}
 	if (op->type == PhysicalOperatorType::MATERIALIZED_CTE && op->children.size() == 2) {
 		return IsScalarPhysicalNode(op->children[1].get());
+	}
+	if (op->type == PhysicalOperatorType::RECURSIVE_CTE && op->children.size() == 3) {
+		return IsScalarPhysicalNode(op->children[2].get());
 	}
 	if ((op->type == PhysicalOperatorType::PROJECTION ||
 		 op->type == PhysicalOperatorType::ORDER_BY) &&
@@ -821,6 +843,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
             return CreatePlan(static_cast<LogicalDelimGet&>(op));
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             return CreatePlan(static_cast<LogicalMaterializedCTE&>(op));
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+            return CreatePlan(static_cast<LogicalRecursiveCTE&>(op));
         case LogicalOperatorType::LOGICAL_CTE_REF:
             return CreatePlan(static_cast<LogicalCTERef&>(op));
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
@@ -1159,15 +1183,19 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDelimGet& op) {
     auto physical = std::make_unique<PhysicalDelimScan>(op.table_index, EstimateCardinality(op));
     physical->correlated_columns = op.correlated_columns;
+    physical->delim_outer_bindings = op.outer_bindings;
     physical->output_names = op.output_names;
     physical->outputs.reserve(op.correlated_columns.size());
     for (size_t idx = 0; idx < op.correlated_columns.size(); ++idx) {
         std::string column_name =
             idx < op.output_names.size() ? op.output_names[idx] : "delim" + std::to_string(idx + 1);
+        const core::LogicalType out_type =
+            idx < op.output_types.size() ? op.output_types[idx] : core::LogicalType::Invalid();
         physical->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "delim",
-            std::move(column_name)});
+            std::move(column_name),
+            out_type});
     }
     return physical;
 }
@@ -1203,6 +1231,60 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalMater
         op.table_index, op.cte_name, op.output_bindings, EstimateCardinality(op));
     CopyOutputs(*physical, *consumer);
     physical->children.push_back(std::move(producer));
+    physical->children.push_back(std::move(consumer));
+    return physical;
+}
+
+std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalRecursiveCTE& op) {
+    if (op.children.size() != 3 || !op.children[0] || !op.children[1] || !op.children[2]) {
+        throw std::runtime_error("LogicalRecursiveCTE expects three children");
+    }
+    auto non_rec = CreatePlan(*op.children[0]);
+    std::vector<OutputColumn> resolved_outputs;
+    resolved_outputs.reserve(op.output_bindings.size());
+    for (size_t idx = 0; idx < op.output_bindings.size(); ++idx) {
+        const auto& target_binding = op.output_bindings[idx];
+        OutputColumn col{};
+        col.binding = target_binding;
+        col.table_name = op.cte_name.empty() ? "cte" : op.cte_name;
+        col.column_name = idx < op.output_names.size() ? op.output_names[idx] : "c" + std::to_string(idx);
+        if (idx < op.output_types.size() && op.output_types[idx].IsValid()) {
+            col.logical_type = op.output_types[idx];
+        }
+        for (const auto& prod_out : non_rec->outputs) {
+            if (BindingEquals(prod_out.binding, target_binding)) {
+                col.table_name = prod_out.table_name;
+                col.column_name = prod_out.column_name;
+                if (!col.logical_type.IsValid()) {
+                    col.logical_type = prod_out.logical_type;
+                }
+                break;
+            }
+        }
+        resolved_outputs.push_back(std::move(col));
+    }
+
+    cte_outputs_[op.working_table_index.index] = resolved_outputs;
+    auto rec = CreatePlan(*op.children[1]);
+    cte_outputs_.erase(op.working_table_index.index);
+
+    cte_outputs_[op.table_index.index] = resolved_outputs;
+    auto consumer = CreatePlan(*op.children[2]);
+    cte_outputs_.erase(op.table_index.index);
+
+    auto physical = std::make_unique<PhysicalRecursiveCTE>(
+        op.table_index,
+        op.working_table_index,
+        op.cte_name,
+        op.union_all,
+        op.output_bindings,
+        op.recursive_output_bindings,
+        op.output_names,
+        op.output_types,
+        EstimateCardinality(op));
+    CopyOutputs(*physical, *consumer);
+    physical->children.push_back(std::move(non_rec));
+    physical->children.push_back(std::move(rec));
     physical->children.push_back(std::move(consumer));
     return physical;
 }

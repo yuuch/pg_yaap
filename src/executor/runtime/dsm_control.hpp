@@ -61,6 +61,9 @@ struct PipelineSharedControl
 	pg_atomic_uint32 scheduler_busy;
 	pg_atomic_uint32 scheduler_dirty;
 	uint32           active_exclusive_run;
+	pg_atomic_uint32 plan_epoch;
+	pg_atomic_uint32 epoch_active;
+	pg_atomic_uint32 workers_in_epoch;
 
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */

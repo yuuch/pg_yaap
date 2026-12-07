@@ -1732,10 +1732,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				break;
 			if (!op_state.cursor.have_build_cursor)
 			{
-				if (mark_mode)
+				if (mark_mode && null_aware_mark)
 				{
 					if (probe_layout->column_count != 1)
-						elog(ERROR, "pg_yaap: MARK hash join currently requires one equality key");
+						elog(ERROR, "pg_yaap: null-aware MARK hash join currently requires one equality key");
 					const uint16_t key_slot = probe_layout->columns[0].src_col_idx;
 					if (key_slot >= kDataChunkMaxSlots)
 						elog(ERROR, "pg_yaap: MARK probe key slot out of range");

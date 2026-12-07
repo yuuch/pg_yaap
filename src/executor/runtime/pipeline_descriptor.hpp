@@ -929,6 +929,7 @@ dsa_pointer     SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area
  * block for publication through PipelineSharedControl.pipelines_root.
  * ------------------------------------------------------------------------- */
 dsa_pointer LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa);
+void FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines);
 
 /* -------------------------------------------------------------------------
  * §8.5.4.4 Worker entry point.

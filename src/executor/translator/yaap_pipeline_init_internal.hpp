@@ -26,6 +26,7 @@ extern "C" {
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -93,6 +94,7 @@ using yaap::PhysicalHashJoin;
 using yaap::PhysicalLimit;
 using yaap::PhysicalExpandRows;
 using yaap::PhysicalMaterializedCTE;
+using yaap::PhysicalRecursiveCTE;
 using yaap::PhysicalOperator;
 using yaap::PhysicalOperatorType;
 using yaap::PhysicalOrderBy;
@@ -189,12 +191,20 @@ struct CteScopeEntry {
 	CteScopeEntry *previous = nullptr;
 };
 
+struct ExternalCteSpool {
+	dsa_pointer layout_dp = InvalidDsaPointer;
+	dsa_pointer payload_dp = InvalidDsaPointer;
+	std::vector<ColumnSchema> output_schema;
+	uint32_t estimated_groups = 0;
+};
+
 struct LoweringContext {
 	QueryDesc *query_desc = nullptr;
 	PgYaapQueryState *state = nullptr;
 	const yaap::core::TypeRegistry &type_registry;
 	DelimScopeEntry *delim_head = nullptr;
 	CteScopeEntry *cte_head = nullptr;
+	const std::map<size_t, ExternalCteSpool> *external_ctes = nullptr;
 };
 
 struct ScopedDelimScope {
@@ -641,6 +651,19 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 						  LoweringContext &lctx,
 						  const std::vector<ColumnRef> *required_output_cols,
 						  OptimizerNodeTranslation &out);
+
+bool
+EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
+						 const yaap::core::TypeRegistry &reg,
+						 const yaap::Expression &expr,
+						 yaap::core::Value &out_val);
+
+std::unique_ptr<PipelineOperator>
+BuildPipelineFromOptimizerPlanWithExternalCtes(
+	QueryDesc *queryDesc,
+	PgYaapQueryState *state,
+	const OptimizerPlanBundle &bundle,
+	const std::map<size_t, ExternalCteSpool> *external_ctes);
 
 bool
 TranslateOptimizerNode(const PhysicalOperator &op,

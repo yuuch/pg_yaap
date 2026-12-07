@@ -125,6 +125,7 @@ bool JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_SET_OPERATION:
         case LogicalOperatorType::LOGICAL_CTE_REF:
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
         case LogicalOperatorType::LOGICAL_WINDOW:
             return true;
         case LogicalOperatorType::LOGICAL_FILTER:

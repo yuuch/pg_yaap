@@ -45,7 +45,7 @@ Baseline branch: `origin/main` (`6dfe84a`, including PR #35 `feat/streaming-outp
 | 15 | §4.5 | [15_aggregates_filter_distinct_and_builtins.md](./15_aggregates_filter_distinct_and_builtins.md) | Aggregate `FILTER (WHERE ...)`, general multi-`DISTINCT` aggs, `BOOL_*`/`BIT_*`/`VAR_*`/`STDDEV_POP`/`STRING_AGG`/`ARRAY_AGG`/ordered-set aggs, cap relaxation | Implemented |
 | 16 | §4.6 | [16_window_functions_complete.md](./16_window_functions_complete.md) | `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`NTILE`/`PERCENT_RANK`/`CUME_DIST`, `GROUPS` frames, `EXCLUDE` modes | Implemented |
 | 17 | §4.7a–4.7c | [17_distinct_on_setop_all_and_tablesample.md](./17_distinct_on_setop_all_and_tablesample.md) | `DISTINCT ON`, `INTERSECT ALL` / `EXCEPT ALL` multiset operators, `TABLESAMPLE SYSTEM / BERNOULLI` | Implemented |
-| 18 | §4.4 | [18_lateral_nested_decorrelation_array_sublink_recursive_cte.md](./18_lateral_nested_decorrelation_array_sublink_recursive_cte.md) | `LATERAL` subqueries, cross-level nested delim join propagation, `ARRAY(SELECT ...)`, `WITH RECURSIVE` CTEs | Pending |
+| 18 | §4.4 | [18_lateral_nested_decorrelation_array_sublink_recursive_cte.md](./18_lateral_nested_decorrelation_array_sublink_recursive_cte.md) | `LATERAL` subqueries, cross-level nested delim join propagation, `ARRAY(SELECT ...)`, `WITH RECURSIVE` CTEs | Implemented |
 
 ---
 

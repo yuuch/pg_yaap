@@ -3148,23 +3148,26 @@ def test_item17():
     assert_parity(
         'item17_setop_all_empty_branches',
         """
-        SELECT COUNT(*) FROM (
-            SELECT a, b, c, d, iv, tz FROM t_set17_l
-            EXCEPT ALL
-            SELECT a, b, c, d, iv, tz FROM t_set17_empty
-        ) t1
-        UNION ALL
-        SELECT COUNT(*) FROM (
-            SELECT a, b, c, d, iv, tz FROM t_set17_l
-            INTERSECT ALL
-            SELECT a, b, c, d, iv, tz FROM t_set17_empty
-        ) t2
-        UNION ALL
-        SELECT COUNT(*) FROM (
-            SELECT a, b, c, d, iv, tz FROM t_set17_empty
-            EXCEPT ALL
-            SELECT a, b, c, d, iv, tz FROM t_set17_r
-        ) t3;
+        SELECT ord, cnt FROM (
+            SELECT 1 AS ord, COUNT(*) AS cnt FROM (
+                SELECT a, b, c, d, iv, tz FROM t_set17_l
+                EXCEPT ALL
+                SELECT a, b, c, d, iv, tz FROM t_set17_empty
+            ) t1
+            UNION ALL
+            SELECT 2 AS ord, COUNT(*) AS cnt FROM (
+                SELECT a, b, c, d, iv, tz FROM t_set17_l
+                INTERSECT ALL
+                SELECT a, b, c, d, iv, tz FROM t_set17_empty
+            ) t2
+            UNION ALL
+            SELECT 3 AS ord, COUNT(*) AS cnt FROM (
+                SELECT a, b, c, d, iv, tz FROM t_set17_empty
+                EXCEPT ALL
+                SELECT a, b, c, d, iv, tz FROM t_set17_r
+            ) t3
+        ) s
+        ORDER BY ord;
         """,
     )
     assert_parity(
@@ -3356,6 +3359,798 @@ def test_item17():
     )
 
 
+def test_item18_wave1():
+    print('\n--- Item 18 Wave 1: LATERAL, Cross-Level Decorrelation, ARRAY(SELECT ...) ---', flush=True)
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+
+    CREATE TABLE t_lat18_a (
+        id int NOT NULL,
+        grp int,
+        threshold int,
+        label text
+    );
+    INSERT INTO t_lat18_a VALUES
+        (1, 1, 150, 'g1_a'),
+        (2, 1, 250, 'g1_b'),
+        (3, 2, 120, 'g2'),
+        (4, 3, 50,  'g3_empty_lt'),
+        (5, 999, NULL, 'no_match'),
+        (6, NULL, 200, 'null_grp');
+
+    CREATE TABLE t_lat18_b (
+        id int NOT NULL,
+        k int,
+        seq int,
+        val int,
+        note text,
+        num numeric(10, 2)
+    );
+    INSERT INTO t_lat18_b VALUES
+        (10, 1, 10, 100, 'n10', 12.34),
+        (20, 1, 20, 200, 'n20', 56.78),
+        (30, 1, 20, NULL, NULL, NULL),
+        (40, 1, 30, 300, 'n40', -5.00),
+        (50, 2, 10, 150, 'n50', 99.90),
+        (60, 2, 40, 250, 'n60', 0.50),
+        (70, NULL, 10, 777, 'nnull', 42.00);
+
+    CREATE TABLE t_lat18_c (
+        id int NOT NULL,
+        b_id int,
+        a_id int,
+        k int,
+        score int
+    );
+    INSERT INTO t_lat18_c VALUES
+        (100, 10, 1, 1, 10),
+        (101, 10, 1, 1, 20),
+        (102, 20, 2, 1, 30),
+        (103, 50, 3, 2, 40),
+        (104, 70, 6, NULL, 50),
+        (105, 40, 99, 1, 60);
+
+    ANALYZE t_lat18_a;
+    ANALYZE t_lat18_b;
+    ANALYZE t_lat18_c;
+    """)
+
+    # Part A: LATERAL subqueries
+    assert_parity(
+        'item18_lateral_comma_order_limit',
+        """
+        SELECT a.id, l.bid, l.val
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT b.id AS bid, b.val
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp
+                 ORDER BY b.id DESC
+                 LIMIT 2
+             ) l
+        ORDER BY a.id, l.bid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_comma_limit_offset',
+        """
+        SELECT a.id, l.bid, l.val
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT b.id AS bid, b.val
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp
+                 ORDER BY b.id ASC
+                 LIMIT 2 OFFSET 1
+             ) l
+        ORDER BY a.id, l.bid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_fetch_with_ties',
+        """
+        SELECT a.id, l.bid, l.seq, l.val
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT b.id AS bid, b.seq, b.val
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp
+                 ORDER BY b.seq ASC
+                 FETCH FIRST 2 ROWS WITH TIES
+             ) l
+        ORDER BY a.id, l.bid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_left_join_on_true',
+        """
+        SELECT a.id, a.grp, l.bid, l.val
+        FROM t_lat18_a a
+        LEFT JOIN LATERAL (
+            SELECT b.id AS bid, b.val
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+            ORDER BY b.id
+            LIMIT 2
+        ) l ON true
+        ORDER BY a.id, l.bid NULLS LAST;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_left_join_on_eq_cond_with_nulls',
+        """
+        SELECT a.id, a.threshold, l.bid, l.k, l.val
+        FROM t_lat18_a a
+        LEFT JOIN LATERAL (
+            SELECT b.id AS bid, b.k, b.val
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+        ) l ON l.val = a.threshold
+        ORDER BY a.id, l.bid NULLS LAST;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_inner_join_on_lt_cond',
+        """
+        SELECT a.id, a.threshold, l.bid, l.val
+        FROM t_lat18_a a
+        INNER JOIN LATERAL (
+            SELECT b.id AS bid, b.val
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+        ) l ON l.val < a.threshold
+        ORDER BY a.id, l.bid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_ungrouped_agg_inner_and_left',
+        """
+        SELECT a.id,
+               lin.cnt AS in_cnt,
+               lin.sval AS in_sum,
+               lin.csum AS in_csum,
+               lleft.cnt AS left_cnt,
+               lleft.sval AS left_sum,
+               lleft.csum AS left_csum
+        FROM t_lat18_a a
+        INNER JOIN LATERAL (
+            SELECT COUNT(*) AS cnt, SUM(b.val) AS sval, COALESCE(SUM(b.val), 0) AS csum
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+        ) lin ON true
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS cnt, SUM(b.val) AS sval, COALESCE(SUM(b.val), 0) AS csum
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+        ) lleft ON true
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_group_by',
+        """
+        SELECT a.id, l.seq, l.cnt, l.sval
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT b.seq, COUNT(*) AS cnt, COALESCE(SUM(b.val), 0) AS sval
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp
+                 GROUP BY b.seq
+             ) l
+        ORDER BY a.id, l.seq;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_union_all',
+        """
+        SELECT a.id, l.tag, l.bid, l.val
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT 1 AS tag, b.id AS bid, b.val
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp AND b.seq <= 20
+                 UNION ALL
+                 SELECT 2 AS tag, b.id AS bid, b.val
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp AND b.seq > 20
+             ) l
+        ORDER BY a.id, l.tag, l.bid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_chained',
+        """
+        SELECT a.id, b.bid, c.cid, c.score
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT tb.id AS bid
+                 FROM t_lat18_b tb
+                 WHERE tb.k = a.grp
+             ) b,
+             LATERAL (
+                 SELECT tc.id AS cid, tc.score
+                 FROM t_lat18_c tc
+                 WHERE tc.b_id = b.bid AND tc.a_id = a.id
+             ) c
+        ORDER BY a.id, b.bid, c.cid;
+        """,
+    )
+    assert_parity(
+        'item18_lateral_unnest_fallback',
+        """
+        SELECT a.id, u.x
+        FROM t_lat18_a a,
+             LATERAL unnest(ARRAY[1, a.id]) AS u(x)
+        ORDER BY a.id, u.x;
+        """,
+        expect_yaap=False,
+    )
+
+    # Part B: Cross-level nested decorrelation
+    assert_parity(
+        'item18_nested3_exists_grandparent_and_parent',
+        """
+        SELECT a.id, a.grp
+        FROM t_lat18_a a
+        WHERE EXISTS (
+            SELECT 1
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+              AND EXISTS (
+                  SELECT 1
+                  FROM t_lat18_c c
+                  WHERE c.b_id = b.id AND c.a_id = a.id
+              )
+        )
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_nested3_not_exists_grandparent',
+        """
+        SELECT a.id, a.grp
+        FROM t_lat18_a a
+        WHERE EXISTS (
+            SELECT 1
+            FROM t_lat18_b b
+            WHERE b.k = a.grp
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM t_lat18_c c
+                  WHERE c.b_id = b.id AND c.a_id = a.id
+              )
+        )
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_nested3_scalar_agg_grandparent',
+        """
+        SELECT a.id,
+               (
+                   SELECT COALESCE(SUM(
+                       (
+                           SELECT COALESCE(SUM(c.score), 0)
+                           FROM t_lat18_c c
+                           WHERE c.b_id = b.id AND c.a_id = a.id
+                       )
+                   ), 0)
+                   FROM t_lat18_b b
+                   WHERE b.k = a.grp
+               ) AS total_score,
+               (
+                   SELECT COUNT(*)
+                   FROM t_lat18_b b
+                   WHERE b.k = a.grp
+                     AND (
+                         SELECT COUNT(*)
+                         FROM t_lat18_c c
+                         WHERE c.b_id = b.id AND c.k = a.grp
+                     ) >= 2
+               ) AS cnt_ge2
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_nested3_exists_null_keys_eq_and_is_not_distinct',
+        """
+        SELECT a.id,
+               EXISTS (
+                   SELECT 1 FROM t_lat18_b b
+                   WHERE b.k = a.grp
+                     AND EXISTS (SELECT 1 FROM t_lat18_c c WHERE c.k = a.grp AND c.b_id = b.id)
+               ) AS eq_hit,
+               EXISTS (
+                   SELECT 1 FROM t_lat18_b b
+                   WHERE b.k IS NOT DISTINCT FROM a.grp
+                     AND EXISTS (SELECT 1 FROM t_lat18_c c WHERE c.k IS NOT DISTINCT FROM a.grp AND c.b_id = b.id)
+               ) AS nd_hit
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_nested_lateral_and_subquery_multi_level',
+        """
+        SELECT a.id, l.bid, l.max_score, l.has_match
+        FROM t_lat18_a a,
+             LATERAL (
+                 SELECT b.id AS bid,
+                        (SELECT MAX(c.score) FROM t_lat18_c c WHERE c.b_id = b.id AND c.a_id = a.id) AS max_score,
+                        EXISTS (SELECT 1 FROM t_lat18_c c WHERE c.b_id = b.id AND c.a_id = a.id) AS has_match
+                 FROM t_lat18_b b
+                 WHERE b.k = a.grp
+             ) l
+        ORDER BY a.id, l.bid;
+        """,
+    )
+
+    # Part C: ARRAY(SELECT ...) (ARRAY_SUBLINK)
+    assert_parity(
+        'item18_array_sublink_corr_ordered',
+        """
+        SELECT a.id,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp ORDER BY b.id) AS vals
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_corr_unordered_unique_and_card',
+        """
+        SELECT a.id,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp AND b.seq = 10) AS single_val,
+               cardinality(ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp)) AS n_vals
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_corr_outer_expr',
+        """
+        SELECT a.id,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp + 1 ORDER BY b.id) AS vals
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_corr_lt_and_limit',
+        """
+        SELECT a.id,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k < a.grp ORDER BY b.id) AS lt_all,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k < a.grp ORDER BY b.id LIMIT 2) AS lt_lim2,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp ORDER BY b.id LIMIT 2) AS eq_lim2
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_corr_text_and_numeric',
+        """
+        SELECT a.id,
+               ARRAY(SELECT b.note FROM t_lat18_b b WHERE b.k = a.grp ORDER BY b.id) AS notes,
+               ARRAY(SELECT b.num FROM t_lat18_b b WHERE b.k = a.grp ORDER BY b.id) AS nums
+        FROM t_lat18_a a
+        ORDER BY a.id;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_uncorr_and_empty',
+        """
+        SELECT ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = 1 ORDER BY b.id) AS non_empty,
+               ARRAY(SELECT b.val FROM t_lat18_b b WHERE false) AS empty_arr;
+        """,
+    )
+    assert_parity(
+        'item18_array_sublink_in_where',
+        """
+        SELECT a.id
+        FROM t_lat18_a a
+        WHERE cardinality(ARRAY(SELECT b.val FROM t_lat18_b b WHERE b.k = a.grp ORDER BY b.id)) > 0
+        ORDER BY a.id;
+        """,
+    )
+
+
+def test_item18_wave2():
+    checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        DROP TABLE IF EXISTS t_rec18_org, t_rec18_edges, t_rec18_nodes64, t_rec18_bpchar;
+        CREATE TABLE t_rec18_org (
+            id INT,
+            parent_id INT,
+            name TEXT,
+            weight INT
+        );
+        INSERT INTO t_rec18_org VALUES
+            (1, NULL, 'root', 10),
+            (2, 1, 'eng', 20),
+            (3, 1, 'sales', 15),
+            (4, 2, 'db', 30),
+            (5, 2, 'opt', 25),
+            (6, 4, 'vec', 40),
+            (7, 3, 'emea', 12),
+            (10, NULL, 'orphan', 5);
+
+        CREATE TABLE t_rec18_edges (
+            src INT,
+            dst INT,
+            label TEXT
+        );
+        INSERT INTO t_rec18_edges VALUES
+            (1, 2, 'e12'),
+            (2, 3, 'e23'),
+            (3, 1, NULL),
+            (2, 4, 'e24'),
+            (4, 2, 'e42'),
+            (3, 3, 'self');
+
+        CREATE TABLE t_rec18_nodes64 (id INT);
+        INSERT INTO t_rec18_nodes64 SELECT g FROM generate_series(1, 64) g;
+
+        CREATE TABLE t_rec18_bpchar (
+            code CHAR(4),
+            next_code CHAR(4)
+        );
+        INSERT INTO t_rec18_bpchar VALUES
+            ('a   ', 'b '),
+            ('b', 'c   '),
+            ('c   ', 'a');
+    """)
+
+    # 1. Tree traversal with base-table join and path concatenation
+    assert_parity(
+        'item18_rec_tree_traversal',
+        """
+        WITH RECURSIVE tree(id, depth, total_w, path) AS (
+            SELECT id, 0, weight, name
+            FROM t_rec18_org
+            WHERE parent_id IS NULL AND id = 1
+            UNION ALL
+            SELECT o.id, t.depth + 1, t.total_w + o.weight, t.path || '->' || o.name
+            FROM t_rec18_org o
+            JOIN tree t ON o.parent_id = t.id
+        )
+        SELECT id, depth, total_w, path
+        FROM tree
+        ORDER BY id;
+        """,
+    )
+
+    # 2. VALUES anchor + expressions / string concatenation
+    assert_parity(
+        'item18_rec_values_anchor',
+        """
+        WITH RECURSIVE r(n, s) AS (
+            VALUES (1, 'a'::text), (2, 'b'::text)
+            UNION ALL
+            SELECT n + 2, s || 'x'
+            FROM r
+            WHERE n < 6
+        )
+        SELECT n, s FROM r ORDER BY n, s;
+        """,
+    )
+
+    # 3. Deep recursion (> 2048 rounds): small-round compaction without leaks
+    assert_parity(
+        'item18_rec_deep_2500_rounds',
+        """
+        WITH RECURSIVE r(n) AS (
+            SELECT 1
+            UNION ALL
+            SELECT n + 1 FROM r WHERE n < 2500
+        )
+        SELECT count(*), min(n), max(n), sum(n) FROM r;
+        """,
+    )
+
+    # 4. Wide fan-out round (>= 2048 rows in a single round): zero-copy chain linking
+    assert_parity(
+        'item18_rec_wide_fanout_4096_rows',
+        """
+        WITH RECURSIVE r(lvl, x) AS (
+            SELECT 0, id FROM t_rec18_nodes64
+            UNION ALL
+            SELECT r.lvl + 1, k.id * 100 + r.x
+            FROM r
+            JOIN t_rec18_nodes64 k ON r.lvl = 0
+        )
+        SELECT lvl, count(*), sum(x)
+        FROM r
+        GROUP BY lvl
+        ORDER BY lvl;
+        """,
+    )
+
+    # 5. UNION dedup on cyclic graphs, with NULLs and TEXT
+    assert_parity(
+        'item18_rec_union_cycle_null_text',
+        """
+        WITH RECURSIVE g(node, tag) AS (
+            SELECT 1, NULL::text
+            UNION ALL
+            SELECT 1, NULL::text
+            UNION
+            SELECT e.dst, e.label
+            FROM g
+            JOIN t_rec18_edges e ON e.src = g.node
+        )
+        SELECT node, tag
+        FROM g
+        ORDER BY node, tag NULLS LAST;
+        """,
+    )
+
+    # 6. UNION dedup on cyclic bpchar (trailing-space equality)
+    assert_parity(
+        'item18_rec_union_cycle_bpchar',
+        """
+        WITH RECURSIVE b(c) AS (
+            SELECT 'a'::char(4)
+            UNION
+            SELECT p.next_code
+            FROM b
+            JOIN t_rec18_bpchar p ON p.code = b.c
+        )
+        SELECT c, length(c) FROM b ORDER BY c;
+        """,
+    )
+
+    # 7. UNION dedup with NUMERIC
+    assert_numeric_parity(
+        'item18_rec_union_numeric_cycle',
+        """
+        WITH RECURSIVE r(v) AS (
+            SELECT 1.50::numeric
+            UNION
+            SELECT CASE WHEN v < 3.00 THEN (v + 0.50)::numeric(10, 2) ELSE 1.50::numeric(10, 2) END
+            FROM r
+        )
+        SELECT v FROM r ORDER BY v;
+        """,
+    )
+
+    # 8. Empty anchor (0 rows)
+    assert_parity(
+        'item18_rec_empty_anchor',
+        """
+        WITH RECURSIVE r(id, name) AS (
+            SELECT id, name FROM t_rec18_org WHERE id < 0
+            UNION ALL
+            SELECT r.id + 1, o.name
+            FROM r
+            JOIN t_rec18_org o ON o.id = r.id
+        )
+        SELECT id, name FROM r ORDER BY id;
+        """,
+    )
+
+    # 9. Multi-reference consumer (self-join, GROUP BY, ORDER BY, LIMIT)
+    assert_parity(
+        'item18_rec_multi_ref_consumer',
+        """
+        WITH RECURSIVE r(n, grp) AS (
+            SELECT 1, 1 % 2
+            UNION ALL
+            SELECT n + 1, (n + 1) % 2 FROM r WHERE n < 8
+        )
+        SELECT a.n, b.n, a.grp
+        FROM r a
+        JOIN r b ON a.n + 2 = b.n AND a.grp = b.grp
+        ORDER BY a.n DESC
+        LIMIT 3;
+        """,
+    )
+
+    # 10. Chained recursive CTEs and mixed MATERIALIZED CTEs
+    assert_parity(
+        'item18_rec_chained_and_mixed_ctes',
+        """
+        WITH RECURSIVE
+        roots AS MATERIALIZED (
+            SELECT id, weight FROM t_rec18_org WHERE parent_id IS NULL
+        ),
+        r1(id, w) AS (
+            SELECT id, weight FROM roots WHERE id = 1
+            UNION ALL
+            SELECT o.id, o.weight FROM t_rec18_org o JOIN r1 ON o.parent_id = r1.id
+        ),
+        r2(id, lvl) AS (
+            SELECT id, 0 FROM r1 WHERE w >= 20
+            UNION ALL
+            SELECT id, lvl + 1 FROM r2 WHERE lvl < 2
+        )
+        SELECT r2.id, count(*), max(r1.w)
+        FROM r2
+        JOIN r1 ON r1.id = r2.id
+        GROUP BY r2.id
+        ORDER BY r2.id;
+        """,
+    )
+
+    # 11. Recursive CTE inside derived table joined with base relation
+    assert_parity(
+        'item18_rec_derived_table_join',
+        """
+        SELECT o.name, d.n
+        FROM (
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < 5
+            )
+            SELECT n FROM seq
+        ) d
+        JOIN t_rec18_org o ON o.id = d.n
+        ORDER BY d.n;
+        """,
+    )
+
+    # 12. Integer arithmetic promotion and unconstrained NUMERIC + constrained typmod mix
+    assert_parity(
+        'item18_rec_int_widening',
+        """
+        WITH RECURSIVE r(x) AS (
+            SELECT 1::bigint
+            UNION ALL
+            SELECT x * 1000 + 2::int2 FROM r WHERE x < 1000000
+        )
+        SELECT x FROM r ORDER BY x;
+        """,
+    )
+    assert_numeric_parity(
+        'item18_rec_numeric_widening',
+        """
+        WITH RECURSIVE r(x) AS (
+            SELECT 1::numeric
+            UNION ALL
+            SELECT (x + 0.001)::numeric(8, 3) FROM r WHERE x < 1.005
+        )
+        SELECT x FROM r ORDER BY x;
+        """,
+    )
+
+    # 13. Duplicate output columns
+    assert_parity(
+        'item18_rec_duplicate_cols',
+        """
+        WITH RECURSIVE r(a, b) AS (
+            SELECT 1, 1
+            UNION ALL
+            SELECT a + 1, a + 1 FROM r WHERE a < 4
+        )
+        SELECT a, b FROM r ORDER BY a;
+        """,
+    )
+
+    # 14. EXPLAIN (ANALYZE, COSTS OFF) reports YAAP optimizer & RECURSIVE_CTE
+    for workers in (1, 4):
+        exp = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + """
+            EXPLAIN (ANALYZE, COSTS OFF)
+            WITH RECURSIVE r(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM r WHERE n < 5
+            )
+            SELECT sum(n) FROM r;
+            """
+        )
+        if 'Planner: YAAP optimizer' not in exp or 'RECURSIVE_CTE' not in exp:
+            raise AssertionError(
+                f'item18_rec_explain_analyze (workers={workers}) missing YAAP/RECURSIVE_CTE:\n{exp}'
+            )
+
+    # 15. Correlated LATERAL (WITH RECURSIVE ...) cleanly stays on PostgreSQL
+    assert_parity(
+        'item18_rec_lateral_fallback',
+        """
+        SELECT o.id, l.k
+        FROM t_rec18_org o
+        CROSS JOIN LATERAL (
+            WITH RECURSIVE r(k) AS (
+                SELECT o.id
+                UNION ALL
+                SELECT k + 10 FROM r WHERE k < o.id + 20
+            )
+            SELECT k FROM r
+        ) l
+        WHERE o.id IN (1, 2)
+        ORDER BY o.id, l.k;
+        """,
+        expect_yaap=False,
+    )
+
+    # 16. CYCLE & SEARCH clauses cleanly stay on PostgreSQL
+    assert_parity(
+        'item18_rec_cycle_clause_fallback',
+        """
+        WITH RECURSIVE g(node) AS (
+            SELECT 1
+            UNION ALL
+            SELECT e.dst FROM g JOIN t_rec18_edges e ON e.src = g.node
+        ) CYCLE node SET is_cycle USING path
+        SELECT node, is_cycle FROM g ORDER BY path;
+        """,
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item18_rec_search_clause_fallback',
+        """
+        WITH RECURSIVE t(id, name) AS (
+            SELECT id, name FROM t_rec18_org WHERE parent_id IS NULL AND id = 1
+            UNION ALL
+            SELECT o.id, o.name FROM t_rec18_org o JOIN t ON o.parent_id = t.id
+        ) SEARCH DEPTH FIRST BY name SET ord
+        SELECT id, name FROM t ORDER BY ord;
+        """,
+        expect_yaap=False,
+    )
+
+    # 17. statement_timeout cancellation on infinite recursion & follow-up session recovery
+    session_cmd = [
+        PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE,
+        '-qAtF', '\t', '-R', '\x1e', '-P', 'null=<<NULL>>', '-P', 'pager=off',
+    ]
+    for workers in (1, 4):
+        res = subprocess.run(
+            session_cmd,
+            input=f"""
+LOAD {quote(LIBRARY)};
+SET search_path TO {SCHEMA}, public;
+SET pg_yaap.enabled = on;
+SET pg_yaap.parallel_max_workers = {workers};
+SET pg_yaap.memory_limit = '256MB';
+SET statement_timeout = '400ms';
+WITH RECURSIVE inf(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM inf
+)
+SELECT * FROM inf;
+SET statement_timeout = '15s';
+EXPLAIN (ANALYZE, COSTS OFF)
+WITH RECURSIVE ok(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM ok WHERE n < 6
+)
+SELECT sum(n), count(*) FROM ok;
+WITH RECURSIVE ok(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM ok WHERE n < 6
+)
+SELECT sum(n), count(*) FROM ok;
+""",
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            raise AssertionError(
+                f'item18_rec_timeout_recovery (workers={workers}) session died (rc={res.returncode}):\n'
+                f'stdout:\n{res.stdout}\nstderr:\n{res.stderr}'
+            )
+        if 'statement timeout' not in res.stderr:
+            raise AssertionError(
+                f'item18_rec_timeout_recovery (workers={workers}) missing timeout error:\n{res.stderr}'
+            )
+        if ('Planner: YAAP optimizer' not in res.stdout or
+                'RECURSIVE_CTE' not in res.stdout or
+                '21\t6' not in res.stdout):
+            raise AssertionError(
+                f'item18_rec_timeout_recovery (workers={workers}) follow-up query failed to run on YAAP:\n{res.stdout}'
+            )
+    print('[PASS] item18_rec_timeout_recovery', flush=True)
+
+    print('  [PASS] test_item18_wave2 (WITH RECURSIVE CTEs)')
+
+
 def main():
     setup_schema()
     try:
@@ -3376,6 +4171,8 @@ def main():
         test_item15()
         test_item16()
         test_item17()
+        test_item18_wave1()
+        test_item18_wave2()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

@@ -346,6 +346,33 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
             stats.cardinality = op.estimated_cardinality;
             return stats;
         }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            if (op.children.size() == 3 && op.children[0] && op.children[2]) {
+                auto& rec = static_cast<LogicalRecursiveCTE&>(op);
+                RelationStats producer_stats = Extract(*op.children[0]);
+                producer_stats.cardinality = std::max<size_t>(1, producer_stats.cardinality * 4);
+                auto prev_it = cte_stats_.find(rec.table_index.index);
+                bool had_prev = (prev_it != cte_stats_.end());
+                CteStatsEntry prev_entry;
+                if (had_prev) {
+                    prev_entry = std::move(prev_it->second);
+                }
+                RegisterCTEStats(rec.table_index.index, std::move(producer_stats), rec.output_bindings);
+                RelationStats consumer_stats = Extract(*op.children[2]);
+                if (had_prev) {
+                    cte_stats_[rec.table_index.index] = std::move(prev_entry);
+                } else {
+                    cte_stats_.erase(rec.table_index.index);
+                }
+                return consumer_stats;
+            }
+            if (op.children.size() == 3 && op.children[2]) {
+                return Extract(*op.children[2]);
+            }
+            RelationStats stats;
+            stats.cardinality = op.estimated_cardinality;
+            return stats;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF:
             return ExtractCTERefStats(static_cast<LogicalCTERef&>(op));
         case LogicalOperatorType::LOGICAL_LIMIT:

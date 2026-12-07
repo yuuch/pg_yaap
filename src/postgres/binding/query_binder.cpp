@@ -335,6 +335,12 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				return CollectProducedOutputs(input->children[1].get());
 			break;
 		}
+		case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+		{
+			if (input->children.size() == 3)
+				return CollectProducedOutputs(input->children[2].get());
+			break;
+		}
 		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
 		{
 			auto *cte_ref = static_cast<yaap::LogicalCTERef *>(input);
@@ -551,6 +557,9 @@ CollectCorrelatedColumnsFromPlan(yaap::LogicalOperator *op,
 	};
 	switch (op->type)
 	{
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+			collect_list(static_cast<yaap::LogicalGet *>(op)->filters);
+			break;
 		case yaap::LogicalOperatorType::LOGICAL_FILTER:
 			collect_list(static_cast<yaap::LogicalFilter *>(op)->expressions);
 			break;
@@ -598,8 +607,18 @@ CollectCorrelatedColumnsFromPlan(yaap::LogicalOperator *op,
 			CollectColumnBindingsInternal(lim->limit_offset.get(), allowed_tables, bindings, seen);
 			break;
 		}
+		case yaap::LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			CollectColumnBindingsInternal(
+				static_cast<yaap::LogicalExpandRows *>(op)->repeat_count.get(),
+				allowed_tables, bindings, seen);
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_VALUES:
+			for (auto &row : static_cast<yaap::LogicalValues *>(op)->rows)
+				collect_list(row);
+			break;
 		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 			collect_list(static_cast<yaap::LogicalComparisonJoin *>(op)->conditions);
 			break;
 		default:
@@ -650,6 +669,10 @@ CollectOutputTables(yaap::LogicalOperator *op, std::set<size_t> &table_indexes)
 		case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 			if (op->children.size() == 2)
 				CollectOutputTables(op->children[1].get(), table_indexes);
+			return;
+		case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+			if (op->children.size() == 3)
+				CollectOutputTables(op->children[2].get(), table_indexes);
 			return;
 		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
 			table_indexes.insert(static_cast<yaap::LogicalCTERef *>(op)->table_index.index);
@@ -818,7 +841,8 @@ BuildDependentJoin(QueryBinder &binder,
 	}
 	else if (subquery->sublink_name == "ROWCOMPARE" ||
 			 subquery->sublink_name == "EXPR" ||
-			 subquery->sublink_name == "MULTIEXPR")
+			 subquery->sublink_name == "MULTIEXPR" ||
+			 subquery->sublink_name == "ARRAY")
 	{
 		join_type = yaap::JOIN_SINGLE;
 	}
@@ -1299,7 +1323,10 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 				plan = std::move(join_plan);
 				return true;
 			}
-			if (subquery->sublink_type != 3 && subquery->sublink_type != 4 && subquery->sublink_type != 5)
+			if (subquery->sublink_type != 3 &&
+				subquery->sublink_type != 4 &&
+				subquery->sublink_type != 5 &&
+				subquery->sublink_type != static_cast<int>(ARRAY_SUBLINK))
 				return false;
 
 			auto outputs = CollectProducedOutputs(subquery->subquery_plan.get());
@@ -1400,9 +1427,17 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		return expression;
 
 	yaap::LogicalOperator *eff_input = SkipTransparentOperators(input);
-	while (eff_input && eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
-		   eff_input->children.size() == 2 && eff_input->children[1] != nullptr)
-		eff_input = SkipTransparentOperators(eff_input->children[1].get());
+	while (eff_input &&
+		   ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+			 eff_input->children.size() == 2 && eff_input->children[1] != nullptr) ||
+			(eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
+			 eff_input->children.size() == 3 && eff_input->children[2] != nullptr)))
+	{
+		eff_input = SkipTransparentOperators(
+			eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE
+				? eff_input->children[2].get()
+				: eff_input->children[1].get());
+	}
 
 	{
 		const std::string raw_fp = ExpressionSemanticKey(expression.get());
@@ -1545,6 +1580,13 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 							local_tables.insert(static_cast<const yaap::LogicalMaterializedCTE *>(op)->table_index.index);
 							break;
+						case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+						{
+							const auto *rec = static_cast<const yaap::LogicalRecursiveCTE *>(op);
+							local_tables.insert(rec->table_index.index);
+							local_tables.insert(rec->working_table_index.index);
+							break;
+						}
 						case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
 							local_tables.insert(static_cast<const yaap::LogicalCTERef *>(op)->table_index.index);
 							break;
@@ -1969,6 +2011,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		input->children.size() == 2 && input->children[1] != nullptr)
 		return RewriteToProducedBinding(input->children[1].get(), std::move(expression));
 
+	if (input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
+		input->children.size() == 3 && input->children[2] != nullptr)
+		return RewriteToProducedBinding(input->children[2].get(), std::move(expression));
+
 	if (input->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT &&
 		input->children.size() == 1 && input->children[0] != nullptr)
 		return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
@@ -2070,6 +2116,142 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 	return expression;
 }
 
+std::unique_ptr<yaap::LogicalOperator>
+WrapArraySublinkPlan(QueryBinder &binder,
+					 std::unique_ptr<yaap::LogicalOperator> sub_plan,
+					 const LogicalType &sublink_lt,
+					 std::unique_ptr<yaap::BoundConstantExpression> empty_arr_const)
+{
+	if (!sub_plan || !empty_arr_const)
+		throw yaap::UnsupportedQueryException("Invalid ARRAY_SUBLINK plan");
+
+	auto outputs = CollectProducedOutputs(sub_plan.get());
+	if (outputs.size() != 1)
+		throw yaap::UnsupportedQueryException("ARRAY(SELECT ...) subquery must return 1 column");
+
+	auto convert_orders = [](const std::vector<yaap::OrderByNode> &orders, bool clone) {
+		std::vector<yaap::AggregateOrderKey> out;
+		out.reserve(orders.size());
+		for (const auto &ord : orders)
+		{
+			auto expr = clone
+				? (ord.expression ? ord.expression->Copy() : nullptr)
+				: std::move(const_cast<yaap::OrderByNode &>(ord).expression);
+			const uint32_t coll_tag = expr ? expr->return_type.collation_tag : 0u;
+			out.push_back(yaap::AggregateOrderKey{
+				std::move(expr), ord.ascending, ord.nulls_first, coll_tag});
+		}
+		return out;
+	};
+
+	auto make_output_col_ref = [&]() {
+		const auto &o = outputs.front();
+		const LogicalType lt = o.logical_type.IsValid() ? o.logical_type : LogicalType::Invalid();
+		auto ref = std::make_unique<yaap::BoundColumnRefExpression>(
+			o.binding, o.table_name.empty() ? "array_subq" : o.table_name, o.name, lt);
+		ref->not_null = o.not_null;
+		return ref;
+	};
+
+	std::unique_ptr<yaap::Expression> val_expr;
+	std::vector<yaap::AggregateOrderKey> agg_order_by;
+	std::unique_ptr<yaap::LogicalOperator> agg_input;
+
+	if (sub_plan->type == yaap::LogicalOperatorType::LOGICAL_ORDER &&
+		sub_plan->children.size() == 1)
+	{
+		auto *ord = static_cast<yaap::LogicalOrder *>(sub_plan.get());
+		agg_order_by = convert_orders(ord->orders, false);
+		agg_input = std::move(ord->children[0]);
+		val_expr = make_output_col_ref();
+	}
+	else if (sub_plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
+			 sub_plan->children.size() == 1 &&
+			 static_cast<yaap::LogicalProjection *>(sub_plan.get())->expressions.size() == 1 &&
+			 sub_plan->children[0] != nullptr &&
+			 sub_plan->children[0]->type == yaap::LogicalOperatorType::LOGICAL_ORDER &&
+			 sub_plan->children[0]->children.size() == 1)
+	{
+		auto *proj = static_cast<yaap::LogicalProjection *>(sub_plan.get());
+		auto *ord = static_cast<yaap::LogicalOrder *>(proj->children[0].get());
+		agg_order_by = convert_orders(ord->orders, false);
+		val_expr = std::move(proj->expressions[0]);
+		agg_input = std::move(ord->children[0]);
+	}
+	else if (sub_plan->type == yaap::LogicalOperatorType::LOGICAL_LIMIT &&
+			 sub_plan->children.size() == 1 &&
+			 sub_plan->children[0] != nullptr &&
+			 sub_plan->children[0]->type == yaap::LogicalOperatorType::LOGICAL_ORDER)
+	{
+		auto *ord = static_cast<yaap::LogicalOrder *>(sub_plan->children[0].get());
+		agg_order_by = convert_orders(ord->orders, true);
+		agg_input = std::move(sub_plan);
+		val_expr = make_output_col_ref();
+	}
+	else if (sub_plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
+			 sub_plan->children.size() == 1 &&
+			 static_cast<yaap::LogicalProjection *>(sub_plan.get())->expressions.size() == 1 &&
+			 sub_plan->children[0] != nullptr &&
+			 sub_plan->children[0]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT &&
+			 sub_plan->children[0]->children.size() == 1 &&
+			 sub_plan->children[0]->children[0] != nullptr &&
+			 sub_plan->children[0]->children[0]->type == yaap::LogicalOperatorType::LOGICAL_ORDER)
+	{
+		auto *proj = static_cast<yaap::LogicalProjection *>(sub_plan.get());
+		auto *ord = static_cast<yaap::LogicalOrder *>(proj->children[0]->children[0].get());
+		agg_order_by = convert_orders(ord->orders, true);
+		val_expr = std::move(proj->expressions[0]);
+		agg_input = std::move(proj->children[0]);
+	}
+	else
+	{
+		agg_input = std::move(sub_plan);
+		val_expr = make_output_col_ref();
+	}
+
+	if (!val_expr || !val_expr->return_type.IsValid() || !val_expr->return_type.IsPassThroughSafe())
+		throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK element expression type");
+
+	bool found_agg = false;
+	yaap::core::BoundAggregateFunction bound_agg =
+		yaap::core::AggregateRegistry::Instance().Resolve(
+			"array_agg", {val_expr->return_type}, false, sublink_lt, &found_agg);
+	if (!found_agg || !bound_agg.IsValid())
+		throw yaap::UnsupportedQueryException("Failed to resolve array_agg for ARRAY_SUBLINK");
+
+	auto agg_fn = std::make_unique<yaap::BoundAggregateExpression>(
+		"array_agg", std::move(bound_agg), false, sublink_lt);
+	agg_fn->children.push_back(std::move(val_expr));
+	agg_fn->order_by = std::move(agg_order_by);
+
+	auto agg_op = std::make_unique<yaap::LogicalAggregate>(
+		binder.GenerateTableIndex(), binder.GenerateTableIndex());
+	agg_op->estimated_cardinality = 1;
+	agg_op->aggregate_names.push_back("array_agg");
+	agg_op->expressions.push_back(std::move(agg_fn));
+	agg_op->children.push_back(std::move(agg_input));
+
+	auto agg_ref = std::make_unique<yaap::BoundColumnRefExpression>(
+		yaap::ColumnBinding{agg_op->aggregate_index, yaap::ProjectionIndex{0}},
+		"agg",
+		"array_agg",
+		sublink_lt);
+
+	auto coal_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		yaap::core::NativeKernelId::kCoalesce, "coalesce", {sublink_lt, sublink_lt}, sublink_lt);
+	auto coal_fn = std::make_unique<yaap::BoundFunctionExpression>(
+		"coalesce", std::move(coal_bf), sublink_lt);
+	coal_fn->children.push_back(std::move(agg_ref));
+	coal_fn->children.push_back(std::move(empty_arr_const));
+
+	auto out_proj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
+	out_proj->estimated_cardinality = 1;
+	out_proj->output_names.push_back("array");
+	out_proj->expressions.push_back(std::move(coal_fn));
+	out_proj->children.push_back(std::move(agg_op));
+	return out_proj;
+}
+
 }  // namespace binder_detail
 
 QueryBinder::QueryBinder(TypeRegistry &type_registry,
@@ -2079,7 +2261,45 @@ QueryBinder::QueryBinder(TypeRegistry &type_registry,
 	  parent_(parent),
 	  bound_params_(parent != nullptr ? parent->bound_params_ : bound_params),
 	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_),
-	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_) {}
+	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_)
+{
+	if (parent_ != nullptr)
+		active_recursive_ctes_ = parent_->active_recursive_ctes_;
+}
+
+QueryBinder
+QueryBinder::MakeUncorrelatedSubBinder()
+{
+	QueryBinder sub(type_registry_, nullptr, bound_params_);
+	sub.referenced_relids_ = referenced_relids_;
+	sub.uses_temp_table_ = uses_temp_table_;
+	sub.next_table_index_ = next_table_index_;
+	sub.cte_scopes_ = cte_scopes_;
+	sub.active_recursive_ctes_ = active_recursive_ctes_;
+	return sub;
+}
+
+void
+QueryBinder::ValidateRtable(::List *rtable)
+{
+	ListCell *rte_check_lc = nullptr;
+	foreach(rte_check_lc, rtable)
+	{
+		auto *rte = static_cast<RangeTblEntry *>(lfirst(rte_check_lc));
+		if (!rte)
+			continue;
+		if (rte->securityQuals != NIL)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: RTE securityQuals present");
+		if (rte->security_barrier)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
+		if (rte->tablesample != nullptr && rte->rtekind != RTE_RELATION)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE on non-relation RTE");
+		if (rte->lateral && rte->rtekind != RTE_SUBQUERY)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: LATERAL RTE");
+		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+	}
+}
 
 void
 QueryBinder::RecordReferencedRelid(uint32_t relid)
@@ -2291,11 +2511,29 @@ QueryBinder::BindFromExprList(::List *fromlist)
 		}
 		else
 		{
-			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-			cp->children.push_back(std::move(left_child));
-			cp->children.push_back(std::move(child));
-			PropagateCrossProductCardinality(*cp);
-			left_child = std::move(cp);
+			std::set<size_t> left_tables;
+			CollectOutputTables(left_child.get(), left_tables);
+			auto corr = CollectCorrelatedColumnsFromPlan(child.get(), left_tables);
+			if (!corr.empty())
+			{
+				auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+				dep->dependent = true;
+				dep->perform_delim = true;
+				dep->is_lateral_join = true;
+				dep->correlated_columns = std::move(corr);
+				dep->estimated_cardinality = left_child->estimated_cardinality;
+				dep->children.push_back(std::move(left_child));
+				dep->children.push_back(std::move(child));
+				left_child = std::move(dep);
+			}
+			else
+			{
+				auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+				cp->children.push_back(std::move(left_child));
+				cp->children.push_back(std::move(child));
+				PropagateCrossProductCardinality(*cp);
+				left_child = std::move(cp);
+			}
 		}
 	}
 	return left_child;
@@ -2584,8 +2822,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (rte->rtekind == RTE_CTE)
 		{
-			if (rte->self_reference)
-				throw yaap::UnsupportedQueryException("Unsupported recursive CTE");
 			CommonTableExpr *cte = nullptr;
 			size_t found_scope_idx = cte_scopes_.size();
 			if (!cte_scopes_.empty() && rte->ctelevelsup < cte_scopes_.size())
@@ -2618,6 +2854,34 @@ QueryBinder::BindFromNode(::Node *pg_node)
 						break;
 				}
 			}
+			if (cte != nullptr)
+			{
+				for (size_t i = active_recursive_ctes_.size(); i-- > 0;)
+				{
+					const auto &entry = active_recursive_ctes_[i];
+					if (entry.cte == cte && entry.is_self_scope == static_cast<bool>(rte->self_reference))
+					{
+						const yaap::TableIndex ref_cte_index = rte->self_reference
+							? entry.working_cte_index
+							: entry.final_cte_index;
+						auto cte_ref = std::make_unique<yaap::LogicalCTERef>(
+							GenerateTableIndex(), ref_cte_index, entry.cte_name);
+						cte_ref->output_names = entry.output_names;
+						cte_ref->output_types.reserve(entry.output_types.size());
+						for (const auto &lt : entry.output_types)
+						{
+							ColumnTypeInfo info;
+							info.logical_type = lt;
+							cte_ref->output_types.push_back(std::move(info));
+						}
+						cte_ref->estimated_cardinality = EstimateBaseCardinality(rte);
+						RegisterOutputBindings(rtref->rtindex, rte, cte_ref.get());
+						return cte_ref;
+					}
+				}
+			}
+			if (rte->self_reference)
+				throw yaap::UnsupportedQueryException("Unsupported recursive CTE");
 			if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query))
 				throw yaap::UnsupportedQueryException("Unsupported CTE RTE");
 			QueryBinder child(type_registry_, this);
@@ -2826,7 +3090,45 @@ QueryBinder::BindFromNode(::Node *pg_node)
 		if (!left_child || !right_child)
 			throw yaap::UnsupportedQueryException("Failed to bind JoinExpr children");
 
-		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(MapPGJoinType(jexpr->jointype));
+		const int jt = MapPGJoinType(jexpr->jointype);
+		std::set<size_t> left_tables;
+		CollectOutputTables(left_child.get(), left_tables);
+		auto corr = CollectCorrelatedColumnsFromPlan(right_child.get(), left_tables);
+		if (!corr.empty())
+		{
+			if (jt != yaap::JOIN_INNER && jt != yaap::JOIN_LEFT)
+				throw yaap::UnsupportedQueryException("Unsupported LATERAL join type");
+			auto join_op = std::make_unique<yaap::LogicalDependentJoin>(jt);
+			join_op->dependent = true;
+			join_op->perform_delim = true;
+			join_op->is_lateral_join = true;
+			join_op->correlated_columns = std::move(corr);
+			join_op->estimated_cardinality = left_child->estimated_cardinality;
+			join_op->children.push_back(std::move(left_child));
+			join_op->children.push_back(std::move(right_child));
+			if (jexpr->quals != nullptr)
+			{
+				auto join_cond = BindExpression(jexpr->quals);
+				if (!join_cond)
+					throw yaap::UnsupportedQueryException("Failed to bind LATERAL JoinExpr quals");
+				if (ExpressionContainsSubquery(join_cond.get()))
+					throw yaap::UnsupportedQueryException("Unsupported subquery in LATERAL join condition");
+				bool is_const_true = false;
+				if (join_cond->type == yaap::ExpressionType::BOUND_CONSTANT)
+				{
+					const auto *c = static_cast<const yaap::BoundConstantExpression *>(join_cond.get());
+					is_const_true = !c->IsNull() &&
+						c->val.type().id == LogicalTypeId::BOOLEAN &&
+						c->val.HasInt64() &&
+						c->val.GetInt64() != 0;
+				}
+				if (!is_const_true)
+					join_op->conditions.push_back(std::move(join_cond));
+			}
+			return join_op;
+		}
+
+		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(jt);
 		join_op->children.push_back(std::move(left_child));
 		join_op->children.push_back(std::move(right_child));
 		if (join_op->children[0]->estimated_cardinality != 0 &&
@@ -3478,6 +3780,226 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 	return limit;
 }
 
+std::unique_ptr<yaap::LogicalRecursiveCTE>
+QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
+{
+	if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query))
+		throw yaap::UnsupportedQueryException("Unsupported recursive CTE query");
+	if (cte->search_clause != nullptr || cte->cycle_clause != nullptr)
+		throw yaap::UnsupportedQueryException("Unsupported recursive CTE SEARCH/CYCLE clause");
+
+	::Query *cte_q = reinterpret_cast<::Query *>(cte->ctequery);
+	if (cte_q->commandType != CMD_SELECT ||
+		cte_q->hasRowSecurity ||
+		cte_q->rowMarks != NIL ||
+		!cte_q->setOperations ||
+		!IsA(cte_q->setOperations, SetOperationStmt) ||
+		cte_q->sortClause != nullptr ||
+		cte_q->limitCount != nullptr ||
+		cte_q->limitOffset != nullptr ||
+		cte_q->distinctClause != nullptr ||
+		cte_q->hasAggs ||
+		cte_q->hasWindowFuncs ||
+		cte_q->groupClause != NIL ||
+		cte_q->groupingSets != NIL ||
+		cte_q->havingQual != nullptr ||
+		cte_q->windowClause != NIL ||
+		cte_q->cteList != NIL ||
+		(cte_q->jointree && cte_q->jointree->quals != nullptr))
+	{
+		throw yaap::UnsupportedQueryException("Unsupported recursive CTE query shape");
+	}
+
+	ValidateRtable(cte_q->rtable);
+
+	SetOperationStmt *sos = reinterpret_cast<SetOperationStmt *>(cte_q->setOperations);
+	if (sos->op != SETOP_UNION)
+		throw yaap::UnsupportedQueryException("Unsupported recursive CTE set operation (requires UNION / UNION ALL)");
+
+	const std::string cte_name = cte->ctename ? std::string(cte->ctename) : "cte";
+	const yaap::TableIndex final_cte_idx = GenerateTableIndex();
+	const yaap::TableIndex working_cte_idx = GenerateTableIndex();
+
+	QueryBinder nr_binder = MakeUncorrelatedSubBinder();
+	nr_binder.rtable_ = cte_q->rtable;
+	nr_binder.rteperminfos_ = cte_q->rteperminfos;
+	auto non_rec = nr_binder.BindSetOperation(cte_q, sos->larg);
+	next_table_index_ = nr_binder.next_table_index_;
+	if (!non_rec)
+		throw yaap::UnsupportedQueryException("Failed to bind recursive CTE non-recursive term");
+
+	auto nr_outputs = CollectProducedOutputs(non_rec.get());
+	const size_t col_count = nr_outputs.size();
+	if (col_count == 0)
+		throw yaap::UnsupportedQueryException("Recursive CTE must output at least 1 column");
+
+	std::vector<std::string> output_names;
+	output_names.reserve(col_count);
+	if (cte->ctecolnames != nullptr &&
+		static_cast<size_t>(list_length(cte->ctecolnames)) == col_count)
+	{
+		ListCell *nlc;
+		foreach(nlc, cte->ctecolnames)
+			output_names.push_back(strVal(lfirst(nlc)));
+	}
+	else
+	{
+		for (size_t i = 0; i < col_count; ++i)
+			output_names.push_back(nr_outputs[i].name);
+	}
+
+	const ::List *col_types_list = (cte->ctecoltypes != nullptr &&
+		static_cast<size_t>(list_length(cte->ctecoltypes)) == col_count)
+		? cte->ctecoltypes : sos->colTypes;
+	const ::List *col_typmods_list = (cte->ctecoltypmods != nullptr &&
+		static_cast<size_t>(list_length(cte->ctecoltypmods)) == col_count)
+		? cte->ctecoltypmods : sos->colTypmods;
+	const ::List *col_colls_list = (cte->ctecolcollations != nullptr &&
+		static_cast<size_t>(list_length(cte->ctecolcollations)) == col_count)
+		? cte->ctecolcollations : sos->colCollations;
+
+	if (col_types_list == nullptr || static_cast<size_t>(list_length(col_types_list)) != col_count)
+		throw yaap::UnsupportedQueryException("Recursive CTE missing column type metadata");
+
+	std::vector<LogicalType> common_types;
+	common_types.reserve(col_count);
+	for (size_t idx = 0; idx < col_count; ++idx)
+	{
+		const Oid col_oid = list_nth_oid(col_types_list, static_cast<int>(idx));
+		const int32 col_typmod = (col_typmods_list != nullptr &&
+			static_cast<size_t>(list_length(col_typmods_list)) == col_count)
+			? list_nth_int(col_typmods_list, static_cast<int>(idx))
+			: -1;
+		const Oid col_coll = (col_colls_list != nullptr &&
+			static_cast<size_t>(list_length(col_colls_list)) == col_count)
+			? list_nth_oid(col_colls_list, static_cast<int>(idx))
+			: InvalidOid;
+		LogicalType common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
+		if (type_is_collatable(col_oid) && !OidIsValid(col_coll))
+		{
+			common.capabilities &= static_cast<uint8_t>(
+				~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
+		}
+		if (!common.IsValid() || !common.IsPassThroughSafe())
+			throw yaap::UnsupportedQueryException("Unsupported recursive CTE column type");
+		common_types.push_back(common);
+	}
+
+	/* If non-recursive branch uses numeric precision > 18 with unconstrained DECIMAL overall,
+	 * widen common_types[idx] BEFORE binding recursive term so working_cte_idx schema matches. */
+	for (size_t idx = 0; idx < col_count; ++idx)
+	{
+		const Oid col_oid = list_nth_oid(col_types_list, static_cast<int>(idx));
+		const int32 col_typmod = (col_typmods_list != nullptr &&
+			static_cast<size_t>(list_length(col_typmods_list)) == col_count)
+			? list_nth_int(col_typmods_list, static_cast<int>(idx))
+			: -1;
+		if (col_oid == NUMERICOID && col_typmod < VARHDRSZ &&
+			common_types[idx].id == yaap::core::LogicalTypeId::DECIMAL &&
+			idx < nr_outputs.size())
+		{
+			const LogicalType &nt = nr_outputs[idx].logical_type;
+			if (nt.id == yaap::core::LogicalTypeId::DECIMAL && nt.precision > 18)
+				common_types[idx] = LogicalType::Decimal(
+					38, std::max<uint8_t>(nt.scale, common_types[idx].scale));
+			else if (nt.id == yaap::core::LogicalTypeId::DECIMAL &&
+					 nt.scale > common_types[idx].scale)
+				common_types[idx] = LogicalType::Decimal(18, nt.scale);
+			else if (nt.id == yaap::core::LogicalTypeId::BIGINT)
+				common_types[idx] = LogicalType::Decimal(38, common_types[idx].scale);
+		}
+	}
+
+	auto coerce_outputs = [&](QueryBinder &term_binder,
+							  std::unique_ptr<yaap::LogicalOperator> &branch,
+							  std::vector<ProducedOutput> &branch_outs) {
+		if (branch_outs.size() != col_count)
+			throw yaap::UnsupportedQueryException("Recursive CTE branch column count mismatch");
+		bool needs_proj = false;
+		for (size_t idx = 0; idx < col_count; ++idx)
+		{
+			if (!branch_outs[idx].logical_type.ExactEquals(common_types[idx]))
+			{
+				needs_proj = true;
+				break;
+			}
+		}
+		if (!needs_proj)
+			return;
+		auto proj = std::make_unique<yaap::LogicalProjection>(term_binder.GenerateTableIndex());
+		proj->output_names = output_names;
+		proj->expressions.reserve(col_count);
+		for (size_t idx = 0; idx < col_count; ++idx)
+		{
+			std::unique_ptr<yaap::Expression> expr;
+			if (!branch_outs[idx].logical_type.IsValid() ||
+				branch_outs[idx].logical_type.id == yaap::core::LogicalTypeId::UNTYPED_NULL)
+			{
+				expr = std::make_unique<yaap::BoundConstantExpression>(
+					yaap::core::Value::Null(common_types[idx]));
+			}
+			else
+			{
+				auto ref = std::make_unique<yaap::BoundColumnRefExpression>(
+					branch_outs[idx].binding, "rec_br", output_names[idx], branch_outs[idx].logical_type);
+				expr = branch_outs[idx].logical_type.ExactEquals(common_types[idx])
+					? std::unique_ptr<yaap::Expression>(std::move(ref))
+					: FunctionBinder::MakeExplicitCast(std::move(ref), common_types[idx], type_registry_);
+			}
+			proj->expressions.push_back(std::move(expr));
+		}
+		proj->children.push_back(std::move(branch));
+		term_binder.PropagateUnaryCardinality(*proj);
+		branch = std::move(proj);
+		branch_outs = CollectProducedOutputs(branch.get());
+	};
+
+	QueryBinder rec_binder = MakeUncorrelatedSubBinder();
+	rec_binder.rtable_ = cte_q->rtable;
+	rec_binder.rteperminfos_ = cte_q->rteperminfos;
+	rec_binder.active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
+		cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, true});
+	auto rec_plan = rec_binder.BindSetOperation(cte_q, sos->rarg);
+	next_table_index_ = rec_binder.next_table_index_;
+	if (!rec_plan)
+		throw yaap::UnsupportedQueryException("Failed to bind recursive CTE recursive term");
+
+	auto rec_outputs = CollectProducedOutputs(rec_plan.get());
+
+	coerce_outputs(nr_binder, non_rec, nr_outputs);
+	next_table_index_ = std::max(next_table_index_, nr_binder.next_table_index_);
+	coerce_outputs(rec_binder, rec_plan, rec_outputs);
+	next_table_index_ = std::max(next_table_index_, rec_binder.next_table_index_);
+
+	if (!sos->all)
+	{
+		for (const auto &ct : common_types)
+		{
+			if (!ct.SupportsHashEq())
+				throw yaap::UnsupportedQueryException("Unsupported recursive CTE UNION column type");
+		}
+	}
+
+	auto rec_op = std::make_unique<yaap::LogicalRecursiveCTE>(
+		final_cte_idx, working_cte_idx, cte_name, static_cast<bool>(sos->all));
+	rec_op->output_names = output_names;
+	rec_op->output_types = common_types;
+	rec_op->output_bindings.reserve(col_count);
+	rec_op->recursive_output_bindings.reserve(col_count);
+	for (size_t idx = 0; idx < col_count; ++idx)
+	{
+		rec_op->output_bindings.push_back(nr_outputs[idx].binding);
+		rec_op->recursive_output_bindings.push_back(rec_outputs[idx].binding);
+	}
+	rec_op->estimated_cardinality = std::max<size_t>(1, non_rec->estimated_cardinality * 4);
+	rec_op->children.push_back(std::move(non_rec));
+	rec_op->children.push_back(std::move(rec_plan));
+
+	active_recursive_ctes_.push_back(ActiveRecursiveCteEntry{
+		cte, final_cte_idx, working_cte_idx, cte_name, output_names, common_types, false});
+	return rec_op;
+}
+
 std::unique_ptr<yaap::LogicalOperator>
 QueryBinder::BindQuery(::Query *pg_query)
 {
@@ -3492,23 +4014,7 @@ QueryBinder::BindQuery(::Query *pg_query)
 	if (!pg_query->jointree)
 		throw yaap::UnsupportedQueryException("Query missing jointree");
 
-	ListCell *rte_check_lc = nullptr;
-	foreach(rte_check_lc, pg_query->rtable)
-	{
-		auto *rte = static_cast<RangeTblEntry *>(lfirst(rte_check_lc));
-		if (!rte)
-			continue;
-		if (rte->securityQuals != NIL)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: RTE securityQuals present");
-		if (rte->security_barrier)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: security_barrier view");
-		if (rte->tablesample != nullptr && rte->rtekind != RTE_RELATION)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: TABLESAMPLE on non-relation RTE");
-		if (rte->lateral)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: LATERAL RTE");
-		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
-			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
-	}
+	ValidateRtable(pg_query->rtable);
 
 	rtable_ = pg_query->rtable;
 	rteperminfos_ = pg_query->rteperminfos;
@@ -3517,6 +4023,18 @@ QueryBinder::BindQuery(::Query *pg_query)
 	foreach(cte_lc, pg_query->cteList)
 		current_cte_scope.push_back(static_cast<CommonTableExpr *>(lfirst(cte_lc)));
 	cte_scopes_.push_back(std::move(current_cte_scope));
+
+	std::vector<std::unique_ptr<yaap::LogicalRecursiveCTE>> local_recursive_ctes;
+	foreach(cte_lc, pg_query->cteList)
+	{
+		auto *cte = static_cast<CommonTableExpr *>(lfirst(cte_lc));
+		if (cte != nullptr && cte->cterecursive)
+		{
+			if (cte->cterefcount == 0)
+				continue;
+			local_recursive_ctes.push_back(BindRecursiveCte(cte));
+		}
+	}
 
 	std::unique_ptr<yaap::LogicalOperator> plan;
 	if (pg_query->setOperations != nullptr)
@@ -3597,6 +4115,13 @@ QueryBinder::BindQuery(::Query *pg_query)
 		outer_proj->children.push_back(std::move(plan));
 		PropagateUnaryCardinality(*outer_proj);
 		plan = std::move(outer_proj);
+	}
+
+	for (auto it = local_recursive_ctes.rbegin(); it != local_recursive_ctes.rend(); ++it)
+	{
+		(*it)->children.push_back(std::move(plan));
+		(*it)->estimated_cardinality = (*it)->children[2]->estimated_cardinality;
+		plan = std::move(*it);
 	}
 
 	return plan;

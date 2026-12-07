@@ -63,6 +63,12 @@ size_t FindMaxTableIndex(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             bump(static_cast<const LogicalMaterializedCTE*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            bump(rec->table_index);
+            bump(rec->working_table_index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF: {
             const auto* ref = static_cast<const LogicalCTERef*>(op);
             bump(ref->table_index);
@@ -241,14 +247,23 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             rewrite_binding_vec(dep->correlated_columns);
             break;
         }
-        case LogicalOperatorType::LOGICAL_DELIM_GET:
-            rewrite_binding_vec(static_cast<LogicalDelimGet*>(op)->correlated_columns);
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            auto* delim = static_cast<LogicalDelimGet*>(op);
+            rewrite_binding_vec(delim->correlated_columns);
+            rewrite_binding_vec(delim->outer_bindings);
             break;
+        }
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             if (op != skip_cte_output_bindings) {
                 rewrite_binding_vec(static_cast<LogicalMaterializedCTE*>(op)->output_bindings);
             }
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            auto* rec = static_cast<LogicalRecursiveCTE*>(op);
+            rewrite_binding_vec(rec->output_bindings);
+            rewrite_binding_vec(rec->recursive_output_bindings);
+            break;
+        }
         default:
             break;
     }
@@ -391,11 +406,24 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             for (const auto& binding : delim->correlated_columns) {
                 out.insert(ToBindingKey(binding));
             }
+            for (const auto& binding : delim->outer_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
             break;
         }
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
             const auto* cte = static_cast<const LogicalMaterializedCTE*>(op);
             for (const auto& binding : cte->output_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            for (const auto& binding : rec->output_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
+            for (const auto& binding : rec->recursive_output_bindings) {
                 out.insert(ToBindingKey(binding));
             }
             break;
@@ -2186,6 +2214,21 @@ bool RunOneCseRound(std::unique_ptr<LogicalOperator>& root, size_t& next_table_i
     return true;
 }
 
+bool ContainsRecursiveCte(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+        return true;
+    }
+    for (const auto& child : op->children) {
+        if (ContainsRecursiveCte(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 OptimizerPass CommonSubplanElimination::Pass() const {
@@ -2195,6 +2238,13 @@ OptimizerPass CommonSubplanElimination::Pass() const {
 std::unique_ptr<LogicalOperator> CommonSubplanElimination::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) {
         return nullptr;
+    }
+
+    if (ContainsRecursiveCte(plan.get())) {
+        for (auto& child : plan->children) {
+            child = Optimize(std::move(child));
+        }
+        return plan;
     }
 
     size_t next_table_index = FindMaxTableIndex(plan.get()) + 100;

@@ -33,6 +33,7 @@ extern bool pg_yaap_trace_execution_path;
 
 /* Non-null sentinel confirming executor state completed plan initialization. */
 static char pgyaap_parallel_scheduler_sentinel;
+static char pgyaap_recursive_plan_sentinel;
 extern "C" {
 
 bool
@@ -75,6 +76,17 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state_ptr)
 	if (optimizer_bundle != nullptr)
 	{
 		state->requires_leader_only = optimizer_bundle->requires_leader_only;
+		if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG,
+					 "pg_yaap: deferring recursive optimizer plan execution optimizer_plan=%s",
+					 pg_yaap::DescribeOptimizerPlan(*optimizer_bundle).c_str());
+			MemoryContextSwitchTo(old_context);
+			state->parallel_scheduler = &pgyaap_parallel_scheduler_sentinel;
+			state->parallel_plan = &pgyaap_recursive_plan_sentinel;
+			return true;
+		}
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
 				 "pg_yaap: lowering optimizer physical plan into executor pipeline optimizer_plan=%s",
@@ -114,19 +126,26 @@ pg_yaap_delete_plan(PgYaapQueryState *state_ptr)
 	state->parallel_scheduler = nullptr;
 	if (state->parallel_plan != nullptr)
 	{
-		auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(state->parallel_plan);
-		state->parallel_plan = nullptr;
+		if (state->parallel_plan == &pgyaap_recursive_plan_sentinel)
+		{
+			state->parallel_plan = nullptr;
+		}
+		else
+		{
+			auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(state->parallel_plan);
+			state->parallel_plan = nullptr;
 
-		PG_TRY();
-		{
-			delete root;
+			PG_TRY();
+			{
+				delete root;
+			}
+			PG_CATCH();
+			{
+				FlushErrorState();
+				elog(WARNING, "pg_yaap: error during PhysicalOperator teardown, suppressed");
+			}
+			PG_END_TRY();
 		}
-		PG_CATCH();
-		{
-			FlushErrorState();
-			elog(WARNING, "pg_yaap: error during PhysicalOperator teardown, suppressed");
-		}
-		PG_END_TRY();
 	}
 
 	pg_yaap::pipeline::DestroyRuntimeDsm(state);
@@ -161,7 +180,24 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state_ptr,
 	if (state->parallel_plan == nullptr)
 		ereport(ERROR,
 			(errmsg("pg_yaap: executor state is registered without a physical plan")));
-	bool ok = pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
+	bool ok = false;
+	if (state->parallel_plan == &pgyaap_recursive_plan_sentinel)
+	{
+		state->parallel_plan = nullptr;
+		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
+			(queryDesc != nullptr && queryDesc->plannedstmt != nullptr)
+				? pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt)
+				: nullptr;
+		if (optimizer_bundle == nullptr)
+			ereport(ERROR,
+					(errmsg("pg_yaap: recursive optimizer plan bundle not found")));
+		ok = pg_yaap::ExecuteRecursiveOptimizerPlan(
+			queryDesc, state, *optimizer_bundle, &failure_reason);
+	}
+	else
+	{
+		ok = pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
+	}
 
 	if (!ok)
 	{

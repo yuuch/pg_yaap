@@ -2066,12 +2066,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, SubLink))
 	{
 		SubLink *sublink = reinterpret_cast<SubLink *>(pg_expr);
-		if (sublink->subLinkType == ARRAY_SUBLINK || sublink->subLinkType == CTE_SUBLINK)
+		if (sublink->subLinkType == CTE_SUBLINK)
 			throw yaap::UnsupportedQueryException(
 				"Unsupported SubLink type: " + SubLinkName(static_cast<int>(sublink->subLinkType)));
 		LogicalType sublink_lt = LogicalType::Boolean();
-		if (sublink->subLinkType == EXPR_SUBLINK || sublink->subLinkType == ROWCOMPARE_SUBLINK ||
-			sublink->subLinkType == MULTIEXPR_SUBLINK)
+		if (sublink->subLinkType == EXPR_SUBLINK ||
+			sublink->subLinkType == ROWCOMPARE_SUBLINK ||
+			sublink->subLinkType == MULTIEXPR_SUBLINK ||
+			sublink->subLinkType == ARRAY_SUBLINK)
 		{
 			sublink_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(exprType(pg_expr)),
@@ -2093,6 +2095,26 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
 			next_table_index_ = child.next_table_index_;
+			if (sublink->subLinkType == ARRAY_SUBLINK)
+			{
+				if (sublink->testexpr != nullptr)
+					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK with testexpr");
+				const Oid arr_oid = exprType(pg_expr);
+				const int32 arr_typmod = exprTypmod(pg_expr);
+				const Oid arr_coll = exprCollation(pg_expr);
+				const Oid elem_oid = get_element_type(arr_oid);
+				if (!OidIsValid(elem_oid) || OidIsValid(get_element_type(elem_oid)))
+					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK element type");
+				ArrayType *empty_arr = construct_empty_array(elem_oid);
+				auto empty_const = BindConstDatum(
+					static_cast<uint32_t>(arr_oid),
+					arr_typmod,
+					static_cast<uint32_t>(arr_coll),
+					static_cast<uintptr_t>(PointerGetDatum(empty_arr)),
+					false);
+				pfree(empty_arr);
+				plan = WrapArraySublinkPlan(*this, std::move(plan), sublink_lt, std::move(empty_const));
+			}
 			subquery_expr->subquery_plan = std::move(plan);
 		}
 		if (sublink->testexpr != nullptr)

@@ -151,6 +151,12 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
             }
             return;
         }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            if (op->children.size() == 3) {
+                CollectOutputTables(op->children[2].get(), table_indexes);
+            }
+            return;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF: {
             auto* cte_ref = static_cast<LogicalCTERef*>(op);
             table_indexes.insert(cte_ref->table_index.index);
