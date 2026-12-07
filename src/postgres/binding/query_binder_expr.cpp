@@ -584,7 +584,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		Var *var = reinterpret_cast<Var *>(pg_expr);
 		RangeTblEntry *rte = GetRte(var);
 		if (Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))
-			return BindExpression(gexpr);
+		{
+			QueryBinder *owner = this;
+			for (Index sup = 0; sup < var->varlevelsup; ++sup)
+			{
+				if (!owner)
+					break;
+				owner = owner->parent_;
+			}
+			if (!owner)
+				throw yaap::UnsupportedQueryException("Correlated RTE_GROUP Var missing parent binder");
+			return owner->BindExpression(gexpr);
+		}
 
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
@@ -1394,6 +1405,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, Aggref))
 	{
 		Aggref *agg = reinterpret_cast<Aggref *>(pg_expr);
+		if (agg->agglevelsup > 0)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: correlated outer aggregate in subquery");
 		if (agg->aggorder != nullptr || agg->aggfilter != nullptr ||
 			agg->aggvariadic || agg->aggsplit != AGGSPLIT_SIMPLE)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (ORDER BY / FILTER / VARIADIC / split)");
@@ -1544,6 +1557,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, GroupingFunc))
 	{
 		GroupingFunc *gf = reinterpret_cast<GroupingFunc *>(pg_expr);
+		if (gf->agglevelsup > 0)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: correlated outer GROUPING in subquery");
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(
 			"__grouping_func", BoundFunction{}, LogicalType::Integer());
 		ListCell *lc;

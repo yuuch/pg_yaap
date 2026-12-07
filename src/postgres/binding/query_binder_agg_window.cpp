@@ -20,7 +20,10 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 		return false;
 	}
 	if (IsA(node, SubLink))
-		return false;
+	{
+		auto *sublink = reinterpret_cast<SubLink *>(node);
+		return CollectAggrefNodesWalker(sublink->testexpr, context);
+	}
 	return expression_tree_walker(node, CollectAggrefNodesWalker, context);
 }
 
@@ -92,7 +95,10 @@ CollectGroupingFuncNodesWalker(::Node *node, void *context)
 		return false;
 	}
 	if (IsA(node, SubLink))
-		return false;
+	{
+		auto *sublink = reinterpret_cast<SubLink *>(node);
+		return CollectAggrefNodesWalker(sublink->testexpr, context);
+	}
 	return expression_tree_walker(node, CollectGroupingFuncNodesWalker, context);
 }
 
@@ -1243,16 +1249,11 @@ QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 	if (pg_query->havingQual == nullptr)
 		return input;
 
-	auto having_filter = std::make_unique<yaap::LogicalFilter>();
 	auto having_expr = BindExpression(pg_query->havingQual);
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));
-	PromoteScalarSubqueryExpression(having_expr, input, *this);
-	having_filter->expressions.push_back(std::move(having_expr));
-	having_filter->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*having_filter);
-	return having_filter;
+	return BindFilterWithSubqueries(*this, std::move(input), std::move(having_expr));
 }
 
 std::unique_ptr<yaap::LogicalOperator>

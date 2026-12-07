@@ -1114,6 +1114,51 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 	}
 }
 
+std::unique_ptr<yaap::LogicalOperator>
+BindFilterWithSubqueries(QueryBinder &binder,
+						 std::unique_ptr<yaap::LogicalOperator> plan,
+						 std::unique_ptr<yaap::Expression> filter_expr)
+{
+	std::vector<std::unique_ptr<yaap::Expression>> conjuncts;
+	std::function<void(std::unique_ptr<yaap::Expression>)> flatten_and =
+		[&](std::unique_ptr<yaap::Expression> expr) {
+			if (expr && expr->type == yaap::ExpressionType::BOUND_CONJUNCTION &&
+				static_cast<yaap::BoundConjunctionExpression *>(expr.get())->conjunction_kind == yaap::ConjunctionKind::AND)
+			{
+				for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expr.get())->children)
+					flatten_and(std::move(ch));
+				return;
+			}
+			if (expr)
+				conjuncts.push_back(std::move(expr));
+		};
+	flatten_and(std::move(filter_expr));
+
+	std::vector<std::unique_ptr<yaap::Expression>> remaining_filters;
+	for (auto &ce : conjuncts)
+	{
+		auto *top_subq = ExtractTopLevelSubquery(ce.get());
+		if (top_subq)
+		{
+			const bool negated = IsNotConjunction(ce.get());
+			plan = BuildDependentJoin(binder, std::move(plan), top_subq, negated, true);
+			continue;
+		}
+		PromoteScalarSubqueryExpression(ce, plan, binder);
+		remaining_filters.push_back(std::move(ce));
+	}
+	if (!remaining_filters.empty())
+	{
+		auto filter = std::make_unique<yaap::LogicalFilter>();
+		filter->expressions = std::move(remaining_filters);
+		filter->children.push_back(std::move(plan));
+		if (filter->children.size() == 1 && filter->children[0] != nullptr)
+			filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
+		plan = std::move(filter);
+	}
+	return plan;
+}
+
 std::unique_ptr<yaap::Expression>
 RewriteToProducedBinding(yaap::LogicalOperator *input,
 						 std::unique_ptr<yaap::Expression> expression)
@@ -1217,8 +1262,240 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 	}
 	else if (expression->type == yaap::ExpressionType::BOUND_SUBQUERY)
 	{
-		for (auto &c : static_cast<yaap::BoundSubqueryExpression *>(expression.get())->children)
+		auto *subquery = static_cast<yaap::BoundSubqueryExpression *>(expression.get());
+		for (auto &c : subquery->children)
 			c = RewriteToProducedBinding(input, std::move(c));
+		if (subquery->subquery_plan)
+		{
+			std::set<size_t> local_tables;
+			std::function<void(const yaap::LogicalOperator *)> collect_local_tables =
+				[&](const yaap::LogicalOperator *op) {
+					if (!op)
+						return;
+					switch (op->type)
+					{
+						case yaap::LogicalOperatorType::LOGICAL_GET:
+							local_tables.insert(static_cast<const yaap::LogicalGet *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+							local_tables.insert(static_cast<const yaap::LogicalProjection *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+						{
+							const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
+							local_tables.insert(agg->group_index.index);
+							local_tables.insert(agg->aggregate_index.index);
+							break;
+						}
+						case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
+							local_tables.insert(static_cast<const yaap::LogicalSetOperation *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
+							local_tables.insert(static_cast<const yaap::LogicalDelimGet *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+							local_tables.insert(static_cast<const yaap::LogicalMaterializedCTE *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
+							local_tables.insert(static_cast<const yaap::LogicalCTERef *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+							local_tables.insert(static_cast<const yaap::LogicalWindow *>(op)->table_index.index);
+							break;
+						case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+						case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+						case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+						{
+							const auto *join = static_cast<const yaap::LogicalComparisonJoin *>(op);
+							if (join->has_mark_index)
+								local_tables.insert(join->mark_index.index);
+							break;
+						}
+						default:
+							break;
+					}
+					for (const auto &ch : op->children)
+						collect_local_tables(ch.get());
+				};
+			collect_local_tables(subquery->subquery_plan.get());
+
+			std::function<void(const yaap::Expression *, bool &, bool &)> inspect_refs =
+				[&](const yaap::Expression *e, bool &has_local, bool &has_outer) {
+					if (!e)
+						return;
+					switch (e->type)
+					{
+						case yaap::ExpressionType::BOUND_COLUMN_REF:
+						{
+							const auto *col = static_cast<const yaap::BoundColumnRefExpression *>(e);
+							if (local_tables.find(col->binding.table_index.index) != local_tables.end())
+								has_local = true;
+							else
+								has_outer = true;
+							return;
+						}
+						case yaap::ExpressionType::BOUND_FUNCTION:
+							for (const auto &ch : static_cast<const yaap::BoundFunctionExpression *>(e)->children)
+								inspect_refs(ch.get(), has_local, has_outer);
+							return;
+						case yaap::ExpressionType::BOUND_AGGREGATE:
+							for (const auto &ch : static_cast<const yaap::BoundAggregateExpression *>(e)->children)
+								inspect_refs(ch.get(), has_local, has_outer);
+							return;
+						case yaap::ExpressionType::BOUND_CONJUNCTION:
+							for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
+								inspect_refs(ch.get(), has_local, has_outer);
+							return;
+						case yaap::ExpressionType::BOUND_CAST:
+							inspect_refs(static_cast<const yaap::BoundCastExpression *>(e)->child.get(), has_local, has_outer);
+							return;
+						case yaap::ExpressionType::BOUND_CASE:
+						{
+							const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
+							for (const auto &chk : c->case_checks)
+							{
+								inspect_refs(chk.when_expr.get(), has_local, has_outer);
+								inspect_refs(chk.then_expr.get(), has_local, has_outer);
+							}
+							inspect_refs(c->else_expr.get(), has_local, has_outer);
+							return;
+						}
+						default:
+							return;
+					}
+				};
+
+			std::function<void(std::unique_ptr<yaap::Expression> &)> rewrite_subplan_expr;
+			std::function<void(yaap::LogicalOperator *)> rewrite_subplan_op;
+
+			rewrite_subplan_expr = [&](std::unique_ptr<yaap::Expression> &e) {
+				if (!e)
+					return;
+				bool has_local = false;
+				bool has_outer = false;
+				inspect_refs(e.get(), has_local, has_outer);
+				if (!has_local && has_outer)
+				{
+					const std::string fp = ExpressionSemanticKey(e.get());
+					if (auto rewritten = TryRewriteToProducedOutput(input, e.get(), fp))
+					{
+						e = std::move(rewritten);
+						return;
+					}
+				}
+				switch (e->type)
+				{
+					case yaap::ExpressionType::BOUND_FUNCTION:
+						for (auto &ch : static_cast<yaap::BoundFunctionExpression *>(e.get())->children)
+							rewrite_subplan_expr(ch);
+						break;
+					case yaap::ExpressionType::BOUND_AGGREGATE:
+						for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(e.get())->children)
+							rewrite_subplan_expr(ch);
+						break;
+					case yaap::ExpressionType::BOUND_CONJUNCTION:
+						for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(e.get())->children)
+							rewrite_subplan_expr(ch);
+						break;
+					case yaap::ExpressionType::BOUND_CAST:
+						rewrite_subplan_expr(static_cast<yaap::BoundCastExpression *>(e.get())->child);
+						break;
+					case yaap::ExpressionType::BOUND_CASE:
+					{
+						auto *c = static_cast<yaap::BoundCaseExpression *>(e.get());
+						for (auto &chk : c->case_checks)
+						{
+							rewrite_subplan_expr(chk.when_expr);
+							rewrite_subplan_expr(chk.then_expr);
+						}
+						rewrite_subplan_expr(c->else_expr);
+						break;
+					}
+					case yaap::ExpressionType::BOUND_SUBQUERY:
+					{
+						auto *nested = static_cast<yaap::BoundSubqueryExpression *>(e.get());
+						for (auto &ch : nested->children)
+							rewrite_subplan_expr(ch);
+						if (nested->subquery_plan)
+						{
+							collect_local_tables(nested->subquery_plan.get());
+							rewrite_subplan_op(nested->subquery_plan.get());
+						}
+						break;
+					}
+					default:
+						break;
+				}
+			};
+
+			rewrite_subplan_op = [&](yaap::LogicalOperator *op) {
+				if (!op)
+					return;
+				switch (op->type)
+				{
+					case yaap::LogicalOperatorType::LOGICAL_GET:
+						for (auto &f : static_cast<yaap::LogicalGet *>(op)->filters)
+							rewrite_subplan_expr(f);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_FILTER:
+						for (auto &e : static_cast<yaap::LogicalFilter *>(op)->expressions)
+							rewrite_subplan_expr(e);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+						for (auto &e : static_cast<yaap::LogicalProjection *>(op)->expressions)
+							rewrite_subplan_expr(e);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+					{
+						auto *agg = static_cast<yaap::LogicalAggregate *>(op);
+						for (auto &e : agg->groups)
+							rewrite_subplan_expr(e);
+						for (auto &e : agg->expressions)
+							rewrite_subplan_expr(e);
+						break;
+					}
+					case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
+						for (auto &e : static_cast<yaap::LogicalDistinct *>(op)->expressions)
+							rewrite_subplan_expr(e);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+					case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+					case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+						for (auto &c : static_cast<yaap::LogicalComparisonJoin *>(op)->conditions)
+							rewrite_subplan_expr(c);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_ORDER:
+						for (auto &o : static_cast<yaap::LogicalOrder *>(op)->orders)
+							rewrite_subplan_expr(o.expression);
+						break;
+					case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+					{
+						auto *w = static_cast<yaap::LogicalWindow *>(op);
+						for (auto &p : w->partitions)
+							rewrite_subplan_expr(p);
+						for (auto &o : w->orders)
+							rewrite_subplan_expr(o.expression);
+						for (auto &we : w->window_exprs)
+							for (auto &a : we.args)
+								rewrite_subplan_expr(a);
+						break;
+					}
+					case yaap::LogicalOperatorType::LOGICAL_LIMIT:
+					{
+						auto *lim = static_cast<yaap::LogicalLimit *>(op);
+						rewrite_subplan_expr(lim->limit_count);
+						rewrite_subplan_expr(lim->limit_offset);
+						break;
+					}
+					default:
+						break;
+				}
+				for (auto &ch : op->children)
+					rewrite_subplan_op(ch.get());
+			};
+
+			rewrite_subplan_op(subquery->subquery_plan.get());
+		}
 	}
 	else if (expression->type == yaap::ExpressionType::BOUND_CASE)
 	{
@@ -2402,42 +2679,7 @@ QueryBinder::BindQuery(::Query *pg_query)
 		auto filter_expr = BindExpression(pg_query->jointree->quals);
 		if (!filter_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
-		std::vector<std::unique_ptr<yaap::Expression>> where_filters;
-		std::function<void(std::unique_ptr<yaap::Expression>)> flatten_and =
-			[&](std::unique_ptr<yaap::Expression> expr) {
-				if (expr && expr->type == yaap::ExpressionType::BOUND_CONJUNCTION &&
-					static_cast<yaap::BoundConjunctionExpression *>(expr.get())->conjunction_kind == yaap::ConjunctionKind::AND)
-				{
-					for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expr.get())->children)
-						flatten_and(std::move(ch));
-					return;
-				}
-				if (expr)
-					where_filters.push_back(std::move(expr));
-			};
-		flatten_and(std::move(filter_expr));
-
-		std::vector<std::unique_ptr<yaap::Expression>> remaining_filters;
-		for (auto &we : where_filters)
-		{
-			auto *top_subq = ExtractTopLevelSubquery(we.get());
-			if (top_subq)
-			{
-				const bool negated = IsNotConjunction(we.get());
-				plan = BuildDependentJoin(*this, std::move(plan), top_subq, negated, true);
-				continue;
-			}
-			PromoteScalarSubqueryExpression(we, plan, *this);
-			remaining_filters.push_back(std::move(we));
-		}
-		if (!remaining_filters.empty())
-		{
-			auto wf = std::make_unique<yaap::LogicalFilter>();
-			wf->expressions = std::move(remaining_filters);
-			wf->children.push_back(std::move(plan));
-			PropagateUnaryCardinality(*wf);
-			plan = std::move(wf);
-		}
+		plan = BindFilterWithSubqueries(*this, std::move(plan), std::move(filter_expr));
 	}
 
 	plan = BindAggregate(pg_query, std::move(plan));

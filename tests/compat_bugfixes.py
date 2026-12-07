@@ -265,6 +265,17 @@ INSERT INTO s_coll VALUES (1, 'Ab', 'Ab'), (2, 'ab', 'ab');
 ANALYZE s1;
 ANALYZE s2;
 ANALYZE s_coll;
+
+-- Bug 14 & Bug 15: Correlated GROUP BY / HAVING & nested EXISTS
+CREATE TABLE c_a (id int, k1 int, k2 int, v int);
+INSERT INTO c_a VALUES (10, 1, 100, 10), (11, 2, 200, 50), (12, 2, 300, 60), (13, NULL, 400, 70);
+CREATE TABLE c_b (id int, k1 int, v int);
+INSERT INTO c_b VALUES (1, 1, 10), (2, 1, 20), (3, 2, 50), (4, 9, 100), (5, NULL, 70);
+CREATE TABLE c_c (id int, k2 int, z int);
+INSERT INTO c_c VALUES (100, 100, 10), (101, 200, 50), (102, 300, 99), (103, NULL, 70);
+ANALYZE c_a;
+ANALYZE c_b;
+ANALYZE c_c;
 """)
 
 
@@ -878,6 +889,49 @@ def test_bug13():
     )
 
 
+def test_bug14():
+    assert_parity(
+        'bug14_having_exists',
+        'SELECT b.k1, COUNT(*) FROM c_b b GROUP BY b.k1 HAVING EXISTS (SELECT 1 FROM c_a a WHERE a.k1 = b.k1) ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_having_not_exists',
+        'SELECT b.k1, COUNT(*) FROM c_b b GROUP BY b.k1 HAVING NOT EXISTS (SELECT 1 FROM c_a a WHERE a.k1 = b.k1) ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_having_count_gt_corr_scalar_agg',
+        'SELECT b.k1, COUNT(*) FROM c_b b GROUP BY b.k1 HAVING COUNT(*) > (SELECT COUNT(*) FROM c_a a WHERE a.k1 = b.k1) ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_having_sum_in_subquery',
+        'SELECT b.k1, SUM(b.v) FROM c_b b GROUP BY b.k1 HAVING SUM(b.v) IN (SELECT a.v FROM c_a a) ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_select_corr_groupby_scalar_agg',
+        'SELECT b.k1, COUNT(*), (SELECT COUNT(*) FROM c_a a WHERE a.k1 = b.k1) AS a_cnt FROM c_b b GROUP BY b.k1 ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_having_corr_expr_groupby_col',
+        'SELECT b.k1, COUNT(*) FROM c_b b GROUP BY b.k1 HAVING EXISTS (SELECT 1 FROM c_a a WHERE a.k1 = b.k1 + 1) ORDER BY 1 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug14_grouping_sets_having_exists',
+        'SELECT GROUPING(b.k1) AS g, b.k1, COUNT(*) FROM c_b b GROUP BY GROUPING SETS ((b.k1), ()) HAVING EXISTS (SELECT 1 FROM c_a a WHERE a.k1 = b.k1) ORDER BY 1, 2 NULLS LAST;',
+        expect_yaap=None,
+    )
+    assert_parity(
+        'bug14_having_outer_agg_inside_subquery_fallback',
+        'SELECT b.k1 FROM c_b b GROUP BY b.k1 HAVING EXISTS (SELECT 1 FROM c_a a GROUP BY a.k1 HAVING COUNT(*) = COUNT(b.v)) ORDER BY b.k1 NULLS LAST;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -894,6 +948,7 @@ def main():
         test_bug11()
         test_bug12()
         test_bug13()
+        test_bug14()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
