@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -13,6 +14,9 @@ class LogicalOperator;
 
 class DecorrelateDependentJoin {
 public:
+    DecorrelateDependentJoin();
+    ~DecorrelateDependentJoin();
+
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan,
                                               bool* changed = nullptr);
 
@@ -69,8 +73,15 @@ private:
     TableIndex AllocateTableIndex();
     void WrapZeroOnNullCountBindings(LogicalOperator* op);
 
+    struct EmptyGroupFallback {
+        size_t marker_table = 0;
+        size_t marker_col = 0;
+        std::unique_ptr<Expression> empty_expr;
+    };
+
     size_t next_table_index_ = 0;
     std::set<std::pair<size_t, size_t>> zero_on_null_count_bindings_;
+    std::map<std::pair<size_t, size_t>, EmptyGroupFallback> empty_group_fallback_bindings_;
 };
 
 } // namespace yaap

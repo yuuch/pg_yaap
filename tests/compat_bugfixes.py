@@ -135,12 +135,20 @@ CREATE TABLE repro_e_nonull (k int);
 INSERT INTO repro_e_nonull VALUES (1);
 CREATE TABLE repro_e_empty (k int);
 
+-- Bug 3: Correlated scalar aggregate subqueries with non-null wrapper expressions
+CREATE TABLE t_outer (id int, name text);
+INSERT INTO t_outer VALUES (1, 'has_match'), (2, 'no_match'), (3, 'all_null_val'), (NULL, 'null_key');
+CREATE TABLE t_inner (id int, outer_id int, subgrp int, val numeric(10, 2));
+INSERT INTO t_inner VALUES (10, 1, 1, 50.00), (11, 1, 1, 70.00), (12, 3, 1, NULL);
+
 ANALYZE t_wrap128;
 ANALYZE t_wrap128_spec;
 ANALYZE repro_d;
 ANALYZE repro_e;
 ANALYZE repro_e_nonull;
 ANALYZE repro_e_empty;
+ANALYZE t_outer;
+ANALYZE t_inner;
 """)
 
 
@@ -251,11 +259,93 @@ def test_bug2():
     )
 
 
+def test_bug3():
+    # Raw COALESCE(SUM(val), 0): YAAP outputs scale-aligned '0.00' (By-Design per Section 4),
+    # while numerically equal to PG's '0'. Check both numeric parity and fixed-scale parity.
+    raw_q = (
+        'SELECT o.id, '
+        '  (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id) AS csum, '
+        '  (SELECT COUNT(*) + 10 FROM t_inner i WHERE i.outer_id = o.id) AS cplus '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;'
+    )
+    from decimal import Decimal
+    pg_rows = [r.split('\t') for r in checked_sql(setup_prefix(enabled=False) + raw_q).strip('\x1e\n').split('\x1e')]
+    for w in (1, 4):
+        exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {raw_q}')
+        assert 'Planner: YAAP optimizer' in exp, exp
+        y_rows = [r.split('\t') for r in checked_sql(setup_prefix(workers=w, enabled=True) + raw_q).strip('\x1e\n').split('\x1e')]
+        assert len(y_rows) == len(pg_rows) == 4
+        for pr, yr in zip(pg_rows, y_rows):
+            assert yr[0] == pr[0] and Decimal(yr[1]) == Decimal(pr[1]) and yr[2] == pr[2], (pr, yr)
+    print('[PASS] bug3_coalesce_sum_and_count_plus_10_numeric', flush=True)
+
+    assert_parity(
+        'bug3_coalesce_sum_scaled_and_count_plus_10',
+        'SELECT o.id, '
+        '  (SELECT COALESCE(SUM(i.val), 0.00::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id) AS csum, '
+        '  (SELECT COUNT(*) + 10 FROM t_inner i WHERE i.outer_id = o.id) AS cplus '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug3_case_when_count_eq_0',
+        'SELECT o.id, '
+        '  (SELECT CASE WHEN COUNT(*) = 0 THEN -1.00::numeric(10, 2) ELSE SUM(i.val) END FROM t_inner i WHERE i.outer_id = o.id) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug3_sum_is_null',
+        'SELECT o.id, '
+        '  (SELECT SUM(i.val) IS NULL FROM t_inner i WHERE i.outer_id = o.id) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug3_legitimate_null_on_match_vs_empty',
+        'SELECT o.id, '
+        '  (SELECT CASE WHEN SUM(i.val) > 0 THEN NULL ELSE 42 END FROM t_inner i WHERE i.outer_id = o.id) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug3_wrapper_in_where',
+        'SELECT o.id FROM t_outer o '
+        'WHERE (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id) = 0 '
+        'ORDER BY o.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    # Subquery WITH GROUP BY returns 0 rows -> scalar subquery must stay NULL
+    assert_parity(
+        'bug3_grouped_by_corr_scalar_subquery_stays_null',
+        'SELECT o.id, '
+        '  (SELECT COALESCE(SUM(i.val), 0.00::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.outer_id) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug3_grouped_by_noncorr_fallback',
+        'SELECT o.id, '
+        '  (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.subgrp) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=False,
+    )
+    # Wrapper referencing outer column falls back cleanly to PG
+    assert_parity(
+        'bug3_wrapper_refs_outer_col_fallback',
+        'SELECT o.id, '
+        '  (SELECT COALESCE(SUM(i.val), o.id::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id) '
+        'FROM t_outer o ORDER BY o.id NULLS LAST;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
         test_bug1()
         test_bug2()
+        test_bug3()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

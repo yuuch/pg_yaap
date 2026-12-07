@@ -3,6 +3,7 @@
 
 #include "functions/function_registry.hpp"
 #include "optimizer/logical_operator.hpp"
+#include "../logical/expression_rewriters.hpp"
 #include "../logical/filter_rewrite_utils.hpp"
 #include "../logical/logical_utils.hpp"
 #include "../rules/optimizer_stats.hpp"
@@ -30,6 +31,74 @@ bool ExpressionsReferenceOnlyAllowedTables(const std::vector<std::unique_ptr<Exp
         }
     }
     return true;
+}
+
+bool IsCountAggregateExpr(const BoundAggregateExpression* agg_expr) {
+    if (!agg_expr) {
+        return false;
+    }
+    if (agg_expr->bound_agg.IsCountStar() || agg_expr->bound_agg.IsCount()) {
+        return true;
+    }
+    std::string lower_name = agg_expr->function_name;
+    for (char& ch : lower_name) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return lower_name == "count" || lower_name == "count_star";
+}
+
+bool IsSafeEmptyGroupEvalExpr(const Expression* expr, const std::set<size_t>& valid_tables) {
+    if (!expr) {
+        return true;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            const auto* cr = static_cast<const BoundColumnRefExpression*>(expr);
+            return valid_tables.count(cr->binding.table_index.index) > 0;
+        }
+        case ExpressionType::BOUND_CONSTANT:
+            return true;
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!IsSafeEmptyGroupEvalExpr(ch.get(), valid_tables)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                if (!IsSafeEmptyGroupEvalExpr(ch.get(), valid_tables)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!IsSafeEmptyGroupEvalExpr(chk.when_expr.get(), valid_tables) ||
+                    !IsSafeEmptyGroupEvalExpr(chk.then_expr.get(), valid_tables)) {
+                    return false;
+                }
+            }
+            return !c->else_expr || IsSafeEmptyGroupEvalExpr(c->else_expr.get(), valid_tables);
+        }
+        case ExpressionType::BOUND_CAST: {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic) {
+                return false;
+            }
+            return IsSafeEmptyGroupEvalExpr(cast->child.get(), valid_tables);
+        }
+        default:
+            return false;
+    }
 }
 
 bool OrdersReferenceOnlyAllowedTables(const LogicalOrder& order, const std::set<size_t>& allowed_tables) {
@@ -529,10 +598,12 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         return false;
     }
 
+    std::vector<LogicalProjection*> proj_chain;
     auto* aggregate_root = plan->children[1].get();
     while (aggregate_root &&
            aggregate_root->type == LogicalOperatorType::LOGICAL_PROJECTION &&
            aggregate_root->children.size() == 1) {
+        proj_chain.push_back(static_cast<LogicalProjection*>(aggregate_root));
         aggregate_root = aggregate_root->children[0].get();
     }
 
@@ -551,6 +622,27 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
 
     std::set<size_t> allowed_tables;
     CollectOutputTables(aggregate->children[0].get(), allowed_tables);
+
+    if (!ExpressionsReferenceOnlyAllowedTables(aggregate->groups, allowed_tables) ||
+        !ExpressionsReferenceOnlyAllowedTables(aggregate->expressions, allowed_tables)) {
+        return false;
+    }
+
+    {
+        std::set<size_t> cur_valid_tables{aggregate->aggregate_index.index};
+        if (!aggregate->groups.empty()) {
+            cur_valid_tables.insert(aggregate->group_index.index);
+        }
+        for (auto it = proj_chain.rbegin(); it != proj_chain.rend(); ++it) {
+            LogicalProjection* proj = *it;
+            for (const auto& expr : proj->expressions) {
+                if (!IsSafeEmptyGroupEvalExpr(expr.get(), cur_valid_tables)) {
+                    return false;
+                }
+            }
+            cur_valid_tables = {proj->table_index.index};
+        }
+    }
 
     struct Correlation {
         std::unique_ptr<Expression> inner;
@@ -732,6 +824,7 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
 
     const bool originally_ungrouped = aggregate->groups.empty();
     std::set<std::pair<size_t, size_t>> ungrouped_count_bindings;
+    std::map<std::pair<size_t, size_t>, std::unique_ptr<Expression>> agg_empty_defaults;
     if (originally_ungrouped) {
         for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx) {
             if (!aggregate->expressions[idx] ||
@@ -739,12 +832,14 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
                 continue;
             }
             auto* agg_expr = static_cast<BoundAggregateExpression*>(aggregate->expressions[idx].get());
-            std::string lower_name = agg_expr->function_name;
-            for (char& ch : lower_name) {
-                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            }
-            if (lower_name == "count") {
-                ungrouped_count_bindings.insert({aggregate->aggregate_index.index, idx});
+            const std::pair<size_t, size_t> key{aggregate->aggregate_index.index, idx};
+            const core::LogicalType ret_t = agg_expr->return_type;
+            if (IsCountAggregateExpr(agg_expr)) {
+                ungrouped_count_bindings.insert(key);
+                const core::LogicalType cnt_t = ret_t.IsValid() ? ret_t : core::LogicalType::Bigint();
+                agg_empty_defaults[key] = std::make_unique<BoundConstantExpression>(core::Value::Zero(cnt_t));
+            } else {
+                agg_empty_defaults[key] = std::make_unique<BoundConstantExpression>(core::Value::Null(ret_t));
             }
         }
     }
@@ -771,30 +866,73 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         AppendUniqueFilter(join->conditions, std::move(condition));
     }
 
-    if (!ungrouped_count_bindings.empty()) {
-        std::vector<LogicalProjection*> proj_chain;
-        LogicalOperator* cur = plan->children[1].get();
-        while (cur && cur->type == LogicalOperatorType::LOGICAL_PROJECTION && cur->children.size() == 1) {
-            proj_chain.push_back(static_cast<LogicalProjection*>(cur));
-            cur = cur->children[0].get();
-        }
-        std::set<std::pair<size_t, size_t>> exposed = ungrouped_count_bindings;
-        for (auto it = proj_chain.rbegin(); it != proj_chain.rend(); ++it) {
-            LogicalProjection* proj = *it;
-            std::set<std::pair<size_t, size_t>> next_exposed;
-            for (size_t p = 0; p < proj->expressions.size(); ++p) {
-                if (proj->expressions[p] &&
-                    proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
-                    auto* cr = static_cast<BoundColumnRefExpression*>(proj->expressions[p].get());
-                    if (exposed.count({cr->binding.table_index.index, cr->binding.column_index.index})) {
-                        next_exposed.insert({proj->table_index.index, p});
+    if (originally_ungrouped) {
+        if (proj_chain.empty()) {
+            for (const auto& b : ungrouped_count_bindings) {
+                zero_on_null_count_bindings_.insert(b);
+            }
+        } else {
+            std::map<std::pair<size_t, size_t>, std::unique_ptr<Expression>> layer_owned;
+            std::map<std::pair<size_t, size_t>, Expression*> layer_ptrs;
+            for (auto it = proj_chain.rbegin(); it != proj_chain.rend(); ++it) {
+                LogicalProjection* proj = *it;
+                std::map<std::pair<size_t, size_t>, std::unique_ptr<Expression>> next_owned;
+                std::map<std::pair<size_t, size_t>, Expression*> next_ptrs;
+                for (size_t p = 0; p < proj->expressions.size(); ++p) {
+                    std::unique_ptr<Expression> composed = layer_ptrs.empty()
+                        ? (proj->expressions[p] ? proj->expressions[p]->Copy() : nullptr)
+                        : CloneExpressionWithExpressionReplacements(proj->expressions[p].get(), layer_ptrs);
+                    const std::pair<size_t, size_t> key{proj->table_index.index, p};
+                    next_ptrs[key] = composed.get();
+                    next_owned[key] = std::move(composed);
+                }
+                layer_owned = std::move(next_owned);
+                layer_ptrs = std::move(next_ptrs);
+            }
+
+            std::map<std::pair<size_t, size_t>, Expression*> default_ptrs;
+            for (const auto& kv : agg_empty_defaults) {
+                default_ptrs[kv.first] = kv.second.get();
+            }
+
+            LogicalProjection* top_proj = proj_chain.front();
+            const size_t orig_expr_count = top_proj->expressions.size();
+            bool has_marker = false;
+            ColumnBinding marker_binding{};
+            for (size_t p = 0; p < orig_expr_count; ++p) {
+                const std::pair<size_t, size_t> out_key{top_proj->table_index.index, p};
+                Expression* composed = layer_ptrs[out_key];
+                if (!composed) {
+                    continue;
+                }
+                if (composed->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* cr = static_cast<const BoundColumnRefExpression*>(composed);
+                    if (ungrouped_count_bindings.count(
+                            {cr->binding.table_index.index, cr->binding.column_index.index})) {
+                        zero_on_null_count_bindings_.insert(out_key);
                     }
+                    continue;
+                }
+                if (!has_marker) {
+                    marker_binding = ColumnBinding{
+                        top_proj->table_index, ProjectionIndex{top_proj->expressions.size()}};
+                    top_proj->expressions.push_back(
+                        std::make_unique<BoundConstantExpression>(core::Value::Integer(1)));
+                    top_proj->output_names.push_back("__yaap_empty_agg_marker");
+                    has_marker = true;
+                }
+                auto empty_expr = CloneExpressionWithExpressionReplacements(composed, default_ptrs);
+                if (empty_expr) {
+                    if (top_proj->expressions[p] && top_proj->expressions[p]->return_type.IsValid()) {
+                        empty_expr->return_type = top_proj->expressions[p]->return_type;
+                    }
+                    empty_group_fallback_bindings_[out_key] = EmptyGroupFallback{
+                        marker_binding.table_index.index,
+                        marker_binding.column_index.index,
+                        std::move(empty_expr),
+                    };
                 }
             }
-            exposed = std::move(next_exposed);
-        }
-        for (const auto& b : exposed) {
-            zero_on_null_count_bindings_.insert(b);
         }
     }
 
@@ -1482,7 +1620,7 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
 }
 
 void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) {
-    if (!op || zero_on_null_count_bindings_.empty()) {
+    if (!op || (zero_on_null_count_bindings_.empty() && empty_group_fallback_bindings_.empty())) {
         return;
     }
     auto wrap_expr = [&](auto&& self, std::unique_ptr<Expression>& expr) -> void {
@@ -1491,8 +1629,38 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
         }
         if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
             auto* cr = static_cast<BoundColumnRefExpression*>(expr.get());
-            if (zero_on_null_count_bindings_.count(
-                    {cr->binding.table_index.index, cr->binding.column_index.index})) {
+            const std::pair<size_t, size_t> bkey{
+                cr->binding.table_index.index, cr->binding.column_index.index};
+            auto fb_it = empty_group_fallback_bindings_.find(bkey);
+            if (fb_it != empty_group_fallback_bindings_.end() && fb_it->second.empty_expr) {
+                const core::LogicalType out_type = expr->return_type.IsValid()
+                    ? expr->return_type
+                    : fb_it->second.empty_expr->return_type;
+                auto marker_ref = std::make_unique<BoundColumnRefExpression>(
+                    ColumnBinding{TableIndex{fb_it->second.marker_table},
+                                  ProjectionIndex{fb_it->second.marker_col}},
+                    "subquery",
+                    "__yaap_empty_agg_marker",
+                    core::LogicalType::Integer());
+                auto is_null_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+                    core::NativeKernelId::kIsNull,
+                    "is_null",
+                    {core::LogicalType::Integer()},
+                    core::LogicalType::Boolean());
+                auto when_cond = std::make_unique<BoundFunctionExpression>(
+                    "is_null", std::move(is_null_fn), core::LogicalType::Boolean());
+                when_cond->children.push_back(std::move(marker_ref));
+
+                auto case_expr = std::make_unique<BoundCaseExpression>(out_type);
+                CaseCheck chk;
+                chk.when_expr = std::move(when_cond);
+                chk.then_expr = fb_it->second.empty_expr->Copy();
+                case_expr->case_checks.push_back(std::move(chk));
+                case_expr->else_expr = std::move(expr);
+                expr = std::move(case_expr);
+                return;
+            }
+            if (zero_on_null_count_bindings_.count(bkey)) {
                 const core::LogicalType count_type = expr->return_type.IsValid()
                     ? expr->return_type
                     : core::LogicalType::Bigint();
@@ -1608,7 +1776,7 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         child = Rewrite(std::move(child), changed);
     }
 
-    if (!zero_on_null_count_bindings_.empty()) {
+    if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
         WrapZeroOnNullCountBindings(plan.get());
     }
 
@@ -1673,12 +1841,16 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
     return plan;
 }
 
+DecorrelateDependentJoin::DecorrelateDependentJoin() = default;
+DecorrelateDependentJoin::~DecorrelateDependentJoin() = default;
+
 std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Optimize(std::unique_ptr<LogicalOperator> plan,
                                                                     bool* changed) {
     if (!plan) {
         return nullptr;
     }
     zero_on_null_count_bindings_.clear();
+    empty_group_fallback_bindings_.clear();
     InitializeTableIndexAllocator(plan.get());
     return Rewrite(std::move(plan), changed);
 }
