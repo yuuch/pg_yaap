@@ -249,18 +249,39 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
 			if (limit.children.size() != 1 || limit.children[0] == nullptr)
 				return false;
+			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (!TryParseLimitExpression(limit.limit_count, limit_count))
-				return false;
-			if (limit_count == 0)
+			if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
 				return false;
 			uint64_t limit_offset = 0;
-			if (limit.limit_offset != nullptr && !TryParseLimitExpression(limit.limit_offset, limit_offset))
+			if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset))
 				return false;
 
 			if (IsTopNNode(op))
 			{
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
+				if (has_limit && limit_count == 0)
+				{
+					OptimizerNodeTranslation child;
+					if (!TranslateOptimizerNode(*order.children[0],
+							lctx,
+							required_output_cols,
+							child) || child.op == nullptr)
+						return false;
+					const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
+						sizeof(pipeline::LimitSharedPayload));
+					if (!DsaPointerIsValid(shared_payload_dp))
+						return false;
+					auto *shared_payload = static_cast<pipeline::LimitSharedPayload *>(
+						dsa_get_address(state->runtime_dsa, shared_payload_dp));
+					pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
+					auto limit_op = std::make_unique<PipelineLimit>(
+						0, limit_offset, shared_payload_dp, nullptr, true);
+					limit_op->AddChild(std::move(child.op));
+					child.op = std::move(limit_op);
+					out = std::move(child);
+					return true;
+				}
 				std::vector<ColumnRef> order_required;
 				const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
 				if (required_output_cols != nullptr)
@@ -295,10 +316,12 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				if (!DsaPointerIsValid(payload_layout_dp) ||
 					(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
 					return false;
-				const uint64_t keep_rows_u64 = (limit_offset <= UINT64_MAX - limit_count)
-					? (limit_count + limit_offset)
+				const uint64_t keep_rows_u64 = has_limit
+					? ((limit_offset <= UINT64_MAX - limit_count)
+						? (limit_count + limit_offset)
+						: UINT64_MAX)
 					: UINT64_MAX;
-				if (!limit.with_ties && keep_rows_u64 <= 4096)
+				if (has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 					const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
@@ -351,7 +374,8 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					nullptr,
 					limit_count,
 					limit_offset,
-					limit.with_ties);
+					limit.with_ties,
+					has_limit);
 				order_op->AddChild(std::move(child.op));
 				child.op = std::move(order_op);
 				out = std::move(child);
@@ -375,7 +399,7 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				dsa_get_address(state->runtime_dsa, shared_payload_dp));
 			pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
 			auto limit_op = std::make_unique<PipelineLimit>(
-				limit_count, limit_offset, shared_payload_dp);
+				limit_count, limit_offset, shared_payload_dp, nullptr, has_limit);
 			limit_op->AddChild(std::move(child.op));
 			child.op = std::move(limit_op);
 			out = std::move(child);

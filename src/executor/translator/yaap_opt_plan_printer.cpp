@@ -38,11 +38,14 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
 		if (limit.with_ties)
 			return "LIMIT_WITH_TIES";
+		bool has_limit = false;
 		uint64_t limit_count = 0;
 		uint64_t limit_offset = 0;
-		if (TryParseLimitExpression(limit.limit_count, limit_count) &&
-			(limit.limit_offset == nullptr || TryParseLimitExpression(limit.limit_offset, limit_offset)))
+		if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count) &&
+			TryParseLimitOffsetSpec(limit.limit_offset, limit_offset))
 		{
+			if (!has_limit || limit_count == 0)
+				return "ORDER_LIMIT";
 			const uint64_t keep_rows = (limit_offset <= UINT64_MAX - limit_count)
 				? (limit_count + limit_offset)
 				: UINT64_MAX;
@@ -320,12 +323,18 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 	{
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
 		const auto &order = static_cast<const PhysicalOrderBy &>(*op.children[0]);
+		bool has_limit = false;
 		uint64_t limit_count = 0;
-		if (TryParseLimitExpression(limit.limit_count, limit_count))
-			details.push_back("top=" + std::to_string(limit_count));
+		if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
+		{
+			if (has_limit)
+				details.push_back("top=" + std::to_string(limit_count));
+			else
+				details.push_back("limit=ALL");
+		}
 		uint64_t limit_offset = 0;
 		if (limit.limit_offset != nullptr &&
-			TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+			TryParseLimitOffsetSpec(limit.limit_offset, limit_offset) &&
 			limit_offset > 0)
 			details.push_back("offset=" + std::to_string(limit_offset));
 		if (limit.with_ties)
@@ -372,12 +381,18 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		case PhysicalOperatorType::LIMIT:
 		{
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
+			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (TryParseLimitExpression(limit.limit_count, limit_count))
-				details.push_back("limit=" + std::to_string(limit_count));
+			if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
+			{
+				if (has_limit)
+					details.push_back("limit=" + std::to_string(limit_count));
+				else
+					details.push_back("limit=ALL");
+			}
 			uint64_t limit_offset = 0;
 			if (limit.limit_offset != nullptr &&
-				TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+				TryParseLimitOffsetSpec(limit.limit_offset, limit_offset) &&
 				limit_offset > 0)
 				details.push_back("offset=" + std::to_string(limit_offset));
 			break;

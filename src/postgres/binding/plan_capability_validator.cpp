@@ -220,6 +220,59 @@ TryParseLimitValue(const yaap::Expression *expr, uint64_t &out)
 }
 
 bool
+IsNullLimitConstant(const yaap::Expression *expr)
+{
+	if (expr == nullptr)
+		return true;
+	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+		return static_cast<const yaap::BoundConstantExpression &>(*expr).IsNull();
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+		if (cast.child != nullptr &&
+			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			return IsNullLimitConstant(cast.child.get());
+		return false;
+	}
+	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunctionName(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return IsNullLimitConstant(func.children[0].get());
+	}
+	return false;
+}
+
+bool
+TryParseLimitCountSpec(const yaap::Expression *expr, bool &out_has_limit, uint64_t &out)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out_has_limit = false;
+		out = 0;
+		return true;
+	}
+	if (!TryParseLimitValue(expr, out))
+		return false;
+	out_has_limit = true;
+	return true;
+}
+
+bool
+TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out = 0;
+		return true;
+	}
+	return TryParseLimitValue(expr, out);
+}
+
+bool
 ResolveSourceColumnBinding(const yaap::PhysicalOperator *op,
 						   yaap::ColumnBinding binding,
 						   yaap::ColumnBinding &out_binding)
@@ -1046,20 +1099,22 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("LIMIT requires one non-null child");
 			const auto &lim = static_cast<const yaap::PhysicalLimit &>(op);
-			if (lim.limit_count == nullptr)
-				return Reject("LIMIT count is missing");
-			auto r = ValidateExpression(lim.limit_count);
-			if (!r.supported) return r;
+			if (lim.limit_count != nullptr)
+			{
+				auto r = ValidateExpression(lim.limit_count);
+				if (!r.supported) return r;
+			}
+			bool has_limit = false;
 			uint64_t cnt = 0;
-			if (!TryParseLimitValue(lim.limit_count, cnt) || cnt == 0)
-				return Reject("LIMIT count is not a positive constant");
+			if (!TryParseLimitCountSpec(lim.limit_count, has_limit, cnt))
+				return Reject("LIMIT count is not a non-negative or NULL constant");
 			if (lim.limit_offset != nullptr)
 			{
 				auto ro = ValidateExpression(lim.limit_offset);
 				if (!ro.supported) return ro;
 				uint64_t off = 0;
-				if (!TryParseLimitValue(lim.limit_offset, off))
-					return Reject("LIMIT offset is not a non-negative constant");
+				if (!TryParseLimitOffsetSpec(lim.limit_offset, off))
+					return Reject("LIMIT offset is not a non-negative or NULL constant");
 			}
 			break;
 		}

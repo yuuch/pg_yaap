@@ -404,6 +404,12 @@ IsLimitCoercionFunction(const std::string &name);
 bool
 TryParseLimitExpression(const Expression *expr, uint64_t &out);
 
+bool
+TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count);
+
+bool
+TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset);
+
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys);
 

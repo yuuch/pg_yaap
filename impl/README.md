@@ -23,7 +23,7 @@ Baseline branch: `origin/main` (`6dfe84a`, including PR #35 `feat/streaming-outp
 
 | # | Report Ref | Design Doc | Summary | Status |
 |---|---|---|---|---|
-| 01 | §3.2 | [01_limit_zero_and_null.md](./01_limit_zero_and_null.md) | Decouple `has_limit` from `limit_count > 0`; support `LIMIT 0`, `LIMIT NULL` / `LIMIT ALL`, and `OFFSET`-only | Pending |
+| 01 | §3.2 | [01_limit_zero_and_null.md](./01_limit_zero_and_null.md) | Decouple `has_limit` from `limit_count > 0`; support `LIMIT 0`, `LIMIT NULL` / `LIMIT ALL`, and `OFFSET`-only | Implemented |
 | 02 | §3.8 | [02_lag_lead_default_cast.md](./02_lag_lead_default_cast.md) | Coerce `LAG`/`LEAD` 3rd argument (`default`) via `CastOrAdoptType` in `BindWindow` & `BindExpression` | Pending |
 | 03 | §3.3 | [03_string_minmax_collation.md](./03_string_minmax_collation.md) | Pass `collation_oid` into `TdcAggregateDesc` (`MIN_STRING`/`MAX_STRING`) and relax validator default-collation check | Pending |
 | 04 | §3.1 | [04_single_join_runtime_enforcement.md](./04_single_join_runtime_enforcement.md) | Enforce `0 -> NULL`, `>1 -> ERRCODE_CARDINALITY_VIOLATION` at runtime in `PhysicalHashJoin`/`PhysicalCrossProduct`; remove 210-line static proof | Pending |

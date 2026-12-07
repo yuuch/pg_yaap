@@ -643,12 +643,12 @@ struct OrderOpBody {
 	dsa_pointer key_layout;          /* TupleDataLayout for sort-key row storage */
 	dsa_pointer payload_layout;      /* TupleDataLayout for full payload row storage */
 	dsa_pointer shared_payload;      /* OrderSharedPayload; may be Invalid until activation */
-	uint64_t    limit_count;         /* >0: emit at most limit_count rows (after offset) */
+	uint64_t    limit_count;         /* when has_limit: emit at most limit_count rows (after offset) */
 	uint64_t    limit_offset;        /* >0: skip limit_offset rows before emitting */
 	uint32_t    max_rows;
 	uint16_t    n_sort_keys;
 	bool        limit_with_ties;
-	uint8_t     _pad0;
+	bool        has_limit;
 };
 
 struct TopNOpBody {
@@ -725,6 +725,8 @@ struct LimitOpBody {
 	dsa_pointer shared_payload;
 	uint64_t    limit_count;
 	uint64_t    limit_offset;
+	bool        has_limit;
+	uint8_t     _pad0[7];
 };
 struct OutputOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */

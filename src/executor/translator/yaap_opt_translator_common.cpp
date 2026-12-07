@@ -706,6 +706,61 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 	return false;
 }
 
+static bool
+IsNullLimitConstant(const Expression *expr)
+{
+	if (expr == nullptr)
+		return true;
+	if (expr->type == ExpressionType::BOUND_CONSTANT)
+		return static_cast<const BoundConstantExpression *>(expr)->IsNull();
+	if (expr->type == ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const BoundCastExpression *>(expr);
+		if (cast->child != nullptr &&
+			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
+			return IsNullLimitConstant(cast->child.get());
+		return false;
+	}
+	if (expr->type == ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = *static_cast<const BoundFunctionExpression *>(expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunction(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return IsNullLimitConstant(func.children[0].get());
+	}
+	return false;
+}
+
+bool
+TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out_has_limit = false;
+		out_count = 0;
+		return true;
+	}
+	uint64_t val = 0;
+	if (!TryParseLimitExpression(expr, val))
+		return false;
+	out_has_limit = true;
+	out_count = val;
+	return true;
+}
+
+bool
+TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out_offset = 0;
+		return true;
+	}
+	return TryParseLimitExpression(expr, out_offset);
+}
+
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys)
 {

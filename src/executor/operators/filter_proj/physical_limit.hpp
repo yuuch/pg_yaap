@@ -33,10 +33,12 @@ public:
 	PhysicalLimit(uint64_t limit_count,
 	              uint64_t limit_offset,
 	              dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	              OpDescriptor *desc = nullptr)
+	              OpDescriptor *desc = nullptr,
+	              bool has_limit = true)
 		: PhysicalOperator(PhysicalOperatorType::LIMIT)
 		, limit_count_(limit_count)
 		, limit_offset_(limit_offset)
+		, has_limit_(has_limit)
 		, shared_payload_dp_(shared_payload_dp)
 		, desc_(desc)
 	{}
@@ -55,6 +57,7 @@ public:
 
 	uint64_t limit_count() const { return limit_count_; }
 	uint64_t limit_offset() const { return limit_offset_; }
+	bool has_limit() const { return has_limit_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
 	OpDescriptor *desc() const { return desc_; }
 	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
@@ -63,6 +66,7 @@ public:
 private:
 	uint64_t limit_count_;
 	uint64_t limit_offset_;
+	bool has_limit_;
 	dsa_pointer shared_payload_dp_;
 	OpDescriptor *desc_;
 	PgVector<OpDescriptor *> desc_list_;

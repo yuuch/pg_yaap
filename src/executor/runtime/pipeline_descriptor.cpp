@@ -202,7 +202,7 @@ EmitOrder(const PhysicalOrder &op, OpDescriptor &out, dsa_area *dsa)
 	out.body.order.limit_count = op.limit_count();
 	out.body.order.limit_offset = op.limit_offset();
 	out.body.order.limit_with_ties = op.limit_with_ties();
-	out.body.order._pad0 = 0;
+	out.body.order.has_limit = op.has_limit();
 	out.body.order.max_rows = op.max_rows();
 }
 
@@ -265,6 +265,8 @@ EmitLimit(const PhysicalLimit &op, OpDescriptor &out)
 	out.body.limit.shared_payload = op.shared_payload_dp();
 	out.body.limit.limit_count = op.limit_count();
 	out.body.limit.limit_offset = op.limit_offset();
+	out.body.limit.has_limit = op.has_limit();
+	std::memset(out.body.limit._pad0, 0, sizeof(out.body.limit._pad0));
 }
 
 static void
@@ -415,7 +417,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					const_cast<OpDescriptor *>(&op),
 					op.body.order.limit_count,
 					op.body.order.limit_offset,
-					op.body.order.limit_with_ties);
+					op.body.order.limit_with_ties,
+					op.body.order.has_limit);
 
 			case OpKind::TOP_N:
 				return std::make_unique<PhysicalTopN>(
@@ -461,7 +464,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				op.body.limit.shared_payload,
-				const_cast<OpDescriptor *>(&op));
+				const_cast<OpDescriptor *>(&op),
+				op.body.limit.has_limit);
 		}
 
 		case OpKind::PROJECTION:

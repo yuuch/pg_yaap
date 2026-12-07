@@ -924,7 +924,10 @@ PhysicalOrder::GetGlobalSourceState(ExecCtx &ctx)
 		state->key_layout_dp = desc_->body.order.key_layout;
 	if (!DsaPointerIsValid(state->payload_layout_dp) && desc_ != nullptr)
 		state->payload_layout_dp = desc_->body.order.payload_layout;
-	state->limit_count = limit_count_ > 0 ? limit_count_ : (desc_ != nullptr ? desc_->body.order.limit_count : 0);
+	state->has_limit = has_limit_ || (desc_ != nullptr && desc_->body.order.has_limit);
+	state->limit_count = state->has_limit
+		? (has_limit_ ? limit_count_ : (desc_ != nullptr ? desc_->body.order.limit_count : 0))
+		: 0;
 	state->limit_offset = limit_offset_ > 0 ? limit_offset_ : (desc_ != nullptr ? desc_->body.order.limit_offset : 0);
 	state->limit_with_ties = limit_with_ties_ || (desc_ != nullptr && desc_->body.order.limit_with_ties);
 	if (DsaPointerIsValid(state->sort_keys_dp))
@@ -965,7 +968,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 		const bool empty_input = global.shared_payload->segment_backed
 			? (global.shared_payload->segment_row_count == 0)
 			: (global.payload == nullptr || pg_atomic_read_u32(&global.payload->row_count) == 0);
-		if (empty_input)
+		if (empty_input || (global.has_limit && global.limit_count == 0))
 		{
 			if (global.shared_payload->segment_backed)
 			{
@@ -1044,7 +1047,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (!global.limit_with_ties && global.limit_count > 0 &&
+		if (!global.limit_with_ties && global.has_limit &&
 			local.emitted_rows >= global.limit_count)
 		{
 			local.done = true;
@@ -1083,7 +1086,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 		}
 		Gather(global.payload_layout, row, row_ptr, out, out.count++);
 		++local.emitted_rows;
-		if (global.limit_with_ties && global.limit_count > 0 &&
+		if (global.limit_with_ties && global.has_limit &&
 			local.emitted_rows == global.limit_count && local.tie_anchor == nullptr)
 		{
 			const uint32_t heap_bytes = TupleDataCollectionRequiredHeapBytesForRow(

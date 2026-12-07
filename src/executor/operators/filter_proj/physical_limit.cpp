@@ -60,7 +60,12 @@ PhysicalLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 	if (op_state.shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: limit operator state missing shared payload");
 
-	const bool has_limit = (limit_count_ > 0);
+	const bool has_limit = (desc_ != nullptr ? desc_->body.limit.has_limit : has_limit_);
+	if (has_limit && limit_count_ == 0)
+	{
+		chunk.reset_lightweight();
+		return OperatorResultType::FINISHED;
+	}
 	const uint64_t end_target = has_limit
 		? ((limit_offset_ <= UINT64_MAX - limit_count_)
 			? (limit_offset_ + limit_count_)
