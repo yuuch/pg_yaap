@@ -254,6 +254,17 @@ INSERT INTO win_float VALUES
   (7, 2, '-Infinity'::float8, 'Infinity'::float4),
   (8, 2, NULL, NULL);
 ANALYZE win_float;
+
+-- Bug 13: SetOperationStmt colTypes / colTypmods / colCollations coercion
+CREATE TABLE s1 (k int, ch char(4), ch1 char(1), num numeric(10, 2));
+INSERT INTO s1 VALUES (1, 'ab  ', 'a', 1.25), (2, 'cd  ', 'c', 2.50), (3, 'ef  ', 'e', 3.75), (NULL, NULL, NULL, NULL);
+CREATE TABLE s2 (k bigint, ch varchar(10), ch1 varchar(10), num numeric(18, 4));
+INSERT INTO s2 VALUES (1, 'ab', 'a', 1.2500), (2, 'cd', 'c', 2.5000), (4, 'gh', 'g', 4.0000), (NULL, NULL, NULL, NULL);
+CREATE TABLE s_coll (id int, s_c text COLLATE "C", s_pos text COLLATE "POSIX");
+INSERT INTO s_coll VALUES (1, 'Ab', 'Ab'), (2, 'ab', 'ab');
+ANALYZE s1;
+ANALYZE s2;
+ANALYZE s_coll;
 """)
 
 
@@ -801,6 +812,72 @@ def test_bug12():
     )
 
 
+def test_bug13():
+    # Common type is bpchar; representative choice ('ab  ' vs 'ab') is implementation-defined,
+    # so normalize via rtrim(ch) for UNION while checking deduplication and raw varchar UNION char verbatim.
+    assert_parity(
+        'bug13_union_bpchar_varchar_and_int4_int8',
+        'SELECT k, rtrim(ch) AS ch FROM (SELECT k, ch FROM s1 UNION SELECT k, ch FROM s2) u ORDER BY k NULLS LAST, ch NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_union_varchar_bpchar_verbatim',
+        'SELECT k, ch FROM s2 UNION SELECT k, ch FROM s1 ORDER BY k NULLS LAST, ch NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_union_char1_varchar_both_orders',
+        'SELECT k, ch1 FROM s1 UNION SELECT k, ch1 FROM s2 ORDER BY 1 NULLS LAST, 2 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_union_varchar_char1_both_orders',
+        'SELECT k, ch1 FROM s2 UNION SELECT k, ch1 FROM s1 ORDER BY 1 NULLS LAST, 2 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_union_all_bpchar_varchar',
+        "SELECT k, ch FROM (SELECT k, ch FROM s1 UNION ALL SELECT k, ch FROM s2) u ORDER BY k NULLS LAST, ch NULLS LAST, length(ch || 'x');",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_intersect_bpchar_varchar_with_nulls',
+        'SELECT k, ch FROM s1 INTERSECT SELECT k, ch FROM s2 ORDER BY k NULLS LAST, ch NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_except_bpchar_varchar_with_nulls',
+        'SELECT k, ch FROM s1 EXCEPT SELECT k, ch FROM s2 ORDER BY k NULLS LAST, ch NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_union_numeric_scale_and_grouping_sets',
+        'SELECT k, rtrim(ch) AS ch, ROUND(num, 4) FROM (SELECT k, ch, num FROM s1 UNION SELECT k, ch, num FROM s2) u ORDER BY k NULLS LAST, ch NULLS LAST, 3 NULLS LAST;',
+        expect_yaap=True,
+    )
+    # Explicit collation conflict in SetOperationStmt has colCollations[i] == InvalidOid -> clean PG parity
+    assert_error(
+        'bug13_union_collation_conflict_fallback',
+        'SELECT s_c FROM s_coll UNION SELECT s_pos FROM s_coll ORDER BY 1 NULLS LAST;',
+        'collation mismatch',
+    )
+    assert_parity(
+        'bug13_union_all_collation_conflict_order',
+        'SELECT s_c COLLATE "C" AS s FROM (SELECT s_c FROM s_coll UNION ALL SELECT s_pos FROM s_coll) u ORDER BY 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_3way_union_coercion',
+        'SELECT k, rtrim(ch) AS ch FROM (SELECT k, ch FROM s1 UNION SELECT k, ch FROM s2 UNION SELECT k, ch FROM s1) u ORDER BY k NULLS LAST, ch NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug13_grouping_sets_regression_smoke',
+        'SELECT GROUPING(k, ch) AS g, k, ch, COUNT(*) FROM s1 GROUP BY GROUPING SETS ((k, ch), (k), ()) ORDER BY k NULLS LAST, ch NULLS LAST, g;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -816,6 +893,7 @@ def main():
         test_bug10()
         test_bug11()
         test_bug12()
+        test_bug13()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

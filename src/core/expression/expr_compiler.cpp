@@ -2479,10 +2479,22 @@ private:
 						KernelBindData::Cmp(ck));
 				}
 			}
+			if (effective_bf.native_kernel_id == NativeKernelId::kChar1ByteToStr &&
+				child_ops.size() == 1 &&
+				child_ops[0].BankType() == PhysicalType::STRING)
+			{
+				effective_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCastReinterpret,
+					"cast",
+					{child_ops[0].type},
+					ret_lt,
+					KernelBindData::None());
+			}
 			const bool allow_single_byte_int8 =
 				(effective_bf.native_kernel_id == NativeKernelId::kIsNull ||
 				 effective_bf.native_kernel_id == NativeKernelId::kIsNotNull ||
-				 effective_bf.native_kernel_id == NativeKernelId::kCmpU8);
+				 effective_bf.native_kernel_id == NativeKernelId::kCmpU8 ||
+				 effective_bf.native_kernel_id == NativeKernelId::kChar1ByteToStr);
 			if (!allow_single_byte_int8)
 			{
 				for (size_t i = 0; i < child_ops.size(); ++i)

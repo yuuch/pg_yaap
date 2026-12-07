@@ -865,15 +865,17 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalSetOp
         EstimateCardinality(op));
     setop->outputs.reserve(op.output_names.size());
     for (size_t idx = 0; idx < op.output_names.size(); ++idx) {
-        core::LogicalType out_t = (idx < setop->children.size()) ? core::LogicalType::Invalid() : core::LogicalType::Invalid();
-        (void) out_t;
-        const core::LogicalType ltype =
-            (left != nullptr && idx < left->outputs.size()) ? left->outputs[idx].logical_type : core::LogicalType::Invalid();
+        const core::LogicalType out_t =
+            (idx < op.output_types.size() && op.output_types[idx].IsValid())
+                ? op.output_types[idx]
+                : ((left != nullptr && idx < left->outputs.size())
+                       ? left->outputs[idx].logical_type
+                       : core::LogicalType::Invalid());
         setop->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "setop",
             op.output_names[idx],
-            ltype});
+            out_t});
     }
     setop->children.push_back(std::move(left));
     setop->children.push_back(std::move(right));

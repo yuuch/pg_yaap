@@ -33,24 +33,35 @@ HashCombine(uint64_t hash, uint64_t value, uint16_t column_index)
 	return Mix64(hash ^ Mix64(lane));
 }
 
-static inline uint64_t
-HashStringBytes(const VecStringRef &ref, const char *ptr)
+static inline uint32_t
+TrimTrailingSpacesLen(const char *ptr, uint32_t len) noexcept
 {
-	const uint64_t len_tag = static_cast<uint64_t>(ref.len) * UINT64CONST(0x9e3779b97f4a7c15);
-	if (ref.len == 0)
+	while (len > 0 && ptr[len - 1] == ' ')
+		--len;
+	return len;
+}
+
+static inline uint64_t
+HashStringBytes(const VecStringRef &ref, const char *ptr, bool trim_spaces = false)
+{
+	const uint32_t eff_len = (trim_spaces && ref.len > 0)
+		? TrimTrailingSpacesLen(ptr, ref.len)
+		: ref.len;
+	const uint64_t len_tag = static_cast<uint64_t>(eff_len) * UINT64CONST(0x9e3779b97f4a7c15);
+	if (eff_len == 0)
 		return Mix64(0);
-	if (ref.len <= 8)
+	if (eff_len <= 8)
 	{
 		uint64_t w = 0;
-		if (ref.offset == kVecStringInlineOffset)
+		if (ref.offset == kVecStringInlineOffset && eff_len == ref.len)
 			w = ref.prefix;
 		else
-			std::memcpy(&w, ptr, ref.len);
+			std::memcpy(&w, ptr, eff_len);
 		return Mix64(w ^ len_tag);
 	}
 	uint64_t h = HashStart() ^ len_tag;
 	uint32_t pos = 0;
-	while (pos + 8 <= ref.len)
+	while (pos + 8 <= eff_len)
 	{
 		uint64_t w;
 		std::memcpy(&w, ptr + pos, sizeof(w));
@@ -58,14 +69,40 @@ HashStringBytes(const VecStringRef &ref, const char *ptr)
 		h ^= h >> 29;
 		pos += 8;
 	}
-	if (pos < ref.len)
+	if (pos < eff_len)
 	{
 		uint64_t tail = 0;
-		std::memcpy(&tail, ptr + pos, ref.len - pos);
+		std::memcpy(&tail, ptr + pos, eff_len - pos);
 		h = (h ^ tail) * UINT64CONST(0xbf58476d1ce4e5b9);
 		h ^= h >> 29;
 	}
 	return Mix64(h);
+}
+
+static inline bool
+MatchStringBytes(const VecStringRef &ref_a,
+                 const char *ptr_a,
+                 bool trim_a,
+                 const VecStringRef &ref_b,
+                 const char *ptr_b,
+                 bool trim_b,
+                 const char *err_msg)
+{
+	if (!trim_a && !trim_b)
+	{
+		if (ref_a.len != ref_b.len || ref_a.prefix != ref_b.prefix)
+			return false;
+		if (ref_a.len != 0 && (ptr_a == nullptr || ptr_b == nullptr))
+			elog(ERROR, "%s", err_msg);
+		return ref_a.len <= 8 || std::memcmp(ptr_a, ptr_b, ref_a.len) == 0;
+	}
+	if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
+		elog(ERROR, "%s", err_msg);
+	const uint32_t eff_a = (trim_a && ref_a.len > 0) ? TrimTrailingSpacesLen(ptr_a, ref_a.len) : ref_a.len;
+	const uint32_t eff_b = (trim_b && ref_b.len > 0) ? TrimTrailingSpacesLen(ptr_b, ref_b.len) : ref_b.len;
+	if (eff_a != eff_b)
+		return false;
+	return eff_a == 0 || std::memcmp(ptr_a, ptr_b, eff_a) == 0;
 }
 
 static inline uint64_t
@@ -228,7 +265,8 @@ HashGroup(const TupleDataLayout *layout,
 					const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
 					if (ptr == nullptr && ref.len != 0)
 						elog(ERROR, "pg_yaap: STRING_REF chunk hashing missing arena backing");
-					value = HashStringBytes(ref, ptr);
+					const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
+					value = HashStringBytes(ref, ptr, trim);
 					break;
 				}
 			}
@@ -270,14 +308,14 @@ HashSingleU64(uint64_t value) noexcept
 }
 
 static inline uint64_t
-HashStringValue(const VecStringRef &ref, const char *arena_base, uint16_t /*col_idx*/)
+HashStringValue(const VecStringRef &ref, const char *arena_base, bool trim_spaces)
 {
 	if (ref.len == 0)
-		return HashStringBytes(ref, nullptr);
+		return HashStringBytes(ref, nullptr, trim_spaces);
 	const char *ptr = VecStringRefDataPtr(ref, arena_base);
 	if (ptr == nullptr)
 		elog(ERROR, "pg_yaap: STRING_REF chunk hashing missing arena backing");
-	return HashStringBytes(ref, ptr);
+	return HashStringBytes(ref, ptr, trim_spaces);
 }
 
 template <typename T, typename ExtractFn>
@@ -513,8 +551,9 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict data = static_cast<const VecStringRef *>(v0.flat_data);
 					const char *arena_base = v0.string_arena_base;
+					const bool trim = (col0.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 					HashSingleFlatColLoop(data, logical_n, dense, sel, out_hashes,
-						[arena_base](const VecStringRef &v) { return HashStringValue(v, arena_base, 0); });
+						[arena_base, trim](const VecStringRef &v) { return HashStringValue(v, arena_base, trim); });
 					return;
 				}
 			}
@@ -642,7 +681,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 					case TdcColumnKind::INT128:     cval = HashWideIntValue(view.constant->val.i128); break;
 					case TdcColumnKind::FLOAT32:    cval = HashFloat32CanonicalBits(view.constant->val.f32); break;
 					case TdcColumnKind::FLOAT64:    cval = HashFloat64CanonicalBits(view.constant->val.f64); break;
-					case TdcColumnKind::STRING_REF: cval = HashStringValue(view.constant->val.str, view.string_arena_base, i); break;
+					case TdcColumnKind::STRING_REF: cval = HashStringValue(view.constant->val.str, view.string_arena_base, (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0); break;
 				}
 			}
 			const uint64_t mixed_lane = Mix64(cval + col_salt);
@@ -742,11 +781,12 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict dvals = static_cast<const VecStringRef *>(view.flat_data);
 					const char *__restrict arena = view.string_arena_base;
+					const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 					for (uint16_t d = 0; d < dsize; ++d)
 					{
 						dict_mixed[d] = (dict_has_nulls && dvm->row_is_null(d))
 							? null_mixed
-							: Mix64(HashStringValue(dvals[d], arena, i) + col_salt);
+							: Mix64(HashStringValue(dvals[d], arena, trim) + col_salt);
 					}
 					break;
 				}
@@ -862,12 +902,13 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict d = static_cast<const VecStringRef *>(view.flat_data);
 					const char *arena_base = view.string_arena_base;
+					const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 					if (dense)
 						for (uint16_t r = 0; r < logical_n; ++r)
-							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(HashStringValue(d[r], arena_base, i) + col_salt));
+							out_hashes[r] = Mix64(out_hashes[r] ^ Mix64(HashStringValue(d[r], arena_base, trim) + col_salt));
 					else
 						for (uint16_t s = 0; s < logical_n; ++s)
-							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(HashStringValue(d[sel[s]], arena_base, i) + col_salt));
+							out_hashes[s] = Mix64(out_hashes[s] ^ Mix64(HashStringValue(d[sel[s]], arena_base, trim) + col_salt));
 					continue;
 				}
 			}
@@ -938,8 +979,9 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict d = static_cast<const VecStringRef *>(view.flat_data);
 					const char *arena_base = view.string_arena_base;
+					const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 					HashColumnWithNulls(logical_n, dense, sel, vmask, col_salt, out_hashes,
-						[d, arena_base, i](uint16_t row) { return HashStringValue(d[row], arena_base, i); });
+						[d, arena_base, trim](uint16_t row) { return HashStringValue(d[row], arena_base, trim); });
 					continue;
 				}
 			}
@@ -1016,8 +1058,9 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 				{
 					const auto *__restrict d = static_cast<const VecStringRef *>(view.flat_data);
 					const char *arena_base = view.string_arena_base;
+					const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
 					HashDictionaryColumnLoop(logical_n, dense, sel, d_idx, vmask, dict_has_nulls, col_salt, out_hashes,
-						[d, arena_base, i](uint16_t sr) { return HashStringValue(d[sr], arena_base, i); });
+						[d, arena_base, trim](uint16_t sr) { return HashStringValue(d[sr], arena_base, trim); });
 					continue;
 				}
 			}
@@ -1046,7 +1089,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 					case TdcColumnKind::STRING_REF:
 						value = HashStringValue(chunk.get_string_ref(slot, row_idx),
 												chunk.string_arena.empty() ? nullptr : chunk.string_arena.data(),
-												i);
+												(col.flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 						break;
 				}
 			}
@@ -1209,7 +1252,7 @@ HashGroupRow(const TupleDataLayout *layout,
 						tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 					if (ptr == nullptr && ref.len != 0)
 						elog(ERROR, "pg_yaap: STRING_REF row-store hashing missing heap backing");
-					value = HashStringBytes(ref, ptr);
+					value = HashStringBytes(ref, ptr, (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0);
 					break;
 				}
 			}
@@ -1312,14 +1355,13 @@ MatchGroup(const TupleDataLayout *layout,
 			{
 				VecStringRef row_ref = *reinterpret_cast<const VecStringRef *>(row_ptr + col.offset);
 				const VecStringRef chunk_ref = chunk.get_string_ref(col.src_col_idx, row_idx);
-				if (row_ref.len != chunk_ref.len || row_ref.prefix != chunk_ref.prefix)
-					return false;
 				const char *row_ptr_data = VecStringRefDataPtr(row_ref,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				const char *chunk_ptr_data = chunk.get_string_ptr(col.src_col_idx, row_idx);
-				if (row_ref.len != 0 && (row_ptr_data == nullptr || chunk_ptr_data == nullptr))
-					elog(ERROR, "pg_yaap: STRING_REF row-store match missing backing storage");
-				if (row_ref.len > 8 && std::memcmp(row_ptr_data, chunk_ptr_data, row_ref.len) != 0)
+				const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
+				if (!MatchStringBytes(row_ref, row_ptr_data, trim,
+									  chunk_ref, chunk_ptr_data, trim,
+									  "pg_yaap: STRING_REF row-store match missing backing storage"))
 					return false;
 				break;
 			}
@@ -1504,14 +1546,14 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 				VecStringRef row_ref;
 				std::memcpy(&row_ref, row_ptr + row_col.offset, sizeof(row_ref));
 				const VecStringRef chunk_ref = chunk.get_string_ref(chunk_col.src_col_idx, row_idx);
-				if (row_ref.len != chunk_ref.len || row_ref.prefix != chunk_ref.prefix)
-					return false;
 				const char *row_ptr_data = VecStringRefDataPtr(row_ref,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				const char *chunk_ptr_data = chunk.get_string_ptr(chunk_col.src_col_idx, row_idx);
-				if (row_ref.len != 0 && (row_ptr_data == nullptr || chunk_ptr_data == nullptr))
-					elog(ERROR, "pg_yaap: STRING_REF cross-layout match missing backing storage");
-				if (row_ref.len > 8 && std::memcmp(row_ptr_data, chunk_ptr_data, row_ref.len) != 0)
+				if (!MatchStringBytes(row_ref, row_ptr_data,
+									  (row_col.flags & kTdcColFlagTrimsTrailingSpaces) != 0,
+									  chunk_ref, chunk_ptr_data,
+									  (chunk_col.flags & kTdcColFlagTrimsTrailingSpaces) != 0,
+									  "pg_yaap: STRING_REF cross-layout match missing backing storage"))
 					return false;
 				break;
 			}
@@ -1826,15 +1868,14 @@ MatchGroupRow(const TupleDataLayout *layout,
 				VecStringRef ref_b;
 				std::memcpy(&ref_a, row_a + col.offset, sizeof(ref_a));
 				std::memcpy(&ref_b, row_b + col.offset, sizeof(ref_b));
-				if (ref_a.len != ref_b.len || ref_a.prefix != ref_b.prefix)
-					return false;
 				const char *ptr_a = VecStringRefDataPtr(ref_a,
 					tdc_a != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_a)) : nullptr);
 				const char *ptr_b = VecStringRefDataPtr(ref_b,
 					tdc_b != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_b)) : nullptr);
-				if (ref_a.len != 0 && (ptr_a == nullptr || ptr_b == nullptr))
-					elog(ERROR, "pg_yaap: STRING_REF row-store match missing heap backing");
-				if (ref_a.len > 8 && std::memcmp(ptr_a, ptr_b, ref_a.len) != 0)
+				const bool trim = (col.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
+				if (!MatchStringBytes(ref_a, ptr_a, trim,
+									  ref_b, ptr_b, trim,
+									  "pg_yaap: STRING_REF row-store match missing heap backing"))
 					return false;
 				break;
 			}

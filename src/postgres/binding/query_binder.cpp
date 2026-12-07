@@ -238,8 +238,11 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				right_outs = CollectProducedOutputs(setop->children[1].get());
 			for (size_t idx = 0; idx < setop->output_names.size(); ++idx)
 			{
-				LogicalType lt = (idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid();
-				if (idx < right_outs.size() &&
+				LogicalType lt = (idx < setop->output_types.size() && setop->output_types[idx].IsValid())
+					? setop->output_types[idx]
+					: ((idx < left_outs.size()) ? left_outs[idx].logical_type : LogicalType::Invalid());
+				if ((idx >= setop->output_types.size() || !setop->output_types[idx].IsValid()) &&
+					idx < right_outs.size() &&
 					lt.id == yaap::core::LogicalTypeId::DECIMAL &&
 					right_outs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL)
 				{
@@ -1926,24 +1929,161 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 	if (left_outputs.empty() || right_outputs.empty() || left_outputs.size() != right_outputs.size())
 		throw yaap::UnsupportedQueryException("Set operation children must expose equal width");
 
+	const size_t col_count = left_outputs.size();
+	const bool has_col_types = setop_stmt->colTypes != nullptr &&
+		static_cast<size_t>(list_length(setop_stmt->colTypes)) == col_count;
+	const bool has_col_typmods = setop_stmt->colTypmods != nullptr &&
+		static_cast<size_t>(list_length(setop_stmt->colTypmods)) == col_count;
+	const bool has_col_collations = setop_stmt->colCollations != nullptr &&
+		static_cast<size_t>(list_length(setop_stmt->colCollations)) == col_count;
+
+	std::vector<LogicalType> common_types;
+	common_types.reserve(col_count);
+	for (size_t idx = 0; idx < col_count; ++idx)
+	{
+		LogicalType common = left_outputs[idx].logical_type;
+		if (has_col_types)
+		{
+			const Oid col_oid = list_nth_oid(setop_stmt->colTypes, static_cast<int>(idx));
+			const int32 col_typmod = has_col_typmods
+				? list_nth_int(setop_stmt->colTypmods, static_cast<int>(idx))
+				: -1;
+			const Oid col_coll = has_col_collations
+				? list_nth_oid(setop_stmt->colCollations, static_cast<int>(idx))
+				: InvalidOid;
+			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
+			if (type_is_collatable(col_oid) && !OidIsValid(col_coll))
+			{
+				common.capabilities &= static_cast<uint8_t>(
+					~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
+			}
+			if (col_oid == NUMERICOID && col_typmod < VARHDRSZ)
+			{
+				auto branch_dec_digits = [](const LogicalType &t, int &out_int, int8_t &out_scale) -> bool {
+					if (t.id == yaap::core::LogicalTypeId::DECIMAL)
+					{
+						out_scale = t.scale;
+						out_int = std::max<int>(0, static_cast<int>(t.precision) - static_cast<int>(t.scale));
+						return true;
+					}
+					if (t.IsIntegral() && t.id != yaap::core::LogicalTypeId::BOOLEAN)
+					{
+						out_scale = 0;
+						out_int = (t.id == yaap::core::LogicalTypeId::BIGINT) ? 19
+							: ((t.id == yaap::core::LogicalTypeId::INTEGER || t.id == yaap::core::LogicalTypeId::UINTEGER) ? 10 : 5);
+						return true;
+					}
+					return false;
+				};
+				int li = 0, ri = 0;
+				int8_t ls = 0, rs = 0;
+				const bool l_ok = branch_dec_digits(left_outputs[idx].logical_type, li, ls);
+				const bool r_ok = branch_dec_digits(right_outputs[idx].logical_type, ri, rs);
+				if (l_ok || r_ok)
+				{
+					const int8_t ms = (l_ok && r_ok) ? std::max(ls, rs) : (l_ok ? ls : rs);
+					const int mi = (l_ok && r_ok) ? std::max(li, ri) : (l_ok ? li : ri);
+					const bool any_wide =
+						(left_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+						 left_outputs[idx].logical_type.precision > 18) ||
+						(right_outputs[idx].logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+						 right_outputs[idx].logical_type.precision > 18);
+					const uint8_t out_prec = (ms > 6 || any_wide || mi + static_cast<int>(ms) > 18) ? 38 : 18;
+					common = LogicalType::Decimal(out_prec, ms);
+				}
+			}
+		}
+		common_types.push_back(common);
+	}
+
+	auto remap_pg_bindings = [&](const std::vector<ProducedOutput> &old_outs,
+								 const std::vector<ProducedOutput> &new_outs) {
+		const size_t n = std::min(old_outs.size(), new_outs.size());
+		for (auto &entry : pg_bindings_)
+		{
+			if (entry.key.varlevelsup != 0)
+				continue;
+			for (size_t idx = 0; idx < n; ++idx)
+			{
+				if (SameBinding(entry.binding, old_outs[idx].binding))
+				{
+					entry.binding = new_outs[idx].binding;
+					if (new_outs[idx].logical_type.IsValid())
+						entry.logical_type = new_outs[idx].logical_type;
+					break;
+				}
+			}
+		}
+	};
+
+	auto coerce_branch_outputs = [&](std::unique_ptr<yaap::LogicalOperator> &branch,
+									 std::vector<ProducedOutput> &branch_outs) {
+		bool needs_proj = false;
+		for (size_t idx = 0; idx < col_count; ++idx)
+		{
+			if (!branch_outs[idx].logical_type.ExactEquals(common_types[idx]))
+			{
+				needs_proj = true;
+				break;
+			}
+		}
+		if (!needs_proj)
+			return;
+		std::vector<ProducedOutput> old_outs = branch_outs;
+		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+		proj->output_names.reserve(col_count);
+		proj->output_semantic_keys.reserve(col_count);
+		proj->expressions.reserve(col_count);
+		for (size_t idx = 0; idx < col_count; ++idx)
+		{
+			proj->output_names.push_back(branch_outs[idx].name);
+			proj->output_semantic_keys.push_back(branch_outs[idx].semantic_key);
+			std::unique_ptr<yaap::Expression> expr;
+			if (!branch_outs[idx].logical_type.IsValid() ||
+				branch_outs[idx].logical_type.id == yaap::core::LogicalTypeId::UNTYPED_NULL)
+			{
+				expr = std::make_unique<yaap::BoundConstantExpression>(
+					yaap::core::Value::Null(common_types[idx]));
+			}
+			else
+			{
+				auto ref = std::make_unique<yaap::BoundColumnRefExpression>(
+					branch_outs[idx].binding, "setop_br", branch_outs[idx].name, branch_outs[idx].logical_type);
+				expr = branch_outs[idx].logical_type.ExactEquals(common_types[idx])
+					? std::unique_ptr<yaap::Expression>(std::move(ref))
+					: FunctionBinder::MakeExplicitCast(std::move(ref), common_types[idx], type_registry_);
+			}
+			proj->expressions.push_back(std::move(expr));
+		}
+		proj->children.push_back(std::move(branch));
+		PropagateUnaryCardinality(*proj);
+		branch = std::move(proj);
+		branch_outs = CollectProducedOutputs(branch.get());
+		remap_pg_bindings(old_outs, branch_outs);
+	};
+
+	coerce_branch_outputs(left, left_outputs);
+	coerce_branch_outputs(right, right_outputs);
+
 	if (setop_stmt->op == SETOP_INTERSECT || setop_stmt->op == SETOP_EXCEPT)
 	{
 		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(
 			setop_stmt->op == SETOP_INTERSECT ? yaap::JOIN_SEMI : yaap::JOIN_ANTI);
 		join_op->null_keys_match = true;
-		for (size_t idx = 0; idx < left_outputs.size(); ++idx)
+		for (size_t idx = 0; idx < col_count; ++idx)
 		{
+			const LogicalType &ct = common_types[idx];
 			auto lref = std::make_unique<yaap::BoundColumnRefExpression>(
-				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, left_outputs[idx].logical_type);
+				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, ct);
 			auto rref = std::make_unique<yaap::BoundColumnRefExpression>(
-				right_outputs[idx].binding, "setop_r", right_outputs[idx].name, right_outputs[idx].logical_type);
+				right_outputs[idx].binding, "setop_r", right_outputs[idx].name, ct);
 			auto eq = yaap::MakeBoundComparison("=", std::move(lref), std::move(rref));
-			if (!eq->bound_fn.IsValid() && left_outputs[idx].logical_type.SupportsByteHashEq())
+			if (!eq->bound_fn.IsValid() && ct.SupportsByteHashEq())
 			{
 				eq->bound_fn = FunctionRegistry::Instance().MakeNativeBoundFunction(
 					NativeKernelId::kCmpBytesEqNe,
 					"=",
-					{left_outputs[idx].logical_type, right_outputs[idx].logical_type},
+					{ct, ct},
 					LogicalType::Boolean(),
 					core::KernelBindData::Cmp(CmpKind::EQ));
 			}
@@ -1956,25 +2096,31 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		join_op->estimated_cardinality = join_op->children[0]->estimated_cardinality;
 
 		auto distinct = std::make_unique<yaap::LogicalDistinct>();
-		for (size_t idx = 0; idx < left_outputs.size(); ++idx)
+		for (size_t idx = 0; idx < col_count; ++idx)
 		{
 			distinct->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
-				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, left_outputs[idx].logical_type));
+				left_outputs[idx].binding, "setop_l", left_outputs[idx].name, common_types[idx]));
 		}
 		distinct->children.push_back(std::move(join_op));
 		PropagateUnaryCardinality(*distinct);
+		remap_pg_bindings(right_outputs, left_outputs);
 		return distinct;
 	}
 
 	auto setop = std::make_unique<yaap::LogicalSetOperation>(
 		GenerateTableIndex(), yaap::SetOperationType::UNION, true);
-	setop->output_names.reserve(left_outputs.size());
+	setop->output_names.reserve(col_count);
 	for (const auto &output : left_outputs)
 		setop->output_names.push_back(output.name);
+	setop->output_types = common_types;
 	setop->children.push_back(std::move(left));
 	setop->children.push_back(std::move(right));
 	setop->estimated_cardinality =
 		setop->children[0]->estimated_cardinality + setop->children[1]->estimated_cardinality;
+
+	auto setop_outs = CollectProducedOutputs(setop.get());
+	remap_pg_bindings(left_outputs, setop_outs);
+	remap_pg_bindings(right_outputs, setop_outs);
 
 	if (!setop_stmt->all)
 	{
@@ -1985,7 +2131,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				yaap::ColumnBinding{setop->table_index, yaap::ProjectionIndex{idx}},
 				"setop",
 				setop->output_names[idx],
-				left_outputs[idx].logical_type));
+				common_types[idx]));
 		}
 		distinct->children.push_back(std::move(setop));
 		PropagateUnaryCardinality(*distinct);

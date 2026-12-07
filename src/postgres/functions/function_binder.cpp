@@ -214,14 +214,34 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 {
 	if (!child)
 		return nullptr;
-	const LogicalType src = child->return_type;
+	LogicalType src = child->return_type;
 	if (!src.IsValid() || !target.IsValid())
 		throw yaap::UnsupportedQueryException("Unsupported query shape: untyped cast");
 
 	if (src.id == target.id && src.id != LogicalTypeId::DECIMAL)
-		return child;
+	{
+		if (src.collation_tag == target.collation_tag &&
+			src.capabilities == target.capabilities &&
+			src.IsSingleByteChar() == target.IsSingleByteChar() &&
+			src.fixed_byte_len == target.fixed_byte_len)
+			return child;
+		if (src.id == LogicalTypeId::BPCHAR && src.IsSingleByteChar() && !target.IsSingleByteChar())
+		{
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kChar1ByteToStr, "cast", {src}, target, KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+		}
+		if (src.StoragePhysicalType() == target.StoragePhysicalType())
+		{
+			BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCastReinterpret, "cast", {src}, target, KernelBindData::None());
+			return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
+		}
+	}
 	if (src.id == LogicalTypeId::DECIMAL && target.id == LogicalTypeId::DECIMAL &&
-		src.scale == target.scale && src.physical_type == target.physical_type)
+		src.scale == target.scale && src.physical_type == target.physical_type &&
+		src.precision == target.precision &&
+		src.IsUnconstrainedDecimal() == target.IsUnconstrainedDecimal())
 		return child;
 
 	if ((src.id == LogicalTypeId::REAL || src.id == LogicalTypeId::DOUBLE) &&
@@ -290,7 +310,21 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	else if (src.IsStringLike() && target.IsFloatingPoint())
 		kid = NativeKernelId::kCastStrToFloat;
 	else if (src.id == LogicalTypeId::BPCHAR && target.id == LogicalTypeId::VARCHAR)
+	{
+		if (src.IsSingleByteChar())
+		{
+			LogicalType mid = LogicalType::Bpchar(0, src.collation_tag, src.capabilities);
+			BoundFunction char_to_str = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kChar1ByteToStr, "cast", {src}, mid, KernelBindData::None());
+			child = std::make_unique<yaap::BoundCastExpression>(
+				std::move(child), mid, std::move(char_to_str), false);
+			src = mid;
+		}
 		kid = NativeKernelId::kCastBpcharTrim;
+	}
+	else if (src.id == LogicalTypeId::VARCHAR && target.id == LogicalTypeId::BPCHAR &&
+			 target.fixed_byte_len == 0 && !target.IsSingleByteChar())
+		kid = NativeKernelId::kCastReinterpret;
 	else if (src.StoragePhysicalType() == target.StoragePhysicalType() &&
 			 ((src.id == LogicalTypeId::EXTERNAL && target.id == LogicalTypeId::VARCHAR) ||
 			  (src.id == LogicalTypeId::VARCHAR && target.id == LogicalTypeId::EXTERNAL) ||
@@ -1165,7 +1199,7 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 {
 	if (!child)
 		return nullptr;
-	const LogicalType src = child->return_type;
+	LogicalType src = child->return_type;
 	const LogicalType dst = TypeBinder::BindType(dst_type_oid, dst_typmod, dst_collid, reg).logical_type;
 	(void) src_typmod;
 	(void) src_collid;
