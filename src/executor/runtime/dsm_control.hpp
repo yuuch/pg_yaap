@@ -65,6 +65,8 @@ struct PipelineSharedControl
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
 	uint8            jit_mode;
+	uint8            instrument_enabled;
+	uint8            instrument_timing;
 	/* Aggregate SeqScan deform JIT telemetry recorded across workers. */
 	pg_atomic_uint64 jit_compile_ns;
 	pg_atomic_uint32 jit_compiled_count;

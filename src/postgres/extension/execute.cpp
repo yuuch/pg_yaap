@@ -177,4 +177,11 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state_ptr,
 	return true;
 }
 
+const char *
+pg_yaap_get_explain_stats(PgYaapQueryState *state_ptr)
+{
+	auto *state = reinterpret_cast<pg_yaap::PgYaapQueryState *>(state_ptr);
+	return state != nullptr ? state->explain_analyze_stats : nullptr;
+}
+
 }  /* extern "C" */

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Parity and regression suite for support-more-features items 01..18."""
 
+import json
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -751,6 +752,93 @@ def test_item08():
     )
 
 
+def test_item09():
+    for workers in (1, 4):
+        exp = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + 'EXPLAIN ANALYZE SELECT grp, SUM(val) FROM t_base GROUP BY grp ORDER BY grp;'
+        )
+        for needle in (
+            'Planner: YAAP optimizer',
+            'YAAP Physical Plan',
+            'YAAP Execution Stats',
+            'Workers:',
+            'rows=',
+            'calls=',
+            'time_ms=',
+        ):
+            if needle not in exp:
+                raise AssertionError(
+                    f'item09_explain_analyze (workers={workers}) missing {needle!r}:\n{exp}'
+                )
+        if f'Workers: {workers}' not in exp:
+            raise AssertionError(
+                f'item09_explain_analyze expected "Workers: {workers}" in:\n{exp}'
+            )
+    print('[PASS] item09_explain_analyze_text_1_and_4_workers', flush=True)
+
+    exp_notime = checked_sql(
+        setup_prefix(workers=4, enabled=True)
+        + 'EXPLAIN (ANALYZE, TIMING OFF) SELECT COUNT(*) FROM t_base;'
+    )
+    if 'YAAP Execution Stats' not in exp_notime or 'rows=' not in exp_notime or 'time_ms=' in exp_notime:
+        raise AssertionError(f'item09_explain_analyze_timing_off unexpected output:\n{exp_notime}')
+    print('[PASS] item09_explain_analyze_timing_off', flush=True)
+
+    json_cmd = [
+        PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE,
+        '-qAt', '-P', 'pager=off', '-v', 'ON_ERROR_STOP=1',
+    ]
+    json_res = subprocess.run(
+        json_cmd,
+        input=setup_prefix(workers=2, enabled=True)
+        + 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, val FROM t_base WHERE val > 10 ORDER BY id;',
+        text=True, capture_output=True, timeout=30, check=True,
+    )
+    # Strip LOAD / SET echoed statuses before JSON array '['
+    raw_out = json_res.stdout
+    json_start = raw_out.find('[')
+    if json_start < 0:
+        raise AssertionError(f'item09_explain_analyze_json missing JSON array:\n{raw_out}')
+    parsed = json.loads(raw_out[json_start:])
+    plan_node = parsed[0]['Plan']
+    if plan_node.get('Planner') != 'YAAP optimizer' or 'YAAP Execution Stats' not in plan_node:
+        raise AssertionError(f'item09_explain_analyze_json missing YAAP stats:\n{parsed}')
+    print('[PASS] item09_explain_analyze_json', flush=True)
+
+    # Comment containing 'create' should NOT bypass YAAP!
+    assert_parity(
+        'item09_comment_starting_with_create_uses_yaap',
+        '/* create */ SELECT id, val FROM t_base WHERE id <= 3 ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # Structural CTAS / EXPLAIN CTAS / EXPLAIN ANALYZE CTAS / CREATE VIEW remain cleanly on PG
+    ctas_sql = (
+        setup_prefix(workers=4, enabled=True)
+        + f"""
+CREATE TABLE {SCHEMA}.t_ctas AS SELECT id, val FROM t_base WHERE id <= 4;
+EXPLAIN (COSTS OFF) CREATE TABLE {SCHEMA}.t_ctas_exp AS SELECT id, val FROM t_base;
+EXPLAIN (ANALYZE) CREATE TABLE {SCHEMA}.t_ctas_an AS SELECT id, val FROM t_base WHERE id <= 3;
+CREATE VIEW {SCHEMA}.v_ctas AS SELECT id, val FROM t_base WHERE val IS NOT NULL;
+"""
+    )
+    ctas_out = checked_sql(ctas_sql)
+    if 'Planner: YAAP optimizer' in ctas_out:
+        raise AssertionError(f'item09_ctas_view_stayed_on_pg unexpectedly used YAAP:\n{ctas_out}')
+    assert_parity(
+        'item09_ctas_and_view_contents',
+        f'SELECT id, val FROM {SCHEMA}.t_ctas ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item09_view_query_uses_yaap',
+        f'SELECT id, val FROM {SCHEMA}.v_ctas ORDER BY id;',
+        expect_yaap=True,
+    )
+    print('[PASS] item09_structural_ddl_routing', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -762,6 +850,7 @@ def main():
         test_item06()
         test_item07()
         test_item08()
+        test_item09()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

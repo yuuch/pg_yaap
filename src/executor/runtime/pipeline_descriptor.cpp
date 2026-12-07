@@ -379,7 +379,12 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 		}
 
 		case OpKind::MATERIALIZE:
-            return std::make_unique<PhysicalMaterialize>(op.body.materialize.layout, op.body.materialize.shared_payload, nullptr, op.body.materialize.scan);
+            return std::make_unique<PhysicalMaterialize>(
+				op.body.materialize.layout,
+				op.body.materialize.shared_payload,
+				nullptr,
+				op.body.materialize.scan,
+				const_cast<OpDescriptor *>(&op));
         case OpKind::DELIM_SCAN:
 			return std::make_unique<PhysicalDelimScan>(
 				op.body.delim_scan.input_schema,
@@ -1178,6 +1183,76 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 	}
 
 	return InvalidDsaPointer;
+}
+
+const char *
+OpKindName(OpKind kind) noexcept
+{
+	switch (kind)
+	{
+		case OpKind::SEQ_SCAN: return "SEQ_SCAN";
+		case OpKind::DELIM_SCAN: return "DELIM_SCAN";
+		case OpKind::HASH_AGGREGATE: return "HASH_AGGREGATE";
+		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
+		case OpKind::HASH_JOIN: return "HASH_JOIN";
+		case OpKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
+		case OpKind::ORDER: return "ORDER";
+		case OpKind::TOP_N: return "TOP_N";
+		case OpKind::OUTPUT: return "OUTPUT";
+		case OpKind::FILTER: return "FILTER";
+		case OpKind::LIMIT: return "LIMIT";
+		case OpKind::PROJECTION: return "PROJECTION";
+		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
+		case OpKind::MATERIALIZE: return "MATERIALIZE";
+		case OpKind::WINDOW: return "WINDOW";
+		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
+		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
+	}
+	return "UNKNOWN";
+}
+
+OpDescriptor *
+GetOperatorDescriptor(const PhysicalOperator *op)
+{
+	if (op == nullptr)
+		return nullptr;
+	switch (op->type())
+	{
+		case PhysicalOperatorType::SEQ_SCAN:
+			return static_cast<const PhysicalSeqScan *>(op)->desc();
+		case PhysicalOperatorType::DELIM_SCAN:
+			return static_cast<const PhysicalDelimScan *>(op)->desc();
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return static_cast<const PhysicalDummyScan *>(op)->desc();
+		case PhysicalOperatorType::VALUES_SCAN:
+			return static_cast<const PhysicalValuesScan *>(op)->desc();
+		case PhysicalOperatorType::HASH_AGGREGATE:
+		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
+			return static_cast<const PhysicalHashAggregate *>(op)->desc();
+		case PhysicalOperatorType::ORDER:
+			return static_cast<const PhysicalOrder *>(op)->desc();
+		case PhysicalOperatorType::TOP_N:
+			return static_cast<const PhysicalTopN *>(op)->desc();
+		case PhysicalOperatorType::WINDOW:
+			return static_cast<const PhysicalWindow *>(op)->desc();
+		case PhysicalOperatorType::OUTPUT:
+			return static_cast<const OutputSink *>(op)->desc();
+		case PhysicalOperatorType::HASH_JOIN_PROBE:
+			return static_cast<const PhysicalHashJoinProbe *>(op)->desc();
+		case PhysicalOperatorType::HASH_JOIN:
+			return static_cast<const PhysicalHashJoin *>(op)->desc();
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			return static_cast<const PhysicalCrossProduct *>(op)->desc();
+		case PhysicalOperatorType::LIMIT:
+			return static_cast<const PhysicalLimit *>(op)->desc();
+		case PhysicalOperatorType::FILTER:
+			return static_cast<const PhysicalFilter *>(op)->desc();
+		case PhysicalOperatorType::PROJECTION:
+			return static_cast<const PhysicalProjection *>(op)->desc();
+		case PhysicalOperatorType::MATERIALIZE:
+			return static_cast<const PhysicalMaterialize *>(op)->desc();
+	}
+	return nullptr;
 }
 
 }  /* namespace pipeline */

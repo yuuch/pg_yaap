@@ -209,6 +209,7 @@ typedef struct YaapScanState
 	CustomScanState css;
 	Tuplestorestate *store;
 	TupleTableSlot *slot;
+	char *explain_analyze_stats;
 } YaapScanState;
 
 static const CustomExecMethods yaap_plan_exec_methods;
@@ -253,6 +254,11 @@ yaap_plan_end_custom_scan(CustomScanState *node)
 		ExecDropSingleTupleTableSlot(scan->slot);
 	if (scan->store != NULL)
 		tuplestore_end(scan->store);
+	if (scan->explain_analyze_stats != NULL)
+	{
+		pfree(scan->explain_analyze_stats);
+		scan->explain_analyze_stats = NULL;
+	}
 }
 
 static void
@@ -302,6 +308,10 @@ yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainSta
 		if (plan_text != NULL)
 			pfree(plan_text);
 	}
+	if (es->analyze && ((YaapScanState *) node)->explain_analyze_stats != NULL)
+		ExplainPropertyText("YAAP Execution Stats",
+							((YaapScanState *) node)->explain_analyze_stats,
+							es);
 }
 
 static const CustomExecMethods yaap_plan_exec_methods = {
@@ -590,34 +600,12 @@ pg_yaap_plan_node_name(Plan *plan)
 }
 
 static bool
-pg_yaap_query_string_starts_with(const char *query_string, const char *keyword)
+pg_yaap_has_unsupported_cursor_options(int cursorOptions)
 {
-	size_t		i;
-
-	if (query_string == NULL || keyword == NULL)
-		return false;
-
-	while (*query_string != '\0' && scanner_isspace((unsigned char) *query_string))
-		query_string++;
-
-	for (i = 0; keyword[i] != '\0'; ++i)
-	{
-		if (query_string[i] == '\0')
-			return false;
-		if (pg_ascii_tolower((unsigned char) query_string[i]) !=
-			pg_ascii_tolower((unsigned char) keyword[i]))
-			return false;
-	}
-
-	return true;
-}
-
-static bool
-pg_yaap_skip_optimizer_for_query_string(const char *query_string)
-{
-	return pg_yaap_query_string_starts_with(query_string, "create") ||
-		pg_yaap_query_string_starts_with(query_string, "drop") ||
-		pg_yaap_query_string_starts_with(query_string, "alter");
+	return (cursorOptions & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL |
+							  CURSOR_OPT_INSENSITIVE | CURSOR_OPT_ASENSITIVE |
+							  CURSOR_OPT_HOLD | CURSOR_OPT_BINARY |
+							  CURSOR_OPT_FAST_PLAN)) != 0;
 }
 
 int
@@ -879,18 +867,16 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
 	}
 
-	if (pg_yaap_skip_optimizer_for_query_string(query_string) ||
-		(cursorOptions & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL |
-						  CURSOR_OPT_INSENSITIVE | CURSOR_OPT_ASENSITIVE |
-						  CURSOR_OPT_HOLD | CURSOR_OPT_BINARY |
-						  CURSOR_OPT_FAST_PLAN)) != 0)
+	if (parse == NULL || parse->commandType != CMD_SELECT ||
+		parse->utilityStmt != NULL ||
+		pg_yaap_has_unsupported_cursor_options(cursorOptions))
 	{
 		if (prev_planner_hook)
 			return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);
 		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
 	}
 
-	if (pg_yaap_enabled && parse != NULL && parse->commandType == CMD_SELECT)
+	if (pg_yaap_enabled)
 		(void) pg_yaap_try_build_optimizer_plan(parse, &optimizer_bundle);
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
@@ -978,19 +964,14 @@ pg_yaap_ExplainOneQuery(Query *query,
 		return;
 	}
 
-	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT && !(es != NULL && es->analyze))
+	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT &&
+		into == NULL && !pg_yaap_has_unsupported_cursor_options(cursorOptions) &&
+		!(es != NULL && es->analyze))
 		(void) pg_yaap_try_build_optimizer_plan(query, &optimizer_bundle);
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
 	{
 		char *plan_text;
-
-		if (es != NULL && es->analyze)
-		{
-			pg_yaap_discard_optimizer_plan(optimizer_bundle);
-			ereport(ERROR,
-					(errmsg("pg_yaap: EXPLAIN ANALYZE is not supported in optimizer-only mode")));
-		}
 
 		plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
 		ExplainOpenGroup("Query", NULL, true, es);
@@ -1006,7 +987,8 @@ pg_yaap_ExplainOneQuery(Query *query,
 		return;
 	}
 
-	if (es != NULL && es->analyze)
+	if (es != NULL && es->analyze && into == NULL &&
+		!pg_yaap_has_unsupported_cursor_options(cursorOptions))
 	{
 		int saved_nesting = pg_yaap_explain_nesting;
 		pg_yaap_explain_nesting = pg_yaap_utility_nesting;
@@ -1379,8 +1361,14 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 				queryDesc->dest = store_receiver;
 				PG_TRY();
 				{
+					const char *stats;
+
 					if (!pg_yaap_execute_query(queryDesc, state, direction, 0))
 						ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+					stats = pg_yaap_get_explain_stats(state);
+					if (stats != NULL)
+						scan->explain_analyze_stats =
+							MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
 				}
 				PG_FINALLY();
 				{
@@ -1414,9 +1402,15 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 			}
 			else
 			{
+				const char *stats;
+
 				queryDesc->dest = &receiver.receiver;
 				if (!pg_yaap_execute_query(queryDesc, state, direction, count))
 					ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+				stats = pg_yaap_get_explain_stats(state);
+				if (stats != NULL)
+					scan->explain_analyze_stats =
+						MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
 			}
 			if (instrument != NULL && direction != NoMovementScanDirection)
 				InstrStopNode(instrument, (double) receiver.rows);

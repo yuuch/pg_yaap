@@ -105,8 +105,9 @@ class PhysicalMaterialize final : public PhysicalOperator {
 public:
  PhysicalMaterialize(dsa_pointer layout, dsa_pointer payload,
                      PhysicalMaterialize *producer = nullptr,
-                     dsa_pointer scan = InvalidDsaPointer)
- : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), producer(producer) {}
+                     dsa_pointer scan = InvalidDsaPointer,
+                     OpDescriptor *desc = nullptr)
+ : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), producer(producer), desc_(desc) {}
  bool IsSource() const override { return true; }
  bool IsSink() const override { return producer == nullptr; }
  bool ParallelSource() const override { return true; }
@@ -131,5 +132,10 @@ public:
  Pipeline *producer_pipeline = nullptr;
  std::vector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
  std::vector<Pipeline *> union_producer_pipelines;
+ OpDescriptor *desc() const { return desc_; }
+ void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+
+private:
+ OpDescriptor *desc_ = nullptr;
 };
 }

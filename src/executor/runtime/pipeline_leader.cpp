@@ -3,6 +3,7 @@ extern "C" {
 #include "access/parallel.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "executor/instrument.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "portability/instr_time.h"
@@ -26,6 +27,7 @@ extern "C" {
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "runtime/dsm_control.hpp"
@@ -365,6 +367,11 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 
 		control->pipelines_root = LeaderSerializePipelines(*bundle, dsa);
 		control->num_pipelines = static_cast<int32>(bundle->pipelines.size());
+		const bool inst_enabled = (queryDesc != nullptr && queryDesc->instrument_options != 0);
+		const bool inst_timing = inst_enabled && ((queryDesc->instrument_options & INSTRUMENT_TIMER) != 0);
+		control->instrument_enabled = inst_enabled ? 1 : 0;
+		control->instrument_timing = inst_timing ? 1 : 0;
+		state->explain_analyze_stats = nullptr;
 		if (pg_yaap_trace_execution_path)
 			elog(LOG, "pg_yaap pipeline leader: serialized pipelines root=%llu count=%d",
 				 static_cast<unsigned long long>(control->pipelines_root),
@@ -763,6 +770,49 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		/* Close QUERY_EXECUTE before trace file export so JSON I/O is excluded. */
 		YaapTraceEnd(&query_trace_scope);
 		YaapTraceCollectAndExport(control, dsa, true);
+
+		if (control->instrument_enabled != 0 && state->context != nullptr)
+		{
+			std::string out;
+			out.reserve(512);
+			out += "\nWorkers: " + std::to_string(control->num_workers) +
+				   " (bgworkers=" + std::to_string(handles.size()) +
+				   ", leader=" + std::string(leader_participates ? "on" : "off") + ")";
+			if (DsaPointerIsValid(control->pipelines_root) && control->num_pipelines > 0)
+			{
+				auto *pds = static_cast<PipelineDescriptor *>(
+					dsa_get_address(dsa, control->pipelines_root));
+				for (int32 p = 0; p < control->num_pipelines; ++p)
+				{
+					const PipelineDescriptor &pd = pds[p];
+					if (!DsaPointerIsValid(pd.ops) || pd.op_count <= 0)
+						continue;
+					auto *ops = static_cast<OpDescriptor *>(dsa_get_address(dsa, pd.ops));
+					out += "\nPipeline " + std::to_string(pd.pipeline_id) + ": ";
+					for (int32 i = 0; i < pd.op_count; ++i)
+					{
+						if (i > 0)
+							out += " -> ";
+						const uint64 rows = pg_atomic_read_u64(&ops[i].stats.rows_out);
+						const uint64 calls = pg_atomic_read_u64(&ops[i].stats.calls);
+						const uint64 ns = pg_atomic_read_u64(&ops[i].stats.elapsed_ns);
+						out += OpKindName(ops[i].kind);
+						out += "(rows=" + std::to_string(rows) +
+							   ", calls=" + std::to_string(calls);
+						if (control->instrument_timing != 0)
+						{
+							char ms_buf[32];
+							std::snprintf(ms_buf, sizeof(ms_buf), "%.3f",
+										  static_cast<double>(ns) / 1e6);
+							out += ", time_ms=";
+							out += ms_buf;
+						}
+						out += ")";
+					}
+				}
+			}
+			state->explain_analyze_stats = MemoryContextStrdup(state->context, out.c_str());
+		}
 
 		CHECK_FOR_INTERRUPTS();
 		DestroyRuntimeDsm(state);

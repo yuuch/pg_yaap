@@ -778,6 +778,12 @@ struct OutputOpBody {
 	 * appear in two pipelines but each pipeline references the operator via
 	 * a single child index).
 	 * ------------------------------------------------------------------------- */
+struct OpRuntimeStats {
+	pg_atomic_uint64 rows_out;
+	pg_atomic_uint64 elapsed_ns;
+	pg_atomic_uint64 calls;
+};
+
 struct OpDescriptor {
 	OpKind   kind;
 	uint8_t  n_children;
@@ -787,6 +793,7 @@ struct OpDescriptor {
 	 * also carry the identity of the build payload they consume. */
 	uint32_t operator_id;
 	uint32_t build_operator_id;
+	OpRuntimeStats stats;
 
 	union OpBodyUnion {
 		SeqScanOpBody seq_scan;
@@ -830,6 +837,8 @@ struct PipelineDescriptor {
 };
 
 /* Lazy GlobalSinkState publication helpers using `OpDescriptor *desc_`. */
+OpDescriptor *GetOperatorDescriptor(const PhysicalOperator *op);
+const char *OpKindName(OpKind kind) noexcept;
 void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
 dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
 void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
