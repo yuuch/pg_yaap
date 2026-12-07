@@ -1341,6 +1341,40 @@ INSERT INTO w10_nd VALUES
     )
 
 
+def test_bug24():
+    assert_parity(
+        'bug24_nondet_icu_single_eq',
+        "SELECT id FROM w10_nd WHERE s = 'ABC' ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug24_nondet_icu_or_disjunction',
+        "SELECT id FROM w10_nd WHERE s = 'ABC' OR s = 'café' ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug24_nondet_icu_in_2_items',
+        "SELECT id FROM w10_nd WHERE s IN ('ABC', 'café') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug24_nondet_icu_in_5_items',
+        "SELECT id FROM w10_nd WHERE s IN ('ABC', 'café', 'foo', 'bar', 'baz') ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug24_nondet_icu_join_disjunct_pushdown',
+        "SELECT l.id, r.id FROM w10_nd l JOIN w10_left r ON l.id = r.id "
+        "WHERE (l.s = 'ABC' AND r.k8 = 2) OR (l.s = 'café' AND r.k8 = 1) ORDER BY l.id, r.id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug24_nondet_icu_transitive_join_equality',
+        "SELECT l.id, r.id FROM t_coll l JOIN t_coll_r r ON l.s_nd = r.s_nd WHERE l.s_nd = 'ABC' ORDER BY l.id, r.id;",
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1367,6 +1401,7 @@ def main():
         test_bug21()
         test_bug22()
         test_bug23()
+        test_bug24()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
