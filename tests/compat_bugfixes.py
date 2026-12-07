@@ -726,6 +726,47 @@ def test_bug10():
     )
 
 
+def test_bug11():
+    assert_error(
+        'bug11_like_trailing_escape_error',
+        r"SELECT id, s LIKE 'abc\' FROM str_edge WHERE id = 5;",
+        'must not end with escape character',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug11_like_percent_underscore_trailing_escape_error',
+        r"SELECT id, s LIKE '%_\' FROM str_edge WHERE id = 5;",
+        'must not end with escape character',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug11_not_like_trailing_escape_error',
+        r"SELECT id, s NOT LIKE 'abc\' FROM str_edge WHERE id = 5;",
+        'must not end with escape character',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug11_ilike_trailing_escape_error',
+        r"SELECT id, s ILIKE 'ABC\' FROM str_edge WHERE id = 5;",
+        'must not end with escape character',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug11_like_trailing_escape_false_and_null_and_shortcircuit',
+        r"SELECT id, "
+        r"  s LIKE 'b\' AS no_match_prefix, "
+        r"  '' LIKE '\' AS empty_pat, "
+        r"  (CASE WHEN id = 1 THEN s LIKE 'a%' ELSE (CASE WHEN id = 10 THEN s LIKE '\' ELSE false END) END) AS null_and_sc "
+        r"FROM str_edge WHERE id IN (1, 10) ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug11_case_false_shortcircuit_like_trailing_escape',
+        r"SELECT id, CASE WHEN id = 999 THEN s LIKE 'abc\' ELSE false END FROM str_edge ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -739,6 +780,7 @@ def main():
         test_bug8()
         test_bug9()
         test_bug10()
+        test_bug11()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

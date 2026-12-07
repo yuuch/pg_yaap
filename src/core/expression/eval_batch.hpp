@@ -42,6 +42,7 @@ enum class CoreErrorCode : uint8_t {
 	DIVISION_BY_ZERO = 1,
 	NUMERIC_OUT_OF_RANGE = 2,
 	INVALID_TEXT_REPRESENTATION = 3,
+	INVALID_ESCAPE_SEQUENCE = 4,
 };
 
 class CoreEvalError : public std::runtime_error {

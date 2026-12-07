@@ -1049,13 +1049,13 @@ RegisterStringKernels(FunctionRegistry &reg)
 		true, true, true, false, false, kFuncEnvDepNone, ExecutionPlacement::ANY_WORKER};
 
 	reg.RegisterKernel(NativeKernelId::kChar1ByteToStr, "str.char1_to_str", Char1ByteToStrKernelFn, kStrNoThrow);
-	reg.RegisterKernel(NativeKernelId::kStrLike, "str.like", LikeKernelFn<false, false>, kStrNoThrow,
+	reg.RegisterKernel(NativeKernelId::kStrLike, "str.like", LikeKernelFn<false, false>, kStrThrow,
 					   LikeSelectFn<false, false>);
-	reg.RegisterKernel(NativeKernelId::kStrILike, "str.ilike", LikeKernelFn<false, true>, kStrNoThrow,
+	reg.RegisterKernel(NativeKernelId::kStrILike, "str.ilike", LikeKernelFn<false, true>, kStrThrow,
 					   LikeSelectFn<false, true>);
-	reg.RegisterKernel(NativeKernelId::kStrNotLike, "str.not_like", LikeKernelFn<true, false>, kStrNoThrow,
+	reg.RegisterKernel(NativeKernelId::kStrNotLike, "str.not_like", LikeKernelFn<true, false>, kStrThrow,
 					   LikeSelectFn<true, false>);
-	reg.RegisterKernel(NativeKernelId::kStrNotILike, "str.not_ilike", LikeKernelFn<true, true>, kStrNoThrow,
+	reg.RegisterKernel(NativeKernelId::kStrNotILike, "str.not_ilike", LikeKernelFn<true, true>, kStrThrow,
 					   LikeSelectFn<true, true>);
 	reg.RegisterKernel(NativeKernelId::kStrPrefixLike, "str.prefix_like", PrefixLikeKernelFn, kStrNoThrow,
 					   PrefixLikeSelectFn);

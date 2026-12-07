@@ -4321,6 +4321,86 @@ TestDecimalRoundOverflowAndScalePromotion()
 	assert(eval_round(dec38_38, dec38_0, -(kDecimalInfinity - WideIntFromInt64(2)), 0) == WideIntFromInt64(-2));
 }
 
+void
+TestLikeTrailingEscape()
+{
+	auto expect_throws = [](const char *s, const char *pat, bool ci = false) {
+		bool threw = false;
+		try
+		{
+			(void) kernels::MatchSqlLikePattern(
+				s, static_cast<uint32_t>(std::strlen(s)),
+				pat, static_cast<uint32_t>(std::strlen(pat)), ci);
+		}
+		catch (const CoreEvalError &err)
+		{
+			threw = (err.code() == CoreErrorCode::INVALID_ESCAPE_SEQUENCE);
+		}
+		assert(threw);
+	};
+	auto expect_bool = [](const char *s, const char *pat, bool expected, bool ci = false) {
+		assert(kernels::MatchSqlLikePattern(
+			s, static_cast<uint32_t>(std::strlen(s)),
+			pat, static_cast<uint32_t>(std::strlen(pat)), ci) == expected);
+	};
+
+	/* Error cases matching PostgreSQL */
+	expect_throws("abc\\", "abc\\");
+	expect_throws("a", "\\");
+	expect_throws("ab", "a\\");
+	expect_throws("a", "%_\\");
+	expect_throws("ab", "a%\\");
+	expect_throws("aa", "%a\\");
+	expect_throws("ABC\\", "abc\\", true);
+
+	/* Valid false cases matching PostgreSQL */
+	expect_bool("", "\\", false);
+	expect_bool("a", "b\\", false);
+	expect_bool("a", "a\\", false);
+	expect_bool("", "%\\", false);
+	expect_bool("", "%_\\", false);
+	expect_bool("a", "_\\", false);
+	expect_bool("a", "%a\\", false);
+	expect_bool("a", "a%\\", false);
+	expect_bool("ab", "a_%", true);
+
+	/* Escaped trailing backslash works normally */
+	expect_bool("abc\\", "abc\\\\", true);
+	expect_bool("x\\y\\", "%\\\\", true);
+
+	/* NULL input with trailing backslash pattern must return NULL without throwing */
+	{
+		const FunctionRegistry &freg = FunctionRegistry::Instance();
+		assert(freg.ResolveOverload("like", {LogicalType::Varchar(), LogicalType::Varchar()},
+									LogicalType::Boolean(), KernelBindData::None()).properties.can_throw_on_active_row);
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		(void) arena.EnsureStringSlot(0);
+		arena.EnsureValiditySlot(0)->set_null(0);
+		arena.SetStringConstant(1, "\\", 1, false);
+
+		ExprProgram p;
+		const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLike, "like",
+			{LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean()));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.out = MakeStepOperand(2, LogicalType::Boolean());
+		std::vector<StepOperand> args{
+			MakeStepOperand(0, LogicalType::Varchar()),
+			MakeStepOperand(1, LogicalType::Varchar())};
+		p.AppendStep(st, &args);
+		p.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		p.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, p);
+		assert(SlotIsNull(arena, 2, 0));
+	}
+}
+
 }  // namespace
 
 int
@@ -4349,6 +4429,7 @@ main()
 	TestAggStateKernels();
 	TestDecimalStringParsing();
 	TestDecimalRoundOverflowAndScalePromotion();
+	TestLikeTrailingEscape();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

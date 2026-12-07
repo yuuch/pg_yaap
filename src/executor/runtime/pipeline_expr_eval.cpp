@@ -61,6 +61,8 @@ SqlStateForCoreError(CoreErrorCode code) noexcept
 			return ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 		case CoreErrorCode::INVALID_TEXT_REPRESENTATION:
 			return ERRCODE_INVALID_TEXT_REPRESENTATION;
+		case CoreErrorCode::INVALID_ESCAPE_SEQUENCE:
+			return ERRCODE_INVALID_ESCAPE_SEQUENCE;
 		case CoreErrorCode::INTERNAL:
 		default:
 			return ERRCODE_INTERNAL_ERROR;

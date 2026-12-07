@@ -1493,11 +1493,7 @@ private:
 					const bool safe_synth =
 						IsSynthesizedComparisonName(fn->function_name) ||
 						fn->function_name == "is_null" ||
-						fn->function_name == "is_not_null" ||
-						fn->function_name == "~~" || fn->function_name == "!~~" ||
-						fn->function_name == "~~*" || fn->function_name == "!~~*" ||
-						fn->function_name == "like" || fn->function_name == "not_like" ||
-						fn->function_name == "ilike" || fn->function_name == "not_ilike";
+						fn->function_name == "is_not_null";
 					if (!safe_synth)
 						return true;
 				}
