@@ -16,6 +16,7 @@ enum class PhysicalOperatorType {
     DISTINCT,
     SET_OPERATION,
     LIMIT,
+    EXPAND_ROWS,
     WINDOW,
     HASH_JOIN,
     DELIM_SCAN,
@@ -61,6 +62,7 @@ public:
     std::vector<Expression*> filters;
     bool is_partitioned = false;
     std::vector<PartitionLeafSpec> partitions;
+    TableSampleSpec tablesample;
 
     PhysicalTableScan(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
@@ -171,6 +173,15 @@ public:
     PhysicalLimit(Expression* limit_count, Expression* limit_offset, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::LIMIT, estimated_cardinality),
           limit_count(limit_count), limit_offset(limit_offset) {}
+};
+
+class PhysicalExpandRows : public PhysicalOperator {
+public:
+    Expression* repeat_count;
+
+    PhysicalExpandRows(Expression* repeat_count, size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::EXPAND_ROWS, estimated_cardinality),
+          repeat_count(repeat_count) {}
 };
 
 struct PhysicalWindowExpr {

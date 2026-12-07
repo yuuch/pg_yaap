@@ -21,6 +21,7 @@ extern "C" {
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
 #include "operators/scan/physical_dummy_scan.hpp"
+#include "operators/filter_proj/physical_expand_rows.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
@@ -148,6 +149,11 @@ EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 	out.body.seq_scan.n_filter_inputs = op.n_filter_inputs();
 	out.body.seq_scan.n_runtime_filters = op.n_runtime_filters();
 	out.body.seq_scan.is_partitioned = op.is_partitioned() ? 1 : 0;
+	out.body.seq_scan.sample_mode = static_cast<uint8_t>(op.sample_mode());
+	out.body.seq_scan.sample_has_seed = op.sample_has_seed() ? 1 : 0;
+	std::memset(out.body.seq_scan._sample_pad, 0, sizeof(out.body.seq_scan._sample_pad));
+	out.body.seq_scan.sample_seed = op.sample_seed();
+	out.body.seq_scan.sample_cutoff = op.sample_cutoff();
 	for (uint8_t i = 0; i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 		out.body.seq_scan.runtime_filters[i] = op.runtime_filter(i);
 }
@@ -294,6 +300,16 @@ EmitLimit(const PhysicalLimit &op, OpDescriptor &out)
 }
 
 static void
+EmitExpandRows(const PhysicalExpandRows &op, OpDescriptor &out)
+{
+	out.kind = OpKind::EXPAND_ROWS;
+	out.n_children = 0;
+	out.body.expand_rows.schema = op.schema_dp();
+	out.body.expand_rows.count_slot = op.count_slot();
+	std::memset(out.body.expand_rows._pad, 0, sizeof(out.body.expand_rows._pad));
+}
+
+static void
 EmitProjection(const PhysicalProjection &op, OpDescriptor &out, dsa_area *dsa)
 {
 	out.kind = OpKind::PROJECTION;
@@ -381,6 +397,11 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.seq_scan.n_partitions);
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 				scan->AttachRuntimeFilter(op.body.seq_scan.runtime_filters[i]);
+			scan->SetTableSample(
+				static_cast<TableSampleModeDesc>(op.body.seq_scan.sample_mode),
+				op.body.seq_scan.sample_cutoff,
+				op.body.seq_scan.sample_has_seed != 0,
+				op.body.seq_scan.sample_seed);
 			return scan;
 		}
 
@@ -514,6 +535,14 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.limit.has_limit);
 		}
 
+		case OpKind::EXPAND_ROWS:
+		{
+			return std::make_unique<PhysicalExpandRows>(
+				op.body.expand_rows.schema,
+				op.body.expand_rows.count_slot,
+				const_cast<OpDescriptor *>(&op));
+		}
+
 		case OpKind::PROJECTION:
 		{
 			return std::make_unique<PhysicalProjection>(
@@ -642,6 +671,7 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 			AttachDescriptorAliases(static_cast<PhysicalLimit &>(*op), desc, group);
 			break;
 		case OpKind::FILTER:
+		case OpKind::EXPAND_ROWS:
 		case OpKind::PROJECTION:
 		case OpKind::MATERIALIZE:
 			break;
@@ -755,6 +785,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 			case PhysicalOperatorType::FILTER:
 				EmitFilter(static_cast<const PhysicalFilter &>(*pipeline.source), ops[idx++], dsa);
 				break;
+			case PhysicalOperatorType::EXPAND_ROWS:
+				EmitExpandRows(static_cast<const PhysicalExpandRows &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalExpandRows &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
 			case PhysicalOperatorType::PROJECTION:
 				EmitProjection(static_cast<const PhysicalProjection &>(*pipeline.source), ops[idx++], dsa);
 				break;
@@ -793,6 +828,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 				case PhysicalOperatorType::LIMIT:
 					EmitLimit(static_cast<const PhysicalLimit &>(*mid), ops[idx]);
 					static_cast<PhysicalLimit *>(mid)->AttachDescriptor(&ops[idx]);
+					idx++;
+					break;
+				case PhysicalOperatorType::EXPAND_ROWS:
+					EmitExpandRows(static_cast<const PhysicalExpandRows &>(*mid), ops[idx]);
+					static_cast<PhysicalExpandRows *>(mid)->AttachDescriptor(&ops[idx]);
 					idx++;
 					break;
 				case PhysicalOperatorType::PROJECTION:
@@ -1091,6 +1131,7 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 			break;
 		}
 		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::EXPAND_ROWS:
 		case PhysicalOperatorType::PROJECTION:
 		case PhysicalOperatorType::MATERIALIZE:
 			break;
@@ -1183,6 +1224,7 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 			return desc != nullptr ? desc->body.limit.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::EXPAND_ROWS:
 		case PhysicalOperatorType::PROJECTION:
 		case PhysicalOperatorType::MATERIALIZE:
 			return InvalidDsaPointer;
@@ -1207,6 +1249,7 @@ OpKindName(OpKind kind) noexcept
 		case OpKind::OUTPUT: return "OUTPUT";
 		case OpKind::FILTER: return "FILTER";
 		case OpKind::LIMIT: return "LIMIT";
+		case OpKind::EXPAND_ROWS: return "EXPAND_ROWS";
 		case OpKind::PROJECTION: return "PROJECTION";
 		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
 		case OpKind::MATERIALIZE: return "MATERIALIZE";
@@ -1251,6 +1294,8 @@ GetOperatorDescriptor(const PhysicalOperator *op)
 			return static_cast<const PhysicalCrossProduct *>(op)->desc();
 		case PhysicalOperatorType::LIMIT:
 			return static_cast<const PhysicalLimit *>(op)->desc();
+		case PhysicalOperatorType::EXPAND_ROWS:
+			return static_cast<const PhysicalExpandRows *>(op)->desc();
 		case PhysicalOperatorType::FILTER:
 			return static_cast<const PhysicalFilter *>(op)->desc();
 		case PhysicalOperatorType::PROJECTION:

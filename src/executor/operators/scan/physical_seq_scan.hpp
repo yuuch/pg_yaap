@@ -57,6 +57,9 @@ public:
 	uint32_t        next_partition_idx = 0;
 	const int16_t  *attno_map = nullptr;
 	uint16_t        attno_map_len = 0;
+	bool            bernoulli_sample_active = false;
+	uint64_t        sample_cutoff = 0;
+	uint32_t        sample_seed = 0;
 
 	struct ActiveRuntimeFilter {
 		const pg_atomic_uint64 *words = nullptr;
@@ -197,6 +200,16 @@ public:
 		runtime_filters_[n_runtime_filters_++] = rf;
 		return true;
 	}
+	void SetTableSample(TableSampleModeDesc mode, uint64_t cutoff, bool has_seed, uint32_t seed) {
+		sample_mode_ = mode;
+		sample_cutoff_ = cutoff;
+		sample_has_seed_ = has_seed;
+		sample_seed_ = seed;
+	}
+	TableSampleModeDesc sample_mode() const { return sample_mode_; }
+	uint64_t sample_cutoff() const { return sample_cutoff_; }
+	bool sample_has_seed() const { return sample_has_seed_; }
+	uint32_t sample_seed() const { return sample_seed_; }
 	OpDescriptor  *desc() const { return desc_; }
 	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
 	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
@@ -217,6 +230,10 @@ private:
 	uint32_t                  n_partitions_ = 0;
 	SeqScanRuntimeFilterDesc runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t      n_runtime_filters_ = 0;
+	TableSampleModeDesc sample_mode_ = TableSampleModeDesc::NONE;
+	bool         sample_has_seed_ = false;
+	uint32_t     sample_seed_ = 0;
+	uint64_t     sample_cutoff_ = 0;
 	OpDescriptor *desc_;
 	PgVector<OpDescriptor *> desc_list_;
 };

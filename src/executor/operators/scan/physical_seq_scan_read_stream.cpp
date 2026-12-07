@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "access/tableam.h"
+#include "common/hashfn.h"
 #include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
 #include "storage/io_worker.h"
@@ -115,16 +116,32 @@ SeqScanReadNextParallel(ReadStream *stream, void *callback_private_data, void *p
 				 io_workers);
 	}
 
-	const bool starting_new_chunk = (pbscanwork->phsw_chunk_remaining == 0);
-	scan->rs_prefetch_block = table_block_parallelscan_nextpage(
-		scan->rs_base.rs_rd, pbscanwork, pbscan);
-	if (starting_new_chunk && scan->rs_prefetch_block != InvalidBlockNumber)
+	BlockNumber nextblk = InvalidBlockNumber;
+	for (;;)
 	{
-		++state->chunk_sequence;
-		LogAssignedChunk(*state, pbscan, pbscanwork, scan->rs_prefetch_block);
+		const bool starting_new_chunk = (pbscanwork->phsw_chunk_remaining == 0);
+		nextblk = table_block_parallelscan_nextpage(
+			scan->rs_base.rs_rd, pbscanwork, pbscan);
+		if (starting_new_chunk && nextblk != InvalidBlockNumber)
+		{
+			++state->chunk_sequence;
+			LogAssignedChunk(*state, pbscan, pbscanwork, nextblk);
+		}
+		if (nextblk == InvalidBlockNumber || !state->system_sample_active)
+			break;
+		if (state->sample_cutoff == 0)
+			continue;
+		uint32 hashinput[2];
+		hashinput[0] = nextblk;
+		hashinput[1] = state->sample_seed;
+		const uint32 hash = DatumGetUInt32(hash_any(
+			reinterpret_cast<const unsigned char *>(hashinput),
+			static_cast<int>(sizeof(hashinput))));
+		if (static_cast<uint64_t>(hash) < state->sample_cutoff)
+			break;
 	}
-
-	return scan->rs_prefetch_block;
+	scan->rs_prefetch_block = nextblk;
+	return nextblk;
 }
 
 } /* namespace */

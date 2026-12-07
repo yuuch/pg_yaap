@@ -503,6 +503,48 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			return true;
 		}
 
+		case PhysicalOperatorType::EXPAND_ROWS:
+		{
+			const auto &expand = static_cast<const PhysicalExpandRows &>(op);
+			if (expand.children.size() != 1 || expand.children[0] == nullptr ||
+				expand.repeat_count == nullptr)
+				return false;
+
+			std::vector<ColumnRef> child_req;
+			const std::vector<ColumnRef> *child_req_ptr = nullptr;
+			if (required_output_cols != nullptr && !required_output_cols->empty())
+			{
+				child_req = *required_output_cols;
+				CollectReferencedColumns(expand.repeat_count, child_req);
+				child_req_ptr = &child_req;
+			}
+			OptimizerNodeTranslation child;
+			if (!TranslateOptimizerNode(*expand.children[0], lctx, child_req_ptr, child) ||
+				child.op == nullptr)
+				return false;
+
+			const auto *cnt_expr = dynamic_cast<const BoundColumnRefExpression *>(expand.repeat_count);
+			if (cnt_expr == nullptr)
+				return false;
+			ColumnRef cnt_ref{};
+			const ColumnSchema *cnt_col = nullptr;
+			if (!LookupNamedExprInputColumn(cnt_expr, &child.outputs, child.cols, child.schema, cnt_ref, cnt_col) ||
+				cnt_col == nullptr ||
+				yaap::core::CanonicalBankType(cnt_col->storage_phys) != yaap::core::PhysicalType::INT64)
+				return false;
+
+			dsa_pointer schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
+			if (!DsaPointerIsValid(schema_dp))
+				return false;
+
+			auto expand_op = std::make_unique<PipelineExpandRows>(
+				schema_dp, cnt_col->chunk_slot, nullptr);
+			expand_op->AddChild(std::move(child.op));
+			child.op = std::move(expand_op);
+			out = std::move(child);
+			return true;
+		}
+
 		default:
 			return false;
 	}

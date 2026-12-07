@@ -405,8 +405,22 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
     stats.table_name = get.table_name;
     stats.cardinality = get.estimated_cardinality;
 
+    auto apply_tablesample_stats = [&](RelationStats &target) {
+        if (get.tablesample.method != TableSampleMethod::NONE) {
+            if (get.tablesample.sample_percent <= 0.0) {
+                target.cardinality = 0;
+            } else {
+                target.cardinality = std::max<size_t>(
+                    1,
+                    static_cast<size_t>(std::llround(
+                        static_cast<double>(target.cardinality) * (get.tablesample.sample_percent / 100.0))));
+            }
+        }
+    };
+
     const StatsProvider *provider = (provider_ != nullptr) ? provider_ : GetOptimizerStatsProvider();
     if (provider != nullptr && provider->PopulateGetStats(get, stats)) {
+        apply_tablesample_stats(stats);
         const size_t base_cardinality = stats.cardinality;
         if (!get.filters.empty()) {
             stats.cardinality = EstimateFilterCardinality(stats, get.filters);
@@ -416,6 +430,8 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
         }
         return stats;
     }
+
+    apply_tablesample_stats(stats);
 
     for (size_t idx = 0; idx < get.output_names.size(); ++idx) {
         ColumnStats col;

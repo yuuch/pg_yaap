@@ -395,7 +395,7 @@ def main():
     parity('order by v limit', f"select id, v from {s} order by v limit 3")
     parity('order by n38 desc', f"select id from {s} order by n38 desc, id")
     parity('distinct', f"select distinct v from {s} order by v")
-    parity('distinct on', f"select distinct on (v) id, v from {s} order by v, id", any_planner=True)
+    parity('distinct on', f"select distinct on (v) id, v from {s} order by v, id")
     parity('group by v', f"select v, count(*), min(id) from {s} group by v order by v")
     parity('group by n38', f"select n38, count(*) from {s} group by n38 order by n38")
     parity('group by v having count > 1', f"select a.v, count(*) from {s} a join {s} b on a.v = b.v "

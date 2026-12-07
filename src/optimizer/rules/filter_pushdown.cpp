@@ -231,6 +231,7 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
             case LogicalOperatorType::LOGICAL_ORDER:
             case LogicalOperatorType::LOGICAL_DISTINCT:
             case LogicalOperatorType::LOGICAL_LIMIT:
+            case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
                 if (branch->children.size() != 1) {
                     return false;
                 }
@@ -385,7 +386,8 @@ bool IsBranchStaticallyFalse(const LogicalOperator* branch,
         if (branch->type == LogicalOperatorType::LOGICAL_FILTER ||
             branch->type == LogicalOperatorType::LOGICAL_ORDER ||
             branch->type == LogicalOperatorType::LOGICAL_DISTINCT ||
-            branch->type == LogicalOperatorType::LOGICAL_LIMIT) {
+            branch->type == LogicalOperatorType::LOGICAL_LIMIT ||
+            branch->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS) {
             if (branch->children.size() != 1) {
                 return false;
             }
@@ -654,6 +656,7 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_DISTINCT:
         case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
         case LogicalOperatorType::LOGICAL_WINDOW: {
             if (!op->children.empty()) CollectKnownOutputConstants(op->children[0].get(), out);
             return;
@@ -1174,7 +1177,8 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
     }
 
     if ((child->type == LogicalOperatorType::LOGICAL_ORDER ||
-         child->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
+         child->type == LogicalOperatorType::LOGICAL_DISTINCT ||
+         child->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS) &&
         child->children.size() == 1 &&
         child->children[0]) {
         auto wrapper_plan = std::move(child);

@@ -293,7 +293,8 @@ void CollectAggregateProducedColumns(
 	if ((source_op->type == PhysicalOperatorType::FILTER ||
 		 source_op->type == PhysicalOperatorType::PROJECTION ||
 		 source_op->type == PhysicalOperatorType::ORDER_BY ||
-		 source_op->type == PhysicalOperatorType::LIMIT) &&
+		 source_op->type == PhysicalOperatorType::LIMIT ||
+		 source_op->type == PhysicalOperatorType::EXPAND_ROWS) &&
 		source_op->children.size() == 1 &&
 		source_op->children[0] != nullptr) {
 		CollectAggregateProducedColumns(aggregate_expr, source_op->children[0].get(), visible_outputs, matches);
@@ -337,7 +338,8 @@ void CollectAggregateProducedColumnsByFunction(
 	if ((source_op->type == PhysicalOperatorType::FILTER ||
 		 source_op->type == PhysicalOperatorType::PROJECTION ||
 		 source_op->type == PhysicalOperatorType::ORDER_BY ||
-		 source_op->type == PhysicalOperatorType::LIMIT) &&
+		 source_op->type == PhysicalOperatorType::LIMIT ||
+		 source_op->type == PhysicalOperatorType::EXPAND_ROWS) &&
 		source_op->children.size() == 1 &&
 		source_op->children[0] != nullptr) {
 		CollectAggregateProducedColumnsByFunction(aggregate_expr, source_op->children[0].get(), visible_outputs, matches);
@@ -657,6 +659,18 @@ void FinalizeAggregateCanonicalization(PhysicalOperator& op) {
 			VerifyNoBoundAggregateExpressions(limit_exprs, "PhysicalLimit");
 			return;
 		}
+		case PhysicalOperatorType::EXPAND_ROWS: {
+			auto& expand = static_cast<PhysicalExpandRows&>(op);
+			if (expand.repeat_count != nullptr) {
+				if (expand.children.size() == 1 && expand.children[0] != nullptr) {
+					std::vector<Expression*> rvec{expand.repeat_count};
+					CanonicalizeAggregateRefs(op, rvec, {expand.children[0].get()});
+					expand.repeat_count = rvec[0];
+				}
+				VerifyNoBoundAggregateExpressions({expand.repeat_count}, "PhysicalExpandRows.repeat_count");
+			}
+			return;
+		}
 		case PhysicalOperatorType::WINDOW: {
 			auto& window = static_cast<PhysicalWindow&>(op);
 			if (window.children.size() == 1 && window.children[0] != nullptr) {
@@ -785,6 +799,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
             return CreatePlan(static_cast<LogicalFilter&>(op));
         case LogicalOperatorType::LOGICAL_LIMIT:
             return CreatePlan(static_cast<LogicalLimit&>(op));
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            return CreatePlan(static_cast<LogicalExpandRows&>(op));
         case LogicalOperatorType::LOGICAL_WINDOW:
             return CreatePlan(static_cast<LogicalWindow&>(op));
         case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -872,6 +888,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet& 
         EstimateCardinality(op));
     scan->is_partitioned = op.is_partitioned;
     scan->partitions = op.partitions;
+    scan->tablesample = op.tablesample;
     for (auto proj_idx : op.projected_columns) {
         std::string column_name =
             proj_idx.index < op.output_names.size() ? op.output_names[proj_idx.index]
@@ -992,6 +1009,17 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalLimit
     limit->children.push_back(std::move(child));
     CopyOutputs(*limit, *limit->children[0]);
     return limit;
+}
+
+std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalExpandRows& op) {
+    if (op.children.size() != 1) {
+        throw std::runtime_error("LogicalExpandRows expects one child");
+    }
+    auto child = CreatePlan(*op.children[0]);
+    auto expand = std::make_unique<PhysicalExpandRows>(op.repeat_count.get(), EstimateCardinality(op));
+    expand->children.push_back(std::move(child));
+    CopyOutputs(*expand, *expand->children[0]);
+    return expand;
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindow& op) {

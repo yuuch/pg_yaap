@@ -295,6 +295,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::OUTPUT:                 return "OUTPUT";
 		case OpKind::FILTER:                 return "FILTER";
 		case OpKind::LIMIT:                  return "LIMIT";
+		case OpKind::EXPAND_ROWS:            return "EXPAND_ROWS";
 		case OpKind::PROJECTION:             return "PROJECTION";
 		case OpKind::WINDOW:                 return "WINDOW";
 	}

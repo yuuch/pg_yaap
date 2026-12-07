@@ -313,6 +313,16 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             PruneRequiredColumns(*op.children[0], child_required, all_outputs_required);
             return;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+            if (op.children.empty()) {
+                return;
+            }
+            std::set<BindingKey> child_required = required;
+            auto &expand = static_cast<LogicalExpandRows &>(op);
+            CollectExpressionBindings(expand.repeat_count.get(), child_required);
+            PruneRequiredColumns(*op.children[0], child_required, false);
+            return;
+        }
         case LogicalOperatorType::LOGICAL_SET_OPERATION: {
             for (auto &child : op.children) {
                 if (child) {

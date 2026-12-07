@@ -156,6 +156,7 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
             if (plan.children.size() == 1) {
                 plan.estimated_cardinality = plan.children[0]->estimated_cardinality;
             }

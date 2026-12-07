@@ -65,6 +65,7 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 		case PhysicalOperatorType::DISTINCT: return "DISTINCT";
 		case PhysicalOperatorType::SET_OPERATION: return "SET_OPERATION";
 		case PhysicalOperatorType::LIMIT: return "LIMIT";
+		case PhysicalOperatorType::EXPAND_ROWS: return "EXPAND_ROWS";
 		case PhysicalOperatorType::WINDOW: return "WINDOW";
 		case PhysicalOperatorType::HASH_JOIN: return OptimizerJoinOpTypeName(static_cast<const PhysicalHashJoin &>(op));
 		case PhysicalOperatorType::DELIM_SCAN: return "DELIM_SCAN";
@@ -367,6 +368,12 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		{
 			const auto &scan = static_cast<const PhysicalTableScan &>(op);
 			details.push_back("table=" + scan.table_name);
+			if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+			{
+				const char *m = (scan.tablesample.method == yaap::TableSampleMethod::SYSTEM)
+					? "SYSTEM" : "BERNOULLI";
+				details.push_back("sample=" + std::string(m));
+			}
 			if (scan.is_partitioned)
 				details.push_back("parts=" + std::to_string(scan.partitions.size()));
 			if (!scan.filters.empty())
@@ -425,6 +432,8 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 				details.push_back("offset=" + std::to_string(limit_offset));
 			break;
 		}
+		case PhysicalOperatorType::EXPAND_ROWS:
+			break;
 		case PhysicalOperatorType::WINDOW:
 		{
 			const auto &window = static_cast<const PhysicalWindow &>(op);

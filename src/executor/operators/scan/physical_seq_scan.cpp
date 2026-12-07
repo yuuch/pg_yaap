@@ -6,6 +6,8 @@ extern "C" {
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/tableam.h"
+#include "common/hashfn.h"
+#include "common/pg_prng.h"
 #include "executor/tuptable.h"
 #include "executor/instrument.h"
 #include "fmgr.h"
@@ -667,6 +669,31 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 																 lines);
 		}
 		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+		if (local.bernoulli_sample_active && scan->rs_ntuples > 0)
+		{
+			if (local.sample_cutoff == 0)
+			{
+				scan->rs_ntuples = 0;
+			}
+			else
+			{
+				uint32 hashinput[3];
+				hashinput[0] = scan->rs_cblock;
+				hashinput[2] = local.sample_seed;
+				int kept = 0;
+				for (int idx = 0; idx < scan->rs_ntuples; ++idx)
+				{
+					const OffsetNumber offnum = scan->rs_vistuples[idx];
+					hashinput[1] = offnum;
+					const uint32 h = DatumGetUInt32(hash_any(
+						reinterpret_cast<const unsigned char *>(hashinput),
+						static_cast<int>(sizeof(hashinput))));
+					if (static_cast<uint64_t>(h) < local.sample_cutoff)
+						scan->rs_vistuples[kept++] = offnum;
+				}
+				scan->rs_ntuples = kept;
+			}
+		}
 	}
 	local.page_visible_index = 0;
 	return true;
@@ -1076,7 +1103,8 @@ PhysicalSeqScan::OpenNextPartition(SeqScanLocalState &local,
                                    ExecCtx &ctx) const
 {
 	if (PipelineCancelRequested(ctx) || global.shared == nullptr || n_partitions_ == 0 ||
-	    !DsaPointerIsValid(partitions_dp_))
+	    !DsaPointerIsValid(partitions_dp_) ||
+	    (sample_mode_ != TableSampleModeDesc::NONE && sample_cutoff_ == 0))
 	{
 		local.exhausted = true;
 		return false;
@@ -1104,6 +1132,13 @@ PhysicalSeqScan::OpenNextPartition(SeqScanLocalState &local,
 			? static_cast<const int16_t *>(dsa_get_address(global.dsa, parts[idx].attno_map))
 			: nullptr;
 		local.read_stream_state = SeqScanReadStreamState{};
+		const uint32_t eff_seed = (global.shared != nullptr) ? global.shared->sample_seed : sample_seed_;
+		local.bernoulli_sample_active = (sample_mode_ == TableSampleModeDesc::BERNOULLI);
+		local.sample_cutoff = sample_cutoff_;
+		local.sample_seed = eff_seed;
+		local.read_stream_state.system_sample_active = (sample_mode_ == TableSampleModeDesc::SYSTEM);
+		local.read_stream_state.sample_cutoff = sample_cutoff_;
+		local.read_stream_state.sample_seed = eff_seed;
 		local.scan_desc = (HeapScanDesc) heap_beginscan(local.rel,
 			GetActiveSnapshot(),
 			0,
@@ -1148,6 +1183,9 @@ PhysicalSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 		auto *payload = static_cast<SeqScanSharedPayload *>(
 			dsa_get_address(ctx.dsa, shared_payload_dp));
 		payload->n_partitions = n_partitions_;
+		payload->sample_seed = sample_has_seed_
+			? sample_seed_
+			: pg_prng_uint32(&pg_global_prng_state);
 		uint64_t total_blocks_u64 = 0;
 		if (n_partitions_ > 0 && DsaPointerIsValid(partitions_dp_))
 		{
@@ -1190,6 +1228,9 @@ PhysicalSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	table_block_parallelscan_initialize(rel, (ParallelTableScanDesc) &payload->pbscan);
 	payload->total_blocks = total;
+	payload->sample_seed = sample_has_seed_
+		? sample_seed_
+		: pg_prng_uint32(&pg_global_prng_state);
 	relation_close(rel, AccessShareLock);
 	StoreSharedPayloadOnDescriptor(this, shared_payload_dp);
 }
@@ -1227,6 +1268,19 @@ PhysicalSeqScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 			OpenNextPartition(*local, global, ctx);
 		return std::unique_ptr<LocalSourceState>(std::move(local));
 	}
+
+	if (sample_mode_ != TableSampleModeDesc::NONE && sample_cutoff_ == 0)
+	{
+		local->exhausted = true;
+		return std::unique_ptr<LocalSourceState>(std::move(local));
+	}
+	const uint32_t eff_seed = (global.shared != nullptr) ? global.shared->sample_seed : sample_seed_;
+	local->bernoulli_sample_active = (sample_mode_ == TableSampleModeDesc::BERNOULLI);
+	local->sample_cutoff = sample_cutoff_;
+	local->sample_seed = eff_seed;
+	local->read_stream_state.system_sample_active = (sample_mode_ == TableSampleModeDesc::SYSTEM);
+	local->read_stream_state.sample_cutoff = sample_cutoff_;
+	local->read_stream_state.sample_seed = eff_seed;
 
 	local->rel = relation_open(relid_, AccessShareLock);
 	local->scan_tupdesc = RelationGetDescr(local->rel);

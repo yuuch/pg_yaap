@@ -122,7 +122,8 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
         case LogicalOperatorType::LOGICAL_DISTINCT:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_WINDOW:
-        case LogicalOperatorType::LOGICAL_LIMIT: {
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
             for (auto& child : op->children) {
                 CollectOutputTables(child.get(), table_indexes);
             }

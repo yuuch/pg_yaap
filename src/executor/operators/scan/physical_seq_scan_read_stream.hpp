@@ -15,6 +15,9 @@ struct SeqScanReadStreamState {
 	uint32_t worker_count = 1;
 	bool trace_enabled = false;
 	uint64_t chunk_sequence = 0;
+	bool system_sample_active = false;
+	uint64_t sample_cutoff = 0;
+	uint32_t sample_seed = 0;
 };
 
 void InstallParallelSeqScanReadStream(HeapScanDesc scan,

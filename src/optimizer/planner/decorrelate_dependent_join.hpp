@@ -52,6 +52,9 @@ private:
     bool PushDownLimit(std::unique_ptr<LogicalOperator>& plan,
                        const std::set<size_t>& allowed_tables,
                        std::vector<std::unique_ptr<Expression>>& lifted_filters);
+    bool PushDownExpandRows(std::unique_ptr<LogicalOperator>& plan,
+                            const std::set<size_t>& allowed_tables,
+                            std::vector<std::unique_ptr<Expression>>& lifted_filters);
     bool PushDownJoin(std::unique_ptr<LogicalOperator>& plan,
                       const std::set<size_t>& allowed_tables,
                       std::vector<std::unique_ptr<Expression>>& lifted_filters);

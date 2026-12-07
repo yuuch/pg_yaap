@@ -2868,6 +2868,494 @@ FROM generate_series(1, 4000) AS g;
     )
 
 
+def test_item17():
+    print('\n--- Item 17: DISTINCT ON, INTERSECT ALL / EXCEPT ALL, TABLESAMPLE ---', flush=True)
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+
+    CREATE TABLE t_don17 (
+        id int NOT NULL,
+        grp int,
+        subgrp text,
+        code char(6),
+        iv interval,
+        tz timetz,
+        val numeric(10, 2),
+        num_u numeric,
+        extra int,
+        pad text
+    );
+    INSERT INTO t_don17 VALUES
+        (1, 1, 'a', 'ab',     '1 day',   '10:00:00+00', 10.50, 'NaN',       100, 'p1'),
+        (2, 1, 'a', 'ab    ', '2 days',  '10:00:00+00', 25.00, 5.5,         200, 'p2'),
+        (3, 1, 'b', 'ab ',    '1 day',   '09:00:00+00', 25.00, 'Infinity',  50,  'p3'),
+        (4, 2, 'a', 'cd',     NULL,      '12:00:00+02', 30.00, '-Infinity', 10,  'p4'),
+        (5, 2, 'a', 'cd ',    '3 hours', '12:00:00+02', NULL,  -1.25,       20,  'p5'),
+        (6, NULL, NULL, NULL, '1 day',   NULL,          15.00, NULL,        30,  'p6'),
+        (7, NULL, NULL, '  ', '2 days',  NULL,          40.00, 'NaN',       40,  'p7'),
+        (8, 3, 'x', 'xy',     '0 days',  '00:00:00+00', 7.25,  7.25,        5,   'p8');
+
+    CREATE TABLE t_don17_big (
+        id int NOT NULL,
+        grp int,
+        subgrp int,
+        v numeric(12, 2),
+        pad text
+    );
+    INSERT INTO t_don17_big
+    SELECT i,
+           CASE WHEN i % 100 = 0 THEN NULL ELSE i % 350 END,
+           i % 7,
+           ((i * 37) % 1000)::numeric / 10.0,
+           repeat('w', 200) || '_' || i
+    FROM generate_series(1, 15000) AS i;
+
+    CREATE TABLE t_set17_l (
+        a int,
+        b text,
+        c char(5),
+        d numeric,
+        iv interval,
+        tz timetz
+    );
+    CREATE TABLE t_set17_r (
+        a int,
+        b text,
+        c char(5),
+        d numeric,
+        iv interval,
+        tz timetz
+    );
+    INSERT INTO t_set17_l VALUES
+        (1, 'x', 'aa',   1.5,         '1 day',   '10:00:00+00'),
+        (1, 'x', 'aa  ', 1.50,        '24 hours','10:00:00+00'),
+        (1, 'x', 'aa ',  1.500,       '1 day',   '10:00:00+00'),
+        (2, 'y', 'bb',   'NaN',       NULL,      NULL),
+        (2, 'y', 'bb  ', 'NaN',       NULL,      NULL),
+        (3, 'z', NULL,   'Infinity',  '2 days',  '12:00:00+02'),
+        (NULL, NULL, 'nn', '-Infinity', '3 hours', '01:00:00-03'),
+        (NULL, NULL, 'nn ', '-Infinity', '3 hours', '01:00:00-03'),
+        (4, 'only_l', 'll', 9.0,      '0 sec',   '00:00:00+00'),
+        (4, 'only_l', 'll', 9.0,      '0 sec',   '00:00:00+00');
+    INSERT INTO t_set17_r VALUES
+        (1, 'x', 'aa',   1.5,         '1 day',   '10:00:00+00'),
+        (1, 'x', 'aa ',  1.5,         '1 day',   '10:00:00+00'),
+        (2, 'y', 'bb',   'NaN',       NULL,      NULL),
+        (2, 'y', 'bb',   'NaN',       NULL,      NULL),
+        (2, 'y', 'bb',   'NaN',       NULL,      NULL),
+        (NULL, NULL, 'nn', '-Infinity', '3 hours', '01:00:00-03'),
+        (5, 'only_r', 'rr', 8.0,      '1 hour',  '02:00:00+00');
+
+    CREATE TABLE t_set17_empty (
+        a int,
+        b text,
+        c char(5),
+        d numeric,
+        iv interval,
+        tz timetz
+    );
+
+    CREATE TABLE t_set17_big_l (
+        k int,
+        tag text,
+        v numeric(12, 2),
+        pad text
+    );
+    CREATE TABLE t_set17_big_r (
+        k int,
+        tag text,
+        v numeric(12, 2),
+        pad text
+    );
+    INSERT INTO t_set17_big_l
+    SELECT 999999, 'mega', 42.50, 'payload_' || repeat('z', 40)
+    FROM generate_series(1, 5000);
+    INSERT INTO t_set17_big_l
+    SELECT i % 4000, 'tag_' || (i % 50), ((i % 100)::numeric / 2), repeat('a', 120)
+    FROM generate_series(1, 14000) AS i;
+    INSERT INTO t_set17_big_r
+    SELECT 999999, 'mega', 42.50, 'payload_' || repeat('z', 40)
+    FROM generate_series(1, 500);
+    INSERT INTO t_set17_big_r
+    SELECT i % 3000, 'tag_' || (i % 50), ((i % 100)::numeric / 2), repeat('a', 120)
+    FROM generate_series(1, 7000) AS i;
+
+    CREATE TABLE t_sample17 (
+        id int NOT NULL,
+        grp int NOT NULL,
+        val numeric(12, 2),
+        pad text
+    );
+    INSERT INTO t_sample17
+    SELECT i, i % 17, ((i * 13) % 1000)::numeric / 10.0, repeat('s', 80)
+    FROM generate_series(1, 25000) AS i;
+
+    CREATE TABLE t_sample17_part (
+        id int NOT NULL,
+        grp int NOT NULL,
+        val int NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE t_sample17_p1 PARTITION OF t_sample17_part FOR VALUES FROM (1) TO (10000);
+    CREATE TABLE t_sample17_p2 PARTITION OF t_sample17_part FOR VALUES FROM (10000) TO (25001);
+    INSERT INTO t_sample17_part
+    SELECT i, i % 11, i * 3 FROM generate_series(1, 25000) AS i;
+    """)
+
+    # ---- Part A: DISTINCT ON ----
+    assert_parity(
+        'item17_distinct_on_basic_order_nulls_bpchar',
+        """
+        SELECT DISTINCT ON (grp, code)
+            grp, code, id, val, extra
+        FROM t_don17
+        ORDER BY grp NULLS FIRST, code, val DESC NULLS LAST, id ASC;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_distinct_on_resjunk_keys_and_sort',
+        """
+        SELECT DISTINCT ON (grp, subgrp)
+            id, val + 1 AS v1, round(num_u, 2) AS num_r
+        FROM t_don17
+        ORDER BY subgrp DESC NULLS FIRST, grp ASC NULLS LAST, extra DESC, id ASC;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_distinct_on_permuted_order_prefix_and_limit_with_ties',
+        """
+        SELECT DISTINCT ON (code, iv)
+            code, iv, tz, id, extra
+        FROM t_don17
+        ORDER BY iv DESC NULLS LAST, code ASC NULLS FIRST, id DESC
+        FETCH FIRST 3 ROWS WITH TIES;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_distinct_on_interval_timetz_decimal_specials',
+        """
+        SELECT DISTINCT ON (num_u, tz)
+            round(num_u, 2) AS num_r, tz, id
+        FROM t_don17
+        ORDER BY num_u, tz, id;
+        """,
+    )
+    assert_parity(
+        'item17_distinct_on_with_agg_and_subquery',
+        """
+        SELECT s.grp, s.code, s.cnt
+        FROM (
+            SELECT DISTINCT ON (grp) grp, code, COUNT(*) AS cnt
+            FROM t_don17
+            GROUP BY grp, code
+            ORDER BY grp NULLS FIRST, COUNT(*) DESC, code ASC NULLS FIRST
+        ) s
+        ORDER BY s.grp NULLS FIRST;
+        """,
+    )
+    assert_parity(
+        'item17_distinct_on_empty_table',
+        """
+        SELECT DISTINCT ON (id) id, val
+        FROM t_don17
+        WHERE id < 0
+        ORDER BY id, val;
+        """,
+    )
+    assert_parity(
+        'item17_distinct_on_no_order_keys_only_parity',
+        """
+        SELECT COUNT(*) FROM (
+            SELECT DISTINCT ON (grp, subgrp) grp, subgrp
+            FROM t_don17
+        ) t;
+        """,
+    )
+
+    # Standalone DISTINCT ON without ORDER BY (non-key columns chosen deterministically per key count)
+    q_don_no_order = "SELECT DISTINCT ON (grp, subgrp) grp, subgrp, id FROM t_don17;"
+    for workers in (1, 4):
+        exp = checked_sql(setup_prefix(workers=workers, enabled=True) + f"EXPLAIN (COSTS OFF) {q_don_no_order}")
+        if 'Planner: YAAP optimizer' not in exp:
+            raise AssertionError(f'item17_distinct_on_no_order (workers={workers}) fell back to PG:\n{exp}')
+        yaap_rows = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + "SELECT grp, subgrp, COUNT(*) FROM ("
+            + "SELECT DISTINCT ON (grp, subgrp) grp, subgrp, id FROM t_don17"
+            + ") t GROUP BY grp, subgrp ORDER BY grp NULLS FIRST, subgrp NULLS FIRST;"
+        )
+        pg_rows = checked_sql(
+            setup_prefix(workers=workers, enabled=False)
+            + "SELECT grp, subgrp, COUNT(*) FROM ("
+            + "SELECT DISTINCT ON (grp, subgrp) grp, subgrp, id FROM t_don17"
+            + ") t GROUP BY grp, subgrp ORDER BY grp NULLS FIRST, subgrp NULLS FIRST;"
+        )
+        if yaap_rows != pg_rows:
+            raise AssertionError(f'item17_distinct_on_no_order mismatch:\nPG:\n{pg_rows}\nYAAP:\n{yaap_rows}')
+    print('[PASS] item17_distinct_on_no_order', flush=True)
+
+    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    assert_parity(
+        'item17_distinct_on_spill_1mb_parallel',
+        """
+        SELECT DISTINCT ON (grp)
+            grp, subgrp, id, v, length(pad) AS plen
+        FROM t_don17_big
+        ORDER BY grp NULLS LAST, v DESC, id ASC
+        LIMIT 200;
+        """,
+        extra_setup=spill_guc,
+    )
+
+    # ---- Part B: INTERSECT ALL & EXCEPT ALL ----
+    assert_parity(
+        'item17_intersect_all_multiplicity_nulls_bpchar_specials',
+        """
+        SELECT a, b, c, round(d, 2) AS d, iv, tz FROM (
+            (SELECT a, b, c, d, iv, tz FROM t_set17_l)
+            INTERSECT ALL
+            (SELECT a, b, c, d, iv, tz FROM t_set17_r)
+        ) s
+        ORDER BY a NULLS FIRST, b NULLS FIRST, d, iv NULLS FIRST;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_except_all_multiplicity_nulls_bpchar_specials',
+        """
+        SELECT a, b, c, round(d, 2) AS d, iv, tz FROM (
+            (SELECT a, b, c, d, iv, tz FROM t_set17_l)
+            EXCEPT ALL
+            (SELECT a, b, c, d, iv, tz FROM t_set17_r)
+        ) s
+        ORDER BY a NULLS FIRST, b NULLS FIRST, d, iv NULLS FIRST;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_except_all_swapped_sides_zero_multiplicity',
+        """
+        SELECT a, b, c, round(d, 2) AS d, iv, tz FROM (
+            (SELECT a, b, c, d, iv, tz FROM t_set17_r)
+            EXCEPT ALL
+            (SELECT a, b, c, d, iv, tz FROM t_set17_l)
+        ) s
+        ORDER BY a NULLS FIRST, b NULLS FIRST;
+        """,
+    )
+    assert_parity(
+        'item17_setop_all_empty_branches',
+        """
+        SELECT COUNT(*) FROM (
+            SELECT a, b, c, d, iv, tz FROM t_set17_l
+            EXCEPT ALL
+            SELECT a, b, c, d, iv, tz FROM t_set17_empty
+        ) t1
+        UNION ALL
+        SELECT COUNT(*) FROM (
+            SELECT a, b, c, d, iv, tz FROM t_set17_l
+            INTERSECT ALL
+            SELECT a, b, c, d, iv, tz FROM t_set17_empty
+        ) t2
+        UNION ALL
+        SELECT COUNT(*) FROM (
+            SELECT a, b, c, d, iv, tz FROM t_set17_empty
+            EXCEPT ALL
+            SELECT a, b, c, d, iv, tz FROM t_set17_r
+        ) t3;
+        """,
+    )
+    assert_parity(
+        'item17_setop_all_coercion_and_chaining_with_filter',
+        """
+        SELECT k, round(v::numeric(12, 2), 2) AS vr, t
+        FROM (
+            (SELECT a::bigint AS k, a::numeric(10, 2) AS v, b::text AS t FROM t_set17_l
+             UNION ALL
+             SELECT a::bigint AS k, a::numeric(10, 2) AS v, b::text AS t FROM t_set17_l)
+            EXCEPT ALL
+            SELECT a::int AS k, a::int AS v, c::varchar(10) AS t FROM t_set17_r
+            INTERSECT ALL
+            SELECT a::bigint AS k, a::numeric(10, 2) AS v, b::text AS t FROM t_set17_l
+        ) sub
+        WHERE k IS NULL OR k >= 1
+        ORDER BY k NULLS FIRST, vr NULLS FIRST, t;
+        """,
+    )
+    assert_parity(
+        'item17_except_all_multichunk_expansion_over_2048_and_count_pruning',
+        """
+        SELECT COUNT(*), SUM(k), SUM(v)::numeric(18, 2)
+        FROM (
+            SELECT k, tag, v, pad FROM t_set17_big_l
+            EXCEPT ALL
+            SELECT k, tag, v, pad FROM t_set17_big_r
+        ) ex;
+        """,
+    )
+    assert_parity(
+        'item17_except_all_multichunk_rows_and_spill_1mb',
+        """
+        SELECT k, tag, v, length(pad) AS plen
+        FROM (
+            SELECT k, tag, v, pad FROM t_set17_big_l WHERE k = 999999
+            EXCEPT ALL
+            SELECT k, tag, v, pad FROM t_set17_big_r WHERE k = 999999
+        ) ex
+        ORDER BY k, tag
+        LIMIT 250;
+        """,
+        extra_setup=spill_guc,
+    )
+    assert_parity(
+        'item17_intersect_all_spill_1mb_parallel',
+        """
+        SELECT k, tag, COUNT(*) AS mult
+        FROM (
+            SELECT k, tag, v, pad FROM t_set17_big_l
+            INTERSECT ALL
+            SELECT k, tag, v, pad FROM t_set17_big_r
+        ) inter
+        GROUP BY k, tag
+        ORDER BY k, tag
+        LIMIT 200;
+        """,
+        extra_setup=spill_guc,
+    )
+
+    # ---- Part C: TABLESAMPLE (SYSTEM & BERNOULLI) ----
+    for pct, label in ((0, 'zero'), (100, 'full')):
+        for method in ('SYSTEM', 'BERNOULLI'):
+            assert_parity(
+                f'item17_tablesample_{method.lower()}_{label}',
+                f"""
+                SELECT COUNT(*), COALESCE(SUM(id), 0), COALESCE(SUM(val), 0)::numeric(18, 2)
+                FROM t_sample17 TABLESAMPLE {method}({pct});
+                """,
+                test_jit_modes=True,
+            )
+
+    assert_parity(
+        'item17_tablesample_system_repeatable_parity',
+        """
+        SELECT id, grp, val, length(pad) AS plen
+        FROM t_sample17 TABLESAMPLE SYSTEM(35) REPEATABLE(42)
+        WHERE id % 5 = 0
+        ORDER BY id
+        LIMIT 300;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_tablesample_system_repeatable_edge_seeds',
+        """
+        SELECT
+            (SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(50) REPEATABLE(0)),
+            (SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(25) REPEATABLE(1.5)),
+            (SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(50) REPEATABLE('NaN'::float8));
+        """,
+    )
+    assert_parity(
+        'item17_tablesample_bernoulli_repeatable_parity',
+        """
+        SELECT id, grp, val
+        FROM t_sample17 TABLESAMPLE BERNOULLI(15) REPEATABLE(42)
+        ORDER BY id
+        LIMIT 300;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item17_tablesample_bernoulli_repeatable_neg_seed_and_agg',
+        """
+        SELECT grp, COUNT(*) AS cnt, SUM(val)::numeric(18, 2) AS sv
+        FROM t_sample17 TABLESAMPLE BERNOULLI(25) REPEATABLE(-7)
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+    )
+    assert_parity(
+        'item17_tablesample_partitioned_repeatable_parity',
+        """
+        SELECT
+            (SELECT COALESCE(SUM(id), 0) FROM t_sample17_part TABLESAMPLE SYSTEM(40) REPEATABLE(42)),
+            (SELECT COUNT(*) FROM t_sample17_part TABLESAMPLE SYSTEM(40) REPEATABLE(42)),
+            (SELECT COALESCE(SUM(id), 0) FROM t_sample17_part TABLESAMPLE BERNOULLI(25) REPEATABLE(42)),
+            (SELECT COUNT(*) FROM t_sample17_part TABLESAMPLE BERNOULLI(25) REPEATABLE(42));
+        """,
+    )
+    assert_parity(
+        'item17_tablesample_no_cse_merge_different_seeds_and_join',
+        """
+        SELECT s.seed_grp, COUNT(*) AS cnt, SUM(s.val)::numeric(18, 2) AS sv
+        FROM (
+            SELECT 1 AS seed_grp, val FROM t_sample17 TABLESAMPLE SYSTEM(40) REPEATABLE(1)
+            UNION ALL
+            SELECT 2 AS seed_grp, val FROM t_sample17 TABLESAMPLE SYSTEM(40) REPEATABLE(2)
+        ) s
+        GROUP BY s.seed_grp
+        ORDER BY s.seed_grp;
+        """,
+    )
+    assert_parity(
+        'item17_tablesample_bernoulli_self_join_repeatable',
+        """
+        SELECT COUNT(*), COALESCE(SUM(a.id), 0)
+        FROM t_sample17 AS a TABLESAMPLE BERNOULLI(10) REPEATABLE(7)
+        JOIN t_sample17 AS b TABLESAMPLE BERNOULLI(10) REPEATABLE(8)
+          ON a.id = b.id;
+        """,
+    )
+
+    for method in ('SYSTEM', 'BERNOULLI'):
+        q_rand = f"SELECT COUNT(*), MIN(id), MAX(id) FROM t_sample17 TABLESAMPLE {method}(50);"
+        for workers in (1, 4):
+            exp = checked_sql(setup_prefix(workers=workers, enabled=True) + f"EXPLAIN (COSTS OFF) {q_rand}")
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(f'item17_tablesample_{method.lower()}_random fell back:\n{exp}')
+            out = checked_sql(setup_prefix(workers=workers, enabled=True) + q_rand).strip()
+            parts = out.split('\t')
+            cnt = int(parts[0])
+            if not (0 < cnt < 25000):
+                raise AssertionError(
+                    f'item17_tablesample_{method.lower()}_random (workers={workers}) unexpected count: {out}'
+                )
+        print(f'[PASS] item17_tablesample_{method.lower()}_non_repeatable', flush=True)
+
+    assert_error(
+        'item17_tablesample_neg_pct_fallback_error',
+        'SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(-1);',
+        'sample percentage must be between 0 and 100',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item17_tablesample_gt100_pct_fallback_error',
+        'SELECT COUNT(*) FROM t_sample17 TABLESAMPLE BERNOULLI(101);',
+        'sample percentage must be between 0 and 100',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item17_tablesample_nan_pct_fallback_error',
+        "SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM('NaN'::float4);",
+        'sample percentage must be between 0 and 100',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item17_tablesample_null_pct_fallback_error',
+        'SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(NULL);',
+        'TABLESAMPLE parameter cannot be null',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item17_tablesample_null_repeatable_fallback_error',
+        'SELECT COUNT(*) FROM t_sample17 TABLESAMPLE SYSTEM(50) REPEATABLE(NULL);',
+        'TABLESAMPLE REPEATABLE parameter cannot be null',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2887,6 +3375,7 @@ def main():
         test_item14()
         test_item15()
         test_item16()
+        test_item17()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

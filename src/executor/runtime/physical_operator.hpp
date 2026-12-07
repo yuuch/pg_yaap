@@ -38,6 +38,7 @@ enum class PhysicalOperatorType : uint8_t {
 	OUTPUT,
 	FILTER,
 	LIMIT,
+	EXPAND_ROWS,
 	PROJECTION,
 	HASH_JOIN_PROBE,
 	WINDOW,

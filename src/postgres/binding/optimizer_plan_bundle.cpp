@@ -164,6 +164,12 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			CollectExprPlanDeps(limit.limit_offset, bundle);
 			break;
 		}
+		case yaap::PhysicalOperatorType::EXPAND_ROWS:
+		{
+			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(*op);
+			CollectExprPlanDeps(expand.repeat_count, bundle);
+			break;
+		}
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
 			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);

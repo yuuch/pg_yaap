@@ -29,6 +29,7 @@ enum class LogicalOperatorType {
 	LOGICAL_ORDER,
 	LOGICAL_WINDOW,
 	LOGICAL_LIMIT,
+	LOGICAL_EXPAND_ROWS,
 	LOGICAL_DUMMY,
 	LOGICAL_VALUES
 };
@@ -266,6 +267,13 @@ public:
 	LogicalLimit() : LogicalOperator(LogicalOperatorType::LOGICAL_LIMIT) {}
 };
 
+class LogicalExpandRows : public LogicalOperator {
+public:
+	std::unique_ptr<Expression> repeat_count;
+
+	LogicalExpandRows() : LogicalOperator(LogicalOperatorType::LOGICAL_EXPAND_ROWS) {}
+};
+
 class LogicalCrossProduct : public LogicalOperator {
 public:
 	LogicalCrossProduct() : LogicalOperator(LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {}
@@ -339,6 +347,20 @@ struct PartitionLeafSpec {
 	size_t estimated_cardinality = 0;
 };
 
+enum class TableSampleMethod : uint8_t {
+	NONE = 0,
+	SYSTEM = 1,
+	BERNOULLI = 2,
+};
+
+struct TableSampleSpec {
+	TableSampleMethod method = TableSampleMethod::NONE;
+	double sample_percent = 100.0;
+	uint64_t sample_cutoff = 0;
+	uint32_t repeat_seed = 0;
+	bool has_repeat_seed = false;
+};
+
 class LogicalGet : public LogicalOperator {
 public:
 	TableIndex table_index;
@@ -351,6 +373,7 @@ public:
 	std::vector<std::unique_ptr<Expression>> filters;
 	bool is_partitioned = false;
 	std::vector<PartitionLeafSpec> partitions;
+	TableSampleSpec tablesample;
 
 	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),

@@ -216,6 +216,9 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             }
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            RewriteBindingsInExpr(static_cast<LogicalExpandRows*>(op)->repeat_count.get(), map);
+            break;
         case LogicalOperatorType::LOGICAL_WINDOW: {
             auto* win = static_cast<LogicalWindow*>(op);
             rewrite_vec(win->partitions);
@@ -356,6 +359,9 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             }
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            CollectBindingsInExpr(static_cast<const LogicalExpandRows*>(op)->repeat_count.get(), out);
+            break;
         case LogicalOperatorType::LOGICAL_WINDOW: {
             const auto* win = static_cast<const LogicalWindow*>(op);
             collect_vec(win->partitions);
@@ -586,7 +592,9 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
 }
 
 bool SameLogicalGetFilters(const LogicalGet& a, const LogicalGet& b) {
-    if (a.relid != b.relid || a.filters.size() != b.filters.size()) {
+    if (a.relid != b.relid || a.filters.size() != b.filters.size() ||
+        a.tablesample.method != TableSampleMethod::NONE ||
+        b.tablesample.method != TableSampleMethod::NONE) {
         return false;
     }
     std::vector<std::string> fa;
@@ -1677,6 +1685,9 @@ void ComputeSignatures(LogicalOperator* op,
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_GET: {
             auto* get = static_cast<LogicalGet*>(op);
+            if (get->tablesample.method != TableSampleMethod::NONE) {
+                break;
+            }
             add_table(get->table_index.index, get);
             std::vector<std::string> fkeys;
             bool ok = true;
@@ -1828,7 +1839,7 @@ void ComputeSignatures(LogicalOperator* op,
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             if (op->children.size() != 2 || !op->children[0] || !op->children[1]) break;
             auto* join = static_cast<LogicalComparisonJoin*>(op);
-            if (join->dependent || join->has_mark_index) break;
+            if (join->dependent || join->has_mark_index || join->null_keys_match) break;
             const auto& lsig = sigs[op->children[0].get()];
             const auto& rsig = sigs[op->children[1].get()];
             if (!lsig.eligible || !rsig.eligible) break;

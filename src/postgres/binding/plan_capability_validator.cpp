@@ -597,6 +597,22 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			}
 		}
 	}
+	if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+	{
+		if (scan.tablesample.method != yaap::TableSampleMethod::SYSTEM &&
+			scan.tablesample.method != yaap::TableSampleMethod::BERNOULLI)
+		{
+			relation_close(rel, AccessShareLock);
+			return Reject("unsupported TABLESAMPLE method");
+		}
+		if (std::isnan(scan.tablesample.sample_percent) ||
+			scan.tablesample.sample_percent < 0.0 ||
+			scan.tablesample.sample_percent > 100.0)
+		{
+			relation_close(rel, AccessShareLock);
+			return Reject("TABLESAMPLE percentage out of range");
+		}
+	}
 	relation_close(rel, AccessShareLock);
 
 	for (const yaap::Expression *f : scan.filters)
@@ -1120,6 +1136,21 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 				if (!TryParseLimitOffsetSpec(lim.limit_offset, off))
 					return Reject("LIMIT offset is not a non-negative or NULL constant");
 			}
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::EXPAND_ROWS:
+		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("EXPAND_ROWS requires one non-null child");
+			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(op);
+			if (expand.repeat_count == nullptr ||
+				expand.repeat_count->type != yaap::ExpressionType::BOUND_COLUMN_REF)
+				return Reject("EXPAND_ROWS repeat_count must be a bound column ref");
+			auto r = ValidateExpression(expand.repeat_count);
+			if (!r.supported) return r;
+			if (expand.repeat_count->return_type.id != LogicalTypeId::BIGINT)
+				return Reject("EXPAND_ROWS repeat_count must be BIGINT");
 			break;
 		}
 

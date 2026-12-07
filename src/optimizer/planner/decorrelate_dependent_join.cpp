@@ -366,6 +366,11 @@ void CollectSubtreeReferencedTables(LogicalOperator* op, std::set<size_t>& out) 
             CollectReferencedTables(limit->limit_offset.get(), out);
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+            auto* expand = static_cast<LogicalExpandRows*>(op);
+            CollectReferencedTables(expand->repeat_count.get(), out);
+            break;
+        }
         default:
             break;
     }
@@ -1132,6 +1137,13 @@ bool DecorrelateDependentJoin::SubtreeHasCorrelatedReferences(
             }
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+            auto* expand = static_cast<LogicalExpandRows*>(op);
+            if (!ExpressionReferencesAllowedTables(expand->repeat_count.get(), allowed_tables)) {
+                return true;
+            }
+            break;
+        }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
@@ -1411,6 +1423,18 @@ bool DecorrelateDependentJoin::PushDownOrder(
     std::vector<std::unique_ptr<Expression>>& lifted_filters) {
     auto* order = static_cast<LogicalOrder*>(plan.get());
     if (!OrdersReferenceOnlyAllowedTables(*order, allowed_tables) || plan->children.size() != 1) {
+        return false;
+    }
+    return PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters);
+}
+
+bool DecorrelateDependentJoin::PushDownExpandRows(
+    std::unique_ptr<LogicalOperator>& plan,
+    const std::set<size_t>& allowed_tables,
+    std::vector<std::unique_ptr<Expression>>& lifted_filters) {
+    auto* expand = static_cast<LogicalExpandRows*>(plan.get());
+    if (!ExpressionReferencesAllowedTables(expand->repeat_count.get(), allowed_tables) ||
+        plan->children.size() != 1) {
         return false;
     }
     return PushDownCorrelatedNode(plan->children[0], allowed_tables, lifted_filters);
@@ -1751,6 +1775,8 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
             return PushDownWindow(plan, allowed_tables, lifted_filters);
         case LogicalOperatorType::LOGICAL_LIMIT:
             return PushDownLimit(plan, allowed_tables, lifted_filters);
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            return PushDownExpandRows(plan, allowed_tables, lifted_filters);
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN:
@@ -1915,6 +1941,11 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
         case LogicalOperatorType::LOGICAL_DISTINCT: {
             auto* dist = static_cast<LogicalDistinct*>(op);
             for (auto& e : dist->expressions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
+            auto* expand = static_cast<LogicalExpandRows*>(op);
+            if (expand->repeat_count) wrap_expr(wrap_expr, expand->repeat_count);
             break;
         }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:

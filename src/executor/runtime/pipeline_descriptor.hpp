@@ -63,6 +63,7 @@ enum class OpKind : uint8_t {
 	LIMIT = 14,
 	DUMMY_SCAN = 15,
 	VALUES_SCAN = 16,
+	EXPAND_ROWS = 17,
 };
 
 /*
@@ -425,6 +426,8 @@ struct SeqScanSharedPayload {
 	ParallelBlockTableScanDescData pbscan;
 	BlockNumber                    total_blocks;
 	uint32_t                       n_partitions;
+	uint32_t                       sample_seed;
+	uint32_t                       _sample_pad;
 	/* When n_partitions > 0, followed in the same DSA allocation by
 	 * SeqScanPartitionRuntimeState[n_partitions] aligned to
 	 * alignof(SeqScanPartitionRuntimeState). */
@@ -653,6 +656,12 @@ struct SortKeyDesc {
  * via *separate* dsa_pointer allocations or by inlining in a sibling FAM
  * struct (HashAgg/Order use the latter, see comments at struct site).
  * ------------------------------------------------------------------------- */
+enum class TableSampleModeDesc : uint8_t {
+	NONE      = 0,
+	SYSTEM    = 1,
+	BERNOULLI = 2,
+};
+
 struct SeqScanOpBody {
 	Oid                       relid;
 	uint32_t                  n_partitions;
@@ -665,7 +674,11 @@ struct SeqScanOpBody {
 	uint16_t                  n_filter_inputs;
 	uint8_t                   n_runtime_filters;
 	uint8_t                   is_partitioned;
-	uint8_t                   _rf_pad[4];
+	uint8_t                   sample_mode;         /* TableSampleModeDesc */
+	uint8_t                   sample_has_seed;
+	uint8_t                   _sample_pad[2];
+	uint32_t                  sample_seed;
+	uint64_t                  sample_cutoff;
 	SeqScanRuntimeFilterDesc  runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
@@ -813,6 +826,12 @@ struct LimitOpBody {
 	bool        has_limit;
 	uint8_t     _pad0[7];
 };
+
+struct ExpandRowsOpBody {
+	dsa_pointer schema;
+	uint16_t    count_slot;
+	uint16_t    _pad[3];
+};
 struct OutputOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
 	dsa_pointer layout;              /* TupleDataLayout serialized from input_schema */
@@ -862,6 +881,7 @@ struct OpDescriptor {
 		OutputOpBody  output;
 		FilterOpBody  filter;
 		LimitOpBody   limit;
+		ExpandRowsOpBody expand_rows;
 		ProjectOpBody project;
 		WindowOpBody  window;
 	} body;

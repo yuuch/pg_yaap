@@ -131,6 +131,7 @@ bool JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
             return op->children.size() == 1 && op->children[0] && IsSafeJoinOrderTree(op->children[0].get());
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:

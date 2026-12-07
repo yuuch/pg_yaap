@@ -41,6 +41,7 @@ extern "C" {
 #include "operators/scan/physical_delim_scan.hpp"
 #include "operators/scan/physical_dummy_scan.hpp"
 #include "operators/join/physical_cross_product.hpp"
+#include "operators/filter_proj/physical_expand_rows.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
@@ -90,6 +91,7 @@ using yaap::PhysicalFilter;
 using yaap::PhysicalHashAggregate;
 using yaap::PhysicalHashJoin;
 using yaap::PhysicalLimit;
+using yaap::PhysicalExpandRows;
 using yaap::PhysicalMaterializedCTE;
 using yaap::PhysicalOperator;
 using yaap::PhysicalOperatorType;
@@ -119,6 +121,7 @@ using PipelineValuesScan = pg_yaap::pipeline::PhysicalValuesScan;
 using PipelineCrossProduct = pg_yaap::pipeline::PhysicalCrossProduct;
 using PipelineFilter = pg_yaap::pipeline::PhysicalFilter;
 using PipelineLimit = pg_yaap::pipeline::PhysicalLimit;
+using PipelineExpandRows = pg_yaap::pipeline::PhysicalExpandRows;
 using PipelineHashAggregate = pg_yaap::pipeline::PhysicalHashAggregate;
 using PipelineHashJoin = pg_yaap::pipeline::PhysicalHashJoin;
 using PipelineOrder = pg_yaap::pipeline::PhysicalOrder;

@@ -659,7 +659,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		}
 	}
 
-	out.op = std::make_unique<PipelineSeqScan>(
+	auto scan_op = std::make_unique<PipelineSeqScan>(
 		scan.relid,
 		InvalidDsaPointer,
 		output_schema_dp,
@@ -671,6 +671,18 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		scan.is_partitioned,
 		partitions_dp,
 		n_partitions);
+	if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+	{
+		const auto smode = (scan.tablesample.method == yaap::TableSampleMethod::SYSTEM)
+			? pg_yaap::pipeline::TableSampleModeDesc::SYSTEM
+			: pg_yaap::pipeline::TableSampleModeDesc::BERNOULLI;
+		scan_op->SetTableSample(
+			smode,
+			scan.tablesample.sample_cutoff,
+			scan.tablesample.has_repeat_seed,
+			scan.tablesample.repeat_seed);
+	}
+	out.op = std::move(scan_op);
 	out.cols = std::move(visible_cols);
 	out.schema = std::move(visible_schema);
 	out.outputs.clear();
