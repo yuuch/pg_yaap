@@ -155,6 +155,17 @@ INSERT INTO t_num_parse VALUES
   (9, '1_2e1_0'),
   (10, NULL);
 
+-- Bug 5: Fusing float/text/int :: numeric(p, s) casts without intermediate (18,3) rounding
+CREATE TABLE t_num_cast_scale (id int, f8 float8, f4 float4, txt text, i4 int4, i8 int8);
+INSERT INTO t_num_cast_scale VALUES
+  (1, 1.234567, 1.23456, '1.234567', 42, 4200000000000),
+  (2, -0.00049, -0.00049, '-0.00049', -7, -9223372036854775),
+  (3, 10000000000000000000.0, 1234.5, '5e-5', 0, 0),
+  (4, 'Infinity'::float8, '-Infinity'::float4, 'Infinity', NULL, NULL),
+  (5, 'NaN'::float8, 'NaN'::float4, 'NaN', 123456, 987654321098765),
+  (6, NULL, NULL, NULL, NULL, NULL),
+  (7, -1.2345::float8, -1.2345::float4, '-1.2345', -12345, -123456789);
+
 ANALYZE t_wrap128;
 ANALYZE t_wrap128_spec;
 ANALYZE repro_d;
@@ -164,6 +175,7 @@ ANALYZE repro_e_empty;
 ANALYZE t_outer;
 ANALYZE t_inner;
 ANALYZE t_num_parse;
+ANALYZE t_num_cast_scale;
 """)
 
 
@@ -405,6 +417,48 @@ def test_bug4():
     )
 
 
+def test_bug5():
+    assert_parity(
+        'bug5_float8_to_numeric_10_5',
+        'SELECT id, f8::numeric(10, 5) FROM t_num_cast_scale WHERE id IN (1, 2, 5, 6) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug5_large_float8_to_numeric_25_2',
+        'SELECT id, f8::numeric(25, 2) FROM t_num_cast_scale WHERE id != 4 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug5_float4_to_numeric_10_5',
+        'SELECT id, f4::numeric(10, 5) FROM t_num_cast_scale WHERE id IN (1, 2, 5, 6) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug5_text_to_numeric_10_5',
+        'SELECT id, txt::numeric(10, 5) FROM t_num_cast_scale WHERE id != 4 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug5_int_to_numeric_scaled',
+        'SELECT id, i4::numeric(12, 4), i8::numeric(24, 2) FROM t_num_cast_scale ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Explicitly constrained double cast must NOT fuse: rounds at (10, 2) first, then (10, 4)
+    assert_parity(
+        'bug5_nested_constrained_no_fuse',
+        'SELECT id, (f8::numeric(10, 2))::numeric(10, 4), (txt::numeric(10, 2))::numeric(10, 4) '
+        'FROM t_num_cast_scale WHERE id IN (1, 2, 6) ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Double-rounding regression: -1.2345::numeric(10, 2) must round once to -1.23, not -1.24
+    assert_parity(
+        'bug5_no_double_rounding_neg_1_2345',
+        'SELECT id, f4::numeric(10, 2), f8::numeric(10, 2), txt::numeric(10, 2) '
+        'FROM t_num_cast_scale WHERE id = 7;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -412,6 +466,7 @@ def main():
         test_bug2()
         test_bug3()
         test_bug4()
+        test_bug5()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

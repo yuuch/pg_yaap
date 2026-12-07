@@ -1061,7 +1061,39 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				int8_t s = 0;
 				if (TryExtractConstInt64(children[1].get(), tm) &&
 					TypeBinder::ExtractNumericPrecScale(static_cast<int32_t>(tm), p, s))
-					return MakeExplicitCast(std::move(children[0]), LogicalType::Decimal(p, s), reg);
+				{
+					/*
+					 * PostgreSQL parses float/text/int :: numeric(p, s) as an
+					 * inner unconstrained numeric cast wrapped in
+					 * numeric(numeric, typmod).  Fuse that wrapper away so
+					 * precision and scale (e.g. scale > 3 or precision > 18)
+					 * are applied directly without intermediate rounding or
+					 * bank64 overflow at default (18, 3).  Explicitly
+					 * constrained casts like (x::numeric(10,2))::numeric(10,4)
+					 * keep both steps.
+					 */
+					std::unique_ptr<yaap::Expression> src_expr = std::move(children[0]);
+					if (src_expr && src_expr->type == yaap::ExpressionType::BOUND_CAST)
+					{
+						auto *inner = static_cast<yaap::BoundCastExpression *>(src_expr.get());
+						if (inner->bound_fn.IsNative())
+						{
+							const NativeKernelId ikid = inner->bound_fn.native_kernel_id;
+							const bool can_fuse =
+								((ikid == NativeKernelId::kCastFloatToDec ||
+								  ikid == NativeKernelId::kCastStrToDec) &&
+								 inner->return_type.IsUnconstrainedDecimal()) ||
+								(ikid == NativeKernelId::kCastIntToDec &&
+								 inner->return_type.scale == 0);
+							if (can_fuse && inner->child)
+							{
+								auto unwrapped = std::move(inner->child);
+								src_expr = std::move(unwrapped);
+							}
+						}
+					}
+					return MakeExplicitCast(std::move(src_expr), LogicalType::Decimal(p, s), reg);
+				}
 			}
 			break;
 		default:
