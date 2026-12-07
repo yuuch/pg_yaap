@@ -1873,15 +1873,18 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
     if (join->join_type == JOIN_SINGLE) {
         auto* agg_check = plan->children[1].get();
         while (agg_check &&
-               agg_check->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+               (agg_check->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+                agg_check->type == LogicalOperatorType::LOGICAL_FILTER) &&
                agg_check->children.size() == 1) {
             agg_check = agg_check->children[0].get();
         }
         if (agg_check &&
             agg_check->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
             static_cast<LogicalAggregate*>(agg_check)->groups.empty()) {
-            /* Ungrouped scalar aggregates require empty-group count/fallback handling
-             * from DecorrelateScalarAggregateJoin; never convert them via PushDownAggregate. */
+            /* Ungrouped scalar aggregates (including those with HAVING filters)
+             * require empty-group / outer-row-preserving handling from
+             * DecorrelateScalarAggregateJoin; never convert them via the generic
+             * PushDownCorrelatedNode path. */
             return plan;
         }
     }
