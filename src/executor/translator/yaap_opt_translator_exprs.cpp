@@ -304,6 +304,11 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			out_kind = is_min ? TdcAggKind::MIN_STRING : TdcAggKind::MAX_STRING;
 			out_input_is_string = true;
 			out_type = compiled.type;
+			if (agg->return_type.IsStringLike() && agg->return_type.collation_tag != 0)
+			{
+				out_type.collation_tag = agg->return_type.collation_tag;
+				out_type.capabilities = agg->return_type.capabilities;
+			}
 			if (out_type.IsSingleByteChar())
 				out_type.flags &= ~yaap::core::kFlagBpcharSingleByte;
 			out_output_phys = PhysicalType::STRING;

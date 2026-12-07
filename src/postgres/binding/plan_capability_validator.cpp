@@ -655,28 +655,7 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 	if (!t.IsValid())
 		return false;
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
-	{
-		/*
-		 * Executor MIN_STRING/MAX_STRING compares via
-		 * PgEdgeCodec::CompareTextDefaultCollation (varstr_cmp with the default
-		 * collation), which is the column's order only when the column uses the
-		 * default collation.  A column with an explicit C collation (C, POSIX,
-		 * pg_c_utf8) sorts by bytes: the same order only inside a database whose
-		 * default collation sorts by bytes too.  Elsewhere it has to stay on
-		 * PostgreSQL, otherwise min()/max() answered with the default locale's
-		 * order (in an en_US.UTF-8 database min('ab', 'AbC', 'Za') came back as
-		 * 'Za').
-		 */
-		const bool default_collation =
-			(t.collation_tag == 0 ||
-			 t.collation_tag == static_cast<uint32_t>(PgEdgeCodec::PgDefaultCollationOid()));
-		if (!t.SupportsByteHashEq())
-			return false;
-		if (default_collation)
-			return true;
-		return t.SupportsByteOrder() &&
-			   pg_yaap_compat_collation_is_c(static_cast<Oid>(PgEdgeCodec::PgDefaultCollationOid()));
-	}
+		return t.SupportsByteHashEq();
 	return t.IsIntegral() ||
 		   t.id == LogicalTypeId::UINTEGER ||
 		   t.id == LogicalTypeId::DECIMAL ||
@@ -878,7 +857,9 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		}
 		if (ba.bound_agg.IsMin() || ba.bound_agg.IsMax())
 		{
-			if (ba.children.size() != 1 || !IsMinMaxSupportedType(ba.children[0]->return_type))
+			if (ba.children.size() != 1 ||
+				!IsMinMaxSupportedType(ba.children[0]->return_type) ||
+				!IsMinMaxSupportedType(ba.return_type))
 				return Reject("aggregate '" + ba.function_name +
 							  "' unsupported on type " +
 							  (ba.children.empty() ? std::string("none")

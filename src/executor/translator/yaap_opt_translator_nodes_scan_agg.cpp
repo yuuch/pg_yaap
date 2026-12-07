@@ -755,6 +755,17 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		agg_state.agg_state_widths.push_back(state_width);
 		agg_state.agg_state_aligns.push_back(state_align);
 		agg_state.agg_hashes.push_back(agg_hash);
+		Oid agg_coll_oid = InvalidOid;
+		if (bound_agg != nullptr)
+		{
+			const yaap::core::LogicalType inv = yaap::core::LogicalType::Invalid();
+			const yaap::core::LogicalType &arg_lt =
+				(!bound_agg->children.empty() && bound_agg->children[0] != nullptr)
+					? bound_agg->children[0]->return_type
+					: inv;
+			agg_coll_oid = NormalizeSortCollationOid(bound_agg->return_type, arg_lt);
+		}
+		agg_state.agg_collations.push_back(agg_coll_oid);
 	}
 	size_t distinct_agg_count = 0;
 	for (TdcAggKind kind : agg_state.agg_kinds)
@@ -879,6 +890,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 			agg_state.hash_layout.aggregates[i].output_phys = agg_state.agg_output_phys[i];
 		if (i < agg_state.agg_input_flags.size())
 			agg_state.hash_layout.aggregates[i].input_flags = agg_state.agg_input_flags[i];
+		if (i < agg_state.agg_collations.size())
+			agg_state.hash_layout.aggregates[i].collation_oid = agg_state.agg_collations[i];
 	}
 	if (distinct_agg_count == 0 && !TdcLayoutHasStringAgg(&agg_state.hash_layout))
 		(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);

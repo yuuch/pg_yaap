@@ -1469,10 +1469,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (ORDER BY / FILTER / VARIADIC / split)");
 
 		const std::string fname = LookupProcNameStr(agg->aggfnoid);
+		const Oid eff_coll = OidIsValid(agg->inputcollid) ? agg->inputcollid : agg->aggcollid;
 		const LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(agg->aggtype),
 			-1,
-			static_cast<uint32_t>(agg->aggcollid),
+			static_cast<uint32_t>(eff_coll),
 			type_registry_).logical_type;
 
 		std::vector<std::unique_ptr<yaap::Expression>> children;

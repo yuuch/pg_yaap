@@ -141,6 +141,12 @@ public:
 										   const char *b,
 										   uint32_t blen);
 
+	static int CompareTextCollation(const char *a,
+									uint32_t alen,
+									const char *b,
+									uint32_t blen,
+									Oid collation_oid);
+
 	static bool ConvertTextToDatum(const char *cstr,
 								   const yaap::core::LogicalType &target_type,
 								   int32 typmod,

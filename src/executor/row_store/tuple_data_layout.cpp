@@ -121,7 +121,8 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 							   yaap::core::PhysicalType output_phys,
 							   uint16_t custom_state_width,
 							   uint16_t custom_state_align,
-							   uint64_t agg_hash)
+							   uint64_t agg_hash,
+							   Oid collation_oid)
 {
 	Assert(layout != nullptr);
 	if (layout->aggregate_count >= TUPLE_DATA_MAX_COLUMNS)
@@ -155,6 +156,7 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 	agg.input_flags   = 0;
 	agg._pad          = 0;
 	agg.pg_agg_oid    = pg_agg_oid;
+	agg.collation_oid = collation_oid;
 	agg.agg_hash      = agg_hash;
 
 	layout->row_width       = static_cast<uint16_t>(layout->row_width + advance);

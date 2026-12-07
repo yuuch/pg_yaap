@@ -253,6 +253,7 @@ std::vector<uint8_t> agg_input_flags;
 std::vector<uint16_t> agg_state_widths;
 std::vector<uint16_t> agg_state_aligns;
 std::vector<uint64_t> agg_hashes;
+std::vector<Oid> agg_collations;
 std::vector<ColumnSchema> group_schemas;
 yaap::core::ExprProgram expr_program;
 std::vector<MaterializedOptExpr> materialized_exprs;

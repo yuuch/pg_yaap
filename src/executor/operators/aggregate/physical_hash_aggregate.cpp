@@ -667,8 +667,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 												--cur_cmp_len;
 										}
 									}
-									const int cmp = yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(
-										cand_ptr, cand_cmp_len, cur_ptr, cur_cmp_len);
+									const int cmp = yaap::postgres::PgEdgeCodec::CompareTextCollation(
+										cand_ptr, cand_cmp_len, cur_ptr, cur_cmp_len, agg.collation_oid);
 									take = (agg.kind == TdcAggKind::MAX_STRING) ? (cmp > 0) : (cmp < 0);
 								}
 								if (take)

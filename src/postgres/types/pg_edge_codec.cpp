@@ -13,6 +13,7 @@ extern "C" {
 #include "utils/uuid.h"
 #include "utils/varlena.h"
 #include "varatt.h"
+#include "postgres/compat/pg_compat.h"
 }
 
 #include "postgres/types/pg_edge_codec.hpp"
@@ -556,6 +557,28 @@ PgEdgeCodec::CompareTextDefaultCollation(const char *a,
 	return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
 					  const_cast<char *>(sb), static_cast<int>(blen),
 					  DEFAULT_COLLATION_OID);
+}
+
+int
+PgEdgeCodec::CompareTextCollation(const char *a,
+								  uint32_t alen,
+								  const char *b,
+								  uint32_t blen,
+								  Oid collation_oid)
+{
+	const char *sa = a != nullptr ? a : "";
+	const char *sb = b != nullptr ? b : "";
+	if (OidIsValid(collation_oid) && !pg_yaap_compat_collation_is_c(collation_oid))
+	{
+		return varstr_cmp(const_cast<char *>(sa), static_cast<int>(alen),
+						  const_cast<char *>(sb), static_cast<int>(blen),
+						  collation_oid);
+	}
+	const uint32_t min_len = std::min(alen, blen);
+	const int cmp = min_len > 0 ? std::memcmp(sa, sb, min_len) : 0;
+	if (cmp != 0)
+		return cmp < 0 ? -1 : 1;
+	return (alen < blen) ? -1 : (alen > blen ? 1 : 0);
 }
 
 bool

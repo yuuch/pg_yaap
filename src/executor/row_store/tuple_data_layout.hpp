@@ -246,6 +246,7 @@ struct TdcAggregateDesc {
 	uint8_t                  input_flags;
 	uint8_t                  _pad;
 	Oid                      pg_agg_oid;
+	Oid                      collation_oid;
 	uint64_t                 agg_hash;
 };
 
@@ -309,7 +310,8 @@ uint16_t TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
                                         yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64,
                                         uint16_t custom_state_width = 0,
                                         uint16_t custom_state_align = 8,
-                                        uint64_t agg_hash = 0);
+                                        uint64_t agg_hash = 0,
+                                        Oid collation_oid = InvalidOid);
 uint16_t TupleDataLayoutAggregateWidth(TdcAggKind kind);
 void   TupleDataLayoutSeal(TupleDataLayout *layout);
 void   TupleDataLayoutEnableValidity(TupleDataLayout *layout);
