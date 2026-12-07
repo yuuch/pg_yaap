@@ -4593,6 +4593,109 @@ TestLikeTrailingEscape()
 	}
 }
 
+void
+TestBug28InfinityDateAddSub()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const int32_t kInf = std::numeric_limits<int32_t>::max();
+	const int32_t kNegInf = std::numeric_limits<int32_t>::min();
+
+	/* 1. Mixed +/-infinity + finite column batch: large offsets must preserve infinity sentinels */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		int32_t *d = arena.EnsureInt32Slot(0);
+		int32_t *n_add = arena.EnsureInt32Slot(1);
+		int32_t *n_sub = arena.EnsureInt32Slot(2);
+		arena.EnsureValiditySlot(0);
+		arena.EnsureValiditySlot(1);
+		arena.EnsureValiditySlot(2);
+
+		d[0] = kInf;     n_add[0] = -10000000;   n_sub[0] = 10000000;
+		d[1] = kNegInf;  n_add[1] = 2147483647;  n_sub[1] = -2147483647;
+		d[2] = 100;      n_add[2] = 5;           n_sub[2] = 5;
+
+		ExprProgram prog;
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateAddDays, "date_pli", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateSubDays, "date_mii", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_add{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(3, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_add{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_add, &a_add);
+		SerializedExprStep s_sub{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, MakeStepOperand(4, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_sub{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(2, LogicalType::Integer())};
+		prog.AppendStep(s_sub, &a_sub);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+		prog.exprs.push_back(BoundExprDesc{1, 1, 4, 0, 0});
+		prog.ResolveBindings();
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		const int32_t *out_add = arena.TryInt32Slot(3);
+		const int32_t *out_sub = arena.TryInt32Slot(4);
+		assert(out_add[0] == kInf && out_sub[0] == kInf);
+		assert(out_add[1] == kNegInf && out_sub[1] == kNegInf);
+		assert(out_add[2] == 105 && out_sub[2] == 95);
+	}
+
+	/* 2. All-NULL batch must produce NULL cleanly without signed overflow UB */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 2;
+		EvalBatch batch{2, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		(void) arena.EnsureInt32Slot(0);
+		EvalValidityMask *dv = arena.EnsureValiditySlot(0);
+		dv->set_null(0);
+		dv->set_null(1);
+		arena.SetInt32Constant(1, 10, false);
+
+		ExprProgram prog;
+		const uint16_t f_sub = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateSubDays, "date_mii", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_sub{StepKind::CALL_SCALAR, 0, f_sub, {}, 0, 0, MakeStepOperand(2, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_sub{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_sub, &a_sub);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(SlotIsNull(arena, 2, 0) && SlotIsNull(arena, 2, 1));
+	}
+
+	/* 3. Finite date out-of-range overflow must still throw */
+	{
+		TestEvalBatchArena arena;
+		arena.phys_count = 1;
+		EvalBatch batch{1, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		arena.EnsureInt32Slot(0)[0] = 2145031940;
+		arena.EnsureValiditySlot(0);
+		arena.SetInt32Constant(1, 100, false);
+
+		ExprProgram prog;
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDateAddDays, "date_pli", {LogicalType::Date(), LogicalType::Integer()}, LogicalType::Date()));
+		SerializedExprStep s_add{StepKind::CALL_SCALAR, 0, f_add, {}, 0, 0, MakeStepOperand(2, LogicalType::Date()), 0, 0, 0};
+		std::vector<StepOperand> a_add{MakeStepOperand(0, LogicalType::Date()), MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(s_add, &a_add);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		prog.ResolveBindings();
+		bool threw = false;
+		try
+		{
+			ExprExecutor::Execute(ctx, batch, prog);
+		}
+		catch (const CoreEvalError &)
+		{
+			threw = true;
+		}
+		assert(threw);
+	}
+}
+
 }  // namespace
 
 int
@@ -4622,6 +4725,7 @@ main()
 	TestDecimalStringParsing();
 	TestDecimalRoundOverflowAndScalePromotion();
 	TestLikeTrailingEscape();
+	TestBug28InfinityDateAddSub();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

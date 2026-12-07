@@ -1526,6 +1526,55 @@ ANALYZE w12_gs_empty;
     )
 
 
+def test_bug28():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w13_dt (id int, d date);
+INSERT INTO w13_dt VALUES
+  (1, 'infinity'::date),
+  (2, '-infinity'::date),
+  (3, '2024-06-15'::date),
+  (4, NULL);
+ANALYZE w13_dt;
+""")
+    assert_parity(
+        'bug28_pos_infinity_date_sub_large',
+        'SELECT id, d - 10000000 FROM w13_dt WHERE id = 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug28_pos_infinity_date_add_neg_large',
+        'SELECT id, d + (-10000000) FROM w13_dt WHERE id = 1;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug28_neg_infinity_date_add_int_max',
+        'SELECT id, d + 2147483647 FROM w13_dt WHERE id = 2;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug28_neg_infinity_date_sub_neg_int_max',
+        'SELECT id, d - (-2147483647) FROM w13_dt WHERE id = 2;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug28_mixed_date_sub_and_add_all_rows',
+        'SELECT id, d - 1000000, d + 1000000, d + 10 FROM w13_dt ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug28_mixed_inf_and_null_add_int_max',
+        'SELECT id, d - 10000000, d + 2147483647, d - (-2147483647) FROM w13_dt WHERE id IN (1, 2, 4) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug28_finite_date_out_of_range_error',
+        'SELECT id, d + 2147483647 FROM w13_dt WHERE id = 3;',
+        'out of range',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1556,6 +1605,7 @@ def main():
         test_bug25()
         test_bug26()
         test_bug27()
+        test_bug28()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
