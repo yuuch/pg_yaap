@@ -679,6 +679,53 @@ def test_bug9():
     )
 
 
+def test_bug10():
+    assert_error(
+        'bug10_window_sum_v38_18_full_overflow',
+        'SELECT id, SUM(v38_18) OVER () FROM t_wrap128 WHERE id <= 2 ORDER BY id;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug10_window_sum_v38_0_running_overflow',
+        'SELECT id, SUM(v38_0) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_wrap128;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug10_window_sum_v38_0_4row_wrap_overflow',
+        'SELECT id, SUM(v38_0) OVER () FROM t_wrap128 ORDER BY id;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug10_window_sum_v38_0_sliding_overflow',
+        'SELECT id, SUM(v38_0) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t_wrap128;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug10_window_avg_v38_0_overflow',
+        'SELECT id, AVG(v38_0) OVER () FROM t_wrap128 ORDER BY id;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug10_window_inf_beats_overflow',
+        "SELECT id, "
+        "  SUM(CASE WHEN sp IS NULL THEN v35_0 ELSE (sp || '')::numeric END) OVER () "
+        "FROM t_wrap128_spec WHERE id <= 3 ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug10_window_nan_beats_overflow',
+        "SELECT id, "
+        "  SUM(CASE WHEN sp IS NULL THEN v35_0 ELSE (sp || '')::numeric END) OVER () "
+        "FROM t_wrap128_spec ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -691,6 +738,7 @@ def main():
         test_bug7()
         test_bug8()
         test_bug9()
+        test_bug10()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
