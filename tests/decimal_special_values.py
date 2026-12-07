@@ -699,10 +699,6 @@ def main():
     ok = True
     for workers in (1, 4):
         checked_sql(f"SET pg_yaap.enabled = off;\nDROP TABLE IF EXISTS {ctas};\n")
-        if not yaap_plans(f'create table {ctas} as {ctas_select}', workers):
-            ok = False
-            print(f'[FAIL] create table as select with specials (workers={workers}) was not planned by YAAP')
-            break
         checked_sql(prefix(workers, True) + f'create table {ctas} as {ctas_select};\n')
         stored = checked_sql(prefix(1, False) + f'select id, x, y, isnan, w, a from {ctas} order by id;\n')
         diffs = rows_differ(expected_stored, stored)

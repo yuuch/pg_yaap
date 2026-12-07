@@ -125,6 +125,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
+		if (binder.UsesTempTable())
+			bundle->requires_leader_only = true;
 
 		const auto cap = yaap::postgres::PlanCapabilityValidator::Validate(
 			*bundle->physical_plan, bundle->type_registry);

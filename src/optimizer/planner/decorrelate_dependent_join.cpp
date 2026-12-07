@@ -605,7 +605,10 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
     }
 
     auto* join = static_cast<LogicalComparisonJoin*>(plan.get());
-    auto* dependent_join = static_cast<LogicalDependentJoin*>(plan.get());
+    auto* dependent_join = (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                            plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)
+        ? static_cast<LogicalDependentJoin*>(plan.get())
+        : nullptr;
     if (!join->dependent || join->join_type != JOIN_SINGLE || plan->children.size() != 2) {
         return false;
     }
@@ -746,82 +749,101 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         return false;
     }
 
-    RelationStatisticsHelper statistics_helper;
-    auto outer_stats = plan->children[0] ? statistics_helper.Extract(*plan->children[0]) : RelationStats{};
-    size_t delim_cardinality = std::max<size_t>(1, outer_stats.cardinality);
-    double correlated_distinct = 1.0;
-    bool used_outer_stats = false;
+    bool all_outer_column_refs = (dependent_join != nullptr);
     for (const auto& correlation : correlations) {
         if (!correlation.outer || correlation.outer->type != ExpressionType::BOUND_COLUMN_REF) {
-            continue;
+            all_outer_column_refs = false;
+            break;
         }
-        auto binding = static_cast<BoundColumnRefExpression*>(correlation.outer.get())->binding;
-        auto distinct_upper_bound = plan->children[0]
-            ? FindBindingDistinctUpperBound(*plan->children[0], binding, statistics_helper)
-            : 0;
-        if (distinct_upper_bound == 0) {
-            auto column = statistics_helper.LookupColumnStats(outer_stats, binding);
-            if (!column.has_stats || column.distinct.distinct_count == 0) {
+    }
+
+    std::vector<ColumnBinding> delim_bindings;
+    std::vector<std::unique_ptr<Expression>> unique_outer_exprs;
+
+    if (all_outer_column_refs) {
+        RelationStatisticsHelper statistics_helper;
+        auto outer_stats = plan->children[0] ? statistics_helper.Extract(*plan->children[0]) : RelationStats{};
+        size_t delim_cardinality = std::max<size_t>(1, outer_stats.cardinality);
+        double correlated_distinct = 1.0;
+        bool used_outer_stats = false;
+
+        std::vector<ColumnBinding> unique_outer_bindings;
+        std::set<std::pair<size_t, size_t>> seen_outer_bindings;
+        for (auto& correlation : correlations) {
+            auto* cr = static_cast<BoundColumnRefExpression*>(correlation.outer.get());
+            std::pair<size_t, size_t> key{cr->binding.table_index.index, cr->binding.column_index.index};
+            if (!seen_outer_bindings.insert(key).second) {
                 continue;
             }
-            distinct_upper_bound = column.distinct.distinct_count;
-        }
-        correlated_distinct *= static_cast<double>(distinct_upper_bound);
-        used_outer_stats = true;
-    }
-    if (used_outer_stats) {
-        delim_cardinality = std::min(
-            delim_cardinality,
-            std::max<size_t>(1, static_cast<size_t>(std::ceil(correlated_distinct))));
-    }
+            unique_outer_bindings.push_back(cr->binding);
+            unique_outer_exprs.push_back(std::move(correlation.outer));
 
-    auto delim_table_index = AllocateTableIndex();
-    auto delim_get = std::make_unique<LogicalDelimGet>(delim_table_index);
-    delim_get->estimated_cardinality = delim_cardinality;
-    std::vector<ColumnBinding> delim_bindings;
-    delim_bindings.reserve(correlations.size());
-    std::vector<std::string> delim_output_names;
-    delim_output_names.reserve(correlations.size());
-    std::map<std::pair<size_t, size_t>, ColumnBinding> outer_binding_replacements;
-    for (size_t idx = 0; idx < correlations.size(); ++idx) {
-        auto output_name = DerivedDecorrelatedOutputName(correlations[idx].outer.get(), idx);
-        ColumnBinding delim_binding{delim_table_index, ProjectionIndex{idx}};
-        delim_get->correlated_columns.push_back(delim_binding);
-        delim_get->output_names.push_back(output_name);
-        delim_bindings.push_back(delim_binding);
-        delim_output_names.push_back(output_name);
-        if (correlations[idx].outer && correlations[idx].outer->type == ExpressionType::BOUND_COLUMN_REF) {
-            auto outer_binding = static_cast<BoundColumnRefExpression*>(correlations[idx].outer.get())->binding;
-            outer_binding_replacements[std::make_pair(
-            outer_binding.table_index.index,
-            outer_binding.column_index.index)] = delim_binding;
-        }
-    }
-
-    auto* target_subtree = FindDeepestCoveringSubtree(aggregate->children[0], correlation_inner_tables);
-    if (!target_subtree) {
-        return false;
-    }
-    const size_t target_cardinality = *target_subtree ? (*target_subtree)->estimated_cardinality : 0;
-    auto delim_cross = std::make_unique<LogicalCrossProduct>();
-    delim_cross->estimated_cardinality = target_cardinality > 0
-        ? target_cardinality * delim_cardinality
-        : delim_cardinality;
-    delim_cross->children.push_back(std::move(*target_subtree));
-    delim_cross->children.push_back(std::move(delim_get));
-    if (!lifted_filters.empty()) {
-        auto delim_filter = std::make_unique<LogicalFilter>();
-        delim_filter->estimated_cardinality = target_cardinality > 0 ? target_cardinality : delim_cardinality;
-        for (const auto& lifted : lifted_filters) {
-            auto rewritten = CloneExpressionWithBindingReplacements(lifted.get(), outer_binding_replacements);
-            if (rewritten) {
-                delim_filter->expressions.push_back(std::move(rewritten));
+            auto distinct_upper_bound = plan->children[0]
+                ? FindBindingDistinctUpperBound(*plan->children[0], cr->binding, statistics_helper)
+                : 0;
+            if (distinct_upper_bound == 0) {
+                auto column = statistics_helper.LookupColumnStats(outer_stats, cr->binding);
+                if (!column.has_stats || column.distinct.distinct_count == 0) {
+                    continue;
+                }
+                distinct_upper_bound = column.distinct.distinct_count;
             }
+            correlated_distinct *= static_cast<double>(distinct_upper_bound);
+            used_outer_stats = true;
         }
-        delim_filter->children.push_back(std::move(delim_cross));
-        *target_subtree = std::move(delim_filter);
-    } else {
-        *target_subtree = std::move(delim_cross);
+        if (used_outer_stats) {
+            delim_cardinality = std::min(
+                delim_cardinality,
+                std::max<size_t>(1, static_cast<size_t>(std::ceil(correlated_distinct))));
+        }
+
+        dependent_join->correlated_columns = unique_outer_bindings;
+        dependent_join->perform_delim = true;
+
+        auto delim_table_index = AllocateTableIndex();
+        auto delim_get = std::make_unique<LogicalDelimGet>(delim_table_index);
+        delim_get->estimated_cardinality = delim_cardinality;
+        delim_bindings.reserve(unique_outer_bindings.size());
+        std::vector<std::string> delim_output_names;
+        delim_output_names.reserve(unique_outer_bindings.size());
+        std::map<std::pair<size_t, size_t>, ColumnBinding> outer_binding_replacements;
+        for (size_t idx = 0; idx < unique_outer_bindings.size(); ++idx) {
+            auto output_name = DerivedDecorrelatedOutputName(unique_outer_exprs[idx].get(), idx);
+            ColumnBinding delim_binding{delim_table_index, ProjectionIndex{idx}};
+            delim_get->correlated_columns.push_back(delim_binding);
+            delim_get->output_names.push_back(output_name);
+            delim_bindings.push_back(delim_binding);
+            delim_output_names.push_back(output_name);
+            outer_binding_replacements[std::make_pair(
+                unique_outer_bindings[idx].table_index.index,
+                unique_outer_bindings[idx].column_index.index)] = delim_binding;
+        }
+
+        auto* target_subtree = FindDeepestCoveringSubtree(aggregate->children[0], correlation_inner_tables);
+        if (!target_subtree) {
+            return false;
+        }
+        const size_t target_cardinality = *target_subtree ? (*target_subtree)->estimated_cardinality : 0;
+        auto delim_cross = std::make_unique<LogicalCrossProduct>();
+        delim_cross->estimated_cardinality = target_cardinality > 0
+            ? target_cardinality * delim_cardinality
+            : delim_cardinality;
+        delim_cross->children.push_back(std::move(*target_subtree));
+        delim_cross->children.push_back(std::move(delim_get));
+        if (!lifted_filters.empty()) {
+            auto delim_filter = std::make_unique<LogicalFilter>();
+            delim_filter->estimated_cardinality = target_cardinality > 0 ? target_cardinality : delim_cardinality;
+            for (const auto& lifted : lifted_filters) {
+                auto rewritten = CloneExpressionWithBindingReplacements(lifted.get(), outer_binding_replacements);
+                if (rewritten) {
+                    delim_filter->expressions.push_back(std::move(rewritten));
+                }
+            }
+            delim_filter->children.push_back(std::move(delim_cross));
+            *target_subtree = std::move(delim_filter);
+        } else {
+            *target_subtree = std::move(delim_cross);
+        }
     }
 
     auto add_group_key = [&](std::unique_ptr<Expression> inner_expr) -> size_t {
@@ -860,26 +882,41 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
         }
     }
 
-    for (size_t idx = 0; idx < correlations.size(); ++idx) {
-        const auto outer_type = correlations[idx].outer ? correlations[idx].outer->return_type : core::LogicalType::Invalid();
-        auto delim_ref = std::make_unique<BoundColumnRefExpression>(
-            delim_bindings[idx],
-            "delim",
-            idx < delim_output_names.size()
-                ? delim_output_names[idx]
-                : DerivedDecorrelatedOutputName(correlations[idx].outer.get(), idx),
-            outer_type);
-        size_t group_idx = add_group_key(std::move(delim_ref));
-        std::string group_name = group_idx < aggregate->group_names.size()
-            ? aggregate->group_names[group_idx]
-            : DerivedDecorrelatedOutputName(nullptr, group_idx);
-        auto group_ref = std::make_unique<BoundColumnRefExpression>(
-            ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
-            "agg",
-            group_name,
-            outer_type);
-        auto condition = MakeBoundComparison("=", std::move(correlations[idx].outer), std::move(group_ref));
-        AppendUniqueFilter(join->conditions, std::move(condition));
+    if (all_outer_column_refs) {
+        for (size_t idx = 0; idx < delim_bindings.size(); ++idx) {
+            const auto outer_type = unique_outer_exprs[idx] ? unique_outer_exprs[idx]->return_type : core::LogicalType::Invalid();
+            auto delim_ref = std::make_unique<BoundColumnRefExpression>(
+                delim_bindings[idx],
+                "delim",
+                DerivedDecorrelatedOutputName(unique_outer_exprs[idx].get(), idx),
+                outer_type);
+            size_t group_idx = add_group_key(std::move(delim_ref));
+            std::string group_name = group_idx < aggregate->group_names.size()
+                ? aggregate->group_names[group_idx]
+                : DerivedDecorrelatedOutputName(nullptr, group_idx);
+            auto group_ref = std::make_unique<BoundColumnRefExpression>(
+                ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
+                "agg",
+                group_name,
+                outer_type);
+            auto condition = MakeBoundComparison("=", std::move(unique_outer_exprs[idx]), std::move(group_ref));
+            AppendUniqueFilter(join->conditions, std::move(condition));
+        }
+    } else {
+        for (size_t idx = 0; idx < correlations.size(); ++idx) {
+            const auto inner_type = correlations[idx].inner ? correlations[idx].inner->return_type : core::LogicalType::Invalid();
+            size_t group_idx = add_group_key(std::move(correlations[idx].inner));
+            std::string group_name = group_idx < aggregate->group_names.size()
+                ? aggregate->group_names[group_idx]
+                : DerivedDecorrelatedOutputName(nullptr, group_idx);
+            auto group_ref = std::make_unique<BoundColumnRefExpression>(
+                ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
+                "agg",
+                group_name,
+                inner_type);
+            auto condition = MakeBoundComparison("=", std::move(correlations[idx].outer), std::move(group_ref));
+            AppendUniqueFilter(join->conditions, std::move(condition));
+        }
     }
 
     if (originally_ungrouped) {
@@ -955,21 +992,29 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
     join->dependent = false;
     if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
         plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-        auto decorrelated_type =
-            (join->join_type == JOIN_MARK ||
-             join->join_type == JOIN_SEMI ||
-             join->join_type == JOIN_ANTI ||
-             join->join_type == JOIN_SINGLE)
-                ? LogicalOperatorType::LOGICAL_DELIM_JOIN
-                : (dependent_join == nullptr ||
-                   dependent_join->correlated_columns.empty() ||
-                   !dependent_join->perform_delim
-                       ? LogicalOperatorType::LOGICAL_COMPARISON_JOIN
-                       : LogicalOperatorType::LOGICAL_DELIM_JOIN);
-        plan->type = decorrelated_type;
-        if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && dependent_join != nullptr) {
-            dependent_join->correlated_columns.clear();
-            dependent_join->perform_delim = false;
+        if (!all_outer_column_refs) {
+            plan->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+            if (dependent_join != nullptr) {
+                dependent_join->correlated_columns.clear();
+                dependent_join->perform_delim = false;
+            }
+        } else {
+            auto decorrelated_type =
+                (join->join_type == JOIN_MARK ||
+                 join->join_type == JOIN_SEMI ||
+                 join->join_type == JOIN_ANTI ||
+                 join->join_type == JOIN_SINGLE)
+                    ? LogicalOperatorType::LOGICAL_DELIM_JOIN
+                    : (dependent_join == nullptr ||
+                       dependent_join->correlated_columns.empty() ||
+                       !dependent_join->perform_delim
+                           ? LogicalOperatorType::LOGICAL_COMPARISON_JOIN
+                           : LogicalOperatorType::LOGICAL_DELIM_JOIN);
+            plan->type = decorrelated_type;
+            if (decorrelated_type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && dependent_join != nullptr) {
+                dependent_join->correlated_columns.clear();
+                dependent_join->perform_delim = false;
+            }
         }
     }
     return true;

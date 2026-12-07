@@ -20,6 +20,8 @@ extern "C" {
 #include "nodes/value.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/plancat.h"
+#include "rewrite/rewriteHandler.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"

@@ -1943,7 +1943,8 @@ QueryBinder::QueryBinder(TypeRegistry &type_registry,
 	: type_registry_(type_registry),
 	  parent_(parent),
 	  bound_params_(parent != nullptr ? parent->bound_params_ : bound_params),
-	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_) {}
+	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_),
+	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_) {}
 
 void
 QueryBinder::RecordReferencedRelid(uint32_t relid)
@@ -2198,47 +2199,13 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
 				throw yaap::UnsupportedQueryException("Materialized view has not been populated");
 			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-				throw yaap::UnsupportedQueryException("Temporary tables cannot be scanned by parallel workers");
+				*uses_temp_table_ = true;
 			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
 				throw yaap::UnsupportedQueryException("Unsupported table access method (requires heap)");
 			/* PG sets rte->inh=true on ordinary tables too; only reject when subclasses/partitions exist. */
 			if (rte->inh && rel->rd_rel->relhassubclass)
 				throw yaap::UnsupportedQueryException("Unsupported inherited or partitioned parent relation");
 			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
-
-			/*
-			 * VIRTUAL generated columns are not stored in the heap.  PostgreSQL's
-			 * planner substitutes the generation expression for every reference
-			 * (expand_virtual_generated_columns), but that runs inside
-			 * standard_planner, i.e. after this hook received the parse tree.  A
-			 * scan here would read the column's NULL placeholder instead of its
-			 * value, so reject the shape before registration and let PostgreSQL
-			 * run the query.
-			 */
-			if (rel->rd_att != nullptr && rel->rd_att->constr != nullptr &&
-				rel->rd_att->constr->has_generated_virtual)
-			{
-				const RTEPermissionInfo *perminfo = nullptr;
-				if (rte->perminfoindex > 0 && rteperminfos_ != nullptr &&
-					rte->perminfoindex <= list_length(rteperminfos_))
-					perminfo = static_cast<const RTEPermissionInfo *>(
-						list_nth(rteperminfos_, rte->perminfoindex - 1));
-				TupleDesc tupdesc = RelationGetDescr(rel);
-				for (int attno = 1; attno <= tupdesc->natts; ++attno)
-				{
-					Form_pg_attribute attr = TupleDescAttr(tupdesc, attno - 1);
-					/* selectedCols stores attno offset by
-					 * FirstLowInvalidHeapAttributeNumber.  Without the permission
-					 * info, be conservative and reject the scan. */
-					if (!attr->attisdropped &&
-						attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL &&
-						(perminfo == nullptr ||
-						 bms_is_member(attno - FirstLowInvalidHeapAttributeNumber, perminfo->selectedCols)))
-						throw yaap::UnsupportedQueryException(
-							std::string("Unsupported query shape: virtual generated column \"") +
-							NameStr(attr->attname) + "\" is referenced");
-				}
-			}
 
 			yaap::TableIndex table_index = GenerateTableIndex();
 			auto get = std::make_unique<yaap::LogicalGet>(
@@ -2261,7 +2228,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					if (tupdesc != nullptr && idx < static_cast<size_t>(tupdesc->natts))
 					{
 						Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(idx));
-						if (!attr->attisdropped)
+						if (!attr->attisdropped && attr->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL)
 						{
 							TypeBindResult res;
 							if (TypeBinder::TryBindType(

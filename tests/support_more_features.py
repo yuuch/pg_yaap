@@ -1277,6 +1277,177 @@ def test_item11():
     print('[PASS] item11_febe_v3_portal_suspend_7_runs', flush=True)
 
 
+def test_item12():
+    # 1. Virtual generated columns (expressions, constants with 0 stored cols, correlation, SELECT *, outer join & unsupported fallbacks)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_virt (
+    id int,
+    a int,
+    b numeric(10, 2),
+    s text,
+    v_expr int GENERATED ALWAYS AS (a * 10 + id) VIRTUAL,
+    v_const int GENERATED ALWAYS AS (42) VIRTUAL,
+    v_dec numeric(10, 2) GENERATED ALWAYS AS (b * 2) VIRTUAL,
+    v_text text GENERATED ALWAYS AS (s || '_v') VIRTUAL,
+    v_unsup int[] GENERATED ALWAYS AS (ARRAY[id, id + 1]) VIRTUAL
+);
+INSERT INTO {SCHEMA}.t_virt (id, a, b, s) VALUES
+    (1, 1, 10.50, 'x'),
+    (2, 2, 20.25, 'y'),
+    (3, NULL, 30.00, NULL),
+    (4, 3, NULL, 'z'),
+    (11, 0, 15.00, 'dup');
+
+CREATE TABLE {SCHEMA}.t_virt_clean (
+    id int,
+    a int,
+    v_sum int GENERATED ALWAYS AS (id + a) VIRTUAL
+);
+INSERT INTO {SCHEMA}.t_virt_clean (id, a) VALUES (1, 10), (2, 20), (3, NULL);
+
+CREATE TABLE {SCHEMA}.t_virt_only (
+    v int GENERATED ALWAYS AS (42) VIRTUAL
+);
+INSERT INTO {SCHEMA}.t_virt_only DEFAULT VALUES;
+INSERT INTO {SCHEMA}.t_virt_only DEFAULT VALUES;
+""")
+
+    assert_parity(
+        'item12_virtual_basic_and_unreferenced_unsupported',
+        'SELECT id, a, v_expr, v_const, v_dec, v_text FROM t_virt ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_zero_stored_cols',
+        'SELECT v_const FROM t_virt;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_where_groupby_agg',
+        'SELECT v_expr, SUM(v_dec), COUNT(*) FROM t_virt WHERE v_expr > 15 GROUP BY v_expr ORDER BY v_expr;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_correlated_subquery_and_exists',
+        'SELECT o.id, o.v_expr, '
+        '(SELECT MAX(i.a) FROM t_virt i WHERE i.id = o.id AND i.v_expr = o.v_expr) AS m '
+        'FROM t_virt o '
+        'WHERE EXISTS (SELECT 1 FROM t_virt j WHERE j.a = o.a AND j.v_expr >= o.v_expr AND o.v_expr >= 11) '
+        'ORDER BY o.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_correlated_compound_multiplicity',
+        'SELECT o.id, o.v_expr, '
+        '(SELECT COUNT(*) FROM t_virt i WHERE i.v_expr = o.v_expr) AS cnt, '
+        '(SELECT SUM(i.a) FROM t_virt i WHERE i.v_expr = o.v_expr) AS sm '
+        'FROM t_virt o ORDER BY o.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_select_star',
+        'SELECT * FROM t_virt_clean ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item12_virtual_outer_join_fallback',
+        'SELECT l.id, r.v_const, r.v_expr FROM t_base l LEFT JOIN t_virt r ON l.id = r.id ORDER BY l.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item12_virtual_only_table_fallback',
+        'SELECT v FROM t_virt_only;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item12_virtual_referenced_unsupported_fallback',
+        'SELECT id, v_unsup FROM t_virt ORDER BY id;',
+        expect_yaap=False,
+    )
+
+    # 2. TEMP TABLE execution under parallel_max_workers=4 with leader_participation=off and on,
+    #    combining virtual generated columns, permanent table joins, temp-temp joins, CTEs, and EXPLAIN ANALYZE
+    temp_ddl = """
+CREATE TEMP TABLE t_tmp (
+    id int,
+    grp int,
+    val bigint,
+    v_dbl bigint GENERATED ALWAYS AS (val * 2) VIRTUAL
+);
+INSERT INTO t_tmp (id, grp, val) VALUES
+    (1, 1, 100),
+    (2, 1, 200),
+    (3, 2, NULL),
+    (4, 2, 400);
+
+CREATE TEMP TABLE t_tmp2 (id int, tag text);
+INSERT INTO t_tmp2 VALUES (1, 't1'), (2, 't2'), (4, 't4'), (5, 't5');
+"""
+    temp_queries = [
+        'SELECT id, grp, val, v_dbl FROM t_tmp ORDER BY id;',
+        'SELECT grp, SUM(val), SUM(v_dbl), COUNT(*) FROM t_tmp WHERE val IS NULL OR val >= 100 GROUP BY grp ORDER BY grp;',
+        'SELECT id, val, v_dbl, SUM(val) OVER (PARTITION BY grp ORDER BY id) AS run_s FROM t_tmp ORDER BY id LIMIT 3;',
+        'SELECT t.id, t.v_dbl, b.s FROM t_tmp t JOIN t_base b ON t.id = b.id ORDER BY t.id;',
+        'SELECT a.id, a.v_dbl, b.tag FROM t_tmp a LEFT JOIN t_tmp2 b ON a.id = b.id ORDER BY a.id;',
+        'WITH c AS (SELECT id, v_dbl FROM t_tmp WHERE grp = 1) SELECT c.id, c.v_dbl, t2.tag FROM c JOIN t_tmp2 t2 ON c.id = t2.id ORDER BY c.id;',
+    ]
+    pg_temp_results = checked_sql(
+        setup_prefix(workers=1, enabled=False) + temp_ddl + '\n'.join(temp_queries)
+    )
+    for lp in ('off', 'on'):
+        extra = f'SET pg_yaap.leader_participation = {lp};\n'
+        yaap_temp_results = checked_sql(
+            setup_prefix(workers=4, enabled=True, extra=extra) + temp_ddl + '\n'.join(temp_queries)
+        )
+        if yaap_temp_results != pg_temp_results:
+            raise AssertionError(
+                f'item12_temp_table (leader_participation={lp}) mismatch:\n'
+                f'--- PG ---\n{pg_temp_results}\n--- YAAP ---\n{yaap_temp_results}'
+            )
+        exp_lines = ''.join(f'EXPLAIN (COSTS OFF) {q}\n' for q in temp_queries)
+        exp_out = checked_sql(
+            setup_prefix(workers=4, enabled=True, extra=extra) + temp_ddl + exp_lines
+        )
+        if exp_out.count('Planner: YAAP optimizer') != len(temp_queries):
+            raise AssertionError(
+                f'item12_temp_table (leader_participation={lp}) expected all {len(temp_queries)} queries on YAAP:\n{exp_out}'
+            )
+        ea_out = checked_sql(
+            setup_prefix(workers=4, enabled=True, extra=extra)
+            + temp_ddl
+            + 'EXPLAIN ANALYZE SELECT grp, SUM(val) FROM t_tmp GROUP BY grp ORDER BY grp;'
+        )
+        for needle in ('Planner: YAAP optimizer', 'Workers: 1', 'YAAP Execution Stats'):
+            if needle not in ea_out:
+                raise AssertionError(
+                    f'item12_temp_table_explain_analyze (lp={lp}) missing {needle!r}:\n{ea_out}'
+                )
+    print('[PASS] item12_temp_table_workers4_lp_off_on_and_explain_analyze', flush=True)
+
+    # 3. Transactional MVCC visibility on TEMP TABLE (open tx INSERT/UPDATE/DELETE, ROLLBACK, COMMIT)
+    mvcc_body = temp_ddl + """
+BEGIN;
+INSERT INTO t_tmp (id, grp, val) VALUES (5, 3, 500);
+UPDATE t_tmp SET val = 250 WHERE id = 2;
+DELETE FROM t_tmp WHERE id = 3;
+SELECT id, val, v_dbl FROM t_tmp ORDER BY id;
+ROLLBACK;
+SELECT id, val, v_dbl FROM t_tmp ORDER BY id;
+BEGIN;
+INSERT INTO t_tmp (id, grp, val) VALUES (6, 3, 600);
+DELETE FROM t_tmp WHERE id = 1;
+COMMIT;
+SELECT id, val, v_dbl FROM t_tmp ORDER BY id;
+"""
+    pg_mvcc = checked_sql(setup_prefix(workers=1, enabled=False) + mvcc_body)
+    yaap_mvcc = checked_sql(
+        setup_prefix(workers=4, enabled=True, extra='SET pg_yaap.leader_participation = off;\n') + mvcc_body
+    )
+    if yaap_mvcc != pg_mvcc:
+        raise AssertionError(f'item12_temp_table_mvcc mismatch:\n--- PG ---\n{pg_mvcc}\n--- YAAP ---\n{yaap_mvcc}')
+    print('[PASS] item12_temp_table_mvcc_tx_visibility', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -1291,6 +1462,7 @@ def main():
         test_item09()
         test_item10()
         test_item11()
+        test_item12()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

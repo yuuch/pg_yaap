@@ -619,6 +619,40 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
 
+		bool attr_not_null = false;
+		if (rte != nullptr && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+		{
+			Relation relation = relation_open(rte->relid, NoLock);
+			if (relation != nullptr)
+			{
+				TupleDesc desc = RelationGetDescr(relation);
+				if (var->varattno <= desc->natts)
+				{
+					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
+					if (!attr->attisdropped && attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+					{
+						if (!bms_is_empty(var->varnullingrels))
+						{
+							relation_close(relation, NoLock);
+							throw yaap::UnsupportedQueryException(
+								"Unsupported query shape: outer-joined virtual generated column");
+						}
+						Node *gen_expr = build_generation_expression(relation, var->varattno);
+						relation_close(relation, NoLock);
+						if (gen_expr == nullptr)
+							throw yaap::UnsupportedQueryException(
+								"Failed to build virtual generated column expression");
+						ChangeVarNodes(gen_expr, 1, var->varno, 0);
+						if (var->varlevelsup > 0)
+							IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
+						return BindExpression(gen_expr);
+					}
+					attr_not_null = attr->attnotnull;
+				}
+				relation_close(relation, NoLock);
+			}
+		}
+
 		LogicalType var_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(var->vartype),
 			var->vartypmod,
@@ -636,17 +670,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			GetRteName(var),
 			GetColumnName(var),
 			var_lt);
-		if (rte != nullptr && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
-		{
-			Relation relation = RelationIdGetRelation(rte->relid);
-			if (relation != nullptr)
-			{
-				TupleDesc desc = RelationGetDescr(relation);
-				if (var->varattno <= desc->natts)
-					result->not_null = TupleDescAttr(desc, var->varattno - 1)->attnotnull;
-				RelationClose(relation);
-			}
-		}
+		result->not_null = attr_not_null;
 		return result;
 	}
 

@@ -885,7 +885,7 @@ BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<Col
 	for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 			continue;
 		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{static_cast<size_t>(attidx)}});
 	}
@@ -915,7 +915,7 @@ BuildProjectedTableColumnRefs(Oid relid,
 			return false;
 		}
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(attidx));
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 		{
 			relation_close(rel, AccessShareLock);
 			out_cols.clear();
