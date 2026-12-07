@@ -1528,10 +1528,17 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		int64_t i64 = 0;
 		NumericWideInt w = WideIntFromInt64(0);
 		bool is_wide = false;
-		if (!ParseDecimalStringScaled(std::string(ptr, len), to_scale, false, out_scale, i64, w, is_wide))
+		bool overflow = false;
+		if (!ParseDecimalStringScaled(std::string(ptr, len), to_scale, false,
+									  out_scale, i64, w, is_wide, &overflow))
+		{
+			if (overflow)
+				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+									"value overflows numeric format");
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								"invalid input syntax for type numeric: \"" +
 									std::string(ptr, len) + "\"");
+		}
 		const NumericWideInt result = is_wide ? w : WideIntFromInt64(i64);
 		CheckDecimalFitsBank128(result);
 		return result;

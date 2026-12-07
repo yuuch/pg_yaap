@@ -4181,6 +4181,74 @@ TestAggStateKernels()
 	assert(has_val && is_special && dec_out == kDecimalNaN);
 }
 
+void
+TestDecimalStringParsing()
+{
+	int8_t scale = -1;
+	int64_t i64 = 0;
+	NumericWideInt w = 0;
+	bool is_wide = false;
+	bool overflow = false;
+
+	/* Scientific notation + underscores */
+	assert(ParseDecimalStringScaled("1.5e2", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 15000);
+
+	assert(ParseDecimalStringScaled("-2.5e-1", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == -25);
+
+	assert(ParseDecimalStringScaled("+1_000.2_5e1_0", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 0 && !is_wide && i64 == 10002500000000LL);
+
+	assert(ParseDecimalStringScaled(" .5e2 ", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 5000);
+
+	assert(ParseDecimalStringScaled("1.e2", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 10000);
+
+	/* Zero with large valid int32 exponent vs overflowing exponent */
+	assert(ParseDecimalStringScaled("0e100000", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 2 && !is_wide && i64 == 0);
+
+	assert(!ParseDecimalStringScaled("0e99999999999", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+
+	assert(!ParseDecimalStringScaled("0e-99999999999", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+
+	/* Syntax errors must NOT report overflow */
+	assert(!ParseDecimalStringScaled("0e99999999999abc", 2, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow);
+
+	/* Underflow / rounding */
+	assert(ParseDecimalStringScaled("1e-300", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 0);
+
+	assert(ParseDecimalStringScaled("5e-4", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 1);
+
+	assert(ParseDecimalStringScaled("-4.99e-4", 3, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && scale == 3 && !is_wide && i64 == 0);
+
+	/* Invalid underscore placements */
+	for (const char *bad : {"_1", "1_", "1__0", "1_.5", "1._5", "1._", "._5",
+							"1_e2", "1e_2", "1e2_", "1e+_", "1e2__3", "1e", ".e2", "-0_"})
+	{
+		assert(!ParseDecimalStringScaled(bad, 2, false, scale, i64, w, is_wide, &overflow));
+		assert(!overflow);
+	}
+
+	/* Huge magnitude overflow */
+	assert(!ParseDecimalStringScaled("1e40", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+	assert(!ParseDecimalStringScaled("170141183460469231731687303715884105726", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(overflow);
+	assert(ParseDecimalStringScaled("170141183460469231731687303715884105725", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && is_wide && w == kDecimalInfinity - WideIntFromInt64(1));
+	assert(ParseDecimalStringScaled("-170141183460469231731687303715884105727", 0, false, scale, i64, w, is_wide, &overflow));
+	assert(!overflow && is_wide && w == -kDecimalNaN);
+}
+
 }  // namespace
 
 int
@@ -4207,6 +4275,7 @@ main()
 	TestExprCompilerEndToEnd();
 	TestOptimizerExplicitStatsProvider();
 	TestAggStateKernels();
+	TestDecimalStringParsing();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -141,6 +141,20 @@ INSERT INTO t_outer VALUES (1, 'has_match'), (2, 'no_match'), (3, 'all_null_val'
 CREATE TABLE t_inner (id int, outer_id int, subgrp int, val numeric(10, 2));
 INSERT INTO t_inner VALUES (10, 1, 1, 50.00), (11, 1, 1, 70.00), (12, 3, 1, NULL);
 
+-- Bug 4: NUMERIC string parsing (scientific notation, underscores, overflow error code)
+CREATE TABLE t_num_parse (id int, txt text);
+INSERT INTO t_num_parse VALUES
+  (1, '1.5e2'),
+  (2, '-2.5e-1'),
+  (3, '+1_000.2_5e1'),
+  (4, '.5e2'),
+  (5, '1.e2'),
+  (6, '0e100000'),
+  (7, '1e-300'),
+  (8, '5e-4'),
+  (9, '1_2e1_0'),
+  (10, NULL);
+
 ANALYZE t_wrap128;
 ANALYZE t_wrap128_spec;
 ANALYZE repro_d;
@@ -149,6 +163,7 @@ ANALYZE repro_e_nonull;
 ANALYZE repro_e_empty;
 ANALYZE t_outer;
 ANALYZE t_inner;
+ANALYZE t_num_parse;
 """)
 
 
@@ -340,12 +355,63 @@ def test_bug3():
     )
 
 
+def test_bug4():
+    assert_parity(
+        'bug4_scientific_and_underscores_num_12_2',
+        'SELECT id, txt::numeric(12, 2) FROM t_num_parse WHERE id IN (1, 2, 3, 4, 5, 6, 10) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug4_scientific_underflow_round_num_18_3',
+        'SELECT id, txt::numeric(18, 3) FROM t_num_parse WHERE id IN (1, 2, 6, 7, 8, 10) ORDER BY id;',
+        expect_yaap=True,
+    )
+    # Unconstrained ::numeric defaults to numeric(18, 3) in YAAP (by-design scale=3)
+    for workers in (1, 4):
+        q = 'SELECT id, txt::numeric FROM t_num_parse WHERE id IN (1, 2, 6, 7, 8, 10) ORDER BY id;'
+        exp_res = checked_sql(setup_prefix(workers=workers, enabled=True) + f'EXPLAIN (COSTS OFF) {q}')
+        if 'Planner: YAAP optimizer' not in exp_res:
+            raise AssertionError(f'bug4_unconstrained_numeric unexpectedly fell back:\n{exp_res}')
+        actual = checked_sql(setup_prefix(workers=workers, enabled=True) + q)
+        expected_18_3 = checked_sql(
+            setup_prefix(workers=1, enabled=False)
+            + 'SELECT id, txt::numeric(18, 3) FROM t_num_parse WHERE id IN (1, 2, 6, 7, 8, 10) ORDER BY id;'
+        )
+        if actual != expected_18_3:
+            raise AssertionError(f'bug4_unconstrained_numeric mismatch:\n{actual}\nvs\n{expected_18_3}')
+    print('[PASS] bug4_unconstrained_numeric_scale_18_3', flush=True)
+    assert_parity(
+        'bug4_exponent_underscores_num_20_2',
+        'SELECT id, txt::numeric(20, 2) FROM t_num_parse WHERE id = 9;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug4_exponent_overflow_error',
+        "SELECT ('0e99999999999' || '')::numeric FROM t_num_parse LIMIT 1;",
+        'overflows numeric format',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug4_invalid_underscore_syntax',
+        "SELECT ('1_.5' || '')::numeric FROM t_num_parse LIMIT 1;",
+        'invalid input syntax',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug4_trailing_garbage_syntax',
+        "SELECT ('0e99999999999abc' || '')::numeric FROM t_num_parse LIMIT 1;",
+        'invalid input syntax',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
         test_bug1()
         test_bug2()
         test_bug3()
+        test_bug4()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

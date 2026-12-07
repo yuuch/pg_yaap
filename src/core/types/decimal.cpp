@@ -229,8 +229,12 @@ ParseDecimalStringScaled(const std::string &text,
 						 int8_t &out_scale,
 						 int64_t &out_i64,
 						 NumericWideInt &out_wide,
-						 bool &out_is_wide)
+						 bool &out_is_wide,
+						 bool *out_overflow)
 {
+	if (out_overflow != nullptr)
+		*out_overflow = false;
+
 	size_t pos = 0;
 	const size_t n = text.size();
 	while (pos < n && std::isspace(static_cast<unsigned char>(text[pos])))
@@ -254,68 +258,240 @@ ParseDecimalStringScaled(const std::string &text,
 	std::string int_digits;
 	std::string frac_digits;
 	bool saw_digit = false;
-	while (pos < n && std::isdigit(static_cast<unsigned char>(text[pos])))
+	bool int_saw_digit = false;
+	bool int_prev_underscore = false;
+	while (pos < n)
 	{
-		saw_digit = true;
-		int_digits.push_back(text[pos++]);
+		const unsigned char uc = static_cast<unsigned char>(text[pos]);
+		if (std::isdigit(uc))
+		{
+			saw_digit = true;
+			int_saw_digit = true;
+			int_prev_underscore = false;
+			int_digits.push_back(text[pos++]);
+		}
+		else if (text[pos] == '_')
+		{
+			if (!int_saw_digit || int_prev_underscore)
+				return false;
+			int_prev_underscore = true;
+			++pos;
+		}
+		else
+		{
+			break;
+		}
 	}
+	if (int_prev_underscore)
+		return false;
+
 	if (pos < n && text[pos] == '.')
 	{
 		++pos;
-		while (pos < n && std::isdigit(static_cast<unsigned char>(text[pos])))
+		bool frac_saw_digit = false;
+		bool frac_prev_underscore = false;
+		while (pos < n)
 		{
-			saw_digit = true;
-			frac_digits.push_back(text[pos++]);
+			const unsigned char uc = static_cast<unsigned char>(text[pos]);
+			if (std::isdigit(uc))
+			{
+				saw_digit = true;
+				frac_saw_digit = true;
+				frac_prev_underscore = false;
+				frac_digits.push_back(text[pos++]);
+			}
+			else if (text[pos] == '_')
+			{
+				if (!frac_saw_digit || frac_prev_underscore)
+					return false;
+				frac_prev_underscore = true;
+				++pos;
+			}
+			else
+			{
+				break;
+			}
 		}
+		if (frac_prev_underscore)
+			return false;
 	}
+	if (!saw_digit)
+		return false;
+
+	bool exp_neg = false;
+	bool exp_overflow = false;
+	uint64_t uexp = 0;
+	if (pos < n && (text[pos] == 'e' || text[pos] == 'E'))
+	{
+		++pos;
+		if (pos < n && text[pos] == '-')
+		{
+			exp_neg = true;
+			++pos;
+		}
+		else if (pos < n && text[pos] == '+')
+		{
+			++pos;
+		}
+
+		bool exp_saw_digit = false;
+		bool exp_prev_underscore = false;
+		const uint64_t max_exp_mag = exp_neg
+			? (uint64_t{1} << 31)
+			: static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+		while (pos < n)
+		{
+			const unsigned char uc = static_cast<unsigned char>(text[pos]);
+			if (std::isdigit(uc))
+			{
+				exp_saw_digit = true;
+				exp_prev_underscore = false;
+				const uint64_t d = static_cast<uint64_t>(text[pos++] - '0');
+				if (!exp_overflow)
+				{
+					if (uexp > (max_exp_mag - d) / 10)
+						exp_overflow = true;
+					else
+						uexp = uexp * 10 + d;
+				}
+			}
+			else if (text[pos] == '_')
+			{
+				if (!exp_saw_digit || exp_prev_underscore)
+					return false;
+				exp_prev_underscore = true;
+				++pos;
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (!exp_saw_digit || exp_prev_underscore)
+			return false;
+	}
+
 	while (pos < n && std::isspace(static_cast<unsigned char>(text[pos])))
 		++pos;
-	if (!saw_digit || pos != n)
+	if (pos != n)
 		return false;
 
-	int8_t eff_scale = auto_scale ? static_cast<int8_t>(frac_digits.size()) : target_scale;
-	if (eff_scale < 0 || eff_scale > 38)
+	if (exp_overflow)
+	{
+		if (out_overflow != nullptr)
+			*out_overflow = true;
 		return false;
+	}
 
-	NumericWideInt accum = WideIntFromInt64(0);
-	int total_digits = 0;
-	auto push_digit = [&](int d) -> bool {
-		if (total_digits >= 38 && accum != WideIntFromInt64(0))
+	const int64_t exp_val = exp_neg
+		? -static_cast<int64_t>(uexp)
+		: static_cast<int64_t>(uexp);
+	const int64_t raw_frac = static_cast<int64_t>(frac_digits.size());
+	const size_t int_len = int_digits.size();
+	const size_t total_raw = int_len + frac_digits.size();
+	auto raw_digit_at = [&](size_t idx) -> char {
+		return idx < int_len ? int_digits[idx] : frac_digits[idx - int_len];
+	};
+	size_t first_nz = 0;
+	while (first_nz < total_raw && raw_digit_at(first_nz) == '0')
+		++first_nz;
+
+	const int64_t eff_scale_64 = auto_scale
+		? std::max<int64_t>(0, raw_frac - exp_val)
+		: static_cast<int64_t>(target_scale);
+	if (first_nz == total_raw)
+	{
+		const int64_t zero_scale_64 = auto_scale
+			? std::min<int64_t>(38, eff_scale_64)
+			: eff_scale_64;
+		if (zero_scale_64 < 0 || zero_scale_64 > 38)
 			return false;
-		accum = accum * WideIntFromInt64(10) + WideIntFromInt64(d);
-		if (accum != WideIntFromInt64(0))
-			++total_digits;
+		out_scale = static_cast<int8_t>(zero_scale_64);
+		out_wide = WideIntFromInt64(0);
+		out_is_wide = false;
+		out_i64 = 0;
 		return true;
+	}
+	if (eff_scale_64 < 0 || eff_scale_64 > 38)
+		return false;
+
+	const size_t sig_digits = total_raw - first_nz;
+	auto sig_digit_at = [&](size_t idx) -> char {
+		return raw_digit_at(first_nz + idx);
 	};
 
-	for (char c : int_digits)
+	const int64_t shift = exp_val - raw_frac + eff_scale_64;
+	const int64_t keep_len = static_cast<int64_t>(sig_digits) + shift;
+	NumericWideInt accum = WideIntFromInt64(0);
+
+	if (keep_len < 0)
 	{
-		if (!push_digit(c - '0'))
+		accum = WideIntFromInt64(0);
+	}
+	else if (keep_len == 0)
+	{
+		if (sig_digit_at(0) >= '5')
+			accum = WideIntFromInt64(1);
+	}
+	else
+	{
+		if (keep_len > 39)
+		{
+			if (out_overflow != nullptr)
+				*out_overflow = true;
 			return false;
+		}
+		const NumericWideInt max_mag = neg
+			? kDecimalNaN
+			: (kDecimalInfinity - WideIntFromInt64(1));
+		const NumericWideInt ten = WideIntFromInt64(10);
+		const size_t digits_to_consume =
+			std::min<size_t>(sig_digits, static_cast<size_t>(keep_len));
+		for (size_t i = 0; i < digits_to_consume; ++i)
+		{
+			const NumericWideInt d = WideIntFromInt64(sig_digit_at(i) - '0');
+			if (accum > (max_mag - d) / ten)
+			{
+				if (out_overflow != nullptr)
+					*out_overflow = true;
+				return false;
+			}
+			accum = accum * ten + d;
+		}
+		for (int64_t i = static_cast<int64_t>(digits_to_consume); i < keep_len; ++i)
+		{
+			if (accum > max_mag / ten)
+			{
+				if (out_overflow != nullptr)
+					*out_overflow = true;
+				return false;
+			}
+			accum = accum * ten;
+		}
+		/* Half-away-from-zero rounding if target_scale truncated fractional digits. */
+		if (keep_len < static_cast<int64_t>(sig_digits) &&
+			sig_digit_at(static_cast<size_t>(keep_len)) >= '5')
+		{
+			if (accum >= max_mag)
+			{
+				if (out_overflow != nullptr)
+					*out_overflow = true;
+				return false;
+			}
+			accum += WideIntFromInt64(1);
+		}
 	}
 
-	const size_t use_frac = std::min<size_t>(frac_digits.size(), static_cast<size_t>(eff_scale));
-	for (size_t i = 0; i < use_frac; ++i)
-	{
-		if (!push_digit(frac_digits[i] - '0'))
-			return false;
-	}
-	for (size_t i = use_frac; i < static_cast<size_t>(eff_scale); ++i)
-	{
-		if (!push_digit(0))
-			return false;
-	}
-	/* Half-away-from-zero rounding if target_scale truncated fractional digits. */
-	if (frac_digits.size() > static_cast<size_t>(eff_scale) &&
-		frac_digits[static_cast<size_t>(eff_scale)] >= '5')
-	{
-		accum += WideIntFromInt64(1);
-	}
-
-	if (neg)
+	if (neg && accum != WideIntFromInt64(0))
 		accum = -accum;
+	if (!DecimalFitsBank128(accum))
+	{
+		if (out_overflow != nullptr)
+			*out_overflow = true;
+		return false;
+	}
 
-	out_scale = eff_scale;
+	out_scale = static_cast<int8_t>(eff_scale_64);
 	out_wide = accum;
 	out_is_wide = !WideIntFitsInt64(accum);
 	out_i64 = out_is_wide ? 0 : static_cast<int64_t>(WideIntLow64(accum));
