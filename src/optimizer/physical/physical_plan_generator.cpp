@@ -996,6 +996,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         pw.frame_end = wexpr.frame_end;
         pw.start_offset = wexpr.start_offset;
         pw.end_offset = wexpr.end_offset;
+        pw.start_range_offset = wexpr.start_range_offset;
+        pw.end_range_offset = wexpr.end_range_offset;
         physical_exprs.push_back(std::move(pw));
     }
     auto window = std::make_unique<PhysicalWindow>(

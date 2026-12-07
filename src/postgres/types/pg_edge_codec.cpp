@@ -582,6 +582,62 @@ PgEdgeCodec::CompareTextCollation(const char *a,
 }
 
 bool
+PgEdgeCodec::WindowKeyInRangeInterval(Oid key_type_oid,
+									  int64_t val,
+									  int64_t base,
+									  const uint8_t interval_bytes[16],
+									  bool sub,
+									  bool less)
+{
+	static_assert(sizeof(Interval) == 16);
+	Interval iv{};
+	std::memcpy(&iv, interval_bytes, sizeof(Interval));
+	const Datum iv_datum = IntervalPGetDatum(&iv);
+	const Datum sub_datum = BoolGetDatum(sub);
+	const Datum less_datum = BoolGetDatum(less);
+	switch (key_type_oid)
+	{
+		case DATEOID:
+			return DatumGetBool(DirectFunctionCall5(
+				in_range_date_interval,
+				DateADTGetDatum(static_cast<DateADT>(val)),
+				DateADTGetDatum(static_cast<DateADT>(base)),
+				iv_datum,
+				sub_datum,
+				less_datum));
+		case TIMESTAMPOID:
+			return DatumGetBool(DirectFunctionCall5(
+				in_range_timestamp_interval,
+				TimestampGetDatum(val),
+				TimestampGetDatum(base),
+				iv_datum,
+				sub_datum,
+				less_datum));
+		case TIMESTAMPTZOID:
+			return DatumGetBool(DirectFunctionCall5(
+				in_range_timestamptz_interval,
+				TimestampTzGetDatum(val),
+				TimestampTzGetDatum(base),
+				iv_datum,
+				sub_datum,
+				less_datum));
+		case TIMEOID:
+			return DatumGetBool(DirectFunctionCall5(
+				in_range_time_interval,
+				TimeADTGetDatum(val),
+				TimeADTGetDatum(base),
+				iv_datum,
+				sub_datum,
+				less_datum));
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("pg_yaap: unsupported interval RANGE window key type OID %u", key_type_oid)));
+			return false;
+	}
+}
+
+bool
 PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
 								   Oid target_type,
 								   int32 typmod,

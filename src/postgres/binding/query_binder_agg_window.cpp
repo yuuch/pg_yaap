@@ -495,6 +495,155 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 	}
 }
 
+bool
+ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
+{
+	out = yaap::WindowRangeOffset{};
+	if (!offset_node)
+		return false;
+
+	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	if (folded == nullptr || !IsA(folded, Const))
+		return false;
+
+	auto *c = reinterpret_cast<Const *>(folded);
+	if (c->constisnull)
+	{
+		out.is_null = true;
+		return false;
+	}
+
+	switch (c->consttype)
+	{
+		case INT2OID:
+		{
+			const int64_t v = DatumGetInt16(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case INT4OID:
+		{
+			const int64_t v = DatumGetInt32(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case INT8OID:
+		{
+			const int64_t v = DatumGetInt64(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case FLOAT4OID:
+		case FLOAT8OID:
+		{
+			const double v = (c->consttype == FLOAT4OID)
+				? static_cast<double>(DatumGetFloat4(c->constvalue))
+				: DatumGetFloat8(c->constvalue);
+			if (std::isnan(v))
+			{
+				out.is_nan = true;
+				return false;
+			}
+			if (v < 0.0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::FLOAT64;
+			out.f64_val = v;
+			if (std::isinf(v) && v > 0.0)
+				out.inf_sign = 1;
+			return true;
+		}
+		case NUMERICOID:
+		{
+			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(c->constvalue));
+			if (raw_vl == nullptr)
+			{
+				out.is_null = true;
+				return false;
+			}
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(c->constvalue) : raw_vl;
+			struct PackedCleanup {
+				struct varlena *raw;
+				struct varlena *packed;
+				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
+			} cleanup{raw_vl, packed_vl};
+
+			if (PgNumericIsSpecial(packed_vl))
+			{
+				const int sign = PgNumericInfinitySign(packed_vl);
+				if (sign == 0)
+				{
+					out.is_nan = true;
+					return false;
+				}
+				if (sign < 0)
+				{
+					out.is_negative = true;
+					return false;
+				}
+				out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+				out.inf_sign = 1;
+				out.decimal_scale = 0;
+				return true;
+			}
+
+			const int dscale = PgNumericDscale(packed_vl);
+			if (dscale < 0 || dscale > 18)
+				return false;
+
+			yaap::core::NumericWideInt cw{};
+			if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed_vl), dscale, &cw) ||
+				!yaap::core::DecimalFitsBank128(cw))
+				return false;
+			if (cw < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+			out.decimal_scale = static_cast<int8_t>(dscale);
+			out.wide_val = cw;
+			return true;
+		}
+		case INTERVALOID:
+		{
+			static_assert(sizeof(Interval) == 16);
+			Interval zero_iv{};
+			if (DatumGetBool(DirectFunctionCall2(
+					interval_lt, c->constvalue, IntervalPGetDatum(&zero_iv))))
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INTERVAL;
+			std::memcpy(out.interval_bytes, DatumGetIntervalP(c->constvalue), 16);
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
 }  // namespace
 
 namespace binder_detail {
@@ -1316,6 +1465,8 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 		yaap::WindowFrameBound frame_end = yaap::WindowFrameBound::CURRENT_ROW;
 		int64_t start_offset = 0;
 		int64_t end_offset = 0;
+		yaap::WindowRangeOffset start_range_offset{};
+		yaap::WindowRangeOffset end_range_offset{};
 
 		if (!(fopts & FRAMEOPTION_NONDEFAULT))
 		{
@@ -1331,7 +1482,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_START_OFFSET_PRECEDING)
 			{
 				frame_start = yaap::WindowFrameBound::OFFSET_PRECEDING;
-				if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->startOffset, start_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE start offset");
+					start_offset = start_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame start offset");
 			}
 			else if (fopts & FRAMEOPTION_START_CURRENT_ROW)
@@ -1339,7 +1496,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_START_OFFSET_FOLLOWING)
 			{
 				frame_start = yaap::WindowFrameBound::OFFSET_FOLLOWING;
-				if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->startOffset, start_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE start offset");
+					start_offset = start_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame start offset");
 			}
 
@@ -1348,7 +1511,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_END_OFFSET_PRECEDING)
 			{
 				frame_end = yaap::WindowFrameBound::OFFSET_PRECEDING;
-				if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->endOffset, end_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE end offset");
+					end_offset = end_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame end offset");
 			}
 			else if (fopts & FRAMEOPTION_END_CURRENT_ROW)
@@ -1356,7 +1525,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_END_OFFSET_FOLLOWING)
 			{
 				frame_end = yaap::WindowFrameBound::OFFSET_FOLLOWING;
-				if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->endOffset, end_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE end offset");
+					end_offset = end_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame end offset");
 			}
 		}
@@ -1420,6 +1595,8 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.frame_end = frame_end;
 			wnode.start_offset = start_offset;
 			wnode.end_offset = end_offset;
+			wnode.start_range_offset = start_range_offset;
+			wnode.end_range_offset = end_range_offset;
 			ListCell *alc;
 			foreach(alc, window_func->args)
 			{

@@ -16,6 +16,7 @@ extern "C" {
 
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
@@ -800,6 +801,195 @@ WindowDecimal128(NumericWideInt v)
 	return v;
 }
 
+static inline bool
+InRangeInt64(int64_t val,
+             const yaap::core::WindowRangeOffset &off,
+             int64_t base,
+             bool sub,
+             bool less) noexcept
+{
+	const NumericWideInt v = WideIntFromInt64(val);
+	const NumericWideInt b = WideIntFromInt64(base);
+	const NumericWideInt o = WideIntFromInt64(off.i64_val);
+	const NumericWideInt bound = sub ? (b - o) : (b + o);
+	return less ? (v <= bound) : (v >= bound);
+}
+
+static inline bool
+InRangeFloat64(double val,
+               const yaap::core::WindowRangeOffset &off,
+               double base,
+               bool sub,
+               bool less) noexcept
+{
+	if (std::isnan(val))
+		return std::isnan(base) ? true : !less;
+	if (std::isnan(base))
+		return less;
+	const double offset = (off.kind == yaap::core::WindowRangeOffsetKind::FLOAT64)
+		? off.f64_val
+		: static_cast<double>(off.i64_val);
+	if (std::isinf(offset) && std::isinf(base) && (sub ? base > 0.0 : base < 0.0))
+		return true;
+	const double bound = sub ? (base - offset) : (base + offset);
+	return less ? (val <= bound) : (val >= bound);
+}
+
+static inline bool
+InRangeDecimal(NumericWideInt val,
+               int8_t val_scale,
+               const yaap::core::WindowRangeOffset &off,
+               NumericWideInt base,
+               bool sub,
+               bool less) noexcept
+{
+	const auto v_cls = yaap::core::DecimalClassify(val);
+	const auto b_cls = yaap::core::DecimalClassify(base);
+	if (v_cls == yaap::core::DecimalSpecial::kNaN)
+		return (b_cls == yaap::core::DecimalSpecial::kNaN) ? true : !less;
+	if (b_cls == yaap::core::DecimalSpecial::kNaN)
+		return less;
+
+	if (off.inf_sign > 0)
+	{
+		if (sub ? (b_cls == yaap::core::DecimalSpecial::kPosInf)
+		        : (b_cls == yaap::core::DecimalSpecial::kNegInf))
+			return true;
+		if (sub)
+			return less ? (v_cls == yaap::core::DecimalSpecial::kNegInf) : true;
+		return less ? true : (v_cls == yaap::core::DecimalSpecial::kPosInf);
+	}
+
+	if (v_cls != yaap::core::DecimalSpecial::kNone ||
+	    b_cls != yaap::core::DecimalSpecial::kNone)
+	{
+		return less ? (val <= base) : (val >= base);
+	}
+
+	const bool le_cmp = (val <= base);
+	const bool ge_cmp = (val >= base);
+	if (sub)
+	{
+		if (!less && ge_cmp)
+			return true;
+		if (less && !le_cmp)
+			return false;
+	}
+	else
+	{
+		if (less && le_cmp)
+			return true;
+		if (!less && !ge_cmp)
+			return false;
+	}
+
+	const NumericWideInt off_wide = (off.kind == yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE)
+		? off.wide_val
+		: WideIntFromInt64(off.i64_val);
+	const int off_scale = (off.kind == yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE)
+		? static_cast<int>(off.decimal_scale)
+		: 0;
+	const bool want_diff_le = (sub != less);
+
+#if defined(__SIZEOF_INT128__)
+	const __uint128_t diff = le_cmp
+		? (static_cast<__uint128_t>(base) - static_cast<__uint128_t>(val))
+		: (static_cast<__uint128_t>(val) - static_cast<__uint128_t>(base));
+	__uint128_t u_off = static_cast<__uint128_t>(off_wide);
+	const int vs = static_cast<int>(val_scale);
+	if (off_scale == vs)
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	if (off_scale < vs)
+	{
+		const int steps = vs - off_scale;
+		const __uint128_t max_u128 = ~static_cast<__uint128_t>(0);
+		for (int s = 0; s < steps; ++s)
+		{
+			if (u_off > max_u128 / 10u)
+				return want_diff_le;
+			u_off *= 10u;
+		}
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	}
+	const int steps = off_scale - vs;
+	__uint128_t pow10 = 1;
+	for (int s = 0; s < steps; ++s)
+	{
+		if (pow10 > (~static_cast<__uint128_t>(0)) / 10u)
+			return want_diff_le ? (diff == 0) : false;
+		pow10 *= 10u;
+	}
+	const __uint128_t q = u_off / pow10;
+	const __uint128_t r = u_off % pow10;
+	if (r == 0)
+		return want_diff_le ? (diff <= q) : (diff >= q);
+	return want_diff_le ? (diff <= q) : (diff > q);
+#else
+	const NumericWideInt diff = le_cmp ? (base - val) : (val - base);
+	NumericWideInt u_off = off_wide;
+	const int vs = static_cast<int>(val_scale);
+	if (off_scale == vs)
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	if (off_scale < vs)
+	{
+		for (int s = 0; s < vs - off_scale; ++s)
+			u_off *= WideIntFromInt64(10);
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	}
+	return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+#endif
+}
+
+static inline bool
+WindowRowInRange(const TupleDataLayout *layout,
+                 const WindowFuncDesc &wf,
+                 uint16_t ord_col_idx,
+                 const WindowRowPtr &val_row,
+                 const WindowRowPtr &base_row,
+                 const yaap::core::WindowRangeOffset &off,
+                 bool sub,
+                 bool less)
+{
+	bool val_null = false;
+	bool base_null = false;
+	switch (off.kind)
+	{
+		case yaap::core::WindowRangeOffsetKind::INT64:
+		{
+			if (wf.order_key_is_decimal != 0)
+			{
+				const NumericWideInt v = ReadRowAsWideInt(layout, ord_col_idx, val_row, val_null);
+				const NumericWideInt b = ReadRowAsWideInt(layout, ord_col_idx, base_row, base_null);
+				return InRangeDecimal(v, wf.order_key_scale, off, b, sub, less);
+			}
+			const int64_t v = ReadRowAsInt64(layout, ord_col_idx, val_row, val_null);
+			const int64_t b = ReadRowAsInt64(layout, ord_col_idx, base_row, base_null);
+			return InRangeInt64(v, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE:
+		{
+			const NumericWideInt v = ReadRowAsWideInt(layout, ord_col_idx, val_row, val_null);
+			const NumericWideInt b = ReadRowAsWideInt(layout, ord_col_idx, base_row, base_null);
+			return InRangeDecimal(v, wf.order_key_scale, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::FLOAT64:
+		{
+			const double v = ReadRowAsDouble(layout, ord_col_idx, val_row, val_null);
+			const double b = ReadRowAsDouble(layout, ord_col_idx, base_row, base_null);
+			return InRangeFloat64(v, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::INTERVAL:
+		{
+			const int64_t v = ReadRowAsInt64(layout, ord_col_idx, val_row, val_null);
+			const int64_t b = ReadRowAsInt64(layout, ord_col_idx, base_row, base_null);
+			return yaap::postgres::PgEdgeCodec::WindowKeyInRangeInterval(
+				wf.order_key_type_oid, v, b, off.interval_bytes, sub, less);
+		}
+		default:
+			return false;
+	}
+}
+
 /* One input row of a SUM / AVG over DECIMAL: false when it was a special value
  * (kept in `special`, not in the finite accumulator). */
 inline bool
@@ -1271,6 +1461,164 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					emit_acc(k);
 				pg = pg_end;
 			}
+		}
+		return;
+	}
+
+	/* General RANGE frame (forward bounds and value/interval offsets) */
+	if (wf.frame_mode == WindowFrameModeDesc::RANGE)
+	{
+		auto copy_output_value = [&](size_t src_idx, size_t dst_idx) noexcept {
+			out.nulls[dst_idx] = out.nulls[src_idx];
+			if (is_string_out)
+				out.str_vals[dst_idx] = out.str_vals[src_idx];
+			else if (is_double_out)
+				out.double_vals[dst_idx] = out.double_vals[src_idx];
+			else if (is_numeric_out)
+				out.wide_vals[dst_idx] = out.wide_vals[src_idx];
+			else
+				out.int64_vals[dst_idx] = out.int64_vals[src_idx];
+		};
+
+		const bool has_start_off =
+			wf.frame_start == WindowFrameBoundDesc::OFFSET_PRECEDING ||
+			wf.frame_start == WindowFrameBoundDesc::OFFSET_FOLLOWING;
+		const bool has_end_off =
+			wf.frame_end == WindowFrameBoundDesc::OFFSET_PRECEDING ||
+			wf.frame_end == WindowFrameBoundDesc::OFFSET_FOLLOWING;
+
+		if (n_order_keys == 0)
+		{
+			eval_range(run_start, run_end - 1, run_start);
+			for (size_t i = run_start + 1; i < run_end; ++i)
+				copy_output_value(run_start, i);
+			return;
+		}
+
+		if (!has_start_off && !has_end_off)
+		{
+			size_t pg = run_start;
+			while (pg < run_end)
+			{
+				size_t pg_end = pg + 1;
+				while (pg_end < run_end &&
+				       SameOrderKeys(layout, order_keys, n_order_keys, rows[pg], rows[pg_end]))
+					++pg_end;
+				size_t s = run_start;
+				switch (wf.frame_start)
+				{
+					case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: s = run_start; break;
+					case WindowFrameBoundDesc::CURRENT_ROW:         s = pg; break;
+					case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: s = run_end - 1; break;
+					default:                                        s = run_start; break;
+				}
+				size_t e = run_end - 1;
+				switch (wf.frame_end)
+				{
+					case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: e = run_start; break;
+					case WindowFrameBoundDesc::CURRENT_ROW:         e = pg_end - 1; break;
+					case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: e = run_end - 1; break;
+					default:                                        e = run_end - 1; break;
+				}
+				if (s > e)
+					eval_range(run_end, run_start, pg);
+				else
+					eval_range(s, e, pg);
+				for (size_t k = pg + 1; k < pg_end; ++k)
+					copy_output_value(pg, k);
+				pg = pg_end;
+			}
+			return;
+		}
+
+		/* Single ORDER BY key with value/interval OFFSET_PRECEDING/OFFSET_FOLLOWING. */
+		const uint16_t ord_col_idx = order_keys[0].col_idx;
+		const bool asc = order_keys[0].asc;
+		const bool start_sub = (wf.frame_start == WindowFrameBoundDesc::OFFSET_PRECEDING) ? asc : !asc;
+		const bool start_less = !asc;
+		const bool end_sub = (wf.frame_end == WindowFrameBoundDesc::OFFSET_PRECEDING) ? asc : !asc;
+		const bool end_less = asc;
+
+		size_t nn_start = run_start;
+		while (nn_start < run_end && TupleDataLayoutColumnIsNull(layout, rows[nn_start].row, ord_col_idx))
+			++nn_start;
+		size_t nn_end = nn_start;
+		while (nn_end < run_end && !TupleDataLayoutColumnIsNull(layout, rows[nn_end].row, ord_col_idx))
+			++nn_end;
+
+		if (nn_start > run_start)
+		{
+			const size_t e_excl = (wf.frame_end == WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
+				? run_end
+				: nn_start;
+			eval_range(run_start, e_excl - 1, run_start);
+			for (size_t i = run_start + 1; i < nn_start; ++i)
+				copy_output_value(run_start, i);
+		}
+
+		size_t lo = nn_start;
+		size_t hi = nn_start;
+		for (size_t i = nn_start; i < nn_end; ++i)
+		{
+			if (i > nn_start && SameOrderKeys(layout, order_keys, 1, rows[i - 1], rows[i]))
+			{
+				copy_output_value(i - 1, i);
+				continue;
+			}
+			size_t s = run_start;
+			if (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
+			{
+				s = run_start;
+			}
+			else if (wf.frame_start == WindowFrameBoundDesc::CURRENT_ROW)
+			{
+				s = i;
+			}
+			else
+			{
+				while (lo < nn_end &&
+				       !WindowRowInRange(layout, wf, ord_col_idx, rows[lo], rows[i],
+				                         wf.start_range_offset, start_sub, start_less))
+					++lo;
+				s = lo;
+			}
+
+			size_t e_excl = run_end;
+			if (wf.frame_end == WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
+			{
+				e_excl = run_end;
+			}
+			else if (wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
+			{
+				if (hi <= i)
+					hi = i + 1;
+				while (hi < nn_end && SameOrderKeys(layout, order_keys, 1, rows[hi], rows[i]))
+					++hi;
+				e_excl = hi;
+			}
+			else
+			{
+				while (hi < nn_end &&
+				       WindowRowInRange(layout, wf, ord_col_idx, rows[hi], rows[i],
+				                        wf.end_range_offset, end_sub, end_less))
+					++hi;
+				e_excl = hi;
+			}
+
+			if (s < e_excl)
+				eval_range(s, e_excl - 1, i);
+			else
+				eval_range(run_end, run_start, i);
+		}
+
+		if (nn_end < run_end)
+		{
+			const size_t s = (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
+				? run_start
+				: nn_end;
+			eval_range(s, run_end - 1, nn_end);
+			for (size_t i = nn_end + 1; i < run_end; ++i)
+				copy_output_value(nn_end, i);
 		}
 		return;
 	}

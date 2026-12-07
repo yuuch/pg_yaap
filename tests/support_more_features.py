@@ -602,6 +602,155 @@ def test_item07():
     )
 
 
+def test_item08():
+    # Forward RANGE frames without offset: CURRENT ROW .. UNBOUNDED FOLLOWING with ORDER BY (ASC/DESC, ties, NULLs)
+    assert_parity(
+        'item08_range_current_to_unbounded_following',
+        'SELECT id, grp, val, '
+        'SUM(val) OVER (ORDER BY val ASC NULLS FIRST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_asc_nf, '
+        'COUNT(val) OVER (ORDER BY val DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS c_desc_nl, '
+        'SUM(val) OVER (PARTITION BY grp ORDER BY val RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_part, '
+        'SUM(val) FILTER (WHERE id <> 2) OVER (ORDER BY val RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_filt '
+        'FROM t_base ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # Integral RANGE offsets (ASC/DESC, NULLS FIRST/LAST, empty offset slices, PRECEDING..PRECEDING, FOLLOWING..FOLLOWING)
+    assert_parity(
+        'item08_range_integral_offsets_asc_desc_nulls',
+        'SELECT id, grp, v, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN 10 PRECEDING AND 5 FOLLOWING) AS s_asc_nf, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS LAST RANGE BETWEEN 10 PRECEDING AND 5 FOLLOWING) AS s_asc_nl, '
+        'SUM(v) OVER (ORDER BY v DESC NULLS FIRST RANGE BETWEEN 10 PRECEDING AND 5 FOLLOWING) AS s_desc_nf, '
+        'COUNT(*) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN 10 PRECEDING AND 5 PRECEDING) AS c_prec_prec, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS LAST RANGE BETWEEN 5 FOLLOWING AND 10 FOLLOWING) AS s_foll_foll, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 5 FOLLOWING) AS s_unb_foll, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS LAST RANGE BETWEEN 5 PRECEDING AND UNBOUNDED FOLLOWING) AS s_prec_unb '
+        'FROM (VALUES '
+        '(1, 1, 10), (2, 1, 14), (3, 1, 14), (4, 1, 22), (5, 1, 35), (6, 1, NULL), (7, 1, NULL)) t(id, grp, v) '
+        'ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item08_range_following_following_with_leading_nulls',
+        'SELECT id, v, '
+        'SUM(v) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN 5 FOLLOWING AND 10 FOLLOWING) AS s1, '
+        'COUNT(*) OVER (ORDER BY v DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND UNBOUNDED FOLLOWING) AS c2 '
+        'FROM (VALUES (1, NULL::bigint), (2, 100::bigint), (3, 106::bigint), (4, 112::bigint)) t(id, v) ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # DECIMAL (64-bit & 128-bit, mixed offset scale, NaN, +/-Infinity, +Infinity offset)
+    assert_numeric_parity(
+        'item08_range_decimal_scales_and_specials',
+        "SELECT id, k, "
+        "SUM(amt) OVER (ORDER BY k ASC NULLS LAST RANGE BETWEEN 5.25 PRECEDING AND 2.500 FOLLOWING) AS s_fin_asc, "
+        "COUNT(*) OVER (ORDER BY k DESC NULLS FIRST RANGE BETWEEN 5 PRECEDING AND 2.5 FOLLOWING) AS c_desc, "
+        "SUM(amt) OVER (ORDER BY k ASC NULLS LAST RANGE BETWEEN 'Infinity'::numeric PRECEDING AND 'Infinity'::numeric FOLLOWING) AS s_inf_off, "
+        "SUM(amt) OVER (ORDER BY k ASC NULLS LAST RANGE BETWEEN 0.0005 PRECEDING AND 0.0005 FOLLOWING) AS s_subscale "
+        "FROM (VALUES "
+        "(1, '-Infinity'::numeric, 1.00::numeric), "
+        "(2, 10.00::numeric, 2.00::numeric), "
+        "(3, 10.0004::numeric, 3.00::numeric), "
+        "(4, 15.25::numeric, 4.00::numeric), "
+        "(5, 'Infinity'::numeric, 5.00::numeric), "
+        "(6, 'NaN'::numeric, 6.00::numeric), "
+        "(7, 'NaN'::numeric, 7.00::numeric), "
+        "(8, NULL::numeric, 8.00::numeric)) t(id, k, amt) ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_numeric_parity(
+        'item08_range_decimal_wide128_precise_diff',
+        'SELECT id, '
+        'COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 0.12345 PRECEDING AND 0.12345 FOLLOWING) '
+        'FROM (VALUES '
+        '(1, 1000000000000000000000.00::numeric(30,2)), '
+        '(2, 1000000000000000000000.12::numeric(30,2)), '
+        '(3, 1000000000000000000000.13::numeric(30,2))) t(id, k) ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # FLOAT4 / FLOAT8 with NaN, +/-Infinity, -0.0/+0.0, and +Infinity offset
+    assert_parity(
+        'item08_range_float_specials_and_inf_offset',
+        "SELECT id, "
+        "SUM(v) OVER (ORDER BY x ASC NULLS FIRST RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) AS s_f8, "
+        "COUNT(*) OVER (ORDER BY x DESC NULLS LAST RANGE BETWEEN 'Infinity'::float8 PRECEDING AND 'Infinity'::float8 FOLLOWING) AS c_inf_off, "
+        "SUM(v) OVER (ORDER BY x4 ASC RANGE BETWEEN 0.5::float8 PRECEDING AND 0.5::float8 FOLLOWING) AS s_f4 "
+        "FROM (VALUES "
+        "(1, '-Infinity'::float8, -1.0::real, 10), "
+        "(2, -0.0::float8, 0.0::real, 20), "
+        "(3, 0.0::float8, 0.5::real, 30), "
+        "(4, 1.5::float8, 1.0::real, 40), "
+        "(5, 'Infinity'::float8, 'NaN'::real, 50), "
+        "(6, 'NaN'::float8, 'NaN'::real, 60), "
+        "(7, NULL::float8, NULL::real, 70)) t(id, x, x4, v) ORDER BY id;",
+        expect_yaap=True,
+    )
+
+    # DATE, TIMESTAMP, TIMESTAMPTZ (across US DST transition!), and TIME with INTERVAL offsets
+    assert_parity(
+        'item08_range_date_timestamp_timestamptz_dst_time',
+        "SELECT id, "
+        "SUM(v) OVER (ORDER BY dt ASC RANGE BETWEEN INTERVAL '2 days' PRECEDING AND INTERVAL '1 day' FOLLOWING) AS s_dt, "
+        "COUNT(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND INTERVAL '90 minutes' FOLLOWING) AS c_ts, "
+        "SUM(v) OVER (ORDER BY tstz ASC RANGE BETWEEN INTERVAL '90 minutes' PRECEDING AND INTERVAL '90 minutes' FOLLOWING) AS s_tstz_dst, "
+        "MIN(v) FILTER (WHERE id <> 3) OVER (ORDER BY tm DESC RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND INTERVAL '30 minutes' FOLLOWING) AS m_tm "
+        "FROM (VALUES "
+        "(1, DATE '2026-03-07', TIMESTAMP '2026-03-08 01:00:00', TIMESTAMPTZ '2026-03-08 01:30:00-05', TIME '08:00:00', 10), "
+        "(2, DATE '2026-03-08', TIMESTAMP '2026-03-08 02:30:00', TIMESTAMPTZ '2026-03-08 03:30:00-04', TIME '08:20:00', 20), "
+        "(3, DATE '2026-03-10', TIMESTAMP '2026-03-08 04:00:00', TIMESTAMPTZ '2026-03-08 04:30:00-04', TIME '08:50:00', 40), "
+        "(4, NULL::date, NULL::timestamp, NULL::timestamptz, NULL::time, 80)) "
+        "t(id, dt, ts, tstz, tm, v) ORDER BY id;",
+        expect_yaap=True,
+        extra_setup="SET TIME ZONE 'America/New_York';\n",
+    )
+
+    # Negative / NULL / NaN RANGE offsets preserve PostgreSQL errors (fall back cleanly to PG)
+    assert_error(
+        'item08_negative_range_offset_error',
+        'SELECT SUM(val) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t_base;',
+        'invalid preceding or following size',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item08_negative_interval_range_offset_error',
+        "SELECT SUM(val) OVER (ORDER BY dt RANGE BETWEEN INTERVAL '-1 day' PRECEDING AND CURRENT ROW) FROM t_base;",
+        'invalid preceding or following size',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item08_nan_numeric_range_offset_error',
+        "SELECT SUM(val) OVER (ORDER BY num10_2 RANGE BETWEEN 'NaN'::numeric PRECEDING AND CURRENT ROW) FROM t_base;",
+        'invalid preceding or following size',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item08_null_range_offset_error',
+        'SELECT SUM(val) OVER (ORDER BY id RANGE BETWEEN NULL::int PRECEDING AND CURRENT ROW) FROM t_base;',
+        'must not be null',
+        expect_yaap=False,
+    )
+    assert_error(
+        'item08_nan_range_offset_error',
+        "SELECT SUM(val) OVER (ORDER BY flt RANGE BETWEEN 'NaN'::float8 PRECEDING AND CURRENT ROW) FROM t_base;",
+        'invalid preceding or following size',
+        expect_yaap=False,
+    )
+    # Non-constant variable in RANGE raises PG error; volatile expr offset falls back cleanly to PG
+    assert_error(
+        'item08_var_in_range_offset_pg_error',
+        'SELECT id, SUM(val) OVER (ORDER BY id RANGE BETWEEN grp PRECEDING AND grp FOLLOWING) FROM t_base ORDER BY id;',
+        'must not contain variables',
+        expect_yaap=None,
+    )
+    assert_parity(
+        'item08_volatile_range_offset_fallback',
+        'SELECT id, SUM(val) OVER (ORDER BY id RANGE BETWEEN (random() * 0)::int + 2 PRECEDING AND CURRENT ROW) FROM t_base ORDER BY id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -612,6 +761,7 @@ def main():
         test_item05()
         test_item06()
         test_item07()
+        test_item08()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "expression/expression.hpp"
+#include "types/decimal.hpp"
+#include "types/window_range_offset.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -204,6 +206,9 @@ enum class WindowFunctionKind : uint8_t {
 	LAST_VALUE,
 };
 
+using core::WindowRangeOffset;
+using core::WindowRangeOffsetKind;
+
 struct WindowExprNode {
 	std::string function_name;
 	WindowFunctionKind kind = WindowFunctionKind::UNKNOWN;
@@ -218,6 +223,8 @@ struct WindowExprNode {
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
 	int64_t start_offset = 0;
 	int64_t end_offset = 0;
+	WindowRangeOffset start_range_offset{};
+	WindowRangeOffset end_range_offset{};
 };
 
 class LogicalWindow : public LogicalOperator {

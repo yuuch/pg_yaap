@@ -147,6 +147,13 @@ public:
 									uint32_t blen,
 									Oid collation_oid);
 
+	static bool WindowKeyInRangeInterval(Oid key_type_oid,
+										 int64_t val,
+										 int64_t base,
+										 const uint8_t interval_bytes[16],
+										 bool sub,
+										 bool less);
+
 	static bool ConvertTextToDatum(const char *cstr,
 								   const yaap::core::LogicalType &target_type,
 								   int32 typmod,

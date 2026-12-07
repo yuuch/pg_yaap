@@ -183,6 +183,8 @@ struct PhysicalWindowExpr {
     WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
     int64_t start_offset = 0;
     int64_t end_offset = 0;
+    WindowRangeOffset start_range_offset{};
+    WindowRangeOffset end_range_offset{};
 };
 
 class PhysicalWindow : public PhysicalOperator {

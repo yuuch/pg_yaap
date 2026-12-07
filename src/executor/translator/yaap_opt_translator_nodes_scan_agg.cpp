@@ -2518,6 +2518,17 @@ TranslateWindowNode(const PhysicalWindow &window,
 		desc.default_col_idx = UINT16_MAX;
 		desc.filter_col_idx = UINT16_MAX;
 		desc.lag_offset = 1;
+		if (!order_key_descs.empty() && order_key_descs[0].col_idx < effective_schema.size())
+		{
+			const ColumnSchema &ok_cs = effective_schema[order_key_descs[0].col_idx];
+			Oid resolved_oid = yaap::postgres::PgEdgeCodec::PgTypeOidForLogicalType(ok_cs.logical_type);
+			if (!OidIsValid(resolved_oid))
+				resolved_oid = ok_cs.type_oid;
+			desc.order_key_type_oid = resolved_oid;
+			desc.order_key_is_decimal = pg_yaap::pipeline::ColumnSchemaIsDecimal(ok_cs) ? 1 : 0;
+			if (desc.order_key_is_decimal != 0)
+				(void) ColumnNumericScale(ok_cs, desc.order_key_scale);
+		}
 		if (w < window.window_exprs.size())
 		{
 			const auto &we = window.window_exprs[w];
@@ -2526,6 +2537,8 @@ TranslateWindowNode(const PhysicalWindow &window,
 			desc.frame_end = static_cast<pg_yaap::pipeline::WindowFrameBoundDesc>(we.frame_end);
 			desc.start_offset = we.start_offset;
 			desc.end_offset = we.end_offset;
+			desc.start_range_offset = we.start_range_offset;
+			desc.end_range_offset = we.end_range_offset;
 
 			if (kind == pg_yaap::pipeline::WindowFuncKind::LAG ||
 				kind == pg_yaap::pipeline::WindowFuncKind::LEAD)

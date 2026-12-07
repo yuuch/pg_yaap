@@ -351,7 +351,7 @@ def main():
     parity('huge dividend / constant with one decimal',
            f"select id, v6 / 7.0, v6 / 3.0, v6 / 9.5, v6 / -2.0, v6 % 7.0 from {dv} order by id")
     parity('huge dividend / large divisor', f"select id, v5 / w5, v5 % w5, w5 / v5, -v5 / w5 from {dv} order by id")
-    error_parity('wide Infinity / 0', "select 'Infinity'::numeric(38,10) / 0")
+    error_parity('wide Infinity / 0', f"select ('Infinity'::numeric + n38_10) / 0 from {s} where id = 2")
 
     # ---------------------------------------------------------- both banks
     parity('n10 (numeric(10,2) with NaN)', f"select id, n10, n10 + 1, -n10, abs(n10), n10 * 3, n10 = 'NaN', "

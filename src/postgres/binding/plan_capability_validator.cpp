@@ -790,19 +790,50 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
 					(we.kind == yaap::WindowFunctionKind::SUM ||
 					 we.kind == yaap::WindowFunctionKind::COUNT ||
+					 we.kind == yaap::WindowFunctionKind::COUNT_STAR ||
 					 we.kind == yaap::WindowFunctionKind::AVG ||
 					 we.kind == yaap::WindowFunctionKind::MIN ||
 					 we.kind == yaap::WindowFunctionKind::MAX))
 				{
-					const bool supported_range =
-						(we.frame_start == yaap::WindowFrameBound::UNBOUNDED_PRECEDING &&
-						 (we.frame_end == yaap::WindowFrameBound::UNBOUNDED_FOLLOWING ||
-						  we.frame_end == yaap::WindowFrameBound::CURRENT_ROW)) ||
-						(w.orders.empty() &&
-						 we.frame_start == yaap::WindowFrameBound::CURRENT_ROW &&
-						 we.frame_end == yaap::WindowFrameBound::UNBOUNDED_FOLLOWING);
-					if (!supported_range)
-						return Reject("RANGE window frame bounds other than UNBOUNDED PRECEDING .. CURRENT ROW/UNBOUNDED FOLLOWING are not supported");
+					const bool has_start_off =
+						we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+					const bool has_end_off =
+						we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+					if (has_start_off || has_end_off)
+					{
+						if (w.orders.size() != 1 || w.orders[0] == nullptr)
+							return Reject("RANGE frame with offset requires single ORDER BY expression");
+						const LogicalTypeId kid = w.orders[0]->return_type.id;
+						auto valid_range_offset = [&](const yaap::WindowRangeOffset &off) -> bool {
+							if (off.is_null || off.is_negative || off.is_nan)
+								return false;
+							switch (kid)
+							{
+								case LogicalTypeId::SMALLINT:
+								case LogicalTypeId::INTEGER:
+								case LogicalTypeId::BIGINT:
+									return off.kind == yaap::WindowRangeOffsetKind::INT64;
+								case LogicalTypeId::DECIMAL:
+									return off.kind == yaap::WindowRangeOffsetKind::DECIMAL_WIDE ||
+										   off.kind == yaap::WindowRangeOffsetKind::INT64;
+								case LogicalTypeId::REAL:
+								case LogicalTypeId::DOUBLE:
+									return off.kind == yaap::WindowRangeOffsetKind::FLOAT64;
+								case LogicalTypeId::DATE:
+								case LogicalTypeId::TIMESTAMP:
+								case LogicalTypeId::TIMESTAMPTZ:
+								case LogicalTypeId::TIME:
+									return off.kind == yaap::WindowRangeOffsetKind::INTERVAL;
+								default:
+									return false;
+							}
+						};
+						if ((has_start_off && !valid_range_offset(we.start_range_offset)) ||
+							(has_end_off && !valid_range_offset(we.end_range_offset)))
+							return Reject("unsupported RANGE window offset type or value");
+					}
 				}
 				for (const yaap::Expression *a : we.args)
 				{
