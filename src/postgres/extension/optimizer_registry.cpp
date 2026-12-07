@@ -18,6 +18,7 @@ extern "C" {
 #include <unordered_map>
 
 #include "postgres/binding/optimizer_plan_bundle.hpp"
+#include "postgres/binding/partition_pruner.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
@@ -124,6 +125,31 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		bundle->physical_plan = std::move(physical_plan);
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
+
+		{
+			auto prune_tree = [&](auto &self, yaap::PhysicalOperator *op) -> void {
+				if (op == nullptr)
+					return;
+				if (op->type == yaap::PhysicalOperatorType::TABLE_SCAN)
+				{
+					auto &scan = static_cast<yaap::PhysicalTableScan &>(*op);
+					if (scan.is_partitioned)
+					{
+						scan.partitions = yaap::postgres::PrunePartitionedTableScan(
+							scan.relid,
+							scan.filters,
+							scan.table_index,
+							bundle->type_registry,
+							scan.partitions,
+							/*resolve_runtime_leaves=*/false);
+					}
+				}
+				for (auto &ch : op->children)
+					self(self, ch.get());
+			};
+			prune_tree(prune_tree, bundle->physical_plan.get());
+		}
+
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
 		if (binder.UsesTempTable())
 			bundle->requires_leader_only = true;

@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import socket
 import struct
 from decimal import Decimal
@@ -1448,6 +1449,397 @@ SELECT id, val, v_dbl FROM t_tmp ORDER BY id;
     print('[PASS] item12_temp_table_mvcc_tx_visibility', flush=True)
 
 
+def test_item13():
+    def check_explain_parts(name, query, expected_parts, workers_list=(1, 4)):
+        for workers in workers_list:
+            exp = checked_sql(
+                setup_prefix(workers=workers, enabled=True) + f'EXPLAIN (COSTS OFF) {query}'
+            )
+            if 'Planner: YAAP optimizer' not in exp:
+                raise AssertionError(f'{name} (workers={workers}) fell back to PG:\n{exp}\nSQL:\n{query}')
+            if not re.search(rf'\bparts={expected_parts}\b', exp):
+                raise AssertionError(
+                    f'{name} (workers={workers}) expected parts={expected_parts} in EXPLAIN:\n{exp}\nSQL:\n{query}'
+                )
+
+    # 1. RANGE partitioned table (MINVALUE/MAXVALUE, gap [20, 30), DEFAULT, NULL, >1000 rows for parallel & adaptive paths)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_range (
+    id int,
+    k int,
+    val numeric(10, 2),
+    tag text
+) PARTITION BY RANGE (k);
+
+CREATE TABLE {SCHEMA}.t_part_range_low PARTITION OF {SCHEMA}.t_part_range
+    FOR VALUES FROM (MINVALUE) TO (10);
+CREATE TABLE {SCHEMA}.t_part_range_mid PARTITION OF {SCHEMA}.t_part_range
+    FOR VALUES FROM (10) TO (20);
+CREATE TABLE {SCHEMA}.t_part_range_hi PARTITION OF {SCHEMA}.t_part_range
+    FOR VALUES FROM (30) TO (MAXVALUE);
+CREATE TABLE {SCHEMA}.t_part_range_def PARTITION OF {SCHEMA}.t_part_range
+    DEFAULT;
+
+INSERT INTO {SCHEMA}.t_part_range VALUES
+    (1, -100, 1.50, 'low_min'),
+    (2, 9, 2.50, 'low_edge'),
+    (3, 10, 3.50, 'mid_lo'),
+    (4, 19, 4.50, 'mid_hi'),
+    (5, 20, 5.50, 'def_gap_lo'),
+    (6, 25, 6.50, 'def_gap_mid'),
+    (7, 29, 7.50, 'def_gap_hi'),
+    (8, NULL, 8.50, 'def_null'),
+    (9, 30, 9.50, 'hi_lo'),
+    (10, 500, 10.50, 'hi_big');
+
+INSERT INTO {SCHEMA}.t_part_range
+SELECT 100 + g, 10 + (g % 10), (g % 97)::numeric(10, 2), 'm_' || (g % 7)
+FROM generate_series(1, 700) g;
+
+INSERT INTO {SCHEMA}.t_part_range
+SELECT 1000 + g, 30 + (g % 50), (g % 83)::numeric(10, 2), 'h_' || (g % 5)
+FROM generate_series(1, 700) g;
+
+CREATE TABLE {SCHEMA}.t_part_dim (
+    k int,
+    dlabel text
+);
+INSERT INTO {SCHEMA}.t_part_dim VALUES
+    (-100, 'd_neg'), (10, 'd_10'), (25, 'd_25'), (30, 'd_30'), (45, 'd_45'), (NULL, 'd_null');
+""")
+
+    assert_parity(
+        'item13_range_full_scan',
+        'SELECT id, k, val, tag FROM t_part_range ORDER BY id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_range_high_sel_filter_adaptive',
+        'SELECT k, COUNT(*), SUM(val) FROM t_part_range WHERE id >= 100 GROUP BY k ORDER BY k NULLS LAST;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_range_boundary_pruning_eq',
+        'SELECT id, k, tag FROM t_part_range WHERE k = 10 ORDER BY id LIMIT 10;',
+        expect_yaap=True,
+    )
+    check_explain_parts('item13_range_prune_eq_mid', 'SELECT COUNT(*) FROM t_part_range WHERE k = 10;', 1)
+    check_explain_parts('item13_range_prune_eq_hi_edge', 'SELECT COUNT(*) FROM t_part_range WHERE k = 30;', 1)
+    check_explain_parts('item13_range_prune_gap_def', 'SELECT COUNT(*) FROM t_part_range WHERE k = 25;', 1)
+    check_explain_parts('item13_range_prune_gap_edge', 'SELECT COUNT(*) FROM t_part_range WHERE k = 20;', 1)
+    check_explain_parts('item13_range_prune_is_null', 'SELECT COUNT(*) FROM t_part_range WHERE k IS NULL;', 1)
+    check_explain_parts('item13_range_prune_in_list', 'SELECT COUNT(*) FROM t_part_range WHERE k IN (5, 35);', 2)
+    check_explain_parts('item13_range_prune_contradiction', 'SELECT COUNT(*) FROM t_part_range WHERE k < 10 AND k >= 10;', 0)
+    check_explain_parts('item13_range_prune_only_parent', 'SELECT * FROM ONLY t_part_range;', 0)
+
+    for cond_name, cond in [
+        ('lt_10', 'k < 10'),
+        ('le_10', 'k <= 10'),
+        ('gt_10', 'k > 10'),
+        ('ge_10', 'k >= 10'),
+        ('lt_20', 'k < 20'),
+        ('ge_20', 'k >= 20'),
+        ('gt_29_lt_30', 'k > 29 AND k < 30'),
+        ('is_null', 'k IS NULL'),
+        ('is_not_null', 'k IS NOT NULL'),
+        ('in_mixed', 'k IN (-100, 10, 25, 30)'),
+        ('contradiction', 'k < 10 AND k >= 10'),
+        ('only_parent', 'true'),
+    ]:
+        tbl = 'ONLY t_part_range' if cond_name == 'only_parent' else 't_part_range'
+        assert_parity(
+            f'item13_range_{cond_name}',
+            f'SELECT id, k, val FROM {tbl} WHERE {cond} ORDER BY id LIMIT 25;',
+            expect_yaap=True,
+        )
+
+    assert_parity(
+        'item13_range_agg_window_limit',
+        'SELECT id, k, val, SUM(val) OVER (PARTITION BY (k / 10) ORDER BY id) AS wsum '
+        'FROM t_part_range WHERE id <= 120 ORDER BY id LIMIT 15;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item13_range_hash_join_runtime_filter',
+        'SELECT p.id, p.k, d.dlabel FROM t_part_range p JOIN t_part_dim d ON p.k = d.k '
+        'ORDER BY p.id LIMIT 30;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_range_empty_filter_zero_rows',
+        'SELECT id, k FROM t_part_range WHERE k < 10 AND k >= 10;',
+        expect_yaap=True,
+    )
+
+    # 2. LIST partitioned table (explicit NULL partition + DEFAULT partition)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_list (
+    id int,
+    tag text,
+    qty int
+) PARTITION BY LIST (tag);
+
+CREATE TABLE {SCHEMA}.t_part_list_ab PARTITION OF {SCHEMA}.t_part_list FOR VALUES IN ('a', 'b');
+CREATE TABLE {SCHEMA}.t_part_list_null PARTITION OF {SCHEMA}.t_part_list FOR VALUES IN (NULL);
+CREATE TABLE {SCHEMA}.t_part_list_def PARTITION OF {SCHEMA}.t_part_list DEFAULT;
+
+INSERT INTO {SCHEMA}.t_part_list VALUES
+    (1, 'a', 10), (2, 'b', 20), (3, 'c', 30), (4, NULL, 40), (5, 'z', 50);
+""")
+    check_explain_parts('item13_list_prune_eq_a', "SELECT id FROM t_part_list WHERE tag = 'a';", 1)
+    check_explain_parts('item13_list_prune_eq_c_def', "SELECT id FROM t_part_list WHERE tag = 'c';", 1)
+    check_explain_parts('item13_list_prune_is_null', 'SELECT id FROM t_part_list WHERE tag IS NULL;', 1)
+    check_explain_parts('item13_list_prune_is_not_null', 'SELECT id FROM t_part_list WHERE tag IS NOT NULL;', 2)
+    check_explain_parts('item13_list_prune_in_a_c', "SELECT id FROM t_part_list WHERE tag IN ('a', 'c');", 2)
+    check_explain_parts('item13_list_prune_eq_and_isnull', "SELECT id FROM t_part_list WHERE tag = 'a' AND tag IS NULL;", 0)
+    for lname, lq in [
+        ('full', 'SELECT id, tag, qty FROM t_part_list ORDER BY id;'),
+        ('eq_a', "SELECT id, tag FROM t_part_list WHERE tag = 'a' ORDER BY id;"),
+        ('eq_c', "SELECT id, tag FROM t_part_list WHERE tag = 'c' ORDER BY id;"),
+        ('is_null', 'SELECT id, tag, qty FROM t_part_list WHERE tag IS NULL ORDER BY id;'),
+        ('is_not_null', 'SELECT id, tag, qty FROM t_part_list WHERE tag IS NOT NULL ORDER BY id;'),
+        ('in_list_with_null', "SELECT id, tag FROM t_part_list WHERE tag IN ('b', 'z') OR tag IS NULL ORDER BY id;"),
+        ('contradiction', "SELECT id FROM t_part_list WHERE tag = 'a' AND tag IS NULL;"),
+    ]:
+        assert_parity(f'item13_list_{lname}', lq, expect_yaap=True)
+
+    # 3. HASH partitioned table (1-key & 2-key)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_hash1 (
+    id int,
+    v text
+) PARTITION BY HASH (id);
+CREATE TABLE {SCHEMA}.t_part_hash1_p0 PARTITION OF {SCHEMA}.t_part_hash1 FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE {SCHEMA}.t_part_hash1_p1 PARTITION OF {SCHEMA}.t_part_hash1 FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE {SCHEMA}.t_part_hash1_p2 PARTITION OF {SCHEMA}.t_part_hash1 FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE {SCHEMA}.t_part_hash1_p3 PARTITION OF {SCHEMA}.t_part_hash1 FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+INSERT INTO {SCHEMA}.t_part_hash1 SELECT g, 'h1_' || g FROM generate_series(1, 100) g;
+INSERT INTO {SCHEMA}.t_part_hash1 VALUES (NULL, 'h1_null');
+
+CREATE TABLE {SCHEMA}.t_part_hash2 (
+    a int,
+    b text,
+    v int
+) PARTITION BY HASH (a, b);
+CREATE TABLE {SCHEMA}.t_part_hash2_p0 PARTITION OF {SCHEMA}.t_part_hash2 FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE {SCHEMA}.t_part_hash2_p1 PARTITION OF {SCHEMA}.t_part_hash2 FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE {SCHEMA}.t_part_hash2_p2 PARTITION OF {SCHEMA}.t_part_hash2 FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+INSERT INTO {SCHEMA}.t_part_hash2 VALUES
+    (10, 'x', 1), (10, 'y', 2), (20, 'x', 3), (10, NULL, 4), (NULL, 'x', 5);
+""")
+    check_explain_parts('item13_hash1_prune_eq', 'SELECT v FROM t_part_hash1 WHERE id = 42;', 1)
+    check_explain_parts('item13_hash1_prune_isnull', 'SELECT v FROM t_part_hash1 WHERE id IS NULL;', 1)
+    check_explain_parts('item13_hash2_prune_eq2', "SELECT v FROM t_part_hash2 WHERE a = 10 AND b = 'x';", 1)
+    check_explain_parts('item13_hash2_prune_eq_null', 'SELECT v FROM t_part_hash2 WHERE a = 10 AND b IS NULL;', 1)
+    assert_parity('item13_hash1_full', 'SELECT id, v FROM t_part_hash1 ORDER BY id NULLS LAST;', expect_yaap=True)
+    assert_parity('item13_hash1_eq', 'SELECT id, v FROM t_part_hash1 WHERE id = 42;', expect_yaap=True)
+    assert_parity('item13_hash1_in', 'SELECT id, v FROM t_part_hash1 WHERE id IN (1, 42, 99) OR id IS NULL ORDER BY id NULLS LAST;', expect_yaap=True)
+    assert_parity('item13_hash2_eq', "SELECT a, b, v FROM t_part_hash2 WHERE a = 10 AND b = 'x';", expect_yaap=True)
+    assert_parity('item13_hash2_isnull', 'SELECT a, b, v FROM t_part_hash2 WHERE a = 10 AND b IS NULL;', expect_yaap=True)
+
+    # 4. Multi-level RANGE -> LIST sub-partitioning
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_sub (
+    id int,
+    yr int,
+    reg text,
+    amt numeric(10, 2)
+) PARTITION BY RANGE (yr);
+CREATE TABLE {SCHEMA}.t_part_sub_2024 PARTITION OF {SCHEMA}.t_part_sub
+    FOR VALUES FROM (2024) TO (2025) PARTITION BY LIST (reg);
+CREATE TABLE {SCHEMA}.t_part_sub_2024_us PARTITION OF {SCHEMA}.t_part_sub_2024 FOR VALUES IN ('us');
+CREATE TABLE {SCHEMA}.t_part_sub_2024_eu PARTITION OF {SCHEMA}.t_part_sub_2024 FOR VALUES IN ('eu');
+CREATE TABLE {SCHEMA}.t_part_sub_2024_def PARTITION OF {SCHEMA}.t_part_sub_2024 DEFAULT;
+
+CREATE TABLE {SCHEMA}.t_part_sub_2025 PARTITION OF {SCHEMA}.t_part_sub
+    FOR VALUES FROM (2025) TO (2026) PARTITION BY LIST (reg);
+CREATE TABLE {SCHEMA}.t_part_sub_2025_us PARTITION OF {SCHEMA}.t_part_sub_2025 FOR VALUES IN ('us');
+CREATE TABLE {SCHEMA}.t_part_sub_2025_eu PARTITION OF {SCHEMA}.t_part_sub_2025 FOR VALUES IN ('eu');
+CREATE TABLE {SCHEMA}.t_part_sub_2025_def PARTITION OF {SCHEMA}.t_part_sub_2025 DEFAULT;
+
+INSERT INTO {SCHEMA}.t_part_sub VALUES
+    (1, 2024, 'us', 10.10), (2, 2024, 'eu', 20.20), (3, 2024, 'jp', 30.30),
+    (4, 2025, 'us', 40.40), (5, 2025, 'eu', 50.50), (6, 2025, 'br', 60.60);
+""")
+    check_explain_parts('item13_subpart_both_levels', "SELECT id FROM t_part_sub WHERE yr = 2024 AND reg = 'eu';", 1)
+    check_explain_parts('item13_subpart_top_level', 'SELECT id FROM t_part_sub WHERE yr = 2025;', 3)
+    check_explain_parts('item13_subpart_second_level', "SELECT id FROM t_part_sub WHERE reg = 'us';", 2)
+    assert_parity('item13_subpart_full', 'SELECT id, yr, reg, amt FROM t_part_sub ORDER BY id;', expect_yaap=True)
+    assert_parity('item13_subpart_filtered', "SELECT yr, SUM(amt) FROM t_part_sub WHERE yr = 2024 AND reg = 'eu' GROUP BY yr;", expect_yaap=True)
+
+    # 5. Attached partition with dropped & reordered columns across workers & JIT modes (single-pass + two-pass + runtime filters)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_reord (
+    id int,
+    pad text,
+    val numeric(10, 2),
+    tag text
+) PARTITION BY RANGE (id);
+
+CREATE TABLE {SCHEMA}.t_part_reord_p1 PARTITION OF {SCHEMA}.t_part_reord
+    FOR VALUES FROM (0) TO (1000);
+
+CREATE TABLE {SCHEMA}.t_part_reord_p2 (
+    dropped1 bigint,
+    tag text,
+    val numeric(10, 2),
+    dropped2 int,
+    id int,
+    pad text
+);
+ALTER TABLE {SCHEMA}.t_part_reord_p2 DROP COLUMN dropped1, DROP COLUMN dropped2;
+ALTER TABLE {SCHEMA}.t_part_reord ATTACH PARTITION {SCHEMA}.t_part_reord_p2
+    FOR VALUES FROM (1000) TO (3000);
+
+INSERT INTO {SCHEMA}.t_part_reord
+SELECT g, 'p_' || g, ROUND(((g % 100)::numeric / 10), 2)::numeric(10, 2), CASE WHEN g % 3 = 0 THEN 'x' ELSE 'y' END
+FROM generate_series(1, 900) g;
+
+INSERT INTO {SCHEMA}.t_part_reord
+SELECT 1000 + g, 'q_' || g, ROUND(((g % 100)::numeric / 10), 2)::numeric(10, 2), CASE WHEN g % 4 = 0 THEN 'a' ELSE 'b' END
+FROM generate_series(1, 900) g;
+
+INSERT INTO {SCHEMA}.t_part_reord VALUES (999, NULL, 99999.99, 'edge_p1'),
+                                       (1999, NULL, -99999.99, 'edge_p2');
+
+CREATE TABLE {SCHEMA}.t_part_reord_dim (
+    id int,
+    marker text
+);
+INSERT INTO {SCHEMA}.t_part_reord_dim VALUES (10, 'd10'), (500, 'd500'), (1010, 'd1010'), (1500, 'd1500');
+""")
+    assert_parity(
+        'item13_reordered_full_scan',
+        'SELECT id, val, tag FROM t_part_reord ORDER BY id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_reordered_high_sel_single_pass',
+        'SELECT id, val, tag FROM t_part_reord WHERE id >= 100 AND id <= 1900 ORDER BY id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_reordered_selective_two_pass',
+        "SELECT id, tag, val FROM t_part_reord WHERE tag IN ('x', 'a') AND val > 5.0 ORDER BY id;",
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_reordered_runtime_filter_join',
+        'SELECT p.id, p.val, d.marker FROM t_part_reord p JOIN t_part_reord_dim d ON p.id = d.id ORDER BY p.id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+
+    # 6. Empty partitioned table (0 partitions) + partitioned table with VIRTUAL generated column (PG 18)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_part_empty (id int, v text) PARTITION BY RANGE (id);
+
+CREATE TABLE {SCHEMA}.t_part_virt (
+    id int,
+    k int,
+    v int GENERATED ALWAYS AS (id * 10 + k) VIRTUAL
+) PARTITION BY LIST (k);
+CREATE TABLE {SCHEMA}.t_part_virt_1 PARTITION OF {SCHEMA}.t_part_virt FOR VALUES IN (1);
+CREATE TABLE {SCHEMA}.t_part_virt_2 PARTITION OF {SCHEMA}.t_part_virt FOR VALUES IN (2);
+INSERT INTO {SCHEMA}.t_part_virt (id, k) VALUES (1, 1), (2, 1), (3, 2), (4, 2);
+""")
+    check_explain_parts('item13_empty_partitioned_explain', 'SELECT id, v FROM t_part_empty;', 0)
+    assert_parity('item13_empty_partitioned_scan', 'SELECT id, v FROM t_part_empty;', expect_yaap=True)
+    assert_parity(
+        'item13_virtual_col_partitioned',
+        'SELECT id, k, v FROM t_part_virt WHERE v > 15 ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # 7. PREPARE/EXECUTE generic plan dynamic pruning + ATTACH PARTITION invalidation
+    def make_dyn_sql(suffix):
+        tbl = f'{SCHEMA}.t_part_dyn_{suffix}'
+        p3 = f't_part_dyn_{suffix}_p3'
+        ddl = f"""
+CREATE TABLE {tbl} (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE {SCHEMA}.t_part_dyn_{suffix}_p1 PARTITION OF {tbl} FOR VALUES FROM (0) TO (10);
+CREATE TABLE {SCHEMA}.t_part_dyn_{suffix}_p2 PARTITION OF {tbl} FOR VALUES FROM (10) TO (20);
+CREATE TABLE {SCHEMA}.{p3} (k int, v int);
+INSERT INTO {tbl} VALUES (5, 100), (6, 200), (15, 300);
+SET plan_cache_mode = force_generic_plan;
+PREPARE q_dyn_{suffix} (int) AS SELECT COUNT(*), COALESCE(SUM(v), 0) FROM {tbl} WHERE k = $1;
+"""
+        explain_part = f"EXPLAIN (COSTS OFF) EXECUTE q_dyn_{suffix}(5);\n"
+        exec_part = f"""
+EXECUTE q_dyn_{suffix}(5);
+EXECUTE q_dyn_{suffix}(15);
+EXECUTE q_dyn_{suffix}(25);
+ALTER TABLE {tbl} ATTACH PARTITION {SCHEMA}.{p3} FOR VALUES FROM (20) TO (30);
+INSERT INTO {tbl} VALUES (25, 999);
+EXECUTE q_dyn_{suffix}(25);
+EXECUTE q_dyn_{suffix}(5);
+"""
+        return ddl, explain_part, exec_part
+
+    pg_ddl, _, pg_exec = make_dyn_sql('pg')
+    pg_dyn = checked_sql(setup_prefix(workers=1, enabled=False) + pg_ddl + pg_exec)
+    pg_lines = [r.strip('\n\x1e') for r in pg_dyn.splitlines() if r.strip('\n\x1e')]
+    for workers in (1, 4):
+        y_ddl, y_exp, y_exec = make_dyn_sql(f'yaap_w{workers}')
+        yaap_exp = checked_sql(setup_prefix(workers=workers, enabled=True) + y_ddl + y_exp)
+        if 'Planner: YAAP optimizer' not in yaap_exp:
+            raise AssertionError(f'item13_dyn_prune_generic_plan (workers={workers}) fell back to PG:\n{yaap_exp}')
+        yaap_dyn = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + "SET plan_cache_mode = force_generic_plan;\n"
+            + f"PREPARE q_dyn_y2_{workers} (int) AS SELECT COUNT(*), COALESCE(SUM(v), 0) FROM {SCHEMA}.t_part_dyn_yaap_w{workers} WHERE k = $1;\n"
+            + y_exec.replace(f'q_dyn_yaap_w{workers}', f'q_dyn_y2_{workers}')
+        )
+        yaap_lines = [r.strip('\n\x1e') for r in yaap_dyn.splitlines() if r.strip('\n\x1e')]
+        if yaap_lines != pg_lines or yaap_lines != ['1\t100', '1\t300', '0\t0', '1\t999', '1\t100']:
+            raise AssertionError(
+                f'item13_dyn_prune_and_attach_inval (workers={workers}) mismatch:\n'
+                f'PG: {pg_lines}\nYAAP: {yaap_lines}\nFull:\n{yaap_dyn}'
+            )
+    print('[PASS] item13_dyn_prune_generic_plan_and_attach_invalidation', flush=True)
+
+    # 8. Legacy INHERITS table (with reordered + dropped column on child via ALTER TABLE INHERIT) + ONLY + RLS fallback
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_inh_parent (id int, v text);
+CREATE TABLE {SCHEMA}.t_inh_child1 (extra int, v text, id int);
+ALTER TABLE {SCHEMA}.t_inh_child1 DROP COLUMN extra;
+ALTER TABLE {SCHEMA}.t_inh_child1 INHERIT {SCHEMA}.t_inh_parent;
+CREATE TABLE {SCHEMA}.t_inh_child2 (more text) INHERITS ({SCHEMA}.t_inh_parent);
+INSERT INTO {SCHEMA}.t_inh_parent VALUES (1, 'p1');
+INSERT INTO {SCHEMA}.t_inh_child1 VALUES ('c1', 2);
+INSERT INTO {SCHEMA}.t_inh_child2 VALUES (3, 'c2', 'extra2');
+
+CREATE TABLE {SCHEMA}.t_part_rls (id int, v text) PARTITION BY RANGE (id);
+CREATE TABLE {SCHEMA}.t_part_rls_p1 PARTITION OF {SCHEMA}.t_part_rls FOR VALUES FROM (0) TO (10);
+CREATE TABLE {SCHEMA}.t_part_rls_p2 PARTITION OF {SCHEMA}.t_part_rls FOR VALUES FROM (10) TO (20);
+ALTER TABLE {SCHEMA}.t_part_rls_p2 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_allow_all ON {SCHEMA}.t_part_rls_p2 FOR SELECT USING (id >= 15);
+INSERT INTO {SCHEMA}.t_part_rls VALUES (1, 'r1'), (12, 'r12'), (16, 'r16');
+""")
+    assert_parity(
+        'item13_legacy_inherits_all',
+        'SELECT id, v FROM t_inh_parent ORDER BY id, v;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item13_legacy_inherits_only',
+        'SELECT id, v FROM ONLY t_inh_parent ORDER BY id, v;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item13_rls_leaf_fallback',
+        'SELECT id, v FROM t_part_rls ORDER BY id;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1463,6 +1855,7 @@ def main():
         test_item10()
         test_item11()
         test_item12()
+        test_item13()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

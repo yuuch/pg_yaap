@@ -50,9 +50,13 @@ public:
 	bool            exhausted = false;
 	bool            diag_first_call_logged = false;
 	bool            descriptor_cache_ready = false;
+	bool            runtime_filters_ready = false;
 	SchemaDescriptor *out_schema_cache = nullptr;
 	FilterInputDesc *filter_inputs_cache = nullptr;
 	SeqScanReadStreamState read_stream_state{};
+	uint32_t        next_partition_idx = 0;
+	const int16_t  *attno_map = nullptr;
+	uint16_t        attno_map_len = 0;
 
 	struct ActiveRuntimeFilter {
 		const pg_atomic_uint64 *words = nullptr;
@@ -127,41 +131,11 @@ public:
 	JitDeformFunc                          single_pass_jit_func = nullptr;
 	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;
 
+	void ResetPartitionState();
+
 	~SeqScanLocalState()
 	{
-		if (proj_jit_context != nullptr)
-		{
-			pg_yaap_release_llvm_jit_context(proj_jit_context);
-			proj_jit_context = nullptr;
-			proj_jit_func = nullptr;
-			proj_jit_batch_func = nullptr;
-		}
-		if (filter_jit_context != nullptr)
-		{
-			pg_yaap_release_llvm_jit_context(filter_jit_context);
-			filter_jit_context = nullptr;
-			filter_jit_func = nullptr;
-			filter_jit_batch_func = nullptr;
-		}
-		if (single_pass_jit_context != nullptr)
-		{
-			pg_yaap_release_llvm_jit_context(single_pass_jit_context);
-			single_pass_jit_context = nullptr;
-			single_pass_jit_func = nullptr;
-			single_pass_jit_batch_func = nullptr;
-		}
-		if (scan_desc != nullptr)
-		{
-			if (read_stream != nullptr)
-			{
-				read_stream_end(read_stream);
-				read_stream = nullptr;
-				scan_desc->rs_read_stream = nullptr;
-			}
-			heap_endscan((TableScanDesc) scan_desc);
-		}
-		if (rel != nullptr)
-			relation_close(rel, AccessShareLock);
+		ResetPartitionState();
 	}
 };
 
@@ -174,7 +148,10 @@ public:
 	                uint16_t n_filter_inputs,
 	                SerializedExprProgramDesc filter_program_desc,
 	                dsa_pointer shared_payload_dp,
-	                OpDescriptor *desc = nullptr)
+	                OpDescriptor *desc = nullptr,
+	                bool is_partitioned = false,
+	                dsa_pointer partitions_dp = InvalidDsaPointer,
+	                uint32_t n_partitions = 0)
 		: PhysicalOperator(PhysicalOperatorType::SEQ_SCAN)
 		, relid_(relid)
 		, input_schema_dp_(input_schema_dp)
@@ -183,6 +160,9 @@ public:
 		, n_filter_inputs_(n_filter_inputs)
 		, filter_program_desc_(filter_program_desc)
 		, shared_payload_dp_(shared_payload_dp)
+		, is_partitioned_(is_partitioned)
+		, partitions_dp_(partitions_dp)
+		, n_partitions_(n_partitions)
 		, desc_(desc)
 	{}
 
@@ -204,6 +184,9 @@ public:
 	uint16_t       n_filter_inputs() const { return n_filter_inputs_; }
 	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
 	dsa_pointer    shared_payload_dp() const { return shared_payload_dp_; }
+	bool           is_partitioned() const { return is_partitioned_; }
+	dsa_pointer    partitions_dp() const { return partitions_dp_; }
+	uint32_t       n_partitions() const { return n_partitions_; }
 	uint8_t        n_runtime_filters() const { return n_runtime_filters_; }
 	SeqScanRuntimeFilterDesc runtime_filter(uint8_t idx) const {
 		return idx < MAX_SEQ_SCAN_RUNTIME_FILTERS ? runtime_filters_[idx] : SeqScanRuntimeFilterDesc{};
@@ -219,6 +202,9 @@ public:
 	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
 
 private:
+	bool OpenNextPartition(SeqScanLocalState &local, SeqScanGlobalState &global, ExecCtx &ctx) const;
+	static void CloseCurrentPartition(SeqScanLocalState &local);
+
 	Oid                       relid_;
 	dsa_pointer               input_schema_dp_;
 	dsa_pointer               output_schema_dp_;
@@ -226,6 +212,9 @@ private:
 	uint16_t                  n_filter_inputs_;
 	SerializedExprProgramDesc filter_program_desc_;
 	dsa_pointer               shared_payload_dp_;
+	bool                      is_partitioned_ = false;
+	dsa_pointer               partitions_dp_ = InvalidDsaPointer;
+	uint32_t                  n_partitions_ = 0;
 	SeqScanRuntimeFilterDesc runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t      n_runtime_filters_ = 0;
 	OpDescriptor *desc_;

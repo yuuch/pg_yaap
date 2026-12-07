@@ -2194,18 +2194,141 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			Relation rel = rel_guard.rel;
 			if (rel == nullptr || rel->rd_rel == nullptr)
 				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
-			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
-				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table or materialized view)");
+			if (rel->rd_rel->relkind != RELKIND_RELATION &&
+				rel->rd_rel->relkind != RELKIND_MATVIEW &&
+				rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+				throw yaap::UnsupportedQueryException("Unsupported relation kind (requires table, partitioned table, or materialized view)");
 			if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
 				throw yaap::UnsupportedQueryException("Materialized view has not been populated");
 			if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
 				*uses_temp_table_ = true;
-			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+
+			const bool is_partitioned_parent = (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
+			const bool is_inherited_parent = (!is_partitioned_parent && rte->inh && rel->rd_rel->relhassubclass);
+			const bool is_multi_rel = is_partitioned_parent || is_inherited_parent;
+			if (!is_partitioned_parent && rel->rd_rel->relam != HEAP_TABLE_AM_OID)
 				throw yaap::UnsupportedQueryException("Unsupported table access method (requires heap)");
-			/* PG sets rte->inh=true on ordinary tables too; only reject when subclasses/partitions exist. */
-			if (rte->inh && rel->rd_rel->relhassubclass)
-				throw yaap::UnsupportedQueryException("Unsupported inherited or partitioned parent relation");
 			RecordReferencedRelid(static_cast<uint32_t>(rte->relid));
+
+			std::vector<yaap::PartitionLeafSpec> multi_rel_leaves;
+			size_t multi_rel_est_rows = 0;
+			if (is_multi_rel)
+			{
+				std::vector<Oid> leaf_oids;
+				if (is_partitioned_parent)
+				{
+					if (rte->inh)
+					{
+						std::function<void(Relation)> collect_part_leaves = [&](Relation cur) {
+							PartitionDesc partdesc = RelationGetPartitionDesc(cur, /*omit_detached=*/true);
+							if (partdesc == nullptr)
+								return;
+							for (int p = 0; p < partdesc->nparts; ++p)
+							{
+								const Oid child_oid = partdesc->oids[p];
+								RelationCloseGuard child_guard{relation_open(child_oid, AccessShareLock)};
+								Relation child_rel = child_guard.rel;
+								if (child_rel == nullptr || child_rel->rd_rel == nullptr)
+									throw yaap::UnsupportedQueryException("Failed to open child partition relation");
+								RecordReferencedRelid(static_cast<uint32_t>(child_oid));
+								if (child_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+									collect_part_leaves(child_rel);
+								else if (child_rel->rd_rel->relkind == RELKIND_RELATION)
+									leaf_oids.push_back(child_oid);
+								else
+									throw yaap::UnsupportedQueryException("Unsupported non-table leaf partition relkind");
+							}
+						};
+						collect_part_leaves(rel);
+					}
+				}
+				else
+				{
+					if (rel->rd_att != nullptr && rel->rd_att->constr != nullptr &&
+						rel->rd_att->constr->has_generated_virtual)
+						throw yaap::UnsupportedQueryException(
+							"Unsupported inherited relation with virtual generated columns");
+					struct ListFreeGuard {
+						List *l = NIL;
+						~ListFreeGuard() { if (l != NIL) list_free(l); }
+					} inh_guard{find_all_inheritors(rte->relid, AccessShareLock, NULL)};
+					ListCell *ilc;
+					foreach(ilc, inh_guard.l)
+					{
+						const Oid member_oid = lfirst_oid(ilc);
+						RecordReferencedRelid(static_cast<uint32_t>(member_oid));
+						leaf_oids.push_back(member_oid);
+					}
+				}
+
+				TupleDesc parent_td = RelationGetDescr(rel);
+				multi_rel_leaves.reserve(leaf_oids.size());
+				for (Oid leaf_oid : leaf_oids)
+				{
+					RelationCloseGuard leaf_guard{relation_open(leaf_oid, NoLock)};
+					Relation leaf = leaf_guard.rel;
+					if (leaf == nullptr || leaf->rd_rel == nullptr)
+						throw yaap::UnsupportedQueryException("Failed to open leaf partition/child relation");
+					if (leaf->rd_rel->relkind != RELKIND_RELATION)
+						throw yaap::UnsupportedQueryException("Unsupported non-table leaf partition/child");
+					if (leaf->rd_rel->relam != HEAP_TABLE_AM_OID)
+						throw yaap::UnsupportedQueryException("Unsupported non-heap leaf partition/child");
+					if (leaf->rd_rel->relrowsecurity)
+						throw yaap::UnsupportedQueryException("Unsupported row-level security on leaf partition/child");
+					if (leaf->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+						*uses_temp_table_ = true;
+
+					TupleDesc leaf_td = RelationGetDescr(leaf);
+					yaap::PartitionLeafSpec spec;
+					spec.relid = static_cast<unsigned int>(leaf_oid);
+					spec.parent_to_leaf_attno.assign(
+						parent_td != nullptr ? static_cast<size_t>(parent_td->natts) : 0, 0);
+
+					if (parent_td != nullptr)
+					{
+						for (int idx = 0; idx < parent_td->natts; ++idx)
+						{
+							Form_pg_attribute pattr = TupleDescAttr(parent_td, idx);
+							if (pattr->attisdropped || pattr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+								continue;
+							bool found_attr = false;
+							for (int lidx = 0; leaf_td != nullptr && lidx < leaf_td->natts; ++lidx)
+							{
+								Form_pg_attribute lattr = TupleDescAttr(leaf_td, lidx);
+								if (lattr->attisdropped)
+									continue;
+								if (std::strcmp(NameStr(lattr->attname), NameStr(pattr->attname)) == 0)
+								{
+									if (lattr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL ||
+										lattr->atttypid != pattr->atttypid ||
+										lattr->atttypmod != pattr->atttypmod ||
+										lattr->attcollation != pattr->attcollation)
+									{
+										throw yaap::UnsupportedQueryException(
+											"Unsupported partition/child column attribute mismatch");
+									}
+									spec.parent_to_leaf_attno[idx] = lattr->attnum;
+									found_attr = true;
+									break;
+								}
+							}
+							if (!found_attr)
+								throw yaap::UnsupportedQueryException("Partition/child missing parent attribute");
+						}
+					}
+
+					BlockNumber leaf_pages = 0;
+					double leaf_tuples = 0.0;
+					double leaf_allvis = 0.0;
+					estimate_rel_size(leaf, nullptr, &leaf_pages, &leaf_tuples, &leaf_allvis);
+					const size_t est_rows = leaf_tuples > 0.0
+						? static_cast<size_t>(leaf_tuples)
+						: static_cast<size_t>(leaf_pages) * 100u;
+					spec.estimated_cardinality = est_rows;
+					multi_rel_est_rows += est_rows;
+					multi_rel_leaves.push_back(std::move(spec));
+				}
+			}
 
 			yaap::TableIndex table_index = GenerateTableIndex();
 			auto get = std::make_unique<yaap::LogicalGet>(
@@ -2243,7 +2366,18 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					get->output_types.push_back(type_info);
 				}
 			}
-			get->estimated_cardinality = EstimateBaseCardinality(rte);
+			if (is_multi_rel)
+			{
+				get->is_partitioned = true;
+				get->partitions = std::move(multi_rel_leaves);
+				get->estimated_cardinality = get->partitions.empty()
+					? 0
+					: std::max<size_t>(1, multi_rel_est_rows);
+			}
+			else
+			{
+				get->estimated_cardinality = EstimateBaseCardinality(rte);
+			}
 			RegisterOutputBindings(rtref->rtindex, rte, get.get());
 			return get;
 		}

@@ -191,6 +191,9 @@ private:
 	RuntimeValueResolver prev_;
 };
 
+/* Invoke the active thread-local RuntimeValueResolver (if any) to materialize `expr`. */
+bool TryResolveRuntimeValue(const yaap::Expression &expr, Value &out_val);
+
 /* Compile `expr` into `program`, allocating output slots starting from `next_output_slot`. */
 bool CompileExpr(const yaap::Expression *expr,
 				 ExprProgram &program,

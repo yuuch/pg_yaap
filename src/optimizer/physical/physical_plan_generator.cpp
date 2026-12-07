@@ -843,6 +843,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet& 
         op.projected_columns,
 		BorrowExpressions(op.filters),
         EstimateCardinality(op));
+    scan->is_partitioned = op.is_partitioned;
+    scan->partitions = op.partitions;
     for (auto proj_idx : op.projected_columns) {
         std::string column_name =
             proj_idx.index < op.output_names.size() ? op.output_names[proj_idx.index]

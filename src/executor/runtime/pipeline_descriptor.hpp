@@ -408,10 +408,43 @@ struct ValuesScanSharedPayload {
 	uint8_t          _pad[7];
 };
 
+struct SeqScanPartitionDesc {
+	Oid         relid;
+	uint16_t    n_attno_map;
+	uint16_t    _pad0;
+	dsa_pointer attno_map;  /* int16_t[n_attno_map] */
+};
+
+struct SeqScanPartitionRuntimeState {
+	ParallelBlockTableScanDescData pbscan;
+	BlockNumber                    nblocks;
+	uint32_t                       _pad;
+};
+
 struct SeqScanSharedPayload {
 	ParallelBlockTableScanDescData pbscan;
 	BlockNumber                    total_blocks;
+	uint32_t                       n_partitions;
+	/* When n_partitions > 0, followed in the same DSA allocation by
+	 * SeqScanPartitionRuntimeState[n_partitions] aligned to
+	 * alignof(SeqScanPartitionRuntimeState). */
 };
+
+inline size_t
+SeqScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(SeqScanPartitionRuntimeState);
+	return (sizeof(SeqScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline SeqScanPartitionRuntimeState *
+SeqScanPartitionStates(SeqScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<SeqScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + SeqScanPartitionStatesOffset());
+}
 
 struct HashJoinLocalBuildRegistryEntry {
 	dsa_pointer build_keys_dp;
@@ -622,14 +655,17 @@ struct SortKeyDesc {
  * ------------------------------------------------------------------------- */
 struct SeqScanOpBody {
 	Oid                       relid;
+	uint32_t                  n_partitions;
 	dsa_pointer               input_schema;        /* SchemaDescriptor */
 	dsa_pointer               output_schema;       /* SchemaDescriptor (may equal input_schema) */
 	dsa_pointer               filter_inputs;       /* FilterInputDesc[n_filter_inputs] */
 	dsa_pointer               shared_payload;      /* SeqScanSharedPayload */
+	dsa_pointer               partitions;          /* SeqScanPartitionDesc[n_partitions] */
 	SerializedExprProgramDesc filter_program;
 	uint16_t                  n_filter_inputs;
 	uint8_t                   n_runtime_filters;
-	uint8_t                   _rf_pad[5];
+	uint8_t                   is_partitioned;
+	uint8_t                   _rf_pad[4];
 	SeqScanRuntimeFilterDesc  runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 

@@ -2714,6 +2714,14 @@ ScopedRuntimeValueResolver::~ScopedRuntimeValueResolver() noexcept
 	g_runtime_value_resolver = std::move(prev_);
 }
 
+bool
+TryResolveRuntimeValue(const Expression &expr, Value &out_val)
+{
+	if (!g_runtime_value_resolver)
+		return false;
+	return g_runtime_value_resolver(expr, out_val);
+}
+
 LogicalType
 NormalizeConstantType(const BoundConstantExpression *c) noexcept
 {

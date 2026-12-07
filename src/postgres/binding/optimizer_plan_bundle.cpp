@@ -101,6 +101,8 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		{
 			const auto &scan = static_cast<const yaap::PhysicalTableScan &>(*op);
 			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(scan.relid));
+			for (const auto &leaf : scan.partitions)
+				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
 			for (const yaap::Expression *e : scan.filters)
 				CollectExprPlanDeps(e, bundle);
 			break;

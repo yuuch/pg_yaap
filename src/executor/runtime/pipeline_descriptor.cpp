@@ -138,13 +138,16 @@ EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 	out.kind = OpKind::SEQ_SCAN;
 	out.n_children = 0;
 	out.body.seq_scan.relid = op.relid();
+	out.body.seq_scan.n_partitions = op.n_partitions();
 	out.body.seq_scan.input_schema = op.input_schema_dp();
 	out.body.seq_scan.output_schema = op.output_schema_dp();
 	out.body.seq_scan.filter_inputs = op.filter_inputs_dp();
 	out.body.seq_scan.shared_payload = op.shared_payload_dp();
+	out.body.seq_scan.partitions = op.partitions_dp();
 	out.body.seq_scan.filter_program = op.filter_program_desc();
 	out.body.seq_scan.n_filter_inputs = op.n_filter_inputs();
 	out.body.seq_scan.n_runtime_filters = op.n_runtime_filters();
+	out.body.seq_scan.is_partitioned = op.is_partitioned() ? 1 : 0;
 	for (uint8_t i = 0; i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 		out.body.seq_scan.runtime_filters[i] = op.runtime_filter(i);
 }
@@ -372,7 +375,10 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.seq_scan.n_filter_inputs,
 				op.body.seq_scan.filter_program,
 				op.body.seq_scan.shared_payload,
-				const_cast<OpDescriptor *>(&op));
+				const_cast<OpDescriptor *>(&op),
+				op.body.seq_scan.is_partitioned != 0,
+				op.body.seq_scan.partitions,
+				op.body.seq_scan.n_partitions);
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 				scan->AttachRuntimeFilter(op.body.seq_scan.runtime_filters[i]);
 			return scan;

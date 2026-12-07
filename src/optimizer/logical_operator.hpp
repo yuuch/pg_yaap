@@ -320,6 +320,12 @@ public:
 		  table_index(table_index) {}
 };
 
+struct PartitionLeafSpec {
+	unsigned int relid = 0;
+	std::vector<int16_t> parent_to_leaf_attno; /* 0-based parent attidx -> 1-based leaf attnum (0 if dropped/virtual) */
+	size_t estimated_cardinality = 0;
+};
+
 class LogicalGet : public LogicalOperator {
 public:
 	TableIndex table_index;
@@ -330,6 +336,8 @@ public:
 	std::vector<ColumnTypeInfo> output_types;
 	std::vector<ProjectionIndex> projected_columns;
 	std::vector<std::unique_ptr<Expression>> filters;
+	bool is_partitioned = false;
+	std::vector<PartitionLeafSpec> partitions;
 
 	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),

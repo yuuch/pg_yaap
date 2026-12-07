@@ -1,4 +1,5 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
+#include "postgres/binding/partition_pruner.hpp"
 
 namespace pg_yaap::optimizer_translator_detail {
 
@@ -616,6 +617,48 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		return false;
 	}
 
+	dsa_pointer partitions_dp = InvalidDsaPointer;
+	uint32_t n_partitions = 0;
+	if (scan.is_partitioned)
+	{
+		std::vector<yaap::PartitionLeafSpec> pruned_parts =
+			yaap::postgres::PrunePartitionedTableScan(
+				scan.relid,
+				scan.filters,
+				scan.table_index,
+				lctx.type_registry,
+				scan.partitions,
+				/*resolve_runtime_leaves=*/true);
+		n_partitions = static_cast<uint32_t>(pruned_parts.size());
+		if (n_partitions > 0)
+		{
+			partitions_dp = dsa_allocate0(
+				state->runtime_dsa,
+				sizeof(pg_yaap::pipeline::SeqScanPartitionDesc) * n_partitions);
+			auto *descs = static_cast<pg_yaap::pipeline::SeqScanPartitionDesc *>(
+				dsa_get_address(state->runtime_dsa, partitions_dp));
+			for (uint32_t i = 0; i < n_partitions; ++i)
+			{
+				const yaap::PartitionLeafSpec &leaf = pruned_parts[i];
+				descs[i].relid = static_cast<Oid>(leaf.relid);
+				descs[i].n_attno_map = static_cast<uint16_t>(leaf.parent_to_leaf_attno.size());
+				if (descs[i].n_attno_map > 0)
+				{
+					const dsa_pointer map_dp = dsa_allocate0(
+						state->runtime_dsa,
+						sizeof(int16_t) * descs[i].n_attno_map);
+					auto *map_dst = static_cast<int16_t *>(dsa_get_address(state->runtime_dsa, map_dp));
+					std::memcpy(map_dst, leaf.parent_to_leaf_attno.data(), sizeof(int16_t) * descs[i].n_attno_map);
+					descs[i].attno_map = map_dp;
+				}
+				else
+				{
+					descs[i].attno_map = InvalidDsaPointer;
+				}
+			}
+		}
+	}
+
 	out.op = std::make_unique<PipelineSeqScan>(
 		scan.relid,
 		InvalidDsaPointer,
@@ -623,7 +666,11 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 		filter_inputs_dp,
 		static_cast<uint16_t>(filter_inputs.size()),
 		filter_program_desc,
-		InvalidDsaPointer);
+		InvalidDsaPointer,
+		nullptr,
+		scan.is_partitioned,
+		partitions_dp,
+		n_partitions);
 	out.cols = std::move(visible_cols);
 	out.schema = std::move(visible_schema);
 	out.outputs.clear();

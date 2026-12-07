@@ -351,6 +351,8 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		{
 			const auto &scan = static_cast<const PhysicalTableScan &>(op);
 			details.push_back("table=" + scan.table_name);
+			if (scan.is_partitioned)
+				details.push_back("parts=" + std::to_string(scan.partitions.size()));
 			if (!scan.filters.empty())
 				details.push_back("filters=" + std::to_string(scan.filters.size()));
 			break;

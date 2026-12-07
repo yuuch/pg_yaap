@@ -538,6 +538,44 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			}
 		}
 	}
+	if (scan.is_partitioned)
+	{
+		for (const auto &leaf : scan.partitions)
+		{
+			if (leaf.relid == 0)
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("partitioned scan leaf relid is invalid");
+			}
+			if (scan.projected_columns.empty())
+			{
+				for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
+					if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+						continue;
+					if (static_cast<size_t>(attidx) >= leaf.parent_to_leaf_attno.size() ||
+						leaf.parent_to_leaf_attno[attidx] <= 0)
+					{
+						relation_close(rel, AccessShareLock);
+						return Reject("partition leaf missing parent column attno mapping");
+					}
+				}
+			}
+			else
+			{
+				for (const yaap::ProjectionIndex &proj : scan.projected_columns)
+				{
+					if (proj.index >= leaf.parent_to_leaf_attno.size() ||
+						leaf.parent_to_leaf_attno[proj.index] <= 0)
+					{
+						relation_close(rel, AccessShareLock);
+						return Reject("partition leaf missing projected column attno mapping");
+					}
+				}
+			}
+		}
+	}
 	relation_close(rel, AccessShareLock);
 
 	for (const yaap::Expression *f : scan.filters)

@@ -165,6 +165,13 @@ public:
 									  int32 typmod,
 									  Datum &out);
 
+	static bool ValueToDatum(const yaap::core::Value &val,
+							 Oid target_oid,
+							 int32 target_typmod,
+							 const yaap::core::TypeRegistry &reg,
+							 Datum &out_datum,
+							 bool &out_isnull);
+
 	static bool ExtractConstantStringBytes(const char *cstr,
 										   bool is_null,
 										   Oid type_oid,

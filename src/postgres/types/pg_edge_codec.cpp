@@ -670,6 +670,243 @@ PgEdgeCodec::ConvertTextToDatum(const char *cstr,
 }
 
 bool
+PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
+						  Oid target_oid,
+						  int32 target_typmod,
+						  const TypeRegistry &reg,
+						  Datum &out_datum,
+						  bool &out_isnull)
+{
+	(void) reg;
+	if (val.IsNull())
+	{
+		out_isnull = true;
+		out_datum = (Datum) 0;
+		return true;
+	}
+	out_isnull = false;
+
+	int32 canonical_typmod = target_typmod;
+	Oid canonical_oid = getBaseTypeAndTypmod(target_oid, &canonical_typmod);
+	if (!OidIsValid(canonical_oid))
+		canonical_oid = target_oid;
+
+	const LogicalType vt = val.type();
+	switch (canonical_oid)
+	{
+		case BOOLOID:
+			if (vt.id != LogicalTypeId::BOOLEAN || !val.HasInt64())
+				return false;
+			out_datum = BoolGetDatum(val.GetInt64() != 0);
+			return true;
+		case CHAROID:
+			if (vt.id != LogicalTypeId::TINYINT || !val.HasInt64())
+				return false;
+			out_datum = CharGetDatum(static_cast<char>(val.GetInt64()));
+			return true;
+		case INT2OID:
+		{
+			if (!vt.IsIntegral() || !val.HasInt64())
+				return false;
+			const int64_t iv = val.GetInt64();
+			if (iv < PG_INT16_MIN || iv > PG_INT16_MAX)
+				return false;
+			out_datum = Int16GetDatum(static_cast<int16>(iv));
+			return true;
+		}
+		case INT4OID:
+		{
+			if (!vt.IsIntegral() || !val.HasInt64())
+				return false;
+			const int64_t iv = val.GetInt64();
+			if (iv < PG_INT32_MIN || iv > PG_INT32_MAX)
+				return false;
+			out_datum = Int32GetDatum(static_cast<int32>(iv));
+			return true;
+		}
+		case INT8OID:
+			if (!vt.IsIntegral() || !val.HasInt64())
+				return false;
+			out_datum = Int64GetDatum(val.GetInt64());
+			return true;
+		case OIDOID:
+		{
+			if ((vt.id != LogicalTypeId::UINTEGER && !vt.IsIntegral()) || !val.HasInt64())
+				return false;
+			const int64_t iv = val.GetInt64();
+			if (iv < 0 || iv > static_cast<int64_t>(UINT32_MAX))
+				return false;
+			out_datum = ObjectIdGetDatum(static_cast<Oid>(static_cast<uint32_t>(iv)));
+			return true;
+		}
+		case FLOAT4OID:
+		{
+			if ((vt.id != LogicalTypeId::REAL && vt.id != LogicalTypeId::DOUBLE) || !val.HasFloat64())
+				return false;
+			const double d = val.GetFloat64();
+			if (std::isnan(d))
+				return false;
+			const float f = static_cast<float>(d);
+			if (vt.id == LogicalTypeId::DOUBLE && static_cast<double>(f) != d)
+				return false;
+			out_datum = Float4GetDatum(f);
+			return true;
+		}
+		case FLOAT8OID:
+		{
+			if ((vt.id != LogicalTypeId::REAL && vt.id != LogicalTypeId::DOUBLE) || !val.HasFloat64())
+				return false;
+			const double d = val.GetFloat64();
+			if (std::isnan(d))
+				return false;
+			out_datum = Float8GetDatum(d);
+			return true;
+		}
+		case NUMERICOID:
+		{
+			if (vt.id == LogicalTypeId::DECIMAL)
+			{
+				if (val.HasInt128())
+				{
+					const auto w = val.GetInt128();
+					if (yaap::core::IsDecimalSpecial(w))
+					{
+						if (yaap::core::DecimalClassify(w) == yaap::core::DecimalSpecial::kNaN)
+							return false;
+						out_datum = NumericGetDatum(MakePgNumericSpecial(yaap::core::DecimalClassify(w)));
+						return true;
+					}
+					out_datum = EncodeWideDecimalDatum(w, vt.scale);
+					return true;
+				}
+				if (val.HasInt64())
+				{
+					const int64_t iv = val.GetInt64();
+					if (yaap::core::IsDecimalSpecial(iv))
+					{
+						if (yaap::core::DecimalClassify(iv) == yaap::core::DecimalSpecial::kNaN)
+							return false;
+						out_datum = NumericGetDatum(MakePgNumericSpecial(yaap::core::DecimalClassify(iv)));
+						return true;
+					}
+					out_datum = NumericGetDatum(::int64_div_fast_to_numeric(iv, vt.scale));
+					return true;
+				}
+				return false;
+			}
+			if (vt.IsIntegral() && val.HasInt64())
+			{
+				out_datum = NumericGetDatum(::int64_div_fast_to_numeric(val.GetInt64(), 0));
+				return true;
+			}
+			return false;
+		}
+		case DATEOID:
+			if (vt.id != LogicalTypeId::DATE || !val.HasInt64())
+				return false;
+			out_datum = DateADTGetDatum(static_cast<DateADT>(val.GetInt64()));
+			return true;
+		case TIMEOID:
+			if (vt.id != LogicalTypeId::TIME || !val.HasInt64())
+				return false;
+			out_datum = TimeADTGetDatum(static_cast<TimeADT>(val.GetInt64()));
+			return true;
+		case TIMESTAMPOID:
+			if (vt.id != LogicalTypeId::TIMESTAMP || !val.HasInt64())
+				return false;
+			out_datum = TimestampGetDatum(static_cast<Timestamp>(val.GetInt64()));
+			return true;
+		case TIMESTAMPTZOID:
+			if (vt.id != LogicalTypeId::TIMESTAMPTZ || !val.HasInt64())
+				return false;
+			out_datum = TimestampTzGetDatum(static_cast<TimestampTz>(val.GetInt64()));
+			return true;
+		case UUIDOID:
+		{
+			if (vt.id != LogicalTypeId::UUID || !val.HasRawBytes() || val.GetRawBytes().size() != UUID_LEN)
+				return false;
+			pg_uuid_t *u = static_cast<pg_uuid_t *>(palloc(sizeof(pg_uuid_t)));
+			std::memcpy(u->data, val.GetRawBytes().data(), UUID_LEN);
+			out_datum = UUIDPGetDatum(u);
+			return true;
+		}
+		case BYTEAOID:
+		{
+			if (vt.id != LogicalTypeId::VARBINARY || !val.HasRawBytes())
+				return false;
+			const std::string &b = val.GetRawBytes();
+			bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + b.size()));
+			SET_VARSIZE(res, VARHDRSZ + b.size());
+			if (!b.empty())
+				std::memcpy(VARDATA(res), b.data(), b.size());
+			out_datum = PointerGetDatum(res);
+			return true;
+		}
+		case INTERVALOID:
+		{
+			if (vt.id != LogicalTypeId::INTERVAL || !val.HasRawBytes() || val.GetRawBytes().size() != 16)
+				return false;
+			char *buf = static_cast<char *>(palloc0(sizeof(Interval)));
+			std::memcpy(buf, val.GetRawBytes().data(), 16);
+			out_datum = PointerGetDatum(buf);
+			return true;
+		}
+		case TIMETZOID:
+		{
+			if (vt.id != LogicalTypeId::TIMETZ || !val.HasRawBytes() || val.GetRawBytes().size() != 12)
+				return false;
+			char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
+			std::memcpy(buf, val.GetRawBytes().data(), 12);
+			out_datum = PointerGetDatum(buf);
+			return true;
+		}
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		{
+			if (vt.id != LogicalTypeId::VARCHAR && vt.id != LogicalTypeId::BPCHAR)
+				return false;
+			char ch_buf = 0;
+			const char *ptr = nullptr;
+			size_t len = 0;
+			if (val.HasRawBytes())
+			{
+				ptr = val.GetRawBytes().data();
+				len = val.GetRawBytes().size();
+			}
+			else if (vt.IsSingleByteChar() && val.HasInt64())
+			{
+				ch_buf = static_cast<char>(static_cast<uint8_t>(val.GetInt64()));
+				ptr = &ch_buf;
+				len = 1;
+			}
+			else
+			{
+				ptr = val.Text().data();
+				len = val.Text().size();
+			}
+			if (canonical_oid == BPCHAROID)
+			{
+				if (len > 0 && std::memchr(ptr, '\0', len) != nullptr)
+					return false;
+				char *cstr = pnstrdup(ptr != nullptr ? ptr : "", len);
+				out_datum = DirectFunctionCall3(bpcharin,
+												CStringGetDatum(cstr),
+												ObjectIdGetDatum(InvalidOid),
+												Int32GetDatum(canonical_typmod));
+				pfree(cstr);
+				return true;
+			}
+			text *t = cstring_to_text_with_len(ptr != nullptr ? ptr : "", static_cast<int>(len));
+			out_datum = PointerGetDatum(t);
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
 PgEdgeCodec::ExtractConstantStringBytes(const char *cstr,
 										bool is_null,
 										Oid type_oid,

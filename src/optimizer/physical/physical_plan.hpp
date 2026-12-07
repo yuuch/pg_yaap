@@ -59,6 +59,8 @@ public:
     std::vector<ColumnTypeInfo> column_types;
     std::vector<ProjectionIndex> projected_columns;
     std::vector<Expression*> filters;
+    bool is_partitioned = false;
+    std::vector<PartitionLeafSpec> partitions;
 
     PhysicalTableScan(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
