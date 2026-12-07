@@ -291,12 +291,48 @@ INSERT INTO t_coll VALUES (1, 'ab  ', 'ab'), (2, NULL, NULL), (3, '  ab', '  ab'
         teardown_schema(dbname=utf8_db)
 
 
+def test_item04():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE t4_l (id int, k int);
+INSERT INTO t4_l VALUES (1, 10), (2, 20), (3, 30), (4, NULL);
+
+CREATE TABLE t4_r (k int, v int, flag int);
+INSERT INTO t4_r VALUES (10, 100, 1), (20, 200, 1), (20, 205, 0), (40, 400, 1), (40, 401, 1), (NULL, 999, 1);
+
+CREATE TABLE t4_big_l AS SELECT g AS id, g AS k FROM generate_series(1, 40000) g;
+CREATE TABLE t4_big_r AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000, 2) g;
+CREATE TABLE t4_big_r_dup AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000) g;
+INSERT INTO t4_big_r_dup VALUES (12345, 999);
+""")
+    # Correlated scalar subquery on non-unique table returning 0, 1 rows
+    assert_parity('item04_corr_scalar_0_or_1_no_index', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1) FROM t4_l l ORDER BY l.id;', expect_yaap=True)
+    # 2 build rows match key l.k = 20, only 1 passes residual predicate r.flag = 1 -> valid!
+    assert_parity('item04_corr_scalar_residual_filters_dup', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1) FROM t4_l l WHERE l.id IN (1, 2, 3, 4) ORDER BY l.id;', expect_yaap=True)
+    # 2 rows match without residual filter -> CARDINALITY_VIOLATION
+    assert_error('item04_corr_scalar_2_matches_error', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k) FROM t4_l l ORDER BY l.id;', 'more than one row', expect_yaap=True)
+    # Correlated scalar IS NOT DISTINCT FROM on NULL key where r has 1 NULL -> valid!
+    assert_parity('item04_corr_scalar_null_key_distinct_1row', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k IS NOT DISTINCT FROM l.k AND r.flag = 1) FROM t4_l l ORDER BY l.id;', expect_yaap=True)
+    # Non-equi correlated scalar subquery: 0/1 match valid vs >1 match error
+    assert_parity('item04_nonequi_corr_scalar_1row', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k > l.k AND r.k = 40 AND r.v = 400) FROM t4_l l ORDER BY l.id;', expect_yaap=True)
+    assert_error('item04_nonequi_corr_scalar_2rows_error', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k > l.k AND r.k = 40) FROM t4_l l ORDER BY l.id;', 'more than one row', expect_yaap=True)
+    # Empty outer table + multi-row uncorrelated scalar subquery -> 0 rows, NO error!
+    assert_parity('item04_empty_outer_multirow_inner_ok', 'SELECT e.id, (SELECT r.v FROM t4_r r WHERE r.k = 40) FROM t_empty e ORDER BY e.id;', expect_yaap=True)
+    # Correlated scalar subquery with GROUP BY returning >1 group for an outer row -> error!
+    assert_error('item04_corr_scalar_groupby_2rows_error', 'SELECT l.id, (SELECT COUNT(*) FROM t4_r r WHERE r.k = l.k GROUP BY r.flag) FROM t4_l l ORDER BY l.id;', 'more than one row', expect_yaap=True)
+    # Spilled JOIN_SINGLE under tight memory_limit
+    mem_extra = "SET pg_yaap.memory_limit = '64MB'; SET pg_yaap.hash_join_partition_probe = on;"
+    assert_parity('item04_spilled_single_join_valid', 'SELECT count(*), sum(v) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', expect_yaap=True, extra_setup=mem_extra)
+    assert_error('item04_spilled_single_join_dup_error', 'SELECT count(*) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', 'more than one row', expect_yaap=True, extra_setup=mem_extra)
+
+
 def main():
     setup_schema()
     try:
         test_item01()
         test_item02()
         test_item03()
+        test_item04()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

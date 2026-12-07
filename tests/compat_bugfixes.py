@@ -448,15 +448,26 @@ def test_bug3():
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0.00::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.outer_id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    assert_parity(
-        'bug3_grouped_by_noncorr_fallback',
+    grp_q = (
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.subgrp) '
-        'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        'FROM t_outer o ORDER BY o.id NULLS LAST;'
     )
+    pg_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(enabled=False) + grp_q).strip('\x1e\n').split('\x1e')]
+    for w in (1, 4):
+        exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {grp_q}')
+        assert 'Planner: YAAP optimizer' in exp, exp
+        y_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(workers=w, enabled=True) + grp_q).strip('\x1e\n').split('\x1e')]
+        assert len(y_grp_rows) == len(pg_grp_rows) == 4
+        for pr, yr in zip(pg_grp_rows, y_grp_rows):
+            assert yr[0] == pr[0], (pr, yr)
+            if pr[1] == '<<NULL>>':
+                assert yr[1] == '<<NULL>>', (pr, yr)
+            else:
+                assert Decimal(yr[1]) == Decimal(pr[1]), (pr, yr)
+    print('[PASS] bug3_grouped_by_noncorr_fallback', flush=True)
     # Wrapper referencing outer column falls back cleanly to PG
     assert_parity(
         'bug3_wrapper_refs_outer_col_fallback',
@@ -1438,35 +1449,35 @@ INSERT INTO w11_r VALUES
 
 
 def test_bug26():
-    # Uncorrelated zero-row scalar subqueries without guaranteed single row must fall back to PG
-    # and preserve all outer rows with NULL.
+    # Uncorrelated zero-row scalar subqueries preserve all outer rows with NULL
+    # via runtime JOIN_SINGLE on YAAP.
     assert_parity(
         'bug26_uncorr_scalar_zero_row_proj',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 999) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_coalesce',
         'SELECT l.id, COALESCE((SELECT r.v FROM w11_r r WHERE r.k = 999), -1) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_where_is_null',
         'SELECT l.id FROM w11_l l WHERE (SELECT r.v FROM w11_r r WHERE r.k = 999) IS NULL ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error.
+    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error on YAAP.
     assert_error(
         'bug26_uncorr_scalar_multirow_proj_error',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 1) AS val FROM w11_l l ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_error(
         'bug26_uncorr_scalar_multirow_where_eq_error',
         'SELECT l.id FROM w11_l l WHERE l.v * 10 = (SELECT r.v FROM w11_r r WHERE r.k = 1) ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     # Guaranteed <=1-row uncorrelated scalar subqueries (LIMIT 1 / HAVING) may produce 0 rows
     # and MUST preserve outer rows via LEFT JOIN_SINGLE on YAAP.

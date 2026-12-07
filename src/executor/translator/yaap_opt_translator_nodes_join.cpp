@@ -270,14 +270,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
-	/* A correlated scalar subquery yields one result row for every outer row, so
-	 * the SINGLE join must keep outer rows without a match (NULL-extended).  The
-	 * right input only guarantees a row per outer row when it is itself scalar
-	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
-	 * no matter how many conditions are attached to the join. */
-	const bool left_outer_single =
-		single_join &&
-		!IsScalarPhysicalNode(join.children[1].get());
+	/* A scalar subquery SINGLE join preserves every outer row (NULL-extended on
+	 * 0 matches) and raises CARDINALITY_VIOLATION at runtime on >1 matches. */
+	const bool left_outer_single = single_join;
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
 	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;
@@ -488,6 +483,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		mark_join ? (join.invert_result && !mark_output_requested
 			? pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT
 			: pg_yaap::pipeline::HashJoinMatchMode::MARK) :
+		single_join
+			? pg_yaap::pipeline::HashJoinMatchMode::SINGLE :
 		join.join_type == yaap::JOIN_SEMI
 			? (semi_anti_output_on_build ? pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI
 												 : pg_yaap::pipeline::HashJoinMatchMode::SEMI) :

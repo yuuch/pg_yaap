@@ -269,6 +269,7 @@ enum class HashJoinMatchMode : uint8_t {
 	MARK = 7,
 	MARK_FILTER_NOT = 8,
 	FULL = 9,
+	SINGLE = 10,
 };
 
 inline bool HashJoinTracksBuildMatches(HashJoinMatchMode mode) {
