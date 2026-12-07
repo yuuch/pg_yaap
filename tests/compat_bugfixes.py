@@ -1297,6 +1297,50 @@ INSERT INTO w10_right VALUES (10, 1), (20, 2), (30, 3);
     )
 
 
+def test_bug23():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w10_rollup (id int);
+INSERT INTO w10_rollup VALUES (1), (2);
+CREATE TABLE w10_nd (id int, s text COLLATE nd_ci, b bpchar, b4 char(4));
+INSERT INTO w10_nd VALUES
+  (1, 'abc', 'a  ', 'a  '),
+  (2, 'ABC', 'a', 'a'),
+  (3, 'aBc', 'b ', 'b'),
+  (4, 'café', 'c', 'c'),
+  (5, 'CAFÉ', 'd', 'd'),
+  (6, 'xyz', 'e', 'e'),
+  (7, NULL, NULL, NULL);
+""")
+    assert_parity(
+        'bug23_union_all_nondet_icu_no_static_prune',
+        "SELECT * FROM ("
+        "  SELECT 'abc' AS s, id FROM w10_rollup WHERE id = 1 "
+        "  UNION ALL "
+        "  SELECT s, id FROM w10_nd WHERE id = 6"
+        ") u WHERE s = 'ABC' ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug23_union_all_varchar_trailing_space_pruned',
+        "SELECT id FROM ("
+        "  SELECT 'a '::varchar AS v, id FROM w10_rollup WHERE id = 1 "
+        "  UNION ALL "
+        "  SELECT 'a'::varchar AS v, id + 10 AS id FROM w10_rollup WHERE id = 2"
+        ") u WHERE v = 'a' ORDER BY id;",
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug23_union_all_bpchar_trailing_space_kept',
+        "SELECT rtrim(b4) AS b4, id FROM ("
+        "  SELECT 'a  '::char(4) AS b4, id FROM w10_rollup WHERE id = 1 "
+        "  UNION ALL "
+        "  SELECT 'x'::char(4) AS b4, id + 10 AS id FROM w10_rollup WHERE id = 2"
+        ") u WHERE b4 = 'a'::char(4) ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1322,6 +1366,7 @@ def main():
         test_bug20()
         test_bug21()
         test_bug22()
+        test_bug23()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
