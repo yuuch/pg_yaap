@@ -2,6 +2,7 @@
 """Parity and regression suite for support-more-features items 01..18."""
 
 import os
+from decimal import Decimal
 from pathlib import Path
 import subprocess
 import sys
@@ -142,16 +143,17 @@ CREATE TABLE t_base (
     flag boolean,
     s text,
     bp char(6),
+    c1 char(1),
     dt date,
     ts timestamp
 );
 INSERT INTO t_base VALUES
-    (1, 1, 100, 10.50, 100000000000000000000.1234, 1.5, true,  'ab',  'ab  ', '2026-01-01', '2026-01-01 08:00:00'),
-    (2, 1, 200, 20.25, 200000000000000000000.5678, 2.5, false, 'AbC', 'AbC ', '2026-01-02', '2026-01-02 09:00:00'),
-    (3, 1, 200, 30.00, NULL,                        NULL, NULL,  'Za',  'Za  ', '2026-01-03', '2026-01-03 10:00:00'),
-    (4, 2, NULL, NULL, -50.0000,                   'NaN', true,  NULL,  NULL,   '2026-01-04', NULL),
-    (5, 2, 500, 50.75, 50.2500,                    'Infinity', false, 'ab  ', 'ab', '2026-01-05', '2026-01-05 12:00:00'),
-    (6, 2, 600, 60.00, 60.0000,                    '-Infinity', true, 'xyz', 'xyz', '2026-01-06', '2026-01-06 13:00:00');
+    (1, 1, 100, 10.50, 100000000000000000000.1234, 1.5, true,  'ab',  'ab  ', 'a', '2026-01-01', '2026-01-01 08:00:00'),
+    (2, 1, 200, 20.25, 200000000000000000000.5678, 2.5, false, 'AbC', 'AbC ', 'b', '2026-01-02', '2026-01-02 09:00:00'),
+    (3, 1, 200, 30.00, NULL,                        NULL, NULL,  'Za',  'Za  ', 'c', '2026-01-03', '2026-01-03 10:00:00'),
+    (4, 2, NULL, NULL, -50.0000,                   'NaN', true,  NULL,  NULL,   NULL, '2026-01-04', NULL),
+    (5, 2, 500, 50.75, 50.2500,                    'Infinity', false, 'ab  ', 'ab', 'd', '2026-01-05', '2026-01-05 12:00:00'),
+    (6, 2, 600, 60.00, 60.0000,                    '-Infinity', true, 'xyz', 'xyz', 'e', '2026-01-06', '2026-01-06 13:00:00');
 
 CREATE TABLE t_empty (id int, val int);
 """)
@@ -189,10 +191,79 @@ def test_item01():
     assert_error('item01_negative_offset_error', 'SELECT id FROM t_base OFFSET -2;', 'OFFSET must not be negative', expect_yaap=False)
 
 
+def _parse_rows(out):
+    raw = out.strip('\x1e\n')
+    if not raw:
+        return []
+    return [r.split('\t') for r in raw.split('\x1e')]
+
+
+def _cell_numeric_equal(pg_cell, yaap_cell):
+    if pg_cell == yaap_cell:
+        return True
+    if pg_cell == '<<NULL>>' or yaap_cell == '<<NULL>>':
+        return pg_cell == yaap_cell
+    try:
+        d_pg = Decimal(pg_cell)
+        d_yaap = Decimal(yaap_cell)
+        if d_pg.is_nan() and d_yaap.is_nan():
+            return True
+        return d_pg == d_yaap
+    except Exception:
+        return False
+
+
+def assert_numeric_parity(name, query, expect_yaap=True, extra_setup='', workers_list=(1, 4), dbname=None, schema=None):
+    expected = _parse_rows(checked_sql(
+        setup_prefix(workers=1, enabled=False, extra=extra_setup, schema=schema) + query,
+        dbname=dbname,
+    ))
+    for workers in workers_list:
+        exp_res = checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup, schema=schema)
+            + f'EXPLAIN (COSTS OFF) {query}',
+            dbname=dbname,
+        )
+        has_yaap = 'Planner: YAAP optimizer' in exp_res
+        if expect_yaap is True and not has_yaap:
+            raise AssertionError(f'{name} (workers={workers}) fell back to PG:\n{exp_res}')
+        if expect_yaap is False and has_yaap:
+            raise AssertionError(f'{name} (workers={workers}) unexpectedly planned by YAAP:\n{exp_res}')
+        actual = _parse_rows(checked_sql(
+            setup_prefix(workers=workers, enabled=True, extra=extra_setup, schema=schema) + query,
+            dbname=dbname,
+        ))
+        if len(actual) != len(expected):
+            raise AssertionError(f'{name} row count mismatch: expected {len(expected)}, got {len(actual)}')
+        for pr, yr in zip(expected, actual):
+            if len(pr) != len(yr) or not all(_cell_numeric_equal(pc, yc) for pc, yc in zip(pr, yr)):
+                raise AssertionError(f'{name} (workers={workers}) numeric parity mismatch:\n  PG:   {pr}\n  YAAP: {yr}\nSQL: {query}')
+    print(f'[PASS] {name}', flush=True)
+
+
+def test_item02():
+    assert_numeric_parity('item02_lag_dec10_2_int_zero', 'SELECT id, LAG(num10_2, 1, 0) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_parity('item02_lag_dec10_2_scaled_zero', 'SELECT id, LAG(num10_2, 1, 0.00::numeric(10, 2)) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lead_dec10_2_scale1', 'SELECT id, LEAD(num10_2, 1, 1.5) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lag_dec10_2_wider_scale4', 'SELECT id, LAG(num10_2, 1, 1.2345) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lag_dec30_4_int_zero', 'SELECT id, LAG(num30_4, 1, 0) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lag_dec10_2_huge_default', 'SELECT id, LAG(num10_2, 1, 10000000000000000000.5) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lag_dec10_2_nan_default', "SELECT id, LAG(num10_2, 1, 'NaN'::numeric) OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_numeric_parity('item02_lag_dec10_2_inf_default', "SELECT id, LEAD(num10_2, 1, 'Infinity'::numeric) OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_parity('item02_lag_int8_int4_default', 'SELECT id, LAG(val, 1, 0) OVER (PARTITION BY grp ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_parity('item02_lag_text_default', "SELECT id, LAG(s, 1, 'none') OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_parity('item02_lag_bpchar_default', "SELECT id, LAG(bp, 1, 'x'::char(1)) OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_parity('item02_lag_bpchar_untyped_default', "SELECT id, LAG(bp, 1, 'x') OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_parity('item02_lag_char1_wide_default', "SELECT id, LAG(c1, 1, 'hello'::char(5)) OVER (ORDER BY id) FROM t_base ORDER BY id;", expect_yaap=True)
+    assert_parity('item02_lag_null_default', 'SELECT id, LAG(num10_2, 1, NULL) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+    assert_numeric_parity('item02_lag_expr_default', 'SELECT id, LAG(num10_2, 2, id + 0.5) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
+
+
 def main():
     setup_schema()
     try:
         test_item01()
+        test_item02()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

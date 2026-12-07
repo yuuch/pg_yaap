@@ -1063,7 +1063,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 						const auto &a0 = we.args[0]->return_type;
 						const auto &a2 = we.args[2]->return_type;
 						if (a0.id != a2.id ||
-							a0.physical_type != a2.physical_type ||
+							a0.StoragePhysicalType() != a2.StoragePhysicalType() ||
 							(a0.id == LogicalTypeId::DECIMAL && a0.scale != a2.scale))
 							return Reject("LAG/LEAD default expression type/scale must match value expression");
 					}

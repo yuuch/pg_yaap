@@ -1431,6 +1431,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
 				wnode.args.push_back(std::move(arg_expr));
 			}
+			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
 			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
 
 			bool duplicate = false;

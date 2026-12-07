@@ -152,6 +152,9 @@ std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
                                     const LogicalType &pg_bound_ret,
                                     const std::vector<std::unique_ptr<yaap::Expression>> &args);
+void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
+                       std::vector<std::unique_ptr<yaap::Expression>> &args,
+                       TypeRegistry &reg);
 bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
                                      std::unique_ptr<yaap::LogicalOperator> &input,
                                      QueryBinder &binder);

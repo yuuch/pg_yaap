@@ -341,6 +341,63 @@ SubLinkName(int sublink_type)
 
 }  // namespace
 
+namespace binder_detail {
+
+void
+CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
+				  std::vector<std::unique_ptr<yaap::Expression>> &args,
+				  TypeRegistry &reg)
+{
+	if ((kind != yaap::WindowFunctionKind::LAG && kind != yaap::WindowFunctionKind::LEAD) ||
+		args.size() < 3 || !args[0] || !args[2])
+		return;
+	const LogicalType &a0 = args[0]->return_type;
+	const LogicalType &a2 = args[2]->return_type;
+	if (!a0.IsValid())
+		return;
+	const bool a2_is_null_const =
+		(args[2]->type == yaap::ExpressionType::BOUND_CONSTANT &&
+		 static_cast<const yaap::BoundConstantExpression *>(args[2].get())->val.IsNull());
+	if (!a2.IsValid() || a2.id == LogicalTypeId::UNTYPED_NULL || a2_is_null_const)
+	{
+		args[2]->return_type = a0;
+		if (args[2]->type == yaap::ExpressionType::BOUND_CONSTANT)
+			static_cast<yaap::BoundConstantExpression *>(args[2].get())->val = core::Value::Null(a0);
+		return;
+	}
+	if (a0.id == LogicalTypeId::DECIMAL && a2.id == LogicalTypeId::DECIMAL)
+	{
+		const int8_t target_s = std::max(a0.scale, a2.scale);
+		const uint8_t target_p = (a0.precision > 18 || a2.precision > 18 || target_s > a0.scale)
+			? 38
+			: a0.precision;
+		const LogicalType target = LogicalType::Decimal(target_p, target_s);
+		if (a0.physical_type != target.physical_type || a0.scale != target.scale || a0.precision != target.precision)
+			args[0] = FunctionBinder::MakeExplicitCast(std::move(args[0]), target, reg);
+		if (a2.physical_type != target.physical_type || a2.scale != target.scale || a2.precision != target.precision)
+			args[2] = FunctionBinder::MakeExplicitCast(std::move(args[2]), target, reg);
+		return;
+	}
+	if (a0.id == LogicalTypeId::BPCHAR && a0.IsSingleByteChar() && a2.IsStringLike() && !a2.IsSingleByteChar())
+	{
+		const LogicalType target = LogicalType::Bpchar(0, a0.collation_tag, a0.capabilities);
+		args[0] = FunctionBinder::MakeExplicitCast(std::move(args[0]), target, reg);
+		if (args[2]->return_type.id != LogicalTypeId::BPCHAR ||
+			args[2]->return_type.StoragePhysicalType() != target.StoragePhysicalType())
+			args[2] = FunctionBinder::MakeExplicitCast(std::move(args[2]), target, reg);
+		return;
+	}
+	if (a0.id != a2.id || a0.StoragePhysicalType() != a2.StoragePhysicalType())
+	{
+		const LogicalType target = (a0.id == LogicalTypeId::BPCHAR && !a0.IsSingleByteChar())
+			? LogicalType::Bpchar(0, a0.collation_tag, a0.capabilities)
+			: a0;
+		args[2] = FunctionBinder::MakeExplicitCast(std::move(args[2]), target, reg);
+	}
+}
+
+}  // namespace binder_detail
+
 std::unique_ptr<yaap::BoundConstantExpression>
 QueryBinder::BindConstDatum(uint32_t type_oid,
 							int32_t typmod,
@@ -1500,6 +1557,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
 			children.push_back(std::move(ch));
 		}
+		CoerceLagLeadArgs(kind, children, type_registry_);
 
 		const LogicalType ret_lt = ComputeWindowReturnType(kind, base_ret_lt, children);
 
