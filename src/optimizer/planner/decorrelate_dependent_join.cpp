@@ -1675,150 +1675,151 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
     }
 }
 
+void DecorrelateDependentJoin::WrapZeroOnNullCountExpr(std::unique_ptr<Expression>& expr) {
+    if (!expr || (zero_on_null_count_bindings_.empty() && empty_group_fallback_bindings_.empty())) {
+        return;
+    }
+    if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
+        auto* cr = static_cast<BoundColumnRefExpression*>(expr.get());
+        const std::pair<size_t, size_t> bkey{
+            cr->binding.table_index.index, cr->binding.column_index.index};
+        auto fb_it = empty_group_fallback_bindings_.find(bkey);
+        if (fb_it != empty_group_fallback_bindings_.end() && fb_it->second.empty_expr) {
+            const core::LogicalType out_type = expr->return_type.IsValid()
+                ? expr->return_type
+                : fb_it->second.empty_expr->return_type;
+            auto marker_ref = std::make_unique<BoundColumnRefExpression>(
+                ColumnBinding{TableIndex{fb_it->second.marker_table},
+                              ProjectionIndex{fb_it->second.marker_col}},
+                "subquery",
+                "__yaap_empty_agg_marker",
+                core::LogicalType::Integer());
+            auto is_null_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+                core::NativeKernelId::kIsNull,
+                "is_null",
+                {core::LogicalType::Integer()},
+                core::LogicalType::Boolean());
+            auto when_cond = std::make_unique<BoundFunctionExpression>(
+                "is_null", std::move(is_null_fn), core::LogicalType::Boolean());
+            when_cond->children.push_back(std::move(marker_ref));
+
+            auto case_expr = std::make_unique<BoundCaseExpression>(out_type);
+            CaseCheck chk;
+            chk.when_expr = std::move(when_cond);
+            chk.then_expr = fb_it->second.empty_expr->Copy();
+            case_expr->case_checks.push_back(std::move(chk));
+            case_expr->else_expr = std::move(expr);
+            expr = std::move(case_expr);
+            return;
+        }
+        if (zero_on_null_count_bindings_.count(bkey)) {
+            const core::LogicalType count_type = expr->return_type.IsValid()
+                ? expr->return_type
+                : core::LogicalType::Bigint();
+            auto coalesce = std::make_unique<BoundFunctionExpression>(
+                "coalesce",
+                core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+                    core::NativeKernelId::kCoalesce,
+                    "coalesce",
+                    {count_type, count_type},
+                    count_type),
+                count_type);
+            coalesce->children.push_back(std::move(expr));
+            coalesce->children.push_back(
+                std::make_unique<BoundConstantExpression>(core::Value::Zero(count_type)));
+            expr = std::move(coalesce);
+        }
+        return;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_FUNCTION: {
+            auto* fn = static_cast<BoundFunctionExpression*>(expr.get());
+            for (auto& ch : fn->children) {
+                WrapZeroOnNullCountExpr(ch);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
+            for (auto& ch : agg->children) {
+                WrapZeroOnNullCountExpr(ch);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            auto* conj = static_cast<BoundConjunctionExpression*>(expr.get());
+            for (auto& ch : conj->children) {
+                WrapZeroOnNullCountExpr(ch);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_CASE: {
+            auto* c = static_cast<BoundCaseExpression*>(expr.get());
+            for (auto& chk : c->case_checks) {
+                WrapZeroOnNullCountExpr(chk.when_expr);
+                WrapZeroOnNullCountExpr(chk.then_expr);
+            }
+            if (c->else_expr) {
+                WrapZeroOnNullCountExpr(c->else_expr);
+            }
+            break;
+        }
+        case ExpressionType::BOUND_CAST: {
+            auto* cast = static_cast<BoundCastExpression*>(expr.get());
+            WrapZeroOnNullCountExpr(cast->child);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) {
     if (!op || (zero_on_null_count_bindings_.empty() && empty_group_fallback_bindings_.empty())) {
         return;
     }
-    auto wrap_expr = [&](auto&& self, std::unique_ptr<Expression>& expr) -> void {
-        if (!expr) {
-            return;
-        }
-        if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
-            auto* cr = static_cast<BoundColumnRefExpression*>(expr.get());
-            const std::pair<size_t, size_t> bkey{
-                cr->binding.table_index.index, cr->binding.column_index.index};
-            auto fb_it = empty_group_fallback_bindings_.find(bkey);
-            if (fb_it != empty_group_fallback_bindings_.end() && fb_it->second.empty_expr) {
-                const core::LogicalType out_type = expr->return_type.IsValid()
-                    ? expr->return_type
-                    : fb_it->second.empty_expr->return_type;
-                auto marker_ref = std::make_unique<BoundColumnRefExpression>(
-                    ColumnBinding{TableIndex{fb_it->second.marker_table},
-                                  ProjectionIndex{fb_it->second.marker_col}},
-                    "subquery",
-                    "__yaap_empty_agg_marker",
-                    core::LogicalType::Integer());
-                auto is_null_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-                    core::NativeKernelId::kIsNull,
-                    "is_null",
-                    {core::LogicalType::Integer()},
-                    core::LogicalType::Boolean());
-                auto when_cond = std::make_unique<BoundFunctionExpression>(
-                    "is_null", std::move(is_null_fn), core::LogicalType::Boolean());
-                when_cond->children.push_back(std::move(marker_ref));
-
-                auto case_expr = std::make_unique<BoundCaseExpression>(out_type);
-                CaseCheck chk;
-                chk.when_expr = std::move(when_cond);
-                chk.then_expr = fb_it->second.empty_expr->Copy();
-                case_expr->case_checks.push_back(std::move(chk));
-                case_expr->else_expr = std::move(expr);
-                expr = std::move(case_expr);
-                return;
-            }
-            if (zero_on_null_count_bindings_.count(bkey)) {
-                const core::LogicalType count_type = expr->return_type.IsValid()
-                    ? expr->return_type
-                    : core::LogicalType::Bigint();
-                auto coalesce = std::make_unique<BoundFunctionExpression>(
-                    "coalesce",
-                    core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-                        core::NativeKernelId::kCoalesce,
-                        "coalesce",
-                        {count_type, count_type},
-                        count_type),
-                    count_type);
-                coalesce->children.push_back(std::move(expr));
-                coalesce->children.push_back(
-                    std::make_unique<BoundConstantExpression>(core::Value::Zero(count_type)));
-                expr = std::move(coalesce);
-            }
-            return;
-        }
-        switch (expr->type) {
-            case ExpressionType::BOUND_FUNCTION: {
-                auto* fn = static_cast<BoundFunctionExpression*>(expr.get());
-                for (auto& ch : fn->children) {
-                    self(self, ch);
-                }
-                break;
-            }
-            case ExpressionType::BOUND_AGGREGATE: {
-                auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
-                for (auto& ch : agg->children) {
-                    self(self, ch);
-                }
-                break;
-            }
-            case ExpressionType::BOUND_CONJUNCTION: {
-                auto* conj = static_cast<BoundConjunctionExpression*>(expr.get());
-                for (auto& ch : conj->children) {
-                    self(self, ch);
-                }
-                break;
-            }
-            case ExpressionType::BOUND_CASE: {
-                auto* c = static_cast<BoundCaseExpression*>(expr.get());
-                for (auto& chk : c->case_checks) {
-                    self(self, chk.when_expr);
-                    self(self, chk.then_expr);
-                }
-                if (c->else_expr) {
-                    self(self, c->else_expr);
-                }
-                break;
-            }
-            case ExpressionType::BOUND_CAST: {
-                auto* cast = static_cast<BoundCastExpression*>(expr.get());
-                self(self, cast->child);
-                break;
-            }
-            default:
-                break;
-        }
-    };
 
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* proj = static_cast<LogicalProjection*>(op);
-            for (auto& e : proj->expressions) wrap_expr(wrap_expr, e);
+            for (auto& e : proj->expressions) WrapZeroOnNullCountExpr(e);
             break;
         }
         case LogicalOperatorType::LOGICAL_FILTER: {
             auto* flt = static_cast<LogicalFilter*>(op);
-            for (auto& e : flt->expressions) wrap_expr(wrap_expr, e);
+            for (auto& e : flt->expressions) WrapZeroOnNullCountExpr(e);
             break;
         }
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
             auto* agg = static_cast<LogicalAggregate*>(op);
-            for (auto& e : agg->groups) wrap_expr(wrap_expr, e);
-            for (auto& e : agg->expressions) wrap_expr(wrap_expr, e);
+            for (auto& e : agg->groups) WrapZeroOnNullCountExpr(e);
+            for (auto& e : agg->expressions) WrapZeroOnNullCountExpr(e);
             break;
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
             auto* ord = static_cast<LogicalOrder*>(op);
-            for (auto& o : ord->orders) wrap_expr(wrap_expr, o.expression);
+            for (auto& o : ord->orders) WrapZeroOnNullCountExpr(o.expression);
             break;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
             auto* win = static_cast<LogicalWindow*>(op);
-            for (auto& e : win->partitions) wrap_expr(wrap_expr, e);
-            for (auto& o : win->orders) wrap_expr(wrap_expr, o.expression);
+            for (auto& e : win->partitions) WrapZeroOnNullCountExpr(e);
+            for (auto& o : win->orders) WrapZeroOnNullCountExpr(o.expression);
             for (auto& w : win->window_exprs) {
-                for (auto& a : w.args) wrap_expr(wrap_expr, a);
+                for (auto& a : w.args) WrapZeroOnNullCountExpr(a);
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_DISTINCT: {
             auto* dist = static_cast<LogicalDistinct*>(op);
-            for (auto& e : dist->expressions) wrap_expr(wrap_expr, e);
+            for (auto& e : dist->expressions) WrapZeroOnNullCountExpr(e);
             break;
         }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& e : j->conditions) wrap_expr(wrap_expr, e);
+            for (auto& e : j->conditions) WrapZeroOnNullCountExpr(e);
             break;
         }
         default:
@@ -1832,13 +1833,12 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         child = Rewrite(std::move(child), changed);
     }
 
-    if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
-        WrapZeroOnNullCountBindings(plan.get());
-    }
-
     if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
         plan->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
         plan->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+        if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
+            WrapZeroOnNullCountBindings(plan.get());
+        }
         return plan;
     }
 
@@ -1848,12 +1848,26 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         ? static_cast<LogicalDependentJoin*>(plan.get())
         : nullptr;
     if (!join->dependent || plan->children.size() != 2) {
+        if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
+            WrapZeroOnNullCountBindings(plan.get());
+        }
         return plan;
     }
 
+    const size_t orig_cond_count = join->conditions.size();
     if (DecorrelateScalarAggregateJoin(plan)) {
+        if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
+            auto* cur_join = static_cast<LogicalComparisonJoin*>(plan.get());
+            for (size_t i = 0; i < orig_cond_count && i < cur_join->conditions.size(); ++i) {
+                WrapZeroOnNullCountExpr(cur_join->conditions[i]);
+            }
+        }
         MarkChanged(changed);
         return plan;
+    }
+
+    if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
+        WrapZeroOnNullCountBindings(plan.get());
     }
 
     if (join->join_type == JOIN_SINGLE) {
