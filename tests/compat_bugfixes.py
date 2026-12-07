@@ -1128,6 +1128,66 @@ INSERT INTO t_int_bool_cast VALUES
     )
 
 
+def test_bug19():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE COLLATION nd_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE t_coll (
+  id int,
+  grp int,
+  s_nd text COLLATE nd_ci,
+  s_icu text COLLATE "en-US-x-icu"
+);
+CREATE TABLE t_coll_r (
+  id int,
+  s_nd text COLLATE nd_ci,
+  s_icu text COLLATE "en-US-x-icu"
+);
+INSERT INTO t_coll VALUES
+  (1, 1, 'abc', 'abc'),
+  (2, 1, 'ABC', 'ABC'),
+  (3, 1, 'aBc', 'aBc'),
+  (4, 2, 'café', 'cafe'),
+  (5, 2, 'CAFE', 'CAFE'),
+  (6, 2, NULL, NULL);
+INSERT INTO t_coll_r VALUES
+  (10, 'ABC', 'ABC'),
+  (11, 'cafe', 'cafe'),
+  (12, 'xyz', 'xyz');
+""")
+    assert_parity(
+        'bug19_nondet_icu_hash_join_fallback',
+        'SELECT l.id, r.id FROM t_coll l JOIN t_coll_r r ON l.s_nd = r.s_nd ORDER BY l.id, r.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug19_nondet_icu_groupby_fallback',
+        'SELECT grp, COUNT(*) FROM t_coll GROUP BY grp, s_nd ORDER BY grp, COUNT(*);',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug19_nondet_icu_distinct_fallback',
+        'SELECT COUNT(DISTINCT s_nd) FROM t_coll;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug19_nondet_icu_orderby_fallback',
+        'SELECT DISTINCT s_nd FROM t_coll ORDER BY s_nd NULLS LAST;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug19_nondet_icu_window_partition_and_minmax_fallback',
+        'SELECT id, COUNT(*) OVER (PARTITION BY s_nd), MIN(s_nd) OVER (PARTITION BY grp), MAX(s_nd) OVER (PARTITION BY grp) FROM t_coll ORDER BY id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug19_det_icu_hash_join_and_window_minmax_on_yaap',
+        'SELECT l.id, MIN(l.s_icu) OVER (PARTITION BY l.grp), MAX(l.s_icu) OVER (PARTITION BY l.grp) '
+        'FROM t_coll l JOIN t_coll_r r ON l.s_icu = r.s_icu ORDER BY l.id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1149,6 +1209,7 @@ def main():
         test_bug16()
         test_bug17()
         test_bug18()
+        test_bug19()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
