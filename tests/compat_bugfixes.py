@@ -1795,6 +1795,23 @@ INSERT INTO rv_bp_cast VALUES
   (1, 'abcdef', 'x', 'ab  ', 'ab'),
   (2, 'ab    ', ' ', 'xy', 'xy  ');
 
+CREATE TABLE rv_r2_outer (a int);
+CREATE TABLE rv_r2_two (x int);
+CREATE TABLE rv_r2_empty (x int);
+INSERT INTO rv_r2_outer VALUES (0), (1), (2);
+INSERT INTO rv_r2_two VALUES (10), (20);
+
+CREATE TABLE rv_r2_dec (id int, v38_a numeric(38, 0), v38_b numeric(38, 0), v_uncon numeric);
+INSERT INTO rv_r2_dec VALUES
+  (1, 90000000000000000000000000000000000000, 50000000000000000000000000000000000000, 5000000000000000.000),
+  (2, 50000000000000000000000000000000000000, 1, 123.456);
+
+CREATE TABLE rv_r2_inf (id int, f8 float8, s text, v numeric);
+INSERT INTO rv_r2_inf VALUES
+  (1, 'Infinity', 'Infinity', 'Infinity'),
+  (2, '-Infinity', '-Infinity', '-Infinity'),
+  (3, 'NaN', 'NaN', 'NaN');
+
 ANALYZE rv_a;
 ANALYZE rv_b;
 ANALYZE rv_outer;
@@ -1806,6 +1823,11 @@ ANALYZE rv_sum192_b;
 ANALYZE rv_sum192_ov;
 ANALYZE rv_int_txt;
 ANALYZE rv_bp_cast;
+ANALYZE rv_r2_outer;
+ANALYZE rv_r2_two;
+ANALYZE rv_r2_empty;
+ANALYZE rv_r2_dec;
+ANALYZE rv_r2_inf;
 """)
 
     # Finding 1: CollectGroupingFuncNodesWalker & Aggref agglevelsup
@@ -1959,6 +1981,102 @@ ANALYZE rv_bp_cast;
     assert_parity(
         'rv7_bpchar_varchar_predicate_propagation',
         'SELECT a.id, b.id FROM rv_bp_cast a JOIN rv_bp_cast b ON a.c4 = b.vc AND b.vc = b.c4 ORDER BY a.id, b.id;',
+        expect_yaap=True,
+    )
+
+    # Round 2 R2-1: Scalar ungrouped HAVING correlated in condition (no WHERE correlation) must preserve outer rows
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_two',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_two HAVING COUNT(*) = rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_empty',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_empty HAVING COUNT(*) = rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_ineq',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_two HAVING COUNT(*) > rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+
+    # Round 2 R2-2: Explicit ::numeric(p, s) casts on same-type expressions still enforce typmod bounds
+    assert_error(
+        'rv_r2_2_arith_38_0_overflow',
+        'SELECT (v38_a + v38_b)::numeric(38, 0) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_sum_38_0_overflow',
+        'SELECT SUM(v38_a)::numeric(38, 0) FROM rv_r2_dec;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_coalesce_18_3_overflow',
+        'SELECT COALESCE(v_uncon, 0.000)::numeric(18, 3) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_case_18_3_overflow',
+        'SELECT (CASE WHEN id = 1 THEN v_uncon ELSE 0.000 END)::numeric(18, 3) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_2_in_bounds_cast_parity',
+        'SELECT (v38_a + v38_b)::numeric(38, 0), COALESCE(v_uncon, 0.000)::numeric(18, 3) FROM rv_r2_dec WHERE id = 2;',
+        expect_yaap=True,
+    )
+
+    # Round 2 R2-3: +/-Infinity::numeric(p, s) raises numeric field overflow, while NaN and unconstrained ::numeric keep value
+    assert_error(
+        'rv_r2_3_float8_pos_inf_typmod_overflow',
+        'SELECT f8::numeric(10, 2) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_text_neg_inf_typmod_overflow',
+        'SELECT s::numeric(10, 2) FROM rv_r2_inf WHERE id = 2;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_numeric_pos_inf_typmod_overflow',
+        'SELECT v::numeric(10, 2) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_coalesce_inf_18_3_overflow',
+        'SELECT COALESCE(v, 0.000)::numeric(18, 3) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_const_float_inf_typmod_overflow',
+        "SELECT ('Infinity'::float8)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_const_text_neg_inf_typmod_overflow',
+        "SELECT ('-Infinity'::text)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_3_nan_typmod_allowed',
+        'SELECT f8::numeric(10, 2), s::numeric(10, 2), v::numeric(10, 2), v::numeric(18, 3) FROM rv_r2_inf WHERE id = 3;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_3_unconstrained_inf_and_nan_allowed',
+        'SELECT id, f8::numeric, s::numeric, v::numeric FROM rv_r2_inf ORDER BY id;',
         expect_yaap=True,
     )
 

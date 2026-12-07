@@ -5109,6 +5109,243 @@ TestReviewFindingsCoreKernels()
 		for (const char *bad : {"0x", "0x_", "0x__1", "0x1_", "_123", "0o8", "0b2"})
 			expect_err(bad, LogicalType::Integer(), CoreErrorCode::INVALID_TEXT_REPRESENTATION, "integer");
 	}
+
+	/* Round 2 R2-2 / R2-3: NumericTypmod overflow + Infinity rejection (NaN allowed) */
+	{
+		const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+		ExprProgram prog;
+		const uint16_t fid = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastDecToDec, "cast", {dec38_0}, dec38_0,
+			KernelBindData::NumericTypmod(38, 0)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::NumericTypmod(38, 0);
+		st.out = MakeStepOperand(1, dec38_0);
+		std::vector<StepOperand> args{MakeStepOperand(0, dec38_0)};
+		prog.AppendStep(st, &args);
+		prog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		prog.ResolveBindings();
+
+		const NumericWideInt ok_9e37 = WideIntFromInt64(9) * Pow10WideInt(37);
+		const NumericWideInt bad_14e37 = WideIntFromInt64(14) * Pow10WideInt(37);
+		auto expect_dec_overflow = [&](NumericWideInt val) {
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetInt128Constant(0, val, false);
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, prog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		};
+
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetInt128Constant(0, ok_9e37, false);
+			ExprExecutor::Execute(ctx, batch, prog);
+			assert(arena.ConstantInt128(1) == ok_9e37);
+			arena.SetInt128Constant(0, kDecimalNaN, false);
+			ExprExecutor::Execute(ctx, batch, prog);
+			assert(arena.ConstantInt128(1) == kDecimalNaN);
+		}
+		expect_dec_overflow(bad_14e37);
+		expect_dec_overflow(-bad_14e37);
+		expect_dec_overflow(kDecimalInfinity);
+		expect_dec_overflow(kDecimalNegInfinity);
+
+		for (NumericWideInt bad_row : {bad_14e37, kDecimalInfinity})
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			NumericWideInt *src = arena.EnsureInt128Slot(0);
+			arena.EnsureValiditySlot(0);
+			src[0] = kDecimalNaN;
+			src[1] = bad_row;
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, prog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+	}
+
+	{
+		const LogicalType dec10_2 = LogicalType::Decimal(10, 2);
+		ExprProgram fprog;
+		const uint16_t fid = fprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastFloatToDec, "cast", {LogicalType::Double()}, dec10_2,
+			KernelBindData::NumericTypmod(10, 2)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::NumericTypmod(10, 2);
+		st.out = MakeStepOperand(1, dec10_2);
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Double())};
+		fprog.AppendStep(st, &args);
+		fprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		fprog.ResolveBindings();
+
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetDoubleConstant(0, std::numeric_limits<double>::quiet_NaN(), false);
+			ExprExecutor::Execute(ctx, batch, fprog);
+			assert(arena.ConstantInt64(1) == kDecimal64NaN);
+		}
+		for (double inf_val : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()})
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetDoubleConstant(0, inf_val, false);
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, fprog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			double *src = arena.EnsureDoubleSlot(0);
+			arena.EnsureValiditySlot(0);
+			src[0] = 1.5;
+			src[1] = std::numeric_limits<double>::infinity();
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, fprog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+	}
+
+	{
+		const LogicalType dec10_2 = LogicalType::Decimal(10, 2);
+		ExprProgram sprog;
+		const uint16_t fid = sprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToDec, "cast", {LogicalType::Varchar()}, dec10_2,
+			KernelBindData::NumericTypmod(10, 2)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = fid;
+		st.bind_data = KernelBindData::NumericTypmod(10, 2);
+		st.out = MakeStepOperand(1, dec10_2);
+		std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+		sprog.AppendStep(st, &args);
+		sprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		sprog.ResolveBindings();
+
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetStringConstant(0, "NaN", 3, false);
+			ExprExecutor::Execute(ctx, batch, sprog);
+			assert(arena.ConstantInt64(1) == kDecimal64NaN);
+		}
+		for (const char *bad_inf : {"Infinity", "-Infinity", "-inf"})
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetStringConstant(0, bad_inf, static_cast<uint32_t>(std::strlen(bad_inf)), false);
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, sprog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			EvalStringRef *src = arena.EnsureStringSlot(0);
+			arena.EnsureValiditySlot(0);
+			src[0] = arena.StoreStringBytes("1.5", 3);
+			src[1] = arena.StoreStringBytes("Infinity", 8);
+			bool threw = false;
+			try
+			{
+				ExprExecutor::Execute(ctx, batch, sprog);
+			}
+			catch (const CoreEvalError &e)
+			{
+				threw = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE &&
+						 std::string(e.what()).find("numeric field overflow") != std::string::npos);
+			}
+			assert(threw);
+		}
+		{
+			const LogicalType dec_uncon = LogicalType::Decimal(18, 3);
+			ExprProgram uprog;
+			const uint16_t ufid = uprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+				NativeKernelId::kCastStrToDec, "cast", {LogicalType::Varchar()}, dec_uncon,
+				KernelBindData::None()));
+			SerializedExprStep ust{};
+			ust.kind = StepKind::CALL_SCALAR;
+			ust.func_binding_idx = ufid;
+			ust.bind_data = KernelBindData::None();
+			ust.out = MakeStepOperand(1, dec_uncon);
+			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+			uprog.AppendStep(ust, &args);
+			uprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+			uprog.ResolveBindings();
+
+			TestEvalBatchArena arena;
+			arena.phys_count = 1;
+			EvalBatch batch{1, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			arena.SetStringConstant(0, "-Infinity", 9, false);
+			ExprExecutor::Execute(ctx, batch, uprog);
+			assert(arena.ConstantInt64(1) == kDecimal64NegInfinity);
+		}
+	}
 }
 
 }  // namespace
