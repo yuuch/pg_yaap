@@ -128,11 +128,12 @@ static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
  * An update that knows its input is finite only adds to the sum and to the low
  * bits of the word, which keeps flags that are already there.
  */
-constexpr int64_t kDecSumFlagNaN    = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNaN;
-constexpr int64_t kDecSumFlagPosInf = yaap::core::agg_kernels::DecimalSumStateOps::kFlagPosInf;
-constexpr int64_t kDecSumFlagNegInf = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNegInf;
-constexpr int64_t kDecSumCountMask  = yaap::core::agg_kernels::DecimalSumStateOps::kCountMask;
-constexpr int64_t kDecSumFlags      = yaap::core::agg_kernels::DecimalSumStateOps::kFlagsMask;
+constexpr int64_t kDecSumFlagNaN      = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNaN;
+constexpr int64_t kDecSumFlagPosInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagPosInf;
+constexpr int64_t kDecSumFlagNegInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNegInf;
+constexpr int64_t kDecSumFlagOverflow = yaap::core::agg_kernels::DecimalSumStateOps::kFlagOverflow;
+constexpr int64_t kDecSumCountMask    = yaap::core::agg_kernels::DecimalSumStateOps::kCountMask;
+constexpr int64_t kDecSumFlags        = yaap::core::agg_kernels::DecimalSumStateOps::kFlagsMask;
 
 /* The flag of a special value (a 128-bit-bank code); 0 for a finite one. */
 inline int64_t

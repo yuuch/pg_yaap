@@ -4134,6 +4134,37 @@ TestAggStateKernels()
 	assert(DecimalSumStateOps::TryFinalizeSum(dec1, has_val, is_special, dec_out));
 	assert(has_val && is_special && dec_out == kDecimalNaN);
 
+	/* DecimalSumStateOps 128-bit signed overflow detection */
+	const NumericWideInt huge_pos = (kDecimalInfinity / 3) * 2;
+	alignas(16) uint8_t ov1[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(!DecimalSumStateOps::TryFinalizeAvg(ov1, 1, has_val, is_special, dec_out));
+	/* Wrapping all the way back into positive range must still be caught */
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov1, huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	/* Negative overflow via AddValue */
+	alignas(16) uint8_t ov_neg[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
+	DecimalSumStateOps::AddValue(ov_neg, -huge_pos);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov_neg, has_val, is_special, dec_out));
+	/* Overflow during Combine */
+	alignas(16) uint8_t ov_c1[DecimalSumStateOps::kStateSize]{};
+	alignas(16) uint8_t ov_c2[DecimalSumStateOps::kStateSize]{};
+	DecimalSumStateOps::AddFinite(ov_c1, huge_pos);
+	DecimalSumStateOps::AddFinite(ov_c2, huge_pos);
+	DecimalSumStateOps::Combine(ov_c1, ov_c2);
+	assert(!DecimalSumStateOps::TryFinalizeSum(ov_c1, has_val, is_special, dec_out));
+	/* Special values still dominate over finite overflow */
+	DecimalSumStateOps::AddValue(ov1, kDecimalInfinity);
+	assert(DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalInfinity);
+	DecimalSumStateOps::AddValue(ov1, kDecimalNaN);
+	assert(DecimalSumStateOps::TryFinalizeSum(ov1, has_val, is_special, dec_out));
+	assert(has_val && is_special && dec_out == kDecimalNaN);
+
 	/* WelfordStddevStateOps */
 	alignas(8) uint8_t sd1[WelfordStddevStateOps::kStateSize];
 	alignas(8) uint8_t sd2[WelfordStddevStateOps::kStateSize];
