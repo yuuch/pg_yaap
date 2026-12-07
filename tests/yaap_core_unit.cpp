@@ -1903,6 +1903,56 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 		sarena.SetStringConstant(0, "inf", 3, false);
 		ExprExecutor::Execute(ctx, sbatch, sp8);
 		assert(std::isinf(sarena.ConstantDouble(1)) && sarena.ConstantDouble(1) > 0.0);
+
+		/* String -> integer (PG underscore separators) & String -> boolean (PG prefixes) */
+		ExprProgram sp_i4, sp_i8, sp_u32, sp_b;
+		const uint16_t f_s2i4 = sp_i4.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "int4", {LogicalType::Varchar()}, LogicalType::Integer()));
+		const uint16_t f_s2i8 = sp_i8.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "int8", {LogicalType::Varchar()}, LogicalType::Bigint()));
+		const uint16_t f_s2u32 = sp_u32.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "oid", {LogicalType::Varchar()}, LogicalType::UInteger()));
+		const uint16_t f_s2b = sp_b.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToInt, "bool", {LogicalType::Varchar()}, LogicalType::Boolean()));
+		sp_i4.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2i4, {}, 0, 0, MakeStepOperand(3, LogicalType::Integer()), 0, 0, 0}, &sargs);
+		sp_i4.exprs.push_back(BoundExprDesc{0, 1, 3, 0, 0});
+		sp_i4.ResolveBindings();
+		sp_i8.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2i8, {}, 0, 0, MakeStepOperand(4, LogicalType::Bigint()), 0, 0, 0}, &sargs);
+		sp_i8.exprs.push_back(BoundExprDesc{0, 1, 4, 0, 0});
+		sp_i8.ResolveBindings();
+		sp_u32.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2u32, {}, 0, 0, MakeStepOperand(5, LogicalType::UInteger()), 0, 0, 0}, &sargs);
+		sp_u32.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+		sp_u32.ResolveBindings();
+		sp_b.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2b, {}, 0, 0, MakeStepOperand(6, LogicalType::Boolean()), 0, 0, 0}, &sargs);
+		sp_b.exprs.push_back(BoundExprDesc{0, 1, 6, 0, 0});
+		sp_b.ResolveBindings();
+
+		sarena.SetStringConstant(0, "1_000", 5, false);
+		ExprExecutor::Execute(ctx, sbatch, sp_i4);
+		assert(sarena.ConstantInt32(3) == 1000);
+
+		sarena.SetStringConstant(0, " -1_000_000 ", 12, false);
+		ExprExecutor::Execute(ctx, sbatch, sp_i8);
+		assert(sarena.ConstantInt64(4) == -1000000LL);
+
+		for (const char *bad_int : {"_1", "1_", "1__0", "+_1", "-_1"})
+			expect_s2f_err(sp_i4, bad_int, CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+		expect_s2f_err(sp_u32, "1_0", CoreErrorCode::INVALID_TEXT_REPRESENTATION);
+
+		for (const char *tb : {"t", "tr", "tru", "true", " tR ", "y", "yE", "yes", "on", "1"})
+		{
+			sarena.SetStringConstant(0, tb, static_cast<uint32_t>(std::strlen(tb)), false);
+			ExprExecutor::Execute(ctx, sbatch, sp_b);
+			assert(sarena.ConstantUInt8(6) == 1);
+		}
+		for (const char *fb : {"f", "fa", "fal", "fals", "false", "fAl", "n", "no", "oF", "off", "0"})
+		{
+			sarena.SetStringConstant(0, fb, static_cast<uint32_t>(std::strlen(fb)), false);
+			ExprExecutor::Execute(ctx, sbatch, sp_b);
+			assert(sarena.ConstantUInt8(6) == 0);
+		}
+		for (const char *bad_b : {"o", "truee", "offf", "yesno"})
+			expect_s2f_err(sp_b, bad_b, CoreErrorCode::INVALID_TEXT_REPRESENTATION);
 	}
 }
 

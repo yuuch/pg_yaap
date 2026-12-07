@@ -1394,6 +1394,23 @@ EqualsIgnoreCaseAscii(const char *p, size_t n, const char *lit) noexcept
 	return true;
 }
 
+inline bool
+IsPrefixIgnoreCaseAscii(const char *p, size_t n, const char *lit, size_t min_len) noexcept
+{
+	const size_t ln = std::strlen(lit);
+	if (n < min_len || n > ln)
+		return false;
+	for (size_t i = 0; i < n; ++i)
+	{
+		unsigned char a = static_cast<unsigned char>(p[i]);
+		if (a >= 'A' && a <= 'Z')
+			a = static_cast<unsigned char>(a + ('a' - 'A'));
+		if (a != static_cast<unsigned char>(lit[i]))
+			return false;
+	}
+	return true;
+}
+
 inline int64_t
 ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 {
@@ -1412,13 +1429,15 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 	{
 		const size_t n = e - b;
 		const char *p = data + b;
-		if (EqualsIgnoreCaseAscii(p, n, "t") || EqualsIgnoreCaseAscii(p, n, "true") ||
-			EqualsIgnoreCaseAscii(p, n, "y") || EqualsIgnoreCaseAscii(p, n, "yes") ||
-			EqualsIgnoreCaseAscii(p, n, "on") || EqualsIgnoreCaseAscii(p, n, "1"))
+		if (IsPrefixIgnoreCaseAscii(p, n, "true", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "yes", 1) ||
+			EqualsIgnoreCaseAscii(p, n, "on") ||
+			(n == 1 && p[0] == '1'))
 			return 1;
-		if (EqualsIgnoreCaseAscii(p, n, "f") || EqualsIgnoreCaseAscii(p, n, "false") ||
-			EqualsIgnoreCaseAscii(p, n, "n") || EqualsIgnoreCaseAscii(p, n, "no") ||
-			EqualsIgnoreCaseAscii(p, n, "off") || EqualsIgnoreCaseAscii(p, n, "0"))
+		if (IsPrefixIgnoreCaseAscii(p, n, "false", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "no", 1) ||
+			IsPrefixIgnoreCaseAscii(p, n, "off", 2) ||
+			(n == 1 && p[0] == '0'))
 			return 0;
 		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 							"invalid input syntax for type boolean: \"" + std::string(p, n) + "\"");
@@ -1462,13 +1481,24 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 	const uint64_t limit = neg
 		? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
 		: static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+	bool prev_digit = false;
 	for (size_t i = b; i < e; ++i)
 	{
 		unsigned char ch = static_cast<unsigned char>(data[i]);
+		if (ch == '_')
+		{
+			if (!prev_digit || (i + 1 >= e) || !std::isdigit(static_cast<unsigned char>(data[i + 1])))
+				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+									"invalid input syntax for type integer: \"" +
+										std::string(data, len) + "\"");
+			prev_digit = false;
+			continue;
+		}
 		if (!std::isdigit(ch))
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 								"invalid input syntax for type integer: \"" +
 									std::string(data, len) + "\"");
+		prev_digit = true;
 		const uint64_t digit = static_cast<uint64_t>(ch - '0');
 		if (mag > (limit - digit) / 10ULL)
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,

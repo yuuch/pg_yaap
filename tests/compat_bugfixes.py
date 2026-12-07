@@ -1074,6 +1074,60 @@ INSERT INTO t_flt_cast VALUES
     )
 
 
+def test_bug18():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE t_int_bool_cast (id int, s_int text, s_bool text);
+INSERT INTO t_int_bool_cast VALUES
+  (1, '1_000', '  tR '),
+  (2, '-1_000_000', 'tRu'),
+  (3, '+1_2', 'fAl'),
+  (4, '  12_34_5 ', 'yE'),
+  (5, '0_0', 'oF'),
+  (6, '10', 'on'),
+  (7, '_1', 'o'),
+  (8, '1_', 'truee'),
+  (9, '1__0', 'offf'),
+  (10, '+_1', 'yesno'),
+  (11, '1_0', NULL);
+""")
+    assert_parity(
+        'bug18_valid_int_underscores_and_bool_prefixes',
+        'SELECT id, s_int::int4, s_int::int8, s_bool::bool FROM t_int_bool_cast WHERE id <= 6 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug18_valid_int2_underscores',
+        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id IN (1, 3, 4, 5, 6) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug18_int2_underscore_overflow',
+        'SELECT id, s_int::int2 FROM t_int_bool_cast WHERE id = 2;',
+        'out of range',
+        expect_yaap=True,
+    )
+    for bad_id in (7, 8, 9, 10):
+        assert_error(
+            f'bug18_invalid_int_underscore_{bad_id}',
+            f'SELECT id, s_int::int4 FROM t_int_bool_cast WHERE id = {bad_id};',
+            'invalid input syntax',
+            expect_yaap=True,
+        )
+        assert_error(
+            f'bug18_invalid_bool_prefix_{bad_id}',
+            f'SELECT id, s_bool::bool FROM t_int_bool_cast WHERE id = {bad_id};',
+            'invalid input syntax',
+            expect_yaap=True,
+        )
+    assert_error(
+        'bug18_oid_rejects_underscore',
+        'SELECT id, s_int::oid FROM t_int_bool_cast WHERE id = 11;',
+        'invalid input syntax',
+        expect_yaap=None,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1094,6 +1148,7 @@ def main():
         test_bug15()
         test_bug16()
         test_bug17()
+        test_bug18()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
