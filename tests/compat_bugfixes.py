@@ -125,8 +125,22 @@ INSERT INTO t_wrap128_spec VALUES
   (2, 90000000000000000000000000000000000, NULL),
   (3, 0, 'Infinity'),
   (4, 0, 'NaN');
+
+-- Bug 2: EXISTS / NOT EXISTS / IN inside OR, CASE, projection (JOIN_MARK null_aware_mark)
+CREATE TABLE repro_d (k int);
+INSERT INTO repro_d VALUES (1), (2), (NULL);
+CREATE TABLE repro_e (k int);
+INSERT INTO repro_e VALUES (1), (NULL);
+CREATE TABLE repro_e_nonull (k int);
+INSERT INTO repro_e_nonull VALUES (1);
+CREATE TABLE repro_e_empty (k int);
+
 ANALYZE t_wrap128;
 ANALYZE t_wrap128_spec;
+ANALYZE repro_d;
+ANALYZE repro_e;
+ANALYZE repro_e_nonull;
+ANALYZE repro_e_empty;
 """)
 
 
@@ -188,10 +202,60 @@ def test_bug1():
     )
 
 
+def test_bug2():
+    assert_parity(
+        'bug2_or_not_exists_with_nulls',
+        'SELECT k FROM repro_d d WHERE d.k = 99 OR NOT EXISTS (SELECT 1 FROM repro_e e WHERE e.k = d.k) ORDER BY k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_or_exists_with_nulls',
+        'SELECT k FROM repro_d d WHERE d.k = 2 OR EXISTS (SELECT 1 FROM repro_e e WHERE e.k = d.k) ORDER BY k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_proj_exists_with_nulls',
+        'SELECT d.k, EXISTS (SELECT 1 FROM repro_e e WHERE e.k = d.k) FROM repro_d d ORDER BY d.k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_case_not_exists_with_nulls',
+        "SELECT d.k, CASE WHEN NOT EXISTS (SELECT 1 FROM repro_e e WHERE e.k = d.k) THEN 'miss' ELSE 'hit' END "
+        'FROM repro_d d ORDER BY d.k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_or_not_exists_empty_inner',
+        'SELECT k FROM repro_d d WHERE d.k = 99 OR NOT EXISTS (SELECT 1 FROM repro_e_empty e WHERE e.k = d.k) ORDER BY k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_or_not_in_preserves_3valued_null',
+        'SELECT k FROM repro_d d WHERE d.k = 99 OR d.k NOT IN (SELECT e.k FROM repro_e e) ORDER BY k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_proj_in_preserves_3valued_null',
+        'SELECT d.k, d.k IN (SELECT e.k FROM repro_e e) FROM repro_d d ORDER BY d.k NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug2_in_is_false_with_nulls',
+        'SELECT d.k FROM repro_d d WHERE (d.k IN (SELECT e.k FROM repro_e e)) IS FALSE ORDER BY d.k NULLS LAST;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'bug2_proj_in_nonull_inner',
+        'SELECT d.k, d.k IN (SELECT e.k FROM repro_e_nonull e) FROM repro_d d ORDER BY d.k NULLS LAST;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
         test_bug1()
+        test_bug2()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

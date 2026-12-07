@@ -367,7 +367,7 @@ struct HashJoinOpBody {
 	uint8_t                   null_keys_match;
 	uint8_t                   n_runtime_filters;
 	uint8_t                   runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS];
-	uint8_t                   _rf_pad0;
+	uint8_t                   null_aware_mark;
 	uint16_t                  _pad0;
 	uint32_t                  max_rows;
 };

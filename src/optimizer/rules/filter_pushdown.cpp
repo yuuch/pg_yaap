@@ -447,6 +447,10 @@ struct JoinConditionPushPolicy {
 JoinConditionPushPolicy GetJoinConditionPushPolicy(const LogicalOperator& join_plan) {
     if (join_plan.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
         join_plan.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+        auto& dep = static_cast<const LogicalComparisonJoin&>(join_plan);
+        if (dep.join_type == JOIN_MARK && dep.null_aware_mark) {
+            return {false, false, false};
+        }
         return {false, true, false};
     }
     if (join_plan.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -470,6 +474,7 @@ JoinConditionPushPolicy GetJoinConditionPushPolicy(const LogicalOperator& join_p
         case JOIN_ANTI:
             return {false, true, false};
         case JOIN_MARK:
+            return {false, !join.null_aware_mark, false};
         case JOIN_SINGLE:
             return {false, true, false};
         default:

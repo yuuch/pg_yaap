@@ -299,7 +299,7 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 		out.body.hash_join.runtime_filters[i] = op.runtime_filter_dp(i);
 		out.body.hash_join.runtime_filter_key_idx[i] = op.runtime_filter_key_idx(i);
 	}
-	out.body.hash_join._rf_pad0 = 0;
+	out.body.hash_join.null_aware_mark = op.null_aware_mark() ? 1 : 0;
 	out.body.hash_join.n_left_keys = op.n_left_keys();
 	out.body.hash_join.n_right_keys = op.n_right_keys();
 	out.body.hash_join.output_column_count = op.output_column_count();
@@ -503,6 +503,7 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					op.body.hash_join.runtime_filter_key_idx[i]);
 			}
 			join->set_null_keys_match(op.body.hash_join.null_keys_match != 0);
+			join->set_null_aware_mark(op.body.hash_join.null_aware_mark != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
 				return std::make_unique<PhysicalHashJoinProbe>(
 					std::move(join), const_cast<OpDescriptor *>(&op));

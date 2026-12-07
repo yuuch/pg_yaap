@@ -194,6 +194,7 @@ public:
     bool has_mark_index = false;
     bool invert_result = false;
     bool null_keys_match = false;
+    bool null_aware_mark = false;
     std::vector<ColumnBinding> correlated_columns;
     std::vector<Expression*> conditions;
 

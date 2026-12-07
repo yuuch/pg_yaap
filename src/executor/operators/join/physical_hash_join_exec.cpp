@@ -1569,6 +1569,8 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	const bool mark_filter_not = join_mode == HashJoinMatchMode::MARK_FILTER_NOT;
 	const bool null_keys_match = null_keys_match_ ||
 		(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
+	const bool null_aware_mark = null_aware_mark_ ||
+		(desc_ != nullptr && desc_->body.hash_join.null_aware_mark != 0);
 	const bool has_join_filter = (filter_program_desc.n_exprs > 0);
 	const bool needs_build_row =
 		(has_join_filter && n_filter_inputs > 0) ||
@@ -1986,8 +1988,9 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					marker_states[0] = 1;
 				else if (build_rows_total == 0)
 					marker_states[0] = 0;
-				else if (op_state.cursor.probe_key_null ||
-					pg_atomic_read_u32(&payload->build_has_null_key) != 0)
+				else if (null_aware_mark &&
+					(op_state.cursor.probe_key_null ||
+					 pg_atomic_read_u32(&payload->build_has_null_key) != 0))
 					marker_states[0] = 2;
 				else
 					marker_states[0] = 0;

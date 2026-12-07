@@ -654,7 +654,8 @@ std::unique_ptr<yaap::LogicalOperator>
 BuildDependentJoin(QueryBinder &binder,
 				   std::unique_ptr<yaap::LogicalOperator> left,
 				   yaap::BoundSubqueryExpression *subquery,
-				   bool negated)
+				   bool negated,
+				   bool top_level_where = false)
 {
 	if (!subquery || !subquery->subquery_plan)
 		throw yaap::UnsupportedQueryException("Unsupported subquery predicate");
@@ -696,7 +697,7 @@ BuildDependentJoin(QueryBinder &binder,
 		}
 	}
 
-	if (subquery->sublink_name == "ANY" && negated)
+	if (subquery->sublink_name == "ANY" && (negated || !top_level_where))
 	{
 		bool has_equality = false;
 		bool keys_proven_not_null = true;
@@ -2214,7 +2215,7 @@ QueryBinder::BindQuery(::Query *pg_query)
 			if (top_subq)
 			{
 				const bool negated = IsNotConjunction(we.get());
-				plan = BuildDependentJoin(*this, std::move(plan), top_subq, negated);
+				plan = BuildDependentJoin(*this, std::move(plan), top_subq, negated, true);
 				continue;
 			}
 			PromoteScalarSubqueryExpression(we, plan, *this);

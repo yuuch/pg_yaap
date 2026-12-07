@@ -1521,6 +1521,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		static_cast<uint16_t>(build_keys.size()),
 		EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows));
 	join_op->set_null_keys_match(join.null_keys_match);
+	join_op->set_null_aware_mark(join.null_aware_mark);
 	if (swap_sides)
 	{
 		join_op->AddChild(std::move(right_child.op));

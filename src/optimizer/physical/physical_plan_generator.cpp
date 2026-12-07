@@ -973,6 +973,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
     hash_join->has_mark_index = op.has_mark_index;
     hash_join->invert_result = op.invert_result;
     hash_join->null_keys_match = op.null_keys_match;
+    hash_join->null_aware_mark = op.null_aware_mark;
     hash_join->children.push_back(std::move(left));
     hash_join->children.push_back(std::move(right));
     const bool semi_or_anti = op.join_type == JOIN_SEMI || op.join_type == JOIN_ANTI;
