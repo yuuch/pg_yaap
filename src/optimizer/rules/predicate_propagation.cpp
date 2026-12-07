@@ -7,6 +7,59 @@
 
 namespace yaap {
 
+namespace {
+
+template <typename Callback>
+void VisitSafePredicateChildren(LogicalOperator* op, Callback&& cb) {
+    if (!op) {
+        return;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_FILTER:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (auto& child : op->children) {
+                if (child) {
+                    cb(child);
+                }
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* join = static_cast<LogicalComparisonJoin*>(op);
+            switch (join->join_type) {
+                case JOIN_INNER:
+                    for (auto& child : op->children) {
+                        if (child) {
+                            cb(child);
+                        }
+                    }
+                    break;
+                case JOIN_LEFT:
+                case JOIN_SEMI:
+                case JOIN_ANTI:
+                case JOIN_SINGLE:
+                case JOIN_MARK:
+                    if (!op->children.empty() && op->children[0]) {
+                        cb(op->children[0]);
+                    }
+                    break;
+                case JOIN_RIGHT:
+                    if (op->children.size() >= 2 && op->children[1]) {
+                        cb(op->children[1]);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+} // namespace
+
 OptimizerPass PredicatePropagation::Pass() const {
     return OptimizerPass::PREDICATE_PROPAGATION;
 }
@@ -96,9 +149,7 @@ void PredicatePropagation::CollectEqualities(LogicalOperator* op, std::vector<Ex
             }
             break;
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op);
             if (join->join_type == JOIN_INNER) {
                 for (auto& expression : join->conditions) {
@@ -117,9 +168,9 @@ void PredicatePropagation::CollectEqualities(LogicalOperator* op, std::vector<Ex
             break;
     }
 
-    for (auto& child : op->children) {
+    VisitSafePredicateChildren(op, [&](std::unique_ptr<LogicalOperator>& child) {
         CollectEqualities(child.get(), equalities);
-    }
+    });
 }
 
 std::string PredicatePropagation::SerializeExpression(Expression* expression) const {
@@ -412,12 +463,12 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
             }
             break;
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             auto* join = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& expression : join->conditions) {
-                process_expression(expression.get());
+            if (join->join_type == JOIN_INNER) {
+                for (auto& expression : join->conditions) {
+                    process_expression(expression.get());
+                }
             }
             break;
         }
@@ -535,9 +586,9 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::InjectFilters(
         return nullptr;
     }
 
-    for (auto& child : plan->children) {
+    VisitSafePredicateChildren(plan.get(), [&](std::unique_ptr<LogicalOperator>& child) {
         child = InjectFilters(std::move(child), filters);
-    }
+    });
 
     if (plan->type == LogicalOperatorType::LOGICAL_GET) {
         auto* get = static_cast<LogicalGet*>(plan.get());
@@ -561,6 +612,10 @@ std::unique_ptr<LogicalOperator> PredicatePropagation::Rewrite(std::unique_ptr<L
     if (plan->type != LogicalOperatorType::LOGICAL_FILTER &&
         plan->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
         plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return plan;
+    }
+    if (plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+        static_cast<LogicalComparisonJoin*>(plan.get())->join_type != JOIN_INNER) {
         return plan;
     }
 

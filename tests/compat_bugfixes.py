@@ -1252,6 +1252,51 @@ FROM generate_series(1, 120000) AS i;
         print(f'[INFO] bug21_{label} elapsed={elapsed:.3f}s ({expected_op})', flush=True)
 
 
+def test_bug22():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE w10_left (id int, k8 int);
+CREATE TABLE w10_right (id int, k8 int);
+INSERT INTO w10_left VALUES (1, 1), (2, 2), (3, 3), (4, 1);
+INSERT INTO w10_right VALUES (10, 1), (20, 2), (30, 3);
+""")
+    assert_parity(
+        'bug22_left_join_disjunctive_on',
+        'SELECT l.id, r.id FROM w10_left l '
+        'LEFT JOIN w10_right r ON l.k8 = r.k8 AND ((l.id = 1 AND r.id = 10) OR (l.id = 2 AND r.id = 20)) '
+        'ORDER BY l.id, r.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug22_right_join_disjunctive_on',
+        'SELECT l.id, r.id FROM w10_left l '
+        'RIGHT JOIN w10_right r ON l.k8 = r.k8 AND ((l.id = 1 AND r.id = 10) OR (l.id = 2 AND r.id = 20)) '
+        'ORDER BY l.id NULLS LAST, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug22_full_join_disjunctive_on',
+        'SELECT l.id, r.id FROM w10_left l '
+        'FULL JOIN w10_right r ON l.k8 = r.k8 AND ((l.id = 1 AND r.id = 10) OR (l.id = 2 AND r.id = 20)) '
+        'ORDER BY l.id NULLS LAST, r.id NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug22_inner_join_disjunctive_on',
+        'SELECT l.id, r.id FROM w10_left l '
+        'JOIN w10_right r ON l.k8 = r.k8 AND ((l.id = 1 AND r.id = 10) OR (l.id = 2 AND r.id = 20)) '
+        'ORDER BY l.id, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug22_left_join_where_preserved_and_disjunct_on_nullable',
+        'SELECT l.id, r.id FROM w10_left l '
+        'LEFT JOIN w10_right r ON l.k8 = r.k8 AND (r.id = 10 OR r.id = 20) '
+        'WHERE l.id IN (1, 3, 4) ORDER BY l.id, r.id NULLS LAST;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1276,6 +1321,7 @@ def main():
         test_bug19()
         test_bug20()
         test_bug21()
+        test_bug22()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
