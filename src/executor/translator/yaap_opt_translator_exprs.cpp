@@ -222,9 +222,6 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	{
 		if (agg->is_distinct)
 		{
-			if (compiled.phys == PhysicalType::FLOAT32 ||
-				compiled.phys == PhysicalType::FLOAT64)
-				return false;
 			out_kind = TdcAggKind::COUNT_DISTINCT_NONNULL;
 			out_input_is_string = (compiled.phys == PhysicalType::STRING);
 		}

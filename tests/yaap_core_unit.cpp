@@ -119,14 +119,35 @@ TestTypesAndRegistry()
 	assert(LogicalType::Decimal(30, 6).physical_type == PhysicalType::INT128);
 	assert(LogicalType::Decimal(15, 2) != LogicalType::Decimal(30, 6));
 
+	const LogicalType dec8_2 = LogicalType::Decimal(8, 2);
 	const LogicalType dec15_2 = LogicalType::Decimal(15, 2);
+	const LogicalType dec18_2 = LogicalType::Decimal(18, 2);
+	const LogicalType dec18_0 = LogicalType::Decimal(18, 0);
 	const LogicalType dec30_6 = LogicalType::Decimal(30, 6);
+	const LogicalType mul_small = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kMulDec, dec8_2, dec8_2, false);
+	assert(mul_small == LogicalType::Decimal(18, 4));
+	assert(mul_small.physical_type == PhysicalType::INT64);
 	const LogicalType mul_res = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kMulDec, dec15_2, dec15_2, false);
-	assert(mul_res == LogicalType::Decimal(18, 4));
+	assert(mul_res == LogicalType::Decimal(38, 4));
+	assert(mul_res.physical_type == PhysicalType::INT128);
+	const LogicalType mul_18_2 = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kMulDec, dec18_2, dec18_2, false);
+	assert(mul_18_2 == LogicalType::Decimal(38, 4));
+	assert(mul_18_2.physical_type == PhysicalType::INT128);
+	const LogicalType add_18_0 = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kAddDec, dec18_0, dec18_0, false);
+	assert(add_18_0 == LogicalType::Decimal(38, 0));
+	assert(add_18_0.physical_type == PhysicalType::INT128);
+	const LogicalType div_small = yaap::ComputeDecimalBinaryResultType(
+		NativeKernelId::kDivDec, dec8_2, dec8_2, true);
+	assert(div_small == LogicalType::Decimal(18, 6));
+	assert(div_small.physical_type == PhysicalType::INT64);
 	const LogicalType div_const = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kDivDec, dec15_2, dec15_2, true);
-	assert(div_const == LogicalType::Decimal(18, 6));
+	assert(div_const == LogicalType::Decimal(38, 6));
+	assert(div_const.physical_type == PhysicalType::INT128);
 	const LogicalType add_wide = yaap::ComputeDecimalBinaryResultType(
 		NativeKernelId::kAddDec, dec15_2, dec30_6, false);
 	assert(add_wide == LogicalType::Decimal(38, 6));
@@ -4249,6 +4270,57 @@ TestDecimalStringParsing()
 	assert(!overflow && is_wide && w == -kDecimalNaN);
 }
 
+void
+TestDecimalRoundOverflowAndScalePromotion()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const LogicalType dec38_25 = LogicalType::Decimal(38, 25);
+	const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+	const LogicalType dec38_38 = LogicalType::Decimal(38, 38);
+
+	auto eval_round = [&](LogicalType in_t, LogicalType out_t, NumericWideInt val, int32_t digits) -> NumericWideInt {
+		uint32_t special_flag = 1;
+		decimal_special::Attach(&special_flag);
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		NumericWideInt *src = arena.EnsureInt128Slot(0);
+		auto *sv = arena.EnsureValiditySlot(0);
+		sv->set_all_valid();
+		src[0] = val;
+		src[1] = kDecimalInfinity;
+		src[2] = kDecimalNaN;
+		arena.SetDecimalMayHaveSpecial(0, true);
+
+		ExprProgram p;
+		const uint16_t fid = p.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kRoundDec, "round", {in_t}, out_t,
+			KernelBindData::RoundDigits(digits)));
+		SerializedExprStep s{};
+		s.kind = StepKind::CALL_SCALAR;
+		s.func_binding_idx = fid;
+		s.bind_data = KernelBindData::RoundDigits(digits);
+		s.out = MakeStepOperand(1, out_t);
+		std::vector<StepOperand> args{MakeStepOperand(0, in_t)};
+		p.AppendStep(s, &args);
+		p.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		p.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, p);
+		decimal_special::Detach();
+		assert(arena.TryInt128Slot(1)[1] == kDecimalInfinity);
+		assert(arena.TryInt128Slot(1)[2] == kDecimalNaN);
+		return arena.TryInt128Slot(1)[0];
+	};
+
+	/* in_scale + (-target_digits) = 25 + 14 = 39 >= 39 -> 0 (no Pow10WideInt overflow), preserving Infinity/NaN */
+	assert(eval_round(dec38_25, dec38_0, Pow10WideInt(36), -14) == WideIntFromInt64(0));
+	assert(eval_round(dec38_25, dec38_0, -Pow10WideInt(36), -40) == WideIntFromInt64(0));
+	/* Scale-38 near bank128 ceiling (abs_v + half would overflow without quotient/rem split): ~1.7014 -> 2 */
+	assert(eval_round(dec38_38, dec38_0, kDecimalInfinity - WideIntFromInt64(2), 0) == WideIntFromInt64(2));
+	assert(eval_round(dec38_38, dec38_0, -(kDecimalInfinity - WideIntFromInt64(2)), 0) == WideIntFromInt64(-2));
+}
+
 }  // namespace
 
 int
@@ -4276,6 +4348,7 @@ main()
 	TestOptimizerExplicitStatsProvider();
 	TestAggStateKernels();
 	TestDecimalStringParsing();
+	TestDecimalRoundOverflowAndScalePromotion();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

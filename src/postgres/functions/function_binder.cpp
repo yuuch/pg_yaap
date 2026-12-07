@@ -694,12 +694,20 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			if (children.size() == 2)
 			{
 				int64_t digits = 0;
-				if (TryExtractConstInt64(children[1].get(), digits) && digits >= -18 && digits <= 18)
+				if (TryExtractConstInt64(children[1].get(), digits) &&
+					digits >= std::numeric_limits<int32_t>::min() && digits <= 18)
 				{
 					std::vector<std::unique_ptr<yaap::Expression>> unary;
 					unary.push_back(std::move(children[0]));
-					LogicalType out_t = unary[0]->return_type;
-					out_t.scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
+					const LogicalType &in_t = unary[0]->return_type;
+					const int8_t out_scale = static_cast<int8_t>(std::max<int64_t>(0, digits));
+					const int in_int = std::max<int>(
+						0, static_cast<int>(in_t.precision) - static_cast<int>(in_t.scale));
+					const int carry = (digits < static_cast<int64_t>(in_t.scale)) ? 1 : 0;
+					const int needed_prec = in_int + carry + static_cast<int>(out_scale);
+					const uint8_t out_prec =
+						(in_t.precision > 18 || needed_prec > 18) ? 38 : 18;
+					const LogicalType out_t = LogicalType::Decimal(out_prec, out_scale);
 					return MakeNativeCall("round", NativeKernelId::kRoundDec, std::move(unary), out_t,
 										  KernelBindData::RoundDigits(static_cast<int32_t>(digits)));
 				}

@@ -166,6 +166,29 @@ INSERT INTO t_num_cast_scale VALUES
   (6, NULL, NULL, NULL, NULL, NULL),
   (7, -1.2345::float8, -1.2345::float4, '-1.2345', -12345, -123456789);
 
+-- Bug 6: COUNT(DISTINCT float4/float8), 64->128-bit numeric arithmetic & round promotion
+CREATE TABLE t_bug6_floats (id int, grp int, f8 float8, f4 float4);
+INSERT INTO t_bug6_floats VALUES
+  (1, 1, -0.0::float8, -0.0::float4),
+  (2, 1, 0.0::float8, 0.0::float4),
+  (3, 1, 1.5::float8, 1.5::float4),
+  (4, 1, 'NaN'::float8, 'NaN'::float4),
+  (5, 2, 'NaN'::float8, 'NaN'::float4),
+  (6, 2, 'Infinity'::float8, '-Infinity'::float4),
+  (7, 2, NULL, NULL);
+
+CREATE TABLE t_bug6_arith (
+  id int,
+  n18_2 numeric(18, 2),
+  n18_0 numeric(18, 0),
+  n0_2 numeric(18, 2),
+  n38_18 numeric(38, 18)
+);
+INSERT INTO t_bug6_arith VALUES
+  (1, 100000000.00, 999999999999999999, 0.01, 12345678901234567890.000000000000000000),
+  (2, 123456789012.34, 500000000000000000, 0.02, -9876543210987654321.000000000000000000),
+  (3, NULL, NULL, NULL, NULL);
+
 ANALYZE t_wrap128;
 ANALYZE t_wrap128_spec;
 ANALYZE repro_d;
@@ -176,6 +199,8 @@ ANALYZE t_outer;
 ANALYZE t_inner;
 ANALYZE t_num_parse;
 ANALYZE t_num_cast_scale;
+ANALYZE t_bug6_floats;
+ANALYZE t_bug6_arith;
 """)
 
 
@@ -459,6 +484,36 @@ def test_bug5():
     )
 
 
+def test_bug6():
+    assert_parity(
+        'bug6_count_distinct_float8_float4_ungrouped',
+        'SELECT COUNT(DISTINCT f8), COUNT(DISTINCT f4) FROM t_bug6_floats;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug6_count_distinct_float8_float4_grouped',
+        'SELECT grp, COUNT(DISTINCT f8), COUNT(DISTINCT f4) FROM t_bug6_floats GROUP BY grp ORDER BY grp;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug6_numeric_18_arith_promote_128bit',
+        'SELECT id, n18_2 * n18_2, n18_0 * 20::numeric(18, 0), n18_0 + n18_0, (n18_0 / n0_2)::numeric(28, 2) '
+        'FROM t_bug6_arith ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug6_numeric_round_promote_128bit_and_huge_neg_digits',
+        'SELECT id, round(n18_0, 5), round(n18_0, -1), round(n38_18, -14), round(n38_18, -21), round(n38_18, -40) '
+        'FROM t_bug6_arith ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug6_numeric_round_special_values',
+        "SELECT id, round((sp || '')::numeric, 5) FROM t_wrap128_spec WHERE sp IS NOT NULL ORDER BY id;",
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -467,6 +522,7 @@ def main():
         test_bug3()
         test_bug4()
         test_bug5()
+        test_bug6()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

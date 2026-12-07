@@ -1660,26 +1660,34 @@ DecimalUnaryEvalFinite(NumericWideInt v, int in_scale, int out_scale, int target
 	}
 	else
 	{
-		/* The rounding halves are brought to the target scale with a checked
-		 * multiply and add: a value at the edge of the bank would wrap. */
+		/* The rounding halves use quotient + remainder comparison so large
+		 * scale-38 values near the 128-bit ceiling cannot overflow (abs_v + half). */
 		if (target_digits >= in_scale)
 			return RescaleDecimalUpChecked(v, target_digits - in_scale);
+		const bool is_neg = (v < WideIntFromInt64(0));
+		const NumericWideInt abs_v = is_neg ? -v : v;
 		if (target_digits >= 0)
 		{
-			const NumericWideInt div = Pow10WideInt(in_scale - target_digits);
+			const int diff = in_scale - target_digits;
+			if (diff >= 39)
+				return WideIntFromInt64(0);
+			const NumericWideInt div = Pow10WideInt(diff);
 			const NumericWideInt half = div / WideIntFromInt64(2);
-			NumericWideInt mag = v;
-			if (YAAP_DEC_ADD_CHECKED(mag < WideIntFromInt64(0) ? -mag : mag, half, mag))
-				ThrowDecOverflow128();
-			return v >= WideIntFromInt64(0) ? (mag / div) : -(mag / div);
+			NumericWideInt q = abs_v / div;
+			if (abs_v % div >= half)
+				q = q + WideIntFromInt64(1);
+			return is_neg ? -q : q;
 		}
-		const int neg_digits = -target_digits;
+		const int64_t neg_digits64 = -static_cast<int64_t>(target_digits);
+		if (static_cast<int64_t>(in_scale) + neg_digits64 >= 39)
+			return WideIntFromInt64(0);
+		const int neg_digits = static_cast<int>(neg_digits64);
 		const NumericWideInt div = Pow10WideInt(in_scale + neg_digits);
 		const NumericWideInt half = div / WideIntFromInt64(2);
-		NumericWideInt mag = v;
-		if (YAAP_DEC_ADD_CHECKED(mag < WideIntFromInt64(0) ? -mag : mag, half, mag))
-			ThrowDecOverflow128();
-		const NumericWideInt q = (v >= WideIntFromInt64(0)) ? (mag / div) : -(mag / div);
+		NumericWideInt mag_q = abs_v / div;
+		if (abs_v % div >= half)
+			mag_q = mag_q + WideIntFromInt64(1);
+		const NumericWideInt q = is_neg ? -mag_q : mag_q;
 		return RescaleDecimalUpChecked(q, neg_digits);
 	}
 }
