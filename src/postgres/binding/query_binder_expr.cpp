@@ -17,27 +17,6 @@ LookupOpNameStr(Oid opno)
 	return out;
 }
 
-inline std::unique_ptr<yaap::Expression>
-CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
-				const LogicalType &target,
-				yaap::core::TypeRegistry &reg)
-{
-	if (!expr || !target.IsValid())
-		return expr;
-	if (!expr->return_type.IsValid() ||
-		expr->return_type.id == LogicalTypeId::UNTYPED_NULL)
-	{
-		expr->return_type = target;
-		if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
-			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
-		return expr;
-	}
-	if (expr->return_type.id == target.id &&
-		expr->return_type.scale == target.scale)
-		return expr;
-	return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
-}
-
 inline LogicalType
 ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 								const std::vector<const yaap::Expression *> &branches)
@@ -221,58 +200,6 @@ IsPrefixSliceExpr(const yaap::Expression *expr,
 	return TryParsePositiveIntConstant(func->children[1].get(), out_len);
 }
 
-bool
-ExpressionContainsSubquery(const yaap::Expression *expr)
-{
-	if (expr == nullptr)
-		return false;
-	switch (expr->type)
-	{
-		case yaap::ExpressionType::BOUND_SUBQUERY:
-			return true;
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
-			for (const auto &c : fn->children)
-				if (ExpressionContainsSubquery(c.get()))
-					return true;
-			return false;
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-		{
-			const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(expr);
-			for (const auto &c : conj->children)
-				if (ExpressionContainsSubquery(c.get()))
-					return true;
-			return false;
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
-			for (const auto &c : agg->children)
-				if (ExpressionContainsSubquery(c.get()))
-					return true;
-			return false;
-		}
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
-			for (const auto &chk : c->case_checks)
-			{
-				if (ExpressionContainsSubquery(chk.when_expr.get()) ||
-					ExpressionContainsSubquery(chk.then_expr.get()))
-					return true;
-			}
-			return ExpressionContainsSubquery(c->else_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_CAST:
-			return ExpressionContainsSubquery(
-				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
-		default:
-			return false;
-	}
-}
-
 std::unique_ptr<yaap::Expression>
 BuildPrefixLikePredicate(const yaap::BoundColumnRefExpression &column,
 						 const std::string &prefix)
@@ -342,6 +269,81 @@ SubLinkName(int sublink_type)
 }  // namespace
 
 namespace binder_detail {
+
+std::unique_ptr<yaap::Expression>
+CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
+				const LogicalType &target,
+				TypeRegistry &reg)
+{
+	if (!expr || !target.IsValid())
+		return expr;
+	if (!expr->return_type.IsValid() ||
+		expr->return_type.id == LogicalTypeId::UNTYPED_NULL)
+	{
+		expr->return_type = target;
+		if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
+		return expr;
+	}
+	if (expr->return_type.id == target.id &&
+		expr->return_type.scale == target.scale &&
+		expr->return_type.StoragePhysicalType() == target.StoragePhysicalType() &&
+		expr->return_type.TrimsTrailingSpaces() == target.TrimsTrailingSpaces())
+		return expr;
+	return FunctionBinder::MakeExplicitCast(std::move(expr), target, reg);
+}
+
+bool
+ExpressionContainsSubquery(const yaap::Expression *expr)
+{
+	if (expr == nullptr)
+		return false;
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+			return true;
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			for (const auto &c : fn->children)
+				if (ExpressionContainsSubquery(c.get()))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(expr);
+			for (const auto &c : conj->children)
+				if (ExpressionContainsSubquery(c.get()))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
+			for (const auto &c : agg->children)
+				if (ExpressionContainsSubquery(c.get()))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (ExpressionContainsSubquery(chk.when_expr.get()) ||
+					ExpressionContainsSubquery(chk.then_expr.get()))
+					return true;
+			}
+			return ExpressionContainsSubquery(c->else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return ExpressionContainsSubquery(
+				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
+		default:
+			return false;
+	}
+}
 
 void
 CoerceLagLeadArgs(yaap::WindowFunctionKind kind,

@@ -14,6 +14,8 @@ public:
 private:
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOperator& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalGet& op);
+    std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDummyScan& op);
+    std::unique_ptr<PhysicalOperator> CreatePlan(LogicalValues& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalProjection& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalFilter& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalDistinct& op);

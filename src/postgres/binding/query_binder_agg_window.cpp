@@ -571,8 +571,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
 	{
 		if (pg_query->havingQual != nullptr)
-			throw yaap::UnsupportedQueryException(
-				"Unsupported query shape: HAVING without aggregates or GROUP BY");
+			return std::make_unique<yaap::LogicalDummyScan>(GenerateTableIndex());
 		return input;
 	}
 

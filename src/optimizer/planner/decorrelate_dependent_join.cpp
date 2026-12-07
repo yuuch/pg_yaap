@@ -1065,7 +1065,17 @@ bool DecorrelateDependentJoin::SubtreeHasCorrelatedReferences(
         }
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
+        case LogicalOperatorType::LOGICAL_DUMMY:
             break;
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            const auto* values = static_cast<const LogicalValues*>(op);
+            for (const auto& row : values->rows) {
+                if (!ExpressionsReferenceOnlyAllowedTables(row, allowed_tables)) {
+                    return true;
+                }
+            }
+            break;
+        }
         default:
             return true;
     }
@@ -1109,6 +1119,8 @@ bool DecorrelateDependentJoin::ContainsBlockingOperator(LogicalOperator* op) con
         case LogicalOperatorType::LOGICAL_DELIM_JOIN:
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_VALUES:
             break;
         default:
             return true;
@@ -1669,6 +1681,8 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
         case LogicalOperatorType::LOGICAL_GET:
             return PushDownGet(plan, allowed_tables, lifted_filters);
         case LogicalOperatorType::LOGICAL_DELIM_GET:
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_VALUES:
             return true;
         default:
             return false;

@@ -335,6 +335,35 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
                 }
                 return true;
             }
+            case LogicalOperatorType::LOGICAL_VALUES: {
+                const auto* values = static_cast<const LogicalValues*>(branch);
+                const size_t n_cols = values->projected_columns.empty()
+                    ? values->output_types.size()
+                    : values->projected_columns.size();
+                if (n_cols != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                if (out_types != nullptr) {
+                    out_types->reserve(expected_cols);
+                }
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    auto proj_idx = values->projected_columns.empty()
+                        ? ProjectionIndex{i}
+                        : values->projected_columns[i];
+                    out_bindings.push_back(ColumnBinding{values->table_index, proj_idx});
+                    out_names.push_back(proj_idx.index < values->output_names.size()
+                                            ? values->output_names[proj_idx.index]
+                                            : "column" + std::to_string(i + 1));
+                    if (out_types != nullptr) {
+                        out_types->push_back(proj_idx.index < values->output_types.size()
+                                                 ? values->output_types[proj_idx.index].logical_type
+                                                 : core::LogicalType::Invalid());
+                    }
+                }
+                return true;
+            }
             default:
                 return false;
         }

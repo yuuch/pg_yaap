@@ -25,6 +25,8 @@ namespace pipeline {
 
 enum class PhysicalOperatorType : uint8_t {
 	SEQ_SCAN,
+	DUMMY_SCAN,
+	VALUES_SCAN,
 	DELIM_SCAN,
 	MATERIALIZE,
 	HASH_AGGREGATE,

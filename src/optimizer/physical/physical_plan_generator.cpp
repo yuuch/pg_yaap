@@ -585,6 +585,15 @@ void FinalizeAggregateCanonicalization(PhysicalOperator& op) {
 			VerifyNoBoundAggregateExpressions(scan.filters, "PhysicalTableScan.filters");
 			return;
 		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return;
+		case PhysicalOperatorType::VALUES_SCAN: {
+			auto& values = static_cast<PhysicalValuesScan&>(op);
+			for (const auto& row : values.rows) {
+				VerifyNoBoundAggregateExpressions(row, "PhysicalValuesScan.rows");
+			}
+			return;
+		}
 		case PhysicalOperatorType::PROJECTION: {
 			auto& projection = static_cast<PhysicalProjection&>(op);
 			if (projection.children.size() == 1 && projection.children[0] != nullptr) {
@@ -727,6 +736,10 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
     switch (op.type) {
         case LogicalOperatorType::LOGICAL_GET:
             return CreatePlan(static_cast<LogicalGet&>(op));
+        case LogicalOperatorType::LOGICAL_DUMMY:
+            return CreatePlan(static_cast<LogicalDummyScan&>(op));
+        case LogicalOperatorType::LOGICAL_VALUES:
+            return CreatePlan(static_cast<LogicalValues&>(op));
         case LogicalOperatorType::LOGICAL_FILTER:
             return CreatePlan(static_cast<LogicalFilter&>(op));
         case LogicalOperatorType::LOGICAL_LIMIT:
@@ -760,6 +773,50 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
         default:
             throw std::runtime_error("Unsupported logical operator for physical planning");
     }
+}
+
+std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDummyScan& op) {
+    return std::make_unique<PhysicalDummyScan>(op.table_index, std::max<size_t>(1, EstimateCardinality(op)));
+}
+
+std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalValues& op) {
+    std::vector<std::vector<Expression*>> borrowed_rows;
+    borrowed_rows.reserve(op.rows.size());
+    for (const auto& row : op.rows) {
+        borrowed_rows.push_back(BorrowExpressions(row));
+    }
+    auto scan = std::make_unique<PhysicalValuesScan>(
+        op.table_index,
+        op.output_names,
+        op.output_types,
+        op.projected_columns,
+        std::move(borrowed_rows),
+        op.rows.size());
+    if (op.projected_columns.empty()) {
+        for (size_t idx = 0; idx < op.output_types.size(); ++idx) {
+            std::string cname = idx < op.output_names.size() ? op.output_names[idx] : ("column" + std::to_string(idx + 1));
+            scan->outputs.push_back(OutputColumn{
+                ColumnBinding{op.table_index, ProjectionIndex{idx}},
+                "values",
+                std::move(cname),
+                op.output_types[idx].logical_type});
+        }
+    } else {
+        for (auto proj_idx : op.projected_columns) {
+            std::string cname = proj_idx.index < op.output_names.size()
+                ? op.output_names[proj_idx.index]
+                : ("column" + std::to_string(proj_idx.index + 1));
+            core::LogicalType lt = proj_idx.index < op.output_types.size()
+                ? op.output_types[proj_idx.index].logical_type
+                : core::LogicalType::Invalid();
+            scan->outputs.push_back(OutputColumn{
+                ColumnBinding{op.table_index, proj_idx},
+                "values",
+                std::move(cname),
+                lt});
+        }
+    }
+    return scan;
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet& op) {

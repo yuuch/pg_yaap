@@ -69,6 +69,15 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
             plan.estimated_cardinality = statistics_helper_.Extract(plan).cardinality;
             break;
         }
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            plan.estimated_cardinality = 1;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            const auto& values = static_cast<const LogicalValues&>(plan);
+            plan.estimated_cardinality = values.rows.size();
+            break;
+        }
         case LogicalOperatorType::LOGICAL_FILTER: {
             auto& filter = static_cast<LogicalFilter&>(plan);
             auto input_stats = statistics_helper_.Extract(*filter.children[0]);

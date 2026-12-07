@@ -281,6 +281,8 @@ OpKindShortName(OpKind kind) noexcept
 	switch (kind)
 	{
 		case OpKind::SEQ_SCAN:               return "SEQ_SCAN";
+		case OpKind::DUMMY_SCAN:             return "DUMMY_SCAN";
+		case OpKind::VALUES_SCAN:            return "VALUES_SCAN";
 		case OpKind::DELIM_SCAN:             return "DELIM_SCAN";
 		case OpKind::MATERIALIZE:            return "MATERIALIZE";
 		case OpKind::HASH_AGGREGATE:         return "HASH_AGGREGATE";

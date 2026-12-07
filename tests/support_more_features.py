@@ -326,6 +326,74 @@ INSERT INTO t4_big_r_dup VALUES (12345, 999);
     assert_error('item04_spilled_single_join_dup_error', 'SELECT count(*) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', 'more than one row', expect_yaap=True, extra_setup=mem_extra)
 
 
+def test_item05():
+    # FROM-less SELECT
+    assert_parity('item05_fromless_const', "SELECT 1, 'hello'::text, 3.14;", expect_yaap=True)
+    assert_parity('item05_fromless_where_false', 'SELECT 1 + 2 WHERE false;', expect_yaap=True)
+    assert_parity('item05_fromless_where_true', 'SELECT 1 + 2 WHERE true;', expect_yaap=True)
+    assert_parity('item05_fromless_scalar_subquery', 'SELECT (SELECT count(*) FROM t_base);', expect_yaap=True)
+    assert_parity('item05_fromless_agg', 'SELECT count(*), sum(1);', expect_yaap=True)
+    assert_parity('item05_fromless_agg_where_false', 'SELECT count(*), sum(1) WHERE false;', expect_yaap=True)
+    assert_parity('item05_fromless_union_all', 'SELECT 1 UNION ALL SELECT 2 ORDER BY 1;', expect_yaap=True)
+    assert_parity('item05_fromless_distinct', 'SELECT DISTINCT x FROM (SELECT 1 AS x UNION ALL SELECT 1) s;', expect_yaap=True)
+
+    # Bare HAVING without aggregates or GROUP BY (must not evaluate FROM/WHERE)
+    assert_parity('item05_bare_having_true', 'SELECT 1 FROM t_base WHERE 1 / (id - 1) = 1 HAVING true;', expect_yaap=True)
+    assert_parity('item05_bare_having_false', 'SELECT 1 FROM t_base HAVING false;', expect_yaap=True)
+    assert_parity('item05_bare_having_exists', 'SELECT 1 FROM t_base WHERE 1 / (id - 1) = 1 HAVING EXISTS (SELECT 1 FROM t_base WHERE id = 1);', expect_yaap=True)
+    assert_parity('item05_bare_having_empty_table', 'SELECT 42 FROM t_empty HAVING true;', expect_yaap=True)
+
+    # VALUES (...) scans
+    assert_parity('item05_values_standalone', "VALUES (1, 'a'), (2, 'b') ORDER BY 1;", expect_yaap=True, test_jit_modes=True)
+    assert_numeric_parity(
+        'item05_values_mixed_decimal_scales_and_specials',
+        "SELECT * FROM (VALUES (1, 'a', 1.5), (2, NULL, 2.75), (3, 'c', 3.1234), "
+        "(4, 'd', 'NaN'::numeric), (5, 'e', 'Infinity'::numeric), (6, 'f', '-Infinity'::numeric)) "
+        'AS v(id, s, n) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item05_values_exprs_and_long_strings',
+        "SELECT * FROM (VALUES "
+        "(1 + 2, upper('ab_long_string_values_heap_test'), true, '2026-01-05'::date), "
+        "(4 + 5, lower('ANOTHER_LONG_STRING_VALUE_FOR_HEAP'), false, NULL)) "
+        'AS v(a, b, f, d) ORDER BY a;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item05_values_left_join',
+        'SELECT v.id, t.val FROM (VALUES (1), (2), (99)) AS v(id) LEFT JOIN t_base t ON v.id = t.id ORDER BY v.id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item05_values_pruned_columns',
+        "SELECT count(*), sum(v.c) FROM (VALUES (1, 'unused', 10), (2, 'unused2', 20), (3, NULL, 30)) AS v(a, b, c);",
+        expect_yaap=True,
+    )
+    big_rows = ', '.join(
+        f"({i}, 'long_values_payload_row_{i:04d}_padding')" for i in range(1, 2501)
+    )
+    assert_parity(
+        'item05_values_multichunk_parallel',
+        f'SELECT count(*), min(id), max(id), max(length(s)) FROM (VALUES {big_rows}) AS v(id, s);',
+        expect_yaap=True,
+    )
+    assert_error('item05_values_div_zero', 'SELECT * FROM (VALUES (1 / 0)) AS v(x);', 'division by zero', expect_yaap=True)
+    # LATERAL and subquery inside VALUES fall back cleanly to PG
+    assert_parity(
+        'item05_values_lateral_fallback',
+        'SELECT t.id, v.x FROM t_base t, LATERAL (VALUES (t.id * 10), (t.id * 20)) AS v(x) ORDER BY t.id, v.x;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item05_values_subquery_fallback',
+        'SELECT * FROM (VALUES ((SELECT count(*) FROM t_base))) AS v(c);',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -333,6 +401,7 @@ def main():
         test_item02()
         test_item03()
         test_item04()
+        test_item05()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

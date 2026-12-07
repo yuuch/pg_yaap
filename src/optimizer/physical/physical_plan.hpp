@@ -9,6 +9,8 @@ namespace yaap {
 
 enum class PhysicalOperatorType {
     TABLE_SCAN,
+    DUMMY_SCAN,
+    VALUES_SCAN,
     PROJECTION,
     FILTER,
     DISTINCT,
@@ -66,6 +68,43 @@ public:
           table_index(table_index), pg_rtindex(pg_rtindex), relid(relid), table_name(std::move(table_name)),
           column_types(std::move(column_types)), projected_columns(std::move(projected_columns)),
           filters(std::move(filters)) {}
+};
+
+class PhysicalDummyScan : public PhysicalOperator {
+public:
+    TableIndex table_index;
+
+    PhysicalDummyScan(TableIndex table_index, size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::DUMMY_SCAN, estimated_cardinality),
+          table_index(table_index) {
+        outputs.push_back(OutputColumn{
+            ColumnBinding{table_index, ProjectionIndex{0}},
+            "dummy",
+            "__yaap_dummy",
+            core::LogicalType::Boolean()});
+    }
+};
+
+class PhysicalValuesScan : public PhysicalOperator {
+public:
+    TableIndex table_index;
+    std::vector<std::string> output_names;
+    std::vector<ColumnTypeInfo> column_types;
+    std::vector<ProjectionIndex> projected_columns;
+    std::vector<std::vector<Expression*>> rows;
+
+    PhysicalValuesScan(TableIndex table_index,
+                       std::vector<std::string> output_names,
+                       std::vector<ColumnTypeInfo> column_types,
+                       std::vector<ProjectionIndex> projected_columns,
+                       std::vector<std::vector<Expression*>> rows,
+                       size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::VALUES_SCAN, estimated_cardinality),
+          table_index(table_index),
+          output_names(std::move(output_names)),
+          column_types(std::move(column_types)),
+          projected_columns(std::move(projected_columns)),
+          rows(std::move(rows)) {}
 };
 
 class PhysicalProjection : public PhysicalOperator {

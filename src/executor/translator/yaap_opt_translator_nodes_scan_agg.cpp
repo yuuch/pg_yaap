@@ -669,6 +669,423 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 }
 
 bool
+TranslateDummyScanNode(const PhysicalDummyScan &scan,
+					   LoweringContext &lctx,
+					   OptimizerNodeTranslation &out)
+{
+	PgYaapQueryState *state = lctx.state;
+	if (state == nullptr || state->runtime_dsa == nullptr)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer dummy scan rejected: missing state/runtime_dsa");
+		return false;
+	}
+
+	ColumnSchema col{};
+	if (!MapProjectedExprSchema(yaap::core::LogicalType::Boolean(), lctx.type_registry, 0, col))
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer dummy scan rejected: schema mapping failed");
+		return false;
+	}
+
+	std::vector<ColumnSchema> schema{col};
+	const dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(schema, state->runtime_dsa);
+	const dsa_pointer payload_dp = dsa_allocate0(state->runtime_dsa, sizeof(pg_yaap::pipeline::DummyScanSharedPayload));
+	if (!DsaPointerIsValid(output_schema_dp) || !DsaPointerIsValid(payload_dp))
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer dummy scan rejected: dsa allocation failed");
+		return false;
+	}
+
+	auto *payload = static_cast<pg_yaap::pipeline::DummyScanSharedPayload *>(
+		dsa_get_address(state->runtime_dsa, payload_dp));
+	pg_atomic_init_u32(&payload->emitted, 0);
+
+	out.op = std::make_unique<PipelineDummyScan>(output_schema_dp, payload_dp);
+	out.cols = {ColumnRef{scan.table_index, yaap::ProjectionIndex{0}}};
+	out.schema = std::move(schema);
+	out.outputs = scan.outputs;
+	if (out.outputs.empty())
+	{
+		out.outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			ColumnRef{scan.table_index, yaap::ProjectionIndex{0}},
+			"dummy",
+			"__yaap_dummy",
+			yaap::core::LogicalType::Boolean()});
+	}
+	out.estimated_groups = 1;
+	return true;
+}
+
+static bool
+CopyValuesCellToBatch(const pg_yaap::pipeline::PipelineChunk &cell_chunk,
+					  uint8_t src_slot,
+					  const yaap::core::LogicalType &src_type,
+					  const ColumnSchema &dst_col,
+					  uint8_t dst_slot,
+					  pg_yaap::pipeline::PipelineChunk &dst_batch,
+					  uint16_t dst_row,
+					  bool &has_decimal_special)
+{
+	if (cell_chunk.is_null(src_slot, 0))
+	{
+		dst_batch.set_null(dst_slot, dst_row);
+		return true;
+	}
+
+	const yaap::core::PhysicalType eff_phys =
+		pg_yaap::pipeline::ColumnSchemaIsWideNumeric(dst_col)
+			? yaap::core::PhysicalType::INT128
+			: dst_col.storage_phys;
+	const bool is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(dst_col);
+
+	dst_batch.set_valid(dst_slot, dst_row);
+	switch (eff_phys)
+	{
+		case yaap::core::PhysicalType::INT8:
+			dst_batch.uint8_columns[dst_slot][dst_row] = cell_chunk.get_uint8(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::INT16:
+			dst_batch.int16_columns[dst_slot][dst_row] = cell_chunk.get_int16(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::INT32:
+			dst_batch.int32_columns[dst_slot][dst_row] = cell_chunk.get_int32(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::UINT32:
+			dst_batch.uint32_columns[dst_slot][dst_row] = cell_chunk.get_uint32(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::INT64:
+		{
+			const int64_t v = cell_chunk.get_int64(src_slot, 0);
+			dst_batch.int64_columns[dst_slot][dst_row] = v;
+			if (is_dec && yaap::core::IsDecimalSpecial(v))
+			{
+				has_decimal_special = true;
+				yaap::core::decimal_special::Note();
+			}
+			return true;
+		}
+		case yaap::core::PhysicalType::INT128:
+		{
+			NumericWideInt w{};
+			if (src_type.StoragePhysicalType() == yaap::core::PhysicalType::INT64)
+			{
+				const int64_t v64 = cell_chunk.get_int64(src_slot, 0);
+				w = is_dec ? yaap::core::DecimalWiden(v64) : WideIntFromInt64(v64);
+			}
+			else
+			{
+				w = cell_chunk.get_int128(src_slot, 0);
+			}
+			dst_batch.int128_columns[dst_slot][dst_row] = w;
+			if (is_dec && yaap::core::IsDecimalSpecial(w))
+			{
+				has_decimal_special = true;
+				yaap::core::decimal_special::Note();
+			}
+			return true;
+		}
+		case yaap::core::PhysicalType::FLOAT32:
+			dst_batch.float32_columns[dst_slot][dst_row] = cell_chunk.get_float32(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::FLOAT64:
+			dst_batch.double_columns[dst_slot][dst_row] = cell_chunk.get_double(src_slot, 0);
+			return true;
+		case yaap::core::PhysicalType::STRING:
+		{
+			const yaap::core::VecStringRef &ref = cell_chunk.get_string_ref(src_slot, 0);
+			const char *ptr = cell_chunk.get_string_ptr(src_slot, 0);
+			if (ptr == nullptr && ref.len != 0)
+				return false;
+			dst_batch.string_columns[dst_slot][dst_row] =
+				dst_batch.store_string_bytes(ptr, ref.len);
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+TranslateValuesScanNode(const PhysicalValuesScan &scan,
+						LoweringContext &lctx,
+						const std::vector<ColumnRef> *required_output_cols,
+						OptimizerNodeTranslation &out)
+{
+	PgYaapQueryState *state = lctx.state;
+	if (state == nullptr || state->runtime_dsa == nullptr || state->context == nullptr)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer values scan rejected: missing state/runtime_dsa/context");
+		return false;
+	}
+	if (scan.column_types.empty())
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer values scan rejected: empty column_types");
+		return false;
+	}
+
+	std::vector<size_t> base_cols;
+	if (scan.projected_columns.empty())
+	{
+		base_cols.reserve(scan.column_types.size());
+		for (size_t i = 0; i < scan.column_types.size(); ++i)
+			base_cols.push_back(i);
+	}
+	else
+	{
+		for (const auto &proj_idx : scan.projected_columns)
+		{
+			if (proj_idx.index >= scan.column_types.size())
+				return false;
+			if (std::find(base_cols.begin(), base_cols.end(), proj_idx.index) == base_cols.end())
+				base_cols.push_back(proj_idx.index);
+		}
+	}
+	if (base_cols.empty())
+		return false;
+
+	std::vector<size_t> active_cols;
+	if (required_output_cols != nullptr && !required_output_cols->empty())
+	{
+		for (size_t col_idx : base_cols)
+		{
+			const ColumnRef ref{scan.table_index, yaap::ProjectionIndex{col_idx}};
+			for (const ColumnRef &req : *required_output_cols)
+			{
+				if (req == ref)
+				{
+					active_cols.push_back(col_idx);
+					break;
+				}
+			}
+		}
+	}
+	if (active_cols.empty())
+	{
+		if (required_output_cols != nullptr && !required_output_cols->empty())
+			active_cols.push_back(base_cols[0]);
+		else
+			active_cols = base_cols;
+	}
+
+	if (active_cols.size() > kDataChunkMaxSlots)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer values scan rejected: too many columns (%zu)", active_cols.size());
+		return false;
+	}
+
+	std::vector<ColumnSchema> schema;
+	std::vector<ColumnRef> cols;
+	std::vector<yaap::PhysicalOperator::OutputColumn> outputs;
+	schema.reserve(active_cols.size());
+	cols.reserve(active_cols.size());
+	outputs.reserve(active_cols.size());
+
+	for (size_t c = 0; c < active_cols.size(); ++c)
+	{
+		const size_t orig_col = active_cols[c];
+		const auto &lt = scan.column_types[orig_col].logical_type;
+		ColumnSchema cs{};
+		if (!MapProjectedExprSchema(lt, lctx.type_registry, static_cast<uint8_t>(c), cs))
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: optimizer values scan rejected: MapProjectedExprSchema failed col=%zu", orig_col);
+			return false;
+		}
+		schema.push_back(cs);
+		const ColumnRef ref{scan.table_index, yaap::ProjectionIndex{orig_col}};
+		cols.push_back(ref);
+		std::string cname = orig_col < scan.output_names.size()
+			? scan.output_names[orig_col]
+			: ("column" + std::to_string(orig_col + 1));
+		outputs.push_back(yaap::PhysicalOperator::OutputColumn{ref, "values", std::move(cname), lt});
+	}
+
+	TupleDataLayout layout{};
+	if (!BuildColumnOnlyLayout(schema, layout))
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer values scan rejected: BuildColumnOnlyLayout failed");
+		return false;
+	}
+	const dsa_pointer layout_dp = SerializeTupleDataLayout(layout, state->runtime_dsa);
+	if (!DsaPointerIsValid(layout_dp))
+		return false;
+
+	if (scan.rows.size() > std::numeric_limits<uint32_t>::max())
+		return false;
+	const uint32_t total_rows = static_cast<uint32_t>(scan.rows.size());
+	const size_t n_cols = active_cols.size();
+
+	ExprEvalScratchState scratch{};
+	yaap::core::ExprProgram prog{};
+	ExprCompileResult comp_res{};
+	std::unique_ptr<pg_yaap::pipeline::PipelineChunk> cell_chunk;
+	std::vector<std::unique_ptr<pg_yaap::pipeline::PipelineChunk>> batches;
+	bool eval_ok = true;
+	bool has_decimal_special = false;
+	MemoryContext old_mcxt = CurrentMemoryContext;
+	MemoryContext tmp_mcxt = AllocSetContextCreate(
+		state->context, "yaap_values_eval", ALLOCSET_DEFAULT_SIZES);
+
+	PG_TRY();
+	{
+		MemoryContextSwitchTo(tmp_mcxt);
+		cell_chunk = std::make_unique<pg_yaap::pipeline::PipelineChunk>();
+		pg_yaap::pipeline::ExecCtx eval_ctx{};
+		eval_ctx.mcxt = tmp_mcxt;
+		eval_ctx.dsa = state->runtime_dsa;
+		eval_ctx.worker_index = 0;
+
+		for (size_t r = 0; r < scan.rows.size(); ++r)
+		{
+			const auto &row_exprs = scan.rows[r];
+			if (batches.empty() || batches.back()->count >= pg_yaap::PIPELINE_DEFAULT_CHUNK_SIZE)
+			{
+				auto b = std::make_unique<pg_yaap::pipeline::PipelineChunk>();
+				b->reset();
+				batches.push_back(std::move(b));
+			}
+			pg_yaap::pipeline::PipelineChunk &dst_batch = *batches.back();
+			const uint16_t br = dst_batch.count;
+
+			for (size_t c = 0; c < n_cols; ++c)
+			{
+				const size_t orig_col = active_cols[c];
+				if (orig_col >= row_exprs.size() || row_exprs[orig_col] == nullptr)
+				{
+					eval_ok = false;
+					break;
+				}
+				prog = yaap::core::ExprProgram{};
+				uint8_t next_slot = 0;
+				if (!CompileOptimizerExpr(row_exprs[orig_col], prog, next_slot,
+										  nullptr, {}, {}, nullptr, comp_res, true))
+				{
+					eval_ok = false;
+					break;
+				}
+				cell_chunk->reset();
+				cell_chunk->count = 1;
+				scratch.Init(tmp_mcxt, prog);
+				pg_yaap::pipeline::EvalExprProgramExecute(eval_ctx, *cell_chunk, scratch);
+				scratch.Destroy();
+
+				if (!CopyValuesCellToBatch(*cell_chunk, comp_res.slot, comp_res.type,
+										   schema[c], static_cast<uint8_t>(c),
+										   dst_batch, br, has_decimal_special))
+				{
+					eval_ok = false;
+					break;
+				}
+			}
+			if (!eval_ok)
+				break;
+			dst_batch.count = static_cast<uint16_t>(br + 1);
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		prog = yaap::core::ExprProgram{};
+		scratch.Destroy();
+		cell_chunk.reset();
+		batches.clear();
+		if (tmp_mcxt != nullptr)
+			MemoryContextDelete(tmp_mcxt);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(old_mcxt);
+	prog = yaap::core::ExprProgram{};
+	scratch.Destroy();
+	cell_chunk.reset();
+
+	if (!eval_ok)
+	{
+		batches.clear();
+		MemoryContextDelete(tmp_mcxt);
+		return false;
+	}
+
+	uint64_t total_heap_bytes = 0;
+	for (const auto &batch : batches)
+	{
+		for (uint16_t r = 0; r < batch->count; ++r)
+		{
+			total_heap_bytes +=
+				pg_yaap::pipeline::TupleDataCollectionRequiredHeapBytesForChunkRow(&layout, *batch, r);
+		}
+	}
+	if (total_heap_bytes > std::numeric_limits<uint32_t>::max())
+	{
+		batches.clear();
+		MemoryContextDelete(tmp_mcxt);
+		return false;
+	}
+
+	const uint32_t row_cap = std::max<uint32_t>(1u, total_rows);
+	const uint32_t heap_cap = static_cast<uint32_t>(total_heap_bytes);
+	const dsa_pointer tdc_dp = pg_yaap::pipeline::TupleDataCollectionAllocate(
+		state->runtime_dsa, row_cap, layout.row_width, heap_cap);
+	if (!DsaPointerIsValid(tdc_dp))
+	{
+		batches.clear();
+		MemoryContextDelete(tmp_mcxt);
+		return false;
+	}
+	auto *tdc = static_cast<TupleDataCollection *>(
+		dsa_get_address(state->runtime_dsa, tdc_dp));
+	TupleDataCollectionInit(tdc, row_cap, layout.row_width, layout_dp, heap_cap);
+
+	for (const auto &batch : batches)
+	{
+		for (uint16_t r = 0; r < batch->count; ++r)
+		{
+			uint8_t *row_ptr = nullptr;
+			const uint32_t row_idx = pg_yaap::pipeline::TupleDataCollectionAppendRow(tdc, &row_ptr);
+			if (row_idx == pg_yaap::pipeline::TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
+			{
+				batches.clear();
+				MemoryContextDelete(tmp_mcxt);
+				return false;
+			}
+			pg_yaap::pipeline::Scatter(&layout, tdc, row_ptr, *batch, r);
+		}
+	}
+	tdc->finalized = true;
+
+	batches.clear();
+	MemoryContextDelete(tmp_mcxt);
+
+	const dsa_pointer payload_dp = dsa_allocate0(
+		state->runtime_dsa, sizeof(pg_yaap::pipeline::ValuesScanSharedPayload));
+	const dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(schema, state->runtime_dsa);
+	if (!DsaPointerIsValid(payload_dp) || !DsaPointerIsValid(output_schema_dp))
+		return false;
+
+	auto *payload = static_cast<pg_yaap::pipeline::ValuesScanSharedPayload *>(
+		dsa_get_address(state->runtime_dsa, payload_dp));
+	pg_atomic_init_u32(&payload->next_row, 0);
+	payload->total_rows = total_rows;
+	payload->has_decimal_special = has_decimal_special ? 1 : 0;
+
+	out.op = std::make_unique<PipelineValuesScan>(
+		output_schema_dp, layout_dp, tdc_dp, payload_dp);
+	out.cols = std::move(cols);
+	out.schema = std::move(schema);
+	out.outputs = std::move(outputs);
+	out.estimated_groups = total_rows;
+	return true;
+}
+
+bool
 TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 						   LoweringContext &lctx,
 						   OptimizerNodeTranslation &out)

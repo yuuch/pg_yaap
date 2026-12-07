@@ -75,6 +75,16 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
             table_indexes.insert(get->table_index.index);
             break;
         }
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            auto* dummy = static_cast<LogicalDummyScan*>(op);
+            table_indexes.insert(dummy->table_index.index);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            auto* values = static_cast<LogicalValues*>(op);
+            table_indexes.insert(values->table_index.index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* projection = static_cast<LogicalProjection*>(op);
             table_indexes.insert(projection->table_index.index);

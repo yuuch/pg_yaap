@@ -36,6 +36,12 @@ size_t FindMaxTableIndex(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_GET:
             bump(static_cast<const LogicalGet*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_DUMMY:
+            bump(static_cast<const LogicalDummyScan*>(op)->table_index);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            bump(static_cast<const LogicalValues*>(op)->table_index);
+            break;
         case LogicalOperatorType::LOGICAL_PROJECTION:
             bump(static_cast<const LogicalProjection*>(op)->table_index);
             break;

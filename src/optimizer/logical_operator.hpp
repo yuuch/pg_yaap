@@ -27,7 +27,8 @@ enum class LogicalOperatorType {
 	LOGICAL_ORDER,
 	LOGICAL_WINDOW,
 	LOGICAL_LIMIT,
-	LOGICAL_DUMMY
+	LOGICAL_DUMMY,
+	LOGICAL_VALUES
 };
 
 enum class JoinType : int {
@@ -284,6 +285,30 @@ public:
 		  table_index(table_index),
 		  cte_index(cte_index),
 		  cte_name(std::move(cte_name)) {}
+};
+
+class LogicalDummyScan : public LogicalOperator {
+public:
+	TableIndex table_index;
+
+	explicit LogicalDummyScan(TableIndex table_index)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_DUMMY),
+		  table_index(table_index) {
+		estimated_cardinality = 1;
+	}
+};
+
+class LogicalValues : public LogicalOperator {
+public:
+	TableIndex table_index;
+	std::vector<std::string> output_names;
+	std::vector<ColumnTypeInfo> output_types;
+	std::vector<ProjectionIndex> projected_columns;
+	std::vector<std::vector<std::unique_ptr<Expression>>> rows;
+
+	explicit LogicalValues(TableIndex table_index)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_VALUES),
+		  table_index(table_index) {}
 };
 
 class LogicalGet : public LogicalOperator {

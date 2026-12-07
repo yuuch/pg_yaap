@@ -135,6 +135,10 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 	{
 		case PhysicalOperatorType::TABLE_SCAN:
 			return TranslateTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, required_output_cols, out);
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return TranslateDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
+		case PhysicalOperatorType::VALUES_SCAN:
+			return TranslateValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::FILTER:
 		{

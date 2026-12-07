@@ -10,6 +10,7 @@ extern "C" {
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
+#include "core/vector/data_chunk.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -889,6 +890,41 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			const auto &scan = static_cast<const yaap::PhysicalCTEScan &>(op);
 			if (scan.outputs.empty())
 				return Reject("CTE_SCAN missing outputs");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::DUMMY_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("DUMMY_SCAN should not have children");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("VALUES_SCAN should not have children");
+			const auto &v = static_cast<const yaap::PhysicalValuesScan &>(op);
+			if (v.column_types.empty())
+				return Reject("VALUES_SCAN requires at least one column");
+			if (v.column_types.size() > yaap::core::kDataChunkMaxSlots)
+				return Reject("VALUES_SCAN exceeds maximum DataChunk column capacity");
+			for (const auto &ct : v.column_types)
+			{
+				if (!ct.logical_type.IsValid() || !ct.logical_type.IsPassThroughSafe())
+					return Reject("VALUES_SCAN unsupported column type: " + ct.logical_type.ToString());
+			}
+			for (const auto &row : v.rows)
+			{
+				if (row.size() != v.column_types.size())
+					return Reject("VALUES_SCAN row width mismatch");
+				for (const yaap::Expression *e : row)
+				{
+					auto r = ValidateExpression(e);
+					if (!r.supported)
+						return r;
+				}
+			}
 			break;
 		}
 	}

@@ -290,6 +290,21 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
     switch (op.type) {
         case LogicalOperatorType::LOGICAL_GET:
             return ExtractGetStats(static_cast<LogicalGet&>(op));
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            RelationStats stats;
+            stats.cardinality = 1;
+            stats.stats_initialized = true;
+            stats.table_name = "dummy";
+            return stats;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            const auto& values = static_cast<const LogicalValues&>(op);
+            RelationStats stats;
+            stats.cardinality = values.rows.size();
+            stats.stats_initialized = true;
+            stats.table_name = "values";
+            return stats;
+        }
         case LogicalOperatorType::LOGICAL_DELIM_GET:
             return ExtractDelimGetStats(static_cast<LogicalDelimGet&>(op));
         case LogicalOperatorType::LOGICAL_PROJECTION:

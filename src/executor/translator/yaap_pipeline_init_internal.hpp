@@ -14,6 +14,7 @@ extern "C" {
 #include "utils/date.h"
 #include "utils/dsa.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "postgres/compat/pg_compat.h"
 }
@@ -38,6 +39,7 @@ extern "C" {
 #include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "operators/sink/output_sink.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
+#include "operators/scan/physical_dummy_scan.hpp"
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
@@ -53,6 +55,8 @@ extern "C" {
 #include "runtime/pipeline_expr_eval.hpp"
 #include "translator/translator_internal.hpp"
 #include "row_store/tuple_data_collection.hpp"
+#include "row_store/tuple_data_ops.hpp"
+#include "types/decimal.hpp"
 
 namespace pg_yaap {
 
@@ -80,6 +84,8 @@ using yaap::PhysicalCrossProduct;
 using yaap::PhysicalCTEScan;
 using yaap::PhysicalDelimScan;
 using yaap::PhysicalDistinct;
+using yaap::PhysicalDummyScan;
+using yaap::PhysicalValuesScan;
 using yaap::PhysicalFilter;
 using yaap::PhysicalHashAggregate;
 using yaap::PhysicalHashJoin;
@@ -108,6 +114,8 @@ template <typename T>
 using PgVector = pg_yaap::PgVector<T>;
 using PipelineOperator = pg_yaap::pipeline::PhysicalOperator;
 using PipelineDelimScan = pg_yaap::pipeline::PhysicalDelimScan;
+using PipelineDummyScan = pg_yaap::pipeline::PhysicalDummyScan;
+using PipelineValuesScan = pg_yaap::pipeline::PhysicalValuesScan;
 using PipelineCrossProduct = pg_yaap::pipeline::PhysicalCrossProduct;
 using PipelineFilter = pg_yaap::pipeline::PhysicalFilter;
 using PipelineLimit = pg_yaap::pipeline::PhysicalLimit;
@@ -550,6 +558,17 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 					   LoweringContext &lctx,
 					   const std::vector<ColumnRef> *required_output_cols,
 					   OptimizerNodeTranslation &out);
+
+bool
+TranslateDummyScanNode(const PhysicalDummyScan &scan,
+					   LoweringContext &lctx,
+					   OptimizerNodeTranslation &out);
+
+bool
+TranslateValuesScanNode(const PhysicalValuesScan &scan,
+						LoweringContext &lctx,
+						const std::vector<ColumnRef> *required_output_cols,
+						OptimizerNodeTranslation &out);
 
 bool
 TranslateHashAggregateNode(const PhysicalHashAggregate &agg,

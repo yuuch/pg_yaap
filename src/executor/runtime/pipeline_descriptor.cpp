@@ -20,6 +20,7 @@ extern "C" {
 #include "operators/sink/output_sink.hpp"
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
+#include "operators/scan/physical_dummy_scan.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
@@ -165,6 +166,26 @@ EmitDelimScan(const PhysicalDelimScan &op, OpDescriptor &out)
 	out.n_children = 0;
 	out.body.delim_scan.input_schema = op.input_schema_dp();
 	out.body.delim_scan.shared_payload = op.shared_payload_dp();
+}
+
+static void
+EmitDummyScan(const PhysicalDummyScan &op, OpDescriptor &out)
+{
+	out.kind = OpKind::DUMMY_SCAN;
+	out.n_children = 0;
+	out.body.dummy_scan.output_schema = op.output_schema_dp();
+	out.body.dummy_scan.shared_payload = op.shared_payload_dp();
+}
+
+static void
+EmitValuesScan(const PhysicalValuesScan &op, OpDescriptor &out)
+{
+	out.kind = OpKind::VALUES_SCAN;
+	out.n_children = 0;
+	out.body.values_scan.output_schema = op.output_schema_dp();
+	out.body.values_scan.layout = op.layout_dp();
+	out.body.values_scan.tdc = op.tdc_dp();
+	out.body.values_scan.shared_payload = op.shared_payload_dp();
 }
 
 static void
@@ -366,6 +387,20 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				nullptr,
 				const_cast<OpDescriptor *>(&op));
 
+		case OpKind::DUMMY_SCAN:
+			return std::make_unique<PhysicalDummyScan>(
+				op.body.dummy_scan.output_schema,
+				op.body.dummy_scan.shared_payload,
+				const_cast<OpDescriptor *>(&op));
+
+		case OpKind::VALUES_SCAN:
+			return std::make_unique<PhysicalValuesScan>(
+				op.body.values_scan.output_schema,
+				op.body.values_scan.layout,
+				op.body.values_scan.tdc,
+				op.body.values_scan.shared_payload,
+				const_cast<OpDescriptor *>(&op));
+
 		case OpKind::HASH_AGGREGATE:
 		case OpKind::PERFECT_HASH_AGGREGATE:
 		{
@@ -557,6 +592,12 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 		case OpKind::DELIM_SCAN:
 			AttachDescriptorAliases(static_cast<PhysicalDelimScan &>(*op), desc, group);
 			break;
+		case OpKind::DUMMY_SCAN:
+			AttachDescriptorAliases(static_cast<PhysicalDummyScan &>(*op), desc, group);
+			break;
+		case OpKind::VALUES_SCAN:
+			AttachDescriptorAliases(static_cast<PhysicalValuesScan &>(*op), desc, group);
+			break;
 		case OpKind::HASH_AGGREGATE:
 		case OpKind::PERFECT_HASH_AGGREGATE:
 			AttachDescriptorAliases(static_cast<PhysicalHashAggregate &>(*op), desc, group);
@@ -667,6 +708,16 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 			case PhysicalOperatorType::DELIM_SCAN:
 				EmitDelimScan(static_cast<const PhysicalDelimScan &>(*pipeline.source), ops[idx]);
 				static_cast<PhysicalDelimScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
+			case PhysicalOperatorType::DUMMY_SCAN:
+				EmitDummyScan(static_cast<const PhysicalDummyScan &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalDummyScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
+			case PhysicalOperatorType::VALUES_SCAN:
+				EmitValuesScan(static_cast<const PhysicalValuesScan &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalValuesScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
 				idx++;
 				break;
 			case PhysicalOperatorType::HASH_AGGREGATE:
@@ -872,6 +923,34 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 					desc->body.delim_scan.shared_payload = payload_dp;
 			break;
 		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+		{
+			const auto *dummy = static_cast<const PhysicalDummyScan *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : dummy->descs())
+				if (desc != nullptr)
+				{
+					desc->body.dummy_scan.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && dummy->desc() != nullptr)
+				dummy->desc()->body.dummy_scan.shared_payload = payload_dp;
+			break;
+		}
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto *values = static_cast<const PhysicalValuesScan *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : values->descs())
+				if (desc != nullptr)
+				{
+					desc->body.values_scan.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && values->desc() != nullptr)
+				values->desc()->body.values_scan.shared_payload = payload_dp;
+			break;
+		}
 		case PhysicalOperatorType::HASH_AGGREGATE:
 		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
 		{
@@ -1030,6 +1109,16 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 		{
 			OpDescriptor *desc = static_cast<const PhysicalDelimScan *>(op)->desc();
 			return desc != nullptr ? desc->body.delim_scan.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalDummyScan *>(op)->desc();
+			return desc != nullptr ? desc->body.dummy_scan.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalValuesScan *>(op)->desc();
+			return desc != nullptr ? desc->body.values_scan.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::HASH_AGGREGATE:
 		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:

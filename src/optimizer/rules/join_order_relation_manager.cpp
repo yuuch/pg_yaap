@@ -117,6 +117,8 @@ bool JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator* op) {
 
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_GET:
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_VALUES:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
         case LogicalOperatorType::LOGICAL_DISTINCT:

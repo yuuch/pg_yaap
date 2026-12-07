@@ -147,6 +147,11 @@ MakeBoolNotExpr(std::unique_ptr<yaap::Expression> arg)
 }
 
 
+std::unique_ptr<yaap::Expression> CastOrAdoptType(
+    std::unique_ptr<yaap::Expression> expr,
+    const LogicalType &target,
+    TypeRegistry &reg);
+bool ExpressionContainsSubquery(const yaap::Expression *expr);
 std::string ExpressionSemanticKey(yaap::Expression *expression);
 std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,

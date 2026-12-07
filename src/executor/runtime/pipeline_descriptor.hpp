@@ -60,6 +60,8 @@ enum class OpKind : uint8_t {
 	MATERIALIZE = 12,
 	WINDOW = 13,
 	LIMIT = 14,
+	DUMMY_SCAN = 15,
+	VALUES_SCAN = 16,
 };
 
 /*
@@ -393,6 +395,18 @@ struct CrossProductOpBody {
  * any C++ class; the operator's GlobalSinkState/GlobalSourceState C++ object
  * holds a *view* via dsa_get_address() on every method call.
  * ------------------------------------------------------------------------- */
+struct DummyScanSharedPayload {
+	pg_atomic_uint32 emitted;
+	uint32_t         _pad;
+};
+
+struct ValuesScanSharedPayload {
+	pg_atomic_uint32 next_row;
+	uint32_t         total_rows;
+	uint8_t          has_decimal_special;
+	uint8_t          _pad[7];
+};
+
 struct SeqScanSharedPayload {
 	ParallelBlockTableScanDescData pbscan;
 	BlockNumber                    total_blocks;
@@ -638,6 +652,18 @@ struct DelimScanOpBody {
 	dsa_pointer shared_payload;      /* HashAggSharedPayload wrapper */
 };
 
+struct DummyScanOpBody {
+	dsa_pointer output_schema;       /* SchemaDescriptor */
+	dsa_pointer shared_payload;      /* DummyScanSharedPayload */
+};
+
+struct ValuesScanOpBody {
+	dsa_pointer output_schema;       /* SchemaDescriptor */
+	dsa_pointer layout;              /* TupleDataLayout */
+	dsa_pointer tdc;                 /* TupleDataCollection */
+	dsa_pointer shared_payload;      /* ValuesScanSharedPayload */
+};
+
 struct OrderOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
 	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] */
@@ -758,6 +784,8 @@ struct OpDescriptor {
 
 	union OpBodyUnion {
 		SeqScanOpBody seq_scan;
+		DummyScanOpBody dummy_scan;
+		ValuesScanOpBody values_scan;
 		DelimScanOpBody delim_scan;
         MaterializeOpBody materialize;
 		HashAggOpBody hash_agg;

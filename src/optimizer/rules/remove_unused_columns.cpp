@@ -147,6 +147,30 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             }
             return;
         }
+        case LogicalOperatorType::LOGICAL_DUMMY:
+            return;
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            auto &values = static_cast<LogicalValues &>(op);
+            if (all_outputs_required || values.output_types.empty()) {
+                values.projected_columns.clear();
+                return;
+            }
+            std::set<size_t> selected;
+            for (const auto &entry : required) {
+                if (entry.first == values.table_index.index && entry.second < values.output_types.size()) {
+                    selected.insert(entry.second);
+                }
+            }
+            if (selected.empty()) {
+                selected.insert(0);
+            }
+            values.projected_columns.clear();
+            values.projected_columns.reserve(selected.size());
+            for (size_t column_idx : selected) {
+                values.projected_columns.push_back(ProjectionIndex{column_idx});
+            }
+            return;
+        }
         case LogicalOperatorType::LOGICAL_FILTER: {
             if (op.children.empty()) {
                 return;

@@ -105,6 +105,18 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 				CollectExprPlanDeps(e, bundle);
 			break;
 		}
+		case yaap::PhysicalOperatorType::DUMMY_SCAN:
+			break;
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &values = static_cast<const yaap::PhysicalValuesScan &>(*op);
+			for (const auto &row : values.rows)
+			{
+				for (const yaap::Expression *e : row)
+					CollectExprPlanDeps(e, bundle);
+			}
+			break;
+		}
 		case yaap::PhysicalOperatorType::PROJECTION:
 		{
 			const auto &proj = static_cast<const yaap::PhysicalProjection &>(*op);

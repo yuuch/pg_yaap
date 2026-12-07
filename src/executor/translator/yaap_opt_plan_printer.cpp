@@ -58,6 +58,8 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 	switch (op.type)
 	{
 		case PhysicalOperatorType::TABLE_SCAN: return "TABLE_SCAN";
+		case PhysicalOperatorType::DUMMY_SCAN: return "DUMMY_SCAN";
+		case PhysicalOperatorType::VALUES_SCAN: return "VALUES_SCAN";
 		case PhysicalOperatorType::PROJECTION: return "PROJECTION";
 		case PhysicalOperatorType::FILTER: return "FILTER";
 		case PhysicalOperatorType::DISTINCT: return "DISTINCT";
@@ -351,6 +353,14 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 			details.push_back("table=" + scan.table_name);
 			if (!scan.filters.empty())
 				details.push_back("filters=" + std::to_string(scan.filters.size()));
+			break;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+			break;
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &scan = static_cast<const PhysicalValuesScan &>(op);
+			details.push_back("rows=" + std::to_string(scan.rows.size()));
 			break;
 		}
 		case PhysicalOperatorType::PROJECTION:
