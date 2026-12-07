@@ -221,11 +221,22 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
                 case ExpressionType::BOUND_CAST:
                     rewrite_allowed_refs(static_cast<BoundCastExpression*>(expr.get())->child);
                     break;
-                case ExpressionType::BOUND_AGGREGATE:
-                    for (auto& ch : static_cast<BoundAggregateExpression*>(expr.get())->children) {
+                case ExpressionType::BOUND_AGGREGATE: {
+                    auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
+                    for (auto& ch : agg->children) {
                         rewrite_allowed_refs(ch);
                     }
+                    if (agg->filter_expr) {
+                        rewrite_allowed_refs(agg->filter_expr);
+                    }
+                    for (auto& ok : agg->order_by) {
+                        rewrite_allowed_refs(ok.expr);
+                    }
+                    for (auto& da : agg->direct_args) {
+                        rewrite_allowed_refs(da);
+                    }
                     break;
+                }
                 default:
                     break;
             }

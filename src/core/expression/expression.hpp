@@ -268,12 +268,24 @@ public:
 	uint64_t Hash() const override;
 };
 
+struct AggregateOrderKey {
+	std::unique_ptr<Expression> expr;
+	bool ascending = true;
+	bool nulls_first = false;
+	uint32_t collation_tag = 0;
+};
+
 class BoundAggregateExpression : public Expression {
 public:
 	std::string function_name;
 	core::BoundAggregateFunction bound_agg{};
 	bool is_distinct = false;
+	bool is_ordered_set = false;
+	bool distinct_keep_nulls = false;
 	std::vector<std::unique_ptr<Expression>> children;
+	std::unique_ptr<Expression> filter_expr;
+	std::vector<AggregateOrderKey> order_by;
+	std::vector<std::unique_ptr<Expression>> direct_args;
 
 	BoundAggregateExpression(std::string function_name,
 							 core::BoundAggregateFunction bound_agg,
@@ -286,8 +298,11 @@ public:
 
 	std::unique_ptr<BoundAggregateExpression> CloneHeader() const
 	{
-		return std::make_unique<BoundAggregateExpression>(
+		auto copy = std::make_unique<BoundAggregateExpression>(
 			function_name, bound_agg, is_distinct, return_type);
+		copy->is_ordered_set = is_ordered_set;
+		copy->distinct_keep_nulls = distinct_keep_nulls;
+		return copy;
 	}
 
 	std::unique_ptr<Expression> Copy() const override;

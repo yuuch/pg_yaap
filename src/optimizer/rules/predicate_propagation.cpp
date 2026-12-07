@@ -232,12 +232,25 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
         }
         case ExpressionType::BOUND_AGGREGATE: {
             auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg(" << aggregate->function_name << ":";
+            ss << "agg(" << aggregate->function_name << ":"
+               << (aggregate->is_distinct ? "D:" : "A:")
+               << (aggregate->is_ordered_set ? "O:" : "")
+               << (aggregate->distinct_keep_nulls ? "N:" : "");
             for (size_t i = 0; i < aggregate->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
                 }
                 ss << SerializeExpression(aggregate->children[i].get());
+            }
+            if (aggregate->filter_expr) {
+                ss << ":filter=" << SerializeExpression(aggregate->filter_expr.get());
+            }
+            for (const auto& ok : aggregate->order_by) {
+                ss << ":ord(" << (ok.ascending ? "A" : "D") << (ok.nulls_first ? "F" : "L")
+                   << "," << ok.collation_tag << ")=" << SerializeExpression(ok.expr.get());
+            }
+            for (const auto& da : aggregate->direct_args) {
+                ss << ":dir=" << SerializeExpression(da.get());
             }
             ss << ")";
             break;

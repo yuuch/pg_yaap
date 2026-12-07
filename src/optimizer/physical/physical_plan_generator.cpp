@@ -421,6 +421,20 @@ std::unique_ptr<Expression> RewriteAggregateRefs(
 			for (const auto& child : aggregate->children) {
 				clone->children.push_back(RewriteAggregateRefs(child.get(), sources, child_changed));
 			}
+			if (aggregate->filter_expr) {
+				clone->filter_expr = RewriteAggregateRefs(aggregate->filter_expr.get(), sources, child_changed);
+			}
+			clone->order_by.reserve(aggregate->order_by.size());
+			for (const auto& ok : aggregate->order_by) {
+				clone->order_by.push_back(AggregateOrderKey{
+					RewriteAggregateRefs(ok.expr.get(), sources, child_changed),
+					ok.ascending,
+					ok.nulls_first,
+					ok.collation_tag});
+			}
+			for (const auto& da : aggregate->direct_args) {
+				clone->direct_args.push_back(RewriteAggregateRefs(da.get(), sources, child_changed));
+			}
 			if (child_changed) {
 				changed = true;
 				return clone;
@@ -514,6 +528,19 @@ bool ExpressionContainsBoundAggregate(const Expression* expression, bool allow_r
 		auto* aggregate = static_cast<const BoundAggregateExpression*>(expression);
 		for (const auto& child : aggregate->children) {
 			if (ExpressionContainsBoundAggregate(child.get(), false)) {
+				return true;
+			}
+		}
+		if (aggregate->filter_expr && ExpressionContainsBoundAggregate(aggregate->filter_expr.get(), false)) {
+			return true;
+		}
+		for (const auto& ok : aggregate->order_by) {
+			if (ExpressionContainsBoundAggregate(ok.expr.get(), false)) {
+				return true;
+			}
+		}
+		for (const auto& da : aggregate->direct_args) {
+			if (ExpressionContainsBoundAggregate(da.get(), false)) {
 				return true;
 			}
 		}

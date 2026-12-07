@@ -205,6 +205,18 @@ public:
 										int16_t scale_override = -1);
 	static Datum EncodeWideDecimalDatum(yaap::core::NumericWideInt val, int scale);
 	static Datum EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval);
+	static Oid PgElementOidForArrayOid(Oid array_oid) noexcept;
+	static void LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16]);
+	static bool BuildArray1DBytes(Oid elem_oid,
+								  int32_t elem_typmod,
+								  yaap::core::PhysicalType elem_phys,
+								  int16_t elem_scale,
+								  uint8_t elem_flags,
+								  const void *const *elem_ptrs,
+								  const uint32_t *elem_lens,
+								  const uint8_t *elem_nulls,
+								  size_t n_elems,
+								  std::vector<char> &out_varlena_body);
 	static Datum EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val);
 	static Datum EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val);
 	static Datum EncodeStringSlotDatum(const PgColumnCodecSpec &spec,

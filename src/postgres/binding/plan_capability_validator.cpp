@@ -28,8 +28,6 @@ using yaap::core::TypeRegistry;
 
 namespace {
 
-constexpr size_t kMaxDistinctAggsPerGroupBy = 8;
-
 inline CapabilityValidationResult
 Reject(std::string msg)
 {
@@ -326,6 +324,26 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 				if (!r.supported)
 					return r;
 			}
+			if (agg.filter_expr)
+			{
+				auto r = ValidateExpression(agg.filter_expr.get(), false);
+				if (!r.supported)
+					return r;
+				if (agg.filter_expr->return_type.id != LogicalTypeId::BOOLEAN)
+					return Reject("aggregate FILTER expression must be boolean");
+			}
+			for (const auto &ok : agg.order_by)
+			{
+				auto r = ValidateExpression(ok.expr.get(), false);
+				if (!r.supported)
+					return r;
+			}
+			for (const auto &da : agg.direct_args)
+			{
+				auto r = ValidateExpression(da.get(), false);
+				if (!r.supported)
+					return r;
+			}
 			return {true, ""};
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -407,6 +425,7 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
 		return t.SupportsByteHashEq();
 	return t.IsIntegral() ||
+		   t.IsFloatingPoint() ||
 		   t.id == LogicalTypeId::UINTEGER ||
 		   t.id == LogicalTypeId::DECIMAL ||
 		   t.id == LogicalTypeId::DATE ||
@@ -593,8 +612,20 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 }
 
 CapabilityValidationResult
-ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
+ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry &reg)
 {
+	auto resolve_pg_oid = [&](const LogicalType &lt) -> Oid {
+		if (lt.ext_handle != yaap::core::kInvalidTypeHandle && !lt.IsNested())
+		{
+			if (const auto *ext = reg.Find(lt.ext_handle))
+			{
+				if (ext->host_type_tag != 0)
+					return static_cast<Oid>(ext->host_type_tag);
+			}
+		}
+		return PgEdgeCodec::PgTypeOidForLogicalType(lt);
+	};
+
 	for (const yaap::Expression *g : agg.groups)
 	{
 		auto r = ValidateExpression(g);
@@ -605,7 +636,8 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 						  g->return_type.ToString());
 	}
 
-	size_t distinct_count = 0;
+	size_t total_order_keys = 0;
+	size_t total_distinct_cols = 0;
 	for (const yaap::Expression *e : agg.expressions)
 	{
 		auto r = ValidateExpression(e, /*allow_root_aggregate=*/true);
@@ -614,19 +646,52 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		if (e->type != yaap::ExpressionType::BOUND_AGGREGATE)
 			return Reject("aggregate node contains non-aggregate expression");
 		const auto &ba = static_cast<const yaap::BoundAggregateExpression &>(*e);
+		if (ba.is_distinct && ba.is_ordered_set)
+			return Reject("ordered-set aggregate cannot use DISTINCT: " + ba.function_name);
+		if (!ba.is_ordered_set && !ba.direct_args.empty())
+			return Reject("non-ordered-set aggregate has direct arguments: " + ba.function_name);
+
 		if (ba.is_distinct)
 		{
-			if (!ba.bound_agg.IsCount() || ba.children.size() != 1)
-				return Reject("unsupported DISTINCT aggregate: " + ba.function_name);
-			if (!ba.children[0]->return_type.SupportsHashEq())
-				return Reject("COUNT(DISTINCT) input lacks deterministic hash equality");
-			if (++distinct_count > kMaxDistinctAggsPerGroupBy)
-				return Reject("too many COUNT(DISTINCT) aggregates in one GROUP BY");
-			continue;
+			if (ba.children.empty())
+				return Reject("DISTINCT aggregate has no arguments: " + ba.function_name);
+			if (ba.bound_agg.IsCountStar())
+				return Reject("COUNT(*) cannot use DISTINCT");
+			if (agg.groups.size() + ba.children.size() > 192)
+				return Reject("DISTINCT aggregate key columns exceed TDC column limit");
+			total_distinct_cols += ba.children.size();
+			if (total_distinct_cols > 64)
+				return Reject("too many DISTINCT aggregate input columns in one GROUP BY");
+			for (const auto &ch : ba.children)
+			{
+				if (!ch || !ch->return_type.SupportsHashEq())
+					return Reject("DISTINCT aggregate input lacks deterministic hash equality");
+			}
 		}
+
+		if (!ba.order_by.empty())
+		{
+			const bool order_supported =
+				ba.bound_agg.IsStringAgg() ||
+				ba.bound_agg.IsArrayAgg() ||
+				ba.bound_agg.IsPercentileCont() ||
+				ba.bound_agg.IsPercentileDisc() ||
+				ba.bound_agg.IsMode();
+			if (!order_supported)
+				return Reject("aggregate ORDER BY not supported on: " + ba.function_name);
+			total_order_keys += ba.order_by.size();
+			if (total_order_keys > 64)
+				return Reject("too many aggregate ORDER BY keys in one GROUP BY");
+			for (const auto &ok : ba.order_by)
+			{
+				if (!ok.expr || !IsOrderableOutputType(ok.expr->return_type))
+					return Reject("aggregate ORDER BY key is not orderable in engine");
+			}
+		}
+
 		if (ba.bound_agg.is_generic_callback)
 		{
-			if (ba.children.size() != 1 ||
+			if (ba.children.size() != ba.bound_agg.num_args ||
 				yaap::core::AggregateRegistry::Instance().ResolveByHash(ba.bound_agg.agg_hash) == nullptr)
 				return Reject("unsupported generic aggregate: " + ba.function_name);
 			continue;
@@ -637,11 +702,28 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		}
 		if (ba.bound_agg.IsCount())
 		{
-			if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
+			if (ba.is_distinct && ba.distinct_keep_nulls)
+			{
+				if (ba.children.empty())
+					return Reject("unsupported COUNT(DISTINCT ROW) with zero fields");
+				for (const auto &ch : ba.children)
+				{
+					if (!ch || !ch->return_type.IsPassThroughSafe())
+						return Reject("unsupported COUNT(DISTINCT ROW) input type");
+				}
+			}
+			else if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
+			{
 				return Reject("unsupported COUNT input type");
+			}
 			continue;
 		}
-		if (ba.bound_agg.IsSum() || ba.bound_agg.IsAvg() || ba.bound_agg.IsStddevSamp())
+		if (ba.bound_agg.IsSum() ||
+			ba.bound_agg.IsAvg() ||
+			ba.bound_agg.IsStddevSamp() ||
+			ba.bound_agg.IsStddevPop() ||
+			ba.bound_agg.IsVarSamp() ||
+			ba.bound_agg.IsVarPop())
 		{
 			if (ba.children.size() != 1 || !IsIntOrDecimalAggInput(ba.children[0]->return_type))
 				return Reject("aggregate '" + ba.function_name +
@@ -661,13 +743,74 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 												   : ba.children[0]->return_type.ToString()));
 			continue;
 		}
+		if (ba.bound_agg.IsStringAgg())
+		{
+			if (ba.children.size() != 2 || !ba.children[0] || !ba.children[1])
+				return Reject("STRING_AGG requires 2 arguments");
+			const auto id0 = ba.children[0]->return_type.id;
+			const auto id1 = ba.children[1]->return_type.id;
+			const auto idr = ba.return_type.id;
+			const bool ok_str = (id0 == LogicalTypeId::VARCHAR && id1 == LogicalTypeId::VARCHAR && idr == LogicalTypeId::VARCHAR) ||
+								(id0 == LogicalTypeId::VARBINARY && id1 == LogicalTypeId::VARBINARY && idr == LogicalTypeId::VARBINARY);
+			if (!ok_str)
+				return Reject("STRING_AGG unsupported on types " +
+							  ba.children[0]->return_type.ToString() + ", " +
+							  ba.children[1]->return_type.ToString());
+			continue;
+		}
+		if (ba.bound_agg.IsArrayAgg())
+		{
+			if (ba.children.size() != 1 || !ba.children[0] || !ba.children[0]->return_type.IsPassThroughSafe())
+				return Reject("unsupported ARRAY_AGG input type");
+			const LogicalType &elem_lt = ba.children[0]->return_type;
+			const Oid in_oid = resolve_pg_oid(elem_lt);
+			if (elem_lt.physical_type == yaap::core::PhysicalType::VAR_BYTES &&
+				OidIsValid(in_oid) &&
+				OidIsValid(PgEdgeCodec::PgElementOidForArrayOid(in_oid)))
+				return Reject("nested ARRAY_AGG (2D array) is not supported");
+			const Oid ret_oid = resolve_pg_oid(ba.return_type);
+			if (!OidIsValid(ret_oid) || !OidIsValid(PgEdgeCodec::PgElementOidForArrayOid(ret_oid)))
+				return Reject("unsupported ARRAY_AGG return array type");
+			continue;
+		}
+		if (ba.bound_agg.IsPercentileCont())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || ba.direct_args.size() != 1 ||
+				!ba.children[0] || !ba.direct_args[0] ||
+				ba.direct_args[0]->return_type.id != LogicalTypeId::DOUBLE)
+				return Reject("unsupported PERCENTILE_CONT signature");
+			const auto tid = ba.children[0]->return_type.id;
+			if ((tid != LogicalTypeId::DOUBLE && tid != LogicalTypeId::INTERVAL) ||
+				ba.return_type.id != tid)
+				return Reject("PERCENTILE_CONT unsupported on type " + ba.children[0]->return_type.ToString());
+			continue;
+		}
+		if (ba.bound_agg.IsPercentileDisc())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || ba.direct_args.size() != 1 ||
+				!ba.children[0] || !ba.direct_args[0] ||
+				ba.direct_args[0]->return_type.id != LogicalTypeId::DOUBLE ||
+				!IsOrderableOutputType(ba.children[0]->return_type))
+				return Reject("unsupported PERCENTILE_DISC signature");
+			continue;
+		}
+		if (ba.bound_agg.IsMode())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || !ba.direct_args.empty() ||
+				!ba.children[0] || !IsOrderableOutputType(ba.children[0]->return_type))
+				return Reject("unsupported MODE signature");
+			continue;
+		}
 		return Reject("unsupported aggregate kind: " + ba.function_name);
 	}
 	return {true, ""};
 }
 
 CapabilityValidationResult
-ValidateNode(const yaap::PhysicalOperator &op)
+ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 {
 	switch (op.type)
 	{
@@ -767,7 +910,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 		{
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("HASH_GROUP_BY requires one non-null child");
-			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op));
+			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op), reg);
 			if (!r.supported) return r;
 			break;
 		}
@@ -1036,7 +1179,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateNode(*ch);
+		auto r = ValidateNode(*ch, reg);
 		if (!r.supported)
 			return r;
 	}
@@ -1076,11 +1219,10 @@ ValidateWithTiesLimits(const yaap::PhysicalOperator &op)
 CapabilityValidationResult
 PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const TypeRegistry &reg)
 {
-	(void) reg;
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
-	return ValidateNode(root);
+	return ValidateNode(root, reg);
 }
 
 }  // namespace yaap::postgres

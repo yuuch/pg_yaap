@@ -12,6 +12,9 @@ namespace yaap::core {
 
 using AggInitFn = void (*)(uint8_t *state) noexcept;
 using AggUpdateFn = void (*)(uint8_t *state, const void *input_value, bool is_null) noexcept;
+using AggUpdate2Fn = void (*)(uint8_t *state,
+							  const void *input1, bool is_null1,
+							  const void *input2, bool is_null2) noexcept;
 using AggCombineFn = void (*)(uint8_t *dst_state, const uint8_t *src_state) noexcept;
 using AggFinalizeFn = bool (*)(const uint8_t *state, void *out_value) noexcept;
 
@@ -20,14 +23,18 @@ struct AggregateFunction {
 	uint64_t agg_hash = 0;
 	const char *name = nullptr;
 	LogicalTypeId arg_type_id = LogicalTypeId::INVALID;
+	LogicalTypeId arg2_type_id = LogicalTypeId::INVALID;
 	LogicalTypeId return_type_id = LogicalTypeId::INVALID;
 	PhysicalType input_phys = PhysicalType::INVALID;
+	PhysicalType input2_phys = PhysicalType::INVALID;
 	PhysicalType output_phys = PhysicalType::INVALID;
+	uint8_t num_args = 1;
 	uint16_t state_size = 0;
 	uint16_t state_align = 8;
 	bool is_generic_callback = false;
 	AggInitFn init_state = nullptr;
 	AggUpdateFn update = nullptr;
+	AggUpdate2Fn update2 = nullptr;
 	AggCombineFn combine = nullptr;
 	AggFinalizeFn finalize = nullptr;
 };
@@ -39,6 +46,7 @@ struct BoundAggregateFunction {
 	uint16_t state_size = 0;
 	uint16_t state_align = 8;
 	bool is_generic_callback = false;
+	uint8_t num_args = 1;
 
 	bool IsValid() const noexcept { return agg_hash != 0 && !canonical_name.empty(); }
 	bool IsCountStar() const noexcept { return canonical_name == "agg.count_star"; }
@@ -48,6 +56,14 @@ struct BoundAggregateFunction {
 	bool IsMin() const noexcept { return canonical_name == "agg.min"; }
 	bool IsMax() const noexcept { return canonical_name == "agg.max"; }
 	bool IsStddevSamp() const noexcept { return canonical_name == "agg.stddev_samp"; }
+	bool IsStddevPop() const noexcept { return canonical_name == "agg.stddev_pop"; }
+	bool IsVarSamp() const noexcept { return canonical_name == "agg.var_samp"; }
+	bool IsVarPop() const noexcept { return canonical_name == "agg.var_pop"; }
+	bool IsStringAgg() const noexcept { return canonical_name == "agg.string_agg"; }
+	bool IsArrayAgg() const noexcept { return canonical_name == "agg.array_agg"; }
+	bool IsPercentileCont() const noexcept { return canonical_name == "agg.percentile_cont"; }
+	bool IsPercentileDisc() const noexcept { return canonical_name == "agg.percentile_disc"; }
+	bool IsMode() const noexcept { return canonical_name == "agg.mode"; }
 
 	bool Equals(const BoundAggregateFunction &other) const noexcept
 	{
@@ -56,6 +72,7 @@ struct BoundAggregateFunction {
 			   state_size == other.state_size &&
 			   state_align == other.state_align &&
 			   is_generic_callback == other.is_generic_callback &&
+			   num_args == other.num_args &&
 			   return_type == other.return_type;
 	}
 
@@ -64,7 +81,8 @@ struct BoundAggregateFunction {
 		uint64_t h = agg_hash != 0 ? agg_hash : 14695981039346656037ULL;
 		h ^= static_cast<uint64_t>(state_size) |
 			 (static_cast<uint64_t>(state_align) << 16) |
-			 (static_cast<uint64_t>(is_generic_callback ? 1 : 0) << 32);
+			 (static_cast<uint64_t>(is_generic_callback ? 1 : 0) << 32) |
+			 (static_cast<uint64_t>(num_args) << 40);
 		h *= 1099511628211ULL;
 		h ^= static_cast<uint64_t>(return_type.id) ^
 			 (static_cast<uint64_t>(return_type.scale) << 8) ^

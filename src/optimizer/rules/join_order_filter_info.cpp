@@ -151,6 +151,15 @@ uint64_t ExtractExpressionMask(Expression* expression) {
             for (auto& child : aggregate->children) {
                 mask |= ExtractExpressionMask(child.get());
             }
+            if (aggregate->filter_expr) {
+                mask |= ExtractExpressionMask(aggregate->filter_expr.get());
+            }
+            for (auto& ok : aggregate->order_by) {
+                mask |= ExtractExpressionMask(ok.expr.get());
+            }
+            for (auto& da : aggregate->direct_args) {
+                mask |= ExtractExpressionMask(da.get());
+            }
             return mask;
         }
         case ExpressionType::BOUND_CASE: {

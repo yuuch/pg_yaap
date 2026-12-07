@@ -1512,7 +1512,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			aht = new_aht;
 		}
 		AggregateHashTableCombineRowBatchFlat(aht, tdc, global.layout, local_tdc,
-			base, batch, hashes.data(), nullptr, global_initially_empty);
+			base, batch, hashes.data(), nullptr, global_initially_empty, ctx.dsa);
 	}
 }
 
@@ -1626,7 +1626,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 		return;
 
 	uint16_t distinct_agg_idx = UINT16_MAX;
-	(void) GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx);
+	(void) IsSingleCountDistinctFastPath(global.layout, &distinct_agg_idx);
 	const bool keyed = (global.layout->column_count > 0);
 	const bool has_strings = LayoutHasStringRef(global.distinct_layout);
 	HashAggPartition &distinct_part = global.distinct_partitions[part_idx];
@@ -1796,8 +1796,7 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	if (prev_rows == 0)
 		return;
 
-	const bool distinct_local_mode = local.has_distinct_count &&
-		local.layout->aggregate_count == 1;
+	const bool distinct_local_mode = IsSingleCountDistinctFastPath(local.layout);
 	const TupleDataLayout *local_layout = distinct_local_mode ? local.distinct_layout : local.layout;
 	const dsa_pointer local_layout_dp = distinct_local_mode ? global.distinct_layout_dp : global.layout_dp;
 
@@ -1879,8 +1878,9 @@ SinkCombineResultType
 PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(input.global_state);
-	const bool is_distinct = GetSingleDistinctCountAgg(global.layout);
-	if (is_distinct && global.layout->aggregate_count > 1)
+	const bool has_distinct = HasAnyDistinctAgg(global.layout);
+	const bool is_distinct = IsSingleCountDistinctFastPath(global.layout);
+	if (has_distinct && !is_distinct)
 		return SinkCombineResultType::FINISHED;
 
 	if (input.partition_id == UINT32_MAX)
@@ -2127,8 +2127,7 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &global = static_cast<HashAggGlobalSinkState &>(gstate);
 	uint16_t distinct_agg_idx = UINT16_MAX;
 	if (global.distinct_agg_count == 1 &&
-		GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx) &&
-		global.layout->aggregate_count == 1 &&
+		IsSingleCountDistinctFastPath(global.layout, &distinct_agg_idx) &&
 		global.layout->column_count == 0 &&
 		global.distinct_partitions != nullptr)
 	{
@@ -2187,7 +2186,7 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			InitAggregateRowStates(global.layout, row_ptr);
 		}
 	}
-	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)
+	if (global.distinct_agg_count > 0 && !IsSingleCountDistinctFastPath(global.layout))
 	{
 		for (uint16_t d = 0; d < global.distinct_agg_count; ++d)
 		{

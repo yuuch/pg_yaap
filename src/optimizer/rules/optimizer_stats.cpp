@@ -1408,6 +1408,15 @@ void RelationStatisticsHelper::CollectColumnRefs(Expression* expression, std::ve
             for (auto& child : aggregate->children) {
                 CollectColumnRefs(child.get(), bindings);
             }
+            if (aggregate->filter_expr) {
+                CollectColumnRefs(aggregate->filter_expr.get(), bindings);
+            }
+            for (auto& ok : aggregate->order_by) {
+                CollectColumnRefs(ok.expr.get(), bindings);
+            }
+            for (auto& da : aggregate->direct_args) {
+                CollectColumnRefs(da.get(), bindings);
+            }
             break;
         }
         case ExpressionType::BOUND_CONJUNCTION: {

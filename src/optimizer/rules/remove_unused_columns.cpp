@@ -44,6 +44,15 @@ void CollectExpressionBindings(Expression *expression, std::set<BindingKey> &out
             for (auto &child : aggregate->children) {
                 CollectExpressionBindings(child.get(), out);
             }
+            if (aggregate->filter_expr) {
+                CollectExpressionBindings(aggregate->filter_expr.get(), out);
+            }
+            for (auto &ok : aggregate->order_by) {
+                CollectExpressionBindings(ok.expr.get(), out);
+            }
+            for (auto &da : aggregate->direct_args) {
+                CollectExpressionBindings(da.get(), out);
+            }
             return;
         }
         case ExpressionType::BOUND_CONJUNCTION: {

@@ -42,40 +42,52 @@ inline constexpr uint32_t kInitialGlobalPartitionRows = 16384;
 inline constexpr uint32_t kMinLocalSegmentBackedRows = 32768;
 
 inline bool
-CollectDistinctCountAggs(const TupleDataLayout *layout,
-	uint16_t *out_indices = nullptr,
-	uint16_t *out_count = nullptr)
+IsDistinctAggregate(const TdcAggregateDesc &agg) noexcept
 {
-	if (out_count != nullptr)
-		*out_count = 0;
-	if (layout == nullptr)
-		return false;
-	uint16_t count = 0;
-	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-	{
-		if (layout->aggregates[agg_idx].kind != TdcAggKind::COUNT_DISTINCT_NONNULL)
-			continue;
-		if (count >= kHashAggMaxDistinctAggs)
-			elog(ERROR, "pg_yaap: more than %u COUNT(DISTINCT ...) aggregates in one HashAggregate are not supported",
-				static_cast<unsigned>(kHashAggMaxDistinctAggs));
-		if (out_indices != nullptr)
-			out_indices[count] = agg_idx;
-		++count;
-	}
-	if (out_count != nullptr)
-		*out_count = count;
-	return count > 0;
+	return agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL ||
+		   (agg.agg_flags & kTdcAggFlagDistinct) != 0;
 }
 
 inline bool
-GetSingleDistinctCountAgg(const TupleDataLayout *layout, uint16_t *out_idx = nullptr)
+HasAnyDistinctAgg(const TupleDataLayout *layout) noexcept
 {
-	uint16_t indices[kHashAggMaxDistinctAggs]{};
-	uint16_t count = 0;
-	if (!CollectDistinctCountAggs(layout, indices, &count))
+	if (layout == nullptr)
+		return false;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (IsDistinctAggregate(layout->aggregates[a]))
+			return true;
+	}
+	return false;
+}
+
+inline bool
+CollectDistinctAggs(const TupleDataLayout *layout, PgVector<uint16_t> &out_indices)
+{
+	out_indices.clear();
+	if (layout == nullptr)
+		return false;
+	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
+	{
+		if (IsDistinctAggregate(layout->aggregates[agg_idx]))
+			out_indices.push_back(agg_idx);
+	}
+	return !out_indices.empty();
+}
+
+inline bool
+IsSingleCountDistinctFastPath(const TupleDataLayout *layout, uint16_t *out_idx = nullptr) noexcept
+{
+	if (layout == nullptr || layout->aggregate_count != 1)
+		return false;
+	const TdcAggregateDesc &agg = layout->aggregates[0];
+	if (agg.kind != TdcAggKind::COUNT_DISTINCT_NONNULL ||
+		agg.filter_col_idx != UINT16_MAX ||
+		agg.distinct_col_count > 1 ||
+		(agg.agg_flags & kTdcAggFlagDistinctKeepNulls) != 0)
 		return false;
 	if (out_idx != nullptr)
-		*out_idx = indices[0];
+		*out_idx = 0;
 	return true;
 }
 

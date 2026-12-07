@@ -1173,76 +1173,42 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
 		if (bound_agg == nullptr)
 			return false;
-		AggFuncDesc desc{};
-		TdcAggKind kind{};
-		int16_t numeric_scale = 0;
-		yaap::core::LogicalType agg_out_type = yaap::core::LogicalType::Invalid();
-		yaap::core::PhysicalType agg_in_phys = yaap::core::PhysicalType::INT64;
-		yaap::core::PhysicalType agg_out_phys = yaap::core::PhysicalType::INT64;
-		bool agg_input_is_string = false;
-		uint8_t agg_input_flags = 0;
-		uint16_t state_width = 0;
-		uint16_t state_align = 8;
-		uint64_t agg_hash = 0;
+		ClassifiedOptimizerAgg classified{};
 		if (!ClassifyOptimizerAggregate(bound_agg,
 										&child.outputs,
 										child.cols,
 										child.schema,
+										reg,
 										agg_state.expr_program,
 										agg_state.materialized_exprs,
 										next_slot,
-										desc,
-										kind,
-										numeric_scale,
-										agg_out_type,
-										agg_in_phys,
-										agg_out_phys,
-										agg_input_is_string,
-										agg_input_flags,
-										state_width,
-										state_align,
-										agg_hash))
+										classified))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer agg rejected: aggregate classify failed fn=%s",
 					 bound_agg != nullptr ? bound_agg->function_name.c_str() : "<null>");
 			return false;
 		}
-		agg_state.agg_funcs.push_back(desc);
-		agg_state.agg_kinds.push_back(kind);
-		agg_state.agg_numeric_scales.push_back(numeric_scale);
-		agg_state.agg_out_types.push_back(agg_out_type);
-		agg_state.agg_input_phys.push_back(agg_in_phys);
-		agg_state.agg_output_phys.push_back(agg_out_phys);
-		agg_state.agg_input_is_string.push_back(agg_input_is_string ? 1 : 0);
-		agg_state.agg_input_flags.push_back(agg_input_flags);
-		agg_state.agg_state_widths.push_back(state_width);
-		agg_state.agg_state_aligns.push_back(state_align);
-		agg_state.agg_hashes.push_back(agg_hash);
-		Oid agg_coll_oid = InvalidOid;
-		if (bound_agg != nullptr)
-		{
-			const yaap::core::LogicalType inv = yaap::core::LogicalType::Invalid();
-			const yaap::core::LogicalType &arg_lt =
-				(!bound_agg->children.empty() && bound_agg->children[0] != nullptr)
-					? bound_agg->children[0]->return_type
-					: inv;
-			agg_coll_oid = NormalizeSortCollationOid(bound_agg->return_type, arg_lt);
-		}
-		agg_state.agg_collations.push_back(agg_coll_oid);
+		agg_state.agg_funcs.push_back(classified.desc);
+		agg_state.agg_kinds.push_back(classified.kind);
+		agg_state.agg_numeric_scales.push_back(classified.numeric_scale);
+		agg_state.agg_out_types.push_back(classified.out_type);
+		agg_state.agg_input_phys.push_back(classified.input_phys);
+		agg_state.agg_output_phys.push_back(classified.output_phys);
+		agg_state.agg_input_is_string.push_back(classified.input_is_string ? 1 : 0);
+		agg_state.agg_input_flags.push_back(classified.input_flags);
+		agg_state.agg_state_widths.push_back(classified.state_width);
+		agg_state.agg_state_aligns.push_back(classified.state_align);
+		agg_state.agg_hashes.push_back(classified.agg_hash);
+		agg_state.agg_collations.push_back(classified.collation_oid);
+		agg_state.classified_aggs.push_back(std::move(classified));
 	}
 	size_t distinct_agg_count = 0;
-	for (TdcAggKind kind : agg_state.agg_kinds)
+	for (const auto &c : agg_state.classified_aggs)
 	{
-		if (kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
+		if ((c.agg_flags & pg_yaap::pipeline::kTdcAggFlagDistinct) != 0 ||
+			c.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			++distinct_agg_count;
-	}
-	if (distinct_agg_count > pg_yaap::pipeline::kHashAggMaxDistinctAggs)
-	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer agg rejected: too many COUNT(DISTINCT) aggregates (%zu > %u)",
-				 distinct_agg_count, static_cast<unsigned>(pg_yaap::pipeline::kHashAggMaxDistinctAggs));
-		return false;
 	}
 
 	std::vector<ColumnRef> effective_cols = child.cols;
@@ -1345,19 +1311,58 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 				 group_cols.size(), agg_state.agg_funcs.size());
 		return false;
 	}
-	for (size_t i = 0; i < agg_state.agg_input_is_string.size() && i < agg_state.hash_layout.aggregate_count; ++i)
+	for (size_t i = 0; i < agg_state.classified_aggs.size() && i < agg_state.hash_layout.aggregate_count; ++i)
 	{
-		agg_state.hash_layout.aggregates[i].input_is_string = agg_state.agg_input_is_string[i];
-		if (i < agg_state.agg_input_phys.size())
-			agg_state.hash_layout.aggregates[i].input_phys = agg_state.agg_input_phys[i];
-		if (i < agg_state.agg_output_phys.size())
-			agg_state.hash_layout.aggregates[i].output_phys = agg_state.agg_output_phys[i];
-		if (i < agg_state.agg_input_flags.size())
-			agg_state.hash_layout.aggregates[i].input_flags = agg_state.agg_input_flags[i];
-		if (i < agg_state.agg_collations.size())
-			agg_state.hash_layout.aggregates[i].collation_oid = agg_state.agg_collations[i];
+		const auto &c = agg_state.classified_aggs[i];
+		pg_yaap::pipeline::TdcAggregateDesc &d = agg_state.hash_layout.aggregates[i];
+		d.input_is_string = c.input_is_string ? 1 : 0;
+		d.input_phys = yaap::core::CanonicalBankType(c.input_phys);
+		d.input2_phys = yaap::core::CanonicalBankType(c.input2_phys);
+		d.output_phys = yaap::core::CanonicalBankType(c.output_phys);
+		d.input_flags = c.input_flags;
+		d.input2_flags = c.input2_flags;
+		d.collation_oid = c.collation_oid;
+		d.src_col2_idx = c.src_col2_idx;
+		d.filter_col_idx = c.filter_col_idx;
+		d.direct_col_idx = c.direct_col_idx;
+		d.agg_flags = c.agg_flags;
+		d.list_subkind = c.list_subkind;
+		d.input_numeric_scale = c.input_numeric_scale;
+		d.elem_type_oid = c.elem_type_oid;
+		d.elem_typmod = c.elem_typmod;
+		d.const_direct_f64 = c.const_direct_f64;
+		if (!c.order_keys.empty())
+		{
+			if (static_cast<size_t>(agg_state.hash_layout.agg_order_key_count) + c.order_keys.size() >
+				pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_ORDER_KEYS)
+				return false;
+			d.order_key_offset = agg_state.hash_layout.agg_order_key_count;
+			d.order_key_count = static_cast<uint16_t>(c.order_keys.size());
+			for (const auto &ok : c.order_keys)
+				agg_state.hash_layout.agg_order_keys[agg_state.hash_layout.agg_order_key_count++] = ok;
+		}
+		if (!c.distinct_cols.empty())
+		{
+			if (static_cast<size_t>(agg_state.hash_layout.agg_distinct_col_count) + c.distinct_cols.size() >
+				pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_DISTINCT_COLS)
+				return false;
+			d.distinct_col_offset = agg_state.hash_layout.agg_distinct_col_count;
+			d.distinct_col_count = static_cast<uint16_t>(c.distinct_cols.size());
+			for (const auto &dc : c.distinct_cols)
+				agg_state.hash_layout.agg_distinct_cols[agg_state.hash_layout.agg_distinct_col_count++] = dc;
+		}
 	}
-	if (distinct_agg_count == 0 && !TdcLayoutHasStringAgg(&agg_state.hash_layout))
+	bool allow_perfect_hash = (distinct_agg_count == 0 &&
+							   !TdcLayoutHasStringAgg(&agg_state.hash_layout) &&
+							   !TdcLayoutHasListAgg(&agg_state.hash_layout) &&
+							   !TdcLayoutHasFilterAgg(&agg_state.hash_layout));
+	for (uint16_t a = 0; allow_perfect_hash && a < agg_state.hash_layout.aggregate_count; ++a)
+	{
+		const TdcAggKind k = agg_state.hash_layout.aggregates[a].kind;
+		if (k == TdcAggKind::STDDEV_POP || k == TdcAggKind::VAR_SAMP || k == TdcAggKind::VAR_POP)
+			allow_perfect_hash = false;
+	}
+	if (allow_perfect_hash)
 		(void) pg_yaap::pipeline::translator_detail::TryBuildPerfectHashSpec(group_cols, effective_cols, effective_schema, agg_state.perfect_hash_capacity);
 
 	std::unique_ptr<PipelineOperator> agg_child = std::move(child.op);

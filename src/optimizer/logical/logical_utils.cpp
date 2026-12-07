@@ -29,6 +29,15 @@ void CollectReferencedTables(Expression* expression, std::set<size_t>& table_ind
             for (auto& child : aggregate->children) {
                 CollectReferencedTables(child.get(), table_indexes);
             }
+            if (aggregate->filter_expr) {
+                CollectReferencedTables(aggregate->filter_expr.get(), table_indexes);
+            }
+            for (auto& ok : aggregate->order_by) {
+                CollectReferencedTables(ok.expr.get(), table_indexes);
+            }
+            for (auto& da : aggregate->direct_args) {
+                CollectReferencedTables(da.get(), table_indexes);
+            }
             break;
         }
         case ExpressionType::BOUND_CONJUNCTION: {

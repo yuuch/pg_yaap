@@ -36,11 +36,11 @@ public:
 	HashAggPartition    *distinct_partitions = nullptr;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
-	uint16_t             distinct_agg_count = 0;
-	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
-	HashAggPartition    *distinct_partitions_list[kHashAggMaxDistinctAggs]{};
-	const TupleDataLayout *distinct_layouts[kHashAggMaxDistinctAggs]{};
-	dsa_pointer          distinct_layout_dps[kHashAggMaxDistinctAggs]{};
+	uint16_t                   distinct_agg_count = 0;
+	PgVector<uint16_t>         distinct_agg_indices;
+	PgVector<HashAggPartition *> distinct_partitions_list;
+	PgVector<const TupleDataLayout *> distinct_layouts;
+	PgVector<dsa_pointer>      distinct_layout_dps;
 	uint32_t             partition_count = 0;
 	uint32_t             max_groups = 256;
 	bool                 finalized = false;
@@ -78,7 +78,7 @@ public:
 	bool                 seen_empty_distinct_str = false;
 	uint16_t             distinct_agg_idx = UINT16_MAX;
 	uint16_t             distinct_agg_count = 0;
-	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
+	PgVector<uint16_t>   distinct_agg_indices;
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;

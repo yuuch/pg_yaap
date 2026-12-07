@@ -292,9 +292,18 @@ CollectExprColRefs(const yaap::Expression *expr,
 				CollectExprColRefs(ch.get(), out, seen);
 			break;
 		case yaap::ExpressionType::BOUND_AGGREGATE:
-			for (const auto &ch : static_cast<const yaap::BoundAggregateExpression *>(expr)->children)
+		{
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
+			for (const auto &ch : agg->children)
 				CollectExprColRefs(ch.get(), out, seen);
+			if (agg->filter_expr)
+				CollectExprColRefs(agg->filter_expr.get(), out, seen);
+			for (const auto &ok : agg->order_by)
+				CollectExprColRefs(ok.expr.get(), out, seen);
+			for (const auto &da : agg->direct_args)
+				CollectExprColRefs(da.get(), out, seen);
 			break;
+		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
 				CollectExprColRefs(ch.get(), out, seen);
@@ -356,6 +365,20 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 			auto copy = agg->CloneHeader();
 			for (const auto &ch : agg->children)
 				copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+			if (agg->filter_expr)
+				copy->filter_expr = CloneExprWithBindingMap(agg->filter_expr.get(), bmap);
+			copy->order_by.reserve(agg->order_by.size());
+			for (const auto &ok : agg->order_by)
+			{
+				copy->order_by.push_back(yaap::AggregateOrderKey{
+					CloneExprWithBindingMap(ok.expr.get(), bmap),
+					ok.ascending,
+					ok.nulls_first,
+					ok.collation_tag});
+			}
+			copy->direct_args.reserve(agg->direct_args.size());
+			for (const auto &da : agg->direct_args)
+				copy->direct_args.push_back(CloneExprWithBindingMap(da.get(), bmap));
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -824,7 +847,12 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				if (!ae || ae->type != yaap::ExpressionType::BOUND_AGGREGATE)
 					return false;
 				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(ae.get());
-				if (agg->is_distinct || agg->children.size() != 1)
+				if (agg->is_distinct ||
+					agg->filter_expr != nullptr ||
+					!agg->order_by.empty() ||
+					agg->is_ordered_set ||
+					!agg->direct_args.empty() ||
+					agg->children.size() != 1)
 					return false;
 				if (!agg->bound_agg.IsSum() &&
 					!agg->bound_agg.IsMin() &&

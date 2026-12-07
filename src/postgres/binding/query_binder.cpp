@@ -455,9 +455,18 @@ CollectColumnBindingsInternal(yaap::Expression *expression,
 			break;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
-			for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(expression)->children)
+		{
+			auto *agg = static_cast<yaap::BoundAggregateExpression *>(expression);
+			for (auto &ch : agg->children)
 				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
+			if (agg->filter_expr)
+				CollectColumnBindingsInternal(agg->filter_expr.get(), allowed_tables, bindings, seen);
+			for (auto &ok : agg->order_by)
+				CollectColumnBindingsInternal(ok.expr.get(), allowed_tables, bindings, seen);
+			for (auto &da : agg->direct_args)
+				CollectColumnBindingsInternal(da.get(), allowed_tables, bindings, seen);
 			break;
+		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 			for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expression)->children)
 				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
@@ -677,9 +686,18 @@ RewriteSubqueryParams(std::unique_ptr<yaap::Expression> expression,
 			return expression;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
-			for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+		{
+			auto *agg = static_cast<yaap::BoundAggregateExpression *>(expression.get());
+			for (auto &ch : agg->children)
 				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
+			if (agg->filter_expr)
+				agg->filter_expr = RewriteSubqueryParams(std::move(agg->filter_expr), outputs, output_index);
+			for (auto &ok : agg->order_by)
+				ok.expr = RewriteSubqueryParams(std::move(ok.expr), outputs, output_index);
+			for (auto &da : agg->direct_args)
+				da = RewriteSubqueryParams(std::move(da), outputs, output_index);
 			return expression;
+		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 			for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expression.get())->children)
 				ch = RewriteSubqueryParams(std::move(ch), outputs, output_index);
@@ -998,13 +1016,41 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		{
 			auto *aggregate = static_cast<yaap::BoundAggregateExpression *>(expression);
 			ss << "agg:" << aggregate->function_name
-			   << (aggregate->is_distinct ? ":distinct(" : ":all(");
+			   << (aggregate->is_distinct ? ":distinct" : ":all")
+			   << (aggregate->is_ordered_set ? ":ordset" : "")
+			   << (aggregate->distinct_keep_nulls ? ":keepnull" : "")
+			   << "(";
 			for (size_t i = 0; i < aggregate->children.size(); ++i)
 			{
 				if (i > 0) ss << ",";
 				ss << ExpressionSemanticKey(aggregate->children[i].get());
 			}
 			ss << ")";
+			if (aggregate->filter_expr)
+				ss << " filter(" << ExpressionSemanticKey(aggregate->filter_expr.get()) << ")";
+			if (!aggregate->order_by.empty())
+			{
+				ss << " order(";
+				for (size_t i = 0; i < aggregate->order_by.size(); ++i)
+				{
+					if (i > 0) ss << ",";
+					ss << ExpressionSemanticKey(aggregate->order_by[i].expr.get())
+					   << ":" << (aggregate->order_by[i].ascending ? "asc" : "desc")
+					   << ":" << (aggregate->order_by[i].nulls_first ? "nf" : "nl")
+					   << ":" << aggregate->order_by[i].collation_tag;
+				}
+				ss << ")";
+			}
+			if (!aggregate->direct_args.empty())
+			{
+				ss << " direct(";
+				for (size_t i = 0; i < aggregate->direct_args.size(); ++i)
+				{
+					if (i > 0) ss << ",";
+					ss << ExpressionSemanticKey(aggregate->direct_args[i].get());
+				}
+				ss << ")";
+			}
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -1176,8 +1222,15 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
 			bool promoted = false;
-			for (auto &c : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+			auto *agg = static_cast<yaap::BoundAggregateExpression *>(expression.get());
+			for (auto &c : agg->children)
 				promoted = PromoteScalarSubqueryExpression(c, plan, binder) || promoted;
+			if (agg->filter_expr)
+				promoted = PromoteScalarSubqueryExpression(agg->filter_expr, plan, binder) || promoted;
+			for (auto &ok : agg->order_by)
+				promoted = PromoteScalarSubqueryExpression(ok.expr, plan, binder) || promoted;
+			for (auto &da : agg->direct_args)
+				promoted = PromoteScalarSubqueryExpression(da, plan, binder) || promoted;
 			return promoted;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -1409,8 +1462,15 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 	}
 	else if (expression->type == yaap::ExpressionType::BOUND_AGGREGATE)
 	{
-		for (auto &c : static_cast<yaap::BoundAggregateExpression *>(expression.get())->children)
+		auto *agg = static_cast<yaap::BoundAggregateExpression *>(expression.get());
+		for (auto &c : agg->children)
 			c = RewriteToProducedBinding(input, std::move(c));
+		if (agg->filter_expr)
+			agg->filter_expr = RewriteToProducedBinding(input, std::move(agg->filter_expr));
+		for (auto &ok : agg->order_by)
+			ok.expr = RewriteToProducedBinding(input, std::move(ok.expr));
+		for (auto &da : agg->direct_args)
+			da = RewriteToProducedBinding(input, std::move(da));
 	}
 	else if (expression->type == yaap::ExpressionType::BOUND_CONJUNCTION)
 	{
@@ -1507,9 +1567,18 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 							return;
 						}
 						case yaap::ExpressionType::BOUND_AGGREGATE:
-							for (const auto &ch : static_cast<const yaap::BoundAggregateExpression *>(e)->children)
+						{
+							const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(e);
+							for (const auto &ch : agg->children)
 								inspect_refs(ch.get(), has_local, has_outer);
+							if (agg->filter_expr)
+								inspect_refs(agg->filter_expr.get(), has_local, has_outer);
+							for (const auto &ok : agg->order_by)
+								inspect_refs(ok.expr.get(), has_local, has_outer);
+							for (const auto &da : agg->direct_args)
+								inspect_refs(da.get(), has_local, has_outer);
 							return;
+						}
 						case yaap::ExpressionType::BOUND_CONJUNCTION:
 							for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
 								inspect_refs(ch.get(), has_local, has_outer);
@@ -1563,9 +1632,18 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 						break;
 					}
 					case yaap::ExpressionType::BOUND_AGGREGATE:
-						for (auto &ch : static_cast<yaap::BoundAggregateExpression *>(e.get())->children)
+					{
+						auto *agg = static_cast<yaap::BoundAggregateExpression *>(e.get());
+						for (auto &ch : agg->children)
 							rewrite_subplan_expr(ch);
+						if (agg->filter_expr)
+							rewrite_subplan_expr(agg->filter_expr);
+						for (auto &ok : agg->order_by)
+							rewrite_subplan_expr(ok.expr);
+						for (auto &da : agg->direct_args)
+							rewrite_subplan_expr(da);
 						break;
+					}
 					case yaap::ExpressionType::BOUND_CONJUNCTION:
 						for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(e.get())->children)
 							rewrite_subplan_expr(ch);

@@ -4,10 +4,12 @@ extern "C" {
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "nodes/miscnodes.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
@@ -1235,6 +1237,217 @@ PgEdgeCodec::EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval
 	char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
 	std::memcpy(buf, ptr, 12);
 	return PointerGetDatum(buf);
+}
+
+Oid
+PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid) noexcept
+{
+	if (!OidIsValid(array_oid))
+		return InvalidOid;
+	return get_element_type(array_oid);
+}
+
+void
+PgEdgeCodec::LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16])
+{
+	Interval lo_iv{};
+	Interval hi_iv{};
+	std::memcpy(&lo_iv, lo, 16);
+	std::memcpy(&hi_iv, hi, 16);
+
+	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
+		CurrentMemoryContext, "yaap_iv_lerp", ALLOCSET_SMALL_SIZES);
+	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(tmp_mcxt);
+	PG_TRY();
+	{
+		const Datum diff_result = DirectFunctionCall2(interval_mi,
+													  IntervalPGetDatum(&hi_iv),
+													  IntervalPGetDatum(&lo_iv));
+		const Datum mul_result = DirectFunctionCall2(interval_mul,
+													 diff_result,
+													 Float8GetDatum(prop));
+		const Datum sum_result = DirectFunctionCall2(interval_pl,
+													 mul_result,
+													 IntervalPGetDatum(&lo_iv));
+		const Interval *res = DatumGetIntervalP(sum_result);
+		std::memcpy(out, res, 16);
+	}
+	PG_FINALLY();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		MemoryContextDelete(tmp_mcxt);
+	}
+	PG_END_TRY();
+}
+
+bool
+PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
+							   int32_t elem_typmod,
+							   PhysicalType elem_phys,
+							   int16_t elem_scale,
+							   uint8_t elem_flags,
+							   const void *const *elem_ptrs,
+							   const uint32_t *elem_lens,
+							   const uint8_t *elem_nulls,
+							   size_t n_elems,
+							   std::vector<char> &out_varlena_body)
+{
+	if (!OidIsValid(elem_oid))
+		return false;
+
+	int16 typlen = 0;
+	bool typbyval = false;
+	char typalign = 0;
+	get_typlenbyvalalign(elem_oid, &typlen, &typbyval, &typalign);
+
+	PgColumnCodecSpec spec{};
+	spec.pg_type_oid = elem_oid;
+	spec.pg_typmod = elem_typmod;
+	spec.physical_type = static_cast<uint8_t>(elem_phys);
+	spec.scale = elem_scale;
+	spec.fixed_len = (typlen > 0) ? static_cast<uint16_t>(typlen) : 0;
+	spec.byval_len = (typbyval && typlen > 0)
+		? static_cast<uint8_t>(typlen)
+		: static_cast<uint8_t>(yaap::core::PhysicalTypeByteWidth(elem_phys));
+	spec.kind = ClassifyPgTypeOidCodec(elem_oid, elem_phys, spec.fixed_len, spec.byval_len);
+	const PhysicalType bank_phys = CanonicalBankType(elem_phys);
+	const bool is_decimal_flag = ((elem_flags & (1u << 2)) != 0) || (elem_oid == NUMERICOID);
+
+	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
+		CurrentMemoryContext, "yaap_arr_agg", ALLOCSET_SMALL_SIZES);
+	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(tmp_mcxt);
+	volatile bool ok = true;
+
+	PG_TRY();
+	{
+		ArrayType *arr = nullptr;
+		if (n_elems == 0)
+		{
+			arr = construct_empty_array(elem_oid);
+		}
+		else
+		{
+			Datum *datums = static_cast<Datum *>(palloc0(sizeof(Datum) * n_elems));
+			bool *nulls = static_cast<bool *>(palloc0(sizeof(bool) * n_elems));
+			for (size_t i = 0; i < n_elems; ++i)
+			{
+				const bool is_null = (elem_nulls != nullptr && elem_nulls[i] != 0) ||
+									 (elem_ptrs == nullptr || elem_ptrs[i] == nullptr);
+				nulls[i] = is_null;
+				if (is_null)
+					continue;
+				const void *p = elem_ptrs[i];
+				const uint32_t len = (elem_lens != nullptr) ? elem_lens[i] : 0;
+				switch (bank_phys)
+				{
+					case PhysicalType::INT8:
+					{
+						uint8_t v = 0;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeUInt8SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::INT16:
+					{
+						int16_t v = 0;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeInt16SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::INT32:
+					{
+						int32_t v = 0;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeInt32SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::UINT32:
+					{
+						uint32_t v = 0;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeUInt32SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::INT64:
+					{
+						int64_t v = 0;
+						std::memcpy(&v, p, sizeof(v));
+						if (is_decimal_flag)
+							datums[i] = EncodeScaledInt64SlotDatum(spec, v, elem_scale);
+						else
+							datums[i] = EncodeInt64SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::INT128:
+					{
+						NumericWideInt w{};
+						std::memcpy(&w, p, sizeof(w));
+						datums[i] = EncodeWide128SlotDatum(spec, w, elem_scale);
+						break;
+					}
+					case PhysicalType::FLOAT32:
+					{
+						float v = 0.0f;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeFloat32SlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::FLOAT64:
+					{
+						double v = 0.0;
+						std::memcpy(&v, p, sizeof(v));
+						datums[i] = EncodeDoubleSlotDatum(spec, v);
+						break;
+					}
+					case PhysicalType::STRING:
+					{
+						const char *cp = static_cast<const char *>(p);
+						if (elem_oid == INTERVALOID)
+							datums[i] = EncodeTemporalDatum(cp, len, true);
+						else if (elem_oid == TIMETZOID)
+							datums[i] = EncodeTemporalDatum(cp, len, false);
+						else
+							datums[i] = EncodeStringSlotDatum(spec, cp, len);
+						break;
+					}
+					default:
+						ok = false;
+						break;
+				}
+				if (!ok)
+					break;
+			}
+			if (ok)
+			{
+				int dim = static_cast<int>(n_elems);
+				int lbound = 1;
+				arr = construct_md_array(datums, nulls, 1, &dim, &lbound,
+										 elem_oid, typlen, typbyval, typalign);
+			}
+		}
+		if (ok && arr != nullptr)
+		{
+			struct varlena *packed = PG_DETOAST_DATUM_PACKED(PointerGetDatum(arr));
+			const char *body = VARDATA_ANY(packed);
+			const size_t body_len = static_cast<size_t>(VARSIZE_ANY_EXHDR(packed));
+			out_varlena_body.assign(body, body + body_len);
+		}
+		else
+		{
+			out_varlena_body.clear();
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		MemoryContextDelete(tmp_mcxt);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(old_mcxt);
+	MemoryContextDelete(tmp_mcxt);
+	return ok;
 }
 
 Datum

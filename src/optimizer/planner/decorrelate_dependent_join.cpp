@@ -191,6 +191,22 @@ std::unique_ptr<Expression> CloneExpressionWithBindingReplacements(
             for (auto& child : aggregate->children) {
                 clone->children.push_back(CloneExpressionWithBindingReplacements(child.get(), replacements));
             }
+            if (aggregate->filter_expr) {
+                clone->filter_expr = CloneExpressionWithBindingReplacements(
+                    aggregate->filter_expr.get(), replacements);
+            }
+            clone->order_by.reserve(aggregate->order_by.size());
+            for (const auto& ok : aggregate->order_by) {
+                clone->order_by.push_back(AggregateOrderKey{
+                    CloneExpressionWithBindingReplacements(ok.expr.get(), replacements),
+                    ok.ascending,
+                    ok.nulls_first,
+                    ok.collation_tag});
+            }
+            for (auto& da : aggregate->direct_args) {
+                clone->direct_args.push_back(
+                    CloneExpressionWithBindingReplacements(da.get(), replacements));
+            }
             return clone;
         }
         case ExpressionType::BOUND_CONJUNCTION: {
@@ -1824,6 +1840,15 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
                 auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
                 for (auto& ch : agg->children) {
                     self(self, ch);
+                }
+                if (agg->filter_expr) {
+                    self(self, agg->filter_expr);
+                }
+                for (auto& ok : agg->order_by) {
+                    self(self, ok.expr);
+                }
+                for (auto& da : agg->direct_args) {
+                    self(self, da);
                 }
                 break;
             }

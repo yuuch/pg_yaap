@@ -59,6 +59,10 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::MAX_STRING:   return sizeof(VecStringRef);
 		case TdcAggKind::STDDEV_SAMP:  return 24;
 		case TdcAggKind::GENERIC_CALLBACK: return 0;
+		case TdcAggKind::STDDEV_POP:   return 24;
+		case TdcAggKind::VAR_SAMP:     return 24;
+		case TdcAggKind::VAR_POP:      return 24;
+		case TdcAggKind::LIST_AGG:     return sizeof(AggListState);
 	}
 	elog(ERROR, "pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
 		 static_cast<unsigned>(kind));
@@ -69,16 +73,21 @@ void
 TupleDataLayoutInit(TupleDataLayout *layout)
 {
 	Assert(layout != nullptr);
-	layout->column_count    = 0;
-	layout->aggregate_count = 0;
-	layout->row_width       = 0;
-	layout->validity_width  = 0;
-	layout->_pad            = 0;
+	layout->column_count           = 0;
+	layout->aggregate_count        = 0;
+	layout->row_width              = 0;
+	layout->validity_width         = 0;
+	layout->agg_order_key_count    = 0;
+	layout->agg_distinct_col_count = 0;
 	for (uint16_t i = 0; i < TUPLE_DATA_MAX_COLUMNS; ++i)
 	{
 		layout->columns[i]    = TdcColumnDesc{};
 		layout->aggregates[i] = TdcAggregateDesc{};
 	}
+	for (uint16_t i = 0; i < TUPLE_DATA_MAX_AGG_ORDER_KEYS; ++i)
+		layout->agg_order_keys[i] = TdcAggOrderKeyDesc{};
+	for (uint16_t i = 0; i < TUPLE_DATA_MAX_AGG_DISTINCT_COLS; ++i)
+		layout->agg_distinct_cols[i] = TdcAggDistinctColDesc{};
 }
 
 uint16_t
@@ -144,20 +153,35 @@ TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
 			layout->row_width = static_cast<uint16_t>(layout->row_width + (align - rem));
 	}
 	const uint16_t advance = static_cast<uint16_t>((width + 7u) & ~7u);
-	TdcAggregateDesc &agg  = layout->aggregates[idx];
-	agg.kind          = kind;
-	agg.offset        = layout->row_width;
-	agg.width         = width;
-	agg.state_align   = align;
-	agg.src_col_idx   = src_col_idx;
-	agg.numeric_scale = numeric_scale;
-	agg.input_phys    = yaap::core::CanonicalBankType(input_phys);
-	agg.output_phys   = yaap::core::CanonicalBankType(output_phys);
-	agg.input_flags   = 0;
-	agg._pad          = 0;
-	agg.pg_agg_oid    = pg_agg_oid;
-	agg.collation_oid = collation_oid;
-	agg.agg_hash      = agg_hash;
+	TdcAggregateDesc &agg      = layout->aggregates[idx];
+	agg                        = TdcAggregateDesc{};
+	agg.kind                   = kind;
+	agg.offset                 = layout->row_width;
+	agg.width                  = width;
+	agg.state_align            = align;
+	agg.src_col_idx            = src_col_idx;
+	agg.src_col2_idx           = UINT16_MAX;
+	agg.filter_col_idx         = UINT16_MAX;
+	agg.direct_col_idx         = UINT16_MAX;
+	agg.numeric_scale          = numeric_scale;
+	agg.input_numeric_scale    = numeric_scale;
+	agg.input_phys             = yaap::core::CanonicalBankType(input_phys);
+	agg.input2_phys            = yaap::core::PhysicalType::INT64;
+	agg.output_phys            = yaap::core::CanonicalBankType(output_phys);
+	agg.list_subkind           = TdcListAggSubkind::NONE;
+	agg.input_flags            = 0;
+	agg.input2_flags           = 0;
+	agg.agg_flags              = 0;
+	agg.order_key_offset       = 0;
+	agg.order_key_count        = 0;
+	agg.distinct_col_offset    = 0;
+	agg.distinct_col_count     = 0;
+	agg.pg_agg_oid             = pg_agg_oid;
+	agg.collation_oid          = collation_oid;
+	agg.elem_type_oid          = InvalidOid;
+	agg.elem_typmod            = -1;
+	agg.agg_hash               = agg_hash;
+	agg.const_direct_f64       = 0.0;
 
 	layout->row_width       = static_cast<uint16_t>(layout->row_width + advance);
 	layout->aggregate_count = static_cast<uint16_t>(idx + 1);

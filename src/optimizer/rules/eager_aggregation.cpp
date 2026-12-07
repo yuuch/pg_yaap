@@ -156,6 +156,10 @@ bool TryPushAggregateBelowJoin(LogicalAggregate& agg,
         }
         auto* agg_expr = static_cast<BoundAggregateExpression*>(expr.get());
         if (agg_expr->is_distinct ||
+            agg_expr->filter_expr != nullptr ||
+            !agg_expr->order_by.empty() ||
+            agg_expr->is_ordered_set ||
+            !agg_expr->direct_args.empty() ||
             !IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name))) {
             return false;
         }

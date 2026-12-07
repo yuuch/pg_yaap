@@ -153,6 +153,12 @@ CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> 
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedBindings(child.get(), out);
+			if (agg->filter_expr)
+				CollectReferencedBindings(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedBindings(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedBindings(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -199,6 +205,11 @@ HasComplexAggregateInputs(const PhysicalHashAggregate &agg)
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
 		if (bound_agg == nullptr)
 			continue;
+		if (bound_agg->filter_expr != nullptr ||
+			!bound_agg->order_by.empty() ||
+			bound_agg->is_ordered_set ||
+			!bound_agg->direct_args.empty())
+			return true;
 		for (const auto &child : bound_agg->children)
 		{
 			if (child == nullptr || child->type != ExpressionType::BOUND_COLUMN_REF)
@@ -216,6 +227,11 @@ HasSimpleAggregateInputs(const PhysicalHashAggregate &agg)
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
 		if (bound_agg == nullptr)
 			continue;
+		if (bound_agg->filter_expr != nullptr ||
+			!bound_agg->order_by.empty() ||
+			bound_agg->is_ordered_set ||
+			!bound_agg->direct_args.empty())
+			return true;
 		for (const auto &child : bound_agg->children)
 		{
 			if (child != nullptr && child->type == ExpressionType::BOUND_COLUMN_REF)

@@ -1,5 +1,8 @@
 #include "postgres/binding/query_binder_internal.hpp"
 
+#include <cctype>
+#include <unordered_map>
+
 namespace yaap::postgres {
 
 using namespace binder_detail;
@@ -378,6 +381,14 @@ ExpressionContainsSubquery(const yaap::Expression *expr)
 			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
 			for (const auto &c : agg->children)
 				if (ExpressionContainsSubquery(c.get()))
+					return true;
+			if (agg->filter_expr && ExpressionContainsSubquery(agg->filter_expr.get()))
+				return true;
+			for (const auto &ok : agg->order_by)
+				if (ExpressionContainsSubquery(ok.expr.get()))
+					return true;
+			for (const auto &da : agg->direct_args)
+				if (ExpressionContainsSubquery(da.get()))
 					return true;
 			return false;
 		}
@@ -1831,11 +1842,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		Aggref *agg = reinterpret_cast<Aggref *>(pg_expr);
 		if (agg->agglevelsup > 0)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: correlated outer aggregate in subquery");
-		if (agg->aggorder != nullptr || agg->aggfilter != nullptr ||
-			agg->aggvariadic || agg->aggsplit != AGGSPLIT_SIMPLE)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (ORDER BY / FILTER / VARIADIC / split)");
+		if (agg->aggvariadic || agg->aggsplit != AGGSPLIT_SIMPLE)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: complex Aggref (VARIADIC / split)");
+		if (agg->aggkind != AGGKIND_NORMAL && agg->aggkind != AGGKIND_ORDERED_SET)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: unsupported Aggref kind");
+		if (agg->aggkind == AGGKIND_ORDERED_SET && agg->aggdistinct != nullptr)
+			throw yaap::UnsupportedQueryException("Unsupported query shape: ordered-set aggregate with DISTINCT");
 
 		const std::string fname = LookupProcNameStr(agg->aggfnoid);
+		std::string fname_lower = fname;
+		for (char &ch : fname_lower)
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 		const Oid eff_coll = OidIsValid(agg->inputcollid) ? agg->inputcollid : agg->aggcollid;
 		const LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(agg->aggtype),
@@ -1843,19 +1860,102 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			static_cast<uint32_t>(eff_coll),
 			type_registry_).logical_type;
 
-		std::vector<std::unique_ptr<yaap::Expression>> children;
-		std::vector<LogicalType> arg_types;
+		std::unordered_map<Index, const TargetEntry *> tle_by_sortref;
+		std::vector<const TargetEntry *> arg_tes;
 		ListCell *lc;
 		foreach(lc, agg->args)
 		{
-			TargetEntry *arg_te = static_cast<TargetEntry *>(lfirst(lc));
-			if (arg_te->resjunk)
-				continue;
-			auto ch = BindExpression(reinterpret_cast<::Node *>(arg_te->expr));
-			if (!ch)
-				throw yaap::UnsupportedQueryException("Failed to bind Aggref argument");
-			arg_types.push_back(ch->return_type);
-			children.push_back(std::move(ch));
+			const TargetEntry *arg_te = static_cast<const TargetEntry *>(lfirst(lc));
+			if (arg_te != nullptr && arg_te->ressortgroupref != 0)
+				tle_by_sortref[arg_te->ressortgroupref] = arg_te;
+			if (arg_te != nullptr && !arg_te->resjunk)
+				arg_tes.push_back(arg_te);
+		}
+
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		std::vector<LogicalType> arg_types;
+		bool distinct_keep_nulls = false;
+		if (agg->aggdistinct != nullptr && fname_lower == "count" && arg_tes.size() == 1)
+		{
+			const ::Node *raw = reinterpret_cast<const ::Node *>(arg_tes[0]->expr);
+			while (raw != nullptr && IsA(raw, RelabelType))
+				raw = reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(raw)->arg);
+			if (raw != nullptr && IsA(raw, RowExpr))
+			{
+				const RowExpr *row = reinterpret_cast<const RowExpr *>(raw);
+				if (row->args == nullptr || list_length(row->args) == 0)
+					throw yaap::UnsupportedQueryException("Unsupported empty RowExpr in COUNT(DISTINCT)");
+				distinct_keep_nulls = true;
+				ListCell *rlc;
+				foreach(rlc, row->args)
+				{
+					auto ch = BindExpression(static_cast<::Node *>(lfirst(rlc)));
+					if (!ch)
+						throw yaap::UnsupportedQueryException("Failed to bind RowExpr field in COUNT(DISTINCT)");
+					arg_types.push_back(ch->return_type);
+					children.push_back(std::move(ch));
+				}
+			}
+		}
+		if (children.empty())
+		{
+			for (const TargetEntry *arg_te : arg_tes)
+			{
+				auto ch = BindExpression(reinterpret_cast<::Node *>(arg_te->expr));
+				if (!ch)
+					throw yaap::UnsupportedQueryException("Failed to bind Aggref argument");
+				arg_types.push_back(ch->return_type);
+				children.push_back(std::move(ch));
+			}
+		}
+
+		std::unique_ptr<yaap::Expression> filter_expr;
+		if (agg->aggfilter != nullptr)
+		{
+			filter_expr = BindExpression(reinterpret_cast<::Node *>(agg->aggfilter));
+			if (!filter_expr || filter_expr->return_type.id != LogicalTypeId::BOOLEAN)
+				throw yaap::UnsupportedQueryException("Failed to bind Aggref FILTER clause");
+		}
+
+		std::vector<yaap::AggregateOrderKey> order_by;
+		if (agg->aggorder != nullptr)
+		{
+			ListCell *olc;
+			foreach(olc, agg->aggorder)
+			{
+				const SortGroupClause *sgc = static_cast<const SortGroupClause *>(lfirst(olc));
+				auto it = tle_by_sortref.find(sgc->tleSortGroupRef);
+				if (it == tle_by_sortref.end() || it->second == nullptr)
+					throw yaap::UnsupportedQueryException("Missing Aggref ORDER BY target entry");
+				bool asc = true;
+				if (!pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+					throw yaap::UnsupportedQueryException("Unsupported Aggref ORDER BY sort operator");
+				auto ok_expr = BindExpression(reinterpret_cast<::Node *>(it->second->expr));
+				if (!ok_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind Aggref ORDER BY expression");
+				Oid key_coll = exprCollation(reinterpret_cast<const ::Node *>(it->second->expr));
+				if (!OidIsValid(key_coll))
+					key_coll = DEFAULT_COLLATION_OID;
+				yaap::AggregateOrderKey key;
+				key.expr = std::move(ok_expr);
+				key.ascending = asc;
+				key.nulls_first = sgc->nulls_first;
+				key.collation_tag = static_cast<uint32_t>(key_coll);
+				order_by.push_back(std::move(key));
+			}
+		}
+
+		std::vector<std::unique_ptr<yaap::Expression>> direct_args;
+		if (agg->aggdirectargs != nullptr)
+		{
+			ListCell *dlc;
+			foreach(dlc, agg->aggdirectargs)
+			{
+				auto da = BindExpression(static_cast<::Node *>(lfirst(dlc)));
+				if (!da)
+					throw yaap::UnsupportedQueryException("Failed to bind Aggref direct argument");
+				direct_args.push_back(std::move(da));
+			}
 		}
 
 		bool found_agg = false;
@@ -1867,7 +1967,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		auto aggregate = std::make_unique<yaap::BoundAggregateExpression>(
 			fname, std::move(bound_agg), agg->aggdistinct != nullptr, ret_lt);
+		aggregate->is_ordered_set = (agg->aggkind == AGGKIND_ORDERED_SET);
+		aggregate->distinct_keep_nulls = distinct_keep_nulls ||
+			(aggregate->is_distinct && aggregate->bound_agg.IsArrayAgg());
 		aggregate->children = std::move(children);
+		aggregate->filter_expr = std::move(filter_expr);
+		aggregate->order_by = std::move(order_by);
+		aggregate->direct_args = std::move(direct_args);
 
 		if (aggregate->return_type.id == LogicalTypeId::DECIMAL &&
 			!aggregate->children.empty() && aggregate->children[0] != nullptr)
@@ -1878,12 +1984,19 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);
 			}
-			else if (aggregate->bound_agg.IsAvg() || aggregate->bound_agg.IsStddevSamp())
+			else if (aggregate->bound_agg.IsAvg() ||
+					 aggregate->bound_agg.IsStddevSamp() ||
+					 aggregate->bound_agg.IsStddevPop() ||
+					 aggregate->bound_agg.IsVarSamp() ||
+					 aggregate->bound_agg.IsVarPop())
 			{
 				aggregate->return_type = LogicalType::Decimal(
 					38, static_cast<int8_t>(std::min<int>(18, static_cast<int>(in_scale) + 4)));
 			}
-			else if ((aggregate->bound_agg.IsMin() || aggregate->bound_agg.IsMax()) &&
+			else if ((aggregate->bound_agg.IsMin() ||
+					  aggregate->bound_agg.IsMax() ||
+					  aggregate->bound_agg.IsPercentileDisc() ||
+					  aggregate->bound_agg.IsMode()) &&
 					 ct.id == LogicalTypeId::DECIMAL)
 			{
 				aggregate->return_type = LogicalType::Decimal(

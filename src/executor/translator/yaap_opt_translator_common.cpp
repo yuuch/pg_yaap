@@ -279,6 +279,12 @@ CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out)
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedColumns(child.get(), out);
+			if (agg->filter_expr)
+				CollectReferencedColumns(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedColumns(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedColumns(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -333,6 +339,12 @@ CollectBoundColumnRefs(const Expression *expr,
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectBoundColumnRefs(child.get(), out);
+			if (agg->filter_expr)
+				CollectBoundColumnRefs(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectBoundColumnRefs(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectBoundColumnRefs(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -391,6 +403,12 @@ CollectReferencedSourceColumns(const Expression *expr,
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedSourceColumns(child.get(), source_op, out);
+			if (agg->filter_expr)
+				CollectReferencedSourceColumns(agg->filter_expr.get(), source_op, out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedSourceColumns(ok.expr.get(), source_op, out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedSourceColumns(da.get(), source_op, out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:

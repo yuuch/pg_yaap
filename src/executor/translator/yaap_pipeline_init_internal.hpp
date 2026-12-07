@@ -249,6 +249,34 @@ struct ScopedCteScope {
 
 using MaterializedOptExpr = yaap::core::MaterializedExprSlot;
 
+struct ClassifiedOptimizerAgg {
+	AggFuncDesc desc{};
+	TdcAggKind kind = TdcAggKind::SUM_INT64;
+	pg_yaap::pipeline::TdcListAggSubkind list_subkind = pg_yaap::pipeline::TdcListAggSubkind::NONE;
+	int16_t numeric_scale = 0;
+	int16_t input_numeric_scale = 0;
+	yaap::core::LogicalType out_type = yaap::core::LogicalType::Invalid();
+	yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType input2_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64;
+	bool input_is_string = false;
+	uint8_t input_flags = 0;
+	uint8_t input2_flags = 0;
+	uint16_t agg_flags = 0;
+	uint16_t src_col2_idx = UINT16_MAX;
+	uint16_t filter_col_idx = UINT16_MAX;
+	uint16_t direct_col_idx = UINT16_MAX;
+	uint16_t state_width = 0;
+	uint16_t state_align = 8;
+	Oid collation_oid = InvalidOid;
+	Oid elem_type_oid = InvalidOid;
+	int32_t elem_typmod = -1;
+	uint64_t agg_hash = 0;
+	double const_direct_f64 = 0.0;
+	std::vector<pg_yaap::pipeline::TdcAggOrderKeyDesc> order_keys;
+	std::vector<pg_yaap::pipeline::TdcAggDistinctColDesc> distinct_cols;
+};
+
 struct AggBuildState {
 std::vector<AggFuncDesc> agg_funcs;
 std::vector<TdcAggKind> agg_kinds;
@@ -262,6 +290,7 @@ std::vector<uint16_t> agg_state_widths;
 std::vector<uint16_t> agg_state_aligns;
 std::vector<uint64_t> agg_hashes;
 std::vector<Oid> agg_collations;
+std::vector<ClassifiedOptimizerAgg> classified_aggs;
 std::vector<ColumnSchema> group_schemas;
 yaap::core::ExprProgram expr_program;
 std::vector<MaterializedOptExpr> materialized_exprs;
@@ -474,20 +503,11 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 						   const std::vector<ColumnRef> &cols,
 						   const std::vector<ColumnSchema> &schema,
+						   const yaap::core::TypeRegistry &reg,
 						   yaap::core::ExprProgram &expr_program,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
-						   AggFuncDesc &out_desc,
-						   TdcAggKind &out_kind,
-						   int16_t &out_numeric_scale,
-						   yaap::core::LogicalType &out_type,
-						   yaap::core::PhysicalType &out_input_phys,
-						   yaap::core::PhysicalType &out_output_phys,
-						   bool &out_input_is_string,
-						   uint8_t &out_input_flags,
-						   uint16_t &out_state_width,
-						   uint16_t &out_state_align,
-						   uint64_t &out_agg_hash);
+						   ClassifiedOptimizerAgg &out);
 
 bool
 BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,

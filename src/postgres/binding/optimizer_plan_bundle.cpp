@@ -49,6 +49,12 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
 			for (const auto &ch : agg.children)
 				CollectExprPlanDeps(ch.get(), bundle);
+			if (agg.filter_expr)
+				CollectExprPlanDeps(agg.filter_expr.get(), bundle);
+			for (const auto &ok : agg.order_by)
+				CollectExprPlanDeps(ok.expr.get(), bundle);
+			for (const auto &da : agg.direct_args)
+				CollectExprPlanDeps(da.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:

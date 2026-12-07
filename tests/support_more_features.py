@@ -2167,6 +2167,468 @@ INSERT INTO {SCHEMA}.t_arr14 VALUES
     print('[PASS] item14_prepared_scalar_array_op', flush=True)
 
 
+def test_item15():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP TABLE IF EXISTS t_agg15, t_agg15_float, t_agg15_numspec, t_agg15_big;
+
+CREATE TABLE t_agg15 (
+    id int,
+    grp int,
+    a int,
+    b int,
+    i2 int2,
+    i8 bigint,
+    f4 float4,
+    f8 float8,
+    d numeric(10, 2),
+    flg bool,
+    txt text,
+    delim text,
+    raw bytea,
+    iv interval,
+    dt date,
+    c1 char(1)
+);
+INSERT INTO t_agg15 VALUES
+    (1,  1, 10, 100, 1::int2,  1000::bigint, 1.5::float4, 1.5::float8, 10.50, true,  'bb', ',',  '\\x6162'::bytea, '1 day'::interval,  '2026-01-01', 'a'),
+    (2,  1, 10, 200, 2::int2,  2000::bigint, 2.5::float4, 2.5::float8, 20.50, true,  'aa', ',',  '\\x6364'::bytea, '3 days'::interval, '2026-01-03', 'b'),
+    (3,  1, 20, 100, 3::int2,  2000::bigint, 3.5::float4, 3.5::float8, 30.00, false, 'bb', ';',  '\\x6566'::bytea, '2 days'::interval, '2026-01-02', 'a'),
+    (4,  1, NULL, 100, NULL,   NULL,         NULL,        NULL,        NULL,  NULL,  NULL, NULL, NULL,             NULL,               NULL,         NULL),
+    (5,  1, 30, NULL, -1::int2, 3000::bigint, 4.5::float4, 4.5::float8, 40.00, true, '',  '|',  '\\x00ff'::bytea, '5 days'::interval, '2026-01-05', 'c'),
+    (6,  2, -1, -2, -5::int2,  -500::bigint, -1.5::float4, -1.5::float8, -5.25, false, 'cc', '-', '\\x3132'::bytea, '10 hours'::interval, '2026-02-01', 'z'),
+    (7,  2, -1, -2, -5::int2,  -500::bigint, -1.5::float4, -1.5::float8, -5.25, false, 'dd', '-', '\\x3334'::bytea, '20 hours'::interval, '2026-02-02', 'z'),
+    (8,  2, NULL, NULL, 7::int2, 700::bigint, 2.0::float4, 2.0::float8, 12.75, false, 'aa', NULL, '\\x3536'::bytea, '30 hours'::interval, '2026-02-03', 'y'),
+    (9,  3, 42, 42,  4::int2,  42::bigint,   4.0::float4, 4.0::float8, 42.00, true,  'eq', ',',  '\\x6768'::bytea, '1 hour'::interval, '2026-03-01', 'm'),
+    (10, 3, 42, 42,  4::int2,  42::bigint,   4.0::float4, 4.0::float8, 42.00, true,  'eq', ',',  '\\x696a'::bytea, '1 hour'::interval, '2026-03-01', 'm'),
+    (11, 4, 99, 1,   9::int2,  99::bigint,   9.0::float4, 9.0::float8, 99.00, false, 'single', ',', '\\x6b'::bytea, '4 hours'::interval, '2026-04-01', 's'),
+    (12, NULL, 7, 8, 7::int2,  70::bigint,   7.0::float4, 7.0::float8, 7.75,  true,  'nulgrp', ',', '\\x6e'::bytea, '2 hours'::interval, '2026-05-01', 'n');
+
+CREATE TABLE t_agg15_float (grp int, f4 float4, f8 float8);
+INSERT INTO t_agg15_float VALUES
+    (1, 1.5, 2.0),
+    (1, 3.5, 4.0),
+    (1, NULL, 6.0),
+    (2, '-0.0', '-0.0'),
+    (2, '-0.0', '-0.0'),
+    (3, 'NaN', 'NaN'),
+    (3, 1.0, 2.0),
+    (4, 'Infinity', 'Infinity'),
+    (4, 1.0, 2.0),
+    (5, '-Infinity', '-Infinity'),
+    (5, 'Infinity', 'Infinity'),
+    (6, 5.0, 5.0);
+
+CREATE TABLE t_agg15_numspec (grp int, d numeric);
+INSERT INTO t_agg15_numspec VALUES
+    (1, 10.00), (1, 20.00), (1, 30.00),
+    (2, 'NaN'), (2, 10.00),
+    (3, 'Infinity'), (3, 10.00),
+    (4, '-Infinity'), (4, 'Infinity');
+
+CREATE TABLE t_agg15_big AS
+SELECT
+    g AS id,
+    (g % 200) AS grp,
+    (g % 17) AS a,
+    (g % 13) AS b,
+    (g % 5 = 0) AS flg,
+    'val_' || (g % 29)::text || '_' || repeat('x', 32) AS txt,
+    (g % 100)::numeric(10, 2) AS d
+FROM generate_series(1, 5000) AS g;
+""")
+
+    # 1. FILTER (WHERE ...) across aggregate kinds, including 100%-filtered and empty table
+    assert_parity(
+        'item15_filter_all_kinds',
+        """
+        SELECT
+            grp,
+            COUNT(*) FILTER (WHERE flg) AS cnt_star_f,
+            COUNT(*) FILTER (WHERE false) AS cnt_star_false,
+            COUNT(a) FILTER (WHERE id % 2 = 0) AS cnt_col_f,
+            SUM(i8) FILTER (WHERE flg IS TRUE) AS sum_i8_f,
+            SUM(d) FILTER (WHERE d > 0) AS sum_d_f,
+            AVG(d) FILTER (WHERE flg)::numeric(18, 4) AS avg_d_f,
+            MIN(txt) FILTER (WHERE txt <> '') AS min_txt_f,
+            MAX(i2) FILTER (WHERE a IS NOT NULL) AS max_i2_f,
+            BOOL_AND(flg) FILTER (WHERE id <= 10) AS ba_f,
+            BOOL_OR(flg) FILTER (WHERE id >= 6) AS bo_f,
+            BIT_AND(a) FILTER (WHERE a > 0) AS band_f,
+            BIT_OR(a) FILTER (WHERE a > 0) AS bor_f,
+            BIT_XOR(a) FILTER (WHERE a IS NOT NULL) AS bxor_f,
+            STRING_AGG(txt, ',' ORDER BY id) FILTER (WHERE txt IS NOT NULL AND id <= 8) AS sagg_f,
+            ARRAY_AGG(a ORDER BY id) FILTER (WHERE b IS NOT NULL) AS aagg_f,
+            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY a) FILTER (WHERE flg) AS pcont_f,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY txt) FILTER (WHERE a IS NOT NULL) AS pdisc_f,
+            MODE() WITHIN GROUP (ORDER BY c1) FILTER (WHERE id <= 10) AS mode_f,
+            COUNT(DISTINCT a) FILTER (WHERE b IS NOT NULL) AS cd_f,
+            SUM(DISTINCT a) FILTER (WHERE flg) AS sd_f
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_filter_empty_and_ungrouped',
+        """
+        SELECT
+            COUNT(*) FILTER (WHERE val > 0) AS c_empty,
+            SUM(val) FILTER (WHERE val > 0) AS s_empty,
+            STRING_AGG(val::text, ',') FILTER (WHERE val > 0) AS sa_empty,
+            ARRAY_AGG(val) FILTER (WHERE val > 0) AS aa_empty,
+            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY val) FILTER (WHERE val > 0) AS pc_empty
+        FROM t_empty;
+        """,
+    )
+
+    # 2. General DISTINCT: single shared-distinct + multi-distinct (>8 distinct aggs) + ROW(a, b)
+    assert_parity(
+        'item15_single_shared_distinct_sum',
+        'SELECT SUM(DISTINCT a) FROM t_agg15;',
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_single_shared_distinct_filter',
+        'SELECT COUNT(DISTINCT a) FILTER (WHERE flg) FROM t_agg15;',
+    )
+    assert_parity(
+        'item15_count_distinct_row',
+        'SELECT grp, COUNT(DISTINCT ROW(a, b)), COUNT(DISTINCT ROW(a, b, txt)) FROM t_agg15 GROUP BY grp ORDER BY grp NULLS LAST;',
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_count_distinct_row_all_nulls',
+        'SELECT COUNT(DISTINCT ROW(a, b)) FROM (VALUES (1, NULL::int), (NULL, 1), (NULL, NULL), (NULL, NULL), (1, NULL)) AS v(a, b);',
+    )
+    assert_parity(
+        'item15_array_agg_distinct_keep_nulls',
+        'SELECT grp, ARRAY_AGG(DISTINCT a ORDER BY a ASC NULLS FIRST), STRING_AGG(DISTINCT txt, \',\' ORDER BY txt DESC) FROM t_agg15 GROUP BY grp ORDER BY grp NULLS LAST;',
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_multi_distinct_over_8_ungrouped',
+        """
+        SELECT
+            COUNT(DISTINCT a) AS d1,
+            COUNT(DISTINCT b) AS d2,
+            COUNT(DISTINCT i2) AS d3,
+            COUNT(DISTINCT i8) AS d4,
+            COUNT(DISTINCT txt) AS d5,
+            COUNT(DISTINCT c1) AS d6,
+            COUNT(DISTINCT dt) AS d7,
+            COUNT(DISTINCT ROW(a, b)) AS d8,
+            SUM(DISTINCT a) AS d9,
+            SUM(DISTINCT i8) AS d10,
+            BOOL_AND(DISTINCT flg) AS d11,
+            BIT_XOR(DISTINCT i2) AS d12,
+            STRING_AGG(DISTINCT c1, '' ORDER BY c1) AS d13,
+            ARRAY_AGG(DISTINCT a ORDER BY a DESC NULLS LAST) AS d14,
+            CORR(DISTINCT f8, i8)::numeric(18, 6) AS d15,
+            COVAR_SAMP(DISTINCT f8, i8)::numeric(18, 6) AS d16,
+            COUNT(*) AS cnt_all,
+            SUM(i8) AS sum_all
+        FROM t_agg15;
+        """,
+    )
+    assert_parity(
+        'item15_multi_distinct_over_8_grouped',
+        """
+        SELECT
+            grp,
+            COUNT(DISTINCT a) AS d1,
+            COUNT(DISTINCT b) AS d2,
+            COUNT(DISTINCT i2) AS d3,
+            COUNT(DISTINCT i8) AS d4,
+            COUNT(DISTINCT txt) AS d5,
+            COUNT(DISTINCT c1) AS d6,
+            COUNT(DISTINCT dt) AS d7,
+            COUNT(DISTINCT ROW(a, b)) AS d8,
+            SUM(DISTINCT a) AS d9,
+            BIT_OR(DISTINCT a) FILTER (WHERE a > 0) AS d10,
+            ARRAY_AGG(DISTINCT b ORDER BY b ASC NULLS FIRST) AS d11,
+            COUNT(*) AS cnt_all
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 3. Extended built-ins: BOOL_*, EVERY, BIT_*, INT/NUMERIC STDDEV_POP / VAR_*
+    assert_parity(
+        'item15_bool_and_bit_aggregates',
+        """
+        SELECT
+            grp,
+            BOOL_AND(flg) AS ba,
+            EVERY(flg) AS ev,
+            BOOL_OR(flg) AS bo,
+            BIT_AND(i2) AS bi2_a,
+            BIT_OR(i2) AS bi2_o,
+            BIT_XOR(i2) AS bi2_x,
+            BIT_AND(a) AS bi4_a,
+            BIT_OR(a) AS bi4_o,
+            BIT_XOR(a) AS bi4_x,
+            BIT_AND(i8) AS bi8_a,
+            BIT_OR(i8) AS bi8_o,
+            BIT_XOR(i8) AS bi8_x
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+    # Perfect-hash GROUP BY tiny integer key with BOOL_*/BIT_*/CORR
+    assert_parity(
+        'item15_perfect_hash_bool_bit_corr',
+        """
+        SELECT
+            k,
+            BOOL_AND(flg) AS ba,
+            BOOL_OR(flg) AS bo,
+            BIT_XOR(v) AS bx,
+            ROUND(COALESCE(CORR(y, x), 0)::numeric, 6) AS cr
+        FROM (
+            SELECT grp AS k, flg, COALESCE(a, 0) AS v, f8 AS y, b::float8 AS x
+            FROM t_agg15
+            WHERE grp IS NOT NULL
+        ) sub
+        GROUP BY k
+        ORDER BY k;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_float_aggregates_and_specials',
+        """
+        SELECT
+            grp,
+            SUM(f4) AS sf4,
+            AVG(f4) AS af4,
+            MIN(f4) AS mnf4,
+            MAX(f4) AS mxf4,
+            SUM(f8) AS sf8,
+            AVG(f8) AS af8,
+            MIN(f8) AS mnf8,
+            MAX(f8) AS mxf8,
+            ROUND((STDDEV_POP(f8) FILTER (WHERE grp IN (1, 2, 6)))::numeric(20, 6), 6) AS sdp_fin,
+            ROUND((STDDEV_SAMP(f8) FILTER (WHERE grp IN (1, 2, 6)))::numeric(20, 6), 6) AS sds_fin,
+            ROUND((VAR_POP(f8) FILTER (WHERE grp IN (1, 2, 6)))::numeric(20, 6), 6) AS vp_fin,
+            ROUND((VAR_SAMP(f8) FILTER (WHERE grp IN (1, 2, 6)))::numeric(20, 6), 6) AS vs_fin,
+            STDDEV_POP(f8) FILTER (WHERE grp IN (3, 4, 5)) AS sdp_spec,
+            VAR_SAMP(f4) FILTER (WHERE grp IN (3, 4, 5)) AS vs_spec
+        FROM t_agg15_float
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+    )
+    assert_parity(
+        'item15_int_and_numeric_stddev_var_specials',
+        """
+        SELECT
+            grp,
+            ROUND(STDDEV_POP(a)::numeric, 6) AS a_sdp,
+            ROUND(VAR_SAMP(a)::numeric, 6) AS a_vs,
+            ROUND(VARIANCE(i8)::numeric, 6) AS i8_var,
+            ROUND(VAR_POP(d)::numeric, 6) AS d_vp,
+            ROUND(STDDEV_POP(d)::numeric, 6) AS d_sdp,
+            ROUND(VAR_SAMP(d)::numeric, 6) AS d_vs
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+    )
+    assert_parity(
+        'item15_numeric_specials_stddev_var',
+        """
+        SELECT
+            grp,
+            ROUND((SUM(d) FILTER (WHERE grp = 1))::numeric(20, 6), 6) AS sd_fin,
+            ROUND((AVG(d) FILTER (WHERE grp = 1))::numeric(20, 6), 6) AS ad_fin,
+            ROUND((STDDEV_POP(d) FILTER (WHERE grp = 1))::numeric(20, 6), 6) AS sdp_fin,
+            ROUND((VAR_SAMP(d) FILTER (WHERE grp = 1))::numeric(20, 6), 6) AS vs_fin,
+            ROUND((VAR_POP(d) FILTER (WHERE grp = 1))::numeric(20, 6), 6) AS vp_fin,
+            SUM(d) FILTER (WHERE grp IN (2, 3, 4)) AS sd_spec,
+            AVG(d) FILTER (WHERE grp IN (2, 3, 4)) AS ad_spec,
+            STDDEV_POP(d) FILTER (WHERE grp IN (2, 3, 4)) AS sdp_spec,
+            VAR_SAMP(d) FILTER (WHERE grp IN (2, 3, 4)) AS vs_spec,
+            VAR_POP(d) FILTER (WHERE grp IN (2, 3, 4)) AS vp_spec
+        FROM t_agg15_numspec
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+    )
+    assert_parity(
+        'item15_corr_and_covar',
+        """
+        SELECT
+            grp,
+            ROUND(CORR(f8, b)::numeric(20, 8), 8) AS corr_fb,
+            ROUND(COVAR_POP(f8, b)::numeric(20, 8), 8) AS covp_fb,
+            ROUND(COVAR_SAMP(f8, b)::numeric(20, 8), 8) AS covs_fb,
+            CORR(a, a) AS corr_const_zero_var
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 4. STRING_AGG & ARRAY_AGG
+    assert_parity(
+        'item15_string_agg_text_bytea_orderby',
+        """
+        SELECT
+            grp,
+            STRING_AGG(txt, ',' ORDER BY a ASC NULLS FIRST, id DESC) AS sa_multi,
+            STRING_AGG(txt, delim ORDER BY id) AS sa_var_delim,
+            STRING_AGG(txt, NULL ORDER BY id) AS sa_null_delim,
+            STRING_AGG(raw, '\\x2d'::bytea ORDER BY id) AS sa_bytea
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_array_agg_types_and_orderby',
+        """
+        SELECT
+            grp,
+            ARRAY_AGG(a ORDER BY id) AS aa_int,
+            ARRAY_AGG(txt ORDER BY txt DESC NULLS LAST, id ASC) AS aa_txt,
+            ARRAY_AGG(d ORDER BY id) AS aa_dec,
+            ARRAY_AGG(dt ORDER BY id) AS aa_dt,
+            ARRAY_AGG(flg ORDER BY id) AS aa_bool,
+            ARRAY_AGG(c1 ORDER BY id) AS aa_char1,
+            ARRAY_AGG(iv ORDER BY id) AS aa_iv
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+
+    # 5. Ordered-set aggregates: PERCENTILE_CONT, PERCENTILE_DISC, MODE
+    assert_parity(
+        'item15_percentile_cont_disc_mode',
+        """
+        SELECT
+            grp,
+            ROUND(PERCENTILE_CONT(0.0) WITHIN GROUP (ORDER BY d)::numeric(20, 6), 6) AS pc_0,
+            ROUND(PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY a)::numeric(20, 6), 6) AS pc_25,
+            ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY f8)::numeric(20, 6), 6) AS pc_50_desc,
+            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY iv) AS pc_iv,
+            PERCENTILE_CONT(NULL::float8) WITHIN GROUP (ORDER BY a) AS pc_null,
+            PERCENTILE_DISC(0.0) WITHIN GROUP (ORDER BY txt) AS pd_0,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY txt) AS pd_50,
+            PERCENTILE_DISC(1.0) WITHIN GROUP (ORDER BY txt) AS pd_100,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY dt) AS pd_dt,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY iv) AS pd_iv,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY d) AS pd_d,
+            MODE() WITHIN GROUP (ORDER BY c1 ASC) AS mode_c1_asc,
+            MODE() WITHIN GROUP (ORDER BY c1 DESC) AS mode_c1_desc,
+            MODE() WITHIN GROUP (ORDER BY a ASC) AS mode_a
+        FROM t_agg15
+        GROUP BY grp
+        ORDER BY grp NULLS LAST;
+        """,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'item15_percentile_out_of_range_and_empty',
+        'SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY val), MODE() WITHIN GROUP (ORDER BY val) FROM t_empty;',
+    )
+    assert_error(
+        'item15_percentile_neg_error',
+        'SELECT PERCENTILE_CONT(-0.1) WITHIN GROUP (ORDER BY a) FROM t_agg15;',
+        'between 0 and 1',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item15_percentile_over1_error',
+        'SELECT PERCENTILE_DISC(1.1) WITHIN GROUP (ORDER BY a) FROM t_agg15;',
+        'between 0 and 1',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item15_percentile_nan_error',
+        "SELECT PERCENTILE_CONT('NaN'::float8) WITHIN GROUP (ORDER BY a) FROM t_agg15;",
+        'between 0 and 1',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item15_percentile_empty_table_neg_error',
+        'SELECT PERCENTILE_CONT(-0.5) WITHIN GROUP (ORDER BY val) FROM t_empty;',
+        'between 0 and 1',
+        expect_yaap=True,
+    )
+    assert_error(
+        'item15_percentile_filtered_all_out_neg_error',
+        'SELECT PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY a) FILTER (WHERE false) FROM t_agg15;',
+        'between 0 and 1',
+        expect_yaap=True,
+    )
+
+    # 6. Parallel 1MB soft-limit spill stress on LIST_AGG + DISTINCT + FILTER (and non-distinct LIST_AGG)
+    spill_guc = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    assert_parity(
+        'item15_spill_1mb_list_agg_distinct_filter',
+        """
+        SELECT
+            grp,
+            COUNT(*) AS c,
+            COUNT(DISTINCT a) AS cd_a,
+            SUM(DISTINCT b) FILTER (WHERE flg) AS sd_b_f,
+            STRING_AGG(txt, ',' ORDER BY id) FILTER (WHERE a < 10) AS sa_f,
+            ARRAY_AGG(DISTINCT a ORDER BY a) AS aa_d,
+            ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY d)::numeric(20, 4), 4) AS pc_d,
+            MODE() WITHIN GROUP (ORDER BY b) AS m_b
+        FROM t_agg15_big
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+        extra_setup=spill_guc,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'item15_spill_1mb_list_agg_nondistinct_parallel',
+        """
+        SELECT
+            grp,
+            COUNT(*) AS c,
+            STRING_AGG(txt, ',' ORDER BY id) FILTER (WHERE a < 12) AS sa_f,
+            ARRAY_AGG(d ORDER BY id DESC) AS aa_d,
+            PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY d) AS pd_d,
+            MODE() WITHIN GROUP (ORDER BY a) AS m_a
+        FROM t_agg15_big
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+        extra_setup=spill_guc,
+        workers_list=(1, 4),
+    )
+
+    # 7. Intentional fallback checks
+    assert_parity(
+        'item15_fallback_2d_array_agg',
+        'SELECT ARRAY_AGG(arr ORDER BY arr) FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS v(arr);',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item15_fallback_array_percentile',
+        'SELECT PERCENTILE_CONT(ARRAY[0.25, 0.75]) WITHIN GROUP (ORDER BY a) FROM t_agg15;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item15_fallback_hypothetical_rank',
+        'SELECT RANK(20) WITHIN GROUP (ORDER BY a) FROM t_agg15;',
+        expect_yaap=False,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2184,6 +2646,7 @@ def main():
         test_item12()
         test_item13()
         test_item14()
+        test_item15()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

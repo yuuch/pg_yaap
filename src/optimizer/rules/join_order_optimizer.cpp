@@ -259,6 +259,15 @@ bool RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &pr
 			for (auto &child : aggregate->children)
 				if (!RemapSemiProjectionReferences(child.get(), projection))
 					return false;
+			if (aggregate->filter_expr &&
+				!RemapSemiProjectionReferences(aggregate->filter_expr.get(), projection))
+				return false;
+			for (auto &ok : aggregate->order_by)
+				if (!RemapSemiProjectionReferences(ok.expr.get(), projection))
+					return false;
+			for (auto &da : aggregate->direct_args)
+				if (!RemapSemiProjectionReferences(da.get(), projection))
+					return false;
 			return true;
 		}
 		case ExpressionType::BOUND_SUBQUERY: {
@@ -317,6 +326,15 @@ bool CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : aggregate->children)
 				if (!CollectSemiBindings(child.get(), bindings)) return false;
+			if (aggregate->filter_expr &&
+				!CollectSemiBindings(aggregate->filter_expr.get(), bindings))
+				return false;
+			for (const auto &ok : aggregate->order_by)
+				if (!CollectSemiBindings(ok.expr.get(), bindings))
+					return false;
+			for (const auto &da : aggregate->direct_args)
+				if (!CollectSemiBindings(da.get(), bindings))
+					return false;
 			return true;
 		}
 		case ExpressionType::BOUND_SUBQUERY: {

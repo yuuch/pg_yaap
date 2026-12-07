@@ -127,6 +127,15 @@ void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBi
             for (auto& child : agg->children) {
                 RewriteBindingsInExpr(child.get(), map);
             }
+            if (agg->filter_expr) {
+                RewriteBindingsInExpr(agg->filter_expr.get(), map);
+            }
+            for (auto& ok : agg->order_by) {
+                RewriteBindingsInExpr(ok.expr.get(), map);
+            }
+            for (auto& da : agg->direct_args) {
+                RewriteBindingsInExpr(da.get(), map);
+            }
             break;
         }
         case ExpressionType::BOUND_CONJUNCTION: {
@@ -266,6 +275,15 @@ void CollectBindingsInExpr(const Expression* expr, std::set<BindingKey>& out) {
             const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
             for (const auto& child : agg->children) {
                 CollectBindingsInExpr(child.get(), out);
+            }
+            if (agg->filter_expr) {
+                CollectBindingsInExpr(agg->filter_expr.get(), out);
+            }
+            for (const auto& ok : agg->order_by) {
+                CollectBindingsInExpr(ok.expr.get(), out);
+            }
+            for (const auto& da : agg->direct_args) {
+                CollectBindingsInExpr(da.get(), out);
             }
             break;
         }
@@ -731,6 +749,10 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
         }
         const auto* agg_fn = static_cast<const BoundAggregateExpression*>(agg_expr.get());
         if (agg_fn->is_distinct ||
+            agg_fn->filter_expr != nullptr ||
+            !agg_fn->order_by.empty() ||
+            agg_fn->is_ordered_set ||
+            !agg_fn->direct_args.empty() ||
             (agg_fn->function_name != "avg" &&
              agg_fn->function_name != "min" &&
              agg_fn->function_name != "max")) {
@@ -1157,6 +1179,10 @@ bool FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator>& node,
                                                     const auto* ae = dynamic_cast<const BoundAggregateExpression*>(
                                                         inner_agg->expressions[j].get());
                                                     if (!ae || ae->is_distinct ||
+                                                        ae->filter_expr != nullptr ||
+                                                        !ae->order_by.empty() ||
+                                                        ae->is_ordered_set ||
+                                                        !ae->direct_args.empty() ||
                                                         ae->function_name != need.first ||
                                                         ae->children.size() != 1) {
                                                         continue;
@@ -1321,7 +1347,12 @@ bool TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator>& node, size_
                 aggs_ok = false;
                 break;
             }
-            if (ae->is_distinct || ae->children.size() != 1 ||
+            if (ae->is_distinct ||
+                ae->filter_expr != nullptr ||
+                !ae->order_by.empty() ||
+                ae->is_ordered_set ||
+                !ae->direct_args.empty() ||
+                ae->children.size() != 1 ||
                 (ae->function_name != "sum" &&
                  ae->function_name != "min" &&
                  ae->function_name != "max")) {
@@ -1560,10 +1591,26 @@ std::string CanonicalizeExpr(const Expression* expr,
         case ExpressionType::BOUND_AGGREGATE: {
             const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
             ss << "A:" << agg->function_name << ":" << agg->bound_agg.agg_hash << ":"
-               << (agg->is_distinct ? "D" : "A") << "(";
+               << (agg->is_distinct ? "D" : "A")
+               << (agg->is_ordered_set ? ":O" : "")
+               << (agg->distinct_keep_nulls ? ":N" : "") << "(";
             for (size_t i = 0; i < agg->children.size(); ++i) {
                 if (i > 0) ss << ",";
                 ss << CanonicalizeExpr(agg->children[i].get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            if (agg->filter_expr) {
+                ss << ";F=" << CanonicalizeExpr(agg->filter_expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            for (const auto& ord : agg->order_by) {
+                ss << ";OB(" << (ord.ascending ? "A" : "D") << (ord.nulls_first ? "F" : "L")
+                   << "," << ord.collation_tag << ")="
+                   << CanonicalizeExpr(ord.expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            for (const auto& da : agg->direct_args) {
+                ss << ";DA=" << CanonicalizeExpr(da.get(), table_to_canon, ok);
                 if (!ok) return {};
             }
             ss << ")";
