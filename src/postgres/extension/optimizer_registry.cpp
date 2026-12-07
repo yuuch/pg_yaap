@@ -74,6 +74,7 @@ enum class BuildPlanOutcome : uint8_t {
  * all C++ stack objects unwind cleanly before any PostgreSQL longjmp. */
 BuildPlanOutcome
 TryBuildOptimizerPlanCpp(Query *parse,
+						 ParamListInfo bound_params,
 						 void **out_bundle,
 						 char *error_buf,
 						 size_t error_buf_len) noexcept
@@ -82,7 +83,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
 
-		yaap::postgres::QueryBinder binder(bundle->type_registry);
+		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
 		auto logical_plan = binder.BindQuery(parse);
 		if (!logical_plan)
 		{
@@ -191,7 +192,7 @@ OnPlanTagMemoryContextReset(void *arg)
 extern "C" {
 
 bool
-pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle)
+pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void **out_bundle)
 {
 	if (out_bundle == nullptr)
 		return false;
@@ -203,7 +204,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle)
 	char error_buf[512];
 	error_buf[0] = '\0';
 	const auto outcome = pg_yaap::TryBuildOptimizerPlanCpp(
-		parse, out_bundle, error_buf, sizeof(error_buf));
+		parse, bound_params, out_bundle, error_buf, sizeof(error_buf));
 	if (outcome == pg_yaap::BuildPlanOutcome::BUILT)
 		return true;
 	if (outcome == pg_yaap::BuildPlanOutcome::UNSUPPORTED)

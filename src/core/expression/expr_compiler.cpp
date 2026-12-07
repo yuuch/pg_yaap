@@ -865,6 +865,7 @@ private:
 		{
 			case ExpressionType::BOUND_CONSTANT:
 			case ExpressionType::BOUND_SQL_VALUE:
+			case ExpressionType::BOUND_PARAM:
 			case ExpressionType::BOUND_COLUMN_REF:
 				return true;
 			case ExpressionType::BOUND_CONJUNCTION:
@@ -1449,6 +1450,7 @@ private:
 		{
 			case ExpressionType::BOUND_CONSTANT:
 			case ExpressionType::BOUND_SQL_VALUE:
+			case ExpressionType::BOUND_PARAM:
 			case ExpressionType::BOUND_COLUMN_REF:
 				return false;
 			case ExpressionType::BOUND_CONJUNCTION:
@@ -2621,6 +2623,7 @@ private:
 				compiled = CompileConstant(static_cast<const BoundConstantExpression *>(expr), out);
 				break;
 			case ExpressionType::BOUND_SQL_VALUE:
+			case ExpressionType::BOUND_PARAM:
 				compiled = CompileRuntimeValueLeaf(expr, out);
 				break;
 			case ExpressionType::BOUND_CONJUNCTION:

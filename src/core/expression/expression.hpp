@@ -26,6 +26,7 @@ enum class ExpressionType {
 	BOUND_COLUMN_REF,
 	BOUND_CONSTANT,
 	BOUND_SQL_VALUE,
+	BOUND_PARAM,
 	BOUND_AGGREGATE,
 	BOUND_COMPARISON,
 	BOUND_FUNCTION,
@@ -203,6 +204,32 @@ public:
 		  op_tag(op_tag),
 		  type_tag(type_tag),
 		  typmod(typmod),
+		  name(std::move(name)) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+class BoundParamExpression : public Expression {
+public:
+	uint32_t param_id = 0;
+	uint32_t type_tag = 0;
+	int32_t typmod = -1;
+	uint32_t collation_tag = 0;
+	std::string name;
+
+	BoundParamExpression(uint32_t param_id,
+						 uint32_t type_tag,
+						 int32_t typmod,
+						 uint32_t collation_tag,
+						 std::string name,
+						 core::LogicalType ret_type)
+		: Expression(ExpressionType::BOUND_PARAM, ret_type),
+		  param_id(param_id),
+		  type_tag(type_tag),
+		  typmod(typmod),
+		  collation_tag(collation_tag),
 		  name(std::move(name)) {}
 
 	std::unique_ptr<Expression> Copy() const override;

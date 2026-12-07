@@ -499,6 +499,11 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
             ss << "SV:" << std::to_string(sv->Hash());
             break;
         }
+        case ExpressionType::BOUND_PARAM: {
+            const auto* p = static_cast<const BoundParamExpression*>(expr);
+            ss << "P:" << std::to_string(p->Hash());
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
             ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
@@ -1496,6 +1501,11 @@ std::string CanonicalizeExpr(const Expression* expr,
         case ExpressionType::BOUND_SQL_VALUE: {
             const auto* sv = static_cast<const BoundSqlValueExpression*>(expr);
             ss << "SV:" << std::to_string(sv->Hash());
+            break;
+        }
+        case ExpressionType::BOUND_PARAM: {
+            const auto* p = static_cast<const BoundParamExpression*>(expr);
+            ss << "P:" << std::to_string(p->Hash());
             break;
         }
         case ExpressionType::BOUND_FUNCTION: {

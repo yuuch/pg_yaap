@@ -290,9 +290,10 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
 		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		case yaap::ExpressionType::BOUND_PARAM:
 		{
 			if (!expr->return_type.IsPassThroughSafe())
-				return Reject("unsupported SQLValueFunction return type");
+				return Reject("unsupported runtime parameter or SQLValueFunction return type");
 			return {true, ""};
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:

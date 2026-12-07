@@ -125,6 +125,7 @@ RewritePipelineFilterExpr(const Expression *expr,
 			return constant->Clone();
 		}
 		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
 			return expr->Copy();
 		case ExpressionType::BOUND_AGGREGATE:
 		{

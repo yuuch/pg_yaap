@@ -116,6 +116,43 @@ EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
 	return ok;
 }
 
+bool
+EvalBoundParam(const yaap::BoundParamExpression *p,
+			   ParamListInfo params,
+			   const yaap::core::TypeRegistry &reg,
+			   yaap::core::Value &out_val)
+{
+	if (p == nullptr || params == nullptr || p->param_id == 0 ||
+		p->param_id > static_cast<uint32_t>(params->numParams))
+		return false;
+
+	ParamExternData pdata_buf;
+	const ParamExternData *prm = nullptr;
+	if (params->paramFetch != nullptr)
+		prm = params->paramFetch(params, static_cast<int>(p->param_id), true, &pdata_buf);
+	else
+		prm = &params->params[static_cast<size_t>(p->param_id - 1)];
+
+	if (prm == nullptr || !OidIsValid(prm->ptype) || prm->ptype != static_cast<Oid>(p->type_tag))
+		return false;
+
+	std::string err;
+	const bool ok = yaap::postgres::PgEdgeCodec::DatumToValue(
+		static_cast<Oid>(p->type_tag),
+		p->typmod,
+		static_cast<Oid>(p->collation_tag),
+		prm->value,
+		prm->isnull,
+		reg,
+		nullptr,
+		out_val,
+		&err,
+		&p->return_type);
+	if (!ok && pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: failed to convert runtime param $%u: %s", p->param_id, err.c_str());
+	return ok;
+}
+
 }  // namespace
 
 std::string
@@ -150,6 +187,12 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 			if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
 				return EvalSqlValueFunction(
 					static_cast<const yaap::BoundSqlValueExpression *>(&expr),
+					bundle.type_registry,
+					out_val);
+			if (expr.type == yaap::ExpressionType::BOUND_PARAM)
+				return EvalBoundParam(
+					static_cast<const yaap::BoundParamExpression *>(&expr),
+					queryDesc->params,
 					bundle.type_registry,
 					out_val);
 			return false;

@@ -242,6 +242,39 @@ BoundSqlValueExpression::Hash() const
 }
 
 std::unique_ptr<Expression>
+BoundParamExpression::Copy() const
+{
+	return std::make_unique<BoundParamExpression>(
+		param_id, type_tag, typmod, collation_tag, name, return_type);
+}
+
+bool
+BoundParamExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_PARAM)
+		return false;
+	const auto &o = static_cast<const BoundParamExpression &>(other);
+	return param_id == o.param_id &&
+		   type_tag == o.type_tag &&
+		   typmod == o.typmod &&
+		   collation_tag == o.collation_tag &&
+		   return_type.ExactEquals(o.return_type);
+}
+
+uint64_t
+BoundParamExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_PARAM));
+	HashMix(h, static_cast<uint64_t>(param_id));
+	HashMix(h, static_cast<uint64_t>(type_tag));
+	HashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(typmod)));
+	HashMix(h, static_cast<uint64_t>(collation_tag));
+	HashLogicalType(h, return_type);
+	return h;
+}
+
+std::unique_ptr<Expression>
 BoundFunctionExpression::Copy() const
 {
 	auto copy = CloneHeader();

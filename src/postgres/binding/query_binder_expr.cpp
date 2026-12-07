@@ -1665,15 +1665,61 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, Param))
 	{
 		Param *param = reinterpret_cast<Param *>(pg_expr);
-		if (param->paramkind != PARAM_SUBLINK)
-			throw yaap::UnsupportedQueryException("Unsupported query shape: external/exec Param");
-		const LogicalType plt = TypeBinder::BindType(
-			static_cast<uint32_t>(param->paramtype),
-			param->paramtypmod,
-			static_cast<uint32_t>(param->paramcollid),
-			type_registry_).logical_type;
-		return std::make_unique<yaap::BoundConstantExpression>(
-			"param$" + std::to_string(param->paramid), false, plt);
+		if (param->paramkind == PARAM_SUBLINK)
+		{
+			const LogicalType plt = TypeBinder::BindType(
+				static_cast<uint32_t>(param->paramtype),
+				param->paramtypmod,
+				static_cast<uint32_t>(param->paramcollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(
+				"param$" + std::to_string(param->paramid), false, plt);
+		}
+		if (param->paramkind == PARAM_EXTERN)
+		{
+			if (bound_params_ != nullptr &&
+				param->paramid >= 1 &&
+				param->paramid <= bound_params_->numParams)
+			{
+				ParamExternData pdata_buf;
+				const ParamExternData *prm = nullptr;
+				if (bound_params_->paramFetch != nullptr)
+					prm = bound_params_->paramFetch(
+						bound_params_, param->paramid, true, &pdata_buf);
+				else
+					prm = &bound_params_->params[param->paramid - 1];
+				if (prm != nullptr &&
+					OidIsValid(prm->ptype) &&
+					prm->ptype == param->paramtype &&
+					(prm->pflags & PARAM_FLAG_CONST) != 0)
+				{
+					return BindConstDatum(
+						static_cast<uint32_t>(param->paramtype),
+						param->paramtypmod,
+						static_cast<uint32_t>(param->paramcollid),
+						static_cast<uintptr_t>(prm->value),
+						prm->isnull);
+				}
+			}
+			if (param->paramtype == NUMERICOID && param->paramtypmod < VARHDRSZ)
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: unconstrained NUMERIC generic Param");
+			const LogicalType plt = TypeBinder::BindType(
+				static_cast<uint32_t>(param->paramtype),
+				param->paramtypmod,
+				static_cast<uint32_t>(param->paramcollid),
+				type_registry_).logical_type;
+			if (!plt.IsValid() || !plt.IsPassThroughSafe())
+				throw yaap::UnsupportedQueryException("Unsupported Param return type");
+			return std::make_unique<yaap::BoundParamExpression>(
+				static_cast<uint32_t>(param->paramid),
+				static_cast<uint32_t>(param->paramtype),
+				param->paramtypmod,
+				static_cast<uint32_t>(param->paramcollid),
+				"$" + std::to_string(param->paramid),
+				plt);
+		}
+		throw yaap::UnsupportedQueryException("Unsupported query shape: external/exec Param");
 	}
 
 	if (IsA(pg_expr, Integer))

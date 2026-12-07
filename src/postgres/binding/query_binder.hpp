@@ -14,6 +14,7 @@ struct CommonTableExpr;
 struct Const;
 struct List;
 struct Node;
+struct ParamListInfoData;
 struct Query;
 struct RangeTblEntry;
 struct Var;
@@ -36,7 +37,8 @@ struct PgBoundColumnEntry {
 class QueryBinder {
 public:
 	explicit QueryBinder(yaap::core::TypeRegistry &type_registry,
-						 QueryBinder *parent = nullptr);
+						 QueryBinder *parent = nullptr,
+						 ::ParamListInfoData *bound_params = nullptr);
 	~QueryBinder() = default;
 
 	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query);
@@ -84,6 +86,7 @@ private:
 
 	yaap::core::TypeRegistry &type_registry_;
 	QueryBinder *parent_ = nullptr;
+	::ParamListInfoData *bound_params_ = nullptr;
 	::List *rtable_ = nullptr;
 	/* rteperminfos of the query rtable_ belongs to: RTEPermissionInfo.selectedCols tells which
 	 * relation columns the parse tree references. */

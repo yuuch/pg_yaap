@@ -974,6 +974,12 @@ ExpressionSemanticKey(yaap::Expression *expression)
 			ss << "sqlval:" << sv->name;
 			break;
 		}
+		case yaap::ExpressionType::BOUND_PARAM:
+		{
+			auto *p = static_cast<yaap::BoundParamExpression *>(expression);
+			ss << "param:" << p->param_id;
+			break;
+		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			auto *function = static_cast<yaap::BoundFunctionExpression *>(expression);
@@ -1931,9 +1937,12 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 
 }  // namespace binder_detail
 
-QueryBinder::QueryBinder(TypeRegistry &type_registry, QueryBinder *parent)
+QueryBinder::QueryBinder(TypeRegistry &type_registry,
+						 QueryBinder *parent,
+						 ::ParamListInfoData *bound_params)
 	: type_registry_(type_registry),
 	  parent_(parent),
+	  bound_params_(parent != nullptr ? parent->bound_params_ : bound_params),
 	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_) {}
 
 void

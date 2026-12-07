@@ -3,6 +3,8 @@
 
 import json
 import os
+import socket
+import struct
 from decimal import Decimal
 from pathlib import Path
 import subprocess
@@ -991,6 +993,290 @@ INSERT INTO t_coll VALUES (1, 'apple', 'ab   '), (2, 'Banana', 'ab'), (3, 'cherr
         teardown_schema(dbname='test_utf8')
 
 
+def _febe_v3_portals(enabled, queries_and_params):
+    addr = os.path.join(PGHOST, f'.s.PGSQL.{PGPORT}') if PGHOST.startswith('/') else (PGHOST, int(PGPORT))
+    sock = socket.socket(socket.AF_UNIX if PGHOST.startswith('/') else socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(15.0)
+    sock.connect(addr)
+
+    def recv_exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError('unexpected EOF from PostgreSQL backend')
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def read_msg():
+        hdr = recv_exact(5)
+        tag = chr(hdr[0])
+        length = struct.unpack('!I', hdr[1:5])[0]
+        body = recv_exact(length - 4)
+        return tag, body
+
+    def send_msg(tag, body=b''):
+        sock.sendall(tag.encode('ascii') + struct.pack('!I', len(body) + 4) + body)
+
+    def decode_data_row(body):
+        ncols = struct.unpack('!H', body[:2])[0]
+        pos = 2
+        cols = []
+        for _ in range(ncols):
+            flen = struct.unpack('!i', body[pos:pos + 4])[0]
+            pos += 4
+            if flen == -1:
+                cols.append('<<NULL>>')
+            else:
+                cols.append(body[pos:pos + flen].decode('utf-8'))
+                pos += flen
+        return cols
+
+    def run_simple(sql):
+        send_msg('Q', sql.encode('utf-8') + b'\x00')
+        while True:
+            tag, body = read_msg()
+            if tag == 'E':
+                raise AssertionError(f'FE/BE simple query error: {body!r}')
+            if tag == 'Z':
+                return
+
+    def read_until_ready():
+        while True:
+            tag, body = read_msg()
+            if tag == 'E':
+                raise AssertionError(f'FE/BE error: {body!r}')
+            if tag == 'Z':
+                return
+
+    try:
+        startup = (
+            struct.pack('!I', 196608)
+            + b'user\x00' + PGUSER.encode('utf-8') + b'\x00'
+            + b'database\x00' + PGDATABASE.encode('utf-8') + b'\x00\x00'
+        )
+        sock.sendall(struct.pack('!I', len(startup) + 4) + startup)
+        while True:
+            tag, body = read_msg()
+            if tag == 'R':
+                auth_type = struct.unpack('!I', body[:4])[0]
+                if auth_type != 0:
+                    raise AssertionError(f'Unsupported auth type in FE/BE test: {auth_type}')
+            elif tag == 'E':
+                raise AssertionError(f'FE/BE startup error: {body!r}')
+            elif tag == 'Z':
+                break
+
+        run_simple(setup_prefix(workers=4, enabled=enabled) + 'SET plan_cache_mode = auto;')
+        all_results = []
+        for stmt_idx, (sql, param_runs) in enumerate(queries_and_params):
+            stmt_name = f's{stmt_idx}'
+            parse_body = stmt_name.encode('ascii') + b'\x00' + sql.encode('utf-8') + b'\x00' + struct.pack('!H', 0)
+            send_msg('P', parse_body)
+            send_msg('S')
+            read_until_ready()
+
+            for pvals in param_runs:
+                bind_parts = [
+                    b'\x00',
+                    stmt_name.encode('ascii') + b'\x00',
+                    struct.pack('!H', 0),
+                    struct.pack('!H', len(pvals)),
+                ]
+                for pv in pvals:
+                    if pv is None:
+                        bind_parts.append(struct.pack('!i', -1))
+                    else:
+                        b = str(pv).encode('utf-8')
+                        bind_parts.append(struct.pack('!i', len(b)) + b)
+                bind_parts.append(struct.pack('!H', 0))
+                send_msg('B', b''.join(bind_parts))
+                send_msg('E', b'\x00' + struct.pack('!I', 2))
+                send_msg('H')
+
+                rows = []
+                suspends = 0
+                while True:
+                    tag, body = read_msg()
+                    if tag == 'D':
+                        rows.append(decode_data_row(body))
+                    elif tag == 's':
+                        suspends += 1
+                        send_msg('E', b'\x00' + struct.pack('!I', 2))
+                        send_msg('H')
+                    elif tag == 'C':
+                        break
+                    elif tag == 'E':
+                        raise AssertionError(f'FE/BE extended execute error: {body!r}')
+                send_msg('S')
+                read_until_ready()
+                all_results.append((rows, suspends))
+        return all_results
+    finally:
+        try:
+            send_msg('X')
+        except OSError:
+            pass
+        sock.close()
+
+
+def test_item11():
+    # 1. 10x PREPARE/EXECUTE in plan_cache_mode = auto (runs 1-5 Custom, 6-10 Generic)
+    #    including NULLs and 'NaN'::float8, verified against PG + EXPLAIN custom/generic
+    runs_11 = [
+        (1, "'ab'", "'NaN'::float8", "'2026-01-01'"),
+        (2, "'tag2'", '2.5::float8', "'2026-01-02'"),
+        ('NULL::int', 'NULL::text', 'NULL::float8', "'2026-01-01'"),
+        (1, "'r4'", "'Infinity'::float8", "'2026-01-03'"),
+        (3, "'r5'", "'-Infinity'::float8", "'2026-01-01'"),
+        (1, "'generic_6'", "'NaN'::float8", "'2026-01-01'"),
+        ('NULL::int', "'generic_7'", '1.5::float8', "'2026-01-04'"),
+        (2, 'NULL::text', "'NaN'::float8", "'2026-01-02'"),
+        (4, "'generic_9'", '2.5::float8', "'2026-01-01'"),
+        (1, "'generic_10'", "'-0.0'::float8", "'2026-01-01'"),
+    ]
+    prep_def = (
+        'PREPARE p_item11(int, text, float8, date) AS '
+        'SELECT id, s, flt, dt, $2 AS tag '
+        'FROM t_base '
+        'WHERE (id >= $1 OR $1 IS NULL) AND (flt IS DISTINCT FROM $3) AND dt >= $4 '
+        'ORDER BY id;\n'
+    )
+    exec_block = ''.join(f'EXECUTE p_item11({a}, {b}, {c}, {d});\n' for a, b, c, d in runs_11)
+    for workers in (1, 4):
+        pg_out = checked_sql(
+            setup_prefix(workers=1, enabled=False)
+            + "SET plan_cache_mode = auto;\n"
+            + prep_def + exec_block + "DEALLOCATE p_item11;\n"
+        )
+        yaap_out = checked_sql(
+            setup_prefix(workers=workers, enabled=True)
+            + "SET plan_cache_mode = auto;\n"
+            + prep_def + exec_block + "DEALLOCATE p_item11;\n"
+        )
+        if yaap_out != pg_out:
+            raise AssertionError(
+                f'item11_prepare_auto_10_runs (workers={workers}) mismatch:\n'
+                f'--- PG ---\n{pg_out}\n--- YAAP ---\n{yaap_out}'
+            )
+    for mode in ('force_custom_plan', 'force_generic_plan'):
+        exp_custom = checked_sql(
+            setup_prefix(workers=4, enabled=True)
+            + f"SET plan_cache_mode = {mode};\n"
+            + prep_def
+            + "EXPLAIN (COSTS OFF) EXECUTE p_item11(2, 'chk', 'NaN'::float8, '2026-01-01');\n"
+            + "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE p_item11(2, 'chk', 'NaN'::float8, '2026-01-01');\n"
+            + "DEALLOCATE p_item11;\n"
+        )
+        if 'Planner: YAAP optimizer' not in exp_custom or 'YAAP Execution Stats' not in exp_custom:
+            raise AssertionError(f'item11_{mode}_explain_analyze unexpected:\n{exp_custom}')
+    print('[PASS] item11_prepare_auto_10_runs_and_explain_analyze', flush=True)
+
+    # 2. Unconstrained NUMERIC parameter: YAAP in force_custom_plan, clean fallback in force_generic_plan
+    num_prep = 'PREPARE p_item11_num(numeric) AS SELECT id, num10_2 + $1 FROM t_base WHERE num10_2 >= $1 ORDER BY id;\n'
+    num_runs = ['10.50', '10.12345', "'NaN'", "'-Infinity'", 'NULL']
+    num_exec = ''.join(f'EXECUTE p_item11_num({v});\n' for v in num_runs)
+    for mode, want_yaap in (('force_custom_plan', True), ('force_generic_plan', False)):
+        pg_num = checked_sql(
+            setup_prefix(workers=1, enabled=False) + f'SET plan_cache_mode = {mode};\n'
+            + num_prep + num_exec + 'DEALLOCATE p_item11_num;\n'
+        )
+        yaap_num = checked_sql(
+            setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+            + num_prep + num_exec + 'DEALLOCATE p_item11_num;\n'
+        )
+        if yaap_num != pg_num:
+            raise AssertionError(f'item11_numeric_{mode} parity mismatch:\nPG:\n{pg_num}\nYAAP:\n{yaap_num}')
+        exp_num = checked_sql(
+            setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+            + num_prep + 'EXPLAIN (COSTS OFF) EXECUTE p_item11_num(10.50);\nDEALLOCATE p_item11_num;\n'
+        )
+        has_yaap = 'Planner: YAAP optimizer' in exp_num
+        if has_yaap != want_yaap:
+            raise AssertionError(f'item11_numeric_{mode} routing expected yaap={want_yaap}, got:\n{exp_num}')
+    print('[PASS] item11_unconstrained_numeric_custom_vs_generic', flush=True)
+
+    # 3. LIMIT $1 OFFSET $2: YAAP in force_custom_plan (incl 0/NULL), clean fallback in force_generic_plan
+    lim_prep = 'PREPARE p_item11_lim(int, int) AS SELECT id, val FROM t_base ORDER BY id LIMIT $1 OFFSET $2;\n'
+    lim_exec = (
+        'EXECUTE p_item11_lim(0, 0);\n'
+        'EXECUTE p_item11_lim(NULL, 2);\n'
+        'EXECUTE p_item11_lim(3, 1);\n'
+    )
+    for mode, want_yaap in (('force_custom_plan', True), ('force_generic_plan', False)):
+        pg_lim = checked_sql(
+            setup_prefix(workers=1, enabled=False) + f'SET plan_cache_mode = {mode};\n'
+            + lim_prep + lim_exec + 'DEALLOCATE p_item11_lim;\n'
+        )
+        yaap_lim = checked_sql(
+            setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+            + lim_prep + lim_exec + 'DEALLOCATE p_item11_lim;\n'
+        )
+        if yaap_lim != pg_lim:
+            raise AssertionError(f'item11_limit_{mode} parity mismatch:\nPG:\n{pg_lim}\nYAAP:\n{yaap_lim}')
+        exp_lim = checked_sql(
+            setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+            + lim_prep + 'EXPLAIN (COSTS OFF) EXECUTE p_item11_lim(3, 1);\nDEALLOCATE p_item11_lim;\n'
+        )
+        if ('Planner: YAAP optimizer' in exp_lim) != want_yaap:
+            raise AssertionError(f'item11_limit_{mode} routing unexpected:\n{exp_lim}')
+    print('[PASS] item11_limit_offset_custom_vs_generic', flush=True)
+
+    # 4. Mixed params + SQLValueFunction + MinMaxExpr + correlated subquery
+    mix_prep = (
+        'PREPARE p_item11_mix(int, text) AS '
+        'SELECT id, GREATEST(id, $1, 3), CURRENT_CATALOG, $2 '
+        'FROM t_base o '
+        'WHERE EXISTS (SELECT 1 FROM t_base i WHERE i.grp = o.grp AND i.id >= COALESCE($1, 0)) '
+        'ORDER BY id;\n'
+    )
+    mix_runs = [(2, "'alpha'"), ('NULL::int', "'beta'"), (5, 'NULL::text')]
+    mix_exec = ''.join(f'EXECUTE p_item11_mix({a}, {b});\n' for a, b in mix_runs)
+    for mode in ('force_custom_plan', 'force_generic_plan'):
+        for workers in (1, 4):
+            pg_mix = checked_sql(
+                setup_prefix(workers=1, enabled=False) + f'SET plan_cache_mode = {mode};\n'
+                + mix_prep + mix_exec + 'DEALLOCATE p_item11_mix;\n'
+            )
+            yaap_mix = checked_sql(
+                setup_prefix(workers=workers, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+                + mix_prep + mix_exec + 'DEALLOCATE p_item11_mix;\n'
+            )
+            if yaap_mix != pg_mix:
+                raise AssertionError(f'item11_mix_{mode} (w={workers}) mismatch')
+        exp_mix = checked_sql(
+            setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+            + mix_prep + "EXPLAIN (COSTS OFF) EXECUTE p_item11_mix(2, 'alpha');\nDEALLOCATE p_item11_mix;\n"
+        )
+        if 'Planner: YAAP optimizer' not in exp_mix:
+            raise AssertionError(f'item11_mix_{mode} fell back to PG:\n{exp_mix}')
+    print('[PASS] item11_mixed_svf_minmax_corr_subquery', flush=True)
+
+    # 5. Raw FE/BE v3 Parse/Bind/Execute(max_rows=2) portal suspension across Custom + Generic
+    febe_queries = [
+        (
+            'SELECT id, val, s, $2::text AS tag FROM t_base WHERE id >= $1 ORDER BY id',
+            [
+                ('1', 'run1'),
+                ('1', 'run2'),
+                ('2', None),
+                ('1', 'run4'),
+                ('1', 'run5'),
+                ('1', 'generic6'),
+                ('2', 'generic7'),
+            ],
+        )
+    ]
+    pg_febe = _febe_v3_portals(False, febe_queries)
+    yaap_febe = _febe_v3_portals(True, febe_queries)
+    for idx, ((pg_rows, _), (yaap_rows, yaap_suspends)) in enumerate(zip(pg_febe, yaap_febe)):
+        if yaap_rows != pg_rows:
+            raise AssertionError(f'item11_febe_portal run {idx} mismatch:\nPG: {pg_rows}\nYAAP: {yaap_rows}')
+        if yaap_suspends < 1:
+            raise AssertionError(f'item11_febe_portal run {idx} expected PortalSuspended >= 1, got {yaap_suspends}')
+    print('[PASS] item11_febe_v3_portal_suspend_7_runs', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -1004,6 +1290,7 @@ def main():
         test_item08()
         test_item09()
         test_item10()
+        test_item11()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

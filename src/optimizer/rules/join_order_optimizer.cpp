@@ -282,6 +282,7 @@ bool RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &pr
 				static_cast<BoundCastExpression *>(expr)->child.get(), projection);
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
 		case ExpressionType::OPAQUE:
@@ -338,6 +339,7 @@ bool CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 				static_cast<const BoundCastExpression *>(expr)->child.get(), bindings);
 		case ExpressionType::BOUND_CONSTANT:
 		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
 		case ExpressionType::OPAQUE:

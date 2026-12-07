@@ -213,6 +213,11 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
             ss << "sqlval(" << sv->name << ")";
             break;
         }
+        case ExpressionType::BOUND_PARAM: {
+            auto* p = static_cast<BoundParamExpression*>(expression);
+            ss << "param(" << p->param_id << ":" << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ")";
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             ss << "fn(" << function->function_name << ":";
