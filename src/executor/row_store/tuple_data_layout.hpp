@@ -211,6 +211,8 @@ enum TdcColFlags : uint8_t {
 	kTdcColFlagTrimsTrailingSpaces = 1 << 0,
 	kTdcColFlagIsSingleByteChar    = 1 << 1,
 	kTdcColFlagIsDecimal           = 1 << 2,
+	kTdcColFlagIsInterval          = 1 << 3,
+	kTdcColFlagIsTimetz            = 1 << 4,
 };
 
 struct TdcColumnDesc {

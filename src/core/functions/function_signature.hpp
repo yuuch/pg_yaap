@@ -104,6 +104,8 @@ enum class NativeKernelId : uint16_t {
 	kCmpStrOrder,
 	kCmpBytesEqNe,
 	kCmpBytesOrder,
+	kCmpInterval,
+	kCmpTimetz,
 	kInConstSet,
 
 	/* Three-valued boolean & NULL helpers */

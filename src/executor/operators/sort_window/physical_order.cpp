@@ -19,6 +19,7 @@ extern "C" {
 
 #include "functions/kernels/kernel_common.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
+#include "types/temporal_compare.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/execution_slots.hpp"
@@ -104,6 +105,10 @@ CompareOrderSortStrings(const char *lhs_ptr,
 						uint8_t col_flags,
 						Oid collation_oid)
 {
+	if ((col_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
@@ -462,14 +467,22 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
    case TdcColumnKind::INT128:     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Decimal()); break;
    case TdcColumnKind::FLOAT32:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Real()); break;
    case TdcColumnKind::FLOAT64:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Double()); break;
-   case TdcColumnKind::STRING_REF: type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar()); break;
+   case TdcColumnKind::STRING_REF:
+    if ((col.flags & kTdcColFlagIsInterval) != 0)
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Interval());
+    else if ((col.flags & kTdcColFlagIsTimetz) != 0)
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Timetz());
+    else
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar());
+    break;
   }
   TupleDescInitEntry(s.desc, k + 1, nullptr, type, -1, 0);
   attrs[k] = k + 1;
   Oid lt, gt;
   get_sort_group_operators(type, true, false, true, &lt, nullptr, &gt, nullptr);
   operators[k] = keys == nullptr || keys[k].asc ? lt : gt;
-  collations[k] = col.kind == TdcColumnKind::STRING_REF
+  collations[k] = (col.kind == TdcColumnKind::STRING_REF &&
+                   (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0)
    ? ((keys != nullptr && OidIsValid(keys[k].collation_oid))
        ? keys[k].collation_oid
        : PgEdgeCodec::PgCCollationOid())
@@ -523,6 +536,12 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
    case TdcColumnKind::STRING_REF: {
     VecStringRef ref; memcpy(&ref, value, sizeof(ref));
     const char *ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
+    if ((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0)
+    {
+     s.slot->tts_values[k] = yaap::postgres::PgEdgeCodec::EncodeTemporalDatum(
+      ptr, ref.len, (col.flags & kTdcColFlagIsInterval) != 0);
+     break;
+    }
     uint32_t out_len = ref.len;
     if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
     {

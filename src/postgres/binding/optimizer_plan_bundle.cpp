@@ -23,12 +23,22 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
 			if (fn.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
-			if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-				fn.bound_fn.host_payload.size() >= sizeof(yaap::postgres::PgFuncBindingPayload))
+			if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER)
 			{
-				yaap::postgres::PgFuncBindingPayload payload{};
-				std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));
-				AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+				const auto *data = fn.bound_fn.host_payload.data();
+				const size_t len = fn.bound_fn.host_payload.size();
+				if (yaap::postgres::IsPgScalarFuncPayload(data, len))
+				{
+					yaap::postgres::PgFuncBindingPayload payload{};
+					std::memcpy(&payload, data, sizeof(payload));
+					AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+				}
+				else if (yaap::postgres::IsPgScalarArrayOpPayload(data, len))
+				{
+					yaap::postgres::PgScalarArrayOpPayload payload{};
+					std::memcpy(&payload, data, sizeof(payload));
+					AppendUniquePlanOid(bundle.inval_func_oids, payload.op_func_oid);
+				}
 			}
 			for (const auto &ch : fn.children)
 				CollectExprPlanDeps(ch.get(), bundle);
@@ -65,7 +75,8 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			if (cast.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
 			if (cast.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-				cast.bound_fn.host_payload.size() >= sizeof(yaap::postgres::PgFuncBindingPayload))
+				yaap::postgres::IsPgScalarFuncPayload(
+					cast.bound_fn.host_payload.data(), cast.bound_fn.host_payload.size()))
 			{
 				yaap::postgres::PgFuncBindingPayload payload{};
 				std::memcpy(&payload, cast.bound_fn.host_payload.data(), sizeof(payload));

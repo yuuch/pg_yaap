@@ -204,6 +204,7 @@ public:
 										yaap::core::NumericWideInt val,
 										int16_t scale_override = -1);
 	static Datum EncodeWideDecimalDatum(yaap::core::NumericWideInt val, int scale);
+	static Datum EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval);
 	static Datum EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val);
 	static Datum EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val);
 	static Datum EncodeStringSlotDatum(const PgColumnCodecSpec &spec,

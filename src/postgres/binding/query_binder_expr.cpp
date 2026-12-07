@@ -310,6 +310,8 @@ IsSupportedMinMaxType(const LogicalType &lt) noexcept
 		case LogicalTypeId::TIMESTAMPTZ:
 		case LogicalTypeId::UUID:
 		case LogicalTypeId::VARBINARY:
+		case LogicalTypeId::INTERVAL:
+		case LogicalTypeId::TIMETZ:
 			return true;
 		case LogicalTypeId::VARCHAR:
 		case LogicalTypeId::BPCHAR:
@@ -498,6 +500,83 @@ ExpandScalarArrayOp(std::unique_ptr<yaap::Expression> lhs,
 			reg));
 	}
 	return (conj->children.size() == 1) ? std::move(conj->children[0]) : std::move(conj);
+}
+
+std::unique_ptr<yaap::Expression>
+ExpandRowCompareExpr(int cmptype,
+					 const std::vector<RowComparePairMeta> &pairs,
+					 std::vector<std::unique_ptr<yaap::Expression>> &largs,
+					 std::vector<std::unique_ptr<yaap::Expression>> &rargs,
+					 TypeRegistry &reg)
+{
+	if (pairs.empty() || largs.size() != pairs.size() || rargs.size() != pairs.size())
+		throw yaap::UnsupportedQueryException("Invalid RowCompareExpr expansion state");
+
+	const size_t n = pairs.size();
+	const auto &last = pairs[n - 1];
+	std::vector<std::unique_ptr<yaap::Expression>> last_args;
+	last_args.push_back(std::move(largs[n - 1]));
+	last_args.push_back(std::move(rargs[n - 1]));
+	std::string last_name = LookupOpNameStr(static_cast<Oid>(last.last_opno));
+	auto tail = FunctionBinder::BindOpExpr(
+		last_name.c_str(),
+		last.last_func,
+		BOOLOID,
+		-1,
+		InvalidOid,
+		last.input_collid,
+		std::move(last_args),
+		reg);
+
+	const bool want_lt = (cmptype == COMPARE_LT || cmptype == COMPARE_LE);
+	for (int i = static_cast<int>(n) - 2; i >= 0; --i)
+	{
+		const size_t idx = static_cast<size_t>(i);
+		const RowComparePairMeta &meta = pairs[idx];
+		const Oid strict_op = static_cast<Oid>(want_lt ? meta.lt_opno : meta.gt_opno);
+		const uint32_t strict_func = want_lt ? meta.lt_func : meta.gt_func;
+		const Oid opp_op = static_cast<Oid>(want_lt ? meta.gt_opno : meta.lt_opno);
+		const uint32_t opp_func = want_lt ? meta.gt_func : meta.lt_func;
+		const Oid eq_op = static_cast<Oid>(meta.eq_opno);
+		const uint32_t eq_func = meta.eq_func;
+
+		auto l_copy_1 = largs[idx]->Copy();
+		auto r_copy_1 = rargs[idx]->Copy();
+		auto l_copy_2 = largs[idx]->Copy();
+		auto r_copy_2 = rargs[idx]->Copy();
+		if (!l_copy_1 || !r_copy_1 || !l_copy_2 || !r_copy_2)
+			throw yaap::UnsupportedQueryException("Failed to clone RowCompareExpr operands");
+
+		std::vector<std::unique_ptr<yaap::Expression>> s_args;
+		s_args.push_back(std::move(l_copy_1));
+		s_args.push_back(std::move(r_copy_1));
+		std::string s_name = LookupOpNameStr(strict_op);
+		auto strict_cmp = FunctionBinder::BindOpExpr(
+			s_name.c_str(), strict_func, BOOLOID, -1, InvalidOid, meta.input_collid, std::move(s_args), reg);
+
+		std::vector<std::unique_ptr<yaap::Expression>> o_args;
+		o_args.push_back(std::move(l_copy_2));
+		o_args.push_back(std::move(r_copy_2));
+		std::string o_name = LookupOpNameStr(opp_op);
+		auto opp_cmp = FunctionBinder::BindOpExpr(
+			o_name.c_str(), opp_func, BOOLOID, -1, InvalidOid, meta.input_collid, std::move(o_args), reg);
+
+		std::vector<std::unique_ptr<yaap::Expression>> e_args;
+		e_args.push_back(std::move(largs[idx]));
+		e_args.push_back(std::move(rargs[idx]));
+		std::string e_name = LookupOpNameStr(eq_op);
+		auto eq_cmp = FunctionBinder::BindOpExpr(
+			e_name.c_str(), eq_func, BOOLOID, -1, InvalidOid, meta.input_collid, std::move(e_args), reg);
+
+		auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(strict_cmp), MakeTypedBoolConst(true)});
+		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(opp_cmp), MakeTypedBoolConst(false)});
+		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(eq_cmp), std::move(tail)});
+		case_expr->else_expr = std::make_unique<yaap::BoundConstantExpression>(
+			yaap::core::Value::Null(LogicalType::Boolean()));
+		tail = std::move(case_expr);
+	}
+	return tail;
 }
 
 void
@@ -911,6 +990,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				case NativeKernelId::kCmpF64:
 				case NativeKernelId::kCmpStrEqNe:
 				case NativeKernelId::kCmpBytesEqNe:
+				case NativeKernelId::kCmpInterval:
+				case NativeKernelId::kCmpTimetz:
 					fn->function_name = "is_distinct";
 					fn->bound_fn.bind_data = core::KernelBindData::Cmp(CmpKind::IS_DISTINCT);
 					return eq_expr;
@@ -1002,12 +1083,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (list_length(saop->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr arity");
 
-		auto lhs = BindExpression(static_cast<::Node *>(linitial(saop->args)));
+		::Node *lhs_node = static_cast<::Node *>(linitial(saop->args));
+		::Node *rhs_node = static_cast<::Node *>(lsecond(saop->args));
+		auto lhs = BindExpression(lhs_node);
 		if (!lhs)
 			throw yaap::UnsupportedQueryException("Failed to bind ScalarArrayOpExpr LHS");
 
-		::Node *rhs_node = static_cast<::Node *>(lsecond(saop->args));
-		std::vector<std::unique_ptr<yaap::BoundConstantExpression>> elems;
+		const std::string opname = LookupOpNameStr(saop->opno);
+		const Oid opfuncid = get_opcode(saop->opno);
+		if (opname.empty() || !OidIsValid(opfuncid))
+			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing operator proc");
+
+		std::vector<std::unique_ptr<yaap::Expression>> elem_exprs;
+		bool expand_inline = false;
+		bool all_const_elems = false;
 
 		if (rhs_node != nullptr && IsA(rhs_node, Const))
 		{
@@ -1028,116 +1117,246 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			deconstruct_array(DatumGetArrayTypeP(con->constvalue),
 							  elem_type, typlen, typbyval, typalign,
 							  &datums, &nulls, &nelems);
-			elems.reserve(static_cast<size_t>(nelems));
+			if (nelems > 65536)
+				throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold");
+			elem_exprs.reserve(static_cast<size_t>(nelems));
 			for (int i = 0; i < nelems; ++i)
-				elems.push_back(BindConstDatum(
+				elem_exprs.push_back(BindConstDatum(
 					static_cast<uint32_t>(elem_type),
 					-1,
 					static_cast<uint32_t>(saop->inputcollid),
 					static_cast<uintptr_t>(datums[i]),
 					nulls[i]));
+			expand_inline = true;
+			all_const_elems = true;
 		}
-		else
+		else if (rhs_node != nullptr && IsA(rhs_node, ArrayExpr) &&
+				 !reinterpret_cast<ArrayExpr *>(rhs_node)->multidims &&
+				 list_length(reinterpret_cast<ArrayExpr *>(rhs_node)->elements) <= 64 &&
+				 !contain_volatile_functions(lhs_node))
 		{
-			::ArrayExpr *arr = nullptr;
-			if (rhs_node != nullptr && IsA(rhs_node, ArrayExpr))
-				arr = reinterpret_cast<ArrayExpr *>(rhs_node);
-			else if (rhs_node != nullptr && IsA(rhs_node, ArrayCoerceExpr))
+			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(rhs_node);
+			elem_exprs.reserve(static_cast<size_t>(list_length(arr->elements)));
+			all_const_elems = true;
+			ListCell *lc;
+			foreach(lc, arr->elements)
 			{
-				auto *ac = reinterpret_cast<ArrayCoerceExpr *>(rhs_node);
-				if (ac->arg != nullptr && IsA(ac->arg, ArrayExpr))
-					arr = reinterpret_cast<ArrayExpr *>(ac->arg);
+				auto ec = BindExpression(static_cast<::Node *>(lfirst(lc)));
+				if (!ec)
+					throw yaap::UnsupportedQueryException("Failed to bind ScalarArrayOpExpr element");
+				if (ec->type != yaap::ExpressionType::BOUND_CONSTANT)
+					all_const_elems = false;
+				elem_exprs.push_back(std::move(ec));
 			}
-			if (arr == nullptr)
-				throw yaap::UnsupportedQueryException("Unsupported non-constant ScalarArrayOpExpr RHS");
-
+			expand_inline = true;
+		}
+		else if (rhs_node != nullptr && IsA(rhs_node, ArrayCoerceExpr) &&
+				 reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg != nullptr &&
+				 IsA(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg, ArrayExpr) &&
+				 !reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->multidims &&
+				 list_length(reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->elements) <= 64)
+		{
+			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg);
+			bool ok_const = true;
 			ListCell *lc;
 			foreach(lc, arr->elements)
 			{
 				auto ec = BindExpression(static_cast<::Node *>(lfirst(lc)));
 				if (!ec || ec->type != yaap::ExpressionType::BOUND_CONSTANT)
-					throw yaap::UnsupportedQueryException("Unsupported non-constant element inside IN/ANY/ALL array");
-				elems.push_back(static_cast<yaap::BoundConstantExpression *>(ec.get())->Clone());
-			}
-		}
-
-		if (elems.empty())
-			return MakeTypedBoolConst(!saop->useOr);
-
-		if (elems.size() > 65536)
-			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold");
-
-		const std::string opname = LookupOpNameStr(saop->opno);
-		const Oid opfuncid = get_opcode(saop->opno);
-		if (opname.empty() || !OidIsValid(opfuncid))
-			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing operator proc");
-
-		if (ExpressionContainsSubquery(lhs.get()))
-		{
-			const std::string deferred_name = "__deferred_saop:" + opname;
-			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
-				NativeKernelId::kCopySlot, deferred_name, {}, LogicalType::Boolean());
-			placeholder.bind_data.flags = saop->useOr ? 1u : 0u;
-			placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
-			placeholder.bind_data.i64 = static_cast<int64_t>(saop->inputcollid);
-			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
-				deferred_name, std::move(placeholder), LogicalType::Boolean());
-			deferred->children.reserve(1 + elems.size());
-			deferred->children.push_back(std::move(lhs));
-			for (auto &ec : elems)
-				deferred->children.push_back(std::move(ec));
-			return deferred;
-		}
-
-		const yaap::BoundColumnRefExpression *base = nullptr;
-		int prefix_len = 0;
-		const bool det_coll =
-			!OidIsValid(saop->inputcollid) || get_collation_isdeterministic(saop->inputcollid);
-		if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
-			GetDatabaseEncoding() == PG_UTF8 &&
-			IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
-			base->return_type.id == LogicalTypeId::VARCHAR &&
-			base->return_type.SupportsByteHashEq())
-		{
-			bool prefix_ok = true;
-			for (const auto &c : elems)
-			{
-				if (c->IsNull() ||
-					c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-					pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size())) != prefix_len)
 				{
-					prefix_ok = false;
+					ok_const = false;
+					break;
+				}
+				elem_exprs.push_back(std::move(ec));
+			}
+			if (!ok_const)
+				throw yaap::UnsupportedQueryException("Unsupported non-constant element inside IN/ANY/ALL array");
+			expand_inline = true;
+			all_const_elems = true;
+		}
+
+		if (expand_inline)
+		{
+			if (elem_exprs.empty())
+				return MakeTypedBoolConst(!saop->useOr);
+
+			bool has_subquery = ExpressionContainsSubquery(lhs.get());
+			for (const auto &ec : elem_exprs)
+			{
+				if (ExpressionContainsSubquery(ec.get()))
+				{
+					has_subquery = true;
 					break;
 				}
 			}
-			if (prefix_ok)
+			if (has_subquery)
 			{
-				auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
-				for (const auto &c : elems)
-					disj->children.push_back(BuildPrefixLikePredicate(*base, c->Text()));
-				return (disj->children.size() == 1) ? std::move(disj->children[0]) : std::move(disj);
+				const std::string deferred_name = "__deferred_saop:" + opname;
+				BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+					NativeKernelId::kCopySlot, deferred_name, {}, LogicalType::Boolean());
+				placeholder.bind_data.flags = saop->useOr ? 1u : 0u;
+				placeholder.bind_data.i32 = static_cast<int32_t>(opfuncid);
+				placeholder.bind_data.i64 = static_cast<int64_t>(saop->inputcollid);
+				auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
+					deferred_name, std::move(placeholder), LogicalType::Boolean());
+				deferred->children.reserve(1 + elem_exprs.size());
+				deferred->children.push_back(std::move(lhs));
+				for (auto &ec : elem_exprs)
+					deferred->children.push_back(std::move(ec));
+				return deferred;
 			}
+
+			if (all_const_elems)
+			{
+				const yaap::BoundColumnRefExpression *base = nullptr;
+				int prefix_len = 0;
+				const bool det_coll =
+					!OidIsValid(saop->inputcollid) || get_collation_isdeterministic(saop->inputcollid);
+				if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
+					GetDatabaseEncoding() == PG_UTF8 &&
+					IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
+					base->return_type.id == LogicalTypeId::VARCHAR &&
+					base->return_type.SupportsByteHashEq())
+				{
+					bool prefix_ok = true;
+					for (const auto &ec : elem_exprs)
+					{
+						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ec.get());
+						if (c->IsNull() ||
+							c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+							pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size())) != prefix_len)
+						{
+							prefix_ok = false;
+							break;
+						}
+					}
+					if (prefix_ok)
+					{
+						auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+						for (const auto &ec : elem_exprs)
+						{
+							const auto *c = static_cast<const yaap::BoundConstantExpression *>(ec.get());
+							disj->children.push_back(BuildPrefixLikePredicate(*base, c->Text()));
+						}
+						return (disj->children.size() == 1) ? std::move(disj->children[0]) : std::move(disj);
+					}
+				}
+			}
+
+			return ExpandScalarArrayOp(
+				std::move(lhs),
+				std::move(elem_exprs),
+				saop->useOr,
+				opname,
+				static_cast<uint32_t>(opfuncid),
+				static_cast<uint32_t>(saop->inputcollid),
+				type_registry_);
 		}
 
-		std::vector<std::unique_ptr<yaap::Expression>> elem_exprs;
-		elem_exprs.reserve(elems.size());
-		for (auto &ec : elems)
-			elem_exprs.push_back(std::move(ec));
-		return ExpandScalarArrayOp(
-			std::move(lhs),
-			std::move(elem_exprs),
-			saop->useOr,
-			opname,
-			static_cast<uint32_t>(opfuncid),
-			static_cast<uint32_t>(saop->inputcollid),
-			type_registry_);
+		/* Dynamic RHS path (array column, $1 param, dynamic ArrayExpr, etc.) */
+		auto rhs = BindExpression(rhs_node);
+		if (!rhs)
+			throw yaap::UnsupportedQueryException("Failed to bind ScalarArrayOpExpr array RHS");
+		if (!lhs->return_type.IsValid() || !lhs->return_type.IsPassThroughSafe() ||
+			!rhs->return_type.IsValid() || !rhs->return_type.IsPassThroughSafe())
+			throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr operand type");
+
+		const Oid arr_oid = exprType(rhs_node);
+		const Oid elem_oid = get_element_type(arr_oid);
+		if (!OidIsValid(elem_oid))
+			throw yaap::UnsupportedQueryException("Unsupported non-array ScalarArrayOpExpr RHS");
+
+		HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(opfuncid));
+		if (!HeapTupleIsValid(proc_tup))
+			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing pg_proc entry");
+		Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup));
+		const bool is_srf = proc->proretset;
+		const char provol = proc->provolatile;
+		const char propar = proc->proparallel;
+		const bool is_strict = proc->proisstrict;
+		const int pronargs = proc->pronargs;
+		ReleaseSysCache(proc_tup);
+
+		if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE || pronargs != 2)
+			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr operator proc not parallel-safe non-volatile binary");
+
+		PgScalarArrayOpPayload payload{};
+		payload.magic = kPgHostScalarArrayOpMagic;
+		payload.op_func_oid = static_cast<uint32_t>(opfuncid);
+		payload.input_collid = static_cast<uint32_t>(saop->inputcollid);
+		payload.elem_type_oid = static_cast<uint32_t>(elem_oid);
+		payload.use_or = saop->useOr ? 1 : 0;
+		payload.fn_strict = is_strict ? 1 : 0;
+		payload.provolatile = static_cast<uint8_t>(provol);
+		payload.lhs_codec = BuildColumnCodecSpec(lhs->return_type, type_registry_);
+		payload.arr_codec = BuildColumnCodecSpec(rhs->return_type, type_registry_);
+
+		uint8_t env_deps = yaap::core::kFuncEnvDepNone;
+		if (OidIsValid(saop->inputcollid) &&
+			saop->inputcollid != C_COLLATION_OID)
+			env_deps |= yaap::core::kFuncEnvDepCollation;
+		if (lhs->return_type.id == LogicalTypeId::TIMESTAMPTZ ||
+			lhs->return_type.id == LogicalTypeId::TIMETZ)
+			env_deps |= yaap::core::kFuncEnvDepTimezone;
+		if (provol != PROVOLATILE_IMMUTABLE)
+			env_deps |= yaap::core::kFuncEnvDepSessionGuc;
+
+		const std::string fname = saop->useOr ? ("scalar_array_any:" + opname) : ("scalar_array_all:" + opname);
+		BoundFunction bf;
+		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		bf.native_kernel_id = NativeKernelId::kNone;
+		bf.canonical_name = fname;
+		bf.kernel_hash = yaap::core::Fnv1a64(fname);
+		bf.signature.name = fname;
+		bf.signature.return_type = LogicalType::Boolean();
+		bf.signature.arg_types = {lhs->return_type, rhs->return_type};
+		bf.properties.deterministic = (provol == PROVOLATILE_IMMUTABLE);
+		bf.properties.default_null_behavior = false;
+		bf.properties.can_throw_on_active_row = true;
+		bf.properties.env_deps = env_deps;
+		bf.properties.placement = yaap::core::ExecutionPlacement::ANY_WORKER;
+		bf.host_payload.resize(sizeof(payload));
+		std::memcpy(bf.host_payload.data(), &payload, sizeof(payload));
+
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), LogicalType::Boolean());
+		fn->children.push_back(std::move(lhs));
+		fn->children.push_back(std::move(rhs));
+		return fn;
 	}
 
 	if (IsA(pg_expr, NullTest))
 	{
 		NullTest *test = reinterpret_cast<NullTest *>(pg_expr);
 		if (test->argisrow)
-			throw yaap::UnsupportedQueryException("Unsupported row-level NullTest");
+		{
+			if (test->arg == nullptr || !IsA(test->arg, RowExpr))
+				throw yaap::UnsupportedQueryException("Unsupported non-RowExpr row-level NullTest");
+			RowExpr *row = reinterpret_cast<RowExpr *>(test->arg);
+			if (contain_volatile_functions(reinterpret_cast<::Node *>(row)))
+				throw yaap::UnsupportedQueryException("Unsupported volatile expression in row-level NullTest");
+			const int n = list_length(row->args);
+			if (n == 0)
+				return MakeTypedBoolConst(true);
+			const bool check_not_null = (test->nulltesttype != IS_NULL);
+			std::vector<std::unique_ptr<yaap::Expression>> checks;
+			checks.reserve(static_cast<size_t>(n));
+			ListCell *lc;
+			foreach(lc, row->args)
+			{
+				::Node *field = static_cast<::Node *>(lfirst(lc));
+				if (field == nullptr || IsA(field, RowExpr) || type_is_rowtype(exprType(field)))
+					throw yaap::UnsupportedQueryException("Unsupported nested composite field in row NullTest");
+				auto bound_field = BindExpression(field);
+				if (!bound_field)
+					throw yaap::UnsupportedQueryException("Failed to bind row NullTest field");
+				checks.push_back(MakeNullCheckExpr(check_not_null, std::move(bound_field)));
+			}
+			if (checks.size() == 1)
+				return std::move(checks[0]);
+			auto conj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+			conj->children = std::move(checks);
+			return conj;
+		}
 		auto child_expr = BindExpression(reinterpret_cast<::Node *>(test->arg));
 		if (!child_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind NullTest operand");
@@ -1179,6 +1398,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported multidimensional ArrayExpr");
 
 		const int n = list_length(arr->elements);
+		bool all_const = true;
 		std::vector<Const *> const_elems;
 		const_elems.reserve(static_cast<size_t>(n));
 		ListCell *lc;
@@ -1188,7 +1408,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (elem != nullptr && IsA(elem, RelabelType))
 				elem = reinterpret_cast<::Node *>(reinterpret_cast<RelabelType *>(elem)->arg);
 			if (elem == nullptr || !IsA(elem, Const))
-				throw yaap::UnsupportedQueryException("Unsupported non-constant ArrayExpr");
+			{
+				all_const = false;
+				break;
+			}
 			const_elems.push_back(reinterpret_cast<Const *>(elem));
 		}
 
@@ -1197,27 +1420,203 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		char typalign = 0;
 		get_typlenbyvalalign(arr->element_typeid, &typlen, &typbyval, &typalign);
 
-		Datum *datums = static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
-		bool *nulls = static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
-		for (int i = 0; i < n; ++i)
+		if (all_const)
 		{
-			datums[i] = const_elems[static_cast<size_t>(i)]->constvalue;
-			nulls[i] = const_elems[static_cast<size_t>(i)]->constisnull;
+			Datum *datums = static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
+			bool *nulls = static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
+			for (int i = 0; i < n; ++i)
+			{
+				datums[i] = const_elems[static_cast<size_t>(i)]->constvalue;
+				nulls[i] = const_elems[static_cast<size_t>(i)]->constisnull;
+			}
+			int dim = n;
+			int lbound = 1;
+			ArrayType *pg_arr = (n == 0)
+				? construct_empty_array(arr->element_typeid)
+				: construct_md_array(datums, nulls, 1, &dim, &lbound,
+									 arr->element_typeid, typlen, typbyval, typalign);
+			pfree(datums);
+			pfree(nulls);
+			return BindConstDatum(
+				static_cast<uint32_t>(arr->array_typeid),
+				-1,
+				static_cast<uint32_t>(arr->array_collid),
+				static_cast<uintptr_t>(PointerGetDatum(pg_arr)),
+				false);
 		}
-		int dim = n;
-		int lbound = 1;
-		ArrayType *pg_arr = (n == 0)
-			? construct_empty_array(arr->element_typeid)
-			: construct_md_array(datums, nulls, 1, &dim, &lbound,
-								 arr->element_typeid, typlen, typbyval, typalign);
-		pfree(datums);
-		pfree(nulls);
-		return BindConstDatum(
+
+		if (n > 255)
+			throw yaap::UnsupportedQueryException("Unsupported ArrayExpr with > 255 elements");
+
+		const TypeBindResult ret_bind = TypeBinder::BindType(
 			static_cast<uint32_t>(arr->array_typeid),
 			-1,
 			static_cast<uint32_t>(arr->array_collid),
-			static_cast<uintptr_t>(PointerGetDatum(pg_arr)),
-			false);
+			type_registry_);
+		const TypeBindResult elem_bind = TypeBinder::BindType(
+			static_cast<uint32_t>(arr->element_typeid),
+			-1,
+			static_cast<uint32_t>(arr->array_collid),
+			type_registry_);
+		if (!ret_bind.logical_type.IsValid() || !ret_bind.logical_type.IsPassThroughSafe() ||
+			!elem_bind.logical_type.IsValid() || !elem_bind.logical_type.IsPassThroughSafe())
+			throw yaap::UnsupportedQueryException("Unsupported non-constant ArrayExpr type");
+
+		std::vector<std::unique_ptr<yaap::Expression>> children;
+		std::vector<LogicalType> arg_types;
+		std::vector<PgColumnCodecSpec> arg_codecs;
+		children.reserve(static_cast<size_t>(n));
+		arg_types.reserve(static_cast<size_t>(n));
+		arg_codecs.reserve(static_cast<size_t>(n));
+
+		foreach(lc, arr->elements)
+		{
+			auto elem_expr = BindExpression(static_cast<::Node *>(lfirst(lc)));
+			if (!elem_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind ArrayExpr element");
+			elem_expr = CastOrAdoptType(std::move(elem_expr), elem_bind.logical_type, type_registry_);
+			if (!elem_expr->return_type.IsValid() || !elem_expr->return_type.IsPassThroughSafe())
+				throw yaap::UnsupportedQueryException("Unsupported ArrayExpr element type");
+			arg_types.push_back(elem_expr->return_type);
+			arg_codecs.push_back(BuildColumnCodecSpec(elem_expr->return_type, type_registry_));
+			children.push_back(std::move(elem_expr));
+		}
+
+		PgArrayConstructPayloadHeader hdr{};
+		hdr.magic = kPgHostArrayConstructMagic;
+		hdr.elem_type_oid = static_cast<uint32_t>(arr->element_typeid);
+		hdr.array_type_oid = static_cast<uint32_t>(arr->array_typeid);
+		hdr.n_elems = static_cast<uint16_t>(n);
+		hdr.typlen = typlen;
+		hdr.typbyval = typbyval ? 1 : 0;
+		hdr.typalign = typalign;
+		hdr.return_codec = ret_bind.codec;
+
+		BoundFunction bf;
+		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		bf.native_kernel_id = NativeKernelId::kNone;
+		bf.canonical_name = "array_construct";
+		bf.kernel_hash = yaap::core::Fnv1a64("array_construct");
+		bf.signature.name = "array_construct";
+		bf.signature.return_type = ret_bind.logical_type;
+		bf.signature.arg_types = std::move(arg_types);
+		bf.properties.deterministic = true;
+		bf.properties.default_null_behavior = false;
+		bf.properties.can_throw_on_active_row = true;
+		bf.properties.env_deps = yaap::core::kFuncEnvDepNone;
+		bf.properties.placement = yaap::core::ExecutionPlacement::ANY_WORKER;
+		bf.host_payload.resize(
+			sizeof(PgArrayConstructPayloadHeader) +
+			static_cast<size_t>(n) * sizeof(PgColumnCodecSpec));
+		std::memcpy(bf.host_payload.data(), &hdr, sizeof(hdr));
+		if (n > 0)
+			std::memcpy(bf.host_payload.data() + sizeof(hdr),
+						arg_codecs.data(),
+						static_cast<size_t>(n) * sizeof(PgColumnCodecSpec));
+
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(
+			"array_construct", std::move(bf), ret_bind.logical_type);
+		fn->children = std::move(children);
+		return fn;
+	}
+
+	if (IsA(pg_expr, RowCompareExpr))
+	{
+		RowCompareExpr *rc = reinterpret_cast<RowCompareExpr *>(pg_expr);
+		if (rc->cmptype != COMPARE_LT && rc->cmptype != COMPARE_LE &&
+			rc->cmptype != COMPARE_GT && rc->cmptype != COMPARE_GE)
+			throw yaap::UnsupportedQueryException("Unsupported RowCompareExpr comparison type");
+		const int n = list_length(rc->opnos);
+		if (n <= 0 ||
+			list_length(rc->largs) != n ||
+			list_length(rc->rargs) != n ||
+			list_length(rc->opfamilies) != n ||
+			list_length(rc->inputcollids) != n)
+			throw yaap::UnsupportedQueryException("Malformed RowCompareExpr argument lists");
+		if (contain_volatile_functions(reinterpret_cast<::Node *>(rc)))
+			throw yaap::UnsupportedQueryException("Unsupported volatile expression in RowCompareExpr");
+
+		std::vector<RowComparePairMeta> pairs;
+		pairs.reserve(static_cast<size_t>(n));
+		std::vector<std::unique_ptr<yaap::Expression>> largs;
+		std::vector<std::unique_ptr<yaap::Expression>> rargs;
+		largs.reserve(static_cast<size_t>(n));
+		rargs.reserve(static_cast<size_t>(n));
+
+		bool has_subquery = false;
+		for (int i = 0; i < n; ++i)
+		{
+			const Oid opno = list_nth_oid(rc->opnos, i);
+			const Oid opfamily = list_nth_oid(rc->opfamilies, i);
+			const Oid inputcollid = list_nth_oid(rc->inputcollids, i);
+			int strategy = 0;
+			Oid lefttype = InvalidOid;
+			Oid righttype = InvalidOid;
+			get_op_opfamily_properties(opno, opfamily, false, &strategy, &lefttype, &righttype);
+
+			RowComparePairMeta meta{};
+			meta.last_opno = static_cast<uint32_t>(opno);
+			meta.last_func = static_cast<uint32_t>(get_opcode(opno));
+			meta.input_collid = static_cast<uint32_t>(inputcollid);
+			if (!OidIsValid(static_cast<Oid>(meta.last_func)))
+				throw yaap::UnsupportedQueryException("RowCompareExpr missing pair opcode");
+
+			if (i + 1 < n)
+			{
+				const Oid lt_op = get_opfamily_member(opfamily, lefttype, righttype, BTLessStrategyNumber);
+				const Oid gt_op = get_opfamily_member(opfamily, lefttype, righttype, BTGreaterStrategyNumber);
+				const Oid eq_op = get_opfamily_member(opfamily, lefttype, righttype, BTEqualStrategyNumber);
+				if (!OidIsValid(lt_op) || !OidIsValid(gt_op) || !OidIsValid(eq_op))
+					throw yaap::UnsupportedQueryException("RowCompareExpr missing btree opfamily comparison operator");
+				meta.lt_opno = static_cast<uint32_t>(lt_op);
+				meta.lt_func = static_cast<uint32_t>(get_opcode(lt_op));
+				meta.gt_opno = static_cast<uint32_t>(gt_op);
+				meta.gt_func = static_cast<uint32_t>(get_opcode(gt_op));
+				meta.eq_opno = static_cast<uint32_t>(eq_op);
+				meta.eq_func = static_cast<uint32_t>(get_opcode(eq_op));
+				if (!OidIsValid(static_cast<Oid>(meta.lt_func)) ||
+					!OidIsValid(static_cast<Oid>(meta.gt_func)) ||
+					!OidIsValid(static_cast<Oid>(meta.eq_func)))
+					throw yaap::UnsupportedQueryException("RowCompareExpr missing btree pair proc");
+			}
+			pairs.push_back(meta);
+
+			auto le = BindExpression(static_cast<::Node *>(list_nth(rc->largs, i)));
+			auto re = BindExpression(static_cast<::Node *>(list_nth(rc->rargs, i)));
+			if (!le || !re)
+				throw yaap::UnsupportedQueryException("Failed to bind RowCompareExpr operand");
+			if (ExpressionContainsSubquery(le.get()) || ExpressionContainsSubquery(re.get()))
+				has_subquery = true;
+			largs.push_back(std::move(le));
+			rargs.push_back(std::move(re));
+		}
+
+		if (has_subquery)
+		{
+			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
+				NativeKernelId::kCopySlot, "__deferred_row_compare", {}, LogicalType::Boolean());
+			const int32_t cmptype_i32 = static_cast<int32_t>(rc->cmptype);
+			const uint32_t n_u32 = static_cast<uint32_t>(n);
+			placeholder.host_payload.resize(
+				sizeof(cmptype_i32) + sizeof(n_u32) + pairs.size() * sizeof(RowComparePairMeta));
+			std::memcpy(placeholder.host_payload.data(), &cmptype_i32, sizeof(cmptype_i32));
+			std::memcpy(placeholder.host_payload.data() + sizeof(cmptype_i32), &n_u32, sizeof(n_u32));
+			std::memcpy(placeholder.host_payload.data() + sizeof(cmptype_i32) + sizeof(n_u32),
+						pairs.data(),
+						pairs.size() * sizeof(RowComparePairMeta));
+			auto deferred = std::make_unique<yaap::BoundFunctionExpression>(
+				"__deferred_row_compare", std::move(placeholder), LogicalType::Boolean());
+			deferred->children.reserve(static_cast<size_t>(n) * 2);
+			for (int i = 0; i < n; ++i)
+			{
+				deferred->children.push_back(std::move(largs[static_cast<size_t>(i)]));
+				deferred->children.push_back(std::move(rargs[static_cast<size_t>(i)]));
+			}
+			return deferred;
+		}
+
+		return ExpandRowCompareExpr(
+			static_cast<int>(rc->cmptype), pairs, largs, rargs, type_registry_);
 	}
 
 	if (IsA(pg_expr, RelabelType))
@@ -1678,6 +2077,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			bf.bind_data.flags |= 0x2;
 			bf.bind_data.i64 = static_cast<int64_t>(eff_coll);
 		}
+		if (ret_lt.id == LogicalTypeId::INTERVAL)
+			bf.bind_data.flags |= 0x4;
+		else if (ret_lt.id == LogicalTypeId::TIMETZ)
+			bf.bind_data.flags |= 0x8;
 		auto fn = std::make_unique<yaap::BoundFunctionExpression>(fname, std::move(bf), ret_lt);
 		fn->children = std::move(children);
 		return fn;

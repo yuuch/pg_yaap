@@ -225,6 +225,10 @@ ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 	if (ColumnSchemaIsDecimal(cs) ||
 		PgEdgeCodec::IsPgNumericOid(cs.type_oid))
 		flags |= kTdcColFlagIsDecimal;
+	if (cs.logical_type.id == yaap::core::LogicalTypeId::INTERVAL)
+		flags |= kTdcColFlagIsInterval;
+	else if (cs.logical_type.id == yaap::core::LogicalTypeId::TIMETZ)
+		flags |= kTdcColFlagIsTimetz;
 	return flags;
 }
 

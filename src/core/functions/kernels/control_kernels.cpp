@@ -2,6 +2,7 @@
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/unary_executor.hpp"
 #include "expression/host_runtime_bridge.hpp"
+#include "types/temporal_compare.hpp"
 #include "util/bitmask_util.hpp"
 
 #include <algorithm>
@@ -823,6 +824,8 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 	const bool is_least = (step.bind_data.sub_op != 0);
 	const bool trim_spaces = ((step.bind_data.flags & 0x1u) != 0);
 	const bool use_collation = ((step.bind_data.flags & 0x2u) != 0);
+	const bool is_interval = ((step.bind_data.flags & 0x4u) != 0);
+	const bool is_timetz = ((step.bind_data.flags & 0x8u) != 0);
 	const uint32_t coll_tag = static_cast<uint32_t>(step.bind_data.i64);
 	const HostRuntimeBridge *bridge = use_collation ? GetHostRuntimeBridge() : nullptr;
 
@@ -883,6 +886,10 @@ MinMaxFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const E
 					: metas[b_idx].str_col[row];
 				const char *ap = batch.GetStringPtr(aref);
 				const char *bp = batch.GetStringPtr(bref);
+				if (is_interval)
+					return CompareIntervalBytes(ap, aref.len, bp, bref.len);
+				if (is_timetz)
+					return CompareTimetzBytes(ap, aref.len, bp, bref.len);
 				const uint32_t alen = trim_spaces ? TrimTrailingSpacesLen(ap, aref.len) : aref.len;
 				const uint32_t blen = trim_spaces ? TrimTrailingSpacesLen(bp, bref.len) : bref.len;
 				if (use_collation && bridge != nullptr)

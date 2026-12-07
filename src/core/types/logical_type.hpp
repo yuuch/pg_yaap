@@ -272,7 +272,7 @@ struct LogicalType {
 		return t;
 	}
 
-	static constexpr LogicalType Interval(uint8_t caps = kCapPassThroughSafe | kCapByteHashEq) noexcept
+	static constexpr LogicalType Interval(uint8_t caps = kCapPassThroughSafe) noexcept
 	{
 		LogicalType t;
 		t.id = LogicalTypeId::INTERVAL;
@@ -347,6 +347,18 @@ struct LogicalType {
 	constexpr bool IsPassThroughSafe() const noexcept { return (capabilities & kCapPassThroughSafe) != 0; }
 	constexpr bool SupportsByteHashEq() const noexcept { return (capabilities & kCapByteHashEq) != 0; }
 	constexpr bool SupportsByteOrder() const noexcept { return (capabilities & kCapByteOrderable) != 0; }
+	constexpr bool SupportsHashEq() const noexcept
+	{
+		return SupportsByteHashEq() ||
+			   id == LogicalTypeId::INTERVAL ||
+			   id == LogicalTypeId::TIMETZ;
+	}
+	constexpr bool SupportsOrder() const noexcept
+	{
+		return SupportsByteOrder() ||
+			   id == LogicalTypeId::INTERVAL ||
+			   id == LogicalTypeId::TIMETZ;
+	}
 	constexpr bool IsStringLike() const noexcept
 	{
 		return id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BPCHAR ||

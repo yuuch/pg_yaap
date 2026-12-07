@@ -4,6 +4,7 @@ extern "C" {
 #include "postgres.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/stratnum.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
@@ -184,6 +185,25 @@ std::unique_ptr<yaap::Expression> ExpandScalarArrayOp(
     uint32_t inputcollid,
     TypeRegistry &reg);
 
+
+struct RowComparePairMeta {
+	uint32_t lt_opno = 0;
+	uint32_t lt_func = 0;
+	uint32_t gt_opno = 0;
+	uint32_t gt_func = 0;
+	uint32_t eq_opno = 0;
+	uint32_t eq_func = 0;
+	uint32_t last_opno = 0;
+	uint32_t last_func = 0;
+	uint32_t input_collid = 0;
+};
+
+std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
+	int cmptype,
+	const std::vector<RowComparePairMeta> &pairs,
+	std::vector<std::unique_ptr<yaap::Expression>> &largs,
+	std::vector<std::unique_ptr<yaap::Expression>> &rargs,
+	TypeRegistry &reg);
 
 std::unique_ptr<yaap::Expression> CastOrAdoptType(
     std::unique_ptr<yaap::Expression> expr,

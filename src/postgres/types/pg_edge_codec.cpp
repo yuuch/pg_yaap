@@ -988,7 +988,7 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 			if (type_oid == INTERVALOID)
 				return LogicalType::Interval(yaap::core::kCapPassThroughSafe);
 			if (type_oid == TIMETZOID)
-				return LogicalType::Timetz(yaap::core::kCapPassThroughSafe);
+				return LogicalType::Timetz(yaap::core::kCapPassThroughSafe | yaap::core::kCapByteHashEq);
 			if (type_oid == UUIDOID)
 				return LogicalType::Uuid();
 			return LogicalType::Invalid();
@@ -1217,6 +1217,24 @@ Datum
 PgEdgeCodec::EncodeWideDecimalDatum(NumericWideInt val, int scale)
 {
 	return NumericGetDatum(WideIntToNumeric(val, scale));
+}
+
+Datum
+PgEdgeCodec::EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval)
+{
+	if (is_interval)
+	{
+		if (len != 16 || ptr == nullptr)
+			ereport(ERROR, (errmsg("pg_yaap: expected 16-byte interval payload, got %u", len)));
+		char *buf = static_cast<char *>(palloc0(sizeof(Interval)));
+		std::memcpy(buf, ptr, 16);
+		return PointerGetDatum(buf);
+	}
+	if (len < 12 || ptr == nullptr)
+		ereport(ERROR, (errmsg("pg_yaap: expected >=12-byte timetz payload, got %u", len)));
+	char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
+	std::memcpy(buf, ptr, 12);
+	return PointerGetDatum(buf);
 }
 
 Datum

@@ -1439,7 +1439,7 @@ bool DecorrelateDependentJoin::PushDownWindow(
         if (ExtractDecorrelatedEquality(expression.get(), allowed_tables, inner_expr, outer_expr)) {
             auto* fn = static_cast<BoundFunctionExpression*>(expression.get());
             if ((fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) ||
-                !inner_expr->return_type.SupportsByteHashEq()) {
+                !inner_expr->return_type.SupportsHashEq()) {
                 window->partitions.resize(initial_part_count);
                 RestoreLiftedFiltersToChild(plan->children[0], plan->estimated_cardinality, child_lifted_filters);
                 return false;

@@ -684,6 +684,14 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 			return false;
 		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
 	}
+	else if (common.id == core::LogicalTypeId::INTERVAL)
+	{
+		kid = core::NativeKernelId::kCmpInterval;
+	}
+	else if (common.id == core::LogicalTypeId::TIMETZ)
+	{
+		kid = core::NativeKernelId::kCmpTimetz;
+	}
 	else if (common.id == core::LogicalTypeId::UUID ||
 			 common.id == core::LogicalTypeId::VARBINARY ||
 			 common.id == core::LogicalTypeId::EXTERNAL)

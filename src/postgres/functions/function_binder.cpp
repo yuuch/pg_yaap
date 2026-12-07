@@ -605,6 +605,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BOOLEAN) wt = LogicalType::Boolean(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::UUID) wt = LogicalType::Uuid(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::VARBINARY) wt = LogicalType::Varbinary(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTERVAL) wt = LogicalType::Interval(kCapPassThroughSafe); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TIMETZ) wt = LogicalType::Timetz(kCapPassThroughSafe | kCapByteHashEq); \
 					if (wt.IsValid() && LogicalTypeId::WORK_TID != LogicalTypeId::DECIMAL)              \
 					{                                                                                   \
 						children[0] = CastChildTo(std::move(children[0]), wt, reg);                     \

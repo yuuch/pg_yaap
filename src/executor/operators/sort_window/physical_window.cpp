@@ -17,6 +17,7 @@ extern "C" {
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
+#include "types/temporal_compare.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
@@ -120,6 +121,11 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 			{
 				const VecStringRef ref = in.get_string_ref(slot, row);
 				const char *ptr = in.get_string_ptr(slot, row);
+				if ((col.flags & kTdcColFlagIsInterval) != 0)
+				{
+					h = MixHash64(h, yaap::core::HashIntervalBytes(ptr, ref.len));
+					break;
+				}
 				uint32_t len = ref.len;
 				if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
 				{
@@ -236,6 +242,10 @@ CompareSortStrings(const char *lhs_ptr,
 				   uint8_t col_flags,
 				   Oid collation_oid)
 {
+	if ((col_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)

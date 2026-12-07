@@ -136,7 +136,7 @@ EffectivePredCollation(const yaap::BoundFunctionExpression &fn,
 					   const yaap::Expression *other_arg) noexcept
 {
 	if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-		fn.bound_fn.host_payload.size() >= sizeof(PgFuncBindingPayload))
+		IsPgScalarFuncPayload(fn.bound_fn.host_payload.data(), fn.bound_fn.host_payload.size()))
 	{
 		PgFuncBindingPayload payload{};
 		std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));

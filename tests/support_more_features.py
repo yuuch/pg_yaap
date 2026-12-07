@@ -1290,7 +1290,7 @@ CREATE TABLE {SCHEMA}.t_virt (
     v_const int GENERATED ALWAYS AS (42) VIRTUAL,
     v_dec numeric(10, 2) GENERATED ALWAYS AS (b * 2) VIRTUAL,
     v_text text GENERATED ALWAYS AS (s || '_v') VIRTUAL,
-    v_unsup int[] GENERATED ALWAYS AS (ARRAY[id, id + 1]) VIRTUAL
+    v_unsup int[] GENERATED ALWAYS AS (ARRAY[ARRAY[id], ARRAY[id + 1]]) VIRTUAL
 );
 INSERT INTO {SCHEMA}.t_virt (id, a, b, s) VALUES
     (1, 1, 10.50, 'x'),
@@ -1840,6 +1840,333 @@ INSERT INTO {SCHEMA}.t_part_rls VALUES (1, 'r1'), (12, 'r12'), (16, 'r16');
     )
 
 
+def test_item14():
+    # Part A: RowCompareExpr (<, <=, >, >=, =, <>), SQL 3-valued NULLs, subquery inside RowCompareExpr,
+    # row-level NullTest (ROW(...) IS [NOT] NULL), and unsupported composite return/whole-row IS NULL fallback.
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_row14 (
+    id int,
+    a int,
+    b text,
+    d date,
+    c int,
+    e text,
+    f date
+);
+INSERT INTO {SCHEMA}.t_row14 VALUES
+    (1, 1, 'aa', '2024-01-01', 2, 'zz', '2024-01-01'),
+    (2, 1, 'bb', '2024-01-01', 1, 'cc', '2024-01-01'),
+    (3, 2, 'aa', '2024-01-05', 2, 'aa', '2024-01-02'),
+    (4, 2, 'aa', '2024-01-01', 2, 'aa', '2024-01-01'),
+    (5, 1, NULL, '2024-01-01', 2, 'aa', '2024-01-01'),
+    (6, 2, NULL, '2024-01-01', 1, 'zz', '2024-01-01'),
+    (7, 1, 'ab', NULL, 1, NULL, '2024-01-01'),
+    (8, NULL, 'aa', '2024-01-01', 2, 'aa', '2024-01-01'),
+    (9, NULL, 'aa', '2024-01-01', NULL, 'aa', '2024-01-01'),
+    (10, NULL, NULL, NULL, NULL, NULL, NULL);
+
+CREATE TABLE {SCHEMA}.t_row14_r (x int, y text);
+INSERT INTO {SCHEMA}.t_row14_r VALUES (1, 'aa'), (2, 'aa'), (1, 'bb'), (9, 'zz');
+""")
+
+    assert_parity(
+        'item14_row_compare_ops_2col_and_3col',
+        'SELECT id, '
+        '(a, b) < (c, e) AS lt2, '
+        '(a, b) <= (c, e) AS le2, '
+        '(a, b) > (c, e) AS gt2, '
+        '(a, b) >= (c, e) AS ge2, '
+        '(a, b) = (c, e) AS eq2, '
+        '(a, b) <> (c, e) AS ne2, '
+        '(a, b, d) < (c, e, f) AS lt3, '
+        '(a, b, d) >= (c, e, f) AS ge3 '
+        'FROM t_row14 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_row_compare_where_filter',
+        'SELECT id FROM t_row14 WHERE (a, b, d) <= (c, e, f) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_row_compare_scalar_subquery',
+        "SELECT id, (a, b) < ((SELECT MAX(x) FROM t_row14_r WHERE x < 3), 'bb') AS c_lt "
+        'FROM t_row14 WHERE (a, b) <= ((SELECT MIN(x) + 1 FROM t_row14_r), b) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_row_null_test',
+        'SELECT id, '
+        'ROW(a, b) IS NULL AS row_is_null, '
+        'ROW(a, b) IS NOT NULL AS row_is_not_null, '
+        'ROW(a, b, d) IS NULL AS row3_null, '
+        'ROW(a, b, d) IS NOT NULL AS row3_not_null, '
+        'ROW() IS NULL AS empty_row_null, '
+        'ROW() IS NOT NULL AS empty_row_not_null '
+        'FROM t_row14 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_row_in_subquery',
+        'SELECT id FROM t_row14 WHERE (a, b) IN (SELECT x, y FROM t_row14_r) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_row_select_fallback',
+        'SELECT ROW(a, b) FROM t_row14 ORDER BY id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'item14_whole_table_is_null_fallback',
+        'SELECT id, (t IS NULL) FROM t_row14 t ORDER BY id;',
+        expect_yaap=False,
+    )
+
+    # Part B: INTERVAL and TIMETZ normalized comparison, hash, agg, join, sort (incl. external spill), TopN, window, GREATEST/LEAST.
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_temp14_l (id int, grp int, iv interval, tz timetz);
+INSERT INTO {SCHEMA}.t_temp14_l VALUES
+    (1, 1, '1 day'::interval,      '08:00+00'::timetz),
+    (2, 1, '24 hours'::interval,   '09:00+01'::timetz),
+    (3, 1, '1 month'::interval,    '08:00+00'::timetz),
+    (4, 2, '30 days'::interval,    '10:00-02'::timetz),
+    (5, 2, '-1 hour'::interval,    '07:00+00'::timetz),
+    (6, 2, '0 seconds'::interval,  NULL),
+    (7, 3, '45 days'::interval,    '12:30+03'::timetz),
+    (8, 3, NULL,                   '09:00+01'::timetz);
+
+CREATE TABLE {SCHEMA}.t_temp14_r (id int, iv interval, tz timetz);
+INSERT INTO {SCHEMA}.t_temp14_r VALUES
+    (10, '24 hours'::interval,  '09:00+01'::timetz),
+    (20, '30 days'::interval,   '08:00+00'::timetz),
+    (30, '0 hours'::interval,   '08:00-01'::timetz),
+    (40, '99 days'::interval,   NULL),
+    (50, NULL,                  '12:30+03'::timetz);
+
+CREATE TABLE {SCHEMA}.t_sort14_big (id int, iv interval, tz timetz, pad text);
+INSERT INTO {SCHEMA}.t_sort14_big
+SELECT g,
+       CASE WHEN g % 3 = 0 THEN '1 day'::interval
+            WHEN g % 3 = 1 THEN '25 hours'::interval
+            ELSE '-2 hours'::interval END + ((g % 17) * interval '1 minute'),
+       CASE WHEN g % 4 = 0 THEN '08:00+00'::timetz
+            WHEN g % 4 = 1 THEN '09:00+01'::timetz
+            WHEN g % 4 = 2 THEN '10:00-02'::timetz
+            ELSE '07:15+00'::timetz END,
+       repeat('p', 600)
+FROM generate_series(1, 3500) g;
+""")
+
+    assert_parity(
+        'item14_interval_scalar_cmp',
+        'SELECT l.id, r.id, '
+        'l.iv = r.iv AS eq_iv, l.iv <> r.iv AS ne_iv, '
+        'l.iv < r.iv AS lt_iv, l.iv <= r.iv AS le_iv, '
+        'l.iv > r.iv AS gt_iv, l.iv >= r.iv AS ge_iv, '
+        'l.iv IS DISTINCT FROM r.iv AS dist_iv '
+        'FROM t_temp14_l l CROSS JOIN t_temp14_r r ORDER BY l.id, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_timetz_scalar_cmp',
+        'SELECT l.id, r.id, '
+        'l.tz = r.tz AS eq_tz, l.tz <> r.tz AS ne_tz, '
+        'l.tz < r.tz AS lt_tz, l.tz <= r.tz AS le_tz, '
+        'l.tz > r.tz AS gt_tz, l.tz >= r.tz AS ge_tz, '
+        'l.tz IS DISTINCT FROM r.tz AS dist_tz '
+        'FROM t_temp14_l l CROSS JOIN t_temp14_r r ORDER BY l.id, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_groupby_distinct_minmax',
+        'SELECT COUNT(*), COUNT(DISTINCT iv), MIN(iv), MAX(iv) FROM t_temp14_l;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_groupby_buckets',
+        'SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM t_temp14_l GROUP BY iv ORDER BY MIN(id);',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_timetz_groupby_distinct_minmax',
+        'SELECT tz, COUNT(*), SUM(id) FROM t_temp14_l GROUP BY tz ORDER BY tz NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_timetz_agg_distinct_minmax',
+        'SELECT COUNT(*), COUNT(DISTINCT tz), MIN(tz), MAX(tz) FROM t_temp14_l;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_hash_join',
+        'SELECT l.id, r.id FROM t_temp14_l l JOIN t_temp14_r r ON l.iv = r.iv ORDER BY l.id, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_timetz_hash_join',
+        'SELECT l.id, r.id FROM t_temp14_l l LEFT JOIN t_temp14_r r ON l.tz = r.tz ORDER BY l.id, r.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_intersect_except',
+        'SELECT COUNT(*), '
+        '(SELECT COUNT(*) FROM (SELECT iv FROM t_temp14_l EXCEPT SELECT iv FROM t_temp14_r) e) '
+        'FROM (SELECT iv FROM t_temp14_l INTERSECT SELECT iv FROM t_temp14_r) i;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_timetz_intersect_except',
+        'SELECT (SELECT COUNT(*) FROM (SELECT tz FROM t_temp14_l INTERSECT SELECT tz FROM t_temp14_r) i), '
+        '(SELECT COUNT(*) FROM (SELECT tz FROM t_temp14_l EXCEPT SELECT tz FROM t_temp14_r) e);',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_timetz_order_topn',
+        'SELECT id, iv, tz FROM t_temp14_l ORDER BY iv NULLS FIRST, tz DESC NULLS LAST, id LIMIT 6;',
+        expect_yaap=True,
+    )
+    spill_extra = "SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n"
+    assert_parity(
+        'item14_interval_timetz_external_sort_spill',
+        'SELECT id, iv, tz FROM t_sort14_big ORDER BY iv DESC, tz ASC, id LIMIT 25;',
+        expect_yaap=True,
+        extra_setup=spill_extra,
+    )
+    assert_parity(
+        'item14_interval_timetz_external_full_sort_spill',
+        'SELECT id, iv, tz FROM t_sort14_big ORDER BY iv ASC, tz DESC, id;',
+        expect_yaap=True,
+        extra_setup=spill_extra,
+    )
+    assert_parity(
+        'item14_interval_timetz_window',
+        'SELECT id, grp, iv, tz, '
+        'EXTRACT(EPOCH FROM MIN(iv) OVER (PARTITION BY grp ORDER BY tz NULLS LAST, id)), '
+        "(MIN(iv) OVER (PARTITION BY grp ORDER BY tz NULLS LAST, id) = '1 day'::interval), "
+        'MAX(tz) OVER (PARTITION BY grp ORDER BY iv NULLS FIRST, id), '
+        'ROW_NUMBER() OVER (PARTITION BY iv ORDER BY id), '
+        'RANK() OVER (PARTITION BY tz ORDER BY iv, id) '
+        'FROM t_temp14_l ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_timetz_window_raw_minmax',
+        'SELECT id, grp, iv, '
+        'MIN(iv) OVER (PARTITION BY grp ORDER BY tz NULLS LAST, id), '
+        'MAX(iv) OVER (PARTITION BY grp ORDER BY tz NULLS LAST, id) '
+        'FROM t_temp14_l WHERE grp IN (2, 3) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_interval_timetz_greatest_least',
+        'SELECT id, '
+        "GREATEST(iv, '1 day'::interval, NULL::interval) AS g_iv, "
+        "LEAST(iv, '25 hours'::interval, '24 hours'::interval) AS l_iv, "
+        "GREATEST(tz, '09:00+01'::timetz) AS g_tz, "
+        "LEAST(tz, '08:00+00'::timetz, NULL::timetz) AS l_tz "
+        'FROM t_temp14_l ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # Part C: Non-constant ArrayExpr and dynamic ScalarArrayOpExpr (array_col, ARRAY[a, b], prepared $1)
+    checked_sql(f"""
+CREATE TABLE {SCHEMA}.t_arr14 (
+    id int,
+    val int,
+    a int,
+    b int,
+    c int,
+    arr int[],
+    txt text,
+    tarr text[]
+);
+INSERT INTO {SCHEMA}.t_arr14 VALUES
+    (1, 10, 10, 20, 30, ARRAY[10, 20, 30], 'alpha', ARRAY['a%', 'b%']),
+    (2, 15, 10, 20, 30, ARRAY[10, NULL, 30], 'beta', ARRAY['b%', NULL]),
+    (3, 20, 5, 15, 25, ARRAY[20, NULL, 30], 'gamma', ARRAY['x%', 'y%']),
+    (4, 99, 1, 2, 3, ARRAY[]::int[], 'delta', ARRAY[]::text[]),
+    (5, NULL, 1, NULL, 3, ARRAY[]::int[], NULL, ARRAY[]::text[]),
+    (6, NULL, NULL, 2, 3, ARRAY[10, 20], NULL, ARRAY['z%']),
+    (7, 10, 7, 8, 9, NULL, 'eps', NULL),
+    (8, 25, 25, NULL, 30, ARRAY[1, 2], 'alpha2', ARRAY[NULL::text, 'z%']);
+""")
+
+    assert_parity(
+        'item14_array_expr_non_const',
+        'SELECT id, '
+        'ARRAY[a, b, NULL] AS arr_int, '
+        'array_length(ARRAY[a, b, c], 1) AS arr_len, '
+        'ARRAY[a, b] || ARRAY[c] AS arr_cat, '
+        "ARRAY[txt, 'tag'] AS arr_txt "
+        'FROM t_arr14 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_scalar_array_op_col_and_inline_select',
+        'SELECT id, '
+        'val = ANY(arr) AS eq_any_col, '
+        'val <> ALL(arr) AS ne_all_col, '
+        'val < ANY(arr) AS lt_any_col, '
+        'txt LIKE ANY(tarr) AS like_any_col, '
+        'val = ANY(ARRAY[a, b, NULL]) AS eq_any_dyn, '
+        'val <> ALL(ARRAY[b, c]) AS ne_all_dyn, '
+        "txt LIKE ANY(ARRAY['a%', NULL, 'e%']) AS like_any_dyn "
+        'FROM t_arr14 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_scalar_array_op_where_filters',
+        'SELECT id FROM t_arr14 WHERE val = ANY(arr) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'item14_scalar_array_op_all_where_filter',
+        'SELECT id FROM t_arr14 WHERE val <> ALL(arr) AND val = ANY(ARRAY[a, b, 99]) ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    prep_saop = (
+        'PREPARE p_saop14(int[]) AS '
+        'SELECT id, val = ANY($1) AS eq_any_p, val <> ALL($1) AS ne_all_p '
+        'FROM t_arr14 ORDER BY id;\n'
+    )
+    exec_saop = (
+        "EXECUTE p_saop14('{10, 20}');\n"
+        "EXECUTE p_saop14('{10, NULL}');\n"
+        "EXECUTE p_saop14('{}');\n"
+        "EXECUTE p_saop14(NULL::int[]);\n"
+    )
+    for workers in (1, 4):
+        for cache_mode in ('force_custom_plan', 'force_generic_plan'):
+            exp_saop = checked_sql(
+                setup_prefix(workers=workers, enabled=True)
+                + f"SET plan_cache_mode = {cache_mode};\n"
+                + prep_saop
+                + "EXPLAIN (COSTS OFF) EXECUTE p_saop14('{10, 20}');\n"
+                + "DEALLOCATE p_saop14;\n"
+            )
+            if 'Planner: YAAP optimizer' not in exp_saop:
+                raise AssertionError(
+                    f'item14_prepared_saop (workers={workers}, mode={cache_mode}) fell back to PG:\n{exp_saop}'
+                )
+            pg_p = checked_sql(
+                setup_prefix(workers=1, enabled=False)
+                + f"SET plan_cache_mode = {cache_mode};\n"
+                + prep_saop + exec_saop + "DEALLOCATE p_saop14;\n"
+            )
+            yaap_p = checked_sql(
+                setup_prefix(workers=workers, enabled=True)
+                + f"SET plan_cache_mode = {cache_mode};\n"
+                + prep_saop + exec_saop + "DEALLOCATE p_saop14;\n"
+            )
+            if yaap_p != pg_p:
+                raise AssertionError(
+                    f'item14_prepared_saop (workers={workers}, mode={cache_mode}) mismatch:\n'
+                    f'--- PG ---\n{pg_p}\n--- YAAP ---\n{yaap_p}'
+                )
+    print('[PASS] item14_prepared_scalar_array_op', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -1856,6 +2183,7 @@ def main():
         test_item11()
         test_item12()
         test_item13()
+        test_item14()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

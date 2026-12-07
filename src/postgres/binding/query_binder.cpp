@@ -1140,6 +1140,37 @@ PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
 					binder.GetTypeRegistry());
 				return true;
 			}
+			if (fn->function_name == "__deferred_row_compare")
+			{
+				if (fn->bound_fn.host_payload.size() < sizeof(int32_t) + sizeof(uint32_t) ||
+					(fn->children.size() % 2) != 0)
+					return false;
+				int32_t cmptype = 0;
+				uint32_t n_pairs = 0;
+				std::memcpy(&cmptype, fn->bound_fn.host_payload.data(), sizeof(cmptype));
+				std::memcpy(&n_pairs, fn->bound_fn.host_payload.data() + sizeof(cmptype), sizeof(n_pairs));
+				const size_t expected_bytes = sizeof(cmptype) + sizeof(n_pairs) +
+					static_cast<size_t>(n_pairs) * sizeof(RowComparePairMeta);
+				if (n_pairs == 0 || fn->children.size() != static_cast<size_t>(n_pairs) * 2 ||
+					fn->bound_fn.host_payload.size() != expected_bytes)
+					return false;
+				std::vector<RowComparePairMeta> pairs(n_pairs);
+				std::memcpy(pairs.data(),
+							fn->bound_fn.host_payload.data() + sizeof(cmptype) + sizeof(n_pairs),
+							static_cast<size_t>(n_pairs) * sizeof(RowComparePairMeta));
+				std::vector<std::unique_ptr<yaap::Expression>> largs;
+				std::vector<std::unique_ptr<yaap::Expression>> rargs;
+				largs.reserve(n_pairs);
+				rargs.reserve(n_pairs);
+				for (uint32_t i = 0; i < n_pairs; ++i)
+				{
+					largs.push_back(std::move(fn->children[i * 2]));
+					rargs.push_back(std::move(fn->children[i * 2 + 1]));
+				}
+				expression = ExpandRowCompareExpr(
+					cmptype, pairs, largs, rargs, binder.GetTypeRegistry());
+				return true;
+			}
 			return promoted;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:

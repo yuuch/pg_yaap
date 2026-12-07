@@ -1,6 +1,8 @@
 extern "C" {
 #include "postgres.h"
+#include "access/tupmacs.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "nodes/pg_list.h"
 #include "nodes/primnodes.h"
@@ -17,9 +19,16 @@ extern bool pg_yaap_trace_hooks;
 #include "expression/expr_executor.hpp"
 #include "optimizer/trace_logger.hpp"
 
+extern "C" {
+#include "utils/array.h"
+#include "utils/lsyscache.h"
+}
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace yaap::postgres {
 
@@ -250,6 +259,97 @@ HostTraceEnabled()
 	return pg_yaap_trace_hooks;
 }
 
+inline void
+ResolveActiveRows(const EvalCtx &ctx,
+				  const EvalBatch &batch,
+				  const uint16_t *&active_rows,
+				  uint16_t &active_count) noexcept
+{
+	if (ctx.active_rows_override != nullptr)
+	{
+		active_rows = ctx.active_rows_override;
+		active_count = ctx.active_count_override;
+	}
+	else if (batch.has_selection)
+	{
+		active_rows = batch.sel_rows;
+		active_count = batch.sel_count;
+	}
+	else
+	{
+		active_rows = nullptr;
+		active_count = batch.physical_count;
+	}
+}
+
+inline void
+PrepareStepOperands(EvalBatchArena &arena,
+					const ExprProgram &program,
+					const SerializedExprStep &step,
+					uint8_t n_args,
+					StepOperand *arg_ops,
+					bool *arg_const,
+					bool *arg_const_null,
+					const ::yaap::core::EvalValidityMask **arg_validity)
+{
+	for (uint8_t a = 0; a < n_args; ++a)
+	{
+		arg_ops[a] = program.GetArg(step, a);
+		arg_const[a] = arena.IsConstant(arg_ops[a].slot);
+		if (arg_const[a])
+		{
+			arg_const_null[a] = arena.ConstantIsNull(arg_ops[a].slot);
+			arg_validity[a] = nullptr;
+		}
+		else
+		{
+			arg_const_null[a] = false;
+			if (arena.HasDictionary(arg_ops[a].slot))
+				arena.MaterializeDictionary(arg_ops[a].slot);
+			arg_validity[a] = arena.TryValiditySlot(arg_ops[a].slot);
+		}
+	}
+}
+
+void
+AttachBinaryFuncExpr(FmgrInfo *flinfo_ptr,
+					 MemoryContext target_mcxt,
+					 Oid fn_oid,
+					 Oid ret_type_oid,
+					 uint32_t input_collid,
+					 Oid arg0_type_oid,
+					 int32_t arg0_typmod,
+					 Oid arg1_type_oid,
+					 int32_t arg1_typmod)
+{
+	MemoryContext old_mcxt = MemoryContextSwitchTo(target_mcxt);
+	FuncExpr *fexpr = makeNode(FuncExpr);
+	fexpr->funcid = fn_oid;
+	fexpr->funcresulttype = ret_type_oid;
+	fexpr->funcretset = false;
+	fexpr->funcvariadic = false;
+	fexpr->funcformat = COERCE_EXPLICIT_CALL;
+	fexpr->funccollid = InvalidOid;
+	fexpr->inputcollid = static_cast<Oid>(input_collid);
+	fexpr->args = NIL;
+	fexpr->location = -1;
+	const Oid ptypes[2] = {arg0_type_oid, arg1_type_oid};
+	const int32_t pmods[2] = {arg0_typmod, arg1_typmod};
+	for (int a = 0; a < 2; ++a)
+	{
+		Param *p = makeNode(Param);
+		p->paramkind = PARAM_EXTERN;
+		p->paramid = a + 1;
+		p->paramtype = ptypes[a];
+		p->paramtypmod = pmods[a];
+		p->paramcollid = static_cast<Oid>(input_collid);
+		p->location = -1;
+		fexpr->args = lappend(fexpr->args, p);
+	}
+	flinfo_ptr->fn_expr = reinterpret_cast<Node *>(fexpr);
+	MemoryContextSwitchTo(old_mcxt);
+}
+
 }  // namespace
 
 PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
@@ -444,39 +544,12 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	bool arg_const[kSigMaxInlineArgs]{};
 	bool arg_const_null[kSigMaxInlineArgs]{};
 	const ::yaap::core::EvalValidityMask *arg_validity[kSigMaxInlineArgs]{};
-
-	for (uint8_t a = 0; a < step.n_args; ++a)
-	{
-		arg_ops[a] = program.GetArg(step, a);
-		arg_const[a] = arena->IsConstant(arg_ops[a].slot);
-		if (arg_const[a])
-		{
-			arg_const_null[a] = arena->ConstantIsNull(arg_ops[a].slot);
-		}
-		else
-		{
-			if (arena->HasDictionary(arg_ops[a].slot))
-				arena->MaterializeDictionary(arg_ops[a].slot);
-			arg_validity[a] = arena->TryValiditySlot(arg_ops[a].slot);
-		}
-	}
+	PrepareStepOperands(*arena, program, step, step.n_args,
+						arg_ops, arg_const, arg_const_null, arg_validity);
 
 	const uint16_t *active_rows = nullptr;
 	uint16_t active_count = 0;
-	if (ctx.active_rows_override != nullptr)
-	{
-		active_rows = ctx.active_rows_override;
-		active_count = ctx.active_count_override;
-	}
-	else if (batch.has_selection)
-	{
-		active_rows = batch.sel_rows;
-		active_count = batch.sel_count;
-	}
-	else
-	{
-		active_count = batch.physical_count;
-	}
+	ResolveActiveRows(ctx, batch, active_rows, active_count);
 
 	if (active_count == 0)
 		return;
@@ -523,6 +596,327 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	});
 }
 
+PgArrayConstructFunction::PgArrayConstructFunction(PgArrayConstructPayloadHeader header,
+												   std::vector<PgColumnCodecSpec> arg_codecs,
+												   const FunctionProperties &properties)
+	: HostScalarFunction(properties),
+	  header_(header),
+	  arg_codecs_(std::move(arg_codecs))
+{
+}
+
+void
+PgArrayConstructFunction::Execute(EvalCtx &ctx,
+								  EvalBatch &batch,
+								  const SerializedExprStep &step,
+								  const ExprProgram &program) const
+{
+	EvalBatchArena *arena = batch.arena;
+	if (arena == nullptr || step.n_args != header_.n_elems ||
+		arg_codecs_.size() != header_.n_elems)
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "PgArrayConstructFunction arity mismatch");
+
+	const uint16_t *active_rows = nullptr;
+	uint16_t active_count = 0;
+	ResolveActiveRows(ctx, batch, active_rows, active_count);
+	if (active_count == 0)
+		return;
+
+	const uint16_t n_elems = header_.n_elems;
+	std::vector<StepOperand> arg_ops(n_elems);
+	std::vector<uint8_t> arg_const(n_elems, 0);
+	std::vector<uint8_t> arg_const_null(n_elems, 0);
+	std::vector<const ::yaap::core::EvalValidityMask *> arg_validity(n_elems, nullptr);
+	for (uint16_t a = 0; a < n_elems; ++a)
+	{
+		arg_ops[a] = program.GetArg(step, static_cast<uint8_t>(a));
+		arg_const[a] = arena->IsConstant(arg_ops[a].slot) ? 1u : 0u;
+		if (arg_const[a] != 0)
+		{
+			arg_const_null[a] = arena->ConstantIsNull(arg_ops[a].slot) ? 1u : 0u;
+		}
+		else
+		{
+			if (arena->HasDictionary(arg_ops[a].slot))
+				arena->MaterializeDictionary(arg_ops[a].slot);
+			arg_validity[a] = arena->TryValiditySlot(arg_ops[a].slot);
+		}
+	}
+
+	arena->ClearConstant(step.out.slot);
+	(void) arena->EnsureValiditySlot(step.out.slot);
+
+	std::vector<Datum> datums(std::max<uint16_t>(1, n_elems));
+	std::unique_ptr<bool[]> nulls(new bool[std::max<uint16_t>(1, n_elems)]());
+	const Oid elem_oid = static_cast<Oid>(header_.elem_type_oid);
+	const int dims[1] = {static_cast<int>(n_elems)};
+	const int lbound[1] = {1};
+
+	InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
+		for (uint16_t i = 0; i < active_count; ++i)
+		{
+			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
+			for (uint16_t a = 0; a < n_elems; ++a)
+			{
+				const bool is_n = (arg_const[a] != 0)
+					? (arg_const_null[a] != 0)
+					: (arg_validity[a] != nullptr && arg_validity[a]->row_is_null(row));
+				nulls[a] = is_n;
+				if (is_n)
+				{
+					datums[a] = (Datum) 0;
+				}
+				else
+				{
+					datums[a] = PgEdgeCodec::EncodeDatumFromEvalRow(
+						arg_codecs_[a], batch, arg_ops[a], (arg_const[a] != 0) ? 0 : row);
+				}
+			}
+			ArrayType *arr = (n_elems == 0)
+				? construct_empty_array(elem_oid)
+				: construct_md_array(datums.data(),
+									 nulls.get(),
+									 1,
+									 const_cast<int *>(dims),
+									 const_cast<int *>(lbound),
+									 elem_oid,
+									 header_.typlen,
+									 header_.typbyval != 0,
+									 header_.typalign);
+			PgEdgeCodec::DecodeDatumToEvalSlot(
+				header_.return_codec, PointerGetDatum(arr), false, *arena, step.out, row);
+			if (((i + 1u) & 127u) == 0u)
+				MemoryContextReset(eval_mcxt);
+		}
+	});
+}
+
+PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
+												 const FunctionProperties &properties,
+												 MemoryContext bind_mcxt)
+	: HostScalarFunction(properties),
+	  payload_(payload)
+{
+	MemoryContext target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
+	Oid fn_oid = static_cast<Oid>(payload_.op_func_oid);
+	FmgrInfo *volatile flinfo_ptr = &flinfo_;
+	int16 *volatile typlen_ptr = &typlen_;
+	bool *volatile typbyval_ptr = &typbyval_;
+	char *volatile typalign_ptr = &typalign_;
+	volatile bool pg_err = false;
+	int err_sqlstate = 0;
+	char err_msg[512];
+	err_msg[0] = '\0';
+
+	MemoryContext volatile old_mcxt = CurrentMemoryContext;
+	PG_TRY();
+	{
+		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
+		get_typlenbyvalalign(
+			static_cast<Oid>(payload_.elem_type_oid),
+			typlen_ptr,
+			typbyval_ptr,
+			typalign_ptr);
+		AttachBinaryFuncExpr(
+			flinfo_ptr,
+			target_mcxt,
+			fn_oid,
+			BOOLOID,
+			payload_.input_collid,
+			static_cast<Oid>(payload_.lhs_codec.pg_type_oid),
+			payload_.lhs_codec.pg_typmod,
+			static_cast<Oid>(payload_.elem_type_oid),
+			-1);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		pg_err = true;
+		ErrorData *edata = CopyErrorData();
+		FlushErrorState();
+		err_sqlstate = edata->sqlerrcode;
+		std::snprintf(err_msg, sizeof(err_msg), "%s",
+					  (edata->message != nullptr) ? edata->message : "PostgreSQL ScalarArrayOp lookup failed");
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+
+	if (pg_err)
+		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
+}
+
+void
+PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
+								 EvalBatch &batch,
+								 const SerializedExprStep &step,
+								 const ExprProgram &program) const
+{
+	EvalBatchArena *arena = batch.arena;
+	if (arena == nullptr || step.n_args != 2)
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "PgScalarArrayOpFunction expected 2 args");
+
+	StepOperand arg_ops[2]{};
+	bool arg_const[2]{};
+	bool arg_const_null[2]{};
+	const ::yaap::core::EvalValidityMask *arg_validity[2]{};
+	PrepareStepOperands(*arena, program, step, 2,
+						arg_ops, arg_const, arg_const_null, arg_validity);
+
+	const uint16_t *active_rows = nullptr;
+	uint16_t active_count = 0;
+	ResolveActiveRows(ctx, batch, active_rows, active_count);
+	if (active_count == 0)
+		return;
+
+	arena->ClearConstant(step.out.slot);
+	auto *out_validity = arena->EnsureValiditySlot(step.out.slot);
+	uint8_t *out_p = arena->EnsureUInt8Slot(step.out.slot);
+
+	const bool use_or = (payload_.use_or != 0);
+	const bool fn_strict = (payload_.fn_strict != 0);
+	const Oid expected_elem_oid = static_cast<Oid>(payload_.elem_type_oid);
+
+	InvokePgWithGuard(ctx.host_scratch_context, [&](MemoryContext eval_mcxt) {
+		LOCAL_FCINFO(fcinfo, 2);
+		InitFunctionCallInfoData(
+			*fcinfo,
+			const_cast<FmgrInfo *>(&flinfo_),
+			2,
+			static_cast<Oid>(payload_.input_collid),
+			nullptr,
+			nullptr);
+
+		for (uint16_t i = 0; i < active_count; ++i)
+		{
+			const uint16_t row = (active_rows != nullptr) ? active_rows[i] : i;
+			const bool arr_is_null = arg_const[1]
+				? arg_const_null[1]
+				: (arg_validity[1] != nullptr && arg_validity[1]->row_is_null(row));
+			if (arr_is_null)
+			{
+				out_validity->set_null(row);
+				continue;
+			}
+
+			Datum arr_datum = PgEdgeCodec::EncodeDatumFromEvalRow(
+				payload_.arr_codec, batch, arg_ops[1], arg_const[1] ? 0 : row);
+			ArrayType *arr = DatumGetArrayTypeP(arr_datum);
+			const int nitems = ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr));
+			if (nitems <= 0)
+			{
+				out_p[row] = use_or ? 0u : 1u;
+				out_validity->set_valid(row);
+				if (((i + 1u) & 127u) == 0u)
+					MemoryContextReset(eval_mcxt);
+				continue;
+			}
+
+			const bool lhs_is_null = arg_const[0]
+				? arg_const_null[0]
+				: (arg_validity[0] != nullptr && arg_validity[0]->row_is_null(row));
+			if (lhs_is_null && fn_strict)
+			{
+				out_validity->set_null(row);
+				if (((i + 1u) & 127u) == 0u)
+					MemoryContextReset(eval_mcxt);
+				continue;
+			}
+
+			fcinfo->args[0].isnull = lhs_is_null;
+			fcinfo->args[0].value = lhs_is_null
+				? (Datum) 0
+				: PgEdgeCodec::EncodeDatumFromEvalRow(
+					payload_.lhs_codec, batch, arg_ops[0], arg_const[0] ? 0 : row);
+
+			int16 typlen = typlen_;
+			bool typbyval = typbyval_;
+			char typalign = typalign_;
+			if (ARR_ELEMTYPE(arr) != expected_elem_oid)
+				get_typlenbyvalalign(ARR_ELEMTYPE(arr), &typlen, &typbyval, &typalign);
+
+			bool result = !use_or;
+			bool resultnull = false;
+			char *s = reinterpret_cast<char *>(ARR_DATA_PTR(arr));
+			bits8 *bitmap = ARR_NULLBITMAP(arr);
+			int bitmask = 1;
+
+			for (int j = 0; j < nitems; ++j)
+			{
+				Datum thisresult = (Datum) 0;
+				if (bitmap && (*bitmap & bitmask) == 0)
+				{
+					fcinfo->args[1].value = (Datum) 0;
+					fcinfo->args[1].isnull = true;
+				}
+				else
+				{
+					Datum elt = fetch_att(s, typbyval, typlen);
+					s = att_addlength_pointer(s, typlen, s);
+					s = reinterpret_cast<char *>(att_align_nominal(s, typalign));
+					fcinfo->args[1].value = elt;
+					fcinfo->args[1].isnull = false;
+				}
+
+				if (fcinfo->args[1].isnull && fn_strict)
+				{
+					fcinfo->isnull = true;
+				}
+				else
+				{
+					fcinfo->isnull = false;
+					thisresult = FunctionCallInvoke(fcinfo);
+				}
+
+				if (fcinfo->isnull)
+				{
+					resultnull = true;
+				}
+				else if (use_or)
+				{
+					if (DatumGetBool(thisresult))
+					{
+						result = true;
+						resultnull = false;
+						break;
+					}
+				}
+				else
+				{
+					if (!DatumGetBool(thisresult))
+					{
+						result = false;
+						resultnull = false;
+						break;
+					}
+				}
+
+				if (bitmap)
+				{
+					bitmask <<= 1;
+					if (bitmask == 0x100)
+					{
+						bitmap++;
+						bitmask = 1;
+					}
+				}
+			}
+
+			if (resultnull)
+			{
+				out_validity->set_null(row);
+			}
+			else
+			{
+				out_p[row] = result ? 1u : 0u;
+				out_validity->set_valid(row);
+			}
+
+			if (((i + 1u) & 127u) == 0u)
+				MemoryContextReset(eval_mcxt);
+		}
+	});
+}
+
 std::unique_ptr<HostScalarFunction>
 PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 										  uint32_t host_payload_len,
@@ -531,7 +925,31 @@ PgHostRuntimeBridge::RebindScalarFunction(const uint8_t *host_payload,
 										  void *bind_memory_ctx) const
 {
 	(void) signature;
-	if (host_payload == nullptr || host_payload_len != sizeof(PgFuncBindingPayload))
+	if (IsPgArrayConstructPayload(host_payload, host_payload_len))
+	{
+		PgArrayConstructPayloadHeader hdr{};
+		std::memcpy(&hdr, host_payload, sizeof(hdr));
+		const size_t expected_len =
+			sizeof(PgArrayConstructPayloadHeader) +
+			static_cast<size_t>(hdr.n_elems) * sizeof(PgColumnCodecSpec);
+		if (host_payload_len != expected_len)
+			return nullptr;
+		std::vector<PgColumnCodecSpec> arg_codecs(hdr.n_elems);
+		if (hdr.n_elems > 0)
+			std::memcpy(arg_codecs.data(),
+						host_payload + sizeof(PgArrayConstructPayloadHeader),
+						static_cast<size_t>(hdr.n_elems) * sizeof(PgColumnCodecSpec));
+		return std::make_unique<PgArrayConstructFunction>(
+			hdr, std::move(arg_codecs), properties);
+	}
+	if (IsPgScalarArrayOpPayload(host_payload, host_payload_len))
+	{
+		PgScalarArrayOpPayload payload{};
+		std::memcpy(&payload, host_payload, sizeof(payload));
+		return std::make_unique<PgScalarArrayOpFunction>(
+			payload, properties, static_cast<MemoryContext>(bind_memory_ctx));
+	}
+	if (!IsPgScalarFuncPayload(host_payload, host_payload_len))
 		return nullptr;
 
 	PgFuncBindingPayload payload{};

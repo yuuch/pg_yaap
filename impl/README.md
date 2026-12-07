@@ -41,7 +41,7 @@ Baseline branch: `origin/main` (`6dfe84a`, including PR #35 `feat/streaming-outp
 | # | Report Ref | Design Doc | Summary | Status |
 |---|---|---|---|---|
 | 13 | §4.2 | [13_partitioned_tables_parallel_scan.md](./13_partitioned_tables_parallel_scan.md) | Declarative partitioned parent table expansion, static partition pruning, attname remapping, multi-relid parallel scan | Implemented |
-| 14 | §4.3.3–4.3.5 | [14_row_expr_interval_timetz_and_arrays.md](./14_row_expr_interval_timetz_and_arrays.md) | `RowExpr`/`RowCompareExpr`, `INTERVAL`/`TIMETZ` normalized hash/order, non-constant `ArrayExpr` & `= ANY(array_col)` | Pending |
+| 14 | §4.3.3–4.3.5 | [14_row_expr_interval_timetz_and_arrays.md](./14_row_expr_interval_timetz_and_arrays.md) | `RowExpr`/`RowCompareExpr`, `INTERVAL`/`TIMETZ` normalized hash/order, non-constant `ArrayExpr` & `= ANY(array_col)` | Implemented |
 | 15 | §4.5 | [15_aggregates_filter_distinct_and_builtins.md](./15_aggregates_filter_distinct_and_builtins.md) | Aggregate `FILTER (WHERE ...)`, general multi-`DISTINCT` aggs, `BOOL_*`/`BIT_*`/`VAR_*`/`STDDEV_POP`/`STRING_AGG`/`ARRAY_AGG`/ordered-set aggs, cap relaxation | Pending |
 | 16 | §4.6 | [16_window_functions_complete.md](./16_window_functions_complete.md) | `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`NTILE`/`PERCENT_RANK`/`CUME_DIST`, `GROUPS` frames, `EXCLUDE` modes | Pending |
 | 17 | §4.7a–4.7c | [17_distinct_on_setop_all_and_tablesample.md](./17_distinct_on_setop_all_and_tablesample.md) | `DISTINCT ON`, `INTERSECT ALL` / `EXCEPT ALL` multiset operators, `TABLESAMPLE SYSTEM / BERNOULLI` | Pending |

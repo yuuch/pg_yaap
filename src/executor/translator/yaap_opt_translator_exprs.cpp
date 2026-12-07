@@ -196,6 +196,10 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	out_input_flags = compiled.type.TrimsTrailingSpaces()
 		? static_cast<uint8_t>(buffer::kTdcColFlagTrimsTrailingSpaces)
 		: uint8_t{0};
+	if (compiled.type.id == yaap::core::LogicalTypeId::INTERVAL)
+		out_input_flags |= static_cast<uint8_t>(buffer::kTdcColFlagIsInterval);
+	else if (compiled.type.id == yaap::core::LogicalTypeId::TIMETZ)
+		out_input_flags |= static_cast<uint8_t>(buffer::kTdcColFlagIsTimetz);
 
 	if (agg->bound_agg.is_generic_callback)
 	{

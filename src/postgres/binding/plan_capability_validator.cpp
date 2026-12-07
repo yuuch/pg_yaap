@@ -377,7 +377,7 @@ inline bool
 IsHashJoinKeySupportedType(const LogicalType &t) noexcept
 {
 	return t.IsValid() &&
-		   (t.SupportsByteHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint());
+		   (t.SupportsHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint());
 }
 
 inline bool
@@ -385,7 +385,7 @@ IsOrderableOutputType(const LogicalType &t) noexcept
 {
 	if (!t.IsValid())
 		return false;
-	if (t.SupportsByteOrder())
+	if (t.SupportsOrder())
 		return true;
 	/* Non-C deterministic locale strings sort via PG varstr_cmp / tuplesort */
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
@@ -411,6 +411,8 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 		   t.id == LogicalTypeId::DECIMAL ||
 		   t.id == LogicalTypeId::DATE ||
 		   t.id == LogicalTypeId::TIME ||
+		   t.id == LogicalTypeId::TIMETZ ||
+		   t.id == LogicalTypeId::INTERVAL ||
 		   t.id == LogicalTypeId::TIMESTAMP ||
 		   t.id == LogicalTypeId::TIMESTAMPTZ;
 }
@@ -598,7 +600,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		auto r = ValidateExpression(g);
 		if (!r.supported)
 			return r;
-		if (!g->return_type.SupportsByteHashEq())
+		if (!g->return_type.SupportsHashEq())
 			return Reject("GROUP BY key type lacks deterministic hash equality: " +
 						  g->return_type.ToString());
 	}
@@ -616,7 +618,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		{
 			if (!ba.bound_agg.IsCount() || ba.children.size() != 1)
 				return Reject("unsupported DISTINCT aggregate: " + ba.function_name);
-			if (!ba.children[0]->return_type.SupportsByteHashEq())
+			if (!ba.children[0]->return_type.SupportsHashEq())
 				return Reject("COUNT(DISTINCT) input lacks deterministic hash equality");
 			if (++distinct_count > kMaxDistinctAggsPerGroupBy)
 				return Reject("too many COUNT(DISTINCT) aggregates in one GROUP BY");
@@ -707,7 +709,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			{
 				auto r = ValidateExpression(e);
 				if (!r.supported) return r;
-				if (!e->return_type.SupportsByteHashEq())
+				if (!e->return_type.SupportsHashEq())
 					return Reject("DISTINCT expression lacks deterministic hash equality: " +
 								  e->return_type.ToString());
 			}
@@ -797,7 +799,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			{
 				auto r = ValidateExpression(p);
 				if (!r.supported) return r;
-				if (!p->return_type.SupportsByteHashEq())
+				if (!p->return_type.SupportsHashEq())
 					return Reject("WINDOW partition key lacks deterministic hash equality");
 			}
 			for (const yaap::Expression *o : w.orders)

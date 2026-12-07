@@ -1,5 +1,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/aggregate/physical_hash_aggregate_internal.hpp"
+#include "types/temporal_compare.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -652,23 +653,35 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 								{
 									const char *cur_ptr = VecStringRefDataPtr(
 										cur, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(group_tdc)));
-									uint32_t cand_cmp_len = cand_ref.len;
-									uint32_t cur_cmp_len = cur.len;
-									if ((agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+									int cmp = 0;
+									if ((agg.input_flags & kTdcColFlagIsInterval) != 0)
 									{
-										if (cand_ptr != nullptr)
-										{
-											while (cand_cmp_len > 0 && cand_ptr[cand_cmp_len - 1] == ' ')
-												--cand_cmp_len;
-										}
-										if (cur_ptr != nullptr)
-										{
-											while (cur_cmp_len > 0 && cur_ptr[cur_cmp_len - 1] == ' ')
-												--cur_cmp_len;
-										}
+										cmp = yaap::core::CompareIntervalBytes(cand_ptr, cand_ref.len, cur_ptr, cur.len);
 									}
-									const int cmp = yaap::postgres::PgEdgeCodec::CompareTextCollation(
-										cand_ptr, cand_cmp_len, cur_ptr, cur_cmp_len, agg.collation_oid);
+									else if ((agg.input_flags & kTdcColFlagIsTimetz) != 0)
+									{
+										cmp = yaap::core::CompareTimetzBytes(cand_ptr, cand_ref.len, cur_ptr, cur.len);
+									}
+									else
+									{
+										uint32_t cand_cmp_len = cand_ref.len;
+										uint32_t cur_cmp_len = cur.len;
+										if ((agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+										{
+											if (cand_ptr != nullptr)
+											{
+												while (cand_cmp_len > 0 && cand_ptr[cand_cmp_len - 1] == ' ')
+													--cand_cmp_len;
+											}
+											if (cur_ptr != nullptr)
+											{
+												while (cur_cmp_len > 0 && cur_ptr[cur_cmp_len - 1] == ' ')
+													--cur_cmp_len;
+											}
+										}
+										cmp = yaap::postgres::PgEdgeCodec::CompareTextCollation(
+											cand_ptr, cand_cmp_len, cur_ptr, cur_cmp_len, agg.collation_oid);
+									}
 									take = (agg.kind == TdcAggKind::MAX_STRING) ? (cmp > 0) : (cmp < 0);
 								}
 								if (take)

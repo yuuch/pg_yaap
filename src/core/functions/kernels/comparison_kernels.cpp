@@ -2,6 +2,7 @@
 #include "functions/kernels/binary_executor.hpp"
 #include "functions/kernels/in_const_set.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "types/temporal_compare.hpp"
 #include "util/bitmask_util.hpp"
 #include "util/simd_dispatch.hpp"
 
@@ -1628,6 +1629,51 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 	return SelectCmpScalarFromViews<EvalStringRef>(ctx, batch, l, r, kind, cmp_refs, out_sel);
 }
 
+template <int (*CmpFn)(const char *, uint32_t, const char *, uint32_t) noexcept>
+void
+TemporalBytesCmpKernelFn(EvalCtx &ctx,
+						 EvalBatch &batch,
+						 const SerializedExprStep &step,
+						 const ExprProgram &program)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const CmpKind kind = step.bind_data.AsCmpKind();
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	const uint16_t count = batch.physical_count;
+	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
+	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);
+	auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {
+		const char *lp = batch.GetStringPtr(lr);
+		const char *rp = batch.GetStringPtr(rr);
+		return CmpFn(lp, lr.len, rp, rr.len);
+	};
+	ExecuteCmpScalarFromViews<EvalStringRef>(ctx, batch, l, r, step.out, kind, cmp_refs);
+}
+
+template <int (*CmpFn)(const char *, uint32_t, const char *, uint32_t) noexcept>
+uint16_t
+TemporalBytesCmpSelectFn(EvalCtx &ctx,
+						 EvalBatch &batch,
+						 const SerializedExprStep &step,
+						 const ExprProgram &program,
+						 uint16_t *out_sel)
+{
+	EvalBatchArena &arena = *batch.arena;
+	const CmpKind kind = step.bind_data.AsCmpKind();
+	const StepOperand &lhs_op = program.GetArg(step, 0);
+	const StepOperand &rhs_op = program.GetArg(step, 1);
+	const uint16_t count = batch.physical_count;
+	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
+	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);
+	auto cmp_refs = [&](const EvalStringRef &lr, const EvalStringRef &rr) -> int {
+		const char *lp = batch.GetStringPtr(lr);
+		const char *rp = batch.GetStringPtr(rr);
+		return CmpFn(lp, lr.len, rp, rr.len);
+	};
+	return SelectCmpScalarFromViews<EvalStringRef>(ctx, batch, l, r, kind, cmp_refs, out_sel);
+}
+
 struct InConstSetView {
 	InConstSetHeader hdr{};
 	const uint8_t *occ = nullptr;
@@ -2194,6 +2240,12 @@ RegisterComparisonKernels(FunctionRegistry &reg)
 					   StringBytesCmpSelectFn);
 	reg.RegisterKernel(NativeKernelId::kCmpBytesOrder, "cmp.bytes_order", StringBytesCmpKernelFn, kCmpProps,
 					   StringBytesCmpSelectFn);
+	reg.RegisterKernel(NativeKernelId::kCmpInterval, "cmp.interval",
+					   TemporalBytesCmpKernelFn<CompareIntervalBytes>, kCmpProps,
+					   TemporalBytesCmpSelectFn<CompareIntervalBytes>);
+	reg.RegisterKernel(NativeKernelId::kCmpTimetz, "cmp.timetz",
+					   TemporalBytesCmpKernelFn<CompareTimetzBytes>, kCmpProps,
+					   TemporalBytesCmpSelectFn<CompareTimetzBytes>);
 	reg.RegisterKernel(NativeKernelId::kInConstSet, "cmp.in_const_set", InConstSetKernelFn, kCmpProps,
 					   InConstSetSelectFn);
 
@@ -2213,6 +2265,8 @@ RegisterComparisonKernels(FunctionRegistry &reg)
 	reg_cmp_ops(LogicalTypeId::REAL, NativeKernelId::kCmpF32, NativeKernelId::kCmpF32);
 	reg_cmp_ops(LogicalTypeId::DOUBLE, NativeKernelId::kCmpF64, NativeKernelId::kCmpF64);
 	reg_cmp_ops(LogicalTypeId::VARCHAR, NativeKernelId::kCmpStrEqNe, NativeKernelId::kCmpStrOrder);
+	reg_cmp_ops(LogicalTypeId::INTERVAL, NativeKernelId::kCmpInterval, NativeKernelId::kCmpInterval);
+	reg_cmp_ops(LogicalTypeId::TIMETZ, NativeKernelId::kCmpTimetz, NativeKernelId::kCmpTimetz);
 }
 
 }  // namespace yaap::core::kernels
