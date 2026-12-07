@@ -48,7 +48,7 @@ public:
 class TopNLocalSinkState final : public LocalSinkState {
 public:
 	TupleDataCollection *local_tdc = nullptr;
-	uint32_t             worst_idx = UINT32_MAX;
+	PgVector<uint32_t>     heap;
 	bool                 use_local = false;
 };
 

@@ -1223,6 +1223,35 @@ INSERT INTO t_time_ext VALUES
     )
 
 
+def test_bug21():
+    import time as _time
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE sp_big (id int, g int, pad text, pad_asc text);
+INSERT INTO sp_big
+SELECT i,
+       i % 10,
+       lpad((120001 - i)::text, 10, '0') || repeat('x', (i % 17) * 4),
+       lpad(i::text, 10, '0') || repeat('y', (i % 17) * 64)
+FROM generate_series(1, 120000) AS i;
+""")
+    for label, sql, expected_op in (
+        ('topn_4096_boundary', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 500;', 'TOP_N'),
+        ('topn_4096_worst_case_strings', 'SELECT id, g, pad_asc FROM sp_big ORDER BY pad_asc DESC, id ASC LIMIT 20 OFFSET 3000;', 'TOP_N'),
+        ('order_limit_5000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 5000;', 'ORDER_LIMIT'),
+        ('order_limit_50000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 50000;', 'ORDER_LIMIT'),
+    ):
+        plan_out = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + sql)
+        if expected_op not in plan_out:
+            raise AssertionError(f'bug21_{label}: expected {expected_op} in EXPLAIN:\n{plan_out}')
+        t0 = _time.monotonic()
+        assert_parity(f'bug21_{label}', sql, expect_yaap=True)
+        elapsed = _time.monotonic() - t0
+        if elapsed >= 5.0:
+            raise AssertionError(f'bug21_{label}: parity test took too long ({elapsed:.2f}s)')
+        print(f'[INFO] bug21_{label} elapsed={elapsed:.3f}s ({expected_op})', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -1246,6 +1275,7 @@ def main():
         test_bug18()
         test_bug19()
         test_bug20()
+        test_bug21()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
