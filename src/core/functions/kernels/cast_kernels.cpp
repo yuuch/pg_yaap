@@ -824,7 +824,7 @@ struct CastDoubleToRealOp {
 		if (DoubleIsNonFiniteBits(d))
 			return false;
 		const float f = static_cast<float>(d);
-		return Float32IsNonFiniteBits(f);
+		return Float32IsNonFiniteBits(f) || (f == 0.0f && d != 0.0);
 	}
 	static inline float ApplyUnchecked(double d) noexcept
 	{
@@ -832,7 +832,7 @@ struct CastDoubleToRealOp {
 	}
 	[[noreturn]] static inline void ThrowOverflow()
 	{
-		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "type real out of range");
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of range for type real");
 	}
 };
 
@@ -1635,7 +1635,9 @@ ParseStringToFloat(const char *data, uint32_t len, bool to_real)
 
 	const size_t n = e - b;
 	const char *p = data + b;
-	if (EqualsIgnoreCaseAscii(p, n, "nan"))
+	if (EqualsIgnoreCaseAscii(p, n, "nan") ||
+		EqualsIgnoreCaseAscii(p, n, "+nan") ||
+		EqualsIgnoreCaseAscii(p, n, "-nan"))
 		return MakeDoubleFromBits(0x7FF8000000000000ULL);
 	if (EqualsIgnoreCaseAscii(p, n, "inf") || EqualsIgnoreCaseAscii(p, n, "+inf") ||
 		EqualsIgnoreCaseAscii(p, n, "infinity") || EqualsIgnoreCaseAscii(p, n, "+infinity"))
@@ -1646,23 +1648,26 @@ ParseStringToFloat(const char *data, uint32_t len, bool to_real)
 	std::string tmp(p, n);
 	errno = 0;
 	char *endptr = nullptr;
+	if (to_real)
+	{
+		const float val = std::strtof(tmp.c_str(), &endptr);
+		if (endptr == tmp.c_str() || *endptr != '\0')
+			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+								"invalid input syntax for type real: \"" + tmp + "\"");
+		if (errno == ERANGE && (val == 0.0f || std::isinf(val)))
+			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+								"\"" + tmp + "\" is out of range for type real");
+		return std::isnan(val) ? MakeDoubleFromBits(0x7FF8000000000000ULL)
+							   : static_cast<double>(val);
+	}
 	const double val = std::strtod(tmp.c_str(), &endptr);
 	if (endptr == tmp.c_str() || *endptr != '\0')
 		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
 							"invalid input syntax for type double precision: \"" + tmp + "\"");
-	if (errno == ERANGE && DoubleIsNonFiniteBits(val))
+	if (errno == ERANGE && (val == 0.0 || std::isinf(val)))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-							"\"" + tmp + "\" is out of range for double precision");
-	if (to_real)
-	{
-		const float f = static_cast<float>(val);
-		const double df = static_cast<double>(f);
-		if (!DoubleIsNonFiniteBits(val) && DoubleIsNonFiniteBits(df))
-			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-								"\"" + tmp + "\" is out of range for real");
-		return df;
-	}
-	return val;
+							"\"" + tmp + "\" is out of range for type double precision");
+	return std::isnan(val) ? MakeDoubleFromBits(0x7FF8000000000000ULL) : val;
 }
 
 void

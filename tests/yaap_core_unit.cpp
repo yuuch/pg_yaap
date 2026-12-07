@@ -1836,6 +1836,73 @@ TestPhase1BFlatStringWriterAndRealOverflow()
 		da[0] = 1.5; db[0] = 2.25;
 		ExprExecutor::Execute(ctx, batch, prog);
 		assert(!SlotIsNull(arena, 3, 0) && arena.TryFloat32Slot(3)[0] == 3.75f);
+
+		/* float8 -> real underflow throws NUMERIC_OUT_OF_RANGE, while 0.0 and -0.0 succeed. */
+		arena.SetDoubleConstant(4, 1e-50, false);
+		ExprProgram uflow_prog;
+		const uint16_t f_d2f = uflow_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastFloatToFloat, "cast", {LogicalType::Double()}, LogicalType::Real()));
+		std::vector<StepOperand> d2f_args{MakeStepOperand(4, LogicalType::Double())};
+		uflow_prog.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_d2f, {}, 0, 0, MakeStepOperand(5, LogicalType::Real()), 0, 0, 0}, &d2f_args);
+		uflow_prog.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+		uflow_prog.ResolveBindings();
+		bool threw_underflow = false;
+		try { ExprExecutor::Execute(ctx, batch, uflow_prog); }
+		catch (const CoreEvalError &e) { threw_underflow = (e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE); }
+		assert(threw_underflow);
+
+		arena.SetDoubleConstant(4, -0.0, false);
+		ExprExecutor::Execute(ctx, batch, uflow_prog);
+		assert(!arena.ConstantIsNull(5) && arena.ConstantFloat32(5) == 0.0f);
+
+		/* String -> float8 and String -> real underflow, overflow, subnormals, NaN/Inf. */
+		TestEvalBatchArena sarena;
+		sarena.phys_count = 1;
+		EvalBatch sbatch{1, false, nullptr, 0, &sarena};
+		ExprProgram sp8, sp4;
+		const uint16_t f_s2d = sp8.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToFloat, "float8", {LogicalType::Varchar()}, LogicalType::Double()));
+		const uint16_t f_s2r = sp4.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCastStrToFloat, "float4", {LogicalType::Varchar()}, LogicalType::Real()));
+		std::vector<StepOperand> sargs{MakeStepOperand(0, LogicalType::Varchar())};
+		sp8.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2d, {}, 0, 0, MakeStepOperand(1, LogicalType::Double()), 0, 0, 0}, &sargs);
+		sp8.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		sp8.ResolveBindings();
+		sp4.AppendStep(SerializedExprStep{StepKind::CALL_SCALAR, 0, f_s2r, {}, 0, 0, MakeStepOperand(2, LogicalType::Real()), 0, 0, 0}, &sargs);
+		sp4.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+		sp4.ResolveBindings();
+
+		auto expect_s2f_err = [&](ExprProgram &ep, const char *s, CoreErrorCode code) {
+			sarena.SetStringConstant(0, s, static_cast<uint32_t>(std::strlen(s)), false);
+			bool caught = false;
+			try { ExprExecutor::Execute(ctx, sbatch, ep); }
+			catch (const CoreEvalError &e) { caught = (e.code() == code); }
+			assert(caught);
+		};
+		expect_s2f_err(sp8, "1e-400", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp8, "1e400", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp4, "1e-46", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+		expect_s2f_err(sp4, "1e40", CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+
+		sarena.SetStringConstant(0, "1e-320", 6, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(sarena.ConstantDouble(1) > 0.0 && sarena.ConstantDouble(1) < 1e-319);
+
+		sarena.SetStringConstant(0, "1e-45", 5, false);
+		ExprExecutor::Execute(ctx, sbatch, sp4);
+		assert(sarena.ConstantFloat32(2) > 0.0f && sarena.ConstantFloat32(2) < 1e-44f);
+
+		sarena.SetStringConstant(0, "+nan", 4, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(std::isnan(sarena.ConstantDouble(1)));
+
+		sarena.SetStringConstant(0, "-NaN", 4, false);
+		ExprExecutor::Execute(ctx, sbatch, sp4);
+		assert(std::isnan(sarena.ConstantFloat32(2)));
+
+		sarena.SetStringConstant(0, "inf", 3, false);
+		ExprExecutor::Execute(ctx, sbatch, sp8);
+		assert(std::isinf(sarena.ConstantDouble(1)) && sarena.ConstantDouble(1) > 0.0);
 	}
 }
 

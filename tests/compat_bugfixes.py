@@ -1016,6 +1016,64 @@ INSERT INTO t_dt_cast VALUES
     )
 
 
+def test_bug17():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE t_flt_cast (id int, f8 float8, s_flt text);
+INSERT INTO t_flt_cast VALUES
+  (1, 0.0, '0.0'),
+  (2, -0.0, '-0.0'),
+  (3, 'NaN'::float8, '+nan'),
+  (4, 'Infinity'::float8, '-nan'),
+  (5, '-Infinity'::float8, '1e-45'),
+  (6, 1e-45, '1e-320'),
+  (7, 1e-50, '1e-400'),
+  (8, 1e50, '1e400'),
+  (9, 1e-320, '1e-46'),
+  (10, 1.5, '0x1p0');
+""")
+    assert_parity(
+        'bug17_valid_floats_and_subnormals_to_real_and_float8',
+        'SELECT id, f8::real, s_flt::float8 FROM t_flt_cast WHERE id IN (1, 2, 3, 4, 5, 6, 10) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'bug17_text_to_real_subnormal',
+        'SELECT id, s_flt::real FROM t_flt_cast WHERE id IN (1, 2, 3, 4, 5, 10) ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug17_float8_to_real_underflow',
+        'SELECT id, f8::real FROM t_flt_cast WHERE id = 7;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug17_float8_to_real_overflow',
+        'SELECT id, f8::real FROM t_flt_cast WHERE id = 8;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug17_text_to_float8_underflow',
+        'SELECT id, s_flt::float8 FROM t_flt_cast WHERE id = 7;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug17_text_to_float8_overflow',
+        'SELECT id, s_flt::float8 FROM t_flt_cast WHERE id = 8;',
+        'out of range',
+        expect_yaap=True,
+    )
+    assert_error(
+        'bug17_text_to_real_underflow',
+        'SELECT id, s_flt::real FROM t_flt_cast WHERE id = 9;',
+        'out of range',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1035,6 +1093,7 @@ def main():
         test_bug14()
         test_bug15()
         test_bug16()
+        test_bug17()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
