@@ -22,6 +22,44 @@ MapPGJoinType(::JoinType join_type)
 	}
 }
 
+void
+CollectRtIndexesInFromNode(::Node *pg_node, std::set<int> &out)
+{
+	if (pg_node == nullptr)
+		return;
+	if (IsA(pg_node, RangeTblRef))
+	{
+		out.insert(reinterpret_cast<const RangeTblRef *>(pg_node)->rtindex);
+		return;
+	}
+	if (IsA(pg_node, FromExpr))
+	{
+		const auto *fexpr = reinterpret_cast<const FromExpr *>(pg_node);
+		ListCell *lc;
+		foreach(lc, fexpr->fromlist)
+			CollectRtIndexesInFromNode(static_cast<::Node *>(lfirst(lc)), out);
+		return;
+	}
+	if (IsA(pg_node, JoinExpr))
+	{
+		const auto *jexpr = reinterpret_cast<const JoinExpr *>(pg_node);
+		CollectRtIndexesInFromNode(jexpr->larg, out);
+		CollectRtIndexesInFromNode(jexpr->rarg, out);
+		return;
+	}
+}
+
+void
+MarkOuterJoinNullableRtes(const ::JoinExpr *jexpr, std::set<int> &nullable_rtis)
+{
+	if (jexpr == nullptr)
+		return;
+	if (jexpr->jointype == ::JOIN_LEFT || jexpr->jointype == ::JOIN_FULL)
+		CollectRtIndexesInFromNode(jexpr->rarg, nullable_rtis);
+	if (jexpr->jointype == ::JOIN_RIGHT || jexpr->jointype == ::JOIN_FULL)
+		CollectRtIndexesInFromNode(jexpr->larg, nullable_rtis);
+}
+
 struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
@@ -3125,6 +3163,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				if (!is_const_true)
 					join_op->conditions.push_back(std::move(join_cond));
 			}
+			MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
 			return join_op;
 		}
 
@@ -3143,6 +3182,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				throw yaap::UnsupportedQueryException("Failed to bind JoinExpr quals");
 			join_op->conditions.push_back(std::move(join_cond));
 		}
+		MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
 		return join_op;
 	}
 
@@ -4018,6 +4058,7 @@ QueryBinder::BindQuery(::Query *pg_query)
 
 	rtable_ = pg_query->rtable;
 	rteperminfos_ = pg_query->rteperminfos;
+	nullable_rtis_.clear();
 	std::vector<::CommonTableExpr *> current_cte_scope;
 	ListCell *cte_lc;
 	foreach(cte_lc, pg_query->cteList)

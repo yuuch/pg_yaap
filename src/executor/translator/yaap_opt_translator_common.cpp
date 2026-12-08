@@ -3,6 +3,11 @@
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "expression/expr_compiler.hpp"
+
+extern "C" {
+#include "utils/errcodes.h"
+}
 
 #include <cerrno>
 #include <cctype>
@@ -728,18 +733,100 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 }
 
 static bool
-IsNullLimitConstant(const Expression *expr)
+TryResolveLimitRuntimeSpec(const Expression *expr,
+						   bool is_offset,
+						   bool &out_is_null,
+						   uint64_t &out_val)
 {
 	if (expr == nullptr)
+	{
+		out_is_null = true;
+		out_val = 0;
 		return true;
+	}
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
-		return static_cast<const BoundConstantExpression *>(expr)->IsNull();
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		if (c->IsNull())
+		{
+			out_is_null = true;
+			out_val = 0;
+			return true;
+		}
+		if (c->val.HasInt64())
+		{
+			const int64_t val = c->val.GetInt64();
+			if (val < 0)
+				return false;
+			out_is_null = false;
+			out_val = static_cast<uint64_t>(val);
+			return true;
+		}
+		if (TryParseUInt64(c->Text(), out_val))
+		{
+			out_is_null = false;
+			return true;
+		}
+		return false;
+	}
+	if (expr->type == ExpressionType::BOUND_PARAM)
+	{
+		yaap::core::Value rv;
+		if (!yaap::core::TryResolveRuntimeValue(*expr, rv))
+			return false;
+		if (rv.IsNull())
+		{
+			out_is_null = true;
+			out_val = 0;
+			return true;
+		}
+		int64_t sval = 0;
+		bool have_sval = false;
+		if (rv.HasInt64())
+		{
+			sval = rv.GetInt64();
+			have_sval = true;
+		}
+		else if (!rv.Text().empty())
+		{
+			const char *ptr = rv.Text().c_str();
+			char *end = nullptr;
+			errno = 0;
+			long long parsed = std::strtoll(ptr, &end, 10);
+			if (errno == 0 && end != ptr)
+			{
+				while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+					++end;
+				if (*end == '\0')
+				{
+					sval = static_cast<int64_t>(parsed);
+					have_sval = true;
+				}
+			}
+		}
+		if (!have_sval)
+			return false;
+		if (sval < 0)
+		{
+			if (is_offset)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE),
+						 errmsg("OFFSET must not be negative")));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
+						 errmsg("LIMIT must not be negative")));
+		}
+		out_is_null = false;
+		out_val = static_cast<uint64_t>(sval);
+		return true;
+	}
 	if (expr->type == ExpressionType::BOUND_CAST)
 	{
 		const auto *cast = static_cast<const BoundCastExpression *>(expr);
 		if (cast->child != nullptr &&
 			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
-			return IsNullLimitConstant(cast->child.get());
+			return TryResolveLimitRuntimeSpec(cast->child.get(), is_offset, out_is_null, out_val);
 		return false;
 	}
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
@@ -749,7 +836,7 @@ IsNullLimitConstant(const Expression *expr)
 			(IsLimitCoercionFunction(func.function_name) ||
 			 (func.function_name == "cast" &&
 			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return IsNullLimitConstant(func.children[0].get());
+			return TryResolveLimitRuntimeSpec(func.children[0].get(), is_offset, out_is_null, out_val);
 	}
 	return false;
 }
@@ -757,15 +844,16 @@ IsNullLimitConstant(const Expression *expr)
 bool
 TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count)
 {
-	if (IsNullLimitConstant(expr))
+	bool is_null = false;
+	uint64_t val = 0;
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/false, is_null, val))
+		return false;
+	if (is_null)
 	{
 		out_has_limit = false;
 		out_count = 0;
 		return true;
 	}
-	uint64_t val = 0;
-	if (!TryParseLimitExpression(expr, val))
-		return false;
 	out_has_limit = true;
 	out_count = val;
 	return true;
@@ -774,12 +862,12 @@ TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &ou
 bool
 TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset)
 {
-	if (IsNullLimitConstant(expr))
-	{
-		out_offset = 0;
-		return true;
-	}
-	return TryParseLimitExpression(expr, out_offset);
+	bool is_null = false;
+	uint64_t val = 0;
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/true, is_null, val))
+		return false;
+	out_offset = is_null ? 0 : val;
+	return true;
 }
 
 std::vector<bool>

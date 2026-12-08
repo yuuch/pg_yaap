@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 extern "C" {
 #include "postgres.h"
 #include "access/heapam.h"

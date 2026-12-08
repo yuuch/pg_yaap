@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,6 +57,7 @@ public:
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
 	bool UsesTempTable() const noexcept { return *uses_temp_table_; }
+	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
 
 private:
 	void RecordReferencedRelid(uint32_t relid);
@@ -110,6 +112,7 @@ private:
 	std::vector<::Node *> case_test_arg_stack_;
 	size_t next_table_index_ = 0;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
+	std::set<int> nullable_rtis_;
 	std::vector<uint32_t> owned_referenced_relids_;
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
 	bool owned_uses_temp_table_ = false;

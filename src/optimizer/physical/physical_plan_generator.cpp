@@ -2,6 +2,7 @@
 
 #include "functions/aggregate_function.hpp"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 #include <sstream>

@@ -43,6 +43,66 @@ SchemaLogicalType(const ColumnSchema &col)
 namespace {
 
 bool
+TryExtractFloat64FromValue(const yaap::core::Value &val, bool &out_is_null, double &out_val)
+{
+	if (val.IsNull())
+	{
+		out_is_null = true;
+		out_val = 0.0;
+		return true;
+	}
+	out_is_null = false;
+	if (val.HasFloat64())
+	{
+		out_val = val.GetFloat64();
+		return true;
+	}
+	if (val.HasInt128())
+	{
+		const auto w = val.GetInt128();
+		if (val.type().id == LogicalTypeId::DECIMAL)
+		{
+			if (yaap::core::IsDecimalSpecial(w))
+			{
+				const auto sp = yaap::core::DecimalClassify(w);
+				out_val = (sp == yaap::core::DecimalSpecial::kNaN)
+					? std::numeric_limits<double>::quiet_NaN()
+					: (sp == yaap::core::DecimalSpecial::kPosInf
+						   ? std::numeric_limits<double>::infinity()
+						   : -std::numeric_limits<double>::infinity());
+				return true;
+			}
+			out_val = static_cast<double>(w) / std::pow(10.0, val.type().scale);
+			return true;
+		}
+		out_val = static_cast<double>(w);
+		return true;
+	}
+	if (val.HasInt64())
+	{
+		const int64_t iv = val.GetInt64();
+		if (val.type().id == LogicalTypeId::DECIMAL)
+		{
+			if (yaap::core::IsDecimalSpecial(iv))
+			{
+				const auto sp = yaap::core::DecimalClassify(iv);
+				out_val = (sp == yaap::core::DecimalSpecial::kNaN)
+					? std::numeric_limits<double>::quiet_NaN()
+					: (sp == yaap::core::DecimalSpecial::kPosInf
+						   ? std::numeric_limits<double>::infinity()
+						   : -std::numeric_limits<double>::infinity());
+				return true;
+			}
+			out_val = static_cast<double>(iv) / std::pow(10.0, val.type().scale);
+			return true;
+		}
+		out_val = static_cast<double>(iv);
+		return true;
+	}
+	return false;
+}
+
+bool
 TryExtractConstFloat64(const Expression *e, bool &out_is_null, double &out_val)
 {
 	if (e == nullptr)
@@ -50,61 +110,14 @@ TryExtractConstFloat64(const Expression *e, bool &out_is_null, double &out_val)
 	if (e->type == ExpressionType::BOUND_CONSTANT)
 	{
 		const auto *dc = static_cast<const BoundConstantExpression *>(e);
-		if (dc->val.IsNull())
-		{
-			out_is_null = true;
-			out_val = 0.0;
-			return true;
-		}
-		out_is_null = false;
-		if (dc->val.HasFloat64())
-		{
-			out_val = dc->val.GetFloat64();
-			return true;
-		}
-		if (dc->val.HasInt128())
-		{
-			const auto w = dc->val.GetInt128();
-			if (dc->val.type().id == LogicalTypeId::DECIMAL)
-			{
-				if (yaap::core::IsDecimalSpecial(w))
-				{
-					const auto sp = yaap::core::DecimalClassify(w);
-					out_val = (sp == yaap::core::DecimalSpecial::kNaN)
-						? std::numeric_limits<double>::quiet_NaN()
-						: (sp == yaap::core::DecimalSpecial::kPosInf
-							   ? std::numeric_limits<double>::infinity()
-							   : -std::numeric_limits<double>::infinity());
-					return true;
-				}
-				out_val = static_cast<double>(w) / std::pow(10.0, dc->val.type().scale);
-				return true;
-			}
-			out_val = static_cast<double>(w);
-			return true;
-		}
-		if (dc->val.HasInt64())
-		{
-			const int64_t iv = dc->val.GetInt64();
-			if (dc->val.type().id == LogicalTypeId::DECIMAL)
-			{
-				if (yaap::core::IsDecimalSpecial(iv))
-				{
-					const auto sp = yaap::core::DecimalClassify(iv);
-					out_val = (sp == yaap::core::DecimalSpecial::kNaN)
-						? std::numeric_limits<double>::quiet_NaN()
-						: (sp == yaap::core::DecimalSpecial::kPosInf
-							   ? std::numeric_limits<double>::infinity()
-							   : -std::numeric_limits<double>::infinity());
-					return true;
-				}
-				out_val = static_cast<double>(iv) / std::pow(10.0, dc->val.type().scale);
-				return true;
-			}
-			out_val = static_cast<double>(iv);
-			return true;
-		}
-		return false;
+		return TryExtractFloat64FromValue(dc->val, out_is_null, out_val);
+	}
+	if (e->type == ExpressionType::BOUND_PARAM || e->type == ExpressionType::BOUND_SQL_VALUE)
+	{
+		yaap::core::Value rv;
+		if (!yaap::core::TryResolveRuntimeValue(*e, rv))
+			return false;
+		return TryExtractFloat64FromValue(rv, out_is_null, out_val);
 	}
 	if (e->type == ExpressionType::BOUND_CAST)
 	{

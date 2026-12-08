@@ -158,6 +158,8 @@ public:
 
 	std::unique_ptr<OperatorState>     GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType                 Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	dsa_pointer                        layout_dp() const { return layout_dp_; }
 	const PgVector<uint16_t>          &group_keys() const { return group_keys_; }
@@ -202,6 +204,8 @@ protected:
 	uint32_t PerfectHashCapacityFromDescriptor() const;
 
 private:
+	void ReleaseHashAggSharedResources(ExecCtx &ctx);
+
 	dsa_pointer              layout_dp_;
 	PgVector<uint16_t>       group_keys_;
 	PgVector<AggFuncDesc>    agg_funcs_;

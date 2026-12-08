@@ -1,6 +1,10 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
 #include "postgres/binding/partition_pruner.hpp"
 
+extern "C" {
+#include "storage/lmgr.h"
+}
+
 namespace pg_yaap::optimizer_translator_detail {
 
 static bool
@@ -640,7 +644,10 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 			for (uint32_t i = 0; i < n_partitions; ++i)
 			{
 				const yaap::PartitionLeafSpec &leaf = pruned_parts[i];
-				descs[i].relid = static_cast<Oid>(leaf.relid);
+				const Oid leaf_relid = static_cast<Oid>(leaf.relid);
+				/* Acquire leaf AccessShareLock in leader before EnterParallelMode(). */
+				LockRelationOid(leaf_relid, AccessShareLock);
+				descs[i].relid = leaf_relid;
 				descs[i].n_attno_map = static_cast<uint16_t>(leaf.parent_to_leaf_attno.size());
 				if (descs[i].n_attno_map > 0)
 				{

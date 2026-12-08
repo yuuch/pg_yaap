@@ -14,7 +14,9 @@ extern "C" {
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <set>
 #include <string>
 #include <utility>
@@ -246,11 +248,44 @@ IsNullLimitConstant(const yaap::Expression *expr)
 }
 
 bool
+IsLimitRuntimeParam(const yaap::Expression *expr)
+{
+	if (expr == nullptr)
+		return false;
+	if (expr->type == yaap::ExpressionType::BOUND_PARAM)
+		return expr->return_type.IsNumericOrInt() || expr->return_type.IsFloatingPoint();
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+		if (cast.child != nullptr &&
+			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			return IsLimitRuntimeParam(cast.child.get());
+		return false;
+	}
+	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunctionName(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return IsLimitRuntimeParam(func.children[0].get());
+	}
+	return false;
+}
+
+bool
 TryParseLimitCountSpec(const yaap::Expression *expr, bool &out_has_limit, uint64_t &out)
 {
 	if (IsNullLimitConstant(expr))
 	{
 		out_has_limit = false;
+		out = 0;
+		return true;
+	}
+	if (IsLimitRuntimeParam(expr))
+	{
+		out_has_limit = true;
 		out = 0;
 		return true;
 	}
@@ -264,6 +299,11 @@ bool
 TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
 {
 	if (IsNullLimitConstant(expr))
+	{
+		out = 0;
+		return true;
+	}
+	if (IsLimitRuntimeParam(expr))
 	{
 		out = 0;
 		return true;

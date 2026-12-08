@@ -120,7 +120,37 @@ void AddBindingsForTables(const std::set<BindingKey> &required,
     }
 }
 
-void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &required, bool all_outputs_required) {
+bool SubtreeHasExternalDelimGet(const LogicalOperator *op, const std::set<size_t> &local_left_tables) {
+    if (!op) {
+        return false;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) {
+        const auto *dg = static_cast<const LogicalDelimGet *>(op);
+        if (dg->outer_bindings.empty()) {
+            return true;
+        }
+        for (const auto &b : dg->outer_bindings) {
+            if (local_left_tables.find(b.table_index.index) == local_left_tables.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (const auto &ch : op->children) {
+        if (SubtreeHasExternalDelimGet(ch.get(), local_left_tables)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
+                          const std::set<BindingKey> &required,
+                          bool all_outputs_required) {
+    if (!op_ptr) {
+        return;
+    }
+    LogicalOperator &op = *op_ptr;
     switch (op.type) {
         case LogicalOperatorType::LOGICAL_GET: {
             auto &get = static_cast<LogicalGet &>(op);
@@ -187,7 +217,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             std::set<BindingKey> child_required = required;
             auto &filter = static_cast<LogicalFilter &>(op);
             CollectExpressionListBindings(filter.expressions, child_required);
-            PruneRequiredColumns(*op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
             return;
         }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
@@ -200,9 +230,14 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
                 ColumnBinding output_binding{projection.table_index, ProjectionIndex{idx}};
                 if (all_outputs_required || ContainsBinding(required, output_binding)) {
                     CollectExpressionBindings(projection.expressions[idx].get(), child_required);
+                } else if (projection.expressions[idx] &&
+                           projection.expressions[idx]->type != ExpressionType::BOUND_CONSTANT &&
+                           projection.expressions[idx]->return_type.IsValid()) {
+                    projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
+                        core::Value::Null(projection.expressions[idx]->return_type));
                 }
             }
-            PruneRequiredColumns(*op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -215,12 +250,9 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
                 CollectExpressionBindings(aggregate.groups[idx].get(), child_required);
             }
             for (size_t idx = 0; idx < aggregate.expressions.size(); ++idx) {
-                ColumnBinding output_binding{aggregate.aggregate_index, ProjectionIndex{idx}};
-                if (all_outputs_required || ContainsBinding(required, output_binding)) {
-                    CollectExpressionBindings(aggregate.expressions[idx].get(), child_required);
-                }
+                CollectExpressionBindings(aggregate.expressions[idx].get(), child_required);
             }
-            PruneRequiredColumns(*op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -237,13 +269,27 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             const std::set<size_t> right_tables = OutputTablesOf(op.children[1].get());
 
             if (all_outputs_required) {
-                PruneRequiredColumns(*op.children[0], left_required, true);
-                PruneRequiredColumns(*op.children[1], right_required, true);
+                PruneRequiredColumns(op.children[0], left_required, true);
+                PruneRequiredColumns(op.children[1], right_required, true);
                 return;
             }
 
             AddBindingsForTables(required, left_tables, left_required);
             AddBindingsForTables(required, right_tables, right_required);
+
+            if (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                auto &join = static_cast<LogicalComparisonJoin &>(op);
+                if (join.join_type == JOIN_SINGLE && !join.has_mark_index && right_required.empty()) {
+                    const bool is_delim = (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+                    const std::set<size_t> owned_outer = is_delim ? left_tables : std::set<size_t>{};
+                    if (!SubtreeHasExternalDelimGet(op.children[1].get(), owned_outer)) {
+                        auto kept_left = std::move(op.children[0]);
+                        op_ptr = std::move(kept_left);
+                        PruneRequiredColumns(op_ptr, left_required, false);
+                        return;
+                    }
+                }
+            }
 
             if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
                 op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
@@ -261,8 +307,8 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
                 }
             }
 
-            PruneRequiredColumns(*op.children[0], left_required, false);
-            PruneRequiredColumns(*op.children[1], right_required, false);
+            PruneRequiredColumns(op.children[0], left_required, false);
+            PruneRequiredColumns(op.children[1], right_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
@@ -272,7 +318,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             std::set<BindingKey> child_required = required;
             auto &order = static_cast<LogicalOrder &>(op);
             CollectOrderBindings(order.orders, child_required);
-            PruneRequiredColumns(*op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
             return;
         }
         case LogicalOperatorType::LOGICAL_DISTINCT: {
@@ -282,7 +328,8 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             std::set<BindingKey> child_required = required;
             auto &distinct = static_cast<LogicalDistinct &>(op);
             CollectExpressionListBindings(distinct.expressions, child_required);
-            PruneRequiredColumns(*op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required,
+                                 all_outputs_required || distinct.expressions.empty());
             return;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -299,7 +346,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
                 CollectExpressionListBindings(wexpr.args, child_required);
                 CollectExpressionBindings(wexpr.filter_expr.get(), child_required);
             }
-            PruneRequiredColumns(*op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -310,7 +357,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             auto &limit = static_cast<LogicalLimit &>(op);
             CollectExpressionBindings(limit.limit_count.get(), child_required);
             CollectExpressionBindings(limit.limit_offset.get(), child_required);
-            PruneRequiredColumns(*op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
             return;
         }
         case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
@@ -320,13 +367,13 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
             std::set<BindingKey> child_required = required;
             auto &expand = static_cast<LogicalExpandRows &>(op);
             CollectExpressionBindings(expand.repeat_count.get(), child_required);
-            PruneRequiredColumns(*op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_SET_OPERATION: {
             for (auto &child : op.children) {
                 if (child) {
-                    PruneRequiredColumns(*child, {}, true);
+                    PruneRequiredColumns(child, {}, true);
                 }
             }
             return;
@@ -336,7 +383,7 @@ void PruneRequiredColumns(LogicalOperator &op, const std::set<BindingKey> &requi
         default: {
             for (auto &child : op.children) {
                 if (child) {
-                    PruneRequiredColumns(*child, {}, true);
+                    PruneRequiredColumns(child, {}, true);
                 }
             }
             return;
@@ -354,7 +401,7 @@ std::unique_ptr<LogicalOperator> RemoveUnusedColumns::Optimize(std::unique_ptr<L
     if (!plan) {
         return nullptr;
     }
-    PruneRequiredColumns(*plan, {}, true);
+    PruneRequiredColumns(plan, {}, true);
 	return plan;
 }
 

@@ -728,10 +728,9 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 	 * when the query has no aggregate function.  PostgreSQL never looks at the
 	 * table for it: the HAVING is a one-time filter over a single dummy row, so
 	 * the WHERE clause is not evaluated either (SELECT 1 FROM t WHERE 1/a = 1
-	 * HAVING true returns one row).  pg_yaap has no such dummy input: binding
-	 * the shape as an aggregate over the scan would evaluate the WHERE (and
-	 * raise where PostgreSQL does not), and dropping the aggregate node applied
-	 * the HAVING once per input row.  It stays on PostgreSQL.
+	 * HAVING true returns one row; see create_degenerate_grouping_paths in
+	 * PG planner.c).  Bind this shape directly over LogicalDummyScan and let
+	 * BindHaving attach the post-group filter.
 	 */
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
 	{

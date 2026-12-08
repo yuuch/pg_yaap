@@ -24,6 +24,7 @@ extern "C" {
 #include "expression/expr_executor.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 

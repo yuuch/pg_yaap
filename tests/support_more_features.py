@@ -12,8 +12,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/sloud_ws/pg_install/bin/psql')
-LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'tmp/build-icu/pg_yaap.dylib')).resolve()
+PSQL = os.environ.get('PSQL', 'psql')
+LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55433')
 PGUSER = os.environ.get('PGUSER', 'postgres')
@@ -327,7 +327,8 @@ INSERT INTO t4_big_r_dup VALUES (12345, 999);
     # Spilled JOIN_SINGLE under tight memory_limit
     mem_extra = "SET pg_yaap.memory_limit = '64MB'; SET pg_yaap.hash_join_partition_probe = on;"
     assert_parity('item04_spilled_single_join_valid', 'SELECT count(*), sum(v) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', expect_yaap=True, extra_setup=mem_extra)
-    assert_error('item04_spilled_single_join_dup_error', 'SELECT count(*) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', 'more than one row', expect_yaap=True, extra_setup=mem_extra)
+    assert_error('item04_spilled_single_join_dup_error', 'SELECT count(*), sum(v) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', 'more than one row', expect_yaap=True, extra_setup=mem_extra)
+    assert_parity('item04_spilled_single_join_unused_pruned', 'SELECT count(*) FROM (SELECT l.id, (SELECT r.v FROM t4_big_r_dup r WHERE r.k = l.k) AS v FROM t4_big_l l) s;', expect_yaap=True, extra_setup=mem_extra)
 
 
 def test_item05():
@@ -1197,14 +1198,14 @@ def test_item11():
             raise AssertionError(f'item11_numeric_{mode} routing expected yaap={want_yaap}, got:\n{exp_num}')
     print('[PASS] item11_unconstrained_numeric_custom_vs_generic', flush=True)
 
-    # 3. LIMIT $1 OFFSET $2: YAAP in force_custom_plan (incl 0/NULL), clean fallback in force_generic_plan
+    # 3. LIMIT $1 OFFSET $2: YAAP in both force_custom_plan and force_generic_plan (incl 0/NULL/negative errors)
     lim_prep = 'PREPARE p_item11_lim(int, int) AS SELECT id, val FROM t_base ORDER BY id LIMIT $1 OFFSET $2;\n'
     lim_exec = (
         'EXECUTE p_item11_lim(0, 0);\n'
         'EXECUTE p_item11_lim(NULL, 2);\n'
         'EXECUTE p_item11_lim(3, 1);\n'
     )
-    for mode, want_yaap in (('force_custom_plan', True), ('force_generic_plan', False)):
+    for mode, want_yaap in (('force_custom_plan', True), ('force_generic_plan', True)):
         pg_lim = checked_sql(
             setup_prefix(workers=1, enabled=False) + f'SET plan_cache_mode = {mode};\n'
             + lim_prep + lim_exec + 'DEALLOCATE p_item11_lim;\n'
@@ -1221,6 +1222,15 @@ def test_item11():
         )
         if ('Planner: YAAP optimizer' in exp_lim) != want_yaap:
             raise AssertionError(f'item11_limit_{mode} routing unexpected:\n{exp_lim}')
+        for bad_args, err_needle in ((('-1, 0'), 'LIMIT must not be negative'), (('2, -1'), 'OFFSET must not be negative')):
+            res_err = run_sql(
+                setup_prefix(workers=4, enabled=True) + f'SET plan_cache_mode = {mode};\n'
+                + lim_prep + f'EXECUTE p_item11_lim({bad_args});\n'
+            )
+            if res_err.returncode == 0 or err_needle.lower() not in res_err.stderr.lower():
+                raise AssertionError(
+                    f'item11_limit_{mode}_neg ({bad_args}) expected "{err_needle}", got rc={res_err.returncode}: {res_err.stderr}'
+                )
     print('[PASS] item11_limit_offset_custom_vs_generic', flush=True)
 
     # 4. Mixed params + SQLValueFunction + MinMaxExpr + correlated subquery
@@ -4151,6 +4161,248 @@ SELECT sum(n), count(*) FROM ok;
     print('  [PASS] test_item18_wave2 (WITH RECURSIVE CTEs)')
 
 
+def test_pr38_review_regressions():
+    print('\n--- PR #38 Review Regressions (P0-1, P0-2, P0-3, P1-1, P1-2) ---', flush=True)
+
+    # P0-1: PG 18 VIRTUAL generated columns under outer joins
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+    CREATE TABLE t_p01_outer (id int);
+    CREATE TABLE t_p01_virt (
+        id int,
+        a  int,
+        v  int GENERATED ALWAYS AS (COALESCE(a, 0) + 10) VIRTUAL
+    );
+    INSERT INTO t_p01_outer VALUES (1), (2);
+    INSERT INTO t_p01_virt (id, a) VALUES (2, 5);
+    """)
+    assert_parity(
+        'pr38_p01_virtual_left_join',
+        'SELECT o.id, r.v FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'pr38_p01_virtual_right_join',
+        'SELECT o.id, r.v FROM t_p01_virt r RIGHT JOIN t_p01_outer o ON o.id = r.id ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'pr38_p01_virtual_full_join',
+        'SELECT o.id, r.v FROM t_p01_outer o FULL JOIN t_p01_virt r ON o.id = r.id ORDER BY COALESCE(o.id, r.id);',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'pr38_p01_virtual_corr_subquery',
+        'SELECT o.id, (SELECT r.v + 1) AS pv FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'pr38_p01_virtual_lateral_ref',
+        'SELECT o.id, lat.x FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id LEFT JOIN LATERAL (SELECT r.v AS x) lat ON true ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'pr38_p01_virtual_on_clause_stays_yaap',
+        'SELECT o.id, r.id AS rid FROM t_p01_outer o LEFT JOIN t_p01_virt r ON o.id = r.id AND r.v = 15 ORDER BY o.id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_p01_virtual_subquery_stays_yaap',
+        'SELECT o.id, s.v FROM t_p01_outer o LEFT JOIN (SELECT id, v FROM t_p01_virt) s ON o.id = s.id ORDER BY o.id;',
+        expect_yaap=True,
+    )
+
+    # P0-2: PhysicalExpandRows with constant projection + filtered SelectionVector
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+    CREATE TABLE t_p02_s1 (a int, flag boolean);
+    CREATE TABLE t_p02_s2 (a int, flag boolean);
+    INSERT INTO t_p02_s1 VALUES (1, true), (1, true), (1, false), (2, true), (2, true), (3, true);
+    INSERT INTO t_p02_s2 VALUES (1, true), (2, true), (2, true), (2, false), (4, true);
+    """)
+    assert_parity(
+        'pr38_p02_intersect_all_const_and_filter',
+        "(SELECT 'const_tag'::text AS tag, 7 AS k, NULL::text AS n, a FROM t_p02_s1 WHERE flag) "
+        "INTERSECT ALL "
+        "(SELECT 'const_tag'::text, 7, NULL::text, a FROM t_p02_s2 WHERE flag) "
+        "ORDER BY a;",
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'pr38_p02_except_all_const_and_filter',
+        "(SELECT 'const_tag'::text AS tag, 7 AS k, NULL::text AS n, a FROM t_p02_s1 WHERE flag) "
+        "EXCEPT ALL "
+        "(SELECT 'const_tag'::text, 7, NULL::text, a FROM t_p02_s2 WHERE flag) "
+        "ORDER BY a;",
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+
+    # P0-3: Chained LATERAL / multi-level correlated subquery reading prior ungrouped COUNT(*) / COALESCE(SUM)
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+    CREATE TABLE t_p03_t1 (x int);
+    CREATE TABLE t_p03_t2 (x int, v int);
+    CREATE TABLE t_p03_t3 (cnt bigint, label text);
+    INSERT INTO t_p03_t1 VALUES (42), (99);
+    INSERT INTO t_p03_t2 VALUES (99, 10), (99, 10);
+    INSERT INTO t_p03_t3 VALUES (0, 'matched_zero'), (2, 'matched_two'), (10, 'matched_ten'), (20, 'matched_twenty');
+    """)
+    assert_parity(
+        'pr38_p03_chained_lateral_count_eq',
+        """
+        SELECT t1.x, s1.c, s2.label
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        LEFT JOIN LATERAL (SELECT label FROM t_p03_t3 t3 WHERE t3.cnt = s1.c ORDER BY label LIMIT 1) s2 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_p03_chained_lateral_non_equi_and_expr',
+        """
+        SELECT t1.x, s1.c, s2.val
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        LEFT JOIN LATERAL (SELECT s1.c + 100 AS val FROM t_p03_t3 t3 WHERE t3.cnt <= s1.c ORDER BY t3.cnt LIMIT 1) s2 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_p03_chained_lateral_nested_dep_count',
+        """
+        SELECT t1.x, s1.c, s2.label
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        LEFT JOIN LATERAL (
+            SELECT t3.label FROM t_p03_t3 t3
+            WHERE EXISTS (SELECT 1 FROM t_p03_t3 t3b WHERE t3b.cnt = t3.cnt AND t3b.cnt = s1.c)
+        ) s2 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_p03_chained_lateral_nested_dep_coalesce_sum',
+        """
+        SELECT t1.x, s1.c, s2.label
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT COALESCE(sum(v), 10) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        LEFT JOIN LATERAL (
+            SELECT t3.label FROM t_p03_t3 t3
+            WHERE EXISTS (SELECT 1 FROM t_p03_t3 t3b WHERE t3b.cnt = t3.cnt AND t3b.cnt = s1.c)
+        ) s2 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+
+    # P1-1: LIST_AGG AggListBlock early-stop cleanup, tight memory_limit spill/OOM handling, and recursive CTE
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+    CREATE TABLE t_p11_list (id int, grp int, txt text);
+    INSERT INTO t_p11_list
+    SELECT g, g % 16, repeat('x', 2000) || '_' || g
+    FROM generate_series(1, 3200) g;
+    """)
+    assert_parity(
+        'pr38_p11_list_agg_early_limit_release',
+        """
+        SELECT grp, LENGTH(STRING_AGG(txt, ',' ORDER BY id)) AS sa_len, CARDINALITY(ARRAY_AGG(id ORDER BY id)) AS aa_n
+        FROM t_p11_list
+        GROUP BY grp
+        ORDER BY grp
+        LIMIT 1;
+        """,
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'pr38_p11_list_agg_tight_memory_64mb',
+        """
+        SELECT grp, LENGTH(STRING_AGG(txt, ',' ORDER BY id)) AS sa_len, CARDINALITY(ARRAY_AGG(id ORDER BY id)) AS aa_n
+        FROM t_p11_list
+        GROUP BY grp
+        ORDER BY grp;
+        """,
+        expect_yaap=True,
+        extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
+        workers_list=(1, 4),
+    )
+    res_recov = subprocess.run(
+        [
+            PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE,
+            '-qAtF', '\t', '-R', '\x1e', '-P', 'null=<<NULL>>', '-P', 'pager=off',
+        ],
+        input=(
+            setup_prefix(workers=4, enabled=True, extra="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n")
+            + "SELECT STRING_AGG(repeat(txt, 16), ',') FROM t_p11_list;\n"
+            + "SET pg_yaap.memory_limit = '256MB';\n"
+            + "SELECT count(*) FROM t_p11_list;\n"
+        ),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if res_recov.returncode != 0 or 'shared buffer limit exceeded' not in res_recov.stderr.lower() or '3200' not in res_recov.stdout:
+        raise AssertionError(
+            f'pr38_p11_list_agg_oom_recovery unexpected:\nrc={res_recov.returncode}\nstdout={res_recov.stdout}\nstderr={res_recov.stderr}'
+        )
+    print('[PASS] pr38_p11_list_agg_oom_recovery', flush=True)
+    assert_parity(
+        'pr38_p11_list_agg_recursive_cte',
+        """
+        WITH RECURSIVE r(n) AS (
+            SELECT 1
+            UNION ALL
+            SELECT n + 1 FROM r WHERE n < 4
+        )
+        SELECT STRING_AGG(n::text, ',' ORDER BY n), ARRAY_AGG(n ORDER BY n DESC) FROM r;
+        """,
+        expect_yaap=True,
+    )
+
+    # P1-2: PERCENTILE_CONT / PERCENTILE_DISC($1) validation on empty table in Generic Plan
+    checked_sql(f"""
+    SET search_path TO {SCHEMA}, public;
+    CREATE TABLE t_p12_empty (x float8);
+    """)
+    for fn_name in ('percentile_cont', 'percentile_disc'):
+        prep = f'PREPARE p_p12(float8) AS SELECT {fn_name}($1) WITHIN GROUP (ORDER BY x) FROM t_p12_empty;\n'
+        for bad_val in ('1.5', '-0.1', "'NaN'::float8"):
+            for workers in (1, 4):
+                res = run_sql(
+                    setup_prefix(workers=workers, enabled=True, extra='SET plan_cache_mode = force_generic_plan;\n')
+                    + prep
+                    + f'EXECUTE p_p12({bad_val});\n'
+                )
+                if res.returncode == 0 or 'between 0 and 1' not in res.stderr.lower():
+                    raise AssertionError(
+                        f'pr38_p12_{fn_name}_empty_bad ({bad_val}, w={workers}) expected "between 0 and 1", got rc={res.returncode}: {res.stderr}'
+                    )
+        pg_ok = checked_sql(
+            setup_prefix(workers=1, enabled=False, extra='SET plan_cache_mode = force_generic_plan;\n')
+            + prep + 'EXECUTE p_p12(NULL);\nEXECUTE p_p12(0.5);\nDEALLOCATE p_p12;\n'
+        )
+        yaap_exp = checked_sql(
+            setup_prefix(workers=4, enabled=True, extra='SET plan_cache_mode = force_generic_plan;\n')
+            + prep
+            + 'EXPLAIN (COSTS OFF) EXECUTE p_p12(0.5);\nDEALLOCATE p_p12;\n'
+        )
+        yaap_ok = checked_sql(
+            setup_prefix(workers=4, enabled=True, extra='SET plan_cache_mode = force_generic_plan;\n')
+            + prep + 'EXECUTE p_p12(NULL);\nEXECUTE p_p12(0.5);\nDEALLOCATE p_p12;\n'
+        )
+        if 'Planner: YAAP optimizer' not in yaap_exp or yaap_ok != pg_ok:
+            raise AssertionError(
+                f'pr38_p12_{fn_name}_empty_valid unexpected:\nexp={yaap_exp!r}\npg={pg_ok!r}\nyaap={yaap_ok!r}'
+            )
+    print('[PASS] pr38_p12_percentile_empty_generic_plan', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -4173,6 +4425,7 @@ def main():
         test_item17()
         test_item18_wave1()
         test_item18_wave2()
+        test_pr38_review_regressions()
     finally:
         teardown_schema()
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')

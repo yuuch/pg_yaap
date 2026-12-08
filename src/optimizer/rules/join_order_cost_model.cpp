@@ -1,6 +1,7 @@
 #include "join_order_cost_model.hpp"
 #include "join_order_plan_node.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>

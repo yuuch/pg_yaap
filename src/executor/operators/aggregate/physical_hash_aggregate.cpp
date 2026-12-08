@@ -361,7 +361,8 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			update_rows.data(),
 			update_count,
 			tdc,
-			ctx.dsa);
+			ctx.dsa,
+			ResolveBufferState(ctx));
 	}
 }
 
@@ -454,7 +455,8 @@ SinkChunkSingleState(ExecCtx &ctx,
 		row_indices.data(),
 		logical_n,
 		tdc,
-		ctx.dsa);
+		ctx.dsa,
+		ResolveBufferState(ctx));
 	SyncSegmentUsed(ctx, part, tdc);
 }
 
@@ -540,7 +542,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 						if (IsDistinctAggregate(agg))
 							continue;
 						UpdateSingleAggregateRow(local.layout, agg, row_ptr, in, r,
-							group_tdc, ctx.dsa, decimal_special_input);
+							group_tdc, ctx.dsa, decimal_special_input,
+							ResolveBufferState(ctx));
 					}
 				}
 			}
@@ -644,7 +647,8 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 						else
 						{
 							UpdateSingleAggregateRow(local.layout, distinct_agg, row_ptr, in,
-								distinct_rows[i], group_tdc, ctx.dsa, decimal_special_input);
+								distinct_rows[i], group_tdc, ctx.dsa, decimal_special_input,
+								ResolveBufferState(ctx));
 						}
 					}
 				}
@@ -2564,9 +2568,11 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 					hashes[row_idx], &row_store, &row);
 				(void) inserted;
 				if (decimal_special_input)
-					UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store, ctx.dsa);
+					UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store, ctx.dsa,
+						ResolveBufferState(ctx));
 				else
-					UpdateAggregates(local.layout, row, in, row_idx, row_store, ctx.dsa);
+					UpdateAggregates(local.layout, row, in, row_idx, row_store, ctx.dsa,
+						ResolveBufferState(ctx));
 			}
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
@@ -2664,7 +2670,8 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 					probe_count,
 					distinct,
 					tdc,
-					ctx.dsa);
+					ctx.dsa,
+					ResolveBufferState(ctx));
 			}
 			else
 			{
@@ -2676,7 +2683,8 @@ PhysicalHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkIn
 					update_row_indices.data(),
 					probe_count,
 					tdc,
-					ctx.dsa);
+					ctx.dsa,
+					ResolveBufferState(ctx));
 			}
 		}
 	}
@@ -2790,7 +2798,8 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 						}
 					}
 					if (local.source_cursor >= segment_rows)
-						FreeAggListBlocksForTdc(ctx.dsa, global.layout, segment_tdc);
+						FreeAggListBlocksForTdc(ctx.dsa, global.layout, segment_tdc,
+							ResolveBufferState(ctx));
 				}
 				PG_CATCH();
 				{
@@ -2875,7 +2884,7 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 		}
 		if (local.source_cursor >= row_count)
 		{
-			FreeAggListBlocksForTdc(ctx.dsa, global.layout, tdc);
+			FreeAggListBlocksForTdc(ctx.dsa, global.layout, tdc, ResolveBufferState(ctx));
 			if (local.reload_mcxt != nullptr)
 			{
 				MemoryContextDelete(local.reload_mcxt);
@@ -2926,6 +2935,111 @@ PhysicalHashAggregate::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &o
 	op_state.current_input_drained = out.count > 0;
 	return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT
 	                      : OperatorResultType::NEED_MORE_INPUT;
+}
+
+void
+PhysicalHashAggregate::ReleaseHashAggSharedResources(ExecCtx &ctx)
+{
+	if (type() != PhysicalOperatorType::HASH_AGGREGATE || ctx.dsa == nullptr)
+		return;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
+	HashAggSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	if (payload == nullptr)
+		return;
+
+	if (HashAggPartition *parts = ResolvePartitions(ctx.dsa, payload))
+	{
+		for (uint32_t p = 0; p < payload->partition_count; ++p)
+			ReleasePartitionBacking(ctx, parts[p]);
+		dsa_free(ctx.dsa, payload->partitions_dp);
+		payload->partitions_dp = InvalidDsaPointer;
+	}
+
+	if (DsaPointerIsValid(payload->distinct_partitions_dps_dp) &&
+		payload->distinct_agg_count > 0)
+	{
+		auto *parts_dps = static_cast<dsa_pointer *>(
+			dsa_get_address(ctx.dsa, payload->distinct_partitions_dps_dp));
+		if (parts_dps != nullptr)
+		{
+			for (uint16_t d = 0; d < payload->distinct_agg_count; ++d)
+			{
+				if (!DsaPointerIsValid(parts_dps[d]))
+					continue;
+				auto *dparts = static_cast<HashAggPartition *>(
+					dsa_get_address(ctx.dsa, parts_dps[d]));
+				if (dparts != nullptr)
+				{
+					for (uint32_t p = 0; p < payload->partition_count; ++p)
+						ReleasePartitionBacking(ctx, dparts[p]);
+				}
+				if (parts_dps[d] == payload->distinct_partitions_dp)
+					payload->distinct_partitions_dp = InvalidDsaPointer;
+				dsa_free(ctx.dsa, parts_dps[d]);
+				parts_dps[d] = InvalidDsaPointer;
+			}
+		}
+		dsa_free(ctx.dsa, payload->distinct_partitions_dps_dp);
+		payload->distinct_partitions_dps_dp = InvalidDsaPointer;
+	}
+	if (DsaPointerIsValid(payload->distinct_partitions_dp))
+	{
+		auto *dparts = static_cast<HashAggPartition *>(
+			dsa_get_address(ctx.dsa, payload->distinct_partitions_dp));
+		if (dparts != nullptr)
+		{
+			for (uint32_t p = 0; p < payload->partition_count; ++p)
+				ReleasePartitionBacking(ctx, dparts[p]);
+		}
+		dsa_free(ctx.dsa, payload->distinct_partitions_dp);
+		payload->distinct_partitions_dp = InvalidDsaPointer;
+	}
+
+	if (DsaPointerIsValid(payload->local_partitions_registry_dp))
+	{
+		auto *registry = ResolveLocalRegistry(ctx.dsa, payload);
+		if (registry != nullptr)
+		{
+			for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
+			{
+				if (!DsaPointerIsValid(registry[slot]))
+					continue;
+				auto *lparts = static_cast<HashAggPartition *>(
+					dsa_get_address(ctx.dsa, registry[slot]));
+				if (lparts != nullptr)
+				{
+					for (uint32_t p = 0; p < payload->partition_count; ++p)
+						ReleasePartitionBacking(ctx, lparts[p]);
+				}
+				dsa_free(ctx.dsa, registry[slot]);
+				registry[slot] = InvalidDsaPointer;
+			}
+		}
+		dsa_free(ctx.dsa, payload->local_partitions_registry_dp);
+		payload->local_partitions_registry_dp = InvalidDsaPointer;
+	}
+
+	if (DsaPointerIsValid(payload->publication_dp))
+	{
+		if (auto *buffer_state = ResolveBufferState(ctx); buffer_state != nullptr)
+			buffer::YaapSegmentPublicationDirectoryDestroy(ctx.dsa, buffer_state,
+				payload->publication_dp);
+		payload->publication_dp = InvalidDsaPointer;
+	}
+}
+
+void
+PhysicalHashAggregate::ReleaseAfterConsumerRun(ExecCtx &ctx)
+{
+	ReleaseHashAggSharedResources(ctx);
+}
+
+void
+PhysicalHashAggregate::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	ReleaseHashAggSharedResources(ctx);
 }
 
 }  /* namespace pipeline */

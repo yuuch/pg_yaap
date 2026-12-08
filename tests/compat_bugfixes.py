@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/sloud_ws/pg_install/bin/psql')
+PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55432')
@@ -468,13 +468,13 @@ def test_bug3():
             else:
                 assert Decimal(yr[1]) == Decimal(pr[1]), (pr, yr)
     print('[PASS] bug3_grouped_by_noncorr_fallback', flush=True)
-    # Wrapper referencing outer column falls back cleanly to PG
+    # Item 18's FlattenDependentJoinWithDelimGet supports outer column references in the wrapper projection
     assert_parity(
         'bug3_wrapper_refs_outer_col_fallback',
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), o.id::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -952,7 +952,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_or_exists_mark_join_cross_level_corr',
@@ -960,7 +960,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) OR b.v = 999)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_exists_chain_single_level_corr',
@@ -984,7 +984,7 @@ def test_bug15():
         '  SELECT COUNT(*) FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.z = b.v) > 0'
         ') AS cnt FROM c_a a ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_scalar_count_in_exists_cross_level',
@@ -992,7 +992,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) > 0'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -1425,7 +1425,7 @@ INSERT INTO w11_r VALUES
         '    SELECT ROW_NUMBER() OVER (ORDER BY r.v) AS rn FROM w11_r r WHERE r.k = l.k'
         '  ) s'
         ') AS max_rn FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug25_corr_window_with_existing_partition_by',
@@ -1444,7 +1444,7 @@ INSERT INTO w11_r VALUES
         '    FROM w11_r r WHERE r.v < l.v * 10'
         '  ) s WHERE s.rn = 1 AND s.v >= 50'
         ') ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 

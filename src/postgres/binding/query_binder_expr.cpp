@@ -709,6 +709,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (var->varattno <= 0)
 			throw yaap::UnsupportedQueryException("Unsupported system or whole-row column reference");
 
+		QueryBinder *owner = this;
+		for (Index sup = 0; sup < var->varlevelsup; ++sup)
+		{
+			if (!owner)
+				break;
+			owner = owner->parent_;
+		}
+		const bool nullable_by_outer_join =
+			!bms_is_empty(var->varnullingrels) ||
+			(owner != nullptr && owner->IsNullableRtIndex(var->varno));
+
 		bool attr_not_null = false;
 		if (rte != nullptr && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
 		{
@@ -721,7 +732,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
 					if (!attr->attisdropped && attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 					{
-						if (!bms_is_empty(var->varnullingrels))
+						if (nullable_by_outer_join)
 						{
 							relation_close(relation, NoLock);
 							throw yaap::UnsupportedQueryException(
@@ -737,7 +748,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
 						return BindExpression(gen_expr);
 					}
-					attr_not_null = attr->attnotnull;
+					attr_not_null = attr->attnotnull && !nullable_by_outer_join;
 				}
 				relation_close(relation, NoLock);
 			}

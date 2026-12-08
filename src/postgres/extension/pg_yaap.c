@@ -608,6 +608,33 @@ pg_yaap_has_unsupported_cursor_options(int cursorOptions)
 							  CURSOR_OPT_FAST_PLAN)) != 0;
 }
 
+static bool
+pg_yaap_is_simple_table_free_query(const Query *parse)
+{
+	if (parse == NULL || parse->commandType != CMD_SELECT)
+		return false;
+	if (parse->rtable != NIL)
+		return false;
+	if (parse->hasAggs ||
+		parse->hasWindowFuncs ||
+		parse->hasTargetSRFs ||
+		parse->hasSubLinks ||
+		parse->cteList != NIL ||
+		(parse->jointree != NULL &&
+		 (parse->jointree->fromlist != NIL || parse->jointree->quals != NULL)) ||
+		parse->groupClause != NIL ||
+		parse->groupingSets != NIL ||
+		parse->havingQual != NULL ||
+		parse->windowClause != NIL ||
+		parse->distinctClause != NIL ||
+		parse->sortClause != NIL ||
+		parse->limitOffset != NULL ||
+		parse->limitCount != NULL ||
+		parse->setOperations != NULL)
+		return false;
+	return list_length(parse->targetList) == 1;
+}
+
 int
 pg_yaap_runtime_dsa_tranche_id(void)
 {
@@ -870,6 +897,19 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	if (parse == NULL || parse->commandType != CMD_SELECT ||
 		parse->utilityStmt != NULL ||
 		pg_yaap_has_unsupported_cursor_options(cursorOptions))
+	{
+		if (prev_planner_hook)
+			return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);
+		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
+	}
+
+	/*
+	 * PL/pgSQL's exec_save_simple_expr() (called via SPI_plan_get_cached_plan
+	 * with an active error_context_stack) requires a Result plan node for any
+	 * single-expression table-free query matching exec_is_simple_query().
+	 * Returning a CustomScan raises "unexpected plan node type: 355".
+	 */
+	if (error_context_stack != NULL && pg_yaap_is_simple_table_free_query(parse))
 	{
 		if (prev_planner_hook)
 			return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);

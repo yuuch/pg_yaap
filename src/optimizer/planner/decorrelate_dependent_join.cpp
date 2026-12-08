@@ -2396,8 +2396,7 @@ bool DecorrelateDependentJoin::PushDownLimit(
 
     std::vector<std::unique_ptr<Expression>> partitions;
     std::set<std::string> partition_fingerprints;
-    std::vector<std::unique_ptr<Expression>> remaining_lifted;
-    for (auto& expression : child_lifted_filters) {
+    for (const auto& expression : child_lifted_filters) {
         std::set<size_t> referenced_tables;
         CollectReferencedTables(expression.get(), referenced_tables);
 
@@ -2423,7 +2422,6 @@ bool DecorrelateDependentJoin::PushDownLimit(
             if (partition_fingerprints.insert(fp).second) {
                 partitions.push_back(std::move(inner_expr));
             }
-            remaining_lifted.push_back(std::move(expression));
             continue;
         }
         if (has_allowed_ref) {
@@ -2431,7 +2429,6 @@ bool DecorrelateDependentJoin::PushDownLimit(
             restore_child();
             return false;
         }
-        remaining_lifted.push_back(std::move(expression));
     }
 
     if (partitions.empty()) {
@@ -2462,7 +2459,7 @@ bool DecorrelateDependentJoin::PushDownLimit(
     filter->children.push_back(std::move(window));
     plan = std::move(filter);
 
-    for (auto& expression : remaining_lifted) {
+    for (auto& expression : child_lifted_filters) {
         lifted_filters.push_back(std::move(expression));
     }
     return true;
@@ -2626,8 +2623,12 @@ bool DecorrelateDependentJoin::PushDownCorrelatedNode(
     }
 }
 
-void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) {
+void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(
+    LogicalOperator* op, const std::set<size_t>* table_filter) {
     if (!op || (zero_on_null_count_bindings_.empty() && empty_group_fallback_bindings_.empty())) {
+        return;
+    }
+    if (table_filter != nullptr && table_filter->empty()) {
         return;
     }
     auto wrap_expr = [&](auto&& self, std::unique_ptr<Expression>& expr) -> void {
@@ -2636,6 +2637,10 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
         }
         if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
             auto* cr = static_cast<BoundColumnRefExpression*>(expr.get());
+            if (table_filter != nullptr &&
+                table_filter->count(cr->binding.table_index.index) == 0) {
+                return;
+            }
             const std::pair<size_t, size_t> bkey{
                 cr->binding.table_index.index, cr->binding.column_index.index};
             auto fb_it = empty_group_fallback_bindings_.find(bkey);
@@ -2689,8 +2694,19 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
         switch (expr->type) {
             case ExpressionType::BOUND_FUNCTION: {
                 auto* fn = static_cast<BoundFunctionExpression*>(expr.get());
-                for (auto& ch : fn->children) {
-                    self(self, ch);
+                size_t start_idx = 0;
+                if (fn->function_name == "coalesce" && fn->children.size() == 2 &&
+                    fn->children[0] &&
+                    fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* cr0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                    const std::pair<size_t, size_t> key0{
+                        cr0->binding.table_index.index, cr0->binding.column_index.index};
+                    if (zero_on_null_count_bindings_.count(key0) > 0) {
+                        start_idx = 1;
+                    }
+                }
+                for (size_t i = start_idx; i < fn->children.size(); ++i) {
+                    self(self, fn->children[i]);
                 }
                 break;
             }
@@ -2719,11 +2735,35 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
             }
             case ExpressionType::BOUND_CASE: {
                 auto* c = static_cast<BoundCaseExpression*>(expr.get());
+                bool skip_else = false;
+                if (c->case_checks.size() == 1 && c->else_expr &&
+                    c->else_expr->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* else_cr = static_cast<const BoundColumnRefExpression*>(c->else_expr.get());
+                    const std::pair<size_t, size_t> else_key{
+                        else_cr->binding.table_index.index, else_cr->binding.column_index.index};
+                    auto fb_it = empty_group_fallback_bindings_.find(else_key);
+                    if (fb_it != empty_group_fallback_bindings_.end() &&
+                        c->case_checks[0].when_expr &&
+                        c->case_checks[0].when_expr->type == ExpressionType::BOUND_FUNCTION) {
+                        const auto* wfn = static_cast<const BoundFunctionExpression*>(
+                            c->case_checks[0].when_expr.get());
+                        if (wfn->function_name == "is_null" && wfn->children.size() == 1 &&
+                            wfn->children[0] &&
+                            wfn->children[0]->type == ExpressionType::BOUND_COLUMN_REF) {
+                            const auto* m_cr = static_cast<const BoundColumnRefExpression*>(
+                                wfn->children[0].get());
+                            if (m_cr->binding.table_index.index == fb_it->second.marker_table &&
+                                m_cr->binding.column_index.index == fb_it->second.marker_col) {
+                                skip_else = true;
+                            }
+                        }
+                    }
+                }
                 for (auto& chk : c->case_checks) {
                     self(self, chk.when_expr);
                     self(self, chk.then_expr);
                 }
-                if (c->else_expr) {
+                if (c->else_expr && !skip_else) {
                     self(self, c->else_expr);
                 }
                 break;
@@ -2739,6 +2779,24 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
     };
 
     switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET: {
+            auto* get = static_cast<LogicalGet*>(op);
+            for (auto& e : get->filters) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            auto* vals = static_cast<LogicalValues*>(op);
+            for (auto& row : vals->rows) {
+                for (auto& e : row) wrap_expr(wrap_expr, e);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            auto* lim = static_cast<LogicalLimit*>(op);
+            if (lim->limit_count) wrap_expr(wrap_expr, lim->limit_count);
+            if (lim->limit_offset) wrap_expr(wrap_expr, lim->limit_offset);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* proj = static_cast<LogicalProjection*>(op);
             for (auto& e : proj->expressions) wrap_expr(wrap_expr, e);
@@ -2780,15 +2838,37 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountBindings(LogicalOperator* op) 
             if (expand->repeat_count) wrap_expr(wrap_expr, expand->repeat_count);
             break;
         }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            auto* j = static_cast<LogicalComparisonJoin*>(op);
+            auto* dj = static_cast<LogicalDependentJoin*>(op);
+            if (!j->dependent && dj->perform_delim) {
+                break;
+            }
+            for (auto& e : j->conditions) wrap_expr(wrap_expr, e);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
             for (auto& e : j->conditions) wrap_expr(wrap_expr, e);
             break;
         }
         default:
             break;
+    }
+}
+
+void DecorrelateDependentJoin::WrapSubtreeZeroOnNullCountBindings(
+    LogicalOperator* op, const std::set<size_t>* table_filter) {
+    if (!op || (zero_on_null_count_bindings_.empty() && empty_group_fallback_bindings_.empty())) {
+        return;
+    }
+    if (table_filter != nullptr && table_filter->empty()) {
+        return;
+    }
+    WrapZeroOnNullCountBindings(op, table_filter);
+    for (auto& child : op->children) {
+        WrapSubtreeZeroOnNullCountBindings(child.get(), table_filter);
     }
 }
 
@@ -3573,14 +3653,21 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         return nullptr;
     }
 
+    bool left_already_rewritten = false;
     if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
          plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
         plan->children.size() == 2) {
         auto* join_check = static_cast<LogicalComparisonJoin*>(plan.get());
         if (join_check->dependent) {
+            plan->children[0] = Rewrite(std::move(plan->children[0]), changed);
+            left_already_rewritten = true;
             std::set<size_t> exposed_left_tables;
             CollectExposedOutputTables(plan->children[0].get(), exposed_left_tables);
             if (HasNestedDependentJoinWithExternalCorrelation(plan->children[1].get(), exposed_left_tables)) {
+                if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
+                    WrapSubtreeZeroOnNullCountBindings(plan->children[1].get(), &exposed_left_tables);
+                    WrapZeroOnNullCountBindings(plan.get(), &exposed_left_tables);
+                }
                 std::set<std::pair<size_t, size_t>> pending_zeros;
                 std::map<std::pair<size_t, size_t>, EmptyGroupFallback> pending_fallbacks;
                 if (FlattenDependentJoinWithDelimGet(plan, pending_zeros, pending_fallbacks)) {
@@ -3589,8 +3676,8 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
                         (plan->type == LogicalOperatorType::LOGICAL_FILTER && !plan->children.empty())
                             ? plan->children[0].get()
                             : plan.get();
-                    for (auto& ch : delim_node->children) {
-                        ch = Rewrite(std::move(ch), changed);
+                    for (size_t i = 1; i < delim_node->children.size(); ++i) {
+                        delim_node->children[i] = Rewrite(std::move(delim_node->children[i]), changed);
                     }
                     zero_on_null_count_bindings_.insert(pending_zeros.begin(), pending_zeros.end());
                     for (auto& kv : pending_fallbacks) {
@@ -3605,8 +3692,8 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         }
     }
 
-    for (auto& child : plan->children) {
-        child = Rewrite(std::move(child), changed);
+    for (size_t i = left_already_rewritten ? 1 : 0; i < plan->children.size(); ++i) {
+        plan->children[i] = Rewrite(std::move(plan->children[i]), changed);
     }
 
     if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {

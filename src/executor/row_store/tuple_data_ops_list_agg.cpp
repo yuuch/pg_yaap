@@ -1,3 +1,4 @@
+#include "buffer_manager/yaap_buffer_shared.hpp"
 #include "common/dsa_allocation.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -461,7 +462,8 @@ UpdateAggListState(const TupleDataLayout *layout,
                    uint8_t *row_ptr,
                    const PipelineChunk &chunk,
                    uint16_t row_idx,
-                   dsa_area *dsa)
+                   dsa_area *dsa,
+                   buffer::YaapBufferSharedState *buffer_state)
 {
 	if (dsa == nullptr)
 		elog(ERROR, "pg_yaap: UpdateAggListState requires valid dsa_area");
@@ -529,7 +531,20 @@ UpdateAggListState(const TupleDataLayout *layout,
 			: 512u;
 		const uint32_t alloc_sz = std::max<uint32_t>(
 			static_cast<uint32_t>(sizeof(AggListBlock)) + need, target_cap);
-		const dsa_pointer new_dp = YaapDsaAllocateZero(dsa, alloc_sz);
+		if (buffer_state != nullptr)
+			buffer::YaapBufferChargeExternalBytes(buffer_state, alloc_sz, "agg_list_block");
+		dsa_pointer new_dp = InvalidDsaPointer;
+		PG_TRY();
+		{
+			new_dp = YaapDsaAllocateZero(dsa, alloc_sz);
+		}
+		PG_CATCH();
+		{
+			if (buffer_state != nullptr)
+				buffer::YaapBufferReleaseExternalBytes(buffer_state, alloc_sz);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		auto *new_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, new_dp));
 		new_blk->next_dp = InvalidDsaPointer;
 		new_blk->used = static_cast<uint32_t>(sizeof(AggListBlock));
@@ -874,7 +889,8 @@ GatherAggListState(const TupleDataLayout *layout,
 void
 FreeAggListBlocksForTdc(dsa_area *dsa,
                         const TupleDataLayout *layout,
-                        TupleDataCollection *tdc)
+                        TupleDataCollection *tdc,
+                        buffer::YaapBufferSharedState *buffer_state)
 {
 	if (dsa == nullptr || layout == nullptr || tdc == nullptr || !TdcLayoutHasListAgg(layout))
 		return;
@@ -894,7 +910,10 @@ FreeAggListBlocksForTdc(dsa_area *dsa,
 			{
 				auto *blk = static_cast<AggListBlock *>(dsa_get_address(dsa, dp));
 				dsa_pointer next = blk->next_dp;
+				const uint64_t blk_cap = blk->capacity;
 				dsa_free(dsa, dp);
+				if (buffer_state != nullptr)
+					buffer::YaapBufferReleaseExternalBytes(buffer_state, blk_cap);
 				dp = next;
 			}
 			st.head_block_dp = InvalidDsaPointer;

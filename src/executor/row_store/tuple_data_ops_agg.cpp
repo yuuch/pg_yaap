@@ -508,11 +508,12 @@ UpdateOneAggregate(const TupleDataLayout *layout,
                    const PipelineChunk &chunk,
                    uint16_t row_idx,
                    TupleDataCollection *tdc,
-                   dsa_area *dsa)
+                   dsa_area *dsa,
+                   buffer::YaapBufferSharedState *buffer_state = nullptr)
 {
 	if (agg.kind == TdcAggKind::LIST_AGG)
 	{
-		UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa);
+		UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa, buffer_state);
 		return;
 	}
 	if (!AggFilterPasses(agg, chunk, row_idx))
@@ -627,7 +628,8 @@ UpdateAggregates(const TupleDataLayout *layout,
                  const PipelineChunk &chunk,
                  uint16_t row_idx,
                  TupleDataCollection *tdc,
-                 dsa_area *dsa)
+                 dsa_area *dsa,
+                 buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(row_idx < chunk.count);
@@ -638,7 +640,7 @@ UpdateAggregates(const TupleDataLayout *layout,
 		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
 			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			continue;
-		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa);
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 	}
 }
 
@@ -669,12 +671,13 @@ UpdateAggregateSpecial(const TupleDataLayout *layout,
                        const PipelineChunk &chunk,
                        uint16_t row_idx,
                        TupleDataCollection *tdc,
-                       dsa_area *dsa)
+                       dsa_area *dsa,
+                       buffer::YaapBufferSharedState *buffer_state)
 {
 	if (!AggFilterPasses(agg, chunk, row_idx))
 	{
 		if (agg.kind == TdcAggKind::LIST_AGG)
-			UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa);
+			UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa, buffer_state);
 		return;
 	}
 	switch (agg.kind)
@@ -702,7 +705,7 @@ UpdateAggregateSpecial(const TupleDataLayout *layout,
 			break;
 		}
 		default:
-		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa);
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 		break;
 	}
 }
@@ -713,7 +716,8 @@ UpdateAggregatesSpecial(const TupleDataLayout *layout,
                         const PipelineChunk &chunk,
                         uint16_t row_idx,
                         TupleDataCollection *tdc,
-                        dsa_area *dsa)
+                        dsa_area *dsa,
+                        buffer::YaapBufferSharedState *buffer_state)
 {
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
@@ -721,7 +725,7 @@ UpdateAggregatesSpecial(const TupleDataLayout *layout,
 		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
 			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			continue;
-		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa);
+		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 	}
 }
 
@@ -733,12 +737,13 @@ UpdateSingleAggregateRow(const TupleDataLayout *layout,
                          uint16_t row_idx,
                          TupleDataCollection *tdc,
                          dsa_area *dsa,
-                         bool decimal_special_input)
+                         bool decimal_special_input,
+                         buffer::YaapBufferSharedState *buffer_state)
 {
 	if (decimal_special_input)
-		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa);
+		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 	else
-		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa);
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 }
 
 void
@@ -767,7 +772,8 @@ UpdateAggregatesBatch(const TupleDataLayout *layout,
                       const uint16_t *row_indices,
                       uint16_t count,
                       TupleDataCollection *tdc,
-                      dsa_area *dsa)
+                      dsa_area *dsa,
+                      buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && row_ptrs != nullptr);
 	Assert(row_indices != nullptr);
@@ -776,13 +782,13 @@ UpdateAggregatesBatch(const TupleDataLayout *layout,
 	if (DecimalAggInputMayHaveSpecial(layout, chunk))
 	{
 		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa);
+			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
 	{
 		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregates(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa);
+			UpdateAggregates(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	UpdateAggregatesBatchGroupedGeneric(layout, row_ptrs, chunk, row_indices, count);
@@ -797,7 +803,8 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
                        const uint16_t *row_indices,
                        uint16_t count,
                        TupleDataCollection *tdc,
-                       dsa_area *dsa)
+                       dsa_area *dsa,
+                       buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && tdc_base != nullptr);
 	Assert(canonical_row_indices != nullptr && row_indices != nullptr);
@@ -811,7 +818,7 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 		for (uint16_t i = 0; i < count; ++i)
 			UpdateAggregatesSpecial(layout,
 			                        tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
-			                        chunk, row_indices[i], tdc, dsa);
+			                        chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
@@ -822,7 +829,8 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 			                 chunk,
 			                 row_indices[i],
 			                 tdc,
-			                 dsa);
+			                 dsa,
+			                 buffer_state);
 		return;
 	}
 
@@ -920,7 +928,10 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 			UpdateAggregates(layout,
 			                 tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
 			                 chunk,
-			                 row_indices[i]);
+			                 row_indices[i],
+			                 tdc,
+			                 dsa,
+			                 buffer_state);
 		return;
 	}
 
@@ -1251,7 +1262,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                  uint16_t count,
                                  uint32_t distinct_count,
                                  TupleDataCollection *tdc,
-                                 dsa_area *dsa)
+                                 dsa_area *dsa,
+                                 buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && tdc_base != nullptr && canonical_row_indices != nullptr);
 	Assert(row_width == layout->row_width);
@@ -1266,7 +1278,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			                        chunk,
 			                        row_indices != nullptr ? row_indices[i] : i,
 			                        tdc,
-			                        dsa);
+			                        dsa,
+			                        buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
@@ -1276,7 +1289,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			const uint16_t r = row_indices != nullptr ? row_indices[i] : i;
 			UpdateAggregates(layout,
 			                 tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
-			                 chunk, r, tdc, dsa);
+			                 chunk, r, tdc, dsa, buffer_state);
 		}
 		return;
 	}

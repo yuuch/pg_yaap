@@ -36,6 +36,17 @@ PhysicalExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 	if (cslot >= yaap::core::kDataChunkMaxSlots || st.schema == nullptr)
 		elog(ERROR, "pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
 
+	if (st.cur_row == 0 && st.remaining == 0 && in.is_encoded())
+	{
+		in.flatten();
+		if (in.count == 0)
+		{
+			st.chunk_done = false;
+			out.reset_lightweight();
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+	}
+
 	out.reset();
 	const uint16_t ncols = st.schema->n_columns;
 	for (uint16_t c = 0; c < ncols; ++c)

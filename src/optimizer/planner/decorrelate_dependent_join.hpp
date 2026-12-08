@@ -74,7 +74,10 @@ private:
                                         const std::set<size_t>& allowed_tables) const;
     void InitializeTableIndexAllocator(LogicalOperator* plan);
     TableIndex AllocateTableIndex();
-    void WrapZeroOnNullCountBindings(LogicalOperator* op);
+    void WrapZeroOnNullCountBindings(LogicalOperator* op,
+                                     const std::set<size_t>* table_filter = nullptr);
+    void WrapSubtreeZeroOnNullCountBindings(LogicalOperator* op,
+                                            const std::set<size_t>* table_filter = nullptr);
 
     struct EmptyGroupFallback {
         size_t marker_table = 0;

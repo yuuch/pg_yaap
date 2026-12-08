@@ -1,6 +1,6 @@
 # pg_yaap Fallback Elimination & Feature Expansion Roadmap (`impl/`)
 
-Reference audit: `/Users/chenyunwen/sloud_ws/yaap_compat_test/FALLBACK_AND_CAPABILITY_BOUNDARIES_ANALYSIS.md`
+Reference audit: `FALLBACK_AND_CAPABILITY_BOUNDARIES_ANALYSIS.md`
 Baseline branch: `origin/main` (`6dfe84a`, including PR #35 `feat/streaming-output-sink` and PR #36 `fix30bugs`).
 
 ---

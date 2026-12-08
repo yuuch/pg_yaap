@@ -206,6 +206,7 @@ bool TryInitSegmentBackedTdc(ExecCtx &ctx, HashAggPartition &part,
     bool prefer_large_arena = false);
 void SyncSegmentUsed(ExecCtx &ctx, HashAggPartition &part, const TupleDataCollection *tdc);
 void CleanupPartitionSpillState(ExecCtx &ctx, HashAggPartition &part);
+void ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part);
 void SpillLocalPartitionPublishedChain(ExecCtx &ctx, HashAggPartition &part,
     uint32_t partition_id, bool include_tail, uint64_t target_resident,
     const buffer::YaapSharedSegmentDesc *exclude_seg = nullptr);
