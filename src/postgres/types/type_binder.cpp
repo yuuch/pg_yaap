@@ -95,7 +95,7 @@ TypeBinder::TryBindType(uint32_t type_oid,
 		case FLOAT8OID:      lt = LogicalType::Double(); break;
 		case DATEOID:        lt = LogicalType::Date(); break;
 		case TIMEOID:        lt = LogicalType::Time(); break;
-		case TIMETZOID:      lt = LogicalType::Timetz(kCapPassThroughSafe); break;
+		case TIMETZOID:      lt = LogicalType::Timetz(kCapPassThroughSafe | kCapByteHashEq); break;
 		case TIMESTAMPOID:   lt = LogicalType::Timestamp(); break;
 		case TIMESTAMPTZOID: lt = LogicalType::Timestamptz(); break;
 		case INTERVALOID:    lt = LogicalType::Interval(kCapPassThroughSafe); break;

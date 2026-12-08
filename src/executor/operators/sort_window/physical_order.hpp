@@ -72,6 +72,7 @@ public:
 	uint64_t              limit_count = 0;
 	uint64_t              limit_offset = 0;
 	bool                  limit_with_ties = false;
+	bool                  has_limit = false;
 	bool                  segment_retired = false;
 	buffer::YaapSegmentedTdc segmented_writer;
 	bool                  segmented_writer_initialized = false;
@@ -122,7 +123,8 @@ public:
 	                       OpDescriptor *desc = nullptr,
 	                       uint64_t limit_count = 0,
 	                       uint64_t limit_offset = 0,
-	                       bool limit_with_ties = false)
+	                       bool limit_with_ties = false,
+	                       bool has_limit = false)
 		: PhysicalOperator(PhysicalOperatorType::ORDER)
 		, sort_keys_dp_(sort_keys_dp)
 		, n_sort_keys_(n_sort_keys)
@@ -133,6 +135,7 @@ public:
 		, limit_count_(limit_count)
 		, limit_offset_(limit_offset)
 		, limit_with_ties_(limit_with_ties)
+		, has_limit_(has_limit)
 		, desc_(desc)
 	{}
 
@@ -165,6 +168,7 @@ public:
 	uint64_t                           limit_count() const { return limit_count_; }
 	uint64_t                           limit_offset() const { return limit_offset_; }
 	bool                               limit_with_ties() const { return limit_with_ties_; }
+	bool                               has_limit() const { return has_limit_; }
 	OpDescriptor                      *desc() const { return desc_; }
 	const PgVector<OpDescriptor *>    &descs() const { return desc_list_; }
 	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
@@ -179,6 +183,7 @@ private:
 	uint64_t      limit_count_;
 	uint64_t      limit_offset_;
 	bool          limit_with_ties_;
+	bool          has_limit_;
 	OpDescriptor *desc_;
 	PgVector<OpDescriptor *> desc_list_;
 };

@@ -9,15 +9,19 @@ namespace yaap {
 
 enum class PhysicalOperatorType {
     TABLE_SCAN,
+    DUMMY_SCAN,
+    VALUES_SCAN,
     PROJECTION,
     FILTER,
     DISTINCT,
     SET_OPERATION,
     LIMIT,
+    EXPAND_ROWS,
     WINDOW,
     HASH_JOIN,
     DELIM_SCAN,
     MATERIALIZED_CTE,
+    RECURSIVE_CTE,
     CTE_SCAN,
     CROSS_PRODUCT,
     HASH_GROUP_BY,
@@ -57,6 +61,9 @@ public:
     std::vector<ColumnTypeInfo> column_types;
     std::vector<ProjectionIndex> projected_columns;
     std::vector<Expression*> filters;
+    bool is_partitioned = false;
+    std::vector<PartitionLeafSpec> partitions;
+    TableSampleSpec tablesample;
 
     PhysicalTableScan(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
@@ -66,6 +73,43 @@ public:
           table_index(table_index), pg_rtindex(pg_rtindex), relid(relid), table_name(std::move(table_name)),
           column_types(std::move(column_types)), projected_columns(std::move(projected_columns)),
           filters(std::move(filters)) {}
+};
+
+class PhysicalDummyScan : public PhysicalOperator {
+public:
+    TableIndex table_index;
+
+    PhysicalDummyScan(TableIndex table_index, size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::DUMMY_SCAN, estimated_cardinality),
+          table_index(table_index) {
+        outputs.push_back(OutputColumn{
+            ColumnBinding{table_index, ProjectionIndex{0}},
+            "dummy",
+            "__yaap_dummy",
+            core::LogicalType::Boolean()});
+    }
+};
+
+class PhysicalValuesScan : public PhysicalOperator {
+public:
+    TableIndex table_index;
+    std::vector<std::string> output_names;
+    std::vector<ColumnTypeInfo> column_types;
+    std::vector<ProjectionIndex> projected_columns;
+    std::vector<std::vector<Expression*>> rows;
+
+    PhysicalValuesScan(TableIndex table_index,
+                       std::vector<std::string> output_names,
+                       std::vector<ColumnTypeInfo> column_types,
+                       std::vector<ProjectionIndex> projected_columns,
+                       std::vector<std::vector<Expression*>> rows,
+                       size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::VALUES_SCAN, estimated_cardinality),
+          table_index(table_index),
+          output_names(std::move(output_names)),
+          column_types(std::move(column_types)),
+          projected_columns(std::move(projected_columns)),
+          rows(std::move(rows)) {}
 };
 
 class PhysicalProjection : public PhysicalOperator {
@@ -132,17 +176,30 @@ public:
           limit_count(limit_count), limit_offset(limit_offset) {}
 };
 
+class PhysicalExpandRows : public PhysicalOperator {
+public:
+    Expression* repeat_count;
+
+    PhysicalExpandRows(Expression* repeat_count, size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::EXPAND_ROWS, estimated_cardinality),
+          repeat_count(repeat_count) {}
+};
+
 struct PhysicalWindowExpr {
     std::string function_name;
     WindowFunctionKind kind = WindowFunctionKind::UNKNOWN;
     core::LogicalType return_type = core::LogicalType::Invalid();
     std::string output_name;
     std::vector<Expression*> args;
+    Expression* filter_expr = nullptr;
     WindowFrameMode frame_mode = WindowFrameMode::RANGE;
     WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
     WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+    WindowFrameExclude frame_exclude = WindowFrameExclude::NO_OTHERS;
     int64_t start_offset = 0;
     int64_t end_offset = 0;
+    WindowRangeOffset start_range_offset{};
+    WindowRangeOffset end_range_offset{};
 };
 
 class PhysicalWindow : public PhysicalOperator {
@@ -228,6 +285,37 @@ public:
           table_index(table_index),
           cte_name(std::move(cte_name)),
           output_bindings(std::move(output_bindings)) {}
+};
+
+class PhysicalRecursiveCTE : public PhysicalOperator {
+public:
+    TableIndex table_index;
+    TableIndex working_table_index;
+    std::string cte_name;
+    bool union_all = true;
+    std::vector<ColumnBinding> output_bindings;
+    std::vector<ColumnBinding> recursive_output_bindings;
+    std::vector<std::string> output_names;
+    std::vector<core::LogicalType> output_types;
+
+    PhysicalRecursiveCTE(TableIndex table_index,
+                         TableIndex working_table_index,
+                         std::string cte_name,
+                         bool union_all,
+                         std::vector<ColumnBinding> output_bindings,
+                         std::vector<ColumnBinding> recursive_output_bindings,
+                         std::vector<std::string> output_names,
+                         std::vector<core::LogicalType> output_types,
+                         size_t estimated_cardinality)
+        : PhysicalOperator(PhysicalOperatorType::RECURSIVE_CTE, estimated_cardinality),
+          table_index(table_index),
+          working_table_index(working_table_index),
+          cte_name(std::move(cte_name)),
+          union_all(union_all),
+          output_bindings(std::move(output_bindings)),
+          recursive_output_bindings(std::move(recursive_output_bindings)),
+          output_names(std::move(output_names)),
+          output_types(std::move(output_types)) {}
 };
 
 class PhysicalCTEScan : public PhysicalOperator {

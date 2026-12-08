@@ -36,6 +36,12 @@ size_t FindMaxTableIndex(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_GET:
             bump(static_cast<const LogicalGet*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_DUMMY:
+            bump(static_cast<const LogicalDummyScan*>(op)->table_index);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            bump(static_cast<const LogicalValues*>(op)->table_index);
+            break;
         case LogicalOperatorType::LOGICAL_PROJECTION:
             bump(static_cast<const LogicalProjection*>(op)->table_index);
             break;
@@ -57,6 +63,12 @@ size_t FindMaxTableIndex(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             bump(static_cast<const LogicalMaterializedCTE*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            bump(rec->table_index);
+            bump(rec->working_table_index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF: {
             const auto* ref = static_cast<const LogicalCTERef*>(op);
             bump(ref->table_index);
@@ -120,6 +132,15 @@ void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBi
             auto* agg = static_cast<BoundAggregateExpression*>(expr);
             for (auto& child : agg->children) {
                 RewriteBindingsInExpr(child.get(), map);
+            }
+            if (agg->filter_expr) {
+                RewriteBindingsInExpr(agg->filter_expr.get(), map);
+            }
+            for (auto& ok : agg->order_by) {
+                RewriteBindingsInExpr(ok.expr.get(), map);
+            }
+            for (auto& da : agg->direct_args) {
+                RewriteBindingsInExpr(da.get(), map);
             }
             break;
         }
@@ -201,6 +222,9 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             }
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            RewriteBindingsInExpr(static_cast<LogicalExpandRows*>(op)->repeat_count.get(), map);
+            break;
         case LogicalOperatorType::LOGICAL_WINDOW: {
             auto* win = static_cast<LogicalWindow*>(op);
             rewrite_vec(win->partitions);
@@ -209,6 +233,7 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             }
             for (auto& wexpr : win->window_exprs) {
                 rewrite_vec(wexpr.args);
+                RewriteBindingsInExpr(wexpr.filter_expr.get(), map);
             }
             break;
         }
@@ -222,14 +247,23 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             rewrite_binding_vec(dep->correlated_columns);
             break;
         }
-        case LogicalOperatorType::LOGICAL_DELIM_GET:
-            rewrite_binding_vec(static_cast<LogicalDelimGet*>(op)->correlated_columns);
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            auto* delim = static_cast<LogicalDelimGet*>(op);
+            rewrite_binding_vec(delim->correlated_columns);
+            rewrite_binding_vec(delim->outer_bindings);
             break;
+        }
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             if (op != skip_cte_output_bindings) {
                 rewrite_binding_vec(static_cast<LogicalMaterializedCTE*>(op)->output_bindings);
             }
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            auto* rec = static_cast<LogicalRecursiveCTE*>(op);
+            rewrite_binding_vec(rec->output_bindings);
+            rewrite_binding_vec(rec->recursive_output_bindings);
+            break;
+        }
         default:
             break;
     }
@@ -259,6 +293,15 @@ void CollectBindingsInExpr(const Expression* expr, std::set<BindingKey>& out) {
             const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
             for (const auto& child : agg->children) {
                 CollectBindingsInExpr(child.get(), out);
+            }
+            if (agg->filter_expr) {
+                CollectBindingsInExpr(agg->filter_expr.get(), out);
+            }
+            for (const auto& ok : agg->order_by) {
+                CollectBindingsInExpr(ok.expr.get(), out);
+            }
+            for (const auto& da : agg->direct_args) {
+                CollectBindingsInExpr(da.get(), out);
             }
             break;
         }
@@ -331,6 +374,9 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             }
             break;
         }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            CollectBindingsInExpr(static_cast<const LogicalExpandRows*>(op)->repeat_count.get(), out);
+            break;
         case LogicalOperatorType::LOGICAL_WINDOW: {
             const auto* win = static_cast<const LogicalWindow*>(op);
             collect_vec(win->partitions);
@@ -339,6 +385,7 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             }
             for (const auto& wexpr : win->window_exprs) {
                 collect_vec(wexpr.args);
+                CollectBindingsInExpr(wexpr.filter_expr.get(), out);
             }
             break;
         }
@@ -359,11 +406,24 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             for (const auto& binding : delim->correlated_columns) {
                 out.insert(ToBindingKey(binding));
             }
+            for (const auto& binding : delim->outer_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
             break;
         }
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
             const auto* cte = static_cast<const LogicalMaterializedCTE*>(op);
             for (const auto& binding : cte->output_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            for (const auto& binding : rec->output_bindings) {
+                out.insert(ToBindingKey(binding));
+            }
+            for (const auto& binding : rec->recursive_output_bindings) {
                 out.insert(ToBindingKey(binding));
             }
             break;
@@ -486,6 +546,16 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
             ss << "K:" << std::to_string(c->Hash());
             break;
         }
+        case ExpressionType::BOUND_SQL_VALUE: {
+            const auto* sv = static_cast<const BoundSqlValueExpression*>(expr);
+            ss << "SV:" << std::to_string(sv->Hash());
+            break;
+        }
+        case ExpressionType::BOUND_PARAM: {
+            const auto* p = static_cast<const BoundParamExpression*>(expr);
+            ss << "P:" << std::to_string(p->Hash());
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
             ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
@@ -550,7 +620,9 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
 }
 
 bool SameLogicalGetFilters(const LogicalGet& a, const LogicalGet& b) {
-    if (a.relid != b.relid || a.filters.size() != b.filters.size()) {
+    if (a.relid != b.relid || a.filters.size() != b.filters.size() ||
+        a.tablesample.method != TableSampleMethod::NONE ||
+        b.tablesample.method != TableSampleMethod::NONE) {
         return false;
     }
     std::vector<std::string> fa;
@@ -694,9 +766,11 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
     };
 
     // Unwrap right child: [Projection]* -> Aggregate -> [Projection] -> InnerJoin(inner_get, delim_get).
+    std::vector<const LogicalProjection*> right_projs;
     std::unique_ptr<LogicalOperator>* right_agg_slot = &delim->children[1];
     while (*right_agg_slot && (*right_agg_slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
            (*right_agg_slot)->children.size() == 1) {
+        right_projs.push_back(static_cast<const LogicalProjection*>(right_agg_slot->get()));
         right_agg_slot = &(*right_agg_slot)->children[0];
     }
     if (!*right_agg_slot || (*right_agg_slot)->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
@@ -713,6 +787,10 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
         }
         const auto* agg_fn = static_cast<const BoundAggregateExpression*>(agg_expr.get());
         if (agg_fn->is_distinct ||
+            agg_fn->filter_expr != nullptr ||
+            !agg_fn->order_by.empty() ||
+            agg_fn->is_ordered_set ||
+            !agg_fn->direct_args.empty() ||
             (agg_fn->function_name != "avg" &&
              agg_fn->function_name != "min" &&
              agg_fn->function_name != "max")) {
@@ -950,8 +1028,42 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
     RewriteBindingsInSubtree(delim->children[1].get(), scan2_map);
 
     // Replace delim with a plain LogicalComparisonJoin (no longer dependent/delim!).
-    // JOIN_SINGLE with correlated equality + filter lowers as INNER join.
-    const int plain_join_type = (delim->join_type == JOIN_SINGLE) ? JOIN_INNER : delim->join_type;
+    // JOIN_SINGLE may lower as INNER only when its sole condition is the exact
+    // correlated group key equality (which every matched outer key satisfies);
+    // extra residual conditions or mismatched predicates must preserve LEFT semantics.
+    bool single_is_guaranteed_match = false;
+    if (delim->join_type == JOIN_SINGLE && delim->conditions.size() == 1) {
+        const BoundColumnRefExpression* cond_lhs = nullptr;
+        const BoundColumnRefExpression* cond_rhs = nullptr;
+        if (ExtractSimpleEquality(delim->conditions[0].get(), cond_lhs, cond_rhs)) {
+            auto resolve_right_binding = [&](ColumnBinding b) -> bool {
+                for (const LogicalProjection* p : right_projs) {
+                    ColumnBinding next{};
+                    if (!ResolveThroughProjection(p, b, next)) {
+                        return false;
+                    }
+                    b = next;
+                }
+                return b.table_index.index == inner_agg->group_index.index &&
+                       b.column_index.index == 0;
+            };
+            auto resolve_left_binding = [&](const ColumnBinding& b) -> bool {
+                ColumnBinding resolved{};
+                if (!ResolveThroughProjection(left_proj, b, resolved)) {
+                    return false;
+                }
+                return ToBindingKey(resolved) == ToBindingKey(outer_get_key) ||
+                       ToBindingKey(resolved) == ToBindingKey(other_side_key);
+            };
+            single_is_guaranteed_match =
+                (resolve_left_binding(cond_lhs->binding) && resolve_right_binding(cond_rhs->binding)) ||
+                (resolve_left_binding(cond_rhs->binding) && resolve_right_binding(cond_lhs->binding));
+        }
+    }
+    const int plain_join_type =
+        (delim->join_type == JOIN_SINGLE && single_is_guaranteed_match)
+            ? JOIN_INNER
+            : delim->join_type;
     auto plain_join = std::make_unique<LogicalComparisonJoin>(plain_join_type);
     plain_join->dependent = false;
     plain_join->mark_index = delim->mark_index;
@@ -1139,6 +1251,10 @@ bool FindMatchingSemiFilteredAgg(std::unique_ptr<LogicalOperator>& node,
                                                     const auto* ae = dynamic_cast<const BoundAggregateExpression*>(
                                                         inner_agg->expressions[j].get());
                                                     if (!ae || ae->is_distinct ||
+                                                        ae->filter_expr != nullptr ||
+                                                        !ae->order_by.empty() ||
+                                                        ae->is_ordered_set ||
+                                                        !ae->direct_args.empty() ||
                                                         ae->function_name != need.first ||
                                                         ae->children.size() != 1) {
                                                         continue;
@@ -1303,7 +1419,12 @@ bool TryRewriteSelfJoinFilteredAgg(std::unique_ptr<LogicalOperator>& node, size_
                 aggs_ok = false;
                 break;
             }
-            if (ae->is_distinct || ae->children.size() != 1 ||
+            if (ae->is_distinct ||
+                ae->filter_expr != nullptr ||
+                !ae->order_by.empty() ||
+                ae->is_ordered_set ||
+                !ae->direct_args.empty() ||
+                ae->children.size() != 1 ||
                 (ae->function_name != "sum" &&
                  ae->function_name != "min" &&
                  ae->function_name != "max")) {
@@ -1480,6 +1601,16 @@ std::string CanonicalizeExpr(const Expression* expr,
             ss << "K:" << std::to_string(c->Hash());
             break;
         }
+        case ExpressionType::BOUND_SQL_VALUE: {
+            const auto* sv = static_cast<const BoundSqlValueExpression*>(expr);
+            ss << "SV:" << std::to_string(sv->Hash());
+            break;
+        }
+        case ExpressionType::BOUND_PARAM: {
+            const auto* p = static_cast<const BoundParamExpression*>(expr);
+            ss << "P:" << std::to_string(p->Hash());
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
             std::vector<std::string> args;
@@ -1532,10 +1663,26 @@ std::string CanonicalizeExpr(const Expression* expr,
         case ExpressionType::BOUND_AGGREGATE: {
             const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
             ss << "A:" << agg->function_name << ":" << agg->bound_agg.agg_hash << ":"
-               << (agg->is_distinct ? "D" : "A") << "(";
+               << (agg->is_distinct ? "D" : "A")
+               << (agg->is_ordered_set ? ":O" : "")
+               << (agg->distinct_keep_nulls ? ":N" : "") << "(";
             for (size_t i = 0; i < agg->children.size(); ++i) {
                 if (i > 0) ss << ",";
                 ss << CanonicalizeExpr(agg->children[i].get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            if (agg->filter_expr) {
+                ss << ";F=" << CanonicalizeExpr(agg->filter_expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            for (const auto& ord : agg->order_by) {
+                ss << ";OB(" << (ord.ascending ? "A" : "D") << (ord.nulls_first ? "F" : "L")
+                   << "," << ord.collation_tag << ")="
+                   << CanonicalizeExpr(ord.expr.get(), table_to_canon, ok);
+                if (!ok) return {};
+            }
+            for (const auto& da : agg->direct_args) {
+                ss << ";DA=" << CanonicalizeExpr(da.get(), table_to_canon, ok);
                 if (!ok) return {};
             }
             ss << ")";
@@ -1602,6 +1749,9 @@ void ComputeSignatures(LogicalOperator* op,
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_GET: {
             auto* get = static_cast<LogicalGet*>(op);
+            if (get->tablesample.method != TableSampleMethod::NONE) {
+                break;
+            }
             add_table(get->table_index.index, get);
             std::vector<std::string> fkeys;
             bool ok = true;
@@ -1753,7 +1903,7 @@ void ComputeSignatures(LogicalOperator* op,
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
             if (op->children.size() != 2 || !op->children[0] || !op->children[1]) break;
             auto* join = static_cast<LogicalComparisonJoin*>(op);
-            if (join->dependent || join->has_mark_index) break;
+            if (join->dependent || join->has_mark_index || join->null_keys_match) break;
             const auto& lsig = sigs[op->children[0].get()];
             const auto& rsig = sigs[op->children[1].get()];
             if (!lsig.eligible || !rsig.eligible) break;
@@ -2100,6 +2250,21 @@ bool RunOneCseRound(std::unique_ptr<LogicalOperator>& root, size_t& next_table_i
     return true;
 }
 
+bool ContainsRecursiveCte(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+        return true;
+    }
+    for (const auto& child : op->children) {
+        if (ContainsRecursiveCte(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 OptimizerPass CommonSubplanElimination::Pass() const {
@@ -2109,6 +2274,13 @@ OptimizerPass CommonSubplanElimination::Pass() const {
 std::unique_ptr<LogicalOperator> CommonSubplanElimination::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) {
         return nullptr;
+    }
+
+    if (ContainsRecursiveCte(plan.get())) {
+        for (auto& child : plan->children) {
+            child = Optimize(std::move(child));
+        }
+        return plan;
     }
 
     size_t next_table_index = FindMaxTableIndex(plan.get()) + 100;

@@ -4,27 +4,36 @@ extern "C" {
 #include "postgres.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/stratnum.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "mb/pg_wchar.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/params.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/value.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/plancat.h"
+#include "partitioning/partbounds.h"
+#include "partitioning/partdesc.h"
+#include "rewrite/rewriteHandler.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
+#include "utils/partcache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -99,6 +108,12 @@ IsExecutorSupportedWindowKind(yaap::WindowFunctionKind k) noexcept
 		case yaap::WindowFunctionKind::AVG:
 		case yaap::WindowFunctionKind::MIN:
 		case yaap::WindowFunctionKind::MAX:
+		case yaap::WindowFunctionKind::FIRST_VALUE:
+		case yaap::WindowFunctionKind::LAST_VALUE:
+		case yaap::WindowFunctionKind::NTH_VALUE:
+		case yaap::WindowFunctionKind::NTILE:
+		case yaap::WindowFunctionKind::PERCENT_RANK:
+		case yaap::WindowFunctionKind::CUME_DIST:
 			return true;
 		default:
 			return false;
@@ -145,12 +160,70 @@ MakeBoolNotExpr(std::unique_ptr<yaap::Expression> arg)
 	return fn;
 }
 
+inline std::unique_ptr<yaap::BoundFunctionExpression>
+MakeBoolIsFalseExpr(bool invert, std::unique_ptr<yaap::Expression> arg)
+{
+	const NativeKernelId kid = invert ? NativeKernelId::kIsNotFalse : NativeKernelId::kIsFalse;
+	const char *nm = invert ? "is_not_false" : "is_false";
+	auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+		kid, nm, {LogicalType::Boolean()}, LogicalType::Boolean());
+	auto fn = std::make_unique<yaap::BoundFunctionExpression>(nm, std::move(bf), LogicalType::Boolean());
+	fn->children.push_back(std::move(arg));
+	return fn;
+}
 
+std::unique_ptr<yaap::Expression> ExpandDistinctExprCase(
+    std::unique_ptr<yaap::Expression> eq_expr);
+std::unique_ptr<yaap::Expression> ExpandNullIfCase(
+    std::unique_ptr<yaap::Expression> a,
+    std::unique_ptr<yaap::Expression> b,
+    uint32_t opfuncid,
+    uint32_t inputcollid,
+    bool reconcile_untyped_dec,
+    LogicalType ret_lt,
+    TypeRegistry &reg);
+std::unique_ptr<yaap::Expression> ExpandScalarArrayOp(
+    std::unique_ptr<yaap::Expression> lhs,
+    std::vector<std::unique_ptr<yaap::Expression>> elems,
+    bool use_or,
+    const std::string &opname,
+    uint32_t opfuncid,
+    uint32_t inputcollid,
+    TypeRegistry &reg);
+
+
+struct RowComparePairMeta {
+	uint32_t lt_opno = 0;
+	uint32_t lt_func = 0;
+	uint32_t gt_opno = 0;
+	uint32_t gt_func = 0;
+	uint32_t eq_opno = 0;
+	uint32_t eq_func = 0;
+	uint32_t last_opno = 0;
+	uint32_t last_func = 0;
+	uint32_t input_collid = 0;
+};
+
+std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
+	int cmptype,
+	const std::vector<RowComparePairMeta> &pairs,
+	std::vector<std::unique_ptr<yaap::Expression>> &largs,
+	std::vector<std::unique_ptr<yaap::Expression>> &rargs,
+	TypeRegistry &reg);
+
+std::unique_ptr<yaap::Expression> CastOrAdoptType(
+    std::unique_ptr<yaap::Expression> expr,
+    const LogicalType &target,
+    TypeRegistry &reg);
+bool ExpressionContainsSubquery(const yaap::Expression *expr);
 std::string ExpressionSemanticKey(yaap::Expression *expression);
 std::string DerivedColumnName(yaap::Expression *expression, size_t index);
 LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
                                     const LogicalType &pg_bound_ret,
                                     const std::vector<std::unique_ptr<yaap::Expression>> &args);
+void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
+                       std::vector<std::unique_ptr<yaap::Expression>> &args,
+                       TypeRegistry &reg);
 bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
                                      std::unique_ptr<yaap::LogicalOperator> &input,
                                      QueryBinder &binder);
@@ -161,6 +234,11 @@ std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
     std::unique_ptr<yaap::Expression> expression);
+std::unique_ptr<yaap::LogicalOperator> WrapArraySublinkPlan(
+    QueryBinder &binder,
+    std::unique_ptr<yaap::LogicalOperator> sub_plan,
+    const LogicalType &sublink_lt,
+    std::unique_ptr<yaap::BoundConstantExpression> empty_arr_const);
 
 }  // namespace binder_detail
 

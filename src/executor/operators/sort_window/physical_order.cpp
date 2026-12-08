@@ -20,6 +20,7 @@ extern "C" {
 #include "functions/kernels/kernel_common.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
+#include "types/temporal_compare.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/execution_slots.hpp"
@@ -105,6 +106,10 @@ CompareOrderSortStrings(const char *lhs_ptr,
 						uint8_t col_flags,
 						Oid collation_oid)
 {
+	if ((col_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
@@ -463,14 +468,22 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
    case TdcColumnKind::INT128:     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Decimal()); break;
    case TdcColumnKind::FLOAT32:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Real()); break;
    case TdcColumnKind::FLOAT64:    type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Double()); break;
-   case TdcColumnKind::STRING_REF: type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar()); break;
+   case TdcColumnKind::STRING_REF:
+    if ((col.flags & kTdcColFlagIsInterval) != 0)
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Interval());
+    else if ((col.flags & kTdcColFlagIsTimetz) != 0)
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Timetz());
+    else
+     type = PgEdgeCodec::PgTypeOidForLogicalType(LogicalType::Varchar());
+    break;
   }
   TupleDescInitEntry(s.desc, k + 1, nullptr, type, -1, 0);
   attrs[k] = k + 1;
   Oid lt, gt;
   get_sort_group_operators(type, true, false, true, &lt, nullptr, &gt, nullptr);
   operators[k] = keys == nullptr || keys[k].asc ? lt : gt;
-  collations[k] = col.kind == TdcColumnKind::STRING_REF
+  collations[k] = (col.kind == TdcColumnKind::STRING_REF &&
+                   (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0)
    ? ((keys != nullptr && OidIsValid(keys[k].collation_oid))
        ? keys[k].collation_oid
        : PgEdgeCodec::PgCCollationOid())
@@ -524,6 +537,12 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
    case TdcColumnKind::STRING_REF: {
     VecStringRef ref; memcpy(&ref, value, sizeof(ref));
     const char *ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
+    if ((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0)
+    {
+     s.slot->tts_values[k] = yaap::postgres::PgEdgeCodec::EncodeTemporalDatum(
+      ptr, ref.len, (col.flags & kTdcColFlagIsInterval) != 0);
+     break;
+    }
     uint32_t out_len = ref.len;
     if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
     {
@@ -931,7 +950,10 @@ PhysicalOrder::GetGlobalSourceState(ExecCtx &ctx)
 		state->key_layout_dp = desc_->body.order.key_layout;
 	if (!DsaPointerIsValid(state->payload_layout_dp) && desc_ != nullptr)
 		state->payload_layout_dp = desc_->body.order.payload_layout;
-	state->limit_count = limit_count_ > 0 ? limit_count_ : (desc_ != nullptr ? desc_->body.order.limit_count : 0);
+	state->has_limit = has_limit_ || (desc_ != nullptr && desc_->body.order.has_limit);
+	state->limit_count = state->has_limit
+		? (has_limit_ ? limit_count_ : (desc_ != nullptr ? desc_->body.order.limit_count : 0))
+		: 0;
 	state->limit_offset = limit_offset_ > 0 ? limit_offset_ : (desc_ != nullptr ? desc_->body.order.limit_offset : 0);
 	state->limit_with_ties = limit_with_ties_ || (desc_ != nullptr && desc_->body.order.limit_with_ties);
 	if (DsaPointerIsValid(state->sort_keys_dp))
@@ -972,7 +994,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 		const bool empty_input = global.shared_payload->segment_backed
 			? (global.shared_payload->segment_row_count == 0)
 			: (global.payload == nullptr || pg_atomic_read_u32(&global.payload->row_count) == 0);
-		if (empty_input)
+		if (empty_input || (global.has_limit && global.limit_count == 0))
 		{
 			if (global.shared_payload->segment_backed)
 			{
@@ -1051,7 +1073,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (!global.limit_with_ties && global.limit_count > 0 &&
+		if (!global.limit_with_ties && global.has_limit &&
 			local.emitted_rows >= global.limit_count)
 		{
 			local.done = true;
@@ -1090,7 +1112,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 		}
 		Gather(global.payload_layout, row, row_ptr, out, out.count++);
 		++local.emitted_rows;
-		if (global.limit_with_ties && global.limit_count > 0 &&
+		if (global.limit_with_ties && global.has_limit &&
 			local.emitted_rows == global.limit_count && local.tie_anchor == nullptr)
 		{
 			const uint32_t heap_bytes = TupleDataCollectionRequiredHeapBytesForRow(

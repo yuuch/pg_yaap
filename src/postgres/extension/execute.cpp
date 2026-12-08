@@ -34,6 +34,7 @@ extern bool pg_yaap_trace_execution_path;
 
 /* Non-null sentinel confirming executor state completed plan initialization. */
 static char pgyaap_parallel_scheduler_sentinel;
+static char pgyaap_recursive_plan_sentinel;
 extern "C" {
 
 bool
@@ -76,6 +77,23 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state_ptr)
 		if (optimizer_bundle != nullptr)
 		{
 			state->requires_leader_only = optimizer_bundle->requires_leader_only;
+			if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
+			{
+				if (pg_yaap_trace_hooks)
+				{
+					const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
+					const char *desc_cstr = desc.c_str();
+					yaap::postgres::InvokePgKernelCall([&]() {
+						elog(LOG,
+							 "pg_yaap: deferring recursive optimizer plan execution optimizer_plan=%s",
+							 desc_cstr);
+					});
+				}
+				MemoryContextSwitchTo(old_context);
+				state->parallel_scheduler = &pgyaap_parallel_scheduler_sentinel;
+				state->parallel_plan = &pgyaap_recursive_plan_sentinel;
+				return true;
+			}
 			if (pg_yaap_trace_hooks)
 			{
 				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
@@ -131,20 +149,27 @@ pg_yaap_delete_plan(PgYaapQueryState *state_ptr)
 	state->parallel_scheduler = nullptr;
 	if (state->parallel_plan != nullptr)
 	{
-		auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(state->parallel_plan);
-		state->parallel_plan = nullptr;
-
-		/*
-		 * Never call FlushErrorState() here: pg_yaap_delete_plan runs inside a
-		 * MemoryContext reset callback during transaction abort, where
-		 * FlushErrorState() would clobber PostgreSQL's active errordata stack.
-		 */
-		try
+		if (state->parallel_plan == &pgyaap_recursive_plan_sentinel)
 		{
-			delete root;
+			state->parallel_plan = nullptr;
 		}
-		catch (...)
+		else
 		{
+			auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(state->parallel_plan);
+			state->parallel_plan = nullptr;
+
+			/*
+			 * Never call FlushErrorState() here: pg_yaap_delete_plan runs inside a
+			 * MemoryContext reset callback during transaction abort, where
+			 * FlushErrorState() would clobber PostgreSQL's active errordata stack.
+			 */
+			try
+			{
+				delete root;
+			}
+			catch (...)
+			{
+			}
 		}
 	}
 
@@ -180,8 +205,20 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state_ptr,
 	if (state->parallel_plan == nullptr)
 		ereport(ERROR,
 			(errmsg("pg_yaap: executor state is registered without a physical plan")));
-
-	bool ok = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+	bool ok = yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
+		if (state->parallel_plan == &pgyaap_recursive_plan_sentinel)
+		{
+			state->parallel_plan = nullptr;
+			pg_yaap::OptimizerPlanBundle *optimizer_bundle =
+				(queryDesc != nullptr && queryDesc->plannedstmt != nullptr)
+					? pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt)
+					: nullptr;
+			if (optimizer_bundle == nullptr)
+				ereport(ERROR,
+						(errmsg("pg_yaap: recursive optimizer plan bundle not found")));
+			return pg_yaap::ExecuteRecursiveOptimizerPlan(
+				queryDesc, state, *optimizer_bundle, &failure_reason);
+		}
 		return pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
 	});
 
@@ -197,6 +234,13 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state_ptr,
 		elog(LOG, "pg_yaap_path: path=pipeline detail=yaap_pipeline");
 
 	return true;
+}
+
+const char *
+pg_yaap_get_explain_stats(PgYaapQueryState *state_ptr)
+{
+	auto *state = reinterpret_cast<pg_yaap::PgYaapQueryState *>(state_ptr);
+	return state != nullptr ? state->explain_analyze_stats : nullptr;
 }
 
 }  /* extern "C" */

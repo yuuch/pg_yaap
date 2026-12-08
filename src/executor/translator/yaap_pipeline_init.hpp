@@ -22,6 +22,15 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 							   pg_yaap::PgYaapQueryState *state,
 							   const OptimizerPlanBundle &bundle);
 
+bool
+PlanContainsRecursiveCte(const OptimizerPlanBundle &bundle);
+
+bool
+ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
+							  pg_yaap::PgYaapQueryState *state,
+							  const OptimizerPlanBundle &bundle,
+							  const char **failure_reason);
+
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);
 

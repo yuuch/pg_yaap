@@ -28,12 +28,75 @@ struct PgFuncBindingPayload {
 
 static_assert(std::is_trivially_copyable_v<PgFuncBindingPayload>);
 
+static constexpr uint64_t kPgHostArrayConstructMagic = UINT64_C(0x5941524350473134);
+static constexpr uint64_t kPgHostScalarArrayOpMagic = UINT64_C(0x5953414F50473134);
+
+struct PgArrayConstructPayloadHeader {
+	uint64_t magic = kPgHostArrayConstructMagic;
+	uint32_t elem_type_oid = 0;
+	uint32_t array_type_oid = 0;
+	uint16_t n_elems = 0;
+	int16_t typlen = 0;
+	uint8_t typbyval = 0;
+	char typalign = 0;
+	uint8_t _pad[2]{};
+	PgColumnCodecSpec return_codec{};
+	/* Followed by PgColumnCodecSpec arg_codecs[n_elems]. */
+};
+
+static_assert(std::is_trivially_copyable_v<PgArrayConstructPayloadHeader>);
+
+struct PgScalarArrayOpPayload {
+	uint64_t magic = kPgHostScalarArrayOpMagic;
+	uint32_t op_func_oid = 0;
+	uint32_t input_collid = 0;
+	uint32_t elem_type_oid = 0;
+	uint8_t use_or = 1;
+	uint8_t fn_strict = 1;
+	uint8_t provolatile = 0;
+	uint8_t _pad = 0;
+	PgColumnCodecSpec lhs_codec{};
+	PgColumnCodecSpec arr_codec{};
+};
+
+static_assert(std::is_trivially_copyable_v<PgScalarArrayOpPayload>);
+
+inline bool
+IsPgArrayConstructPayload(const uint8_t *data, size_t len) noexcept
+{
+	if (data == nullptr || len < sizeof(PgArrayConstructPayloadHeader))
+		return false;
+	uint64_t magic = 0;
+	std::memcpy(&magic, data, sizeof(magic));
+	return magic == kPgHostArrayConstructMagic;
+}
+
+inline bool
+IsPgScalarArrayOpPayload(const uint8_t *data, size_t len) noexcept
+{
+	if (data == nullptr || len != sizeof(PgScalarArrayOpPayload))
+		return false;
+	uint64_t magic = 0;
+	std::memcpy(&magic, data, sizeof(magic));
+	return magic == kPgHostScalarArrayOpMagic;
+}
+
+inline bool
+IsPgScalarFuncPayload(const uint8_t *data, size_t len) noexcept
+{
+	return data != nullptr &&
+		   len == sizeof(PgFuncBindingPayload) &&
+		   !IsPgArrayConstructPayload(data, len) &&
+		   !IsPgScalarArrayOpPayload(data, len);
+}
+
 class FunctionBinder {
 public:
 	static std::unique_ptr<yaap::Expression> MakeExplicitCast(
 		std::unique_ptr<yaap::Expression> child,
 		const yaap::core::LogicalType &target_type,
-		yaap::core::TypeRegistry &reg);
+		yaap::core::TypeRegistry &reg,
+		bool enforce_numeric_typmod = false);
 
 	static std::unique_ptr<yaap::Expression> BindFuncExpr(
 		uint32_t func_oid,

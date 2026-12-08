@@ -25,6 +25,8 @@ public:
 enum class ExpressionType {
 	BOUND_COLUMN_REF,
 	BOUND_CONSTANT,
+	BOUND_SQL_VALUE,
+	BOUND_PARAM,
 	BOUND_AGGREGATE,
 	BOUND_COMPARISON,
 	BOUND_FUNCTION,
@@ -186,12 +188,62 @@ public:
 	uint64_t Hash() const override;
 };
 
+class BoundSqlValueExpression : public Expression {
+public:
+	uint16_t op_tag = 0;
+	uint32_t type_tag = 0;
+	int32_t typmod = -1;
+	std::string name;
+
+	BoundSqlValueExpression(uint16_t op_tag,
+							uint32_t type_tag,
+							int32_t typmod,
+							std::string name,
+							core::LogicalType ret_type)
+		: Expression(ExpressionType::BOUND_SQL_VALUE, ret_type),
+		  op_tag(op_tag),
+		  type_tag(type_tag),
+		  typmod(typmod),
+		  name(std::move(name)) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
+class BoundParamExpression : public Expression {
+public:
+	uint32_t param_id = 0;
+	uint32_t type_tag = 0;
+	int32_t typmod = -1;
+	uint32_t collation_tag = 0;
+	std::string name;
+
+	BoundParamExpression(uint32_t param_id,
+						 uint32_t type_tag,
+						 int32_t typmod,
+						 uint32_t collation_tag,
+						 std::string name,
+						 core::LogicalType ret_type)
+		: Expression(ExpressionType::BOUND_PARAM, ret_type),
+		  param_id(param_id),
+		  type_tag(type_tag),
+		  typmod(typmod),
+		  collation_tag(collation_tag),
+		  name(std::move(name)) {}
+
+	std::unique_ptr<Expression> Copy() const override;
+	bool Equals(const Expression &other) const override;
+	uint64_t Hash() const override;
+};
+
 class BoundFunctionExpression : public Expression {
 public:
 	std::string function_name;
 	core::BoundFunction bound_fn{};
 	uint32_t winref = 0;  /* Non-zero when originating from a window expression reference */
 	std::vector<std::unique_ptr<Expression>> children;
+	std::unique_ptr<Expression> filter_expr; /* Optional FILTER (WHERE ...) on window calls */
 
 	explicit BoundFunctionExpression(std::string function_name)
 		: Expression(ExpressionType::BOUND_FUNCTION),
@@ -216,12 +268,24 @@ public:
 	uint64_t Hash() const override;
 };
 
+struct AggregateOrderKey {
+	std::unique_ptr<Expression> expr;
+	bool ascending = true;
+	bool nulls_first = false;
+	uint32_t collation_tag = 0;
+};
+
 class BoundAggregateExpression : public Expression {
 public:
 	std::string function_name;
 	core::BoundAggregateFunction bound_agg{};
 	bool is_distinct = false;
+	bool is_ordered_set = false;
+	bool distinct_keep_nulls = false;
 	std::vector<std::unique_ptr<Expression>> children;
+	std::unique_ptr<Expression> filter_expr;
+	std::vector<AggregateOrderKey> order_by;
+	std::vector<std::unique_ptr<Expression>> direct_args;
 
 	BoundAggregateExpression(std::string function_name,
 							 core::BoundAggregateFunction bound_agg,
@@ -234,8 +298,11 @@ public:
 
 	std::unique_ptr<BoundAggregateExpression> CloneHeader() const
 	{
-		return std::make_unique<BoundAggregateExpression>(
+		auto copy = std::make_unique<BoundAggregateExpression>(
 			function_name, bound_agg, is_distinct, return_type);
+		copy->is_ordered_set = is_ordered_set;
+		copy->distinct_keep_nulls = distinct_keep_nulls;
+		return copy;
 	}
 
 	std::unique_ptr<Expression> Copy() const override;

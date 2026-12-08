@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "nodes/parsenodes.h"
+#include "nodes/params.h"
 #include "nodes/plannodes.h"
 #include "utils/memutils.h"
 
@@ -10,7 +11,7 @@
 extern "C" {
 #endif
 
-bool pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle);
+bool pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void **out_bundle);
 void pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *bundle);
 uint64 pg_yaap_register_optimizer_plan_id(void *bundle, MemoryContext owner_mcxt);
 void pg_yaap_retain_optimizer_plan_id(uint64 plan_id, MemoryContext owner_mcxt);

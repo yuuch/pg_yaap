@@ -221,11 +221,22 @@ bool RewriteLiftedFiltersThroughProjection(LogicalProjection& projection,
                 case ExpressionType::BOUND_CAST:
                     rewrite_allowed_refs(static_cast<BoundCastExpression*>(expr.get())->child);
                     break;
-                case ExpressionType::BOUND_AGGREGATE:
-                    for (auto& ch : static_cast<BoundAggregateExpression*>(expr.get())->children) {
+                case ExpressionType::BOUND_AGGREGATE: {
+                    auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
+                    for (auto& ch : agg->children) {
                         rewrite_allowed_refs(ch);
                     }
+                    if (agg->filter_expr) {
+                        rewrite_allowed_refs(agg->filter_expr);
+                    }
+                    for (auto& ok : agg->order_by) {
+                        rewrite_allowed_refs(ok.expr);
+                    }
+                    for (auto& da : agg->direct_args) {
+                        rewrite_allowed_refs(da);
+                    }
                     break;
+                }
                 default:
                     break;
             }
@@ -268,6 +279,9 @@ bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
     const size_t initial_group_count = aggregate.groups.size();
     const size_t initial_name_count = aggregate.group_names.size();
     const bool originally_ungrouped = aggregate.groups.empty();
+    if (originally_ungrouped) {
+        return lifted_filters.empty();
+    }
 
     std::map<std::string, size_t> group_indexes;
     for (size_t i = 0; i < aggregate.groups.size(); ++i) {

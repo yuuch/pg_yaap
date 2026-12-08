@@ -117,18 +117,22 @@ bool JoinOrderOptimizer::IsSafeJoinOrderTree(LogicalOperator* op) {
 
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_GET:
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_VALUES:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
         case LogicalOperatorType::LOGICAL_DISTINCT:
         case LogicalOperatorType::LOGICAL_SET_OPERATION:
         case LogicalOperatorType::LOGICAL_CTE_REF:
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
         case LogicalOperatorType::LOGICAL_WINDOW:
             return true;
         case LogicalOperatorType::LOGICAL_FILTER:
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
             return op->children.size() == 1 && op->children[0] && IsSafeJoinOrderTree(op->children[0].get());
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:

@@ -26,6 +26,7 @@ extern "C" {
 #include "expression/expr_executor.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "types/logical_type.hpp"
+#include "types/window_range_offset.hpp"
 
 namespace pg_yaap {
 
@@ -60,6 +61,9 @@ enum class OpKind : uint8_t {
 	MATERIALIZE = 12,
 	WINDOW = 13,
 	LIMIT = 14,
+	DUMMY_SCAN = 15,
+	VALUES_SCAN = 16,
+	EXPAND_ROWS = 17,
 };
 
 /*
@@ -269,6 +273,7 @@ enum class HashJoinMatchMode : uint8_t {
 	MARK = 7,
 	MARK_FILTER_NOT = 8,
 	FULL = 9,
+	SINGLE = 10,
 };
 
 inline bool HashJoinTracksBuildMatches(HashJoinMatchMode mode) {
@@ -392,10 +397,57 @@ struct CrossProductOpBody {
  * any C++ class; the operator's GlobalSinkState/GlobalSourceState C++ object
  * holds a *view* via dsa_get_address() on every method call.
  * ------------------------------------------------------------------------- */
+struct DummyScanSharedPayload {
+	pg_atomic_uint32 emitted;
+	uint32_t         _pad;
+};
+
+struct ValuesScanSharedPayload {
+	pg_atomic_uint32 next_row;
+	uint32_t         total_rows;
+	uint8_t          has_decimal_special;
+	uint8_t          _pad[7];
+};
+
+struct SeqScanPartitionDesc {
+	Oid         relid;
+	uint16_t    n_attno_map;
+	uint16_t    _pad0;
+	dsa_pointer attno_map;  /* int16_t[n_attno_map] */
+};
+
+struct SeqScanPartitionRuntimeState {
+	ParallelBlockTableScanDescData pbscan;
+	BlockNumber                    nblocks;
+	uint32_t                       _pad;
+};
+
 struct SeqScanSharedPayload {
 	ParallelBlockTableScanDescData pbscan;
 	BlockNumber                    total_blocks;
+	uint32_t                       n_partitions;
+	uint32_t                       sample_seed;
+	uint32_t                       _sample_pad;
+	/* When n_partitions > 0, followed in the same DSA allocation by
+	 * SeqScanPartitionRuntimeState[n_partitions] aligned to
+	 * alignof(SeqScanPartitionRuntimeState). */
 };
+
+inline size_t
+SeqScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(SeqScanPartitionRuntimeState);
+	return (sizeof(SeqScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline SeqScanPartitionRuntimeState *
+SeqScanPartitionStates(SeqScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<SeqScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + SeqScanPartitionStatesOffset());
+}
 
 struct HashJoinLocalBuildRegistryEntry {
 	dsa_pointer build_keys_dp;
@@ -604,16 +656,29 @@ struct SortKeyDesc {
  * via *separate* dsa_pointer allocations or by inlining in a sibling FAM
  * struct (HashAgg/Order use the latter, see comments at struct site).
  * ------------------------------------------------------------------------- */
+enum class TableSampleModeDesc : uint8_t {
+	NONE      = 0,
+	SYSTEM    = 1,
+	BERNOULLI = 2,
+};
+
 struct SeqScanOpBody {
 	Oid                       relid;
+	uint32_t                  n_partitions;
 	dsa_pointer               input_schema;        /* SchemaDescriptor */
 	dsa_pointer               output_schema;       /* SchemaDescriptor (may equal input_schema) */
 	dsa_pointer               filter_inputs;       /* FilterInputDesc[n_filter_inputs] */
 	dsa_pointer               shared_payload;      /* SeqScanSharedPayload */
+	dsa_pointer               partitions;          /* SeqScanPartitionDesc[n_partitions] */
 	SerializedExprProgramDesc filter_program;
 	uint16_t                  n_filter_inputs;
 	uint8_t                   n_runtime_filters;
-	uint8_t                   _rf_pad[5];
+	uint8_t                   is_partitioned;
+	uint8_t                   sample_mode;         /* TableSampleModeDesc */
+	uint8_t                   sample_has_seed;
+	uint8_t                   _sample_pad[2];
+	uint32_t                  sample_seed;
+	uint64_t                  sample_cutoff;
 	SeqScanRuntimeFilterDesc  runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
@@ -637,18 +702,30 @@ struct DelimScanOpBody {
 	dsa_pointer shared_payload;      /* HashAggSharedPayload wrapper */
 };
 
+struct DummyScanOpBody {
+	dsa_pointer output_schema;       /* SchemaDescriptor */
+	dsa_pointer shared_payload;      /* DummyScanSharedPayload */
+};
+
+struct ValuesScanOpBody {
+	dsa_pointer output_schema;       /* SchemaDescriptor */
+	dsa_pointer layout;              /* TupleDataLayout */
+	dsa_pointer tdc;                 /* TupleDataCollection */
+	dsa_pointer shared_payload;      /* ValuesScanSharedPayload */
+};
+
 struct OrderOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
 	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] */
 	dsa_pointer key_layout;          /* TupleDataLayout for sort-key row storage */
 	dsa_pointer payload_layout;      /* TupleDataLayout for full payload row storage */
 	dsa_pointer shared_payload;      /* OrderSharedPayload; may be Invalid until activation */
-	uint64_t    limit_count;         /* >0: emit at most limit_count rows (after offset) */
+	uint64_t    limit_count;         /* when has_limit: emit at most limit_count rows (after offset) */
 	uint64_t    limit_offset;        /* >0: skip limit_offset rows before emitting */
 	uint32_t    max_rows;
 	uint16_t    n_sort_keys;
 	bool        limit_with_ties;
-	uint8_t     _pad0;
+	bool        has_limit;
 };
 
 struct TopNOpBody {
@@ -663,21 +740,28 @@ struct TopNOpBody {
 };
 
 enum class WindowFuncKind : uint8_t {
-	ROW_NUMBER = 0,
-	RANK       = 1,
-	DENSE_RANK = 2,
-	LAG        = 3,
-	LEAD       = 4,
-	SUM        = 5,
-	COUNT      = 6,
-	AVG        = 7,
-	MIN        = 8,
-	MAX        = 9,
+	ROW_NUMBER   = 0,
+	RANK         = 1,
+	DENSE_RANK   = 2,
+	LAG          = 3,
+	LEAD         = 4,
+	SUM          = 5,
+	COUNT        = 6,
+	AVG          = 7,
+	MIN          = 8,
+	MAX          = 9,
+	FIRST_VALUE  = 10,
+	LAST_VALUE   = 11,
+	NTH_VALUE    = 12,
+	NTILE        = 13,
+	PERCENT_RANK = 14,
+	CUME_DIST    = 15,
 };
 
 enum class WindowFrameModeDesc : uint8_t {
-	RANGE = 0,
-	ROWS  = 1,
+	RANGE  = 0,
+	ROWS   = 1,
+	GROUPS = 2,
 };
 
 enum class WindowFrameBoundDesc : uint8_t {
@@ -688,13 +772,22 @@ enum class WindowFrameBoundDesc : uint8_t {
 	UNBOUNDED_FOLLOWING = 4,
 };
 
+enum class WindowFrameExcludeDesc : uint8_t {
+	NO_OTHERS   = 0,
+	CURRENT_ROW = 1,
+	GROUP       = 2,
+	TIES        = 3,
+};
+
 struct WindowFuncDesc {
-	WindowFuncKind       kind;
-	WindowFrameModeDesc  frame_mode;
-	WindowFrameBoundDesc frame_start;
-	WindowFrameBoundDesc frame_end;
+	WindowFuncKind         kind;
+	WindowFrameModeDesc    frame_mode;
+	WindowFrameBoundDesc   frame_start;
+	WindowFrameBoundDesc   frame_end;
+	WindowFrameExcludeDesc frame_exclude;
 	uint16_t             arg_col_idx;     /* index in input TupleDataLayout; UINT16_MAX if none */
 	uint16_t             default_col_idx; /* index in input TupleDataLayout for LAG/LEAD default; UINT16_MAX if none */
+	uint16_t             arg2_col_idx;    /* index in input TupleDataLayout for NTH_VALUE n; UINT16_MAX if none */
 	uint8_t                  out_chunk_slot;   /* destination chunk slot in output DataChunk */
 	yaap::core::PhysicalType out_storage_phys; /* output slot PhysicalType storage bank */
 	uint8_t                  out_is_decimal;   /* 1 if scaled decimal output */
@@ -705,7 +798,12 @@ struct WindowFuncDesc {
 	/* Collation ordering MIN/MAX over a string argument (InvalidOid: bytewise).
 	 * Partition rows are compared with it, like ORDER BY does for sort keys. */
 	Oid                  arg_collation_oid;
-	uint32_t             _pad1;
+	uint16_t             filter_col_idx;  /* index in input TupleDataLayout for FILTER (WHERE ...); UINT16_MAX if none */
+	uint8_t              order_key_is_decimal;
+	int8_t               order_key_scale;
+	Oid                  order_key_type_oid;
+	yaap::core::WindowRangeOffset start_range_offset;
+	yaap::core::WindowRangeOffset end_range_offset;
 };
 
 struct WindowOpBody {
@@ -725,6 +823,14 @@ struct LimitOpBody {
 	dsa_pointer shared_payload;
 	uint64_t    limit_count;
 	uint64_t    limit_offset;
+	bool        has_limit;
+	uint8_t     _pad0[7];
+};
+
+struct ExpandRowsOpBody {
+	dsa_pointer schema;
+	uint16_t    count_slot;
+	uint16_t    _pad[3];
 };
 struct OutputOpBody {
 	dsa_pointer input_schema;        /* SchemaDescriptor */
@@ -743,6 +849,12 @@ struct OutputOpBody {
 	 * appear in two pipelines but each pipeline references the operator via
 	 * a single child index).
 	 * ------------------------------------------------------------------------- */
+struct OpRuntimeStats {
+	pg_atomic_uint64 rows_out;
+	pg_atomic_uint64 elapsed_ns;
+	pg_atomic_uint64 calls;
+};
+
 struct OpDescriptor {
 	OpKind   kind;
 	uint8_t  n_children;
@@ -752,9 +864,12 @@ struct OpDescriptor {
 	 * also carry the identity of the build payload they consume. */
 	uint32_t operator_id;
 	uint32_t build_operator_id;
+	OpRuntimeStats stats;
 
 	union OpBodyUnion {
 		SeqScanOpBody seq_scan;
+		DummyScanOpBody dummy_scan;
+		ValuesScanOpBody values_scan;
 		DelimScanOpBody delim_scan;
         MaterializeOpBody materialize;
 		HashAggOpBody hash_agg;
@@ -766,6 +881,7 @@ struct OpDescriptor {
 		OutputOpBody  output;
 		FilterOpBody  filter;
 		LimitOpBody   limit;
+		ExpandRowsOpBody expand_rows;
 		ProjectOpBody project;
 		WindowOpBody  window;
 	} body;
@@ -793,6 +909,8 @@ struct PipelineDescriptor {
 };
 
 /* Lazy GlobalSinkState publication helpers using `OpDescriptor *desc_`. */
+OpDescriptor *GetOperatorDescriptor(const PhysicalOperator *op);
+const char *OpKindName(OpKind kind) noexcept;
 void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
 dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
 void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
@@ -811,6 +929,7 @@ dsa_pointer     SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area
  * block for publication through PipelineSharedControl.pipelines_root.
  * ------------------------------------------------------------------------- */
 dsa_pointer LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa);
+void FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines);
 
 /* -------------------------------------------------------------------------
  * §8.5.4.4 Worker entry point.

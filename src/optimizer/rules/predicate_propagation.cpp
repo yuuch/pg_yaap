@@ -17,6 +17,10 @@ bool CanPropagateNativeEquality(const BoundFunctionExpression* fn) {
     if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
         return false;
     }
+    if (fn->children[0]->return_type.TrimsTrailingSpaces() !=
+        fn->children[1]->return_type.TrimsTrailingSpaces()) {
+        return false;
+    }
     for (const auto& ch : fn->children) {
         const auto& t = ch->return_type;
         if (t.IsStringLike() && !t.SupportsByteHashEq()) {
@@ -208,6 +212,16 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
             ss << "const(" << (constant->IsNull() ? "NULL" : constant->Text()) << ")";
             break;
         }
+        case ExpressionType::BOUND_SQL_VALUE: {
+            auto* sv = static_cast<BoundSqlValueExpression*>(expression);
+            ss << "sqlval(" << sv->name << ")";
+            break;
+        }
+        case ExpressionType::BOUND_PARAM: {
+            auto* p = static_cast<BoundParamExpression*>(expression);
+            ss << "param(" << p->param_id << ":" << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ")";
+            break;
+        }
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             ss << "fn(" << function->function_name << ":";
@@ -222,12 +236,25 @@ std::string PredicatePropagation::SerializeExpression(Expression* expression) co
         }
         case ExpressionType::BOUND_AGGREGATE: {
             auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
-            ss << "agg(" << aggregate->function_name << ":";
+            ss << "agg(" << aggregate->function_name << ":"
+               << (aggregate->is_distinct ? "D:" : "A:")
+               << (aggregate->is_ordered_set ? "O:" : "")
+               << (aggregate->distinct_keep_nulls ? "N:" : "");
             for (size_t i = 0; i < aggregate->children.size(); ++i) {
                 if (i > 0) {
                     ss << ",";
                 }
                 ss << SerializeExpression(aggregate->children[i].get());
+            }
+            if (aggregate->filter_expr) {
+                ss << ":filter=" << SerializeExpression(aggregate->filter_expr.get());
+            }
+            for (const auto& ok : aggregate->order_by) {
+                ss << ":ord(" << (ok.ascending ? "A" : "D") << (ok.nulls_first ? "F" : "L")
+                   << "," << ok.collation_tag << ")=" << SerializeExpression(ok.expr.get());
+            }
+            for (const auto& da : aggregate->direct_args) {
+                ss << ":dir=" << SerializeExpression(da.get());
             }
             ss << ")";
             break;
@@ -521,7 +548,8 @@ PredicatePropagation::BuildPropagatedFilters(const std::map<ColumnBindingKey, Eq
                 ? type_it->second
                 : cls.constant->return_type;
             if ((col_type.IsStringLike() && !col_type.SupportsByteHashEq()) ||
-                (cls.constant->return_type.IsStringLike() && !cls.constant->return_type.SupportsByteHashEq())) {
+                (cls.constant->return_type.IsStringLike() && !cls.constant->return_type.SupportsByteHashEq()) ||
+                col_type.TrimsTrailingSpaces() != cls.constant->return_type.TrimsTrailingSpaces()) {
                 continue;
             }
             auto column = std::make_unique<BoundColumnRefExpression>(
@@ -579,7 +607,8 @@ std::vector<std::unique_ptr<Expression>> PredicatePropagation::BuildPropagatedEq
                 const auto left_type = left_type_it != cls.column_types.end() ? left_type_it->second : fallback_type;
                 const auto right_type = right_type_it != cls.column_types.end() ? right_type_it->second : fallback_type;
                 if ((left_type.IsStringLike() && !left_type.SupportsByteHashEq()) ||
-                    (right_type.IsStringLike() && !right_type.SupportsByteHashEq())) {
+                    (right_type.IsStringLike() && !right_type.SupportsByteHashEq()) ||
+                    left_type.TrimsTrailingSpaces() != right_type.TrimsTrailingSpaces()) {
                     continue;
                 }
                 auto left = std::make_unique<BoundColumnRefExpression>(

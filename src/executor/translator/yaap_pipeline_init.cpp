@@ -1,4 +1,5 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
+#include "expression/expr_compiler.hpp"
 
 namespace pg_yaap {
 
@@ -75,6 +76,83 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 	return true;
 }
 
+bool
+EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
+					 const yaap::core::TypeRegistry &reg,
+					 yaap::core::Value &out_val)
+{
+	if (sv == nullptr)
+		return false;
+	SQLValueFunction svf{};
+	svf.xpr.type = T_SQLValueFunction;
+	svf.op = static_cast<SQLValueFunctionOp>(sv->op_tag);
+	svf.type = static_cast<Oid>(sv->type_tag);
+	svf.typmod = sv->typmod;
+	svf.location = -1;
+
+	EState *volatile estate = CreateExecutorState();
+	MemoryContext old_mcxt = MemoryContextSwitchTo(estate->es_query_cxt);
+	bool ok = false;
+	PG_TRY();
+	{
+		ExprState *exprstate = ExecInitExpr(reinterpret_cast<Expr *>(&svf), nullptr);
+		bool isnull = false;
+		Datum d = ExecEvalExprSwitchContext(exprstate, GetPerTupleExprContext(estate), &isnull);
+		std::string err;
+		ok = yaap::postgres::PgEdgeCodec::DatumToValue(
+			svf.type, svf.typmod, InvalidOid, d, isnull, reg, nullptr, out_val, &err, &sv->return_type);
+		MemoryContextSwitchTo(old_mcxt);
+		FreeExecutorState(estate);
+		estate = nullptr;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old_mcxt);
+		if (estate != nullptr)
+			FreeExecutorState(estate);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return ok;
+}
+
+bool
+EvalBoundParam(const yaap::BoundParamExpression *p,
+			   ParamListInfo params,
+			   const yaap::core::TypeRegistry &reg,
+			   yaap::core::Value &out_val)
+{
+	if (p == nullptr || params == nullptr || p->param_id == 0 ||
+		p->param_id > static_cast<uint32_t>(params->numParams))
+		return false;
+
+	ParamExternData pdata_buf;
+	const ParamExternData *prm = nullptr;
+	if (params->paramFetch != nullptr)
+		prm = params->paramFetch(params, static_cast<int>(p->param_id), true, &pdata_buf);
+	else
+		prm = &params->params[static_cast<size_t>(p->param_id - 1)];
+
+	if (prm == nullptr || !OidIsValid(prm->ptype) || prm->ptype != static_cast<Oid>(p->type_tag))
+		return false;
+
+	std::string err;
+	const bool ok = yaap::postgres::PgEdgeCodec::DatumToValue(
+		static_cast<Oid>(p->type_tag),
+		p->typmod,
+		static_cast<Oid>(p->collation_tag),
+		prm->value,
+		prm->isnull,
+		reg,
+		nullptr,
+		out_val,
+		&err,
+		&p->return_type);
+	if (!ok && pg_yaap_trace_hooks)
+		elog(LOG, "pg_yaap: failed to convert runtime param $%u: %s", p->param_id, err.c_str());
+	return ok;
+}
+
 }  // namespace
 
 std::string
@@ -95,6 +173,38 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 							   PgYaapQueryState *state,
 							   const OptimizerPlanBundle &bundle)
 {
+	return BuildPipelineFromOptimizerPlanWithExternalCtes(queryDesc, state, bundle, nullptr);
+}
+
+namespace optimizer_translator_detail {
+
+bool
+EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
+						 const yaap::core::TypeRegistry &reg,
+						 const yaap::Expression &expr,
+						 yaap::core::Value &out_val)
+{
+	if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
+		return EvalSqlValueFunction(
+			static_cast<const yaap::BoundSqlValueExpression *>(&expr),
+			reg,
+			out_val);
+	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
+		return EvalBoundParam(
+			static_cast<const yaap::BoundParamExpression *>(&expr),
+			queryDesc != nullptr ? queryDesc->params : nullptr,
+			reg,
+			out_val);
+	return false;
+}
+
+std::unique_ptr<PipelineOperator>
+BuildPipelineFromOptimizerPlanWithExternalCtes(
+	QueryDesc *queryDesc,
+	PgYaapQueryState *state,
+	const OptimizerPlanBundle &bundle,
+	const std::map<size_t, ExternalCteSpool> *external_ctes)
+{
 	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr || state->runtime_dsa == nullptr)
 		return nullptr;
 
@@ -104,7 +214,11 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 	OptimizerNodeTranslation node;
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: optimizer pipeline builder entering node lowering");
-	LoweringContext lctx{queryDesc, state, bundle.type_registry};
+	yaap::core::ScopedRuntimeValueResolver runtime_resolver(
+		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
+			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
+		});
+	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
 		return nullptr;
 	if (pg_yaap_trace_hooks)
@@ -115,8 +229,6 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 		elog(LOG, "pg_yaap: optimizer pipeline builder built output contract root=%p", static_cast<void *>(root.get()));
 	return root;
 }
-
-namespace optimizer_translator_detail {
 
 bool
 TranslateOptimizerNode(const PhysicalOperator &op,
@@ -135,6 +247,10 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 	{
 		case PhysicalOperatorType::TABLE_SCAN:
 			return TranslateTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, required_output_cols, out);
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return TranslateDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
+		case PhysicalOperatorType::VALUES_SCAN:
+			return TranslateValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::FILTER:
 		{
@@ -185,6 +301,16 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 
 		case PhysicalOperatorType::MATERIALIZED_CTE:
 			return TranslateMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, required_output_cols, out);
+
+		case PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			if (rec.children.size() != 3 || rec.children[2] == nullptr ||
+				lctx.external_ctes == nullptr ||
+				lctx.external_ctes->count(rec.table_index.index) == 0)
+				return false;
+			return TranslateOptimizerNode(*rec.children[2], lctx, required_output_cols, out);
+		}
 
 		case PhysicalOperatorType::CTE_SCAN:
 			return TranslateCteScanNode(static_cast<const PhysicalCTEScan &>(op), lctx, out);
@@ -249,18 +375,39 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
 			if (limit.children.size() != 1 || limit.children[0] == nullptr)
 				return false;
+			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (!TryParseLimitExpression(limit.limit_count, limit_count))
-				return false;
-			if (limit_count == 0)
+			if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
 				return false;
 			uint64_t limit_offset = 0;
-			if (limit.limit_offset != nullptr && !TryParseLimitExpression(limit.limit_offset, limit_offset))
+			if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset))
 				return false;
 
 			if (IsTopNNode(op))
 			{
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
+				if (has_limit && limit_count == 0)
+				{
+					OptimizerNodeTranslation child;
+					if (!TranslateOptimizerNode(*order.children[0],
+							lctx,
+							required_output_cols,
+							child) || child.op == nullptr)
+						return false;
+					const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
+						sizeof(pipeline::LimitSharedPayload));
+					if (!DsaPointerIsValid(shared_payload_dp))
+						return false;
+					auto *shared_payload = static_cast<pipeline::LimitSharedPayload *>(
+						dsa_get_address(state->runtime_dsa, shared_payload_dp));
+					pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
+					auto limit_op = std::make_unique<PipelineLimit>(
+						0, limit_offset, shared_payload_dp, nullptr, true);
+					limit_op->AddChild(std::move(child.op));
+					child.op = std::move(limit_op);
+					out = std::move(child);
+					return true;
+				}
 				std::vector<ColumnRef> order_required;
 				const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
 				if (required_output_cols != nullptr)
@@ -295,10 +442,12 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				if (!DsaPointerIsValid(payload_layout_dp) ||
 					(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
 					return false;
-				const uint64_t keep_rows_u64 = (limit_offset <= UINT64_MAX - limit_count)
-					? (limit_count + limit_offset)
+				const uint64_t keep_rows_u64 = has_limit
+					? ((limit_offset <= UINT64_MAX - limit_count)
+						? (limit_count + limit_offset)
+						: UINT64_MAX)
 					: UINT64_MAX;
-				if (!limit.with_ties && keep_rows_u64 <= 4096)
+				if (has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 					const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
@@ -351,7 +500,8 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					nullptr,
 					limit_count,
 					limit_offset,
-					limit.with_ties);
+					limit.with_ties,
+					has_limit);
 				order_op->AddChild(std::move(child.op));
 				child.op = std::move(order_op);
 				out = std::move(child);
@@ -375,9 +525,51 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				dsa_get_address(state->runtime_dsa, shared_payload_dp));
 			pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
 			auto limit_op = std::make_unique<PipelineLimit>(
-				limit_count, limit_offset, shared_payload_dp);
+				limit_count, limit_offset, shared_payload_dp, nullptr, has_limit);
 			limit_op->AddChild(std::move(child.op));
 			child.op = std::move(limit_op);
+			out = std::move(child);
+			return true;
+		}
+
+		case PhysicalOperatorType::EXPAND_ROWS:
+		{
+			const auto &expand = static_cast<const PhysicalExpandRows &>(op);
+			if (expand.children.size() != 1 || expand.children[0] == nullptr ||
+				expand.repeat_count == nullptr)
+				return false;
+
+			std::vector<ColumnRef> child_req;
+			const std::vector<ColumnRef> *child_req_ptr = nullptr;
+			if (required_output_cols != nullptr && !required_output_cols->empty())
+			{
+				child_req = *required_output_cols;
+				CollectReferencedColumns(expand.repeat_count, child_req);
+				child_req_ptr = &child_req;
+			}
+			OptimizerNodeTranslation child;
+			if (!TranslateOptimizerNode(*expand.children[0], lctx, child_req_ptr, child) ||
+				child.op == nullptr)
+				return false;
+
+			const auto *cnt_expr = dynamic_cast<const BoundColumnRefExpression *>(expand.repeat_count);
+			if (cnt_expr == nullptr)
+				return false;
+			ColumnRef cnt_ref{};
+			const ColumnSchema *cnt_col = nullptr;
+			if (!LookupNamedExprInputColumn(cnt_expr, &child.outputs, child.cols, child.schema, cnt_ref, cnt_col) ||
+				cnt_col == nullptr ||
+				yaap::core::CanonicalBankType(cnt_col->storage_phys) != yaap::core::PhysicalType::INT64)
+				return false;
+
+			dsa_pointer schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
+			if (!DsaPointerIsValid(schema_dp))
+				return false;
+
+			auto expand_op = std::make_unique<PipelineExpandRows>(
+				schema_dp, cnt_col->chunk_slot, nullptr);
+			expand_op->AddChild(std::move(child.op));
+			child.op = std::move(expand_op);
 			out = std::move(child);
 			return true;
 		}

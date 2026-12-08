@@ -498,7 +498,7 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 			}
 			entry.value = PackEntry(salt, global_row_index);
 			++*row_count;
-			CombineAggregates(layout, canonical_row, src_row, store, src_tdc);
+			CombineAggregates(layout, canonical_row, src_row, store, src_tdc, dsa);
 			return;
 		}
 
@@ -512,7 +512,7 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 				MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
 			{
 				CombineAggregates(layout, const_cast<uint8_t *>(existing_row), src_row,
-					const_cast<TupleDataCollection *>(store), src_tdc);
+					const_cast<TupleDataCollection *>(store), src_tdc, dsa);
 				return;
 			}
 		}
@@ -991,9 +991,10 @@ void
 AggregateHashTableCombineRow(AggregateHashTable *aht,
                              TupleDataCollection *tdc,
                              const TupleDataLayout *layout,
-							 const TupleDataCollection *src_tdc,
+                             const TupleDataCollection *src_tdc,
                              const uint8_t *src_row,
-                             uint64_t hash)
+                             uint64_t hash,
+                             dsa_area *dsa)
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_row != nullptr);
 
@@ -1046,7 +1047,7 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 		}
 
 		if (canonical_row != nullptr)
-			CombineAggregates(layout, canonical_row, src_row, tdc, src_tdc);
+			CombineAggregates(layout, canonical_row, src_row, tdc, src_tdc, dsa);
 	}
 	SpinLockRelease(&aht->mutex);
 
@@ -1151,6 +1152,18 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 					  uint8_t *dst_row)
 {
 	std::memcpy(dst_row, src_row, layout->row_width);
+	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
+		if (agg.kind != TdcAggKind::LIST_AGG)
+			continue;
+		AggListState st{};
+		std::memcpy(&st, src_row + agg.offset, sizeof(st));
+		st.head_block_dp = InvalidDsaPointer;
+		st.tail_block_dp = InvalidDsaPointer;
+		st.count = 0;
+		std::memcpy(const_cast<uint8_t *>(src_row) + agg.offset, &st, sizeof(st));
+	}
 	if (!has_strings)
 		return;
 	const char *src_heap = src_tdc != nullptr
@@ -1197,7 +1210,8 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 									  uint32_t count,
 									  const uint64_t *hashes,
 									  uint8_t *inserted_out,
-									  bool src_rows_known_unique)
+									  bool src_rows_known_unique,
+									  dsa_area *dsa)
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_tdc != nullptr && hashes != nullptr);
 	const uint32_t mask = aht->capacity_mask;
@@ -1270,7 +1284,7 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 				if (MatchGroupRow(layout, src_tdc, src_row, tdc, existing_ptr))
 				{
 					if (layout->aggregate_count > 0)
-						CombineAggregates(layout, existing_ptr, src_row, tdc, src_tdc);
+						CombineAggregates(layout, existing_ptr, src_row, tdc, src_tdc, dsa);
 					if (inserted_out != nullptr)
 						inserted_out[i] = 0;
 					done = true;
@@ -1506,7 +1520,7 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 					uint8_t *existing_row = TupleDataCollectionGetRow(store, ref->row_index);
 					if (MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
 					{
-						CombineAggregates(layout, existing_row, src_row, store, src_tdc);
+						CombineAggregates(layout, existing_row, src_row, store, src_tdc, dsa);
 						done = true;
 						break;
 					}

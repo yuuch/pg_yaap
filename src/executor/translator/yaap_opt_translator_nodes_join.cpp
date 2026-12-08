@@ -93,9 +93,10 @@ CountSourceOutputMatches(const PhysicalOperator *source_op,
 	return matched_count;
 }
 
-static bool IsScalarPhysicalNode(const PhysicalOperator *op);
+bool
+IsScalarPhysicalNode(const PhysicalOperator *op);
 
-static bool
+bool
 IsScalarPhysicalNode(const PhysicalOperator *op)
 {
 	if (op == nullptr)
@@ -249,6 +250,25 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 	return true;
 }
 
+static bool
+HasDelimScanForOuter(const yaap::PhysicalOperator *op,
+					 const yaap::PhysicalOperator *outer)
+{
+	if (op == nullptr || outer == nullptr)
+		return false;
+	if (op->type == yaap::PhysicalOperatorType::DELIM_SCAN)
+	{
+		const auto &scan = static_cast<const PhysicalDelimScan &>(*op);
+		return scan.delim_outer_child == outer;
+	}
+	for (const auto &ch : op->children)
+	{
+		if (HasDelimScanForOuter(ch.get(), outer))
+			return true;
+	}
+	return false;
+}
+
 bool
 TranslateHashJoinNode(const PhysicalHashJoin &join,
 					  LoweringContext &lctx,
@@ -270,14 +290,9 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
-	/* A correlated scalar subquery yields one result row for every outer row, so
-	 * the SINGLE join must keep outer rows without a match (NULL-extended).  The
-	 * right input only guarantees a row per outer row when it is itself scalar
-	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
-	 * no matter how many conditions are attached to the join. */
-	const bool left_outer_single =
-		single_join &&
-		!IsScalarPhysicalNode(join.children[1].get());
+	/* A scalar subquery SINGLE join preserves every outer row (NULL-extended on
+	 * 0 matches) and raises CARDINALITY_VIOLATION at runtime on >1 matches. */
+	const bool left_outer_single = single_join;
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
 	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;
@@ -395,8 +410,10 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
         if (!TranslateOptimizerNode(*join.children[0], lctx,
                 left_required_cols.empty() ? nullptr : &left_required_cols, left_out) || !left_out.op)
             return false;
+        const bool need_delim_spool = join.delim_join &&
+            HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
         pipeline::PhysicalMaterialize *producer = nullptr;
-        if (join.delim_join) {
+        if (need_delim_spool) {
             TupleDataLayout layout{};
             if (!BuildHashGroupLayout(left_out.cols,left_out.cols,left_out.schema,{}, {}, {},layout))
                 return false;
@@ -408,7 +425,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
             spool->AddChild(std::move(left_out.op));
             producer=spool.get(); left_out.op=std::move(spool);
         }
-        ScopedDelimScope context(lctx, join.delim_join ? join.children[0].get() : nullptr, &left_out, producer);
+        ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr, &left_out, producer);
         if (!TranslateOptimizerNode(*join.children[1], lctx,
                 right_required_cols.empty() ? nullptr : &right_required_cols, right_out) || !right_out.op)
             return false;
@@ -488,6 +505,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		mark_join ? (join.invert_result && !mark_output_requested
 			? pg_yaap::pipeline::HashJoinMatchMode::MARK_FILTER_NOT
 			: pg_yaap::pipeline::HashJoinMatchMode::MARK) :
+		single_join
+			? pg_yaap::pipeline::HashJoinMatchMode::SINGLE :
 		join.join_type == yaap::JOIN_SEMI
 			? (semi_anti_output_on_build ? pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI
 												 : pg_yaap::pipeline::HashJoinMatchMode::SEMI) :
@@ -1136,11 +1155,23 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	{
 		return false;
 	}
-	if (mark_join && (left_keys.size() != 1 || right_keys.size() != 1 || !residuals.empty()))
+	if (mark_join)
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: MARK hash join requires one equality key and no residual predicates");
-		return false;
+		if (join.null_aware_mark)
+		{
+			if (left_keys.size() != 1 || right_keys.size() != 1 || !residuals.empty())
+			{
+				if (pg_yaap_trace_hooks)
+					elog(LOG, "pg_yaap: null-aware MARK hash join requires one equality key and no residual predicates");
+				return false;
+			}
+		}
+		else if (left_keys.empty() || left_keys.size() != right_keys.size())
+		{
+			if (pg_yaap_trace_hooks)
+				elog(LOG, "pg_yaap: MARK hash join requires at least one equality key");
+			return false;
+		}
 	}
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: hash join extracted keys left=%zu right=%zu residuals=%zu left_cols=%zu right_cols=%zu",

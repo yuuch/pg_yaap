@@ -52,6 +52,9 @@ private:
     bool PushDownLimit(std::unique_ptr<LogicalOperator>& plan,
                        const std::set<size_t>& allowed_tables,
                        std::vector<std::unique_ptr<Expression>>& lifted_filters);
+    bool PushDownExpandRows(std::unique_ptr<LogicalOperator>& plan,
+                            const std::set<size_t>& allowed_tables,
+                            std::vector<std::unique_ptr<Expression>>& lifted_filters);
     bool PushDownJoin(std::unique_ptr<LogicalOperator>& plan,
                       const std::set<size_t>& allowed_tables,
                       std::vector<std::unique_ptr<Expression>>& lifted_filters);
@@ -71,13 +74,23 @@ private:
                                         const std::set<size_t>& allowed_tables) const;
     void InitializeTableIndexAllocator(LogicalOperator* plan);
     TableIndex AllocateTableIndex();
-    void WrapZeroOnNullCountBindings(LogicalOperator* op);
+    void WrapZeroOnNullCountExpr(std::unique_ptr<Expression>& expr,
+                                 const std::set<size_t>* table_filter = nullptr);
+    void WrapZeroOnNullCountBindings(LogicalOperator* op,
+                                     const std::set<size_t>* table_filter = nullptr);
+    void WrapSubtreeZeroOnNullCountBindings(LogicalOperator* op,
+                                            const std::set<size_t>* table_filter = nullptr);
 
     struct EmptyGroupFallback {
         size_t marker_table = 0;
         size_t marker_col = 0;
         std::unique_ptr<Expression> empty_expr;
     };
+
+    bool FlattenDependentJoinWithDelimGet(
+        std::unique_ptr<LogicalOperator>& plan,
+        std::set<std::pair<size_t, size_t>>& out_zero_counts,
+        std::map<std::pair<size_t, size_t>, EmptyGroupFallback>& out_empty_fallbacks);
 
     size_t next_table_index_ = 0;
     std::set<std::pair<size_t, size_t>> zero_on_null_count_bindings_;

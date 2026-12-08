@@ -36,6 +36,7 @@ struct PgYaapQueryState
 	dsa_area *runtime_dsa;
 	bool executed;
 	bool requires_leader_only;
+	char *explain_analyze_stats;
 };
 
 typedef struct StateEntry

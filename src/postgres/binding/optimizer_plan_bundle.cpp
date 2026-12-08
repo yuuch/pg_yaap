@@ -23,12 +23,22 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
 			if (fn.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
-			if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-				fn.bound_fn.host_payload.size() >= sizeof(yaap::postgres::PgFuncBindingPayload))
+			if (fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER)
 			{
-				yaap::postgres::PgFuncBindingPayload payload{};
-				std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));
-				AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+				const auto *data = fn.bound_fn.host_payload.data();
+				const size_t len = fn.bound_fn.host_payload.size();
+				if (yaap::postgres::IsPgScalarFuncPayload(data, len))
+				{
+					yaap::postgres::PgFuncBindingPayload payload{};
+					std::memcpy(&payload, data, sizeof(payload));
+					AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+				}
+				else if (yaap::postgres::IsPgScalarArrayOpPayload(data, len))
+				{
+					yaap::postgres::PgScalarArrayOpPayload payload{};
+					std::memcpy(&payload, data, sizeof(payload));
+					AppendUniquePlanOid(bundle.inval_func_oids, payload.op_func_oid);
+				}
 			}
 			for (const auto &ch : fn.children)
 				CollectExprPlanDeps(ch.get(), bundle);
@@ -39,6 +49,12 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
 			for (const auto &ch : agg.children)
 				CollectExprPlanDeps(ch.get(), bundle);
+			if (agg.filter_expr)
+				CollectExprPlanDeps(agg.filter_expr.get(), bundle);
+			for (const auto &ok : agg.order_by)
+				CollectExprPlanDeps(ok.expr.get(), bundle);
+			for (const auto &da : agg.direct_args)
+				CollectExprPlanDeps(da.get(), bundle);
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -65,7 +81,8 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			if (cast.bound_fn.properties.placement == yaap::core::ExecutionPlacement::LEADER_ONLY)
 				bundle.requires_leader_only = true;
 			if (cast.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
-				cast.bound_fn.host_payload.size() >= sizeof(yaap::postgres::PgFuncBindingPayload))
+				yaap::postgres::IsPgScalarFuncPayload(
+					cast.bound_fn.host_payload.data(), cast.bound_fn.host_payload.size()))
 			{
 				yaap::postgres::PgFuncBindingPayload payload{};
 				std::memcpy(&payload, cast.bound_fn.host_payload.data(), sizeof(payload));
@@ -101,8 +118,22 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		{
 			const auto &scan = static_cast<const yaap::PhysicalTableScan &>(*op);
 			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(scan.relid));
+			for (const auto &leaf : scan.partitions)
+				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
 			for (const yaap::Expression *e : scan.filters)
 				CollectExprPlanDeps(e, bundle);
+			break;
+		}
+		case yaap::PhysicalOperatorType::DUMMY_SCAN:
+			break;
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &values = static_cast<const yaap::PhysicalValuesScan &>(*op);
+			for (const auto &row : values.rows)
+			{
+				for (const yaap::Expression *e : row)
+					CollectExprPlanDeps(e, bundle);
+			}
 			break;
 		}
 		case yaap::PhysicalOperatorType::PROJECTION:
@@ -133,6 +164,12 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			CollectExprPlanDeps(limit.limit_offset, bundle);
 			break;
 		}
+		case yaap::PhysicalOperatorType::EXPAND_ROWS:
+		{
+			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(*op);
+			CollectExprPlanDeps(expand.repeat_count, bundle);
+			break;
+		}
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
 			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);
@@ -140,6 +177,8 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			{
 				for (const yaap::Expression *e : we.args)
 					CollectExprPlanDeps(e, bundle);
+				if (we.filter_expr != nullptr)
+					CollectExprPlanDeps(we.filter_expr, bundle);
 			}
 			for (const yaap::Expression *e : win.partitions)
 				CollectExprPlanDeps(e, bundle);

@@ -1444,6 +1444,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		!DsaPointerIsValid(payload->hash_salts_dp)))
 	{
 		if (join_mode == HashJoinMatchMode::LEFT ||
+			join_mode == HashJoinMatchMode::SINGLE ||
 			join_mode == HashJoinMatchMode::FULL ||
 			join_mode == HashJoinMatchMode::ANTI ||
 			join_mode == HashJoinMatchMode::MARK ||
@@ -1732,10 +1733,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				break;
 			if (!op_state.cursor.have_build_cursor)
 			{
-				if (mark_mode)
+				if (mark_mode && null_aware_mark)
 				{
 					if (probe_layout->column_count != 1)
-						elog(ERROR, "pg_yaap: MARK hash join currently requires one equality key");
+						elog(ERROR, "pg_yaap: null-aware MARK hash join currently requires one equality key");
 					const uint16_t key_slot = probe_layout->columns[0].src_col_idx;
 					if (key_slot >= kDataChunkMaxSlots)
 						elog(ERROR, "pg_yaap: MARK probe key slot out of range");
@@ -1921,14 +1922,22 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					}
 					if (join_mode == HashJoinMatchMode::ANTI)
 					{
-						op_state.cursor.probe_matched = true;
+						if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
+						ereport(ERROR,
+								(errcode(ERRCODE_CARDINALITY_VIOLATION),
+								 errmsg("more than one row returned by a subquery used as an expression")));
+					op_state.cursor.probe_matched = true;
 						batch_count = 0;
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						break;
 					}
 					if (mark_mode)
 					{
-						op_state.cursor.probe_matched = true;
+						if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
+						ereport(ERROR,
+								(errcode(ERRCODE_CARDINALITY_VIOLATION),
+								 errmsg("more than one row returned by a subquery used as an expression")));
+					op_state.cursor.probe_matched = true;
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						break;
 					}
@@ -1945,6 +1954,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 								pg_atomic_fetch_add_u32(&batch->matched_build_rows, 1);
 						}
 					}
+					if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
+						ereport(ERROR,
+								(errcode(ERRCODE_CARDINALITY_VIOLATION),
+								 errmsg("more than one row returned by a subquery used as an expression")));
 					op_state.cursor.probe_matched = true;
 					++matched_rows;
 					if (join_mode == HashJoinMatchMode::BUILD_SEMI ||
@@ -2001,6 +2014,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 			}
 			if ((join_mode == HashJoinMatchMode::ANTI ||
 				 join_mode == HashJoinMatchMode::LEFT ||
+				 join_mode == HashJoinMatchMode::SINGLE ||
 				 join_mode == HashJoinMatchMode::FULL) &&
 				probe_complete && batch_count == 0 && !op_state.cursor.probe_matched)
 			{

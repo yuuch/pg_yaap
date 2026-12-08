@@ -1,6 +1,8 @@
 #pragma once
 
 #include "expression/expression.hpp"
+#include "types/decimal.hpp"
+#include "types/window_range_offset.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -23,11 +25,14 @@ enum class LogicalOperatorType {
 	LOGICAL_DELIM_JOIN,
 	LOGICAL_DELIM_GET,
 	LOGICAL_MATERIALIZED_CTE,
+	LOGICAL_RECURSIVE_CTE,
 	LOGICAL_CTE_REF,
 	LOGICAL_ORDER,
 	LOGICAL_WINDOW,
 	LOGICAL_LIMIT,
-	LOGICAL_DUMMY
+	LOGICAL_EXPAND_ROWS,
+	LOGICAL_DUMMY,
+	LOGICAL_VALUES
 };
 
 enum class JoinType : int {
@@ -176,6 +181,7 @@ public:
 enum class WindowFrameMode : uint8_t {
 	RANGE = 0,
 	ROWS = 1,
+	GROUPS = 2,
 };
 
 enum class WindowFrameBound : uint8_t {
@@ -184,6 +190,13 @@ enum class WindowFrameBound : uint8_t {
 	CURRENT_ROW = 2,
 	OFFSET_FOLLOWING = 3,
 	UNBOUNDED_FOLLOWING = 4,
+};
+
+enum class WindowFrameExclude : uint8_t {
+	NO_OTHERS = 0,
+	CURRENT_ROW = 1,
+	GROUP = 2,
+	TIES = 3,
 };
 
 enum class WindowFunctionKind : uint8_t {
@@ -201,7 +214,14 @@ enum class WindowFunctionKind : uint8_t {
 	LEAD,
 	FIRST_VALUE,
 	LAST_VALUE,
+	NTH_VALUE,
+	NTILE,
+	PERCENT_RANK,
+	CUME_DIST,
 };
+
+using core::WindowRangeOffset;
+using core::WindowRangeOffsetKind;
 
 struct WindowExprNode {
 	std::string function_name;
@@ -210,11 +230,16 @@ struct WindowExprNode {
 	std::string output_name;
 	std::string semantic_key;
 	std::vector<std::unique_ptr<Expression>> args;
+	std::unique_ptr<Expression> filter_expr;
+	std::string raw_filter_key;
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
 	WindowFrameBound frame_start = WindowFrameBound::UNBOUNDED_PRECEDING;
 	WindowFrameBound frame_end = WindowFrameBound::CURRENT_ROW;
+	WindowFrameExclude frame_exclude = WindowFrameExclude::NO_OTHERS;
 	int64_t start_offset = 0;
 	int64_t end_offset = 0;
+	WindowRangeOffset start_range_offset{};
+	WindowRangeOffset end_range_offset{};
 };
 
 class LogicalWindow : public LogicalOperator {
@@ -243,6 +268,13 @@ public:
 	LogicalLimit() : LogicalOperator(LogicalOperatorType::LOGICAL_LIMIT) {}
 };
 
+class LogicalExpandRows : public LogicalOperator {
+public:
+	std::unique_ptr<Expression> repeat_count;
+
+	LogicalExpandRows() : LogicalOperator(LogicalOperatorType::LOGICAL_EXPAND_ROWS) {}
+};
+
 class LogicalCrossProduct : public LogicalOperator {
 public:
 	LogicalCrossProduct() : LogicalOperator(LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {}
@@ -252,7 +284,9 @@ class LogicalDelimGet : public LogicalOperator {
 public:
 	TableIndex table_index;
 	std::vector<ColumnBinding> correlated_columns;
+	std::vector<ColumnBinding> outer_bindings;
 	std::vector<std::string> output_names;
+	std::vector<core::LogicalType> output_types;
 
 	explicit LogicalDelimGet(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_DELIM_GET), table_index(table_index) {}
@@ -271,6 +305,26 @@ public:
 		  cte_name(std::move(cte_name)) {}
 };
 
+class LogicalRecursiveCTE : public LogicalOperator {
+public:
+	TableIndex table_index;
+	TableIndex working_table_index;
+	std::string cte_name;
+	bool union_all = true;
+	std::vector<ColumnBinding> output_bindings;
+	std::vector<ColumnBinding> recursive_output_bindings;
+	std::vector<std::string> output_names;
+	std::vector<core::LogicalType> output_types;
+
+	LogicalRecursiveCTE(TableIndex table_index, TableIndex working_table_index,
+	                    std::string cte_name, bool union_all)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_RECURSIVE_CTE),
+		  table_index(table_index),
+		  working_table_index(working_table_index),
+		  cte_name(std::move(cte_name)),
+		  union_all(union_all) {}
+};
+
 class LogicalCTERef : public LogicalOperator {
 public:
 	TableIndex table_index;
@@ -286,6 +340,50 @@ public:
 		  cte_name(std::move(cte_name)) {}
 };
 
+class LogicalDummyScan : public LogicalOperator {
+public:
+	TableIndex table_index;
+
+	explicit LogicalDummyScan(TableIndex table_index)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_DUMMY),
+		  table_index(table_index) {
+		estimated_cardinality = 1;
+	}
+};
+
+class LogicalValues : public LogicalOperator {
+public:
+	TableIndex table_index;
+	std::vector<std::string> output_names;
+	std::vector<ColumnTypeInfo> output_types;
+	std::vector<ProjectionIndex> projected_columns;
+	std::vector<std::vector<std::unique_ptr<Expression>>> rows;
+
+	explicit LogicalValues(TableIndex table_index)
+		: LogicalOperator(LogicalOperatorType::LOGICAL_VALUES),
+		  table_index(table_index) {}
+};
+
+struct PartitionLeafSpec {
+	unsigned int relid = 0;
+	std::vector<int16_t> parent_to_leaf_attno; /* 0-based parent attidx -> 1-based leaf attnum (0 if dropped/virtual) */
+	size_t estimated_cardinality = 0;
+};
+
+enum class TableSampleMethod : uint8_t {
+	NONE = 0,
+	SYSTEM = 1,
+	BERNOULLI = 2,
+};
+
+struct TableSampleSpec {
+	TableSampleMethod method = TableSampleMethod::NONE;
+	double sample_percent = 100.0;
+	uint64_t sample_cutoff = 0;
+	uint32_t repeat_seed = 0;
+	bool has_repeat_seed = false;
+};
+
 class LogicalGet : public LogicalOperator {
 public:
 	TableIndex table_index;
@@ -296,6 +394,9 @@ public:
 	std::vector<ColumnTypeInfo> output_types;
 	std::vector<ProjectionIndex> projected_columns;
 	std::vector<std::unique_ptr<Expression>> filters;
+	bool is_partitioned = false;
+	std::vector<PartitionLeafSpec> partitions;
+	TableSampleSpec tablesample;
 
 	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),

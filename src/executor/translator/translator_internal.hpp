@@ -25,6 +25,8 @@ bool LookupRawColumn(const ColumnRef &ref,
 			     const ColumnSchema *&out_col);
 bool ColumnNumericScale(const ColumnSchema &col, int8_t &out);
 int16_t ExtractNumericTypmodScale(int32 typmod);
+uint8_t ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept;
+bool ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out);
 
 bool TryBuildPerfectHashSpec(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<ColumnRef> &input_cols,

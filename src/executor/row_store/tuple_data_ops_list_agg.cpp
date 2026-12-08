@@ -1,0 +1,928 @@
+#include "buffer_manager/yaap_buffer_shared.hpp"
+#include "common/dsa_allocation.hpp"
+#include "functions/kernels/kernel_common.hpp"
+#include "row_store/tuple_data_collection.hpp"
+#include "row_store/tuple_data_ops_internal.hpp"
+#include "types/temporal_compare.hpp"
+
+extern "C" {
+#include "utils/errcodes.h"
+}
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace pg_yaap {
+namespace pipeline {
+
+using namespace tuple_ops_detail;
+using yaap::postgres::PgEdgeCodec;
+
+namespace {
+
+static inline bool
+ListAggFilterPasses(const TdcAggregateDesc &agg, const PipelineChunk &chunk, uint16_t row_idx) noexcept
+{
+	if (agg.filter_col_idx == UINT16_MAX)
+		return true;
+	const uint8_t s = static_cast<uint8_t>(agg.filter_col_idx);
+	if (chunk.is_null(s, row_idx))
+		return false;
+	const uint8_t v = chunk.is_constant(s)
+		? chunk.constants[s].val.u8
+		: chunk.uint8_columns[s][row_idx];
+	return v != 0;
+}
+
+static inline uint32_t
+TrimTrailingAsciiSpaces(const char *p, uint32_t len) noexcept
+{
+	if (p == nullptr)
+		return len;
+	while (len > 0 && p[len - 1] == ' ')
+		--len;
+	return len;
+}
+
+static inline uint32_t
+SerializedSlotByteSize(TdcColumnKind kind,
+                       const PipelineChunk &chunk,
+                       uint16_t slot,
+                       uint16_t row_idx,
+                       bool is_null) noexcept
+{
+	if (is_null)
+		return 0;
+	switch (kind)
+	{
+		case TdcColumnKind::UINT8:      return 1;
+		case TdcColumnKind::INT16:      return 2;
+		case TdcColumnKind::INT32:      return 4;
+		case TdcColumnKind::UINT32:     return 4;
+		case TdcColumnKind::INT64:      return 8;
+		case TdcColumnKind::INT128:     return sizeof(NumericWideInt);
+		case TdcColumnKind::FLOAT32:    return 4;
+		case TdcColumnKind::FLOAT64:    return 8;
+		case TdcColumnKind::STRING_REF:
+			return 4u + chunk.get_string_ref(static_cast<uint8_t>(slot), row_idx).len;
+	}
+	return 0;
+}
+
+static inline void
+AppendSerializedSlot(uint8_t *&dst,
+                     TdcColumnKind kind,
+                     const PipelineChunk &chunk,
+                     uint16_t slot,
+                     uint16_t row_idx,
+                     bool is_null) noexcept
+{
+	if (is_null)
+		return;
+	const uint8_t s = static_cast<uint8_t>(slot);
+	switch (kind)
+	{
+		case TdcColumnKind::UINT8:
+		{
+			const uint8_t v = chunk.get_uint8(s, row_idx);
+			std::memcpy(dst, &v, 1);
+			dst += 1;
+			return;
+		}
+		case TdcColumnKind::INT16:
+		{
+			const int16_t v = chunk.get_int16(s, row_idx);
+			std::memcpy(dst, &v, 2);
+			dst += 2;
+			return;
+		}
+		case TdcColumnKind::INT32:
+		{
+			const int32_t v = chunk.get_int32(s, row_idx);
+			std::memcpy(dst, &v, 4);
+			dst += 4;
+			return;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			const uint32_t v = chunk.get_uint32(s, row_idx);
+			std::memcpy(dst, &v, 4);
+			dst += 4;
+			return;
+		}
+		case TdcColumnKind::INT64:
+		{
+			const int64_t v = chunk.get_int64(s, row_idx);
+			std::memcpy(dst, &v, 8);
+			dst += 8;
+			return;
+		}
+		case TdcColumnKind::INT128:
+		{
+			const NumericWideInt v = chunk.get_int128(s, row_idx);
+			std::memcpy(dst, &v, sizeof(v));
+			dst += sizeof(v);
+			return;
+		}
+		case TdcColumnKind::FLOAT32:
+		{
+			const float v = chunk.get_float32(s, row_idx);
+			std::memcpy(dst, &v, 4);
+			dst += 4;
+			return;
+		}
+		case TdcColumnKind::FLOAT64:
+		{
+			const double v = chunk.get_double(s, row_idx);
+			std::memcpy(dst, &v, 8);
+			dst += 8;
+			return;
+		}
+		case TdcColumnKind::STRING_REF:
+		{
+			const VecStringRef ref = chunk.get_string_ref(s, row_idx);
+			const char *ptr = chunk.get_string_ptr(s, row_idx);
+			std::memcpy(dst, &ref.len, 4);
+			dst += 4;
+			if (ref.len > 0 && ptr != nullptr)
+				std::memcpy(dst, ptr, ref.len);
+			dst += ref.len;
+			return;
+		}
+	}
+}
+
+struct SerializedValRef {
+	bool          is_null = false;
+	const uint8_t *raw = nullptr;
+	uint32_t      len = 0;
+};
+
+static inline SerializedValRef
+ReadSerializedSlot(const uint8_t *&cursor, TdcColumnKind kind, bool is_null) noexcept
+{
+	SerializedValRef out{};
+	out.is_null = is_null;
+	if (is_null)
+		return out;
+	switch (kind)
+	{
+		case TdcColumnKind::UINT8:   out.raw = cursor; out.len = 1; cursor += 1; break;
+		case TdcColumnKind::INT16:   out.raw = cursor; out.len = 2; cursor += 2; break;
+		case TdcColumnKind::INT32:   out.raw = cursor; out.len = 4; cursor += 4; break;
+		case TdcColumnKind::UINT32:  out.raw = cursor; out.len = 4; cursor += 4; break;
+		case TdcColumnKind::INT64:   out.raw = cursor; out.len = 8; cursor += 8; break;
+		case TdcColumnKind::INT128:  out.raw = cursor; out.len = sizeof(NumericWideInt); cursor += sizeof(NumericWideInt); break;
+		case TdcColumnKind::FLOAT32: out.raw = cursor; out.len = 4; cursor += 4; break;
+		case TdcColumnKind::FLOAT64: out.raw = cursor; out.len = 8; cursor += 8; break;
+		case TdcColumnKind::STRING_REF:
+		{
+			uint32_t len = 0;
+			std::memcpy(&len, cursor, 4);
+			cursor += 4;
+			out.raw = cursor;
+			out.len = len;
+			cursor += len;
+			break;
+		}
+	}
+	return out;
+}
+
+static int
+CompareSerializedOrderVal(const SerializedValRef &a,
+                          const SerializedValRef &b,
+                          const TdcAggOrderKeyDesc &ok)
+{
+	if (a.is_null || b.is_null)
+	{
+		if (a.is_null && b.is_null)
+			return 0;
+		if (a.is_null)
+			return ok.nulls_first ? -1 : 1;
+		return ok.nulls_first ? 1 : -1;
+	}
+
+	int cmp = 0;
+	switch (ok.col_kind)
+	{
+		case TdcColumnKind::UINT8:
+		{
+			uint8_t va = 0, vb = 0;
+			std::memcpy(&va, a.raw, 1);
+			std::memcpy(&vb, b.raw, 1);
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT16:
+		{
+			int16_t va = 0, vb = 0;
+			std::memcpy(&va, a.raw, 2);
+			std::memcpy(&vb, b.raw, 2);
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT32:
+		{
+			int32_t va = 0, vb = 0;
+			std::memcpy(&va, a.raw, 4);
+			std::memcpy(&vb, b.raw, 4);
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t va = 0, vb = 0;
+			std::memcpy(&va, a.raw, 4);
+			std::memcpy(&vb, b.raw, 4);
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT64:
+		{
+			int64_t va = 0, vb = 0;
+			std::memcpy(&va, a.raw, 8);
+			std::memcpy(&vb, b.raw, 8);
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::INT128:
+		{
+			NumericWideInt va = WideIntFromInt64(0), vb = WideIntFromInt64(0);
+			std::memcpy(&va, a.raw, sizeof(va));
+			std::memcpy(&vb, b.raw, sizeof(vb));
+			cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+			break;
+		}
+		case TdcColumnKind::FLOAT32:
+		{
+			float va = 0.0f, vb = 0.0f;
+			std::memcpy(&va, a.raw, 4);
+			std::memcpy(&vb, b.raw, 4);
+			cmp = yaap::core::kernels::CompareFloatPg(va, vb);
+			break;
+		}
+		case TdcColumnKind::FLOAT64:
+		{
+			double va = 0.0, vb = 0.0;
+			std::memcpy(&va, a.raw, 8);
+			std::memcpy(&vb, b.raw, 8);
+			cmp = yaap::core::kernels::CompareDoublePg(va, vb);
+			break;
+		}
+		case TdcColumnKind::STRING_REF:
+		{
+			const char *pa = reinterpret_cast<const char *>(a.raw);
+			const char *pb = reinterpret_cast<const char *>(b.raw);
+			uint32_t la = a.len;
+			uint32_t lb = b.len;
+			if ((ok.flags & kTdcColFlagIsInterval) != 0)
+			{
+				cmp = yaap::core::CompareIntervalBytes(pa, la, pb, lb);
+			}
+			else if ((ok.flags & kTdcColFlagIsTimetz) != 0)
+			{
+				cmp = yaap::core::CompareTimetzBytes(pa, la, pb, lb);
+			}
+			else
+			{
+				if ((ok.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+				{
+					la = TrimTrailingAsciiSpaces(pa, la);
+					lb = TrimTrailingAsciiSpaces(pb, lb);
+				}
+				cmp = PgEdgeCodec::CompareTextCollation(pa, la, pb, lb, ok.collation_oid);
+			}
+			break;
+		}
+	}
+	return ok.ascending ? cmp : -cmp;
+}
+
+static inline void
+WriteChunkZeroNull(PipelineChunk &chunk,
+                   uint16_t out_col,
+                   uint16_t row_idx,
+                   yaap::core::PhysicalType out_phys)
+{
+	chunk.set_null(out_col, row_idx);
+	switch (yaap::core::CanonicalBankType(out_phys))
+	{
+		case yaap::core::PhysicalType::INT8:    chunk.uint8_columns[out_col][row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT16:   chunk.int16_columns[out_col][row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT32:   chunk.int32_columns[out_col][row_idx] = 0; break;
+		case yaap::core::PhysicalType::UINT32:  chunk.uint32_columns[out_col][row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT64:   chunk.int64_columns[out_col][row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT128:  chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0); break;
+		case yaap::core::PhysicalType::FLOAT32: chunk.float32_columns[out_col][row_idx] = 0.0f; break;
+		case yaap::core::PhysicalType::FLOAT64: chunk.double_columns[out_col][row_idx] = 0.0; break;
+		case yaap::core::PhysicalType::STRING:
+			chunk.string_columns[out_col][row_idx] = VecStringRef{0, 0, 0};
+			break;
+		default: break;
+	}
+}
+
+static inline void
+WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
+                            const SerializedValRef &val,
+                            PipelineChunk &chunk,
+                            uint16_t out_col,
+                            uint16_t row_idx)
+{
+	if (val.is_null)
+	{
+		WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+		return;
+	}
+	const yaap::core::PhysicalType in_bank = yaap::core::CanonicalBankType(agg.input_phys);
+	const yaap::core::PhysicalType out_bank = yaap::core::CanonicalBankType(agg.output_phys);
+	chunk.set_valid(out_col, row_idx);
+
+	switch (in_bank)
+	{
+		case yaap::core::PhysicalType::INT8:
+		{
+			uint8_t v = 0;
+			std::memcpy(&v, val.raw, 1);
+			if (out_bank == yaap::core::PhysicalType::STRING)
+			{
+				const char ch = static_cast<char>(v);
+				chunk.string_columns[out_col][row_idx] = chunk.store_string_bytes(&ch, 1);
+			}
+			else
+			{
+				chunk.uint8_columns[out_col][row_idx] = v;
+			}
+			break;
+		}
+		case yaap::core::PhysicalType::INT16:
+		{
+			int16_t v = 0;
+			std::memcpy(&v, val.raw, 2);
+			chunk.int16_columns[out_col][row_idx] = v;
+			break;
+		}
+		case yaap::core::PhysicalType::INT32:
+		{
+			int32_t v = 0;
+			std::memcpy(&v, val.raw, 4);
+			chunk.int32_columns[out_col][row_idx] = v;
+			break;
+		}
+		case yaap::core::PhysicalType::UINT32:
+		{
+			uint32_t v = 0;
+			std::memcpy(&v, val.raw, 4);
+			chunk.uint32_columns[out_col][row_idx] = v;
+			break;
+		}
+		case yaap::core::PhysicalType::INT64:
+		{
+			int64_t v = 0;
+			std::memcpy(&v, val.raw, 8);
+			if (out_bank == yaap::core::PhysicalType::INT128 &&
+				(agg.input_flags & kTdcColFlagIsDecimal) != 0)
+			{
+				const NumericWideInt w = yaap::core::DecimalWiden(v);
+				chunk.int128_columns[out_col][row_idx] = w;
+				if (yaap::core::IsDecimalSpecial(w))
+					chunk.set_dec_may_have_special(out_col);
+			}
+			else
+			{
+				chunk.int64_columns[out_col][row_idx] = v;
+				if ((agg.input_flags & kTdcColFlagIsDecimal) != 0 &&
+					yaap::core::IsDecimalSpecial(v))
+					chunk.set_dec_may_have_special(out_col);
+			}
+			break;
+		}
+		case yaap::core::PhysicalType::INT128:
+		{
+			NumericWideInt w = WideIntFromInt64(0);
+			std::memcpy(&w, val.raw, sizeof(w));
+			chunk.int128_columns[out_col][row_idx] = w;
+			if ((agg.input_flags & kTdcColFlagIsDecimal) != 0 &&
+				yaap::core::IsDecimalSpecial(w))
+				chunk.set_dec_may_have_special(out_col);
+			break;
+		}
+		case yaap::core::PhysicalType::FLOAT32:
+		{
+			float v = 0.0f;
+			std::memcpy(&v, val.raw, 4);
+			chunk.float32_columns[out_col][row_idx] = v;
+			break;
+		}
+		case yaap::core::PhysicalType::FLOAT64:
+		{
+			double v = 0.0;
+			std::memcpy(&v, val.raw, 8);
+			chunk.double_columns[out_col][row_idx] = v;
+			break;
+		}
+		case yaap::core::PhysicalType::STRING:
+		{
+			const char *ptr = reinterpret_cast<const char *>(val.raw);
+			chunk.string_columns[out_col][row_idx] = chunk.store_string_bytes(ptr, val.len);
+			break;
+		}
+		default:
+			elog(ERROR, "pg_yaap: unsupported LIST_AGG output bank %u",
+				 static_cast<unsigned>(in_bank));
+	}
+}
+
+struct ListUnpackedEntry {
+	SerializedValRef val;
+	SerializedValRef delim;
+	uint32_t         key_offset = 0;
+};
+
+}  /* namespace */
+
+void
+InitAggListState(uint8_t *state)
+{
+	AggListState st{};
+	st.head_block_dp = InvalidDsaPointer;
+	st.tail_block_dp = InvalidDsaPointer;
+	st.count = 0;
+	st.direct_f64 = 0.0;
+	st.direct_seen = 0;
+	std::memcpy(state, &st, sizeof(st));
+}
+
+void
+UpdateAggListState(const TupleDataLayout *layout,
+                   const TdcAggregateDesc &agg,
+                   uint8_t *row_ptr,
+                   const PipelineChunk &chunk,
+                   uint16_t row_idx,
+                   dsa_area *dsa,
+                   buffer::YaapBufferSharedState *buffer_state)
+{
+	if (dsa == nullptr)
+		elog(ERROR, "pg_yaap: UpdateAggListState requires valid dsa_area");
+
+	AggListState st{};
+	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
+
+	const bool is_pct = (agg.list_subkind == TdcListAggSubkind::PERCENTILE_CONT ||
+						 agg.list_subkind == TdcListAggSubkind::PERCENTILE_DISC);
+	if (is_pct &&
+		(agg.agg_flags & kTdcAggFlagDirectIsConst) == 0 &&
+		agg.direct_col_idx != UINT16_MAX &&
+		st.direct_seen == 0)
+	{
+		const uint8_t dslot = static_cast<uint8_t>(agg.direct_col_idx);
+		if (chunk.is_null(dslot, row_idx))
+		{
+			st.direct_seen = 2;
+		}
+		else
+		{
+			st.direct_seen = 1;
+			st.direct_f64 = chunk.get_double(dslot, row_idx);
+		}
+		std::memcpy(row_ptr + agg.offset, &st, sizeof(st));
+	}
+
+	if (!ListAggFilterPasses(agg, chunk, row_idx))
+		return;
+
+	const bool val_null = chunk.is_null(agg.src_col_idx, row_idx);
+	if (val_null && agg.list_subkind != TdcListAggSubkind::ARRAY_AGG)
+		return;
+
+	const TdcColumnKind val_kind = PhysicalTypeToTdcKind(agg.input_phys);
+	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
+							agg.src_col2_idx != UINT16_MAX);
+	const bool delim_null = has_delim ? chunk.is_null(agg.src_col2_idx, row_idx) : true;
+	const bool ordered_set_self_key =
+		((agg.agg_flags & kTdcAggFlagOrderedSet) != 0 &&
+		 agg.order_key_count == 1 &&
+		 layout->agg_order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
+	const uint16_t n_stored_keys = ordered_set_self_key ? 0 : agg.order_key_count;
+
+	uint32_t need = 2u + static_cast<uint32_t>(n_stored_keys);
+	need += SerializedSlotByteSize(val_kind, chunk, agg.src_col_idx, row_idx, val_null);
+	if (has_delim && !delim_null)
+		need += SerializedSlotByteSize(TdcColumnKind::STRING_REF, chunk, agg.src_col2_idx, row_idx, false);
+	for (uint16_t k = 0; k < n_stored_keys; ++k)
+	{
+		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		const bool ok_null = chunk.is_null(ok.src_col_idx, row_idx);
+		need += SerializedSlotByteSize(ok.col_kind, chunk, ok.src_col_idx, row_idx, ok_null);
+	}
+
+	AggListBlock *tail_blk = nullptr;
+	if (DsaPointerIsValid(st.tail_block_dp))
+		tail_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, st.tail_block_dp));
+
+	if (tail_blk == nullptr || tail_blk->used + need > tail_blk->capacity)
+	{
+		const uint32_t prev_cap = (tail_blk != nullptr) ? tail_blk->capacity : 0u;
+		const uint32_t target_cap = (prev_cap > 0)
+			? std::min<uint32_t>(prev_cap * 2u, 65536u)
+			: 512u;
+		const uint32_t alloc_sz = std::max<uint32_t>(
+			static_cast<uint32_t>(sizeof(AggListBlock)) + need, target_cap);
+		if (buffer_state != nullptr)
+			buffer::YaapBufferChargeExternalBytes(buffer_state, alloc_sz, "agg_list_block");
+		dsa_pointer new_dp = InvalidDsaPointer;
+		PG_TRY();
+		{
+			new_dp = YaapDsaAllocateZero(dsa, alloc_sz);
+		}
+		PG_CATCH();
+		{
+			if (buffer_state != nullptr)
+				buffer::YaapBufferReleaseExternalBytes(buffer_state, alloc_sz);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		auto *new_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, new_dp));
+		new_blk->next_dp = InvalidDsaPointer;
+		new_blk->used = static_cast<uint32_t>(sizeof(AggListBlock));
+		new_blk->capacity = alloc_sz;
+		new_blk->entry_cnt = 0;
+
+		if (!DsaPointerIsValid(st.head_block_dp))
+			st.head_block_dp = new_dp;
+		else if (tail_blk != nullptr)
+			tail_blk->next_dp = new_dp;
+		st.tail_block_dp = new_dp;
+		tail_blk = new_blk;
+	}
+
+	uint8_t *dst = reinterpret_cast<uint8_t *>(tail_blk) + tail_blk->used;
+	uint8_t *const start_dst = dst;
+	*dst++ = val_null ? 1 : 0;
+	*dst++ = (has_delim && delim_null) ? 1 : 0;
+	for (uint16_t k = 0; k < n_stored_keys; ++k)
+	{
+		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		*dst++ = chunk.is_null(ok.src_col_idx, row_idx) ? 1 : 0;
+	}
+	AppendSerializedSlot(dst, val_kind, chunk, agg.src_col_idx, row_idx, val_null);
+	if (has_delim && !delim_null)
+		AppendSerializedSlot(dst, TdcColumnKind::STRING_REF, chunk, agg.src_col2_idx, row_idx, false);
+	for (uint16_t k = 0; k < n_stored_keys; ++k)
+	{
+		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		AppendSerializedSlot(dst, ok.col_kind, chunk, ok.src_col_idx, row_idx,
+			chunk.is_null(ok.src_col_idx, row_idx));
+	}
+	Assert(static_cast<uint32_t>(dst - start_dst) == need);
+	(void) start_dst;
+
+	tail_blk->used += need;
+	tail_blk->entry_cnt += 1;
+	st.count += 1;
+	std::memcpy(row_ptr + agg.offset, &st, sizeof(st));
+}
+
+void
+CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa)
+{
+	AggListState dst{};
+	AggListState src{};
+	std::memcpy(&dst, dst_state, sizeof(dst));
+	std::memcpy(&src, src_state, sizeof(src));
+
+	if (dst.direct_seen == 0 && src.direct_seen != 0)
+	{
+		dst.direct_seen = src.direct_seen;
+		dst.direct_f64 = src.direct_f64;
+	}
+
+	if (DsaPointerIsValid(src.head_block_dp))
+	{
+		if (dsa == nullptr)
+			elog(ERROR, "pg_yaap: CombineAggListState requires valid dsa_area");
+		if (!DsaPointerIsValid(dst.head_block_dp))
+		{
+			dst.head_block_dp = src.head_block_dp;
+			dst.tail_block_dp = src.tail_block_dp;
+		}
+		else
+		{
+			auto *dst_tail = static_cast<AggListBlock *>(
+				dsa_get_address(dsa, dst.tail_block_dp));
+			dst_tail->next_dp = src.head_block_dp;
+			dst.tail_block_dp = src.tail_block_dp;
+		}
+		dst.count += src.count;
+		src.head_block_dp = InvalidDsaPointer;
+		src.tail_block_dp = InvalidDsaPointer;
+		src.count = 0;
+		std::memcpy(src_state, &src, sizeof(src));
+	}
+
+	std::memcpy(dst_state, &dst, sizeof(dst));
+}
+
+void
+GatherAggListState(const TupleDataLayout *layout,
+                   const TdcAggregateDesc &agg,
+                   const uint8_t *row_ptr,
+                   PipelineChunk &chunk,
+                   uint16_t out_col,
+                   uint16_t row_idx,
+                   dsa_area *dsa)
+{
+	AggListState st{};
+	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
+
+	if (agg.list_subkind == TdcListAggSubkind::PERCENTILE_CONT ||
+		agg.list_subkind == TdcListAggSubkind::PERCENTILE_DISC)
+	{
+		bool p_is_null = false;
+		double p = 0.0;
+		if ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
+		{
+			p_is_null = (agg.agg_flags & kTdcAggFlagDirectIsNull) != 0;
+			p = agg.const_direct_f64;
+		}
+		else if (st.direct_seen == 1)
+		{
+			p_is_null = false;
+			p = st.direct_f64;
+		}
+		else
+		{
+			p_is_null = true;
+		}
+
+		if (p_is_null)
+		{
+			WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+			return;
+		}
+		if (std::isnan(p) || p < 0.0 || p > 1.0)
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					 errmsg("percentile value %g is not between 0 and 1", p)));
+	}
+
+	if (st.count == 0 || !DsaPointerIsValid(st.head_block_dp))
+	{
+		WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+		return;
+	}
+	if (dsa == nullptr)
+		elog(ERROR, "pg_yaap: GatherAggListState requires valid dsa_area");
+
+	const TdcColumnKind val_kind = PhysicalTypeToTdcKind(agg.input_phys);
+	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
+							agg.src_col2_idx != UINT16_MAX);
+	const bool ordered_set_self_key =
+		((agg.agg_flags & kTdcAggFlagOrderedSet) != 0 &&
+		 agg.order_key_count == 1 &&
+		 layout->agg_order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
+	const uint16_t n_stored_keys = ordered_set_self_key ? 0 : agg.order_key_count;
+
+	std::vector<ListUnpackedEntry> entries;
+	entries.reserve(static_cast<size_t>(st.count));
+	std::vector<SerializedValRef> stored_keys;
+	if (n_stored_keys > 0)
+		stored_keys.reserve(static_cast<size_t>(st.count) * n_stored_keys);
+
+	dsa_pointer blk_dp = st.head_block_dp;
+	while (DsaPointerIsValid(blk_dp))
+	{
+		const auto *blk = static_cast<const AggListBlock *>(dsa_get_address(dsa, blk_dp));
+		const uint8_t *cursor = reinterpret_cast<const uint8_t *>(blk) + sizeof(AggListBlock);
+		const uint8_t *const end_ptr = reinterpret_cast<const uint8_t *>(blk) + blk->used;
+		for (uint32_t e = 0; e < blk->entry_cnt; ++e)
+		{
+			Assert(cursor + 2u + n_stored_keys <= end_ptr);
+			(void) end_ptr;
+			const bool val_null = (*cursor++ != 0);
+			const bool delim_null = (*cursor++ != 0);
+			const uint8_t *key_nulls = cursor;
+			cursor += n_stored_keys;
+
+			ListUnpackedEntry ent{};
+			ent.val = ReadSerializedSlot(cursor, val_kind, val_null);
+			if (has_delim)
+				ent.delim = ReadSerializedSlot(cursor, TdcColumnKind::STRING_REF, delim_null);
+			ent.key_offset = static_cast<uint32_t>(stored_keys.size());
+			for (uint16_t k = 0; k < n_stored_keys; ++k)
+			{
+				const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+				stored_keys.push_back(ReadSerializedSlot(cursor, ok.col_kind, key_nulls[k] != 0));
+			}
+			entries.push_back(ent);
+		}
+		blk_dp = blk->next_dp;
+	}
+
+	if (agg.order_key_count > 0 && entries.size() > 1)
+	{
+		std::stable_sort(entries.begin(), entries.end(),
+			[&](const ListUnpackedEntry &lhs, const ListUnpackedEntry &rhs) -> bool {
+				if (ordered_set_self_key)
+				{
+					const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset];
+					return CompareSerializedOrderVal(lhs.val, rhs.val, ok) < 0;
+				}
+				for (uint16_t k = 0; k < agg.order_key_count; ++k)
+				{
+					const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+					const int c = CompareSerializedOrderVal(
+						stored_keys[lhs.key_offset + k],
+						stored_keys[rhs.key_offset + k],
+						ok);
+					if (c != 0)
+						return c < 0;
+				}
+				return false;
+			});
+	}
+
+	switch (agg.list_subkind)
+	{
+		case TdcListAggSubkind::STRING_AGG:
+		{
+			std::string result;
+			for (size_t i = 0; i < entries.size(); ++i)
+			{
+				if (i > 0 && !entries[i].delim.is_null && entries[i].delim.len > 0)
+					result.append(reinterpret_cast<const char *>(entries[i].delim.raw),
+								  entries[i].delim.len);
+				if (entries[i].val.len > 0)
+					result.append(reinterpret_cast<const char *>(entries[i].val.raw),
+								  entries[i].val.len);
+			}
+			chunk.string_columns[out_col][row_idx] =
+				chunk.store_string_bytes(result.data(), static_cast<uint32_t>(result.size()));
+			chunk.set_valid(out_col, row_idx);
+			return;
+		}
+		case TdcListAggSubkind::ARRAY_AGG:
+		{
+			const size_t n = entries.size();
+			std::vector<const void *> ptrs(n, nullptr);
+			std::vector<uint32_t> lens(n, 0);
+			std::vector<uint8_t> nulls(n, 0);
+			for (size_t i = 0; i < n; ++i)
+			{
+				nulls[i] = entries[i].val.is_null ? 1 : 0;
+				if (!entries[i].val.is_null)
+				{
+					ptrs[i] = entries[i].val.raw;
+					lens[i] = entries[i].val.len;
+				}
+			}
+			std::vector<char> body;
+			if (!PgEdgeCodec::BuildArray1DBytes(agg.elem_type_oid,
+												agg.elem_typmod,
+												agg.input_phys,
+												agg.input_numeric_scale,
+												agg.input_flags,
+												ptrs.data(),
+												lens.data(),
+												nulls.data(),
+												n,
+												body))
+				elog(ERROR, "pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
+					 agg.elem_type_oid);
+			chunk.string_columns[out_col][row_idx] =
+				chunk.store_string_bytes(body.data(), static_cast<uint32_t>(body.size()));
+			chunk.set_valid(out_col, row_idx);
+			return;
+		}
+		case TdcListAggSubkind::PERCENTILE_CONT:
+		{
+			const bool p_is_null = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
+				? ((agg.agg_flags & kTdcAggFlagDirectIsNull) != 0)
+				: (st.direct_seen != 1);
+			if (p_is_null)
+			{
+				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
+				return;
+			}
+			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
+				? agg.const_direct_f64 : st.direct_f64;
+			const size_t n = entries.size();
+			const double pos = p * static_cast<double>(n - 1);
+			const size_t lo = std::min(static_cast<size_t>(std::floor(pos)), n - 1);
+			const size_t hi = std::min(static_cast<size_t>(std::ceil(pos)), n - 1);
+			const double prop = pos - std::floor(pos);
+
+			if (yaap::core::CanonicalBankType(agg.output_phys) == yaap::core::PhysicalType::FLOAT64)
+			{
+				double vlo = 0.0, vhi = 0.0;
+				std::memcpy(&vlo, entries[lo].val.raw, 8);
+				std::memcpy(&vhi, entries[hi].val.raw, 8);
+				const double res = (lo == hi) ? vlo : (vlo + prop * (vhi - vlo));
+				chunk.double_columns[out_col][row_idx] = res;
+				chunk.set_valid(out_col, row_idx);
+			}
+			else
+			{
+				if (lo == hi)
+				{
+					chunk.string_columns[out_col][row_idx] =
+						chunk.store_string_bytes(reinterpret_cast<const char *>(entries[lo].val.raw), 16);
+				}
+				else
+				{
+					char out16[16]{};
+					PgEdgeCodec::LerpIntervalBytes(
+						reinterpret_cast<const char *>(entries[lo].val.raw),
+						reinterpret_cast<const char *>(entries[hi].val.raw),
+						prop,
+						out16);
+					chunk.string_columns[out_col][row_idx] =
+						chunk.store_string_bytes(out16, 16);
+				}
+				chunk.set_valid(out_col, row_idx);
+			}
+			return;
+		}
+		case TdcListAggSubkind::PERCENTILE_DISC:
+		{
+			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
+				? agg.const_direct_f64 : st.direct_f64;
+			const size_t n = entries.size();
+			size_t k = static_cast<size_t>(std::ceil(p * static_cast<double>(n)));
+			const size_t idx = (k > 0) ? std::min(k - 1, n - 1) : 0;
+			WriteSerializedValueToChunk(agg, entries[idx].val, chunk, out_col, row_idx);
+			return;
+		}
+		case TdcListAggSubkind::MODE:
+		{
+			const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset];
+			size_t best_start = 0;
+			size_t best_len = 0;
+			size_t cur_start = 0;
+			for (size_t i = 1; i <= entries.size(); ++i)
+			{
+				const bool same = (i < entries.size()) &&
+					(CompareSerializedOrderVal(entries[cur_start].val, entries[i].val, ok) == 0);
+				if (!same)
+				{
+					const size_t len = i - cur_start;
+					if (len > best_len)
+					{
+						best_len = len;
+						best_start = cur_start;
+					}
+					cur_start = i;
+				}
+			}
+			WriteSerializedValueToChunk(agg, entries[best_start].val, chunk, out_col, row_idx);
+			return;
+		}
+		default:
+			elog(ERROR, "pg_yaap: unknown LIST_AGG subkind %u",
+				 static_cast<unsigned>(agg.list_subkind));
+	}
+}
+
+void
+FreeAggListBlocksForTdc(dsa_area *dsa,
+                        const TupleDataLayout *layout,
+                        TupleDataCollection *tdc,
+                        buffer::YaapBufferSharedState *buffer_state)
+{
+	if (dsa == nullptr || layout == nullptr || tdc == nullptr || !TdcLayoutHasListAgg(layout))
+		return;
+	const uint32_t n_rows = pg_atomic_read_u32(&tdc->row_count);
+	for (uint32_t r = 0; r < n_rows; ++r)
+	{
+		uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, r);
+		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+		{
+			const TdcAggregateDesc &agg = layout->aggregates[a];
+			if (agg.kind != TdcAggKind::LIST_AGG)
+				continue;
+			AggListState st{};
+			std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
+			dsa_pointer dp = st.head_block_dp;
+			while (DsaPointerIsValid(dp))
+			{
+				auto *blk = static_cast<AggListBlock *>(dsa_get_address(dsa, dp));
+				dsa_pointer next = blk->next_dp;
+				const uint64_t blk_cap = blk->capacity;
+				dsa_free(dsa, dp);
+				if (buffer_state != nullptr)
+					buffer::YaapBufferReleaseExternalBytes(buffer_state, blk_cap);
+				dp = next;
+			}
+			st.head_block_dp = InvalidDsaPointer;
+			st.tail_block_dp = InvalidDsaPointer;
+			st.count = 0;
+			std::memcpy(row_ptr + agg.offset, &st, sizeof(st));
+		}
+	}
+}
+
+}  /* namespace pipeline */
+}  /* namespace pg_yaap */

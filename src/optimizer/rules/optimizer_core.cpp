@@ -60,6 +60,30 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
         return cons_stats;
     }
 
+    if (plan.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
+        plan.children.size() == 3 && plan.children[0] && plan.children[1] && plan.children[2]) {
+        auto& rec = static_cast<LogicalRecursiveCTE&>(plan);
+        RelationStats non_rec_stats = Rewrite(*plan.children[0]);
+        non_rec_stats.cardinality = std::max<size_t>(1, plan.children[0]->estimated_cardinality);
+        RelationStats working_stats = non_rec_stats;
+        cte_cardinalities_[rec.working_table_index.index] = working_stats.cardinality;
+        statistics_helper_.RegisterCTEStats(
+            rec.working_table_index.index, std::move(working_stats), rec.output_bindings);
+        (void) Rewrite(*plan.children[1]);
+        statistics_helper_.UnregisterCTEStats(rec.working_table_index.index);
+        cte_cardinalities_.erase(rec.working_table_index.index);
+
+        RelationStats final_est = non_rec_stats;
+        final_est.cardinality = std::max<size_t>(1, non_rec_stats.cardinality * 4);
+        cte_cardinalities_[rec.table_index.index] = final_est.cardinality;
+        statistics_helper_.RegisterCTEStats(
+            rec.table_index.index, std::move(final_est), rec.output_bindings);
+        RelationStats cons_stats = Rewrite(*plan.children[2]);
+        statistics_helper_.UnregisterCTEStats(rec.table_index.index);
+        plan.estimated_cardinality = plan.children[2]->estimated_cardinality;
+        return cons_stats;
+    }
+
     for (auto& child : plan.children) {
         Rewrite(*child);
     }
@@ -67,6 +91,15 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
     switch (plan.type) {
         case LogicalOperatorType::LOGICAL_GET: {
             plan.estimated_cardinality = statistics_helper_.Extract(plan).cardinality;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            plan.estimated_cardinality = 1;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            const auto& values = static_cast<const LogicalValues&>(plan);
+            plan.estimated_cardinality = values.rows.size();
             break;
         }
         case LogicalOperatorType::LOGICAL_FILTER: {
@@ -147,6 +180,7 @@ RelationStats CardinalityEstimator::Rewrite(LogicalOperator& plan) {
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
             if (plan.children.size() == 1) {
                 plan.estimated_cardinality = plan.children[0]->estimated_cardinality;
             }

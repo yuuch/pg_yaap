@@ -19,6 +19,7 @@ extern int pg_yaap_parallel_max_workers;
 #include "common/dsa_allocation.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "types/temporal_compare.hpp"
 #include "common/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_ops.hpp"
@@ -52,6 +53,10 @@ CompareSortStrings(const char *lhs_ptr,
 				   uint8_t col_flags,
 				   Oid collation_oid)
 {
+	if ((col_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)

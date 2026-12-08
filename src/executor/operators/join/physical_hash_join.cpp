@@ -2186,7 +2186,9 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 		/* Exact scalar keys replace the salt array, avoiding key-segment I/O
 		 * on probe. Bound the extra resident directory bytes for this join;
 		 * larger builds retain the ordinary spillable-key path. */
-		const bool cache_keys = integer_key && buffer_state != nullptr &&
+		const bool nkm = null_keys_match_ ||
+			(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
+		const bool cache_keys = !nkm && integer_key && buffer_state != nullptr &&
 			all_partition_rows * (key_col.width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
 		const uint32_t entry_bytes = cache_keys ? key_col.width : sizeof(uint16_t);
 		const uint64_t directory_bytes = static_cast<uint64_t>(capacity) * sizeof(uint32_t) +

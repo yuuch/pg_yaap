@@ -28,6 +28,43 @@ private:
 	FmgrInfo flinfo_{};
 };
 
+class PgArrayConstructFunction final : public yaap::core::HostScalarFunction {
+public:
+	PgArrayConstructFunction(PgArrayConstructPayloadHeader header,
+							 std::vector<PgColumnCodecSpec> arg_codecs,
+							 const yaap::core::FunctionProperties &properties);
+	~PgArrayConstructFunction() override = default;
+
+	void Execute(yaap::core::EvalCtx &ctx,
+				 yaap::core::EvalBatch &batch,
+				 const yaap::core::SerializedExprStep &step,
+				 const yaap::core::ExprProgram &program) const override;
+
+private:
+	PgArrayConstructPayloadHeader header_{};
+	std::vector<PgColumnCodecSpec> arg_codecs_;
+};
+
+class PgScalarArrayOpFunction final : public yaap::core::HostScalarFunction {
+public:
+	PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
+							const yaap::core::FunctionProperties &properties,
+							MemoryContext bind_mcxt);
+	~PgScalarArrayOpFunction() override = default;
+
+	void Execute(yaap::core::EvalCtx &ctx,
+				 yaap::core::EvalBatch &batch,
+				 const yaap::core::SerializedExprStep &step,
+				 const yaap::core::ExprProgram &program) const override;
+
+private:
+	PgScalarArrayOpPayload payload_{};
+	FmgrInfo flinfo_{};
+	int16 typlen_ = 0;
+	bool typbyval_ = false;
+	char typalign_ = 0;
+};
+
 class PgHostRuntimeBridge final : public yaap::core::HostRuntimeBridge {
 public:
 	std::unique_ptr<yaap::core::HostScalarFunction> RebindScalarFunction(
@@ -36,6 +73,13 @@ public:
 		const yaap::core::FunctionSignature &signature,
 		const yaap::core::FunctionProperties &properties,
 		void *bind_memory_ctx) const override;
+
+	int CompareTextCollation(
+		const char *a,
+		uint32_t alen,
+		const char *b,
+		uint32_t blen,
+		uint32_t collation_tag) const override;
 };
 
 }  // namespace yaap::postgres

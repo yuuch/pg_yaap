@@ -265,8 +265,9 @@ def test_statement_cancel_unwinding() -> None:
         rss_warmup = 0
         timeouts_seen = 0
         for i in range(30):
-            _, err = sess.send_and_sync(f"SET statement_timeout = '5ms'; {heavy_q}")
-            sess.send_and_sync("SET statement_timeout = '60s';")
+            _, err = sess.send_and_sync(
+                f"SET statement_timeout = '5ms'; {heavy_q}\nSET statement_timeout = '60s';"
+            )
             if "57014:" in err:
                 timeouts_seen += 1
             elif "ERROR:" in err:

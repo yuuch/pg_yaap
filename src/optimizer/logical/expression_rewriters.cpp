@@ -27,6 +27,9 @@ std::unique_ptr<Expression> CloneExpressionWithExpressionReplacements(
             auto* constant = static_cast<BoundConstantExpression*>(expression);
             return constant->Clone();
         }
+        case ExpressionType::BOUND_SQL_VALUE:
+        case ExpressionType::BOUND_PARAM:
+            return expression->Copy();
         case ExpressionType::BOUND_FUNCTION: {
             auto* function = static_cast<BoundFunctionExpression*>(expression);
             auto clone = function->CloneHeader();
@@ -40,6 +43,22 @@ std::unique_ptr<Expression> CloneExpressionWithExpressionReplacements(
             auto clone = aggregate->CloneHeader();
             for (auto& child : aggregate->children) {
                 clone->children.push_back(CloneExpressionWithExpressionReplacements(child.get(), replacements));
+            }
+            if (aggregate->filter_expr) {
+                clone->filter_expr = CloneExpressionWithExpressionReplacements(
+                    aggregate->filter_expr.get(), replacements);
+            }
+            clone->order_by.reserve(aggregate->order_by.size());
+            for (const auto& ok : aggregate->order_by) {
+                clone->order_by.push_back(AggregateOrderKey{
+                    CloneExpressionWithExpressionReplacements(ok.expr.get(), replacements),
+                    ok.ascending,
+                    ok.nulls_first,
+                    ok.collation_tag});
+            }
+            for (auto& da : aggregate->direct_args) {
+                clone->direct_args.push_back(
+                    CloneExpressionWithExpressionReplacements(da.get(), replacements));
             }
             return clone;
         }

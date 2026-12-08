@@ -211,7 +211,7 @@ BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &tab
 	return true;
 }
 
-static uint8_t
+uint8_t
 ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 {
 	using yaap::postgres::PgEdgeCodec;
@@ -225,10 +225,14 @@ ColumnSchemaToTdcFlags(const ColumnSchema &cs) noexcept
 	if (ColumnSchemaIsDecimal(cs) ||
 		PgEdgeCodec::IsPgNumericOid(cs.type_oid))
 		flags |= kTdcColFlagIsDecimal;
+	if (cs.logical_type.id == yaap::core::LogicalTypeId::INTERVAL)
+		flags |= kTdcColFlagIsInterval;
+	else if (cs.logical_type.id == yaap::core::LogicalTypeId::TIMETZ)
+		flags |= kTdcColFlagIsTimetz;
 	return flags;
 }
 
-static bool
+bool
 ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out)
 {
 	const yaap::core::PhysicalType eff_phys =

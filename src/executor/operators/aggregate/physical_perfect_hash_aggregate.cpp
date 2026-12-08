@@ -259,16 +259,21 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 
 	if (in.has_any_dictionary() || in.has_any_constant())
 	{
-		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
-		{
-			const TdcAggregateDesc &agg = local.layout->aggregates[a];
-			if (agg.kind == TdcAggKind::COUNT_STAR)
-				continue;
-			const uint8_t s = static_cast<uint8_t>(agg.src_col_idx);
+		auto materialize_slot = [&](uint16_t slot) {
+			if (slot >= kDataChunkMaxSlots)
+				return;
+			const uint8_t s = static_cast<uint8_t>(slot);
 			if (in.has_any_dictionary_on_slot(s))
 				in.materialize_dictionary_slot(s, in.count);
 			if (in.is_constant(s))
 				in.materialize_constant_slot(s, in.count);
+		};
+		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
+		{
+			const TdcAggregateDesc &agg = local.layout->aggregates[a];
+			if (agg.kind != TdcAggKind::COUNT_STAR)
+				materialize_slot(agg.src_col_idx);
+			materialize_slot(agg.src_col2_idx);
 		}
 	}
 

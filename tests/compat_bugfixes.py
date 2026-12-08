@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/sloud_ws/pg_install/bin/psql')
+PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55432')
@@ -377,7 +377,7 @@ def test_bug2():
     assert_parity(
         'bug2_in_is_false_with_nulls',
         'SELECT d.k FROM repro_d d WHERE (d.k IN (SELECT e.k FROM repro_e e)) IS FALSE ORDER BY d.k NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug2_proj_in_nonull_inner',
@@ -448,22 +448,33 @@ def test_bug3():
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0.00::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.outer_id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    assert_parity(
-        'bug3_grouped_by_noncorr_fallback',
+    grp_q = (
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.subgrp) '
-        'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        'FROM t_outer o ORDER BY o.id NULLS LAST;'
     )
-    # Wrapper referencing outer column falls back cleanly to PG
+    pg_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(enabled=False) + grp_q).strip('\x1e\n').split('\x1e')]
+    for w in (1, 4):
+        exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {grp_q}')
+        assert 'Planner: YAAP optimizer' in exp, exp
+        y_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(workers=w, enabled=True) + grp_q).strip('\x1e\n').split('\x1e')]
+        assert len(y_grp_rows) == len(pg_grp_rows) == 4
+        for pr, yr in zip(pg_grp_rows, y_grp_rows):
+            assert yr[0] == pr[0], (pr, yr)
+            if pr[1] == '<<NULL>>':
+                assert yr[1] == '<<NULL>>', (pr, yr)
+            else:
+                assert Decimal(yr[1]) == Decimal(pr[1]), (pr, yr)
+    print('[PASS] bug3_grouped_by_noncorr_fallback', flush=True)
+    # Item 18's FlattenDependentJoinWithDelimGet supports outer column references in the wrapper projection
     assert_parity(
         'bug3_wrapper_refs_outer_col_fallback',
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), o.id::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -941,7 +952,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_or_exists_mark_join_cross_level_corr',
@@ -949,7 +960,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) OR b.v = 999)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_exists_chain_single_level_corr',
@@ -973,7 +984,7 @@ def test_bug15():
         '  SELECT COUNT(*) FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.z = b.v) > 0'
         ') AS cnt FROM c_a a ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_scalar_count_in_exists_cross_level',
@@ -981,7 +992,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) > 0'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -1414,7 +1425,7 @@ INSERT INTO w11_r VALUES
         '    SELECT ROW_NUMBER() OVER (ORDER BY r.v) AS rn FROM w11_r r WHERE r.k = l.k'
         '  ) s'
         ') AS max_rn FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug25_corr_window_with_existing_partition_by',
@@ -1433,40 +1444,40 @@ INSERT INTO w11_r VALUES
         '    FROM w11_r r WHERE r.v < l.v * 10'
         '  ) s WHERE s.rn = 1 AND s.v >= 50'
         ') ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
 def test_bug26():
-    # Uncorrelated zero-row scalar subqueries without guaranteed single row must fall back to PG
-    # and preserve all outer rows with NULL.
+    # Uncorrelated zero-row scalar subqueries preserve all outer rows with NULL
+    # via runtime JOIN_SINGLE on YAAP.
     assert_parity(
         'bug26_uncorr_scalar_zero_row_proj',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 999) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_coalesce',
         'SELECT l.id, COALESCE((SELECT r.v FROM w11_r r WHERE r.k = 999), -1) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_where_is_null',
         'SELECT l.id FROM w11_l l WHERE (SELECT r.v FROM w11_r r WHERE r.k = 999) IS NULL ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error.
+    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error on YAAP.
     assert_error(
         'bug26_uncorr_scalar_multirow_proj_error',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 1) AS val FROM w11_l l ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_error(
         'bug26_uncorr_scalar_multirow_where_eq_error',
         'SELECT l.id FROM w11_l l WHERE l.v * 10 = (SELECT r.v FROM w11_r r WHERE r.k = 1) ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     # Guaranteed <=1-row uncorrelated scalar subqueries (LIMIT 1 / HAVING) may produce 0 rows
     # and MUST preserve outer rows via LEFT JOIN_SINGLE on YAAP.
@@ -1735,6 +1746,352 @@ ANALYZE w13_bp_minmax;
     )
 
 
+def test_review_findings():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE rv_a (id int, k1 int, v int);
+CREATE TABLE rv_b (id int, k1 int, v int);
+INSERT INTO rv_a VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 0, 40);
+INSERT INTO rv_b VALUES (1, 1, 15), (2, 1, 15), (3, 3, 5), (4, NULL, 7);
+
+CREATE TABLE rv_outer (id int, v int);
+CREATE TABLE rv_inner (id int, outer_id int, v int);
+INSERT INTO rv_outer VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO rv_inner VALUES (10, 1, 5), (11, 1, 6), (12, 3, 7);
+
+CREATE TABLE rv_fnum (id int, f4 real, f8 float8, b bigint);
+INSERT INTO rv_fnum VALUES
+  (1, 1.234549, 0.1, 999999999999999999),
+  (2, 1.5, 0.25, 1000000000000000000);
+
+CREATE TABLE rv_win_avg38 (v numeric(38, 0));
+INSERT INTO rv_win_avg38 VALUES
+  (9000000000000000000000000000000000),
+  (9000000000000000000000000000000000);
+
+CREATE TABLE rv_sum192_a (id int, g int, v numeric(38, 0));
+INSERT INTO rv_sum192_a VALUES
+  (1, 1,  90000000000000000000000000000000000000),
+  (2, 1,  90000000000000000000000000000000000000),
+  (3, 1, -90000000000000000000000000000000000000),
+  (4, 2, -90000000000000000000000000000000000000),
+  (5, 2, -90000000000000000000000000000000000000),
+  (6, 2,  90000000000000000000000000000000000000);
+
+CREATE TABLE rv_sum192_b (v numeric(38, 0));
+INSERT INTO rv_sum192_b VALUES
+  ( 90000000000000000000000000000000000000),
+  ( 90000000000000000000000000000000000000),
+  (-90000000000000000000000000000000000000);
+
+CREATE TABLE rv_sum192_ov (v numeric(38, 0));
+INSERT INTO rv_sum192_ov VALUES
+  (90000000000000000000000000000000000000),
+  (90000000000000000000000000000000000000);
+
+CREATE TABLE rv_int_txt (id int, s text, ts timestamptz);
+INSERT INTO rv_int_txt VALUES
+  (1, '0x10', '2024-06-15 12:34:56.789123+00'),
+  (2, ' -0X_1a_F ', '2024-06-15 01:02:03.400000+00'),
+  (3, '0o20', '2024-06-15 00:00:00.5+00'),
+  (4, '0b1010', '2024-06-15 00:00:01+00'),
+  (5, '-0x8000', '2024-06-15 00:00:02+00'),
+  (6, '0x8000', NULL),
+  (7, 'abc', NULL),
+  (8, '0x_', NULL),
+  (9, '0x__1', NULL);
+
+CREATE TABLE rv_bp_cast (id int, c6 char(6), c1 char(1), c4 char(4), vc varchar);
+INSERT INTO rv_bp_cast VALUES
+  (1, 'abcdef', 'x', 'ab  ', 'ab'),
+  (2, 'ab    ', ' ', 'xy', 'xy  ');
+
+CREATE TABLE rv_r2_outer (a int);
+CREATE TABLE rv_r2_two (x int);
+CREATE TABLE rv_r2_empty (x int);
+INSERT INTO rv_r2_outer VALUES (0), (1), (2);
+INSERT INTO rv_r2_two VALUES (10), (20);
+
+CREATE TABLE rv_r2_dec (id int, v38_a numeric(38, 0), v38_b numeric(38, 0), v_uncon numeric);
+INSERT INTO rv_r2_dec VALUES
+  (1, 90000000000000000000000000000000000000, 50000000000000000000000000000000000000, 5000000000000000.000),
+  (2, 50000000000000000000000000000000000000, 1, 123.456);
+
+CREATE TABLE rv_r2_inf (id int, f8 float8, s text, v numeric);
+INSERT INTO rv_r2_inf VALUES
+  (1, 'Infinity', 'Infinity', 'Infinity'),
+  (2, '-Infinity', '-Infinity', '-Infinity'),
+  (3, 'NaN', 'NaN', 'NaN');
+
+ANALYZE rv_a;
+ANALYZE rv_b;
+ANALYZE rv_outer;
+ANALYZE rv_inner;
+ANALYZE rv_fnum;
+ANALYZE rv_win_avg38;
+ANALYZE rv_sum192_a;
+ANALYZE rv_sum192_b;
+ANALYZE rv_sum192_ov;
+ANALYZE rv_int_txt;
+ANALYZE rv_bp_cast;
+ANALYZE rv_r2_outer;
+ANALYZE rv_r2_two;
+ANALYZE rv_r2_empty;
+ANALYZE rv_r2_dec;
+ANALYZE rv_r2_inf;
+""")
+
+    # Finding 1: CollectGroupingFuncNodesWalker & Aggref agglevelsup
+    assert_parity(
+        'rv1_rollup_having_sum_in_sublink',
+        'SELECT b.k1, SUM(b.v) FROM rv_b b GROUP BY ROLLUP(b.k1) HAVING SUM(b.v) IN (SELECT a.v FROM rv_a a) ORDER BY 1 NULLS LAST, 2;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv1_rollup_having_grouping_in_sublink',
+        'SELECT b.k1, GROUPING(b.k1), SUM(b.v) FROM rv_b b GROUP BY ROLLUP(b.k1) HAVING GROUPING(b.k1) IN (SELECT a.k1 FROM rv_a a) ORDER BY 1 NULLS LAST, 2, 3;',
+        expect_yaap=True,
+    )
+
+    # Finding 2: Correlated ungrouped aggregate with HAVING
+    assert_parity(
+        'rv2_correlated_scalar_having_count_zero',
+        'SELECT o.id, (SELECT COUNT(*) FROM rv_inner i WHERE i.outer_id = o.id HAVING COUNT(*) = 0) AS c FROM rv_outer o ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv2_correlated_exists_having_count_zero',
+        'SELECT o.id FROM rv_outer o WHERE EXISTS (SELECT 1 FROM rv_inner i WHERE i.outer_id = o.id HAVING COUNT(*) = 0) ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv2_correlated_scalar_having_count_gt1',
+        'SELECT o.id, (SELECT COUNT(*) FROM rv_inner i WHERE i.outer_id = o.id HAVING COUNT(*) > 1) AS c FROM rv_outer o ORDER BY o.id;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv2_correlated_exists_grouped_having',
+        'SELECT o.id FROM rv_outer o WHERE EXISTS (SELECT 1 FROM rv_inner i WHERE i.outer_id = o.id GROUP BY i.outer_id HAVING COUNT(*) > 1) ORDER BY o.id;',
+        expect_yaap=True,
+    )
+
+    # Finding 3: DoubleToDecimalWide digits + F_NUMERIC_NUMERIC_INT4 constrained fusion
+    assert_parity(
+        'rv3_float8_0_1_numeric_20_18',
+        'SELECT id, (f8)::numeric(20, 18) FROM rv_fnum WHERE id = 1 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv3_float4_1_234549_numeric_10_4',
+        'SELECT id, (f4)::numeric(10, 4) FROM rv_fnum WHERE id = 1 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv3_bigint_numeric_18_0_to_38_0_ok',
+        'SELECT id, (b::numeric(18, 0))::numeric(38, 0) FROM rv_fnum WHERE id = 1 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv3_bigint_numeric_18_0_to_38_0_overflow',
+        'SELECT (b::numeric(18, 0))::numeric(38, 0) FROM rv_fnum WHERE id = 2;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+
+    # Finding 4: Window AVG(numeric(38, 0)) quotient-remainder scaling
+    assert_parity(
+        'rv4_window_avg_numeric_38_0',
+        'SELECT (AVG(v) OVER ())::numeric(38, 4), (AVG(v) OVER ()) = 9000000000000000000000000000000000 FROM rv_win_avg38;',
+        expect_yaap=True,
+    )
+
+    # Finding 5: 192-bit SUM / AVG accumulator order independence
+    assert_parity(
+        'rv5_sum_numeric_192_cancellation_ungrouped',
+        'SELECT SUM(v) FROM rv_sum192_b;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'rv5_sum_numeric_192_cancellation_grouped',
+        'SELECT g, SUM(v) FROM rv_sum192_a GROUP BY g ORDER BY g;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'rv5_window_sum_numeric_192_cancellation',
+        'SELECT SUM(v) OVER () FROM rv_sum192_b;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv5_sum_numeric_192_true_overflow',
+        'SELECT SUM(v) FROM rv_sum192_ov;',
+        'out of range',
+        expect_yaap=True,
+    )
+
+    # Finding 6: 0x/0o/0b integer text literals, IntTargetTypeName errors, extract whitespace trim
+    assert_parity(
+        'rv6_non_decimal_int4_literals',
+        'SELECT id, s::int4 FROM rv_int_txt WHERE id BETWEEN 1 AND 5 ORDER BY id;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv6_non_decimal_int2_min_literal',
+        'SELECT id, s::int2 FROM rv_int_txt WHERE id = 5;',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_int2_hex_overflow_err',
+        'SELECT s::int2 FROM rv_int_txt WHERE id = 6;',
+        'smallint',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_int2_invalid_syntax_err',
+        'SELECT s::int2 FROM rv_int_txt WHERE id = 7;',
+        'smallint',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_int8_invalid_syntax_err',
+        'SELECT s::int8 FROM rv_int_txt WHERE id = 7;',
+        'bigint',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_hex_trailing_underscore_invalid',
+        'SELECT s::int4 FROM rv_int_txt WHERE id = 8;',
+        'invalid input syntax',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_hex_double_underscore_invalid',
+        'SELECT s::int4 FROM rv_int_txt WHERE id = 9;',
+        'invalid input syntax',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv6_extract_second_whitespace_rejected_like_pg',
+        "SELECT id, pg_catalog.extract(' second ', ts) FROM rv_int_txt WHERE id <= 5 ORDER BY id;",
+        'not recognized',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv6_extract_direct_uppercase_units',
+        "SELECT id, pg_catalog.extract('SECOND', ts), pg_catalog.extract('MILLISECONDS', ts), pg_catalog.extract('EPOCH', ts) FROM rv_int_txt WHERE id <= 5 ORDER BY id;",
+        expect_yaap=True,
+    )
+
+    # Finding 7: BPCHAR -> BPCHAR length-change safety & PredicatePropagation mixed char/varchar
+    assert_parity(
+        'rv7_bpchar_length_change_casts',
+        'SELECT id, c6::char(2), octet_length(c6::char(2)), c1::char(4), octet_length(c1::char(4)) FROM rv_bp_cast ORDER BY id;',
+        expect_yaap=None,
+    )
+    assert_parity(
+        'rv7_bpchar_varchar_predicate_propagation',
+        'SELECT a.id, b.id FROM rv_bp_cast a JOIN rv_bp_cast b ON a.c4 = b.vc AND b.vc = b.c4 ORDER BY a.id, b.id;',
+        expect_yaap=True,
+    )
+
+    # Round 2 R2-1: Scalar ungrouped HAVING correlated in condition (no WHERE correlation) must preserve outer rows
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_two',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_two HAVING COUNT(*) = rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_empty',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_empty HAVING COUNT(*) = rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'rv_r2_1_scalar_having_only_correlated_ineq',
+        'SELECT a, (SELECT COUNT(*) FROM rv_r2_two HAVING COUNT(*) > rv_r2_outer.a) FROM rv_r2_outer ORDER BY a;',
+        expect_yaap=False,
+    )
+
+    # Round 2 R2-2: Explicit ::numeric(p, s) casts on same-type expressions still enforce typmod bounds
+    assert_error(
+        'rv_r2_2_arith_38_0_overflow',
+        'SELECT (v38_a + v38_b)::numeric(38, 0) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_sum_38_0_overflow',
+        'SELECT SUM(v38_a)::numeric(38, 0) FROM rv_r2_dec;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_coalesce_18_3_overflow',
+        'SELECT COALESCE(v_uncon, 0.000)::numeric(18, 3) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_2_case_18_3_overflow',
+        'SELECT (CASE WHEN id = 1 THEN v_uncon ELSE 0.000 END)::numeric(18, 3) FROM rv_r2_dec WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_2_in_bounds_cast_parity',
+        'SELECT (v38_a + v38_b)::numeric(38, 0), COALESCE(v_uncon, 0.000)::numeric(18, 3) FROM rv_r2_dec WHERE id = 2;',
+        expect_yaap=True,
+    )
+
+    # Round 2 R2-3: +/-Infinity::numeric(p, s) raises numeric field overflow, while NaN and unconstrained ::numeric keep value
+    assert_error(
+        'rv_r2_3_float8_pos_inf_typmod_overflow',
+        'SELECT f8::numeric(10, 2) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_text_neg_inf_typmod_overflow',
+        'SELECT s::numeric(10, 2) FROM rv_r2_inf WHERE id = 2;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_numeric_pos_inf_typmod_overflow',
+        'SELECT v::numeric(10, 2) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_coalesce_inf_18_3_overflow',
+        'SELECT COALESCE(v, 0.000)::numeric(18, 3) FROM rv_r2_inf WHERE id = 1;',
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_const_float_inf_typmod_overflow',
+        "SELECT ('Infinity'::float8)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_error(
+        'rv_r2_3_const_text_neg_inf_typmod_overflow',
+        "SELECT ('-Infinity'::text)::numeric(10, 2) FROM rv_r2_inf WHERE id = 3;",
+        'numeric field overflow',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_3_nan_typmod_allowed',
+        'SELECT f8::numeric(10, 2), s::numeric(10, 2), v::numeric(10, 2), v::numeric(18, 3) FROM rv_r2_inf WHERE id = 3;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_r2_3_unconstrained_inf_and_nan_allowed',
+        'SELECT id, f8::numeric, s::numeric, v::numeric FROM rv_r2_inf ORDER BY id;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -1768,6 +2125,7 @@ def main():
         test_bug28()
         test_bug29()
         test_bug30()
+        test_review_findings()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

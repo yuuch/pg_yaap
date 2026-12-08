@@ -14,6 +14,7 @@ extern "C" {
 #include "utils/date.h"
 #include "utils/dsa.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "postgres/compat/pg_compat.h"
 }
@@ -25,6 +26,7 @@ extern "C" {
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -38,7 +40,9 @@ extern "C" {
 #include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "operators/sink/output_sink.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
+#include "operators/scan/physical_dummy_scan.hpp"
 #include "operators/join/physical_cross_product.hpp"
+#include "operators/filter_proj/physical_expand_rows.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
@@ -53,6 +57,8 @@ extern "C" {
 #include "runtime/pipeline_expr_eval.hpp"
 #include "translator/translator_internal.hpp"
 #include "row_store/tuple_data_collection.hpp"
+#include "row_store/tuple_data_ops.hpp"
+#include "types/decimal.hpp"
 
 namespace pg_yaap {
 
@@ -80,11 +86,15 @@ using yaap::PhysicalCrossProduct;
 using yaap::PhysicalCTEScan;
 using yaap::PhysicalDelimScan;
 using yaap::PhysicalDistinct;
+using yaap::PhysicalDummyScan;
+using yaap::PhysicalValuesScan;
 using yaap::PhysicalFilter;
 using yaap::PhysicalHashAggregate;
 using yaap::PhysicalHashJoin;
 using yaap::PhysicalLimit;
+using yaap::PhysicalExpandRows;
 using yaap::PhysicalMaterializedCTE;
+using yaap::PhysicalRecursiveCTE;
 using yaap::PhysicalOperator;
 using yaap::PhysicalOperatorType;
 using yaap::PhysicalOrderBy;
@@ -108,9 +118,12 @@ template <typename T>
 using PgVector = pg_yaap::PgVector<T>;
 using PipelineOperator = pg_yaap::pipeline::PhysicalOperator;
 using PipelineDelimScan = pg_yaap::pipeline::PhysicalDelimScan;
+using PipelineDummyScan = pg_yaap::pipeline::PhysicalDummyScan;
+using PipelineValuesScan = pg_yaap::pipeline::PhysicalValuesScan;
 using PipelineCrossProduct = pg_yaap::pipeline::PhysicalCrossProduct;
 using PipelineFilter = pg_yaap::pipeline::PhysicalFilter;
 using PipelineLimit = pg_yaap::pipeline::PhysicalLimit;
+using PipelineExpandRows = pg_yaap::pipeline::PhysicalExpandRows;
 using PipelineHashAggregate = pg_yaap::pipeline::PhysicalHashAggregate;
 using PipelineHashJoin = pg_yaap::pipeline::PhysicalHashJoin;
 using PipelineOrder = pg_yaap::pipeline::PhysicalOrder;
@@ -178,12 +191,20 @@ struct CteScopeEntry {
 	CteScopeEntry *previous = nullptr;
 };
 
+struct ExternalCteSpool {
+	dsa_pointer layout_dp = InvalidDsaPointer;
+	dsa_pointer payload_dp = InvalidDsaPointer;
+	std::vector<ColumnSchema> output_schema;
+	uint32_t estimated_groups = 0;
+};
+
 struct LoweringContext {
 	QueryDesc *query_desc = nullptr;
 	PgYaapQueryState *state = nullptr;
 	const yaap::core::TypeRegistry &type_registry;
 	DelimScopeEntry *delim_head = nullptr;
 	CteScopeEntry *cte_head = nullptr;
+	const std::map<size_t, ExternalCteSpool> *external_ctes = nullptr;
 };
 
 struct ScopedDelimScope {
@@ -241,6 +262,34 @@ struct ScopedCteScope {
 
 using MaterializedOptExpr = yaap::core::MaterializedExprSlot;
 
+struct ClassifiedOptimizerAgg {
+	AggFuncDesc desc{};
+	TdcAggKind kind = TdcAggKind::SUM_INT64;
+	pg_yaap::pipeline::TdcListAggSubkind list_subkind = pg_yaap::pipeline::TdcListAggSubkind::NONE;
+	int16_t numeric_scale = 0;
+	int16_t input_numeric_scale = 0;
+	yaap::core::LogicalType out_type = yaap::core::LogicalType::Invalid();
+	yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType input2_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64;
+	bool input_is_string = false;
+	uint8_t input_flags = 0;
+	uint8_t input2_flags = 0;
+	uint16_t agg_flags = 0;
+	uint16_t src_col2_idx = UINT16_MAX;
+	uint16_t filter_col_idx = UINT16_MAX;
+	uint16_t direct_col_idx = UINT16_MAX;
+	uint16_t state_width = 0;
+	uint16_t state_align = 8;
+	Oid collation_oid = InvalidOid;
+	Oid elem_type_oid = InvalidOid;
+	int32_t elem_typmod = -1;
+	uint64_t agg_hash = 0;
+	double const_direct_f64 = 0.0;
+	std::vector<pg_yaap::pipeline::TdcAggOrderKeyDesc> order_keys;
+	std::vector<pg_yaap::pipeline::TdcAggDistinctColDesc> distinct_cols;
+};
+
 struct AggBuildState {
 std::vector<AggFuncDesc> agg_funcs;
 std::vector<TdcAggKind> agg_kinds;
@@ -253,6 +302,8 @@ std::vector<uint8_t> agg_input_flags;
 std::vector<uint16_t> agg_state_widths;
 std::vector<uint16_t> agg_state_aligns;
 std::vector<uint64_t> agg_hashes;
+std::vector<Oid> agg_collations;
+std::vector<ClassifiedOptimizerAgg> classified_aggs;
 std::vector<ColumnSchema> group_schemas;
 yaap::core::ExprProgram expr_program;
 std::vector<MaterializedOptExpr> materialized_exprs;
@@ -282,6 +333,9 @@ AppendPlanDetailList(std::string &out, const std::vector<std::string> &details);
 
 const char *
 OptimizerJoinTypeName(const PhysicalHashJoin &join);
+
+bool
+IsScalarPhysicalNode(const PhysicalOperator *op);
 
 const char *
 OptimizerSetOperationName(SetOperationType setop_type);
@@ -404,6 +458,12 @@ IsLimitCoercionFunction(const std::string &name);
 bool
 TryParseLimitExpression(const Expression *expr, uint64_t &out);
 
+bool
+TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count);
+
+bool
+TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset);
+
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys);
 
@@ -459,20 +519,11 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 						   const std::vector<ColumnRef> &cols,
 						   const std::vector<ColumnSchema> &schema,
+						   const yaap::core::TypeRegistry &reg,
 						   yaap::core::ExprProgram &expr_program,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
-						   AggFuncDesc &out_desc,
-						   TdcAggKind &out_kind,
-						   int16_t &out_numeric_scale,
-						   yaap::core::LogicalType &out_type,
-						   yaap::core::PhysicalType &out_input_phys,
-						   yaap::core::PhysicalType &out_output_phys,
-						   bool &out_input_is_string,
-						   uint8_t &out_input_flags,
-						   uint16_t &out_state_width,
-						   uint16_t &out_state_align,
-						   uint64_t &out_agg_hash);
+						   ClassifiedOptimizerAgg &out);
 
 bool
 BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
@@ -545,6 +596,17 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 					   OptimizerNodeTranslation &out);
 
 bool
+TranslateDummyScanNode(const PhysicalDummyScan &scan,
+					   LoweringContext &lctx,
+					   OptimizerNodeTranslation &out);
+
+bool
+TranslateValuesScanNode(const PhysicalValuesScan &scan,
+						LoweringContext &lctx,
+						const std::vector<ColumnRef> *required_output_cols,
+						OptimizerNodeTranslation &out);
+
+bool
 TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 						   LoweringContext &lctx,
 						   OptimizerNodeTranslation &out);
@@ -592,6 +654,19 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 						  LoweringContext &lctx,
 						  const std::vector<ColumnRef> *required_output_cols,
 						  OptimizerNodeTranslation &out);
+
+bool
+EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
+						 const yaap::core::TypeRegistry &reg,
+						 const yaap::Expression &expr,
+						 yaap::core::Value &out_val);
+
+std::unique_ptr<PipelineOperator>
+BuildPipelineFromOptimizerPlanWithExternalCtes(
+	QueryDesc *queryDesc,
+	PgYaapQueryState *state,
+	const OptimizerPlanBundle &bundle,
+	const std::map<size_t, ExternalCteSpool> *external_ctes);
 
 bool
 TranslateOptimizerNode(const PhysicalOperator &op,

@@ -8,6 +8,7 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <csetjmp>

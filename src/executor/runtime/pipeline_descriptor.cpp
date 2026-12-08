@@ -14,12 +14,15 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 #include "runtime/dsm_control.hpp"
 #include "runtime/meta_pipeline.hpp"
 #include "operators/sink/output_sink.hpp"
 #include "operators/join/physical_cross_product.hpp"
 #include "operators/scan/physical_delim_scan.hpp"
+#include "operators/scan/physical_dummy_scan.hpp"
+#include "operators/filter_proj/physical_expand_rows.hpp"
 #include "operators/filter_proj/physical_filter.hpp"
 #include "operators/filter_proj/physical_limit.hpp"
 #include "operators/aggregate/physical_hash_aggregate.hpp"
@@ -137,13 +140,21 @@ EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 	out.kind = OpKind::SEQ_SCAN;
 	out.n_children = 0;
 	out.body.seq_scan.relid = op.relid();
+	out.body.seq_scan.n_partitions = op.n_partitions();
 	out.body.seq_scan.input_schema = op.input_schema_dp();
 	out.body.seq_scan.output_schema = op.output_schema_dp();
 	out.body.seq_scan.filter_inputs = op.filter_inputs_dp();
 	out.body.seq_scan.shared_payload = op.shared_payload_dp();
+	out.body.seq_scan.partitions = op.partitions_dp();
 	out.body.seq_scan.filter_program = op.filter_program_desc();
 	out.body.seq_scan.n_filter_inputs = op.n_filter_inputs();
 	out.body.seq_scan.n_runtime_filters = op.n_runtime_filters();
+	out.body.seq_scan.is_partitioned = op.is_partitioned() ? 1 : 0;
+	out.body.seq_scan.sample_mode = static_cast<uint8_t>(op.sample_mode());
+	out.body.seq_scan.sample_has_seed = op.sample_has_seed() ? 1 : 0;
+	std::memset(out.body.seq_scan._sample_pad, 0, sizeof(out.body.seq_scan._sample_pad));
+	out.body.seq_scan.sample_seed = op.sample_seed();
+	out.body.seq_scan.sample_cutoff = op.sample_cutoff();
 	for (uint8_t i = 0; i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 		out.body.seq_scan.runtime_filters[i] = op.runtime_filter(i);
 }
@@ -165,6 +176,26 @@ EmitDelimScan(const PhysicalDelimScan &op, OpDescriptor &out)
 	out.n_children = 0;
 	out.body.delim_scan.input_schema = op.input_schema_dp();
 	out.body.delim_scan.shared_payload = op.shared_payload_dp();
+}
+
+static void
+EmitDummyScan(const PhysicalDummyScan &op, OpDescriptor &out)
+{
+	out.kind = OpKind::DUMMY_SCAN;
+	out.n_children = 0;
+	out.body.dummy_scan.output_schema = op.output_schema_dp();
+	out.body.dummy_scan.shared_payload = op.shared_payload_dp();
+}
+
+static void
+EmitValuesScan(const PhysicalValuesScan &op, OpDescriptor &out)
+{
+	out.kind = OpKind::VALUES_SCAN;
+	out.n_children = 0;
+	out.body.values_scan.output_schema = op.output_schema_dp();
+	out.body.values_scan.layout = op.layout_dp();
+	out.body.values_scan.tdc = op.tdc_dp();
+	out.body.values_scan.shared_payload = op.shared_payload_dp();
 }
 
 static void
@@ -202,7 +233,7 @@ EmitOrder(const PhysicalOrder &op, OpDescriptor &out, dsa_area *dsa)
 	out.body.order.limit_count = op.limit_count();
 	out.body.order.limit_offset = op.limit_offset();
 	out.body.order.limit_with_ties = op.limit_with_ties();
-	out.body.order._pad0 = 0;
+	out.body.order.has_limit = op.has_limit();
 	out.body.order.max_rows = op.max_rows();
 }
 
@@ -265,6 +296,18 @@ EmitLimit(const PhysicalLimit &op, OpDescriptor &out)
 	out.body.limit.shared_payload = op.shared_payload_dp();
 	out.body.limit.limit_count = op.limit_count();
 	out.body.limit.limit_offset = op.limit_offset();
+	out.body.limit.has_limit = op.has_limit();
+	std::memset(out.body.limit._pad0, 0, sizeof(out.body.limit._pad0));
+}
+
+static void
+EmitExpandRows(const PhysicalExpandRows &op, OpDescriptor &out)
+{
+	out.kind = OpKind::EXPAND_ROWS;
+	out.n_children = 0;
+	out.body.expand_rows.schema = op.schema_dp();
+	out.body.expand_rows.count_slot = op.count_slot();
+	std::memset(out.body.expand_rows._pad, 0, sizeof(out.body.expand_rows._pad));
 }
 
 static void
@@ -349,19 +392,46 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.seq_scan.n_filter_inputs,
 				op.body.seq_scan.filter_program,
 				op.body.seq_scan.shared_payload,
-				const_cast<OpDescriptor *>(&op));
+				const_cast<OpDescriptor *>(&op),
+				op.body.seq_scan.is_partitioned != 0,
+				op.body.seq_scan.partitions,
+				op.body.seq_scan.n_partitions);
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 				scan->AttachRuntimeFilter(op.body.seq_scan.runtime_filters[i]);
+			scan->SetTableSample(
+				static_cast<TableSampleModeDesc>(op.body.seq_scan.sample_mode),
+				op.body.seq_scan.sample_cutoff,
+				op.body.seq_scan.sample_has_seed != 0,
+				op.body.seq_scan.sample_seed);
 			return scan;
 		}
 
 		case OpKind::MATERIALIZE:
-            return std::make_unique<PhysicalMaterialize>(op.body.materialize.layout, op.body.materialize.shared_payload, nullptr, op.body.materialize.scan);
+            return std::make_unique<PhysicalMaterialize>(
+				op.body.materialize.layout,
+				op.body.materialize.shared_payload,
+				nullptr,
+				op.body.materialize.scan,
+				const_cast<OpDescriptor *>(&op));
         case OpKind::DELIM_SCAN:
 			return std::make_unique<PhysicalDelimScan>(
 				op.body.delim_scan.input_schema,
 				op.body.delim_scan.shared_payload,
 				nullptr,
+				const_cast<OpDescriptor *>(&op));
+
+		case OpKind::DUMMY_SCAN:
+			return std::make_unique<PhysicalDummyScan>(
+				op.body.dummy_scan.output_schema,
+				op.body.dummy_scan.shared_payload,
+				const_cast<OpDescriptor *>(&op));
+
+		case OpKind::VALUES_SCAN:
+			return std::make_unique<PhysicalValuesScan>(
+				op.body.values_scan.output_schema,
+				op.body.values_scan.layout,
+				op.body.values_scan.tdc,
+				op.body.values_scan.shared_payload,
 				const_cast<OpDescriptor *>(&op));
 
 		case OpKind::HASH_AGGREGATE:
@@ -415,7 +485,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 					const_cast<OpDescriptor *>(&op),
 					op.body.order.limit_count,
 					op.body.order.limit_offset,
-					op.body.order.limit_with_ties);
+					op.body.order.limit_with_ties,
+					op.body.order.has_limit);
 
 			case OpKind::TOP_N:
 				return std::make_unique<PhysicalTopN>(
@@ -461,6 +532,15 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				op.body.limit.shared_payload,
+				const_cast<OpDescriptor *>(&op),
+				op.body.limit.has_limit);
+		}
+
+		case OpKind::EXPAND_ROWS:
+		{
+			return std::make_unique<PhysicalExpandRows>(
+				op.body.expand_rows.schema,
+				op.body.expand_rows.count_slot,
 				const_cast<OpDescriptor *>(&op));
 		}
 
@@ -553,6 +633,12 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 		case OpKind::DELIM_SCAN:
 			AttachDescriptorAliases(static_cast<PhysicalDelimScan &>(*op), desc, group);
 			break;
+		case OpKind::DUMMY_SCAN:
+			AttachDescriptorAliases(static_cast<PhysicalDummyScan &>(*op), desc, group);
+			break;
+		case OpKind::VALUES_SCAN:
+			AttachDescriptorAliases(static_cast<PhysicalValuesScan &>(*op), desc, group);
+			break;
 		case OpKind::HASH_AGGREGATE:
 		case OpKind::PERFECT_HASH_AGGREGATE:
 			AttachDescriptorAliases(static_cast<PhysicalHashAggregate &>(*op), desc, group);
@@ -586,6 +672,7 @@ ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases
 			AttachDescriptorAliases(static_cast<PhysicalLimit &>(*op), desc, group);
 			break;
 		case OpKind::FILTER:
+		case OpKind::EXPAND_ROWS:
 		case OpKind::PROJECTION:
 		case OpKind::MATERIALIZE:
 			break;
@@ -665,6 +752,16 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 				static_cast<PhysicalDelimScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
 				idx++;
 				break;
+			case PhysicalOperatorType::DUMMY_SCAN:
+				EmitDummyScan(static_cast<const PhysicalDummyScan &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalDummyScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
+			case PhysicalOperatorType::VALUES_SCAN:
+				EmitValuesScan(static_cast<const PhysicalValuesScan &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalValuesScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
+				break;
 			case PhysicalOperatorType::HASH_AGGREGATE:
 			case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
 				EmitHashAgg(static_cast<const PhysicalHashAggregate &>(*pipeline.source), ops[idx], dsa);
@@ -688,6 +785,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 				break;
 			case PhysicalOperatorType::FILTER:
 				EmitFilter(static_cast<const PhysicalFilter &>(*pipeline.source), ops[idx++], dsa);
+				break;
+			case PhysicalOperatorType::EXPAND_ROWS:
+				EmitExpandRows(static_cast<const PhysicalExpandRows &>(*pipeline.source), ops[idx]);
+				static_cast<PhysicalExpandRows &>(*pipeline.source).AttachDescriptor(&ops[idx]);
+				idx++;
 				break;
 			case PhysicalOperatorType::PROJECTION:
 				EmitProjection(static_cast<const PhysicalProjection &>(*pipeline.source), ops[idx++], dsa);
@@ -727,6 +829,11 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 				case PhysicalOperatorType::LIMIT:
 					EmitLimit(static_cast<const PhysicalLimit &>(*mid), ops[idx]);
 					static_cast<PhysicalLimit *>(mid)->AttachDescriptor(&ops[idx]);
+					idx++;
+					break;
+				case PhysicalOperatorType::EXPAND_ROWS:
+					EmitExpandRows(static_cast<const PhysicalExpandRows &>(*mid), ops[idx]);
+					static_cast<PhysicalExpandRows *>(mid)->AttachDescriptor(&ops[idx]);
 					idx++;
 					break;
 				case PhysicalOperatorType::PROJECTION:
@@ -798,6 +905,186 @@ LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
 	return root_dp;
 }
 
+static void
+MarkExprProgramDps(const SerializedExprProgramDesc &p,
+				   std::unordered_set<dsa_pointer> &to_free)
+{
+	auto mark = [&](dsa_pointer dp) {
+		if (DsaPointerIsValid(dp))
+			to_free.insert(dp);
+	};
+	mark(p.expr_descs);
+	mark(p.steps);
+	mark(p.extra_args);
+	mark(p.const_bytes);
+	mark(p.func_bindings);
+	mark(p.host_func_blob);
+}
+
+void
+FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines)
+{
+	if (dsa == nullptr || !DsaPointerIsValid(pipelines_root) || num_pipelines <= 0)
+		return;
+
+	std::unordered_set<dsa_pointer> to_free;
+	auto mark = [&](dsa_pointer dp) {
+		if (DsaPointerIsValid(dp))
+			to_free.insert(dp);
+	};
+
+	auto *root = static_cast<PipelineDescriptor *>(dsa_get_address(dsa, pipelines_root));
+	if (root != nullptr)
+	{
+		for (int32 idx = 0; idx < num_pipelines; ++idx)
+		{
+			if (!DsaPointerIsValid(root[idx].ops))
+				continue;
+			auto *ops = static_cast<const OpDescriptor *>(dsa_get_address(dsa, root[idx].ops));
+			if (ops != nullptr)
+			{
+				for (int32 op_idx = 0; op_idx < root[idx].op_count; ++op_idx)
+				{
+					const OpDescriptor &d = ops[op_idx];
+					switch (d.kind)
+					{
+						case OpKind::SEQ_SCAN:
+						{
+							const auto &s = d.body.seq_scan;
+							mark(s.input_schema);
+							mark(s.output_schema);
+							mark(s.filter_inputs);
+							mark(s.shared_payload);
+							if (DsaPointerIsValid(s.partitions) && s.n_partitions > 0)
+							{
+								const auto *parts = static_cast<const SeqScanPartitionDesc *>(
+									dsa_get_address(dsa, s.partitions));
+								if (parts != nullptr)
+								{
+									for (uint32_t p = 0; p < s.n_partitions; ++p)
+										mark(parts[p].attno_map);
+								}
+								mark(s.partitions);
+							}
+							MarkExprProgramDps(s.filter_program, to_free);
+							for (uint8_t i = 0;
+								 i < s.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS;
+								 ++i)
+								mark(s.runtime_filters[i].filter_dp);
+							break;
+						}
+						case OpKind::MATERIALIZE:
+							mark(d.body.materialize.scan);
+							break;
+						case OpKind::DELIM_SCAN:
+							mark(d.body.delim_scan.input_schema);
+							break;
+						case OpKind::DUMMY_SCAN:
+							mark(d.body.dummy_scan.output_schema);
+							mark(d.body.dummy_scan.shared_payload);
+							break;
+						case OpKind::VALUES_SCAN:
+							mark(d.body.values_scan.output_schema);
+							mark(d.body.values_scan.layout);
+							mark(d.body.values_scan.tdc);
+							mark(d.body.values_scan.shared_payload);
+							break;
+						case OpKind::HASH_AGGREGATE:
+						case OpKind::PERFECT_HASH_AGGREGATE:
+						{
+							const auto &h = (d.kind == OpKind::PERFECT_HASH_AGGREGATE)
+								? d.body.perfect_hash_agg
+								: d.body.hash_agg;
+							mark(h.layout);
+							mark(h.group_keys);
+							mark(h.agg_funcs);
+							break;
+						}
+						case OpKind::ORDER:
+							mark(d.body.order.sort_keys);
+							mark(d.body.order.key_layout);
+							mark(d.body.order.payload_layout);
+							break;
+						case OpKind::TOP_N:
+						{
+							const auto &t = d.body.top_n;
+							mark(t.input_schema);
+							mark(t.layout);
+							mark(t.sort_keys);
+							if (DsaPointerIsValid(t.shared_payload))
+							{
+								const auto *sp = static_cast<const TopNSharedPayload *>(
+									dsa_get_address(dsa, t.shared_payload));
+								if (sp != nullptr)
+								{
+									mark(sp->tdc_dp);
+									mark(sp->sort_indices_dp);
+								}
+								mark(t.shared_payload);
+							}
+							break;
+						}
+						case OpKind::WINDOW:
+							mark(d.body.window.layout);
+							mark(d.body.window.partition_keys);
+							mark(d.body.window.order_keys);
+							mark(d.body.window.window_funcs);
+							break;
+						case OpKind::FILTER:
+							mark(d.body.filter.input_schema);
+							MarkExprProgramDps(d.body.filter.program, to_free);
+							break;
+						case OpKind::EXPAND_ROWS:
+							mark(d.body.expand_rows.schema);
+							break;
+						case OpKind::PROJECTION:
+							mark(d.body.project.input_schema);
+							mark(d.body.project.output_schema);
+							MarkExprProgramDps(d.body.project.program, to_free);
+							break;
+						case OpKind::HASH_JOIN:
+						{
+							const auto &hj = d.body.hash_join;
+							mark(hj.left_input_schema);
+							mark(hj.right_input_schema);
+							mark(hj.output_schema);
+							mark(hj.left_key_layout);
+							mark(hj.right_key_layout);
+							mark(hj.left_payload_layout);
+							mark(hj.right_payload_layout);
+							mark(hj.output_columns);
+							mark(hj.filter_inputs);
+							MarkExprProgramDps(hj.filter_program, to_free);
+							for (uint8_t i = 0;
+								 i < hj.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
+								 ++i)
+								mark(hj.runtime_filters[i]);
+							break;
+						}
+						case OpKind::CROSS_PRODUCT:
+							mark(d.body.cross_product.left_input_schema);
+							mark(d.body.cross_product.right_input_schema);
+							mark(d.body.cross_product.output_schema);
+							mark(d.body.cross_product.right_payload_layout);
+							mark(d.body.cross_product.output_columns);
+							break;
+						case OpKind::LIMIT:
+						case OpKind::HASH_JOIN_PROBE:
+						case OpKind::OUTPUT:
+							break;
+					}
+				}
+			}
+			mark(root[idx].ops);
+			root[idx].ops = InvalidDsaPointer;
+		}
+	}
+	mark(pipelines_root);
+
+	for (dsa_pointer dp : to_free)
+		dsa_free(dsa, dp);
+}
+
 void
 WorkerReconstructPipelines(PipelineSharedControl *ctl,
 				   ExecCtx &worker_ctx,
@@ -866,6 +1153,34 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 			for (OpDescriptor *desc : static_cast<const PhysicalDelimScan *>(op)->descs())
 				if (desc != nullptr)
 					desc->body.delim_scan.shared_payload = payload_dp;
+			break;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+		{
+			const auto *dummy = static_cast<const PhysicalDummyScan *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : dummy->descs())
+				if (desc != nullptr)
+				{
+					desc->body.dummy_scan.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && dummy->desc() != nullptr)
+				dummy->desc()->body.dummy_scan.shared_payload = payload_dp;
+			break;
+		}
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto *values = static_cast<const PhysicalValuesScan *>(op);
+			bool stored = false;
+			for (OpDescriptor *desc : values->descs())
+				if (desc != nullptr)
+				{
+					desc->body.values_scan.shared_payload = payload_dp;
+					stored = true;
+				}
+			if (!stored && values->desc() != nullptr)
+				values->desc()->body.values_scan.shared_payload = payload_dp;
 			break;
 		}
 		case PhysicalOperatorType::HASH_AGGREGATE:
@@ -997,6 +1312,7 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 			break;
 		}
 		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::EXPAND_ROWS:
 		case PhysicalOperatorType::PROJECTION:
 		case PhysicalOperatorType::MATERIALIZE:
 			break;
@@ -1026,6 +1342,16 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 		{
 			OpDescriptor *desc = static_cast<const PhysicalDelimScan *>(op)->desc();
 			return desc != nullptr ? desc->body.delim_scan.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalDummyScan *>(op)->desc();
+			return desc != nullptr ? desc->body.dummy_scan.shared_payload : InvalidDsaPointer;
+		}
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			OpDescriptor *desc = static_cast<const PhysicalValuesScan *>(op)->desc();
+			return desc != nullptr ? desc->body.values_scan.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::HASH_AGGREGATE:
 		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
@@ -1079,12 +1405,86 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 			return desc != nullptr ? desc->body.limit.shared_payload : InvalidDsaPointer;
 		}
 		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::EXPAND_ROWS:
 		case PhysicalOperatorType::PROJECTION:
 		case PhysicalOperatorType::MATERIALIZE:
 			return InvalidDsaPointer;
 	}
 
 	return InvalidDsaPointer;
+}
+
+const char *
+OpKindName(OpKind kind) noexcept
+{
+	switch (kind)
+	{
+		case OpKind::SEQ_SCAN: return "SEQ_SCAN";
+		case OpKind::DELIM_SCAN: return "DELIM_SCAN";
+		case OpKind::HASH_AGGREGATE: return "HASH_AGGREGATE";
+		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
+		case OpKind::HASH_JOIN: return "HASH_JOIN";
+		case OpKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
+		case OpKind::ORDER: return "ORDER";
+		case OpKind::TOP_N: return "TOP_N";
+		case OpKind::OUTPUT: return "OUTPUT";
+		case OpKind::FILTER: return "FILTER";
+		case OpKind::LIMIT: return "LIMIT";
+		case OpKind::EXPAND_ROWS: return "EXPAND_ROWS";
+		case OpKind::PROJECTION: return "PROJECTION";
+		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
+		case OpKind::MATERIALIZE: return "MATERIALIZE";
+		case OpKind::WINDOW: return "WINDOW";
+		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
+		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
+	}
+	return "UNKNOWN";
+}
+
+OpDescriptor *
+GetOperatorDescriptor(const PhysicalOperator *op)
+{
+	if (op == nullptr)
+		return nullptr;
+	switch (op->type())
+	{
+		case PhysicalOperatorType::SEQ_SCAN:
+			return static_cast<const PhysicalSeqScan *>(op)->desc();
+		case PhysicalOperatorType::DELIM_SCAN:
+			return static_cast<const PhysicalDelimScan *>(op)->desc();
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return static_cast<const PhysicalDummyScan *>(op)->desc();
+		case PhysicalOperatorType::VALUES_SCAN:
+			return static_cast<const PhysicalValuesScan *>(op)->desc();
+		case PhysicalOperatorType::HASH_AGGREGATE:
+		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
+			return static_cast<const PhysicalHashAggregate *>(op)->desc();
+		case PhysicalOperatorType::ORDER:
+			return static_cast<const PhysicalOrder *>(op)->desc();
+		case PhysicalOperatorType::TOP_N:
+			return static_cast<const PhysicalTopN *>(op)->desc();
+		case PhysicalOperatorType::WINDOW:
+			return static_cast<const PhysicalWindow *>(op)->desc();
+		case PhysicalOperatorType::OUTPUT:
+			return static_cast<const OutputSink *>(op)->desc();
+		case PhysicalOperatorType::HASH_JOIN_PROBE:
+			return static_cast<const PhysicalHashJoinProbe *>(op)->desc();
+		case PhysicalOperatorType::HASH_JOIN:
+			return static_cast<const PhysicalHashJoin *>(op)->desc();
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			return static_cast<const PhysicalCrossProduct *>(op)->desc();
+		case PhysicalOperatorType::LIMIT:
+			return static_cast<const PhysicalLimit *>(op)->desc();
+		case PhysicalOperatorType::EXPAND_ROWS:
+			return static_cast<const PhysicalExpandRows *>(op)->desc();
+		case PhysicalOperatorType::FILTER:
+			return static_cast<const PhysicalFilter *>(op)->desc();
+		case PhysicalOperatorType::PROJECTION:
+			return static_cast<const PhysicalProjection *>(op)->desc();
+		case PhysicalOperatorType::MATERIALIZE:
+			return static_cast<const PhysicalMaterialize *>(op)->desc();
+	}
+	return nullptr;
 }
 
 }  /* namespace pipeline */

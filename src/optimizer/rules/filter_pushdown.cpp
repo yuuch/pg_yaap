@@ -231,6 +231,7 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
             case LogicalOperatorType::LOGICAL_ORDER:
             case LogicalOperatorType::LOGICAL_DISTINCT:
             case LogicalOperatorType::LOGICAL_LIMIT:
+            case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
                 if (branch->children.size() != 1) {
                     return false;
                 }
@@ -241,6 +242,12 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
                     return false;
                 }
                 branch = branch->children[1].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+                if (branch->children.size() != 3) {
+                    return false;
+                }
+                branch = branch->children[2].get();
                 continue;
             case LogicalOperatorType::LOGICAL_PROJECTION: {
                 const auto* proj = static_cast<const LogicalProjection*>(branch);
@@ -335,6 +342,35 @@ bool TryExtractBranchOutputs(const LogicalOperator* branch,
                 }
                 return true;
             }
+            case LogicalOperatorType::LOGICAL_VALUES: {
+                const auto* values = static_cast<const LogicalValues*>(branch);
+                const size_t n_cols = values->projected_columns.empty()
+                    ? values->output_types.size()
+                    : values->projected_columns.size();
+                if (n_cols != expected_cols) {
+                    return false;
+                }
+                out_bindings.reserve(expected_cols);
+                out_names.reserve(expected_cols);
+                if (out_types != nullptr) {
+                    out_types->reserve(expected_cols);
+                }
+                for (size_t i = 0; i < expected_cols; ++i) {
+                    auto proj_idx = values->projected_columns.empty()
+                        ? ProjectionIndex{i}
+                        : values->projected_columns[i];
+                    out_bindings.push_back(ColumnBinding{values->table_index, proj_idx});
+                    out_names.push_back(proj_idx.index < values->output_names.size()
+                                            ? values->output_names[proj_idx.index]
+                                            : "column" + std::to_string(i + 1));
+                    if (out_types != nullptr) {
+                        out_types->push_back(proj_idx.index < values->output_types.size()
+                                                 ? values->output_types[proj_idx.index].logical_type
+                                                 : core::LogicalType::Invalid());
+                    }
+                }
+                return true;
+            }
             default:
                 return false;
         }
@@ -356,7 +392,8 @@ bool IsBranchStaticallyFalse(const LogicalOperator* branch,
         if (branch->type == LogicalOperatorType::LOGICAL_FILTER ||
             branch->type == LogicalOperatorType::LOGICAL_ORDER ||
             branch->type == LogicalOperatorType::LOGICAL_DISTINCT ||
-            branch->type == LogicalOperatorType::LOGICAL_LIMIT) {
+            branch->type == LogicalOperatorType::LOGICAL_LIMIT ||
+            branch->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS) {
             if (branch->children.size() != 1) {
                 return false;
             }
@@ -368,6 +405,13 @@ bool IsBranchStaticallyFalse(const LogicalOperator* branch,
                 return false;
             }
             branch = branch->children[1].get();
+            continue;
+        }
+        if (branch->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+            if (branch->children.size() != 3) {
+                return false;
+            }
+            branch = branch->children[2].get();
             continue;
         }
         break;
@@ -625,6 +669,7 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_DISTINCT:
         case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
         case LogicalOperatorType::LOGICAL_WINDOW: {
             if (!op->children.empty()) CollectKnownOutputConstants(op->children[0].get(), out);
             return;
@@ -1116,7 +1161,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 		if (keep_filters.empty()) {
 			return join_plan;
 		}
-		if (join->join_type == JOIN_INNER) {
+		if (join->join_type == JOIN_INNER && !join->null_keys_match) {
 			for (auto& expression : keep_filters) {
 				join->conditions.push_back(std::move(expression));
 			}
@@ -1145,7 +1190,8 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
     }
 
     if ((child->type == LogicalOperatorType::LOGICAL_ORDER ||
-         child->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
+         child->type == LogicalOperatorType::LOGICAL_DISTINCT ||
+         child->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS) &&
         child->children.size() == 1 &&
         child->children[0]) {
         auto wrapper_plan = std::move(child);
