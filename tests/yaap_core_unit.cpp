@@ -44,13 +44,11 @@ struct TestEvalBatchArenaStorage {
 class TestEvalBatchArena final : private TestEvalBatchArenaStorage, public EvalBatchArena {
 public:
 	uint16_t &phys_count;
-	ChunkByteArena &string_arena;
 
 	TestEvalBatchArena()
 		: TestEvalBatchArenaStorage(),
 		  EvalBatchArena(chunk, &scratch),
-		  phys_count(chunk.count),
-		  string_arena(chunk.string_arena)
+		  phys_count(chunk.count)
 	{
 	}
 };
@@ -1528,9 +1526,12 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 		EvalStringRef *sa = arena.EnsureStringSlot(7);
 		EvalValidityMask *sav = arena.EnsureValiditySlot(7);
 		const char *long_s = "alpha_long_string_match";
-		const EvalStringRef valid_ref = arena.StoreStringBytes(long_s, static_cast<uint32_t>(std::strlen(long_s)));
+		const EvalStringRef valid_ref = arena.StoreColumnStringBytes(7, long_s, static_cast<uint32_t>(std::strlen(long_s)));
+		EvalStringRef poisoned_ref{};
+		poisoned_ref.len = 9999;
+		poisoned_ref.tail.ptr = nullptr;
 		for (uint16_t i = 0; i < N; ++i)
-			sa[i] = EvalStringRef{9999, 9999999, 0}; /* invalid offset/len on inactive rows */
+			sa[i] = poisoned_ref; /* invalid ptr/len on inactive rows */
 		sa[1] = valid_ref; sav->set_valid(1);
 		sa[5] = valid_ref; sav->set_null(5); /* NULL active row */
 
@@ -1564,46 +1565,47 @@ TestPhase1ATypesConjunctionInt128AndSparse()
 void
 TestPhase1BFlatStringWriterAndRealOverflow()
 {
-	/* 1. Direct FlatStringWriter unit verification (empty, <=8 inline, >8 growth, self-aliasing, truncate). */
+	/* 1. Direct FlatStringWriter unit verification (empty, <=12 inline, >12 slab growth, self-aliasing, exact commit). */
 	{
 		TestEvalBatchArena arena;
-		EvalStringRef seed_ref = arena.StoreStringBytes("0123456789_self_alias_payload_xx", 32);
-		const size_t initial_size = arena.string_arena.size();
+		arena.EnsureStringSlot(0);
+		EvalStringRef seed_ref = arena.StoreColumnStringBytes(0, "0123456789_self_alias_payload_xx", 32);
+		const size_t initial_size = arena.Col(0).string_bytes();
 		assert(initial_size == 32);
 
 		std::vector<EvalStringRef> refs;
 		std::vector<std::string> expected;
 		{
-			kernels::FlatStringWriter writer(arena);
+			kernels::FlatStringWriter writer(arena, 0);
 
 			const EvalStringRef empty_ref = writer.Store("", 0);
-			assert(empty_ref.len == 0 && empty_ref.offset == 0 && empty_ref.prefix == 0);
+			assert(empty_ref.len == 0 && empty_ref.word0() == 0 && empty_ref.word1() == 0);
 
 			const EvalStringRef inl3 = writer.Store("abc", 3);
 			assert(EvalStringIsInline(inl3) && inl3.len == 3);
-			assert(std::memcmp(&inl3.prefix, "abc", 3) == 0);
+			assert(std::memcmp(inl3.data(), "abc", 3) == 0);
 
-			const EvalStringRef inl8 = writer.Store("12345678", 8);
-			assert(EvalStringIsInline(inl8) && inl8.len == 8);
-			assert(std::memcmp(&inl8.prefix, "12345678", 8) == 0);
-			/* Empty & <=8 inline writes must never trigger arena reservation. */
-			assert(arena.string_arena.size() == initial_size);
+			const EvalStringRef inl12 = writer.Store("123456789012", 12);
+			assert(EvalStringIsInline(inl12) && inl12.len == 12);
+			assert(std::memcmp(inl12.data(), "123456789012", 12) == 0);
+			/* Empty & <=12 inline writes must never trigger string heap reservation. */
+			assert(arena.Col(0).string_bytes() == initial_size);
 
-			/* Force multiple buffer reallocations well past 4096 bytes while slicing inside ArenaBase(). */
+			/* Force multiple non-relocating slab allocations past 4096 bytes while slicing an existing slab string. */
 			for (int i = 0; i < 300; ++i)
 			{
 				const char *self_ptr = EvalStringDataPtr(seed_ref, writer.ArenaBase()) + 2;
 				const EvalStringRef r = writer.Store(self_ptr, 24);
 				assert(!EvalStringIsInline(r) && r.len == 24);
-				uint64_t expected_prefix = 0;
-				std::memcpy(&expected_prefix, "23456789", 8);
-				assert(r.prefix == expected_prefix);
+				uint32_t expected_prefix = 0;
+				std::memcpy(&expected_prefix, "2345", 4);
+				assert(r.prefix_u32_le() == expected_prefix);
 				refs.push_back(r);
 				expected.emplace_back("23456789_self_alias_payl");
 			}
 		}
-		/* Scope exit (~FlatStringWriter) must truncate unused reserve tail down to exact bytes written. */
-		assert(arena.string_arena.size() == initial_size + 300u * 24u);
+		/* Scope exit (~FlatStringWriter) must commit the exact written byte count. */
+		assert(arena.Col(0).string_bytes() == initial_size + 300u * 24u);
 		const char *base = arena.StringArenaData();
 		for (size_t i = 0; i < refs.size(); ++i)
 		{
@@ -3124,13 +3126,13 @@ TestPhase1C_E1()
 		batch.arena = &arena;
 		uint16_t out[4]{};
 
-		/* Dict-encoded bare bool at slot 1 referencing dict base slot 0 [F, T] -> {T, F, T, NULL} */
+		/* Dict-encoded bare bool at slot 1 slicing dict base slot 0 [F, T, NULL] -> {T, F, T, NULL} */
 		auto *base_b = arena.EnsureUInt8Slot(0);
-		base_b[0] = 0; base_b[1] = 1;
-		const uint16_t didx[4] = {1, 0, 1, 0};
-		arena.SetDictionary(1, PhysicalType::INT8, 0, didx, 4);
-		auto *dv = arena.EnsureValiditySlot(1);
-		dv->set_all_valid(); dv->set_null(3);
+		base_b[0] = 0; base_b[1] = 1; base_b[2] = 1;
+		auto *base_v = arena.EnsureValiditySlot(0);
+		base_v->set_all_valid(); base_v->set_null(2);
+		const uint16_t didx[4] = {1, 0, 1, 2};
+		arena.SetDictionary(1, PhysicalType::INT8, 0, didx, 4, 3);
 		{
 			ExprProgram p;
 			p.exprs.push_back(BoundExprDesc{0, 0, 1, 0, 0});
@@ -4131,7 +4133,7 @@ TestExprCompilerEndToEnd()
 		assert(inferred.id == LogicalTypeId::INTEGER);
 
 		ExprProgram prog;
-		uint8_t next_out = 3;
+		uint16_t next_out = 3;
 		ExprCompileResult res{};
 		assert(CompileExpr(add_expr.get(), prog, next_out, inputs, nullptr, res));
 		assert(res.slot == 3 && res.phys == PhysicalType::INT32);

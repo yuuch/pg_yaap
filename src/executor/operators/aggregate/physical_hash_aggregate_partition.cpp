@@ -1391,11 +1391,11 @@ CopyTdcGroupColumns(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: hash aggregate TDC copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
@@ -1420,16 +1420,16 @@ CopyTdcRow(const TupleDataLayout *layout,
 		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
 		if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
 		{
-			VecStringRef src_ref;
+			TdcStringRef src_ref;
 			std::memcpy(&src_ref, src_row + agg.offset, sizeof(src_ref));
-			if (src_ref.len == 0 && src_ref.offset == kTdcMinMaxStringEmptyOffset)
+			if (IsUninitializedTdcStringAgg(src_ref))
 			{
 				std::memcpy(dst_row + agg.offset, &src_ref, sizeof(src_ref));
 				continue;
 			}
-			const char *src_ptr = VecStringRefDataPtr(src_ref,
+			const char *src_ptr = TdcStringRefDataPtr(src_ref,
 				src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-			VecStringRef dst_ref;
+			TdcStringRef dst_ref;
 			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 				elog(ERROR, "pg_yaap: hash aggregate TDC copy ran out of heap (string agg)");
 			std::memcpy(dst_row + agg.offset, &dst_ref, sizeof(dst_ref));

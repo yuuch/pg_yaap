@@ -17,16 +17,16 @@ namespace yaap::core {
 static constexpr uint8_t kExprStepInlineArgs = 3;
 
 struct StepOperand {
-	uint8_t slot = 0;
+	uint16_t slot = 0;
 	uint8_t flags = 0;
-	uint16_t _pad = 0;
+	uint8_t _pad = 0;
 	LogicalType type{};
 
 	constexpr PhysicalType BankType() const noexcept { return type.StoragePhysicalType(); }
 };
 
 inline constexpr StepOperand
-MakeStepOperand(uint8_t slot, LogicalType type, uint8_t flags = 0) noexcept
+MakeStepOperand(uint16_t slot, LogicalType type, uint8_t flags = 0) noexcept
 {
 	return StepOperand{slot, flags, 0, type};
 }
@@ -95,9 +95,9 @@ static_assert(std::is_trivially_copyable_v<SerializedExprStep>);
 struct BoundExprDesc {
 	uint16_t first_step_idx = 0;
 	uint16_t n_steps = 0;
-	uint8_t output_slot = 0;
+	uint16_t output_slot = 0;
 	int8_t output_scale = 0;
-	uint16_t _pad0 = 0;
+	uint8_t _pad0 = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<BoundExprDesc>);

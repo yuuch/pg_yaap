@@ -812,21 +812,21 @@ CopyValuesCellToBatch(const pg_yaap::pipeline::PipelineChunk &cell_chunk,
 	switch (eff_phys)
 	{
 		case yaap::core::PhysicalType::INT8:
-			dst_batch.uint8_columns[dst_slot][dst_row] = cell_chunk.get_uint8(src_slot, 0);
+			dst_batch.uint8_col(dst_slot)[dst_row] = cell_chunk.get_uint8(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::INT16:
-			dst_batch.int16_columns[dst_slot][dst_row] = cell_chunk.get_int16(src_slot, 0);
+			dst_batch.int16_col(dst_slot)[dst_row] = cell_chunk.get_int16(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::INT32:
-			dst_batch.int32_columns[dst_slot][dst_row] = cell_chunk.get_int32(src_slot, 0);
+			dst_batch.int32_col(dst_slot)[dst_row] = cell_chunk.get_int32(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::UINT32:
-			dst_batch.uint32_columns[dst_slot][dst_row] = cell_chunk.get_uint32(src_slot, 0);
+			dst_batch.uint32_col(dst_slot)[dst_row] = cell_chunk.get_uint32(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::INT64:
 		{
 			const int64_t v = cell_chunk.get_int64(src_slot, 0);
-			dst_batch.int64_columns[dst_slot][dst_row] = v;
+			dst_batch.int64_col(dst_slot)[dst_row] = v;
 			if (is_dec && yaap::core::IsDecimalSpecial(v))
 			{
 				has_decimal_special = true;
@@ -846,7 +846,7 @@ CopyValuesCellToBatch(const pg_yaap::pipeline::PipelineChunk &cell_chunk,
 			{
 				w = cell_chunk.get_int128(src_slot, 0);
 			}
-			dst_batch.int128_columns[dst_slot][dst_row] = w;
+			dst_batch.int128_col(dst_slot)[dst_row] = w;
 			if (is_dec && yaap::core::IsDecimalSpecial(w))
 			{
 				has_decimal_special = true;
@@ -855,10 +855,10 @@ CopyValuesCellToBatch(const pg_yaap::pipeline::PipelineChunk &cell_chunk,
 			return true;
 		}
 		case yaap::core::PhysicalType::FLOAT32:
-			dst_batch.float32_columns[dst_slot][dst_row] = cell_chunk.get_float32(src_slot, 0);
+			dst_batch.float32_col(dst_slot)[dst_row] = cell_chunk.get_float32(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::FLOAT64:
-			dst_batch.double_columns[dst_slot][dst_row] = cell_chunk.get_double(src_slot, 0);
+			dst_batch.double_col(dst_slot)[dst_row] = cell_chunk.get_double(src_slot, 0);
 			return true;
 		case yaap::core::PhysicalType::STRING:
 		{
@@ -866,8 +866,8 @@ CopyValuesCellToBatch(const pg_yaap::pipeline::PipelineChunk &cell_chunk,
 			const char *ptr = cell_chunk.get_string_ptr(src_slot, 0);
 			if (ptr == nullptr && ref.len != 0)
 				return false;
-			dst_batch.string_columns[dst_slot][dst_row] =
-				dst_batch.store_string_bytes(ptr, ref.len);
+			dst_batch.string_col(dst_slot)[dst_row] =
+				dst_batch.store_column_string_bytes(dst_slot, ptr, ref.len);
 			return true;
 		}
 		default:

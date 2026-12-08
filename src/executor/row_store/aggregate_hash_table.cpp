@@ -42,11 +42,11 @@ CopyGroupColumns(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if ((src_ptr == nullptr && src_ref.len != 0) ||
 			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: aggregate hash table string group copy failed");
@@ -732,7 +732,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			bool any_null = false;
 			if (val_width > 0)
 			{
-				const auto *vm = chunk.validity_masks.try_get(col.src_col_idx);
+				const auto *vm = chunk.try_validity(col.src_col_idx);
 				if (vm != nullptr && !vm->all_valid)
 				{
 					for (uint16_t i = 0; i < count; ++i)
@@ -747,7 +747,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			}
 			if (!any_null)
 			{
-				const int32_t *__restrict key_col = chunk.int32_columns[col.src_col_idx];
+				const int32_t *__restrict key_col = chunk.try_int32_col(col.src_col_idx);
 				const uint16_t key_off = col.offset;
 				const uint16_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
 				const uint32_t capacity = aht->capacity;
@@ -1174,10 +1174,10 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 		const TdcColumnDesc &col = layout->columns[col_idx];
 		if (col.kind != TdcColumnKind::STRING_REF)
 			continue;
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref, src_heap);
-		VecStringRef dst_ref;
+		const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
+		TdcStringRef dst_ref;
 		if ((src_ptr == nullptr && src_ref.len != 0) ||
 			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: aggregate hash table string group copy failed");
@@ -1188,12 +1188,12 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + agg.offset, sizeof(src_ref));
-		if (src_ref.len == 0 && src_ref.offset == kTdcMinMaxStringEmptyOffset)
+		if (IsUninitializedTdcStringAgg(src_ref))
 			continue;
-		const char *src_ptr = VecStringRefDataPtr(src_ref, src_heap);
-		VecStringRef dst_ref;
+		const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
+		TdcStringRef dst_ref;
 		if ((src_ptr == nullptr && src_ref.len != 0) ||
 			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: aggregate hash table MIN/MAX string copy failed");

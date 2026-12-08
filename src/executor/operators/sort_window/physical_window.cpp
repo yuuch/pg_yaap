@@ -357,11 +357,11 @@ CompareTdcColumn(const TupleDataLayout *layout,
 		}
 		case TdcColumnKind::STRING_REF:
 		{
-			VecStringRef ra, rb;
+			TdcStringRef ra, rb;
 			std::memcpy(&ra, a.row + col.offset, sizeof(ra));
 			std::memcpy(&rb, b.row + col.offset, sizeof(rb));
-			const char *pa = VecStringRefDataPtr(ra, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(a.tdc)));
-			const char *pb = VecStringRefDataPtr(rb, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(b.tdc)));
+			const char *pa = TdcStringRefDataPtr(ra, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(a.tdc)));
+			const char *pb = TdcStringRefDataPtr(rb, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(b.tdc)));
 			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.flags, collation_oid);
 			break;
 		}
@@ -627,8 +627,8 @@ ReadRowAsString(const TupleDataLayout *layout, uint16_t col_idx, const WindowRow
 	 * emitted), which turned every short string they produced into garbage of
 	 * the right length.
 	 */
-	const VecStringRef &ref = *reinterpret_cast<const VecStringRef *>(r.row + col.offset);
-	out_ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(r.tdc)));
+	const TdcStringRef &ref = *reinterpret_cast<const TdcStringRef *>(r.row + col.offset);
+	out_ptr = TdcStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(r.tdc)));
 	out_len = ref.len;
 }
 
@@ -2122,11 +2122,11 @@ CompareLocalColumn(const TupleDataLayout *layout,
 		}
 		case TdcColumnKind::STRING_REF:
 		{
-			VecStringRef ra, rb;
+			TdcStringRef ra, rb;
 			std::memcpy(&ra, row_a + col.offset, sizeof(ra));
 			std::memcpy(&rb, row_b + col.offset, sizeof(rb));
-			const char *pa = VecStringRefDataPtr(ra, heap_a);
-			const char *pb = VecStringRefDataPtr(rb, heap_b);
+			const char *pa = TdcStringRefDataPtr(ra, heap_a);
+			const char *pb = TdcStringRefDataPtr(rb, heap_b);
 			cmp = CompareSortStrings(pa, ra.len, pb, rb.len, col.flags, collation_oid);
 			break;
 		}
@@ -2205,22 +2205,20 @@ ScatterChunkRowToLocalBuffer(const TupleDataLayout *layout,
 			{
 				const VecStringRef src = in.get_string_ref(slot, row_idx);
 				const char *ptr = in.get_string_ptr(slot, row_idx);
-				VecStringRef ref{};
+				TdcStringRef ref{};
 				if (src.len == 0)
 				{
-					ref = VecStringRef{0, 0, 0};
+					ref = TdcStringRef::MakeEmpty();
 				}
-				else if (src.len <= 8)
+				else if (src.len <= TdcStringRef::kInlineLength)
 				{
-					ref = VecStringRef{src.len, kVecStringInlineOffset, 0};
-					std::memcpy(&ref.prefix, ptr, src.len);
+					ref = TdcStringRef::MakeInline(ptr, src.len);
 				}
 				else
 				{
 					const uint32_t off = static_cast<uint32_t>(buf.str_heap.size());
 					buf.str_heap.insert(buf.str_heap.end(), ptr, ptr + src.len);
-					ref = VecStringRef{src.len, off, 0};
-					std::memcpy(&ref.prefix, ptr, 8);
+					ref = TdcStringRef::MakeHeap(ptr, src.len, off);
 				}
 				std::memcpy(dst + col.offset, &ref, sizeof(ref));
 				break;
@@ -2357,12 +2355,12 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
 				TupleDataLayoutColumnIsNull(layout, dst, c))
 				continue;
-			VecStringRef ref{};
+			TdcStringRef ref{};
 			std::memcpy(&ref, dst + layout->columns[c].offset, sizeof(ref));
-			if (ref.len > 8 && !VecStringRefIsInline(ref))
+			if (!TdcStringRefIsInline(ref))
 			{
-				const char *p = heap_base + ref.offset;
-				ref.offset = static_cast<uint32_t>(new_heap.size());
+				const char *p = heap_base + ref.tail.heap.offset;
+				ref.tail.heap.offset = static_cast<uint32_t>(new_heap.size());
 				new_heap.insert(new_heap.end(), p, p + ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &ref, sizeof(ref));
 			}
@@ -2489,10 +2487,9 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
 				TupleDataLayoutColumnIsNull(layout, src, c))
 				continue;
-			VecStringRef ref{};
+			TdcStringRef ref{};
 			std::memcpy(&ref, src + layout->columns[c].offset, sizeof(ref));
-			if (ref.len > 8)
-				req_heap += ref.len;
+			req_heap += TdcStringRefHeapBytes(ref.len);
 		}
 		TupleDataCollection *store = nullptr;
 		uint8_t *dst = nullptr;
@@ -2503,12 +2500,12 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 			if (layout->columns[c].kind != TdcColumnKind::STRING_REF ||
 				TupleDataLayoutColumnIsNull(layout, dst, c))
 				continue;
-			VecStringRef ref{};
+			TdcStringRef ref{};
 			std::memcpy(&ref, dst + layout->columns[c].offset, sizeof(ref));
-			if (ref.len > 8)
+			if (!TdcStringRefIsInline(ref))
 			{
-				const char *p = VecStringRefDataPtr(ref, heap_base);
-				VecStringRef stored{};
+				const char *p = TdcStringRefDataPtr(ref, heap_base);
+				TdcStringRef stored{};
 				if (!TupleDataCollectionStoreStringBytes(store, p, ref.len, &stored))
 					elog(ERROR, "pg_yaap: window top-k string flush failed (len=%u)", ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
@@ -3117,7 +3114,7 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 				if (is_null)
 				{
 					if (out_bank == yaap::core::PhysicalType::INT128)
-						out.int128_columns[slot][dst_row] = WideIntFromInt64(0);
+						out.int128_col(slot)[dst_row] = WideIntFromInt64(0);
 					continue;
 				}
 				if (wf.out_is_decimal != 0 &&
@@ -3128,41 +3125,41 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 				switch (out_bank)
 				{
 					case yaap::core::PhysicalType::INT8:
-						out.uint8_columns[slot][dst_row] = static_cast<uint8_t>(fo.int64_vals[idx]);
+						out.uint8_col(slot)[dst_row] = static_cast<uint8_t>(fo.int64_vals[idx]);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						out.int16_columns[slot][dst_row] = static_cast<int16_t>(fo.int64_vals[idx]);
+						out.int16_col(slot)[dst_row] = static_cast<int16_t>(fo.int64_vals[idx]);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						out.int32_columns[slot][dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
+						out.int32_col(slot)[dst_row] = static_cast<int32_t>(fo.int64_vals[idx]);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						out.uint32_columns[slot][dst_row] = static_cast<uint32_t>(fo.int64_vals[idx]);
+						out.uint32_col(slot)[dst_row] = static_cast<uint32_t>(fo.int64_vals[idx]);
 						break;
 					case yaap::core::PhysicalType::INT64:
-						out.int64_columns[slot][dst_row] = (wf.out_is_decimal != 0)
+						out.int64_col(slot)[dst_row] = (wf.out_is_decimal != 0)
 							? WindowDecimalTo64(fo.wide_vals[idx])
 							: fo.int64_vals[idx];
 						break;
 					case yaap::core::PhysicalType::INT128:
-						out.int128_columns[slot][dst_row] = (wf.out_is_decimal != 0)
+						out.int128_col(slot)[dst_row] = (wf.out_is_decimal != 0)
 							? WindowDecimal128(fo.wide_vals[idx])
 							: fo.wide_vals[idx];
 						break;
 					case yaap::core::PhysicalType::FLOAT32:
-						out.float32_columns[slot][dst_row] = static_cast<float>(fo.double_vals[idx]);
+						out.float32_col(slot)[dst_row] = static_cast<float>(fo.double_vals[idx]);
 						break;
 					case yaap::core::PhysicalType::FLOAT64:
-						out.double_columns[slot][dst_row] = fo.double_vals[idx];
+						out.double_col(slot)[dst_row] = fo.double_vals[idx];
 						break;
 					case yaap::core::PhysicalType::STRING:
 					{
 						const auto &sv = fo.str_vals[idx];
-						out.string_columns[slot][dst_row] = out.store_string_bytes(sv.first, sv.second);
+						out.string_col(slot)[dst_row] = out.store_column_string_bytes(slot, sv.first, sv.second);
 						break;
 					}
 					default:
-						out.int64_columns[slot][dst_row] = fo.int64_vals[idx];
+						out.int64_col(slot)[dst_row] = fo.int64_vals[idx];
 						break;
 				}
 			}

@@ -421,26 +421,26 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 			switch (yaap::core::CanonicalBankType(input.storage_phys))
 			{
 				case PhysicalType::INT8:
-					filter_chunk.uint8_columns[i][0] = probe_chunk.get_uint8(input.input_chunk_slot, probe_row_idx);
+					filter_chunk.uint8_col(i)[0] = probe_chunk.get_uint8(input.input_chunk_slot, probe_row_idx);
 					break;
 				case PhysicalType::INT16:
-					filter_chunk.int16_columns[i][0] = probe_chunk.get_int16(input.input_chunk_slot, probe_row_idx);
+					filter_chunk.int16_col(i)[0] = probe_chunk.get_int16(input.input_chunk_slot, probe_row_idx);
 					break;
 				case PhysicalType::INT32:
-					filter_chunk.int32_columns[i][0] = probe_chunk.get_int32(input.input_chunk_slot, probe_row_idx);
+					filter_chunk.int32_col(i)[0] = probe_chunk.get_int32(input.input_chunk_slot, probe_row_idx);
 					break;
 				case PhysicalType::UINT32:
-					filter_chunk.uint32_columns[i][0] = probe_chunk.get_uint32(input.input_chunk_slot, probe_row_idx);
+					filter_chunk.uint32_col(i)[0] = probe_chunk.get_uint32(input.input_chunk_slot, probe_row_idx);
 					break;
 				case PhysicalType::INT64:
-					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_columns[i][0]))
+					if (!ReadPromotedFilterInt64FromProbe(input, probe_chunk, probe_row_idx, filter_chunk.int64_col(i)[0]))
 						elog(ERROR, "pg_yaap: unsupported LEFT promoted hash join filter storage phys %u->%u",
 							 static_cast<unsigned>(input.source_phys),
 							 static_cast<unsigned>(input.storage_phys));
 					break;
 				case PhysicalType::INT128:
 					if (yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::INT128)
-						filter_chunk.int128_columns[i][0] = probe_chunk.get_int128(input.input_chunk_slot, probe_row_idx);
+						filter_chunk.int128_col(i)[0] = probe_chunk.get_int128(input.input_chunk_slot, probe_row_idx);
 					else
 					{
 						int64_t tmp = 0;
@@ -449,16 +449,16 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 								 static_cast<unsigned>(input.source_phys),
 								 static_cast<unsigned>(input.storage_phys));
 						/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
-						filter_chunk.int128_columns[i][0] = input.source_is_decimal()
+						filter_chunk.int128_col(i)[0] = input.source_is_decimal()
 							? yaap::core::DecimalWiden(tmp)
 							: WideIntFromInt64(tmp);
 					}
 					break;
 				case PhysicalType::FLOAT32:
-					filter_chunk.float32_columns[i][0] = probe_chunk.get_float32(input.input_chunk_slot, probe_row_idx);
+					filter_chunk.float32_col(i)[0] = probe_chunk.get_float32(input.input_chunk_slot, probe_row_idx);
 					break;
 				case PhysicalType::FLOAT64:
-					filter_chunk.double_columns[i][0] =
+					filter_chunk.double_col(i)[0] =
 						(yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::FLOAT32)
 							? static_cast<double>(probe_chunk.get_float32(input.input_chunk_slot, probe_row_idx))
 							: probe_chunk.get_double(input.input_chunk_slot, probe_row_idx);
@@ -467,7 +467,7 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 				{
 					const VecStringRef src = probe_chunk.get_string_ref(input.input_chunk_slot, probe_row_idx);
 					const char *ptr = probe_chunk.get_string_ptr(input.input_chunk_slot, probe_row_idx);
-					filter_chunk.string_columns[i][0] = filter_chunk.store_string_bytes(ptr, src.len);
+					filter_chunk.string_col(i)[0] = filter_chunk.store_column_string_bytes(i, ptr, src.len);
 					break;
 				}
 				default:
@@ -495,26 +495,26 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 		switch (yaap::core::CanonicalBankType(input.storage_phys))
 		{
 			case PhysicalType::INT8:
-				std::memcpy(&filter_chunk.uint8_columns[i][0], build_row + right_col->offset, sizeof(uint8_t));
+				std::memcpy(&filter_chunk.uint8_col(i)[0], build_row + right_col->offset, sizeof(uint8_t));
 				break;
 			case PhysicalType::INT16:
-				std::memcpy(&filter_chunk.int16_columns[i][0], build_row + right_col->offset, sizeof(int16_t));
+				std::memcpy(&filter_chunk.int16_col(i)[0], build_row + right_col->offset, sizeof(int16_t));
 				break;
 			case PhysicalType::INT32:
-				std::memcpy(&filter_chunk.int32_columns[i][0], build_row + right_col->offset, sizeof(int32_t));
+				std::memcpy(&filter_chunk.int32_col(i)[0], build_row + right_col->offset, sizeof(int32_t));
 				break;
 			case PhysicalType::UINT32:
-				std::memcpy(&filter_chunk.uint32_columns[i][0], build_row + right_col->offset, sizeof(uint32_t));
+				std::memcpy(&filter_chunk.uint32_col(i)[0], build_row + right_col->offset, sizeof(uint32_t));
 				break;
 			case PhysicalType::INT64:
-				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_columns[i][0]))
+				if (!ReadPromotedFilterInt64FromBuild(input, right_col, build_row, filter_chunk.int64_col(i)[0]))
 					elog(ERROR, "pg_yaap: unsupported RIGHT promoted hash join filter storage phys %u->%u",
 						 static_cast<unsigned>(input.source_phys),
 						 static_cast<unsigned>(input.storage_phys));
 				break;
 			case PhysicalType::INT128:
 				if (right_col->kind == TdcColumnKind::INT128)
-					std::memcpy(&filter_chunk.int128_columns[i][0], build_row + right_col->offset, sizeof(NumericWideInt));
+					std::memcpy(&filter_chunk.int128_col(i)[0], build_row + right_col->offset, sizeof(NumericWideInt));
 				else
 				{
 					int64_t tmp = 0;
@@ -523,31 +523,31 @@ PopulateJoinFilterChunk(const HashJoinFilterInputDesc *inputs,
 							 static_cast<unsigned>(input.source_phys),
 							 static_cast<unsigned>(input.storage_phys));
 					/* A DECIMAL keeps -Infinity / Infinity / NaN (64-bit-bank codes). */
-					filter_chunk.int128_columns[i][0] = input.source_is_decimal()
+					filter_chunk.int128_col(i)[0] = input.source_is_decimal()
 						? yaap::core::DecimalWiden(tmp)
 						: WideIntFromInt64(tmp);
 				}
 				break;
 			case PhysicalType::FLOAT32:
-				std::memcpy(&filter_chunk.float32_columns[i][0], build_row + right_col->offset, sizeof(float));
+				std::memcpy(&filter_chunk.float32_col(i)[0], build_row + right_col->offset, sizeof(float));
 				break;
 			case PhysicalType::FLOAT64:
 				if (yaap::core::CanonicalBankType(input.source_phys) == PhysicalType::FLOAT32)
 				{
 					float f32 = 0.0f;
 					std::memcpy(&f32, build_row + right_col->offset, sizeof(float));
-					filter_chunk.double_columns[i][0] = static_cast<double>(f32);
+					filter_chunk.double_col(i)[0] = static_cast<double>(f32);
 				}
 				else
-					std::memcpy(&filter_chunk.double_columns[i][0], build_row + right_col->offset, sizeof(double));
+					std::memcpy(&filter_chunk.double_col(i)[0], build_row + right_col->offset, sizeof(double));
 				break;
 			case PhysicalType::STRING:
 			{
-				VecStringRef ref;
+				TdcStringRef ref;
 				std::memcpy(&ref, build_row + right_col->offset, sizeof(ref));
-				const char *ptr = VecStringRefDataPtr(ref,
+				const char *ptr = TdcStringRefDataPtr(ref,
 					build_rows != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(build_rows)) : nullptr);
-				filter_chunk.string_columns[i][0] = filter_chunk.store_string_bytes(ptr, ref.len);
+				filter_chunk.string_col(i)[0] = filter_chunk.store_column_string_bytes(i, ptr, ref.len);
 				break;
 			}
 			default:
@@ -1479,10 +1479,10 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					{
 						if (output_columns[col_idx].side != HashJoinOutputSide::MARK)
 							continue;
-						const uint8_t slot = output_columns[col_idx].output_chunk_slot;
+						const uint16_t slot = output_columns[col_idx].output_chunk_slot;
 						for (uint16_t row = 0; row < out.count; ++row)
 						{
-							out.uint8_columns[slot][row] = 0;
+							out.uint8_col(slot)[row] = 0;
 							out.set_valid(slot, row);
 						}
 					}
@@ -2041,11 +2041,11 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					{
 						if (output_columns[col_idx].side != HashJoinOutputSide::MARK)
 							continue;
-						const uint8_t slot = output_columns[col_idx].output_chunk_slot;
+						const uint16_t slot = output_columns[col_idx].output_chunk_slot;
 						for (uint16_t row = 0; row < batch_count; ++row)
 						{
 							const uint16_t out_row = static_cast<uint16_t>(out.count - batch_count + row);
-							out.uint8_columns[slot][out_row] = marker_states[row] == 1 ? 1 : 0;
+							out.uint8_col(slot)[out_row] = marker_states[row] == 1 ? 1 : 0;
 							out.set_row_null(slot, out_row, marker_states[row] == 2);
 						}
 					}

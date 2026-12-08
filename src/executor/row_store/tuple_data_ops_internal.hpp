@@ -52,23 +52,23 @@ ReadChunkSignedInt64(const PipelineChunk &chunk,
 	switch (yaap::core::CanonicalBankType(phys))
 	{
 		case yaap::core::PhysicalType::INT8:
-			return static_cast<int64_t>(chunk.get_uint8(static_cast<uint8_t>(slot), row_idx));
+			return static_cast<int64_t>(chunk.get_uint8(slot, row_idx));
 		case yaap::core::PhysicalType::INT16:
-			return static_cast<int64_t>(chunk.get_int16(static_cast<uint8_t>(slot), row_idx));
+			return static_cast<int64_t>(chunk.get_int16(slot, row_idx));
 		case yaap::core::PhysicalType::INT32:
-			return static_cast<int64_t>(chunk.get_int32(static_cast<uint8_t>(slot), row_idx));
+			return static_cast<int64_t>(chunk.get_int32(slot, row_idx));
 		case yaap::core::PhysicalType::UINT32:
-			return static_cast<int64_t>(chunk.get_uint32(static_cast<uint8_t>(slot), row_idx));
+			return static_cast<int64_t>(chunk.get_uint32(slot, row_idx));
 		case yaap::core::PhysicalType::INT64:
 		default:
-			return chunk.get_int64(static_cast<uint8_t>(slot), row_idx);
+			return chunk.get_int64(slot, row_idx);
 	}
 }
 
 inline bool
-IsUninitializedStringAgg(const VecStringRef &ref)
+IsUninitializedStringAgg(const TdcStringRef &ref) noexcept
 {
-	return ref.len == 0 && ref.offset == kTdcMinMaxStringEmptyOffset;
+	return IsUninitializedTdcStringAgg(ref);
 }
 
 inline const yaap::core::AggregateFunction *

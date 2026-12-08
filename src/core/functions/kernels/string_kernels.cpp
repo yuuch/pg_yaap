@@ -135,7 +135,7 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	int64_t *op64 = (out_bank == PhysicalType::INT64) ? arena.EnsureInt64Slot(step.out.slot) : nullptr;
 	const char *arena_base = arena.StringArenaData();
 	const char *pref_ptr = (p.is_const && !p.is_const_null) ? EvalStringDataPtr(p.const_val, arena_base) : nullptr;
-	const bool prefix_inline = p.is_const && !p.is_const_null && p.const_val.len <= 8;
+	const bool prefix_inline = p.is_const && !p.is_const_null && p.const_val.len <= EvalStringRef::kPrefixLength;
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *pp = p.data;
 	const EvalValidityMask *sv = s.validity;
@@ -156,7 +156,7 @@ PrefixLikeKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		{
 			if (prefix_inline && p.is_const)
 			{
-				match = std::memcmp(&sr.prefix, &pr.prefix, pr.len) == 0;
+				match = std::memcmp(sr.prefix, pr.prefix, pr.len) == 0;
 			}
 			else
 			{
@@ -235,7 +235,7 @@ PrefixSliceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 	const EvalValidityMask *sv = s.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || lc_null ||
@@ -280,7 +280,7 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 			start0 = 0;
 		}
 		if ((has_len && take <= 0) || sr.len == 0)
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 
 		const auto *uptr = reinterpret_cast<const unsigned char *>(ptr);
 		uint32_t byte_pos = 0;
@@ -323,7 +323,7 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 		}
 		const uint32_t sub_len = (end_byte > start_byte) ? (end_byte - start_byte) : 0;
 		if (sub_len == 0)
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 		return writer != nullptr
 			? writer->Store(ptr + start_byte, sub_len)
 			: arena.StoreStringBytes(ptr + start_byte, sub_len);
@@ -366,7 +366,7 @@ SubstringKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 	const EvalValidityMask *sv = s.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || st_cnull || ln_cnull ||
@@ -551,7 +551,7 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		}
 		const uint32_t new_len = end - start;
 		if (new_len == 0)
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 		return writer != nullptr
 			? writer->Store(ptr + start, new_len)
 			: arena.StoreStringBytes(ptr + start, new_len);
@@ -590,7 +590,7 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 	const EvalValidityMask *cv = c.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || c_is_cnull ||
@@ -654,7 +654,7 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 		if (pos < sr.len)
 			buf.append(ptr + pos, sr.len - pos);
 		if (buf.empty())
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 		return writer != nullptr
 			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
@@ -689,7 +689,7 @@ ReplaceKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, 
 	const EvalValidityMask *tv = t.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (s.is_const_null || f.is_const_null || t.is_const_null ||
@@ -722,7 +722,7 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 
 	auto fold = [&](FlatStringWriter *writer, const EvalStringRef &ref) -> EvalStringRef {
 		if (ref.len == 0)
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 		const char *ptr = EvalStringDataPtr(ref, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
 		buf.resize(ref.len);
 		for (uint32_t i = 0; i < ref.len; ++i)
@@ -755,7 +755,7 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 	const EvalValidityMask *in_v = in.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
@@ -791,7 +791,7 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		if (ll > 0 && lp != nullptr) buf.append(lp, ll);
 		if (rl > 0 && rp != nullptr) buf.append(rp, rl);
 		if (buf.empty())
-			return EvalStringRef{0, 0, 0};
+			return EvalStringRef::MakeEmpty();
 		return writer != nullptr
 			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
@@ -824,7 +824,7 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const EvalValidityMask *rv = r.validity;
 	EvalStringRef *out_col = out.data;
 	EvalValidityMask *out_v = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (l.is_const_null || r.is_const_null ||
@@ -1005,7 +1005,7 @@ PrefixLikeSelectFn(EvalCtx &ctx,
 
 	const char *arena_base = arena.StringArenaData();
 	const char *pref_ptr = p.is_const ? EvalStringDataPtr(p.const_val, arena_base) : nullptr;
-	const bool prefix_inline = p.is_const && p.const_val.len <= 8;
+	const bool prefix_inline = p.is_const && p.const_val.len <= EvalStringRef::kPrefixLength;
 	const EvalStringRef *sp = s.data;
 	const EvalStringRef *pp = p.data;
 	const EvalValidityMask *sv = s.validity;
@@ -1023,7 +1023,7 @@ PrefixLikeSelectFn(EvalCtx &ctx,
 		{
 			if (prefix_inline && p.is_const)
 			{
-				match = std::memcmp(&sr.prefix, &pr.prefix, pr.len) == 0;
+				match = std::memcmp(sr.prefix, pr.prefix, pr.len) == 0;
 			}
 			else
 			{

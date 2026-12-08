@@ -488,7 +488,7 @@ ResolveInputColumn(const ColumnBinding &binding,
 class ExprCompiler {
 public:
 	ExprCompiler(ExprProgram &program,
-				 uint8_t &next_output_slot,
+				 uint16_t &next_output_slot,
 				 const std::vector<ExprInputColumn> &inputs,
 				 const std::vector<MaterializedExprSlot> *cache,
 				 const RuntimeValueResolver *runtime_resolver = nullptr)
@@ -562,7 +562,7 @@ public:
 		const size_t saved_bytes = program_.const_bytes.size();
 		const size_t saved_funcs = program_.func_bindings.size();
 		const size_t saved_blob = program_.host_func_blob.size();
-		const uint8_t saved_out_slot = next_output_slot_;
+		const uint16_t saved_out_slot = next_output_slot_;
 		const uint64_t saved_scratch_mask = free_scratch_mask_;
 		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 
@@ -603,7 +603,7 @@ public:
 				return false;
 			}
 			const StepOperand old_op = val_op;
-			const uint8_t dst_slot = next_output_slot_++;
+			const uint16_t dst_slot = next_output_slot_++;
 			const bool can_retarg_last =
 				val_op.slot >= kExprScratchSlotBase &&
 				!IsCsePinnedSlot(val_op.slot) &&
@@ -724,7 +724,7 @@ public:
 		const size_t saved_bytes = program_.const_bytes.size();
 		const size_t saved_funcs = program_.func_bindings.size();
 		const size_t saved_blob = program_.host_func_blob.size();
-		const uint8_t saved_out_slot = next_output_slot_;
+		const uint16_t saved_out_slot = next_output_slot_;
 		const uint64_t saved_scratch_mask = free_scratch_mask_;
 		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 
@@ -758,7 +758,7 @@ public:
 				return false;
 			}
 			const StepOperand old_op = val_op;
-			const uint8_t dst_slot = next_output_slot_++;
+			const uint16_t dst_slot = next_output_slot_++;
 			if (val_op.slot >= kExprScratchSlotBase &&
 				program_.steps.size() > saved_steps &&
 				program_.steps.back().out.slot == val_op.slot)
@@ -839,14 +839,13 @@ private:
 		}
 	};
 
-	bool IsCsePinnedSlot(uint8_t slot) const noexcept
+	bool IsCsePinnedSlot(uint16_t slot) const noexcept
 	{
 		constexpr uint16_t kBase = kExprScratchSlotBase;
 		constexpr uint16_t kEnd = kBase + kExprScratchSlotCount;
-		const uint16_t slot16 = static_cast<uint16_t>(slot);
-		if (slot16 < kBase || slot16 >= kEnd)
+		if (slot < kBase || slot >= kEnd)
 			return false;
-		return (pinned_cse_mask_ & (uint64_t{1} << (slot16 - kBase))) != 0;
+		return (pinned_cse_mask_ & (uint64_t{1} << (slot - kBase))) != 0;
 	}
 
 	bool IsCseCandidate(const Expression *e, uint64_t hash) const
@@ -1039,7 +1038,7 @@ private:
 		return program_.AddFuncBinding(bf);
 	}
 
-	uint8_t AllocScratchSlot()
+	uint16_t AllocScratchSlot()
 	{
 		if (free_scratch_mask_ == 0)
 		{
@@ -1048,17 +1047,16 @@ private:
 		}
 		const int idx = __builtin_ctzll(free_scratch_mask_);
 		free_scratch_mask_ &= ~(uint64_t{1} << idx);
-		return static_cast<uint8_t>(kExprScratchSlotBase + idx);
+		return static_cast<uint16_t>(kExprScratchSlotBase + idx);
 	}
 
-	void ReleaseScratchSlot(uint8_t slot) noexcept
+	void ReleaseScratchSlot(uint16_t slot) noexcept
 	{
 		constexpr uint16_t kBase = kExprScratchSlotBase;
 		constexpr uint16_t kEnd = kBase + kExprScratchSlotCount;
-		const uint16_t slot16 = static_cast<uint16_t>(slot);
-		if (slot16 >= kBase && slot16 < kEnd)
+		if (slot >= kBase && slot < kEnd)
 		{
-			const uint64_t bit = uint64_t{1} << (slot16 - kBase);
+			const uint64_t bit = uint64_t{1} << (slot - kBase);
 			if ((pinned_cse_mask_ & bit) == 0)
 				free_scratch_mask_ |= bit;
 		}
@@ -1076,7 +1074,7 @@ private:
 
 	StepOperand EmitCastStep(StepOperand src, NativeKernelId kid, const char *name, const LogicalType &dst_lt)
 	{
-		const uint8_t dst_slot = AllocScratchSlot();
+		const uint16_t dst_slot = AllocScratchSlot();
 		if (!ok_)
 			return {};
 		const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -1142,7 +1140,7 @@ private:
 
 		if (op.BankType() != target_bank)
 		{
-			const uint8_t s = AllocScratchSlot();
+			const uint16_t s = AllocScratchSlot();
 			if (!ok_)
 				return {};
 			StepOperand dst = MakeStepOperand(s, target_lt);
@@ -1170,7 +1168,7 @@ private:
 
 		if (phys != lt.StoragePhysicalType())
 		{
-			const uint8_t s = AllocScratchSlot();
+			const uint16_t s = AllocScratchSlot();
 			if (!ok_)
 				return false;
 			LogicalType src_lt = lt;
@@ -1207,7 +1205,7 @@ private:
 	{
 		LogicalType lt = NormalizeConstantType(c);
 		PhysicalType bank = lt.StoragePhysicalType();
-		const uint8_t slot = AllocScratchSlot();
+		const uint16_t slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
 		out = MakeStepOperand(slot, lt);
@@ -2053,7 +2051,7 @@ private:
 		}
 		const uint32_t const_len = static_cast<uint32_t>(program_.const_bytes.size()) - const_off;
 
-		const uint8_t dst_slot = AllocScratchSlot();
+		const uint16_t dst_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
 		const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -2089,7 +2087,7 @@ private:
 			StepOperand child_op{};
 			if (!CompileNode(conj->children[0].get(), child_op) || !ok_)
 				return false;
-			const uint8_t dst_slot = AllocScratchSlot();
+			const uint16_t dst_slot = AllocScratchSlot();
 			if (!ok_)
 				return false;
 			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -2152,7 +2150,7 @@ private:
 
 		if (needs_short_circuit)
 		{
-			const uint8_t bool_slot = AllocScratchSlot();
+			const uint16_t bool_slot = AllocScratchSlot();
 			if (!ok_)
 				return false;
 			StepOperand bool_out = MakeStepOperand(bool_slot, LogicalType::Boolean());
@@ -2213,7 +2211,7 @@ private:
 			StepOperand rhs{};
 			if (!CompileNode(conj->children[i].get(), rhs) || !ok_)
 				return false;
-			const uint8_t dst_slot = AllocScratchSlot();
+			const uint16_t dst_slot = AllocScratchSlot();
 			if (!ok_)
 				return false;
 			const BoundFunction bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -2245,7 +2243,7 @@ private:
 		if (out_lt.id == LogicalTypeId::BPCHAR && out_lt.IsSingleByteChar())
 			out_lt.flags &= ~kFlagBpcharSingleByte;
 
-		const uint8_t case_slot = AllocScratchSlot();
+		const uint16_t case_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
 		StepOperand case_out = MakeStepOperand(case_slot, out_lt);
@@ -2335,7 +2333,7 @@ private:
 		if (out_lt.id == LogicalTypeId::BPCHAR && out_lt.IsSingleByteChar())
 			out_lt.flags &= ~kFlagBpcharSingleByte;
 
-		const uint8_t coal_slot = AllocScratchSlot();
+		const uint16_t coal_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
 		StepOperand coal_out = MakeStepOperand(coal_slot, out_lt);
@@ -2521,7 +2519,7 @@ private:
 				ret_lt.flags &= ~kFlagBpcharSingleByte;
 		}
 
-		const uint8_t dst_slot = AllocScratchSlot();
+		const uint16_t dst_slot = AllocScratchSlot();
 		if (!ok_)
 			return false;
 		const uint16_t bidx = AddFuncBindingChecked(effective_bf);
@@ -2656,7 +2654,7 @@ private:
 	}
 
 	ExprProgram &program_;
-	uint8_t &next_output_slot_;
+	uint16_t &next_output_slot_;
 	const std::vector<ExprInputColumn> &inputs_;
 	const std::vector<MaterializedExprSlot> *cache_;
 	const RuntimeValueResolver *runtime_resolver_ = nullptr;
@@ -2858,7 +2856,7 @@ InferExprType(const Expression *expr,
 bool
 CompileExpr(const Expression *expr,
 			ExprProgram &program,
-			uint8_t &next_output_slot,
+			uint16_t &next_output_slot,
 			const std::vector<ExprInputColumn> &inputs,
 			const std::vector<MaterializedExprSlot> *cache,
 			ExprCompileResult &out,
@@ -2886,7 +2884,7 @@ CompileFilterProgram(const std::vector<Expression *> &filters,
 	if (conjuncts.empty())
 		return true;
 
-	uint8_t next_output_slot = 0;
+	uint16_t next_output_slot = 0;
 	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver);
 	for (size_t i = 0; i < conjuncts.size();)
 	{

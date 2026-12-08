@@ -134,8 +134,9 @@ ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 		for (int i = 0; i < program->ntargets; ++i)
 		{
 			const DeformTarget &t = program->targets[i];
-			if (t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
-				t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128)
+			if (t.chunk_slot < kDataChunkMaxSlots &&
+				(t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
+				 t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128))
 				chunk.clear_dec_special_bit(t.chunk_slot);
 		}
 	}
@@ -151,8 +152,9 @@ NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgr
 	for (int i = 0; i < program.ntargets; ++i)
 	{
 		const DeformTarget &t = program.targets[i];
-		if (t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
-			t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128)
+		if (t.chunk_slot < kDataChunkMaxSlots &&
+			(t.decode_kind == yaap::postgres::PgDeformKind::kNumeric ||
+			 t.decode_kind == yaap::postgres::PgDeformKind::kNumeric128))
 			chunk.set_dec_may_have_special(t.chunk_slot);
 	}
 	yaap::core::decimal_special::Note();
@@ -334,7 +336,9 @@ DecodeDeformTarget(TupleDesc desc,
 			} guard{vl, detoasted};
 			const char *bytes = VARDATA_ANY(detoasted);
 			uint32_t len = (uint32_t) VARSIZE_ANY_EXHDR(detoasted);
-			VecStringRef ref = bindings.owner_chunk->store_string_bytes(bytes, len);
+			VecStringRef ref = (t.chunk_slot < kDataChunkMaxSlots)
+				? bindings.owner_chunk->store_column_string_bytes(t.chunk_slot, bytes, len)
+				: bindings.owner_chunk->store_string_bytes(bytes, len);
 			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
 			break;
 		}
@@ -347,7 +351,9 @@ DecodeDeformTarget(TupleDesc desc,
 				CompactAttribute *att = TupleDescCompactAttr(desc, attnum);
 				len = (att->attlen > 0) ? static_cast<uint32_t>(att->attlen) : 0;
 			}
-			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
+			VecStringRef ref = (t.chunk_slot < kDataChunkMaxSlots)
+				? bindings.owner_chunk->store_column_string_bytes(t.chunk_slot, attptr, len)
+				: bindings.owner_chunk->store_string_bytes(attptr, len);
 			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
 			break;
 		}
@@ -355,7 +361,9 @@ DecodeDeformTarget(TupleDesc desc,
 		case PgDeformKind::kName:
 		{
 			uint32_t len = static_cast<uint32_t>(strnlen(attptr, NAMEDATALEN));
-			VecStringRef ref = bindings.owner_chunk->store_string_bytes(attptr, len);
+			VecStringRef ref = (t.chunk_slot < kDataChunkMaxSlots)
+				? bindings.owner_chunk->store_column_string_bytes(t.chunk_slot, attptr, len)
+				: bindings.owner_chunk->store_string_bytes(attptr, len);
 			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
 			break;
 		}

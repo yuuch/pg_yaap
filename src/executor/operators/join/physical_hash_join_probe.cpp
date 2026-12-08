@@ -508,13 +508,13 @@ void CopyTdcRow(const TupleDataLayout *layout,
 			continue;
 		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, i))
 			continue;
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (src_ref.len <= 8)
+		if (TdcStringRefIsInline(src_ref))
 			continue;
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: hash join repartition row copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
@@ -1271,50 +1271,34 @@ void CopyHybridInputRow(ExecCtx &ctx, PhysicalHashJoin &join, HybridProbeState &
                         const TupleDataLayout *layout, const PipelineChunk &in,
                         uint16_t row, PipelineChunk &out) {
 	const uint16_t dst = out.count;
-	const uint16_t max_vm_slots = std::max(in.validity_masks.max_slot_count,
-										   out.validity_masks.max_slot_count);
-	for (uint16_t slot = 0; slot < max_vm_slots; ++slot)
-	{
-		const auto *src_vm = in.validity_masks.try_get(slot);
-		out.set_row_null(static_cast<uint8_t>(slot), dst,
-						 src_vm != nullptr && src_vm->row_is_null(row));
-	}
 	for (uint16_t i = 0; i < layout->column_count; ++i) {
 		const auto &col = layout->columns[i];
-		const uint8_t slot = col.src_col_idx;
+		const uint16_t slot = col.src_col_idx;
 		const bool row_is_null = in.is_null(slot, row);
-		if (row_is_null)
-			out.set_null(slot, dst);
+		out.set_row_null(slot, dst, row_is_null);
 		switch (col.kind) {
-			case TdcColumnKind::UINT8:   out.uint8_columns[slot][dst] = in.get_uint8(slot, row); break;
-			case TdcColumnKind::INT16:   out.int16_columns[slot][dst] = in.get_int16(slot, row); break;
-			case TdcColumnKind::INT32:   out.int32_columns[slot][dst] = in.get_int32(slot, row); break;
-			case TdcColumnKind::UINT32:  out.uint32_columns[slot][dst] = in.get_uint32(slot, row); break;
-			case TdcColumnKind::INT64:   out.int64_columns[slot][dst] = in.get_int64(slot, row); break;
-			case TdcColumnKind::INT128:  out.int128_columns[slot][dst] = in.get_int128(slot, row); break;
-			case TdcColumnKind::FLOAT32: out.float32_columns[slot][dst] = in.get_float32(slot, row); break;
-			case TdcColumnKind::FLOAT64: out.double_columns[slot][dst] = in.get_double(slot, row); break;
+			case TdcColumnKind::UINT8:   out.uint8_col(slot)[dst] = in.get_uint8(slot, row); break;
+			case TdcColumnKind::INT16:   out.int16_col(slot)[dst] = in.get_int16(slot, row); break;
+			case TdcColumnKind::INT32:   out.int32_col(slot)[dst] = in.get_int32(slot, row); break;
+			case TdcColumnKind::UINT32:  out.uint32_col(slot)[dst] = in.get_uint32(slot, row); break;
+			case TdcColumnKind::INT64:   out.int64_col(slot)[dst] = in.get_int64(slot, row); break;
+			case TdcColumnKind::INT128:  out.int128_col(slot)[dst] = in.get_int128(slot, row); break;
+			case TdcColumnKind::FLOAT32: out.float32_col(slot)[dst] = in.get_float32(slot, row); break;
+			case TdcColumnKind::FLOAT64: out.double_col(slot)[dst] = in.get_double(slot, row); break;
 			case TdcColumnKind::STRING_REF:
-				if (row_is_null) out.string_columns[slot][dst] = out.store_string_bytes("", 0);
+				if (row_is_null) out.string_col(slot)[dst] = VecStringRef::MakeEmpty();
 				else {
 					const auto ref = in.get_string_ref(slot, row);
-					if (ref.len > 8) {
-						const uint64_t required = out.string_arena.size() + static_cast<uint64_t>(ref.len);
-						const uint64_t capacity = out.string_arena.capacity();
-						if (required > capacity) {
-							const uint64_t growth = std::max<uint64_t>(required, std::max<uint64_t>(256, capacity * 2));
-							while (!buffer::YaapBufferTryChargeExternalBytes(state.buffer_budget, growth - capacity)) {
-								CHECK_FOR_INTERRUPTS();
-								if (!join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{}))
-									elog(ERROR, "pg_yaap: hybrid string chunk exceeds query memory limit");
-							}
-							state.chunk_charged_bytes += growth - capacity;
-							out.string_arena.reserve(growth);
-							if (out.string_arena.capacity() != growth)
-								elog(ERROR, "pg_yaap: unexpected hybrid string arena capacity");
+					if (!ref.is_inline()) {
+						const uint64_t charge = static_cast<uint64_t>(ref.len);
+						while (!buffer::YaapBufferTryChargeExternalBytes(state.buffer_budget, charge)) {
+							CHECK_FOR_INTERRUPTS();
+							if (!join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{}))
+								elog(ERROR, "pg_yaap: hybrid string chunk exceeds query memory limit");
 						}
+						state.chunk_charged_bytes += charge;
 					}
-					out.string_columns[slot][dst] = out.store_string_bytes(in.get_string_ptr(slot, row), ref.len);
+					out.string_col(slot)[dst] = out.store_column_string_bytes(slot, in.get_string_ptr(slot, row), ref.len);
 				}
 				break;
 		}

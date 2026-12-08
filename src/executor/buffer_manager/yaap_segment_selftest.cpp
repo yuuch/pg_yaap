@@ -182,15 +182,15 @@ pg_yaap_segment_selftest(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errmsg("pg_yaap segment self-test discard retirement retained payload budget")));
 	pg_yaap::buffer::YaapSegmentedTdc string_tdc;
 	pg_yaap::buffer::YaapSegmentedTdcInit(&string_tdc, arena_dp, InvalidDsaPointer,
-		0, sizeof(pg_yaap::VecStringRef), 2, 32);
+		0, sizeof(pg_yaap::TdcStringRef), 2, 32);
 	pg_yaap::buffer::YaapSegmentedRowHandle string_handle;
 	pg_yaap::pipeline::TupleDataCollection *string_store = nullptr;
 	uint8_t *string_row = nullptr;
 	if (!pg_yaap::buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, &string_tdc,
 		20, &string_handle, &string_store, &string_row))
 		ereport(ERROR, (errmsg("pg_yaap segment self-test string append failed")));
-	const char string_value[] = "segment-string";
-	pg_yaap::VecStringRef string_ref{};
+	const char string_value[] = "segment-string"; /* 14B > 12B inline -> exercises TDC heap & rollover */
+	pg_yaap::TdcStringRef string_ref{};
 	if (!pg_yaap::pipeline::TupleDataCollectionStoreStringBytes(string_store,
 		string_value, sizeof(string_value) - 1, &string_ref))
 			ereport(ERROR, (errmsg("pg_yaap segment self-test string heap append failed")));
@@ -220,8 +220,8 @@ pg_yaap_segment_selftest(PG_FUNCTION_ARGS)
 		&spill, context, InvalidDsaPointer);
 	if (string_reload == nullptr || pg_atomic_read_u32(&string_reload->heap_used) == 0)
 		ereport(ERROR, (errmsg("pg_yaap segment self-test string reload heap missing")));
-	const auto *reload_ref = reinterpret_cast<const pg_yaap::VecStringRef *>(string_reload->rows);
-	const char *reload_string = pg_yaap::VecStringRefDataPtr(*reload_ref,
+	const auto *reload_ref = reinterpret_cast<const pg_yaap::TdcStringRef *>(string_reload->rows);
+	const char *reload_string = pg_yaap::TdcStringRefDataPtr(*reload_ref,
 		reinterpret_cast<const char *>(pg_yaap::pipeline::TupleDataCollectionHeapConst(string_reload)));
 	if (reload_string == nullptr || std::memcmp(reload_string, string_value,
 		sizeof(string_value) - 1) != 0)
@@ -236,8 +236,8 @@ pg_yaap_segment_selftest(PG_FUNCTION_ARGS)
 	string_segment = pg_yaap::buffer::YaapSharedSegmentResolve(dsa, arena_dp, string_tdc.first);
 	string_reload = static_cast<pg_yaap::pipeline::TupleDataCollection *>(
 		dsa_get_address(dsa, string_segment->payload_dp));
-	reload_ref = reinterpret_cast<const pg_yaap::VecStringRef *>(string_reload->rows);
-	reload_string = pg_yaap::VecStringRefDataPtr(*reload_ref,
+	reload_ref = reinterpret_cast<const pg_yaap::TdcStringRef *>(string_reload->rows);
+	reload_string = pg_yaap::TdcStringRefDataPtr(*reload_ref,
 		reinterpret_cast<const char *>(pg_yaap::pipeline::TupleDataCollectionHeapConst(string_reload)));
 	if (reload_string == nullptr || std::memcmp(reload_string, string_value,
 		sizeof(string_value) - 1) != 0)

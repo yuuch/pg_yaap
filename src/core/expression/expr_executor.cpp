@@ -278,12 +278,12 @@ ReadFlatAsDouble(const EvalBatchArena &arena, const StepOperand &src, uint16_t r
 		: arena.TryDoubleSlot(src.slot)[row];
 }
 
-template <typename DstT, DstT *(EvalBatchArena::*EnsureFn)(uint8_t)>
+template <typename DstT, DstT *(EvalBatchArena::*EnsureFn)(uint16_t)>
 static void
 FillConstantScalarRows(EvalBatchArena &arena,
 					   const EvalBatch &batch,
 					   const EvalCtx &ctx,
-					   uint8_t slot,
+					   uint16_t slot,
 					   DstT val,
 					   EvalValidityMask *dst_v)
 {
@@ -412,6 +412,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 					*arena, batch, ctx, dst.slot, ReadConstantAsDouble(*arena, src), dst_v);
 				break;
 			case PhysicalType::STRING:
+				arena->ShareStringBuffers(dst.slot, src.slot);
 				FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
 					*arena, batch, ctx, dst.slot, arena->ConstantString(src.slot), dst_v);
 				break;
@@ -434,39 +435,40 @@ CopySlotActiveRows(const EvalCtx &ctx,
 		{
 			case PhysicalType::INT8:
 				CopySameBankRows<uint8_t>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureUInt8Slot(src.slot), arena->EnsureUInt8Slot(dst.slot));
+					arena->ReadFlatTypedSlot<uint8_t>(src.slot, count), arena->EnsureUInt8Slot(dst.slot));
 				return;
 			case PhysicalType::INT16:
 				CopySameBankRows<int16_t>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureInt16Slot(src.slot), arena->EnsureInt16Slot(dst.slot));
+					arena->ReadFlatTypedSlot<int16_t>(src.slot, count), arena->EnsureInt16Slot(dst.slot));
 				return;
 			case PhysicalType::INT32:
 				CopySameBankRows<int32_t>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureInt32Slot(src.slot), arena->EnsureInt32Slot(dst.slot));
+					arena->ReadFlatTypedSlot<int32_t>(src.slot, count), arena->EnsureInt32Slot(dst.slot));
 				return;
 			case PhysicalType::UINT32:
 				CopySameBankRows<uint32_t>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureUInt32Slot(src.slot), arena->EnsureUInt32Slot(dst.slot));
+					arena->ReadFlatTypedSlot<uint32_t>(src.slot, count), arena->EnsureUInt32Slot(dst.slot));
 				return;
 			case PhysicalType::INT64:
 				CopySameBankRows<int64_t>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureInt64Slot(src.slot), arena->EnsureInt64Slot(dst.slot));
+					arena->ReadFlatTypedSlot<int64_t>(src.slot, count), arena->EnsureInt64Slot(dst.slot));
 				return;
 			case PhysicalType::INT128:
 				CopySameBankRows<NumericWideInt>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureInt128Slot(src.slot), arena->EnsureInt128Slot(dst.slot));
+					arena->ReadFlatTypedSlot<NumericWideInt>(src.slot, count), arena->EnsureInt128Slot(dst.slot));
 				return;
 			case PhysicalType::FLOAT32:
 				CopySameBankRows<float>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureFloat32Slot(src.slot), arena->EnsureFloat32Slot(dst.slot));
+					arena->ReadFlatTypedSlot<float>(src.slot, count), arena->EnsureFloat32Slot(dst.slot));
 				return;
 			case PhysicalType::FLOAT64:
 				CopySameBankRows<double>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureDoubleSlot(src.slot), arena->EnsureDoubleSlot(dst.slot));
+					arena->ReadFlatTypedSlot<double>(src.slot, count), arena->EnsureDoubleSlot(dst.slot));
 				return;
 			case PhysicalType::STRING:
+				arena->ShareStringBuffers(dst.slot, src.slot);
 				CopySameBankRows<EvalStringRef>(ctx, batch, src_v, dst_v, src_has_nulls,
-					arena->EnsureStringSlot(src.slot), arena->EnsureStringSlot(dst.slot));
+					arena->ReadFlatTypedSlot<EvalStringRef>(src.slot, count), arena->EnsureStringSlot(dst.slot));
 				return;
 			default:
 				throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported CopySlotActiveRows bank");
@@ -593,6 +595,7 @@ WriteSingleRowFromConstant(EvalBatchArena &arena,
 			arena.EnsureDoubleSlot(dst.slot)[row] = ReadConstantAsDouble(arena, src);
 			break;
 		case PhysicalType::STRING:
+			arena.ShareStringBuffers(dst.slot, src.slot);
 			arena.EnsureStringSlot(dst.slot)[row] = arena.ConstantString(src.slot);
 			break;
 		default:
@@ -633,6 +636,7 @@ WriteSingleRowFromFlat(EvalBatchArena &arena,
 			arena.EnsureDoubleSlot(dst.slot)[row] = ReadFlatAsDouble(arena, src, row);
 			break;
 		case PhysicalType::STRING:
+			arena.ShareStringBuffers(dst.slot, src.slot);
 			arena.EnsureStringSlot(dst.slot)[row] = arena.TryStringSlot(src.slot)[row];
 			break;
 		default:
@@ -703,7 +707,7 @@ CopyActiveRowsToSel(const EvalCtx &ctx, const EvalBatch &batch, uint16_t *dst_se
 }
 
 static bool
-ReadConstantSlotAsBool(const EvalBatchArena &arena, uint8_t slot)
+ReadConstantSlotAsBool(const EvalBatchArena &arena, uint16_t slot)
 {
 	if (arena.ConstantIsNull(slot))
 		return false;
@@ -758,7 +762,7 @@ static uint16_t
 SelectFromBoolSlot(const EvalCtx &ctx,
 				   EvalBatch &batch,
 				   EvalBatchArena &arena,
-				   uint8_t bool_slot,
+				   uint16_t bool_slot,
 				   const StepOperand *out_op,
 				   uint16_t *dst_sel)
 {
@@ -887,7 +891,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 		const StepOperand *last_out_op = (expr.n_steps > 0)
 			? &program.steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1].out
 			: nullptr;
-		const uint8_t bool_slot = (last_out_op != nullptr)
+		const uint16_t bool_slot = (last_out_op != nullptr)
 			? last_out_op->slot
 			: expr.output_slot;
 
@@ -967,8 +971,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	auto active_frame = [&]() -> MaskFrame * {
 		return pool->Top(base_mask_depth);
 	};
-	constexpr uint8_t kCoreScratchSlotBase = 192;
-	auto can_emit_const_slot = [&](uint8_t slot) noexcept -> bool {
+	constexpr uint16_t kCoreScratchSlotBase = kExprScratchSlotBase;
+	auto can_emit_const_slot = [&](uint16_t slot) noexcept -> bool {
 		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			return true;
 		if (slot < kCoreScratchSlotBase)
@@ -1151,7 +1155,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					arena.ClearConstant(step.out.slot);
-					const EvalStringRef ref = arena.StoreStringBytes(ptr, step.const_len);
+					const EvalStringRef ref = arena.StoreColumnStringBytes(step.out.slot, ptr, step.const_len);
 					FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
 						arena, batch, ctx, step.out.slot, ref, arena.EnsureValiditySlot(step.out.slot));
 				}
@@ -1166,6 +1170,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					arena.ClearConstant(step.out.slot);
+					if (!arena.Col(step.out.slot).is_active())
+						arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
 					EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 				}
@@ -1203,6 +1209,8 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				frame->taken_count = 0;
 
 				arena.ClearConstant(step.out.slot);
+				if (!arena.Col(step.out.slot).is_active())
+					arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
 				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 				/* Every row starts out NULL; each commit merges what its branch may hold. */
 				arena.SetDecimalMayHaveSpecial(step.out.slot, false);
@@ -1263,16 +1271,16 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					switch (cond_op.BankType())
 					{
 						case PhysicalType::INT8:
-							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureUInt8Slot(cond_op.slot));
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.ReadFlatTypedSlot<uint8_t>(cond_op.slot, batch.physical_count));
 							break;
 						case PhysicalType::INT16:
-							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt16Slot(cond_op.slot));
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.ReadFlatTypedSlot<int16_t>(cond_op.slot, batch.physical_count));
 							break;
 						case PhysicalType::INT32:
-							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt32Slot(cond_op.slot));
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.ReadFlatTypedSlot<int32_t>(cond_op.slot, batch.physical_count));
 							break;
 						case PhysicalType::INT64:
-							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.EnsureInt64Slot(cond_op.slot));
+							SplitCaseTakenRows(frame, c_v, c_all_valid, arena.ReadFlatTypedSlot<int64_t>(cond_op.slot, batch.physical_count));
 							break;
 						default:
 							throw CoreEvalError(CoreErrorCode::INTERNAL, "unsupported MASK_CASE_THEN condition bank");

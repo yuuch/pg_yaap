@@ -203,7 +203,12 @@ CompileOptimizerExpr(const Expression *expr,
 					 const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::CompileExpr(expr, program, next_output_slot, inputs, cache, out, force_new_output_slot, runtime_resolver);
+	uint16_t slot16 = next_output_slot;
+	const bool ok = yaap::core::CompileExpr(expr, program, slot16, inputs, cache, out, force_new_output_slot, runtime_resolver);
+	if (!ok || slot16 > UINT8_MAX)
+		return false;
+	next_output_slot = static_cast<uint8_t>(slot16);
+	return true;
 }
 
 bool

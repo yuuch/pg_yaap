@@ -644,24 +644,27 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 		const uint8_t t_val = (kind == CmpKind::EQ) ? 1u : 0u;
 		const uint8_t f_val = static_cast<uint8_t>(1u - t_val);
 
-		uint64_t prefix_mask = 0;
+		uint32_t prefix_mask = 0;
 		if (rlen > 0)
-			std::memset(&prefix_mask, 0xff, std::min<uint32_t>(rlen, 8u));
-		const uint64_t r_masked_prefix = rr.prefix & prefix_mask;
+			std::memset(&prefix_mask, 0xff, std::min<uint32_t>(rlen, EvalStringRef::kPrefixLength));
+		const uint32_t r_masked_prefix = rr.prefix_u32_le() & prefix_mask;
+		const EvalStringRef inline_target = (!col_trim && rlen <= EvalStringRef::kInlineLength)
+			? EvalStringRef::MakeInline(rp, rlen)
+			: EvalStringRef{};
+		const uint64_t target_w0 = inline_target.word0();
+		const uint64_t target_w1 = inline_target.word1();
 
 		auto check_eq = [&](const EvalStringRef &lr) noexcept -> bool {
 			if (!col_trim)
 			{
-				if (lr.len != rlen)
+				if (rlen <= EvalStringRef::kInlineLength)
+					return lr.word0() == target_w0 && lr.word1() == target_w1;
+				if (lr.len != rlen || lr.prefix_u32_le() != r_masked_prefix)
 					return false;
-				if (rlen == 0)
-					return true;
-				if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
-					return false;
-				if (rlen <= 8)
-					return true;
-				const char *lp = batch.GetStringPtr(lr);
-				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+				const char *lp = lr.tail.ptr;
+				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
+													 rp + EvalStringRef::kPrefixLength,
+													 rlen - EvalStringRef::kPrefixLength) == 0;
 			}
 			if (cst_ends_space)
 				return false;
@@ -674,19 +677,24 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 				const char *lp = batch.GetStringPtr(lr);
 				return TrimTrailingSpacesLen(lp ? lp : "", lr.len) == 0;
 			}
-			if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
+			if (((lr.prefix_u32_le() ^ r_masked_prefix) & prefix_mask) != 0)
 				return false;
 			if (lr.len == rlen)
 			{
-				if (rlen <= 8)
+				if (rlen <= EvalStringRef::kPrefixLength)
 					return true;
 				const char *lp = batch.GetStringPtr(lr);
-				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
+													 rp + EvalStringRef::kPrefixLength,
+													 rlen - EvalStringRef::kPrefixLength) == 0;
 			}
 			const char *lp = batch.GetStringPtr(lr);
 			if (lp == nullptr)
 				return false;
-			if (rlen > 8 && std::memcmp(lp + 8, rp + 8, rlen - 8) != 0)
+			if (rlen > EvalStringRef::kPrefixLength &&
+				std::memcmp(lp + EvalStringRef::kPrefixLength,
+							rp + EvalStringRef::kPrefixLength,
+							rlen - EvalStringRef::kPrefixLength) != 0)
 				return false;
 			return TrimTrailingSpacesLen(lp + rlen, lr.len - rlen) == 0;
 		};
@@ -771,7 +779,7 @@ StringBytesCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep 
 				return 1;
 			if (llen == 0)
 				return 0;
-			if (((!l_trim && !r_trim) || llen >= 8) && lr.prefix != rr.prefix)
+			if (((!l_trim && !r_trim) || llen >= EvalStringRef::kPrefixLength) && lr.prefix_u32_le() != rr.prefix_u32_le())
 				return 1;
 			return std::memcmp(lp, rp, llen) == 0 ? 0 : 1;
 		}
@@ -1523,24 +1531,27 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 		const EvalStringRef *__restrict refs = col.data;
 		const bool want_eq = (kind == CmpKind::EQ);
 
-		uint64_t prefix_mask = 0;
+		uint32_t prefix_mask = 0;
 		if (rlen > 0)
-			std::memset(&prefix_mask, 0xff, std::min<uint32_t>(rlen, 8u));
-		const uint64_t r_masked_prefix = rr.prefix & prefix_mask;
+			std::memset(&prefix_mask, 0xff, std::min<uint32_t>(rlen, EvalStringRef::kPrefixLength));
+		const uint32_t r_masked_prefix = rr.prefix_u32_le() & prefix_mask;
+		const EvalStringRef inline_target = (!col_trim && rlen <= EvalStringRef::kInlineLength)
+			? EvalStringRef::MakeInline(rp, rlen)
+			: EvalStringRef{};
+		const uint64_t target_w0 = inline_target.word0();
+		const uint64_t target_w1 = inline_target.word1();
 
 		auto check_eq = [&](const EvalStringRef &lr) noexcept -> bool {
 			if (!col_trim)
 			{
-				if (lr.len != rlen)
+				if (rlen <= EvalStringRef::kInlineLength)
+					return lr.word0() == target_w0 && lr.word1() == target_w1;
+				if (lr.len != rlen || lr.prefix_u32_le() != r_masked_prefix)
 					return false;
-				if (rlen == 0)
-					return true;
-				if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
-					return false;
-				if (rlen <= 8)
-					return true;
-				const char *lp = batch.GetStringPtr(lr);
-				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+				const char *lp = lr.tail.ptr;
+				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
+													 rp + EvalStringRef::kPrefixLength,
+													 rlen - EvalStringRef::kPrefixLength) == 0;
 			}
 			if (cst_ends_space)
 				return false;
@@ -1553,19 +1564,24 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 				const char *lp = batch.GetStringPtr(lr);
 				return TrimTrailingSpacesLen(lp ? lp : "", lr.len) == 0;
 			}
-			if (((lr.prefix ^ r_masked_prefix) & prefix_mask) != 0)
+			if (((lr.prefix_u32_le() ^ r_masked_prefix) & prefix_mask) != 0)
 				return false;
 			if (lr.len == rlen)
 			{
-				if (rlen <= 8)
+				if (rlen <= EvalStringRef::kPrefixLength)
 					return true;
 				const char *lp = batch.GetStringPtr(lr);
-				return lp != nullptr && std::memcmp(lp + 8, rp + 8, rlen - 8) == 0;
+				return lp != nullptr && std::memcmp(lp + EvalStringRef::kPrefixLength,
+													 rp + EvalStringRef::kPrefixLength,
+													 rlen - EvalStringRef::kPrefixLength) == 0;
 			}
 			const char *lp = batch.GetStringPtr(lr);
 			if (lp == nullptr)
 				return false;
-			if (rlen > 8 && std::memcmp(lp + 8, rp + 8, rlen - 8) != 0)
+			if (rlen > EvalStringRef::kPrefixLength &&
+				std::memcmp(lp + EvalStringRef::kPrefixLength,
+							rp + EvalStringRef::kPrefixLength,
+							rlen - EvalStringRef::kPrefixLength) != 0)
 				return false;
 			return TrimTrailingSpacesLen(lp + rlen, lr.len - rlen) == 0;
 		};
@@ -1612,7 +1628,7 @@ StringBytesCmpSelectFn(EvalCtx &ctx,
 				return 1;
 			if (llen == 0)
 				return 0;
-			if (((!l_trim && !r_trim) || llen >= 8) && lr.prefix != rr.prefix)
+			if (((!l_trim && !r_trim) || llen >= EvalStringRef::kPrefixLength) && lr.prefix_u32_le() != rr.prefix_u32_le())
 				return 1;
 			return std::memcmp(lp, rp, llen) == 0 ? 0 : 1;
 		}

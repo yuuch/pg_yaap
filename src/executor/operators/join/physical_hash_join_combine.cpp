@@ -331,12 +331,12 @@ CopyStringAwareRowsIntoGlobal(const TupleDataLayout *layout,
 			if (col.kind != TdcColumnKind::STRING_REF)
 				continue;
 
-			VecStringRef ref;
+			TdcStringRef ref;
 			std::memcpy(&ref, src_row + col.offset, sizeof(ref));
-			if (ref.len == 0 || VecStringRefIsInline(ref))
+			if (ref.len == 0 || TdcStringRefIsInline(ref))
 				continue;
 
-			ref.offset += heap_offset;
+			ref.tail.heap.offset += heap_offset;
 			std::memcpy(dst_row + col.offset, &ref, sizeof(ref));
 		}
 	}

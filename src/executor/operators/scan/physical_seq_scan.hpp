@@ -118,7 +118,7 @@ public:
 	 * chunk, and emit a lazy SelectionVector (`out.sel`) instead of two-pass
 	 * deform. */
 	struct SinglePassExtraBinding {
-		uint8_t                  chunk_slot = 0;
+		uint16_t                 chunk_slot = 0;
 		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
 	};
 	uint32_t                               adaptive_eval_rows = 0;

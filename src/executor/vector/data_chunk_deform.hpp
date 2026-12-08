@@ -20,7 +20,7 @@ struct DeformTarget {
 	uint16_t dst_col;
 	yaap::postgres::PgDeformKind decode_kind;
 	uint16_t fixed_byte_len = 0;
-	uint8_t chunk_slot = 0;
+	uint16_t chunk_slot = UINT16_MAX;
 };
 
 struct DeformProgram {
@@ -31,7 +31,7 @@ struct DeformProgram {
 	void reset() { ntargets = 0; last_att_index = -1; }
 
 	void add_target(int att, int dst, yaap::postgres::PgDeformKind k,
-					uint16_t fixed_len = 0, uint8_t chunk_slot = 0)
+					uint16_t fixed_len = 0, uint16_t chunk_slot = UINT16_MAX)
 	{
 		if (ntargets < kMaxDeformTargets)
 			targets[ntargets++] = {att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot};

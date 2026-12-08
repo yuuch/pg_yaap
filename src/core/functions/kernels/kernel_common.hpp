@@ -465,7 +465,7 @@ EmitBoolConstant(EvalBatchArena &arena,
 
 template <typename T>
 inline T *
-EnsureTypedSlot(EvalBatchArena &arena, uint8_t slot)
+EnsureTypedSlot(EvalBatchArena &arena, uint16_t slot)
 {
 	if constexpr (std::is_same_v<T, uint8_t>)
 		return arena.EnsureUInt8Slot(slot);
@@ -485,6 +485,13 @@ EnsureTypedSlot(EvalBatchArena &arena, uint8_t slot)
 		return arena.EnsureDoubleSlot(slot);
 	else
 		return arena.EnsureStringSlot(slot);
+}
+
+template <typename T>
+inline const T *
+ReadInputTypedSlot(EvalBatchArena &arena, uint16_t slot, uint16_t count)
+{
+	return arena.ReadFlatTypedSlot<T>(slot, count);
 }
 
 template <typename T>
@@ -532,7 +539,7 @@ ReadConstantValue(const EvalBatchArena &arena, const StepOperand &op) noexcept
 
 template <typename T>
 inline void
-EmitConstant(EvalBatchArena &arena, uint8_t slot, T val, bool is_null)
+EmitConstant(EvalBatchArena &arena, uint16_t slot, T val, bool is_null)
 {
 	if constexpr (std::is_same_v<T, uint8_t>)
 		arena.SetUInt8Constant(slot, val, is_null);
@@ -582,7 +589,7 @@ ExtractInputView(EvalBatchArena &arena, const StepOperand &op, uint16_t count)
 		return view;
 	}
 	EnsureMaterializedFlat(arena, op);
-	view.data = EnsureTypedSlot<T>(arena, op.slot);
+	view.data = ReadInputTypedSlot<T>(arena, op.slot, count);
 	const EvalValidityMask *v = arena.TryValiditySlot(op.slot);
 	view.has_nulls = ColumnHasNulls(v, count);
 	view.validity = view.has_nulls ? v : nullptr;
@@ -603,89 +610,73 @@ PrepareOutputView(EvalBatchArena &arena, const StepOperand &out)
 inline EvalStringRef
 MakeInlineStringRef(const char *data, uint32_t len) noexcept
 {
-	EvalStringRef ref{};
-	ref.len = len;
-	if (len == 0)
-		return ref;
-	ref.offset = kEvalStringInlineOffset;
-	if (data != nullptr)
-		std::memcpy(&ref.prefix, data, len);
-	return ref;
+	return EvalStringRef::MakeInline(data, len);
 }
 
 /*
- * Batched string writer eliminating per-row virtual StoreStringBytes calls.
- * Lazily reserves contiguous space in EvalBatchArena when the first >8-byte
- * string is written, refreshes ArenaBase() across buffer growths (rebasing
- * self-aliased input slices), and truncates unused tail space on destruction.
+ * Batched per-column string heap writer for DataChunk 2.0.
+ * Inlines strings <= 12 bytes with zero heap traffic, and reserves contiguous
+ * non-relocating slabs directly on the target ColumnVector's StringBufferList
+ * for strings > 12 bytes, committing the exact written byte count on Flush().
  */
 class FlatStringWriter {
 public:
+	FlatStringWriter(EvalBatchArena &arena, uint16_t out_slot) noexcept
+		: arena_(arena), target_col_(&arena.Col(out_slot)) {}
+
 	explicit FlatStringWriter(EvalBatchArena &arena) noexcept
-		: arena_(arena), arena_base_(arena.StringArenaData()) {}
+		: arena_(arena), target_col_(nullptr) {}
 
 	FlatStringWriter(const FlatStringWriter &) = delete;
 	FlatStringWriter &operator=(const FlatStringWriter &) = delete;
 
 	~FlatStringWriter() { Flush(); }
 
-	const char *ArenaBase() const noexcept { return arena_base_; }
+	const char *ArenaBase() const noexcept { return nullptr; }
 
 	void Flush() noexcept
 	{
-		if (!reserved_)
-			return;
-		arena_.TruncateStringArena(cur_offset_);
-		reserved_ = false;
-		write_ptr_ = nullptr;
-		remaining_ = 0;
-		arena_base_ = arena_.StringArenaData();
+		if (target_col_ != nullptr && reserved_)
+		{
+			target_col_->CommitStringHeap(written_in_reservation_);
+			reserved_ = false;
+			write_ptr_ = nullptr;
+			remaining_ = 0;
+			written_in_reservation_ = 0;
+		}
 	}
 
 	EvalStringRef Store(const char *data, uint32_t len)
 	{
 		if (len == 0)
-			return EvalStringRef{0, 0, 0};
-		if (len <= 8)
-			return MakeInlineStringRef(data, len);
+			return EvalStringRef::MakeEmpty();
+		if (len <= EvalStringRef::kInlineLength)
+			return EvalStringRef::MakeInline(data, len);
+		if (YAAP_UNLIKELY(target_col_ == nullptr))
+			return arena_.StoreStringBytes(data, len);
 		if (YAAP_UNLIKELY(!reserved_ || len > remaining_))
 		{
-			const char *old_base = arena_.StringArenaData();
-			const uintptr_t old_base_addr = reinterpret_cast<uintptr_t>(old_base);
-			const uintptr_t data_addr = reinterpret_cast<uintptr_t>(data);
-			if (reserved_)
-				arena_.TruncateStringArena(cur_offset_);
-			uint32_t new_off = 0;
-			uint32_t new_avail = 0;
-			write_ptr_ = arena_.ReserveStringArena(std::max<uint32_t>(len, 4096u), new_off, new_avail);
-			cur_offset_ = new_off;
-			remaining_ = new_avail;
+			Flush();
+			uint32_t avail = 0;
+			write_ptr_ = target_col_->ReserveStringHeap(std::max<uint32_t>(len, 4096u), avail);
+			remaining_ = avail;
+			written_in_reservation_ = 0;
 			reserved_ = true;
-			arena_base_ = arena_.StringArenaData();
-			if (old_base != nullptr &&
-				data_addr >= old_base_addr &&
-				(data_addr - old_base_addr) < static_cast<uintptr_t>(new_off))
-			{
-				data = arena_base_ + (data_addr - old_base_addr);
-			}
 		}
-		std::memcpy(write_ptr_, data, len);
-		EvalStringRef ref{};
-		ref.len = len;
-		ref.offset = cur_offset_;
-		std::memcpy(&ref.prefix, data, 8);
-		cur_offset_ += len;
+		char *dst = write_ptr_;
+		std::memcpy(dst, data, len);
 		write_ptr_ += len;
 		remaining_ -= len;
-		return ref;
+		written_in_reservation_ += len;
+		return EvalStringRef::MakeExternal(dst, len);
 	}
 
 private:
 	EvalBatchArena &arena_;
-	const char     *arena_base_ = nullptr;
+	ColumnVector   *target_col_ = nullptr;
 	char           *write_ptr_ = nullptr;
-	uint32_t        cur_offset_ = 0;
 	uint32_t        remaining_ = 0;
+	uint32_t        written_in_reservation_ = 0;
 	bool            reserved_ = false;
 };
 

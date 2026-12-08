@@ -238,9 +238,9 @@ EncodeColumnFromRow(const ColumnSchema &col,
 		}
 		case PhysicalType::STRING:
 		{
-			VecStringRef ref{};
+			TdcStringRef ref{};
 			std::memcpy(&ref, row_ptr + offset, sizeof(ref));
-			const char *ptr = VecStringRefDataPtr(ref,
+			const char *ptr = TdcStringRefDataPtr(ref,
 				tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 			return PgEdgeCodec::EncodeStringSlotDatum(spec, ptr, ref.len);
 		}

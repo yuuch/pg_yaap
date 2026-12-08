@@ -18,7 +18,6 @@ static constexpr int DEFAULT_NUMERIC_SCALE = ::yaap::core::kDefaultNumericScale;
 using ::yaap::core::kDataChunkInlineSlots;
 using ::yaap::core::kDataChunkMaxSlots;
 using ::yaap::core::kMaxDataChunkStringBytes;
-using ::yaap::core::kVecStringInlineOffset;
 using ::yaap::core::kVectorSimdAlignment;
 
 using ::yaap::core::CountDecimalDigitsInt64;
@@ -43,22 +42,30 @@ using ::yaap::core::bitmask_util::UnpackMask8ToBytes;
 
 } // namespace detail
 
+using ::yaap::core::BufferPtr;
+using ::yaap::core::ColumnVector;
 using ::yaap::core::ColumnVectorView;
+using ::yaap::core::IsUninitializedTdcStringAgg;
 using ::yaap::core::SelectionVector;
+using ::yaap::core::StringBufferList;
+using ::yaap::core::TdcStringRef;
+using ::yaap::core::TdcStringRefDataPtr;
+using ::yaap::core::TdcStringRefHeapBytes;
+using ::yaap::core::TdcStringRefIsInline;
+using ::yaap::core::UnifiedVectorView;
 using ::yaap::core::VecConstantSlot;
-using ::yaap::core::VecDictionaryDesc;
 using ::yaap::core::VecEncodingKind;
 using ::yaap::core::VecStringRef;
 using ::yaap::core::VecStringRefDataPtr;
 using ::yaap::core::VecStringRefIsInline;
+using ::yaap::core::VectorBufferPool;
+using ::yaap::core::VectorBufferPoolPtr;
+using ::yaap::core::YaapStringView;
 
 using PgByteArena = ::yaap::core::ChunkByteArena;
 
 template <uint16_t Capacity = DEFAULT_CHUNK_SIZE>
 using ValidityMask = ::yaap::core::ValidityMask<Capacity>;
-
-template <typename T, uint16_t Capacity = DEFAULT_CHUNK_SIZE>
-using DataChunkColumnBank = ::yaap::core::DataChunkColumnBank<T, Capacity>;
 
 } // namespace pg_yaap
 

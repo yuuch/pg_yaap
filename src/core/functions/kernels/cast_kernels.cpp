@@ -1116,7 +1116,7 @@ CastIntToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
 	const int64_t ic = (in_const && !ic_null) ? ReadLogicalSignedInt(arena, in_op, 0) : 0;
 	EvalStringRef *out_ptr = arena.EnsureStringSlot(step.out.slot);
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	const PhysicalType in_bank = in_op.BankType();
 	const uint8_t *ip8 = (!in_const && in_bank == PhysicalType::INT8) ? arena.EnsureUInt8Slot(in_op.slot) : nullptr;
@@ -1178,7 +1178,7 @@ CastDecToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool in_has = !in_const && ColumnHasNulls(in_v, batch.physical_count);
 	const bool ic_null = in_const && arena.ConstantIsNull(in_op.slot);
 	EvalStringRef *out_ptr = arena.EnsureStringSlot(step.out.slot);
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (ic_null || (in_has && in_v->row_is_null(row)))
@@ -1245,7 +1245,7 @@ CastFloatToStrFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 		const EvalValidityMask *in_v = in.validity;
 		EvalStringRef *op_ptr = out.data;
 		EvalValidityMask *ov = out.validity;
-		FlatStringWriter writer(arena);
+		FlatStringWriter writer(arena, step.out.slot);
 
 		batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 			if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
@@ -1903,7 +1903,7 @@ CastBpcharTrimFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const EvalValidityMask *in_v = in.validity;
 	EvalStringRef *op_ptr = out.data;
 	EvalValidityMask *ov = out.validity;
-	FlatStringWriter writer(arena);
+	FlatStringWriter writer(arena, step.out.slot);
 
 	batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 		if (in.is_const_null || (in.has_nulls && in_v->row_is_null(row)))
@@ -2072,9 +2072,9 @@ CastReinterpretFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step
 		default:
 		{
 			EvalStringRef *op_str = arena.EnsureStringSlot(step.out.slot);
-			const EvalStringRef *ip_str = !in_const ? arena.EnsureStringSlot(in_op.slot) : nullptr;
+			const EvalStringRef *ip_str = !in_const ? arena.ReadFlatTypedSlot<EvalStringRef>(in_op.slot, batch.physical_count) : nullptr;
 			const EvalStringRef ic_str = (in_const && !ic_null) ? arena.ConstantString(in_op.slot) : EvalStringRef{};
-			FlatStringWriter writer(arena);
+			FlatStringWriter writer(arena, step.out.slot);
 			batch.ForEachActiveRow(ctx, [&](uint16_t row) {
 				if (ic_null || (in_has && in_v->row_is_null(row)))
 				{
