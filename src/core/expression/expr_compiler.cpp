@@ -490,11 +490,13 @@ public:
 	ExprCompiler(ExprProgram &program,
 				 uint8_t &next_output_slot,
 				 const std::vector<ExprInputColumn> &inputs,
-				 const std::vector<MaterializedExprSlot> *cache)
+				 const std::vector<MaterializedExprSlot> *cache,
+				 const RuntimeValueResolver *runtime_resolver = nullptr)
 		: program_(program),
 		  next_output_slot_(next_output_slot),
 		  inputs_(inputs),
-		  cache_(cache)
+		  cache_(cache),
+		  runtime_resolver_(runtime_resolver)
 	{}
 
 	bool CompileRoot(const Expression *expr,
@@ -2657,6 +2659,7 @@ private:
 	uint8_t &next_output_slot_;
 	const std::vector<ExprInputColumn> &inputs_;
 	const std::vector<MaterializedExprSlot> *cache_;
+	const RuntimeValueResolver *runtime_resolver_ = nullptr;
 	uint64_t free_scratch_mask_ = ~uint64_t{0};
 	uint64_t pinned_cse_mask_ = 0;
 	uint32_t mask_branch_depth_ = 0;
@@ -2667,15 +2670,13 @@ private:
 	bool CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out);
 };
 
-thread_local RuntimeValueResolver g_runtime_value_resolver{};
-
 bool
 ExprCompiler::CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out)
 {
-	if (!g_runtime_value_resolver)
+	if (runtime_resolver_ == nullptr || !(*runtime_resolver_))
 		return false;
 	Value val;
-	if (!g_runtime_value_resolver(*expr, val))
+	if (!(*runtime_resolver_)(*expr, val))
 		return false;
 	BoundConstantExpression resolved(std::move(val));
 	if (expr->return_type.IsValid())
@@ -2702,25 +2703,6 @@ CollectFlattenedAndConjuncts(const Expression *expr, std::vector<const Expressio
 }
 
 }  // namespace
-
-ScopedRuntimeValueResolver::ScopedRuntimeValueResolver(RuntimeValueResolver resolver) noexcept
-	: prev_(std::move(g_runtime_value_resolver))
-{
-	g_runtime_value_resolver = std::move(resolver);
-}
-
-ScopedRuntimeValueResolver::~ScopedRuntimeValueResolver() noexcept
-{
-	g_runtime_value_resolver = std::move(prev_);
-}
-
-bool
-TryResolveRuntimeValue(const Expression &expr, Value &out_val)
-{
-	if (!g_runtime_value_resolver)
-		return false;
-	return g_runtime_value_resolver(expr, out_val);
-}
 
 LogicalType
 NormalizeConstantType(const BoundConstantExpression *c) noexcept
@@ -2880,16 +2862,18 @@ CompileExpr(const Expression *expr,
 			const std::vector<ExprInputColumn> &inputs,
 			const std::vector<MaterializedExprSlot> *cache,
 			ExprCompileResult &out,
-			bool force_new_output_slot)
+			bool force_new_output_slot,
+			const RuntimeValueResolver *runtime_resolver)
 {
-	ExprCompiler compiler(program, next_output_slot, inputs, cache);
+	ExprCompiler compiler(program, next_output_slot, inputs, cache, runtime_resolver);
 	return compiler.CompileRoot(expr, force_new_output_slot, out, false);
 }
 
 bool
 CompileFilterProgram(const std::vector<Expression *> &filters,
 					 const std::vector<ExprInputColumn> &inputs,
-					 ExprProgram &out_program)
+					 ExprProgram &out_program,
+					 const RuntimeValueResolver *runtime_resolver)
 {
 	out_program = ExprProgram{};
 	std::vector<const Expression *> conjuncts;
@@ -2903,7 +2887,7 @@ CompileFilterProgram(const std::vector<Expression *> &filters,
 		return true;
 
 	uint8_t next_output_slot = 0;
-	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr);
+	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver);
 	for (size_t i = 0; i < conjuncts.size();)
 	{
 		ExprCompileResult res{};

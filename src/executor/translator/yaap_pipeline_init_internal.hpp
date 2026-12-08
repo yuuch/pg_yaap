@@ -205,6 +205,7 @@ struct LoweringContext {
 	DelimScopeEntry *delim_head = nullptr;
 	CteScopeEntry *cte_head = nullptr;
 	const std::map<size_t, ExternalCteSpool> *external_ctes = nullptr;
+	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 };
 
 struct ScopedDelimScope {
@@ -459,10 +460,15 @@ bool
 TryParseLimitExpression(const Expression *expr, uint64_t &out);
 
 bool
-TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count);
+TryParseLimitCountSpec(const Expression *expr,
+					   bool &out_has_limit,
+					   uint64_t &out_count,
+					   const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
-TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset);
+TryParseLimitOffsetSpec(const Expression *expr,
+						uint64_t &out_offset,
+						const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys);
@@ -502,14 +508,16 @@ CompileOptimizerExpr(const Expression *expr,
 					 const std::vector<ColumnSchema> &schema,
 					 const std::vector<MaterializedOptExpr> *cache,
 					 ExprCompileResult &out,
-					 bool force_new_output_slot = false);
+					 bool force_new_output_slot = false,
+					 const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
 CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 							  const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 							  const std::vector<ColumnRef> &cols,
 							  const std::vector<ColumnSchema> &schema,
-							  yaap::core::ExprProgram &out_program);
+							  yaap::core::ExprProgram &out_program,
+							  const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 uint8_t
 NextFreeSlot(const std::vector<ColumnSchema> &schema);
@@ -523,7 +531,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   yaap::core::ExprProgram &expr_program,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
-						   ClassifiedOptimizerAgg &out);
+						   ClassifiedOptimizerAgg &out,
+						   const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
 BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
@@ -545,21 +554,24 @@ bool
 ApplyCompiledFilters(OptimizerNodeTranslation node,
 					 const std::vector<Expression *> &filters,
 					 PgYaapQueryState *state,
-					 OptimizerNodeTranslation &out);
+					 OptimizerNodeTranslation &out,
+					 const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
 ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  const PhysicalHashAggregate &source_agg,
 						  const std::vector<Expression *> &filters,
 						  PgYaapQueryState *state,
-						  OptimizerNodeTranslation &out);
+						  OptimizerNodeTranslation &out,
+						  const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
 ApplyPipelineFilters(OptimizerNodeTranslation node,
 					const PhysicalOperator *source_op,
 					const std::vector<Expression *> &filters,
 					PgYaapQueryState *state,
-					OptimizerNodeTranslation &out);
+					OptimizerNodeTranslation &out,
+					const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 bool
 CollectJoinKeys(const Expression *expr,

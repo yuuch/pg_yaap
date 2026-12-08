@@ -19,15 +19,7 @@ extern "C" {
 #include "utils/numeric.h"
 #include "utils/snapmgr.h"
 #include "varatt.h"
-
-extern int  pg_yaap_parallel_max_workers;
-extern int  pg_yaap_jit_mode;
-extern bool pg_yaap_trace_hooks;
-extern bool pg_yaap_trace_execution_path;
-
-extern Datum int8_numeric(PG_FUNCTION_ARGS);
-extern Datum numeric_mul(PG_FUNCTION_ARGS);
-extern Datum numeric_int8(PG_FUNCTION_ARGS);
+#include "postgres/compat/pg_yaap_guc.h"
 }
 
 #include <algorithm>
@@ -170,7 +162,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 	}
 	else if (mode == YAAP_JIT_OFF)
 	{
-		reason = "disabled by yaap.jit = 'off'";
+		reason = "disabled by pg_yaap.jit = 'off'";
 	}
 	else
 	{
@@ -187,7 +179,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 		if (mode == YAAP_JIT_REQUIRED)
 		{
 			ereport(ERROR,
-					(errmsg("pg_yaap: yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
+					(errmsg("pg_yaap: pg_yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
 							role_name,
 							ctx.worker_index,
 							detail)));

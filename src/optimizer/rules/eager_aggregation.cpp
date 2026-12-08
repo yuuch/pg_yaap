@@ -2,7 +2,7 @@
 
 #include "functions/aggregate_function.hpp"
 #include "functions/function_registry.hpp"
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -430,7 +430,7 @@ std::unique_ptr<LogicalOperator> EagerAggregation::Optimize(std::unique_ptr<Logi
         return nullptr;
     }
     size_t next_table_index = FindMaxTableIndexInPlan(plan.get()) + 100;
-    RelationStatisticsHelper stats_helper;
+    RelationStatisticsHelper stats_helper(stats_provider_);
     return RewritePlan(std::move(plan), next_table_index, stats_helper);
 }
 

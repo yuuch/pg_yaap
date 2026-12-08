@@ -177,8 +177,7 @@ TryParseLimitUInt64Text(const std::string &text, uint64_t &out) noexcept
 bool
 IsLimitCoercionFunctionName(const std::string &name) noexcept
 {
-	return name == "int8" || name == "int4" || name == "int2" ||
-		   name == "numeric" || name == "float8" || name == "float4";
+	return yaap::core::IsNumericCoercionCastName(name);
 }
 
 bool

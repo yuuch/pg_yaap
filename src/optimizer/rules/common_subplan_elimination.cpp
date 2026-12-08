@@ -1,7 +1,7 @@
 #include "optimizer_core.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -445,62 +445,8 @@ void EnsureProjectedColumn(LogicalGet& get, ProjectionIndex col_idx) {
     get.projected_columns.push_back(col_idx);
 }
 
-bool IsTransparentCast(const std::string& fn) {
-    return fn == "text" || fn == "varchar" || fn == "bpchar" || fn == "char" ||
-           fn == "int8" || fn == "int4" || fn == "int2" || fn == "numeric" ||
-           fn == "float8" || fn == "float4";
-}
-
-bool IsTransparentCastKernelNode(const core::BoundFunction& bf,
-                                 const core::LogicalType& src,
-                                 const core::LogicalType& dst) {
-    const auto kid = bf.native_kernel_id;
-    switch (kid) {
-        case yaap::core::NativeKernelId::kCastReinterpret:
-        case yaap::core::NativeKernelId::kCastBpcharTrim:
-        case yaap::core::NativeKernelId::kChar1ByteToStr:
-        case yaap::core::NativeKernelId::kCastIntToDec:
-        case yaap::core::NativeKernelId::kCastDecToDec:
-        case yaap::core::NativeKernelId::kCastIntToFloat:
-        case yaap::core::NativeKernelId::kCastFloatToFloat:
-        case yaap::core::NativeKernelId::kCastDecToFloat:
-            return true;
-        case yaap::core::NativeKernelId::kCastIntToInt: {
-            if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
-                dst.id == yaap::core::LogicalTypeId::BOOLEAN) {
-                return false;
-            }
-            const uint16_t sw = yaap::core::PhysicalTypeByteWidth(src.physical_type);
-            const uint16_t dw = yaap::core::PhysicalTypeByteWidth(dst.physical_type);
-            return src.id == dst.id ||
-                   (src.IsSignedIntegral() && dst.IsSignedIntegral() && dw >= sw) ||
-                   (src.id == yaap::core::LogicalTypeId::UINTEGER && dst.IsSignedIntegral() && dw > 4);
-        }
-        default:
-            return false;
-    }
-}
-
 const Expression* UnwrapCast(const Expression* expr) {
-    while (expr != nullptr) {
-        if (expr->type == ExpressionType::BOUND_CAST) {
-            const auto* cast = static_cast<const BoundCastExpression*>(expr);
-            if (cast->child && IsTransparentCastKernelNode(cast->bound_fn, cast->child->return_type, cast->return_type)) {
-                expr = cast->child.get();
-                continue;
-            }
-            break;
-        }
-        if (expr->type == ExpressionType::BOUND_FUNCTION) {
-            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
-            if (fn->children.size() == 1 && fn->children[0] && IsTransparentCast(fn->function_name)) {
-                expr = fn->children[0].get();
-                continue;
-            }
-        }
-        break;
-    }
-    return expr;
+    return core::UnwrapTransparentCastExpr(expr);
 }
 
 bool ExtractSimpleEquality(const Expression* expr,

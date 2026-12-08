@@ -60,4 +60,4 @@ The `EXPLAIN` plan indicates whether the YAAP optimizer was selected. The execut
 | `pg_yaap.leader_participation` | `off` | Allow the leader to participate in execution |
 | `pg_yaap.memory_limit` | `256MB` | Shared operator payload budget; not a whole-query or process RSS limit |
 
-See the [configuration reference](configuration.md) for the full list and details. LLVM tuple-deformation JIT is optional: with the default `yaap.jit = auto`, unavailable JIT uses the generic deformer; `yaap.jit = required` instead raises an error when JIT is unavailable.
+See the [configuration reference](configuration.md) for the full list and details. LLVM tuple-deformation JIT is optional: with the default `pg_yaap.jit = auto`, unavailable JIT uses the generic deformer; `pg_yaap.jit = required` instead raises an error when JIT is unavailable.

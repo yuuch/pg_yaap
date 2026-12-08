@@ -2,14 +2,15 @@
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
 #include "translator/translator_internal.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 
 #include <limits>
 
 extern "C" {
 #include "utils/elog.h"
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap {
 namespace pipeline {

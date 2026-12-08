@@ -9,12 +9,9 @@ extern "C" {
 #include "miscadmin.h"
 #include "storage/ipc.h"
 #include "utils/elog.h"
-
-extern int pg_yaap_parallel_max_workers;
-extern bool pg_yaap_trace_execution_path;
-extern bool pg_yaap_trace_hooks;
-extern bool pg_yaap_hash_join_partition_probe;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +19,7 @@ extern bool pg_yaap_hash_join_partition_probe;
 #include <cstring>
 #include <string_view>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

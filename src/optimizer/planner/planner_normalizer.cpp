@@ -21,7 +21,7 @@ void PlannerNormalizer::RunPass(PlannerPass pass, std::unique_ptr<LogicalOperato
 
     switch (pass) {
         case PlannerPass::DECORRELATE_DEPENDENT_JOIN: {
-            DecorrelateDependentJoin decorrelate_dependent_join;
+            DecorrelateDependentJoin decorrelate_dependent_join(stats_provider_);
             plan = decorrelate_dependent_join.Optimize(std::move(plan), &changed);
             return;
         }

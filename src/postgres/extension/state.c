@@ -10,7 +10,7 @@
 
 struct dsm_segment;
 
-extern bool pg_yaap_trace_hooks;
+#include "postgres/compat/pg_yaap_guc.h"
 
 static bool
 pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
@@ -26,18 +26,7 @@ pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
 	return true;
 }
 
-/* Layout MUST match query_state.hpp PgYaapQueryState (C++ mirror). */
-struct PgYaapQueryState
-{
-	MemoryContext context;
-	void *parallel_plan;
-	void *parallel_scheduler;
-	struct dsm_segment *runtime_dsm;
-	dsa_area *runtime_dsa;
-	bool executed;
-	bool requires_leader_only;
-	char *explain_analyze_stats;
-};
+#include "common/query_state.h"
 
 typedef struct StateEntry
 {

@@ -1,6 +1,6 @@
 #include "optimizer_core.hpp"
 
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 #include "join_order_plan_node.hpp"
 
 #include "optimizer/logical_operator.hpp"
@@ -34,12 +34,12 @@ bool IsReorderableJoinNode(LogicalOperator* op) {
             (IsSemiOrAntiJoinType(join->join_type) && !join->conditions.empty()));
 }
 
-void RecomputeBinaryOperatorCardinality(LogicalOperator* plan) {
+void RecomputeBinaryOperatorCardinality(LogicalOperator* plan, const StatsProvider* stats_provider) {
     if (!plan || plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
         return;
     }
 
-    RelationStatisticsHelper statistics_helper;
+    RelationStatisticsHelper statistics_helper(stats_provider);
     auto left_stats = statistics_helper.Extract(*plan->children[0]);
     auto right_stats = statistics_helper.Extract(*plan->children[1]);
 
@@ -178,7 +178,7 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
         if (plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
             std::set<size_t> output_tables;
             CollectOutputTables(plan.get(), output_tables);
-            RelationStatisticsHelper statistics_helper;
+            RelationStatisticsHelper statistics_helper(stats_provider_);
             auto relation_stats = statistics_helper.Extract(*plan);
             relations.push_back({std::move(plan), std::move(output_tables), 0, std::move(relation_stats)});
             relations.back().estimated_cardinality = relations.back().plan->estimated_cardinality;
@@ -207,10 +207,10 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
                 return;
             }
         }
-        RecomputeBinaryOperatorCardinality(plan.get());
+        RecomputeBinaryOperatorCardinality(plan.get(), stats_provider_);
         std::set<size_t> output_tables;
         CollectOutputTables(plan.get(), output_tables);
-        RelationStatisticsHelper statistics_helper;
+        RelationStatisticsHelper statistics_helper(stats_provider_);
         auto relation_stats = statistics_helper.Extract(*plan);
         relations.push_back({std::move(plan), std::move(output_tables), 0, std::move(relation_stats)});
         relations.back().estimated_cardinality = relations.back().plan->estimated_cardinality;
@@ -223,7 +223,7 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 		if (!plan->children[0]) {
 			return;
 		}
-		RelationStatisticsHelper statistics_helper;
+		RelationStatisticsHelper statistics_helper(stats_provider_);
 		auto wrapper_stats = statistics_helper.Extract(*plan);
 		plan->estimated_cardinality = wrapper_stats.cardinality;
 		plan->children[0]->estimated_cardinality = statistics_helper.Extract(*plan->children[0]).cardinality;
@@ -242,7 +242,7 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
     }
     std::set<size_t> output_tables;
     CollectOutputTables(plan.get(), output_tables);
-    RelationStatisticsHelper statistics_helper;
+    RelationStatisticsHelper statistics_helper(stats_provider_);
     auto relation_stats = statistics_helper.Extract(*plan);
     relations.push_back({std::move(plan), std::move(output_tables), 0, std::move(relation_stats)});
     relations.back().estimated_cardinality = relations.back().plan->estimated_cardinality;
@@ -363,7 +363,7 @@ RelationStats JoinOrderOptimizer::GetDPStats(
 
     auto left_stats = GetDPStats(node.left_set.mask, plans, relations);
     auto right_stats = GetDPStats(node.right_set.mask, plans, relations);
-    RelationStatisticsHelper statistics_helper;
+    RelationStatisticsHelper statistics_helper(stats_provider_);
     return statistics_helper.CombineReorderableStats(left_stats, right_stats, node.cardinality);
 }
 

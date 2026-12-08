@@ -3,14 +3,14 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
-
-extern int pg_yaap_parallel_max_workers;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <array>
 #include <cstring>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "row_store/tuple_data_ops.hpp"

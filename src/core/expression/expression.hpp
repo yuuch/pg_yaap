@@ -402,4 +402,191 @@ std::unique_ptr<BoundFunctionExpression> MakeBoundBinaryArith(const std::string 
 															  std::unique_ptr<Expression> lhs,
 															  std::unique_ptr<Expression> rhs);
 
+namespace core {
+
+/*
+ * Canonical cast-classification and unwrapping helpers shared across core,
+ * optimizer, translator, and PostgreSQL binding layers.
+ */
+inline bool
+IsNumericCoercionCastName(const std::string &function_name) noexcept
+{
+	return function_name == "int8" ||
+		   function_name == "int4" ||
+		   function_name == "int2" ||
+		   function_name == "numeric" ||
+		   function_name == "float8" ||
+		   function_name == "float4";
+}
+
+inline bool
+IsStringCastFunctionName(const std::string &function_name) noexcept
+{
+	return function_name == "text" ||
+		   function_name == "varchar" ||
+		   function_name == "bpchar";
+}
+
+inline bool
+IsTransparentCastFunctionName(const std::string &function_name) noexcept
+{
+	return IsStringCastFunctionName(function_name) ||
+		   function_name == "char" ||
+		   IsNumericCoercionCastName(function_name);
+}
+
+inline bool
+IsStatsCastFunctionName(const std::string &function_name) noexcept
+{
+	return function_name == "timestamp" ||
+		   function_name == "date" ||
+		   function_name == "numeric" ||
+		   function_name == "int8" ||
+		   function_name == "int4" ||
+		   function_name == "int2" ||
+		   IsStringCastFunctionName(function_name);
+}
+
+/* Determine whether casting `child_expr` to `expr->return_type` preserves value semantics transparently. */
+inline bool
+IsTransparentCastSpec(const yaap::Expression *expr,
+					  const yaap::Expression *child_expr,
+					  NativeKernelId kid,
+					  bool allow_name_passthrough) noexcept
+{
+	if (expr == nullptr || child_expr == nullptr)
+		return false;
+	const auto &src = child_expr->return_type;
+	const auto &dst = expr->return_type;
+	/* PG "char" (TINYINT) casts (i4tochar, chartoi4, text_char, char_text)
+	 * change signedness or octal-escape representation and are never transparent
+	 * across different LogicalTypeIds. */
+	if ((src.id == LogicalTypeId::TINYINT ||
+		 dst.id == LogicalTypeId::TINYINT) &&
+		src.id != dst.id)
+		return false;
+	if (allow_name_passthrough)
+		return true;
+	switch (kid)
+	{
+		case NativeKernelId::kCastReinterpret:
+		case NativeKernelId::kCastBpcharTrim:
+		case NativeKernelId::kChar1ByteToStr:
+		case NativeKernelId::kCastIntToDec:
+		case NativeKernelId::kCastDecToDec:
+		case NativeKernelId::kCastIntToFloat:
+		case NativeKernelId::kCastFloatToFloat:
+		case NativeKernelId::kCastDecToFloat:
+			return true;
+		case NativeKernelId::kCastIntToInt:
+		{
+			if (src.id == LogicalTypeId::BOOLEAN ||
+				dst.id == LogicalTypeId::BOOLEAN)
+				return false;
+			const uint16_t sw = PhysicalTypeByteWidth(src.physical_type);
+			const uint16_t dw = PhysicalTypeByteWidth(dst.physical_type);
+			return src.id == dst.id ||
+				   (src.IsSignedIntegral() && dst.IsSignedIntegral() && dw >= sw) ||
+				   (src.id == LogicalTypeId::UINTEGER && dst.IsSignedIntegral() && dw > 4);
+		}
+		default:
+			return false;
+	}
+}
+
+/* Return true if `func` is a single-argument transparent cast function node. */
+inline bool
+IsTransparentCastExprNode(const yaap::BoundFunctionExpression *func) noexcept
+{
+	if (func == nullptr || func->children.size() != 1 || func->children[0] == nullptr)
+		return false;
+	const bool by_name = IsTransparentCastFunctionName(func->function_name);
+	if (!by_name && func->function_name != "cast")
+		return false;
+	return IsTransparentCastSpec(func, func->children[0].get(), func->bound_fn.native_kernel_id, by_name);
+}
+
+/* Return true if `cast` is a transparent BOUND_CAST expression node. */
+inline bool
+IsTransparentCastExprNode(const yaap::BoundCastExpression *cast) noexcept
+{
+	if (cast == nullptr || cast->child == nullptr)
+		return false;
+	if (!cast->bound_fn.IsValid())
+	{
+		const auto &src = cast->child->return_type;
+		const auto &dst = cast->return_type;
+		return src.IsValid() && dst.IsValid() && src.id == dst.id;
+	}
+	return IsTransparentCastSpec(cast, cast->child.get(), cast->bound_fn.native_kernel_id, false);
+}
+
+/* Strip leading transparent casts around an expression and return the inner expression. */
+inline const yaap::Expression *
+UnwrapTransparentCastExpr(const yaap::Expression *expr) noexcept
+{
+	while (expr != nullptr)
+	{
+		if (expr->type == yaap::ExpressionType::BOUND_CAST)
+		{
+			const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
+			if (!IsTransparentCastExprNode(cast))
+				return expr;
+			expr = cast->child.get();
+			continue;
+		}
+		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+		{
+			const auto *func = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			if (!IsTransparentCastExprNode(func))
+				return expr;
+			expr = func->children[0].get();
+			continue;
+		}
+		return expr;
+	}
+	return nullptr;
+}
+
+/* Return the underlying BoundColumnRefExpression if `expr` unwraps to a column ref, else nullptr. */
+inline const yaap::BoundColumnRefExpression *
+UnwrapTransparentCastColumn(const yaap::Expression *expr) noexcept
+{
+	const auto *unwrapped = UnwrapTransparentCastExpr(expr);
+	if (unwrapped != nullptr && unwrapped->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+		return static_cast<const yaap::BoundColumnRefExpression *>(unwrapped);
+	return nullptr;
+}
+
+/* Strip leading casts used by statistics / join-order equality extraction. */
+inline yaap::Expression *
+UnwrapStatsCastExpression(yaap::Expression *expr) noexcept
+{
+	while (expr != nullptr)
+	{
+		if (expr->type == yaap::ExpressionType::BOUND_CAST)
+		{
+			auto *cast = static_cast<yaap::BoundCastExpression *>(expr);
+			if (cast->child == nullptr)
+				break;
+			expr = cast->child.get();
+			continue;
+		}
+		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+		{
+			auto *func = static_cast<yaap::BoundFunctionExpression *>(expr);
+			if (func->children.size() == 1 && func->children[0] != nullptr &&
+				IsStatsCastFunctionName(func->function_name))
+			{
+				expr = func->children[0].get();
+				continue;
+			}
+		}
+		break;
+	}
+	return expr;
+}
+
+}  // namespace core
+
 }  // namespace yaap

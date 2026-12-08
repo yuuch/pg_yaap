@@ -369,6 +369,22 @@ DecimalFitsBank128(NumericWideInt value) noexcept
 namespace decimal_special {
 void Attach(uint32_t *shared_flag) noexcept;
 void Detach() noexcept;
+
+/* RAII guard that attaches to a query's shared flag and restores/detaches on
+ * scope exit (nesting-safe).  Note: PostgreSQL PG_RE_THROW() longjmps over
+ * C++ destructors, so PG_CATCH blocks must still call Detach() explicitly. */
+class ScopedAttach {
+public:
+	explicit ScopedAttach(uint32_t *shared_flag) noexcept;
+	~ScopedAttach() noexcept;
+	ScopedAttach(const ScopedAttach &) = delete;
+	ScopedAttach &operator=(const ScopedAttach &) = delete;
+
+private:
+	uint32_t *prev_shared_flag_ = nullptr;
+	uint32_t prev_thread_flag_ = 0;
+};
+
 /* A special value was produced: sticky for the rest of the query. */
 void Note() noexcept;
 bool Seen() noexcept;

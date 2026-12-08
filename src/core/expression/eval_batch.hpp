@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../vector/data_chunk.hpp"
+#include "vector/data_chunk.hpp"
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
 #include "util/validity_mask.hpp"

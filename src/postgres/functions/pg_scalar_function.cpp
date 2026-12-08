@@ -8,9 +8,10 @@ extern "C" {
 #include "nodes/primnodes.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
-
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_chunk_allocator.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/functions/pg_scalar_function.hpp"
@@ -975,6 +976,7 @@ extern "C" void
 pg_yaap_init_host_adapter(void)
 {
 	static const yaap::postgres::PgHostRuntimeBridge bridge;
+	yaap::postgres::RegisterPgChunkAllocator();
 	yaap::core::RegisterHostRuntimeBridge(&bridge);
 	yaap::postgres::RegisterPgStatsProvider();
 	yaap::SetOptimizerTraceLogger(

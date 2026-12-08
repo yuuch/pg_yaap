@@ -12,9 +12,9 @@ extern "C" {
 #include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
 #include "varatt.h"
-
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap
 {

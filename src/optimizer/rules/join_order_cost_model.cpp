@@ -129,7 +129,7 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
                                                const std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>>& plans,
                                                const std::vector<JoinOrderJoinRelation>& relations,
                                                const std::vector<const JoinOrderNeighborInfo*>& connections) const {
-	RelationStatisticsHelper statistics_helper;
+	RelationStatisticsHelper statistics_helper(optimizer_.stats_provider());
 	auto left_stats = optimizer_.GetDPStats(left, plans, relations);
 	auto right_stats = optimizer_.GetDPStats(right, plans, relations);
 	if (left_stats.cardinality == 0 || right_stats.cardinality == 0) {
@@ -318,7 +318,7 @@ RelationStats JoinOrderCostModel::CombineStats(uint64_t left,
                                                const std::vector<const JoinOrderNeighborInfo*>& connections) const {
     auto left_stats = optimizer_.GetDPStats(left, plans, relations);
     auto right_stats = optimizer_.GetDPStats(right, plans, relations);
-    RelationStatisticsHelper statistics_helper;
+    RelationStatisticsHelper statistics_helper(optimizer_.stats_provider());
     auto stats = statistics_helper.CombineReorderableStats(left_stats, right_stats, join_cardinality);
     std::set<const JoinOrderFilterInfo*> seen_filters;
     for (const auto* connection : connections) {

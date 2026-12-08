@@ -126,7 +126,7 @@
 | **`shared_preload_libraries`** | `'pg_yaap'` *(排他)* | `'pg_duckdb'` *(排他)* |
 | **执行线程 / Workers** | `pg_yaap.parallel_max_workers = 56`<br>`pg_yaap.leader_participation = on` | `duckdb.threads = 64`<br>`duckdb.max_workers_per_postgres_scan = 16`<br>`duckdb.threads_for_postgres_scan = 16` |
 | **工作内存上限** | `pg_yaap.memory_limit = '64GB'` | `duckdb.max_memory = 49152` *(48 GiB)* |
-| **执行开关 / JIT** | `pg_yaap.enabled = on` · `yaap.jit = 'auto'` | `duckdb.force_execution = true` |
+| **执行开关 / JIT** | `pg_yaap.enabled = on` · `pg_yaap.jit = 'auto'` | `duckdb.force_execution = true` |
 | **`statement_timeout`** | `300s` | `300s` |
 
 ---

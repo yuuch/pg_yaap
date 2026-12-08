@@ -8,10 +8,9 @@ extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
 #include "utils/varlena.h"
-
-extern int pg_yaap_parallel_max_workers;
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +19,7 @@ extern bool pg_yaap_trace_hooks;
 #include <cstring>
 
 #include "postgres/types/pg_edge_codec.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

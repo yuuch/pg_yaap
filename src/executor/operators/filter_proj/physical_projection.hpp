@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "expression/expr_executor.hpp"
 #include "runtime/physical_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"

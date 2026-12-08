@@ -1,8 +1,8 @@
 #include "filter_rewrite_utils.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "../rules/optimizer_stats.hpp"
-#include "../planner/decorrelate_rewrite_utils.hpp"
+#include "optimizer/rules/optimizer_stats.hpp"
+#include "optimizer/planner/decorrelate_rewrite_utils.hpp"
 
 #include <set>
 

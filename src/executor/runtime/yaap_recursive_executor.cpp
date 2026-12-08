@@ -1,3 +1,4 @@
+#include "runtime/yaap_recursive_executor.hpp"
 #include "translator/yaap_pipeline_init_internal.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "runtime/sink.hpp"
@@ -514,6 +515,7 @@ struct RecursiveDriverContext {
 	PgYaapQueryState *state = nullptr;
 	const OptimizerPlanBundle &bundle;
 	pipeline::PipelineEpochRunner &runner;
+	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	std::map<size_t, ExternalCteSpool> external_ctes;
 	std::vector<TrackedSpool> tracked_spools;
 
@@ -605,7 +607,8 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 		rctx.bundle.type_registry,
 		nullptr,
 		nullptr,
-		&rctx.external_ctes};
+		&rctx.external_ctes,
+		rctx.runtime_resolver};
 	if (!TranslateOptimizerNode(branch_op, lctx, req_cols.empty() ? nullptr : &req_cols, br) ||
 		!br.op)
 		return false;
@@ -646,7 +649,8 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		rctx.bundle.type_registry,
 		nullptr,
 		nullptr,
-		&rctx.external_ctes};
+		&rctx.external_ctes,
+		rctx.runtime_resolver};
 	if (!TranslateOptimizerNode(*cte.children[0], lctx,
 								producer_required.empty() ? nullptr : &producer_required,
 								producer_out) ||
@@ -1020,12 +1024,12 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 	}
 
 	auto driver = [&](pipeline::PipelineEpochRunner &runner) -> bool {
-		yaap::core::ScopedRuntimeValueResolver runtime_resolver(
+		yaap::core::RuntimeValueResolver runtime_resolver =
 			[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
 				return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
-			});
+			};
 
-		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, {}, {}};
+		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, &runtime_resolver, {}, {}};
 		struct SpoolCleanupGuard {
 			RecursiveDriverContext *ctx;
 			~SpoolCleanupGuard()

@@ -1,6 +1,6 @@
 #include "optimizer_core.hpp"
 
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 namespace yaap {
 

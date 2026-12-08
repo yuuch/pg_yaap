@@ -72,75 +72,8 @@ bool SameVisibleColumnName(const BoundColumnRefExpression& left, const BoundColu
 	return left.binding.column_index.index == right.binding.column_index.index;
 }
 
-bool IsTransparentCastFunctionName(const std::string& function_name) {
-	return function_name == "text" ||
-		   function_name == "varchar" ||
-		   function_name == "bpchar" ||
-		   function_name == "char" ||
-		   function_name == "int8" ||
-		   function_name == "int4" ||
-		   function_name == "int2" ||
-		   function_name == "numeric" ||
-		   function_name == "float8" ||
-		   function_name == "float4";
-}
-
-bool IsTransparentCastKernelNode(const core::BoundFunction& bf,
-								 const core::LogicalType& src,
-								 const core::LogicalType& dst) {
-	const auto kid = bf.native_kernel_id;
-	switch (kid) {
-		case yaap::core::NativeKernelId::kCastReinterpret:
-		case yaap::core::NativeKernelId::kCastBpcharTrim:
-		case yaap::core::NativeKernelId::kChar1ByteToStr:
-		case yaap::core::NativeKernelId::kCastIntToDec:
-		case yaap::core::NativeKernelId::kCastDecToDec:
-		case yaap::core::NativeKernelId::kCastIntToFloat:
-		case yaap::core::NativeKernelId::kCastFloatToFloat:
-		case yaap::core::NativeKernelId::kCastDecToFloat:
-			return true;
-		case yaap::core::NativeKernelId::kCastIntToInt: {
-			if (src.id == yaap::core::LogicalTypeId::BOOLEAN ||
-				dst.id == yaap::core::LogicalTypeId::BOOLEAN) {
-				return false;
-			}
-			const uint16_t sw = yaap::core::PhysicalTypeByteWidth(src.physical_type);
-			const uint16_t dw = yaap::core::PhysicalTypeByteWidth(dst.physical_type);
-			return src.id == dst.id ||
-				   (src.IsSignedIntegral() && dst.IsSignedIntegral() && dw >= sw) ||
-				   (src.id == yaap::core::LogicalTypeId::UINTEGER && dst.IsSignedIntegral() && dw > 4);
-		}
-		default:
-			return false;
-	}
-}
-
-bool IsTransparentCastExprNode(const Expression* expr) {
-	if (expr == nullptr) {
-		return false;
-	}
-	if (expr->type == ExpressionType::BOUND_CAST) {
-		const auto* cast = static_cast<const BoundCastExpression*>(expr);
-		return cast->child &&
-			   IsTransparentCastKernelNode(cast->bound_fn, cast->child->return_type, cast->return_type);
-	}
-	if (expr->type == ExpressionType::BOUND_FUNCTION) {
-		const auto* function = static_cast<const BoundFunctionExpression*>(expr);
-		return function->children.size() == 1 && function->children[0] &&
-			   IsTransparentCastFunctionName(function->function_name);
-	}
-	return false;
-}
-
 const Expression* UnwrapTransparentCastExpr(const Expression* expression) {
-	while (expression != nullptr && IsTransparentCastExprNode(expression)) {
-		if (expression->type == ExpressionType::BOUND_CAST) {
-			expression = static_cast<const BoundCastExpression*>(expression)->child.get();
-		} else {
-			expression = static_cast<const BoundFunctionExpression*>(expression)->children[0].get();
-		}
-	}
-	return expression;
+	return core::UnwrapTransparentCastExpr(expression);
 }
 
 bool BindingEquals(const ColumnBinding& left, const ColumnBinding& right) {
@@ -853,7 +786,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
         case LogicalOperatorType::LOGICAL_ORDER:
             return CreatePlan(static_cast<LogicalOrder&>(op));
         default:
-            throw std::runtime_error("Unsupported logical operator for physical planning");
+            throw UnsupportedQueryException("Unsupported logical operator for physical planning");
     }
 }
 

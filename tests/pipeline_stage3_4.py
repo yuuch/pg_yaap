@@ -194,6 +194,7 @@ def main():
             stderr=subprocess.PIPE, text=True)
         proc.stdin.write(runtime.setup(4, '64MB') + "SET pg_yaap.memory_soft_limit='1MB'; " + slow_q)
         proc.stdin.close()
+        proc.stdin = None
         saw_worker = False
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and proc.poll() is None:

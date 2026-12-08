@@ -11,7 +11,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "expression/expr_executor.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/binary_executor.hpp"
@@ -1487,6 +1487,7 @@ TestLargeToastStringAndCoreHostAllocator()
 int
 main()
 {
+	pg_yaap::RegisterPgChunkAllocator();
 	TestFootprintAndSimdAlignment();
 	TestValidityMaskOps();
 	TestConstantAndSelectionVectors();

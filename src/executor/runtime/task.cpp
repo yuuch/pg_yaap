@@ -8,7 +8,7 @@ extern "C" {
 #include "portability/instr_time.h"
 }
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/physical_operator.hpp"
@@ -350,7 +350,8 @@ PipelineRunTask::Execute()
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
 	/* This thread reports and reads the query's special NUMERIC values. */
-	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
+	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+		pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
@@ -641,7 +642,8 @@ PipelineCombineTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
-	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
+	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+		pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
 	if (shared.global_sink == nullptr)
@@ -672,7 +674,8 @@ PipelineFinalizeTask::Execute()
 {
 	auto &rt = *runtime_;
 	auto &ctx = rt.exec_ctx;
-	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
+	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+		pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	/* COMBINE may have replaced shared storage; refresh the cached sink view
 	 * after its publication barrier before invoking Finalize/FinalizePartition. */

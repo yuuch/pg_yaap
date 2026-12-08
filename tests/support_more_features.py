@@ -50,7 +50,7 @@ def setup_prefix(workers=4, enabled=True, jit_deform=True, extra='', schema=None
         f"SET search_path TO {schema or SCHEMA}, public;\n"
         f"SET pg_yaap.enabled = {'on' if enabled else 'off'};\n"
         f"SET pg_yaap.parallel_max_workers = {workers};\n"
-        f"SET pg_yaap.jit_deform = {'on' if jit_deform else 'off'};\n"
+        f"SET pg_yaap.jit = {'auto' if jit_deform else 'off'};\n"
         "SET pg_yaap.memory_limit = '256MB';\n"
         "SET statement_timeout = '15s';\n"
         + extra
@@ -263,14 +263,33 @@ def test_item02():
     assert_numeric_parity('item02_lag_expr_default', 'SELECT id, LAG(num10_2, 2, id + 0.5) OVER (ORDER BY id) FROM t_base ORDER BY id;', expect_yaap=True)
 
 
-def test_item03():
-    # In C-locale database (`postgres`), explicit UTF-8 and ICU collations must work on YAAP.
-    assert_parity('item03_c_db_en_us_utf8', 'SELECT MIN(s COLLATE "en_US.UTF-8"), MAX(s COLLATE "en_US.UTF-8") FROM t_base;', expect_yaap=True)
-    assert_parity('item03_c_db_en_us_icu_grouped', 'SELECT grp, MIN(s COLLATE "en-US-x-icu"), MAX(s COLLATE "en-US-x-icu") FROM t_base GROUP BY grp ORDER BY grp;', expect_yaap=True)
-    assert_parity('item03_c_db_bpchar_utf8', 'SELECT grp, MIN(bp COLLATE "en_US.UTF-8"), MAX(bp COLLATE "en_US.UTF-8") FROM t_base GROUP BY grp ORDER BY grp;', expect_yaap=True)
+def find_utf8_collation(dbname=None):
+    coll = checked_sql(
+        "SELECT collname FROM pg_collation "
+        "WHERE collisdeterministic AND collname IN ('en_US.UTF-8', 'en_US.utf8', 'en_US', 'en-US-x-icu', 'C.UTF-8') "
+        "ORDER BY CASE collname "
+        "WHEN 'en_US.UTF-8' THEN 1 "
+        "WHEN 'en_US.utf8' THEN 2 "
+        "WHEN 'en_US' THEN 3 "
+        "WHEN 'en-US-x-icu' THEN 4 "
+        "ELSE 5 END LIMIT 1;",
+        dbname=dbname,
+    ).strip()
+    if not coll:
+        raise RuntimeError('No deterministic UTF-8 collation found in pg_collation')
+    return '"' + coll.replace('"', '""') + '"'
 
-    # In en_US.UTF-8 database (`test_utf8`), C / POSIX / pg_c_utf8 / ICU / default collations all run on YAAP.
+
+def test_item03():
+    utf8_coll = find_utf8_collation()
+    # In C-locale database (`postgres`), explicit UTF-8 and ICU collations must work on YAAP.
+    assert_parity('item03_c_db_en_us_utf8', f'SELECT MIN(s COLLATE {utf8_coll}), MAX(s COLLATE {utf8_coll}) FROM t_base;', expect_yaap=True)
+    assert_parity('item03_c_db_en_us_icu_grouped', 'SELECT grp, MIN(s COLLATE "en-US-x-icu"), MAX(s COLLATE "en-US-x-icu") FROM t_base GROUP BY grp ORDER BY grp;', expect_yaap=True)
+    assert_parity('item03_c_db_bpchar_utf8', f'SELECT grp, MIN(bp COLLATE {utf8_coll}), MAX(bp COLLATE {utf8_coll}) FROM t_base GROUP BY grp ORDER BY grp;', expect_yaap=True)
+
+    # In UTF-8 database (`test_utf8`), C / POSIX / pg_c_utf8 / ICU / default collations all run on YAAP.
     utf8_db = 'test_utf8'
+    utf8_db_coll = find_utf8_collation(dbname=utf8_db)
     setup_schema(dbname=utf8_db)
     try:
         checked_sql(f"""
@@ -288,7 +307,7 @@ INSERT INTO t_coll VALUES (1, 'ab  ', 'ab'), (2, NULL, NULL), (3, '  ab', '  ab'
         assert_parity('item03_utf8_db_explicit_icu_grouped', 'SELECT grp % 4 AS k, MIN(s COLLATE "en-US-x-icu"), MAX(s COLLATE "en-US-x-icu") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_bpchar_c', 'SELECT MIN(bp COLLATE "C"), MAX(bp COLLATE "C") FROM t_coll;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_bpchar_c_grouped', 'SELECT grp % 4 AS k, MIN(bp COLLATE "C"), MAX(bp COLLATE "C") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
-        assert_parity('item03_utf8_db_shared_distinct_collation', 'SELECT grp % 3 AS k, COUNT(DISTINCT s), MIN(s COLLATE "C"), MAX(s COLLATE "en_US.UTF-8") FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
+        assert_parity('item03_utf8_db_shared_distinct_collation', f'SELECT grp % 3 AS k, COUNT(DISTINCT s), MIN(s COLLATE "C"), MAX(s COLLATE {utf8_db_coll}) FROM t_coll GROUP BY 1 ORDER BY 1;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_order_by_min_collate_c', 'SELECT grp % 5 AS k, MIN(s COLLATE "C") AS ms FROM t_coll GROUP BY 1 ORDER BY ms NULLS LAST, k;', expect_yaap=True, dbname=utf8_db)
         assert_parity('item03_utf8_db_nondet_icu_fallback', 'SELECT MIN(s COLLATE nd_ci), MAX(s COLLATE nd_ci) FROM t_coll;', expect_yaap=False, dbname=utf8_db)
     finally:
@@ -306,8 +325,10 @@ INSERT INTO t4_r VALUES (10, 100, 1), (20, 200, 1), (20, 205, 0), (40, 400, 1), 
 
 CREATE TABLE t4_big_l AS SELECT g AS id, g AS k FROM generate_series(1, 40000) g;
 CREATE TABLE t4_big_r AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000, 2) g;
+CREATE INDEX ON t4_big_r (k);
 CREATE TABLE t4_big_r_dup AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000) g;
 INSERT INTO t4_big_r_dup VALUES (12345, 999);
+ANALYZE t4_big_l, t4_big_r, t4_big_r_dup;
 """)
     # Correlated scalar subquery on non-unique table returning 0, 1 rows
     assert_parity('item04_corr_scalar_0_or_1_no_index', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1) FROM t4_l l ORDER BY l.id;', expect_yaap=True)
@@ -973,6 +994,7 @@ CREATE COLLATION icu_ndet (provider = icu, locale = 'en-US-u-ks-level2', determi
 CREATE TABLE t_coll (id int, s text, bp char(5));
 INSERT INTO t_coll VALUES (1, 'apple', 'ab   '), (2, 'Banana', 'ab'), (3, 'cherry', NULL), (4, NULL, 'Ba   ');
 """, dbname='test_utf8')
+    utf8_db_coll = find_utf8_collation(dbname='test_utf8')
     try:
         assert_parity(
             'item10_minmax_utf8_and_det_icu',
@@ -980,7 +1002,7 @@ INSERT INTO t_coll VALUES (1, 'apple', 'ab   '), (2, 'Banana', 'ab'), (3, 'cherr
             "GREATEST(s, 'mango') AS g_utf8, "
             "LEAST(s, 'Mango', NULL) AS l_utf8, "
             "GREATEST(s COLLATE icu_det, 'banana') AS g_icu, "
-            "LEAST(bp COLLATE \"en_US.UTF-8\", 'ab'::char(2)) AS l_bp_utf8 "
+            f"LEAST(bp COLLATE {utf8_db_coll}, 'ab'::char(2)) AS l_bp_utf8 "
             "FROM t_coll ORDER BY id;",
             expect_yaap=True,
             dbname='test_utf8',
@@ -4437,7 +4459,22 @@ def test_pr38_review_regressions():
     print('[PASS] pr38_p12_percentile_empty_generic_plan', flush=True)
 
 
+def ensure_utf8_db():
+    exists = checked_sql("SELECT 1 FROM pg_database WHERE datname = 'test_utf8';").strip()
+    if exists == '1':
+        return False
+    res = run_sql(
+        "CREATE DATABASE test_utf8 ENCODING 'UTF8' LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8' TEMPLATE template0;"
+    )
+    if res.returncode != 0:
+        checked_sql(
+            "CREATE DATABASE test_utf8 ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0;"
+        )
+    return True
+
+
 def main():
+    created_utf8_db = ensure_utf8_db()
     setup_schema()
     try:
         test_item01()
@@ -4462,6 +4499,8 @@ def main():
         test_pr38_review_regressions()
     finally:
         teardown_schema()
+        if created_utf8_db:
+            run_sql("DROP DATABASE IF EXISTS test_utf8 WITH (FORCE);")
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')
 
 

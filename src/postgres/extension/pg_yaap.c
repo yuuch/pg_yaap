@@ -29,15 +29,11 @@
 #include <string.h>
 
 #include "postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/host_adapter_init.h"
-#include "executor/vector/yaap_jit_provider.h"
 #include "execute.h"
 #include "optimizer_registry.h"
 #include "state.h"
-
-#if defined(__APPLE__) || defined(__linux__) || defined(HAVE_DLOPEN)
-#include <dlfcn.h>
-#endif
 
 PG_MODULE_MAGIC;
 
@@ -55,63 +51,8 @@ pg_yaap_forced_jit_flags(void)
 	return PGJIT_PERFORM | PGJIT_EXPR | PGJIT_DEFORM | PGJIT_OPT3 | PGJIT_INLINE;
 }
 
-static bool pg_yaap_enabled = true;
-bool pg_yaap_trace_hooks = false;
-bool pg_yaap_trace_execution_path = false;
-extern bool pg_yaap_jit_deform;
-extern int pg_yaap_jit_mode;
-extern char *pg_yaap_jit_provider;
-int pg_yaap_jit_mode = YAAP_JIT_AUTO;
-static int yaap_jit_alias_mode = YAAP_JIT_AUTO;
-bool pg_yaap_jit_deform = true;
-char *pg_yaap_jit_provider = NULL;
-static bool pg_yaap_jit_gucs_initialized = false;
-static bool pg_yaap_jit_init_source_non_default = false;
-int pg_yaap_parallel_max_workers = 4;
-extern bool pg_yaap_trace_enabled;
-extern int pg_yaap_trace_buffer_mb;
-extern char *pg_yaap_trace_output_dir;
-bool pg_yaap_trace_enabled = false;
-int pg_yaap_trace_buffer_mb = 1;
-char *pg_yaap_trace_output_dir = NULL;
-extern bool pg_yaap_hash_join_partition_probe;
-bool pg_yaap_hash_join_partition_probe = true;
-extern bool pg_yaap_leader_participation;
-bool pg_yaap_leader_participation = false;
-/* GUC storage is in MB so an int-valued PostgreSQL GUC can express query
- * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
-int pg_yaap_memory_limit_mb = 256;
-int pg_yaap_memory_soft_limit_mb = -1;
-extern int pg_yaap_dsa_memory_limit_mb;
-int pg_yaap_dsa_memory_limit_mb = -1;
-char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 static int pg_yaap_utility_nesting = 0;
 static int pg_yaap_explain_nesting = -1;
-
-static bool
-pg_yaap_check_trace_output_dir(char **newval, void **extra, GucSource source)
-{
-	(void) extra;
-	(void) source;
-	if (**newval == '\0')
-		return true;
-	if (!is_absolute_path(*newval))
-	{
-		GUC_check_errdetail("Trace output directory must be an absolute path or empty.");
-		return false;
-	}
-	if (strstr(*newval, "..") != NULL)
-	{
-		GUC_check_errdetail("Trace output directory must not contain '..' path segments.");
-		return false;
-	}
-	if (strlen(*newval) + 96 >= MAXPGPATH)
-	{
-		GUC_check_errdetail("Trace output directory path is too long.");
-		return false;
-	}
-	return true;
-}
 
 static PlannedStmt *pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS);
 static void pg_yaap_ExplainOneQuery(Query *query,
@@ -269,7 +210,6 @@ yaap_plan_rescan_custom_scan(CustomScanState *node)
 			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
 }
 
-static void pg_yaap_explain_jit_properties(ExplainState *es);
 
 static void
 yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *es)
@@ -357,211 +297,6 @@ pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
 	return true;
 }
 
-extern int pg_yaap_runtime_dsa_tranche_id(void);
-extern void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
-extern bool pg_yaap_jit_deform_is_available(const char **failure_reason,
-											const char **backend_name);
-extern void pg_yaap_jit_invalidate_cache(void);
-
-static const struct config_enum_entry yaap_jit_mode_options[] = {
-	{"auto", YAAP_JIT_AUTO, false},
-	{"on", YAAP_JIT_AUTO, true},
-	{"off", YAAP_JIT_OFF, false},
-	{"required", YAAP_JIT_REQUIRED, false},
-	{NULL, 0, false}
-};
-
-static const char *
-yaap_jit_mode_name(int mode)
-{
-	switch (mode)
-	{
-		case YAAP_JIT_OFF:
-			return "off";
-		case YAAP_JIT_REQUIRED:
-			return "required";
-		case YAAP_JIT_AUTO:
-		default:
-			return "auto";
-	}
-}
-
-static void
-pg_yaap_warn_if_jit_deform_unavailable(const char *guc_name, const char *when_label)
-{
-	const char *reason = NULL;
-
-	if (pg_yaap_jit_mode == YAAP_JIT_OFF)
-		return;
-	if (pg_yaap_jit_deform_is_available(&reason, NULL))
-		return;
-	ereport(WARNING,
-			(errmsg("%s is %s, but LLVM deform JIT is unavailable (%s); %s",
-					guc_name,
-					when_label,
-					(reason != NULL && reason[0] != '\0') ? reason : "unknown reason",
-					pg_yaap_jit_mode == YAAP_JIT_REQUIRED
-						? "queries will fail with an error while yaap.jit = 'required'"
-						: "falling back to Generic deformer")));
-}
-
-static bool
-pg_yaap_check_jit_mode_common(int *newval, GucSource source, const char *guc_name)
-{
-	if (!pg_yaap_jit_gucs_initialized)
-		pg_yaap_jit_init_source_non_default = (source != PGC_S_DEFAULT);
-	if (newval != NULL && *newval != YAAP_JIT_OFF && source >= PGC_S_CLIENT)
-	{
-		const char *reason = NULL;
-
-		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
-			ereport(WARNING,
-					(errmsg("%s set to '%s', but LLVM deform JIT is unavailable (%s); %s",
-							guc_name,
-							yaap_jit_mode_name(*newval),
-							(reason != NULL && reason[0] != '\0') ? reason : "unknown reason",
-							*newval == YAAP_JIT_REQUIRED
-								? "queries will fail with an error until changed"
-								: "falling back to Generic deformer")));
-	}
-	return true;
-}
-
-static bool
-pg_yaap_check_jit_mode(int *newval, void **extra, GucSource source)
-{
-	(void) extra;
-	return pg_yaap_check_jit_mode_common(newval, source, "pg_yaap.jit");
-}
-
-static void
-pg_yaap_assign_jit_mode(int newval, void *extra)
-{
-	(void) extra;
-	if (!pg_yaap_jit_gucs_initialized && !pg_yaap_jit_init_source_non_default)
-		return;
-	pg_yaap_jit_mode = newval;
-	yaap_jit_alias_mode = newval;
-	pg_yaap_jit_deform = (newval != YAAP_JIT_OFF);
-}
-
-static const char *
-pg_yaap_show_jit_mode(void)
-{
-	pg_yaap_warn_if_jit_deform_unavailable("pg_yaap.jit", yaap_jit_mode_name(pg_yaap_jit_mode));
-	return yaap_jit_mode_name(pg_yaap_jit_mode);
-}
-
-static bool
-yaap_check_jit_alias(int *newval, void **extra, GucSource source)
-{
-	(void) extra;
-	return pg_yaap_check_jit_mode_common(newval, source, "yaap.jit");
-}
-
-static void
-yaap_assign_jit_alias(int newval, void *extra)
-{
-	(void) extra;
-	if (!pg_yaap_jit_gucs_initialized && !pg_yaap_jit_init_source_non_default)
-		return;
-	pg_yaap_jit_mode = newval;
-	yaap_jit_alias_mode = newval;
-	pg_yaap_jit_deform = (newval != YAAP_JIT_OFF);
-}
-
-static const char *
-yaap_show_jit_alias(void)
-{
-	pg_yaap_warn_if_jit_deform_unavailable("yaap.jit", yaap_jit_mode_name(pg_yaap_jit_mode));
-	return yaap_jit_mode_name(pg_yaap_jit_mode);
-}
-
-static bool
-pg_yaap_check_jit_deform(bool *newval, void **extra, GucSource source)
-{
-	(void) extra;
-	if (!pg_yaap_jit_gucs_initialized)
-		pg_yaap_jit_init_source_non_default = (source != PGC_S_DEFAULT);
-	if (newval != NULL && *newval && source >= PGC_S_CLIENT)
-	{
-		const char *reason = NULL;
-
-		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
-			ereport(WARNING,
-					(errmsg("pg_yaap.jit_deform set to on, but LLVM deform JIT is unavailable (%s); falling back to Generic deformer",
-							(reason != NULL && reason[0] != '\0') ? reason : "unknown reason")));
-	}
-	return true;
-}
-
-static void
-pg_yaap_assign_jit_deform(bool newval, void *extra)
-{
-	(void) extra;
-	if (!pg_yaap_jit_gucs_initialized && !pg_yaap_jit_init_source_non_default)
-		return;
-	pg_yaap_jit_mode = newval ? YAAP_JIT_AUTO : YAAP_JIT_OFF;
-	yaap_jit_alias_mode = pg_yaap_jit_mode;
-	pg_yaap_jit_deform = newval;
-}
-
-static const char *
-pg_yaap_show_jit_deform(void)
-{
-	pg_yaap_warn_if_jit_deform_unavailable("pg_yaap.jit_deform", "on");
-	return (pg_yaap_jit_mode != YAAP_JIT_OFF) ? "on" : "off";
-}
-
-static void
-pg_yaap_assign_jit_provider(const char *newval, void *extra)
-{
-	(void) newval;
-	(void) extra;
-	if (pg_yaap_jit_gucs_initialized)
-		pg_yaap_jit_invalidate_cache();
-}
-
-static void
-pg_yaap_explain_jit_properties(ExplainState *es)
-{
-	const char *reason = NULL;
-	const char *backend = NULL;
-
-	if (pg_yaap_jit_mode == YAAP_JIT_OFF)
-	{
-		ExplainPropertyText("Deform Method", "Generic", es);
-		ExplainPropertyText("JIT Status", "disabled (yaap.jit = 'off')", es);
-		return;
-	}
-
-	if (pg_yaap_jit_deform_is_available(&reason, &backend))
-	{
-		ExplainPropertyText("Deform Method", "LLVM JIT", es);
-		ExplainPropertyText("JIT Provider",
-							(backend != NULL && backend[0] != '\0') ? backend : "yaap_llvmjit",
-							es);
-	}
-	else
-	{
-		ExplainPropertyText("Deform Method", "Generic", es);
-		ExplainPropertyText("JIT Unavailable Reason",
-							(reason != NULL && reason[0] != '\0') ? reason : "unknown reason",
-							es);
-	}
-}
-
-PG_FUNCTION_INFO_V1(pg_yaap_jit_available);
-
-Datum
-pg_yaap_jit_available(PG_FUNCTION_ARGS)
-{
-	const char *reason = NULL;
-	const char *backend = NULL;
-
-	PG_RETURN_BOOL(pg_yaap_jit_deform_is_available(&reason, &backend));
-}
-
 void _PG_init(void);
 void _PG_fini(void);
 
@@ -635,206 +370,17 @@ pg_yaap_is_simple_table_free_query(const Query *parse)
 	return list_length(parse->targetList) == 1;
 }
 
-int
-pg_yaap_runtime_dsa_tranche_id(void)
-{
-	return pg_yaap_compat_runtime_dsa_tranche_id();
-}
-
-static void
-pg_yaap_capture_bgworker_library_path(void)
-{
-#if defined(__APPLE__) || defined(__linux__) || defined(HAVE_DLOPEN)
-	Dl_info info;
-
-	if (dladdr((void *) _PG_init, &info) != 0 &&
-		info.dli_fname != NULL &&
-		info.dli_fname[0] != '\0')
-	{
-		strlcpy(pg_yaap_bgworker_library_path, info.dli_fname, MAXPGPATH);
-		return;
-	}
-#endif
-
-	strlcpy(pg_yaap_bgworker_library_path, "pg_yaap", MAXPGPATH);
-}
-
 void
 _PG_init(void)
 {
 	pg_yaap_init_host_adapter();
-	pg_yaap_capture_bgworker_library_path();
+	pg_yaap_resolve_bgworker_library_path();
 	if (GetExtensibleNodeMethods("YaapPlanTag", true) == NULL)
 		RegisterExtensibleNodeMethods(&yaap_plan_tag_methods);
 	if (GetCustomScanMethods("YaapPlan", true) == NULL)
 		RegisterCustomScanMethods(&yaap_plan_scan_methods);
 
-	DefineCustomBoolVariable("pg_yaap.enabled",
-							 "Enable the pg_yaap planner/executor hooks.",
-							 NULL,
-							 &pg_yaap_enabled,
-							 true,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomBoolVariable("pg_yaap.trace_hooks",
-							 "Emit log messages when pg_yaap planner/executor hooks run.",
-							 NULL,
-							 &pg_yaap_trace_hooks,
-							 false,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomBoolVariable("pg_yaap.trace_execution_path",
-							 "Emit one low-noise execution path log line per query.",
-							 NULL,
-							 &pg_yaap_trace_execution_path,
-							 false,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomEnumVariable("pg_yaap.jit",
-							 "LLVM deform JIT policy ('auto', 'off', 'required').",
-							 NULL,
-							 &pg_yaap_jit_mode,
-							 YAAP_JIT_AUTO,
-							 yaap_jit_mode_options,
-							 PGC_USERSET,
-							 0,
-							 pg_yaap_check_jit_mode,
-							 pg_yaap_assign_jit_mode,
-							 pg_yaap_show_jit_mode);
-
-	DefineCustomEnumVariable("yaap.jit",
-							 "LLVM deform JIT policy ('auto', 'off', 'required').",
-							 NULL,
-							 &yaap_jit_alias_mode,
-							 YAAP_JIT_AUTO,
-							 yaap_jit_mode_options,
-							 PGC_USERSET,
-							 0,
-							 yaap_check_jit_alias,
-							 yaap_assign_jit_alias,
-							 yaap_show_jit_alias);
-
-	DefineCustomBoolVariable("pg_yaap.jit_deform",
-							 "Enable LLVM JIT deform in the YAAP executor path.",
-							 NULL,
-							 &pg_yaap_jit_deform,
-							 true,
-							 PGC_USERSET,
-							 0,
-							 pg_yaap_check_jit_deform,
-							 pg_yaap_assign_jit_deform,
-							 pg_yaap_show_jit_deform);
-
-	DefineCustomStringVariable("pg_yaap.jit_provider",
-							   "Shared library name or path for YAAP optional LLVM JIT provider.",
-							   NULL,
-							   &pg_yaap_jit_provider,
-							   YAAP_JIT_DEFAULT_PROVIDER,
-							   PGC_SUSET,
-							   0,
-							   NULL,
-							   pg_yaap_assign_jit_provider,
-							   NULL);
-
-	pg_yaap_jit_gucs_initialized = true;
-
-	DefineCustomIntVariable("pg_yaap.parallel_max_workers",
-							"Maximum number of experimental YAAP parallel workers.",
-							NULL,
-							&pg_yaap_parallel_max_workers,
-							4,
-							0,
-							1024,
-							PGC_USERSET,
-							0,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomBoolVariable("pg_yaap.trace_enabled",
-							 "Enable lightweight per-process Execution Trace recording.",
-							 NULL,
-							 &pg_yaap_trace_enabled,
-							 false,
-							 PGC_USERSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomIntVariable("pg_yaap.trace_buffer_mb",
-							"Per-process Execution Trace buffer size in MB (leader and each worker).",
-							NULL,
-							&pg_yaap_trace_buffer_mb,
-							1,
-							1,
-							16,
-							PGC_USERSET,
-							GUC_UNIT_MB,
-							NULL,
-							NULL,
-							NULL);
-
-	DefineCustomStringVariable("pg_yaap.trace_output_dir",
-							   "Absolute server directory for exported Chrome Trace JSON files.",
-							   NULL,
-							   &pg_yaap_trace_output_dir,
-							   "",
-							   PGC_SUSET,
-							   0,
-							   pg_yaap_check_trace_output_dir,
-							   NULL,
-							   NULL);
-	DefineCustomBoolVariable("pg_yaap.hash_join_partition_probe",
-							 "Stream probe rows against budgeted resident hash partitions and defer the remainder.",
-							 NULL, &pg_yaap_hash_join_partition_probe, true,
-							 PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomBoolVariable("pg_yaap.leader_participation",
-							 "Allow the leader backend to execute pipeline tasks alongside (or instead of) bgworkers.",
-							 NULL, &pg_yaap_leader_participation, false,
-							 PGC_USERSET, 0, NULL, NULL, NULL);
-	DefineCustomIntVariable("pg_yaap.memory_limit",
-										 "Maximum shared memory reserved by a YAAP query.",
-										 NULL,
-									 &pg_yaap_memory_limit_mb,
-									 256,
-									 64,
-											 INT_MAX / 1024,
-									 PGC_USERSET,
-									 GUC_UNIT_MB,
-										 NULL,
-							NULL,
-							NULL);
-	DefineCustomIntVariable("pg_yaap.memory_soft_limit",
-						 "Soft shared-memory threshold that triggers operator-aware spill (-1 uses 75%% of memory_limit).",
-						 NULL,
-								&pg_yaap_memory_soft_limit_mb,
-								-1,
-								-1,
-								INT_MAX / 1024,
-								PGC_USERSET,
-								GUC_UNIT_MB,
-						 NULL,
-						 NULL,
-						 NULL);
-
-	DefineCustomIntVariable("pg_yaap.dsa_memory_limit",
-						 "Maximum total YAAP DSA segment capacity (-1 uses the automatic payload plus metadata limit).",
-						 NULL, &pg_yaap_dsa_memory_limit_mb, -1, -1, INT_MAX / 1024,
-						 PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
-
+	pg_yaap_register_gucs();
 	pg_yaap_init_state_table();
 	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
 
@@ -1277,35 +823,19 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			return;
 		ereport(ERROR, (errmsg("pg_yaap: optimizer-only query state admission failed")));
 	}
-	if (pg_yaap_jit_mode == YAAP_JIT_REQUIRED)
+	PG_TRY();
 	{
-		const char *reason = NULL;
-
-		if (!pg_yaap_jit_deform_is_available(&reason, NULL))
-		{
-			pg_yaap_close_query_state(state);
-			ereport(ERROR,
-					(errmsg("yaap.jit = 'required', but LLVM deform JIT is unavailable (%s)",
-							(reason != NULL && reason[0] != '\0') ? reason : "unknown reason")));
-		}
+		pg_yaap_jit_check_required_or_error();
 	}
+	PG_CATCH();
+	{
+		pg_yaap_close_query_state(state);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	if (pg_yaap_initialize_plan(queryDesc, state))
 	{
-		static bool session_warned_jit_unavailable = false;
-
-		if (!session_warned_jit_unavailable && pg_yaap_jit_mode != YAAP_JIT_OFF)
-		{
-			const char *reason = NULL;
-
-			if (!pg_yaap_jit_deform_is_available(&reason, NULL))
-			{
-				session_warned_jit_unavailable = true;
-				ereport(WARNING,
-						(errmsg("yaap.jit is '%s', but LLVM deform JIT is unavailable (%s); falling back to Generic deformer",
-								yaap_jit_mode_name(pg_yaap_jit_mode),
-								(reason != NULL && reason[0] != '\0') ? reason : "unknown reason")));
-			}
-		}
+		pg_yaap_jit_warn_once_if_unavailable();
 		pg_yaap_register_state(queryDesc, state);
 	}
 	else

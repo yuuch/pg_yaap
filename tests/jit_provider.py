@@ -85,20 +85,19 @@ def test_availability_and_gucs(expect_available):
 
     res = checked_sql(f"""
         LOAD {quote(LIBRARY)};
-        SET yaap.jit = 'off';
-        SHOW yaap.jit;
+        SET pg_yaap.jit = 'off';
         SHOW pg_yaap.jit;
-        SHOW pg_yaap.jit_deform;
-        SET yaap.jit = 'on';
-        SHOW yaap.jit;
+        SET pg_yaap.jit = 'on';
+        SHOW pg_yaap.jit;
         SET pg_yaap.jit = 'required';
-        SHOW yaap.jit;
-        SHOW pg_yaap.jit_deform;
+        SHOW pg_yaap.jit;
+        SET pg_yaap.jit = 'auto';
+        SHOW pg_yaap.jit;
     """)
     lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    expected_lines = ['off', 'off', 'off', 'auto', 'required', 'on']
+    expected_lines = ['off', 'auto', 'required', 'auto']
     if lines != expected_lines:
-        raise AssertionError(f'GUC sync mismatch: got {lines}, expected {expected_lines}')
+        raise AssertionError(f'GUC mismatch: got {lines}, expected {expected_lines}')
 
 
 def test_explain_paths(expect_available):
@@ -106,17 +105,17 @@ def test_explain_paths(expect_available):
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
         SET pg_yaap.enabled = on;
-        SET yaap.jit = 'off';
+        SET pg_yaap.jit = 'off';
         EXPLAIN SELECT grp, count(*), sum(price) FROM items WHERE id > 10 GROUP BY grp;
     """)
     assert_contains(res_off.stdout, 'Deform Method: Generic', 'EXPLAIN off Deform Method')
-    assert_contains(res_off.stdout, "JIT Status: disabled (yaap.jit = 'off')", 'EXPLAIN off status')
+    assert_contains(res_off.stdout, "JIT Status: disabled (pg_yaap.jit = 'off')", 'EXPLAIN off status')
 
     res_auto = checked_sql(f"""
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
         SET pg_yaap.enabled = on;
-        SET yaap.jit = 'auto';
+        SET pg_yaap.jit = 'auto';
         EXPLAIN SELECT grp, count(*), sum(price) FROM items WHERE id > 10 GROUP BY grp;
     """)
     if expect_available:
@@ -155,13 +154,13 @@ def test_parity(expect_available):
                 LOAD {quote(LIBRARY)};
                 SET search_path TO {SCHEMA}, public;
                 SET pg_yaap.enabled = on;
-                SET yaap.jit = {quote(mode)};
+                SET pg_yaap.jit = {quote(mode)};
                 SET pg_yaap.parallel_max_workers = {workers};
                 {query}
             """)
             if res.stdout != pg_ref:
                 raise AssertionError(
-                    f'Parity mismatch for yaap.jit={mode} workers={workers}\n'
+                    f'Parity mismatch for pg_yaap.jit={mode} workers={workers}\n'
                     f'Expected first lines:\n{pg_ref[:400]}\nGot:\n{res.stdout[:400]}'
                 )
 
@@ -173,8 +172,8 @@ def test_missing_provider_fallback_and_required_error(custom_provider=None):
         SET search_path TO {SCHEMA}, public;
         SET pg_yaap.jit_provider = {quote(provider)};
         SELECT yaap_jit_available();
-        SET yaap.jit = 'auto';
-        SHOW yaap.jit;
+        SET pg_yaap.jit = 'auto';
+        SHOW pg_yaap.jit;
         EXPLAIN SELECT count(*), sum(price) FROM items;
         SELECT count(*), sum(price) FROM items;
     """)
@@ -188,11 +187,11 @@ def test_missing_provider_fallback_and_required_error(custom_provider=None):
         LOAD {quote(LIBRARY)};
         SET search_path TO {SCHEMA}, public;
         SET pg_yaap.jit_provider = {quote(provider)};
-        SET yaap.jit = 'required';
+        SET pg_yaap.jit = 'required';
         SELECT count(*), sum(price) FROM items;
     """)
     if res_req.returncode == 0:
-        raise AssertionError('Expected query to fail with ERROR when yaap.jit = required and provider missing')
+        raise AssertionError('Expected query to fail with ERROR when pg_yaap.jit = required and provider missing')
     assert_contains(res_req.stderr, 'ERROR:', 'Required mode failure emits ERROR')
 
 
@@ -207,7 +206,7 @@ def test_pg_jit_coexistence():
         SET jit_optimize_above_cost = 0;
         SELECT sum(price), count(*) FROM items WHERE id > 50;
         SET pg_yaap.enabled = on;
-        SET yaap.jit = 'required';
+        SET pg_yaap.jit = 'required';
         SELECT sum(price), count(*) FROM items WHERE id > 50;
         SET pg_yaap.enabled = off;
         SELECT sum(price), count(*) FROM items WHERE id > 50;

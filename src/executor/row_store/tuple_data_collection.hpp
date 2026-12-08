@@ -18,7 +18,7 @@ extern "C" {
 
 #include <cstdint>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/pipeline_types.hpp"
 
 namespace pg_yaap {

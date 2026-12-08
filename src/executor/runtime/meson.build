@@ -24,4 +24,5 @@ pg_yaap_sources += files(
   'runtime_dsm.cpp',
   'task_scheduler.cpp',
   'pipeline_expr_eval.cpp',
+  'yaap_recursive_executor.cpp',
 )

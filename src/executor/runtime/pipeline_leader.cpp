@@ -52,14 +52,7 @@ extern "C" {
 #include "tcop/dest.h"
 }
 
-extern "C" {
-extern int pg_yaap_parallel_max_workers;
-extern bool pg_yaap_leader_participation;
-extern bool pg_yaap_trace_hooks;
-extern char pg_yaap_bgworker_library_path[];
-extern bool pg_yaap_trace_execution_path;
-extern void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
-}
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -192,7 +185,7 @@ FailEarly(const char **failure_reason,
 	if (state != nullptr)
 	{
 		state->parallel_plan = nullptr;
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 	}
 	ShutdownAndDestroy(cleanup);
 	return false;
@@ -360,7 +353,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		queue = DsmTaskQueue::AttachInPlace(queue_buf);
 
 		cleanup.control = control;
-		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(control));
+		yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+			pipeline::DecimalSpecialSharedFlag(control));
 
 		Assert(control != nullptr);
 		Assert(dsa != nullptr);
@@ -981,7 +975,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		CHECK_FOR_INTERRUPTS();
 		DestroyRuntimeDsm(state);
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 		return true;
 		});
 	}
@@ -1000,7 +994,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		leader_session.CleanupOnError();
 		state->parallel_plan = nullptr;
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 		/* These handles live in escaped cleanup/query state; stack locals
 		 * assigned inside PG_TRY are indeterminate after longjmp. */
 		PipelineSharedControl *error_control = cleanup.control;
@@ -1030,7 +1024,6 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();
-	yaap::core::decimal_special::Detach();
 	return success;
 }
 

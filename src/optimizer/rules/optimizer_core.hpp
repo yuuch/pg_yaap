@@ -156,14 +156,22 @@ public:
 
 class EagerAggregation : public OptimizerRule {
 public:
+    explicit EagerAggregation(const StatsProvider *stats_provider = nullptr) noexcept
+        : stats_provider_(stats_provider) {}
     OptimizerPass Pass() const override;
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;
+
+private:
+    const StatsProvider *stats_provider_ = nullptr;
 };
 
 class JoinOrderOptimizer : public OptimizerRule {
 public:
+    explicit JoinOrderOptimizer(const StatsProvider *stats_provider = nullptr) noexcept
+        : stats_provider_(stats_provider) {}
     OptimizerPass Pass() const override;
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;
+    const StatsProvider *stats_provider() const noexcept { return stats_provider_; }
 
 private:
 	friend class JoinOrderPlanEnumerator;
@@ -190,6 +198,7 @@ private:
                              const std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>>& plans,
                              const std::vector<JoinRelation>& relations) const;
 
+    const StatsProvider *stats_provider_ = nullptr;
     std::map<uint64_t, RelationStats> dp_stats_;
 };
 

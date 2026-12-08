@@ -1,6 +1,6 @@
 #include "join_order_reconstruct.hpp"
 
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include "join_order_plan_node.hpp"
 
