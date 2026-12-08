@@ -101,7 +101,7 @@ FROM lineitem
 GROUP BY l_returnflag;
 ```
 
-使用 `EXPLAIN` 检查查询是否由 YAAP 规划；运行 `SET pg_yaap.enabled = off;` 可切换回原生 PostgreSQL。完整的建表、示例数据和执行路径验证见[独立示例](docs/quick-start.md)。
+使用 `EXPLAIN` 或 `EXPLAIN ANALYZE` 检查查询是否由 YAAP 规划并查看逐算子执行统计；运行 `SET pg_yaap.enabled = off;` 可切换回原生 PostgreSQL。完整的建表、示例数据和执行路径验证见[独立示例](docs/quick-start.md)。
 
 ## 核心特性
 
@@ -111,7 +111,7 @@ GROUP BY l_returnflag;
 - **并行分析算子：** Radix 分区 Hash Join、运行时 Bloom Filter、Hash 聚合及支持的并行排序路径。
 - **超内存处理：** 支持的算子可进行内存感知分区和磁盘落盘。
 - **原生堆表扫描优化：** PostgreSQL ReadStream 集成与可选 LLVM JIT 元组解码。
-- **执行可观测性：** 每进程执行时间线，可导出至 Chrome Trace / Perfetto。
+- **执行可观测性：** 支持 `EXPLAIN ANALYZE` 逐算子统计，以及可导出至 Chrome Trace / Perfetto 的每进程执行时间线。
 
 实现细节见 [Pipeline Runtime 文档](docs/pipeline_runtime.md)。
 
@@ -173,27 +173,42 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 
 ## 状态与限制
 
-**pg_yaap 处于实验阶段。**它面向原生堆表上的分析型 SELECT，不替代 PostgreSQL 存储或事务处理基础设施。文档中的测试使用过 PostgreSQL 18.3 和 18.7，并未验证所有 18.x 补丁版本。
+**pg_yaap 处于实验阶段**，面向原生 PostgreSQL 堆表上的分析型 `SELECT` 负载，不替代 PostgreSQL 的存储、事务或安全基础设施。文档中的测试使用过 PostgreSQL 18.3 和 18.7，并未验证所有 18.x 补丁版本。
 
-### 当前能力
+### 支持范围
 
-支持的分析查询包括 Join、聚合、子查询、CTE、窗口函数、分组集、集合操作、排序、过滤与投影；SQL 支持并不完整。
+| 领域 | 支持能力 |
+|---|---|
+| **查询与规划** | `SELECT`（含无 `FROM` 的 `SELECT` 与 `VALUES`）、非 `security_barrier` 视图、预编译语句（`$1` custom 与 generic 计划）、`EXPLAIN` 与 `EXPLAIN ANALYZE`（含逐算子行数、调用次数与耗时统计） |
+| **Join 与子查询** | `INNER`、`LEFT`、`RIGHT`、`FULL OUTER`、`CROSS`、`SEMI`、`ANTI`、`MARK` 与 `SINGLE` Join（含运行时基数校验）；`LATERAL` 子查询；相关及多层嵌套子查询（`EXISTS`、`IN`、`ANY`/`ALL`、标量子查询、`ARRAY(SELECT ...)`） |
+| **CTE 与集合操作** | 非递归 `WITH` CTE（支持 CTE 复用）、`WITH RECURSIVE`（`UNION` 与 `UNION ALL`）、`UNION`、`INTERSECT`、`EXCEPT`（`DISTINCT` 与 `ALL`） |
+| **聚合与分组** | `GROUP BY`、`ROLLUP`、`CUBE`、`GROUPING SETS`、`GROUP BY DISTINCT`、裸 `HAVING`、聚合 `FILTER (WHERE ...)`、通用及多列 `DISTINCT` 聚合、`SUM`/`COUNT`/`AVG`/`MIN`/`MAX`/`BOOL_*`/`BIT_*`/`STDDEV_*`/`VAR_*`/`STRING_AGG`/`ARRAY_AGG`，以及有序集聚合（`PERCENTILE_CONT`、`PERCENTILE_DISC`、`MODE`） |
+| **窗口函数** | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LAG`/`LEAD`、`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`、`NTILE`、`PERCENT_RANK`、`CUME_DIST` 及聚合窗口函数；`ROWS`、`RANGE`（含偏移与前向帧）与 `GROUPS` 帧；`EXCLUDE` 模式；窗口 `FILTER (WHERE ...)` |
+| **子句与表达式** | `DISTINCT`、`DISTINCT ON`、`ORDER BY`、`LIMIT`（含 `0`、`NULL`/`ALL`）、`OFFSET`、`FETCH FIRST ... WITH TIES`、`TABLESAMPLE SYSTEM \| BERNOULLI`（含常量 `REPEATABLE`）、`GREATEST`/`LEAST`、`SQLValueFunction`（如 `CURRENT_DATE`、`CURRENT_TIMESTAMP`）、`RowExpr`/`RowCompareExpr`、动态 `ArrayExpr` 与 `= ANY(array)` |
+| **表与存储** | PostgreSQL 原生堆表、已填充的物化视图、声明式分区表与继承表（支持静态分区裁剪与多分区并行扫描）、PostgreSQL 18 `VIRTUAL` 与 `STORED` 生成列、会话 `TEMP TABLE` |
+| **数据类型与排序规则** | `bool`、`int2`/`int4`/`int8`/`oid`、`float4`/`float8`、`numeric`（精度最高 38 位、小数位 ≤ 18，支持 `NaN` 与 `±Infinity`）、`text`/`varchar`/`char(n)`（支持 `bpchar` 尾部空格语义及确定性排序规则下的 `MIN`/`MAX`/`ORDER BY`）、`date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`、`uuid`、`bytea`、枚举类型及一维数组 |
 
-### 当前限制
+### 数值与执行说明
 
-- 优化数值路径不完整支持任意精度 NUMERIC；不支持 NUMERIC NaN 与 Infinity。
-- 最终 ORDER BY 存在单线程阶段；并行 worker 无法访问会话临时表缓冲区。
-- YAAP 不执行 EXPLAIN ANALYZE、部分特殊游标和 DML。
-- PostgreSQL 特有功能、数据类型、排序规则和用户定义函数的支持有限；涉及行级安全策略的查询不被接入。
+- **定界 `NUMERIC` 精度：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。未指定精度的 `NUMERIC` 默认按 `(18, 3)` 处理；`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。与 PostgreSQL 任意精度 `NUMERIC` 相比，细微舍入与溢出行为差异属于预期设计。
+- **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。部分最终阶段（如最终 `ORDER BY`）存在串行步骤。
+- **`WITH RECURSIVE` 边界：** 支持 `UNION` 与 `UNION ALL` 递归 CTE；带 `SEARCH`/`CYCLE` 子句的递归 CTE 及引用外层 `LATERAL` 列的相关递归 CTE 交由原生 PostgreSQL 执行。
+- **覆盖范围说明：** SQL 能力面向分析型查询，并不完整覆盖所有 PostgreSQL 扩展特性、冷门数据类型和用户定义函数；目标负载的 MVCC 快照、并发写入、权限与 worker 生命周期仍需实际评估。
 
-不在接入范围内的查询可继续使用原生 PostgreSQL；查询一旦被 YAAP 接管，运行时错误直接报告，不会静默重新交给 PostgreSQL 执行。
+### 不支持（由原生 PostgreSQL 执行）
 
-<details>
-<summary>支持范围与数值边界</summary>
+以下查询不会被 YAAP 接入，直接在原生 PostgreSQL 上执行：
 
-支持的 Join 类型包括 INNER、LEFT、RIGHT、FULL OUTER、SEMI、ANTI、MARK 和 SINGLE；支持的操作还包括 DISTINCT、ROLLUP、GROUPING SETS、UNION、INTERSECT、EXCEPT 和 Top-N。NUMERIC 热路径使用定标 int64，算术溢出时可升级为 128 位；SUM / AVG 使用 128 位累加器，十进制精度最高 38 位，超过该范围的任意精度不可用。特殊游标限制包括 SCROLL、HOLD、BACKWARD、REWIND 和 MARK。
+- **DML、DDL、包装查询的 Utility 语句与行锁：** `INSERT`、`UPDATE`、`DELETE`、`MERGE`、DDL、内部包含查询的 Utility 语句（如 `CREATE TABLE AS`、`CREATE MATERIALIZED VIEW`、`COPY (SELECT ...)`）、数据修改型 CTE，以及 `FOR UPDATE` / `FOR SHARE` 行级锁。
+- **安全策略：** 行级安全策略（`RLS`）与 `security_barrier` 视图。
+- **非堆表与 MVCC 系统列：** 非堆表存储引擎（Table AM）、外部表（FDW）、未填充的物化视图、序列，以及 MVCC 系统列（`xmin`、`xmax`、`cmin`、`cmax`）。
+- **函数与表值函数（SRF）：** `VOLATILE` 与 `PARALLEL UNSAFE` / `PARALLEL RESTRICTED` 函数；通用集合返回函数（`SRF`、`FROM func(...)`、`LATERAL unnest(...)`）。
+- **特殊游标选项：** `SCROLL`、`NO SCROLL`、`INSENSITIVE`、`ASENSITIVE`、`WITH HOLD`、`BINARY`、`FAST_PLAN`，以及 `BACKWARD` / `REWIND` / `MARK-RESTORE` 扫描模式。
+- **超界类型与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
 
-</details>
+### 查询接入与错误处理
+
+不在接入范围内的查询会在接入**之前**保留给原生 PostgreSQL；查询一旦被 YAAP 接管，运行时错误会直接上报，不会静默回退到 PostgreSQL 重新执行。如需在会话或单条查询中显式绕过 YAAP，可执行 `SET pg_yaap.enabled = off;`。
 
 ## 未来方向
 

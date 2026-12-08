@@ -95,7 +95,7 @@ FROM lineitem
 GROUP BY l_returnflag;
 ```
 
-Use `EXPLAIN` to inspect the selected plan. To switch back to native PostgreSQL, run `SET pg_yaap.enabled = off;`. See the [standalone example](docs/quick-start.md) for table creation, sample data, and execution-path verification.
+Use `EXPLAIN` or `EXPLAIN ANALYZE` to inspect the selected plan and per-operator execution statistics. To switch back to native PostgreSQL, run `SET pg_yaap.enabled = off;`. See the [standalone example](docs/quick-start.md) for table creation, sample data, and execution-path verification.
 
 ## Key Features
 
@@ -105,7 +105,7 @@ Use `EXPLAIN` to inspect the selected plan. To switch back to native PostgreSQL,
 - **Analytical operators:** partitioned hash joins, runtime Bloom filters, hash and perfect-hash aggregation, and sorting paths; final ordering can be serial.
 - **Larger-than-memory processing:** memory-aware partitioning and disk spilling for supported operators.
 - **Native heap scanning:** PostgreSQL ReadStream integration and optional LLVM JIT tuple deformation.
-- **Execution observability:** per-process timelines exported to Chrome Trace / Perfetto.
+- **Execution observability:** `EXPLAIN ANALYZE` per-operator statistics and per-process timelines exported to Chrome Trace / Perfetto.
 
 ## Architecture
 
@@ -159,29 +159,42 @@ TPC-H SF10 uses independently tuned configurations and warm-cache measurements. 
 
 ## Status & Limitations
 
-**pg_yaap is experimental software**, intended for development, testing, and experimental analytical workloads. It does not replace PostgreSQL's storage or transaction infrastructure. PostgreSQL 18.3 and 18.7 have been used in the documented tests; not every 18.x patch release has been validated.
+**pg_yaap is experimental software**, built for analytical `SELECT` workloads on native PostgreSQL heap tables. It does not replace PostgreSQL's storage, transaction, or security infrastructure. Documented tests cover PostgreSQL 18.3 and 18.7; not every 18.x patch release has been validated.
 
-### Supported analytical workloads
+### Supported
 
-Supported analytical SELECT shapes include joins, aggregations, subqueries, CTEs, window functions, grouping sets, set operations, sorting, filtering, and projections. SQL support is not exhaustive.
+| Area | Supported capabilities |
+|---|---|
+| **Queries & planning** | `SELECT` (including `FROM`-less `SELECT` and `VALUES`), non-`security_barrier` views, prepared statements (`$1` custom and generic plans), `EXPLAIN` and `EXPLAIN ANALYZE` (with per-operator rows, calls, and timing) |
+| **Joins & subqueries** | `INNER`, `LEFT`, `RIGHT`, `FULL OUTER`, `CROSS`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins (with runtime cardinality checks); `LATERAL` subqueries; correlated and multi-level nested subqueries (`EXISTS`, `IN`, `ANY`/`ALL`, scalar subqueries, `ARRAY(SELECT ...)`) |
+| **CTEs & set operations** | Non-recursive `WITH` CTEs (with CTE reuse), `WITH RECURSIVE` (`UNION` and `UNION ALL`), `UNION`, `INTERSECT`, and `EXCEPT` (`DISTINCT` and `ALL`) |
+| **Aggregations & grouping** | `GROUP BY`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUP BY DISTINCT`, bare `HAVING`, aggregate `FILTER (WHERE ...)`, general and multi-`DISTINCT` aggregates, `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`/`BOOL_*`/`BIT_*`/`STDDEV_*`/`VAR_*`/`STRING_AGG`/`ARRAY_AGG`, ordered-set aggregates (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`) |
+| **Window functions** | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`/`LEAD`, `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, and aggregate window functions; `ROWS`, `RANGE` (including offset and forward frames), and `GROUPS` frames; `EXCLUDE` modes; window `FILTER (WHERE ...)` |
+| **Clauses & expressions** | `DISTINCT`, `DISTINCT ON`, `ORDER BY`, `LIMIT` (including `0`, `NULL`/`ALL`), `OFFSET`, `FETCH FIRST ... WITH TIES`, `TABLESAMPLE SYSTEM \| BERNOULLI` (with constant `REPEATABLE`), `GREATEST`/`LEAST`, `SQLValueFunction` (e.g. `CURRENT_DATE`, `CURRENT_TIMESTAMP`), `RowExpr`/`RowCompareExpr`, dynamic `ArrayExpr` and `= ANY(array)` |
+| **Tables & storage** | Native PostgreSQL heap tables, populated materialized views, declarative partitioned and inherited tables (with static partition pruning and parallel multi-partition scan), PostgreSQL 18 `VIRTUAL` and `STORED` generated columns, session `TEMP TABLE`s |
+| **Data types & collations** | `bool`, `int2`/`int4`/`int8`/`oid`, `float4`/`float8`, `numeric` (up to precision 38, scale ≤ 18, including `NaN` and `±Infinity`), `text`/`varchar`/`char(n)` (`bpchar` trailing-space semantics, deterministic collations including collation-aware `MIN`/`MAX`/`ORDER BY`), `date`/`time`/`timetz`/`timestamp`/`timestamptz`/`interval`, `uuid`, `bytea`, enums, and 1D arrays |
 
-### Current limitations
+### Execution & numeric notes
 
-- PostgreSQL-specific features, collations, data types, and user-defined functions have limited coverage; queries involving row-level security are not admitted.
-- NUMERIC uses bounded precision, with 128-bit arithmetic and accumulators where applicable. Arbitrary precision beyond 128 bits and NaN/Infinity are unsupported; overflow and rounding can differ from PostgreSQL.
-- Parallel workers cannot access temporary table buffers. Some final execution stages, including final ordering, are serial.
-- EXPLAIN ANALYZE, special cursor modes, and DML are not executed by YAAP. NULL handling, MVCC snapshots, concurrent writes, permissions, and worker lifecycle should be evaluated for the intended workload; comprehensive coverage is not claimed.
+- **Bounded `NUMERIC` precision:** Declared `NUMERIC(p, s)` is supported up to `precision <= 38` and `0 <= scale <= 18`, including PostgreSQL `NaN`, `Infinity`, and `-Infinity`. Unconstrained `NUMERIC` defaults to `(18, 3)`. Columns with `precision <= 18` use scaled `int64` on hot paths (with automatic 128-bit overflow promotion in arithmetic), `SUM`/`AVG` use 128-bit accumulators, and wider decimals (precision 19–38) use 128-bit storage (interpreter-only, no LLVM deform JIT). Minor rounding and overflow differences compared to PostgreSQL's exact arbitrary-precision `NUMERIC` are intentional.
+- **Parallelism & serial phases:** Session `TEMP TABLE`s automatically execute in single-process leader-only mode (PostgreSQL parallel workers cannot access session-local temporary buffers). Some final execution stages, including final `ORDER BY`, have serial phases.
+- **`WITH RECURSIVE` boundaries:** `UNION` and `UNION ALL` recursive CTEs are supported; `SEARCH`/`CYCLE` clauses and correlated recursive CTEs (referencing outer `LATERAL` columns) remain on PostgreSQL.
+- **General coverage:** SQL coverage is focused on analytical workloads and is not exhaustive across all PostgreSQL-specific extensions, uncommon data types, and user-defined functions. MVCC snapshots, concurrent writes, permissions, and worker lifecycle should still be evaluated for the target workload.
+
+### Unsupported (handled by PostgreSQL)
+
+Queries in the following categories are not admitted to YAAP and execute on native PostgreSQL:
+
+- **DML, DDL, utility queries & row locks:** `INSERT`, `UPDATE`, `DELETE`, `MERGE`, DDL, utility statements wrapping queries (`CREATE TABLE AS`, `CREATE MATERIALIZED VIEW`, `COPY (SELECT ...)`), data-modifying CTEs, and `FOR UPDATE` / `FOR SHARE` row locking.
+- **Security policies:** Row-level security (`RLS`) and `security_barrier` views.
+- **Non-heap relations & MVCC system columns:** Non-heap table access methods, foreign tables (FDWs), unpopulated materialized views, sequences, and MVCC system columns (`xmin`, `xmax`, `cmin`, `cmax`).
+- **Functions & SRFs:** `VOLATILE` and `PARALLEL UNSAFE` / `PARALLEL RESTRICTED` functions; general set-returning functions (`SRF`, `FROM func(...)`, `LATERAL unnest(...)`).
+- **Special cursor options:** `SCROLL`, `NO SCROLL`, `INSENSITIVE`, `ASENSITIVE`, `WITH HOLD`, `BINARY`, `FAST_PLAN`, and `BACKWARD` / `REWIND` / `MARK-RESTORE` scan modes.
+- **Unbounded types & collations:** Arbitrary-precision `NUMERIC` (`precision > 38`, `scale > 18`, or negative scale), constrained domains (`CoerceToDomain`), nested/2D `ARRAY_AGG`, and hashing, grouping, distinct, joining, or ordering on non-deterministic ICU collations.
 
 ### Query admission and error handling
 
-Unsupported queries may remain on native PostgreSQL before admission. After YAAP accepts a query, execution failures are reported rather than silently restarting it on another engine.
-
-<details>
-<summary>Supported operations and numeric limits</summary>
-
-Supported joins include INNER, LEFT, RIGHT, FULL OUTER, SEMI, ANTI, MARK, and SINGLE. Supported operations also include DISTINCT, ROLLUP, GROUPING SETS, UNION, INTERSECT, EXCEPT, and Top-N. NUMERIC hot paths use scaled int64 with runtime promotion to 128-bit for arithmetic overflow; SUM / AVG use 128-bit accumulators, and decimal precision is bounded to 38 digits. Special cursor restrictions include SCROLL, HOLD, BACKWARD, REWIND, and MARK.
-
-</details>
+Unsupported queries remain on native PostgreSQL **before** admission. Once YAAP accepts a query, execution errors are raised immediately rather than silently restarting on PostgreSQL. To bypass YAAP explicitly for a session or query, run `SET pg_yaap.enabled = off;`.
 
 ## Roadmap
 
