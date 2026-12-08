@@ -76,15 +76,14 @@ public:
 	dsa_pointer input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	dsa_pointer                       input_schema_dp_;
 	dsa_pointer                       shared_payload_dp_;
 	std::unique_ptr<PhysicalOperator> producer_sink_;
 	OpDescriptor                     *desc_ = nullptr;
-	PgVector<OpDescriptor *>          desc_list_;
+
 };
 
 }  /* namespace pipeline */

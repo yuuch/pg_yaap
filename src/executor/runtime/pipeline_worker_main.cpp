@@ -191,7 +191,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				PipelineDsmLookup<Pipeline> lookup(epoch_mcxt);
 				PgVector<std::unique_ptr<Pipeline>> owned_pipelines{
 					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(epoch_mcxt)};
-				WorkerReconstructPipelines(ctl, rt.exec_ctx, owned_pipelines);
+				const void *plan_image_base = ResolvePlanImageBase(dsa, ctl);
+				AttachOperatorKernels(plan_image_base, ctl->plan_image_bytes,
+				                      ctl, rt.exec_ctx, owned_pipelines);
 				for (auto &pipeline : owned_pipelines)
 					lookup.Register(pipeline->id, pipeline.get());
 

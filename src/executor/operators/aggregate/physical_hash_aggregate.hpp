@@ -168,34 +168,7 @@ public:
 	uint32_t                           max_groups() const { return max_groups_; }
 	uint32_t                           perfect_hash_capacity() const { return perfect_hash_capacity_; }
 	OpDescriptor                      *desc() const { return desc_; }
-	const PgVector<OpDescriptor *>    &descs() const { return desc_list_; }
-
-	/*
-	 * Fix A2 (cross-pipeline shared instance): a single PhysicalHashAggregate
-	 * C++ instance is referenced by BOTH the producer pipeline (as sink) and
-	 * the consumer pipeline (as source) — Translator builds one tree, and
-	 * MetaPipeline's slicing reuses the same operator pointer in two Pipeline
-	 * objects (see pipeline_descriptor.cpp LeaderSerializePipelines source/
-	 * mid/sink switch arms calling AttachDescriptor on this same `this`).
-	 *
-	 * LeaderSerializePipelines allocates an INDEPENDENT DSA OpDescriptor
-	 * array per pipeline, so each AttachDescriptor call here corresponds to
-	 * a DIFFERENT DSA slot. We therefore record EVERY attached slot in
-	 * desc_list_ (push_back, never overwrite), and StoreSharedPayloadOnDescriptor
-	 * iterates desc_list_ to publish the shared payload pointer into ALL
-	 * slots — so workers reading from EITHER pipeline's slot see the same
-	 * shared AHT/TDC. Workers attach all aliases and retain their own role
-	 * descriptor as the primary slot for reads.
-	 *
-	 * Without per-slot fan-out, the leader writes to the LAST attach (P2.sink
-	 * slot) but workers running P1.source read from the P1 slot → mismatch →
-	 * ERROR "hash aggregate source payload not initialized".
-	 */
-	void AttachDescriptor(OpDescriptor *desc)
-	{
-		desc_ = desc;
-		desc_list_.push_back(desc);
-	}
+	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 protected:
 	dsa_pointer LayoutDpFromDescriptor() const;
@@ -213,7 +186,6 @@ private:
 	uint32_t                 max_groups_;
 	uint32_t                 perfect_hash_capacity_;
 	OpDescriptor            *desc_;
-	PgVector<OpDescriptor *> desc_list_;
 };
 
 }  /* namespace pipeline */

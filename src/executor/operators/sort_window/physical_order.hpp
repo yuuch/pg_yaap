@@ -170,8 +170,7 @@ public:
 	bool                               limit_with_ties() const { return limit_with_ties_; }
 	bool                               has_limit() const { return has_limit_; }
 	OpDescriptor                      *desc() const { return desc_; }
-	const PgVector<OpDescriptor *>    &descs() const { return desc_list_; }
-	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
+	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	dsa_pointer   sort_keys_dp_;
@@ -185,7 +184,7 @@ private:
 	bool          limit_with_ties_;
 	bool          has_limit_;
 	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
+
 };
 
 }  /* namespace pipeline */

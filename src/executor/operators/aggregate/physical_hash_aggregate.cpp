@@ -1274,11 +1274,7 @@ PhysicalHashAggregate::LayoutDpFromDescriptor() const
 dsa_pointer
 PhysicalHashAggregate::SharedPayloadDpFromDescriptor() const
 {
-	if (desc_ == nullptr)
-		return InvalidDsaPointer;
-	return desc_->kind == OpKind::PERFECT_HASH_AGGREGATE
-		? desc_->body.perfect_hash_agg.shared_payload
-		: desc_->body.hash_agg.shared_payload;
+	return LoadSharedPayloadFromDescriptor(this);
 }
 
 uint32_t

@@ -145,18 +145,25 @@ RecordOpStats(ExecCtx &ctx,
 {
 	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
 		return;
-	OpDescriptor *desc = GetOperatorDescriptor(op);
-	if (desc == nullptr)
+	if (!DsaPointerIsValid(ctx.control->stage_slots_root))
 		return;
-	pg_atomic_fetch_add_u64(&desc->stats.calls, 1);
+	OpDescriptor *desc = GetOperatorDescriptor(op);
+	if (desc == nullptr || desc->stage_id >= ctx.control->num_stages)
+		return;
+	auto *slots = static_cast<StageExecSlot *>(
+		dsa_get_address(ctx.dsa, ctx.control->stage_slots_root));
+	if (slots == nullptr)
+		return;
+	OpRuntimeStats &stats = slots[desc->stage_id].stats;
+	pg_atomic_fetch_add_u64(&stats.calls, 1);
 	if (rows > 0)
-		pg_atomic_fetch_add_u64(&desc->stats.rows_out, rows);
+		pg_atomic_fetch_add_u64(&stats.rows_out, rows);
 	if (has_start)
 	{
 		instr_time end;
 		INSTR_TIME_SET_CURRENT(end);
 		INSTR_TIME_SUBTRACT(end, start);
-		pg_atomic_fetch_add_u64(&desc->stats.elapsed_ns,
+		pg_atomic_fetch_add_u64(&stats.elapsed_ns,
 								static_cast<uint64_t>(INSTR_TIME_GET_NANOSEC(end)));
 	}
 }

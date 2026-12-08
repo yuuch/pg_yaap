@@ -191,8 +191,7 @@ public:
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
 	uint64_t    rank_limit() const { return rank_limit_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	dsa_pointer   layout_dp_;
@@ -205,7 +204,7 @@ private:
 	dsa_pointer   shared_payload_dp_;
 	OpDescriptor *desc_;
 	uint64_t      rank_limit_ = 0;
-	PgVector<OpDescriptor *> desc_list_;
+
 	PgVector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
 };
 

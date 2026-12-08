@@ -24,6 +24,7 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "expression/expr_executor.hpp"
+#include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "types/logical_type.hpp"
 #include "types/window_range_offset.hpp"
@@ -193,20 +194,20 @@ struct FilterInputDesc {
 };
 
 struct FilterOpBody {
-	dsa_pointer               input_schema;
-	SerializedExprProgramDesc program;
+	dsa_pointer                     input_schema;
+	yaap::core::FlatExprProgramDesc program;
 };
 
 /* -------------------------------------------------------------------------
  * Projection expression descriptor (POD).
  *
- * PhysicalProjection executes a serialized yaap::core::ExprProgram over
+ * PhysicalProjection executes an arena-packed yaap::core::ExprProgram over
  * PipelineChunk slots via yaap::core::ExprExecutor.
  * ------------------------------------------------------------------------- */
 struct ProjectOpBody {
-	dsa_pointer               input_schema;
-	dsa_pointer               output_schema;
-	SerializedExprProgramDesc program;
+	dsa_pointer                     input_schema;
+	dsa_pointer                     output_schema;
+	yaap::core::FlatExprProgramDesc program;
 };
 
 enum class HashJoinOutputSide : uint8_t {
@@ -361,7 +362,6 @@ struct HashJoinOpBody {
 	dsa_pointer               output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
 	dsa_pointer               filter_inputs;  /* HashJoinFilterInputDesc[n_filter_inputs] */
 	dsa_pointer               shared_payload;
-	dsa_pointer               probe_shared_payload;
 	dsa_pointer               runtime_filters[MAX_HASH_JOIN_RUNTIME_FILTERS]; /* optional HashJoinRuntimeFilter * */
 	SerializedExprProgramDesc filter_program;
 	uint16_t                  n_left_keys;
@@ -373,7 +373,8 @@ struct HashJoinOpBody {
 	uint8_t                   n_runtime_filters;
 	uint8_t                   runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS];
 	uint8_t                   null_aware_mark;
-	uint16_t                  _pad0;
+	uint8_t                   has_partition_probe;
+	uint8_t                   _pad0;
 	uint32_t                  max_rows;
 };
 
@@ -683,16 +684,14 @@ struct SeqScanOpBody {
 };
 
 struct HashAggOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer output_schema;       /* SchemaDescriptor */
-	dsa_pointer group_keys;          /* uint16_t[n_group_keys] */
-	dsa_pointer agg_funcs;           /* AggFuncDesc[n_agg_funcs] */
-	dsa_pointer layout;              /* TupleDataLayout serialized from PG Agg plan */
-	dsa_pointer shared_payload;      /* HashAggSharedPayload wrapper */
-	uint16_t    n_group_keys;
-	uint16_t    n_agg_funcs;
-	uint32_t    max_groups;
-	uint32_t    perfect_hash_capacity;
+	dsa_pointer                       input_schema;        /* SchemaDescriptor */
+	dsa_pointer                       output_schema;       /* SchemaDescriptor */
+	yaap::core::RelSlice<uint16_t>    group_keys;          /* arena-packed uint16_t[] */
+	yaap::core::RelSlice<AggFuncDesc> agg_funcs;           /* arena-packed AggFuncDesc[] */
+	dsa_pointer                       layout;              /* TupleDataLayout serialized from PG Agg plan */
+	dsa_pointer                       shared_payload;      /* HashAggSharedPayload wrapper */
+	uint32_t                          max_groups;
+	uint32_t                          perfect_hash_capacity;
 };
 
 struct MaterializeOpBody { dsa_pointer layout; dsa_pointer shared_payload; dsa_pointer scan; };
@@ -849,22 +848,44 @@ struct OutputOpBody {
 	 * appear in two pipelines but each pipeline references the operator via
 	 * a single child index).
 	 * ------------------------------------------------------------------------- */
+using OperatorId      = uint32_t;
+using StageId         = uint32_t;
+using SharedChannelId = uint32_t;
+inline constexpr uint32_t kInvalidRuntimeId = UINT32_MAX;
+
 struct OpRuntimeStats {
 	pg_atomic_uint64 rows_out;
 	pg_atomic_uint64 elapsed_ns;
 	pg_atomic_uint64 calls;
 };
 
-struct OpDescriptor {
-	OpKind   kind;
-	uint8_t  n_children;
-	uint16_t _pad0;
-	uint32_t child_indices[4];
-	/* One identity across all occurrences of an operator. Probe occurrences
-	 * also carry the identity of the build payload they consume. */
-	uint32_t operator_id;
-	uint32_t build_operator_id;
+/* Per-stage mutable execution slot in DSA, indexed by OpDescriptor::stage_id. */
+struct StageExecSlot {
+	OperatorId     operator_id;
+	int32_t        pipeline_id;
 	OpRuntimeStats stats;
+};
+
+/* Cross-stage mutable shared-state channel in DSA, indexed by SharedChannelId. */
+struct SharedChannelState {
+	OperatorId       owner_operator_id;
+	StageId          producer_stage_id;
+	StageId          last_consumer_stage_id;
+	uint32_t         _pad0;
+	pg_atomic_uint64 payload_dp;
+};
+
+struct OpDescriptor {
+	OpKind          kind;
+	uint8_t         n_children;
+	uint16_t        _pad0;
+	uint32_t        child_indices[4];
+	/* Orthogonal runtime identities: operator ownership, per-pipeline stage
+	 * execution slot, and cross-stage shared-state channel handles. */
+	OperatorId      operator_id;
+	StageId         stage_id;
+	SharedChannelId shared_channel_id;
+	SharedChannelId secondary_channel_id;
 
 	union OpBodyUnion {
 		SeqScanOpBody seq_scan;
@@ -887,28 +908,49 @@ struct OpDescriptor {
 	} body;
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 PipelineDescriptor: one entry per pipeline inside a MetaPipeline
- * bundle. `ops` is a dsa_pointer to OpDescriptor[op_count].
- *
- * `global_source_state` / `global_sink_state` start at InvalidDsaPointer at
- * serialize time; operator payloads are published through the corresponding
- * OpDescriptor aliases before dependent tasks are queued.
- *
- * `task_slot_next` is a per-pipeline atomic morsel cursor used by the
- * scheduler to hand out PipelineTask slots round-robin.
- * ------------------------------------------------------------------------- */
-struct PipelineDescriptor {
-	int32              pipeline_id;
-	int32              op_count;
-	dsa_pointer        ops;                  /* OpDescriptor[op_count] */
-	dsa_pointer        global_source_state;  /* lazy; set by leader on first Get */
-	dsa_pointer        global_sink_state;    /* lazy; set by leader on first Get */
-	pg_atomic_uint32   task_slot_next;
-	uint32_t           _pad;
+static_assert(std::is_trivially_copyable_v<OpDescriptor>,
+              "OpDescriptor must be trivially copyable for CompiledPlanArena");
+static_assert(std::is_standard_layout_v<OpDescriptor>,
+              "OpDescriptor must be standard-layout for CompiledPlanArena");
+
+/* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */
+struct PipelineSpec {
+	int32_t  pipeline_id;
+	uint32_t stage_offset; /* start index inside CompiledPlanHeader::stages */
+	uint32_t stage_count;  /* number of stages (source + mid ops + sink) */
+	uint32_t _pad0;
 };
 
-/* Lazy GlobalSinkState publication helpers using `OpDescriptor *desc_`. */
+/* Immutable cross-stage channel specification packed inside CompiledPlanImage. */
+struct SharedChannelSpec {
+	OperatorId  owner_operator_id;
+	StageId     producer_stage_id;
+	StageId     last_consumer_stage_id;
+	uint32_t    _pad0;
+	dsa_pointer initial_payload_dp;
+};
+
+inline constexpr uint32_t kCompiledPlanBinaryAbiTag =
+	static_cast<uint32_t>((sizeof(OpDescriptor) << 16) ^
+	                      (sizeof(PipelineSpec) << 8) ^
+	                      sizeof(SharedChannelSpec));
+
+/* 64B-aligned immutable header at byte offset 0 of every CompiledPlanImage. */
+struct alignas(64) CompiledPlanHeader {
+	uint32_t                                magic;
+	uint32_t                                binary_abi_tag;
+	uint32_t                                total_bytes;
+	uint32_t                                max_alignment;
+	uint32_t                                num_pipelines;
+	uint32_t                                num_operators;
+	uint32_t                                num_stages;
+	uint32_t                                num_shared_channels;
+	yaap::core::RelSlice<PipelineSpec>      pipelines;
+	yaap::core::RelSlice<OpDescriptor>      stages;
+	yaap::core::RelSlice<SharedChannelSpec> channels;
+};
+
+/* Stage / SharedChannelState access helpers. */
 OpDescriptor *GetOperatorDescriptor(const PhysicalOperator *op);
 const char *OpKindName(OpKind kind) noexcept;
 void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
@@ -919,31 +961,27 @@ void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
 dsa_pointer     SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa);
 
 /* -------------------------------------------------------------------------
- * §8.5.4.3 Leader entry point.
- *
- * Walks `bundle` (one MetaPipeline tree, post-Translate) and emits a single
- * dsa-rooted PipelineDescriptor[] block. Returns the dsa_pointer that the
- * leader installs into PipelineSharedControl.pipelines_root.
- *
- * Serializes one MetaPipeline bundle into a DSA-rooted PipelineDescriptor[]
- * block for publication through PipelineSharedControl.pipelines_root.
+ * CompiledPlanImage lifecycle & symmetric Leader/Worker kernel attachment.
  * ------------------------------------------------------------------------- */
-dsa_pointer LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa);
-void FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines);
+yaap::core::FrozenCompiledPlan CompilePlanImage(MetaPipelineBundle &bundle,
+                                                dsa_area *dsa);
+const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
+                             dsa_area *dsa,
+                             PipelineSharedControl *ctl,
+                             bool publish_to_dsa);
+const void *ResolvePlanImageBase(dsa_area *dsa,
+                                 const PipelineSharedControl *ctl);
+void FreePublishedPlanImage(dsa_area *dsa,
+                            const void *local_plan_image,
+                            uint32_t local_plan_bytes,
+                            PipelineSharedControl *ctl);
 
-/* -------------------------------------------------------------------------
- * §8.5.4.4 Worker entry point.
- *
- * Reads `ctl->pipelines_root` from the attached DSA, placement-news every
- * PhysicalOperator into `worker_ctx.mcxt`, builds the C++ Pipeline objects,
- * and appends them to `out` in pipeline_id order.
- *
- * Reconstructs per-process Pipeline / PhysicalOperator objects from the
- * attached descriptor IR and appends them to `out` in pipeline_id order.
- * ------------------------------------------------------------------------- */
-void WorkerReconstructPipelines(PipelineSharedControl                 *ctl,
-                                ExecCtx                               &worker_ctx,
-                                PgVector<std::unique_ptr<Pipeline>>   &out);
+/* Symmetric Leader & Background Worker kernel attachment entry point. */
+void AttachOperatorKernels(const void                          *plan_image_base,
+                           uint32_t                             plan_image_bytes,
+                           PipelineSharedControl               *ctl,
+                           ExecCtx                             &exec_ctx,
+                           PgVector<std::unique_ptr<Pipeline>> &out);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

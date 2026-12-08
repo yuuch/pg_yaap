@@ -151,8 +151,7 @@ public:
 	dsa_pointer   layout_dp() const { return layout_dp_; }
 	dsa_pointer   shared_payload_dp() const { return shared_payload_dp_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 	void BindLeaderOutputSession(LeaderOutputSession *session) override
 	{
@@ -180,7 +179,7 @@ private:
 	dsa_pointer          layout_dp_;
 	dsa_pointer          shared_payload_dp_;
 	OpDescriptor        *desc_;
-	PgVector<OpDescriptor *> desc_list_;
+
 	LeaderOutputSession *leader_session_ = nullptr;
 };
 

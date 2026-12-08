@@ -88,8 +88,7 @@ public:
 	dsa_pointer shared_payload_dp() const;
 	uint32_t max_rows() const { return max_rows_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	dsa_pointer  left_input_schema_dp_;
@@ -101,7 +100,6 @@ private:
 	dsa_pointer  shared_payload_dp_;
 	uint32_t     max_rows_;
 	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
 };
 
 }  /* namespace pipeline */

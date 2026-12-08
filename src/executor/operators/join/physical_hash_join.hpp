@@ -240,8 +240,7 @@ public:
 	uint16_t n_right_keys() const { return n_right_keys_; }
 	uint32_t max_rows() const { return max_rows_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	std::unique_ptr<PhysicalOperator> probe_stage_;
@@ -268,7 +267,6 @@ private:
 	uint16_t     n_right_keys_;
 	uint32_t     max_rows_;
 	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
 };
 
 }  /* namespace pipeline */

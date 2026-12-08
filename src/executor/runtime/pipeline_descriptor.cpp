@@ -101,40 +101,6 @@ DeserializeExprProgram(dsa_area *dsa, const SerializedExprProgramDesc &desc)
 namespace {
 
 static void
-SerializeUInt16Vector(const PgVector<uint16_t> &values,
-					   dsa_area *dsa,
-					   dsa_pointer *out_dp,
-					   uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(uint16_t) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(uint16_t) * values.size());
-}
-
-static void
-SerializeAggFuncVector(const PgVector<AggFuncDesc> &values,
-					 dsa_area *dsa,
-					 dsa_pointer *out_dp,
-					 uint16_t *out_count)
-{
-	*out_count = static_cast<uint16_t>(values.size());
-	if (values.empty())
-	{
-		*out_dp = InvalidDsaPointer;
-		return;
-	}
-
-	*out_dp = dsa_allocate0(dsa, sizeof(AggFuncDesc) * values.size());
-	std::memcpy(dsa_get_address(dsa, *out_dp), values.data(), sizeof(AggFuncDesc) * values.size());
-}
-
-static void
 EmitSeqScan(const PhysicalSeqScan &op, OpDescriptor &out)
 {
 	out.kind = OpKind::SEQ_SCAN;
@@ -199,7 +165,9 @@ EmitValuesScan(const PhysicalValuesScan &op, OpDescriptor &out)
 }
 
 static void
-EmitHashAgg(const PhysicalHashAggregate &op, OpDescriptor &out, dsa_area *dsa)
+EmitHashAgg(const PhysicalHashAggregate &op,
+            OpDescriptor &out,
+            yaap::core::CompiledPlanArenaBuilder &arena)
 {
 	out.kind = op.type() == PhysicalOperatorType::PERFECT_HASH_AGGREGATE
 		? OpKind::PERFECT_HASH_AGGREGATE
@@ -214,8 +182,8 @@ EmitHashAgg(const PhysicalHashAggregate &op, OpDescriptor &out, dsa_area *dsa)
 	body.shared_payload = op.shared_payload_dp();
 	body.max_groups = op.max_groups();
 	body.perfect_hash_capacity = op.perfect_hash_capacity();
-	SerializeUInt16Vector(op.group_keys(), dsa, &body.group_keys, &body.n_group_keys);
-	SerializeAggFuncVector(op.agg_funcs(), dsa, &body.agg_funcs, &body.n_agg_funcs);
+	body.group_keys = arena.AppendSlice(op.group_keys().data(), op.group_keys().size());
+	body.agg_funcs = arena.AppendSlice(op.agg_funcs().data(), op.agg_funcs().size());
 }
 
 static void
@@ -280,12 +248,14 @@ EmitOutput(const OutputSink &op, OpDescriptor &out)
 }
 
 static void
-EmitFilter(const PhysicalFilter &op, OpDescriptor &out, dsa_area *dsa)
+EmitFilter(const PhysicalFilter &op,
+           OpDescriptor &out,
+           yaap::core::CompiledPlanArenaBuilder &arena)
 {
 	out.kind = OpKind::FILTER;
 	out.n_children = 0;
 	out.body.filter.input_schema = op.input_schema_dp();
-	out.body.filter.program = SerializeExprProgram(op.program(), dsa);
+	out.body.filter.program = arena.PackExprProgram(op.program());
 }
 
 static void
@@ -311,17 +281,19 @@ EmitExpandRows(const PhysicalExpandRows &op, OpDescriptor &out)
 }
 
 static void
-EmitProjection(const PhysicalProjection &op, OpDescriptor &out, dsa_area *dsa)
+EmitProjection(const PhysicalProjection &op,
+               OpDescriptor &out,
+               yaap::core::CompiledPlanArenaBuilder &arena)
 {
 	out.kind = OpKind::PROJECTION;
 	out.n_children = 0;
 	out.body.project.input_schema = op.input_schema_dp();
 	out.body.project.output_schema = op.output_schema_dp();
-	out.body.project.program = SerializeExprProgram(op.program(), dsa);
+	out.body.project.program = arena.PackExprProgram(op.program());
 }
 
 static void
-EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
+EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out, bool has_partition_probe)
 {
 	out.kind = OpKind::HASH_JOIN;
 	out.n_children = 0;
@@ -343,6 +315,8 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 		out.body.hash_join.runtime_filter_key_idx[i] = op.runtime_filter_key_idx(i);
 	}
 	out.body.hash_join.null_aware_mark = op.null_aware_mark() ? 1 : 0;
+	out.body.hash_join.has_partition_probe = has_partition_probe ? 1 : 0;
+	out.body.hash_join._pad0 = 0;
 	out.body.hash_join.n_left_keys = op.n_left_keys();
 	out.body.hash_join.n_right_keys = op.n_right_keys();
 	out.body.hash_join.output_column_count = op.output_column_count();
@@ -355,9 +329,8 @@ EmitHashJoin(const PhysicalHashJoin &op, OpDescriptor &out)
 static void
 EmitHashJoinProbe(const PhysicalHashJoinProbe &op, OpDescriptor &out)
 {
-	EmitHashJoin(op.join(), out);
+	EmitHashJoin(op.join(), out, true);
 	out.kind = OpKind::HASH_JOIN_PROBE;
-	out.body.hash_join.probe_shared_payload = InvalidDsaPointer;
 }
 
 static void
@@ -377,7 +350,10 @@ EmitCrossProduct(const PhysicalCrossProduct &op, OpDescriptor &out)
 }
 
 static std::unique_ptr<PhysicalOperator>
-ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
+ReconstructOp(const OpDescriptor &op,
+              const void *plan_image_base,
+              uint32_t plan_image_bytes,
+              ExecCtx &ctx)
 {
 	(void) ctx;
 	switch (op.kind)
@@ -441,17 +417,17 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 				? op.body.perfect_hash_agg
 				: op.body.hash_agg;
 			PgVector<uint16_t> group_keys;
-			if (body.n_group_keys > 0 && DsaPointerIsValid(body.group_keys))
+			if (!body.group_keys.empty())
 			{
-				auto *keys = static_cast<uint16_t *>(dsa_get_address(ctx.dsa, body.group_keys));
-				group_keys.assign(keys, keys + body.n_group_keys);
+				const uint16_t *keys = body.group_keys.Resolve(plan_image_base, plan_image_bytes);
+				group_keys.assign(keys, keys + body.group_keys.count);
 			}
 
 			PgVector<AggFuncDesc> agg_funcs;
-			if (body.n_agg_funcs > 0 && DsaPointerIsValid(body.agg_funcs))
+			if (!body.agg_funcs.empty())
 			{
-				auto *aggs = static_cast<AggFuncDesc *>(dsa_get_address(ctx.dsa, body.agg_funcs));
-				agg_funcs.assign(aggs, aggs + body.n_agg_funcs);
+				const AggFuncDesc *aggs = body.agg_funcs.Resolve(plan_image_base, plan_image_bytes);
+				agg_funcs.assign(aggs, aggs + body.agg_funcs.count);
 			}
 
 			if (op.kind == OpKind::PERFECT_HASH_AGGREGATE)
@@ -522,7 +498,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 		{
 			return std::make_unique<PhysicalFilter>(
 				op.body.filter.input_schema,
-				DeserializeExprProgram(ctx.dsa, op.body.filter.program),
+				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
+					plan_image_base, plan_image_bytes, op.body.filter.program),
 				const_cast<OpDescriptor *>(&op));
 		}
 
@@ -549,7 +526,8 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 			return std::make_unique<PhysicalProjection>(
 				op.body.project.input_schema,
 				op.body.project.output_schema,
-				DeserializeExprProgram(ctx.dsa, op.body.project.program),
+				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
+					plan_image_base, plan_image_bytes, op.body.project.program),
 				const_cast<OpDescriptor *>(&op));
 		}
 
@@ -607,77 +585,74 @@ ReconstructOp(const OpDescriptor &op, ExecCtx &ctx)
 	return nullptr;
 }
 
-using DescriptorAliases = PgUnorderedMap<uint32_t, PgVector<OpDescriptor *>>;
-
-template <typename Operator>
-static void
-AttachDescriptorAliases(Operator &op, OpDescriptor &primary,
-                        const PgVector<OpDescriptor *> &aliases)
+static bool
+OperatorNeedsSharedChannel(PhysicalOperatorType type) noexcept
 {
-	for (auto *desc : aliases)
-		if (desc != &primary)
-			op.AttachDescriptor(desc);
-	op.AttachDescriptor(&primary);
+	switch (type)
+	{
+		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::EXPAND_ROWS:
+		case PhysicalOperatorType::PROJECTION:
+			return false;
+		default:
+			return true;
+	}
 }
 
-static std::unique_ptr<PhysicalOperator>
-ReconstructWithAliases(OpDescriptor &desc, ExecCtx &ctx, const DescriptorAliases &aliases)
+static dsa_pointer
+InitialSharedPayloadDp(const PhysicalOperator *op) noexcept
 {
-	auto op = ReconstructOp(desc, ctx);
-	const auto &group = aliases.at(desc.operator_id);
-	switch (desc.kind)
+	if (op == nullptr)
+		return InvalidDsaPointer;
+	switch (op->type())
 	{
-		case OpKind::SEQ_SCAN:
-			AttachDescriptorAliases(static_cast<PhysicalSeqScan &>(*op), desc, group);
-			break;
-		case OpKind::DELIM_SCAN:
-			AttachDescriptorAliases(static_cast<PhysicalDelimScan &>(*op), desc, group);
-			break;
-		case OpKind::DUMMY_SCAN:
-			AttachDescriptorAliases(static_cast<PhysicalDummyScan &>(*op), desc, group);
-			break;
-		case OpKind::VALUES_SCAN:
-			AttachDescriptorAliases(static_cast<PhysicalValuesScan &>(*op), desc, group);
-			break;
-		case OpKind::HASH_AGGREGATE:
-		case OpKind::PERFECT_HASH_AGGREGATE:
-			AttachDescriptorAliases(static_cast<PhysicalHashAggregate &>(*op), desc, group);
-			break;
-		case OpKind::ORDER:
-			AttachDescriptorAliases(static_cast<PhysicalOrder &>(*op), desc, group);
-			break;
-		case OpKind::TOP_N:
-			AttachDescriptorAliases(static_cast<PhysicalTopN &>(*op), desc, group);
-			break;
-		case OpKind::WINDOW:
-			AttachDescriptorAliases(static_cast<PhysicalWindow &>(*op), desc, group);
-			break;
-		case OpKind::OUTPUT:
-			AttachDescriptorAliases(static_cast<OutputSink &>(*op), desc, group);
-			break;
-		case OpKind::HASH_JOIN:
-			AttachDescriptorAliases(static_cast<PhysicalHashJoin &>(*op), desc, group);
-			break;
-		case OpKind::HASH_JOIN_PROBE:
-		{
-			auto &probe = static_cast<PhysicalHashJoinProbe &>(*op);
-			AttachDescriptorAliases(probe, desc, group);
-			AttachDescriptorAliases(probe.join(), desc, aliases.at(desc.build_operator_id));
-			break;
-		}
-		case OpKind::CROSS_PRODUCT:
-			AttachDescriptorAliases(static_cast<PhysicalCrossProduct &>(*op), desc, group);
-			break;
-		case OpKind::LIMIT:
-			AttachDescriptorAliases(static_cast<PhysicalLimit &>(*op), desc, group);
-			break;
-		case OpKind::FILTER:
-		case OpKind::EXPAND_ROWS:
-		case OpKind::PROJECTION:
-		case OpKind::MATERIALIZE:
-			break;
+		case PhysicalOperatorType::SEQ_SCAN:
+			return static_cast<const PhysicalSeqScan *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::DELIM_SCAN:
+			return static_cast<const PhysicalDelimScan *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::DUMMY_SCAN:
+			return static_cast<const PhysicalDummyScan *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::VALUES_SCAN:
+			return static_cast<const PhysicalValuesScan *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::MATERIALIZE:
+			return static_cast<const PhysicalMaterialize *>(op)->payload_dp;
+		case PhysicalOperatorType::HASH_AGGREGATE:
+		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
+			return static_cast<const PhysicalHashAggregate *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::ORDER:
+			return static_cast<const PhysicalOrder *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::TOP_N:
+			return static_cast<const PhysicalTopN *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::WINDOW:
+			return static_cast<const PhysicalWindow *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::OUTPUT:
+			return static_cast<const OutputSink *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::HASH_JOIN:
+			return static_cast<const PhysicalHashJoin *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			return static_cast<const PhysicalCrossProduct *>(op)->shared_payload_dp();
+		case PhysicalOperatorType::LIMIT:
+			return static_cast<const PhysicalLimit *>(op)->shared_payload_dp();
+		default:
+			return InvalidDsaPointer;
 	}
-	return op;
+}
+
+static void
+BindChannelsForReconstructedOp(PhysicalOperator &op,
+                               const OpDescriptor &desc,
+                               SharedChannelState *channels,
+                               uint32_t num_channels)
+{
+	SharedChannelState *primary = (channels != nullptr && desc.shared_channel_id < num_channels)
+		? &channels[desc.shared_channel_id]
+		: nullptr;
+	SharedChannelState *secondary = (channels != nullptr && desc.secondary_channel_id < num_channels)
+		? &channels[desc.secondary_channel_id]
+		: nullptr;
+	op.BindSharedChannels(primary, secondary);
+	if (desc.kind == OpKind::HASH_JOIN_PROBE)
+		static_cast<PhysicalHashJoinProbe &>(op).join().BindSharedChannels(primary, nullptr);
 }
 
 }  /* namespace */
@@ -690,219 +665,331 @@ SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa)
 	return layout_dp;
 }
 
-dsa_pointer
-LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa)
+yaap::core::FrozenCompiledPlan
+CompilePlanImage(MetaPipelineBundle &bundle, dsa_area *dsa)
 {
 	if (bundle.pipelines.empty())
-		return InvalidDsaPointer;
+		return yaap::core::FrozenCompiledPlan{};
 
 	const size_t pipeline_count = bundle.pipelines.size();
-	dsa_pointer root_dp = dsa_allocate0(dsa, sizeof(PipelineDescriptor) * pipeline_count);
-	auto *root = static_cast<PipelineDescriptor *>(dsa_get_address(dsa, root_dp));
+	PgUnorderedMap<const PhysicalOperator *, OperatorId> operator_ids;
+	PgUnorderedMap<const PhysicalOperator *, SharedChannelId> channel_ids;
+	PgUnorderedMap<const PhysicalHashJoin *, bool> join_has_probe;
+	PgVector<SharedChannelSpec> channel_specs;
 
-	PgUnorderedMap<const PhysicalOperator *, uint32_t> operator_ids;
-	auto operator_id = [&](const PhysicalOperator *op) {
-		return operator_ids.emplace(op, static_cast<uint32_t>(operator_ids.size())).first->second;
+	auto get_operator_id = [&](const PhysicalOperator *op) -> OperatorId {
+		return operator_ids.emplace(op, static_cast<OperatorId>(operator_ids.size())).first->second;
 	};
-	auto set_operator_ids = [&](OpDescriptor &desc, const PhysicalOperator *op) {
-		desc.operator_id = operator_id(op);
+	auto get_channel_id = [&](const PhysicalOperator *op, bool is_probe_secondary) -> SharedChannelId {
+		if (!is_probe_secondary && !OperatorNeedsSharedChannel(op->type()))
+			return kInvalidRuntimeId;
+		auto it = channel_ids.find(op);
+		if (it != channel_ids.end())
+			return it->second;
+		const SharedChannelId cid = static_cast<SharedChannelId>(channel_specs.size());
+		channel_ids.emplace(op, cid);
+		SharedChannelSpec spec{};
+		spec.owner_operator_id = get_operator_id(op);
+		spec.producer_stage_id = kInvalidRuntimeId;
+		spec.last_consumer_stage_id = kInvalidRuntimeId;
+		spec._pad0 = 0;
+		spec.initial_payload_dp = is_probe_secondary ? InvalidDsaPointer : InitialSharedPayloadDp(op);
+		channel_specs.push_back(spec);
+		return cid;
+	};
+
+	/* Pass 1: count stages and assign orthogonal OperatorId / SharedChannelId. */
+	uint32_t total_stages = 0;
+	for (const auto &pipeline_uptr : bundle.pipelines)
+	{
+		const Pipeline &pipeline = *pipeline_uptr;
+		auto register_op = [&](const PhysicalOperator *op) {
+			(void) get_operator_id(op);
+			if (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
+			{
+				const auto &join = static_cast<const PhysicalHashJoinProbe *>(op)->join();
+				join_has_probe[&join] = true;
+				(void) get_channel_id(&join, false);
+				(void) get_channel_id(op, true);
+			}
+			else
+			{
+				(void) get_channel_id(op, false);
+			}
+		};
+		register_op(pipeline.source);
+		for (const PhysicalOperator *mid : pipeline.ops)
+			register_op(mid);
+		register_op(pipeline.sink);
+		total_stages += static_cast<uint32_t>(2 + pipeline.ops.size());
+	}
+
+	yaap::core::CompiledPlanArenaBuilder arena;
+	(void) arena.ReserveHeader<CompiledPlanHeader>();
+	const auto pipelines_slice = arena.AllocateSlice<PipelineSpec>(pipeline_count);
+	const auto stages_slice = arena.AllocateSlice<OpDescriptor>(total_stages);
+	const auto channels_slice = arena.AllocateSlice<SharedChannelSpec>(channel_specs.size());
+
+	/* Pass 2: emit immutable OpDescriptor stages into the relocatable arena. */
+	StageId next_stage_id = 0;
+	auto emit_stage_into_arena = [&](PhysicalOperator *op,
+	                                 bool is_source_stage,
+	                                 bool is_sink_stage) -> StageId {
+		const StageId sid = next_stage_id++;
+		OpDescriptor desc{};
+		desc.operator_id = get_operator_id(op);
+		desc.stage_id = sid;
+		desc.shared_channel_id = kInvalidRuntimeId;
+		desc.secondary_channel_id = kInvalidRuntimeId;
+
 		if (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
-			desc.build_operator_id = operator_id(&static_cast<const PhysicalHashJoinProbe *>(op)->join());
+		{
+			auto &probe = static_cast<PhysicalHashJoinProbe &>(*op);
+			desc.shared_channel_id = get_channel_id(&probe.join(), false);
+			desc.secondary_channel_id = get_channel_id(op, true);
+			channel_specs[desc.shared_channel_id].last_consumer_stage_id = sid;
+			if (channel_specs[desc.secondary_channel_id].producer_stage_id == kInvalidRuntimeId)
+				channel_specs[desc.secondary_channel_id].producer_stage_id = sid;
+			channel_specs[desc.secondary_channel_id].last_consumer_stage_id = sid;
+		}
+		else
+		{
+			desc.shared_channel_id = get_channel_id(op, false);
+			if (desc.shared_channel_id < channel_specs.size())
+			{
+				SharedChannelSpec &ch = channel_specs[desc.shared_channel_id];
+				if (is_sink_stage || ch.producer_stage_id == kInvalidRuntimeId)
+					ch.producer_stage_id = sid;
+				if (!is_sink_stage)
+					ch.last_consumer_stage_id = sid;
+			}
+		}
+
+		switch (op->type())
+		{
+			case PhysicalOperatorType::MATERIALIZE:
+			{
+				const auto &mat = static_cast<const PhysicalMaterialize &>(*op);
+				EmitMaterialize(mat, desc);
+				if (is_source_stage && dsa != nullptr && DsaPointerIsValid(mat.payload_dp))
+				{
+					auto *shared = static_cast<MaterializeShared *>(
+						dsa_get_address(dsa, mat.payload_dp));
+					pg_atomic_fetch_add_u32(&shared->remaining_consumers, 1);
+				}
+				break;
+			}
+			case PhysicalOperatorType::SEQ_SCAN:
+				EmitSeqScan(static_cast<const PhysicalSeqScan &>(*op), desc);
+				break;
+			case PhysicalOperatorType::DELIM_SCAN:
+				EmitDelimScan(static_cast<const PhysicalDelimScan &>(*op), desc);
+				break;
+			case PhysicalOperatorType::DUMMY_SCAN:
+				EmitDummyScan(static_cast<const PhysicalDummyScan &>(*op), desc);
+				break;
+			case PhysicalOperatorType::VALUES_SCAN:
+				EmitValuesScan(static_cast<const PhysicalValuesScan &>(*op), desc);
+				break;
+			case PhysicalOperatorType::HASH_AGGREGATE:
+			case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
+				EmitHashAgg(static_cast<const PhysicalHashAggregate &>(*op), desc, arena);
+				break;
+			case PhysicalOperatorType::ORDER:
+				EmitOrder(static_cast<const PhysicalOrder &>(*op), desc, dsa);
+				break;
+			case PhysicalOperatorType::TOP_N:
+				EmitTopN(static_cast<const PhysicalTopN &>(*op), desc);
+				break;
+			case PhysicalOperatorType::WINDOW:
+				EmitWindow(static_cast<const PhysicalWindow &>(*op), desc);
+				break;
+			case PhysicalOperatorType::OUTPUT:
+				EmitOutput(static_cast<const OutputSink &>(*op), desc);
+				break;
+			case PhysicalOperatorType::FILTER:
+				EmitFilter(static_cast<const PhysicalFilter &>(*op), desc, arena);
+				break;
+			case PhysicalOperatorType::LIMIT:
+				EmitLimit(static_cast<const PhysicalLimit &>(*op), desc);
+				break;
+			case PhysicalOperatorType::EXPAND_ROWS:
+				EmitExpandRows(static_cast<const PhysicalExpandRows &>(*op), desc);
+				break;
+			case PhysicalOperatorType::PROJECTION:
+				EmitProjection(static_cast<const PhysicalProjection &>(*op), desc, arena);
+				break;
+			case PhysicalOperatorType::HASH_JOIN_PROBE:
+				EmitHashJoinProbe(static_cast<const PhysicalHashJoinProbe &>(*op), desc);
+				break;
+			case PhysicalOperatorType::HASH_JOIN:
+			{
+				const auto &hj = static_cast<const PhysicalHashJoin &>(*op);
+				EmitHashJoin(hj, desc, join_has_probe.find(&hj) != join_has_probe.end());
+				break;
+			}
+			case PhysicalOperatorType::CROSS_PRODUCT:
+				EmitCrossProduct(static_cast<const PhysicalCrossProduct &>(*op), desc);
+				break;
+			default:
+				elog(ERROR, "pg_yaap: unsupported operator type %u in CompilePlanImage",
+				     static_cast<unsigned>(op->type()));
+		}
+
+		/* Arena buffer may reallocate during Emit*, so write back via fresh pointer. */
+		arena.MutableSlicePtr(stages_slice)[sid] = desc;
+		return sid;
 	};
 
 	for (const auto &pipeline_uptr : bundle.pipelines)
 	{
 		const Pipeline &pipeline = *pipeline_uptr;
-		PipelineDescriptor &pd = root[pipeline.id];
-		pd.pipeline_id = pipeline.id;
-		pd.op_count = 2 + static_cast<int32>(pipeline.ops.size());
-		pd.global_source_state = InvalidDsaPointer;
-		pd.global_sink_state = InvalidDsaPointer;
-		pg_atomic_init_u32(&pd.task_slot_next, 0);
-
-		pd.ops = dsa_allocate0(dsa, sizeof(OpDescriptor) * pd.op_count);
-		auto *ops = static_cast<OpDescriptor *>(dsa_get_address(dsa, pd.ops));
-
-		set_operator_ids(ops[0], pipeline.source);
-		for (size_t i = 0; i < pipeline.ops.size(); ++i)
-			set_operator_ids(ops[i + 1], pipeline.ops[i]);
-		set_operator_ids(ops[pd.op_count - 1], pipeline.sink);
-
-		int32 idx = 0;
-		switch (pipeline.source->type())
-        {
-            case PhysicalOperatorType::MATERIALIZE:
-            {
-                const auto &mat = static_cast<const PhysicalMaterialize &>(*pipeline.source);
-                EmitMaterialize(mat, ops[idx++]);
-                if (DsaPointerIsValid(mat.payload_dp)) {
-                    auto *shared = static_cast<MaterializeShared *>(
-                        dsa_get_address(dsa, mat.payload_dp));
-                    pg_atomic_fetch_add_u32(&shared->remaining_consumers, 1);
-                }
-                break;
-            }
-			case PhysicalOperatorType::SEQ_SCAN:
-				EmitSeqScan(static_cast<const PhysicalSeqScan &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalSeqScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::DELIM_SCAN:
-				EmitDelimScan(static_cast<const PhysicalDelimScan &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalDelimScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::DUMMY_SCAN:
-				EmitDummyScan(static_cast<const PhysicalDummyScan &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalDummyScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::VALUES_SCAN:
-				EmitValuesScan(static_cast<const PhysicalValuesScan &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalValuesScan &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::HASH_AGGREGATE:
-			case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
-				EmitHashAgg(static_cast<const PhysicalHashAggregate &>(*pipeline.source), ops[idx], dsa);
-				static_cast<PhysicalHashAggregate &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::ORDER:
-				EmitOrder(static_cast<const PhysicalOrder &>(*pipeline.source), ops[idx], dsa);
-				static_cast<PhysicalOrder &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::TOP_N:
-				EmitTopN(static_cast<const PhysicalTopN &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalTopN &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::WINDOW:
-				EmitWindow(static_cast<const PhysicalWindow &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalWindow &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::FILTER:
-				EmitFilter(static_cast<const PhysicalFilter &>(*pipeline.source), ops[idx++], dsa);
-				break;
-			case PhysicalOperatorType::EXPAND_ROWS:
-				EmitExpandRows(static_cast<const PhysicalExpandRows &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalExpandRows &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::PROJECTION:
-				EmitProjection(static_cast<const PhysicalProjection &>(*pipeline.source), ops[idx++], dsa);
-				break;
-			case PhysicalOperatorType::HASH_JOIN_PROBE:
-				EmitHashJoinProbe(static_cast<const PhysicalHashJoinProbe &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalHashJoinProbe &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::HASH_JOIN:
-				EmitHashJoin(static_cast<const PhysicalHashJoin &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalHashJoin &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			case PhysicalOperatorType::CROSS_PRODUCT:
-				EmitCrossProduct(static_cast<const PhysicalCrossProduct &>(*pipeline.source), ops[idx]);
-				static_cast<PhysicalCrossProduct &>(*pipeline.source).AttachDescriptor(&ops[idx]);
-				idx++;
-				break;
-			default:
-				elog(ERROR, "pg_yaap: unsupported source operator type %u", (unsigned) pipeline.source->type());
-		}
-
+		const uint32_t stage_offset = next_stage_id;
+		(void) emit_stage_into_arena(pipeline.source, true, false);
 		for (PhysicalOperator *mid : pipeline.ops)
-		{
-			switch (mid->type())
-			{
-				case PhysicalOperatorType::HASH_AGGREGATE:
-				case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
-					EmitHashAgg(static_cast<const PhysicalHashAggregate &>(*mid), ops[idx], dsa);
-					static_cast<PhysicalHashAggregate *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				case PhysicalOperatorType::FILTER:
-					EmitFilter(static_cast<const PhysicalFilter &>(*mid), ops[idx++], dsa);
-					break;
-				case PhysicalOperatorType::LIMIT:
-					EmitLimit(static_cast<const PhysicalLimit &>(*mid), ops[idx]);
-					static_cast<PhysicalLimit *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				case PhysicalOperatorType::EXPAND_ROWS:
-					EmitExpandRows(static_cast<const PhysicalExpandRows &>(*mid), ops[idx]);
-					static_cast<PhysicalExpandRows *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				case PhysicalOperatorType::PROJECTION:
-					EmitProjection(static_cast<const PhysicalProjection &>(*mid), ops[idx++], dsa);
-					break;
-				case PhysicalOperatorType::HASH_JOIN:
-					EmitHashJoin(static_cast<const PhysicalHashJoin &>(*mid), ops[idx]);
-					static_cast<PhysicalHashJoin *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				case PhysicalOperatorType::HASH_JOIN_PROBE:
-					EmitHashJoinProbe(static_cast<const PhysicalHashJoinProbe &>(*mid), ops[idx]);
-					static_cast<PhysicalHashJoinProbe *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				case PhysicalOperatorType::CROSS_PRODUCT:
-					EmitCrossProduct(static_cast<const PhysicalCrossProduct &>(*mid), ops[idx]);
-					static_cast<PhysicalCrossProduct *>(mid)->AttachDescriptor(&ops[idx]);
-					idx++;
-					break;
-				default:
-					elog(ERROR, "pg_yaap: unsupported mid-pipeline operator type %u", (unsigned) mid->type());
-			}
-		}
+			(void) emit_stage_into_arena(mid, false, false);
+		(void) emit_stage_into_arena(pipeline.sink, false, true);
+		const uint32_t stage_count = next_stage_id - stage_offset;
 
-		switch (pipeline.sink->type())
-        {
-            case PhysicalOperatorType::MATERIALIZE:
-                EmitMaterialize(static_cast<const PhysicalMaterialize &>(*pipeline.sink), ops[idx]);
-                break;
-			case PhysicalOperatorType::HASH_AGGREGATE:
-			case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
-				EmitHashAgg(static_cast<const PhysicalHashAggregate &>(*pipeline.sink), ops[idx], dsa);
-				static_cast<PhysicalHashAggregate &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::ORDER:
-				EmitOrder(static_cast<const PhysicalOrder &>(*pipeline.sink), ops[idx], dsa);
-				static_cast<PhysicalOrder &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::TOP_N:
-				EmitTopN(static_cast<const PhysicalTopN &>(*pipeline.sink), ops[idx]);
-				static_cast<PhysicalTopN &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::WINDOW:
-				EmitWindow(static_cast<const PhysicalWindow &>(*pipeline.sink), ops[idx]);
-				static_cast<PhysicalWindow &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::OUTPUT:
-				EmitOutput(static_cast<const OutputSink &>(*pipeline.sink), ops[idx]);
-				static_cast<OutputSink &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::HASH_JOIN_PROBE:
-				EmitHashJoinProbe(static_cast<const PhysicalHashJoinProbe &>(*pipeline.sink), ops[idx]);
-				static_cast<PhysicalHashJoinProbe &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::HASH_JOIN:
-				EmitHashJoin(static_cast<const PhysicalHashJoin &>(*pipeline.sink), ops[idx]);
-				static_cast<PhysicalHashJoin &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			case PhysicalOperatorType::CROSS_PRODUCT:
-				EmitCrossProduct(static_cast<const PhysicalCrossProduct &>(*pipeline.sink), ops[idx]);
-				static_cast<PhysicalCrossProduct &>(*pipeline.sink).AttachDescriptor(&ops[idx]);
-				break;
-			default:
-				elog(ERROR, "pg_yaap: unsupported sink operator type %u", (unsigned) pipeline.sink->type());
+		PipelineSpec pspec{};
+		pspec.pipeline_id = pipeline.id;
+		pspec.stage_offset = stage_offset;
+		pspec.stage_count = stage_count;
+		pspec._pad0 = 0;
+		arena.MutableSlicePtr(pipelines_slice)[pipeline.id] = pspec;
+	}
+
+	if (!channel_specs.empty())
+		std::memcpy(arena.MutableSlicePtr(channels_slice),
+		            channel_specs.data(),
+		            channel_specs.size() * sizeof(SharedChannelSpec));
+
+	const uint32_t final_total_bytes = static_cast<uint32_t>(
+		yaap::core::AlignedByteBuffer::AlignUp(
+			arena.CurrentBytes(), yaap::core::kCompiledPlanAlignment));
+	auto *hdr = arena.MutableHeader<CompiledPlanHeader>();
+	hdr->magic = yaap::core::kCompiledPlanMagic;
+	hdr->binary_abi_tag = kCompiledPlanBinaryAbiTag;
+	hdr->total_bytes = final_total_bytes;
+	hdr->max_alignment = static_cast<uint32_t>(yaap::core::kCompiledPlanAlignment);
+	hdr->num_pipelines = static_cast<uint32_t>(pipeline_count);
+	hdr->num_operators = static_cast<uint32_t>(operator_ids.size());
+	hdr->num_stages = total_stages;
+	hdr->num_shared_channels = static_cast<uint32_t>(channel_specs.size());
+	hdr->pipelines = pipelines_slice;
+	hdr->stages = stages_slice;
+	hdr->channels = channels_slice;
+
+	yaap::core::FrozenCompiledPlan frozen = arena.Freeze();
+	Assert(frozen.size() == final_total_bytes);
+	return frozen;
+}
+
+const void *
+PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
+                 dsa_area *dsa,
+                 PipelineSharedControl *ctl,
+                 bool publish_to_dsa)
+{
+	if (ctl == nullptr)
+		return nullptr;
+	ctl->plan_image_root = InvalidDsaPointer;
+	ctl->plan_image_bytes = 0;
+	ctl->plan_image_align_pad = 0;
+	ctl->num_pipelines = 0;
+	ctl->stage_slots_root = InvalidDsaPointer;
+	ctl->num_stages = 0;
+	ctl->shared_channels_root = InvalidDsaPointer;
+	ctl->num_shared_channels = 0;
+
+	if (plan.empty())
+		return nullptr;
+
+	const auto *hdr = plan.Header<CompiledPlanHeader>();
+	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
+	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
+	    hdr->total_bytes != plan.size())
+		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
+
+	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan.data(), plan.size());
+	const OpDescriptor *stages = hdr->stages.Resolve(plan.data(), plan.size());
+	const SharedChannelSpec *ch_specs = hdr->channels.Resolve(plan.data(), plan.size());
+
+	dsa_pointer stage_slots_dp = (hdr->num_stages > 0)
+		? dsa_allocate0(dsa, sizeof(StageExecSlot) * hdr->num_stages)
+		: InvalidDsaPointer;
+	auto *stage_slots = DsaPointerIsValid(stage_slots_dp)
+		? static_cast<StageExecSlot *>(dsa_get_address(dsa, stage_slots_dp))
+		: nullptr;
+	if (stage_slots != nullptr && pipelines != nullptr && stages != nullptr)
+	{
+		for (uint32_t p = 0; p < hdr->num_pipelines; ++p)
+		{
+			const PipelineSpec &ps = pipelines[p];
+			for (uint32_t i = 0; i < ps.stage_count; ++i)
+			{
+				const StageId sid = ps.stage_offset + i;
+				stage_slots[sid].operator_id = stages[sid].operator_id;
+				stage_slots[sid].pipeline_id = ps.pipeline_id;
+				pg_atomic_init_u64(&stage_slots[sid].stats.rows_out, 0);
+				pg_atomic_init_u64(&stage_slots[sid].stats.elapsed_ns, 0);
+				pg_atomic_init_u64(&stage_slots[sid].stats.calls, 0);
+			}
 		}
 	}
 
-	return root_dp;
+	dsa_pointer channels_dp = (hdr->num_shared_channels > 0)
+		? dsa_allocate0(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels)
+		: InvalidDsaPointer;
+	auto *channels = DsaPointerIsValid(channels_dp)
+		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_dp))
+		: nullptr;
+	if (channels != nullptr && ch_specs != nullptr)
+	{
+		for (uint32_t c = 0; c < hdr->num_shared_channels; ++c)
+		{
+			channels[c].owner_operator_id = ch_specs[c].owner_operator_id;
+			channels[c].producer_stage_id = ch_specs[c].producer_stage_id;
+			channels[c].last_consumer_stage_id = ch_specs[c].last_consumer_stage_id;
+			channels[c]._pad0 = 0;
+			pg_atomic_init_u64(&channels[c].payload_dp,
+			                   static_cast<uint64>(ch_specs[c].initial_payload_dp));
+		}
+	}
+
+	ctl->num_pipelines = static_cast<int32>(hdr->num_pipelines);
+	ctl->plan_image_bytes = plan.size();
+	ctl->stage_slots_root = stage_slots_dp;
+	ctl->num_stages = hdr->num_stages;
+	ctl->shared_channels_root = channels_dp;
+	ctl->num_shared_channels = hdr->num_shared_channels;
+
+	if (!publish_to_dsa)
+		return plan.data();
+
+	/* Single 64B-aligned DSA allocation + memcpy for parallel workers. */
+	const size_t alloc_bytes = static_cast<size_t>(plan.size()) + yaap::core::kCompiledPlanAlignment;
+	dsa_pointer raw_dp = dsa_allocate(dsa, alloc_bytes);
+	auto *raw_ptr = static_cast<uint8_t *>(dsa_get_address(dsa, raw_dp));
+	const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_ptr);
+	const uint32_t pad = static_cast<uint32_t>(
+		(yaap::core::kCompiledPlanAlignment - (raw_addr % yaap::core::kCompiledPlanAlignment)) %
+		yaap::core::kCompiledPlanAlignment);
+	uint8_t *aligned_dst = raw_ptr + pad;
+	std::memcpy(aligned_dst, plan.data(), plan.size());
+
+	ctl->plan_image_root = raw_dp;
+	ctl->plan_image_align_pad = pad;
+	return aligned_dst;
+}
+
+const void *
+ResolvePlanImageBase(dsa_area *dsa, const PipelineSharedControl *ctl)
+{
+	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_root))
+		return nullptr;
+	const auto *raw_ptr = static_cast<const uint8_t *>(dsa_get_address(dsa, ctl->plan_image_root));
+	return raw_ptr != nullptr ? (raw_ptr + ctl->plan_image_align_pad) : nullptr;
 }
 
 static void
@@ -922,10 +1009,41 @@ MarkExprProgramDps(const SerializedExprProgramDesc &p,
 }
 
 void
-FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines)
+FreePublishedPlanImage(dsa_area *dsa,
+                       const void *local_plan_image,
+                       uint32_t local_plan_bytes,
+                       PipelineSharedControl *ctl)
 {
-	if (dsa == nullptr || !DsaPointerIsValid(pipelines_root) || num_pipelines <= 0)
+	if (dsa == nullptr || ctl == nullptr)
 		return;
+
+	const dsa_pointer plan_image_root = ctl->plan_image_root;
+	const uint32 plan_image_bytes = ctl->plan_image_bytes;
+	const uint32 plan_image_pad = ctl->plan_image_align_pad;
+	const dsa_pointer stage_slots_root = ctl->stage_slots_root;
+	const dsa_pointer channels_root = ctl->shared_channels_root;
+	const uint32 num_channels = ctl->num_shared_channels;
+
+	const void *img_base = local_plan_image;
+	uint32_t img_bytes = local_plan_bytes;
+	if (img_base == nullptr && DsaPointerIsValid(plan_image_root))
+	{
+		const auto *raw_ptr = static_cast<const uint8_t *>(dsa_get_address(dsa, plan_image_root));
+		if (raw_ptr != nullptr)
+		{
+			img_base = raw_ptr + plan_image_pad;
+			img_bytes = plan_image_bytes;
+		}
+	}
+
+	ctl->plan_image_root = InvalidDsaPointer;
+	ctl->plan_image_bytes = 0;
+	ctl->plan_image_align_pad = 0;
+	ctl->num_pipelines = 0;
+	ctl->stage_slots_root = InvalidDsaPointer;
+	ctl->num_stages = 0;
+	ctl->shared_channels_root = InvalidDsaPointer;
+	ctl->num_shared_channels = 0;
 
 	std::unordered_set<dsa_pointer> to_free;
 	auto mark = [&](dsa_pointer dp) {
@@ -933,19 +1051,26 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 			to_free.insert(dp);
 	};
 
-	auto *root = static_cast<PipelineDescriptor *>(dsa_get_address(dsa, pipelines_root));
-	if (root != nullptr)
+	auto *channels = DsaPointerIsValid(channels_root)
+		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_root))
+		: nullptr;
+	auto resolve_channel_dp = [&](SharedChannelId cid) -> dsa_pointer {
+		if (channels == nullptr || cid >= num_channels)
+			return InvalidDsaPointer;
+		return static_cast<dsa_pointer>(pg_atomic_read_u64(&channels[cid].payload_dp));
+	};
+
+	if (img_base != nullptr && img_bytes >= sizeof(CompiledPlanHeader))
 	{
-		for (int32 idx = 0; idx < num_pipelines; ++idx)
+		const auto *hdr = static_cast<const CompiledPlanHeader *>(img_base);
+		if (hdr->magic == yaap::core::kCompiledPlanMagic && hdr->total_bytes <= img_bytes)
 		{
-			if (!DsaPointerIsValid(root[idx].ops))
-				continue;
-			auto *ops = static_cast<const OpDescriptor *>(dsa_get_address(dsa, root[idx].ops));
-			if (ops != nullptr)
+			const OpDescriptor *stages = hdr->stages.Resolve(img_base, img_bytes);
+			if (stages != nullptr)
 			{
-				for (int32 op_idx = 0; op_idx < root[idx].op_count; ++op_idx)
+				for (uint32_t s_idx = 0; s_idx < hdr->num_stages; ++s_idx)
 				{
-					const OpDescriptor &d = ops[op_idx];
+					const OpDescriptor &d = stages[s_idx];
 					switch (d.kind)
 					{
 						case OpKind::SEQ_SCAN:
@@ -955,6 +1080,7 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 							mark(s.output_schema);
 							mark(s.filter_inputs);
 							mark(s.shared_payload);
+							mark(resolve_channel_dp(d.shared_channel_id));
 							if (DsaPointerIsValid(s.partitions) && s.n_partitions > 0)
 							{
 								const auto *parts = static_cast<const SeqScanPartitionDesc *>(
@@ -968,8 +1094,8 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 							}
 							MarkExprProgramDps(s.filter_program, to_free);
 							for (uint8_t i = 0;
-								 i < s.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS;
-								 ++i)
+							     i < s.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS;
+							     ++i)
 								mark(s.runtime_filters[i].filter_dp);
 							break;
 						}
@@ -982,12 +1108,14 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 						case OpKind::DUMMY_SCAN:
 							mark(d.body.dummy_scan.output_schema);
 							mark(d.body.dummy_scan.shared_payload);
+							mark(resolve_channel_dp(d.shared_channel_id));
 							break;
 						case OpKind::VALUES_SCAN:
 							mark(d.body.values_scan.output_schema);
 							mark(d.body.values_scan.layout);
 							mark(d.body.values_scan.tdc);
 							mark(d.body.values_scan.shared_payload);
+							mark(resolve_channel_dp(d.shared_channel_id));
 							break;
 						case OpKind::HASH_AGGREGATE:
 						case OpKind::PERFECT_HASH_AGGREGATE:
@@ -996,8 +1124,6 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 								? d.body.perfect_hash_agg
 								: d.body.hash_agg;
 							mark(h.layout);
-							mark(h.group_keys);
-							mark(h.agg_funcs);
 							break;
 						}
 						case OpKind::ORDER:
@@ -1011,16 +1137,19 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 							mark(t.input_schema);
 							mark(t.layout);
 							mark(t.sort_keys);
-							if (DsaPointerIsValid(t.shared_payload))
+							dsa_pointer sp_dp = resolve_channel_dp(d.shared_channel_id);
+							if (!DsaPointerIsValid(sp_dp))
+								sp_dp = t.shared_payload;
+							if (DsaPointerIsValid(sp_dp))
 							{
 								const auto *sp = static_cast<const TopNSharedPayload *>(
-									dsa_get_address(dsa, t.shared_payload));
+									dsa_get_address(dsa, sp_dp));
 								if (sp != nullptr)
 								{
 									mark(sp->tdc_dp);
 									mark(sp->sort_indices_dp);
 								}
-								mark(t.shared_payload);
+								mark(sp_dp);
 							}
 							break;
 						}
@@ -1032,7 +1161,6 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 							break;
 						case OpKind::FILTER:
 							mark(d.body.filter.input_schema);
-							MarkExprProgramDps(d.body.filter.program, to_free);
 							break;
 						case OpKind::EXPAND_ROWS:
 							mark(d.body.expand_rows.schema);
@@ -1040,7 +1168,6 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 						case OpKind::PROJECTION:
 							mark(d.body.project.input_schema);
 							mark(d.body.project.output_schema);
-							MarkExprProgramDps(d.body.project.program, to_free);
 							break;
 						case OpKind::HASH_JOIN:
 						{
@@ -1056,8 +1183,8 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 							mark(hj.filter_inputs);
 							MarkExprProgramDps(hj.filter_program, to_free);
 							for (uint8_t i = 0;
-								 i < hj.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
-								 ++i)
+							     i < hj.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
+							     ++i)
 								mark(hj.runtime_filters[i]);
 							break;
 						}
@@ -1075,51 +1202,66 @@ FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pip
 					}
 				}
 			}
-			mark(root[idx].ops);
-			root[idx].ops = InvalidDsaPointer;
 		}
 	}
-	mark(pipelines_root);
+
+	mark(plan_image_root);
+	mark(stage_slots_root);
+	mark(channels_root);
 
 	for (dsa_pointer dp : to_free)
 		dsa_free(dsa, dp);
 }
 
 void
-WorkerReconstructPipelines(PipelineSharedControl *ctl,
-				   ExecCtx &worker_ctx,
-				   PgVector<std::unique_ptr<Pipeline>> &out)
+AttachOperatorKernels(const void *plan_image_base,
+                      uint32_t plan_image_bytes,
+                      PipelineSharedControl *ctl,
+                      ExecCtx &exec_ctx,
+                      PgVector<std::unique_ptr<Pipeline>> &out)
 {
-	if (ctl == nullptr || ctl->pipelines_root == InvalidDsaPointer || ctl->num_pipelines <= 0)
+	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader) || ctl == nullptr)
+		return;
+	if (reinterpret_cast<uintptr_t>(plan_image_base) % yaap::core::kCompiledPlanAlignment != 0)
+		elog(ERROR, "pg_yaap: CompiledPlanImage base is not 64-byte aligned");
+
+	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
+	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
+	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
+	    hdr->max_alignment != yaap::core::kCompiledPlanAlignment ||
+	    hdr->total_bytes != plan_image_bytes)
+		elog(ERROR, "pg_yaap: CompiledPlanImage header validation failed");
+	if (hdr->num_pipelines == 0)
 		return;
 
-	auto *root = static_cast<PipelineDescriptor *>(dsa_get_address(worker_ctx.dsa, ctl->pipelines_root));
-	DescriptorAliases aliases;
-	for (int32 idx = 0; idx < ctl->num_pipelines; ++idx)
-	{
-		const PipelineDescriptor &pd = root[idx];
-		auto *ops = static_cast<OpDescriptor *>(dsa_get_address(worker_ctx.dsa, pd.ops));
-		for (int32 op_idx = 0; op_idx < pd.op_count; ++op_idx)
-		{
-			auto &desc = ops[op_idx];
-			aliases[desc.operator_id].push_back(&desc);
-			if (desc.kind == OpKind::HASH_JOIN_PROBE)
-				aliases[desc.build_operator_id].push_back(&desc);
-		}
-	}
+	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
+	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
+	if (pipelines == nullptr || stages == nullptr)
+		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages slice");
 
-	for (int32 idx = 0; idx < ctl->num_pipelines; ++idx)
+	auto *channels = DsaPointerIsValid(ctl->shared_channels_root)
+		? static_cast<SharedChannelState *>(dsa_get_address(exec_ctx.dsa, ctl->shared_channels_root))
+		: nullptr;
+	const uint32_t num_channels = ctl->num_shared_channels;
+
+	auto attach_stage = [&](const OpDescriptor &desc) -> PhysicalOperator * {
+		auto op = ReconstructOp(desc, plan_image_base, plan_image_bytes, exec_ctx);
+		BindChannelsForReconstructedOp(*op, desc, channels, num_channels);
+		return op.release();
+	};
+
+	for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
 	{
-		PipelineDescriptor &pd = root[idx];
+		const PipelineSpec &ps = pipelines[idx];
+		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
+			elog(ERROR, "pg_yaap: invalid PipelineSpec stage bounds");
+
 		auto pipeline = std::make_unique<Pipeline>();
-		pipeline->id = static_cast<PipelineId>(pd.pipeline_id);
-
-		auto *ops = static_cast<OpDescriptor *>(dsa_get_address(worker_ctx.dsa, pd.ops));
-		pipeline->source = ReconstructWithAliases(ops[0], worker_ctx, aliases).release();
-		for (int32 op_idx = 1; op_idx < pd.op_count - 1; ++op_idx)
-			pipeline->ops.push_back(ReconstructWithAliases(ops[op_idx], worker_ctx, aliases).release());
-		pipeline->sink = ReconstructWithAliases(ops[pd.op_count - 1], worker_ctx, aliases).release();
-
+		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
+		pipeline->source = attach_stage(stages[ps.stage_offset]);
+		for (uint32_t i = 1; i + 1 < ps.stage_count; ++i)
+			pipeline->ops.push_back(attach_stage(stages[ps.stage_offset + i]));
+		pipeline->sink = attach_stage(stages[ps.stage_offset + ps.stage_count - 1]);
 		out.push_back(std::move(pipeline));
 	}
 }
@@ -1130,193 +1272,11 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 	if (op == nullptr)
 		return;
 
-	/*
-	 * Fix A2: fan out the payload pointer to EVERY DSA OpDescriptor slot this
-	 * operator was attached to. The same C++ instance can appear in multiple
-	 * pipelines (e.g. HashAgg as P_producer.sink and P_consumer.source), and
-	 * LeaderSerializePipelines allocated an independent slot per pipeline.
-	 * Workers reconstruct from per-pipeline slots, so a single-slot Store
-	 * leaves the other pipelines' workers reading InvalidDsaPointer.
-	 * See physical_hash_aggregate.hpp AttachDescriptor for the contract.
-	 */
-	switch (op->type())
-	{
-		case PhysicalOperatorType::SEQ_SCAN:
-		{
-			for (OpDescriptor *desc : static_cast<const PhysicalSeqScan *>(op)->descs())
-				if (desc != nullptr)
-					desc->body.seq_scan.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::DELIM_SCAN:
-		{
-			for (OpDescriptor *desc : static_cast<const PhysicalDelimScan *>(op)->descs())
-				if (desc != nullptr)
-					desc->body.delim_scan.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::DUMMY_SCAN:
-		{
-			const auto *dummy = static_cast<const PhysicalDummyScan *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : dummy->descs())
-				if (desc != nullptr)
-				{
-					desc->body.dummy_scan.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && dummy->desc() != nullptr)
-				dummy->desc()->body.dummy_scan.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::VALUES_SCAN:
-		{
-			const auto *values = static_cast<const PhysicalValuesScan *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : values->descs())
-				if (desc != nullptr)
-				{
-					desc->body.values_scan.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && values->desc() != nullptr)
-				values->desc()->body.values_scan.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::HASH_AGGREGATE:
-		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
-		{
-			const auto &dl = static_cast<const PhysicalHashAggregate *>(op)->descs();
-			for (OpDescriptor *desc : dl)
-			{
-				if (desc != nullptr)
-				{
-					if (desc->kind == OpKind::PERFECT_HASH_AGGREGATE)
-						desc->body.perfect_hash_agg.shared_payload = payload_dp;
-					else
-						desc->body.hash_agg.shared_payload = payload_dp;
-				}
-			}
-			break;
-		}
-		case PhysicalOperatorType::ORDER:
-		{
-			const auto *order = static_cast<const PhysicalOrder *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : order->descs())
-				if (desc != nullptr)
-				{
-					desc->body.order.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && order->desc() != nullptr)
-				order->desc()->body.order.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::TOP_N:
-		{
-			const auto *topn = static_cast<const PhysicalTopN *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : topn->descs())
-				if (desc != nullptr)
-				{
-					desc->body.top_n.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && topn->desc() != nullptr)
-				topn->desc()->body.top_n.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::WINDOW:
-		{
-			const auto *win = static_cast<const PhysicalWindow *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : win->descs())
-				if (desc != nullptr)
-				{
-					desc->body.window.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && win->desc() != nullptr)
-				win->desc()->body.window.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::OUTPUT:
-		{
-			const auto *output = static_cast<const OutputSink *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : output->descs())
-				if (desc != nullptr)
-				{
-					desc->body.output.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && output->desc() != nullptr)
-				output->desc()->body.output.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::HASH_JOIN_PROBE:
-		{
-			const auto *probe = static_cast<const PhysicalHashJoinProbe *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : probe->descs())
-				if (desc != nullptr)
-				{
-					desc->body.hash_join.probe_shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && probe->desc() != nullptr)
-				probe->desc()->body.hash_join.probe_shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::HASH_JOIN:
-		{
-			const auto *join = static_cast<const PhysicalHashJoin *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : join->descs())
-				if (desc != nullptr)
-				{
-					desc->body.hash_join.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && join->desc() != nullptr)
-				join->desc()->body.hash_join.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::CROSS_PRODUCT:
-		{
-			const auto *join = static_cast<const PhysicalCrossProduct *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : join->descs())
-				if (desc != nullptr)
-				{
-					desc->body.cross_product.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && join->desc() != nullptr)
-				join->desc()->body.cross_product.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::LIMIT:
-		{
-			const auto *limit = static_cast<const PhysicalLimit *>(op);
-			bool stored = false;
-			for (OpDescriptor *desc : limit->descs())
-				if (desc != nullptr)
-				{
-					desc->body.limit.shared_payload = payload_dp;
-					stored = true;
-				}
-			if (!stored && limit->desc() != nullptr)
-				limit->desc()->body.limit.shared_payload = payload_dp;
-			break;
-		}
-		case PhysicalOperatorType::FILTER:
-		case PhysicalOperatorType::EXPAND_ROWS:
-		case PhysicalOperatorType::PROJECTION:
-		case PhysicalOperatorType::MATERIALIZE:
-			break;
-	}
+	SharedChannelState *ch = (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
+		? op->secondary_channel()
+		: op->shared_channel();
+	if (ch != nullptr)
+		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(payload_dp));
 }
 
 void
@@ -1331,87 +1291,12 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 	if (op == nullptr)
 		return InvalidDsaPointer;
 
-	switch (op->type())
-	{
-		case PhysicalOperatorType::SEQ_SCAN:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalSeqScan *>(op)->desc();
-			return desc != nullptr ? desc->body.seq_scan.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::DELIM_SCAN:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalDelimScan *>(op)->desc();
-			return desc != nullptr ? desc->body.delim_scan.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::DUMMY_SCAN:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalDummyScan *>(op)->desc();
-			return desc != nullptr ? desc->body.dummy_scan.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::VALUES_SCAN:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalValuesScan *>(op)->desc();
-			return desc != nullptr ? desc->body.values_scan.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::HASH_AGGREGATE:
-		case PhysicalOperatorType::PERFECT_HASH_AGGREGATE:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalHashAggregate *>(op)->desc();
-			dsa_pointer ret = InvalidDsaPointer;
-			if (desc != nullptr)
-				ret = desc->kind == OpKind::PERFECT_HASH_AGGREGATE
-					? desc->body.perfect_hash_agg.shared_payload
-					: desc->body.hash_agg.shared_payload;
-			return ret;
-		}
-		case PhysicalOperatorType::ORDER:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalOrder *>(op)->desc();
-			return desc != nullptr ? desc->body.order.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::TOP_N:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalTopN *>(op)->desc();
-			return desc != nullptr ? desc->body.top_n.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::WINDOW:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalWindow *>(op)->desc();
-			return desc != nullptr ? desc->body.window.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::OUTPUT:
-		{
-			OpDescriptor *desc = static_cast<const OutputSink *>(op)->desc();
-			return desc != nullptr ? desc->body.output.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::HASH_JOIN_PROBE:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalHashJoinProbe *>(op)->desc();
-			return desc != nullptr ? desc->body.hash_join.probe_shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::HASH_JOIN:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalHashJoin *>(op)->desc();
-			return desc != nullptr ? desc->body.hash_join.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::CROSS_PRODUCT:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalCrossProduct *>(op)->desc();
-			return desc != nullptr ? desc->body.cross_product.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::LIMIT:
-		{
-			OpDescriptor *desc = static_cast<const PhysicalLimit *>(op)->desc();
-			return desc != nullptr ? desc->body.limit.shared_payload : InvalidDsaPointer;
-		}
-		case PhysicalOperatorType::FILTER:
-		case PhysicalOperatorType::EXPAND_ROWS:
-		case PhysicalOperatorType::PROJECTION:
-		case PhysicalOperatorType::MATERIALIZE:
-			return InvalidDsaPointer;
-	}
-
-	return InvalidDsaPointer;
+	SharedChannelState *ch = (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
+		? op->secondary_channel()
+		: op->shared_channel();
+	if (ch == nullptr)
+		return InvalidDsaPointer;
+	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));
 }
 
 const char *

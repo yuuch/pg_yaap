@@ -46,9 +46,15 @@ static constexpr uint32 PIPELINE_DSM_MAGIC = 0x56505043;
  */
 struct PipelineSharedControl
 {
-	uint32           magic;             /* == PIPELINE_DSM_MAGIC */
-	int32            num_pipelines;     /* length of PipelineDescriptor[] at pipelines_root */
-	dsa_pointer      pipelines_root;    /* DSA pointer to PipelineDescriptor[num_pipelines] */
+	uint32           magic;                /* == PIPELINE_DSM_MAGIC */
+	int32            num_pipelines;        /* length of PipelineSpec[] inside CompiledPlanImage */
+	dsa_pointer      plan_image_root;      /* DSA allocation holding 64B-aligned CompiledPlanImage */
+	uint32           plan_image_bytes;     /* frozen image byte size (multiple of 64) */
+	uint32           plan_image_align_pad; /* byte offset [0..63] inside plan_image_root to 64B base */
+	dsa_pointer      stage_slots_root;     /* DSA pointer to StageExecSlot[num_stages] */
+	uint32           num_stages;           /* dense StageId count across all pipelines */
+	dsa_pointer      shared_channels_root; /* DSA pointer to SharedChannelState[num_shared_channels] */
+	uint32           num_shared_channels;  /* dense SharedChannelId count across all pipelines */
 
 	pid_t            leader_pid;
 	pg_atomic_uint32 shutdown_requested;

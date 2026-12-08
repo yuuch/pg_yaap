@@ -65,17 +65,11 @@ public:
 
 	PhysicalHashJoin &join() const { return *join_; }
 	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return descs_; }
-	void AttachDescriptor(OpDescriptor *desc) {
-		desc_ = desc;
-		descs_.push_back(desc);
-		join_->AttachDescriptor(desc);
-	}
+	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 private:
 	std::unique_ptr<PhysicalHashJoin> owned_join_;
 	PhysicalHashJoin *join_;
 	OpDescriptor *desc_ = nullptr;
-	PgVector<OpDescriptor *> descs_;
 };
 
 } // namespace pipeline

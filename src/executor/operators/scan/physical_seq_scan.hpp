@@ -211,8 +211,7 @@ public:
 	bool sample_has_seed() const { return sample_has_seed_; }
 	uint32_t sample_seed() const { return sample_seed_; }
 	OpDescriptor  *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
+	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
 
 private:
 	bool OpenNextPartition(SeqScanLocalState &local, SeqScanGlobalState &global, ExecCtx &ctx) const;
@@ -235,7 +234,7 @@ private:
 	uint32_t     sample_seed_ = 0;
 	uint64_t     sample_cutoff_ = 0;
 	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
+
 };
 
 }  /* namespace pipeline */

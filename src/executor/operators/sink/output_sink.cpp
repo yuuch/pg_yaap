@@ -958,10 +958,9 @@ OutputSink::MaxThreads(ExecCtx &ctx) const
 bool
 OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 {
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(payload_dp) || ctx.dsa == nullptr)
 		return false;
 
@@ -975,10 +974,9 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 {
 	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
 		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
 		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState missing DSA references");
 
@@ -1013,10 +1011,9 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 		? input_schema_dp_ : (desc_ ? desc_->body.output.input_schema : InvalidDsaPointer);
 	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
 		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 
 	if (!DsaPointerIsValid(schema_dp) || !DsaPointerIsValid(layout_dp) ||
 		!DsaPointerIsValid(payload_dp))
@@ -1163,10 +1160,9 @@ OutputSink::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 void
 OutputSink::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
-	const dsa_pointer payload_dp =
-		(desc_ != nullptr && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(payload_dp) || ctx.dsa == nullptr)
 		return;
 

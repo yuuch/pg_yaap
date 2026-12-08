@@ -187,7 +187,9 @@ struct SharedTestRegion {
 		control = new (ptr) PipelineSharedControl();
 		control->leader_pid = ::getpid();
 		control->num_pipelines = 2;
-		control->pipelines_root = InvalidDsaPointer;
+		control->plan_image_root = InvalidDsaPointer;
+		control->plan_image_bytes = 0;
+		control->plan_image_align_pad = 0;
 		control->dsa_limit_bytes = dsa_bytes;
 		pg_atomic_init_u32(&control->trace_enabled, 0);
 		control->trace_root = InvalidDsaPointer;

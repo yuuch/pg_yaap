@@ -229,11 +229,21 @@ public:
 	 */
 	virtual void BuildPipelines(Pipeline &current, MetaPipeline &meta);
 
+	struct SharedChannelState *shared_channel() const noexcept { return shared_channel_; }
+	struct SharedChannelState *secondary_channel() const noexcept { return secondary_channel_; }
+	void BindSharedChannels(struct SharedChannelState *primary,
+	                        struct SharedChannelState *secondary = nullptr) noexcept {
+		shared_channel_ = primary;
+		secondary_channel_ = secondary;
+	}
+
 protected:
 	PhysicalOperatorType                                  type_;
 
 private:
 	PgVector<std::unique_ptr<PhysicalOperator>>           children_;
+	struct SharedChannelState                            *shared_channel_ = nullptr;
+	struct SharedChannelState                            *secondary_channel_ = nullptr;
 };
 
 }  /* namespace pipeline */

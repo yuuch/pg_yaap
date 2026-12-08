@@ -1027,9 +1027,7 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	/* The worker has no planner-local probe_stage_. Its aliases retain the
 	 * selected probe path even when fewer workers start than requested. */
 	const bool has_partition_probe = probe_stage_ != nullptr ||
-		std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
-			return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
-		});
+		(desc_ != nullptr && desc_->body.hash_join.has_partition_probe != 0);
 	payload->build_partition_count = HashJoinChoosePartitionCount(
 		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&

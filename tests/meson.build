@@ -58,6 +58,14 @@ data_chunk_vector_unit_test = executable('data_chunk_vector_unit_test',
   install: false)
 test('pg_yaap_data_chunk_vector_unit', data_chunk_vector_unit_test, timeout: 30)
 
+compiled_plan_arena_unit_test = executable('compiled_plan_arena_unit_test',
+  files('compiled_plan_arena_unit.cpp'),
+  include_directories: [yaap_core_inc],
+  link_with: [yaap_core],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+test('pg_yaap_compiled_plan_arena_unit', compiled_plan_arena_unit_test, timeout: 30)
+
 test('pg_yaap_layer_deps',
   find_program('../scripts/check_layer_deps.sh'),
   workdir: meson.project_source_root(),

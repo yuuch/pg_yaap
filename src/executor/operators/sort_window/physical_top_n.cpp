@@ -943,11 +943,6 @@ PhysicalTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	global.payload->sort_indices_dp = global.sort_indices_dp;
 	global.payload->finalized = true;
 	global.global_tdc->finalized = true;
-	if (global.desc != nullptr)
-		global.desc->body.top_n.sort_indices = global.sort_indices_dp;
-	for (OpDescriptor *desc : desc_list_)
-		if (desc != nullptr)
-			desc->body.top_n.sort_indices = global.sort_indices_dp;
 	return SinkFinalizeType::READY;
 }
 

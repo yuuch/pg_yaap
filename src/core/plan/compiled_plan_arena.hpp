@@ -1,0 +1,347 @@
+#pragma once
+
+/*
+ * core/plan/compiled_plan_arena.hpp
+ *
+ * 64-byte aligned, relocatable in-memory arena and RelSlice<T> relative-offset
+ * primitives for CompiledPhysicalPlan images.
+ *
+ * Strictly PostgreSQL-free (lives in libyaap_core). Designed for same-binary,
+ * same-host CachedPlan storage and single-memcpy cross-process DSA publication.
+ */
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+
+#include "expression/expr_executor.hpp"
+
+namespace yaap::core {
+
+inline constexpr size_t   kCompiledPlanAlignment = 64;
+inline constexpr uint32_t kCompiledPlanMagic     = 0x50414159u; /* 'YAAP' */
+inline constexpr uint32_t kMaxCompiledPlanBytes  = 256u * 1024u * 1024u; /* 256 MiB safety cap */
+
+/*
+ * RelSlice<T>: 32-bit byte-offset slice relative to the 64B-aligned image base.
+ * Enforces strict relocatability at compile time so no raw pointers, STL
+ * containers, or polymorphic objects can ever enter a compiled plan image.
+ */
+template <typename T>
+struct RelSlice {
+	static_assert(std::is_trivially_copyable_v<T>,
+	              "RelSlice<T> requires trivially copyable T");
+	static_assert(std::is_trivially_destructible_v<T>,
+	              "RelSlice<T> requires trivially destructible T");
+	static_assert(std::is_standard_layout_v<T>,
+	              "RelSlice<T> requires standard-layout T");
+	static_assert(!std::is_polymorphic_v<T>,
+	              "RelSlice<T> forbids polymorphic types");
+	static_assert(alignof(T) <= kCompiledPlanAlignment,
+	              "RelSlice<T> alignment exceeds 64-byte arena base alignment");
+
+	uint32_t byte_offset = 0; /* 0 = empty slice */
+	uint32_t count       = 0;
+
+	constexpr bool empty() const noexcept { return count == 0 || byte_offset == 0; }
+
+	const T *Resolve(const void *image_base, uint32_t total_bytes) const noexcept {
+		if (empty())
+			return nullptr;
+		assert(image_base != nullptr);
+		assert(reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment == 0);
+		const uint64_t end_off = static_cast<uint64_t>(byte_offset) +
+		                         static_cast<uint64_t>(count) * sizeof(T);
+		assert(end_off <= total_bytes);
+		(void) end_off;
+		(void) total_bytes;
+		const auto *ptr = static_cast<const uint8_t *>(image_base) + byte_offset;
+		assert(reinterpret_cast<uintptr_t>(ptr) % alignof(T) == 0);
+		return reinterpret_cast<const T *>(ptr);
+	}
+};
+
+static_assert(std::is_trivially_copyable_v<RelSlice<uint32_t>>);
+static_assert(std::is_standard_layout_v<RelSlice<uint32_t>>);
+
+/*
+ * FlatExprProgramDesc: Arena-packed equivalent of yaap::core::ExprProgram.
+ * Zero per-vector DSA allocations; unpacked directly from the plan image base.
+ */
+struct FlatExprProgramDesc {
+	RelSlice<BoundExprDesc>             exprs;
+	RelSlice<SerializedExprStep>        steps;
+	RelSlice<StepOperand>               extra_args;
+	RelSlice<char>                      const_bytes;
+	RelSlice<SerializedFunctionBinding> func_bindings;
+	RelSlice<uint8_t>                   host_func_blob;
+};
+
+static_assert(std::is_trivially_copyable_v<FlatExprProgramDesc>);
+static_assert(std::is_standard_layout_v<FlatExprProgramDesc>);
+
+/*
+ * AlignedByteBuffer: Owns a 64-byte aligned contiguous byte allocation.
+ * Unlike std::vector<uint8_t>, base alignment is guaranteed >= 64 bytes.
+ */
+class AlignedByteBuffer {
+public:
+	AlignedByteBuffer() = default;
+	~AlignedByteBuffer() { Reset(); }
+
+	AlignedByteBuffer(const AlignedByteBuffer &) = delete;
+	AlignedByteBuffer &operator=(const AlignedByteBuffer &) = delete;
+
+	AlignedByteBuffer(AlignedByteBuffer &&other) noexcept
+		: data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+		other.data_ = nullptr;
+		other.size_ = 0;
+		other.capacity_ = 0;
+	}
+
+	AlignedByteBuffer &operator=(AlignedByteBuffer &&other) noexcept {
+		if (this != &other) {
+			Reset();
+			data_ = other.data_;
+			size_ = other.size_;
+			capacity_ = other.capacity_;
+			other.data_ = nullptr;
+			other.size_ = 0;
+			other.capacity_ = 0;
+		}
+		return *this;
+	}
+
+	void Reserve(size_t new_cap) {
+		if (new_cap <= capacity_)
+			return;
+		const size_t aligned_cap = AlignUp(new_cap, kCompiledPlanAlignment);
+		auto *next = static_cast<uint8_t *>(
+			::operator new(aligned_cap, std::align_val_t{kCompiledPlanAlignment}));
+		if (size_ > 0 && data_ != nullptr)
+			std::memcpy(next, data_, size_);
+		if (data_ != nullptr)
+			::operator delete(data_, std::align_val_t{kCompiledPlanAlignment});
+		data_ = next;
+		capacity_ = aligned_cap;
+	}
+
+	void ResizeZero(size_t new_size) {
+		if (new_size > capacity_) {
+			size_t grown = capacity_ == 0 ? 4096u : capacity_;
+			while (grown < new_size) {
+				if (grown > std::numeric_limits<size_t>::max() / 2u) {
+					grown = new_size;
+					break;
+				}
+				grown *= 2u;
+			}
+			Reserve(grown);
+		}
+		if (new_size > size_)
+			std::memset(data_ + size_, 0, new_size - size_);
+		size_ = new_size;
+	}
+
+	void Reset() noexcept {
+		if (data_ != nullptr) {
+			::operator delete(data_, std::align_val_t{kCompiledPlanAlignment});
+			data_ = nullptr;
+		}
+		size_ = 0;
+		capacity_ = 0;
+	}
+
+	uint8_t       *data() noexcept { return data_; }
+	const uint8_t *data() const noexcept { return data_; }
+	size_t         size() const noexcept { return size_; }
+	size_t         capacity() const noexcept { return capacity_; }
+	bool           empty() const noexcept { return size_ == 0 || data_ == nullptr; }
+
+	static constexpr size_t AlignUp(size_t v, size_t align) noexcept {
+		return (v + align - 1u) & ~(align - 1u);
+	}
+
+private:
+	uint8_t *data_     = nullptr;
+	size_t   size_     = 0;
+	size_t   capacity_ = 0;
+};
+
+/*
+ * FrozenCompiledPlan: Immutable, 64B-aligned compiled plan image.
+ * Once produced by CompiledPlanArenaBuilder::Freeze(), no mutation is possible.
+ */
+class FrozenCompiledPlan {
+public:
+	FrozenCompiledPlan() = default;
+	explicit FrozenCompiledPlan(AlignedByteBuffer &&buf) noexcept
+		: buf_(std::move(buf)) {}
+
+	FrozenCompiledPlan(const FrozenCompiledPlan &) = delete;
+	FrozenCompiledPlan &operator=(const FrozenCompiledPlan &) = delete;
+	FrozenCompiledPlan(FrozenCompiledPlan &&) noexcept = default;
+	FrozenCompiledPlan &operator=(FrozenCompiledPlan &&) noexcept = default;
+
+	const void *data() const noexcept { return buf_.data(); }
+	uint32_t    size() const noexcept { return static_cast<uint32_t>(buf_.size()); }
+	bool        empty() const noexcept { return buf_.empty(); }
+
+	template <typename HeaderT>
+	const HeaderT *Header() const noexcept {
+		static_assert(std::is_trivially_copyable_v<HeaderT>);
+		static_assert(std::is_standard_layout_v<HeaderT>);
+		static_assert(alignof(HeaderT) <= kCompiledPlanAlignment);
+		if (buf_.size() < sizeof(HeaderT) || buf_.data() == nullptr)
+			return nullptr;
+		assert(reinterpret_cast<uintptr_t>(buf_.data()) % alignof(HeaderT) == 0);
+		return reinterpret_cast<const HeaderT *>(buf_.data());
+	}
+
+private:
+	AlignedByteBuffer buf_;
+};
+
+/*
+ * CompiledPlanArenaBuilder: Append-only builder that packs POD structures into
+ * a single 64B-aligned buffer with checked 32-bit relative offsets.
+ */
+class CompiledPlanArenaBuilder {
+public:
+	explicit CompiledPlanArenaBuilder(uint32_t max_bytes = kMaxCompiledPlanBytes)
+		: max_bytes_(max_bytes) {}
+
+	template <typename HeaderT>
+	HeaderT *ReserveHeader() {
+		static_assert(std::is_trivially_copyable_v<HeaderT>);
+		static_assert(std::is_standard_layout_v<HeaderT>);
+		static_assert(alignof(HeaderT) <= kCompiledPlanAlignment);
+		EnsureMutable();
+		if (buf_.size() != 0)
+			throw std::logic_error("CompiledPlanArenaBuilder::ReserveHeader must be called first");
+		if (sizeof(HeaderT) > max_bytes_)
+			throw std::overflow_error("CompiledPlanArena header exceeds max_bytes");
+		buf_.ResizeZero(sizeof(HeaderT));
+		return reinterpret_cast<HeaderT *>(buf_.data());
+	}
+
+	template <typename HeaderT>
+	HeaderT *MutableHeader() {
+		EnsureMutable();
+		if (buf_.size() < sizeof(HeaderT))
+			throw std::logic_error("CompiledPlanArenaBuilder header not reserved");
+		return reinterpret_cast<HeaderT *>(buf_.data());
+	}
+
+	template <typename T>
+	RelSlice<T> AllocateSlice(size_t count) {
+		EnsureMutable();
+		RelSlice<T> slice{};
+		if (count == 0)
+			return slice;
+		if (count > std::numeric_limits<uint32_t>::max())
+			throw std::overflow_error("CompiledPlanArena slice count exceeds uint32_t");
+		const uint64_t elem_size = sizeof(T);
+		if (count > std::numeric_limits<uint64_t>::max() / elem_size)
+			throw std::overflow_error("CompiledPlanArena slice byte size overflow");
+		const uint64_t byte_size = static_cast<uint64_t>(count) * elem_size;
+		const size_t align = alignof(T) > 8u ? alignof(T) : 8u;
+		const uint64_t aligned_off =
+			AlignedByteBuffer::AlignUp(buf_.size(), align);
+		if (aligned_off == 0 || aligned_off > max_bytes_ || byte_size > max_bytes_ - aligned_off)
+			throw std::overflow_error("CompiledPlanArena exceeded 32-bit/max_bytes offset limit");
+		buf_.ResizeZero(static_cast<size_t>(aligned_off + byte_size));
+		slice.byte_offset = static_cast<uint32_t>(aligned_off);
+		slice.count = static_cast<uint32_t>(count);
+		return slice;
+	}
+
+	template <typename T>
+	T *MutableSlicePtr(RelSlice<T> slice) {
+		EnsureMutable();
+		if (slice.empty())
+			return nullptr;
+		const uint64_t end_off = static_cast<uint64_t>(slice.byte_offset) +
+		                         static_cast<uint64_t>(slice.count) * sizeof(T);
+		if (end_off > buf_.size())
+			throw std::out_of_range("CompiledPlanArena MutableSlicePtr out of bounds");
+		return reinterpret_cast<T *>(buf_.data() + slice.byte_offset);
+	}
+
+	template <typename T>
+	RelSlice<T> AppendSlice(const T *src, size_t count) {
+		RelSlice<T> slice = AllocateSlice<T>(count);
+		if (!slice.empty()) {
+			T *dst = MutableSlicePtr(slice);
+			std::memcpy(dst, src, count * sizeof(T));
+		}
+		return slice;
+	}
+
+	template <typename T, typename Alloc>
+	RelSlice<T> AppendVector(const std::vector<T, Alloc> &vec) {
+		return AppendSlice(vec.data(), vec.size());
+	}
+
+	FlatExprProgramDesc PackExprProgram(const ExprProgram &program) {
+		FlatExprProgramDesc out{};
+		out.exprs = AppendVector(program.exprs);
+		out.steps = AppendVector(program.steps);
+		out.extra_args = AppendVector(program.extra_args);
+		out.const_bytes = AppendVector(program.const_bytes);
+		out.func_bindings = AppendVector(program.func_bindings);
+		out.host_func_blob = AppendVector(program.host_func_blob);
+		return out;
+	}
+
+	static ExprProgram UnpackExprProgram(const void *image_base,
+	                                     uint32_t total_bytes,
+	                                     const FlatExprProgramDesc &desc) {
+		ExprProgram prog;
+		auto load = [&](auto slice, auto &vec) {
+			if (!slice.empty()) {
+				const auto *ptr = slice.Resolve(image_base, total_bytes);
+				vec.assign(ptr, ptr + slice.count);
+			}
+		};
+		load(desc.exprs, prog.exprs);
+		load(desc.steps, prog.steps);
+		load(desc.extra_args, prog.extra_args);
+		load(desc.const_bytes, prog.const_bytes);
+		load(desc.func_bindings, prog.func_bindings);
+		load(desc.host_func_blob, prog.host_func_blob);
+		return prog;
+	}
+
+	uint32_t CurrentBytes() const noexcept { return static_cast<uint32_t>(buf_.size()); }
+	bool     IsFrozen() const noexcept { return frozen_; }
+
+	FrozenCompiledPlan Freeze() {
+		EnsureMutable();
+		const uint64_t padded =
+			AlignedByteBuffer::AlignUp(buf_.size(), kCompiledPlanAlignment);
+		if (padded > max_bytes_)
+			throw std::overflow_error("CompiledPlanArena padded size exceeds max_bytes");
+		buf_.ResizeZero(static_cast<size_t>(padded));
+		frozen_ = true;
+		return FrozenCompiledPlan(std::move(buf_));
+	}
+
+private:
+	void EnsureMutable() const {
+		if (frozen_)
+			throw std::logic_error("CompiledPlanArenaBuilder cannot be mutated after Freeze()");
+	}
+
+	AlignedByteBuffer buf_;
+	uint32_t          max_bytes_ = kMaxCompiledPlanBytes;
+	bool              frozen_    = false;
+};
+
+}  // namespace yaap::core

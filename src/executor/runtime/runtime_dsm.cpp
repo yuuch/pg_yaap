@@ -116,7 +116,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	auto *control = new (control_mem) PipelineSharedControl();
 	control->magic = PIPELINE_DSM_MAGIC;
 	control->num_pipelines = 0;
-	control->pipelines_root = InvalidDsaPointer;
+	control->plan_image_root = InvalidDsaPointer;
+	control->plan_image_bytes = 0;
+	control->plan_image_align_pad = 0;
 	control->leader_pid = MyProcPid;
 	pg_atomic_init_u32(&control->shutdown_requested, 0);
 	control->event_states_root = InvalidDsaPointer;

@@ -315,34 +315,50 @@ FormatPipelineDesc(PipelineSharedControl *control,
                    size_t out_size) noexcept
 {
 	if (control == nullptr || dsa == nullptr ||
-		!DsaPointerIsValid(control->pipelines_root) ||
-		pipeline_id >= static_cast<uint32_t>(control->num_pipelines))
+		!DsaPointerIsValid(control->plan_image_root) ||
+		control->plan_image_bytes < sizeof(CompiledPlanHeader))
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
 		return;
 	}
-	auto *pipelines = static_cast<const PipelineDescriptor *>(
-		dsa_get_address(dsa, control->pipelines_root));
-	if (pipelines == nullptr)
+	const auto *raw_base = static_cast<const uint8_t *>(
+		dsa_get_address(dsa, control->plan_image_root));
+	if (raw_base == nullptr)
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
 		return;
 	}
-	const PipelineDescriptor &pd = pipelines[pipeline_id];
-	if (!DsaPointerIsValid(pd.ops) || pd.op_count <= 0)
+	const void *plan_base = raw_base + control->plan_image_align_pad;
+	const uint32_t plan_bytes = control->plan_image_bytes;
+	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
+	const uint64_t pipelines_end = static_cast<uint64_t>(hdr->pipelines.byte_offset) +
+		static_cast<uint64_t>(hdr->pipelines.count) * sizeof(PipelineSpec);
+	const uint64_t stages_end = static_cast<uint64_t>(hdr->stages.byte_offset) +
+		static_cast<uint64_t>(hdr->stages.count) * sizeof(OpDescriptor);
+	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
+		hdr->total_bytes != plan_bytes ||
+		pipeline_id >= hdr->pipelines.count ||
+		pipelines_end > plan_bytes ||
+		stages_end > plan_bytes)
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
 		return;
 	}
-	auto *ops = static_cast<const OpDescriptor *>(dsa_get_address(dsa, pd.ops));
-	if (ops == nullptr)
+	const auto *pipelines = reinterpret_cast<const PipelineSpec *>(
+		static_cast<const uint8_t *>(plan_base) + hdr->pipelines.byte_offset);
+	const PipelineSpec &ps = pipelines[pipeline_id];
+	if (ps.stage_count == 0 ||
+		ps.stage_offset > hdr->stages.count ||
+		ps.stage_count > hdr->stages.count - ps.stage_offset)
 	{
 		std::snprintf(out, out_size, "Pipeline %u", pipeline_id);
 		return;
 	}
+	const auto *stages = reinterpret_cast<const OpDescriptor *>(
+		static_cast<const uint8_t *>(plan_base) + hdr->stages.byte_offset);
 	std::snprintf(out, out_size, "%s -> %s",
-	              OpKindShortName(ops[0].kind),
-	              OpKindShortName(ops[pd.op_count - 1].kind));
+	              OpKindShortName(stages[ps.stage_offset].kind),
+	              OpKindShortName(stages[ps.stage_offset + ps.stage_count - 1].kind));
 }
 
 static void

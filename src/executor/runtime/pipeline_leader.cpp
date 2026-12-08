@@ -192,20 +192,33 @@ FailEarly(const char **failure_reason,
 }
 
 static void
-ReleaseOperatorsAtQueryEnd(ExecCtx &ctx, MetaPipelineBundle &bundle)
+ReleaseOperatorsAtQueryEnd(ExecCtx &ctx,
+                           const PgVector<std::unique_ptr<Pipeline>> &pipelines)
 {
-	PgVector<PhysicalOperator *> seen{PgMemoryContextAllocator<PhysicalOperator *>(ctx.mcxt)};
+	PgVector<OperatorId> seen_ids{PgMemoryContextAllocator<OperatorId>(ctx.mcxt)};
+	PgVector<PhysicalOperator *> seen_ptrs{PgMemoryContextAllocator<PhysicalOperator *>(ctx.mcxt)};
 	auto visit = [&](PhysicalOperator *op) {
 		if (op == nullptr)
 			return;
-		if (std::find(seen.begin(), seen.end(), op) == seen.end())
+		const OpDescriptor *desc = GetOperatorDescriptor(op);
+		if (desc != nullptr && desc->operator_id != kInvalidRuntimeId)
 		{
-			seen.push_back(op);
+			if (std::find(seen_ids.begin(), seen_ids.end(), desc->operator_id) != seen_ids.end())
+				return;
+			seen_ids.push_back(desc->operator_id);
+			op->ReleaseAtQueryEnd(ctx);
+			return;
+		}
+		if (std::find(seen_ptrs.begin(), seen_ptrs.end(), op) == seen_ptrs.end())
+		{
+			seen_ptrs.push_back(op);
 			op->ReleaseAtQueryEnd(ctx);
 		}
 	};
-	for (auto &pipeline_uptr : bundle.pipelines)
+	for (const auto &pipeline_uptr : pipelines)
 	{
+		if (pipeline_uptr == nullptr)
+			continue;
 		for (PhysicalOperator *op : pipeline_uptr->ops)
 			visit(op);
 		visit(pipeline_uptr->source);
@@ -293,7 +306,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	LeaderCleanupState cleanup{};
 	cleanup.state = state;
 
-	std::unique_ptr<MetaPipelineBundle> final_bundle;
+	yaap::core::FrozenCompiledPlan final_plan_image;
+	PgVector<std::unique_ptr<Pipeline>> final_exec_pipelines{
+		PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(leader_mcxt)};
 	std::unique_ptr<MetaPipelineBundle> prebuilt_bundle;
 	PipelineSharedControl *control = nullptr;
 	DsmTaskQueue *queue = nullptr;
@@ -557,18 +572,20 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			bool leader_participates;
 			int leader_exec_idx;
 			const char **failure_reason;
-			std::unique_ptr<MetaPipelineBundle> &final_bundle;
+			yaap::core::FrozenCompiledPlan &final_plan_image;
+			PgVector<std::unique_ptr<Pipeline>> &final_exec_pipelines;
 			ExecCtx base_ctx;
 
 			EpochRunnerImpl(QueryDesc *qd, PgYaapQueryState *st, PipelineSharedControl *ctl,
 			                DsmTaskQueue *q, dsa_area *d, MemoryContext lm, LeaderCleanupState &cl,
 			                const PgVector<BackgroundWorkerHandle *> &h, LeaderOutputSession &ls,
 			                uint32 we, bool lp, int lei, const char **fr,
-			                std::unique_ptr<MetaPipelineBundle> &fb, ExecCtx bc)
+			                yaap::core::FrozenCompiledPlan &fpi,
+			                PgVector<std::unique_ptr<Pipeline>> &fep, ExecCtx bc)
 				: queryDesc(qd), state(st), control(ctl), queue(q), dsa_val(d), leader_mcxt_val(lm),
 				  cleanup(cl), handles(h), leader_session(ls), wait_event_id(we),
 				  leader_participates(lp), leader_exec_idx(lei), failure_reason(fr),
-				  final_bundle(fb), base_ctx(bc) {}
+				  final_plan_image(fpi), final_exec_pipelines(fep), base_ctx(bc) {}
 
 			ExecCtx &leader_ctx() override { return base_ctx; }
 			dsa_area *dsa() override { return dsa_val; }
@@ -579,8 +596,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			                       bool is_final_output_epoch)
 			{
 				ExecCtx epoch_ctx{bundle_mcxt, dsa_val, LEADER_WORKER_INDEX, control};
-				control->pipelines_root = LeaderSerializePipelines(*epoch_bundle, dsa_val);
-				control->num_pipelines = static_cast<int32>(epoch_bundle->pipelines.size());
+				yaap::core::FrozenCompiledPlan epoch_plan = CompilePlanImage(*epoch_bundle, dsa_val);
 				control->active_exclusive_run = INVALID_EVENT_ID;
 				TaskScheduler::BuildEvents(*epoch_bundle, epoch_ctx);
 
@@ -605,27 +621,43 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					}
 				}
 
+				/* Transient MetaPipelineBundle is no longer needed once compiled. */
+				epoch_bundle.reset();
+
+				const bool publish_to_dsa = !handles.empty();
+				const void *plan_image_base = PublishPlanImage(
+					epoch_plan, dsa_val, control, publish_to_dsa);
+				const uint32_t plan_image_bytes = epoch_plan.size();
+
 				pg_atomic_write_membarrier_u32(&control->scheduler_started, 1);
 				pg_atomic_add_fetch_u32(&control->plan_epoch, 1);
 				pg_atomic_write_membarrier_u32(&control->epoch_active, 1);
 				if (!handles.empty())
 					WakeStartedWorkers(handles);
 
+				{
+				ExecCtx attach_ctx{
+					bundle_mcxt,
+					dsa_val,
+					leader_participates ? leader_exec_idx : LEADER_WORKER_INDEX,
+					control};
+				PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
+					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
+				AttachOperatorKernels(plan_image_base, plan_image_bytes, control, attach_ctx, exec_pipelines);
+
+				PipelineDsmLookup<Pipeline> exec_lookup(bundle_mcxt);
+				for (auto &p : exec_pipelines)
+				{
+					if (is_final_output_epoch && p != nullptr && p->sink != nullptr)
+						p->sink->BindLeaderOutputSession(&leader_session);
+					exec_lookup.Register(p->id, p.get());
+				}
+
 				if (leader_participates)
 				{
 					WorkerTaskRuntime leader_rt;
-					leader_rt.exec_ctx = ExecCtx{bundle_mcxt, dsa_val, leader_exec_idx, control};
+					leader_rt.exec_ctx = attach_ctx;
 					leader_rt.control = control;
-					PipelineDsmLookup<Pipeline> exec_lookup(bundle_mcxt);
-					PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
-						PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
-					WorkerReconstructPipelines(control, leader_rt.exec_ctx, exec_pipelines);
-					for (auto &p : exec_pipelines)
-					{
-						if (is_final_output_epoch && p != nullptr && p->sink != nullptr)
-							p->sink->BindLeaderOutputSession(&leader_session);
-						exec_lookup.Register(p->id, p.get());
-					}
 					leader_rt.poll_leader_arg = &leader_session;
 					leader_rt.poll_leader_hook = [](void *arg) {
 						(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
@@ -732,10 +764,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				}
 				else
 				{
-					PipelineDsmLookup<Pipeline> leader_lookup(bundle_mcxt);
-					for (auto &p : epoch_bundle->pipelines)
-						leader_lookup.Register(p->id, p.get());
-					TaskScheduler leader_sched(epoch_ctx, *queue, leader_lookup);
+					TaskScheduler leader_sched(attach_ctx, *queue, exec_lookup);
 					if (!leader_sched.Advance())
 						queue->WakeRegisteredWorkers();
 
@@ -805,11 +834,17 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 				if (is_final_output_epoch)
 				{
-					final_bundle = std::move(epoch_bundle);
+					final_plan_image = std::move(epoch_plan);
+					final_exec_pipelines = std::move(exec_pipelines);
 				}
 				else
 				{
-					ReleaseOperatorsAtQueryEnd(epoch_ctx, *epoch_bundle);
+					ReleaseOperatorsAtQueryEnd(epoch_ctx, exec_pipelines);
+				}
+				} /* exec_lookup & exec_pipelines destruct while bundle_mcxt is alive */
+
+				if (!is_final_output_epoch)
+				{
 					if (DsaPointerIsValid(control->event_states_root))
 					{
 						dsa_free(dsa_val, control->event_states_root);
@@ -820,10 +855,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						dsa_free(dsa_val, control->event_successors_root);
 						control->event_successors_root = InvalidDsaPointer;
 					}
-					FreeSerializedPipelines(dsa_val, control->pipelines_root, control->num_pipelines);
-					control->pipelines_root = InvalidDsaPointer;
-					control->num_pipelines = 0;
-					epoch_bundle.reset();
+					FreePublishedPlanImage(dsa_val, epoch_plan.data(), epoch_plan.size(), control);
+					epoch_plan = yaap::core::FrozenCompiledPlan{};
 					MemoryContextSwitchTo(leader_mcxt_val);
 					MemoryContextDelete(bundle_mcxt);
 					dsa_trim(dsa_val);
@@ -866,7 +899,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		EpochRunnerImpl runner(queryDesc, state, control, queue, dsa, leader_mcxt,
 		                       cleanup, handles, leader_session, wait_event_id,
 		                       leader_participates, leader_exec_idx, failure_reason,
-		                       final_bundle, base_leader_ctx);
+		                       final_plan_image, final_exec_pipelines, base_leader_ctx);
 
 		bool run_ok = false;
 		if (prebuilt_bundle != nullptr)
@@ -901,8 +934,11 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		SignalShutdownAndWait(cleanup);
 		CHECK_FOR_INTERRUPTS();
 		(void) leader_session.DrainReadyRingSlots();
-		if (final_bundle != nullptr)
-			ReleaseOperatorsAtQueryEnd(base_leader_ctx, *final_bundle);
+		if (!final_exec_pipelines.empty())
+		{
+			ReleaseOperatorsAtQueryEnd(base_leader_ctx, final_exec_pipelines);
+			final_exec_pipelines.clear();
+		}
 		leader_session.Shutdown();
 
 
@@ -937,25 +973,42 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			out += "\nWorkers: " + std::to_string(control->num_workers) +
 				   " (bgworkers=" + std::to_string(handles.size()) +
 				   ", leader=" + std::string(leader_participates ? "on" : "off") + ")";
-			if (DsaPointerIsValid(control->pipelines_root) && control->num_pipelines > 0)
+			const void *plan_base = !final_plan_image.empty()
+				? static_cast<const void *>(final_plan_image.data())
+				: ResolvePlanImageBase(dsa, control);
+			const uint32_t plan_bytes = !final_plan_image.empty()
+				? final_plan_image.size()
+				: control->plan_image_bytes;
+			if (plan_base != nullptr && plan_bytes >= sizeof(CompiledPlanHeader))
 			{
-				auto *pds = static_cast<PipelineDescriptor *>(
-					dsa_get_address(dsa, control->pipelines_root));
-				for (int32 p = 0; p < control->num_pipelines; ++p)
+				const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
+				const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
+				const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
+				auto *stage_slots = DsaPointerIsValid(control->stage_slots_root)
+					? static_cast<StageExecSlot *>(dsa_get_address(dsa, control->stage_slots_root))
+					: nullptr;
+				for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
 				{
-					const PipelineDescriptor &pd = pds[p];
-					if (!DsaPointerIsValid(pd.ops) || pd.op_count <= 0)
+					const PipelineSpec &ps = pipelines[p];
+					if (ps.stage_count == 0)
 						continue;
-					auto *ops = static_cast<OpDescriptor *>(dsa_get_address(dsa, pd.ops));
-					out += "\nPipeline " + std::to_string(pd.pipeline_id) + ": ";
-					for (int32 i = 0; i < pd.op_count; ++i)
+					out += "\nPipeline " + std::to_string(ps.pipeline_id) + ": ";
+					for (uint32_t i = 0; i < ps.stage_count; ++i)
 					{
+						const OpDescriptor &op = stages[ps.stage_offset + i];
 						if (i > 0)
 							out += " -> ";
-						const uint64 rows = pg_atomic_read_u64(&ops[i].stats.rows_out);
-						const uint64 calls = pg_atomic_read_u64(&ops[i].stats.calls);
-						const uint64 ns = pg_atomic_read_u64(&ops[i].stats.elapsed_ns);
-						out += OpKindName(ops[i].kind);
+						uint64 rows = 0;
+						uint64 calls = 0;
+						uint64 ns = 0;
+						if (stage_slots != nullptr && op.stage_id < control->num_stages)
+						{
+							OpRuntimeStats &st = stage_slots[op.stage_id].stats;
+							rows = pg_atomic_read_u64(&st.rows_out);
+							calls = pg_atomic_read_u64(&st.calls);
+							ns = pg_atomic_read_u64(&st.elapsed_ns);
+						}
+						out += OpKindName(op.kind);
 						out += "(rows=" + std::to_string(rows) +
 							   ", calls=" + std::to_string(calls);
 						if (control->instrument_timing != 0)
