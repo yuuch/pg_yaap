@@ -33,6 +33,7 @@ extern "C" {
 #include <vector>
 
 #include "translator/yaap_pipeline_init.hpp"
+#include "translator/compiled_expr_cache.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
@@ -215,6 +216,7 @@ struct LoweringContext {
 	const std::map<size_t, ExternalCteSpool> *external_ctes = nullptr;
 	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr;
+	const PreCompiledPlanCache *expr_cache = nullptr;
 };
 
 struct ScopedDelimScope {
@@ -526,7 +528,8 @@ CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 							  const std::vector<ColumnSchema> &schema,
 							  yaap::core::ExprProgram &out_program,
 							  const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr,
-							  const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr);
+							  const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr,
+							  const PreCompiledPlanCache *expr_cache = nullptr);
 
 uint8_t
 NextFreeSlot(const std::vector<ColumnSchema> &schema);
@@ -566,7 +569,8 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 					 PgYaapQueryState *state,
 					 OptimizerNodeTranslation &out,
 					 const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr,
-					 const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr);
+					 const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr,
+					 const PreCompiledPlanCache *expr_cache = nullptr);
 
 bool
 ApplyPostAggregateFilters(OptimizerNodeTranslation node,
@@ -575,7 +579,8 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  PgYaapQueryState *state,
 						  OptimizerNodeTranslation &out,
 						  const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr,
-						  const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr);
+						  const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr,
+						  const PreCompiledPlanCache *expr_cache = nullptr);
 
 bool
 ApplyPipelineFilters(OptimizerNodeTranslation node,
@@ -584,7 +589,8 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 					PgYaapQueryState *state,
 					OptimizerNodeTranslation &out,
 					const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr,
-					const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr);
+					const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr,
+					const PreCompiledPlanCache *expr_cache = nullptr);
 
 bool
 CollectJoinKeys(const Expression *expr,

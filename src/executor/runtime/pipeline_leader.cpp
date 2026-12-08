@@ -24,6 +24,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -575,6 +576,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			yaap::core::FrozenCompiledPlan &final_plan_image;
 			PgVector<std::unique_ptr<Pipeline>> &final_exec_pipelines;
 			ExecCtx base_ctx;
+			uint64_t total_shared_init_ns = 0;
+			uint64_t total_attach_ns = 0;
+			uint64_t total_exec_ns = 0;
 
 			EpochRunnerImpl(QueryDesc *qd, PgYaapQueryState *st, PipelineSharedControl *ctl,
 			                DsmTaskQueue *q, dsa_area *d, MemoryContext lm, LeaderCleanupState &cl,
@@ -595,6 +599,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			                       MemoryContext bundle_mcxt,
 			                       bool is_final_output_epoch)
 			{
+				using Clock = std::chrono::steady_clock;
+				const auto t_shared_start = Clock::now();
 				ExecCtx epoch_ctx{bundle_mcxt, dsa_val, LEADER_WORKER_INDEX, control};
 				yaap::core::FrozenCompiledPlan epoch_plan = CompilePlanImage(*epoch_bundle, dsa_val);
 				control->active_exclusive_run = INVALID_EVENT_ID;
@@ -628,6 +634,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				const void *plan_image_base = PublishPlanImage(
 					epoch_plan, dsa_val, control, publish_to_dsa);
 				const uint32_t plan_image_bytes = epoch_plan.size();
+				const auto t_attach_start = Clock::now();
+				total_shared_init_ns += static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(t_attach_start - t_shared_start).count());
 
 				pg_atomic_write_membarrier_u32(&control->scheduler_started, 1);
 				pg_atomic_add_fetch_u32(&control->plan_epoch, 1);
@@ -659,6 +668,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
 					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
 				AttachOperatorKernels(plan_image_base, plan_image_bytes, control, attach_ctx, exec_pipelines);
+				const auto t_exec_start = Clock::now();
+				total_attach_ns += static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(t_exec_start - t_attach_start).count());
 
 				PipelineDsmLookup<Pipeline> exec_lookup(bundle_mcxt);
 				for (auto &p : exec_pipelines)
@@ -821,6 +833,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					}
 				}
 
+				total_exec_ns += static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_exec_start).count());
 				(void) pg_atomic_exchange_u32(&control->epoch_active, 0);
 				pg_atomic_write_membarrier_u32(&control->scheduler_started, 0);
 				if (!handles.empty())
@@ -988,6 +1002,20 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			out += "\nWorkers: " + std::to_string(control->num_workers) +
 				   " (bgworkers=" + std::to_string(handles.size()) +
 				   ", leader=" + std::string(leader_participates ? "on" : "off") + ")";
+			if (control->instrument_timing != 0)
+			{
+				char tbuf[256];
+				std::snprintf(tbuf, sizeof(tbuf),
+					"\nStages(ms): LogicalOpt=%.3f, PhysPlan=%.3f, PhysCompile=%.3f, RuntimeBind=%.3f, SharedInit=%.3f, Attach=%.3f, Exec=%.3f",
+					static_cast<double>(state->plan_logical_opt_ns) / 1e6,
+					static_cast<double>(state->plan_physical_plan_ns) / 1e6,
+					static_cast<double>(state->plan_physical_compile_ns) / 1e6,
+					static_cast<double>(state->exec_runtime_bind_ns) / 1e6,
+					static_cast<double>(runner.total_shared_init_ns) / 1e6,
+					static_cast<double>(runner.total_attach_ns) / 1e6,
+					static_cast<double>(runner.total_exec_ns) / 1e6);
+				out += tbuf;
+			}
 			const void *plan_base = !final_plan_image.empty()
 				? static_cast<const void *>(final_plan_image.data())
 				: ResolvePlanImageBase(dsa, control);

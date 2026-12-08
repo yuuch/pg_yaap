@@ -420,6 +420,7 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 						  const std::vector<ColumnSchema> &ordered_cols,
 						  const yaap::core::RuntimeValueResolver *runtime_resolver,
 						  const yaap::core::RuntimeParamBinder *runtime_param_binder,
+						  const PreCompiledPlanCache *expr_cache,
 						  std::vector<FilterInputDesc> &out_inputs,
 						  yaap::core::ExprProgram &out_program)
 {
@@ -476,7 +477,7 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 	}
 
 	yaap::core::ExprProgram program;
-	if (!CompileOptimizerFilterProgram(filters, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver, runtime_param_binder))
+	if (!CompileOptimizerFilterProgram(filters, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver, runtime_param_binder, expr_cache))
 		return false;
 
 	out_inputs = std::move(inputs);
@@ -574,14 +575,14 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	{
 		std::vector<FilterInputDesc> tmp_in;
 		yaap::core::ExprProgram tmp_prog;
-		if (TryBuildScanFilterProgram({f}, scan.outputs, all_cols, ordered_cols, lctx.runtime_resolver, lctx.runtime_param_binder, tmp_in, tmp_prog))
+		if (TryBuildScanFilterProgram({f}, scan.outputs, all_cols, ordered_cols, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache, tmp_in, tmp_prog))
 			pushable_filters.push_back(f);
 		else
 			deferred_scan_filters.push_back(f);
 	}
 	if (!pushable_filters.empty() &&
 		!TryBuildScanFilterProgram(pushable_filters, scan.outputs, all_cols, ordered_cols,
-								   lctx.runtime_resolver, lctx.runtime_param_binder, filter_inputs, scan_filter_program))
+								   lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache, filter_inputs, scan_filter_program))
 	{
 		filter_inputs.clear();
 		scan_filter_program = yaap::core::ExprProgram{};
@@ -726,7 +727,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	out.estimated_groups = 0;
 	if (!deferred_scan_filters.empty())
 	{
-		if (!ApplyCompiledFilters(std::move(out), deferred_scan_filters, state, out, lctx.runtime_resolver, lctx.runtime_param_binder))
+		if (!ApplyCompiledFilters(std::move(out), deferred_scan_filters, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer scan rejected: compiled filter lowering failed n_filters=%zu", deferred_scan_filters.size());

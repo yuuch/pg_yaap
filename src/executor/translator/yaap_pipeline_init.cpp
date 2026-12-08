@@ -185,6 +185,8 @@ EvalBoundParam(const yaap::BoundParamExpression *p,
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 {
+	if (!bundle.cached_explain_text.empty())
+		return bundle.cached_explain_text;
 	if (bundle.physical_plan == nullptr)
 		return "NULL";
 	std::string out;
@@ -193,6 +195,163 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 	if (!out.empty() && out.back() == '\n')
 		out.pop_back();
 	return out;
+}
+
+namespace {
+
+void
+CollectParamsFromExpr(const yaap::Expression *expr, RuntimeParamCollector &collector)
+{
+	if (expr == nullptr)
+		return;
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_PARAM:
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		{
+			uint32_t slot = 0;
+			yaap::core::LogicalType lt{};
+			(void) collector.Bind(*expr, slot, lt);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			for (const auto &ch : fn.children)
+				CollectParamsFromExpr(ch.get(), collector);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(*expr);
+			for (const auto &ch : conj.children)
+				CollectParamsFromExpr(ch.get(), collector);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &cs = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : cs.case_checks)
+			{
+				CollectParamsFromExpr(chk.when_expr.get(), collector);
+				CollectParamsFromExpr(chk.then_expr.get(), collector);
+			}
+			CollectParamsFromExpr(cs.else_expr.get(), collector);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+			CollectParamsFromExpr(cast.child.get(), collector);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
+			for (const auto &ch : agg.children)
+				CollectParamsFromExpr(ch.get(), collector);
+			CollectParamsFromExpr(agg.filter_expr.get(), collector);
+			for (const auto &ok : agg.order_by)
+				CollectParamsFromExpr(ok.expr.get(), collector);
+			for (const auto &da : agg.direct_args)
+				CollectParamsFromExpr(da.get(), collector);
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+void
+CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &collector)
+{
+	if (op == nullptr)
+		return;
+	switch (op->type)
+	{
+		case PhysicalOperatorType::TABLE_SCAN:
+		{
+			const auto &scan = static_cast<const PhysicalTableScan &>(*op);
+			for (const Expression *e : scan.filters)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::PROJECTION:
+		{
+			const auto &proj = static_cast<const PhysicalProjection &>(*op);
+			for (const Expression *e : proj.select_list)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::FILTER:
+		{
+			const auto &flt = static_cast<const PhysicalFilter &>(*op);
+			for (const Expression *e : flt.expressions)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &join = static_cast<const PhysicalHashJoin &>(*op);
+			for (const Expression *e : join.conditions)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::HASH_GROUP_BY:
+		{
+			const auto &agg = static_cast<const PhysicalHashAggregate &>(*op);
+			for (const Expression *e : agg.groups)
+				CollectParamsFromExpr(e, collector);
+			for (const Expression *e : agg.expressions)
+				CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::WINDOW:
+		{
+			const auto &win = static_cast<const PhysicalWindow &>(*op);
+			for (const Expression *e : win.partitions)
+				CollectParamsFromExpr(e, collector);
+			for (const Expression *e : win.orders)
+				CollectParamsFromExpr(e, collector);
+			for (const auto &we : win.window_exprs)
+			{
+				for (const Expression *e : we.args)
+					CollectParamsFromExpr(e, collector);
+				CollectParamsFromExpr(we.filter_expr, collector);
+			}
+			break;
+		}
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &vals = static_cast<const PhysicalValuesScan &>(*op);
+			for (const auto &row : vals.rows)
+				for (const Expression *e : row)
+					CollectParamsFromExpr(e, collector);
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto &ch : op->children)
+		CollectParamsFromPlan(ch.get(), collector);
+}
+
+}  // namespace
+
+void
+PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
+{
+	if (bundle.physical_plan == nullptr)
+		return;
+	if (bundle.cached_explain_text.empty())
+		bundle.cached_explain_text = DescribeOptimizerPlan(bundle);
+
+	auto cache = std::make_shared<PreCompiledPlanCache>();
+	RuntimeParamCollector collector;
+	CollectParamsFromPlan(bundle.physical_plan.get(), collector);
+	cache->param_specs = std::move(collector.specs);
+	cache->params_sealed = true;
+	bundle.precompiled_cache = std::move(cache);
 }
 
 std::unique_ptr<PipelineOperator>
@@ -532,11 +691,13 @@ BuildPipelineFromOptimizerPlanWithExternalCtes(
 			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
 		};
 	RuntimeParamCollector param_collector;
+	if (bundle.precompiled_cache != nullptr)
+		param_collector.specs = bundle.precompiled_cache->param_specs;
 	yaap::core::RuntimeParamBinder param_binder =
 		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
-	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver, &param_binder};
+	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver, &param_binder, bundle.precompiled_cache.get()};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
 		return nullptr;
 	if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry, param_collector.specs))
@@ -591,8 +752,8 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			if (!TranslateOptimizerNode(*filter.children[0], lctx, child_required_ptr, child))
 				return false;
 			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
-				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder);
-			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder);
+				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache);
+			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache);
 		}
 
 		case PhysicalOperatorType::PROJECTION:

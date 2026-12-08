@@ -570,7 +570,8 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 					 PgYaapQueryState *state,
 					 OptimizerNodeTranslation &out,
 					 const yaap::core::RuntimeValueResolver *runtime_resolver,
-					 const yaap::core::RuntimeParamBinder *runtime_param_binder)
+					 const yaap::core::RuntimeParamBinder *runtime_param_binder,
+					 const PreCompiledPlanCache *expr_cache)
 {
 	if (filters.empty())
 	{
@@ -581,7 +582,7 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 		return false;
 
 	yaap::core::ExprProgram filter_program;
-	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver, runtime_param_binder))
+	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver, runtime_param_binder, expr_cache))
 		return false;
 	if (filter_program.exprs.empty())
 	{
@@ -609,10 +610,11 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  PgYaapQueryState *state,
 						  OptimizerNodeTranslation &out,
 						  const yaap::core::RuntimeValueResolver *runtime_resolver,
-						  const yaap::core::RuntimeParamBinder *runtime_param_binder)
+						  const yaap::core::RuntimeParamBinder *runtime_param_binder,
+						  const PreCompiledPlanCache *expr_cache)
 {
 	(void) source_agg;
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder, expr_cache);
 }
 
 bool
@@ -622,7 +624,8 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 					PgYaapQueryState *state,
 					OptimizerNodeTranslation &out,
 					const yaap::core::RuntimeValueResolver *runtime_resolver,
-					const yaap::core::RuntimeParamBinder *runtime_param_binder)
+					const yaap::core::RuntimeParamBinder *runtime_param_binder,
+					const PreCompiledPlanCache *expr_cache)
 {
 	if (filters.empty())
 	{
@@ -665,7 +668,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 		return true;
 	}
 
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder, expr_cache);
 }
 
 bool

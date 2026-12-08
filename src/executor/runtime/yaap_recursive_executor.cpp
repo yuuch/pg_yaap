@@ -518,6 +518,8 @@ struct RecursiveDriverContext {
 	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	std::map<size_t, ExternalCteSpool> external_ctes;
 	std::vector<TrackedSpool> tracked_spools;
+	bool params_published = false;
+	size_t published_param_count = 0;
 
 	dsa_pointer AllocRetainedSpool(bool owns_segments = true)
 	{
@@ -602,6 +604,8 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 
 	OptimizerNodeTranslation br;
 	RuntimeParamCollector param_collector;
+	if (rctx.bundle.precompiled_cache != nullptr)
+		param_collector.specs = rctx.bundle.precompiled_cache->param_specs;
 	yaap::core::RuntimeParamBinder param_binder =
 		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
 			return param_collector.Bind(expr, out_slot_idx, out_type);
@@ -614,12 +618,18 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 		nullptr,
 		&rctx.external_ctes,
 		rctx.runtime_resolver,
-		&param_binder};
+		&param_binder,
+		rctx.bundle.precompiled_cache.get()};
 	if (!TranslateOptimizerNode(branch_op, lctx, req_cols.empty() ? nullptr : &req_cols, br) ||
 		!br.op)
 		return false;
-	if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
-		return false;
+	if (!rctx.params_published || param_collector.specs.size() != rctx.published_param_count)
+	{
+		if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
+			return false;
+		rctx.params_published = true;
+		rctx.published_param_count = param_collector.specs.size();
+	}
 
 	dsa_pointer owned_branch_layout_dp = InvalidDsaPointer;
 	auto sink_op = WrapBranchAsMaterializeSink(
@@ -652,6 +662,8 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 
 	OptimizerNodeTranslation producer_out;
 	RuntimeParamCollector param_collector;
+	if (rctx.bundle.precompiled_cache != nullptr)
+		param_collector.specs = rctx.bundle.precompiled_cache->param_specs;
 	yaap::core::RuntimeParamBinder param_binder =
 		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
 			return param_collector.Bind(expr, out_slot_idx, out_type);
@@ -664,14 +676,20 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		nullptr,
 		&rctx.external_ctes,
 		rctx.runtime_resolver,
-		&param_binder};
+		&param_binder,
+		rctx.bundle.precompiled_cache.get()};
 	if (!TranslateOptimizerNode(*cte.children[0], lctx,
 								producer_required.empty() ? nullptr : &producer_required,
 								producer_out) ||
 		!producer_out.op)
 		return false;
-	if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
-		return false;
+	if (!rctx.params_published || param_collector.specs.size() != rctx.published_param_count)
+	{
+		if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
+			return false;
+		rctx.params_published = true;
+		rctx.published_param_count = param_collector.specs.size();
+	}
 
 	std::vector<ColumnRef> materialize_cols;
 	std::vector<ColumnSchema> cte_output_schema;
@@ -1045,7 +1063,7 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 				return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
 			};
 
-		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, &runtime_resolver, {}, {}};
+		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, &runtime_resolver, {}, {}, false, 0};
 		struct SpoolCleanupGuard {
 			RecursiveDriverContext *ctx;
 			~SpoolCleanupGuard()
@@ -1054,6 +1072,18 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 					ctx->RetireAllTracked();
 			}
 		} spool_guard{&rctx};
+
+		if (bundle.precompiled_cache != nullptr)
+		{
+			if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry, bundle.precompiled_cache->param_specs))
+			{
+				if (failure_reason != nullptr)
+					*failure_reason = "pg_yaap: failed to bind runtime parameters for recursive CTE";
+				return false;
+			}
+			rctx.params_published = true;
+			rctx.published_param_count = bundle.precompiled_cache->param_specs.size();
+		}
 
 		if (!MaterializeRecursiveSubtree(bundle.physical_plan.get(), rctx))
 		{

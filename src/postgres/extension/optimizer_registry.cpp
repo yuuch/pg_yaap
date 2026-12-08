@@ -11,6 +11,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -96,6 +97,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
 
+		using Clock = std::chrono::steady_clock;
+		const auto t_log_start = Clock::now();
 		const auto &stats_provider = yaap::postgres::PgStatsProvider::Instance();
 		yaap::LogicalPlanner logical_planner(&stats_provider);
 		logical_plan = logical_planner.Normalize(std::move(logical_plan));
@@ -114,6 +117,9 @@ TryBuildOptimizerPlanCpp(Query *parse,
 						  "pg_yaap: optimizer logical optimization returned null");
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
+		const auto t_phys_start = Clock::now();
+		bundle->timings.logical_opt_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(t_phys_start - t_log_start).count());
 
 		yaap::PhysicalPlanner physical_planner;
 		auto physical_plan = physical_planner.CreatePlan(*optimized_plan);
@@ -123,6 +129,9 @@ TryBuildOptimizerPlanCpp(Query *parse,
 						  "pg_yaap: optimizer physical planning returned null");
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
+		const auto t_compile_start = Clock::now();
+		bundle->timings.physical_plan_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(t_compile_start - t_phys_start).count());
 
 		bundle->logical_plan = std::move(optimized_plan);
 		bundle->physical_plan = std::move(physical_plan);
@@ -171,6 +180,9 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
+		PreCompileOptimizerPlan(*bundle);
+		bundle->timings.physical_compile_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_compile_start).count());
 		if (pg_yaap_trace_hooks)
 		{
 			const std::string desc = DescribeOptimizerPlan(*bundle);
@@ -314,33 +326,31 @@ pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *
 					});
 				}
 			}
-			for (uint32_t fn_u32 : bundle->inval_func_oids)
-			{
-				const Oid fn_oid = static_cast<Oid>(fn_u32);
-				if (!OidIsValid(fn_oid) || fn_oid < static_cast<Oid>(FirstUnpinnedObjectId))
-					continue;
+			auto append_inval_oid = [&](int cache_id, uint32_t raw_oid) {
+				const Oid obj_oid = static_cast<Oid>(raw_oid);
+				if (!OidIsValid(obj_oid) || obj_oid < static_cast<Oid>(FirstUnpinnedObjectId))
+					return;
 				yaap::postgres::InvokePgKernelCall([&]() {
-					const uint32 hash_val = GetSysCacheHashValue1(PROCOID, ObjectIdGetDatum(fn_oid));
-					bool already_present = false;
+					const uint32 hash_val = GetSysCacheHashValue1(cache_id, ObjectIdGetDatum(obj_oid));
 					ListCell *ic = nullptr;
 					foreach(ic, plannedstmt->invalItems)
 					{
 						auto *existing = static_cast<PlanInvalItem *>(lfirst(ic));
-						if (existing != nullptr && existing->cacheId == PROCOID && existing->hashValue == hash_val)
-						{
-							already_present = true;
-							break;
-						}
+						if (existing != nullptr && existing->cacheId == cache_id && existing->hashValue == hash_val)
+							return;
 					}
-					if (!already_present)
-					{
-						PlanInvalItem *item = makeNode(PlanInvalItem);
-						item->cacheId = PROCOID;
-						item->hashValue = hash_val;
-						plannedstmt->invalItems = lappend(plannedstmt->invalItems, item);
-					}
+					PlanInvalItem *item = makeNode(PlanInvalItem);
+					item->cacheId = cache_id;
+					item->hashValue = hash_val;
+					plannedstmt->invalItems = lappend(plannedstmt->invalItems, item);
 				});
-			}
+			};
+			for (uint32_t fn_u32 : bundle->inval_func_oids)
+				append_inval_oid(PROCOID, fn_u32);
+			for (uint32_t type_u32 : bundle->inval_type_oids)
+				append_inval_oid(TYPEOID, type_u32);
+			for (uint32_t coll_u32 : bundle->inval_collation_oids)
+				append_inval_oid(COLLOID, coll_u32);
 		}
 	});
 }

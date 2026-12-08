@@ -219,10 +219,49 @@ CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 							  const std::vector<ColumnSchema> &schema,
 							  ExprProgram &out_program,
 							  const yaap::core::RuntimeValueResolver *runtime_resolver,
-							  const yaap::core::RuntimeParamBinder *runtime_param_binder)
+							  const yaap::core::RuntimeParamBinder *runtime_param_binder,
+							  const PreCompiledPlanCache *expr_cache)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::CompileFilterProgram(filters, inputs, out_program, runtime_resolver, runtime_param_binder);
+	uint64_t cache_key = 0;
+	if (expr_cache != nullptr && runtime_param_binder != nullptr && !filters.empty())
+	{
+		cache_key = 14695981039346656037ULL;
+		cache_key = PreCompiledPlanCache::HashMix(cache_key, filters.size());
+		for (const Expression *f : filters)
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, reinterpret_cast<uintptr_t>(f));
+		cache_key = PreCompiledPlanCache::HashMix(cache_key, inputs.size());
+		for (const auto &in : inputs)
+		{
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, in.chunk_slot);
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, static_cast<uint64_t>(in.storage_phys));
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, static_cast<uint64_t>(in.type.id));
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, static_cast<uint64_t>(in.type.flags));
+			cache_key = PreCompiledPlanCache::HashMix(cache_key, static_cast<uint64_t>(static_cast<uint8_t>(in.type.scale)));
+			if (in.has_primary)
+			{
+				cache_key = PreCompiledPlanCache::HashMix(cache_key, in.primary_binding.table_index.index);
+				cache_key = PreCompiledPlanCache::HashMix(cache_key, in.primary_binding.column_index.index);
+			}
+		}
+		auto it = expr_cache->filter_cache.find(cache_key);
+		if (it != expr_cache->filter_cache.end())
+		{
+			it->second.RestoreTo(out_program);
+			++expr_cache->cache_hits;
+			return true;
+		}
+	}
+	if (!yaap::core::CompileFilterProgram(filters, inputs, out_program, runtime_resolver, runtime_param_binder))
+		return false;
+	if (cache_key != 0)
+	{
+		PreCompiledExprProgramEntry ent{};
+		ent.StoreFrom(out_program);
+		expr_cache->filter_cache.emplace(cache_key, std::move(ent));
+		++expr_cache->cache_misses;
+	}
+	return true;
 }
 
 uint8_t

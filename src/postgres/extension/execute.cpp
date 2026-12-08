@@ -26,6 +26,8 @@ extern "C" {
 #include "common/query_state.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/yaap_recursive_executor.hpp"
+#include <chrono>
+
 #include "translator/yaap_pipeline_init.hpp"
 
 #include "postgres/compat/pg_yaap_guc.h"
@@ -52,6 +54,10 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		state->parallel_plan = nullptr;
 		state->plan_mode = PG_YAAP_PLAN_NONE;
 		state->requires_leader_only = false;
+		state->plan_logical_opt_ns = 0;
+		state->plan_physical_plan_ns = 0;
+		state->plan_physical_compile_ns = 0;
+		state->exec_runtime_bind_ns = 0;
 
 		{
 			const char *dsm_err = nullptr;
@@ -70,6 +76,9 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		if (optimizer_bundle != nullptr)
 		{
 			state->requires_leader_only = optimizer_bundle->requires_leader_only;
+			state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
+			state->plan_physical_plan_ns = optimizer_bundle->timings.physical_plan_ns;
+			state->plan_physical_compile_ns = optimizer_bundle->timings.physical_compile_ns;
 			if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
 			{
 				if (pg_yaap_trace_hooks)
@@ -97,6 +106,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 						 desc_cstr);
 				});
 			}
+			const auto t_bind_start = std::chrono::steady_clock::now();
 			try
 			{
 				root = pg_yaap::BuildPipelineFromOptimizerPlan(queryDesc, state, *optimizer_bundle);
@@ -107,6 +117,9 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 				pg_yaap::pipeline::DestroyRuntimeDsm(state);
 				throw;
 			}
+			state->exec_runtime_bind_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now() - t_bind_start).count());
 			if (root == nullptr)
 			{
 				MemoryContextSwitchTo(old_context);

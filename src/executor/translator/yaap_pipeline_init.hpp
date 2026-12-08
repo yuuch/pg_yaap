@@ -22,6 +22,14 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 							   pg_yaap::PgYaapQueryState *state,
 							   const OptimizerPlanBundle &bundle);
 
+/*
+ * Plan-time pre-compilation pass invoked from planner_hook
+ * (TryBuildOptimizerPlanCpp). Populates bundle.cached_explain_text and
+ * bundle.precompiled_cache (runtime param specs + precompiled expression cache).
+ */
+void
+PreCompileOptimizerPlan(OptimizerPlanBundle &bundle);
+
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);
 
