@@ -1,5 +1,11 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
 #include "expression/expr_compiler.hpp"
+#include "runtime/dsm_control.hpp"
+
+extern "C" {
+#include "storage/dsm.h"
+#include "storage/shm_toc.h"
+}
 
 namespace pg_yaap {
 
@@ -9,17 +15,12 @@ namespace {
 
 static bool
 BuildFinalSortKeys(const PhysicalOrderBy &order,
-				   QueryDesc *queryDesc,
 				   const std::vector<yaap::PhysicalOperator::OutputColumn> *outputs,
 				   const std::vector<ColumnRef> &cols,
 				   const std::vector<ColumnSchema> &schema,
 				   std::vector<SortKeyDesc> &out)
 {
 	out.clear();
-	const bool have_ast_dirs = (order.ascending.size() == order.orders.size());
-	const std::vector<bool> parsed_dirs = have_ast_dirs
-		? std::vector<bool>{}
-		: ParseOrderDirections(queryDesc != nullptr ? queryDesc->sourceText : nullptr, order.orders.size());
 	for (size_t i = 0; i < order.orders.size(); ++i)
 	{
 		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(order.orders[i]);
@@ -68,7 +69,7 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 			}
 			return false;
 		}
-		const bool asc = have_ast_dirs ? order.ascending[i] : parsed_dirs[i];
+		const bool asc = (i < order.ascending.size()) ? order.ascending[i] : true;
 		const bool nf = (i < order.nulls_first.size()) ? order.nulls_first[i] : false;
 		const Oid sort_coll = NormalizeSortCollationOid(col_expr->return_type, col->logical_type);
 		out.push_back(SortKeyDesc{sort_coll, output_col_idx, asc, nf, 0});
@@ -77,17 +78,18 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 }
 
 bool
-EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
-					 const yaap::core::TypeRegistry &reg,
-					 yaap::core::Value &out_val)
+EvalSqlValueFunctionSpec(uint32_t op_tag,
+						 uint32_t type_tag,
+						 int32_t typmod,
+						 const yaap::core::LogicalType &return_type,
+						 const yaap::core::TypeRegistry &reg,
+						 yaap::core::Value &out_val)
 {
-	if (sv == nullptr)
-		return false;
 	SQLValueFunction svf{};
 	svf.xpr.type = T_SQLValueFunction;
-	svf.op = static_cast<SQLValueFunctionOp>(sv->op_tag);
-	svf.type = static_cast<Oid>(sv->type_tag);
-	svf.typmod = sv->typmod;
+	svf.op = static_cast<SQLValueFunctionOp>(op_tag);
+	svf.type = static_cast<Oid>(type_tag);
+	svf.typmod = typmod;
 	svf.location = -1;
 
 	EState *volatile estate = CreateExecutorState();
@@ -100,7 +102,7 @@ EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
 		Datum d = ExecEvalExprSwitchContext(exprstate, GetPerTupleExprContext(estate), &isnull);
 		std::string err;
 		ok = yaap::postgres::PgEdgeCodec::DatumToValue(
-			svf.type, svf.typmod, InvalidOid, d, isnull, reg, nullptr, out_val, &err, &sv->return_type);
+			svf.type, svf.typmod, InvalidOid, d, isnull, reg, nullptr, out_val, &err, &return_type);
 		MemoryContextSwitchTo(old_mcxt);
 		FreeExecutorState(estate);
 		estate = nullptr;
@@ -117,40 +119,65 @@ EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
 }
 
 bool
-EvalBoundParam(const yaap::BoundParamExpression *p,
-			   ParamListInfo params,
-			   const yaap::core::TypeRegistry &reg,
-			   yaap::core::Value &out_val)
+EvalSqlValueFunction(const yaap::BoundSqlValueExpression *sv,
+					 const yaap::core::TypeRegistry &reg,
+					 yaap::core::Value &out_val)
 {
-	if (p == nullptr || params == nullptr || p->param_id == 0 ||
-		p->param_id > static_cast<uint32_t>(params->numParams))
+	if (sv == nullptr)
+		return false;
+	return EvalSqlValueFunctionSpec(sv->op_tag, sv->type_tag, sv->typmod, sv->return_type, reg, out_val);
+}
+
+bool
+EvalBoundParamSpec(uint32_t param_id,
+				   uint32_t type_tag,
+				   int32_t typmod,
+				   uint32_t collation_tag,
+				   const yaap::core::LogicalType &return_type,
+				   ParamListInfo params,
+				   const yaap::core::TypeRegistry &reg,
+				   yaap::core::Value &out_val)
+{
+	if (params == nullptr || param_id == 0 ||
+		param_id > static_cast<uint32_t>(params->numParams))
 		return false;
 
 	ParamExternData pdata_buf;
 	const ParamExternData *prm = nullptr;
 	if (params->paramFetch != nullptr)
-		prm = params->paramFetch(params, static_cast<int>(p->param_id), true, &pdata_buf);
+		prm = params->paramFetch(params, static_cast<int>(param_id), true, &pdata_buf);
 	else
-		prm = &params->params[static_cast<size_t>(p->param_id - 1)];
+		prm = &params->params[static_cast<size_t>(param_id - 1)];
 
-	if (prm == nullptr || !OidIsValid(prm->ptype) || prm->ptype != static_cast<Oid>(p->type_tag))
+	if (prm == nullptr || !OidIsValid(prm->ptype) || prm->ptype != static_cast<Oid>(type_tag))
 		return false;
 
 	std::string err;
 	const bool ok = yaap::postgres::PgEdgeCodec::DatumToValue(
-		static_cast<Oid>(p->type_tag),
-		p->typmod,
-		static_cast<Oid>(p->collation_tag),
+		static_cast<Oid>(type_tag),
+		typmod,
+		static_cast<Oid>(collation_tag),
 		prm->value,
 		prm->isnull,
 		reg,
 		nullptr,
 		out_val,
 		&err,
-		&p->return_type);
+		&return_type);
 	if (!ok && pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: failed to convert runtime param $%u: %s", p->param_id, err.c_str());
+		elog(LOG, "pg_yaap: failed to convert runtime param $%u: %s", param_id, err.c_str());
 	return ok;
+}
+
+bool
+EvalBoundParam(const yaap::BoundParamExpression *p,
+			   ParamListInfo params,
+			   const yaap::core::TypeRegistry &reg,
+			   yaap::core::Value &out_val)
+{
+	if (p == nullptr)
+		return false;
+	return EvalBoundParamSpec(p->param_id, p->type_tag, p->typmod, p->collation_tag, p->return_type, params, reg, out_val);
 }
 
 }  // namespace
@@ -177,6 +204,292 @@ BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
 }
 
 namespace optimizer_translator_detail {
+
+bool
+RuntimeParamCollector::Bind(const yaap::Expression &expr,
+							uint32_t &out_slot_idx,
+							yaap::core::LogicalType &out_type)
+{
+	yaap::core::RuntimeParamSpec spec{};
+	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
+	{
+		const auto *p = static_cast<const yaap::BoundParamExpression *>(&expr);
+		spec.kind = yaap::core::RuntimeParamSourceKind::PARAM_EXTERN;
+		spec.param_id_or_op = p->param_id;
+		spec.pg_type_tag = p->type_tag;
+		spec.typmod = p->typmod;
+		spec.collation_tag = p->collation_tag;
+		spec.target_type = p->return_type;
+	}
+	else if (expr.type == yaap::ExpressionType::BOUND_SQL_VALUE)
+	{
+		const auto *sv = static_cast<const yaap::BoundSqlValueExpression *>(&expr);
+		spec.kind = yaap::core::RuntimeParamSourceKind::SQL_VALUE_FUNC;
+		spec.param_id_or_op = sv->op_tag;
+		spec.pg_type_tag = sv->type_tag;
+		spec.typmod = sv->typmod;
+		spec.collation_tag = 0;
+		spec.target_type = sv->return_type;
+	}
+	else
+	{
+		return false;
+	}
+
+	if (!spec.target_type.IsValid())
+		return false;
+	/* Normalize BPCHAR runtime parameters to STRING bank so multi-byte UTF-8
+	 * values never truncate into single-byte INT8 bank. */
+	if (spec.target_type.id == yaap::core::LogicalTypeId::BPCHAR &&
+		spec.target_type.IsSingleByteChar())
+		spec.target_type.flags &= ~yaap::core::kFlagBpcharSingleByte;
+
+	for (const auto &existing : specs)
+	{
+		if (existing.kind == spec.kind &&
+			existing.param_id_or_op == spec.param_id_or_op &&
+			existing.pg_type_tag == spec.pg_type_tag &&
+			existing.typmod == spec.typmod &&
+			existing.collation_tag == spec.collation_tag &&
+			existing.target_type.ExactEquals(spec.target_type))
+		{
+			out_slot_idx = existing.slot_idx;
+			out_type = existing.target_type;
+			return true;
+		}
+	}
+
+	if (specs.size() >= UINT16_MAX)
+		return false;
+	spec.slot_idx = static_cast<uint16_t>(specs.size());
+	specs.push_back(spec);
+	out_slot_idx = spec.slot_idx;
+	out_type = spec.target_type;
+	return true;
+}
+
+bool
+BindAndPublishRuntimeParams(QueryDesc *queryDesc,
+							PgYaapQueryState *state,
+							const yaap::core::TypeRegistry &reg,
+							const std::vector<yaap::core::RuntimeParamSpec> &specs)
+{
+	if (state == nullptr || state->runtime_dsa == nullptr || state->runtime_dsm == nullptr)
+		return specs.empty();
+
+	shm_toc *toc = shm_toc_attach(pg_yaap::buffer::PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
+	if (toc == nullptr)
+		return specs.empty();
+	auto *control = static_cast<pipeline::PipelineSharedControl *>(
+		shm_toc_lookup(toc, pipeline::PIPELINE_DSM_KEY_CONTROL, true));
+	if (control == nullptr)
+		return specs.empty();
+
+	/* Release any prior epoch's parameter table before publishing the new one. */
+	if (DsaPointerIsValid(control->runtime_params_root))
+	{
+		dsa_free(state->runtime_dsa, control->runtime_params_root);
+		control->runtime_params_root = InvalidDsaPointer;
+	}
+	control->num_runtime_params = 0;
+	if (DsaPointerIsValid(control->runtime_param_str_root))
+	{
+		dsa_free(state->runtime_dsa, control->runtime_param_str_root);
+		control->runtime_param_str_root = InvalidDsaPointer;
+	}
+	control->runtime_param_str_bytes = 0;
+
+	if (specs.empty())
+		return true;
+
+	std::vector<yaap::core::RuntimeParamEntry> entries(specs.size());
+	std::string str_blob;
+
+	for (size_t i = 0; i < specs.size(); ++i)
+	{
+		const auto &spec = specs[i];
+		yaap::core::Value val;
+		bool eval_ok = false;
+		if (spec.kind == yaap::core::RuntimeParamSourceKind::PARAM_EXTERN)
+		{
+			eval_ok = EvalBoundParamSpec(
+				spec.param_id_or_op,
+				spec.pg_type_tag,
+				spec.typmod,
+				spec.collation_tag,
+				spec.target_type,
+				queryDesc != nullptr ? queryDesc->params : nullptr,
+				reg,
+				val);
+		}
+		else if (spec.kind == yaap::core::RuntimeParamSourceKind::SQL_VALUE_FUNC)
+		{
+			eval_ok = EvalSqlValueFunctionSpec(
+				spec.param_id_or_op,
+				spec.pg_type_tag,
+				spec.typmod,
+				spec.target_type,
+				reg,
+				val);
+		}
+		if (!eval_ok)
+			return false;
+
+		yaap::core::RuntimeParamEntry ent{};
+		const yaap::core::PhysicalType bank = spec.target_type.StoragePhysicalType();
+		ent.bank_type = bank;
+		if (val.IsNull())
+		{
+			ent.is_null = 1;
+			entries[i] = ent;
+			continue;
+		}
+
+		ent.is_null = 0;
+		if (spec.target_type.id == yaap::core::LogicalTypeId::DECIMAL)
+		{
+			if (bank == yaap::core::PhysicalType::INT64)
+			{
+				int64_t v = 0;
+				if (val.HasInt64())
+					v = val.GetInt64();
+				else if (val.HasInt128())
+				{
+					const NumericWideInt w = val.GetInt128();
+					if (yaap::core::IsDecimalSpecial(w))
+					{
+						switch (yaap::core::DecimalClassify(w))
+						{
+							case yaap::core::DecimalSpecial::kNegInf: v = yaap::core::kDecimal64NegInfinity; break;
+							case yaap::core::DecimalSpecial::kPosInf: v = yaap::core::kDecimal64Infinity; break;
+							default: v = yaap::core::kDecimal64NaN; break;
+						}
+					}
+					else if (yaap::core::DecimalFitsBank64(w))
+						v = static_cast<int64_t>(WideIntLow64(w));
+					else
+						return false;
+				}
+				else
+					return false;
+				ent.val.i64 = v;
+				ent.is_decimal_special = yaap::core::IsDecimalSpecial(v) ? 1 : 0;
+			}
+			else if (bank == yaap::core::PhysicalType::INT128)
+			{
+				NumericWideInt w{};
+				if (val.HasInt128())
+					w = val.GetInt128();
+				else if (val.HasInt64())
+					w = yaap::core::DecimalWiden(val.GetInt64());
+				else
+					return false;
+				ent.val.i128 = w;
+				ent.is_decimal_special = yaap::core::IsDecimalSpecial(w) ? 1 : 0;
+			}
+			else
+				return false;
+			entries[i] = ent;
+			continue;
+		}
+
+		switch (bank)
+		{
+			case yaap::core::PhysicalType::INT8:
+				if (!val.HasInt64())
+					return false;
+				ent.val.u8 = static_cast<uint8_t>(val.GetInt64());
+				break;
+			case yaap::core::PhysicalType::INT16:
+				if (!val.HasInt64())
+					return false;
+				ent.val.i16 = static_cast<int16_t>(val.GetInt64());
+				break;
+			case yaap::core::PhysicalType::INT32:
+				if (!val.HasInt64())
+					return false;
+				ent.val.i32 = static_cast<int32_t>(val.GetInt64());
+				break;
+			case yaap::core::PhysicalType::UINT32:
+				if (!val.HasInt64())
+					return false;
+				ent.val.u32 = static_cast<uint32_t>(val.GetInt64());
+				break;
+			case yaap::core::PhysicalType::INT64:
+				if (!val.HasInt64())
+					return false;
+				ent.val.i64 = val.GetInt64();
+				break;
+			case yaap::core::PhysicalType::INT128:
+				if (val.HasInt128())
+					ent.val.i128 = val.GetInt128();
+				else if (val.HasInt64())
+					ent.val.i128 = WideIntFromInt64(val.GetInt64());
+				else
+					return false;
+				break;
+			case yaap::core::PhysicalType::FLOAT32:
+				if (val.HasFloat64())
+					ent.val.f32 = static_cast<float>(val.GetFloat64());
+				else if (val.HasInt64())
+					ent.val.f32 = static_cast<float>(val.GetInt64());
+				else
+					return false;
+				break;
+			case yaap::core::PhysicalType::FLOAT64:
+				if (val.HasFloat64())
+					ent.val.f64 = val.GetFloat64();
+				else if (val.HasInt64())
+					ent.val.f64 = static_cast<double>(val.GetInt64());
+				else
+					return false;
+				break;
+			case yaap::core::PhysicalType::STRING:
+			{
+				if (!val.HasRawBytes())
+					return false;
+				const std::string &bytes = val.GetRawBytes();
+				if (str_blob.size() + bytes.size() > UINT32_MAX)
+					return false;
+				ent.str_offset = static_cast<uint32_t>(str_blob.size());
+				ent.str_len = static_cast<uint32_t>(bytes.size());
+				if (!bytes.empty())
+					str_blob.append(bytes.data(), bytes.size());
+				break;
+			}
+			default:
+				return false;
+		}
+		entries[i] = ent;
+	}
+
+	const dsa_pointer entries_dp = dsa_allocate0(
+		state->runtime_dsa, sizeof(yaap::core::RuntimeParamEntry) * entries.size());
+	if (!DsaPointerIsValid(entries_dp))
+		return false;
+	std::memcpy(
+		dsa_get_address(state->runtime_dsa, entries_dp),
+		entries.data(),
+		sizeof(yaap::core::RuntimeParamEntry) * entries.size());
+
+	dsa_pointer str_dp = InvalidDsaPointer;
+	if (!str_blob.empty())
+	{
+		str_dp = dsa_allocate0(state->runtime_dsa, str_blob.size());
+		if (!DsaPointerIsValid(str_dp))
+		{
+			dsa_free(state->runtime_dsa, entries_dp);
+			return false;
+		}
+		std::memcpy(dsa_get_address(state->runtime_dsa, str_dp), str_blob.data(), str_blob.size());
+	}
+
+	control->runtime_params_root = entries_dp;
+	control->num_runtime_params = static_cast<uint32>(entries.size());
+	control->runtime_param_str_root = str_dp;
+	control->runtime_param_str_bytes = static_cast<uint32>(str_blob.size());
+	return true;
+}
 
 bool
 EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
@@ -218,8 +531,15 @@ BuildPipelineFromOptimizerPlanWithExternalCtes(
 		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
 			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
 		};
-	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver};
+	RuntimeParamCollector param_collector;
+	yaap::core::RuntimeParamBinder param_binder =
+		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
+			return param_collector.Bind(expr, out_slot_idx, out_type);
+		};
+	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver, &param_binder};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
+		return nullptr;
+	if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry, param_collector.specs))
 		return nullptr;
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: optimizer pipeline builder built node cols=%zu schema=%zu", node.cols.size(), node.schema.size());
@@ -271,8 +591,8 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			if (!TranslateOptimizerNode(*filter.children[0], lctx, child_required_ptr, child))
 				return false;
 			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
-				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver);
-			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver);
+				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder);
+			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder);
 		}
 
 		case PhysicalOperatorType::PROJECTION:
@@ -337,7 +657,7 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				return false;
 			}
 			std::vector<SortKeyDesc> sort_keys;
-			if (!BuildFinalSortKeys(order, queryDesc, &child.outputs, child.cols, child.schema, sort_keys))
+			if (!BuildFinalSortKeys(order, &child.outputs, child.cols, child.schema, sort_keys))
 				return false;
 			TupleDataLayout payload_layout;
 			if (!BuildColumnOnlyLayout(child.schema, payload_layout))
@@ -425,7 +745,6 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					return false;
 				std::vector<SortKeyDesc> sort_keys;
 				if (!BuildFinalSortKeys(order,
-						queryDesc,
 						&child.outputs,
 						child.cols,
 						child.schema,

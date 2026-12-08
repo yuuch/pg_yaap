@@ -264,7 +264,7 @@ TranslateProjectionNode(const PhysicalProjection &projection,
 		ExprCompileResult comp_res{};
 		if (!CompileOptimizerExpr(expr, program, next_slot, &child.outputs,
 								  child.cols, child.schema, nullptr,
-								  comp_res, false, lctx.runtime_resolver))
+								  comp_res, false, lctx.runtime_resolver, lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 			{
@@ -419,6 +419,7 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 						  const std::vector<ColumnRef> &all_cols,
 						  const std::vector<ColumnSchema> &ordered_cols,
 						  const yaap::core::RuntimeValueResolver *runtime_resolver,
+						  const yaap::core::RuntimeParamBinder *runtime_param_binder,
 						  std::vector<FilterInputDesc> &out_inputs,
 						  yaap::core::ExprProgram &out_program)
 {
@@ -475,7 +476,7 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 	}
 
 	yaap::core::ExprProgram program;
-	if (!CompileOptimizerFilterProgram(filters, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver))
+	if (!CompileOptimizerFilterProgram(filters, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver, runtime_param_binder))
 		return false;
 
 	out_inputs = std::move(inputs);
@@ -573,14 +574,14 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	{
 		std::vector<FilterInputDesc> tmp_in;
 		yaap::core::ExprProgram tmp_prog;
-		if (TryBuildScanFilterProgram({f}, scan.outputs, all_cols, ordered_cols, lctx.runtime_resolver, tmp_in, tmp_prog))
+		if (TryBuildScanFilterProgram({f}, scan.outputs, all_cols, ordered_cols, lctx.runtime_resolver, lctx.runtime_param_binder, tmp_in, tmp_prog))
 			pushable_filters.push_back(f);
 		else
 			deferred_scan_filters.push_back(f);
 	}
 	if (!pushable_filters.empty() &&
 		!TryBuildScanFilterProgram(pushable_filters, scan.outputs, all_cols, ordered_cols,
-								   lctx.runtime_resolver, filter_inputs, scan_filter_program))
+								   lctx.runtime_resolver, lctx.runtime_param_binder, filter_inputs, scan_filter_program))
 	{
 		filter_inputs.clear();
 		scan_filter_program = yaap::core::ExprProgram{};
@@ -725,7 +726,7 @@ TranslateTableScanNode(const PhysicalTableScan &scan,
 	out.estimated_groups = 0;
 	if (!deferred_scan_filters.empty())
 	{
-		if (!ApplyCompiledFilters(std::move(out), deferred_scan_filters, state, out, lctx.runtime_resolver))
+		if (!ApplyCompiledFilters(std::move(out), deferred_scan_filters, state, out, lctx.runtime_resolver, lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer scan rejected: compiled filter lowering failed n_filters=%zu", deferred_scan_filters.size());
@@ -1204,7 +1205,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 										agg_state.materialized_exprs,
 										next_slot,
 										classified,
-										lctx.runtime_resolver))
+										lctx.runtime_resolver,
+										lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer agg rejected: aggregate classify failed fn=%s",
@@ -1289,7 +1291,8 @@ TranslateHashAggregateNode(const PhysicalHashAggregate &agg,
 								  &agg_state.materialized_exprs,
 								  comp_res,
 								  false,
-								  lctx.runtime_resolver))
+								  lctx.runtime_resolver,
+								  lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer agg rejected: non-column group expr compile failed type=%d",
@@ -2567,7 +2570,8 @@ TranslateWindowNode(const PhysicalWindow &window,
 								  &materialized_exprs,
 								  comp_res,
 								  false,
-								  lctx.runtime_resolver))
+								  lctx.runtime_resolver,
+								  lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer window rejected: expr compile failed type=%d",

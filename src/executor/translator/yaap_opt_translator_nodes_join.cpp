@@ -129,6 +129,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 						  const std::vector<ColumnRef> &build_cols,
 						  const std::vector<ColumnSchema> &build_schema,
 						  const yaap::core::RuntimeValueResolver *runtime_resolver,
+						  const yaap::core::RuntimeParamBinder *runtime_param_binder,
 						  std::vector<HashJoinFilterInputDesc> &out_inputs,
 						  yaap::core::ExprProgram &out_program)
 {
@@ -243,7 +244,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 	}
 
 	yaap::core::ExprProgram program;
-	if (!CompileOptimizerFilterProgram(residuals, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver))
+	if (!CompileOptimizerFilterProgram(residuals, &filter_outputs, filter_cols, filter_schema, program, runtime_resolver, runtime_param_binder))
 		return false;
 
 	out_inputs = std::move(inputs);
@@ -633,7 +634,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 				ExprCompileResult comp_res{};
 				if (!CompileOptimizerExpr(p.expr, prog, next_slot, &side.outputs,
 										  side.cols, side.schema, nullptr,
-										  comp_res, false, lctx.runtime_resolver))
+										  comp_res, false, lctx.runtime_resolver, lctx.runtime_param_binder))
 					return false;
 				ColumnSchema mapped{};
 				if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
@@ -1416,6 +1417,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 								   probe_outputs, probe_cols, probe_schema,
 								   build_outputs, build_cols, build_schema,
 								   lctx.runtime_resolver,
+								   lctx.runtime_param_binder,
 								   filter_inputs, join_filter_program))
 	{
 		if (join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER && !residuals.empty())
@@ -1725,7 +1727,7 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
-		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, state, out, lctx.runtime_resolver))
+		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, state, out, lctx.runtime_resolver, lctx.runtime_param_binder))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",

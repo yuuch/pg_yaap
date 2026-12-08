@@ -491,12 +491,14 @@ public:
 				 uint16_t &next_output_slot,
 				 const std::vector<ExprInputColumn> &inputs,
 				 const std::vector<MaterializedExprSlot> *cache,
-				 const RuntimeValueResolver *runtime_resolver = nullptr)
+				 const RuntimeValueResolver *runtime_resolver = nullptr,
+				 const RuntimeParamBinder *runtime_param_binder = nullptr)
 		: program_(program),
 		  next_output_slot_(next_output_slot),
 		  inputs_(inputs),
 		  cache_(cache),
-		  runtime_resolver_(runtime_resolver)
+		  runtime_resolver_(runtime_resolver),
+		  runtime_param_binder_(runtime_param_binder)
 	{}
 
 	bool CompileRoot(const Expression *expr,
@@ -2658,6 +2660,7 @@ private:
 	const std::vector<ExprInputColumn> &inputs_;
 	const std::vector<MaterializedExprSlot> *cache_;
 	const RuntimeValueResolver *runtime_resolver_ = nullptr;
+	const RuntimeParamBinder *runtime_param_binder_ = nullptr;
 	uint64_t free_scratch_mask_ = ~uint64_t{0};
 	uint64_t pinned_cse_mask_ = 0;
 	uint32_t mask_branch_depth_ = 0;
@@ -2671,6 +2674,26 @@ private:
 bool
 ExprCompiler::CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out)
 {
+	if (runtime_param_binder_ != nullptr && (*runtime_param_binder_))
+	{
+		uint32_t param_slot = 0;
+		LogicalType lt = expr->return_type;
+		if (!(*runtime_param_binder_)(*expr, param_slot, lt) || !lt.IsValid())
+			return false;
+		/* Normalize BPCHAR runtime parameters to STRING bank so multi-byte UTF-8
+		 * values promote single-byte BPCHAR(1) column operands via kChar1ByteToStr. */
+		if (lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
+			lt.flags &= ~kFlagBpcharSingleByte;
+		const uint16_t slot = AllocScratchSlot();
+		if (!ok_)
+			return false;
+		out = MakeStepOperand(slot, lt);
+		SerializedExprStep step{};
+		step.kind = StepKind::LOAD_RUNTIME_PARAM;
+		step.out = out;
+		step.imm_u64 = static_cast<uint64_t>(param_slot);
+		return EmitStep(step);
+	}
 	if (runtime_resolver_ == nullptr || !(*runtime_resolver_))
 		return false;
 	Value val;
@@ -2750,7 +2773,9 @@ InferExprType(const Expression *expr,
 		out_type = expr->return_type;
 		if (out_type.id == LogicalTypeId::BPCHAR && out_type.IsSingleByteChar())
 		{
-			if (expr->type == ExpressionType::BOUND_CASE)
+			if (expr->type == ExpressionType::BOUND_CASE ||
+				expr->type == ExpressionType::BOUND_PARAM ||
+				expr->type == ExpressionType::BOUND_SQL_VALUE)
 				out_type.flags &= ~kFlagBpcharSingleByte;
 			else if (expr->type == ExpressionType::BOUND_CAST &&
 					 static_cast<const BoundCastExpression *>(expr)->bound_fn.IsNative())
@@ -2861,9 +2886,10 @@ CompileExpr(const Expression *expr,
 			const std::vector<MaterializedExprSlot> *cache,
 			ExprCompileResult &out,
 			bool force_new_output_slot,
-			const RuntimeValueResolver *runtime_resolver)
+			const RuntimeValueResolver *runtime_resolver,
+			const RuntimeParamBinder *runtime_param_binder)
 {
-	ExprCompiler compiler(program, next_output_slot, inputs, cache, runtime_resolver);
+	ExprCompiler compiler(program, next_output_slot, inputs, cache, runtime_resolver, runtime_param_binder);
 	return compiler.CompileRoot(expr, force_new_output_slot, out, false);
 }
 
@@ -2871,7 +2897,8 @@ bool
 CompileFilterProgram(const std::vector<Expression *> &filters,
 					 const std::vector<ExprInputColumn> &inputs,
 					 ExprProgram &out_program,
-					 const RuntimeValueResolver *runtime_resolver)
+					 const RuntimeValueResolver *runtime_resolver,
+					 const RuntimeParamBinder *runtime_param_binder)
 {
 	out_program = ExprProgram{};
 	std::vector<const Expression *> conjuncts;
@@ -2885,7 +2912,7 @@ CompileFilterProgram(const std::vector<Expression *> &filters,
 		return true;
 
 	uint16_t next_output_slot = 0;
-	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver);
+	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver, runtime_param_binder);
 	for (size_t i = 0; i < conjuncts.size();)
 	{
 		ExprCompileResult res{};

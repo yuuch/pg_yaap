@@ -119,6 +119,10 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->plan_image_root = InvalidDsaPointer;
 	control->plan_image_bytes = 0;
 	control->plan_image_align_pad = 0;
+	control->runtime_params_root = InvalidDsaPointer;
+	control->num_runtime_params = 0;
+	control->runtime_param_str_root = InvalidDsaPointer;
+	control->runtime_param_str_bytes = 0;
 	control->leader_pid = MyProcPid;
 	pg_atomic_init_u32(&control->shutdown_requested, 0);
 	control->event_states_root = InvalidDsaPointer;

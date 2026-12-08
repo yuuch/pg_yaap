@@ -1,4 +1,5 @@
 #include "runtime/pipeline_expr_eval.hpp"
+#include "runtime/dsm_control.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -45,6 +46,7 @@ MakeEvalCtx(ExecCtx &ctx, const PipelineChunk &chunk, ExprEvalScratchState &scra
 	eval_ctx.active_rows_override = nullptr;
 	eval_ctx.active_count_override = 0;
 	eval_ctx.partial_selection = chunk.has_selection;
+	eval_ctx.runtime_params = ctx.runtime_params;
 	return eval_ctx;
 }
 

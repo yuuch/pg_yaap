@@ -186,6 +186,21 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
 				WorkerTaskRuntime rt;
 				rt.exec_ctx = ExecCtx{epoch_mcxt, dsa, worker_index, ctl};
+				if (dsa != nullptr && ctl != nullptr &&
+					ctl->num_runtime_params > 0 &&
+					DsaPointerIsValid(ctl->runtime_params_root))
+				{
+					rt.exec_ctx.runtime_params.entries = static_cast<const yaap::core::RuntimeParamEntry *>(
+						dsa_get_address(dsa, ctl->runtime_params_root));
+					rt.exec_ctx.runtime_params.count = ctl->num_runtime_params;
+					if (ctl->runtime_param_str_bytes > 0 &&
+						DsaPointerIsValid(ctl->runtime_param_str_root))
+					{
+						rt.exec_ctx.runtime_params.str_blob = static_cast<const char *>(
+							dsa_get_address(dsa, ctl->runtime_param_str_root));
+						rt.exec_ctx.runtime_params.str_blob_len = ctl->runtime_param_str_bytes;
+					}
+				}
 				rt.control = ctl;
 
 				PipelineDsmLookup<Pipeline> lookup(epoch_mcxt);

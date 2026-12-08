@@ -1177,6 +1177,174 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				}
 				break;
 
+			case StepKind::LOAD_RUNTIME_PARAM:
+			{
+				if (ctx.runtime_params.entries == nullptr ||
+					step.imm_u64 >= ctx.runtime_params.count)
+					throw CoreEvalError(CoreErrorCode::INTERNAL,
+										"LOAD_RUNTIME_PARAM slot out of bounds");
+				const RuntimeParamEntry &ent = ctx.runtime_params.entries[step.imm_u64];
+				if (ent.is_null != 0)
+				{
+					if (can_emit_const_slot(step.out.slot))
+					{
+						EmitNullConstant(arena, step.out);
+					}
+					else
+					{
+						arena.ClearConstant(step.out.slot);
+						if (!arena.Col(step.out.slot).is_active())
+							arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+						EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+						batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
+					}
+					break;
+				}
+				const PhysicalType out_bank = step.out.BankType();
+				const bool is_decimal = (step.out.type.id == LogicalTypeId::DECIMAL);
+				switch (out_bank)
+				{
+					case PhysicalType::INT8:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetUInt8Constant(step.out.slot, ent.val.u8, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<uint8_t, &EvalBatchArena::EnsureUInt8Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.u8,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT16:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt16Constant(step.out.slot, ent.val.i16, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int16_t, &EvalBatchArena::EnsureInt16Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.i16,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt32Constant(step.out.slot, ent.val.i32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int32_t, &EvalBatchArena::EnsureInt32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.i32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::UINT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetUInt32Constant(step.out.slot, ent.val.u32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<uint32_t, &EvalBatchArena::EnsureUInt32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.u32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT64:
+					{
+						const int64_t c = ent.val.i64;
+						const bool sp = is_decimal && (ent.is_decimal_special != 0 || IsDecimalSpecial(c));
+						if (sp)
+							decimal_special::Note();
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt64Constant(step.out.slot, c, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
+								arena, batch, ctx, step.out.slot, c,
+								arena.EnsureValiditySlot(step.out.slot));
+							if (is_decimal)
+								arena.SetDecimalMayHaveSpecial(step.out.slot, sp);
+						}
+						if (sp)
+							ctx.decimal_special_seen = true;
+						break;
+					}
+					case PhysicalType::INT128:
+					{
+						const NumericWideInt w = ent.val.i128;
+						const bool sp = is_decimal && (ent.is_decimal_special != 0 || IsDecimalSpecial(w));
+						if (sp)
+							decimal_special::Note();
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt128Constant(step.out.slot, w, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
+								arena, batch, ctx, step.out.slot, w,
+								arena.EnsureValiditySlot(step.out.slot));
+							if (is_decimal)
+								arena.SetDecimalMayHaveSpecial(step.out.slot, sp);
+						}
+						if (sp)
+							ctx.decimal_special_seen = true;
+						break;
+					}
+					case PhysicalType::FLOAT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetFloat32Constant(step.out.slot, ent.val.f32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<float, &EvalBatchArena::EnsureFloat32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.f32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::FLOAT64:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetDoubleConstant(step.out.slot, ent.val.f64, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<double, &EvalBatchArena::EnsureDoubleSlot>(
+								arena, batch, ctx, step.out.slot, ent.val.f64,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::STRING:
+					{
+						if (ent.str_len > 0 &&
+							(ctx.runtime_params.str_blob == nullptr ||
+							 static_cast<size_t>(ent.str_offset) + ent.str_len >
+								 ctx.runtime_params.str_blob_len))
+							throw CoreEvalError(CoreErrorCode::INTERNAL,
+												"LOAD_RUNTIME_PARAM string slice out of bounds");
+						const char *ptr = ent.str_len > 0
+							? (ctx.runtime_params.str_blob + ent.str_offset)
+							: "";
+						if (can_emit_const_slot(step.out.slot))
+						{
+							arena.SetStringConstant(step.out.slot, ptr, ent.str_len, false);
+						}
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							const EvalStringRef ref =
+								arena.StoreColumnStringBytes(step.out.slot, ptr, ent.str_len);
+							FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
+								arena, batch, ctx, step.out.slot, ref,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					}
+					default:
+						throw CoreEvalError(CoreErrorCode::INTERNAL,
+											"LOAD_RUNTIME_PARAM unsupported bank type");
+				}
+				break;
+			}
+
 			case StepKind::COPY_SLOT:
 				if (step.n_args >= 1)
 					CopySlotActiveRows(ctx, batch, program.GetArg(step, 0), step.out);

@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "expression/eval_batch.hpp"
+
 extern "C" {
 #include "postgres.h"
 #include "utils/dsa.h"
@@ -70,6 +72,8 @@ struct ExecCtx {
 	PipelineSharedControl *control = nullptr;
 	/* Logical task/partial identity, independent of the executing process. */
 	uint32_t       task_index = UINT32_MAX;
+	/* Resolved once per epoch in Leader and Workers from PipelineSharedControl. */
+	yaap::core::RuntimeParamTableView runtime_params{};
 };
 
 }

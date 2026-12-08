@@ -601,6 +601,11 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 		AppendUniqueColumnRef(b, req_cols);
 
 	OptimizerNodeTranslation br;
+	RuntimeParamCollector param_collector;
+	yaap::core::RuntimeParamBinder param_binder =
+		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
+			return param_collector.Bind(expr, out_slot_idx, out_type);
+		};
 	LoweringContext lctx{
 		rctx.query_desc,
 		rctx.state,
@@ -608,9 +613,12 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 		nullptr,
 		nullptr,
 		&rctx.external_ctes,
-		rctx.runtime_resolver};
+		rctx.runtime_resolver,
+		&param_binder};
 	if (!TranslateOptimizerNode(branch_op, lctx, req_cols.empty() ? nullptr : &req_cols, br) ||
 		!br.op)
+		return false;
+	if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
 		return false;
 
 	dsa_pointer owned_branch_layout_dp = InvalidDsaPointer;
@@ -643,6 +651,11 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		AppendUniqueColumnRef(binding, producer_required);
 
 	OptimizerNodeTranslation producer_out;
+	RuntimeParamCollector param_collector;
+	yaap::core::RuntimeParamBinder param_binder =
+		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
+			return param_collector.Bind(expr, out_slot_idx, out_type);
+		};
 	LoweringContext lctx{
 		rctx.query_desc,
 		rctx.state,
@@ -650,11 +663,14 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		nullptr,
 		nullptr,
 		&rctx.external_ctes,
-		rctx.runtime_resolver};
+		rctx.runtime_resolver,
+		&param_binder};
 	if (!TranslateOptimizerNode(*cte.children[0], lctx,
 								producer_required.empty() ? nullptr : &producer_required,
 								producer_out) ||
 		!producer_out.op)
+		return false;
+	if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
 		return false;
 
 	std::vector<ColumnRef> materialize_cols;

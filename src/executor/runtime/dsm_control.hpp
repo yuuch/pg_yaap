@@ -55,6 +55,10 @@ struct PipelineSharedControl
 	uint32           num_stages;           /* dense StageId count across all pipelines */
 	dsa_pointer      shared_channels_root; /* DSA pointer to SharedChannelState[num_shared_channels] */
 	uint32           num_shared_channels;  /* dense SharedChannelId count across all pipelines */
+	dsa_pointer      runtime_params_root;  /* DSA pointer to RuntimeParamEntry[num_runtime_params] */
+	uint32           num_runtime_params;
+	dsa_pointer      runtime_param_str_root; /* DSA pointer to char[runtime_param_str_bytes] */
+	uint32           runtime_param_str_bytes;
 
 	pid_t            leader_pid;
 	pg_atomic_uint32 shutdown_requested;

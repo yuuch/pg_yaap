@@ -641,6 +641,21 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					dsa_val,
 					leader_participates ? leader_exec_idx : LEADER_WORKER_INDEX,
 					control};
+				if (dsa_val != nullptr && control != nullptr &&
+					control->num_runtime_params > 0 &&
+					DsaPointerIsValid(control->runtime_params_root))
+				{
+					attach_ctx.runtime_params.entries = static_cast<const yaap::core::RuntimeParamEntry *>(
+						dsa_get_address(dsa_val, control->runtime_params_root));
+					attach_ctx.runtime_params.count = control->num_runtime_params;
+					if (control->runtime_param_str_bytes > 0 &&
+						DsaPointerIsValid(control->runtime_param_str_root))
+					{
+						attach_ctx.runtime_params.str_blob = static_cast<const char *>(
+							dsa_get_address(dsa_val, control->runtime_param_str_root));
+						attach_ctx.runtime_params.str_blob_len = control->runtime_param_str_bytes;
+					}
+				}
 				PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
 					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
 				AttachOperatorKernels(plan_image_base, plan_image_bytes, control, attach_ctx, exec_pipelines);

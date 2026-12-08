@@ -54,6 +54,7 @@ enum class StepKind : uint8_t {
 	MASK_COALESCE_COMMIT = 16,
 	MASK_BOOL_BEGIN = 17,
 	MASK_BOOL_STEP = 18,
+	LOAD_RUNTIME_PARAM = 19,
 };
 
 struct SerializedFunctionBinding {

@@ -2,9 +2,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "expression/expr_compiler.hpp"
+#include "expression/expr_executor.hpp"
+#include "expression/expression.hpp"
+#include "functions/function_registry.hpp"
 #include "plan/compiled_plan_arena.hpp"
 
 namespace {
@@ -123,6 +129,141 @@ TestOverflowRejection()
 	assert(threw_count);
 }
 
+static void
+TestLoadRuntimeParamRebindAndShortCircuit()
+{
+	/* 1. Compile (col0 + $1) once with RuntimeParamBinder, then execute the exact
+	 *    same bytecode with two different RuntimeParamTableView bindings + NULL. */
+	ExprInputColumn col0{};
+	col0.chunk_slot = 0;
+	col0.storage_phys = PhysicalType::INT64;
+	col0.type = LogicalType::Bigint();
+	col0.primary_binding = yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+	col0.has_primary = true;
+	const std::vector<ExprInputColumn> inputs{col0};
+
+	auto col_ref = std::make_unique<yaap::BoundColumnRefExpression>(
+		col0.primary_binding, "t", "x", LogicalType::Bigint());
+	auto param1 = std::make_unique<yaap::BoundParamExpression>(
+		1, 20 /*INT8OID*/, -1, 0, "$1", LogicalType::Bigint());
+	auto add_fn = std::make_unique<yaap::BoundFunctionExpression>("+");
+	add_fn->return_type = LogicalType::Bigint();
+	add_fn->children.push_back(std::move(col_ref));
+	add_fn->children.push_back(std::move(param1));
+
+	RuntimeParamBinder binder = [](const yaap::Expression &e,
+								   uint32_t &out_slot,
+								   LogicalType &out_type) -> bool {
+		if (e.type != yaap::ExpressionType::BOUND_PARAM)
+			return false;
+		const auto &p = static_cast<const yaap::BoundParamExpression &>(e);
+		out_slot = p.param_id - 1u;
+		out_type = p.return_type;
+		return true;
+	};
+
+	ExprProgram prog;
+	uint16_t next_slot = 1;
+	ExprCompileResult cres{};
+	assert(CompileExpr(add_fn.get(), prog, next_slot, inputs, nullptr, cres, false, nullptr, &binder));
+	prog.ResolveBindings();
+	bool saw_load_param = false;
+	for (const auto &st : prog.steps)
+		if (st.kind == StepKind::LOAD_RUNTIME_PARAM)
+			saw_load_param = true;
+	assert(saw_load_param);
+
+	auto chunk = std::make_unique<DataChunk<kDefaultChunkCapacity>>();
+	auto scratch = std::make_unique<ExprScratchBank>();
+
+	auto run_with_param = [&](const RuntimeParamEntry &ent, int64_t &out0, bool &out0_null) {
+		chunk->reset();
+		chunk->count = 2;
+		chunk->int64_col(0)[0] = 10;
+		chunk->int64_col(0)[1] = 20;
+		chunk->set_valid(0, 0);
+		chunk->set_valid(0, 1);
+
+		EvalBatchArena arena(*chunk, scratch.get());
+		EvalBatch batch;
+		batch.physical_count = chunk->count;
+		batch.arena = &arena;
+
+		EvalCtx ctx;
+		ctx.mask_frame_pool = &scratch->mask_frame_pool;
+		ctx.runtime_params.entries = &ent;
+		ctx.runtime_params.count = 1;
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		out0_null = chunk->is_null(cres.slot, 0);
+		if (!out0_null)
+			out0 = chunk->get_int64(cres.slot, 0);
+	};
+
+	RuntimeParamEntry p_ent{};
+	p_ent.bank_type = PhysicalType::INT64;
+	p_ent.is_null = 0;
+	p_ent.val.i64 = 5;
+	int64_t r0 = 0;
+	bool n0 = false;
+	run_with_param(p_ent, r0, n0);
+	assert(!n0 && r0 == 15);
+
+	p_ent.val.i64 = 100;
+	run_with_param(p_ent, r0, n0);
+	assert(!n0 && r0 == 110);
+
+	p_ent.is_null = 1;
+	run_with_param(p_ent, r0, n0);
+	assert(n0);
+
+	/* 2. Lazy SQL semantics: CASE WHEN false THEN 1 / $1 ELSE 42 END with $1 = 0
+	 *    must NOT throw division-by-zero. */
+	auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Bigint());
+	auto when_false = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
+	when_false->return_type = LogicalType::Boolean();
+	auto div_fn = std::make_unique<yaap::BoundFunctionExpression>("/");
+	div_fn->return_type = LogicalType::Bigint();
+	auto one_const = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1, "1"));
+	one_const->return_type = LogicalType::Bigint();
+	auto p_zero = std::make_unique<yaap::BoundParamExpression>(1, 20, -1, 0, "$1", LogicalType::Bigint());
+	div_fn->children.push_back(std::move(one_const));
+	div_fn->children.push_back(std::move(p_zero));
+	auto else_42 = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(42, "42"));
+	else_42->return_type = LogicalType::Bigint();
+	yaap::CaseCheck chk;
+	chk.when_expr = std::move(when_false);
+	chk.then_expr = std::move(div_fn);
+	case_expr->case_checks.push_back(std::move(chk));
+	case_expr->else_expr = std::move(else_42);
+
+	ExprProgram case_prog;
+	uint16_t case_slot = 1;
+	ExprCompileResult case_res{};
+	assert(CompileExpr(case_expr.get(), case_prog, case_slot, inputs, nullptr, case_res, false, nullptr, &binder));
+	case_prog.ResolveBindings();
+
+	chunk->reset();
+	chunk->count = 1;
+	chunk->int64_col(0)[0] = 7;
+	chunk->set_valid(0, 0);
+	EvalBatchArena arena(*chunk, scratch.get());
+	EvalBatch batch;
+	batch.physical_count = 1;
+	batch.arena = &arena;
+
+	RuntimeParamEntry zero_ent{};
+	zero_ent.bank_type = PhysicalType::INT64;
+	zero_ent.is_null = 0;
+	zero_ent.val.i64 = 0;
+	EvalCtx ctx;
+	ctx.mask_frame_pool = &scratch->mask_frame_pool;
+	ctx.runtime_params.entries = &zero_ent;
+	ctx.runtime_params.count = 1;
+	ExprExecutor::Execute(ctx, batch, case_prog);
+	assert(!chunk->is_null(case_res.slot, 0) && chunk->get_int64(case_res.slot, 0) == 42);
+}
+
 }  // namespace
 
 int
@@ -130,6 +271,7 @@ main()
 {
 	TestAlignmentAndRelocation();
 	TestOverflowRejection();
+	TestLoadRuntimeParamRebindAndShortCircuit();
 	std::printf("compiled_plan_arena_unit: PASS\n");
 	return 0;
 }

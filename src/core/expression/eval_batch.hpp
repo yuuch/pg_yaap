@@ -551,6 +551,59 @@ private:
 	std::unique_ptr<ExprScratchBank> fallback_scratch_;
 };
 
+enum class RuntimeParamSourceKind : uint8_t {
+	PARAM_EXTERN   = 0,  /* PostgreSQL $1 .. $N (ParamListInfo) */
+	SQL_VALUE_FUNC = 1,  /* CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_USER, etc. */
+};
+
+struct RuntimeParamSpec {
+	RuntimeParamSourceKind kind = RuntimeParamSourceKind::PARAM_EXTERN;
+	uint8_t                _pad0 = 0;
+	uint16_t               slot_idx = 0;
+	uint32_t               param_id_or_op = 0;  /* 1-based paramid or SQLValueFunctionOp */
+	uint32_t               pg_type_tag = 0;
+	int32_t                typmod = -1;
+	uint32_t               collation_tag = 0;
+	LogicalType            target_type{};
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeParamSpec>,
+			  "RuntimeParamSpec must remain trivially copyable for CompiledPlanArena");
+static_assert(std::is_standard_layout_v<RuntimeParamSpec>,
+			  "RuntimeParamSpec must remain standard-layout for CompiledPlanArena");
+
+struct RuntimeParamEntry {
+	PhysicalType bank_type = PhysicalType::INVALID;
+	uint8_t      is_null = 1;
+	uint8_t      is_decimal_special = 0;
+	uint8_t      _pad0 = 0;
+	uint32_t     str_offset = 0;
+	uint32_t     str_len = 0;
+	uint32_t     _pad1 = 0;
+	union {
+		uint8_t        u8;
+		int16_t        i16;
+		int32_t        i32;
+		uint32_t       u32;
+		int64_t        i64;
+		NumericWideInt i128;
+		float          f32;
+		double         f64;
+	} val{};
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeParamEntry>,
+			  "RuntimeParamEntry must remain trivially copyable for DSA placement");
+static_assert(std::is_standard_layout_v<RuntimeParamEntry>,
+			  "RuntimeParamEntry must remain standard-layout for DSA placement");
+
+struct RuntimeParamTableView {
+	const RuntimeParamEntry *entries = nullptr;
+	uint32_t                 count = 0;
+	const char              *str_blob = nullptr;
+	uint32_t                 str_blob_len = 0;
+};
+
 struct EvalCtx {
 	void *host_scratch_context = nullptr;
 	void *host_exec_state = nullptr;
@@ -567,6 +620,7 @@ struct EvalCtx {
 	 * called directly.
 	 */
 	bool decimal_special_seen = true;
+	RuntimeParamTableView runtime_params{};
 };
 
 struct EvalBatch {

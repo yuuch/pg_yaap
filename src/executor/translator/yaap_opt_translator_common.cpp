@@ -569,7 +569,8 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 					 const std::vector<Expression *> &filters,
 					 PgYaapQueryState *state,
 					 OptimizerNodeTranslation &out,
-					 const yaap::core::RuntimeValueResolver *runtime_resolver)
+					 const yaap::core::RuntimeValueResolver *runtime_resolver,
+					 const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	if (filters.empty())
 	{
@@ -580,7 +581,7 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 		return false;
 
 	yaap::core::ExprProgram filter_program;
-	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver))
+	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver, runtime_param_binder))
 		return false;
 	if (filter_program.exprs.empty())
 	{
@@ -607,10 +608,11 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  const std::vector<Expression *> &filters,
 						  PgYaapQueryState *state,
 						  OptimizerNodeTranslation &out,
-						  const yaap::core::RuntimeValueResolver *runtime_resolver)
+						  const yaap::core::RuntimeValueResolver *runtime_resolver,
+						  const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	(void) source_agg;
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder);
 }
 
 bool
@@ -619,7 +621,8 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 					const std::vector<Expression *> &filters,
 					PgYaapQueryState *state,
 					OptimizerNodeTranslation &out,
-					const yaap::core::RuntimeValueResolver *runtime_resolver)
+					const yaap::core::RuntimeValueResolver *runtime_resolver,
+					const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	if (filters.empty())
 	{
@@ -643,7 +646,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 	}
 
 	yaap::core::ExprProgram rewritten_program;
-	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program, runtime_resolver))
+	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program, runtime_resolver, runtime_param_binder))
 	{
 		if (rewritten_program.exprs.empty())
 		{
@@ -662,7 +665,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 		return true;
 	}
 
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder);
 }
 
 bool
@@ -881,117 +884,6 @@ TryParseLimitOffsetSpec(const Expression *expr,
 	return true;
 }
 
-std::vector<bool>
-ParseOrderDirections(const char *source_text, size_t nkeys)
-{
-	std::vector<bool> out(nkeys, true);
-	if (source_text == nullptr || nkeys == 0)
-		return out;
-	std::string sql(source_text);
-	std::string upper(sql);
-	std::transform(upper.begin(), upper.end(), upper.begin(),
-				   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-	/* Find the LAST top-level (paren depth == 0, outside quotes) ORDER BY clause. */
-	size_t order_pos = std::string::npos;
-	int paren_depth = 0;
-	bool in_quote = false;
-	for (size_t i = 0; i < upper.size(); ++i)
-	{
-		const char ch = upper[i];
-		if (ch == '\'')
-		{
-			if (in_quote && i + 1 < upper.size() && upper[i + 1] == '\'')
-				++i;
-			else
-				in_quote = !in_quote;
-			continue;
-		}
-		if (in_quote)
-			continue;
-		if (ch == '(')
-			++paren_depth;
-		else if (ch == ')')
-			--paren_depth;
-		else if (paren_depth == 0 && i + 8 <= upper.size() &&
-				 upper.compare(i, 8, "ORDER BY") == 0 &&
-				 (i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
-				 (i + 8 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 8]))))
-		{
-			order_pos = i;
-		}
-	}
-	if (order_pos == std::string::npos)
-		order_pos = upper.rfind("ORDER BY");
-	if (order_pos == std::string::npos)
-		return out;
-	size_t end_pos = sql.size();
-	paren_depth = 0;
-	in_quote = false;
-	for (size_t i = order_pos + 8; i < upper.size(); ++i)
-	{
-		const char ch = upper[i];
-		if (ch == '\'')
-		{
-			if (in_quote && i + 1 < upper.size() && upper[i + 1] == '\'')
-				++i;
-			else
-				in_quote = !in_quote;
-			continue;
-		}
-		if (in_quote)
-			continue;
-		if (ch == '(')
-			++paren_depth;
-		else if (ch == ')')
-			--paren_depth;
-		else if (paren_depth == 0)
-		{
-			if (ch == ';')
-			{
-				end_pos = i;
-				break;
-			}
-			if (i + 5 <= upper.size() && upper.compare(i, 5, "LIMIT") == 0 &&
-				(i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
-				(i + 5 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 5]))))
-			{
-				end_pos = i;
-				break;
-			}
-			if (i + 6 <= upper.size() && upper.compare(i, 6, "OFFSET") == 0 &&
-				(i == 0 || !std::isalnum(static_cast<unsigned char>(upper[i - 1]))) &&
-				(i + 6 == upper.size() || !std::isalnum(static_cast<unsigned char>(upper[i + 6]))))
-			{
-				end_pos = i;
-				break;
-			}
-		}
-	}
-	std::string clause = sql.substr(order_pos + 8, end_pos - (order_pos + 8));
-	int depth = 0;
-	size_t item_idx = 0;
-	size_t start = 0;
-	for (size_t i = 0; i <= clause.size() && item_idx < nkeys; ++i)
-	{
-		const char ch = (i < clause.size()) ? clause[i] : ',';
-		if (ch == '(')
-			++depth;
-		else if (ch == ')')
-			--depth;
-		else if (ch == ',' && depth == 0)
-		{
-			std::string item = clause.substr(start, i - start);
-			std::string item_upper(item);
-			std::transform(item_upper.begin(), item_upper.end(), item_upper.begin(),
-						   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-			if (item_upper.find(" DESC") != std::string::npos)
-				out[item_idx] = false;
-			start = i + 1;
-			++item_idx;
-		}
-	}
-	return out;
-}
 
 bool
 BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols)

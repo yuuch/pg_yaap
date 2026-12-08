@@ -200,11 +200,12 @@ CompileOptimizerExpr(const Expression *expr,
 					 const std::vector<MaterializedOptExpr> *cache,
 					 ExprCompileResult &out,
 					 bool force_new_output_slot,
-					 const yaap::core::RuntimeValueResolver *runtime_resolver)
+					 const yaap::core::RuntimeValueResolver *runtime_resolver,
+					 const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
 	uint16_t slot16 = next_output_slot;
-	const bool ok = yaap::core::CompileExpr(expr, program, slot16, inputs, cache, out, force_new_output_slot, runtime_resolver);
+	const bool ok = yaap::core::CompileExpr(expr, program, slot16, inputs, cache, out, force_new_output_slot, runtime_resolver, runtime_param_binder);
 	if (!ok || slot16 > UINT8_MAX)
 		return false;
 	next_output_slot = static_cast<uint8_t>(slot16);
@@ -217,10 +218,11 @@ CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 							  const std::vector<ColumnRef> &cols,
 							  const std::vector<ColumnSchema> &schema,
 							  ExprProgram &out_program,
-							  const yaap::core::RuntimeValueResolver *runtime_resolver)
+							  const yaap::core::RuntimeValueResolver *runtime_resolver,
+							  const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::CompileFilterProgram(filters, inputs, out_program, runtime_resolver);
+	return yaap::core::CompileFilterProgram(filters, inputs, out_program, runtime_resolver, runtime_param_binder);
 }
 
 uint8_t
@@ -246,7 +248,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
 						   ClassifiedOptimizerAgg &out,
-						   const yaap::core::RuntimeValueResolver *runtime_resolver)
+						   const yaap::core::RuntimeValueResolver *runtime_resolver,
+						   const yaap::core::RuntimeParamBinder *runtime_param_binder)
 {
 	using pg_yaap::pipeline::TdcAggDistinctColDesc;
 	using pg_yaap::pipeline::TdcAggOrderKeyDesc;
@@ -289,7 +292,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 								  &materialized_exprs,
 								  comp_res,
 								  false,
-								  runtime_resolver))
+								  runtime_resolver,
+								  runtime_param_binder))
 			return false;
 		if (sub->type != ExpressionType::BOUND_COLUMN_REF)
 		{
