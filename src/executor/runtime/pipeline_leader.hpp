@@ -10,9 +10,9 @@ extern "C" {
 #include <functional>
 #include <memory>
 
-namespace pg_yaap {
+#include "common/query_state.hpp"
 
-struct PgYaapQueryState;
+namespace pg_yaap {
 
 namespace pipeline {
 

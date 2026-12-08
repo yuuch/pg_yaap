@@ -1,3 +1,4 @@
+#include "runtime/yaap_recursive_executor.hpp"
 #include "translator/yaap_pipeline_init_internal.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "runtime/sink.hpp"

@@ -192,7 +192,7 @@ FailEarly(const char **failure_reason,
 	if (state != nullptr)
 	{
 		state->parallel_plan = nullptr;
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 	}
 	ShutdownAndDestroy(cleanup);
 	return false;
@@ -981,7 +981,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		CHECK_FOR_INTERRUPTS();
 		DestroyRuntimeDsm(state);
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 		return true;
 		});
 	}
@@ -1000,7 +1000,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		leader_session.CleanupOnError();
 		state->parallel_plan = nullptr;
-		state->parallel_scheduler = nullptr;
+		state->plan_mode = PG_YAAP_PLAN_NONE;
 		/* These handles live in escaped cleanup/query state; stack locals
 		 * assigned inside PG_TRY are indeterminate after longjmp. */
 		PipelineSharedControl *error_control = cleanup.control;

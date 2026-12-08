@@ -853,7 +853,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
         case LogicalOperatorType::LOGICAL_ORDER:
             return CreatePlan(static_cast<LogicalOrder&>(op));
         default:
-            throw std::runtime_error("Unsupported logical operator for physical planning");
+            throw UnsupportedQueryException("Unsupported logical operator for physical planning");
     }
 }
 

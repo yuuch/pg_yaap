@@ -717,7 +717,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
     }
 
     if (relations.size() > 63) {
-        throw std::runtime_error("Join order optimizer currently supports up to 63 relations");
+        throw UnsupportedQueryException("Join order optimizer currently supports up to 63 relations");
     }
 
     std::vector<JoinCondition> join_conditions;

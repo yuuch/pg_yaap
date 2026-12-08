@@ -208,26 +208,6 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	}
 	catch (const std::exception &e)
 	{
-		const char *raw = e.what() != nullptr ? e.what() : "";
-		if (std::strncmp(raw, "Unsupported query shape:", 24) == 0 ||
-			std::strncmp(raw, "Unsupported ", 12) == 0)
-		{
-			if (pg_yaap_trace_hooks)
-			{
-				char msg_copy[512];
-				std::snprintf(msg_copy, sizeof(msg_copy), "%s", raw);
-				try
-				{
-					yaap::postgres::InvokePgKernelCall([&]() {
-						elog(LOG, "pg_yaap: optimizer rejected query: %s", msg_copy);
-					});
-				}
-				catch (...)
-				{
-				}
-			}
-			return BuildPlanOutcome::UNSUPPORTED;
-		}
 		std::snprintf(error_buf, error_buf_len,
 					  "pg_yaap: optimizer failed: %s",
 					  e.what() != nullptr ? e.what() : "(null)");
