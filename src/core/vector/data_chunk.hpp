@@ -85,17 +85,26 @@ struct ChunkMemoryResource {
  */
 class CoreHostObject {
 public:
+	static constexpr std::size_t kDefaultNewAlign =
+#ifdef __STDCPP_DEFAULT_NEW_ALIGNMENT__
+		(__STDCPP_DEFAULT_NEW_ALIGNMENT__ > alignof(std::max_align_t))
+			? __STDCPP_DEFAULT_NEW_ALIGNMENT__
+			: alignof(std::max_align_t);
+#else
+		alignof(std::max_align_t);
+#endif
+
 	static void *operator new(std::size_t size)
 	{
 		const ChunkAllocatorOps *ops = GetDefaultChunkAllocatorOps();
 		return ops->alloc_aligned(
-			ops->capture_context(), size, alignof(std::max_align_t), false);
+			ops->capture_context(), size, kDefaultNewAlign, false);
 	}
 
 	static void *operator new(std::size_t size, std::align_val_t al)
 	{
 		const ChunkAllocatorOps *ops = GetDefaultChunkAllocatorOps();
-		const size_t align = std::max<size_t>(static_cast<size_t>(al), sizeof(void *));
+		const size_t align = std::max<size_t>(static_cast<size_t>(al), kDefaultNewAlign);
 		return ops->alloc_aligned(ops->capture_context(), size, align, false);
 	}
 

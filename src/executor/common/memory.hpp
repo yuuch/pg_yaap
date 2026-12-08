@@ -23,16 +23,28 @@ namespace pg_yaap
 class PgMemoryContextObject
 {
 public:
+	static constexpr std::size_t kDefaultNewAlign =
+#ifdef __STDCPP_DEFAULT_NEW_ALIGNMENT__
+		(__STDCPP_DEFAULT_NEW_ALIGNMENT__ > alignof(std::max_align_t))
+			? __STDCPP_DEFAULT_NEW_ALIGNMENT__
+			: alignof(std::max_align_t);
+#else
+		alignof(std::max_align_t);
+#endif
+
 	static void *operator new(std::size_t size)
 	{
+		const int flags = (size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
+		if constexpr (kDefaultNewAlign > MAXIMUM_ALIGNOF)
+			return MemoryContextAllocAligned(CurrentMemoryContext, size, kDefaultNewAlign, flags);
 		if (size <= MaxAllocSize)
 			return MemoryContextAlloc(CurrentMemoryContext, size);
-		return MemoryContextAllocExtended(CurrentMemoryContext, size, MCXT_ALLOC_HUGE);
+		return MemoryContextAllocExtended(CurrentMemoryContext, size, flags);
 	}
 
 	static void *operator new(std::size_t size, std::align_val_t al)
 	{
-		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), sizeof(void *));
+		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), kDefaultNewAlign);
 		const int flags = (size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
 		return MemoryContextAllocAligned(CurrentMemoryContext, size, align, flags);
 	}
