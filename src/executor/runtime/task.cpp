@@ -8,7 +8,7 @@ extern "C" {
 #include "portability/instr_time.h"
 }
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/physical_operator.hpp"

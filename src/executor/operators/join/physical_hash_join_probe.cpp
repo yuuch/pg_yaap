@@ -11,7 +11,7 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "common/cancel.hpp"

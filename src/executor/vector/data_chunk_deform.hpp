@@ -1,7 +1,7 @@
 #pragma once
 
 #include "postgres/types/pg_edge_codec.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 
 extern "C" {
 #include "access/htup.h"

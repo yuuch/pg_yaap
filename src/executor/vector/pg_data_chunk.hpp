@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/vector/data_chunk.hpp"
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
@@ -31,46 +32,14 @@ using ::yaap::core::WideIntLow64;
 using ::yaap::core::WideIntMul;
 using ::yaap::core::WidthForNumericPrecision;
 
-extern "C" {
-#include "utils/memutils.h"
-}
-
-inline const ::yaap::core::ChunkAllocatorOps &
-PgChunkAllocatorOps() noexcept
-{
-	static const ::yaap::core::ChunkAllocatorOps kOps{
-		[]() noexcept -> void * { return CurrentMemoryContext; },
-		[](void *ctx, size_t bytes, size_t alignment, bool zero) -> void * {
-			MemoryContext mcxt = (ctx != nullptr)
-				? static_cast<MemoryContext>(ctx)
-				: CurrentMemoryContext;
-			int flags = zero ? MCXT_ALLOC_ZERO : 0;
-			if (bytes > MaxAllocSize)
-				flags |= MCXT_ALLOC_HUGE;
-			return MemoryContextAllocAligned(mcxt, bytes, alignment, flags);
-		},
-		[](void *, void *ptr) noexcept {
-			if (ptr != nullptr)
-				pfree(ptr);
-		},
-	};
-	return kOps;
-}
+using ::yaap::postgres::PgChunkAllocatorOps;
+using ::yaap::postgres::RegisterPgChunkAllocator;
 
 namespace detail {
 
 using ::yaap::core::bitmask_util::PackNonZeroBytes64;
 using ::yaap::core::bitmask_util::SwarPackNonZeroBytes8;
 using ::yaap::core::bitmask_util::UnpackMask8ToBytes;
-
-struct PgChunkAllocatorRegistrar {
-	PgChunkAllocatorRegistrar() noexcept
-	{
-		::yaap::core::SetDefaultChunkAllocatorOps(&PgChunkAllocatorOps());
-	}
-};
-
-inline const PgChunkAllocatorRegistrar kPgChunkAllocatorRegistrar{};
 
 } // namespace detail
 
@@ -93,5 +62,5 @@ using DataChunkColumnBank = ::yaap::core::DataChunkColumnBank<T, Capacity>;
 
 } // namespace pg_yaap
 
-/* Keep PG deform types/declarations visible to scan & JIT headers via vector/data_chunk.hpp. */
+/* Keep PG deform types/declarations visible to scan & JIT headers via vector/pg_data_chunk.hpp. */
 #include "vector/data_chunk_deform.hpp"

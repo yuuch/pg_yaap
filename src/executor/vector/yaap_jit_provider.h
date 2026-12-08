@@ -11,7 +11,9 @@ extern "C" {
 
 #define YAAP_JIT_PROVIDER_ABI_VERSION 1u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
+#ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
+#endif
 
 #if defined(_WIN32)
 #define YAAP_JIT_EXPORT __declspec(dllexport)
@@ -19,11 +21,14 @@ extern "C" {
 #define YAAP_JIT_EXPORT __attribute__((visibility("default")))
 #endif
 
+#ifndef YAAP_JIT_MODE_DEFINED
+#define YAAP_JIT_MODE_DEFINED
 typedef enum YaapJitMode {
 	YAAP_JIT_OFF = 0,
 	YAAP_JIT_AUTO = 1,
 	YAAP_JIT_REQUIRED = 2
 } YaapJitMode;
+#endif
 
 /* Must stay 1:1 with yaap::postgres::PgDeformKind. */
 typedef enum YaapJitDecodeKind {

@@ -7,7 +7,7 @@ extern "C" {
 }
 
 #include "common/memory.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "vector/data_chunk_deform.hpp"
 #include "vector/yaap_jit_provider.h"
 

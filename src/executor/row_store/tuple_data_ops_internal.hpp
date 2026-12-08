@@ -5,7 +5,7 @@
 #include "row_store/tuple_data_ops.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "common/pipeline_types.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 
 extern "C" {
 #include "postgres.h"

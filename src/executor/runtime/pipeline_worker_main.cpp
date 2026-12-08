@@ -35,7 +35,9 @@ extern "C" {
 #include <memory>
 
 #include "common/memory.hpp"  // IWYU pragma: keep
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/pipeline.hpp"
@@ -52,9 +54,6 @@ namespace pipeline {
 
 extern "C" PGDLLEXPORT void
 pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc);
-
-extern "C" void
-pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
 
 namespace {
 
@@ -396,6 +395,7 @@ extern "C" PGDLLEXPORT void
 pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
 {
     (void) parallel_seg;
+    yaap::postgres::RegisterPgChunkAllocator();
     dsm_handle handle = *static_cast<dsm_handle *>(shm_toc_lookup(parallel_toc, kRuntimeDsmTocKey, false));
     dsm_segment *seg = dsm_attach(handle);
     if (seg == nullptr)

@@ -18,7 +18,7 @@ extern "C" {
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
 #include "operators/scan/physical_seq_scan_read_stream.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "vector/data_chunk_deform.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
 

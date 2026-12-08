@@ -10,7 +10,6 @@
 #include <limits.h>
 #include <string.h>
 
-#include "executor/vector/yaap_jit_provider.h"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_yaap_guc.h"
 
@@ -36,11 +35,6 @@ int pg_yaap_memory_limit_mb = 256;
 int pg_yaap_memory_soft_limit_mb = -1;
 int pg_yaap_dsa_memory_limit_mb = -1;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
-
-extern bool pg_yaap_jit_deform_is_available(const char **failure_reason,
-											const char **backend_name);
-extern void pg_yaap_jit_invalidate_cache(void);
-extern void pg_yaap_explain_jit_properties(ExplainState *es);
 
 static const struct config_enum_entry yaap_jit_mode_options[] = {
 	{"auto", YAAP_JIT_AUTO, false},
@@ -172,9 +166,6 @@ pg_yaap_explain_jit_properties(ExplainState *es)
 							es);
 	}
 }
-
-void pg_yaap_jit_check_required_or_error(void);
-void pg_yaap_jit_warn_once_if_unavailable(void);
 
 void
 pg_yaap_jit_check_required_or_error(void)

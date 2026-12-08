@@ -13,7 +13,7 @@ extern "C" {
 }
 
 #include "common/memory.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "vector/chunk_pool.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/operator.hpp"

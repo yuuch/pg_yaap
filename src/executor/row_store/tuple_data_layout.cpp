@@ -6,7 +6,7 @@
  */
 
 #include "row_store/tuple_data_layout.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 
 #include <algorithm>
 

@@ -21,7 +21,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/temporal_compare.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_descriptor.hpp"

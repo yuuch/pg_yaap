@@ -20,10 +20,6 @@ extern "C" {
 #include "utils/snapmgr.h"
 #include "varatt.h"
 #include "postgres/compat/pg_yaap_guc.h"
-
-extern Datum int8_numeric(PG_FUNCTION_ARGS);
-extern Datum numeric_mul(PG_FUNCTION_ARGS);
-extern Datum numeric_int8(PG_FUNCTION_ARGS);
 }
 
 #include <algorithm>

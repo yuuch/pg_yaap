@@ -210,9 +210,6 @@ yaap_plan_rescan_custom_scan(CustomScanState *node)
 			(errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
 }
 
-extern void pg_yaap_explain_jit_properties(ExplainState *es);
-extern void pg_yaap_jit_check_required_or_error(void);
-extern void pg_yaap_jit_warn_once_if_unavailable(void);
 
 static void
 yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *es)
@@ -299,8 +296,6 @@ pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
 	FreeTupleDesc(tupdesc);
 	return true;
 }
-
-extern void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
 
 void _PG_init(void);
 void _PG_fini(void);

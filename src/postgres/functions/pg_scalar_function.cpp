@@ -10,6 +10,7 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
 #include "postgres/catalog/pg_stats_provider.hpp"
@@ -975,6 +976,7 @@ extern "C" void
 pg_yaap_init_host_adapter(void)
 {
 	static const yaap::postgres::PgHostRuntimeBridge bridge;
+	yaap::postgres::RegisterPgChunkAllocator();
 	yaap::core::RegisterHostRuntimeBridge(&bridge);
 	yaap::postgres::RegisterPgStatsProvider();
 	yaap::SetOptimizerTraceLogger(

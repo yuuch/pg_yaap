@@ -19,7 +19,7 @@ extern "C" {
 #include <cstring>
 
 #include "postgres/types/pg_edge_codec.hpp"
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"

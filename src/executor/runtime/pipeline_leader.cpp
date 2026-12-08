@@ -54,10 +54,6 @@ extern "C" {
 
 #include "postgres/compat/pg_yaap_guc.h"
 
-extern "C" {
-extern void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
-}
-
 namespace pg_yaap {
 namespace pipeline {
 

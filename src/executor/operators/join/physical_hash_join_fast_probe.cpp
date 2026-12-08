@@ -7,7 +7,7 @@ extern "C" {
 
 #include <cstring>
 
-#include "vector/data_chunk.hpp"
+#include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
