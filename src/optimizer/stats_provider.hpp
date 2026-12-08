@@ -36,16 +36,4 @@ public:
 void RegisterOptimizerStatsProvider(const StatsProvider *provider) noexcept;
 const StatsProvider *GetOptimizerStatsProvider() noexcept;
 
-class ScopedOptimizerStatsProvider {
-public:
-	explicit ScopedOptimizerStatsProvider(const StatsProvider *provider) noexcept;
-	~ScopedOptimizerStatsProvider();
-	ScopedOptimizerStatsProvider(const ScopedOptimizerStatsProvider &) = delete;
-	ScopedOptimizerStatsProvider &operator=(const ScopedOptimizerStatsProvider &) = delete;
-
-private:
-	const StatsProvider *prev_ = nullptr;
-	bool active_ = false;
-};
-
 }  // namespace yaap

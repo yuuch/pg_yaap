@@ -360,7 +360,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		queue = DsmTaskQueue::AttachInPlace(queue_buf);
 
 		cleanup.control = control;
-		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(control));
+		yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+			pipeline::DecimalSpecialSharedFlag(control));
 
 		Assert(control != nullptr);
 		Assert(dsa != nullptr);
@@ -1030,7 +1031,6 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();
-	yaap::core::decimal_special::Detach();
 	return success;
 }
 

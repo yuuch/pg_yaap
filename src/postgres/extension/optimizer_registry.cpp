@@ -144,7 +144,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 							scan.table_index,
 							bundle->type_registry,
 							scan.partitions,
-							/*resolve_runtime_leaves=*/false);
+							/*runtime_resolver=*/nullptr);
 					}
 				}
 				for (auto &ch : op->children)

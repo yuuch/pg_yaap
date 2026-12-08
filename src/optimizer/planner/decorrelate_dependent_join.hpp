@@ -11,10 +11,11 @@ namespace yaap {
 struct TableIndex;
 class Expression;
 class LogicalOperator;
+class StatsProvider;
 
 class DecorrelateDependentJoin {
 public:
-    DecorrelateDependentJoin();
+    explicit DecorrelateDependentJoin(const StatsProvider *stats_provider = nullptr);
     ~DecorrelateDependentJoin();
 
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan,
@@ -92,6 +93,7 @@ private:
         std::set<std::pair<size_t, size_t>>& out_zero_counts,
         std::map<std::pair<size_t, size_t>, EmptyGroupFallback>& out_empty_fallbacks);
 
+    const StatsProvider *stats_provider_ = nullptr;
     size_t next_table_index_ = 0;
     std::set<std::pair<size_t, size_t>> zero_on_null_count_bindings_;
     std::map<std::pair<size_t, size_t>, EmptyGroupFallback> empty_group_fallback_bindings_;

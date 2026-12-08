@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/expression/expr_compiler.hpp"
 #include "types/external_type.hpp"
 #include "optimizer/logical_operator.hpp"
 
@@ -14,6 +15,6 @@ std::vector<yaap::PartitionLeafSpec> PrunePartitionedTableScan(
 	yaap::TableIndex scan_table_index,
 	const yaap::core::TypeRegistry &type_registry,
 	const std::vector<yaap::PartitionLeafSpec> &in_partitions,
-	bool resolve_runtime_leaves);
+	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr);
 
 }  // namespace yaap::postgres

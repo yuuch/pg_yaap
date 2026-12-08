@@ -94,12 +94,12 @@ void NormalizeJoinCardinality(LogicalOperator* plan) {
 	}
 }
 
-void RecomputeNonReorderableBinaryCardinality(LogicalOperator* plan) {
+void RecomputeNonReorderableBinaryCardinality(LogicalOperator* plan, const StatsProvider* stats_provider) {
 	if (!plan || plan->children.size() != 2 || !plan->children[0] || !plan->children[1]) {
 		return;
 	}
 
-	RelationStatisticsHelper statistics_helper;
+	RelationStatisticsHelper statistics_helper(stats_provider);
 	auto left_stats = statistics_helper.Extract(*plan->children[0]);
 	if (plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
 		(plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
@@ -171,12 +171,12 @@ void RecomputeNonReorderableBinaryCardinality(LogicalOperator* plan) {
 	}
 }
 
-void RecomputeUnaryCardinality(LogicalOperator* plan) {
+void RecomputeUnaryCardinality(LogicalOperator* plan, const StatsProvider* stats_provider) {
 	if (!plan || plan->children.size() != 1 || !plan->children[0]) {
 		return;
 	}
 
-	RelationStatisticsHelper statistics_helper;
+	RelationStatisticsHelper statistics_helper(stats_provider);
 	switch (plan->type) {
 		case LogicalOperatorType::LOGICAL_FILTER: {
 			auto* filter = static_cast<LogicalFilter*>(plan);
@@ -501,7 +501,8 @@ std::unique_ptr<LogicalOperator> PushSemiJoinIntoInnerChild(
 	std::unique_ptr<LogicalOperator> inner_plan,
 	std::unique_ptr<LogicalOperator> semi_right,
 	std::vector<std::unique_ptr<Expression>> conditions,
-	size_t push_child) {
+	size_t push_child,
+	const StatsProvider* stats_provider) {
 	auto *inner = inner_plan.get();
 	auto *semi = static_cast<LogicalComparisonJoin *>(semi_plan.get());
 	const size_t semi_cardinality = semi->estimated_cardinality;
@@ -512,17 +513,18 @@ std::unique_ptr<LogicalOperator> PushSemiJoinIntoInnerChild(
 	semi->estimated_cardinality = std::min(
 		semi->children[0]->estimated_cardinality, semi_cardinality);
 	inner->children[push_child] = std::move(semi_plan);
-	RecomputeNonReorderableBinaryCardinality(inner);
+	RecomputeNonReorderableBinaryCardinality(inner, stats_provider);
 	return inner_plan;
 }
 
 std::unique_ptr<LogicalOperator> PushSelectiveSemiJoinsDown(
 	std::unique_ptr<LogicalOperator> plan,
-	std::set<const LogicalComparisonJoin *> &pushed_semis) {
+	std::set<const LogicalComparisonJoin *> &pushed_semis,
+	const StatsProvider* stats_provider) {
 	if (!plan)
 		return nullptr;
 	for (auto &child : plan->children)
-		child = PushSelectiveSemiJoinsDown(std::move(child), pushed_semis);
+		child = PushSelectiveSemiJoinsDown(std::move(child), pushed_semis, stats_provider);
 	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		plan->children.size() != 2)
 		return plan;
@@ -591,14 +593,14 @@ std::unique_ptr<LogicalOperator> PushSelectiveSemiJoinsDown(
 		auto projection_plan = std::move(plan->children[0]);
 		auto inner_plan = std::move(projection_plan->children[0]);
 		rewritten_inner = PushSemiJoinIntoInnerChild(std::move(plan), std::move(inner_plan),
-			std::move(semi_right), std::move(conditions), push_child);
-		projection_plan->children[0] = PushSelectiveSemiJoinsDown(std::move(rewritten_inner), pushed_semis);
-		RecomputeUnaryCardinality(projection_plan.get());
+			std::move(semi_right), std::move(conditions), push_child, stats_provider);
+		projection_plan->children[0] = PushSelectiveSemiJoinsDown(std::move(rewritten_inner), pushed_semis, stats_provider);
+		RecomputeUnaryCardinality(projection_plan.get(), stats_provider);
 		return projection_plan;
 	}
 	auto inner_plan = std::move(plan->children[0]);
 	return PushSelectiveSemiJoinsDown(PushSemiJoinIntoInnerChild(std::move(plan), std::move(inner_plan),
-		std::move(semi_right), std::move(conditions), push_child), pushed_semis);
+		std::move(semi_right), std::move(conditions), push_child, stats_provider), pushed_semis, stats_provider);
 }
 
 } // namespace
@@ -622,7 +624,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             if (!plan->children[0]) {
                 return nullptr;
             }
-            RelationStatisticsHelper statistics_helper;
+            RelationStatisticsHelper statistics_helper(stats_provider_);
             auto left_stats = statistics_helper.Extract(*plan->children[0]);
             CapDelimGetCardinality(plan->children[1].get(), left_stats.cardinality);
             plan->children[1] = Rewrite(std::move(plan->children[1]));
@@ -642,9 +644,9 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             }
         }
         if (plan->children.size() == 1 && plan->children[0]) {
-            RecomputeUnaryCardinality(plan.get());
+            RecomputeUnaryCardinality(plan.get(), stats_provider_);
         } else {
-            RecomputeNonReorderableBinaryCardinality(plan.get());
+            RecomputeNonReorderableBinaryCardinality(plan.get(), stats_provider_);
         }
         return plan;
     }
@@ -655,7 +657,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             if (!plan->children[0]) {
                 return nullptr;
             }
-            RelationStatisticsHelper statistics_helper;
+            RelationStatisticsHelper statistics_helper(stats_provider_);
             auto left_stats = statistics_helper.Extract(*plan->children[0]);
             CapDelimGetCardinality(plan->children[1].get(), left_stats.cardinality);
             plan->children[1] = Rewrite(std::move(plan->children[1]));
@@ -675,9 +677,9 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             }
         }
         if (plan->children.size() == 1 && plan->children[0]) {
-            RecomputeUnaryCardinality(plan.get());
+            RecomputeUnaryCardinality(plan.get(), stats_provider_);
         } else {
-            RecomputeNonReorderableBinaryCardinality(plan.get());
+            RecomputeNonReorderableBinaryCardinality(plan.get(), stats_provider_);
         }
         return plan;
     }
@@ -708,7 +710,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             auto filter = std::make_unique<LogicalFilter>();
             filter->expressions = std::move(residual_filters);
             filter->children.push_back(std::move(result));
-            RelationStatisticsHelper statistics_helper;
+            RelationStatisticsHelper statistics_helper(stats_provider_);
             filter->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
                 statistics_helper.Extract(*filter->children[0]), filter->expressions);
             result = std::move(filter);
@@ -829,7 +831,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             auto filter = std::make_unique<LogicalFilter>();
             filter->expressions = std::move(residual_filters);
             filter->children.push_back(std::move(result));
-            RelationStatisticsHelper statistics_helper;
+            RelationStatisticsHelper statistics_helper(stats_provider_);
             filter->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
                 statistics_helper.Extract(*filter->children[0]), filter->expressions);
             result = std::move(filter);
@@ -856,7 +858,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
         auto filter = std::make_unique<LogicalFilter>();
         filter->expressions = std::move(residual_filters);
         filter->children.push_back(std::move(result));
-        RelationStatisticsHelper statistics_helper;
+        RelationStatisticsHelper statistics_helper(stats_provider_);
         filter->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
             statistics_helper.Extract(*filter->children[0]), filter->expressions);
         result = std::move(filter);
@@ -876,12 +878,14 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
  * the LEFT JOIN cuts the probe stream into B (e.g. store_returns / catalog_returns
  * / web_returns) by 5x.
  */
-static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(std::unique_ptr<LogicalOperator> plan) {
+static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(
+	std::unique_ptr<LogicalOperator> plan,
+	const StatsProvider* stats_provider) {
 	if (!plan) {
 		return nullptr;
 	}
 	for (auto &child : plan->children) {
-		child = PushInnerJoinsBelowLeftJoins(std::move(child));
+		child = PushInnerJoinsBelowLeftJoins(std::move(child), stats_provider);
 	}
 	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || plan->children.size() != 2) {
 		return plan;
@@ -958,7 +962,7 @@ static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(std::unique
 
 		/* Check that pushing INNER JOIN C below LEFT JOIN B is beneficial:
 		 * either C filters A, or A is much larger than C (avoiding blowup). */
-		RelationStatisticsHelper stats_helper;
+		RelationStatisticsHelper stats_helper(stats_provider);
 		auto a_stats = stats_helper.Extract(*left_join->children[0]);
 		auto c_stats = stats_helper.Extract(*inner->children[other_side]);
 		std::vector<Expression *> cond_ptrs;
@@ -986,9 +990,9 @@ static std::unique_ptr<LogicalOperator> PushInnerJoinsBelowLeftJoins(std::unique
 		inner->children[1] = std::move(c_subtree);
 		inner->estimated_cardinality = ac_card;
 
-		auto new_inner = PushInnerJoinsBelowLeftJoins(std::move(plan));
+		auto new_inner = PushInnerJoinsBelowLeftJoins(std::move(plan), stats_provider);
 		left_join->children[0] = std::move(new_inner);
-		RecomputeNonReorderableBinaryCardinality(left_join);
+		RecomputeNonReorderableBinaryCardinality(left_join, stats_provider);
 		if (wrap_filter != nullptr) {
 			wrap_filter->estimated_cardinality = stats_helper.EstimateFilterCardinality(
 				stats_helper.Extract(*wrap_filter->children[0]), wrap_filter->expressions);
@@ -1002,9 +1006,9 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(std::unique_ptr<Lo
 	if (!plan) {
 		return nullptr;
 	}
-	plan = PushInnerJoinsBelowLeftJoins(std::move(plan));
+	plan = PushInnerJoinsBelowLeftJoins(std::move(plan), stats_provider_);
 	std::set<const LogicalComparisonJoin *> pushed_semis;
-	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis);
+	auto rewritten = PushSelectiveSemiJoinsDown(Rewrite(std::move(plan)), pushed_semis, stats_provider_);
 	if (!pushed_semis.empty())
 		PruneDanglingSemiReferences(rewritten, pushed_semis);
 	NormalizeJoinCardinality(rewritten.get());

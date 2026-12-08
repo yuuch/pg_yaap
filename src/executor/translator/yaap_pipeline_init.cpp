@@ -214,11 +214,11 @@ BuildPipelineFromOptimizerPlanWithExternalCtes(
 	OptimizerNodeTranslation node;
 	if (pg_yaap_trace_hooks)
 		elog(LOG, "pg_yaap: optimizer pipeline builder entering node lowering");
-	yaap::core::ScopedRuntimeValueResolver runtime_resolver(
+	yaap::core::RuntimeValueResolver runtime_resolver =
 		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
 			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
-		});
-	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes};
+		};
+	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver};
 	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
 		return nullptr;
 	if (pg_yaap_trace_hooks)
@@ -271,8 +271,8 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			if (!TranslateOptimizerNode(*filter.children[0], lctx, child_required_ptr, child))
 				return false;
 			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
-				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out);
-			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out);
+				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver);
+			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver);
 		}
 
 		case PhysicalOperatorType::PROJECTION:
@@ -377,10 +377,10 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				return false;
 			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
+			if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count, lctx.runtime_resolver))
 				return false;
 			uint64_t limit_offset = 0;
-			if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset))
+			if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset, lctx.runtime_resolver))
 				return false;
 
 			if (IsTopNNode(op))

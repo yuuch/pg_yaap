@@ -1577,7 +1577,7 @@ bool DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Lo
     std::vector<std::unique_ptr<Expression>> unique_outer_exprs;
 
     if (all_outer_column_refs) {
-        RelationStatisticsHelper statistics_helper;
+        RelationStatisticsHelper statistics_helper(stats_provider_);
         auto outer_stats = plan->children[0] ? statistics_helper.Extract(*plan->children[0]) : RelationStats{};
         size_t delim_cardinality = std::max<size_t>(1, outer_stats.cardinality);
         double correlated_distinct = 1.0;
@@ -3085,7 +3085,7 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
     }
 
     /* Compute delim_get cardinality from the outer relation statistics. */
-    RelationStatisticsHelper statistics_helper;
+    RelationStatisticsHelper statistics_helper(stats_provider_);
     auto outer_stats = statistics_helper.Extract(*plan->children[0]);
     size_t delim_cardinality = std::max<size_t>(1, outer_stats.cardinality);
     double correlated_distinct = 1.0;
@@ -3865,7 +3865,8 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
     return plan;
 }
 
-DecorrelateDependentJoin::DecorrelateDependentJoin() = default;
+DecorrelateDependentJoin::DecorrelateDependentJoin(const StatsProvider *stats_provider)
+    : stats_provider_(stats_provider) {}
 DecorrelateDependentJoin::~DecorrelateDependentJoin() = default;
 
 std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Optimize(std::unique_ptr<LogicalOperator> plan,

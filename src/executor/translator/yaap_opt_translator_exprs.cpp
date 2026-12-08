@@ -103,7 +103,10 @@ TryExtractFloat64FromValue(const yaap::core::Value &val, bool &out_is_null, doub
 }
 
 bool
-TryExtractConstFloat64(const Expression *e, bool &out_is_null, double &out_val)
+TryExtractConstFloat64(const Expression *e,
+					   const yaap::core::RuntimeValueResolver *runtime_resolver,
+					   bool &out_is_null,
+					   double &out_val)
 {
 	if (e == nullptr)
 		return false;
@@ -114,15 +117,17 @@ TryExtractConstFloat64(const Expression *e, bool &out_is_null, double &out_val)
 	}
 	if (e->type == ExpressionType::BOUND_PARAM || e->type == ExpressionType::BOUND_SQL_VALUE)
 	{
+		if (runtime_resolver == nullptr || !(*runtime_resolver))
+			return false;
 		yaap::core::Value rv;
-		if (!yaap::core::TryResolveRuntimeValue(*e, rv))
+		if (!(*runtime_resolver)(*e, rv))
 			return false;
 		return TryExtractFloat64FromValue(rv, out_is_null, out_val);
 	}
 	if (e->type == ExpressionType::BOUND_CAST)
 	{
 		const auto *cast = static_cast<const BoundCastExpression *>(e);
-		return TryExtractConstFloat64(cast->child.get(), out_is_null, out_val);
+		return TryExtractConstFloat64(cast->child.get(), runtime_resolver, out_is_null, out_val);
 	}
 	if (e->type == ExpressionType::BOUND_FUNCTION)
 	{
@@ -133,7 +138,7 @@ TryExtractConstFloat64(const Expression *e, bool &out_is_null, double &out_val)
 			 fn->function_name == "float8um" ||
 			 fn->function_name == "numeric_uminus"))
 		{
-			if (!TryExtractConstFloat64(fn->children[0].get(), out_is_null, out_val))
+			if (!TryExtractConstFloat64(fn->children[0].get(), runtime_resolver, out_is_null, out_val))
 				return false;
 			if (!out_is_null)
 				out_val = -out_val;
@@ -194,10 +199,11 @@ CompileOptimizerExpr(const Expression *expr,
 					 const std::vector<ColumnSchema> &schema,
 					 const std::vector<MaterializedOptExpr> *cache,
 					 ExprCompileResult &out,
-					 bool force_new_output_slot)
+					 bool force_new_output_slot,
+					 const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::CompileExpr(expr, program, next_output_slot, inputs, cache, out, force_new_output_slot);
+	return yaap::core::CompileExpr(expr, program, next_output_slot, inputs, cache, out, force_new_output_slot, runtime_resolver);
 }
 
 bool
@@ -205,10 +211,11 @@ CompileOptimizerFilterProgram(const std::vector<Expression *> &filters,
 							  const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
 							  const std::vector<ColumnRef> &cols,
 							  const std::vector<ColumnSchema> &schema,
-							  ExprProgram &out_program)
+							  ExprProgram &out_program,
+							  const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	const auto inputs = BuildExprInputColumns(input_outputs, cols, schema);
-	return yaap::core::CompileFilterProgram(filters, inputs, out_program);
+	return yaap::core::CompileFilterProgram(filters, inputs, out_program, runtime_resolver);
 }
 
 uint8_t
@@ -233,7 +240,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 						   ExprProgram &expr_program,
 						   std::vector<MaterializedOptExpr> &materialized_exprs,
 						   uint8_t &next_slot,
-						   ClassifiedOptimizerAgg &out)
+						   ClassifiedOptimizerAgg &out,
+						   const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	using pg_yaap::pipeline::TdcAggDistinctColDesc;
 	using pg_yaap::pipeline::TdcAggOrderKeyDesc;
@@ -275,7 +283,8 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 								  schema,
 								  &materialized_exprs,
 								  comp_res,
-								  false))
+								  false,
+								  runtime_resolver))
 			return false;
 		if (sub->type != ExpressionType::BOUND_COLUMN_REF)
 		{
@@ -335,7 +344,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			return false;
 		bool d_is_null = false;
 		double d_val = 0.0;
-		if (TryExtractConstFloat64(agg->direct_args[0].get(), d_is_null, d_val))
+		if (TryExtractConstFloat64(agg->direct_args[0].get(), runtime_resolver, d_is_null, d_val))
 		{
 			out.agg_flags |= pg_yaap::pipeline::kTdcAggFlagDirectIsConst;
 			if (d_is_null)

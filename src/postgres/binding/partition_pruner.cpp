@@ -111,7 +111,7 @@ MapFnToCmpKind(const yaap::BoundFunctionExpression &fn, CmpPredKind &out_kind) n
 
 bool
 TryResolveConstOrRuntime(const yaap::Expression *expr,
-						   bool resolve_runtime_leaves,
+						   const yaap::core::RuntimeValueResolver *runtime_resolver,
 						   yaap::core::Value &out_val)
 {
 	if (expr == nullptr)
@@ -121,11 +121,11 @@ TryResolveConstOrRuntime(const yaap::Expression *expr,
 		out_val = static_cast<const yaap::BoundConstantExpression *>(expr)->val;
 		return true;
 	}
-	if (resolve_runtime_leaves &&
+	if (runtime_resolver != nullptr && (*runtime_resolver) &&
 		(expr->type == yaap::ExpressionType::BOUND_SQL_VALUE ||
 		 expr->type == yaap::ExpressionType::BOUND_PARAM))
 	{
-		return yaap::core::TryResolveRuntimeValue(*expr, out_val);
+		return (*runtime_resolver)(*expr, out_val);
 	}
 	return false;
 }
@@ -156,7 +156,7 @@ EffectivePredCollation(const yaap::BoundFunctionExpression &fn,
 bool
 ExtractSingleComparison(const yaap::Expression *expr,
 					  yaap::TableIndex scan_table_index,
-					  bool resolve_runtime_leaves,
+					  const yaap::core::RuntimeValueResolver *runtime_resolver,
 					  RawConstraint &out)
 {
 	if (expr == nullptr || expr->type != yaap::ExpressionType::BOUND_FUNCTION)
@@ -193,13 +193,13 @@ ExtractSingleComparison(const yaap::Expression *expr,
 	yaap::core::Value val;
 
 	if (lhs != nullptr && lhs->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
-		TryResolveConstOrRuntime(rhs, resolve_runtime_leaves, val))
+		TryResolveConstOrRuntime(rhs, runtime_resolver, val))
 	{
 		col = static_cast<const yaap::BoundColumnRefExpression *>(lhs);
 		other_arg = rhs;
 	}
 	else if (rhs != nullptr && rhs->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
-			 TryResolveConstOrRuntime(lhs, resolve_runtime_leaves, val))
+			 TryResolveConstOrRuntime(lhs, runtime_resolver, val))
 	{
 		col = static_cast<const yaap::BoundColumnRefExpression *>(rhs);
 		other_arg = lhs;
@@ -226,7 +226,7 @@ ExtractSingleComparison(const yaap::Expression *expr,
 bool
 ExtractOrInConstraint(const yaap::BoundConjunctionExpression &or_expr,
 					  yaap::TableIndex scan_table_index,
-					  bool resolve_runtime_leaves,
+					  const yaap::core::RuntimeValueResolver *runtime_resolver,
 					  RawConstraint &out)
 {
 	if (or_expr.conjunction_kind != yaap::ConjunctionKind::OR || or_expr.children.empty())
@@ -239,7 +239,7 @@ ExtractOrInConstraint(const yaap::BoundConjunctionExpression &or_expr,
 	for (const auto &ch : or_expr.children)
 	{
 		RawConstraint item;
-		if (!ExtractSingleComparison(ch.get(), scan_table_index, resolve_runtime_leaves, item))
+		if (!ExtractSingleComparison(ch.get(), scan_table_index, runtime_resolver, item))
 			return false;
 		if (!col_set)
 		{
@@ -279,7 +279,7 @@ ExtractOrInConstraint(const yaap::BoundConjunctionExpression &or_expr,
 void
 CollectConstraintsRecursive(const yaap::Expression *expr,
 							yaap::TableIndex scan_table_index,
-							bool resolve_runtime_leaves,
+							const yaap::core::RuntimeValueResolver *runtime_resolver,
 							std::vector<RawConstraint> &out,
 							bool &out_impossible)
 {
@@ -298,12 +298,12 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 		return;
 	}
 
-	if (resolve_runtime_leaves &&
+	if (runtime_resolver != nullptr && (*runtime_resolver) &&
 		(expr->type == yaap::ExpressionType::BOUND_SQL_VALUE ||
 		 expr->type == yaap::ExpressionType::BOUND_PARAM))
 	{
 		yaap::core::Value rv;
-		if (yaap::core::TryResolveRuntimeValue(*expr, rv))
+		if ((*runtime_resolver)(*expr, rv))
 		{
 			if (rv.IsNull() ||
 				(rv.type().id == yaap::core::LogicalTypeId::BOOLEAN &&
@@ -322,13 +322,13 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 		{
 			for (const auto &ch : conj.children)
 				CollectConstraintsRecursive(
-					ch.get(), scan_table_index, resolve_runtime_leaves, out, out_impossible);
+					ch.get(), scan_table_index, runtime_resolver, out, out_impossible);
 			return;
 		}
 		if (conj.conjunction_kind == yaap::ConjunctionKind::OR)
 		{
 			RawConstraint in_c;
-			if (ExtractOrInConstraint(conj, scan_table_index, resolve_runtime_leaves, in_c))
+			if (ExtractOrInConstraint(conj, scan_table_index, runtime_resolver, in_c))
 			{
 				if (in_c.always_false)
 					out_impossible = true;
@@ -340,7 +340,7 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 	}
 
 	RawConstraint single;
-	if (ExtractSingleComparison(expr, scan_table_index, resolve_runtime_leaves, single))
+	if (ExtractSingleComparison(expr, scan_table_index, runtime_resolver, single))
 	{
 		if (single.always_false)
 			out_impossible = true;
@@ -976,7 +976,7 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 						  yaap::TableIndex scan_table_index,
 						  const yaap::core::TypeRegistry &type_registry,
 						  const std::vector<yaap::PartitionLeafSpec> &in_partitions,
-						  bool resolve_runtime_leaves)
+						  const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	if (parent_relid == 0 || in_partitions.empty() || filters.empty())
 		return in_partitions;
@@ -991,7 +991,7 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 	bool impossible = false;
 	for (const yaap::Expression *f : filters)
 	{
-		CollectConstraintsRecursive(f, scan_table_index, resolve_runtime_leaves, constraints, impossible);
+		CollectConstraintsRecursive(f, scan_table_index, runtime_resolver, constraints, impossible);
 		if (impossible)
 			return {};
 	}

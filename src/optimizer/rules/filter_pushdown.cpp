@@ -94,9 +94,7 @@ const BoundConstantExpression* UnwrapConstantExpr(const Expression* expr) {
         }
         if (expr->type == ExpressionType::BOUND_FUNCTION) {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
-            if (fn->children.size() == 1 &&
-                (fn->function_name == "text" || fn->function_name == "bpchar" ||
-                 fn->function_name == "varchar")) {
+            if (fn->children.size() == 1 && core::IsStringCastFunctionName(fn->function_name)) {
                 expr = fn->children[0].get();
                 continue;
             }
@@ -1244,9 +1242,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
                         }
                         if (e->type == ExpressionType::BOUND_FUNCTION) {
                             const auto* fn = static_cast<const BoundFunctionExpression*>(e);
-                            if (fn->children.size() == 1 &&
-                                (fn->function_name == "int4" || fn->function_name == "int8" ||
-                                 fn->function_name == "numeric" || fn->function_name == "float8")) {
+                            if (fn->children.size() == 1 && core::IsNumericCoercionCastName(fn->function_name)) {
                                 e = fn->children[0].get();
                                 continue;
                             }

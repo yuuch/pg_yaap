@@ -16,24 +16,8 @@ JoinOrderFilterInfo::JoinOrderFilterInfo(const JoinOrderJoinCondition& condition
 
 namespace {
 
-bool IsSimpleCastName(const std::string& function_name) {
-    return function_name == "timestamp" || function_name == "date" ||
-           function_name == "numeric" || function_name == "int8" ||
-           function_name == "int4" || function_name == "int2" ||
-           function_name == "bpchar" || function_name == "text" ||
-           function_name == "varchar";
-}
-
 Expression* UnwrapSimpleCast(Expression* expr) {
-    while (expr && expr->type == ExpressionType::BOUND_FUNCTION) {
-        auto* fn = static_cast<BoundFunctionExpression*>(expr);
-        if (fn->children.size() == 1 && IsSimpleCastName(fn->function_name)) {
-            expr = fn->children[0].get();
-        } else {
-            break;
-        }
-    }
-    return expr;
+    return core::UnwrapStatsCastExpression(expr);
 }
 
 uint64_t TableBit(size_t table_index) {

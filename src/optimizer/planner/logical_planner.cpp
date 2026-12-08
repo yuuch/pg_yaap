@@ -11,8 +11,7 @@ LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 {
 	if (!plan)
 		return nullptr;
-	ScopedOptimizerStatsProvider stats_scope(stats_provider_);
-	PlannerNormalizer normalizer;
+	PlannerNormalizer normalizer(stats_provider_);
 	return normalizer.Normalize(std::move(plan));
 }
 

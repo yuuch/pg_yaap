@@ -12,7 +12,6 @@ namespace yaap {
 namespace {
 
 std::atomic<const StatsProvider *> g_stats_provider{nullptr};
-thread_local const StatsProvider *tl_scoped_stats_provider = nullptr;
 
 size_t ClampCardinality(double value, size_t upper_bound) {
     if (value <= 0.0) {
@@ -49,7 +48,7 @@ bool IsComparisonOperator(const std::string& op_name) {
     return op_name == "=" || op_name == ">" || op_name == ">=" || op_name == "<" || op_name == "<=";
 }
 
-Expression* UnwrapStatsCastExpression(Expression* expr);
+using core::UnwrapStatsCastExpression;
 
 bool IsDynamicComparison(Expression* expression) {
     if (!expression || expression->type != ExpressionType::BOUND_FUNCTION) {
@@ -113,11 +112,6 @@ bool ParseLimitValue(const BoundConstantExpression* constant, size_t& value) {
     return true;
 }
 
-bool IsLimitCoercionFunction(const std::string& function_name) {
-    return function_name == "int8" || function_name == "int4" || function_name == "int2" ||
-           function_name == "numeric" || function_name == "float8" || function_name == "float4";
-}
-
 bool TryParseLimitExpression(Expression* expression, size_t& value) {
     if (!expression) {
         return false;
@@ -136,38 +130,12 @@ bool TryParseLimitExpression(Expression* expression, size_t& value) {
 
     if (expression->type == ExpressionType::BOUND_FUNCTION) {
         auto* function = static_cast<BoundFunctionExpression*>(expression);
-        if (function->children.size() == 1 && IsLimitCoercionFunction(function->function_name)) {
+        if (function->children.size() == 1 && core::IsNumericCoercionCastName(function->function_name)) {
             return TryParseLimitExpression(function->children[0].get(), value);
         }
     }
 
     return false;
-}
-
-bool IsStatsCastFunctionName(const std::string& function_name) {
-    return function_name == "timestamp" || function_name == "date" ||
-           function_name == "numeric" || function_name == "int8" ||
-           function_name == "int4" || function_name == "int2" ||
-           function_name == "bpchar" || function_name == "text" ||
-           function_name == "varchar";
-}
-
-Expression* UnwrapStatsCastExpression(Expression* expr) {
-    while (expr) {
-        if (expr->type == ExpressionType::BOUND_CAST) {
-            expr = static_cast<BoundCastExpression*>(expr)->child.get();
-            continue;
-        }
-        if (expr->type == ExpressionType::BOUND_FUNCTION) {
-            auto* func = static_cast<BoundFunctionExpression*>(expr);
-            if (func->children.size() == 1 && IsStatsCastFunctionName(func->function_name)) {
-                expr = func->children[0].get();
-                continue;
-            }
-        }
-        break;
-    }
-    return expr;
 }
 
 std::string DistinctExpressionKey(Expression* expression) {
@@ -221,26 +189,7 @@ RegisterOptimizerStatsProvider(const StatsProvider *provider) noexcept
 const StatsProvider *
 GetOptimizerStatsProvider() noexcept
 {
-    if (tl_scoped_stats_provider != nullptr) {
-        return tl_scoped_stats_provider;
-    }
     return g_stats_provider.load(std::memory_order_acquire);
-}
-
-ScopedOptimizerStatsProvider::ScopedOptimizerStatsProvider(const StatsProvider *provider) noexcept
-{
-    if (provider != nullptr) {
-        prev_ = tl_scoped_stats_provider;
-        tl_scoped_stats_provider = provider;
-        active_ = true;
-    }
-}
-
-ScopedOptimizerStatsProvider::~ScopedOptimizerStatsProvider()
-{
-    if (active_) {
-        tl_scoped_stats_provider = prev_;
-    }
 }
 
 ColumnBindingKey MakeColumnBindingKey(ColumnBinding binding) {

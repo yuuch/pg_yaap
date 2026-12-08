@@ -108,8 +108,10 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 	{
 		/* This thread reports and reads the query's special NUMERIC values
-		 * (yaap::core::decimal_special) until it detaches below. */
-		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(ctl));
+		 * (yaap::core::decimal_special) until this scope exits (or PG_CATCH
+		 * detaches explicitly before PG_RE_THROW longjmps). */
+		yaap::core::decimal_special::ScopedAttach decimal_special_scope(
+			pipeline::DecimalSpecialSharedFlag(ctl));
 		YaapTraceAttachProcess(ctl, dsa, worker_index, MyProcPid);
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_START,
 		                   YaapTraceCategory::EXECUTION,
@@ -373,7 +375,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		                   YAAP_TRACE_INVALID_ID,
 		                   YAAP_TRACE_INVALID_ID,
 		                   0);
-		yaap::core::decimal_special::Detach();
 		YaapTraceDetachProcess(false);
 	}
 

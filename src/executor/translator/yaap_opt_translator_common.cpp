@@ -568,7 +568,8 @@ bool
 ApplyCompiledFilters(OptimizerNodeTranslation node,
 					 const std::vector<Expression *> &filters,
 					 PgYaapQueryState *state,
-					 OptimizerNodeTranslation &out)
+					 OptimizerNodeTranslation &out,
+					 const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	if (filters.empty())
 	{
@@ -579,7 +580,7 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 		return false;
 
 	yaap::core::ExprProgram filter_program;
-	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program))
+	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver))
 		return false;
 	if (filter_program.exprs.empty())
 	{
@@ -605,10 +606,11 @@ ApplyPostAggregateFilters(OptimizerNodeTranslation node,
 						  const PhysicalHashAggregate &source_agg,
 						  const std::vector<Expression *> &filters,
 						  PgYaapQueryState *state,
-						  OptimizerNodeTranslation &out)
+						  OptimizerNodeTranslation &out,
+						  const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	(void) source_agg;
-	return ApplyCompiledFilters(std::move(node), filters, state, out);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver);
 }
 
 bool
@@ -616,7 +618,8 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 					const PhysicalOperator *source_op,
 					const std::vector<Expression *> &filters,
 					PgYaapQueryState *state,
-					OptimizerNodeTranslation &out)
+					OptimizerNodeTranslation &out,
+					const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	if (filters.empty())
 	{
@@ -640,7 +643,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 	}
 
 	yaap::core::ExprProgram rewritten_program;
-	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program))
+	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program, runtime_resolver))
 	{
 		if (rewritten_program.exprs.empty())
 		{
@@ -659,7 +662,7 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 		return true;
 	}
 
-	return ApplyCompiledFilters(std::move(node), filters, state, out);
+	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver);
 }
 
 bool
@@ -689,8 +692,7 @@ TryParseUInt64(const std::string &text, uint64_t &out)
 bool
 IsLimitCoercionFunction(const std::string &name)
 {
-	return name == "int8" || name == "int4" || name == "int2" || name == "numeric" ||
-		   name == "float8" || name == "float4";
+	return yaap::core::IsNumericCoercionCastName(name);
 }
 
 bool
@@ -736,6 +738,7 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 static bool
 TryResolveLimitRuntimeSpec(const Expression *expr,
 						   bool is_offset,
+						   const yaap::core::RuntimeValueResolver *runtime_resolver,
 						   bool &out_is_null,
 						   uint64_t &out_val)
 {
@@ -772,8 +775,10 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 	}
 	if (expr->type == ExpressionType::BOUND_PARAM)
 	{
+		if (runtime_resolver == nullptr || !(*runtime_resolver))
+			return false;
 		yaap::core::Value rv;
-		if (!yaap::core::TryResolveRuntimeValue(*expr, rv))
+		if (!(*runtime_resolver)(*expr, rv))
 			return false;
 		if (rv.IsNull())
 		{
@@ -827,7 +832,7 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 		const auto *cast = static_cast<const BoundCastExpression *>(expr);
 		if (cast->child != nullptr &&
 			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
-			return TryResolveLimitRuntimeSpec(cast->child.get(), is_offset, out_is_null, out_val);
+			return TryResolveLimitRuntimeSpec(cast->child.get(), is_offset, runtime_resolver, out_is_null, out_val);
 		return false;
 	}
 	if (expr->type == ExpressionType::BOUND_FUNCTION)
@@ -837,17 +842,20 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 			(IsLimitCoercionFunction(func.function_name) ||
 			 (func.function_name == "cast" &&
 			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return TryResolveLimitRuntimeSpec(func.children[0].get(), is_offset, out_is_null, out_val);
+			return TryResolveLimitRuntimeSpec(func.children[0].get(), is_offset, runtime_resolver, out_is_null, out_val);
 	}
 	return false;
 }
 
 bool
-TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count)
+TryParseLimitCountSpec(const Expression *expr,
+					   bool &out_has_limit,
+					   uint64_t &out_count,
+					   const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	bool is_null = false;
 	uint64_t val = 0;
-	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/false, is_null, val))
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/false, runtime_resolver, is_null, val))
 		return false;
 	if (is_null)
 	{
@@ -861,11 +869,13 @@ TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &ou
 }
 
 bool
-TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset)
+TryParseLimitOffsetSpec(const Expression *expr,
+						uint64_t &out_offset,
+						const yaap::core::RuntimeValueResolver *runtime_resolver)
 {
 	bool is_null = false;
 	uint64_t val = 0;
-	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/true, is_null, val))
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/true, runtime_resolver, is_null, val))
 		return false;
 	out_offset = is_null ? 0 : val;
 	return true;

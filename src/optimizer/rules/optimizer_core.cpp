@@ -260,7 +260,6 @@ void LogicalOptimizer::RunOptimizer(OptimizerPass pass, OptimizerRule& rule, std
 
 std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) return nullptr;
-    ScopedOptimizerStatsProvider stats_scope(stats_provider_);
 
     JoinPredicateExtraction join_predicate_extraction;
     RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
@@ -285,7 +284,7 @@ std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<Logi
     CardinalityEstimator cardinality_estimator(stats_provider_);
     RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
 
-    JoinOrderOptimizer join_order_optimizer;
+    JoinOrderOptimizer join_order_optimizer(stats_provider_);
     RunOptimizer(OptimizerPass::JOIN_ORDER, join_order_optimizer, plan);
 
     // Join-order reconstruction can surface residual filters above rebuilt
@@ -295,7 +294,7 @@ std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<Logi
 
     RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
 
-    EagerAggregation eager_aggregation;
+    EagerAggregation eager_aggregation(stats_provider_);
     RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
 
     RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);

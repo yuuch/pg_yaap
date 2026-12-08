@@ -524,6 +524,30 @@ Detach() noexcept
 	tls_thread_flag = 0;
 }
 
+ScopedAttach::ScopedAttach(uint32_t *shared_flag) noexcept
+	: prev_shared_flag_(tls_shared_flag), prev_thread_flag_(tls_thread_flag)
+{
+	if (prev_shared_flag_ == nullptr && tls_thread_flag != 0 && shared_flag != nullptr)
+		__atomic_store_n(shared_flag, 1u, __ATOMIC_RELEASE);
+	tls_shared_flag = shared_flag;
+}
+
+ScopedAttach::~ScopedAttach() noexcept
+{
+	if (prev_shared_flag_ == nullptr)
+	{
+		tls_shared_flag = nullptr;
+		tls_thread_flag = 0;
+	}
+	else
+	{
+		const uint32_t cur_shared_seen = tls_thread_flag;
+		const bool same_flag = (tls_shared_flag == prev_shared_flag_);
+		tls_shared_flag = prev_shared_flag_;
+		tls_thread_flag = same_flag ? (prev_thread_flag_ | cur_shared_seen) : prev_thread_flag_;
+	}
+}
+
 void
 Note() noexcept
 {
