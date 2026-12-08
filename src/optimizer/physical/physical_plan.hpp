@@ -352,14 +352,6 @@ public:
           group_names(std::move(group_names)), aggregate_names(std::move(aggregate_names)) {}
 };
 
-class PhysicalOrder {
-public:
-    std::vector<Expression*> orders;
-
-    explicit PhysicalOrder(std::vector<Expression*> orders)
-        : orders(std::move(orders)) {}
-};
-
 class PhysicalOrderBy : public PhysicalOperator {
 public:
     std::vector<Expression*> orders;

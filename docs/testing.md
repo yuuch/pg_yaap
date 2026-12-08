@@ -1,6 +1,6 @@
 # Testing Guide
 
-`pg_yaap` includes Meson C++ unit tests, PostgreSQL `pg_regress` fixtures, and standalone Python integration suites under `tests/`.
+`pg_yaap` includes Meson C++ unit tests and standalone Python integration suites under `tests/`.
 
 ## 1. C++ Unit Tests (Meson)
 

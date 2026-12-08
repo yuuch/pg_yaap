@@ -91,7 +91,7 @@ public:
 	 * out.count and only advanced on qual survival). Kills nocachegetattr
 	 * (15.4% of worker time) on rejected rows by short-circuiting projection
 	 * deform after the qual fails. Both deformers JIT-compile via the same
-	 * factory; gated by pg_yaap.jit_deform. */
+	 * factory; gated by pg_yaap.jit. */
 	DeformProgram                          proj_deform_program{};
 	DeformProgram                          filter_deform_program{};
 	bool                                   deform_programs_built = false;

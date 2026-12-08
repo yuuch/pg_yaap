@@ -170,7 +170,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 	}
 	else if (mode == YAAP_JIT_OFF)
 	{
-		reason = "disabled by yaap.jit = 'off'";
+		reason = "disabled by pg_yaap.jit = 'off'";
 	}
 	else
 	{
@@ -187,7 +187,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 		if (mode == YAAP_JIT_REQUIRED)
 		{
 			ereport(ERROR,
-					(errmsg("pg_yaap: yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
+					(errmsg("pg_yaap: pg_yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
 							role_name,
 							ctx.worker_index,
 							detail)));

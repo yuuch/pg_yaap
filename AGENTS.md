@@ -48,7 +48,7 @@ The optimizer-owned `PhysicalOperator` tree (`OptimizerPlanBundle`) lowered via 
 | PostgreSQL Host & Hooks | `src/postgres/` | `compat/` (`pg_compat.h`, `pg_yaap_postgres.h`), `types/` (`TypeBinder`, `PgEdgeCodec`), `functions/` (`FunctionBinder`, `PgScalarFunction`), `catalog/` (`PgStatsProvider`), `binding/` (`QueryBinder`, `PlanCapabilityValidator`, `OptimizerPlanBundle`), and top-level `extension/` (`_PG_init`, 12 GUCs, hooks, `optimizer_registry`, `execute.cpp`, `state.c`) |
 | Vector & Storage Runtime | `src/executor/` | `common/` (`memory`, `pipeline_types`, `query_state`, `cancel`), `vector/` (PG `MemoryContext` `DataChunk` wrapper, tuple deform + LLVM JIT), `buffer_manager/` (`YaapBufferSharedState`, segment/page arenas, spill store), `row_store/` (`TupleDataLayout`, `TupleDataCollection`, `AggregateHashTable`) |
 | Pipeline & Operator Runtime | `src/executor/` | `translator/` (`yaap_pipeline_init`, `yaap_opt_translator*`), `runtime/` (`MetaPipeline` / Event DAG `TaskScheduler`, `DsmTaskQueue`, `PipelineLeader`, bgworker `main`), `operators/` (`scan/`, `filter_proj/`, `aggregate/`, `join/`, `sort_window/`, `sink/`) |
-| Tests & Scripts | `tests/`, `scripts/`, `sql/`, `expected/` | Meson C++ unit tests & `pg_yaap_layer_deps` (`scripts/check_layer_deps.sh`), `pg_regress` SQL fixtures, Python integration suites |
+| Tests & Scripts | `tests/`, `scripts/` | Meson C++ unit tests & `pg_yaap_layer_deps` (`scripts/check_layer_deps.sh`), Python integration suites |
 
 Detailed runtime & IPC design: `docs/pipeline_runtime.md` · GUC reference: `docs/configuration.md` · Testing guide: `docs/testing.md`.
 

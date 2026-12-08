@@ -42,6 +42,6 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using Pos
 
 ## Core Operators & Current Limits
 
-- **Scan (`PhysicalSeqScan`):** Parallel atomic block pool over PostgreSQL `ReadStream` + buffer manager (`SO_ALLOW_STRAT`), paired with optional LLVM JIT tuple deformation (`pg_yaap.jit_deform`).
+- **Scan (`PhysicalSeqScan`):** Parallel atomic block pool over PostgreSQL `ReadStream` + buffer manager (`SO_ALLOW_STRAT`), paired with optional LLVM JIT tuple deformation (`pg_yaap.jit`).
 - **Hash Join (`PhysicalHashJoin`):** Supports `INNER`, `LEFT`, `RIGHT`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins; multi-worker equality joins use radix-partitioned Hybrid Hash Join (batches bounded by `memory_limit`, recursive repartitioning on oversized partitions, spill/prefetch via `SharedFileSet`, and runtime Bloom + Min/Max filter pushdown).
 - **Aggregate / Top-N / Sort / Limit / Output:** Partitioned `HashAggregate` + direct-mapped `PerfectHashAggregate`, `LWLock`-merged `TopN`, parallel-sink `PhysicalOrder` (sorting via `TdcExternalSorter` / shared segments with optional `LIMIT` / `OFFSET` / `WITH TIES`), parallel zero-copy `PhysicalLimit`, and streaming `OutputSink` paired with `LeaderOutputSession` (zero-copy direct emission when the Leader runs `SinkChunk`, plus bounded DSA ring buffer streaming when background workers produce chunks).
