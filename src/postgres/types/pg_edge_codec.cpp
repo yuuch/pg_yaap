@@ -1898,7 +1898,7 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			struct varlena *detoast = nullptr;
 			DecodeStringPayload(spec, datum, ptr, len, detoast);
 			ScopedPallocPtr<struct varlena> detoast_guard(detoast);
-			arena.EnsureStringSlot(out.slot)[row] = arena.StoreStringBytes(ptr, len);
+			arena.EnsureStringSlot(out.slot)[row] = arena.StoreColumnStringBytes(out.slot, ptr, len);
 			break;
 		}
 		default:

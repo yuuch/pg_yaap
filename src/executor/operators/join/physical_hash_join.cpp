@@ -181,11 +181,11 @@ CopyBuildRow(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: hash join build-row copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
@@ -1470,7 +1470,7 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			if (slot >= kDataChunkMaxSlots)
 				continue;
 			const bool encoded = in.is_constant(slot) || in.has_any_dictionary_on_slot(slot);
-			const auto *vm = encoded ? nullptr : in.validity_masks.try_get(slot);
+			const auto *vm = encoded ? nullptr : in.try_validity(slot);
 			const bool has_nulls = !encoded && (vm != nullptr && !vm->all_valid);
 			auto *words = DsaPointerIsValid(rf->words_dp)
 				? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
@@ -1505,24 +1505,24 @@ PhysicalHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 			switch (kcol.kind)
 			{
 				case TdcColumnKind::UINT8:
-					insert_rf_col(encoded ? nullptr : in.uint8_columns[slot],
-						[&](uint8_t cs, uint16_t cr) { return in.get_uint8(cs, cr); });
+					insert_rf_col(encoded ? nullptr : in.try_uint8_col(slot),
+						[&](uint16_t cs, uint16_t cr) { return in.get_uint8(cs, cr); });
 					break;
 				case TdcColumnKind::INT16:
-					insert_rf_col(encoded ? nullptr : in.int16_columns[slot],
-						[&](uint8_t cs, uint16_t cr) { return in.get_int16(cs, cr); });
+					insert_rf_col(encoded ? nullptr : in.try_int16_col(slot),
+						[&](uint16_t cs, uint16_t cr) { return in.get_int16(cs, cr); });
 					break;
 				case TdcColumnKind::INT32:
-					insert_rf_col(encoded ? nullptr : in.int32_columns[slot],
-						[&](uint8_t cs, uint16_t cr) { return in.get_int32(cs, cr); });
+					insert_rf_col(encoded ? nullptr : in.try_int32_col(slot),
+						[&](uint16_t cs, uint16_t cr) { return in.get_int32(cs, cr); });
 					break;
 				case TdcColumnKind::UINT32:
-					insert_rf_col(encoded ? nullptr : in.uint32_columns[slot],
-						[&](uint8_t cs, uint16_t cr) { return in.get_uint32(cs, cr); });
+					insert_rf_col(encoded ? nullptr : in.try_uint32_col(slot),
+						[&](uint16_t cs, uint16_t cr) { return in.get_uint32(cs, cr); });
 					break;
 				case TdcColumnKind::INT64:
-					insert_rf_col(encoded ? nullptr : in.int64_columns[slot],
-						[&](uint8_t cs, uint16_t cr) { return in.get_int64(cs, cr); });
+					insert_rf_col(encoded ? nullptr : in.try_int64_col(slot),
+						[&](uint16_t cs, uint16_t cr) { return in.get_int64(cs, cr); });
 					break;
 				default: break;
 			}

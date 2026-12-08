@@ -27,13 +27,10 @@ ListAggFilterPasses(const TdcAggregateDesc &agg, const PipelineChunk &chunk, uin
 {
 	if (agg.filter_col_idx == UINT16_MAX)
 		return true;
-	const uint8_t s = static_cast<uint8_t>(agg.filter_col_idx);
+	const uint16_t s = agg.filter_col_idx;
 	if (chunk.is_null(s, row_idx))
 		return false;
-	const uint8_t v = chunk.is_constant(s)
-		? chunk.constants[s].val.u8
-		: chunk.uint8_columns[s][row_idx];
-	return v != 0;
+	return chunk.get_uint8(s, row_idx) != 0;
 }
 
 static inline uint32_t
@@ -310,16 +307,16 @@ WriteChunkZeroNull(PipelineChunk &chunk,
 	chunk.set_null(out_col, row_idx);
 	switch (yaap::core::CanonicalBankType(out_phys))
 	{
-		case yaap::core::PhysicalType::INT8:    chunk.uint8_columns[out_col][row_idx] = 0; break;
-		case yaap::core::PhysicalType::INT16:   chunk.int16_columns[out_col][row_idx] = 0; break;
-		case yaap::core::PhysicalType::INT32:   chunk.int32_columns[out_col][row_idx] = 0; break;
-		case yaap::core::PhysicalType::UINT32:  chunk.uint32_columns[out_col][row_idx] = 0; break;
-		case yaap::core::PhysicalType::INT64:   chunk.int64_columns[out_col][row_idx] = 0; break;
-		case yaap::core::PhysicalType::INT128:  chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0); break;
-		case yaap::core::PhysicalType::FLOAT32: chunk.float32_columns[out_col][row_idx] = 0.0f; break;
-		case yaap::core::PhysicalType::FLOAT64: chunk.double_columns[out_col][row_idx] = 0.0; break;
+		case yaap::core::PhysicalType::INT8:    chunk.uint8_col(out_col)[row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT16:   chunk.int16_col(out_col)[row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT32:   chunk.int32_col(out_col)[row_idx] = 0; break;
+		case yaap::core::PhysicalType::UINT32:  chunk.uint32_col(out_col)[row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT64:   chunk.int64_col(out_col)[row_idx] = 0; break;
+		case yaap::core::PhysicalType::INT128:  chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0); break;
+		case yaap::core::PhysicalType::FLOAT32: chunk.float32_col(out_col)[row_idx] = 0.0f; break;
+		case yaap::core::PhysicalType::FLOAT64: chunk.double_col(out_col)[row_idx] = 0.0; break;
 		case yaap::core::PhysicalType::STRING:
-			chunk.string_columns[out_col][row_idx] = VecStringRef{0, 0, 0};
+			chunk.string_col(out_col)[row_idx] = VecStringRef::MakeEmpty();
 			break;
 		default: break;
 	}
@@ -350,11 +347,11 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 			if (out_bank == yaap::core::PhysicalType::STRING)
 			{
 				const char ch = static_cast<char>(v);
-				chunk.string_columns[out_col][row_idx] = chunk.store_string_bytes(&ch, 1);
+				chunk.string_col(out_col)[row_idx] = chunk.store_column_string_bytes(out_col, &ch, 1);
 			}
 			else
 			{
-				chunk.uint8_columns[out_col][row_idx] = v;
+				chunk.uint8_col(out_col)[row_idx] = v;
 			}
 			break;
 		}
@@ -362,21 +359,21 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 		{
 			int16_t v = 0;
 			std::memcpy(&v, val.raw, 2);
-			chunk.int16_columns[out_col][row_idx] = v;
+			chunk.int16_col(out_col)[row_idx] = v;
 			break;
 		}
 		case yaap::core::PhysicalType::INT32:
 		{
 			int32_t v = 0;
 			std::memcpy(&v, val.raw, 4);
-			chunk.int32_columns[out_col][row_idx] = v;
+			chunk.int32_col(out_col)[row_idx] = v;
 			break;
 		}
 		case yaap::core::PhysicalType::UINT32:
 		{
 			uint32_t v = 0;
 			std::memcpy(&v, val.raw, 4);
-			chunk.uint32_columns[out_col][row_idx] = v;
+			chunk.uint32_col(out_col)[row_idx] = v;
 			break;
 		}
 		case yaap::core::PhysicalType::INT64:
@@ -387,13 +384,13 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 				(agg.input_flags & kTdcColFlagIsDecimal) != 0)
 			{
 				const NumericWideInt w = yaap::core::DecimalWiden(v);
-				chunk.int128_columns[out_col][row_idx] = w;
+				chunk.int128_col(out_col)[row_idx] = w;
 				if (yaap::core::IsDecimalSpecial(w))
 					chunk.set_dec_may_have_special(out_col);
 			}
 			else
 			{
-				chunk.int64_columns[out_col][row_idx] = v;
+				chunk.int64_col(out_col)[row_idx] = v;
 				if ((agg.input_flags & kTdcColFlagIsDecimal) != 0 &&
 					yaap::core::IsDecimalSpecial(v))
 					chunk.set_dec_may_have_special(out_col);
@@ -404,7 +401,7 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 		{
 			NumericWideInt w = WideIntFromInt64(0);
 			std::memcpy(&w, val.raw, sizeof(w));
-			chunk.int128_columns[out_col][row_idx] = w;
+			chunk.int128_col(out_col)[row_idx] = w;
 			if ((agg.input_flags & kTdcColFlagIsDecimal) != 0 &&
 				yaap::core::IsDecimalSpecial(w))
 				chunk.set_dec_may_have_special(out_col);
@@ -414,20 +411,20 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 		{
 			float v = 0.0f;
 			std::memcpy(&v, val.raw, 4);
-			chunk.float32_columns[out_col][row_idx] = v;
+			chunk.float32_col(out_col)[row_idx] = v;
 			break;
 		}
 		case yaap::core::PhysicalType::FLOAT64:
 		{
 			double v = 0.0;
 			std::memcpy(&v, val.raw, 8);
-			chunk.double_columns[out_col][row_idx] = v;
+			chunk.double_col(out_col)[row_idx] = v;
 			break;
 		}
 		case yaap::core::PhysicalType::STRING:
 		{
 			const char *ptr = reinterpret_cast<const char *>(val.raw);
-			chunk.string_columns[out_col][row_idx] = chunk.store_string_bytes(ptr, val.len);
+			chunk.string_col(out_col)[row_idx] = chunk.store_column_string_bytes(out_col, ptr, val.len);
 			break;
 		}
 		default:
@@ -759,8 +756,8 @@ GatherAggListState(const TupleDataLayout *layout,
 					result.append(reinterpret_cast<const char *>(entries[i].val.raw),
 								  entries[i].val.len);
 			}
-			chunk.string_columns[out_col][row_idx] =
-				chunk.store_string_bytes(result.data(), static_cast<uint32_t>(result.size()));
+			chunk.string_col(out_col)[row_idx] =
+				chunk.store_column_string_bytes(out_col, result.data(), static_cast<uint32_t>(result.size()));
 			chunk.set_valid(out_col, row_idx);
 			return;
 		}
@@ -792,8 +789,8 @@ GatherAggListState(const TupleDataLayout *layout,
 												body))
 				elog(ERROR, "pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
 					 agg.elem_type_oid);
-			chunk.string_columns[out_col][row_idx] =
-				chunk.store_string_bytes(body.data(), static_cast<uint32_t>(body.size()));
+			chunk.string_col(out_col)[row_idx] =
+				chunk.store_column_string_bytes(out_col, body.data(), static_cast<uint32_t>(body.size()));
 			chunk.set_valid(out_col, row_idx);
 			return;
 		}
@@ -821,15 +818,15 @@ GatherAggListState(const TupleDataLayout *layout,
 				std::memcpy(&vlo, entries[lo].val.raw, 8);
 				std::memcpy(&vhi, entries[hi].val.raw, 8);
 				const double res = (lo == hi) ? vlo : (vlo + prop * (vhi - vlo));
-				chunk.double_columns[out_col][row_idx] = res;
+				chunk.double_col(out_col)[row_idx] = res;
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
 				if (lo == hi)
 				{
-					chunk.string_columns[out_col][row_idx] =
-						chunk.store_string_bytes(reinterpret_cast<const char *>(entries[lo].val.raw), 16);
+					chunk.string_col(out_col)[row_idx] =
+						chunk.store_column_string_bytes(out_col, reinterpret_cast<const char *>(entries[lo].val.raw), 16);
 				}
 				else
 				{
@@ -839,8 +836,8 @@ GatherAggListState(const TupleDataLayout *layout,
 						reinterpret_cast<const char *>(entries[hi].val.raw),
 						prop,
 						out16);
-					chunk.string_columns[out_col][row_idx] =
-						chunk.store_string_bytes(out16, 16);
+					chunk.string_col(out_col)[row_idx] =
+						chunk.store_column_string_bytes(out_col, out16, 16);
 				}
 				chunk.set_valid(out_col, row_idx);
 			}

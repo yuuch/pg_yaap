@@ -253,20 +253,20 @@ MapColumnToDeformKind(const ColumnSchema &col,
 }
 
 static inline void *
-ResolveChunkSlotDataHead(PipelineChunk &chunk, uint8_t slot_idx, yaap::core::PhysicalType phys)
+ResolveChunkSlotDataHead(PipelineChunk &chunk, uint16_t slot_idx, yaap::core::PhysicalType phys)
 {
 	using yaap::core::PhysicalType;
 	switch (yaap::core::CanonicalBankType(phys))
 	{
-		case PhysicalType::INT8:    return static_cast<void *>(chunk.uint8_columns[slot_idx]);
-		case PhysicalType::INT16:   return static_cast<void *>(chunk.int16_columns[slot_idx]);
-		case PhysicalType::INT32:   return static_cast<void *>(chunk.int32_columns[slot_idx]);
-		case PhysicalType::UINT32:  return static_cast<void *>(chunk.uint32_columns[slot_idx]);
-		case PhysicalType::INT64:   return static_cast<void *>(chunk.int64_columns[slot_idx]);
-		case PhysicalType::INT128:  return static_cast<void *>(chunk.int128_columns[slot_idx]);
-		case PhysicalType::FLOAT32: return static_cast<void *>(chunk.float32_columns[slot_idx]);
-		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_columns[slot_idx]);
-		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_columns[slot_idx]);
+		case PhysicalType::INT8:    return static_cast<void *>(chunk.uint8_col(slot_idx));
+		case PhysicalType::INT16:   return static_cast<void *>(chunk.int16_col(slot_idx));
+		case PhysicalType::INT32:   return static_cast<void *>(chunk.int32_col(slot_idx));
+		case PhysicalType::UINT32:  return static_cast<void *>(chunk.uint32_col(slot_idx));
+		case PhysicalType::INT64:   return static_cast<void *>(chunk.int64_col(slot_idx));
+		case PhysicalType::INT128:  return static_cast<void *>(chunk.int128_col(slot_idx));
+		case PhysicalType::FLOAT32: return static_cast<void *>(chunk.float32_col(slot_idx));
+		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_col(slot_idx));
+		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_col(slot_idx));
 		default:
 			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in SeqScan deform binding",
 			     static_cast<unsigned>(phys));
@@ -297,7 +297,7 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 	for (uint16_t s = 0; s < n; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
-		const uint8_t       slot_idx = col.chunk_slot;
+		const uint16_t      slot_idx = col.chunk_slot;
 		if (slot_idx >= kDataChunkMaxSlots)
 			elog(ERROR,
 			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
@@ -1608,9 +1608,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 				}
 				if (surviving_n < out.count)
 				{
-					out.has_selection = true;
-					out.sel.count = surviving_n;
-					std::memcpy(out.sel.row_ids, surviving_ids, surviving_n * sizeof(uint16_t));
+					out.set_selection(surviving_ids, surviving_n);
 				}
 				break;
 			}

@@ -223,13 +223,13 @@ StoredOrderRowsArePeers(const TupleDataLayout *layout,
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				VecStringRef ref_a{};
-				VecStringRef ref_b{};
+				TdcStringRef ref_a{};
+				TdcStringRef ref_b{};
 				std::memcpy(&ref_a, row_a + col.offset, sizeof(ref_a));
 				std::memcpy(&ref_b, row_b + col.offset, sizeof(ref_b));
-				const char *ptr_a = VecStringRefDataPtr(ref_a,
+				const char *ptr_a = TdcStringRefDataPtr(ref_a,
 					tdc_a != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_a)) : nullptr);
-				const char *ptr_b = VecStringRefDataPtr(ref_b,
+				const char *ptr_b = TdcStringRefDataPtr(ref_b,
 					tdc_b != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc_b)) : nullptr);
 				cmp = CompareOrderSortStrings(ptr_a, ref_a.len, ptr_b, ref_b.len,
 											  col.flags, key.collation_oid);
@@ -325,11 +325,11 @@ CopyTdcRow(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: order TDC grow ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
@@ -535,8 +535,8 @@ void TdcExternalSorter::Put(const TupleDataCollection *tdc, const uint8_t *row)
    case TdcColumnKind::FLOAT32: { float v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float4GetDatum(v); break; }
    case TdcColumnKind::FLOAT64: { double v; memcpy(&v, value, sizeof(v)); s.slot->tts_values[k] = Float8GetDatum(v); break; }
    case TdcColumnKind::STRING_REF: {
-    VecStringRef ref; memcpy(&ref, value, sizeof(ref));
-    const char *ptr = VecStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
+    TdcStringRef ref; memcpy(&ref, value, sizeof(ref));
+    const char *ptr = TdcStringRefDataPtr(ref, reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)));
     if ((col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0)
     {
      s.slot->tts_values[k] = yaap::postgres::PgEdgeCodec::EncodeTemporalDatum(

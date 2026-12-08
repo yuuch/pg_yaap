@@ -67,7 +67,7 @@ PhysicalExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 		{
 			if (!in.is_null(cslot, st.cur_row))
 			{
-				const int64_t cnt = in.int64_columns[cslot][st.cur_row];
+				const int64_t cnt = in.get_int64(cslot, st.cur_row);
 				if (cnt > 0)
 				{
 					st.remaining = cnt;
@@ -88,7 +88,7 @@ PhysicalExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 		for (uint16_t c = 0; c < ncols; ++c)
 		{
 			const ColumnSchema &cs = st.schema->columns[c];
-			const uint8_t slot = cs.chunk_slot;
+			const uint16_t slot = cs.chunk_slot;
 			const bool is_null = in.is_null(slot, src_row);
 			if (is_null)
 			{
@@ -103,67 +103,76 @@ PhysicalExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 			{
 				case yaap::core::PhysicalType::INT8:
 				{
-					const uint8_t v = in.uint8_columns[slot][src_row];
+					const uint8_t v = in.get_uint8(slot, src_row);
+					uint8_t *dst = out.uint8_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.uint8_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::INT16:
 				{
-					const int16_t v = in.int16_columns[slot][src_row];
+					const int16_t v = in.get_int16(slot, src_row);
+					int16_t *dst = out.int16_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.int16_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::INT32:
 				{
-					const int32_t v = in.int32_columns[slot][src_row];
+					const int32_t v = in.get_int32(slot, src_row);
+					int32_t *dst = out.int32_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.int32_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::UINT32:
 				{
-					const uint32_t v = in.uint32_columns[slot][src_row];
+					const uint32_t v = in.get_uint32(slot, src_row);
+					uint32_t *dst = out.uint32_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.uint32_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::INT64:
 				{
-					const int64_t v = in.int64_columns[slot][src_row];
+					const int64_t v = in.get_int64(slot, src_row);
+					int64_t *dst = out.int64_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.int64_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::INT128:
 				{
-					const yaap::core::NumericWideInt v = in.int128_columns[slot][src_row];
+					const yaap::core::NumericWideInt v = in.get_int128(slot, src_row);
+					yaap::core::NumericWideInt *dst = out.int128_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.int128_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::FLOAT32:
 				{
-					const float v = in.float32_columns[slot][src_row];
+					const float v = in.get_float32(slot, src_row);
+					float *dst = out.float32_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.float32_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::FLOAT64:
 				{
-					const double v = in.double_columns[slot][src_row];
+					const double v = in.get_double(slot, src_row);
+					double *dst = out.double_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.double_columns[slot][dst_base + k] = v;
+						dst[dst_base + k] = v;
 					break;
 				}
 				case yaap::core::PhysicalType::STRING:
 				{
-					const uint32_t len = in.string_columns[slot][src_row].len;
-					const char *ptr = (len > 0) ? in.get_string_ptr(slot, src_row) : nullptr;
-					const yaap::core::VecStringRef sref = out.store_string_bytes(ptr, len);
+					const yaap::core::VecStringRef src_ref = in.get_string_ref(slot, src_row);
+					const char *ptr = (src_ref.len > 0) ? in.get_string_ptr(slot, src_row) : nullptr;
+					const yaap::core::VecStringRef sref = out.store_column_string_bytes(slot, ptr, src_ref.len);
+					yaap::core::VecStringRef *dst = out.string_col(slot);
 					for (uint16_t k = 0; k < emit_n; ++k)
-						out.string_columns[slot][dst_base + k] = sref;
+						dst[dst_base + k] = sref;
 					break;
 				}
 				default:

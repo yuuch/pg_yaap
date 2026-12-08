@@ -24,7 +24,7 @@ struct ExprInputColumn {
 	yaap::ColumnBinding fallback_binding{};
 	bool                has_primary = false;
 	bool                has_fallback = false;
-	uint8_t             chunk_slot = 0;
+	uint16_t            chunk_slot = 0;
 	PhysicalType        storage_phys = PhysicalType::INVALID;
 	LogicalType         type = LogicalType::Invalid();
 };
@@ -35,12 +35,12 @@ struct MaterializedExprSlot {
 	LogicalType             type = LogicalType::Invalid();
 	PhysicalType            phys = PhysicalType::INT64;
 	int8_t                  scale = 0;
-	uint8_t                 slot = 0;
+	uint16_t                slot = 0;
 };
 
 /* Output metadata produced by `CompileExpr`. */
 struct ExprCompileResult {
-	uint8_t      slot = 0;
+	uint16_t     slot = 0;
 	PhysicalType phys = PhysicalType::INT64;
 	LogicalType  type = LogicalType::Invalid();
 	int8_t       numeric_scale = 0;
@@ -60,7 +60,7 @@ using RuntimeValueResolver = std::function<bool(const yaap::Expression &, Value 
 /* Compile `expr` into `program`, allocating output slots starting from `next_output_slot`. */
 bool CompileExpr(const yaap::Expression *expr,
 				 ExprProgram &program,
-				 uint8_t &next_output_slot,
+				 uint16_t &next_output_slot,
 				 const std::vector<ExprInputColumn> &inputs,
 				 const std::vector<MaterializedExprSlot> *cache,
 				 ExprCompileResult &out,

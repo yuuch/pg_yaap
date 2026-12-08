@@ -204,22 +204,19 @@ bool
 TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
 	                                const char *data,
 	                                uint32_t len,
-	                                VecStringRef *out_ref)
+	                                TdcStringRef *out_ref)
 {
 	Assert(tdc != nullptr && out_ref != nullptr);
 
-	VecStringRef ref{len, 0, 0};
 	if (len == 0 || data == nullptr)
 	{
-		*out_ref = ref;
+		*out_ref = TdcStringRef::MakeEmpty();
 		return true;
 	}
 
-	std::memcpy(&ref.prefix, data, len > 8 ? 8 : len);
-	if (len <= 8)
+	if (len <= TdcStringRef::kInlineLength)
 	{
-		ref.offset = kVecStringInlineOffset;
-		*out_ref = ref;
+		*out_ref = TdcStringRef::MakeInline(data, len);
 		return true;
 	}
 
@@ -239,8 +236,7 @@ TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
 
 	uint8_t *heap = TupleDataCollectionHeap(tdc);
 	std::memcpy(heap + heap_offset, data, len);
-	ref.offset = heap_offset;
-	*out_ref = ref;
+	*out_ref = TdcStringRef::MakeHeap(data, len, heap_offset);
 	return true;
 }
 
@@ -259,9 +255,9 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		if (col.kind != TdcColumnKind::STRING_REF)
 			continue;
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
-		if (chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx))
+		if (chunk.is_null(col.src_col_idx, row_idx))
 			continue;
-		required += HeapBytesNeededForStringLength(
+		required += TdcStringRefHeapBytes(
 			chunk.get_string_ref(col.src_col_idx, row_idx).len);
 	}
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
@@ -270,9 +266,9 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
-		if (chunk.is_null(static_cast<uint8_t>(agg.src_col_idx), row_idx))
+		if (chunk.is_null(agg.src_col_idx, row_idx))
 			continue;
-		required += HeapBytesNeededForStringLength(
+		required += TdcStringRefHeapBytes(
 			chunk.get_string_ref(agg.src_col_idx, row_idx).len);
 	}
 
@@ -296,13 +292,13 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		if (TupleDataLayoutColumnIsNull(layout, row_ptr, i))
 			continue;
 
-		VecStringRef ref;
+		TdcStringRef ref;
 		std::memcpy(&ref, row_ptr + col.offset, sizeof(ref));
-		const char *ptr = VecStringRefDataPtr(ref,
+		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
 			elog(ERROR, "pg_yaap: STRING_REF row-store copy missing heap backing");
-		required += HeapBytesNeededForStringLength(ref.len);
+		required += TdcStringRefHeapBytes(ref.len);
 	}
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
@@ -310,15 +306,15 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 
-		VecStringRef ref;
+		TdcStringRef ref;
 		std::memcpy(&ref, row_ptr + agg.offset, sizeof(ref));
-		if (ref.len == 0 && ref.offset == kTdcMinMaxStringEmptyOffset)
+		if (IsUninitializedTdcStringAgg(ref))
 			continue;
-		const char *ptr = VecStringRefDataPtr(ref,
+		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
 			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF row-store copy missing heap backing");
-		required += HeapBytesNeededForStringLength(ref.len);
+		required += TdcStringRefHeapBytes(ref.len);
 	}
 
 	return required > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(required);

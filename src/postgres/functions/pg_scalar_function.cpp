@@ -85,7 +85,7 @@ CanUseUnaryDictPeeling(const EvalCtx &ctx,
 	if (step.n_args != 1 || payload.provolatile != PROVOLATILE_IMMUTABLE)
 		return false;
 	const StepOperand &op = program.GetArg(step, 0);
-	return !arena.IsConstant(op.slot) && arena.HasDictionary(op.slot);
+	return !arena.IsConstant(op.slot) && arena.HasDictionary(op.slot) && op.slot != step.out.slot;
 }
 
 inline void
@@ -488,7 +488,7 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	if (CanUseUnaryDictPeeling(ctx, batch, *arena, step, program, payload_))
 	{
 		const StepOperand arg0 = program.GetArg(step, 0);
-		const uint8_t src_slot = arena->DictionarySourceSlot(arg0.slot);
+		const uint16_t src_slot = arena->DictionarySourceSlot(arg0.slot);
 		const uint16_t *sel = arena->DictionaryIndices(arg0.slot);
 		if (sel != nullptr && batch.physical_count <= 2048)
 		{

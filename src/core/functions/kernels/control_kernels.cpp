@@ -629,17 +629,11 @@ CopySingleOperandRowToOut(EvalBatchArena &arena,
 			break;
 		case PhysicalType::STRING:
 		{
+			arena.ShareStringBuffers(dst.slot, src.slot);
 			const EvalStringRef ref = s_const
 				? arena.ConstantString(src.slot)
-				: arena.EnsureStringSlot(src.slot)[row];
-			EvalStringRef out_ref{};
-			if (ref.len == 0)
-				out_ref = EvalStringRef{0, 0, 0};
-			else if (EvalStringIsInline(ref))
-				out_ref = ref;
-			else
-				out_ref = arena.StoreStringBytes(batch.GetStringPtr(ref), ref.len);
-			arena.EnsureStringSlot(dst.slot)[row] = out_ref;
+				: arena.ReadFlatTypedSlot<EvalStringRef>(src.slot, batch.physical_count)[row];
+			arena.EnsureStringSlot(dst.slot)[row] = ref;
 			break;
 		}
 		default:

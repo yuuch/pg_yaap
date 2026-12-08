@@ -105,7 +105,7 @@ PhysicalDummyScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 		return SourceResultType::FINISHED;
 
 	out.reset();
-	out.uint8_columns[0][0] = 1;
+	out.uint8_col(0)[0] = 1;
 	out.set_valid(0, 0);
 	out.count = 1;
 	return SourceResultType::HAVE_MORE_OUTPUT;

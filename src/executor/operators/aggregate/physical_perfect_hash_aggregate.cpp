@@ -38,11 +38,11 @@ CopyTdcRow(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: perfect hash TDC copy ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
@@ -319,7 +319,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 
 	auto fill_1col = [&](bool dense, const uint16_t *__restrict sel) {
 		const uint16_t s0 = local.layout->columns[0].src_col_idx;
-		const auto *vm0 = in.validity_masks.try_get(s0);
+		const auto *vm0 = in.try_validity(s0);
 		const bool has_null0 = check_nulls && vm0 != nullptr && vm0->has_any_null(in.count);
 		if (!has_null0)
 		{
@@ -350,8 +350,8 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	auto fill_2col = [&](bool dense, const uint16_t *__restrict sel) {
 		const uint16_t s0 = local.layout->columns[0].src_col_idx;
 		const uint16_t s1 = local.layout->columns[1].src_col_idx;
-		const auto *vm0 = in.validity_masks.try_get(s0);
-		const auto *vm1 = in.validity_masks.try_get(s1);
+		const auto *vm0 = in.try_validity(s0);
+		const auto *vm1 = in.try_validity(s1);
 		const bool has_null0 = check_nulls && vm0 != nullptr && vm0->has_any_null(in.count);
 		const bool has_null1 = check_nulls && vm1 != nullptr && vm1->has_any_null(in.count);
 		if (!has_null0 && !has_null1)
@@ -386,28 +386,28 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	};
 
 	if (dense_flat && local.layout->column_count == 1 && col0_uint8 &&
-		(c0 = in.uint8_columns.try_get(local.layout->columns[0].src_col_idx)) != nullptr)
+		(c0 = in.try_uint8_col(local.layout->columns[0].src_col_idx)) != nullptr)
 	{
 		fill_1col(true, nullptr);
 	}
 	else if (dense_flat && local.layout->column_count == 2 && col0_uint8 && col1_uint8 &&
-		(c0 = in.uint8_columns.try_get(local.layout->columns[0].src_col_idx)) != nullptr &&
-		(c1 = in.uint8_columns.try_get(local.layout->columns[1].src_col_idx)) != nullptr)
+		(c0 = in.try_uint8_col(local.layout->columns[0].src_col_idx)) != nullptr &&
+		(c1 = in.try_uint8_col(local.layout->columns[1].src_col_idx)) != nullptr)
 	{
 		fill_2col(true, nullptr);
 	}
 	else if (in.has_selection && keys_flat &&
 		local.layout->column_count == 1 && col0_uint8 &&
-		(c0 = in.uint8_columns.try_get(local.layout->columns[0].src_col_idx)) != nullptr)
+		(c0 = in.try_uint8_col(local.layout->columns[0].src_col_idx)) != nullptr)
 	{
-		fill_1col(false, in.sel.row_ids);
+		fill_1col(false, in.sel_rows());
 	}
 	else if (in.has_selection && keys_flat &&
 		local.layout->column_count == 2 && col0_uint8 && col1_uint8 &&
-		(c0 = in.uint8_columns.try_get(local.layout->columns[0].src_col_idx)) != nullptr &&
-		(c1 = in.uint8_columns.try_get(local.layout->columns[1].src_col_idx)) != nullptr)
+		(c0 = in.try_uint8_col(local.layout->columns[0].src_col_idx)) != nullptr &&
+		(c1 = in.try_uint8_col(local.layout->columns[1].src_col_idx)) != nullptr)
 	{
-		fill_2col(false, in.sel.row_ids);
+		fill_2col(false, in.sel_rows());
 	}
 	else if (!in.has_selection &&
 	         local.layout->column_count == 2 &&
@@ -415,32 +415,30 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	         local.layout->columns[1].kind == TdcColumnKind::INT32 &&
 	         in.has_int32_dictionary(local.layout->columns[0].src_col_idx) &&
 	         in.has_int32_dictionary(local.layout->columns[1].src_col_idx) &&
-	         in.int32_dict_size(local.layout->columns[0].src_col_idx) > 0 &&
-	         in.int32_dict_size(local.layout->columns[1].src_col_idx) > 0 &&
-	         in.int32_dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
-	         in.int32_dict_size(local.layout->columns[1].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
-	         !(in.dict[local.layout->columns[0].src_col_idx].source_slot != local.layout->columns[0].src_col_idx &&
-	           in.is_constant(in.dict[local.layout->columns[0].src_col_idx].source_slot)) &&
-	         !(in.dict[local.layout->columns[1].src_col_idx].source_slot != local.layout->columns[1].src_col_idx &&
-	           in.is_constant(in.dict[local.layout->columns[1].src_col_idx].source_slot)))
+	         in.dict_size(local.layout->columns[0].src_col_idx) > 0 &&
+	         in.dict_size(local.layout->columns[1].src_col_idx) > 0 &&
+	         in.dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
+	         in.dict_size(local.layout->columns[1].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
-		const uint8_t s0 = static_cast<uint8_t>(local.layout->columns[0].src_col_idx);
-		const uint8_t s1 = static_cast<uint8_t>(local.layout->columns[1].src_col_idx);
-		const VecDictionaryDesc &d0 = in.dict[s0];
-		const VecDictionaryDesc &d1 = in.dict[s1];
-		const int32_t *const vals0 = in.int32_columns[d0.source_slot];
-		const int32_t *const vals1 = in.int32_columns[d1.source_slot];
-		const uint16_t *__restrict i0 = in.dict_indices[s0];
-		const uint16_t *__restrict i1 = in.dict_indices[s1];
-		const auto *vm0 = check_nulls ? in.validity_masks.try_get(d0.source_slot) : nullptr;
-		const auto *vm1 = check_nulls ? in.validity_masks.try_get(d1.source_slot) : nullptr;
-		const bool has_null0 = (vm0 != nullptr && vm0->has_any_null(d0.dict_size));
-		const bool has_null1 = (vm1 != nullptr && vm1->has_any_null(d1.dict_size));
+		const uint16_t s0 = local.layout->columns[0].src_col_idx;
+		const uint16_t s1 = local.layout->columns[1].src_col_idx;
+		const ColumnVector &cv0 = in.col(s0);
+		const ColumnVector &cv1 = in.col(s1);
+		const uint16_t d0_size = cv0.dict_size();
+		const uint16_t d1_size = cv1.dict_size();
+		const int32_t *const vals0 = cv0.TryPayloadData<int32_t>();
+		const int32_t *const vals1 = cv1.TryPayloadData<int32_t>();
+		const uint16_t *__restrict i0 = cv0.dict_indices();
+		const uint16_t *__restrict i1 = cv1.dict_indices();
+		const auto *vm0 = check_nulls ? cv0.try_validity() : nullptr;
+		const auto *vm1 = check_nulls ? cv1.try_validity() : nullptr;
+		const bool has_null0 = (vm0 != nullptr && vm0->has_any_null(d0_size));
+		const bool has_null1 = (vm1 != nullptr && vm1->has_any_null(d1_size));
 		uint32_t d0_scaled[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint32_t d1_vals[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint8_t d0_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint8_t d1_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
-		for (uint16_t a = 0; a < d0.dict_size; ++a)
+		for (uint16_t a = 0; a < d0_size; ++a)
 		{
 			if (has_null0 && vm0->row_is_null(a))
 			{
@@ -455,7 +453,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				d0_scaled[a] = ok ? (static_cast<uint32_t>(v) * kPerfectHashRadix) : 0;
 			}
 		}
-		for (uint16_t b = 0; b < d1.dict_size; ++b)
+		for (uint16_t b = 0; b < d1_size; ++b)
 		{
 			if (has_null1 && vm1->row_is_null(b))
 			{
@@ -470,11 +468,11 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				d1_vals[b] = ok ? static_cast<uint32_t>(v) : 0;
 			}
 		}
-		if (d0.dict_size <= 32 && d1.dict_size <= 32)
+		if (d0_size <= 32 && d1_size <= 32)
 		{
 			uint32_t pair_cache[1024];
-			const uint16_t stride = d1.dict_size;
-			for (uint16_t a = 0; a < d0.dict_size; ++a)
+			const uint16_t stride = d1_size;
+			for (uint16_t a = 0; a < d0_size; ++a)
 				for (uint16_t b = 0; b < stride; ++b)
 					pair_cache[static_cast<uint32_t>(a) * stride + b] = TDC_INVALID_ROW_INDEX;
 			for (uint16_t r = 0; r < logical_n; ++r)
@@ -514,21 +512,20 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	         local.layout->column_count == 1 &&
 	         local.layout->columns[0].kind == TdcColumnKind::INT32 &&
 	         in.has_int32_dictionary(local.layout->columns[0].src_col_idx) &&
-	         in.int32_dict_size(local.layout->columns[0].src_col_idx) > 0 &&
-	         in.int32_dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE &&
-	         !(in.dict[local.layout->columns[0].src_col_idx].source_slot != local.layout->columns[0].src_col_idx &&
-	           in.is_constant(in.dict[local.layout->columns[0].src_col_idx].source_slot)))
+	         in.dict_size(local.layout->columns[0].src_col_idx) > 0 &&
+	         in.dict_size(local.layout->columns[0].src_col_idx) <= PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
-		const uint8_t s0 = static_cast<uint8_t>(local.layout->columns[0].src_col_idx);
-		const VecDictionaryDesc &d0 = in.dict[s0];
-		const int32_t *const vals0 = in.int32_columns[d0.source_slot];
-		const uint16_t *__restrict i0 = in.dict_indices[s0];
-		const auto *vm0 = check_nulls ? in.validity_masks.try_get(d0.source_slot) : nullptr;
-		const bool has_null0 = (vm0 != nullptr && vm0->has_any_null(d0.dict_size));
+		const uint16_t s0 = local.layout->columns[0].src_col_idx;
+		const ColumnVector &cv0 = in.col(s0);
+		const uint16_t d0_size = cv0.dict_size();
+		const int32_t *const vals0 = cv0.TryPayloadData<int32_t>();
+		const uint16_t *__restrict i0 = cv0.dict_indices();
+		const auto *vm0 = check_nulls ? cv0.try_validity() : nullptr;
+		const bool has_null0 = (vm0 != nullptr && vm0->has_any_null(d0_size));
 		uint32_t d0_keys[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint8_t d0_ok[PIPELINE_DEFAULT_CHUNK_SIZE];
 		uint32_t single_cache[PIPELINE_DEFAULT_CHUNK_SIZE];
-		for (uint16_t a = 0; a < d0.dict_size; ++a)
+		for (uint16_t a = 0; a < d0_size; ++a)
 		{
 			if (has_null0 && vm0->row_is_null(a))
 			{
@@ -609,7 +606,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	}
 
 	const uint32_t distinct = pg_atomic_read_u32(&tdc->row_count);
-	const uint16_t *const active_rows = in.has_selection ? in.sel.row_ids : nullptr;
+	const uint16_t *const active_rows = in.has_selection ? in.sel_rows() : nullptr;
 	if (distinct <= 64u)
 	{
 		UpdateAggregatesGatherDenseSmall(local.layout,

@@ -20,6 +20,7 @@ extern "C" {
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "types/decimal.hpp"
 #include "types/physical_type.hpp"
+#include "vector/string_view.hpp"
 
 #include <cstdint>
 
@@ -29,7 +30,7 @@ namespace pipeline {
 /*
  * Compile-time cap on per-operator column counts.
  */
-static constexpr uint16_t TUPLE_DATA_MAX_COLUMNS = 192;
+static constexpr uint16_t TUPLE_DATA_MAX_COLUMNS = 512;
 
 enum class TdcColumnKind : uint8_t {
 	UINT8      = 0,
@@ -176,7 +177,7 @@ struct TdcAggDistinctColDesc {
 	Oid           pg_type_oid;
 };
 
-static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
+static constexpr uint32_t kTdcMinMaxStringEmptyOffset = yaap::core::TdcStringRef::kUninitializedAggTag;
 
 /*
  * SUM_NUMERIC / AVG_NUMERIC state (32 bytes): an exact signed 192-bit sum of
@@ -477,7 +478,7 @@ TdcLayoutHasAnyString(const TupleDataLayout *layout)
 
 /*
  * Width helper — returns the in-row byte width for a column kind.
- * v1: INT32=4, INT64=8, DOUBLE=8, STRING_REF=sizeof(VecStringRef).
+ * v2: INT32=4, INT64=8, DOUBLE=8, STRING_REF=sizeof(TdcStringRef) (16B, 12B inline).
  */
 uint16_t TupleDataLayoutColumnWidth(TdcColumnKind kind);
 

@@ -141,7 +141,7 @@ uint32_t TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 bool TupleDataCollectionStoreStringBytes(TupleDataCollection *tdc,
 	                                     const char *data,
 	                                     uint32_t len,
-	                                     VecStringRef *out_ref);
+	                                     TdcStringRef *out_ref);
 
 uint32_t TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 	                                                      const PipelineChunk &chunk,

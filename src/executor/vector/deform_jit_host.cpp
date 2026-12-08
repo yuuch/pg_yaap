@@ -79,14 +79,12 @@ pg_yaap_jit_store_stringref_fallback(const char *ptr, void *dst)
 {
 	struct varlena *v = (struct varlena *) ptr;
 	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-	char *vptr = VARDATA_ANY(detoasted);
-	int len = VARSIZE_ANY_EXHDR(detoasted);
-	uint64_t pref = 0;
-	if (len > 0)
-		std::memcpy(&pref, vptr, len > 8 ? 8 : len);
-	reinterpret_cast<uint32_t *>(dst)[0] = static_cast<uint32_t>(len);
-	reinterpret_cast<uint32_t *>(dst)[1] = 0;
-	reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+	const char *vptr = VARDATA_ANY(detoasted);
+	const uint32_t len = static_cast<uint32_t>(VARSIZE_ANY_EXHDR(detoasted));
+	VecStringRef ref = (len <= VecStringRef::kInlineLength)
+		? VecStringRef::MakeInline(vptr, len)
+		: VecStringRef::MakeExternal(detoasted == v ? vptr : ptr, len);
+	std::memcpy(dst, &ref, sizeof(ref));
 	if (detoasted != v)
 		pfree(detoasted);
 }
@@ -126,12 +124,10 @@ pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
 	uint32_t len = static_cast<uint32_t>(strnlen(ptr, NAMEDATALEN));
 	if (chunk == nullptr)
 	{
-		uint64_t pref = 0;
-		if (len > 0)
-			std::memcpy(&pref, ptr, len > 8 ? 8 : len);
-		reinterpret_cast<uint32_t *>(dst)[0] = len;
-		reinterpret_cast<uint32_t *>(dst)[1] = 0;
-		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+		VecStringRef ref = (len <= VecStringRef::kInlineLength)
+			? VecStringRef::MakeInline(ptr, len)
+			: VecStringRef::MakeExternal(ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
 		return;
 	}
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -156,12 +152,10 @@ pg_yaap_jit_store_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint3
 		reinterpret_cast<DataChunk<DEFAULT_CHUNK_SIZE> *>(chunk_ptr);
 	if (chunk == nullptr)
 	{
-		uint64_t pref = 0;
-		if (len > 0)
-			std::memcpy(&pref, ptr, len > 8 ? 8 : len);
-		reinterpret_cast<uint32_t *>(dst)[0] = len;
-		reinterpret_cast<uint32_t *>(dst)[1] = 0;
-		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
+		VecStringRef ref = (len <= VecStringRef::kInlineLength)
+			? VecStringRef::MakeInline(ptr, len)
+			: VecStringRef::MakeExternal(ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
 		return;
 	}
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {

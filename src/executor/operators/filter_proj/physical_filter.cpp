@@ -44,9 +44,7 @@ PhysicalFilter::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState
 	/* Lazy SelectionVector emission: zero column copying when filtering! */
 	if (chunk.has_selection || selected_count < chunk.count)
 	{
-		std::memcpy(chunk.sel.row_ids, selected_rows, selected_count * sizeof(uint16_t));
-		chunk.sel.count = selected_count;
-		chunk.has_selection = true;
+		chunk.set_selection(selected_rows, selected_count);
 	}
 	return OperatorResultType::HAVE_MORE_OUTPUT;
 }

@@ -13,25 +13,27 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace yaap::core {
 
-using EvalStringRef = VecStringRef;
-static_assert(sizeof(EvalStringRef) == 16, "EvalStringRef must match VecStringRef 16-byte layout");
-inline constexpr uint32_t kEvalStringInlineOffset = kVecStringInlineOffset;
+using EvalStringRef = YaapStringView;
+static_assert(sizeof(EvalStringRef) == 16, "EvalStringRef must match YaapStringView 16-byte layout");
 
-inline bool
+inline constexpr bool
 EvalStringIsInline(const EvalStringRef &ref) noexcept
 {
-	return VecStringRefIsInline(ref);
+	return ref.is_inline();
 }
 
 inline const char *
-EvalStringDataPtr(const EvalStringRef &ref, const char *arena_base) noexcept
+EvalStringDataPtr(const EvalStringRef &ref, const char * /*unused_arena*/ = nullptr) noexcept
 {
-	return VecStringRefDataPtr(ref, arena_base);
+	return ref.data();
 }
+
+const char *EvalStringDataPtr(EvalStringRef &&, const char * = nullptr) = delete;
 
 inline constexpr uint16_t kExprMaxChunkSlots = kDataChunkMaxSlots;
 inline constexpr uint16_t kExprScratchSlotBase = kDataChunkMaxSlots;
@@ -71,7 +73,7 @@ struct MaskFrame : public CoreHostObject {
 	const uint16_t *parent_override = nullptr;
 	uint16_t parent_count = 0;
 	bool parent_partial = false;
-	uint8_t out_slot = 0;
+	uint16_t out_slot = 0;
 };
 
 struct MaskFramePool {
@@ -102,28 +104,19 @@ struct MaskFramePool {
 	}
 };
 
+/*
+ * Ephemeral expression scratch register file backed by self-contained
+ * ColumnVectors sharing the active DataChunk's VectorBufferPool.
+ *
+ * Eliminates the 10 typed pointer arrays + 64-bit dirty bitmasks of 1.0 and
+ * ensures any string or dictionary slab shared from a scratch slot into an
+ * output DataChunk column belongs to the same VectorBufferPool.
+ */
 struct ExprScratchBank {
 	static constexpr uint16_t kScratchSlotBase = kExprScratchSlotBase;
 	static constexpr uint16_t kScratchSlotCount = kExprScratchSlotCount;
 	static constexpr uint16_t kSlotCapacity = kDefaultChunkCapacity;
 
-	uint8_t *scratch_u8[kScratchSlotCount]{};
-	int16_t *scratch_i16[kScratchSlotCount]{};
-	int32_t *scratch_i32[kScratchSlotCount]{};
-	uint32_t *scratch_u32[kScratchSlotCount]{};
-	int64_t *scratch_i64[kScratchSlotCount]{};
-	NumericWideInt *scratch_i128[kScratchSlotCount]{};
-	float *scratch_f32[kScratchSlotCount]{};
-	double *scratch_f64[kScratchSlotCount]{};
-	EvalStringRef *scratch_str[kScratchSlotCount]{};
-	EvalValidityMask *scratch_validity[kScratchSlotCount]{};
-
-	uint64_t scratch_const_mask = 0;
-	uint64_t scratch_validity_dirty_mask = 0;
-	/* Scratch DECIMAL vectors that may hold a special NUMERIC value (bit set):
-	 * all of them until the kernel that writes one promises otherwise. */
-	uint64_t dec_special_mask = ~uint64_t{0};
-	VecConstantSlot scratch_const[kScratchSlotCount]{};
 	MaskFramePool mask_frame_pool;
 
 	const ChunkAllocatorOps *alloc_ops = nullptr;
@@ -141,67 +134,59 @@ struct ExprScratchBank {
 		alloc_ops = ops;
 		alloc_context = context;
 		owns_buffers = own_buffers;
-		dec_special_mask = ~uint64_t{0};
+	}
+
+	void BindChunkPool(VectorBufferPool *pool)
+	{
+		if (pool == nullptr)
+			return;
+		if (bound_pool_.get() != pool)
+		{
+			for (ColumnVector &c : cols_)
+				c.ReleaseAll();
+			bound_pool_ = VectorBufferPoolPtr::Retain(pool);
+			for (ColumnVector &c : cols_)
+				c.BindPool(pool);
+		}
+	}
+
+	inline ColumnVector *TryCol(uint16_t idx) noexcept
+	{
+		return idx < cols_.size() ? &cols_[idx] : nullptr;
+	}
+
+	inline const ColumnVector *TryCol(uint16_t idx) const noexcept
+	{
+		return idx < cols_.size() ? &cols_[idx] : nullptr;
+	}
+
+	inline ColumnVector &Col(uint16_t idx)
+	{
+		assert(idx < kScratchSlotCount);
+		if (__builtin_expect(idx >= cols_.size(), 0))
+		{
+			const size_t old_sz = cols_.size();
+			cols_.resize(static_cast<size_t>(idx) + 1u);
+			VectorBufferPool *pool = EnsurePool();
+			for (size_t i = old_sz; i <= idx; ++i)
+				cols_[i].BindPool(pool);
+		}
+		return cols_[idx];
 	}
 
 	void ResetEphemeralState() noexcept
 	{
-		scratch_const_mask = 0;
 		mask_frame_pool.depth = 0;
-		uint64_t dirty = scratch_validity_dirty_mask;
-		scratch_validity_dirty_mask = 0;
-		while (dirty != 0)
-		{
-			const unsigned idx = static_cast<unsigned>(__builtin_ctzll(dirty));
-			dirty &= (dirty - 1);
-			if (scratch_validity[idx] != nullptr)
-				scratch_validity[idx]->set_all_valid();
-		}
+		for (ColumnVector &c : cols_)
+			c.PrepareForReuse();
 	}
 
 	void Destroy() noexcept
 	{
-		if (owns_buffers && alloc_ops != nullptr)
-		{
-			auto free_arr = [&](auto *arr) {
-				for (uint16_t i = 0; i < kScratchSlotCount; ++i)
-				{
-					if (arr[i] != nullptr)
-					{
-						alloc_ops->free_ptr(alloc_context, arr[i]);
-						arr[i] = nullptr;
-					}
-				}
-			};
-			free_arr(scratch_u8);
-			free_arr(scratch_i16);
-			free_arr(scratch_i32);
-			free_arr(scratch_u32);
-			free_arr(scratch_i64);
-			free_arr(scratch_i128);
-			free_arr(scratch_f32);
-			free_arr(scratch_f64);
-			free_arr(scratch_str);
-			free_arr(scratch_validity);
-		}
-		else
-		{
-			std::memset(scratch_u8, 0, sizeof(scratch_u8));
-			std::memset(scratch_i16, 0, sizeof(scratch_i16));
-			std::memset(scratch_i32, 0, sizeof(scratch_i32));
-			std::memset(scratch_u32, 0, sizeof(scratch_u32));
-			std::memset(scratch_i64, 0, sizeof(scratch_i64));
-			std::memset(scratch_i128, 0, sizeof(scratch_i128));
-			std::memset(scratch_f32, 0, sizeof(scratch_f32));
-			std::memset(scratch_f64, 0, sizeof(scratch_f64));
-			std::memset(scratch_str, 0, sizeof(scratch_str));
-			std::memset(scratch_validity, 0, sizeof(scratch_validity));
-		}
-		scratch_const_mask = 0;
-		scratch_validity_dirty_mask = 0;
-		dec_special_mask = ~uint64_t{0};
-		for (auto &c : scratch_const)
-			c = VecConstantSlot{};
+		for (ColumnVector &c : cols_)
+			c.ReleaseAll();
+		cols_.clear();
+		bound_pool_.Reset();
 		mask_frame_pool.depth = 0;
 		mask_frame_pool.frames.clear();
 		alloc_ops = nullptr;
@@ -209,44 +194,77 @@ struct ExprScratchBank {
 		owns_buffers = true;
 	}
 
-	template <typename T>
-	T *AllocArray()
-	{
-		EnsureAllocator();
-		const size_t align =
-			std::max<size_t>(kVectorSimdAlignment, std::max<size_t>(alignof(T), alignof(void *)));
-		return static_cast<T *>(
-			alloc_ops->alloc_aligned(alloc_context, sizeof(T) * kSlotCapacity, align, true));
-	}
-
-	EvalValidityMask *AllocValidityMask()
-	{
-		EnsureAllocator();
-		const size_t align = std::max<size_t>(alignof(EvalValidityMask), alignof(void *));
-		void *raw = alloc_ops->alloc_aligned(alloc_context, sizeof(EvalValidityMask), align, false);
-		return new (raw) EvalValidityMask();
-	}
-
 private:
-	void EnsureAllocator() noexcept
+	VectorBufferPool *EnsurePool()
 	{
-		if (alloc_ops == nullptr)
+		if (!bound_pool_)
 		{
-			alloc_ops = GetDefaultChunkAllocatorOps();
-			if (alloc_context == nullptr)
-				alloc_context = alloc_ops->capture_context();
+			ChunkMemoryResource res = (alloc_ops != nullptr)
+				? ChunkMemoryResource{alloc_ops, alloc_context != nullptr ? alloc_context : alloc_ops->capture_context()}
+				: ChunkMemoryResource::Default();
+			bound_pool_ = VectorBufferPoolPtr::Create(res);
 		}
+		return bound_pool_.get();
 	}
+
+	VectorBufferPoolPtr bound_pool_;
+	CoreHostVector<ColumnVector> cols_;
 };
 
+/*
+ * EvalBatchArena 2.0 ("EvalFrame"): Unified uint16_t slot accessor over a
+ * DataChunk's dynamic ColumnVectors [0 .. kDataChunkMaxSlots) and an
+ * ExprScratchBank's ColumnVectors [kExprScratchSlotBase .. +kExprScratchSlotCount).
+ */
 class EvalBatchArena {
 public:
 	EvalBatchArena() noexcept = default;
 	explicit EvalBatchArena(DataChunk<kDefaultChunkCapacity> &chunk,
-							ExprScratchBank *scratch = nullptr) noexcept
+							ExprScratchBank *scratch = nullptr)
 		: chunk_(&chunk),
 		  scratch_(scratch)
 	{
+		if (scratch_ != nullptr)
+			scratch_->BindChunkPool(chunk.buffer_pool_ptr());
+	}
+
+	inline DataChunk<kDefaultChunkCapacity> &Chunk() noexcept { return *chunk_; }
+	inline const DataChunk<kDefaultChunkCapacity> &Chunk() const noexcept { return *chunk_; }
+
+	inline ColumnVector &Col(uint16_t slot)
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_->col(slot);
+		if (scratch_ == nullptr)
+		{
+			if (!fallback_scratch_)
+			{
+				fallback_scratch_ = std::make_unique<ExprScratchBank>();
+				fallback_scratch_->BindChunkPool(chunk_->buffer_pool_ptr());
+			}
+			scratch_ = fallback_scratch_.get();
+		}
+		return scratch_->Col(ScratchIdx(slot));
+	}
+
+	inline ColumnVector *TryCol(uint16_t slot) noexcept
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_->try_col(slot);
+		return scratch_ != nullptr ? scratch_->TryCol(ScratchIdx(slot)) : nullptr;
+	}
+
+	inline const ColumnVector *TryCol(uint16_t slot) const noexcept
+	{
+		if (slot < kDataChunkMaxSlots)
+			return chunk_->try_col(slot);
+		return scratch_ != nullptr ? scratch_->TryCol(ScratchIdx(slot)) : nullptr;
+	}
+
+	/* ---- String Storage & Zero-Copy Sharing ---- */
+	inline EvalStringRef StoreColumnStringBytes(uint16_t slot, const char *data, uint32_t len)
+	{
+		return Col(slot).StoreString(data, len);
 	}
 
 	inline EvalStringRef StoreStringBytes(const char *data, uint32_t len)
@@ -256,618 +274,271 @@ public:
 
 	inline const char *StringArenaData() const noexcept
 	{
-		return chunk_->string_arena.empty() ? nullptr : chunk_->string_arena.data();
+		return nullptr;
 	}
 
-	inline char *ReserveStringArena(uint32_t min_extra,
-									uint32_t &out_offset,
-									uint32_t &out_avail)
+	inline void ShareStringBuffers(uint16_t dst_slot, uint16_t src_slot)
 	{
-		const size_t cur = chunk_->string_arena.size();
-		out_offset = static_cast<uint32_t>(cur);
-		const size_t needed = cur + static_cast<size_t>(min_extra);
-		const size_t cur_cap = chunk_->string_arena.capacity();
-		const size_t target = (needed <= cur_cap)
-			? cur_cap
-			: std::max<size_t>(needed, cur_cap * 2 + 4096);
-		chunk_->string_arena.resize(target);
-		out_avail = static_cast<uint32_t>(chunk_->string_arena.size() - cur);
-		return chunk_->string_arena.data() + cur;
-	}
-
-	inline void TruncateStringArena(uint32_t used_size) noexcept
-	{
-		if (used_size <= chunk_->string_arena.size())
-			chunk_->string_arena.resize(used_size);
-	}
-
-	inline uint8_t *EnsureUInt8Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->uint8_columns,
-							   scratch_ != nullptr ? scratch_->scratch_u8 : nullptr);
-	}
-
-	inline int16_t *EnsureInt16Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->int16_columns,
-							   scratch_ != nullptr ? scratch_->scratch_i16 : nullptr);
-	}
-
-	inline int32_t *EnsureInt32Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->int32_columns,
-							   scratch_ != nullptr ? scratch_->scratch_i32 : nullptr);
-	}
-
-	inline uint32_t *EnsureUInt32Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->uint32_columns,
-							   scratch_ != nullptr ? scratch_->scratch_u32 : nullptr);
-	}
-
-	inline int64_t *EnsureInt64Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->int64_columns,
-							   scratch_ != nullptr ? scratch_->scratch_i64 : nullptr);
-	}
-
-	inline NumericWideInt *EnsureInt128Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->int128_columns,
-							   scratch_ != nullptr ? scratch_->scratch_i128 : nullptr);
-	}
-
-	inline float *EnsureFloat32Slot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->float32_columns,
-							   scratch_ != nullptr ? scratch_->scratch_f32 : nullptr);
-	}
-
-	inline double *EnsureDoubleSlot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->double_columns,
-							   scratch_ != nullptr ? scratch_->scratch_f64 : nullptr);
-	}
-
-	inline EvalStringRef *EnsureStringSlot(uint8_t slot)
-	{
-		return EnsureTypedSlot(slot, chunk_->string_columns,
-							   scratch_ != nullptr ? scratch_->scratch_str : nullptr);
-	}
-
-	inline EvalValidityMask *EnsureValiditySlot(uint8_t slot)
-	{
-		if (slot < kDataChunkMaxSlots)
-			return &chunk_->validity(slot);
-		assert(scratch_ != nullptr);
-		const uint16_t idx = ScratchIdx(slot);
-		if (scratch_->scratch_validity[idx] == nullptr)
-			scratch_->scratch_validity[idx] = scratch_->AllocValidityMask();
-		scratch_->scratch_validity_dirty_mask |= (uint64_t{1} << idx);
-		return scratch_->scratch_validity[idx];
-	}
-
-	inline const uint8_t *TryUInt8Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->uint8_columns,
-							scratch_ != nullptr ? scratch_->scratch_u8 : nullptr);
-	}
-
-	inline const int16_t *TryInt16Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->int16_columns,
-							scratch_ != nullptr ? scratch_->scratch_i16 : nullptr);
-	}
-
-	inline const int32_t *TryInt32Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->int32_columns,
-							scratch_ != nullptr ? scratch_->scratch_i32 : nullptr);
-	}
-
-	inline const uint32_t *TryUInt32Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->uint32_columns,
-							scratch_ != nullptr ? scratch_->scratch_u32 : nullptr);
-	}
-
-	inline const int64_t *TryInt64Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->int64_columns,
-							scratch_ != nullptr ? scratch_->scratch_i64 : nullptr);
-	}
-
-	inline const NumericWideInt *TryInt128Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->int128_columns,
-							scratch_ != nullptr ? scratch_->scratch_i128 : nullptr);
-	}
-
-	inline const float *TryFloat32Slot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->float32_columns,
-							scratch_ != nullptr ? scratch_->scratch_f32 : nullptr);
-	}
-
-	inline const double *TryDoubleSlot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->double_columns,
-							scratch_ != nullptr ? scratch_->scratch_f64 : nullptr);
-	}
-
-	inline const EvalStringRef *TryStringSlot(uint8_t slot) const noexcept
-	{
-		return TryTypedSlot(slot, chunk_->string_columns,
-							scratch_ != nullptr ? scratch_->scratch_str : nullptr);
-	}
-
-	inline const EvalValidityMask *TryValiditySlot(uint8_t slot) const noexcept
-	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_->validity_masks.try_get(slot);
-		if (scratch_ == nullptr)
-			return nullptr;
-		return scratch_->scratch_validity[ScratchIdx(slot)];
-	}
-
-	inline bool IsConstant(uint8_t slot) const noexcept
-	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_->is_constant(slot);
-		if (scratch_ == nullptr)
-			return false;
-		const uint16_t idx = ScratchIdx(slot);
-		return (scratch_->scratch_const_mask & (uint64_t{1} << idx)) != 0;
-	}
-
-	inline void ClearConstant(uint8_t slot)
-	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->clear_constant(slot);
+		if (dst_slot == src_slot)
 			return;
-		}
-		assert(scratch_ != nullptr);
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_->scratch_const_mask &= ~(uint64_t{1} << idx);
-		scratch_->scratch_const[idx] = VecConstantSlot{};
+		if (const ColumnVector *check = TryCol(src_slot); check == nullptr || check->string_bufs().Empty())
+			return;
+		ColumnVector &dst = Col(dst_slot);
+		const ColumnVector *src = TryCol(src_slot);
+		dst.ShareStringBuffersFrom(*src);
 	}
 
-	void MaterializeConstant(uint8_t slot)
+	/* ---- Writable Flat Slot Accessors (Copy-on-Write) ---- */
+	template <typename T>
+	inline T *EnsureWritableTypedSlot(uint16_t slot)
 	{
-		if (!IsConstant(slot))
-			return;
-		const uint16_t n = chunk_->count;
 		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->materialize_constant_slot(slot, n);
-			return;
-		}
-		assert(scratch_ != nullptr);
-		const uint16_t idx = ScratchIdx(slot);
-		const VecConstantSlot sc = scratch_->scratch_const[idx];
-		ClearConstant(slot);
-
-		if (sc.is_null)
-			EnsureValiditySlot(slot)->set_all_null(n);
-		else if (scratch_->scratch_validity[idx] != nullptr)
-			scratch_->scratch_validity[idx]->set_all_valid();
-
-		switch (CanonicalBankType(sc.kind))
-		{
-			case PhysicalType::INT8:    FillScratchConst(EnsureUInt8Slot(slot), sc.val.u8, n); break;
-			case PhysicalType::INT16:   FillScratchConst(EnsureInt16Slot(slot), sc.val.i16, n); break;
-			case PhysicalType::INT32:   FillScratchConst(EnsureInt32Slot(slot), sc.val.i32, n); break;
-			case PhysicalType::UINT32:  FillScratchConst(EnsureUInt32Slot(slot), sc.val.u32, n); break;
-			case PhysicalType::INT64:   FillScratchConst(EnsureInt64Slot(slot), sc.val.i64, n); break;
-			case PhysicalType::INT128:  FillScratchConst(EnsureInt128Slot(slot), sc.val.i128, n); break;
-			case PhysicalType::FLOAT32: FillScratchConst(EnsureFloat32Slot(slot), sc.val.f32, n); break;
-			case PhysicalType::FLOAT64: FillScratchConst(EnsureDoubleSlot(slot), sc.val.f64, n); break;
-			case PhysicalType::STRING:  FillScratchConst(EnsureStringSlot(slot), sc.val.str, n); break;
-			default:
-				break;
-		}
+			return chunk_->flat_col<T>(slot);
+		return Col(slot).EnsureWritableFlat<T>(chunk_->count, false);
 	}
 
-	inline bool ConstantIsNull(uint8_t slot) const noexcept
+	/* Read-only flat slot accessor avoiding CoW forks on shared FLAT inputs. */
+	template <typename T>
+	inline const T *ReadFlatTypedSlot(uint16_t slot, uint16_t logical_count)
+	{
+		return Col(slot).ReadFlat<T>(logical_count);
+	}
+
+	inline uint8_t *EnsureUInt8Slot(uint16_t slot) { return EnsureWritableTypedSlot<uint8_t>(slot); }
+	inline int16_t *EnsureInt16Slot(uint16_t slot) { return EnsureWritableTypedSlot<int16_t>(slot); }
+	inline int32_t *EnsureInt32Slot(uint16_t slot) { return EnsureWritableTypedSlot<int32_t>(slot); }
+	inline uint32_t *EnsureUInt32Slot(uint16_t slot) { return EnsureWritableTypedSlot<uint32_t>(slot); }
+	inline int64_t *EnsureInt64Slot(uint16_t slot) { return EnsureWritableTypedSlot<int64_t>(slot); }
+	inline NumericWideInt *EnsureInt128Slot(uint16_t slot) { return EnsureWritableTypedSlot<NumericWideInt>(slot); }
+	inline float *EnsureFloat32Slot(uint16_t slot) { return EnsureWritableTypedSlot<float>(slot); }
+	inline double *EnsureDoubleSlot(uint16_t slot) { return EnsureWritableTypedSlot<double>(slot); }
+	inline EvalStringRef *EnsureStringSlot(uint16_t slot) { return EnsureWritableTypedSlot<EvalStringRef>(slot); }
+
+	inline EvalValidityMask *EnsureValiditySlot(uint16_t slot)
+	{
+		return &Col(slot).EnsureWritableValidity(chunk_->count);
+	}
+
+	inline void ResetSlotAllValid(uint16_t slot) noexcept
+	{
+		if (ColumnVector *c = TryCol(slot))
+			c->ResetValidityAllValid();
+	}
+
+	/* ---- Read-Only Payload / Validity Accessors ---- */
+	template <typename T>
+	inline const T *TryPayloadTypedSlot(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr ? c->TryPayloadData<T>() : nullptr;
+	}
+
+	inline const uint8_t *TryUInt8Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<uint8_t>(slot); }
+	inline const int16_t *TryInt16Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<int16_t>(slot); }
+	inline const int32_t *TryInt32Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<int32_t>(slot); }
+	inline const uint32_t *TryUInt32Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<uint32_t>(slot); }
+	inline const int64_t *TryInt64Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<int64_t>(slot); }
+	inline const NumericWideInt *TryInt128Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<NumericWideInt>(slot); }
+	inline const float *TryFloat32Slot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<float>(slot); }
+	inline const double *TryDoubleSlot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<double>(slot); }
+	inline const EvalStringRef *TryStringSlot(uint16_t slot) const noexcept { return TryPayloadTypedSlot<EvalStringRef>(slot); }
+
+	inline const EvalValidityMask *TryValiditySlot(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr ? c->try_validity() : nullptr;
+	}
+
+	/* ---- Constant Encoding ---- */
+	inline bool IsConstant(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr && c->is_active() && c->is_constant();
+	}
+
+	inline void ClearConstant(uint16_t slot)
+	{
+		ColumnVector *c = TryCol(slot);
+		if (c != nullptr && c->is_constant())
+			c->InitializeFlat(c->ptype(), false);
+	}
+
+	inline void MaterializeConstant(uint16_t slot)
+	{
+		ColumnVector *c = TryCol(slot);
+		if (c != nullptr && c->is_constant())
+			c->Flatten(chunk_->count);
+	}
+
+	inline bool ConstantIsNull(uint16_t slot) const noexcept
 	{
 		return ConstSlotRef(slot).is_null;
 	}
 
-	inline PhysicalType ConstantBankType(uint8_t slot) const noexcept
+	inline PhysicalType ConstantBankType(uint16_t slot) const noexcept
 	{
 		return CanonicalBankType(ConstSlotRef(slot).kind);
 	}
 
-	inline uint8_t ConstantUInt8(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.u8; }
-	inline int16_t ConstantInt16(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.i16; }
-	inline int32_t ConstantInt32(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.i32; }
-	inline uint32_t ConstantUInt32(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.u32; }
-	inline int64_t ConstantInt64(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.i64; }
-	inline NumericWideInt ConstantInt128(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.i128; }
-	inline float ConstantFloat32(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.f32; }
-	inline double ConstantDouble(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.f64; }
-	inline EvalStringRef ConstantString(uint8_t slot) const noexcept { return ConstSlotRef(slot).val.str; }
+	inline uint8_t ConstantUInt8(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.u8; }
+	inline int16_t ConstantInt16(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.i16; }
+	inline int32_t ConstantInt32(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.i32; }
+	inline uint32_t ConstantUInt32(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.u32; }
+	inline int64_t ConstantInt64(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.i64; }
+	inline NumericWideInt ConstantInt128(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.i128; }
+	inline float ConstantFloat32(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.f32; }
+	inline double ConstantDouble(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.f64; }
+	inline EvalStringRef ConstantString(uint16_t slot) const noexcept { return ConstSlotRef(slot).val.str; }
 
-	inline void SetNullConstant(uint8_t slot, PhysicalType bank_type)
+	inline void SetNullConstant(uint16_t slot, PhysicalType bank_type)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_null_constant(slot, bank_type);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = CanonicalBankType(bank_type);
-		cs.is_null = true;
-		SetScratchConst(slot, cs);
+		Col(slot).SetNullConstant(bank_type);
 	}
 
-	inline void SetUInt8Constant(uint8_t slot, uint8_t val, bool is_null)
+	inline void SetUInt8Constant(uint16_t slot, uint8_t val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_uint8_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::INT8;
-		cs.is_null = is_null;
-		cs.val.u8 = is_null ? 0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetUInt8Constant(val, is_null);
 	}
 
-	inline void SetInt16Constant(uint8_t slot, int16_t val, bool is_null)
+	inline void SetInt16Constant(uint16_t slot, int16_t val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_int16_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::INT16;
-		cs.is_null = is_null;
-		cs.val.i16 = is_null ? 0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetInt16Constant(val, is_null);
 	}
 
-	inline void SetInt32Constant(uint8_t slot, int32_t val, bool is_null)
+	inline void SetInt32Constant(uint16_t slot, int32_t val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_int32_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::INT32;
-		cs.is_null = is_null;
-		cs.val.i32 = is_null ? 0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetInt32Constant(val, is_null);
 	}
 
-	inline void SetUInt32Constant(uint8_t slot, uint32_t val, bool is_null)
+	inline void SetUInt32Constant(uint16_t slot, uint32_t val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_uint32_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::UINT32;
-		cs.is_null = is_null;
-		cs.val.u32 = is_null ? 0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetUInt32Constant(val, is_null);
 	}
 
-	inline void SetInt64Constant(uint8_t slot, int64_t val, bool is_null)
+	inline void SetInt64Constant(uint16_t slot, int64_t val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_int64_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::INT64;
-		cs.is_null = is_null;
-		cs.val.i64 = is_null ? 0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetInt64Constant(val, is_null);
 	}
 
-	inline void SetInt128Constant(uint8_t slot, NumericWideInt val, bool is_null)
+	inline void SetInt128Constant(uint16_t slot, NumericWideInt val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_int128_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::INT128;
-		cs.is_null = is_null;
-		cs.val.i128 = is_null ? WideIntFromInt64(0) : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetInt128Constant(val, is_null);
 	}
 
-	inline void SetFloat32Constant(uint8_t slot, float val, bool is_null)
+	inline void SetFloat32Constant(uint16_t slot, float val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_float32_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::FLOAT32;
-		cs.is_null = is_null;
-		cs.val.f32 = is_null ? 0.0f : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetFloat32Constant(val, is_null);
 	}
 
-	inline void SetDoubleConstant(uint8_t slot, double val, bool is_null)
+	inline void SetDoubleConstant(uint16_t slot, double val, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_double_constant(slot, val, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::FLOAT64;
-		cs.is_null = is_null;
-		cs.val.f64 = is_null ? 0.0 : val;
-		SetScratchConst(slot, cs);
+		Col(slot).SetDoubleConstant(val, is_null);
 	}
 
-	inline void SetStringConstant(uint8_t slot, const char *ptr, uint32_t len, bool is_null)
+	inline void SetStringConstant(uint16_t slot, const char *ptr, uint32_t len, bool is_null)
 	{
-		if (slot < kDataChunkMaxSlots)
-		{
-			chunk_->set_string_constant(slot, ptr, len, is_null);
-			return;
-		}
-		VecConstantSlot cs{};
-		cs.kind = PhysicalType::STRING;
-		cs.is_null = is_null;
-		cs.val.str = is_null ? VecStringRef{0, 0, 0} : StoreStringBytes(ptr, len);
-		SetScratchConst(slot, cs);
+		Col(slot).SetStringConstant(ptr, len, is_null);
 	}
 
-	inline void CopyConstantSlot(uint8_t dst_slot, uint8_t src_slot)
+	inline void CopyConstantSlot(uint16_t dst_slot, uint16_t src_slot)
 	{
 		if (dst_slot == src_slot)
 			return;
-		if (dst_slot < kDataChunkMaxSlots && src_slot < kDataChunkMaxSlots)
+		ColumnVector &dst = Col(dst_slot);
+		const ColumnVector *src = TryCol(src_slot);
+		assert(src != nullptr && src->is_constant());
+		dst.Reference(*src);
+	}
+
+	/* ---- DECIMAL Special Value Tracking ---- */
+	inline bool DecimalMayHaveSpecial(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c == nullptr || c->dec_may_have_special();
+	}
+
+	inline void SetDecimalMayHaveSpecial(uint16_t slot, bool may) noexcept
+	{
+		Col(slot).set_dec_may_have_special(may);
+	}
+
+	/* ---- Dictionary Encoding & Peeling ---- */
+	inline bool HasDictionary(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr && c->is_active() && c->is_dictionary();
+	}
+
+	inline uint16_t DictionarySourceSlot(uint16_t slot) const noexcept
+	{
+		return slot;
+	}
+
+	inline uint16_t DictionarySize(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr ? c->dict_size() : 0;
+	}
+
+	inline const uint16_t *DictionaryIndices(uint16_t slot) const noexcept
+	{
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr ? c->dict_indices() : nullptr;
+	}
+
+	inline bool SameDictionarySelection(uint16_t lhs_slot, uint16_t rhs_slot) const noexcept
+	{
+		const ColumnVector *l = TryCol(lhs_slot);
+		const ColumnVector *r = TryCol(rhs_slot);
+		if (l == nullptr || r == nullptr || !l->is_dictionary() || !r->is_dictionary())
+			return false;
+		return l->sel_buf() &&
+			   l->sel_buf().header() == r->sel_buf().header() &&
+			   l->dict_size() > 0 &&
+			   l->dict_size() == r->dict_size();
+	}
+
+	inline void MaterializeDictionary(uint16_t slot)
+	{
+		if (ColumnVector *c = TryCol(slot))
 		{
-			chunk_->copy_constant_slot(dst_slot, src_slot);
-			return;
+			if (c->is_dictionary())
+				c->Flatten(chunk_->count);
 		}
-		const VecConstantSlot &sc = ConstSlotRef(src_slot);
-		if (dst_slot < kDataChunkMaxSlots)
-		{
-			chunk_->clear_dictionary(dst_slot);
-			chunk_->constants[dst_slot] = sc;
-			chunk_->set_constant_bit(dst_slot);
-			SetDecimalMayHaveSpecial(dst_slot, DecimalMayHaveSpecial(src_slot));
-			return;
-		}
-		SetScratchConst(dst_slot, sc);
-		SetDecimalMayHaveSpecial(dst_slot, DecimalMayHaveSpecial(src_slot));
 	}
 
-	/*
-	 * Per-vector property "this DECIMAL vector may hold a special NUMERIC value".
-	 * False is a promise by the producer of the vector that it holds none; true
-	 * (also the state of a freshly reset vector) means "unknown or some".  It is
-	 * consulted only once the query has produced a special value
-	 * (EvalCtx::decimal_special_seen), so both accessors are plain inline code:
-	 * the hot DECIMAL kernels call them once per batch.
-	 */
-	inline bool DecimalMayHaveSpecial(uint8_t slot) const noexcept
-	{
-		if (slot >= kExprScratchSlotBase)
-		{
-			return scratch_ == nullptr ||
-				   ((scratch_->dec_special_mask >> (slot - kExprScratchSlotBase)) & uint64_t{1}) != 0;
-		}
-		return chunk_->has_dec_special_bit(slot);
-	}
-
-	inline void SetDecimalMayHaveSpecial(uint8_t slot, bool may) noexcept
-	{
-		if (slot >= kExprScratchSlotBase)
-		{
-			if (scratch_ == nullptr)
-				return;
-			const uint64_t bit = uint64_t{1} << static_cast<unsigned>(slot - kExprScratchSlotBase);
-			scratch_->dec_special_mask =
-				may ? (scratch_->dec_special_mask | bit) : (scratch_->dec_special_mask & ~bit);
-			return;
-		}
-		if (may)
-			chunk_->set_dec_may_have_special(slot);
-		else
-			chunk_->clear_dec_special_bit(slot);
-	}
-
-	inline bool HasDictionary(uint8_t slot) const noexcept
-	{
-		return slot < kDataChunkMaxSlots && chunk_->has_dictionary(slot);
-	}
-
-	inline uint8_t DictionarySourceSlot(uint8_t slot) const noexcept
-	{
-		return slot < kDataChunkMaxSlots ? chunk_->dictionary_source_slot(slot) : slot;
-	}
-
-	inline const uint16_t *DictionaryIndices(uint8_t slot) const noexcept
-	{
-		return slot < kDataChunkMaxSlots ? chunk_->dictionary_indices(slot) : nullptr;
-	}
-
-	inline void MaterializeDictionary(uint8_t slot)
-	{
-		if (slot < kDataChunkMaxSlots)
-			chunk_->materialize_dictionary_slot(slot, chunk_->count);
-	}
-
-	void SetDictionary(uint8_t slot,
+	void SetDictionary(uint16_t slot,
 					   PhysicalType bank_type,
-					   uint8_t source_slot,
+					   uint16_t source_slot,
 					   const uint16_t *indices,
-					   uint16_t logical_count)
+					   uint16_t logical_count,
+					   uint16_t dict_size_in = 0)
 	{
-		if (slot < kDataChunkMaxSlots && source_slot < kDataChunkMaxSlots)
+		(void)Col(slot);
+		(void)Col(source_slot);
+		ColumnVector &src = Col(source_slot);
+		if (!src.is_active())
+			src.InitializeFlat(bank_type, false);
+		if (slot == source_slot)
 		{
-			chunk_->set_dictionary(slot, bank_type, source_slot, indices, logical_count);
-			return;
+			ColumnVector snapshot(src);
+			src.Slice(snapshot, indices, logical_count, dict_size_in);
 		}
-
-		/* Scatter into flat storage when either side is in scratch slots. */
-		ClearConstant(slot);
-		SetDecimalMayHaveSpecial(slot, DecimalMayHaveSpecial(source_slot));
-		const EvalValidityMask *src_vm = TryValiditySlot(source_slot);
-		const bool has_src_nulls = (src_vm != nullptr && !src_vm->all_valid);
-		if (!has_src_nulls)
+		else
 		{
-			EvalValidityMask *dst_vm = (slot < kDataChunkMaxSlots)
-				? chunk_->validity_masks.try_get(slot)
-				: (scratch_ != nullptr ? scratch_->scratch_validity[ScratchIdx(slot)] : nullptr);
-			if (dst_vm != nullptr)
-				dst_vm->set_all_valid();
-		}
-		EvalValidityMask tmp_vm;
-		switch (CanonicalBankType(bank_type))
-		{
-			case PhysicalType::INT8:
-				ScatterDictBank(EnsureUInt8Slot(source_slot), EnsureUInt8Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::INT16:
-				ScatterDictBank(EnsureInt16Slot(source_slot), EnsureInt16Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::INT32:
-				ScatterDictBank(EnsureInt32Slot(source_slot), EnsureInt32Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::UINT32:
-				ScatterDictBank(EnsureUInt32Slot(source_slot), EnsureUInt32Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::INT64:
-				ScatterDictBank(EnsureInt64Slot(source_slot), EnsureInt64Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::INT128:
-				ScatterDictBank(EnsureInt128Slot(source_slot), EnsureInt128Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::FLOAT32:
-				ScatterDictBank(EnsureFloat32Slot(source_slot), EnsureFloat32Slot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::FLOAT64:
-				ScatterDictBank(EnsureDoubleSlot(source_slot), EnsureDoubleSlot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			case PhysicalType::STRING:
-				ScatterDictBank(EnsureStringSlot(source_slot), EnsureStringSlot(slot),
-					indices, logical_count, has_src_nulls, src_vm, tmp_vm);
-				break;
-			default:
-				ThrowCoreEvalError(CoreErrorCode::INTERNAL,
-								   "unsupported bank_type in SetDictionary");
-		}
-		if (has_src_nulls)
-		{
-			if (!tmp_vm.all_valid)
-			{
-				EnsureValiditySlot(slot)->copy_from(tmp_vm, logical_count);
-			}
-			else
-			{
-				EvalValidityMask *dst_vm = (slot < kDataChunkMaxSlots)
-					? chunk_->validity_masks.try_get(slot)
-					: (scratch_ != nullptr ? scratch_->scratch_validity[ScratchIdx(slot)] : nullptr);
-				if (dst_vm != nullptr)
-					dst_vm->set_all_valid();
-			}
+			Col(slot).Slice(src, indices, logical_count, dict_size_in);
 		}
 	}
 
 private:
-	template <typename T>
-	inline T *EnsureTypedSlot(uint8_t slot,
-							  DataChunkColumnBank<T, kDefaultChunkCapacity> &chunk_bank,
-							  T **scratch_arr)
+	inline const VecConstantSlot &ConstSlotRef(uint16_t slot) const noexcept
 	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_bank[slot];
-		assert(scratch_ != nullptr && scratch_arr != nullptr);
-		const uint16_t idx = ScratchIdx(slot);
-		if (scratch_arr[idx] == nullptr)
-			scratch_arr[idx] = scratch_->AllocArray<T>();
-		return scratch_arr[idx];
+		static const VecConstantSlot kEmpty{};
+		const ColumnVector *c = TryCol(slot);
+		return c != nullptr ? c->constant_slot() : kEmpty;
 	}
 
-	template <typename T>
-	inline const T *TryTypedSlot(uint8_t slot,
-								   const DataChunkColumnBank<T, kDefaultChunkCapacity> &chunk_bank,
-								   T *const *scratch_arr) const noexcept
-	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_bank.try_get(slot);
-		if (scratch_ == nullptr || scratch_arr == nullptr)
-			return nullptr;
-		return scratch_arr[ScratchIdx(slot)];
-	}
-
-	inline const VecConstantSlot &ConstSlotRef(uint8_t slot) const noexcept
-	{
-		if (slot < kDataChunkMaxSlots)
-			return chunk_->constants[slot];
-		assert(scratch_ != nullptr);
-		return scratch_->scratch_const[ScratchIdx(slot)];
-	}
-
-	inline void SetScratchConst(uint8_t slot, const VecConstantSlot &cs) noexcept
-	{
-		assert(scratch_ != nullptr);
-		const uint16_t idx = ScratchIdx(slot);
-		scratch_->scratch_const_mask |= (uint64_t{1} << idx);
-		scratch_->scratch_const[idx] = cs;
-		const PhysicalType kind = CanonicalBankType(cs.kind);
-		const bool may = !cs.is_null &&
-						 ((kind == PhysicalType::INT64 &&
-						   IsDecimalSpecial(cs.val.i64)) ||
-						  (kind == PhysicalType::INT128 &&
-						   IsDecimalSpecial(cs.val.i128)));
-		SetDecimalMayHaveSpecial(slot, may);
-	}
-
-	template <typename T>
-	static void FillScratchConst(T *dst, T val, uint16_t n) noexcept
-	{
-		for (uint16_t r = 0; r < n; ++r)
-			dst[r] = val;
-	}
-
-	template <typename T>
-	static void ScatterDictBank(const T *src,
-								T *dst,
-								const uint16_t *indices,
-								uint16_t logical_count,
-								bool has_src_nulls,
-								const EvalValidityMask *src_vm,
-								EvalValidityMask &tmp_vm) noexcept
-	{
-		for (uint16_t r = 0; r < logical_count; ++r)
-		{
-			const uint16_t src_r = indices[r];
-			if (has_src_nulls && src_vm->row_is_null(src_r))
-				tmp_vm.set_null(r);
-			else
-				dst[r] = src[src_r];
-		}
-	}
-
-	static inline uint16_t ScratchIdx(uint8_t slot) noexcept
+	static inline uint16_t ScratchIdx(uint16_t slot) noexcept
 	{
 		assert(slot >= kExprScratchSlotBase);
 		const uint16_t idx = static_cast<uint16_t>(slot - kExprScratchSlotBase);
@@ -877,6 +548,7 @@ private:
 
 	DataChunk<kDefaultChunkCapacity> *chunk_ = nullptr;
 	ExprScratchBank *scratch_ = nullptr;
+	std::unique_ptr<ExprScratchBank> fallback_scratch_;
 };
 
 struct EvalCtx {
@@ -959,8 +631,10 @@ struct EvalBatch {
 
 	inline const char *GetStringPtr(const EvalStringRef &ref) const noexcept
 	{
-		return EvalStringDataPtr(ref, arena != nullptr ? arena->StringArenaData() : nullptr);
+		return ref.data();
 	}
+
+	const char *GetStringPtr(EvalStringRef &&) const = delete;
 };
 
 }  // namespace yaap::core

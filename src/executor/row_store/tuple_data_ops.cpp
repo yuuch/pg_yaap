@@ -24,24 +24,23 @@ WriteChunkFromSignedInt64(PipelineChunk &chunk,
                            yaap::core::PhysicalType phys,
                            int64_t val)
 {
-	const uint8_t s = static_cast<uint8_t>(slot);
 	switch (yaap::core::CanonicalBankType(phys))
 	{
 		case yaap::core::PhysicalType::INT8:
-			chunk.uint8_columns[s][row_idx] = static_cast<uint8_t>(val);
+			chunk.uint8_col(slot)[row_idx] = static_cast<uint8_t>(val);
 			break;
 		case yaap::core::PhysicalType::INT16:
-			chunk.int16_columns[s][row_idx] = static_cast<int16_t>(val);
+			chunk.int16_col(slot)[row_idx] = static_cast<int16_t>(val);
 			break;
 		case yaap::core::PhysicalType::INT32:
-			chunk.int32_columns[s][row_idx] = static_cast<int32_t>(val);
+			chunk.int32_col(slot)[row_idx] = static_cast<int32_t>(val);
 			break;
 		case yaap::core::PhysicalType::UINT32:
-			chunk.uint32_columns[s][row_idx] = static_cast<uint32_t>(val);
+			chunk.uint32_col(slot)[row_idx] = static_cast<uint32_t>(val);
 			break;
 		case yaap::core::PhysicalType::INT64:
 		default:
-			chunk.int64_columns[s][row_idx] = val;
+			chunk.int64_col(slot)[row_idx] = val;
 			break;
 	}
 }
@@ -65,14 +64,14 @@ GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
 		chunk.set_null(out_col, row_idx);
 		switch (bank)
 		{
-			case yaap::core::PhysicalType::INT8:    chunk.uint8_columns[out_col][row_idx] = 0; break;
-			case yaap::core::PhysicalType::INT16:   chunk.int16_columns[out_col][row_idx] = 0; break;
-			case yaap::core::PhysicalType::INT32:   chunk.int32_columns[out_col][row_idx] = 0; break;
-			case yaap::core::PhysicalType::UINT32:  chunk.uint32_columns[out_col][row_idx] = 0; break;
-			case yaap::core::PhysicalType::INT64:   chunk.int64_columns[out_col][row_idx] = 0; break;
-			case yaap::core::PhysicalType::INT128:  chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0); break;
-			case yaap::core::PhysicalType::FLOAT32: chunk.float32_columns[out_col][row_idx] = 0.0f; break;
-			case yaap::core::PhysicalType::FLOAT64: chunk.double_columns[out_col][row_idx] = 0.0; break;
+			case yaap::core::PhysicalType::INT8:    chunk.uint8_col(out_col)[row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT16:   chunk.int16_col(out_col)[row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT32:   chunk.int32_col(out_col)[row_idx] = 0; break;
+			case yaap::core::PhysicalType::UINT32:  chunk.uint32_col(out_col)[row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT64:   chunk.int64_col(out_col)[row_idx] = 0; break;
+			case yaap::core::PhysicalType::INT128:  chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0); break;
+			case yaap::core::PhysicalType::FLOAT32: chunk.float32_col(out_col)[row_idx] = 0.0f; break;
+			case yaap::core::PhysicalType::FLOAT64: chunk.double_col(out_col)[row_idx] = 0.0; break;
 			default: break;
 		}
 		return;
@@ -81,28 +80,28 @@ GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
 	switch (bank)
 	{
 		case yaap::core::PhysicalType::INT8:
-			std::memcpy(&chunk.uint8_columns[out_col][row_idx], out_buf, sizeof(uint8_t));
+			std::memcpy(&chunk.uint8_col(out_col)[row_idx], out_buf, sizeof(uint8_t));
 			break;
 		case yaap::core::PhysicalType::INT16:
-			std::memcpy(&chunk.int16_columns[out_col][row_idx], out_buf, sizeof(int16_t));
+			std::memcpy(&chunk.int16_col(out_col)[row_idx], out_buf, sizeof(int16_t));
 			break;
 		case yaap::core::PhysicalType::INT32:
-			std::memcpy(&chunk.int32_columns[out_col][row_idx], out_buf, sizeof(int32_t));
+			std::memcpy(&chunk.int32_col(out_col)[row_idx], out_buf, sizeof(int32_t));
 			break;
 		case yaap::core::PhysicalType::UINT32:
-			std::memcpy(&chunk.uint32_columns[out_col][row_idx], out_buf, sizeof(uint32_t));
+			std::memcpy(&chunk.uint32_col(out_col)[row_idx], out_buf, sizeof(uint32_t));
 			break;
 		case yaap::core::PhysicalType::INT64:
-			std::memcpy(&chunk.int64_columns[out_col][row_idx], out_buf, sizeof(int64_t));
+			std::memcpy(&chunk.int64_col(out_col)[row_idx], out_buf, sizeof(int64_t));
 			break;
 		case yaap::core::PhysicalType::INT128:
-			std::memcpy(&chunk.int128_columns[out_col][row_idx], out_buf, sizeof(NumericWideInt));
+			std::memcpy(&chunk.int128_col(out_col)[row_idx], out_buf, sizeof(NumericWideInt));
 			break;
 		case yaap::core::PhysicalType::FLOAT32:
-			std::memcpy(&chunk.float32_columns[out_col][row_idx], out_buf, sizeof(float));
+			std::memcpy(&chunk.float32_col(out_col)[row_idx], out_buf, sizeof(float));
 			break;
 		case yaap::core::PhysicalType::FLOAT64:
-			std::memcpy(&chunk.double_columns[out_col][row_idx], out_buf, sizeof(double));
+			std::memcpy(&chunk.double_col(out_col)[row_idx], out_buf, sizeof(double));
 			break;
 		default:
 			elog(ERROR, "pg_yaap: unsupported generic aggregate output bank %u",
@@ -121,7 +120,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &col = layout->columns[i];
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
-		if (layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx))
+		if (layout->validity_width > 0 && chunk.is_null(col.src_col_idx, row_idx))
 		{
 			std::memset(row_ptr + col.offset, 0, col.width);
 			continue;
@@ -181,17 +180,15 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 			{
 				const VecStringRef src = chunk.get_string_ref(col.src_col_idx, row_idx);
 				const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
-				VecStringRef dst;
+				TdcStringRef dst{};
 				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
 					elog(ERROR,
-						"pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u offset=%u inline=%d arena=%zu heap_used=%u heap_capacity=%u)",
+						"pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u inline=%d heap_used=%u heap_capacity=%u)",
 						static_cast<unsigned>(col.src_col_idx),
 						static_cast<unsigned>(row_idx),
 						src.len,
-						src.offset,
 						VecStringRefIsInline(src) ? 1 : 0,
-						chunk.string_arena.size(),
 						tdc != nullptr ? pg_atomic_read_u32(&tdc->heap_used) : 0,
 						tdc != nullptr ? tdc->heap_capacity : 0);
 				std::memcpy(row_ptr + col.offset, &dst, sizeof(dst));
@@ -204,7 +201,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 		auto *bitmap = row_ptr + TupleDataLayoutValidityOffset(layout);
 		std::memset(bitmap, 0, layout->validity_width);
 		for (uint16_t i = 0; i < layout->column_count; ++i)
-			if (chunk.is_null(static_cast<uint8_t>(layout->columns[i].src_col_idx), row_idx))
+			if (chunk.is_null(layout->columns[i].src_col_idx, row_idx))
 				bitmap[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
 	}
 }
@@ -291,7 +288,7 @@ Scatter(const TupleDataLayout *layout,
 		{
 			const VecStringRef src = chunk.get_string_ref(agg_chunk_base + a, row_idx);
 			const char *ptr = chunk.get_string_ptr(agg_chunk_base + a, row_idx);
-			VecStringRef dst{};
+			TdcStringRef dst{};
 			if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 				!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
 				elog(ERROR, "pg_yaap: MIN/MAX STRING_REF scatter failed");
@@ -334,15 +331,15 @@ GatherImpl(const TupleDataLayout *layout,
 			chunk.set_null(dst_col, row_idx);
 			switch (col.kind)
 			{
-				case TdcColumnKind::UINT8:      chunk.uint8_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT16:      chunk.int16_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT32:      chunk.int32_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::UINT32:     chunk.uint32_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT64:      chunk.int64_columns[dst_col][row_idx] = 0; break;
-				case TdcColumnKind::INT128:     chunk.int128_columns[dst_col][row_idx] = WideIntFromInt64(0); break;
-				case TdcColumnKind::FLOAT32:    chunk.float32_columns[dst_col][row_idx] = 0.0f; break;
-				case TdcColumnKind::FLOAT64:    chunk.double_columns[dst_col][row_idx] = 0.0; break;
-				case TdcColumnKind::STRING_REF: chunk.string_columns[dst_col][row_idx] = VecStringRef{0, 0, 0}; break;
+				case TdcColumnKind::UINT8:      chunk.uint8_col(dst_col)[row_idx] = 0; break;
+				case TdcColumnKind::INT16:      chunk.int16_col(dst_col)[row_idx] = 0; break;
+				case TdcColumnKind::INT32:      chunk.int32_col(dst_col)[row_idx] = 0; break;
+				case TdcColumnKind::UINT32:     chunk.uint32_col(dst_col)[row_idx] = 0; break;
+				case TdcColumnKind::INT64:      chunk.int64_col(dst_col)[row_idx] = 0; break;
+				case TdcColumnKind::INT128:     chunk.int128_col(dst_col)[row_idx] = WideIntFromInt64(0); break;
+				case TdcColumnKind::FLOAT32:    chunk.float32_col(dst_col)[row_idx] = 0.0f; break;
+				case TdcColumnKind::FLOAT64:    chunk.double_col(dst_col)[row_idx] = 0.0; break;
+				case TdcColumnKind::STRING_REF: chunk.string_col(dst_col)[row_idx] = VecStringRef::MakeEmpty(); break;
 			}
 			continue;
 		}
@@ -354,68 +351,68 @@ GatherImpl(const TupleDataLayout *layout,
 			{
 				uint8_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.uint8_columns[dst_col][row_idx] = v;
+				chunk.uint8_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT16:
 			{
 				int16_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int16_columns[dst_col][row_idx] = v;
+				chunk.int16_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT32:
 			{
 				int32_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int32_columns[dst_col][row_idx] = v;
+				chunk.int32_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::UINT32:
 			{
 				uint32_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.uint32_columns[dst_col][row_idx] = v;
+				chunk.uint32_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT64:
 			{
 				int64_t v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int64_columns[dst_col][row_idx] = v;
+				chunk.int64_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::INT128:
 			{
 				NumericWideInt v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.int128_columns[dst_col][row_idx] = v;
+				chunk.int128_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::FLOAT32:
 			{
 				float v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.float32_columns[dst_col][row_idx] = v;
+				chunk.float32_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::FLOAT64:
 			{
 				double v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				chunk.double_columns[dst_col][row_idx] = v;
+				chunk.double_col(dst_col)[row_idx] = v;
 				break;
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				VecStringRef v;
+				TdcStringRef v;
 				std::memcpy(&v, row_ptr + col.offset, sizeof(v));
-				const char *ptr = VecStringRefDataPtr(v,
+				const char *ptr = TdcStringRefDataPtr(v,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && v.len != 0)
 					elog(ERROR, "pg_yaap: STRING_REF gather missing backing storage");
-				chunk.string_columns[dst_col][row_idx] =
-					chunk.store_string_bytes(ptr, v.len);
+				chunk.string_col(dst_col)[row_idx] =
+					chunk.store_column_string_bytes(dst_col, ptr, v.len);
 				break;
 			}
 		}
@@ -433,12 +430,12 @@ GatherImpl(const TupleDataLayout *layout,
 			const int64_t count = ReadInt64At(row_ptr, agg.offset + 8);
 			if (count != 0)
 			{
-				chunk.int64_columns[out_col][row_idx] = sum;
+				chunk.int64_col(out_col)[row_idx] = sum;
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int64_columns[out_col][row_idx] = 0;
+				chunk.int64_col(out_col)[row_idx] = 0;
 				chunk.set_null(out_col, row_idx);
 			}
 			continue;
@@ -457,12 +454,12 @@ GatherImpl(const TupleDataLayout *layout,
 			{
 				if (is_special)
 					chunk.set_dec_may_have_special(out_col);
-				chunk.int128_columns[out_col][row_idx] = sum;
+				chunk.int128_col(out_col)[row_idx] = sum;
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0);
 				chunk.set_null(out_col, row_idx);
 			}
 			continue;
@@ -481,12 +478,12 @@ GatherImpl(const TupleDataLayout *layout,
 			{
 				if (is_special)
 					chunk.set_dec_may_have_special(out_col);
-				chunk.int128_columns[out_col][row_idx] = widened;
+				chunk.int128_col(out_col)[row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0);
 				chunk.set_null(out_col, row_idx);
 			}
 			continue;
@@ -519,12 +516,12 @@ GatherImpl(const TupleDataLayout *layout,
 			{
 				if (is_special)
 					chunk.set_dec_may_have_special(out_col);
-				chunk.int128_columns[out_col][row_idx] = widened;
+				chunk.int128_col(out_col)[row_idx] = widened;
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0);
 				chunk.set_null(out_col, row_idx);
 			}
 			continue;
@@ -534,14 +531,14 @@ GatherImpl(const TupleDataLayout *layout,
 			NumericWideInt v = WideIntFromInt64(0);
 			if (yaap::core::agg_kernels::Wide128MinMaxOps::Finalize(row_ptr + agg.offset, v))
 			{
-				chunk.int128_columns[out_col][row_idx] = v;
+				chunk.int128_col(out_col)[row_idx] = v;
 				if (yaap::core::IsDecimalSpecial(v))
 					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int128_columns[out_col][row_idx] = WideIntFromInt64(0);
+				chunk.int128_col(out_col)[row_idx] = WideIntFromInt64(0);
 				chunk.set_null(out_col, row_idx);
 			}
 			continue;
@@ -567,12 +564,12 @@ GatherImpl(const TupleDataLayout *layout,
 			if (!yaap::core::agg_kernels::Int64MinMaxOps::FinalizeSentinel(
 					row_ptr + agg.offset, agg.kind == TdcAggKind::MAX_NUMERIC, v))
 			{
-				chunk.int64_columns[out_col][row_idx] = 0;
+				chunk.int64_col(out_col)[row_idx] = 0;
 				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int64_columns[out_col][row_idx] = v;
+				chunk.int64_col(out_col)[row_idx] = v;
 				if (yaap::core::IsDecimalSpecial(v))
 					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);
@@ -581,21 +578,21 @@ GatherImpl(const TupleDataLayout *layout,
 		}
 		if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
 		{
-			VecStringRef ref{};
+			TdcStringRef ref{};
 			std::memcpy(&ref, row_ptr + agg.offset, sizeof(ref));
-			if (IsUninitializedStringAgg(ref))
+			if (IsUninitializedTdcStringAgg(ref))
 			{
-				chunk.string_columns[out_col][row_idx] = VecStringRef{0, 0, 0};
+				chunk.string_col(out_col)[row_idx] = VecStringRef::MakeEmpty();
 				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
-				const char *ptr = VecStringRefDataPtr(ref,
+				const char *ptr = TdcStringRefDataPtr(ref,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && ref.len != 0)
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
-				chunk.string_columns[out_col][row_idx] =
-					chunk.store_string_bytes(ptr, ref.len);
+				chunk.string_col(out_col)[row_idx] =
+					chunk.store_column_string_bytes(out_col, ptr, ref.len);
 				chunk.set_valid(out_col, row_idx);
 			}
 			continue;
@@ -613,7 +610,7 @@ GatherImpl(const TupleDataLayout *layout,
 
 		int64_t v;
 		std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
-		chunk.int64_columns[out_col][row_idx] = v;
+		chunk.int64_col(out_col)[row_idx] = v;
 		chunk.set_valid(out_col, row_idx);
 	}
 }

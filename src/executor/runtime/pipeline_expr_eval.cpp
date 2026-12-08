@@ -29,7 +29,7 @@ MakeEvalBatch(PipelineChunk &chunk, EvalBatchArena &arena) noexcept
 	EvalBatch batch;
 	batch.physical_count = chunk.count;
 	batch.has_selection = chunk.has_selection;
-	batch.sel_rows = chunk.has_selection ? chunk.sel.row_ids : nullptr;
+	batch.sel_rows = chunk.has_selection ? chunk.sel_rows() : nullptr;
 	batch.sel_count = chunk.sel.count;
 	batch.arena = &arena;
 	return batch;

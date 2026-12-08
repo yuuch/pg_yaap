@@ -174,13 +174,13 @@ CompareStoredRows(const TupleDataLayout *layout,
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				VecStringRef lhs_ref;
-				VecStringRef rhs_ref;
+				TdcStringRef lhs_ref;
+				TdcStringRef rhs_ref;
 				std::memcpy(&lhs_ref, lhs_row + col.offset, sizeof(lhs_ref));
 				std::memcpy(&rhs_ref, rhs_row + col.offset, sizeof(rhs_ref));
-				const char *lhs_ptr = VecStringRefDataPtr(lhs_ref,
+				const char *lhs_ptr = TdcStringRefDataPtr(lhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(lhs_tdc)));
-				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
+				const char *rhs_ptr = TdcStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rhs_tdc)));
 				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
 										 col.flags, key.collation_oid);
@@ -288,12 +288,11 @@ CompareChunkRowToStoredRow(const SchemaDescriptor *input_schema,
 			}
 			case TdcColumnKind::STRING_REF:
 			{
-				const VecStringRef lhs_ref = chunk.string_columns[schema_col.chunk_slot][row_idx];
-				VecStringRef rhs_ref;
+				const VecStringRef lhs_ref = chunk.get_string_ref(schema_col.chunk_slot, row_idx);
+				TdcStringRef rhs_ref;
 				std::memcpy(&rhs_ref, stored_row + col.offset, sizeof(rhs_ref));
-				const char *lhs_ptr = VecStringRefDataPtr(lhs_ref,
-					chunk.string_arena.empty() ? nullptr : chunk.string_arena.data());
-				const char *rhs_ptr = VecStringRefDataPtr(rhs_ref,
+				const char *lhs_ptr = chunk.get_string_ptr(schema_col.chunk_slot, row_idx);
+				const char *rhs_ptr = TdcStringRefDataPtr(rhs_ref,
 					reinterpret_cast<const char *>(TupleDataCollectionHeapConst(stored_tdc)));
 				cmp = CompareSortStrings(lhs_ptr, lhs_ref.len, rhs_ptr, rhs_ref.len,
 										 col.flags, key.collation_oid);
@@ -333,11 +332,11 @@ CopyStoredRow(const TupleDataLayout *layout,
 			continue;
 		}
 
-		VecStringRef src_ref;
+		TdcStringRef src_ref;
 		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = VecStringRefDataPtr(src_ref,
+		const char *src_ptr = TdcStringRefDataPtr(src_ref,
 			reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)));
-		VecStringRef dst_ref;
+		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
 			elog(ERROR, "pg_yaap: top-N TDC ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));

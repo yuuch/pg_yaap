@@ -18,17 +18,38 @@ struct ChunkLease
 	bool IsValid() const { return chunk != nullptr && slot != UINT32_MAX; }
 };
 
-/* Worker-local pool. No object or lease from this class is published. */
+/*
+ * Worker-local chunk & slab pool for DataChunk 2.0.
+ *
+ * Captures the worker's execution MemoryContext at construction time inside
+ * `pool_` so every VectorBufferPool slab allocated during pipeline execution
+ * lives in the worker's long-lived context rather than transient per-batch
+ * child contexts. `Release()` invokes `reset_pool_lease()` so active columns
+ * recycle their slabs in O(1) and clear `columns_` (zero zombie-slot overhead
+ * across narrower downstream pipelines).
+ */
 class LocalChunkPool
 {
 public:
+	LocalChunkPool()
+		: pool_(::yaap::core::VectorBufferPoolPtr::Create())
+	{
+	}
+
+	::yaap::core::VectorBufferPool *BufferPool() noexcept
+	{
+		if (!pool_)
+			pool_ = ::yaap::core::VectorBufferPoolPtr::Create();
+		return pool_.get();
+	}
+
 	ChunkLease Acquire()
 	{
 		uint32_t slot;
-	if (free_slots_.empty())
+		if (free_slots_.empty())
 		{
 			slot = static_cast<uint32_t>(chunks_.size());
-			chunks_.push_back(std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>());
+			chunks_.push_back(std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(BufferPool()));
 			generations_.push_back(1);
 			leased_.push_back(0);
 		}
@@ -51,7 +72,7 @@ public:
 			generations_[lease->slot] != lease->generation ||
 			chunks_[lease->slot].get() != lease->chunk)
 			ereport(ERROR, (errmsg("pg_yaap: invalid local chunk lease")));
-		chunks_[lease->slot]->reset_lightweight();
+		chunks_[lease->slot]->reset_pool_lease();
 		leased_[lease->slot] = 0;
 		++generations_[lease->slot];
 		if (generations_[lease->slot] == 0)
@@ -60,16 +81,15 @@ public:
 		*lease = ChunkLease{};
 	}
 
-	void TrimStringArenas(size_t target_bytes)
+	void TrimStringArenas(size_t /*target_bytes*/ = 0)
 	{
 		for (size_t i = 0; i < chunks_.size(); ++i)
 		{
-			if (leased_[i] == 0 && chunks_[i]->string_arena.capacity() > target_bytes)
-			{
-				chunks_[i]->string_arena.clear();
-				chunks_[i]->string_arena.shrink_to_fit();
-			}
+			if (leased_[i] == 0)
+				chunks_[i]->trim_excess_buffers();
 		}
+		if (pool_)
+			pool_->TrimFreeLists();
 	}
 
 	uint32_t Size() const { return static_cast<uint32_t>(chunks_.size()); }
@@ -79,6 +99,7 @@ public:
 	}
 
 private:
+	::yaap::core::VectorBufferPoolPtr pool_;
 	PgVector<std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>> chunks_;
 	PgVector<uint32_t> generations_;
 	PgVector<uint32_t> free_slots_;

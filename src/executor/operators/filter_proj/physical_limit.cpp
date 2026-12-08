@@ -113,8 +113,9 @@ PhysicalLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 			}
 			else
 			{
+				uint16_t *dst = chunk.mutable_sel_rows();
 				for (uint16_t i = 0; i < keep_len; ++i)
-					chunk.sel.row_ids[i] = static_cast<uint16_t>(keep_begin + i);
+					dst[i] = static_cast<uint16_t>(keep_begin + i);
 				chunk.sel.count = keep_len;
 				chunk.has_selection = true;
 			}
@@ -122,7 +123,10 @@ PhysicalLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 		else
 		{
 			if (keep_begin > 0)
-				std::memmove(chunk.sel.row_ids, chunk.sel.row_ids + keep_begin, keep_len * sizeof(uint16_t));
+			{
+				uint16_t *dst = chunk.mutable_sel_rows();
+				std::memmove(dst, dst + keep_begin, keep_len * sizeof(uint16_t));
+			}
 			chunk.sel.count = keep_len;
 		}
 	}
