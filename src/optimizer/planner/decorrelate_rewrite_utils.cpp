@@ -279,6 +279,9 @@ bool RewriteLiftedFiltersThroughAggregate(LogicalAggregate& aggregate,
     const size_t initial_group_count = aggregate.groups.size();
     const size_t initial_name_count = aggregate.group_names.size();
     const bool originally_ungrouped = aggregate.groups.empty();
+    if (originally_ungrouped) {
+        return lifted_filters.empty();
+    }
 
     std::map<std::string, size_t> group_indexes;
     for (size_t i = 0; i < aggregate.groups.size(); ++i) {

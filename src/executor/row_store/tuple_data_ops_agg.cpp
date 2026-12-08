@@ -1037,8 +1037,11 @@ DenseSmallSumWide(uint8_t *tdc_base,
                   bool &have_group_counts,
                   int64_t *group_counts)
 {
-	NumericWideInt acc[64]{};
-	bool ov[64]{};
+	using AccumType = std::conditional_t<
+		std::is_same_v<T, NumericWideInt>,
+		yaap::core::agg_kernels::DecimalAccum192,
+		NumericWideInt>;
+	AccumType acc[64]{};
 	auto widen = [](T v) -> NumericWideInt {
 		if constexpr (std::is_same_v<T, NumericWideInt>)
 			return v;
@@ -1047,14 +1050,15 @@ DenseSmallSumWide(uint8_t *tdc_base,
 	};
 	auto add_to_group = [&](uint32_t g, NumericWideInt v) {
 		if constexpr (std::is_same_v<T, NumericWideInt>)
-		{
-			if (!yaap::core::agg_kernels::DecimalSumStateOps::AddWideChecked(acc[g], v, acc[g]))
-				ov[g] = true;
-		}
+			acc[g].AddWide(v);
 		else
-		{
 			acc[g] += v;
-		}
+	};
+	auto flush_group = [&](uint8_t *rp, uint32_t g, int64_t cnt_g) {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+			yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(rp + agg_off, acc[g], cnt_g);
+		else
+			yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], cnt_g);
 	};
 	if (vm == nullptr)
 	{
@@ -1079,12 +1083,7 @@ DenseSmallSumWide(uint8_t *tdc_base,
 			if (group_counts[g] != 0)
 			{
 				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-				yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], group_counts[g]);
-				if constexpr (std::is_same_v<T, NumericWideInt>)
-				{
-					if (ov[g])
-						yaap::core::agg_kernels::DecimalSumStateOps::MarkOverflow(rp + agg_off);
-				}
+				flush_group(rp, g, group_counts[g]);
 			}
 		}
 		return;
@@ -1118,12 +1117,7 @@ DenseSmallSumWide(uint8_t *tdc_base,
 		if (cnt[g] != 0)
 		{
 			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-			yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], cnt[g]);
-			if constexpr (std::is_same_v<T, NumericWideInt>)
-			{
-				if (ov[g])
-					yaap::core::agg_kernels::DecimalSumStateOps::MarkOverflow(rp + agg_off);
-			}
+			flush_group(rp, g, cnt[g]);
 		}
 	}
 }

@@ -15,7 +15,8 @@ CollectAggrefNodesWalker(::Node *node, void *context)
 	{
 		auto &aggrefs = *static_cast<std::vector<Aggref *> *>(context);
 		auto *aggref = reinterpret_cast<Aggref *>(node);
-		if (std::find(aggrefs.begin(), aggrefs.end(), aggref) == aggrefs.end())
+		if (aggref->agglevelsup == 0 &&
+			std::find(aggrefs.begin(), aggrefs.end(), aggref) == aggrefs.end())
 			aggrefs.push_back(aggref);
 		return false;
 	}
@@ -97,7 +98,7 @@ CollectGroupingFuncNodesWalker(::Node *node, void *context)
 	if (IsA(node, SubLink))
 	{
 		auto *sublink = reinterpret_cast<SubLink *>(node);
-		return CollectAggrefNodesWalker(sublink->testexpr, context);
+		return CollectGroupingFuncNodesWalker(sublink->testexpr, context);
 	}
 	return expression_tree_walker(node, CollectGroupingFuncNodesWalker, context);
 }

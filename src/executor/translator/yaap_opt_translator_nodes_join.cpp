@@ -93,9 +93,10 @@ CountSourceOutputMatches(const PhysicalOperator *source_op,
 	return matched_count;
 }
 
-static bool IsScalarPhysicalNode(const PhysicalOperator *op);
+bool
+IsScalarPhysicalNode(const PhysicalOperator *op);
 
-static bool
+bool
 IsScalarPhysicalNode(const PhysicalOperator *op)
 {
 	if (op == nullptr)

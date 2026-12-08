@@ -674,18 +674,16 @@ CopyRowValueToOutput(const TupleDataLayout *layout,
 }
 
 /*
- * SUM / AVG of a frame of DECIMAL values: the sum of the finite values and, apart
- * from it like PostgreSQL's NumericAggState, how many NaN / +Infinity /
- * -Infinity the frame holds.  (The frames are re-evaluated or extended, never
- * shrunk by subtraction, so counters only ever grow within one frame.)
+ * SUM / AVG of a frame of DECIMAL values: exact 192-bit signed sum of finite
+ * values and, apart from it like PostgreSQL's NumericAggState, how many NaN /
+ * +Infinity / -Infinity the frame holds.
  */
 struct DecimalFrameSum {
-	NumericWideInt sum = WideIntFromInt64(0);
+	yaap::core::agg_kernels::DecimalAccum192 sum{};
 	int64_t finite = 0;
 	int64_t nans = 0;
 	int64_t pos_infs = 0;
 	int64_t neg_infs = 0;
-	bool overflow = false;
 
 	bool Empty() const noexcept
 	{
@@ -700,25 +698,11 @@ struct DecimalFrameSum {
 	void AddFinite(NumericWideInt v) noexcept
 	{
 		/* WindowFoldDecimalSum already incremented finite. */
-		if (overflow)
-			return;
-#if defined(__SIZEOF_INT128__)
-		NumericWideInt next = 0;
-		if (__builtin_add_overflow(sum, v, &next) || !yaap::core::DecimalFitsBank128(next))
-		{
-			overflow = true;
-			return;
-		}
-		sum = next;
-#else
-		sum += v;
-		if (!yaap::core::DecimalFitsBank128(sum))
-			overflow = true;
-#endif
+		sum.AddWide(v);
 	}
 
-	/* The PostgreSQL result of the frame's SUM (AVG of a special input is the
-	 * same special value). */
+	/* The PostgreSQL special result of the frame (AVG of a special input is
+	 * the same special value). */
 	NumericWideInt SumResult() const noexcept
 	{
 		using yaap::core::agg_kernels::DecimalSumStateOps;
@@ -727,54 +711,47 @@ struct DecimalFrameSum {
 				finite | (nans != 0 ? DecimalSumStateOps::kFlagNaN : 0) |
 				(pos_infs != 0 ? DecimalSumStateOps::kFlagPosInf : 0) |
 				(neg_infs != 0 ? DecimalSumStateOps::kFlagNegInf : 0));
-		return sum;
+		NumericWideInt out = WideIntFromInt64(0);
+		(void) sum.TryToBank128(out);
+		return out;
 	}
 };
 
 /* The SUM (or, rounded half away from zero at its extra decimals, the AVG) of
- * `cnt` finite DECIMAL values whose sum is `acc`.  The average is checked at
- * every step: one of large values does not fit the bank once it is brought to
- * the extra decimals of the result, and used to wrap onto a wrong number. */
+ * `cnt` finite DECIMAL values whose 192-bit sum is `acc`. Uses quotient-remainder
+ * scaling so large values whose average fits do not overflow before dividing. */
 inline NumericWideInt
-DecimalFrameAverage(const WindowFuncDesc &wf, NumericWideInt acc, int64_t cnt, bool is_avg)
+DecimalFrameAverage(const WindowFuncDesc &wf,
+                    const yaap::core::agg_kernels::DecimalAccum192 &acc,
+                    int64_t cnt,
+                    bool is_avg)
 {
+	NumericWideInt res = WideIntFromInt64(0);
+	bool ok = false;
 	if (!is_avg)
 	{
-		if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank128(acc)))
-			ereport(ERROR,
-					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("numeric value out of range for 128-bit decimal")));
-		return acc;
+		ok = acc.TryToBank128(res);
 	}
-	NumericWideInt factor = 1;
-	for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
-		factor *= 10;
-	NumericWideInt scaled = 0;
-	NumericWideInt res = 0;
-	bool overflow = false;
-#if defined(__SIZEOF_INT128__)
-	overflow = __builtin_mul_overflow(acc, factor, &scaled) ||
-			   !yaap::core::DecimalFitsBank128(scaled);
-	if (!overflow)
+	else
 	{
-		const NumericWideInt abs_scaled = (scaled >= 0) ? scaled : -scaled;
-		NumericWideInt q = abs_scaled / cnt;
-		if (abs_scaled % cnt >= cnt - cnt / 2)
-			q += 1;
-		res = (scaled >= 0) ? q : -q;
-		overflow = !yaap::core::DecimalFitsBank128(res);
+		int64_t factor = 1;
+		for (uint8_t s = 0; s < wf.avg_extra_scale; ++s)
+			factor *= 10;
+		ok = yaap::core::agg_kernels::DecimalSumStateOps::TryAverage192(
+			acc, cnt, factor, true, res);
 	}
-#else
-	scaled = acc * factor;
-	const NumericWideInt num = (scaled >= 0 ? scaled : -scaled) + cnt / 2;
-	res = (scaled >= 0) ? (num / cnt) : -(num / cnt);
-	overflow = !yaap::core::DecimalFitsBank128(res);
-#endif
-	if (overflow)
+	if (YAAP_UNLIKELY(!ok))
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("numeric value out of range for 128-bit decimal")));
 	return res;
+}
+
+inline NumericWideInt
+DecimalFrameAverage(const WindowFuncDesc &wf, NumericWideInt acc, int64_t cnt, bool is_avg)
+{
+	return DecimalFrameAverage(
+		wf, yaap::core::agg_kernels::DecimalAccum192::FromWide(acc), cnt, is_avg);
 }
 
 /* A DECIMAL value of the 128-bit bank stored in the 64-bit bank.  A finite
@@ -1507,12 +1484,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.wide_vals[dst_idx] = special.SumResult();
 				out.nulls[dst_idx] = 0;
 			}
-			else if (special.overflow)
-			{
-				ereport(ERROR,
-						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						 errmsg("numeric value out of range for 128-bit decimal")));
-			}
 			else
 			{
 				out.wide_vals[dst_idx] =
@@ -1689,10 +1660,6 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				/* A special value seen by this prefix decides, as in PostgreSQL. */
 				if (special_i.HasSpecial())
 					out.wide_vals[dst_idx] = special_i.SumResult();
-				else if (special_i.overflow)
-					ereport(ERROR,
-							(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-							 errmsg("numeric value out of range for 128-bit decimal")));
 				else
 					out.wide_vals[dst_idx] =
 						DecimalFrameAverage(wf, special_i.sum, special_i.finite, wf.kind == WindowFuncKind::AVG);

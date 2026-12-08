@@ -47,8 +47,8 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::COUNT_STAR:   return 8;
 		case TdcAggKind::COUNT_NONNULL:return 8;
 		case TdcAggKind::COUNT_DISTINCT_NONNULL:return 8;
-		case TdcAggKind::SUM_NUMERIC:  return 24;
-		case TdcAggKind::AVG_NUMERIC:  return 24;
+		case TdcAggKind::SUM_NUMERIC:  return static_cast<uint16_t>(yaap::core::agg_kernels::DecimalSumStateOps::kStateSize);
+		case TdcAggKind::AVG_NUMERIC:  return static_cast<uint16_t>(yaap::core::agg_kernels::DecimalSumStateOps::kStateSize);
 		case TdcAggKind::MIN_INT64:    return 16;
 		case TdcAggKind::MIN_NUMERIC:  return 8;
 		case TdcAggKind::MAX_INT64:    return 16;

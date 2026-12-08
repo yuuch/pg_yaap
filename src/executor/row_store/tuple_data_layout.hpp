@@ -179,23 +179,24 @@ struct TdcAggDistinctColDesc {
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
 
 /*
- * SUM_NUMERIC / AVG_NUMERIC state: the 128-bit sum of the finite inputs at
- * `offset`, then a 64-bit word at offset + 16.  Its low 61 bits count the finite
- * inputs; the top three say that an input was NaN, +Infinity or -Infinity.
+ * SUM_NUMERIC / AVG_NUMERIC state (32 bytes): an exact signed 192-bit sum of
+ * finite inputs at `offset` (24 bytes), then a 64-bit word at offset + 24.
+ * Its low 61 bits count the finite inputs; the top three say that an input was
+ * NaN, +Infinity or -Infinity.
  *
  * PostgreSQL keeps those apart from the finite sum too (NumericAggState): a NaN
  * input makes the result NaN, so does meeting both infinities, one kind of
  * infinity alone makes the result that infinity, and otherwise the finite inputs
- * decide (SUM is their sum, AVG their average).  The state stays 24 bytes and
- * needs no alignment change.
+ * decide (SUM is their sum, AVG their average).  Accumulating in 192-bit avoids
+ * scan-order or worker-combine-order overflow sensitivity when large finite
+ * values cancel.
  *
- * An update that knows its input is finite only adds to the sum and to the low
- * bits of the word, which keeps flags that are already there.
+ * An update that knows its input is finite only adds to the 192-bit sum and
+ * to the low bits of the word, which keeps flags that are already there.
  */
 constexpr int64_t kDecSumFlagNaN      = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNaN;
 constexpr int64_t kDecSumFlagPosInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagPosInf;
 constexpr int64_t kDecSumFlagNegInf   = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNegInf;
-constexpr int64_t kDecSumFlagOverflow = yaap::core::agg_kernels::DecimalSumStateOps::kFlagOverflow;
 constexpr int64_t kDecSumCountMask    = yaap::core::agg_kernels::DecimalSumStateOps::kCountMask;
 constexpr int64_t kDecSumFlags        = yaap::core::agg_kernels::DecimalSumStateOps::kFlagsMask;
 

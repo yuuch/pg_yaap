@@ -428,11 +428,17 @@ def main():
                                     "'nan'::numeric(5,2), 'NaN'::numeric(30,0)::text", any_planner=True)
     parity('typmod cast on column NaN', f"select id, n38::numeric(10,2), v::numeric(20,2)::text from {s} "
                                         f"where id in (1, 4, 9) order by id")
-    # pg_yaap does not check a NUMERIC(p,s) column's precision against its data, so
-    # an infinity passes a typmod cast where PostgreSQL rejects it.
-    yaap_only('Infinity :: numeric(10,2) (pg_yaap keeps the value, PostgreSQL errors)',
-              f"select v::numeric(10,2)::text, (v * 1)::numeric(20,4)::text, n38::numeric(10,2)::text "
-              f"from {s} where id in (1, 2) order by id", 'NaN\tNaN\tNaN\nInfinity\tInfinity\t0.00\n')
+    # Explicit typmod casts reject +/-Infinity with "numeric field overflow" (while keeping NaN).
+    error_parity('v::numeric(10,2) rejects Infinity',
+                 f"select v::numeric(10,2)::text from {s} where id in (1, 2)")
+    error_parity('(v * 1)::numeric(20,4) rejects Infinity',
+                 f"select (v * 1)::numeric(20,4)::text from {s} where id in (1, 2)")
+    error_parity('v::numeric(10,2) rejects -Infinity',
+                 f"select v::numeric(10,2)::text from {s} where id = 3")
+    error_parity('f8::numeric(10,2) rejects Infinity',
+                 f"select f8::numeric(10,2)::text from {s} where id = 2")
+    error_parity('txt::numeric(10,2) rejects -inf',
+                 f"select txt::numeric(10,2)::text from {s} where id = 3")
     parity('numeric -> float8 -> numeric', "select 'Infinity'::numeric::float8::numeric::text, "
                                             "'-Infinity'::numeric::float8::numeric::text, "
                                             "'NaN'::numeric::float8::numeric::text", any_planner=True)

@@ -74,6 +74,8 @@ private:
                                         const std::set<size_t>& allowed_tables) const;
     void InitializeTableIndexAllocator(LogicalOperator* plan);
     TableIndex AllocateTableIndex();
+    void WrapZeroOnNullCountExpr(std::unique_ptr<Expression>& expr,
+                                 const std::set<size_t>* table_filter = nullptr);
     void WrapZeroOnNullCountBindings(LogicalOperator* op,
                                      const std::set<size_t>* table_filter = nullptr);
     void WrapSubtreeZeroOnNullCountBindings(LogicalOperator* op,

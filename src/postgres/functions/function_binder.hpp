@@ -95,7 +95,8 @@ public:
 	static std::unique_ptr<yaap::Expression> MakeExplicitCast(
 		std::unique_ptr<yaap::Expression> child,
 		const yaap::core::LogicalType &target_type,
-		yaap::core::TypeRegistry &reg);
+		yaap::core::TypeRegistry &reg,
+		bool enforce_numeric_typmod = false);
 
 	static std::unique_ptr<yaap::Expression> BindFuncExpr(
 		uint32_t func_oid,
