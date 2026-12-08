@@ -4299,6 +4299,40 @@ def test_pr38_review_regressions():
         """,
         expect_yaap=True,
     )
+    assert_parity(
+        'pr38_r2_p01_coalesce_count_nonzero_const',
+        """
+        SELECT t1.x, COALESCE(s1.c, 99), COALESCE(s1.c, 0)
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_r2_p01_coalesce_count_outer_col',
+        """
+        SELECT t1.x, COALESCE(s1.c, t1.x)
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
+    assert_parity(
+        'pr38_r2_p01_coalesce_count_in_chained_lateral',
+        """
+        SELECT t1.x, COALESCE(s1.c, 99) AS c1, s2.label
+        FROM t_p03_t1 t1
+        LEFT JOIN LATERAL (SELECT count(*) AS c FROM t_p03_t2 t2 WHERE t2.x = t1.x) s1 ON true
+        LEFT JOIN LATERAL (
+            SELECT t3.label FROM t_p03_t3 t3
+            WHERE EXISTS (SELECT 1 FROM t_p03_t3 t3b WHERE t3b.cnt = t3.cnt AND t3b.cnt = COALESCE(s1.c, 99))
+        ) s2 ON true
+        ORDER BY t1.x;
+        """,
+        expect_yaap=True,
+    )
 
     # P1-1: LIST_AGG AggListBlock early-stop cleanup, tight memory_limit spill/OOM handling, and recursive CTE
     checked_sql(f"""

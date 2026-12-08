@@ -2691,9 +2691,27 @@ void DecorrelateDependentJoin::WrapZeroOnNullCountExpr(
         case ExpressionType::BOUND_FUNCTION: {
             auto* fn = static_cast<BoundFunctionExpression*>(expr.get());
             size_t start_idx = 0;
+            auto is_const_zero = [](const Expression* e) -> bool {
+                if (!e || e->type != ExpressionType::BOUND_CONSTANT) {
+                    return false;
+                }
+                const auto* c = static_cast<const BoundConstantExpression*>(e);
+                if (c->val.IsNull() ||
+                    !(c->val.type().IsIntegral() || c->val.type().id == core::LogicalTypeId::DECIMAL)) {
+                    return false;
+                }
+                if (c->val.HasInt64()) {
+                    return c->val.GetInt64() == 0;
+                }
+                if (c->val.HasInt128()) {
+                    return c->val.GetInt128() == core::WideIntFromInt64(0);
+                }
+                return false;
+            };
             if (fn->function_name == "coalesce" && fn->children.size() == 2 &&
                 fn->children[0] &&
-                fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF) {
+                fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                is_const_zero(fn->children[1].get())) {
                 const auto* cr0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
                 const std::pair<size_t, size_t> key0{
                     cr0->binding.table_index.index, cr0->binding.column_index.index};
