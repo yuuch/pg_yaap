@@ -93,9 +93,10 @@ CountSourceOutputMatches(const PhysicalOperator *source_op,
 	return matched_count;
 }
 
-static bool IsScalarPhysicalNode(const PhysicalOperator *op);
+bool
+IsScalarPhysicalNode(const PhysicalOperator *op);
 
-static bool
+bool
 IsScalarPhysicalNode(const PhysicalOperator *op)
 {
 	if (op == nullptr)
@@ -270,14 +271,14 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 	const bool mark_output_requested = mark_join &&
 		required_output_cols != nullptr &&
 		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
-	/* A correlated scalar subquery yields one result row for every outer row, so
-	 * the SINGLE join must keep outer rows without a match (NULL-extended).  The
-	 * right input only guarantees a row per outer row when it is itself scalar
-	 * (ungrouped aggregate / scalar CTE); otherwise LEFT semantics are required,
-	 * no matter how many conditions are attached to the join. */
+	/* A scalar subquery yields one result row for every outer row, so the SINGLE
+	 * join must keep outer rows without a match (NULL-extended).  The right input
+	 * only guarantees a matching row for every outer row when it is itself scalar
+	 * (ungrouped aggregate / scalar CTE) AND there are no join conditions that
+	 * could filter out the match; otherwise LEFT semantics are required. */
 	const bool left_outer_single =
 		single_join &&
-		!IsScalarPhysicalNode(join.children[1].get());
+		(!join.conditions.empty() || !IsScalarPhysicalNode(join.children[1].get()));
 	const bool left_outer_join = join.join_type == yaap::JOIN_LEFT || left_outer_single;
 	const bool right_outer_join = join.join_type == yaap::JOIN_RIGHT;
 	const bool full_outer_join = join.join_type == yaap::JOIN_FULL;

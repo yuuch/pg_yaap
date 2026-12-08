@@ -209,6 +209,7 @@ enum class BindDataKind : uint8_t {
 	DATE_TRUNC = 3,
 	ROUND_DIGITS = 4,
 	BOOL_STR_FORMAT = 5,
+	NUMERIC_TYPMOD = 6,
 };
 
 /* Strongly typed 16-byte POD replacing raw uint64_t op_param across
@@ -252,6 +253,12 @@ struct KernelBindData {
 			BindDataKind::BOOL_STR_FORMAT, static_cast<uint8_t>(short_tf ? 1 : 0), 0, 0, short_tf ? 1 : 0, 0};
 	}
 
+	static constexpr KernelBindData NumericTypmod(uint8_t precision, int8_t scale) noexcept
+	{
+		return KernelBindData{
+			BindDataKind::NUMERIC_TYPMOD, precision, scale, 0, static_cast<int32_t>(precision), 0};
+	}
+
 	constexpr CmpKind AsCmpKind() const noexcept
 	{
 		return static_cast<CmpKind>(sub_op);
@@ -275,6 +282,11 @@ struct KernelBindData {
 	constexpr bool AsBoolShortTf() const noexcept
 	{
 		return (kind == BindDataKind::BOOL_STR_FORMAT) && (flags != 0 || i32 != 0);
+	}
+
+	constexpr uint8_t AsNumericTypmodPrecision() const noexcept
+	{
+		return (kind == BindDataKind::NUMERIC_TYPMOD) ? flags : 0;
 	}
 
 	constexpr bool operator==(const KernelBindData &o) const noexcept

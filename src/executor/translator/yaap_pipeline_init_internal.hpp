@@ -283,6 +283,9 @@ AppendPlanDetailList(std::string &out, const std::vector<std::string> &details);
 const char *
 OptimizerJoinTypeName(const PhysicalHashJoin &join);
 
+bool
+IsScalarPhysicalNode(const PhysicalOperator *op);
+
 const char *
 OptimizerSetOperationName(SetOperationType setop_type);
 

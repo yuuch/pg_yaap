@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cfloat>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -170,6 +171,18 @@ CheckDecimalFitsBank128(NumericWideInt v)
 	if (YAAP_UNLIKELY(!DecimalFitsBank128(v)))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
 							"numeric value out of range for 128-bit decimal");
+}
+
+/* Enforce explicit declared NUMERIC(p, s) precision when attached via typmod.
+ * PostgreSQL (apply_typmod_special) permits NaN in NUMERIC(p, s) but rejects
+ * +/-Infinity with "numeric field overflow". */
+inline void
+CheckDecimalTypmodPrecision(NumericWideInt w, bool check_prec, NumericWideInt prec_limit)
+{
+	if (YAAP_UNLIKELY(check_prec &&
+					  (IsDecimalInfinity(w) ||
+					   (!IsDecimalNaN(w) && (w >= prec_limit || w <= -prec_limit)))))
+		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric field overflow");
 }
 
 inline NumericWideInt
@@ -447,6 +460,9 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const bool in_const = arena.IsConstant(in_op.slot);
 	const int8_t to_scale = step.out.type.scale;
+	const uint8_t typmod_prec = step.bind_data.AsNumericTypmodPrecision();
+	const bool check_prec = (typmod_prec >= 1 && typmod_prec <= 38);
+	const NumericWideInt prec_limit = check_prec ? Pow10WideInt(typmod_prec) : WideIntFromInt64(0);
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 	/* An integer is always a finite decimal. */
@@ -456,7 +472,9 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		const NumericWideInt w = (in_op.type.id == LogicalTypeId::UINTEGER)
 			? WideIntFromInt64(static_cast<int64_t>(static_cast<uint32_t>(v)))
 			: WideIntFromInt64(v);
-		return RescaleWideChecked(w, 0, to_scale);
+		const NumericWideInt res = RescaleWideChecked(w, 0, to_scale);
+		CheckDecimalTypmodPrecision(res, check_prec, prec_limit);
+		return res;
 	};
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in_const)
@@ -481,6 +499,7 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 
 	int64_t factor = 1;
 	if (batch.IsDenseFlat(ctx) && !in_const &&
+		!check_prec &&
 		!out_is_128 &&
 		in_op.type.id != LogicalTypeId::UINTEGER &&
 		in_op.BankType() == PhysicalType::INT32 &&
@@ -522,15 +541,26 @@ CastIntToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	});
 }
 
-/* PostgreSQL names the target type when it refuses an infinite numeric. */
+/* PostgreSQL names the target type when it refuses an infinite numeric or
+ * rejects/overflows integer text input. */
+inline const char *
+IntTargetTypeName(LogicalTypeId id) noexcept
+{
+	if (id == LogicalTypeId::SMALLINT)
+		return "smallint";
+	if (id == LogicalTypeId::BIGINT)
+		return "bigint";
+	if (id == LogicalTypeId::TINYINT)
+		return "tinyint";
+	if (id == LogicalTypeId::UINTEGER)
+		return "oid";
+	return "integer";
+}
+
 inline const char *
 IntTargetTypeName(const LogicalType &t) noexcept
 {
-	if (t.id == LogicalTypeId::SMALLINT)
-		return "smallint";
-	if (t.id == LogicalTypeId::BIGINT)
-		return "bigint";
-	return "integer";
+	return IntTargetTypeName(t.id);
 }
 
 void
@@ -600,6 +630,9 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const bool in_const = arena.IsConstant(in_op.slot);
 	const int8_t from_scale = in_op.type.scale;
 	const int8_t to_scale = step.out.type.scale;
+	const uint8_t typmod_prec = step.bind_data.AsNumericTypmodPrecision();
+	const bool check_prec = (typmod_prec >= 1 && typmod_prec <= 38);
+	const NumericWideInt prec_limit = check_prec ? Pow10WideInt(typmod_prec) : WideIntFromInt64(0);
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 	/* A rescale keeps -Infinity / Infinity / NaN and every finite value finite:
@@ -616,6 +649,7 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		}
 		const NumericWideInt res = RescaleWideChecked(
 			ReadWideFromOperand(arena, in_op, 0), from_scale, to_scale);
+		CheckDecimalTypmodPrecision(res, check_prec, prec_limit);
 		WriteDecResultChecked(arena, step.out, res, true);
 		return;
 	}
@@ -641,6 +675,7 @@ CastDecToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		}
 		const NumericWideInt src_w = in_const ? c_wide : ReadWideFromOperand(arena, in_op, row);
 		const NumericWideInt res = RescaleWideChecked(src_w, from_scale, to_scale);
+		CheckDecimalTypmodPrecision(res, check_prec, prec_limit);
 		if (out_is_128)
 		{
 			wdst[row] = res;
@@ -952,7 +987,7 @@ DoubleToDecimalWide(double d, int8_t target_scale, bool is_real)
 		return (d > 0.0) ? kDecimalInfinity : kDecimalNegInfinity;
 	}
 	char buf[64];
-	std::snprintf(buf, sizeof(buf), is_real ? "%.7g" : "%.17g", d);
+	std::snprintf(buf, sizeof(buf), "%.*g", is_real ? FLT_DIG : DBL_DIG, d);
 	int8_t out_scale = 0;
 	int64_t i64 = 0;
 	NumericWideInt w = WideIntFromInt64(0);
@@ -972,6 +1007,9 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 	const bool in_f32 = (in_op.BankType() == PhysicalType::FLOAT32);
 	const bool is_real = in_f32 || (in_op.type.id == LogicalTypeId::REAL);
 	const int8_t to_scale = step.out.type.scale;
+	const uint8_t typmod_prec = step.bind_data.AsNumericTypmodPrecision();
+	const bool check_prec = (typmod_prec >= 1 && typmod_prec <= 38);
+	const NumericWideInt prec_limit = check_prec ? Pow10WideInt(typmod_prec) : WideIntFromInt64(0);
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
@@ -984,6 +1022,7 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 				return;
 			}
 			const NumericWideInt w = DoubleToDecimalWide(static_cast<double>(in.const_val), to_scale, is_real);
+			CheckDecimalTypmodPrecision(w, check_prec, prec_limit);
 			if (YAAP_UNLIKELY(IsDecimalSpecial(w)))
 				NoteDecimalSpecialProduced(ctx);
 			WriteDecResultChecked(arena, step.out, w, true);
@@ -1005,6 +1044,7 @@ CastFloatToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step,
 			}
 			const double d = static_cast<double>(in.is_const ? in.const_val : ip[row]);
 			const NumericWideInt w = DoubleToDecimalWide(d, to_scale, is_real);
+			CheckDecimalTypmodPrecision(w, check_prec, prec_limit);
 			if (out_is_128)
 			{
 				wdst[row] = w;
@@ -1422,8 +1462,17 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 		++b;
 	while (e > b && std::isspace(static_cast<unsigned char>(data[e - 1])))
 		--e;
+	const std::string raw(data, len);
+	const char *const type_name = IntTargetTypeName(dst_id);
 	if (b == e)
-		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION, "invalid empty integer string");
+	{
+		if (dst_id == LogicalTypeId::BOOLEAN)
+			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+								"invalid input syntax for type boolean: \"" + raw + "\"");
+		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+							std::string("invalid input syntax for type ") + type_name +
+								": \"" + raw + "\"");
+	}
 
 	if (dst_id == LogicalTypeId::BOOLEAN)
 	{
@@ -1449,17 +1498,20 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 			++b;
 		if (b == e || !std::isdigit(static_cast<unsigned char>(data[b])))
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
-								"invalid input syntax for integer");
+								std::string("invalid input syntax for type ") + type_name +
+									": \"" + raw + "\"");
 		uint64_t val = 0;
 		for (size_t i = b; i < e; ++i)
 		{
 			unsigned char ch = static_cast<unsigned char>(data[i]);
 			if (!std::isdigit(ch))
 				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
-									"invalid input syntax for uinteger");
+									std::string("invalid input syntax for type ") + type_name +
+										": \"" + raw + "\"");
 			val = val * 10u + static_cast<uint64_t>(ch - '0');
 			if (val > std::numeric_limits<uint32_t>::max())
-				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "value out of uint32 range");
+				throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+									"value \"" + raw + "\" is out of range for type " + type_name);
 		}
 		return static_cast<int64_t>(static_cast<uint32_t>(val));
 	}
@@ -1475,38 +1527,107 @@ ParseStringToTargetInt(const char *data, uint32_t len, LogicalTypeId dst_id)
 		++b;
 	}
 	if (b == e)
-		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION, "invalid input syntax for integer");
+		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+							std::string("invalid input syntax for type ") + type_name +
+								": \"" + raw + "\"");
+
+	uint64_t base = 10;
+	bool allow_leading_underscore = false;
+	if (b + 1 < e && data[b] == '0')
+	{
+		const char prefix = data[b + 1];
+		if (prefix == 'x' || prefix == 'X')
+		{
+			base = 16;
+			allow_leading_underscore = true;
+			b += 2;
+		}
+		else if (prefix == 'o' || prefix == 'O')
+		{
+			base = 8;
+			allow_leading_underscore = true;
+			b += 2;
+		}
+		else if (prefix == 'b' || prefix == 'B')
+		{
+			base = 2;
+			allow_leading_underscore = true;
+			b += 2;
+		}
+	}
+
+	auto decode_digit = [&](unsigned char ch, uint64_t &digit) noexcept -> bool {
+		if (base == 16)
+		{
+			if (ch >= '0' && ch <= '9') { digit = static_cast<uint64_t>(ch - '0'); return true; }
+			if (ch >= 'a' && ch <= 'f') { digit = static_cast<uint64_t>(10 + (ch - 'a')); return true; }
+			if (ch >= 'A' && ch <= 'F') { digit = static_cast<uint64_t>(10 + (ch - 'A')); return true; }
+			return false;
+		}
+		if (base == 8)
+		{
+			if (ch >= '0' && ch <= '7') { digit = static_cast<uint64_t>(ch - '0'); return true; }
+			return false;
+		}
+		if (base == 2)
+		{
+			if (ch == '0' || ch == '1') { digit = static_cast<uint64_t>(ch - '0'); return true; }
+			return false;
+		}
+		if (ch >= '0' && ch <= '9') { digit = static_cast<uint64_t>(ch - '0'); return true; }
+		return false;
+	};
+
+	uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+	if (dst_id == LogicalTypeId::TINYINT)
+		limit = neg ? 128ULL : 127ULL;
+	else if (dst_id == LogicalTypeId::SMALLINT)
+		limit = neg ? 32768ULL : 32767ULL;
+	else if (dst_id == LogicalTypeId::INTEGER)
+		limit = neg ? 2147483648ULL : 2147483647ULL;
+	else
+		limit = neg ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+					: static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
 	uint64_t mag = 0;
-	const uint64_t limit = neg
-		? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
-		: static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-	bool prev_digit = false;
+	bool saw_digit = false;
+	bool prev_underscore_allowed = allow_leading_underscore;
 	for (size_t i = b; i < e; ++i)
 	{
 		unsigned char ch = static_cast<unsigned char>(data[i]);
 		if (ch == '_')
 		{
-			if (!prev_digit || (i + 1 >= e) || !std::isdigit(static_cast<unsigned char>(data[i + 1])))
+			uint64_t next_digit = 0;
+			if (!prev_underscore_allowed || (i + 1 >= e) ||
+				!decode_digit(static_cast<unsigned char>(data[i + 1]), next_digit))
+			{
 				throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
-									"invalid input syntax for type integer: \"" +
-										std::string(data, len) + "\"");
-			prev_digit = false;
+									std::string("invalid input syntax for type ") + type_name +
+										": \"" + raw + "\"");
+			}
+			prev_underscore_allowed = false;
 			continue;
 		}
-		if (!std::isdigit(ch))
+		uint64_t digit = 0;
+		if (!decode_digit(ch, digit))
 			throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
-								"invalid input syntax for type integer: \"" +
-									std::string(data, len) + "\"");
-		prev_digit = true;
-		const uint64_t digit = static_cast<uint64_t>(ch - '0');
-		if (mag > (limit - digit) / 10ULL)
+								std::string("invalid input syntax for type ") + type_name +
+									": \"" + raw + "\"");
+		saw_digit = true;
+		prev_underscore_allowed = true;
+		if (mag > (limit - digit) / base)
 			throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-								"value \"" + std::string(data, len) + "\" is out of range for integer");
-		mag = mag * 10ULL + digit;
+								"value \"" + raw + "\" is out of range for type " + type_name);
+		mag = mag * base + digit;
 	}
+	if (!saw_digit)
+		throw CoreEvalError(CoreErrorCode::INVALID_TEXT_REPRESENTATION,
+							std::string("invalid input syntax for type ") + type_name +
+								": \"" + raw + "\"");
 	const int64_t parsed = neg
-		? (mag == limit ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(mag))
+		? ((mag == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+			   ? std::numeric_limits<int64_t>::min()
+			   : -static_cast<int64_t>(mag))
 		: static_cast<int64_t>(mag);
 	return NarrowOrConvertInt(parsed, LogicalTypeId::BIGINT, dst_id);
 }
@@ -1558,6 +1679,9 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 	const int8_t to_scale = step.out.type.scale;
+	const uint8_t typmod_prec = step.bind_data.AsNumericTypmodPrecision();
+	const bool check_prec = (typmod_prec >= 1 && typmod_prec <= 38);
+	const NumericWideInt prec_limit = check_prec ? Pow10WideInt(typmod_prec) : WideIntFromInt64(0);
 	const PhysicalType out_bank = step.out.BankType();
 	const bool out_is_128 = (out_bank == PhysicalType::INT128);
 
@@ -1567,7 +1691,11 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		/* PostgreSQL numeric_in reads NaN / Infinity (also "inf") in any case. */
 		DecimalSpecial kind = DecimalSpecial::kNone;
 		if (ParseDecimalSpecial(std::string(ptr, len), kind))
-			return DecimalSpecialValue(kind);
+		{
+			const NumericWideInt sp = DecimalSpecialValue(kind);
+			CheckDecimalTypmodPrecision(sp, check_prec, prec_limit);
+			return sp;
+		}
 		int8_t out_scale = 0;
 		int64_t i64 = 0;
 		NumericWideInt w = WideIntFromInt64(0);
@@ -1585,6 +1713,7 @@ CastStrToDecFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		}
 		const NumericWideInt result = is_wide ? w : WideIntFromInt64(i64);
 		CheckDecimalFitsBank128(result);
+		CheckDecimalTypmodPrecision(result, check_prec, prec_limit);
 		return result;
 	};
 

@@ -200,43 +200,103 @@ struct Wide128MinMaxOps {
 };
 
 /*
- * 24-byte SUM_NUMERIC / AVG_NUMERIC state:
- *   bytes [0..15]:  128-bit sum of finite inputs
- *   bytes [16..23]: low 60 bits = finite count, bit 60 = finite overflow flag,
- *                   top 3 bits = special flags (NaN, +Inf, -Inf)
+ * Exact signed 192-bit two's-complement decimal accumulator (`lo + mid*2^64 + hi*2^128`)
+ * used by SUM_NUMERIC / AVG_NUMERIC states and window decimal frames so intermediate
+ * + / - cancellations never depend on scan or parallel worker combine order.
+ */
+struct DecimalAccum192 {
+	uint64_t lo = 0;
+	uint64_t mid = 0;
+	int64_t hi = 0;
+
+	static inline DecimalAccum192
+	FromWide(NumericWideInt v) noexcept
+	{
+		DecimalAccum192 r{};
+		r.lo = WideIntLow64(v);
+		const int64_t top = WideIntHigh64(v);
+		r.mid = static_cast<uint64_t>(top);
+		r.hi = (top < 0) ? -1 : 0;
+		return r;
+	}
+
+	inline void
+	AddWide(NumericWideInt v) noexcept
+	{
+		const uint64_t vlo = WideIntLow64(v);
+		const int64_t vtop = WideIntHigh64(v);
+		AddUnsignedLimbs(vlo, static_cast<uint64_t>(vtop), static_cast<uint64_t>(vtop < 0 ? -1 : 0));
+	}
+
+	inline void
+	Add(const DecimalAccum192 &other) noexcept
+	{
+		AddUnsignedLimbs(other.lo, other.mid, static_cast<uint64_t>(other.hi));
+	}
+
+	inline bool
+	IsNegative() const noexcept
+	{
+		return hi < 0;
+	}
+
+	inline bool
+	TryToBank128(NumericWideInt &out) const noexcept
+	{
+		const int64_t sign_ext = (static_cast<int64_t>(mid) < 0) ? -1 : 0;
+		if (hi != sign_ext)
+			return false;
+		const NumericWideInt v = MakeWideIntBits(lo, mid);
+		if (!DecimalFitsBank128(v))
+			return false;
+		out = v;
+		return true;
+	}
+
+private:
+	inline void
+	AddUnsignedLimbs(uint64_t add_lo, uint64_t add_mid, uint64_t add_hi) noexcept
+	{
+		const uint64_t next_lo = lo + add_lo;
+		const uint64_t c0 = (next_lo < lo) ? 1ULL : 0ULL;
+		const uint64_t mid1 = mid + add_mid;
+		const uint64_t c1a = (mid1 < mid) ? 1ULL : 0ULL;
+		const uint64_t next_mid = mid1 + c0;
+		const uint64_t c1b = (next_mid < mid1) ? 1ULL : 0ULL;
+		lo = next_lo;
+		mid = next_mid;
+		hi = static_cast<int64_t>(static_cast<uint64_t>(hi) + add_hi + (c1a + c1b));
+	}
+};
+
+/*
+ * 32-byte SUM_NUMERIC / AVG_NUMERIC state:
+ *   bytes [0..23]:  DecimalAccum192 (exact signed 192-bit sum of finite inputs)
+ *   bytes [24..31]: low 61 bits = finite count, top 3 bits = special flags
+ *                   (NaN, +Inf, -Inf)
  */
 struct DecimalSumStateOps {
-	static constexpr size_t kStateSize = 24;
+	static constexpr size_t kStateSize = 32;
 	static constexpr int64_t kAvgScaleFactor = 1000000000000LL;
 	static constexpr int64_t kFlagNaN = static_cast<int64_t>(UINT64_C(1) << 63);
 	static constexpr int64_t kFlagPosInf = static_cast<int64_t>(UINT64_C(1) << 62);
 	static constexpr int64_t kFlagNegInf = static_cast<int64_t>(UINT64_C(1) << 61);
-	static constexpr int64_t kFlagOverflow = static_cast<int64_t>(UINT64_C(1) << 60);
-	static constexpr int64_t kCountMask = (INT64_C(1) << 60) - 1;
+	static constexpr int64_t kCountMask = (INT64_C(1) << 61) - 1;
 	static constexpr int64_t kSpecialFlagsMask = kFlagNaN | kFlagPosInf | kFlagNegInf;
-	static constexpr int64_t kFlagsMask = kSpecialFlagsMask | kFlagOverflow;
+	static constexpr int64_t kFlagsMask = kSpecialFlagsMask;
 
-	static inline bool
-	AddWideChecked(NumericWideInt a, NumericWideInt b, NumericWideInt &out) noexcept
+	static inline DecimalAccum192
+	ReadAccum192(const uint8_t *state) noexcept
 	{
-#if defined(__SIZEOF_INT128__)
-		return !__builtin_add_overflow(a, b, &out);
-#else
-		const uint64_t lo = a.lo + b.lo;
-		const uint64_t carry = (lo < a.lo) ? 1ULL : 0ULL;
-		const uint64_t hi_u = static_cast<uint64_t>(a.hi) + static_cast<uint64_t>(b.hi) + carry;
-		const int64_t hi = static_cast<int64_t>(hi_u);
-		if ((a.hi >= 0 && b.hi >= 0 && hi < 0) || (a.hi < 0 && b.hi < 0 && hi >= 0))
-			return false;
-		out = MakeWideIntBits(lo, hi_u);
-		return true;
-#endif
+		DecimalAccum192 acc{};
+		std::memcpy(&acc, state, sizeof(acc));
+		return acc;
 	}
 
 	static inline void
-	MarkOverflow(uint8_t *state) noexcept
+	WriteAccum192(uint8_t *state, const DecimalAccum192 &acc) noexcept
 	{
-		detail::WriteI64(state + 16, detail::ReadI64(state + 16) | kFlagOverflow);
+		std::memcpy(state, &acc, sizeof(acc));
 	}
 
 	static inline int64_t
@@ -276,69 +336,166 @@ struct DecimalSumStateOps {
 	}
 
 	static inline bool
+	TryAverage192(const DecimalAccum192 &sum,
+				  int64_t cnt,
+				  int64_t scale_factor,
+				  bool round_half_away,
+				  NumericWideInt &out_res) noexcept
+	{
+		if (cnt <= 0 || scale_factor <= 0)
+			return false;
+		const bool neg = sum.IsNegative();
+		uint64_t a_lo = sum.lo;
+		uint64_t a_mid = sum.mid;
+		uint64_t a_hi = static_cast<uint64_t>(sum.hi);
+		if (neg)
+		{
+			const uint64_t nlo = ~a_lo + 1ULL;
+			const uint64_t c0 = (nlo == 0ULL) ? 1ULL : 0ULL;
+			const uint64_t nmid = ~a_mid + c0;
+			const uint64_t c1 = (c0 != 0ULL && nmid == 0ULL) ? 1ULL : 0ULL;
+			a_lo = nlo;
+			a_mid = nmid;
+			a_hi = ~a_hi + c1;
+		}
+		const uint64_t ucnt = static_cast<uint64_t>(cnt);
+		const uint64_t ufactor_u64 = static_cast<uint64_t>(scale_factor);
+#if defined(__SIZEOF_INT128__)
+		if (a_hi >= ucnt)
+			return false;
+		const unsigned __int128 d1 = (static_cast<unsigned __int128>(a_hi) << 64) | a_mid;
+		const uint64_t q_mid = static_cast<uint64_t>(d1 / ucnt);
+		const uint64_t r1 = static_cast<uint64_t>(d1 % ucnt);
+		const unsigned __int128 d0 = (static_cast<unsigned __int128>(r1) << 64) | a_lo;
+		const uint64_t q_lo = static_cast<uint64_t>(d0 / ucnt);
+		const uint64_t rem = static_cast<uint64_t>(d0 % ucnt);
+		const unsigned __int128 q_whole =
+			(static_cast<unsigned __int128>(q_mid) << 64) | q_lo;
+
+		const unsigned __int128 ufactor = static_cast<unsigned __int128>(ufactor_u64);
+		unsigned __int128 whole_scaled = 0;
+		if (__builtin_mul_overflow(q_whole, ufactor, &whole_scaled))
+			return false;
+		const unsigned __int128 num = static_cast<unsigned __int128>(rem) * ufactor;
+		unsigned __int128 frac = num / ucnt;
+		if (round_half_away)
+		{
+			const uint64_t frac_rem = static_cast<uint64_t>(num % ucnt);
+			if (frac_rem >= ucnt - (ucnt >> 1))
+				frac += 1;
+		}
+		unsigned __int128 mag_res = 0;
+		if (__builtin_add_overflow(whole_scaled, frac, &mag_res))
+			return false;
+		const unsigned __int128 max_pos = static_cast<unsigned __int128>(kDecimalInfinity) - 1u;
+		const unsigned __int128 max_neg = (static_cast<unsigned __int128>(1) << 127) - 1u;
+		if (mag_res > (neg ? max_neg : max_pos))
+			return false;
+		out_res = (neg && mag_res != 0)
+			? -static_cast<NumericWideInt>(mag_res)
+			: static_cast<NumericWideInt>(mag_res);
+		return DecimalFitsBank128(out_res);
+#else
+		uint64_t q_hi = 0;
+		uint64_t q_mid = 0;
+		uint64_t q_lo = 0;
+		uint64_t rem = 0;
+		for (int bit = 191; bit >= 0; --bit)
+		{
+			const uint64_t rem_top = rem >> 63;
+			const int word_idx = bit >> 6;
+			const int b = bit & 63;
+			const uint64_t src_word = (word_idx == 2) ? a_hi : ((word_idx == 1) ? a_mid : a_lo);
+			rem = (rem << 1) | ((src_word >> b) & 1ULL);
+			if (rem_top != 0ULL || rem >= ucnt)
+			{
+				rem -= ucnt;
+				if (word_idx == 2) q_hi |= (UINT64_C(1) << b);
+				else if (word_idx == 1) q_mid |= (UINT64_C(1) << b);
+				else q_lo |= (UINT64_C(1) << b);
+			}
+		}
+		if (q_hi != 0ULL || static_cast<int64_t>(q_mid) < 0)
+			return false;
+		const NumericWideInt q_whole = MakeWideIntBits(q_lo, q_mid);
+		NumericWideInt mag_res = q_whole * WideIntFromInt64(scale_factor);
+		uint64_t prod_hi = 0;
+		uint64_t prod_lo = 0;
+		Mul64Wide(rem, ufactor_u64, &prod_hi, &prod_lo);
+		uint64_t frac = 0;
+		uint64_t frac_rem = 0;
+		for (int bit = 127; bit >= 0; --bit)
+		{
+			const uint64_t top = frac_rem >> 63;
+			const uint64_t src_w = (bit >= 64) ? prod_hi : prod_lo;
+			frac_rem = (frac_rem << 1) | ((src_w >> (bit & 63)) & 1ULL);
+			if (top != 0ULL || frac_rem >= ucnt)
+			{
+				frac_rem -= ucnt;
+				if (bit >= 64)
+					return false;
+				frac |= (UINT64_C(1) << bit);
+			}
+		}
+		if (round_half_away && frac_rem >= ucnt - (ucnt >> 1))
+			++frac;
+		mag_res = mag_res + MakeWideIntBits(frac, 0);
+		out_res = (neg && mag_res != WideIntFromInt64(0)) ? -mag_res : mag_res;
+		return DecimalFitsBank128(out_res);
+#endif
+	}
+
+	static inline bool
 	TryAverage(NumericWideInt sum,
 			   int64_t cnt,
 			   int64_t scale_factor,
 			   NumericWideInt &out_res) noexcept
 	{
-		const NumericWideInt cnt_w = WideIntFromInt64(cnt);
-		const NumericWideInt factor = WideIntFromInt64(scale_factor);
-		NumericWideInt whole = WideIntFromInt64(0);
-		NumericWideInt rest = WideIntFromInt64(0);
-		NumericWideInt res = WideIntFromInt64(0);
-#if defined(__SIZEOF_INT128__)
-		const bool overflow =
-			__builtin_mul_overflow(sum / cnt_w, factor, &whole) ||
-			__builtin_mul_overflow(sum % cnt_w, factor, &rest) ||
-			__builtin_add_overflow(whole, rest / cnt_w, &res) ||
-			!DecimalFitsBank128(res);
-		if (overflow)
-			return false;
-#else
-		res = (sum / cnt_w) * factor + ((sum % cnt_w) * factor) / cnt_w;
-		if (!DecimalFitsBank128(res))
-			return false;
-#endif
-		out_res = res;
-		return true;
+		return TryAverage192(
+			DecimalAccum192::FromWide(sum), cnt, scale_factor, false, out_res);
 	}
 
 	static inline void
 	AddFinite(uint8_t *state, NumericWideInt val, int64_t count_delta = 1) noexcept
 	{
-		NumericWideInt sum = WideIntFromInt64(0);
-		int64_t overflow_bit = 0;
-		if (AddWideChecked(detail::ReadWide(state), val, sum))
-			detail::WriteWide(state, sum);
-		else
-			overflow_bit = kFlagOverflow;
-		const int64_t word = detail::ReadI64(state + 16);
-		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask) | overflow_bit;
-		detail::WriteI64(state + 16, next);
+		DecimalAccum192 acc = ReadAccum192(state);
+		acc.AddWide(val);
+		WriteAccum192(state, acc);
+		const int64_t word = detail::ReadI64(state + 24);
+		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask);
+		detail::WriteI64(state + 24, next);
+	}
+
+	static inline void
+	AddAccum192(uint8_t *state, const DecimalAccum192 &delta, int64_t count_delta) noexcept
+	{
+		DecimalAccum192 acc = ReadAccum192(state);
+		acc.Add(delta);
+		WriteAccum192(state, acc);
+		const int64_t word = detail::ReadI64(state + 24);
+		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask);
+		detail::WriteI64(state + 24, next);
 	}
 
 	static inline void
 	AddCountWord(uint8_t *state, int64_t count_delta, int64_t flag_bits) noexcept
 	{
-		const int64_t word = detail::ReadI64(state + 16);
+		const int64_t word = detail::ReadI64(state + 24);
 		const int64_t next = ((word & kCountMask) + count_delta) | (word & kFlagsMask) | flag_bits;
-		detail::WriteI64(state + 16, next);
+		detail::WriteI64(state + 24, next);
 	}
 
 	static inline void
 	AddValue(uint8_t *state, NumericWideInt val) noexcept
 	{
 		const int64_t flag = FlagOf(val);
-		int64_t extra_flag = flag;
 		if (flag == 0)
 		{
-			NumericWideInt sum = WideIntFromInt64(0);
-			if (AddWideChecked(detail::ReadWide(state), val, sum))
-				detail::WriteWide(state, sum);
-			else
-				extra_flag |= kFlagOverflow;
+			DecimalAccum192 acc = ReadAccum192(state);
+			acc.AddWide(val);
+			WriteAccum192(state, acc);
 		}
-		AddCountWord(state, flag == 0 ? 1 : 0, extra_flag);
+		AddCountWord(state, flag == 0 ? 1 : 0, flag);
 	}
 
 	static inline void
@@ -346,26 +503,22 @@ struct DecimalSumStateOps {
 	{
 		if (is_null)
 		{
-			detail::WriteWide(state, WideIntFromInt64(0));
-			detail::WriteI64(state + 16, 0);
+			std::memset(state, 0, kStateSize);
 			return;
 		}
 		const int64_t flag = FlagOf(val);
-		detail::WriteWide(state, flag != 0 ? WideIntFromInt64(0) : val);
-		detail::WriteI64(state + 16, (flag == 0 ? 1 : 0) | flag);
+		WriteAccum192(state, flag != 0 ? DecimalAccum192{} : DecimalAccum192::FromWide(val));
+		detail::WriteI64(state + 24, (flag == 0 ? 1 : 0) | flag);
 	}
 
 	static inline void
 	Combine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 	{
-		NumericWideInt sum = WideIntFromInt64(0);
-		int64_t overflow_bit = 0;
-		if (AddWideChecked(detail::ReadWide(dst_state), detail::ReadWide(src_state), sum))
-			detail::WriteWide(dst_state, sum);
-		else
-			overflow_bit = kFlagOverflow;
-		const int64_t src_word = detail::ReadI64(src_state + 16);
-		AddCountWord(dst_state, src_word & kCountMask, (src_word & kFlagsMask) | overflow_bit);
+		DecimalAccum192 acc = ReadAccum192(dst_state);
+		acc.Add(ReadAccum192(src_state));
+		WriteAccum192(dst_state, acc);
+		const int64_t src_word = detail::ReadI64(src_state + 24);
+		AddCountWord(dst_state, src_word & kCountMask, src_word & kFlagsMask);
 	}
 
 	[[nodiscard]] static inline bool
@@ -374,7 +527,7 @@ struct DecimalSumStateOps {
 				   bool &out_is_special,
 				   NumericWideInt &out_val) noexcept
 	{
-		const int64_t word = detail::ReadI64(state + 16);
+		const int64_t word = detail::ReadI64(state + 24);
 		if (word == 0)
 		{
 			out_has_val = false;
@@ -390,13 +543,7 @@ struct DecimalSumStateOps {
 			return true;
 		}
 		out_is_special = false;
-		if ((word & kFlagOverflow) != 0)
-			return false;
-		const NumericWideInt sum = detail::ReadWide(state);
-		if (!DecimalFitsBank128(sum))
-			return false;
-		out_val = sum;
-		return true;
+		return ReadAccum192(state).TryToBank128(out_val);
 	}
 
 	[[nodiscard]] static inline bool
@@ -406,7 +553,7 @@ struct DecimalSumStateOps {
 				   bool &out_is_special,
 				   NumericWideInt &out_val) noexcept
 	{
-		const int64_t word = detail::ReadI64(state + 16);
+		const int64_t word = detail::ReadI64(state + 24);
 		if (word == 0)
 		{
 			out_has_val = false;
@@ -422,12 +569,8 @@ struct DecimalSumStateOps {
 			return true;
 		}
 		out_is_special = false;
-		if ((word & kFlagOverflow) != 0)
-			return false;
-		const NumericWideInt sum = detail::ReadWide(state);
-		if (!DecimalFitsBank128(sum))
-			return false;
-		return TryAverage(sum, CountOf(word), scale_factor, out_val);
+		return TryAverage192(
+			ReadAccum192(state), CountOf(word), scale_factor, false, out_val);
 	}
 };
 

@@ -107,7 +107,11 @@ OptimizerJoinTypeName(const PhysicalHashJoin &join)
 		case yaap::JOIN_ANTI: return "ANTI";
 		case yaap::JOIN_MARK: return "MARK";
 		case yaap::JOIN_SINGLE:
-			return (join.delim_join && !join.correlated_columns.empty()) ? "LEFT" : "INNER";
+			return ((join.delim_join && !join.correlated_columns.empty()) ||
+					!join.conditions.empty() ||
+					join.children.size() < 2 ||
+					!IsScalarPhysicalNode(join.children[1].get()))
+				? "LEFT" : "INNER";
 		default: return "UNKNOWN";
 	}
 }

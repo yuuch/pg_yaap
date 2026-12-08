@@ -694,9 +694,11 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
     };
 
     // Unwrap right child: [Projection]* -> Aggregate -> [Projection] -> InnerJoin(inner_get, delim_get).
+    std::vector<const LogicalProjection*> right_projs;
     std::unique_ptr<LogicalOperator>* right_agg_slot = &delim->children[1];
     while (*right_agg_slot && (*right_agg_slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
            (*right_agg_slot)->children.size() == 1) {
+        right_projs.push_back(static_cast<const LogicalProjection*>(right_agg_slot->get()));
         right_agg_slot = &(*right_agg_slot)->children[0];
     }
     if (!*right_agg_slot || (*right_agg_slot)->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
@@ -950,8 +952,42 @@ bool TryRewriteDelimScaleInvariantAgg(std::unique_ptr<LogicalOperator>& root,
     RewriteBindingsInSubtree(delim->children[1].get(), scan2_map);
 
     // Replace delim with a plain LogicalComparisonJoin (no longer dependent/delim!).
-    // JOIN_SINGLE with correlated equality + filter lowers as INNER join.
-    const int plain_join_type = (delim->join_type == JOIN_SINGLE) ? JOIN_INNER : delim->join_type;
+    // JOIN_SINGLE may lower as INNER only when its sole condition is the exact
+    // correlated group key equality (which every matched outer key satisfies);
+    // extra residual conditions or mismatched predicates must preserve LEFT semantics.
+    bool single_is_guaranteed_match = false;
+    if (delim->join_type == JOIN_SINGLE && delim->conditions.size() == 1) {
+        const BoundColumnRefExpression* cond_lhs = nullptr;
+        const BoundColumnRefExpression* cond_rhs = nullptr;
+        if (ExtractSimpleEquality(delim->conditions[0].get(), cond_lhs, cond_rhs)) {
+            auto resolve_right_binding = [&](ColumnBinding b) -> bool {
+                for (const LogicalProjection* p : right_projs) {
+                    ColumnBinding next{};
+                    if (!ResolveThroughProjection(p, b, next)) {
+                        return false;
+                    }
+                    b = next;
+                }
+                return b.table_index.index == inner_agg->group_index.index &&
+                       b.column_index.index == 0;
+            };
+            auto resolve_left_binding = [&](const ColumnBinding& b) -> bool {
+                ColumnBinding resolved{};
+                if (!ResolveThroughProjection(left_proj, b, resolved)) {
+                    return false;
+                }
+                return ToBindingKey(resolved) == ToBindingKey(outer_get_key) ||
+                       ToBindingKey(resolved) == ToBindingKey(other_side_key);
+            };
+            single_is_guaranteed_match =
+                (resolve_left_binding(cond_lhs->binding) && resolve_right_binding(cond_rhs->binding)) ||
+                (resolve_left_binding(cond_rhs->binding) && resolve_right_binding(cond_lhs->binding));
+        }
+    }
+    const int plain_join_type =
+        (delim->join_type == JOIN_SINGLE && single_is_guaranteed_match)
+            ? JOIN_INNER
+            : delim->join_type;
     auto plain_join = std::make_unique<LogicalComparisonJoin>(plain_join_type);
     plain_join->dependent = false;
     plain_join->mark_index = delim->mark_index;
