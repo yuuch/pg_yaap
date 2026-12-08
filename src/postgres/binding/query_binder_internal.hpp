@@ -211,6 +211,31 @@ std::unique_ptr<yaap::Expression> ExpandRowCompareExpr(
 	std::vector<std::unique_ptr<yaap::Expression>> &rargs,
 	TypeRegistry &reg);
 
+struct ProducedOutput {
+	yaap::ColumnBinding binding;
+	std::string name;
+	std::string semantic_key;
+	std::string table_name;
+	bool has_source_binding = false;
+	bool not_null = false;
+	LogicalType logical_type = LogicalType::Invalid();
+	yaap::ColumnBinding source_binding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+};
+
+inline bool
+SameBinding(yaap::ColumnBinding left, yaap::ColumnBinding right)
+{
+	return left.table_index.index == right.table_index.index &&
+	       left.column_index.index == right.column_index.index;
+}
+
+yaap::LogicalOperator *SkipTransparentOperators(yaap::LogicalOperator *input);
+std::vector<ProducedOutput> CollectProducedOutputs(yaap::LogicalOperator *input);
+std::vector<yaap::ColumnBinding> CollectCorrelatedColumnsFromPlan(
+    yaap::LogicalOperator *op,
+    const std::set<size_t> &allowed_tables);
+void CollectOutputTables(yaap::LogicalOperator *op, std::set<size_t> &table_indexes);
+
 std::unique_ptr<yaap::Expression> CastOrAdoptType(
     std::unique_ptr<yaap::Expression> expr,
     const LogicalType &target,
