@@ -2,7 +2,7 @@
 
 #include "functions/aggregate_function.hpp"
 #include "functions/function_registry.hpp"
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
 #include <cctype>

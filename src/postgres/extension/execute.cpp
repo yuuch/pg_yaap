@@ -28,10 +28,7 @@ extern "C" {
 #include "runtime/yaap_recursive_executor.hpp"
 #include "translator/yaap_pipeline_init.hpp"
 
-extern "C" {
-extern bool pg_yaap_trace_hooks;
-extern bool pg_yaap_trace_execution_path;
-}
+#include "postgres/compat/pg_yaap_guc.h"
 
 extern "C" {
 

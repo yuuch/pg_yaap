@@ -3,10 +3,10 @@
 
 #include "functions/function_registry.hpp"
 #include "optimizer/logical_operator.hpp"
-#include "../logical/expression_rewriters.hpp"
-#include "../logical/filter_rewrite_utils.hpp"
-#include "../logical/logical_utils.hpp"
-#include "../rules/optimizer_stats.hpp"
+#include "optimizer/logical/expression_rewriters.hpp"
+#include "optimizer/logical/filter_rewrite_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
+#include "optimizer/rules/optimizer_stats.hpp"
 
 #include <algorithm>
 #include <cctype>

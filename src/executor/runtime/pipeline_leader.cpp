@@ -52,12 +52,9 @@ extern "C" {
 #include "tcop/dest.h"
 }
 
+#include "postgres/compat/pg_yaap_guc.h"
+
 extern "C" {
-extern int pg_yaap_parallel_max_workers;
-extern bool pg_yaap_leader_participation;
-extern bool pg_yaap_trace_hooks;
-extern char pg_yaap_bgworker_library_path[];
-extern bool pg_yaap_trace_execution_path;
 extern void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
 }
 

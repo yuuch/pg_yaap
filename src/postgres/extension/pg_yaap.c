@@ -32,6 +32,7 @@
 #include "postgres/host_adapter_init.h"
 #include "executor/vector/yaap_jit_provider.h"
 #include "execute.h"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "optimizer_registry.h"
 #include "state.h"
 
@@ -55,30 +56,22 @@ pg_yaap_forced_jit_flags(void)
 	return PGJIT_PERFORM | PGJIT_EXPR | PGJIT_DEFORM | PGJIT_OPT3 | PGJIT_INLINE;
 }
 
-static bool pg_yaap_enabled = true;
+bool pg_yaap_enabled = true;
 bool pg_yaap_trace_hooks = false;
 bool pg_yaap_trace_execution_path = false;
-extern int pg_yaap_jit_mode;
-extern char *pg_yaap_jit_provider;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
 char *pg_yaap_jit_provider = NULL;
 static bool pg_yaap_jit_gucs_initialized = false;
 int pg_yaap_parallel_max_workers = 4;
-extern bool pg_yaap_trace_enabled;
-extern int pg_yaap_trace_buffer_mb;
-extern char *pg_yaap_trace_output_dir;
 bool pg_yaap_trace_enabled = false;
 int pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = NULL;
-extern bool pg_yaap_hash_join_partition_probe;
 bool pg_yaap_hash_join_partition_probe = true;
-extern bool pg_yaap_leader_participation;
 bool pg_yaap_leader_participation = false;
 /* GUC storage is in MB so an int-valued PostgreSQL GUC can express query
  * budgets above 2GB; runtime_dsm converts these to 64-bit byte counts. */
 int pg_yaap_memory_limit_mb = 256;
 int pg_yaap_memory_soft_limit_mb = -1;
-extern int pg_yaap_dsa_memory_limit_mb;
 int pg_yaap_dsa_memory_limit_mb = -1;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 static int pg_yaap_utility_nesting = 0;

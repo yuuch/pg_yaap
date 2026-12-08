@@ -1,7 +1,7 @@
 #include "decorrelate_rewrite_utils.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include <functional>
 #include <map>

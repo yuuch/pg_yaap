@@ -24,10 +24,7 @@ extern "C" {
 #include <string>
 #include <vector>
 
-extern "C" {
-extern bool pg_yaap_trace_hooks;
-extern char *pg_yaap_jit_provider;
-}
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap {
 

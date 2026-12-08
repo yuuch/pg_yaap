@@ -7,10 +7,10 @@
 #include <functional>
 #include <utility>
 
-#include "../logical/expression_rewriters.hpp"
-#include "../logical/filter_rewrite_utils.hpp"
-#include "../logical/logical_utils.hpp"
-#include "../logical/mark_join_normalization.hpp"
+#include "optimizer/logical/expression_rewriters.hpp"
+#include "optimizer/logical/filter_rewrite_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
+#include "optimizer/logical/mark_join_normalization.hpp"
 
 namespace yaap {
 

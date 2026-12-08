@@ -3,9 +3,9 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
-
-extern int pg_yaap_parallel_max_workers;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <array>
 #include <cstring>

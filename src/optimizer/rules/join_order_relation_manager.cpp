@@ -1,6 +1,6 @@
 #include "optimizer_core.hpp"
 
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 #include "join_order_plan_node.hpp"
 
 #include "optimizer/logical_operator.hpp"

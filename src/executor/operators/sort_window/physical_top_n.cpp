@@ -8,9 +8,9 @@ extern "C" {
 #include "utils/elog.h"
 #include "utils/palloc.h"
 #include "utils/varlena.h"
-
-extern int pg_yaap_parallel_max_workers;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <algorithm>
 #include <cmath>

@@ -18,15 +18,7 @@ extern "C" {
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 
-extern "C" {
-extern int pg_yaap_parallel_max_workers;
-extern int pg_yaap_memory_limit_mb;
-extern int pg_yaap_memory_soft_limit_mb;
-extern int pg_yaap_dsa_memory_limit_mb;
-extern int pg_yaap_jit_mode;
-extern bool pg_yaap_trace_execution_path;
-extern int pg_yaap_runtime_dsa_tranche_id(void);
-}
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap {
 namespace pipeline {

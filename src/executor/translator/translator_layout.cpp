@@ -8,8 +8,9 @@
 
 extern "C" {
 #include "utils/elog.h"
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace pg_yaap {
 namespace pipeline {

@@ -10,7 +10,7 @@
 
 struct dsm_segment;
 
-extern bool pg_yaap_trace_hooks;
+#include "postgres/compat/pg_yaap_guc.h"
 
 static bool
 pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)

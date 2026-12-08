@@ -1,7 +1,7 @@
 #include "optimizer_core.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "../logical/logical_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
 #include <functional>

@@ -164,7 +164,9 @@ jobs:
           tests/decimal_special_values.py \
           tests/compat_bugfixes.py \
           tests/cpp_pg_memory_exception_safety.py \
-          tests/support_more_features.py
+          tests/support_more_features.py \
+          tests/read_stream.py \
+          tests/pipeline_stage3_4.py
         do
           echo "=== Running $t ==="
           python3 "$t"

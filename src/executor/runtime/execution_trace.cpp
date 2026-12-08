@@ -7,10 +7,9 @@ extern "C" {
 #include "utils/acl.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
-extern bool  pg_yaap_trace_enabled;
-extern int   pg_yaap_trace_buffer_mb;
-extern char *pg_yaap_trace_output_dir;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <algorithm>
 #include <cerrno>

@@ -19,11 +19,7 @@ extern "C" {
 #include "utils/numeric.h"
 #include "utils/snapmgr.h"
 #include "varatt.h"
-
-extern int  pg_yaap_parallel_max_workers;
-extern int  pg_yaap_jit_mode;
-extern bool pg_yaap_trace_hooks;
-extern bool pg_yaap_trace_execution_path;
+#include "postgres/compat/pg_yaap_guc.h"
 
 extern Datum int8_numeric(PG_FUNCTION_ARGS);
 extern Datum numeric_mul(PG_FUNCTION_ARGS);

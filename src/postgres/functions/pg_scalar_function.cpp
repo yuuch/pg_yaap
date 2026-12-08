@@ -8,9 +8,9 @@ extern "C" {
 #include "nodes/primnodes.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
-
-extern bool pg_yaap_trace_hooks;
 }
+
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/functions/pg_scalar_function.hpp"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../core/vector/data_chunk.hpp"
+#include "core/vector/data_chunk.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
