@@ -12,12 +12,10 @@ namespace {
 inline std::string
 LookupOpNameStr(Oid opno)
 {
-	char *nm = get_opname(opno);
-	if (nm == nullptr)
+	ScopedPallocPtr<char> nm(InvokePgKernelCall([&]() { return get_opname(opno); }));
+	if (!nm)
 		return "";
-	std::string out(nm);
-	pfree(nm);
-	return out;
+	return std::string(nm.get());
 }
 
 inline LogicalType
@@ -723,34 +721,34 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		bool attr_not_null = false;
 		if (rte != nullptr && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
 		{
-			Relation relation = relation_open(rte->relid, NoLock);
-			if (relation != nullptr)
+			ScopedRelation relation = ScopedRelation::Open(rte->relid, NoLock);
+			if (relation)
 			{
-				TupleDesc desc = RelationGetDescr(relation);
+				TupleDesc desc = RelationGetDescr(relation.get());
 				if (var->varattno <= desc->natts)
 				{
 					Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
 					if (!attr->attisdropped && attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 					{
 						if (nullable_by_outer_join)
-						{
-							relation_close(relation, NoLock);
 							throw yaap::UnsupportedQueryException(
 								"Unsupported query shape: outer-joined virtual generated column");
-						}
-						Node *gen_expr = build_generation_expression(relation, var->varattno);
-						relation_close(relation, NoLock);
+						Node *gen_expr = InvokePgKernelCall([&]() {
+							return build_generation_expression(relation.get(), var->varattno);
+						});
+						relation.Close();
 						if (gen_expr == nullptr)
 							throw yaap::UnsupportedQueryException(
 								"Failed to build virtual generated column expression");
-						ChangeVarNodes(gen_expr, 1, var->varno, 0);
-						if (var->varlevelsup > 0)
-							IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
+						InvokePgKernelCall([&]() {
+							ChangeVarNodes(gen_expr, 1, var->varno, 0);
+							if (var->varlevelsup > 0)
+								IncrementVarSublevelsUp(gen_expr, var->varlevelsup, 0);
+						});
 						return BindExpression(gen_expr);
 					}
 					attr_not_null = attr->attnotnull && !nullable_by_outer_join;
 				}
-				relation_close(relation, NoLock);
 			}
 		}
 
@@ -1112,7 +1110,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind ScalarArrayOpExpr LHS");
 
 		const std::string opname = LookupOpNameStr(saop->opno);
-		const Oid opfuncid = get_opcode(saop->opno);
+		const Oid opfuncid = InvokePgKernelCall([&]() { return get_opcode(saop->opno); });
 		if (opname.empty() || !OidIsValid(opfuncid))
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing operator proc");
 
@@ -1126,19 +1124,29 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (con->constisnull)
 				return std::make_unique<yaap::BoundConstantExpression>(
 					yaap::core::Value::Null(LogicalType::Boolean()));
-			Oid elem_type = get_element_type(con->consttype);
+			Oid elem_type = InvokePgKernelCall([&]() { return get_element_type(con->consttype); });
 			if (!OidIsValid(elem_type))
 				throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr non-array RHS");
 			int16 typlen = 0;
 			bool typbyval = false;
 			char typalign = 0;
-			get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
-			Datum *datums = nullptr;
-			bool *nulls = nullptr;
+			InvokePgKernelCall([&]() {
+				get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
+			});
+			Datum *datums_raw = nullptr;
+			bool *nulls_raw = nullptr;
 			int nelems = 0;
-			deconstruct_array(DatumGetArrayTypeP(con->constvalue),
-							  elem_type, typlen, typbyval, typalign,
-							  &datums, &nulls, &nelems);
+			InvokePgKernelCall([&]() {
+				ArrayType *arr_val = DatumGetArrayTypeP(con->constvalue);
+				deconstruct_array(arr_val,
+								  elem_type, typlen, typbyval, typalign,
+								  &datums_raw, &nulls_raw, &nelems);
+				if (reinterpret_cast<struct varlena *>(arr_val) !=
+					reinterpret_cast<struct varlena *>(DatumGetPointer(con->constvalue)))
+					pfree(arr_val);
+			});
+			ScopedPallocPtr<Datum> datums(datums_raw);
+			ScopedPallocPtr<bool> nulls(nulls_raw);
 			if (nelems > 65536)
 				throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold");
 			elem_exprs.reserve(static_cast<size_t>(nelems));
@@ -1147,8 +1155,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					static_cast<uint32_t>(elem_type),
 					-1,
 					static_cast<uint32_t>(saop->inputcollid),
-					static_cast<uintptr_t>(datums[i]),
-					nulls[i]));
+					static_cast<uintptr_t>(datums.get()[i]),
+					nulls.get()[i]));
 			expand_inline = true;
 			all_const_elems = true;
 		}
@@ -1233,7 +1241,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const yaap::BoundColumnRefExpression *base = nullptr;
 				int prefix_len = 0;
 				const bool det_coll =
-					!OidIsValid(saop->inputcollid) || get_collation_isdeterministic(saop->inputcollid);
+					!OidIsValid(saop->inputcollid) ||
+					InvokePgKernelCall([&]() { return get_collation_isdeterministic(saop->inputcollid); });
 				if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
 					GetDatabaseEncoding() == PG_UTF8 &&
 					IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
@@ -1246,7 +1255,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						const auto *c = static_cast<const yaap::BoundConstantExpression *>(ec.get());
 						if (c->IsNull() ||
 							c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-							pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size())) != prefix_len)
+							InvokePgKernelCall([&]() {
+								return pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size()));
+							}) != prefix_len)
 						{
 							prefix_ok = false;
 							break;
@@ -1284,20 +1295,21 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr operand type");
 
 		const Oid arr_oid = exprType(rhs_node);
-		const Oid elem_oid = get_element_type(arr_oid);
+		const Oid elem_oid = InvokePgKernelCall([&]() { return get_element_type(arr_oid); });
 		if (!OidIsValid(elem_oid))
 			throw yaap::UnsupportedQueryException("Unsupported non-array ScalarArrayOpExpr RHS");
 
-		HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(opfuncid));
-		if (!HeapTupleIsValid(proc_tup))
+		ScopedSysCacheTuple proc_tup =
+			ScopedSysCacheTuple::Search1(PROCOID, ObjectIdGetDatum(opfuncid));
+		if (!proc_tup.valid())
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing pg_proc entry");
-		Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup));
+		Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup.get()));
 		const bool is_srf = proc->proretset;
 		const char provol = proc->provolatile;
 		const char propar = proc->proparallel;
 		const bool is_strict = proc->proisstrict;
 		const int pronargs = proc->pronargs;
-		ReleaseSysCache(proc_tup);
+		proc_tup.Reset();
 
 		if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE || pronargs != 2)
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr operator proc not parallel-safe non-volatile binary");
@@ -1440,30 +1452,38 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		int16 typlen = 0;
 		bool typbyval = false;
 		char typalign = 0;
-		get_typlenbyvalalign(arr->element_typeid, &typlen, &typbyval, &typalign);
+		InvokePgKernelCall([&]() {
+			get_typlenbyvalalign(arr->element_typeid, &typlen, &typbyval, &typalign);
+		});
 
 		if (all_const)
 		{
-			Datum *datums = static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
-			bool *nulls = static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
+			ScopedPallocPtr<Datum> datums(InvokePgKernelCall([&]() {
+				return static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
+			}));
+			ScopedPallocPtr<bool> nulls(InvokePgKernelCall([&]() {
+				return static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
+			}));
 			for (int i = 0; i < n; ++i)
 			{
-				datums[i] = const_elems[static_cast<size_t>(i)]->constvalue;
-				nulls[i] = const_elems[static_cast<size_t>(i)]->constisnull;
+				datums.get()[i] = const_elems[static_cast<size_t>(i)]->constvalue;
+				nulls.get()[i] = const_elems[static_cast<size_t>(i)]->constisnull;
 			}
 			int dim = n;
 			int lbound = 1;
-			ArrayType *pg_arr = (n == 0)
-				? construct_empty_array(arr->element_typeid)
-				: construct_md_array(datums, nulls, 1, &dim, &lbound,
-									 arr->element_typeid, typlen, typbyval, typalign);
-			pfree(datums);
-			pfree(nulls);
+			ScopedPallocPtr<ArrayType> pg_arr(InvokePgKernelCall([&]() {
+				return (n == 0)
+					? construct_empty_array(arr->element_typeid)
+					: construct_md_array(datums.get(), nulls.get(), 1, &dim, &lbound,
+										 arr->element_typeid, typlen, typbyval, typalign);
+			}));
+			datums.Reset();
+			nulls.Reset();
 			return BindConstDatum(
 				static_cast<uint32_t>(arr->array_typeid),
 				-1,
 				static_cast<uint32_t>(arr->array_collid),
-				static_cast<uintptr_t>(PointerGetDatum(pg_arr)),
+				static_cast<uintptr_t>(PointerGetDatum(pg_arr.get())),
 				false);
 		}
 

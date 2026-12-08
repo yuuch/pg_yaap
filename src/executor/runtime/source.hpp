@@ -9,17 +9,18 @@
 
 #include <memory>
 
+#include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 
-class GlobalSourceState {
+class GlobalSourceState : public virtual PgMemoryContextObject {
 public:
 	virtual ~GlobalSourceState() = default;
 };
 
-class LocalSourceState {
+class LocalSourceState : public virtual PgMemoryContextObject {
 public:
 	virtual ~LocalSourceState() = default;
 };

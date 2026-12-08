@@ -35,6 +35,7 @@ extern "C" {
 #include <memory>
 
 #include "common/memory.hpp"  // IWYU pragma: keep
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/pipeline.hpp"
@@ -181,6 +182,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 
 			PG_TRY();
 			{
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
 				WorkerTaskRuntime rt;
 				rt.exec_ctx = ExecCtx{epoch_mcxt, dsa, worker_index, ctl};
 				rt.control = ctl;
@@ -291,16 +293,18 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						                     YaapTraceTaskOutcome::OK));
 					PG_TRY();
 					{
-						if (task->Execute() != TaskExecutionResult::TASK_FINISHED)
-							ereport(ERROR, (errmsg("pg_yaap: whole pipeline task did not finish")));
-						const YaapTraceTaskOutcome outcome = WorkerShutdownRequested(ctl)
-							? YaapTraceTaskOutcome::CANCELLED
-							: YaapTraceTaskOutcome::OK;
-						YaapTraceEnd(&task_trace_scope,
-						             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
-						CHECK_FOR_INTERRUPTS();
-						if (!WorkerShutdownRequested(ctl))
-							scheduler.CompleteTask(desc.event_id);
+						yaap::postgres::InvokeWithCppToPgBridge([&]() {
+							if (task->Execute() != TaskExecutionResult::TASK_FINISHED)
+								ereport(ERROR, (errmsg("pg_yaap: whole pipeline task did not finish")));
+							const YaapTraceTaskOutcome outcome = WorkerShutdownRequested(ctl)
+								? YaapTraceTaskOutcome::CANCELLED
+								: YaapTraceTaskOutcome::OK;
+							YaapTraceEnd(&task_trace_scope,
+							             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
+							CHECK_FOR_INTERRUPTS();
+							if (!WorkerShutdownRequested(ctl))
+								scheduler.CompleteTask(desc.event_id);
+						});
 					}
 					PG_CATCH();
 					{
@@ -327,6 +331,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				rt.per_pipeline.clear();
 				owned_pipelines.clear();
+				});
 			}
 			PG_CATCH();
 			{
@@ -404,8 +409,10 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     volatile bool detached = false;
     PG_TRY();
     {
-        ExecuteWorkerQueryAttached(seg, toc, ctl, dsa_buf, queue_buf,
-                                   ParallelWorkerNumber, &detached);
+        yaap::postgres::InvokeWithCppToPgBridge([&]() {
+            ExecuteWorkerQueryAttached(seg, toc, ctl, dsa_buf, queue_buf,
+                                       ParallelWorkerNumber, &detached);
+        });
     }
     PG_CATCH();
     {

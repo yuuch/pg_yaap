@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include "postgres/binding/plan_capability_validator.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 #include "core/vector/data_chunk.hpp"
@@ -539,10 +540,10 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 	if (scan.relid == 0)
 		return Reject("table scan relid is invalid");
 
-	Relation rel = relation_open(scan.relid, AccessShareLock);
-	if (rel == nullptr)
+	ScopedRelation rel = ScopedRelation::Open(scan.relid, AccessShareLock);
+	if (!rel)
 		return Reject("table scan relation_open failed");
-	TupleDesc tupdesc = RelationGetDescr(rel);
+	TupleDesc tupdesc = RelationGetDescr(rel.get());
 
 	if (scan.projected_columns.empty())
 	{
@@ -554,49 +555,28 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 				continue;
 			++non_dropped;
 			if (static_cast<size_t>(attidx) >= scan.column_types.size())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan column index out of range");
-			}
 			const LogicalType &lt = scan.column_types[attidx].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projects unsupported column type");
-			}
 		}
 		if (non_dropped == 0)
-		{
-			relation_close(rel, AccessShareLock);
 			return Reject("table scan relation has no non-dropped columns");
-		}
 	}
 	else
 	{
 		for (const yaap::ProjectionIndex &proj : scan.projected_columns)
 		{
 			if (proj.index >= static_cast<size_t>(tupdesc->natts))
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projected column index out of range");
-			}
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(proj.index));
 			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projected column index dropped or virtual generated");
-			}
 			if (proj.index >= scan.column_types.size())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("projected column index out of range");
-			}
 			const LogicalType &lt = scan.column_types[proj.index].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projects unsupported column type");
-			}
 		}
 	}
 	if (scan.is_partitioned)
@@ -604,10 +584,7 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 		for (const auto &leaf : scan.partitions)
 		{
 			if (leaf.relid == 0)
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("partitioned scan leaf relid is invalid");
-			}
 			if (scan.projected_columns.empty())
 			{
 				for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
@@ -617,10 +594,7 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 						continue;
 					if (static_cast<size_t>(attidx) >= leaf.parent_to_leaf_attno.size() ||
 						leaf.parent_to_leaf_attno[attidx] <= 0)
-					{
-						relation_close(rel, AccessShareLock);
 						return Reject("partition leaf missing parent column attno mapping");
-					}
 				}
 			}
 			else
@@ -629,10 +603,7 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 				{
 					if (proj.index >= leaf.parent_to_leaf_attno.size() ||
 						leaf.parent_to_leaf_attno[proj.index] <= 0)
-					{
-						relation_close(rel, AccessShareLock);
 						return Reject("partition leaf missing projected column attno mapping");
-					}
 				}
 			}
 		}
@@ -641,19 +612,13 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 	{
 		if (scan.tablesample.method != yaap::TableSampleMethod::SYSTEM &&
 			scan.tablesample.method != yaap::TableSampleMethod::BERNOULLI)
-		{
-			relation_close(rel, AccessShareLock);
 			return Reject("unsupported TABLESAMPLE method");
-		}
 		if (std::isnan(scan.tablesample.sample_percent) ||
 			scan.tablesample.sample_percent < 0.0 ||
 			scan.tablesample.sample_percent > 100.0)
-		{
-			relation_close(rel, AccessShareLock);
 			return Reject("TABLESAMPLE percentage out of range");
-		}
 	}
-	relation_close(rel, AccessShareLock);
+	rel.Close();
 
 	for (const yaap::Expression *f : scan.filters)
 	{

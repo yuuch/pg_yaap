@@ -35,12 +35,33 @@ extern "C" {
 sigjmp_buf *PG_exception_stack = nullptr;
 ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
+MemoryContext ErrorContext = nullptr;
+MemoryContext TopMemoryContext = nullptr;
 
 extern "C" {
 
 bool  pg_yaap_trace_enabled = false;
 int   pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = const_cast<char *>("");
+
+void *palloc(Size size) { return std::malloc(size ? size : 1); }
+void pfree(void *ptr) { std::free(ptr); }
+char *pstrdup(const char *in)
+{
+	const size_t n = std::strlen(in) + 1;
+	char *out = static_cast<char *>(palloc(n));
+	std::memcpy(out, in, n);
+	return out;
+}
+MemoryContext
+AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size)
+{
+	return nullptr;
+}
+void FreeErrorData(ErrorData *edata) { std::free(edata); }
+void ReThrowError(ErrorData *) { std::abort(); }
+ErrorData *CopyErrorData(void) { return nullptr; }
+int errcode(int) { return 0; }
 
 struct FakeDsaHeader {
 	pg_atomic_uint64 offset;

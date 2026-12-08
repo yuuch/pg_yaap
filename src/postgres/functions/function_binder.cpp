@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
@@ -67,12 +68,10 @@ ToLowerAscii(std::string s)
 inline std::string
 LookupProcName(Oid func_oid)
 {
-	char *name = get_func_name(func_oid);
-	if (name == nullptr)
+	ScopedPallocPtr<char> name(InvokePgKernelCall([&]() { return get_func_name(func_oid); }));
+	if (!name)
 		return "pg_fn_" + std::to_string(func_oid);
-	std::string out(name);
-	pfree(name);
-	return out;
+	return std::string(name.get());
 }
 
 inline bool
@@ -156,16 +155,20 @@ MakeNativeCall(const std::string &name,
 }
 
 inline bool
-IsDeterministicCollation(uint32_t collid) noexcept
+IsDeterministicCollation(uint32_t collid)
 {
 	return !OidIsValid(static_cast<Oid>(collid)) ||
-		   get_collation_isdeterministic(static_cast<Oid>(collid));
+		   InvokePgKernelCall([&]() {
+			   return get_collation_isdeterministic(static_cast<Oid>(collid));
+		   });
 }
 
 inline bool
-IsCCollation(uint32_t collid) noexcept
+IsCCollation(uint32_t collid)
 {
-	return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
+	return InvokePgKernelCall([&]() {
+		return pg_yaap_compat_collation_is_c(static_cast<Oid>(collid));
+	});
 }
 
 /*
@@ -181,7 +184,9 @@ IsAsciiCaseCollation(uint32_t collid)
 {
 	if (!OidIsValid(static_cast<Oid>(collid)))
 		return false;
-	const pg_locale_t loc = pg_newlocale_from_collation(static_cast<Oid>(collid));
+	const pg_locale_t loc = InvokePgKernelCall([&]() {
+		return pg_newlocale_from_collation(static_cast<Oid>(collid));
+	});
 	return loc != nullptr && loc->ctype_is_c;
 }
 
@@ -390,11 +395,12 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 		throw yaap::UnsupportedQueryException(
 			"Unsupported query shape: host function oid/arity unsupported for " + func_name);
 
-	HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(static_cast<Oid>(func_oid)));
-	if (!HeapTupleIsValid(proc_tup))
+	ScopedSysCacheTuple proc_tup =
+		ScopedSysCacheTuple::Search1(PROCOID, ObjectIdGetDatum(static_cast<Oid>(func_oid)));
+	if (!proc_tup.valid())
 		throw yaap::UnsupportedQueryException("Unsupported query shape: unknown pg_proc oid " + std::to_string(func_oid));
 
-	Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup));
+	Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup.get()));
 	const bool is_srf = proc->proretset;
 	const char provol = proc->provolatile;
 	const char propar = proc->proparallel;
@@ -405,7 +411,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	std::vector<Oid> proc_arg_oids(pronargs);
 	for (int i = 0; i < pronargs; ++i)
 		proc_arg_oids[i] = proc->proargtypes.values[i];
-	ReleaseSysCache(proc_tup);
+	proc_tup.Reset();
 
 	if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE)
 		throw yaap::UnsupportedQueryException(
@@ -1282,10 +1288,12 @@ FunctionBinder::BindCoerceViaIO(std::unique_ptr<yaap::Expression> child,
 		((dst_type_oid == VARCHAROID || dst_type_oid == BPCHAROID) && dst_typmod < VARHDRSZ))
 	{
 		int32 tm = src_typmod;
-		Oid canonical_src = getBaseTypeAndTypmod(static_cast<Oid>(src_type_oid), &tm);
+		Oid canonical_src = InvokePgKernelCall([&]() {
+			return getBaseTypeAndTypmod(static_cast<Oid>(src_type_oid), &tm);
+		});
 		Oid typoutput = InvalidOid;
 		bool typisvarlena = false;
-		getTypeOutputInfo(canonical_src, &typoutput, &typisvarlena);
+		InvokePgKernelCall([&]() { getTypeOutputInfo(canonical_src, &typoutput, &typisvarlena); });
 		if (OidIsValid(typoutput))
 		{
 			BoundFunction bf = MakeHostScalarBinding(

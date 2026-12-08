@@ -187,6 +187,10 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 				eval_ctx, batch, prog, expr.first_step_idx, expr.n_steps);
 		}
 		scratch.ResetScratchEphemeralState();
+		if (chunk.has_any_dictionary())
+			chunk.materialize_dictionaries();
+		if (chunk.has_any_constant())
+			chunk.materialize_constants();
 	}
 	catch (const CoreEvalError &e)
 	{
@@ -196,11 +200,29 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
 					  e.what() != nullptr ? e.what() : "expression evaluation failed");
 	}
+	catch (const std::length_error &e)
+	{
+		ok = false;
+		host_sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "expression evaluation program limit exceeded");
+	}
+	catch (const std::bad_alloc &)
+	{
+		ok = false;
+		host_sqlstate = ERRCODE_OUT_OF_MEMORY;
+		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: out of memory during expression evaluation");
+	}
 	catch (const std::exception &e)
 	{
 		ok = false;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
 					  e.what() != nullptr ? e.what() : "expression evaluation exception");
+	}
+	catch (...)
+	{
+		ok = false;
+		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: unexpected expression evaluation exception");
 	}
 	if (!ok)
 	{
@@ -208,11 +230,6 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
 				 errmsg("%s", err_buf)));
 	}
-
-	if (chunk.has_any_dictionary())
-		chunk.materialize_dictionaries();
-	if (chunk.has_any_constant())
-		chunk.materialize_constants();
 }
 
 uint16_t
@@ -249,11 +266,29 @@ EvalExprProgramSelect(ExecCtx &ctx,
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
 					  e.what() != nullptr ? e.what() : "filter selection evaluation failed");
 	}
+	catch (const std::length_error &e)
+	{
+		ok = false;
+		host_sqlstate = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+		std::snprintf(err_buf, sizeof(err_buf), "%s",
+					  e.what() != nullptr ? e.what() : "filter selection program limit exceeded");
+	}
+	catch (const std::bad_alloc &)
+	{
+		ok = false;
+		host_sqlstate = ERRCODE_OUT_OF_MEMORY;
+		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: out of memory during filter evaluation");
+	}
 	catch (const std::exception &e)
 	{
 		ok = false;
 		std::snprintf(err_buf, sizeof(err_buf), "%s",
 					  e.what() != nullptr ? e.what() : "filter selection evaluation exception");
+	}
+	catch (...)
+	{
+		ok = false;
+		std::snprintf(err_buf, sizeof(err_buf), "pg_yaap: unexpected filter evaluation exception");
 	}
 	if (!ok)
 	{

@@ -17,6 +17,7 @@ extern int pg_yaap_parallel_max_workers;
 #include <cstring>
 
 #include "common/dsa_allocation.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "types/temporal_compare.hpp"
 #include "common/cancel.hpp"
@@ -712,6 +713,7 @@ PhysicalTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
 			global.global_tdc = DsaPointerIsValid(global.payload->tdc_dp)
 				? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
 				: nullptr;
@@ -771,6 +773,7 @@ PhysicalTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					elog(ERROR, "pg_yaap: global top-N row capacity exceeded");
 				Scatter(global.layout, global.global_tdc, dst, in, row_idx);
 			}
+			});
 		}
 		PG_CATCH();
 		{
@@ -806,6 +809,7 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		global.global_tdc = DsaPointerIsValid(global.payload->tdc_dp)
 			? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
 			: nullptr;
@@ -885,6 +889,7 @@ PhysicalTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				CopyStoredRow(global.layout, local.local_tdc, src_row, global.global_tdc, dst);
 			}
 		}
+		});
 	}
 	PG_CATCH();
 	{

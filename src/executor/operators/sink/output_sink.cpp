@@ -22,6 +22,7 @@ extern "C" {
 #include "utils/wait_event.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
@@ -620,7 +621,9 @@ LeaderOutputSession::Startup()
 	}
 	PG_TRY();
 	{
-		dest_->rStartup(dest_, operation_, tupdesc_);
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			dest_->rStartup(dest_, operation_, tupdesc_);
+		});
 	}
 	PG_FINALLY();
 	{
@@ -734,7 +737,9 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 		PushActiveSnapshot(snapshot_);
 		PG_TRY();
 		{
-			result = EmitChunkDirectInternal(in);
+			result = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				return EmitChunkDirectInternal(in);
+			});
 		}
 		PG_FINALLY();
 		{
@@ -884,7 +889,9 @@ LeaderOutputSession::DrainReadyRingSlots()
 		PushActiveSnapshot(snapshot_);
 		PG_TRY();
 		{
-			result = DrainReadyRingSlotsInternal();
+			result = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				return DrainReadyRingSlotsInternal();
+			});
 		}
 		PG_FINALLY();
 		{
@@ -915,7 +922,9 @@ LeaderOutputSession::Shutdown()
 		}
 		PG_TRY();
 		{
-			dest_->rShutdown(dest_);
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				dest_->rShutdown(dest_);
+			});
 		}
 		PG_FINALLY();
 		{
@@ -985,7 +994,9 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 	LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
-		InitializeOutputRingLocked(ctx, payload, layout, layout_dp);
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			InitializeOutputRingLocked(ctx, payload, layout, layout_dp);
+		});
 	}
 	PG_FINALLY();
 	{

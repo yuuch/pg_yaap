@@ -10,10 +10,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace yaap::core {
 
@@ -22,7 +24,16 @@ inline constexpr size_t kVectorSimdAlignment = 64;
 inline constexpr uint16_t kDataChunkInlineSlots = 16;
 inline constexpr uint16_t kDataChunkMaxSlots = 192;
 inline constexpr uint32_t kVecStringInlineOffset = UINT32_MAX;
-inline constexpr uint32_t kMaxDataChunkStringBytes = 16u * 1024u * 1024u;
+/* Matches PostgreSQL MaxAllocSize (1 GiB - 1), the maximum valid varlena payload. */
+inline constexpr uint32_t kMaxDataChunkStringBytes = 0x3fffffffu;
+/* Soft per-chunk string payload target (8 MiB) so multi-row TOAST scans yield
+ * chunks early instead of packing 2048 large varlenas into one DataChunk. */
+inline constexpr size_t kTargetDataChunkStringBytes = 8u * 1024u * 1024u;
+/* Maximum string arena capacity retained across DataChunk::reset_lightweight()
+ * (4 MiB); larger transient TOAST buffers are released immediately. */
+inline constexpr size_t kMaxRetainedChunkStringArenaBytes = 4u * 1024u * 1024u;
+/* Threshold (16 MiB) above which ChunkByteArena stops 2x capacity doubling. */
+inline constexpr size_t kChunkArenaLinearGrowthThreshold = 16u * 1024u * 1024u;
 
 /*
  * Host-pluggable allocator operations for DataChunk slabs, byte arenas, and
@@ -65,6 +76,136 @@ struct ChunkMemoryResource {
 		use_ops->free_ptr(context, ptr);
 	}
 };
+
+/*
+ * Host-allocator-backed base class and STL allocator for core runtime objects
+ * (ExprProgram, MaskFrame, HostScalarFunction) so allocations bind to the active
+ * PostgreSQL MemoryContext in the extension while falling back to the C++ heap
+ * in standalone core unit tests.
+ */
+class CoreHostObject {
+public:
+	static constexpr std::size_t kDefaultNewAlign =
+#ifdef __STDCPP_DEFAULT_NEW_ALIGNMENT__
+		(__STDCPP_DEFAULT_NEW_ALIGNMENT__ > alignof(std::max_align_t))
+			? __STDCPP_DEFAULT_NEW_ALIGNMENT__
+			: alignof(std::max_align_t);
+#else
+		alignof(std::max_align_t);
+#endif
+
+	static void *operator new(std::size_t size)
+	{
+		const ChunkAllocatorOps *ops = GetDefaultChunkAllocatorOps();
+		return ops->alloc_aligned(
+			ops->capture_context(), size, kDefaultNewAlign, false);
+	}
+
+	static void *operator new(std::size_t size, std::align_val_t al)
+	{
+		const ChunkAllocatorOps *ops = GetDefaultChunkAllocatorOps();
+		const size_t align = std::max<size_t>(static_cast<size_t>(al), kDefaultNewAlign);
+		return ops->alloc_aligned(ops->capture_context(), size, align, false);
+	}
+
+	static void operator delete(void *ptr) noexcept
+	{
+		if (ptr != nullptr)
+			GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+	}
+
+	static void operator delete(void *ptr, std::size_t) noexcept
+	{
+		if (ptr != nullptr)
+			GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+	}
+
+	static void operator delete(void *ptr, std::align_val_t) noexcept
+	{
+		if (ptr != nullptr)
+			GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+	}
+
+	static void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept
+	{
+		if (ptr != nullptr)
+			GetDefaultChunkAllocatorOps()->free_ptr(nullptr, ptr);
+	}
+};
+
+template <typename T>
+class CoreHostAllocator {
+public:
+	using value_type = T;
+	using propagate_on_container_move_assignment = std::true_type;
+
+	CoreHostAllocator() noexcept
+		: ops_(GetDefaultChunkAllocatorOps()),
+		  context_(ops_->capture_context())
+	{
+	}
+
+	explicit CoreHostAllocator(const ChunkAllocatorOps *ops, void *context = nullptr) noexcept
+		: ops_(ops != nullptr ? ops : GetDefaultChunkAllocatorOps()),
+		  context_(context != nullptr ? context : ops_->capture_context())
+	{
+	}
+
+	template <typename U>
+	CoreHostAllocator(const CoreHostAllocator<U> &other) noexcept
+		: ops_(other.ops()),
+		  context_(other.context())
+	{
+	}
+
+	CoreHostAllocator select_on_container_copy_construction() const noexcept
+	{
+		return CoreHostAllocator();
+	}
+
+	T *allocate(std::size_t n)
+	{
+		if (n > (std::numeric_limits<std::size_t>::max() / sizeof(T)))
+			throw std::bad_array_new_length();
+		const ChunkAllocatorOps *use_ops = (ops_ != nullptr) ? ops_ : GetDefaultChunkAllocatorOps();
+		void *ctx = (context_ != nullptr) ? context_ : use_ops->capture_context();
+		constexpr size_t kAlign = alignof(T) > sizeof(void *) ? alignof(T) : sizeof(void *);
+		return static_cast<T *>(use_ops->alloc_aligned(ctx, n * sizeof(T), kAlign, false));
+	}
+
+	void deallocate(T *ptr, std::size_t) noexcept
+	{
+		if (ptr == nullptr)
+			return;
+		const ChunkAllocatorOps *use_ops = (ops_ != nullptr) ? ops_ : GetDefaultChunkAllocatorOps();
+		use_ops->free_ptr(context_, ptr);
+	}
+
+	const ChunkAllocatorOps *ops() const noexcept { return ops_; }
+	void *context() const noexcept { return context_; }
+
+	template <typename U>
+	bool operator==(const CoreHostAllocator<U> &other) const noexcept
+	{
+		return ops_ == other.ops() && context_ == other.context();
+	}
+
+	template <typename U>
+	bool operator!=(const CoreHostAllocator<U> &other) const noexcept
+	{
+		return !(*this == other);
+	}
+
+private:
+	template <typename>
+	friend class CoreHostAllocator;
+
+	const ChunkAllocatorOps *ops_;
+	void *context_;
+};
+
+template <typename T>
+using CoreHostVector = std::vector<T, CoreHostAllocator<T>>;
 
 struct SelectionVector {
 	uint16_t row_ids[kDefaultChunkCapacity];
@@ -384,6 +525,45 @@ public:
 	bool empty() const noexcept { return size_ == 0; }
 	void clear() noexcept { size_ = 0; }
 
+	void release_if_oversized(size_t max_retained_bytes) noexcept
+	{
+		size_ = 0;
+		if (__builtin_expect(capacity_ > max_retained_bytes && data_ != nullptr, 0))
+		{
+			const ChunkAllocatorOps *use_ops = (ops_ != nullptr) ? ops_ : GetDefaultChunkAllocatorOps();
+			use_ops->free_ptr(context_, data_);
+			data_ = nullptr;
+			capacity_ = 0;
+		}
+	}
+
+	static size_t compute_next_capacity(size_t current_cap, size_t required) noexcept
+	{
+		if (required <= kChunkArenaLinearGrowthThreshold)
+		{
+			const size_t doubled = std::max<size_t>(4096u, current_cap * 2u);
+			return std::max<size_t>(
+				required,
+				std::min<size_t>(doubled, kChunkArenaLinearGrowthThreshold));
+		}
+		/* Above 16 MiB, stop blind 2x doubling: align up to 64 KiB with bounded
+		 * slack when growing an existing buffer, and avoid crossing MaxAllocSize
+		 * unless required itself exceeds kMaxDataChunkStringBytes. */
+		const size_t slack = (current_cap > 0)
+			? std::min<size_t>(current_cap / 8u, 4u * 1024u * 1024u)
+			: 0u;
+		constexpr size_t kAlign = 64u * 1024u;
+		size_t target = required + slack;
+		if (target < required)
+			target = required;
+		const size_t aligned = (target + (kAlign - 1u)) & ~(kAlign - 1u);
+		if (aligned >= required)
+			target = aligned;
+		if (required <= kMaxDataChunkStringBytes && target > kMaxDataChunkStringBytes)
+			target = kMaxDataChunkStringBytes;
+		return target;
+	}
+
 	void reserve(size_t new_cap)
 	{
 		if (new_cap <= capacity_)
@@ -438,7 +618,7 @@ public:
 			return;
 		const size_t required = size_ + len;
 		if (__builtin_expect(required > capacity_, 0))
-			reserve(std::max<size_t>(required, std::max<size_t>(4096u, capacity_ * 2u)));
+			reserve(compute_next_capacity(capacity_, required));
 		std::memcpy(data_ + size_, src, len);
 		size_ = required;
 	}
@@ -906,6 +1086,11 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		any_cross_slot_dict = false;
 	}
 
+	inline bool string_budget_reached() const noexcept
+	{
+		return __builtin_expect(string_arena.size() >= kTargetDataChunkStringBytes, 0);
+	}
+
 	void reset_lightweight() noexcept
 	{
 		count = 0;
@@ -913,7 +1098,7 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		has_selection = false;
 		clear_dictionaries();
 		clear_constants();
-		string_arena.clear();
+		string_arena.release_if_oversized(kMaxRetainedChunkStringArenaBytes);
 		for (uint16_t slot = 0; slot < validity_masks.max_slot_count; ++slot)
 		{
 			if (ValidityMask<Capacity> *vm = validity_masks.try_get(slot))
@@ -1610,12 +1795,17 @@ struct alignas(kVectorSimdAlignment) DataChunk {
 		if (len == 0 || data == nullptr)
 			return ref;
 		if (len > kMaxDataChunkStringBytes)
-			throw std::length_error("pg_yaap suspicious string length while materializing DataChunk");
+			throw std::length_error("pg_yaap string length exceeds PostgreSQL varlena limit while materializing DataChunk");
 		std::memcpy(&ref.prefix, data, len > 8 ? 8 : len);
 		if (len <= 8)
 		{
 			ref.offset = kVecStringInlineOffset;
 			return ref;
+		}
+		if (string_arena.size() >= static_cast<size_t>(kVecStringInlineOffset) ||
+			string_arena.size() + static_cast<size_t>(len) > static_cast<size_t>(kVecStringInlineOffset))
+		{
+			throw std::length_error("pg_yaap DataChunk string arena offset exceeds 32-bit VecStringRef limit");
 		}
 		ref.offset = static_cast<uint32_t>(string_arena.size());
 		string_arena.append(data, len);

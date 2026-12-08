@@ -8,17 +8,18 @@
 
 #include <memory>
 
+#include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 
-class GlobalSinkState {
+class GlobalSinkState : public virtual PgMemoryContextObject {
 public:
 	virtual ~GlobalSinkState() = default;
 };
 
-class LocalSinkState {
+class LocalSinkState : public virtual PgMemoryContextObject {
 public:
 	virtual ~LocalSinkState() = default;
 

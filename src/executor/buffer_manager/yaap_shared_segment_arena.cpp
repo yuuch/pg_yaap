@@ -39,9 +39,9 @@ ResolveDesc(dsa_area *dsa, dsa_pointer dp)
 }
 
 static uint64_t
-SegmentAllocationBytes(const YaapSharedSegmentArena *arena)
+SegmentAllocationBytes(uint32_t payload_capacity)
 {
-	return sizeof(YaapSharedSegmentDesc) + arena->segment_size;
+	return sizeof(YaapSharedSegmentDesc) + static_cast<uint64_t>(payload_capacity);
 }
 
 static YaapSegmentHandle
@@ -54,9 +54,9 @@ static YaapSharedSegmentDesc *
 AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 				YaapSharedSegmentArena *arena, dsa_pointer arena_dp,
 				uint32_t owner_worker, uint64_t owner_tag, bool already_charged,
-				bool zero_payload = true)
+				bool zero_payload, uint32_t payload_capacity)
 {
-	const uint64_t bytes = SegmentAllocationBytes(arena);
+	const uint64_t bytes = SegmentAllocationBytes(payload_capacity);
 	if (!already_charged)
 	{
 		if (!YaapBufferTryChargeExternalBytes(state, bytes))
@@ -75,8 +75,8 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	{
 		desc_dp = dsa_allocate0(dsa, sizeof(YaapSharedSegmentDesc));
 		payload_dp = zero_payload
-			? dsa_allocate0(dsa, arena->segment_size)
-			: dsa_allocate(dsa, arena->segment_size);
+			? dsa_allocate0(dsa, payload_capacity)
+			: dsa_allocate(dsa, payload_capacity);
 		auto *segment = ResolveDesc(dsa, desc_dp);
 		if (segment == nullptr || !DsaPointerIsValid(payload_dp))
 			ereport(ERROR, (errmsg("pg_yaap: shared segment allocation failed")));
@@ -85,7 +85,7 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 		segment->generation = 1;
 		segment->owner_worker = owner_worker;
 		segment->owner_tag = owner_tag;
-		segment->capacity = arena->segment_size;
+		segment->capacity = payload_capacity;
 		segment->used = 0;
 		segment->payload_dp = payload_dp;
 		segment->self_dp = desc_dp;
@@ -736,14 +736,17 @@ YaapSharedSegmentResolve(dsa_area *dsa, dsa_pointer arena_dp,
 YaapSegmentHandle
 YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 							   dsa_pointer arena_dp, uint32_t owner_worker,
-							   uint64_t owner_tag, bool zero_payload)
+							   uint64_t owner_tag, bool zero_payload,
+							   uint32_t min_capacity)
 {
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
 	if (arena == nullptr || state == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: invalid shared segment allocation state")));
+	const uint32_t target_capacity =
+		(min_capacity > arena->segment_size) ? min_capacity : arena->segment_size;
 	YaapSharedSegmentDesc *segment = nullptr;
 	SpinLockAcquire(&arena->mutex);
-	if (DsaPointerIsValid(arena->free_segment_dp))
+	if (target_capacity == arena->segment_size && DsaPointerIsValid(arena->free_segment_dp))
 	{
 		segment = ResolveDesc(dsa, arena->free_segment_dp);
 		if (segment == nullptr || arena->free_segment_count == 0)
@@ -804,7 +807,7 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 	}
 	SpinLockRelease(&arena->mutex);
 	segment = AllocateNew(dsa, state, arena, arena_dp, owner_worker, owner_tag, false,
-		zero_payload);
+		zero_payload, target_capacity);
 	pg_atomic_write_u32(&segment->state,
 		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL));
 	return HandleFor(segment);
@@ -931,7 +934,7 @@ YaapSharedSegmentRetire(dsa_area *dsa, YaapBufferSharedState *state,
 		SpinLockRelease(&arena->mutex);
 		return true;
 	}
-	if (discard_payload)
+	if (discard_payload || segment->capacity != arena->segment_size)
 	{
 		/* Completed partition pairs will never read this image again. Claim
 		 * RETIRED before dropping the payload, so a competing evictor cannot

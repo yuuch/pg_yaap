@@ -1,5 +1,6 @@
 #include "common/dsa_allocation.hpp"
 #include "operators/join/physical_hash_join_probe.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 extern "C" {
 #include "miscadmin.h"
@@ -1165,7 +1166,7 @@ bool ReadProbeChunk(ExecCtx &ctx, PhysicalHashJoinProbe &op, ProbeSourceGlobal &
 
 
 /* Process-private state; only the POD ProbePayload is shared across workers. */
-struct HybridProbeState final : OperatorState, PgMemoryContextObject {
+struct HybridProbeState final : OperatorState {
 	ProbePayload *payload;
 	buffer::YaapBufferSharedState *buffer_budget;
 	std::unique_ptr<GlobalSinkState> sink_global;
@@ -1566,27 +1567,29 @@ SourceResultType PhysicalHashJoinProbe::GetData(ExecCtx &ctx, PipelineChunk &out
 	SourceResultType result = SourceResultType::FINISHED;
 	PG_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
 	{
-		for (;;) {
-			CHECK_FOR_INTERRUPTS();
-			if (PipelineCancelRequested(ctx) || (global.payload->hybrid &&
-				pg_atomic_read_u32(&global.payload->abandoned))) break;
-			if (local.partition == UINT32_MAX) {
-				const auto claim = ClaimPair(ctx, *this, global, local);
-				if (claim == PairClaimResult::EXHAUSTED) break;
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			for (;;) {
+				CHECK_FOR_INTERRUPTS();
+				if (PipelineCancelRequested(ctx) || (global.payload->hybrid &&
+					pg_atomic_read_u32(&global.payload->abandoned))) break;
+				if (local.partition == UINT32_MAX) {
+					const auto claim = ClaimPair(ctx, *this, global, local);
+					if (claim == PairClaimResult::EXHAUSTED) break;
 
-				if (Pairs(ctx, global.payload)[local.partition].rows == 0) {
-					CompletePair(ctx, *this, global, local);
-					continue;
+					if (Pairs(ctx, global.payload)[local.partition].rows == 0) {
+						CompletePair(ctx, *this, global, local);
+						continue;
+					}
 				}
+				if (local.have_input) {
+					const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
+					if (r == OperatorResultType::HAVE_MORE_OUTPUT) { result = SourceResultType::HAVE_MORE_OUTPUT; break; }
+					local.have_input = false;
+				}
+				if (ReadProbeChunk(ctx, *this, global, local)) { local.have_input = true; continue; }
+				CompletePair(ctx, *this, global, local);
 			}
-			if (local.have_input) {
-				const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
-				if (r == OperatorResultType::HAVE_MORE_OUTPUT) { result = SourceResultType::HAVE_MORE_OUTPUT; break; }
-				local.have_input = false;
-			}
-			if (ReadProbeChunk(ctx, *this, global, local)) { local.have_input = true; continue; }
-			CompletePair(ctx, *this, global, local);
-		}
+		});
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
 	return result;

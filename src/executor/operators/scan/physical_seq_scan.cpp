@@ -1537,7 +1537,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			BuildSinglePassDeformBindings(out_schema, local, out, single_pass_bindings);
 			while (out.count == 0)
 			{
-				while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+				while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 				{
 					if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 15u))
 					{
@@ -1571,6 +1571,18 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 						HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
 						if (hdr == nullptr)
 							continue;
+						if (__builtin_expect((hdr->t_infomask & HEAP_HASEXTERNAL) != 0, 0))
+						{
+							if (batch_n > 0)
+							{
+								--local.page_visible_index;
+								break;
+							}
+							batch_hdrs[batch_n] = hdr;
+							batch_offs[batch_n] = offnum;
+							++batch_n;
+							break;
+						}
 						batch_hdrs[batch_n] = hdr;
 						batch_offs[batch_n] = offnum;
 						++batch_n;
@@ -1613,7 +1625,7 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		}
 		else
 		{
-			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 			{
 				if (PipelineCancelRequestedEvery(ctx, tuple_checks++, 15u))
 				{
@@ -1650,6 +1662,18 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 						HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
 						if (hdr == nullptr)
 							continue;
+						if (__builtin_expect(!zero_col_output && (hdr->t_infomask & HEAP_HASEXTERNAL) != 0, 0))
+						{
+							if (batch_n > 0)
+							{
+								--local.page_visible_index;
+								break;
+							}
+							batch_hdrs[batch_n] = hdr;
+							batch_offs[batch_n] = offnum;
+							++batch_n;
+							break;
+						}
 						batch_hdrs[batch_n] = hdr;
 						batch_offs[batch_n] = offnum;
 						++batch_n;
@@ -1687,6 +1711,18 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 						HeapTupleHeader hdr = (HeapTupleHeader) PageGetItem(page, lpp);
 						if (hdr == nullptr)
 							continue;
+						if (__builtin_expect((hdr->t_infomask & HEAP_HASEXTERNAL) != 0, 0))
+						{
+							if (cand_n > 0)
+							{
+								--local.page_visible_index;
+								break;
+							}
+							cand_hdrs[cand_n] = hdr;
+							cand_offs[cand_n] = offnum;
+							++cand_n;
+							break;
+						}
 						cand_hdrs[cand_n] = hdr;
 						cand_offs[cand_n] = offnum;
 						++cand_n;
@@ -1819,7 +1855,12 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			return SourceResultType::FINISHED;
 		}
 
-		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE)
+		const bool has_unread_on_page =
+			!local.exhausted &&
+			local.scan_desc != nullptr &&
+			BufferIsValid(local.scan_desc->rs_cbuf) &&
+			local.page_visible_index < local.scan_desc->rs_ntuples;
+		if (out.count >= PIPELINE_DEFAULT_CHUNK_SIZE || (out.count > 0 && has_unread_on_page))
 		{
 			if (first_call && pg_yaap_trace_execution_path)
 			{

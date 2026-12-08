@@ -59,17 +59,17 @@ public:
 };
 
 struct WindowLocalTopKBuffer {
-	std::vector<uint8_t> row_bytes;
-	std::vector<char>    str_heap;
-	uint32_t             row_count = 0;
-	size_t               next_prune_at = 4096;
+	PgVector<uint8_t> row_bytes;
+	PgVector<char>    str_heap;
+	uint32_t          row_count = 0;
+	size_t            next_prune_at = 4096;
 };
 
 class WindowLocalSinkState final : public LocalSinkState {
 public:
-	std::vector<buffer::YaapSegmentedTdc> writers;
-	std::vector<bool> initialized;
-	std::vector<WindowLocalTopKBuffer> topk_bufs;
+	PgVector<buffer::YaapSegmentedTdc> writers;
+	PgVector<uint8_t> initialized;
+	PgVector<WindowLocalTopKBuffer> topk_bufs;
 };
 
 class WindowGlobalSourceState final : public GlobalSourceState {
@@ -99,11 +99,11 @@ struct WindowPinnedSeg {
 };
 
 struct WindowFuncOutputCol {
-	std::vector<int64_t> int64_vals;
-	std::vector<NumericWideInt> wide_vals;
-	std::vector<double> double_vals;
-	std::vector<std::pair<const char *, uint32_t>> str_vals;
-	std::vector<uint8_t> nulls;
+	PgVector<int64_t> int64_vals;
+	PgVector<NumericWideInt> wide_vals;
+	PgVector<double> double_vals;
+	PgVector<std::pair<const char *, uint32_t>> str_vals;
+	PgVector<uint8_t> nulls;
 };
 
 class WindowLocalSourceState final : public LocalSourceState {
@@ -118,9 +118,9 @@ public:
 	WindowSharedPayload *payload_ = nullptr;
 	bool holding_pinner_ = false;
 	uint64_t reserved_pin_bytes_ = 0;
-	std::vector<WindowPinnedSeg> pinned_segs;
-	std::vector<WindowRowPtr> rows;
-	std::vector<WindowFuncOutputCol> func_outputs;
+	PgVector<WindowPinnedSeg> pinned_segs;
+	PgVector<WindowRowPtr> rows;
+	PgVector<WindowFuncOutputCol> func_outputs;
 	size_t emit_cursor = 0;
 	bool active = false;
 	bool finished = false;
@@ -206,7 +206,7 @@ private:
 	OpDescriptor *desc_;
 	uint64_t      rank_limit_ = 0;
 	PgVector<OpDescriptor *> desc_list_;
-	std::vector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
+	PgVector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
 };
 
 }  /* namespace pipeline */

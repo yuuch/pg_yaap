@@ -10,6 +10,8 @@ extern "C" {
 
 #include <cstdint>
 
+#include "common/memory.hpp"
+
 namespace pg_yaap {
 namespace buffer {
 
@@ -20,7 +22,7 @@ struct YaapSpillExtent {
 	char file_name[64] = {0};
 };
 
-class YaapSpillStore {
+class YaapSpillStore : public PgMemoryContextObject {
 public:
 	explicit YaapSpillStore(MemoryContext context);
 	~YaapSpillStore();

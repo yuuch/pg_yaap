@@ -109,16 +109,16 @@ struct ResolvedFuncTarget {
 };
 
 struct ExprProgram {
-	std::vector<BoundExprDesc> exprs;
-	std::vector<SerializedExprStep> steps;
-	std::vector<StepOperand> extra_args;
-	std::vector<char> const_bytes;
-	std::vector<SerializedFunctionBinding> func_bindings;
-	std::vector<uint8_t> host_func_blob;
+	CoreHostVector<BoundExprDesc> exprs;
+	CoreHostVector<SerializedExprStep> steps;
+	CoreHostVector<StepOperand> extra_args;
+	CoreHostVector<char> const_bytes;
+	CoreHostVector<SerializedFunctionBinding> func_bindings;
+	CoreHostVector<uint8_t> host_func_blob;
 
 	/* Process-local resolved targets (never serialized across DSM/DSA). */
-	std::vector<ResolvedFuncTarget> resolved_funcs;
-	std::vector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
+	CoreHostVector<ResolvedFuncTarget> resolved_funcs;
+	CoreHostVector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
 
 	const StepOperand &GetArg(const SerializedExprStep &step, uint8_t idx) const noexcept
 	{

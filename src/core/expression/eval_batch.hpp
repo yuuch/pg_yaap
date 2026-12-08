@@ -63,7 +63,7 @@ private:
 
 inline constexpr uint16_t kMaxMaskChunkRows = kDefaultChunkCapacity;
 
-struct MaskFrame {
+struct MaskFrame : public CoreHostObject {
 	uint16_t remaining[kMaxMaskChunkRows];
 	uint16_t taken[kMaxMaskChunkRows];
 	uint16_t remaining_count = 0;
@@ -75,7 +75,7 @@ struct MaskFrame {
 };
 
 struct MaskFramePool {
-	std::vector<std::unique_ptr<MaskFrame>> frames;
+	CoreHostVector<std::unique_ptr<MaskFrame>> frames;
 	size_t depth = 0;
 
 	MaskFrame *Push()

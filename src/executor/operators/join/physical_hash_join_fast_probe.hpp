@@ -47,7 +47,7 @@ struct HashJoinFastProbeState {
 	HashJoinMatchMode join_mode = HashJoinMatchMode::INNER;
 	bool needs_build_row = true;
 	const TupleDataLayout *build_key_layout = nullptr;
-	std::vector<HashJoinResolvedOutputColumn> resolved_output_columns;
+	PgVector<HashJoinResolvedOutputColumn> resolved_output_columns;
 };
 
 struct HashJoinProbeCursorState {

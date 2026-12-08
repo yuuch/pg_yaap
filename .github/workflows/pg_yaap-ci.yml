@@ -36,6 +36,7 @@ jobs:
           bison \
           flex \
           ripgrep \
+          gdb \
           git
 
     - name: Install LLVM toolchain from official apt (try highest available)
@@ -85,7 +86,7 @@ jobs:
     - name: Build and Install pg_yaap + yaap_llvmjit
       run: |
         export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        meson setup build -Dbuildtype=release -Djit=enabled
+        meson setup build -Dbuildtype=release -Ddebug=true -Djit=enabled
         ninja -C build install
         # Verify core extension has zero LLVM linkage while provider links LLVM cleanly
         if ldd "$(pg_config --pkglibdir)/pg_yaap.so" | grep -qi "libLLVM"; then
@@ -111,7 +112,9 @@ jobs:
         export PGUSER=postgres
         export PGDATABASE=postgres
 
-        rm -rf test_db log "$YAAP_TEST_OUTPUT"
+        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
+        ulimit -c unlimited
+        rm -rf test_db log "$YAAP_TEST_OUTPUT" /tmp/core.*
         initdb -D test_db -U postgres
 
         # Create a broken provider .so (missing DT_NEEDED libLLVM) to test dlopen failure fallback
@@ -122,9 +125,17 @@ jobs:
 
         cleanup() {
           status=$?
-          if [ "$status" -ne 0 ] && [ -f log ]; then
-            echo "=== PostgreSQL log tail ==="
-            tail -n 100 log || true
+          if [ "$status" -ne 0 ]; then
+            if [ -f log ]; then
+              echo "=== PostgreSQL log tail ==="
+              tail -n 100 log || true
+            fi
+            for core in /tmp/core.* test_db/core* core*; do
+              if [ -f "$core" ]; then
+                echo "=== GDB backtrace: $core ==="
+                gdb -batch -ex "set pagination off" -ex "thread apply all bt full" "$(which postgres)" "$core" || true
+              fi
+            done
           fi
           rm -f "$BROKEN_PROVIDER" || true
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
@@ -190,6 +201,7 @@ jobs:
           bison \
           flex \
           ripgrep \
+          gdb \
           git
 
     - name: Checkout PostgreSQL
@@ -212,7 +224,7 @@ jobs:
     - name: Build and Install pg_yaap (-Djit=disabled)
       run: |
         export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        meson setup build -Dbuildtype=release -Djit=disabled
+        meson setup build -Dbuildtype=release -Ddebug=true -Djit=disabled
         ninja -C build install
         test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
 
@@ -232,14 +244,24 @@ jobs:
         export PGUSER=postgres
         export PGDATABASE=postgres
 
-        rm -rf test_db log
+        sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p || true
+        ulimit -c unlimited
+        rm -rf test_db log /tmp/core.*
         initdb -D test_db -U postgres
 
         cleanup() {
           status=$?
-          if [ "$status" -ne 0 ] && [ -f log ]; then
-            echo "=== PostgreSQL log tail ==="
-            tail -n 100 log || true
+          if [ "$status" -ne 0 ]; then
+            if [ -f log ]; then
+              echo "=== PostgreSQL log tail ==="
+              tail -n 100 log || true
+            fi
+            for core in /tmp/core.* test_db/core* core*; do
+              if [ -f "$core" ]; then
+                echo "=== GDB backtrace: $core ==="
+                gdb -batch -ex "set pagination off" -ex "thread apply all bt full" "$(which postgres)" "$core" || true
+              fi
+            done
           fi
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
         }

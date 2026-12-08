@@ -2463,14 +2463,14 @@ QueryBinder::EstimateBaseCardinality(::RangeTblEntry *rte)
 {
 	if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
 		return 0;
-	Relation rel = relation_open(rte->relid, NoLock);
+	ScopedRelation rel_guard = ScopedRelation::Open(rte->relid, NoLock);
+	Relation rel = rel_guard.get();
 	if (rel == nullptr)
 		return 0;
 	BlockNumber pages = 0;
 	double reltuples = 0;
 	double allvisfrac = 0;
-	estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac);
-	relation_close(rel, NoLock);
+	InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
 	if (reltuples <= 0)
 		return 0;
 	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
@@ -2590,19 +2590,11 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (rte->rtekind == RTE_RELATION)
 		{
-			struct RelationCloseGuard {
-				Relation rel = nullptr;
-				~RelationCloseGuard()
-				{
-					if (rel != nullptr)
-						relation_close(rel, NoLock);
-				}
-			};
 			if (!OidIsValid(rte->relid))
 				throw yaap::UnsupportedQueryException("Unsupported relation RTE without valid relid");
 
-			RelationCloseGuard rel_guard{relation_open(rte->relid, NoLock)};
-			Relation rel = rel_guard.rel;
+			ScopedRelation rel_guard = ScopedRelation::Open(rte->relid, NoLock);
+			Relation rel = rel_guard.get();
 			if (rel == nullptr || rel->rd_rel == nullptr)
 				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
 			if (rel->rd_rel->relkind != RELKIND_RELATION &&
@@ -2637,8 +2629,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							for (int p = 0; p < partdesc->nparts; ++p)
 							{
 								const Oid child_oid = partdesc->oids[p];
-								RelationCloseGuard child_guard{relation_open(child_oid, AccessShareLock)};
-								Relation child_rel = child_guard.rel;
+								ScopedRelation child_guard = ScopedRelation::Open(child_oid, AccessShareLock);
+								Relation child_rel = child_guard.get();
 								if (child_rel == nullptr || child_rel->rd_rel == nullptr)
 									throw yaap::UnsupportedQueryException("Failed to open child partition relation");
 								RecordReferencedRelid(static_cast<uint32_t>(child_oid));
@@ -2676,8 +2668,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 				multi_rel_leaves.reserve(leaf_oids.size());
 				for (Oid leaf_oid : leaf_oids)
 				{
-					RelationCloseGuard leaf_guard{relation_open(leaf_oid, NoLock)};
-					Relation leaf = leaf_guard.rel;
+					ScopedRelation leaf_guard = ScopedRelation::Open(leaf_oid, NoLock);
+					Relation leaf = leaf_guard.get();
 					if (leaf == nullptr || leaf->rd_rel == nullptr)
 						throw yaap::UnsupportedQueryException("Failed to open leaf partition/child relation");
 					if (leaf->rd_rel->relkind != RELKIND_RELATION)
@@ -3239,7 +3231,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				? list_nth_oid(setop_stmt->colCollations, static_cast<int>(idx))
 				: InvalidOid;
 			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
-			if (type_is_collatable(col_oid) && !OidIsValid(col_coll))
+			if (InvokePgKernelCall([&]() { return type_is_collatable(col_oid); }) && !OidIsValid(col_coll))
 			{
 				common.capabilities &= static_cast<uint8_t>(
 					~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
@@ -3773,7 +3765,7 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		yaap::OrderByNode order_node;
 		order_node.nulls_first = sgc->nulls_first;
 		bool asc = true;
-		if (pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+		if (InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc); }))
 			order_node.ascending = asc;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
 		{

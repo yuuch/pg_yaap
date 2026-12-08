@@ -1,4 +1,5 @@
 #include "translator/yaap_pipeline_init_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
@@ -985,8 +986,8 @@ ParseOrderDirections(const char *source_text, size_t nkeys)
 bool
 BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<ColumnRef> &out_cols)
 {
-	Relation rel = relation_open(relid, AccessShareLock);
-	TupleDesc tupdesc = RelationGetDescr(rel);
+	yaap::postgres::ScopedRelation rel = yaap::postgres::ScopedRelation::Open(relid, AccessShareLock);
+	TupleDesc tupdesc = RelationGetDescr(rel.get());
 	out_cols.clear();
 	for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
 	{
@@ -995,7 +996,6 @@ BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<Col
 			continue;
 		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{static_cast<size_t>(attidx)}});
 	}
-	relation_close(rel, AccessShareLock);
 	return !out_cols.empty();
 }
 
@@ -1008,28 +1008,25 @@ BuildProjectedTableColumnRefs(Oid relid,
 	if (projected_columns.empty())
 		return BuildAllTableColumnRefs(relid, table_index, out_cols);
 
-	Relation rel = relation_open(relid, AccessShareLock);
-	TupleDesc tupdesc = RelationGetDescr(rel);
+	yaap::postgres::ScopedRelation rel = yaap::postgres::ScopedRelation::Open(relid, AccessShareLock);
+	TupleDesc tupdesc = RelationGetDescr(rel.get());
 	out_cols.clear();
 	for (const auto &projected : projected_columns)
 	{
 		const size_t attidx = projected.index;
 		if (attidx >= static_cast<size_t>(tupdesc->natts))
 		{
-			relation_close(rel, AccessShareLock);
 			out_cols.clear();
 			return false;
 		}
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(attidx));
 		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 		{
-			relation_close(rel, AccessShareLock);
 			out_cols.clear();
 			return false;
 		}
 		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{attidx}});
 	}
-	relation_close(rel, AccessShareLock);
 	return !out_cols.empty();
 }
 

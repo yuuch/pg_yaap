@@ -20,7 +20,12 @@ extern "C" {
 #include "runtime/pipeline_expr_eval.hpp"
 #include "util/bitmask_util.hpp"
 
+sigjmp_buf *PG_exception_stack = nullptr;
+ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
+MemoryContext ErrorContext = nullptr;
+MemoryContext TopMemoryContext = nullptr;
+static size_t g_mock_aligned_alloc_calls = 0;
 
 extern "C" {
 
@@ -37,8 +42,39 @@ MemoryContextAllocZero(MemoryContext, Size size)
 }
 
 void *
+MemoryContextAllocExtended(MemoryContext, Size size, int flags)
+{
+	if (flags & MCXT_ALLOC_ZERO)
+		return std::calloc(1, size ? size : 1);
+	return std::malloc(size ? size : 1);
+}
+
+void *
+palloc(Size size)
+{
+	return std::malloc(size ? size : 1);
+}
+
+char *
+pstrdup(const char *in)
+{
+	const size_t n = std::strlen(in) + 1;
+	char *out = static_cast<char *>(palloc(n));
+	std::memcpy(out, in, n);
+	return out;
+}
+
+ErrorData *CopyErrorData(void) { return nullptr; }
+void FlushErrorState(void) {}
+void FreeErrorData(ErrorData *edata) { std::free(edata); }
+void ReThrowError(ErrorData *) { std::abort(); }
+void pg_re_throw(void) { std::abort(); }
+bool errstart(int elevel, const char *) { return elevel >= ERROR; }
+
+void *
 MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
 {
+	++g_mock_aligned_alloc_calls;
 	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
 	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
 	void *ptr = nullptr;
@@ -1398,6 +1434,56 @@ TestDictionaryFilterDomain()
 	assert(chunk.get_int32(1, 5) == 10);
 }
 
+static void
+TestLargeToastStringAndCoreHostAllocator()
+{
+	/* 1. >16 MB TOAST varlena payload (20 MiB) must succeed without std::length_error
+	 *    and round-trip bit-exact through DataChunk::store_string_bytes(). */
+	constexpr uint32_t kLargeLen = 20u * 1024u * 1024u;
+	static_assert(pg_yaap::kMaxDataChunkStringBytes == 0x3fffffffu,
+		"kMaxDataChunkStringBytes must match PostgreSQL MaxAllocSize (1 GiB - 1)");
+	std::vector<char> payload(kLargeLen);
+	for (uint32_t i = 0; i < kLargeLen; ++i)
+		payload[i] = static_cast<char>('A' + (i % 26));
+
+	Chunk chunk;
+	chunk.count = 2;
+	chunk.string_columns[0][0] = chunk.store_string_bytes(payload.data(), kLargeLen);
+	assert(chunk.string_budget_reached());
+	/* Above 16 MiB, ChunkByteArena must not 2x double to 40 MiB. */
+	assert(chunk.string_arena.capacity() <= kLargeLen + 64u * 1024u);
+	chunk.string_columns[0][1] = chunk.store_string_bytes("tail_marker", 11);
+	assert(chunk.string_arena.capacity() <= kLargeLen + 4u * 1024u * 1024u + 64u * 1024u);
+	assert(chunk.get_string_ref(0, 0).len == kLargeLen);
+	assert(std::memcmp(chunk.get_string_ptr(0, 0), payload.data(), kLargeLen) == 0);
+	assert(chunk.get_string_ref(0, 1).len == 11);
+	assert(std::memcmp(chunk.get_string_ptr(0, 1), "tail_marker", 11) == 0);
+	/* reset_lightweight() must release transient >4 MiB TOAST buffers immediately. */
+	chunk.reset_lightweight();
+	assert(chunk.string_arena.capacity() == 0 && !chunk.string_budget_reached());
+	/* Normal <=4 MiB string arenas remain cached across reset_lightweight(). */
+	std::vector<char> medium(64u * 1024u, 'm');
+	chunk.string_columns[0][0] = chunk.store_string_bytes(medium.data(), static_cast<uint32_t>(medium.size()));
+	const size_t retained_cap = chunk.string_arena.capacity();
+	assert(retained_cap >= medium.size() && !chunk.string_budget_reached());
+	chunk.reset_lightweight();
+	assert(chunk.string_arena.capacity() == retained_cap);
+
+	/* 2. ExprProgram / CoreHostVector must route allocations through
+	 *    GetDefaultChunkAllocatorOps() (PgChunkAllocatorOps -> MemoryContextAllocAligned). */
+	const size_t before_calls = g_mock_aligned_alloc_calls;
+	{
+		yaap::core::ExprProgram prog;
+		yaap::core::SerializedExprStep step{};
+		step.kind = yaap::core::StepKind::CONST_INT64;
+		step.imm_u64 = 42;
+		for (int i = 0; i < 64; ++i)
+			prog.AppendStep(step);
+		prog.AppendConstBytes("host_arena_backed_const", 23);
+	}
+	assert(g_mock_aligned_alloc_calls > before_calls);
+}
+
 int
 main()
 {
@@ -1409,5 +1495,6 @@ main()
 	TestNineBankUnifiedDictionaryAndConstants();
 	TestSelfContainedDictionaryOps();
 	TestDictionaryFilterDomain();
+	TestLargeToastStringAndCoreHostAllocator();
 	return 0;
 }
