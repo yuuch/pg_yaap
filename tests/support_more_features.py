@@ -325,8 +325,10 @@ INSERT INTO t4_r VALUES (10, 100, 1), (20, 200, 1), (20, 205, 0), (40, 400, 1), 
 
 CREATE TABLE t4_big_l AS SELECT g AS id, g AS k FROM generate_series(1, 40000) g;
 CREATE TABLE t4_big_r AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000, 2) g;
+CREATE INDEX ON t4_big_r (k);
 CREATE TABLE t4_big_r_dup AS SELECT g AS k, g * 10 AS v FROM generate_series(1, 40000) g;
 INSERT INTO t4_big_r_dup VALUES (12345, 999);
+ANALYZE t4_big_l, t4_big_r, t4_big_r_dup;
 """)
     # Correlated scalar subquery on non-unique table returning 0, 1 rows
     assert_parity('item04_corr_scalar_0_or_1_no_index', 'SELECT l.id, (SELECT r.v FROM t4_r r WHERE r.k = l.k AND r.flag = 1) FROM t4_l l ORDER BY l.id;', expect_yaap=True)
