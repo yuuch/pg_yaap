@@ -4437,7 +4437,22 @@ def test_pr38_review_regressions():
     print('[PASS] pr38_p12_percentile_empty_generic_plan', flush=True)
 
 
+def ensure_utf8_db():
+    exists = checked_sql("SELECT 1 FROM pg_database WHERE datname = 'test_utf8';").strip()
+    if exists == '1':
+        return False
+    res = run_sql(
+        "CREATE DATABASE test_utf8 ENCODING 'UTF8' LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8' TEMPLATE template0;"
+    )
+    if res.returncode != 0:
+        checked_sql(
+            "CREATE DATABASE test_utf8 ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0;"
+        )
+    return True
+
+
 def main():
+    created_utf8_db = ensure_utf8_db()
     setup_schema()
     try:
         test_item01()
@@ -4462,6 +4477,8 @@ def main():
         test_pr38_review_regressions()
     finally:
         teardown_schema()
+        if created_utf8_db:
+            run_sql("DROP DATABASE IF EXISTS test_utf8 WITH (FORCE);")
     print('ALL SUPPORT_MORE_FEATURES CHECKS PASSED')
 
 
