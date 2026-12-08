@@ -137,6 +137,24 @@ void DisableMarkJoinConversionForConsumedMarkers(LogicalOperator* plan,
             table_bindings = std::move(new_bindings);
             break;
         }
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            auto* window = static_cast<LogicalWindow*>(plan);
+            for (auto& expression : window->partitions) {
+                CollectReferencedTables(expression.get(), table_bindings);
+            }
+            for (auto& order : window->orders) {
+                CollectReferencedTables(order.expression.get(), table_bindings);
+            }
+            for (auto& wexpr : window->window_exprs) {
+                for (auto& arg : wexpr.args) {
+                    CollectReferencedTables(arg.get(), table_bindings);
+                }
+                if (wexpr.filter_expr) {
+                    CollectReferencedTables(wexpr.filter_expr.get(), table_bindings);
+                }
+            }
+            break;
+        }
         default:
             break;
     }

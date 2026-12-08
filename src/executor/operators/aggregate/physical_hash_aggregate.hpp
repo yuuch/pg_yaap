@@ -36,11 +36,11 @@ public:
 	HashAggPartition    *distinct_partitions = nullptr;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
-	uint16_t             distinct_agg_count = 0;
-	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
-	HashAggPartition    *distinct_partitions_list[kHashAggMaxDistinctAggs]{};
-	const TupleDataLayout *distinct_layouts[kHashAggMaxDistinctAggs]{};
-	dsa_pointer          distinct_layout_dps[kHashAggMaxDistinctAggs]{};
+	uint16_t                   distinct_agg_count = 0;
+	PgVector<uint16_t>         distinct_agg_indices;
+	PgVector<HashAggPartition *> distinct_partitions_list;
+	PgVector<const TupleDataLayout *> distinct_layouts;
+	PgVector<dsa_pointer>      distinct_layout_dps;
 	uint32_t             partition_count = 0;
 	uint32_t             max_groups = 256;
 	bool                 finalized = false;
@@ -78,7 +78,7 @@ public:
 	bool                 seen_empty_distinct_str = false;
 	uint16_t             distinct_agg_idx = UINT16_MAX;
 	uint16_t             distinct_agg_count = 0;
-	uint16_t             distinct_agg_indices[kHashAggMaxDistinctAggs]{};
+	PgVector<uint16_t>   distinct_agg_indices;
 	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *distinct_layout = nullptr;
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
@@ -158,6 +158,8 @@ public:
 
 	std::unique_ptr<OperatorState>     GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType                 Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	dsa_pointer                        layout_dp() const { return layout_dp_; }
 	const PgVector<uint16_t>          &group_keys() const { return group_keys_; }
@@ -202,6 +204,8 @@ protected:
 	uint32_t PerfectHashCapacityFromDescriptor() const;
 
 private:
+	void ReleaseHashAggSharedResources(ExecCtx &ctx);
+
 	dsa_pointer              layout_dp_;
 	PgVector<uint16_t>       group_keys_;
 	PgVector<AggFuncDesc>    agg_funcs_;

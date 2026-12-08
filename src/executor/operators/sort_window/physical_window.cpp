@@ -16,6 +16,8 @@ extern "C" {
 
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
+#include "types/temporal_compare.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
@@ -119,6 +121,11 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 			{
 				const VecStringRef ref = in.get_string_ref(slot, row);
 				const char *ptr = in.get_string_ptr(slot, row);
+				if ((col.flags & kTdcColFlagIsInterval) != 0)
+				{
+					h = MixHash64(h, yaap::core::HashIntervalBytes(ptr, ref.len));
+					break;
+				}
 				uint32_t len = ref.len;
 				if ((col.flags & kTdcColFlagTrimsTrailingSpaces) != 0 && ptr != nullptr)
 				{
@@ -235,6 +242,10 @@ CompareSortStrings(const char *lhs_ptr,
 				   uint8_t col_flags,
 				   Oid collation_oid)
 {
+	if ((col_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
+	if ((col_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(lhs_ptr, lhs_len, rhs_ptr, rhs_len);
 	const char *lptr = lhs_ptr != nullptr ? lhs_ptr : "";
 	const char *rptr = rhs_ptr != nullptr ? rhs_ptr : "";
 	if ((col_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
@@ -777,6 +788,195 @@ WindowDecimal128(NumericWideInt v)
 	return v;
 }
 
+static inline bool
+InRangeInt64(int64_t val,
+             const yaap::core::WindowRangeOffset &off,
+             int64_t base,
+             bool sub,
+             bool less) noexcept
+{
+	const NumericWideInt v = WideIntFromInt64(val);
+	const NumericWideInt b = WideIntFromInt64(base);
+	const NumericWideInt o = WideIntFromInt64(off.i64_val);
+	const NumericWideInt bound = sub ? (b - o) : (b + o);
+	return less ? (v <= bound) : (v >= bound);
+}
+
+static inline bool
+InRangeFloat64(double val,
+               const yaap::core::WindowRangeOffset &off,
+               double base,
+               bool sub,
+               bool less) noexcept
+{
+	if (std::isnan(val))
+		return std::isnan(base) ? true : !less;
+	if (std::isnan(base))
+		return less;
+	const double offset = (off.kind == yaap::core::WindowRangeOffsetKind::FLOAT64)
+		? off.f64_val
+		: static_cast<double>(off.i64_val);
+	if (std::isinf(offset) && std::isinf(base) && (sub ? base > 0.0 : base < 0.0))
+		return true;
+	const double bound = sub ? (base - offset) : (base + offset);
+	return less ? (val <= bound) : (val >= bound);
+}
+
+static inline bool
+InRangeDecimal(NumericWideInt val,
+               int8_t val_scale,
+               const yaap::core::WindowRangeOffset &off,
+               NumericWideInt base,
+               bool sub,
+               bool less) noexcept
+{
+	const auto v_cls = yaap::core::DecimalClassify(val);
+	const auto b_cls = yaap::core::DecimalClassify(base);
+	if (v_cls == yaap::core::DecimalSpecial::kNaN)
+		return (b_cls == yaap::core::DecimalSpecial::kNaN) ? true : !less;
+	if (b_cls == yaap::core::DecimalSpecial::kNaN)
+		return less;
+
+	if (off.inf_sign > 0)
+	{
+		if (sub ? (b_cls == yaap::core::DecimalSpecial::kPosInf)
+		        : (b_cls == yaap::core::DecimalSpecial::kNegInf))
+			return true;
+		if (sub)
+			return less ? (v_cls == yaap::core::DecimalSpecial::kNegInf) : true;
+		return less ? true : (v_cls == yaap::core::DecimalSpecial::kPosInf);
+	}
+
+	if (v_cls != yaap::core::DecimalSpecial::kNone ||
+	    b_cls != yaap::core::DecimalSpecial::kNone)
+	{
+		return less ? (val <= base) : (val >= base);
+	}
+
+	const bool le_cmp = (val <= base);
+	const bool ge_cmp = (val >= base);
+	if (sub)
+	{
+		if (!less && ge_cmp)
+			return true;
+		if (less && !le_cmp)
+			return false;
+	}
+	else
+	{
+		if (less && le_cmp)
+			return true;
+		if (!less && !ge_cmp)
+			return false;
+	}
+
+	const NumericWideInt off_wide = (off.kind == yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE)
+		? off.wide_val
+		: WideIntFromInt64(off.i64_val);
+	const int off_scale = (off.kind == yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE)
+		? static_cast<int>(off.decimal_scale)
+		: 0;
+	const bool want_diff_le = (sub != less);
+
+#if defined(__SIZEOF_INT128__)
+	const __uint128_t diff = le_cmp
+		? (static_cast<__uint128_t>(base) - static_cast<__uint128_t>(val))
+		: (static_cast<__uint128_t>(val) - static_cast<__uint128_t>(base));
+	__uint128_t u_off = static_cast<__uint128_t>(off_wide);
+	const int vs = static_cast<int>(val_scale);
+	if (off_scale == vs)
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	if (off_scale < vs)
+	{
+		const int steps = vs - off_scale;
+		const __uint128_t max_u128 = ~static_cast<__uint128_t>(0);
+		for (int s = 0; s < steps; ++s)
+		{
+			if (u_off > max_u128 / 10u)
+				return want_diff_le;
+			u_off *= 10u;
+		}
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	}
+	const int steps = off_scale - vs;
+	__uint128_t pow10 = 1;
+	for (int s = 0; s < steps; ++s)
+	{
+		if (pow10 > (~static_cast<__uint128_t>(0)) / 10u)
+			return want_diff_le ? (diff == 0) : false;
+		pow10 *= 10u;
+	}
+	const __uint128_t q = u_off / pow10;
+	const __uint128_t r = u_off % pow10;
+	if (r == 0)
+		return want_diff_le ? (diff <= q) : (diff >= q);
+	return want_diff_le ? (diff <= q) : (diff > q);
+#else
+	const NumericWideInt diff = le_cmp ? (base - val) : (val - base);
+	NumericWideInt u_off = off_wide;
+	const int vs = static_cast<int>(val_scale);
+	if (off_scale == vs)
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	if (off_scale < vs)
+	{
+		for (int s = 0; s < vs - off_scale; ++s)
+			u_off *= WideIntFromInt64(10);
+		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+	}
+	return want_diff_le ? (diff <= u_off) : (diff >= u_off);
+#endif
+}
+
+static inline bool
+WindowRowInRange(const TupleDataLayout *layout,
+                 const WindowFuncDesc &wf,
+                 uint16_t ord_col_idx,
+                 const WindowRowPtr &val_row,
+                 const WindowRowPtr &base_row,
+                 const yaap::core::WindowRangeOffset &off,
+                 bool sub,
+                 bool less)
+{
+	bool val_null = false;
+	bool base_null = false;
+	switch (off.kind)
+	{
+		case yaap::core::WindowRangeOffsetKind::INT64:
+		{
+			if (wf.order_key_is_decimal != 0)
+			{
+				const NumericWideInt v = ReadRowAsWideInt(layout, ord_col_idx, val_row, val_null);
+				const NumericWideInt b = ReadRowAsWideInt(layout, ord_col_idx, base_row, base_null);
+				return InRangeDecimal(v, wf.order_key_scale, off, b, sub, less);
+			}
+			const int64_t v = ReadRowAsInt64(layout, ord_col_idx, val_row, val_null);
+			const int64_t b = ReadRowAsInt64(layout, ord_col_idx, base_row, base_null);
+			return InRangeInt64(v, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::DECIMAL_WIDE:
+		{
+			const NumericWideInt v = ReadRowAsWideInt(layout, ord_col_idx, val_row, val_null);
+			const NumericWideInt b = ReadRowAsWideInt(layout, ord_col_idx, base_row, base_null);
+			return InRangeDecimal(v, wf.order_key_scale, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::FLOAT64:
+		{
+			const double v = ReadRowAsDouble(layout, ord_col_idx, val_row, val_null);
+			const double b = ReadRowAsDouble(layout, ord_col_idx, base_row, base_null);
+			return InRangeFloat64(v, off, b, sub, less);
+		}
+		case yaap::core::WindowRangeOffsetKind::INTERVAL:
+		{
+			const int64_t v = ReadRowAsInt64(layout, ord_col_idx, val_row, val_null);
+			const int64_t b = ReadRowAsInt64(layout, ord_col_idx, base_row, base_null);
+			return yaap::postgres::PgEdgeCodec::WindowKeyInRangeInterval(
+				wf.order_key_type_oid, v, b, off.interval_bytes, sub, less);
+		}
+		default:
+			return false;
+	}
+}
+
 /* One input row of a SUM / AVG over DECIMAL: false when it was a special value
  * (kept in `special`, not in the finite accumulator). */
 inline bool
@@ -791,6 +991,104 @@ WindowFoldDecimalSum(DecimalFrameSum &special, NumericWideInt v) noexcept
 	}
 }
 
+struct WindowPeerGroup {
+	size_t start;
+	size_t end;
+};
+
+struct WindowRunPeerInfo {
+	std::vector<WindowPeerGroup> groups;
+	std::vector<uint32_t>        row_to_group;
+};
+
+static void
+BuildRunPeerInfo(const TupleDataLayout *layout,
+                 const SortKeyDesc *order_keys,
+                 uint16_t n_order_keys,
+                 const std::vector<WindowRowPtr> &rows,
+                 size_t run_start,
+                 size_t run_end,
+                 WindowRunPeerInfo &out)
+{
+	out.groups.clear();
+	out.row_to_group.clear();
+	const size_t run_len = run_end - run_start;
+	if (run_len == 0)
+		return;
+	out.row_to_group.resize(run_len, 0);
+	if (n_order_keys == 0)
+	{
+		out.groups.push_back(WindowPeerGroup{run_start, run_end});
+		return;
+	}
+	size_t pg = run_start;
+	while (pg < run_end)
+	{
+		size_t pg_end = pg + 1;
+		while (pg_end < run_end &&
+			   SameOrderKeys(layout, order_keys, n_order_keys, rows[pg], rows[pg_end]))
+			++pg_end;
+		const uint32_t gid = static_cast<uint32_t>(out.groups.size());
+		out.groups.push_back(WindowPeerGroup{pg, pg_end});
+		for (size_t k = pg; k < pg_end; ++k)
+			out.row_to_group[k - run_start] = gid;
+		pg = pg_end;
+	}
+}
+
+struct FrameSlice {
+	size_t lo;
+	size_t hi;
+};
+
+static inline uint8_t
+BuildFrameSlices(size_t f_lo,
+                 size_t f_hi,
+                 size_t cur_row,
+                 WindowFrameExcludeDesc excl,
+                 const WindowRunPeerInfo *peer_info,
+                 size_t run_start,
+                 FrameSlice slices[3]) noexcept
+{
+	if (f_lo >= f_hi)
+		return 0;
+	if (excl == WindowFrameExcludeDesc::NO_OTHERS)
+	{
+		slices[0] = FrameSlice{f_lo, f_hi};
+		return 1;
+	}
+	uint8_t n = 0;
+	auto push = [&](size_t a, size_t b) {
+		if (a < b)
+			slices[n++] = FrameSlice{a, b};
+	};
+	if (excl == WindowFrameExcludeDesc::CURRENT_ROW)
+	{
+		if (cur_row < f_lo || cur_row >= f_hi)
+		{
+			push(f_lo, f_hi);
+			return n;
+		}
+		push(f_lo, cur_row);
+		push(cur_row + 1, f_hi);
+		return n;
+	}
+	Assert(peer_info != nullptr);
+	const WindowPeerGroup &pg = peer_info->groups[peer_info->row_to_group[cur_row - run_start]];
+	if (excl == WindowFrameExcludeDesc::GROUP)
+	{
+		push(f_lo, std::min(f_hi, pg.start));
+		push(std::max(f_lo, pg.end), f_hi);
+		return n;
+	}
+	/* EXCLUDE TIES: exclude [pg.start, cur_row) and (cur_row, pg.end), keeping cur_row if in frame. */
+	push(f_lo, std::min(f_hi, pg.start));
+	if (f_lo <= cur_row && cur_row < f_hi)
+		push(cur_row, cur_row + 1);
+	push(std::max(f_lo, pg.end), f_hi);
+	return n;
+}
+
 static void
 EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         const SortKeyDesc *order_keys,
@@ -799,6 +1097,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         const std::vector<WindowRowPtr> &rows,
                         size_t run_start,
                         size_t run_end,
+                        const WindowRunPeerInfo *peer_info,
                         WindowFuncOutputCol &out)
 {
 	const size_t run_len = run_end - run_start;
@@ -866,11 +1165,110 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			return;
 		}
+		case WindowFuncKind::NTILE:
+		{
+			int64_t ntile = 0;
+			int64_t rows_per_bucket = 0;
+			int64_t boundary = 0;
+			int64_t remainder = 0;
+			const int64_t total = static_cast<int64_t>(run_len);
+			for (size_t i = run_start; i < run_end; ++i)
+			{
+				if (ntile == 0)
+				{
+					bool is_null = false;
+					const int64_t nbuckets = ReadRowAsInt64(layout, wf.arg_col_idx, rows[i], is_null);
+					if (is_null)
+					{
+						out.nulls[i] = 1;
+						continue;
+					}
+					if (nbuckets <= 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTILE),
+								 errmsg("argument of ntile must be greater than zero")));
+					ntile = 1;
+					rows_per_bucket = 0;
+					boundary = total / nbuckets;
+					if (boundary <= 0)
+					{
+						boundary = 1;
+					}
+					else
+					{
+						remainder = total % nbuckets;
+						if (remainder != 0)
+							boundary++;
+					}
+				}
+				rows_per_bucket++;
+				if (boundary < rows_per_bucket)
+				{
+					if (remainder != 0 && ntile == remainder)
+					{
+						remainder = 0;
+						boundary -= 1;
+					}
+					ntile += 1;
+					rows_per_bucket = 1;
+				}
+				out.int64_vals[i] = ntile;
+				out.nulls[i] = 0;
+			}
+			return;
+		}
+		case WindowFuncKind::PERCENT_RANK:
+		{
+			if (run_len <= 1)
+			{
+				for (size_t i = run_start; i < run_end; ++i)
+				{
+					out.double_vals[i] = 0.0;
+					out.nulls[i] = 0;
+				}
+				return;
+			}
+			Assert(peer_info != nullptr);
+			const double denom = static_cast<double>(run_len - 1);
+			for (const WindowPeerGroup &pg : peer_info->groups)
+			{
+				const double val = static_cast<double>(pg.start - run_start) / denom;
+				for (size_t i = pg.start; i < pg.end; ++i)
+				{
+					out.double_vals[i] = val;
+					out.nulls[i] = 0;
+				}
+			}
+			return;
+		}
+		case WindowFuncKind::CUME_DIST:
+		{
+			Assert(peer_info != nullptr);
+			const double denom = static_cast<double>(run_len);
+			for (const WindowPeerGroup &pg : peer_info->groups)
+			{
+				const double val = static_cast<double>(pg.end - run_start) / denom;
+				for (size_t i = pg.start; i < pg.end; ++i)
+				{
+					out.double_vals[i] = val;
+					out.nulls[i] = 0;
+				}
+			}
+			return;
+		}
 		default:
 			break;
 	}
 
-	/* Aggregate window functions: SUM, COUNT, AVG, MIN, MAX */
+	/* Frame-based window functions: SUM, COUNT, AVG, MIN, MAX, FIRST_VALUE, LAST_VALUE, NTH_VALUE */
+	const bool is_value_func =
+		(wf.kind == WindowFuncKind::FIRST_VALUE ||
+		 wf.kind == WindowFuncKind::LAST_VALUE ||
+		 wf.kind == WindowFuncKind::NTH_VALUE);
+	const bool can_copy_peer =
+		(wf.frame_exclude == WindowFrameExcludeDesc::NO_OTHERS &&
+		 wf.kind != WindowFuncKind::NTH_VALUE);
+
 	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 	const bool is_double_out =
 		(out_bank == yaap::core::PhysicalType::FLOAT32 || out_bank == yaap::core::PhysicalType::FLOAT64);
@@ -881,8 +1279,69 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 	const bool is_decimal_sum = is_numeric_out &&
 								(wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
 
-	auto eval_range = [&](size_t f_start, size_t f_end, size_t dst_idx) {
-		if (f_start > f_end || f_start >= run_end)
+	auto row_passes_filter = [&](const uint8_t *row) noexcept -> bool {
+		if (wf.filter_col_idx == UINT16_MAX)
+			return true;
+		if (TupleDataLayoutColumnIsNull(layout, row, wf.filter_col_idx))
+			return false;
+		const TdcColumnDesc &fc = layout->columns[wf.filter_col_idx];
+		uint8_t b = 0;
+		std::memcpy(&b, row + fc.offset, sizeof(b));
+		return b != 0;
+	};
+
+	auto eval_range = [&](size_t f_lo, size_t f_hi, size_t dst_idx) {
+		if (wf.kind == WindowFuncKind::NTH_VALUE)
+		{
+			bool n_is_null = false;
+			const int64_t nth = ReadRowAsInt64(layout, wf.arg2_col_idx, rows[dst_idx], n_is_null);
+			if (n_is_null)
+			{
+				out.nulls[dst_idx] = 1;
+				return;
+			}
+			if (nth <= 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE),
+						 errmsg("argument of nth_value must be greater than zero")));
+			FrameSlice slices[3];
+			const uint8_t ns = BuildFrameSlices(f_lo, f_hi, dst_idx, wf.frame_exclude, peer_info, run_start, slices);
+			size_t rem = static_cast<size_t>(nth - 1);
+			for (uint8_t s = 0; s < ns; ++s)
+			{
+				const size_t slen = slices[s].hi - slices[s].lo;
+				if (rem < slen)
+				{
+					CopyRowValueToOutput(layout, wf.arg_col_idx, rows[slices[s].lo + rem],
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+					return;
+				}
+				rem -= slen;
+			}
+			out.nulls[dst_idx] = 1;
+			return;
+		}
+		FrameSlice slices[3];
+		const uint8_t ns = BuildFrameSlices(f_lo, f_hi, dst_idx, wf.frame_exclude, peer_info, run_start, slices);
+		if (wf.kind == WindowFuncKind::FIRST_VALUE)
+		{
+			if (ns == 0)
+				out.nulls[dst_idx] = 1;
+			else
+				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[slices[0].lo],
+					wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+			return;
+		}
+		if (wf.kind == WindowFuncKind::LAST_VALUE)
+		{
+			if (ns == 0)
+				out.nulls[dst_idx] = 1;
+			else
+				CopyRowValueToOutput(layout, wf.arg_col_idx, rows[slices[ns - 1].hi - 1],
+					wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+			return;
+		}
+		if (ns == 0)
 		{
 			if (wf.kind == WindowFuncKind::COUNT)
 			{
@@ -898,13 +1357,24 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (wf.kind == WindowFuncKind::COUNT)
 		{
 			int64_t cnt = 0;
-			if (wf.arg_col_idx == UINT16_MAX)
-				cnt = static_cast<int64_t>(f_end - f_start + 1);
+			if (wf.arg_col_idx == UINT16_MAX && wf.filter_col_idx == UINT16_MAX)
+			{
+				for (uint8_t s = 0; s < ns; ++s)
+					cnt += static_cast<int64_t>(slices[s].hi - slices[s].lo);
+			}
 			else
 			{
-				for (size_t k = f_start; k <= f_end; ++k)
-					if (!TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
-						++cnt;
+				for (uint8_t s = 0; s < ns; ++s)
+				{
+					for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+					{
+						if (!row_passes_filter(rows[k].row))
+							continue;
+						if (wf.arg_col_idx == UINT16_MAX ||
+							!TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+							++cnt;
+					}
+				}
 			}
 			out.int64_vals[dst_idx] = cnt;
 			out.nulls[dst_idx] = 0;
@@ -913,23 +1383,28 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (is_string_out && (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX))
 		{
 			bool found = false;
-			size_t best_idx = f_start;
-			for (size_t k = f_start; k <= f_end; ++k)
+			size_t best_idx = 0;
+			for (uint8_t s = 0; s < ns; ++s)
 			{
-				if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
-					continue;
-				if (!found)
+				for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
 				{
-					best_idx = k;
-					found = true;
-				}
-				else
-				{
-					const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_idx], true, false,
-						wf.arg_collation_oid);
-					if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
-						(wf.kind == WindowFuncKind::MAX && cmp > 0))
+					if (!row_passes_filter(rows[k].row))
+						continue;
+					if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+						continue;
+					if (!found)
+					{
 						best_idx = k;
+						found = true;
+					}
+					else
+					{
+						const int cmp = CompareTdcColumn(layout, wf.arg_col_idx, rows[k], rows[best_idx], true, false,
+							wf.arg_collation_oid);
+						if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
+							(wf.kind == WindowFuncKind::MAX && cmp > 0))
+							best_idx = k;
+					}
 				}
 			}
 			if (!found)
@@ -947,27 +1422,32 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		{
 			double acc = 0.0;
 			int64_t cnt = 0;
-			for (size_t k = f_start; k <= f_end; ++k)
+			for (uint8_t s = 0; s < ns; ++s)
 			{
-				bool is_null = false;
-				const double v = ReadRowAsDouble(layout, wf.arg_col_idx, rows[k], is_null);
-				if (is_null)
-					continue;
-				if (cnt == 0)
-					acc = v;
-				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
-					acc += v;
-				else if (wf.kind == WindowFuncKind::MIN)
+				for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
 				{
-					if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
+					if (!row_passes_filter(rows[k].row))
+						continue;
+					bool is_null = false;
+					const double v = ReadRowAsDouble(layout, wf.arg_col_idx, rows[k], is_null);
+					if (is_null)
+						continue;
+					if (cnt == 0)
 						acc = v;
+					else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+						acc += v;
+					else if (wf.kind == WindowFuncKind::MIN)
+					{
+						if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
+							acc = v;
+					}
+					else if (wf.kind == WindowFuncKind::MAX)
+					{
+						if (::yaap::core::kernels::CompareDoublePg(v, acc) > 0)
+							acc = v;
+					}
+					++cnt;
 				}
-				else if (wf.kind == WindowFuncKind::MAX)
-				{
-					if (::yaap::core::kernels::CompareDoublePg(v, acc) > 0)
-						acc = v;
-				}
-				++cnt;
 			}
 			if (cnt == 0)
 				out.nulls[dst_idx] = 1;
@@ -981,14 +1461,19 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (is_decimal_sum)
 		{
 			DecimalFrameSum special;
-			for (size_t k = f_start; k <= f_end; ++k)
+			for (uint8_t s = 0; s < ns; ++s)
 			{
-				bool is_null = false;
-				const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
-				if (is_null)
-					continue;
-				if (WindowFoldDecimalSum(special, v))
-					special.AddFinite(v);
+				for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+				{
+					if (!row_passes_filter(rows[k].row))
+						continue;
+					bool is_null = false;
+					const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
+					if (is_null)
+						continue;
+					if (WindowFoldDecimalSum(special, v))
+						special.AddFinite(v);
+				}
 			}
 			if (special.Empty())
 			{
@@ -1010,21 +1495,26 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		/* int64 / int32 / scaled numeric */
 		NumericWideInt acc = 0;
 		int64_t cnt = 0;
-		for (size_t k = f_start; k <= f_end; ++k)
+		for (uint8_t s = 0; s < ns; ++s)
 		{
-			bool is_null = false;
-			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
-			if (is_null)
-				continue;
-			if (cnt == 0)
-				acc = v;
-			else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
-				acc += v;
-			else if (wf.kind == WindowFuncKind::MIN)
-				acc = (v < acc) ? v : acc;
-			else if (wf.kind == WindowFuncKind::MAX)
-				acc = (v > acc) ? v : acc;
-			++cnt;
+			for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+			{
+				if (!row_passes_filter(rows[k].row))
+					continue;
+				bool is_null = false;
+				const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
+				if (is_null)
+					continue;
+				if (cnt == 0)
+					acc = v;
+				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+					acc += v;
+				else if (wf.kind == WindowFuncKind::MIN)
+					acc = (v < acc) ? v : acc;
+				else if (wf.kind == WindowFuncKind::MAX)
+					acc = (v > acc) ? v : acc;
+				++cnt;
+			}
 		}
 		if (cnt == 0)
 			out.nulls[dst_idx] = 1;
@@ -1041,28 +1531,34 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		}
 	};
 
-	/* Fast path 1: Full partition frame (UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING) */
-	if (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
+	auto copy_output_value = [&](size_t src_idx, size_t dst_idx) noexcept {
+		out.nulls[dst_idx] = out.nulls[src_idx];
+		if (is_string_out)
+			out.str_vals[dst_idx] = out.str_vals[src_idx];
+		else if (is_double_out)
+			out.double_vals[dst_idx] = out.double_vals[src_idx];
+		else if (is_numeric_out)
+			out.wide_vals[dst_idx] = out.wide_vals[src_idx];
+		else
+			out.int64_vals[dst_idx] = out.int64_vals[src_idx];
+	};
+
+	/* Fast path 1: Full partition frame (UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING, no EXCLUDE) */
+	if (wf.frame_exclude == WindowFrameExcludeDesc::NO_OTHERS &&
+		wf.kind != WindowFuncKind::NTH_VALUE &&
+		wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
 		wf.frame_end == WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
 	{
-		eval_range(run_start, run_end - 1, run_start);
+		eval_range(run_start, run_end, run_start);
 		for (size_t i = run_start + 1; i < run_end; ++i)
-		{
-			out.nulls[i] = out.nulls[run_start];
-			if (is_string_out)
-				out.str_vals[i] = out.str_vals[run_start];
-			else if (is_double_out)
-				out.double_vals[i] = out.double_vals[run_start];
-			else if (is_numeric_out)
-				out.wide_vals[i] = out.wide_vals[run_start];
-			else
-				out.int64_vals[i] = out.int64_vals[run_start];
-		}
+			copy_output_value(run_start, i);
 		return;
 	}
 
-	/* Fast path 2: Running prefix (UNBOUNDED PRECEDING .. CURRENT ROW) */
-	if (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
+	/* Fast path 2: Running prefix (UNBOUNDED PRECEDING .. CURRENT ROW, aggregates without EXCLUDE) */
+	if (!is_value_func &&
+		wf.frame_exclude == WindowFrameExcludeDesc::NO_OTHERS &&
+		wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
 		wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
 	{
 		NumericWideInt acc_i = 0;
@@ -1073,6 +1569,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		bool has_best_str = false;
 
 		auto fold_one = [&](size_t k) {
+			if (!row_passes_filter(rows[k].row))
+				return;
 			if (wf.kind == WindowFuncKind::COUNT)
 			{
 				if (wf.arg_col_idx == UINT16_MAX ||
@@ -1216,35 +1714,321 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		return;
 	}
 
+	/* General RANGE frame (forward bounds, value/interval offsets, EXCLUDE, value funcs) */
+	if (wf.frame_mode == WindowFrameModeDesc::RANGE)
+	{
+		const bool has_start_off =
+			wf.frame_start == WindowFrameBoundDesc::OFFSET_PRECEDING ||
+			wf.frame_start == WindowFrameBoundDesc::OFFSET_FOLLOWING;
+		const bool has_end_off =
+			wf.frame_end == WindowFrameBoundDesc::OFFSET_PRECEDING ||
+			wf.frame_end == WindowFrameBoundDesc::OFFSET_FOLLOWING;
+
+		if (n_order_keys == 0)
+		{
+			if (can_copy_peer)
+			{
+				eval_range(run_start, run_end, run_start);
+				for (size_t i = run_start + 1; i < run_end; ++i)
+					copy_output_value(run_start, i);
+			}
+			else
+			{
+				for (size_t i = run_start; i < run_end; ++i)
+					eval_range(run_start, run_end, i);
+			}
+			return;
+		}
+
+		if (!has_start_off && !has_end_off)
+		{
+			size_t pg = run_start;
+			while (pg < run_end)
+			{
+				size_t pg_end = pg + 1;
+				while (pg_end < run_end &&
+				       SameOrderKeys(layout, order_keys, n_order_keys, rows[pg], rows[pg_end]))
+					++pg_end;
+				size_t s = run_start;
+				switch (wf.frame_start)
+				{
+					case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: s = run_start; break;
+					case WindowFrameBoundDesc::CURRENT_ROW:         s = pg; break;
+					case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: s = run_end - 1; break;
+					default:                                        s = run_start; break;
+				}
+				size_t e_excl = run_end;
+				switch (wf.frame_end)
+				{
+					case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: e_excl = run_start + 1; break;
+					case WindowFrameBoundDesc::CURRENT_ROW:         e_excl = pg_end; break;
+					case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: e_excl = run_end; break;
+					default:                                        e_excl = run_end; break;
+				}
+				const size_t f_lo = (s < e_excl) ? s : run_start;
+				const size_t f_hi = (s < e_excl) ? e_excl : run_start;
+				if (can_copy_peer)
+				{
+					eval_range(f_lo, f_hi, pg);
+					for (size_t k = pg + 1; k < pg_end; ++k)
+						copy_output_value(pg, k);
+				}
+				else
+				{
+					for (size_t k = pg; k < pg_end; ++k)
+						eval_range(f_lo, f_hi, k);
+				}
+				pg = pg_end;
+			}
+			return;
+		}
+
+		/* Single ORDER BY key with value/interval OFFSET_PRECEDING/OFFSET_FOLLOWING. */
+		const uint16_t ord_col_idx = order_keys[0].col_idx;
+		const bool asc = order_keys[0].asc;
+		const bool start_sub = (wf.frame_start == WindowFrameBoundDesc::OFFSET_PRECEDING) ? asc : !asc;
+		const bool start_less = !asc;
+		const bool end_sub = (wf.frame_end == WindowFrameBoundDesc::OFFSET_PRECEDING) ? asc : !asc;
+		const bool end_less = asc;
+
+		size_t nn_start = run_start;
+		while (nn_start < run_end && TupleDataLayoutColumnIsNull(layout, rows[nn_start].row, ord_col_idx))
+			++nn_start;
+		size_t nn_end = nn_start;
+		while (nn_end < run_end && !TupleDataLayoutColumnIsNull(layout, rows[nn_end].row, ord_col_idx))
+			++nn_end;
+
+		if (nn_start > run_start)
+		{
+			const size_t e_excl = (wf.frame_end == WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
+				? run_end
+				: nn_start;
+			if (can_copy_peer)
+			{
+				eval_range(run_start, e_excl, run_start);
+				for (size_t i = run_start + 1; i < nn_start; ++i)
+					copy_output_value(run_start, i);
+			}
+			else
+			{
+				for (size_t i = run_start; i < nn_start; ++i)
+					eval_range(run_start, e_excl, i);
+			}
+		}
+
+		size_t lo = nn_start;
+		size_t hi = nn_start;
+		size_t last_f_lo = run_start;
+		size_t last_f_hi = run_start;
+		for (size_t i = nn_start; i < nn_end; ++i)
+		{
+			if (i > nn_start && SameOrderKeys(layout, order_keys, 1, rows[i - 1], rows[i]))
+			{
+				if (can_copy_peer)
+					copy_output_value(i - 1, i);
+				else
+					eval_range(last_f_lo, last_f_hi, i);
+				continue;
+			}
+			size_t s = run_start;
+			if (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
+			{
+				s = run_start;
+			}
+			else if (wf.frame_start == WindowFrameBoundDesc::CURRENT_ROW)
+			{
+				s = i;
+			}
+			else
+			{
+				while (lo < nn_end &&
+				       !WindowRowInRange(layout, wf, ord_col_idx, rows[lo], rows[i],
+				                         wf.start_range_offset, start_sub, start_less))
+					++lo;
+				s = lo;
+			}
+
+			size_t e_excl = run_end;
+			if (wf.frame_end == WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
+			{
+				e_excl = run_end;
+			}
+			else if (wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
+			{
+				if (hi <= i)
+					hi = i + 1;
+				while (hi < nn_end && SameOrderKeys(layout, order_keys, 1, rows[hi], rows[i]))
+					++hi;
+				e_excl = hi;
+			}
+			else
+			{
+				while (hi < nn_end &&
+				       WindowRowInRange(layout, wf, ord_col_idx, rows[hi], rows[i],
+				                        wf.end_range_offset, end_sub, end_less))
+					++hi;
+				e_excl = hi;
+			}
+
+			last_f_lo = (s < e_excl) ? s : run_start;
+			last_f_hi = (s < e_excl) ? e_excl : run_start;
+			eval_range(last_f_lo, last_f_hi, i);
+		}
+
+		if (nn_end < run_end)
+		{
+			const size_t s = (wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
+				? run_start
+				: nn_end;
+			if (can_copy_peer)
+			{
+				eval_range(s, run_end, nn_end);
+				for (size_t i = nn_end + 1; i < run_end; ++i)
+					copy_output_value(nn_end, i);
+			}
+			else
+			{
+				for (size_t i = nn_end; i < run_end; ++i)
+					eval_range(s, run_end, i);
+			}
+		}
+		return;
+	}
+
+	/* GROUPS frame mode */
+	if (wf.frame_mode == WindowFrameModeDesc::GROUPS)
+	{
+		Assert(peer_info != nullptr);
+		const size_t m = peer_info->groups.size();
+		for (size_t g = 0; g < m; ++g)
+		{
+			size_t g_lo = 0;
+			bool empty = false;
+			switch (wf.frame_start)
+			{
+				case WindowFrameBoundDesc::UNBOUNDED_PRECEDING:
+					g_lo = 0;
+					break;
+				case WindowFrameBoundDesc::OFFSET_PRECEDING:
+					g_lo = (wf.start_offset > static_cast<int64_t>(g))
+						? 0
+						: (g - static_cast<size_t>(wf.start_offset));
+					break;
+				case WindowFrameBoundDesc::CURRENT_ROW:
+					g_lo = g;
+					break;
+				case WindowFrameBoundDesc::OFFSET_FOLLOWING:
+					if (wf.start_offset >= static_cast<int64_t>(m - g))
+						empty = true;
+					else
+						g_lo = g + static_cast<size_t>(wf.start_offset);
+					break;
+				case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING:
+					g_lo = m - 1;
+					break;
+			}
+
+			size_t g_hi = m - 1;
+			switch (wf.frame_end)
+			{
+				case WindowFrameBoundDesc::UNBOUNDED_PRECEDING:
+					g_hi = 0;
+					break;
+				case WindowFrameBoundDesc::OFFSET_PRECEDING:
+					if (wf.end_offset > static_cast<int64_t>(g))
+						empty = true;
+					else
+						g_hi = g - static_cast<size_t>(wf.end_offset);
+					break;
+				case WindowFrameBoundDesc::CURRENT_ROW:
+					g_hi = g;
+					break;
+				case WindowFrameBoundDesc::OFFSET_FOLLOWING:
+					g_hi = (wf.end_offset >= static_cast<int64_t>(m - 1 - g))
+						? (m - 1)
+						: (g + static_cast<size_t>(wf.end_offset));
+					break;
+				case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING:
+					g_hi = m - 1;
+					break;
+			}
+
+			const size_t f_lo = (!empty && g_lo <= g_hi) ? peer_info->groups[g_lo].start : run_start;
+			const size_t f_hi = (!empty && g_lo <= g_hi) ? peer_info->groups[g_hi].end : run_start;
+			const WindowPeerGroup &cur_pg = peer_info->groups[g];
+			if (can_copy_peer)
+			{
+				eval_range(f_lo, f_hi, cur_pg.start);
+				for (size_t k = cur_pg.start + 1; k < cur_pg.end; ++k)
+					copy_output_value(cur_pg.start, k);
+			}
+			else
+			{
+				for (size_t k = cur_pg.start; k < cur_pg.end; ++k)
+					eval_range(f_lo, f_hi, k);
+			}
+		}
+		return;
+	}
+
 	/* General sliding ROWS frame */
 	for (size_t i = run_start; i < run_end; ++i)
 	{
-		int64_t s = static_cast<int64_t>(run_start);
+		const size_t rel_before = i - run_start;
+		const size_t rel_after = (run_end - 1) - i;
+		bool empty = false;
+		size_t s = run_start;
 		switch (wf.frame_start)
 		{
-			case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: s = static_cast<int64_t>(run_start); break;
-			case WindowFrameBoundDesc::OFFSET_PRECEDING:    s = static_cast<int64_t>(i) - wf.start_offset; break;
-			case WindowFrameBoundDesc::CURRENT_ROW:         s = static_cast<int64_t>(i); break;
-			case WindowFrameBoundDesc::OFFSET_FOLLOWING:    s = static_cast<int64_t>(i) + wf.start_offset; break;
-			case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: s = static_cast<int64_t>(run_end) - 1; break;
+			case WindowFrameBoundDesc::UNBOUNDED_PRECEDING:
+				s = run_start;
+				break;
+			case WindowFrameBoundDesc::OFFSET_PRECEDING:
+				s = (wf.start_offset > static_cast<int64_t>(rel_before))
+					? run_start
+					: (i - static_cast<size_t>(wf.start_offset));
+				break;
+			case WindowFrameBoundDesc::CURRENT_ROW:
+				s = i;
+				break;
+			case WindowFrameBoundDesc::OFFSET_FOLLOWING:
+				if (wf.start_offset > static_cast<int64_t>(rel_after))
+					empty = true;
+				else
+					s = i + static_cast<size_t>(wf.start_offset);
+				break;
+			case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING:
+				s = run_end - 1;
+				break;
 		}
-		int64_t e = static_cast<int64_t>(run_end) - 1;
+		size_t e_incl = run_end - 1;
 		switch (wf.frame_end)
 		{
-			case WindowFrameBoundDesc::UNBOUNDED_PRECEDING: e = static_cast<int64_t>(run_start); break;
-			case WindowFrameBoundDesc::OFFSET_PRECEDING:    e = static_cast<int64_t>(i) - wf.end_offset; break;
-			case WindowFrameBoundDesc::CURRENT_ROW:         e = static_cast<int64_t>(i); break;
-			case WindowFrameBoundDesc::OFFSET_FOLLOWING:    e = static_cast<int64_t>(i) + wf.end_offset; break;
-			case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING: e = static_cast<int64_t>(run_end) - 1; break;
+			case WindowFrameBoundDesc::UNBOUNDED_PRECEDING:
+				e_incl = run_start;
+				break;
+			case WindowFrameBoundDesc::OFFSET_PRECEDING:
+				if (wf.end_offset > static_cast<int64_t>(rel_before))
+					empty = true;
+				else
+					e_incl = i - static_cast<size_t>(wf.end_offset);
+				break;
+			case WindowFrameBoundDesc::CURRENT_ROW:
+				e_incl = i;
+				break;
+			case WindowFrameBoundDesc::OFFSET_FOLLOWING:
+				e_incl = (wf.end_offset > static_cast<int64_t>(rel_after))
+					? (run_end - 1)
+					: (i + static_cast<size_t>(wf.end_offset));
+				break;
+			case WindowFrameBoundDesc::UNBOUNDED_FOLLOWING:
+				e_incl = run_end - 1;
+				break;
 		}
-		if (s < static_cast<int64_t>(run_start))
-			s = static_cast<int64_t>(run_start);
-		if (e >= static_cast<int64_t>(run_end))
-			e = static_cast<int64_t>(run_end) - 1;
-		if (s > e)
-			eval_range(run_end, run_start, i);
+		if (empty || s > e_incl)
+			eval_range(run_start, run_start, i);
 		else
-			eval_range(static_cast<size_t>(s), static_cast<size_t>(e), i);
+			eval_range(s, e_incl + 1, i);
 	}
 }
 
@@ -2269,6 +3053,21 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 			}
 
 			/* Walk equal-partition-key runs and evaluate all window functions */
+			bool need_peer_info = false;
+			for (uint16_t w = 0; w < global.n_window_funcs; ++w)
+			{
+				const WindowFuncDesc &wf = global.window_funcs[w];
+				if (wf.kind == WindowFuncKind::PERCENT_RANK ||
+					wf.kind == WindowFuncKind::CUME_DIST ||
+					wf.frame_mode == WindowFrameModeDesc::GROUPS ||
+					wf.frame_exclude == WindowFrameExcludeDesc::GROUP ||
+					wf.frame_exclude == WindowFrameExcludeDesc::TIES)
+				{
+					need_peer_info = true;
+					break;
+				}
+			}
+			WindowRunPeerInfo peer_info;
 			size_t run_start = 0;
 			while (run_start < nrows)
 			{
@@ -2281,10 +3080,14 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 								local.rows[run_start], local.rows[run_end]))
 						++run_end;
 				}
+				if (need_peer_info)
+					BuildRunPeerInfo(layout, global.order_keys, global.n_order_keys,
+						local.rows, run_start, run_end, peer_info);
 				for (uint16_t w = 0; w < global.n_window_funcs; ++w)
 				{
 					EvaluateWindowFuncOnRun(layout, global.order_keys, global.n_order_keys,
-						global.window_funcs[w], local.rows, run_start, run_end, local.func_outputs[w]);
+						global.window_funcs[w], local.rows, run_start, run_end,
+						need_peer_info ? &peer_info : nullptr, local.func_outputs[w]);
 				}
 				run_start = run_end;
 			}

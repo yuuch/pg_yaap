@@ -646,6 +646,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::BOOLEAN) wt = LogicalType::Boolean(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::UUID) wt = LogicalType::Uuid(); \
 					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::VARBINARY) wt = LogicalType::Varbinary(); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::INTERVAL) wt = LogicalType::Interval(kCapPassThroughSafe); \
+					else if constexpr (LogicalTypeId::WORK_TID == LogicalTypeId::TIMETZ) wt = LogicalType::Timetz(kCapPassThroughSafe | kCapByteHashEq); \
 					if (wt.IsValid() && LogicalTypeId::WORK_TID != LogicalTypeId::DECIMAL)              \
 					{                                                                                   \
 						children[0] = CastChildTo(std::move(children[0]), wt, reg);                     \
@@ -1311,8 +1313,12 @@ FunctionBinder::ClassifyWindow(const std::string &win_name) noexcept
 	if (lower == "max")         return yaap::WindowFunctionKind::MAX;
 	if (lower == "lag")         return yaap::WindowFunctionKind::LAG;
 	if (lower == "lead")        return yaap::WindowFunctionKind::LEAD;
-	if (lower == "first_value") return yaap::WindowFunctionKind::FIRST_VALUE;
-	if (lower == "last_value")  return yaap::WindowFunctionKind::LAST_VALUE;
+	if (lower == "first_value")  return yaap::WindowFunctionKind::FIRST_VALUE;
+	if (lower == "last_value")   return yaap::WindowFunctionKind::LAST_VALUE;
+	if (lower == "nth_value")    return yaap::WindowFunctionKind::NTH_VALUE;
+	if (lower == "ntile")        return yaap::WindowFunctionKind::NTILE;
+	if (lower == "percent_rank") return yaap::WindowFunctionKind::PERCENT_RANK;
+	if (lower == "cume_dist")    return yaap::WindowFunctionKind::CUME_DIST;
 	return yaap::WindowFunctionKind::UNKNOWN;
 }
 

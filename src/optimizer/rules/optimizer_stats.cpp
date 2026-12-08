@@ -290,6 +290,21 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
     switch (op.type) {
         case LogicalOperatorType::LOGICAL_GET:
             return ExtractGetStats(static_cast<LogicalGet&>(op));
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            RelationStats stats;
+            stats.cardinality = 1;
+            stats.stats_initialized = true;
+            stats.table_name = "dummy";
+            return stats;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            const auto& values = static_cast<const LogicalValues&>(op);
+            RelationStats stats;
+            stats.cardinality = values.rows.size();
+            stats.stats_initialized = true;
+            stats.table_name = "values";
+            return stats;
+        }
         case LogicalOperatorType::LOGICAL_DELIM_GET:
             return ExtractDelimGetStats(static_cast<LogicalDelimGet&>(op));
         case LogicalOperatorType::LOGICAL_PROJECTION:
@@ -326,6 +341,33 @@ RelationStats RelationStatisticsHelper::Extract(LogicalOperator& op) const {
             }
             if (op.children.size() == 2 && op.children[1]) {
                 return Extract(*op.children[1]);
+            }
+            RelationStats stats;
+            stats.cardinality = op.estimated_cardinality;
+            return stats;
+        }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            if (op.children.size() == 3 && op.children[0] && op.children[2]) {
+                auto& rec = static_cast<LogicalRecursiveCTE&>(op);
+                RelationStats producer_stats = Extract(*op.children[0]);
+                producer_stats.cardinality = std::max<size_t>(1, producer_stats.cardinality * 4);
+                auto prev_it = cte_stats_.find(rec.table_index.index);
+                bool had_prev = (prev_it != cte_stats_.end());
+                CteStatsEntry prev_entry;
+                if (had_prev) {
+                    prev_entry = std::move(prev_it->second);
+                }
+                RegisterCTEStats(rec.table_index.index, std::move(producer_stats), rec.output_bindings);
+                RelationStats consumer_stats = Extract(*op.children[2]);
+                if (had_prev) {
+                    cte_stats_[rec.table_index.index] = std::move(prev_entry);
+                } else {
+                    cte_stats_.erase(rec.table_index.index);
+                }
+                return consumer_stats;
+            }
+            if (op.children.size() == 3 && op.children[2]) {
+                return Extract(*op.children[2]);
             }
             RelationStats stats;
             stats.cardinality = op.estimated_cardinality;
@@ -390,8 +432,22 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
     stats.table_name = get.table_name;
     stats.cardinality = get.estimated_cardinality;
 
+    auto apply_tablesample_stats = [&](RelationStats &target) {
+        if (get.tablesample.method != TableSampleMethod::NONE) {
+            if (get.tablesample.sample_percent <= 0.0) {
+                target.cardinality = 0;
+            } else {
+                target.cardinality = std::max<size_t>(
+                    1,
+                    static_cast<size_t>(std::llround(
+                        static_cast<double>(target.cardinality) * (get.tablesample.sample_percent / 100.0))));
+            }
+        }
+    };
+
     const StatsProvider *provider = (provider_ != nullptr) ? provider_ : GetOptimizerStatsProvider();
     if (provider != nullptr && provider->PopulateGetStats(get, stats)) {
+        apply_tablesample_stats(stats);
         const size_t base_cardinality = stats.cardinality;
         if (!get.filters.empty()) {
             stats.cardinality = EstimateFilterCardinality(stats, get.filters);
@@ -401,6 +457,8 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet& get) const {
         }
         return stats;
     }
+
+    apply_tablesample_stats(stats);
 
     for (size_t idx = 0; idx < get.output_names.size(); ++idx) {
         ColumnStats col;
@@ -1392,6 +1450,15 @@ void RelationStatisticsHelper::CollectColumnRefs(Expression* expression, std::ve
             auto* aggregate = static_cast<BoundAggregateExpression*>(expression);
             for (auto& child : aggregate->children) {
                 CollectColumnRefs(child.get(), bindings);
+            }
+            if (aggregate->filter_expr) {
+                CollectColumnRefs(aggregate->filter_expr.get(), bindings);
+            }
+            for (auto& ok : aggregate->order_by) {
+                CollectColumnRefs(ok.expr.get(), bindings);
+            }
+            for (auto& da : aggregate->direct_args) {
+                CollectColumnRefs(da.get(), bindings);
             }
             break;
         }

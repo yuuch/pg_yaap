@@ -19,6 +19,9 @@
 #include <cstdint>
 
 namespace pg_yaap {
+namespace buffer {
+struct YaapBufferSharedState;
+}
 namespace pipeline {
 
 /*
@@ -85,19 +88,21 @@ void Gather(const TupleDataLayout *layout,
             const TupleDataCollection *tdc,
             const uint8_t *row_ptr,
             PipelineChunk &chunk,
-            uint16_t row_idx);
+            uint16_t row_idx,
+            dsa_area *dsa = nullptr);
 
 /*
  * GatherDense:
- *   Variant of Gather for aggregate outputs (PhysicalPerfectHashAggregate)
- *   that writes group column `i` into dense output slot `i` (0..N-1) and
- *   aggregate `a` into slot `N+a`, matching BuildOptimizerAggOutput.
+ *   Variant of Gather used when output chunks pack group columns contiguously
+ *   at chunk slots 0..layout->column_count-1 regardless of input src_col_idx,
+ *   followed by aggregates at column_count..column_count+aggregate_count-1.
  */
 void GatherDense(const TupleDataLayout *layout,
                  const TupleDataCollection *tdc,
                  const uint8_t *row_ptr,
                  PipelineChunk &chunk,
-                 uint16_t row_idx);
+                 uint16_t row_idx,
+                 dsa_area *dsa = nullptr);
 
 /*
  * HashGroup:
@@ -201,14 +206,18 @@ void UpdateAggregates(const TupleDataLayout *layout,
                       uint8_t *row_ptr,
                       const PipelineChunk &chunk,
                       uint16_t row_idx,
-                      TupleDataCollection *tdc = nullptr);
+                      TupleDataCollection *tdc = nullptr,
+                      dsa_area *dsa = nullptr,
+                      buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 void UpdateAggregatesBatch(const TupleDataLayout *layout,
                            uint8_t **row_ptrs,
                            const PipelineChunk &chunk,
                            const uint16_t *row_indices,
                            uint16_t count,
-                           TupleDataCollection *tdc = nullptr);
+                           TupleDataCollection *tdc = nullptr,
+                           dsa_area *dsa = nullptr,
+                           buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 void UpdateAggregatesGather(const TupleDataLayout *layout,
                             uint8_t *tdc_base,
@@ -217,7 +226,9 @@ void UpdateAggregatesGather(const TupleDataLayout *layout,
                             const PipelineChunk &chunk,
                             const uint16_t *row_indices,
                             uint16_t count,
-                            TupleDataCollection *tdc = nullptr);
+                            TupleDataCollection *tdc = nullptr,
+                            dsa_area *dsa = nullptr,
+                            buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 /**
  * Column-major small-group fast path when all canonical row indices lie in
@@ -232,7 +243,9 @@ void UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                       const uint16_t *row_indices,
                                       uint16_t count,
                                       uint32_t distinct_count,
-                                      TupleDataCollection *tdc = nullptr);
+                                      TupleDataCollection *tdc = nullptr,
+                                      dsa_area *dsa = nullptr,
+                                      buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 /*
  * CombineAggregates:
@@ -271,14 +284,50 @@ void UpdateAggregatesSpecial(const TupleDataLayout *layout,
                              uint8_t *row_ptr,
                              const PipelineChunk &chunk,
                              uint16_t row_idx,
-                             TupleDataCollection *tdc = nullptr);
+                             TupleDataCollection *tdc = nullptr,
+                             dsa_area *dsa = nullptr,
+                             buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 /* UpdateAggregatesSpecial for one aggregate. */
-void UpdateAggregateSpecial(const TdcAggregateDesc &agg,
+void UpdateAggregateSpecial(const TupleDataLayout *layout,
+                            const TdcAggregateDesc &agg,
                             uint8_t *row_ptr,
                             const PipelineChunk &chunk,
                             uint16_t row_idx,
-                            TupleDataCollection *tdc);
+                            TupleDataCollection *tdc,
+                            dsa_area *dsa = nullptr,
+                            buffer::YaapBufferSharedState *buffer_state = nullptr);
+
+void UpdateSingleAggregateRow(const TupleDataLayout *layout,
+                              const TdcAggregateDesc &agg,
+                              uint8_t *row_ptr,
+                              const PipelineChunk &chunk,
+                              uint16_t row_idx,
+                              TupleDataCollection *tdc,
+                              dsa_area *dsa,
+                              bool decimal_special_input,
+                              buffer::YaapBufferSharedState *buffer_state = nullptr);
+
+void InitAggListState(uint8_t *state);
+void UpdateAggListState(const TupleDataLayout *layout,
+                        const TdcAggregateDesc &agg,
+                        uint8_t *row_ptr,
+                        const PipelineChunk &chunk,
+                        uint16_t row_idx,
+                        dsa_area *dsa,
+                        buffer::YaapBufferSharedState *buffer_state = nullptr);
+void CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa);
+void GatherAggListState(const TupleDataLayout *layout,
+                        const TdcAggregateDesc &agg,
+                        const uint8_t *row_ptr,
+                        PipelineChunk &chunk,
+                        uint16_t out_col,
+                        uint16_t row_idx,
+                        dsa_area *dsa);
+void FreeAggListBlocksForTdc(dsa_area *dsa,
+                             const TupleDataLayout *layout,
+                             TupleDataCollection *tdc,
+                             buffer::YaapBufferSharedState *buffer_state = nullptr);
 
 /*
  * An aggregate source starting a new output chunk: its DECIMAL result vectors
@@ -302,7 +351,8 @@ void CombineAggregates(const TupleDataLayout *layout,
                        uint8_t *dst_row,
                        const uint8_t *src_row,
                        TupleDataCollection *dst_tdc = nullptr,
-                       const TupleDataCollection *src_tdc = nullptr);
+                       const TupleDataCollection *src_tdc = nullptr,
+                       dsa_area *dsa = nullptr);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

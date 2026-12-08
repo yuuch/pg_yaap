@@ -3,6 +3,11 @@
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "expression/expr_compiler.hpp"
+
+extern "C" {
+#include "utils/errcodes.h"
+}
 
 #include <cerrno>
 #include <cctype>
@@ -124,6 +129,9 @@ RewritePipelineFilterExpr(const Expression *expr,
 			const auto *constant = static_cast<const BoundConstantExpression *>(expr);
 			return constant->Clone();
 		}
+		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
+			return expr->Copy();
 		case ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expr);
@@ -276,6 +284,12 @@ CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out)
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedColumns(child.get(), out);
+			if (agg->filter_expr)
+				CollectReferencedColumns(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedColumns(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedColumns(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -330,6 +344,12 @@ CollectBoundColumnRefs(const Expression *expr,
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectBoundColumnRefs(child.get(), out);
+			if (agg->filter_expr)
+				CollectBoundColumnRefs(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectBoundColumnRefs(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectBoundColumnRefs(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -388,6 +408,12 @@ CollectReferencedSourceColumns(const Expression *expr,
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedSourceColumns(child.get(), source_op, out);
+			if (agg->filter_expr)
+				CollectReferencedSourceColumns(agg->filter_expr.get(), source_op, out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedSourceColumns(ok.expr.get(), source_op, out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedSourceColumns(da.get(), source_op, out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -706,6 +732,144 @@ TryParseLimitExpression(const Expression *expr, uint64_t &out)
 	return false;
 }
 
+static bool
+TryResolveLimitRuntimeSpec(const Expression *expr,
+						   bool is_offset,
+						   bool &out_is_null,
+						   uint64_t &out_val)
+{
+	if (expr == nullptr)
+	{
+		out_is_null = true;
+		out_val = 0;
+		return true;
+	}
+	if (expr->type == ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		if (c->IsNull())
+		{
+			out_is_null = true;
+			out_val = 0;
+			return true;
+		}
+		if (c->val.HasInt64())
+		{
+			const int64_t val = c->val.GetInt64();
+			if (val < 0)
+				return false;
+			out_is_null = false;
+			out_val = static_cast<uint64_t>(val);
+			return true;
+		}
+		if (TryParseUInt64(c->Text(), out_val))
+		{
+			out_is_null = false;
+			return true;
+		}
+		return false;
+	}
+	if (expr->type == ExpressionType::BOUND_PARAM)
+	{
+		yaap::core::Value rv;
+		if (!yaap::core::TryResolveRuntimeValue(*expr, rv))
+			return false;
+		if (rv.IsNull())
+		{
+			out_is_null = true;
+			out_val = 0;
+			return true;
+		}
+		int64_t sval = 0;
+		bool have_sval = false;
+		if (rv.HasInt64())
+		{
+			sval = rv.GetInt64();
+			have_sval = true;
+		}
+		else if (!rv.Text().empty())
+		{
+			const char *ptr = rv.Text().c_str();
+			char *end = nullptr;
+			errno = 0;
+			long long parsed = std::strtoll(ptr, &end, 10);
+			if (errno == 0 && end != ptr)
+			{
+				while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+					++end;
+				if (*end == '\0')
+				{
+					sval = static_cast<int64_t>(parsed);
+					have_sval = true;
+				}
+			}
+		}
+		if (!have_sval)
+			return false;
+		if (sval < 0)
+		{
+			if (is_offset)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE),
+						 errmsg("OFFSET must not be negative")));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
+						 errmsg("LIMIT must not be negative")));
+		}
+		out_is_null = false;
+		out_val = static_cast<uint64_t>(sval);
+		return true;
+	}
+	if (expr->type == ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const BoundCastExpression *>(expr);
+		if (cast->child != nullptr &&
+			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
+			return TryResolveLimitRuntimeSpec(cast->child.get(), is_offset, out_is_null, out_val);
+		return false;
+	}
+	if (expr->type == ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = *static_cast<const BoundFunctionExpression *>(expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunction(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return TryResolveLimitRuntimeSpec(func.children[0].get(), is_offset, out_is_null, out_val);
+	}
+	return false;
+}
+
+bool
+TryParseLimitCountSpec(const Expression *expr, bool &out_has_limit, uint64_t &out_count)
+{
+	bool is_null = false;
+	uint64_t val = 0;
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/false, is_null, val))
+		return false;
+	if (is_null)
+	{
+		out_has_limit = false;
+		out_count = 0;
+		return true;
+	}
+	out_has_limit = true;
+	out_count = val;
+	return true;
+}
+
+bool
+TryParseLimitOffsetSpec(const Expression *expr, uint64_t &out_offset)
+{
+	bool is_null = false;
+	uint64_t val = 0;
+	if (!TryResolveLimitRuntimeSpec(expr, /*is_offset=*/true, is_null, val))
+		return false;
+	out_offset = is_null ? 0 : val;
+	return true;
+}
+
 std::vector<bool>
 ParseOrderDirections(const char *source_text, size_t nkeys)
 {
@@ -827,7 +991,7 @@ BuildAllTableColumnRefs(Oid relid, yaap::TableIndex table_index, std::vector<Col
 	for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 			continue;
 		out_cols.push_back(ColumnRef{table_index, yaap::ProjectionIndex{static_cast<size_t>(attidx)}});
 	}
@@ -857,7 +1021,7 @@ BuildProjectedTableColumnRefs(Oid relid,
 			return false;
 		}
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(attidx));
-		if (attr->attisdropped)
+		if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 		{
 			relation_close(rel, AccessShareLock);
 			out_cols.clear();

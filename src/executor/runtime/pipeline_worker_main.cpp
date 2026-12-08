@@ -106,9 +106,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		wait_event_extension = WaitEventExtensionNew("pg_yaap worker");
 
 	{
-		WorkerTaskRuntime rt;
-		rt.exec_ctx = ExecCtx{worker_mcxt, dsa, worker_index, ctl};
-		rt.control = ctl;
 		/* This thread reports and reads the query's special NUMERIC values
 		 * (yaap::core::decimal_special) until it detaches below. */
 		yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(ctl));
@@ -118,50 +115,32 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		                   YAAP_TRACE_INVALID_ID,
 		                   YAAP_TRACE_INVALID_ID,
 		                   0);
-		PipelineDsmLookup<Pipeline> lookup(worker_mcxt);
 
-		PgVector<std::unique_ptr<Pipeline>> owned_pipelines{
-			PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(worker_mcxt)};
-		WorkerReconstructPipelines(ctl, rt.exec_ctx, owned_pipelines);
-		for (auto &pipeline : owned_pipelines)
-			lookup.Register(pipeline->id, pipeline.get());
-
-		TaskScheduler scheduler(rt.exec_ctx, *queue, lookup);
 		queue->EnableSleepTracking();
 
-		/* A ready worker has a PGPROC and can resolve every pipeline. */
+		/* A ready worker has a PGPROC and can run epochs as published. */
 		auto *ready_array = static_cast<pg_atomic_uint32 *>(
 			shm_toc_lookup(toc, PIPELINE_DSM_KEY_WORKER_READY, false));
 		Assert(worker_index < ctl->num_workers);
 		pg_atomic_write_membarrier_u32(&ready_array[worker_index], 1);
 		SetLatch(&leader_proc->procLatch);
 
+		uint32_t local_epoch = 0;
 		for (;;)
 		{
-			ResetLatch(MyLatch);
-			CHECK_FOR_INTERRUPTS();
-			if (WorkerShutdownRequested(ctl))
-				break;
-
-			const bool advanced = scheduler.Advance();
-			TaskDescriptor desc;
-			if (!queue->TryPop(&desc))
+			uint32_t target_epoch = 0;
+			for (;;)
 			{
-				/* If the bounded queue was full during the first Advance() and
-				 * just drained before TryPop(), publish pending cursor tasks
-				 * immediately instead of waiting for the Latch timeout. */
-				if (advanced || scheduler.Advance())
-					continue;
-				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), true);
+				ResetLatch(MyLatch);
+				CHECK_FOR_INTERRUPTS();
 				if (WorkerShutdownRequested(ctl))
-				{
-					queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 					break;
-				}
-				if (queue->HasPendingTasks() || scheduler.Advance())
+				const uint32_t active = pg_atomic_read_membarrier_u32(&ctl->epoch_active);
+				const uint32_t cur_epoch = pg_atomic_read_membarrier_u32(&ctl->plan_epoch);
+				if (active != 0 && cur_epoch > local_epoch)
 				{
-					queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
-					continue;
+					target_epoch = cur_epoch;
+					break;
 				}
 				int rc;
 				{
@@ -169,87 +148,200 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 					                           YaapTraceCategory::SCHEDULER);
 					rc = WaitLatch(MyLatch,
 					               WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-					               1000,
+					               100,
 					               wait_event_extension);
 				}
-				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (rc & WL_POSTMASTER_DEATH)
 					break;
-				if (WorkerShutdownRequested(ctl))
-					break;
-				continue;
 			}
-			if (WorkerShutdownRequested(ctl))
+			if (WorkerShutdownRequested(ctl) || target_epoch == 0)
 				break;
 
-			YAAP_TRACE_INSTANT(YaapTraceEventType::TASK_DEQUEUE,
-			                   YaapTraceCategory::SCHEDULER,
-			                   desc.pipeline_id,
-			                   desc.task_index,
-			                   YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id));
-
-			Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
-			if (pipeline == nullptr)
+			pg_atomic_fetch_add_u32(&ctl->workers_in_epoch, 1);
+			if (WorkerShutdownRequested(ctl) ||
+				pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0 ||
+				pg_atomic_read_membarrier_u32(&ctl->plan_epoch) != target_epoch)
 			{
-				ereport(ERROR, (errmsg("pg_yaap worker %d: unknown pipeline_id %u",
-					worker_index, desc.pipeline_id)));
+				if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+				{
+					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+					if (leader != nullptr)
+						SetLatch(&leader->procLatch);
+				}
+				local_epoch = std::max(local_epoch, target_epoch);
+				continue;
 			}
+			local_epoch = target_epoch;
 
-			std::unique_ptr<Task> task;
-			switch (static_cast<TaskKind>(desc.kind))
-			{
-				case TaskKind::RUN:
-					task = std::make_unique<PipelineRunTask>(desc.event_id,
-					                                        pipeline,
-					                                        &rt,
-					                                        desc.task_index,
-					                                        static_cast<RunSubKind>(desc.sub_kind),
-					                                        desc.stage_op);
-					break;
-				case TaskKind::COMBINE:
-					task = std::make_unique<PipelineCombineTask>(desc.event_id,
-					                                            pipeline,
-					                                            &rt,
-					                                            desc.task_index,
-					                                            desc.partition_id);
-					break;
-				case TaskKind::FINALIZE:
-					task = std::make_unique<PipelineFinalizeTask>(desc.event_id,
-						pipeline, &rt, desc.task_index, desc.partition_id);
-					break;
-			}
+			MemoryContext epoch_mcxt = AllocSetContextCreate(worker_mcxt,
+			                                                 "pg_yaap worker epoch",
+			                                                 ALLOCSET_DEFAULT_SIZES);
+			MemoryContextSwitchTo(epoch_mcxt);
+			volatile bool in_epoch = true;
 
-			YaapTraceScope task_trace_scope = YaapTraceBegin(
-				YaapTraceEventType::TASK_EXECUTE,
-				YaapTraceCategory::EXECUTION,
-				desc.pipeline_id,
-				desc.task_index,
-				YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
-				                     YaapTraceTaskOutcome::OK));
 			PG_TRY();
 			{
-				if (task->Execute() != TaskExecutionResult::TASK_FINISHED)
-					ereport(ERROR, (errmsg("pg_yaap: whole pipeline task did not finish")));
-				const YaapTraceTaskOutcome outcome = WorkerShutdownRequested(ctl)
-					? YaapTraceTaskOutcome::CANCELLED
-					: YaapTraceTaskOutcome::OK;
-				YaapTraceEnd(&task_trace_scope,
-				             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
-				CHECK_FOR_INTERRUPTS();
-				if (!WorkerShutdownRequested(ctl))
-					scheduler.CompleteTask(desc.event_id);
+				WorkerTaskRuntime rt;
+				rt.exec_ctx = ExecCtx{epoch_mcxt, dsa, worker_index, ctl};
+				rt.control = ctl;
+
+				PipelineDsmLookup<Pipeline> lookup(epoch_mcxt);
+				PgVector<std::unique_ptr<Pipeline>> owned_pipelines{
+					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(epoch_mcxt)};
+				WorkerReconstructPipelines(ctl, rt.exec_ctx, owned_pipelines);
+				for (auto &pipeline : owned_pipelines)
+					lookup.Register(pipeline->id, pipeline.get());
+
+				TaskScheduler scheduler(rt.exec_ctx, *queue, lookup);
+
+				for (;;)
+				{
+					ResetLatch(MyLatch);
+					CHECK_FOR_INTERRUPTS();
+					if (WorkerShutdownRequested(ctl) ||
+						pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0)
+						break;
+
+					const bool advanced = scheduler.Advance();
+					TaskDescriptor desc;
+					if (!queue->TryPop(&desc))
+					{
+						if (advanced || scheduler.Advance())
+							continue;
+						if (WorkerShutdownRequested(ctl) ||
+							pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0 ||
+							pg_atomic_read_membarrier_u32(&ctl->events_remaining) == 0)
+							break;
+						queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), true);
+						if (WorkerShutdownRequested(ctl) ||
+							pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0 ||
+							pg_atomic_read_membarrier_u32(&ctl->events_remaining) == 0)
+						{
+							queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+							break;
+						}
+						if (queue->HasPendingTasks() || scheduler.Advance())
+						{
+							queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+							continue;
+						}
+						int rc;
+						{
+							YaapTraceScoped idle_scope(YaapTraceEventType::WORKER_IDLE,
+							                           YaapTraceCategory::SCHEDULER);
+							rc = WaitLatch(MyLatch,
+							               WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
+							               1000,
+							               wait_event_extension);
+						}
+						queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+						if (rc & WL_POSTMASTER_DEATH)
+							break;
+						if (WorkerShutdownRequested(ctl) ||
+							pg_atomic_read_membarrier_u32(&ctl->epoch_active) == 0)
+							break;
+						continue;
+					}
+					if (WorkerShutdownRequested(ctl))
+						break;
+
+					YAAP_TRACE_INSTANT(YaapTraceEventType::TASK_DEQUEUE,
+					                   YaapTraceCategory::SCHEDULER,
+					                   desc.pipeline_id,
+					                   desc.task_index,
+					                   YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id));
+
+					Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
+					if (pipeline == nullptr)
+					{
+						ereport(ERROR, (errmsg("pg_yaap worker %d: unknown pipeline_id %u",
+							worker_index, desc.pipeline_id)));
+					}
+
+					std::unique_ptr<Task> task;
+					switch (static_cast<TaskKind>(desc.kind))
+					{
+						case TaskKind::RUN:
+							task = std::make_unique<PipelineRunTask>(desc.event_id,
+							                                        pipeline,
+							                                        &rt,
+							                                        desc.task_index,
+							                                        static_cast<RunSubKind>(desc.sub_kind),
+							                                        desc.stage_op);
+							break;
+						case TaskKind::COMBINE:
+							task = std::make_unique<PipelineCombineTask>(desc.event_id,
+							                                            pipeline,
+							                                            &rt,
+							                                            desc.task_index,
+							                                            desc.partition_id);
+							break;
+						case TaskKind::FINALIZE:
+							task = std::make_unique<PipelineFinalizeTask>(desc.event_id,
+								pipeline, &rt, desc.task_index, desc.partition_id);
+							break;
+					}
+
+					YaapTraceScope task_trace_scope = YaapTraceBegin(
+						YaapTraceEventType::TASK_EXECUTE,
+						YaapTraceCategory::EXECUTION,
+						desc.pipeline_id,
+						desc.task_index,
+						YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
+						                     YaapTraceTaskOutcome::OK));
+					PG_TRY();
+					{
+						if (task->Execute() != TaskExecutionResult::TASK_FINISHED)
+							ereport(ERROR, (errmsg("pg_yaap: whole pipeline task did not finish")));
+						const YaapTraceTaskOutcome outcome = WorkerShutdownRequested(ctl)
+							? YaapTraceTaskOutcome::CANCELLED
+							: YaapTraceTaskOutcome::OK;
+						YaapTraceEnd(&task_trace_scope,
+						             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
+						CHECK_FOR_INTERRUPTS();
+						if (!WorkerShutdownRequested(ctl))
+							scheduler.CompleteTask(desc.event_id);
+					}
+					PG_CATCH();
+					{
+						ErrorData *edata = CopyErrorData();
+						const YaapTraceTaskOutcome outcome = (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+							? YaapTraceTaskOutcome::CANCELLED
+							: YaapTraceTaskOutcome::FAILED;
+						YaapTraceEnd(&task_trace_scope,
+						             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
+						FreeErrorData(edata);
+						pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
+						/* The control block goes away with this query: stop writing to it. */
+						yaap::core::decimal_special::Detach();
+						{
+							PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+							if (leader != nullptr)
+								SetLatch(&leader->procLatch);
+						}
+						PG_RE_THROW();
+					}
+					PG_END_TRY();
+				}
+
+				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+				rt.per_pipeline.clear();
+				owned_pipelines.clear();
 			}
 			PG_CATCH();
 			{
-				ErrorData *edata = CopyErrorData();
-				const YaapTraceTaskOutcome outcome = (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
-					? YaapTraceTaskOutcome::CANCELLED
-					: YaapTraceTaskOutcome::FAILED;
-				YaapTraceEnd(&task_trace_scope,
-				             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
-				FreeErrorData(edata);
+				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
+				if (in_epoch)
+				{
+					in_epoch = false;
+					if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+					{
+						PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+						if (leader != nullptr)
+							SetLatch(&leader->procLatch);
+					}
+				}
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
-				/* The control block goes away with this query: stop writing to it. */
 				yaap::core::decimal_special::Detach();
 				{
 					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
@@ -259,6 +351,16 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
+
+			in_epoch = false;
+			MemoryContextSwitchTo(worker_mcxt);
+			MemoryContextDelete(epoch_mcxt);
+			if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
+			{
+				PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
+				if (leader != nullptr)
+					SetLatch(&leader->procLatch);
+			}
 		}
 
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
@@ -268,9 +370,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		                   0);
 		yaap::core::decimal_special::Detach();
 		YaapTraceDetachProcess(false);
-
-		rt.per_pipeline.clear();
-		owned_pipelines.clear();
 	}
 
 	pg_yaap_proc_exit_release_jit_contexts(0, (Datum) 0);

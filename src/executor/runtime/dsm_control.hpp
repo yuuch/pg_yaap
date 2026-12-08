@@ -61,10 +61,15 @@ struct PipelineSharedControl
 	pg_atomic_uint32 scheduler_busy;
 	pg_atomic_uint32 scheduler_dirty;
 	uint32           active_exclusive_run;
+	pg_atomic_uint32 plan_epoch;
+	pg_atomic_uint32 epoch_active;
+	pg_atomic_uint32 workers_in_epoch;
 
 	int32            num_workers;
 	/* Backend-local execution settings captured before bgworker launch. */
 	uint8            jit_mode;
+	uint8            instrument_enabled;
+	uint8            instrument_timing;
 	/* Aggregate SeqScan deform JIT telemetry recorded across workers. */
 	pg_atomic_uint64 jit_compile_ns;
 	pg_atomic_uint32 jit_compiled_count;

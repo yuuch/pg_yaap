@@ -105,45 +105,6 @@ MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partitio
 }
 
 static void
-ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
-{
-	CleanupPartitionSpillState(ctx, part);
-	if (DsaPointerIsValid(part.aht_dp))
-		DestroyAht(ctx, part.aht_dp);
-	if (DsaPointerIsValid(part.tdc_dp) && !part.segment_backed)
-		dsa_free(ctx.dsa, part.tdc_dp);
-	if (part.segment_backed)
-	{
-		auto *state = ResolveBufferState(ctx);
-		for (dsa_pointer desc_dp = part.segment_first_desc_dp;
-			 DsaPointerIsValid(desc_dp);)
-		{
-			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, desc_dp));
-			if (segment == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment descriptor missing during release")));
-			const dsa_pointer next_dp = segment->chain_next_dp;
-			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
-				segment->generation};
-			if (state == nullptr || !buffer::YaapSharedSegmentRetire(
-					ctx.dsa, state, part.segment_arena_dp, handle, true))
-				ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment retire failed")));
-			desc_dp = next_dp;
-		}
-	}
-	part.aht_dp = InvalidDsaPointer;
-	part.tdc_dp = InvalidDsaPointer;
-	part.segment_arena_dp = InvalidDsaPointer;
-	part.segment_arena_id = 0;
-	part.segment_first_desc_dp = InvalidDsaPointer;
-	part.segment_desc_dp = InvalidDsaPointer;
-	part.segment_row_count = 0;
-	part.segment_backed = false;
-	part.combine_done = false;
-	part.all_spilled = false;
-}
-
-static void
 RetireSegmentBackingAfterGrow(ExecCtx &ctx, dsa_pointer arena_dp,
 							  uint32_t segment_id, uint32_t generation)
 {
@@ -411,6 +372,9 @@ SpillHashAggFlatPartition(ExecCtx &ctx, HashAggPartition &part,
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 	if (tdc == nullptr)
 		return;
+	const TupleDataLayout *layout = ResolveLayout(ctx.dsa, tdc->layout_dp);
+	if (TdcLayoutHasListAgg(layout))
+		return;
 	const uint64_t alloc_bytes = TupleDataCollectionAllocSize(
 		tdc->row_capacity, tdc->row_width, tdc->heap_capacity);
 	auto *buffer_state = ResolveBufferState(ctx);
@@ -656,6 +620,79 @@ NextTdcRowCapacity(const TupleDataCollection *old_tdc,
 
 }  /* namespace */
 
+void
+ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
+{
+	auto *state = ResolveBufferState(ctx);
+	CleanupPartitionSpillState(ctx, part);
+	if (DsaPointerIsValid(part.aht_dp))
+		DestroyAht(ctx, part.aht_dp);
+	if (DsaPointerIsValid(part.tdc_dp) && !part.segment_backed)
+	{
+		if (TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp))
+			FreeAggListBlocksForTdc(ctx.dsa, ResolveLayout(ctx.dsa, tdc->layout_dp), tdc, state);
+		dsa_free(ctx.dsa, part.tdc_dp);
+	}
+	if (part.segment_backed)
+	{
+		for (dsa_pointer desc_dp = part.segment_first_desc_dp;
+			 DsaPointerIsValid(desc_dp);)
+		{
+			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, desc_dp));
+			if (segment == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment descriptor missing during release")));
+			const dsa_pointer next_dp = segment->chain_next_dp;
+			const uint32_t cur_seg_state = pg_atomic_read_u32(&segment->state);
+			if (cur_seg_state !=
+					static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
+				cur_seg_state !=
+					static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED) &&
+				DsaPointerIsValid(segment->payload_dp))
+			{
+				if (auto *seg_tdc = ResolveTdc(ctx.dsa, segment->payload_dp))
+					FreeAggListBlocksForTdc(ctx.dsa,
+						ResolveLayout(ctx.dsa, seg_tdc->layout_dp), seg_tdc, state);
+			}
+			if (cur_seg_state ==
+				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+			{
+				buffer::YaapSharedSegmentSeal(segment);
+				buffer::YaapSharedSegmentPublish(segment);
+			}
+			else if (cur_seg_state ==
+				static_cast<uint32_t>(buffer::YaapSharedSegmentState::SEALED_LOCAL))
+			{
+				buffer::YaapSharedSegmentPublish(segment);
+			}
+			else if (cur_seg_state !=
+						 static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
+					 cur_seg_state !=
+						 static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+			{
+				desc_dp = next_dp;
+				continue;
+			}
+			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
+				segment->generation};
+			if (state == nullptr || !buffer::YaapSharedSegmentRetire(
+					ctx.dsa, state, part.segment_arena_dp, handle, true))
+				ereport(ERROR, (errmsg("pg_yaap: hash aggregate segment retire failed")));
+			desc_dp = next_dp;
+		}
+	}
+	part.aht_dp = InvalidDsaPointer;
+	part.tdc_dp = InvalidDsaPointer;
+	part.segment_arena_dp = InvalidDsaPointer;
+	part.segment_arena_id = 0;
+	part.segment_first_desc_dp = InvalidDsaPointer;
+	part.segment_desc_dp = InvalidDsaPointer;
+	part.segment_row_count = 0;
+	part.segment_backed = false;
+	part.combine_done = false;
+	part.all_spilled = false;
+}
+
 uint32_t
 InitialPartitionRows(const ExecCtx &ctx, const TupleDataLayout *layout,
 	uint32_t estimated_groups, uint32_t partition_count, uint32_t workers)
@@ -685,7 +722,7 @@ CanUseSegmentBackedLocalTdc(const TupleDataLayout *layout, uint32_t partition_co
 {
 	if (layout == nullptr || partition_count == 0)
 		return false;
-	if (TdcLayoutHasStringAgg(layout))
+	if (TdcLayoutHasStringAgg(layout) || TdcLayoutHasListAgg(layout))
 		return false;
 	return true;
 }
@@ -1058,6 +1095,14 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 			dsa_get_address(ctx.dsa, desc_dp));
 		if (segment == nullptr)
 			ereport(ERROR, (errmsg("pg_yaap: hash aggregate source retire descriptor missing")));
+		if (pg_atomic_read_u32(&segment->state) !=
+				static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) &&
+			DsaPointerIsValid(segment->payload_dp))
+		{
+			if (auto *seg_tdc = ResolveTdc(ctx.dsa, segment->payload_dp))
+				FreeAggListBlocksForTdc(ctx.dsa,
+					ResolveLayout(ctx.dsa, seg_tdc->layout_dp), seg_tdc, state);
+		}
 		const dsa_pointer next_dp = segment->chain_next_dp;
 		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 			segment->generation};
@@ -1512,7 +1557,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			aht = new_aht;
 		}
 		AggregateHashTableCombineRowBatchFlat(aht, tdc, global.layout, local_tdc,
-			base, batch, hashes.data(), nullptr, global_initially_empty);
+			base, batch, hashes.data(), nullptr, global_initially_empty, ctx.dsa);
 	}
 }
 
@@ -1626,7 +1671,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 		return;
 
 	uint16_t distinct_agg_idx = UINT16_MAX;
-	(void) GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx);
+	(void) IsSingleCountDistinctFastPath(global.layout, &distinct_agg_idx);
 	const bool keyed = (global.layout->column_count > 0);
 	const bool has_strings = LayoutHasStringRef(global.distinct_layout);
 	HashAggPartition &distinct_part = global.distinct_partitions[part_idx];
@@ -1796,14 +1841,13 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	if (prev_rows == 0)
 		return;
 
-	const bool distinct_local_mode = local.has_distinct_count &&
-		local.layout->aggregate_count == 1;
+	const bool distinct_local_mode = IsSingleCountDistinctFastPath(local.layout);
 	const TupleDataLayout *local_layout = distinct_local_mode ? local.distinct_layout : local.layout;
 	const dsa_pointer local_layout_dp = distinct_local_mode ? global.distinct_layout_dp : global.layout_dp;
 
 	const uint32_t global_idx = part_idx & global.payload->partition_mask;
 	HashAggPartition &global_part = global.partitions[global_idx];
-	if (ctx.control != nullptr)
+	if (ctx.control != nullptr && !TdcLayoutHasListAgg(local_layout))
 	{
 		buffer::YaapSpillStore spill(ctx.mcxt);
 		char prefix[96];
@@ -1851,6 +1895,7 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 	{
 		/* Clear previously used row slots because flat TDC aggregate states
 		 * (COUNT/SUM/AVG) assume zero-initialized backing on append. */
+		FreeAggListBlocksForTdc(ctx.dsa, local_layout, tdc, ResolveBufferState(ctx));
 		std::memset(tdc->rows, 0, static_cast<size_t>(prev_rows) * tdc->row_width);
 		pg_atomic_write_u32(&tdc->row_count, 0);
 		pg_atomic_write_u32(&tdc->heap_used, 0);
@@ -1879,8 +1924,9 @@ SinkCombineResultType
 PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(input.global_state);
-	const bool is_distinct = GetSingleDistinctCountAgg(global.layout);
-	if (is_distinct && global.layout->aggregate_count > 1)
+	const bool has_distinct = HasAnyDistinctAgg(global.layout);
+	const bool is_distinct = IsSingleCountDistinctFastPath(global.layout);
+	if (has_distinct && !is_distinct)
 		return SinkCombineResultType::FINISHED;
 
 	if (input.partition_id == UINT32_MAX)
@@ -2127,8 +2173,7 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &global = static_cast<HashAggGlobalSinkState &>(gstate);
 	uint16_t distinct_agg_idx = UINT16_MAX;
 	if (global.distinct_agg_count == 1 &&
-		GetSingleDistinctCountAgg(global.layout, &distinct_agg_idx) &&
-		global.layout->aggregate_count == 1 &&
+		IsSingleCountDistinctFastPath(global.layout, &distinct_agg_idx) &&
 		global.layout->column_count == 0 &&
 		global.distinct_partitions != nullptr)
 	{
@@ -2187,7 +2232,7 @@ PhysicalHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			InitAggregateRowStates(global.layout, row_ptr);
 		}
 	}
-	if (global.distinct_agg_count > 0 && global.layout->aggregate_count > 1)
+	if (global.distinct_agg_count > 0 && !IsSingleCountDistinctFastPath(global.layout))
 	{
 		for (uint16_t d = 0; d < global.distinct_agg_count; ++d)
 		{

@@ -145,10 +145,12 @@ ANALYZE {t};
                 raise AssertionError(f'[{name}] mismatch:\nYAAP: {yaap_rows}\nPG  : {pg_rows}')
             print(f'PASS {name} ({len(yaap_rows)} rows)')
 
-        # Ensure plain SELECT 1 stays on PG cleanly
+        # Ensure plain SELECT 1 runs on YAAP (Item 05 DummyScan) and volatile stays on PG cleanly
         sel1_plan = run_psql("LOAD 'pg_yaap'; EXPLAIN (COSTS OFF) SELECT 1;")
-        assert 'Result' in sel1_plan and 'YAAP' not in sel1_plan, sel1_plan
-        print('PASS select-1-stays-on-pg')
+        assert 'Planner: YAAP optimizer' in sel1_plan, sel1_plan
+        vol_plan = run_psql("LOAD 'pg_yaap'; EXPLAIN (COSTS OFF) SELECT random();")
+        assert 'Result' in vol_plan and 'YAAP' not in vol_plan, vol_plan
+        print('PASS select-1-and-volatile-routing')
         print(f'\nAll {len(cases) + 1} Batch 2 regression checks passed!')
     finally:
         subprocess.run(BASE + ['-c', f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;'], capture_output=True)

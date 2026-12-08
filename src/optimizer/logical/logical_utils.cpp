@@ -29,6 +29,15 @@ void CollectReferencedTables(Expression* expression, std::set<size_t>& table_ind
             for (auto& child : aggregate->children) {
                 CollectReferencedTables(child.get(), table_indexes);
             }
+            if (aggregate->filter_expr) {
+                CollectReferencedTables(aggregate->filter_expr.get(), table_indexes);
+            }
+            for (auto& ok : aggregate->order_by) {
+                CollectReferencedTables(ok.expr.get(), table_indexes);
+            }
+            for (auto& da : aggregate->direct_args) {
+                CollectReferencedTables(da.get(), table_indexes);
+            }
             break;
         }
         case ExpressionType::BOUND_CONJUNCTION: {
@@ -75,6 +84,16 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
             table_indexes.insert(get->table_index.index);
             break;
         }
+        case LogicalOperatorType::LOGICAL_DUMMY: {
+            auto* dummy = static_cast<LogicalDummyScan*>(op);
+            table_indexes.insert(dummy->table_index.index);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            auto* values = static_cast<LogicalValues*>(op);
+            table_indexes.insert(values->table_index.index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* projection = static_cast<LogicalProjection*>(op);
             table_indexes.insert(projection->table_index.index);
@@ -103,7 +122,8 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
         case LogicalOperatorType::LOGICAL_DISTINCT:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_WINDOW:
-        case LogicalOperatorType::LOGICAL_LIMIT: {
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
             for (auto& child : op->children) {
                 CollectOutputTables(child.get(), table_indexes);
             }
@@ -128,6 +148,12 @@ void CollectOutputTables(LogicalOperator* op, std::set<size_t>& table_indexes) {
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
             if (op->children.size() == 2) {
                 CollectOutputTables(op->children[1].get(), table_indexes);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            if (op->children.size() == 3) {
+                CollectOutputTables(op->children[2].get(), table_indexes);
             }
             return;
         }

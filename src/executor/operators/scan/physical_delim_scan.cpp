@@ -383,7 +383,7 @@ namespace {
 /* Immutable publication nodes; chains are retired once the last consumer RUN finishes. */
 struct MaterializeChain { dsa_pointer data_desc; dsa_pointer next; };
 struct MaterializeSinkState : GlobalSinkState {};
-struct MaterializeLocalSink : LocalSinkState { buffer::YaapSegmentedTdc writer; bool initialized = false; };
+struct MaterializeLocalSink : LocalSinkState { buffer::YaapSegmentedTdc writer; uint64_t row_count = 0; bool initialized = false; };
 struct MaterializeSourceState : GlobalSourceState {};
 struct MaterializeLocalSource : LocalSourceState {
  explicit MaterializeLocalSource(dsa_area *dsa) : dsa(dsa) {}
@@ -532,7 +532,9 @@ dsa_pointer CreateMaterializeShared(dsa_area *dsa) {
  auto *shared = static_cast<MaterializeShared *>(dsa_get_address(dsa, dp));
  pg_atomic_init_u64(&shared->chains_head, InvalidDsaPointer);
  pg_atomic_init_u32(&shared->remaining_consumers, 0);
+ shared->retain_until_query_end = 0;
  shared->arena_dp = InvalidDsaPointer;
+ pg_atomic_init_u64(&shared->total_rows, 0);
  return dp;
 }
 dsa_pointer CreateMaterializeScan(dsa_area *dsa) {
@@ -541,7 +543,84 @@ dsa_pointer CreateMaterializeScan(dsa_area *dsa) {
  pg_atomic_init_u32(&scan->next_chain, 0);
  return dp;
 }
+void RetireMaterializeShared(ExecCtx &ctx, dsa_pointer payload_dp) {
+ if (ctx.dsa == nullptr || !DsaPointerIsValid(payload_dp))
+  return;
+ auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
+ if (shared == nullptr)
+  return;
+ auto *budget = ResolveBufferState(ctx);
+ const dsa_pointer head = static_cast<dsa_pointer>(
+  pg_atomic_exchange_u64(&shared->chains_head, InvalidDsaPointer));
+ for (dsa_pointer node_dp = head; DsaPointerIsValid(node_dp);) {
+  auto *node = static_cast<const MaterializeChain *>(dsa_get_address(ctx.dsa, node_dp));
+  const dsa_pointer next_node = node != nullptr ? node->next : InvalidDsaPointer;
+  if (node != nullptr && DsaPointerIsValid(node->data_desc)) {
+   const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
+   if (desc != nullptr && DsaPointerIsValid(desc->arena_dp)) {
+    for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);) {
+     auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, seg_dp));
+     const dsa_pointer next_seg = segment->chain_next_dp;
+     const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
+     (void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, desc->arena_dp, handle);
+     seg_dp = next_seg;
+    }
+   }
+   dsa_free(ctx.dsa, node->data_desc);
+  }
+  dsa_free(ctx.dsa, node_dp);
+  node_dp = next_node;
+ }
+}
+void FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp) {
+ if (dsa == nullptr || !DsaPointerIsValid(payload_dp))
+  return;
+ auto *shared = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
+ if (shared == nullptr)
+  return;
+ const dsa_pointer head = static_cast<dsa_pointer>(
+  pg_atomic_exchange_u64(&shared->chains_head, InvalidDsaPointer));
+ for (dsa_pointer node_dp = head; DsaPointerIsValid(node_dp);) {
+  auto *node = static_cast<const MaterializeChain *>(dsa_get_address(dsa, node_dp));
+  const dsa_pointer next_node = node != nullptr ? node->next : InvalidDsaPointer;
+  dsa_free(dsa, node_dp);
+  node_dp = next_node;
+ }
+}
+void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_pointer src_payload_dp) {
+ if (dsa == nullptr || !DsaPointerIsValid(dst_payload_dp) || !DsaPointerIsValid(src_payload_dp))
+  return;
+ auto *dst = static_cast<MaterializeShared *>(dsa_get_address(dsa, dst_payload_dp));
+ auto *src = static_cast<MaterializeShared *>(dsa_get_address(dsa, src_payload_dp));
+ if (dst == nullptr || src == nullptr)
+  return;
+ src->retain_until_query_end = 1;
+ if (!DsaPointerIsValid(dst->arena_dp) && DsaPointerIsValid(src->arena_dp))
+  dst->arena_dp = src->arena_dp;
+ const dsa_pointer src_head = static_cast<dsa_pointer>(pg_atomic_read_u64(&src->chains_head));
+ for (dsa_pointer node_dp = src_head; DsaPointerIsValid(node_dp);) {
+  auto *src_node = static_cast<const MaterializeChain *>(dsa_get_address(dsa, node_dp));
+  const dsa_pointer next_dp = src_node->next;
+  const dsa_pointer data_desc = src_node->data_desc;
+  auto new_dp = dsa_allocate0(dsa, sizeof(MaterializeChain));
+  auto *new_node = static_cast<MaterializeChain *>(dsa_get_address(dsa, new_dp));
+  new_node->data_desc = data_desc;
+  uint64_t head = pg_atomic_read_u64(&dst->chains_head);
+  do { new_node->next = static_cast<dsa_pointer>(head); }
+  while (!pg_atomic_compare_exchange_u64(&dst->chains_head, &head, new_dp));
+  node_dp = next_dp;
+ }
+ const uint64_t added = pg_atomic_read_u64(&src->total_rows);
+ if (added > 0)
+  (void) pg_atomic_add_fetch_u64(&dst->total_rows, added);
+}
 void PhysicalMaterialize::BuildPipelines(Pipeline &current, MetaPipeline &meta) {
+ if (sink_only_) {
+  meta.SetSink(current, *this);
+  Assert(children().size() == 1);
+  children()[0]->BuildPipelines(current, meta);
+  return;
+ }
  meta.SetSource(current, *this);
  auto *owner = producer ? producer : this;
  if (!owner->union_branch_sinks.empty()) {
@@ -560,6 +639,8 @@ void PhysicalMaterialize::BuildPipelines(Pipeline &current, MetaPipeline &meta) 
   }
   return;
  }
+ if (owner->children().empty())
+  return;
  if (!owner->producer_pipeline) {
   auto &p = meta.CreateChildPipeline(current, *owner);
   owner->producer_pipeline = &p;
@@ -605,6 +686,10 @@ SinkResultType PhysicalMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, O
     rows, heap_cap, 0, "delim materialize");
   local.initialized = true;
  }
+ if (in.is_encoded())
+  in.flatten();
+ if (in.count == 0)
+  return SinkResultType::NEED_MORE_INPUT;
  auto *budget = ResolveBufferState(ctx);
  for (uint16_t i=0; i<in.count; ++i) {
   if (PipelineCancelRequestedEvery(ctx, i))
@@ -632,6 +717,7 @@ SinkResultType PhysicalMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, O
   }
   Scatter(layout,store,row,in,i);
  }
+ local.row_count += in.count;
  return SinkResultType::NEED_MORE_INPUT;
 }
 SinkCombineResultType PhysicalMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input) {
@@ -652,6 +738,8 @@ SinkCombineResultType PhysicalMaterialize::FinishLocalSink(ExecCtx &ctx, Operato
   do { node->next = static_cast<dsa_pointer>(head); }
   while (!pg_atomic_compare_exchange_u64(&shared->chains_head, &head, node_dp));
  }
+ if (local.row_count > 0)
+  (void) pg_atomic_add_fetch_u64(&shared->total_rows, local.row_count);
  return SinkCombineResultType::FINISHED;
 }
 std::unique_ptr<GlobalSourceState> PhysicalMaterialize::GetGlobalSourceState(ExecCtx &) { return std::make_unique<MaterializeSourceState>(); }
@@ -732,26 +820,16 @@ void PhysicalMaterialize::ReleaseAfterConsumerRun(ExecCtx &ctx) {
  auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
  if (shared == nullptr)
   return;
+ if (shared->retain_until_query_end != 0) {
+  uint32_t cur = pg_atomic_read_u32(&shared->remaining_consumers);
+  while (cur > 0 &&
+         !pg_atomic_compare_exchange_u32(&shared->remaining_consumers, &cur, cur - 1)) {}
+  return;
+ }
  const uint32_t prev = pg_atomic_fetch_sub_u32(&shared->remaining_consumers, 1);
  Assert(prev > 0);
  if (prev != 1)
   return;
- auto *budget = ResolveBufferState(ctx);
- for (dsa_pointer node_dp = static_cast<dsa_pointer>(pg_atomic_read_u64(&shared->chains_head));
-      DsaPointerIsValid(node_dp);) {
-  auto *node = static_cast<const MaterializeChain *>(dsa_get_address(ctx.dsa, node_dp));
-  const dsa_pointer next_node = node->next;
-  const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
-  if (desc != nullptr && DsaPointerIsValid(desc->arena_dp)) {
-   for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);) {
-    auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, seg_dp));
-    const dsa_pointer next_seg = segment->chain_next_dp;
-    const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
-    (void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, desc->arena_dp, handle);
-    seg_dp = next_seg;
-   }
-  }
-  node_dp = next_node;
- }
+ RetireMaterializeShared(ctx, payload_dp);
 }
 }

@@ -18,6 +18,7 @@ extern "C" {
 #include <unordered_map>
 
 #include "postgres/binding/optimizer_plan_bundle.hpp"
+#include "postgres/binding/partition_pruner.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
@@ -74,6 +75,7 @@ enum class BuildPlanOutcome : uint8_t {
  * all C++ stack objects unwind cleanly before any PostgreSQL longjmp. */
 BuildPlanOutcome
 TryBuildOptimizerPlanCpp(Query *parse,
+						 ParamListInfo bound_params,
 						 void **out_bundle,
 						 char *error_buf,
 						 size_t error_buf_len) noexcept
@@ -82,7 +84,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
 
-		yaap::postgres::QueryBinder binder(bundle->type_registry);
+		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
 		auto logical_plan = binder.BindQuery(parse);
 		if (!logical_plan)
 		{
@@ -123,7 +125,34 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		bundle->physical_plan = std::move(physical_plan);
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
+
+		{
+			auto prune_tree = [&](auto &self, yaap::PhysicalOperator *op) -> void {
+				if (op == nullptr)
+					return;
+				if (op->type == yaap::PhysicalOperatorType::TABLE_SCAN)
+				{
+					auto &scan = static_cast<yaap::PhysicalTableScan &>(*op);
+					if (scan.is_partitioned)
+					{
+						scan.partitions = yaap::postgres::PrunePartitionedTableScan(
+							scan.relid,
+							scan.filters,
+							scan.table_index,
+							bundle->type_registry,
+							scan.partitions,
+							/*resolve_runtime_leaves=*/false);
+					}
+				}
+				for (auto &ch : op->children)
+					self(self, ch.get());
+			};
+			prune_tree(prune_tree, bundle->physical_plan.get());
+		}
+
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
+		if (binder.UsesTempTable())
+			bundle->requires_leader_only = true;
 
 		const auto cap = yaap::postgres::PlanCapabilityValidator::Validate(
 			*bundle->physical_plan, bundle->type_registry);
@@ -191,7 +220,7 @@ OnPlanTagMemoryContextReset(void *arg)
 extern "C" {
 
 bool
-pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle)
+pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void **out_bundle)
 {
 	if (out_bundle == nullptr)
 		return false;
@@ -203,7 +232,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse, void **out_bundle)
 	char error_buf[512];
 	error_buf[0] = '\0';
 	const auto outcome = pg_yaap::TryBuildOptimizerPlanCpp(
-		parse, out_bundle, error_buf, sizeof(error_buf));
+		parse, bound_params, out_bundle, error_buf, sizeof(error_buf));
 	if (outcome == pg_yaap::BuildPlanOutcome::BUILT)
 		return true;
 	if (outcome == pg_yaap::BuildPlanOutcome::UNSUPPORTED)

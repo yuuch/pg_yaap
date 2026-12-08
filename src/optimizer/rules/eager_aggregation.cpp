@@ -34,6 +34,12 @@ size_t FindMaxTableIndexInPlan(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_GET:
             bump(static_cast<const LogicalGet*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_DUMMY:
+            bump(static_cast<const LogicalDummyScan*>(op)->table_index);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            bump(static_cast<const LogicalValues*>(op)->table_index);
+            break;
         case LogicalOperatorType::LOGICAL_PROJECTION:
             bump(static_cast<const LogicalProjection*>(op)->table_index);
             break;
@@ -52,6 +58,12 @@ size_t FindMaxTableIndexInPlan(const LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
             bump(static_cast<const LogicalMaterializedCTE*>(op)->table_index);
             break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto* rec = static_cast<const LogicalRecursiveCTE*>(op);
+            bump(rec->table_index);
+            bump(rec->working_table_index);
+            break;
+        }
         case LogicalOperatorType::LOGICAL_CTE_REF:
             bump(static_cast<const LogicalCTERef*>(op)->table_index);
             break;
@@ -150,6 +162,10 @@ bool TryPushAggregateBelowJoin(LogicalAggregate& agg,
         }
         auto* agg_expr = static_cast<BoundAggregateExpression*>(expr.get());
         if (agg_expr->is_distinct ||
+            agg_expr->filter_expr != nullptr ||
+            !agg_expr->order_by.empty() ||
+            agg_expr->is_ordered_set ||
+            !agg_expr->direct_args.empty() ||
             !IsSupportedEagerAggFunction(LowercaseString(agg_expr->function_name))) {
             return false;
         }

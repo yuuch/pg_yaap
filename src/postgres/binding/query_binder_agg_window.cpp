@@ -293,9 +293,18 @@ CollectExprColRefs(const yaap::Expression *expr,
 				CollectExprColRefs(ch.get(), out, seen);
 			break;
 		case yaap::ExpressionType::BOUND_AGGREGATE:
-			for (const auto &ch : static_cast<const yaap::BoundAggregateExpression *>(expr)->children)
+		{
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
+			for (const auto &ch : agg->children)
 				CollectExprColRefs(ch.get(), out, seen);
+			if (agg->filter_expr)
+				CollectExprColRefs(agg->filter_expr.get(), out, seen);
+			for (const auto &ok : agg->order_by)
+				CollectExprColRefs(ok.expr.get(), out, seen);
+			for (const auto &da : agg->direct_args)
+				CollectExprColRefs(da.get(), out, seen);
 			break;
+		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
 			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
 				CollectExprColRefs(ch.get(), out, seen);
@@ -340,6 +349,9 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 		}
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return static_cast<const yaap::BoundConstantExpression *>(expr)->Clone();
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		case yaap::ExpressionType::BOUND_PARAM:
+			return expr->Copy();
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
@@ -354,6 +366,20 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 			auto copy = agg->CloneHeader();
 			for (const auto &ch : agg->children)
 				copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+			if (agg->filter_expr)
+				copy->filter_expr = CloneExprWithBindingMap(agg->filter_expr.get(), bmap);
+			copy->order_by.reserve(agg->order_by.size());
+			for (const auto &ok : agg->order_by)
+			{
+				copy->order_by.push_back(yaap::AggregateOrderKey{
+					CloneExprWithBindingMap(ok.expr.get(), bmap),
+					ok.ascending,
+					ok.nulls_first,
+					ok.collation_tag});
+			}
+			copy->direct_args.reserve(agg->direct_args.size());
+			for (const auto &da : agg->direct_args)
+				copy->direct_args.push_back(CloneExprWithBindingMap(da.get(), bmap));
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_CONJUNCTION:
@@ -458,41 +484,172 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 {
 	if (!offset_node)
 		return false;
-	for (;;)
-	{
-		if (IsA(offset_node, RelabelType))
-		{
-			offset_node = reinterpret_cast<::Node *>(reinterpret_cast<RelabelType *>(offset_node)->arg);
-			continue;
-		}
-		if (IsA(offset_node, CoerceViaIO))
-		{
-			offset_node = reinterpret_cast<::Node *>(reinterpret_cast<CoerceViaIO *>(offset_node)->arg);
-			continue;
-		}
-		if (IsA(offset_node, FuncExpr))
-		{
-			auto *fe = reinterpret_cast<FuncExpr *>(offset_node);
-			if (list_length(fe->args) == 1 &&
-				(fe->funcresulttype == INT2OID || fe->funcresulttype == INT4OID || fe->funcresulttype == INT8OID))
-			{
-				offset_node = static_cast<::Node *>(linitial(fe->args));
-				continue;
-			}
-		}
-		break;
-	}
-	if (!IsA(offset_node, Const))
+	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	if (folded == nullptr || !IsA(folded, Const))
 		return false;
-	auto *c = reinterpret_cast<Const *>(offset_node);
+	auto *c = reinterpret_cast<Const *>(folded);
 	if (c->constisnull)
 		return false;
+	int64_t v = 0;
 	switch (c->consttype)
 	{
-		case INT2OID: out_val = DatumGetInt16(c->constvalue); return true;
-		case INT4OID: out_val = DatumGetInt32(c->constvalue); return true;
-		case INT8OID: out_val = DatumGetInt64(c->constvalue); return true;
+		case INT2OID: v = DatumGetInt16(c->constvalue); break;
+		case INT4OID: v = DatumGetInt32(c->constvalue); break;
+		case INT8OID: v = DatumGetInt64(c->constvalue); break;
 		default:      return false;
+	}
+	if (v < 0)
+		return false;
+	out_val = v;
+	return true;
+}
+
+bool
+ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
+{
+	out = yaap::WindowRangeOffset{};
+	if (!offset_node)
+		return false;
+
+	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	if (folded == nullptr || !IsA(folded, Const))
+		return false;
+
+	auto *c = reinterpret_cast<Const *>(folded);
+	if (c->constisnull)
+	{
+		out.is_null = true;
+		return false;
+	}
+
+	switch (c->consttype)
+	{
+		case INT2OID:
+		{
+			const int64_t v = DatumGetInt16(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case INT4OID:
+		{
+			const int64_t v = DatumGetInt32(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case INT8OID:
+		{
+			const int64_t v = DatumGetInt64(c->constvalue);
+			if (v < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INT64;
+			out.i64_val = v;
+			return true;
+		}
+		case FLOAT4OID:
+		case FLOAT8OID:
+		{
+			const double v = (c->consttype == FLOAT4OID)
+				? static_cast<double>(DatumGetFloat4(c->constvalue))
+				: DatumGetFloat8(c->constvalue);
+			if (std::isnan(v))
+			{
+				out.is_nan = true;
+				return false;
+			}
+			if (v < 0.0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::FLOAT64;
+			out.f64_val = v;
+			if (std::isinf(v) && v > 0.0)
+				out.inf_sign = 1;
+			return true;
+		}
+		case NUMERICOID:
+		{
+			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(c->constvalue));
+			if (raw_vl == nullptr)
+			{
+				out.is_null = true;
+				return false;
+			}
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(c->constvalue) : raw_vl;
+			struct PackedCleanup {
+				struct varlena *raw;
+				struct varlena *packed;
+				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
+			} cleanup{raw_vl, packed_vl};
+
+			if (PgNumericIsSpecial(packed_vl))
+			{
+				const int sign = PgNumericInfinitySign(packed_vl);
+				if (sign == 0)
+				{
+					out.is_nan = true;
+					return false;
+				}
+				if (sign < 0)
+				{
+					out.is_negative = true;
+					return false;
+				}
+				out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+				out.inf_sign = 1;
+				out.decimal_scale = 0;
+				return true;
+			}
+
+			const int dscale = PgNumericDscale(packed_vl);
+			if (dscale < 0 || dscale > 18)
+				return false;
+
+			yaap::core::NumericWideInt cw{};
+			if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed_vl), dscale, &cw) ||
+				!yaap::core::DecimalFitsBank128(cw))
+				return false;
+			if (cw < 0)
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::DECIMAL_WIDE;
+			out.decimal_scale = static_cast<int8_t>(dscale);
+			out.wide_val = cw;
+			return true;
+		}
+		case INTERVALOID:
+		{
+			static_assert(sizeof(Interval) == 16);
+			Interval zero_iv{};
+			if (DatumGetBool(DirectFunctionCall2(
+					interval_lt, c->constvalue, IntervalPGetDatum(&zero_iv))))
+			{
+				out.is_negative = true;
+				return false;
+			}
+			out.kind = yaap::WindowRangeOffsetKind::INTERVAL;
+			std::memcpy(out.interval_bytes, DatumGetIntervalP(c->constvalue), 16);
+			return true;
+		}
+		default:
+			return false;
 	}
 }
 
@@ -542,10 +699,18 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 			}
 			return pg_bound_ret;
 		}
+		case yaap::WindowFunctionKind::NTILE:
+			return LogicalType::Integer();
+		case yaap::WindowFunctionKind::PERCENT_RANK:
+		case yaap::WindowFunctionKind::CUME_DIST:
+			return LogicalType::Double();
 		case yaap::WindowFunctionKind::MIN:
 		case yaap::WindowFunctionKind::MAX:
 		case yaap::WindowFunctionKind::LAG:
 		case yaap::WindowFunctionKind::LEAD:
+		case yaap::WindowFunctionKind::FIRST_VALUE:
+		case yaap::WindowFunctionKind::LAST_VALUE:
+		case yaap::WindowFunctionKind::NTH_VALUE:
 			if (!args.empty() && args[0] && args[0]->return_type.IsValid())
 				return args[0]->return_type;
 			return pg_bound_ret;
@@ -564,16 +729,14 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 	 * when the query has no aggregate function.  PostgreSQL never looks at the
 	 * table for it: the HAVING is a one-time filter over a single dummy row, so
 	 * the WHERE clause is not evaluated either (SELECT 1 FROM t WHERE 1/a = 1
-	 * HAVING true returns one row).  pg_yaap has no such dummy input: binding
-	 * the shape as an aggregate over the scan would evaluate the WHERE (and
-	 * raise where PostgreSQL does not), and dropping the aggregate node applied
-	 * the HAVING once per input row.  It stays on PostgreSQL.
+	 * HAVING true returns one row; see create_degenerate_grouping_paths in
+	 * PG planner.c).  Bind this shape directly over LogicalDummyScan and let
+	 * BindHaving attach the post-group filter.
 	 */
 	if (!pg_query->hasAggs && pg_query->groupClause == nullptr && pg_query->groupingSets == nullptr)
 	{
 		if (pg_query->havingQual != nullptr)
-			throw yaap::UnsupportedQueryException(
-				"Unsupported query shape: HAVING without aggregates or GROUP BY");
+			return std::make_unique<yaap::LogicalDummyScan>(GenerateTableIndex());
 		return input;
 	}
 
@@ -674,7 +837,12 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				if (!ae || ae->type != yaap::ExpressionType::BOUND_AGGREGATE)
 					return false;
 				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(ae.get());
-				if (agg->is_distinct || agg->children.size() != 1)
+				if (agg->is_distinct ||
+					agg->filter_expr != nullptr ||
+					!agg->order_by.empty() ||
+					agg->is_ordered_set ||
+					!agg->direct_args.empty() ||
+					agg->children.size() != 1)
 					return false;
 				if (!agg->bound_agg.IsSum() &&
 					!agg->bound_agg.IsMin() &&
@@ -1305,19 +1473,26 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 		window->winref = winref;
 
 		const int fopts = window_clause->frameOptions;
-		yaap::WindowFrameMode frame_mode = (fopts & FRAMEOPTION_ROWS)
-			? yaap::WindowFrameMode::ROWS
-			: yaap::WindowFrameMode::RANGE;
+		yaap::WindowFrameMode frame_mode = yaap::WindowFrameMode::RANGE;
 		if (fopts & FRAMEOPTION_GROUPS)
-			throw yaap::UnsupportedQueryException("Unsupported window frame mode: GROUPS");
-		if (fopts & (FRAMEOPTION_EXCLUDE_CURRENT_ROW |
-					 FRAMEOPTION_EXCLUDE_GROUP |
-					 FRAMEOPTION_EXCLUDE_TIES))
-			throw yaap::UnsupportedQueryException("Unsupported window frame EXCLUDE clause");
+			frame_mode = yaap::WindowFrameMode::GROUPS;
+		else if (fopts & FRAMEOPTION_ROWS)
+			frame_mode = yaap::WindowFrameMode::ROWS;
+
+		yaap::WindowFrameExclude frame_exclude = yaap::WindowFrameExclude::NO_OTHERS;
+		if (fopts & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
+			frame_exclude = yaap::WindowFrameExclude::CURRENT_ROW;
+		else if (fopts & FRAMEOPTION_EXCLUDE_GROUP)
+			frame_exclude = yaap::WindowFrameExclude::GROUP;
+		else if (fopts & FRAMEOPTION_EXCLUDE_TIES)
+			frame_exclude = yaap::WindowFrameExclude::TIES;
+
 		yaap::WindowFrameBound frame_start = yaap::WindowFrameBound::UNBOUNDED_PRECEDING;
 		yaap::WindowFrameBound frame_end = yaap::WindowFrameBound::CURRENT_ROW;
 		int64_t start_offset = 0;
 		int64_t end_offset = 0;
+		yaap::WindowRangeOffset start_range_offset{};
+		yaap::WindowRangeOffset end_range_offset{};
 
 		if (!(fopts & FRAMEOPTION_NONDEFAULT))
 		{
@@ -1333,7 +1508,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_START_OFFSET_PRECEDING)
 			{
 				frame_start = yaap::WindowFrameBound::OFFSET_PRECEDING;
-				if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->startOffset, start_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE start offset");
+					start_offset = start_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame start offset");
 			}
 			else if (fopts & FRAMEOPTION_START_CURRENT_ROW)
@@ -1341,7 +1522,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_START_OFFSET_FOLLOWING)
 			{
 				frame_start = yaap::WindowFrameBound::OFFSET_FOLLOWING;
-				if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->startOffset, start_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE start offset");
+					start_offset = start_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->startOffset, start_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame start offset");
 			}
 
@@ -1350,7 +1537,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_END_OFFSET_PRECEDING)
 			{
 				frame_end = yaap::WindowFrameBound::OFFSET_PRECEDING;
-				if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->endOffset, end_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE end offset");
+					end_offset = end_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame end offset");
 			}
 			else if (fopts & FRAMEOPTION_END_CURRENT_ROW)
@@ -1358,7 +1551,13 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			else if (fopts & FRAMEOPTION_END_OFFSET_FOLLOWING)
 			{
 				frame_end = yaap::WindowFrameBound::OFFSET_FOLLOWING;
-				if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
+				if (frame_mode == yaap::WindowFrameMode::RANGE)
+				{
+					if (!ExtractRangeOffsetConst(window_clause->endOffset, end_range_offset))
+						throw yaap::UnsupportedQueryException("Unsupported window RANGE end offset");
+					end_offset = end_range_offset.i64_val;
+				}
+				else if (!ExtractFrameOffsetConst(window_clause->endOffset, end_offset))
 					throw yaap::UnsupportedQueryException("Unsupported window frame end offset");
 			}
 		}
@@ -1420,8 +1619,11 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.frame_mode = frame_mode;
 			wnode.frame_start = frame_start;
 			wnode.frame_end = frame_end;
+			wnode.frame_exclude = frame_exclude;
 			wnode.start_offset = start_offset;
 			wnode.end_offset = end_offset;
+			wnode.start_range_offset = start_range_offset;
+			wnode.end_range_offset = end_range_offset;
 			ListCell *alc;
 			foreach(alc, window_func->args)
 			{
@@ -1432,13 +1634,36 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
 				wnode.args.push_back(std::move(arg_expr));
 			}
+			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
 			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
+			if (window_func->aggfilter != nullptr)
+			{
+				if (kind != yaap::WindowFunctionKind::SUM &&
+					kind != yaap::WindowFunctionKind::COUNT &&
+					kind != yaap::WindowFunctionKind::COUNT_STAR &&
+					kind != yaap::WindowFunctionKind::AVG &&
+					kind != yaap::WindowFunctionKind::MIN &&
+					kind != yaap::WindowFunctionKind::MAX)
+				{
+					throw yaap::UnsupportedQueryException(
+						"Unsupported query shape: window function with FILTER clause: " + function_name);
+				}
+				auto filter_expr = BindExpression(reinterpret_cast<::Node *>(window_func->aggfilter));
+				if (!filter_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc FILTER clause");
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				wnode.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
+				PromoteScalarSubqueryExpression(filter_expr, input, *this);
+				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				wnode.filter_expr = std::move(filter_expr);
+			}
 
 			bool duplicate = false;
 			for (const auto &existing : window->window_exprs)
 			{
 				if (existing.function_name == wnode.function_name &&
-					existing.args.size() == wnode.args.size())
+					existing.args.size() == wnode.args.size() &&
+					(existing.filter_expr == nullptr) == (wnode.filter_expr == nullptr))
 				{
 					bool all_same = true;
 					for (size_t a = 0; a < existing.args.size(); ++a)
@@ -1449,6 +1674,12 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 							all_same = false;
 							break;
 						}
+					}
+					if (all_same && existing.filter_expr != nullptr && wnode.filter_expr != nullptr)
+					{
+						if (ExpressionSemanticKey(existing.filter_expr.get()) !=
+							ExpressionSemanticKey(wnode.filter_expr.get()))
+							all_same = false;
 					}
 					if (all_same) { duplicate = true; break; }
 				}

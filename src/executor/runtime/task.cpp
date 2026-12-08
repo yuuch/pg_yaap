@@ -5,6 +5,7 @@
 
 extern "C" {
 #include "miscadmin.h"
+#include "portability/instr_time.h"
 }
 
 #include "vector/data_chunk.hpp"
@@ -12,6 +13,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/physical_operator.hpp"
 #include "runtime/pipeline.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap {
@@ -134,6 +136,31 @@ private:
 	uint32_t previous_task_;
 };
 
+inline void
+RecordOpStats(ExecCtx &ctx,
+              const PhysicalOperator *op,
+              uint64_t rows,
+              bool has_start,
+              const instr_time &start)
+{
+	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
+		return;
+	OpDescriptor *desc = GetOperatorDescriptor(op);
+	if (desc == nullptr)
+		return;
+	pg_atomic_fetch_add_u64(&desc->stats.calls, 1);
+	if (rows > 0)
+		pg_atomic_fetch_add_u64(&desc->stats.rows_out, rows);
+	if (has_start)
+	{
+		instr_time end;
+		INSTR_TIME_SET_CURRENT(end);
+		INSTR_TIME_SUBTRACT(end, start);
+		pg_atomic_fetch_add_u64(&desc->stats.elapsed_ns,
+								static_cast<uint64_t>(INSTR_TIME_GET_NANOSEC(end)));
+	}
+}
+
 enum class DrainResult : uint8_t {
 	NEED_MORE_INPUT,
 	FINISHED,
@@ -150,6 +177,8 @@ DrainOperatorSuffix(ExecCtx &ctx,
                     PipelineChunk &scratch_b,
                     bool *out_sink_saturated = nullptr)
 {
+	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
+	const bool timing = inst && (ctx.control->instrument_timing != 0);
 	if (op_idx >= pipeline.ops.size())
 	{
 		if (!pipeline.sink->AcceptsEncodedVectors() && input.is_encoded())
@@ -159,7 +188,13 @@ DrainOperatorSuffix(ExecCtx &ctx,
 				return DrainResult::NEED_MORE_INPUT;
 		}
 		OperatorSinkInput sink_in{*shared.global_sink, *run.local_sink};
+		const uint64_t in_rows = input.logical_count();
+		instr_time start{};
+		if (timing)
+			INSTR_TIME_SET_CURRENT(start);
 		const SinkResultType kres = pipeline.sink->SinkChunk(ctx, input, sink_in);
+		if (inst)
+			RecordOpStats(ctx, pipeline.sink, in_rows, timing, start);
 		if (kres == SinkResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (kres == SinkResultType::FINISHED)
@@ -181,7 +216,15 @@ DrainOperatorSuffix(ExecCtx &ctx,
 	OperatorState &op_state = *run.local_ops[op_idx];
 	if (op->SupportsInPlace())
 	{
+		instr_time start{};
+		if (timing)
+			INSTR_TIME_SET_CURRENT(start);
 		const OperatorResultType ores = op->ExecuteInPlace(ctx, input, op_state);
+		if (inst)
+		{
+			const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? input.logical_count() : 0;
+			RecordOpStats(ctx, op, rows, timing, start);
+		}
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
@@ -228,7 +271,15 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		if (PipelineCancelRequested(ctx))
 			return DrainResult::FINISHED;
 		out->reset();
+		instr_time start{};
+		if (timing)
+			INSTR_TIME_SET_CURRENT(start);
 		const OperatorResultType ores = op->Execute(ctx, input, *out, op_state);
+		if (inst)
+		{
+			const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? out->logical_count() : 0;
+			RecordOpStats(ctx, op, rows, timing, start);
+		}
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
@@ -302,13 +353,21 @@ PipelineRunTask::Execute()
 	yaap::core::decimal_special::Attach(pipeline::DecimalSpecialSharedFlag(rt.control));
 	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 
+	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
+	const bool timing = inst && (ctx.control->instrument_timing != 0);
+
 	if (sub_kind_ == RunSubKind::OP_PREPARE)
 	{
 		if (rt.control != nullptr &&
 			pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
 			return TaskExecutionResult::TASK_FINISHED;
 		Assert(stage_op_ < pipeline_->ops.size());
+		instr_time start{};
+		if (timing)
+			INSTR_TIME_SET_CURRENT(start);
 		pipeline_->ops[stage_op_]->ExecutePrepareTask(ctx, task_index_);
+		if (inst)
+			RecordOpStats(ctx, pipeline_->ops[stage_op_], 0, timing, start);
 		return TaskExecutionResult::TASK_FINISHED;
 	}
 
@@ -361,7 +420,13 @@ PipelineRunTask::Execute()
 			if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
 			{
 				OperatorSinkCombineInput local{run.local_sink.get(), *shared.global_sink, UINT32_MAX};
-				if (pipeline_->sink->FinishLocalSink(ctx, local) != SinkCombineResultType::FINISHED)
+				instr_time start{};
+				if (timing)
+					INSTR_TIME_SET_CURRENT(start);
+				const SinkCombineResultType cres = pipeline_->sink->FinishLocalSink(ctx, local);
+				if (inst)
+					RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+				if (cres != SinkCombineResultType::FINISHED)
 					RaiseBlockedForbidden();
 			}
 			drain_state.reset();
@@ -391,8 +456,16 @@ PipelineRunTask::Execute()
 					return finish_drain();
 				PhysicalOperator *op = pipeline_->ops[run.final_op_index];
 				src_chunk.reset();
+				instr_time start{};
+				if (timing)
+					INSTR_TIME_SET_CURRENT(start);
 				const OperatorResultType ores = op->FinalExecute(
 					ctx, src_chunk, *run.local_ops[run.final_op_index]);
+				if (inst)
+				{
+					const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
+					RecordOpStats(ctx, op, rows, timing, start);
+				}
 				if (ores == OperatorResultType::BLOCKED)
 					RaiseBlockedForbidden();
 				if (ores == OperatorResultType::FINISHED)
@@ -413,8 +486,16 @@ PipelineRunTask::Execute()
 			}
 
 			src_chunk.reset();
+			instr_time start{};
+			if (timing)
+				INSTR_TIME_SET_CURRENT(start);
 			const SourceResultType sres =
 				pipeline_->ops[stage_op_]->DrainOutput(ctx, src_chunk, *drain_state);
+			if (inst)
+			{
+				const uint64_t rows = (sres == SourceResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
+				RecordOpStats(ctx, pipeline_->ops[stage_op_], rows, timing, start);
+			}
 			if (sres == SourceResultType::BLOCKED)
 				RaiseBlockedForbidden();
 			if (sres == SourceResultType::FINISHED)
@@ -451,7 +532,13 @@ PipelineRunTask::Execute()
 		if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
 		{
 			OperatorSinkCombineInput local{run.local_sink.get(), *shared.global_sink, UINT32_MAX};
-			if (pipeline_->sink->FinishLocalSink(ctx, local) != SinkCombineResultType::FINISHED)
+			instr_time start{};
+			if (timing)
+				INSTR_TIME_SET_CURRENT(start);
+			const SinkCombineResultType cres = pipeline_->sink->FinishLocalSink(ctx, local);
+			if (inst)
+				RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+			if (cres != SinkCombineResultType::FINISHED)
 				RaiseBlockedForbidden();
 		}
 		run.local_ops.clear();
@@ -484,8 +571,16 @@ PipelineRunTask::Execute()
 				return finish_run();
 			PhysicalOperator *op = pipeline_->ops[run.final_op_index];
 			src_chunk.reset();
+			instr_time start{};
+			if (timing)
+				INSTR_TIME_SET_CURRENT(start);
 			const OperatorResultType ores = op->FinalExecute(
 				ctx, src_chunk, *run.local_ops[run.final_op_index]);
+			if (inst)
+			{
+				const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
+				RecordOpStats(ctx, op, rows, timing, start);
+			}
 			if (ores == OperatorResultType::BLOCKED)
 				RaiseBlockedForbidden();
 			if (ores == OperatorResultType::FINISHED)
@@ -506,7 +601,15 @@ PipelineRunTask::Execute()
 		}
 
 		OperatorSourceInput src_in{*shared.global_source, *run.local_source};
+		instr_time start{};
+		if (timing)
+			INSTR_TIME_SET_CURRENT(start);
 		const SourceResultType sres = pipeline_->source->GetData(ctx, src_chunk, src_in);
+		if (inst)
+		{
+			const uint64_t rows = (sres == SourceResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
+			RecordOpStats(ctx, pipeline_->source, rows, timing, start);
+		}
 
 		if (sres == SourceResultType::BLOCKED)
 			RaiseBlockedForbidden();
@@ -544,7 +647,14 @@ PipelineCombineTask::Execute()
 	if (shared.global_sink == nullptr)
 		shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
 	OperatorSinkCombineInput in{nullptr, *shared.global_sink, partition_id_};
+	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
+	const bool timing = inst && (ctx.control->instrument_timing != 0);
+	instr_time start{};
+	if (timing)
+		INSTR_TIME_SET_CURRENT(start);
 	const SinkCombineResultType cres = pipeline_->sink->Combine(ctx, in);
+	if (inst)
+		RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
 	if (cres == SinkCombineResultType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;
@@ -569,9 +679,16 @@ PipelineFinalizeTask::Execute()
 	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
 	shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
 
+	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
+	const bool timing = inst && (ctx.control->instrument_timing != 0);
+	instr_time start{};
+	if (timing)
+		INSTR_TIME_SET_CURRENT(start);
 	const SinkFinalizeType fres = (partition_id_ != UINT32_MAX)
 		? pipeline_->sink->FinalizePartition(ctx, *shared.global_sink, partition_id_)
 		: pipeline_->sink->Finalize(ctx, *shared.global_sink);
+	if (inst)
+		RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
 	if (fres == SinkFinalizeType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;

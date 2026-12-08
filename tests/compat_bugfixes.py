@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PSQL = os.environ.get('PSQL', '/Users/chenyunwen/sloud_ws/pg_install/bin/psql')
+PSQL = os.environ.get('PSQL', 'psql')
 LIBRARY = Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()
 PGHOST = os.environ.get('PGHOST', '/tmp')
 PGPORT = os.environ.get('PGPORT', '55432')
@@ -377,7 +377,7 @@ def test_bug2():
     assert_parity(
         'bug2_in_is_false_with_nulls',
         'SELECT d.k FROM repro_d d WHERE (d.k IN (SELECT e.k FROM repro_e e)) IS FALSE ORDER BY d.k NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug2_proj_in_nonull_inner',
@@ -448,22 +448,33 @@ def test_bug3():
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0.00::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.outer_id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    assert_parity(
-        'bug3_grouped_by_noncorr_fallback',
+    grp_q = (
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), 0) FROM t_inner i WHERE i.outer_id = o.id GROUP BY i.subgrp) '
-        'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        'FROM t_outer o ORDER BY o.id NULLS LAST;'
     )
-    # Wrapper referencing outer column falls back cleanly to PG
+    pg_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(enabled=False) + grp_q).strip('\x1e\n').split('\x1e')]
+    for w in (1, 4):
+        exp = checked_sql(setup_prefix(workers=w, enabled=True) + f'EXPLAIN (COSTS OFF) {grp_q}')
+        assert 'Planner: YAAP optimizer' in exp, exp
+        y_grp_rows = [r.split('\t') for r in checked_sql(setup_prefix(workers=w, enabled=True) + grp_q).strip('\x1e\n').split('\x1e')]
+        assert len(y_grp_rows) == len(pg_grp_rows) == 4
+        for pr, yr in zip(pg_grp_rows, y_grp_rows):
+            assert yr[0] == pr[0], (pr, yr)
+            if pr[1] == '<<NULL>>':
+                assert yr[1] == '<<NULL>>', (pr, yr)
+            else:
+                assert Decimal(yr[1]) == Decimal(pr[1]), (pr, yr)
+    print('[PASS] bug3_grouped_by_noncorr_fallback', flush=True)
+    # Item 18's FlattenDependentJoinWithDelimGet supports outer column references in the wrapper projection
     assert_parity(
         'bug3_wrapper_refs_outer_col_fallback',
         'SELECT o.id, '
         '  (SELECT COALESCE(SUM(i.val), o.id::numeric(10, 2)) FROM t_inner i WHERE i.outer_id = o.id) '
         'FROM t_outer o ORDER BY o.id NULLS LAST;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -941,7 +952,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_or_exists_mark_join_cross_level_corr',
@@ -949,7 +960,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (EXISTS (SELECT 1 FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) OR b.v = 999)'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_exists_chain_single_level_corr',
@@ -973,7 +984,7 @@ def test_bug15():
         '  SELECT COUNT(*) FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.z = b.v) > 0'
         ') AS cnt FROM c_a a ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug15_nested_scalar_count_in_exists_cross_level',
@@ -981,7 +992,7 @@ def test_bug15():
         '  SELECT 1 FROM c_b b WHERE b.k1 = a.k1 '
         '    AND (SELECT COUNT(*) FROM c_c c WHERE c.k2 = a.k2 AND c.z = b.v) > 0'
         ') ORDER BY a.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
@@ -1414,7 +1425,7 @@ INSERT INTO w11_r VALUES
         '    SELECT ROW_NUMBER() OVER (ORDER BY r.v) AS rn FROM w11_r r WHERE r.k = l.k'
         '  ) s'
         ') AS max_rn FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug25_corr_window_with_existing_partition_by',
@@ -1433,40 +1444,40 @@ INSERT INTO w11_r VALUES
         '    FROM w11_r r WHERE r.v < l.v * 10'
         '  ) s WHERE s.rn = 1 AND s.v >= 50'
         ') ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
 
 
 def test_bug26():
-    # Uncorrelated zero-row scalar subqueries without guaranteed single row must fall back to PG
-    # and preserve all outer rows with NULL.
+    # Uncorrelated zero-row scalar subqueries preserve all outer rows with NULL
+    # via runtime JOIN_SINGLE on YAAP.
     assert_parity(
         'bug26_uncorr_scalar_zero_row_proj',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 999) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_coalesce',
         'SELECT l.id, COALESCE((SELECT r.v FROM w11_r r WHERE r.k = 999), -1) AS val FROM w11_l l ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_parity(
         'bug26_uncorr_scalar_zero_row_where_is_null',
         'SELECT l.id FROM w11_l l WHERE (SELECT r.v FROM w11_r r WHERE r.k = 999) IS NULL ORDER BY l.id;',
-        expect_yaap=False,
+        expect_yaap=True,
     )
-    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error.
+    # Multi-row uncorrelated scalar subqueries must raise PostgreSQL cardinality error on YAAP.
     assert_error(
         'bug26_uncorr_scalar_multirow_proj_error',
         'SELECT l.id, (SELECT r.v FROM w11_r r WHERE r.k = 1) AS val FROM w11_l l ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     assert_error(
         'bug26_uncorr_scalar_multirow_where_eq_error',
         'SELECT l.id FROM w11_l l WHERE l.v * 10 = (SELECT r.v FROM w11_r r WHERE r.k = 1) ORDER BY l.id;',
         'more than one row',
-        expect_yaap=False,
+        expect_yaap=True,
     )
     # Guaranteed <=1-row uncorrelated scalar subqueries (LIMIT 1 / HAVING) may produce 0 rows
     # and MUST preserve outer rows via LEFT JOIN_SINGLE on YAAP.

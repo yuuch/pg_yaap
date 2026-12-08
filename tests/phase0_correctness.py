@@ -393,14 +393,25 @@ def main():
                     "EXPLAIN (COSTS OFF) SELECT sum(n) FROM yaap_p0_temp;\n"
                     "SELECT sum(n) FROM yaap_p0_temp;\n")
         temp_result = checked_sql(temp_sql)
-        if 'Planner: YAAP optimizer' in temp_result or '55' not in temp_result:
-            raise AssertionError(f'parallel temporary table fallback failed: {temp_result}')
-        print('[PASS] parallel_temporary_table_falls_back', flush=True)
+        if 'Planner: YAAP optimizer' not in temp_result or '55' not in temp_result:
+            raise AssertionError(f'temporary table leader-only execution failed: {temp_result}')
+        print('[PASS] parallel_temporary_table_runs_leader_only', flush=True)
 
-        # S8: Partitioned, inherited, TABLESAMPLE, FOR UPDATE rejected; normal table still accepted
-        assert_pg_rejected('S8_partitioned_parent', 'SELECT SUM(v) FROM part_tbl;')
-        assert_pg_rejected('S8_inherited_parent', 'SELECT SUM(v) FROM inh_parent;')
-        assert_pg_rejected('S8_tablesample', 'SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (50) REPEATABLE (42);')
+        # S8: Partitioned, inherited, TABLESAMPLE supported; FOR UPDATE still rejected
+        assert_parity('S8_partitioned_parent', 'SELECT SUM(v) FROM part_tbl;')
+        assert_parity('S8_inherited_parent', 'SELECT SUM(v) FROM inh_parent;')
+        sample_plan = checked_sql(setup_prefix(workers=4, enabled=True) +
+                                  'EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (50) REPEATABLE (42);')
+        if 'Planner: YAAP optimizer' not in sample_plan:
+            raise AssertionError(f'S8_tablesample was unexpectedly rejected from YAAP:\n{sample_plan}')
+        s1 = int(checked_sql(setup_prefix(workers=4, enabled=True) +
+                             'SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (50) REPEATABLE (42);').strip())
+        s2 = int(checked_sql(setup_prefix(workers=1, enabled=True) +
+                             'SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (50) REPEATABLE (42);').strip())
+        if s1 != s2 or not (0 <= s1 <= 50):
+            raise AssertionError(f'S8_tablesample repeatable check failed: s1={s1}, s2={s2}')
+        assert_parity('S8_tablesample_0', 'SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (0) REPEATABLE (42);')
+        assert_parity('S8_tablesample_100', 'SELECT COUNT(*) FROM prep_tbl TABLESAMPLE SYSTEM (100) REPEATABLE (42);')
         assert_pg_rejected('S8_for_update', 'SELECT id FROM prep_tbl ORDER BY id LIMIT 2 FOR UPDATE;')
 
         # S9: "char" unsigned uint8 ordering & filter/group parity (JIT on/off)

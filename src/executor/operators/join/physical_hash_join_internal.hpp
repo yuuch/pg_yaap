@@ -18,6 +18,7 @@ extern bool pg_yaap_hash_join_partition_probe;
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 

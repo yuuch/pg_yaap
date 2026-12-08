@@ -12,6 +12,7 @@
 
 extern "C" {
 #include "postgres.h"
+#include "utils/dsa.h"
 #include "utils/elog.h"
 #include "utils/errcodes.h"
 }
@@ -110,6 +111,69 @@ enum class TdcAggKind : uint8_t {
 	MIN_INT128   = 13,
 	MAX_INT128   = 14,
 	GENERIC_CALLBACK = 15,
+	STDDEV_POP   = 16,
+	VAR_SAMP     = 17,
+	VAR_POP      = 18,
+	LIST_AGG     = 19,
+};
+
+enum TdcAggFlag : uint16_t {
+	kTdcAggFlagDistinct          = 1u << 0,
+	kTdcAggFlagDistinctKeepNulls = 1u << 1,
+	kTdcAggFlagOrderedSet        = 1u << 2,
+	kTdcAggFlagArg2IsString      = 1u << 3,
+	kTdcAggFlagDirectIsConst     = 1u << 4,
+	kTdcAggFlagDirectIsNull      = 1u << 5,
+};
+
+enum class TdcListAggSubkind : uint8_t {
+	NONE            = 0,
+	STRING_AGG      = 1,
+	ARRAY_AGG       = 2,
+	PERCENTILE_CONT = 3,
+	PERCENTILE_DISC = 4,
+	MODE            = 5,
+};
+
+struct AggListState {
+	dsa_pointer head_block_dp;
+	dsa_pointer tail_block_dp;
+	uint64_t    count;
+	double      direct_f64;
+	uint8_t     direct_seen;
+	uint8_t     _pad[7];
+};
+static_assert(sizeof(AggListState) == 40 && alignof(AggListState) == 8);
+
+struct AggListBlock {
+	dsa_pointer next_dp;
+	uint32_t    used;
+	uint32_t    capacity;
+	uint32_t    entry_cnt;
+	uint32_t    _pad;
+};
+static_assert(sizeof(AggListBlock) == 24 && alignof(AggListBlock) == 8);
+
+static constexpr uint16_t TUPLE_DATA_MAX_AGG_ORDER_KEYS = 64;
+static constexpr uint16_t TUPLE_DATA_MAX_AGG_DISTINCT_COLS = 64;
+
+struct TdcAggOrderKeyDesc {
+	uint16_t      src_col_idx;
+	TdcColumnKind col_kind;
+	uint8_t       flags;
+	uint8_t       ascending;
+	uint8_t       nulls_first;
+	int16_t       numeric_scale;
+	Oid           collation_oid;
+	Oid           pg_type_oid;
+};
+
+struct TdcAggDistinctColDesc {
+	uint16_t      src_col_idx;
+	TdcColumnKind col_kind;
+	uint8_t       flags;
+	int16_t       numeric_scale;
+	Oid           pg_type_oid;
 };
 
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = UINT32_MAX - 1;
@@ -212,6 +276,8 @@ enum TdcColFlags : uint8_t {
 	kTdcColFlagTrimsTrailingSpaces = 1 << 0,
 	kTdcColFlagIsSingleByteChar    = 1 << 1,
 	kTdcColFlagIsDecimal           = 1 << 2,
+	kTdcColFlagIsInterval          = 1 << 3,
+	kTdcColFlagIsTimetz            = 1 << 4,
 };
 
 struct TdcColumnDesc {
@@ -235,19 +301,34 @@ struct TdcColumnDesc {
  *   pg_agg_oid   - PG aggregate function Oid (diagnostics only in v1).
  */
 struct TdcAggregateDesc {
-	TdcAggKind               kind;
-	uint8_t                  input_is_string;
-	uint16_t                 offset;
-	uint16_t                 width;
-	uint16_t                 state_align;
-	uint16_t                 src_col_idx;
-	int16_t                  numeric_scale;
-	yaap::core::PhysicalType input_phys;
-	yaap::core::PhysicalType output_phys;
-	uint8_t                  input_flags;
-	uint8_t                  _pad;
-	Oid                      pg_agg_oid;
-	uint64_t                 agg_hash;
+	TdcAggKind               kind = TdcAggKind::SUM_INT64;
+	uint8_t                  input_is_string = 0;
+	uint16_t                 offset = 0;
+	uint16_t                 width = 0;
+	uint16_t                 state_align = 8;
+	uint16_t                 src_col_idx = 0;
+	uint16_t                 src_col2_idx = UINT16_MAX;
+	uint16_t                 filter_col_idx = UINT16_MAX;
+	uint16_t                 direct_col_idx = UINT16_MAX;
+	int16_t                  numeric_scale = 0;
+	int16_t                  input_numeric_scale = 0;
+	yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType input2_phys = yaap::core::PhysicalType::INT64;
+	yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64;
+	TdcListAggSubkind        list_subkind = TdcListAggSubkind::NONE;
+	uint8_t                  input_flags = 0;
+	uint8_t                  input2_flags = 0;
+	uint16_t                 agg_flags = 0;
+	uint16_t                 order_key_offset = 0;
+	uint16_t                 order_key_count = 0;
+	uint16_t                 distinct_col_offset = 0;
+	uint16_t                 distinct_col_count = 0;
+	Oid                      pg_agg_oid = InvalidOid;
+	Oid                      collation_oid = InvalidOid;
+	Oid                      elem_type_oid = InvalidOid;
+	int32_t                  elem_typmod = -1;
+	uint64_t                 agg_hash = 0;
+	double                   const_direct_f64 = 0.0;
 };
 
 /*
@@ -267,13 +348,16 @@ struct TdcAggregateDesc {
  *   row_width       always 8-byte aligned.
  */
 struct TupleDataLayout {
-	uint16_t         column_count;
-	uint16_t         aggregate_count;
-	uint16_t         row_width;
-	uint16_t         validity_width;     /* bytes in the trailing NULL bitmap */
-	uint32_t         _pad;
-	TdcColumnDesc    columns[TUPLE_DATA_MAX_COLUMNS];
-	TdcAggregateDesc aggregates[TUPLE_DATA_MAX_COLUMNS];
+	uint16_t              column_count;
+	uint16_t              aggregate_count;
+	uint16_t              row_width;
+	uint16_t              validity_width;     /* bytes in the trailing NULL bitmap */
+	uint16_t              agg_order_key_count;
+	uint16_t              agg_distinct_col_count;
+	TdcColumnDesc         columns[TUPLE_DATA_MAX_COLUMNS];
+	TdcAggregateDesc      aggregates[TUPLE_DATA_MAX_COLUMNS];
+	TdcAggOrderKeyDesc    agg_order_keys[TUPLE_DATA_MAX_AGG_ORDER_KEYS];
+	TdcAggDistinctColDesc agg_distinct_cols[TUPLE_DATA_MAX_AGG_DISTINCT_COLS];
 };
 
 /*
@@ -310,7 +394,8 @@ uint16_t TupleDataLayoutAppendAggregate(TupleDataLayout *layout,
                                         yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64,
                                         uint16_t custom_state_width = 0,
                                         uint16_t custom_state_align = 8,
-                                        uint64_t agg_hash = 0);
+                                        uint64_t agg_hash = 0,
+                                        Oid collation_oid = InvalidOid);
 uint16_t TupleDataLayoutAggregateWidth(TdcAggKind kind);
 void   TupleDataLayoutSeal(TupleDataLayout *layout);
 void   TupleDataLayoutEnableValidity(TupleDataLayout *layout);
@@ -346,6 +431,32 @@ TdcLayoutHasStringAgg(const TupleDataLayout *layout)
 	{
 		if (layout->aggregates[a].kind == TdcAggKind::MIN_STRING ||
 			layout->aggregates[a].kind == TdcAggKind::MAX_STRING)
+			return true;
+	}
+	return false;
+}
+
+static inline bool
+TdcLayoutHasListAgg(const TupleDataLayout *layout)
+{
+	if (layout == nullptr)
+		return false;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (layout->aggregates[a].kind == TdcAggKind::LIST_AGG)
+			return true;
+	}
+	return false;
+}
+
+static inline bool
+TdcLayoutHasFilterAgg(const TupleDataLayout *layout)
+{
+	if (layout == nullptr)
+		return false;
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (layout->aggregates[a].filter_col_idx != UINT16_MAX)
 			return true;
 	}
 	return false;

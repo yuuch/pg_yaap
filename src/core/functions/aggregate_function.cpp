@@ -1,7 +1,10 @@
 #include "functions/aggregate_function.hpp"
+#include "functions/kernels/kernel_common.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
@@ -231,6 +234,467 @@ MakeBitAggEntry(const char *canonical_name,
 	return fn;
 }
 
+/* -------------------------------------------------------------------------
+ * Floating-point SUM(float4/float8), MIN/MAX(float4/float8),
+ * AVG/VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP(float4/float8),
+ * and CORR/COVAR_POP/COVAR_SAMP(float8, float8).
+ * ------------------------------------------------------------------------- */
+template <typename FloatT>
+struct FloatSumState {
+	FloatT sum;
+	uint8_t has_val;
+	uint8_t _pad[sizeof(FloatT) == 4 ? 3 : 7];
+};
+
+template <typename FloatT>
+void
+FloatSumInit(uint8_t *state) noexcept
+{
+	FloatSumState<FloatT> s{};
+	std::memcpy(state, &s, sizeof(s));
+}
+
+template <typename FloatT>
+void
+FloatSumUpdate(uint8_t *state, const void *input_value, bool is_null) noexcept
+{
+	if (is_null || input_value == nullptr)
+		return;
+	FloatT v{};
+	std::memcpy(&v, input_value, sizeof(v));
+	FloatSumState<FloatT> s{};
+	std::memcpy(&s, state, sizeof(s));
+	if (s.has_val == 0)
+	{
+		s.has_val = 1;
+		s.sum = v;
+	}
+	else
+	{
+		s.sum = static_cast<FloatT>(s.sum + v);
+	}
+	std::memcpy(state, &s, sizeof(s));
+}
+
+template <typename FloatT>
+void
+FloatSumCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+{
+	FloatSumState<FloatT> src{};
+	std::memcpy(&src, src_state, sizeof(src));
+	if (src.has_val == 0)
+		return;
+	FloatSumState<FloatT> dst{};
+	std::memcpy(&dst, dst_state, sizeof(dst));
+	if (dst.has_val == 0)
+	{
+		dst.has_val = 1;
+		dst.sum = src.sum;
+	}
+	else
+	{
+		dst.sum = static_cast<FloatT>(dst.sum + src.sum);
+	}
+	std::memcpy(dst_state, &dst, sizeof(dst));
+}
+
+template <typename FloatT>
+bool
+FloatSumFinalize(const uint8_t *state, void *out_value) noexcept
+{
+	FloatSumState<FloatT> s{};
+	std::memcpy(&s, state, sizeof(s));
+	if (s.has_val == 0)
+		return false;
+	std::memcpy(out_value, &s.sum, sizeof(s.sum));
+	return true;
+}
+
+template <typename FloatT>
+inline int
+CompareFloatTotalOrderPg(FloatT a, FloatT b) noexcept
+{
+	if constexpr (std::is_same_v<FloatT, float>)
+		return kernels::CompareFloatPg(a, b);
+	else
+		return kernels::CompareDoublePg(a, b);
+}
+
+template <typename FloatT, bool IsMax>
+void
+FloatMinMaxUpdate(uint8_t *state, const void *input_value, bool is_null) noexcept
+{
+	if (is_null || input_value == nullptr)
+		return;
+	FloatT v{};
+	std::memcpy(&v, input_value, sizeof(v));
+	FloatSumState<FloatT> s{};
+	std::memcpy(&s, state, sizeof(s));
+	if (s.has_val == 0)
+	{
+		s.has_val = 1;
+		s.sum = v;
+	}
+	else
+	{
+		const int cmp = CompareFloatTotalOrderPg<FloatT>(v, s.sum);
+		if (IsMax ? (cmp > 0) : (cmp < 0))
+			s.sum = v;
+	}
+	std::memcpy(state, &s, sizeof(s));
+}
+
+template <typename FloatT, bool IsMax>
+void
+FloatMinMaxCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+{
+	FloatSumState<FloatT> src{};
+	std::memcpy(&src, src_state, sizeof(src));
+	if (src.has_val == 0)
+		return;
+	FloatMinMaxUpdate<FloatT, IsMax>(dst_state, &src.sum, false);
+}
+
+enum class FloatStatKind : uint8_t {
+	AVG = 0,
+	VAR_POP = 1,
+	VAR_SAMP = 2,
+	STDDEV_POP = 3,
+	STDDEV_SAMP = 4,
+};
+
+struct FloatAccumState {
+	double n;
+	double sx;
+	double sxx;
+};
+static_assert(sizeof(FloatAccumState) == 24 && alignof(FloatAccumState) == 8);
+
+void
+FloatAccumInit(uint8_t *state) noexcept
+{
+	FloatAccumState s{};
+	std::memcpy(state, &s, sizeof(s));
+}
+
+template <typename FloatT>
+void
+FloatAccumUpdate(uint8_t *state, const void *input_value, bool is_null) noexcept
+{
+	if (is_null || input_value == nullptr)
+		return;
+	FloatT raw{};
+	std::memcpy(&raw, input_value, sizeof(raw));
+	const double newval = static_cast<double>(raw);
+
+	FloatAccumState s{};
+	std::memcpy(&s, state, sizeof(s));
+	const double prev_n = s.n;
+	s.n = prev_n + 1.0;
+	s.sx += newval;
+	if (prev_n > 0.0)
+	{
+		const double tmp = newval * s.n - s.sx;
+		s.sxx += (tmp * tmp) / (s.n * prev_n);
+		if (std::isinf(s.sx) || std::isinf(s.sxx))
+			s.sxx = std::numeric_limits<double>::quiet_NaN();
+	}
+	else
+	{
+		if (std::isnan(newval) || std::isinf(newval))
+			s.sxx = std::numeric_limits<double>::quiet_NaN();
+	}
+	std::memcpy(state, &s, sizeof(s));
+}
+
+void
+FloatAccumCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+{
+	FloatAccumState a{};
+	FloatAccumState b{};
+	std::memcpy(&a, dst_state, sizeof(a));
+	std::memcpy(&b, src_state, sizeof(b));
+	if (b.n == 0.0)
+		return;
+	if (a.n == 0.0)
+	{
+		std::memcpy(dst_state, &b, sizeof(b));
+		return;
+	}
+	FloatAccumState out{};
+	out.n = a.n + b.n;
+	out.sx = a.sx + b.sx;
+	const double tmp = (a.sx / a.n) - (b.sx / b.n);
+	out.sxx = a.sxx + b.sxx + a.n * b.n * tmp * tmp / out.n;
+	if (std::isinf(out.sx) || std::isinf(out.sxx))
+		out.sxx = std::numeric_limits<double>::quiet_NaN();
+	std::memcpy(dst_state, &out, sizeof(out));
+}
+
+template <FloatStatKind Kind>
+bool
+FloatAccumFinalize(const uint8_t *state, void *out_value) noexcept
+{
+	FloatAccumState s{};
+	std::memcpy(&s, state, sizeof(s));
+	if constexpr (Kind == FloatStatKind::AVG)
+	{
+		if (s.n == 0.0)
+			return false;
+		const double res = s.sx / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatStatKind::VAR_POP || Kind == FloatStatKind::STDDEV_POP)
+	{
+		if (s.n == 0.0)
+			return false;
+		const double var = (s.sxx < 0.0) ? 0.0 : (s.sxx / s.n);
+		const double res = (Kind == FloatStatKind::STDDEV_POP) ? std::sqrt(var) : var;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else
+	{
+		if (s.n <= 1.0)
+			return false;
+		const double var = (s.sxx < 0.0) ? 0.0 : (s.sxx / (s.n - 1.0));
+		const double res = (Kind == FloatStatKind::STDDEV_SAMP) ? std::sqrt(var) : var;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+}
+
+template <typename FloatT, FloatStatKind Kind>
+AggregateFunction
+MakeFloatStatAggEntry(const char *canonical_name,
+					  const char *sql_name,
+					  LogicalTypeId in_tid,
+					  PhysicalType in_phys)
+{
+	AggregateFunction fn{};
+	fn.canonical_name = canonical_name;
+	fn.agg_hash = Fnv1a64(canonical_name);
+	fn.name = sql_name;
+	fn.arg_type_id = in_tid;
+	fn.return_type_id = LogicalTypeId::DOUBLE;
+	fn.input_phys = in_phys;
+	fn.output_phys = PhysicalType::FLOAT64;
+	fn.num_args = 1;
+	fn.state_size = static_cast<uint16_t>(sizeof(FloatAccumState));
+	fn.state_align = static_cast<uint16_t>(alignof(FloatAccumState));
+	fn.is_generic_callback = true;
+	fn.init_state = &FloatAccumInit;
+	fn.update = &FloatAccumUpdate<FloatT>;
+	fn.combine = &FloatAccumCombine;
+	fn.finalize = &FloatAccumFinalize<Kind>;
+	return fn;
+}
+
+enum class FloatRegrKind : uint8_t {
+	COVAR_POP = 0,
+	COVAR_SAMP = 1,
+	CORR = 2,
+};
+
+struct FloatRegrState {
+	double n;
+	double sx;
+	double sxx;
+	double sy;
+	double syy;
+	double sxy;
+};
+static_assert(sizeof(FloatRegrState) == 48 && alignof(FloatRegrState) == 8);
+
+void
+FloatRegrInit(uint8_t *state) noexcept
+{
+	FloatRegrState s{};
+	std::memcpy(state, &s, sizeof(s));
+}
+
+void
+FloatRegrUpdate2(uint8_t *state,
+				 const void *input1_y, bool is_null1,
+				 const void *input2_x, bool is_null2) noexcept
+{
+	if (is_null1 || is_null2 || input1_y == nullptr || input2_x == nullptr)
+		return;
+	double newval_y = 0.0;
+	double newval_x = 0.0;
+	std::memcpy(&newval_y, input1_y, sizeof(newval_y));
+	std::memcpy(&newval_x, input2_x, sizeof(newval_x));
+
+	FloatRegrState s{};
+	std::memcpy(&s, state, sizeof(s));
+	const double prev_n = s.n;
+	s.n = prev_n + 1.0;
+	s.sx += newval_x;
+	s.sy += newval_y;
+	if (prev_n > 0.0)
+	{
+		const double tmpx = newval_x * s.n - s.sx;
+		const double tmpy = newval_y * s.n - s.sy;
+		const double scale = 1.0 / (s.n * prev_n);
+		s.sxx += tmpx * tmpx * scale;
+		s.syy += tmpy * tmpy * scale;
+		s.sxy += tmpx * tmpy * scale;
+		if (std::isinf(s.sxx) || std::isinf(s.sx))
+			s.sxx = std::numeric_limits<double>::quiet_NaN();
+		if (std::isinf(s.syy) || std::isinf(s.sy))
+			s.syy = std::numeric_limits<double>::quiet_NaN();
+		if (std::isinf(s.sxy) || std::isinf(s.sx) || std::isinf(s.sy))
+			s.sxy = std::numeric_limits<double>::quiet_NaN();
+	}
+	else
+	{
+		if (std::isnan(newval_x) || std::isinf(newval_x))
+			s.sxx = s.sxy = std::numeric_limits<double>::quiet_NaN();
+		if (std::isnan(newval_y) || std::isinf(newval_y))
+			s.syy = s.sxy = std::numeric_limits<double>::quiet_NaN();
+	}
+	std::memcpy(state, &s, sizeof(s));
+}
+
+void
+FloatRegrCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+{
+	FloatRegrState a{};
+	FloatRegrState b{};
+	std::memcpy(&a, dst_state, sizeof(a));
+	std::memcpy(&b, src_state, sizeof(b));
+	if (b.n == 0.0)
+		return;
+	if (a.n == 0.0)
+	{
+		std::memcpy(dst_state, &b, sizeof(b));
+		return;
+	}
+	FloatRegrState out{};
+	out.n = a.n + b.n;
+	out.sx = a.sx + b.sx;
+	out.sy = a.sy + b.sy;
+	const double tmpx = (a.sx / a.n) - (b.sx / b.n);
+	const double tmpy = (a.sy / a.n) - (b.sy / b.n);
+	out.sxx = a.sxx + b.sxx + a.n * b.n * tmpx * tmpx / out.n;
+	out.syy = a.syy + b.syy + a.n * b.n * tmpy * tmpy / out.n;
+	out.sxy = a.sxy + b.sxy + a.n * b.n * tmpx * tmpy / out.n;
+	if (std::isinf(out.sx) || std::isinf(out.sxx))
+		out.sxx = std::numeric_limits<double>::quiet_NaN();
+	if (std::isinf(out.sy) || std::isinf(out.syy))
+		out.syy = std::numeric_limits<double>::quiet_NaN();
+	if (std::isinf(out.sx) || std::isinf(out.sy) || std::isinf(out.sxy))
+		out.sxy = std::numeric_limits<double>::quiet_NaN();
+	std::memcpy(dst_state, &out, sizeof(out));
+}
+
+template <FloatRegrKind Kind>
+bool
+FloatRegrFinalize(const uint8_t *state, void *out_value) noexcept
+{
+	FloatRegrState s{};
+	std::memcpy(&s, state, sizeof(s));
+	if constexpr (Kind == FloatRegrKind::COVAR_POP)
+	{
+		if (s.n < 1.0)
+			return false;
+		const double res = s.sxy / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::COVAR_SAMP)
+	{
+		if (s.n < 2.0)
+			return false;
+		const double res = s.sxy / (s.n - 1.0);
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else
+	{
+		if (s.n < 1.0 || s.sxx == 0.0 || s.syy == 0.0)
+			return false;
+		const double res = s.sxy / std::sqrt(s.sxx * s.syy);
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+}
+
+template <FloatRegrKind Kind>
+AggregateFunction
+MakeFloatRegrAggEntry(const char *canonical_name, const char *sql_name)
+{
+	AggregateFunction fn{};
+	fn.canonical_name = canonical_name;
+	fn.agg_hash = Fnv1a64(canonical_name);
+	fn.name = sql_name;
+	fn.arg_type_id = LogicalTypeId::DOUBLE;
+	fn.arg2_type_id = LogicalTypeId::DOUBLE;
+	fn.return_type_id = LogicalTypeId::DOUBLE;
+	fn.input_phys = PhysicalType::FLOAT64;
+	fn.input2_phys = PhysicalType::FLOAT64;
+	fn.output_phys = PhysicalType::FLOAT64;
+	fn.num_args = 2;
+	fn.state_size = static_cast<uint16_t>(sizeof(FloatRegrState));
+	fn.state_align = static_cast<uint16_t>(alignof(FloatRegrState));
+	fn.is_generic_callback = true;
+	fn.init_state = &FloatRegrInit;
+	fn.update2 = &FloatRegrUpdate2;
+	fn.combine = &FloatRegrCombine;
+	fn.finalize = &FloatRegrFinalize<Kind>;
+	return fn;
+}
+
+template <typename FloatT>
+AggregateFunction
+MakeFloatSumEntry(const char *canonical_name, LogicalTypeId tid, PhysicalType phys)
+{
+	AggregateFunction fn{};
+	fn.canonical_name = canonical_name;
+	fn.agg_hash = Fnv1a64(canonical_name);
+	fn.name = "sum";
+	fn.arg_type_id = tid;
+	fn.return_type_id = tid;
+	fn.input_phys = phys;
+	fn.output_phys = phys;
+	fn.num_args = 1;
+	fn.state_size = static_cast<uint16_t>(sizeof(FloatSumState<FloatT>));
+	fn.state_align = static_cast<uint16_t>(alignof(FloatSumState<FloatT>));
+	fn.is_generic_callback = true;
+	fn.init_state = &FloatSumInit<FloatT>;
+	fn.update = &FloatSumUpdate<FloatT>;
+	fn.combine = &FloatSumCombine<FloatT>;
+	fn.finalize = &FloatSumFinalize<FloatT>;
+	return fn;
+}
+
+template <typename FloatT, bool IsMax>
+AggregateFunction
+MakeFloatMinMaxEntry(const char *canonical_name,
+					 const char *sql_name,
+					 LogicalTypeId tid,
+					 PhysicalType phys)
+{
+	AggregateFunction fn{};
+	fn.canonical_name = canonical_name;
+	fn.agg_hash = Fnv1a64(canonical_name);
+	fn.name = sql_name;
+	fn.arg_type_id = tid;
+	fn.return_type_id = tid;
+	fn.input_phys = phys;
+	fn.output_phys = phys;
+	fn.num_args = 1;
+	fn.state_size = static_cast<uint16_t>(sizeof(FloatSumState<FloatT>));
+	fn.state_align = static_cast<uint16_t>(alignof(FloatSumState<FloatT>));
+	fn.is_generic_callback = true;
+	fn.init_state = &FloatSumInit<FloatT>;
+	fn.update = &FloatMinMaxUpdate<FloatT, IsMax>;
+	fn.combine = &FloatMinMaxCombine<FloatT, IsMax>;
+	fn.finalize = &FloatSumFinalize<FloatT>;
+	return fn;
+}
+
 }  // namespace
 
 const AggregateRegistry &
@@ -276,6 +740,52 @@ AggregateRegistry::RegisterBuiltins()
 	RegisterFunction(make_builtin("agg.min", "min"));
 	RegisterFunction(make_builtin("agg.max", "max"));
 	RegisterFunction(make_builtin("agg.stddev_samp", "stddev_samp"));
+	RegisterFunction(make_builtin("agg.stddev_pop", "stddev_pop"));
+	RegisterFunction(make_builtin("agg.var_samp", "var_samp"));
+	RegisterFunction(make_builtin("agg.var_pop", "var_pop"));
+	RegisterFunction(make_builtin("agg.string_agg", "string_agg"));
+	RegisterFunction(make_builtin("agg.array_agg", "array_agg"));
+	RegisterFunction(make_builtin("agg.percentile_cont", "percentile_cont"));
+	RegisterFunction(make_builtin("agg.percentile_disc", "percentile_disc"));
+	RegisterFunction(make_builtin("agg.mode", "mode"));
+
+	RegisterFunction(MakeFloatSumEntry<float>(
+		"agg.sum.f32", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatSumEntry<double>(
+		"agg.sum.f64", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatMinMaxEntry<float, false>(
+		"agg.min.f32", "min", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatMinMaxEntry<double, false>(
+		"agg.min.f64", "min", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatMinMaxEntry<float, true>(
+		"agg.max.f32", "max", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatMinMaxEntry<double, true>(
+		"agg.max.f64", "max", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+
+	RegisterFunction(MakeFloatStatAggEntry<float, FloatStatKind::AVG>(
+		"agg.avg.f32", "avg", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatStatAggEntry<double, FloatStatKind::AVG>(
+		"agg.avg.f64", "avg", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatStatAggEntry<float, FloatStatKind::VAR_POP>(
+		"agg.var_pop.f32", "var_pop", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatStatAggEntry<double, FloatStatKind::VAR_POP>(
+		"agg.var_pop.f64", "var_pop", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatStatAggEntry<float, FloatStatKind::VAR_SAMP>(
+		"agg.var_samp.f32", "var_samp", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatStatAggEntry<double, FloatStatKind::VAR_SAMP>(
+		"agg.var_samp.f64", "var_samp", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatStatAggEntry<float, FloatStatKind::STDDEV_POP>(
+		"agg.stddev_pop.f32", "stddev_pop", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatStatAggEntry<double, FloatStatKind::STDDEV_POP>(
+		"agg.stddev_pop.f64", "stddev_pop", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+	RegisterFunction(MakeFloatStatAggEntry<float, FloatStatKind::STDDEV_SAMP>(
+		"agg.stddev_samp.f32", "stddev_samp", LogicalTypeId::REAL, PhysicalType::FLOAT32));
+	RegisterFunction(MakeFloatStatAggEntry<double, FloatStatKind::STDDEV_SAMP>(
+		"agg.stddev_samp.f64", "stddev_samp", LogicalTypeId::DOUBLE, PhysicalType::FLOAT64));
+
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_POP>("agg.covar_pop", "covar_pop"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_SAMP>("agg.covar_samp", "covar_samp"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::CORR>("agg.corr", "corr"));
 
 	{
 		AggregateFunction fn{};
@@ -354,25 +864,91 @@ AggregateRegistry::Resolve(const std::string &name,
 	{
 		target_canonical = (is_star || arg_types.empty()) ? "agg.count_star" : "agg.count";
 	}
-	else if (lower == "sum")
+	else if (lower == "sum" || lower == "avg" || lower == "min" || lower == "max")
 	{
-		target_canonical = "agg.sum";
-	}
-	else if (lower == "avg")
-	{
-		target_canonical = "agg.avg";
-	}
-	else if (lower == "min")
-	{
-		target_canonical = "agg.min";
-	}
-	else if (lower == "max")
-	{
-		target_canonical = "agg.max";
+		if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::REAL)
+			target_canonical = (lower == "sum") ? "agg.sum.f32" :
+							   (lower == "avg") ? "agg.avg.f32" :
+							   (lower == "min") ? "agg.min.f32" : "agg.max.f32";
+		else if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::DOUBLE)
+			target_canonical = (lower == "sum") ? "agg.sum.f64" :
+							   (lower == "avg") ? "agg.avg.f64" :
+							   (lower == "min") ? "agg.min.f64" : "agg.max.f64";
+		else
+			target_canonical = (lower == "sum") ? "agg.sum" :
+							   (lower == "avg") ? "agg.avg" :
+							   (lower == "min") ? "agg.min" : "agg.max";
 	}
 	else if (lower == "stddev_samp" || lower == "stddev")
 	{
-		target_canonical = "agg.stddev_samp";
+		if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::REAL)
+			target_canonical = "agg.stddev_samp.f32";
+		else if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::DOUBLE)
+			target_canonical = "agg.stddev_samp.f64";
+		else
+			target_canonical = "agg.stddev_samp";
+	}
+	else if (lower == "stddev_pop")
+	{
+		if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::REAL)
+			target_canonical = "agg.stddev_pop.f32";
+		else if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::DOUBLE)
+			target_canonical = "agg.stddev_pop.f64";
+		else
+			target_canonical = "agg.stddev_pop";
+	}
+	else if (lower == "var_samp" || lower == "variance")
+	{
+		if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::REAL)
+			target_canonical = "agg.var_samp.f32";
+		else if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::DOUBLE)
+			target_canonical = "agg.var_samp.f64";
+		else
+			target_canonical = "agg.var_samp";
+	}
+	else if (lower == "var_pop")
+	{
+		if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::REAL)
+			target_canonical = "agg.var_pop.f32";
+		else if (arg_types.size() == 1 && arg_types[0].id == LogicalTypeId::DOUBLE)
+			target_canonical = "agg.var_pop.f64";
+		else
+			target_canonical = "agg.var_pop";
+	}
+	else if (lower == "corr" || lower == "covar_pop" || lower == "covar_samp")
+	{
+		if (arg_types.size() == 2 &&
+			arg_types[0].id == LogicalTypeId::DOUBLE &&
+			arg_types[1].id == LogicalTypeId::DOUBLE)
+		{
+			target_canonical = (lower == "corr") ? "agg.corr" :
+							   (lower == "covar_pop") ? "agg.covar_pop" : "agg.covar_samp";
+		}
+	}
+	else if (lower == "string_agg")
+	{
+		if (arg_types.size() == 2)
+			target_canonical = "agg.string_agg";
+	}
+	else if (lower == "array_agg")
+	{
+		if (arg_types.size() == 1)
+			target_canonical = "agg.array_agg";
+	}
+	else if (lower == "percentile_cont")
+	{
+		if (arg_types.size() == 1)
+			target_canonical = "agg.percentile_cont";
+	}
+	else if (lower == "percentile_disc")
+	{
+		if (arg_types.size() == 1)
+			target_canonical = "agg.percentile_disc";
+	}
+	else if (lower == "mode")
+	{
+		if (arg_types.size() == 1)
+			target_canonical = "agg.mode";
 	}
 	else if (lower == "bool_and" || lower == "every")
 	{
@@ -413,7 +989,8 @@ AggregateRegistry::Resolve(const std::string &name,
 						return_type,
 						fn->state_size,
 						fn->state_align,
-						fn->is_generic_callback};
+						fn->is_generic_callback,
+						fn->num_args};
 				}
 			}
 		}
@@ -436,7 +1013,8 @@ AggregateRegistry::Resolve(const std::string &name,
 		return_type,
 		fn->state_size,
 		fn->state_align,
-		fn->is_generic_callback};
+		fn->is_generic_callback,
+		fn->num_args};
 }
 
 const AggregateFunction *

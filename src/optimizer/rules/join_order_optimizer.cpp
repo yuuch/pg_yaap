@@ -188,7 +188,8 @@ void RecomputeUnaryCardinality(LogicalOperator* plan) {
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_ORDER:
 		case LogicalOperatorType::LOGICAL_WINDOW:
-		case LogicalOperatorType::LOGICAL_LIMIT: {
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
 			plan->estimated_cardinality = plan->children[0]->estimated_cardinality;
 			return;
 		}
@@ -259,6 +260,15 @@ bool RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &pr
 			for (auto &child : aggregate->children)
 				if (!RemapSemiProjectionReferences(child.get(), projection))
 					return false;
+			if (aggregate->filter_expr &&
+				!RemapSemiProjectionReferences(aggregate->filter_expr.get(), projection))
+				return false;
+			for (auto &ok : aggregate->order_by)
+				if (!RemapSemiProjectionReferences(ok.expr.get(), projection))
+					return false;
+			for (auto &da : aggregate->direct_args)
+				if (!RemapSemiProjectionReferences(da.get(), projection))
+					return false;
 			return true;
 		}
 		case ExpressionType::BOUND_SUBQUERY: {
@@ -281,6 +291,8 @@ bool RemapSemiProjectionReferences(Expression *expr, const LogicalProjection &pr
 			return RemapSemiProjectionReferences(
 				static_cast<BoundCastExpression *>(expr)->child.get(), projection);
 		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
 		case ExpressionType::OPAQUE:
@@ -315,6 +327,15 @@ bool CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : aggregate->children)
 				if (!CollectSemiBindings(child.get(), bindings)) return false;
+			if (aggregate->filter_expr &&
+				!CollectSemiBindings(aggregate->filter_expr.get(), bindings))
+				return false;
+			for (const auto &ok : aggregate->order_by)
+				if (!CollectSemiBindings(ok.expr.get(), bindings))
+					return false;
+			for (const auto &da : aggregate->direct_args)
+				if (!CollectSemiBindings(da.get(), bindings))
+					return false;
 			return true;
 		}
 		case ExpressionType::BOUND_SUBQUERY: {
@@ -336,6 +357,8 @@ bool CollectSemiBindings(Expression *expr, std::set<ColumnBindingKey> &bindings)
 			return CollectSemiBindings(
 				static_cast<const BoundCastExpression *>(expr)->child.get(), bindings);
 		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_SQL_VALUE:
+		case ExpressionType::BOUND_PARAM:
 			return true;
 		case ExpressionType::BOUND_COMPARISON:
 		case ExpressionType::OPAQUE:

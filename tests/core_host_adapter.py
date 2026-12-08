@@ -563,11 +563,11 @@ def main():
 
         # A5. HAVING without GROUP BY is one implicit group even without an
         # aggregate function, and PostgreSQL never evaluates FROM / WHERE for it:
-        # one row when the HAVING is true, none otherwise.  pg_yaap used to apply
-        # it once per input row; the shape is rejected before registration now.
-        assert_pg_fallback_explain('having_without_aggregate_true', f"SELECT 1 AS one FROM {at} HAVING 1 < 2;")
-        assert_pg_fallback_explain('having_without_aggregate_false', f"SELECT 1 AS one FROM {at} HAVING 1 > 2;")
-        assert_pg_fallback_explain(
+        # one row when the HAVING is true, none otherwise.  YAAP lowers this
+        # via DUMMY_SCAN now (never scanning the base relation / evaluating WHERE).
+        assert_parity('having_without_aggregate_true', f"SELECT 1 AS one FROM {at} HAVING 1 < 2;")
+        assert_parity('having_without_aggregate_false', f"SELECT 1 AS one FROM {at} HAVING 1 > 2;")
+        assert_parity(
             'having_without_aggregate_where_never_evaluated',
             f"SELECT 1 AS one FROM (VALUES (0), (1)) d(a) WHERE 1 / a = 1 HAVING 1 < 2;",
         )
@@ -665,9 +665,7 @@ def main():
 
         off = "SET pg_yaap.enabled = off;\n"
 
-        # A VIRTUAL generated column is not stored in the heap; the binder sees the
-        # parse tree before the planner substitutes the generation expression, so
-        # a scan used to return the column's NULL placeholder.
+        # PostgreSQL 18 VIRTUAL generated columns are inlined by QueryBinder.
         gv = f'{SCHEMA}.audit_gen'
         checked_sql(
             f"{off}DROP TABLE IF EXISTS {gv};\n"
@@ -675,9 +673,9 @@ def main():
             f" c int GENERATED ALWAYS AS (a * 3) STORED);\n"
             f"INSERT INTO {gv}(a) SELECT s FROM generate_series(1, 2000) s;\nANALYZE {gv};\n"
         )
-        assert_pg_fallback_explain('virtual_generated_column_select_star', f"SELECT * FROM {gv} ORDER BY a LIMIT 5;")
-        assert_pg_fallback_explain('virtual_generated_column_in_where', f"SELECT a FROM {gv} WHERE b > 2000 ORDER BY a LIMIT 3;")
-        assert_pg_fallback_explain(
+        assert_parity('virtual_generated_column_select_star', f"SELECT * FROM {gv} ORDER BY a LIMIT 5;")
+        assert_parity('virtual_generated_column_in_where', f"SELECT a FROM {gv} WHERE b > 2000 ORDER BY a LIMIT 3;")
+        assert_parity(
             'virtual_generated_column_in_subquery',
             f"SELECT count(*) FROM (SELECT b AS x FROM {gv}) s WHERE x = 4;",
         )
@@ -904,13 +902,13 @@ def main():
             'window_min_max_running_frame_text',
             f"SELECT id, max(t) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), min(long) OVER (PARTITION BY g) FROM {win} WHERE id <= 8 ORDER BY id;",
         )
-        assert_pg_fallback_explain(
-            'window_min_with_filter_rejected',
-            f"SELECT id, min(t) FILTER (WHERE id > 1) OVER (PARTITION BY g) FROM {win};",
+        assert_parity(
+            'window_min_with_filter',
+            f"SELECT id, min(t) FILTER (WHERE id > 1) OVER (PARTITION BY g) FROM {win} ORDER BY id;",
         )
-        assert_pg_fallback_explain(
-            'window_sum_with_filter_rejected',
-            f"SELECT id, sum(id) FILTER (WHERE id > 1) OVER () FROM {win};",
+        assert_parity(
+            'window_sum_with_filter',
+            f"SELECT id, sum(id) FILTER (WHERE id > 1) OVER () FROM {win} ORDER BY id;",
         )
         assert_parity_any(
             'window_min_with_filter_result',
@@ -1000,13 +998,19 @@ def main():
             f"SELECT extract(epoch from ('2025-01-02 03:04:05'::timestamp - '2025-01-01 00:00:00'::timestamp))::numeric(18,3);",
             check_yaap_explain=False,
         )
-        assert_pg_fallback_explain(
-            'correlated_limit_without_partition_key_rejected',
+        assert_parity(
+            'correlated_limit_without_partition_key',
             f"SELECT * FROM {ji_t} t1 LEFT JOIN (SELECT q1 AS x, 42 AS y FROM {ji_t} t2) ss ON t1.q2 = ss.x WHERE 1 = (SELECT 1 FROM {ji_t} t3 WHERE ss.y IS NOT NULL LIMIT 1) ORDER BY 1, 2, 3;",
         )
-        assert_pg_fallback_explain(
-            'scalar_sublink_non_unique_build_rejected',
+        assert_parity(
+            'scalar_sublink_non_unique_build_pruned',
             f"SELECT q1 FROM (WITH t_cte AS (SELECT * FROM {ji_t} t) SELECT q1, (SELECT q2 FROM t_cte WHERE t_cte.q1 = i8.q1) AS t_sub FROM {ji_t} i8) ss ORDER BY 1;",
+        )
+        assert_error_propagated(
+            'scalar_sublink_non_unique_build_errors_when_used',
+            f"SELECT q1, t_sub FROM (WITH t_cte AS (SELECT * FROM {ji_t} t) SELECT q1, (SELECT q2 FROM t_cte WHERE t_cte.q1 = i8.q1) AS t_sub FROM {ji_t} i8) ss ORDER BY 1;",
+            '21000',
+            'more than one row',
         )
         assert_pg_fallback_explain(
             'nested_case_in_subquery_rejected_cleanly',
@@ -1016,36 +1020,36 @@ def main():
             'window_non_const_lag_offset_rejected',
             f"SELECT lag(q1::int, q2::int, 0) OVER (PARTITION BY q2 ORDER BY q1) FROM {ji_t} ORDER BY 1;",
         )
-        assert_pg_fallback_explain(
-            'window_lead_default_scale_mismatch_rejected',
+        assert_parity(
+            'window_lead_default_scale_mismatch',
             f"SELECT lead(q1 * 2, 1, -1.4) OVER (PARTITION BY q2 ORDER BY q1) FROM {ji_t} ORDER BY 1;",
         )
-        assert_pg_fallback_explain(
-            'window_range_offset_frame_rejected',
+        assert_parity(
+            'window_range_offset_frame',
             f"SELECT sum(q1) OVER (ORDER BY q2 RANGE BETWEEN 2::bigint PRECEDING AND 1::smallint PRECEDING) FROM {ji_t} ORDER BY 1;",
         )
-        assert_pg_fallback_explain(
-            'window_range_current_row_unbounded_following_rejected',
+        assert_parity(
+            'window_range_current_row_unbounded_following',
             f"SELECT sum(q1) OVER (ORDER BY q2 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM {ji_t} ORDER BY 1;",
         )
-        assert_pg_fallback_explain(
-            'window_exclude_clause_rejected',
+        assert_parity(
+            'window_exclude_clause',
             f"SELECT sum(q1) OVER (ORDER BY q2 ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM {ji_t} ORDER BY 1;",
         )
         assert_pg_fallback_explain(
             'having_exists_outer_agg_rejected',
             f"SELECT q1, sum(distinct q2) FROM {ji_t} GROUP BY GROUPING SETS ((q1, q2), (q1)) HAVING EXISTS (SELECT 1 FROM {ji_t} b WHERE sum(distinct {ji_t}.q2) = b.q2) ORDER BY 1, 2;",
         )
-        assert_pg_fallback_explain(
-            'lateral_subquery_rejected',
+        assert_parity(
+            'lateral_subquery',
             f"SELECT a.q1, ss.x FROM {ji_t} a LEFT JOIN LATERAL (SELECT a.q2 + b.q1 AS x, b.q2 FROM {ji_t} b) ss ON a.q2 = ss.q2 ORDER BY 1, 2;",
         )
-        assert_pg_fallback_explain(
-            'non_equi_correlated_min_rejected',
+        assert_parity(
+            'non_equi_correlated_min',
             f"SELECT a.q1, (SELECT min(b.q2) FROM {ji_t} b WHERE b.q2 > a.q1) AS gt FROM {ji_t} a ORDER BY 1;",
         )
-        assert_pg_fallback_explain(
-            'non_equi_correlated_sum_in_subquery_rejected',
+        assert_parity(
+            'non_equi_correlated_sum_in_subquery',
             f"SELECT q1, ss1 FROM (SELECT q1, (SELECT sum(b.q1) FROM {ji_t} b WHERE b.q1 >= a.q1) AS ss1 FROM {ji_t} a) ss ORDER BY 1;",
         )
         assert_parity(

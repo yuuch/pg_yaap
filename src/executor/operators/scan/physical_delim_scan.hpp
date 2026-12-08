@@ -95,20 +95,26 @@ namespace pg_yaap::pipeline {
 struct MaterializeShared {
  pg_atomic_uint64 chains_head;
  pg_atomic_uint32 remaining_consumers;
- uint32_t _pad0;
+ uint32_t retain_until_query_end;
  dsa_pointer arena_dp;
+ pg_atomic_uint64 total_rows;
 };
 struct MaterializeScanShared { pg_atomic_uint32 next_chain; };
 dsa_pointer CreateMaterializeShared(dsa_area *dsa);
 dsa_pointer CreateMaterializeScan(dsa_area *dsa);
+void RetireMaterializeShared(ExecCtx &ctx, dsa_pointer payload_dp);
+void FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp);
+void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_pointer src_payload_dp);
 class PhysicalMaterialize final : public PhysicalOperator {
 public:
  PhysicalMaterialize(dsa_pointer layout, dsa_pointer payload,
                      PhysicalMaterialize *producer = nullptr,
-                     dsa_pointer scan = InvalidDsaPointer)
- : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), producer(producer) {}
- bool IsSource() const override { return true; }
- bool IsSink() const override { return producer == nullptr; }
+                     dsa_pointer scan = InvalidDsaPointer,
+                     OpDescriptor *desc = nullptr,
+                     bool sink_only = false)
+ : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), producer(producer), desc_(desc), sink_only_(sink_only) {}
+ bool IsSource() const override { return !sink_only_; }
+ bool IsSink() const override { return sink_only_ || producer == nullptr; }
  bool ParallelSource() const override { return true; }
  int MaxThreads(ExecCtx &) const override { return 0; }
  bool CombineIsTrivial() const override { return true; }
@@ -131,5 +137,12 @@ public:
  Pipeline *producer_pipeline = nullptr;
  std::vector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
  std::vector<Pipeline *> union_producer_pipelines;
+ OpDescriptor *desc() const { return desc_; }
+ void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+ bool sink_only() const { return sink_only_; }
+
+private:
+ OpDescriptor *desc_ = nullptr;
+ bool sink_only_ = false;
 };
 }

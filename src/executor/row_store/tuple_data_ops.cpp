@@ -255,7 +255,10 @@ Scatter(const TupleDataLayout *layout,
 			yaap::core::agg_kernels::DecimalSumStateOps::WriteSingle(
 				row_ptr + agg.offset, v, is_null);
 		}
-		else if (agg.kind == TdcAggKind::STDDEV_SAMP)
+		else if (agg.kind == TdcAggKind::STDDEV_SAMP ||
+				 agg.kind == TdcAggKind::STDDEV_POP ||
+				 agg.kind == TdcAggKind::VAR_SAMP ||
+				 agg.kind == TdcAggKind::VAR_POP)
 		{
 			const NumericWideInt raw = is_null
 				? WideIntFromInt64(0)
@@ -315,7 +318,8 @@ GatherImpl(const TupleDataLayout *layout,
            const TupleDataCollection *tdc,
            const uint8_t *row_ptr,
            PipelineChunk &chunk,
-           uint16_t row_idx)
+           uint16_t row_idx,
+           dsa_area *dsa)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(layout->aggregate_count == 0 || layout->column_count + layout->aggregate_count <= kDataChunkMaxSlots);
@@ -487,13 +491,30 @@ GatherImpl(const TupleDataLayout *layout,
 			}
 			continue;
 		}
-		if (agg.kind == TdcAggKind::STDDEV_SAMP)
+		if (agg.kind == TdcAggKind::STDDEV_SAMP ||
+			agg.kind == TdcAggKind::STDDEV_POP ||
+			agg.kind == TdcAggKind::VAR_SAMP ||
+			agg.kind == TdcAggKind::VAR_POP)
 		{
+			const bool is_variance = (agg.kind == TdcAggKind::VAR_SAMP ||
+									  agg.kind == TdcAggKind::VAR_POP);
+			const bool is_sample = (agg.kind == TdcAggKind::STDDEV_SAMP ||
+									agg.kind == TdcAggKind::VAR_SAMP);
 			bool has_val = false;
 			bool is_special = false;
 			NumericWideInt widened = WideIntFromInt64(0);
-			yaap::core::agg_kernels::WelfordStddevStateOps::FinalizeScaledSampleStddev(
-				row_ptr + agg.offset, kAvgNumericScaleFactor, has_val, is_special, widened);
+			if (!yaap::core::agg_kernels::WelfordStddevStateOps::FinalizeDecimal(
+					row_ptr + agg.offset,
+					agg.input_numeric_scale,
+					agg.numeric_scale,
+					is_variance,
+					is_sample,
+					has_val,
+					is_special,
+					widened))
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("numeric value out of range for 128-bit decimal")));
 			if (has_val)
 			{
 				if (is_special)
@@ -584,6 +605,11 @@ GatherImpl(const TupleDataLayout *layout,
 			GatherGenericCallbackAgg(agg, row_ptr, chunk, out_col, row_idx);
 			continue;
 		}
+		if (agg.kind == TdcAggKind::LIST_AGG)
+		{
+			GatherAggListState(layout, agg, row_ptr, chunk, out_col, row_idx, dsa);
+			continue;
+		}
 
 		int64_t v;
 		std::memcpy(&v, row_ptr + agg.offset, sizeof(v));
@@ -597,9 +623,10 @@ Gather(const TupleDataLayout *layout,
        const TupleDataCollection *tdc,
        const uint8_t *row_ptr,
        PipelineChunk &chunk,
-       uint16_t row_idx)
+       uint16_t row_idx,
+       dsa_area *dsa)
 {
-	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx);
+	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx, dsa);
 }
 
 void
@@ -607,9 +634,10 @@ GatherDense(const TupleDataLayout *layout,
             const TupleDataCollection *tdc,
             const uint8_t *row_ptr,
             PipelineChunk &chunk,
-            uint16_t row_idx)
+            uint16_t row_idx,
+            dsa_area *dsa)
 {
-	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx);
+	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx, dsa);
 }
 
 }  /* namespace pipeline */

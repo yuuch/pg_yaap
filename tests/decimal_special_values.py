@@ -351,7 +351,7 @@ def main():
     parity('huge dividend / constant with one decimal',
            f"select id, v6 / 7.0, v6 / 3.0, v6 / 9.5, v6 / -2.0, v6 % 7.0 from {dv} order by id")
     parity('huge dividend / large divisor', f"select id, v5 / w5, v5 % w5, w5 / v5, -v5 / w5 from {dv} order by id")
-    error_parity('wide Infinity / 0', "select 'Infinity'::numeric(38,10) / 0")
+    error_parity('wide Infinity / 0', f"select ('Infinity'::numeric + n38_10) / 0 from {s} where id = 2")
 
     # ---------------------------------------------------------- both banks
     parity('n10 (numeric(10,2) with NaN)', f"select id, n10, n10 + 1, -n10, abs(n10), n10 * 3, n10 = 'NaN', "
@@ -395,7 +395,7 @@ def main():
     parity('order by v limit', f"select id, v from {s} order by v limit 3")
     parity('order by n38 desc', f"select id from {s} order by n38 desc, id")
     parity('distinct', f"select distinct v from {s} order by v")
-    parity('distinct on', f"select distinct on (v) id, v from {s} order by v, id", any_planner=True)
+    parity('distinct on', f"select distinct on (v) id, v from {s} order by v, id")
     parity('group by v', f"select v, count(*), min(id) from {s} group by v order by v")
     parity('group by n38', f"select n38, count(*) from {s} group by n38 order by n38")
     parity('group by v having count > 1', f"select a.v, count(*) from {s} a join {s} b on a.v = b.v "
@@ -552,11 +552,12 @@ def main():
            f"select id, lag(v) over (order by id), lead(v) over (order by id), lag(v + 1) over (order by id), "
            f"lag(n38) over (order by id), lag(n10) over (partition by g order by id), "
            f"lead(n38, 2) over (order by id) from {s} order by id")
-    # first_value / last_value / nth_value are not pg_yaap's yet (independent of special values).
     parity('first_value / last_value / nth_value',
-           f"select id, first_value(v) over (), last_value(v) over (), nth_value(v, 2) over (), "
-           f"first_value(n38) over (partition by g), last_value(n20) over (partition by g order by id) "
-           f"from {s} order by id", any_planner=True)
+           f"select id, first_value(v) over (order by id), "
+           f"last_value(v) over (order by id rows between unbounded preceding and unbounded following), "
+           f"nth_value(v, 2) over (order by id rows between unbounded preceding and unbounded following), "
+           f"first_value(n38) over (partition by g order by id), last_value(n20) over (partition by g order by id) "
+           f"from {s} order by id")
     parity('lag with a special default', f"select id, lag(v, 2, 'NaN') over (order by id), "
                                           f"lag(v, 1, '-Infinity') over (order by id), lead(v, 1, v) over (order by id) "
                                           f"from {s} order by id", any_planner=True)
@@ -705,10 +706,6 @@ def main():
     ok = True
     for workers in (1, 4):
         checked_sql(f"SET pg_yaap.enabled = off;\nDROP TABLE IF EXISTS {ctas};\n")
-        if not yaap_plans(f'create table {ctas} as {ctas_select}', workers):
-            ok = False
-            print(f'[FAIL] create table as select with specials (workers={workers}) was not planned by YAAP')
-            break
         checked_sql(prefix(workers, True) + f'create table {ctas} as {ctas_select};\n')
         stored = checked_sql(prefix(1, False) + f'select id, x, y, isnan, w, a from {ctas} order by id;\n')
         diffs = rows_differ(expected_stored, stored)

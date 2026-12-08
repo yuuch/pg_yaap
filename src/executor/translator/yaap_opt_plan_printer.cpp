@@ -38,11 +38,14 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
 		if (limit.with_ties)
 			return "LIMIT_WITH_TIES";
+		bool has_limit = false;
 		uint64_t limit_count = 0;
 		uint64_t limit_offset = 0;
-		if (TryParseLimitExpression(limit.limit_count, limit_count) &&
-			(limit.limit_offset == nullptr || TryParseLimitExpression(limit.limit_offset, limit_offset)))
+		if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count) &&
+			TryParseLimitOffsetSpec(limit.limit_offset, limit_offset))
 		{
+			if (!has_limit || limit_count == 0)
+				return "ORDER_LIMIT";
 			const uint64_t keep_rows = (limit_offset <= UINT64_MAX - limit_count)
 				? (limit_count + limit_offset)
 				: UINT64_MAX;
@@ -55,15 +58,19 @@ OptimizerOpTypeName(const PhysicalOperator &op)
 	switch (op.type)
 	{
 		case PhysicalOperatorType::TABLE_SCAN: return "TABLE_SCAN";
+		case PhysicalOperatorType::DUMMY_SCAN: return "DUMMY_SCAN";
+		case PhysicalOperatorType::VALUES_SCAN: return "VALUES_SCAN";
 		case PhysicalOperatorType::PROJECTION: return "PROJECTION";
 		case PhysicalOperatorType::FILTER: return "FILTER";
 		case PhysicalOperatorType::DISTINCT: return "DISTINCT";
 		case PhysicalOperatorType::SET_OPERATION: return "SET_OPERATION";
 		case PhysicalOperatorType::LIMIT: return "LIMIT";
+		case PhysicalOperatorType::EXPAND_ROWS: return "EXPAND_ROWS";
 		case PhysicalOperatorType::WINDOW: return "WINDOW";
 		case PhysicalOperatorType::HASH_JOIN: return OptimizerJoinOpTypeName(static_cast<const PhysicalHashJoin &>(op));
 		case PhysicalOperatorType::DELIM_SCAN: return "DELIM_SCAN";
 		case PhysicalOperatorType::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
+		case PhysicalOperatorType::RECURSIVE_CTE: return "RECURSIVE_CTE";
 		case PhysicalOperatorType::CTE_SCAN: return "CTE_SCAN";
 		case PhysicalOperatorType::CROSS_PRODUCT: return "CROSS_PRODUCT";
 		case PhysicalOperatorType::HASH_GROUP_BY:
@@ -152,6 +159,12 @@ CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> 
 			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
 			for (const auto &child : agg->children)
 				CollectReferencedBindings(child.get(), out);
+			if (agg->filter_expr)
+				CollectReferencedBindings(agg->filter_expr.get(), out);
+			for (const auto &ok : agg->order_by)
+				CollectReferencedBindings(ok.expr.get(), out);
+			for (const auto &da : agg->direct_args)
+				CollectReferencedBindings(da.get(), out);
 			return;
 		}
 		case ExpressionType::BOUND_CONJUNCTION:
@@ -198,6 +211,11 @@ HasComplexAggregateInputs(const PhysicalHashAggregate &agg)
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
 		if (bound_agg == nullptr)
 			continue;
+		if (bound_agg->filter_expr != nullptr ||
+			!bound_agg->order_by.empty() ||
+			bound_agg->is_ordered_set ||
+			!bound_agg->direct_args.empty())
+			return true;
 		for (const auto &child : bound_agg->children)
 		{
 			if (child == nullptr || child->type != ExpressionType::BOUND_COLUMN_REF)
@@ -215,6 +233,11 @@ HasSimpleAggregateInputs(const PhysicalHashAggregate &agg)
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
 		if (bound_agg == nullptr)
 			continue;
+		if (bound_agg->filter_expr != nullptr ||
+			!bound_agg->order_by.empty() ||
+			bound_agg->is_ordered_set ||
+			!bound_agg->direct_args.empty())
+			return true;
 		for (const auto &child : bound_agg->children)
 		{
 			if (child != nullptr && child->type == ExpressionType::BOUND_COLUMN_REF)
@@ -324,12 +347,18 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 	{
 		const auto &limit = static_cast<const PhysicalLimit &>(op);
 		const auto &order = static_cast<const PhysicalOrderBy &>(*op.children[0]);
+		bool has_limit = false;
 		uint64_t limit_count = 0;
-		if (TryParseLimitExpression(limit.limit_count, limit_count))
-			details.push_back("top=" + std::to_string(limit_count));
+		if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
+		{
+			if (has_limit)
+				details.push_back("top=" + std::to_string(limit_count));
+			else
+				details.push_back("limit=ALL");
+		}
 		uint64_t limit_offset = 0;
 		if (limit.limit_offset != nullptr &&
-			TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+			TryParseLimitOffsetSpec(limit.limit_offset, limit_offset) &&
 			limit_offset > 0)
 			details.push_back("offset=" + std::to_string(limit_offset));
 		if (limit.with_ties)
@@ -344,8 +373,24 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		{
 			const auto &scan = static_cast<const PhysicalTableScan &>(op);
 			details.push_back("table=" + scan.table_name);
+			if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+			{
+				const char *m = (scan.tablesample.method == yaap::TableSampleMethod::SYSTEM)
+					? "SYSTEM" : "BERNOULLI";
+				details.push_back("sample=" + std::string(m));
+			}
+			if (scan.is_partitioned)
+				details.push_back("parts=" + std::to_string(scan.partitions.size()));
 			if (!scan.filters.empty())
 				details.push_back("filters=" + std::to_string(scan.filters.size()));
+			break;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+			break;
+		case PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &scan = static_cast<const PhysicalValuesScan &>(op);
+			details.push_back("rows=" + std::to_string(scan.rows.size()));
 			break;
 		}
 		case PhysicalOperatorType::PROJECTION:
@@ -376,16 +421,24 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 		case PhysicalOperatorType::LIMIT:
 		{
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
+			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (TryParseLimitExpression(limit.limit_count, limit_count))
-				details.push_back("limit=" + std::to_string(limit_count));
+			if (TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count))
+			{
+				if (has_limit)
+					details.push_back("limit=" + std::to_string(limit_count));
+				else
+					details.push_back("limit=ALL");
+			}
 			uint64_t limit_offset = 0;
 			if (limit.limit_offset != nullptr &&
-				TryParseLimitExpression(limit.limit_offset, limit_offset) &&
+				TryParseLimitOffsetSpec(limit.limit_offset, limit_offset) &&
 				limit_offset > 0)
 				details.push_back("offset=" + std::to_string(limit_offset));
 			break;
 		}
+		case PhysicalOperatorType::EXPAND_ROWS:
+			break;
 		case PhysicalOperatorType::WINDOW:
 		{
 			const auto &window = static_cast<const PhysicalWindow &>(op);
@@ -424,6 +477,14 @@ OptimizerPlanNodeDetails(const PhysicalOperator &op)
 			const auto &cte = static_cast<const PhysicalMaterializedCTE &>(op);
 			details.push_back("cte=" + cte.cte_name);
 			details.push_back("cols=" + std::to_string(cte.output_bindings.size()));
+			break;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			const auto &rec = static_cast<const PhysicalRecursiveCTE &>(op);
+			details.push_back("cte=" + rec.cte_name);
+			details.push_back(std::string("union=") + (rec.union_all ? "ALL" : "DISTINCT"));
+			details.push_back("cols=" + std::to_string(rec.output_bindings.size()));
 			break;
 		}
 		case PhysicalOperatorType::CTE_SCAN:

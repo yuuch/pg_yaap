@@ -13,6 +13,7 @@ bool pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state);
 void pg_yaap_delete_plan(PgYaapQueryState *state);
 bool pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 							ScanDirection direction, uint64 count);
+const char *pg_yaap_get_explain_stats(PgYaapQueryState *state);
 
 #ifdef __cplusplus
 }

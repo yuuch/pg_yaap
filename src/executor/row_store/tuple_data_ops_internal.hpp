@@ -75,12 +75,81 @@ inline const yaap::core::AggregateFunction *
 ResolveGenericCallbackAggOrError(const TdcAggregateDesc &agg)
 {
 	const auto *fn = yaap::core::AggregateRegistry::Instance().ResolveByHash(agg.agg_hash);
+	const bool has_update = (fn != nullptr) &&
+		((fn->num_args == 2) ? (fn->update2 != nullptr) : (fn->update != nullptr));
 	if (unlikely(fn == nullptr || !fn->is_generic_callback ||
-				 fn->init_state == nullptr || fn->update == nullptr ||
+				 fn->init_state == nullptr || !has_update ||
 				 fn->combine == nullptr || fn->finalize == nullptr))
 		elog(ERROR, "pg_yaap: missing generic aggregate callback for hash %llu",
 			 static_cast<unsigned long long>(agg.agg_hash));
 	return fn;
+}
+
+inline bool
+ReadGenericCallbackSlotBytes(const PipelineChunk &chunk,
+                             uint16_t col_idx,
+                             uint16_t row_idx,
+                             yaap::core::PhysicalType phys,
+                             uint8_t out_buf[16])
+{
+	Assert(col_idx < kDataChunkMaxSlots);
+	if (chunk.is_null(col_idx, row_idx))
+		return true;
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case yaap::core::PhysicalType::INT8:
+		{
+			const uint8_t v = chunk.get_uint8(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::INT16:
+		{
+			const int16_t v = chunk.get_int16(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::INT32:
+		{
+			const int32_t v = chunk.get_int32(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::UINT32:
+		{
+			const uint32_t v = chunk.get_uint32(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::INT64:
+		{
+			const int64_t v = chunk.get_int64(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::INT128:
+		{
+			const NumericWideInt v = chunk.get_int128(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::FLOAT32:
+		{
+			const float v = chunk.get_float32(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		case yaap::core::PhysicalType::FLOAT64:
+		{
+			const double v = chunk.get_double(col_idx, row_idx);
+			std::memcpy(out_buf, &v, sizeof(v));
+			return false;
+		}
+		default:
+			elog(ERROR, "pg_yaap: unsupported generic aggregate input bank %u",
+				 static_cast<unsigned>(phys));
+	}
+	return true;
 }
 
 inline void
@@ -91,66 +160,9 @@ UpdateGenericCallbackFromChunkSlot(const yaap::core::AggregateFunction *fn,
                                    uint16_t row_idx,
                                    yaap::core::PhysicalType phys)
 {
-	Assert(col_idx < kDataChunkMaxSlots);
-	if (chunk.is_null(col_idx, row_idx))
-	{
-		fn->update(state, nullptr, true);
-		return;
-	}
-	switch (yaap::core::CanonicalBankType(phys))
-	{
-		case yaap::core::PhysicalType::INT8:
-		{
-			const uint8_t v = chunk.get_uint8(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::INT16:
-		{
-			const int16_t v = chunk.get_int16(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::INT32:
-		{
-			const int32_t v = chunk.get_int32(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::UINT32:
-		{
-			const uint32_t v = chunk.get_uint32(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::INT64:
-		{
-			const int64_t v = chunk.get_int64(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::INT128:
-		{
-			const NumericWideInt v = chunk.get_int128(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::FLOAT32:
-		{
-			const float v = chunk.get_float32(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		case yaap::core::PhysicalType::FLOAT64:
-		{
-			const double v = chunk.get_double(col_idx, row_idx);
-			fn->update(state, &v, false);
-			break;
-		}
-		default:
-			elog(ERROR, "pg_yaap: unsupported generic aggregate input bank %u",
-				 static_cast<unsigned>(phys));
-	}
+	alignas(16) uint8_t buf[16]{};
+	const bool is_null = ReadGenericCallbackSlotBytes(chunk, col_idx, row_idx, phys, buf);
+	fn->update(state, is_null ? nullptr : buf, is_null);
 }
 
 

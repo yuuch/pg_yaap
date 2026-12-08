@@ -210,12 +210,79 @@ BoundConstantExpression::Hash() const
 }
 
 std::unique_ptr<Expression>
+BoundSqlValueExpression::Copy() const
+{
+	return std::make_unique<BoundSqlValueExpression>(op_tag, type_tag, typmod, name, return_type);
+}
+
+bool
+BoundSqlValueExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_SQL_VALUE)
+		return false;
+	const auto &o = static_cast<const BoundSqlValueExpression &>(other);
+	return op_tag == o.op_tag &&
+		   type_tag == o.type_tag &&
+		   typmod == o.typmod &&
+		   name == o.name &&
+		   return_type.ExactEquals(o.return_type);
+}
+
+uint64_t
+BoundSqlValueExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_SQL_VALUE));
+	HashMix(h, static_cast<uint64_t>(op_tag));
+	HashMix(h, static_cast<uint64_t>(type_tag));
+	HashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(typmod)));
+	HashString(h, name);
+	HashLogicalType(h, return_type);
+	return h;
+}
+
+std::unique_ptr<Expression>
+BoundParamExpression::Copy() const
+{
+	return std::make_unique<BoundParamExpression>(
+		param_id, type_tag, typmod, collation_tag, name, return_type);
+}
+
+bool
+BoundParamExpression::Equals(const Expression &other) const
+{
+	if (other.type != ExpressionType::BOUND_PARAM)
+		return false;
+	const auto &o = static_cast<const BoundParamExpression &>(other);
+	return param_id == o.param_id &&
+		   type_tag == o.type_tag &&
+		   typmod == o.typmod &&
+		   collation_tag == o.collation_tag &&
+		   return_type.ExactEquals(o.return_type);
+}
+
+uint64_t
+BoundParamExpression::Hash() const
+{
+	uint64_t h = 14695981039346656037ULL;
+	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_PARAM));
+	HashMix(h, static_cast<uint64_t>(param_id));
+	HashMix(h, static_cast<uint64_t>(type_tag));
+	HashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(typmod)));
+	HashMix(h, static_cast<uint64_t>(collation_tag));
+	HashLogicalType(h, return_type);
+	return h;
+}
+
+std::unique_ptr<Expression>
 BoundFunctionExpression::Copy() const
 {
 	auto copy = CloneHeader();
 	copy->children.reserve(children.size());
 	for (const auto &ch : children)
 		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	if (filter_expr)
+		copy->filter_expr = filter_expr->Copy();
 	return copy;
 }
 
@@ -230,6 +297,10 @@ BoundFunctionExpression::Equals(const Expression &other) const
 		!return_type.ExactEquals(o.return_type) ||
 		!BoundFunctionsEqual(bound_fn, o.bound_fn) ||
 		children.size() != o.children.size())
+		return false;
+	if ((filter_expr == nullptr) != (o.filter_expr == nullptr))
+		return false;
+	if (filter_expr && !filter_expr->Equals(*o.filter_expr))
 		return false;
 	for (size_t i = 0; i < children.size(); ++i)
 	{
@@ -253,6 +324,7 @@ BoundFunctionExpression::Hash() const
 	HashMix(h, static_cast<uint64_t>(children.size()));
 	for (const auto &ch : children)
 		HashMix(h, ch ? ch->Hash() : 0ULL);
+	HashMix(h, filter_expr ? filter_expr->Hash() : 0ULL);
 	return h;
 }
 
@@ -263,6 +335,18 @@ BoundAggregateExpression::Copy() const
 	copy->children.reserve(children.size());
 	for (const auto &ch : children)
 		copy->children.push_back(ch ? ch->Copy() : nullptr);
+	if (filter_expr)
+		copy->filter_expr = filter_expr->Copy();
+	copy->order_by.reserve(order_by.size());
+	for (const auto &ok : order_by)
+		copy->order_by.push_back(AggregateOrderKey{
+			ok.expr ? ok.expr->Copy() : nullptr,
+			ok.ascending,
+			ok.nulls_first,
+			ok.collation_tag});
+	copy->direct_args.reserve(direct_args.size());
+	for (const auto &da : direct_args)
+		copy->direct_args.push_back(da ? da->Copy() : nullptr);
 	return copy;
 }
 
@@ -275,14 +359,39 @@ BoundAggregateExpression::Equals(const Expression &other) const
 	if (function_name != o.function_name ||
 		!bound_agg.Equals(o.bound_agg) ||
 		is_distinct != o.is_distinct ||
+		is_ordered_set != o.is_ordered_set ||
+		distinct_keep_nulls != o.distinct_keep_nulls ||
 		!return_type.ExactEquals(o.return_type) ||
-		children.size() != o.children.size())
+		children.size() != o.children.size() ||
+		order_by.size() != o.order_by.size() ||
+		direct_args.size() != o.direct_args.size())
+		return false;
+	if ((filter_expr == nullptr) != (o.filter_expr == nullptr))
+		return false;
+	if (filter_expr && !filter_expr->Equals(*o.filter_expr))
 		return false;
 	for (size_t i = 0; i < children.size(); ++i)
 	{
 		if ((children[i] == nullptr) != (o.children[i] == nullptr))
 			return false;
 		if (children[i] && !children[i]->Equals(*o.children[i]))
+			return false;
+	}
+	for (size_t i = 0; i < order_by.size(); ++i)
+	{
+		if (order_by[i].ascending != o.order_by[i].ascending ||
+			order_by[i].nulls_first != o.order_by[i].nulls_first ||
+			order_by[i].collation_tag != o.order_by[i].collation_tag ||
+			(order_by[i].expr == nullptr) != (o.order_by[i].expr == nullptr))
+			return false;
+		if (order_by[i].expr && !order_by[i].expr->Equals(*o.order_by[i].expr))
+			return false;
+	}
+	for (size_t i = 0; i < direct_args.size(); ++i)
+	{
+		if ((direct_args[i] == nullptr) != (o.direct_args[i] == nullptr))
+			return false;
+		if (direct_args[i] && !direct_args[i]->Equals(*o.direct_args[i]))
 			return false;
 	}
 	return true;
@@ -296,10 +405,23 @@ BoundAggregateExpression::Hash() const
 	HashString(h, function_name);
 	HashMix(h, bound_agg.Hash());
 	HashMix(h, static_cast<uint64_t>(is_distinct ? 1 : 0));
+	HashMix(h, static_cast<uint64_t>(is_ordered_set ? 1 : 0));
+	HashMix(h, static_cast<uint64_t>(distinct_keep_nulls ? 1 : 0));
 	HashLogicalType(h, return_type);
 	HashMix(h, static_cast<uint64_t>(children.size()));
 	for (const auto &ch : children)
 		HashMix(h, ch ? ch->Hash() : 0ULL);
+	HashMix(h, filter_expr ? filter_expr->Hash() : 0ULL);
+	HashMix(h, static_cast<uint64_t>(order_by.size()));
+	for (const auto &ok : order_by)
+	{
+		HashMix(h, ok.expr ? ok.expr->Hash() : 0ULL);
+		HashMix(h, static_cast<uint64_t>((ok.ascending ? 1 : 0) | (ok.nulls_first ? 2 : 0)));
+		HashMix(h, static_cast<uint64_t>(ok.collation_tag));
+	}
+	HashMix(h, static_cast<uint64_t>(direct_args.size()));
+	for (const auto &da : direct_args)
+		HashMix(h, da ? da->Hash() : 0ULL);
 	return h;
 }
 
@@ -611,6 +733,14 @@ TryResolveComparisonBinding(const std::string &op_symbol,
 				  : ((eff_caps & core::kCapByteOrderable) == 0))
 			return false;
 		kid = eq_ne ? core::NativeKernelId::kCmpStrEqNe : core::NativeKernelId::kCmpStrOrder;
+	}
+	else if (common.id == core::LogicalTypeId::INTERVAL)
+	{
+		kid = core::NativeKernelId::kCmpInterval;
+	}
+	else if (common.id == core::LogicalTypeId::TIMETZ)
+	{
+		kid = core::NativeKernelId::kCmpTimetz;
 	}
 	else if (common.id == core::LogicalTypeId::UUID ||
 			 common.id == core::LogicalTypeId::VARBINARY ||

@@ -10,10 +10,13 @@ extern "C" {
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
+#include "core/vector/data_chunk.hpp"
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <set>
 #include <string>
 #include <utility>
@@ -26,8 +29,6 @@ using yaap::core::PhysicalType;
 using yaap::core::TypeRegistry;
 
 namespace {
-
-constexpr size_t kMaxDistinctAggsPerGroupBy = 8;
 
 inline CapabilityValidationResult
 Reject(std::string msg)
@@ -220,265 +221,94 @@ TryParseLimitValue(const yaap::Expression *expr, uint64_t &out)
 }
 
 bool
-ResolveSourceColumnBinding(const yaap::PhysicalOperator *op,
-						   yaap::ColumnBinding binding,
-						   yaap::ColumnBinding &out_binding)
+IsNullLimitConstant(const yaap::Expression *expr)
 {
-	while (op != nullptr)
-	{
-		if (op->type == yaap::PhysicalOperatorType::PROJECTION)
-		{
-			const auto *proj = static_cast<const yaap::PhysicalProjection *>(op);
-			if (binding.table_index.index == proj->table_index.index &&
-				binding.column_index.index < proj->select_list.size())
-			{
-				const auto *sel = proj->select_list[binding.column_index.index];
-				if (sel != nullptr && sel->type == yaap::ExpressionType::BOUND_COLUMN_REF)
-				{
-					binding = static_cast<const yaap::BoundColumnRefExpression *>(sel)->binding;
-					op = proj->children.empty() ? nullptr : proj->children[0].get();
-					continue;
-				}
-				return false;
-			}
-			op = proj->children.empty() ? nullptr : proj->children[0].get();
-			continue;
-		}
-		if (op->type == yaap::PhysicalOperatorType::FILTER ||
-			op->type == yaap::PhysicalOperatorType::ORDER_BY ||
-			op->type == yaap::PhysicalOperatorType::LIMIT)
-		{
-			op = op->children.empty() ? nullptr : op->children[0].get();
-			continue;
-		}
-		out_binding = binding;
+	if (expr == nullptr)
 		return true;
-	}
-	out_binding = binding;
-	return true;
-}
-
-const yaap::BoundColumnRefExpression *
-ExtractColumnRefAllowWideningCast(const yaap::Expression *expr)
-{
-	while (expr != nullptr && expr->type == yaap::ExpressionType::BOUND_CAST)
+	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+		return static_cast<const yaap::BoundConstantExpression &>(*expr).IsNull();
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
 	{
-		const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
-		const auto &src = cast->child ? cast->child->return_type : LogicalType::Invalid();
-		const auto &dst = cast->return_type;
-		const bool safe_injective =
-			src.IsValid() && dst.IsValid() &&
-			((src.id == dst.id) ||
-			 (src.IsSignedIntegral() && dst.IsSignedIntegral() &&
-			  yaap::core::PhysicalTypeByteWidth(dst.physical_type) >=
-			  yaap::core::PhysicalTypeByteWidth(src.physical_type)) ||
-			 (src.id == LogicalTypeId::UINTEGER && dst.IsSignedIntegral() &&
-			  yaap::core::PhysicalTypeByteWidth(dst.physical_type) > 4) ||
-			 (src.IsStringLike() && dst.IsStringLike() &&
-			  src.id != LogicalTypeId::BPCHAR && dst.id != LogicalTypeId::BPCHAR));
-		if (!safe_injective)
-			return nullptr;
-		expr = cast->child.get();
+		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+		if (cast.child != nullptr &&
+			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			return IsNullLimitConstant(cast.child.get());
+		return false;
 	}
-	if (expr != nullptr && expr->type == yaap::ExpressionType::BOUND_COLUMN_REF)
-		return static_cast<const yaap::BoundColumnRefExpression *>(expr);
-	return nullptr;
-}
-
-bool
-TableScanHasUniqueIndexCoveringCols(unsigned int relid,
-									const yaap::PhysicalTableScan &scan,
-									const std::set<size_t> &equated_col_indices)
-{
-	if (relid == InvalidOid || equated_col_indices.empty())
-		return false;
-
-	/* Convert ProjectionIndex (0-based descriptor attidx, excluding dropped columns) to 1-based attnum. */
-	std::set<AttrNumber> equated_attnums;
-	for (size_t col_idx : equated_col_indices)
-		equated_attnums.insert(static_cast<AttrNumber>(col_idx + 1));
-
-	Relation rel = relation_open(relid, AccessShareLock);
-	if (rel == nullptr)
-		return false;
-	List *idx_list = RelationGetIndexList(rel);
-	bool found_unique = false;
-	ListCell *lc;
-	foreach (lc, idx_list)
+	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
 	{
-		Oid idx_oid = lfirst_oid(lc);
-		HeapTuple idx_tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idx_oid));
-		if (!HeapTupleIsValid(idx_tup))
-			continue;
-		Form_pg_index idx = (Form_pg_index) GETSTRUCT(idx_tup);
-		const bool eligible =
-			idx->indisunique &&
-			idx->indisvalid &&
-			idx->indisready &&
-			idx->indimmediate &&
-			idx->indnkeyatts > 0 &&
-			heap_attisnull(idx_tup, Anum_pg_index_indexprs, NULL) &&
-			heap_attisnull(idx_tup, Anum_pg_index_indpred, NULL);
-		bool covers_all_keys = eligible;
-		if (covers_all_keys)
-		{
-			for (int k = 0; k < idx->indnkeyatts; ++k)
-			{
-				const AttrNumber attno = idx->indkey.values[k];
-				if (attno <= 0 || equated_attnums.find(attno) == equated_attnums.end())
-				{
-					covers_all_keys = false;
-					break;
-				}
-			}
-		}
-		ReleaseSysCache(idx_tup);
-		if (covers_all_keys)
-		{
-			found_unique = true;
-			break;
-		}
-	}
-	list_free(idx_list);
-	relation_close(rel, AccessShareLock);
-	(void) scan;
-	return found_unique;
-}
-
-bool
-SubtreeAtMostOneRow(const yaap::PhysicalOperator *op,
-					const std::set<std::pair<size_t, size_t>> &equated_bindings)
-{
-	while (op != nullptr)
-	{
-		if (op->type == yaap::PhysicalOperatorType::PROJECTION ||
-			op->type == yaap::PhysicalOperatorType::FILTER ||
-			op->type == yaap::PhysicalOperatorType::ORDER_BY)
-		{
-			op = op->children.empty() ? nullptr : op->children[0].get();
-			continue;
-		}
-		if (op->type == yaap::PhysicalOperatorType::MATERIALIZED_CTE)
-		{
-			op = op->children.size() == 2 ? op->children[1].get() : nullptr;
-			continue;
-		}
-		if (op->type == yaap::PhysicalOperatorType::LIMIT)
-		{
-			const auto *lim = static_cast<const yaap::PhysicalLimit *>(op);
-			int64_t cnt = -1;
-			if (TryGetNonNegativeIntConstant(lim->limit_count, cnt) && cnt <= 1)
-				return true;
-			op = op->children.empty() ? nullptr : op->children[0].get();
-			continue;
-		}
-		if (op->type == yaap::PhysicalOperatorType::HASH_GROUP_BY)
-		{
-			const auto *agg = static_cast<const yaap::PhysicalHashAggregate *>(op);
-			if (agg->groups.empty())
-				return true;
-			for (size_t g = 0; g < agg->groups.size(); ++g)
-			{
-				const bool direct_group =
-					equated_bindings.count({agg->group_index.index, g}) > 0;
-				bool underlying_col = false;
-				if (!direct_group && agg->groups[g] != nullptr)
-				{
-					if (const auto *gr = ExtractColumnRefAllowWideningCast(agg->groups[g]))
-						underlying_col = equated_bindings.count(
-							{gr->binding.table_index.index, gr->binding.column_index.index}) > 0;
-				}
-				if (!direct_group && !underlying_col)
-					return false;
-			}
-			return true;
-		}
-		if (op->type == yaap::PhysicalOperatorType::TABLE_SCAN)
-		{
-			const auto *scan = static_cast<const yaap::PhysicalTableScan *>(op);
-			std::set<size_t> scan_equated_cols;
-			for (const auto &b : equated_bindings)
-			{
-				if (b.first == scan->table_index.index)
-					scan_equated_cols.insert(b.second);
-			}
-			return TableScanHasUniqueIndexCoveringCols(scan->relid, *scan, scan_equated_cols);
-		}
-		if (op->type == yaap::PhysicalOperatorType::CROSS_PRODUCT)
-		{
-			return op->children.size() == 2 &&
-				   SubtreeAtMostOneRow(op->children[0].get(), equated_bindings) &&
-				   SubtreeAtMostOneRow(op->children[1].get(), equated_bindings);
-		}
-		if (op->type == yaap::PhysicalOperatorType::HASH_JOIN)
-		{
-			const auto *ij = static_cast<const yaap::PhysicalHashJoin *>(op);
-			if (ij->join_type != yaap::JOIN_INNER ||
-				ij->children.size() != 2 || !ij->children[0] || !ij->children[1])
-				return false;
-			std::set<size_t> ltables;
-			std::set<size_t> rtables;
-			CollectOutputTableIndexes(ij->children[0].get(), ltables);
-			CollectOutputTableIndexes(ij->children[1].get(), rtables);
-
-			std::set<std::pair<size_t, size_t>> eq_with_left = equated_bindings;
-			std::set<std::pair<size_t, size_t>> eq_with_right = equated_bindings;
-			auto add_resolved_pair = [&](const yaap::Expression *side_expr,
-										 std::set<std::pair<size_t, size_t>> &target_set,
-										 const yaap::PhysicalOperator *subtree) {
-				if (const auto *cr = ExtractColumnRefAllowWideningCast(side_expr))
-				{
-					yaap::ColumnBinding resolved;
-					if (ResolveSourceColumnBinding(subtree, cr->binding, resolved))
-						target_set.emplace(resolved.table_index.index, resolved.column_index.index);
-				}
-			};
-			for (const yaap::Expression *cond : ij->conditions)
-			{
-				const yaap::Expression *rside = nullptr;
-				if (ConditionSeparatesSides(cond, ltables, rtables, &rside))
-				{
-					const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*cond);
-					const yaap::Expression *lside = (fn.children[1].get() == rside)
-						? fn.children[0].get() : fn.children[1].get();
-					add_resolved_pair(lside, eq_with_left, ij->children[0].get());
-					add_resolved_pair(rside, eq_with_right, ij->children[1].get());
-				}
-			}
-			const bool left_alone_unique = SubtreeAtMostOneRow(ij->children[0].get(), equated_bindings);
-			const bool right_alone_unique = SubtreeAtMostOneRow(ij->children[1].get(), equated_bindings);
-			if (left_alone_unique && right_alone_unique)
-				return true;
-			if (left_alone_unique && SubtreeAtMostOneRow(ij->children[1].get(), eq_with_right))
-				return true;
-			if (right_alone_unique && SubtreeAtMostOneRow(ij->children[0].get(), eq_with_left))
-				return true;
-			return false;
-		}
-		return false;
+		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunctionName(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return IsNullLimitConstant(func.children[0].get());
 	}
 	return false;
 }
 
 bool
-IsSingleJoinBuildUnique(const yaap::PhysicalHashJoin &j,
-						const std::set<size_t> &left_tables,
-						const std::set<size_t> &right_tables)
+IsLimitRuntimeParam(const yaap::Expression *expr)
 {
-	std::set<std::pair<size_t, size_t>> equated_rhs_bindings;
-	for (const yaap::Expression *cond : j.conditions)
+	if (expr == nullptr)
+		return false;
+	if (expr->type == yaap::ExpressionType::BOUND_PARAM)
+		return expr->return_type.IsNumericOrInt() || expr->return_type.IsFloatingPoint();
+	if (expr->type == yaap::ExpressionType::BOUND_CAST)
 	{
-		const yaap::Expression *rside = nullptr;
-		if (!ConditionSeparatesSides(cond, left_tables, right_tables, &rside) || rside == nullptr)
-			continue;
-		if (const auto *cr = ExtractColumnRefAllowWideningCast(rside))
-		{
-			yaap::ColumnBinding resolved;
-			if (ResolveSourceColumnBinding(j.children[1].get(), cr->binding, resolved))
-				equated_rhs_bindings.emplace(resolved.table_index.index, resolved.column_index.index);
-		}
+		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+		if (cast.child != nullptr &&
+			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			return IsLimitRuntimeParam(cast.child.get());
+		return false;
 	}
-	return SubtreeAtMostOneRow(j.children[1].get(), equated_rhs_bindings);
+	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+		if (func.children.size() == 1 &&
+			(IsLimitCoercionFunctionName(func.function_name) ||
+			 (func.function_name == "cast" &&
+			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			return IsLimitRuntimeParam(func.children[0].get());
+	}
+	return false;
+}
+
+bool
+TryParseLimitCountSpec(const yaap::Expression *expr, bool &out_has_limit, uint64_t &out)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out_has_limit = false;
+		out = 0;
+		return true;
+	}
+	if (IsLimitRuntimeParam(expr))
+	{
+		out_has_limit = true;
+		out = 0;
+		return true;
+	}
+	if (!TryParseLimitValue(expr, out))
+		return false;
+	out_has_limit = true;
+	return true;
+}
+
+bool
+TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
+{
+	if (IsNullLimitConstant(expr))
+	{
+		out = 0;
+		return true;
+	}
+	if (IsLimitRuntimeParam(expr))
+	{
+		out = 0;
+		return true;
+	}
+	return TryParseLimitValue(expr, out);
 }
 
 CapabilityValidationResult
@@ -497,9 +327,20 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		case yaap::ExpressionType::BOUND_COLUMN_REF:
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		case yaap::ExpressionType::BOUND_PARAM:
+		{
+			if (!expr->return_type.IsPassThroughSafe())
+				return Reject("unsupported runtime parameter or SQLValueFunction return type");
+			return {true, ""};
+		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			if (fn.winref != 0)
+				return Reject("unresolved window function expression: " + fn.function_name);
+			if (fn.function_name.rfind("__deferred_", 0) == 0)
+				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
 				return Reject("unbound scalar function: " + fn.function_name);
 			for (const auto &ch : fn.children)
@@ -520,6 +361,26 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 			for (const auto &ch : agg.children)
 			{
 				auto r = ValidateExpression(ch.get(), false);
+				if (!r.supported)
+					return r;
+			}
+			if (agg.filter_expr)
+			{
+				auto r = ValidateExpression(agg.filter_expr.get(), false);
+				if (!r.supported)
+					return r;
+				if (agg.filter_expr->return_type.id != LogicalTypeId::BOOLEAN)
+					return Reject("aggregate FILTER expression must be boolean");
+			}
+			for (const auto &ok : agg.order_by)
+			{
+				auto r = ValidateExpression(ok.expr.get(), false);
+				if (!r.supported)
+					return r;
+			}
+			for (const auto &da : agg.direct_args)
+			{
+				auto r = ValidateExpression(da.get(), false);
 				if (!r.supported)
 					return r;
 			}
@@ -574,7 +435,7 @@ inline bool
 IsHashJoinKeySupportedType(const LogicalType &t) noexcept
 {
 	return t.IsValid() &&
-		   (t.SupportsByteHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint());
+		   (t.SupportsHashEq() || t.IsNumericOrInt() || t.IsFloatingPoint());
 }
 
 inline bool
@@ -582,7 +443,7 @@ IsOrderableOutputType(const LogicalType &t) noexcept
 {
 	if (!t.IsValid())
 		return false;
-	if (t.SupportsByteOrder())
+	if (t.SupportsOrder())
 		return true;
 	/* Non-C deterministic locale strings sort via PG varstr_cmp / tuplesort */
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
@@ -602,33 +463,15 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 	if (!t.IsValid())
 		return false;
 	if (t.id == LogicalTypeId::VARCHAR || t.id == LogicalTypeId::BPCHAR)
-	{
-		/*
-		 * Executor MIN_STRING/MAX_STRING compares via
-		 * PgEdgeCodec::CompareTextDefaultCollation (varstr_cmp with the default
-		 * collation), which is the column's order only when the column uses the
-		 * default collation.  A column with an explicit C collation (C, POSIX,
-		 * pg_c_utf8) sorts by bytes: the same order only inside a database whose
-		 * default collation sorts by bytes too.  Elsewhere it has to stay on
-		 * PostgreSQL, otherwise min()/max() answered with the default locale's
-		 * order (in an en_US.UTF-8 database min('ab', 'AbC', 'Za') came back as
-		 * 'Za').
-		 */
-		const bool default_collation =
-			(t.collation_tag == 0 ||
-			 t.collation_tag == static_cast<uint32_t>(PgEdgeCodec::PgDefaultCollationOid()));
-		if (!t.SupportsByteHashEq())
-			return false;
-		if (default_collation)
-			return true;
-		return t.SupportsByteOrder() &&
-			   pg_yaap_compat_collation_is_c(static_cast<Oid>(PgEdgeCodec::PgDefaultCollationOid()));
-	}
+		return t.SupportsByteHashEq();
 	return t.IsIntegral() ||
+		   t.IsFloatingPoint() ||
 		   t.id == LogicalTypeId::UINTEGER ||
 		   t.id == LogicalTypeId::DECIMAL ||
 		   t.id == LogicalTypeId::DATE ||
 		   t.id == LogicalTypeId::TIME ||
+		   t.id == LogicalTypeId::TIMETZ ||
+		   t.id == LogicalTypeId::INTERVAL ||
 		   t.id == LogicalTypeId::TIMESTAMP ||
 		   t.id == LogicalTypeId::TIMESTAMPTZ;
 }
@@ -707,7 +550,7 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 		for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
 		{
 			Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
-			if (attr->attisdropped)
+			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 				continue;
 			++non_dropped;
 			if (static_cast<size_t>(attidx) >= scan.column_types.size())
@@ -732,11 +575,16 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 	{
 		for (const yaap::ProjectionIndex &proj : scan.projected_columns)
 		{
-			if (proj.index >= static_cast<size_t>(tupdesc->natts) ||
-				TupleDescAttr(tupdesc, static_cast<int>(proj.index))->attisdropped)
+			if (proj.index >= static_cast<size_t>(tupdesc->natts))
 			{
 				relation_close(rel, AccessShareLock);
-				return Reject("table scan projected column index invalid or dropped");
+				return Reject("table scan projected column index out of range");
+			}
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, static_cast<int>(proj.index));
+			if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("table scan projected column index dropped or virtual generated");
 			}
 			if (proj.index >= scan.column_types.size())
 			{
@@ -749,6 +597,60 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 				relation_close(rel, AccessShareLock);
 				return Reject("table scan projects unsupported column type");
 			}
+		}
+	}
+	if (scan.is_partitioned)
+	{
+		for (const auto &leaf : scan.partitions)
+		{
+			if (leaf.relid == 0)
+			{
+				relation_close(rel, AccessShareLock);
+				return Reject("partitioned scan leaf relid is invalid");
+			}
+			if (scan.projected_columns.empty())
+			{
+				for (int attidx = 0; attidx < tupdesc->natts; ++attidx)
+				{
+					Form_pg_attribute attr = TupleDescAttr(tupdesc, attidx);
+					if (attr->attisdropped || attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+						continue;
+					if (static_cast<size_t>(attidx) >= leaf.parent_to_leaf_attno.size() ||
+						leaf.parent_to_leaf_attno[attidx] <= 0)
+					{
+						relation_close(rel, AccessShareLock);
+						return Reject("partition leaf missing parent column attno mapping");
+					}
+				}
+			}
+			else
+			{
+				for (const yaap::ProjectionIndex &proj : scan.projected_columns)
+				{
+					if (proj.index >= leaf.parent_to_leaf_attno.size() ||
+						leaf.parent_to_leaf_attno[proj.index] <= 0)
+					{
+						relation_close(rel, AccessShareLock);
+						return Reject("partition leaf missing projected column attno mapping");
+					}
+				}
+			}
+		}
+	}
+	if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+	{
+		if (scan.tablesample.method != yaap::TableSampleMethod::SYSTEM &&
+			scan.tablesample.method != yaap::TableSampleMethod::BERNOULLI)
+		{
+			relation_close(rel, AccessShareLock);
+			return Reject("unsupported TABLESAMPLE method");
+		}
+		if (std::isnan(scan.tablesample.sample_percent) ||
+			scan.tablesample.sample_percent < 0.0 ||
+			scan.tablesample.sample_percent > 100.0)
+		{
+			relation_close(rel, AccessShareLock);
+			return Reject("TABLESAMPLE percentage out of range");
 		}
 	}
 	relation_close(rel, AccessShareLock);
@@ -766,19 +668,32 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 }
 
 CapabilityValidationResult
-ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
+ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry &reg)
 {
+	auto resolve_pg_oid = [&](const LogicalType &lt) -> Oid {
+		if (lt.ext_handle != yaap::core::kInvalidTypeHandle && !lt.IsNested())
+		{
+			if (const auto *ext = reg.Find(lt.ext_handle))
+			{
+				if (ext->host_type_tag != 0)
+					return static_cast<Oid>(ext->host_type_tag);
+			}
+		}
+		return PgEdgeCodec::PgTypeOidForLogicalType(lt);
+	};
+
 	for (const yaap::Expression *g : agg.groups)
 	{
 		auto r = ValidateExpression(g);
 		if (!r.supported)
 			return r;
-		if (!g->return_type.SupportsByteHashEq())
+		if (!g->return_type.SupportsHashEq())
 			return Reject("GROUP BY key type lacks deterministic hash equality: " +
 						  g->return_type.ToString());
 	}
 
-	size_t distinct_count = 0;
+	size_t total_order_keys = 0;
+	size_t total_distinct_cols = 0;
 	for (const yaap::Expression *e : agg.expressions)
 	{
 		auto r = ValidateExpression(e, /*allow_root_aggregate=*/true);
@@ -787,19 +702,52 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		if (e->type != yaap::ExpressionType::BOUND_AGGREGATE)
 			return Reject("aggregate node contains non-aggregate expression");
 		const auto &ba = static_cast<const yaap::BoundAggregateExpression &>(*e);
+		if (ba.is_distinct && ba.is_ordered_set)
+			return Reject("ordered-set aggregate cannot use DISTINCT: " + ba.function_name);
+		if (!ba.is_ordered_set && !ba.direct_args.empty())
+			return Reject("non-ordered-set aggregate has direct arguments: " + ba.function_name);
+
 		if (ba.is_distinct)
 		{
-			if (!ba.bound_agg.IsCount() || ba.children.size() != 1)
-				return Reject("unsupported DISTINCT aggregate: " + ba.function_name);
-			if (!ba.children[0]->return_type.SupportsByteHashEq())
-				return Reject("COUNT(DISTINCT) input lacks deterministic hash equality");
-			if (++distinct_count > kMaxDistinctAggsPerGroupBy)
-				return Reject("too many COUNT(DISTINCT) aggregates in one GROUP BY");
-			continue;
+			if (ba.children.empty())
+				return Reject("DISTINCT aggregate has no arguments: " + ba.function_name);
+			if (ba.bound_agg.IsCountStar())
+				return Reject("COUNT(*) cannot use DISTINCT");
+			if (agg.groups.size() + ba.children.size() > 192)
+				return Reject("DISTINCT aggregate key columns exceed TDC column limit");
+			total_distinct_cols += ba.children.size();
+			if (total_distinct_cols > 64)
+				return Reject("too many DISTINCT aggregate input columns in one GROUP BY");
+			for (const auto &ch : ba.children)
+			{
+				if (!ch || !ch->return_type.SupportsHashEq())
+					return Reject("DISTINCT aggregate input lacks deterministic hash equality");
+			}
 		}
+
+		if (!ba.order_by.empty())
+		{
+			const bool order_supported =
+				ba.bound_agg.IsStringAgg() ||
+				ba.bound_agg.IsArrayAgg() ||
+				ba.bound_agg.IsPercentileCont() ||
+				ba.bound_agg.IsPercentileDisc() ||
+				ba.bound_agg.IsMode();
+			if (!order_supported)
+				return Reject("aggregate ORDER BY not supported on: " + ba.function_name);
+			total_order_keys += ba.order_by.size();
+			if (total_order_keys > 64)
+				return Reject("too many aggregate ORDER BY keys in one GROUP BY");
+			for (const auto &ok : ba.order_by)
+			{
+				if (!ok.expr || !IsOrderableOutputType(ok.expr->return_type))
+					return Reject("aggregate ORDER BY key is not orderable in engine");
+			}
+		}
+
 		if (ba.bound_agg.is_generic_callback)
 		{
-			if (ba.children.size() != 1 ||
+			if (ba.children.size() != ba.bound_agg.num_args ||
 				yaap::core::AggregateRegistry::Instance().ResolveByHash(ba.bound_agg.agg_hash) == nullptr)
 				return Reject("unsupported generic aggregate: " + ba.function_name);
 			continue;
@@ -810,11 +758,28 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		}
 		if (ba.bound_agg.IsCount())
 		{
-			if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
+			if (ba.is_distinct && ba.distinct_keep_nulls)
+			{
+				if (ba.children.empty())
+					return Reject("unsupported COUNT(DISTINCT ROW) with zero fields");
+				for (const auto &ch : ba.children)
+				{
+					if (!ch || !ch->return_type.IsPassThroughSafe())
+						return Reject("unsupported COUNT(DISTINCT ROW) input type");
+				}
+			}
+			else if (ba.children.size() != 1 || !ba.children[0]->return_type.IsPassThroughSafe())
+			{
 				return Reject("unsupported COUNT input type");
+			}
 			continue;
 		}
-		if (ba.bound_agg.IsSum() || ba.bound_agg.IsAvg() || ba.bound_agg.IsStddevSamp())
+		if (ba.bound_agg.IsSum() ||
+			ba.bound_agg.IsAvg() ||
+			ba.bound_agg.IsStddevSamp() ||
+			ba.bound_agg.IsStddevPop() ||
+			ba.bound_agg.IsVarSamp() ||
+			ba.bound_agg.IsVarPop())
 		{
 			if (ba.children.size() != 1 || !IsIntOrDecimalAggInput(ba.children[0]->return_type))
 				return Reject("aggregate '" + ba.function_name +
@@ -825,11 +790,74 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 		}
 		if (ba.bound_agg.IsMin() || ba.bound_agg.IsMax())
 		{
-			if (ba.children.size() != 1 || !IsMinMaxSupportedType(ba.children[0]->return_type))
+			if (ba.children.size() != 1 ||
+				!IsMinMaxSupportedType(ba.children[0]->return_type) ||
+				!IsMinMaxSupportedType(ba.return_type))
 				return Reject("aggregate '" + ba.function_name +
 							  "' unsupported on type " +
 							  (ba.children.empty() ? std::string("none")
 												   : ba.children[0]->return_type.ToString()));
+			continue;
+		}
+		if (ba.bound_agg.IsStringAgg())
+		{
+			if (ba.children.size() != 2 || !ba.children[0] || !ba.children[1])
+				return Reject("STRING_AGG requires 2 arguments");
+			const auto id0 = ba.children[0]->return_type.id;
+			const auto id1 = ba.children[1]->return_type.id;
+			const auto idr = ba.return_type.id;
+			const bool ok_str = (id0 == LogicalTypeId::VARCHAR && id1 == LogicalTypeId::VARCHAR && idr == LogicalTypeId::VARCHAR) ||
+								(id0 == LogicalTypeId::VARBINARY && id1 == LogicalTypeId::VARBINARY && idr == LogicalTypeId::VARBINARY);
+			if (!ok_str)
+				return Reject("STRING_AGG unsupported on types " +
+							  ba.children[0]->return_type.ToString() + ", " +
+							  ba.children[1]->return_type.ToString());
+			continue;
+		}
+		if (ba.bound_agg.IsArrayAgg())
+		{
+			if (ba.children.size() != 1 || !ba.children[0] || !ba.children[0]->return_type.IsPassThroughSafe())
+				return Reject("unsupported ARRAY_AGG input type");
+			const LogicalType &elem_lt = ba.children[0]->return_type;
+			const Oid in_oid = resolve_pg_oid(elem_lt);
+			if (elem_lt.physical_type == yaap::core::PhysicalType::VAR_BYTES &&
+				OidIsValid(in_oid) &&
+				OidIsValid(PgEdgeCodec::PgElementOidForArrayOid(in_oid)))
+				return Reject("nested ARRAY_AGG (2D array) is not supported");
+			const Oid ret_oid = resolve_pg_oid(ba.return_type);
+			if (!OidIsValid(ret_oid) || !OidIsValid(PgEdgeCodec::PgElementOidForArrayOid(ret_oid)))
+				return Reject("unsupported ARRAY_AGG return array type");
+			continue;
+		}
+		if (ba.bound_agg.IsPercentileCont())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || ba.direct_args.size() != 1 ||
+				!ba.children[0] || !ba.direct_args[0] ||
+				ba.direct_args[0]->return_type.id != LogicalTypeId::DOUBLE)
+				return Reject("unsupported PERCENTILE_CONT signature");
+			const auto tid = ba.children[0]->return_type.id;
+			if ((tid != LogicalTypeId::DOUBLE && tid != LogicalTypeId::INTERVAL) ||
+				ba.return_type.id != tid)
+				return Reject("PERCENTILE_CONT unsupported on type " + ba.children[0]->return_type.ToString());
+			continue;
+		}
+		if (ba.bound_agg.IsPercentileDisc())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || ba.direct_args.size() != 1 ||
+				!ba.children[0] || !ba.direct_args[0] ||
+				ba.direct_args[0]->return_type.id != LogicalTypeId::DOUBLE ||
+				!IsOrderableOutputType(ba.children[0]->return_type))
+				return Reject("unsupported PERCENTILE_DISC signature");
+			continue;
+		}
+		if (ba.bound_agg.IsMode())
+		{
+			if (!ba.is_ordered_set || ba.children.size() != 1 ||
+				ba.order_by.size() != 1 || !ba.direct_args.empty() ||
+				!ba.children[0] || !IsOrderableOutputType(ba.children[0]->return_type))
+				return Reject("unsupported MODE signature");
 			continue;
 		}
 		return Reject("unsupported aggregate kind: " + ba.function_name);
@@ -838,7 +866,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg)
 }
 
 CapabilityValidationResult
-ValidateNode(const yaap::PhysicalOperator &op)
+ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 {
 	switch (op.type)
 	{
@@ -880,7 +908,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			{
 				auto r = ValidateExpression(e);
 				if (!r.supported) return r;
-				if (!e->return_type.SupportsByteHashEq())
+				if (!e->return_type.SupportsHashEq())
 					return Reject("DISTINCT expression lacks deterministic hash equality: " +
 								  e->return_type.ToString());
 			}
@@ -921,8 +949,15 @@ ValidateNode(const yaap::PhysicalOperator &op)
 
 			if (j.join_type == yaap::JOIN_MARK)
 			{
-				if (j.conditions.size() != 1 || !has_equi_key)
-					return Reject("MARK hash join requires exactly one equality key and no residuals");
+				if (j.null_aware_mark)
+				{
+					if (j.conditions.size() != 1 || !has_equi_key)
+						return Reject("null-aware MARK hash join requires exactly one equality key and no residuals");
+				}
+				else if (!has_equi_key)
+				{
+					return Reject("MARK hash join requires at least one equi-join key");
+				}
 			}
 			else if (j.join_type == yaap::JOIN_LEFT ||
 					 j.join_type == yaap::JOIN_RIGHT ||
@@ -931,11 +966,6 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				if (!has_equi_key)
 					return Reject("outer hash join requires at least one equi-join key");
 			}
-			else if (j.join_type == yaap::JOIN_SINGLE)
-			{
-				if (!IsSingleJoinBuildUnique(j, left_tables, right_tables))
-					return Reject("scalar subquery join without guaranteed single-row build cardinality is not supported");
-			}
 			break;
 		}
 
@@ -943,7 +973,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 		{
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("HASH_GROUP_BY requires one non-null child");
-			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op));
+			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op), reg);
 			if (!r.supported) return r;
 			break;
 		}
@@ -975,7 +1005,7 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			{
 				auto r = ValidateExpression(p);
 				if (!r.supported) return r;
-				if (!p->return_type.SupportsByteHashEq())
+				if (!p->return_type.SupportsHashEq())
 					return Reject("WINDOW partition key lacks deterministic hash equality");
 			}
 			for (const yaap::Expression *o : w.orders)
@@ -1010,31 +1040,121 @@ ValidateNode(const yaap::PhysicalOperator &op)
 						const auto &a0 = we.args[0]->return_type;
 						const auto &a2 = we.args[2]->return_type;
 						if (a0.id != a2.id ||
-							a0.physical_type != a2.physical_type ||
+							a0.StoragePhysicalType() != a2.StoragePhysicalType() ||
 							(a0.id == LogicalTypeId::DECIMAL && a0.scale != a2.scale))
 							return Reject("LAG/LEAD default expression type/scale must match value expression");
 					}
 				}
+				if ((we.kind == yaap::WindowFunctionKind::FIRST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::LAST_VALUE) &&
+					(we.args.size() != 1 || we.args[0] == nullptr))
+					return Reject("FIRST_VALUE/LAST_VALUE requires one non-null argument");
+				if (we.kind == yaap::WindowFunctionKind::NTH_VALUE &&
+					(we.args.size() != 2 || we.args[0] == nullptr || we.args[1] == nullptr ||
+					 !we.args[1]->return_type.IsIntegral()))
+					return Reject("NTH_VALUE requires (expr, integral_expr) arguments");
+				if (we.kind == yaap::WindowFunctionKind::NTILE &&
+					(we.args.size() != 1 || we.args[0] == nullptr ||
+					 !we.args[0]->return_type.IsIntegral()))
+					return Reject("NTILE requires one integral argument");
+				if ((we.kind == yaap::WindowFunctionKind::PERCENT_RANK ||
+					 we.kind == yaap::WindowFunctionKind::CUME_DIST) &&
+					!we.args.empty())
+					return Reject("PERCENT_RANK/CUME_DIST takes zero arguments");
+				if (we.frame_mode == yaap::WindowFrameMode::GROUPS)
+				{
+					if (w.orders.empty())
+						return Reject("GROUPS window frame requires ORDER BY");
+					if ((we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.start_offset < 0)
+						return Reject("GROUPS start offset cannot be negative");
+					if ((we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.end_offset < 0)
+						return Reject("GROUPS end offset cannot be negative");
+				}
+				if (we.frame_mode == yaap::WindowFrameMode::ROWS)
+				{
+					if ((we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.start_offset < 0)
+						return Reject("ROWS start offset cannot be negative");
+					if ((we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						 we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING) &&
+						we.end_offset < 0)
+						return Reject("ROWS end offset cannot be negative");
+				}
 				if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
 					(we.kind == yaap::WindowFunctionKind::SUM ||
 					 we.kind == yaap::WindowFunctionKind::COUNT ||
+					 we.kind == yaap::WindowFunctionKind::COUNT_STAR ||
 					 we.kind == yaap::WindowFunctionKind::AVG ||
 					 we.kind == yaap::WindowFunctionKind::MIN ||
-					 we.kind == yaap::WindowFunctionKind::MAX))
+					 we.kind == yaap::WindowFunctionKind::MAX ||
+					 we.kind == yaap::WindowFunctionKind::FIRST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::LAST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::NTH_VALUE))
 				{
-					const bool supported_range =
-						(we.frame_start == yaap::WindowFrameBound::UNBOUNDED_PRECEDING &&
-						 (we.frame_end == yaap::WindowFrameBound::UNBOUNDED_FOLLOWING ||
-						  we.frame_end == yaap::WindowFrameBound::CURRENT_ROW)) ||
-						(w.orders.empty() &&
-						 we.frame_start == yaap::WindowFrameBound::CURRENT_ROW &&
-						 we.frame_end == yaap::WindowFrameBound::UNBOUNDED_FOLLOWING);
-					if (!supported_range)
-						return Reject("RANGE window frame bounds other than UNBOUNDED PRECEDING .. CURRENT ROW/UNBOUNDED FOLLOWING are not supported");
+					const bool has_start_off =
+						we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+					const bool has_end_off =
+						we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+						we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING;
+					if (has_start_off || has_end_off)
+					{
+						if (w.orders.size() != 1 || w.orders[0] == nullptr)
+							return Reject("RANGE frame with offset requires single ORDER BY expression");
+						const LogicalTypeId kid = w.orders[0]->return_type.id;
+						auto valid_range_offset = [&](const yaap::WindowRangeOffset &off) -> bool {
+							if (off.is_null || off.is_negative || off.is_nan)
+								return false;
+							switch (kid)
+							{
+								case LogicalTypeId::SMALLINT:
+								case LogicalTypeId::INTEGER:
+								case LogicalTypeId::BIGINT:
+									return off.kind == yaap::WindowRangeOffsetKind::INT64;
+								case LogicalTypeId::DECIMAL:
+									return off.kind == yaap::WindowRangeOffsetKind::DECIMAL_WIDE ||
+										   off.kind == yaap::WindowRangeOffsetKind::INT64;
+								case LogicalTypeId::REAL:
+								case LogicalTypeId::DOUBLE:
+									return off.kind == yaap::WindowRangeOffsetKind::FLOAT64;
+								case LogicalTypeId::DATE:
+								case LogicalTypeId::TIMESTAMP:
+								case LogicalTypeId::TIMESTAMPTZ:
+								case LogicalTypeId::TIME:
+									return off.kind == yaap::WindowRangeOffsetKind::INTERVAL;
+								default:
+									return false;
+							}
+						};
+						if ((has_start_off && !valid_range_offset(we.start_range_offset)) ||
+							(has_end_off && !valid_range_offset(we.end_range_offset)))
+							return Reject("unsupported RANGE window offset type or value");
+					}
 				}
 				for (const yaap::Expression *a : we.args)
 				{
 					auto r = ValidateExpression(a);
+					if (!r.supported) return r;
+				}
+				if (we.filter_expr != nullptr)
+				{
+					if (we.kind != yaap::WindowFunctionKind::SUM &&
+						we.kind != yaap::WindowFunctionKind::COUNT &&
+						we.kind != yaap::WindowFunctionKind::COUNT_STAR &&
+						we.kind != yaap::WindowFunctionKind::AVG &&
+						we.kind != yaap::WindowFunctionKind::MIN &&
+						we.kind != yaap::WindowFunctionKind::MAX)
+					{
+						return Reject("FILTER clause is only supported on aggregate window functions");
+					}
+					if (we.filter_expr->return_type.id != LogicalTypeId::BOOLEAN)
+						return Reject("window FILTER expression must be boolean");
+					auto r = ValidateExpression(we.filter_expr);
 					if (!r.supported) return r;
 				}
 			}
@@ -1046,21 +1166,38 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("LIMIT requires one non-null child");
 			const auto &lim = static_cast<const yaap::PhysicalLimit &>(op);
-			if (lim.limit_count == nullptr)
-				return Reject("LIMIT count is missing");
-			auto r = ValidateExpression(lim.limit_count);
-			if (!r.supported) return r;
+			if (lim.limit_count != nullptr)
+			{
+				auto r = ValidateExpression(lim.limit_count);
+				if (!r.supported) return r;
+			}
+			bool has_limit = false;
 			uint64_t cnt = 0;
-			if (!TryParseLimitValue(lim.limit_count, cnt) || cnt == 0)
-				return Reject("LIMIT count is not a positive constant");
+			if (!TryParseLimitCountSpec(lim.limit_count, has_limit, cnt))
+				return Reject("LIMIT count is not a non-negative or NULL constant");
 			if (lim.limit_offset != nullptr)
 			{
 				auto ro = ValidateExpression(lim.limit_offset);
 				if (!ro.supported) return ro;
 				uint64_t off = 0;
-				if (!TryParseLimitValue(lim.limit_offset, off))
-					return Reject("LIMIT offset is not a non-negative constant");
+				if (!TryParseLimitOffsetSpec(lim.limit_offset, off))
+					return Reject("LIMIT offset is not a non-negative or NULL constant");
 			}
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::EXPAND_ROWS:
+		{
+			if (op.children.size() != 1 || !op.children[0])
+				return Reject("EXPAND_ROWS requires one non-null child");
+			const auto &expand = static_cast<const yaap::PhysicalExpandRows &>(op);
+			if (expand.repeat_count == nullptr ||
+				expand.repeat_count->type != yaap::ExpressionType::BOUND_COLUMN_REF)
+				return Reject("EXPAND_ROWS repeat_count must be a bound column ref");
+			auto r = ValidateExpression(expand.repeat_count);
+			if (!r.supported) return r;
+			if (expand.repeat_count->return_type.id != LogicalTypeId::BIGINT)
+				return Reject("EXPAND_ROWS repeat_count must be BIGINT");
 			break;
 		}
 
@@ -1113,6 +1250,42 @@ ValidateNode(const yaap::PhysicalOperator &op)
 			break;
 		}
 
+		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
+		{
+			if (op.children.size() != 3 || !op.children[0] || !op.children[1] || !op.children[2])
+				return Reject("RECURSIVE_CTE expects three non-null children");
+			const auto &rec = static_cast<const yaap::PhysicalRecursiveCTE &>(op);
+			if (rec.output_bindings.empty() ||
+				rec.output_bindings.size() != rec.recursive_output_bindings.size() ||
+				rec.output_bindings.size() != rec.output_types.size())
+				return Reject("RECURSIVE_CTE column metadata mismatch");
+			if (rec.output_types.size() > yaap::core::kDataChunkMaxSlots)
+				return Reject("RECURSIVE_CTE exceeds maximum DataChunk column capacity");
+			for (const auto &lt : rec.output_types)
+			{
+				if (!lt.IsValid() || !lt.IsPassThroughSafe())
+					return Reject("RECURSIVE_CTE unsupported column type: " + lt.ToString());
+				if (!rec.union_all && !lt.SupportsHashEq())
+					return Reject("RECURSIVE_CTE UNION requires hash/equality-capable column types");
+			}
+			std::function<bool(const yaap::PhysicalOperator *)> has_delim_scan =
+				[&](const yaap::PhysicalOperator *node) -> bool {
+					if (!node)
+						return false;
+					if (node->type == yaap::PhysicalOperatorType::DELIM_SCAN)
+						return true;
+					for (const auto &ch : node->children)
+					{
+						if (has_delim_scan(ch.get()))
+							return true;
+					}
+					return false;
+				};
+			if (has_delim_scan(rec.children[0].get()) || has_delim_scan(rec.children[1].get()))
+				return Reject("RECURSIVE_CTE does not support outer DELIM_SCAN correlation");
+			break;
+		}
+
 		case yaap::PhysicalOperatorType::CTE_SCAN:
 		{
 			if (!op.children.empty())
@@ -1122,13 +1295,48 @@ ValidateNode(const yaap::PhysicalOperator &op)
 				return Reject("CTE_SCAN missing outputs");
 			break;
 		}
+
+		case yaap::PhysicalOperatorType::DUMMY_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("DUMMY_SCAN should not have children");
+			break;
+		}
+
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+		{
+			if (!op.children.empty())
+				return Reject("VALUES_SCAN should not have children");
+			const auto &v = static_cast<const yaap::PhysicalValuesScan &>(op);
+			if (v.column_types.empty())
+				return Reject("VALUES_SCAN requires at least one column");
+			if (v.column_types.size() > yaap::core::kDataChunkMaxSlots)
+				return Reject("VALUES_SCAN exceeds maximum DataChunk column capacity");
+			for (const auto &ct : v.column_types)
+			{
+				if (!ct.logical_type.IsValid() || !ct.logical_type.IsPassThroughSafe())
+					return Reject("VALUES_SCAN unsupported column type: " + ct.logical_type.ToString());
+			}
+			for (const auto &row : v.rows)
+			{
+				if (row.size() != v.column_types.size())
+					return Reject("VALUES_SCAN row width mismatch");
+				for (const yaap::Expression *e : row)
+				{
+					auto r = ValidateExpression(e);
+					if (!r.supported)
+						return r;
+				}
+			}
+			break;
+		}
 	}
 
 	for (const auto &ch : op.children)
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateNode(*ch);
+		auto r = ValidateNode(*ch, reg);
 		if (!r.supported)
 			return r;
 	}
@@ -1168,11 +1376,10 @@ ValidateWithTiesLimits(const yaap::PhysicalOperator &op)
 CapabilityValidationResult
 PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const TypeRegistry &reg)
 {
-	(void) reg;
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
-	return ValidateNode(root);
+	return ValidateNode(root, reg);
 }
 
 }  // namespace yaap::postgres

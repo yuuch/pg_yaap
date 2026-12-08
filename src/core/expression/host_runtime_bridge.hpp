@@ -18,6 +18,13 @@ public:
 		const FunctionSignature &signature,
 		const FunctionProperties &properties,
 		void *bind_memory_ctx) const = 0;
+
+	virtual int CompareTextCollation(
+		const char *a,
+		uint32_t alen,
+		const char *b,
+		uint32_t blen,
+		uint32_t collation_tag) const;
 };
 
 void RegisterHostRuntimeBridge(const HostRuntimeBridge *bridge) noexcept;

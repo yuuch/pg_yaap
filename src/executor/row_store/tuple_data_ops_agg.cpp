@@ -1,5 +1,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
+#include "types/temporal_compare.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -49,14 +50,34 @@ ReadChunkDecimal(const PipelineChunk &chunk,
 }
 
 static inline bool
+AggFilterPasses(const TdcAggregateDesc &agg, const PipelineChunk &chunk, uint16_t row_idx) noexcept
+{
+	if (agg.filter_col_idx == UINT16_MAX)
+		return true;
+	const uint8_t s = static_cast<uint8_t>(agg.filter_col_idx);
+	if (chunk.is_null(s, row_idx))
+		return false;
+	const uint8_t v = chunk.is_constant(s)
+		? chunk.constants[s].val.u8
+		: chunk.uint8_columns[s][row_idx];
+	return v != 0;
+}
+
+static inline bool
 TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 {
-	if (TdcLayoutHasStringAgg(layout))
+	if (TdcLayoutHasStringAgg(layout) || TdcLayoutHasListAgg(layout) || TdcLayoutHasFilterAgg(layout))
 		return true;
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggKind k = layout->aggregates[a].kind;
-		if (k == TdcAggKind::STDDEV_SAMP ||
+		const auto &agg = layout->aggregates[a];
+		const TdcAggKind k = agg.kind;
+		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
+			k == TdcAggKind::COUNT_DISTINCT_NONNULL ||
+			k == TdcAggKind::STDDEV_SAMP ||
+			k == TdcAggKind::STDDEV_POP ||
+			k == TdcAggKind::VAR_SAMP ||
+			k == TdcAggKind::VAR_POP ||
 			k == TdcAggKind::MIN_INT128 ||
 			k == TdcAggKind::MAX_INT128 ||
 			k == TdcAggKind::GENERIC_CALLBACK)
@@ -86,14 +107,19 @@ TrimAggTrailingSpacesLen(const char *p, uint32_t len) noexcept
 }
 
 static inline int
-CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen, bool trim_spaces)
+CompareStringAggBytes(const char *a, uint32_t alen, const char *b, uint32_t blen,
+                      uint8_t input_flags, Oid collation_oid)
 {
-	if (trim_spaces)
+	if ((input_flags & kTdcColFlagIsInterval) != 0)
+		return yaap::core::CompareIntervalBytes(a, alen, b, blen);
+	if ((input_flags & kTdcColFlagIsTimetz) != 0)
+		return yaap::core::CompareTimetzBytes(a, alen, b, blen);
+	if ((input_flags & kTdcColFlagTrimsTrailingSpaces) != 0)
 	{
 		alen = TrimAggTrailingSpacesLen(a, alen);
 		blen = TrimAggTrailingSpacesLen(b, blen);
 	}
-	return yaap::postgres::PgEdgeCodec::CompareTextDefaultCollation(a, alen, b, blen);
+	return yaap::postgres::PgEdgeCodec::CompareTextCollation(a, alen, b, blen, collation_oid);
 }
 
 
@@ -104,7 +130,8 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
                       const char *cand_ptr,
                       uint32_t cand_len,
                       bool is_max,
-                      bool trim_spaces)
+                      uint8_t input_flags,
+                      Oid collation_oid)
 {
 	VecStringRef cur{};
 	std::memcpy(&cur, row_ptr + agg_offset, sizeof(cur));
@@ -116,7 +143,8 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (cur.len != 0 && cur_ptr == nullptr)
 			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF update missing heap backing");
-		const int cmp = CompareStringAggBytes(cand_ptr, cand_len, cur_ptr, cur.len, trim_spaces);
+		const int cmp = CompareStringAggBytes(
+			cand_ptr, cand_len, cur_ptr, cur.len, input_flags, collation_oid);
 		take = is_max ? (cmp > 0) : (cmp < 0);
 	}
 	if (!take)
@@ -254,7 +282,11 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::STDDEV_POP:
+			case TdcAggKind::VAR_SAMP:
+			case TdcAggKind::VAR_POP:
 			case TdcAggKind::GENERIC_CALLBACK:
+			case TdcAggKind::LIST_AGG:
 				break;
 		}
 	}
@@ -303,7 +335,11 @@ ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::STDDEV_POP:
+			case TdcAggKind::VAR_SAMP:
+			case TdcAggKind::VAR_POP:
 			case TdcAggKind::GENERIC_CALLBACK:
+			case TdcAggKind::LIST_AGG:
 				break;
 		}
 	}
@@ -431,6 +467,10 @@ InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr)
 			const auto *fn = ResolveGenericCallbackAggOrError(agg);
 			fn->init_state(row_ptr + agg.offset);
 		}
+		else if (agg.kind == TdcAggKind::LIST_AGG)
+		{
+			InitAggListState(row_ptr + agg.offset);
+		}
 	}
 }
 
@@ -440,7 +480,18 @@ UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
                          const PipelineChunk &chunk,
                          uint16_t row_idx)
 {
+	if (!AggFilterPasses(agg, chunk, row_idx))
+		return;
 	const auto *fn = ResolveGenericCallbackAggOrError(agg);
+	if (fn->num_args == 2 && agg.src_col2_idx != UINT16_MAX)
+	{
+		alignas(16) uint8_t buf1[16]{};
+		alignas(16) uint8_t buf2[16]{};
+		const bool n1 = ReadGenericCallbackSlotBytes(chunk, agg.src_col_idx, row_idx, agg.input_phys, buf1);
+		const bool n2 = ReadGenericCallbackSlotBytes(chunk, agg.src_col2_idx, row_idx, agg.input2_phys, buf2);
+		fn->update2(row_ptr + agg.offset, n1 ? nullptr : buf1, n1, n2 ? nullptr : buf2, n2);
+		return;
+	}
 	UpdateGenericCallbackFromChunkSlot(fn, row_ptr + agg.offset, chunk, agg.src_col_idx, row_idx, agg.input_phys);
 }
 
@@ -449,20 +500,25 @@ UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
  * One aggregate, one input row.  Its SUM / AVG / STDDEV cases are for finite
  * inputs; a chunk that may hold a special NUMERIC value in one of them goes
  * through UpdateAggregatesSpecial.
- *
- * always_inline: the switch has to stand inside the row loops of UpdateAggregates
- * and its callers, where the compiler hoists it out of the loop (the aggregate
- * kind does not change per row).  Left to its own judgement the compiler kept
- * it as one call per aggregate per row, which cost up to 6% in grouped
- * aggregates.
  */
 static inline __attribute__((always_inline)) void
-UpdateOneAggregate(const TdcAggregateDesc &agg,
+UpdateOneAggregate(const TupleDataLayout *layout,
+                   const TdcAggregateDesc &agg,
                    uint8_t *row_ptr,
                    const PipelineChunk &chunk,
                    uint16_t row_idx,
-                   TupleDataCollection *tdc)
+                   TupleDataCollection *tdc,
+                   dsa_area *dsa,
+                   buffer::YaapBufferSharedState *buffer_state = nullptr)
 {
+	if (agg.kind == TdcAggKind::LIST_AGG)
+	{
+		UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa, buffer_state);
+		return;
+	}
+	if (!AggFilterPasses(agg, chunk, row_idx))
+		return;
+
 	switch (agg.kind)
 	{
 	case TdcAggKind::SUM_INT64:
@@ -500,6 +556,9 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 			ReadChunkWideInt(chunk, agg.src_col_idx, row_idx, agg.input_phys));
 		break;
 	case TdcAggKind::STDDEV_SAMP:
+	case TdcAggKind::STDDEV_POP:
+	case TdcAggKind::VAR_SAMP:
+	case TdcAggKind::VAR_POP:
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
 		if (chunk.is_null(agg.src_col_idx, row_idx))
 			break;
@@ -551,11 +610,14 @@ UpdateOneAggregate(const TdcAggregateDesc &agg,
 		const char *cand_ptr = chunk.get_string_ptr(agg.src_col_idx, row_idx);
 		UpdateStringMinMaxAgg(tdc, row_ptr, agg.offset, cand_ptr, cand_ref.len,
 			agg.kind == TdcAggKind::MAX_STRING,
-			(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
+			agg.input_flags,
+			agg.collation_oid);
 		break;
 	}
 	case TdcAggKind::GENERIC_CALLBACK:
 		UpdateGenericCallbackAgg(agg, row_ptr, chunk, row_idx);
+		break;
+	case TdcAggKind::LIST_AGG:
 		break;
 	}
 }
@@ -565,13 +627,21 @@ UpdateAggregates(const TupleDataLayout *layout,
                  uint8_t *row_ptr,
                  const PipelineChunk &chunk,
                  uint16_t row_idx,
-                 TupleDataCollection *tdc)
+                 TupleDataCollection *tdc,
+                 dsa_area *dsa,
+                 buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(row_idx < chunk.count);
 
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
-		UpdateOneAggregate(layout->aggregates[a], row_ptr, chunk, row_idx, tdc);
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[a];
+		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
+			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
+			continue;
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
+	}
 }
 
 bool
@@ -582,8 +652,12 @@ DecimalAggInputMayHaveSpecial(const TupleDataLayout *layout, const PipelineChunk
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		const TdcAggregateDesc &agg = layout->aggregates[a];
-		if ((agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC ||
-			 agg.kind == TdcAggKind::STDDEV_SAMP) &&
+		if ((agg.kind == TdcAggKind::SUM_NUMERIC ||
+			 agg.kind == TdcAggKind::AVG_NUMERIC ||
+			 agg.kind == TdcAggKind::STDDEV_SAMP ||
+			 agg.kind == TdcAggKind::STDDEV_POP ||
+			 agg.kind == TdcAggKind::VAR_SAMP ||
+			 agg.kind == TdcAggKind::VAR_POP) &&
 			agg.src_col_idx < kDataChunkMaxSlots && chunk.has_dec_special_bit(agg.src_col_idx))
 			return true;
 	}
@@ -591,12 +665,21 @@ DecimalAggInputMayHaveSpecial(const TupleDataLayout *layout, const PipelineChunk
 }
 
 void
-UpdateAggregateSpecial(const TdcAggregateDesc &agg,
+UpdateAggregateSpecial(const TupleDataLayout *layout,
+                       const TdcAggregateDesc &agg,
                        uint8_t *row_ptr,
                        const PipelineChunk &chunk,
                        uint16_t row_idx,
-                       TupleDataCollection *tdc)
+                       TupleDataCollection *tdc,
+                       dsa_area *dsa,
+                       buffer::YaapBufferSharedState *buffer_state)
 {
+	if (!AggFilterPasses(agg, chunk, row_idx))
+	{
+		if (agg.kind == TdcAggKind::LIST_AGG)
+			UpdateAggListState(layout, agg, row_ptr, chunk, row_idx, dsa, buffer_state);
+		return;
+	}
 	switch (agg.kind)
 	{
 		case TdcAggKind::SUM_NUMERIC:
@@ -610,6 +693,9 @@ UpdateAggregateSpecial(const TdcAggregateDesc &agg,
 			break;
 		}
 		case TdcAggKind::STDDEV_SAMP:
+		case TdcAggKind::STDDEV_POP:
+		case TdcAggKind::VAR_SAMP:
+		case TdcAggKind::VAR_POP:
 		{
 			Assert(agg.src_col_idx < kDataChunkMaxSlots);
 			if (chunk.is_null(agg.src_col_idx, row_idx))
@@ -619,7 +705,7 @@ UpdateAggregateSpecial(const TdcAggregateDesc &agg,
 			break;
 		}
 		default:
-		UpdateOneAggregate(agg, row_ptr, chunk, row_idx, tdc);
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 		break;
 	}
 }
@@ -629,10 +715,35 @@ UpdateAggregatesSpecial(const TupleDataLayout *layout,
                         uint8_t *row_ptr,
                         const PipelineChunk &chunk,
                         uint16_t row_idx,
-                        TupleDataCollection *tdc)
+                        TupleDataCollection *tdc,
+                        dsa_area *dsa,
+                        buffer::YaapBufferSharedState *buffer_state)
 {
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
-		UpdateAggregateSpecial(layout->aggregates[a], row_ptr, chunk, row_idx, tdc);
+	{
+		const TdcAggregateDesc &agg = layout->aggregates[a];
+		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
+			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
+			continue;
+		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
+	}
+}
+
+void
+UpdateSingleAggregateRow(const TupleDataLayout *layout,
+                         const TdcAggregateDesc &agg,
+                         uint8_t *row_ptr,
+                         const PipelineChunk &chunk,
+                         uint16_t row_idx,
+                         TupleDataCollection *tdc,
+                         dsa_area *dsa,
+                         bool decimal_special_input,
+                         buffer::YaapBufferSharedState *buffer_state)
+{
+	if (decimal_special_input)
+		UpdateAggregateSpecial(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
+	else
+		UpdateOneAggregate(layout, agg, row_ptr, chunk, row_idx, tdc, dsa, buffer_state);
 }
 
 void
@@ -644,9 +755,12 @@ ResetAggregateOutputDecimalSpecial(const TupleDataLayout *layout, PipelineChunk 
 	{
 		const TdcAggKind kind = layout->aggregates[a].kind;
 		if (kind == TdcAggKind::SUM_NUMERIC || kind == TdcAggKind::AVG_NUMERIC ||
-			kind == TdcAggKind::STDDEV_SAMP || kind == TdcAggKind::MIN_NUMERIC ||
-			kind == TdcAggKind::MAX_NUMERIC || kind == TdcAggKind::MIN_INT128 ||
-			kind == TdcAggKind::MAX_INT128)
+			kind == TdcAggKind::STDDEV_SAMP || kind == TdcAggKind::STDDEV_POP ||
+			kind == TdcAggKind::VAR_SAMP || kind == TdcAggKind::VAR_POP ||
+			kind == TdcAggKind::MIN_NUMERIC || kind == TdcAggKind::MAX_NUMERIC ||
+			kind == TdcAggKind::MIN_INT128 || kind == TdcAggKind::MAX_INT128 ||
+			(kind == TdcAggKind::LIST_AGG &&
+			 (layout->aggregates[a].input_flags & kTdcColFlagIsDecimal) != 0))
 			chunk.clear_dec_special_bit(static_cast<uint8_t>(layout->column_count + a));
 	}
 }
@@ -657,7 +771,9 @@ UpdateAggregatesBatch(const TupleDataLayout *layout,
                       const PipelineChunk &chunk,
                       const uint16_t *row_indices,
                       uint16_t count,
-                      TupleDataCollection *tdc)
+                      TupleDataCollection *tdc,
+                      dsa_area *dsa,
+                      buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && row_ptrs != nullptr);
 	Assert(row_indices != nullptr);
@@ -666,13 +782,13 @@ UpdateAggregatesBatch(const TupleDataLayout *layout,
 	if (DecimalAggInputMayHaveSpecial(layout, chunk))
 	{
 		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc);
+			UpdateAggregatesSpecial(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
 	{
 		for (uint16_t i = 0; i < count; ++i)
-			UpdateAggregates(layout, row_ptrs[i], chunk, row_indices[i], tdc);
+			UpdateAggregates(layout, row_ptrs[i], chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	UpdateAggregatesBatchGroupedGeneric(layout, row_ptrs, chunk, row_indices, count);
@@ -686,7 +802,9 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
                        const PipelineChunk &chunk,
                        const uint16_t *row_indices,
                        uint16_t count,
-                       TupleDataCollection *tdc)
+                       TupleDataCollection *tdc,
+                       dsa_area *dsa,
+                       buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && tdc_base != nullptr);
 	Assert(canonical_row_indices != nullptr && row_indices != nullptr);
@@ -700,7 +818,7 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 		for (uint16_t i = 0; i < count; ++i)
 			UpdateAggregatesSpecial(layout,
 			                        tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
-			                        chunk, row_indices[i], tdc);
+			                        chunk, row_indices[i], tdc, dsa, buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
@@ -710,7 +828,9 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 			                 tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
 			                 chunk,
 			                 row_indices[i],
-			                 tdc);
+			                 tdc,
+			                 dsa,
+			                 buffer_state);
 		return;
 	}
 
@@ -808,7 +928,10 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 			UpdateAggregates(layout,
 			                 tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
 			                 chunk,
-			                 row_indices[i]);
+			                 row_indices[i],
+			                 tdc,
+			                 dsa,
+			                 buffer_state);
 		return;
 	}
 
@@ -1132,7 +1255,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                  const uint16_t *row_indices,
                                  uint16_t count,
                                  uint32_t distinct_count,
-                                 TupleDataCollection *tdc)
+                                 TupleDataCollection *tdc,
+                                 dsa_area *dsa,
+                                 buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && tdc_base != nullptr && canonical_row_indices != nullptr);
 	Assert(row_width == layout->row_width);
@@ -1146,7 +1271,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			                        tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
 			                        chunk,
 			                        row_indices != nullptr ? row_indices[i] : i,
-			                        tdc);
+			                        tdc,
+			                        dsa,
+			                        buffer_state);
 		return;
 	}
 	if (TdcLayoutNeedsDirectAggUpdate(layout) || layout->aggregate_count > kAggDeltaMaxAggs)
@@ -1156,7 +1283,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			const uint16_t r = row_indices != nullptr ? row_indices[i] : i;
 			UpdateAggregates(layout,
 			                 tdc_base + static_cast<size_t>(canonical_row_indices[i]) * row_width,
-			                 chunk, r, tdc);
+			                 chunk, r, tdc, dsa, buffer_state);
 		}
 		return;
 	}
@@ -1543,7 +1670,11 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			case TdcAggKind::MIN_STRING:
 			case TdcAggKind::MAX_STRING:
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::STDDEV_POP:
+			case TdcAggKind::VAR_SAMP:
+			case TdcAggKind::VAR_POP:
 			case TdcAggKind::GENERIC_CALLBACK:
+			case TdcAggKind::LIST_AGG:
 				break;
 		}
 	}
@@ -1554,7 +1685,8 @@ CombineAggregates(const TupleDataLayout *layout,
                   uint8_t *dst_row,
                   const uint8_t *src_row,
                   TupleDataCollection *dst_tdc,
-                  const TupleDataCollection *src_tdc)
+                  const TupleDataCollection *src_tdc,
+                  dsa_area *dsa)
 {
 	Assert(layout != nullptr && dst_row != nullptr && src_row != nullptr);
 
@@ -1577,6 +1709,9 @@ CombineAggregates(const TupleDataLayout *layout,
 				yaap::core::agg_kernels::DecimalSumStateOps::Combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::STDDEV_SAMP:
+			case TdcAggKind::STDDEV_POP:
+			case TdcAggKind::VAR_SAMP:
+			case TdcAggKind::VAR_POP:
 				yaap::core::agg_kernels::WelfordStddevStateOps::Combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::MIN_INT64:
@@ -1608,7 +1743,8 @@ CombineAggregates(const TupleDataLayout *layout,
 					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
 					agg.kind == TdcAggKind::MAX_STRING,
-					(agg.input_flags & kTdcColFlagTrimsTrailingSpaces) != 0);
+					agg.input_flags,
+					agg.collation_oid);
 				break;
 			}
 			case TdcAggKind::GENERIC_CALLBACK:
@@ -1617,6 +1753,11 @@ CombineAggregates(const TupleDataLayout *layout,
 				fn->combine(dst_row + agg.offset, src_row + agg.offset);
 				break;
 			}
+			case TdcAggKind::LIST_AGG:
+				CombineAggListState(dst_row + agg.offset,
+					const_cast<uint8_t *>(src_row) + agg.offset,
+					dsa);
+				break;
 		}
 	}
 

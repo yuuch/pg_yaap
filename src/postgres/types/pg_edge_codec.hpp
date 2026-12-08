@@ -4,6 +4,7 @@
 #include "types/decimal.hpp"
 #include "types/external_type.hpp"
 #include "types/logical_type.hpp"
+#include "types/value.hpp"
 
 #include <cstdint>
 #include <type_traits>
@@ -141,6 +142,19 @@ public:
 										   const char *b,
 										   uint32_t blen);
 
+	static int CompareTextCollation(const char *a,
+									uint32_t alen,
+									const char *b,
+									uint32_t blen,
+									Oid collation_oid);
+
+	static bool WindowKeyInRangeInterval(Oid key_type_oid,
+										 int64_t val,
+										 int64_t base,
+										 const uint8_t interval_bytes[16],
+										 bool sub,
+										 bool less);
+
 	static bool ConvertTextToDatum(const char *cstr,
 								   const yaap::core::LogicalType &target_type,
 								   int32 typmod,
@@ -150,6 +164,13 @@ public:
 									  Oid target_type,
 									  int32 typmod,
 									  Datum &out);
+
+	static bool ValueToDatum(const yaap::core::Value &val,
+							 Oid target_oid,
+							 int32 target_typmod,
+							 const yaap::core::TypeRegistry &reg,
+							 Datum &out_datum,
+							 bool &out_isnull);
 
 	static bool ExtractConstantStringBytes(const char *cstr,
 										   bool is_null,
@@ -183,6 +204,19 @@ public:
 										yaap::core::NumericWideInt val,
 										int16_t scale_override = -1);
 	static Datum EncodeWideDecimalDatum(yaap::core::NumericWideInt val, int scale);
+	static Datum EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval);
+	static Oid PgElementOidForArrayOid(Oid array_oid) noexcept;
+	static void LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16]);
+	static bool BuildArray1DBytes(Oid elem_oid,
+								  int32_t elem_typmod,
+								  yaap::core::PhysicalType elem_phys,
+								  int16_t elem_scale,
+								  uint8_t elem_flags,
+								  const void *const *elem_ptrs,
+								  const uint32_t *elem_lens,
+								  const uint8_t *elem_nulls,
+								  size_t n_elems,
+								  std::vector<char> &out_varlena_body);
 	static Datum EncodeFloat32SlotDatum(const PgColumnCodecSpec &spec, float val);
 	static Datum EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val);
 	static Datum EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
@@ -206,6 +240,17 @@ public:
 									   bool is_null,
 									   yaap::core::EvalBatchArena &arena,
 									   const yaap::core::StepOperand &out);
+
+	static bool DatumToValue(Oid type_oid,
+							 int32 typmod,
+							 Oid collid,
+							 Datum value,
+							 bool is_null,
+							 const yaap::core::TypeRegistry &const_reg,
+							 yaap::core::TypeRegistry *mutable_reg,
+							 yaap::core::Value &out_val,
+							 std::string *out_err = nullptr,
+							 const yaap::core::LogicalType *fixed_target_type = nullptr);
 };
 #endif
 

@@ -666,6 +666,48 @@ struct WelfordStddevStateOps {
 		detail::WriteF64(dst_state + 16, m2);
 	}
 
+	[[nodiscard]] static inline bool
+	FinalizeDecimal(const uint8_t *state,
+					int16_t in_scale,
+					int16_t out_scale,
+					bool is_variance,
+					bool is_sample,
+					bool &out_has_val,
+					bool &out_is_special,
+					NumericWideInt &out_val) noexcept
+	{
+		const int64_t count = detail::ReadI64(state);
+		const double m2 = detail::ReadF64(state + 16);
+		if (count == 0 || (is_sample && count < 2))
+		{
+			out_has_val = false;
+			out_is_special = false;
+			out_val = WideIntFromInt64(0);
+			return true;
+		}
+		out_has_val = true;
+		if (std::isnan(m2))
+		{
+			out_is_special = true;
+			out_val = kDecimalNaN;
+			return true;
+		}
+		out_is_special = false;
+		const double denom = static_cast<double>(is_sample ? (count - 1) : count);
+		const double var_raw = (m2 > 0.0 ? m2 : 0.0) / denom;
+		const double base_val = is_variance ? var_raw : std::sqrt(var_raw);
+		const int exp10 = static_cast<int>(out_scale) -
+						  (is_variance ? 2 : 1) * static_cast<int>(in_scale);
+		const double scaled_val = base_val * std::pow(10.0, exp10);
+		if (!std::isfinite(scaled_val) || scaled_val < 0.0 || scaled_val >= 1e38)
+			return false;
+		const NumericWideInt res = static_cast<NumericWideInt>(scaled_val + 0.5);
+		if (!DecimalFitsBank128(res))
+			return false;
+		out_val = res;
+		return true;
+	}
+
 	static inline void
 	FinalizeScaledSampleStddev(const uint8_t *state,
 							   int64_t scale_factor,
