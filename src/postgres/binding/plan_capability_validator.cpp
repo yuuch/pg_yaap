@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include "postgres/binding/plan_capability_validator.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 
@@ -298,27 +299,32 @@ TableScanHasUniqueIndexCoveringCols(unsigned int relid,
 	for (size_t col_idx : equated_col_indices)
 		equated_attnums.insert(static_cast<AttrNumber>(col_idx + 1));
 
-	Relation rel = relation_open(relid, AccessShareLock);
-	if (rel == nullptr)
+	ScopedRelation rel = ScopedRelation::Open(relid, AccessShareLock);
+	if (!rel)
 		return false;
-	List *idx_list = RelationGetIndexList(rel);
+	ScopedPgList idx_list(
+		InvokePgKernelCall([&]() { return RelationGetIndexList(rel.get()); }));
 	bool found_unique = false;
 	ListCell *lc;
-	foreach (lc, idx_list)
+	foreach (lc, idx_list.get())
 	{
 		Oid idx_oid = lfirst_oid(lc);
-		HeapTuple idx_tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idx_oid));
-		if (!HeapTupleIsValid(idx_tup))
+		ScopedSysCacheTuple idx_tup =
+			ScopedSysCacheTuple::Search1(INDEXRELID, ObjectIdGetDatum(idx_oid));
+		if (!idx_tup.valid())
 			continue;
-		Form_pg_index idx = (Form_pg_index) GETSTRUCT(idx_tup);
+		Form_pg_index idx = (Form_pg_index) GETSTRUCT(idx_tup.get());
+		const bool exprs_and_pred_null = InvokePgKernelCall([&]() {
+			return heap_attisnull(idx_tup.get(), Anum_pg_index_indexprs, NULL) &&
+				   heap_attisnull(idx_tup.get(), Anum_pg_index_indpred, NULL);
+		});
 		const bool eligible =
 			idx->indisunique &&
 			idx->indisvalid &&
 			idx->indisready &&
 			idx->indimmediate &&
 			idx->indnkeyatts > 0 &&
-			heap_attisnull(idx_tup, Anum_pg_index_indexprs, NULL) &&
-			heap_attisnull(idx_tup, Anum_pg_index_indpred, NULL);
+			exprs_and_pred_null;
 		bool covers_all_keys = eligible;
 		if (covers_all_keys)
 		{
@@ -332,15 +338,13 @@ TableScanHasUniqueIndexCoveringCols(unsigned int relid,
 				}
 			}
 		}
-		ReleaseSysCache(idx_tup);
+		idx_tup.Reset();
 		if (covers_all_keys)
 		{
 			found_unique = true;
 			break;
 		}
 	}
-	list_free(idx_list);
-	relation_close(rel, AccessShareLock);
 	(void) scan;
 	return found_unique;
 }
@@ -597,7 +601,7 @@ IsIntOrDecimalAggInput(const LogicalType &t) noexcept
 }
 
 inline bool
-IsMinMaxSupportedType(const LogicalType &t) noexcept
+IsMinMaxSupportedType(const LogicalType &t)
 {
 	if (!t.IsValid())
 		return false;
@@ -614,15 +618,19 @@ IsMinMaxSupportedType(const LogicalType &t) noexcept
 		 * order (in an en_US.UTF-8 database min('ab', 'AbC', 'Za') came back as
 		 * 'Za').
 		 */
+		const uint32_t def_coll = InvokePgKernelCall([&]() {
+			return PgEdgeCodec::PgDefaultCollationOid();
+		});
 		const bool default_collation =
-			(t.collation_tag == 0 ||
-			 t.collation_tag == static_cast<uint32_t>(PgEdgeCodec::PgDefaultCollationOid()));
+			(t.collation_tag == 0 || t.collation_tag == def_coll);
 		if (!t.SupportsByteHashEq())
 			return false;
 		if (default_collation)
 			return true;
 		return t.SupportsByteOrder() &&
-			   pg_yaap_compat_collation_is_c(static_cast<Oid>(PgEdgeCodec::PgDefaultCollationOid()));
+			   InvokePgKernelCall([&]() {
+				   return pg_yaap_compat_collation_is_c(static_cast<Oid>(def_coll));
+			   });
 	}
 	return t.IsIntegral() ||
 		   t.id == LogicalTypeId::UINTEGER ||
@@ -696,10 +704,10 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 	if (scan.relid == 0)
 		return Reject("table scan relid is invalid");
 
-	Relation rel = relation_open(scan.relid, AccessShareLock);
-	if (rel == nullptr)
+	ScopedRelation rel = ScopedRelation::Open(scan.relid, AccessShareLock);
+	if (!rel)
 		return Reject("table scan relation_open failed");
-	TupleDesc tupdesc = RelationGetDescr(rel);
+	TupleDesc tupdesc = RelationGetDescr(rel.get());
 
 	if (scan.projected_columns.empty())
 	{
@@ -711,22 +719,13 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 				continue;
 			++non_dropped;
 			if (static_cast<size_t>(attidx) >= scan.column_types.size())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan column index out of range");
-			}
 			const LogicalType &lt = scan.column_types[attidx].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projects unsupported column type");
-			}
 		}
 		if (non_dropped == 0)
-		{
-			relation_close(rel, AccessShareLock);
 			return Reject("table scan relation has no non-dropped columns");
-		}
 	}
 	else
 	{
@@ -734,24 +733,15 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 		{
 			if (proj.index >= static_cast<size_t>(tupdesc->natts) ||
 				TupleDescAttr(tupdesc, static_cast<int>(proj.index))->attisdropped)
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projected column index invalid or dropped");
-			}
 			if (proj.index >= scan.column_types.size())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("projected column index out of range");
-			}
 			const LogicalType &lt = scan.column_types[proj.index].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
-			{
-				relation_close(rel, AccessShareLock);
 				return Reject("table scan projects unsupported column type");
-			}
 		}
 	}
-	relation_close(rel, AccessShareLock);
+	rel.Close();
 
 	for (const yaap::Expression *f : scan.filters)
 	{

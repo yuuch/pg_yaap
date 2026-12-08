@@ -129,7 +129,7 @@ public:
  dsa_pointer layout_dp, payload_dp, scan_dp;
  PhysicalMaterialize *producer;
  Pipeline *producer_pipeline = nullptr;
- std::vector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
- std::vector<Pipeline *> union_producer_pipelines;
+ PgVector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
+ PgVector<Pipeline *> union_producer_pipelines;
 };
 }

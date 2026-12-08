@@ -44,21 +44,26 @@ ResolveStore(dsa_area *dsa, dsa_pointer arena_dp, const YaapSegmentHandle &handl
 }
 
 static void
-AllocateActive(dsa_area *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *tdc)
+AllocateActiveWithGeometry(dsa_area *dsa,
+						   YaapBufferSharedState *state,
+						   YaapSegmentedTdc *tdc,
+						   uint32_t row_cap,
+						   uint32_t heap_cap,
+						   uint32_t min_seg_capacity)
 {
 	const YaapSegmentHandle previous = tdc->active;
 	const auto handle = YaapSharedSegmentArenaAllocate(dsa, state, tdc->arena_dp,
-		tdc->owner_worker, tdc->owner_tag, tdc->zero_payload);
+		tdc->owner_worker, tdc->owner_tag, tdc->zero_payload, min_seg_capacity);
 	auto *segment = Resolve(dsa, tdc->arena_dp, handle);
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: segmented TDC successor is missing")));
 	const uint64_t required = offsetof(TupleDataCollection, rows) +
-		static_cast<uint64_t>(tdc->row_capacity) * tdc->row_width + tdc->heap_capacity;
+		static_cast<uint64_t>(row_cap) * tdc->row_width + heap_cap;
 	if (required > segment->capacity)
 		ereport(ERROR, (errmsg("pg_yaap: segmented TDC page layout exceeds segment capacity")));
 	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
-	TupleDataCollectionInit(store, tdc->row_capacity, tdc->row_width,
-		tdc->layout_dp, tdc->heap_capacity);
+	TupleDataCollectionInit(store, row_cap, tdc->row_width,
+		tdc->layout_dp, heap_cap);
 	if (!tdc->first.IsValid())
 		tdc->first = handle;
 	if (previous.IsValid())
@@ -70,6 +75,35 @@ AllocateActive(dsa_area *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *td
 	}
 	tdc->active = handle;
 	++tdc->segment_count;
+}
+
+static void
+NormalizeStandardGeometryIfNeeded(dsa_area *dsa, YaapSegmentedTdc *tdc)
+{
+	const auto *arena = YaapSharedSegmentArenaResolve(dsa, tdc->arena_dp);
+	if (arena == nullptr)
+		return;
+	const uint64_t fixed_hdr = offsetof(TupleDataCollection, rows);
+	const uint64_t std_cap = arena->segment_size;
+	if (std_cap <= fixed_hdr + tdc->row_width)
+		return;
+	const uint64_t cur_req = fixed_hdr +
+		static_cast<uint64_t>(tdc->row_capacity) * tdc->row_width + tdc->heap_capacity;
+	if (cur_req <= std_cap && tdc->row_capacity > 0)
+		return;
+	const uint32_t usable = static_cast<uint32_t>(std_cap - fixed_hdr);
+	const uint32_t max_rows = usable / tdc->row_width;
+	const uint32_t target_rows = std::max<uint32_t>(
+		1u, std::min<uint32_t>(max_rows, std::max<uint32_t>(64u, (usable / 4u) / tdc->row_width)));
+	tdc->row_capacity = target_rows;
+	tdc->heap_capacity = usable - target_rows * tdc->row_width;
+}
+
+static void
+AllocateActive(dsa_area *dsa, YaapBufferSharedState *state, YaapSegmentedTdc *tdc)
+{
+	NormalizeStandardGeometryIfNeeded(dsa, tdc);
+	AllocateActiveWithGeometry(dsa, state, tdc, tdc->row_capacity, tdc->heap_capacity, 0);
 }
 
 static void
@@ -225,22 +259,32 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 			static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 			AllocateActive(dsa, state, tdc);
 	}
+	const auto *arena = YaapSharedSegmentArenaResolve(dsa, tdc->arena_dp);
 	auto *active_segment = Resolve(dsa, tdc->arena_dp, tdc->active);
 	auto *store = ResolveStore(dsa, tdc->arena_dp, tdc->active);
-	if (active_segment == nullptr || store == nullptr)
+	if (arena == nullptr || active_segment == nullptr || store == nullptr)
 		return false;
-	if (required_heap_bytes > store->heap_capacity)
+	const uint32_t std_cap = arena->segment_size;
+	const uint32_t fixed_hdr = static_cast<uint32_t>(offsetof(TupleDataCollection, rows));
+	const bool is_jumbo_row = (std_cap <= fixed_hdr + tdc->row_width) ||
+		(required_heap_bytes > std_cap - fixed_hdr - tdc->row_width);
+	if (is_jumbo_row)
 	{
-		/* A single varlena value may be larger than the initial heap grant.
-		 * Grow the writer's heap geometry within the backing segment capacity
-		 * and shrink row_capacity if needed so successor allocations fit. */
-		const uint32_t seg_cap = active_segment->capacity;
-		const uint32_t fixed_hdr = static_cast<uint32_t>(offsetof(TupleDataCollection, rows));
-		if (seg_cap <= fixed_hdr + tdc->row_width ||
-			required_heap_bytes > seg_cap - fixed_hdr - tdc->row_width)
+		const uint64_t jumbo_bytes =
+			static_cast<uint64_t>(fixed_hdr) + tdc->row_width + required_heap_bytes;
+		if (jumbo_bytes > UINT32_MAX)
 			return false;
 		SealActive(dsa, tdc);
-		const uint32_t usable = seg_cap - fixed_hdr;
+		AllocateActiveWithGeometry(dsa, state, tdc, 1u, required_heap_bytes,
+			static_cast<uint32_t>(jumbo_bytes));
+		active_segment = Resolve(dsa, tdc->arena_dp, tdc->active);
+		store = ResolveStore(dsa, tdc->arena_dp, tdc->active);
+	}
+	else if (required_heap_bytes > store->heap_capacity)
+	{
+		SealActive(dsa, tdc);
+		NormalizeStandardGeometryIfNeeded(dsa, tdc);
+		const uint32_t usable = std_cap - fixed_hdr;
 		const uint32_t three_quarters = (usable * 3u) / 4u;
 		uint32_t new_heap = std::min(
 			tdc->heap_capacity > UINT32_MAX / 2 ? UINT32_MAX : tdc->heap_capacity * 2u,
@@ -256,6 +300,7 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 		if (tdc->row_capacity > max_rows)
 			tdc->row_capacity = max_rows;
 		AllocateActive(dsa, state, tdc);
+		active_segment = Resolve(dsa, tdc->arena_dp, tdc->active);
 		store = ResolveStore(dsa, tdc->arena_dp, tdc->active);
 	}
 	if (store == nullptr || required_heap_bytes > store->heap_capacity)
@@ -266,12 +311,23 @@ YaapSegmentedTdcAppendWithHeap(dsa_area *dsa, YaapBufferSharedState *state,
 		const uint32_t rows_used = pg_atomic_read_u32(&store->row_count);
 		const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
 		const uint32_t seg_cap = active_segment->capacity;
-		const uint32_t fixed_hdr = static_cast<uint32_t>(offsetof(TupleDataCollection, rows));
 		SealActive(dsa, tdc);
+		if (seg_cap > std_cap)
+		{
+			NormalizeStandardGeometryIfNeeded(dsa, tdc);
+			if (required_heap_bytes > tdc->heap_capacity)
+			{
+				const uint32_t usable = std_cap - fixed_hdr;
+				tdc->heap_capacity = std::min(usable - tdc->row_width,
+					std::max(required_heap_bytes, (usable * 3u) / 4u));
+				tdc->row_capacity = std::max<uint32_t>(1u,
+					std::min(tdc->row_capacity, (usable - tdc->heap_capacity) / tdc->row_width));
+			}
+		}
 		/* Rebalance fixed row slots vs string heap within the segment budget so
 		 * sparse-string layouts (e.g. mostly-empty SearchPhrase) don't seal
 		 * segments with hundreds of KiB of unused heap. */
-		if (seg_cap > fixed_hdr + tdc->row_width && store->heap_capacity > 0)
+		else if (seg_cap > fixed_hdr + tdc->row_width && store->heap_capacity > 0)
 		{
 			const uint32_t usable = seg_cap - fixed_hdr;
 			if (rows_used >= store->row_capacity &&
@@ -460,7 +516,7 @@ YaapSegmentedTdcReaderNext(dsa_area *dsa, YaapSegmentedTdcReader *reader,
 		segment->generation != reader->current_segment.generation)
 		return false;
 	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
-	if (reader->row_index >= pg_atomic_read_u32(&tdc->row_count))
+	while (tdc != nullptr && reader->row_index >= pg_atomic_read_u32(&tdc->row_count))
 	{
 		YaapSharedSegmentReleaseRead(dsa, reader->arena_dp, &reader->lease);
 		if (!DsaPointerIsValid(segment->chain_next_dp))

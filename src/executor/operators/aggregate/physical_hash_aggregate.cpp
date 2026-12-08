@@ -1,5 +1,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/aggregate/physical_hash_aggregate_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -505,6 +506,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 		LWLockAcquire(&group_part.mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
 			TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
 			if (group_tdc == nullptr)
 				elog(ERROR, "pg_yaap: shared distinct group TDC is missing");
@@ -746,6 +748,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 					}
 				}
 			}
+			});
 		}
 		PG_CATCH();
 		{
@@ -1741,24 +1744,26 @@ InsertNullDistinctGroupRows(ExecCtx &ctx,
 		LWLockAcquire(&group_part.mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
-			TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
-			while (PartitionNeedsGrowForChunkBatch(local.layout, group_tdc,
-				in, part_rows.data(), cnt))
-			{
-				GrowTdcForPartition(ctx, global.layout_dp, local.layout, group_part,
-					RequiredHeapBytesForChunkRows(local.layout, in, part_rows.data(), cnt),
-					cnt);
-				group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
-			}
-			for (uint16_t i = 0; i < cnt; ++i)
-			{
-				inputs[i].row_idx = part_rows[i];
-				inputs[i].hash = hashes[part_rows[i]];
-			}
-			AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, group_part.aht_dp),
-				group_tdc, local.layout, in, inputs.data(), cnt, results.data());
-			if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, group_part.aht_dp), group_tdc))
-				ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, local.layout, &group_part.aht_dp);
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				TupleDataCollection *group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
+				while (PartitionNeedsGrowForChunkBatch(local.layout, group_tdc,
+					in, part_rows.data(), cnt))
+				{
+					GrowTdcForPartition(ctx, global.layout_dp, local.layout, group_part,
+						RequiredHeapBytesForChunkRows(local.layout, in, part_rows.data(), cnt),
+						cnt);
+					group_tdc = ResolveTdc(ctx.dsa, group_part.tdc_dp);
+				}
+				for (uint16_t i = 0; i < cnt; ++i)
+				{
+					inputs[i].row_idx = part_rows[i];
+					inputs[i].hash = hashes[part_rows[i]];
+				}
+				AggregateHashTableFindOrInsertBatch(ResolveAht(ctx.dsa, group_part.aht_dp),
+					group_tdc, local.layout, in, inputs.data(), cnt, results.data());
+				if (AggregateHashTableShouldResize(ResolveAht(ctx.dsa, group_part.aht_dp), group_tdc))
+					ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, local.layout, &group_part.aht_dp);
+			});
 		}
 		PG_CATCH();
 		{
@@ -2819,25 +2824,27 @@ PhysicalHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceI
 				 * bytes into the output chunk, so the consumed page can retire. */
 				PG_TRY();
 				{
-					if (CanBatchGatherDenseOutput(global.layout))
-					{
-						const uint32_t avail = segment_rows - local.source_cursor;
-						const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
-						const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
-						GatherDenseAggregateOutputBatch(global.layout, segment_tdc,
-							local.source_cursor, take, out, out.count);
-						local.source_cursor += take;
-						out.count = static_cast<uint16_t>(out.count + take);
-					}
-					else
-					{
-						while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+					yaap::postgres::InvokeWithCppToPgBridge([&]() {
+						if (CanBatchGatherDenseOutput(global.layout))
 						{
-							const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
-								local.source_cursor++);
-							GatherDenseAggregateOutput(global.layout, segment_tdc, row, out, out.count++);
+							const uint32_t avail = segment_rows - local.source_cursor;
+							const uint16_t space = static_cast<uint16_t>(PIPELINE_DEFAULT_CHUNK_SIZE - out.count);
+							const uint16_t take = static_cast<uint16_t>(std::min<uint32_t>(avail, space));
+							GatherDenseAggregateOutputBatch(global.layout, segment_tdc,
+								local.source_cursor, take, out, out.count);
+							local.source_cursor += take;
+							out.count = static_cast<uint16_t>(out.count + take);
 						}
-					}
+						else
+						{
+							while (local.source_cursor < segment_rows && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+							{
+								const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
+									local.source_cursor++);
+								GatherDenseAggregateOutput(global.layout, segment_tdc, row, out, out.count++);
+							}
+						}
+					});
 				}
 				PG_CATCH();
 				{

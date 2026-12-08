@@ -31,6 +31,10 @@ using ::yaap::core::WideIntLow64;
 using ::yaap::core::WideIntMul;
 using ::yaap::core::WidthForNumericPrecision;
 
+extern "C" {
+#include "utils/memutils.h"
+}
+
 inline const ::yaap::core::ChunkAllocatorOps &
 PgChunkAllocatorOps() noexcept
 {
@@ -40,8 +44,10 @@ PgChunkAllocatorOps() noexcept
 			MemoryContext mcxt = (ctx != nullptr)
 				? static_cast<MemoryContext>(ctx)
 				: CurrentMemoryContext;
-			return MemoryContextAllocAligned(
-				mcxt, bytes, alignment, zero ? MCXT_ALLOC_ZERO : 0);
+			int flags = zero ? MCXT_ALLOC_ZERO : 0;
+			if (bytes > MaxAllocSize)
+				flags |= MCXT_ALLOC_HUGE;
+			return MemoryContextAllocAligned(mcxt, bytes, alignment, flags);
 		},
 		[](void *, void *ptr) noexcept {
 			if (ptr != nullptr)

@@ -35,6 +35,7 @@ extern "C" {
 
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -75,12 +76,10 @@ namespace binder_detail {
 inline std::string
 LookupProcNameStr(Oid fn_oid)
 {
-	char *nm = get_func_name(fn_oid);
-	if (nm == nullptr)
+	ScopedPallocPtr<char> nm(InvokePgKernelCall([&]() { return get_func_name(fn_oid); }));
+	if (!nm)
 		return "";
-	std::string out(nm);
-	pfree(nm);
-	return out;
+	return std::string(nm.get());
 }
 
 

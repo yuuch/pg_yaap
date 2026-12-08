@@ -11,6 +11,7 @@ extern bool pg_yaap_trace_execution_path;
 
 #include <algorithm>
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/meta_pipeline.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
@@ -335,13 +336,15 @@ PhysicalDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 				ereport(ERROR, (errmsg("pg_yaap: delim segment read lease failed")));
 			PG_TRY();
 			{
-				while (local.segment_row_cursor < segment_rows &&
-					   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
-				{
-					const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
-						local.segment_row_cursor++);
-					Gather(global.layout, segment_tdc, row, out, out.count++);
-				}
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+					while (local.segment_row_cursor < segment_rows &&
+						   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+					{
+						const uint8_t *row = TupleDataCollectionGetRowConst(segment_tdc,
+							local.segment_row_cursor++);
+						Gather(global.layout, segment_tdc, row, out, out.count++);
+					}
+				});
 			}
 			PG_CATCH();
 			{

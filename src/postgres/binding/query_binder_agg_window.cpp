@@ -1385,7 +1385,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			yaap::OrderByNode order_node;
 			order_node.nulls_first = sgc->nulls_first;
 			bool asc = true;
-			if (pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+			if (InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc); }))
 				order_node.ascending = asc;
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)

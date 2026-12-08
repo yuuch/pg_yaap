@@ -9,12 +9,10 @@ namespace {
 inline std::string
 LookupOpNameStr(Oid opno)
 {
-	char *nm = get_opname(opno);
-	if (nm == nullptr)
+	ScopedPallocPtr<char> nm(InvokePgKernelCall([&]() { return get_opname(opno); }));
+	if (!nm)
 		return "";
-	std::string out(nm);
-	pfree(nm);
-	return out;
+	return std::string(nm.get());
 }
 
 inline std::unique_ptr<yaap::Expression>
@@ -306,7 +304,7 @@ IsPrefixSliceFunc(Oid funcid, ::List *args)
 	if (args == nullptr || list_length(args) != 3)
 		return false;
 	::Node *str_arg = static_cast<::Node *>(list_nth(args, 0));
-	const Oid arg0_oid = exprType(str_arg);
+	const Oid arg0_oid = InvokePgKernelCall([&]() { return exprType(str_arg); });
 	if (arg0_oid != TEXTOID && arg0_oid != VARCHAROID)
 		return false;
 	::Node *start_arg = static_cast<::Node *>(list_nth(args, 1));
@@ -374,15 +372,15 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 	{
 		Oid out_fn = InvalidOid;
 		bool is_varlena = false;
-		getTypeOutputInfo(static_cast<Oid>(tb.canonical_oid), &out_fn, &is_varlena);
+		InvokePgKernelCall([&]() {
+			getTypeOutputInfo(static_cast<Oid>(tb.canonical_oid), &out_fn, &is_varlena);
+		});
 		if (OidIsValid(out_fn))
 		{
-			char *printed = OidOutputFunctionCall(out_fn, value);
-			if (printed != nullptr)
-			{
-				text_val.assign(printed);
-				pfree(printed);
-			}
+			ScopedPallocPtr<char> printed(
+				InvokePgKernelCall([&]() { return OidOutputFunctionCall(out_fn, value); }));
+			if (printed)
+				text_val.assign(printed.get());
 		}
 	}
 
@@ -431,13 +429,13 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 			if (raw_vl == nullptr)
 				throw yaap::UnsupportedQueryException("Unsupported query shape: null NUMERIC constant");
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(value) : raw_vl;
+			ScopedPallocPtr<struct varlena> packed_guard(
+				VARATT_IS_EXTENDED(raw_vl)
+					? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); })
+					: raw_vl,
+				raw_vl);
+			struct varlena *packed_vl = packed_guard.get();
 			Datum unpacked_datum = PointerGetDatum(packed_vl);
-			struct PackedCleanup {
-				struct varlena *raw;
-				struct varlena *packed;
-				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
-			} cleanup{raw_vl, packed_vl};
 
 			if (yaap::postgres::PgNumericIsSpecial(packed_vl))
 			{
@@ -496,10 +494,11 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 		case LogicalTypeId::VARBINARY:
 		{
 			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-			struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+			ScopedPallocPtr<struct varlena> packed_guard(
+				InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); }),
+				raw);
+			struct varlena *packed = packed_guard.get();
 			out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
-			if (packed != raw)
-				pfree(packed);
 			break;
 		}
 		case LogicalTypeId::UUID:
@@ -543,10 +542,11 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			else if (tb.codec.kind == PgCodecKind::kVarlenaPassThrough)
 			{
 				struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-				struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+				ScopedPallocPtr<struct varlena> packed_guard(
+					InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); }),
+					raw);
+				struct varlena *packed = packed_guard.get();
 				out->val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
-				if (packed != raw)
-					pfree(packed);
 			}
 			else if (tb.codec.kind == PgCodecKind::kCString)
 			{
@@ -619,13 +619,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			var_lt);
 		if (rte != nullptr && rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
 		{
-			Relation relation = RelationIdGetRelation(rte->relid);
-			if (relation != nullptr)
+			ScopedRelation relation = ScopedRelation::FromRelcache(rte->relid);
+			if (relation)
 			{
-				TupleDesc desc = RelationGetDescr(relation);
+				TupleDesc desc = RelationGetDescr(relation.get());
 				if (var->varattno <= desc->natts)
 					result->not_null = TupleDescAttr(desc, var->varattno - 1)->attnotnull;
-				RelationClose(relation);
 			}
 		}
 		return result;
@@ -643,9 +642,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 2)));
 			if (!base_expr || !len_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind substring prefix arguments");
+			const int32 fn_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
-				exprTypmod(pg_expr),
+				fn_typmod,
 				static_cast<uint32_t>(func->funccollid),
 				type_registry_).logical_type;
 			auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -667,7 +667,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				 func->funcid == F_NUMERIC_INT4 ||
 				 func->funcid == F_NUMERIC_INT8) &&
 				!c0->constisnull &&
-				exprTypmod(pg_expr) < VARHDRSZ &&
+				InvokePgKernelCall([&]() { return exprTypmod(pg_expr); }) < VARHDRSZ &&
 				(c0->consttype == INT2OID || c0->consttype == INT4OID || c0->consttype == INT8OID))
 			{
 				const int64_t v = (c0->consttype == INT2OID)
@@ -720,10 +720,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			translated_args.push_back(std::move(ch));
 		}
 
+		const int32 fn_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 		return FunctionBinder::BindFuncExpr(
 			static_cast<uint32_t>(func->funcid),
 			static_cast<uint32_t>(func->funcresulttype),
-			exprTypmod(pg_expr),
+			fn_typmod,
 			static_cast<uint32_t>(func->funccollid),
 			static_cast<uint32_t>(func->inputcollid),
 			std::move(translated_args),
@@ -735,7 +736,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		std::vector<std::unique_ptr<yaap::Expression>> args;
@@ -821,11 +822,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
+		const int32 op_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 		return FunctionBinder::BindOpExpr(
 			op_name.c_str(),
 			static_cast<uint32_t>(op->opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
-			exprTypmod(pg_expr),
+			op_typmod,
 			static_cast<uint32_t>(op->opcollid),
 			static_cast<uint32_t>(op->inputcollid),
 			std::move(args),
@@ -835,7 +837,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, DistinctExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported DistinctExpr arity");
 
@@ -901,7 +903,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, NullIfExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported NullIfExpr arity");
 
@@ -912,12 +914,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (ExpressionContainsSubquery(a.get()))
 			throw yaap::UnsupportedQueryException("Unsupported subquery inside NullIfExpr");
 
+		const Oid ni_type = InvokePgKernelCall([&]() { return exprType(pg_expr); });
+		const int32 ni_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
+		const Oid ni_coll = InvokePgKernelCall([&]() { return exprCollation(pg_expr); });
 		LogicalType ret_lt = TypeBinder::BindType(
-			static_cast<uint32_t>(exprType(pg_expr)),
-			exprTypmod(pg_expr),
-			static_cast<uint32_t>(exprCollation(pg_expr)),
+			static_cast<uint32_t>(ni_type),
+			ni_typmod,
+			static_cast<uint32_t>(ni_coll),
 			type_registry_).logical_type;
-		if (exprTypmod(pg_expr) < VARHDRSZ)
+		if (ni_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
 
 		auto a_else = CastOrAdoptType(a->Copy(), ret_lt, type_registry_);
@@ -984,27 +989,37 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (con->constisnull)
 				return std::make_unique<yaap::BoundConstantExpression>(
 					yaap::core::Value::Null(LogicalType::Boolean()));
-			Oid elem_type = get_element_type(con->consttype);
+			Oid elem_type = InvokePgKernelCall([&]() { return get_element_type(con->consttype); });
 			if (!OidIsValid(elem_type))
 				throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr non-array RHS");
 			int16 typlen = 0;
 			bool typbyval = false;
 			char typalign = 0;
-			get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
-			Datum *datums = nullptr;
-			bool *nulls = nullptr;
+			InvokePgKernelCall([&]() {
+				get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
+			});
+			Datum *datums_raw = nullptr;
+			bool *nulls_raw = nullptr;
 			int nelems = 0;
-			deconstruct_array(DatumGetArrayTypeP(con->constvalue),
-							  elem_type, typlen, typbyval, typalign,
-							  &datums, &nulls, &nelems);
+			InvokePgKernelCall([&]() {
+				ArrayType *arr_val = DatumGetArrayTypeP(con->constvalue);
+				deconstruct_array(arr_val,
+								  elem_type, typlen, typbyval, typalign,
+								  &datums_raw, &nulls_raw, &nelems);
+				if (reinterpret_cast<struct varlena *>(arr_val) !=
+					reinterpret_cast<struct varlena *>(DatumGetPointer(con->constvalue)))
+					pfree(arr_val);
+			});
+			ScopedPallocPtr<Datum> datums(datums_raw);
+			ScopedPallocPtr<bool> nulls(nulls_raw);
 			elems.reserve(static_cast<size_t>(nelems));
 			for (int i = 0; i < nelems; ++i)
 				elems.push_back(BindConstDatum(
 					static_cast<uint32_t>(elem_type),
 					-1,
 					static_cast<uint32_t>(saop->inputcollid),
-					static_cast<uintptr_t>(datums[i]),
-					nulls[i]));
+					static_cast<uintptr_t>(datums.get()[i]),
+					nulls.get()[i]));
 		}
 		else
 		{
@@ -1037,14 +1052,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr exceeds rewrite threshold or contains subquery");
 
 		const std::string opname = LookupOpNameStr(saop->opno);
-		const Oid opfuncid = get_opcode(saop->opno);
+		const Oid opfuncid = InvokePgKernelCall([&]() { return get_opcode(saop->opno); });
 		if (opname.empty() || !OidIsValid(opfuncid))
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr missing operator proc");
 
 		const yaap::BoundColumnRefExpression *base = nullptr;
 		int prefix_len = 0;
 		const bool det_coll =
-			!OidIsValid(saop->inputcollid) || get_collation_isdeterministic(saop->inputcollid);
+			!OidIsValid(saop->inputcollid) ||
+			InvokePgKernelCall([&]() { return get_collation_isdeterministic(saop->inputcollid); });
 		if (saop->useOr && opfuncid == F_TEXTEQ && det_coll &&
 			GetDatabaseEncoding() == PG_UTF8 &&
 			IsPrefixSliceExpr(lhs.get(), base, prefix_len) &&
@@ -1056,7 +1072,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				if (c->IsNull() ||
 					c->Text().size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-					pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size())) != prefix_len)
+					InvokePgKernelCall([&]() {
+						return pg_mbstrlen_with_len(c->Text().data(), static_cast<int>(c->Text().size()));
+					}) != prefix_len)
 				{
 					prefix_ok = false;
 					break;
@@ -1170,28 +1188,36 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		int16 typlen = 0;
 		bool typbyval = false;
 		char typalign = 0;
-		get_typlenbyvalalign(arr->element_typeid, &typlen, &typbyval, &typalign);
+		InvokePgKernelCall([&]() {
+			get_typlenbyvalalign(arr->element_typeid, &typlen, &typbyval, &typalign);
+		});
 
-		Datum *datums = static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
-		bool *nulls = static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
+		ScopedPallocPtr<Datum> datums(InvokePgKernelCall([&]() {
+			return static_cast<Datum *>(palloc0(sizeof(Datum) * std::max(1, n)));
+		}));
+		ScopedPallocPtr<bool> nulls(InvokePgKernelCall([&]() {
+			return static_cast<bool *>(palloc0(sizeof(bool) * std::max(1, n)));
+		}));
 		for (int i = 0; i < n; ++i)
 		{
-			datums[i] = const_elems[static_cast<size_t>(i)]->constvalue;
-			nulls[i] = const_elems[static_cast<size_t>(i)]->constisnull;
+			datums.get()[i] = const_elems[static_cast<size_t>(i)]->constvalue;
+			nulls.get()[i] = const_elems[static_cast<size_t>(i)]->constisnull;
 		}
 		int dim = n;
 		int lbound = 1;
-		ArrayType *pg_arr = (n == 0)
-			? construct_empty_array(arr->element_typeid)
-			: construct_md_array(datums, nulls, 1, &dim, &lbound,
-								 arr->element_typeid, typlen, typbyval, typalign);
-		pfree(datums);
-		pfree(nulls);
+		ScopedPallocPtr<ArrayType> pg_arr(InvokePgKernelCall([&]() {
+			return (n == 0)
+				? construct_empty_array(arr->element_typeid)
+				: construct_md_array(datums.get(), nulls.get(), 1, &dim, &lbound,
+									 arr->element_typeid, typlen, typbyval, typalign);
+		}));
+		datums.Reset();
+		nulls.Reset();
 		return BindConstDatum(
 			static_cast<uint32_t>(arr->array_typeid),
 			-1,
 			static_cast<uint32_t>(arr->array_collid),
-			static_cast<uintptr_t>(PointerGetDatum(pg_arr)),
+			static_cast<uintptr_t>(PointerGetDatum(pg_arr.get())),
 			false);
 	}
 
@@ -1235,9 +1261,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(coercion->arg));
 		if (!inner)
 			return nullptr;
-		const Oid src_oid = coercion->arg ? exprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
-		const int32 src_tm = coercion->arg ? exprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
-		const Oid src_coll = coercion->arg ? exprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
+		::Node *arg_node = reinterpret_cast<::Node *>(coercion->arg);
+		const Oid src_oid = arg_node ? InvokePgKernelCall([&]() { return exprType(arg_node); }) : InvalidOid;
+		const int32 src_tm = arg_node ? InvokePgKernelCall([&]() { return exprTypmod(arg_node); }) : -1;
+		const Oid src_coll = arg_node ? InvokePgKernelCall([&]() { return exprCollation(arg_node); }) : InvalidOid;
 		return FunctionBinder::BindCoerceViaIO(
 			std::move(inner),
 			static_cast<uint32_t>(src_oid), src_tm, static_cast<uint32_t>(src_coll),
@@ -1249,7 +1276,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoerceToDomain))
 	{
 		CoerceToDomain *ctd = reinterpret_cast<CoerceToDomain *>(pg_expr);
-		if (DomainHasConstraints(ctd->resulttype))
+		if (InvokePgKernelCall([&]() { return DomainHasConstraints(ctd->resulttype); }))
 			throw yaap::UnsupportedQueryException("Unsupported query shape: CoerceToDomain with constraints");
 		auto inner = BindExpression(reinterpret_cast<::Node *>(ctd->arg));
 		if (!inner)
@@ -1268,9 +1295,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(collate->arg));
 		if (!inner)
 			return nullptr;
+		const Oid coll_type = InvokePgKernelCall([&]() { return exprType(pg_expr); });
+		const int32 coll_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 		const LogicalType dst = TypeBinder::BindType(
-			static_cast<uint32_t>(exprType(pg_expr)),
-			exprTypmod(pg_expr),
+			static_cast<uint32_t>(coll_type),
+			coll_typmod,
 			static_cast<uint32_t>(collate->collOid),
 			type_registry_).logical_type;
 		if (inner->return_type.id == dst.id &&
@@ -1286,7 +1315,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoalesceExpr))
 	{
 		CoalesceExpr *coalesce_expr = reinterpret_cast<CoalesceExpr *>(pg_expr);
-		const int32 coal_typmod = exprTypmod(pg_expr);
+		const int32 coal_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(coalesce_expr->coalescetype),
 			coal_typmod,
@@ -1336,7 +1365,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CaseExpr))
 	{
 		CaseExpr *case_expr = reinterpret_cast<CaseExpr *>(pg_expr);
-		const int32 case_typmod = exprTypmod(pg_expr);
+		const int32 case_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(case_expr->casetype),
 			case_typmod,
@@ -1522,10 +1551,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (sublink->subLinkType == EXPR_SUBLINK || sublink->subLinkType == ROWCOMPARE_SUBLINK ||
 			sublink->subLinkType == MULTIEXPR_SUBLINK)
 		{
+			const Oid sl_type = InvokePgKernelCall([&]() { return exprType(pg_expr); });
+			const int32 sl_typmod = InvokePgKernelCall([&]() { return exprTypmod(pg_expr); });
+			const Oid sl_coll = InvokePgKernelCall([&]() { return exprCollation(pg_expr); });
 			sublink_lt = TypeBinder::BindType(
-				static_cast<uint32_t>(exprType(pg_expr)),
-				exprTypmod(pg_expr),
-				static_cast<uint32_t>(exprCollation(pg_expr)),
+				static_cast<uint32_t>(sl_type),
+				sl_typmod,
+				static_cast<uint32_t>(sl_coll),
 				type_registry_).logical_type;
 		}
 		auto subquery_expr = std::make_unique<yaap::BoundSubqueryExpression>(

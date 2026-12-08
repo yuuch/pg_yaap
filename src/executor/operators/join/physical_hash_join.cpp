@@ -1,4 +1,5 @@
 #include "operators/join/physical_hash_join_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -2077,27 +2078,29 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 			PG_TRY();
 			{
-				for (; row_idx < batch_end; ++row_idx)
-				{
-					const uint8_t *src_key_row = TupleDataCollectionGetRowConst(local.build_keys, row_idx);
-					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
-					EnsureJoinGlobalCapacity(ctx,
-						global,
-						src_key_row,
-						local.build_keys,
-						src_row,
-						local.build_rows);
-					uint8_t *dst_key_row = nullptr;
-					uint8_t *dst_row = nullptr;
-					const uint32_t key_appended = TupleDataCollectionAppendRow(global.build_keys, &dst_key_row);
-					const uint32_t appended = TupleDataCollectionAppendRow(global.build_rows, &dst_row);
-					if (key_appended == TDC_INVALID_ROW_INDEX)
-						elog(ERROR, "pg_yaap: hash join global build key row capacity exceeded during combine");
-					if (appended == TDC_INVALID_ROW_INDEX)
-						elog(ERROR, "pg_yaap: hash join global build row capacity exceeded during combine");
-					CopyBuildRow(global.build_key_layout, local.build_keys, src_key_row, global.build_keys, dst_key_row);
-					CopyBuildRow(global.build_layout, local.build_rows, src_row, global.build_rows, dst_row);
-				}
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+					for (; row_idx < batch_end; ++row_idx)
+					{
+						const uint8_t *src_key_row = TupleDataCollectionGetRowConst(local.build_keys, row_idx);
+						const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
+						EnsureJoinGlobalCapacity(ctx,
+							global,
+							src_key_row,
+							local.build_keys,
+							src_row,
+							local.build_rows);
+						uint8_t *dst_key_row = nullptr;
+						uint8_t *dst_row = nullptr;
+						const uint32_t key_appended = TupleDataCollectionAppendRow(global.build_keys, &dst_key_row);
+						const uint32_t appended = TupleDataCollectionAppendRow(global.build_rows, &dst_row);
+						if (key_appended == TDC_INVALID_ROW_INDEX)
+							elog(ERROR, "pg_yaap: hash join global build key row capacity exceeded during combine");
+						if (appended == TDC_INVALID_ROW_INDEX)
+							elog(ERROR, "pg_yaap: hash join global build row capacity exceeded during combine");
+						CopyBuildRow(global.build_key_layout, local.build_keys, src_key_row, global.build_keys, dst_key_row);
+						CopyBuildRow(global.build_layout, local.build_rows, src_row, global.build_rows, dst_row);
+					}
+				});
 			}
 			PG_CATCH();
 			{
@@ -2265,44 +2268,46 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
 		PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 		{
-			uint32_t row_idx = 0;
-			for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
-			{
-				if (!DsaPointerIsValid(registry[slot].partition_state_dp))
-					continue;
-				const auto *local_parts = static_cast<const HashJoinLocalPartitionState *>(
-					dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
-				const auto &local_part = local_parts[partition_id];
-				if (!DsaPointerIsValid(local_part.build_key_refs_dp))
-					continue;
-				/* Same slot-major order as the row mapping above. Resolve the
-				 * local block once instead of redoing the mapping for every key. */
-				for (uint32_t local_idx = 0; local_idx < local_part.row_count; ++local_idx, ++row_idx)
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				uint32_t row_idx = 0;
+				for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 				{
-					if ((local_idx & 1023u) == 0)
-						CHECK_FOR_INTERRUPTS();
-					TupleDataCollection *key_store = nullptr;
-					const uint8_t *key_row = AcquireSegmentedHashJoinRowFromRefs(ctx,
-						payload, local_part.build_key_refs_dp, local_idx, &window, true, &key_store);
-					if (key_store == nullptr || key_row == nullptr || row_idx >= part.row_count)
-						elog(ERROR, "pg_yaap: partitioned segmented hash join key row unavailable");
-					uint64_t hash = 0;
-					if (!TryHashSingleJoinKeyRow(global.build_key_layout, key_store, key_row, hash))
-						hash = HashGroupRow(global.build_key_layout, key_store, key_row);
-					if (HashJoinPartitionIndex(hash, payload) != partition_id)
-						elog(ERROR, "pg_yaap: build row assigned to the wrong radix partition");
-					if (cache_keys)
-						std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col.width,
-							key_row + key_col.offset, key_col.width);
-					else
-						salts[row_idx] = HashJoinSalt(hash);
-					const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);
-					links[row_idx] = heads[bucket];
-					heads[bucket] = row_idx;
+					if (!DsaPointerIsValid(registry[slot].partition_state_dp))
+						continue;
+					const auto *local_parts = static_cast<const HashJoinLocalPartitionState *>(
+						dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+					const auto &local_part = local_parts[partition_id];
+					if (!DsaPointerIsValid(local_part.build_key_refs_dp))
+						continue;
+					/* Same slot-major order as the row mapping above. Resolve the
+					 * local block once instead of redoing the mapping for every key. */
+					for (uint32_t local_idx = 0; local_idx < local_part.row_count; ++local_idx, ++row_idx)
+					{
+						if ((local_idx & 1023u) == 0)
+							CHECK_FOR_INTERRUPTS();
+						TupleDataCollection *key_store = nullptr;
+						const uint8_t *key_row = AcquireSegmentedHashJoinRowFromRefs(ctx,
+							payload, local_part.build_key_refs_dp, local_idx, &window, true, &key_store);
+						if (key_store == nullptr || key_row == nullptr || row_idx >= part.row_count)
+							elog(ERROR, "pg_yaap: partitioned segmented hash join key row unavailable");
+						uint64_t hash = 0;
+						if (!TryHashSingleJoinKeyRow(global.build_key_layout, key_store, key_row, hash))
+							hash = HashGroupRow(global.build_key_layout, key_store, key_row);
+						if (HashJoinPartitionIndex(hash, payload) != partition_id)
+							elog(ERROR, "pg_yaap: build row assigned to the wrong radix partition");
+						if (cache_keys)
+							std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col.width,
+								key_row + key_col.offset, key_col.width);
+						else
+							salts[row_idx] = HashJoinSalt(hash);
+						const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);
+						links[row_idx] = heads[bucket];
+						heads[bucket] = row_idx;
+					}
 				}
-			}
-			if (row_idx != part.row_count)
-				elog(ERROR, "pg_yaap: hash join finalize row count mismatch");
+				if (row_idx != part.row_count)
+					elog(ERROR, "pg_yaap: hash join finalize row count mismatch");
+			});
 		}
 		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 		window.Release();
@@ -2563,24 +2568,26 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			HashJoinReadWindow window(ctx, global.payload->segment_arena_dp);
 			PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 			{
-				for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
-				{
-					const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, refs, row_idx);
-					if (ref == nullptr)
-						elog(ERROR, "pg_yaap: direct segmented hash join key ref missing during finalize");
-					TupleDataCollection *tdc = nullptr;
-					const uint8_t *row = AcquireSegmentedHashJoinRow(ctx, global.payload, row_idx,
-						true, &window, &tdc);
-					if (tdc == nullptr || row == nullptr)
-						elog(ERROR, "pg_yaap: direct segmented hash join key row missing during finalize");
-					uint64_t hash = 0;
-					if (!TryHashSingleJoinKeyRow(global.build_key_layout, tdc, row, hash))
-						hash = HashGroupRow(global.build_key_layout, tdc, row);
-					salts[row_idx] = HashJoinSalt(hash);
-					const uint32_t bucket = static_cast<uint32_t>(hash) & (hash_capacity - 1u);
-					links[row_idx] = heads[bucket];
-					heads[bucket] = row_idx;
-				}
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+					for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
+					{
+						const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, refs, row_idx);
+						if (ref == nullptr)
+							elog(ERROR, "pg_yaap: direct segmented hash join key ref missing during finalize");
+						TupleDataCollection *tdc = nullptr;
+						const uint8_t *row = AcquireSegmentedHashJoinRow(ctx, global.payload, row_idx,
+							true, &window, &tdc);
+						if (tdc == nullptr || row == nullptr)
+							elog(ERROR, "pg_yaap: direct segmented hash join key row missing during finalize");
+						uint64_t hash = 0;
+						if (!TryHashSingleJoinKeyRow(global.build_key_layout, tdc, row, hash))
+							hash = HashGroupRow(global.build_key_layout, tdc, row);
+						salts[row_idx] = HashJoinSalt(hash);
+						const uint32_t bucket = static_cast<uint32_t>(hash) & (hash_capacity - 1u);
+						links[row_idx] = heads[bucket];
+						heads[bucket] = row_idx;
+					}
+				});
 			}
 			PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 			window.Release();

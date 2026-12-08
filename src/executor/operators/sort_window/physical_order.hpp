@@ -21,7 +21,7 @@ namespace pipeline {
 struct OpDescriptor;
 
 /* Backend-local PG external sort. Only TDC rows and descriptors cross backends. */
-class TdcExternalSorter {
+class TdcExternalSorter : public PgMemoryContextObject {
 public:
  TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payload_layout,
                    const TupleDataLayout *key_layout, const SortKeyDesc *keys,

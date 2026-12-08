@@ -18,6 +18,7 @@ extern "C" {
 }
 
 #include "postgres/catalog/pg_stats_provider.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "optimizer/rules/optimizer_stats.hpp"
 
 #include <algorithm>
@@ -83,7 +84,7 @@ EstimateBaseRelationCardinality(Relation rel, size_t fallback)
 	BlockNumber pages = 0;
 	double reltuples = 0;
 	double allvisfrac = 0;
-	estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac);
+	InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
 	if (reltuples <= 0)
 		return fallback;
 	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
@@ -132,15 +133,17 @@ CompareDatums(Datum left, Datum right, Oid opno, Oid collation)
 {
 	if (!OidIsValid(opno))
 		return false;
-	FmgrInfo cmp;
-	fmgr_info(get_opcode(opno), &cmp);
-	return DatumGetBool(FunctionCall2Coll(&cmp, collation, left, right));
+	return InvokePgKernelCall([&]() {
+		FmgrInfo cmp;
+		fmgr_info(get_opcode(opno), &cmp);
+		return DatumGetBool(FunctionCall2Coll(&cmp, collation, left, right));
+	});
 }
 
 bool
 DatumEquals(Datum left, Datum right, bool typbyval, int16 typlen)
 {
-	return datumIsEqual(left, right, typbyval, typlen);
+	return InvokePgKernelCall([&]() { return datumIsEqual(left, right, typbyval, typlen); });
 }
 
 bool
@@ -252,20 +255,34 @@ DatumSatisfiesComparison(Datum value,
 bool
 LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, ExtractedStatsSlot &out)
 {
-	AttStatsSlot slot;
-	if (!get_attstatsslot(&slot, statstuple, reqkind, reqop, flags))
+	AttStatsSlot slot{};
+	if (!InvokePgKernelCall([&]() { return get_attstatsslot(&slot, statstuple, reqkind, reqop, flags); }))
 		return false;
+
+	struct ScopedAttStatsSlot {
+		AttStatsSlot *s = nullptr;
+		~ScopedAttStatsSlot() noexcept
+		{
+			if (s != nullptr)
+				free_attstatsslot(s);
+		}
+	} slot_guard{&slot};
 
 	out.valuetype = slot.valuetype;
 	out.stacoll = slot.stacoll;
 	out.staop = slot.staop;
-	get_typlenbyval(slot.valuetype, &out.typlen, &out.typbyval);
+	InvokePgKernelCall([&]() { get_typlenbyval(slot.valuetype, &out.typlen, &out.typbyval); });
 
 	if (flags & ATTSTATSSLOT_VALUES)
 	{
 		out.values.reserve(slot.nvalues);
 		for (int i = 0; i < slot.nvalues; ++i)
-			out.values.push_back(datumCopy(slot.values[i], out.typbyval, out.typlen));
+		{
+			Datum copied = InvokePgKernelCall([&]() {
+				return datumCopy(slot.values[i], out.typbyval, out.typlen);
+			});
+			out.values.push_back(copied);
+		}
 	}
 	if (flags & ATTSTATSSLOT_NUMBERS)
 	{
@@ -273,8 +290,6 @@ LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, Extracted
 		for (int i = 0; i < slot.nnumbers; ++i)
 			out.numbers.push_back(slot.numbers[i]);
 	}
-
-	free_attstatsslot(&slot);
 	return true;
 }
 
@@ -284,8 +299,12 @@ DatumEqualsForColumn(const PgColumnCatalogStats &pg, Datum left, Datum right)
 	if (OidIsValid(pg.equality_op))
 		return CompareDatums(left, right, pg.equality_op, pg.collation_oid);
 	if (pg.type_oid == BPCHAROID)
-		return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
-	return datumIsEqual(left, right, pg.type_by_val, pg.type_len);
+	{
+		return InvokePgKernelCall([&]() {
+			return DatumGetBool(DirectFunctionCall2Coll(bpchareq, pg.collation_oid, left, right));
+		});
+	}
+	return DatumEquals(left, right, pg.type_by_val, pg.type_len);
 }
 
 double
@@ -381,7 +400,8 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 {
 	if (get.relid == 0)
 		return false;
-	Relation rel = RelationIdGetRelation(static_cast<Oid>(get.relid));
+	ScopedRelation rel_guard = ScopedRelation::FromRelcache(static_cast<Oid>(get.relid));
+	Relation rel = rel_guard.get();
 	if (rel == nullptr)
 		return false;
 
@@ -395,19 +415,24 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		if (attr->attisdropped)
 			continue;
 
-		HeapTuple tuple = SearchSysCache3(STATRELATTINH,
-										  ObjectIdGetDatum(static_cast<Oid>(get.relid)),
-										  Int16GetDatum(attno),
-										  BoolGetDatum(false));
+		ScopedSysCacheTuple tuple = ScopedSysCacheTuple::Search3(
+			STATRELATTINH,
+			ObjectIdGetDatum(static_cast<Oid>(get.relid)),
+			Int16GetDatum(attno),
+			BoolGetDatum(false));
 		yaap::ColumnBinding binding{get.table_index, yaap::ProjectionIndex{static_cast<size_t>(attno - 1)}};
 		Oid atttype = InvalidOid;
 		int32 atttypmod = -1;
 		Oid attcollation = InvalidOid;
-		get_atttypetypmodcoll(get.relid, attno, &atttype, &atttypmod, &attcollation);
+		InvokePgKernelCall([&]() {
+			get_atttypetypmodcoll(get.relid, attno, &atttype, &atttypmod, &attcollation);
+		});
 		int16 typLen = 0;
 		bool typByVal = false;
 		char typAlign = 0;
-		get_typlenbyvalalign(atttype, &typLen, &typByVal, &typAlign);
+		InvokePgKernelCall([&]() {
+			get_typlenbyvalalign(atttype, &typLen, &typByVal, &typAlign);
+		});
 
 		auto pg = std::make_shared<PgColumnCatalogStats>();
 		pg->type_oid = atttype;
@@ -423,16 +448,16 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		column.table_name = get.table_name;
 		column.column_name = NameStr(attr->attname);
 
-		if (HeapTupleIsValid(tuple))
+		if (tuple.valid())
 		{
-			auto *pg_stats = reinterpret_cast<Form_pg_statistic>(GETSTRUCT(tuple));
+			auto *pg_stats = reinterpret_cast<Form_pg_statistic>(GETSTRUCT(tuple.get()));
 			column.has_catalog_stats = true;
 			column.distinct.distinct_count = DistinctFromPG(pg_stats->stadistinct, base_cardinality);
 			column.base_distinct_count = column.distinct.distinct_count;
 			column.null_fraction = pg_stats->stanullfrac;
 
 			ExtractedStatsSlot mcv_slot;
-			if (LoadStatsSlot(tuple, STATISTIC_KIND_MCV, InvalidOid,
+			if (LoadStatsSlot(tuple.get(), STATISTIC_KIND_MCV, InvalidOid,
 							  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS, mcv_slot))
 			{
 				pg->equality_op = mcv_slot.staop;
@@ -442,7 +467,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			}
 
 			ExtractedStatsSlot histogram_slot;
-			if (LoadStatsSlot(tuple, STATISTIC_KIND_HISTOGRAM, InvalidOid,
+			if (LoadStatsSlot(tuple.get(), STATISTIC_KIND_HISTOGRAM, InvalidOid,
 							  ATTSTATSSLOT_VALUES, histogram_slot))
 			{
 				pg->sort_op = histogram_slot.staop;
@@ -481,7 +506,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 				column.scalar_min = min_bound;
 				column.scalar_max = max_bound;
 			}
-			ReleaseSysCache(tuple);
+			tuple.Reset();
 		}
 		else
 		{
@@ -495,7 +520,6 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		out_stats.column_stats[yaap::MakeColumnBindingKey(binding)] = std::move(column);
 	}
 
-	RelationClose(rel);
 	return true;
 }
 

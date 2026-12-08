@@ -9,6 +9,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_compat.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
 #include "expression/expression.hpp"
@@ -24,12 +25,15 @@ using namespace yaap::core;
 namespace {
 
 inline uint8_t
-ComputeStringCapabilities(Oid coll_oid) noexcept
+ComputeStringCapabilities(Oid coll_oid)
 {
 	uint8_t caps = kCapPassThroughSafe;
-	if (!OidIsValid(coll_oid) || get_collation_isdeterministic(coll_oid))
+	const bool is_det = !OidIsValid(coll_oid) ||
+		InvokePgKernelCall([&]() { return get_collation_isdeterministic(coll_oid); });
+	if (is_det)
 		caps |= kCapByteHashEq;
-	if (pg_yaap_compat_collation_is_c(coll_oid))
+	const bool is_c = InvokePgKernelCall([&]() { return pg_yaap_compat_collation_is_c(coll_oid); });
+	if (is_c)
 		caps |= kCapByteOrderable;
 	return caps;
 }
@@ -53,22 +57,24 @@ TypeBinder::TryBindType(uint32_t type_oid,
 		return false;
 
 	int32 peeled_typmod = typmod;
-	Oid canonical = getBaseTypeAndTypmod(static_cast<Oid>(type_oid), &peeled_typmod);
+	Oid canonical = InvokePgKernelCall([&]() {
+		return getBaseTypeAndTypmod(static_cast<Oid>(type_oid), &peeled_typmod);
+	});
 	if (!OidIsValid(canonical))
 		canonical = static_cast<Oid>(type_oid);
 
-	HeapTuple tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(canonical));
-	if (!HeapTupleIsValid(tp))
+	ScopedSysCacheTuple tp = ScopedSysCacheTuple::Search1(TYPEOID, ObjectIdGetDatum(canonical));
+	if (!tp.valid())
 		return false;
 
-	Form_pg_type tform = reinterpret_cast<Form_pg_type>(GETSTRUCT(tp));
+	Form_pg_type tform = reinterpret_cast<Form_pg_type>(GETSTRUCT(tp.get()));
 	const char typtype = tform->typtype;
 	const int16 typlen = tform->typlen;
 	const bool typbyval = tform->typbyval;
 	const bool typisdefined = tform->typisdefined;
 	const Oid typcollation = tform->typcollation;
 	std::string typname(NameStr(tform->typname));
-	ReleaseSysCache(tp);
+	tp.Reset();
 
 	if (!typisdefined || typtype == TYPTYPE_PSEUDO || canonical == UNKNOWNOID)
 		return false;

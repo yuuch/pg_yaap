@@ -98,7 +98,7 @@ void ResetDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk,
 							   const DeformProgram &second);
 void NoteDeformDecimalSpecial(DataChunk<DEFAULT_CHUNK_SIZE> &chunk, const DeformProgram &program);
 
-class DataChunkDeformer {
+class DataChunkDeformer : public PgMemoryContextObject {
 public:
 	DataChunkDeformer(TupleDesc desc, const DeformProgram *program);
 	void set_jit_func(JitDeformFunc f) { jit_func_ = f; }

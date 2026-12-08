@@ -1866,14 +1866,14 @@ QueryBinder::EstimateBaseCardinality(::RangeTblEntry *rte)
 {
 	if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
 		return 0;
-	Relation rel = relation_open(rte->relid, NoLock);
+	ScopedRelation rel_guard = ScopedRelation::Open(rte->relid, NoLock);
+	Relation rel = rel_guard.get();
 	if (rel == nullptr)
 		return 0;
 	BlockNumber pages = 0;
 	double reltuples = 0;
 	double allvisfrac = 0;
-	estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac);
-	relation_close(rel, NoLock);
+	InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
 	if (reltuples <= 0)
 		return 0;
 	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
@@ -1975,19 +1975,11 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (rte->rtekind == RTE_RELATION)
 		{
-			struct RelationCloseGuard {
-				Relation rel = nullptr;
-				~RelationCloseGuard()
-				{
-					if (rel != nullptr)
-						relation_close(rel, NoLock);
-				}
-			};
 			if (!OidIsValid(rte->relid))
 				throw yaap::UnsupportedQueryException("Unsupported relation RTE without valid relid");
 
-			RelationCloseGuard rel_guard{relation_open(rte->relid, NoLock)};
-			Relation rel = rel_guard.rel;
+			ScopedRelation rel_guard = ScopedRelation::Open(rte->relid, NoLock);
+			Relation rel = rel_guard.get();
 			if (rel == nullptr || rel->rd_rel == nullptr)
 				throw yaap::UnsupportedQueryException("Failed to open scanned relation");
 			if (rel->rd_rel->relkind != RELKIND_RELATION && rel->rd_rel->relkind != RELKIND_MATVIEW)
@@ -2229,7 +2221,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				? list_nth_oid(setop_stmt->colCollations, static_cast<int>(idx))
 				: InvalidOid;
 			common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
-			if (type_is_collatable(col_oid) && !OidIsValid(col_coll))
+			if (InvokePgKernelCall([&]() { return type_is_collatable(col_oid); }) && !OidIsValid(col_coll))
 			{
 				common.capabilities &= static_cast<uint8_t>(
 					~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
@@ -2523,7 +2515,7 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		yaap::OrderByNode order_node;
 		order_node.nulls_first = sgc->nulls_first;
 		bool asc = true;
-		if (pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+		if (InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc); }))
 			order_node.ascending = asc;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
 		{

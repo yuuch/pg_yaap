@@ -29,7 +29,7 @@ struct NativeKernelMeta {
 	SelectFn select_fn = nullptr;
 };
 
-class HostScalarFunction {
+class HostScalarFunction : public CoreHostObject {
 public:
 	explicit HostScalarFunction(FunctionProperties props) : props_(props) {}
 	virtual ~HostScalarFunction() = default;

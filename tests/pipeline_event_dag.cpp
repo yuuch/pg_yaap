@@ -33,6 +33,8 @@ extern "C" {
 sigjmp_buf *PG_exception_stack = nullptr;
 ErrorContextCallback *error_context_stack = nullptr;
 MemoryContext CurrentMemoryContext = nullptr;
+MemoryContext ErrorContext = nullptr;
+MemoryContext TopMemoryContext = nullptr;
 
 static PGPROC g_procs[8];
 static pg_atomic_uint32 *g_leader_wakes = nullptr;
@@ -50,7 +52,50 @@ extern "C" {
 
 void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
 void *MemoryContextAllocZero(MemoryContext, Size size) { return std::calloc(1, size ? size : 1); }
+void *MemoryContextAllocExtended(MemoryContext, Size size, int flags) {
+    if (flags & MCXT_ALLOC_ZERO)
+        return std::calloc(1, size ? size : 1);
+    return std::malloc(size ? size : 1);
+}
+void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags) {
+    const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
+    const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
+    void *ptr = nullptr;
+    if (posix_memalign(&ptr, align, rounded) != 0)
+        std::abort();
+    if (flags & MCXT_ALLOC_ZERO)
+        std::memset(ptr, 0, rounded);
+    return ptr;
+}
+void *palloc(Size size) { return std::malloc(size ? size : 1); }
+char *pstrdup(const char *in) {
+    const size_t n = std::strlen(in) + 1;
+    char *out = static_cast<char *>(palloc(n));
+    std::memcpy(out, in, n);
+    return out;
+}
 void pfree(void *ptr) { std::free(ptr); }
+MemoryContext AllocSetContextCreateInternal(MemoryContext, const char *, Size, Size, Size) { return nullptr; }
+ErrorData *CopyErrorData(void) { return nullptr; }
+void FlushErrorState(void) {}
+void FreeErrorData(ErrorData *edata) { std::free(edata); }
+void ReThrowError(ErrorData *) {
+    if (PG_exception_stack != nullptr)
+        siglongjmp(*PG_exception_stack, 1);
+    std::abort();
+}
+bool errstart(int elevel, const char *) {
+    g_last_error[0] = '\0';
+    return elevel >= ERROR;
+}
+int errcode(int) { return 0; }
+int errmsg(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ::vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    va_end(ap);
+    return 0;
+}
 
 dsa_pointer dsa_allocate_extended(dsa_area *, size_t size, int flags) {
     assert(g_dsa_base != nullptr);
@@ -87,6 +132,7 @@ void SetLatch(Latch *latch) {
 }
 
 #undef fprintf
+#undef snprintf
 #undef vfprintf
 #undef vsnprintf
 
@@ -97,6 +143,14 @@ void ExceptionalCondition(const char *cond, const char *file, int line) {
 
 int pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args) {
     return ::vsnprintf(str, count, fmt, args);
+}
+
+int pg_snprintf(char *str, size_t count, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = ::vsnprintf(str, count, fmt, ap);
+    va_end(ap);
+    return r;
 }
 
 int pg_fprintf(FILE *stream, const char *fmt, ...) {

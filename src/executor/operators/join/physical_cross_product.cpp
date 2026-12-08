@@ -12,6 +12,7 @@ extern bool pg_yaap_trace_execution_path;
 #include <cstring>
 
 #include "common/cancel.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/meta_pipeline.hpp"
 #include "operators/join/physical_hash_join_fast_probe.hpp"
@@ -505,41 +506,43 @@ PhysicalCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
-			auto *first = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, global.payload->segment_first_desc_dp));
-			auto *tail = static_cast<buffer::YaapSharedSegmentDesc *>(
-				dsa_get_address(ctx.dsa, global.payload->segment_desc_dp));
-			if (first == nullptr || tail == nullptr || !DsaPointerIsValid(tail->payload_dp))
-				elog(ERROR, "pg_yaap: cross product segment chain missing");
-			auto *tail_store = static_cast<TupleDataCollection *>(
-				dsa_get_address(ctx.dsa, tail->payload_dp));
-			buffer::YaapSegmentedTdc writer;
-			buffer::YaapSegmentedTdcInit(&writer, global.payload->segment_arena_dp,
-				global.right_layout_dp, ExecutionTaskSlot(ctx),
-				tail_store->row_width, tail_store->row_capacity, tail_store->heap_capacity);
-			writer.first = {first->arena_id, first->segment_id, first->generation};
-			writer.active = {tail->arena_id, tail->segment_id, tail->generation};
-			writer.segment_count = 1;
-			writer.row_count = global.payload->segment_row_count;
-			for (uint32_t row_idx = 0; row_idx < local_row_count; ++row_idx)
-			{
-				const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
-				buffer::YaapSegmentedRowHandle handle;
-				TupleDataCollection *dst_store = nullptr;
-				uint8_t *dst_row = nullptr;
-				if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, ResolveBufferState(ctx),
-					&writer, TupleDataCollectionRequiredHeapBytesForRow(global.right_layout,
-						local.build_rows, src_row), &handle, &dst_store, &dst_row))
-					ereport(ERROR, (errmsg("pg_yaap: cross product segmented build append failed")));
-				CopyBuildRow(global.right_layout, local.build_rows, src_row, dst_store, dst_row);
-				++global.payload->segment_row_count;
-			}
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			auto *new_tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
-				global.payload->segment_arena_dp, writer.active);
-			global.payload->segment_desc_dp = new_tail->self_dp;
-			global.payload->segment_id = new_tail->segment_id;
-			global.payload->segment_generation = new_tail->generation;
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				auto *first = static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(ctx.dsa, global.payload->segment_first_desc_dp));
+				auto *tail = static_cast<buffer::YaapSharedSegmentDesc *>(
+					dsa_get_address(ctx.dsa, global.payload->segment_desc_dp));
+				if (first == nullptr || tail == nullptr || !DsaPointerIsValid(tail->payload_dp))
+					elog(ERROR, "pg_yaap: cross product segment chain missing");
+				auto *tail_store = static_cast<TupleDataCollection *>(
+					dsa_get_address(ctx.dsa, tail->payload_dp));
+				buffer::YaapSegmentedTdc writer;
+				buffer::YaapSegmentedTdcInit(&writer, global.payload->segment_arena_dp,
+					global.right_layout_dp, ExecutionTaskSlot(ctx),
+					tail_store->row_width, tail_store->row_capacity, tail_store->heap_capacity);
+				writer.first = {first->arena_id, first->segment_id, first->generation};
+				writer.active = {tail->arena_id, tail->segment_id, tail->generation};
+				writer.segment_count = 1;
+				writer.row_count = global.payload->segment_row_count;
+				for (uint32_t row_idx = 0; row_idx < local_row_count; ++row_idx)
+				{
+					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
+					buffer::YaapSegmentedRowHandle handle;
+					TupleDataCollection *dst_store = nullptr;
+					uint8_t *dst_row = nullptr;
+					if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, ResolveBufferState(ctx),
+						&writer, TupleDataCollectionRequiredHeapBytesForRow(global.right_layout,
+							local.build_rows, src_row), &handle, &dst_store, &dst_row))
+						ereport(ERROR, (errmsg("pg_yaap: cross product segmented build append failed")));
+					CopyBuildRow(global.right_layout, local.build_rows, src_row, dst_store, dst_row);
+					++global.payload->segment_row_count;
+				}
+				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+				auto *new_tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
+					global.payload->segment_arena_dp, writer.active);
+				global.payload->segment_desc_dp = new_tail->self_dp;
+				global.payload->segment_id = new_tail->segment_id;
+				global.payload->segment_generation = new_tail->generation;
+			});
 		}
 		PG_CATCH();
 		{
@@ -561,23 +564,25 @@ PhysicalCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
-			/* Another completed RUN may have grown the shared TDC. The shared
-			 * root is authoritative, not this task's earlier wrapper snapshot. */
-			global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
-			for (; row_idx < batch_end; ++row_idx)
-			{
-				const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
-				while (TdcNeedsGrowForStoredRow(global.right_layout,
-						global.build_rows,
-						local.build_rows,
-						src_row))
-					global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
-						global.build_rows, global.build_rows->row_capacity + 1u, &global.payload->build_rows_dp);
-				uint8_t *dst_row = nullptr;
-				if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
-					elog(ERROR, "pg_yaap: cross product global build row capacity exceeded during combine");
-				CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
-			}
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				/* Another completed RUN may have grown the shared TDC. The shared
+				 * root is authoritative, not this task's earlier wrapper snapshot. */
+				global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
+				for (; row_idx < batch_end; ++row_idx)
+				{
+					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
+					while (TdcNeedsGrowForStoredRow(global.right_layout,
+							global.build_rows,
+							local.build_rows,
+							src_row))
+						global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
+							global.build_rows, global.build_rows->row_capacity + 1u, &global.payload->build_rows_dp);
+					uint8_t *dst_row = nullptr;
+					if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
+						elog(ERROR, "pg_yaap: cross product global build row capacity exceeded during combine");
+					CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
+				}
+			});
 		}
 		PG_CATCH();
 		{

@@ -327,12 +327,15 @@ DecodeDeformTarget(TupleDesc desc,
 			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
 				? pg_detoast_datum_packed(const_cast<struct varlena *>(vl))
 				: const_cast<struct varlena *>(vl);
+			struct DetoastGuard {
+				const struct varlena *raw;
+				struct varlena *packed;
+				~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+			} guard{vl, detoasted};
 			const char *bytes = VARDATA_ANY(detoasted);
 			uint32_t len = (uint32_t) VARSIZE_ANY_EXHDR(detoasted);
 			VecStringRef ref = bindings.owner_chunk->store_string_bytes(bytes, len);
 			((VecStringRef *) bindings.columns_data[t.dst_col])[row_idx] = ref;
-			if (detoasted != vl)
-				pfree(detoasted);
 			break;
 		}
 

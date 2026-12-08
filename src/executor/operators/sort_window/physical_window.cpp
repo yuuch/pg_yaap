@@ -819,7 +819,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         const SortKeyDesc *order_keys,
                         uint16_t n_order_keys,
                         const WindowFuncDesc &wf,
-                        const std::vector<WindowRowPtr> &rows,
+                        const PgVector<WindowRowPtr> &rows,
                         size_t run_start,
                         size_t run_end,
                         WindowFuncOutputCol &out)
@@ -1504,7 +1504,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 	const uint8_t *rows_base = buf.row_bytes.data();
 	const char *heap_base = buf.str_heap.data();
 
-	std::vector<uint32_t> idx(buf.row_count);
+	PgVector<uint32_t> idx(buf.row_count);
 	for (uint32_t i = 0; i < buf.row_count; ++i)
 		idx[i] = i;
 
@@ -1547,7 +1547,7 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		return true;
 	};
 
-	std::vector<uint32_t> keep;
+	PgVector<uint32_t> keep;
 	keep.reserve(std::min<size_t>(buf.row_count, static_cast<size_t>(rank_limit) * 16));
 	size_t run_start = 0;
 	while (run_start < idx.size())
@@ -1593,8 +1593,8 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 		run_start = run_end;
 	}
 
-	std::vector<uint8_t> new_rows(keep.size() * row_w);
-	std::vector<char> new_heap;
+	PgVector<uint8_t> new_rows(keep.size() * row_w);
+	PgVector<char> new_heap;
 	new_heap.reserve(std::min<size_t>(buf.str_heap.size(), keep.size() * 64));
 	for (size_t k = 0; k < keep.size(); ++k)
 	{
@@ -1660,7 +1660,7 @@ EnsureWindowWriterInitialized(ExecCtx &ctx,
 	}
 	buffer::YaapSegmentedTdcInit(&local.writers[part], arena_dp, global.layout_dp,
 		ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
-	local.initialized[part] = true;
+	local.initialized[part] = 1;
 }
 
 static void
@@ -1968,7 +1968,7 @@ PhysicalWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto local = std::make_unique<WindowLocalSinkState>();
 	const uint32_t nparts = global.payload->partition_count;
 	local->writers.resize(nparts);
-	local->initialized.assign(nparts, false);
+	local->initialized.assign(nparts, 0);
 	if (global.use_local_topk)
 	{
 		local->topk_bufs.resize(nparts);

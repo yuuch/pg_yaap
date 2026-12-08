@@ -15,6 +15,7 @@ extern "C" {
 #include "varatt.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "expression/expr_executor.hpp"
@@ -566,18 +567,24 @@ PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
 {
 	if (cstr == nullptr || !OidIsValid(target_type))
 		return false;
-	Oid input_func = InvalidOid;
-	Oid ioparam = InvalidOid;
-	getTypeInputInfo(target_type, &input_func, &ioparam);
-	FmgrInfo flinfo;
-	fmgr_info(input_func, &flinfo);
-	ErrorSaveContext escontext = {T_ErrorSaveContext};
-	return InputFunctionCallSafe(&flinfo,
-								 const_cast<char *>(cstr),
-								 ioparam,
-								 typmod,
-								 reinterpret_cast<Node *>(&escontext),
-								 &out);
+	Datum converted = 0;
+	const bool ok = InvokePgKernelCall([&]() {
+		Oid input_func = InvalidOid;
+		Oid ioparam = InvalidOid;
+		getTypeInputInfo(target_type, &input_func, &ioparam);
+		FmgrInfo flinfo;
+		fmgr_info(input_func, &flinfo);
+		ErrorSaveContext escontext = {T_ErrorSaveContext};
+		return InputFunctionCallSafe(&flinfo,
+									 const_cast<char *>(cstr),
+									 ioparam,
+									 typmod,
+									 reinterpret_cast<Node *>(&escontext),
+									 &converted);
+	});
+	if (ok)
+		out = converted;
+	return ok;
 }
 
 bool
@@ -602,26 +609,28 @@ PgEdgeCodec::ExtractConstantStringBytes(const char *cstr,
 	Datum datum = 0;
 	if (!ConvertTextToDatumOid(cstr, type_oid, typmod, datum))
 		return false;
-	const char *ptr = nullptr;
-	size_t len = 0;
 	if (type_oid == BPCHAROID || type_oid == TEXTOID || type_oid == VARCHAROID)
 	{
-		text *txt = DatumGetTextPP(datum);
-		ptr = VARDATA_ANY(txt);
-		len = VARSIZE_ANY_EXHDR(txt);
+		auto *raw = reinterpret_cast<text *>(DatumGetPointer(datum));
+		ScopedPallocPtr<text> raw_guard(raw);
+		ScopedPallocPtr<text> txt(
+			InvokePgKernelCall([&]() { return DatumGetTextPP(datum); }),
+			raw);
+		const char *ptr = VARDATA_ANY(txt.get());
+		const size_t len = VARSIZE_ANY_EXHDR(txt.get());
+		out_bytes.assign(ptr, ptr + len);
+		return true;
 	}
-	else if (type_oid == NAMEOID)
+	if (type_oid == NAMEOID)
 	{
-		Name nm = DatumGetName(datum);
-		ptr = NameStr(*nm);
-		len = strnlen(ptr, NAMEDATALEN);
+		ScopedPallocPtr<NameData> nm(DatumGetName(datum));
+		const char *ptr = NameStr(*nm.get());
+		const size_t len = strnlen(ptr, NAMEDATALEN);
+		out_bytes.assign(ptr, ptr + len);
+		return true;
 	}
-	else
-	{
-		ptr = cstr;
-		len = std::strlen(cstr);
-	}
-	out_bytes.assign(ptr, ptr + len);
+	const size_t len = std::strlen(cstr);
+	out_bytes.assign(cstr, cstr + len);
 	return true;
 }
 
@@ -1339,9 +1348,8 @@ PgEdgeCodec::DecodeDatumToEvalSlot(const PgColumnCodecSpec &spec,
 			uint32_t len = 0;
 			struct varlena *detoast = nullptr;
 			DecodeStringPayload(spec, datum, ptr, len, detoast);
+			ScopedPallocPtr<struct varlena> detoast_guard(detoast);
 			arena.EnsureStringSlot(out.slot)[row] = arena.StoreStringBytes(ptr, len);
-			if (detoast != nullptr)
-				pfree(detoast);
 			break;
 		}
 		default:
@@ -1410,9 +1418,8 @@ PgEdgeCodec::DecodeDatumToEvalConst(const PgColumnCodecSpec &spec,
 			uint32_t len = 0;
 			struct varlena *detoast = nullptr;
 			DecodeStringPayload(spec, datum, ptr, len, detoast);
+			ScopedPallocPtr<struct varlena> detoast_guard(detoast);
 			arena.SetStringConstant(out.slot, ptr, len, false);
-			if (detoast != nullptr)
-				pfree(detoast);
 			break;
 		}
 		default:

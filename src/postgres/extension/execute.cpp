@@ -20,6 +20,7 @@ extern "C" {
 #include "execute.h"
 
 #include "optimizer_registry.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/physical_operator.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "common/query_state.hpp"
@@ -43,64 +44,80 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state_ptr)
 	if (state == nullptr || queryDesc == nullptr || queryDesc->plannedstmt == nullptr)
 		return false;
 
-	MemoryContext old_context = MemoryContextSwitchTo(state->context);
+	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
+		MemoryContext old_context = MemoryContextSwitchTo(state->context);
 
-	if (pg_yaap_trace_hooks)
-		elog(LOG,
-			 "pg_yaap: initialize_plan root_nodeTag=%d parallelModeNeeded=%s operation=%d",
-			 queryDesc->plannedstmt->planTree != nullptr
-				 ? (int) nodeTag(queryDesc->plannedstmt->planTree) : -1,
-			 queryDesc->plannedstmt->parallelModeNeeded ? "on" : "off",
-			 (int) queryDesc->operation);
-
-	state->parallel_plan = nullptr;
-	state->parallel_scheduler = nullptr;
-	state->requires_leader_only = false;
-
-	{
-		const char *dsm_err = nullptr;
-		if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
-		{
-			MemoryContextSwitchTo(old_context);
-			ereport(ERROR,
-					(errmsg("pg_yaap: %s",
-							dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed")));
-		}
-	}
-
-	std::unique_ptr<pg_yaap::pipeline::PhysicalOperator> root;
-	pg_yaap::OptimizerPlanBundle *optimizer_bundle = nullptr;
-	if (queryDesc->plannedstmt != nullptr)
-		optimizer_bundle = pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
-	if (optimizer_bundle != nullptr)
-	{
-		state->requires_leader_only = optimizer_bundle->requires_leader_only;
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
-				 "pg_yaap: lowering optimizer physical plan into executor pipeline optimizer_plan=%s",
-				 pg_yaap::DescribeOptimizerPlan(*optimizer_bundle).c_str());
-		root = pg_yaap::BuildPipelineFromOptimizerPlan(queryDesc, state, *optimizer_bundle);
+				 "pg_yaap: initialize_plan root_nodeTag=%d parallelModeNeeded=%s operation=%d",
+				 queryDesc->plannedstmt->planTree != nullptr
+					 ? (int) nodeTag(queryDesc->plannedstmt->planTree) : -1,
+				 queryDesc->plannedstmt->parallelModeNeeded ? "on" : "off",
+				 (int) queryDesc->operation);
+
+		state->parallel_plan = nullptr;
+		state->parallel_scheduler = nullptr;
+		state->requires_leader_only = false;
+
+		{
+			const char *dsm_err = nullptr;
+			if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
+			{
+				MemoryContextSwitchTo(old_context);
+				ereport(ERROR,
+						(errmsg("pg_yaap: %s",
+								dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed")));
+			}
+		}
+
+		std::unique_ptr<pg_yaap::pipeline::PhysicalOperator> root;
+		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
+			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
+		if (optimizer_bundle != nullptr)
+		{
+			state->requires_leader_only = optimizer_bundle->requires_leader_only;
+			if (pg_yaap_trace_hooks)
+			{
+				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
+				const char *desc_cstr = desc.c_str();
+				yaap::postgres::InvokePgKernelCall([&]() {
+					elog(LOG,
+						 "pg_yaap: lowering optimizer physical plan into executor pipeline optimizer_plan=%s",
+						 desc_cstr);
+				});
+			}
+			try
+			{
+				root = pg_yaap::BuildPipelineFromOptimizerPlan(queryDesc, state, *optimizer_bundle);
+			}
+			catch (...)
+			{
+				MemoryContextSwitchTo(old_context);
+				pg_yaap::pipeline::DestroyRuntimeDsm(state);
+				throw;
+			}
+			if (root == nullptr)
+			{
+				MemoryContextSwitchTo(old_context);
+				pg_yaap::pipeline::DestroyRuntimeDsm(state);
+				ereport(ERROR,
+						(errmsg("pg_yaap: optimizer physical plan could not be lowered; inspect optimizer-provided bindings and output dictionaries")));
+			}
+		}
+
+		MemoryContextSwitchTo(old_context);
+
 		if (root == nullptr)
 		{
-			MemoryContextSwitchTo(old_context);
 			pg_yaap::pipeline::DestroyRuntimeDsm(state);
 			ereport(ERROR,
-					(errmsg("pg_yaap: optimizer physical plan could not be lowered; inspect optimizer-provided bindings and output dictionaries")));
+					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
 		}
-	}
 
-	MemoryContextSwitchTo(old_context);
-
-	if (root == nullptr)
-	{
-		pg_yaap::pipeline::DestroyRuntimeDsm(state);
-		ereport(ERROR,
-				(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
-	}
-
-	state->parallel_scheduler = &pgyaap_parallel_scheduler_sentinel;
-	state->parallel_plan = static_cast<void *>(root.release());
-	return true;
+		state->parallel_scheduler = &pgyaap_parallel_scheduler_sentinel;
+		state->parallel_plan = static_cast<void *>(root.release());
+		return true;
+	});
 }
 
 void
@@ -117,16 +134,18 @@ pg_yaap_delete_plan(PgYaapQueryState *state_ptr)
 		auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(state->parallel_plan);
 		state->parallel_plan = nullptr;
 
-		PG_TRY();
+		/*
+		 * Never call FlushErrorState() here: pg_yaap_delete_plan runs inside a
+		 * MemoryContext reset callback during transaction abort, where
+		 * FlushErrorState() would clobber PostgreSQL's active errordata stack.
+		 */
+		try
 		{
 			delete root;
 		}
-		PG_CATCH();
+		catch (...)
 		{
-			FlushErrorState();
-			elog(WARNING, "pg_yaap: error during PhysicalOperator teardown, suppressed");
 		}
-		PG_END_TRY();
 	}
 
 	pg_yaap::pipeline::DestroyRuntimeDsm(state);
@@ -161,7 +180,10 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state_ptr,
 	if (state->parallel_plan == nullptr)
 		ereport(ERROR,
 			(errmsg("pg_yaap: executor state is registered without a physical plan")));
-	bool ok = pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
+
+	bool ok = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		return pg_yaap::pipeline::PgYaapPipelineRun(queryDesc, state, &failure_reason);
+	});
 
 	if (!ok)
 	{

@@ -18,6 +18,7 @@ extern "C" {
 #include <vector>
 
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "vector/data_chunk.hpp"
 #include "common/cancel.hpp"
@@ -718,35 +719,37 @@ PhysicalOrder::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	LWLockAcquire(&global.shared_payload->mutex, LW_SHARED);
 	PG_TRY();
 	{
-		global.payload = ResolveTdc(ctx.dsa, global.shared_payload->tdc_dp);
-		if (global.payload == nullptr)
-			elog(ERROR, "pg_yaap: order sink payload TDC not initialized");
-		if (global.shared_payload->segment_backed && !global.segmented_writer_initialized)
-		{
-			/* The RUN task can start in a different backend from activation. */
-			const auto &payload = *global.shared_payload;
-			const uint32_t arena_id = ResolveOrderArenaId(ctx, payload.segment_arena_dp);
-			const buffer::YaapSegmentHandle tail{arena_id, payload.segment_id, payload.segment_generation};
-			if (buffer::YaapSharedSegmentResolve(ctx.dsa, payload.segment_arena_dp, tail) == nullptr)
-				elog(ERROR, "pg_yaap: order sink segment not initialized");
-			buffer::YaapSegmentHandle first_handle = tail;
-			if (DsaPointerIsValid(payload.segment_first_desc_dp))
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			global.payload = ResolveTdc(ctx.dsa, global.shared_payload->tdc_dp);
+			if (global.payload == nullptr)
+				elog(ERROR, "pg_yaap: order sink payload TDC not initialized");
+			if (global.shared_payload->segment_backed && !global.segmented_writer_initialized)
 			{
-				const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(ctx.dsa, payload.segment_first_desc_dp));
-				if (first_seg != nullptr)
-					first_handle = buffer::YaapSegmentHandle{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+				/* The RUN task can start in a different backend from activation. */
+				const auto &payload = *global.shared_payload;
+				const uint32_t arena_id = ResolveOrderArenaId(ctx, payload.segment_arena_dp);
+				const buffer::YaapSegmentHandle tail{arena_id, payload.segment_id, payload.segment_generation};
+				if (buffer::YaapSharedSegmentResolve(ctx.dsa, payload.segment_arena_dp, tail) == nullptr)
+					elog(ERROR, "pg_yaap: order sink segment not initialized");
+				buffer::YaapSegmentHandle first_handle = tail;
+				if (DsaPointerIsValid(payload.segment_first_desc_dp))
+				{
+					const auto *first_seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
+						dsa_get_address(ctx.dsa, payload.segment_first_desc_dp));
+					if (first_seg != nullptr)
+						first_handle = buffer::YaapSegmentHandle{first_seg->arena_id, first_seg->segment_id, first_seg->generation};
+				}
+				auto &writer = global.segmented_writer;
+				buffer::YaapSegmentedTdcInit(&writer, payload.segment_arena_dp, global.payload_layout_dp,
+					static_cast<uint32_t>(std::max(ctx.worker_index, 0)), global.payload->row_width,
+					global.payload->row_capacity, global.payload->heap_capacity, 0, "order writer");
+				writer.first = first_handle;
+				writer.active = tail;
+				writer.segment_count = 1;
+				writer.row_count = payload.segment_row_count;
+				global.segmented_writer_initialized = true;
 			}
-			auto &writer = global.segmented_writer;
-			buffer::YaapSegmentedTdcInit(&writer, payload.segment_arena_dp, global.payload_layout_dp,
-				static_cast<uint32_t>(std::max(ctx.worker_index, 0)), global.payload->row_width,
-				global.payload->row_capacity, global.payload->heap_capacity, 0, "order writer");
-			writer.first = first_handle;
-			writer.active = tail;
-			writer.segment_count = 1;
-			writer.row_count = payload.segment_row_count;
-			global.segmented_writer_initialized = true;
-		}
+		});
 	}
 	PG_CATCH();
 	{
@@ -775,6 +778,7 @@ PhysicalOrder::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 	LWLockAcquire(&global.shared_payload->mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		SyncOrderGlobalStateFromPayload(ctx, global);
 		if (global.payload == nullptr)
 			elog(ERROR, "pg_yaap: order sink payload TDC missing");
@@ -840,6 +844,7 @@ PhysicalOrder::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 				Scatter(global.payload_layout, global.payload, row_ptr, in, row_idx);
 			}
 		}
+		});
 	}
 	PG_CATCH();
 	{
@@ -869,27 +874,29 @@ PhysicalOrder::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	LWLockAcquire(&global.shared_payload->mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
-		SyncOrderGlobalStateFromPayload(ctx, global);
-		if (global.shared_payload->segment_backed)
-		{
-			/* FINALIZE may run in a backend that did not execute RUN; sync a
-			 * writer view to the shared tail before sealing & publishing. */
-			auto &payload = *global.shared_payload;
-			buffer::YaapSegmentedTdc tail_writer{};
-			const uint32_t arena_id = ResolveOrderArenaId(ctx, payload.segment_arena_dp);
-			tail_writer.arena_dp = payload.segment_arena_dp;
-			tail_writer.layout_dp = global.payload_layout_dp;
-			tail_writer.active = {arena_id, payload.segment_id, payload.segment_generation};
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &tail_writer);
-			SpillCompletedTdcSegments(ctx, payload.segment_arena_dp,
-				payload.segment_first_desc_dp, "pg_yaap_order");
-			payload.tdc_dp = InvalidDsaPointer;
-		}
-		else if (global.payload != nullptr)
-		{
-			global.payload->finalized = true;
-		}
-		global.shared_payload->finalized = true;
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			SyncOrderGlobalStateFromPayload(ctx, global);
+			if (global.shared_payload->segment_backed)
+			{
+				/* FINALIZE may run in a backend that did not execute RUN; sync a
+				 * writer view to the shared tail before sealing & publishing. */
+				auto &payload = *global.shared_payload;
+				buffer::YaapSegmentedTdc tail_writer{};
+				const uint32_t arena_id = ResolveOrderArenaId(ctx, payload.segment_arena_dp);
+				tail_writer.arena_dp = payload.segment_arena_dp;
+				tail_writer.layout_dp = global.payload_layout_dp;
+				tail_writer.active = {arena_id, payload.segment_id, payload.segment_generation};
+				buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &tail_writer);
+				SpillCompletedTdcSegments(ctx, payload.segment_arena_dp,
+					payload.segment_first_desc_dp, "pg_yaap_order");
+				payload.tdc_dp = InvalidDsaPointer;
+			}
+			else if (global.payload != nullptr)
+			{
+				global.payload->finalized = true;
+			}
+			global.shared_payload->finalized = true;
+		});
 	}
 	PG_CATCH();
 	{
@@ -1041,7 +1048,7 @@ PhysicalOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 		++local.seen_rows;
 	}
 
-	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 	{
 		CHECK_FOR_INTERRUPTS();
 		if (!global.limit_with_ties && global.limit_count > 0 &&

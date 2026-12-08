@@ -28,6 +28,7 @@ extern "C" {
 #include <memory>
 #include <vector>
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/meta_pipeline.hpp"
@@ -193,7 +194,7 @@ FailEarly(const char **failure_reason,
 static void
 ReleaseOperatorsAtQueryEnd(ExecCtx &ctx, MetaPipelineBundle &bundle)
 {
-	std::vector<PhysicalOperator *> seen;
+	PgVector<PhysicalOperator *> seen{PgMemoryContextAllocator<PhysicalOperator *>(ctx.mcxt)};
 	auto visit = [&](PhysicalOperator *op) {
 		if (op == nullptr)
 			return;
@@ -296,7 +297,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 	PG_TRY();
 	{
 		/* Return from the lambda, then restore PG exception stacks at END_TRY. */
-		success = [&]() -> bool {
+		success = yaap::postgres::InvokeWithCppToPgBridge([&]() -> bool {
 		if (wait_event_id == 0)
 			wait_event_id = WaitEventExtensionNew("pg_yaap leader");
 		cleanup.wait_event_id = wait_event_id;
@@ -768,7 +769,7 @@ PgYaapPipelineRun(QueryDesc *queryDesc,
 		DestroyRuntimeDsm(state);
 		state->parallel_scheduler = nullptr;
 		return true;
-		}();
+		});
 	}
 	PG_CATCH();
 	{

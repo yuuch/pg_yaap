@@ -8,12 +8,13 @@
 
 #include <memory>
 
+#include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 
-class OperatorState {
+class OperatorState : public virtual PgMemoryContextObject {
 public:
 	virtual ~OperatorState() = default;
 };
@@ -23,7 +24,7 @@ public:
  * workers running the same Operator instance. Used by the PhysicalOperator IR
  * pipeline runtime.
  */
-class GlobalOperatorState {
+class GlobalOperatorState : public virtual PgMemoryContextObject {
 public:
 	virtual ~GlobalOperatorState() = default;
 };

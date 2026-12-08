@@ -21,6 +21,7 @@ extern char *pg_yaap_trace_output_dir;
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -990,6 +991,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 	MemoryContext old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		if (pg_yaap_trace_output_dir == nullptr || pg_yaap_trace_output_dir[0] == '\0')
 		{
 			elog(NOTICE,
@@ -1056,6 +1058,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 				}
 			}
 		}
+		});
 	}
 	PG_CATCH();
 	{

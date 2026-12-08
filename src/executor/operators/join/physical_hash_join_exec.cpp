@@ -1,4 +1,5 @@
 #include "operators/join/physical_hash_join_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -603,8 +604,8 @@ public:
 	const HashJoinBatchRowRef *cached_row_refs = nullptr;
 	pg_atomic_uint32 *cached_matched_bitmap = nullptr;
 	uint32_t cached_row_count = 0;
-	std::vector<TupleDataCollection *> cached_segment_tdcs;
-	std::vector<uint32_t> cached_segment_caps;
+	PgVector<TupleDataCollection *> cached_segment_tdcs;
+	PgVector<uint32_t> cached_segment_caps;
 	HashJoinProbeCursorState cursor;
 	HashJoinFastProbeState fast_probe;
 	ExprEvalScratchState filter_eval{};
@@ -2056,7 +2057,7 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		HashJoinReadWindow window(ctx, payload->segment_arena_dp);
 		PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 		{
-			run_probe_loop(&window);
+			yaap::postgres::InvokeWithCppToPgBridge([&]() { run_probe_loop(&window); });
 		}
 		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
 		window.Release();

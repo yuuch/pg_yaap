@@ -10,6 +10,7 @@ extern "C" {
 #include <algorithm>
 #include <utility>
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_slots.hpp"
@@ -444,6 +445,7 @@ TaskScheduler::Advance()
 	volatile bool progress = false;
 	PG_TRY();
 	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
 		do
 		{
@@ -533,6 +535,7 @@ TaskScheduler::Advance()
 			progress |= DispatchReadyTasks();
 		} while (!Stopping(control) &&
 		         pg_atomic_exchange_u32(&control->scheduler_dirty, 0) != 0);
+		});
 	}
 	PG_CATCH();
 	{

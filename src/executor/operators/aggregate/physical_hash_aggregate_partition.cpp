@@ -1,4 +1,5 @@
 #include "operators/aggregate/physical_hash_aggregate_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -465,16 +466,18 @@ EvictIdleGlobalHashAggSegments(ExecCtx &ctx,
 		const bool locked_other = (only_combine_done || p != exclude_part_id);
 		PG_TRY();
 		{
-			if (!only_combine_done || (other.combine_done && !other.all_spilled))
-			{
-				if (other.segment_backed)
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				if (!only_combine_done || (other.combine_done && !other.all_spilled))
 				{
-					if (SpillHashAggGlobalPartition(ctx, other, p, target_resident, exclude_seg))
-						evicted_any = true;
+					if (other.segment_backed)
+					{
+						if (SpillHashAggGlobalPartition(ctx, other, p, target_resident, exclude_seg))
+							evicted_any = true;
+					}
+					else if (only_combine_done)
+						SpillHashAggFlatPartition(ctx, other, p, true, target_resident);
 				}
-				else if (only_combine_done)
-					SpillHashAggFlatPartition(ctx, other, p, true, target_resident);
-			}
+			});
 		}
 		PG_CATCH();
 		{
@@ -532,20 +535,22 @@ EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &glob
 				continue;
 			PG_TRY();
 			{
-				if (!other.combine_done)
-				{
-					for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+					if (!other.combine_done)
 					{
-						if (buffer::YaapBufferResidentBytes(buffer_state) <= local_target)
-							break;
-						if (registry == nullptr || !DsaPointerIsValid(registry[slot]))
-							continue;
-						auto *parts = static_cast<HashAggPartition *>(
-							dsa_get_address(ctx.dsa, registry[slot]));
-						if (parts != nullptr && parts[p].segment_backed)
-							SpillLocalPartitionPublishedChain(ctx, parts[p], p, true, local_target);
+						for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
+						{
+							if (buffer::YaapBufferResidentBytes(buffer_state) <= local_target)
+								break;
+							if (registry == nullptr || !DsaPointerIsValid(registry[slot]))
+								continue;
+							auto *parts = static_cast<HashAggPartition *>(
+								dsa_get_address(ctx.dsa, registry[slot]));
+							if (parts != nullptr && parts[p].segment_backed)
+								SpillLocalPartitionPublishedChain(ctx, parts[p], p, true, local_target);
+						}
 					}
-				}
+				});
 			}
 			PG_CATCH();
 			{
@@ -1725,8 +1730,10 @@ CombineLocalPartition(ExecCtx &ctx, HashAggGlobalSinkState &global,
 			elog(ERROR, "pg_yaap: local hash aggregate read lease failed");
 		PG_TRY();
 		{
-			CombineTdcIntoGlobal(ctx, global, global_part,
-				static_cast<const TupleDataCollection *>(lease.data), partition_id);
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				CombineTdcIntoGlobal(ctx, global, global_part,
+					static_cast<const TupleDataCollection *>(lease.data), partition_id);
+			});
 		}
 		PG_CATCH();
 		{
@@ -1754,19 +1761,21 @@ CombineOneSpilledBatch(ExecCtx &ctx, HashAggGlobalSinkState &global,
 		"HashAggSpilledBatchReload", ALLOCSET_DEFAULT_SIZES);
 	PG_TRY();
 	{
-		buffer::YaapSpillStore spill(batch_mcxt);
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_read");
-		TupleDataCollection *reloaded = buffer::YaapSegmentedTdcReload(
-			extent, &spill, batch_mcxt,
-			batch_distinct ? global.distinct_layout_dp : global.layout_dp);
-		spill.DeleteSharedFile(extent.file_name);
-		if (reloaded != nullptr)
-		{
-			if (batch_distinct)
-				CombineDistinctTdcIntoGlobal(ctx, global, partition_id, reloaded);
-			else
-				CombineTdcIntoGlobal(ctx, global, global_part, reloaded, partition_id);
-		}
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			buffer::YaapSpillStore spill(batch_mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_lflush_read");
+			TupleDataCollection *reloaded = buffer::YaapSegmentedTdcReload(
+				extent, &spill, batch_mcxt,
+				batch_distinct ? global.distinct_layout_dp : global.layout_dp);
+			spill.DeleteSharedFile(extent.file_name);
+			if (reloaded != nullptr)
+			{
+				if (batch_distinct)
+					CombineDistinctTdcIntoGlobal(ctx, global, partition_id, reloaded);
+				else
+					CombineTdcIntoGlobal(ctx, global, global_part, reloaded, partition_id);
+			}
+		});
 	}
 	PG_CATCH();
 	{
@@ -1830,10 +1839,12 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 		LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
 		PG_TRY();
 		{
-			if (distinct_local_mode)
-				CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
-			else
-				CombineTdcIntoGlobal(ctx, global, global_part, tdc, global_idx);
+			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				if (distinct_local_mode)
+					CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
+				else
+					CombineTdcIntoGlobal(ctx, global, global_part, tdc, global_idx);
+			});
 		}
 		PG_CATCH();
 		{
@@ -1899,16 +1910,18 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			LWLockAcquire(&part.mutex, LW_EXCLUSIVE);
 			PG_TRY();
 			{
-				if (is_distinct)
-				{
-					HashAggPartition &lp = local.local_partitions[idx];
-					const auto *tdc = ResolveTdc(ctx.dsa, lp.tdc_dp);
-					if (tdc != nullptr)
-						CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
-					ReleasePartitionBacking(ctx, lp);
-				}
-				else
-					CombineLocalPartition(ctx, global, part, local.local_partitions[idx], idx);
+				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+					if (is_distinct)
+					{
+						HashAggPartition &lp = local.local_partitions[idx];
+						const auto *tdc = ResolveTdc(ctx.dsa, lp.tdc_dp);
+						if (tdc != nullptr)
+							CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
+						ReleasePartitionBacking(ctx, lp);
+					}
+					else
+						CombineLocalPartition(ctx, global, part, local.local_partitions[idx], idx);
+				});
 			}
 			PG_CATCH();
 			{
@@ -1930,6 +1943,7 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
 	PG_TRY();
 	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		/* Pre-size the global partition AHT once using the known total incoming
 		 * local rows so high-cardinality combine avoids repeated rehash waves. */
 		if (is_distinct && global.distinct_partitions != nullptr &&
@@ -2092,6 +2106,7 @@ PhysicalHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			SpillHashAggFlatPartition(ctx, global_part, input.partition_id, false, target);
 			EvictCompletedGlobalHashAggPartitions(ctx, global, input.partition_id);
 		}
+		});
 	}
 	PG_CATCH();
 	{

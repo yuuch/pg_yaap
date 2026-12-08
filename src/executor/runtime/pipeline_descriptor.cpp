@@ -38,9 +38,9 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
-template <typename T, typename CountT>
+template <typename T, typename Alloc, typename CountT>
 static void
-SerializePodVector(const std::vector<T> &values,
+SerializePodVector(const std::vector<T, Alloc> &values,
 				   dsa_area *dsa,
 				   dsa_pointer *out_dp,
 				   CountT *out_count)

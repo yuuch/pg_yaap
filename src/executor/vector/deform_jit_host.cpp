@@ -14,6 +14,7 @@ extern "C" {
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/yaap_jit_provider.h"
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 
 #include <algorithm>
@@ -104,14 +105,20 @@ pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
 		return;
 	}
 
-	struct varlena *v = (struct varlena *) ptr;
-	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-	char *vptr = VARDATA_ANY(detoasted);
-	int len = VARSIZE_ANY_EXHDR(detoasted);
-	VecStringRef ref = chunk->store_string_bytes(vptr, static_cast<uint32_t>(len));
-	std::memcpy(dst, &ref, sizeof(ref));
-	if (detoasted != v)
-		pfree(detoasted);
+	/* Never allow a C++ exception to unwind across a raw LLVM JIT frame. */
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		struct varlena *v = (struct varlena *) ptr;
+		struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
+		struct DetoastGuard {
+			const struct varlena *raw;
+			struct varlena *packed;
+			~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
+		} guard{v, detoasted};
+		char *vptr = VARDATA_ANY(detoasted);
+		int len = VARSIZE_ANY_EXHDR(detoasted);
+		VecStringRef ref = chunk->store_string_bytes(vptr, static_cast<uint32_t>(len));
+		std::memcpy(dst, &ref, sizeof(ref));
+	});
 }
 
 static void
@@ -130,8 +137,10 @@ pg_yaap_jit_store_nameref_owned(const char *ptr, void *dst, void *chunk_ptr)
 		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
 		return;
 	}
-	VecStringRef ref = chunk->store_string_bytes(ptr, len);
-	std::memcpy(dst, &ref, sizeof(ref));
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		VecStringRef ref = chunk->store_string_bytes(ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
+	});
 }
 
 static void
@@ -158,8 +167,10 @@ pg_yaap_jit_store_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint3
 		reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(dst) + 8)[0] = pref;
 		return;
 	}
-	VecStringRef ref = chunk->store_string_bytes(ptr, len);
-	std::memcpy(dst, &ref, sizeof(ref));
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		VecStringRef ref = chunk->store_string_bytes(ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
+	});
 }
 
 static size_t
