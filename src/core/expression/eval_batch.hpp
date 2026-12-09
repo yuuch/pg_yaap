@@ -416,11 +416,16 @@ public:
 			c->InitializeFlat(c->ptype(), false);
 	}
 
-	inline void MaterializeConstant(uint16_t slot)
+	inline void MaterializeConstant(uint16_t slot, uint16_t logical_count)
 	{
 		ColumnVector *c = TryCol(slot);
 		if (c != nullptr && c->is_constant())
-			c->Flatten(chunk_->count);
+			c->Flatten(logical_count);
+	}
+
+	inline void MaterializeConstant(uint16_t slot)
+	{
+		MaterializeConstant(slot, chunk_->count);
 	}
 
 	inline bool ConstantIsNull(uint16_t slot) const noexcept
@@ -551,13 +556,18 @@ public:
 			   l->dict_size() == r->dict_size();
 	}
 
-	inline void MaterializeDictionary(uint16_t slot)
+	inline void MaterializeDictionary(uint16_t slot, uint16_t logical_count)
 	{
 		if (ColumnVector *c = TryCol(slot))
 		{
 			if (c->is_dictionary())
-				c->Flatten(chunk_->count);
+				c->Flatten(logical_count);
 		}
+	}
+
+	inline void MaterializeDictionary(uint16_t slot)
+	{
+		MaterializeDictionary(slot, chunk_->count);
 	}
 
 	void SetDictionary(uint16_t slot,

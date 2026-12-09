@@ -211,6 +211,13 @@ BatchHasAnyNan(const double *__restrict p, uint16_t n) noexcept
 }
 
 inline void
+EnsureMaterializedFlat(EvalBatchArena &arena, const StepOperand &op, uint16_t logical_count)
+{
+	if (arena.HasDictionary(op.slot))
+		arena.MaterializeDictionary(op.slot, logical_count);
+}
+
+inline void
 EnsureMaterializedFlat(EvalBatchArena &arena, const StepOperand &op)
 {
 	if (arena.HasDictionary(op.slot))
@@ -588,7 +595,7 @@ ExtractInputView(EvalBatchArena &arena, const StepOperand &op, uint16_t count)
 			view.const_val = ReadConstantValue<T>(arena, op);
 		return view;
 	}
-	EnsureMaterializedFlat(arena, op);
+	EnsureMaterializedFlat(arena, op, count);
 	view.data = ReadInputTypedSlot<T>(arena, op.slot, count);
 	const EvalValidityMask *v = arena.TryValiditySlot(op.slot);
 	view.has_nulls = ColumnHasNulls(v, count);
