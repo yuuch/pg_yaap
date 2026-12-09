@@ -14,6 +14,7 @@ extern "C" {
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "common/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
@@ -214,7 +215,7 @@ void BuildSegments(ExecCtx &ctx, PhysicalHashJoin &join, HashJoinSharedPayload *
 	auto *parts = static_cast<HashJoinPartition *>(dsa_get_address(ctx.dsa, build->partitions_dp));
 	bool keys_needed = !DsaPointerIsValid(parts[partition].hash_key_values_dp);
 	bool rows_needed = join.n_filter_inputs() > 0;
-	auto *outputs = static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, join.output_columns_dp()));
+	const HashJoinOutputColumnDesc *outputs = join.output_columns();
 	for (uint16_t i = 0; i < join.output_column_count(); ++i)
 		rows_needed |= outputs[i].side == HashJoinOutputSide::RIGHT && outputs[i].is_valid();
 	for (uint32_t slot = 0; slot < build->local_state_slot_count; ++slot) {
@@ -697,14 +698,11 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 		elog(ERROR, "pg_yaap: hash join recursive repartition stack overflow");
 
 	PhysicalHashJoin &join = op.join();
-	const auto *build_key_layout = static_cast<const TupleDataLayout *>(
-		dsa_get_address(ctx.dsa, join.right_key_layout_dp()));
-	const auto *build_row_layout = static_cast<const TupleDataLayout *>(
-		dsa_get_address(ctx.dsa, join.right_payload_layout_dp()));
+	const TupleDataLayout *build_key_layout = join.right_key_layout();
+	const TupleDataLayout *build_row_layout = join.right_payload_layout();
 	const auto *probe_layout = static_cast<const TupleDataLayout *>(
 		dsa_get_address(ctx.dsa, p->layout_dp));
-	const auto *probe_key_layout = static_cast<const TupleDataLayout *>(
-		dsa_get_address(ctx.dsa, join.left_key_layout_dp()));
+	const TupleDataLayout *probe_key_layout = join.left_key_layout();
 	const auto *build_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, build->segment_arena_dp);
 	const auto *probe_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, p->arena_dp);
 
@@ -918,9 +916,12 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 			const uint8_t *prow = TupleDataCollectionGetRowConst(pr.tdc, pr.row++);
 			scratch_chunk->reset();
 			Gather(probe_layout, pr.tdc, prow, *scratch_chunk, 0);
-			if (probe_layout->validity_width == 0)
-				for (uint32_t s = 0; s < 16; ++s)
-					scratch_chunk->set_row_null(static_cast<uint8_t>(s), 0, prow[p->null_offset + s] != 0);
+			if (probe_layout->validity_width == 0) {
+				for (uint16_t i = 0; i < probe_layout->column_count; ++i) {
+					const uint16_t slot = probe_layout->columns[i].src_col_idx;
+					scratch_chunk->set_row_null(slot, 0, prow[p->null_offset + i] != 0);
+				}
+			}
 			scratch_chunk->count = 1;
 			const uint64_t hash = HashGroup(probe_key_layout, *scratch_chunk, 0);
 			const uint32_t sub = RepartitionSubBucket(hash, new_depth);
@@ -931,8 +932,8 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, PhysicalHashJoinProbe &op,
 				probe_layout, probe_seg_rows, pheap, "hash join repartition probe rows",
 				&dst_ptdc, &dst_prow);
 			CopyTdcRow(probe_layout, pr.tdc, prow, dst_ptdc, dst_prow);
-			if (probe_layout->validity_width == 0)
-				std::memcpy(dst_prow + p->null_offset, prow + p->null_offset, 16);
+			if (probe_layout->validity_width == 0 && probe_layout->column_count > 0)
+				std::memcpy(dst_prow + p->null_offset, prow + p->null_offset, probe_layout->column_count);
 			++sub_probe_rows[sub];
 		}
 		close_reader(pr, p->arena_dp);
@@ -1156,9 +1157,12 @@ bool ReadProbeChunk(ExecCtx &ctx, PhysicalHashJoinProbe &op, ProbeSourceGlobal &
 		const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.row++);
 		const uint16_t out_row = local.chunk->count;
 		Gather(global.layout, tdc, row, *local.chunk, out_row);
-		if (global.layout->validity_width == 0)
-			for (uint32_t slot = 0; slot < 16; ++slot)
-				local.chunk->set_row_null(static_cast<uint8_t>(slot), out_row, row[p->null_offset + slot] != 0);
+		if (global.layout->validity_width == 0) {
+			for (uint16_t i = 0; i < global.layout->column_count; ++i) {
+				const uint16_t slot = global.layout->columns[i].src_col_idx;
+				local.chunk->set_row_null(slot, out_row, row[p->null_offset + i] != 0);
+			}
+		}
 		++local.chunk->count;
 	}
 	return local.chunk->count != 0;
@@ -1183,29 +1187,7 @@ struct HybridProbeState final : OperatorState {
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		if (p->initial_mask != 0 && p->initial_mask != all) {
 			const uint64_t need = sizeof(PipelineChunk);
-			uint32_t empty_retries = 0;
-			while (!buffer::YaapBufferTryChargeExternalBytes(buffer_budget, need)) {
-				CHECK_FOR_INTERRUPTS();
-				uint64_t freed = 0;
-				if (ctx.control != nullptr) {
-					const uint64_t target = std::max<uint64_t>(need, 8u * 1024u * 1024u);
-					if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-						freed += buffer::YaapSharedSegmentArenaEvictPublished(
-							ctx.dsa, buffer_budget, ctx.control->large_shared_segment_arena_root,
-							&ctx.control->spill_fileset, ctx.mcxt, target);
-					if (freed < target && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-						freed += buffer::YaapSharedSegmentArenaEvictPublished(
-							ctx.dsa, buffer_budget, ctx.control->shared_segment_arena_root,
-							&ctx.control->spill_fileset, ctx.mcxt, target - freed);
-				}
-				if (freed > 0) {
-					empty_retries = 0;
-					continue;
-				}
-				if (++empty_retries >= 100)
-					elog(ERROR, "pg_yaap: hybrid input chunk exceeds query memory limit");
-				pg_usleep(200L);
-			}
+			RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
 			chunk_charged_bytes = need;
 			stream_chunk = std::make_unique<PipelineChunk>();
 		}
@@ -1334,13 +1316,12 @@ void PhysicalHashJoinProbe::InitializeSharedSinkState(ExecCtx &ctx) {
 	p->arena_dp = buffer::YaapSharedSegmentArenaCreate(ctx.dsa, Budget(ctx), arena_id, page_bytes);
 	p->chains_dp = dsa_allocate0(ctx.dsa, sizeof(ProbeChain) * p->slots * p->partitions);
 	p->pairs_dp = dsa_allocate0(ctx.dsa, sizeof(ProbePair) * p->partitions);
-	const auto *input_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, join_->left_payload_layout_dp()));
-	p->layout_dp = YaapDsaAllocate(ctx.dsa, sizeof(TupleDataLayout));
+	const TupleDataLayout *input_layout = join_->left_payload_layout();
+	p->layout_dp = CloneTupleDataLayoutInDsa(input_layout, ctx.dsa);
 	auto *layout = static_cast<TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
-	*layout = *input_layout;
 	if (layout->validity_width == 0) {
 		p->null_offset = layout->row_width;
-		layout->row_width += 16;
+		layout->row_width += (static_cast<uint32_t>(layout->column_count) + 7u) & ~7u;
 	} else {
 		p->null_offset = 0;
 	}
@@ -1359,7 +1340,7 @@ std::unique_ptr<GlobalSinkState> PhysicalHashJoinProbe::GetGlobalSinkState(ExecC
 	global->payload = Payload(ctx, *this);
 	if (global->payload == nullptr) elog(ERROR, "pg_yaap: probe partition payload missing");
 	global->layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp));
-	global->keys = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, join_->left_key_layout_dp()));
+	global->keys = join_->left_key_layout();
 	return global;
 }
 
@@ -1482,9 +1463,10 @@ SinkResultType PhysicalHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in,
 		local.last_used[part] = ++local.clock;
 		ScatterGroupOnly(global.layout, tdc, row, in, row_idx);
 		if (global.layout->validity_width == 0) {
-			for (uint32_t slot = 0; slot < 16; ++slot)
-				row[global.payload->null_offset + slot] =
-					in.is_null(static_cast<uint8_t>(slot), row_idx) ? 1 : 0;
+			for (uint16_t i = 0; i < global.layout->column_count; ++i) {
+				const uint16_t slot = global.layout->columns[i].src_col_idx;
+				row[global.payload->null_offset + i] = in.is_null(slot, row_idx) ? 1 : 0;
+			}
 		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;

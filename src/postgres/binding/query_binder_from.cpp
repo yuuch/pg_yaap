@@ -155,7 +155,9 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					if (rte->inh)
 					{
 						std::function<void(Relation)> collect_part_leaves = [&](Relation cur) {
-							PartitionDesc partdesc = RelationGetPartitionDesc(cur, /*omit_detached=*/true);
+							PartitionDesc partdesc = InvokePgKernelCall([&]() {
+								return RelationGetPartitionDesc(cur, /*omit_detached=*/true);
+							});
 							if (partdesc == nullptr)
 								return;
 							for (int p = 0; p < partdesc->nparts; ++p)
@@ -183,12 +185,11 @@ QueryBinder::BindFromNode(::Node *pg_node)
 						rel->rd_att->constr->has_generated_virtual)
 						throw yaap::UnsupportedQueryException(
 							"Unsupported inherited relation with virtual generated columns");
-					struct ListFreeGuard {
-						List *l = NIL;
-						~ListFreeGuard() { if (l != NIL) list_free(l); }
-					} inh_guard{find_all_inheritors(rte->relid, AccessShareLock, NULL)};
+					ScopedPgList inh_guard(InvokePgKernelCall([&]() {
+						return find_all_inheritors(rte->relid, AccessShareLock, NULL);
+					}));
 					ListCell *ilc;
-					foreach(ilc, inh_guard.l)
+					foreach(ilc, inh_guard.get())
 					{
 						const Oid member_oid = lfirst_oid(ilc);
 						RecordReferencedRelid(static_cast<uint32_t>(member_oid));
@@ -255,7 +256,9 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					BlockNumber leaf_pages = 0;
 					double leaf_tuples = 0.0;
 					double leaf_allvis = 0.0;
-					estimate_rel_size(leaf, nullptr, &leaf_pages, &leaf_tuples, &leaf_allvis);
+					InvokePgKernelCall([&]() {
+						estimate_rel_size(leaf, nullptr, &leaf_pages, &leaf_tuples, &leaf_allvis);
+					});
 					const size_t est_rows = leaf_tuples > 0.0
 						? static_cast<size_t>(leaf_tuples)
 						: static_cast<size_t>(leaf_pages) * 100u;

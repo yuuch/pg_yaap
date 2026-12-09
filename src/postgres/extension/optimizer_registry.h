@@ -20,8 +20,15 @@ void *pg_yaap_lookup_optimizer_plan_by_id(uint64 plan_id);
 void *pg_yaap_lookup_optimizer_plan(PlannedStmt *plannedstmt);
 uint64 pg_yaap_extract_plan_id(const PlannedStmt *plannedstmt);
 void pg_yaap_discard_optimizer_plan(void *bundle);
-TupleDesc pg_yaap_build_optimizer_tupdesc(PlannedStmt *plannedstmt);
 char *pg_yaap_describe_optimizer_plan(void *bundle);
+
+static inline bool
+pg_yaap_plannedstmt_has_targetlist(const PlannedStmt *plannedstmt)
+{
+	return plannedstmt != NULL &&
+		   plannedstmt->planTree != NULL &&
+		   plannedstmt->planTree->targetlist != NIL;
+}
 
 #ifdef __cplusplus
 }

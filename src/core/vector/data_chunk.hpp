@@ -146,12 +146,12 @@ private:
 	VectorBufferPoolPtr pool_;
 	CoreHostVector<ColumnVector> columns_;
 	/* Shared string slab list for chunk-level store_string_bytes() (e.g. LLVM
-	 * deform JIT helper ABI where dst_col is not passed). Every active STRING
-	 * column in this chunk shares references to these slabs so zero-copy
-	 * ReferenceColumn() retains string lifetime across chunk resets. */
+	 * deform JIT helper ABI where dst_col is not passed). Kept uniquely owned
+	 * by the chunk during batch population so AppendBytes() stays on its fast
+	 * path; lazily shared onto destination ColumnVectors only when columns are
+	 * referenced/sliced out of this chunk. */
 	StringBufferList shared_string_bufs_;
 	size_t shared_string_bytes_ = 0;
-	bool shared_string_attached_this_batch_ = false;
 
 public:
 	explicit DataChunk(const ChunkAllocatorOps *alloc_ops = GetDefaultChunkAllocatorOps())
@@ -196,6 +196,7 @@ public:
 
 	inline VectorBufferPool &buffer_pool() noexcept { return *pool_.get(); }
 	inline VectorBufferPool *buffer_pool_ptr() const noexcept { return pool_.get(); }
+	inline const StringBufferList &shared_string_bufs() const noexcept { return shared_string_bufs_; }
 
 	inline uint16_t column_capacity() const noexcept
 	{
@@ -256,8 +257,6 @@ public:
 		ColumnVector &c = col(slot);
 		const PhysicalType bank = CanonicalBankType(ptype);
 		c.EnsureWritableFlatBytes(bank, preserve_rows, false);
-		if (bank == PhysicalType::STRING && !shared_string_bufs_.Empty())
-			c.ShareStringBuffers(shared_string_bufs_);
 		return c;
 	}
 
@@ -274,13 +273,7 @@ public:
 	inline T *flat_col(uint16_t slot)
 	{
 		ColumnVector &c = col(slot);
-		T *ptr = c.EnsureWritableFlat<T>(count, false);
-		if constexpr (std::is_same_v<T, YaapStringView>)
-		{
-			if (!shared_string_bufs_.Empty())
-				c.ShareStringBuffers(shared_string_bufs_);
-		}
-		return ptr;
+		return c.EnsureWritableFlat<T>(count, false);
 	}
 
 	template <typename T>
@@ -353,12 +346,17 @@ public:
 			return;
 		reset_pool_lease();
 		count = other.count;
+		const bool attach_shared_strings = !other.shared_string_bufs_.Empty();
 		columns_.resize(other.columns_.size());
 		for (size_t i = 0; i < other.columns_.size(); ++i)
 		{
 			columns_[i].BindPool(pool_.get());
 			if (other.columns_[i].is_active())
+			{
 				columns_[i].Reference(other.columns_[i]);
+				if (attach_shared_strings && other.columns_[i].ptype() == PhysicalType::STRING)
+					columns_[i].ShareStringBuffers(other.shared_string_bufs_);
+			}
 		}
 		has_selection = other.has_selection;
 		if (other.has_selection)
@@ -381,6 +379,8 @@ public:
 		ColumnVector &dst = col(dst_slot);
 		const ColumnVector *src = src_chunk.try_col(src_slot);
 		dst.Reference(*src);
+		if (&src_chunk != this && src->ptype() == PhysicalType::STRING && !src_chunk.shared_string_bufs_.Empty())
+			dst.ShareStringBuffers(src_chunk.shared_string_bufs_);
 	}
 
 	/* Slices all active columns of `other` through one shared dictionary
@@ -399,12 +399,17 @@ public:
 		if (this != &other)
 		{
 			reset_pool_lease();
+			const bool attach_shared_strings = !other.shared_string_bufs_.Empty();
 			columns_.resize(other.columns_.size());
 			for (size_t i = 0; i < other.columns_.size(); ++i)
 			{
 				columns_[i].BindPool(pool_.get());
 				if (other.columns_[i].is_active())
+				{
 					columns_[i].Slice(other.columns_[i], shared_sel, clamped, domain);
+					if (attach_shared_strings && other.columns_[i].ptype() == PhysicalType::STRING)
+						columns_[i].ShareStringBuffers(other.shared_string_bufs_);
+				}
 			}
 		}
 		else
@@ -450,7 +455,6 @@ public:
 			c.PrepareForReuse();
 		shared_string_bufs_.PrepareForReuse(kMaxRetainedColumnStringBufferBytes);
 		shared_string_bytes_ = 0;
-		shared_string_attached_this_batch_ = false;
 	}
 
 	void reset() noexcept
@@ -471,7 +475,6 @@ public:
 		columns_.clear();
 		shared_string_bufs_.Clear();
 		shared_string_bytes_ = 0;
-		shared_string_attached_this_batch_ = false;
 	}
 
 	void trim_excess_buffers() noexcept
@@ -970,8 +973,10 @@ public:
 	}
 
 	/* Chunk-wide string writer used by LLVM JIT deform helpers (where dst_col is
-	 * opaque) and generic row-to-chunk gatherers. Automatically shares any
-	 * allocated >12B string slab with all active STRING columns in this chunk. */
+	 * opaque) and generic row-to-chunk gatherers. Keeps shared_string_bufs_
+	 * uniquely owned during batch population so AppendBytes() stays O(1) without
+	 * per-string slab reallocation; cross-chunk references attach these buffers
+	 * lazily in Reference() / ReferenceColumn() / Slice(). */
 	YaapStringView store_string_bytes(const char *data, uint32_t len)
 	{
 		if (len == 0 || data == nullptr)
@@ -982,21 +987,8 @@ public:
 		if (len <= YaapStringView::kInlineLength)
 			return YaapStringView::MakeInline(data, len);
 
-		const VectorBufferHeader *prev_primary = shared_string_bufs_.primary().header();
 		char *stored = shared_string_bufs_.AppendBytes(*pool_.get(), data, len);
 		shared_string_bytes_ += len;
-
-		if (!shared_string_attached_this_batch_ ||
-			shared_string_bufs_.primary().header() != prev_primary)
-		{
-			const BufferPtr &cur = shared_string_bufs_.primary();
-			for (ColumnVector &c : columns_)
-			{
-				if (c.ptype() == PhysicalType::STRING)
-					c.ShareStringBuffer(cur);
-			}
-			shared_string_attached_this_batch_ = true;
-		}
 		return YaapStringView::MakeExternal(stored, len);
 	}
 

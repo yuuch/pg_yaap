@@ -3,9 +3,14 @@
 /*
  * runtime/pipeline_descriptor.hpp
  *
- * Cross-process POD IR descriptors for a MetaPipeline bundle plus leader
- * serialization and worker reconstruction entry points. No palloc'd pointer
- * may appear in any *Body field; cross-process handles use dsa_pointer.
+ * Cross-process POD IR descriptors for a CompiledPlanImage plus leader
+ * publication and symmetric worker reconstruction entry points.
+ *
+ * Static read-only metadata inside OpDescriptor/SharedChannelSpec/PipelineSpec
+ * uses strictly relocatable 32-bit offsets (RelOffset / RelSlice<T>) relative
+ * to the 64B-aligned plan image base — ZERO dsa_pointers appear in a frozen
+ * CompiledPlanImage. Mutable per-execution runtime payloads live in DSA and
+ * are materialized by PublishPlanImage.
  */
 
 extern "C" {
@@ -20,58 +25,66 @@ extern "C" {
 #include <cstdint>
 #include <memory>  // IWYU pragma: keep
 #include <type_traits>
+#include <unordered_map>
 
 #include "postgres/types/pg_edge_codec.hpp"
 #include "common/memory.hpp"  // IWYU pragma: keep
 #include "expression/expr_executor.hpp"
+#include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "types/logical_type.hpp"
 #include "types/window_range_offset.hpp"
 
 namespace pg_yaap {
 
-/*
- * Forward declarations only -- pipeline_descriptor.hpp must not pull in the
- * full operator/pipeline headers so it remains a leaf of the include graph.
- */
 namespace pipeline {
 
 class  PhysicalOperator;
 struct Pipeline;
 struct ExecCtx;
-struct MetaPipelineBundle;
 struct PipelineSharedControl;        /* defined in dsm_control.hpp */
 
+inline dsa_pointer
+ResolveArenaDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelOffset off) noexcept
+{
+	return (!off.empty() && DsaPointerIsValid(aligned_base_dp))
+		? static_cast<dsa_pointer>(aligned_base_dp + off.byte_offset)
+		: InvalidDsaPointer;
+}
+
+template <typename T>
+inline dsa_pointer
+ResolveArenaSliceDsaPointer(dsa_pointer aligned_base_dp, yaap::core::RelSlice<T> slice) noexcept
+{
+	return (!slice.empty() && DsaPointerIsValid(aligned_base_dp))
+		? static_cast<dsa_pointer>(aligned_base_dp + slice.byte_offset)
+		: InvalidDsaPointer;
+}
+
 /* -------------------------------------------------------------------------
- * §8.5.4.2 Operator kind tag (POD).
+ * Operator kind tag (POD).
  * ------------------------------------------------------------------------- */
 enum class OpKind : uint8_t {
-	SEQ_SCAN       = 0,
-	DELIM_SCAN     = 1,
-	HASH_AGGREGATE = 2,
+	SEQ_SCAN               = 0,
+	DELIM_SCAN             = 1,
+	HASH_AGGREGATE         = 2,
 	PERFECT_HASH_AGGREGATE = 3,
-	HASH_JOIN      = 4,
-	CROSS_PRODUCT  = 5,
-	ORDER          = 6,
-	TOP_N          = 7,
-	OUTPUT         = 8,
-	FILTER         = 9,
-	PROJECTION     = 10,
-	HASH_JOIN_PROBE = 11,
-	MATERIALIZE = 12,
-	WINDOW = 13,
-	LIMIT = 14,
-	DUMMY_SCAN = 15,
-	VALUES_SCAN = 16,
-	EXPAND_ROWS = 17,
+	HASH_JOIN              = 4,
+	CROSS_PRODUCT          = 5,
+	ORDER                  = 6,
+	TOP_N                  = 7,
+	OUTPUT                 = 8,
+	FILTER                 = 9,
+	PROJECTION             = 10,
+	HASH_JOIN_PROBE        = 11,
+	MATERIALIZE            = 12,
+	WINDOW                 = 13,
+	LIMIT                  = 14,
+	DUMMY_SCAN             = 15,
+	VALUES_SCAN            = 16,
+	EXPAND_ROWS            = 17,
 };
 
-/*
- * Schema descriptor (POD with flexible array trailer):
- *   - `src_attno`: 1-based heap attno for PhysicalSeqScan (0 otherwise).
- *   - `chunk_slot`: per-bank DataChunk slot [0, kDataChunkMaxSlots).
- *   - `storage_phys` & `codec`: storage bank and PostgreSQL edge codec.
- */
 enum ColumnSchemaFlags : uint8_t {
 	kColumnSchemaFlagNone           = 0,
 	kColumnSchemaFlagDecimal        = 1 << 0,
@@ -79,36 +92,36 @@ enum ColumnSchemaFlags : uint8_t {
 };
 
 struct ColumnSchema {
-	Oid                         type_oid;
-	int32                       typmod;
-	int16_t                     typlen;
-	bool                        typbyval;
-	uint8_t                     chunk_slot;   /* per-storage-type DataChunk slot [0, kDataChunkMaxSlots) */
-	int16_t                     src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
-	yaap::core::PhysicalType    storage_phys; /* canonical PhysicalType storage bank */
-	uint8_t                     schema_flags; /* ColumnSchemaFlags */
-	yaap::core::LogicalType     logical_type{};
+	Oid                               type_oid;
+	int32                             typmod;
+	int16_t                           typlen;
+	bool                              typbyval;
+	uint8_t                           schema_flags; /* ColumnSchemaFlags */
+	uint16_t                          chunk_slot;   /* DataChunk slot [0, kDataChunkMaxSlots) */
+	int16_t                           src_attno;    /* 1-based heap attno; 0 if not from SeqScan */
+	yaap::core::PhysicalType          storage_phys; /* canonical PhysicalType storage bank */
+	yaap::core::LogicalType           logical_type{};
 	yaap::postgres::PgColumnCodecSpec codec{};
 };
 
 static_assert(std::is_trivially_copyable_v<ColumnSchema>,
-			  "ColumnSchema must remain trivially copyable for DSA descriptors");
+              "ColumnSchema must remain trivially copyable for CompiledPlanArena");
 
 inline bool
 ColumnSchemaIsDecimal(const ColumnSchema &cs) noexcept
 {
 	return (cs.storage_phys == yaap::core::PhysicalType::INT64 ||
-			cs.storage_phys == yaap::core::PhysicalType::INT128) &&
-		((cs.schema_flags & kColumnSchemaFlagDecimal) != 0 ||
-		 cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL);
+	        cs.storage_phys == yaap::core::PhysicalType::INT128) &&
+	       ((cs.schema_flags & kColumnSchemaFlagDecimal) != 0 ||
+	        cs.logical_type.id == yaap::core::LogicalTypeId::DECIMAL);
 }
 
 inline bool
 ColumnSchemaIsSingleByteChar(const ColumnSchema &cs) noexcept
 {
 	return cs.storage_phys == yaap::core::PhysicalType::INT8 &&
-		((cs.schema_flags & kColumnSchemaFlagSingleByteChar) != 0 ||
-		 cs.logical_type.IsSingleByteChar());
+	       ((cs.schema_flags & kColumnSchemaFlagSingleByteChar) != 0 ||
+	        cs.logical_type.IsSingleByteChar());
 }
 
 inline bool
@@ -133,30 +146,44 @@ struct SchemaDescriptor {
 	ColumnSchema columns[FLEXIBLE_ARRAY_MEMBER];
 };
 
-struct SerializedExprProgramDesc {
-	dsa_pointer expr_descs = InvalidDsaPointer;
-	dsa_pointer steps = InvalidDsaPointer;
-	dsa_pointer extra_args = InvalidDsaPointer;
-	dsa_pointer const_bytes = InvalidDsaPointer;
-	dsa_pointer func_bindings = InvalidDsaPointer;
-	dsa_pointer host_func_blob = InvalidDsaPointer;
-	uint32_t    n_exprs = 0;
-	uint32_t    n_steps = 0;
-	uint32_t    n_extra_args = 0;
-	uint32_t    const_bytes_len = 0;
-	uint32_t    n_func_bindings = 0;
-	uint32_t    host_func_blob_len = 0;
-};
+inline const SchemaDescriptor *
+ResolveArenaSchema(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept
+{
+	if (base == nullptr || off.empty() || off.byte_offset + offsetof(SchemaDescriptor, columns) > total_bytes)
+		return nullptr;
+	const auto *schema = static_cast<const SchemaDescriptor *>(
+		static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));
+	const size_t required = offsetof(SchemaDescriptor, columns) +
+		static_cast<size_t>(schema->n_columns) * sizeof(ColumnSchema);
+	if (off.byte_offset + required > total_bytes)
+		return nullptr;
+	return schema;
+}
 
-static_assert(std::is_trivially_copyable_v<SerializedExprProgramDesc>,
-              "SerializedExprProgramDesc must remain POD for DSA placement");
+inline const TupleDataLayout *
+ResolveArenaLayout(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept
+{
+	if (base == nullptr || off.empty() || (off.byte_offset % alignof(TupleDataLayout)) != 0 ||
+	    off.byte_offset + offsetof(TupleDataLayout, columns) > total_bytes)
+		return nullptr;
+	const auto *layout = static_cast<const TupleDataLayout *>(
+		static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));
+	if (layout->total_bytes < offsetof(TupleDataLayout, columns) ||
+	    static_cast<uint64_t>(off.byte_offset) + layout->total_bytes > total_bytes)
+		return nullptr;
+	return layout;
+}
 
-SerializedExprProgramDesc SerializeExprProgram(const yaap::core::ExprProgram &program,
-                                               dsa_area *dsa);
-yaap::core::ExprProgram DeserializeExprProgram(dsa_area *dsa,
-                                               const SerializedExprProgramDesc &desc);
-
-static constexpr uint16_t FILTER_MAX_INPUTS = 16;
+inline yaap::core::RelOffset
+PackTupleDataLayout(yaap::core::CompiledPlanArenaBuilder &arena, const TupleDataLayoutSpec &spec)
+{
+	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
+	const yaap::core::RelOffset off = arena.AllocateRawBytes(bytes, alignof(TupleDataLayout));
+	if (off.empty())
+		return off;
+	TupleDataLayoutSerializeTo(spec, arena.MutableRawPtr(off, bytes), bytes);
+	return off;
+}
 
 enum FilterInputFlags : uint8_t {
 	kFilterInputFlagNone                 = 0,
@@ -167,7 +194,7 @@ enum FilterInputFlags : uint8_t {
 
 struct FilterInputDesc {
 	uint16_t                 attno;
-	uint8_t                  dst_col;
+	uint16_t                 dst_col;
 	yaap::core::PhysicalType storage_phys;
 	yaap::core::PhysicalType source_phys;
 	uint8_t                  numeric_scale;
@@ -176,64 +203,56 @@ struct FilterInputDesc {
 	constexpr bool is_decimal() const noexcept
 	{
 		return (storage_phys == yaap::core::PhysicalType::INT64 ||
-				storage_phys == yaap::core::PhysicalType::INT128) &&
-			(flags & kFilterInputFlagTargetDecimal) != 0;
+		        storage_phys == yaap::core::PhysicalType::INT128) &&
+		       (flags & kFilterInputFlagTargetDecimal) != 0;
 	}
 	constexpr bool source_is_decimal() const noexcept
 	{
 		return (source_phys == yaap::core::PhysicalType::INT64 ||
-				source_phys == yaap::core::PhysicalType::INT128) &&
-			(flags & kFilterInputFlagSourceDecimal) != 0;
+		        source_phys == yaap::core::PhysicalType::INT128) &&
+		       (flags & kFilterInputFlagSourceDecimal) != 0;
 	}
 	constexpr bool source_is_single_byte_char() const noexcept
 	{
 		return source_phys == yaap::core::PhysicalType::INT8 &&
-			(flags & kFilterInputFlagSourceSingleByteChar) != 0;
+		       (flags & kFilterInputFlagSourceSingleByteChar) != 0;
 	}
 };
 
 struct FilterOpBody {
-	dsa_pointer               input_schema;
-	SerializedExprProgramDesc program;
+	yaap::core::FlatExprProgramDesc program;
 };
 
-/* -------------------------------------------------------------------------
- * Projection expression descriptor (POD).
- *
- * PhysicalProjection executes a serialized yaap::core::ExprProgram over
- * PipelineChunk slots via yaap::core::ExprExecutor.
- * ------------------------------------------------------------------------- */
 struct ProjectOpBody {
-	dsa_pointer               input_schema;
-	dsa_pointer               output_schema;
-	SerializedExprProgramDesc program;
+	yaap::core::FlatExprProgramDesc program;
 };
 
 enum class HashJoinOutputSide : uint8_t {
-	LEFT = 0,
+	LEFT  = 0,
 	RIGHT = 1,
-	MARK = 2,
+	MARK  = 2,
 };
 
 struct HashJoinFilterInputDesc {
 	HashJoinOutputSide       side;
-	uint8_t                  input_chunk_slot;
 	yaap::core::PhysicalType storage_phys;
 	yaap::core::PhysicalType source_phys;
 	uint8_t                  numeric_scale;
 	uint8_t                  flags;
+	uint8_t                  _pad0;
+	uint16_t                 input_chunk_slot;
 
 	constexpr bool is_decimal() const noexcept
 	{
 		return (storage_phys == yaap::core::PhysicalType::INT64 ||
-				storage_phys == yaap::core::PhysicalType::INT128) &&
-			(flags & kFilterInputFlagTargetDecimal) != 0;
+		        storage_phys == yaap::core::PhysicalType::INT128) &&
+		       (flags & kFilterInputFlagTargetDecimal) != 0;
 	}
 	constexpr bool source_is_decimal() const noexcept
 	{
 		return (source_phys == yaap::core::PhysicalType::INT64 ||
-				source_phys == yaap::core::PhysicalType::INT128) &&
-			(flags & kFilterInputFlagSourceDecimal) != 0;
+		        source_phys == yaap::core::PhysicalType::INT128) &&
+		       (flags & kFilterInputFlagSourceDecimal) != 0;
 	}
 };
 
@@ -245,10 +264,11 @@ enum HashJoinOutFlags : uint8_t {
 
 struct HashJoinOutputColumnDesc {
 	HashJoinOutputSide       side;
-	uint8_t                  input_chunk_slot;
 	yaap::core::PhysicalType storage_phys;
-	uint8_t                  output_chunk_slot;
 	uint8_t                  flags;
+	uint8_t                  _pad0;
+	uint16_t                 input_chunk_slot;
+	uint16_t                 output_chunk_slot;
 
 	constexpr bool is_valid() const noexcept
 	{
@@ -257,30 +277,30 @@ struct HashJoinOutputColumnDesc {
 	constexpr bool is_decimal() const noexcept
 	{
 		return (storage_phys == yaap::core::PhysicalType::INT64 ||
-				storage_phys == yaap::core::PhysicalType::INT128) &&
-			(flags & kHashJoinOutFlagDecimal) != 0;
+		        storage_phys == yaap::core::PhysicalType::INT128) &&
+		       (flags & kHashJoinOutFlagDecimal) != 0;
 	}
 };
 
 enum class HashJoinMatchMode : uint8_t {
-	INNER = 0,
-	SEMI = 1,
-	ANTI = 2,
-	LEFT = 3,
-	RIGHT = 4,
-	BUILD_SEMI = 5,
-	BUILD_ANTI = 6,
-	MARK = 7,
+	INNER           = 0,
+	SEMI            = 1,
+	ANTI            = 2,
+	LEFT            = 3,
+	RIGHT           = 4,
+	BUILD_SEMI      = 5,
+	BUILD_ANTI      = 6,
+	MARK            = 7,
 	MARK_FILTER_NOT = 8,
-	FULL = 9,
-	SINGLE = 10,
+	FULL            = 9,
+	SINGLE          = 10,
 };
 
 inline bool HashJoinTracksBuildMatches(HashJoinMatchMode mode) {
 	return mode == HashJoinMatchMode::RIGHT ||
-		mode == HashJoinMatchMode::FULL ||
-		mode == HashJoinMatchMode::BUILD_SEMI ||
-		mode == HashJoinMatchMode::BUILD_ANTI;
+	       mode == HashJoinMatchMode::FULL ||
+	       mode == HashJoinMatchMode::BUILD_SEMI ||
+	       mode == HashJoinMatchMode::BUILD_ANTI;
 }
 
 inline bool HashJoinScansBuildResults(HashJoinMatchMode mode) {
@@ -293,19 +313,16 @@ inline bool HashJoinEmitsBuildMatch(HashJoinMatchMode mode, bool matched) {
 
 inline bool HashJoinNeedsUnmatchedBuildRows(HashJoinMatchMode mode) {
 	return mode == HashJoinMatchMode::RIGHT ||
-		mode == HashJoinMatchMode::FULL ||
-		mode == HashJoinMatchMode::BUILD_ANTI;
+	       mode == HashJoinMatchMode::FULL ||
+	       mode == HashJoinMatchMode::BUILD_ANTI;
 }
 
 static constexpr uint32_t MAX_SEQ_SCAN_RUNTIME_FILTERS = 4;
 static constexpr uint32_t MAX_HASH_JOIN_RUNTIME_FILTERS = 2;
 
 /*
- * Runtime Bloom + Min/Max filter produced by a PhysicalHashJoin build pipeline
- * and consumed by an upstream PhysicalSeqScan on the probe side.
- * Populated during build SinkChunk/FinishLocalSink/Finalize; immutable during
- * probe SeqScan.GetData because the event DAG guarantees build FINALIZE completes
- * before the probe pipeline RUN event starts.
+ * Mutable DSA-resident runtime Bloom + Min/Max filter produced by a
+ * PhysicalHashJoin build pipeline and consumed by an upstream PhysicalSeqScan.
  */
 struct HashJoinRuntimeFilter {
 	slock_t                  mutex;
@@ -321,6 +338,13 @@ struct HashJoinRuntimeFilter {
 	int64_t                  min_val;
 	int64_t                  max_val;
 	dsa_pointer              words_dp;       /* pg_atomic_uint64[num_words] */
+};
+
+/* Declarative compile-time spec packed in CompiledPlanHeader::runtime_filters. */
+struct RuntimeFilterSpec {
+	yaap::core::PhysicalType key_phys;
+	uint8_t                  _pad0[7];
+	uint64_t                 estimated_rows;
 };
 
 static inline uint64_t
@@ -343,6 +367,7 @@ RuntimeFilterWordMask(uint64_t h)
 	       (UINT64_C(1) << ((h >> 12) & 63u));
 }
 
+/* Resolved runtime attachment passed to PhysicalSeqScan::AttachRuntimeFilter. */
 struct SeqScanRuntimeFilterDesc {
 	dsa_pointer              filter_dp;    /* HashJoinRuntimeFilter * in DSA */
 	uint16_t                 attno;        /* 1-based PG attribute number */
@@ -350,52 +375,47 @@ struct SeqScanRuntimeFilterDesc {
 	uint8_t                  _pad0;
 };
 
+/* Immutable arena spec inside SeqScanOpBody (no dsa_pointer). */
+struct SeqScanRuntimeFilterSpec {
+	uint16_t                 filter_id;    /* index into CompiledPlanHeader::runtime_filters */
+	uint16_t                 attno;        /* 1-based PG attribute number */
+	yaap::core::PhysicalType storage_phys; /* canonical PhysicalType storage bank */
+	uint8_t                  _pad0[3];
+};
+
 struct HashJoinOpBody {
-	dsa_pointer               left_input_schema;
-	dsa_pointer               right_input_schema;
-	dsa_pointer               output_schema;
-	dsa_pointer               left_key_layout;
-	dsa_pointer               right_key_layout;
-	dsa_pointer               left_payload_layout;
-	dsa_pointer               right_payload_layout;
-	dsa_pointer               output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
-	dsa_pointer               filter_inputs;  /* HashJoinFilterInputDesc[n_filter_inputs] */
-	dsa_pointer               shared_payload;
-	dsa_pointer               probe_shared_payload;
-	dsa_pointer               runtime_filters[MAX_HASH_JOIN_RUNTIME_FILTERS]; /* optional HashJoinRuntimeFilter * */
-	SerializedExprProgramDesc filter_program;
-	uint16_t                  n_left_keys;
-	uint16_t                  n_right_keys;
-	uint16_t                  output_column_count;
-	uint16_t                  n_filter_inputs;
-	HashJoinMatchMode         join_mode;
-	uint8_t                   null_keys_match;
-	uint8_t                   n_runtime_filters;
-	uint8_t                   runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS];
-	uint8_t                   null_aware_mark;
-	uint16_t                  _pad0;
-	uint32_t                  max_rows;
+	yaap::core::RelOffset                          left_key_layout;
+	yaap::core::RelOffset                          right_key_layout;
+	yaap::core::RelOffset                          left_payload_layout;
+	yaap::core::RelOffset                          right_payload_layout;
+	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
+	yaap::core::RelSlice<HashJoinFilterInputDesc>  filter_inputs;
+	yaap::core::FlatExprProgramDesc                filter_program;
+	uint16_t                                       runtime_filter_ids[MAX_HASH_JOIN_RUNTIME_FILTERS];
+	uint16_t                                       n_left_keys;
+	uint16_t                                       n_right_keys;
+	uint16_t                                       output_column_count;
+	uint16_t                                       n_filter_inputs;
+	HashJoinMatchMode                              join_mode;
+	uint8_t                                        null_keys_match;
+	uint8_t                                        n_runtime_filters;
+	uint8_t                                        runtime_filter_key_idx[MAX_HASH_JOIN_RUNTIME_FILTERS];
+	uint8_t                                        null_aware_mark;
+	uint8_t                                        has_partition_probe;
+	uint8_t                                        _pad0;
+	uint32_t                                       max_rows;
 };
 
 struct CrossProductOpBody {
-	dsa_pointer left_input_schema;
-	dsa_pointer right_input_schema;
-	dsa_pointer output_schema;
-	dsa_pointer right_payload_layout;
-	dsa_pointer output_columns; /* HashJoinOutputColumnDesc[output_column_count] */
-	dsa_pointer shared_payload;
-	uint16_t    output_column_count;
-	uint16_t    _pad0;
-	uint32_t    max_rows;
+	yaap::core::RelOffset                          right_payload_layout;
+	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
+	uint16_t                                       output_column_count;
+	uint16_t                                       _pad0;
+	uint32_t                                       max_rows;
 };
 
 /* -------------------------------------------------------------------------
- * §6.3 + §8.5.4.5 Per-operator shared payload PODs.
- *
- * These structures are dsa_allocated by the leader and addressed via
- * dsa_pointer fields on the corresponding *OpBody. They are NOT owned by
- * any C++ class; the operator's GlobalSinkState/GlobalSourceState C++ object
- * holds a *view* via dsa_get_address() on every method call.
+ * Per-operator mutable shared payload PODs (DSA-resident at execution time).
  * ------------------------------------------------------------------------- */
 struct DummyScanSharedPayload {
 	pg_atomic_uint32 emitted;
@@ -405,15 +425,13 @@ struct DummyScanSharedPayload {
 struct ValuesScanSharedPayload {
 	pg_atomic_uint32 next_row;
 	uint32_t         total_rows;
-	uint8_t          has_decimal_special;
-	uint8_t          _pad[7];
 };
 
 struct SeqScanPartitionDesc {
-	Oid         relid;
-	uint16_t    n_attno_map;
-	uint16_t    _pad0;
-	dsa_pointer attno_map;  /* int16_t[n_attno_map] */
+	Oid      relid;
+	uint16_t n_attno_map;
+	uint16_t _pad0;
+	uint32_t attno_map_byte_delta; /* byte offset from &parts[idx] to int16_t[n_attno_map] */
 };
 
 struct SeqScanPartitionRuntimeState {
@@ -428,9 +446,6 @@ struct SeqScanSharedPayload {
 	uint32_t                       n_partitions;
 	uint32_t                       sample_seed;
 	uint32_t                       _sample_pad;
-	/* When n_partitions > 0, followed in the same DSA allocation by
-	 * SeqScanPartitionRuntimeState[n_partitions] aligned to
-	 * alignof(SeqScanPartitionRuntimeState). */
 };
 
 inline size_t
@@ -456,7 +471,7 @@ struct HashJoinLocalBuildRegistryEntry {
 	dsa_pointer build_row_segment_desc_dp;
 	dsa_pointer build_key_refs_dp;
 	dsa_pointer build_row_refs_dp;
-	dsa_pointer partition_state_dp; /* HashJoinLocalPartitionState[build_partition_count] */
+	dsa_pointer partition_state_dp;
 	uint32_t    row_count;
 	uint32_t    key_heap_used;
 	uint32_t    row_heap_used;
@@ -465,8 +480,6 @@ struct HashJoinLocalBuildRegistryEntry {
 	uint32_t    global_row_heap_offset;
 };
 
-/* Per-worker partition metadata. Segment payloads are worker-owned and
- * immutable after COMBINE; row-reference tables remain partition-local. */
 struct HashJoinLocalPartitionState {
 	dsa_pointer build_key_segment_desc_dp;
 	dsa_pointer build_row_segment_desc_dp;
@@ -476,51 +489,46 @@ struct HashJoinLocalPartitionState {
 	uint32_t    _pad;
 };
 
-/* A partition is exclusively combined by one COMBINE task.  All fields are
- * DSA offsets so the same payload can be reconstructed in every backend. */
 struct HashJoinBatchRowRef {
 	uint32_t segment_index;
-	uint32_t row_offset; /* byte offset from the segment payload/TDC base */
+	uint32_t row_offset;
 };
 
 struct HashJoinBatchSegment {
 	dsa_pointer descriptor_dp;
 	dsa_pointer payload_dp;
-	uint32_t arena_id;
-	uint32_t segment_id;
-	uint32_t generation;
-	uint32_t capacity;
+	uint32_t    arena_id;
+	uint32_t    segment_id;
+	uint32_t    generation;
+	uint32_t    capacity;
 };
 
-/* One immutable hash directory shared by a resident batch of radix partitions.
- * Segment payloads stay pinned until every batch probe worker has finished. */
 struct HashJoinBatch {
-	uint64_t partition_mask;
-	uint64_t charged_bytes;
-	uint32_t row_count;
-	uint32_t hash_capacity;
-	uint32_t segment_count;
-	uint32_t segment_map_count;
-	dsa_pointer segments_dp;
-	dsa_pointer segment_map_dp; /* uint32_t[segment_map_count], indexed by segment_id */
-	dsa_pointer hash_table_dp; /* pg_atomic_uint32[hash_capacity] */
-	dsa_pointer hash_links_dp;
-	dsa_pointer hash_salts_dp;
-	dsa_pointer key_refs_dp; /* HashJoinBatchRowRef[row_count] */
-	dsa_pointer row_refs_dp;
-	uint32_t partition_offsets[64];
-	/* One allocation/table, with disjoint bucket ranges per radix owner. */
-	uint32_t bucket_offsets[64];
-	uint32_t bucket_masks[64];
+	uint64_t         partition_mask;
+	uint64_t         charged_bytes;
+	uint32_t         row_count;
+	uint32_t         hash_capacity;
+	uint32_t         segment_count;
+	uint32_t         segment_map_count;
+	dsa_pointer      segments_dp;
+	dsa_pointer      segment_map_dp;
+	dsa_pointer      hash_table_dp;
+	dsa_pointer      hash_links_dp;
+	dsa_pointer      hash_salts_dp;
+	dsa_pointer      key_refs_dp;
+	dsa_pointer      row_refs_dp;
+	uint32_t         partition_offsets[64];
+	uint32_t         bucket_offsets[64];
+	uint32_t         bucket_masks[64];
 	pg_atomic_uint32 next_pin;
 	pg_atomic_uint32 next_partition;
-	dsa_pointer matched_bitmap_dp; /* pg_atomic_uint32[ceil(row_count / 32)] */
+	dsa_pointer      matched_bitmap_dp;
 	pg_atomic_uint32 unmatched_cursor;
 	pg_atomic_uint32 matched_build_rows;
-	uint8_t     is_subpartition;
-	uint8_t     _sub_pad[7];
-	dsa_pointer sub_build_key_first_dp;
-	dsa_pointer sub_build_row_first_dp;
+	uint8_t          is_subpartition;
+	uint8_t          _sub_pad[7];
+	dsa_pointer      sub_build_key_first_dp;
+	dsa_pointer      sub_build_row_first_dp;
 };
 
 struct HashJoinPartition {
@@ -533,51 +541,50 @@ struct HashJoinPartition {
 	dsa_pointer hash_table_dp;
 	dsa_pointer hash_links_dp;
 	dsa_pointer hash_salts_dp;
-	dsa_pointer hash_key_values_dp; /* optional exact INT32/INT64 keys replacing salts */
-	uint64_t   directory_charged_bytes;
+	dsa_pointer hash_key_values_dp;
+	uint64_t    directory_charged_bytes;
 	uint32_t    hash_table_capacity;
 	uint32_t    row_count;
 };
 
 struct HashJoinSharedPayload {
-	LWLock      mutex;
-	uint64_t    directory_charged_bytes; /* non-spillable heads/links/salts */
-	uint64_t    owner_tag;
-	uint32_t    local_state_slot_count;
-	uint32_t    build_partition_count;
-	uint32_t    hash_table_capacity;
-	uint8_t     radix_bits;
-	bool        combined;
-	bool        build_rows_use_keys;
-	bool        finalized;
-	bool        partition_probe_mode;
-	uint8_t     _pad0[3];
-	pg_atomic_uint32 release_state;       /* 0=live, 1=releasing, 2=released */
+	LWLock           mutex;
+	uint64_t         directory_charged_bytes;
+	uint64_t         owner_tag;
+	uint32_t         local_state_slot_count;
+	uint32_t         build_partition_count;
+	uint32_t         hash_table_capacity;
+	uint8_t          radix_bits;
+	bool             combined;
+	bool             build_rows_use_keys;
+	bool             finalized;
+	bool             partition_probe_mode;
+	uint8_t          _pad0[3];
+	pg_atomic_uint32 release_state;
 	pg_atomic_uint32 build_has_null_key;
-	pg_atomic_uint32 combine_prepare_state; /* 0=pending, 1=preparing, 2=ready */
-	uint32_t    combined_row_count;
-	uint32_t    combined_key_heap_used;
-	uint32_t    combined_row_heap_used;
-	dsa_pointer local_build_registry_dp; /* HashJoinLocalBuildRegistryEntry[local_state_slot_count] */
-	dsa_pointer build_keys_dp;           /* global build-side key row store */
-	dsa_pointer build_rows_dp;           /* future global build-side row store */
-	dsa_pointer hash_table_dp;           /* uint32_t[hash_table_capacity] bucket heads */
-	dsa_pointer hash_buckets_dp;         /* uint32_t[build_rows.row_count] cached bucket indices */
-	dsa_pointer hash_links_dp;           /* uint32_t[build_rows.row_count] next indices */
-	dsa_pointer hash_salts_dp;           /* uint16_t[build_rows.row_count] high-hash salts */
-	dsa_pointer partitions_dp;           /* HashJoinPartition[build_partition_count] */
-	uint32_t    partition_mask;
-	uint32_t    partition_shift;
+	pg_atomic_uint32 combine_prepare_state;
+	uint32_t         combined_row_count;
+	uint32_t         combined_key_heap_used;
+	uint32_t         combined_row_heap_used;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_keys_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      hash_table_dp;
+	dsa_pointer      hash_buckets_dp;
+	dsa_pointer      hash_links_dp;
+	dsa_pointer      hash_salts_dp;
+	dsa_pointer      partitions_dp;
+	uint32_t         partition_mask;
+	uint32_t         partition_shift;
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 finalize_partitions_done;
-	/* Immutable segmented build representation installed via direct_segmented_build. */
-	dsa_pointer segment_arena_dp;
-	dsa_pointer build_key_refs_dp;
-	dsa_pointer build_row_refs_dp;
-	uint32_t    segmented_row_count;
-	bool        segmented_build;
-	bool        direct_segmented_build;
-	uint8_t     _segmented_pad[2];
+	dsa_pointer      segment_arena_dp;
+	dsa_pointer      build_key_refs_dp;
+	dsa_pointer      build_row_refs_dp;
+	uint32_t         segmented_row_count;
+	bool             segmented_build;
+	bool             direct_segmented_build;
+	uint8_t          _segmented_pad[2];
 };
 
 struct CrossProductLocalBuildRegistryEntry {
@@ -586,22 +593,22 @@ struct CrossProductLocalBuildRegistryEntry {
 };
 
 struct CrossProductSharedPayload {
-	LWLock      mutex;
-	uint32_t    local_state_slot_count;
-	bool        finalized;
-	uint8_t     _pad0[3];
+	LWLock           mutex;
+	uint32_t         local_state_slot_count;
+	bool             finalized;
+	uint8_t          _pad0[3];
 	pg_atomic_uint32 release_state;
-	uint32_t    combined_row_count;
-	dsa_pointer local_build_registry_dp; /* CrossProductLocalBuildRegistryEntry[local_state_slot_count] */
-	dsa_pointer build_rows_dp;           /* global build-side row store */
-	dsa_pointer segment_arena_dp;
-	dsa_pointer segment_first_desc_dp;
-	dsa_pointer segment_desc_dp;
-	uint32_t    segment_id;
-	uint32_t    segment_generation;
-	uint32_t    segment_row_count;
-	bool        segment_backed;
-	uint8_t     _segment_pad[3];
+	uint32_t         combined_row_count;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      segment_arena_dp;
+	dsa_pointer      segment_first_desc_dp;
+	dsa_pointer      segment_desc_dp;
+	uint32_t         segment_id;
+	uint32_t         segment_generation;
+	uint32_t         segment_row_count;
+	bool             segment_backed;
+	uint8_t          _segment_pad[3];
 };
 
 inline constexpr uint32_t kMaxOutputRingSlots = 32;
@@ -625,20 +632,6 @@ struct OutputSharedPayload {
 	uint32_t         ready_ring[kMaxOutputRingSlots];
 };
 
-/* Shared row storage descriptors use TupleDataLayout + TupleDataCollection/AggregateHashTable. */
-
-/* Aggregate function descriptor (POD per aggregate). */
-struct AggFuncDesc {
-	Oid      agg_oid;
-	Oid      transtype;
-	Oid      finaltype;
-	uint16_t input_col_idx;
-	uint16_t _pad;
-};
-
-/* -------------------------------------------------------------------------
- * §8.5.4.2 L1141 Sort key descriptor (POD per-key).
- * ------------------------------------------------------------------------- */
 struct SortKeyDesc {
 	Oid      collation_oid;
 	uint16_t col_idx;
@@ -647,15 +640,6 @@ struct SortKeyDesc {
 	uint32_t _pad;
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 L1090-1162 Per-OpKind body PODs. Each is the payload of the
- * tagged-union slot inside OpDescriptor.body.
- *
- * Sizing rule: every *OpBody is fixed-size (no FAM). Variable-length data
- * (input/output schemas, group key indices, agg/sort descriptors) is held
- * via *separate* dsa_pointer allocations or by inlining in a sibling FAM
- * struct (HashAgg/Order use the latter, see comments at struct site).
- * ------------------------------------------------------------------------- */
 enum class TableSampleModeDesc : uint8_t {
 	NONE      = 0,
 	SYSTEM    = 1,
@@ -663,80 +647,68 @@ enum class TableSampleModeDesc : uint8_t {
 };
 
 struct SeqScanOpBody {
-	Oid                       relid;
-	uint32_t                  n_partitions;
-	dsa_pointer               input_schema;        /* SchemaDescriptor */
-	dsa_pointer               output_schema;       /* SchemaDescriptor (may equal input_schema) */
-	dsa_pointer               filter_inputs;       /* FilterInputDesc[n_filter_inputs] */
-	dsa_pointer               shared_payload;      /* SeqScanSharedPayload */
-	dsa_pointer               partitions;          /* SeqScanPartitionDesc[n_partitions] */
-	SerializedExprProgramDesc filter_program;
-	uint16_t                  n_filter_inputs;
-	uint8_t                   n_runtime_filters;
-	uint8_t                   is_partitioned;
-	uint8_t                   sample_mode;         /* TableSampleModeDesc */
-	uint8_t                   sample_has_seed;
-	uint8_t                   _sample_pad[2];
-	uint32_t                  sample_seed;
-	uint64_t                  sample_cutoff;
-	SeqScanRuntimeFilterDesc  runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
+	Oid                                        relid;
+	uint32_t                                   n_partitions;
+	yaap::core::RelOffset                      output_schema;
+	yaap::core::RelSlice<FilterInputDesc>      filter_inputs;
+	yaap::core::RelSlice<SeqScanPartitionDesc> partitions;
+	yaap::core::FlatExprProgramDesc            filter_program;
+	uint16_t                                   n_filter_inputs;
+	uint8_t                                    n_runtime_filters;
+	uint8_t                                    is_partitioned;
+	uint8_t                                    sample_mode;
+	uint8_t                                    sample_has_seed;
+	uint8_t                                    _sample_pad[2];
+	uint32_t                                   sample_seed;
+	uint64_t                                   sample_cutoff;
+	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
 struct HashAggOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer output_schema;       /* SchemaDescriptor */
-	dsa_pointer group_keys;          /* uint16_t[n_group_keys] */
-	dsa_pointer agg_funcs;           /* AggFuncDesc[n_agg_funcs] */
-	dsa_pointer layout;              /* TupleDataLayout serialized from PG Agg plan */
-	dsa_pointer shared_payload;      /* HashAggSharedPayload wrapper */
-	uint16_t    n_group_keys;
-	uint16_t    n_agg_funcs;
-	uint32_t    max_groups;
-	uint32_t    perfect_hash_capacity;
+	yaap::core::RelOffset layout;
+	uint32_t              max_groups;
+	uint32_t              perfect_hash_capacity;
 };
 
-struct MaterializeOpBody { dsa_pointer layout; dsa_pointer shared_payload; dsa_pointer scan; };
+struct MaterializeOpBody {
+	yaap::core::RelOffset layout;
+};
 
 struct DelimScanOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer shared_payload;      /* HashAggSharedPayload wrapper */
+	uint32_t _reserved;
 };
 
 struct DummyScanOpBody {
-	dsa_pointer output_schema;       /* SchemaDescriptor */
-	dsa_pointer shared_payload;      /* DummyScanSharedPayload */
+	uint32_t _reserved;
 };
 
 struct ValuesScanOpBody {
-	dsa_pointer output_schema;       /* SchemaDescriptor */
-	dsa_pointer layout;              /* TupleDataLayout */
-	dsa_pointer tdc;                 /* TupleDataCollection */
-	dsa_pointer shared_payload;      /* ValuesScanSharedPayload */
+	yaap::core::RelOffset                                 output_schema;
+	yaap::core::RelSlice<yaap::core::FlatExprProgramDesc> row_programs;
 };
 
 struct OrderOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] */
-	dsa_pointer key_layout;          /* TupleDataLayout for sort-key row storage */
-	dsa_pointer payload_layout;      /* TupleDataLayout for full payload row storage */
-	dsa_pointer shared_payload;      /* OrderSharedPayload; may be Invalid until activation */
-	uint64_t    limit_count;         /* when has_limit: emit at most limit_count rows (after offset) */
-	uint64_t    limit_offset;        /* >0: skip limit_offset rows before emitting */
-	uint32_t    max_rows;
-	uint16_t    n_sort_keys;
-	bool        limit_with_ties;
-	bool        has_limit;
+	yaap::core::RelSlice<SortKeyDesc> sort_keys;
+	yaap::core::RelOffset             key_layout;
+	yaap::core::RelOffset             payload_layout;
+	uint64_t                          limit_count;
+	uint64_t                          limit_offset;
+	uint32_t                          max_rows;
+	uint16_t                          n_sort_keys;
+	uint16_t                          limit_param_slot;
+	uint16_t                          offset_param_slot;
+	bool                              limit_with_ties;
+	bool                              has_limit;
+	uint8_t                           _pad0[2];
 };
 
 struct TopNOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer layout;              /* TupleDataLayout for payload storage */
-	dsa_pointer sort_keys;           /* SortKeyDesc[n_sort_keys] */
-	dsa_pointer shared_payload;      /* TopNSharedPayload */
-	dsa_pointer sort_indices;        /* OrderSortIndices; populated in Finalize */
-	uint16_t    n_sort_keys;
-	uint16_t    _pad0;
-	uint32_t    max_rows;
+	yaap::core::RelOffset             input_schema;
+	yaap::core::RelOffset             layout;
+	yaap::core::RelSlice<SortKeyDesc> sort_keys;
+	uint16_t                          n_sort_keys;
+	uint16_t                          _pad0;
+	uint32_t                          max_rows;
 };
 
 enum class WindowFuncKind : uint8_t {
@@ -780,170 +752,287 @@ enum class WindowFrameExcludeDesc : uint8_t {
 };
 
 struct WindowFuncDesc {
-	WindowFuncKind         kind;
-	WindowFrameModeDesc    frame_mode;
-	WindowFrameBoundDesc   frame_start;
-	WindowFrameBoundDesc   frame_end;
-	WindowFrameExcludeDesc frame_exclude;
-	uint16_t             arg_col_idx;     /* index in input TupleDataLayout; UINT16_MAX if none */
-	uint16_t             default_col_idx; /* index in input TupleDataLayout for LAG/LEAD default; UINT16_MAX if none */
-	uint16_t             arg2_col_idx;    /* index in input TupleDataLayout for NTH_VALUE n; UINT16_MAX if none */
-	uint8_t                  out_chunk_slot;   /* destination chunk slot in output DataChunk */
-	yaap::core::PhysicalType out_storage_phys; /* output slot PhysicalType storage bank */
-	uint8_t                  out_is_decimal;   /* 1 if scaled decimal output */
-	uint8_t                  avg_extra_scale;  /* extra decimal digits for scaled-numeric AVG */
-	int64_t              lag_offset;      /* positive offset for LAG/LEAD (default 1) */
-	int64_t              start_offset;    /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
-	int64_t              end_offset;      /* offset for OFFSET_PRECEDING/OFFSET_FOLLOWING */
-	/* Collation ordering MIN/MAX over a string argument (InvalidOid: bytewise).
-	 * Partition rows are compared with it, like ORDER BY does for sort keys. */
-	Oid                  arg_collation_oid;
-	uint16_t             filter_col_idx;  /* index in input TupleDataLayout for FILTER (WHERE ...); UINT16_MAX if none */
-	uint8_t              order_key_is_decimal;
-	int8_t               order_key_scale;
-	Oid                  order_key_type_oid;
+	WindowFuncKind                kind;
+	WindowFrameModeDesc           frame_mode;
+	WindowFrameBoundDesc          frame_start;
+	WindowFrameBoundDesc          frame_end;
+	WindowFrameExcludeDesc        frame_exclude;
+	uint16_t                      arg_col_idx;
+	uint16_t                      default_col_idx;
+	uint16_t                      arg2_col_idx;
+	uint16_t                      out_chunk_slot;
+	yaap::core::PhysicalType      out_storage_phys;
+	uint8_t                       out_is_decimal;
+	uint8_t                       avg_extra_scale;
+	int64_t                       lag_offset;
+	int64_t                       start_offset;
+	int64_t                       end_offset;
+	Oid                           arg_collation_oid;
+	uint16_t                      filter_col_idx;
+	uint8_t                       order_key_is_decimal;
+	int8_t                        order_key_scale;
+	Oid                           order_key_type_oid;
 	yaap::core::WindowRangeOffset start_range_offset;
 	yaap::core::WindowRangeOffset end_range_offset;
 };
 
 struct WindowOpBody {
-	dsa_pointer layout;              /* TupleDataLayout of all input columns (with validity) */
-	dsa_pointer partition_keys;      /* uint16_t[n_partition_keys] indices into layout */
-	dsa_pointer order_keys;          /* SortKeyDesc[n_order_keys] (col_idx into layout) */
-	dsa_pointer window_funcs;        /* WindowFuncDesc[n_window_funcs] */
-	dsa_pointer shared_payload;      /* WindowSharedPayload */
-	uint16_t    n_partition_keys;
-	uint16_t    n_order_keys;
-	uint16_t    n_window_funcs;
-	uint16_t    _pad0;
-	uint64_t    rank_limit;          /* >0: pushed top-K rank filter limit per partition */
+	yaap::core::RelOffset                layout;
+	yaap::core::RelSlice<uint16_t>       partition_keys;
+	yaap::core::RelSlice<SortKeyDesc>    order_keys;
+	yaap::core::RelSlice<WindowFuncDesc> window_funcs;
+	uint16_t                             n_partition_keys;
+	uint16_t                             n_order_keys;
+	uint16_t                             n_window_funcs;
+	uint16_t                             _pad0;
+	uint64_t                             rank_limit;
 };
 
 struct LimitOpBody {
-	dsa_pointer shared_payload;
-	uint64_t    limit_count;
-	uint64_t    limit_offset;
-	bool        has_limit;
-	uint8_t     _pad0[7];
+	uint64_t limit_count;
+	uint64_t limit_offset;
+	uint16_t limit_param_slot;
+	uint16_t offset_param_slot;
+	bool     has_limit;
+	uint8_t  _pad0[3];
 };
+
+inline void
+ResolveRuntimeLimitParam(const yaap::core::RuntimeParamTableView &params,
+                         uint16_t slot_idx,
+                         bool is_offset,
+                         bool &out_is_null,
+                         uint64_t &out_val)
+{
+	if (slot_idx >= params.count || params.entries == nullptr)
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: runtime LIMIT/OFFSET parameter slot out of bounds");
+	const yaap::core::RuntimeParamEntry &ent = params.entries[slot_idx];
+	if (ent.is_null != 0)
+	{
+		out_is_null = true;
+		out_val = 0;
+		return;
+	}
+	int64_t sval = 0;
+	switch (ent.bank_type)
+	{
+		case yaap::core::PhysicalType::INT8:
+			sval = static_cast<int8_t>(ent.val.u8);
+			break;
+		case yaap::core::PhysicalType::INT16:
+			sval = ent.val.i16;
+			break;
+		case yaap::core::PhysicalType::INT32:
+			sval = ent.val.i32;
+			break;
+		case yaap::core::PhysicalType::UINT32:
+			sval = static_cast<int64_t>(ent.val.u32);
+			break;
+		case yaap::core::PhysicalType::INT64:
+			sval = ent.val.i64;
+			break;
+		default:
+			throw yaap::core::CoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"pg_yaap: unsupported runtime LIMIT/OFFSET parameter bank type");
+	}
+	if (sval < 0)
+	{
+		if (is_offset)
+			throw yaap::core::CoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"OFFSET must not be negative",
+				ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"LIMIT must not be negative",
+			ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
+	}
+	out_is_null = false;
+	out_val = static_cast<uint64_t>(sval);
+}
 
 struct ExpandRowsOpBody {
-	dsa_pointer schema;
-	uint16_t    count_slot;
-	uint16_t    _pad[3];
-};
-struct OutputOpBody {
-	dsa_pointer input_schema;        /* SchemaDescriptor */
-	dsa_pointer layout;              /* TupleDataLayout serialized from input_schema */
-	dsa_pointer shared_payload;      /* OutputSharedPayload; bound in BuildOutputContract */
+	yaap::core::RelOffset schema;
+	uint16_t              count_slot;
+	uint16_t              _pad[3];
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 L1145-1162 OpDescriptor: tagged union of operator bodies plus
- * fixed-fanout child indexing (OpDescriptor[]-relative inside the parent
- * PipelineDescriptor).
- *
- * `n_children` is the populated count; only `child_indices[0..n_children)`
-	 * is meaningful. 4-slot inline cap matches the maximum fanout of the five
-	 * locked operator types (HashAgg/Order are dual Sink+Source, so they
-	 * appear in two pipelines but each pipeline references the operator via
-	 * a single child index).
-	 * ------------------------------------------------------------------------- */
+struct OutputOpBody {
+	yaap::core::RelOffset input_schema;
+	yaap::core::RelOffset layout;
+};
+
+using OperatorId      = uint32_t;
+using StageId         = uint32_t;
+using SharedChannelId = uint32_t;
+inline constexpr uint32_t kInvalidRuntimeId = UINT32_MAX;
+
 struct OpRuntimeStats {
 	pg_atomic_uint64 rows_out;
 	pg_atomic_uint64 elapsed_ns;
 	pg_atomic_uint64 calls;
 };
 
-struct OpDescriptor {
-	OpKind   kind;
-	uint8_t  n_children;
-	uint16_t _pad0;
-	uint32_t child_indices[4];
-	/* One identity across all occurrences of an operator. Probe occurrences
-	 * also carry the identity of the build payload they consume. */
-	uint32_t operator_id;
-	uint32_t build_operator_id;
+/* Per-stage mutable execution slot in DSA, indexed by OpDescriptor::stage_id. */
+struct StageExecSlot {
+	OperatorId     operator_id;
+	int32_t        pipeline_id;
+	dsa_pointer    aux_dp; /* per-stage mutable state (e.g. MaterializeScanShared) */
 	OpRuntimeStats stats;
+};
+
+/* Cross-stage mutable shared-state channel in DSA, indexed by SharedChannelId. */
+struct SharedChannelState {
+	OperatorId       owner_operator_id;
+	StageId          producer_stage_id;
+	StageId          last_consumer_stage_id;
+	uint32_t         payload_borrowed;
+	pg_atomic_uint64 payload_dp;
+};
+
+struct OpDescriptor {
+	OpKind          kind;
+	uint8_t         _pad0[3];
+	OperatorId      operator_id;
+	StageId         stage_id;
+	SharedChannelId shared_channel_id;
+	SharedChannelId secondary_channel_id;
 
 	union OpBodyUnion {
-		SeqScanOpBody seq_scan;
-		DummyScanOpBody dummy_scan;
-		ValuesScanOpBody values_scan;
-		DelimScanOpBody delim_scan;
-        MaterializeOpBody materialize;
-		HashAggOpBody hash_agg;
-		HashAggOpBody perfect_hash_agg;
-		HashJoinOpBody hash_join;
+		SeqScanOpBody      seq_scan;
+		DummyScanOpBody    dummy_scan;
+		ValuesScanOpBody   values_scan;
+		DelimScanOpBody    delim_scan;
+		MaterializeOpBody  materialize;
+		HashAggOpBody      hash_agg;
+		HashAggOpBody      perfect_hash_agg;
+		HashJoinOpBody     hash_join;
 		CrossProductOpBody cross_product;
-		OrderOpBody   order;
-		TopNOpBody    top_n;
-		OutputOpBody  output;
-		FilterOpBody  filter;
-		LimitOpBody   limit;
-		ExpandRowsOpBody expand_rows;
-		ProjectOpBody project;
-		WindowOpBody  window;
+		OrderOpBody        order;
+		TopNOpBody         top_n;
+		OutputOpBody       output;
+		FilterOpBody       filter;
+		LimitOpBody        limit;
+		ExpandRowsOpBody   expand_rows;
+		ProjectOpBody      project;
+		WindowOpBody       window;
 	} body;
 };
 
-/* -------------------------------------------------------------------------
- * §8.5.4.2 PipelineDescriptor: one entry per pipeline inside a MetaPipeline
- * bundle. `ops` is a dsa_pointer to OpDescriptor[op_count].
- *
- * `global_source_state` / `global_sink_state` start at InvalidDsaPointer at
- * serialize time; operator payloads are published through the corresponding
- * OpDescriptor aliases before dependent tasks are queued.
- *
- * `task_slot_next` is a per-pipeline atomic morsel cursor used by the
- * scheduler to hand out PipelineTask slots round-robin.
- * ------------------------------------------------------------------------- */
-struct PipelineDescriptor {
-	int32              pipeline_id;
-	int32              op_count;
-	dsa_pointer        ops;                  /* OpDescriptor[op_count] */
-	dsa_pointer        global_source_state;  /* lazy; set by leader on first Get */
-	dsa_pointer        global_sink_state;    /* lazy; set by leader on first Get */
-	pg_atomic_uint32   task_slot_next;
-	uint32_t           _pad;
+static_assert(std::is_trivially_copyable_v<OpDescriptor>,
+              "OpDescriptor must be trivially copyable for CompiledPlanArena");
+static_assert(std::is_standard_layout_v<OpDescriptor>,
+              "OpDescriptor must be standard-layout for CompiledPlanArena");
+
+/* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */
+struct PipelineSpec {
+	int32_t                        pipeline_id;
+	uint32_t                       stage_offset;
+	uint32_t                       stage_count;
+	uint32_t                       _pad0;
+	yaap::core::RelSlice<uint32_t> depends_on;
 };
 
-/* Lazy GlobalSinkState publication helpers using `OpDescriptor *desc_`. */
-OpDescriptor *GetOperatorDescriptor(const PhysicalOperator *op);
+/* Declarative runtime shared-payload kind materialized by PublishPlanImage. */
+enum class SharedPayloadKind : uint8_t {
+	NONE                 = 0,
+	DUMMY_SCAN           = 1,
+	VALUES_SCAN          = 2, /* param_u32_0 = total_rows */
+	LIMIT                = 3,
+	HASH_AGG_PREALLOC    = 4,
+	MATERIALIZE          = 5,
+	EXTERNAL_MATERIALIZE = 6, /* external_key = key into ExternalSpoolMap */
+	WINDOW_FUSED         = 7, /* param_u32_0 = n_partition_keys */
+	TOP_N                = 8, /* layout_rel_off = layout, param_u32_0 = keep_rows, param_u32_1 = offset_rows */
+	OUTPUT               = 9,
+};
+
+/* Immutable cross-stage channel specification packed inside CompiledPlanImage. */
+struct SharedChannelSpec {
+	OperatorId            owner_operator_id;
+	StageId               producer_stage_id;
+	StageId               last_consumer_stage_id;
+	uint32_t              consumer_count;
+	SharedPayloadKind     payload_kind;
+	uint8_t               _pad0[3];
+	yaap::core::RelOffset layout_rel_off;
+	uint32_t              param_u32_0;
+	uint32_t              param_u32_1;
+	uint64_t              external_key;
+};
+
+static_assert(std::is_trivially_copyable_v<SharedChannelSpec>);
+static_assert(std::is_standard_layout_v<SharedChannelSpec>);
+
+inline constexpr uint32_t kCompiledPlanBinaryAbiTag =
+	static_cast<uint32_t>((sizeof(OpDescriptor) << 16) ^
+	                      (sizeof(PipelineSpec) << 8) ^
+	                      (sizeof(SharedChannelSpec) << 4) ^
+	                      sizeof(RuntimeFilterSpec));
+
+/* 64B-aligned immutable header at byte offset 0 of every CompiledPlanImage. */
+struct alignas(64) CompiledPlanHeader {
+	uint32_t                                magic;
+	uint32_t                                binary_abi_tag;
+	uint32_t                                total_bytes;
+	uint32_t                                max_alignment;
+	uint32_t                                num_pipelines;
+	uint32_t                                num_operators;
+	uint32_t                                num_stages;
+	uint32_t                                num_shared_channels;
+	uint32_t                                num_runtime_filters;
+	uint32_t                                _hdr_pad0;
+	yaap::core::RelSlice<PipelineSpec>      pipelines;
+	yaap::core::RelSlice<OpDescriptor>      stages;
+	yaap::core::RelSlice<SharedChannelSpec> channels;
+	yaap::core::RelSlice<RuntimeFilterSpec> runtime_filters;
+};
+
+/* Stage / SharedChannelState access helpers. */
 const char *OpKindName(OpKind kind) noexcept;
 void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
 dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
 void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
 
-/* Serialize a TupleDataLayout POD into DSA for worker reconstruction. */
-dsa_pointer     SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa);
+/* Serialize or clone a variable-length TupleDataLayout into DSA for dynamic runtime use. */
+dsa_pointer SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa);
+dsa_pointer CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa);
 
 /* -------------------------------------------------------------------------
- * §8.5.4.3 Leader entry point.
- *
- * Walks `bundle` (one MetaPipeline tree, post-Translate) and emits a single
- * dsa-rooted PipelineDescriptor[] block. Returns the dsa_pointer that the
- * leader installs into PipelineSharedControl.pipelines_root.
- *
- * Serializes one MetaPipeline bundle into a DSA-rooted PipelineDescriptor[]
- * block for publication through PipelineSharedControl.pipelines_root.
+ * CompiledPlanImage lifecycle & symmetric Leader/Worker kernel attachment.
  * ------------------------------------------------------------------------- */
-dsa_pointer LeaderSerializePipelines(MetaPipelineBundle &bundle, dsa_area *dsa);
-void FreeSerializedPipelines(dsa_area *dsa, dsa_pointer pipelines_root, int32 num_pipelines);
+using ExternalSpoolMap = std::unordered_map<uint64_t, dsa_pointer>;
 
-/* -------------------------------------------------------------------------
- * §8.5.4.4 Worker entry point.
- *
- * Reads `ctl->pipelines_root` from the attached DSA, placement-news every
- * PhysicalOperator into `worker_ctx.mcxt`, builds the C++ Pipeline objects,
- * and appends them to `out` in pipeline_id order.
- *
- * Reconstructs per-process Pipeline / PhysicalOperator objects from the
- * attached descriptor IR and appends them to `out` in pipeline_id order.
- * ------------------------------------------------------------------------- */
-void WorkerReconstructPipelines(PipelineSharedControl                 *ctl,
-                                ExecCtx                               &worker_ctx,
-                                PgVector<std::unique_ptr<Pipeline>>   &out);
+void AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan);
+
+const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
+                             dsa_area *dsa,
+                             PipelineSharedControl *ctl,
+                             const ExternalSpoolMap *external_spools = nullptr);
+
+bool FindPublishedOutputSink(dsa_area *dsa,
+                             const PipelineSharedControl *ctl,
+                             uint32_t &out_run_event_id,
+                             const SchemaDescriptor *&out_schema,
+                             const TupleDataLayout *&out_layout,
+                             dsa_pointer &out_layout_dp,
+                             dsa_pointer &out_payload_dp);
+
+const void *ResolvePlanImageBase(dsa_area *dsa,
+                                 const PipelineSharedControl *ctl);
+
+void FreePublishedPlanImage(dsa_area *dsa,
+                            PipelineSharedControl *ctl);
+
+/* Symmetric Leader & Background Worker kernel attachment entry point. */
+void AttachOperatorKernels(const void                          *plan_image_base,
+                           uint32_t                             plan_image_bytes,
+                           PipelineSharedControl               *ctl,
+                           ExecCtx                             &exec_ctx,
+                           PgVector<std::unique_ptr<Pipeline>> &out);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

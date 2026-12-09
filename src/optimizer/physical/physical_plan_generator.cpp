@@ -1,6 +1,8 @@
 #include "physical_plan_generator.hpp"
 
+#include "expression/expr_compiler.hpp"
 #include "functions/aggregate_function.hpp"
+#include "functions/function_registry.hpp"
 
 #include <algorithm>
 #include <set>
@@ -134,10 +136,11 @@ bool IsRedundantPhysicalDelimCorrelationEquality(const Expression* expression,
 		   hidden_to_delim(*right_column, *left_column);
 }
 
-std::vector<Expression*> BorrowJoinConditionsForPhysical(
-	const LogicalComparisonJoin& logical_join,
+std::vector<Expression*> TakeJoinConditionsForPhysical(
+	LogicalComparisonJoin& logical_join,
 	const PhysicalOperator& left,
-	const PhysicalOperator& right) {
+	const PhysicalOperator& right,
+	PhysicalOperator& owner) {
 	const bool may_have_delim_correlation =
 		logical_join.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 		logical_join.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
@@ -151,12 +154,12 @@ std::vector<Expression*> BorrowJoinConditionsForPhysical(
 		correlated_columns = dependent_join.correlated_columns;
 	}
 	for (size_t idx = 0; idx < logical_join.conditions.size(); ++idx) {
-		const auto& condition = logical_join.conditions[idx];
+		auto& condition = logical_join.conditions[idx];
 		if (may_have_delim_correlation &&
 			IsRedundantPhysicalDelimCorrelationEquality(condition.get(), left, right, correlated_columns)) {
 			continue;
 		}
-		result.push_back(condition.get());
+		result.push_back(owner.OwnExpression(std::move(condition)));
 	}
 	return result;
 }
@@ -188,6 +191,19 @@ void BindDelimScansToOuter(PhysicalOperator* op,
 			} else {
 				scan->delim_outer_child = outer_child;
 				scan->delim_outer_bindings = outer_bindings;
+			}
+			if (scan->delim_outer_child == outer_child) {
+				for (size_t i = 0; i < scan->outputs.size() && i < scan->delim_outer_bindings.size(); ++i) {
+					if (scan->outputs[i].logical_type.IsValid()) {
+						continue;
+					}
+					for (const auto& oc : outer_child->outputs) {
+						if (BindingEquals(oc.binding, scan->delim_outer_bindings[i])) {
+							scan->outputs[i].logical_type = oc.logical_type;
+							break;
+						}
+					}
+				}
 			}
 		}
 	}
@@ -704,12 +720,15 @@ bool IsScalarPhysicalNode(const PhysicalOperator* op) {
 std::unique_ptr<PhysicalHashJoin> MakeInnerJoin(
 	std::unique_ptr<PhysicalOperator> left,
 	std::unique_ptr<PhysicalOperator> right,
-	std::vector<Expression*> conditions,
+	std::vector<std::unique_ptr<Expression>>* owned_conditions,
 	size_t estimated_cardinality) {
 	auto join = std::make_unique<PhysicalHashJoin>(
 		JOIN_INNER,
-		std::move(conditions),
+		std::vector<Expression*>{},
 		estimated_cardinality);
+	if (owned_conditions != nullptr) {
+		join->conditions = join->OwnExpressions(*owned_conditions);
+	}
 	join->children.push_back(std::move(left));
 	join->children.push_back(std::move(right));
 	AppendOutputs(*join, *join->children[0]);
@@ -719,24 +738,1499 @@ std::unique_ptr<PhysicalHashJoin> MakeInnerJoin(
 	return join;
 }
 
+core::LogicalType UnifySetOpOutputType(const core::LogicalType& l,
+									   const core::LogicalType& r) {
+	if (!l.IsValid() || l.id == core::LogicalTypeId::UNTYPED_NULL) {
+		return r;
+	}
+	if (!r.IsValid() || r.id == core::LogicalTypeId::UNTYPED_NULL) {
+		return l;
+	}
+	if (l.id == core::LogicalTypeId::DECIMAL && r.id == core::LogicalTypeId::DECIMAL) {
+		const int8_t ms = std::max(l.scale, r.scale);
+		const bool wide = (l.precision > 18 || r.precision > 18 ||
+						   l.StoragePhysicalType() == core::PhysicalType::INT128 ||
+						   r.StoragePhysicalType() == core::PhysicalType::INT128 ||
+						   ms > 6);
+		return core::LogicalType::Decimal(wide ? 38 : 18, ms);
+	}
+	const bool l_str_like =
+		l.StoragePhysicalType() == core::PhysicalType::STRING || l.IsSingleByteChar();
+	const bool r_str_like =
+		r.StoragePhysicalType() == core::PhysicalType::STRING || r.IsSingleByteChar();
+	if (l_str_like && r_str_like && l.IsSingleByteChar() != r.IsSingleByteChar()) {
+		return (l.StoragePhysicalType() == core::PhysicalType::STRING) ? l : r;
+	}
+	return l;
+}
+
+void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
+	auto bump = [&](TableIndex ti) {
+		if (ti.index != static_cast<size_t>(-1) && ti.index > max_idx) {
+			max_idx = ti.index;
+		}
+	};
+	for (const auto& oc : op.outputs) {
+		bump(oc.binding.table_index);
+	}
+	switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN:
+			bump(static_cast<const PhysicalTableScan&>(op).table_index);
+			break;
+		case PhysicalOperatorType::DUMMY_SCAN:
+			bump(static_cast<const PhysicalDummyScan&>(op).table_index);
+			break;
+		case PhysicalOperatorType::VALUES_SCAN:
+			bump(static_cast<const PhysicalValuesScan&>(op).table_index);
+			break;
+		case PhysicalOperatorType::PROJECTION:
+			bump(static_cast<const PhysicalProjection&>(op).table_index);
+			break;
+		case PhysicalOperatorType::SET_OPERATION:
+			bump(static_cast<const PhysicalSetOperation&>(op).table_index);
+			break;
+		case PhysicalOperatorType::WINDOW:
+			bump(static_cast<const PhysicalWindow&>(op).table_index);
+			break;
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto& hj = static_cast<const PhysicalHashJoin&>(op);
+			if (hj.has_mark_index) {
+				bump(hj.mark_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::DELIM_SCAN:
+			bump(static_cast<const PhysicalDelimScan&>(op).table_index);
+			break;
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+			bump(static_cast<const PhysicalMaterializedCTE&>(op).table_index);
+			break;
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			const auto& rc = static_cast<const PhysicalRecursiveCTE&>(op);
+			bump(rc.table_index);
+			bump(rc.working_table_index);
+			break;
+		}
+		case PhysicalOperatorType::CTE_SCAN:
+			bump(static_cast<const PhysicalCTEScan&>(op).table_index);
+			break;
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			const auto& agg = static_cast<const PhysicalHashAggregate&>(op);
+			bump(agg.group_index);
+			bump(agg.aggregate_index);
+			break;
+		}
+		default:
+			break;
+	}
+	for (const auto& ch : op.children) {
+		if (ch != nullptr) {
+			CollectMaxTableIndex(*ch, max_idx);
+		}
+	}
+}
+
+void CollectExprColumnBindings(const Expression* expr, std::vector<ColumnBinding>& out) {
+	if (expr == nullptr) {
+		return;
+	}
+	switch (expr->type) {
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto& b = static_cast<const BoundColumnRefExpression*>(expr)->binding;
+			for (const auto& existing : out) {
+				if (BindingEquals(existing, b)) {
+					return;
+				}
+			}
+			out.push_back(b);
+			return;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+			for (const auto& ch : fn->children) {
+				CollectExprColumnBindings(ch.get(), out);
+			}
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+			for (const auto& ch : conj->children) {
+				CollectExprColumnBindings(ch.get(), out);
+			}
+			return;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto* cs = static_cast<const BoundCaseExpression*>(expr);
+			for (const auto& chk : cs->case_checks) {
+				CollectExprColumnBindings(chk.when_expr.get(), out);
+				CollectExprColumnBindings(chk.then_expr.get(), out);
+			}
+			CollectExprColumnBindings(cs->else_expr.get(), out);
+			return;
+		}
+		case ExpressionType::BOUND_CAST:
+			CollectExprColumnBindings(static_cast<const BoundCastExpression*>(expr)->child.get(), out);
+			return;
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
+			for (const auto& ch : agg->children) {
+				CollectExprColumnBindings(ch.get(), out);
+			}
+			CollectExprColumnBindings(agg->filter_expr.get(), out);
+			for (const auto& ok : agg->order_by) {
+				CollectExprColumnBindings(ok.expr.get(), out);
+			}
+			for (const auto& da : agg->direct_args) {
+				CollectExprColumnBindings(da.get(), out);
+			}
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+std::vector<core::ExprInputColumn> BuildSideExprInputs(const std::vector<OutputColumn>& outputs) {
+	std::vector<core::ExprInputColumn> inputs;
+	inputs.reserve(outputs.size());
+	for (size_t i = 0; i < outputs.size(); ++i) {
+		core::ExprInputColumn col{};
+		col.primary_binding = outputs[i].binding;
+		col.has_primary = true;
+		col.chunk_slot = static_cast<uint16_t>(i);
+		col.type = outputs[i].logical_type;
+		col.storage_phys = col.type.IsValid() ? col.type.StoragePhysicalType() : core::PhysicalType::INVALID;
+		inputs.push_back(col);
+	}
+	return inputs;
+}
+
+bool ResolveJoinKeyOperandType(
+	const Expression* expr,
+	const std::vector<OutputColumn>& side_outputs,
+	const std::vector<core::ExprInputColumn>& side_inputs,
+	core::LogicalType& out_lt) {
+	if (expr == nullptr) {
+		return false;
+	}
+	if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
+		const auto* cr = static_cast<const BoundColumnRefExpression*>(expr);
+		for (const auto& oc : side_outputs) {
+			if (BindingEquals(oc.binding, cr->binding) && oc.logical_type.IsValid()) {
+				out_lt = oc.logical_type;
+				return true;
+			}
+		}
+		if (cr->return_type.IsValid()) {
+			out_lt = cr->return_type;
+			return true;
+		}
+		return false;
+	}
+	core::LogicalType lt = core::LogicalType::Invalid();
+	if (!core::InferExprType(expr, side_inputs, lt) || !lt.IsValid()) {
+		lt = expr->return_type;
+	}
+	if (!lt.IsValid()) {
+		return false;
+	}
+	if (lt.id == core::LogicalTypeId::DECIMAL) {
+		const uint8_t out_prec =
+			(lt.precision > 18 || lt.physical_type == core::PhysicalType::INT128) ? 38 : 18;
+		lt = core::LogicalType::Decimal(out_prec, lt.scale);
+	}
+	if ((expr->type == ExpressionType::BOUND_PARAM || expr->type == ExpressionType::BOUND_SQL_VALUE) &&
+		lt.id == core::LogicalTypeId::BPCHAR && lt.IsSingleByteChar()) {
+		lt.flags &= ~core::kFlagBpcharSingleByte;
+		lt.physical_type = core::PhysicalType::STRING;
+	}
+	out_lt = lt;
+	return true;
+}
+
+bool SameJoinKeyStorageType(const core::LogicalType& a, const core::LogicalType& b) noexcept {
+	using core::LogicalTypeId;
+	const bool a_dec = (a.id == LogicalTypeId::DECIMAL);
+	const bool b_dec = (b.id == LogicalTypeId::DECIMAL);
+	const bool a_date = (a.id == LogicalTypeId::DATE);
+	const bool b_date = (b.id == LogicalTypeId::DATE);
+	if (a.StoragePhysicalType() != b.StoragePhysicalType() ||
+		a_dec != b_dec ||
+		a.IsSingleByteChar() != b.IsSingleByteChar() ||
+		a_date != b_date) {
+		return false;
+	}
+	if (a_dec) {
+		return a.scale == b.scale;
+	}
+	return true;
+}
+
+bool ComputeJoinKeyTypeAlignment(
+	const core::LogicalType& ls,
+	const core::LogicalType& rs,
+	bool& cast_left,
+	core::LogicalType& left_target,
+	core::NativeKernelId& left_kid,
+	bool& cast_right,
+	core::LogicalType& right_target,
+	core::NativeKernelId& right_kid) noexcept {
+	using core::LogicalType;
+	using core::LogicalTypeId;
+	using core::NativeKernelId;
+	using core::PhysicalType;
+
+	cast_left = false;
+	cast_right = false;
+	const PhysicalType l_phys = ls.StoragePhysicalType();
+	const PhysicalType r_phys = rs.StoragePhysicalType();
+	const bool l_char1 = ls.IsSingleByteChar() && ls.id != LogicalTypeId::TINYINT;
+	const bool r_char1 = rs.IsSingleByteChar() && rs.id != LogicalTypeId::TINYINT;
+	const bool l_single_byte = ls.IsSingleByteChar();
+	const bool r_single_byte = rs.IsSingleByteChar();
+	(void) l_char1;
+	(void) r_char1;
+	const bool l_dec = (ls.id == LogicalTypeId::DECIMAL);
+	const bool r_dec = (rs.id == LogicalTypeId::DECIMAL);
+
+	auto is_plain_int = [](const LogicalType& lt) noexcept {
+		if (lt.id == LogicalTypeId::DECIMAL ||
+			lt.IsSingleByteChar() ||
+			lt.id == LogicalTypeId::BOOLEAN ||
+			lt.id == LogicalTypeId::DATE ||
+			lt.id == LogicalTypeId::TIME ||
+			lt.id == LogicalTypeId::TIMESTAMP ||
+			lt.id == LogicalTypeId::TIMESTAMPTZ) {
+			return false;
+		}
+		const PhysicalType p = lt.StoragePhysicalType();
+		return p == PhysicalType::INT16 ||
+			   p == PhysicalType::INT32 ||
+			   p == PhysicalType::UINT32 ||
+			   p == PhysicalType::INT64 ||
+			   p == PhysicalType::INT128;
+	};
+
+	if (l_single_byte && r_phys == PhysicalType::STRING) {
+		cast_left = true;
+		left_target = ls;
+		left_target.flags &= ~core::kFlagBpcharSingleByte;
+		if (left_target.id == LogicalTypeId::TINYINT) {
+			left_target = LogicalType::Varchar();
+		} else {
+			left_target.physical_type = PhysicalType::STRING;
+		}
+		left_kid = NativeKernelId::kChar1ByteToStr;
+		return true;
+	}
+	if (r_single_byte && l_phys == PhysicalType::STRING) {
+		cast_right = true;
+		right_target = rs;
+		right_target.flags &= ~core::kFlagBpcharSingleByte;
+		if (right_target.id == LogicalTypeId::TINYINT) {
+			right_target = LogicalType::Varchar();
+		} else {
+			right_target.physical_type = PhysicalType::STRING;
+		}
+		right_kid = NativeKernelId::kChar1ByteToStr;
+		return true;
+	}
+	if ((l_phys == PhysicalType::FLOAT32 || l_phys == PhysicalType::FLOAT64) &&
+		(r_phys == PhysicalType::FLOAT32 || r_phys == PhysicalType::FLOAT64)) {
+		if (l_phys != PhysicalType::FLOAT64) {
+			cast_left = true;
+			left_target = LogicalType::Double();
+			left_kid = NativeKernelId::kCastFloatToFloat;
+		}
+		if (r_phys != PhysicalType::FLOAT64) {
+			cast_right = true;
+			right_target = LogicalType::Double();
+			right_kid = NativeKernelId::kCastFloatToFloat;
+		}
+		return cast_left || cast_right;
+	}
+	if (ls.id == LogicalTypeId::DATE && rs.id == LogicalTypeId::TIMESTAMP) {
+		cast_left = true;
+		left_target = LogicalType::Timestamp();
+		left_kid = NativeKernelId::kCastDateToTimestamp;
+		return true;
+	}
+	if (rs.id == LogicalTypeId::DATE && ls.id == LogicalTypeId::TIMESTAMP) {
+		cast_right = true;
+		right_target = LogicalType::Timestamp();
+		right_kid = NativeKernelId::kCastDateToTimestamp;
+		return true;
+	}
+	if (l_dec && r_dec) {
+		const int8_t max_sc = std::max(ls.scale, rs.scale);
+		const bool wide = (l_phys == PhysicalType::INT128 ||
+						   r_phys == PhysicalType::INT128 ||
+						   ls.precision > 18 ||
+						   rs.precision > 18 ||
+						   max_sc > 6);
+		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, max_sc);
+		if (l_phys != target.StoragePhysicalType() || ls.scale != max_sc) {
+			cast_left = true;
+			left_target = target;
+			left_kid = NativeKernelId::kCastDecToDec;
+		}
+		if (r_phys != target.StoragePhysicalType() || rs.scale != max_sc) {
+			cast_right = true;
+			right_target = target;
+			right_kid = NativeKernelId::kCastDecToDec;
+		}
+		return cast_left || cast_right;
+	}
+	if (l_dec && is_plain_int(rs)) {
+		const bool wide = (l_phys == PhysicalType::INT128 ||
+						   ls.precision > 18 ||
+						   ls.scale > 6 ||
+						   r_phys == PhysicalType::INT64 ||
+						   r_phys == PhysicalType::INT128);
+		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, ls.scale);
+		if (l_phys != target.StoragePhysicalType()) {
+			cast_left = true;
+			left_target = target;
+			left_kid = NativeKernelId::kCastDecToDec;
+		}
+		cast_right = true;
+		right_target = target;
+		right_kid = NativeKernelId::kCastIntToDec;
+		return true;
+	}
+	if (r_dec && is_plain_int(ls)) {
+		const bool wide = (r_phys == PhysicalType::INT128 ||
+						   rs.precision > 18 ||
+						   rs.scale > 6 ||
+						   l_phys == PhysicalType::INT64 ||
+						   l_phys == PhysicalType::INT128);
+		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, rs.scale);
+		cast_left = true;
+		left_target = target;
+		left_kid = NativeKernelId::kCastIntToDec;
+		if (r_phys != target.StoragePhysicalType()) {
+			cast_right = true;
+			right_target = target;
+			right_kid = NativeKernelId::kCastDecToDec;
+		}
+		return true;
+	}
+	if (is_plain_int(ls) && is_plain_int(rs)) {
+		LogicalType target = LogicalType::Integer();
+		if (l_phys == PhysicalType::INT128 || r_phys == PhysicalType::INT128) {
+			target = LogicalType::Hugeint();
+		} else if (l_phys == PhysicalType::INT64 || r_phys == PhysicalType::INT64 ||
+				   ((l_phys == PhysicalType::UINT32) != (r_phys == PhysicalType::UINT32))) {
+			target = LogicalType::Bigint();
+		} else if (l_phys == PhysicalType::UINT32 && r_phys == PhysicalType::UINT32) {
+			target = LogicalType::UInteger();
+		} else if (l_phys == PhysicalType::INT32 || r_phys == PhysicalType::INT32) {
+			target = LogicalType::Integer();
+		} else {
+			target = LogicalType::Smallint();
+		}
+		const PhysicalType tphys = target.StoragePhysicalType();
+		if (l_phys != tphys) {
+			cast_left = true;
+			left_target = target;
+			left_kid = (tphys == PhysicalType::INT128) ? NativeKernelId::kCopySlot : NativeKernelId::kCastIntToInt;
+		}
+		if (r_phys != tphys) {
+			cast_right = true;
+			right_target = target;
+			right_kid = (tphys == PhysicalType::INT128) ? NativeKernelId::kCopySlot : NativeKernelId::kCastIntToInt;
+		}
+		return cast_left || cast_right;
+	}
+	return false;
+}
+
+void NormalizeHashJoinNodeKeys(PhysicalHashJoin& join, size_t& next_synth_table_idx) {
+	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr) {
+		return;
+	}
+	const auto& left_outputs = join.children[0]->outputs;
+	const auto& right_outputs = join.children[1]->outputs;
+	const auto left_inputs = BuildSideExprInputs(left_outputs);
+	const auto right_inputs = BuildSideExprInputs(right_outputs);
+
+	std::vector<Expression*> flat_conds;
+	flat_conds.reserve(join.conditions.size());
+	auto flatten = [&](auto& self, Expression* expr) -> void {
+		if (expr == nullptr) {
+			return;
+		}
+		if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+			auto* conj = static_cast<BoundConjunctionExpression*>(expr);
+			if (conj->conjunction_kind == ConjunctionKind::AND) {
+				for (auto& ch : conj->children) {
+					self(self, ch.get());
+				}
+				return;
+			}
+		}
+		flat_conds.push_back(expr);
+	};
+	for (Expression* c : join.conditions) {
+		flatten(flatten, c);
+	}
+	join.conditions = std::move(flat_conds);
+
+	auto all_refs_in_side = [](const std::vector<ColumnBinding>& refs,
+							   const std::vector<OutputColumn>& side_outputs) -> bool {
+		if (refs.empty()) {
+			return false;
+		}
+		for (const auto& r : refs) {
+			if (!OutputBindingVisible(r, side_outputs)) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	bool has_left_table = false;
+	TableIndex left_key_ti{0};
+	bool has_right_table = false;
+	TableIndex right_key_ti{0};
+
+	auto intern_key_proj = [&](bool is_left,
+							   std::unique_ptr<Expression> key_expr,
+							   const core::LogicalType& key_lt) -> ColumnBinding {
+		auto& projs = is_left ? join.left_key_projections : join.right_key_projections;
+		for (const auto& existing : projs) {
+			if (existing.expr != nullptr &&
+				existing.expr->Equals(*key_expr) &&
+				existing.logical_type == key_lt &&
+				existing.logical_type.flags == key_lt.flags) {
+				return existing.binding;
+			}
+		}
+		if (is_left && !has_left_table) {
+			left_key_ti = TableIndex{next_synth_table_idx++};
+			has_left_table = true;
+		} else if (!is_left && !has_right_table) {
+			right_key_ti = TableIndex{next_synth_table_idx++};
+			has_right_table = true;
+		}
+		const TableIndex ti = is_left ? left_key_ti : right_key_ti;
+		const ColumnBinding binding{ti, ProjectionIndex{projs.size()}};
+		Expression* owned = join.OwnExpression(std::move(key_expr));
+		projs.push_back(PhysicalHashJoin::JoinKeyProjection{binding, owned, key_lt});
+		return binding;
+	};
+
+	auto make_aligned_expr = [](std::unique_ptr<Expression> base,
+								const core::LogicalType& src_lt,
+								const core::LogicalType& target_lt,
+								core::NativeKernelId kid) -> std::unique_ptr<Expression> {
+		const char* fn_name =
+			(kid == core::NativeKernelId::kChar1ByteToStr) ? "char1_to_str" : "cast";
+		auto bf = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+			kid, fn_name, {src_lt}, target_lt);
+		return std::make_unique<BoundCastExpression>(std::move(base), target_lt, std::move(bf));
+	};
+
+	for (size_t i = 0; i < join.conditions.size(); ++i) {
+		Expression* expr = join.conditions[i];
+		if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION) {
+			continue;
+		}
+		auto* fn = static_cast<BoundFunctionExpression*>(expr);
+		if (fn->function_name != "=" || fn->children.size() != 2 ||
+			fn->children[0] == nullptr || fn->children[1] == nullptr) {
+			continue;
+		}
+		std::vector<ColumnBinding> lhs_refs;
+		std::vector<ColumnBinding> rhs_refs;
+		CollectExprColumnBindings(fn->children[0].get(), lhs_refs);
+		CollectExprColumnBindings(fn->children[1].get(), rhs_refs);
+
+		const Expression* left_raw = nullptr;
+		const Expression* right_raw = nullptr;
+		if (all_refs_in_side(lhs_refs, left_outputs) && all_refs_in_side(rhs_refs, right_outputs)) {
+			left_raw = fn->children[0].get();
+			right_raw = fn->children[1].get();
+		} else if (all_refs_in_side(lhs_refs, right_outputs) && all_refs_in_side(rhs_refs, left_outputs)) {
+			left_raw = fn->children[1].get();
+			right_raw = fn->children[0].get();
+		} else {
+			continue;
+		}
+
+		const Expression* left_expr = left_raw;
+		const Expression* right_expr = right_raw;
+
+		core::LogicalType left_lt{};
+		core::LogicalType right_lt{};
+		if (!ResolveJoinKeyOperandType(left_expr, left_outputs, left_inputs, left_lt) ||
+			!ResolveJoinKeyOperandType(right_expr, right_outputs, right_inputs, right_lt)) {
+			continue;
+		}
+
+		bool cast_left = false;
+		bool cast_right = false;
+		core::LogicalType left_target = left_lt;
+		core::LogicalType right_target = right_lt;
+		core::NativeKernelId left_kid = core::NativeKernelId::kNone;
+		core::NativeKernelId right_kid = core::NativeKernelId::kNone;
+		if (!SameJoinKeyStorageType(left_lt, right_lt)) {
+			if (!ComputeJoinKeyTypeAlignment(
+					left_lt, right_lt,
+					cast_left, left_target, left_kid,
+					cast_right, right_target, right_kid)) {
+				/* Incompatible storage banks that cannot be aligned remain residual predicates. */
+				continue;
+			}
+		}
+
+		const bool left_is_col = (left_expr->type == ExpressionType::BOUND_COLUMN_REF);
+		const bool right_is_col = (right_expr->type == ExpressionType::BOUND_COLUMN_REF);
+		const bool need_left_proj = !left_is_col || cast_left;
+		const bool need_right_proj = !right_is_col || cast_right;
+		if (!need_left_proj && !need_right_proj &&
+			left_expr == left_raw && right_expr == right_raw) {
+			continue;
+		}
+
+		ColumnBinding lb{};
+		core::LogicalType final_left_lt = cast_left ? left_target : left_lt;
+		if (need_left_proj) {
+			auto l_copy = left_expr->Copy();
+			if (cast_left) {
+				l_copy = make_aligned_expr(std::move(l_copy), left_lt, left_target, left_kid);
+			}
+			lb = intern_key_proj(/*is_left=*/true, std::move(l_copy), final_left_lt);
+		} else {
+			lb = static_cast<const BoundColumnRefExpression*>(left_expr)->binding;
+		}
+
+		ColumnBinding rb{};
+		core::LogicalType final_right_lt = cast_right ? right_target : right_lt;
+		if (need_right_proj) {
+			auto r_copy = right_expr->Copy();
+			if (cast_right) {
+				r_copy = make_aligned_expr(std::move(r_copy), right_lt, right_target, right_kid);
+			}
+			rb = intern_key_proj(/*is_left=*/false, std::move(r_copy), final_right_lt);
+		} else {
+			rb = static_cast<const BoundColumnRefExpression*>(right_expr)->binding;
+		}
+
+		auto eq = std::make_unique<BoundFunctionExpression>("=");
+		eq->return_type = core::LogicalType::Boolean();
+		SynthesizedBinaryBinding cmp_binding{};
+		if (TryResolveComparisonBinding("=", final_left_lt, final_right_lt, cmp_binding) &&
+			cmp_binding.bound_fn.IsValid()) {
+			eq->bound_fn = std::move(cmp_binding.bound_fn);
+		} else if (fn->bound_fn.IsValid()) {
+			eq->bound_fn = fn->bound_fn;
+		} else if (final_left_lt.SupportsByteHashEq()) {
+			eq->bound_fn = core::FunctionRegistry::Instance().MakeNativeBoundFunction(
+				core::NativeKernelId::kCmpBytesEqNe,
+				"=",
+				{final_left_lt, final_right_lt},
+				core::LogicalType::Boolean(),
+				core::KernelBindData::Cmp(core::CmpKind::EQ));
+		}
+		eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "join_key", "lhs", final_left_lt));
+		eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "join_key", "rhs", final_right_lt));
+		join.conditions[i] = join.OwnExpression(std::move(eq));
+	}
+}
+
+void NormalizePhysicalHashJoinKeysTree(PhysicalOperator& op, size_t& next_synth_table_idx) {
+	for (auto& ch : op.children) {
+		if (ch != nullptr) {
+			NormalizePhysicalHashJoinKeysTree(*ch, next_synth_table_idx);
+		}
+	}
+	if (op.type == PhysicalOperatorType::HASH_JOIN) {
+		NormalizeHashJoinNodeKeys(static_cast<PhysicalHashJoin&>(op), next_synth_table_idx);
+	}
+}
+
+void AppendUniqueBinding(const ColumnBinding& b, std::vector<ColumnBinding>& out) {
+	for (const auto& existing : out) {
+		if (BindingEquals(existing, b)) {
+			return;
+		}
+	}
+	out.push_back(b);
+}
+
+bool ContainsBinding(const std::vector<ColumnBinding>& list, const ColumnBinding& target) {
+	for (const auto& b : list) {
+		if (BindingEquals(b, target)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool OutputBindingListsMatch(const std::vector<OutputColumn>& lhs,
+                             const std::vector<OutputColumn>& rhs) {
+	if (lhs.size() != rhs.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < lhs.size(); ++i) {
+		if (!BindingEquals(lhs[i].binding, rhs[i].binding)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+size_t CountOutputMatches(const PhysicalOperator* source_op,
+                          const std::vector<ColumnBinding>* required_refs) {
+	if (source_op == nullptr || required_refs == nullptr || required_refs->empty()) {
+		return 0;
+	}
+	size_t matched = 0;
+	for (const auto& req : *required_refs) {
+		for (const auto& oc : source_op->outputs) {
+			if (BindingEquals(req, oc.binding)) {
+				++matched;
+				break;
+			}
+		}
+	}
+	return matched;
+}
+
+bool IsScalarSubplanNode(const PhysicalOperator* op) {
+	if (op == nullptr) {
+		return false;
+	}
+	if (op->type == PhysicalOperatorType::HASH_GROUP_BY) {
+		return static_cast<const PhysicalHashAggregate*>(op)->groups.empty();
+	}
+	if (op->type == PhysicalOperatorType::MATERIALIZED_CTE &&
+	    op->children.size() == 2 && op->children[1] != nullptr) {
+		return IsScalarSubplanNode(op->children[1].get());
+	}
+	if ((op->type == PhysicalOperatorType::PROJECTION ||
+	     op->type == PhysicalOperatorType::ORDER_BY) &&
+	    op->children.size() == 1 && op->children[0] != nullptr) {
+		return IsScalarSubplanNode(op->children[0].get());
+	}
+	return false;
+}
+
+std::unique_ptr<Expression> FoldFilterThroughConstProjections(
+    const Expression* expr,
+    const PhysicalOperator* source_op,
+    bool& changed) {
+	if (expr == nullptr) {
+		return nullptr;
+	}
+	switch (expr->type) {
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+			const PhysicalOperator* cur = source_op;
+			while (cur != nullptr &&
+			       (cur->type == PhysicalOperatorType::FILTER ||
+			        cur->type == PhysicalOperatorType::ORDER_BY ||
+			        cur->type == PhysicalOperatorType::LIMIT ||
+			        cur->type == PhysicalOperatorType::EXPAND_ROWS) &&
+			       cur->children.size() == 1 && cur->children[0] != nullptr) {
+				cur = cur->children[0].get();
+			}
+			if (cur != nullptr && cur->type == PhysicalOperatorType::PROJECTION) {
+				const auto* proj = static_cast<const PhysicalProjection*>(cur);
+				for (size_t i = 0; i < proj->outputs.size() && i < proj->select_list.size(); ++i) {
+					if (BindingEquals(proj->outputs[i].binding, col->binding) &&
+					    proj->select_list[i] != nullptr &&
+					    proj->select_list[i]->type == ExpressionType::BOUND_CONSTANT) {
+						changed = true;
+						return proj->select_list[i]->Copy();
+					}
+				}
+			}
+			return col->Clone();
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+			auto clone = fn->CloneHeader();
+			for (const auto& ch : fn->children) {
+				clone->children.push_back(FoldFilterThroughConstProjections(ch.get(), source_op, changed));
+			}
+			return clone;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+			auto clone = std::make_unique<BoundConjunctionExpression>(conj->conjunction_kind);
+			clone->return_type = conj->return_type;
+			for (const auto& ch : conj->children) {
+				clone->children.push_back(FoldFilterThroughConstProjections(ch.get(), source_op, changed));
+			}
+			return clone;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto* cs = static_cast<const BoundCaseExpression*>(expr);
+			auto clone = std::make_unique<BoundCaseExpression>(cs->return_type);
+			clone->case_checks.reserve(cs->case_checks.size());
+			for (const auto& chk : cs->case_checks) {
+				CaseCheck out_chk;
+				out_chk.when_expr = FoldFilterThroughConstProjections(chk.when_expr.get(), source_op, changed);
+				out_chk.then_expr = FoldFilterThroughConstProjections(chk.then_expr.get(), source_op, changed);
+				clone->case_checks.push_back(std::move(out_chk));
+			}
+			if (cs->else_expr != nullptr) {
+				clone->else_expr = FoldFilterThroughConstProjections(cs->else_expr.get(), source_op, changed);
+			}
+			return clone;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto* cast = static_cast<const BoundCastExpression*>(expr);
+			return std::make_unique<BoundCastExpression>(
+			    FoldFilterThroughConstProjections(cast->child.get(), source_op, changed),
+			    cast->return_type,
+			    cast->bound_fn,
+			    cast->try_cast);
+		}
+		default:
+			return expr->Copy();
+	}
+}
+
+void FoldPhysicalFiltersTree(PhysicalOperator& op) {
+	for (auto& ch : op.children) {
+		if (ch != nullptr) {
+			FoldPhysicalFiltersTree(*ch);
+		}
+	}
+	if (op.type == PhysicalOperatorType::FILTER &&
+	    op.children.size() == 1 && op.children[0] != nullptr) {
+		auto& filter = static_cast<PhysicalFilter&>(op);
+		for (Expression*& expr : filter.expressions) {
+			bool changed = false;
+			auto folded = FoldFilterThroughConstProjections(expr, filter.children[0].get(), changed);
+			if (changed && folded != nullptr) {
+				expr = filter.OwnExpression(std::move(folded));
+			}
+		}
+	}
+}
+
+ColumnBinding InternPhysicalPreProjection(
+    std::vector<PhysicalPreProjection>& projs,
+    PhysicalOperator& owner,
+    bool& has_ti,
+    TableIndex& pre_ti,
+    size_t& next_synth_ti,
+    std::unique_ptr<Expression> candidate) {
+	const core::LogicalType lt = candidate->return_type;
+	for (const auto& existing : projs) {
+		if (existing.expr != nullptr &&
+		    existing.expr->Equals(*candidate) &&
+		    existing.logical_type == lt &&
+		    existing.logical_type.flags == lt.flags) {
+			return existing.binding;
+		}
+	}
+	if (!has_ti) {
+		pre_ti = TableIndex{next_synth_ti++};
+		has_ti = true;
+	}
+	const ColumnBinding binding{pre_ti, ProjectionIndex{projs.size()}};
+	Expression* owned = owner.OwnExpression(std::move(candidate));
+	projs.push_back(PhysicalPreProjection{binding, owned, lt});
+	return binding;
+}
+
+void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synth_ti) {
+	for (auto& ch : op.children) {
+		if (ch != nullptr) {
+			NormalizePhysicalPreProjectionsTree(*ch, next_synth_ti);
+		}
+	}
+	if (op.type == PhysicalOperatorType::HASH_GROUP_BY) {
+		auto& agg = static_cast<PhysicalHashAggregate&>(op);
+		bool has_ti = false;
+		TableIndex pre_ti{0};
+		for (size_t i = 0; i < agg.groups.size(); ++i) {
+			Expression* g = agg.groups[i];
+			if (g == nullptr || g->type == ExpressionType::BOUND_COLUMN_REF) {
+				continue;
+			}
+			const core::LogicalType lt = g->return_type;
+			const ColumnBinding b = InternPhysicalPreProjection(
+			    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, g->Copy());
+			agg.groups[i] = agg.OwnExpression(
+			    std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "grp_" + std::to_string(i), lt));
+		}
+		for (Expression* expr : agg.expressions) {
+			auto* ba = dynamic_cast<BoundAggregateExpression*>(expr);
+			if (ba == nullptr) {
+				continue;
+			}
+			for (auto& ch : ba->children) {
+				if (ch != nullptr && ch->type != ExpressionType::BOUND_COLUMN_REF) {
+					const core::LogicalType lt = ch->return_type;
+					const ColumnBinding b = InternPhysicalPreProjection(
+					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ch->Copy());
+					ch = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "arg", lt);
+				}
+			}
+			if (ba->filter_expr != nullptr && ba->filter_expr->type != ExpressionType::BOUND_COLUMN_REF) {
+				const core::LogicalType lt = ba->filter_expr->return_type;
+				const ColumnBinding b = InternPhysicalPreProjection(
+				    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ba->filter_expr->Copy());
+				ba->filter_expr = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "filter", lt);
+			}
+			for (auto& ok : ba->order_by) {
+				if (ok.expr != nullptr && ok.expr->type != ExpressionType::BOUND_COLUMN_REF) {
+					const core::LogicalType lt = ok.expr->return_type;
+					const ColumnBinding b = InternPhysicalPreProjection(
+					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ok.expr->Copy());
+					ok.expr = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "ord", lt);
+				}
+			}
+		}
+	} else if (op.type == PhysicalOperatorType::WINDOW) {
+		auto& win = static_cast<PhysicalWindow&>(op);
+		bool has_ti = false;
+		TableIndex pre_ti{0};
+		auto rewrite_slot = [&](Expression*& slot) {
+			if (slot == nullptr || slot->type == ExpressionType::BOUND_COLUMN_REF) {
+				return;
+			}
+			const core::LogicalType lt = slot->return_type;
+			const ColumnBinding b = InternPhysicalPreProjection(
+			    win.pre_projections, win, has_ti, pre_ti, next_synth_ti, slot->Copy());
+			slot = win.OwnExpression(
+			    std::make_unique<BoundColumnRefExpression>(b, "win_pre", "in", lt));
+		};
+		for (Expression*& p : win.partitions) {
+			rewrite_slot(p);
+		}
+		for (Expression*& o : win.orders) {
+			rewrite_slot(o);
+		}
+		for (auto& we : win.window_exprs) {
+			if (we.filter_expr != nullptr) {
+				rewrite_slot(we.filter_expr);
+			}
+			const std::string& fn = we.function_name;
+			if (fn == "lag" || fn == "lead") {
+				if (!we.args.empty()) {
+					rewrite_slot(we.args[0]);
+				}
+				if (we.args.size() >= 3) {
+					rewrite_slot(we.args[2]);
+				}
+			} else if (fn == "nth_value") {
+				if (we.args.size() >= 1) {
+					rewrite_slot(we.args[0]);
+				}
+				if (we.args.size() >= 2) {
+					rewrite_slot(we.args[1]);
+				}
+			} else if (fn == "first_value" || fn == "last_value" || fn == "ntile" ||
+			           fn == "sum" || fn == "count" || fn == "avg" || fn == "min" || fn == "max") {
+				if (!we.args.empty()) {
+					rewrite_slot(we.args[0]);
+				}
+			}
+		}
+	}
+}
+
+bool SubtreeFindBindingInfo(const PhysicalOperator& node,
+                            const ColumnBinding& target,
+                            OutputColumn& out_info) {
+	for (const auto& oc : node.outputs) {
+		if (BindingEquals(oc.binding, target)) {
+			out_info = oc;
+			return true;
+		}
+	}
+	if (node.type == PhysicalOperatorType::TABLE_SCAN) {
+		const auto& scan = static_cast<const PhysicalTableScan&>(node);
+		if (target.table_index == scan.table_index &&
+		    target.column_index.index < scan.column_types.size() &&
+		    scan.column_types[target.column_index.index].logical_type.IsValid()) {
+			out_info = OutputColumn{
+			    target,
+			    scan.table_name,
+			    "col" + std::to_string(target.column_index.index + 1),
+			    scan.column_types[target.column_index.index].logical_type};
+			return true;
+		}
+		return false;
+	}
+	if (node.type == PhysicalOperatorType::VALUES_SCAN) {
+		const auto& scan = static_cast<const PhysicalValuesScan&>(node);
+		if (target.table_index == scan.table_index &&
+		    target.column_index.index < scan.column_types.size()) {
+			out_info = OutputColumn{
+			    target,
+			    "values",
+			    "column" + std::to_string(target.column_index.index + 1),
+			    scan.column_types[target.column_index.index].logical_type};
+			return true;
+		}
+		return false;
+	}
+	switch (node.type) {
+		case PhysicalOperatorType::PROJECTION:
+		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::ORDER_BY:
+		case PhysicalOperatorType::LIMIT:
+		case PhysicalOperatorType::EXPAND_ROWS:
+		case PhysicalOperatorType::WINDOW:
+			return !node.children.empty() && node.children[0] != nullptr &&
+			       SubtreeFindBindingInfo(*node.children[0], target, out_info);
+		case PhysicalOperatorType::CROSS_PRODUCT:
+			for (const auto& ch : node.children) {
+				if (ch != nullptr && SubtreeFindBindingInfo(*ch, target, out_info)) {
+					return true;
+				}
+			}
+			return false;
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto& hj = static_cast<const PhysicalHashJoin&>(node);
+			if (hj.children.size() != 2 || hj.children[0] == nullptr || hj.children[1] == nullptr) {
+				return false;
+			}
+			if (hj.join_type == JOIN_MARK) {
+				return SubtreeFindBindingInfo(*hj.children[0], target, out_info);
+			}
+			if (hj.join_type == JOIN_SEMI || hj.join_type == JOIN_ANTI) {
+				const bool right_out = OutputBindingListsMatch(hj.outputs, hj.children[1]->outputs);
+				return SubtreeFindBindingInfo(*(right_out ? hj.children[1] : hj.children[0]), target, out_info);
+			}
+			return SubtreeFindBindingInfo(*hj.children[0], target, out_info) ||
+			       SubtreeFindBindingInfo(*hj.children[1], target, out_info);
+		}
+		case PhysicalOperatorType::MATERIALIZED_CTE:
+			return node.children.size() == 2 && node.children[1] != nullptr &&
+			       SubtreeFindBindingInfo(*node.children[1], target, out_info);
+		case PhysicalOperatorType::RECURSIVE_CTE:
+			return node.children.size() == 3 && node.children[2] != nullptr &&
+			       SubtreeFindBindingInfo(*node.children[2], target, out_info);
+		default:
+			return false;
+	}
+}
+
+void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
+                                        const PhysicalOperator* outer_target,
+                                        std::vector<ColumnBinding>& out) {
+	if (sub == nullptr || outer_target == nullptr) {
+		return;
+	}
+	if (sub->type == PhysicalOperatorType::DELIM_SCAN) {
+		const auto* ds = static_cast<const PhysicalDelimScan*>(sub);
+		if (ds->delim_outer_child == outer_target) {
+			const auto& bindings = (ds->delim_outer_bindings.size() == ds->correlated_columns.size())
+			    ? ds->delim_outer_bindings
+			    : ds->correlated_columns;
+			for (const auto& b : bindings) {
+				AppendUniqueBinding(b, out);
+			}
+		}
+	}
+	for (const auto& ch : sub->children) {
+		CollectDelimOuterBindingsForTarget(ch.get(), outer_target, out);
+	}
+}
+
+void PrunePhysicalPlanColumns(PhysicalOperator& op,
+                              const std::vector<ColumnBinding>* required_from_parent) {
+	switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN: {
+			auto& scan = static_cast<PhysicalTableScan&>(op);
+			if (required_from_parent == nullptr || scan.projected_columns.empty()) {
+				return;
+			}
+			std::vector<ProjectionIndex> kept_proj;
+			std::vector<OutputColumn> kept_outputs;
+			for (size_t i = 0; i < scan.projected_columns.size(); ++i) {
+				const ColumnBinding b{scan.table_index, scan.projected_columns[i]};
+				if (ContainsBinding(*required_from_parent, b)) {
+					kept_proj.push_back(scan.projected_columns[i]);
+					if (i < scan.outputs.size()) {
+						kept_outputs.push_back(scan.outputs[i]);
+					}
+				}
+			}
+			for (const auto& req : *required_from_parent) {
+				if (req.table_index != scan.table_index) {
+					continue;
+				}
+				bool already = false;
+				for (const auto& p : kept_proj) {
+					if (p == req.column_index) {
+						already = true;
+						break;
+					}
+				}
+				if (!already &&
+				    req.column_index.index < scan.column_types.size() &&
+				    scan.column_types[req.column_index.index].logical_type.IsValid()) {
+					kept_proj.push_back(req.column_index);
+					kept_outputs.push_back(OutputColumn{
+					    req,
+					    scan.table_name,
+					    "col" + std::to_string(req.column_index.index + 1),
+					    scan.column_types[req.column_index.index].logical_type});
+				}
+			}
+			if (kept_proj.empty()) {
+				kept_proj.push_back(scan.projected_columns[0]);
+				if (!scan.outputs.empty()) {
+					kept_outputs.push_back(scan.outputs[0]);
+				}
+			}
+			if (kept_proj.size() == kept_outputs.size()) {
+				scan.projected_columns = std::move(kept_proj);
+				scan.outputs = std::move(kept_outputs);
+			}
+			return;
+		}
+		case PhysicalOperatorType::VALUES_SCAN: {
+			auto& scan = static_cast<PhysicalValuesScan&>(op);
+			if (required_from_parent == nullptr || scan.outputs.empty()) {
+				return;
+			}
+			std::vector<ProjectionIndex> kept_proj;
+			std::vector<OutputColumn> kept_outputs;
+			for (const auto& oc : scan.outputs) {
+				if (ContainsBinding(*required_from_parent, oc.binding)) {
+					kept_proj.push_back(oc.binding.column_index);
+					kept_outputs.push_back(oc);
+				}
+			}
+			if (kept_outputs.empty()) {
+				kept_proj.push_back(scan.outputs[0].binding.column_index);
+				kept_outputs.push_back(scan.outputs[0]);
+			}
+			scan.projected_columns = std::move(kept_proj);
+			scan.outputs = std::move(kept_outputs);
+			return;
+		}
+		case PhysicalOperatorType::DUMMY_SCAN:
+		case PhysicalOperatorType::DELIM_SCAN:
+		case PhysicalOperatorType::CTE_SCAN:
+			return;
+		case PhysicalOperatorType::PROJECTION: {
+			auto& proj = static_cast<PhysicalProjection&>(op);
+			if (proj.children.size() != 1 || proj.children[0] == nullptr ||
+			    proj.select_list.size() != proj.outputs.size()) {
+				return;
+			}
+			std::vector<Expression*> kept_selects;
+			std::vector<OutputColumn> kept_outputs;
+			std::vector<ColumnBinding> passthrough_candidates;
+			if (required_from_parent == nullptr || required_from_parent->empty()) {
+				if (required_from_parent != nullptr && required_from_parent->empty() && !proj.select_list.empty()) {
+					kept_selects.push_back(proj.select_list[0]);
+					kept_outputs.push_back(proj.outputs[0]);
+				} else {
+					kept_selects = proj.select_list;
+					kept_outputs = proj.outputs;
+				}
+			} else {
+				for (size_t i = 0; i < proj.select_list.size(); ++i) {
+					if (ContainsBinding(*required_from_parent, proj.outputs[i].binding)) {
+						kept_selects.push_back(proj.select_list[i]);
+						kept_outputs.push_back(proj.outputs[i]);
+					}
+				}
+				for (const auto& req : *required_from_parent) {
+					bool produced_here = false;
+					for (const auto& oc : proj.outputs) {
+						if (BindingEquals(oc.binding, req)) {
+							produced_here = true;
+							break;
+						}
+					}
+					if (produced_here) {
+						continue;
+					}
+					OutputColumn info{};
+					if (SubtreeFindBindingInfo(*proj.children[0], req, info)) {
+						AppendUniqueBinding(req, passthrough_candidates);
+					}
+				}
+				if (kept_selects.empty() && passthrough_candidates.empty() && !proj.select_list.empty()) {
+					kept_selects.push_back(proj.select_list[0]);
+					kept_outputs.push_back(proj.outputs[0]);
+				}
+			}
+			std::vector<ColumnBinding> child_required;
+			for (const Expression* e : kept_selects) {
+				CollectExprColumnBindings(e, child_required);
+			}
+			for (const auto& pt : passthrough_candidates) {
+				AppendUniqueBinding(pt, child_required);
+			}
+			PrunePhysicalPlanColumns(*proj.children[0], &child_required);
+			for (const auto& pt : passthrough_candidates) {
+				for (const auto& child_oc : proj.children[0]->outputs) {
+					if (BindingEquals(child_oc.binding, pt)) {
+						Expression* col_ref = proj.OwnExpression(
+						    std::make_unique<BoundColumnRefExpression>(
+						        child_oc.binding, child_oc.table_name, child_oc.column_name, child_oc.logical_type));
+						kept_selects.push_back(col_ref);
+						kept_outputs.push_back(child_oc);
+						break;
+					}
+				}
+			}
+			proj.select_list = std::move(kept_selects);
+			proj.outputs = std::move(kept_outputs);
+			return;
+		}
+		case PhysicalOperatorType::FILTER: {
+			auto& flt = static_cast<PhysicalFilter&>(op);
+			if (flt.children.size() != 1 || flt.children[0] == nullptr) {
+				return;
+			}
+			if (required_from_parent == nullptr) {
+				PrunePhysicalPlanColumns(*flt.children[0], nullptr);
+			} else {
+				std::vector<ColumnBinding> child_req = *required_from_parent;
+				for (const Expression* e : flt.expressions) {
+					CollectExprColumnBindings(e, child_req);
+				}
+				PrunePhysicalPlanColumns(*flt.children[0], &child_req);
+			}
+			CopyOutputs(flt, *flt.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::ORDER_BY: {
+			auto& ord = static_cast<PhysicalOrderBy&>(op);
+			if (ord.children.size() != 1 || ord.children[0] == nullptr) {
+				return;
+			}
+			if (required_from_parent == nullptr) {
+				PrunePhysicalPlanColumns(*ord.children[0], nullptr);
+			} else {
+				std::vector<ColumnBinding> child_req = *required_from_parent;
+				for (const Expression* e : ord.orders) {
+					CollectExprColumnBindings(e, child_req);
+				}
+				PrunePhysicalPlanColumns(*ord.children[0], &child_req);
+			}
+			CopyOutputs(ord, *ord.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::LIMIT: {
+			if (op.children.size() != 1 || op.children[0] == nullptr) {
+				return;
+			}
+			PrunePhysicalPlanColumns(*op.children[0], required_from_parent);
+			CopyOutputs(op, *op.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::EXPAND_ROWS: {
+			auto& exp = static_cast<PhysicalExpandRows&>(op);
+			if (exp.children.size() != 1 || exp.children[0] == nullptr) {
+				return;
+			}
+			if (required_from_parent == nullptr) {
+				PrunePhysicalPlanColumns(*exp.children[0], nullptr);
+			} else {
+				std::vector<ColumnBinding> child_req = *required_from_parent;
+				CollectExprColumnBindings(exp.repeat_count, child_req);
+				PrunePhysicalPlanColumns(*exp.children[0], &child_req);
+			}
+			CopyOutputs(exp, *exp.children[0]);
+			return;
+		}
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			auto& agg = static_cast<PhysicalHashAggregate&>(op);
+			if (agg.children.size() != 1 || agg.children[0] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> child_req;
+			bool need_full = false;
+			for (const Expression* g : agg.groups) {
+				CollectExprColumnBindings(g, child_req);
+			}
+			for (const Expression* e : agg.expressions) {
+				CollectExprColumnBindings(e, child_req);
+				if (e != nullptr && e->type == ExpressionType::BOUND_AGGREGATE &&
+				    static_cast<const BoundAggregateExpression*>(e)->is_distinct) {
+					need_full = true;
+				}
+			}
+			for (const auto& pp : agg.pre_projections) {
+				CollectExprColumnBindings(pp.expr, child_req);
+			}
+			PrunePhysicalPlanColumns(*agg.children[0], need_full ? nullptr : &child_req);
+			return;
+		}
+		case PhysicalOperatorType::DISTINCT: {
+			auto& dist = static_cast<PhysicalDistinct&>(op);
+			if (dist.children.size() != 1 || dist.children[0] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> child_req;
+			for (const Expression* e : dist.expressions) {
+				CollectExprColumnBindings(e, child_req);
+			}
+			for (const auto& oc : dist.outputs) {
+				AppendUniqueBinding(oc.binding, child_req);
+			}
+			PrunePhysicalPlanColumns(*dist.children[0], child_req.empty() ? nullptr : &child_req);
+			return;
+		}
+		case PhysicalOperatorType::SET_OPERATION: {
+			for (auto& ch : op.children) {
+				if (ch != nullptr) {
+					PrunePhysicalPlanColumns(*ch, nullptr);
+				}
+			}
+			return;
+		}
+		case PhysicalOperatorType::WINDOW: {
+			auto& win = static_cast<PhysicalWindow&>(op);
+			if (win.children.size() != 1 || win.children[0] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> child_req;
+			if (required_from_parent != nullptr && !required_from_parent->empty()) {
+				for (const auto& req : *required_from_parent) {
+					if (req.table_index != win.table_index) {
+						AppendUniqueBinding(req, child_req);
+					}
+				}
+			} else {
+				for (const auto& oc : win.children[0]->outputs) {
+					AppendUniqueBinding(oc.binding, child_req);
+				}
+			}
+			for (const Expression* p : win.partitions) {
+				CollectExprColumnBindings(p, child_req);
+			}
+			for (const Expression* o : win.orders) {
+				CollectExprColumnBindings(o, child_req);
+			}
+			for (const auto& we : win.window_exprs) {
+				for (const Expression* a : we.args) {
+					CollectExprColumnBindings(a, child_req);
+				}
+				CollectExprColumnBindings(we.filter_expr, child_req);
+			}
+			for (const auto& pp : win.pre_projections) {
+				CollectExprColumnBindings(pp.expr, child_req);
+			}
+			PrunePhysicalPlanColumns(*win.children[0], &child_req);
+			std::vector<OutputColumn> win_own_outputs;
+			for (const auto& oc : win.outputs) {
+				if (oc.binding.table_index == win.table_index) {
+					win_own_outputs.push_back(oc);
+				}
+			}
+			win.outputs = win.children[0]->outputs;
+			win.outputs.insert(win.outputs.end(), win_own_outputs.begin(), win_own_outputs.end());
+			return;
+		}
+		case PhysicalOperatorType::MATERIALIZED_CTE: {
+			auto& cte = static_cast<PhysicalMaterializedCTE&>(op);
+			if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.children[1] == nullptr) {
+				return;
+			}
+			PrunePhysicalPlanColumns(*cte.children[0], cte.output_bindings.empty() ? nullptr : &cte.output_bindings);
+			PrunePhysicalPlanColumns(*cte.children[1], required_from_parent);
+			CopyOutputs(cte, *cte.children[1]);
+			return;
+		}
+		case PhysicalOperatorType::RECURSIVE_CTE: {
+			auto& rec = static_cast<PhysicalRecursiveCTE&>(op);
+			if (rec.children.size() != 3 || rec.children[0] == nullptr ||
+			    rec.children[1] == nullptr || rec.children[2] == nullptr) {
+				return;
+			}
+			PrunePhysicalPlanColumns(*rec.children[0], rec.output_bindings.empty() ? nullptr : &rec.output_bindings);
+			PrunePhysicalPlanColumns(*rec.children[1], rec.recursive_output_bindings.empty() ? nullptr : &rec.recursive_output_bindings);
+			PrunePhysicalPlanColumns(*rec.children[2], required_from_parent);
+			CopyOutputs(rec, *rec.children[2]);
+			return;
+		}
+		case PhysicalOperatorType::CROSS_PRODUCT: {
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr) {
+				return;
+			}
+			std::vector<ColumnBinding> eff_req;
+			if (required_from_parent != nullptr && !required_from_parent->empty()) {
+				eff_req = *required_from_parent;
+			} else {
+				for (const auto& oc : op.outputs) {
+					AppendUniqueBinding(oc.binding, eff_req);
+				}
+			}
+			PrunePhysicalPlanColumns(*op.children[0], &eff_req);
+			PrunePhysicalPlanColumns(*op.children[1], &eff_req);
+			std::vector<OutputColumn> avail = op.children[0]->outputs;
+			avail.insert(avail.end(), op.children[1]->outputs.begin(), op.children[1]->outputs.end());
+			if (required_from_parent == nullptr) {
+				op.outputs = std::move(avail);
+			} else {
+				std::vector<OutputColumn> filtered;
+				for (const auto& req : *required_from_parent) {
+					for (const auto& oc : avail) {
+						if (BindingEquals(oc.binding, req) && !OutputBindingVisible(oc.binding, filtered)) {
+							filtered.push_back(oc);
+							break;
+						}
+					}
+				}
+				op.outputs = filtered.empty() ? std::move(avail) : std::move(filtered);
+			}
+			return;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			auto& join = static_cast<PhysicalHashJoin&>(op);
+			if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr) {
+				return;
+			}
+			const bool semi_or_anti = (join.join_type == JOIN_SEMI || join.join_type == JOIN_ANTI);
+			const bool mark_join = (join.join_type == JOIN_MARK);
+			const bool scalar_delim = (join.delim_join && join.join_type == JOIN_SINGLE);
+			const ColumnBinding mark_ref{join.mark_index, ProjectionIndex{0}};
+			const bool mark_requested = mark_join &&
+			    required_from_parent != nullptr &&
+			    ContainsBinding(*required_from_parent, mark_ref);
+
+			const bool left_matches = semi_or_anti && OutputBindingListsMatch(join.outputs, join.children[0]->outputs);
+			const bool right_matches = semi_or_anti && OutputBindingListsMatch(join.outputs, join.children[1]->outputs);
+			const size_t left_req_cnt = semi_or_anti ? CountOutputMatches(join.children[0].get(), required_from_parent) : 0;
+			const size_t right_req_cnt = semi_or_anti ? CountOutputMatches(join.children[1].get(), required_from_parent) : 0;
+			const bool use_req_side = semi_or_anti && (left_req_cnt != right_req_cnt) && (left_req_cnt > 0 || right_req_cnt > 0);
+			const bool use_join_side = semi_or_anti && join.join_type == JOIN_SEMI && (left_matches != right_matches);
+			const bool right_output_semi = semi_or_anti &&
+			    (use_req_side ? (right_req_cnt > left_req_cnt) : (use_join_side ? right_matches : false));
+			if (semi_or_anti) {
+				join.build_output = (join.build_left != right_output_semi);
+			}
+
+			std::vector<ColumnBinding> cond_req;
+			for (const Expression* e : join.conditions) {
+				CollectExprColumnBindings(e, cond_req);
+			}
+			std::vector<ColumnBinding> left_req = cond_req;
+			std::vector<ColumnBinding> right_req = cond_req;
+			for (const auto& kp : join.left_key_projections) {
+				CollectExprColumnBindings(kp.expr, left_req);
+			}
+			for (const auto& kp : join.right_key_projections) {
+				CollectExprColumnBindings(kp.expr, right_req);
+			}
+			std::vector<ColumnBinding> eff_req;
+			if (required_from_parent != nullptr && !required_from_parent->empty()) {
+				eff_req = *required_from_parent;
+			} else {
+				for (const auto& oc : join.outputs) {
+					AppendUniqueBinding(oc.binding, eff_req);
+				}
+			}
+			if (!semi_or_anti && !mark_join) {
+				for (const auto& r : eff_req) {
+					AppendUniqueBinding(r, left_req);
+					AppendUniqueBinding(r, right_req);
+				}
+			} else if (semi_or_anti) {
+				auto& target_req = right_output_semi ? right_req : left_req;
+				for (const auto& r : eff_req) {
+					AppendUniqueBinding(r, target_req);
+				}
+			} else if (mark_join) {
+				for (const auto& r : eff_req) {
+					if (!BindingEquals(r, mark_ref)) {
+						AppendUniqueBinding(r, left_req);
+					}
+				}
+				for (const auto& oc : join.children[0]->outputs) {
+					AppendUniqueBinding(oc.binding, left_req);
+				}
+			}
+			if (join.delim_join) {
+				for (const auto& corr : join.correlated_columns) {
+					AppendUniqueBinding(corr, left_req);
+				}
+				CollectDelimOuterBindingsForTarget(join.children[1].get(), join.children[0].get(), left_req);
+			}
+			if (!semi_or_anti && !mark_join && required_from_parent == nullptr) {
+				for (const auto& oc : join.children[0]->outputs) {
+					AppendUniqueBinding(oc.binding, left_req);
+				}
+				for (const auto& oc : join.children[1]->outputs) {
+					AppendUniqueBinding(oc.binding, right_req);
+				}
+			}
+			const bool scalar_child =
+			    IsScalarSubplanNode(join.children[0].get()) || IsScalarSubplanNode(join.children[1].get());
+			PrunePhysicalPlanColumns(*join.children[0],
+			    (scalar_child || left_req.empty()) ? nullptr : &left_req);
+			PrunePhysicalPlanColumns(*join.children[1],
+			    (scalar_child || right_req.empty()) ? nullptr : &right_req);
+
+			if (semi_or_anti) {
+				join.outputs = right_output_semi ? join.children[1]->outputs : join.children[0]->outputs;
+			} else if (mark_join) {
+				OutputColumn saved_mark{mark_ref, "mark", "mark", core::LogicalType::Boolean()};
+				for (const auto& oc : join.outputs) {
+					if (BindingEquals(oc.binding, mark_ref)) {
+						saved_mark = oc;
+						break;
+					}
+				}
+				join.outputs = join.children[0]->outputs;
+				if (mark_requested) {
+					join.outputs.push_back(saved_mark);
+				}
+			} else if (scalar_delim) {
+				join.outputs = join.children[0]->outputs;
+				join.outputs.insert(join.outputs.end(),
+				                    join.children[1]->outputs.begin(),
+				                    join.children[1]->outputs.end());
+			} else {
+				std::vector<OutputColumn> avail = join.children[0]->outputs;
+				avail.insert(avail.end(), join.children[1]->outputs.begin(), join.children[1]->outputs.end());
+				if (required_from_parent == nullptr) {
+					join.outputs = std::move(avail);
+				} else {
+					std::vector<OutputColumn> filtered;
+					for (const auto& req : *required_from_parent) {
+						for (const auto& oc : avail) {
+							if (BindingEquals(oc.binding, req) && !OutputBindingVisible(oc.binding, filtered)) {
+								filtered.push_back(oc);
+								break;
+							}
+						}
+					}
+					join.outputs = filtered.empty() ? std::move(avail) : std::move(filtered);
+				}
+			}
+			return;
+		}
+	}
+}
+
+void NormalizePhysicalPlan(PhysicalOperator& root) {
+	FoldPhysicalFiltersTree(root);
+	size_t max_ti = 0;
+	CollectMaxTableIndex(root, max_ti);
+	size_t next_synth_ti = max_ti + 1;
+	NormalizePhysicalHashJoinKeysTree(root, next_synth_ti);
+	NormalizePhysicalPreProjectionsTree(root, next_synth_ti);
+	PrunePhysicalPlanColumns(root, nullptr);
+}
+
 } // namespace
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::Plan(LogicalOperator& op) {
 	auto plan = CreatePlan(op);
 	if (plan != nullptr) {
 		FinalizeAggregateCanonicalization(*plan);
+		NormalizePhysicalPlan(*plan);
 	}
 	return plan;
-}
-
-std::vector<Expression*> PhysicalPlanGenerator::BorrowExpressions(
-    const std::vector<std::unique_ptr<Expression>>& expressions) {
-    std::vector<Expression*> result;
-    result.reserve(expressions.size());
-    for (const auto& expression : expressions) {
-        result.push_back(expression.get());
-    }
-    return result;
 }
 
 size_t PhysicalPlanGenerator::EstimateCardinality(LogicalOperator& op) {
@@ -795,18 +2289,17 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDummy
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalValues& op) {
-    std::vector<std::vector<Expression*>> borrowed_rows;
-    borrowed_rows.reserve(op.rows.size());
-    for (const auto& row : op.rows) {
-        borrowed_rows.push_back(BorrowExpressions(row));
-    }
     auto scan = std::make_unique<PhysicalValuesScan>(
         op.table_index,
         op.output_names,
         op.output_types,
         op.projected_columns,
-        std::move(borrowed_rows),
+        std::vector<std::vector<Expression*>>{},
         op.rows.size());
+    scan->rows.reserve(op.rows.size());
+    for (auto& row : op.rows) {
+        scan->rows.push_back(scan->OwnExpressions(row));
+    }
     if (op.projected_columns.empty()) {
         for (size_t idx = 0; idx < op.output_types.size(); ++idx) {
             std::string cname = idx < op.output_names.size() ? op.output_names[idx] : ("column" + std::to_string(idx + 1));
@@ -842,8 +2335,9 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet& 
         op.table_name,
 		op.output_types,
         op.projected_columns,
-		BorrowExpressions(op.filters),
+		std::vector<Expression*>{},
         EstimateCardinality(op));
+    scan->filters = scan->OwnExpressions(op.filters);
     scan->is_partitioned = op.is_partitioned;
     scan->partitions = op.partitions;
     scan->tablesample = op.tablesample;
@@ -867,18 +2361,20 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalProje
     }
     auto child = CreatePlan(*op.children[0]);
     auto projection = std::make_unique<PhysicalProjection>(op.table_index,
-                                                            BorrowExpressions(op.expressions), op.output_names,
+                                                            std::vector<Expression*>{}, op.output_names,
                                                             EstimateCardinality(op));
-    projection->outputs.reserve(op.expressions.size());
-    for (size_t idx = 0; idx < op.expressions.size(); ++idx) {
+    projection->select_list = projection->OwnExpressions(op.expressions);
+    projection->outputs.reserve(projection->select_list.size());
+    for (size_t idx = 0; idx < projection->select_list.size(); ++idx) {
+        Expression* sel_expr = projection->select_list[idx];
         std::string column_name =
             idx < op.output_names.size() ? op.output_names[idx]
-                                         : ExprColumnName(op.expressions[idx].get(), "col" + std::to_string(idx + 1));
+                                         : ExprColumnName(sel_expr, "col" + std::to_string(idx + 1));
         projection->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
-            ExprTableName(op.expressions[idx].get(), "proj"),
+            ExprTableName(sel_expr, "proj"),
             std::move(column_name),
-            op.expressions[idx] ? op.expressions[idx]->return_type : core::LogicalType::Invalid()});
+            sel_expr ? sel_expr->return_type : core::LogicalType::Invalid()});
     }
     projection->children.push_back(std::move(child));
 	CanonicalizeAggregateRefs(*projection, projection->select_list, {projection->children[0].get()});
@@ -896,18 +2392,19 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalFilte
 		child->children[1] != nullptr) {
 		auto left = std::move(child->children[0]);
 		auto right = std::move(child->children[1]);
-		return MakeInnerJoin(std::move(left), std::move(right), BorrowExpressions(op.expressions), EstimateCardinality(op));
+		return MakeInnerJoin(std::move(left), std::move(right), &op.expressions, EstimateCardinality(op));
 	}
 	if (child->type == PhysicalOperatorType::HASH_JOIN &&
 		static_cast<PhysicalHashJoin*>(child.get())->join_type == JOIN_INNER) {
 		auto* join = static_cast<PhysicalHashJoin*>(child.get());
-		std::vector<Expression*> filters = BorrowExpressions(op.expressions);
+		std::vector<Expression*> filters = join->OwnExpressions(op.expressions);
 		join->conditions.insert(join->conditions.end(), filters.begin(), filters.end());
 		CanonicalizeAggregateRefs(*join, join->conditions, {join->children[0].get(), join->children[1].get()});
 		join->estimated_cardinality = EstimateCardinality(op);
 		return child;
 	}
-    auto filter = std::make_unique<PhysicalFilter>(BorrowExpressions(op.expressions), EstimateCardinality(op));
+    auto filter = std::make_unique<PhysicalFilter>(std::vector<Expression*>{}, EstimateCardinality(op));
+    filter->expressions = filter->OwnExpressions(op.expressions);
     filter->children.push_back(std::move(child));
     CopyOutputs(*filter, *filter->children[0]);
 	CanonicalizeAggregateRefs(*filter, filter->expressions, {filter->children[0].get()});
@@ -919,7 +2416,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDisti
         throw std::runtime_error("LogicalDistinct expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
-    auto distinct = std::make_unique<PhysicalDistinct>(BorrowExpressions(op.expressions), EstimateCardinality(op));
+    auto distinct = std::make_unique<PhysicalDistinct>(std::vector<Expression*>{}, EstimateCardinality(op));
+    distinct->expressions = distinct->OwnExpressions(op.expressions);
     distinct->children.push_back(std::move(child));
     CopyOutputs(*distinct, *distinct->children[0]);
 	CanonicalizeAggregateRefs(*distinct, distinct->expressions, {distinct->children[0].get()});
@@ -940,12 +2438,21 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalSetOp
         EstimateCardinality(op));
     setop->outputs.reserve(op.output_names.size());
     for (size_t idx = 0; idx < op.output_names.size(); ++idx) {
-        const core::LogicalType out_t =
+        const core::LogicalType left_lt =
+            (left != nullptr && idx < left->outputs.size())
+                ? left->outputs[idx].logical_type
+                : core::LogicalType::Invalid();
+        const core::LogicalType right_lt =
+            (right != nullptr && idx < right->outputs.size())
+                ? right->outputs[idx].logical_type
+                : core::LogicalType::Invalid();
+        core::LogicalType out_t =
             (idx < op.output_types.size() && op.output_types[idx].IsValid())
                 ? op.output_types[idx]
-                : ((left != nullptr && idx < left->outputs.size())
-                       ? left->outputs[idx].logical_type
-                       : core::LogicalType::Invalid());
+                : UnifySetOpOutputType(left_lt, right_lt);
+        if (out_t.id == core::LogicalTypeId::DECIMAL) {
+            out_t = UnifySetOpOutputType(out_t, UnifySetOpOutputType(left_lt, right_lt));
+        }
         setop->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "setop",
@@ -962,7 +2469,9 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalLimit
         throw std::runtime_error("LogicalLimit expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
-    auto limit = std::make_unique<PhysicalLimit>(op.limit_count.get(), op.limit_offset.get(), EstimateCardinality(op));
+    auto limit = std::make_unique<PhysicalLimit>(nullptr, nullptr, EstimateCardinality(op));
+    limit->limit_count = limit->OwnExpression(std::move(op.limit_count));
+    limit->limit_offset = limit->OwnExpression(std::move(op.limit_offset));
     limit->with_ties = op.limit_with_ties;
     limit->children.push_back(std::move(child));
     CopyOutputs(*limit, *limit->children[0]);
@@ -974,7 +2483,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalExpan
         throw std::runtime_error("LogicalExpandRows expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
-    auto expand = std::make_unique<PhysicalExpandRows>(op.repeat_count.get(), EstimateCardinality(op));
+    auto expand = std::make_unique<PhysicalExpandRows>(nullptr, EstimateCardinality(op));
+    expand->repeat_count = expand->OwnExpression(std::move(op.repeat_count));
     expand->children.push_back(std::move(child));
     CopyOutputs(*expand, *expand->children[0]);
     return expand;
@@ -985,27 +2495,34 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         throw std::runtime_error("LogicalWindow expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
-    std::vector<Expression*> orders;
-    std::vector<bool> order_ascending;
-    std::vector<bool> order_nulls_first;
-    orders.reserve(op.orders.size());
-    order_ascending.reserve(op.orders.size());
-    order_nulls_first.reserve(op.orders.size());
-    for (const auto& order : op.orders) {
-        orders.push_back(order.expression.get());
-        order_ascending.push_back(order.ascending);
-        order_nulls_first.push_back(order.nulls_first);
+    auto window = std::make_unique<PhysicalWindow>(
+        op.table_index,
+        op.function_names,
+        op.output_names,
+        std::vector<PhysicalWindowExpr>{},
+        std::vector<Expression*>{},
+        std::vector<Expression*>{},
+        std::vector<bool>{},
+        std::vector<bool>{},
+        EstimateCardinality(op));
+    window->partitions = window->OwnExpressions(op.partitions);
+    window->orders.reserve(op.orders.size());
+    window->order_ascending.reserve(op.orders.size());
+    window->order_nulls_first.reserve(op.orders.size());
+    for (auto& order : op.orders) {
+        window->orders.push_back(window->OwnExpression(std::move(order.expression)));
+        window->order_ascending.push_back(order.ascending);
+        window->order_nulls_first.push_back(order.nulls_first);
     }
-    std::vector<PhysicalWindowExpr> physical_exprs;
-    physical_exprs.reserve(op.window_exprs.size());
-    for (const auto& wexpr : op.window_exprs) {
+    window->window_exprs.reserve(op.window_exprs.size());
+    for (auto& wexpr : op.window_exprs) {
         PhysicalWindowExpr pw;
         pw.function_name = wexpr.function_name;
         pw.kind = wexpr.kind;
         pw.return_type = wexpr.return_type;
         pw.output_name = wexpr.output_name;
-        pw.args = BorrowExpressions(wexpr.args);
-        pw.filter_expr = wexpr.filter_expr.get();
+        pw.args = window->OwnExpressions(wexpr.args);
+        pw.filter_expr = window->OwnExpression(std::move(wexpr.filter_expr));
         pw.frame_mode = wexpr.frame_mode;
         pw.frame_start = wexpr.frame_start;
         pw.frame_end = wexpr.frame_end;
@@ -1014,18 +2531,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         pw.end_offset = wexpr.end_offset;
         pw.start_range_offset = wexpr.start_range_offset;
         pw.end_range_offset = wexpr.end_range_offset;
-        physical_exprs.push_back(std::move(pw));
+        window->window_exprs.push_back(std::move(pw));
     }
-    auto window = std::make_unique<PhysicalWindow>(
-        op.table_index,
-        op.function_names,
-        op.output_names,
-        std::move(physical_exprs),
-        BorrowExpressions(op.partitions),
-        std::move(orders),
-        std::move(order_ascending),
-        std::move(order_nulls_first),
-        EstimateCardinality(op));
     window->rank_limit = op.rank_limit;
     if (child) {
         CopyOutputs(*window, *child);
@@ -1044,7 +2551,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
         std::string column_name =
             idx < op.output_names.size() ? op.output_names[idx] : "window" + std::to_string(idx + 1);
         const core::LogicalType ret_type =
-            idx < op.window_exprs.size() ? op.window_exprs[idx].return_type : core::LogicalType::Invalid();
+            idx < window->window_exprs.size() ? window->window_exprs[idx].return_type : core::LogicalType::Invalid();
         window->outputs.push_back(OutputColumn{
             ColumnBinding{op.table_index, ProjectionIndex{idx}},
             "window",
@@ -1063,8 +2570,9 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
     auto right = CreatePlan(*op.children[1]);
     auto hash_join = std::make_unique<PhysicalHashJoin>(
         op.join_type,
-        BorrowJoinConditionsForPhysical(op, *left, *right),
+        std::vector<Expression*>{},
         EstimateCardinality(op));
+    hash_join->conditions = TakeJoinConditionsForPhysical(op, *left, *right, *hash_join);
     hash_join->dependent = op.dependent;
     hash_join->mark_index = op.mark_index;
     hash_join->has_mark_index = op.has_mark_index;
@@ -1085,7 +2593,8 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
         hash_join->outputs.push_back(OutputColumn{
             ColumnBinding{op.mark_index, ProjectionIndex{0}},
             "mark",
-            "mark"});
+            "mark",
+            core::LogicalType::Boolean()});
     }
 	CanonicalizeAggregateRefs(*hash_join, hash_join->conditions, {hash_join->children[0].get(), hash_join->children[1].get()});
     return hash_join;
@@ -1254,7 +2763,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
     auto left = CreatePlan(*op.children[0]);
     auto right = CreatePlan(*op.children[1]);
 	if (IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get())) {
-		return MakeInnerJoin(std::move(left), std::move(right), {}, EstimateCardinality(op));
+		return MakeInnerJoin(std::move(left), std::move(right), nullptr, EstimateCardinality(op));
 	}
     auto cross_product = std::make_unique<PhysicalCrossProduct>(EstimateCardinality(op));
     cross_product->children.push_back(std::move(left));
@@ -1274,8 +2783,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalAggre
      * HAVING <const>`).  The pipeline hash aggregate carries that row in an
      * aggregate state and cannot build a zero-width row, so add an internal
      * count(*).  No expression above the aggregate references its binding, so it
-     * is invisible in the query result.  The expression is owned by the logical
-     * node, which outlives the physical plan (bundle->logical_plan). */
+     * is invisible in the query result. */
     if (op.groups.empty() && op.expressions.empty()) {
         bool found = false;
         auto count_star = core::AggregateRegistry::Instance().Resolve(
@@ -1290,30 +2798,34 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalAggre
     auto hash_aggregate = std::make_unique<PhysicalHashAggregate>(
         op.group_index,
         op.aggregate_index,
-        BorrowExpressions(op.groups),
-        BorrowExpressions(op.expressions),
+        std::vector<Expression*>{},
+        std::vector<Expression*>{},
         op.group_names,
         op.aggregate_names,
         EstimateCardinality(op));
-    hash_aggregate->outputs.reserve(op.groups.size() + op.expressions.size());
-    for (size_t idx = 0; idx < op.groups.size(); ++idx) {
+    hash_aggregate->groups = hash_aggregate->OwnExpressions(op.groups);
+    hash_aggregate->expressions = hash_aggregate->OwnExpressions(op.expressions);
+    hash_aggregate->outputs.reserve(hash_aggregate->groups.size() + hash_aggregate->expressions.size());
+    for (size_t idx = 0; idx < hash_aggregate->groups.size(); ++idx) {
+        Expression* grp_expr = hash_aggregate->groups[idx];
         std::string column_name =
             idx < op.group_names.size() ? op.group_names[idx]
-                                        : ExprColumnName(op.groups[idx].get(), "group" + std::to_string(idx + 1));
+                                        : ExprColumnName(grp_expr, "group" + std::to_string(idx + 1));
         hash_aggregate->outputs.push_back(OutputColumn{
             ColumnBinding{op.group_index, ProjectionIndex{idx}},
-            ExprTableName(op.groups[idx].get(), "group"),
+            ExprTableName(grp_expr, "group"),
             std::move(column_name),
-            op.groups[idx] ? op.groups[idx]->return_type : core::LogicalType::Invalid()});
+            grp_expr ? grp_expr->return_type : core::LogicalType::Invalid()});
     }
-    for (size_t idx = 0; idx < op.expressions.size(); ++idx) {
+    for (size_t idx = 0; idx < hash_aggregate->expressions.size(); ++idx) {
+        Expression* agg_expr = hash_aggregate->expressions[idx];
         std::string column_name =
             idx < op.aggregate_names.size() ? op.aggregate_names[idx] : "agg" + std::to_string(idx + 1);
         hash_aggregate->outputs.push_back(OutputColumn{
             ColumnBinding{op.aggregate_index, ProjectionIndex{idx}},
             "agg",
             std::move(column_name),
-            op.expressions[idx] ? op.expressions[idx]->return_type : core::LogicalType::Invalid()});
+            agg_expr ? agg_expr->return_type : core::LogicalType::Invalid()});
     }
     hash_aggregate->children.push_back(std::move(child));
     return hash_aggregate;
@@ -1324,19 +2836,16 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOrder
         throw std::runtime_error("LogicalOrder expects one child");
     }
     auto child = CreatePlan(*op.children[0]);
-    std::vector<Expression*> orders;
-    std::vector<bool> ascending;
-    std::vector<bool> nulls_first;
-    orders.reserve(op.orders.size());
-    ascending.reserve(op.orders.size());
-    nulls_first.reserve(op.orders.size());
-    for (const auto& order : op.orders) {
-        orders.push_back(order.expression.get());
-        ascending.push_back(order.ascending);
-        nulls_first.push_back(order.nulls_first);
-    }
     auto physical_order = std::make_unique<PhysicalOrderBy>(
-        std::move(orders), EstimateCardinality(op), std::move(ascending), std::move(nulls_first));
+        std::vector<Expression*>{}, EstimateCardinality(op));
+    physical_order->orders.reserve(op.orders.size());
+    physical_order->ascending.reserve(op.orders.size());
+    physical_order->nulls_first.reserve(op.orders.size());
+    for (auto& order : op.orders) {
+        physical_order->orders.push_back(physical_order->OwnExpression(std::move(order.expression)));
+        physical_order->ascending.push_back(order.ascending);
+        physical_order->nulls_first.push_back(order.nulls_first);
+    }
     physical_order->children.push_back(std::move(child));
     CopyOutputs(*physical_order, *physical_order->children[0]);
 	CanonicalizeAggregateRefs(*physical_order, physical_order->orders, {physical_order->children[0].get()});

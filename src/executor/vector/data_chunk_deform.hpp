@@ -13,8 +13,6 @@ extern "C" {
 namespace pg_yaap
 {
 
-static constexpr int kMaxDeformTargets = kDataChunkMaxSlots;
-
 struct DeformTarget {
 	int att_index;
 	uint16_t dst_col;
@@ -24,17 +22,24 @@ struct DeformTarget {
 };
 
 struct DeformProgram {
-	int ntargets;
-	int last_att_index;
-	DeformTarget targets[kMaxDeformTargets];
+	int ntargets = 0;
+	int last_att_index = -1;
+	std::vector<DeformTarget> targets;
 
-	void reset() { ntargets = 0; last_att_index = -1; }
+	void reset()
+	{
+		ntargets = 0;
+		last_att_index = -1;
+		targets.clear();
+	}
+
+	void reserve(size_t n) { targets.reserve(n); }
 
 	void add_target(int att, int dst, yaap::postgres::PgDeformKind k,
 					uint16_t fixed_len = 0, uint16_t chunk_slot = UINT16_MAX)
 	{
-		if (ntargets < kMaxDeformTargets)
-			targets[ntargets++] = {att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot};
+		targets.push_back({att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot});
+		ntargets = static_cast<int>(targets.size());
 	}
 
 	void finalize()
@@ -55,10 +60,10 @@ struct DeformProgram {
 };
 
 struct DeformBindings {
-	void *columns_data[kMaxDeformTargets];
-	ValidityMask<DEFAULT_CHUNK_SIZE> *columns_validity[kMaxDeformTargets];
-	int ncolumns;
-	DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk;
+	void **columns_data = nullptr;
+	ValidityMask<DEFAULT_CHUNK_SIZE> **columns_validity = nullptr;
+	int ncolumns = 0;
+	DataChunk<DEFAULT_CHUNK_SIZE> *owner_chunk = nullptr;
 };
 
 typedef void (*JitDeformFunc)(HeapTupleHeader tuphdr,
@@ -108,11 +113,11 @@ public:
 private:
 	TupleDesc desc_;
 	DeformProgram program_;
-	int32_t target_cacheoff_[kMaxDeformTargets]{};
+	std::vector<int32_t> target_cacheoff_;
 	/* Declared precision/scale of each numeric target, resolved once from the
 	 * attribute's effective (domain-peeled) typmod in the constructor. */
-	int32_t target_num_prec_[kMaxDeformTargets]{};
-	int32_t target_num_scale_[kMaxDeformTargets]{};
+	std::vector<int32_t> target_num_prec_;
+	std::vector<int32_t> target_num_scale_;
 	bool all_targets_fixed_off_ = false;
 	JitDeformFunc jit_func_ = nullptr;
 	JitDeformBatchFunc jit_batch_func_ = nullptr;

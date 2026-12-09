@@ -11,7 +11,6 @@ extern "C" {
 #include <algorithm>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "runtime/meta_pipeline.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/dsm_control.hpp"
@@ -172,19 +171,6 @@ PhysicalDelimScan::MaxThreads(ExecCtx &ctx) const
 		static_cast<int>(payload->partition_count)));
 }
 
-void
-PhysicalDelimScan::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	meta.SetSource(current, *this);
-	if (!producer_sink_)
-		return;
-
-	Pipeline &producer = meta.CreateChildPipeline(current, *producer_sink_);
-	meta.SetSink(producer, *producer_sink_);
-	producer.source = nullptr;
-	Assert(producer_sink_->children().size() == 1);
-	producer_sink_->children()[0]->BuildPipelines(producer, meta);
-}
 
 std::unique_ptr<GlobalSourceState>
 PhysicalDelimScan::GetGlobalSourceState(ExecCtx &ctx)
@@ -616,46 +602,11 @@ void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_
  if (added > 0)
   (void) pg_atomic_add_fetch_u64(&dst->total_rows, added);
 }
-void PhysicalMaterialize::BuildPipelines(Pipeline &current, MetaPipeline &meta) {
- if (sink_only_) {
-  meta.SetSink(current, *this);
-  Assert(children().size() == 1);
-  children()[0]->BuildPipelines(current, meta);
-  return;
- }
- meta.SetSource(current, *this);
- auto *owner = producer ? producer : this;
- if (!owner->union_branch_sinks.empty()) {
-  if (owner->union_producer_pipelines.empty()) {
-   owner->union_producer_pipelines.reserve(owner->union_branch_sinks.size());
-   for (auto &branch_sink : owner->union_branch_sinks) {
-    auto &p = meta.CreateChildPipeline(current, *branch_sink);
-    owner->union_producer_pipelines.push_back(&p);
-    meta.SetSink(p, *branch_sink); p.source = nullptr;
-    Assert(branch_sink->children().size() == 1);
-    branch_sink->children()[0]->BuildPipelines(p, meta);
-   }
-  } else {
-   for (Pipeline *p : owner->union_producer_pipelines)
-    current.depends_on.push_back(p->id);
-  }
-  return;
- }
- if (owner->children().empty())
-  return;
- if (!owner->producer_pipeline) {
-  auto &p = meta.CreateChildPipeline(current, *owner);
-  owner->producer_pipeline = &p;
-  meta.SetSink(p, *owner); p.source = nullptr;
-  Assert(owner->children().size() == 1);
-  owner->children()[0]->BuildPipelines(p, meta);
- } else current.depends_on.push_back(owner->producer_pipeline->id);
-}
 std::unique_ptr<GlobalSinkState> PhysicalMaterialize::GetGlobalSinkState(ExecCtx &) { return std::make_unique<MaterializeSinkState>(); }
 std::unique_ptr<LocalSinkState> PhysicalMaterialize::GetLocalSinkState(ExecCtx &, GlobalSinkState &) { return std::make_unique<MaterializeLocalSink>(); }
 SinkResultType PhysicalMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) {
  auto &local = static_cast<MaterializeLocalSink &>(input.local_state);
- const auto *layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, layout_dp));
+ const TupleDataLayout *layout = this->layout;
  auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
  if (!local.initialized) {
   if (!ctx.control || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
@@ -752,7 +703,7 @@ SourceResultType PhysicalMaterialize::GetData(ExecCtx &ctx,PipelineChunk &out,Op
  if (local.finished) return SourceResultType::FINISHED;
  auto *shared=static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa,payload_dp));
  auto *scan=static_cast<MaterializeScanShared *>(dsa_get_address(ctx.dsa,scan_dp));
- const auto *layout=static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa,layout_dp));
+ const TupleDataLayout *layout=this->layout;
  while(out.count<2048) {
   if (!local.chain_active) {
    /* Each source has its own shared cursor; workers within that source divide

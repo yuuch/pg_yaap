@@ -91,8 +91,21 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
+  "src/core/ and src/optimizer/ must not depend on src/executor/ or src/postgres/" \
+  '#include\s+"(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/ src/optimizer/
+
+check_zero_matches \
+  "src/executor/ runtime & kernel modules (excluding compiler/) must not depend on compiler/ or optimizer/" \
+  '#include\s+"(compiler|optimizer)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/executor/compiler/**' \
+  src/executor/
+
+check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \
-  '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|translator|operators)/' \
+  '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/postgres/

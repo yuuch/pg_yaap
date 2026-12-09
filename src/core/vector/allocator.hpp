@@ -19,9 +19,16 @@ namespace yaap::core {
 inline constexpr uint16_t DEFAULT_CHUNK_SIZE = kDefaultChunkCapacity;
 inline constexpr size_t kVectorSimdAlignment = 64;
 inline constexpr uint16_t kDataChunkInlineSlots = 16;
-/* Lifted from 192 (uint8_t) to 2048 (uint16_t), exceeding PostgreSQL's
- * MaxTupleAttributeNumber (1664) so wide tables and joins never hit a slot cap. */
-inline constexpr uint16_t kDataChunkMaxSlots = 2048;
+/*
+ * Bit 15 (0x8000) of a 16-bit expression/chunk slot index is reserved as the
+ * scratch-register tag (`kExprScratchSlotTag`), leaving [0, 0x7FFF) = 32767
+ * dynamic DataChunk column slots (covering PG's 1664-column single-table max
+ * and arbitrary multi-table wide joins without fixed-array overhead) and
+ * [0, 32768) dynamic ExprScratchBank registers.
+ */
+inline constexpr uint16_t kExprScratchSlotTag = 0x8000u;
+inline constexpr uint16_t kExprSlotIndexMask = 0x7FFFu;
+inline constexpr uint16_t kDataChunkMaxSlots = 0x7FFFu;
 
 /* Matches PostgreSQL MaxAllocSize (1 GiB - 1), the maximum valid varlena payload. */
 inline constexpr uint32_t kMaxDataChunkStringBytes = 0x3fffffffu;

@@ -37,13 +37,7 @@ ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
 		: nullptr;
 }
 
-static const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
-{
-	return DsaPointerIsValid(layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp))
-		: nullptr;
-}
+
 
 static inline int
 CompareSortStrings(const char *lhs_ptr,
@@ -314,8 +308,8 @@ CopyStoredRow(const TupleDataLayout *layout,
 {
 	if (layout->validity_width > 0)
 	{
-		const uint16_t validity_off = TupleDataLayoutValidityOffset(layout);
-		const uint16_t validity_bytes = TupleDataLayoutValidityStorageWidth(layout);
+		const uint32_t validity_off = TupleDataLayoutValidityOffset(layout);
+		const uint32_t validity_bytes = TupleDataLayoutValidityStorageWidth(layout);
 		std::memcpy(dst_row + validity_off, src_row + validity_off, validity_bytes);
 	}
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
@@ -579,33 +573,19 @@ PhysicalTopN::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<TopNGlobalState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
-	state->input_schema_dp = input_schema_dp_;
 	state->layout_dp = layout_dp_;
-	state->sort_keys_dp = sort_keys_dp_;
 	state->n_sort_keys = n_sort_keys_;
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ?
 		shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(state->shared_payload_dp) && desc_ != nullptr)
-	{
-		state->input_schema_dp = desc_->body.top_n.input_schema;
-		state->shared_payload_dp = desc_->body.top_n.shared_payload;
-		state->layout_dp = desc_->body.top_n.layout;
-		state->sort_keys_dp = desc_->body.top_n.sort_keys;
-		state->n_sort_keys = desc_->body.top_n.n_sort_keys;
-	}
-	state->input_schema = DsaPointerIsValid(state->input_schema_dp)
-		? static_cast<const SchemaDescriptor *>(dsa_get_address(ctx.dsa, state->input_schema_dp))
-		: nullptr;
-	state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
-	if (DsaPointerIsValid(state->sort_keys_dp))
-		state->sort_keys = static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, state->sort_keys_dp));
+	state->input_schema = input_schema_;
+	state->layout = layout_;
+	state->sort_keys = sort_keys_;
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 	state->global_tdc = state->payload != nullptr && DsaPointerIsValid(state->payload->tdc_dp)
 		? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, state->payload->tdc_dp))
 		: nullptr;
 	state->sort_indices_dp = state->payload != nullptr ? state->payload->sort_indices_dp : InvalidDsaPointer;
-	state->max_rows = max_rows_ > 0 ? max_rows_ : (desc_ != nullptr ? desc_->body.top_n.max_rows : 0);
+	state->max_rows = max_rows_;
 	if (state->input_schema == nullptr || state->layout == nullptr || state->sort_keys == nullptr ||
 		state->payload == nullptr || state->global_tdc == nullptr)
 		elog(ERROR, "pg_yaap: top-N global state missing layout/sort keys/payload");
@@ -943,11 +923,6 @@ PhysicalTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	global.payload->sort_indices_dp = global.sort_indices_dp;
 	global.payload->finalized = true;
 	global.global_tdc->finalized = true;
-	if (global.desc != nullptr)
-		global.desc->body.top_n.sort_indices = global.sort_indices_dp;
-	for (OpDescriptor *desc : desc_list_)
-		if (desc != nullptr)
-			desc->body.top_n.sort_indices = global.sort_indices_dp;
 	return SinkFinalizeType::READY;
 }
 
@@ -993,6 +968,31 @@ PhysicalTopN::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inp
 		++out.count;
 	}
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+}
+
+void
+PhysicalTopN::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	if (ctx.dsa == nullptr)
+		return;
+	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_
+		: LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		return;
+	auto *sp = static_cast<TopNSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	if (sp == nullptr)
+		return;
+	if (DsaPointerIsValid(sp->tdc_dp))
+	{
+		dsa_free(ctx.dsa, sp->tdc_dp);
+		sp->tdc_dp = InvalidDsaPointer;
+	}
+	if (DsaPointerIsValid(sp->sort_indices_dp))
+	{
+		dsa_free(ctx.dsa, sp->sort_indices_dp);
+		sp->sort_indices_dp = InvalidDsaPointer;
+	}
 }
 
 }  /* namespace pipeline */

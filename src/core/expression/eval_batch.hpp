@@ -36,8 +36,28 @@ EvalStringDataPtr(const EvalStringRef &ref, const char * /*unused_arena*/ = null
 const char *EvalStringDataPtr(EvalStringRef &&, const char * = nullptr) = delete;
 
 inline constexpr uint16_t kExprMaxChunkSlots = kDataChunkMaxSlots;
-inline constexpr uint16_t kExprScratchSlotBase = kDataChunkMaxSlots;
-inline constexpr uint16_t kExprScratchSlotCount = 64;
+inline constexpr uint16_t kExprScratchSlotBase = kExprScratchSlotTag;
+inline constexpr uint16_t kExprMaxScratchSlots = 0x8000u;
+
+inline constexpr bool
+IsExprScratchSlot(uint16_t slot) noexcept
+{
+	return (slot & kExprScratchSlotTag) != 0;
+}
+
+inline constexpr uint16_t
+MakeExprScratchSlot(uint16_t idx) noexcept
+{
+	assert(idx < kExprMaxScratchSlots);
+	return static_cast<uint16_t>(kExprScratchSlotTag | idx);
+}
+
+inline constexpr uint16_t
+ExprScratchSlotIndex(uint16_t slot) noexcept
+{
+	assert(IsExprScratchSlot(slot));
+	return static_cast<uint16_t>(slot & kExprSlotIndexMask);
+}
 
 enum class CoreErrorCode : uint8_t {
 	INTERNAL = 0,
@@ -114,7 +134,7 @@ struct MaskFramePool {
  */
 struct ExprScratchBank {
 	static constexpr uint16_t kScratchSlotBase = kExprScratchSlotBase;
-	static constexpr uint16_t kScratchSlotCount = kExprScratchSlotCount;
+	static constexpr uint16_t kMaxScratchSlots = kExprMaxScratchSlots;
 	static constexpr uint16_t kSlotCapacity = kDefaultChunkCapacity;
 
 	MaskFramePool mask_frame_pool;
@@ -128,12 +148,37 @@ struct ExprScratchBank {
 	ExprScratchBank &operator=(const ExprScratchBank &) = delete;
 	~ExprScratchBank() { Destroy(); }
 
-	void Init(const ChunkAllocatorOps *ops, void *context, bool own_buffers) noexcept
+	void Init(const ChunkAllocatorOps *ops,
+			  void *context,
+			  bool own_buffers,
+			  uint16_t initial_slots = 0)
 	{
 		Destroy();
 		alloc_ops = ops;
 		alloc_context = context;
 		owns_buffers = own_buffers;
+		if (initial_slots > 0)
+			ReserveSlots(initial_slots);
+	}
+
+	void ReserveSlots(uint16_t slot_count)
+	{
+		assert(slot_count <= kMaxScratchSlots);
+		if (slot_count <= cols_.size())
+			return;
+		const size_t old_sz = cols_.size();
+		cols_.resize(slot_count);
+		if (bound_pool_)
+		{
+			VectorBufferPool *pool = bound_pool_.get();
+			for (size_t i = old_sz; i < slot_count; ++i)
+				cols_[i].BindPool(pool);
+		}
+	}
+
+	uint16_t SlotCapacity() const noexcept
+	{
+		return static_cast<uint16_t>(cols_.size());
 	}
 
 	void BindChunkPool(VectorBufferPool *pool)
@@ -162,7 +207,7 @@ struct ExprScratchBank {
 
 	inline ColumnVector &Col(uint16_t idx)
 	{
-		assert(idx < kScratchSlotCount);
+		assert(idx < kMaxScratchSlots);
 		if (__builtin_expect(idx >= cols_.size(), 0))
 		{
 			const size_t old_sz = cols_.size();
@@ -213,8 +258,8 @@ private:
 
 /*
  * EvalBatchArena 2.0 ("EvalFrame"): Unified uint16_t slot accessor over a
- * DataChunk's dynamic ColumnVectors [0 .. kDataChunkMaxSlots) and an
- * ExprScratchBank's ColumnVectors [kExprScratchSlotBase .. +kExprScratchSlotCount).
+ * DataChunk's dynamic ColumnVectors (bit 15 == 0, index in [0 .. 32767)) and an
+ * ExprScratchBank's ColumnVectors (bit 15 == 1, index in [0 .. 32768)).
  */
 class EvalBatchArena {
 public:
@@ -233,7 +278,7 @@ public:
 
 	inline ColumnVector &Col(uint16_t slot)
 	{
-		if (slot < kDataChunkMaxSlots)
+		if (!IsExprScratchSlot(slot))
 			return chunk_->col(slot);
 		if (scratch_ == nullptr)
 		{
@@ -249,14 +294,14 @@ public:
 
 	inline ColumnVector *TryCol(uint16_t slot) noexcept
 	{
-		if (slot < kDataChunkMaxSlots)
+		if (!IsExprScratchSlot(slot))
 			return chunk_->try_col(slot);
 		return scratch_ != nullptr ? scratch_->TryCol(ScratchIdx(slot)) : nullptr;
 	}
 
 	inline const ColumnVector *TryCol(uint16_t slot) const noexcept
 	{
-		if (slot < kDataChunkMaxSlots)
+		if (!IsExprScratchSlot(slot))
 			return chunk_->try_col(slot);
 		return scratch_ != nullptr ? scratch_->TryCol(ScratchIdx(slot)) : nullptr;
 	}
@@ -281,18 +326,26 @@ public:
 	{
 		if (dst_slot == src_slot)
 			return;
-		if (const ColumnVector *check = TryCol(src_slot); check == nullptr || check->string_bufs().Empty())
+		const ColumnVector *src = TryCol(src_slot);
+		const bool src_has_col_bufs = (src != nullptr && !src->string_bufs().Empty());
+		const bool src_has_chunk_bufs = (!IsExprScratchSlot(src_slot) && !chunk_->shared_string_bufs().Empty());
+		if (!src_has_col_bufs && !src_has_chunk_bufs)
 			return;
 		ColumnVector &dst = Col(dst_slot);
-		const ColumnVector *src = TryCol(src_slot);
-		dst.ShareStringBuffersFrom(*src);
+		if (src_has_col_bufs)
+		{
+			src = TryCol(src_slot);
+			dst.ShareStringBuffersFrom(*src);
+		}
+		if (src_has_chunk_bufs)
+			dst.ShareStringBuffers(chunk_->shared_string_bufs());
 	}
 
 	/* ---- Writable Flat Slot Accessors (Copy-on-Write) ---- */
 	template <typename T>
 	inline T *EnsureWritableTypedSlot(uint16_t slot)
 	{
-		if (slot < kDataChunkMaxSlots)
+		if (!IsExprScratchSlot(slot))
 			return chunk_->flat_col<T>(slot);
 		return Col(slot).EnsureWritableFlat<T>(chunk_->count, false);
 	}
@@ -540,15 +593,65 @@ private:
 
 	static inline uint16_t ScratchIdx(uint16_t slot) noexcept
 	{
-		assert(slot >= kExprScratchSlotBase);
-		const uint16_t idx = static_cast<uint16_t>(slot - kExprScratchSlotBase);
-		assert(idx < kExprScratchSlotCount);
-		return idx;
+		return ExprScratchSlotIndex(slot);
 	}
 
 	DataChunk<kDefaultChunkCapacity> *chunk_ = nullptr;
 	ExprScratchBank *scratch_ = nullptr;
 	std::unique_ptr<ExprScratchBank> fallback_scratch_;
+};
+
+enum class RuntimeParamSourceKind : uint8_t {
+	PARAM_EXTERN   = 0,  /* PostgreSQL $1 .. $N (ParamListInfo) */
+	SQL_VALUE_FUNC = 1,  /* CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_USER, etc. */
+};
+
+struct RuntimeParamSpec {
+	RuntimeParamSourceKind kind = RuntimeParamSourceKind::PARAM_EXTERN;
+	uint8_t                _pad0 = 0;
+	uint16_t               slot_idx = 0;
+	uint32_t               param_id_or_op = 0;  /* 1-based paramid or SQLValueFunctionOp */
+	uint32_t               pg_type_tag = 0;
+	int32_t                typmod = -1;
+	uint32_t               collation_tag = 0;
+	LogicalType            target_type{};
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeParamSpec>,
+			  "RuntimeParamSpec must remain trivially copyable for CompiledPlanArena");
+static_assert(std::is_standard_layout_v<RuntimeParamSpec>,
+			  "RuntimeParamSpec must remain standard-layout for CompiledPlanArena");
+
+struct RuntimeParamEntry {
+	PhysicalType bank_type = PhysicalType::INVALID;
+	uint8_t      is_null = 1;
+	uint8_t      is_decimal_special = 0;
+	uint8_t      _pad0 = 0;
+	uint32_t     str_offset = 0;
+	uint32_t     str_len = 0;
+	uint32_t     _pad1 = 0;
+	union {
+		uint8_t        u8;
+		int16_t        i16;
+		int32_t        i32;
+		uint32_t       u32;
+		int64_t        i64;
+		NumericWideInt i128;
+		float          f32;
+		double         f64;
+	} val{};
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeParamEntry>,
+			  "RuntimeParamEntry must remain trivially copyable for DSA placement");
+static_assert(std::is_standard_layout_v<RuntimeParamEntry>,
+			  "RuntimeParamEntry must remain standard-layout for DSA placement");
+
+struct RuntimeParamTableView {
+	const RuntimeParamEntry *entries = nullptr;
+	uint32_t                 count = 0;
+	const char              *str_blob = nullptr;
+	uint32_t                 str_blob_len = 0;
 };
 
 struct EvalCtx {
@@ -567,6 +670,7 @@ struct EvalCtx {
 	 * called directly.
 	 */
 	bool decimal_special_seen = true;
+	RuntimeParamTableView runtime_params{};
 };
 
 struct EvalBatch {

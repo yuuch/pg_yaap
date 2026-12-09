@@ -14,6 +14,18 @@ namespace pipeline {
 void
 PhysicalLimit::InitializeSharedOperatorState(ExecCtx &ctx)
 {
+	if (limit_param_slot_ != UINT16_MAX && ctx.runtime_params.entries != nullptr)
+	{
+		bool dummy_null = false;
+		uint64_t dummy_val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, dummy_null, dummy_val);
+	}
+	if (offset_param_slot_ != UINT16_MAX && ctx.runtime_params.entries != nullptr)
+	{
+		bool dummy_null = false;
+		uint64_t dummy_val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, offset_param_slot_, /*is_offset=*/true, dummy_null, dummy_val);
+	}
 	if (ctx.dsa == nullptr)
 		return;
 	dsa_pointer sp_dp = LoadSharedPayloadFromDescriptor(this);
@@ -43,6 +55,24 @@ PhysicalLimit::GetOperatorState(ExecCtx &ctx)
 		elog(ERROR, "pg_yaap: limit shared payload resolve failed");
 	auto st = std::make_unique<LimitOperatorState>();
 	st->shared_payload = payload;
+	st->has_limit = has_limit_;
+	st->limit_count = has_limit_ ? limit_count_ : 0;
+	st->limit_offset = limit_offset_;
+	if (limit_param_slot_ != UINT16_MAX)
+	{
+		bool is_null = false;
+		uint64_t val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, is_null, val);
+		st->has_limit = !is_null;
+		st->limit_count = is_null ? 0 : val;
+	}
+	if (offset_param_slot_ != UINT16_MAX)
+	{
+		bool is_null = false;
+		uint64_t val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, offset_param_slot_, /*is_offset=*/true, is_null, val);
+		st->limit_offset = is_null ? 0 : val;
+	}
 	return st;
 }
 
@@ -60,15 +90,17 @@ PhysicalLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 	if (op_state.shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: limit operator state missing shared payload");
 
-	const bool has_limit = (desc_ != nullptr ? desc_->body.limit.has_limit : has_limit_);
-	if (has_limit && limit_count_ == 0)
+	const bool has_limit = op_state.has_limit;
+	const uint64_t limit_count = op_state.limit_count;
+	const uint64_t limit_offset = op_state.limit_offset;
+	if (has_limit && limit_count == 0)
 	{
 		chunk.reset_lightweight();
 		return OperatorResultType::FINISHED;
 	}
 	const uint64_t end_target = has_limit
-		? ((limit_offset_ <= UINT64_MAX - limit_count_)
-			? (limit_offset_ + limit_count_)
+		? ((limit_offset <= UINT64_MAX - limit_count)
+			? (limit_offset + limit_count)
 			: UINT64_MAX)
 		: UINT64_MAX;
 
@@ -85,14 +117,14 @@ PhysicalLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 		chunk.reset_lightweight();
 		return OperatorResultType::FINISHED;
 	}
-	if (prev <= UINT64_MAX - in_logical && prev + in_logical <= limit_offset_)
+	if (prev <= UINT64_MAX - in_logical && prev + in_logical <= limit_offset)
 	{
 		chunk.reset_lightweight();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	const uint16_t keep_begin = (prev < limit_offset_)
-		? static_cast<uint16_t>(limit_offset_ - prev)
+	const uint16_t keep_begin = (prev < limit_offset)
+		? static_cast<uint16_t>(limit_offset - prev)
 		: 0;
 	const uint16_t keep_end = has_limit
 		? static_cast<uint16_t>(std::min<uint64_t>(in_logical, end_target - prev))

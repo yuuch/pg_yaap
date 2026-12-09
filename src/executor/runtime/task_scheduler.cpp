@@ -15,8 +15,9 @@ extern "C" {
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/execution_trace.hpp"
-#include "runtime/meta_pipeline.hpp"
 #include "runtime/physical_operator.hpp"
+#include "runtime/pipeline.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 
 namespace pg_yaap::pipeline {
@@ -61,30 +62,57 @@ void ReleaseRunInputs(ExecCtx &ctx, Pipeline &pipeline)
 }  /* namespace */
 
 void
-TaskScheduler::BuildEvents(const MetaPipelineBundle &bundle, ExecCtx &ctx)
+TaskScheduler::BuildEvents(const void *plan_image_base,
+                           uint32_t plan_image_bytes,
+                           ExecCtx &ctx)
 {
-	const auto count = static_cast<EventId>(bundle.pipelines.size()) * kEventsPerPipeline;
+	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader))
+		elog(ERROR, "pg_yaap: CompiledPlanImage is missing during BuildEvents");
+
+	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
+	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
+	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
+	    hdr->total_bytes != plan_image_bytes ||
+	    hdr->num_pipelines == 0)
+		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during BuildEvents");
+
+	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
+	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
+	if (pipelines == nullptr || stages == nullptr)
+		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages during BuildEvents");
+
+	const auto count = static_cast<EventId>(hdr->num_pipelines) * kEventsPerPipeline;
 	Assert(count > 0);
 	auto *control = ctx.control;
 
 	PgVector<std::pair<EventId, EventId>> edges;
-	PgUnorderedMap<const PhysicalOperator *, PipelineId> sink_owners;
-	for (const auto &pipeline : bundle.pipelines)
+	PgUnorderedMap<OperatorId, PipelineId> sink_owners;
+	for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
 	{
-		if (pipeline->source == nullptr || pipeline->sink == nullptr)
-			elog(ERROR, "pg_yaap: pipeline %u is missing source or sink", pipeline->id);
-		const auto [it, inserted] = sink_owners.emplace(pipeline->sink, pipeline->id);
+		const PipelineSpec &ps = pipelines[idx];
+		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
+			elog(ERROR, "pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
+		const PipelineId pid = static_cast<PipelineId>(ps.pipeline_id);
+		const OperatorId sink_op_id = stages[ps.stage_offset + ps.stage_count - 1].operator_id;
+		const auto [it, inserted] = sink_owners.emplace(sink_op_id, pid);
 		if (!inserted)
 			elog(ERROR, "pg_yaap: sink operator shared by pipelines %u and %u without a shared sink-group contract",
-				it->second, pipeline->id);
-		const EventId run = static_cast<EventId>(pipeline->id) * kEventsPerPipeline;
+				it->second, pid);
+		const EventId run = static_cast<EventId>(pid) * kEventsPerPipeline;
 		edges.emplace_back(run, run + 1);
 		edges.emplace_back(run + 1, run + 2);
-		for (PipelineId dep : pipeline->depends_on)
+		if (!ps.depends_on.empty())
 		{
-			if (dep >= bundle.pipelines.size())
-				elog(ERROR, "pg_yaap: invalid pipeline dependency %u", dep);
-			edges.emplace_back(static_cast<EventId>(dep) * kEventsPerPipeline + 2, run);
+			const uint32_t *deps = ps.depends_on.Resolve(plan_image_base, plan_image_bytes);
+			if (deps == nullptr)
+				elog(ERROR, "pg_yaap: invalid depends_on slice on pipeline %u", pid);
+			for (uint32_t d = 0; d < ps.depends_on.count; ++d)
+			{
+				const uint32_t dep = deps[d];
+				if (dep >= hdr->num_pipelines)
+					elog(ERROR, "pg_yaap: invalid pipeline dependency %u", dep);
+				edges.emplace_back(static_cast<EventId>(dep) * kEventsPerPipeline + 2, run);
+			}
 		}
 	}
 	std::sort(edges.begin(), edges.end());

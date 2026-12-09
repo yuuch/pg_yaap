@@ -42,19 +42,18 @@ dsa_pointer CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys);
 
 class WindowGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_pointer          layout_dp = InvalidDsaPointer;
+	dsa_pointer            layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer          partition_keys_dp = InvalidDsaPointer;
-	const uint16_t      *partition_keys = nullptr;
-	uint16_t             n_partition_keys = 0;
-	const SortKeyDesc   *order_keys = nullptr;
-	uint16_t             n_order_keys = 0;
-	const WindowFuncDesc *window_funcs = nullptr;
-	uint16_t             n_window_funcs = 0;
-	uint64_t             rank_limit = 0;
-	bool                 use_local_topk = false;
-	dsa_pointer          shared_payload_dp = InvalidDsaPointer;
-	WindowSharedPayload *payload = nullptr;
+	const uint16_t        *partition_keys = nullptr;
+	uint16_t               n_partition_keys = 0;
+	const SortKeyDesc     *order_keys = nullptr;
+	uint16_t               n_order_keys = 0;
+	const WindowFuncDesc  *window_funcs = nullptr;
+	uint16_t               n_window_funcs = 0;
+	uint64_t               rank_limit = 0;
+	bool                   use_local_topk = false;
+	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
+	WindowSharedPayload   *payload = nullptr;
 	WindowPartitionShared *partitions = nullptr;
 };
 
@@ -128,47 +127,34 @@ public:
 
 class PhysicalWindow final : public PhysicalOperator {
 public:
-	PhysicalWindow(dsa_pointer layout_dp,
-	               dsa_pointer partition_keys_dp,
+	PhysicalWindow(const TupleDataLayout *layout,
+	               dsa_pointer layout_dp,
+	               const uint16_t *partition_keys,
 	               uint16_t n_partition_keys,
-	               dsa_pointer order_keys_dp,
+	               const SortKeyDesc *order_keys,
 	               uint16_t n_order_keys,
-	               dsa_pointer window_funcs_dp,
+	               const WindowFuncDesc *window_funcs,
 	               uint16_t n_window_funcs,
 	               dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	               OpDescriptor *desc = nullptr,
 	               uint64_t rank_limit = 0)
 		: PhysicalOperator(PhysicalOperatorType::WINDOW)
+		, layout_(layout)
 		, layout_dp_(layout_dp)
-		, partition_keys_dp_(partition_keys_dp)
+		, partition_keys_(partition_keys)
 		, n_partition_keys_(n_partition_keys)
-		, order_keys_dp_(order_keys_dp)
+		, order_keys_(order_keys)
 		, n_order_keys_(n_order_keys)
-		, window_funcs_dp_(window_funcs_dp)
+		, window_funcs_(window_funcs)
 		, n_window_funcs_(n_window_funcs)
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 		, rank_limit_(rank_limit)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	bool CombineIsTrivial() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
-
-	void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
-		auto sink = std::make_unique<PhysicalWindow>(
-			branch_layout_dp,
-			partition_keys_dp_, n_partition_keys_,
-			order_keys_dp_, n_order_keys_,
-			window_funcs_dp_, n_window_funcs_,
-			shared_payload_dp_, nullptr, rank_limit_);
-		sink->AddChild(std::move(branch_op));
-		union_branch_sinks_.push_back(std::move(sink));
-	}
 
 	void                               InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
@@ -180,33 +166,30 @@ public:
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType                   GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
-	dsa_pointer layout_dp() const { return layout_dp_; }
-	dsa_pointer partition_keys_dp() const { return partition_keys_dp_; }
-	uint16_t    n_partition_keys() const { return n_partition_keys_; }
-	dsa_pointer order_keys_dp() const { return order_keys_dp_; }
-	uint16_t    n_order_keys() const { return n_order_keys_; }
-	dsa_pointer window_funcs_dp() const { return window_funcs_dp_; }
-	uint16_t    n_window_funcs() const { return n_window_funcs_; }
-	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	uint64_t    rank_limit() const { return rank_limit_; }
-	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
+	const TupleDataLayout *layout() const { return layout_; }
+	dsa_pointer            layout_dp() const { return layout_dp_; }
+	const uint16_t        *partition_keys() const { return partition_keys_; }
+	uint16_t               n_partition_keys() const { return n_partition_keys_; }
+	const SortKeyDesc     *order_keys() const { return order_keys_; }
+	uint16_t               n_order_keys() const { return n_order_keys_; }
+	const WindowFuncDesc  *window_funcs() const { return window_funcs_; }
+	uint16_t               n_window_funcs() const { return n_window_funcs_; }
+	dsa_pointer            shared_payload_dp() const { return shared_payload_dp_; }
+	uint64_t               rank_limit() const { return rank_limit_; }
 
 private:
-	dsa_pointer   layout_dp_;
-	dsa_pointer   partition_keys_dp_;
-	uint16_t      n_partition_keys_;
-	dsa_pointer   order_keys_dp_;
-	uint16_t      n_order_keys_;
-	dsa_pointer   window_funcs_dp_;
-	uint16_t      n_window_funcs_;
-	dsa_pointer   shared_payload_dp_;
-	OpDescriptor *desc_;
-	uint64_t      rank_limit_ = 0;
-	PgVector<OpDescriptor *> desc_list_;
-	PgVector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
+	const TupleDataLayout *layout_ = nullptr;
+	dsa_pointer            layout_dp_;
+	const uint16_t        *partition_keys_ = nullptr;
+	uint16_t               n_partition_keys_;
+	const SortKeyDesc     *order_keys_ = nullptr;
+	uint16_t               n_order_keys_;
+	const WindowFuncDesc  *window_funcs_ = nullptr;
+	uint16_t               n_window_funcs_;
+	dsa_pointer            shared_payload_dp_;
+	uint64_t               rank_limit_ = 0;
 };
 
 }  /* namespace pipeline */

@@ -7,17 +7,16 @@ namespace pipeline {
 
 class PerfectHashAggGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area                *dsa = nullptr;
-	OpDescriptor            *desc = nullptr;
-	dsa_pointer              layout_dp = InvalidDsaPointer;
-	const TupleDataLayout   *layout = nullptr;
-	dsa_pointer              shared_payload_dp = InvalidDsaPointer;
+	dsa_area                    *dsa = nullptr;
+	dsa_pointer                  layout_dp = InvalidDsaPointer;
+	const TupleDataLayout       *layout = nullptr;
+	dsa_pointer                  shared_payload_dp = InvalidDsaPointer;
 	PerfectHashAggSharedPayload *payload = nullptr;
-	TupleDataCollection     *global_tdc = nullptr;
-	uint32_t                *global_index = nullptr;
-	uint32_t                 max_groups = 256;
-	uint32_t                 local_state_slot_count = 0;
-	bool                     finalized = false;
+	TupleDataCollection         *global_tdc = nullptr;
+	uint32_t                    *global_index = nullptr;
+	uint32_t                     max_groups = 256;
+	uint32_t                     local_state_slot_count = 0;
+	bool                         finalized = false;
 };
 
 class PerfectHashAggGlobalSourceState final : public GlobalSourceState {
@@ -52,27 +51,25 @@ public:
 	bool current_input_drained = false;
 };
 
-class PhysicalPerfectHashAggregate final : public PhysicalHashAggregate {
+class PhysicalPerfectHashAggregate final : public PhysicalOperator {
 public:
-	PhysicalPerfectHashAggregate(dsa_pointer layout_dp,
-	                            PgVector<uint16_t> group_keys,
-	                            PgVector<AggFuncDesc> agg_funcs,
+	PhysicalPerfectHashAggregate(const TupleDataLayout *layout,
+	                            dsa_pointer layout_dp,
 	                            dsa_pointer shared_payload_dp,
 	                            uint32_t max_groups = 256,
-	                            uint32_t perfect_hash_capacity = 0,
-	                            OpDescriptor *desc = nullptr)
-		: PhysicalHashAggregate(layout_dp,
-			std::move(group_keys),
-			std::move(agg_funcs),
-			shared_payload_dp,
-			max_groups,
-			perfect_hash_capacity,
-			desc)
-	{
-		type_ = PhysicalOperatorType::PERFECT_HASH_AGGREGATE;
-	}
+	                            uint32_t perfect_hash_capacity = 0)
+		: PhysicalOperator(PhysicalOperatorType::PERFECT_HASH_AGGREGATE)
+		, layout_(layout)
+		, layout_dp_(layout_dp)
+		, shared_payload_dp_(shared_payload_dp)
+		, max_groups_(max_groups)
+		, perfect_hash_capacity_(perfect_hash_capacity)
+	{}
 
+	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return false; }
+	bool IsSink() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return true; }
 
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;
 
@@ -89,6 +86,25 @@ public:
 
 	std::unique_ptr<OperatorState>     GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType                 Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+
+	const TupleDataLayout             *layout() const { return layout_; }
+	dsa_pointer                        layout_dp() const { return layout_dp_; }
+	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
+	uint32_t                           max_groups() const { return max_groups_; }
+	uint32_t                           perfect_hash_capacity() const { return perfect_hash_capacity_; }
+
+private:
+	dsa_pointer ResolveSharedPayloadDp() const {
+		return DsaPointerIsValid(shared_payload_dp_)
+			? shared_payload_dp_
+			: LoadSharedPayloadFromDescriptor(this);
+	}
+
+	const TupleDataLayout *layout_ = nullptr;
+	dsa_pointer            layout_dp_;
+	dsa_pointer            shared_payload_dp_;
+	uint32_t               max_groups_;
+	uint32_t               perfect_hash_capacity_;
 };
 
 }  /* namespace pipeline */

@@ -527,10 +527,11 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 				*failure_reason = "deform targets must be sorted by attribute number";
 			return false;
 		}
-		if (target.att_index < 0 || target.att_index >= desc->natts || target.dst_col >= kMaxDeformTargets)
+		if (target.att_index < 0 || target.att_index >= desc->natts ||
+			target.dst_col >= yaap::core::kDataChunkMaxSlots)
 		{
 			if (failure_reason != nullptr)
-				*failure_reason = "deform target exceeds fixed column limit";
+				*failure_reason = "deform target exceeds DataChunk slot limit";
 			return false;
 		}
 		if (att->attisdropped)

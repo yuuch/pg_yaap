@@ -89,20 +89,23 @@ void
 ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 {
 	ClearResolvedBindings();
-	resolved_funcs.resize(func_bindings.size(), ResolvedFuncTarget{});
+	const auto fb = FuncBindingsView();
+	const auto cb = ConstBytesView();
+	const auto hb = HostFuncBlobView();
+	resolved_funcs.resize(fb.size(), ResolvedFuncTarget{});
 	const FunctionRegistry &reg = FunctionRegistry::Instance();
 
-	for (size_t i = 0; i < func_bindings.size(); ++i)
+	for (size_t i = 0; i < fb.size(); ++i)
 	{
-		const SerializedFunctionBinding &b = func_bindings[i];
+		const SerializedFunctionBinding &b = fb[i];
 		if (b.provider == FunctionProviderKind::NATIVE)
 		{
 			std::string_view canonical_name;
 			if (b.canonical_name_len > 0 &&
-				static_cast<size_t>(b.canonical_name_offset) + b.canonical_name_len <= const_bytes.size())
+				static_cast<size_t>(b.canonical_name_offset) + b.canonical_name_len <= cb.size())
 			{
 				canonical_name = std::string_view(
-					const_bytes.data() + b.canonical_name_offset, b.canonical_name_len);
+					cb.data() + b.canonical_name_offset, b.canonical_name_len);
 			}
 			const NativeKernelMeta *meta = (b.kernel_hash != 0 && !canonical_name.empty())
 				? reg.ResolveByHash(b.kernel_hash, canonical_name)
@@ -129,16 +132,16 @@ ExprProgram::ResolveBindings(const HostRuntimeBridge *bridge, void *bind_mcxt)
 									"host scalar function encountered without registered HostRuntimeBridge");
 			FunctionSignature sig;
 			if (b.sig_name_len > 0 &&
-				static_cast<size_t>(b.sig_name_offset) + b.sig_name_len <= const_bytes.size())
+				static_cast<size_t>(b.sig_name_offset) + b.sig_name_len <= cb.size())
 			{
-				sig.name.assign(const_bytes.data() + b.sig_name_offset, b.sig_name_len);
+				sig.name.assign(cb.data() + b.sig_name_offset, b.sig_name_len);
 			}
 			sig.return_type = b.sig_return_type;
 			sig.arg_types.assign(b.sig_arg_types, b.sig_arg_types + b.sig_n_args);
 			const uint8_t *payload_ptr =
 				(b.host_payload_len > 0 &&
-				 static_cast<size_t>(b.host_payload_offset) + b.host_payload_len <= host_func_blob.size())
-					? (host_func_blob.data() + b.host_payload_offset)
+				 static_cast<size_t>(b.host_payload_offset) + b.host_payload_len <= hb.size())
+					? (hb.data() + b.host_payload_offset)
 					: nullptr;
 			auto host_fn = bridge->RebindScalarFunction(
 				payload_ptr, b.host_payload_len, sig, b.properties, bind_mcxt);
@@ -825,7 +828,9 @@ ExprExecutor::Select(EvalCtx &ctx,
 		return 0;
 	if (batch.physical_count > kMaxChunkRows)
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "EvalBatch physical_count exceeds kMaxChunkRows");
-	if (program.exprs.empty())
+	const auto exprs = program.ExprsView();
+	const auto steps = program.StepsView();
+	if (exprs.empty())
 		return CopyActiveRowsToSel(ctx, batch, out_sel);
 
 	ctx.decimal_special_seen = decimal_special::Seen();
@@ -836,11 +841,11 @@ ExprExecutor::Select(EvalCtx &ctx,
 	uint16_t *cur_sel = nullptr;
 	uint16_t cur_count = initial_count;
 
-	const size_t n_exprs = program.exprs.size();
+	const size_t n_exprs = exprs.size();
 	for (size_t i = 0; i < n_exprs; ++i)
 	{
-		const BoundExprDesc &expr = program.exprs[i];
-		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > program.steps.size())
+		const BoundExprDesc &expr = exprs[i];
+		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
 			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 
 		const bool is_last = (i + 1 == n_exprs);
@@ -854,7 +859,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 		if (expr.n_steps > 0)
 		{
 			const SerializedExprStep &last_step =
-				program.steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1];
+				steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1];
 			if (last_step.kind == StepKind::CALL_SCALAR)
 			{
 				if (last_step.func_binding_idx >= program.resolved_funcs.size())
@@ -889,7 +894,7 @@ ExprExecutor::Select(EvalCtx &ctx,
 		}
 
 		const StepOperand *last_out_op = (expr.n_steps > 0)
-			? &program.steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1].out
+			? &steps[static_cast<size_t>(expr.first_step_idx) + expr.n_steps - 1].out
 			: nullptr;
 		const uint16_t bool_slot = (last_out_op != nullptr)
 			? last_out_op->slot
@@ -937,9 +942,11 @@ ExprExecutor::Execute(EvalCtx &ctx, EvalBatch &batch, const ExprProgram &program
 	if (batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
 		return;
 
-	for (const BoundExprDesc &expr : program.exprs)
+	const auto exprs = program.ExprsView();
+	const auto steps = program.StepsView();
+	for (const BoundExprDesc &expr : exprs)
 	{
-		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > program.steps.size())
+		if (static_cast<size_t>(expr.first_step_idx) + expr.n_steps > steps.size())
 			throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
 		if (expr.n_steps == 0)
 			continue;
@@ -957,6 +964,11 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	if (n_steps == 0 || batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
 		return;
 
+	const auto steps = program.StepsView();
+	const auto const_bytes = program.ConstBytesView();
+	if (static_cast<size_t>(first_step) + n_steps > steps.size())
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
+
 	ctx.decimal_special_seen = decimal_special::Seen();
 	SelectionCtxGuard sel_guard(ctx);
 	EvalBatchArena &arena = *batch.arena;
@@ -971,11 +983,10 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	auto active_frame = [&]() -> MaskFrame * {
 		return pool->Top(base_mask_depth);
 	};
-	constexpr uint16_t kCoreScratchSlotBase = kExprScratchSlotBase;
 	auto can_emit_const_slot = [&](uint16_t slot) noexcept -> bool {
 		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			return true;
-		if (slot < kCoreScratchSlotBase)
+		if (!IsExprScratchSlot(slot))
 			return false;
 		for (size_t fi = base_mask_depth; fi < pool->depth; ++fi)
 		{
@@ -994,7 +1005,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	{
 		for (uint16_t idx = first_step; idx < end_step; ++idx)
 		{
-			const SerializedExprStep &step = program.steps[idx];
+			const SerializedExprStep &step = steps[idx];
 			if (step.out.type.id != LogicalTypeId::DECIMAL)
 				continue;
 			bool in_place = false;
@@ -1007,7 +1018,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 	for (uint16_t idx = first_step; idx < end_step; ++idx)
 	{
-		const SerializedExprStep &step = program.steps[idx];
+		const SerializedExprStep &step = steps[idx];
 		switch (step.kind)
 		{
 			case StepKind::CONST_UINT8:
@@ -1089,10 +1100,10 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 
 			case StepKind::CONST_INT128:
 			{
-				if (static_cast<size_t>(step.const_offset) + sizeof(NumericWideInt) > program.const_bytes.size())
+				if (static_cast<size_t>(step.const_offset) + sizeof(NumericWideInt) > const_bytes.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_INT128 offset out of bounds");
 				NumericWideInt w{};
-				std::memcpy(&w, program.const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
+				std::memcpy(&w, const_bytes.data() + step.const_offset, sizeof(NumericWideInt));
 				const bool is_decimal = (step.out.type.id == LogicalTypeId::DECIMAL);
 				if (is_decimal && IsDecimalSpecial(w))
 					decimal_special::Note();
@@ -1145,9 +1156,9 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			case StepKind::CONST_BYTES:
 			{
 				if (step.const_len > 0 &&
-					static_cast<size_t>(step.const_offset) + step.const_len > program.const_bytes.size())
+					static_cast<size_t>(step.const_offset) + step.const_len > const_bytes.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "CONST_BYTES offset out of bounds");
-				const char *ptr = step.const_len > 0 ? (program.const_bytes.data() + step.const_offset) : "";
+				const char *ptr = step.const_len > 0 ? (const_bytes.data() + step.const_offset) : "";
 				if (can_emit_const_slot(step.out.slot))
 				{
 					arena.SetStringConstant(step.out.slot, ptr, step.const_len, false);
@@ -1176,6 +1187,174 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 				}
 				break;
+
+			case StepKind::LOAD_RUNTIME_PARAM:
+			{
+				if (ctx.runtime_params.entries == nullptr ||
+					step.imm_u64 >= ctx.runtime_params.count)
+					throw CoreEvalError(CoreErrorCode::INTERNAL,
+										"LOAD_RUNTIME_PARAM slot out of bounds");
+				const RuntimeParamEntry &ent = ctx.runtime_params.entries[step.imm_u64];
+				if (ent.is_null != 0)
+				{
+					if (can_emit_const_slot(step.out.slot))
+					{
+						EmitNullConstant(arena, step.out);
+					}
+					else
+					{
+						arena.ClearConstant(step.out.slot);
+						if (!arena.Col(step.out.slot).is_active())
+							arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+						EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
+						batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
+					}
+					break;
+				}
+				const PhysicalType out_bank = step.out.BankType();
+				const bool is_decimal = (step.out.type.id == LogicalTypeId::DECIMAL);
+				switch (out_bank)
+				{
+					case PhysicalType::INT8:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetUInt8Constant(step.out.slot, ent.val.u8, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<uint8_t, &EvalBatchArena::EnsureUInt8Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.u8,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT16:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt16Constant(step.out.slot, ent.val.i16, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int16_t, &EvalBatchArena::EnsureInt16Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.i16,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt32Constant(step.out.slot, ent.val.i32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int32_t, &EvalBatchArena::EnsureInt32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.i32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::UINT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetUInt32Constant(step.out.slot, ent.val.u32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<uint32_t, &EvalBatchArena::EnsureUInt32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.u32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::INT64:
+					{
+						const int64_t c = ent.val.i64;
+						const bool sp = is_decimal && (ent.is_decimal_special != 0 || IsDecimalSpecial(c));
+						if (sp)
+							decimal_special::Note();
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt64Constant(step.out.slot, c, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<int64_t, &EvalBatchArena::EnsureInt64Slot>(
+								arena, batch, ctx, step.out.slot, c,
+								arena.EnsureValiditySlot(step.out.slot));
+							if (is_decimal)
+								arena.SetDecimalMayHaveSpecial(step.out.slot, sp);
+						}
+						if (sp)
+							ctx.decimal_special_seen = true;
+						break;
+					}
+					case PhysicalType::INT128:
+					{
+						const NumericWideInt w = ent.val.i128;
+						const bool sp = is_decimal && (ent.is_decimal_special != 0 || IsDecimalSpecial(w));
+						if (sp)
+							decimal_special::Note();
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetInt128Constant(step.out.slot, w, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<NumericWideInt, &EvalBatchArena::EnsureInt128Slot>(
+								arena, batch, ctx, step.out.slot, w,
+								arena.EnsureValiditySlot(step.out.slot));
+							if (is_decimal)
+								arena.SetDecimalMayHaveSpecial(step.out.slot, sp);
+						}
+						if (sp)
+							ctx.decimal_special_seen = true;
+						break;
+					}
+					case PhysicalType::FLOAT32:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetFloat32Constant(step.out.slot, ent.val.f32, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<float, &EvalBatchArena::EnsureFloat32Slot>(
+								arena, batch, ctx, step.out.slot, ent.val.f32,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::FLOAT64:
+						if (can_emit_const_slot(step.out.slot))
+							arena.SetDoubleConstant(step.out.slot, ent.val.f64, false);
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							FillConstantScalarRows<double, &EvalBatchArena::EnsureDoubleSlot>(
+								arena, batch, ctx, step.out.slot, ent.val.f64,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					case PhysicalType::STRING:
+					{
+						if (ent.str_len > 0 &&
+							(ctx.runtime_params.str_blob == nullptr ||
+							 static_cast<size_t>(ent.str_offset) + ent.str_len >
+								 ctx.runtime_params.str_blob_len))
+							throw CoreEvalError(CoreErrorCode::INTERNAL,
+												"LOAD_RUNTIME_PARAM string slice out of bounds");
+						const char *ptr = ent.str_len > 0
+							? (ctx.runtime_params.str_blob + ent.str_offset)
+							: "";
+						if (can_emit_const_slot(step.out.slot))
+						{
+							arena.SetStringConstant(step.out.slot, ptr, ent.str_len, false);
+						}
+						else
+						{
+							arena.ClearConstant(step.out.slot);
+							const EvalStringRef ref =
+								arena.StoreColumnStringBytes(step.out.slot, ptr, ent.str_len);
+							FillConstantScalarRows<EvalStringRef, &EvalBatchArena::EnsureStringSlot>(
+								arena, batch, ctx, step.out.slot, ref,
+								arena.EnsureValiditySlot(step.out.slot));
+						}
+						break;
+					}
+					default:
+						throw CoreEvalError(CoreErrorCode::INTERNAL,
+											"LOAD_RUNTIME_PARAM unsupported bank type");
+				}
+				break;
+			}
 
 			case StepKind::COPY_SLOT:
 				if (step.n_args >= 1)

@@ -603,42 +603,50 @@ PgEdgeCodec::WindowKeyInRangeInterval(Oid key_type_oid,
 	switch (key_type_oid)
 	{
 		case DATEOID:
-			return DatumGetBool(DirectFunctionCall5(
-				in_range_date_interval,
-				DateADTGetDatum(static_cast<DateADT>(val)),
-				DateADTGetDatum(static_cast<DateADT>(base)),
-				iv_datum,
-				sub_datum,
-				less_datum));
+			return InvokePgKernelCall([&]() {
+				return DatumGetBool(DirectFunctionCall5(
+					in_range_date_interval,
+					DateADTGetDatum(static_cast<DateADT>(val)),
+					DateADTGetDatum(static_cast<DateADT>(base)),
+					iv_datum,
+					sub_datum,
+					less_datum));
+			});
 		case TIMESTAMPOID:
-			return DatumGetBool(DirectFunctionCall5(
-				in_range_timestamp_interval,
-				TimestampGetDatum(val),
-				TimestampGetDatum(base),
-				iv_datum,
-				sub_datum,
-				less_datum));
+			return InvokePgKernelCall([&]() {
+				return DatumGetBool(DirectFunctionCall5(
+					in_range_timestamp_interval,
+					TimestampGetDatum(val),
+					TimestampGetDatum(base),
+					iv_datum,
+					sub_datum,
+					less_datum));
+			});
 		case TIMESTAMPTZOID:
-			return DatumGetBool(DirectFunctionCall5(
-				in_range_timestamptz_interval,
-				TimestampTzGetDatum(val),
-				TimestampTzGetDatum(base),
-				iv_datum,
-				sub_datum,
-				less_datum));
+			return InvokePgKernelCall([&]() {
+				return DatumGetBool(DirectFunctionCall5(
+					in_range_timestamptz_interval,
+					TimestampTzGetDatum(val),
+					TimestampTzGetDatum(base),
+					iv_datum,
+					sub_datum,
+					less_datum));
+			});
 		case TIMEOID:
-			return DatumGetBool(DirectFunctionCall5(
-				in_range_time_interval,
-				TimeADTGetDatum(val),
-				TimeADTGetDatum(base),
-				iv_datum,
-				sub_datum,
-				less_datum));
+			return InvokePgKernelCall([&]() {
+				return DatumGetBool(DirectFunctionCall5(
+					in_range_time_interval,
+					TimeADTGetDatum(val),
+					TimeADTGetDatum(base),
+					iv_datum,
+					sub_datum,
+					less_datum));
+			});
 		default:
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("pg_yaap: unsupported interval RANGE window key type OID %u", key_type_oid)));
-			return false;
+			throw CoreEvalError(
+				CoreErrorCode::INTERNAL,
+				"pg_yaap: unsupported interval RANGE window key type OID " + std::to_string(key_type_oid),
+				ERRCODE_FEATURE_NOT_SUPPORTED);
 	}
 }
 
@@ -1231,20 +1239,59 @@ PgEdgeCodec::EncodeWideDecimalDatum(NumericWideInt val, int scale)
 	return NumericGetDatum(WideIntToNumeric(val, scale));
 }
 
+namespace {
+
+class ScopedTempMemoryContext {
+public:
+	explicit ScopedTempMemoryContext(const char *name)
+	{
+		tmp_mcxt_ = InvokePgKernelCall([name]() {
+			return AllocSetContextCreateInternal(CurrentMemoryContext, name, ALLOCSET_SMALL_SIZES);
+		});
+		old_mcxt_ = MemoryContextSwitchTo(tmp_mcxt_);
+	}
+
+	~ScopedTempMemoryContext() noexcept
+	{
+		if (tmp_mcxt_ != nullptr)
+		{
+			MemoryContextSwitchTo(old_mcxt_);
+			MemoryContextDelete(tmp_mcxt_);
+		}
+	}
+
+	ScopedTempMemoryContext(const ScopedTempMemoryContext &) = delete;
+	ScopedTempMemoryContext &operator=(const ScopedTempMemoryContext &) = delete;
+
+private:
+	MemoryContext tmp_mcxt_ = nullptr;
+	MemoryContext old_mcxt_ = nullptr;
+};
+
+}  // namespace
+
 Datum
 PgEdgeCodec::EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval)
 {
 	if (is_interval)
 	{
 		if (len != 16 || ptr == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: expected 16-byte interval payload, got %u", len)));
-		char *buf = static_cast<char *>(palloc0(sizeof(Interval)));
+			throw CoreEvalError(
+				CoreErrorCode::INTERNAL,
+				"pg_yaap: expected 16-byte interval payload, got " + std::to_string(len));
+		char *buf = InvokePgKernelCall([]() {
+			return static_cast<char *>(palloc0(sizeof(Interval)));
+		});
 		std::memcpy(buf, ptr, 16);
 		return PointerGetDatum(buf);
 	}
 	if (len < 12 || ptr == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: expected >=12-byte timetz payload, got %u", len)));
-	char *buf = static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
+		throw CoreEvalError(
+			CoreErrorCode::INTERNAL,
+			"pg_yaap: expected >=12-byte timetz payload, got " + std::to_string(len));
+	char *buf = InvokePgKernelCall([]() {
+		return static_cast<char *>(palloc0(std::max<size_t>(sizeof(TimeTzADT), 12)));
+	});
 	std::memcpy(buf, ptr, 12);
 	return PointerGetDatum(buf);
 }
@@ -1265,11 +1312,8 @@ PgEdgeCodec::LerpIntervalBytes(const char lo[16], const char hi[16], double prop
 	std::memcpy(&lo_iv, lo, 16);
 	std::memcpy(&hi_iv, hi, 16);
 
-	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
-		CurrentMemoryContext, "yaap_iv_lerp", ALLOCSET_SMALL_SIZES);
-	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(tmp_mcxt);
-	PG_TRY();
-	{
+	ScopedTempMemoryContext tmp_ctx("yaap_iv_lerp");
+	InvokePgKernelCall([&]() {
 		const Datum diff_result = DirectFunctionCall2(interval_mi,
 													  IntervalPGetDatum(&hi_iv),
 													  IntervalPGetDatum(&lo_iv));
@@ -1281,13 +1325,7 @@ PgEdgeCodec::LerpIntervalBytes(const char lo[16], const char hi[16], double prop
 													 IntervalPGetDatum(&lo_iv));
 		const Interval *res = DatumGetIntervalP(sum_result);
 		std::memcpy(out, res, 16);
-	}
-	PG_FINALLY();
-	{
-		MemoryContextSwitchTo(old_mcxt);
-		MemoryContextDelete(tmp_mcxt);
-	}
-	PG_END_TRY();
+	});
 }
 
 bool
@@ -1308,7 +1346,9 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 	int16 typlen = 0;
 	bool typbyval = false;
 	char typalign = 0;
-	get_typlenbyvalalign(elem_oid, &typlen, &typbyval, &typalign);
+	InvokePgKernelCall([&]() {
+		get_typlenbyvalalign(elem_oid, &typlen, &typbyval, &typalign);
+	});
 
 	PgColumnCodecSpec spec{};
 	spec.pg_type_oid = elem_oid;
@@ -1323,14 +1363,15 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 	const PhysicalType bank_phys = CanonicalBankType(elem_phys);
 	const bool is_decimal_flag = ((elem_flags & (1u << 2)) != 0) || (elem_oid == NUMERICOID);
 
-	MemoryContext volatile tmp_mcxt = AllocSetContextCreate(
-		CurrentMemoryContext, "yaap_arr_agg", ALLOCSET_SMALL_SIZES);
-	MemoryContext volatile old_mcxt = MemoryContextSwitchTo(tmp_mcxt);
-	volatile bool ok = true;
-
-	PG_TRY();
-	{
+	ScopedTempMemoryContext tmp_ctx("yaap_arr_agg");
+	struct PackedSlice {
+		const char *ptr;
+		size_t len;
+		bool ok;
+	};
+	const PackedSlice slice = InvokePgKernelCall([&]() -> PackedSlice {
 		ArrayType *arr = nullptr;
+		bool ok = true;
 		if (n_elems == 0)
 		{
 			arr = construct_empty_array(elem_oid);
@@ -1438,26 +1479,16 @@ PgEdgeCodec::BuildArray1DBytes(Oid elem_oid,
 		if (ok && arr != nullptr)
 		{
 			struct varlena *packed = PG_DETOAST_DATUM_PACKED(PointerGetDatum(arr));
-			const char *body = VARDATA_ANY(packed);
-			const size_t body_len = static_cast<size_t>(VARSIZE_ANY_EXHDR(packed));
-			out_varlena_body.assign(body, body + body_len);
+			return PackedSlice{VARDATA_ANY(packed), static_cast<size_t>(VARSIZE_ANY_EXHDR(packed)), true};
 		}
-		else
-		{
-			out_varlena_body.clear();
-		}
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(old_mcxt);
-		MemoryContextDelete(tmp_mcxt);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+		return PackedSlice{nullptr, 0, ok};
+	});
 
-	MemoryContextSwitchTo(old_mcxt);
-	MemoryContextDelete(tmp_mcxt);
-	return ok;
+	if (slice.ok && slice.ptr != nullptr)
+		out_varlena_body.assign(slice.ptr, slice.ptr + slice.len);
+	else
+		out_varlena_body.clear();
+	return slice.ok;
 }
 
 Datum
@@ -1488,67 +1519,74 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 								   uint32_t len)
 {
 	if (ptr == nullptr && len > 0)
-		ereport(ERROR, (errmsg("pg_yaap: string output missing arena backing")));
+		throw CoreEvalError(CoreErrorCode::INTERNAL, "pg_yaap: string output missing arena backing");
 	const char *safe_ptr = (ptr != nullptr) ? ptr : "";
 
 	switch (spec.kind)
 	{
 		case PgCodecKind::kText:
-			return PointerGetDatum(cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
+			return InvokePgKernelCall([&]() {
+				return PointerGetDatum(cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
+			});
 		case PgCodecKind::kVarchar:
-		{
-			VarChar *vc = reinterpret_cast<VarChar *>(
-				cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
-			return PointerGetDatum(vc);
-		}
+			return InvokePgKernelCall([&]() {
+				VarChar *vc = reinterpret_cast<VarChar *>(
+					cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
+				return PointerGetDatum(vc);
+			});
 		case PgCodecKind::kBpchar:
-		{
-			char *cstr = pnstrdup(safe_ptr, len);
-			return DirectFunctionCall3(bpcharin,
-									   CStringGetDatum(cstr),
-									   ObjectIdGetDatum(InvalidOid),
-									   Int32GetDatum(spec.pg_typmod));
-		}
+			return InvokePgKernelCall([&]() {
+				char *cstr = pnstrdup(safe_ptr, len);
+				Datum res = DirectFunctionCall3(bpcharin,
+												CStringGetDatum(cstr),
+												ObjectIdGetDatum(InvalidOid),
+												Int32GetDatum(spec.pg_typmod));
+				pfree(cstr);
+				return res;
+			});
 		case PgCodecKind::kName:
-		{
-			Name name_out = static_cast<Name>(palloc0(NAMEDATALEN));
-			const uint32_t copy_n = std::min<uint32_t>(len, NAMEDATALEN - 1);
-			if (copy_n > 0)
-				std::memcpy(NameStr(*name_out), safe_ptr, copy_n);
-			return NameGetDatum(name_out);
-		}
+			return InvokePgKernelCall([&]() {
+				Name name_out = static_cast<Name>(palloc0(NAMEDATALEN));
+				const uint32_t copy_n = std::min<uint32_t>(len, NAMEDATALEN - 1);
+				if (copy_n > 0)
+					std::memcpy(NameStr(*name_out), safe_ptr, copy_n);
+				return NameGetDatum(name_out);
+			});
 		case PgCodecKind::kUuid:
 		{
 			if (len != UUID_LEN)
-				ereport(ERROR, (errmsg("pg_yaap: expected 16-byte uuid payload, got %u", len)));
-			pg_uuid_t *u = static_cast<pg_uuid_t *>(palloc(sizeof(pg_uuid_t)));
-			std::memcpy(u->data, safe_ptr, UUID_LEN);
-			return UUIDPGetDatum(u);
+				throw CoreEvalError(
+					CoreErrorCode::INTERNAL,
+					"pg_yaap: expected 16-byte uuid payload, got " + std::to_string(len));
+			return InvokePgKernelCall([&]() {
+				pg_uuid_t *u = static_cast<pg_uuid_t *>(palloc(sizeof(pg_uuid_t)));
+				std::memcpy(u->data, safe_ptr, UUID_LEN);
+				return UUIDPGetDatum(u);
+			});
 		}
 		case PgCodecKind::kBytea:
 		case PgCodecKind::kVarlenaPassThrough:
-		{
-			bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + len));
-			SET_VARSIZE(res, VARHDRSZ + len);
-			if (len > 0)
-				std::memcpy(VARDATA(res), safe_ptr, len);
-			return PointerGetDatum(res);
-		}
+			return InvokePgKernelCall([&]() {
+				bytea *res = static_cast<bytea *>(palloc(VARHDRSZ + len));
+				SET_VARSIZE(res, VARHDRSZ + len);
+				if (len > 0)
+					std::memcpy(VARDATA(res), safe_ptr, len);
+				return PointerGetDatum(res);
+			});
 		case PgCodecKind::kFixedPassThrough:
-		{
-			const uint32_t out_n = (spec.fixed_len > 0) ? spec.fixed_len : len;
-			char *buf = static_cast<char *>(palloc0(std::max<uint32_t>(out_n, 1)));
-			const uint32_t copy_n = std::min<uint32_t>(len, out_n);
-			if (copy_n > 0)
-				std::memcpy(buf, safe_ptr, copy_n);
-			return PointerGetDatum(buf);
-		}
+			return InvokePgKernelCall([&]() {
+				const uint32_t out_n = (spec.fixed_len > 0) ? spec.fixed_len : len;
+				char *buf = static_cast<char *>(palloc0(std::max<uint32_t>(out_n, 1)));
+				const uint32_t copy_n = std::min<uint32_t>(len, out_n);
+				if (copy_n > 0)
+					std::memcpy(buf, safe_ptr, copy_n);
+				return PointerGetDatum(buf);
+			});
 		default:
-			ereport(ERROR,
-					(errmsg("pg_yaap: unsupported string codec %u for PG oid %u",
-							static_cast<unsigned>(spec.kind),
-							spec.pg_type_oid)));
-			return (Datum) 0;
+			throw CoreEvalError(
+				CoreErrorCode::INTERNAL,
+				"pg_yaap: unsupported string codec " + std::to_string(static_cast<unsigned>(spec.kind)) +
+				" for PG oid " + std::to_string(spec.pg_type_oid));
 	}
 }
 
@@ -2053,15 +2091,13 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 	{
 		Oid out_fn = InvalidOid;
 		bool is_varlena = false;
-		getTypeOutputInfo(canonical_oid, &out_fn, &is_varlena);
+		InvokePgKernelCall([&]() { getTypeOutputInfo(canonical_oid, &out_fn, &is_varlena); });
 		if (OidIsValid(out_fn))
 		{
-			char *printed = OidOutputFunctionCall(out_fn, value);
+			char *printed = InvokePgKernelCall([&]() { return OidOutputFunctionCall(out_fn, value); });
+			ScopedPallocPtr<char> printed_guard(printed);
 			if (printed != nullptr)
-			{
 				text_val.assign(printed);
-				pfree(printed);
-			}
 		}
 	}
 
@@ -2110,13 +2146,11 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 			if (raw_vl == nullptr)
 				return fail("Unsupported query shape: null NUMERIC constant");
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(value) : raw_vl;
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); })
+				: raw_vl;
 			Datum unpacked_datum = PointerGetDatum(packed_vl);
-			struct PackedCleanup {
-				struct varlena *raw;
-				struct varlena *packed;
-				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
-			} cleanup{raw_vl, packed_vl};
+			ScopedPallocPtr<struct varlena> cleanup(packed_vl, raw_vl);
 
 			if (PgNumericIsSpecial(packed_vl))
 			{
@@ -2171,10 +2205,10 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		case LogicalTypeId::VARBINARY:
 		{
 			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-			struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+			struct varlena *packed = InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); });
+			ScopedPallocPtr<struct varlena> packed_guard(packed, raw);
 			std::string bytes(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed));
-			if (packed != raw)
-				pfree(packed);
+			packed_guard.Reset();
 			if (fixed_target_type != nullptr && lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
 			{
 				if (bytes.size() > 1)
@@ -2227,10 +2261,9 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 			else if (codec.kind == PgCodecKind::kVarlenaPassThrough)
 			{
 				struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
-				struct varlena *packed = PG_DETOAST_DATUM_PACKED(value);
+				struct varlena *packed = InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); });
+				ScopedPallocPtr<struct varlena> packed_guard(packed, raw);
 				out_val.SetRawBytes(std::string(VARDATA_ANY(packed), VARSIZE_ANY_EXHDR(packed)));
-				if (packed != raw)
-					pfree(packed);
 			}
 			else if (codec.kind == PgCodecKind::kCString)
 			{

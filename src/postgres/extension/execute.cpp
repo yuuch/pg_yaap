@@ -20,13 +20,15 @@ extern "C" {
 #include "execute.h"
 
 #include "optimizer_registry.hpp"
+#include "plan/compiled_plan_arena.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "runtime/physical_operator.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "common/query_state.hpp"
 #include "runtime/runtime_dsm.hpp"
-#include "runtime/yaap_recursive_executor.hpp"
-#include "translator/yaap_pipeline_init.hpp"
+#include "compiler/yaap_recursive_executor.hpp"
+#include <chrono>
+
+#include "compiler/pipeline_compiler.hpp"
 
 #include "postgres/compat/pg_yaap_guc.h"
 
@@ -52,6 +54,19 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		state->parallel_plan = nullptr;
 		state->plan_mode = PG_YAAP_PLAN_NONE;
 		state->requires_leader_only = false;
+		state->plan_logical_opt_ns = 0;
+		state->plan_physical_plan_ns = 0;
+		state->plan_physical_compile_ns = 0;
+		state->exec_runtime_bind_ns = 0;
+
+		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
+			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
+		if (optimizer_bundle == nullptr)
+		{
+			MemoryContextSwitchTo(old_context);
+			ereport(ERROR,
+					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
+		}
 
 		{
 			const char *dsm_err = nullptr;
@@ -64,12 +79,12 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			}
 		}
 
-		std::unique_ptr<pg_yaap::pipeline::PhysicalOperator> root;
-		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
-			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
-		if (optimizer_bundle != nullptr)
+		yaap::core::FrozenCompiledPlan compiled_plan;
 		{
 			state->requires_leader_only = optimizer_bundle->requires_leader_only;
+			state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
+			state->plan_physical_plan_ns = optimizer_bundle->timings.physical_plan_ns;
+			state->plan_physical_compile_ns = optimizer_bundle->timings.physical_compile_ns;
 			if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
 			{
 				if (pg_yaap_trace_hooks)
@@ -93,13 +108,16 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 				const char *desc_cstr = desc.c_str();
 				yaap::postgres::InvokePgKernelCall([&]() {
 					elog(LOG,
-						 "pg_yaap: lowering optimizer physical plan into executor pipeline optimizer_plan=%s",
+						 "pg_yaap: lowering optimizer physical plan into compiled pipeline plan optimizer_plan=%s",
 						 desc_cstr);
 				});
 			}
+			std::string compile_error;
+			const auto t_bind_start = std::chrono::steady_clock::now();
 			try
 			{
-				root = pg_yaap::BuildPipelineFromOptimizerPlan(queryDesc, state, *optimizer_bundle);
+				compiled_plan = pg_yaap::CompileOptimizerPlan(
+					queryDesc, state, *optimizer_bundle, &compile_error);
 			}
 			catch (...)
 			{
@@ -107,26 +125,34 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 				pg_yaap::pipeline::DestroyRuntimeDsm(state);
 				throw;
 			}
-			if (root == nullptr)
+			state->exec_runtime_bind_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now() - t_bind_start).count());
+			if (compiled_plan.empty())
 			{
+				const char *detail_cstr = compile_error.empty()
+					? "unknown lowering failure"
+					: MemoryContextStrdup(old_context, compile_error.c_str());
 				MemoryContextSwitchTo(old_context);
 				pg_yaap::pipeline::DestroyRuntimeDsm(state);
 				ereport(ERROR,
-						(errmsg("pg_yaap: optimizer physical plan could not be lowered; inspect optimizer-provided bindings and output dictionaries")));
+						(errmsg("pg_yaap: optimizer physical plan could not be lowered: %s",
+								detail_cstr)));
 			}
 		}
 
-		MemoryContextSwitchTo(old_context);
-
-		if (root == nullptr)
+		if (compiled_plan.empty())
 		{
+			MemoryContextSwitchTo(old_context);
 			pg_yaap::pipeline::DestroyRuntimeDsm(state);
 			ereport(ERROR,
 					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
 		}
 
+		auto *holder = new pg_yaap::QueryCompiledPlanHolder(std::move(compiled_plan));
+		MemoryContextSwitchTo(old_context);
 		state->plan_mode = PG_YAAP_PLAN_PIPELINE;
-		state->parallel_plan = static_cast<void *>(root.release());
+		state->parallel_plan = static_cast<void *>(holder);
 		return true;
 	});
 }
@@ -145,7 +171,7 @@ pg_yaap_delete_plan(PgYaapQueryState *state)
 		state->parallel_plan = nullptr;
 		if (mode == PG_YAAP_PLAN_PIPELINE)
 		{
-			auto *root = static_cast<pg_yaap::pipeline::PhysicalOperator *>(raw_plan);
+			auto *holder = static_cast<pg_yaap::QueryCompiledPlanHolder *>(raw_plan);
 
 			/*
 			 * Never call FlushErrorState() here: pg_yaap_delete_plan runs inside a
@@ -154,7 +180,7 @@ pg_yaap_delete_plan(PgYaapQueryState *state)
 			 */
 			try
 			{
-				delete root;
+				delete holder;
 			}
 			catch (...)
 			{

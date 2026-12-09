@@ -33,7 +33,6 @@ struct SeqScanSharedPayload;  /* canonical definition in pipeline_descriptor.hpp
 class SeqScanGlobalState final : public GlobalSourceState {
 public:
 	dsa_area             *dsa = nullptr;
-	OpDescriptor         *desc = nullptr;
 	SeqScanSharedPayload *shared = nullptr;
 	dsa_pointer           shared_payload_dp = InvalidDsaPointer;
 	uint32                max_threads = 1;
@@ -49,10 +48,7 @@ public:
 	bool            check_serializable = false;
 	bool            exhausted = false;
 	bool            diag_first_call_logged = false;
-	bool            descriptor_cache_ready = false;
 	bool            runtime_filters_ready = false;
-	SchemaDescriptor *out_schema_cache = nullptr;
-	FilterInputDesc *filter_inputs_cache = nullptr;
 	SeqScanReadStreamState read_stream_state{};
 	uint32_t        next_partition_idx = 0;
 	const int16_t  *attno_map = nullptr;
@@ -112,6 +108,11 @@ public:
 	JitDeformFunc                          filter_jit_func = nullptr;
 	JitDeformBatchFunc                     filter_jit_batch_func = nullptr;
 
+	std::vector<void *>                    proj_cols_data;
+	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
+	std::vector<void *>                    filter_cols_data;
+	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> filter_cols_validity;
+
 	/* Adaptive single-pass deform: when filter survival rate >= 60% after
 	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
 	 * one JIT deformer pass into `out`, run EvalExprProgramSelect once per
@@ -128,8 +129,9 @@ public:
 	DeformProgram                          single_pass_deform_program{};
 	std::unique_ptr<DataChunkDeformer>     single_pass_deformer;
 	ExprEvalScratchState                   single_pass_filter_eval{};
-	SinglePassExtraBinding                 single_pass_extra_bindings[FILTER_MAX_INPUTS]{};
-	uint16_t                               single_pass_extra_count = 0;
+	std::vector<SinglePassExtraBinding>    single_pass_extra_bindings;
+	std::vector<void *>                    single_pass_cols_data;
+	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> single_pass_cols_validity;
 	void                                  *single_pass_jit_context = nullptr;
 	JitDeformFunc                          single_pass_jit_func = nullptr;
 	JitDeformBatchFunc                     single_pass_jit_batch_func = nullptr;
@@ -145,33 +147,28 @@ public:
 class PhysicalSeqScan final : public PhysicalOperator {
 public:
 	PhysicalSeqScan(Oid relid,
-	                dsa_pointer input_schema_dp,
-	                dsa_pointer output_schema_dp,
-	                dsa_pointer filter_inputs_dp,
+	                const SchemaDescriptor *output_schema,
+	                const FilterInputDesc *filter_inputs,
 	                uint16_t n_filter_inputs,
-	                SerializedExprProgramDesc filter_program_desc,
+	                yaap::core::ExprProgram filter_program,
 	                dsa_pointer shared_payload_dp,
-	                OpDescriptor *desc = nullptr,
 	                bool is_partitioned = false,
-	                dsa_pointer partitions_dp = InvalidDsaPointer,
+	                const SeqScanPartitionDesc *partitions = nullptr,
 	                uint32_t n_partitions = 0)
 		: PhysicalOperator(PhysicalOperatorType::SEQ_SCAN)
 		, relid_(relid)
-		, input_schema_dp_(input_schema_dp)
-		, output_schema_dp_(output_schema_dp)
-		, filter_inputs_dp_(filter_inputs_dp)
+		, output_schema_(output_schema)
+		, filter_inputs_(filter_inputs)
 		, n_filter_inputs_(n_filter_inputs)
-		, filter_program_desc_(filter_program_desc)
+		, filter_program_(std::move(filter_program))
 		, shared_payload_dp_(shared_payload_dp)
 		, is_partitioned_(is_partitioned)
-		, partitions_dp_(partitions_dp)
+		, partitions_(partitions)
 		, n_partitions_(n_partitions)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return false; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool ParallelSource() const override { return true; }
 
 	void                               InitializeSharedSourceState(ExecCtx &ctx) override;
@@ -180,17 +177,16 @@ public:
 	SourceResultType                   GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 	int                                MaxThreads(ExecCtx &ctx) const override;
 
-	Oid            relid() const { return relid_; }
-	dsa_pointer    input_schema_dp() const { return input_schema_dp_; }
-	dsa_pointer    output_schema_dp() const { return output_schema_dp_; }
-	dsa_pointer    filter_inputs_dp() const { return filter_inputs_dp_; }
-	uint16_t       n_filter_inputs() const { return n_filter_inputs_; }
-	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
-	dsa_pointer    shared_payload_dp() const { return shared_payload_dp_; }
-	bool           is_partitioned() const { return is_partitioned_; }
-	dsa_pointer    partitions_dp() const { return partitions_dp_; }
-	uint32_t       n_partitions() const { return n_partitions_; }
-	uint8_t        n_runtime_filters() const { return n_runtime_filters_; }
+	Oid                         relid() const { return relid_; }
+	const SchemaDescriptor     *output_schema() const { return output_schema_; }
+	const FilterInputDesc      *filter_inputs() const { return filter_inputs_; }
+	uint16_t                    n_filter_inputs() const { return n_filter_inputs_; }
+	const yaap::core::ExprProgram &filter_program() const { return filter_program_; }
+	dsa_pointer                 shared_payload_dp() const { return shared_payload_dp_; }
+	bool                        is_partitioned() const { return is_partitioned_; }
+	const SeqScanPartitionDesc *partitions() const { return partitions_; }
+	uint32_t                    n_partitions() const { return n_partitions_; }
+	uint8_t                     n_runtime_filters() const { return n_runtime_filters_; }
 	SeqScanRuntimeFilterDesc runtime_filter(uint8_t idx) const {
 		return idx < MAX_SEQ_SCAN_RUNTIME_FILTERS ? runtime_filters_[idx] : SeqScanRuntimeFilterDesc{};
 	}
@@ -210,32 +206,26 @@ public:
 	uint64_t sample_cutoff() const { return sample_cutoff_; }
 	bool sample_has_seed() const { return sample_has_seed_; }
 	uint32_t sample_seed() const { return sample_seed_; }
-	OpDescriptor  *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
 
 private:
 	bool OpenNextPartition(SeqScanLocalState &local, SeqScanGlobalState &global, ExecCtx &ctx) const;
 	static void CloseCurrentPartition(SeqScanLocalState &local);
 
-	Oid                       relid_;
-	dsa_pointer               input_schema_dp_;
-	dsa_pointer               output_schema_dp_;
-	dsa_pointer               filter_inputs_dp_;
-	uint16_t                  n_filter_inputs_;
-	SerializedExprProgramDesc filter_program_desc_;
-	dsa_pointer               shared_payload_dp_;
-	bool                      is_partitioned_ = false;
-	dsa_pointer               partitions_dp_ = InvalidDsaPointer;
-	uint32_t                  n_partitions_ = 0;
-	SeqScanRuntimeFilterDesc runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
-	uint8_t      n_runtime_filters_ = 0;
-	TableSampleModeDesc sample_mode_ = TableSampleModeDesc::NONE;
-	bool         sample_has_seed_ = false;
-	uint32_t     sample_seed_ = 0;
-	uint64_t     sample_cutoff_ = 0;
-	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
+	Oid                         relid_;
+	const SchemaDescriptor     *output_schema_ = nullptr;
+	const FilterInputDesc      *filter_inputs_ = nullptr;
+	uint16_t                    n_filter_inputs_;
+	yaap::core::ExprProgram     filter_program_;
+	dsa_pointer                 shared_payload_dp_;
+	bool                        is_partitioned_ = false;
+	const SeqScanPartitionDesc *partitions_ = nullptr;
+	uint32_t                    n_partitions_ = 0;
+	SeqScanRuntimeFilterDesc    runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
+	uint8_t                     n_runtime_filters_ = 0;
+	TableSampleModeDesc         sample_mode_ = TableSampleModeDesc::NONE;
+	bool                        sample_has_seed_ = false;
+	uint32_t                    sample_seed_ = 0;
+	uint64_t                    sample_cutoff_ = 0;
 };
 
 }  /* namespace pipeline */

@@ -27,7 +27,7 @@ typedef enum PgYaapPlanMode
 typedef struct PgYaapQueryState
 {
 	MemoryContext context;
-	void *parallel_plan;       /* owned by pipeline runtime (PhysicalOperator tree) */
+	void *parallel_plan;       /* owned by pipeline runtime (FrozenCompiledPlan) */
 	PgYaapPlanMode plan_mode;
 
 	struct dsm_segment *runtime_dsm;
@@ -35,6 +35,12 @@ typedef struct PgYaapQueryState
 	bool executed;
 	bool requires_leader_only;
 	char *explain_analyze_stats;
+
+	/* 7-stage compile-time lowering & execution timing telemetry (nanoseconds). */
+	uint64_t plan_logical_opt_ns;
+	uint64_t plan_physical_plan_ns;
+	uint64_t plan_physical_compile_ns;
+	uint64_t exec_runtime_bind_ns;
 } PgYaapQueryState;
 
 #ifdef __cplusplus

@@ -80,10 +80,11 @@ TupleDataCollectionDefaultHeapCapacity(const TupleDataLayout *layout,
 		if (layout->columns[i].kind == TdcColumnKind::STRING_REF)
 			string_columns++;
 	}
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		if (layout->aggregates[a].kind == TdcAggKind::MIN_STRING ||
-			layout->aggregates[a].kind == TdcAggKind::MAX_STRING)
+		if (aggs[a].kind == TdcAggKind::MIN_STRING ||
+			aggs[a].kind == TdcAggKind::MAX_STRING)
 			string_columns++;
 	}
 	if (string_columns == 0)
@@ -260,9 +261,10 @@ TupleDataCollectionRequiredHeapBytesForChunkRow(const TupleDataLayout *layout,
 		required += TdcStringRefHeapBytes(
 			chunk.get_string_ref(col.src_col_idx, row_idx).len);
 	}
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 		Assert(agg.src_col_idx < kDataChunkMaxSlots);
@@ -300,9 +302,10 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 			elog(ERROR, "pg_yaap: STRING_REF row-store copy missing heap backing");
 		required += TdcStringRefHeapBytes(ref.len);
 	}
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 

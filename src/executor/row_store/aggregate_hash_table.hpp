@@ -72,6 +72,21 @@ struct HashAggSpilledBatch
 	dsa_pointer next_dp;
 	uint32_t    row_count;
 	bool        is_distinct;
+	bool        rows_unique;
+};
+
+struct HashAggBypassSlabHeader
+{
+	dsa_pointer next_slab_dp;
+	uint64_t    _pad;
+};
+static_assert(sizeof(HashAggBypassSlabHeader) == 16, "HashAggBypassSlabHeader must be 16 bytes");
+
+struct HashAggBypassBlock
+{
+	dsa_pointer         next_dp;
+	uint64_t            _pad;
+	TupleDataCollection tdc;
 };
 
 struct HashAggPartition
@@ -89,9 +104,12 @@ struct HashAggPartition
 	bool        segment_backed;
 	bool        combine_done;
 	bool        all_spilled;
-	uint8_t     _segment_pad[1];
+	bool        bypass_local_aht;
 	dsa_pointer local_spill_head_dp;
 	dsa_pointer flat_spill_extent_dp;
+	dsa_pointer bypass_head_dp;
+	dsa_pointer bypass_tail_dp;
+	uint32_t    bypass_row_count;
 };
 
 struct HashAggSharedPayload
@@ -100,7 +118,6 @@ struct HashAggSharedPayload
 	uint32_t    partition_mask;
 	uint32_t    max_groups;
 	uint32_t    local_state_slot_count;
-	uint32_t    perfect_hash_capacity;
 	bool        finalized;
 	uint8_t     _pad[1];
 	uint16_t    distinct_agg_count;
@@ -113,6 +130,7 @@ struct HashAggSharedPayload
 	dsa_pointer distinct_layout_dps_dp;     /* dsa_pointer[distinct_agg_count] */
 	dsa_pointer distinct_partitions_dps_dp; /* dsa_pointer[distinct_agg_count] */
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
+	dsa_pointer local_bypass_slabs_dp;        /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 distinct_saw_input;

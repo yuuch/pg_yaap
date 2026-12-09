@@ -113,28 +113,10 @@ bool ParseLimitValue(const BoundConstantExpression* constant, size_t& value) {
 }
 
 bool TryParseLimitExpression(Expression* expression, size_t& value) {
-    if (!expression) {
-        return false;
+    const auto* inner = core::UnwrapLimitCoercionExpr(expression);
+    if (inner != nullptr && inner->type == ExpressionType::BOUND_CONSTANT) {
+        return ParseLimitValue(static_cast<const BoundConstantExpression*>(inner), value);
     }
-
-    if (expression->type == ExpressionType::BOUND_CONSTANT) {
-        return ParseLimitValue(static_cast<BoundConstantExpression*>(expression), value);
-    }
-
-    if (expression->type == ExpressionType::BOUND_CAST) {
-        auto* cast = static_cast<BoundCastExpression*>(expression);
-        if (cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()) {
-            return TryParseLimitExpression(cast->child.get(), value);
-        }
-    }
-
-    if (expression->type == ExpressionType::BOUND_FUNCTION) {
-        auto* function = static_cast<BoundFunctionExpression*>(expression);
-        if (function->children.size() == 1 && core::IsNumericCoercionCastName(function->function_name)) {
-            return TryParseLimitExpression(function->children[0].get(), value);
-        }
-    }
-
     return false;
 }
 

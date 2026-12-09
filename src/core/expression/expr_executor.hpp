@@ -54,6 +54,7 @@ enum class StepKind : uint8_t {
 	MASK_COALESCE_COMMIT = 16,
 	MASK_BOOL_BEGIN = 17,
 	MASK_BOOL_STEP = 18,
+	LOAD_RUNTIME_PARAM = 19,
 };
 
 struct SerializedFunctionBinding {
@@ -108,6 +109,28 @@ struct ResolvedFuncTarget {
 	SelectFn select_fn = nullptr;
 };
 
+template <typename T>
+struct ExprProgramSpan {
+	const T *ptr = nullptr;
+	uint32_t count = 0;
+
+	constexpr const T *data() const noexcept { return ptr; }
+	constexpr size_t size() const noexcept { return count; }
+	constexpr bool empty() const noexcept { return count == 0 || ptr == nullptr; }
+	constexpr const T *begin() const noexcept { return ptr; }
+	constexpr const T *end() const noexcept { return ptr != nullptr ? ptr + count : nullptr; }
+	constexpr const T &operator[](size_t i) const noexcept { return ptr[i]; }
+};
+
+struct ExprProgramView {
+	ExprProgramSpan<BoundExprDesc>             exprs;
+	ExprProgramSpan<SerializedExprStep>        steps;
+	ExprProgramSpan<StepOperand>               extra_args;
+	ExprProgramSpan<char>                      const_bytes;
+	ExprProgramSpan<SerializedFunctionBinding> func_bindings;
+	ExprProgramSpan<uint8_t>                   host_func_blob;
+};
+
 struct ExprProgram {
 	CoreHostVector<BoundExprDesc> exprs;
 	CoreHostVector<SerializedExprStep> steps;
@@ -116,15 +139,126 @@ struct ExprProgram {
 	CoreHostVector<SerializedFunctionBinding> func_bindings;
 	CoreHostVector<uint8_t> host_func_blob;
 
+	/* Zero-copy read-only span view into an immutable CompiledPlanImage in DSA. */
+	bool has_external_view = false;
+	ExprProgramView external_view{};
+
+	/* Exact scratch register watermark computed at compile/bind time so runtime
+	 * ExprScratchBank pre-sizes once with zero hot-loop branches. */
+	uint16_t max_scratch_slots = 0;
+
 	/* Process-local resolved targets (never serialized across DSM/DSA). */
 	CoreHostVector<ResolvedFuncTarget> resolved_funcs;
 	CoreHostVector<std::unique_ptr<HostScalarFunction>> owned_host_funcs;
+
+	inline ExprProgramSpan<BoundExprDesc> ExprsView() const noexcept
+	{
+		return has_external_view
+			? external_view.exprs
+			: ExprProgramSpan<BoundExprDesc>{exprs.data(), static_cast<uint32_t>(exprs.size())};
+	}
+
+	inline ExprProgramSpan<SerializedExprStep> StepsView() const noexcept
+	{
+		return has_external_view
+			? external_view.steps
+			: ExprProgramSpan<SerializedExprStep>{steps.data(), static_cast<uint32_t>(steps.size())};
+	}
+
+	inline ExprProgramSpan<StepOperand> ExtraArgsView() const noexcept
+	{
+		return has_external_view
+			? external_view.extra_args
+			: ExprProgramSpan<StepOperand>{extra_args.data(), static_cast<uint32_t>(extra_args.size())};
+	}
+
+	inline ExprProgramSpan<char> ConstBytesView() const noexcept
+	{
+		return has_external_view
+			? external_view.const_bytes
+			: ExprProgramSpan<char>{const_bytes.data(), static_cast<uint32_t>(const_bytes.size())};
+	}
+
+	inline ExprProgramSpan<SerializedFunctionBinding> FuncBindingsView() const noexcept
+	{
+		return has_external_view
+			? external_view.func_bindings
+			: ExprProgramSpan<SerializedFunctionBinding>{func_bindings.data(), static_cast<uint32_t>(func_bindings.size())};
+	}
+
+	inline ExprProgramSpan<uint8_t> HostFuncBlobView() const noexcept
+	{
+		return has_external_view
+			? external_view.host_func_blob
+			: ExprProgramSpan<uint8_t>{host_func_blob.data(), static_cast<uint32_t>(host_func_blob.size())};
+	}
+
+	inline bool Empty() const noexcept { return ExprsView().empty(); }
+
+	void BindExternalView(const ExprProgramView &view, uint16_t scratch_slots = 0) noexcept
+	{
+		exprs.clear();
+		steps.clear();
+		extra_args.clear();
+		const_bytes.clear();
+		func_bindings.clear();
+		host_func_blob.clear();
+		external_view = view;
+		has_external_view = true;
+		max_scratch_slots = scratch_slots > 0 ? scratch_slots : ComputeMaxScratchSlots();
+	}
+
+	void CopyOwnedFrom(const ExprProgram &other)
+	{
+		const auto ev = other.ExprsView();
+		const auto sv = other.StepsView();
+		const auto av = other.ExtraArgsView();
+		const auto cv = other.ConstBytesView();
+		const auto fv = other.FuncBindingsView();
+		const auto hv = other.HostFuncBlobView();
+		exprs.assign(ev.begin(), ev.end());
+		steps.assign(sv.begin(), sv.end());
+		extra_args.assign(av.begin(), av.end());
+		const_bytes.assign(cv.begin(), cv.end());
+		func_bindings.assign(fv.begin(), fv.end());
+		host_func_blob.assign(hv.begin(), hv.end());
+		external_view = ExprProgramView{};
+		has_external_view = false;
+		max_scratch_slots = other.max_scratch_slots > 0
+			? other.max_scratch_slots
+			: ComputeMaxScratchSlots();
+	}
+
+	uint16_t ComputeMaxScratchSlots() const noexcept
+	{
+		uint16_t max_slots = max_scratch_slots;
+		auto observe = [&](uint16_t slot) noexcept {
+			if (IsExprScratchSlot(slot))
+			{
+				const uint16_t need = static_cast<uint16_t>(ExprScratchSlotIndex(slot) + 1u);
+				if (need > max_slots)
+					max_slots = need;
+			}
+		};
+		for (const BoundExprDesc &ed : ExprsView())
+			observe(ed.output_slot);
+		for (const SerializedExprStep &st : StepsView())
+		{
+			observe(st.out.slot);
+			const uint8_t n_in = st.n_args < kExprStepInlineArgs ? st.n_args : kExprStepInlineArgs;
+			for (uint8_t i = 0; i < n_in; ++i)
+				observe(st.inline_args[i].slot);
+		}
+		for (const StepOperand &op : ExtraArgsView())
+			observe(op.slot);
+		return max_slots;
+	}
 
 	const StepOperand &GetArg(const SerializedExprStep &step, uint8_t idx) const noexcept
 	{
 		return (idx < kExprStepInlineArgs)
 			? step.inline_args[idx]
-			: extra_args[static_cast<size_t>(step.extra_args_offset) + (idx - kExprStepInlineArgs)];
+			: ExtraArgsView()[static_cast<size_t>(step.extra_args_offset) + (idx - kExprStepInlineArgs)];
 	}
 
 	uint16_t AddFuncBinding(const BoundFunction &fn);

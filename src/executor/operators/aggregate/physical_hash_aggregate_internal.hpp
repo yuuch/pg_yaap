@@ -52,9 +52,10 @@ HasAnyDistinctAgg(const TupleDataLayout *layout) noexcept
 {
 	if (layout == nullptr)
 		return false;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		if (IsDistinctAggregate(layout->aggregates[a]))
+		if (IsDistinctAggregate(aggs[a]))
 			return true;
 	}
 	return false;
@@ -66,9 +67,10 @@ CollectDistinctAggs(const TupleDataLayout *layout, PgVector<uint16_t> &out_indic
 	out_indices.clear();
 	if (layout == nullptr)
 		return false;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
-		if (IsDistinctAggregate(layout->aggregates[agg_idx]))
+		if (IsDistinctAggregate(aggs[agg_idx]))
 			out_indices.push_back(agg_idx);
 	}
 	return !out_indices.empty();
@@ -79,7 +81,7 @@ IsSingleCountDistinctFastPath(const TupleDataLayout *layout, uint16_t *out_idx =
 {
 	if (layout == nullptr || layout->aggregate_count != 1)
 		return false;
-	const TdcAggregateDesc &agg = layout->aggregates[0];
+	const TdcAggregateDesc &agg = layout->aggregates()[0];
 	if (agg.kind != TdcAggKind::COUNT_DISTINCT_NONNULL ||
 		agg.filter_col_idx != UINT16_MAX ||
 		agg.distinct_col_count > 1 ||
@@ -236,15 +238,32 @@ void GrowTdcForPartition(ExecCtx &ctx,
 uint64_t LocalPartitionFlushBudgetBytes(const ExecCtx &ctx, uint32_t partition_count);
 uint64_t ProjectedLocalGrowBytes(const TupleDataLayout *layout,
     const TupleDataCollection *old_tdc, uint32_t required_heap_bytes,
-    uint32_t incoming_rows);
+    uint32_t incoming_rows, bool with_aht = true);
 void GrowLocalTdc(ExecCtx &ctx, const TupleDataLayout *layout,
     dsa_pointer layout_dp, HashAggPartition &part,
     uint32_t required_heap_bytes, uint32_t incoming_rows = 1u);
+inline constexpr uint32_t kHashAggBypassSlabBytes = 4u * 1024u * 1024u;
+inline constexpr uint32_t kHashAggBypassBlockBytes = 65520u;
+
+inline dsa_pointer *
+ResolveLocalBypassSlabs(dsa_area *dsa, HashAggSharedPayload *payload)
+{
+	if (payload == nullptr || !DsaPointerIsValid(payload->local_bypass_slabs_dp))
+		return nullptr;
+	return static_cast<dsa_pointer *>(dsa_get_address(dsa, payload->local_bypass_slabs_dp));
+}
+
 void FlushLocalPartitionToGlobal(ExecCtx &ctx,
     HashAggGlobalSinkState &global,
     HashAggLocalSinkState &local,
     uint32_t part_idx,
     uint64_t budget_bytes);
+void FlushBypassPartitionToSpill(ExecCtx &ctx,
+    HashAggGlobalSinkState &global,
+    HashAggLocalSinkState &local,
+    uint32_t part_idx);
+void ReleaseWorkerBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload, uint32_t slot);
+void ReleaseLocalBypassSlabs(ExecCtx &ctx, HashAggSharedPayload *payload);
 
 }  /* namespace hash_agg_detail */
 }  /* namespace pipeline */

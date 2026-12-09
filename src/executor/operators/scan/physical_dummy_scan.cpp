@@ -3,13 +3,13 @@
 extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
+#include "utils/memutils.h"
 }
 
 #include <algorithm>
 
-#include "row_store/tuple_data_ops.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/meta_pipeline.hpp"
+#include "runtime/pipeline_expr_eval.hpp"
 #include "types/decimal.hpp"
 
 namespace pg_yaap {
@@ -27,13 +27,26 @@ class DummyScanLocalSourceState final : public LocalSourceState {
 
 class ValuesScanGlobalSourceState final : public GlobalSourceState {
 public:
-	const SchemaDescriptor    *schema = nullptr;
-	const TupleDataLayout     *layout = nullptr;
-	const TupleDataCollection *tdc = nullptr;
-	ValuesScanSharedPayload   *payload = nullptr;
+	const SchemaDescriptor  *schema = nullptr;
+	ValuesScanSharedPayload *payload = nullptr;
 };
 
 class ValuesScanLocalSourceState final : public LocalSourceState {
+public:
+	MemoryContext                                     eval_mcxt = nullptr;
+	std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>> cell_chunk;
+	ExprEvalScratchState                              scratch{};
+
+	~ValuesScanLocalSourceState() override
+	{
+		scratch.Destroy();
+		cell_chunk.reset();
+		if (eval_mcxt != nullptr)
+		{
+			MemoryContextDelete(eval_mcxt);
+			eval_mcxt = nullptr;
+		}
+	}
 };
 
 static DummyScanSharedPayload *
@@ -52,6 +65,95 @@ ResolveValuesPayload(dsa_area *dsa, dsa_pointer dp)
 		: nullptr;
 }
 
+static void
+CopyEvaluatedValuesCell(const PipelineChunk &cell_chunk,
+                        uint16_t src_slot,
+                        yaap::core::PhysicalType src_bank,
+                        const ColumnSchema &dst_col,
+                        PipelineChunk &out,
+                        uint16_t dst_row)
+{
+	const uint16_t dst_slot = dst_col.chunk_slot;
+	if (cell_chunk.is_null(src_slot, 0))
+	{
+		out.set_null(dst_slot, dst_row);
+		return;
+	}
+
+	const yaap::core::PhysicalType eff_phys =
+		ColumnSchemaIsWideNumeric(dst_col)
+			? yaap::core::PhysicalType::INT128
+			: dst_col.storage_phys;
+	const bool is_dec = ColumnSchemaIsDecimal(dst_col);
+
+	out.set_valid(dst_slot, dst_row);
+	switch (eff_phys)
+	{
+		case yaap::core::PhysicalType::INT8:
+			out.uint8_col(dst_slot)[dst_row] = cell_chunk.get_uint8(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::INT16:
+			out.int16_col(dst_slot)[dst_row] = cell_chunk.get_int16(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::INT32:
+			out.int32_col(dst_slot)[dst_row] = cell_chunk.get_int32(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::UINT32:
+			out.uint32_col(dst_slot)[dst_row] = cell_chunk.get_uint32(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::INT64:
+		{
+			const int64_t v = cell_chunk.get_int64(src_slot, 0);
+			out.int64_col(dst_slot)[dst_row] = v;
+			if (is_dec && yaap::core::IsDecimalSpecial(v))
+			{
+				yaap::core::decimal_special::Note();
+				out.set_dec_may_have_special(dst_slot);
+			}
+			return;
+		}
+		case yaap::core::PhysicalType::INT128:
+		{
+			NumericWideInt w{};
+			if (src_bank == yaap::core::PhysicalType::INT64)
+			{
+				const int64_t v64 = cell_chunk.get_int64(src_slot, 0);
+				w = is_dec ? yaap::core::DecimalWiden(v64) : WideIntFromInt64(v64);
+			}
+			else
+			{
+				w = cell_chunk.get_int128(src_slot, 0);
+			}
+			out.int128_col(dst_slot)[dst_row] = w;
+			if (is_dec && yaap::core::IsDecimalSpecial(w))
+			{
+				yaap::core::decimal_special::Note();
+				out.set_dec_may_have_special(dst_slot);
+			}
+			return;
+		}
+		case yaap::core::PhysicalType::FLOAT32:
+			out.float32_col(dst_slot)[dst_row] = cell_chunk.get_float32(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::FLOAT64:
+			out.double_col(dst_slot)[dst_row] = cell_chunk.get_double(src_slot, 0);
+			return;
+		case yaap::core::PhysicalType::STRING:
+		{
+			const yaap::core::VecStringRef &ref = cell_chunk.get_string_ref(src_slot, 0);
+			const char *ptr = cell_chunk.get_string_ptr(src_slot, 0);
+			if (ptr == nullptr && ref.len != 0)
+				elog(ERROR, "pg_yaap: values scan string cell missing backing bytes");
+			out.string_col(dst_slot)[dst_row] =
+				out.store_column_string_bytes(dst_slot, ptr, ref.len);
+			return;
+		}
+		default:
+			elog(ERROR, "pg_yaap: unsupported values scan output physical type %u",
+			     static_cast<unsigned>(eff_phys));
+	}
+}
+
 }  /* namespace */
 
 int
@@ -61,11 +163,6 @@ PhysicalDummyScan::MaxThreads(ExecCtx &ctx) const
 	return 1;
 }
 
-void
-PhysicalDummyScan::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	meta.SetSource(current, *this);
-}
 
 std::unique_ptr<GlobalSourceState>
 PhysicalDummyScan::GetGlobalSourceState(ExecCtx &ctx)
@@ -126,11 +223,6 @@ PhysicalValuesScan::MaxThreads(ExecCtx &ctx) const
 		static_cast<int>(max_chunks)));
 }
 
-void
-PhysicalValuesScan::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	meta.SetSource(current, *this);
-}
 
 std::unique_ptr<GlobalSourceState>
 PhysicalValuesScan::GetGlobalSourceState(ExecCtx &ctx)
@@ -143,27 +235,9 @@ PhysicalValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 	if (state->payload == nullptr)
 		elog(ERROR, "pg_yaap: values scan shared payload not initialized");
 
-	const dsa_pointer schema_dp = DsaPointerIsValid(output_schema_dp_)
-		? output_schema_dp_
-		: (desc_ != nullptr ? desc_->body.values_scan.output_schema : InvalidDsaPointer);
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_
-		: (desc_ != nullptr ? desc_->body.values_scan.layout : InvalidDsaPointer);
-	const dsa_pointer tdc_dp = DsaPointerIsValid(tdc_dp_)
-		? tdc_dp_
-		: (desc_ != nullptr ? desc_->body.values_scan.tdc : InvalidDsaPointer);
-
-	state->schema = DsaPointerIsValid(schema_dp)
-		? static_cast<const SchemaDescriptor *>(dsa_get_address(ctx.dsa, schema_dp))
-		: nullptr;
-	state->layout = DsaPointerIsValid(layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, layout_dp))
-		: nullptr;
-	state->tdc = DsaPointerIsValid(tdc_dp)
-		? static_cast<const TupleDataCollection *>(dsa_get_address(ctx.dsa, tdc_dp))
-		: nullptr;
-	if (state->schema == nullptr || state->layout == nullptr || state->tdc == nullptr)
-		elog(ERROR, "pg_yaap: values scan descriptor missing schema/layout/tdc");
+	state->schema = output_schema_;
+	if (state->schema == nullptr)
+		elog(ERROR, "pg_yaap: values scan descriptor missing output schema");
 	return state;
 }
 
@@ -178,36 +252,62 @@ PhysicalValuesScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 SourceResultType
 PhysicalValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 {
-	(void) ctx;
 	auto &global = static_cast<ValuesScanGlobalSourceState &>(input.global_state);
-	if (global.payload == nullptr || global.tdc == nullptr || global.layout == nullptr ||
-		global.schema == nullptr)
+	auto &local = static_cast<ValuesScanLocalSourceState &>(input.local_state);
+	if (global.payload == nullptr || global.schema == nullptr)
 		elog(ERROR, "pg_yaap: values scan state not initialized");
 
-	const uint32_t total = global.payload->total_rows;
+	const uint32_t total = std::min<uint32_t>(
+		global.payload->total_rows, static_cast<uint32_t>(row_programs_.size()));
 	const uint32_t start = pg_atomic_fetch_add_u32(&global.payload->next_row,
 		PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (start >= total)
 		return SourceResultType::FINISHED;
 
-	if (global.payload->has_decimal_special != 0)
-		yaap::core::decimal_special::Note();
+	if (local.eval_mcxt == nullptr)
+	{
+		MemoryContext parent = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
+		local.eval_mcxt = AllocSetContextCreate(
+			parent, "yaap_values_row_eval", ALLOCSET_DEFAULT_SIZES);
+	}
+	if (local.cell_chunk == nullptr)
+		local.cell_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
 
 	out.reset();
 	const uint32_t end = std::min<uint32_t>(total, start + PIPELINE_DEFAULT_CHUNK_SIZE);
+	const uint16_t n_cols = global.schema->n_columns;
+
 	for (uint32_t r = start; r < end; ++r)
 	{
-		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(global.tdc, r);
-		Gather(global.layout, global.tdc, row_ptr, out, out.count);
-		++out.count;
-	}
-	if (global.payload->has_decimal_special != 0)
-	{
-		for (uint16_t c = 0; c < global.schema->n_columns; ++c)
+		const yaap::core::ExprProgram &row_prog = row_programs_[r];
+		const auto exprs = row_prog.ExprsView();
+		const auto steps = row_prog.StepsView();
+		if (exprs.size() != n_cols)
+			elog(ERROR, "pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
+			     r, exprs.size(), static_cast<unsigned>(n_cols));
+
+		local.cell_chunk->reset_lightweight();
+		local.cell_chunk->count = 1;
+		MemoryContextReset(local.eval_mcxt);
+		local.scratch.Init(local.eval_mcxt, row_prog);
+		EvalExprProgramExecute(ctx, *local.cell_chunk, local.scratch);
+		local.scratch.Destroy();
+
+		const uint16_t dst_row = out.count;
+		for (uint16_t c = 0; c < n_cols; ++c)
 		{
-			if (ColumnSchemaIsDecimal(global.schema->columns[c]))
-				out.set_dec_may_have_special(global.schema->columns[c].chunk_slot);
+			const yaap::core::BoundExprDesc &ed = exprs[c];
+			yaap::core::PhysicalType src_bank = global.schema->columns[c].storage_phys;
+			if (ed.n_steps > 0)
+			{
+				const size_t last_idx = static_cast<size_t>(ed.first_step_idx) + ed.n_steps - 1u;
+				if (last_idx < steps.size())
+					src_bank = steps[last_idx].out.BankType();
+			}
+			CopyEvaluatedValuesCell(*local.cell_chunk, ed.output_slot, src_bank,
+			                        global.schema->columns[c], out, dst_row);
 		}
+		++out.count;
 	}
 	return SourceResultType::HAVE_MORE_OUTPUT;
 }

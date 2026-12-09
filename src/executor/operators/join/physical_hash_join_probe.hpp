@@ -18,11 +18,9 @@ constexpr bool HashJoinProbeShouldSpillTail(uint32_t active, uint32_t limit,
  * FinalExecute drains only deferred partition pairs after the shared EOF barrier. */
 class PhysicalHashJoinProbe final : public PhysicalOperator {
 public:
-	explicit PhysicalHashJoinProbe(PhysicalHashJoin &join)
-		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN_PROBE), join_(&join) {}
-	PhysicalHashJoinProbe(std::unique_ptr<PhysicalHashJoin> join, OpDescriptor *desc)
+	explicit PhysicalHashJoinProbe(std::unique_ptr<PhysicalHashJoin> join)
 		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN_PROBE), owned_join_(std::move(join)),
-		  join_(owned_join_.get()), desc_(desc) {}
+		  join_(owned_join_.get()) {}
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
@@ -62,20 +60,14 @@ public:
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	struct SharedChannelState *payload_channel() const noexcept override {
+		return secondary_channel();
+	}
 
 	PhysicalHashJoin &join() const { return *join_; }
-	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return descs_; }
-	void AttachDescriptor(OpDescriptor *desc) {
-		desc_ = desc;
-		descs_.push_back(desc);
-		join_->AttachDescriptor(desc);
-	}
 private:
 	std::unique_ptr<PhysicalHashJoin> owned_join_;
 	PhysicalHashJoin *join_;
-	OpDescriptor *desc_ = nullptr;
-	PgVector<OpDescriptor *> descs_;
 };
 
 } // namespace pipeline

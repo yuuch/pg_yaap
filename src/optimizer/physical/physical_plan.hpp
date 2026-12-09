@@ -41,9 +41,25 @@ public:
     size_t estimated_cardinality;
     std::vector<OutputColumn> outputs;
     std::vector<std::unique_ptr<PhysicalOperator>> children;
-    // Physical planner rewrites some consumer expressions (e.g. aggregate refs)
-    // into physical output bindings; these clones live with the owning node.
+    // Every physical node owns all Expression ASTs it references.
     std::vector<std::unique_ptr<Expression>> expression_storage;
+
+    Expression *OwnExpression(std::unique_ptr<Expression> expr) {
+        if (!expr)
+            return nullptr;
+        expression_storage.push_back(std::move(expr));
+        return expression_storage.back().get();
+    }
+
+    std::vector<Expression *> OwnExpressions(std::vector<std::unique_ptr<Expression>> &exprs) {
+        std::vector<Expression *> out;
+        out.reserve(exprs.size());
+        expression_storage.reserve(expression_storage.size() + exprs.size());
+        for (auto &expr : exprs) {
+            out.push_back(OwnExpression(std::move(expr)));
+        }
+        return out;
+    }
 
     virtual ~PhysicalOperator() = default;
 
@@ -185,6 +201,12 @@ public:
           repeat_count(repeat_count) {}
 };
 
+struct PhysicalPreProjection {
+    ColumnBinding binding{};
+    Expression* expr = nullptr;
+    core::LogicalType logical_type = core::LogicalType::Invalid();
+};
+
 struct PhysicalWindowExpr {
     std::string function_name;
     WindowFunctionKind kind = WindowFunctionKind::UNKNOWN;
@@ -212,6 +234,7 @@ public:
     std::vector<Expression*> orders;
     std::vector<bool> order_ascending;
     std::vector<bool> order_nulls_first;
+    std::vector<PhysicalPreProjection> pre_projections;
     uint64_t rank_limit = 0;
 
     PhysicalWindow(TableIndex table_index,
@@ -242,6 +265,8 @@ public:
 
 class PhysicalHashJoin : public PhysicalOperator {
 public:
+    using JoinKeyProjection = PhysicalPreProjection;
+
     int join_type;
     bool dependent = false;
     bool delim_join = false;
@@ -254,6 +279,8 @@ public:
     bool null_aware_mark = false;
     std::vector<ColumnBinding> correlated_columns;
     std::vector<Expression*> conditions;
+    std::vector<JoinKeyProjection> left_key_projections;
+    std::vector<JoinKeyProjection> right_key_projections;
 
     PhysicalHashJoin(int join_type, std::vector<Expression*> conditions, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::HASH_JOIN, estimated_cardinality),
@@ -341,6 +368,7 @@ public:
     std::vector<Expression*> expressions;
     std::vector<std::string> group_names;
     std::vector<std::string> aggregate_names;
+    std::vector<PhysicalPreProjection> pre_projections;
 
     PhysicalHashAggregate(TableIndex group_index, TableIndex aggregate_index,
                           std::vector<Expression*> groups, std::vector<Expression*> expressions,

@@ -68,7 +68,7 @@ ResolveRowValueLocation(const TupleDataLayout *layout,
 		const uint16_t agg_idx = chunk_slot - layout->column_count;
 		if (agg_idx < layout->aggregate_count)
 		{
-			aggregate = &layout->aggregates[agg_idx];
+			aggregate = &layout->aggregates()[agg_idx];
 			return true;
 		}
 	}
@@ -261,7 +261,7 @@ EncodeColumnFromChunk(const ColumnSchema &col,
 	using yaap::postgres::PgEdgeCodec;
 	using yaap::core::PhysicalType;
 
-	const uint8_t s = static_cast<uint8_t>(col.chunk_slot);
+	const uint16_t s = col.chunk_slot;
 	switch (yaap::core::CanonicalBankType(col.storage_phys))
 	{
 		case PhysicalType::INT8:
@@ -293,11 +293,7 @@ EncodeColumnFromChunk(const ColumnSchema &col,
 	return (Datum) 0;
 }
 
-static inline const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
-{
-	return static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp));
-}
+
 
 static inline TupleDataCollection *
 ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
@@ -495,7 +491,8 @@ LeaderOutputSession::Init(ExecCtx ctx,
                           DsmTaskQueue *queue,
                           uint32_t output_run_event_id,
                           bool ring_needed,
-                          dsa_pointer input_schema_dp,
+                          const SchemaDescriptor *input_schema,
+                          const TupleDataLayout *layout,
                           dsa_pointer layout_dp,
                           dsa_pointer shared_payload_dp)
 {
@@ -508,23 +505,21 @@ LeaderOutputSession::Init(ExecCtx ctx,
 	control_ = control;
 	queue_ = queue;
 	output_run_event_id_ = output_run_event_id;
-	input_schema_dp_ = input_schema_dp;
+	schema_ = input_schema;
+	layout_ = layout;
 	layout_dp_ = layout_dp;
 	shared_payload_dp_ = shared_payload_dp;
 
-	if (!DsaPointerIsValid(input_schema_dp_) ||
+	if (schema_ == nullptr || layout_ == nullptr ||
 		!DsaPointerIsValid(layout_dp_) ||
 		!DsaPointerIsValid(shared_payload_dp_) ||
 		ctx_.dsa == nullptr)
-		elog(ERROR, "pg_yaap: LeaderOutputSession missing DSA descriptors");
+		elog(ERROR, "pg_yaap: LeaderOutputSession missing descriptors");
 
-	schema_ = static_cast<const SchemaDescriptor *>(
-		dsa_get_address(ctx_.dsa, input_schema_dp_));
-	layout_ = ResolveLayout(ctx_.dsa, layout_dp_);
 	shared_payload_ = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx_.dsa, shared_payload_dp_));
-	if (schema_ == nullptr || layout_ == nullptr || shared_payload_ == nullptr)
-		elog(ERROR, "pg_yaap: LeaderOutputSession failed to resolve DSA descriptors");
+	if (shared_payload_ == nullptr)
+		elog(ERROR, "pg_yaap: LeaderOutputSession failed to resolve DSA payload");
 
 	shared_payload_->ring_needed = ring_needed ? 1 : 0;
 	initialized_ = true;
@@ -697,7 +692,7 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 		for (uint16_t c = 0; c < emit_natts_; ++c)
 		{
 			const ColumnSchema &col = schema_->columns[c];
-			const bool is_null = in.is_null(static_cast<uint8_t>(col.chunk_slot), phys_r);
+			const bool is_null = in.is_null(col.chunk_slot, phys_r);
 			slot_->tts_isnull[c] = is_null;
 			slot_->tts_values[c] = is_null
 				? (Datum) 0
@@ -958,10 +953,9 @@ OutputSink::MaxThreads(ExecCtx &ctx) const
 bool
 OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 {
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(payload_dp) || ctx.dsa == nullptr)
 		return false;
 
@@ -973,19 +967,17 @@ OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 void
 OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
-	if (!DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState missing DSA references");
+	const TupleDataLayout *layout = layout_;
+	const dsa_pointer layout_dp = layout_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
+	if (layout == nullptr || !DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
+		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState missing references");
 
-	const auto *layout = ResolveLayout(ctx.dsa, layout_dp);
 	auto *payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
-	if (layout == nullptr || payload == nullptr)
+	if (payload == nullptr)
 		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState resolve failed");
 
 	if (payload->ring_needed == 0)
@@ -1009,28 +1001,22 @@ std::unique_ptr<GlobalSinkState>
 OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<OutputGlobalState>();
-	const dsa_pointer schema_dp = DsaPointerIsValid(input_schema_dp_)
-		? input_schema_dp_ : (desc_ ? desc_->body.output.input_schema : InvalidDsaPointer);
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
-	const dsa_pointer payload_dp =
-		(desc_ && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	const dsa_pointer layout_dp = layout_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 
-	if (!DsaPointerIsValid(schema_dp) || !DsaPointerIsValid(layout_dp) ||
-		!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: OutputSink::GetGlobalSinkState missing DSA references");
+	if (input_schema_ == nullptr || layout_ == nullptr ||
+		!DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
+		elog(ERROR, "pg_yaap: OutputSink::GetGlobalSinkState missing references");
 
-	state->input_schema = static_cast<const SchemaDescriptor *>(
-		dsa_get_address(ctx.dsa, schema_dp));
-	state->layout = ResolveLayout(ctx.dsa, layout_dp);
+	state->input_schema = input_schema_;
+	state->layout = layout_;
 	state->layout_dp = layout_dp;
 	state->shared_payload_dp = payload_dp;
 	state->shared_payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
-	if (state->input_schema == nullptr || state->layout == nullptr ||
-		state->shared_payload == nullptr)
+	if (state->shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: OutputSink::GetGlobalSinkState resolve failed");
 
 	return state;
@@ -1163,10 +1149,9 @@ OutputSink::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 void
 OutputSink::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
-	const dsa_pointer payload_dp =
-		(desc_ != nullptr && DsaPointerIsValid(desc_->body.output.shared_payload))
-			? desc_->body.output.shared_payload
-			: shared_payload_dp_;
+	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		payload_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(payload_dp) || ctx.dsa == nullptr)
 		return;
 

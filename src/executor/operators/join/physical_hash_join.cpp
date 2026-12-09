@@ -34,7 +34,7 @@ HashJoinChoosePartitionCount(const ExecCtx &ctx,
 	else if (estimated_rows > 0 && estimated_rows <= 2500000u)
 		target = 16u;
 	else
-		target = std::min<uint32_t>(32u, std::max<uint32_t>(8u, workers * 2u));
+		target = std::min<uint32_t>(16u, std::max<uint32_t>(8u, workers));
 
 	uint32_t partitions = 2u;
 	while (partitions < target)
@@ -219,7 +219,6 @@ PartitionedHashJoinShouldSpill(buffer::YaapBufferSharedState *state)
 	return buffer::YaapBufferResidentBytes(state) > threshold;
 }
 
-static bool LayoutHasStringRef(const TupleDataLayout *layout);
 
 static dsa_pointer
 SelectHashJoinSegmentArena(const ExecCtx &ctx,
@@ -229,11 +228,6 @@ SelectHashJoinSegmentArena(const ExecCtx &ctx,
 {
 	if (ctx.control == nullptr || key_layout == nullptr || row_layout == nullptr)
 		return InvalidDsaPointer;
-	if ((LayoutHasStringRef(key_layout) || LayoutHasStringRef(row_layout)) &&
-		DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-	{
-		return ctx.control->large_shared_segment_arena_root;
-	}
 	const uint64_t key_bytes_per_row = static_cast<uint64_t>(key_layout->row_width) +
 		TupleDataCollectionDefaultHeapCapacity(key_layout, 1);
 	const uint64_t row_bytes_per_row = static_cast<uint64_t>(row_layout->row_width) +
@@ -286,14 +280,16 @@ DirectHashJoinSegmentRows(const ExecCtx &ctx,
 	const uint64_t tail_bytes = static_cast<uint64_t>(EffectiveWorkerCount(ctx)) *
 		HashJoinChoosePartitionCount(ctx, EffectiveWorkerCount(ctx), estimated_rows, effective_arena_dp) *
 		2u * arena->segment_size;
+	if (rows == 0)
+		return 0;
 	if (buffer_state->hard_limit < tail_bytes * 4u)
 	{
 		rows = std::min<uint32_t>(rows, 8192u);
-		uint32_t rounded = 256u;
+		uint32_t rounded = 1u;
 		while (rounded <= rows / 2u) rounded *= 2u;
-		rows = rows >= 256u ? rounded : 0;
+		rows = rounded;
 	}
-	return rows >= 256u ? rows : 0;
+	return rows;
 }
 
 static void
@@ -456,18 +452,6 @@ TdcNeedsGrowForStoredRow(const TupleDataLayout *layout,
 		TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row));
 }
 
-static bool
-LayoutHasStringRef(const TupleDataLayout *layout)
-{
-	if (layout == nullptr)
-		return false;
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		if (layout->columns[col_idx].kind == TdcColumnKind::STRING_REF)
-			return true;
-	}
-	return false;
-}
 
 static bool
 LayoutsEqual(const TupleDataLayout *lhs, const TupleDataLayout *rhs)
@@ -484,8 +468,8 @@ LayoutsEqual(const TupleDataLayout *lhs, const TupleDataLayout *rhs)
 	return std::memcmp(lhs->columns,
 		rhs->columns,
 		sizeof(TdcColumnDesc) * lhs->column_count) == 0 &&
-		std::memcmp(lhs->aggregates,
-			rhs->aggregates,
+		std::memcmp(lhs->aggregates(),
+			rhs->aggregates(),
 			sizeof(TdcAggregateDesc) * lhs->aggregate_count) == 0;
 }
 
@@ -931,39 +915,11 @@ PhysicalHashJoin::MaxThreads(ExecCtx &ctx) const
 	return static_cast<int>(workers);
 }
 
-void
-PhysicalHashJoin::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	Assert(children().size() == 2);
-
-	Pipeline &build_pipeline = meta.CreateChildPipeline(current, *this);
-	meta.SetSink(build_pipeline, *this);
-	build_pipeline.source = nullptr;
-	children()[1]->BuildPipelines(build_pipeline, meta);
-	/* Radix batches consume segmented equality-key rows. A keyless scalar
-	 * comparison (e.g. Q22's balance > AVG) uses flat rows plus residual
-	 * predicates; it must remain the ordinary YAAP join operator. */
-	const bool force_partition_probe = HashJoinScansBuildResults(join_mode_);
-	if (((pg_yaap_parallel_max_workers > 1 && pg_yaap_hash_join_partition_probe) ||
-		 force_partition_probe) &&
-		n_left_keys_ > 0 && n_right_keys_ > 0)
-	{
-		probe_stage_ = std::make_unique<PhysicalHashJoinProbe>(*this);
-		auto &probe = static_cast<PhysicalHashJoinProbe &>(*probe_stage_);
-		children()[0]->BuildPipelines(current, meta);
-		meta.AddOperator(current, probe);
-	}
-	else
-	{
-		children()[0]->BuildPipelines(current, meta);
-		meta.AddOperator(current, *this);
-	}
-}
 
 dsa_pointer
 PhysicalHashJoin::shared_payload_dp() const
 {
-	return desc_ != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
+	return shared_channel() != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
 }
 
 void
@@ -977,19 +933,13 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			InitializeRuntimeFilterStorage(ctx, rf);
 	}
 
-	dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
-	dsa_pointer build_key_layout_dp = right_key_layout_dp_;
-	dsa_pointer build_layout_dp = right_payload_layout_dp_;
-	if (!DsaPointerIsValid(probe_key_layout_dp) && desc_ != nullptr)
-		probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
-	if (!DsaPointerIsValid(build_key_layout_dp) && desc_ != nullptr)
-		build_key_layout_dp = desc_->body.hash_join.right_key_layout;
-	if (!DsaPointerIsValid(build_layout_dp) && desc_ != nullptr)
-		build_layout_dp = desc_->body.hash_join.right_payload_layout;
+	const dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
+	const dsa_pointer build_key_layout_dp = right_key_layout_dp_;
+	const dsa_pointer build_layout_dp = right_payload_layout_dp_;
 
-	const TupleDataLayout *probe_key_layout = ResolveLayout(ctx.dsa, probe_key_layout_dp);
-	const TupleDataLayout *build_key_layout = ResolveLayout(ctx.dsa, build_key_layout_dp);
-	const TupleDataLayout *build_layout = ResolveLayout(ctx.dsa, build_layout_dp);
+	const TupleDataLayout *probe_key_layout = left_key_layout_;
+	const TupleDataLayout *build_key_layout = right_key_layout_;
+	const TupleDataLayout *build_layout = right_payload_layout_;
 	if (probe_key_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join missing probe-side key layout");
 	if (build_key_layout == nullptr)
@@ -1005,7 +955,6 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 
 	HashJoinGlobalSinkState init_state;
 	init_state.dsa = ctx.dsa;
-	init_state.desc = desc_;
 	init_state.probe_key_layout_dp = probe_key_layout_dp;
 	init_state.build_key_layout_dp = build_key_layout_dp;
 	init_state.build_layout_dp = build_layout_dp;
@@ -1018,18 +967,11 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.shared_payload_dp = payload_dp;
 	init_state.payload = payload;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
-	const uint32_t eff_max_rows = max_rows_ > 0 ? max_rows_
-		: (desc_ != nullptr ? desc_->body.hash_join.max_rows : 0);
+	const uint32_t eff_max_rows = max_rows_;
 	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
 		build_key_layout, build_layout, eff_max_rows);
-	const HashJoinMatchMode join_mode = desc_ != nullptr
-		? desc_->body.hash_join.join_mode : join_mode_;
-	/* The worker has no planner-local probe_stage_. Its aliases retain the
-	 * selected probe path even when fewer workers start than requested. */
-	const bool has_partition_probe = probe_stage_ != nullptr ||
-		std::any_of(desc_list_.begin(), desc_list_.end(), [](const OpDescriptor *desc) {
-			return desc != nullptr && desc->kind == OpKind::HASH_JOIN_PROBE;
-		});
+	const HashJoinMatchMode join_mode = join_mode_;
+	const bool has_partition_probe = has_partition_probe_;
 	payload->build_partition_count = HashJoinChoosePartitionCount(
 		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
@@ -1045,24 +987,15 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	pg_atomic_init_u32(&payload->combine_partitions_done, 0);
 	pg_atomic_init_u32(&payload->finalize_partitions_done, 0);
 	payload->combined = false;
-	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
-		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-		: (desc_ != nullptr && DsaPointerIsValid(desc_->body.hash_join.output_columns)
-			? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, desc_->body.hash_join.output_columns))
-			: nullptr);
-	const uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
-		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
-	const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
-	const SerializedExprProgramDesc filter_program_desc = (filter_program_desc_.n_exprs > 0)
-		? filter_program_desc_
-		: (desc_ != nullptr ? desc_->body.hash_join.filter_program : SerializedExprProgramDesc{});
+	const HashJoinOutputColumnDesc *output_columns = output_columns_;
+	const uint16_t output_column_count = output_column_count_;
+	const uint16_t n_filter_inputs = n_filter_inputs_;
 	const bool payload_rows_unused =
 		(join_mode == HashJoinMatchMode::ANTI ||
 		 join_mode == HashJoinMatchMode::SEMI) &&
 		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
 		n_filter_inputs == 0 &&
-		filter_program_desc.n_exprs == 0;
+		filter_program_.Empty();
 	payload->build_rows_use_keys =
 		LayoutsEqual(build_key_layout, build_layout) ||
 		payload_rows_unused;
@@ -1171,10 +1104,8 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<HashJoinGlobalSinkState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
 	state->probe_key_layout_dp = left_key_layout_dp_;
 	state->build_key_layout_dp = right_key_layout_dp_;
-	state->output_columns_dp = output_columns_dp_;
 	state->build_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
 	const uint8_t n_rf = n_runtime_filters();
@@ -1185,21 +1116,11 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		state->runtime_filter_key_idx[rfi] = runtime_filter_key_idx(rfi);
 		state->runtime_filters[rfi] = ResolveRuntimeFilter(ctx.dsa, state->runtime_filter_dps[rfi]);
 	}
-	if (!DsaPointerIsValid(state->probe_key_layout_dp) && desc_ != nullptr)
-		state->probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
-	if (!DsaPointerIsValid(state->build_key_layout_dp) && desc_ != nullptr)
-		state->build_key_layout_dp = desc_->body.hash_join.right_key_layout;
-	if (!DsaPointerIsValid(state->build_layout_dp) && desc_ != nullptr)
-		state->build_layout_dp = desc_->body.hash_join.right_payload_layout;
-	if (!DsaPointerIsValid(state->output_columns_dp) && desc_ != nullptr)
-		state->output_columns_dp = desc_->body.hash_join.output_columns;
-	state->probe_key_layout = ResolveLayout(ctx.dsa, state->probe_key_layout_dp);
-	state->build_key_layout = ResolveLayout(ctx.dsa, state->build_key_layout_dp);
-	state->build_layout = ResolveLayout(ctx.dsa, state->build_layout_dp);
-	state->output_column_count = output_column_count_ > 0 ? output_column_count_ :
-		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
-	if (DsaPointerIsValid(state->output_columns_dp) && state->output_column_count > 0)
-		state->output_columns = static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, state->output_columns_dp));
+	state->probe_key_layout = left_key_layout_;
+	state->build_key_layout = right_key_layout_;
+	state->build_layout = right_payload_layout_;
+	state->output_column_count = output_column_count_;
+	state->output_columns = state->output_column_count > 0 ? output_columns_ : nullptr;
 	if (state->probe_key_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join missing probe-side key layout");
 	if (state->build_key_layout == nullptr)
@@ -2064,7 +1985,7 @@ PhysicalHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	}
 
-	if (LayoutHasStringRef(global.build_key_layout))
+	if (TdcLayoutHasAnyString(global.build_key_layout))
 	{
 		const uint32_t local_row_count = pg_atomic_read_u32(&local.build_keys->row_count);
 		if (local_row_count != pg_atomic_read_u32(&local.build_rows->row_count))
@@ -2186,8 +2107,7 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 		/* Exact scalar keys replace the salt array, avoiding key-segment I/O
 		 * on probe. Bound the extra resident directory bytes for this join;
 		 * larger builds retain the ordinary spillable-key path. */
-		const bool nkm = null_keys_match_ ||
-			(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
+		const bool nkm = null_keys_match_;
 		const bool cache_keys = !nkm && integer_key && buffer_state != nullptr &&
 			all_partition_rows * (key_col.width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
 		const uint32_t entry_bytes = cache_keys ? key_col.width : sizeof(uint16_t);

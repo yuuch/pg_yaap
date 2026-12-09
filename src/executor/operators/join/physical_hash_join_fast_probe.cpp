@@ -24,7 +24,7 @@ HashJoinSalt(uint64_t hash)
 
 static inline const TdcColumnDesc *
 FindRightColumnBySlotAndKind(const TupleDataLayout *right_layout,
-			     uint8_t input_chunk_slot,
+			     uint16_t input_chunk_slot,
 			     yaap::core::PhysicalType phys,
 			     uint16_t *out_col_idx = nullptr)
 {
@@ -88,7 +88,7 @@ InBankColumn(const PipelineChunk &in, uint16_t slot)
 
 template <typename T>
 static inline T
-InBankValue(const PipelineChunk &in, uint8_t slot, uint16_t row)
+InBankValue(const PipelineChunk &in, uint16_t slot, uint16_t row)
 {
 	if constexpr (std::is_same_v<T, uint8_t>)
 		return in.get_uint8(slot, row);
@@ -167,7 +167,7 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
                    uint16_t out_row_base,
                    uint16_t batch_count)
 {
-	const uint8_t out_slot = desc.output_chunk_slot;
+	const uint16_t out_slot = desc.output_chunk_slot;
 	if (desc.side == HashJoinOutputSide::LEFT)
 	{
 		if (left_chunk == nullptr)
@@ -177,7 +177,7 @@ CopyBatchScalarCol(const PipelineChunk *left_chunk,
 			out.validity(out_slot).set_range_null(out_row_base, batch_count);
 			return;
 		}
-		const uint8_t in_slot = desc.input_chunk_slot;
+		const uint16_t in_slot = desc.input_chunk_slot;
 		if (out_row_base == 0 && batch_count >= 4 && left_chunk->is_constant(in_slot))
 		{
 			const bool is_n = left_chunk->is_null(in_slot, 0);
@@ -525,7 +525,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 
 		state.fast_key_kind = (probe_col.kind == TdcColumnKind::INT32) ? 1 : 2;
 		state.probe_key_is_int32 = (probe_col.kind == TdcColumnKind::INT32);
-		state.probe_chunk_slot = static_cast<uint8_t>(probe_col.src_col_idx);
+		state.probe_chunk_slot = probe_col.src_col_idx;
 		state.build_key_offset = build_col.offset;
 		state.build_key_layout = build_key_layout;
 		state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
@@ -543,8 +543,8 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		    p0.src_col_idx < kDataChunkMaxSlots && p1.src_col_idx < kDataChunkMaxSlots)
 		{
 			state.fast_key_kind = 3;
-			state.probe_chunk_slot = static_cast<uint8_t>(p0.src_col_idx);
-			state.probe_chunk_slot2 = static_cast<uint8_t>(p1.src_col_idx);
+			state.probe_chunk_slot = p0.src_col_idx;
+			state.probe_chunk_slot2 = p1.src_col_idx;
 			state.build_key_offset = b0.offset;
 			state.build_key_offset2 = b1.offset;
 			state.build_key_layout = build_key_layout;

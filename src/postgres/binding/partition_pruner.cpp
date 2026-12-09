@@ -23,6 +23,7 @@ extern "C" {
 #include "core/expression/expr_compiler.hpp"
 #include "core/expression/expression.hpp"
 #include "core/types/decimal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 
@@ -47,6 +48,12 @@ struct RelCloseGuard {
 			relation_close(rel, mode);
 	}
 };
+
+inline Relation
+OpenRelationGuarded(Oid relid, LOCKMODE lockmode)
+{
+	return InvokePgKernelCall([&]() { return relation_open(relid, lockmode); });
+}
 
 struct RawConstraint {
 	size_t col_idx = 0;
@@ -366,8 +373,10 @@ ComputeSurvivingChildIndices(Relation rel,
 							 const std::vector<RawConstraint> &constraints,
 							 const yaap::core::TypeRegistry &reg)
 {
-	PartitionDesc partdesc = RelationGetPartitionDesc(rel, /*omit_detached=*/true);
-	PartitionKey key = RelationGetPartitionKey(rel);
+	PartitionDesc partdesc = InvokePgKernelCall([&]() {
+		return RelationGetPartitionDesc(rel, /*omit_detached=*/true);
+	});
+	PartitionKey key = InvokePgKernelCall([&]() { return RelationGetPartitionKey(rel); });
 	if (partdesc == nullptr || partdesc->nparts <= 0)
 		return {};
 	if (key == nullptr || partdesc->boundinfo == nullptr)
@@ -471,8 +480,10 @@ ComputeSurvivingChildIndices(Relation rel,
 						break;
 					}
 					bool is_equal = false;
-					const int off = partition_list_bsearch(
-						&key->partsupfunc[0], key->partcollation, boundinfo, d, &is_equal);
+					const int off = InvokePgKernelCall([&]() {
+						return partition_list_bsearch(
+							&key->partsupfunc[0], key->partcollation, boundinfo, d, &is_equal);
+					});
 					if (off >= 0 && is_equal)
 						step_off[off] = true;
 					else if (partition_bound_has_default(boundinfo))
@@ -496,7 +507,9 @@ ComputeSurvivingChildIndices(Relation rel,
 			std::vector<bool> step_off(static_cast<size_t>(boundinfo->ndatums), false);
 			bool step_def = false;
 			bool is_equal = false;
-			int off = partition_list_bsearch(&key->partsupfunc[0], key->partcollation, boundinfo, d, &is_equal);
+			int off = InvokePgKernelCall([&]() {
+				return partition_list_bsearch(&key->partsupfunc[0], key->partcollation, boundinfo, d, &is_equal);
+			});
 
 			switch (c.cmp_kind)
 			{
@@ -595,8 +608,10 @@ ComputeSurvivingChildIndices(Relation rel,
 				step_off.assign(n_offsets, false);
 
 				bool is_equal = false;
-				int off = partition_range_datum_bsearch(
-					key->partsupfunc, key->partcollation, boundinfo, 1, &d, &is_equal);
+				int off = InvokePgKernelCall([&]() {
+					return partition_range_datum_bsearch(
+						key->partsupfunc, key->partcollation, boundinfo, 1, &d, &is_equal);
+				});
 				int minoff = 0;
 				int maxoff = boundinfo->ndatums;
 
@@ -813,8 +828,10 @@ ComputeSurvivingChildIndices(Relation rel,
 				{
 					Datum d = (Datum) 0;
 					bool isnull = true;
-					const uint64 h = compute_partition_hash_value(
-						1, key->partsupfunc, key->partcollation, &d, &isnull);
+					const uint64 h = InvokePgKernelCall([&]() {
+						return compute_partition_hash_value(
+							1, key->partsupfunc, key->partcollation, &d, &isnull);
+					});
 					const int idx = boundinfo->indexes[h % greatest_modulus];
 					for (int p = 0; p < partdesc->nparts; ++p)
 						child_keep[p] = child_keep[p] && (p == idx);
@@ -828,8 +845,10 @@ ComputeSurvivingChildIndices(Relation rel,
 					bool isnull = false;
 					if (!PgEdgeCodec::ValueToDatum(c.value, typid0, typmod0, reg, d, isnull) || isnull)
 						continue;
-					const uint64 h = compute_partition_hash_value(
-						1, key->partsupfunc, key->partcollation, &d, &isnull);
+					const uint64 h = InvokePgKernelCall([&]() {
+						return compute_partition_hash_value(
+							1, key->partsupfunc, key->partcollation, &d, &isnull);
+					});
 					const int idx = boundinfo->indexes[h % greatest_modulus];
 					for (int p = 0; p < partdesc->nparts; ++p)
 						child_keep[p] = child_keep[p] && (p == idx);
@@ -952,7 +971,9 @@ CollectSurvivingLeafOids(Relation cur_rel,
 		return;
 	}
 
-	PartitionDesc partdesc = RelationGetPartitionDesc(cur_rel, /*omit_detached=*/true);
+	PartitionDesc partdesc = InvokePgKernelCall([&]() {
+		return RelationGetPartitionDesc(cur_rel, /*omit_detached=*/true);
+	});
 	if (partdesc == nullptr || partdesc->nparts <= 0)
 		return;
 
@@ -962,7 +983,7 @@ CollectSurvivingLeafOids(Relation cur_rel,
 		if (idx < 0 || idx >= partdesc->nparts)
 			continue;
 		const Oid child_oid = partdesc->oids[idx];
-		RelCloseGuard child_guard{relation_open(child_oid, AccessShareLock), NoLock};
+		RelCloseGuard child_guard{OpenRelationGuarded(child_oid, AccessShareLock), NoLock};
 		if (child_guard.rel != nullptr)
 			CollectSurvivingLeafOids(child_guard.rel, root_td, constraints, reg, out_oids);
 	}
@@ -981,7 +1002,7 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 	if (parent_relid == 0 || in_partitions.empty() || filters.empty())
 		return in_partitions;
 
-	RelCloseGuard parent_guard{relation_open(static_cast<Oid>(parent_relid), AccessShareLock), NoLock};
+	RelCloseGuard parent_guard{OpenRelationGuarded(static_cast<Oid>(parent_relid), AccessShareLock), NoLock};
 	Relation parent = parent_guard.rel;
 	if (parent == nullptr || parent->rd_rel == nullptr ||
 		parent->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)

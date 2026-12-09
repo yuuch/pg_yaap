@@ -57,6 +57,9 @@ bool InferExprType(const yaap::Expression *expr,
 /* Optional resolver for runtime-only leaf expressions (e.g., BOUND_SQL_VALUE / BOUND_PARAM). */
 using RuntimeValueResolver = std::function<bool(const yaap::Expression &, Value &)>;
 
+/* Optional compile-time binder that maps BOUND_PARAM / BOUND_SQL_VALUE to a RuntimeParamTable slot. */
+using RuntimeParamBinder = std::function<bool(const yaap::Expression &, uint32_t &out_slot_idx, LogicalType &out_type)>;
+
 /* Compile `expr` into `program`, allocating output slots starting from `next_output_slot`. */
 bool CompileExpr(const yaap::Expression *expr,
 				 ExprProgram &program,
@@ -65,12 +68,14 @@ bool CompileExpr(const yaap::Expression *expr,
 				 const std::vector<MaterializedExprSlot> *cache,
 				 ExprCompileResult &out,
 				 bool force_new_output_slot = false,
-				 const RuntimeValueResolver *runtime_resolver = nullptr);
+				 const RuntimeValueResolver *runtime_resolver = nullptr,
+				 const RuntimeParamBinder *runtime_param_binder = nullptr);
 
 /* Compile filter predicates in `filters` (including `kInConstSet` runs) into `out_program`. */
 bool CompileFilterProgram(const std::vector<yaap::Expression *> &filters,
 						  const std::vector<ExprInputColumn> &inputs,
 						  ExprProgram &out_program,
-						  const RuntimeValueResolver *runtime_resolver = nullptr);
+						  const RuntimeValueResolver *runtime_resolver = nullptr,
+						  const RuntimeParamBinder *runtime_param_binder = nullptr);
 
 }  // namespace yaap::core

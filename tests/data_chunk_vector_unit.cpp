@@ -525,7 +525,7 @@ TestVectorizedKleeneFilterAndLazyChaining()
 		f1_prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint16_t>(kS + 7), 0, 0});
 	}
 
-	PhysicalFilter filter1(InvalidDsaPointer, std::move(f1_prog));
+	PhysicalFilter filter1(std::move(f1_prog));
 	ExecCtx ctx{};
 	auto state1 = filter1.GetOperatorState(ctx);
 	assert(filter1.AcceptsEncodedVectors());
@@ -559,7 +559,7 @@ TestVectorizedKleeneFilterAndLazyChaining()
 		f2_prog.AppendStep(s_gt, &gt_args);
 		f2_prog.exprs.push_back(BoundExprDesc{0, 2, static_cast<uint16_t>(kS + 1), 0, 0});
 	}
-	PhysicalFilter filter2(InvalidDsaPointer, std::move(f2_prog));
+	PhysicalFilter filter2(std::move(f2_prog));
 	auto state2 = filter2.GetOperatorState(ctx);
 	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *state2);
 	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
@@ -1312,7 +1312,7 @@ TestDictionaryFilterDomain()
 		prog.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint16_t>(kS + 9), 0, 0});
 	}
 
-	PhysicalFilter filter(InvalidDsaPointer, std::move(prog));
+	PhysicalFilter filter(std::move(prog));
 	ExecCtx ctx{};
 	auto st = filter.GetOperatorState(ctx);
 	const auto res = filter.ExecuteInPlace(ctx, chunk, *st);
@@ -1370,7 +1370,7 @@ TestDictionaryFilterDomain()
 		prog2.exprs.push_back(BoundExprDesc{first, 2, static_cast<uint16_t>(kS + 3), 0, 0});
 	}
 
-	PhysicalFilter filter2(InvalidDsaPointer, std::move(prog2));
+	PhysicalFilter filter2(std::move(prog2));
 	auto st2 = filter2.GetOperatorState(ctx);
 	const auto res2 = filter2.ExecuteInPlace(ctx, chunk, *st2);
 	assert(res2 == OperatorResultType::HAVE_MORE_OUTPUT);
@@ -1467,6 +1467,35 @@ TestDataChunk20Invariants()
 	wide.reset_pool_lease();
 	assert(wide.column_capacity() == 0);
 	assert(wide.count == 0 && !wide.has_selection);
+
+	/* 6. Slots >= 2048 (legacy scratch boundary) never alias MSB-tagged ExprScratchBank slots. */
+	Chunk ultra_wide;
+	ultra_wide.count = 2;
+	ultra_wide.int64_col(2048)[0] = 204800;
+	ultra_wide.int64_col(2048)[1] = 204801;
+	ultra_wide.int64_col(4096)[0] = 409600;
+	ultra_wide.int64_col(4096)[1] = 409601;
+	ultra_wide.set_valid(2048, 0);
+	ultra_wide.set_valid(2048, 1);
+	ultra_wide.set_valid(4096, 0);
+	ultra_wide.set_valid(4096, 1);
+
+	yaap::core::ExprScratchBank scratch_bank;
+	scratch_bank.ReserveSlots(140);
+	yaap::core::EvalBatchArena batch_arena(ultra_wide, &scratch_bank);
+
+	const uint16_t sc0 = yaap::core::MakeExprScratchSlot(0);
+	const uint16_t sc130 = yaap::core::MakeExprScratchSlot(130);
+	assert(yaap::core::IsExprScratchSlot(sc0) && yaap::core::ExprScratchSlotIndex(sc0) == 0);
+	assert(yaap::core::IsExprScratchSlot(sc130) && yaap::core::ExprScratchSlotIndex(sc130) == 130);
+	assert(!yaap::core::IsExprScratchSlot(2048) && !yaap::core::IsExprScratchSlot(4096));
+
+	batch_arena.EnsureInt64Slot(sc0)[0] = -111;
+	batch_arena.EnsureInt64Slot(sc130)[0] = -999;
+	assert(batch_arena.TryInt64Slot(2048)[0] == 204800);
+	assert(batch_arena.TryInt64Slot(4096)[0] == 409600);
+	assert(batch_arena.TryInt64Slot(sc0)[0] == -111);
+	assert(batch_arena.TryInt64Slot(sc130)[0] == -999);
 }
 
 int

@@ -53,38 +53,23 @@ public:
 
 class PhysicalDelimScan final : public PhysicalOperator {
 public:
-	PhysicalDelimScan(dsa_pointer input_schema_dp,
-	                  dsa_pointer shared_payload_dp,
-	                  std::unique_ptr<PhysicalOperator> producer_sink = nullptr,
-	                  OpDescriptor *desc = nullptr)
+	explicit PhysicalDelimScan(dsa_pointer shared_payload_dp)
 		: PhysicalOperator(PhysicalOperatorType::DELIM_SCAN)
-		, input_schema_dp_(input_schema_dp)
 		, shared_payload_dp_(shared_payload_dp)
-		, producer_sink_(std::move(producer_sink))
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
 
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
-	dsa_pointer input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	OpDescriptor *desc() const { return desc_; }
-	const PgVector<OpDescriptor *> &descs() const { return desc_list_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }
 
 private:
-	dsa_pointer                       input_schema_dp_;
-	dsa_pointer                       shared_payload_dp_;
-	std::unique_ptr<PhysicalOperator> producer_sink_;
-	OpDescriptor                     *desc_ = nullptr;
-	PgVector<OpDescriptor *>          desc_list_;
+	dsa_pointer shared_payload_dp_;
 };
 
 }  /* namespace pipeline */
@@ -107,18 +92,22 @@ void FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp);
 void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_pointer src_payload_dp);
 class PhysicalMaterialize final : public PhysicalOperator {
 public:
- PhysicalMaterialize(dsa_pointer layout, dsa_pointer payload,
-                     PhysicalMaterialize *producer = nullptr,
+ PhysicalMaterialize(const TupleDataLayout *layout,
+                     dsa_pointer layout_dp,
+                     dsa_pointer payload,
                      dsa_pointer scan = InvalidDsaPointer,
-                     OpDescriptor *desc = nullptr,
                      bool sink_only = false)
- : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), producer(producer), desc_(desc), sink_only_(sink_only) {}
+ : PhysicalOperator(PhysicalOperatorType::MATERIALIZE)
+ , layout(layout)
+ , layout_dp(layout_dp)
+ , payload_dp(payload)
+ , scan_dp(scan)
+ , sink_only_(sink_only) {}
  bool IsSource() const override { return !sink_only_; }
- bool IsSink() const override { return sink_only_ || producer == nullptr; }
+ bool IsSink() const override { return true; }
  bool ParallelSource() const override { return true; }
  int MaxThreads(ExecCtx &) const override { return 0; }
  bool CombineIsTrivial() const override { return true; }
- void BuildPipelines(Pipeline &, MetaPipeline &) override;
  std::unique_ptr<GlobalSinkState> GetGlobalSinkState(ExecCtx &) override;
  std::unique_ptr<LocalSinkState> GetLocalSinkState(ExecCtx &, GlobalSinkState &) override;
  SinkResultType SinkChunk(ExecCtx &, PipelineChunk &, OperatorSinkInput &) override;
@@ -127,22 +116,11 @@ public:
  std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
  SourceResultType GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;
  void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
- void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
-  auto sink = std::make_unique<PhysicalMaterialize>(branch_layout_dp, payload_dp, nullptr, InvalidDsaPointer);
-  sink->AddChild(std::move(branch_op));
-  union_branch_sinks.push_back(std::move(sink));
- }
+ const TupleDataLayout *layout = nullptr;
  dsa_pointer layout_dp, payload_dp, scan_dp;
- PhysicalMaterialize *producer;
- Pipeline *producer_pipeline = nullptr;
- PgVector<std::unique_ptr<PhysicalMaterialize>> union_branch_sinks;
- PgVector<Pipeline *> union_producer_pipelines;
- OpDescriptor *desc() const { return desc_; }
- void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
  bool sink_only() const { return sink_only_; }
 
 private:
- OpDescriptor *desc_ = nullptr;
  bool sink_only_ = false;
 };
 }

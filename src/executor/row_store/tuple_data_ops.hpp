@@ -18,6 +18,12 @@
 
 #include <cstdint>
 
+namespace yaap {
+namespace core {
+struct RuntimeParamTableView;
+}
+}
+
 namespace pg_yaap {
 namespace buffer {
 struct YaapBufferSharedState;
@@ -89,7 +95,8 @@ void Gather(const TupleDataLayout *layout,
             const uint8_t *row_ptr,
             PipelineChunk &chunk,
             uint16_t row_idx,
-            dsa_area *dsa = nullptr);
+            dsa_area *dsa = nullptr,
+            const yaap::core::RuntimeParamTableView *runtime_params = nullptr);
 
 /*
  * GatherDense:
@@ -102,7 +109,8 @@ void GatherDense(const TupleDataLayout *layout,
                  const uint8_t *row_ptr,
                  PipelineChunk &chunk,
                  uint16_t row_idx,
-                 dsa_area *dsa = nullptr);
+                 dsa_area *dsa = nullptr,
+                 const yaap::core::RuntimeParamTableView *runtime_params = nullptr);
 
 /*
  * HashGroup:
@@ -323,7 +331,8 @@ void GatherAggListState(const TupleDataLayout *layout,
                         PipelineChunk &chunk,
                         uint16_t out_col,
                         uint16_t row_idx,
-                        dsa_area *dsa);
+                        dsa_area *dsa,
+                        const yaap::core::RuntimeParamTableView *runtime_params = nullptr);
 void FreeAggListBlocksForTdc(dsa_area *dsa,
                              const TupleDataLayout *layout,
                              TupleDataCollection *tdc,

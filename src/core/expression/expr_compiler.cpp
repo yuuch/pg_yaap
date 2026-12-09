@@ -491,12 +491,14 @@ public:
 				 uint16_t &next_output_slot,
 				 const std::vector<ExprInputColumn> &inputs,
 				 const std::vector<MaterializedExprSlot> *cache,
-				 const RuntimeValueResolver *runtime_resolver = nullptr)
+				 const RuntimeValueResolver *runtime_resolver = nullptr,
+				 const RuntimeParamBinder *runtime_param_binder = nullptr)
 		: program_(program),
 		  next_output_slot_(next_output_slot),
 		  inputs_(inputs),
 		  cache_(cache),
-		  runtime_resolver_(runtime_resolver)
+		  runtime_resolver_(runtime_resolver),
+		  runtime_param_binder_(runtime_param_binder)
 	{}
 
 	bool CompileRoot(const Expression *expr,
@@ -507,10 +509,7 @@ public:
 		if (expr == nullptr)
 			return false;
 
-		static_assert(kExprScratchSlotCount == 64,
-					  "free_scratch_mask_ assumes 64 scratch slots");
-		free_scratch_mask_ = ~uint64_t{0};
-		pinned_cse_mask_ = 0;
+		ResetScratchAllocator();
 		mask_branch_depth_ = 0;
 		local_cse_.clear();
 		cse_candidates_.clear();
@@ -563,7 +562,8 @@ public:
 		const size_t saved_funcs = program_.func_bindings.size();
 		const size_t saved_blob = program_.host_func_blob.size();
 		const uint16_t saved_out_slot = next_output_slot_;
-		const uint64_t saved_scratch_mask = free_scratch_mask_;
+		const uint16_t saved_max_scratch = program_.max_scratch_slots;
+		const std::vector<uint64_t> saved_scratch_words = free_scratch_words_;
 		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 
 		auto rollback = [&]() {
@@ -572,9 +572,10 @@ public:
 			program_.const_bytes.resize(saved_bytes);
 			program_.func_bindings.resize(saved_funcs);
 			program_.host_func_blob.resize(saved_blob);
+			program_.max_scratch_slots = saved_max_scratch;
 			next_output_slot_ = saved_out_slot;
-			free_scratch_mask_ = saved_scratch_mask;
-			pinned_cse_mask_ = 0;
+			free_scratch_words_ = saved_scratch_words;
+			ClearPinnedCseMask();
 			mask_branch_depth_ = 0;
 			local_cse_.clear();
 			cse_candidates_.clear();
@@ -595,7 +596,7 @@ public:
 			return false;
 		}
 
-		if (!keep_output_in_scratch && (val_op.slot >= kExprMaxChunkSlots || force_new_output_slot))
+		if (!keep_output_in_scratch && (IsExprScratchSlot(val_op.slot) || force_new_output_slot))
 		{
 			if (next_output_slot_ >= kExprMaxChunkSlots)
 			{
@@ -605,7 +606,7 @@ public:
 			const StepOperand old_op = val_op;
 			const uint16_t dst_slot = next_output_slot_++;
 			const bool can_retarg_last =
-				val_op.slot >= kExprScratchSlotBase &&
+				IsExprScratchSlot(val_op.slot) &&
 				!IsCsePinnedSlot(val_op.slot) &&
 				program_.steps.size() > saved_steps &&
 				program_.steps.back().kind != StepKind::MASK_CASE_END &&
@@ -666,8 +667,7 @@ public:
 		if (keep_output_in_scratch)
 			ReleaseScratchOperand(val_op);
 
-		free_scratch_mask_ |= pinned_cse_mask_;
-		pinned_cse_mask_ = 0;
+		ReleaseAllPinnedCseSlots();
 		local_cse_.clear();
 		cse_candidates_.clear();
 		mask_branch_depth_ = 0;
@@ -711,10 +711,7 @@ public:
 		if (exprs == nullptr || count < 4)
 			return false;
 
-		static_assert(kExprScratchSlotCount == 64,
-					  "free_scratch_mask_ assumes 64 scratch slots");
-		free_scratch_mask_ = ~uint64_t{0};
-		pinned_cse_mask_ = 0;
+		ResetScratchAllocator();
 		mask_branch_depth_ = 0;
 		local_cse_.clear();
 		cse_candidates_.clear();
@@ -725,7 +722,8 @@ public:
 		const size_t saved_funcs = program_.func_bindings.size();
 		const size_t saved_blob = program_.host_func_blob.size();
 		const uint16_t saved_out_slot = next_output_slot_;
-		const uint64_t saved_scratch_mask = free_scratch_mask_;
+		const uint16_t saved_max_scratch = program_.max_scratch_slots;
+		const std::vector<uint64_t> saved_scratch_words = free_scratch_words_;
 		const uint16_t first_step = static_cast<uint16_t>(saved_steps);
 
 		auto rollback = [&]() {
@@ -734,9 +732,10 @@ public:
 			program_.const_bytes.resize(saved_bytes);
 			program_.func_bindings.resize(saved_funcs);
 			program_.host_func_blob.resize(saved_blob);
+			program_.max_scratch_slots = saved_max_scratch;
 			next_output_slot_ = saved_out_slot;
-			free_scratch_mask_ = saved_scratch_mask;
-			pinned_cse_mask_ = 0;
+			free_scratch_words_ = saved_scratch_words;
+			ClearPinnedCseMask();
 			mask_branch_depth_ = 0;
 			local_cse_.clear();
 			cse_candidates_.clear();
@@ -750,7 +749,7 @@ public:
 			return false;
 		}
 
-		if (!keep_output_in_scratch && val_op.slot >= kExprMaxChunkSlots)
+		if (!keep_output_in_scratch && IsExprScratchSlot(val_op.slot))
 		{
 			if (next_output_slot_ >= kExprMaxChunkSlots)
 			{
@@ -759,7 +758,7 @@ public:
 			}
 			const StepOperand old_op = val_op;
 			const uint16_t dst_slot = next_output_slot_++;
-			if (val_op.slot >= kExprScratchSlotBase &&
+			if (IsExprScratchSlot(val_op.slot) &&
 				program_.steps.size() > saved_steps &&
 				program_.steps.back().out.slot == val_op.slot)
 			{
@@ -839,13 +838,46 @@ private:
 		}
 	};
 
+	void ResetScratchAllocator()
+	{
+		free_scratch_words_.assign(1u, ~uint64_t{0});
+		pinned_cse_words_.assign(1u, uint64_t{0});
+	}
+
+	void ClearPinnedCseMask() noexcept
+	{
+		std::fill(pinned_cse_words_.begin(), pinned_cse_words_.end(), uint64_t{0});
+	}
+
+	void ReleaseAllPinnedCseSlots() noexcept
+	{
+		const size_t n = std::min(free_scratch_words_.size(), pinned_cse_words_.size());
+		for (size_t i = 0; i < n; ++i)
+		{
+			free_scratch_words_[i] |= pinned_cse_words_[i];
+			pinned_cse_words_[i] = 0;
+		}
+	}
+
+	void PinCseScratchSlot(uint16_t slot)
+	{
+		if (!IsExprScratchSlot(slot))
+			return;
+		const uint16_t idx = ExprScratchSlotIndex(slot);
+		const size_t w = static_cast<size_t>(idx >> 6);
+		if (w >= pinned_cse_words_.size())
+			pinned_cse_words_.resize(w + 1u, uint64_t{0});
+		pinned_cse_words_[w] |= (uint64_t{1} << (idx & 63u));
+	}
+
 	bool IsCsePinnedSlot(uint16_t slot) const noexcept
 	{
-		constexpr uint16_t kBase = kExprScratchSlotBase;
-		constexpr uint16_t kEnd = kBase + kExprScratchSlotCount;
-		if (slot < kBase || slot >= kEnd)
+		if (!IsExprScratchSlot(slot))
 			return false;
-		return (pinned_cse_mask_ & (uint64_t{1} << (slot - kBase))) != 0;
+		const uint16_t idx = ExprScratchSlotIndex(slot);
+		const size_t w = static_cast<size_t>(idx >> 6);
+		return w < pinned_cse_words_.size() &&
+			   (pinned_cse_words_[w] & (uint64_t{1} << (idx & 63u))) != 0;
 	}
 
 	bool IsCseCandidate(const Expression *e, uint64_t hash) const
@@ -1040,25 +1072,46 @@ private:
 
 	uint16_t AllocScratchSlot()
 	{
-		if (free_scratch_mask_ == 0)
+		size_t w = 0;
+		while (w < free_scratch_words_.size() && free_scratch_words_[w] == 0)
+			++w;
+		if (w == free_scratch_words_.size())
+		{
+			if (w * 64u >= kExprMaxScratchSlots)
+			{
+				ok_ = false;
+				return 0;
+			}
+			free_scratch_words_.push_back(~uint64_t{0});
+			pinned_cse_words_.push_back(uint64_t{0});
+		}
+		const int bit_idx = __builtin_ctzll(free_scratch_words_[w]);
+		const size_t full_idx = w * 64u + static_cast<size_t>(bit_idx);
+		if (full_idx >= kExprMaxScratchSlots)
 		{
 			ok_ = false;
 			return 0;
 		}
-		const int idx = __builtin_ctzll(free_scratch_mask_);
-		free_scratch_mask_ &= ~(uint64_t{1} << idx);
-		return static_cast<uint16_t>(kExprScratchSlotBase + idx);
+		free_scratch_words_[w] &= ~(uint64_t{1} << bit_idx);
+		const uint16_t idx16 = static_cast<uint16_t>(full_idx);
+		if (static_cast<uint16_t>(idx16 + 1u) > program_.max_scratch_slots)
+			program_.max_scratch_slots = static_cast<uint16_t>(idx16 + 1u);
+		return MakeExprScratchSlot(idx16);
 	}
 
 	void ReleaseScratchSlot(uint16_t slot) noexcept
 	{
-		constexpr uint16_t kBase = kExprScratchSlotBase;
-		constexpr uint16_t kEnd = kBase + kExprScratchSlotCount;
-		if (slot >= kBase && slot < kEnd)
+		if (!IsExprScratchSlot(slot))
+			return;
+		const uint16_t idx = ExprScratchSlotIndex(slot);
+		const size_t w = static_cast<size_t>(idx >> 6);
+		if (w < free_scratch_words_.size())
 		{
-			const uint64_t bit = uint64_t{1} << (slot - kBase);
-			if ((pinned_cse_mask_ & bit) == 0)
-				free_scratch_mask_ |= bit;
+			const uint64_t bit = uint64_t{1} << (idx & 63u);
+			const bool pinned = (w < pinned_cse_words_.size()) &&
+				((pinned_cse_words_[w] & bit) != 0);
+			if (!pinned)
+				free_scratch_words_[w] |= bit;
 		}
 	}
 
@@ -2122,8 +2175,9 @@ private:
 			const size_t ck_bytes = program_.const_bytes.size();
 			const size_t ck_funcs = program_.func_bindings.size();
 			const size_t ck_blob = program_.host_func_blob.size();
-			const uint64_t ck_mask = free_scratch_mask_;
-			const uint64_t ck_pinned = pinned_cse_mask_;
+			const uint16_t ck_max_scratch = program_.max_scratch_slots;
+			const std::vector<uint64_t> ck_words = free_scratch_words_;
+			const std::vector<uint64_t> ck_pinned = pinned_cse_words_;
 			const size_t ck_local_cse = local_cse_.size();
 			if (TryCompileInConstSet(raw_ptrs.data(), raw_ptrs.size(), is_and, out) && ok_)
 				return true;
@@ -2132,8 +2186,9 @@ private:
 			program_.const_bytes.resize(ck_bytes);
 			program_.func_bindings.resize(ck_funcs);
 			program_.host_func_blob.resize(ck_blob);
-			free_scratch_mask_ = ck_mask;
-			pinned_cse_mask_ = ck_pinned;
+			program_.max_scratch_slots = ck_max_scratch;
+			free_scratch_words_ = ck_words;
+			pinned_cse_words_ = ck_pinned;
 			local_cse_.resize(ck_local_cse);
 			ok_ = true;
 		}
@@ -2552,6 +2607,22 @@ private:
 
 		if (cast->bound_fn.IsValid())
 		{
+			if (cast->bound_fn.IsNative() &&
+			    cast->bound_fn.native_kernel_id == NativeKernelId::kCopySlot)
+			{
+				const uint16_t s = AllocScratchSlot();
+				if (!ok_)
+					return false;
+				out = MakeStepOperand(s, ret_lt);
+				SerializedExprStep cp{};
+				cp.kind = StepKind::COPY_SLOT;
+				cp.out = out;
+				std::vector<StepOperand> args{child_op};
+				if (!EmitStep(cp, &args))
+					return false;
+				ReleaseScratchOperand(child_op);
+				return true;
+			}
 			std::vector<StepOperand> child_ops{child_op};
 			return EmitScalarCall(cast->bound_fn, child_ops, ret_lt, out);
 		}
@@ -2642,12 +2713,10 @@ private:
 				return false;
 		}
 		if (compiled && ok_ && check_cse && mask_branch_depth_ == 0 &&
-			out.slot >= kExprScratchSlotBase &&
+			IsExprScratchSlot(out.slot) &&
 			IsCseCandidate(expr, cse_hash))
 		{
-			const uint16_t slot16 = static_cast<uint16_t>(out.slot);
-			constexpr uint16_t kBase = kExprScratchSlotBase;
-			pinned_cse_mask_ |= (uint64_t{1} << (slot16 - kBase));
+			PinCseScratchSlot(out.slot);
 			local_cse_.push_back(LocalCseEntry{expr, cse_hash, out});
 		}
 		return compiled;
@@ -2658,8 +2727,9 @@ private:
 	const std::vector<ExprInputColumn> &inputs_;
 	const std::vector<MaterializedExprSlot> *cache_;
 	const RuntimeValueResolver *runtime_resolver_ = nullptr;
-	uint64_t free_scratch_mask_ = ~uint64_t{0};
-	uint64_t pinned_cse_mask_ = 0;
+	const RuntimeParamBinder *runtime_param_binder_ = nullptr;
+	std::vector<uint64_t> free_scratch_words_{~uint64_t{0}};
+	std::vector<uint64_t> pinned_cse_words_{uint64_t{0}};
 	uint32_t mask_branch_depth_ = 0;
 	std::vector<CseCandidate> cse_candidates_;
 	std::vector<LocalCseEntry> local_cse_;
@@ -2671,6 +2741,26 @@ private:
 bool
 ExprCompiler::CompileRuntimeValueLeaf(const Expression *expr, StepOperand &out)
 {
+	if (runtime_param_binder_ != nullptr && (*runtime_param_binder_))
+	{
+		uint32_t param_slot = 0;
+		LogicalType lt = expr->return_type;
+		if (!(*runtime_param_binder_)(*expr, param_slot, lt) || !lt.IsValid())
+			return false;
+		/* Normalize BPCHAR runtime parameters to STRING bank so multi-byte UTF-8
+		 * values promote single-byte BPCHAR(1) column operands via kChar1ByteToStr. */
+		if (lt.id == LogicalTypeId::BPCHAR && lt.IsSingleByteChar())
+			lt.flags &= ~kFlagBpcharSingleByte;
+		const uint16_t slot = AllocScratchSlot();
+		if (!ok_)
+			return false;
+		out = MakeStepOperand(slot, lt);
+		SerializedExprStep step{};
+		step.kind = StepKind::LOAD_RUNTIME_PARAM;
+		step.out = out;
+		step.imm_u64 = static_cast<uint64_t>(param_slot);
+		return EmitStep(step);
+	}
 	if (runtime_resolver_ == nullptr || !(*runtime_resolver_))
 		return false;
 	Value val;
@@ -2750,7 +2840,9 @@ InferExprType(const Expression *expr,
 		out_type = expr->return_type;
 		if (out_type.id == LogicalTypeId::BPCHAR && out_type.IsSingleByteChar())
 		{
-			if (expr->type == ExpressionType::BOUND_CASE)
+			if (expr->type == ExpressionType::BOUND_CASE ||
+				expr->type == ExpressionType::BOUND_PARAM ||
+				expr->type == ExpressionType::BOUND_SQL_VALUE)
 				out_type.flags &= ~kFlagBpcharSingleByte;
 			else if (expr->type == ExpressionType::BOUND_CAST &&
 					 static_cast<const BoundCastExpression *>(expr)->bound_fn.IsNative())
@@ -2861,9 +2953,10 @@ CompileExpr(const Expression *expr,
 			const std::vector<MaterializedExprSlot> *cache,
 			ExprCompileResult &out,
 			bool force_new_output_slot,
-			const RuntimeValueResolver *runtime_resolver)
+			const RuntimeValueResolver *runtime_resolver,
+			const RuntimeParamBinder *runtime_param_binder)
 {
-	ExprCompiler compiler(program, next_output_slot, inputs, cache, runtime_resolver);
+	ExprCompiler compiler(program, next_output_slot, inputs, cache, runtime_resolver, runtime_param_binder);
 	return compiler.CompileRoot(expr, force_new_output_slot, out, false);
 }
 
@@ -2871,7 +2964,8 @@ bool
 CompileFilterProgram(const std::vector<Expression *> &filters,
 					 const std::vector<ExprInputColumn> &inputs,
 					 ExprProgram &out_program,
-					 const RuntimeValueResolver *runtime_resolver)
+					 const RuntimeValueResolver *runtime_resolver,
+					 const RuntimeParamBinder *runtime_param_binder)
 {
 	out_program = ExprProgram{};
 	std::vector<const Expression *> conjuncts;
@@ -2885,7 +2979,7 @@ CompileFilterProgram(const std::vector<Expression *> &filters,
 		return true;
 
 	uint16_t next_output_slot = 0;
-	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver);
+	ExprCompiler compiler(out_program, next_output_slot, inputs, nullptr, runtime_resolver, runtime_param_binder);
 	for (size_t i = 0; i < conjuncts.size();)
 	{
 		ExprCompileResult res{};

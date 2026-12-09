@@ -12,10 +12,26 @@ namespace pg_yaap {
 namespace {
 
 void
+CollectLogicalTypeDeps(const yaap::core::LogicalType &lt, OptimizerPlanBundle &bundle)
+{
+	if (!lt.IsValid())
+		return;
+	if (lt.collation_tag != 0)
+		AppendUniquePlanOid(bundle.inval_collation_oids, lt.collation_tag);
+	if (lt.id == yaap::core::LogicalTypeId::EXTERNAL && lt.ext_handle != yaap::core::kInvalidTypeHandle)
+	{
+		const auto *ext = bundle.type_registry.Find(lt.ext_handle);
+		if (ext != nullptr && ext->host_type_tag != 0)
+			AppendUniquePlanOid(bundle.inval_type_oids, ext->host_type_tag);
+	}
+}
+
+void
 CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 {
 	if (expr == nullptr)
 		return;
+	CollectLogicalTypeDeps(expr->return_type, bundle);
 	switch (expr->type)
 	{
 		case yaap::ExpressionType::BOUND_FUNCTION:
@@ -52,7 +68,11 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			if (agg.filter_expr)
 				CollectExprPlanDeps(agg.filter_expr.get(), bundle);
 			for (const auto &ok : agg.order_by)
+			{
+				if (ok.collation_tag != 0)
+					AppendUniquePlanOid(bundle.inval_collation_oids, ok.collation_tag);
 				CollectExprPlanDeps(ok.expr.get(), bundle);
+			}
 			for (const auto &da : agg.direct_args)
 				CollectExprPlanDeps(da.get(), bundle);
 			break;
@@ -91,6 +111,19 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			CollectExprPlanDeps(cast.child.get(), bundle);
 			break;
 		}
+		case yaap::ExpressionType::BOUND_PARAM:
+		{
+			const auto &p = static_cast<const yaap::BoundParamExpression &>(*expr);
+			AppendUniquePlanOid(bundle.inval_type_oids, p.type_tag);
+			AppendUniquePlanOid(bundle.inval_collation_oids, p.collation_tag);
+			break;
+		}
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+		{
+			const auto &sv = static_cast<const yaap::BoundSqlValueExpression &>(*expr);
+			AppendUniquePlanOid(bundle.inval_type_oids, sv.type_tag);
+			break;
+		}
 		default:
 			break;
 	}
@@ -120,6 +153,8 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(scan.relid));
 			for (const auto &leaf : scan.partitions)
 				AppendUniquePlanOid(bundle.relation_oids, static_cast<uint32_t>(leaf.relid));
+			for (const auto &ct : scan.column_types)
+				CollectLogicalTypeDeps(ct.logical_type, bundle);
 			for (const yaap::Expression *e : scan.filters)
 				CollectExprPlanDeps(e, bundle);
 			break;

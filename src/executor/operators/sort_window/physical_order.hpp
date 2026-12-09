@@ -57,9 +57,6 @@ struct OrderSharedPayload
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area             *dsa = nullptr;
-	OpDescriptor         *desc = nullptr;
-	dsa_pointer           sort_keys_dp = InvalidDsaPointer;
-	dsa_pointer           key_layout_dp = InvalidDsaPointer;
 	dsa_pointer           payload_layout_dp = InvalidDsaPointer;
 	dsa_pointer           shared_payload_dp = InvalidDsaPointer;
 	OrderSharedPayload   *shared_payload = nullptr;
@@ -109,39 +106,37 @@ struct OrderSortIndices {
 
 class PhysicalOrder final : public PhysicalOperator {
 public:
-	/*
-	 * Step 6 contract delta: Order now receives serialized key/payload layouts
-	 * instead of relying on Q1-specific row PODs. The sink/source bodies remain
-	 * placeholder stubs for the later real sort implementation.
-	 */
-	explicit PhysicalOrder(dsa_pointer sort_keys_dp = InvalidDsaPointer,
+	explicit PhysicalOrder(const SortKeyDesc *sort_keys = nullptr,
 	                       uint16_t n_sort_keys = 0,
-	                       dsa_pointer key_layout_dp = InvalidDsaPointer,
+	                       const TupleDataLayout *key_layout = nullptr,
+	                       const TupleDataLayout *payload_layout = nullptr,
 	                       dsa_pointer payload_layout_dp = InvalidDsaPointer,
 	                       dsa_pointer shared_payload_dp = InvalidDsaPointer,
 	                       uint32_t max_rows = 256,
-	                       OpDescriptor *desc = nullptr,
 	                       uint64_t limit_count = 0,
 	                       uint64_t limit_offset = 0,
 	                       bool limit_with_ties = false,
-	                       bool has_limit = false)
+	                       bool has_limit = false,
+	                       uint16_t limit_param_slot = UINT16_MAX,
+	                       uint16_t offset_param_slot = UINT16_MAX)
 		: PhysicalOperator(PhysicalOperatorType::ORDER)
-		, sort_keys_dp_(sort_keys_dp)
+		, sort_keys_(sort_keys)
 		, n_sort_keys_(n_sort_keys)
-		, key_layout_dp_(key_layout_dp)
+		, key_layout_(key_layout)
+		, payload_layout_(payload_layout)
 		, payload_layout_dp_(payload_layout_dp)
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
 		, limit_count_(limit_count)
 		, limit_offset_(limit_offset)
+		, limit_param_slot_(limit_param_slot)
+		, offset_param_slot_(offset_param_slot)
 		, limit_with_ties_(limit_with_ties)
 		, has_limit_(has_limit)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 	bool CombineIsTrivial() const override { return true; }
 
@@ -159,33 +154,34 @@ public:
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 	void                               ClearSharedPayloadHandle() { shared_payload_dp_ = InvalidDsaPointer; }
 
-	dsa_pointer                        sort_keys_dp() const { return sort_keys_dp_; }
+	const SortKeyDesc                 *sort_keys() const { return sort_keys_; }
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
-	dsa_pointer                        key_layout_dp() const { return key_layout_dp_; }
+	const TupleDataLayout             *key_layout() const { return key_layout_; }
+	const TupleDataLayout             *payload_layout() const { return payload_layout_; }
 	dsa_pointer                        payload_layout_dp() const { return payload_layout_dp_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
 	uint64_t                           limit_count() const { return limit_count_; }
 	uint64_t                           limit_offset() const { return limit_offset_; }
+	uint16_t                           limit_param_slot() const { return limit_param_slot_; }
+	uint16_t                           offset_param_slot() const { return offset_param_slot_; }
 	bool                               limit_with_ties() const { return limit_with_ties_; }
 	bool                               has_limit() const { return has_limit_; }
-	OpDescriptor                      *desc() const { return desc_; }
-	const PgVector<OpDescriptor *>    &descs() const { return desc_list_; }
-	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; desc_list_.push_back(desc); }  /* see physical_hash_aggregate.hpp Fix A2 */
 
 private:
-	dsa_pointer   sort_keys_dp_;
-	uint16_t      n_sort_keys_;
-	dsa_pointer   key_layout_dp_;
-	dsa_pointer   payload_layout_dp_;
-	dsa_pointer   shared_payload_dp_;
-	uint32_t      max_rows_;
-	uint64_t      limit_count_;
-	uint64_t      limit_offset_;
-	bool          limit_with_ties_;
-	bool          has_limit_;
-	OpDescriptor *desc_;
-	PgVector<OpDescriptor *> desc_list_;
+	const SortKeyDesc     *sort_keys_ = nullptr;
+	uint16_t               n_sort_keys_;
+	const TupleDataLayout *key_layout_ = nullptr;
+	const TupleDataLayout *payload_layout_ = nullptr;
+	dsa_pointer            payload_layout_dp_;
+	dsa_pointer            shared_payload_dp_;
+	uint32_t               max_rows_;
+	uint64_t               limit_count_;
+	uint64_t               limit_offset_;
+	uint16_t               limit_param_slot_;
+	uint16_t               offset_param_slot_;
+	bool                   limit_with_ties_;
+	bool                   has_limit_;
 };
 
 }  /* namespace pipeline */

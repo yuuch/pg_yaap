@@ -33,7 +33,6 @@ private:
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalAggregate& op);
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOrder& op);
 
-    std::vector<Expression*> BorrowExpressions(const std::vector<std::unique_ptr<Expression>>& expressions);
     size_t EstimateCardinality(LogicalOperator& op);
 
     std::map<size_t, std::vector<PhysicalOperator::OutputColumn>> cte_outputs_;

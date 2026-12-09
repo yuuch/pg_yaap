@@ -13,9 +13,9 @@ namespace pipeline {
 
 struct HashJoinResolvedOutputColumn {
 	HashJoinOutputSide side = HashJoinOutputSide::LEFT;
-	uint8_t input_chunk_slot = 0;
+	uint16_t input_chunk_slot = 0;
 	yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
-	uint8_t output_chunk_slot = 0;
+	uint16_t output_chunk_slot = 0;
 	uint8_t flags = kHashJoinOutFlagNone;
 	uint16_t right_col_idx = UINT16_MAX;
 	const TdcColumnDesc *right_col = nullptr;
@@ -39,8 +39,8 @@ struct HashJoinFastProbeState {
 	bool fast_batch_enabled = false;
 	bool probe_key_is_int32 = false;
 	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32 */
-	uint8_t probe_chunk_slot = 0;
-	uint8_t probe_chunk_slot2 = 0;
+	uint16_t probe_chunk_slot = 0;
+	uint16_t probe_chunk_slot2 = 0;
 	uint16_t build_key_offset = 0;
 	uint16_t build_key_offset2 = 0;
 	uint16_t output_column_count = 0;
@@ -66,7 +66,7 @@ struct HashJoinSimpleBatchFilter {
 	bool active = false;
 	bool is_int64 = false;
 	yaap::core::CmpKind cmp_op = yaap::core::CmpKind::EQ;
-	uint8_t probe_slot = 0;
+	uint16_t probe_slot = 0;
 	uint16_t build_col_offset = 0;
 	uint16_t build_col_idx = UINT16_MAX;
 	const TupleDataLayout *build_layout = nullptr;
