@@ -1045,12 +1045,24 @@ bool DecorrelateDependentJoin::PushDownJoin(
                 return false;
             }
             break;
-        default:
-            if (!PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters) ||
-                !PushDownCorrelatedNode(plan->children[1], allowed_tables, local_lifted_filters)) {
+        case JOIN_SEMI:
+        case JOIN_ANTI:
+        case JOIN_MARK:
+            if (right_has_correlation || !join_conditions_are_local) {
+                return false;
+            }
+            if (left_has_correlation &&
+                !PushDownCorrelatedNode(plan->children[0], allowed_tables, local_lifted_filters)) {
                 return false;
             }
             break;
+        case JOIN_SINGLE:
+            if (left_has_correlation || right_has_correlation || !join_conditions_are_local) {
+                return false;
+            }
+            break;
+        default:
+            return false;
     }
 
     ExtractCorrelatedExpressions(join->conditions, allowed_tables, local_lifted_filters);
