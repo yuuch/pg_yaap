@@ -2550,27 +2550,6 @@ WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::Ya
 	}
 }
 
-dsa_pointer
-CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys)
-{
-	const uint32_t parts = (n_partition_keys == 0) ? 1u : 32u;
-	const dsa_pointer payload_dp = dsa_allocate0(dsa, sizeof(WindowSharedPayload));
-	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(dsa, payload_dp));
-	payload->partition_count = parts;
-	payload->partition_mask = parts - 1u;
-	payload->finalized = false;
-	pg_atomic_init_u32(&payload->next_partition, 0);
-	pg_atomic_init_u32(&payload->active_pinners, 0);
-	pg_atomic_init_u64(&payload->pinned_bytes, 0);
-	payload->partitions_dp = dsa_allocate0(dsa, static_cast<size_t>(parts) * sizeof(WindowPartitionShared));
-	payload->arena_dp = InvalidDsaPointer;
-	auto *part_arr = static_cast<WindowPartitionShared *>(dsa_get_address(dsa, payload->partitions_dp));
-	for (uint32_t p = 0; p < parts; ++p)
-		pg_atomic_init_u64(&part_arr[p].chains_head, InvalidDsaPointer);
-	return payload_dp;
-}
-
-
 int
 PhysicalWindow::MaxThreads(ExecCtx &ctx) const
 {

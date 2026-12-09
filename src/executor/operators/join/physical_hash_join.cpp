@@ -1,5 +1,6 @@
 #include "operators/join/physical_hash_join_internal.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -2121,24 +2122,7 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 				(unsigned long long) buffer_state->hard_limit)));
 		/* Reserve atomically before allocating maps or arrays. Several
 		 * partition builders can reach this point concurrently. */
-		uint32_t attempts = 0;
-		bool evicted_for_directory = false;
-		while (!buffer::YaapBufferTryChargeExternalBytes(buffer_state, directory_bytes))
-		{
-			CHECK_FOR_INTERRUPTS();
-			if (EvictOneHashJoinSegment(ctx, buffer::YaapSegmentHandle{}, 0))
-			{
-				evicted_for_directory = true;
-				attempts = 0;
-				continue;
-			}
-			if (++attempts >= 10000)
-				ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
-					errmsg("pg_yaap: insufficient memory for radix hash join partition directory after spilling")));
-			pg_usleep(kHashJoinSegmentWaitPollUs);
-		}
-		if (evicted_for_directory)
-			dsa_trim(ctx.dsa);
+		RuntimeAcquireExternalBytes(ctx, directory_bytes, "radix hash join partition directory");
 		part.directory_charged_bytes = directory_bytes;
 		part.build_row_slots_dp = YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(part.row_count) * sizeof(uint32_t));
@@ -2452,25 +2436,9 @@ PhysicalHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("pg_yaap: hash join directory exceeds query memory limit")));
 				/* The build-row index is needed while its payload remains
-				 * spillable. Free enough published build pages before reserving
-				 * this non-spillable directory, then reload pages on probe. */
-				while (buffer::YaapBufferResidentBytes(buffer_state) >
-					   buffer_state->hard_limit - directory_bytes)
-				{
-					if (!EvictOneHashJoinSegment(ctx, buffer::YaapSegmentHandle{}, 0))
-						break;
-				}
-				if (buffer::YaapBufferResidentBytes(buffer_state) >
-					buffer_state->hard_limit - directory_bytes)
-					ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
-						errmsg("pg_yaap: insufficient memory for hash join directory after spilling build pages"),
-						errdetail("requested %llu bytes; %llu of %llu bytes remain resident",
-							(unsigned long long) directory_bytes,
-							(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
-							(unsigned long long) buffer_state->hard_limit)));
-				dsa_trim(ctx.dsa);
-				buffer::YaapBufferChargeExternalBytes(buffer_state, directory_bytes,
-				"hash join directory");
+				 * spillable. Evict published build pages as needed before
+				 * reserving this non-spillable directory, then reload on probe. */
+				RuntimeAcquireExternalBytes(ctx, directory_bytes, "hash join directory");
 			global.payload->directory_charged_bytes += directory_bytes;
 			global.payload->hash_table_dp = YaapDsaAllocate(ctx.dsa,
 				static_cast<size_t>(hash_capacity) * sizeof(uint32_t));

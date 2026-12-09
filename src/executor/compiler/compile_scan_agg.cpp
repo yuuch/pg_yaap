@@ -483,7 +483,7 @@ CompileDummyScanNode(const PhysicalDummyScan &scan,
 
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::DUMMY_SCAN;
-	out.pipeline_id = lctx.builder->EmitLeafSource(desc, pipeline::SharedPayloadKind::DUMMY_SCAN);
+	out.pipeline_id = lctx.builder->EmitLeafSource(desc);
 	out.cols = {ColumnRef{scan.table_index, yaap::ProjectionIndex{0}}};
 	out.schema = std::move(schema);
 	out.outputs = scan.outputs;
@@ -605,8 +605,7 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 	val_desc.kind = pipeline::OpKind::VALUES_SCAN;
 	val_desc.body.values_scan.output_schema = output_schema_off;
 	val_desc.body.values_scan.row_programs = lctx.builder->arena().AppendSlice(packed_rows.data(), packed_rows.size());
-	out.pipeline_id = lctx.builder->EmitLeafSource(
-		val_desc, pipeline::SharedPayloadKind::VALUES_SCAN, total_rows);
+	out.pipeline_id = lctx.builder->EmitLeafSource(val_desc);
 	out.cols = std::move(cols);
 	out.schema = std::move(schema);
 	out.outputs = std::move(outputs);
@@ -1001,8 +1000,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 	agg_sink.body.hash_agg.max_groups = std::max<uint32_t>(static_cast<uint32_t>(producer_child.estimated_groups), 1024u);
 	agg_sink.body.hash_agg.perfect_hash_capacity = 0;
 	const pipeline::OperatorId agg_op_id = lctx.builder->AllocOperatorId();
-	const pipeline::SharedChannelId agg_ch_id = lctx.builder->AllocChannel(
-		agg_op_id, pipeline::SharedPayloadKind::HASH_AGG_PREALLOC);
+	const pipeline::SharedChannelId agg_ch_id = lctx.builder->AllocChannel(agg_op_id);
 	agg_sink.operator_id = agg_op_id;
 	agg_sink.shared_channel_id = agg_ch_id;
 	agg_sink.secondary_channel_id = pipeline::kInvalidRuntimeId;
@@ -1171,7 +1169,6 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 				const pipeline::SharedChannelId ch_id = lctx.builder->AllocChannel(
 					op_id,
 					pipeline::SharedPayloadKind::EXTERNAL_MATERIALIZE,
-					0, 0, {},
 					ext.external_key);
 				pipeline::OpDescriptor mat_src{};
 				mat_src.kind = pipeline::OpKind::MATERIALIZE;
@@ -1970,10 +1967,7 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (fuse_direct_union)
 	{
 		const pipeline::OperatorId win_src_op_id = lctx.builder->AllocOperatorId();
-		const pipeline::SharedChannelId win_ch_id = lctx.builder->AllocChannel(
-			win_src_op_id,
-			pipeline::SharedPayloadKind::WINDOW_FUSED,
-			static_cast<uint32_t>(part_key_indices.size()));
+		const pipeline::SharedChannelId win_ch_id = lctx.builder->AllocChannel(win_src_op_id);
 
 		for (uint32_t dep_pid : child_pipe.depends_on)
 		{

@@ -38,8 +38,6 @@ struct WindowSharedPayload {
 	dsa_pointer      arena_dp;
 };
 
-dsa_pointer CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys);
-
 class WindowGlobalSinkState final : public GlobalSinkState {
 public:
 	dsa_pointer            layout_dp = InvalidDsaPointer;

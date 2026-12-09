@@ -163,6 +163,21 @@ PhysicalDummyScan::MaxThreads(ExecCtx &ctx) const
 	return 1;
 }
 
+void
+PhysicalDummyScan::InitializeSharedSourceState(ExecCtx &ctx)
+{
+	const dsa_pointer existing = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_
+		: LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(existing))
+		return;
+	const dsa_pointer fresh_dp = dsa_allocate0(ctx.dsa, sizeof(DummyScanSharedPayload));
+	auto *payload = ResolveDummyPayload(ctx.dsa, fresh_dp);
+	pg_atomic_init_u32(&payload->emitted, 0);
+	shared_payload_dp_ = fresh_dp;
+	StoreSharedPayloadOnDescriptor(this, fresh_dp);
+}
+
 
 std::unique_ptr<GlobalSourceState>
 PhysicalDummyScan::GetGlobalSourceState(ExecCtx &ctx)
@@ -215,12 +230,31 @@ PhysicalValuesScan::MaxThreads(ExecCtx &ctx) const
 		? shared_payload_dp_
 		: LoadSharedPayloadFromDescriptor(this);
 	ValuesScanSharedPayload *payload = ResolveValuesPayload(ctx.dsa, payload_dp);
-	if (payload == nullptr || payload->total_rows <= PIPELINE_DEFAULT_CHUNK_SIZE)
+	const uint32_t total_rows = payload != nullptr
+		? payload->total_rows
+		: static_cast<uint32_t>(row_programs_.size());
+	if (total_rows <= PIPELINE_DEFAULT_CHUNK_SIZE)
 		return 1;
-	const uint32_t max_chunks = (payload->total_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) /
+	const uint32_t max_chunks = (total_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) /
 		PIPELINE_DEFAULT_CHUNK_SIZE;
 	return std::max(1, std::min(static_cast<int>(ExecutionWorkerCount(ctx)),
 		static_cast<int>(max_chunks)));
+}
+
+void
+PhysicalValuesScan::InitializeSharedSourceState(ExecCtx &ctx)
+{
+	const dsa_pointer existing = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_
+		: LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(existing))
+		return;
+	const dsa_pointer fresh_dp = dsa_allocate0(ctx.dsa, sizeof(ValuesScanSharedPayload));
+	auto *payload = ResolveValuesPayload(ctx.dsa, fresh_dp);
+	pg_atomic_init_u32(&payload->next_row, 0);
+	payload->total_rows = static_cast<uint32_t>(row_programs_.size());
+	shared_payload_dp_ = fresh_dp;
+	StoreSharedPayloadOnDescriptor(this, fresh_dp);
 }
 
 

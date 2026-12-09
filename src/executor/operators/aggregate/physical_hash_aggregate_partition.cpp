@@ -776,7 +776,7 @@ TryInitSegmentBackedTdc(ExecCtx &ctx, HashAggPartition &part,
 		ctx.control == nullptr ||
 		!DsaPointerIsValid(ctx.control->shared_segment_arena_root))
 		return false;
-	if (!allow_wide_worker_strings && LayoutHasStringRef(layout) && EffectiveWorkerCount(ctx) > 4)
+	if (!allow_wide_worker_strings && TdcLayoutHasAnyString(layout) && EffectiveWorkerCount(ctx) > 4)
 		return false;
 	while (row_capacity >= 256u && !SegmentBackingFits(ctx, layout, row_capacity))
 		row_capacity /= 2u;
@@ -817,7 +817,7 @@ TryInitSegmentBackedTdc(ExecCtx &ctx, HashAggPartition &part,
 			uint64_t scaled_rows = (static_cast<uint64_t>(row_capacity) * usable) / cur_payload;
 			if (scaled_rows > kMaxSegmentBackedRows)
 				scaled_rows = kMaxSegmentBackedRows;
-			if (LayoutHasStringRef(layout))
+			if (TdcLayoutHasAnyString(layout))
 			{
 				uint64_t scaled_heap = TupleDataCollectionDefaultHeapCapacity(
 					layout, static_cast<uint32_t>(scaled_rows));
@@ -1237,7 +1237,7 @@ GrowTdcForPartition(ExecCtx &ctx,
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
 
-	if (old_count > 0 && !LayoutHasStringRef(layout) && !TdcLayoutHasStringAgg(layout))
+	if (old_count > 0 && !TdcLayoutHasAnyString(layout) && !TdcLayoutHasStringAgg(layout))
 	{
 		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
 			TupleDataCollectionGetRowConst(old_tdc, 0),
@@ -1347,7 +1347,7 @@ GrowLocalTdc(ExecCtx &ctx,
 		layout_dp,
 		heap_capacity);
 
-	if (old_count > 0 && !LayoutHasStringRef(layout) && !TdcLayoutHasStringAgg(layout))
+	if (old_count > 0 && !TdcLayoutHasAnyString(layout) && !TdcLayoutHasStringAgg(layout))
 	{
 		std::memcpy(TupleDataCollectionGetRow(new_tdc, 0),
 			TupleDataCollectionGetRowConst(old_tdc, 0),
@@ -1489,7 +1489,7 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 	const uint32_t count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&local_tdc->row_count));
 	if (count == 0)
 		return;
-	const bool has_strings = LayoutHasStringRef(global.layout);
+	const bool has_strings = TdcLayoutHasAnyString(global.layout);
 	constexpr uint32_t kCombineBatch = 64;
 	std::array<uint64_t, kCombineBatch> hashes;
 
@@ -1604,7 +1604,7 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 {
 	if (new_count == 0)
 		return;
-	const bool has_group_strings = LayoutHasStringRef(global.layout);
+	const bool has_group_strings = TdcLayoutHasAnyString(global.layout);
 	uint64_t req_group_heap = 0;
 	if (has_group_strings)
 	{
@@ -1705,7 +1705,7 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 	uint16_t distinct_agg_idx = UINT16_MAX;
 	(void) IsSingleCountDistinctFastPath(global.layout, &distinct_agg_idx);
 	const bool keyed = (global.layout->column_count > 0);
-	const bool has_strings = LayoutHasStringRef(global.distinct_layout);
+	const bool has_strings = TdcLayoutHasAnyString(global.distinct_layout);
 	HashAggPartition &distinct_part = global.distinct_partitions[part_idx];
 	TupleDataCollection *distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
 	AggregateHashTable *distinct_aht = ResolveAht(ctx.dsa, distinct_part.aht_dp);

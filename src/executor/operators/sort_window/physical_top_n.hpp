@@ -63,7 +63,8 @@ public:
 	             const SortKeyDesc *sort_keys,
 	             uint16_t n_sort_keys,
 	             dsa_pointer shared_payload_dp,
-	             uint32_t max_rows)
+	             uint32_t max_rows,
+	             uint32_t offset_rows = 0)
 		: PhysicalOperator(PhysicalOperatorType::TOP_N)
 		, input_schema_(input_schema)
 		, layout_(layout)
@@ -72,12 +73,14 @@ public:
 		, n_sort_keys_(n_sort_keys)
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
+		, offset_rows_(offset_rows)
 	{}
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
+	void                               InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkResultType                     SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;
@@ -107,6 +110,7 @@ private:
 	uint16_t                n_sort_keys_;
 	dsa_pointer             shared_payload_dp_;
 	uint32_t                max_rows_;
+	uint32_t                offset_rows_ = 0;
 };
 
 }  /* namespace pipeline */

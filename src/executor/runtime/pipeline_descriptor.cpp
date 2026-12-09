@@ -192,7 +192,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.top_n.sort_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.top_n.n_sort_keys,
 				primary_payload_dp,
-				op.body.top_n.max_rows);
+				op.body.top_n.max_rows,
+				op.body.top_n.offset_rows);
 
 		case OpKind::WINDOW:
 			return std::make_unique<PhysicalWindow>(
@@ -487,35 +488,6 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 				case SharedPayloadKind::NONE:
 					break;
 
-				case SharedPayloadKind::DUMMY_SCAN:
-				{
-					payload_dp = dsa_allocate0(dsa, sizeof(DummyScanSharedPayload));
-					auto *p = static_cast<DummyScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
-					pg_atomic_init_u32(&p->emitted, 0);
-					break;
-				}
-
-				case SharedPayloadKind::VALUES_SCAN:
-				{
-					payload_dp = dsa_allocate0(dsa, sizeof(ValuesScanSharedPayload));
-					auto *p = static_cast<ValuesScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
-					pg_atomic_init_u32(&p->next_row, 0);
-					p->total_rows = spec.param_u32_0;
-					break;
-				}
-
-				case SharedPayloadKind::LIMIT:
-				{
-					payload_dp = dsa_allocate0(dsa, sizeof(LimitSharedPayload));
-					auto *p = static_cast<LimitSharedPayload *>(dsa_get_address(dsa, payload_dp));
-					pg_atomic_init_u64(&p->claimed_rows, 0);
-					break;
-				}
-
-				case SharedPayloadKind::HASH_AGG_PREALLOC:
-					payload_dp = dsa_allocate0(dsa, sizeof(HashAggSharedPayload));
-					break;
-
 				case SharedPayloadKind::MATERIALIZE:
 				{
 					payload_dp = CreateMaterializeShared(dsa);
@@ -539,30 +511,6 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 						auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
 						pg_atomic_fetch_add_u32(&sh->remaining_consumers, spec.consumer_count);
 					}
-					break;
-				}
-
-				case SharedPayloadKind::WINDOW_FUSED:
-					payload_dp = CreateWindowSharedPayload(dsa, static_cast<uint16_t>(spec.param_u32_0));
-					break;
-
-				case SharedPayloadKind::TOP_N:
-				{
-					const uint32_t keep_rows = spec.param_u32_0;
-					const auto *layout = spec.layout_rel_off.Resolve<TupleDataLayout>(aligned_dst, plan.size());
-					const dsa_pointer layout_dp = ResolveArenaDsaPointer(aligned_dp, spec.layout_rel_off);
-					if (layout == nullptr || !DsaPointerIsValid(layout_dp))
-						elog(ERROR, "pg_yaap: TopN channel missing TupleDataLayout in CompiledPlanImage");
-					payload_dp = dsa_allocate0(dsa, sizeof(TopNSharedPayload));
-					auto *sp = static_cast<TopNSharedPayload *>(dsa_get_address(dsa, payload_dp));
-					LWLockInitialize(&sp->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-					sp->sort_indices_dp = InvalidDsaPointer;
-					sp->finalized = false;
-					sp->offset_rows = spec.param_u32_1;
-					const uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout, keep_rows);
-					sp->tdc_dp = TupleDataCollectionAllocate(dsa, keep_rows, layout->row_width, heap_cap);
-					auto *global_tdc = static_cast<TupleDataCollection *>(dsa_get_address(dsa, sp->tdc_dp));
-					TupleDataCollectionInit(global_tdc, keep_rows, layout->row_width, layout_dp, heap_cap);
 					break;
 				}
 

@@ -28,6 +28,7 @@ public:
 	bool ParallelSource() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
+	void                               InitializeSharedSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
@@ -53,6 +54,7 @@ public:
 	bool ParallelSource() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
+	void                               InitializeSharedSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;

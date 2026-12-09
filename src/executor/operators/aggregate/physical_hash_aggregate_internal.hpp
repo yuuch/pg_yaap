@@ -35,7 +35,6 @@ namespace pg_yaap {
 namespace pipeline {
 namespace hash_agg_detail {
 
-inline constexpr int64_t kDenseAggAvgScaleFactor = 1000000000000LL;
 inline constexpr uint32_t kMaxSegmentBackedRows = 32768;
 inline constexpr uint32_t kInitialGlobalPartitionRows = 16384;
 inline constexpr uint32_t kMinLocalSegmentBackedRows = 32768;
@@ -166,12 +165,6 @@ ResolveBufferState(const ExecCtx &ctx)
 		return nullptr;
 	return static_cast<buffer::YaapBufferSharedState *>(
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-}
-
-inline bool
-LayoutHasStringRef(const TupleDataLayout *layout)
-{
-	return TdcLayoutHasAnyString(layout);
 }
 
 inline uint32_t

@@ -202,7 +202,6 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 	const pipeline::SharedChannelId sink_ch_id = builder.AllocChannel(
 		sink_op_id,
 		pipeline::SharedPayloadKind::EXTERNAL_MATERIALIZE,
-		0, 0, {},
 		kEpochOutputSpoolExternalKey);
 	pipeline::OpDescriptor mat_sink{};
 	mat_sink.kind = pipeline::OpKind::MATERIALIZE;
@@ -641,7 +640,6 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 	const pipeline::SharedChannelId sink_ch_id = builder.AllocChannel(
 		sink_op_id,
 		pipeline::SharedPayloadKind::EXTERNAL_MATERIALIZE,
-		0, 0, {},
 		kEpochOutputSpoolExternalKey);
 	pipeline::OpDescriptor mat_sink{};
 	mat_sink.kind = pipeline::OpKind::MATERIALIZE;

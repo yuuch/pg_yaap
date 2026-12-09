@@ -567,12 +567,12 @@ GatherImpl(const TupleDataLayout *layout,
 			if (!yaap::core::agg_kernels::Int64MinMaxOps::FinalizeSentinel(
 					row_ptr + agg.offset, agg.kind == TdcAggKind::MAX_NUMERIC, v))
 			{
-				chunk.int64_col(out_col)[row_idx] = 0;
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, 0);
 				chunk.set_null(out_col, row_idx);
 			}
 			else
 			{
-				chunk.int64_col(out_col)[row_idx] = v;
+				WriteChunkFromSignedInt64(chunk, out_col, row_idx, agg.output_phys, v);
 				if (yaap::core::IsDecimalSpecial(v))
 					chunk.set_dec_may_have_special(out_col);
 				chunk.set_valid(out_col, row_idx);

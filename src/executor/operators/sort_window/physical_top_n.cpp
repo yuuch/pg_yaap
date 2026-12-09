@@ -568,6 +568,33 @@ PhysicalTopN::MaxThreads(ExecCtx &ctx) const
 	return static_cast<int>(ExecutionWorkerCount(ctx));
 }
 
+void
+PhysicalTopN::InitializeSharedSinkState(ExecCtx &ctx)
+{
+	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_
+		: LoadSharedPayloadFromDescriptor(this);
+	if (DsaPointerIsValid(payload_dp))
+		return;
+	if (layout_ == nullptr)
+		elog(ERROR, "pg_yaap: top-N initialize missing layout");
+
+	payload_dp = dsa_allocate0(ctx.dsa, sizeof(TopNSharedPayload));
+	auto *sp = static_cast<TopNSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	LWLockInitialize(&sp->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	sp->sort_indices_dp = InvalidDsaPointer;
+	sp->finalized = false;
+	sp->offset_rows = offset_rows_;
+
+	const uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout_, max_rows_);
+	sp->tdc_dp = TupleDataCollectionAllocate(ctx.dsa, max_rows_, layout_->row_width, heap_cap);
+	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, sp->tdc_dp));
+	TupleDataCollectionInit(tdc, max_rows_, layout_->row_width, layout_dp_, heap_cap);
+
+	shared_payload_dp_ = payload_dp;
+	StoreSharedPayloadOnDescriptor(this, payload_dp);
+}
+
 std::unique_ptr<GlobalSinkState>
 PhysicalTopN::GetGlobalSinkState(ExecCtx &ctx)
 {

@@ -376,11 +376,8 @@ uint64_t ChooseBatch(ExecCtx &ctx, PhysicalHashJoin &join, HashJoinSharedPayload
 }
 
 void ChargeBatchDirectory(ExecCtx &ctx, PhysicalHashJoin &join, uint64_t bytes) {
-	while (!buffer::YaapBufferTryChargeExternalBytes(Budget(ctx), bytes)) {
-		CHECK_FOR_INTERRUPTS();
-		if (!join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{}))
-			elog(ERROR, "pg_yaap: insufficient memory for batch hash directory");
-	}
+	(void) join;
+	RuntimeAcquireExternalBytes(ctx, bytes, "batch hash directory");
 }
 
 dsa_pointer CreateBatch(ExecCtx &ctx, PhysicalHashJoin &join, HashJoinSharedPayload *build, uint64_t mask) {
@@ -1273,11 +1270,8 @@ void CopyHybridInputRow(ExecCtx &ctx, PhysicalHashJoin &join, HybridProbeState &
 					const auto ref = in.get_string_ref(slot, row);
 					if (!ref.is_inline()) {
 						const uint64_t charge = static_cast<uint64_t>(ref.len);
-						while (!buffer::YaapBufferTryChargeExternalBytes(state.buffer_budget, charge)) {
-							CHECK_FOR_INTERRUPTS();
-							if (!join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{}))
-								elog(ERROR, "pg_yaap: hybrid string chunk exceeds query memory limit");
-						}
+						(void) join;
+						RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
 						state.chunk_charged_bytes += charge;
 					}
 					out.string_col(slot)[dst] = out.store_column_string_bytes(slot, in.get_string_ptr(slot, row), ref.len);
