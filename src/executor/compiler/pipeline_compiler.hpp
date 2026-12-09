@@ -29,8 +29,9 @@ CompileOptimizerPlan(QueryDesc *queryDesc,
  * (TryBuildOptimizerPlanCpp). Populates bundle.cached_explain_text and
  * bundle.precompiled_cache (runtime param specs + precompiled expression cache).
  */
-void
-PreCompileOptimizerPlan(OptimizerPlanBundle &bundle);
+bool
+PreCompileOptimizerPlan(OptimizerPlanBundle &bundle,
+                        std::string *out_failure_reason = nullptr);
 
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle);

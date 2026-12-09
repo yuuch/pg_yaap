@@ -77,15 +77,14 @@ ReconstructOp(const OpDescriptor &op,
 		{
 			auto scan = std::make_unique<PhysicalSeqScan>(
 				op.body.seq_scan.relid,
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.seq_scan.output_schema),
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.seq_scan.filter_inputs),
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.seq_scan.output_schema),
+				op.body.seq_scan.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
 				op.body.seq_scan.n_filter_inputs,
-				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.seq_scan.filter_program),
 				primary_payload_dp,
-				&op,
 				op.body.seq_scan.is_partitioned != 0,
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.seq_scan.partitions),
+				op.body.seq_scan.partitions.Resolve(plan_image_base, plan_image_bytes),
 				op.body.seq_scan.n_partitions);
 			for (uint8_t i = 0; i < op.body.seq_scan.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
 			{
@@ -113,23 +112,17 @@ ReconstructOp(const OpDescriptor &op,
 				? stage_slots[op.stage_id].aux_dp
 				: InvalidDsaPointer;
 			return std::make_unique<PhysicalMaterialize>(
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.materialize.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.materialize.layout),
 				primary_payload_dp,
-				scan_dp,
-				&op);
+				scan_dp);
 		}
 
 		case OpKind::DELIM_SCAN:
-			return std::make_unique<PhysicalDelimScan>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.delim_scan.input_schema),
-				primary_payload_dp,
-				&op);
+			return std::make_unique<PhysicalDelimScan>(primary_payload_dp);
 
 		case OpKind::DUMMY_SCAN:
-			return std::make_unique<PhysicalDummyScan>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.dummy_scan.output_schema),
-				primary_payload_dp,
-				&op);
+			return std::make_unique<PhysicalDummyScan>(primary_payload_dp);
 
 		case OpKind::VALUES_SCAN:
 		{
@@ -142,15 +135,14 @@ ReconstructOp(const OpDescriptor &op,
 				rows.reserve(op.body.values_scan.row_programs.count);
 				for (uint32_t i = 0; i < op.body.values_scan.row_programs.count; ++i)
 				{
-					rows.push_back(yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
+					rows.push_back(yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 						plan_image_base, plan_image_bytes, descs[i]));
 				}
 			}
 			return std::make_unique<PhysicalValuesScan>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.values_scan.output_schema),
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.values_scan.output_schema),
 				std::move(rows),
-				primary_payload_dp,
-				&op);
+				primary_payload_dp);
 		}
 
 		case OpKind::HASH_AGGREGATE:
@@ -159,135 +151,115 @@ ReconstructOp(const OpDescriptor &op,
 			const HashAggOpBody &body = op.kind == OpKind::PERFECT_HASH_AGGREGATE
 				? op.body.perfect_hash_agg
 				: op.body.hash_agg;
-			PgVector<uint16_t> group_keys;
-			if (!body.group_keys.empty())
-			{
-				const uint16_t *keys = body.group_keys.Resolve(plan_image_base, plan_image_bytes);
-				group_keys.assign(keys, keys + body.group_keys.count);
-			}
-
-			PgVector<AggFuncDesc> agg_funcs;
-			if (!body.agg_funcs.empty())
-			{
-				const AggFuncDesc *aggs = body.agg_funcs.Resolve(plan_image_base, plan_image_bytes);
-				agg_funcs.assign(aggs, aggs + body.agg_funcs.count);
-			}
-
+			const auto *layout = ResolveArenaLayout(plan_image_base, plan_image_bytes, body.layout);
 			const dsa_pointer layout_dp = ResolveArenaDsaPointer(aligned_base_dp, body.layout);
 			if (op.kind == OpKind::PERFECT_HASH_AGGREGATE)
 				return std::make_unique<PhysicalPerfectHashAggregate>(
+					layout,
 					layout_dp,
-					std::move(group_keys),
-					std::move(agg_funcs),
 					primary_payload_dp,
 					body.max_groups,
-					body.perfect_hash_capacity,
-					&op);
+					body.perfect_hash_capacity);
 
 			return std::make_unique<PhysicalHashAggregate>(
+				layout,
 				layout_dp,
-				std::move(group_keys),
-				std::move(agg_funcs),
 				primary_payload_dp,
-				body.max_groups,
-				body.perfect_hash_capacity,
-				&op);
+				body.max_groups);
 		}
 
 		case OpKind::ORDER:
 			return std::make_unique<PhysicalOrder>(
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.order.sort_keys),
+				op.body.order.sort_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.order.n_sort_keys,
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.order.key_layout),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.key_layout),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.order.payload_layout),
 				primary_payload_dp,
 				op.body.order.max_rows,
-				&op,
 				op.body.order.limit_count,
 				op.body.order.limit_offset,
 				op.body.order.limit_with_ties,
-				op.body.order.has_limit);
+				op.body.order.has_limit,
+				op.body.order.limit_param_slot,
+				op.body.order.offset_param_slot);
 
 		case OpKind::TOP_N:
 			return std::make_unique<PhysicalTopN>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.top_n.input_schema),
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.top_n.input_schema),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.top_n.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.top_n.layout),
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.top_n.sort_keys),
+				op.body.top_n.sort_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.top_n.n_sort_keys,
 				primary_payload_dp,
-				op.body.top_n.max_rows,
-				&op);
+				op.body.top_n.max_rows);
 
 		case OpKind::WINDOW:
 			return std::make_unique<PhysicalWindow>(
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.window.layout),
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.window.partition_keys),
+				op.body.window.partition_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.window.n_partition_keys,
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.window.order_keys),
+				op.body.window.order_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.window.n_order_keys,
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.window.window_funcs),
+				op.body.window.window_funcs.Resolve(plan_image_base, plan_image_bytes),
 				op.body.window.n_window_funcs,
 				primary_payload_dp,
-				&op,
 				op.body.window.rank_limit);
 
 		case OpKind::OUTPUT:
 			return std::make_unique<OutputSink>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.output.input_schema),
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.output.input_schema),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.output.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.output.layout),
-				primary_payload_dp,
-				&op);
+				primary_payload_dp);
 
 		case OpKind::FILTER:
 			return std::make_unique<PhysicalFilter>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.filter.input_schema),
-				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
-					plan_image_base, plan_image_bytes, op.body.filter.program),
-				&op);
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, op.body.filter.program));
 
 		case OpKind::LIMIT:
 			return std::make_unique<PhysicalLimit>(
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				primary_payload_dp,
-				&op,
-				op.body.limit.has_limit);
+				op.body.limit.has_limit,
+				op.body.limit.limit_param_slot,
+				op.body.limit.offset_param_slot);
 
 		case OpKind::EXPAND_ROWS:
 			return std::make_unique<PhysicalExpandRows>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.expand_rows.schema),
-				op.body.expand_rows.count_slot,
-				&op);
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.expand_rows.schema),
+				op.body.expand_rows.count_slot);
 
 		case OpKind::PROJECTION:
 			return std::make_unique<PhysicalProjection>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.project.input_schema),
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.project.output_schema),
-				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
-					plan_image_base, plan_image_bytes, op.body.project.program),
-				&op);
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, op.body.project.program));
 
 		case OpKind::HASH_JOIN:
 		case OpKind::HASH_JOIN_PROBE:
 		{
 			auto join = std::make_unique<PhysicalHashJoin>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.output_schema),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_key_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.left_key_layout),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.right_key_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.right_key_layout),
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.left_payload_layout),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_payload_layout),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.right_payload_layout),
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.hash_join.output_columns),
+				op.body.hash_join.output_columns.Resolve(plan_image_base, plan_image_bytes),
 				op.body.hash_join.output_column_count,
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.hash_join.filter_inputs),
+				op.body.hash_join.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
 				op.body.hash_join.n_filter_inputs,
-				yaap::core::CompiledPlanArenaBuilder::UnpackExprProgram(
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.hash_join.filter_program),
 				op.body.hash_join.join_mode,
 				primary_payload_dp,
 				op.body.hash_join.n_left_keys,
 				op.body.hash_join.n_right_keys,
-				op.body.hash_join.max_rows,
-				&op);
+				op.body.hash_join.max_rows);
 			for (uint8_t i = 0;
 			     i < op.body.hash_join.n_runtime_filters && i < MAX_HASH_JOIN_RUNTIME_FILTERS;
 			     ++i)
@@ -303,20 +275,18 @@ ReconstructOp(const OpDescriptor &op,
 			join->set_null_aware_mark(op.body.hash_join.null_aware_mark != 0);
 			join->set_has_partition_probe(op.body.hash_join.has_partition_probe != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
-				return std::make_unique<PhysicalHashJoinProbe>(
-					std::move(join), &op);
+				return std::make_unique<PhysicalHashJoinProbe>(std::move(join));
 			return join;
 		}
 
 		case OpKind::CROSS_PRODUCT:
 			return std::make_unique<PhysicalCrossProduct>(
-				ResolveArenaDsaPointer(aligned_base_dp, op.body.cross_product.output_schema),
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.cross_product.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.cross_product.right_payload_layout),
-				ResolveArenaSliceDsaPointer(aligned_base_dp, op.body.cross_product.output_columns),
+				op.body.cross_product.output_columns.Resolve(plan_image_base, plan_image_bytes),
 				op.body.cross_product.output_column_count,
 				primary_payload_dp,
-				op.body.cross_product.max_rows,
-				&op);
+				op.body.cross_product.max_rows);
 	}
 
 	elog(ERROR, "pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
@@ -343,10 +313,21 @@ BindChannelsForReconstructedOp(PhysicalOperator &op,
 }  /* namespace */
 
 dsa_pointer
-SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa)
+SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
 {
-	dsa_pointer layout_dp = dsa_allocate0(dsa, sizeof(TupleDataLayout));
-	std::memcpy(dsa_get_address(dsa, layout_dp), &layout, sizeof(TupleDataLayout));
+	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
+	dsa_pointer layout_dp = dsa_allocate0(dsa, bytes);
+	TupleDataLayoutSerializeTo(spec, dsa_get_address(dsa, layout_dp), bytes);
+	return layout_dp;
+}
+
+dsa_pointer
+CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa)
+{
+	if (src == nullptr || src->total_bytes < offsetof(TupleDataLayout, columns))
+		elog(ERROR, "pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
+	dsa_pointer layout_dp = dsa_allocate0(dsa, src->total_bytes);
+	std::memcpy(dsa_get_address(dsa, layout_dp), src, src->total_bytes);
 	return layout_dp;
 }
 
@@ -599,7 +580,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 			channels[c].owner_operator_id = spec.owner_operator_id;
 			channels[c].producer_stage_id = spec.producer_stage_id;
 			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
-			channels[c]._pad0 = borrowed;
+			channels[c].payload_borrowed = borrowed;
 			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
 		}
 	}
@@ -622,12 +603,14 @@ bool
 FindPublishedOutputSink(dsa_area *dsa,
                         const PipelineSharedControl *ctl,
                         uint32_t &out_run_event_id,
-                        dsa_pointer &out_schema_dp,
+                        const SchemaDescriptor *&out_schema,
+                        const TupleDataLayout *&out_layout,
                         dsa_pointer &out_layout_dp,
                         dsa_pointer &out_payload_dp)
 {
 	out_run_event_id = 0;
-	out_schema_dp = InvalidDsaPointer;
+	out_schema = nullptr;
+	out_layout = nullptr;
 	out_layout_dp = InvalidDsaPointer;
 	out_payload_dp = InvalidDsaPointer;
 	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_aligned_dp))
@@ -662,10 +645,12 @@ FindPublishedOutputSink(dsa_area *dsa,
 		if (sink.kind == OpKind::OUTPUT)
 		{
 			out_run_event_id = static_cast<uint32_t>(ps.pipeline_id) * 3u;
-			out_schema_dp = ResolveArenaDsaPointer(ctl->plan_image_aligned_dp, sink.body.output.input_schema);
+			out_schema = ResolveArenaSchema(plan_base, plan_bytes, sink.body.output.input_schema);
+			out_layout = ResolveArenaLayout(plan_base, plan_bytes, sink.body.output.layout);
 			out_layout_dp = ResolveArenaDsaPointer(ctl->plan_image_aligned_dp, sink.body.output.layout);
 			out_payload_dp = LookupChannelPayload(channels, ctl->num_shared_channels, sink.shared_channel_id);
-			return DsaPointerIsValid(out_schema_dp) &&
+			return out_schema != nullptr &&
+			       out_layout != nullptr &&
 			       DsaPointerIsValid(out_layout_dp) &&
 			       DsaPointerIsValid(out_payload_dp);
 		}
@@ -716,20 +701,8 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 			to_free.insert(dp);
 	};
 
-	const SharedChannelSpec *ch_specs = nullptr;
-	const OpDescriptor *stages = nullptr;
-	uint32_t hdr_num_stages = 0;
-	if (img_base != nullptr && img_bytes >= sizeof(CompiledPlanHeader))
-	{
-		const auto *hdr = static_cast<const CompiledPlanHeader *>(img_base);
-		if (hdr->magic == yaap::core::kCompiledPlanMagic && hdr->total_bytes <= img_bytes)
-		{
-			ch_specs = hdr->channels.Resolve(img_base, img_bytes);
-			stages = hdr->stages.Resolve(img_base, img_bytes);
-			hdr_num_stages = hdr->num_stages;
-		}
-	}
-
+	(void) img_base;
+	(void) img_bytes;
 	if (DsaPointerIsValid(stage_slots_root))
 	{
 		const auto *slots = static_cast<const StageExecSlot *>(dsa_get_address(dsa, stage_slots_root));
@@ -746,41 +719,14 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 		auto *channels = static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_root));
 		if (channels != nullptr)
 		{
-			std::vector<bool> is_window_channel(num_channels, false);
-			if (stages != nullptr)
-			{
-				for (uint32_t s = 0; s < hdr_num_stages; ++s)
-				{
-					if (stages[s].kind == OpKind::WINDOW && stages[s].shared_channel_id < num_channels)
-						is_window_channel[stages[s].shared_channel_id] = true;
-				}
-			}
 			for (uint32_t c = 0; c < num_channels; ++c)
 			{
-				if (channels[c]._pad0 != 0)
+				if (channels[c].payload_borrowed != 0)
 					continue; /* borrowed external CTE spool owned by query driver */
 				const dsa_pointer payload_dp = static_cast<dsa_pointer>(
 					pg_atomic_read_u64(&channels[c].payload_dp));
 				if (!DsaPointerIsValid(payload_dp))
 					continue;
-				if (ch_specs != nullptr && ch_specs[c].payload_kind == SharedPayloadKind::TOP_N)
-				{
-					const auto *sp = static_cast<const TopNSharedPayload *>(
-						dsa_get_address(dsa, payload_dp));
-					if (sp != nullptr)
-					{
-						mark(sp->tdc_dp);
-						mark(sp->sort_indices_dp);
-					}
-				}
-				else if ((ch_specs != nullptr && ch_specs[c].payload_kind == SharedPayloadKind::WINDOW_FUSED) ||
-				         is_window_channel[c])
-				{
-					const auto *wp = static_cast<const WindowSharedPayload *>(
-						dsa_get_address(dsa, payload_dp));
-					if (wp != nullptr)
-						mark(wp->partitions_dp);
-				}
 				mark(payload_dp);
 			}
 		}
@@ -886,9 +832,7 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 	if (op == nullptr)
 		return;
 
-	SharedChannelState *ch = (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
-		? op->secondary_channel()
-		: op->shared_channel();
+	SharedChannelState *ch = op->payload_channel();
 	if (ch != nullptr)
 		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(payload_dp));
 }
@@ -905,9 +849,7 @@ LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
 	if (op == nullptr)
 		return InvalidDsaPointer;
 
-	SharedChannelState *ch = (op->type() == PhysicalOperatorType::HASH_JOIN_PROBE)
-		? op->secondary_channel()
-		: op->shared_channel();
+	SharedChannelState *ch = op->payload_channel();
 	if (ch == nullptr)
 		return InvalidDsaPointer;
 	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));

@@ -88,7 +88,7 @@ InBankColumn(const PipelineChunk &in, uint16_t slot)
 
 template <typename T>
 static inline T
-InBankValue(const PipelineChunk &in, uint8_t slot, uint16_t row)
+InBankValue(const PipelineChunk &in, uint16_t slot, uint16_t row)
 {
 	if constexpr (std::is_same_v<T, uint8_t>)
 		return in.get_uint8(slot, row);

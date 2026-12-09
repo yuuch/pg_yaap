@@ -72,26 +72,6 @@ OutputBindingsMatch(const std::vector<yaap::PhysicalOperator::OutputColumn> &lhs
 	return true;
 }
 
-static size_t
-CountSourceOutputMatches(const PhysicalOperator *source_op,
-						 const std::vector<ColumnRef> *required_refs)
-{
-	if (source_op == nullptr || required_refs == nullptr || required_refs->empty())
-		return 0;
-	size_t matched_count = 0;
-	for (const ColumnRef &required_ref : *required_refs)
-	{
-		for (const auto &output : source_op->outputs)
-		{
-			if (required_ref == output.binding)
-			{
-				++matched_count;
-				break;
-			}
-		}
-	}
-	return matched_count;
-}
 
 bool
 IsScalarPhysicalNode(const PhysicalOperator *op);
@@ -201,7 +181,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 				return true;
 			}
 		}
-		if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS)
+		if (inputs.size() >= yaap::core::kDataChunkMaxSlots)
 			return false;
 		out_idx = static_cast<uint16_t>(inputs.size());
 		inputs.push_back(desc);
@@ -275,7 +255,6 @@ HasDelimScanForOuter(const yaap::PhysicalOperator *op,
 bool
 CompileHashJoinNode(const PhysicalHashJoin &join,
 					LoweringContext &lctx,
-					const std::vector<ColumnRef> *required_output_cols,
 					CompiledStream &out)
 {
 	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr || lctx.builder == nullptr)
@@ -289,9 +268,18 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const bool semi_or_anti_join = join.join_type == yaap::JOIN_SEMI || join.join_type == yaap::JOIN_ANTI;
 	const bool mark_join = join.join_type == yaap::JOIN_MARK;
 	const ColumnRef mark_output_ref{join.mark_index, yaap::ProjectionIndex{0}};
-	const bool mark_output_requested = mark_join &&
-		required_output_cols != nullptr &&
-		std::find(required_output_cols->begin(), required_output_cols->end(), mark_output_ref) != required_output_cols->end();
+	bool mark_output_requested = false;
+	if (mark_join)
+	{
+		for (const auto &oc : join.outputs)
+		{
+			if (oc.binding == mark_output_ref)
+			{
+				mark_output_requested = true;
+				break;
+			}
+		}
+	}
 	/* A scalar subquery SINGLE join preserves every outer row (NULL-extended on
 	 * 0 matches) and raises CARDINALITY_VIOLATION at runtime on >1 matches. */
 	const bool left_outer_single = single_join;
@@ -305,115 +293,16 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			elog(LOG, "pg_yaap: optimizer hash join rejected: join_type=%d", join.join_type);
 		return false;
 	}
-	const bool left_join_output_matches =
-		semi_or_anti_join &&
-		join.children[0] != nullptr &&
-		OutputBindingsMatch(join.outputs, join.children[0]->outputs);
-	const bool right_join_output_matches =
-		semi_or_anti_join &&
-		join.children[1] != nullptr &&
-		OutputBindingsMatch(join.outputs, join.children[1]->outputs);
-	const size_t left_required_match_count =
-		semi_or_anti_join &&
-		CountSourceOutputMatches(join.children[0].get(), required_output_cols);
-	const size_t right_required_match_count =
-		semi_or_anti_join &&
-		CountSourceOutputMatches(join.children[1].get(), required_output_cols);
-	const bool use_required_output_side =
-		semi_or_anti_join &&
-		(left_required_match_count != right_required_match_count) &&
-		(left_required_match_count > 0 || right_required_match_count > 0);
-	const bool use_join_output_side =
-		semi_or_anti_join &&
-		join.join_type == yaap::JOIN_SEMI &&
-		(left_join_output_matches != right_join_output_matches);
 	const bool right_output_semi_or_anti =
 		semi_or_anti_join &&
-		(use_required_output_side
-			 ? (right_required_match_count > left_required_match_count)
-			 : (use_join_output_side
-					? right_join_output_matches
-					: false));
-	if (pg_yaap_trace_hooks && semi_or_anti_join)
-		elog(LOG,
-			 "pg_yaap: semi/anti routing join_type=%d left_req=%zu right_req=%zu left_join=%d right_join=%d use_required=%d use_join=%d right_output=%d delim=%d corr=%zu",
-			 join.join_type,
-			 left_required_match_count,
-			 right_required_match_count,
-			 left_join_output_matches ? 1 : 0,
-			 right_join_output_matches ? 1 : 0,
-			 use_required_output_side ? 1 : 0,
-			 use_join_output_side ? 1 : 0,
-			 right_output_semi_or_anti ? 1 : 0,
-			 join.delim_join ? 1 : 0,
-			 join.correlated_columns.size());
-
-	std::vector<ColumnRef> join_condition_required_cols;
-	for (Expression *expr : join.conditions)
-		CollectReferencedColumns(expr, join_condition_required_cols);
-
-	std::vector<ColumnRef> left_required_cols = join_condition_required_cols;
-	std::vector<ColumnRef> right_required_cols = join_condition_required_cols;
-	for (const auto &kp : join.left_key_projections)
-		CollectReferencedColumns(kp.expr, left_required_cols);
-	for (const auto &kp : join.right_key_projections)
-		CollectReferencedColumns(kp.expr, right_required_cols);
-	std::vector<ColumnRef> effective_required_cols;
-	if (required_output_cols != nullptr && !required_output_cols->empty())
-	{
-		effective_required_cols = *required_output_cols;
-	}
-	else
-	{
-		for (const auto &out_col : join.outputs)
-			AppendUniqueColumnRef(out_col.binding, effective_required_cols);
-	}
-	if (!semi_or_anti_join && !mark_join)
-	{
-		for (const ColumnRef &ref : effective_required_cols)
-		{
-			AppendUniqueColumnRef(ref, left_required_cols);
-			AppendUniqueColumnRef(ref, right_required_cols);
-		}
-	}
-	if (semi_or_anti_join)
-	{
-		auto &output_required_cols = right_output_semi_or_anti ? right_required_cols : left_required_cols;
-		for (const ColumnRef &ref : effective_required_cols)
-			AppendUniqueColumnRef(ref, output_required_cols);
-	}
-	if (mark_join)
-	{
-		for (const ColumnRef &ref : effective_required_cols)
-			if (!(ref == mark_output_ref))
-				AppendUniqueColumnRef(ref, left_required_cols);
-	}
-	if (mark_join)
-		for (const auto &output : join.children[0]->outputs)
-			AppendUniqueColumnRef(output.binding, left_required_cols);
-	if (join.delim_join)
-		for (const auto &corr : join.correlated_columns)
-			AppendUniqueColumnRef(corr, left_required_cols);
-	if (!semi_or_anti_join && !mark_join && required_output_cols == nullptr)
-	{
-		for (const auto &output : join.children[0]->outputs)
-			AppendUniqueColumnRef(output.binding, left_required_cols);
-		for (const auto &output : join.children[1]->outputs)
-			AppendUniqueColumnRef(output.binding, right_required_cols);
-	}
-	const bool left_child_scalar = join.children[0] != nullptr && IsScalarPhysicalNode(join.children[0].get());
-	const bool right_child_scalar = join.children[1] != nullptr && IsScalarPhysicalNode(join.children[1].get());
-	if (left_child_scalar || right_child_scalar)
-	{
-		left_required_cols.clear();
-		right_required_cols.clear();
-	}
+		((join.build_left != join.build_output) ||
+		 (!OutputBindingsMatch(join.outputs, join.children[0]->outputs) &&
+		  OutputBindingsMatch(join.outputs, join.children[1]->outputs)));
 
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
-		if (!CompileOptimizerNode(*join.children[0], lctx,
-				left_required_cols.empty() ? nullptr : &left_required_cols, left_out) || !left_out.valid())
+		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
 			return false;
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
@@ -422,11 +311,11 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
 		if (need_delim_spool)
 		{
-			TupleDataLayout layout{};
+			TupleDataLayoutSpec layout{};
 			if (!BuildHashGroupLayout(left_out.cols, left_out.cols, left_out.schema, {}, {}, {}, layout))
 				return false;
 			pipeline::TupleDataLayoutEnableValidity(&layout);
-			delim_layout_off = lctx.builder->arena().PackPod(layout);
+			delim_layout_off = PackTupleDataLayout(lctx.builder->arena(), layout);
 			if (delim_layout_off.empty())
 				return false;
 			delim_producer_pid = left_out.pipeline_id;
@@ -452,8 +341,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		}
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
-		if (!CompileOptimizerNode(*join.children[1], lctx,
-				right_required_cols.empty() ? nullptr : &right_required_cols, right_out) || !right_out.valid())
+		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
 			return false;
 		return true;
 	};
@@ -577,14 +465,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		}
 		if (!prog.exprs.empty())
 		{
-			const yaap::core::RelOffset in_schema_off = PackSchemaDescriptor(lctx.builder->arena(), side.schema);
-			const yaap::core::RelOffset out_schema_off = PackSchemaDescriptor(lctx.builder->arena(), new_schema);
-			if (in_schema_off.empty() || out_schema_off.empty())
-				return false;
 			pipeline::OpDescriptor proj_desc{};
 			proj_desc.kind = pipeline::OpKind::PROJECTION;
-			proj_desc.body.project.input_schema = in_schema_off;
-			proj_desc.body.project.output_schema = out_schema_off;
 			proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(prog);
 			lctx.builder->AppendMidOp(side.pipeline_id, proj_desc, false);
 		}
@@ -762,36 +644,24 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			std::remove_if(raw_output_cols.begin(), raw_output_cols.end(), is_synth_join_key),
 			raw_output_cols.end());
 	}
-	if (pg_yaap_trace_hooks && scalar_delim_join)
-	{
-		elog(LOG,
-			 "pg_yaap: scalar delim join probe_cols=%zu build_cols=%zu raw_output_cols=%zu required_output_cols=%zu",
-			 probe_cols.size(),
-			 build_cols.size(),
-			 raw_output_cols.size(),
-			 required_output_cols != nullptr ? required_output_cols->size() : 0);
-		for (size_t i = 0; i < raw_output_cols.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: scalar delim join raw_output_col[%zu]=(%zu,%zu)",
-				 i,
-				 raw_output_cols[i].table_index.index,
-				 raw_output_cols[i].column_index.index);
-		if (required_output_cols != nullptr)
-		{
-			for (size_t i = 0; i < required_output_cols->size(); ++i)
-				elog(LOG,
-					 "pg_yaap: scalar delim join required_output_col[%zu]=(%zu,%zu)",
-					 i,
-					 (*required_output_cols)[i].table_index.index,
-					 (*required_output_cols)[i].column_index.index);
-		}
-	}
 	std::vector<ColumnRef> requested_output_cols;
 	if (scalar_delim_join || semi_or_anti_join)
+	{
 		requested_output_cols = raw_output_cols;
+	}
 	else
 	{
-		FilterRequestedColumns(raw_output_cols, required_output_cols, requested_output_cols);
+		for (const auto &oc : join.outputs)
+		{
+			for (const ColumnRef &cand : raw_output_cols)
+			{
+				if (oc.binding == cand)
+				{
+					AppendUniqueColumnRef(cand, requested_output_cols);
+					break;
+				}
+			}
+		}
 		if (requested_output_cols.empty())
 			requested_output_cols = raw_output_cols;
 	}
@@ -830,10 +700,10 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				}),
 			raw_output_bindings.end());
 	}
-	TupleDataLayout probe_key_layout;
-	TupleDataLayout build_key_layout;
-	TupleDataLayout probe_payload_layout;
-	TupleDataLayout build_payload_layout;
+	TupleDataLayoutSpec probe_key_layout;
+	TupleDataLayoutSpec build_key_layout;
+	TupleDataLayoutSpec probe_payload_layout;
+	TupleDataLayoutSpec build_payload_layout;
 	std::vector<ColumnRef> build_payload_refs;
 	std::vector<ColumnSchema> build_payload_schema_storage;
 	const std::vector<ColumnSchema> *build_payload_schema = &build_schema;
@@ -971,14 +841,13 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	(void) build_payload_schema;
 
 	auto &arena = lctx.builder->arena();
-	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(arena, output_schema);
-	const yaap::core::RelOffset left_key_layout_off = arena.PackPod(probe_key_layout);
-	const yaap::core::RelOffset right_key_layout_off = arena.PackPod(build_key_layout);
-	const yaap::core::RelOffset left_payload_layout_off = arena.PackPod(probe_payload_layout);
-	const yaap::core::RelOffset right_payload_layout_off = arena.PackPod(build_payload_layout);
+	const yaap::core::RelOffset left_key_layout_off = PackTupleDataLayout(arena, probe_key_layout);
+	const yaap::core::RelOffset right_key_layout_off = PackTupleDataLayout(arena, build_key_layout);
+	const yaap::core::RelOffset left_payload_layout_off = PackTupleDataLayout(arena, probe_payload_layout);
+	const yaap::core::RelOffset right_payload_layout_off = PackTupleDataLayout(arena, build_payload_layout);
 	const auto output_columns_slice = arena.AppendSlice(output_mappings.data(), output_mappings.size());
 	const auto filter_inputs_slice = arena.AppendSlice(filter_inputs.data(), filter_inputs.size());
-	if (output_schema_off.empty() || left_key_layout_off.empty() ||
+	if (left_key_layout_off.empty() ||
 		right_key_layout_off.empty() || left_payload_layout_off.empty() ||
 		right_payload_layout_off.empty() || output_columns_slice.empty())
 	{
@@ -994,7 +863,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 
 	pipeline::OpDescriptor hj_desc{};
 	hj_desc.kind = pipeline::OpKind::HASH_JOIN;
-	hj_desc.body.hash_join.output_schema = output_schema_off;
 	hj_desc.body.hash_join.left_key_layout = left_key_layout_off;
 	hj_desc.body.hash_join.right_key_layout = right_key_layout_off;
 	hj_desc.body.hash_join.left_payload_layout = left_payload_layout_off;
@@ -1039,11 +907,11 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	}
 	if (runtime_filter_safe_mode && probe_pipe_safe &&
 		!probe_keys.empty() && !build_keys.empty() &&
-		probe_key_layout.column_count >= 1 && build_key_layout.column_count >= 1)
+		!probe_key_layout.columns.empty() && !build_key_layout.columns.empty())
 	{
 		for (size_t key_idx = 0;
 		     key_idx < probe_keys.size() && key_idx < build_keys.size() &&
-		     key_idx < probe_key_layout.column_count && key_idx < build_key_layout.column_count &&
+		     key_idx < probe_key_layout.columns.size() && key_idx < build_key_layout.columns.size() &&
 		     hj_desc.body.hash_join.n_runtime_filters < pg_yaap::pipeline::MAX_HASH_JOIN_RUNTIME_FILTERS;
 		     ++key_idx)
 		{
@@ -1111,16 +979,21 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				if (opt_cur->type == PhysicalOperatorType::PROJECTION && opt_cur->children.size() == 1)
 				{
 					const auto *opt_proj = static_cast<const PhysicalProjection *>(opt_cur);
-					if (key_ref.table_index == opt_proj->table_index)
+					bool remapped = false;
+					for (size_t pi = 0; pi < opt_proj->outputs.size() && pi < opt_proj->select_list.size(); ++pi)
 					{
-						if (key_ref.column_index.index >= opt_proj->select_list.size())
+						if (opt_proj->outputs[pi].binding == key_ref)
+						{
+							const auto *cr = dynamic_cast<const BoundColumnRefExpression *>(opt_proj->select_list[pi]);
+							if (cr == nullptr)
+								break;
+							key_ref = cr->binding;
+							remapped = true;
 							break;
-						const auto *cr = dynamic_cast<const BoundColumnRefExpression *>(
-							opt_proj->select_list[key_ref.column_index.index]);
-						if (cr == nullptr)
-							break;
-						key_ref = cr->binding;
+						}
 					}
+					if (key_ref.table_index == opt_proj->table_index && !remapped)
+						break;
 					opt_cur = opt_cur->children[0].get();
 					continue;
 				}
@@ -1161,10 +1034,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		lctx.builder->AppendMidOpPrebuilt(probe_pid, hj_desc);
 	}
 
-	std::vector<ColumnRef> parent_facing_cols =
-		BuildParentFacingOutputCols(requested_output_cols, required_output_cols);
 	out.pipeline_id = probe_pid;
-	out.cols = std::move(parent_facing_cols);
+	out.cols = std::move(requested_output_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
 	out.estimated_groups = 0;
@@ -1184,7 +1055,6 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 bool
 CompileCrossProductNode(const PhysicalCrossProduct &join,
 						LoweringContext &lctx,
-						const std::vector<ColumnRef> *required_output_cols,
 						CompiledStream &out)
 {
 	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr ||
@@ -1195,35 +1065,10 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
-	std::vector<ColumnRef> left_required_cols;
-	std::vector<ColumnRef> right_required_cols;
-	if (required_output_cols != nullptr)
-	{
-		for (const ColumnRef &ref : *required_output_cols)
-		{
-			AppendUniqueColumnRef(ref, left_required_cols);
-			AppendUniqueColumnRef(ref, right_required_cols);
-		}
-	}
-	else
-	{
-		for (const auto &output : join.outputs)
-		{
-			AppendUniqueColumnRef(output.binding, left_required_cols);
-			AppendUniqueColumnRef(output.binding, right_required_cols);
-		}
-	}
-
 	CompiledStream left_child;
 	CompiledStream right_child;
-	if (!CompileOptimizerNode(*join.children[0],
-			lctx,
-			left_required_cols.empty() ? nullptr : &left_required_cols,
-			left_child) ||
-		!CompileOptimizerNode(*join.children[1],
-			lctx,
-			right_required_cols.empty() ? nullptr : &right_required_cols,
-			right_child) ||
+	if (!CompileOptimizerNode(*join.children[0], lctx, left_child) ||
+		!CompileOptimizerNode(*join.children[1], lctx, right_child) ||
 		!left_child.valid() || !right_child.valid())
 	{
 		if (pg_yaap_trace_hooks)
@@ -1237,11 +1082,21 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	raw_output_bindings.insert(raw_output_bindings.end(), right_child.outputs.begin(), right_child.outputs.end());
 
 	std::vector<ColumnRef> output_cols;
-	FilterRequestedColumns(raw_output_cols, required_output_cols, output_cols);
+	for (const auto &oc : join.outputs)
+	{
+		for (const ColumnRef &cand : raw_output_cols)
+		{
+			if (oc.binding == cand)
+			{
+				AppendUniqueColumnRef(cand, output_cols);
+				break;
+			}
+		}
+	}
 	if (output_cols.empty())
 		output_cols = raw_output_cols;
 
-	TupleDataLayout right_layout;
+	TupleDataLayoutSpec right_layout;
 	if (!BuildColumnOnlyLayout(right_child.schema, right_layout))
 		return false;
 
@@ -1262,15 +1117,13 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		output_bindings = join.outputs;
 
 	auto &arena = lctx.builder->arena();
-	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(arena, output_schema);
-	const yaap::core::RelOffset right_layout_off = arena.PackPod(right_layout);
+	const yaap::core::RelOffset right_layout_off = PackTupleDataLayout(arena, right_layout);
 	const auto output_columns_slice = arena.AppendSlice(output_mappings.data(), output_mappings.size());
-	if (output_schema_off.empty() || right_layout_off.empty() || output_columns_slice.empty())
+	if (right_layout_off.empty() || output_columns_slice.empty())
 		return false;
 
 	pipeline::OpDescriptor cp_desc{};
 	cp_desc.kind = pipeline::OpKind::CROSS_PRODUCT;
-	cp_desc.body.cross_product.output_schema = output_schema_off;
 	cp_desc.body.cross_product.right_payload_layout = right_layout_off;
 	cp_desc.body.cross_product.output_columns = output_columns_slice;
 	cp_desc.body.cross_product.output_column_count = static_cast<uint16_t>(output_mappings.size());
@@ -1285,7 +1138,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	lctx.builder->AppendMidOpPrebuilt(left_child.pipeline_id, cp_desc);
 
 	out.pipeline_id = left_child.pipeline_id;
-	out.cols = BuildParentFacingOutputCols(output_cols, required_output_cols);
+	out.cols = std::move(output_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
 	out.estimated_groups = 0;

@@ -606,7 +606,7 @@ std::unique_ptr<GlobalSinkState> PhysicalMaterialize::GetGlobalSinkState(ExecCtx
 std::unique_ptr<LocalSinkState> PhysicalMaterialize::GetLocalSinkState(ExecCtx &, GlobalSinkState &) { return std::make_unique<MaterializeLocalSink>(); }
 SinkResultType PhysicalMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) {
  auto &local = static_cast<MaterializeLocalSink &>(input.local_state);
- const auto *layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, layout_dp));
+ const TupleDataLayout *layout = this->layout;
  auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
  if (!local.initialized) {
   if (!ctx.control || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
@@ -703,7 +703,7 @@ SourceResultType PhysicalMaterialize::GetData(ExecCtx &ctx,PipelineChunk &out,Op
  if (local.finished) return SourceResultType::FINISHED;
  auto *shared=static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa,payload_dp));
  auto *scan=static_cast<MaterializeScanShared *>(dsa_get_address(ctx.dsa,scan_dp));
- const auto *layout=static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa,layout_dp));
+ const TupleDataLayout *layout=this->layout;
  while(out.count<2048) {
   if (!local.chain_active) {
    /* Each source has its own shared cursor; workers within that source divide

@@ -35,6 +35,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
+#include "runtime/epoch_task_loop.hpp"
 #include "runtime/physical_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -247,6 +248,63 @@ CheckWorkerFailure(PipelineSharedControl *control,
 	ereport(ERROR, (errmsg("pg_yaap parallel worker exited unexpectedly")));
 }
 
+static void
+FormatEpochPipelineStats(const void *plan_base,
+                         uint32_t plan_bytes,
+                         dsa_area *dsa,
+                         PipelineSharedControl *control,
+                         bool include_epoch_header,
+                         uint32_t epoch_index,
+                         std::string &out)
+{
+	if (plan_base == nullptr || plan_bytes < sizeof(CompiledPlanHeader) || control == nullptr)
+		return;
+	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
+	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
+	const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
+	auto *stage_slots = (dsa != nullptr && DsaPointerIsValid(control->stage_slots_root))
+		? static_cast<StageExecSlot *>(dsa_get_address(dsa, control->stage_slots_root))
+		: nullptr;
+	for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
+	{
+		const PipelineSpec &ps = pipelines[p];
+		if (ps.stage_count == 0)
+			continue;
+		if (include_epoch_header)
+			out += "\n[Epoch " + std::to_string(epoch_index) + "] Pipeline " +
+				   std::to_string(ps.pipeline_id) + ": ";
+		else
+			out += "\nPipeline " + std::to_string(ps.pipeline_id) + ": ";
+		for (uint32_t i = 0; i < ps.stage_count; ++i)
+		{
+			const OpDescriptor &op = stages[ps.stage_offset + i];
+			if (i > 0)
+				out += " -> ";
+			uint64 rows = 0;
+			uint64 calls = 0;
+			uint64 ns = 0;
+			if (stage_slots != nullptr && op.stage_id < control->num_stages)
+			{
+				OpRuntimeStats &st = stage_slots[op.stage_id].stats;
+				rows = pg_atomic_read_u64(&st.rows_out);
+				calls = pg_atomic_read_u64(&st.calls);
+				ns = pg_atomic_read_u64(&st.elapsed_ns);
+			}
+			out += OpKindName(op.kind);
+			out += "(rows=" + std::to_string(rows) +
+				   ", calls=" + std::to_string(calls);
+			if (control->instrument_timing != 0)
+			{
+				char ms_buf[32];
+				std::snprintf(ms_buf, sizeof(ms_buf), "%.3f",
+							  static_cast<double>(ns) / 1e6);
+				out += ", time_ms=";
+				out += ms_buf;
+			}
+			out += ")";
+		}
+	}
+}
 
 static bool
 RunPipelineEngineInternal(QueryDesc *queryDesc,
@@ -390,12 +448,14 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		{
 			(void) PublishPlanImage(initial_plan, dsa, control, nullptr);
 			uint32_t output_run_event_id = 0;
-			dsa_pointer out_schema_dp = InvalidDsaPointer;
+			const SchemaDescriptor *out_schema = nullptr;
+			const TupleDataLayout *out_layout = nullptr;
 			dsa_pointer out_layout_dp = InvalidDsaPointer;
 			dsa_pointer out_payload_dp = InvalidDsaPointer;
 			if (FindPublishedOutputSink(dsa, control,
 			                            output_run_event_id,
-			                            out_schema_dp,
+			                            out_schema,
+			                            out_layout,
 			                            out_layout_dp,
 			                            out_payload_dp))
 			{
@@ -406,7 +466,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					queue,
 					output_run_event_id,
 					target_bgworkers > 0,
-					out_schema_dp,
+					out_schema,
+					out_layout,
 					out_layout_dp,
 					out_payload_dp);
 				leader_session.Startup();
@@ -552,6 +613,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			uint64_t total_shared_init_ns = 0;
 			uint64_t total_attach_ns = 0;
 			uint64_t total_exec_ns = 0;
+			uint32_t epoch_counter = 0;
+			std::string accumulated_epoch_stats;
 
 			EpochRunnerImpl(QueryDesc *qd, PgYaapQueryState *st, PipelineSharedControl *ctl,
 			                DsmTaskQueue *q, dsa_area *d, MemoryContext lm, LeaderCleanupState &cl,
@@ -573,6 +636,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			                     bool is_final_output_epoch,
 			                     const ExternalSpoolMap *external_spools = nullptr)
 			{
+				++epoch_counter;
 				using Clock = std::chrono::steady_clock;
 				const auto t_shared_start = Clock::now();
 				ExecCtx epoch_ctx{bundle_mcxt, dsa_val, LEADER_WORKER_INDEX, control};
@@ -585,12 +649,14 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				if (is_final_output_epoch && !leader_session.started())
 				{
 					uint32_t output_run_event_id = 0;
-					dsa_pointer out_schema_dp = InvalidDsaPointer;
+					const SchemaDescriptor *out_schema = nullptr;
+					const TupleDataLayout *out_layout = nullptr;
 					dsa_pointer out_layout_dp = InvalidDsaPointer;
 					dsa_pointer out_payload_dp = InvalidDsaPointer;
 					if (FindPublishedOutputSink(dsa_val, control,
 					                            output_run_event_id,
-					                            out_schema_dp,
+					                            out_schema,
+					                            out_layout,
 					                            out_layout_dp,
 					                            out_payload_dp))
 					{
@@ -601,7 +667,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 							queue,
 							output_run_event_id,
 							!handles.empty(),
-							out_schema_dp,
+							out_schema,
+							out_layout,
 							out_layout_dp,
 							out_payload_dp);
 						leader_session.Startup();
@@ -624,21 +691,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					dsa_val,
 					leader_participates ? leader_exec_idx : LEADER_WORKER_INDEX,
 					control};
-				if (dsa_val != nullptr && control != nullptr &&
-					control->num_runtime_params > 0 &&
-					DsaPointerIsValid(control->runtime_params_root))
-				{
-					attach_ctx.runtime_params.entries = static_cast<const yaap::core::RuntimeParamEntry *>(
-						dsa_get_address(dsa_val, control->runtime_params_root));
-					attach_ctx.runtime_params.count = control->num_runtime_params;
-					if (control->runtime_param_str_bytes > 0 &&
-						DsaPointerIsValid(control->runtime_param_str_root))
-					{
-						attach_ctx.runtime_params.str_blob = static_cast<const char *>(
-							dsa_get_address(dsa_val, control->runtime_param_str_root));
-						attach_ctx.runtime_params.str_blob_len = control->runtime_param_str_bytes;
-					}
-				}
+				BindRuntimeParamsToExecCtx(attach_ctx, dsa_val, control);
 				PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
 					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
 				AttachOperatorKernels(plan_image_base, plan_image_bytes, control, attach_ctx, exec_pipelines);
@@ -664,104 +717,45 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
 					};
 					TaskScheduler scheduler(leader_rt.exec_ctx, *queue, exec_lookup);
-
 					scheduler.Advance();
-					for (;;)
-					{
-						ResetLatch(MyLatch);
-						CHECK_FOR_INTERRUPTS();
-						CheckWorkerFailure(control, handles, cleanup);
-						if (is_final_output_epoch)
-							(void) leader_session.DrainReadyRingSlots();
-						if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
-							break;
+					struct LeaderEpochHooks {
+						PipelineSharedControl *control;
+						const PgVector<BackgroundWorkerHandle *> &handles;
+						LeaderCleanupState &cleanup;
+						LeaderOutputSession &leader_session;
+						bool is_final_output_epoch;
 
-						const bool advanced = scheduler.Advance();
-						TaskDescriptor desc;
-						if (!queue->TryPop(&desc))
-						{
-							if (advanced || scheduler.Advance())
-								continue;
-							if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
-								break;
-							queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), true);
+						bool PollAndShouldStop() const {
 							CheckWorkerFailure(control, handles, cleanup);
 							if (is_final_output_epoch)
 								(void) leader_session.DrainReadyRingSlots();
-							if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0 ||
-								queue->HasPendingTasks() || scheduler.Advance())
-							{
-								queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), false);
-								continue;
-							}
-							int rc;
-							{
-								YaapTraceScoped idle_scope(YaapTraceEventType::WORKER_IDLE,
-								                           YaapTraceCategory::SCHEDULER);
-								rc = WaitLatch(MyLatch,
-								               WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
-								               1000,
-								               wait_event_id);
-							}
-							queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), false);
-							if (rc & WL_POSTMASTER_DEATH)
-							{
-								cleanup.control = control;
-								ShutdownAndDestroy(cleanup);
-								proc_exit(1);
-							}
-							continue;
+							return pg_atomic_read_membarrier_u32(&control->events_remaining) == 0;
 						}
-
-						YAAP_TRACE_INSTANT(YaapTraceEventType::TASK_DEQUEUE,
-						                   YaapTraceCategory::SCHEDULER,
-						                   desc.pipeline_id,
-						                   desc.task_index,
-						                   YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id));
-						Pipeline *pipeline = exec_lookup.Resolve(desc.pipeline_id);
-						if (pipeline == nullptr)
-							ereport(ERROR, (errmsg("pg_yaap leader executor: unknown pipeline_id %u", desc.pipeline_id)));
-
-						std::unique_ptr<Task> task;
-						switch (static_cast<TaskKind>(desc.kind))
-						{
-							case TaskKind::RUN:
-								task = std::make_unique<PipelineRunTask>(
-									desc.event_id, pipeline, &leader_rt, desc.task_index,
-									static_cast<RunSubKind>(desc.sub_kind), desc.stage_op);
-								break;
-							case TaskKind::COMBINE:
-								task = std::make_unique<PipelineCombineTask>(
-									desc.event_id, pipeline, &leader_rt, desc.task_index, desc.partition_id);
-								break;
-							case TaskKind::FINALIZE:
-								task = std::make_unique<PipelineFinalizeTask>(
-									desc.event_id, pipeline, &leader_rt, desc.task_index, desc.partition_id);
-								break;
+						bool PollWhileEmptyAndShouldStop() const {
+							CheckWorkerFailure(control, handles, cleanup);
+							if (is_final_output_epoch)
+								(void) leader_session.DrainReadyRingSlots();
+							return pg_atomic_read_membarrier_u32(&control->events_remaining) == 0;
 						}
-
-						YaapTraceScope task_trace_scope = YaapTraceBegin(
-							YaapTraceEventType::TASK_EXECUTE,
-							YaapTraceCategory::EXECUTION,
-							desc.pipeline_id,
-							desc.task_index,
-							YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
-							                     YaapTraceTaskOutcome::OK));
-						if (task->Execute() != TaskExecutionResult::TASK_FINISHED)
-						{
-							YaapTraceEnd(&task_trace_scope,
-							             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
-							                                  YaapTraceTaskOutcome::FAILED));
-							ereport(ERROR, (errmsg("pg_yaap leader task failed on pipeline %u", desc.pipeline_id)));
+						bool OnPostmasterDeath() const {
+							cleanup.control = control;
+							ShutdownAndDestroy(cleanup);
+							proc_exit(1);
+							return true;
 						}
-						YaapTraceEnd(&task_trace_scope,
-						             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
-						                                  YaapTraceTaskOutcome::OK));
-						scheduler.CompleteTask(desc.event_id);
-						if (is_final_output_epoch)
-							(void) leader_session.DrainReadyRingSlots();
-					}
-					queue->SetWorkerSleeping(static_cast<uint32_t>(leader_exec_idx), false);
+						bool ShouldAbortBeforeDequeue() const { return false; }
+						bool IsCancelled() const { return false; }
+						void OnTaskCompleted() const {
+							if (is_final_output_epoch)
+								(void) leader_session.DrainReadyRingSlots();
+						}
+						void OnTaskException() const {}
+					};
+					RunEpochTaskWorkerLoop(leader_rt, *queue, exec_lookup, scheduler,
+					                       static_cast<uint32_t>(leader_exec_idx),
+					                       wait_event_id,
+					                       LeaderEpochHooks{control, handles, cleanup,
+					                                        leader_session, is_final_output_epoch});
 				}
 				else
 				{
@@ -842,6 +836,14 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				}
 				else
 				{
+					if (control->instrument_enabled != 0)
+					{
+						FormatEpochPipelineStats(plan_image_base, plan_image_bytes,
+						                         dsa_val, control,
+						                         /*include_epoch_header=*/true,
+						                         epoch_counter,
+						                         accumulated_epoch_stats);
+					}
 					ReleaseOperatorsAtQueryEnd(epoch_ctx, exec_pipelines);
 				}
 				} /* exec_lookup & exec_pipelines destruct while bundle_mcxt is alive */
@@ -979,56 +981,17 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					static_cast<double>(runner.total_exec_ns) / 1e6);
 				out += tbuf;
 			}
+			out += runner.accumulated_epoch_stats;
 			const void *plan_base = !final_plan_image.empty()
 				? static_cast<const void *>(final_plan_image.data())
 				: ResolvePlanImageBase(dsa, control);
 			const uint32_t plan_bytes = !final_plan_image.empty()
 				? final_plan_image.size()
 				: control->plan_image_bytes;
-			if (plan_base != nullptr && plan_bytes >= sizeof(CompiledPlanHeader))
-			{
-				const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
-				const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
-				const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
-				auto *stage_slots = DsaPointerIsValid(control->stage_slots_root)
-					? static_cast<StageExecSlot *>(dsa_get_address(dsa, control->stage_slots_root))
-					: nullptr;
-				for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
-				{
-					const PipelineSpec &ps = pipelines[p];
-					if (ps.stage_count == 0)
-						continue;
-					out += "\nPipeline " + std::to_string(ps.pipeline_id) + ": ";
-					for (uint32_t i = 0; i < ps.stage_count; ++i)
-					{
-						const OpDescriptor &op = stages[ps.stage_offset + i];
-						if (i > 0)
-							out += " -> ";
-						uint64 rows = 0;
-						uint64 calls = 0;
-						uint64 ns = 0;
-						if (stage_slots != nullptr && op.stage_id < control->num_stages)
-						{
-							OpRuntimeStats &st = stage_slots[op.stage_id].stats;
-							rows = pg_atomic_read_u64(&st.rows_out);
-							calls = pg_atomic_read_u64(&st.calls);
-							ns = pg_atomic_read_u64(&st.elapsed_ns);
-						}
-						out += OpKindName(op.kind);
-						out += "(rows=" + std::to_string(rows) +
-							   ", calls=" + std::to_string(calls);
-						if (control->instrument_timing != 0)
-						{
-							char ms_buf[32];
-							std::snprintf(ms_buf, sizeof(ms_buf), "%.3f",
-										  static_cast<double>(ns) / 1e6);
-							out += ", time_ms=";
-							out += ms_buf;
-						}
-						out += ")";
-					}
-				}
-			}
+			FormatEpochPipelineStats(plan_base, plan_bytes, dsa, control,
+			                         runner.epoch_counter > 1,
+			                         runner.epoch_counter,
+			                         out);
 			state->explain_analyze_stats = MemoryContextStrdup(state->context, out.c_str());
 		}
 

@@ -30,10 +30,7 @@ struct TopNSharedPayload
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area                *dsa = nullptr;
-	const OpDescriptor            *desc = nullptr;
-	dsa_pointer              input_schema_dp = InvalidDsaPointer;
 	dsa_pointer              layout_dp = InvalidDsaPointer;
-	dsa_pointer              sort_keys_dp = InvalidDsaPointer;
 	dsa_pointer              shared_payload_dp = InvalidDsaPointer;
 	const SchemaDescriptor  *input_schema = nullptr;
 	const TupleDataLayout   *layout = nullptr;
@@ -60,21 +57,21 @@ public:
 
 class PhysicalTopN final : public PhysicalOperator {
 public:
-	PhysicalTopN(dsa_pointer input_schema_dp,
+	PhysicalTopN(const SchemaDescriptor *input_schema,
+	             const TupleDataLayout *layout,
 	             dsa_pointer layout_dp,
-	             dsa_pointer sort_keys_dp,
+	             const SortKeyDesc *sort_keys,
 	             uint16_t n_sort_keys,
 	             dsa_pointer shared_payload_dp,
-	             uint32_t max_rows,
-	             const OpDescriptor *desc = nullptr)
+	             uint32_t max_rows)
 		: PhysicalOperator(PhysicalOperatorType::TOP_N)
-		, input_schema_dp_(input_schema_dp)
+		, input_schema_(input_schema)
+		, layout_(layout)
 		, layout_dp_(layout_dp)
-		, sort_keys_dp_(sort_keys_dp)
+		, sort_keys_(sort_keys)
 		, n_sort_keys_(n_sort_keys)
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -92,24 +89,24 @@ public:
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType                   GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
-	dsa_pointer                        input_schema_dp() const { return input_schema_dp_; }
+	const SchemaDescriptor            *input_schema() const { return input_schema_; }
+	const TupleDataLayout             *layout() const { return layout_; }
 	dsa_pointer                        layout_dp() const { return layout_dp_; }
-	dsa_pointer                        sort_keys_dp() const { return sort_keys_dp_; }
+	const SortKeyDesc                 *sort_keys() const { return sort_keys_; }
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
-	const OpDescriptor                      *desc() const { return desc_; }
 
 private:
-	dsa_pointer   input_schema_dp_;
-	dsa_pointer   layout_dp_;
-	dsa_pointer   sort_keys_dp_;
-	uint16_t      n_sort_keys_;
-	dsa_pointer   shared_payload_dp_;
-	uint32_t      max_rows_;
-	const OpDescriptor *desc_;
-
+	const SchemaDescriptor *input_schema_ = nullptr;
+	const TupleDataLayout  *layout_ = nullptr;
+	dsa_pointer             layout_dp_;
+	const SortKeyDesc      *sort_keys_ = nullptr;
+	uint16_t                n_sort_keys_;
+	dsa_pointer             shared_payload_dp_;
+	uint32_t                max_rows_;
 };
 
 }  /* namespace pipeline */

@@ -25,6 +25,9 @@ struct LimitSharedPayload
 class LimitOperatorState final : public OperatorState {
 public:
 	bool current_input_drained = false;
+	bool has_limit = true;
+	uint64_t limit_count = 0;
+	uint64_t limit_offset = 0;
 	LimitSharedPayload *shared_payload = nullptr;
 };
 
@@ -33,14 +36,16 @@ public:
 	PhysicalLimit(uint64_t limit_count,
 	              uint64_t limit_offset,
 	              dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	              const OpDescriptor *desc = nullptr,
-	              bool has_limit = true)
+	              bool has_limit = true,
+	              uint16_t limit_param_slot = UINT16_MAX,
+	              uint16_t offset_param_slot = UINT16_MAX)
 		: PhysicalOperator(PhysicalOperatorType::LIMIT)
 		, limit_count_(limit_count)
 		, limit_offset_(limit_offset)
+		, limit_param_slot_(limit_param_slot)
+		, offset_param_slot_(offset_param_slot)
 		, has_limit_(has_limit)
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return false; }
@@ -56,17 +61,18 @@ public:
 
 	uint64_t limit_count() const { return limit_count_; }
 	uint64_t limit_offset() const { return limit_offset_; }
+	uint16_t limit_param_slot() const { return limit_param_slot_; }
+	uint16_t offset_param_slot() const { return offset_param_slot_; }
 	bool has_limit() const { return has_limit_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	uint64_t limit_count_;
 	uint64_t limit_offset_;
+	uint16_t limit_param_slot_;
+	uint16_t offset_param_slot_;
 	bool has_limit_;
 	dsa_pointer shared_payload_dp_;
-	const OpDescriptor *desc_;
-
 };
 
 }  /* namespace pipeline */

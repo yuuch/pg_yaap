@@ -232,10 +232,11 @@ Scatter(const TupleDataLayout *layout,
 	ScatterGroupColumns(layout, tdc, row_ptr, chunk, row_idx);
 
 	const uint16_t agg_chunk_base = layout->column_count;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
-		const bool is_null = chunk.is_null(static_cast<uint8_t>(agg_chunk_base + a), row_idx);
+		const TdcAggregateDesc &agg = aggs[a];
+		const bool is_null = chunk.is_null(static_cast<uint16_t>(agg_chunk_base + a), row_idx);
 		if (agg.kind == TdcAggKind::SUM_INT64)
 		{
 			const int64_t v = is_null ? 0 : chunk.get_int64(agg_chunk_base + a, row_idx);
@@ -316,7 +317,8 @@ GatherImpl(const TupleDataLayout *layout,
            const uint8_t *row_ptr,
            PipelineChunk &chunk,
            uint16_t row_idx,
-           dsa_area *dsa)
+           dsa_area *dsa,
+           const yaap::core::RuntimeParamTableView *runtime_params)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(layout->aggregate_count == 0 || layout->column_count + layout->aggregate_count <= kDataChunkMaxSlots);
@@ -420,9 +422,10 @@ GatherImpl(const TupleDataLayout *layout,
 
 	/* Aggregate state columns: chunk col N+a = aggregate a. */
 	const uint16_t agg_chunk_base = layout->column_count;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		const uint16_t out_col = static_cast<uint16_t>(agg_chunk_base + a);
 		if (agg.kind == TdcAggKind::SUM_INT64)
 		{
@@ -604,7 +607,7 @@ GatherImpl(const TupleDataLayout *layout,
 		}
 		if (agg.kind == TdcAggKind::LIST_AGG)
 		{
-			GatherAggListState(layout, agg, row_ptr, chunk, out_col, row_idx, dsa);
+			GatherAggListState(layout, agg, row_ptr, chunk, out_col, row_idx, dsa, runtime_params);
 			continue;
 		}
 
@@ -621,9 +624,10 @@ Gather(const TupleDataLayout *layout,
        const uint8_t *row_ptr,
        PipelineChunk &chunk,
        uint16_t row_idx,
-       dsa_area *dsa)
+       dsa_area *dsa,
+       const yaap::core::RuntimeParamTableView *runtime_params)
 {
-	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx, dsa);
+	GatherImpl<false>(layout, tdc, row_ptr, chunk, row_idx, dsa, runtime_params);
 }
 
 void
@@ -632,9 +636,10 @@ GatherDense(const TupleDataLayout *layout,
             const uint8_t *row_ptr,
             PipelineChunk &chunk,
             uint16_t row_idx,
-            dsa_area *dsa)
+            dsa_area *dsa,
+            const yaap::core::RuntimeParamTableView *runtime_params)
 {
-	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx, dsa);
+	GatherImpl<true>(layout, tdc, row_ptr, chunk, row_idx, dsa, runtime_params);
 }
 
 }  /* namespace pipeline */

@@ -36,14 +36,14 @@ NodeContainsRecursiveCte(const yaap::PhysicalOperator *op)
 }
 
 bool
-LayoutsCompatible(const TupleDataLayout &a, const TupleDataLayout &b) noexcept
+LayoutsCompatible(const TupleDataLayoutSpec &a, const TupleDataLayoutSpec &b) noexcept
 {
-	if (a.column_count != b.column_count ||
-		a.aggregate_count != b.aggregate_count ||
+	if (a.columns.size() != b.columns.size() ||
+		a.aggregates.size() != b.aggregates.size() ||
 		a.row_width != b.row_width ||
 		a.validity_width != b.validity_width)
 		return false;
-	for (uint16_t i = 0; i < a.column_count; ++i)
+	for (size_t i = 0; i < a.columns.size(); ++i)
 	{
 		const auto &ca = a.columns[i];
 		const auto &cb = b.columns[i];
@@ -58,11 +58,11 @@ LayoutsCompatible(const TupleDataLayout &a, const TupleDataLayout &b) noexcept
 }
 
 bool
-LayoutsExactEqual(const TupleDataLayout &a, const TupleDataLayout &b) noexcept
+LayoutsExactEqual(const TupleDataLayoutSpec &a, const TupleDataLayoutSpec &b) noexcept
 {
 	if (!LayoutsCompatible(a, b))
 		return false;
-	for (uint16_t i = 0; i < a.column_count; ++i)
+	for (size_t i = 0; i < a.columns.size(); ++i)
 	{
 		if (a.columns[i].src_col_idx != b.columns[i].src_col_idx)
 			return false;
@@ -107,7 +107,7 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 							PipelineGraphBuilder &builder,
 							const std::vector<yaap::ColumnBinding> &expected_bindings,
 							const std::vector<ColumnSchema> &target_schema,
-							const TupleDataLayout &scan_layout)
+							const TupleDataLayoutSpec &scan_layout)
 {
 	using yaap::core::PhysicalType;
 
@@ -175,18 +175,13 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 
 	if (!cast_prog.exprs.empty())
 	{
-		const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(builder.arena(), br.schema);
-		if (input_schema_off.empty())
-			return false;
 		pipeline::OpDescriptor proj_desc{};
 		proj_desc.kind = pipeline::OpKind::PROJECTION;
-		proj_desc.body.project.input_schema = input_schema_off;
-		proj_desc.body.project.output_schema = {};
 		proj_desc.body.project.program = builder.arena().PackExprProgram(cast_prog);
 		builder.AppendMidOp(br.pipeline_id, proj_desc, false);
 	}
 
-	TupleDataLayout branch_layout{};
+	TupleDataLayoutSpec branch_layout{};
 	if (!BuildColumnOnlyLayout(effective_schema, branch_layout))
 		return false;
 	if (!LayoutsCompatible(branch_layout, scan_layout))
@@ -197,9 +192,9 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 		return false;
 	}
 
-	const TupleDataLayout &chosen_layout =
+	const TupleDataLayoutSpec &chosen_layout =
 		LayoutsExactEqual(branch_layout, scan_layout) ? scan_layout : branch_layout;
-	const yaap::core::RelOffset layout_off = builder.arena().PackPod(chosen_layout);
+	const yaap::core::RelOffset layout_off = PackTupleDataLayout(builder.arena(), chosen_layout);
 	if (layout_off.empty())
 		return false;
 
@@ -231,7 +226,7 @@ public:
 		uint32_t row_idx = UINT32_MAX;
 	};
 
-	SeenRowSet(MemoryContext mcxt, const TupleDataLayout &layout, dsa_pointer layout_dp)
+	SeenRowSet(MemoryContext mcxt, const TupleDataLayout *layout, dsa_pointer layout_dp)
 		: mcxt_(mcxt),
 		  layout_(layout),
 		  layout_dp_(layout_dp),
@@ -246,7 +241,7 @@ public:
 					   pipeline::TupleDataCollection **out_blk,
 					   const uint8_t **out_row_ptr)
 	{
-		const uint64_t h = pipeline::HashGroup(&layout_, chunk, chunk_row_idx);
+		const uint64_t h = pipeline::HashGroup(layout_, chunk, chunk_row_idx);
 		const size_t mask = table_.size() - 1u;
 		size_t pos = static_cast<size_t>(h) & mask;
 
@@ -259,14 +254,14 @@ public:
 			{
 				const auto *blk = blocks_[e.block_idx];
 				const uint8_t *rp = pipeline::TupleDataCollectionGetRowConst(blk, e.row_idx);
-				if (pipeline::MatchGroup(&layout_, blk, rp, chunk, chunk_row_idx))
+				if (pipeline::MatchGroup(layout_, blk, rp, chunk, chunk_row_idx))
 					return false;
 			}
 			pos = (pos + 1u) & mask;
 		}
 
 		const uint32_t req_heap =
-			pipeline::TupleDataCollectionRequiredHeapBytesForChunkRow(&layout_, chunk, chunk_row_idx);
+			pipeline::TupleDataCollectionRequiredHeapBytesForChunkRow(layout_, chunk, chunk_row_idx);
 		EnsureBlockCapacity(req_heap);
 
 		const uint32_t blk_idx = static_cast<uint32_t>(blocks_.size() - 1u);
@@ -274,9 +269,9 @@ public:
 		uint8_t *dst_ptr = nullptr;
 		const uint32_t row_idx = pipeline::TupleDataCollectionAppendRow(blk, &dst_ptr);
 		if (row_idx == pipeline::TDC_INVALID_ROW_INDEX || dst_ptr == nullptr)
-			elog(ERROR, "pg_yaap: recursive UNION dedup block full unexpectedly");
+			throw std::runtime_error("pg_yaap: recursive UNION dedup block full unexpectedly");
 
-		pipeline::Scatter(&layout_, blk, dst_ptr, chunk, chunk_row_idx);
+		pipeline::Scatter(layout_, blk, dst_ptr, chunk, chunk_row_idx);
 
 		table_[pos] = Entry{h, blk_idx, row_idx};
 		++size_;
@@ -299,21 +294,23 @@ private:
 
 		constexpr uint32_t kDefaultBlockRows = 4096u;
 		uint32_t row_cap = kDefaultBlockRows;
-		uint32_t heap_cap = pipeline::TupleDataCollectionDefaultHeapCapacity(&layout_, row_cap);
+		uint32_t heap_cap = pipeline::TupleDataCollectionDefaultHeapCapacity(layout_, row_cap);
 		if (req_heap > heap_cap / 2u)
 		{
 			const uint64_t wanted = static_cast<uint64_t>(req_heap) * 2u + 4096u;
 			heap_cap = wanted > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(wanted);
 		}
 		row_cap = pipeline::TupleDataCollectionClampRowCapacity(
-			row_cap, layout_.row_width, heap_cap, 1u);
+			row_cap, layout_->row_width, heap_cap, 1u);
 		const size_t alloc_bytes = pipeline::TupleDataCollectionCheckedAllocSize(
-			row_cap, layout_.row_width, heap_cap);
+			row_cap, layout_->row_width, heap_cap);
 
-		auto *blk = static_cast<pipeline::TupleDataCollection *>(
-			MemoryContextAllocZero(mcxt_, alloc_bytes));
+		auto *blk = yaap::postgres::InvokePgKernelCall([&]() {
+			return static_cast<pipeline::TupleDataCollection *>(
+				MemoryContextAllocZero(mcxt_, alloc_bytes));
+		});
 		pipeline::TupleDataCollectionInit(
-			blk, row_cap, layout_.row_width, layout_dp_, heap_cap);
+			blk, row_cap, layout_->row_width, layout_dp_, heap_cap);
 		blocks_.push_back(blk);
 	}
 
@@ -335,7 +332,7 @@ private:
 	}
 
 	MemoryContext mcxt_;
-	TupleDataLayout layout_;
+	const TupleDataLayout *layout_;
 	dsa_pointer layout_dp_;
 	pg_yaap::PgVector<pipeline::TupleDataCollection *> blocks_;
 	pg_yaap::PgVector<Entry> table_;
@@ -349,9 +346,10 @@ private:
 class LazyMaterializeWriter {
 public:
 	LazyMaterializeWriter(pipeline::ExecCtx &ctx,
+						  const TupleDataLayout &layout,
 						  dsa_pointer layout_dp,
 						  dsa_pointer payload_dp)
-		: ctx_(ctx), layout_dp_(layout_dp), payload_dp_(payload_dp) {}
+		: ctx_(ctx), layout_(layout), layout_dp_(layout_dp), payload_dp_(payload_dp) {}
 
 	void WriteChunk(pipeline::PipelineChunk &chunk)
 	{
@@ -380,13 +378,14 @@ private:
 		if (initialized_)
 			return;
 		op_ = std::make_unique<pipeline::PhysicalMaterialize>(
-			layout_dp_, payload_dp_, InvalidDsaPointer, nullptr, /*sink_only=*/true);
+			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
 		gs_ = op_->GetGlobalSinkState(ctx_);
 		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
 		initialized_ = true;
 	}
 
 	pipeline::ExecCtx &ctx_;
+	const TupleDataLayout &layout_;
 	dsa_pointer layout_dp_;
 	dsa_pointer payload_dp_;
 	std::unique_ptr<pipeline::PhysicalMaterialize> op_;
@@ -408,7 +407,14 @@ struct RecursiveDriverContext {
 	const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr;
 	std::map<size_t, ExternalCteSpool> external_ctes;
 	std::vector<TrackedSpool> tracked_spools;
+	std::vector<dsa_pointer> tracked_dsa_allocs;
 	bool params_published = false;
+
+	void TrackDsaAlloc(dsa_pointer dp)
+	{
+		if (DsaPointerIsValid(dp))
+			tracked_dsa_allocs.push_back(dp);
+	}
 	size_t published_param_count = 0;
 	std::string compile_error{};
 
@@ -473,25 +479,25 @@ struct RecursiveDriverContext {
 			dsa_free(dsa, ts.payload_dp);
 		}
 		tracked_spools.clear();
+		for (size_t i = tracked_dsa_allocs.size(); i-- > 0;)
+		{
+			if (DsaPointerIsValid(tracked_dsa_allocs[i]))
+				dsa_free(dsa, tracked_dsa_allocs[i]);
+		}
+		tracked_dsa_allocs.clear();
 		external_ctes.clear();
 	}
 };
 
 bool MaterializeRecursiveSubtree(const yaap::PhysicalOperator *op, RecursiveDriverContext &rctx);
 
-bool
-LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
-					   const std::vector<yaap::ColumnBinding> &expected_bindings,
-					   const std::vector<ColumnSchema> &target_schema,
-					   const TupleDataLayout &scan_layout,
-					   dsa_pointer payload_dp,
-					   RecursiveDriverContext &rctx)
+yaap::core::FrozenCompiledPlan
+CompileBranchPlan(const yaap::PhysicalOperator &branch_op,
+				  const std::vector<yaap::ColumnBinding> &expected_bindings,
+				  const std::vector<ColumnSchema> &target_schema,
+				  const TupleDataLayoutSpec &scan_layout,
+				  RecursiveDriverContext &rctx)
 {
-	std::vector<ColumnRef> req_cols;
-	req_cols.reserve(expected_bindings.size());
-	for (const auto &b : expected_bindings)
-		AppendUniqueColumnRef(b, req_cols);
-
 	PipelineGraphBuilder builder;
 	CompiledStream br;
 	RuntimeParamCollector param_collector;
@@ -502,8 +508,6 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		rctx.query_desc,
-		rctx.state,
 		rctx.bundle.type_registry,
 		&builder,
 		nullptr,
@@ -515,24 +519,47 @@ LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
 		&rctx.compile_error,
 		pg_yaap_parallel_max_workers > 1,
 		pg_yaap_hash_join_partition_probe};
-	if (!CompileOptimizerNode(branch_op, lctx, req_cols.empty() ? nullptr : &req_cols, br) ||
+	if (!CompileOptimizerNode(branch_op, lctx, br) ||
 		!br.valid())
-		return false;
+		return yaap::core::FrozenCompiledPlan{};
 	if (!rctx.params_published || param_collector.specs.size() != rctx.published_param_count)
 	{
 		if (!BindAndPublishRuntimeParams(rctx.query_desc, rctx.state, rctx.bundle.type_registry, param_collector.specs))
-			return false;
+			return yaap::core::FrozenCompiledPlan{};
 		rctx.params_published = true;
 		rctx.published_param_count = param_collector.specs.size();
 	}
 
 	if (!WrapBranchAsMaterializeSink(br, builder, expected_bindings, target_schema, scan_layout))
-		return false;
+		return yaap::core::FrozenCompiledPlan{};
 
 	auto ep_plan = builder.Finalize(br.pipeline_id);
 	if (ep_plan.empty())
-		return false;
+		return yaap::core::FrozenCompiledPlan{};
 	pipeline::AcquireCompiledPlanPartitionLocks(ep_plan);
+	return ep_plan;
+}
+
+bool
+RunCompiledBranchEpoch(const yaap::core::FrozenCompiledPlan &ep_plan,
+					   dsa_pointer payload_dp,
+					   RecursiveDriverContext &rctx)
+{
+	const auto spools = BuildExternalSpoolMap(rctx.external_ctes, payload_dp);
+	return rctx.runner.RunEpoch(ep_plan.Clone(), /*is_final_output_epoch=*/false, &spools);
+}
+
+bool
+LowerAndRunBranchEpoch(const yaap::PhysicalOperator &branch_op,
+					   const std::vector<yaap::ColumnBinding> &expected_bindings,
+					   const std::vector<ColumnSchema> &target_schema,
+					   const TupleDataLayoutSpec &scan_layout,
+					   dsa_pointer payload_dp,
+					   RecursiveDriverContext &rctx)
+{
+	auto ep_plan = CompileBranchPlan(branch_op, expected_bindings, target_schema, scan_layout, rctx);
+	if (ep_plan.empty())
+		return false;
 	const auto spools = BuildExternalSpoolMap(rctx.external_ctes, payload_dp);
 	return rctx.runner.RunEpoch(std::move(ep_plan), /*is_final_output_epoch=*/false, &spools);
 }
@@ -542,10 +569,6 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 {
 	if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.output_bindings.empty())
 		return false;
-	std::vector<ColumnRef> producer_required;
-	producer_required.reserve(cte.output_bindings.size());
-	for (const auto &binding : cte.output_bindings)
-		AppendUniqueColumnRef(binding, producer_required);
 
 	PipelineGraphBuilder builder;
 	CompiledStream producer_out;
@@ -557,8 +580,6 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		rctx.query_desc,
-		rctx.state,
 		rctx.bundle.type_registry,
 		&builder,
 		nullptr,
@@ -570,9 +591,7 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		&rctx.compile_error,
 		pg_yaap_parallel_max_workers > 1,
 		pg_yaap_hash_join_partition_probe};
-	if (!CompileOptimizerNode(*cte.children[0], lctx,
-							  producer_required.empty() ? nullptr : &producer_required,
-							  producer_out) ||
+	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) ||
 		!producer_out.valid())
 		return false;
 	if (!rctx.params_published || param_collector.specs.size() != rctx.published_param_count)
@@ -605,7 +624,7 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 		AppendUniqueColumnRef(src_ref, materialize_cols);
 	}
 
-	TupleDataLayout layout{};
+	TupleDataLayoutSpec layout{};
 	if (!BuildHashGroupLayout(materialize_cols,
 							  producer_out.cols,
 							  producer_out.schema,
@@ -613,7 +632,7 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 							  layout))
 		return false;
 	pipeline::TupleDataLayoutEnableValidity(&layout);
-	const yaap::core::RelOffset layout_off = builder.arena().PackPod(layout);
+	const yaap::core::RelOffset layout_off = PackTupleDataLayout(builder.arena(), layout);
 	const dsa_pointer payload_dp = rctx.AllocRetainedSpool(/*owns_segments=*/true);
 	if (layout_off.empty() || !DsaPointerIsValid(payload_dp))
 		return false;
@@ -685,12 +704,15 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 		scan_schema[i].chunk_slot = static_cast<uint16_t>(i);
 	}
 
-	TupleDataLayout scan_layout{};
+	TupleDataLayoutSpec scan_layout{};
 	if (!BuildColumnOnlyLayout(scan_schema, scan_layout))
 		return false;
 	const dsa_pointer scan_layout_dp = SerializeTupleDataLayout(scan_layout, dsa);
 	if (!DsaPointerIsValid(scan_layout_dp))
 		return false;
+	rctx.TrackDsaAlloc(scan_layout_dp);
+	const auto *dsa_scan_layout =
+		static_cast<const TupleDataLayout *>(dsa_get_address(dsa, scan_layout_dp));
 
 	const dsa_pointer accum_dp = rctx.AllocRetainedSpool(/*owns_segments=*/true);
 	if (!DsaPointerIsValid(accum_dp))
@@ -705,13 +727,13 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 		return false;
 
 	const uint32_t est_groups = static_cast<uint32_t>(std::max<size_t>(1, rec.estimated_cardinality));
-	LazyMaterializeWriter accum_writer(leader_ctx, scan_layout_dp, accum_dp);
+	LazyMaterializeWriter accum_writer(leader_ctx, *dsa_scan_layout, scan_layout_dp, accum_dp);
 	pipeline::LocalChunkPool chunk_pool;
 
 	auto stream_round = [&](dsa_pointer round_dp, auto &&on_chunk) {
 		const dsa_pointer src_scan_dp = pipeline::CreateMaterializeScan(dsa);
 		{
-			pipeline::PhysicalMaterialize src_op(scan_layout_dp, round_dp, src_scan_dp);
+			pipeline::PhysicalMaterialize src_op(dsa_scan_layout, scan_layout_dp, round_dp, src_scan_dp);
 			auto gs = src_op.GetGlobalSourceState(leader_ctx);
 			auto ls = src_op.GetLocalSourceState(leader_ctx, *gs);
 			pipeline::OperatorSourceInput src_in{*gs, *ls};
@@ -734,6 +756,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 	if (rec.union_all)
 	{
 		dsa_pointer working_dp = round0_dp;
+		yaap::core::FrozenCompiledPlan recursive_plan;
 		for (;;)
 		{
 			CHECK_FOR_INTERRUPTS();
@@ -767,6 +790,20 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 				scan_schema,
 				est_groups};
 
+			if (recursive_plan.empty())
+			{
+				recursive_plan = CompileBranchPlan(
+					*rec.children[1], rec.recursive_output_bindings,
+					scan_schema, scan_layout, rctx);
+				if (recursive_plan.empty())
+				{
+					rctx.external_ctes.erase(rec.working_table_index.index);
+					(void) working_segments_owned;
+					rctx.RetireSpoolNow(working_dp);
+					return false;
+				}
+			}
+
 			const dsa_pointer next_raw_dp = rctx.AllocRetainedSpool(/*owns_segments=*/true);
 			if (!DsaPointerIsValid(next_raw_dp))
 			{
@@ -774,9 +811,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 				return false;
 			}
 
-			const bool ok = LowerAndRunBranchEpoch(
-				*rec.children[1], rec.recursive_output_bindings,
-				scan_schema, scan_layout, next_raw_dp, rctx);
+			const bool ok = RunCompiledBranchEpoch(recursive_plan, next_raw_dp, rctx);
 			rctx.external_ctes.erase(rec.working_table_index.index);
 			(void) working_segments_owned;
 			rctx.RetireSpoolNow(working_dp);
@@ -803,9 +838,10 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 
 		bool loop_ok = true;
 		{
-			SeenRowSet seen(dedup_mcxt, scan_layout, scan_layout_dp);
+			SeenRowSet seen(dedup_mcxt, dsa_scan_layout, scan_layout_dp);
 			dsa_pointer raw_round_dp = round0_dp;
 			pipeline::ChunkLease novel_lease = chunk_pool.Acquire();
+			yaap::core::FrozenCompiledPlan recursive_plan;
 
 			for (;;)
 			{
@@ -824,7 +860,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 					loop_ok = false;
 					break;
 				}
-				LazyMaterializeWriter working_writer(leader_ctx, scan_layout_dp, next_working_dp);
+				LazyMaterializeWriter working_writer(leader_ctx, *dsa_scan_layout, scan_layout_dp, next_working_dp);
 				uint64_t novel_count = 0;
 
 				auto flush_novel = [&]() {
@@ -847,7 +883,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 						if (seen.InsertIfNovel(in_chunk, r, &blk, &row_ptr))
 						{
 							++novel_count;
-							pipeline::Gather(&scan_layout, blk, row_ptr,
+							pipeline::Gather(dsa_scan_layout, blk, row_ptr,
 											 *novel_lease.chunk, novel_lease.chunk->count, dsa);
 							++novel_lease.chunk->count;
 							if (novel_lease.chunk->count == PIPELINE_DEFAULT_CHUNK_SIZE)
@@ -873,6 +909,20 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 					scan_schema,
 					est_groups};
 
+				if (recursive_plan.empty())
+				{
+					recursive_plan = CompileBranchPlan(
+						*rec.children[1], rec.recursive_output_bindings,
+						scan_schema, scan_layout, rctx);
+					if (recursive_plan.empty())
+					{
+						rctx.external_ctes.erase(rec.working_table_index.index);
+						rctx.RetireSpoolNow(next_working_dp);
+						loop_ok = false;
+						break;
+					}
+				}
+
 				const dsa_pointer next_raw_dp = rctx.AllocRetainedSpool(/*owns_segments=*/true);
 				if (!DsaPointerIsValid(next_raw_dp))
 				{
@@ -881,9 +931,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 					break;
 				}
 
-				const bool ok = LowerAndRunBranchEpoch(
-					*rec.children[1], rec.recursive_output_bindings,
-					scan_schema, scan_layout, next_raw_dp, rctx);
+				const bool ok = RunCompiledBranchEpoch(recursive_plan, next_raw_dp, rctx);
 				rctx.external_ctes.erase(rec.working_table_index.index);
 				rctx.RetireSpoolNow(next_working_dp);
 
@@ -974,7 +1022,7 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 				return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
 			};
 
-		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, &runtime_resolver, {}, {}, false, 0};
+		RecursiveDriverContext rctx{queryDesc, state, bundle, runner, &runtime_resolver, {}, {}, {}, false, 0};
 		struct SpoolCleanupGuard {
 			RecursiveDriverContext *ctx;
 			~SpoolCleanupGuard()

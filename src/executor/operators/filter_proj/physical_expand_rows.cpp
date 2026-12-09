@@ -9,10 +9,9 @@ namespace pipeline {
 std::unique_ptr<OperatorState>
 PhysicalExpandRows::GetOperatorState(ExecCtx &ctx)
 {
+	(void) ctx;
 	auto st = std::make_unique<ExpandRowsOperatorState>();
-	const dsa_pointer sdp = schema_dp_;
-	if (ctx.dsa != nullptr && DsaPointerIsValid(sdp))
-		st->schema = static_cast<SchemaDescriptor *>(dsa_get_address(ctx.dsa, sdp));
+	st->schema = schema_;
 	return st;
 }
 

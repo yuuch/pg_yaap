@@ -201,6 +201,12 @@ public:
           repeat_count(repeat_count) {}
 };
 
+struct PhysicalPreProjection {
+    ColumnBinding binding{};
+    Expression* expr = nullptr;
+    core::LogicalType logical_type = core::LogicalType::Invalid();
+};
+
 struct PhysicalWindowExpr {
     std::string function_name;
     WindowFunctionKind kind = WindowFunctionKind::UNKNOWN;
@@ -228,6 +234,7 @@ public:
     std::vector<Expression*> orders;
     std::vector<bool> order_ascending;
     std::vector<bool> order_nulls_first;
+    std::vector<PhysicalPreProjection> pre_projections;
     uint64_t rank_limit = 0;
 
     PhysicalWindow(TableIndex table_index,
@@ -258,11 +265,7 @@ public:
 
 class PhysicalHashJoin : public PhysicalOperator {
 public:
-    struct JoinKeyProjection {
-        ColumnBinding binding{};
-        Expression* expr = nullptr;
-        core::LogicalType logical_type = core::LogicalType::Invalid();
-    };
+    using JoinKeyProjection = PhysicalPreProjection;
 
     int join_type;
     bool dependent = false;
@@ -365,6 +368,7 @@ public:
     std::vector<Expression*> expressions;
     std::vector<std::string> group_names;
     std::vector<std::string> aggregate_names;
+    std::vector<PhysicalPreProjection> pre_projections;
 
     PhysicalHashAggregate(TableIndex group_index, TableIndex aggregate_index,
                           std::vector<Expression*> groups, std::vector<Expression*> expressions,

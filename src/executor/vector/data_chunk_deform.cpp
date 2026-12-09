@@ -26,6 +26,11 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 		program_.last_att_index < 0 || program_.last_att_index >= desc_->natts)
 		return;
 
+	const size_t n_targets = static_cast<size_t>(program_.ntargets);
+	target_cacheoff_.assign(n_targets, 0);
+	target_num_prec_.assign(n_targets, 0);
+	target_num_scale_.assign(n_targets, 0);
+
 	/*
 	 * Numeric targets decode straight into the column's declared scale.  The
 	 * attribute's own typmod is -1 for domain columns, so peel it here once

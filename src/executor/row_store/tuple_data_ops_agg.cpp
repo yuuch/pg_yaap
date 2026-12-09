@@ -30,7 +30,7 @@ ReadChunkWideInt(const PipelineChunk &chunk,
                  yaap::core::PhysicalType phys) noexcept
 {
 	if (yaap::core::CanonicalBankType(phys) == yaap::core::PhysicalType::INT128)
-		return chunk.get_int128(static_cast<uint8_t>(slot), row_idx);
+		return chunk.get_int128(slot, row_idx);
 	return WideIntFromInt64(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
 }
 
@@ -45,7 +45,7 @@ ReadChunkDecimal(const PipelineChunk &chunk,
                  yaap::core::PhysicalType phys) noexcept
 {
 	if (yaap::core::CanonicalBankType(phys) == yaap::core::PhysicalType::INT128)
-		return chunk.get_int128(static_cast<uint8_t>(slot), row_idx);
+		return chunk.get_int128(slot, row_idx);
 	return yaap::core::DecimalWiden(ReadChunkSignedInt64(chunk, slot, row_idx, phys));
 }
 
@@ -65,9 +65,10 @@ TdcLayoutNeedsDirectAggUpdate(const TupleDataLayout *layout)
 {
 	if (TdcLayoutHasStringAgg(layout) || TdcLayoutHasListAgg(layout) || TdcLayoutHasFilterAgg(layout))
 		return true;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const auto &agg = layout->aggregates[a];
+		const auto &agg = aggs[a];
 		const TdcAggKind k = agg.kind;
 		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
 			k == TdcAggKind::COUNT_DISTINCT_NONNULL ||
@@ -178,9 +179,10 @@ AccumulateAggDelta(const TupleDataLayout *layout,
                    const PipelineChunk &chunk,
                    uint16_t row_idx)
 {
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:
@@ -291,9 +293,10 @@ AccumulateAggDelta(const TupleDataLayout *layout,
 static inline void
 ApplyAggDelta(const TupleDataLayout *layout, const AggDelta &delta)
 {
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:
@@ -441,9 +444,10 @@ void
 InitAggregateRowStates(const TupleDataLayout *layout, uint8_t *row_ptr)
 {
 	Assert(layout != nullptr && row_ptr != nullptr);
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
 		{
 			yaap::core::agg_kernels::Int64MinMaxOps::InitWithFlag(row_ptr + agg.offset);
@@ -630,9 +634,10 @@ UpdateAggregates(const TupleDataLayout *layout,
 	Assert(layout != nullptr && row_ptr != nullptr);
 	Assert(row_idx < chunk.count);
 
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
 			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			continue;
@@ -645,9 +650,10 @@ DecimalAggInputMayHaveSpecial(const TupleDataLayout *layout, const PipelineChunk
 {
 	if (!yaap::core::decimal_special::Seen())
 		return false;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if ((agg.kind == TdcAggKind::SUM_NUMERIC ||
 			 agg.kind == TdcAggKind::AVG_NUMERIC ||
 			 agg.kind == TdcAggKind::STDDEV_SAMP ||
@@ -715,9 +721,10 @@ UpdateAggregatesSpecial(const TupleDataLayout *layout,
                         dsa_area *dsa,
                         buffer::YaapBufferSharedState *buffer_state)
 {
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if ((agg.agg_flags & kTdcAggFlagDistinct) != 0 ||
 			agg.kind == TdcAggKind::COUNT_DISTINCT_NONNULL)
 			continue;
@@ -747,17 +754,18 @@ ResetAggregateOutputDecimalSpecial(const TupleDataLayout *layout, PipelineChunk 
 {
 	if (!yaap::core::decimal_special::Seen())
 		return;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggKind kind = layout->aggregates[a].kind;
+		const TdcAggKind kind = aggs[a].kind;
 		if (kind == TdcAggKind::SUM_NUMERIC || kind == TdcAggKind::AVG_NUMERIC ||
 			kind == TdcAggKind::STDDEV_SAMP || kind == TdcAggKind::STDDEV_POP ||
 			kind == TdcAggKind::VAR_SAMP || kind == TdcAggKind::VAR_POP ||
 			kind == TdcAggKind::MIN_NUMERIC || kind == TdcAggKind::MAX_NUMERIC ||
 			kind == TdcAggKind::MIN_INT128 || kind == TdcAggKind::MAX_INT128 ||
 			(kind == TdcAggKind::LIST_AGG &&
-			 (layout->aggregates[a].input_flags & kTdcColFlagIsDecimal) != 0))
-			chunk.clear_dec_special_bit(static_cast<uint8_t>(layout->column_count + a));
+			 (aggs[a].input_flags & kTdcColFlagIsDecimal) != 0))
+			chunk.clear_dec_special_bit(static_cast<uint16_t>(layout->column_count + a));
 	}
 }
 
@@ -837,8 +845,8 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 	{
 		if (layout->aggregate_count == 1 && !chunk.has_any_constant() && !chunk.has_any_dictionary())
 		{
-			const TdcAggregateDesc &agg = layout->aggregates[0];
-			const uint16_t agg_off = agg.offset;
+			const TdcAggregateDesc &agg = layout->aggregates()[0];
+			const uint32_t agg_off = agg.offset;
 			const yaap::core::PhysicalType in_bank = yaap::core::CanonicalBankType(agg.input_phys);
 			switch (agg.kind)
 			{
@@ -1284,12 +1292,13 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 		return;
 	}
 	bool agg_slot_encoded = false;
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		if (agg.kind == TdcAggKind::COUNT_STAR)
 			continue;
-		const uint8_t s = static_cast<uint8_t>(agg.src_col_idx);
+		const uint16_t s = agg.src_col_idx;
 		if (chunk.has_any_dictionary_on_slot(s) || chunk.is_constant(s))
 		{
 			agg_slot_encoded = true;
@@ -1325,14 +1334,14 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 	bool have_group_counts = false;
 	int64_t group_counts[64]{};
 	static constexpr uint16_t kMaxSmallSumCache = 8;
-	uint8_t sum_cache_cols[kMaxSmallSumCache]{};
+	uint16_t sum_cache_cols[kMaxSmallSumCache]{};
 	int64_t sum_cache_vals[kMaxSmallSumCache][64]{};
 	uint8_t sum_cache_count = 0;
 
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
-		const uint16_t agg_off = agg.offset;
+		const TdcAggregateDesc &agg = aggs[a];
+		const uint32_t agg_off = agg.offset;
 		const yaap::core::PhysicalType in_bank = yaap::core::CanonicalBankType(agg.input_phys);
 		switch (agg.kind)
 		{
@@ -1686,9 +1695,10 @@ CombineAggregates(const TupleDataLayout *layout,
 {
 	Assert(layout != nullptr && dst_row != nullptr && src_row != nullptr);
 
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[a];
+		const TdcAggregateDesc &agg = aggs[a];
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:

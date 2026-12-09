@@ -88,138 +88,6 @@ BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
 	return true;
 }
 
-namespace {
-
-std::unique_ptr<Expression>
-RewritePipelineFilterExpr(const Expression *expr,
-						 const PhysicalOperator *source_op)
-{
-	if (expr == nullptr)
-		return nullptr;
-
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_COLUMN_REF:
-		{
-			const auto *column = static_cast<const BoundColumnRefExpression *>(expr);
-			if (source_op != nullptr)
-			{
-				if ((source_op->type == PhysicalOperatorType::FILTER ||
-					 source_op->type == PhysicalOperatorType::ORDER_BY ||
-					 source_op->type == PhysicalOperatorType::LIMIT) &&
-					source_op->children.size() == 1 &&
-					source_op->children[0] != nullptr)
-					return RewritePipelineFilterExpr(expr, source_op->children[0].get());
-				if (source_op->type == PhysicalOperatorType::PROJECTION)
-				{
-					const auto *projection = static_cast<const PhysicalProjection *>(source_op);
-					const bool refers_to_projection_output =
-						column->binding.table_index.index == projection->table_index.index;
-					const size_t ordinal = column->binding.column_index.index;
-					if (refers_to_projection_output &&
-						ordinal < projection->select_list.size() &&
-						projection->children.size() == 1 &&
-						projection->children[0] != nullptr)
-						return RewritePipelineFilterExpr(projection->select_list[ordinal], projection->children[0].get());
-				}
-			}
-			return column->Clone();
-		}
-		case ExpressionType::BOUND_CONSTANT:
-		{
-			const auto *constant = static_cast<const BoundConstantExpression *>(expr);
-			return constant->Clone();
-		}
-		case ExpressionType::BOUND_SQL_VALUE:
-		case ExpressionType::BOUND_PARAM:
-			return expr->Copy();
-		case ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expr);
-			elog(ERROR,
-				 "pg_yaap: optimizer filter expression still contains aggregate %s; physical planner must canonicalize it",
-				 aggregate->function_name.c_str());
-			return nullptr;
-		}
-		case ExpressionType::BOUND_FUNCTION:
-		{
-			const auto *function = static_cast<const BoundFunctionExpression *>(expr);
-			auto clone = function->CloneHeader();
-			for (const auto &child : function->children)
-				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
-			return clone;
-		}
-		case ExpressionType::BOUND_CONJUNCTION:
-		{
-			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expr);
-			auto clone = std::make_unique<BoundConjunctionExpression>(conjunction->conjunction_kind);
-			clone->return_type = conjunction->return_type;
-			for (const auto &child : conjunction->children)
-				clone->children.push_back(RewritePipelineFilterExpr(child.get(), source_op));
-			return clone;
-		}
-		case ExpressionType::BOUND_CASE:
-		{
-			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
-			auto clone = std::make_unique<BoundCaseExpression>(cs->return_type);
-			clone->case_checks.reserve(cs->case_checks.size());
-			for (const auto &chk : cs->case_checks)
-			{
-				yaap::CaseCheck out_chk;
-				out_chk.when_expr = RewritePipelineFilterExpr(chk.when_expr.get(), source_op);
-				out_chk.then_expr = RewritePipelineFilterExpr(chk.then_expr.get(), source_op);
-				clone->case_checks.push_back(std::move(out_chk));
-			}
-			if (cs->else_expr)
-				clone->else_expr = RewritePipelineFilterExpr(cs->else_expr.get(), source_op);
-			return clone;
-		}
-		case ExpressionType::BOUND_CAST:
-		{
-			const auto *cast = static_cast<const BoundCastExpression *>(expr);
-			return std::make_unique<BoundCastExpression>(
-				RewritePipelineFilterExpr(cast->child.get(), source_op),
-				cast->return_type,
-				cast->bound_fn,
-				cast->try_cast);
-		}
-		default:
-			return nullptr;
-	}
-}
-
-} // namespace
-
-bool
-UseInt32CharDecodeForType(Oid type_oid, int32 typmod)
-{
-	return yaap::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
-}
-
-
-uint32_t
-EstimateOutputRows(QueryDesc *qd)
-{
-	double plan_rows = 1024.0;
-	if (qd != nullptr && qd->plannedstmt != nullptr && qd->plannedstmt->planTree != nullptr)
-		plan_rows = qd->plannedstmt->planTree->plan_rows;
-	const double cap_d = std::max(1024.0, std::min(static_cast<double>(1u << 20), plan_rows * 1.5));
-	return static_cast<uint32_t>(cap_d);
-}
-
-uint32_t
-EstimateResultRows(QueryDesc *qd, uint32_t estimated_groups)
-{
-	if (estimated_groups > 0)
-		return std::max<uint32_t>(1024u, std::min<uint32_t>(1u << 20, estimated_groups));
-	return EstimateOutputRows(qd);
-}
-
-uint32_t
-EstimateInitialResultRows(QueryDesc *qd, uint32_t estimated_groups)
-{
-	return std::min<uint32_t>(8192u, EstimateResultRows(qd, estimated_groups));
-}
 
 uint32_t
 EstimateHashJoinBuildRows(size_t estimated_rows)
@@ -359,146 +227,9 @@ CollectBoundColumnRefs(const Expression *expr,
 	}
 }
 
-void
-CollectReferencedSourceColumns(const Expression *expr,
-							   const PhysicalOperator *source_op,
-							   std::vector<ColumnRef> &out)
-{
-	if (expr == nullptr)
-		return;
-	switch (expr->type)
-	{
-		case ExpressionType::BOUND_COLUMN_REF:
-		{
-			const auto *column = static_cast<const BoundColumnRefExpression *>(expr);
-			AppendUniqueColumnRef(column->binding, out);
-			return;
-		}
-		case ExpressionType::BOUND_FUNCTION:
-		{
-			const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-			for (const auto &child : func->children)
-				CollectReferencedSourceColumns(child.get(), source_op, out);
-			return;
-		}
-		case ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
-			for (const auto &child : agg->children)
-				CollectReferencedSourceColumns(child.get(), source_op, out);
-			if (agg->filter_expr)
-				CollectReferencedSourceColumns(agg->filter_expr.get(), source_op, out);
-			for (const auto &ok : agg->order_by)
-				CollectReferencedSourceColumns(ok.expr.get(), source_op, out);
-			for (const auto &da : agg->direct_args)
-				CollectReferencedSourceColumns(da.get(), source_op, out);
-			return;
-		}
-		case ExpressionType::BOUND_CONJUNCTION:
-		{
-			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
-			for (const auto &child : conj->children)
-				CollectReferencedSourceColumns(child.get(), source_op, out);
-			return;
-		}
-		case ExpressionType::BOUND_CASE:
-		{
-			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
-			for (const auto &chk : cs->case_checks)
-			{
-				CollectReferencedSourceColumns(chk.when_expr.get(), source_op, out);
-				CollectReferencedSourceColumns(chk.then_expr.get(), source_op, out);
-			}
-			CollectReferencedSourceColumns(cs->else_expr.get(), source_op, out);
-			return;
-		}
-		case ExpressionType::BOUND_CAST:
-		{
-			const auto *cast = static_cast<const BoundCastExpression *>(expr);
-			CollectReferencedSourceColumns(cast->child.get(), source_op, out);
-			return;
-		}
-		default:
-			return;
-	}
-}
 
-void
-FilterRequestedColumns(const std::vector<ColumnRef> &available,
-					   const std::vector<ColumnRef> *required,
-					   std::vector<ColumnRef> &out)
-{
-	out.clear();
-	if (required == nullptr || required->empty())
-	{
-		out = available;
-		return;
-	}
-	for (const ColumnRef &ref : *required)
-	{
-		for (const ColumnRef &candidate : available)
-		{
-			if (ref == candidate)
-			{
-				AppendUniqueColumnRef(candidate, out);
-				break;
-			}
-		}
-	}
-}
 
-bool
-InferSyntheticParentTableIndex(const std::vector<ColumnRef> *required,
-							   yaap::TableIndex &out_table_index)
-{
-	if (required == nullptr || required->empty())
-		return false;
 
-	const yaap::TableIndex table_index = required->front().table_index;
-	if (table_index.index == yaap::ColumnBinding::kInvalidIndex)
-		return false;
-
-	for (const ColumnRef &ref : *required)
-	{
-		if (ref.table_index != table_index)
-			return false;
-	}
-	for (size_t i = 0; i < required->size(); ++i)
-	{
-		if ((*required)[i].column_index.index != i)
-			return false;
-	}
-
-	out_table_index = table_index;
-	return true;
-}
-
-std::vector<ColumnRef>
-BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_cols,
-							const std::vector<ColumnRef> *required_output_cols)
-{
-	yaap::TableIndex synthetic_table_index{};
-	/*
-	 * Only retag outputs when the parent requested the full projected shape.
-	 * If the parent asked for a strict subset, preserving the raw child
-	 * bindings keeps downstream join/filter expressions aligned with the
-	 * projection's own table_index.
-	 */
-	if (required_output_cols == nullptr ||
-		required_output_cols->size() != selected_raw_output_cols.size() ||
-		!InferSyntheticParentTableIndex(required_output_cols, synthetic_table_index))
-		return selected_raw_output_cols;
-
-	std::vector<ColumnRef> out_cols;
-	out_cols.reserve(selected_raw_output_cols.size());
-	for (size_t i = 0; i < selected_raw_output_cols.size(); ++i)
-	{
-		out_cols.push_back(ColumnRef{
-			synthetic_table_index,
-			yaap::ProjectionIndex{i}});
-	}
-	return out_cols;
-}
 
 bool
 LookupBindingColumn(const yaap::ColumnBinding &binding,
@@ -565,88 +296,15 @@ ApplyCompiledFilters(CompiledStream node,
 		return true;
 	}
 
-	const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), node.schema);
-	if (input_schema_off.empty())
-		return false;
-
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::FILTER;
-	desc.body.filter.input_schema = input_schema_off;
 	desc.body.filter.program = lctx.builder->arena().PackExprProgram(filter_program);
 	lctx.builder->AppendMidOp(node.pipeline_id, desc, false);
 	out = std::move(node);
 	return true;
 }
 
-bool
-ApplyPostAggregateFilters(CompiledStream node,
-						  const PhysicalHashAggregate &source_agg,
-						  const std::vector<Expression *> &filters,
-						  LoweringContext &lctx,
-						  CompiledStream &out)
-{
-	(void) source_agg;
-	return ApplyCompiledFilters(std::move(node), filters, lctx, out);
-}
 
-bool
-ApplyPipelineFilters(CompiledStream node,
-					const PhysicalOperator *source_op,
-					const std::vector<Expression *> &filters,
-					LoweringContext &lctx,
-					CompiledStream &out)
-{
-	if (filters.empty())
-	{
-		out = std::move(node);
-		return true;
-	}
-	if (lctx.builder == nullptr || !node.valid())
-		return false;
-
-	std::vector<std::unique_ptr<Expression>> rewritten_storage;
-	std::vector<Expression *> rewritten_filters;
-	rewritten_storage.reserve(filters.size());
-	rewritten_filters.reserve(filters.size());
-	for (Expression *filter_expr : filters)
-	{
-		auto rewritten = RewritePipelineFilterExpr(filter_expr, source_op);
-		if (rewritten == nullptr)
-			return false;
-		rewritten_filters.push_back(rewritten.get());
-		rewritten_storage.push_back(std::move(rewritten));
-	}
-
-	yaap::core::ExprProgram rewritten_program;
-	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program,
-									  lctx.runtime_resolver, lctx.runtime_param_binder))
-	{
-		if (rewritten_program.exprs.empty())
-		{
-			out = std::move(node);
-			return true;
-		}
-		const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), node.schema);
-		if (input_schema_off.empty())
-			return false;
-		pipeline::OpDescriptor desc{};
-		desc.kind = pipeline::OpKind::FILTER;
-		desc.body.filter.input_schema = input_schema_off;
-		desc.body.filter.program = lctx.builder->arena().PackExprProgram(rewritten_program);
-		lctx.builder->AppendMidOp(node.pipeline_id, desc, false);
-		out = std::move(node);
-		return true;
-	}
-
-	return ApplyCompiledFilters(std::move(node), filters, lctx, out);
-}
-
-bool
-IsComparisonName(const std::string &name)
-{
-	return name == "<" || name == "<=" || name == "=" || name == ">=" || name == ">" || name == "<>" ||
-		   name == "!=" || name == "~~" || name == "like";
-}
 
 static bool
 TryResolveLimitRuntimeSpec(const Expression *expr,
@@ -720,13 +378,14 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 		if (sval < 0)
 		{
 			if (is_offset)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE),
-						 errmsg("OFFSET must not be negative")));
-			else
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),
-						 errmsg("LIMIT must not be negative")));
+				throw yaap::core::CoreEvalError(
+					yaap::core::CoreErrorCode::INTERNAL,
+					"OFFSET must not be negative",
+					ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+			throw yaap::core::CoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"LIMIT must not be negative",
+				ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
 		}
 		out_is_null = false;
 		out_val = static_cast<uint64_t>(sval);
@@ -837,7 +496,7 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 			return true;
 		}
 	}
-	if (inputs.size() >= pg_yaap::pipeline::FILTER_MAX_INPUTS || col.src_attno <= 0)
+	if (inputs.size() >= yaap::core::kDataChunkMaxSlots || col.src_attno <= 0)
 		return false;
 	uint8_t numeric_scale = 0;
 	if (col_is_dec)

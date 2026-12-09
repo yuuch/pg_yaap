@@ -683,7 +683,7 @@ IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
 	const auto *inner = UnwrapLimitCoercionExpr(expr);
 	return inner != nullptr &&
 		   inner->type == yaap::ExpressionType::BOUND_PARAM &&
-		   (inner->return_type.IsNumericOrInt() || inner->return_type.IsFloatingPoint());
+		   inner->return_type.IsIntegral();
 }
 
 }  // namespace core

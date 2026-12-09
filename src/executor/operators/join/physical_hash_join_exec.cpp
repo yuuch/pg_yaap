@@ -215,13 +215,7 @@ ReadPromotedFilterInt64FromBuild(const HashJoinFilterInputDesc &input,
 	}
 }
 
-static HashJoinFilterInputDesc *
-ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<HashJoinFilterInputDesc *>(dsa_get_address(dsa, dp));
-}
+
 
 struct SimpleJoinFilterInputRef {
 	HashJoinFilterInputDesc input{};
@@ -256,20 +250,23 @@ TryBuildSimpleJoinFilterSpec(const yaap::core::ExprProgram &prog,
 							   SimpleJoinFilterSpec &out)
 {
 	out = {};
+	const auto exprs = prog.ExprsView();
+	const auto steps = prog.StepsView();
+	const auto func_bindings = prog.FuncBindingsView();
 	if (inputs == nullptr || build_layout == nullptr ||
-		prog.exprs.size() != 1 || prog.steps.size() != 1)
+		exprs.size() != 1 || steps.size() != 1)
 		return false;
 
-	const yaap::core::BoundExprDesc &expr = prog.exprs[0];
-	const yaap::core::SerializedExprStep &step = prog.steps[0];
+	const yaap::core::BoundExprDesc &expr = exprs[0];
+	const yaap::core::SerializedExprStep &step = steps[0];
 	if (expr.first_step_idx != 0 || expr.n_steps != 1 ||
 		step.kind != yaap::core::StepKind::CALL_SCALAR ||
 		step.n_args != 2 ||
 		step.out.slot != expr.output_slot ||
-		step.func_binding_idx >= prog.func_bindings.size())
+		step.func_binding_idx >= func_bindings.size())
 		return false;
 
-	const yaap::core::SerializedFunctionBinding &fb = prog.func_bindings[step.func_binding_idx];
+	const yaap::core::SerializedFunctionBinding &fb = func_bindings[step.func_binding_idx];
 	if (fb.provider != yaap::core::FunctionProviderKind::NATIVE)
 		return false;
 	bool is_int64 = false;
@@ -569,7 +566,7 @@ EvaluateJoinFilter(ExecCtx &ctx,
 			   const uint8_t *build_row,
 			   DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &filter_chunk)
 {
-	if (filter_eval.local_program.exprs.empty())
+	if (filter_eval.local_program.Empty())
 		return true;
 	if (n_inputs > 0)
 	{
@@ -711,14 +708,12 @@ static void
 InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 			      HashJoinOperatorState &state, HashJoinMatchMode join_mode)
 {
-	const auto *output_columns = DsaPointerIsValid(join.output_columns_dp())
-		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, join.output_columns_dp()))
-		: nullptr;
-	const auto *build_row_layout = ResolveLayout(ctx.dsa, join.right_payload_layout_dp());
-	const auto *probe_layout = ResolveLayout(ctx.dsa, join.left_key_layout_dp());
-	const auto *build_key_layout = ResolveLayout(ctx.dsa, join.right_key_layout_dp());
+	const HashJoinOutputColumnDesc *output_columns = join.output_columns();
+	const TupleDataLayout *build_row_layout = join.right_payload_layout();
+	const TupleDataLayout *probe_layout = join.left_key_layout();
+	const TupleDataLayout *build_key_layout = join.right_key_layout();
 	const uint16_t output_count = join.output_column_count();
-	const bool has_join_filter = !join.filter_program().exprs.empty();
+	const bool has_join_filter = !join.filter_program().Empty();
 	if (output_columns == nullptr || build_row_layout == nullptr || probe_layout == nullptr ||
 		build_key_layout == nullptr || output_count == 0)
 		elog(ERROR, "pg_yaap: hash join output state metadata is incomplete");
@@ -732,7 +727,7 @@ InitializeHashJoinOutputState(ExecCtx &ctx, PhysicalHashJoin &join,
 		state.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
 		if (resolved_n_filter_inputs > 0)
 		{
-			const auto *f_inputs = ResolveFilterInputs(ctx.dsa, join.filter_inputs_dp());
+			const HashJoinFilterInputDesc *f_inputs = join.filter_inputs();
 			allow_simple_filter = TryBuildSimpleJoinFilterSpec(
 				prog, f_inputs, resolved_n_filter_inputs, build_row_layout, state.simple_spec);
 		}
@@ -773,7 +768,7 @@ PhysicalHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32
 		((batch->partition_mask >> partition_id) & 1u) == 0 || batch->hash_capacity == 0 ||
 		batch->bucket_offsets[partition_id] >= batch->hash_capacity)
 		elog(ERROR, "pg_yaap: invalid batch hash join build partition");
-	const auto *layout = ResolveLayout(ctx.dsa, right_key_layout_dp_);
+	const TupleDataLayout *layout = right_key_layout_;
 	const auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	const auto *segments = batch->segment_count == 0 ? nullptr :
 		static_cast<const HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
@@ -1282,6 +1277,7 @@ PhysicalHashJoin::ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partiti
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	if (parts == nullptr || registry == nullptr || partition_id >= payload->build_partition_count)
 		elog(ERROR, "pg_yaap: paired join partition cleanup state missing");
+	const bool discard_resident = buffer::YaapBufferOverSoftLimit(ResolveBufferState(ctx));
 	for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
 	{
 		if (!DsaPointerIsValid(registry[slot].partition_state_dp))
@@ -1289,9 +1285,9 @@ PhysicalHashJoin::ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partiti
 		auto *local_parts = static_cast<HashJoinLocalPartitionState *>(
 			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
 		auto &part = local_parts[partition_id];
-		ReleaseSegmentedHashJoinChain(ctx, part.build_key_segment_desc_dp, payload->segment_arena_dp, true);
+		ReleaseSegmentedHashJoinChain(ctx, part.build_key_segment_desc_dp, payload->segment_arena_dp, discard_resident);
 		if (part.build_row_segment_desc_dp != part.build_key_segment_desc_dp)
-			ReleaseSegmentedHashJoinChain(ctx, part.build_row_segment_desc_dp, payload->segment_arena_dp, true);
+			ReleaseSegmentedHashJoinChain(ctx, part.build_row_segment_desc_dp, payload->segment_arena_dp, discard_resident);
 		if (DsaPointerIsValid(part.build_key_refs_dp))
 			buffer::YaapSegmentRowRefTableDestroy(ctx.dsa, part.build_key_refs_dp);
 		if (DsaPointerIsValid(part.build_row_refs_dp) && part.build_row_refs_dp != part.build_key_refs_dp)
@@ -1359,20 +1355,16 @@ PhysicalHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 	if (batch == nullptr && ((!partitioned_build && !payload->segmented_build && build_keys == nullptr) ||
 		(!partitioned_build && !payload->segmented_build && build_rows == nullptr)))
 		elog(ERROR, "pg_yaap: hash join probe missing finalized build-side rows");
-	const TupleDataLayout *probe_layout = ResolveLayout(ctx.dsa, left_key_layout_dp_);
-	const TupleDataLayout *build_key_layout = ResolveLayout(ctx.dsa, right_key_layout_dp_);
-	const TupleDataLayout *build_row_layout = ResolveLayout(ctx.dsa, right_payload_layout_dp_);
+	const TupleDataLayout *probe_layout = left_key_layout_;
+	const TupleDataLayout *build_key_layout = right_key_layout_;
+	const TupleDataLayout *build_row_layout = right_payload_layout_;
 	if (probe_layout == nullptr || build_key_layout == nullptr || build_row_layout == nullptr)
 		elog(ERROR, "pg_yaap: hash join probe missing payload layouts");
-	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
-		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-		: nullptr;
-	const auto *filter_inputs = DsaPointerIsValid(filter_inputs_dp_)
-		? ResolveFilterInputs(ctx.dsa, filter_inputs_dp_)
-		: nullptr;
+	const HashJoinOutputColumnDesc *output_columns = output_columns_;
+	const HashJoinFilterInputDesc *filter_inputs = filter_inputs_;
 	uint16_t output_column_count = output_column_count_;
 	const uint16_t n_filter_inputs = n_filter_inputs_;
-	const bool has_join_filter = !filter_program_.exprs.empty();
+	const bool has_join_filter = !filter_program_.Empty();
 	const HashJoinMatchMode join_mode = join_mode_;
 	if (HashJoinScansBuildResults(join_mode) && batch == nullptr)
 		elog(ERROR, "pg_yaap: build-output hash join requires the partitioned probe path");

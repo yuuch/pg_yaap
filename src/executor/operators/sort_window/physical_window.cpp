@@ -2644,22 +2644,15 @@ PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<WindowGlobalSinkState>();
 	state->layout_dp = layout_dp_;
-	state->layout = DsaPointerIsValid(state->layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->layout_dp)) : nullptr;
-	state->partition_keys_dp = partition_keys_dp_;
+	state->layout = layout_;
 	state->n_partition_keys = n_partition_keys_;
-	state->partition_keys = (state->n_partition_keys > 0 && DsaPointerIsValid(state->partition_keys_dp))
-		? static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, state->partition_keys_dp)) : nullptr;
+	state->partition_keys = state->n_partition_keys > 0 ? partition_keys_ : nullptr;
 
-	const dsa_pointer ord_dp = order_keys_dp_;
 	state->n_order_keys = n_order_keys_;
-	state->order_keys = (state->n_order_keys > 0 && DsaPointerIsValid(ord_dp))
-		? static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, ord_dp)) : nullptr;
+	state->order_keys = state->n_order_keys > 0 ? order_keys_ : nullptr;
 
-	const dsa_pointer wf_dp = window_funcs_dp_;
 	state->n_window_funcs = n_window_funcs_;
-	state->window_funcs = (state->n_window_funcs > 0 && DsaPointerIsValid(wf_dp))
-		? static_cast<const WindowFuncDesc *>(dsa_get_address(ctx.dsa, wf_dp)) : nullptr;
+	state->window_funcs = state->n_window_funcs > 0 ? window_funcs_ : nullptr;
 
 	state->rank_limit = rank_limit_;
 	state->use_local_topk = (state->rank_limit > 0 &&
@@ -2819,23 +2812,15 @@ std::unique_ptr<GlobalSourceState>
 PhysicalWindow::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<WindowGlobalSourceState>();
-	const dsa_pointer layout_dp = layout_dp_;
-	state->layout = DsaPointerIsValid(layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, layout_dp)) : nullptr;
-	const dsa_pointer part_dp = partition_keys_dp_;
+	state->layout = layout_;
 	state->n_partition_keys = n_partition_keys_;
-	state->partition_keys = (state->n_partition_keys > 0 && DsaPointerIsValid(part_dp))
-		? static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, part_dp)) : nullptr;
+	state->partition_keys = state->n_partition_keys > 0 ? partition_keys_ : nullptr;
 
-	const dsa_pointer ord_dp = order_keys_dp_;
 	state->n_order_keys = n_order_keys_;
-	state->order_keys = (state->n_order_keys > 0 && DsaPointerIsValid(ord_dp))
-		? static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, ord_dp)) : nullptr;
+	state->order_keys = state->n_order_keys > 0 ? order_keys_ : nullptr;
 
-	const dsa_pointer wf_dp = window_funcs_dp_;
 	state->n_window_funcs = n_window_funcs_;
-	state->window_funcs = (state->n_window_funcs > 0 && DsaPointerIsValid(wf_dp))
-		? static_cast<const WindowFuncDesc *>(dsa_get_address(ctx.dsa, wf_dp)) : nullptr;
+	state->window_funcs = state->n_window_funcs > 0 ? window_funcs_ : nullptr;
 
 	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
@@ -3137,6 +3122,26 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 	}
 
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+}
+
+void
+PhysicalWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	if (ctx.dsa == nullptr)
+		return;
+	const dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
+		? shared_payload_dp_
+		: LoadSharedPayloadFromDescriptor(this);
+	if (!DsaPointerIsValid(payload_dp))
+		return;
+	auto *wp = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
+	if (wp == nullptr)
+		return;
+	if (DsaPointerIsValid(wp->partitions_dp))
+	{
+		dsa_free(ctx.dsa, wp->partitions_dp);
+		wp->partitions_dp = InvalidDsaPointer;
+	}
 }
 
 }  /* namespace pipeline */

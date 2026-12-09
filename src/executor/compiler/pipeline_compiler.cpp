@@ -1,5 +1,6 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 #include "expression/expr_compiler.hpp"
+#include "optimizer/physical/physical_plan_printer.hpp"
 #include "runtime/dsm_control.hpp"
 
 extern "C" {
@@ -77,6 +78,35 @@ BuildFinalSortKeys(const PhysicalOrderBy &order,
 	return true;
 }
 
+class ScopedExecutorState {
+public:
+	ScopedExecutorState()
+	{
+		estate_ = yaap::postgres::InvokePgKernelCall([]() {
+			return CreateExecutorState();
+		});
+		old_mcxt_ = MemoryContextSwitchTo(estate_->es_query_cxt);
+	}
+
+	~ScopedExecutorState() noexcept
+	{
+		if (estate_ != nullptr)
+		{
+			MemoryContextSwitchTo(old_mcxt_);
+			FreeExecutorState(estate_);
+		}
+	}
+
+	EState *get() const noexcept { return estate_; }
+
+	ScopedExecutorState(const ScopedExecutorState &) = delete;
+	ScopedExecutorState &operator=(const ScopedExecutorState &) = delete;
+
+private:
+	EState *estate_ = nullptr;
+	MemoryContext old_mcxt_ = nullptr;
+};
+
 bool
 EvalSqlValueFunctionSpec(uint32_t op_tag,
 						 uint32_t type_tag,
@@ -92,30 +122,22 @@ EvalSqlValueFunctionSpec(uint32_t op_tag,
 	svf.typmod = typmod;
 	svf.location = -1;
 
-	EState *volatile estate = CreateExecutorState();
-	MemoryContext old_mcxt = MemoryContextSwitchTo(estate->es_query_cxt);
-	bool ok = false;
-	PG_TRY();
-	{
+	ScopedExecutorState estate_guard;
+	struct EvalDatumResult {
+		Datum datum;
+		bool isnull;
+	};
+	const EvalDatumResult eval_res = yaap::postgres::InvokePgKernelCall([&]() {
 		ExprState *exprstate = ExecInitExpr(reinterpret_cast<Expr *>(&svf), nullptr);
 		bool isnull = false;
-		Datum d = ExecEvalExprSwitchContext(exprstate, GetPerTupleExprContext(estate), &isnull);
-		std::string err;
-		ok = yaap::postgres::PgEdgeCodec::DatumToValue(
-			svf.type, svf.typmod, InvalidOid, d, isnull, reg, nullptr, out_val, &err, &return_type);
-		MemoryContextSwitchTo(old_mcxt);
-		FreeExecutorState(estate);
-		estate = nullptr;
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(old_mcxt);
-		if (estate != nullptr)
-			FreeExecutorState(estate);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
-	return ok;
+		Datum d = ExecEvalExprSwitchContext(
+			exprstate, GetPerTupleExprContext(estate_guard.get()), &isnull);
+		return EvalDatumResult{d, isnull};
+	});
+	std::string err;
+	return yaap::postgres::PgEdgeCodec::DatumToValue(
+		svf.type, svf.typmod, InvalidOid, eval_res.datum, eval_res.isnull,
+		reg, nullptr, out_val, &err, &return_type);
 }
 
 bool
@@ -191,9 +213,11 @@ DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 		return "NULL";
 	std::string out;
 	out += "\n";
-	AppendOptimizerPlanNodeTree(*bundle.physical_plan, "", true, true, out);
+	out += yaap::FormatPhysicalPlanTree(*bundle.physical_plan);
 	if (!out.empty() && out.back() == '\n')
 		out.pop_back();
+	if (bundle.precompiled_cache != nullptr && !bundle.precompiled_cache->cached_plan.empty())
+		out += compiler_detail::FormatCompiledPipelineSummary(bundle.precompiled_cache->cached_plan);
 	return out;
 }
 
@@ -304,6 +328,8 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 		case PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const PhysicalHashAggregate &>(*op);
+			for (const auto &pp : agg.pre_projections)
+				CollectParamsFromExpr(pp.expr, collector);
 			for (const Expression *e : agg.groups)
 				CollectParamsFromExpr(e, collector);
 			for (const Expression *e : agg.expressions)
@@ -313,6 +339,8 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 		case PhysicalOperatorType::WINDOW:
 		{
 			const auto &win = static_cast<const PhysicalWindow &>(*op);
+			for (const auto &pp : win.pre_projections)
+				CollectParamsFromExpr(pp.expr, collector);
 			for (const Expression *e : win.partitions)
 				CollectParamsFromExpr(e, collector);
 			for (const Expression *e : win.orders)
@@ -331,6 +359,13 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 			for (const auto &row : vals.rows)
 				for (const Expression *e : row)
 					CollectParamsFromExpr(e, collector);
+			break;
+		}
+		case PhysicalOperatorType::LIMIT:
+		{
+			const auto &lim = static_cast<const PhysicalLimit &>(*op);
+			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(lim.limit_count), collector);
+			CollectParamsFromExpr(yaap::core::UnwrapLimitCoercionExpr(lim.limit_offset), collector);
 			break;
 		}
 		default:
@@ -426,13 +461,17 @@ PlanRequiresRuntimeCompile(const yaap::PhysicalOperator *op)
 
 }  // namespace
 
-void
-PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
+bool
+PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_reason)
 {
+	if (out_failure_reason != nullptr)
+		out_failure_reason->clear();
 	if (bundle.physical_plan == nullptr)
-		return;
-	if (bundle.cached_explain_text.empty())
-		bundle.cached_explain_text = DescribeOptimizerPlan(bundle);
+	{
+		if (out_failure_reason != nullptr)
+			*out_failure_reason = "physical plan is null";
+		return false;
+	}
 
 	auto cache = std::make_shared<PreCompiledPlanCache>();
 	RuntimeParamCollector collector;
@@ -452,10 +491,8 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
 			};
 		const bool multi_worker = pg_yaap_parallel_max_workers > 1;
 		const bool partition_probe = pg_yaap_hash_join_partition_probe;
-		std::string ignore_reason;
+		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
-			nullptr,
-			nullptr,
 			bundle.type_registry,
 			&builder,
 			nullptr,
@@ -464,12 +501,12 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
 			nullptr,
 			&param_binder,
 			nullptr,
-			&ignore_reason,
+			&compile_reason,
 			multi_worker,
 			partition_probe};
-		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, nullptr, root_stream) &&
+		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, root_stream) &&
 		    root_stream.valid() &&
-		    compiler_detail::AttachOutputSink(root_stream, nullptr, lctx))
+		    compiler_detail::AttachOutputSink(root_stream, lctx))
 		{
 			auto frozen = builder.Finalize(root_stream.pipeline_id);
 			if (!frozen.empty())
@@ -479,10 +516,23 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
 				cache->cached_partition_probe = partition_probe;
 			}
 		}
+		if (cache->cached_plan.empty())
+		{
+			if (out_failure_reason != nullptr)
+			{
+				*out_failure_reason = !compile_reason.empty()
+					? std::move(compile_reason)
+					: "plan-time pipeline lowering produced empty FrozenCompiledPlan";
+			}
+			return false;
+		}
 	}
 
 	cache->param_specs = std::move(collector.specs);
 	bundle.precompiled_cache = std::move(cache);
+	if (bundle.cached_explain_text.empty())
+		bundle.cached_explain_text = DescribeOptimizerPlan(bundle);
+	return true;
 }
 
 yaap::core::FrozenCompiledPlan
@@ -859,8 +909,6 @@ CompileOptimizerPlanWithExternalCtes(
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
 	LoweringContext lctx{
-		queryDesc,
-		state,
 		bundle.type_registry,
 		&builder,
 		nullptr,
@@ -872,7 +920,7 @@ CompileOptimizerPlanWithExternalCtes(
 		reason_sink,
 		multi_worker,
 		partition_probe};
-	if (!CompileOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || !node.valid())
+	if (!CompileOptimizerNode(*bundle.physical_plan, lctx, node) || !node.valid())
 	{
 		lctx.Fail("root physical operator lowering produced invalid pipeline stream");
 		return yaap::core::FrozenCompiledPlan{};
@@ -882,7 +930,7 @@ CompileOptimizerPlanWithExternalCtes(
 		lctx.Fail("failed to evaluate or publish runtime parameters into DSA");
 		return yaap::core::FrozenCompiledPlan{};
 	}
-	if (!AttachOutputSink(node, queryDesc, lctx))
+	if (!AttachOutputSink(node, lctx))
 	{
 		lctx.Fail("failed to attach root OutputSink matching target TupleDesc");
 		return yaap::core::FrozenCompiledPlan{};
@@ -903,16 +951,14 @@ CompileOptimizerPlanWithExternalCtes(
 static bool
 CompileOptimizerNodeImpl(const PhysicalOperator &op,
 						 LoweringContext &lctx,
-						 const std::vector<ColumnRef> *required_output_cols,
 						 CompiledStream &out);
 
 bool
 CompileOptimizerNode(const PhysicalOperator &op,
 					 LoweringContext &lctx,
-					 const std::vector<ColumnRef> *required_output_cols,
 					 CompiledStream &out)
 {
-	if (CompileOptimizerNodeImpl(op, lctx, required_output_cols, out) && out.valid())
+	if (CompileOptimizerNodeImpl(op, lctx, out) && out.valid())
 		return true;
 	lctx.Fail(std::string("failed to lower operator ") + OptimizerOpTypeName(op));
 	return false;
@@ -921,50 +967,37 @@ CompileOptimizerNode(const PhysicalOperator &op,
 static bool
 CompileOptimizerNodeImpl(const PhysicalOperator &op,
 						 LoweringContext &lctx,
-						 const std::vector<ColumnRef> *required_output_cols,
 						 CompiledStream &out)
 {
 	if (lctx.builder == nullptr)
 		return false;
 	if (pg_yaap_trace_hooks)
 		elog(LOG,
-			 "pg_yaap: CompileOptimizerNode op_type=%d required_output_cols=%zu",
+			 "pg_yaap: CompileOptimizerNode op_type=%d outputs=%zu",
 			 static_cast<int>(op.type),
-			 required_output_cols != nullptr ? required_output_cols->size() : 0);
+			 op.outputs.size());
 	switch (op.type)
 	{
 		case PhysicalOperatorType::TABLE_SCAN:
-			return CompileTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, required_output_cols, out);
+			return CompileTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, out);
 		case PhysicalOperatorType::DUMMY_SCAN:
 			return CompileDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
 		case PhysicalOperatorType::VALUES_SCAN:
-			return CompileValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, required_output_cols, out);
+			return CompileValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, out);
 
 		case PhysicalOperatorType::FILTER:
 		{
 			const auto &filter = static_cast<const PhysicalFilter &>(op);
 			if (filter.children.size() != 1 || filter.children[0] == nullptr)
 				return false;
-			std::vector<ColumnRef> child_required;
-			const std::vector<ColumnRef> *child_required_ptr = nullptr;
-			if (required_output_cols != nullptr && !required_output_cols->empty())
-			{
-				for (const ColumnRef &ref : *required_output_cols)
-					AppendUniqueColumnRef(ref, child_required);
-				for (Expression *expr : filter.expressions)
-					CollectReferencedColumns(expr, child_required);
-				child_required_ptr = &child_required;
-			}
 			CompiledStream child;
-			if (!CompileOptimizerNode(*filter.children[0], lctx, child_required_ptr, child) || !child.valid())
+			if (!CompileOptimizerNode(*filter.children[0], lctx, child) || !child.valid())
 				return false;
-			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
-				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, lctx, out);
-			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, lctx, out);
+			return ApplyCompiledFilters(std::move(child), filter.expressions, lctx, out);
 		}
 
 		case PhysicalOperatorType::PROJECTION:
-			return CompileProjectionNode(static_cast<const PhysicalProjection &>(op), lctx, required_output_cols, out);
+			return CompileProjectionNode(static_cast<const PhysicalProjection &>(op), lctx, out);
 
 		case PhysicalOperatorType::HASH_GROUP_BY:
 			return CompileHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), lctx, out);
@@ -976,19 +1009,19 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			return CompileSetOperationNode(static_cast<const PhysicalSetOperation &>(op), lctx, out);
 
 		case PhysicalOperatorType::WINDOW:
-			return CompileWindowNode(static_cast<const PhysicalWindow &>(op), lctx, required_output_cols, out);
+			return CompileWindowNode(static_cast<const PhysicalWindow &>(op), lctx, out);
 
 		case PhysicalOperatorType::HASH_JOIN:
-			return CompileHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, required_output_cols, out);
+			return CompileHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, out);
 
 		case PhysicalOperatorType::CROSS_PRODUCT:
-			return CompileCrossProductNode(static_cast<const PhysicalCrossProduct &>(op), lctx, required_output_cols, out);
+			return CompileCrossProductNode(static_cast<const PhysicalCrossProduct &>(op), lctx, out);
 
 		case PhysicalOperatorType::DELIM_SCAN:
 			return CompileDelimScanNode(static_cast<const PhysicalDelimScan &>(op), lctx, out);
 
 		case PhysicalOperatorType::MATERIALIZED_CTE:
-			return CompileMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, required_output_cols, out);
+			return CompileMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, out);
 
 		case PhysicalOperatorType::RECURSIVE_CTE:
 		{
@@ -997,7 +1030,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 				lctx.external_ctes == nullptr ||
 				lctx.external_ctes->count(rec.table_index.index) == 0)
 				return false;
-			return CompileOptimizerNode(*rec.children[2], lctx, required_output_cols, out);
+			return CompileOptimizerNode(*rec.children[2], lctx, out);
 		}
 
 		case PhysicalOperatorType::CTE_SCAN:
@@ -1008,17 +1041,8 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			const auto &order = static_cast<const PhysicalOrderBy &>(op);
 			if (order.children.size() != 1 || order.children[0] == nullptr)
 				return false;
-			std::vector<ColumnRef> order_required;
-			const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
-			if (required_output_cols != nullptr)
-			{
-				order_required = *required_output_cols;
-				for (const auto *node : order.orders)
-					CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
-				order_required_ptr = order_required.empty() ? nullptr : &order_required;
-			}
 			CompiledStream child;
-			if (!CompileOptimizerNode(*order.children[0], lctx, order_required_ptr, child) || !child.valid())
+			if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 			{
 				if (pg_yaap_trace_hooks)
 					elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
@@ -1027,11 +1051,11 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			std::vector<SortKeyDesc> sort_keys;
 			if (!BuildFinalSortKeys(order, &child.outputs, child.cols, child.schema, sort_keys))
 				return false;
-			TupleDataLayout payload_layout;
+			TupleDataLayoutSpec payload_layout;
 			if (!BuildColumnOnlyLayout(child.schema, payload_layout))
 				return false;
 			auto &arena = lctx.builder->arena();
-			const yaap::core::RelOffset payload_layout_off = arena.PackPod(payload_layout);
+			const yaap::core::RelOffset payload_layout_off = PackTupleDataLayout(arena, payload_layout);
 			const auto sort_keys_slice = arena.AppendSlice(sort_keys.data(), sort_keys.size());
 			if (payload_layout_off.empty())
 				return false;
@@ -1048,6 +1072,8 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			desc.body.order.payload_layout = payload_layout_off;
 			desc.body.order.limit_count = 0;
 			desc.body.order.limit_offset = 0;
+			desc.body.order.limit_param_slot = UINT16_MAX;
+			desc.body.order.offset_param_slot = UINT16_MAX;
 			desc.body.order.limit_with_ties = false;
 			desc.body.order.has_limit = false;
 			desc.body.order.max_rows = max_rows;
@@ -1061,49 +1087,73 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
 			if (limit.children.size() != 1 || limit.children[0] == nullptr)
 				return false;
+			uint16_t limit_param_slot = UINT16_MAX;
+			uint16_t offset_param_slot = UINT16_MAX;
 			bool has_limit = false;
 			uint64_t limit_count = 0;
-			if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count, lctx.runtime_resolver))
+			const auto *inner_cnt = yaap::core::UnwrapLimitCoercionExpr(limit.limit_count);
+			if (inner_cnt != nullptr &&
+			    inner_cnt->type == ExpressionType::BOUND_PARAM &&
+			    inner_cnt->return_type.IsIntegral() &&
+			    lctx.runtime_param_binder != nullptr &&
+			    (*lctx.runtime_param_binder))
+			{
+				uint32_t slot = 0;
+				yaap::core::LogicalType bound_lt{};
+				if (!(*lctx.runtime_param_binder)(*inner_cnt, slot, bound_lt) || slot >= UINT16_MAX)
+					return false;
+				limit_param_slot = static_cast<uint16_t>(slot);
+				has_limit = true;
+				limit_count = 0;
+			}
+			else if (!TryParseLimitCountSpec(limit.limit_count, has_limit, limit_count, lctx.runtime_resolver))
+			{
 				return false;
+			}
 			uint64_t limit_offset = 0;
-			if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset, lctx.runtime_resolver))
+			const auto *inner_off = yaap::core::UnwrapLimitCoercionExpr(limit.limit_offset);
+			if (inner_off != nullptr &&
+			    inner_off->type == ExpressionType::BOUND_PARAM &&
+			    inner_off->return_type.IsIntegral() &&
+			    lctx.runtime_param_binder != nullptr &&
+			    (*lctx.runtime_param_binder))
+			{
+				uint32_t slot = 0;
+				yaap::core::LogicalType bound_lt{};
+				if (!(*lctx.runtime_param_binder)(*inner_off, slot, bound_lt) || slot >= UINT16_MAX)
+					return false;
+				offset_param_slot = static_cast<uint16_t>(slot);
+				limit_offset = 0;
+			}
+			else if (!TryParseLimitOffsetSpec(limit.limit_offset, limit_offset, lctx.runtime_resolver))
+			{
 				return false;
+			}
+			const bool has_runtime_param =
+				(limit_param_slot != UINT16_MAX || offset_param_slot != UINT16_MAX);
 
 			if (IsTopNNode(op))
 			{
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
-				if (has_limit && limit_count == 0)
+				if (!has_runtime_param && has_limit && limit_count == 0)
 				{
 					CompiledStream child;
-					if (!CompileOptimizerNode(*order.children[0],
-							lctx,
-							required_output_cols,
-							child) || !child.valid())
+					if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 						return false;
 					pipeline::OpDescriptor desc{};
 					desc.kind = pipeline::OpKind::LIMIT;
 					desc.body.limit.limit_count = 0;
 					desc.body.limit.limit_offset = limit_offset;
+					desc.body.limit.limit_param_slot = UINT16_MAX;
+					desc.body.limit.offset_param_slot = UINT16_MAX;
 					desc.body.limit.has_limit = true;
 					lctx.builder->AppendMidOp(
 						child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
 					out = std::move(child);
 					return true;
 				}
-				std::vector<ColumnRef> order_required;
-				const std::vector<ColumnRef> *order_required_ptr = required_output_cols;
-				if (required_output_cols != nullptr)
-				{
-					order_required = *required_output_cols;
-					for (const auto *node : order.orders)
-						CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
-					order_required_ptr = order_required.empty() ? nullptr : &order_required;
-				}
 				CompiledStream child;
-				if (!CompileOptimizerNode(*order.children[0],
-						lctx,
-						order_required_ptr,
-						child) || !child.valid())
+				if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
 					return false;
 				std::vector<SortKeyDesc> sort_keys;
 				if (!BuildFinalSortKeys(order,
@@ -1112,11 +1162,11 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 						child.schema,
 						sort_keys))
 					return false;
-				TupleDataLayout payload_layout;
+				TupleDataLayoutSpec payload_layout;
 				if (!BuildColumnOnlyLayout(child.schema, payload_layout))
 					return false;
 				auto &arena = lctx.builder->arena();
-				const yaap::core::RelOffset payload_layout_off = arena.PackPod(payload_layout);
+				const yaap::core::RelOffset payload_layout_off = PackTupleDataLayout(arena, payload_layout);
 				const auto sort_keys_slice = arena.AppendSlice(sort_keys.data(), sort_keys.size());
 				if (payload_layout_off.empty())
 					return false;
@@ -1125,7 +1175,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 						? (limit_count + limit_offset)
 						: UINT64_MAX)
 					: UINT64_MAX;
-				if (has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
+				if (!has_runtime_param && has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 					const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(arena, child.schema);
@@ -1160,7 +1210,9 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 				desc.body.order.key_layout = payload_layout_off;
 				desc.body.order.payload_layout = payload_layout_off;
 				desc.body.order.limit_count = limit_count;
-			desc.body.order.limit_offset = limit_offset;
+				desc.body.order.limit_offset = limit_offset;
+				desc.body.order.limit_param_slot = limit_param_slot;
+				desc.body.order.offset_param_slot = offset_param_slot;
 				desc.body.order.limit_with_ties = limit.with_ties;
 				desc.body.order.has_limit = has_limit;
 				desc.body.order.max_rows = max_rows;
@@ -1176,12 +1228,14 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 				return false;
 			}
 			CompiledStream child;
-			if (!CompileOptimizerNode(*limit.children[0], lctx, required_output_cols, child) || !child.valid())
+			if (!CompileOptimizerNode(*limit.children[0], lctx, child) || !child.valid())
 				return false;
 			pipeline::OpDescriptor desc{};
 			desc.kind = pipeline::OpKind::LIMIT;
 			desc.body.limit.limit_count = limit_count;
 			desc.body.limit.limit_offset = limit_offset;
+			desc.body.limit.limit_param_slot = limit_param_slot;
+			desc.body.limit.offset_param_slot = offset_param_slot;
 			desc.body.limit.has_limit = has_limit;
 			lctx.builder->AppendMidOp(
 				child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
@@ -1196,16 +1250,8 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 				expand.repeat_count == nullptr)
 				return false;
 
-			std::vector<ColumnRef> child_req;
-			const std::vector<ColumnRef> *child_req_ptr = nullptr;
-			if (required_output_cols != nullptr && !required_output_cols->empty())
-			{
-				child_req = *required_output_cols;
-				CollectReferencedColumns(expand.repeat_count, child_req);
-				child_req_ptr = &child_req;
-			}
 			CompiledStream child;
-			if (!CompileOptimizerNode(*expand.children[0], lctx, child_req_ptr, child) ||
+			if (!CompileOptimizerNode(*expand.children[0], lctx, child) ||
 				!child.valid())
 				return false;
 

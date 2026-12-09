@@ -22,54 +22,22 @@ LookupProjectionInputColumn(const BoundColumnRefExpression *expr,
 }
 
 static bool
-LookupProjectionPassthroughColumn(const ColumnRef &ref,
-								  const std::vector<yaap::PhysicalOperator::OutputColumn> &outputs,
-								  const std::vector<ColumnRef> &cols,
-								  const std::vector<ColumnSchema> &schema,
-								  const ColumnSchema *&out_col,
-								  const yaap::PhysicalOperator::OutputColumn *&out_output)
-{
-	out_col = nullptr;
-	out_output = nullptr;
-	for (size_t i = 0; i < cols.size() && i < schema.size(); ++i)
-	{
-		if (ref == cols[i])
-		{
-			out_col = &schema[i];
-			if (i < outputs.size())
-				out_output = &outputs[i];
-			return true;
-		}
-	}
-	for (size_t i = 0; i < outputs.size() && i < schema.size(); ++i)
-	{
-		if (ref != outputs[i].binding)
-			continue;
-		out_col = &schema[i];
-		out_output = &outputs[i];
-		return true;
-	}
-	return false;
-}
-
-static bool
 TryBuildPureProjection(const PhysicalProjection &projection,
-					   const PhysicalOperator *source_op,
-					   const std::vector<Expression *> &select_list,
-					   const std::vector<ColumnRef> *required_output_cols,
 					   CompiledStream &child,
 					   CompiledStream &out)
 {
-	if (select_list.size() != child.cols.size() || child.cols.size() != child.schema.size())
+	if (projection.select_list.size() != child.cols.size() ||
+	    projection.outputs.size() != projection.select_list.size() ||
+	    child.cols.size() != child.schema.size())
 		return false;
 
-	std::vector<ColumnRef> raw_output_cols;
+	std::vector<ColumnRef> output_cols;
 	std::vector<ColumnSchema> new_schema;
-	raw_output_cols.reserve(select_list.size());
-	new_schema.reserve(select_list.size());
-	for (size_t idx = 0; idx < select_list.size(); ++idx)
+	output_cols.reserve(projection.select_list.size());
+	new_schema.reserve(projection.select_list.size());
+	for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
 	{
-		Expression *expr = select_list[idx];
+		Expression *expr = projection.select_list[idx];
 		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
 		if (col_expr == nullptr)
 			return false;
@@ -87,38 +55,13 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 			!col->logical_type.ExactEquals(child.schema[idx].logical_type) ||
 			col->typmod != child.schema[idx].typmod)
 			return false;
-		raw_output_cols.push_back(ColumnRef{
-			projection.table_index,
-			yaap::ProjectionIndex{raw_output_cols.size()}});
+		output_cols.push_back(projection.outputs[idx].binding);
 		new_schema.push_back(*col);
 	}
 	out.pipeline_id = child.pipeline_id;
-	out.cols = BuildParentFacingOutputCols(raw_output_cols, required_output_cols);
+	out.cols = std::move(output_cols);
 	out.schema = std::move(new_schema);
 	out.outputs = projection.outputs;
-	if (pg_yaap_trace_hooks)
-	{
-		elog(LOG,
-			 "pg_yaap: pure projection table_index=%zu required=%zu raw=%zu out=%zu",
-			 projection.table_index.index,
-			 required_output_cols != nullptr ? required_output_cols->size() : 0,
-			 raw_output_cols.size(),
-			 out.cols.size());
-		for (size_t i = 0; i < out.cols.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: pure projection out_col[%zu]=(%zu,%zu)",
-				 i,
-				 out.cols[i].table_index.index,
-				 out.cols[i].column_index.index);
-	}
-	if (pg_yaap_trace_hooks && out.outputs.size() != out.cols.size())
-		elog(LOG,
-			 "pg_yaap: pure projection output mismatch table_index=%zu out_cols=%zu out_outputs=%zu child_cols=%zu child_outputs=%zu",
-			 projection.table_index.index,
-			 out.cols.size(),
-			 out.outputs.size(),
-			 child.cols.size(),
-			 child.outputs.size());
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -126,139 +69,32 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 bool
 CompileProjectionNode(const PhysicalProjection &projection,
 					  LoweringContext &lctx,
-					  const std::vector<ColumnRef> *required_output_cols,
 					  CompiledStream &out)
 {
-	if (projection.children.size() != 1 || projection.children[0] == nullptr || lctx.builder == nullptr)
+	if (projection.children.size() != 1 || projection.children[0] == nullptr ||
+	    lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child shape");
+			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child/output shape");
 		return false;
 	}
 	CompiledStream child;
-	std::vector<ColumnRef> child_required;
-	std::vector<Expression *> selected_select_list;
-	std::vector<size_t> selected_select_indices;
-	if (required_output_cols == nullptr || required_output_cols->empty())
-	{
-		for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
-		{
-			selected_select_indices.push_back(idx);
-			selected_select_list.push_back(projection.select_list[idx]);
-		}
-	}
-	else
-	{
-		for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
-		{
-			const ColumnRef projected_ref{
-				projection.table_index,
-				yaap::ProjectionIndex{idx}};
-			for (const ColumnRef &required : *required_output_cols)
-			{
-				if (required == projected_ref)
-				{
-					selected_select_indices.push_back(idx);
-					selected_select_list.push_back(projection.select_list[idx]);
-					break;
-				}
-			}
-		}
-	}
-	std::vector<ColumnRef> hidden_passthrough_candidates;
-	if (required_output_cols != nullptr)
-	{
-		for (const ColumnRef &ref : *required_output_cols)
-		{
-			if (ref.table_index == projection.table_index &&
-				ref.column_index.index < projection.select_list.size())
-				continue;
-			AppendUniqueColumnRef(ref, hidden_passthrough_candidates);
-		}
-	}
-	for (Expression *expr : selected_select_list)
-		CollectReferencedSourceColumns(expr, projection.children[0].get(), child_required);
-	for (const ColumnRef &ref : hidden_passthrough_candidates)
-		AppendUniqueColumnRef(ref, child_required);
-	const std::vector<ColumnRef> *child_required_ptr =
-		child_required.empty() ? nullptr : &child_required;
-	if (!CompileOptimizerNode(*projection.children[0], lctx, child_required_ptr, child) || !child.valid())
+	if (!CompileOptimizerNode(*projection.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer projection rejected: child translation failed");
 		return false;
 	}
-	if (pg_yaap_trace_hooks)
-	{
-		elog(LOG,
-			 "pg_yaap: projection table_index=%zu child_type=%d select_count=%zu child_cols=%zu child_schema=%zu hidden_candidates=%zu",
-			 projection.table_index.index,
-			 static_cast<int>(projection.children[0]->type),
-			 selected_select_list.size(),
-			 child.cols.size(),
-			 child.schema.size(),
-			 hidden_passthrough_candidates.size());
-		for (size_t i = 0; i < child.cols.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: projection child_col[%zu]=(%zu,%zu) phys=%d slot=%u",
-				 i,
-				 child.cols[i].table_index.index,
-				 child.cols[i].column_index.index,
-				 static_cast<int>(child.schema[i].storage_phys),
-				 child.schema[i].chunk_slot);
-		for (size_t i = 0; i < child.outputs.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: projection child_output[%zu] binding=(%zu,%zu) name=%s.%s",
-				 i,
-				 child.outputs[i].binding.table_index.index,
-				 child.outputs[i].binding.column_index.index,
-				 child.outputs[i].table_name.c_str(),
-				 child.outputs[i].column_name.c_str());
-		for (size_t i = 0; i < selected_select_list.size(); ++i)
-		{
-			if (selected_select_list[i] != nullptr &&
-				selected_select_list[i]->type == ExpressionType::BOUND_COLUMN_REF)
-			{
-				const auto *col_expr =
-					static_cast<const BoundColumnRefExpression *>(selected_select_list[i]);
-				elog(LOG,
-					 "pg_yaap: projection select[%zu] source_idx=%zu binding=(%zu,%zu)",
-					 i,
-					 selected_select_indices[i],
-					 col_expr->binding.table_index.index,
-					 col_expr->binding.column_index.index);
-			}
-		}
-		for (size_t i = 0; i < hidden_passthrough_candidates.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: projection hidden_candidate[%zu]=(%zu,%zu)",
-				 i,
-				 hidden_passthrough_candidates[i].table_index.index,
-				 hidden_passthrough_candidates[i].column_index.index);
-	}
-	std::vector<ColumnRef> hidden_passthrough;
-	if (!hidden_passthrough_candidates.empty())
-	{
-		for (const ColumnRef &ref : hidden_passthrough_candidates)
-		{
-			const ColumnSchema *col = nullptr;
-			const yaap::PhysicalOperator::OutputColumn *output = nullptr;
-			if (LookupProjectionPassthroughColumn(ref, child.outputs, child.cols, child.schema, col, output) &&
-				col != nullptr)
-				AppendUniqueColumnRef(ref, hidden_passthrough);
-		}
-	}
 
-	if (hidden_passthrough.empty() &&
-		selected_select_list.size() == projection.select_list.size() &&
-		TryBuildPureProjection(projection, projection.children[0].get(), selected_select_list, required_output_cols, child, out))
+	if (TryBuildPureProjection(projection, child, out))
 		return true;
 
 	yaap::core::ExprProgram program;
 	std::vector<ColumnSchema> out_schema;
+	out_schema.reserve(projection.select_list.size());
 	uint16_t next_slot = NextFreeSlot(child.schema);
 	const auto &reg = lctx.type_registry;
-	for (Expression *expr : selected_select_list)
+	for (Expression *expr : projection.select_list)
 	{
 		ExprCompileResult comp_res{};
 		if (!CompileOptimizerExpr(expr, program, next_slot, &child.outputs,
@@ -324,80 +160,18 @@ CompileProjectionNode(const PhysicalProjection &projection,
 		out_schema.push_back(mapped);
 	}
 
-	for (const ColumnRef &ref : hidden_passthrough)
-	{
-		const ColumnSchema *col = nullptr;
-		const yaap::PhysicalOperator::OutputColumn *output = nullptr;
-		if (!LookupProjectionPassthroughColumn(ref, child.outputs, child.cols, child.schema, col, output) ||
-			col == nullptr)
-			return false;
-		out_schema.push_back(*col);
-	}
-
-	const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), child.schema);
-	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(lctx.builder->arena(), out_schema);
-	if (input_schema_off.empty() || output_schema_off.empty())
-		return false;
-
 	pipeline::OpDescriptor proj_desc{};
 	proj_desc.kind = pipeline::OpKind::PROJECTION;
-	proj_desc.body.project.input_schema = input_schema_off;
-	proj_desc.body.project.output_schema = output_schema_off;
 	proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(program);
 	lctx.builder->AppendMidOp(child.pipeline_id, proj_desc, false);
 
 	out.pipeline_id = child.pipeline_id;
 	out.schema = std::move(out_schema);
-	std::vector<ColumnRef> raw_output_cols;
-	raw_output_cols.reserve(selected_select_indices.size() + hidden_passthrough.size());
-	for (size_t idx : selected_select_indices)
-		raw_output_cols.push_back(ColumnRef{
-			projection.table_index,
-			yaap::ProjectionIndex{idx}});
-	for (const ColumnRef &ref : hidden_passthrough)
-		raw_output_cols.push_back(ref);
-	out.cols = BuildParentFacingOutputCols(raw_output_cols, required_output_cols);
-	out.outputs.clear();
-	out.outputs.reserve(selected_select_indices.size() + hidden_passthrough.size());
-	for (size_t idx : selected_select_indices)
-	{
-		if (idx < projection.outputs.size())
-			out.outputs.push_back(projection.outputs[idx]);
-	}
-	for (const ColumnRef &ref : hidden_passthrough)
-	{
-		const ColumnSchema *col = nullptr;
-		const yaap::PhysicalOperator::OutputColumn *output = nullptr;
-		if (!LookupProjectionPassthroughColumn(ref, child.outputs, child.cols, child.schema, col, output) ||
-			output == nullptr)
-			return false;
-		out.outputs.push_back(*output);
-	}
-	if (pg_yaap_trace_hooks && out.outputs.size() != out.cols.size())
-		elog(LOG,
-			 "pg_yaap: projection output mismatch table_index=%zu out_cols=%zu out_outputs=%zu selected=%zu hidden_passthrough=%zu child_cols=%zu child_outputs=%zu",
-			 projection.table_index.index,
-			 out.cols.size(),
-			 out.outputs.size(),
-			 selected_select_indices.size(),
-			 hidden_passthrough.size(),
-			 child.cols.size(),
-			 child.outputs.size());
-	if (pg_yaap_trace_hooks)
-	{
-		elog(LOG,
-			 "pg_yaap: projection output table_index=%zu out_cols=%zu out_schema=%zu hidden_passthrough=%zu",
-			 projection.table_index.index,
-			 out.cols.size(),
-			 out.schema.size(),
-			 hidden_passthrough.size());
-		for (size_t i = 0; i < out.cols.size(); ++i)
-			elog(LOG,
-				 "pg_yaap: projection out_col[%zu]=(%zu,%zu)",
-				 i,
-				 out.cols[i].table_index.index,
-				 out.cols[i].column_index.index);
-	}
+	out.outputs = projection.outputs;
+	out.cols.clear();
+	out.cols.reserve(projection.outputs.size());
+	for (const auto &oc : projection.outputs)
+		out.cols.push_back(oc.binding);
 	out.estimated_groups = child.estimated_groups;
 	return true;
 }
@@ -477,17 +251,16 @@ TryBuildScanFilterProgram(const std::vector<Expression *> &filters,
 bool
 CompileTableScanNode(const PhysicalTableScan &scan,
 					 LoweringContext &lctx,
-					 const std::vector<ColumnRef> *required_output_cols,
 					 CompiledStream &out)
 {
 	if (lctx.builder == nullptr)
 		return false;
 
-	std::vector<ColumnRef> all_cols;
+	std::vector<ColumnRef> projected_cols;
 	if (!BuildProjectedTableColumnRefs(scan.relid,
 									   scan.table_index,
 									   scan.projected_columns,
-									   all_cols))
+									   projected_cols))
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer scan rejected: failed to enumerate projected table columns relid=%u projected=%zu",
@@ -496,16 +269,9 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 		return false;
 	}
 
+	std::vector<ColumnRef> all_cols = projected_cols;
 	for (Expression *filter_expr : scan.filters)
 		CollectReferencedColumns(filter_expr, all_cols);
-	if (required_output_cols != nullptr)
-	{
-		for (const ColumnRef &ref : *required_output_cols)
-		{
-			if (ref.table_index == scan.table_index)
-				AppendUniqueColumnRef(ref, all_cols);
-		}
-	}
 
 	std::vector<ColumnSchema> ordered_cols;
 	if (!BuildOrderedSeqScanColumnsFromTypes(scan.column_types,
@@ -520,33 +286,22 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 	}
 	std::vector<Expression *> filters = scan.filters;
 
-	std::vector<ColumnRef> visible_cols = all_cols;
-	std::vector<ColumnSchema> visible_schema = ordered_cols;
-	if (required_output_cols != nullptr && !required_output_cols->empty())
+	std::vector<ColumnRef> visible_cols;
+	std::vector<ColumnSchema> visible_schema;
+	visible_cols.reserve(projected_cols.size());
+	visible_schema.reserve(projected_cols.size());
+	for (const ColumnRef &pref : projected_cols)
 	{
-		std::vector<ColumnRef> pruned_cols;
-		std::vector<ColumnSchema> pruned_schema;
-		pruned_cols.reserve(required_output_cols->size());
-		pruned_schema.reserve(required_output_cols->size());
-		for (const ColumnRef &required : *required_output_cols)
+		for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
 		{
-			if (required.table_index != scan.table_index)
-				continue;
-			for (size_t i = 0; i < all_cols.size() && i < ordered_cols.size(); ++i)
+			if (all_cols[i] == pref)
 			{
-				if (required != all_cols[i])
-					continue;
-				const size_t before = pruned_cols.size();
-				AppendUniqueColumnRef(all_cols[i], pruned_cols);
-				if (pruned_cols.size() != before)
-					pruned_schema.push_back(ordered_cols[i]);
+				const size_t before = visible_cols.size();
+				AppendUniqueColumnRef(pref, visible_cols);
+				if (visible_cols.size() != before)
+					visible_schema.push_back(ordered_cols[i]);
 				break;
 			}
-		}
-		if (!pruned_cols.empty() && pruned_cols.size() == pruned_schema.size())
-		{
-			visible_cols = std::move(pruned_cols);
-			visible_schema = std::move(pruned_schema);
 		}
 	}
 
@@ -725,13 +480,9 @@ CompileDummyScanNode(const PhysicalDummyScan &scan,
 	}
 
 	std::vector<ColumnSchema> schema{col};
-	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(lctx.builder->arena(), schema);
-	if (output_schema_off.empty())
-		return false;
 
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::DUMMY_SCAN;
-	desc.body.dummy_scan.output_schema = output_schema_off;
 	out.pipeline_id = lctx.builder->EmitLeafSource(desc, pipeline::SharedPayloadKind::DUMMY_SCAN);
 	out.cols = {ColumnRef{scan.table_index, yaap::ProjectionIndex{0}}};
 	out.schema = std::move(schema);
@@ -751,7 +502,6 @@ CompileDummyScanNode(const PhysicalDummyScan &scan,
 bool
 CompileValuesScanNode(const PhysicalValuesScan &scan,
 					  LoweringContext &lctx,
-					  const std::vector<ColumnRef> *required_output_cols,
 					  CompiledStream &out)
 {
 	if (lctx.builder == nullptr)
@@ -763,12 +513,12 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 		return false;
 	}
 
-	std::vector<size_t> base_cols;
+	std::vector<size_t> active_cols;
 	if (scan.projected_columns.empty())
 	{
-		base_cols.reserve(scan.column_types.size());
+		active_cols.reserve(scan.column_types.size());
 		for (size_t i = 0; i < scan.column_types.size(); ++i)
-			base_cols.push_back(i);
+			active_cols.push_back(i);
 	}
 	else
 	{
@@ -776,36 +526,12 @@ CompileValuesScanNode(const PhysicalValuesScan &scan,
 		{
 			if (proj_idx.index >= scan.column_types.size())
 				return false;
-			if (std::find(base_cols.begin(), base_cols.end(), proj_idx.index) == base_cols.end())
-				base_cols.push_back(proj_idx.index);
-		}
-	}
-	if (base_cols.empty())
-		return false;
-
-	std::vector<size_t> active_cols;
-	if (required_output_cols != nullptr && !required_output_cols->empty())
-	{
-		for (size_t col_idx : base_cols)
-		{
-			const ColumnRef ref{scan.table_index, yaap::ProjectionIndex{col_idx}};
-			for (const ColumnRef &req : *required_output_cols)
-			{
-				if (req == ref)
-				{
-					active_cols.push_back(col_idx);
-					break;
-				}
-			}
+			if (std::find(active_cols.begin(), active_cols.end(), proj_idx.index) == active_cols.end())
+				active_cols.push_back(proj_idx.index);
 		}
 	}
 	if (active_cols.empty())
-	{
-		if (required_output_cols != nullptr && !required_output_cols->empty())
-			active_cols.push_back(base_cols[0]);
-		else
-			active_cols = base_cols;
-	}
+		return false;
 
 	if (active_cols.size() > kDataChunkMaxSlots)
 	{
@@ -900,20 +626,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		return false;
 	}
 	CompiledStream child;
-	std::vector<ColumnRef> child_required;
-	bool need_full_child_outputs = false;
-	for (Expression *group_expr : agg.groups)
-		CollectReferencedColumns(group_expr, child_required);
-	for (Expression *agg_expr : agg.expressions)
-	{
-		CollectReferencedColumns(agg_expr, child_required);
-		if (agg_expr != nullptr && agg_expr->type == ExpressionType::BOUND_AGGREGATE &&
-			static_cast<const BoundAggregateExpression *>(agg_expr)->is_distinct)
-			need_full_child_outputs = true;
-	}
-	const std::vector<ColumnRef> *child_required_ptr =
-		need_full_child_outputs ? nullptr : &child_required;
-	if (!CompileOptimizerNode(*agg.children[0], lctx, child_required_ptr, child) || !child.valid())
+	if (!CompileOptimizerNode(*agg.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer agg rejected: child translation failed");
@@ -923,6 +636,39 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 	TupleDataLayoutInit(&agg_state.hash_layout);
 	uint16_t next_slot = NextFreeSlot(child.schema);
 	const auto &reg = lctx.type_registry;
+	std::vector<ColumnRef> effective_cols = child.cols;
+	std::vector<ColumnSchema> effective_schema = child.schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> effective_outputs = child.outputs;
+
+	for (const auto &pp : agg.pre_projections)
+	{
+		ExprCompileResult comp_res{};
+		if (!CompileOptimizerExpr(pp.expr,
+								  agg_state.expr_program,
+								  next_slot,
+								  &child.outputs,
+								  child.cols,
+								  child.schema,
+								  &agg_state.materialized_exprs,
+								  comp_res,
+								  false,
+								  lctx.runtime_resolver,
+								  lctx.runtime_param_binder))
+			return false;
+		if (pp.expr != nullptr && pp.expr->type != ExpressionType::BOUND_COLUMN_REF)
+		{
+			agg_state.materialized_exprs.push_back(MaterializedOptExpr{
+				pp.expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
+		}
+		ColumnSchema mapped{};
+		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
+			return false;
+		effective_cols.push_back(pp.binding);
+		effective_schema.push_back(mapped);
+		effective_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			pp.binding, "agg_pre", "in", comp_res.type});
+	}
+
 	for (Expression *expr : agg.expressions)
 	{
 		const auto *bound_agg = dynamic_cast<const BoundAggregateExpression *>(expr);
@@ -930,9 +676,9 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 			return false;
 		ClassifiedOptimizerAgg classified{};
 		if (!ClassifyOptimizerAggregate(bound_agg,
-										&child.outputs,
-										child.cols,
-										child.schema,
+										&effective_outputs,
+										effective_cols,
+										effective_schema,
 										reg,
 										agg_state.expr_program,
 										agg_state.materialized_exprs,
@@ -946,7 +692,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 					 bound_agg != nullptr ? bound_agg->function_name.c_str() : "<null>");
 			return false;
 		}
-		agg_state.agg_funcs.push_back(classified.desc);
+		agg_state.agg_input_cols.push_back(classified.input_col_idx);
 		agg_state.agg_kinds.push_back(classified.kind);
 		agg_state.agg_numeric_scales.push_back(classified.numeric_scale);
 		agg_state.agg_out_types.push_back(classified.out_type);
@@ -968,96 +714,40 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 			++distinct_agg_count;
 	}
 
-	std::vector<ColumnRef> effective_cols = child.cols;
-	std::vector<ColumnSchema> effective_schema = child.schema;
-
 	std::vector<ColumnRef> group_cols;
 	group_cols.reserve(agg.groups.size());
 	agg_state.group_schemas.reserve(agg.groups.size());
 	for (size_t group_idx = 0; group_idx < agg.groups.size(); ++group_idx)
 	{
-		Expression *group_expr = agg.groups[group_idx];
-		const auto *group_col = dynamic_cast<const BoundColumnRefExpression *>(group_expr);
-		if (group_col != nullptr)
+		const auto *group_col = dynamic_cast<const BoundColumnRefExpression *>(agg.groups[group_idx]);
+		if (group_col == nullptr)
+			return false;
+		ColumnRef input_ref{};
+		const ColumnSchema *input_col = nullptr;
+		if ((!LookupNamedExprInputColumn(group_col,
+										 &effective_outputs,
+										 effective_cols,
+										 effective_schema,
+										 input_ref,
+										 input_col) ||
+			 input_col == nullptr) &&
+			(!LookupBindingColumn(group_col->binding,
+								  effective_cols,
+								  effective_schema,
+								  input_ref,
+								  input_col) ||
+			 input_col == nullptr))
 		{
-			ColumnRef input_ref{};
-			const ColumnSchema *input_col = nullptr;
-			if ((!LookupNamedExprInputColumn(group_col,
-											 &child.outputs,
-											 child.cols,
-											 child.schema,
-											 input_ref,
-											 input_col) ||
-				 input_col == nullptr) &&
-				(!LookupBindingColumn(group_col->binding,
-									  child.cols,
-									  child.schema,
-									  input_ref,
-									  input_col) ||
-				 input_col == nullptr))
-			{
-				input_col = nullptr;
-			}
-			if (input_col == nullptr)
-			{
-				if (pg_yaap_trace_hooks)
-					elog(LOG,
-						 "pg_yaap: optimizer agg rejected: missing translated group column binding=(%zu,%zu) child_cols=%zu child_outputs=%zu",
-						 group_col->binding.table_index.index,
-						 group_col->binding.column_index.index,
-						 child.cols.size(),
-						 child.outputs.size());
-				return false;
-			}
-			group_cols.push_back(input_ref);
-			agg_state.group_schemas.push_back(*input_col);
-			continue;
-		}
-
-		ExprCompileResult comp_res{};
-		if (!CompileOptimizerExpr(group_expr,
-								  agg_state.expr_program,
-								  next_slot,
-								  &child.outputs,
-								  child.cols,
-								  child.schema,
-								  &agg_state.materialized_exprs,
-								  comp_res,
-								  false,
-								  lctx.runtime_resolver,
-								  lctx.runtime_param_binder))
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer agg rejected: non-column group expr compile failed type=%d",
-					 group_expr != nullptr ? static_cast<int>(group_expr->type) : -1);
 			return false;
 		}
-		if (group_expr->type != ExpressionType::BOUND_COLUMN_REF)
-		{
-			agg_state.materialized_exprs.push_back(MaterializedOptExpr{
-				group_expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
-		}
-		ColumnSchema mapped{};
-		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer agg rejected: non-column group expr schema map failed type=%s",
-					 comp_res.type.ToString().c_str());
-			return false;
-		}
-		const ColumnRef synth_ref{
-			yaap::TableIndex{yaap::ColumnBinding::kInvalidIndex - 1u},
-			yaap::ProjectionIndex{group_idx}};
-		effective_cols.push_back(synth_ref);
-		effective_schema.push_back(mapped);
-		group_cols.push_back(synth_ref);
-		agg_state.group_schemas.push_back(mapped);
+		group_cols.push_back(input_ref);
+		agg_state.group_schemas.push_back(*input_col);
 	}
 
 	if (!BuildHashGroupLayout(group_cols,
 							  effective_cols,
 							  effective_schema,
-							  agg_state.agg_funcs,
+							  agg_state.agg_input_cols,
 							  agg_state.agg_kinds,
 							  agg_state.agg_numeric_scales,
 							  agg_state.hash_layout,
@@ -1067,10 +757,10 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer agg rejected: BuildHashGroupLayout failed groups=%zu aggs=%zu",
-				 group_cols.size(), agg_state.agg_funcs.size());
+				 group_cols.size(), agg_state.agg_input_cols.size());
 		return false;
 	}
-	for (size_t i = 0; i < agg_state.classified_aggs.size() && i < agg_state.hash_layout.aggregate_count; ++i)
+	for (size_t i = 0; i < agg_state.classified_aggs.size() && i < agg_state.hash_layout.aggregates.size(); ++i)
 	{
 		const auto &c = agg_state.classified_aggs[i];
 		pg_yaap::pipeline::TdcAggregateDesc &d = agg_state.hash_layout.aggregates[i];
@@ -1084,6 +774,7 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		d.src_col2_idx = c.src_col2_idx;
 		d.filter_col_idx = c.filter_col_idx;
 		d.direct_col_idx = c.direct_col_idx;
+		d.direct_param_slot = c.direct_param_slot;
 		d.agg_flags = c.agg_flags;
 		d.list_subkind = c.list_subkind;
 		d.input_numeric_scale = c.input_numeric_scale;
@@ -1092,33 +783,35 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 		d.const_direct_f64 = c.const_direct_f64;
 		if (!c.order_keys.empty())
 		{
-			if (static_cast<size_t>(agg_state.hash_layout.agg_order_key_count) + c.order_keys.size() >
-				pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_ORDER_KEYS)
+			if (agg_state.hash_layout.agg_order_keys.size() + c.order_keys.size() > UINT16_MAX)
 				return false;
-			d.order_key_offset = agg_state.hash_layout.agg_order_key_count;
+			d.order_key_offset = static_cast<uint16_t>(agg_state.hash_layout.agg_order_keys.size());
 			d.order_key_count = static_cast<uint16_t>(c.order_keys.size());
 			for (const auto &ok : c.order_keys)
-				agg_state.hash_layout.agg_order_keys[agg_state.hash_layout.agg_order_key_count++] = ok;
+				agg_state.hash_layout.agg_order_keys.push_back(ok);
 		}
 		if (!c.distinct_cols.empty())
 		{
-			if (static_cast<size_t>(agg_state.hash_layout.agg_distinct_col_count) + c.distinct_cols.size() >
-				pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_DISTINCT_COLS)
+			if (agg_state.hash_layout.agg_distinct_cols.size() + c.distinct_cols.size() > UINT16_MAX)
 				return false;
-			d.distinct_col_offset = agg_state.hash_layout.agg_distinct_col_count;
+			d.distinct_col_offset = static_cast<uint16_t>(agg_state.hash_layout.agg_distinct_cols.size());
 			d.distinct_col_count = static_cast<uint16_t>(c.distinct_cols.size());
 			for (const auto &dc : c.distinct_cols)
-				agg_state.hash_layout.agg_distinct_cols[agg_state.hash_layout.agg_distinct_col_count++] = dc;
+				agg_state.hash_layout.agg_distinct_cols.push_back(dc);
 		}
 	}
-	bool allow_perfect_hash = (distinct_agg_count == 0 &&
-							   !TdcLayoutHasStringAgg(&agg_state.hash_layout) &&
-							   !TdcLayoutHasListAgg(&agg_state.hash_layout) &&
-							   !TdcLayoutHasFilterAgg(&agg_state.hash_layout));
-	for (uint16_t a = 0; allow_perfect_hash && a < agg_state.hash_layout.aggregate_count; ++a)
+	bool allow_perfect_hash = (distinct_agg_count == 0);
+	for (const auto &a : agg_state.hash_layout.aggregates)
 	{
-		const TdcAggKind k = agg_state.hash_layout.aggregates[a].kind;
-		if (k == TdcAggKind::STDDEV_POP || k == TdcAggKind::VAR_SAMP || k == TdcAggKind::VAR_POP)
+		if (!allow_perfect_hash)
+			break;
+		if (a.filter_col_idx != UINT16_MAX ||
+			a.kind == TdcAggKind::MIN_STRING ||
+			a.kind == TdcAggKind::MAX_STRING ||
+			a.kind == TdcAggKind::LIST_AGG ||
+			a.kind == TdcAggKind::STDDEV_POP ||
+			a.kind == TdcAggKind::VAR_SAMP ||
+			a.kind == TdcAggKind::VAR_POP)
 			allow_perfect_hash = false;
 	}
 	if (allow_perfect_hash)
@@ -1126,19 +819,15 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 
 	if (!agg_state.expr_program.exprs.empty())
 	{
-		const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), child.schema);
 		pipeline::OpDescriptor proj_desc{};
 		proj_desc.kind = pipeline::OpKind::PROJECTION;
-		proj_desc.body.project.input_schema = input_schema_off;
-		proj_desc.body.project.output_schema = {};
 		proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(agg_state.expr_program);
 		lctx.builder->AppendMidOp(child.pipeline_id, proj_desc, false);
 	}
 
-	const yaap::core::RelOffset hash_layout_off = lctx.builder->arena().PackPod(agg_state.hash_layout);
+	const yaap::core::RelOffset hash_layout_off = PackTupleDataLayout(lctx.builder->arena(), agg_state.hash_layout);
 	if (hash_layout_off.empty())
 		return false;
-	PgVector<uint16_t> group_keys;
 	for (const ColumnRef &ref : group_cols)
 	{
 		const ColumnSchema *col = nullptr;
@@ -1148,7 +837,6 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 				elog(LOG, "pg_yaap: optimizer agg rejected: missing group key column");
 			return false;
 		}
-		group_keys.push_back(col->chunk_slot);
 	}
 	pipeline::OpDescriptor agg_desc{};
 	agg_desc.kind = (agg_state.perfect_hash_capacity > 0)
@@ -1160,12 +848,10 @@ CompileHashAggregateNode(const PhysicalHashAggregate &agg,
 	agg_body.layout = hash_layout_off;
 	agg_body.max_groups = std::max<uint32_t>(1024u, static_cast<uint32_t>(agg.estimated_cardinality));
 	agg_body.perfect_hash_capacity = agg_state.perfect_hash_capacity;
-	agg_body.group_keys = lctx.builder->arena().AppendSlice(group_keys.data(), group_keys.size());
-	agg_body.agg_funcs = lctx.builder->arena().AppendSlice(agg_state.agg_funcs.data(), agg_state.agg_funcs.size());
 
 	out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, agg_desc);
 	out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, agg.estimated_cardinality));
-	if (!BuildOptimizerAggOutput(agg, &child.outputs, child.cols, child.schema, agg_state, reg, out.cols, out.schema))
+	if (!BuildOptimizerAggOutput(agg, &effective_outputs, effective_cols, effective_schema, agg_state, reg, out.cols, out.schema))
 		return false;
 	std::vector<ColumnRef> raw_output_cols;
 	raw_output_cols.reserve(agg.outputs.size());
@@ -1208,7 +894,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 									  context->producer_pipeline_id == kInvalidDraftPipeline))
 			context = context->previous;
 		if (context == nullptr)
-			elog(ERROR, "pg_yaap: DELIM_SCAN has no materialized outer input");
+			return lctx.Fail("DELIM_SCAN has no materialized outer input");
 		CompiledStream candidate;
 		candidate.cols = context->stream->cols;
 		candidate.schema = context->stream->schema;
@@ -1279,7 +965,7 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 		!try_extract_correlated_outputs(&required_cols))
 		return false;
 
-	TupleDataLayout group_layout{};
+	TupleDataLayoutSpec group_layout{};
 	if (!BuildHashGroupLayout(selected_cols,
 			producer_child.cols,
 			producer_child.schema,
@@ -1289,19 +975,15 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 			group_layout))
 		return false;
 
-	const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), selected_schema);
-	const yaap::core::RelOffset layout_off = lctx.builder->arena().PackPod(group_layout);
-	if (input_schema_off.empty() || layout_off.empty())
+	const yaap::core::RelOffset layout_off = PackTupleDataLayout(lctx.builder->arena(), group_layout);
+	if (layout_off.empty())
 		return false;
 
-	PgVector<uint16_t> group_keys;
-	group_keys.reserve(selected_cols.size());
 	for (const ColumnRef &ref : selected_cols)
 	{
 		const ColumnSchema *selected_col = nullptr;
 		if (!LookupRawColumn(ref, producer_child.cols, producer_child.schema, selected_col) || selected_col == nullptr)
 			return false;
-		group_keys.push_back(selected_col->chunk_slot);
 	}
 
 	pipeline::OpDescriptor mat_src{};
@@ -1318,8 +1000,6 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 	agg_sink.body.hash_agg.layout = layout_off;
 	agg_sink.body.hash_agg.max_groups = std::max<uint32_t>(static_cast<uint32_t>(producer_child.estimated_groups), 1024u);
 	agg_sink.body.hash_agg.perfect_hash_capacity = 0;
-	agg_sink.body.hash_agg.group_keys = lctx.builder->arena().AppendSlice(group_keys.data(), group_keys.size());
-	agg_sink.body.hash_agg.agg_funcs = {};
 	const pipeline::OperatorId agg_op_id = lctx.builder->AllocOperatorId();
 	const pipeline::SharedChannelId agg_ch_id = lctx.builder->AllocChannel(
 		agg_op_id, pipeline::SharedPayloadKind::HASH_AGG_PREALLOC);
@@ -1330,7 +1010,6 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 
 	pipeline::OpDescriptor delim_src{};
 	delim_src.kind = pipeline::OpKind::DELIM_SCAN;
-	delim_src.body.delim_scan.input_schema = input_schema_off;
 	delim_src.operator_id = lctx.builder->AllocOperatorId();
 	delim_src.shared_channel_id = agg_ch_id;
 	delim_src.secondary_channel_id = pipeline::kInvalidRuntimeId;
@@ -1376,7 +1055,6 @@ CompileDelimScanNode(const PhysicalDelimScan &scan,
 bool
 CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 						   LoweringContext &lctx,
-						   const std::vector<ColumnRef> *required_output_cols,
 						   CompiledStream &out)
 {
 	if (cte.children.size() != 2 || cte.children[0] == nullptr || cte.children[1] == nullptr ||
@@ -1386,19 +1064,12 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 	if (lctx.external_ctes != nullptr &&
 		lctx.external_ctes->count(cte.table_index.index) != 0)
 	{
-		return CompileOptimizerNode(*cte.children[1], lctx, required_output_cols, out) &&
+		return CompileOptimizerNode(*cte.children[1], lctx, out) &&
 			   out.valid();
 	}
 
-	std::vector<ColumnRef> producer_required;
-	producer_required.reserve(cte.output_bindings.size());
-	for (const auto &binding : cte.output_bindings)
-		AppendUniqueColumnRef(binding, producer_required);
-
 	CompiledStream producer_out;
-	if (!CompileOptimizerNode(*cte.children[0], lctx,
-							  producer_required.empty() ? nullptr : &producer_required,
-							  producer_out) ||
+	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) ||
 		!producer_out.valid())
 		return false;
 
@@ -1429,7 +1100,7 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 		AppendUniqueColumnRef(src_ref, materialize_cols);
 	}
 
-	TupleDataLayout layout{};
+	TupleDataLayoutSpec layout{};
 	if (!BuildHashGroupLayout(materialize_cols,
 							  producer_out.cols,
 							  producer_out.schema,
@@ -1437,7 +1108,7 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 							  layout))
 		return false;
 	pipeline::TupleDataLayoutEnableValidity(&layout);
-	const yaap::core::RelOffset layout_off = lctx.builder->arena().PackPod(layout);
+	const yaap::core::RelOffset layout_off = PackTupleDataLayout(lctx.builder->arena(), layout);
 	if (layout_off.empty())
 		return false;
 
@@ -1461,7 +1132,7 @@ CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
 		layout_off,
 		cte_ch_id);
 
-	if (!CompileOptimizerNode(*cte.children[1], lctx, required_output_cols, out) || !out.valid())
+	if (!CompileOptimizerNode(*cte.children[1], lctx, out) || !out.valid())
 		return false;
 
 	return true;
@@ -1493,7 +1164,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 							 scan.cte_name.c_str(), ext.output_schema.size(), scan.outputs.size());
 					return false;
 				}
-				const yaap::core::RelOffset ext_layout_off = lctx.builder->arena().PackPod(ext.layout);
+				const yaap::core::RelOffset ext_layout_off = PackTupleDataLayout(lctx.builder->arena(), ext.layout);
 				if (ext_layout_off.empty())
 					return false;
 				const pipeline::OperatorId op_id = lctx.builder->AllocOperatorId();
@@ -1519,7 +1190,7 @@ CompileCteScanNode(const PhysicalCTEScan &scan,
 				return true;
 			}
 		}
-		elog(ERROR, "pg_yaap: CTE_SCAN '%s' has no materialized producer", scan.cte_name.c_str());
+		return lctx.Fail("CTE_SCAN '" + scan.cte_name + "' has no materialized producer");
 	}
 
 	if (context->output_schema.size() != scan.outputs.size())
@@ -1558,16 +1229,8 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 		lctx.builder == nullptr)
 		return false;
 
-	std::vector<ColumnRef> child_required;
-	for (Expression *expr : distinct.expressions)
-		CollectReferencedColumns(expr, child_required);
-	for (const auto &output : distinct.outputs)
-		AppendUniqueColumnRef(output.binding, child_required);
-
 	CompiledStream child;
-	if (!CompileOptimizerNode(*distinct.children[0], lctx,
-							  child_required.empty() ? nullptr : &child_required,
-							  child) ||
+	if (!CompileOptimizerNode(*distinct.children[0], lctx, child) ||
 		!child.valid())
 		return false;
 
@@ -1668,7 +1331,7 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 	if (group_cols.empty())
 		return false;
 
-	TupleDataLayout hash_layout{};
+	TupleDataLayoutSpec hash_layout{};
 	if (!BuildHashGroupLayout(group_cols,
 							  child.cols,
 							  child.schema,
@@ -1676,22 +1339,15 @@ CompileDistinctNode(const PhysicalDistinct &distinct,
 							  hash_layout))
 		return false;
 
-	const yaap::core::RelOffset hash_layout_off = lctx.builder->arena().PackPod(hash_layout);
+	const yaap::core::RelOffset hash_layout_off = PackTupleDataLayout(lctx.builder->arena(), hash_layout);
 	if (hash_layout_off.empty())
 		return false;
-
-	PgVector<uint16_t> group_keys;
-	group_keys.reserve(group_cols.size());
-	for (const ColumnSchema &cs : group_schemas)
-		group_keys.push_back(cs.chunk_slot);
 
 	pipeline::OpDescriptor agg_desc{};
 	agg_desc.kind = pipeline::OpKind::HASH_AGGREGATE;
 	agg_desc.body.hash_agg.layout = hash_layout_off;
 	agg_desc.body.hash_agg.max_groups = std::max<uint32_t>(1024u, static_cast<uint32_t>(distinct.estimated_cardinality));
 	agg_desc.body.hash_agg.perfect_hash_capacity = 0;
-	agg_desc.body.hash_agg.group_keys = lctx.builder->arena().AppendSlice(group_keys.data(), group_keys.size());
-	agg_desc.body.hash_agg.agg_funcs = {};
 
 	out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, agg_desc);
 	out.cols = group_cols;
@@ -1744,7 +1400,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 	const size_t ncols = setop.outputs.size();
 	for (size_t b = 0; b < branch_nodes.size(); ++b)
 	{
-		if (!CompileOptimizerNode(*branch_nodes[b], lctx, nullptr, branch_outs[b]) ||
+		if (!CompileOptimizerNode(*branch_nodes[b], lctx, branch_outs[b]) ||
 			!branch_outs[b].valid() ||
 			branch_outs[b].schema.size() != ncols ||
 			branch_outs[b].cols.size() != ncols)
@@ -1779,11 +1435,11 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 	for (size_t c = 0; c < ncols; ++c)
 		target_cols.push_back(setop.outputs[c].binding);
 
-	TupleDataLayout output_layout{};
+	TupleDataLayoutSpec output_layout{};
 	if (!BuildHashGroupLayout(target_cols, target_cols, target_schema, {}, {}, {}, output_layout))
 		return false;
 	pipeline::TupleDataLayoutEnableValidity(&output_layout);
-	const yaap::core::RelOffset output_layout_off = lctx.builder->arena().PackPod(output_layout);
+	const yaap::core::RelOffset output_layout_off = PackTupleDataLayout(lctx.builder->arena(), output_layout);
 	if (output_layout_off.empty())
 		return false;
 
@@ -1849,20 +1505,17 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 
 		if (!cast_prog.exprs.empty())
 		{
-			const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), bo.schema);
 			pipeline::OpDescriptor proj_desc{};
 			proj_desc.kind = pipeline::OpKind::PROJECTION;
-			proj_desc.body.project.input_schema = input_schema_off;
-			proj_desc.body.project.output_schema = {};
 			proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(cast_prog);
 			lctx.builder->AppendMidOp(bo.pipeline_id, proj_desc, false);
 		}
 
-		TupleDataLayout branch_layout{};
+		TupleDataLayoutSpec branch_layout{};
 		if (!BuildHashGroupLayout(bo.cols, bo.cols, effective_schema, {}, {}, {}, branch_layout))
 			return false;
 		pipeline::TupleDataLayoutEnableValidity(&branch_layout);
-		const yaap::core::RelOffset branch_layout_off = lctx.builder->arena().PackPod(branch_layout);
+		const yaap::core::RelOffset branch_layout_off = PackTupleDataLayout(lctx.builder->arena(), branch_layout);
 		if (branch_layout_off.empty())
 			return false;
 
@@ -1948,7 +1601,6 @@ ExtractWindowIntConstant(const Expression *expr, int64_t &out_val)
 bool
 CompileWindowNode(const PhysicalWindow &window,
 				  LoweringContext &lctx,
-				  const std::vector<ColumnRef> *required_output_cols,
 				  CompiledStream &out)
 {
 	if (window.children.size() != 1 || window.children[0] == nullptr ||
@@ -1961,37 +1613,8 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (n_wfuncs == 0)
 		return false;
 
-	std::vector<ColumnRef> child_required;
-	if (required_output_cols != nullptr && !required_output_cols->empty())
-	{
-		for (const ColumnRef &ref : *required_output_cols)
-		{
-			if (ref.table_index != window.table_index)
-				AppendUniqueColumnRef(ref, child_required);
-		}
-	}
-	else
-	{
-		for (const auto &oc : window.children[0]->outputs)
-			AppendUniqueColumnRef(oc.binding, child_required);
-	}
-	for (Expression *p : window.partitions)
-		CollectReferencedColumns(p, child_required);
-	for (Expression *o : window.orders)
-		CollectReferencedColumns(o, child_required);
-	for (const auto &wexpr : window.window_exprs)
-	{
-		for (Expression *a : wexpr.args)
-			CollectReferencedColumns(a, child_required);
-		if (wexpr.filter_expr != nullptr)
-			CollectReferencedColumns(wexpr.filter_expr, child_required);
-	}
-
 	CompiledStream child;
-	if (!CompileOptimizerNode(*window.children[0], lctx,
-							  child_required.empty() ? nullptr : &child_required,
-							  child) ||
-		!child.valid())
+	if (!CompileOptimizerNode(*window.children[0], lctx, child) || !child.valid())
 	{
 		if (pg_yaap_trace_hooks)
 			elog(LOG, "pg_yaap: optimizer window rejected: child translation failed");
@@ -2000,40 +1623,16 @@ CompileWindowNode(const PhysicalWindow &window,
 
 	std::vector<ColumnRef> effective_cols = child.cols;
 	std::vector<ColumnSchema> effective_schema = child.schema;
+	std::vector<yaap::PhysicalOperator::OutputColumn> effective_outputs = child.outputs;
 	yaap::core::ExprProgram project_prog;
 	std::vector<MaterializedOptExpr> materialized_exprs;
 	uint16_t next_slot = NextFreeSlot(child.schema);
-	size_t synth_col_idx = 0;
 	const auto &reg = lctx.type_registry;
 
-	auto ensure_expr_in_layout = [&](Expression *expr, uint16_t &out_layout_idx) -> bool
+	for (const auto &pp : window.pre_projections)
 	{
-		if (expr == nullptr)
-			return false;
-		if (const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr))
-		{
-			ColumnRef ref{};
-			const ColumnSchema *col = nullptr;
-			if ((LookupNamedExprInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) && col != nullptr) ||
-				(LookupBindingColumn(col_expr->binding, child.cols, child.schema, ref, col) && col != nullptr))
-			{
-				for (size_t i = 0; i < effective_cols.size(); ++i)
-				{
-					if (effective_cols[i] == ref)
-					{
-						out_layout_idx = static_cast<uint16_t>(i);
-						return true;
-					}
-				}
-			}
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
-					 col_expr->binding.table_index.index, col_expr->binding.column_index.index);
-			return false;
-		}
-
 		ExprCompileResult comp_res{};
-		if (!CompileOptimizerExpr(expr,
+		if (!CompileOptimizerExpr(pp.expr,
 								  project_prog,
 								  next_slot,
 								  &child.outputs,
@@ -2044,26 +1643,44 @@ CompileWindowNode(const PhysicalWindow &window,
 								  false,
 								  lctx.runtime_resolver,
 								  lctx.runtime_param_binder))
-		{
-			if (pg_yaap_trace_hooks)
-				elog(LOG, "pg_yaap: optimizer window rejected: expr compile failed type=%d",
-					 static_cast<int>(expr->type));
 			return false;
-		}
-		if (expr->type != ExpressionType::BOUND_COLUMN_REF)
+		if (pp.expr != nullptr && pp.expr->type != ExpressionType::BOUND_COLUMN_REF)
 		{
 			materialized_exprs.push_back(MaterializedOptExpr{
-				expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
+				pp.expr, comp_res.type, comp_res.phys, comp_res.numeric_scale, comp_res.slot});
 		}
 		ColumnSchema mapped{};
 		if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
 			return false;
-		effective_cols.push_back(ColumnRef{
-			yaap::TableIndex{yaap::ColumnBinding::kInvalidIndex - 2u},
-			yaap::ProjectionIndex{synth_col_idx++}});
+		effective_cols.push_back(pp.binding);
 		effective_schema.push_back(mapped);
-		out_layout_idx = static_cast<uint16_t>(effective_cols.size() - 1);
-		return true;
+		effective_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+			pp.binding, "win_pre", "in", comp_res.type});
+	}
+
+	auto ensure_expr_in_layout = [&](Expression *expr, uint16_t &out_layout_idx) -> bool
+	{
+		const auto *col_expr = dynamic_cast<const BoundColumnRefExpression *>(expr);
+		if (col_expr == nullptr)
+			return false;
+		ColumnRef ref{};
+		const ColumnSchema *col = nullptr;
+		if ((LookupNamedExprInputColumn(col_expr, &effective_outputs, effective_cols, effective_schema, ref, col) && col != nullptr) ||
+			(LookupBindingColumn(col_expr->binding, effective_cols, effective_schema, ref, col) && col != nullptr))
+		{
+			for (size_t i = 0; i < effective_cols.size(); ++i)
+			{
+				if (effective_cols[i] == ref)
+				{
+					out_layout_idx = static_cast<uint16_t>(i);
+					return true;
+				}
+			}
+		}
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer window rejected: missing column binding (%zu,%zu)",
+				 col_expr->binding.table_index.index, col_expr->binding.column_index.index);
+		return false;
 	};
 
 	std::vector<uint16_t> part_key_indices;
@@ -2327,20 +1944,17 @@ CompileWindowNode(const PhysicalWindow &window,
 	const bool has_win_proj = !project_prog.exprs.empty();
 	if (has_win_proj)
 	{
-		const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(arena, child.schema);
 		pipeline::OpDescriptor proj_desc{};
 		proj_desc.kind = pipeline::OpKind::PROJECTION;
-		proj_desc.body.project.input_schema = input_schema_off;
-		proj_desc.body.project.output_schema = {};
 		proj_desc.body.project.program = arena.PackExprProgram(project_prog);
 		lctx.builder->AppendMidOp(child.pipeline_id, proj_desc, false);
 	}
 
-	TupleDataLayout input_layout{};
+	TupleDataLayoutSpec input_layout{};
 	if (!BuildHashGroupLayout(effective_cols, effective_cols, effective_schema, {}, {}, {}, input_layout))
 		return false;
 	pipeline::TupleDataLayoutEnableValidity(&input_layout);
-	const yaap::core::RelOffset input_layout_off = arena.PackPod(input_layout);
+	const yaap::core::RelOffset input_layout_off = PackTupleDataLayout(arena, input_layout);
 	const auto part_keys_slice = arena.AppendSlice(part_key_indices.data(), part_key_indices.size());
 	const auto order_keys_slice = arena.AppendSlice(order_key_descs.data(), order_key_descs.size());
 	const auto wf_descs_slice = arena.AppendSlice(wf_descs.data(), wf_descs.size());

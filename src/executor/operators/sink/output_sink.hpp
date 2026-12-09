@@ -51,7 +51,8 @@ public:
 	          DsmTaskQueue *queue,
 	          uint32_t output_run_event_id,
 	          bool ring_needed,
-	          dsa_pointer input_schema_dp,
+	          const SchemaDescriptor *input_schema,
+	          const TupleDataLayout *layout,
 	          dsa_pointer layout_dp,
 	          dsa_pointer shared_payload_dp);
 
@@ -94,7 +95,6 @@ private:
 	PipelineSharedControl          *control_ = nullptr;
 	DsmTaskQueue                   *queue_ = nullptr;
 	uint32_t                        output_run_event_id_ = 0;
-	dsa_pointer                     input_schema_dp_ = InvalidDsaPointer;
 	dsa_pointer                     layout_dp_ = InvalidDsaPointer;
 	dsa_pointer                     shared_payload_dp_ = InvalidDsaPointer;
 	const SchemaDescriptor         *schema_ = nullptr;
@@ -131,25 +131,25 @@ public:
 
 class OutputSink final : public PhysicalOperator {
 public:
-	OutputSink(dsa_pointer input_schema_dp,
+	OutputSink(const SchemaDescriptor *input_schema,
+	           const TupleDataLayout *layout,
 	           dsa_pointer layout_dp,
-	           dsa_pointer shared_payload_dp,
-	           const OpDescriptor *desc = nullptr)
+	           dsa_pointer shared_payload_dp)
 		: PhysicalOperator(PhysicalOperatorType::OUTPUT)
-		, input_schema_dp_(input_schema_dp)
+		, input_schema_(input_schema)
+		, layout_(layout)
 		, layout_dp_(layout_dp)
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 	{}
 
 	bool IsSink() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
-	dsa_pointer   input_schema_dp() const { return input_schema_dp_; }
-	dsa_pointer   layout_dp() const { return layout_dp_; }
-	dsa_pointer   shared_payload_dp() const { return shared_payload_dp_; }
-	const OpDescriptor *desc() const { return desc_; }
+	const SchemaDescriptor *input_schema() const { return input_schema_; }
+	const TupleDataLayout  *layout() const { return layout_; }
+	dsa_pointer             layout_dp() const { return layout_dp_; }
+	dsa_pointer             shared_payload_dp() const { return shared_payload_dp_; }
 
 	void BindLeaderOutputSession(LeaderOutputSession *session) override
 	{
@@ -173,12 +173,12 @@ public:
 	void                             ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 private:
-	dsa_pointer          input_schema_dp_;
-	dsa_pointer          layout_dp_;
-	dsa_pointer          shared_payload_dp_;
-	const OpDescriptor        *desc_;
+	const SchemaDescriptor *input_schema_ = nullptr;
+	const TupleDataLayout  *layout_ = nullptr;
+	dsa_pointer             layout_dp_;
+	dsa_pointer             shared_payload_dp_;
 
-	LeaderOutputSession *leader_session_ = nullptr;
+	LeaderOutputSession    *leader_session_ = nullptr;
 };
 
 }  /* namespace pipeline */

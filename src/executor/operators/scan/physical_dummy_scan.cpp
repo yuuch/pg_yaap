@@ -235,11 +235,7 @@ PhysicalValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 	if (state->payload == nullptr)
 		elog(ERROR, "pg_yaap: values scan shared payload not initialized");
 
-	const dsa_pointer schema_dp = output_schema_dp_;
-
-	state->schema = DsaPointerIsValid(schema_dp)
-		? static_cast<const SchemaDescriptor *>(dsa_get_address(ctx.dsa, schema_dp))
-		: nullptr;
+	state->schema = output_schema_;
 	if (state->schema == nullptr)
 		elog(ERROR, "pg_yaap: values scan descriptor missing output schema");
 	return state;
@@ -284,9 +280,11 @@ PhysicalValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 	for (uint32_t r = start; r < end; ++r)
 	{
 		const yaap::core::ExprProgram &row_prog = row_programs_[r];
-		if (row_prog.exprs.size() != n_cols)
+		const auto exprs = row_prog.ExprsView();
+		const auto steps = row_prog.StepsView();
+		if (exprs.size() != n_cols)
 			elog(ERROR, "pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
-			     r, row_prog.exprs.size(), static_cast<unsigned>(n_cols));
+			     r, exprs.size(), static_cast<unsigned>(n_cols));
 
 		local.cell_chunk->reset_lightweight();
 		local.cell_chunk->count = 1;
@@ -298,13 +296,13 @@ PhysicalValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 		const uint16_t dst_row = out.count;
 		for (uint16_t c = 0; c < n_cols; ++c)
 		{
-			const yaap::core::BoundExprDesc &ed = row_prog.exprs[c];
+			const yaap::core::BoundExprDesc &ed = exprs[c];
 			yaap::core::PhysicalType src_bank = global.schema->columns[c].storage_phys;
 			if (ed.n_steps > 0)
 			{
 				const size_t last_idx = static_cast<size_t>(ed.first_step_idx) + ed.n_steps - 1u;
-				if (last_idx < row_prog.steps.size())
-					src_bank = row_prog.steps[last_idx].out.BankType();
+				if (last_idx < steps.size())
+					src_bank = steps[last_idx].out.BankType();
 			}
 			CopyEvaluatedValuesCell(*local.cell_chunk, ed.output_slot, src_bank,
 			                        global.schema->columns[c], out, dst_row);

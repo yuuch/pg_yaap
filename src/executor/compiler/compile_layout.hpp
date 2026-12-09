@@ -39,11 +39,11 @@ bool BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo>
 					 std::vector<ColumnSchema> &out);
 yaap::core::RelOffset PackSchemaDescriptor(yaap::core::CompiledPlanArenaBuilder &arena,
 					   const std::vector<ColumnSchema> &columns);
-bool BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout &out);
+bool BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayoutSpec &out);
 bool BuildColumnOnlyLayoutForRefs(const std::vector<ColumnRef> &refs,
 				  const std::vector<ColumnRef> &available_cols,
 				  const std::vector<ColumnSchema> &available_schema,
-				  TupleDataLayout &out);
+				  TupleDataLayoutSpec &out);
 bool BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 				 const std::vector<ColumnRef> &left_cols,
 				 const std::vector<ColumnSchema> &left_schema,
@@ -56,10 +56,10 @@ bool BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 bool BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			  const std::vector<ColumnRef> &input_cols,
 			  const std::vector<ColumnSchema> &input_columns,
-			  const std::vector<AggFuncDesc> &agg_funcs,
+			  const std::vector<uint16_t> &agg_input_cols,
 			  const std::vector<TdcAggKind> &agg_kinds,
 			  const std::vector<int16_t> &agg_numeric_scales,
-			  TupleDataLayout &out,
+			  TupleDataLayoutSpec &out,
 			  const std::vector<uint16_t> *agg_state_widths = nullptr,
 			  const std::vector<uint16_t> *agg_state_aligns = nullptr,
 			  const std::vector<uint64_t> *agg_hashes = nullptr);

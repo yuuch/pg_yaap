@@ -20,11 +20,9 @@ struct OpDescriptor;
 class HashJoinGlobalSinkState final : public GlobalSinkState {
 public:
 	dsa_area              *dsa = nullptr;
-	const OpDescriptor          *desc = nullptr;
 	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
 	dsa_pointer            probe_key_layout_dp = InvalidDsaPointer;
 	dsa_pointer            build_key_layout_dp = InvalidDsaPointer;
-	dsa_pointer            output_columns_dp = InvalidDsaPointer;
 	dsa_pointer            build_layout_dp = InvalidDsaPointer;
 	HashJoinSharedPayload *payload = nullptr;
 	const TupleDataLayout *probe_key_layout = nullptr;
@@ -72,31 +70,34 @@ public:
 
 class PhysicalHashJoin final : public PhysicalOperator {
 public:
-	PhysicalHashJoin(dsa_pointer output_schema_dp,
+	PhysicalHashJoin(const TupleDataLayout *left_key_layout,
 	                 dsa_pointer left_key_layout_dp,
+	                 const TupleDataLayout *right_key_layout,
 	                 dsa_pointer right_key_layout_dp,
-	                 dsa_pointer left_payload_layout_dp,
+	                 const TupleDataLayout *left_payload_layout,
+	                 const TupleDataLayout *right_payload_layout,
 	                 dsa_pointer right_payload_layout_dp,
-	                 dsa_pointer output_columns_dp,
+	                 const HashJoinOutputColumnDesc *output_columns,
 	                 uint16_t output_column_count,
-	                 dsa_pointer filter_inputs_dp,
+	                 const HashJoinFilterInputDesc *filter_inputs,
 	                 uint16_t n_filter_inputs,
 	                 yaap::core::ExprProgram filter_program,
 	                 HashJoinMatchMode join_mode,
 	                 dsa_pointer shared_payload_dp,
 	                 uint16_t n_left_keys,
 	                 uint16_t n_right_keys,
-	                 uint32_t max_rows = 1024,
-	                 const OpDescriptor *desc = nullptr)
+	                 uint32_t max_rows = 1024)
 		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN)
-		, output_schema_dp_(output_schema_dp)
+		, left_key_layout_(left_key_layout)
 		, left_key_layout_dp_(left_key_layout_dp)
+		, right_key_layout_(right_key_layout)
 		, right_key_layout_dp_(right_key_layout_dp)
-		, left_payload_layout_dp_(left_payload_layout_dp)
+		, left_payload_layout_(left_payload_layout)
+		, right_payload_layout_(right_payload_layout)
 		, right_payload_layout_dp_(right_payload_layout_dp)
-		, output_columns_dp_(output_columns_dp)
+		, output_columns_(output_columns)
 		, output_column_count_(output_column_count)
-		, filter_inputs_dp_(filter_inputs_dp)
+		, filter_inputs_(filter_inputs)
 		, n_filter_inputs_(n_filter_inputs)
 		, filter_program_(std::move(filter_program))
 		, join_mode_(join_mode)
@@ -104,7 +105,6 @@ public:
 		, n_left_keys_(n_left_keys)
 		, n_right_keys_(n_right_keys)
 		, max_rows_(max_rows)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return false; }
@@ -142,15 +142,16 @@ public:
 	bool EvictUnusedBuildSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude);
 	void ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_id);
 
-
-	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
+	const TupleDataLayout *left_key_layout() const { return left_key_layout_; }
 	dsa_pointer left_key_layout_dp() const { return left_key_layout_dp_; }
+	const TupleDataLayout *right_key_layout() const { return right_key_layout_; }
 	dsa_pointer right_key_layout_dp() const { return right_key_layout_dp_; }
-	dsa_pointer left_payload_layout_dp() const { return left_payload_layout_dp_; }
+	const TupleDataLayout *left_payload_layout() const { return left_payload_layout_; }
+	const TupleDataLayout *right_payload_layout() const { return right_payload_layout_; }
 	dsa_pointer right_payload_layout_dp() const { return right_payload_layout_dp_; }
-	dsa_pointer output_columns_dp() const { return output_columns_dp_; }
+	const HashJoinOutputColumnDesc *output_columns() const { return output_columns_; }
 	uint16_t output_column_count() const { return output_column_count_; }
-	dsa_pointer filter_inputs_dp() const { return filter_inputs_dp_; }
+	const HashJoinFilterInputDesc *filter_inputs() const { return filter_inputs_; }
 	uint16_t n_filter_inputs() const { return n_filter_inputs_; }
 	const yaap::core::ExprProgram &filter_program() const { return filter_program_; }
 	HashJoinMatchMode join_mode() const { return join_mode_; }
@@ -179,31 +180,31 @@ public:
 	uint16_t n_left_keys() const { return n_left_keys_; }
 	uint16_t n_right_keys() const { return n_right_keys_; }
 	uint32_t max_rows() const { return max_rows_; }
-	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	dsa_pointer               output_schema_dp_;
-	dsa_pointer               left_key_layout_dp_;
-	dsa_pointer               right_key_layout_dp_;
-	dsa_pointer               left_payload_layout_dp_;
-	dsa_pointer               right_payload_layout_dp_;
-	dsa_pointer               output_columns_dp_;
-	uint16_t                  output_column_count_;
-	dsa_pointer               filter_inputs_dp_;
-	uint16_t                  n_filter_inputs_;
-	yaap::core::ExprProgram   filter_program_;
-	HashJoinMatchMode         join_mode_;
-	bool                      null_keys_match_ = false;
-	bool                      null_aware_mark_ = false;
-	bool                      has_partition_probe_ = false;
-	dsa_pointer               shared_payload_dp_;
-	uint8_t                   n_runtime_filters_ = 0;
-	dsa_pointer               runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
-	uint8_t                   runtime_filter_key_idx_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
-	uint16_t     n_left_keys_;
-	uint16_t     n_right_keys_;
-	uint32_t     max_rows_;
-	const OpDescriptor *desc_;
+	const TupleDataLayout          *left_key_layout_ = nullptr;
+	dsa_pointer                     left_key_layout_dp_;
+	const TupleDataLayout          *right_key_layout_ = nullptr;
+	dsa_pointer                     right_key_layout_dp_;
+	const TupleDataLayout          *left_payload_layout_ = nullptr;
+	const TupleDataLayout          *right_payload_layout_ = nullptr;
+	dsa_pointer                     right_payload_layout_dp_;
+	const HashJoinOutputColumnDesc *output_columns_ = nullptr;
+	uint16_t                        output_column_count_;
+	const HashJoinFilterInputDesc  *filter_inputs_ = nullptr;
+	uint16_t                        n_filter_inputs_;
+	yaap::core::ExprProgram         filter_program_;
+	HashJoinMatchMode               join_mode_;
+	bool                            null_keys_match_ = false;
+	bool                            null_aware_mark_ = false;
+	bool                            has_partition_probe_ = false;
+	dsa_pointer                     shared_payload_dp_;
+	uint8_t                         n_runtime_filters_ = 0;
+	dsa_pointer                     runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	uint8_t                         runtime_filter_key_idx_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	uint16_t                        n_left_keys_;
+	uint16_t                        n_right_keys_;
+	uint32_t                        max_rows_;
 };
 
 }  /* namespace pipeline */

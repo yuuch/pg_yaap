@@ -146,7 +146,44 @@ struct SchemaDescriptor {
 	ColumnSchema columns[FLEXIBLE_ARRAY_MEMBER];
 };
 
-static constexpr uint16_t FILTER_MAX_INPUTS = 16;
+inline const SchemaDescriptor *
+ResolveArenaSchema(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept
+{
+	if (base == nullptr || off.empty() || off.byte_offset + offsetof(SchemaDescriptor, columns) > total_bytes)
+		return nullptr;
+	const auto *schema = static_cast<const SchemaDescriptor *>(
+		static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));
+	const size_t required = offsetof(SchemaDescriptor, columns) +
+		static_cast<size_t>(schema->n_columns) * sizeof(ColumnSchema);
+	if (off.byte_offset + required > total_bytes)
+		return nullptr;
+	return schema;
+}
+
+inline const TupleDataLayout *
+ResolveArenaLayout(const void *base, uint32_t total_bytes, yaap::core::RelOffset off) noexcept
+{
+	if (base == nullptr || off.empty() || (off.byte_offset % alignof(TupleDataLayout)) != 0 ||
+	    off.byte_offset + offsetof(TupleDataLayout, columns) > total_bytes)
+		return nullptr;
+	const auto *layout = static_cast<const TupleDataLayout *>(
+		static_cast<const void *>(static_cast<const uint8_t *>(base) + off.byte_offset));
+	if (layout->total_bytes < offsetof(TupleDataLayout, columns) ||
+	    static_cast<uint64_t>(off.byte_offset) + layout->total_bytes > total_bytes)
+		return nullptr;
+	return layout;
+}
+
+inline yaap::core::RelOffset
+PackTupleDataLayout(yaap::core::CompiledPlanArenaBuilder &arena, const TupleDataLayoutSpec &spec)
+{
+	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
+	const yaap::core::RelOffset off = arena.AllocateRawBytes(bytes, alignof(TupleDataLayout));
+	if (off.empty())
+		return off;
+	TupleDataLayoutSerializeTo(spec, arena.MutableRawPtr(off, bytes), bytes);
+	return off;
+}
 
 enum FilterInputFlags : uint8_t {
 	kFilterInputFlagNone                 = 0,
@@ -183,13 +220,10 @@ struct FilterInputDesc {
 };
 
 struct FilterOpBody {
-	yaap::core::RelOffset           input_schema;
 	yaap::core::FlatExprProgramDesc program;
 };
 
 struct ProjectOpBody {
-	yaap::core::RelOffset           input_schema;
-	yaap::core::RelOffset           output_schema;
 	yaap::core::FlatExprProgramDesc program;
 };
 
@@ -350,7 +384,6 @@ struct SeqScanRuntimeFilterSpec {
 };
 
 struct HashJoinOpBody {
-	yaap::core::RelOffset                          output_schema;
 	yaap::core::RelOffset                          left_key_layout;
 	yaap::core::RelOffset                          right_key_layout;
 	yaap::core::RelOffset                          left_payload_layout;
@@ -374,7 +407,6 @@ struct HashJoinOpBody {
 };
 
 struct CrossProductOpBody {
-	yaap::core::RelOffset                          output_schema;
 	yaap::core::RelOffset                          right_payload_layout;
 	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
 	uint16_t                                       output_column_count;
@@ -600,14 +632,6 @@ struct OutputSharedPayload {
 	uint32_t         ready_ring[kMaxOutputRingSlots];
 };
 
-struct AggFuncDesc {
-	Oid      agg_oid;
-	Oid      transtype;
-	Oid      finaltype;
-	uint16_t input_col_idx;
-	uint16_t _pad;
-};
-
 struct SortKeyDesc {
 	Oid      collation_oid;
 	uint16_t col_idx;
@@ -641,11 +665,9 @@ struct SeqScanOpBody {
 };
 
 struct HashAggOpBody {
-	yaap::core::RelSlice<uint16_t>    group_keys;
-	yaap::core::RelSlice<AggFuncDesc> agg_funcs;
-	yaap::core::RelOffset             layout;
-	uint32_t                          max_groups;
-	uint32_t                          perfect_hash_capacity;
+	yaap::core::RelOffset layout;
+	uint32_t              max_groups;
+	uint32_t              perfect_hash_capacity;
 };
 
 struct MaterializeOpBody {
@@ -653,11 +675,11 @@ struct MaterializeOpBody {
 };
 
 struct DelimScanOpBody {
-	yaap::core::RelOffset input_schema;
+	uint32_t _reserved;
 };
 
 struct DummyScanOpBody {
-	yaap::core::RelOffset output_schema;
+	uint32_t _reserved;
 };
 
 struct ValuesScanOpBody {
@@ -673,8 +695,11 @@ struct OrderOpBody {
 	uint64_t                          limit_offset;
 	uint32_t                          max_rows;
 	uint16_t                          n_sort_keys;
+	uint16_t                          limit_param_slot;
+	uint16_t                          offset_param_slot;
 	bool                              limit_with_ties;
 	bool                              has_limit;
+	uint8_t                           _pad0[2];
 };
 
 struct TopNOpBody {
@@ -766,9 +791,68 @@ struct WindowOpBody {
 struct LimitOpBody {
 	uint64_t limit_count;
 	uint64_t limit_offset;
+	uint16_t limit_param_slot;
+	uint16_t offset_param_slot;
 	bool     has_limit;
-	uint8_t  _pad0[7];
+	uint8_t  _pad0[3];
 };
+
+inline void
+ResolveRuntimeLimitParam(const yaap::core::RuntimeParamTableView &params,
+                         uint16_t slot_idx,
+                         bool is_offset,
+                         bool &out_is_null,
+                         uint64_t &out_val)
+{
+	if (slot_idx >= params.count || params.entries == nullptr)
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"pg_yaap: runtime LIMIT/OFFSET parameter slot out of bounds");
+	const yaap::core::RuntimeParamEntry &ent = params.entries[slot_idx];
+	if (ent.is_null != 0)
+	{
+		out_is_null = true;
+		out_val = 0;
+		return;
+	}
+	int64_t sval = 0;
+	switch (ent.bank_type)
+	{
+		case yaap::core::PhysicalType::INT8:
+			sval = static_cast<int8_t>(ent.val.u8);
+			break;
+		case yaap::core::PhysicalType::INT16:
+			sval = ent.val.i16;
+			break;
+		case yaap::core::PhysicalType::INT32:
+			sval = ent.val.i32;
+			break;
+		case yaap::core::PhysicalType::UINT32:
+			sval = static_cast<int64_t>(ent.val.u32);
+			break;
+		case yaap::core::PhysicalType::INT64:
+			sval = ent.val.i64;
+			break;
+		default:
+			throw yaap::core::CoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"pg_yaap: unsupported runtime LIMIT/OFFSET parameter bank type");
+	}
+	if (sval < 0)
+	{
+		if (is_offset)
+			throw yaap::core::CoreEvalError(
+				yaap::core::CoreErrorCode::INTERNAL,
+				"OFFSET must not be negative",
+				ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE);
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::INTERNAL,
+			"LIMIT must not be negative",
+			ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE);
+	}
+	out_is_null = false;
+	out_val = static_cast<uint64_t>(sval);
+}
 
 struct ExpandRowsOpBody {
 	yaap::core::RelOffset schema;
@@ -805,7 +889,7 @@ struct SharedChannelState {
 	OperatorId       owner_operator_id;
 	StageId          producer_stage_id;
 	StageId          last_consumer_stage_id;
-	uint32_t         _pad0;
+	uint32_t         payload_borrowed;
 	pg_atomic_uint64 payload_dp;
 };
 
@@ -913,8 +997,9 @@ void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_point
 dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
 void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
 
-/* Serialize a TupleDataLayout POD into DSA for dynamic runtime use (distinct agg / recursive dedup). */
-dsa_pointer SerializeTupleDataLayout(const TupleDataLayout &layout, dsa_area *dsa);
+/* Serialize or clone a variable-length TupleDataLayout into DSA for dynamic runtime use. */
+dsa_pointer SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa);
+dsa_pointer CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa);
 
 /* -------------------------------------------------------------------------
  * CompiledPlanImage lifecycle & symmetric Leader/Worker kernel attachment.
@@ -931,7 +1016,8 @@ const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 bool FindPublishedOutputSink(dsa_area *dsa,
                              const PipelineSharedControl *ctl,
                              uint32_t &out_run_event_id,
-                             dsa_pointer &out_schema_dp,
+                             const SchemaDescriptor *&out_schema,
+                             const TupleDataLayout *&out_layout,
                              dsa_pointer &out_layout_dp,
                              dsa_pointer &out_payload_dp);
 

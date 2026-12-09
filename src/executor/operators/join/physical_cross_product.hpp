@@ -16,13 +16,12 @@ struct OpDescriptor;
 
 class CrossProductGlobalSinkState final : public GlobalSinkState {
 public:
-	dsa_area              *dsa = nullptr;
-	const OpDescriptor          *desc = nullptr;
-	dsa_pointer            right_layout_dp = InvalidDsaPointer;
-	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
-	const TupleDataLayout *right_layout = nullptr;
+	dsa_area                  *dsa = nullptr;
+	dsa_pointer                right_layout_dp = InvalidDsaPointer;
+	dsa_pointer                shared_payload_dp = InvalidDsaPointer;
+	const TupleDataLayout     *right_layout = nullptr;
 	CrossProductSharedPayload *payload = nullptr;
-	TupleDataCollection   *build_rows = nullptr;
+	TupleDataCollection       *build_rows = nullptr;
 };
 
 class CrossProductLocalSinkState final : public LocalSinkState {
@@ -36,21 +35,19 @@ public:
 
 class PhysicalCrossProduct final : public PhysicalOperator {
 public:
-	PhysicalCrossProduct(dsa_pointer output_schema_dp,
+	PhysicalCrossProduct(const TupleDataLayout *right_payload_layout,
 	                     dsa_pointer right_payload_layout_dp,
-	                     dsa_pointer output_columns_dp,
+	                     const HashJoinOutputColumnDesc *output_columns,
 	                     uint16_t output_column_count,
 	                     dsa_pointer shared_payload_dp,
-	                     uint32_t max_rows = 1024,
-	                     const OpDescriptor *desc = nullptr)
+	                     uint32_t max_rows = 1024)
 		: PhysicalOperator(PhysicalOperatorType::CROSS_PRODUCT)
-		, output_schema_dp_(output_schema_dp)
+		, right_payload_layout_(right_payload_layout)
 		, right_payload_layout_dp_(right_payload_layout_dp)
-		, output_columns_dp_(output_columns_dp)
+		, output_columns_(output_columns)
 		, output_column_count_(output_column_count)
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return false; }
@@ -72,22 +69,20 @@ public:
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
 
-	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
-	dsa_pointer right_payload_layout_dp() const { return right_payload_layout_dp_; }
-	dsa_pointer output_columns_dp() const { return output_columns_dp_; }
-	uint16_t output_column_count() const { return output_column_count_; }
-	dsa_pointer shared_payload_dp() const;
-	uint32_t max_rows() const { return max_rows_; }
-	const OpDescriptor *desc() const { return desc_; }
+	const TupleDataLayout          *right_payload_layout() const { return right_payload_layout_; }
+	dsa_pointer                     right_payload_layout_dp() const { return right_payload_layout_dp_; }
+	const HashJoinOutputColumnDesc *output_columns() const { return output_columns_; }
+	uint16_t                        output_column_count() const { return output_column_count_; }
+	dsa_pointer                     shared_payload_dp() const;
+	uint32_t                        max_rows() const { return max_rows_; }
 
 private:
-	dsa_pointer  output_schema_dp_;
-	dsa_pointer  right_payload_layout_dp_;
-	dsa_pointer  output_columns_dp_;
-	uint16_t     output_column_count_;
-	dsa_pointer  shared_payload_dp_;
-	uint32_t     max_rows_;
-	const OpDescriptor *desc_;
+	const TupleDataLayout          *right_payload_layout_ = nullptr;
+	dsa_pointer                     right_payload_layout_dp_;
+	const HashJoinOutputColumnDesc *output_columns_ = nullptr;
+	uint16_t                        output_column_count_;
+	dsa_pointer                     shared_payload_dp_;
+	uint32_t                        max_rows_;
 };
 
 }  /* namespace pipeline */

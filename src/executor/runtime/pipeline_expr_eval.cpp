@@ -113,13 +113,15 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 		buf_mcxt = AllocSetContextCreate(
 			parent_mcxt, "YAAP expr scratch buffers", ALLOCSET_DEFAULT_SIZES);
 	}
-	bank.Init(&PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr));
-	local_program.exprs = program.exprs;
-	local_program.steps = program.steps;
-	local_program.extra_args = program.extra_args;
-	local_program.const_bytes = program.const_bytes;
-	local_program.func_bindings = program.func_bindings;
-	local_program.host_func_blob = program.host_func_blob;
+	if (program.has_external_view)
+		local_program.BindExternalView(program.external_view, program.max_scratch_slots);
+	else
+		local_program.CopyOwnedFrom(program);
+	const uint16_t needed_scratch = local_program.max_scratch_slots > 0
+		? local_program.max_scratch_slots
+		: local_program.ComputeMaxScratchSlots();
+	local_program.max_scratch_slots = needed_scratch;
+	bank.Init(&PgChunkAllocatorOps(), buf_mcxt, /*own_buffers=*/(buf_mcxt == nullptr), needed_scratch);
 
 	bool ok = true;
 	CoreErrorCode err_code = CoreErrorCode::INTERNAL;
@@ -174,10 +176,12 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 	try
 	{
 		const auto &prog = scratch.local_program;
-		for (const auto &expr : prog.exprs)
+		const auto exprs = prog.ExprsView();
+		const auto steps = prog.StepsView();
+		for (const auto &expr : exprs)
 		{
 			if (static_cast<size_t>(expr.first_step_idx) + static_cast<size_t>(expr.n_steps) >
-				prog.steps.size())
+				steps.size())
 			{
 				throw CoreEvalError(CoreErrorCode::INTERNAL,
 									"projection step range exceeds program step tape");

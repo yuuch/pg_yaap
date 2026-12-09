@@ -19,13 +19,9 @@ struct OpDescriptor;
 
 class PhysicalDummyScan final : public PhysicalOperator {
 public:
-	PhysicalDummyScan(dsa_pointer output_schema_dp,
-					  dsa_pointer shared_payload_dp = InvalidDsaPointer,
-					  const OpDescriptor *desc = nullptr)
+	explicit PhysicalDummyScan(dsa_pointer shared_payload_dp = InvalidDsaPointer)
 		: PhysicalOperator(PhysicalOperatorType::DUMMY_SCAN)
-		, output_schema_dp_(output_schema_dp)
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -36,28 +32,21 @@ public:
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
-	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	dsa_pointer              output_schema_dp_;
-	dsa_pointer              shared_payload_dp_;
-	const OpDescriptor            *desc_ = nullptr;
-
+	dsa_pointer shared_payload_dp_;
 };
 
 class PhysicalValuesScan final : public PhysicalOperator {
 public:
-	PhysicalValuesScan(dsa_pointer output_schema_dp,
+	PhysicalValuesScan(const SchemaDescriptor *output_schema,
 					   PgVector<yaap::core::ExprProgram> row_programs,
-					   dsa_pointer shared_payload_dp = InvalidDsaPointer,
-					   const OpDescriptor *desc = nullptr)
+					   dsa_pointer shared_payload_dp = InvalidDsaPointer)
 		: PhysicalOperator(PhysicalOperatorType::VALUES_SCAN)
-		, output_schema_dp_(output_schema_dp)
+		, output_schema_(output_schema)
 		, row_programs_(std::move(row_programs))
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -68,16 +57,14 @@ public:
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
-	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
+	const SchemaDescriptor *output_schema() const { return output_schema_; }
 	const PgVector<yaap::core::ExprProgram> &row_programs() const { return row_programs_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	dsa_pointer                       output_schema_dp_;
+	const SchemaDescriptor           *output_schema_ = nullptr;
 	PgVector<yaap::core::ExprProgram> row_programs_;
 	dsa_pointer                       shared_payload_dp_;
-	const OpDescriptor               *desc_ = nullptr;
 };
 
 }  /* namespace pipeline */

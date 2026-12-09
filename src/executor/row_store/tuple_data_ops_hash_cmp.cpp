@@ -185,14 +185,14 @@ LayoutHasFloatColumns(const TupleDataLayout *layout)
 	return false;
 }
 
-static inline uint16_t
+static inline uint32_t
 LayoutGroupRegionWidth(const TupleDataLayout *layout)
 {
-	uint16_t width = 0;
+	uint32_t width = 0;
 	for (uint16_t i = 0; i < layout->column_count; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		width = std::max<uint16_t>(width, col.offset + col.width);
+		width = std::max<uint32_t>(width, col.offset + col.width);
 	}
 	return width;
 }
@@ -209,7 +209,7 @@ HashGroup(const TupleDataLayout *layout,
 	Assert(row_idx < chunk.count);
 
 	if (layout->column_count == 1 &&
-		!(layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(layout->columns[0].src_col_idx), row_idx)))
+		!(layout->validity_width > 0 && chunk.is_null(layout->columns[0].src_col_idx, row_idx)))
 	{
 		const TdcColumnDesc &col = layout->columns[0];
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
@@ -240,7 +240,7 @@ HashGroup(const TupleDataLayout *layout,
 		Assert(col.src_col_idx < kDataChunkMaxSlots);
 
 		uint64_t value = 0;
-		if (layout->validity_width > 0 && chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx))
+		if (layout->validity_width > 0 && chunk.is_null(col.src_col_idx, row_idx))
 		{
 			value = UINT64CONST(0x9e3779b97f4a7c15);
 		}
@@ -514,7 +514,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	if (ncols == 1)
 	{
 		const TdcColumnDesc &col0 = layout->columns[0];
-		const uint8_t s0 = static_cast<uint8_t>(col0.src_col_idx);
+		const uint16_t s0 = col0.src_col_idx;
 		const ColumnVectorView v0 = chunk.vector_view(s0, TdcKindToPhysicalType(col0.kind));
 		const bool has_nulls = check_nulls && v0.validity != nullptr && v0.validity->has_any_null(chunk.count);
 		if (v0.encoding == VecEncodingKind::FLAT && v0.flat_data != nullptr && !has_nulls)
@@ -574,8 +574,8 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	{
 		const TdcColumnDesc &c0 = layout->columns[0];
 		const TdcColumnDesc &c1 = layout->columns[1];
-		const uint8_t s0 = static_cast<uint8_t>(c0.src_col_idx);
-		const uint8_t s1 = static_cast<uint8_t>(c1.src_col_idx);
+		const uint16_t s0 = c0.src_col_idx;
+		const uint16_t s1 = c1.src_col_idx;
 		const ColumnVectorView v0 = chunk.vector_view(s0, TdcKindToPhysicalType(c0.kind));
 		const ColumnVectorView v1 = chunk.vector_view(s1, TdcKindToPhysicalType(c1.kind));
 		const bool n0 = check_nulls && v0.validity != nullptr && v0.validity->has_any_null(chunk.count);
@@ -667,7 +667,7 @@ HashGroupBatchLogical(const TupleDataLayout *layout,
 	for (uint16_t i = 0; i < ncols; ++i)
 	{
 		const TdcColumnDesc &col = layout->columns[i];
-		const uint8_t slot = static_cast<uint8_t>(col.src_col_idx);
+		const uint16_t slot = col.src_col_idx;
 		Assert(slot < kDataChunkMaxSlots);
 
 		const ColumnVectorView view = chunk.vector_view(slot, TdcKindToPhysicalType(col.kind));
@@ -1282,7 +1282,7 @@ MatchGroup(const TupleDataLayout *layout,
 		if (layout->validity_width > 0)
 		{
 			const bool row_null = TupleDataLayoutColumnIsNull(layout, row_ptr, i);
-			const bool chunk_null = chunk.is_null(static_cast<uint8_t>(col.src_col_idx), row_idx);
+			const bool chunk_null = chunk.is_null(col.src_col_idx, row_idx);
 			if (row_null != chunk_null)
 				return false;
 			if (row_null)
@@ -1470,7 +1470,7 @@ MatchGroupLayouts(const TupleDataLayout *row_layout,
 		if (row_layout->validity_width > 0)
 		{
 			const bool row_null = TupleDataLayoutColumnIsNull(row_layout, row_ptr, i);
-			const bool chunk_null = chunk.is_null(static_cast<uint8_t>(chunk_col.src_col_idx), row_idx);
+			const bool chunk_null = chunk.is_null(chunk_col.src_col_idx, row_idx);
 			if (row_null != chunk_null)
 				return false;
 			if (row_null)
@@ -1578,8 +1578,8 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 
 	if (layout->column_count == 1 &&
-		!chunk.has_any_dictionary_on_slot(static_cast<uint8_t>(layout->columns[0].src_col_idx)) &&
-		!chunk.is_constant(static_cast<uint8_t>(layout->columns[0].src_col_idx)))
+		!chunk.has_any_dictionary_on_slot(layout->columns[0].src_col_idx) &&
+		!chunk.is_constant(layout->columns[0].src_col_idx))
 	{
 		const TdcColumnDesc &col = layout->columns[0];
 		const auto *vm = layout->validity_width > 0
@@ -1589,10 +1589,10 @@ MatchGroupBatch(const TupleDataLayout *layout,
 		if (col.kind == TdcColumnKind::INT32)
 		{
 			const int32_t *__restrict cvals = chunk.try_int32_col(col.src_col_idx);
-			const uint16_t off = col.offset;
+			const uint32_t off = col.offset;
 			if (!has_nulls)
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				const bool check_row_null = (layout->validity_width > 0);
 				for (uint16_t i = 0; i < count; ++i)
 				{
@@ -1609,7 +1609,7 @@ MatchGroupBatch(const TupleDataLayout *layout,
 			}
 			else
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				for (uint16_t i = 0; i < count; ++i)
 				{
 					const uint8_t *rp = row_ptrs[i];
@@ -1641,10 +1641,10 @@ MatchGroupBatch(const TupleDataLayout *layout,
 		if (col.kind == TdcColumnKind::INT64)
 		{
 			const int64_t *__restrict cvals = chunk.try_int64_col(col.src_col_idx);
-			const uint16_t off = col.offset;
+			const uint32_t off = col.offset;
 			if (!has_nulls)
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				const bool check_row_null = (layout->validity_width > 0);
 				for (uint16_t i = 0; i < count; ++i)
 				{
@@ -1661,7 +1661,7 @@ MatchGroupBatch(const TupleDataLayout *layout,
 			}
 			else
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				for (uint16_t i = 0; i < count; ++i)
 				{
 					const uint8_t *rp = row_ptrs[i];
@@ -1694,7 +1694,7 @@ MatchGroupBatch(const TupleDataLayout *layout,
 	if (layout->validity_width == 0 && !LayoutHasStringColumns(layout) && layout->column_count == 1)
 	{
 		const TdcColumnDesc &col = layout->columns[0];
-		const uint16_t off = col.offset;
+		const uint32_t off = col.offset;
 		if (!chunk.is_constant(col.src_col_idx) && !chunk.has_dictionary(col.src_col_idx))
 		{
 			if (col.kind == TdcColumnKind::INT32)
@@ -1754,8 +1754,8 @@ MatchGroupBatch(const TupleDataLayout *layout,
 			? chunk.try_int32_col(col1.src_col_idx) : nullptr;
 		if (col0_data != nullptr && col1_data != nullptr)
 		{
-			const uint16_t off0 = col0.offset;
-			const uint16_t off1 = col1.offset;
+			const uint32_t off0 = col0.offset;
+			const uint32_t off1 = col1.offset;
 			for (uint16_t i = 0; i < count; ++i)
 			{
 				if (row_ptrs[i] == nullptr)
@@ -1794,7 +1794,7 @@ MatchGroupRow(const TupleDataLayout *layout,
 		{
 			if (layout->validity_width > 0)
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				const bool null_a = (row_a[val_off] & 1u) != 0;
 				const bool null_b = (row_b[val_off] & 1u) != 0;
 				if (null_a != null_b)
@@ -1811,7 +1811,7 @@ MatchGroupRow(const TupleDataLayout *layout,
 		{
 			if (layout->validity_width > 0)
 			{
-				const uint16_t val_off = TupleDataLayoutValidityOffset(layout);
+				const uint32_t val_off = TupleDataLayoutValidityOffset(layout);
 				const bool null_a = (row_a[val_off] & 1u) != 0;
 				const bool null_b = (row_b[val_off] & 1u) != 0;
 				if (null_a != null_b)

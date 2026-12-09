@@ -44,13 +44,7 @@ ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
 	return static_cast<CrossProductSharedPayload *>(dsa_get_address(dsa, payload_dp));
 }
 
-static const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
-{
-	if (!DsaPointerIsValid(layout_dp))
-		return nullptr;
-	return static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp));
-}
+
 
 static TupleDataCollection *
 ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
@@ -180,18 +174,6 @@ FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
 	}
 }
 
-static bool
-LayoutHasStringRef(const TupleDataLayout *layout)
-{
-	if (layout == nullptr)
-		return false;
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		if (layout->columns[col_idx].kind == TdcColumnKind::STRING_REF)
-			return true;
-	}
-	return false;
-}
 
 static void
 CopyBuildRow(const TupleDataLayout *layout,
@@ -265,7 +247,7 @@ GrowTdcCopyRows(ExecCtx &ctx,
 	const uint32_t new_capacity = std::max<uint32_t>(
 		minimum_row_capacity,
 		old_capacity < (1u << 30) ? old_capacity * 2u : old_capacity);
-	const uint32_t heap_capacity = LayoutHasStringRef(layout)
+	const uint32_t heap_capacity = TdcLayoutHasAnyString(layout)
 		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, 0)
 		: 0;
 	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
@@ -323,13 +305,13 @@ PhysicalCrossProduct::MaxThreads(ExecCtx &ctx) const
 dsa_pointer
 PhysicalCrossProduct::shared_payload_dp() const
 {
-	return desc_ != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
+	return shared_channel() != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
 }
 
 void
 PhysicalCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	const TupleDataLayout *right_layout = ResolveLayout(ctx.dsa, right_payload_layout_dp_);
+	const TupleDataLayout *right_layout = right_payload_layout_;
 	if (right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
 
@@ -374,12 +356,11 @@ PhysicalCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<CrossProductGlobalSinkState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
 	state->right_layout_dp = right_payload_layout_dp_;
 	state->shared_payload_dp = shared_payload_dp();
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-	state->right_layout = ResolveLayout(ctx.dsa, state->right_layout_dp);
+	state->right_layout = right_payload_layout_;
 	if (state->right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
 
@@ -735,12 +716,10 @@ PhysicalCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &ou
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	if (!payload->segment_backed && build_rows == nullptr)
 		elog(ERROR, "pg_yaap: cross product probe missing finalized build rows");
-	const TupleDataLayout *build_row_layout = ResolveLayout(ctx.dsa, right_payload_layout_dp_);
+	const TupleDataLayout *build_row_layout = right_payload_layout_;
 	if (build_row_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product probe missing build payload layout");
-	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
-		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-		: nullptr;
+	const HashJoinOutputColumnDesc *output_columns = output_columns_;
 	const uint16_t output_column_count = output_column_count_;
 	if (output_columns == nullptr || output_column_count == 0)
 		elog(ERROR, "pg_yaap: cross product probe missing output column mapping");

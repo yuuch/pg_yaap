@@ -1699,10 +1699,11 @@ struct InConstSetView {
 
 	bool Init(const SerializedExprStep &step, const ExprProgram &program)
 	{
+		const auto cb = program.ConstBytesView();
 		if (step.const_len < sizeof(InConstSetHeader) ||
-			static_cast<size_t>(step.const_offset) + step.const_len > program.const_bytes.size())
+			static_cast<size_t>(step.const_offset) + step.const_len > cb.size())
 			return false;
-		const char *base = program.const_bytes.data() + step.const_offset;
+		const char *base = cb.data() + step.const_offset;
 		std::memcpy(&hdr, base, sizeof(hdr));
 		if (hdr.table_cap == 0)
 		{

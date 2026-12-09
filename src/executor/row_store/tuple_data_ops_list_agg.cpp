@@ -63,7 +63,7 @@ SerializedSlotByteSize(TdcColumnKind kind,
 		case TdcColumnKind::FLOAT32:    return 4;
 		case TdcColumnKind::FLOAT64:    return 8;
 		case TdcColumnKind::STRING_REF:
-			return 4u + chunk.get_string_ref(static_cast<uint8_t>(slot), row_idx).len;
+			return 4u + chunk.get_string_ref(slot, row_idx).len;
 	}
 	return 0;
 }
@@ -78,7 +78,7 @@ AppendSerializedSlot(uint8_t *&dst,
 {
 	if (is_null)
 		return;
-	const uint8_t s = static_cast<uint8_t>(slot);
+	const uint16_t s = slot;
 	switch (kind)
 	{
 		case TdcColumnKind::UINT8:
@@ -475,7 +475,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		agg.direct_col_idx != UINT16_MAX &&
 		st.direct_seen == 0)
 	{
-		const uint8_t dslot = static_cast<uint8_t>(agg.direct_col_idx);
+		const uint16_t dslot = agg.direct_col_idx;
 		if (chunk.is_null(dslot, row_idx))
 		{
 			st.direct_seen = 2;
@@ -499,10 +499,11 @@ UpdateAggListState(const TupleDataLayout *layout,
 	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
 							agg.src_col2_idx != UINT16_MAX);
 	const bool delim_null = has_delim ? chunk.is_null(agg.src_col2_idx, row_idx) : true;
+	const TdcAggOrderKeyDesc *order_keys = layout->agg_order_keys();
 	const bool ordered_set_self_key =
 		((agg.agg_flags & kTdcAggFlagOrderedSet) != 0 &&
 		 agg.order_key_count == 1 &&
-		 layout->agg_order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
+		 order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
 	const uint16_t n_stored_keys = ordered_set_self_key ? 0 : agg.order_key_count;
 
 	uint32_t need = 2u + static_cast<uint32_t>(n_stored_keys);
@@ -511,7 +512,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		need += SerializedSlotByteSize(TdcColumnKind::STRING_REF, chunk, agg.src_col2_idx, row_idx, false);
 	for (uint16_t k = 0; k < n_stored_keys; ++k)
 	{
-		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
 		const bool ok_null = chunk.is_null(ok.src_col_idx, row_idx);
 		need += SerializedSlotByteSize(ok.col_kind, chunk, ok.src_col_idx, row_idx, ok_null);
 	}
@@ -562,7 +563,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 	*dst++ = (has_delim && delim_null) ? 1 : 0;
 	for (uint16_t k = 0; k < n_stored_keys; ++k)
 	{
-		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
 		*dst++ = chunk.is_null(ok.src_col_idx, row_idx) ? 1 : 0;
 	}
 	AppendSerializedSlot(dst, val_kind, chunk, agg.src_col_idx, row_idx, val_null);
@@ -570,7 +571,7 @@ UpdateAggListState(const TupleDataLayout *layout,
 		AppendSerializedSlot(dst, TdcColumnKind::STRING_REF, chunk, agg.src_col2_idx, row_idx, false);
 	for (uint16_t k = 0; k < n_stored_keys; ++k)
 	{
-		const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+		const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
 		AppendSerializedSlot(dst, ok.col_kind, chunk, ok.src_col_idx, row_idx,
 			chunk.is_null(ok.src_col_idx, row_idx));
 	}
@@ -630,7 +631,8 @@ GatherAggListState(const TupleDataLayout *layout,
                    PipelineChunk &chunk,
                    uint16_t out_col,
                    uint16_t row_idx,
-                   dsa_area *dsa)
+                   dsa_area *dsa,
+                   const yaap::core::RuntimeParamTableView *runtime_params)
 {
 	AggListState st{};
 	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
@@ -644,6 +646,15 @@ GatherAggListState(const TupleDataLayout *layout,
 		{
 			p_is_null = (agg.agg_flags & kTdcAggFlagDirectIsNull) != 0;
 			p = agg.const_direct_f64;
+		}
+		else if (agg.direct_param_slot != UINT16_MAX &&
+		         runtime_params != nullptr &&
+		         runtime_params->entries != nullptr &&
+		         agg.direct_param_slot < runtime_params->count)
+		{
+			const auto &pent = runtime_params->entries[agg.direct_param_slot];
+			p_is_null = (pent.is_null != 0);
+			p = pent.val.f64;
 		}
 		else if (st.direct_seen == 1)
 		{
@@ -677,10 +688,11 @@ GatherAggListState(const TupleDataLayout *layout,
 	const TdcColumnKind val_kind = PhysicalTypeToTdcKind(agg.input_phys);
 	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
 							agg.src_col2_idx != UINT16_MAX);
+	const TdcAggOrderKeyDesc *order_keys = layout->agg_order_keys();
 	const bool ordered_set_self_key =
 		((agg.agg_flags & kTdcAggFlagOrderedSet) != 0 &&
 		 agg.order_key_count == 1 &&
-		 layout->agg_order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
+		 order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
 	const uint16_t n_stored_keys = ordered_set_self_key ? 0 : agg.order_key_count;
 
 	std::vector<ListUnpackedEntry> entries;
@@ -711,7 +723,7 @@ GatherAggListState(const TupleDataLayout *layout,
 			ent.key_offset = static_cast<uint32_t>(stored_keys.size());
 			for (uint16_t k = 0; k < n_stored_keys; ++k)
 			{
-				const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+				const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
 				stored_keys.push_back(ReadSerializedSlot(cursor, ok.col_kind, key_nulls[k] != 0));
 			}
 			entries.push_back(ent);
@@ -725,12 +737,12 @@ GatherAggListState(const TupleDataLayout *layout,
 			[&](const ListUnpackedEntry &lhs, const ListUnpackedEntry &rhs) -> bool {
 				if (ordered_set_self_key)
 				{
-					const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset];
+					const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset];
 					return CompareSerializedOrderVal(lhs.val, rhs.val, ok) < 0;
 				}
 				for (uint16_t k = 0; k < agg.order_key_count; ++k)
 				{
-					const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset + k];
+					const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
 					const int c = CompareSerializedOrderVal(
 						stored_keys[lhs.key_offset + k],
 						stored_keys[rhs.key_offset + k],
@@ -855,7 +867,7 @@ GatherAggListState(const TupleDataLayout *layout,
 		}
 		case TdcListAggSubkind::MODE:
 		{
-			const TdcAggOrderKeyDesc &ok = layout->agg_order_keys[agg.order_key_offset];
+			const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset];
 			size_t best_start = 0;
 			size_t best_len = 0;
 			size_t cur_start = 0;
@@ -895,9 +907,10 @@ FreeAggListBlocksForTdc(dsa_area *dsa,
 	for (uint32_t r = 0; r < n_rows; ++r)
 	{
 		uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, r);
+		const TdcAggregateDesc *aggs = layout->aggregates();
 		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 		{
-			const TdcAggregateDesc &agg = layout->aggregates[a];
+			const TdcAggregateDesc &agg = aggs[a];
 			if (agg.kind != TdcAggKind::LIST_AGG)
 				continue;
 			AggListState st{};

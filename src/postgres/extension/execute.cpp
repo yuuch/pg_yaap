@@ -59,6 +59,15 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		state->plan_physical_compile_ns = 0;
 		state->exec_runtime_bind_ns = 0;
 
+		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
+			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
+		if (optimizer_bundle == nullptr)
+		{
+			MemoryContextSwitchTo(old_context);
+			ereport(ERROR,
+					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
+		}
+
 		{
 			const char *dsm_err = nullptr;
 			if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
@@ -71,9 +80,6 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		}
 
 		yaap::core::FrozenCompiledPlan compiled_plan;
-		pg_yaap::OptimizerPlanBundle *optimizer_bundle =
-			pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt);
-		if (optimizer_bundle != nullptr)
 		{
 			state->requires_leader_only = optimizer_bundle->requires_leader_only;
 			state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;

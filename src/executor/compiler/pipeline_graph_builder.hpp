@@ -242,8 +242,7 @@ public:
 		{
 			const DraftPipeline &dp = pipelines_[draft_id];
 			if (!dp.has_source || !dp.has_sink)
-				elog(ERROR, "pg_yaap: PipelineGraphBuilder draft pipeline %u missing source or sink",
-				     draft_id);
+				return yaap::core::FrozenCompiledPlan{};
 			total_stages += static_cast<uint32_t>(2u + dp.ops.size());
 		}
 

@@ -21,29 +21,23 @@ struct OpDescriptor;
 
 class HashAggGlobalSinkState final : public GlobalSinkState {
 public:
-	/*
-	 * Single-instance HashAggregate contract: one operator is both sink and
-	 * source, with a COMBINE event between Finalize and GetData. The shared
-	 * payload is a DSA wrapper with partition-local AHT/TDC pairs.
-	 */
-	dsa_area            *dsa = nullptr;
-	const OpDescriptor        *desc = nullptr;
-	dsa_pointer          layout_dp = InvalidDsaPointer;
+	dsa_area              *dsa = nullptr;
+	dsa_pointer            layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;
-	dsa_pointer          shared_payload_dp = InvalidDsaPointer;
-	HashAggSharedPayload *payload = nullptr;
-	HashAggPartition    *partitions = nullptr;
-	HashAggPartition    *distinct_partitions = nullptr;
+	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
+	HashAggSharedPayload  *payload = nullptr;
+	HashAggPartition      *partitions = nullptr;
+	HashAggPartition      *distinct_partitions = nullptr;
 	const TupleDataLayout *distinct_layout = nullptr;
-	dsa_pointer          distinct_layout_dp = InvalidDsaPointer;
+	dsa_pointer            distinct_layout_dp = InvalidDsaPointer;
 	uint16_t                   distinct_agg_count = 0;
 	PgVector<uint16_t>         distinct_agg_indices;
 	PgVector<HashAggPartition *> distinct_partitions_list;
 	PgVector<const TupleDataLayout *> distinct_layouts;
 	PgVector<dsa_pointer>      distinct_layout_dps;
-	uint32_t             partition_count = 0;
-	uint32_t             max_groups = 256;
-	bool                 finalized = false;
+	uint32_t               partition_count = 0;
+	uint32_t               max_groups = 256;
+	bool                   finalized = false;
 };
 
 class HashAggGlobalSourceState final : public GlobalSourceState {
@@ -70,9 +64,6 @@ public:
 	uint32_t             partition_shift = 64;
 	uint32_t             max_groups = 256;
 	uint32_t             initial_partition_rows = 0;
-	bool                 use_perfect_hash = false;
-	uint32_t             perfect_capacity = 0;
-	PgVector<uint32_t>   perfect_row_indices;
 	bool                 has_distinct_count = false;
 	bool                 saw_distinct_input = false;
 	bool                 seen_empty_distinct_str = false;
@@ -84,6 +75,15 @@ public:
 	dsa_pointer          distinct_partitions_dp = InvalidDsaPointer;
 	HashAggPartition    *distinct_partitions = nullptr;
 	uint64_t             spill_seq = 0;
+	uint64_t             local_probe_count = 0;
+	uint64_t             local_insert_count = 0;
+	bool                 local_aht_checked = false;
+	bool                 local_aht_bypassed = false;
+	dsa_pointer          bypass_slab_dp = InvalidDsaPointer;
+	uint8_t             *bypass_slab_base = nullptr;
+	uint32_t             bypass_slab_offset = 0;
+	uint32_t             bypass_slab_capacity = 0;
+	uint64_t             bypass_slab_bytes = 0;
 
 };
 
@@ -113,27 +113,15 @@ public:
 
 class PhysicalHashAggregate : public PhysicalOperator {
 public:
-	/*
-	 * Step 6 contract delta: HashAggregate no longer splits PARTIAL/FINAL into
-	 * two operator instances. One PhysicalHashAggregate owns the sink, COMBINE,
-	 * Finalize, and source phases, so descriptor reconstruction only needs the
-	 * serialized layout + aggregate metadata + shared payload pointer.
-	 */
-	PhysicalHashAggregate(dsa_pointer layout_dp,
-	                      PgVector<uint16_t> group_keys,
-	                      PgVector<AggFuncDesc> agg_funcs,
+	PhysicalHashAggregate(const TupleDataLayout *layout,
+	                      dsa_pointer layout_dp,
 	                      dsa_pointer shared_payload_dp,
-	                      uint32_t max_groups = 256,
-	                      uint32_t perfect_hash_capacity = 0,
-	                      const OpDescriptor *desc = nullptr)
+	                      uint32_t max_groups = 256)
 		: PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE)
+		, layout_(layout)
 		, layout_dp_(layout_dp)
-		, group_keys_(std::move(group_keys))
-		, agg_funcs_(std::move(agg_funcs))
 		, shared_payload_dp_(shared_payload_dp)
 		, max_groups_(max_groups)
-		, perfect_hash_capacity_(perfect_hash_capacity)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -160,30 +148,19 @@ public:
 	void                               ReleaseAfterConsumerRun(ExecCtx &ctx) override;
 	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
+	const TupleDataLayout             *layout() const { return layout_; }
 	dsa_pointer                        layout_dp() const { return layout_dp_; }
-	const PgVector<uint16_t>          &group_keys() const { return group_keys_; }
-	const PgVector<AggFuncDesc>       &agg_funcs() const { return agg_funcs_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_groups() const { return max_groups_; }
-	uint32_t                           perfect_hash_capacity() const { return perfect_hash_capacity_; }
-	const OpDescriptor                      *desc() const { return desc_; }
-
-protected:
-	dsa_pointer LayoutDpFromDescriptor() const;
-	dsa_pointer SharedPayloadDpFromDescriptor() const;
-	uint32_t MaxGroupsFromDescriptor() const;
-	uint32_t PerfectHashCapacityFromDescriptor() const;
 
 private:
+	dsa_pointer ResolveSharedPayloadDp() const;
 	void ReleaseHashAggSharedResources(ExecCtx &ctx);
 
-	dsa_pointer              layout_dp_;
-	PgVector<uint16_t>       group_keys_;
-	PgVector<AggFuncDesc>    agg_funcs_;
-	dsa_pointer              shared_payload_dp_;
-	uint32_t                 max_groups_;
-	uint32_t                 perfect_hash_capacity_;
-	const OpDescriptor            *desc_;
+	const TupleDataLayout *layout_ = nullptr;
+	dsa_pointer            layout_dp_;
+	dsa_pointer            shared_payload_dp_;
+	uint32_t               max_groups_;
 };
 
 }  /* namespace pipeline */

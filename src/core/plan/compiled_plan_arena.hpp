@@ -124,6 +124,8 @@ struct FlatExprProgramDesc {
 	RelSlice<char>                      const_bytes;
 	RelSlice<SerializedFunctionBinding> func_bindings;
 	RelSlice<uint8_t>                   host_func_blob;
+	uint16_t                            max_scratch_slots = 0;
+	uint16_t                            _pad0 = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<FlatExprProgramDesc>);
@@ -388,13 +390,51 @@ public:
 
 	FlatExprProgramDesc PackExprProgram(const ExprProgram &program) {
 		FlatExprProgramDesc out{};
-		out.exprs = AppendVector(program.exprs);
-		out.steps = AppendVector(program.steps);
-		out.extra_args = AppendVector(program.extra_args);
-		out.const_bytes = AppendVector(program.const_bytes);
-		out.func_bindings = AppendVector(program.func_bindings);
-		out.host_func_blob = AppendVector(program.host_func_blob);
+		const auto ev = program.ExprsView();
+		const auto sv = program.StepsView();
+		const auto av = program.ExtraArgsView();
+		const auto cv = program.ConstBytesView();
+		const auto fv = program.FuncBindingsView();
+		const auto hv = program.HostFuncBlobView();
+		out.exprs = AppendSlice(ev.data(), ev.size());
+		out.steps = AppendSlice(sv.data(), sv.size());
+		out.extra_args = AppendSlice(av.data(), av.size());
+		out.const_bytes = AppendSlice(cv.data(), cv.size());
+		out.func_bindings = AppendSlice(fv.data(), fv.size());
+		out.host_func_blob = AppendSlice(hv.data(), hv.size());
+		out.max_scratch_slots = program.max_scratch_slots > 0
+			? program.max_scratch_slots
+			: program.ComputeMaxScratchSlots();
 		return out;
+	}
+
+	static ExprProgramView ResolveExprProgramView(const void *image_base,
+	                                              uint32_t total_bytes,
+	                                              const FlatExprProgramDesc &desc) noexcept {
+		ExprProgramView view{};
+		auto bind = [&](auto slice, auto &span) noexcept {
+			if (!slice.empty()) {
+				span.ptr = slice.Resolve(image_base, total_bytes);
+				span.count = span.ptr != nullptr ? slice.count : 0u;
+			}
+		};
+		bind(desc.exprs, view.exprs);
+		bind(desc.steps, view.steps);
+		bind(desc.extra_args, view.extra_args);
+		bind(desc.const_bytes, view.const_bytes);
+		bind(desc.func_bindings, view.func_bindings);
+		bind(desc.host_func_blob, view.host_func_blob);
+		return view;
+	}
+
+	static ExprProgram BindExprProgramView(const void *image_base,
+	                                       uint32_t total_bytes,
+	                                       const FlatExprProgramDesc &desc) noexcept {
+		ExprProgram prog;
+		prog.BindExternalView(
+			ResolveExprProgramView(image_base, total_bytes, desc),
+			desc.max_scratch_slots);
+		return prog;
 	}
 
 	static ExprProgram UnpackExprProgram(const void *image_base,
@@ -413,6 +453,9 @@ public:
 		load(desc.const_bytes, prog.const_bytes);
 		load(desc.func_bindings, prog.func_bindings);
 		load(desc.host_func_blob, prog.host_func_blob);
+		prog.max_scratch_slots = desc.max_scratch_slots > 0
+			? desc.max_scratch_slots
+			: prog.ComputeMaxScratchSlots();
 		return prog;
 	}
 

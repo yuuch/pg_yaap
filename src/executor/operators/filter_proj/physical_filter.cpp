@@ -29,7 +29,7 @@ PhysicalFilter::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState
 		chunk.reset_lightweight();
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
-	if (program_.exprs.empty())
+	if (program_.Empty())
 		return OperatorResultType::HAVE_MORE_OUTPUT;
 
 	uint16_t selected_rows[PIPELINE_DEFAULT_CHUNK_SIZE];

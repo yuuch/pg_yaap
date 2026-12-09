@@ -306,7 +306,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		return false;
 
 	out = ClassifiedOptimizerAgg{};
-	out.desc = AggFuncDesc{InvalidOid, InvalidOid, InvalidOid, 0, 0};
+	out.input_col_idx = 0;
 	out.numeric_scale = 0;
 	out.input_numeric_scale = 0;
 	out.out_type = agg->return_type;
@@ -410,13 +410,25 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		}
 		else
 		{
-			ExprCompileResult dcomp{};
-			ColumnSchema dcs{};
-			if (!compile_subexpr(agg->direct_args[0].get(), dcomp, dcs))
-				return false;
-			if (yaap::core::CanonicalBankType(dcomp.phys) != PhysicalType::FLOAT64)
-				return false;
-			out.direct_col_idx = dcomp.slot;
+			uint32_t param_slot = UINT32_MAX;
+			LogicalType param_type = LogicalType::Invalid();
+			if (runtime_param_binder != nullptr && *runtime_param_binder &&
+				(*runtime_param_binder)(*agg->direct_args[0], param_slot, param_type) &&
+				param_slot < UINT16_MAX &&
+				yaap::core::CanonicalBankType(param_type.physical_type) == PhysicalType::FLOAT64)
+			{
+				out.direct_param_slot = static_cast<uint16_t>(param_slot);
+			}
+			else
+			{
+				ExprCompileResult dcomp{};
+				ColumnSchema dcs{};
+				if (!compile_subexpr(agg->direct_args[0].get(), dcomp, dcs))
+					return false;
+				if (yaap::core::CanonicalBankType(dcomp.phys) != PhysicalType::FLOAT64)
+					return false;
+				out.direct_col_idx = dcomp.slot;
+			}
 		}
 	}
 
@@ -433,8 +445,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 
 	if (agg->is_distinct && agg->bound_agg.IsCount() && agg->distinct_keep_nulls)
 	{
-		if (agg->children.empty() ||
-			agg->children.size() > pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_DISTINCT_COLS)
+		if (agg->children.empty() || agg->children.size() > UINT16_MAX)
 			return false;
 		for (const auto &ch : agg->children)
 		{
@@ -452,7 +463,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		out.kind = TdcAggKind::COUNT_STAR;
 		out.agg_flags |= (pg_yaap::pipeline::kTdcAggFlagDistinct |
 						  pg_yaap::pipeline::kTdcAggFlagDistinctKeepNulls);
-		out.desc.input_col_idx = out.distinct_cols[0].src_col_idx;
+		out.input_col_idx = out.distinct_cols[0].src_col_idx;
 		out.out_type = LogicalType::Bigint();
 		out.output_phys = PhysicalType::INT64;
 		return true;
@@ -473,7 +484,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 		return false;
 	}
 
-	out.desc.input_col_idx = compiled.slot;
+	out.input_col_idx = compiled.slot;
 	out.input_phys = compiled.phys;
 	out.input_is_string = (yaap::core::CanonicalBankType(compiled.phys) == PhysicalType::STRING);
 	out.input_flags = ColumnSchemaToTdcFlags(cs0);
@@ -521,7 +532,7 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 
 	if (!agg->order_by.empty())
 	{
-		if (agg->order_by.size() > pg_yaap::pipeline::TUPLE_DATA_MAX_AGG_ORDER_KEYS)
+		if (agg->order_by.size() > UINT16_MAX)
 			return false;
 		for (size_t k = 0; k < agg->order_by.size(); ++k)
 		{
@@ -1044,17 +1055,15 @@ CollectJoinKeys(const Expression *expr,
 
 bool
 AttachOutputSink(CompiledStream &node,
-				 QueryDesc *queryDesc,
 				 LoweringContext &lctx)
 {
-	(void) queryDesc;
 	if (!node.valid() || lctx.builder == nullptr || node.schema.empty())
 		return false;
-	TupleDataLayout output_layout;
+	TupleDataLayoutSpec output_layout;
 	if (!BuildColumnOnlyLayout(node.schema, output_layout))
 		return false;
 	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(lctx.builder->arena(), node.schema);
-	const yaap::core::RelOffset output_layout_off = lctx.builder->arena().PackPod(output_layout);
+	const yaap::core::RelOffset output_layout_off = PackTupleDataLayout(lctx.builder->arena(), output_layout);
 	if (output_schema_off.empty() || output_layout_off.empty())
 		return false;
 

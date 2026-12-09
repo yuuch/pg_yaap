@@ -53,13 +53,9 @@ public:
 
 class PhysicalDelimScan final : public PhysicalOperator {
 public:
-	PhysicalDelimScan(dsa_pointer input_schema_dp,
-	                  dsa_pointer shared_payload_dp,
-	                  const OpDescriptor *desc = nullptr)
+	explicit PhysicalDelimScan(dsa_pointer shared_payload_dp)
 		: PhysicalOperator(PhysicalOperatorType::DELIM_SCAN)
-		, input_schema_dp_(input_schema_dp)
 		, shared_payload_dp_(shared_payload_dp)
-		, desc_(desc)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -70,15 +66,10 @@ public:
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
-	dsa_pointer input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	dsa_pointer                       input_schema_dp_;
-	dsa_pointer                       shared_payload_dp_;
-	const OpDescriptor                     *desc_ = nullptr;
-
+	dsa_pointer shared_payload_dp_;
 };
 
 }  /* namespace pipeline */
@@ -101,11 +92,17 @@ void FreeMaterializeChainNodesOnly(dsa_area *dsa, dsa_pointer payload_dp);
 void AppendMaterializeChainsCopy(dsa_area *dsa, dsa_pointer dst_payload_dp, dsa_pointer src_payload_dp);
 class PhysicalMaterialize final : public PhysicalOperator {
 public:
- PhysicalMaterialize(dsa_pointer layout, dsa_pointer payload,
+ PhysicalMaterialize(const TupleDataLayout *layout,
+                     dsa_pointer layout_dp,
+                     dsa_pointer payload,
                      dsa_pointer scan = InvalidDsaPointer,
-                     const OpDescriptor *desc = nullptr,
                      bool sink_only = false)
- : PhysicalOperator(PhysicalOperatorType::MATERIALIZE), layout_dp(layout), payload_dp(payload), scan_dp(scan), desc_(desc), sink_only_(sink_only) {}
+ : PhysicalOperator(PhysicalOperatorType::MATERIALIZE)
+ , layout(layout)
+ , layout_dp(layout_dp)
+ , payload_dp(payload)
+ , scan_dp(scan)
+ , sink_only_(sink_only) {}
  bool IsSource() const override { return !sink_only_; }
  bool IsSink() const override { return true; }
  bool ParallelSource() const override { return true; }
@@ -119,12 +116,11 @@ public:
  std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
  SourceResultType GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;
  void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+ const TupleDataLayout *layout = nullptr;
  dsa_pointer layout_dp, payload_dp, scan_dp;
- const OpDescriptor *desc() const { return desc_; }
  bool sink_only() const { return sink_only_; }
 
 private:
- const OpDescriptor *desc_ = nullptr;
  bool sink_only_ = false;
 };
 }

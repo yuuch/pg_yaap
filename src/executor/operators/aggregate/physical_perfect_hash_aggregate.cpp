@@ -48,9 +48,10 @@ CopyTdcRow(const TupleDataLayout *layout,
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
 
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
+		const TdcAggregateDesc &agg = aggs[agg_idx];
 		std::memcpy(dst_row + agg.offset, src_row + agg.offset, agg.width);
 	}
 	if (layout->validity_width > 0)
@@ -59,13 +60,7 @@ CopyTdcRow(const TupleDataLayout *layout,
 			layout->validity_width);
 }
 
-static const TupleDataLayout *
-ResolveLayout(dsa_area *dsa, dsa_pointer layout_dp)
-{
-	if (!DsaPointerIsValid(layout_dp))
-		return nullptr;
-	return static_cast<const TupleDataLayout *>(dsa_get_address(dsa, layout_dp));
-}
+
 
 static TupleDataCollection *
 ResolveTdc(dsa_area *dsa, dsa_pointer tdc_dp)
@@ -262,15 +257,16 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 		auto materialize_slot = [&](uint16_t slot) {
 			if (slot >= kDataChunkMaxSlots)
 				return;
-			const uint8_t s = static_cast<uint8_t>(slot);
+			const uint16_t s = slot;
 			if (in.has_any_dictionary_on_slot(s))
 				in.materialize_dictionary_slot(s, in.count);
 			if (in.is_constant(s))
 				in.materialize_constant_slot(s, in.count);
 		};
+		const TdcAggregateDesc *aggs = local.layout->aggregates();
 		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
 		{
-			const TdcAggregateDesc &agg = local.layout->aggregates[a];
+			const TdcAggregateDesc &agg = aggs[a];
 			if (agg.kind != TdcAggKind::COUNT_STAR)
 				materialize_slot(agg.src_col_idx);
 			materialize_slot(agg.src_col2_idx);
@@ -281,7 +277,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 	bool keys_flat = true;
 	for (uint16_t k = 0; k < local.layout->column_count; ++k)
 	{
-		const uint8_t ks = static_cast<uint8_t>(local.layout->columns[k].src_col_idx);
+		const uint16_t ks = local.layout->columns[k].src_col_idx;
 		if (in.has_any_dictionary_on_slot(ks) || in.is_constant(ks))
 		{
 			keys_flat = false;
@@ -658,20 +654,18 @@ PhysicalPerfectHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_task
 void
 PhysicalPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	const dsa_pointer layout_dp_val = DsaPointerIsValid(layout_dp()) ? layout_dp() : LayoutDpFromDescriptor();
-	const TupleDataLayout *layout = ResolveLayout(ctx.dsa, layout_dp_val);
-	if (layout == nullptr)
+	const dsa_pointer layout_dp_val = layout_dp();
+	const TupleDataLayout *layout = this->layout();
+	if (layout == nullptr || !DsaPointerIsValid(layout_dp_val))
 		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
 
-	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp()) ? shared_payload_dp() : SharedPayloadDpFromDescriptor();
-	if (!DsaPointerIsValid(payload_dp))
-		payload_dp = LoadSharedPayloadFromDescriptor(this);
+	dsa_pointer payload_dp = ResolveSharedPayloadDp();
 	if (DsaPointerIsValid(payload_dp))
 		return;
 
-	const uint32_t max_groups = MaxGroupsFromDescriptor();
+	const uint32_t max_groups = this->max_groups() > 0 ? this->max_groups() : 256;
 	const uint32_t local_state_slot_count = ExecutionWorkerCount(ctx);
-	const uint32_t perfect_capacity = PerfectHashCapacityFromDescriptor();
+	const uint32_t perfect_capacity = perfect_hash_capacity();
 	if (perfect_capacity == 0)
 		elog(ERROR, "pg_yaap: perfect hash aggregate missing perfect capacity");
 
@@ -737,18 +731,15 @@ PhysicalPerfectHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<PerfectHashAggGlobalSinkState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc();
-	state->layout_dp = DsaPointerIsValid(layout_dp()) ? layout_dp() : LayoutDpFromDescriptor();
-	state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
-	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp()) ? shared_payload_dp() : SharedPayloadDpFromDescriptor();
-	state->max_groups = MaxGroupsFromDescriptor();
+	state->layout_dp = layout_dp();
+	state->layout = layout();
+	state->shared_payload_dp = ResolveSharedPayloadDp();
+	state->max_groups = max_groups() > 0 ? max_groups() : 256;
 	state->local_state_slot_count = ExecutionWorkerCount(ctx);
 
-	if (state->layout == nullptr)
+	if (state->layout == nullptr || !DsaPointerIsValid(state->layout_dp))
 		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
 
-	if (!DsaPointerIsValid(state->shared_payload_dp))
-		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 
 	if (state->payload == nullptr)
@@ -950,7 +941,7 @@ PhysicalPerfectHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 	state->global_tdc = ResolveTdc(ctx.dsa, state->payload->global_tdc_dp);
 	if (state->global_tdc == nullptr)
 		elog(ERROR, "pg_yaap: perfect hash source TDC missing");
-	state->layout = ResolveLayout(ctx.dsa, state->global_tdc->layout_dp);
+	state->layout = layout();
 	if (state->layout == nullptr)
 		elog(ERROR, "pg_yaap: perfect hash source layout missing");
 	state->finalized = state->payload->finalized;
@@ -982,7 +973,7 @@ PhysicalPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, Operator
 	while (global.source_cursor < row_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
 		const uint8_t *row = TupleDataCollectionGetRowConst(global.global_tdc, global.source_cursor++);
-		GatherDense(global.layout, global.global_tdc, row, out, out.count);
+		GatherDense(global.layout, global.global_tdc, row, out, out.count, ctx.dsa, &ctx.runtime_params);
 		++out.count;
 	}
 

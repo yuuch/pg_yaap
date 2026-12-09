@@ -12,9 +12,7 @@ namespace pipeline {
 
 struct ExprEvalScratchState {
 	static constexpr uint16_t kScratchSlotBase = ::yaap::core::kExprScratchSlotBase;
-	static constexpr uint16_t kScratchSlotCount = ::yaap::core::kExprScratchSlotCount;
-	static_assert(kScratchSlotBase == kDataChunkMaxSlots,
-				  "ExprExecutor scratch base must match chunk slot count");
+	static constexpr uint16_t kMaxScratchSlots = ::yaap::core::kExprMaxScratchSlots;
 
 	bool initialized = false;
 	MemoryContext scratch_mcxt = nullptr;

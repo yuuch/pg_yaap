@@ -200,21 +200,7 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 	LogSeqScanDeformerJitDecision(ctx, role_name, program, compiled, compile_ns, cache_hit, reason);
 }
 
-static SchemaDescriptor *
-ResolveSchemaDescriptor(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<SchemaDescriptor *>(dsa_get_address(dsa, dp));
-}
 
-static FilterInputDesc *
-ResolveFilterInputs(dsa_area *dsa, dsa_pointer dp)
-{
-	if (!DsaPointerIsValid(dp))
-		return nullptr;
-	return static_cast<FilterInputDesc *>(dsa_get_address(dsa, dp));
-}
 
 static uint32
 ComputeMaxThreadsFromPayload(const SeqScanSharedPayload *shared, const ExecCtx &ctx)
@@ -285,13 +271,21 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk, uint16_t slot_idx, yaap::core::Ph
  */
 static inline void
 BuildDeformBindings(const SchemaDescriptor *out_schema,
+                    SeqScanLocalState &local,
                     PipelineChunk &out,
                     DeformBindings &bindings)
 {
 	const uint16_t n = out_schema->n_columns;
-	if (n > kMaxDeformTargets)
+	if (n > kDataChunkMaxSlots)
 		elog(ERROR, "pg_yaap: SeqScan projection schema has too many columns (%u)",
 		     static_cast<unsigned>(n));
+	if (local.proj_cols_data.size() < n)
+	{
+		local.proj_cols_data.resize(n, nullptr);
+		local.proj_cols_validity.resize(n, nullptr);
+	}
+	bindings.columns_data = n > 0 ? local.proj_cols_data.data() : nullptr;
+	bindings.columns_validity = n > 0 ? local.proj_cols_validity.data() : nullptr;
 	bindings.ncolumns = n;
 	bindings.owner_chunk = &out;
 	for (uint16_t s = 0; s < n; ++s)
@@ -360,18 +354,32 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 {
 	if (out_schema == nullptr || out_schema->n_columns == 0 ||
 	    filter_inputs == nullptr || n_filter_inputs == 0 ||
-	    n_filter_inputs > FILTER_MAX_INPUTS ||
+	    n_filter_inputs > kDataChunkMaxSlots ||
 	    !local.filter_eval.initialized)
 		return false;
 
 	local.single_pass_deform_program.reset();
-	local.single_pass_extra_count = 0;
+	local.single_pass_extra_bindings.clear();
 
-	bool used_slots[kDataChunkMaxSlots]{};
-	uint16_t slot_map[FILTER_MAX_INPUTS]{};
 	const uint16_t n_proj = out_schema->n_columns;
-	if (n_proj > kMaxDeformTargets)
+	if (n_proj > kDataChunkMaxSlots)
 		return false;
+
+	uint16_t max_proj_slot = 0;
+	for (uint16_t s = 0; s < n_proj; ++s)
+	{
+		if (out_schema->columns[s].chunk_slot >= kDataChunkMaxSlots)
+			return false;
+		if (out_schema->columns[s].chunk_slot > max_proj_slot)
+			max_proj_slot = out_schema->columns[s].chunk_slot;
+	}
+
+	const size_t used_slots_cap = std::min<size_t>(
+		kDataChunkMaxSlots,
+		static_cast<size_t>(max_proj_slot) + static_cast<size_t>(n_filter_inputs) + 1u);
+	std::vector<uint8_t> used_slots(used_slots_cap, 0);
+	std::vector<uint16_t> slot_map(n_filter_inputs, 0);
+	local.single_pass_deform_program.reserve(static_cast<size_t>(n_proj) + n_filter_inputs);
 
 	for (uint16_t s = 0; s < n_proj; ++s)
 	{
@@ -379,15 +387,16 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		yaap::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
 		const int16_t leaf_attno = ResolveLeafAttno(col.src_attno, local.attno_map, local.attno_map_len);
-		if (leaf_attno <= 0 || col.chunk_slot >= kDataChunkMaxSlots ||
+		if (leaf_attno <= 0 || col.chunk_slot >= used_slots.size() ||
 		    !MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		used_slots[col.chunk_slot] = true;
+		used_slots[col.chunk_slot] = 1;
 		local.single_pass_deform_program.add_target(
 			(int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
 	}
 
 	uint16_t next_target_idx = n_proj;
+	size_t next_free_cursor = 0;
 	for (uint16_t i = 0; i < n_filter_inputs; ++i)
 	{
 		const FilterInputDesc &fi = filter_inputs[i];
@@ -411,21 +420,15 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 			continue;
 		}
 
-		if (next_target_idx >= kMaxDeformTargets)
+		if (next_target_idx >= kDataChunkMaxSlots)
 			return false;
 
-		int free_slot = -1;
-		for (uint16_t slot = 0; slot < kDataChunkMaxSlots; ++slot)
-		{
-			if (!used_slots[slot])
-			{
-				free_slot = static_cast<int>(slot);
-				used_slots[slot] = true;
-				break;
-			}
-		}
-		if (free_slot < 0)
+		while (next_free_cursor < used_slots.size() && used_slots[next_free_cursor] != 0)
+			++next_free_cursor;
+		if (next_free_cursor >= used_slots.size() || next_free_cursor >= kDataChunkMaxSlots)
 			return false;
+		const uint16_t free_slot = static_cast<uint16_t>(next_free_cursor);
+		used_slots[next_free_cursor++] = 1;
 
 		yaap::postgres::PgDeformKind kind;
 		uint16_t fixed_len = 0;
@@ -434,45 +437,44 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		    !MapFilterInputToDeformKind(fi, leaf_attno, tupdesc, kind, fixed_len))
 			return false;
 		local.single_pass_deform_program.add_target(
-			(int) leaf_attno - 1, (int) next_target_idx, kind, fixed_len, static_cast<uint16_t>(free_slot));
-		local.single_pass_extra_bindings[local.single_pass_extra_count++] =
+			(int) leaf_attno - 1, (int) next_target_idx, kind, fixed_len, free_slot);
+		local.single_pass_extra_bindings.push_back(
 			SeqScanLocalState::SinglePassExtraBinding{
-				static_cast<uint16_t>(free_slot),
+				free_slot,
 				fi.source_phys
-			};
-		slot_map[i] = static_cast<uint16_t>(free_slot);
+			});
+		slot_map[i] = free_slot;
 		++next_target_idx;
 	}
 
 	local.single_pass_deform_program.finalize();
+	local.single_pass_cols_data.assign(next_target_idx, nullptr);
+	local.single_pass_cols_validity.assign(next_target_idx, nullptr);
 
 	yaap::core::ExprProgram remapped;
-	const auto &src = local.filter_eval.local_program;
-	remapped.exprs = src.exprs;
-	remapped.steps = src.steps;
-	remapped.extra_args = src.extra_args;
-	remapped.const_bytes = src.const_bytes;
-	remapped.func_bindings = src.func_bindings;
-	remapped.host_func_blob = src.host_func_blob;
+	remapped.CopyOwnedFrom(local.filter_eval.local_program);
 	for (yaap::core::SerializedExprStep &step : remapped.steps)
 	{
 		const uint8_t n_inline =
 			std::min<uint8_t>(step.n_args, yaap::core::kExprStepInlineArgs);
 		for (uint8_t k = 0; k < n_inline; ++k)
 		{
-			if (step.inline_args[k].slot < n_filter_inputs)
+			if (!yaap::core::IsExprScratchSlot(step.inline_args[k].slot) &&
+			    step.inline_args[k].slot < n_filter_inputs)
 				step.inline_args[k].slot = slot_map[step.inline_args[k].slot];
 		}
-		Assert(step.out.slot >= ExprEvalScratchState::kScratchSlotBase);
+		Assert(yaap::core::IsExprScratchSlot(step.out.slot));
 	}
 	for (yaap::core::StepOperand &arg : remapped.extra_args)
 	{
-		if (arg.slot < n_filter_inputs)
+		if (!yaap::core::IsExprScratchSlot(arg.slot) && arg.slot < n_filter_inputs)
 			arg.slot = slot_map[arg.slot];
 	}
 	for (yaap::core::BoundExprDesc &expr : remapped.exprs)
 	{
-		if (expr.n_steps == 0 && expr.output_slot < n_filter_inputs)
+		if (expr.n_steps == 0 &&
+		    !yaap::core::IsExprScratchSlot(expr.output_slot) &&
+		    expr.output_slot < n_filter_inputs)
 			expr.output_slot = slot_map[expr.output_slot];
 	}
 	local.single_pass_filter_eval.Init(parent_mcxt, remapped);
@@ -481,21 +483,41 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 
 static inline void
 BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
-                              const SeqScanLocalState &local,
+                              SeqScanLocalState &local,
                               PipelineChunk &out,
                               DeformBindings &bindings)
 {
-	BuildDeformBindings(out_schema, out, bindings);
 	const uint16_t base = out_schema->n_columns;
-	for (uint16_t i = 0; i < local.single_pass_extra_count; ++i)
+	const size_t total = static_cast<size_t>(base) + local.single_pass_extra_bindings.size();
+	if (local.single_pass_cols_data.size() < total)
+	{
+		local.single_pass_cols_data.resize(total, nullptr);
+		local.single_pass_cols_validity.resize(total, nullptr);
+	}
+	bindings.columns_data = total > 0 ? local.single_pass_cols_data.data() : nullptr;
+	bindings.columns_validity = total > 0 ? local.single_pass_cols_validity.data() : nullptr;
+	bindings.ncolumns = static_cast<int>(total);
+	bindings.owner_chunk = &out;
+	for (uint16_t s = 0; s < base; ++s)
+	{
+		const ColumnSchema &col = out_schema->columns[s];
+		const uint16_t slot_idx = col.chunk_slot;
+		if (slot_idx >= kDataChunkMaxSlots)
+			elog(ERROR,
+			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
+			     static_cast<unsigned>(s),
+			     static_cast<unsigned>(slot_idx));
+		bindings.columns_data[s] = ResolveChunkSlotDataHead(out, slot_idx, col.storage_phys);
+		bindings.columns_validity[s] = &out.validity(slot_idx);
+	}
+	for (size_t i = 0; i < local.single_pass_extra_bindings.size(); ++i)
 	{
 		const auto &extra = local.single_pass_extra_bindings[i];
-		const uint16_t target_idx = base + i;
+		const size_t target_idx = static_cast<size_t>(base) + i;
 		bindings.columns_data[target_idx] =
 			ResolveChunkSlotDataHead(out, extra.chunk_slot, extra.storage_phys);
 		bindings.columns_validity[target_idx] = &out.validity(extra.chunk_slot);
 	}
-	bindings.ncolumns = static_cast<uint16_t>(base + local.single_pass_extra_count);
 }
 
 /*
@@ -514,8 +536,9 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 {
 	program.reset();
 	const uint16_t n = out_schema->n_columns;
-	if (n > kMaxDeformTargets)
+	if (n > kDataChunkMaxSlots)
 		return false;
+	program.reserve(n);
 	for (uint16_t s = 0; s < n; ++s)
 	{
 		const ColumnSchema &col = out_schema->columns[s];
@@ -544,10 +567,9 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 			        DeformProgram &program)
 {
 	program.reset();
-	if (inputs == nullptr || n_inputs == 0)
+	if (inputs == nullptr || n_inputs == 0 || n_inputs > kDataChunkMaxSlots)
 		return false;
-	if (n_inputs > FILTER_MAX_INPUTS)
-		return false;
+	program.reserve(n_inputs);
 
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
@@ -711,10 +733,24 @@ EnsureSeqScanPageLoaded(SeqScanLocalState &local, ExecCtx &ctx)
 static inline void
 BuildFilterDeformBindings(const FilterInputDesc *inputs,
 			         uint16_t n_inputs,
+			         SeqScanLocalState &local,
 			         DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE> &qchunk,
 			         DeformBindings &bindings)
 {
-	bindings.ncolumns = n_inputs;
+	size_t needed = n_inputs;
+	for (uint16_t i = 0; i < n_inputs; ++i)
+	{
+		if (static_cast<size_t>(inputs[i].dst_col) + 1u > needed)
+			needed = static_cast<size_t>(inputs[i].dst_col) + 1u;
+	}
+	if (local.filter_cols_data.size() < needed)
+	{
+		local.filter_cols_data.resize(needed, nullptr);
+		local.filter_cols_validity.resize(needed, nullptr);
+	}
+	bindings.columns_data = needed > 0 ? local.filter_cols_data.data() : nullptr;
+	bindings.columns_validity = needed > 0 ? local.filter_cols_validity.data() : nullptr;
+	bindings.ncolumns = static_cast<int>(needed);
 	bindings.owner_chunk = &qchunk;
 	for (uint16_t i = 0; i < n_inputs; ++i)
 	{
@@ -1049,7 +1085,13 @@ SeqScanLocalState::ResetPartitionState()
 	proj_deform_program.reset();
 	filter_deform_program.reset();
 	single_pass_deform_program.reset();
-	single_pass_extra_count = 0;
+	proj_cols_data.clear();
+	proj_cols_validity.clear();
+	filter_cols_data.clear();
+	filter_cols_validity.clear();
+	single_pass_extra_bindings.clear();
+	single_pass_cols_data.clear();
+	single_pass_cols_validity.clear();
 	adaptive_eval_rows = 0;
 	adaptive_pass_rows = 0;
 	adaptive_decision_made = false;
@@ -1095,15 +1137,14 @@ PhysicalSeqScan::OpenNextPartition(SeqScanLocalState &local,
                                    ExecCtx &ctx) const
 {
 	if (PipelineCancelRequested(ctx) || global.shared == nullptr || n_partitions_ == 0 ||
-	    !DsaPointerIsValid(partitions_dp_) ||
+	    partitions_ == nullptr ||
 	    (sample_mode_ != TableSampleModeDesc::NONE && sample_cutoff_ == 0))
 	{
 		local.exhausted = true;
 		return false;
 	}
 
-	const auto *parts = static_cast<const SeqScanPartitionDesc *>(
-		dsa_get_address(global.dsa, partitions_dp_));
+	const SeqScanPartitionDesc *parts = partitions_;
 	SeqScanPartitionRuntimeState *states = SeqScanPartitionStates(global.shared);
 	if (parts == nullptr || states == nullptr)
 	{
@@ -1180,10 +1221,9 @@ PhysicalSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 			? sample_seed_
 			: pg_prng_uint32(&pg_global_prng_state);
 		uint64_t total_blocks_u64 = 0;
-		if (n_partitions_ > 0 && DsaPointerIsValid(partitions_dp_))
+		if (n_partitions_ > 0 && partitions_ != nullptr)
 		{
-			const auto *parts = static_cast<const SeqScanPartitionDesc *>(
-				dsa_get_address(ctx.dsa, partitions_dp_));
+			const SeqScanPartitionDesc *parts = partitions_;
 			SeqScanPartitionRuntimeState *states = SeqScanPartitionStates(payload);
 			for (uint32_t i = 0; i < n_partitions_; ++i)
 			{
@@ -1233,7 +1273,6 @@ PhysicalSeqScan::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<SeqScanGlobalState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
 
 	/* Activation publishes the shared block cursor before any RUN task
 	 * attaches its own scan and stream state. */
@@ -1314,16 +1353,10 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		if (local.exhausted || global.shared == nullptr)
 			return SourceResultType::FINISHED;
 
-		if (!local.descriptor_cache_ready)
-		{
-			local.out_schema_cache = ResolveSchemaDescriptor(global.dsa, output_schema_dp_);
-			if (local.out_schema_cache == nullptr)
-				elog(ERROR, "pg_yaap: PhysicalSeqScan output_schema_dp not published");
-			local.filter_inputs_cache = ResolveFilterInputs(global.dsa, filter_inputs_dp_);
-			if (n_filter_inputs_ > 0 && local.filter_inputs_cache == nullptr)
-				elog(ERROR, "pg_yaap: PhysicalSeqScan filter_inputs_dp not published");
-			local.descriptor_cache_ready = true;
-		}
+		if (output_schema_ == nullptr)
+			elog(ERROR, "pg_yaap: PhysicalSeqScan output_schema not bound");
+		if (n_filter_inputs_ > 0 && filter_inputs_ == nullptr)
+			elog(ERROR, "pg_yaap: PhysicalSeqScan filter_inputs not bound");
 
 		if (!local.runtime_filters_ready)
 		{
@@ -1416,8 +1449,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			return SourceResultType::FINISHED;
 		}
 
-		SchemaDescriptor *out_schema = local.out_schema_cache;
-		FilterInputDesc *filter_inputs = local.filter_inputs_cache;
+		const SchemaDescriptor *out_schema = output_schema_;
+		const FilterInputDesc *filter_inputs = filter_inputs_;
 		MemoryContext parent_mcxt = ctx.mcxt != nullptr ? ctx.mcxt : CurrentMemoryContext;
 
 		/*
@@ -1427,10 +1460,12 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		 */
 		if (!local.deform_programs_built)
 		{
-			const bool has_filter_tape = !filter_program_.exprs.empty();
+			const bool has_filter_tape = !filter_program_.Empty();
 			if (out_schema->n_columns > 0 &&
 			    BuildProjDeformProgramFromSchema(out_schema, local.attno_map, local.attno_map_len, local.proj_deform_program))
 			{
+				local.proj_cols_data.assign(out_schema->n_columns, nullptr);
+				local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
 				local.proj_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
 				                                                           &local.proj_deform_program);
 				if (!has_filter_tape)
@@ -1468,6 +1503,8 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 							local.filter_deform_program))
 						ereport(ERROR,
 						        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+					local.filter_cols_data.assign(n_filter_inputs_, nullptr);
+					local.filter_cols_validity.assign(n_filter_inputs_, nullptr);
 					local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
 										    &local.filter_deform_program);
 				}
@@ -1483,14 +1520,14 @@ PhysicalSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 		/* Pre-build filter bindings once per GetData call (heads point at row 0 of
 		 * the persistent filter_chunk; the deformer always writes there). */
 		DeformBindings filter_bindings;
-		const bool has_filter = (!filter_program_.exprs.empty() &&
+		const bool has_filter = (!filter_program_.Empty() &&
 					      local.filter_eval.initialized &&
 					      local.filter_chunk != nullptr &&
 					      (n_filter_inputs_ == 0 || local.filter_deformer != nullptr));
 		if (has_filter && n_filter_inputs_ > 0)
-			BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, *local.filter_chunk, filter_bindings);
+			BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, local, *local.filter_chunk, filter_bindings);
 		DeformBindings proj_bindings;
-		BuildDeformBindings(out_schema, out, proj_bindings);
+		BuildDeformBindings(out_schema, local, out, proj_bindings);
 
 		uint32_t tuple_checks = 0;
 		bool partition_eof = false;

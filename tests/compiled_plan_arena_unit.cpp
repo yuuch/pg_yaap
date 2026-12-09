@@ -264,6 +264,113 @@ TestLoadRuntimeParamRebindAndShortCircuit()
 	assert(!chunk->is_null(case_res.slot, 0) && chunk->get_int64(case_res.slot, 0) == 42);
 }
 
+static void
+TestZeroCopyExprProgramViewAndDeepScratchRegisters()
+{
+	/* Place input column at slot 2500 (> legacy 2048 boundary) and output at slot 3000,
+	 * and build a right-leaning sum of 75 distinct subexpressions:
+	 *   (col + 1) + ((col + 2) + ... + (col + 75))
+	 * Each level holds its evaluated LHS scratch slot live while compiling RHS,
+	 * forcing > 64 simultaneously live scratch registers (multi-word scratch allocator). */
+	constexpr uint16_t kInSlot = 2500;
+	constexpr uint16_t kOutSlot = 3000;
+	constexpr int kTerms = 75;
+
+	ExprInputColumn col_in{};
+	col_in.chunk_slot = kInSlot;
+	col_in.storage_phys = PhysicalType::INT64;
+	col_in.type = LogicalType::Bigint();
+	col_in.primary_binding = yaap::ColumnBinding{yaap::TableIndex{0}, yaap::ProjectionIndex{0}};
+	col_in.has_primary = true;
+	const std::vector<ExprInputColumn> inputs{col_in};
+
+	auto make_term = [&](int k) -> std::unique_ptr<yaap::Expression> {
+		auto cref = std::make_unique<yaap::BoundColumnRefExpression>(
+			col_in.primary_binding, "t", "x", LogicalType::Bigint());
+		auto cval = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Bigint(k, std::to_string(k)));
+		cval->return_type = LogicalType::Bigint();
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>("+");
+		fn->return_type = LogicalType::Bigint();
+		fn->children.push_back(std::move(cref));
+		fn->children.push_back(std::move(cval));
+		return fn;
+	};
+
+	std::unique_ptr<yaap::Expression> root = make_term(kTerms);
+	for (int k = kTerms - 1; k >= 1; --k)
+	{
+		auto sum_fn = std::make_unique<yaap::BoundFunctionExpression>("+");
+		sum_fn->return_type = LogicalType::Bigint();
+		sum_fn->children.push_back(make_term(k));
+		sum_fn->children.push_back(std::move(root));
+		root = std::move(sum_fn);
+	}
+
+	ExprProgram prog;
+	uint16_t next_slot = kOutSlot;
+	ExprCompileResult cres{};
+	assert(CompileExpr(root.get(), prog, next_slot, inputs, nullptr, cres));
+	assert(cres.slot == kOutSlot);
+	assert(prog.max_scratch_slots > 64);
+
+	/* Pack into CompiledPlanArena, relocate into an independent buffer, and bind zero-copy. */
+	CompiledPlanArenaBuilder builder;
+	TestHeader *hdr = builder.ReserveHeader<TestHeader>();
+	hdr->magic = kCompiledPlanMagic;
+	const FlatExprProgramDesc flat_prog = builder.PackExprProgram(prog);
+	hdr = builder.MutableHeader<TestHeader>();
+	hdr->prog = flat_prog;
+	FrozenCompiledPlan frozen = builder.Freeze();
+
+	AlignedByteBuffer dsa_sim;
+	dsa_sim.ResizeZero(frozen.size());
+	std::memcpy(dsa_sim.data(), frozen.data(), frozen.size());
+	const auto *rhdr = reinterpret_cast<const TestHeader *>(dsa_sim.data());
+
+	ExprProgram zero_copy_prog =
+		CompiledPlanArenaBuilder::BindExprProgramView(dsa_sim.data(), frozen.size(), rhdr->prog);
+	assert(zero_copy_prog.has_external_view);
+	assert(zero_copy_prog.exprs.empty());
+	assert(zero_copy_prog.steps.empty());
+	assert(zero_copy_prog.extra_args.empty());
+	assert(zero_copy_prog.const_bytes.empty());
+	assert(zero_copy_prog.func_bindings.empty());
+	assert(zero_copy_prog.host_func_blob.empty());
+	assert(zero_copy_prog.StepsView().size() == prog.steps.size());
+	assert(reinterpret_cast<const uint8_t *>(zero_copy_prog.StepsView().data()) >= dsa_sim.data());
+	assert(reinterpret_cast<const uint8_t *>(zero_copy_prog.StepsView().data()) <
+	       dsa_sim.data() + frozen.size());
+	assert(zero_copy_prog.max_scratch_slots == prog.max_scratch_slots);
+
+	zero_copy_prog.ResolveBindings();
+
+	auto chunk = std::make_unique<DataChunk<kDefaultChunkCapacity>>();
+	auto scratch = std::make_unique<ExprScratchBank>();
+	scratch->ReserveSlots(zero_copy_prog.max_scratch_slots);
+
+	chunk->reset();
+	chunk->count = 2;
+	chunk->int64_col(kInSlot)[0] = 10;
+	chunk->int64_col(kInSlot)[1] = -2;
+	chunk->set_valid(kInSlot, 0);
+	chunk->set_valid(kInSlot, 1);
+
+	EvalBatchArena arena(*chunk, scratch.get());
+	EvalBatch batch;
+	batch.physical_count = chunk->count;
+	batch.arena = &arena;
+
+	EvalCtx ctx;
+	ctx.mask_frame_pool = &scratch->mask_frame_pool;
+
+	ExprExecutor::Execute(ctx, batch, zero_copy_prog);
+	/* row 0: 75 * 10 + 75 * 76 / 2 = 750 + 2850 = 3600
+	 * row 1: 75 * (-2) + 2850 = 2700 */
+	assert(!chunk->is_null(kOutSlot, 0) && chunk->get_int64(kOutSlot, 0) == 3600);
+	assert(!chunk->is_null(kOutSlot, 1) && chunk->get_int64(kOutSlot, 1) == 2700);
+}
+
 }  // namespace
 
 int
@@ -272,6 +379,7 @@ main()
 	TestAlignmentAndRelocation();
 	TestOverflowRejection();
 	TestLoadRuntimeParamRebindAndShortCircuit();
+	TestZeroCopyExprProgramViewAndDeepScratchRegisters();
 	std::printf("compiled_plan_arena_unit: PASS\n");
 	return 0;
 }

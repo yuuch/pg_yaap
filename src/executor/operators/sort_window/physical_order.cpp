@@ -335,9 +335,10 @@ CopyTdcRow(const TupleDataLayout *layout,
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
 
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
+		const TdcAggregateDesc &agg = aggs[agg_idx];
 		const uint16_t width = TupleDataLayoutAggregateWidth(agg.kind);
 		std::memcpy(dst_row + agg.offset, src_row + agg.offset, width);
 	}
@@ -450,9 +451,9 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
  if (s.budget != nullptr)
   buffer::YaapBufferChargeExternalBytes(s.budget, s.reservation, "external sort workspace");
  s.desc = CreateTemplateTupleDesc(nkeys + 1);
- AttrNumber attrs[TUPLE_DATA_MAX_COLUMNS];
- Oid operators[TUPLE_DATA_MAX_COLUMNS], collations[TUPLE_DATA_MAX_COLUMNS];
- bool nulls_first[TUPLE_DATA_MAX_COLUMNS];
+ std::vector<AttrNumber> attrs(nkeys);
+ std::vector<Oid> operators(nkeys), collations(nkeys);
+ std::unique_ptr<bool[]> nulls_first(new bool[nkeys > 0 ? nkeys : 1]);
  for (uint16_t k = 0; k < nkeys; ++k) {
   using yaap::postgres::PgEdgeCodec;
   using yaap::core::LogicalType;
@@ -493,8 +494,8 @@ TdcExternalSorter::TdcExternalSorter(ExecCtx &ctx, const TupleDataLayout *payloa
  TupleDescInitEntry(s.desc, nkeys + 1, nullptr,
                     yaap::postgres::PgEdgeCodec::PgByteaTypeOid(), -1, 0);
  s.slot = MakeSingleTupleTableSlot(s.desc, &TTSOpsMinimalTuple);
- s.sort = tuplesort_begin_heap(s.desc, nkeys, attrs, operators, collations,
-  nulls_first, static_cast<int>(s.reservation / 1024u), nullptr, TUPLESORT_NONE);
+ s.sort = tuplesort_begin_heap(s.desc, nkeys, attrs.data(), operators.data(), collations.data(),
+  nulls_first.get(), static_cast<int>(s.reservation / 1024u), nullptr, TUPLESORT_NONE);
  s.row_context = AllocSetContextCreate(ctx.mcxt, "YAAP sort row", ALLOCSET_SMALL_SIZES);
 }
 
@@ -624,9 +625,7 @@ void
 PhysicalOrder::InitializeSharedSinkState(ExecCtx &ctx)
 {
 	const dsa_pointer payload_layout_dp = payload_layout_dp_;
-	const TupleDataLayout *payload_layout = DsaPointerIsValid(payload_layout_dp)
-		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, payload_layout_dp))
-		: nullptr;
+	const TupleDataLayout *payload_layout = payload_layout_;
 
 	dsa_pointer shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(shared_payload_dp))
@@ -690,21 +689,15 @@ PhysicalOrder::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<OrderGlobalState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
-	state->sort_keys_dp = sort_keys_dp_;
 	state->n_sort_keys = n_sort_keys_;
-	state->key_layout_dp = key_layout_dp_;
 	state->payload_layout_dp = payload_layout_dp_;
 	state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = shared_payload_dp_;
 	state->max_rows = max_rows_;
-	if (DsaPointerIsValid(state->sort_keys_dp))
-		state->sort_keys = static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, state->sort_keys_dp));
-	if (DsaPointerIsValid(state->key_layout_dp))
-		state->key_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->key_layout_dp));
-	if (DsaPointerIsValid(state->payload_layout_dp))
-		state->payload_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->payload_layout_dp));
+	state->sort_keys = sort_keys_;
+	state->key_layout = key_layout_;
+	state->payload_layout = payload_layout_;
 
 	if (DsaPointerIsValid(state->shared_payload_dp) ||
 		(state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this), DsaPointerIsValid(state->shared_payload_dp)))
@@ -920,10 +913,7 @@ PhysicalOrder::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<OrderGlobalState>();
 	state->dsa = ctx.dsa;
-	state->desc = desc_;
-	state->sort_keys_dp = sort_keys_dp_;
 	state->n_sort_keys = n_sort_keys_;
-	state->key_layout_dp = key_layout_dp_;
 	state->payload_layout_dp = payload_layout_dp_;
 	state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(state->shared_payload_dp))
@@ -933,12 +923,24 @@ PhysicalOrder::GetGlobalSourceState(ExecCtx &ctx)
 	state->limit_count = has_limit_ ? limit_count_ : 0;
 	state->limit_offset = limit_offset_;
 	state->limit_with_ties = limit_with_ties_;
-	if (DsaPointerIsValid(state->sort_keys_dp))
-		state->sort_keys = static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, state->sort_keys_dp));
-	if (DsaPointerIsValid(state->key_layout_dp))
-		state->key_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->key_layout_dp));
-	if (DsaPointerIsValid(state->payload_layout_dp))
-		state->payload_layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->payload_layout_dp));
+	if (limit_param_slot_ != UINT16_MAX)
+	{
+		bool is_null = false;
+		uint64_t val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, limit_param_slot_, /*is_offset=*/false, is_null, val);
+		state->has_limit = !is_null;
+		state->limit_count = is_null ? 0 : val;
+	}
+	if (offset_param_slot_ != UINT16_MAX)
+	{
+		bool is_null = false;
+		uint64_t val = 0;
+		ResolveRuntimeLimitParam(ctx.runtime_params, offset_param_slot_, /*is_offset=*/true, is_null, val);
+		state->limit_offset = is_null ? 0 : val;
+	}
+	state->sort_keys = sort_keys_;
+	state->key_layout = key_layout_;
+	state->payload_layout = payload_layout_;
 	if (DsaPointerIsValid(state->shared_payload_dp))
 	{
 		state->shared_payload = static_cast<OrderSharedPayload *>(

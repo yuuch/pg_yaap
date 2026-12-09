@@ -710,13 +710,14 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 		!DsaPointerIsValid(aht->row_refs_dp) &&
 		layout->column_count == 1 &&
 		layout->columns[0].kind == TdcColumnKind::INT32 &&
-		!chunk.has_any_dictionary_on_slot(static_cast<uint8_t>(layout->columns[0].src_col_idx)) &&
-		!chunk.is_constant(static_cast<uint8_t>(layout->columns[0].src_col_idx)))
+		!chunk.has_any_dictionary_on_slot(layout->columns[0].src_col_idx) &&
+		!chunk.is_constant(layout->columns[0].src_col_idx))
 	{
 		bool has_sentinel_agg = false;
+		const TdcAggregateDesc *aggs = layout->aggregates();
 		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 		{
-			const TdcAggKind ak = layout->aggregates[a].kind;
+			const TdcAggKind ak = aggs[a].kind;
 			if (ak == TdcAggKind::MIN_NUMERIC || ak == TdcAggKind::MAX_NUMERIC ||
 				ak == TdcAggKind::MIN_STRING || ak == TdcAggKind::MAX_STRING ||
 				ak == TdcAggKind::GENERIC_CALLBACK)
@@ -728,7 +729,7 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 		if (!has_sentinel_agg)
 		{
 			const TdcColumnDesc &col = layout->columns[0];
-			const uint16_t val_width = layout->validity_width;
+			const uint32_t val_width = layout->validity_width;
 			bool any_null = false;
 			if (val_width > 0)
 			{
@@ -748,8 +749,8 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 			if (!any_null)
 			{
 				const int32_t *__restrict key_col = chunk.try_int32_col(col.src_col_idx);
-				const uint16_t key_off = col.offset;
-				const uint16_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
+				const uint32_t key_off = col.offset;
+				const uint32_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
 				const uint32_t capacity = aht->capacity;
 				const uint32_t mask = aht->capacity_mask;
 				AggHtEntry *__restrict entries = aht->entries;
@@ -1152,9 +1153,10 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 					  uint8_t *dst_row)
 {
 	std::memcpy(dst_row, src_row, layout->row_width);
+	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
+		const TdcAggregateDesc &agg = aggs[agg_idx];
 		if (agg.kind != TdcAggKind::LIST_AGG)
 			continue;
 		AggListState st{};
@@ -1185,7 +1187,7 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 	}
 	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
 	{
-		const TdcAggregateDesc &agg = layout->aggregates[agg_idx];
+		const TdcAggregateDesc &agg = aggs[agg_idx];
 		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
 			continue;
 		TdcStringRef src_ref;

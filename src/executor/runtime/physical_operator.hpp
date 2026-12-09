@@ -206,6 +206,7 @@ public:
 
 	struct SharedChannelState *shared_channel() const noexcept { return shared_channel_; }
 	struct SharedChannelState *secondary_channel() const noexcept { return secondary_channel_; }
+	virtual struct SharedChannelState *payload_channel() const noexcept { return shared_channel_; }
 	void BindSharedChannels(struct SharedChannelState *primary,
 	                        struct SharedChannelState *secondary = nullptr) noexcept {
 		shared_channel_ = primary;

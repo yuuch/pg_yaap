@@ -44,6 +44,7 @@ extern "C" {
 #include "operators/sort_window/physical_window.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 #include "postgres/binding/optimizer_plan_bundle.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_numeric_layout.h"
 #include "row_store/tuple_data_collection.hpp"
@@ -96,7 +97,6 @@ using yaap::PhysicalValuesScan;
 using yaap::PhysicalWindow;
 using yaap::SetOperationType;
 
-using pg_yaap::pipeline::AggFuncDesc;
 using pg_yaap::pipeline::ColumnSchema;
 using pg_yaap::pipeline::ExprEvalScratchState;
 using pg_yaap::pipeline::FilterInputDesc;
@@ -107,8 +107,10 @@ template <typename T>
 using PgVector = pg_yaap::PgVector<T>;
 using pg_yaap::pipeline::SortKeyDesc;
 using pg_yaap::pipeline::TdcAggKind;
+using pg_yaap::pipeline::PackTupleDataLayout;
 using pg_yaap::pipeline::TupleDataCollection;
 using pg_yaap::pipeline::TupleDataLayout;
+using pg_yaap::pipeline::TupleDataLayoutSpec;
 using pg_yaap::pipeline::compiler_layout::BuildColumnOnlyLayout;
 using pg_yaap::pipeline::compiler_layout::BuildColumnOnlyLayoutForRefs;
 using pg_yaap::pipeline::compiler_layout::BuildHashGroupLayout;
@@ -176,7 +178,7 @@ struct CteScopeEntry {
 };
 
 struct ExternalCteSpool {
-	TupleDataLayout layout{};
+	TupleDataLayoutSpec layout{};
 	dsa_pointer payload_dp = InvalidDsaPointer;
 	uint64_t external_key = 0;
 	std::vector<ColumnSchema> output_schema;
@@ -192,8 +194,6 @@ struct RuntimeParamCollector {
 };
 
 struct LoweringContext {
-	QueryDesc *query_desc = nullptr;
-	PgYaapQueryState *state = nullptr;
 	const yaap::core::TypeRegistry &type_registry;
 	PipelineGraphBuilder *builder = nullptr;
 	DelimScopeEntry *delim_head = nullptr;
@@ -274,7 +274,7 @@ struct ScopedCteScope {
 using MaterializedOptExpr = yaap::core::MaterializedExprSlot;
 
 struct ClassifiedOptimizerAgg {
-	AggFuncDesc desc{};
+	uint16_t input_col_idx = 0;
 	TdcAggKind kind = TdcAggKind::SUM_INT64;
 	pg_yaap::pipeline::TdcListAggSubkind list_subkind = pg_yaap::pipeline::TdcListAggSubkind::NONE;
 	int16_t numeric_scale = 0;
@@ -290,6 +290,7 @@ struct ClassifiedOptimizerAgg {
 	uint16_t src_col2_idx = UINT16_MAX;
 	uint16_t filter_col_idx = UINT16_MAX;
 	uint16_t direct_col_idx = UINT16_MAX;
+	uint16_t direct_param_slot = UINT16_MAX;
 	uint16_t state_width = 0;
 	uint16_t state_align = 8;
 	Oid collation_oid = InvalidOid;
@@ -302,7 +303,7 @@ struct ClassifiedOptimizerAgg {
 };
 
 struct AggBuildState {
-	std::vector<AggFuncDesc> agg_funcs;
+	std::vector<uint16_t> agg_input_cols;
 	std::vector<TdcAggKind> agg_kinds;
 	std::vector<int16_t> agg_numeric_scales;
 	std::vector<yaap::core::LogicalType> agg_out_types;
@@ -318,57 +319,29 @@ struct AggBuildState {
 	std::vector<ColumnSchema> group_schemas;
 	yaap::core::ExprProgram expr_program;
 	std::vector<MaterializedOptExpr> materialized_exprs;
-	TupleDataLayout hash_layout{};
+	TupleDataLayoutSpec hash_layout{};
 	uint32_t perfect_hash_capacity = 0;
 };
 
-/* Plan printer helpers (plan_printer.cpp). */
-const char *OptimizerJoinOpTypeName(const PhysicalHashJoin &join);
-bool IsTopNNode(const PhysicalOperator &op);
+/* Plan printer & join helpers (plan_printer.cpp, compile_join.cpp). */
 const char *OptimizerOpTypeName(const PhysicalOperator &op);
-void AppendPlanDetailList(std::string &out, const std::vector<std::string> &details);
-const char *OptimizerJoinTypeName(const PhysicalHashJoin &join);
 bool IsScalarPhysicalNode(const PhysicalOperator *op);
-const char *OptimizerSetOperationName(SetOperationType setop_type);
-void CollectReferencedBindings(Expression *expr, std::set<std::pair<size_t, size_t>> &out);
-bool HasComplexAggregateInputs(const PhysicalHashAggregate &agg);
-bool HasSimpleAggregateInputs(const PhysicalHashAggregate &agg);
-std::vector<std::string> SyntheticProjectionDetails(size_t rows, size_t exprs);
-bool IsSimplePassThroughProjection(const PhysicalOperator &op);
-const PhysicalOperator *StripSimplePassThroughProjections(const PhysicalOperator *op);
-const PhysicalOperator *StripSingleExprProjectionOnAggregate(const PhysicalOperator *op);
-const PhysicalOperator *UnwrapScalarSubqueryPayload(const PhysicalOperator *op);
-void AppendSyntheticPlanNode(const std::string &name,
-                             const std::vector<std::string> &details,
-                             const std::string &prefix,
-                             bool is_last,
-                             std::string &out);
-std::vector<std::string> OptimizerPlanNodeDetails(const PhysicalOperator &op);
-void AppendOptimizerPlanNodeTree(const PhysicalOperator &op,
-                                 const std::string &prefix,
-                                 bool is_last,
-                                 bool is_root,
-                                 std::string &out,
-                                 const PhysicalOperator *parent = nullptr);
+std::string FormatCompiledPipelineSummary(const yaap::core::FrozenCompiledPlan &plan);
+
+inline bool
+IsTopNNode(const PhysicalOperator &op) noexcept
+{
+	if (op.type != PhysicalOperatorType::LIMIT || op.children.size() != 1 || op.children[0] == nullptr)
+		return false;
+	return op.children[0]->type == PhysicalOperatorType::ORDER_BY &&
+	       op.children[0]->children.size() == 1 &&
+	       op.children[0]->children[0] != nullptr;
+}
 
 /* Common helpers (compile_common.cpp). */
-bool UseInt32CharDecodeForType(Oid type_oid, int32 typmod);
-uint32_t EstimateOutputRows(QueryDesc *qd);
-uint32_t EstimateResultRows(QueryDesc *qd, uint32_t estimated_groups);
-uint32_t EstimateInitialResultRows(QueryDesc *qd, uint32_t estimated_groups);
 uint32_t EstimateHashJoinBuildRows(size_t estimated_rows);
 void AppendUniqueColumnRef(const ColumnRef &ref, std::vector<ColumnRef> &out);
 void CollectReferencedColumns(const Expression *expr, std::vector<ColumnRef> &out);
-void CollectReferencedSourceColumns(const Expression *expr,
-                                    const PhysicalOperator *source_op,
-                                    std::vector<ColumnRef> &out);
-void FilterRequestedColumns(const std::vector<ColumnRef> &available,
-                            const std::vector<ColumnRef> *required,
-                            std::vector<ColumnRef> &out);
-bool InferSyntheticParentTableIndex(const std::vector<ColumnRef> *required,
-                                    yaap::TableIndex &out_table_index);
-std::vector<ColumnRef> BuildParentFacingOutputCols(const std::vector<ColumnRef> &selected_raw_output_cols,
-                                                   const std::vector<ColumnRef> *required_output_cols);
 bool LookupBindingColumn(const yaap::ColumnBinding &binding,
                          const std::vector<ColumnRef> &cols,
                          const std::vector<ColumnSchema> &schema,
@@ -382,7 +355,6 @@ bool LookupNamedExprInputColumn(const BoundColumnRefExpression *expr,
                                 const ColumnSchema *&out_col);
 void CollectBoundColumnRefs(const Expression *expr,
                             std::vector<const BoundColumnRefExpression *> &out);
-bool IsComparisonName(const std::string &name);
 bool TryParseLimitCountSpec(const Expression *expr,
                             bool &out_has_limit,
                             uint64_t &out_count,
@@ -460,16 +432,6 @@ bool ApplyCompiledFilters(CompiledStream node,
                           const std::vector<Expression *> &filters,
                           LoweringContext &lctx,
                           CompiledStream &out);
-bool ApplyPostAggregateFilters(CompiledStream node,
-                               const PhysicalHashAggregate &source_agg,
-                               const std::vector<Expression *> &filters,
-                               LoweringContext &lctx,
-                               CompiledStream &out);
-bool ApplyPipelineFilters(CompiledStream node,
-                          const PhysicalOperator *source_op,
-                          const std::vector<Expression *> &filters,
-                          LoweringContext &lctx,
-                          CompiledStream &out);
 
 bool CollectJoinKeys(const Expression *expr,
                      const std::vector<yaap::PhysicalOperator::OutputColumn> *left_outputs,
@@ -483,24 +445,20 @@ bool CollectJoinKeys(const Expression *expr,
                      std::vector<Expression *> &residuals);
 
 bool AttachOutputSink(CompiledStream &node,
-                      QueryDesc *queryDesc,
                       LoweringContext &lctx);
 
 /* Per-node compilers (compile_scan_agg.cpp, compile_join.cpp, pipeline_compiler.cpp). */
 bool CompileProjectionNode(const PhysicalProjection &projection,
                            LoweringContext &lctx,
-                           const std::vector<ColumnRef> *required_output_cols,
                            CompiledStream &out);
 bool CompileTableScanNode(const PhysicalTableScan &scan,
                           LoweringContext &lctx,
-                          const std::vector<ColumnRef> *required_output_cols,
                           CompiledStream &out);
 bool CompileDummyScanNode(const PhysicalDummyScan &scan,
                           LoweringContext &lctx,
                           CompiledStream &out);
 bool CompileValuesScanNode(const PhysicalValuesScan &scan,
                            LoweringContext &lctx,
-                           const std::vector<ColumnRef> *required_output_cols,
                            CompiledStream &out);
 bool CompileHashAggregateNode(const PhysicalHashAggregate &agg,
                               LoweringContext &lctx,
@@ -513,25 +471,21 @@ bool CompileSetOperationNode(const PhysicalSetOperation &setop,
                              CompiledStream &out);
 bool CompileWindowNode(const PhysicalWindow &window,
                        LoweringContext &lctx,
-                       const std::vector<ColumnRef> *required_output_cols,
                        CompiledStream &out);
 bool CompileDelimScanNode(const PhysicalDelimScan &scan,
                           LoweringContext &lctx,
                           CompiledStream &out);
 bool CompileMaterializedCteNode(const PhysicalMaterializedCTE &cte,
                                 LoweringContext &lctx,
-                                const std::vector<ColumnRef> *required_output_cols,
                                 CompiledStream &out);
 bool CompileCteScanNode(const PhysicalCTEScan &scan,
                         LoweringContext &lctx,
                         CompiledStream &out);
 bool CompileHashJoinNode(const PhysicalHashJoin &join,
                          LoweringContext &lctx,
-                         const std::vector<ColumnRef> *required_output_cols,
                          CompiledStream &out);
 bool CompileCrossProductNode(const PhysicalCrossProduct &join,
                              LoweringContext &lctx,
-                             const std::vector<ColumnRef> *required_output_cols,
                              CompiledStream &out);
 
 bool EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
@@ -553,7 +507,6 @@ CompileOptimizerPlanWithExternalCtes(
 
 bool CompileOptimizerNode(const PhysicalOperator &op,
                           LoweringContext &lctx,
-                          const std::vector<ColumnRef> *required_output_cols,
                           CompiledStream &out);
 
 }  // namespace compiler_detail

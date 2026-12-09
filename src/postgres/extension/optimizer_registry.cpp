@@ -17,6 +17,7 @@ extern "C" {
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "postgres/binding/partition_pruner.hpp"
@@ -38,6 +39,7 @@ namespace pg_yaap {
 struct PlanRegistryEntry {
 	std::unique_ptr<OptimizerPlanBundle> bundle;
 	size_t refcount = 0;
+	std::unordered_set<MemoryContext> registered_mcxts;
 };
 
 using BundleMap = std::unordered_map<uint64_t, PlanRegistryEntry>;
@@ -180,7 +182,19 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			}
 			return BuildPlanOutcome::UNSUPPORTED;
 		}
-		PreCompileOptimizerPlan(*bundle);
+		std::string precompile_err;
+		if (!PreCompileOptimizerPlan(*bundle, &precompile_err))
+		{
+			if (pg_yaap_trace_hooks)
+			{
+				const char *reason_cstr = precompile_err.c_str();
+				yaap::postgres::InvokePgKernelCall([&]() {
+					elog(LOG, "pg_yaap: plan-time precompile rejected plan before registration: %s",
+						 reason_cstr);
+				});
+			}
+			return BuildPlanOutcome::UNSUPPORTED;
+		}
 		bundle->timings.physical_compile_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_compile_start).count());
 		if (pg_yaap_trace_hooks)
@@ -235,14 +249,32 @@ TryBuildOptimizerPlanCpp(Query *parse,
 
 struct PlanRefCallbackArg {
 	uint64_t plan_id;
+	MemoryContext owner_mcxt;
 };
 
 void
 OnPlanTagMemoryContextReset(void *arg) noexcept
 {
 	auto *cb_arg = static_cast<PlanRefCallbackArg *>(arg);
-	if (cb_arg != nullptr)
-		pg_yaap_release_optimizer_plan_id(static_cast<uint64>(cb_arg->plan_id));
+	if (cb_arg == nullptr || cb_arg->plan_id == 0)
+		return;
+	try
+	{
+		auto &plans = OptimizerPlans();
+		auto it = plans.find(cb_arg->plan_id);
+		if (it == plans.end())
+			return;
+		it->second.registered_mcxts.erase(cb_arg->owner_mcxt);
+		if (it->second.refcount > 1)
+		{
+			--it->second.refcount;
+			return;
+		}
+		plans.erase(it);
+	}
+	catch (...)
+	{
+	}
 }
 
 }  // namespace
@@ -361,60 +393,53 @@ pg_yaap_register_optimizer_plan_id(void *bundle_ptr, MemoryContext owner_mcxt)
 	if (bundle_ptr == nullptr)
 		return 0;
 
-	MemoryContext target_mcxt = (owner_mcxt != nullptr) ? owner_mcxt : CurrentMemoryContext;
-	pg_yaap::PlanRefCallbackArg *cb_arg = nullptr;
-	MemoryContextCallback *cb = nullptr;
-	PG_TRY();
-	{
-		cb_arg = static_cast<pg_yaap::PlanRefCallbackArg *>(
-			MemoryContextAlloc(target_mcxt, sizeof(pg_yaap::PlanRefCallbackArg)));
-		cb = static_cast<MemoryContextCallback *>(
-			MemoryContextAlloc(target_mcxt, sizeof(MemoryContextCallback)));
-	}
-	PG_CATCH();
-	{
+	return yaap::postgres::InvokeWithCppToPgBridge([&]() -> uint64 {
+		std::unique_ptr<pg_yaap::OptimizerPlanBundle> owned_bundle(
+			static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr));
+		MemoryContext target_mcxt = (owner_mcxt != nullptr) ? owner_mcxt : CurrentMemoryContext;
+
+		pg_yaap::PlanRefCallbackArg *cb_arg = nullptr;
+		MemoryContextCallback *cb = nullptr;
+		yaap::postgres::InvokePgKernelCall([&]() {
+			cb_arg = static_cast<pg_yaap::PlanRefCallbackArg *>(
+				MemoryContextAlloc(target_mcxt, sizeof(pg_yaap::PlanRefCallbackArg)));
+			cb = static_cast<MemoryContextCallback *>(
+				MemoryContextAlloc(target_mcxt, sizeof(MemoryContextCallback)));
+		});
+
+		const uint64_t plan_id = pg_yaap::g_next_plan_id;
 		try
 		{
-			delete static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr);
+			auto &plans = pg_yaap::OptimizerPlans();
+			auto &entry = plans[plan_id];
+			entry.registered_mcxts.insert(target_mcxt);
+			entry.bundle = std::move(owned_bundle);
+			entry.refcount = 1;
 		}
 		catch (...)
 		{
+			try
+			{
+				pg_yaap::OptimizerPlans().erase(plan_id);
+			}
+			catch (...)
+			{
+			}
+			yaap::postgres::InvokePgKernelCall([&]() {
+				pfree(cb_arg);
+				pfree(cb);
+			});
+			throw;
 		}
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
 
-	const uint64_t plan_id = pg_yaap::g_next_plan_id;
-	bool registered = false;
-	try
-	{
-		std::unique_ptr<pg_yaap::OptimizerPlanBundle> owned_bundle(
-			static_cast<pg_yaap::OptimizerPlanBundle *>(bundle_ptr));
-		auto &plans = pg_yaap::OptimizerPlans();
-		auto &entry = plans[plan_id];
-		entry.bundle = std::move(owned_bundle);
-		entry.refcount = 1;
-		registered = true;
-	}
-	catch (...)
-	{
-		registered = false;
-	}
-	if (!registered)
-	{
-		pfree(cb_arg);
-		pfree(cb);
-		ereport(ERROR,
-				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("pg_yaap: out of memory registering optimizer plan")));
-	}
-
-	++pg_yaap::g_next_plan_id;
-	cb_arg->plan_id = plan_id;
-	cb->func = pg_yaap::OnPlanTagMemoryContextReset;
-	cb->arg = cb_arg;
-	MemoryContextRegisterResetCallback(target_mcxt, cb);
-	return static_cast<uint64>(plan_id);
+		++pg_yaap::g_next_plan_id;
+		cb_arg->plan_id = plan_id;
+		cb_arg->owner_mcxt = target_mcxt;
+		cb->func = pg_yaap::OnPlanTagMemoryContextReset;
+		cb->arg = cb_arg;
+		MemoryContextRegisterResetCallback(target_mcxt, cb);
+		return static_cast<uint64>(plan_id);
+	});
 }
 
 void
@@ -429,6 +454,9 @@ pg_yaap_retain_optimizer_plan_id(uint64 plan_id, MemoryContext owner_mcxt)
 			return;
 
 		MemoryContext target_mcxt = (owner_mcxt != nullptr) ? owner_mcxt : CurrentMemoryContext;
+		if (it->second.registered_mcxts.count(target_mcxt) != 0)
+			return;
+
 		pg_yaap::PlanRefCallbackArg *cb_arg = nullptr;
 		MemoryContextCallback *cb = nullptr;
 		yaap::postgres::InvokePgKernelCall([&]() {
@@ -437,7 +465,20 @@ pg_yaap_retain_optimizer_plan_id(uint64 plan_id, MemoryContext owner_mcxt)
 			cb = static_cast<MemoryContextCallback *>(
 				MemoryContextAlloc(target_mcxt, sizeof(MemoryContextCallback)));
 		});
+		try
+		{
+			it->second.registered_mcxts.insert(target_mcxt);
+		}
+		catch (...)
+		{
+			yaap::postgres::InvokePgKernelCall([&]() {
+				pfree(cb_arg);
+				pfree(cb);
+			});
+			throw;
+		}
 		cb_arg->plan_id = static_cast<uint64_t>(plan_id);
+		cb_arg->owner_mcxt = target_mcxt;
 		cb->func = pg_yaap::OnPlanTagMemoryContextReset;
 		cb->arg = cb_arg;
 		++it->second.refcount;

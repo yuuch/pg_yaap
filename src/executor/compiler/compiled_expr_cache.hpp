@@ -60,25 +60,39 @@ struct PreCompiledExprProgramEntry {
 	std::vector<yaap::core::SerializedFunctionBinding> func_bindings;
 	std::vector<uint8_t>                               host_func_blob;
 
+	uint16_t                                           max_scratch_slots = 0;
+
 	void StoreFrom(const yaap::core::ExprProgram &src)
 	{
-		exprs.assign(src.exprs.begin(), src.exprs.end());
-		steps.assign(src.steps.begin(), src.steps.end());
-		extra_args.assign(src.extra_args.begin(), src.extra_args.end());
-		const_bytes.assign(src.const_bytes.begin(), src.const_bytes.end());
-		func_bindings.assign(src.func_bindings.begin(), src.func_bindings.end());
-		host_func_blob.assign(src.host_func_blob.begin(), src.host_func_blob.end());
+		const auto ev = src.ExprsView();
+		const auto sv = src.StepsView();
+		const auto av = src.ExtraArgsView();
+		const auto cv = src.ConstBytesView();
+		const auto fv = src.FuncBindingsView();
+		const auto hv = src.HostFuncBlobView();
+		exprs.assign(ev.begin(), ev.end());
+		steps.assign(sv.begin(), sv.end());
+		extra_args.assign(av.begin(), av.end());
+		const_bytes.assign(cv.begin(), cv.end());
+		func_bindings.assign(fv.begin(), fv.end());
+		host_func_blob.assign(hv.begin(), hv.end());
+		max_scratch_slots = src.max_scratch_slots > 0
+			? src.max_scratch_slots
+			: src.ComputeMaxScratchSlots();
 	}
 
 	void RestoreTo(yaap::core::ExprProgram &dst) const
 	{
 		dst.ClearResolvedBindings();
+		dst.has_external_view = false;
+		dst.external_view = yaap::core::ExprProgramView{};
 		dst.exprs.assign(exprs.begin(), exprs.end());
 		dst.steps.assign(steps.begin(), steps.end());
 		dst.extra_args.assign(extra_args.begin(), extra_args.end());
 		dst.const_bytes.assign(const_bytes.begin(), const_bytes.end());
 		dst.func_bindings.assign(func_bindings.begin(), func_bindings.end());
 		dst.host_func_blob.assign(host_func_blob.begin(), host_func_blob.end());
+		dst.max_scratch_slots = max_scratch_slots;
 	}
 };
 

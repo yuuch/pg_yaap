@@ -264,7 +264,7 @@ PackSchemaDescriptor(yaap::core::CompiledPlanArenaBuilder &arena,
 }
 
 bool
-BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout &out)
+BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayoutSpec &out)
 {
 	TupleDataLayoutInit(&out);
 	for (const ColumnSchema &cs : columns)
@@ -285,7 +285,7 @@ bool
 BuildColumnOnlyLayoutForRefs(const std::vector<ColumnRef> &refs,
 				const std::vector<ColumnRef> &available_cols,
 				const std::vector<ColumnSchema> &available_schema,
-				TupleDataLayout &out)
+				TupleDataLayoutSpec &out)
 {
 	std::vector<ColumnSchema> ordered;
 	ordered.reserve(refs.size());
@@ -391,10 +391,10 @@ bool
 BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			     const std::vector<ColumnRef> &input_cols,
 			     const std::vector<ColumnSchema> &input_columns,
-			     const std::vector<AggFuncDesc> &agg_funcs,
+			     const std::vector<uint16_t> &agg_input_cols,
 			     const std::vector<TdcAggKind> &agg_kinds,
 			     const std::vector<int16_t> &agg_numeric_scales,
-			     TupleDataLayout &out,
+			     TupleDataLayoutSpec &out,
 			     const std::vector<uint16_t> *agg_state_widths,
 			     const std::vector<uint16_t> *agg_state_aligns,
 			     const std::vector<uint64_t> *agg_hashes)
@@ -432,9 +432,9 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 		(void) TupleDataLayoutAppendColumn(
 			&out, tdc_kind, cs.chunk_slot, cs.type_oid, numeric_scale, ColumnSchemaToTdcFlags(cs));
 	}
-	if (agg_funcs.size() != agg_kinds.size() || agg_funcs.size() != agg_numeric_scales.size())
+	if (agg_input_cols.size() != agg_kinds.size() || agg_input_cols.size() != agg_numeric_scales.size())
 		return false;
-	for (size_t i = 0; i < agg_funcs.size(); ++i)
+	for (size_t i = 0; i < agg_input_cols.size(); ++i)
 	{
 		const uint16_t custom_w = (agg_state_widths != nullptr && i < agg_state_widths->size())
 			? (*agg_state_widths)[i] : 0;
@@ -444,8 +444,7 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			? (*agg_hashes)[i] : 0;
 		(void) TupleDataLayoutAppendAggregate(&out,
 			agg_kinds[i],
-			agg_funcs[i].input_col_idx,
-			agg_funcs[i].agg_oid,
+			agg_input_cols[i],
 			agg_numeric_scales[i],
 			yaap::core::PhysicalType::INT64,
 			yaap::core::PhysicalType::INT64,
