@@ -463,8 +463,9 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	{
 		uint64 plan_id = pg_yaap_register_optimizer_plan_id(
 			optimizer_bundle, CurrentMemoryContext);
+		void *registered_bundle = pg_yaap_lookup_optimizer_plan_by_id(plan_id);
 		result = pg_yaap_build_plannedstmt(parse, plan_id);
-		pg_yaap_populate_plannedstmt_deps(result, parse, optimizer_bundle);
+		pg_yaap_populate_plannedstmt_deps(result, parse, registered_bundle);
 		return result;
 	}
 

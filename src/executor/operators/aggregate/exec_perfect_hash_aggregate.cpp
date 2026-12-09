@@ -977,7 +977,8 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 		++out.count;
 	}
 
-	if (out.count == 0 && global.payload->segment_backed && !global.segment_retired)
+	if (out.count == 0 && global.payload->segment_backed &&
+		!global.segment_retired && !global.payload->segment_retired)
 	{
 		auto *state = ResolveBufferState(ctx);
 		const buffer::YaapSegmentHandle handle{1, global.payload->segment_id,
@@ -986,8 +987,66 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 			global.payload->segment_arena_dp, handle))
 			ereport(ERROR, (errmsg("pg_yaap: perfect hash segment retire failed")));
 		global.segment_retired = true;
+		global.payload->segment_retired = true;
 	}
 	return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+}
+
+void
+ExecPerfectHashAggregate::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	if (ctx.dsa == nullptr)
+		return;
+	const dsa_pointer payload_dp = ResolveSharedPayloadDp();
+	PerfectHashAggSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	if (payload == nullptr)
+		return;
+
+	if (payload->segment_backed)
+	{
+		if (!payload->segment_retired)
+		{
+			auto *state = ResolveBufferState(ctx);
+			if (state != nullptr && DsaPointerIsValid(payload->segment_arena_dp))
+			{
+				const buffer::YaapSegmentHandle handle{1, payload->segment_id,
+					payload->segment_generation};
+				(void) buffer::YaapSharedSegmentRetire(ctx.dsa, state,
+					payload->segment_arena_dp, handle);
+			}
+			payload->segment_retired = true;
+		}
+		payload->global_tdc_dp = InvalidDsaPointer;
+	}
+	else if (DsaPointerIsValid(payload->global_tdc_dp))
+	{
+		dsa_free(ctx.dsa, payload->global_tdc_dp);
+		payload->global_tdc_dp = InvalidDsaPointer;
+	}
+
+	if (DsaPointerIsValid(payload->global_index_dp))
+	{
+		dsa_free(ctx.dsa, payload->global_index_dp);
+		payload->global_index_dp = InvalidDsaPointer;
+	}
+
+	if (DsaPointerIsValid(payload->local_partitions_registry_dp))
+	{
+		dsa_pointer *registry = ResolveLocalRegistry(ctx.dsa, payload);
+		if (registry != nullptr)
+		{
+			for (uint32_t slot = 0; slot < payload->local_state_slot_count; ++slot)
+			{
+				if (DsaPointerIsValid(registry[slot]))
+				{
+					dsa_free(ctx.dsa, registry[slot]);
+					registry[slot] = InvalidDsaPointer;
+				}
+			}
+		}
+		dsa_free(ctx.dsa, payload->local_partitions_registry_dp);
+		payload->local_partitions_registry_dp = InvalidDsaPointer;
+	}
 }
 
 std::unique_ptr<OperatorState>

@@ -149,7 +149,8 @@ struct PerfectHashAggSharedPayload
 	uint32_t    segment_id;
 	uint32_t    segment_generation;
 	bool        segment_backed;
-	uint8_t     _segment_pad[3];
+	bool        segment_retired;
+	uint8_t     _segment_pad[2];
 	dsa_pointer global_index_dp;              /* uint32_t[perfect_hash_capacity] */
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
 };

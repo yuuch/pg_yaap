@@ -78,7 +78,7 @@ check_zero_matches \
   src/postgres/extension/
 
 check_zero_matches \
-  "HeapScanDesc internal rs_* fields are restricted to physical_seq_scan*" \
+  "HeapScanDesc internal rs_* fields are restricted to exec_seq_scan*" \
   "\brs_(cbuf|vistuples|read_stream)\b" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/operators/scan/exec_seq_scan*' \

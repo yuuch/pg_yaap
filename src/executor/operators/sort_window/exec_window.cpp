@@ -3118,6 +3118,49 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 		return;
 	if (DsaPointerIsValid(wp->partitions_dp))
 	{
+		auto *parts = static_cast<WindowPartitionShared *>(
+			dsa_get_address(ctx.dsa, wp->partitions_dp));
+		auto *budget = ResolveBufferState(ctx);
+		if (parts != nullptr)
+		{
+			for (uint32_t p = 0; p < wp->partition_count; ++p)
+			{
+				const dsa_pointer head = static_cast<dsa_pointer>(
+					pg_atomic_exchange_u64(&parts[p].chains_head, InvalidDsaPointer));
+				for (dsa_pointer node_dp = head; DsaPointerIsValid(node_dp);)
+				{
+					auto *node = static_cast<const WindowChainNode *>(
+						dsa_get_address(ctx.dsa, node_dp));
+					const dsa_pointer next_node = node != nullptr ? node->next : InvalidDsaPointer;
+					if (node != nullptr && DsaPointerIsValid(node->data_desc))
+					{
+						const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
+						if (desc != nullptr && DsaPointerIsValid(desc->arena_dp) && budget != nullptr)
+						{
+							for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);)
+							{
+								auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
+									dsa_get_address(ctx.dsa, seg_dp));
+								const dsa_pointer next_seg = segment != nullptr
+									? segment->chain_next_dp
+									: InvalidDsaPointer;
+								if (segment != nullptr)
+								{
+									const buffer::YaapSegmentHandle handle{
+										segment->arena_id, segment->segment_id, segment->generation};
+									(void) buffer::YaapSharedSegmentRetire(
+										ctx.dsa, budget, desc->arena_dp, handle, true);
+								}
+								seg_dp = next_seg;
+							}
+						}
+						dsa_free(ctx.dsa, node->data_desc);
+					}
+					dsa_free(ctx.dsa, node_dp);
+					node_dp = next_node;
+				}
+			}
+		}
 		dsa_free(ctx.dsa, wp->partitions_dp);
 		wp->partitions_dp = InvalidDsaPointer;
 	}

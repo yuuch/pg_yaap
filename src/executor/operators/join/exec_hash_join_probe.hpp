@@ -60,6 +60,7 @@ public:
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
 	struct SharedChannelState *payload_channel() const noexcept override {
 		return secondary_channel();
 	}

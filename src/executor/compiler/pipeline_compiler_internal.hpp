@@ -40,6 +40,7 @@ extern "C" {
 #include "functions/function_registry.hpp"
 #include "operators/filter_proj/exec_limit.hpp"
 #include "operators/scan/exec_delim_scan.hpp"
+#include "operators/scan/exec_materialize.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
 #include "operators/sort_window/exec_window.hpp"
 #include "optimizer/physical/physical_plan.hpp"

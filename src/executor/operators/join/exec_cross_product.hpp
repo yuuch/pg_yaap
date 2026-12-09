@@ -67,6 +67,7 @@ public:
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
 
 	const TupleDataLayout          *right_payload_layout() const { return right_payload_layout_; }

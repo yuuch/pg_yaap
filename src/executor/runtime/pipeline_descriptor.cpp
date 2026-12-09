@@ -22,6 +22,7 @@ extern "C" {
 #include "operators/join/exec_cross_product.hpp"
 #include "operators/scan/exec_delim_scan.hpp"
 #include "operators/scan/exec_dummy_scan.hpp"
+#include "operators/scan/exec_materialize.hpp"
 #include "operators/filter_proj/exec_expand_rows.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
 #include "operators/filter_proj/exec_limit.hpp"

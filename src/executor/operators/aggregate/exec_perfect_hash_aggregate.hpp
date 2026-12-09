@@ -86,6 +86,7 @@ public:
 
 	std::unique_ptr<OperatorState>     GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType                 Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
+	void                               ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
 	const TupleDataLayout             *layout() const { return layout_; }
 	dsa_pointer                        layout_dp() const { return layout_dp_; }

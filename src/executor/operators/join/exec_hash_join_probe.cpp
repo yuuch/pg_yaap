@@ -1979,5 +1979,32 @@ void ExecHashJoinProbe::ReleaseAfterConsumerRun(ExecCtx &ctx) {
 	 * FINALIZE can reconstruct this source's GlobalState after RUN. */
 }
 
+void ExecHashJoinProbe::ReleaseAtQueryEnd(ExecCtx &ctx) {
+	if (ctx.dsa == nullptr) return;
+	auto *p = Payload(ctx, *this);
+	if (p != nullptr) {
+		if (!p->consumed) {
+			AbandonPostStreamDrain(ctx);
+			ReleaseAfterConsumerRun(ctx);
+		} else {
+			join_->ReleaseBuildPayloadAtQueryEnd(ctx);
+		}
+		if (DsaPointerIsValid(p->chains_dp)) {
+			dsa_free(ctx.dsa, p->chains_dp);
+			p->chains_dp = InvalidDsaPointer;
+		}
+		if (DsaPointerIsValid(p->pairs_dp)) {
+			dsa_free(ctx.dsa, p->pairs_dp);
+			p->pairs_dp = InvalidDsaPointer;
+		}
+		if (DsaPointerIsValid(p->layout_dp)) {
+			dsa_free(ctx.dsa, p->layout_dp);
+			p->layout_dp = InvalidDsaPointer;
+		}
+		return;
+	}
+	join_->ReleaseBuildPayloadAtQueryEnd(ctx);
+}
+
 } // namespace pipeline
 } // namespace pg_yaap
