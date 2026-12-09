@@ -313,7 +313,7 @@ bool AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
  * Bug P: serializes probe + (optional) append + group-col copy + agg merge
  * under aht->mutex so concurrent COMBINE workers cannot strand a
  * partially-populated row at the tail of the global TDC. Replaces the
- * pre-Bug-P pattern in PhysicalHashAggregate::Combine that did
+ * pre-Bug-P pattern in ExecHashAggregate::Combine that did
  * speculative AppendRow → FindOrInsert → RollbackLastAppend (rollback
  * was racy under wake-on-pop).
  *

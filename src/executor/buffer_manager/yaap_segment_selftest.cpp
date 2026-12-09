@@ -9,7 +9,7 @@ extern "C" {
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
-#include "operators/join/physical_hash_join_probe.hpp"
+#include "operators/join/exec_hash_join_probe.hpp"
 
 /* Regression: unrelated resident data above 75% must not empty all probe
  * tails. Quota exhaustion and actual allocation pressure must still flush. */

@@ -66,9 +66,9 @@ check_zero_matches \
   --glob '!src/executor/vector/deform_jit_host.cpp' \
   --glob '!src/executor/vector/data_chunk_deform.cpp' \
   --glob '!src/executor/operators/sink/output_sink.cpp' \
-  --glob '!src/executor/operators/scan/physical_seq_scan.cpp' \
-  --glob '!src/executor/operators/scan/physical_seq_scan.hpp' \
-  --glob '!src/executor/operators/scan/physical_seq_scan_read_stream.hpp' \
+  --glob '!src/executor/operators/scan/exec_seq_scan.cpp' \
+  --glob '!src/executor/operators/scan/exec_seq_scan.hpp' \
+  --glob '!src/executor/operators/scan/exec_seq_scan_read_stream.hpp' \
   src/
 
 check_zero_matches \
@@ -81,7 +81,7 @@ check_zero_matches \
   "HeapScanDesc internal rs_* fields are restricted to physical_seq_scan*" \
   "\brs_(cbuf|vistuples|read_stream)\b" \
   --glob '*.{h,hpp,c,cpp}' \
-  --glob '!src/executor/operators/scan/physical_seq_scan*' \
+  --glob '!src/executor/operators/scan/exec_seq_scan*' \
   src/
 
 check_zero_matches \

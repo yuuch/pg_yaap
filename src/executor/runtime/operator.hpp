@@ -21,7 +21,7 @@ public:
 
 /*
  * GlobalOperatorState — query-scoped, leader-owned state shared across all
- * workers running the same Operator instance. Used by the PhysicalOperator IR
+ * workers running the same Operator instance. Used by the ExecOperator IR
  * pipeline runtime.
  */
 class GlobalOperatorState : public virtual PgMemoryContextObject {

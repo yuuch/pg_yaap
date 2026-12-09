@@ -36,7 +36,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
@@ -197,8 +197,8 @@ ReleaseOperatorsAtQueryEnd(ExecCtx &ctx,
                            const PgVector<std::unique_ptr<Pipeline>> &pipelines)
 {
 	PgVector<OperatorId> seen_ids{PgMemoryContextAllocator<OperatorId>(ctx.mcxt)};
-	PgVector<PhysicalOperator *> seen_ptrs{PgMemoryContextAllocator<PhysicalOperator *>(ctx.mcxt)};
-	auto visit = [&](PhysicalOperator *op) {
+	PgVector<ExecOperator *> seen_ptrs{PgMemoryContextAllocator<ExecOperator *>(ctx.mcxt)};
+	auto visit = [&](ExecOperator *op) {
 		if (op == nullptr)
 			return;
 		const OperatorId oid = op->operator_id();
@@ -220,7 +220,7 @@ ReleaseOperatorsAtQueryEnd(ExecCtx &ctx,
 	{
 		if (pipeline_uptr == nullptr)
 			continue;
-		for (PhysicalOperator *op : pipeline_uptr->ops)
+		for (ExecOperator *op : pipeline_uptr->ops)
 			visit(op);
 		visit(pipeline_uptr->source);
 		visit(pipeline_uptr->sink);

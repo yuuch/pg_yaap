@@ -15,7 +15,7 @@ extern "C" {
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/execution_trace.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
@@ -47,7 +47,7 @@ bool PipelineNeedsExclusiveRun(const Pipeline &pipeline)
 		pipeline.sink->RequiresExclusivePipelineRun())
 		return true;
 	return std::any_of(pipeline.ops.begin(), pipeline.ops.end(),
-		[](const PhysicalOperator *op) {
+		[](const ExecOperator *op) {
 			return op->RequiresExclusivePipelineRun();
 		});
 }

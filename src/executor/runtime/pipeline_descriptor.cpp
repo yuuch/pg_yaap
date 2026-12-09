@@ -19,22 +19,22 @@ extern "C" {
 
 #include "runtime/dsm_control.hpp"
 #include "operators/sink/output_sink.hpp"
-#include "operators/join/physical_cross_product.hpp"
-#include "operators/scan/physical_delim_scan.hpp"
-#include "operators/scan/physical_dummy_scan.hpp"
-#include "operators/filter_proj/physical_expand_rows.hpp"
-#include "operators/filter_proj/physical_filter.hpp"
-#include "operators/filter_proj/physical_limit.hpp"
-#include "operators/aggregate/physical_hash_aggregate.hpp"
-#include "operators/join/physical_hash_join.hpp"
-#include "operators/join/physical_hash_join_probe.hpp"
-#include "runtime/physical_operator.hpp"
-#include "operators/sort_window/physical_order.hpp"
-#include "operators/aggregate/physical_perfect_hash_aggregate.hpp"
-#include "operators/filter_proj/physical_projection.hpp"
-#include "operators/scan/physical_seq_scan.hpp"
-#include "operators/sort_window/physical_top_n.hpp"
-#include "operators/sort_window/physical_window.hpp"
+#include "operators/join/exec_cross_product.hpp"
+#include "operators/scan/exec_delim_scan.hpp"
+#include "operators/scan/exec_dummy_scan.hpp"
+#include "operators/filter_proj/exec_expand_rows.hpp"
+#include "operators/filter_proj/exec_filter.hpp"
+#include "operators/filter_proj/exec_limit.hpp"
+#include "operators/aggregate/exec_hash_aggregate.hpp"
+#include "operators/join/exec_hash_join.hpp"
+#include "operators/join/exec_hash_join_probe.hpp"
+#include "runtime/exec_operator.hpp"
+#include "operators/sort_window/exec_order.hpp"
+#include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
+#include "operators/filter_proj/exec_projection.hpp"
+#include "operators/scan/exec_seq_scan.hpp"
+#include "operators/sort_window/exec_top_n.hpp"
+#include "operators/sort_window/exec_window.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
@@ -55,7 +55,7 @@ LookupChannelPayload(const SharedChannelState *channels,
 		pg_atomic_read_membarrier_u64(const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
 }
 
-static std::unique_ptr<PhysicalOperator>
+static std::unique_ptr<ExecOperator>
 ReconstructOp(const OpDescriptor &op,
               const void *plan_image_base,
               uint32_t plan_image_bytes,
@@ -75,7 +75,7 @@ ReconstructOp(const OpDescriptor &op,
 	{
 		case OpKind::SEQ_SCAN:
 		{
-			auto scan = std::make_unique<PhysicalSeqScan>(
+			auto scan = std::make_unique<ExecSeqScan>(
 				op.body.seq_scan.relid,
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.seq_scan.output_schema),
 				op.body.seq_scan.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
@@ -111,7 +111,7 @@ ReconstructOp(const OpDescriptor &op,
 			const dsa_pointer scan_dp = (stage_slots != nullptr && op.stage_id < num_stages)
 				? stage_slots[op.stage_id].aux_dp
 				: InvalidDsaPointer;
-			return std::make_unique<PhysicalMaterialize>(
+			return std::make_unique<ExecMaterialize>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.materialize.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.materialize.layout),
 				primary_payload_dp,
@@ -119,10 +119,10 @@ ReconstructOp(const OpDescriptor &op,
 		}
 
 		case OpKind::DELIM_SCAN:
-			return std::make_unique<PhysicalDelimScan>(primary_payload_dp);
+			return std::make_unique<ExecDelimScan>(primary_payload_dp);
 
 		case OpKind::DUMMY_SCAN:
-			return std::make_unique<PhysicalDummyScan>(primary_payload_dp);
+			return std::make_unique<ExecDummyScan>(primary_payload_dp);
 
 		case OpKind::VALUES_SCAN:
 		{
@@ -139,7 +139,7 @@ ReconstructOp(const OpDescriptor &op,
 						plan_image_base, plan_image_bytes, descs[i]));
 				}
 			}
-			return std::make_unique<PhysicalValuesScan>(
+			return std::make_unique<ExecValuesScan>(
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.values_scan.output_schema),
 				std::move(rows),
 				primary_payload_dp);
@@ -154,14 +154,14 @@ ReconstructOp(const OpDescriptor &op,
 			const auto *layout = ResolveArenaLayout(plan_image_base, plan_image_bytes, body.layout);
 			const dsa_pointer layout_dp = ResolveArenaDsaPointer(aligned_base_dp, body.layout);
 			if (op.kind == OpKind::PERFECT_HASH_AGGREGATE)
-				return std::make_unique<PhysicalPerfectHashAggregate>(
+				return std::make_unique<ExecPerfectHashAggregate>(
 					layout,
 					layout_dp,
 					primary_payload_dp,
 					body.max_groups,
 					body.perfect_hash_capacity);
 
-			return std::make_unique<PhysicalHashAggregate>(
+			return std::make_unique<ExecHashAggregate>(
 				layout,
 				layout_dp,
 				primary_payload_dp,
@@ -169,7 +169,7 @@ ReconstructOp(const OpDescriptor &op,
 		}
 
 		case OpKind::ORDER:
-			return std::make_unique<PhysicalOrder>(
+			return std::make_unique<ExecOrder>(
 				op.body.order.sort_keys.Resolve(plan_image_base, plan_image_bytes),
 				op.body.order.n_sort_keys,
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.order.key_layout),
@@ -185,7 +185,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.order.offset_param_slot);
 
 		case OpKind::TOP_N:
-			return std::make_unique<PhysicalTopN>(
+			return std::make_unique<ExecTopN>(
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.top_n.input_schema),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.top_n.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.top_n.layout),
@@ -196,7 +196,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.top_n.offset_rows);
 
 		case OpKind::WINDOW:
-			return std::make_unique<PhysicalWindow>(
+			return std::make_unique<ExecWindow>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.window.layout),
 				op.body.window.partition_keys.Resolve(plan_image_base, plan_image_bytes),
@@ -216,12 +216,12 @@ ReconstructOp(const OpDescriptor &op,
 				primary_payload_dp);
 
 		case OpKind::FILTER:
-			return std::make_unique<PhysicalFilter>(
+			return std::make_unique<ExecFilter>(
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.filter.program));
 
 		case OpKind::LIMIT:
-			return std::make_unique<PhysicalLimit>(
+			return std::make_unique<ExecLimit>(
 				op.body.limit.limit_count,
 				op.body.limit.limit_offset,
 				primary_payload_dp,
@@ -230,19 +230,19 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.limit.offset_param_slot);
 
 		case OpKind::EXPAND_ROWS:
-			return std::make_unique<PhysicalExpandRows>(
+			return std::make_unique<ExecExpandRows>(
 				ResolveArenaSchema(plan_image_base, plan_image_bytes, op.body.expand_rows.schema),
 				op.body.expand_rows.count_slot);
 
 		case OpKind::PROJECTION:
-			return std::make_unique<PhysicalProjection>(
+			return std::make_unique<ExecProjection>(
 				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
 					plan_image_base, plan_image_bytes, op.body.project.program));
 
 		case OpKind::HASH_JOIN:
 		case OpKind::HASH_JOIN_PROBE:
 		{
-			auto join = std::make_unique<PhysicalHashJoin>(
+			auto join = std::make_unique<ExecHashJoin>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_key_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.hash_join.left_key_layout),
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.right_key_layout),
@@ -276,12 +276,12 @@ ReconstructOp(const OpDescriptor &op,
 			join->set_null_aware_mark(op.body.hash_join.null_aware_mark != 0);
 			join->set_has_partition_probe(op.body.hash_join.has_partition_probe != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
-				return std::make_unique<PhysicalHashJoinProbe>(std::move(join));
+				return std::make_unique<ExecHashJoinProbe>(std::move(join));
 			return join;
 		}
 
 		case OpKind::CROSS_PRODUCT:
-			return std::make_unique<PhysicalCrossProduct>(
+			return std::make_unique<ExecCrossProduct>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.cross_product.right_payload_layout),
 				ResolveArenaDsaPointer(aligned_base_dp, op.body.cross_product.right_payload_layout),
 				op.body.cross_product.output_columns.Resolve(plan_image_base, plan_image_bytes),
@@ -295,7 +295,7 @@ ReconstructOp(const OpDescriptor &op,
 }
 
 static void
-BindChannelsForReconstructedOp(PhysicalOperator &op,
+BindChannelsForReconstructedOp(ExecOperator &op,
                                const OpDescriptor &desc,
                                SharedChannelState *channels,
                                uint32_t num_channels)
@@ -308,7 +308,7 @@ BindChannelsForReconstructedOp(PhysicalOperator &op,
 		: nullptr;
 	op.BindSharedChannels(primary, secondary);
 	if (desc.kind == OpKind::HASH_JOIN_PROBE)
-		static_cast<PhysicalHashJoinProbe &>(op).join().BindSharedChannels(primary, nullptr);
+		static_cast<ExecHashJoinProbe &>(op).join().BindSharedChannels(primary, nullptr);
 }
 
 }  /* namespace */
@@ -749,7 +749,7 @@ AttachOperatorKernels(const void *plan_image_base,
 
 	const dsa_pointer aligned_base_dp = ctl->plan_image_aligned_dp;
 
-	auto attach_stage = [&](Pipeline &pipe, const OpDescriptor &desc) -> PhysicalOperator * {
+	auto attach_stage = [&](Pipeline &pipe, const OpDescriptor &desc) -> ExecOperator * {
 		auto op = ReconstructOp(desc, plan_image_base, plan_image_bytes, aligned_base_dp,
 		                        stage_slots, num_stages, channels, num_channels,
 		                        runtime_filters, num_runtime_filters, exec_ctx);
@@ -775,7 +775,7 @@ AttachOperatorKernels(const void *plan_image_base,
 }
 
 void
-StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_dp)
+StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer payload_dp)
 {
 	if (op == nullptr)
 		return;
@@ -786,13 +786,13 @@ StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer payload_d
 }
 
 void
-ClearSharedPayloadOnDescriptor(const PhysicalOperator *op)
+ClearSharedPayloadOnDescriptor(const ExecOperator *op)
 {
 	StoreSharedPayloadOnDescriptor(op, InvalidDsaPointer);
 }
 
 dsa_pointer
-LoadSharedPayloadFromDescriptor(const PhysicalOperator *op)
+LoadSharedPayloadFromDescriptor(const ExecOperator *op)
 {
 	if (op == nullptr)
 		return InvalidDsaPointer;

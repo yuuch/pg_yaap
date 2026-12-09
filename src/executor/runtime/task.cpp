@@ -11,8 +11,8 @@ extern "C" {
 #include "vector/pg_data_chunk.hpp"
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
-#include "runtime/physical_operator.hpp"
-#include "operators/filter_proj/physical_limit.hpp"
+#include "runtime/exec_operator.hpp"
+#include "operators/filter_proj/exec_limit.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -40,7 +40,7 @@ EnsureSharedStates(ProcessPipelineSharedState &shared, Pipeline &pipeline, ExecC
 	if (shared.global_ops.empty())
 	{
 		shared.global_ops.reserve(pipeline.ops.size());
-		for (PhysicalOperator *op : pipeline.ops)
+		for (ExecOperator *op : pipeline.ops)
 			shared.global_ops.push_back(op->GetGlobalOperatorState(ctx));
 	}
 }
@@ -57,7 +57,7 @@ InitRunLocalStates(RunTaskExecState &run,
 	run.local_sink = pipeline.sink->GetLocalSinkState(ctx, *shared.global_sink);
 	run.local_ops.clear();
 	run.local_ops.reserve(pipeline.ops.size());
-	for (PhysicalOperator *op : pipeline.ops)
+	for (ExecOperator *op : pipeline.ops)
 		run.local_ops.push_back(op->GetOperatorState(ctx));
 }
 
@@ -69,7 +69,7 @@ EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline
 
 	const bool needs_stable_outputs = std::any_of(
 		pipeline.ops.begin(), pipeline.ops.end(),
-		[](const PhysicalOperator *op) { return op->RequiresStableOperatorOutput(); });
+		[](const ExecOperator *op) { return op->RequiresStableOperatorOutput(); });
 
 	if (needs_stable_outputs)
 	{
@@ -139,7 +139,7 @@ private:
 
 inline void
 RecordOpStats(ExecCtx &ctx,
-              const PhysicalOperator *op,
+              const ExecOperator *op,
               uint64_t rows,
               bool has_start,
               const instr_time &start)
@@ -213,7 +213,7 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		return DrainResult::NEED_MORE_INPUT;
 	}
 
-	PhysicalOperator *op = pipeline.ops[op_idx];
+	ExecOperator *op = pipeline.ops[op_idx];
 	if (!op->AcceptsEncodedVectors() && input.is_encoded())
 	{
 		input.flatten();
@@ -236,18 +236,18 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
 		{
-			if (op->type() == PhysicalOperatorType::LIMIT &&
+			if (op->type() == ExecOperatorType::LIMIT &&
 				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
 			{
 				bool has_stateful_downstream = false;
 				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
 				{
-					const PhysicalOperator *down = pipeline.ops[k];
-					const PhysicalOperatorType dtype = down->type();
+					const ExecOperator *down = pipeline.ops[k];
+					const ExecOperatorType dtype = down->type();
 					if (down->HasFinalExecute() ||
-						dtype == PhysicalOperatorType::HASH_JOIN_PROBE ||
-						dtype == PhysicalOperatorType::HASH_JOIN ||
-						dtype == PhysicalOperatorType::CROSS_PRODUCT)
+						dtype == ExecOperatorType::HASH_JOIN_PROBE ||
+						dtype == ExecOperatorType::HASH_JOIN ||
+						dtype == ExecOperatorType::CROSS_PRODUCT)
 					{
 						has_stateful_downstream = true;
 						break;
@@ -291,18 +291,18 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
 		{
-			if (op->type() == PhysicalOperatorType::LIMIT &&
+			if (op->type() == ExecOperatorType::LIMIT &&
 				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
 			{
 				bool has_stateful_downstream = false;
 				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
 				{
-					const PhysicalOperator *down = pipeline.ops[k];
-					const PhysicalOperatorType dtype = down->type();
+					const ExecOperator *down = pipeline.ops[k];
+					const ExecOperatorType dtype = down->type();
 					if (down->HasFinalExecute() ||
-						dtype == PhysicalOperatorType::HASH_JOIN_PROBE ||
-						dtype == PhysicalOperatorType::HASH_JOIN ||
-						dtype == PhysicalOperatorType::CROSS_PRODUCT)
+						dtype == ExecOperatorType::HASH_JOIN_PROBE ||
+						dtype == ExecOperatorType::HASH_JOIN ||
+						dtype == ExecOperatorType::CROSS_PRODUCT)
 					{
 						has_stateful_downstream = true;
 						break;
@@ -462,7 +462,7 @@ PipelineRunTask::Execute()
 					++run.final_op_index;
 				if (run.final_op_index == pipeline_->ops.size())
 					return finish_drain();
-				PhysicalOperator *op = pipeline_->ops[run.final_op_index];
+				ExecOperator *op = pipeline_->ops[run.final_op_index];
 				src_chunk.reset();
 				instr_time start{};
 				if (timing)
@@ -559,19 +559,19 @@ PipelineRunTask::Execute()
 	 * SELECT * FROM (VALUES (1, 1/0)) v LIMIT 0). */
 	for (size_t op_i = 0; op_i < pipeline_->ops.size(); ++op_i)
 	{
-		if (pipeline_->ops[op_i]->type() != PhysicalOperatorType::LIMIT)
+		if (pipeline_->ops[op_i]->type() != ExecOperatorType::LIMIT)
 			continue;
-		const auto *lim = static_cast<const PhysicalLimit *>(pipeline_->ops[op_i]);
+		const auto *lim = static_cast<const ExecLimit *>(pipeline_->ops[op_i]);
 		if (!lim->has_limit() || lim->limit_count() != 0)
 			continue;
 		bool has_stateful_downstream = false;
 		for (size_t k = op_i + 1; k < pipeline_->ops.size(); ++k)
 		{
-			const PhysicalOperator *down = pipeline_->ops[k];
+			const ExecOperator *down = pipeline_->ops[k];
 			if (down->HasFinalExecute() ||
-			    down->type() == PhysicalOperatorType::HASH_JOIN_PROBE ||
-			    down->type() == PhysicalOperatorType::HASH_JOIN ||
-			    down->type() == PhysicalOperatorType::CROSS_PRODUCT)
+			    down->type() == ExecOperatorType::HASH_JOIN_PROBE ||
+			    down->type() == ExecOperatorType::HASH_JOIN ||
+			    down->type() == ExecOperatorType::CROSS_PRODUCT)
 			{
 				has_stateful_downstream = true;
 				break;
@@ -606,7 +606,7 @@ PipelineRunTask::Execute()
 				++run.final_op_index;
 			if (run.final_op_index == pipeline_->ops.size())
 				return finish_run();
-			PhysicalOperator *op = pipeline_->ops[run.final_op_index];
+			ExecOperator *op = pipeline_->ops[run.final_op_index];
 			src_chunk.reset();
 			instr_time start{};
 			if (timing)

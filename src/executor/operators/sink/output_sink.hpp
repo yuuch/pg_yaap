@@ -12,7 +12,7 @@ extern "C" {
 }
 
 #include "runtime/pipeline_descriptor.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -129,13 +129,13 @@ public:
 	bool                 leased_oversized = false;
 };
 
-class OutputSink final : public PhysicalOperator {
+class OutputSink final : public ExecOperator {
 public:
 	OutputSink(const SchemaDescriptor *input_schema,
 	           const TupleDataLayout *layout,
 	           dsa_pointer layout_dp,
 	           dsa_pointer shared_payload_dp)
-		: PhysicalOperator(PhysicalOperatorType::OUTPUT)
+		: ExecOperator(ExecOperatorType::OUTPUT)
 		, input_schema_(input_schema)
 		, layout_(layout)
 		, layout_dp_(layout_dp)

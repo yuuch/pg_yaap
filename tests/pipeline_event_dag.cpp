@@ -22,7 +22,7 @@ extern "C" {
 
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
@@ -214,10 +214,10 @@ struct SharedMockState {
 struct MockGlobalSource : GlobalSourceState {};
 struct MockGlobalSink : GlobalSinkState {};
 
-class MockSourceOp final : public PhysicalOperator {
+class MockSourceOp final : public ExecOperator {
 public:
     MockSourceOp(int max_threads, bool parallel)
-        : PhysicalOperator(PhysicalOperatorType::SEQ_SCAN),
+        : ExecOperator(ExecOperatorType::SEQ_SCAN),
           max_threads_(max_threads), parallel_(parallel) {}
 
     bool IsSource() const override { return true; }
@@ -232,11 +232,11 @@ private:
     bool parallel_;
 };
 
-class MockSinkOp final : public PhysicalOperator {
+class MockSinkOp final : public ExecOperator {
 public:
     MockSinkOp(int max_threads, SinkTaskPlan combine_plan, SinkTaskPlan finalize_plan,
                bool combine_trivial = false)
-        : PhysicalOperator(PhysicalOperatorType::OUTPUT),
+        : ExecOperator(ExecOperatorType::OUTPUT),
           max_threads_(max_threads),
           combine_plan_(combine_plan),
           finalize_plan_(finalize_plan),
@@ -316,14 +316,14 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
         total_stages += static_cast<uint32_t>(2 + p->ops.size());
     const auto stages_slice = arena.AllocateSlice<OpDescriptor>(total_stages);
 
-    std::unordered_map<const PhysicalOperator *, OperatorId> op_ids;
-    auto get_oid = [&](const PhysicalOperator *op) -> OperatorId {
+    std::unordered_map<const ExecOperator *, OperatorId> op_ids;
+    auto get_oid = [&](const ExecOperator *op) -> OperatorId {
         return op_ids.emplace(op, static_cast<OperatorId>(op_ids.size())).first->second;
     };
     StageId next_sid = 0;
     for (const auto &p : pipelines) {
         const uint32_t stage_offset = next_sid;
-        auto emit = [&](const PhysicalOperator *op) {
+        auto emit = [&](const ExecOperator *op) {
             OpDescriptor d{};
             d.operator_id = get_oid(op);
             d.stage_id = next_sid;
@@ -332,7 +332,7 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
             arena.MutableSlicePtr(stages_slice)[next_sid++] = d;
         };
         emit(p->source);
-        for (const PhysicalOperator *mid : p->ops) emit(mid);
+        for (const ExecOperator *mid : p->ops) emit(mid);
         emit(p->sink);
         std::vector<uint32_t> dep_ids;
         if (auto it = deps.find(p->id); it != deps.end()) {
@@ -699,10 +699,10 @@ static void TestDispatchPriorityFinalizeCombineRun() {
 }
 
 static void TestConcurrentPartialWidthAndExclusiveGate() {
-    class ExclusiveMockOp final : public PhysicalOperator {
+    class ExclusiveMockOp final : public ExecOperator {
     public:
         ExclusiveMockOp(int *activated_count, int *released_count)
-            : PhysicalOperator(PhysicalOperatorType::FILTER),
+            : ExecOperator(ExecOperatorType::FILTER),
               activated_count_(activated_count),
               released_count_(released_count) {}
         bool RequiresExclusivePipelineRun() const override { return true; }
@@ -775,9 +775,9 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
 }
 
 static void TestMultiStageOperatorRunWaves() {
-    class MultiStageMockOp final : public PhysicalOperator {
+    class MultiStageMockOp final : public ExecOperator {
     public:
-        MultiStageMockOp() : PhysicalOperator(PhysicalOperatorType::FILTER) {}
+        MultiStageMockOp() : ExecOperator(ExecOperatorType::FILTER) {}
         OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &, uint32_t max_workers) override {
             if (pre_step++ == 0)
                 return {RunSubKind::OP_PREPARE, std::min<uint32_t>(max_workers, 3)};
@@ -795,9 +795,9 @@ static void TestMultiStageOperatorRunWaves() {
         int post_step = 0;
     };
 
-    class RecordCombineSinkOp final : public PhysicalOperator {
+    class RecordCombineSinkOp final : public ExecOperator {
     public:
-        RecordCombineSinkOp() : PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE) {}
+        RecordCombineSinkOp() : ExecOperator(ExecOperatorType::HASH_AGGREGATE) {}
         bool IsSink() const override { return true; }
         int MaxThreads(ExecCtx &) const override { return 4; }
         SinkTaskPlan GetCombineTaskPlan(ExecCtx &, uint32_t run_tasks) const override {

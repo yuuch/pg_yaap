@@ -39,7 +39,7 @@ namespace pg_yaap {
 
 namespace pipeline {
 
-class  PhysicalOperator;
+class  ExecOperator;
 struct Pipeline;
 struct ExecCtx;
 struct PipelineSharedControl;        /* defined in dsm_control.hpp */
@@ -322,7 +322,7 @@ static constexpr uint32_t MAX_HASH_JOIN_RUNTIME_FILTERS = 2;
 
 /*
  * Mutable DSA-resident runtime Bloom + Min/Max filter produced by a
- * PhysicalHashJoin build pipeline and consumed by an upstream PhysicalSeqScan.
+ * ExecHashJoin build pipeline and consumed by an upstream ExecSeqScan.
  */
 struct HashJoinRuntimeFilter {
 	slock_t                  mutex;
@@ -367,7 +367,7 @@ RuntimeFilterWordMask(uint64_t h)
 	       (UINT64_C(1) << ((h >> 12) & 63u));
 }
 
-/* Resolved runtime attachment passed to PhysicalSeqScan::AttachRuntimeFilter. */
+/* Resolved runtime attachment passed to ExecSeqScan::AttachRuntimeFilter. */
 struct SeqScanRuntimeFilterDesc {
 	dsa_pointer              filter_dp;    /* HashJoinRuntimeFilter * in DSA */
 	uint16_t                 attno;        /* 1-based PG attribute number */
@@ -989,9 +989,9 @@ struct alignas(64) CompiledPlanHeader {
 
 /* Stage / SharedChannelState access helpers. */
 const char *OpKindName(OpKind kind) noexcept;
-void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
-dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
-void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
+void        StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer dp);
+dsa_pointer LoadSharedPayloadFromDescriptor(const ExecOperator *op);
+void        ClearSharedPayloadOnDescriptor(const ExecOperator *op);
 
 /* Serialize or clone a variable-length TupleDataLayout into DSA for dynamic runtime use. */
 dsa_pointer SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa);
