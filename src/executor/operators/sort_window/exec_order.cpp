@@ -22,7 +22,7 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/temporal_compare.hpp"
 #include "vector/pg_data_chunk.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_ops.hpp"

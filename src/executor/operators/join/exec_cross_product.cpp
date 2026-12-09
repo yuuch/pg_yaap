@@ -10,7 +10,7 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/execution_slots.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"

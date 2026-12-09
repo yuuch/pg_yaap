@@ -8,7 +8,7 @@ extern "C" {
 #include <cstring>
 
 #include "vector/pg_data_chunk.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
 namespace pg_yaap {

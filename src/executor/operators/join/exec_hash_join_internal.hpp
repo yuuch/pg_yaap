@@ -20,7 +20,7 @@ extern "C" {
 #include <string_view>
 
 #include "vector/pg_data_chunk.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
