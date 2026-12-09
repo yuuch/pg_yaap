@@ -57,7 +57,7 @@ struct OrderSharedPayload
 class OrderGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area             *dsa = nullptr;
-	OpDescriptor         *desc = nullptr;
+	const OpDescriptor         *desc = nullptr;
 	dsa_pointer           sort_keys_dp = InvalidDsaPointer;
 	dsa_pointer           key_layout_dp = InvalidDsaPointer;
 	dsa_pointer           payload_layout_dp = InvalidDsaPointer;
@@ -120,7 +120,7 @@ public:
 	                       dsa_pointer payload_layout_dp = InvalidDsaPointer,
 	                       dsa_pointer shared_payload_dp = InvalidDsaPointer,
 	                       uint32_t max_rows = 256,
-	                       OpDescriptor *desc = nullptr,
+	                       const OpDescriptor *desc = nullptr,
 	                       uint64_t limit_count = 0,
 	                       uint64_t limit_offset = 0,
 	                       bool limit_with_ties = false,
@@ -141,7 +141,6 @@ public:
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 	bool CombineIsTrivial() const override { return true; }
 
@@ -169,8 +168,7 @@ public:
 	uint64_t                           limit_offset() const { return limit_offset_; }
 	bool                               limit_with_ties() const { return limit_with_ties_; }
 	bool                               has_limit() const { return has_limit_; }
-	OpDescriptor                      *desc() const { return desc_; }
-	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor                      *desc() const { return desc_; }
 
 private:
 	dsa_pointer   sort_keys_dp_;
@@ -183,7 +181,7 @@ private:
 	uint64_t      limit_offset_;
 	bool          limit_with_ties_;
 	bool          has_limit_;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 
 };
 

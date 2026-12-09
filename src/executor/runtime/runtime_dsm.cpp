@@ -117,8 +117,15 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->magic = PIPELINE_DSM_MAGIC;
 	control->num_pipelines = 0;
 	control->plan_image_root = InvalidDsaPointer;
+	control->plan_image_aligned_dp = InvalidDsaPointer;
 	control->plan_image_bytes = 0;
 	control->plan_image_align_pad = 0;
+	control->stage_slots_root = InvalidDsaPointer;
+	control->num_stages = 0;
+	control->shared_channels_root = InvalidDsaPointer;
+	control->num_shared_channels = 0;
+	control->runtime_filters_root = InvalidDsaPointer;
+	control->num_runtime_filters = 0;
 	control->runtime_params_root = InvalidDsaPointer;
 	control->num_runtime_params = 0;
 	control->runtime_param_str_root = InvalidDsaPointer;

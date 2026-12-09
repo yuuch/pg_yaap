@@ -12,6 +12,7 @@ extern "C" {
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/physical_operator.hpp"
+#include "operators/filter_proj/physical_limit.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -147,14 +148,13 @@ RecordOpStats(ExecCtx &ctx,
 		return;
 	if (!DsaPointerIsValid(ctx.control->stage_slots_root))
 		return;
-	OpDescriptor *desc = GetOperatorDescriptor(op);
-	if (desc == nullptr || desc->stage_id >= ctx.control->num_stages)
+	if (op == nullptr || op->stage_id() >= ctx.control->num_stages)
 		return;
 	auto *slots = static_cast<StageExecSlot *>(
 		dsa_get_address(ctx.dsa, ctx.control->stage_slots_root));
 	if (slots == nullptr)
 		return;
-	OpRuntimeStats &stats = slots[desc->stage_id].stats;
+	OpRuntimeStats &stats = slots[op->stage_id()].stats;
 	pg_atomic_fetch_add_u64(&stats.calls, 1);
 	if (rows > 0)
 		pg_atomic_fetch_add_u64(&stats.rows_out, rows);
@@ -554,6 +554,35 @@ PipelineRunTask::Execute()
 		ReleaseRunChunks(rt, run);
 		return TaskExecutionResult::TASK_FINISHED;
 	};
+
+	/* Short-circuit LIMIT 0 before pulling from source (lazy SQL semantics, e.g.
+	 * SELECT * FROM (VALUES (1, 1/0)) v LIMIT 0). */
+	for (size_t op_i = 0; op_i < pipeline_->ops.size(); ++op_i)
+	{
+		if (pipeline_->ops[op_i]->type() != PhysicalOperatorType::LIMIT)
+			continue;
+		const auto *lim = static_cast<const PhysicalLimit *>(pipeline_->ops[op_i]);
+		if (!lim->has_limit() || lim->limit_count() != 0)
+			continue;
+		bool has_stateful_downstream = false;
+		for (size_t k = op_i + 1; k < pipeline_->ops.size(); ++k)
+		{
+			const PhysicalOperator *down = pipeline_->ops[k];
+			if (down->HasFinalExecute() ||
+			    down->type() == PhysicalOperatorType::HASH_JOIN_PROBE ||
+			    down->type() == PhysicalOperatorType::HASH_JOIN ||
+			    down->type() == PhysicalOperatorType::CROSS_PRODUCT)
+			{
+				has_stateful_downstream = true;
+				break;
+			}
+		}
+		if (!has_stateful_downstream)
+		{
+			mark_sink_saturated();
+			return finish_run();
+		}
+	}
 
 	bool sink_saturated = false;
 	for (;;)

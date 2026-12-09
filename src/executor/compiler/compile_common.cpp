@@ -1,4 +1,4 @@
-#include "translator/yaap_pipeline_init_internal.hpp"
+#include "compiler/pipeline_compiler_internal.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
@@ -14,7 +14,7 @@ extern "C" {
 #include <cctype>
 #include <cstdlib>
 
-namespace pg_yaap::optimizer_translator_detail {
+namespace pg_yaap::compiler_detail {
 
 bool
 BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
@@ -196,29 +196,6 @@ UseInt32CharDecodeForType(Oid type_oid, int32 typmod)
 	return yaap::postgres::PgEdgeCodec::IsPgSingleByteCharType(type_oid, typmod);
 }
 
-dsa_pointer
-BuildFilterArray(dsa_area *dsa, const void *data, size_t elem_size, size_t count)
-{
-	if (count == 0)
-		return InvalidDsaPointer;
-	dsa_pointer dp = dsa_allocate0(dsa, elem_size * count);
-	if (!DsaPointerIsValid(dp))
-		return InvalidDsaPointer;
-	std::memcpy(dsa_get_address(dsa, dp), data, elem_size * count);
-	return dp;
-}
-
-dsa_pointer
-BuildCharArray(dsa_area *dsa, const std::vector<char> &bytes)
-{
-	if (bytes.empty())
-		return InvalidDsaPointer;
-	dsa_pointer dp = dsa_allocate0(dsa, bytes.size());
-	if (!DsaPointerIsValid(dp))
-		return InvalidDsaPointer;
-	std::memcpy(dsa_get_address(dsa, dp), bytes.data(), bytes.size());
-	return dp;
-}
 
 uint32_t
 EstimateOutputRows(QueryDesc *qd)
@@ -565,24 +542,22 @@ LookupNamedExprInputColumn(const BoundColumnRefExpression *expr,
 }
 
 bool
-ApplyCompiledFilters(OptimizerNodeTranslation node,
+ApplyCompiledFilters(CompiledStream node,
 					 const std::vector<Expression *> &filters,
-					 PgYaapQueryState *state,
-					 OptimizerNodeTranslation &out,
-					 const yaap::core::RuntimeValueResolver *runtime_resolver,
-					 const yaap::core::RuntimeParamBinder *runtime_param_binder,
-					 const PreCompiledPlanCache *expr_cache)
+					 LoweringContext &lctx,
+					 CompiledStream &out)
 {
 	if (filters.empty())
 	{
 		out = std::move(node);
 		return true;
 	}
-	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
+	if (lctx.builder == nullptr || !node.valid())
 		return false;
 
 	yaap::core::ExprProgram filter_program;
-	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program, runtime_resolver, runtime_param_binder, expr_cache))
+	if (!CompileOptimizerFilterProgram(filters, &node.outputs, node.cols, node.schema, filter_program,
+									   lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache))
 		return false;
 	if (filter_program.exprs.empty())
 	{
@@ -590,49 +565,43 @@ ApplyCompiledFilters(OptimizerNodeTranslation node,
 		return true;
 	}
 
-	dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
-	if (!DsaPointerIsValid(input_schema_dp))
+	const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), node.schema);
+	if (input_schema_off.empty())
 		return false;
 
-	auto filter_op = std::make_unique<PipelineFilter>(
-		input_schema_dp,
-		std::move(filter_program));
-	filter_op->AddChild(std::move(node.op));
-	node.op = std::move(filter_op);
+	pipeline::OpDescriptor desc{};
+	desc.kind = pipeline::OpKind::FILTER;
+	desc.body.filter.input_schema = input_schema_off;
+	desc.body.filter.program = lctx.builder->arena().PackExprProgram(filter_program);
+	lctx.builder->AppendMidOp(node.pipeline_id, desc, false);
 	out = std::move(node);
 	return true;
 }
 
 bool
-ApplyPostAggregateFilters(OptimizerNodeTranslation node,
+ApplyPostAggregateFilters(CompiledStream node,
 						  const PhysicalHashAggregate &source_agg,
 						  const std::vector<Expression *> &filters,
-						  PgYaapQueryState *state,
-						  OptimizerNodeTranslation &out,
-						  const yaap::core::RuntimeValueResolver *runtime_resolver,
-						  const yaap::core::RuntimeParamBinder *runtime_param_binder,
-						  const PreCompiledPlanCache *expr_cache)
+						  LoweringContext &lctx,
+						  CompiledStream &out)
 {
 	(void) source_agg;
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder, expr_cache);
+	return ApplyCompiledFilters(std::move(node), filters, lctx, out);
 }
 
 bool
-ApplyPipelineFilters(OptimizerNodeTranslation node,
+ApplyPipelineFilters(CompiledStream node,
 					const PhysicalOperator *source_op,
 					const std::vector<Expression *> &filters,
-					PgYaapQueryState *state,
-					OptimizerNodeTranslation &out,
-					const yaap::core::RuntimeValueResolver *runtime_resolver,
-					const yaap::core::RuntimeParamBinder *runtime_param_binder,
-					const PreCompiledPlanCache *expr_cache)
+					LoweringContext &lctx,
+					CompiledStream &out)
 {
 	if (filters.empty())
 	{
 		out = std::move(node);
 		return true;
 	}
-	if (state == nullptr || state->runtime_dsa == nullptr || node.op == nullptr)
+	if (lctx.builder == nullptr || !node.valid())
 		return false;
 
 	std::vector<std::unique_ptr<Expression>> rewritten_storage;
@@ -649,26 +618,27 @@ ApplyPipelineFilters(OptimizerNodeTranslation node,
 	}
 
 	yaap::core::ExprProgram rewritten_program;
-	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program, runtime_resolver, runtime_param_binder))
+	if (CompileOptimizerFilterProgram(rewritten_filters, &node.outputs, node.cols, node.schema, rewritten_program,
+									  lctx.runtime_resolver, lctx.runtime_param_binder))
 	{
 		if (rewritten_program.exprs.empty())
 		{
 			out = std::move(node);
 			return true;
 		}
-		dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(node.schema, state->runtime_dsa);
-		if (!DsaPointerIsValid(input_schema_dp))
+		const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(lctx.builder->arena(), node.schema);
+		if (input_schema_off.empty())
 			return false;
-		auto filter_op = std::make_unique<PipelineFilter>(
-			input_schema_dp,
-			std::move(rewritten_program));
-		filter_op->AddChild(std::move(node.op));
-		node.op = std::move(filter_op);
+		pipeline::OpDescriptor desc{};
+		desc.kind = pipeline::OpKind::FILTER;
+		desc.body.filter.input_schema = input_schema_off;
+		desc.body.filter.program = lctx.builder->arena().PackExprProgram(rewritten_program);
+		lctx.builder->AppendMidOp(node.pipeline_id, desc, false);
 		out = std::move(node);
 		return true;
 	}
 
-	return ApplyCompiledFilters(std::move(node), filters, state, out, runtime_resolver, runtime_param_binder, expr_cache);
+	return ApplyCompiledFilters(std::move(node), filters, lctx, out);
 }
 
 bool
@@ -676,69 +646,6 @@ IsComparisonName(const std::string &name)
 {
 	return name == "<" || name == "<=" || name == "=" || name == ">=" || name == ">" || name == "<>" ||
 		   name == "!=" || name == "~~" || name == "like";
-}
-
-bool
-TryParseUInt64(const std::string &text, uint64_t &out)
-{
-	const char *ptr = text.c_str();
-	char *end = nullptr;
-	errno = 0;
-	unsigned long long value = std::strtoull(ptr, &end, 10);
-	if (errno != 0 || end == ptr)
-		return false;
-	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
-		++end;
-	if (*end != '\0')
-		return false;
-	out = static_cast<uint64_t>(value);
-	return true;
-}
-
-bool
-IsLimitCoercionFunction(const std::string &name)
-{
-	return yaap::core::IsNumericCoercionCastName(name);
-}
-
-bool
-TryParseLimitExpression(const Expression *expr, uint64_t &out)
-{
-	if (expr == nullptr)
-		return false;
-	if (expr->type == ExpressionType::BOUND_CONSTANT)
-	{
-		const auto *c = static_cast<const BoundConstantExpression *>(expr);
-		if (c->IsNull())
-			return false;
-		if (c->val.HasInt64())
-		{
-			const int64_t val = c->val.GetInt64();
-			if (val < 0)
-				return false;
-			out = static_cast<uint64_t>(val);
-			return true;
-		}
-		return TryParseUInt64(c->Text(), out);
-	}
-	if (expr->type == ExpressionType::BOUND_CAST)
-	{
-		const auto *cast = static_cast<const BoundCastExpression *>(expr);
-		if (cast->child != nullptr &&
-			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
-			return TryParseLimitExpression(cast->child.get(), out);
-		return false;
-	}
-	if (expr->type == ExpressionType::BOUND_FUNCTION)
-	{
-		const auto *func = static_cast<const BoundFunctionExpression *>(expr);
-		if (func->children.size() == 1 &&
-			(IsLimitCoercionFunction(func->function_name) ||
-			 (func->function_name == "cast" &&
-			  (func->return_type.IsNumericOrInt() || func->return_type.IsFloatingPoint()))))
-			return TryParseLimitExpression(func->children[0].get(), out);
-	}
-	return false;
 }
 
 static bool
@@ -754,37 +661,29 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 		out_val = 0;
 		return true;
 	}
-	if (expr->type == ExpressionType::BOUND_CONSTANT)
+	const auto *inner = yaap::core::UnwrapLimitCoercionExpr(expr);
+	if (inner == nullptr)
+		return false;
+	if (inner->type == ExpressionType::BOUND_CONSTANT)
 	{
-		const auto *c = static_cast<const BoundConstantExpression *>(expr);
+		const auto *c = static_cast<const BoundConstantExpression *>(inner);
 		if (c->IsNull())
 		{
 			out_is_null = true;
 			out_val = 0;
 			return true;
 		}
-		if (c->val.HasInt64())
-		{
-			const int64_t val = c->val.GetInt64();
-			if (val < 0)
-				return false;
-			out_is_null = false;
-			out_val = static_cast<uint64_t>(val);
-			return true;
-		}
-		if (TryParseUInt64(c->Text(), out_val))
-		{
-			out_is_null = false;
-			return true;
-		}
-		return false;
+		if (!yaap::core::TryParseLimitConstantUInt64(inner, out_val))
+			return false;
+		out_is_null = false;
+		return true;
 	}
-	if (expr->type == ExpressionType::BOUND_PARAM)
+	if (inner->type == ExpressionType::BOUND_PARAM)
 	{
 		if (runtime_resolver == nullptr || !(*runtime_resolver))
 			return false;
 		yaap::core::Value rv;
-		if (!(*runtime_resolver)(*expr, rv))
+		if (!(*runtime_resolver)(*inner, rv))
 			return false;
 		if (rv.IsNull())
 		{
@@ -832,23 +731,6 @@ TryResolveLimitRuntimeSpec(const Expression *expr,
 		out_is_null = false;
 		out_val = static_cast<uint64_t>(sval);
 		return true;
-	}
-	if (expr->type == ExpressionType::BOUND_CAST)
-	{
-		const auto *cast = static_cast<const BoundCastExpression *>(expr);
-		if (cast->child != nullptr &&
-			(cast->return_type.IsNumericOrInt() || cast->return_type.IsFloatingPoint()))
-			return TryResolveLimitRuntimeSpec(cast->child.get(), is_offset, runtime_resolver, out_is_null, out_val);
-		return false;
-	}
-	if (expr->type == ExpressionType::BOUND_FUNCTION)
-	{
-		const auto &func = *static_cast<const BoundFunctionExpression *>(expr);
-		if (func.children.size() == 1 &&
-			(IsLimitCoercionFunction(func.function_name) ||
-			 (func.function_name == "cast" &&
-			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return TryResolveLimitRuntimeSpec(func.children[0].get(), is_offset, runtime_resolver, out_is_null, out_val);
 	}
 	return false;
 }
@@ -977,7 +859,7 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 	out_idx = static_cast<uint16_t>(inputs.size());
 	inputs.push_back(FilterInputDesc{
 		static_cast<uint16_t>(col.src_attno),
-		static_cast<uint8_t>(out_idx),
+		out_idx,
 		col.storage_phys,
 		col.storage_phys,
 		numeric_scale,
@@ -985,4 +867,4 @@ LookupOrAddScanFilterInput(const ColumnSchema &col,
 	return true;
 }
 
-}  // namespace pg_yaap::optimizer_translator_detail
+}  // namespace pg_yaap::compiler_detail

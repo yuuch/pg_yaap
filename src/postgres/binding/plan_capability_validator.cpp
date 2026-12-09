@@ -154,142 +154,21 @@ TryGetNonNegativeIntConstant(const yaap::Expression *expr, int64_t &out_val)
 }
 
 bool
-TryParseLimitUInt64Text(const std::string &text, uint64_t &out) noexcept
-{
-	const char *ptr = text.c_str();
-	while (*ptr != '\0' && std::isspace(static_cast<unsigned char>(*ptr)))
-		++ptr;
-	if (*ptr == '\0' || *ptr == '-')
-		return false;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long long value = std::strtoull(ptr, &end, 10);
-	if (errno != 0 || end == ptr)
-		return false;
-	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
-		++end;
-	if (*end != '\0')
-		return false;
-	out = static_cast<uint64_t>(value);
-	return true;
-}
-
-bool
-IsLimitCoercionFunctionName(const std::string &name) noexcept
-{
-	return yaap::core::IsNumericCoercionCastName(name);
-}
-
-bool
-TryParseLimitValue(const yaap::Expression *expr, uint64_t &out)
-{
-	if (expr == nullptr)
-		return false;
-	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
-	{
-		const auto &c = static_cast<const yaap::BoundConstantExpression &>(*expr);
-		if (c.IsNull())
-			return false;
-		if (c.val.HasInt64())
-		{
-			const int64_t val = c.val.GetInt64();
-			if (val < 0)
-				return false;
-			out = static_cast<uint64_t>(val);
-			return true;
-		}
-		return TryParseLimitUInt64Text(c.Text(), out);
-	}
-	if (expr->type == yaap::ExpressionType::BOUND_CAST)
-	{
-		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
-		if (cast.child != nullptr &&
-			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
-			return TryParseLimitValue(cast.child.get(), out);
-		return false;
-	}
-	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
-	{
-		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-		if (func.children.size() == 1 &&
-			(IsLimitCoercionFunctionName(func.function_name) ||
-			 (func.function_name == "cast" &&
-			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return TryParseLimitValue(func.children[0].get(), out);
-	}
-	return false;
-}
-
-bool
-IsNullLimitConstant(const yaap::Expression *expr)
-{
-	if (expr == nullptr)
-		return true;
-	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
-		return static_cast<const yaap::BoundConstantExpression &>(*expr).IsNull();
-	if (expr->type == yaap::ExpressionType::BOUND_CAST)
-	{
-		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
-		if (cast.child != nullptr &&
-			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
-			return IsNullLimitConstant(cast.child.get());
-		return false;
-	}
-	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
-	{
-		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-		if (func.children.size() == 1 &&
-			(IsLimitCoercionFunctionName(func.function_name) ||
-			 (func.function_name == "cast" &&
-			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return IsNullLimitConstant(func.children[0].get());
-	}
-	return false;
-}
-
-bool
-IsLimitRuntimeParam(const yaap::Expression *expr)
-{
-	if (expr == nullptr)
-		return false;
-	if (expr->type == yaap::ExpressionType::BOUND_PARAM)
-		return expr->return_type.IsNumericOrInt() || expr->return_type.IsFloatingPoint();
-	if (expr->type == yaap::ExpressionType::BOUND_CAST)
-	{
-		const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
-		if (cast.child != nullptr &&
-			(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
-			return IsLimitRuntimeParam(cast.child.get());
-		return false;
-	}
-	if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
-	{
-		const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
-		if (func.children.size() == 1 &&
-			(IsLimitCoercionFunctionName(func.function_name) ||
-			 (func.function_name == "cast" &&
-			  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
-			return IsLimitRuntimeParam(func.children[0].get());
-	}
-	return false;
-}
-
-bool
 TryParseLimitCountSpec(const yaap::Expression *expr, bool &out_has_limit, uint64_t &out)
 {
-	if (IsNullLimitConstant(expr))
+	if (yaap::core::IsNullLimitConstantExpr(expr))
 	{
 		out_has_limit = false;
 		out = 0;
 		return true;
 	}
-	if (IsLimitRuntimeParam(expr))
+	if (yaap::core::IsLimitRuntimeParamExpr(expr))
 	{
 		out_has_limit = true;
 		out = 0;
 		return true;
 	}
-	if (!TryParseLimitValue(expr, out))
+	if (!yaap::core::TryParseLimitConstantUInt64(expr, out))
 		return false;
 	out_has_limit = true;
 	return true;
@@ -298,17 +177,17 @@ TryParseLimitCountSpec(const yaap::Expression *expr, bool &out_has_limit, uint64
 bool
 TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
 {
-	if (IsNullLimitConstant(expr))
+	if (yaap::core::IsNullLimitConstantExpr(expr))
 	{
 		out = 0;
 		return true;
 	}
-	if (IsLimitRuntimeParam(expr))
+	if (yaap::core::IsLimitRuntimeParamExpr(expr))
 	{
 		out = 0;
 		return true;
 	}
-	return TryParseLimitValue(expr, out);
+	return yaap::core::TryParseLimitConstantUInt64(expr, out);
 }
 
 CapabilityValidationResult
@@ -891,6 +770,18 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 			std::set<size_t> right_tables;
 			CollectOutputTableIndexes(j.children[0].get(), left_tables);
 			CollectOutputTableIndexes(j.children[1].get(), right_tables);
+			for (const auto &kp : j.left_key_projections)
+			{
+				auto r = ValidateExpression(kp.expr);
+				if (!r.supported) return r;
+				left_tables.insert(kp.binding.table_index.index);
+			}
+			for (const auto &kp : j.right_key_projections)
+			{
+				auto r = ValidateExpression(kp.expr);
+				if (!r.supported) return r;
+				right_tables.insert(kp.binding.table_index.index);
+			}
 
 			bool has_equi_key = false;
 			for (const yaap::Expression *e : j.conditions)

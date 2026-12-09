@@ -21,7 +21,7 @@ class PhysicalFilter final : public PhysicalOperator {
 public:
 	PhysicalFilter(dsa_pointer input_schema_dp,
 	               yaap::core::ExprProgram program,
-	               OpDescriptor *desc = nullptr)
+	               const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::FILTER)
 		, input_schema_dp_(input_schema_dp)
 		, program_(std::move(program))
@@ -30,7 +30,6 @@ public:
 
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return false; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 
@@ -40,12 +39,12 @@ public:
 
 	dsa_pointer input_schema_dp() const { return input_schema_dp_; }
 	const yaap::core::ExprProgram &program() const { return program_; }
-	OpDescriptor *desc() const { return desc_; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	dsa_pointer             input_schema_dp_;
 	yaap::core::ExprProgram program_;
-	OpDescriptor           *desc_;
+	const OpDescriptor           *desc_;
 };
 
 }  /* namespace pipeline */

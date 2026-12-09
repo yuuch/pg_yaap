@@ -7,7 +7,6 @@ namespace pipeline {
 
 class DsmTaskQueue;
 struct EventShmState;
-struct MetaPipelineBundle;
 struct Pipeline;
 template <class T> class PipelineDsmLookup;
 
@@ -16,7 +15,9 @@ template <class T> class PipelineDsmLookup;
  * The owner never waits for queue space or runs a pipeline task in the pass. */
 class TaskScheduler {
 public:
-	static void BuildEvents(const MetaPipelineBundle &bundle, ExecCtx &ctx);
+	static void BuildEvents(const void *plan_image_base,
+	                        uint32_t plan_image_bytes,
+	                        ExecCtx &ctx);
 
 	TaskScheduler(ExecCtx &ctx, DsmTaskQueue &queue,
 	              const PipelineDsmLookup<Pipeline> &pipelines);

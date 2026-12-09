@@ -2554,6 +2554,22 @@ private:
 
 		if (cast->bound_fn.IsValid())
 		{
+			if (cast->bound_fn.IsNative() &&
+			    cast->bound_fn.native_kernel_id == NativeKernelId::kCopySlot)
+			{
+				const uint16_t s = AllocScratchSlot();
+				if (!ok_)
+					return false;
+				out = MakeStepOperand(s, ret_lt);
+				SerializedExprStep cp{};
+				cp.kind = StepKind::COPY_SLOT;
+				cp.out = out;
+				std::vector<StepOperand> args{child_op};
+				if (!EmitStep(cp, &args))
+					return false;
+				ReleaseScratchOperand(child_op);
+				return true;
+			}
 			std::vector<StepOperand> child_ops{child_op};
 			return EmitScalarCall(cast->bound_fn, child_ops, ret_lt, out);
 		}

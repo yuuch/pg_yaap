@@ -10,9 +10,7 @@ std::unique_ptr<OperatorState>
 PhysicalExpandRows::GetOperatorState(ExecCtx &ctx)
 {
 	auto st = std::make_unique<ExpandRowsOperatorState>();
-	const dsa_pointer sdp = DsaPointerIsValid(schema_dp_)
-		? schema_dp_
-		: (desc_ != nullptr ? desc_->body.expand_rows.schema : InvalidDsaPointer);
+	const dsa_pointer sdp = schema_dp_;
 	if (ctx.dsa != nullptr && DsaPointerIsValid(sdp))
 		st->schema = static_cast<SchemaDescriptor *>(dsa_get_address(ctx.dsa, sdp));
 	return st;
@@ -32,7 +30,7 @@ PhysicalExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	const uint16_t cslot = desc_ != nullptr ? desc_->body.expand_rows.count_slot : count_slot_;
+	const uint16_t cslot = count_slot_;
 	if (cslot >= yaap::core::kDataChunkMaxSlots || st.schema == nullptr)
 		elog(ERROR, "pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
 

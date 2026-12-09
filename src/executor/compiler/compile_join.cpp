@@ -1,6 +1,6 @@
-#include "translator/yaap_pipeline_init_internal.hpp"
+#include "compiler/pipeline_compiler_internal.hpp"
 
-namespace pg_yaap::optimizer_translator_detail {
+namespace pg_yaap::compiler_detail {
 
 static bool
 BuildOrderedSchemaForRefs(const std::vector<ColumnRef> &refs,
@@ -234,7 +234,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 			return false;
 
 		ColumnSchema filter_cs = *col;
-		filter_cs.chunk_slot = static_cast<uint8_t>(dst_slot);
+		filter_cs.chunk_slot = dst_slot;
 		filter_cols.push_back(ref);
 		filter_schema.push_back(filter_cs);
 		filter_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
@@ -273,16 +273,15 @@ HasDelimScanForOuter(const yaap::PhysicalOperator *op,
 }
 
 bool
-TranslateHashJoinNode(const PhysicalHashJoin &join,
-					  LoweringContext &lctx,
-					  const std::vector<ColumnRef> *required_output_cols,
-					  OptimizerNodeTranslation &out)
+CompileHashJoinNode(const PhysicalHashJoin &join,
+					LoweringContext &lctx,
+					const std::vector<ColumnRef> *required_output_cols,
+					CompiledStream &out)
 {
-	PgYaapQueryState *state = lctx.state;
-	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr || state == nullptr || state->runtime_dsa == nullptr)
+	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr || lctx.builder == nullptr)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer hash join rejected: invalid children/state");
+			elog(LOG, "pg_yaap: optimizer hash join rejected: invalid children/builder");
 		return false;
 	}
 	const bool single_join = join.join_type == yaap::JOIN_SINGLE;
@@ -355,6 +354,10 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 
 	std::vector<ColumnRef> left_required_cols = join_condition_required_cols;
 	std::vector<ColumnRef> right_required_cols = join_condition_required_cols;
+	for (const auto &kp : join.left_key_projections)
+		CollectReferencedColumns(kp.expr, left_required_cols);
+	for (const auto &kp : join.right_key_projections)
+		CollectReferencedColumns(kp.expr, right_required_cols);
 	std::vector<ColumnRef> effective_required_cols;
 	if (required_output_cols != nullptr && !required_output_cols->empty())
 	{
@@ -406,32 +409,52 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		right_required_cols.clear();
 	}
 
-	auto translate_children = [&](OptimizerNodeTranslation &left_out,
-								  OptimizerNodeTranslation &right_out) -> bool
+	auto translate_children = [&](CompiledStream &left_out,
+								  CompiledStream &right_out) -> bool
 	{
+		if (!CompileOptimizerNode(*join.children[0], lctx,
+				left_required_cols.empty() ? nullptr : &left_required_cols, left_out) || !left_out.valid())
+			return false;
+		const bool need_delim_spool = join.delim_join &&
+			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		uint32_t delim_producer_pid = kInvalidDraftPipeline;
+		yaap::core::RelOffset delim_layout_off{};
+		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
+		if (need_delim_spool)
+		{
+			TupleDataLayout layout{};
+			if (!BuildHashGroupLayout(left_out.cols, left_out.cols, left_out.schema, {}, {}, {}, layout))
+				return false;
+			pipeline::TupleDataLayoutEnableValidity(&layout);
+			delim_layout_off = lctx.builder->arena().PackPod(layout);
+			if (delim_layout_off.empty())
+				return false;
+			delim_producer_pid = left_out.pipeline_id;
+			const pipeline::OperatorId mat_sink_op_id = lctx.builder->AllocOperatorId();
+			delim_channel_id = lctx.builder->AllocChannel(
+				mat_sink_op_id, pipeline::SharedPayloadKind::MATERIALIZE);
+			pipeline::OpDescriptor mat_sink{};
+			mat_sink.kind = pipeline::OpKind::MATERIALIZE;
+			mat_sink.operator_id = mat_sink_op_id;
+			mat_sink.shared_channel_id = delim_channel_id;
+			mat_sink.secondary_channel_id = pipeline::kInvalidRuntimeId;
+			mat_sink.body.materialize.layout = delim_layout_off;
+			lctx.builder->SetSinkPrebuilt(delim_producer_pid, mat_sink);
 
-        if (!TranslateOptimizerNode(*join.children[0], lctx,
-                left_required_cols.empty() ? nullptr : &left_required_cols, left_out) || !left_out.op)
-            return false;
-        const bool need_delim_spool = join.delim_join &&
-            HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
-        pipeline::PhysicalMaterialize *producer = nullptr;
-        if (need_delim_spool) {
-            TupleDataLayout layout{};
-            if (!BuildHashGroupLayout(left_out.cols,left_out.cols,left_out.schema,{}, {}, {},layout))
-                return false;
-            pipeline::TupleDataLayoutEnableValidity(&layout);
-            const auto layout_dp = SerializeTupleDataLayout(layout,state->runtime_dsa);
-            const auto payload_dp = pipeline::CreateMaterializeShared(state->runtime_dsa);
-            auto spool=std::make_unique<pipeline::PhysicalMaterialize>(layout_dp,payload_dp,nullptr,
-                pipeline::CreateMaterializeScan(state->runtime_dsa));
-            spool->AddChild(std::move(left_out.op));
-            producer=spool.get(); left_out.op=std::move(spool);
-        }
-        ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr, &left_out, producer);
-        if (!TranslateOptimizerNode(*join.children[1], lctx,
-                right_required_cols.empty() ? nullptr : &right_required_cols, right_out) || !right_out.op)
-            return false;
+			pipeline::OpDescriptor mat_src{};
+			mat_src.kind = pipeline::OpKind::MATERIALIZE;
+			mat_src.operator_id = lctx.builder->AllocOperatorId();
+			mat_src.shared_channel_id = delim_channel_id;
+			mat_src.secondary_channel_id = pipeline::kInvalidRuntimeId;
+			mat_src.body.materialize.layout = delim_layout_off;
+			left_out.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
+			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
+		}
+		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
+								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
+		if (!CompileOptimizerNode(*join.children[1], lctx,
+				right_required_cols.empty() ? nullptr : &right_required_cols, right_out) || !right_out.valid())
+			return false;
 		return true;
 	};
 
@@ -456,8 +479,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		flatten_join_conds(expr);
 
 	auto collect_join_state =
-		[&](const OptimizerNodeTranslation &left_input,
-			const OptimizerNodeTranslation &right_input,
+		[&](const CompiledStream &left_input,
+			const CompiledStream &right_input,
 			std::vector<ColumnRef> &out_left_keys,
 			std::vector<ColumnRef> &out_right_keys,
 			std::vector<Expression *> &out_residuals) -> bool
@@ -487,8 +510,8 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		return true;
 	};
 
-	OptimizerNodeTranslation left_child;
-	OptimizerNodeTranslation right_child;
+	CompiledStream left_child;
+	CompiledStream right_child;
 	if (!translate_children(left_child, right_child))
 		return false;
 	const size_t left_rows = join.children[0]->estimated_cardinality;
@@ -523,629 +546,56 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 									 : pg_yaap::pipeline::HashJoinMatchMode::RIGHT) :
 		pg_yaap::pipeline::HashJoinMatchMode::INNER;
 
-	/* Materialize expression equi-join keys (e.g. d_week_seq1 = d_week_seq2 - 53
-	 * or substr(s_zip, 1, 2) = substr(ca_zip, 1, 2)) via PipelineProjection on the
-	 * respective join input so they execute as O(N) hash equi-joins instead of
-	 * cross-products. */
-	constexpr size_t kSyntheticJoinKeyTableBase = 0x7F000000u;
-	std::vector<std::unique_ptr<BoundFunctionExpression>> synthetic_eq_exprs;
-	auto materialize_expr_equi_keys = [&]() {
-		auto all_refs_in_side = [](const std::vector<ColumnRef> &refs, const OptimizerNodeTranslation &side) -> bool {
-			if (refs.empty())
+	/* Materialize optimizer-planned join key projections (expression equi-join
+	 * keys and cross-type aligned equi-join keys prepared by PhysicalPlanGenerator). */
+	auto emit_key_projections = [&](CompiledStream &side,
+									const std::vector<PhysicalHashJoin::JoinKeyProjection> &projs) -> bool {
+		if (projs.empty())
+			return true;
+		uint16_t next_slot = NextFreeSlot(side.schema);
+		yaap::core::ExprProgram prog;
+		std::vector<ColumnRef> new_cols = side.cols;
+		std::vector<ColumnSchema> new_schema = side.schema;
+		std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
+		for (const auto &kp : projs)
+		{
+			ExprCompileResult comp_res{};
+			if (!CompileOptimizerExpr(kp.expr, prog, next_slot, &side.outputs,
+									  side.cols, side.schema, nullptr,
+									  comp_res, /*force_new_output_slot=*/true,
+									  lctx.runtime_resolver, lctx.runtime_param_binder))
 				return false;
-			for (const ColumnRef &ref : refs)
-			{
-				const ColumnSchema *cs = nullptr;
-				if (!LookupRawColumn(ref, side.cols, side.schema, cs) || cs == nullptr)
-					return false;
-			}
-			return true;
-		};
-		struct PendingSideExpr {
-			size_t cond_idx;
-			const Expression *expr;
-			yaap::ColumnBinding binding{};
-			yaap::core::LogicalType type{};
-		};
-		struct RewriteEntry {
-			size_t cond_idx;
-			bool has_left_synth = false;
-			size_t left_synth_idx = 0;
-			yaap::ColumnBinding left_direct_binding{};
-			bool has_right_synth = false;
-			size_t right_synth_idx = 0;
-			yaap::ColumnBinding right_direct_binding{};
-		};
-		std::vector<PendingSideExpr> left_pending;
-		std::vector<PendingSideExpr> right_pending;
-		std::vector<RewriteEntry> entries;
-
-		for (size_t i = 0; i < rewritten_join_conditions.size(); ++i)
-		{
-			Expression *expr = rewritten_join_conditions[i];
-			if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION)
-				continue;
-			auto *fn = static_cast<BoundFunctionExpression *>(expr);
-			if (fn->function_name != "=" || fn->children.size() != 2 ||
-				fn->children[0] == nullptr || fn->children[1] == nullptr)
-				continue;
-			const bool lhs_is_col = fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF;
-			const bool rhs_is_col = fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF;
-			if (lhs_is_col && rhs_is_col)
-				continue;
-			std::vector<ColumnRef> lhs_refs;
-			std::vector<ColumnRef> rhs_refs;
-			CollectReferencedColumns(fn->children[0].get(), lhs_refs);
-			CollectReferencedColumns(fn->children[1].get(), rhs_refs);
-			const Expression *left_expr = nullptr;
-			const Expression *right_expr = nullptr;
-			if (all_refs_in_side(lhs_refs, left_child) && all_refs_in_side(rhs_refs, right_child))
-			{
-				left_expr = fn->children[0].get();
-				right_expr = fn->children[1].get();
-			}
-			else if (all_refs_in_side(lhs_refs, right_child) && all_refs_in_side(rhs_refs, left_child))
-			{
-				left_expr = fn->children[1].get();
-				right_expr = fn->children[0].get();
-			}
-			else
-			{
-				continue;
-			}
-			RewriteEntry entry{};
-			entry.cond_idx = i;
-			if (left_expr->type == ExpressionType::BOUND_COLUMN_REF)
-			{
-				entry.left_direct_binding = static_cast<const BoundColumnRefExpression *>(left_expr)->binding;
-			}
-			else
-			{
-				entry.has_left_synth = true;
-				entry.left_synth_idx = left_pending.size();
-				left_pending.push_back(PendingSideExpr{i, left_expr, {}});
-			}
-			if (right_expr->type == ExpressionType::BOUND_COLUMN_REF)
-			{
-				entry.right_direct_binding = static_cast<const BoundColumnRefExpression *>(right_expr)->binding;
-			}
-			else
-			{
-				entry.has_right_synth = true;
-				entry.right_synth_idx = right_pending.size();
-				right_pending.push_back(PendingSideExpr{i, right_expr, {}});
-			}
-			entries.push_back(entry);
+			const yaap::core::LogicalType eff_lt = kp.logical_type.IsValid() ? kp.logical_type : comp_res.type;
+			ColumnSchema mapped{};
+			if (!MapProjectedExprSchema(eff_lt, lctx.type_registry, comp_res.slot, mapped))
+				return false;
+			mapped.src_attno = static_cast<int16_t>(comp_res.slot + 1);
+			new_cols.push_back(kp.binding);
+			new_schema.push_back(mapped);
+			new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
+				kp.binding, "join_key", "key", eff_lt});
 		}
-		if (entries.empty())
-			return;
-
-		uint32_t synth_seq = 0;
-		const auto &reg = lctx.type_registry;
-		auto apply_side = [&](OptimizerNodeTranslation &side, std::vector<PendingSideExpr> &pending) -> bool {
-			if (pending.empty())
-				return true;
-			uint8_t next_slot = NextFreeSlot(side.schema);
-			yaap::core::ExprProgram prog;
-			std::vector<ColumnRef> new_cols = side.cols;
-			std::vector<ColumnSchema> new_schema = side.schema;
-			std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
-			for (PendingSideExpr &p : pending)
-			{
-				ExprCompileResult comp_res{};
-				if (!CompileOptimizerExpr(p.expr, prog, next_slot, &side.outputs,
-										  side.cols, side.schema, nullptr,
-										  comp_res, false, lctx.runtime_resolver, lctx.runtime_param_binder))
-					return false;
-				ColumnSchema mapped{};
-				if (!MapProjectedExprSchema(comp_res.type, reg, comp_res.slot, mapped))
-					return false;
-				mapped.src_attno = static_cast<int16_t>(comp_res.slot + 1);
-				yaap::ColumnBinding binding{yaap::TableIndex{kSyntheticJoinKeyTableBase + synth_seq++}, yaap::ProjectionIndex{0}};
-				p.binding = binding;
-				p.type = comp_res.type;
-				new_cols.push_back(binding);
-				new_schema.push_back(mapped);
-				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{binding, "expr_key", "key", comp_res.type});
-			}
-			if (!prog.exprs.empty())
-			{
-				dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
-				dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-				if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
-					return false;
-				auto proj = std::make_unique<PipelineProjection>(
-					in_schema_dp,
-					out_schema_dp,
-					std::move(prog));
-				proj->AddChild(std::move(side.op));
-				side.op = std::move(proj);
-			}
-			side.cols = std::move(new_cols);
-			side.schema = std::move(new_schema);
-			side.outputs = std::move(new_outputs);
-			return true;
-		};
-
-		if (!apply_side(left_child, left_pending) || !apply_side(right_child, right_pending))
-			return;
-		auto resolve_binding_type = [](const OptimizerNodeTranslation &side,
-									   const yaap::ColumnBinding &b) -> yaap::core::LogicalType {
-			for (const auto &oc : side.outputs)
-			{
-				if (oc.binding.table_index.index == b.table_index.index &&
-					oc.binding.column_index.index == b.column_index.index &&
-					oc.logical_type.IsValid())
-					return oc.logical_type;
-			}
-			ColumnRef ref{};
-			const ColumnSchema *cs = nullptr;
-			if (LookupBindingColumn(b, side.cols, side.schema, ref, cs) && cs != nullptr)
-				return SchemaLogicalType(*cs);
-			return yaap::core::LogicalType::Invalid();
-		};
-		for (const RewriteEntry &entry : entries)
+		if (!prog.exprs.empty())
 		{
-			yaap::ColumnBinding lb = entry.has_left_synth ? left_pending[entry.left_synth_idx].binding : entry.left_direct_binding;
-			yaap::ColumnBinding rb = entry.has_right_synth ? right_pending[entry.right_synth_idx].binding : entry.right_direct_binding;
-			yaap::core::LogicalType lhs_lt = entry.has_left_synth
-				? left_pending[entry.left_synth_idx].type
-				: resolve_binding_type(left_child, lb);
-			yaap::core::LogicalType rhs_lt = entry.has_right_synth
-				? right_pending[entry.right_synth_idx].type
-				: resolve_binding_type(right_child, rb);
-			auto eq = std::make_unique<BoundFunctionExpression>("=");
-			eq->return_type = yaap::core::LogicalType::Boolean();
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "expr_key", "lhs", lhs_lt));
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "expr_key", "rhs", rhs_lt));
-			rewritten_join_conditions[entry.cond_idx] = eq.get();
-			synthetic_eq_exprs.push_back(std::move(eq));
+			const yaap::core::RelOffset in_schema_off = PackSchemaDescriptor(lctx.builder->arena(), side.schema);
+			const yaap::core::RelOffset out_schema_off = PackSchemaDescriptor(lctx.builder->arena(), new_schema);
+			if (in_schema_off.empty() || out_schema_off.empty())
+				return false;
+			pipeline::OpDescriptor proj_desc{};
+			proj_desc.kind = pipeline::OpKind::PROJECTION;
+			proj_desc.body.project.input_schema = in_schema_off;
+			proj_desc.body.project.output_schema = out_schema_off;
+			proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(prog);
+			lctx.builder->AppendMidOp(side.pipeline_id, proj_desc, false);
 		}
+		side.cols = std::move(new_cols);
+		side.schema = std::move(new_schema);
+		side.outputs = std::move(new_outputs);
+		return true;
 	};
-	materialize_expr_equi_keys();
-
-	/* Align mismatched equi-join key banks/types (e.g. INT16=INT32, INT32=INT64,
-	 * OID=INT64, CHAR(1)=TEXT, FLOAT32=FLOAT64, NUMERIC scale/width differences)
-	 * into synthetic key columns without mutating original schema widths needed
-	 * downstream. */
-	auto align_join_key_types = [&]() {
-		using yaap::postgres::PgEdgeCodec;
-		using yaap::core::LogicalType;
-		using yaap::core::LogicalTypeId;
-		using yaap::core::PhysicalType;
-
-		auto is_date_col = [](const ColumnSchema &c) noexcept {
-			return c.logical_type.id == LogicalTypeId::DATE ||
-				PgEdgeCodec::IsPgDateOid(c.type_oid);
-		};
-		auto is_bool_col = [](const ColumnSchema &c) noexcept {
-			return c.logical_type.id == LogicalTypeId::BOOLEAN ||
-				PgEdgeCodec::IsPgBoolOid(c.type_oid);
-		};
-		auto is_ts_col = [](const ColumnSchema &c) noexcept {
-			return c.logical_type.id == LogicalTypeId::TIME ||
-				c.logical_type.id == LogicalTypeId::TIMESTAMP ||
-				c.logical_type.id == LogicalTypeId::TIMESTAMPTZ ||
-				PgEdgeCodec::IsPgTimestampOid(c.type_oid) ||
-				PgEdgeCodec::IsPgTimestamptzOid(c.type_oid);
-		};
-		auto is_plain_int = [&](const ColumnSchema &c) noexcept {
-			if (pg_yaap::pipeline::ColumnSchemaIsDecimal(c) ||
-				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(c) ||
-				is_bool_col(c) || is_date_col(c) || is_ts_col(c))
-				return false;
-			return c.storage_phys == PhysicalType::INT16 ||
-				   c.storage_phys == PhysicalType::INT32 ||
-				   c.storage_phys == PhysicalType::UINT32 ||
-				   c.storage_phys == PhysicalType::INT64 ||
-				   c.storage_phys == PhysicalType::INT128;
-		};
-		auto same_key_storage = [&](const ColumnSchema &a, const ColumnSchema &b) noexcept {
-			const bool a_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(a);
-			const bool b_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(b);
-			if (a.storage_phys != b.storage_phys ||
-				a_dec != b_dec ||
-				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(a) !=
-					pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(b) ||
-				is_date_col(a) != is_date_col(b))
-				return false;
-			if (a_dec)
-			{
-				int8_t sa = 0, sb = 0;
-				if (!ColumnNumericScale(a, sa) || !ColumnNumericScale(b, sb) || sa != sb)
-					return false;
-			}
-			return true;
-		};
-		auto compute_pair_targets = [&](const ColumnSchema &ls,
-										const ColumnSchema &rs,
-										bool &cast_left,
-										LogicalType &left_target,
-										yaap::core::NativeKernelId &left_kid,
-										bool &cast_right,
-										LogicalType &right_target,
-										yaap::core::NativeKernelId &right_kid) -> bool {
-			cast_left = false;
-			cast_right = false;
-			const bool l_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(ls);
-			const bool r_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(rs);
-			const bool l_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(ls);
-			const bool r_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(rs);
-
-			if (l_char1 && rs.storage_phys == PhysicalType::STRING)
-			{
-				cast_left = true;
-				left_target = SchemaLogicalType(ls);
-				left_target.flags &= ~yaap::core::kFlagBpcharSingleByte;
-				left_kid = yaap::core::NativeKernelId::kChar1ByteToStr;
-				return true;
-			}
-			if (r_char1 && ls.storage_phys == PhysicalType::STRING)
-			{
-				cast_right = true;
-				right_target = SchemaLogicalType(rs);
-				right_target.flags &= ~yaap::core::kFlagBpcharSingleByte;
-				right_kid = yaap::core::NativeKernelId::kChar1ByteToStr;
-				return true;
-			}
-			if ((ls.storage_phys == PhysicalType::FLOAT32 || ls.storage_phys == PhysicalType::FLOAT64) &&
-				(rs.storage_phys == PhysicalType::FLOAT32 || rs.storage_phys == PhysicalType::FLOAT64))
-			{
-				if (ls.storage_phys != PhysicalType::FLOAT64)
-				{
-					cast_left = true;
-					left_target = LogicalType::Double();
-					left_kid = yaap::core::NativeKernelId::kCastFloatToFloat;
-				}
-				if (rs.storage_phys != PhysicalType::FLOAT64)
-				{
-					cast_right = true;
-					right_target = LogicalType::Double();
-					right_kid = yaap::core::NativeKernelId::kCastFloatToFloat;
-				}
-				return cast_left || cast_right;
-			}
-			if (is_date_col(ls) && rs.logical_type.id == LogicalTypeId::TIMESTAMP)
-			{
-				cast_left = true;
-				left_target = LogicalType::Timestamp();
-				left_kid = yaap::core::NativeKernelId::kCastDateToTimestamp;
-				return true;
-			}
-			if (is_date_col(rs) && ls.logical_type.id == LogicalTypeId::TIMESTAMP)
-			{
-				cast_right = true;
-				right_target = LogicalType::Timestamp();
-				right_kid = yaap::core::NativeKernelId::kCastDateToTimestamp;
-				return true;
-			}
-			if (l_dec && r_dec)
-			{
-				int8_t sa = 0, sb = 0;
-				if (!ColumnNumericScale(ls, sa) || !ColumnNumericScale(rs, sb))
-					return false;
-				const int8_t max_sc = std::max(sa, sb);
-				const bool wide = (ls.storage_phys == PhysicalType::INT128 ||
-								   rs.storage_phys == PhysicalType::INT128 ||
-								   ls.logical_type.precision > 18 ||
-								   rs.logical_type.precision > 18 ||
-								   max_sc > 6);
-				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, max_sc);
-				if (ls.storage_phys != target.StoragePhysicalType() || sa != max_sc)
-				{
-					cast_left = true;
-					left_target = target;
-					left_kid = yaap::core::NativeKernelId::kCastDecToDec;
-				}
-				if (rs.storage_phys != target.StoragePhysicalType() || sb != max_sc)
-				{
-					cast_right = true;
-					right_target = target;
-					right_kid = yaap::core::NativeKernelId::kCastDecToDec;
-				}
-				return cast_left || cast_right;
-			}
-			if (l_dec && is_plain_int(rs))
-			{
-				int8_t sa = 0;
-				if (!ColumnNumericScale(ls, sa))
-					return false;
-				const bool wide = (ls.storage_phys == PhysicalType::INT128 ||
-								   ls.logical_type.precision > 18 ||
-								   sa > 6 ||
-								   rs.storage_phys == PhysicalType::INT64 ||
-								   rs.storage_phys == PhysicalType::INT128);
-				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, sa);
-				if (ls.storage_phys != target.StoragePhysicalType())
-				{
-					cast_left = true;
-					left_target = target;
-					left_kid = yaap::core::NativeKernelId::kCastDecToDec;
-				}
-				cast_right = true;
-				right_target = target;
-				right_kid = yaap::core::NativeKernelId::kCastIntToDec;
-				return true;
-			}
-			if (r_dec && is_plain_int(ls))
-			{
-				int8_t sb = 0;
-				if (!ColumnNumericScale(rs, sb))
-					return false;
-				const bool wide = (rs.storage_phys == PhysicalType::INT128 ||
-								   rs.logical_type.precision > 18 ||
-								   sb > 6 ||
-								   ls.storage_phys == PhysicalType::INT64 ||
-								   ls.storage_phys == PhysicalType::INT128);
-				const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, sb);
-				cast_left = true;
-				left_target = target;
-				left_kid = yaap::core::NativeKernelId::kCastIntToDec;
-				if (rs.storage_phys != target.StoragePhysicalType())
-				{
-					cast_right = true;
-					right_target = target;
-					right_kid = yaap::core::NativeKernelId::kCastDecToDec;
-				}
-				return true;
-			}
-			if (is_plain_int(ls) && is_plain_int(rs))
-			{
-				LogicalType target = LogicalType::Integer();
-				if (ls.storage_phys == PhysicalType::INT128 || rs.storage_phys == PhysicalType::INT128)
-					target = LogicalType::Hugeint();
-				else if (ls.storage_phys == PhysicalType::INT64 || rs.storage_phys == PhysicalType::INT64 ||
-						 ((ls.storage_phys == PhysicalType::UINT32) != (rs.storage_phys == PhysicalType::UINT32)))
-					target = LogicalType::Bigint();
-				else if (ls.storage_phys == PhysicalType::UINT32 && rs.storage_phys == PhysicalType::UINT32)
-					target = LogicalType::UInteger();
-				else if (ls.storage_phys == PhysicalType::INT32 || rs.storage_phys == PhysicalType::INT32)
-					target = LogicalType::Integer();
-				else
-					target = LogicalType::Smallint();
-
-				const PhysicalType tphys = target.StoragePhysicalType();
-				if (ls.storage_phys != tphys)
-				{
-					cast_left = true;
-					left_target = target;
-					left_kid = (tphys == PhysicalType::INT128)
-						? yaap::core::NativeKernelId::kCopySlot
-						: yaap::core::NativeKernelId::kCastIntToInt;
-				}
-				if (rs.storage_phys != tphys)
-				{
-					cast_right = true;
-					right_target = target;
-					right_kid = (tphys == PhysicalType::INT128)
-						? yaap::core::NativeKernelId::kCopySlot
-						: yaap::core::NativeKernelId::kCastIntToInt;
-				}
-				return cast_left || cast_right;
-			}
-			return false;
-		};
-
-		struct PendingAlign {
-			size_t src_col_idx = 0;
-			LogicalType target_lt{};
-			yaap::core::NativeKernelId kid = yaap::core::NativeKernelId::kNone;
-			yaap::ColumnBinding binding{};
-		};
-		struct AlignRewrite {
-			size_t cond_idx = 0;
-			bool has_left_synth = false;
-			size_t left_synth_idx = 0;
-			yaap::ColumnBinding left_direct_binding{};
-			LogicalType left_lt{};
-			bool has_right_synth = false;
-			size_t right_synth_idx = 0;
-			yaap::ColumnBinding right_direct_binding{};
-			LogicalType right_lt{};
-		};
-
-		std::vector<PendingAlign> left_pending;
-		std::vector<PendingAlign> right_pending;
-		std::vector<AlignRewrite> rewrites;
-
-		auto find_col_idx = [](const OptimizerNodeTranslation &side,
-							   const ColumnRef &ref,
-							   size_t &out_idx) -> bool {
-			for (size_t i = 0; i < side.cols.size(); ++i)
-			{
-				if (side.cols[i] == ref)
-				{
-					out_idx = i;
-					return true;
-				}
-			}
-			return false;
-		};
-		auto intern_pending = [](std::vector<PendingAlign> &vec,
-								 size_t src_idx,
-								 const LogicalType &target_lt,
-								 yaap::core::NativeKernelId kid) -> size_t {
-			for (size_t i = 0; i < vec.size(); ++i)
-			{
-				if (vec[i].src_col_idx == src_idx &&
-					vec[i].target_lt == target_lt &&
-					vec[i].target_lt.flags == target_lt.flags &&
-					vec[i].kid == kid)
-					return i;
-			}
-			vec.push_back(PendingAlign{src_idx, target_lt, kid, {}});
-			return vec.size() - 1;
-		};
-
-		for (size_t ci = 0; ci < rewritten_join_conditions.size(); ++ci)
-		{
-			Expression *expr = rewritten_join_conditions[ci];
-			if (expr == nullptr || expr->type != ExpressionType::BOUND_FUNCTION)
-				continue;
-			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
-			if (fn->function_name != "=" || fn->children.size() != 2)
-				continue;
-			const auto *lhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[0].get());
-			const auto *rhs = dynamic_cast<const BoundColumnRefExpression *>(fn->children[1].get());
-			if (lhs == nullptr || rhs == nullptr)
-				continue;
-
-			ColumnRef lr{}, rr{};
-			const ColumnSchema *ls = nullptr;
-			const ColumnSchema *rs = nullptr;
-			bool swapped = false;
-			bool lhs_on_left = LookupNamedExprInputColumn(lhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
-			bool rhs_on_right = LookupNamedExprInputColumn(rhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
-			if (!(lhs_on_left && rhs_on_right))
-			{
-				swapped = true;
-				lhs_on_left = LookupNamedExprInputColumn(rhs, &left_child.outputs, left_child.cols, left_child.schema, lr, ls);
-				rhs_on_right = LookupNamedExprInputColumn(lhs, &right_child.outputs, right_child.cols, right_child.schema, rr, rs);
-			}
-			if (!(lhs_on_left && rhs_on_right && ls != nullptr && rs != nullptr))
-				continue;
-			if (same_key_storage(*ls, *rs))
-				continue;
-
-			bool cast_left = false, cast_right = false;
-			LogicalType l_target{}, r_target{};
-			yaap::core::NativeKernelId l_kid = yaap::core::NativeKernelId::kNone;
-			yaap::core::NativeKernelId r_kid = yaap::core::NativeKernelId::kNone;
-			if (!compute_pair_targets(*ls, *rs, cast_left, l_target, l_kid, cast_right, r_target, r_kid))
-				continue;
-
-			size_t l_idx = 0, r_idx = 0;
-			if (!find_col_idx(left_child, lr, l_idx) || !find_col_idx(right_child, rr, r_idx))
-				continue;
-
-			AlignRewrite rw{};
-			rw.cond_idx = ci;
-			const auto *left_expr_node = swapped ? rhs : lhs;
-			const auto *right_expr_node = swapped ? lhs : rhs;
-			if (cast_left)
-			{
-				rw.has_left_synth = true;
-				rw.left_synth_idx = intern_pending(left_pending, l_idx, l_target, l_kid);
-				rw.left_lt = l_target;
-			}
-			else
-			{
-				rw.left_direct_binding = left_expr_node->binding;
-				rw.left_lt = SchemaLogicalType(*ls);
-			}
-			if (cast_right)
-			{
-				rw.has_right_synth = true;
-				rw.right_synth_idx = intern_pending(right_pending, r_idx, r_target, r_kid);
-				rw.right_lt = r_target;
-			}
-			else
-			{
-				rw.right_direct_binding = right_expr_node->binding;
-				rw.right_lt = SchemaLogicalType(*rs);
-			}
-			rewrites.push_back(rw);
-		}
-
-		if (rewrites.empty())
-			return;
-
-		constexpr size_t kSyntheticAlignKeyTableBase = 0x7F800000u;
-		uint32_t synth_seq = 0;
-		const auto &reg = lctx.type_registry;
-
-		auto apply_align_side = [&](OptimizerNodeTranslation &side, std::vector<PendingAlign> &pending) -> bool {
-			if (pending.empty())
-				return true;
-			uint8_t next_slot = NextFreeSlot(side.schema);
-			yaap::core::ExprProgram prog;
-			std::vector<ColumnRef> new_cols = side.cols;
-			std::vector<ColumnSchema> new_schema = side.schema;
-			std::vector<yaap::PhysicalOperator::OutputColumn> new_outputs = side.outputs;
-			for (PendingAlign &p : pending)
-			{
-				if (next_slot >= kDataChunkMaxSlots)
-					return false;
-				const uint8_t dst_slot = next_slot++;
-				const uint16_t first = static_cast<uint16_t>(prog.steps.size());
-				const ColumnSchema &orig_cs = side.schema[p.src_col_idx];
-				const LogicalType src_lt = SchemaLogicalType(orig_cs);
-				const yaap::core::StepOperand src_op = yaap::core::MakeStepOperand(orig_cs.chunk_slot, src_lt);
-				const yaap::core::StepOperand dst_op = yaap::core::MakeStepOperand(dst_slot, p.target_lt);
-				yaap::core::SerializedExprStep step{};
-				if (p.kid == yaap::core::NativeKernelId::kCopySlot ||
-					p.kid == yaap::core::NativeKernelId::kNone)
-				{
-					step.kind = yaap::core::StepKind::COPY_SLOT;
-					step.out = dst_op;
-				}
-				else
-				{
-					const char *fn_name =
-						(p.kid == yaap::core::NativeKernelId::kChar1ByteToStr) ? "char1_to_str" : "cast";
-					const auto bf = yaap::core::FunctionRegistry::Instance().MakeNativeBoundFunction(
-						p.kid, fn_name, {src_lt}, p.target_lt);
-					step.kind = yaap::core::StepKind::CALL_SCALAR;
-					step.func_binding_idx = prog.AddFuncBinding(bf);
-					step.out = dst_op;
-					step.bind_data = bf.bind_data;
-				}
-				std::vector<yaap::core::StepOperand> args{src_op};
-				prog.AppendStep(step, &args);
-				prog.exprs.push_back(yaap::core::BoundExprDesc{
-					first, 1, dst_slot,
-					(p.target_lt.id == LogicalTypeId::DECIMAL) ? p.target_lt.scale : int8_t{0}, 0});
-
-				ColumnSchema mapped{};
-				if (!MapProjectedExprSchema(p.target_lt, reg, dst_slot, mapped))
-					return false;
-				mapped.src_attno = static_cast<int16_t>(dst_slot + 1);
-				yaap::ColumnBinding binding{
-					yaap::TableIndex{kSyntheticAlignKeyTableBase + synth_seq++},
-					yaap::ProjectionIndex{0}};
-				p.binding = binding;
-				new_cols.push_back(binding);
-				new_schema.push_back(mapped);
-				new_outputs.push_back(yaap::PhysicalOperator::OutputColumn{
-					binding, "align_key", "key", p.target_lt});
-			}
-			dsa_pointer in_schema_dp = BuildSchemaDescriptorFromColumns(side.schema, state->runtime_dsa);
-			dsa_pointer out_schema_dp = BuildSchemaDescriptorFromColumns(new_schema, state->runtime_dsa);
-			if (!DsaPointerIsValid(in_schema_dp) || !DsaPointerIsValid(out_schema_dp))
-				return false;
-			auto proj = std::make_unique<PipelineProjection>(
-				in_schema_dp,
-				out_schema_dp,
-				std::move(prog));
-			proj->AddChild(std::move(side.op));
-			side.op = std::move(proj);
-			side.cols = std::move(new_cols);
-			side.schema = std::move(new_schema);
-			side.outputs = std::move(new_outputs);
-			return true;
-		};
-
-		if (!apply_align_side(left_child, left_pending) ||
-			!apply_align_side(right_child, right_pending))
-			return;
-
-		for (const AlignRewrite &rw : rewrites)
-		{
-			const yaap::ColumnBinding lb = rw.has_left_synth
-				? left_pending[rw.left_synth_idx].binding
-				: rw.left_direct_binding;
-			const yaap::ColumnBinding rb = rw.has_right_synth
-				? right_pending[rw.right_synth_idx].binding
-				: rw.right_direct_binding;
-			auto eq = std::make_unique<BoundFunctionExpression>("=");
-			eq->return_type = LogicalType::Boolean();
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(lb, "align_key", "lhs", rw.left_lt));
-			eq->children.push_back(std::make_unique<BoundColumnRefExpression>(rb, "align_key", "rhs", rw.right_lt));
-			rewritten_join_conditions[rw.cond_idx] = eq.get();
-			synthetic_eq_exprs.push_back(std::move(eq));
-		}
-	};
-	align_join_key_types();
+	if (!emit_key_projections(left_child, join.left_key_projections) ||
+		!emit_key_projections(right_child, join.right_key_projections))
+		return false;
 
 	std::vector<ColumnRef> left_keys;
 	std::vector<ColumnRef> right_keys;
@@ -1297,14 +747,19 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		raw_output_cols.insert(raw_output_cols.end(), build_cols.begin(), build_cols.end());
 	if (mark_output_requested)
 		raw_output_cols.push_back(mark_output_ref);
-	if (!synthetic_eq_exprs.empty())
+	auto is_synth_join_key = [&](const ColumnRef &ref) noexcept {
+		for (const auto &kp : join.left_key_projections)
+			if (kp.binding == ref)
+				return true;
+		for (const auto &kp : join.right_key_projections)
+			if (kp.binding == ref)
+				return true;
+		return false;
+	};
+	if (!join.left_key_projections.empty() || !join.right_key_projections.empty())
 	{
 		raw_output_cols.erase(
-			std::remove_if(raw_output_cols.begin(), raw_output_cols.end(),
-				[&](const ColumnRef &ref) {
-					return ref.table_index.index >= kSyntheticJoinKeyTableBase &&
-						   ref.table_index.index < yaap::ColumnBinding::kInvalidIndex - 16u;
-				}),
+			std::remove_if(raw_output_cols.begin(), raw_output_cols.end(), is_synth_join_key),
 			raw_output_cols.end());
 	}
 	if (pg_yaap_trace_hooks && scalar_delim_join)
@@ -1366,12 +821,12 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		for (const auto &output : join.outputs)
 			if (output.binding.table_index.index == join.mark_index.index)
 				raw_output_bindings.push_back(output);
-	if (!synthetic_eq_exprs.empty())
+	if (!join.left_key_projections.empty() || !join.right_key_projections.empty())
 	{
 		raw_output_bindings.erase(
 			std::remove_if(raw_output_bindings.begin(), raw_output_bindings.end(),
 				[&](const yaap::PhysicalOperator::OutputColumn &out_col) {
-					return out_col.binding.table_index.index >= kSyntheticJoinKeyTableBase;
+					return is_synth_join_key(out_col.binding);
 				}),
 			raw_output_bindings.end());
 	}
@@ -1513,87 +968,83 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 			elog(LOG, "pg_yaap: optimizer hash join rejected: build payload schema derivation failed");
 		return false;
 	}
-	build_payload_schema = &build_payload_schema_storage;
+	(void) build_payload_schema;
 
-	dsa_pointer left_schema_dp = BuildSchemaDescriptorFromColumns(probe_schema, state->runtime_dsa);
-	dsa_pointer right_schema_dp = BuildSchemaDescriptorFromColumns(*build_payload_schema, state->runtime_dsa);
-	dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(output_schema, state->runtime_dsa);
-	dsa_pointer left_key_layout_dp = SerializeTupleDataLayout(probe_key_layout, state->runtime_dsa);
-	dsa_pointer right_key_layout_dp = SerializeTupleDataLayout(build_key_layout, state->runtime_dsa);
-	dsa_pointer left_payload_layout_dp = SerializeTupleDataLayout(probe_payload_layout, state->runtime_dsa);
-	dsa_pointer right_payload_layout_dp = SerializeTupleDataLayout(build_payload_layout, state->runtime_dsa);
-	dsa_pointer output_columns_dp = BuildFilterArray(state->runtime_dsa, output_mappings.data(), sizeof(HashJoinOutputColumnDesc), output_mappings.size());
-	dsa_pointer filter_inputs_dp = BuildFilterArray(state->runtime_dsa, filter_inputs.data(), sizeof(HashJoinFilterInputDesc), filter_inputs.size());
-	SerializedExprProgramDesc filter_program_desc = SerializeExprProgram(join_filter_program, state->runtime_dsa);
-	if (!DsaPointerIsValid(left_schema_dp) || !DsaPointerIsValid(right_schema_dp) ||
-		!DsaPointerIsValid(output_schema_dp) || !DsaPointerIsValid(left_key_layout_dp) ||
-		!DsaPointerIsValid(right_key_layout_dp) || !DsaPointerIsValid(left_payload_layout_dp) ||
-		!DsaPointerIsValid(right_payload_layout_dp) || !DsaPointerIsValid(output_columns_dp) ||
-		(!join_filter_program.exprs.empty() && !DsaPointerIsValid(filter_program_desc.expr_descs)))
+	auto &arena = lctx.builder->arena();
+	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(arena, output_schema);
+	const yaap::core::RelOffset left_key_layout_off = arena.PackPod(probe_key_layout);
+	const yaap::core::RelOffset right_key_layout_off = arena.PackPod(build_key_layout);
+	const yaap::core::RelOffset left_payload_layout_off = arena.PackPod(probe_payload_layout);
+	const yaap::core::RelOffset right_payload_layout_off = arena.PackPod(build_payload_layout);
+	const auto output_columns_slice = arena.AppendSlice(output_mappings.data(), output_mappings.size());
+	const auto filter_inputs_slice = arena.AppendSlice(filter_inputs.data(), filter_inputs.size());
+	if (output_schema_off.empty() || left_key_layout_off.empty() ||
+		right_key_layout_off.empty() || left_payload_layout_off.empty() ||
+		right_payload_layout_off.empty() || output_columns_slice.empty())
 	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG,
-				 "pg_yaap: optimizer hash join rejected: DSA publish failed left_schema=%d right_schema=%d output_schema=%d left_key=%d right_key=%d left_payload=%d right_payload=%d output_cols=%d output_mappings=%zu output_schema_cols=%zu",
-				 DsaPointerIsValid(left_schema_dp) ? 1 : 0,
-				 DsaPointerIsValid(right_schema_dp) ? 1 : 0,
-				 DsaPointerIsValid(output_schema_dp) ? 1 : 0,
-				 DsaPointerIsValid(left_key_layout_dp) ? 1 : 0,
-				 DsaPointerIsValid(right_key_layout_dp) ? 1 : 0,
-				 DsaPointerIsValid(left_payload_layout_dp) ? 1 : 0,
-				 DsaPointerIsValid(right_payload_layout_dp) ? 1 : 0,
-				 DsaPointerIsValid(output_columns_dp) ? 1 : 0,
-				 output_mappings.size(),
-				 output_schema.size());
 		return false;
 	}
 
-	auto join_op = std::make_unique<pg_yaap::pipeline::PhysicalHashJoin>(
-		left_schema_dp,
-		right_schema_dp,
-		output_schema_dp,
-		left_key_layout_dp,
-		right_key_layout_dp,
-		left_payload_layout_dp,
-		right_payload_layout_dp,
-		output_columns_dp,
-		static_cast<uint16_t>(output_mappings.size()),
-		filter_inputs_dp,
-		static_cast<uint16_t>(filter_inputs.size()),
-		filter_program_desc,
-		join_mode,
-		InvalidDsaPointer,
-		static_cast<uint16_t>(probe_keys.size()),
-		static_cast<uint16_t>(build_keys.size()),
-		EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows));
-	join_op->set_null_keys_match(join.null_keys_match);
-	join_op->set_null_aware_mark(join.null_aware_mark);
-	if (swap_sides)
-	{
-		join_op->AddChild(std::move(right_child.op));
-		join_op->AddChild(std::move(left_child.op));
-	}
-	else
-	{
-		join_op->AddChild(std::move(left_child.op));
-		join_op->AddChild(std::move(right_child.op));
-	}
+	const uint32_t probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
+	const uint32_t build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
+	const bool use_partition_probe =
+		(((lctx.multi_worker && lctx.partition_probe) ||
+		  pipeline::HashJoinScansBuildResults(join_mode)) &&
+		 !probe_keys.empty() && !build_keys.empty());
 
-	/* Push a runtime Bloom + Min/Max filter from build key #0 to the probe-side
-	 * PhysicalSeqScan whenever join semantics allow dropping unmatched probe rows. */
+	pipeline::OpDescriptor hj_desc{};
+	hj_desc.kind = pipeline::OpKind::HASH_JOIN;
+	hj_desc.body.hash_join.output_schema = output_schema_off;
+	hj_desc.body.hash_join.left_key_layout = left_key_layout_off;
+	hj_desc.body.hash_join.right_key_layout = right_key_layout_off;
+	hj_desc.body.hash_join.left_payload_layout = left_payload_layout_off;
+	hj_desc.body.hash_join.right_payload_layout = right_payload_layout_off;
+	hj_desc.body.hash_join.output_columns = output_columns_slice;
+	hj_desc.body.hash_join.output_column_count = static_cast<uint16_t>(output_mappings.size());
+	hj_desc.body.hash_join.filter_inputs = filter_inputs_slice;
+	hj_desc.body.hash_join.n_filter_inputs = static_cast<uint16_t>(filter_inputs.size());
+	hj_desc.body.hash_join.filter_program = arena.PackExprProgram(join_filter_program);
+	hj_desc.body.hash_join.join_mode = join_mode;
+	hj_desc.body.hash_join.n_left_keys = static_cast<uint16_t>(probe_keys.size());
+	hj_desc.body.hash_join.n_right_keys = static_cast<uint16_t>(build_keys.size());
+	hj_desc.body.hash_join.max_rows = EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows);
+	hj_desc.body.hash_join.null_keys_match = join.null_keys_match ? 1 : 0;
+	hj_desc.body.hash_join.null_aware_mark = join.null_aware_mark ? 1 : 0;
+	hj_desc.body.hash_join.has_partition_probe = use_partition_probe ? 1 : 0;
+	hj_desc.body.hash_join.n_runtime_filters = 0;
+
+	/* Push runtime Bloom + Min/Max filters from build keys to the probe-side
+	 * SEQ_SCAN whenever join semantics allow dropping unmatched probe rows. */
 	const bool runtime_filter_safe_mode =
 		!join.null_keys_match && (
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI);
-	if (runtime_filter_safe_mode &&
+	DraftPipeline &probe_pipe = lctx.builder->Pipeline(probe_pid);
+	bool probe_pipe_safe = probe_pipe.has_source && probe_pipe.source.kind == pipeline::OpKind::SEQ_SCAN;
+	if (probe_pipe_safe)
+	{
+		for (const pipeline::OpDescriptor &mid : probe_pipe.ops)
+		{
+			if (mid.kind == pipeline::OpKind::FILTER || mid.kind == pipeline::OpKind::PROJECTION)
+				continue;
+			if ((mid.kind == pipeline::OpKind::HASH_JOIN || mid.kind == pipeline::OpKind::HASH_JOIN_PROBE) &&
+				(mid.body.hash_join.join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
+				 mid.body.hash_join.join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI))
+				continue;
+			probe_pipe_safe = false;
+			break;
+		}
+	}
+	if (runtime_filter_safe_mode && probe_pipe_safe &&
 		!probe_keys.empty() && !build_keys.empty() &&
 		probe_key_layout.column_count >= 1 && build_key_layout.column_count >= 1)
 	{
 		for (size_t key_idx = 0;
 		     key_idx < probe_keys.size() && key_idx < build_keys.size() &&
 		     key_idx < probe_key_layout.column_count && key_idx < build_key_layout.column_count &&
-		     join_op->n_runtime_filters() < pg_yaap::pipeline::MAX_HASH_JOIN_RUNTIME_FILTERS;
+		     hj_desc.body.hash_join.n_runtime_filters < pg_yaap::pipeline::MAX_HASH_JOIN_RUNTIME_FILTERS;
 		     ++key_idx)
 		{
 			if (probe_key_layout.columns[key_idx].kind != build_key_layout.columns[key_idx].kind)
@@ -1615,68 +1066,45 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 				 probe_key_col->storage_phys != yaap::core::PhysicalType::INT64))
 				continue;
 			const PhysicalOperator *opt_cur = probe_source_op;
-			PipelineOperator *pipe_cur = join_op->children()[0].get();
 			ColumnRef key_ref = probe_keys[key_idx];
-			while (opt_cur != nullptr && pipe_cur != nullptr)
+			while (opt_cur != nullptr)
 			{
-				while (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
-					   (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::FILTER ||
-						pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::PROJECTION) &&
-					   !pipe_cur->children().empty())
-				{
-					pipe_cur = pipe_cur->children()[0].get();
-				}
-				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN &&
-					pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::SEQ_SCAN)
+				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN)
 				{
 					const auto *opt_scan = static_cast<const PhysicalTableScan *>(opt_cur);
-					auto *pipe_scan = static_cast<PipelineSeqScan *>(pipe_cur);
-					if (pipe_scan->relid() == opt_scan->relid &&
+					auto &scan_body = probe_pipe.source.body.seq_scan;
+					if (scan_body.relid == opt_scan->relid &&
 						key_ref.table_index == opt_scan->table_index &&
-						key_ref.IsValid())
+						key_ref.IsValid() &&
+						scan_body.n_runtime_filters < pg_yaap::pipeline::MAX_SEQ_SCAN_RUNTIME_FILTERS)
 					{
-						dsa_pointer rf_dp = dsa_allocate_extended(
-							state->runtime_dsa,
-							sizeof(pg_yaap::pipeline::HashJoinRuntimeFilter),
-							DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-						if (DsaPointerIsValid(rf_dp))
+						const uint64_t est_rows = swap_sides ? left_rows : right_rows;
+						const uint16_t rf_id = lctx.builder->AddRuntimeFilter(
+							probe_key_col->storage_phys, est_rows);
+						if (rf_id != std::numeric_limits<uint16_t>::max())
 						{
-							auto *rf = static_cast<pg_yaap::pipeline::HashJoinRuntimeFilter *>(
-								dsa_get_address(state->runtime_dsa, rf_dp));
-							SpinLockInit(&rf->mutex);
-							pg_atomic_init_u32(&rf->ready, 0);
-							rf->key_phys = probe_key_col->storage_phys;
-							rf->estimated_rows = swap_sides ? left_rows : right_rows;
-							rf->min_val = INT64_MAX;
-							rf->max_val = INT64_MIN;
-							rf->words_dp = InvalidDsaPointer;
-							pg_yaap::pipeline::SeqScanRuntimeFilterDesc desc{};
-							desc.filter_dp = rf_dp;
+							pg_yaap::pipeline::SeqScanRuntimeFilterSpec desc{};
+							desc.filter_id = rf_id;
 							desc.attno = static_cast<uint16_t>(key_ref.column_index.index + 1);
 							desc.storage_phys = probe_key_col->storage_phys;
-							if (pipe_scan->AttachRuntimeFilter(desc) &&
-								join_op->AddRuntimeFilter(rf_dp, static_cast<uint8_t>(key_idx)))
-							{
-								if (pg_yaap_trace_hooks)
-									elog(LOG,
-										 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d",
-										 pipe_scan->relid(),
-										 static_cast<unsigned>(desc.attno),
-										 key_idx,
-										 static_cast<unsigned long long>(rf->estimated_rows),
-										 static_cast<int>(join_mode));
-							}
-							else
-								dsa_free(state->runtime_dsa, rf_dp);
+							scan_body.runtime_filters[scan_body.n_runtime_filters++] = desc;
+							const uint8_t hj_rf_idx = hj_desc.body.hash_join.n_runtime_filters++;
+							hj_desc.body.hash_join.runtime_filter_ids[hj_rf_idx] = rf_id;
+							hj_desc.body.hash_join.runtime_filter_key_idx[hj_rf_idx] = static_cast<uint8_t>(key_idx);
+							if (pg_yaap_trace_hooks)
+								elog(LOG,
+									 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d",
+									 scan_body.relid,
+									 static_cast<unsigned>(desc.attno),
+									 key_idx,
+									 static_cast<unsigned long long>(est_rows),
+									 static_cast<int>(join_mode));
 						}
 					}
 					break;
 				}
 				if (opt_cur->type == PhysicalOperatorType::FILTER && opt_cur->children.size() == 1)
 				{
-					if (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::FILTER &&
-						!pipe_cur->children().empty())
-						pipe_cur = pipe_cur->children()[0].get();
 					opt_cur = opt_cur->children[0].get();
 					continue;
 				}
@@ -1693,26 +1121,18 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 							break;
 						key_ref = cr->binding;
 					}
-					if (pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::PROJECTION &&
-						!pipe_cur->children().empty())
-						pipe_cur = pipe_cur->children()[0].get();
 					opt_cur = opt_cur->children[0].get();
 					continue;
 				}
-				if (opt_cur->type == PhysicalOperatorType::HASH_JOIN &&
-					opt_cur->children.size() == 2 &&
-					pipe_cur->type() == pg_yaap::pipeline::PhysicalOperatorType::HASH_JOIN &&
-					pipe_cur->children().size() == 2)
+				if (opt_cur->type == PhysicalOperatorType::HASH_JOIN && opt_cur->children.size() == 2)
 				{
-					const auto *inner_pipe_join = static_cast<const PipelineHashJoin *>(pipe_cur);
-					if (inner_pipe_join->join_mode() != pg_yaap::pipeline::HashJoinMatchMode::INNER &&
-						inner_pipe_join->join_mode() != pg_yaap::pipeline::HashJoinMatchMode::SEMI)
-						break;
 					const auto *inner_opt_join = static_cast<const PhysicalHashJoin *>(opt_cur);
+					if (inner_opt_join->join_type != yaap::JOIN_INNER &&
+						inner_opt_join->join_type != yaap::JOIN_SEMI)
+						break;
 					opt_cur = inner_opt_join->build_left
 						? inner_opt_join->children[1].get()
 						: inner_opt_join->children[0].get();
-					pipe_cur = pipe_cur->children()[0].get();
 					continue;
 				}
 				break;
@@ -1720,16 +1140,37 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 		}
 	}
 
+	const pipeline::OperatorId hj_op_id = lctx.builder->AllocOperatorId();
+	const pipeline::SharedChannelId hj_ch_id = lctx.builder->AllocChannel(hj_op_id);
+	hj_desc.operator_id = hj_op_id;
+	hj_desc.shared_channel_id = hj_ch_id;
+	hj_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
+	lctx.builder->SetSinkPrebuilt(build_pid, hj_desc);
+	lctx.builder->AddDependency(probe_pid, build_pid);
+	if (use_partition_probe)
+	{
+		pipeline::OpDescriptor probe_desc = hj_desc;
+		probe_desc.kind = pipeline::OpKind::HASH_JOIN_PROBE;
+		probe_desc.operator_id = lctx.builder->AllocOperatorId();
+		probe_desc.shared_channel_id = hj_ch_id;
+		probe_desc.secondary_channel_id = lctx.builder->AllocChannel(probe_desc.operator_id);
+		lctx.builder->AppendMidOpPrebuilt(probe_pid, probe_desc);
+	}
+	else
+	{
+		lctx.builder->AppendMidOpPrebuilt(probe_pid, hj_desc);
+	}
+
 	std::vector<ColumnRef> parent_facing_cols =
 		BuildParentFacingOutputCols(requested_output_cols, required_output_cols);
-	out.op = std::move(join_op);
+	out.pipeline_id = probe_pid;
 	out.cols = std::move(parent_facing_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
 	out.estimated_groups = 0;
 	if (!deferred_post_join_filters.empty())
 	{
-		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache))
+		if (!ApplyCompiledFilters(std::move(out), deferred_post_join_filters, lctx, out))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: optimizer hash join rejected: deferred post-join filter lowering failed (%zu residuals)",
@@ -1741,17 +1182,16 @@ TranslateHashJoinNode(const PhysicalHashJoin &join,
 }
 
 bool
-TranslateCrossProductNode(const PhysicalCrossProduct &join,
-						  LoweringContext &lctx,
-						  const std::vector<ColumnRef> *required_output_cols,
-						  OptimizerNodeTranslation &out)
+CompileCrossProductNode(const PhysicalCrossProduct &join,
+						LoweringContext &lctx,
+						const std::vector<ColumnRef> *required_output_cols,
+						CompiledStream &out)
 {
-	PgYaapQueryState *state = lctx.state;
 	if (join.children.size() != 2 || join.children[0] == nullptr || join.children[1] == nullptr ||
-		state == nullptr || state->runtime_dsa == nullptr)
+		lctx.builder == nullptr)
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: invalid children/state");
+			elog(LOG, "pg_yaap: optimizer cross product rejected: invalid children/builder");
 		return false;
 	}
 
@@ -1774,20 +1214,20 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 		}
 	}
 
-	OptimizerNodeTranslation left_child;
-	OptimizerNodeTranslation right_child;
-	if (!TranslateOptimizerNode(*join.children[0],
+	CompiledStream left_child;
+	CompiledStream right_child;
+	if (!CompileOptimizerNode(*join.children[0],
 			lctx,
 			left_required_cols.empty() ? nullptr : &left_required_cols,
 			left_child) ||
-		!TranslateOptimizerNode(*join.children[1],
+		!CompileOptimizerNode(*join.children[1],
 			lctx,
 			right_required_cols.empty() ? nullptr : &right_required_cols,
 			right_child) ||
-		left_child.op == nullptr || right_child.op == nullptr)
+		!left_child.valid() || !right_child.valid())
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: child translation failed");
+			elog(LOG, "pg_yaap: optimizer cross product rejected: child compilation failed");
 		return false;
 	}
 
@@ -1821,27 +1261,30 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	if (!BuildOrderedOutputBindingsForRefs(output_cols, raw_output_cols, raw_output_bindings, output_bindings))
 		output_bindings = join.outputs;
 
-	dsa_pointer left_input_schema_dp = BuildSchemaDescriptorFromColumns(left_child.schema, state->runtime_dsa);
-	dsa_pointer right_input_schema_dp = BuildSchemaDescriptorFromColumns(right_child.schema, state->runtime_dsa);
-	dsa_pointer output_schema_dp = BuildSchemaDescriptorFromColumns(output_schema, state->runtime_dsa);
-	dsa_pointer right_layout_dp = SerializeTupleDataLayout(right_layout, state->runtime_dsa);
-	dsa_pointer output_columns_dp = BuildFilterArray(state->runtime_dsa,
-		output_mappings.data(),
-		sizeof(HashJoinOutputColumnDesc),
-		output_mappings.size());
-	auto cross_product_op = std::make_unique<PipelineCrossProduct>(
-		left_input_schema_dp,
-		right_input_schema_dp,
-		output_schema_dp,
-		right_layout_dp,
-		output_columns_dp,
-		static_cast<uint16_t>(output_mappings.size()),
-		InvalidDsaPointer,
-		EstimateHashJoinBuildRows(join.children[1]->estimated_cardinality));
-	cross_product_op->AddChild(std::move(left_child.op));
-	cross_product_op->AddChild(std::move(right_child.op));
+	auto &arena = lctx.builder->arena();
+	const yaap::core::RelOffset output_schema_off = PackSchemaDescriptor(arena, output_schema);
+	const yaap::core::RelOffset right_layout_off = arena.PackPod(right_layout);
+	const auto output_columns_slice = arena.AppendSlice(output_mappings.data(), output_mappings.size());
+	if (output_schema_off.empty() || right_layout_off.empty() || output_columns_slice.empty())
+		return false;
 
-	out.op = std::move(cross_product_op);
+	pipeline::OpDescriptor cp_desc{};
+	cp_desc.kind = pipeline::OpKind::CROSS_PRODUCT;
+	cp_desc.body.cross_product.output_schema = output_schema_off;
+	cp_desc.body.cross_product.right_payload_layout = right_layout_off;
+	cp_desc.body.cross_product.output_columns = output_columns_slice;
+	cp_desc.body.cross_product.output_column_count = static_cast<uint16_t>(output_mappings.size());
+	cp_desc.body.cross_product.max_rows = EstimateHashJoinBuildRows(join.children[1]->estimated_cardinality);
+	const pipeline::OperatorId cp_op_id = lctx.builder->AllocOperatorId();
+	const pipeline::SharedChannelId cp_ch_id = lctx.builder->AllocChannel(cp_op_id);
+	cp_desc.operator_id = cp_op_id;
+	cp_desc.shared_channel_id = cp_ch_id;
+	cp_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
+	lctx.builder->SetSinkPrebuilt(right_child.pipeline_id, cp_desc);
+	lctx.builder->AddDependency(left_child.pipeline_id, right_child.pipeline_id);
+	lctx.builder->AppendMidOpPrebuilt(left_child.pipeline_id, cp_desc);
+
+	out.pipeline_id = left_child.pipeline_id;
 	out.cols = BuildParentFacingOutputCols(output_cols, required_output_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);
@@ -1849,4 +1292,4 @@ TranslateCrossProductNode(const PhysicalCrossProduct &join,
 	return true;
 }
 
-}  // namespace pg_yaap::optimizer_translator_detail
+}  // namespace pg_yaap::compiler_detail

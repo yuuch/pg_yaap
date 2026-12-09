@@ -13,7 +13,6 @@ extern "C" {
 #include "common/cancel.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/meta_pipeline.hpp"
 #include "operators/join/physical_hash_join_fast_probe.hpp"
 #include "runtime/pipeline.hpp"
 #include "row_store/tuple_data_collection.hpp"
@@ -320,18 +319,6 @@ PhysicalCrossProduct::MaxThreads(ExecCtx &ctx) const
 	return std::max(1, static_cast<int>(payload->local_state_slot_count));
 }
 
-void
-PhysicalCrossProduct::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	Assert(children().size() == 2);
-
-	Pipeline &build_pipeline = meta.CreateChildPipeline(current, *this);
-	meta.SetSink(build_pipeline, *this);
-	build_pipeline.source = nullptr;
-	children()[1]->BuildPipelines(build_pipeline, meta);
-	children()[0]->BuildPipelines(current, meta);
-	meta.AddOperator(current, *this);
-}
 
 dsa_pointer
 PhysicalCrossProduct::shared_payload_dp() const
@@ -342,10 +329,7 @@ PhysicalCrossProduct::shared_payload_dp() const
 void
 PhysicalCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	dsa_pointer right_layout_dp = right_payload_layout_dp_;
-	if (!DsaPointerIsValid(right_layout_dp) && desc_ != nullptr)
-		right_layout_dp = desc_->body.cross_product.right_payload_layout;
-	const TupleDataLayout *right_layout = ResolveLayout(ctx.dsa, right_layout_dp);
+	const TupleDataLayout *right_layout = ResolveLayout(ctx.dsa, right_payload_layout_dp_);
 	if (right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
 
@@ -366,7 +350,7 @@ PhysicalCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(CrossProductLocalBuildRegistryEntry));
 	const uint32_t global_row_capacity = std::min<uint32_t>(
 		std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
-	InitCrossProductGlobalSegment(ctx, payload, right_layout_dp,
+	InitCrossProductGlobalSegment(ctx, payload, right_payload_layout_dp_,
 		right_layout, global_row_capacity);
 	if (!payload->segment_backed)
 	{
@@ -379,7 +363,7 @@ PhysicalCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 		TupleDataCollectionInit(ResolveTdc(ctx.dsa, payload->build_rows_dp),
 			global_row_capacity,
 			right_layout->row_width,
-			right_layout_dp,
+			right_payload_layout_dp_,
 			heap_capacity);
 	}
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
@@ -395,8 +379,6 @@ PhysicalCrossProduct::GetGlobalSinkState(ExecCtx &ctx)
 	state->shared_payload_dp = shared_payload_dp();
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(state->right_layout_dp) && desc_ != nullptr)
-		state->right_layout_dp = desc_->body.cross_product.right_payload_layout;
 	state->right_layout = ResolveLayout(ctx.dsa, state->right_layout_dp);
 	if (state->right_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product missing build-side payload layout");
@@ -753,18 +735,13 @@ PhysicalCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &ou
 		ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	if (!payload->segment_backed && build_rows == nullptr)
 		elog(ERROR, "pg_yaap: cross product probe missing finalized build rows");
-	const TupleDataLayout *build_row_layout = ResolveLayout(ctx.dsa,
-		DsaPointerIsValid(right_payload_layout_dp_) ? right_payload_layout_dp_ :
-		(desc_ != nullptr ? desc_->body.cross_product.right_payload_layout : InvalidDsaPointer));
+	const TupleDataLayout *build_row_layout = ResolveLayout(ctx.dsa, right_payload_layout_dp_);
 	if (build_row_layout == nullptr)
 		elog(ERROR, "pg_yaap: cross product probe missing build payload layout");
 	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
 		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-		: (desc_ != nullptr && DsaPointerIsValid(desc_->body.cross_product.output_columns)
-			? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, desc_->body.cross_product.output_columns))
-			: nullptr);
-	const uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
-		(desc_ != nullptr ? desc_->body.cross_product.output_column_count : 0);
+		: nullptr;
+	const uint16_t output_column_count = output_column_count_;
 	if (output_columns == nullptr || output_column_count == 0)
 		elog(ERROR, "pg_yaap: cross product probe missing output column mapping");
 

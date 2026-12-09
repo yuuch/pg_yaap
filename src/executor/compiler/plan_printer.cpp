@@ -1,6 +1,6 @@
-#include "translator/yaap_pipeline_init_internal.hpp"
+#include "compiler/pipeline_compiler_internal.hpp"
 
-namespace pg_yaap::optimizer_translator_detail {
+namespace pg_yaap::compiler_detail {
 
 const char *
 OptimizerJoinOpTypeName(const PhysicalHashJoin &join)
@@ -748,4 +748,4 @@ AppendOptimizerPlanNodeTree(const PhysicalOperator &op,
 	}
 }
 
-}  // namespace pg_yaap::optimizer_translator_detail
+}  // namespace pg_yaap::compiler_detail

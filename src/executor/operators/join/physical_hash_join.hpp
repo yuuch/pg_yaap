@@ -20,7 +20,7 @@ struct OpDescriptor;
 class HashJoinGlobalSinkState final : public GlobalSinkState {
 public:
 	dsa_area              *dsa = nullptr;
-	OpDescriptor          *desc = nullptr;
+	const OpDescriptor          *desc = nullptr;
 	dsa_pointer            shared_payload_dp = InvalidDsaPointer;
 	dsa_pointer            probe_key_layout_dp = InvalidDsaPointer;
 	dsa_pointer            build_key_layout_dp = InvalidDsaPointer;
@@ -72,9 +72,7 @@ public:
 
 class PhysicalHashJoin final : public PhysicalOperator {
 public:
-	PhysicalHashJoin(dsa_pointer left_input_schema_dp,
-	                 dsa_pointer right_input_schema_dp,
-	                 dsa_pointer output_schema_dp,
+	PhysicalHashJoin(dsa_pointer output_schema_dp,
 	                 dsa_pointer left_key_layout_dp,
 	                 dsa_pointer right_key_layout_dp,
 	                 dsa_pointer left_payload_layout_dp,
@@ -83,53 +81,14 @@ public:
 	                 uint16_t output_column_count,
 	                 dsa_pointer filter_inputs_dp,
 	                 uint16_t n_filter_inputs,
-	                 SerializedExprProgramDesc filter_program_desc,
-	                 dsa_pointer shared_payload_dp,
-	                 uint16_t n_left_keys,
-	                 uint16_t n_right_keys,
-	                 uint32_t max_rows = 1024,
-	                 OpDescriptor *desc = nullptr)
-		: PhysicalHashJoin(left_input_schema_dp,
-			right_input_schema_dp,
-			output_schema_dp,
-			left_key_layout_dp,
-			right_key_layout_dp,
-			left_payload_layout_dp,
-			right_payload_layout_dp,
-			output_columns_dp,
-			output_column_count,
-			filter_inputs_dp,
-			n_filter_inputs,
-			filter_program_desc,
-			HashJoinMatchMode::INNER,
-			shared_payload_dp,
-			n_left_keys,
-			n_right_keys,
-			max_rows,
-			desc)
-	{}
-
-	PhysicalHashJoin(dsa_pointer left_input_schema_dp,
-	                 dsa_pointer right_input_schema_dp,
-	                 dsa_pointer output_schema_dp,
-	                 dsa_pointer left_key_layout_dp,
-	                 dsa_pointer right_key_layout_dp,
-	                 dsa_pointer left_payload_layout_dp,
-	                 dsa_pointer right_payload_layout_dp,
-	                 dsa_pointer output_columns_dp,
-	                 uint16_t output_column_count,
-	                 dsa_pointer filter_inputs_dp,
-	                 uint16_t n_filter_inputs,
-	                 SerializedExprProgramDesc filter_program_desc,
+	                 yaap::core::ExprProgram filter_program,
 	                 HashJoinMatchMode join_mode,
 	                 dsa_pointer shared_payload_dp,
 	                 uint16_t n_left_keys,
 	                 uint16_t n_right_keys,
 	                 uint32_t max_rows = 1024,
-	                 OpDescriptor *desc = nullptr)
+	                 const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN)
-		, left_input_schema_dp_(left_input_schema_dp)
-		, right_input_schema_dp_(right_input_schema_dp)
 		, output_schema_dp_(output_schema_dp)
 		, left_key_layout_dp_(left_key_layout_dp)
 		, right_key_layout_dp_(right_key_layout_dp)
@@ -139,7 +98,7 @@ public:
 		, output_column_count_(output_column_count)
 		, filter_inputs_dp_(filter_inputs_dp)
 		, n_filter_inputs_(n_filter_inputs)
-		, filter_program_desc_(filter_program_desc)
+		, filter_program_(std::move(filter_program))
 		, join_mode_(join_mode)
 		, shared_payload_dp_(shared_payload_dp)
 		, n_left_keys_(n_left_keys)
@@ -150,11 +109,8 @@ public:
 
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
 
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;
 	SinkCombineResultType FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
@@ -187,8 +143,6 @@ public:
 	void ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_id);
 
 
-	dsa_pointer left_input_schema_dp() const { return left_input_schema_dp_; }
-	dsa_pointer right_input_schema_dp() const { return right_input_schema_dp_; }
 	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
 	dsa_pointer left_key_layout_dp() const { return left_key_layout_dp_; }
 	dsa_pointer right_key_layout_dp() const { return right_key_layout_dp_; }
@@ -198,35 +152,21 @@ public:
 	uint16_t output_column_count() const { return output_column_count_; }
 	dsa_pointer filter_inputs_dp() const { return filter_inputs_dp_; }
 	uint16_t n_filter_inputs() const { return n_filter_inputs_; }
-	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
+	const yaap::core::ExprProgram &filter_program() const { return filter_program_; }
 	HashJoinMatchMode join_mode() const { return join_mode_; }
 	bool null_keys_match() const { return null_keys_match_; }
 	void set_null_keys_match(bool v) { null_keys_match_ = v; }
 	bool null_aware_mark() const { return null_aware_mark_; }
 	void set_null_aware_mark(bool v) { null_aware_mark_ = v; }
+	bool has_partition_probe() const { return has_partition_probe_; }
+	void set_has_partition_probe(bool v) { has_partition_probe_ = v; }
 	dsa_pointer shared_payload_dp() const;
-	uint8_t n_runtime_filters() const {
-		return n_runtime_filters_ > 0
-			? n_runtime_filters_
-			: (desc_ != nullptr ? desc_->body.hash_join.n_runtime_filters : 0);
-	}
+	uint8_t n_runtime_filters() const { return n_runtime_filters_; }
 	dsa_pointer runtime_filter_dp(uint8_t idx) const {
-		if (idx >= MAX_HASH_JOIN_RUNTIME_FILTERS)
-			return InvalidDsaPointer;
-		if (n_runtime_filters_ > 0)
-			return idx < n_runtime_filters_ ? runtime_filter_dps_[idx] : InvalidDsaPointer;
-		if (desc_ != nullptr && idx < desc_->body.hash_join.n_runtime_filters)
-			return desc_->body.hash_join.runtime_filters[idx];
-		return InvalidDsaPointer;
+		return idx < n_runtime_filters_ ? runtime_filter_dps_[idx] : InvalidDsaPointer;
 	}
 	uint8_t runtime_filter_key_idx(uint8_t idx) const {
-		if (idx >= MAX_HASH_JOIN_RUNTIME_FILTERS)
-			return 0;
-		if (n_runtime_filters_ > 0)
-			return idx < n_runtime_filters_ ? runtime_filter_key_idx_[idx] : 0;
-		if (desc_ != nullptr && idx < desc_->body.hash_join.n_runtime_filters)
-			return desc_->body.hash_join.runtime_filter_key_idx[idx];
-		return 0;
+		return idx < n_runtime_filters_ ? runtime_filter_key_idx_[idx] : 0;
 	}
 	bool AddRuntimeFilter(dsa_pointer dp, uint8_t key_idx) {
 		if (n_runtime_filters_ >= MAX_HASH_JOIN_RUNTIME_FILTERS || !DsaPointerIsValid(dp))
@@ -239,13 +179,9 @@ public:
 	uint16_t n_left_keys() const { return n_left_keys_; }
 	uint16_t n_right_keys() const { return n_right_keys_; }
 	uint32_t max_rows() const { return max_rows_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	std::unique_ptr<PhysicalOperator> probe_stage_;
-	dsa_pointer               left_input_schema_dp_;
-	dsa_pointer               right_input_schema_dp_;
 	dsa_pointer               output_schema_dp_;
 	dsa_pointer               left_key_layout_dp_;
 	dsa_pointer               right_key_layout_dp_;
@@ -255,10 +191,11 @@ private:
 	uint16_t                  output_column_count_;
 	dsa_pointer               filter_inputs_dp_;
 	uint16_t                  n_filter_inputs_;
-	SerializedExprProgramDesc filter_program_desc_;
+	yaap::core::ExprProgram   filter_program_;
 	HashJoinMatchMode         join_mode_;
 	bool                      null_keys_match_ = false;
 	bool                      null_aware_mark_ = false;
+	bool                      has_partition_probe_ = false;
 	dsa_pointer               shared_payload_dp_;
 	uint8_t                   n_runtime_filters_ = 0;
 	dsa_pointer               runtime_filter_dps_[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
@@ -266,7 +203,7 @@ private:
 	uint16_t     n_left_keys_;
 	uint16_t     n_right_keys_;
 	uint32_t     max_rows_;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 };
 
 }  /* namespace pipeline */

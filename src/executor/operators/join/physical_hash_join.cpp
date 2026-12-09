@@ -931,39 +931,11 @@ PhysicalHashJoin::MaxThreads(ExecCtx &ctx) const
 	return static_cast<int>(workers);
 }
 
-void
-PhysicalHashJoin::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	Assert(children().size() == 2);
-
-	Pipeline &build_pipeline = meta.CreateChildPipeline(current, *this);
-	meta.SetSink(build_pipeline, *this);
-	build_pipeline.source = nullptr;
-	children()[1]->BuildPipelines(build_pipeline, meta);
-	/* Radix batches consume segmented equality-key rows. A keyless scalar
-	 * comparison (e.g. Q22's balance > AVG) uses flat rows plus residual
-	 * predicates; it must remain the ordinary YAAP join operator. */
-	const bool force_partition_probe = HashJoinScansBuildResults(join_mode_);
-	if (((pg_yaap_parallel_max_workers > 1 && pg_yaap_hash_join_partition_probe) ||
-		 force_partition_probe) &&
-		n_left_keys_ > 0 && n_right_keys_ > 0)
-	{
-		probe_stage_ = std::make_unique<PhysicalHashJoinProbe>(*this);
-		auto &probe = static_cast<PhysicalHashJoinProbe &>(*probe_stage_);
-		children()[0]->BuildPipelines(current, meta);
-		meta.AddOperator(current, probe);
-	}
-	else
-	{
-		children()[0]->BuildPipelines(current, meta);
-		meta.AddOperator(current, *this);
-	}
-}
 
 dsa_pointer
 PhysicalHashJoin::shared_payload_dp() const
 {
-	return desc_ != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
+	return shared_channel() != nullptr ? LoadSharedPayloadFromDescriptor(this) : shared_payload_dp_;
 }
 
 void
@@ -977,15 +949,9 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			InitializeRuntimeFilterStorage(ctx, rf);
 	}
 
-	dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
-	dsa_pointer build_key_layout_dp = right_key_layout_dp_;
-	dsa_pointer build_layout_dp = right_payload_layout_dp_;
-	if (!DsaPointerIsValid(probe_key_layout_dp) && desc_ != nullptr)
-		probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
-	if (!DsaPointerIsValid(build_key_layout_dp) && desc_ != nullptr)
-		build_key_layout_dp = desc_->body.hash_join.right_key_layout;
-	if (!DsaPointerIsValid(build_layout_dp) && desc_ != nullptr)
-		build_layout_dp = desc_->body.hash_join.right_payload_layout;
+	const dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
+	const dsa_pointer build_key_layout_dp = right_key_layout_dp_;
+	const dsa_pointer build_layout_dp = right_payload_layout_dp_;
 
 	const TupleDataLayout *probe_key_layout = ResolveLayout(ctx.dsa, probe_key_layout_dp);
 	const TupleDataLayout *build_key_layout = ResolveLayout(ctx.dsa, build_key_layout_dp);
@@ -1018,16 +984,11 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	init_state.shared_payload_dp = payload_dp;
 	init_state.payload = payload;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
-	const uint32_t eff_max_rows = max_rows_ > 0 ? max_rows_
-		: (desc_ != nullptr ? desc_->body.hash_join.max_rows : 0);
+	const uint32_t eff_max_rows = max_rows_;
 	const dsa_pointer selected_arena_dp = SelectHashJoinSegmentArena(ctx,
 		build_key_layout, build_layout, eff_max_rows);
-	const HashJoinMatchMode join_mode = desc_ != nullptr
-		? desc_->body.hash_join.join_mode : join_mode_;
-	/* The worker has no planner-local probe_stage_. Its aliases retain the
-	 * selected probe path even when fewer workers start than requested. */
-	const bool has_partition_probe = probe_stage_ != nullptr ||
-		(desc_ != nullptr && desc_->body.hash_join.has_partition_probe != 0);
+	const HashJoinMatchMode join_mode = join_mode_;
+	const bool has_partition_probe = has_partition_probe_;
 	payload->build_partition_count = HashJoinChoosePartitionCount(
 		ctx, payload->local_state_slot_count, eff_max_rows, selected_arena_dp);
 	if ((has_partition_probe || HashJoinScansBuildResults(join_mode)) &&
@@ -1045,22 +1006,15 @@ PhysicalHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->combined = false;
 	const auto *output_columns = DsaPointerIsValid(output_columns_dp_)
 		? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, output_columns_dp_))
-		: (desc_ != nullptr && DsaPointerIsValid(desc_->body.hash_join.output_columns)
-			? static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, desc_->body.hash_join.output_columns))
-			: nullptr);
-	const uint16_t output_column_count = output_column_count_ > 0 ? output_column_count_ :
-		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
-	const uint16_t n_filter_inputs = n_filter_inputs_ > 0 ? n_filter_inputs_ :
-		(desc_ != nullptr ? desc_->body.hash_join.n_filter_inputs : 0);
-	const SerializedExprProgramDesc filter_program_desc = (filter_program_desc_.n_exprs > 0)
-		? filter_program_desc_
-		: (desc_ != nullptr ? desc_->body.hash_join.filter_program : SerializedExprProgramDesc{});
+		: nullptr;
+	const uint16_t output_column_count = output_column_count_;
+	const uint16_t n_filter_inputs = n_filter_inputs_;
 	const bool payload_rows_unused =
 		(join_mode == HashJoinMatchMode::ANTI ||
 		 join_mode == HashJoinMatchMode::SEMI) &&
 		!OutputColumnsReferenceRight(output_columns, output_column_count) &&
 		n_filter_inputs == 0 &&
-		filter_program_desc.n_exprs == 0;
+		filter_program_.exprs.empty();
 	payload->build_rows_use_keys =
 		LayoutsEqual(build_key_layout, build_layout) ||
 		payload_rows_unused;
@@ -1183,19 +1137,10 @@ PhysicalHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		state->runtime_filter_key_idx[rfi] = runtime_filter_key_idx(rfi);
 		state->runtime_filters[rfi] = ResolveRuntimeFilter(ctx.dsa, state->runtime_filter_dps[rfi]);
 	}
-	if (!DsaPointerIsValid(state->probe_key_layout_dp) && desc_ != nullptr)
-		state->probe_key_layout_dp = desc_->body.hash_join.left_key_layout;
-	if (!DsaPointerIsValid(state->build_key_layout_dp) && desc_ != nullptr)
-		state->build_key_layout_dp = desc_->body.hash_join.right_key_layout;
-	if (!DsaPointerIsValid(state->build_layout_dp) && desc_ != nullptr)
-		state->build_layout_dp = desc_->body.hash_join.right_payload_layout;
-	if (!DsaPointerIsValid(state->output_columns_dp) && desc_ != nullptr)
-		state->output_columns_dp = desc_->body.hash_join.output_columns;
 	state->probe_key_layout = ResolveLayout(ctx.dsa, state->probe_key_layout_dp);
 	state->build_key_layout = ResolveLayout(ctx.dsa, state->build_key_layout_dp);
 	state->build_layout = ResolveLayout(ctx.dsa, state->build_layout_dp);
-	state->output_column_count = output_column_count_ > 0 ? output_column_count_ :
-		(desc_ != nullptr ? desc_->body.hash_join.output_column_count : 0);
+	state->output_column_count = output_column_count_;
 	if (DsaPointerIsValid(state->output_columns_dp) && state->output_column_count > 0)
 		state->output_columns = static_cast<const HashJoinOutputColumnDesc *>(dsa_get_address(ctx.dsa, state->output_columns_dp));
 	if (state->probe_key_layout == nullptr)
@@ -2184,8 +2129,7 @@ PhysicalHashJoin::FinalizePartition(ExecCtx &ctx,
 		/* Exact scalar keys replace the salt array, avoiding key-segment I/O
 		 * on probe. Bound the extra resident directory bytes for this join;
 		 * larger builds retain the ordinary spillable-key path. */
-		const bool nkm = null_keys_match_ ||
-			(desc_ != nullptr && desc_->body.hash_join.null_keys_match != 0);
+		const bool nkm = null_keys_match_;
 		const bool cache_keys = !nkm && integer_key && buffer_state != nullptr &&
 			all_partition_rows * (key_col.width - sizeof(uint16_t)) <= buffer_state->hard_limit / 16u;
 		const uint32_t entry_bytes = cache_keys ? key_col.width : sizeof(uint16_t);

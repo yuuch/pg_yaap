@@ -586,14 +586,6 @@ PhysicalTopN::GetGlobalSinkState(ExecCtx &ctx)
 	state->n_sort_keys = n_sort_keys_;
 	state->shared_payload_dp = DsaPointerIsValid(shared_payload_dp_) ?
 		shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(state->shared_payload_dp) && desc_ != nullptr)
-	{
-		state->input_schema_dp = desc_->body.top_n.input_schema;
-		state->shared_payload_dp = desc_->body.top_n.shared_payload;
-		state->layout_dp = desc_->body.top_n.layout;
-		state->sort_keys_dp = desc_->body.top_n.sort_keys;
-		state->n_sort_keys = desc_->body.top_n.n_sort_keys;
-	}
 	state->input_schema = DsaPointerIsValid(state->input_schema_dp)
 		? static_cast<const SchemaDescriptor *>(dsa_get_address(ctx.dsa, state->input_schema_dp))
 		: nullptr;
@@ -605,7 +597,7 @@ PhysicalTopN::GetGlobalSinkState(ExecCtx &ctx)
 		? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, state->payload->tdc_dp))
 		: nullptr;
 	state->sort_indices_dp = state->payload != nullptr ? state->payload->sort_indices_dp : InvalidDsaPointer;
-	state->max_rows = max_rows_ > 0 ? max_rows_ : (desc_ != nullptr ? desc_->body.top_n.max_rows : 0);
+	state->max_rows = max_rows_;
 	if (state->input_schema == nullptr || state->layout == nullptr || state->sort_keys == nullptr ||
 		state->payload == nullptr || state->global_tdc == nullptr)
 		elog(ERROR, "pg_yaap: top-N global state missing layout/sort keys/payload");

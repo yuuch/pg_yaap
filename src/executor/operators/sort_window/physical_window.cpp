@@ -21,7 +21,6 @@ extern "C" {
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/meta_pipeline.hpp"
 #include "runtime/pipeline.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
@@ -2571,24 +2570,6 @@ CreateWindowSharedPayload(dsa_area *dsa, uint16_t n_partition_keys)
 	return payload_dp;
 }
 
-void
-PhysicalWindow::BuildPipelines(Pipeline &current, MetaPipeline &meta)
-{
-	if (union_branch_sinks_.empty())
-	{
-		PhysicalOperator::BuildPipelines(current, meta);
-		return;
-	}
-	meta.SetSource(current, *this);
-	for (auto &branch_sink : union_branch_sinks_)
-	{
-		Pipeline &producer = meta.CreateChildPipeline(current, *branch_sink);
-		meta.SetSink(producer, *branch_sink);
-		producer.source = nullptr;
-		Assert(branch_sink->children().size() == 1);
-		branch_sink->children()[0]->BuildPipelines(producer, meta);
-	}
-}
 
 int
 PhysicalWindow::MaxThreads(ExecCtx &ctx) const
@@ -2632,8 +2613,7 @@ PhysicalWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(payload_dp))
 		return;
 
-	const uint16_t n_part_keys = n_partition_keys_ > 0
-		? n_partition_keys_ : (desc_ != nullptr ? desc_->body.window.n_partition_keys : 0);
+	const uint16_t n_part_keys = n_partition_keys_;
 	uint32_t parts = 1;
 	if (n_part_keys > 0)
 	{
@@ -2663,33 +2643,25 @@ std::unique_ptr<GlobalSinkState>
 PhysicalWindow::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<WindowGlobalSinkState>();
-	state->layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ != nullptr ? desc_->body.window.layout : InvalidDsaPointer);
+	state->layout_dp = layout_dp_;
 	state->layout = DsaPointerIsValid(state->layout_dp)
 		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, state->layout_dp)) : nullptr;
-	state->partition_keys_dp = DsaPointerIsValid(partition_keys_dp_)
-		? partition_keys_dp_ : (desc_ != nullptr ? desc_->body.window.partition_keys : InvalidDsaPointer);
-	state->n_partition_keys = n_partition_keys_ > 0
-		? n_partition_keys_ : (desc_ != nullptr ? desc_->body.window.n_partition_keys : 0);
+	state->partition_keys_dp = partition_keys_dp_;
+	state->n_partition_keys = n_partition_keys_;
 	state->partition_keys = (state->n_partition_keys > 0 && DsaPointerIsValid(state->partition_keys_dp))
 		? static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, state->partition_keys_dp)) : nullptr;
 
-	const dsa_pointer ord_dp = DsaPointerIsValid(order_keys_dp_)
-		? order_keys_dp_ : (desc_ != nullptr ? desc_->body.window.order_keys : InvalidDsaPointer);
-	state->n_order_keys = n_order_keys_ > 0
-		? n_order_keys_ : (desc_ != nullptr ? desc_->body.window.n_order_keys : 0);
+	const dsa_pointer ord_dp = order_keys_dp_;
+	state->n_order_keys = n_order_keys_;
 	state->order_keys = (state->n_order_keys > 0 && DsaPointerIsValid(ord_dp))
 		? static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, ord_dp)) : nullptr;
 
-	const dsa_pointer wf_dp = DsaPointerIsValid(window_funcs_dp_)
-		? window_funcs_dp_ : (desc_ != nullptr ? desc_->body.window.window_funcs : InvalidDsaPointer);
-	state->n_window_funcs = n_window_funcs_ > 0
-		? n_window_funcs_ : (desc_ != nullptr ? desc_->body.window.n_window_funcs : 0);
+	const dsa_pointer wf_dp = window_funcs_dp_;
+	state->n_window_funcs = n_window_funcs_;
 	state->window_funcs = (state->n_window_funcs > 0 && DsaPointerIsValid(wf_dp))
 		? static_cast<const WindowFuncDesc *>(dsa_get_address(ctx.dsa, wf_dp)) : nullptr;
 
-	state->rank_limit = rank_limit_ > 0
-		? rank_limit_ : (desc_ != nullptr ? desc_->body.window.rank_limit : 0);
+	state->rank_limit = rank_limit_;
 	state->use_local_topk = (state->rank_limit > 0 &&
 		state->n_window_funcs == 1 &&
 		state->window_funcs != nullptr &&
@@ -2847,28 +2819,21 @@ std::unique_ptr<GlobalSourceState>
 PhysicalWindow::GetGlobalSourceState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<WindowGlobalSourceState>();
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ != nullptr ? desc_->body.window.layout : InvalidDsaPointer);
+	const dsa_pointer layout_dp = layout_dp_;
 	state->layout = DsaPointerIsValid(layout_dp)
 		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, layout_dp)) : nullptr;
-	const dsa_pointer part_dp = DsaPointerIsValid(partition_keys_dp_)
-		? partition_keys_dp_ : (desc_ != nullptr ? desc_->body.window.partition_keys : InvalidDsaPointer);
-	state->n_partition_keys = n_partition_keys_ > 0
-		? n_partition_keys_ : (desc_ != nullptr ? desc_->body.window.n_partition_keys : 0);
+	const dsa_pointer part_dp = partition_keys_dp_;
+	state->n_partition_keys = n_partition_keys_;
 	state->partition_keys = (state->n_partition_keys > 0 && DsaPointerIsValid(part_dp))
 		? static_cast<const uint16_t *>(dsa_get_address(ctx.dsa, part_dp)) : nullptr;
 
-	const dsa_pointer ord_dp = DsaPointerIsValid(order_keys_dp_)
-		? order_keys_dp_ : (desc_ != nullptr ? desc_->body.window.order_keys : InvalidDsaPointer);
-	state->n_order_keys = n_order_keys_ > 0
-		? n_order_keys_ : (desc_ != nullptr ? desc_->body.window.n_order_keys : 0);
+	const dsa_pointer ord_dp = order_keys_dp_;
+	state->n_order_keys = n_order_keys_;
 	state->order_keys = (state->n_order_keys > 0 && DsaPointerIsValid(ord_dp))
 		? static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, ord_dp)) : nullptr;
 
-	const dsa_pointer wf_dp = DsaPointerIsValid(window_funcs_dp_)
-		? window_funcs_dp_ : (desc_ != nullptr ? desc_->body.window.window_funcs : InvalidDsaPointer);
-	state->n_window_funcs = n_window_funcs_ > 0
-		? n_window_funcs_ : (desc_ != nullptr ? desc_->body.window.n_window_funcs : 0);
+	const dsa_pointer wf_dp = window_funcs_dp_;
+	state->n_window_funcs = n_window_funcs_;
 	state->window_funcs = (state->n_window_funcs > 0 && DsaPointerIsValid(wf_dp))
 		? static_cast<const WindowFuncDesc *>(dsa_get_address(ctx.dsa, wf_dp)) : nullptr;
 
@@ -3104,7 +3069,7 @@ PhysicalWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 			{
 				const WindowFuncDesc &wf = global.window_funcs[w];
 				const auto &fo = local.func_outputs[w];
-				const uint8_t slot = wf.out_chunk_slot;
+				const uint16_t slot = wf.out_chunk_slot;
 				const uint8_t is_null = fo.nulls[idx];
 				out.set_row_null(slot, dst_row, is_null != 0);
 				/* A new output chunk: no special value until a row writes one. */

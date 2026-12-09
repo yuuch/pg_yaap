@@ -1,4 +1,4 @@
-#include "translator/yaap_pipeline_init_internal.hpp"
+#include "compiler/pipeline_compiler_internal.hpp"
 #include "expression/expr_compiler.hpp"
 #include "runtime/dsm_control.hpp"
 
@@ -9,7 +9,7 @@ extern "C" {
 
 namespace pg_yaap {
 
-using namespace optimizer_translator_detail;
+using namespace compiler_detail;
 
 namespace {
 
@@ -295,6 +295,10 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 			const auto &join = static_cast<const PhysicalHashJoin &>(*op);
 			for (const Expression *e : join.conditions)
 				CollectParamsFromExpr(e, collector);
+			for (const auto &kp : join.left_key_projections)
+				CollectParamsFromExpr(kp.expr, collector);
+			for (const auto &kp : join.right_key_projections)
+				CollectParamsFromExpr(kp.expr, collector);
 			break;
 		}
 		case PhysicalOperatorType::HASH_GROUP_BY:
@@ -336,6 +340,90 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 		CollectParamsFromPlan(ch.get(), collector);
 }
 
+bool
+ExprContainsRuntimeParam(const yaap::Expression *expr)
+{
+	if (expr == nullptr)
+		return false;
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_PARAM:
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+			return true;
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			for (const auto &ch : fn.children)
+				if (ExprContainsRuntimeParam(ch.get()))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto &conj = static_cast<const yaap::BoundConjunctionExpression &>(*expr);
+			for (const auto &ch : conj.children)
+				if (ExprContainsRuntimeParam(ch.get()))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &cs = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : cs.case_checks)
+			{
+				if (ExprContainsRuntimeParam(chk.when_expr.get()) ||
+				    ExprContainsRuntimeParam(chk.then_expr.get()))
+					return true;
+			}
+			return ExprContainsRuntimeParam(cs.else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return ExprContainsRuntimeParam(
+				static_cast<const yaap::BoundCastExpression &>(*expr).child.get());
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto &agg = static_cast<const yaap::BoundAggregateExpression &>(*expr);
+			for (const auto &ch : agg.children)
+				if (ExprContainsRuntimeParam(ch.get()))
+					return true;
+			if (ExprContainsRuntimeParam(agg.filter_expr.get()))
+				return true;
+			for (const auto &ok : agg.order_by)
+				if (ExprContainsRuntimeParam(ok.expr.get()))
+					return true;
+			for (const auto &da : agg.direct_args)
+				if (ExprContainsRuntimeParam(da.get()))
+					return true;
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+PlanRequiresRuntimeCompile(const yaap::PhysicalOperator *op)
+{
+	if (op == nullptr)
+		return false;
+	if (op->type == PhysicalOperatorType::RECURSIVE_CTE)
+		return true;
+	if (op->type == PhysicalOperatorType::TABLE_SCAN)
+	{
+		const auto &scan = static_cast<const PhysicalTableScan &>(*op);
+		if (scan.is_partitioned)
+		{
+			for (const Expression *f : scan.filters)
+				if (ExprContainsRuntimeParam(f))
+					return true;
+		}
+	}
+	for (const auto &ch : op->children)
+		if (PlanRequiresRuntimeCompile(ch.get()))
+			return true;
+	return false;
+}
+
 }  // namespace
 
 void
@@ -349,20 +437,64 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle)
 	auto cache = std::make_shared<PreCompiledPlanCache>();
 	RuntimeParamCollector collector;
 	CollectParamsFromPlan(bundle.physical_plan.get(), collector);
+
+	if (!PlanRequiresRuntimeCompile(bundle.physical_plan.get()))
+	{
+		auto heap_res = yaap::core::ChunkMemoryResource::FromOps(
+			&yaap::core::DefaultChunkAllocatorOps(), nullptr);
+		compiler_detail::PipelineGraphBuilder builder(heap_res);
+		compiler_detail::CompiledStream root_stream;
+		yaap::core::RuntimeParamBinder param_binder =
+			[&](const yaap::Expression &expr,
+			    uint32_t &out_slot_idx,
+			    yaap::core::LogicalType &out_type) -> bool {
+				return collector.Bind(expr, out_slot_idx, out_type);
+			};
+		const bool multi_worker = pg_yaap_parallel_max_workers > 1;
+		const bool partition_probe = pg_yaap_hash_join_partition_probe;
+		std::string ignore_reason;
+		compiler_detail::LoweringContext lctx{
+			nullptr,
+			nullptr,
+			bundle.type_registry,
+			&builder,
+			nullptr,
+			nullptr,
+			nullptr,
+			nullptr,
+			&param_binder,
+			nullptr,
+			&ignore_reason,
+			multi_worker,
+			partition_probe};
+		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, nullptr, root_stream) &&
+		    root_stream.valid() &&
+		    compiler_detail::AttachOutputSink(root_stream, nullptr, lctx))
+		{
+			auto frozen = builder.Finalize(root_stream.pipeline_id);
+			if (!frozen.empty())
+			{
+				cache->cached_plan = std::move(frozen);
+				cache->cached_multi_worker = multi_worker;
+				cache->cached_partition_probe = partition_probe;
+			}
+		}
+	}
+
 	cache->param_specs = std::move(collector.specs);
-	cache->params_sealed = true;
 	bundle.precompiled_cache = std::move(cache);
 }
 
-std::unique_ptr<PipelineOperator>
-BuildPipelineFromOptimizerPlan(QueryDesc *queryDesc,
-							   PgYaapQueryState *state,
-							   const OptimizerPlanBundle &bundle)
+yaap::core::FrozenCompiledPlan
+CompileOptimizerPlan(QueryDesc *queryDesc,
+					 PgYaapQueryState *state,
+					 const OptimizerPlanBundle &bundle,
+					 std::string *out_failure_reason)
 {
-	return BuildPipelineFromOptimizerPlanWithExternalCtes(queryDesc, state, bundle, nullptr);
+	return CompileOptimizerPlanWithExternalCtes(queryDesc, state, bundle, nullptr, out_failure_reason);
 }
 
-namespace optimizer_translator_detail {
+namespace compiler_detail {
 
 bool
 RuntimeParamCollector::Bind(const yaap::Expression &expr,
@@ -670,22 +802,51 @@ EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
 	return false;
 }
 
-std::unique_ptr<PipelineOperator>
-BuildPipelineFromOptimizerPlanWithExternalCtes(
+yaap::core::FrozenCompiledPlan
+CompileOptimizerPlanWithExternalCtes(
 	QueryDesc *queryDesc,
 	PgYaapQueryState *state,
 	const OptimizerPlanBundle &bundle,
-	const std::map<size_t, ExternalCteSpool> *external_ctes)
+	const std::map<size_t, ExternalCteSpool> *external_ctes,
+	std::string *out_failure_reason)
 {
+	if (out_failure_reason != nullptr)
+		out_failure_reason->clear();
 	if (queryDesc == nullptr || state == nullptr || bundle.physical_plan == nullptr || state->runtime_dsa == nullptr)
-		return nullptr;
+	{
+		if (out_failure_reason != nullptr)
+			*out_failure_reason = "missing QueryDesc, query state, physical plan, or runtime DSA";
+		return yaap::core::FrozenCompiledPlan{};
+	}
+
+	const bool multi_worker = pg_yaap_parallel_max_workers > 1;
+	const bool partition_probe = pg_yaap_hash_join_partition_probe;
+	std::string local_reason;
+	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;
+
+	if (external_ctes == nullptr &&
+	    bundle.precompiled_cache != nullptr &&
+	    !bundle.precompiled_cache->cached_plan.empty() &&
+	    bundle.precompiled_cache->cached_multi_worker == multi_worker &&
+	    bundle.precompiled_cache->cached_partition_probe == partition_probe)
+	{
+		if (!BindAndPublishRuntimeParams(
+				queryDesc, state, bundle.type_registry, bundle.precompiled_cache->param_specs))
+		{
+			if (reason_sink->empty())
+				*reason_sink = "failed to evaluate or publish runtime parameters into DSA";
+			return yaap::core::FrozenCompiledPlan{};
+		}
+		auto frozen = bundle.precompiled_cache->cached_plan.Clone();
+		pipeline::AcquireCompiledPlanPartitionLocks(frozen);
+		return frozen;
+	}
 
 	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: optimizer plan matched pipeline builder path");
+		elog(LOG, "pg_yaap: optimizer plan matched direct pipeline compiler path");
 
-	OptimizerNodeTranslation node;
-	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: optimizer pipeline builder entering node lowering");
+	PipelineGraphBuilder builder;
+	CompiledStream node;
 	yaap::core::RuntimeValueResolver runtime_resolver =
 		[&](const yaap::Expression &expr, yaap::core::Value &out_val) -> bool {
 			return EvalOptimizerRuntimeExpr(queryDesc, bundle.type_registry, expr, out_val);
@@ -697,41 +858,87 @@ BuildPipelineFromOptimizerPlanWithExternalCtes(
 		[&](const yaap::Expression &expr, uint32_t &out_slot_idx, yaap::core::LogicalType &out_type) -> bool {
 			return param_collector.Bind(expr, out_slot_idx, out_type);
 		};
-	LoweringContext lctx{queryDesc, state, bundle.type_registry, nullptr, nullptr, external_ctes, &runtime_resolver, &param_binder, bundle.precompiled_cache.get()};
-	if (!TranslateOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || node.op == nullptr)
-		return nullptr;
+	LoweringContext lctx{
+		queryDesc,
+		state,
+		bundle.type_registry,
+		&builder,
+		nullptr,
+		nullptr,
+		external_ctes,
+		&runtime_resolver,
+		&param_binder,
+		bundle.precompiled_cache.get(),
+		reason_sink,
+		multi_worker,
+		partition_probe};
+	if (!CompileOptimizerNode(*bundle.physical_plan, lctx, nullptr, node) || !node.valid())
+	{
+		lctx.Fail("root physical operator lowering produced invalid pipeline stream");
+		return yaap::core::FrozenCompiledPlan{};
+	}
 	if (!BindAndPublishRuntimeParams(queryDesc, state, bundle.type_registry, param_collector.specs))
-		return nullptr;
+	{
+		lctx.Fail("failed to evaluate or publish runtime parameters into DSA");
+		return yaap::core::FrozenCompiledPlan{};
+	}
+	if (!AttachOutputSink(node, queryDesc, lctx))
+	{
+		lctx.Fail("failed to attach root OutputSink matching target TupleDesc");
+		return yaap::core::FrozenCompiledPlan{};
+	}
 	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: optimizer pipeline builder built node cols=%zu schema=%zu", node.cols.size(), node.schema.size());
-
-	auto root = BuildOutputContract(node, queryDesc, state);
-	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: optimizer pipeline builder built output contract root=%p", static_cast<void *>(root.get()));
-	return root;
+		elog(LOG, "pg_yaap: pipeline compiler finalized root_pid=%u cols=%zu schema=%zu",
+			 node.pipeline_id, node.cols.size(), node.schema.size());
+	auto frozen = builder.Finalize(node.pipeline_id);
+	if (frozen.empty())
+	{
+		lctx.Fail("PipelineGraphBuilder::Finalize failed (cycle or incomplete pipeline graph)");
+		return yaap::core::FrozenCompiledPlan{};
+	}
+	pipeline::AcquireCompiledPlanPartitionLocks(frozen);
+	return frozen;
 }
 
+static bool
+CompileOptimizerNodeImpl(const PhysicalOperator &op,
+						 LoweringContext &lctx,
+						 const std::vector<ColumnRef> *required_output_cols,
+						 CompiledStream &out);
+
 bool
-TranslateOptimizerNode(const PhysicalOperator &op,
-					   LoweringContext &lctx,
-					   const std::vector<ColumnRef> *required_output_cols,
-					   OptimizerNodeTranslation &out)
+CompileOptimizerNode(const PhysicalOperator &op,
+					 LoweringContext &lctx,
+					 const std::vector<ColumnRef> *required_output_cols,
+					 CompiledStream &out)
 {
-	QueryDesc *queryDesc = lctx.query_desc;
-	PgYaapQueryState *state = lctx.state;
+	if (CompileOptimizerNodeImpl(op, lctx, required_output_cols, out) && out.valid())
+		return true;
+	lctx.Fail(std::string("failed to lower operator ") + OptimizerOpTypeName(op));
+	return false;
+}
+
+static bool
+CompileOptimizerNodeImpl(const PhysicalOperator &op,
+						 LoweringContext &lctx,
+						 const std::vector<ColumnRef> *required_output_cols,
+						 CompiledStream &out)
+{
+	if (lctx.builder == nullptr)
+		return false;
 	if (pg_yaap_trace_hooks)
 		elog(LOG,
-			 "pg_yaap: TranslateOptimizerNode op_type=%d required_output_cols=%zu",
+			 "pg_yaap: CompileOptimizerNode op_type=%d required_output_cols=%zu",
 			 static_cast<int>(op.type),
 			 required_output_cols != nullptr ? required_output_cols->size() : 0);
 	switch (op.type)
 	{
 		case PhysicalOperatorType::TABLE_SCAN:
-			return TranslateTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, required_output_cols, out);
+			return CompileTableScanNode(static_cast<const PhysicalTableScan &>(op), lctx, required_output_cols, out);
 		case PhysicalOperatorType::DUMMY_SCAN:
-			return TranslateDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
+			return CompileDummyScanNode(static_cast<const PhysicalDummyScan &>(op), lctx, out);
 		case PhysicalOperatorType::VALUES_SCAN:
-			return TranslateValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, required_output_cols, out);
+			return CompileValuesScanNode(static_cast<const PhysicalValuesScan &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::FILTER:
 		{
@@ -748,40 +955,40 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					CollectReferencedColumns(expr, child_required);
 				child_required_ptr = &child_required;
 			}
-			OptimizerNodeTranslation child;
-			if (!TranslateOptimizerNode(*filter.children[0], lctx, child_required_ptr, child))
+			CompiledStream child;
+			if (!CompileOptimizerNode(*filter.children[0], lctx, child_required_ptr, child) || !child.valid())
 				return false;
 			if (filter.children[0]->type == PhysicalOperatorType::HASH_GROUP_BY)
-				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache);
-			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, state, out, lctx.runtime_resolver, lctx.runtime_param_binder, lctx.expr_cache);
+				return ApplyPostAggregateFilters(std::move(child), static_cast<const PhysicalHashAggregate &>(*filter.children[0]), filter.expressions, lctx, out);
+			return ApplyPipelineFilters(std::move(child), filter.children[0].get(), filter.expressions, lctx, out);
 		}
 
 		case PhysicalOperatorType::PROJECTION:
-			return TranslateProjectionNode(static_cast<const PhysicalProjection &>(op), lctx, required_output_cols, out);
+			return CompileProjectionNode(static_cast<const PhysicalProjection &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::HASH_GROUP_BY:
-			return TranslateHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), lctx, out);
+			return CompileHashAggregateNode(static_cast<const PhysicalHashAggregate &>(op), lctx, out);
 
 		case PhysicalOperatorType::DISTINCT:
-			return TranslateDistinctNode(static_cast<const PhysicalDistinct &>(op), lctx, out);
+			return CompileDistinctNode(static_cast<const PhysicalDistinct &>(op), lctx, out);
 
 		case PhysicalOperatorType::SET_OPERATION:
-			return TranslateSetOperationNode(static_cast<const PhysicalSetOperation &>(op), lctx, out);
+			return CompileSetOperationNode(static_cast<const PhysicalSetOperation &>(op), lctx, out);
 
 		case PhysicalOperatorType::WINDOW:
-			return TranslateWindowNode(static_cast<const PhysicalWindow &>(op), lctx, required_output_cols, out);
+			return CompileWindowNode(static_cast<const PhysicalWindow &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::HASH_JOIN:
-			return TranslateHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, required_output_cols, out);
+			return CompileHashJoinNode(static_cast<const PhysicalHashJoin &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::CROSS_PRODUCT:
-			return TranslateCrossProductNode(static_cast<const PhysicalCrossProduct &>(op), lctx, required_output_cols, out);
+			return CompileCrossProductNode(static_cast<const PhysicalCrossProduct &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::DELIM_SCAN:
-			return TranslateDelimScanNode(static_cast<const PhysicalDelimScan &>(op), lctx, out);
+			return CompileDelimScanNode(static_cast<const PhysicalDelimScan &>(op), lctx, out);
 
 		case PhysicalOperatorType::MATERIALIZED_CTE:
-			return TranslateMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, required_output_cols, out);
+			return CompileMaterializedCteNode(static_cast<const PhysicalMaterializedCTE &>(op), lctx, required_output_cols, out);
 
 		case PhysicalOperatorType::RECURSIVE_CTE:
 		{
@@ -790,11 +997,11 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				lctx.external_ctes == nullptr ||
 				lctx.external_ctes->count(rec.table_index.index) == 0)
 				return false;
-			return TranslateOptimizerNode(*rec.children[2], lctx, required_output_cols, out);
+			return CompileOptimizerNode(*rec.children[2], lctx, required_output_cols, out);
 		}
 
 		case PhysicalOperatorType::CTE_SCAN:
-			return TranslateCteScanNode(static_cast<const PhysicalCTEScan &>(op), lctx, out);
+			return CompileCteScanNode(static_cast<const PhysicalCTEScan &>(op), lctx, out);
 
 		case PhysicalOperatorType::ORDER_BY:
 		{
@@ -810,11 +1017,11 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
 				order_required_ptr = order_required.empty() ? nullptr : &order_required;
 			}
-			OptimizerNodeTranslation child;
-			if (!TranslateOptimizerNode(*order.children[0], lctx, order_required_ptr, child) || child.op == nullptr)
+			CompiledStream child;
+			if (!CompileOptimizerNode(*order.children[0], lctx, order_required_ptr, child) || !child.valid())
 			{
 				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: optimizer order rejected: child translation failed");
+					elog(LOG, "pg_yaap: optimizer order rejected: child compilation failed");
 				return false;
 			}
 			std::vector<SortKeyDesc> sort_keys;
@@ -823,30 +1030,28 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 			TupleDataLayout payload_layout;
 			if (!BuildColumnOnlyLayout(child.schema, payload_layout))
 				return false;
-			const dsa_pointer payload_layout_dp = SerializeTupleDataLayout(payload_layout, state->runtime_dsa);
-			const dsa_pointer sort_keys_dp = BuildFilterArray(state->runtime_dsa,
-				sort_keys.data(), sizeof(SortKeyDesc), sort_keys.size());
-			if (!DsaPointerIsValid(payload_layout_dp) ||
-				(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
+			auto &arena = lctx.builder->arena();
+			const yaap::core::RelOffset payload_layout_off = arena.PackPod(payload_layout);
+			const auto sort_keys_slice = arena.AppendSlice(sort_keys.data(), sort_keys.size());
+			if (payload_layout_off.empty())
 				return false;
 			const uint32_t max_rows = std::max<uint32_t>(256u,
 				std::min<uint32_t>(16384u,
 					std::max<uint32_t>(
-						EstimateInitialResultRows(queryDesc, child.estimated_groups),
+						child.estimated_groups,
 						static_cast<uint32_t>(std::min<size_t>(order.estimated_cardinality, 16384u)))));
-			auto order_op = std::make_unique<PipelineOrder>(
-				sort_keys_dp,
-				static_cast<uint16_t>(sort_keys.size()),
-				payload_layout_dp,
-				payload_layout_dp,
-				InvalidDsaPointer,
-				max_rows,
-				nullptr,
-				0,
-				0,
-				false);
-			order_op->AddChild(std::move(child.op));
-			child.op = std::move(order_op);
+			pipeline::OpDescriptor desc{};
+			desc.kind = pipeline::OpKind::ORDER;
+			desc.body.order.sort_keys = sort_keys_slice;
+			desc.body.order.n_sort_keys = static_cast<uint16_t>(sort_keys.size());
+			desc.body.order.key_layout = payload_layout_off;
+			desc.body.order.payload_layout = payload_layout_off;
+			desc.body.order.limit_count = 0;
+			desc.body.order.limit_offset = 0;
+			desc.body.order.limit_with_ties = false;
+			desc.body.order.has_limit = false;
+			desc.body.order.max_rows = max_rows;
+			child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);
 			out = std::move(child);
 			return true;
 		}
@@ -869,23 +1074,19 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				const auto &order = static_cast<const PhysicalOrderBy &>(*limit.children[0]);
 				if (has_limit && limit_count == 0)
 				{
-					OptimizerNodeTranslation child;
-					if (!TranslateOptimizerNode(*order.children[0],
+					CompiledStream child;
+					if (!CompileOptimizerNode(*order.children[0],
 							lctx,
 							required_output_cols,
-							child) || child.op == nullptr)
+							child) || !child.valid())
 						return false;
-					const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
-						sizeof(pipeline::LimitSharedPayload));
-					if (!DsaPointerIsValid(shared_payload_dp))
-						return false;
-					auto *shared_payload = static_cast<pipeline::LimitSharedPayload *>(
-						dsa_get_address(state->runtime_dsa, shared_payload_dp));
-					pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
-					auto limit_op = std::make_unique<PipelineLimit>(
-						0, limit_offset, shared_payload_dp, nullptr, true);
-					limit_op->AddChild(std::move(child.op));
-					child.op = std::move(limit_op);
+					pipeline::OpDescriptor desc{};
+					desc.kind = pipeline::OpKind::LIMIT;
+					desc.body.limit.limit_count = 0;
+					desc.body.limit.limit_offset = limit_offset;
+					desc.body.limit.has_limit = true;
+					lctx.builder->AppendMidOp(
+						child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
 					out = std::move(child);
 					return true;
 				}
@@ -898,11 +1099,11 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 						CollectReferencedSourceColumns(node, order.children[0].get(), order_required);
 					order_required_ptr = order_required.empty() ? nullptr : &order_required;
 				}
-				OptimizerNodeTranslation child;
-				if (!TranslateOptimizerNode(*order.children[0],
+				CompiledStream child;
+				if (!CompileOptimizerNode(*order.children[0],
 						lctx,
 						order_required_ptr,
-						child) || child.op == nullptr)
+						child) || !child.valid())
 					return false;
 				std::vector<SortKeyDesc> sort_keys;
 				if (!BuildFinalSortKeys(order,
@@ -914,13 +1115,10 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				TupleDataLayout payload_layout;
 				if (!BuildColumnOnlyLayout(child.schema, payload_layout))
 					return false;
-				const dsa_pointer payload_layout_dp = SerializeTupleDataLayout(payload_layout, state->runtime_dsa);
-				const dsa_pointer sort_keys_dp = BuildFilterArray(state->runtime_dsa,
-					sort_keys.data(),
-					sizeof(SortKeyDesc),
-					sort_keys.size());
-				if (!DsaPointerIsValid(payload_layout_dp) ||
-					(!sort_keys.empty() && !DsaPointerIsValid(sort_keys_dp)))
+				auto &arena = lctx.builder->arena();
+				const yaap::core::RelOffset payload_layout_off = arena.PackPod(payload_layout);
+				const auto sort_keys_slice = arena.AppendSlice(sort_keys.data(), sort_keys.size());
+				if (payload_layout_off.empty())
 					return false;
 				const uint64_t keep_rows_u64 = has_limit
 					? ((limit_offset <= UINT64_MAX - limit_count)
@@ -930,60 +1128,43 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				if (has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
-					const dsa_pointer input_schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
-					const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
-						sizeof(pipeline::TopNSharedPayload));
-					if (!DsaPointerIsValid(input_schema_dp) ||
-						!DsaPointerIsValid(shared_payload_dp))
+					const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(arena, child.schema);
+					if (input_schema_off.empty())
 						return false;
-					auto *shared_payload = static_cast<pipeline::TopNSharedPayload *>(
-						dsa_get_address(state->runtime_dsa, shared_payload_dp));
-					LWLockInitialize(&shared_payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-					shared_payload->sort_indices_dp = InvalidDsaPointer;
-					shared_payload->finalized = false;
-					shared_payload->offset_rows = static_cast<uint32_t>(limit_offset);
-					shared_payload->tdc_dp = pipeline::TupleDataCollectionAllocate(state->runtime_dsa,
+					pipeline::OpDescriptor desc{};
+					desc.kind = pipeline::OpKind::TOP_N;
+					desc.body.top_n.input_schema = input_schema_off;
+					desc.body.top_n.layout = payload_layout_off;
+					desc.body.top_n.sort_keys = sort_keys_slice;
+					desc.body.top_n.n_sort_keys = static_cast<uint16_t>(sort_keys.size());
+					desc.body.top_n.max_rows = keep_rows;
+					child.pipeline_id = lctx.builder->EmitPipelineBreaker(
+						child.pipeline_id,
+						desc,
+						pipeline::SharedPayloadKind::TOP_N,
 						keep_rows,
-						payload_layout.row_width,
-						TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
-					auto *global_tdc = static_cast<TupleDataCollection *>(
-						dsa_get_address(state->runtime_dsa, shared_payload->tdc_dp));
-					TupleDataCollectionInit(global_tdc,
-						keep_rows,
-						payload_layout.row_width,
-						payload_layout_dp,
-						TupleDataCollectionDefaultHeapCapacity(&payload_layout, keep_rows));
-					auto topn = std::make_unique<PipelineTopN>(
-						input_schema_dp,
-						payload_layout_dp,
-						sort_keys_dp,
-						static_cast<uint16_t>(sort_keys.size()),
-						shared_payload_dp,
-						keep_rows);
-					topn->AddChild(std::move(child.op));
-					child.op = std::move(topn);
+						static_cast<uint32_t>(limit_offset),
+						payload_layout_off);
 					out = std::move(child);
 					return true;
 				}
 				const uint32_t max_rows = std::max<uint32_t>(256u,
 					std::min<uint32_t>(16384u,
 						std::max<uint32_t>(
-							EstimateInitialResultRows(queryDesc, child.estimated_groups),
+							child.estimated_groups,
 							static_cast<uint32_t>(std::min<size_t>(order.estimated_cardinality, 16384u)))));
-				auto order_op = std::make_unique<PipelineOrder>(
-					sort_keys_dp,
-					static_cast<uint16_t>(sort_keys.size()),
-					payload_layout_dp,
-					payload_layout_dp,
-					InvalidDsaPointer,
-					max_rows,
-					nullptr,
-					limit_count,
-					limit_offset,
-					limit.with_ties,
-					has_limit);
-				order_op->AddChild(std::move(child.op));
-				child.op = std::move(order_op);
+				pipeline::OpDescriptor desc{};
+				desc.kind = pipeline::OpKind::ORDER;
+				desc.body.order.sort_keys = sort_keys_slice;
+				desc.body.order.n_sort_keys = static_cast<uint16_t>(sort_keys.size());
+				desc.body.order.key_layout = payload_layout_off;
+				desc.body.order.payload_layout = payload_layout_off;
+				desc.body.order.limit_count = limit_count;
+			desc.body.order.limit_offset = limit_offset;
+				desc.body.order.limit_with_ties = limit.with_ties;
+				desc.body.order.has_limit = has_limit;
+				desc.body.order.max_rows = max_rows;
+				child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);
 				out = std::move(child);
 				return true;
 			}
@@ -994,20 +1175,16 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 					elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
 				return false;
 			}
-			OptimizerNodeTranslation child;
-			if (!TranslateOptimizerNode(*limit.children[0], lctx, required_output_cols, child) || child.op == nullptr)
+			CompiledStream child;
+			if (!CompileOptimizerNode(*limit.children[0], lctx, required_output_cols, child) || !child.valid())
 				return false;
-			const dsa_pointer shared_payload_dp = dsa_allocate0(state->runtime_dsa,
-				sizeof(pipeline::LimitSharedPayload));
-			if (!DsaPointerIsValid(shared_payload_dp))
-				return false;
-			auto *shared_payload = static_cast<pipeline::LimitSharedPayload *>(
-				dsa_get_address(state->runtime_dsa, shared_payload_dp));
-			pg_atomic_init_u64(&shared_payload->claimed_rows, 0);
-			auto limit_op = std::make_unique<PipelineLimit>(
-				limit_count, limit_offset, shared_payload_dp, nullptr, has_limit);
-			limit_op->AddChild(std::move(child.op));
-			child.op = std::move(limit_op);
+			pipeline::OpDescriptor desc{};
+			desc.kind = pipeline::OpKind::LIMIT;
+			desc.body.limit.limit_count = limit_count;
+			desc.body.limit.limit_offset = limit_offset;
+			desc.body.limit.has_limit = has_limit;
+			lctx.builder->AppendMidOp(
+				child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
 			out = std::move(child);
 			return true;
 		}
@@ -1027,9 +1204,9 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				CollectReferencedColumns(expand.repeat_count, child_req);
 				child_req_ptr = &child_req;
 			}
-			OptimizerNodeTranslation child;
-			if (!TranslateOptimizerNode(*expand.children[0], lctx, child_req_ptr, child) ||
-				child.op == nullptr)
+			CompiledStream child;
+			if (!CompileOptimizerNode(*expand.children[0], lctx, child_req_ptr, child) ||
+				!child.valid())
 				return false;
 
 			const auto *cnt_expr = dynamic_cast<const BoundColumnRefExpression *>(expand.repeat_count);
@@ -1042,14 +1219,15 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 				yaap::core::CanonicalBankType(cnt_col->storage_phys) != yaap::core::PhysicalType::INT64)
 				return false;
 
-			dsa_pointer schema_dp = BuildSchemaDescriptorFromColumns(child.schema, state->runtime_dsa);
-			if (!DsaPointerIsValid(schema_dp))
+			const yaap::core::RelOffset schema_off = PackSchemaDescriptor(lctx.builder->arena(), child.schema);
+			if (schema_off.empty())
 				return false;
 
-			auto expand_op = std::make_unique<PipelineExpandRows>(
-				schema_dp, cnt_col->chunk_slot, nullptr);
-			expand_op->AddChild(std::move(child.op));
-			child.op = std::move(expand_op);
+			pipeline::OpDescriptor desc{};
+			desc.kind = pipeline::OpKind::EXPAND_ROWS;
+			desc.body.expand_rows.schema = schema_off;
+			desc.body.expand_rows.count_slot = cnt_col->chunk_slot;
+			lctx.builder->AppendMidOp(child.pipeline_id, desc, false);
 			out = std::move(child);
 			return true;
 		}
@@ -1059,6 +1237,6 @@ TranslateOptimizerNode(const PhysicalOperator &op,
 	}
 }
 
-}  // namespace optimizer_translator_detail
+}  // namespace compiler_detail
 
 }  // namespace pg_yaap

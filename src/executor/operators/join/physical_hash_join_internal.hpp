@@ -23,7 +23,6 @@ extern "C" {
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/meta_pipeline.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
 #include "operators/join/physical_hash_join_combine.hpp"

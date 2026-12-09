@@ -134,7 +134,7 @@ public:
 	OutputSink(dsa_pointer input_schema_dp,
 	           dsa_pointer layout_dp,
 	           dsa_pointer shared_payload_dp,
-	           OpDescriptor *desc = nullptr)
+	           const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::OUTPUT)
 		, input_schema_dp_(input_schema_dp)
 		, layout_dp_(layout_dp)
@@ -143,15 +143,13 @@ public:
 	{}
 
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	dsa_pointer   input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer   layout_dp() const { return layout_dp_; }
 	dsa_pointer   shared_payload_dp() const { return shared_payload_dp_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 	void BindLeaderOutputSession(LeaderOutputSession *session) override
 	{
@@ -178,7 +176,7 @@ private:
 	dsa_pointer          input_schema_dp_;
 	dsa_pointer          layout_dp_;
 	dsa_pointer          shared_payload_dp_;
-	OpDescriptor        *desc_;
+	const OpDescriptor        *desc_;
 
 	LeaderOutputSession *leader_session_ = nullptr;
 };

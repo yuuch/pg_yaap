@@ -30,7 +30,7 @@ struct TopNSharedPayload
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:
 	dsa_area                *dsa = nullptr;
-	OpDescriptor            *desc = nullptr;
+	const OpDescriptor            *desc = nullptr;
 	dsa_pointer              input_schema_dp = InvalidDsaPointer;
 	dsa_pointer              layout_dp = InvalidDsaPointer;
 	dsa_pointer              sort_keys_dp = InvalidDsaPointer;
@@ -66,7 +66,7 @@ public:
 	             uint16_t n_sort_keys,
 	             dsa_pointer shared_payload_dp,
 	             uint32_t max_rows,
-	             OpDescriptor *desc = nullptr)
+	             const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::TOP_N)
 		, input_schema_dp_(input_schema_dp)
 		, layout_dp_(layout_dp)
@@ -79,7 +79,6 @@ public:
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
@@ -100,8 +99,7 @@ public:
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
-	OpDescriptor                      *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor                      *desc() const { return desc_; }
 
 private:
 	dsa_pointer   input_schema_dp_;
@@ -110,7 +108,7 @@ private:
 	uint16_t      n_sort_keys_;
 	dsa_pointer   shared_payload_dp_;
 	uint32_t      max_rows_;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 
 };
 

@@ -21,7 +21,7 @@ class PhysicalDummyScan final : public PhysicalOperator {
 public:
 	PhysicalDummyScan(dsa_pointer output_schema_dp,
 					  dsa_pointer shared_payload_dp = InvalidDsaPointer,
-					  OpDescriptor *desc = nullptr)
+					  const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::DUMMY_SCAN)
 		, output_schema_dp_(output_schema_dp)
 		, shared_payload_dp_(shared_payload_dp)
@@ -31,7 +31,6 @@ public:
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
 
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
@@ -39,27 +38,24 @@ public:
 
 	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	dsa_pointer              output_schema_dp_;
 	dsa_pointer              shared_payload_dp_;
-	OpDescriptor            *desc_ = nullptr;
+	const OpDescriptor            *desc_ = nullptr;
 
 };
 
 class PhysicalValuesScan final : public PhysicalOperator {
 public:
 	PhysicalValuesScan(dsa_pointer output_schema_dp,
-					   dsa_pointer layout_dp,
-					   dsa_pointer tdc_dp,
+					   PgVector<yaap::core::ExprProgram> row_programs,
 					   dsa_pointer shared_payload_dp = InvalidDsaPointer,
-					   OpDescriptor *desc = nullptr)
+					   const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::VALUES_SCAN)
 		, output_schema_dp_(output_schema_dp)
-		, layout_dp_(layout_dp)
-		, tdc_dp_(tdc_dp)
+		, row_programs_(std::move(row_programs))
 		, shared_payload_dp_(shared_payload_dp)
 		, desc_(desc)
 	{}
@@ -67,26 +63,21 @@ public:
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
 
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
 	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
-	dsa_pointer layout_dp() const { return layout_dp_; }
-	dsa_pointer tdc_dp() const { return tdc_dp_; }
+	const PgVector<yaap::core::ExprProgram> &row_programs() const { return row_programs_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
-	dsa_pointer              output_schema_dp_;
-	dsa_pointer              layout_dp_;
-	dsa_pointer              tdc_dp_;
-	dsa_pointer              shared_payload_dp_;
-	OpDescriptor            *desc_ = nullptr;
-
+	dsa_pointer                       output_schema_dp_;
+	PgVector<yaap::core::ExprProgram> row_programs_;
+	dsa_pointer                       shared_payload_dp_;
+	const OpDescriptor               *desc_ = nullptr;
 };
 
 }  /* namespace pipeline */

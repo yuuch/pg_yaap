@@ -27,7 +27,7 @@ public:
 	 * payload is a DSA wrapper with partition-local AHT/TDC pairs.
 	 */
 	dsa_area            *dsa = nullptr;
-	OpDescriptor        *desc = nullptr;
+	const OpDescriptor        *desc = nullptr;
 	dsa_pointer          layout_dp = InvalidDsaPointer;
 	const TupleDataLayout *layout = nullptr;
 	dsa_pointer          shared_payload_dp = InvalidDsaPointer;
@@ -125,7 +125,7 @@ public:
 	                      dsa_pointer shared_payload_dp,
 	                      uint32_t max_groups = 256,
 	                      uint32_t perfect_hash_capacity = 0,
-	                      OpDescriptor *desc = nullptr)
+	                      const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE)
 		, layout_dp_(layout_dp)
 		, group_keys_(std::move(group_keys))
@@ -139,7 +139,6 @@ public:
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
@@ -167,8 +166,7 @@ public:
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_groups() const { return max_groups_; }
 	uint32_t                           perfect_hash_capacity() const { return perfect_hash_capacity_; }
-	OpDescriptor                      *desc() const { return desc_; }
-	void                               AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor                      *desc() const { return desc_; }
 
 protected:
 	dsa_pointer LayoutDpFromDescriptor() const;
@@ -185,7 +183,7 @@ private:
 	dsa_pointer              shared_payload_dp_;
 	uint32_t                 max_groups_;
 	uint32_t                 perfect_hash_capacity_;
-	OpDescriptor            *desc_;
+	const OpDescriptor            *desc_;
 };
 
 }  /* namespace pipeline */

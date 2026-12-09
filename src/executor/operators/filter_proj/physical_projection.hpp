@@ -24,7 +24,7 @@ public:
 	PhysicalProjection(dsa_pointer input_schema_dp,
 	                   dsa_pointer output_schema_dp,
 	                   yaap::core::ExprProgram program,
-	                   OpDescriptor *desc = nullptr)
+	                   const OpDescriptor *desc = nullptr)
 		: PhysicalOperator(PhysicalOperatorType::PROJECTION)
 		, input_schema_dp_(input_schema_dp)
 		, output_schema_dp_(output_schema_dp)
@@ -34,7 +34,6 @@ public:
 
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return false; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 
@@ -45,13 +44,13 @@ public:
 	dsa_pointer input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer output_schema_dp() const { return output_schema_dp_; }
 	const yaap::core::ExprProgram &program() const { return program_; }
-	OpDescriptor *desc() const { return desc_; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	dsa_pointer             input_schema_dp_;
 	dsa_pointer             output_schema_dp_;
 	yaap::core::ExprProgram program_;
-	OpDescriptor           *desc_;
+	const OpDescriptor           *desc_;
 };
 
 }  /* namespace pipeline */

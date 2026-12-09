@@ -6,7 +6,10 @@
 #include "types/logical_type.hpp"
 #include "types/value.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -585,6 +588,102 @@ UnwrapStatsCastExpression(yaap::Expression *expr) noexcept
 		break;
 	}
 	return expr;
+}
+
+/* Strip leading numeric/float coercions around a LIMIT / OFFSET expression. */
+inline const yaap::Expression *
+UnwrapLimitCoercionExpr(const yaap::Expression *expr) noexcept
+{
+	while (expr != nullptr)
+	{
+		if (expr->type == yaap::ExpressionType::BOUND_CAST)
+		{
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
+			if (cast.child != nullptr &&
+				(cast.return_type.IsNumericOrInt() || cast.return_type.IsFloatingPoint()))
+			{
+				expr = cast.child.get();
+				continue;
+			}
+			return nullptr;
+		}
+		if (expr->type == yaap::ExpressionType::BOUND_FUNCTION)
+		{
+			const auto &func = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			if (func.children.size() == 1 && func.children[0] != nullptr &&
+				(IsNumericCoercionCastName(func.function_name) ||
+				 (func.function_name == "cast" &&
+				  (func.return_type.IsNumericOrInt() || func.return_type.IsFloatingPoint()))))
+			{
+				expr = func.children[0].get();
+				continue;
+			}
+			return nullptr;
+		}
+		return expr;
+	}
+	return nullptr;
+}
+
+inline bool
+TryParseLimitUInt64Text(const std::string &text, uint64_t &out) noexcept
+{
+	const char *ptr = text.c_str();
+	while (*ptr != '\0' && std::isspace(static_cast<unsigned char>(*ptr)))
+		++ptr;
+	if (*ptr == '\0' || *ptr == '-')
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	const unsigned long long value = std::strtoull(ptr, &end, 10);
+	if (errno != 0 || end == ptr)
+		return false;
+	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+		++end;
+	if (*end != '\0')
+		return false;
+	out = static_cast<uint64_t>(value);
+	return true;
+}
+
+inline bool
+TryParseLimitConstantUInt64(const yaap::Expression *expr, uint64_t &out) noexcept
+{
+	const auto *inner = UnwrapLimitCoercionExpr(expr);
+	if (inner == nullptr || inner->type != yaap::ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto &c = static_cast<const yaap::BoundConstantExpression &>(*inner);
+	if (c.IsNull())
+		return false;
+	if (c.val.HasInt64())
+	{
+		const int64_t val = c.val.GetInt64();
+		if (val < 0)
+			return false;
+		out = static_cast<uint64_t>(val);
+		return true;
+	}
+	return TryParseLimitUInt64Text(c.Text(), out);
+}
+
+inline bool
+IsNullLimitConstantExpr(const yaap::Expression *expr) noexcept
+{
+	if (expr == nullptr)
+		return true;
+	const auto *inner = UnwrapLimitCoercionExpr(expr);
+	return inner != nullptr &&
+		   inner->type == yaap::ExpressionType::BOUND_CONSTANT &&
+		   static_cast<const yaap::BoundConstantExpression &>(*inner).IsNull();
+}
+
+inline bool
+IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
+{
+	const auto *inner = UnwrapLimitCoercionExpr(expr);
+	return inner != nullptr &&
+		   inner->type == yaap::ExpressionType::BOUND_PARAM &&
+		   (inner->return_type.IsNumericOrInt() || inner->return_type.IsFloatingPoint());
 }
 
 }  // namespace core

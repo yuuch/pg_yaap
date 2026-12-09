@@ -11,19 +11,21 @@ extern "C" {
 #include <memory>
 
 #include "common/query_state.hpp"
+#include "plan/compiled_plan_arena.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 
 namespace pg_yaap {
 
 namespace pipeline {
 
-class PhysicalOperator;
 struct ExecCtx;
 
 class PipelineEpochRunner {
 public:
 	virtual ~PipelineEpochRunner() = default;
-	virtual bool RunEpoch(std::unique_ptr<PhysicalOperator> epoch_root,
-	                      bool is_final_output_epoch) = 0;
+	virtual bool RunEpoch(yaap::core::FrozenCompiledPlan epoch_plan,
+	                      bool is_final_output_epoch,
+	                      const ExternalSpoolMap *external_spools = nullptr) = 0;
 	virtual ExecCtx &leader_ctx() = 0;
 	virtual dsa_area *dsa() = 0;
 	virtual MemoryContext leader_mcxt() = 0;

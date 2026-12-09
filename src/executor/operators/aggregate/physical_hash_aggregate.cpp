@@ -1264,11 +1264,7 @@ PhysicalHashAggregate::MaxThreads(ExecCtx &ctx) const
 dsa_pointer
 PhysicalHashAggregate::LayoutDpFromDescriptor() const
 {
-	if (desc_ == nullptr)
-		return InvalidDsaPointer;
-	return desc_->kind == OpKind::PERFECT_HASH_AGGREGATE
-		? desc_->body.perfect_hash_agg.layout
-		: desc_->body.hash_agg.layout;
+	return layout_dp_;
 }
 
 dsa_pointer
@@ -1280,22 +1276,13 @@ PhysicalHashAggregate::SharedPayloadDpFromDescriptor() const
 uint32_t
 PhysicalHashAggregate::MaxGroupsFromDescriptor() const
 {
-	if (desc_ == nullptr)
-		return 256;
-	const uint32_t max_groups = desc_->kind == OpKind::PERFECT_HASH_AGGREGATE
-		? desc_->body.perfect_hash_agg.max_groups
-		: desc_->body.hash_agg.max_groups;
-	return max_groups > 0 ? max_groups : 256;
+	return max_groups_ > 0 ? max_groups_ : 256;
 }
 
 uint32_t
 PhysicalHashAggregate::PerfectHashCapacityFromDescriptor() const
 {
-	if (desc_ == nullptr)
-		return 0;
-	return desc_->kind == OpKind::PERFECT_HASH_AGGREGATE
-		? desc_->body.perfect_hash_agg.perfect_hash_capacity
-		: desc_->body.hash_agg.perfect_hash_capacity;
+	return perfect_hash_capacity_;
 }
 
 void

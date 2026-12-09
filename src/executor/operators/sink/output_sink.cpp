@@ -261,7 +261,7 @@ EncodeColumnFromChunk(const ColumnSchema &col,
 	using yaap::postgres::PgEdgeCodec;
 	using yaap::core::PhysicalType;
 
-	const uint8_t s = static_cast<uint8_t>(col.chunk_slot);
+	const uint16_t s = col.chunk_slot;
 	switch (yaap::core::CanonicalBankType(col.storage_phys))
 	{
 		case PhysicalType::INT8:
@@ -697,7 +697,7 @@ LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 		for (uint16_t c = 0; c < emit_natts_; ++c)
 		{
 			const ColumnSchema &col = schema_->columns[c];
-			const bool is_null = in.is_null(static_cast<uint8_t>(col.chunk_slot), phys_r);
+			const bool is_null = in.is_null(col.chunk_slot, phys_r);
 			slot_->tts_isnull[c] = is_null;
 			slot_->tts_values[c] = is_null
 				? (Datum) 0
@@ -972,8 +972,7 @@ OutputSink::IsSinkSaturated(ExecCtx &ctx) const
 void
 OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
+	const dsa_pointer layout_dp = layout_dp_;
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
 		payload_dp = shared_payload_dp_;
@@ -1007,10 +1006,8 @@ std::unique_ptr<GlobalSinkState>
 OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 {
 	auto state = std::make_unique<OutputGlobalState>();
-	const dsa_pointer schema_dp = DsaPointerIsValid(input_schema_dp_)
-		? input_schema_dp_ : (desc_ ? desc_->body.output.input_schema : InvalidDsaPointer);
-	const dsa_pointer layout_dp = DsaPointerIsValid(layout_dp_)
-		? layout_dp_ : (desc_ ? desc_->body.output.layout : InvalidDsaPointer);
+	const dsa_pointer schema_dp = input_schema_dp_;
+	const dsa_pointer layout_dp = layout_dp_;
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
 		payload_dp = shared_payload_dp_;

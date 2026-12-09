@@ -27,7 +27,7 @@ extern "C" {
 #include "optimizer/rules/optimizer_core.hpp"
 #include "physical/physical_planner.hpp"
 #include "planner/logical_planner.hpp"
-#include "translator/yaap_pipeline_init.hpp"
+#include "compiler/pipeline_compiler.hpp"
 
 #include "optimizer_registry.hpp"
 
@@ -133,8 +133,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		bundle->timings.physical_plan_ns = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_compile_start - t_phys_start).count());
 
-		bundle->logical_plan = std::move(optimized_plan);
 		bundle->physical_plan = std::move(physical_plan);
+		optimized_plan.reset();
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
 
@@ -508,16 +508,6 @@ pg_yaap_discard_optimizer_plan(void *bundle)
 	catch (...)
 	{
 	}
-}
-
-TupleDesc
-pg_yaap_build_optimizer_tupdesc(PlannedStmt *plannedstmt)
-{
-	if (plannedstmt == nullptr ||
-		plannedstmt->planTree == nullptr ||
-		plannedstmt->planTree->targetlist == NIL)
-		return nullptr;
-	return ExecCleanTypeFromTL(plannedstmt->planTree->targetlist);
 }
 
 char *

@@ -33,7 +33,7 @@ struct SeqScanSharedPayload;  /* canonical definition in pipeline_descriptor.hpp
 class SeqScanGlobalState final : public GlobalSourceState {
 public:
 	dsa_area             *dsa = nullptr;
-	OpDescriptor         *desc = nullptr;
+	const OpDescriptor         *desc = nullptr;
 	SeqScanSharedPayload *shared = nullptr;
 	dsa_pointer           shared_payload_dp = InvalidDsaPointer;
 	uint32                max_threads = 1;
@@ -145,23 +145,21 @@ public:
 class PhysicalSeqScan final : public PhysicalOperator {
 public:
 	PhysicalSeqScan(Oid relid,
-	                dsa_pointer input_schema_dp,
 	                dsa_pointer output_schema_dp,
 	                dsa_pointer filter_inputs_dp,
 	                uint16_t n_filter_inputs,
-	                SerializedExprProgramDesc filter_program_desc,
+	                yaap::core::ExprProgram filter_program,
 	                dsa_pointer shared_payload_dp,
-	                OpDescriptor *desc = nullptr,
+	                const OpDescriptor *desc = nullptr,
 	                bool is_partitioned = false,
 	                dsa_pointer partitions_dp = InvalidDsaPointer,
 	                uint32_t n_partitions = 0)
 		: PhysicalOperator(PhysicalOperatorType::SEQ_SCAN)
 		, relid_(relid)
-		, input_schema_dp_(input_schema_dp)
 		, output_schema_dp_(output_schema_dp)
 		, filter_inputs_dp_(filter_inputs_dp)
 		, n_filter_inputs_(n_filter_inputs)
-		, filter_program_desc_(filter_program_desc)
+		, filter_program_(std::move(filter_program))
 		, shared_payload_dp_(shared_payload_dp)
 		, is_partitioned_(is_partitioned)
 		, partitions_dp_(partitions_dp)
@@ -171,7 +169,6 @@ public:
 
 	bool IsSource() const override { return true; }
 	bool IsSink() const override { return false; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool ParallelSource() const override { return true; }
 
 	void                               InitializeSharedSourceState(ExecCtx &ctx) override;
@@ -181,11 +178,10 @@ public:
 	int                                MaxThreads(ExecCtx &ctx) const override;
 
 	Oid            relid() const { return relid_; }
-	dsa_pointer    input_schema_dp() const { return input_schema_dp_; }
 	dsa_pointer    output_schema_dp() const { return output_schema_dp_; }
 	dsa_pointer    filter_inputs_dp() const { return filter_inputs_dp_; }
 	uint16_t       n_filter_inputs() const { return n_filter_inputs_; }
-	const SerializedExprProgramDesc &filter_program_desc() const { return filter_program_desc_; }
+	const yaap::core::ExprProgram &filter_program() const { return filter_program_; }
 	dsa_pointer    shared_payload_dp() const { return shared_payload_dp_; }
 	bool           is_partitioned() const { return is_partitioned_; }
 	dsa_pointer    partitions_dp() const { return partitions_dp_; }
@@ -210,19 +206,17 @@ public:
 	uint64_t sample_cutoff() const { return sample_cutoff_; }
 	bool sample_has_seed() const { return sample_has_seed_; }
 	uint32_t sample_seed() const { return sample_seed_; }
-	OpDescriptor  *desc() const { return desc_; }
-	void           AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor  *desc() const { return desc_; }
 
 private:
 	bool OpenNextPartition(SeqScanLocalState &local, SeqScanGlobalState &global, ExecCtx &ctx) const;
 	static void CloseCurrentPartition(SeqScanLocalState &local);
 
 	Oid                       relid_;
-	dsa_pointer               input_schema_dp_;
 	dsa_pointer               output_schema_dp_;
 	dsa_pointer               filter_inputs_dp_;
 	uint16_t                  n_filter_inputs_;
-	SerializedExprProgramDesc filter_program_desc_;
+	yaap::core::ExprProgram   filter_program_;
 	dsa_pointer               shared_payload_dp_;
 	bool                      is_partitioned_ = false;
 	dsa_pointer               partitions_dp_ = InvalidDsaPointer;
@@ -233,7 +227,7 @@ private:
 	bool         sample_has_seed_ = false;
 	uint32_t     sample_seed_ = 0;
 	uint64_t     sample_cutoff_ = 0;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 
 };
 

@@ -49,12 +49,15 @@ struct PipelineSharedControl
 	uint32           magic;                /* == PIPELINE_DSM_MAGIC */
 	int32            num_pipelines;        /* length of PipelineSpec[] inside CompiledPlanImage */
 	dsa_pointer      plan_image_root;      /* DSA allocation holding 64B-aligned CompiledPlanImage */
+	dsa_pointer      plan_image_aligned_dp;/* 64B-aligned base dsa_pointer (plan_image_root + pad) */
 	uint32           plan_image_bytes;     /* frozen image byte size (multiple of 64) */
 	uint32           plan_image_align_pad; /* byte offset [0..63] inside plan_image_root to 64B base */
 	dsa_pointer      stage_slots_root;     /* DSA pointer to StageExecSlot[num_stages] */
 	uint32           num_stages;           /* dense StageId count across all pipelines */
 	dsa_pointer      shared_channels_root; /* DSA pointer to SharedChannelState[num_shared_channels] */
 	uint32           num_shared_channels;  /* dense SharedChannelId count across all pipelines */
+	dsa_pointer      runtime_filters_root; /* DSA pointer to dsa_pointer[num_runtime_filters] */
+	uint32           num_runtime_filters;  /* runtime Bloom/MinMax filters materialized per epoch */
 	dsa_pointer      runtime_params_root;  /* DSA pointer to RuntimeParamEntry[num_runtime_params] */
 	uint32           num_runtime_params;
 	dsa_pointer      runtime_param_str_root; /* DSA pointer to char[runtime_param_str_bytes] */

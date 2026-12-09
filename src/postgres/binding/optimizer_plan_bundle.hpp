@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include "optimizer/logical_operator.hpp"
 #include "physical/physical_plan.hpp"
 #include "types/external_type.hpp"
 
@@ -21,7 +20,6 @@ struct PlanCompileTimings {
 
 struct OptimizerPlanBundle {
 	yaap::core::TypeRegistry type_registry;
-	std::unique_ptr<yaap::LogicalOperator> logical_plan;
 	std::unique_ptr<yaap::PhysicalOperator> physical_plan;
 	std::vector<uint32_t> relation_oids;
 	std::vector<uint32_t> inval_func_oids;

@@ -3,8 +3,8 @@
 /*
  * core/plan/compiled_plan_arena.hpp
  *
- * 64-byte aligned, relocatable in-memory arena and RelSlice<T> relative-offset
- * primitives for CompiledPhysicalPlan images.
+ * 64-byte aligned, relocatable in-memory arena and RelSlice<T>/RelOffset
+ * relative-offset primitives for CompiledPhysicalPlan images.
  *
  * Strictly PostgreSQL-free (lives in libyaap_core). Designed for same-binary,
  * same-host CachedPlan storage and single-memcpy cross-process DSA publication.
@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "expression/expr_executor.hpp"
+#include "vector/allocator.hpp"
 
 namespace yaap::core {
 
@@ -71,6 +72,48 @@ static_assert(std::is_trivially_copyable_v<RelSlice<uint32_t>>);
 static_assert(std::is_standard_layout_v<RelSlice<uint32_t>>);
 
 /*
+ * RelOffset: Strongly-typed 32-bit byte offset relative to the 64B-aligned
+ * CompiledPlanImage base (for single POD or flexible-array-member structures
+ * such as SchemaDescriptor or TupleDataLayout). Intentionally NOT implicitly
+ * convertible to integer or pointer/dsa_pointer types.
+ */
+struct RelOffset {
+	uint32_t byte_offset = 0; /* 0 = empty / null */
+
+	constexpr bool empty() const noexcept { return byte_offset == 0; }
+
+	const void *ResolveRaw(const void *image_base,
+	                       uint32_t total_bytes,
+	                       size_t min_bytes = 1,
+	                       size_t align = 1) const noexcept {
+		if (empty())
+			return nullptr;
+		assert(image_base != nullptr);
+		assert(reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment == 0);
+		const uint64_t end_off = static_cast<uint64_t>(byte_offset) +
+		                         static_cast<uint64_t>(min_bytes);
+		assert(end_off <= total_bytes);
+		(void) end_off;
+		(void) total_bytes;
+		const auto *ptr = static_cast<const uint8_t *>(image_base) + byte_offset;
+		assert(reinterpret_cast<uintptr_t>(ptr) % align == 0);
+		(void) align;
+		return ptr;
+	}
+
+	template <typename T>
+	const T *Resolve(const void *image_base, uint32_t total_bytes) const noexcept {
+		static_assert(std::is_trivially_copyable_v<T>);
+		static_assert(std::is_standard_layout_v<T>);
+		static_assert(alignof(T) <= kCompiledPlanAlignment);
+		return static_cast<const T *>(ResolveRaw(image_base, total_bytes, sizeof(T), alignof(T)));
+	}
+};
+
+static_assert(std::is_trivially_copyable_v<RelOffset>);
+static_assert(std::is_standard_layout_v<RelOffset>);
+
+/*
  * FlatExprProgramDesc: Arena-packed equivalent of yaap::core::ExprProgram.
  * Zero per-vector DSA allocations; unpacked directly from the plan image base.
  */
@@ -92,14 +135,15 @@ static_assert(std::is_standard_layout_v<FlatExprProgramDesc>);
  */
 class AlignedByteBuffer {
 public:
-	AlignedByteBuffer() = default;
+	AlignedByteBuffer() noexcept : res_(ChunkMemoryResource::Default()) {}
+	explicit AlignedByteBuffer(ChunkMemoryResource res) noexcept : res_(res) {}
 	~AlignedByteBuffer() { Reset(); }
 
 	AlignedByteBuffer(const AlignedByteBuffer &) = delete;
 	AlignedByteBuffer &operator=(const AlignedByteBuffer &) = delete;
 
 	AlignedByteBuffer(AlignedByteBuffer &&other) noexcept
-		: data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+		: data_(other.data_), size_(other.size_), capacity_(other.capacity_), res_(other.res_) {
 		other.data_ = nullptr;
 		other.size_ = 0;
 		other.capacity_ = 0;
@@ -111,6 +155,7 @@ public:
 			data_ = other.data_;
 			size_ = other.size_;
 			capacity_ = other.capacity_;
+			res_ = other.res_;
 			other.data_ = nullptr;
 			other.size_ = 0;
 			other.capacity_ = 0;
@@ -123,11 +168,11 @@ public:
 			return;
 		const size_t aligned_cap = AlignUp(new_cap, kCompiledPlanAlignment);
 		auto *next = static_cast<uint8_t *>(
-			::operator new(aligned_cap, std::align_val_t{kCompiledPlanAlignment}));
+			res_.AllocAligned(aligned_cap, kCompiledPlanAlignment, false));
 		if (size_ > 0 && data_ != nullptr)
 			std::memcpy(next, data_, size_);
 		if (data_ != nullptr)
-			::operator delete(data_, std::align_val_t{kCompiledPlanAlignment});
+			res_.Free(data_);
 		data_ = next;
 		capacity_ = aligned_cap;
 	}
@@ -151,7 +196,7 @@ public:
 
 	void Reset() noexcept {
 		if (data_ != nullptr) {
-			::operator delete(data_, std::align_val_t{kCompiledPlanAlignment});
+			res_.Free(data_);
 			data_ = nullptr;
 		}
 		size_ = 0;
@@ -169,9 +214,10 @@ public:
 	}
 
 private:
-	uint8_t *data_     = nullptr;
-	size_t   size_     = 0;
-	size_t   capacity_ = 0;
+	uint8_t            *data_     = nullptr;
+	size_t              size_     = 0;
+	size_t              capacity_ = 0;
+	ChunkMemoryResource res_{};
 };
 
 /*
@@ -192,6 +238,15 @@ public:
 	const void *data() const noexcept { return buf_.data(); }
 	uint32_t    size() const noexcept { return static_cast<uint32_t>(buf_.size()); }
 	bool        empty() const noexcept { return buf_.empty(); }
+
+	FrozenCompiledPlan Clone(ChunkMemoryResource res = ChunkMemoryResource::Default()) const {
+		if (empty())
+			return FrozenCompiledPlan{};
+		AlignedByteBuffer copy(res);
+		copy.ResizeZero(buf_.size());
+		std::memcpy(copy.data(), buf_.data(), buf_.size());
+		return FrozenCompiledPlan(std::move(copy));
+	}
 
 	template <typename HeaderT>
 	const HeaderT *Header() const noexcept {
@@ -214,8 +269,9 @@ private:
  */
 class CompiledPlanArenaBuilder {
 public:
-	explicit CompiledPlanArenaBuilder(uint32_t max_bytes = kMaxCompiledPlanBytes)
-		: max_bytes_(max_bytes) {}
+	explicit CompiledPlanArenaBuilder(uint32_t max_bytes = kMaxCompiledPlanBytes,
+	                                  ChunkMemoryResource res = ChunkMemoryResource::Default())
+		: buf_(res), max_bytes_(max_bytes) {}
 
 	template <typename HeaderT>
 	HeaderT *ReserveHeader() {
@@ -237,6 +293,47 @@ public:
 		if (buf_.size() < sizeof(HeaderT))
 			throw std::logic_error("CompiledPlanArenaBuilder header not reserved");
 		return reinterpret_cast<HeaderT *>(buf_.data());
+	}
+
+	RelOffset AllocateRawBytes(size_t byte_size, size_t align = 8) {
+		EnsureMutable();
+		RelOffset out{};
+		if (byte_size == 0)
+			return out;
+		if (align == 0 || align > kCompiledPlanAlignment || (align & (align - 1u)) != 0)
+			throw std::invalid_argument("CompiledPlanArena AllocateRawBytes invalid alignment");
+		const size_t eff_align = align > 8u ? align : 8u;
+		const uint64_t aligned_off = AlignedByteBuffer::AlignUp(buf_.size(), eff_align);
+		if (aligned_off == 0 || aligned_off > max_bytes_ || byte_size > max_bytes_ - aligned_off)
+			throw std::overflow_error("CompiledPlanArena exceeded 32-bit/max_bytes offset limit");
+		buf_.ResizeZero(static_cast<size_t>(aligned_off + byte_size));
+		out.byte_offset = static_cast<uint32_t>(aligned_off);
+		return out;
+	}
+
+	void *MutableRawPtr(RelOffset off, size_t byte_size = 1) {
+		EnsureMutable();
+		if (off.empty())
+			return nullptr;
+		const uint64_t end_off = static_cast<uint64_t>(off.byte_offset) + byte_size;
+		if (end_off > buf_.size())
+			throw std::out_of_range("CompiledPlanArena MutableRawPtr out of bounds");
+		return buf_.data() + off.byte_offset;
+	}
+
+	RelOffset PackRawBytes(const void *src, size_t byte_size, size_t align = 8) {
+		RelOffset off = AllocateRawBytes(byte_size, align);
+		if (!off.empty() && src != nullptr && byte_size > 0)
+			std::memcpy(MutableRawPtr(off, byte_size), src, byte_size);
+		return off;
+	}
+
+	template <typename T>
+	RelOffset PackPod(const T &val) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		static_assert(std::is_standard_layout_v<T>);
+		static_assert(alignof(T) <= kCompiledPlanAlignment);
+		return PackRawBytes(&val, sizeof(T), alignof(T));
 	}
 
 	template <typename T>

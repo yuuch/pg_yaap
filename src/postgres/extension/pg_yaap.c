@@ -283,19 +283,7 @@ pg_yaap_extract_plan_id(const PlannedStmt *stmt)
 	return ((const YaapPlanTagNode *) ext)->plan_id;
 }
 
-static bool
-pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
-{
-	TupleDesc	tupdesc;
 
-	if (plannedstmt == NULL)
-		return false;
-	tupdesc = pg_yaap_build_optimizer_tupdesc(plannedstmt);
-	if (tupdesc == NULL)
-		return false;
-	FreeTupleDesc(tupdesc);
-	return true;
-}
 
 void _PG_init(void);
 void _PG_fini(void);
@@ -783,7 +771,7 @@ pg_yaap_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	bool optimizer_only = queryDesc != NULL &&
 		queryDesc->plannedstmt != NULL &&
 		optimizer_bundle != NULL &&
-		pg_yaap_optimizer_bundle_has_tupdesc(queryDesc->plannedstmt);
+		pg_yaap_plannedstmt_has_targetlist(queryDesc->plannedstmt);
 	Plan *plan = queryDesc != NULL && queryDesc->plannedstmt != NULL ?
 		queryDesc->plannedstmt->planTree : NULL;
 

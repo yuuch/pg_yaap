@@ -44,7 +44,6 @@ enum class PhysicalOperatorType : uint8_t {
 	WINDOW,
 };
 
-class MetaPipeline;
 struct Pipeline;
 
 struct OperatorSubStagePlan {
@@ -58,10 +57,6 @@ public:
 	virtual ~PhysicalOperator() = default;
 
 	PhysicalOperatorType type() const { return type_; }
-	const PgVector<std::unique_ptr<PhysicalOperator>> &children() const { return children_; }
-	std::unique_ptr<PhysicalOperator> TakeChild(size_t idx) { return std::move(children_[idx]); }
-
-	void AddChild(std::unique_ptr<PhysicalOperator> child) { children_.push_back(std::move(child)); }
 
 	virtual bool IsSource() const { return false; }
 	virtual bool IsSink() const { return false; }
@@ -71,9 +66,6 @@ public:
 	virtual bool RequiresExclusivePipelineRun() const { return false; }
 	virtual bool RequiresStableOperatorOutput() const { return false; }
 	virtual bool HasFinalExecute() const { return false; }
-
-	/* Pipeline-breakers split MetaPipeline construction. HashAggregate / Order = true. */
-	virtual bool IsPipelineBreaker() const { return IsSink(); }
 
 	virtual void InitializeSharedSourceState(ExecCtx &ctx) { (void) ctx; }
 	virtual void InitializeSharedOperatorState(ExecCtx &ctx) { (void) ctx; }
@@ -205,29 +197,12 @@ public:
 		return 0;
 	}
 
-	/*
-	 * BuildPipelines — DuckDB-faithful default implementation that slices the
-	 * PhysicalOperator tree into Pipelines at IsSink() boundaries.
-	 *
-	 * Behaviour (mirrors duckdb/src/parallel/physical_operator.cpp lines
-	 * 285-325 of `BuildPipelines`):
-	 *
-	 *   - I am a Sink (pipeline-breaker): close the current pipeline using me
-	 *     as its sink, open a NEW child pipeline whose source is also me
-	 *     (dual-role), and recurse into my single child as the producer of
-	 *     that new pipeline's sink.
-	 *   - I am a pure Source (no children): set me as the source of the
-	 *     current pipeline; recursion stops.
-	 *   - I am a streaming Operator (single child, neither Sink nor Source):
-	 *     append me to the current pipeline's ops and recurse into my child.
-	 *
-	 * Concrete operators override this when they need custom dependency
-	 * wiring beyond the standard child-walk (e.g. joins, aggregates, CTEs).
-	 *
-	 * Defined out-of-line in physical_operator.cpp because the body needs the
-	 * full MetaPipeline definition.
-	 */
-	virtual void BuildPipelines(Pipeline &current, MetaPipeline &meta);
+	uint32_t operator_id() const noexcept { return operator_id_; }
+	uint32_t stage_id() const noexcept { return stage_id_; }
+	void BindStageIdentity(uint32_t op_id, uint32_t st_id) noexcept {
+		operator_id_ = op_id;
+		stage_id_ = st_id;
+	}
 
 	struct SharedChannelState *shared_channel() const noexcept { return shared_channel_; }
 	struct SharedChannelState *secondary_channel() const noexcept { return secondary_channel_; }
@@ -241,7 +216,8 @@ protected:
 	PhysicalOperatorType                                  type_;
 
 private:
-	PgVector<std::unique_ptr<PhysicalOperator>>           children_;
+	uint32_t                                              operator_id_ = UINT32_MAX;
+	uint32_t                                              stage_id_ = UINT32_MAX;
 	struct SharedChannelState                            *shared_channel_ = nullptr;
 	struct SharedChannelState                            *secondary_channel_ = nullptr;
 };

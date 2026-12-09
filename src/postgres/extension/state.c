@@ -12,20 +12,6 @@ struct dsm_segment;
 
 #include "postgres/compat/pg_yaap_guc.h"
 
-static bool
-pg_yaap_optimizer_bundle_has_tupdesc(PlannedStmt *plannedstmt)
-{
-	TupleDesc	tupdesc;
-
-	if (plannedstmt == NULL)
-		return false;
-	tupdesc = pg_yaap_build_optimizer_tupdesc(plannedstmt);
-	if (tupdesc == NULL)
-		return false;
-	FreeTupleDesc(tupdesc);
-	return true;
-}
-
 #include "common/query_state.h"
 
 typedef struct StateEntry
@@ -126,7 +112,7 @@ pg_yaap_try_build_query_state(QueryDesc *queryDesc, int eflags)
 		MemoryContext parent_cxt;
 		StateCleanupCallback *cleanup;
 
-		if (!pg_yaap_optimizer_bundle_has_tupdesc(queryDesc->plannedstmt))
+		if (!pg_yaap_plannedstmt_has_targetlist(queryDesc->plannedstmt))
 		{
 			if (pg_yaap_trace_hooks)
 				elog(LOG, "pg_yaap: query state admission rejected because optimizer bundle has no output tuple descriptor");

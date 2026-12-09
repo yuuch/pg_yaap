@@ -68,7 +68,11 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 			if (agg.filter_expr)
 				CollectExprPlanDeps(agg.filter_expr.get(), bundle);
 			for (const auto &ok : agg.order_by)
+			{
+				if (ok.collation_tag != 0)
+					AppendUniquePlanOid(bundle.inval_collation_oids, ok.collation_tag);
 				CollectExprPlanDeps(ok.expr.get(), bundle);
+			}
 			for (const auto &da : agg.direct_args)
 				CollectExprPlanDeps(da.get(), bundle);
 			break;

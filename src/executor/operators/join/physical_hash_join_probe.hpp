@@ -18,9 +18,7 @@ constexpr bool HashJoinProbeShouldSpillTail(uint32_t active, uint32_t limit,
  * FinalExecute drains only deferred partition pairs after the shared EOF barrier. */
 class PhysicalHashJoinProbe final : public PhysicalOperator {
 public:
-	explicit PhysicalHashJoinProbe(PhysicalHashJoin &join)
-		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN_PROBE), join_(&join) {}
-	PhysicalHashJoinProbe(std::unique_ptr<PhysicalHashJoin> join, OpDescriptor *desc)
+	PhysicalHashJoinProbe(std::unique_ptr<PhysicalHashJoin> join, const OpDescriptor *desc)
 		: PhysicalOperator(PhysicalOperatorType::HASH_JOIN_PROBE), owned_join_(std::move(join)),
 		  join_(owned_join_.get()), desc_(desc) {}
 
@@ -64,12 +62,11 @@ public:
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
 
 	PhysicalHashJoin &join() const { return *join_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 private:
 	std::unique_ptr<PhysicalHashJoin> owned_join_;
 	PhysicalHashJoin *join_;
-	OpDescriptor *desc_ = nullptr;
+	const OpDescriptor *desc_ = nullptr;
 };
 
 } // namespace pipeline

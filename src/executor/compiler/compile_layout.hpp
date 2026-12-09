@@ -15,7 +15,7 @@ extern "C" {
 
 namespace pg_yaap {
 namespace pipeline {
-namespace translator_detail {
+namespace compiler_layout {
 
 using ColumnRef = yaap::ColumnBinding;
 
@@ -37,7 +37,8 @@ bool BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo>
 					 const std::vector<ColumnRef> &cols,
 					 size_t expected_table_index,
 					 std::vector<ColumnSchema> &out);
-dsa_pointer BuildSchemaDescriptorFromColumns(const std::vector<ColumnSchema> &columns, dsa_area *dsa);
+yaap::core::RelOffset PackSchemaDescriptor(yaap::core::CompiledPlanArenaBuilder &arena,
+					   const std::vector<ColumnSchema> &columns);
 bool BuildColumnOnlyLayout(const std::vector<ColumnSchema> &columns, TupleDataLayout &out);
 bool BuildColumnOnlyLayoutForRefs(const std::vector<ColumnRef> &refs,
 				  const std::vector<ColumnRef> &available_cols,
@@ -64,14 +65,14 @@ bool BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 			  const std::vector<uint64_t> *agg_hashes = nullptr);
 bool MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 				  const yaap::core::TypeRegistry &reg,
-				  uint8_t slot,
+				  uint16_t slot,
 				  int16_t src_attno,
 				  ColumnSchema &out);
 bool MapProjectedExprSchema(const yaap::core::LogicalType &type,
 			 const yaap::core::TypeRegistry &reg,
-			 uint8_t slot,
+			 uint16_t slot,
 			 ColumnSchema &out);
 
-}  /* namespace translator_detail */
+}  /* namespace compiler_layout */
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

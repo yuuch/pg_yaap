@@ -33,7 +33,7 @@ public:
 	PhysicalLimit(uint64_t limit_count,
 	              uint64_t limit_offset,
 	              dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	              OpDescriptor *desc = nullptr,
+	              const OpDescriptor *desc = nullptr,
 	              bool has_limit = true)
 		: PhysicalOperator(PhysicalOperatorType::LIMIT)
 		, limit_count_(limit_count)
@@ -45,7 +45,6 @@ public:
 
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return false; }
-	bool IsPipelineBreaker() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 
@@ -59,15 +58,14 @@ public:
 	uint64_t limit_offset() const { return limit_offset_; }
 	bool has_limit() const { return has_limit_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	uint64_t limit_count_;
 	uint64_t limit_offset_;
 	bool has_limit_;
 	dsa_pointer shared_payload_dp_;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 
 };
 

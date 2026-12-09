@@ -136,7 +136,7 @@ public:
 	               dsa_pointer window_funcs_dp,
 	               uint16_t n_window_funcs,
 	               dsa_pointer shared_payload_dp = InvalidDsaPointer,
-	               OpDescriptor *desc = nullptr,
+	               const OpDescriptor *desc = nullptr,
 	               uint64_t rank_limit = 0)
 		: PhysicalOperator(PhysicalOperatorType::WINDOW)
 		, layout_dp_(layout_dp)
@@ -154,21 +154,8 @@ public:
 	bool IsSource() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	bool IsSink() const override { return true; }
-	bool IsPipelineBreaker() const override { return true; }
 	bool CombineIsTrivial() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
-	void BuildPipelines(Pipeline &current, MetaPipeline &meta) override;
-
-	void AddUnionBranch(std::unique_ptr<PhysicalOperator> branch_op, dsa_pointer branch_layout_dp) {
-		auto sink = std::make_unique<PhysicalWindow>(
-			branch_layout_dp,
-			partition_keys_dp_, n_partition_keys_,
-			order_keys_dp_, n_order_keys_,
-			window_funcs_dp_, n_window_funcs_,
-			shared_payload_dp_, nullptr, rank_limit_);
-		sink->AddChild(std::move(branch_op));
-		union_branch_sinks_.push_back(std::move(sink));
-	}
 
 	void                               InitializeSharedSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
@@ -190,8 +177,7 @@ public:
 	uint16_t    n_window_funcs() const { return n_window_funcs_; }
 	dsa_pointer shared_payload_dp() const { return shared_payload_dp_; }
 	uint64_t    rank_limit() const { return rank_limit_; }
-	OpDescriptor *desc() const { return desc_; }
-	void AttachDescriptor(OpDescriptor *desc) { desc_ = desc; }
+	const OpDescriptor *desc() const { return desc_; }
 
 private:
 	dsa_pointer   layout_dp_;
@@ -202,10 +188,8 @@ private:
 	dsa_pointer   window_funcs_dp_;
 	uint16_t      n_window_funcs_;
 	dsa_pointer   shared_payload_dp_;
-	OpDescriptor *desc_;
+	const OpDescriptor *desc_;
 	uint64_t      rank_limit_ = 0;
-
-	PgVector<std::unique_ptr<PhysicalWindow>> union_branch_sinks_;
 };
 
 }  /* namespace pipeline */

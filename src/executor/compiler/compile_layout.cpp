@@ -1,7 +1,7 @@
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
-#include "translator/translator_internal.hpp"
+#include "compiler/compile_layout.hpp"
 #include "vector/pg_data_chunk.hpp"
 
 #include <limits>
@@ -14,7 +14,7 @@ extern "C" {
 
 namespace pg_yaap {
 namespace pipeline {
-namespace translator_detail {
+namespace compiler_layout {
 
 static int32
 MakeNumericTypmod(int precision, int scale)
@@ -77,7 +77,7 @@ ColumnNumericScale(const ColumnSchema &col, int8_t &out)
 bool
 MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 			     const yaap::core::TypeRegistry &reg,
-			     uint8_t slot,
+			     uint16_t slot,
 			     int16_t src_attno,
 			     ColumnSchema &out)
 {
@@ -134,7 +134,7 @@ MapLogicalTypeToColumnSchema(const yaap::core::LogicalType &type,
 bool
 MapProjectedExprSchema(const yaap::core::LogicalType &type,
 		       const yaap::core::TypeRegistry &reg,
-		       uint8_t slot,
+		       uint16_t slot,
 		       ColumnSchema &out)
 {
 	yaap::core::LogicalType effective = type;
@@ -192,7 +192,7 @@ BuildOrderedSeqScanColumnsFromTypes(const std::vector<yaap::ColumnTypeInfo> &tab
 {
 	out.clear();
 	out.reserve(cols.size());
-	uint8_t next_slot = 0;
+	uint16_t next_slot = 0;
 	for (const ColumnRef &ref : cols)
 	{
 		const size_t col_idx = ref.column_index.index;
@@ -244,24 +244,23 @@ ColumnSchemaToTdc(const ColumnSchema &cs, TdcColumnKind &out)
 	return true;
 }
 
-dsa_pointer
-BuildSchemaDescriptorFromColumns(const std::vector<ColumnSchema> &columns, dsa_area *dsa)
+yaap::core::RelOffset
+PackSchemaDescriptor(yaap::core::CompiledPlanArenaBuilder &arena,
+                     const std::vector<ColumnSchema> &columns)
 {
 	if (columns.size() > std::numeric_limits<uint16_t>::max())
-		return InvalidDsaPointer;
+		return yaap::core::RelOffset{};
 	const uint16_t n_cols = static_cast<uint16_t>(columns.size());
-	const Size sz = offsetof(SchemaDescriptor, columns) +
-		static_cast<Size>(n_cols) * sizeof(ColumnSchema);
-	dsa_pointer dp = dsa_allocate0(dsa, sz);
-	if (!DsaPointerIsValid(dp))
-		return InvalidDsaPointer;
-	auto *schema = static_cast<SchemaDescriptor *>(dsa_get_address(dsa, dp));
+	const size_t sz = offsetof(SchemaDescriptor, columns) +
+		static_cast<size_t>(n_cols) * sizeof(ColumnSchema);
+	const yaap::core::RelOffset off = arena.AllocateRawBytes(sz, alignof(SchemaDescriptor));
+	auto *schema = static_cast<SchemaDescriptor *>(arena.MutableRawPtr(off, sz));
 	schema->n_columns = n_cols;
 	schema->_pad0 = 0;
 	schema->_pad1 = 0;
 	for (uint16_t i = 0; i < n_cols; ++i)
 		schema->columns[i] = columns[i];
-	return dp;
+	return off;
 }
 
 bool
@@ -311,7 +310,7 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 					 bool unique_output_slots,
 					 const ColumnRef *mark_output_ref)
 {
-	uint8_t next_output_slot = 0;
+	uint16_t next_output_slot = 0;
 	(void) unique_output_slots;
 	out_mappings.clear();
 	out_schema.clear();
@@ -332,9 +331,13 @@ BuildHashJoinOutputMappings(const std::vector<ColumnRef> &output_cols,
 					mark_col))
 				return false;
 			out_schema.push_back(mark_col);
-			out_mappings.push_back(HashJoinOutputColumnDesc{
-				HashJoinOutputSide::MARK, 0, yaap::core::PhysicalType::INT8,
-				mark_col.chunk_slot, kHashJoinOutFlagValid});
+			HashJoinOutputColumnDesc mark_desc{};
+			mark_desc.side = HashJoinOutputSide::MARK;
+			mark_desc.storage_phys = yaap::core::PhysicalType::INT8;
+			mark_desc.flags = kHashJoinOutFlagValid;
+			mark_desc.input_chunk_slot = 0;
+			mark_desc.output_chunk_slot = mark_col.chunk_slot;
+			out_mappings.push_back(mark_desc);
 			continue;
 		}
 		const ColumnSchema *src = nullptr;
@@ -455,6 +458,6 @@ BuildHashGroupLayout(const std::vector<ColumnRef> &group_cols,
 	return true;
 }
 
-}  /* namespace translator_detail */
+}  /* namespace compiler_layout */
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

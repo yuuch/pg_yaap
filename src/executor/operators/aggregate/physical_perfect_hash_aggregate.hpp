@@ -8,7 +8,7 @@ namespace pipeline {
 class PerfectHashAggGlobalSinkState final : public GlobalSinkState {
 public:
 	dsa_area                *dsa = nullptr;
-	OpDescriptor            *desc = nullptr;
+	const OpDescriptor            *desc = nullptr;
 	dsa_pointer              layout_dp = InvalidDsaPointer;
 	const TupleDataLayout   *layout = nullptr;
 	dsa_pointer              shared_payload_dp = InvalidDsaPointer;
@@ -60,7 +60,7 @@ public:
 	                            dsa_pointer shared_payload_dp,
 	                            uint32_t max_groups = 256,
 	                            uint32_t perfect_hash_capacity = 0,
-	                            OpDescriptor *desc = nullptr)
+	                            const OpDescriptor *desc = nullptr)
 		: PhysicalHashAggregate(layout_dp,
 			std::move(group_keys),
 			std::move(agg_funcs),

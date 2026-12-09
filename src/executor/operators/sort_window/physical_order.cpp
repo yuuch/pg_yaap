@@ -623,9 +623,7 @@ PhysicalOrder::MaxThreads(ExecCtx &ctx) const
 void
 PhysicalOrder::InitializeSharedSinkState(ExecCtx &ctx)
 {
-	dsa_pointer payload_layout_dp = payload_layout_dp_;
-	if (!DsaPointerIsValid(payload_layout_dp) && desc_ != nullptr)
-		payload_layout_dp = desc_->body.order.payload_layout;
+	const dsa_pointer payload_layout_dp = payload_layout_dp_;
 	const TupleDataLayout *payload_layout = DsaPointerIsValid(payload_layout_dp)
 		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, payload_layout_dp))
 		: nullptr;
@@ -636,7 +634,7 @@ PhysicalOrder::InitializeSharedSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(shared_payload_dp))
 		return;
 
-	const uint32_t max_rows = desc_ != nullptr ? desc_->body.order.max_rows : max_rows_;
+	const uint32_t max_rows = max_rows_;
 	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(OrderSharedPayload));
 	auto *shared_payload = static_cast<OrderSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
@@ -700,17 +698,7 @@ PhysicalOrder::GetGlobalSinkState(ExecCtx &ctx)
 	state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = shared_payload_dp_;
-	state->max_rows = desc_ != nullptr ? desc_->body.order.max_rows : max_rows_;
-
-	if (!DsaPointerIsValid(state->sort_keys_dp) && desc_ != nullptr)
-	{
-		state->sort_keys_dp = desc_->body.order.sort_keys;
-		state->n_sort_keys = desc_->body.order.n_sort_keys;
-	}
-	if (!DsaPointerIsValid(state->key_layout_dp) && desc_ != nullptr)
-		state->key_layout_dp = desc_->body.order.key_layout;
-	if (!DsaPointerIsValid(state->payload_layout_dp) && desc_ != nullptr)
-		state->payload_layout_dp = desc_->body.order.payload_layout;
+	state->max_rows = max_rows_;
 	if (DsaPointerIsValid(state->sort_keys_dp))
 		state->sort_keys = static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, state->sort_keys_dp));
 	if (DsaPointerIsValid(state->key_layout_dp))
@@ -941,21 +929,10 @@ PhysicalOrder::GetGlobalSourceState(ExecCtx &ctx)
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = shared_payload_dp_;
 
-	if (!DsaPointerIsValid(state->sort_keys_dp) && desc_ != nullptr)
-	{
-		state->sort_keys_dp = desc_->body.order.sort_keys;
-		state->n_sort_keys = desc_->body.order.n_sort_keys;
-	}
-	if (!DsaPointerIsValid(state->key_layout_dp) && desc_ != nullptr)
-		state->key_layout_dp = desc_->body.order.key_layout;
-	if (!DsaPointerIsValid(state->payload_layout_dp) && desc_ != nullptr)
-		state->payload_layout_dp = desc_->body.order.payload_layout;
-	state->has_limit = has_limit_ || (desc_ != nullptr && desc_->body.order.has_limit);
-	state->limit_count = state->has_limit
-		? (has_limit_ ? limit_count_ : (desc_ != nullptr ? desc_->body.order.limit_count : 0))
-		: 0;
-	state->limit_offset = limit_offset_ > 0 ? limit_offset_ : (desc_ != nullptr ? desc_->body.order.limit_offset : 0);
-	state->limit_with_ties = limit_with_ties_ || (desc_ != nullptr && desc_->body.order.limit_with_ties);
+	state->has_limit = has_limit_;
+	state->limit_count = has_limit_ ? limit_count_ : 0;
+	state->limit_offset = limit_offset_;
+	state->limit_with_ties = limit_with_ties_;
 	if (DsaPointerIsValid(state->sort_keys_dp))
 		state->sort_keys = static_cast<const SortKeyDesc *>(dsa_get_address(ctx.dsa, state->sort_keys_dp));
 	if (DsaPointerIsValid(state->key_layout_dp))
