@@ -16,21 +16,21 @@
 
 #include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
 
 struct Pipeline : public PgMemoryContextObject {
 	PipelineId                                  id     = INVALID_PIPELINE_ID;
-	PhysicalOperator                           *source = nullptr;
-	PgVector<PhysicalOperator *>                ops;
-	PhysicalOperator                           *sink   = nullptr;
-	PgVector<std::unique_ptr<PhysicalOperator>> owned_stages;
+	ExecOperator                           *source = nullptr;
+	PgVector<ExecOperator *>                ops;
+	ExecOperator                           *sink   = nullptr;
+	PgVector<std::unique_ptr<ExecOperator>> owned_stages;
 
-	PhysicalOperator *OwnStage(std::unique_ptr<PhysicalOperator> op)
+	ExecOperator *OwnStage(std::unique_ptr<ExecOperator> op)
 	{
-		PhysicalOperator *raw = op.get();
+		ExecOperator *raw = op.get();
 		if (raw != nullptr)
 			owned_stages.push_back(std::move(op));
 		return raw;

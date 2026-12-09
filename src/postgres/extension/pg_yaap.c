@@ -212,6 +212,23 @@ yaap_plan_rescan_custom_scan(CustomScanState *node)
 
 
 static void
+pg_yaap_explain_optimizer_properties(void *optimizer_bundle, ExplainState *es)
+{
+	ExplainPropertyText("Planner", "YAAP optimizer", es);
+	pg_yaap_explain_jit_properties(es);
+	if (optimizer_bundle != NULL)
+	{
+		char *plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
+
+		ExplainPropertyText("YAAP Physical Plan",
+							plan_text != NULL ? plan_text : "<null>",
+							es);
+		if (plan_text != NULL)
+			pfree(plan_text);
+	}
+}
+
+static void
 yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *es)
 {
 	CustomScan *cscan;
@@ -236,18 +253,7 @@ yaap_plan_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainSta
 		}
 	}
 
-	ExplainPropertyText("Planner", "YAAP optimizer", es);
-	pg_yaap_explain_jit_properties(es);
-	if (optimizer_bundle != NULL)
-	{
-		char *plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
-
-		ExplainPropertyText("YAAP Physical Plan",
-							plan_text != NULL ? plan_text : "<null>",
-							es);
-		if (plan_text != NULL)
-			pfree(plan_text);
-	}
+	pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
 	if (es->analyze && ((YaapScanState *) node)->explain_analyze_stats != NULL)
 		ExplainPropertyText("YAAP Execution Stats",
 							((YaapScanState *) node)->explain_analyze_stats,
@@ -457,8 +463,9 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	{
 		uint64 plan_id = pg_yaap_register_optimizer_plan_id(
 			optimizer_bundle, CurrentMemoryContext);
+		void *registered_bundle = pg_yaap_lookup_optimizer_plan_by_id(plan_id);
 		result = pg_yaap_build_plannedstmt(parse, plan_id);
-		pg_yaap_populate_plannedstmt_deps(result, parse, optimizer_bundle);
+		pg_yaap_populate_plannedstmt_deps(result, parse, registered_bundle);
 		return result;
 	}
 
@@ -545,18 +552,9 @@ pg_yaap_ExplainOneQuery(Query *query,
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
 	{
-		char *plan_text;
-
-		plan_text = pg_yaap_describe_optimizer_plan(optimizer_bundle);
 		ExplainOpenGroup("Query", NULL, true, es);
-		ExplainPropertyText("Planner", "YAAP optimizer", es);
-		pg_yaap_explain_jit_properties(es);
-		ExplainPropertyText("YAAP Physical Plan",
-							plan_text != NULL ? plan_text : "<null>",
-							es);
+		pg_yaap_explain_optimizer_properties(optimizer_bundle, es);
 		ExplainCloseGroup("Query", NULL, true, es);
-		if (plan_text != NULL)
-			pfree(plan_text);
 		pg_yaap_discard_optimizer_plan(optimizer_bundle);
 		return;
 	}

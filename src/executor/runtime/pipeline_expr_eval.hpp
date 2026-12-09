@@ -3,7 +3,7 @@
 #include "vector/pg_data_chunk.hpp"
 #include "expression/eval_batch.hpp"
 #include "expression/expr_executor.hpp"
-#include "runtime/physical_operator.hpp"
+#include "runtime/exec_operator.hpp"
 
 #include <cstdint>
 

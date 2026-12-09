@@ -68,6 +68,28 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
 		}
 
+		state->requires_leader_only = optimizer_bundle->requires_leader_only;
+		state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
+		state->plan_physical_plan_ns = optimizer_bundle->timings.physical_plan_ns;
+		state->plan_physical_compile_ns = optimizer_bundle->timings.physical_compile_ns;
+		if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
+		{
+			if (pg_yaap_trace_hooks)
+			{
+				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
+				const char *desc_cstr = desc.c_str();
+				yaap::postgres::InvokePgKernelCall([&]() {
+					elog(LOG,
+						 "pg_yaap: deferring recursive optimizer plan execution optimizer_plan=%s",
+						 desc_cstr);
+				});
+			}
+			MemoryContextSwitchTo(old_context);
+			state->plan_mode = PG_YAAP_PLAN_RECURSIVE;
+			state->parallel_plan = nullptr;
+			return true;
+		}
+
 		{
 			const char *dsm_err = nullptr;
 			if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
@@ -81,27 +103,6 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 
 		yaap::core::FrozenCompiledPlan compiled_plan;
 		{
-			state->requires_leader_only = optimizer_bundle->requires_leader_only;
-			state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
-			state->plan_physical_plan_ns = optimizer_bundle->timings.physical_plan_ns;
-			state->plan_physical_compile_ns = optimizer_bundle->timings.physical_compile_ns;
-			if (pg_yaap::PlanContainsRecursiveCte(*optimizer_bundle))
-			{
-				if (pg_yaap_trace_hooks)
-				{
-					const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
-					const char *desc_cstr = desc.c_str();
-					yaap::postgres::InvokePgKernelCall([&]() {
-						elog(LOG,
-							 "pg_yaap: deferring recursive optimizer plan execution optimizer_plan=%s",
-							 desc_cstr);
-					});
-				}
-				MemoryContextSwitchTo(old_context);
-				state->plan_mode = PG_YAAP_PLAN_RECURSIVE;
-				state->parallel_plan = nullptr;
-				return true;
-			}
 			if (pg_yaap_trace_hooks)
 			{
 				const std::string desc = pg_yaap::DescribeOptimizerPlan(*optimizer_bundle);
@@ -230,6 +231,14 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 			if (optimizer_bundle == nullptr)
 				ereport(ERROR,
 						(errmsg("pg_yaap: recursive optimizer plan bundle not found")));
+			if (state->runtime_dsa == nullptr)
+			{
+				const char *dsm_err = nullptr;
+				if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
+					ereport(ERROR,
+							(errmsg("pg_yaap: %s",
+									dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed")));
+			}
 			return pg_yaap::ExecuteRecursiveOptimizerPlan(
 				queryDesc, state, *optimizer_bundle, &failure_reason);
 		}

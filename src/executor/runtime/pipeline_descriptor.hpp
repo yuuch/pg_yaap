@@ -39,7 +39,7 @@ namespace pg_yaap {
 
 namespace pipeline {
 
-class  PhysicalOperator;
+class  ExecOperator;
 struct Pipeline;
 struct ExecCtx;
 struct PipelineSharedControl;        /* defined in dsm_control.hpp */
@@ -322,7 +322,7 @@ static constexpr uint32_t MAX_HASH_JOIN_RUNTIME_FILTERS = 2;
 
 /*
  * Mutable DSA-resident runtime Bloom + Min/Max filter produced by a
- * PhysicalHashJoin build pipeline and consumed by an upstream PhysicalSeqScan.
+ * ExecHashJoin build pipeline and consumed by an upstream ExecSeqScan.
  */
 struct HashJoinRuntimeFilter {
 	slock_t                  mutex;
@@ -367,7 +367,7 @@ RuntimeFilterWordMask(uint64_t h)
 	       (UINT64_C(1) << ((h >> 12) & 63u));
 }
 
-/* Resolved runtime attachment passed to PhysicalSeqScan::AttachRuntimeFilter. */
+/* Resolved runtime attachment passed to ExecSeqScan::AttachRuntimeFilter. */
 struct SeqScanRuntimeFilterDesc {
 	dsa_pointer              filter_dp;    /* HashJoinRuntimeFilter * in DSA */
 	uint16_t                 attno;        /* 1-based PG attribute number */
@@ -709,6 +709,7 @@ struct TopNOpBody {
 	uint16_t                          n_sort_keys;
 	uint16_t                          _pad0;
 	uint32_t                          max_rows;
+	uint32_t                          offset_rows;
 };
 
 enum class WindowFuncKind : uint8_t {
@@ -936,32 +937,27 @@ struct PipelineSpec {
 	yaap::core::RelSlice<uint32_t> depends_on;
 };
 
-/* Declarative runtime shared-payload kind materialized by PublishPlanImage. */
+/* Declarative runtime shared-payload kind materialized by PublishPlanImage.
+ * Operator-private payloads (DummyScan, ValuesScan, Limit, HashAgg, Window,
+ * TopN, Order, HashJoin, CrossProduct, SeqScan) use NONE and initialize their
+ * own shared state inside InitializeShared{Source,Operator,Sink}State. */
 enum class SharedPayloadKind : uint8_t {
 	NONE                 = 0,
-	DUMMY_SCAN           = 1,
-	VALUES_SCAN          = 2, /* param_u32_0 = total_rows */
-	LIMIT                = 3,
-	HASH_AGG_PREALLOC    = 4,
-	MATERIALIZE          = 5,
-	EXTERNAL_MATERIALIZE = 6, /* external_key = key into ExternalSpoolMap */
-	WINDOW_FUSED         = 7, /* param_u32_0 = n_partition_keys */
-	TOP_N                = 8, /* layout_rel_off = layout, param_u32_0 = keep_rows, param_u32_1 = offset_rows */
-	OUTPUT               = 9,
+	MATERIALIZE          = 1,
+	EXTERNAL_MATERIALIZE = 2, /* external_key = key into ExternalSpoolMap */
+	OUTPUT               = 3,
 };
 
 /* Immutable cross-stage channel specification packed inside CompiledPlanImage. */
 struct SharedChannelSpec {
-	OperatorId            owner_operator_id;
-	StageId               producer_stage_id;
-	StageId               last_consumer_stage_id;
-	uint32_t              consumer_count;
-	SharedPayloadKind     payload_kind;
-	uint8_t               _pad0[3];
-	yaap::core::RelOffset layout_rel_off;
-	uint32_t              param_u32_0;
-	uint32_t              param_u32_1;
-	uint64_t              external_key;
+	OperatorId        owner_operator_id;
+	StageId           producer_stage_id;
+	StageId           last_consumer_stage_id;
+	uint32_t          consumer_count;
+	SharedPayloadKind payload_kind;
+	uint8_t           _pad0[3];
+	uint32_t          _pad1;
+	uint64_t          external_key;
 };
 
 static_assert(std::is_trivially_copyable_v<SharedChannelSpec>);
@@ -993,9 +989,9 @@ struct alignas(64) CompiledPlanHeader {
 
 /* Stage / SharedChannelState access helpers. */
 const char *OpKindName(OpKind kind) noexcept;
-void        StoreSharedPayloadOnDescriptor(const PhysicalOperator *op, dsa_pointer dp);
-dsa_pointer LoadSharedPayloadFromDescriptor(const PhysicalOperator *op);
-void        ClearSharedPayloadOnDescriptor(const PhysicalOperator *op);
+void        StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer dp);
+dsa_pointer LoadSharedPayloadFromDescriptor(const ExecOperator *op);
+void        ClearSharedPayloadOnDescriptor(const ExecOperator *op);
 
 /* Serialize or clone a variable-length TupleDataLayout into DSA for dynamic runtime use. */
 dsa_pointer SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa);

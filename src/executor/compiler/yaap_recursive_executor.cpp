@@ -202,7 +202,6 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 	const pipeline::SharedChannelId sink_ch_id = builder.AllocChannel(
 		sink_op_id,
 		pipeline::SharedPayloadKind::EXTERNAL_MATERIALIZE,
-		0, 0, {},
 		kEpochOutputSpoolExternalKey);
 	pipeline::OpDescriptor mat_sink{};
 	mat_sink.kind = pipeline::OpKind::MATERIALIZE;
@@ -377,7 +376,7 @@ private:
 	{
 		if (initialized_)
 			return;
-		op_ = std::make_unique<pipeline::PhysicalMaterialize>(
+		op_ = std::make_unique<pipeline::ExecMaterialize>(
 			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
 		gs_ = op_->GetGlobalSinkState(ctx_);
 		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
@@ -388,7 +387,7 @@ private:
 	const TupleDataLayout &layout_;
 	dsa_pointer layout_dp_;
 	dsa_pointer payload_dp_;
-	std::unique_ptr<pipeline::PhysicalMaterialize> op_;
+	std::unique_ptr<pipeline::ExecMaterialize> op_;
 	std::unique_ptr<pipeline::GlobalSinkState> gs_;
 	std::unique_ptr<pipeline::LocalSinkState> ls_;
 	bool initialized_ = false;
@@ -641,7 +640,6 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte, Recursive
 	const pipeline::SharedChannelId sink_ch_id = builder.AllocChannel(
 		sink_op_id,
 		pipeline::SharedPayloadKind::EXTERNAL_MATERIALIZE,
-		0, 0, {},
 		kEpochOutputSpoolExternalKey);
 	pipeline::OpDescriptor mat_sink{};
 	mat_sink.kind = pipeline::OpKind::MATERIALIZE;
@@ -733,7 +731,7 @@ ExecuteRecursiveNode(const PhysicalRecursiveCTE &rec, RecursiveDriverContext &rc
 	auto stream_round = [&](dsa_pointer round_dp, auto &&on_chunk) {
 		const dsa_pointer src_scan_dp = pipeline::CreateMaterializeScan(dsa);
 		{
-			pipeline::PhysicalMaterialize src_op(dsa_scan_layout, scan_layout_dp, round_dp, src_scan_dp);
+			pipeline::ExecMaterialize src_op(dsa_scan_layout, scan_layout_dp, round_dp, src_scan_dp);
 			auto gs = src_op.GetGlobalSourceState(leader_ctx);
 			auto ls = src_op.GetLocalSourceState(leader_ctx, *gs);
 			pipeline::OperatorSourceInput src_in{*gs, *ls};

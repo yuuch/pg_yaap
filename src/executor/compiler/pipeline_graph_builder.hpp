@@ -60,9 +60,6 @@ public:
 	pipeline::SharedChannelId AllocChannel(
 		pipeline::OperatorId owner_op_id,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE,
-		uint32_t param_u32_0 = 0,
-		uint32_t param_u32_1 = 0,
-		yaap::core::RelOffset layout_rel_off = {},
 		uint64_t external_key = 0)
 	{
 		const pipeline::SharedChannelId cid =
@@ -73,9 +70,6 @@ public:
 		spec.last_consumer_stage_id = pipeline::kInvalidRuntimeId;
 		spec.consumer_count = 0;
 		spec.payload_kind = payload_kind;
-		spec.layout_rel_off = layout_rel_off;
-		spec.param_u32_0 = param_u32_0;
-		spec.param_u32_1 = param_u32_1;
 		spec.external_key = external_key;
 		channels_.push_back(spec);
 		return cid;
@@ -129,11 +123,10 @@ public:
 
 	uint32_t EmitLeafSource(
 		pipeline::OpDescriptor desc,
-		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE,
-		uint32_t param_u32_0 = 0)
+		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
 		desc.operator_id = AllocOperatorId();
-		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind, param_u32_0);
+		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
 		const uint32_t pid = CreatePipeline();
 		pipelines_[pid].source = desc;
@@ -193,15 +186,11 @@ public:
 	uint32_t EmitPipelineBreaker(
 		uint32_t producer_pid,
 		pipeline::OpDescriptor desc,
-		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE,
-		uint32_t param_u32_0 = 0,
-		uint32_t param_u32_1 = 0,
-		yaap::core::RelOffset layout_rel_off = {})
+		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
 		Assert(producer_pid < pipelines_.size() && !pipelines_[producer_pid].has_sink);
 		desc.operator_id = AllocOperatorId();
-		desc.shared_channel_id = AllocChannel(
-			desc.operator_id, payload_kind, param_u32_0, param_u32_1, layout_rel_off);
+		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
 		pipelines_[producer_pid].sink = desc;
 		pipelines_[producer_pid].has_sink = true;

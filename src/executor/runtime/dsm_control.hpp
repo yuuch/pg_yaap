@@ -16,7 +16,7 @@ namespace pipeline {
 
 /*
  * shm_toc keys for the MetaPipeline runtime DSM segment.
- * Workers attach to the shared segment and reconstruct PhysicalOperator
+ * Workers attach to the shared segment and reconstruct ExecOperator
  * instances from the DSA-resident OpDescriptor[] reachable via
  * PipelineSharedControl::pipelines_root. Keys use the 0xD800000000000000
  * high-bit range; retired keys 0x...0002..0007 must not be reused.

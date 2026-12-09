@@ -149,7 +149,8 @@ struct PerfectHashAggSharedPayload
 	uint32_t    segment_id;
 	uint32_t    segment_generation;
 	bool        segment_backed;
-	uint8_t     _segment_pad[3];
+	bool        segment_retired;
+	uint8_t     _segment_pad[2];
 	dsa_pointer global_index_dp;              /* uint32_t[perfect_hash_capacity] */
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
 };
@@ -313,7 +314,7 @@ bool AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
  * Bug P: serializes probe + (optional) append + group-col copy + agg merge
  * under aht->mutex so concurrent COMBINE workers cannot strand a
  * partially-populated row at the tail of the global TDC. Replaces the
- * pre-Bug-P pattern in PhysicalHashAggregate::Combine that did
+ * pre-Bug-P pattern in ExecHashAggregate::Combine that did
  * speculative AppendRow → FindOrInsert → RollbackLastAppend (rollback
  * was racy under wake-on-pop).
  *

@@ -1147,8 +1147,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 					desc.body.limit.limit_param_slot = UINT16_MAX;
 					desc.body.limit.offset_param_slot = UINT16_MAX;
 					desc.body.limit.has_limit = true;
-					lctx.builder->AppendMidOp(
-						child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
+					lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
 					out = std::move(child);
 					return true;
 				}
@@ -1188,13 +1187,8 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 					desc.body.top_n.sort_keys = sort_keys_slice;
 					desc.body.top_n.n_sort_keys = static_cast<uint16_t>(sort_keys.size());
 					desc.body.top_n.max_rows = keep_rows;
-					child.pipeline_id = lctx.builder->EmitPipelineBreaker(
-						child.pipeline_id,
-						desc,
-						pipeline::SharedPayloadKind::TOP_N,
-						keep_rows,
-						static_cast<uint32_t>(limit_offset),
-						payload_layout_off);
+					desc.body.top_n.offset_rows = static_cast<uint32_t>(limit_offset);
+					child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);
 					out = std::move(child);
 					return true;
 				}
@@ -1237,8 +1231,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 			desc.body.limit.limit_param_slot = limit_param_slot;
 			desc.body.limit.offset_param_slot = offset_param_slot;
 			desc.body.limit.has_limit = has_limit;
-			lctx.builder->AppendMidOp(
-				child.pipeline_id, desc, true, pipeline::SharedPayloadKind::LIMIT);
+			lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
 			out = std::move(child);
 			return true;
 		}
