@@ -66,6 +66,14 @@ compiled_plan_arena_unit_test = executable('compiled_plan_arena_unit_test',
   install: false)
 test('pg_yaap_compiled_plan_arena_unit', compiled_plan_arena_unit_test, timeout: 30)
 
+release_qual_core_compiler_unit_test = executable('release_qual_core_compiler_unit_test',
+  files('release_qual_core_compiler_unit.cpp'),
+  include_directories: [yaap_core_inc, yaap_optimizer_inc],
+  link_with: [yaap_core, yaap_optimizer],
+  cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+  install: false)
+test('pg_yaap_release_qual_core_compiler_unit', release_qual_core_compiler_unit_test, timeout: 30)
+
 test('pg_yaap_layer_deps',
   find_program('../scripts/check_layer_deps.sh'),
   workdir: meson.project_source_root(),

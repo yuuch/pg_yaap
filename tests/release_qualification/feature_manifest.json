@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "project": "pg_yaap",
+  "oracle": "PostgreSQL 18 native execution (pg_yaap.enabled = off)",
+  "notes": "Aligned with src/postgres/binding/plan_capability_validator.cpp and AGENTS.md. Unexpected fallback on features marked supported_by_yaap is treated as a qualification failure.",
+  "features": [
+    {
+      "id": "scan_heap_filter_proj",
+      "category": "scan_and_projection",
+      "description": "Heap table scan, column pruning, filter pushdown, expression projection",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "deterministic_corpus", "random_sql", "mvcc"]
+    },
+    {
+      "id": "types_int_float_bool_text_date_ts",
+      "category": "type_system",
+      "description": "INT2/4/8, FLOAT4/8 (incl. NaN/Inf/-0), BOOL, TEXT/VARCHAR/BPCHAR, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "deterministic_corpus", "random_sql"]
+    },
+    {
+      "id": "types_decimal_fast_and_wide",
+      "category": "type_system",
+      "description": "NUMERIC/DECIMAL within supported precision (<=38) and scale (0..18), plus special values",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "deterministic_corpus"]
+    },
+    {
+      "id": "types_decimal_out_of_range",
+      "category": "expected_fallback",
+      "description": "NUMERIC with precision > 38, scale > 18, or negative scale",
+      "expected_mode": "expected_fallback",
+      "covered_by": ["deterministic_corpus"]
+    },
+    {
+      "id": "expr_three_valued_logic_and_short_circuit",
+      "category": "expressions",
+      "description": "AND/OR/NOT 3VL, IS [NOT] NULL, IS [NOT] DISTINCT FROM, CASE WHEN short-circuit, COALESCE, NULLIF, BETWEEN, IN/NOT IN",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "deterministic_corpus", "random_sql"]
+    },
+    {
+      "id": "joins_all_types",
+      "category": "joins",
+      "description": "INNER, LEFT, RIGHT, FULL, SEMI (EXISTS/IN), ANTI (NOT EXISTS), CROSS, multi-way, self-join, non-equi residual",
+      "expected_mode": "yaap",
+      "covered_by": ["deterministic_corpus", "random_sql", "parallel_spill"]
+    },
+    {
+      "id": "aggregates_group_by_having_distinct",
+      "category": "aggregates",
+      "description": "COUNT(*)/COUNT(x)/SUM/AVG/MIN/MAX/STDDEV, GROUP BY, HAVING, FILTER (WHERE ...), DISTINCT, empty input aggregates",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "deterministic_corpus", "random_sql", "parallel_spill"]
+    },
+    {
+      "id": "sort_limit_offset_topn",
+      "category": "sort_and_limit",
+      "description": "ORDER BY ASC/DESC NULLS FIRST/LAST, LIMIT/OFFSET, TopN, FETCH FIRST WITH TIES",
+      "expected_mode": "yaap",
+      "covered_by": ["deterministic_corpus", "random_sql", "parallel_spill"]
+    },
+    {
+      "id": "window_functions",
+      "category": "window",
+      "description": "ROW_NUMBER, RANK, DENSE_RANK, SUM/COUNT/AVG/MIN/MAX OVER, LAG/LEAD, ROWS/RANGE frames",
+      "expected_mode": "yaap",
+      "covered_by": ["deterministic_corpus"]
+    },
+    {
+      "id": "subqueries_and_cte",
+      "category": "subqueries_cte",
+      "description": "Scalar/IN/EXISTS/NOT EXISTS/correlated subqueries (delim join), non-recursive and recursive CTEs, UNION / UNION ALL",
+      "expected_mode": "yaap",
+      "covered_by": ["deterministic_corpus", "delim_reuse"]
+    },
+    {
+      "id": "frozen_compiled_plan_and_pipeline_dag",
+      "category": "compiler_and_runtime",
+      "description": "FrozenCompiledPlan relocation, immutability, multi-worker attach, Event DAG, DSM task queue, parameter binding",
+      "expected_mode": "yaap",
+      "covered_by": ["core_unit", "compiled_plan_arena_unit", "pipeline_event_dag", "pipeline_task_queue", "extension_stability"]
+    },
+    {
+      "id": "parallel_and_spill_runtime",
+      "category": "runtime_reliability",
+      "description": "Multi-worker execution (1/2/4/8), Hash Join / Hash Aggregate / Sort spill under tight memory budget, temp file cleanup",
+      "expected_mode": "yaap",
+      "covered_by": ["parallel_spill", "random_sql"]
+    },
+    {
+      "id": "mvcc_and_isolation",
+      "category": "mvcc",
+      "description": "READ COMMITTED, REPEATABLE READ, SERIALIZABLE, uncommitted DML visibility, COMMIT/ROLLBACK/SAVEPOINT, HOT/TOAST, VACUUM, worker snapshot consistency",
+      "expected_mode": "yaap",
+      "covered_by": ["mvcc"]
+    },
+    {
+      "id": "fault_injection_and_recovery",
+      "category": "fault_injection",
+      "description": "Query cancel, statement_timeout, division by zero, integer overflow, invalid cast, lock_timeout, worker termination recovery",
+      "expected_mode": "yaap",
+      "covered_by": ["fault_injection"]
+    },
+    {
+      "id": "fallback_dml_rls_volatile_cursor_sysatt",
+      "category": "expected_fallback",
+      "description": "DML/FOR UPDATE, RLS/security_barrier, volatile functions, general SRFs, scroll/hold cursors, MVCC system columns (ctid/xmin/xmax)",
+      "expected_mode": "expected_fallback",
+      "covered_by": ["deterministic_corpus", "extension_stability"]
+    }
+  ]
+}

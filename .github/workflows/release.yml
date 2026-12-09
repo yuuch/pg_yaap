@@ -242,9 +242,16 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  qualification:
+    name: Release Qualification Gate
+    uses: ./.github/workflows/release-qualification.yml
+    with:
+      profile: release
+      seed: '20261209'
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, qualification]
     runs-on: ubuntu-24.04
     steps:
       - name: Determine release metadata
@@ -273,6 +280,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-ubuntu24.04-pg*
           path: release-assets
           merge-multiple: true
 
