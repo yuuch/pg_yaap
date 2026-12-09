@@ -23,6 +23,8 @@ extern "C" {
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -41,6 +43,8 @@ struct PgColumnCatalogStats {
 	std::vector<Datum> mcv_values;
 	std::vector<double> mcv_frequencies;
 	std::vector<Datum> histogram_bounds;
+	/* C++-owned copies of pass-by-reference MCV/histogram Datums, decoupled from PG MemoryContext. */
+	std::vector<std::unique_ptr<std::max_align_t[]>> owned_datum_buffers;
 };
 
 struct ExtractedStatsSlot {
@@ -51,6 +55,7 @@ struct ExtractedStatsSlot {
 	bool typbyval = false;
 	std::vector<Datum> values;
 	std::vector<double> numbers;
+	std::vector<std::unique_ptr<std::max_align_t[]>> owned_buffers;
 };
 
 inline size_t
@@ -105,7 +110,8 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 	if (!constant || constant->IsNull() || !OidIsValid(target_type))
 		return false;
 
-	const char *cstr = constant->Text().c_str();
+	const char *volatile cstr = constant->Text().c_str();
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	Datum parsed = 0;
 	bool ok = false;
 	PG_TRY();
@@ -118,6 +124,7 @@ ConvertConstantToDatum(const yaap::BoundConstantExpression *constant, Oid target
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		ok = false;
 	}
@@ -164,6 +171,7 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 		{
 			double converted = 0.0;
 			bool ok = false;
+			MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 			PG_TRY();
 			{
 				converted = DatumGetFloat8(DirectFunctionCall1(numeric_float8, value));
@@ -171,6 +179,7 @@ DatumToScalarDouble(Datum value, Oid type_oid, double &out)
 			}
 			PG_CATCH();
 			{
+				MemoryContextSwitchTo(saved_mcxt);
 				FlushErrorState();
 				ok = false;
 			}
@@ -276,12 +285,26 @@ LoadStatsSlot(HeapTuple statstuple, int reqkind, Oid reqop, int flags, Extracted
 	if (flags & ATTSTATSSLOT_VALUES)
 	{
 		out.values.reserve(slot.nvalues);
+		if (!out.typbyval)
+			out.owned_buffers.reserve(slot.nvalues);
 		for (int i = 0; i < slot.nvalues; ++i)
 		{
-			Datum copied = InvokePgKernelCall([&]() {
-				return datumCopy(slot.values[i], out.typbyval, out.typlen);
-			});
-			out.values.push_back(copied);
+			if (out.typbyval)
+			{
+				out.values.push_back(slot.values[i]);
+			}
+			else
+			{
+				const Size sz = InvokePgKernelCall([&]() {
+					return datumGetSize(slot.values[i], false, out.typlen);
+				});
+				const size_t nwords = std::max<size_t>(1, (static_cast<size_t>(sz) + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+				auto buf = std::make_unique<std::max_align_t[]>(nwords);
+				if (sz > 0)
+					std::memcpy(buf.get(), DatumGetPointer(slot.values[i]), static_cast<size_t>(sz));
+				out.values.push_back(PointerGetDatum(buf.get()));
+				out.owned_buffers.push_back(std::move(buf));
+			}
 		}
 	}
 	if (flags & ATTSTATSSLOT_NUMBERS)
@@ -464,6 +487,8 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 				pg->mcv_total_frequency = SumFrequencies(mcv_slot.numbers);
 				pg->mcv_values = std::move(mcv_slot.values);
 				pg->mcv_frequencies = std::move(mcv_slot.numbers);
+				for (auto &buf : mcv_slot.owned_buffers)
+					pg->owned_datum_buffers.push_back(std::move(buf));
 			}
 
 			ExtractedStatsSlot histogram_slot;
@@ -472,6 +497,8 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			{
 				pg->sort_op = histogram_slot.staop;
 				pg->histogram_bounds = std::move(histogram_slot.values);
+				for (auto &buf : histogram_slot.owned_buffers)
+					pg->owned_datum_buffers.push_back(std::move(buf));
 			}
 
 			bool have_bounds = false;

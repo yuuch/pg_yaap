@@ -160,12 +160,12 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 				auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
 				if (conjunction->conjunction_kind == ConjunctionKind::AND) {
 					for (auto& child : conjunction->children) {
-						conditions.push_back({std::move(child), 0, 0, false, false});
+						conditions.push_back({std::move(child), 0, 0, 0, JOIN_INNER, false, false});
 					}
 					continue;
 				}
 			}
-			conditions.push_back({std::move(expression), 0, 0, false, false});
+			conditions.push_back({std::move(expression), 0, 0, 0, JOIN_INNER, false, false});
 		}
         ExtractJoinGraph(std::move(plan->children[0]), relations, conditions);
         return;
@@ -192,7 +192,7 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
                 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
                 auto* join = static_cast<LogicalComparisonJoin*>(plan.get());
                 for (auto& condition : join->conditions) {
-					conditions.push_back({std::move(condition), 0, 0, 0, 0, 0, join->join_type, join->invert_result, false});
+					conditions.push_back({std::move(condition), 0, 0, 0, join->join_type, join->invert_result, false});
     			}
     		}
 

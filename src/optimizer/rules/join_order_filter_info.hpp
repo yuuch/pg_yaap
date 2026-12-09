@@ -28,11 +28,16 @@ struct JoinOrderFilterInfo {
 };
 
 void CollectColumnBindingsByMask(Expression* expression,
-                                 uint64_t left_mask,
-                                 uint64_t right_mask,
+                                 uint64_t left_relation_mask,
+                                 uint64_t right_relation_mask,
+                                 const std::vector<JoinOrderJoinRelation>& relations,
                                  JoinOrderFilterInfo& filter_info);
 
-uint64_t ExtractExpressionMask(Expression* expression);
-bool TryExtractJoinSides(Expression* expression, uint64_t& left_mask, uint64_t& right_mask);
+uint64_t ExtractExpressionRelationMask(Expression* expression,
+                                       const std::vector<JoinOrderJoinRelation>& relations);
+bool TryExtractJoinRelationSides(Expression* expression,
+                                 const std::vector<JoinOrderJoinRelation>& relations,
+                                 uint64_t& left_relation_mask,
+                                 uint64_t& right_relation_mask);
 
 } // namespace yaap

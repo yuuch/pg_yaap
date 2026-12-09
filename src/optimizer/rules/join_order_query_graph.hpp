@@ -48,7 +48,8 @@ class JoinOrderQueryGraphManager {
 public:
     explicit JoinOrderQueryGraphManager(uint64_t subset_mask);
 
-    void Build(const std::vector<JoinOrderJoinCondition>& conditions);
+    void Build(const std::vector<JoinOrderJoinRelation>& relations,
+               const std::vector<JoinOrderJoinCondition>& conditions);
     std::unique_ptr<LogicalOperator> Reconstruct(
         uint64_t mask,
         const std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>>& plans,

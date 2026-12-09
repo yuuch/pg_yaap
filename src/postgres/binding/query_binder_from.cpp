@@ -329,7 +329,9 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 				if (tsc->args == nullptr || list_length(tsc->args) != 1)
 					throw yaap::UnsupportedQueryException("Unsupported TABLESAMPLE argument list");
-				::Node *pct_node = eval_const_expressions(nullptr, static_cast<::Node *>(linitial(tsc->args)));
+				::Node *pct_node = InvokePgKernelCall([&]() {
+					return eval_const_expressions(nullptr, static_cast<::Node *>(linitial(tsc->args)));
+				});
 				if (pct_node == nullptr || !IsA(pct_node, Const))
 					throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE percentage");
 				auto *pct_const = reinterpret_cast<Const *>(pct_node);
@@ -347,14 +349,18 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 				if (tsc->repeatable != nullptr)
 				{
-					::Node *rep_node = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(tsc->repeatable));
+					::Node *rep_node = InvokePgKernelCall([&]() {
+						return eval_const_expressions(nullptr, reinterpret_cast<::Node *>(tsc->repeatable));
+					});
 					if (rep_node == nullptr || !IsA(rep_node, Const))
 						throw yaap::UnsupportedQueryException("Non-constant TABLESAMPLE REPEATABLE seed");
 					auto *rep_const = reinterpret_cast<Const *>(rep_node);
 					if (rep_const->constisnull || rep_const->consttype != FLOAT8OID)
 						throw yaap::UnsupportedQueryException("Unsupported or NULL TABLESAMPLE REPEATABLE seed");
 					spec.has_repeat_seed = true;
-					spec.repeat_seed = DatumGetUInt32(DirectFunctionCall1(hashfloat8, rep_const->constvalue));
+					spec.repeat_seed = InvokePgKernelCall([&]() {
+						return DatumGetUInt32(DirectFunctionCall1(hashfloat8, rep_const->constvalue));
+					});
 				}
 				get->tablesample = spec;
 				if (spec.sample_percent <= 0.0)
@@ -1191,7 +1197,7 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 			? list_nth_oid(col_colls_list, static_cast<int>(idx))
 			: InvalidOid;
 		LogicalType common = TypeBinder::BindType(col_oid, col_typmod, col_coll, type_registry_).logical_type;
-		if (type_is_collatable(col_oid) && !OidIsValid(col_coll))
+		if (InvokePgKernelCall([&]() { return type_is_collatable(col_oid); }) && !OidIsValid(col_coll))
 		{
 			common.capabilities &= static_cast<uint8_t>(
 				~(yaap::core::kCapByteHashEq | yaap::core::kCapByteOrderable));
