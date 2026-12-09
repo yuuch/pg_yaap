@@ -12,7 +12,6 @@ extern "C" {
 #include "common/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
-#include "operators/filter_proj/exec_limit.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -28,6 +27,17 @@ RaiseBlockedForbidden()
 	Assert(false);
 	ereport(ERROR,
 	        (errmsg("pg_yaap pipeline returned BLOCKED in 3g.2 (forbidden)")));
+}
+
+bool
+CanPropagateEarlySaturationFrom(const Pipeline &pipeline, size_t op_idx) noexcept
+{
+	for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
+	{
+		if (pipeline.ops[k]->BlocksUpstreamEarlySaturation())
+			return false;
+	}
+	return true;
 }
 
 void
@@ -67,29 +77,30 @@ EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline
 	if (!run.run_src_chunk.IsValid())
 		run.run_src_chunk = rt.chunk_pool.Acquire();
 
-	const bool needs_stable_outputs = std::any_of(
-		pipeline.ops.begin(), pipeline.ops.end(),
-		[](const ExecOperator *op) { return op->RequiresStableOperatorOutput(); });
+	if (pipeline.ops.empty())
+		return;
 
-	if (needs_stable_outputs)
+	if (run.run_op_outputs.empty())
 	{
-		if (run.run_op_outputs.empty())
+		size_t non_inplace_count = 0;
+		for (const ExecOperator *op : pipeline.ops)
 		{
-			const uint64_t bytes = pipeline.ops.size() * sizeof(PipelineChunk);
+			if (!op->SupportsInPlace())
+				++non_inplace_count;
+		}
+		if (non_inplace_count > 0)
+		{
+			const uint64_t bytes = non_inplace_count * sizeof(PipelineChunk);
 			RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
 			run.run_op_output_bytes = bytes;
-			run.run_op_outputs.resize(pipeline.ops.size());
 		}
-		for (auto &lease : run.run_op_outputs)
-			if (!lease.IsValid())
-				lease = rt.chunk_pool.Acquire();
+		run.run_op_outputs.resize(pipeline.ops.size());
 	}
-	else
+
+	for (size_t i = 0; i < pipeline.ops.size(); ++i)
 	{
-		if (!run.run_scratch_a.IsValid())
-			run.run_scratch_a = rt.chunk_pool.Acquire();
-		if (!run.run_scratch_b.IsValid())
-			run.run_scratch_b = rt.chunk_pool.Acquire();
+		if (!pipeline.ops[i]->SupportsInPlace() && !run.run_op_outputs[i].IsValid())
+			run.run_op_outputs[i] = rt.chunk_pool.Acquire();
 	}
 }
 
@@ -97,8 +108,6 @@ void
 ReleaseRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run)
 {
 	rt.chunk_pool.Release(&run.run_src_chunk);
-	rt.chunk_pool.Release(&run.run_scratch_a);
-	rt.chunk_pool.Release(&run.run_scratch_b);
 	for (auto &lease : run.run_op_outputs)
 		rt.chunk_pool.Release(&lease);
 	if (run.run_op_output_bytes != 0)
@@ -138,11 +147,11 @@ private:
 };
 
 inline void
-RecordOpStats(ExecCtx &ctx,
-              const ExecOperator *op,
-              uint64_t rows,
-              bool has_start,
-              const instr_time &start)
+RecordOpStatsShared(ExecCtx &ctx,
+                    const ExecOperator *op,
+                    uint64_t rows,
+                    bool has_start,
+                    const instr_time &start)
 {
 	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
 		return;
@@ -168,6 +177,81 @@ RecordOpStats(ExecCtx &ctx,
 	}
 }
 
+inline void
+RecordOpStatsLocal(ExecCtx &ctx,
+                   RunTaskExecState &run,
+                   const ExecOperator *op,
+                   uint64_t rows,
+                   bool has_start,
+                   const instr_time &start)
+{
+	if (ctx.control == nullptr || ctx.control->instrument_enabled == 0)
+		return;
+	if (op == nullptr || op->stage_id() >= run.local_stage_stats.size())
+		return;
+	LocalStageStatDelta &delta = run.local_stage_stats[op->stage_id()];
+	delta.calls += 1;
+	delta.rows_out += rows;
+	if (has_start)
+	{
+		instr_time end;
+		INSTR_TIME_SET_CURRENT(end);
+		INSTR_TIME_SUBTRACT(end, start);
+		delta.elapsed_ns += static_cast<uint64_t>(INSTR_TIME_GET_NANOSEC(end));
+	}
+}
+
+class LocalStageStatsFlushGuard
+{
+public:
+	LocalStageStatsFlushGuard(ExecCtx &ctx, RunTaskExecState &run, bool enabled)
+		: ctx_(ctx), run_(run), active_(enabled && ctx.control != nullptr && ctx.control->num_stages > 0)
+	{
+		if (active_)
+			run_.local_stage_stats.assign(ctx_.control->num_stages, LocalStageStatDelta{});
+	}
+
+	~LocalStageStatsFlushGuard() noexcept
+	{
+		Flush();
+	}
+
+	void Flush() noexcept
+	{
+		if (!active_)
+			return;
+		active_ = false;
+		if (ctx_.control == nullptr || !DsaPointerIsValid(ctx_.control->stage_slots_root))
+			return;
+		auto *slots = static_cast<StageExecSlot *>(
+			dsa_get_address(ctx_.dsa, ctx_.control->stage_slots_root));
+		if (slots == nullptr)
+			return;
+		const size_t limit = std::min<size_t>(run_.local_stage_stats.size(), ctx_.control->num_stages);
+		for (size_t sid = 0; sid < limit; ++sid)
+		{
+			const LocalStageStatDelta &d = run_.local_stage_stats[sid];
+			if (d.calls == 0 && d.rows_out == 0 && d.elapsed_ns == 0)
+				continue;
+			OpRuntimeStats &stats = slots[sid].stats;
+			if (d.calls > 0)
+				pg_atomic_fetch_add_u64(&stats.calls, d.calls);
+			if (d.rows_out > 0)
+				pg_atomic_fetch_add_u64(&stats.rows_out, d.rows_out);
+			if (d.elapsed_ns > 0)
+				pg_atomic_fetch_add_u64(&stats.elapsed_ns, d.elapsed_ns);
+		}
+	}
+
+	LocalStageStatsFlushGuard(const LocalStageStatsFlushGuard &) = delete;
+	LocalStageStatsFlushGuard &operator=(const LocalStageStatsFlushGuard &) = delete;
+
+private:
+	ExecCtx &ctx_;
+	RunTaskExecState &run_;
+	bool active_ = false;
+};
+
 enum class DrainResult : uint8_t {
 	NEED_MORE_INPUT,
 	FINISHED,
@@ -180,8 +264,6 @@ DrainOperatorSuffix(ExecCtx &ctx,
                     RunTaskExecState &run,
                     size_t op_idx,
                     PipelineChunk &input,
-                    PipelineChunk &scratch_a,
-                    PipelineChunk &scratch_b,
                     bool *out_sink_saturated = nullptr)
 {
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
@@ -201,7 +283,7 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			INSTR_TIME_SET_CURRENT(start);
 		const SinkResultType kres = pipeline.sink->SinkChunk(ctx, input, sink_in);
 		if (inst)
-			RecordOpStats(ctx, pipeline.sink, in_rows, timing, start);
+			RecordOpStatsLocal(ctx, run, pipeline.sink, in_rows, timing, start);
 		if (kres == SinkResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (kres == SinkResultType::FINISHED)
@@ -230,31 +312,18 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		if (inst)
 		{
 			const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? input.logical_count() : 0;
-			RecordOpStats(ctx, op, rows, timing, start);
+			RecordOpStatsLocal(ctx, run, op, rows, timing, start);
 		}
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
 		{
-			if (op->type() == ExecOperatorType::LIMIT &&
-				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
+			if (op->EmitsEarlySaturationOnFinish() &&
+				out_sink_saturated != nullptr &&
+				!PipelineCancelRequested(ctx) &&
+				CanPropagateEarlySaturationFrom(pipeline, op_idx))
 			{
-				bool has_stateful_downstream = false;
-				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
-				{
-					const ExecOperator *down = pipeline.ops[k];
-					const ExecOperatorType dtype = down->type();
-					if (down->HasFinalExecute() ||
-						dtype == ExecOperatorType::HASH_JOIN_PROBE ||
-						dtype == ExecOperatorType::HASH_JOIN ||
-						dtype == ExecOperatorType::CROSS_PRODUCT)
-					{
-						has_stateful_downstream = true;
-						break;
-					}
-				}
-				if (!has_stateful_downstream)
-					*out_sink_saturated = true;
+				*out_sink_saturated = true;
 			}
 			return DrainResult::FINISHED;
 		}
@@ -266,13 +335,12 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			run,
 			op_idx + 1,
 			input,
-			scratch_a,
-			scratch_b,
 			out_sink_saturated);
 	}
-	PipelineChunk *out = run.run_op_outputs.empty()
-		? ((&input == &scratch_a) ? &scratch_b : &scratch_a)
-		: run.run_op_outputs[op_idx].chunk;
+
+	Assert(op_idx < run.run_op_outputs.size() && run.run_op_outputs[op_idx].IsValid());
+	PipelineChunk *out = run.run_op_outputs[op_idx].chunk;
+	Assert(out != nullptr && out != &input);
 	for (;;)
 	{
 		if (PipelineCancelRequested(ctx))
@@ -285,31 +353,18 @@ DrainOperatorSuffix(ExecCtx &ctx,
 		if (inst)
 		{
 			const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? out->logical_count() : 0;
-			RecordOpStats(ctx, op, rows, timing, start);
+			RecordOpStatsLocal(ctx, run, op, rows, timing, start);
 		}
 		if (ores == OperatorResultType::BLOCKED)
 			RaiseBlockedForbidden();
 		if (ores == OperatorResultType::FINISHED)
 		{
-			if (op->type() == ExecOperatorType::LIMIT &&
-				out_sink_saturated != nullptr && !PipelineCancelRequested(ctx))
+			if (op->EmitsEarlySaturationOnFinish() &&
+				out_sink_saturated != nullptr &&
+				!PipelineCancelRequested(ctx) &&
+				CanPropagateEarlySaturationFrom(pipeline, op_idx))
 			{
-				bool has_stateful_downstream = false;
-				for (size_t k = op_idx + 1; k < pipeline.ops.size(); ++k)
-				{
-					const ExecOperator *down = pipeline.ops[k];
-					const ExecOperatorType dtype = down->type();
-					if (down->HasFinalExecute() ||
-						dtype == ExecOperatorType::HASH_JOIN_PROBE ||
-						dtype == ExecOperatorType::HASH_JOIN ||
-						dtype == ExecOperatorType::CROSS_PRODUCT)
-					{
-						has_stateful_downstream = true;
-						break;
-					}
-				}
-				if (!has_stateful_downstream)
-					*out_sink_saturated = true;
+				*out_sink_saturated = true;
 			}
 			return DrainResult::FINISHED;
 		}
@@ -322,8 +377,6 @@ DrainOperatorSuffix(ExecCtx &ctx,
 			run,
 			op_idx + 1,
 			*out,
-			scratch_a,
-			scratch_b,
 			out_sink_saturated);
 		if (downstream == DrainResult::FINISHED)
 			return DrainResult::FINISHED;
@@ -375,7 +428,7 @@ PipelineRunTask::Execute()
 			INSTR_TIME_SET_CURRENT(start);
 		pipeline_->ops[stage_op_]->ExecutePrepareTask(ctx, task_index_);
 		if (inst)
-			RecordOpStats(ctx, pipeline_->ops[stage_op_], 0, timing, start);
+			RecordOpStatsShared(ctx, pipeline_->ops[stage_op_], 0, timing, start);
 		return TaskExecutionResult::TASK_FINISHED;
 	}
 
@@ -408,6 +461,7 @@ PipelineRunTask::Execute()
 		Assert(stage_op_ < pipeline_->ops.size());
 		ProcessPipelineSharedState shared;
 		RunTaskExecState run;
+		LocalStageStatsFlushGuard stats_guard(ctx, run, inst);
 		shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
 		run.local_sink = pipeline_->sink->GetLocalSinkState(ctx, *shared.global_sink);
 		run.local_ops.resize(pipeline_->ops.size());
@@ -419,10 +473,6 @@ PipelineRunTask::Execute()
 		run.final_op_index = static_cast<size_t>(stage_op_) + 1;
 
 		PipelineChunk &src_chunk = *run.run_src_chunk.chunk;
-		PipelineChunk &scratch_a = *(run.run_op_outputs.empty()
-			? run.run_scratch_a.chunk : run.run_op_outputs.front().chunk);
-		PipelineChunk &scratch_b = *(run.run_op_outputs.empty()
-			? run.run_scratch_b.chunk : run.run_op_outputs.back().chunk);
 
 		auto finish_drain = [&]() {
 			if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
@@ -433,10 +483,11 @@ PipelineRunTask::Execute()
 					INSTR_TIME_SET_CURRENT(start);
 				const SinkCombineResultType cres = pipeline_->sink->FinishLocalSink(ctx, local);
 				if (inst)
-					RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+					RecordOpStatsLocal(ctx, run, pipeline_->sink, 0, timing, start);
 				if (cres != SinkCombineResultType::FINISHED)
 					RaiseBlockedForbidden();
 			}
+			stats_guard.Flush();
 			drain_state.reset();
 			run.local_ops.clear();
 			ReleaseRunChunks(rt, run);
@@ -472,7 +523,7 @@ PipelineRunTask::Execute()
 				if (inst)
 				{
 					const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-					RecordOpStats(ctx, op, rows, timing, start);
+					RecordOpStatsLocal(ctx, run, op, rows, timing, start);
 				}
 				if (ores == OperatorResultType::BLOCKED)
 					RaiseBlockedForbidden();
@@ -484,7 +535,7 @@ PipelineRunTask::Execute()
 					continue;
 				}
 				if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, run.final_op_index + 1,
-					src_chunk, scratch_a, scratch_b, &sink_saturated) == DrainResult::FINISHED)
+					src_chunk, &sink_saturated) == DrainResult::FINISHED)
 				{
 					if (sink_saturated)
 						mark_sink_saturated();
@@ -502,7 +553,7 @@ PipelineRunTask::Execute()
 			if (inst)
 			{
 				const uint64_t rows = (sres == SourceResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-				RecordOpStats(ctx, pipeline_->ops[stage_op_], rows, timing, start);
+				RecordOpStatsLocal(ctx, run, pipeline_->ops[stage_op_], rows, timing, start);
 			}
 			if (sres == SourceResultType::BLOCKED)
 				RaiseBlockedForbidden();
@@ -512,7 +563,7 @@ PipelineRunTask::Execute()
 				continue;
 			}
 			if (DrainOperatorSuffix(ctx, *pipeline_, shared, run,
-				static_cast<size_t>(stage_op_) + 1, src_chunk, scratch_a, scratch_b,
+				static_cast<size_t>(stage_op_) + 1, src_chunk,
 				&sink_saturated) == DrainResult::FINISHED)
 			{
 				if (sink_saturated)
@@ -526,15 +577,12 @@ PipelineRunTask::Execute()
 	 * keeping task-owned local operators/chunks strictly isolated in `run`. */
 	ProcessPipelineSharedState shared;
 	RunTaskExecState run;
+	LocalStageStatsFlushGuard stats_guard(ctx, run, inst);
 	EnsureSharedStates(shared, *pipeline_, ctx);
 	InitRunLocalStates(run, shared, *pipeline_, ctx);
 	EnsureRunChunks(rt, run, *pipeline_);
 
 	PipelineChunk &src_chunk = *run.run_src_chunk.chunk;
-	PipelineChunk &scratch_a = *(run.run_op_outputs.empty()
-		? run.run_scratch_a.chunk : run.run_op_outputs.front().chunk);
-	PipelineChunk &scratch_b = *(run.run_op_outputs.empty()
-		? run.run_scratch_b.chunk : run.run_op_outputs.back().chunk);
 
 	auto finish_run = [&]() {
 		if (rt.control == nullptr || pg_atomic_read_u32(&rt.control->shutdown_requested) == 0)
@@ -545,10 +593,11 @@ PipelineRunTask::Execute()
 				INSTR_TIME_SET_CURRENT(start);
 			const SinkCombineResultType cres = pipeline_->sink->FinishLocalSink(ctx, local);
 			if (inst)
-				RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+				RecordOpStatsLocal(ctx, run, pipeline_->sink, 0, timing, start);
 			if (cres != SinkCombineResultType::FINISHED)
 				RaiseBlockedForbidden();
 		}
+		stats_guard.Flush();
 		run.local_ops.clear();
 		run.local_source.reset();
 		ReleaseRunChunks(rt, run);
@@ -559,25 +608,9 @@ PipelineRunTask::Execute()
 	 * SELECT * FROM (VALUES (1, 1/0)) v LIMIT 0). */
 	for (size_t op_i = 0; op_i < pipeline_->ops.size(); ++op_i)
 	{
-		if (pipeline_->ops[op_i]->type() != ExecOperatorType::LIMIT)
+		if (!pipeline_->ops[op_i]->CanShortCircuitBeforeSource())
 			continue;
-		const auto *lim = static_cast<const ExecLimit *>(pipeline_->ops[op_i]);
-		if (!lim->has_limit() || lim->limit_count() != 0)
-			continue;
-		bool has_stateful_downstream = false;
-		for (size_t k = op_i + 1; k < pipeline_->ops.size(); ++k)
-		{
-			const ExecOperator *down = pipeline_->ops[k];
-			if (down->HasFinalExecute() ||
-			    down->type() == ExecOperatorType::HASH_JOIN_PROBE ||
-			    down->type() == ExecOperatorType::HASH_JOIN ||
-			    down->type() == ExecOperatorType::CROSS_PRODUCT)
-			{
-				has_stateful_downstream = true;
-				break;
-			}
-		}
-		if (!has_stateful_downstream)
+		if (CanPropagateEarlySaturationFrom(*pipeline_, op_i))
 		{
 			mark_sink_saturated();
 			return finish_run();
@@ -616,7 +649,7 @@ PipelineRunTask::Execute()
 			if (inst)
 			{
 				const uint64_t rows = (ores == OperatorResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-				RecordOpStats(ctx, op, rows, timing, start);
+				RecordOpStatsLocal(ctx, run, op, rows, timing, start);
 			}
 			if (ores == OperatorResultType::BLOCKED)
 				RaiseBlockedForbidden();
@@ -628,7 +661,7 @@ PipelineRunTask::Execute()
 				continue;
 			}
 			if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, run.final_op_index + 1,
-				src_chunk, scratch_a, scratch_b, &sink_saturated) == DrainResult::FINISHED)
+				src_chunk, &sink_saturated) == DrainResult::FINISHED)
 			{
 				if (sink_saturated)
 					mark_sink_saturated();
@@ -645,7 +678,7 @@ PipelineRunTask::Execute()
 		if (inst)
 		{
 			const uint64_t rows = (sres == SourceResultType::HAVE_MORE_OUTPUT) ? src_chunk.logical_count() : 0;
-			RecordOpStats(ctx, pipeline_->source, rows, timing, start);
+			RecordOpStatsLocal(ctx, run, pipeline_->source, rows, timing, start);
 		}
 
 		if (sres == SourceResultType::BLOCKED)
@@ -656,7 +689,7 @@ PipelineRunTask::Execute()
 			continue;
 		}
 
-		if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, 0, src_chunk, scratch_a, scratch_b,
+		if (DrainOperatorSuffix(ctx, *pipeline_, shared, run, 0, src_chunk,
 			&sink_saturated) == DrainResult::FINISHED)
 		{
 			if (sink_saturated)
@@ -692,7 +725,7 @@ PipelineCombineTask::Execute()
 		INSTR_TIME_SET_CURRENT(start);
 	const SinkCombineResultType cres = pipeline_->sink->Combine(ctx, in);
 	if (inst)
-		RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start);
 	if (cres == SinkCombineResultType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;
@@ -727,7 +760,7 @@ PipelineFinalizeTask::Execute()
 		? pipeline_->sink->FinalizePartition(ctx, *shared.global_sink, partition_id_)
 		: pipeline_->sink->Finalize(ctx, *shared.global_sink);
 	if (inst)
-		RecordOpStats(ctx, pipeline_->sink, 0, timing, start);
+		RecordOpStatsShared(ctx, pipeline_->sink, 0, timing, start);
 	if (fres == SinkFinalizeType::BLOCKED)
 		RaiseBlockedForbidden();
 	return TaskExecutionResult::TASK_FINISHED;

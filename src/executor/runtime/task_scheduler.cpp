@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -66,120 +67,162 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
                            uint32_t plan_image_bytes,
                            ExecCtx &ctx)
 {
-	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader))
-		elog(ERROR, "pg_yaap: CompiledPlanImage is missing during BuildEvents");
+	/* Wrap C++ containers (PgVector, PgUnorderedMap) inside InvokeWithCppToPgBridge
+	 * and throw YaapPgError via YAAP_ERROR(...) so all destructors unwind cleanly
+	 * BEFORE PostgreSQL ereport(ERROR) siglongjmps (AGENTS.md §7(a)). */
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader))
+			YAAP_ERROR("pg_yaap: CompiledPlanImage is missing during BuildEvents");
 
-	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
-	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
-	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
-	    hdr->total_bytes != plan_image_bytes ||
-	    hdr->num_pipelines == 0)
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during BuildEvents");
+		const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
+		if (hdr->magic != yaap::core::kCompiledPlanMagic ||
+		    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
+		    hdr->total_bytes != plan_image_bytes ||
+		    hdr->num_pipelines == 0)
+			YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader during BuildEvents");
 
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
-	if (pipelines == nullptr || stages == nullptr)
-		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages during BuildEvents");
+		const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
+		const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
+		if (pipelines == nullptr || stages == nullptr)
+			YAAP_ERROR("pg_yaap: CompiledPlanImage missing pipelines or stages during BuildEvents");
 
-	const auto count = static_cast<EventId>(hdr->num_pipelines) * kEventsPerPipeline;
-	Assert(count > 0);
-	auto *control = ctx.control;
+		const auto count = static_cast<EventId>(hdr->num_pipelines) * kEventsPerPipeline;
+		Assert(count > 0);
+		auto *control = ctx.control;
 
-	PgVector<std::pair<EventId, EventId>> edges;
-	PgUnorderedMap<OperatorId, PipelineId> sink_owners;
-	for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
-	{
-		const PipelineSpec &ps = pipelines[idx];
-		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
-			elog(ERROR, "pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
-		const PipelineId pid = static_cast<PipelineId>(ps.pipeline_id);
-		const OperatorId sink_op_id = stages[ps.stage_offset + ps.stage_count - 1].operator_id;
-		const auto [it, inserted] = sink_owners.emplace(sink_op_id, pid);
-		if (!inserted)
-			elog(ERROR, "pg_yaap: sink operator shared by pipelines %u and %u without a shared sink-group contract",
-				it->second, pid);
-		const EventId run = static_cast<EventId>(pid) * kEventsPerPipeline;
-		edges.emplace_back(run, run + 1);
-		edges.emplace_back(run + 1, run + 2);
-		if (!ps.depends_on.empty())
+		PgVector<std::pair<EventId, EventId>> edges;
+		PgUnorderedMap<OperatorId, PipelineId> sink_owners;
+		for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
 		{
-			const uint32_t *deps = ps.depends_on.Resolve(plan_image_base, plan_image_bytes);
-			if (deps == nullptr)
-				elog(ERROR, "pg_yaap: invalid depends_on slice on pipeline %u", pid);
-			for (uint32_t d = 0; d < ps.depends_on.count; ++d)
+			const PipelineSpec &ps = pipelines[idx];
+			if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
+				YAAP_ERROR("pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
+			const PipelineId pid = static_cast<PipelineId>(ps.pipeline_id);
+			const OperatorId sink_op_id = stages[ps.stage_offset + ps.stage_count - 1].operator_id;
+			const auto [it, inserted] = sink_owners.emplace(sink_op_id, pid);
+			if (!inserted)
+				YAAP_ERROR("pg_yaap: sink operator shared by pipelines %u and %u without a shared sink-group contract",
+					it->second, pid);
+			const EventId run = static_cast<EventId>(pid) * kEventsPerPipeline;
+			edges.emplace_back(run, run + 1);
+			edges.emplace_back(run + 1, run + 2);
+			if (!ps.depends_on.empty())
 			{
-				const uint32_t dep = deps[d];
-				if (dep >= hdr->num_pipelines)
-					elog(ERROR, "pg_yaap: invalid pipeline dependency %u", dep);
-				edges.emplace_back(static_cast<EventId>(dep) * kEventsPerPipeline + 2, run);
+				const uint32_t *deps = ps.depends_on.Resolve(plan_image_base, plan_image_bytes);
+				if (deps == nullptr)
+					YAAP_ERROR("pg_yaap: invalid depends_on slice on pipeline %u", pid);
+				for (uint32_t d = 0; d < ps.depends_on.count; ++d)
+				{
+					const uint32_t dep = deps[d];
+					if (dep >= hdr->num_pipelines)
+						YAAP_ERROR("pg_yaap: invalid pipeline dependency %u", dep);
+					edges.emplace_back(static_cast<EventId>(dep) * kEventsPerPipeline + 2, run);
+				}
 			}
 		}
-	}
-	std::sort(edges.begin(), edges.end());
-	edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+		std::sort(edges.begin(), edges.end());
+		edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 
-	control->event_states_root = dsa_allocate0(ctx.dsa, count * sizeof(EventShmState));
-	auto *events = static_cast<EventShmState *>(dsa_get_address(ctx.dsa, control->event_states_root));
-	control->event_successors_root = dsa_allocate(ctx.dsa, edges.size() * sizeof(EventId));
-	auto *successors = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_successors_root));
+		control->event_states_root = dsa_allocate0(ctx.dsa, count * sizeof(EventShmState));
+		auto *events = static_cast<EventShmState *>(dsa_get_address(ctx.dsa, control->event_states_root));
+		control->event_successors_root = dsa_allocate(ctx.dsa, edges.size() * sizeof(EventId));
+		auto *successors = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_successors_root));
+		control->event_drain_order_root = dsa_allocate(ctx.dsa, count * sizeof(EventId));
+		auto *drain_order = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_drain_order_root));
 
-	for (size_t index = 0; index < edges.size(); ++index)
-	{
-		const auto [from, to] = edges[index];
-		auto &event = events[from];
-		if (event.successor_count++ == 0)
-			event.successor_offset = static_cast<uint32_t>(index);
-		successors[index] = to;
-		++events[to].dependencies_remaining;
-	}
-
-	PgVector<uint32_t> indegree(count);
-	PgVector<EventId> ready;
-	for (EventId id = 0; id < count; ++id)
-	{
-		auto &event = events[id];
-		event.phase = SharedEventPhase::WAITING;
-		event.activated_by = -1;
-		event.completed_by = -1;
-		pg_atomic_init_u32(&event.sink_saturated, 0);
-		pg_atomic_init_u32(&event.tasks_remaining, 0);
-		pg_atomic_init_u32(&event.tasks_in_flight, 0);
-		indegree[id] = event.dependencies_remaining;
-		if (indegree[id] == 0)
-			ready.push_back(id);
-	}
-	for (size_t visited = 0; visited < ready.size(); ++visited)
-	{
-		const auto &event = events[ready[visited]];
-		for (uint32_t j = 0; j < event.successor_count; ++j)
+		for (size_t index = 0; index < edges.size(); ++index)
 		{
-			const EventId next = successors[event.successor_offset + j];
-			if (--indegree[next] == 0)
-				ready.push_back(next);
+			const auto [from, to] = edges[index];
+			auto &event = events[from];
+			if (event.successor_count++ == 0)
+				event.successor_offset = static_cast<uint32_t>(index);
+			successors[index] = to;
+			++events[to].dependencies_remaining;
 		}
-	}
-	if (ready.size() != count)
-		elog(ERROR, "pg_yaap: pipeline event graph contains a dependency cycle");
-	uint32_t terminal_events = 0;
-	for (EventId id = 0; id < count; ++id)
-		if (events[id].successor_count == 0)
-			++terminal_events;
-	if (terminal_events == 0)
-		elog(ERROR, "pg_yaap: pipeline event graph has no terminal event");
 
-	control->event_count = count;
-	control->active_exclusive_run = INVALID_EVENT_ID;
-	pg_atomic_init_u32(&control->events_remaining, count);
-	pg_atomic_init_u32(&control->scheduler_started, 0);
-	pg_atomic_init_u32(&control->scheduler_busy, 0);
-	pg_atomic_init_u32(&control->scheduler_dirty, 0);
+		PgVector<uint32_t> indegree(count);
+		PgVector<EventId> ready;
+		ready.reserve(count);
+		for (EventId id = 0; id < count; ++id)
+		{
+			auto &event = events[id];
+			event.distance_to_sink = 0;
+			event.phase = SharedEventPhase::WAITING;
+			event.activated_by = -1;
+			event.completed_by = -1;
+			pg_atomic_init_u32(&event.sink_saturated, 0);
+			pg_atomic_init_u32(&event.tasks_remaining, 0);
+			pg_atomic_init_u32(&event.tasks_in_flight, 0);
+			indegree[id] = event.dependencies_remaining;
+			if (indegree[id] == 0)
+				ready.push_back(id);
+		}
+		for (size_t visited = 0; visited < ready.size(); ++visited)
+		{
+			const auto &event = events[ready[visited]];
+			for (uint32_t j = 0; j < event.successor_count; ++j)
+			{
+				const EventId next = successors[event.successor_offset + j];
+				if (--indegree[next] == 0)
+					ready.push_back(next);
+			}
+		}
+		if (ready.size() != count)
+			YAAP_ERROR("pg_yaap: pipeline event graph contains a dependency cycle");
+		uint32_t terminal_events = 0;
+		for (EventId id = 0; id < count; ++id)
+			if (events[id].successor_count == 0)
+				++terminal_events;
+		if (terminal_events == 0)
+			YAAP_ERROR("pg_yaap: pipeline event graph has no terminal event");
+
+		/* Compute explicit reverse-topological distance to terminal sink(s)
+		 * (0 = terminal root FINALIZE; smaller = closer to final output).
+		 * This removes any implicit assumption about PipelineCompiler's
+		 * PipelineId numbering direction and guarantees true drain-first priority. */
+		for (size_t r = ready.size(); r > 0; --r)
+		{
+			const EventId id = ready[r - 1];
+			auto &ev = events[id];
+			if (ev.successor_count == 0)
+			{
+				ev.distance_to_sink = 0;
+				continue;
+			}
+			uint32_t best = std::numeric_limits<uint32_t>::max() - 1u;
+			for (uint32_t j = 0; j < ev.successor_count; ++j)
+			{
+				const EventId succ = successors[ev.successor_offset + j];
+				best = std::min(best, events[succ].distance_to_sink);
+			}
+			ev.distance_to_sink = best + 1u;
+		}
+
+		for (EventId id = 0; id < count; ++id)
+			drain_order[id] = id;
+		std::sort(drain_order, drain_order + count, [&](EventId a, EventId b) {
+			if (events[a].distance_to_sink != events[b].distance_to_sink)
+				return events[a].distance_to_sink < events[b].distance_to_sink;
+			return a > b;
+		});
+
+		control->event_count = count;
+		control->active_exclusive_run = INVALID_EVENT_ID;
+		pg_atomic_init_u32(&control->events_remaining, count);
+		pg_atomic_init_u32(&control->scheduler_started, 0);
+		pg_atomic_init_u32(&control->scheduler_busy, 0);
+		pg_atomic_init_u32(&control->scheduler_dirty, 0);
+	});
 }
 
 TaskScheduler::TaskScheduler(ExecCtx &ctx, DsmTaskQueue &queue,
                              const PipelineDsmLookup<Pipeline> &pipelines)
 	: ctx_(ctx), queue_(queue), pipelines_(pipelines),
 	  events_(static_cast<EventShmState *>(dsa_get_address(ctx.dsa, ctx.control->event_states_root))),
-	  successors_(static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_successors_root)))
+	  successors_(static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_successors_root))),
+	  drain_order_(DsaPointerIsValid(ctx.control->event_drain_order_root)
+		  ? static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_drain_order_root))
+		  : nullptr)
 {
 }
 
@@ -306,7 +349,7 @@ TaskScheduler::Activate(EventId id)
 				limit(op->MaxThreads(ctx_));
 			limit(pipeline->sink->MaxThreads(ctx_));
 			if (pipeline->ops.size() > UINT8_MAX)
-				elog(ERROR, "pg_yaap: pipeline operator chain exceeds stage index range");
+				YAAP_ERROR("pg_yaap: pipeline operator chain exceeds stage index range");
 			for (auto *op : pipeline->ops)
 				op->ActivateOperatorRun(ctx_, tasks);
 			event.stream_task_count = tasks;
@@ -342,7 +385,7 @@ TaskScheduler::Activate(EventId id)
 
 	if (plan.task_count != 0 &&
 		(plan.worker_count == 0 || plan.worker_count > ExecutionWorkerCount(ctx_)))
-		elog(ERROR, "pg_yaap: operator returned an invalid sink task plan");
+		YAAP_ERROR("pg_yaap: operator returned an invalid sink task plan");
 	event.task_count = plan.task_count;
 	event.next_task = 0;
 	event.max_concurrency = plan.worker_count;
@@ -396,19 +439,18 @@ TaskScheduler::FinishEvent(EventId id)
 		--next.dependencies_remaining;
 	}
 	if (pg_atomic_sub_fetch_u32(&ctx_.control->events_remaining, 1) == 0)
-	{
-		PGPROC *leader = BackendPidGetProc(ctx_.control->leader_pid);
-		if (leader != nullptr)
-			SetLatch(&leader->procLatch);
-	}
+		WakeProcessCached(ctx_.control->leader_pid, ctx_.control->leader_proc);
 }
 
 bool
 TaskScheduler::DispatchReadyTasks()
 {
 	uint32_t pushed_count = 0;
-	/* Prioritize barrier-completing work (FINALIZE -> COMBINE -> RUN) so
-	 * lightweight completions never queue behind heavy parallel scans. */
+	const uint32_t total_events = ctx_.control->event_count;
+	/* Prioritize barrier-completing work (FINALIZE -> COMBINE -> RUN) and
+	 * within each kind prioritize events closer to the terminal sink
+	 * (drain_order_) so lightweight completions and downstream consumers
+	 * never queue behind heavy upstream scans. */
 	static constexpr TaskKind kDispatchOrder[3] = {
 		TaskKind::FINALIZE,
 		TaskKind::COMBINE,
@@ -416,9 +458,11 @@ TaskScheduler::DispatchReadyTasks()
 	};
 	for (TaskKind want_kind : kDispatchOrder)
 	{
-		for (EventId idx = ctx_.control->event_count; idx > 0 && !Stopping(ctx_.control); --idx)
+		for (uint32_t ord = 0; ord < total_events && !Stopping(ctx_.control); ++ord)
 		{
-			const EventId id = idx - 1;
+			const EventId id = (drain_order_ != nullptr)
+				? drain_order_[ord]
+				: static_cast<EventId>(total_events - 1u - ord);
 			if (EventKind(id) != want_kind)
 				continue;
 			auto &event = events_[id];
@@ -475,6 +519,7 @@ TaskScheduler::Advance()
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
+		const uint32_t total_events = control->event_count;
 		do
 		{
 			pg_atomic_write_membarrier_u32(&control->scheduler_dirty, 0);
@@ -484,7 +529,7 @@ TaskScheduler::Advance()
 				changed = false;
 				bool any_running = false;
 				uint32_t running_concurrency = 0;
-				for (EventId id = 0; id < control->event_count && !Stopping(control); ++id)
+				for (EventId id = 0; id < total_events && !Stopping(control); ++id)
 				{
 					auto &event = events_[id];
 					if (event.phase == SharedEventPhase::WAITING &&
@@ -525,13 +570,15 @@ TaskScheduler::Advance()
 
 				if (can_admit_run)
 				{
-					/* Drain-first priority (highest EventId first) so downstream
-					 * consumers drain and release shared payloads first; when idle
-					 * worker slots remain and memory is below soft limit, admit
-					 * additional independent non-exclusive RUN pipelines too. */
-					for (EventId idx = control->event_count; idx > 0 && !Stopping(control); --idx)
+					/* Explicit topological drain-first priority (smallest
+					 * distance_to_sink first via drain_order_) so downstream
+					 * consumers drain and release shared payloads before admitting
+					 * deeper upstream leaf builds. */
+					for (uint32_t ord = 0; ord < total_events && !Stopping(control); ++ord)
 					{
-						const EventId id = idx - 1;
+						const EventId id = (drain_order_ != nullptr)
+							? drain_order_[ord]
+							: static_cast<EventId>(total_events - 1u - ord);
 						auto &event = events_[id];
 						if (event.phase != SharedEventPhase::WAITING ||
 							event.dependencies_remaining != 0 ||

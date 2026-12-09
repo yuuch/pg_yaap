@@ -1,15 +1,13 @@
 #pragma once
 
 /*
- * pipeline/operator.hpp
+ * runtime/operator.hpp
  *
- * Operator interface (P1: declarations only). See PIPELINE_REFACTOR_DESIGN.md §3.3.
+ * Per-task and query-shared intermediate operator state base types for the
+ * unified ExecOperator pipeline runtime.
  */
 
-#include <memory>
-
 #include "common/memory.hpp"
-#include "common/pipeline_types.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -20,26 +18,12 @@ public:
 };
 
 /*
- * GlobalOperatorState — query-scoped, leader-owned state shared across all
- * workers running the same Operator instance. Used by the ExecOperator IR
- * pipeline runtime.
+ * GlobalOperatorState — query-scoped state shared across tasks running the
+ * same intermediate ExecOperator instance.
  */
 class GlobalOperatorState : public virtual PgMemoryContextObject {
 public:
 	virtual ~GlobalOperatorState() = default;
-};
-
-class Operator {
-public:
-	virtual ~Operator() = default;
-
-	virtual std::unique_ptr<OperatorState>
-	GetOperatorState(ExecCtx &ctx) = 0;
-
-	virtual OperatorResultType
-	Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) = 0;
-
-	virtual bool ParallelOperator() const { return true; }
 };
 
 }  /* namespace pipeline */

@@ -156,7 +156,7 @@ ExecLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &sta
 		{
 			if (keep_begin > 0)
 			{
-				uint16_t *dst = chunk.mutable_sel_rows();
+				uint16_t *dst = chunk.mutable_sel_rows(in_logical);
 				std::memmove(dst, dst + keep_begin, keep_len * sizeof(uint16_t));
 			}
 			chunk.sel.count = keep_len;
@@ -177,7 +177,7 @@ ExecLimit::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Operator
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	out = in;
+	out.Reference(in);
 	const OperatorResultType res = ExecuteInPlace(ctx, out, state);
 	op_state.current_input_drained = (res == OperatorResultType::HAVE_MORE_OUTPUT);
 	return res;

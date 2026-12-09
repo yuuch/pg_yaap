@@ -110,6 +110,7 @@ public:
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
+	bool BlocksUpstreamEarlySaturation() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;

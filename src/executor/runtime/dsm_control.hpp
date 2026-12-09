@@ -11,6 +11,8 @@ extern "C" {
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
 
+struct PGPROC;
+
 namespace pg_yaap {
 namespace pipeline {
 
@@ -64,10 +66,12 @@ struct PipelineSharedControl
 	uint32           runtime_param_str_bytes;
 
 	pid_t            leader_pid;
+	struct PGPROC   *leader_proc;
 	pg_atomic_uint32 shutdown_requested;
 
 	dsa_pointer      event_states_root;
 	dsa_pointer      event_successors_root;
+	dsa_pointer      event_drain_order_root;
 	uint32           event_count;
 	pg_atomic_uint32 events_remaining;
 	pg_atomic_uint32 scheduler_started;
@@ -138,6 +142,9 @@ struct EventShmState
 	uint32_t successor_offset;
 	uint32_t successor_count;
 	uint32_t dependencies_remaining;
+	/* Explicit reverse-topological distance to terminal sink (0 = terminal root
+	 * FINALIZE); smaller values are closer to output for true drain-first scheduling. */
+	uint32_t distance_to_sink;
 	SharedEventPhase phase;
 	bool partitioned;
 	uint8_t run_sub_kind;

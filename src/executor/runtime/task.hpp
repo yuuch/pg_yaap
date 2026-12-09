@@ -34,16 +34,22 @@ struct ProcessPipelineSharedState : PgMemoryContextObject {
 	PgVector<std::unique_ptr<GlobalOperatorState>> global_ops;
 };
 
+struct LocalStageStatDelta {
+	uint64_t rows_out = 0;
+	uint64_t elapsed_ns = 0;
+	uint64_t calls = 0;
+};
+
 /* Private execution state owned exclusively by one claimed RUN task. */
 struct RunTaskExecState : PgMemoryContextObject {
 	std::unique_ptr<LocalSourceState> local_source;
 	std::unique_ptr<LocalSinkState> local_sink;
 	PgVector<std::unique_ptr<OperatorState>> local_ops;
 	ChunkLease run_src_chunk;
-	ChunkLease run_scratch_a;
-	ChunkLease run_scratch_b;
-	/* Resumable multi-chunk operators require stable per-operator output chunks. */
+	/* Every non-in-place intermediate operator owns a dedicated output chunk
+	 * so downstream operators never alias or clobber a resumable input batch. */
 	PgVector<ChunkLease> run_op_outputs;
+	PgVector<LocalStageStatDelta> local_stage_stats;
 	uint64_t run_op_output_bytes = 0;
 	bool source_exhausted = false;
 	size_t final_op_index = 0;

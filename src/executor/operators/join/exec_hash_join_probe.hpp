@@ -26,8 +26,8 @@ public:
 	bool IsSink() const override { return true; }
 	bool ParallelSource() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
-	bool RequiresStableOperatorOutput() const override { return true; }
 	bool HasFinalExecute() const override { return true; }
+	bool BlocksUpstreamEarlySaturation() const override { return true; }
 	int MaxThreads(ExecCtx &ctx) const override;
 	void InitializeSharedOperatorState(ExecCtx &ctx) override { InitializeSharedSinkState(ctx); }
 	void InitializeSharedSinkState(ExecCtx &ctx) override;

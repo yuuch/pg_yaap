@@ -860,6 +860,11 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						dsa_free(dsa_val, control->event_successors_root);
 						control->event_successors_root = InvalidDsaPointer;
 					}
+					if (DsaPointerIsValid(control->event_drain_order_root))
+					{
+						dsa_free(dsa_val, control->event_drain_order_root);
+						control->event_drain_order_root = InvalidDsaPointer;
+					}
 					FreePublishedPlanImage(dsa_val, control);
 					epoch_plan = yaap::core::FrozenCompiledPlan{};
 					MemoryContextSwitchTo(leader_mcxt_val);

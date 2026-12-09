@@ -889,6 +889,77 @@ static void TestMultiStageOperatorRunWaves() {
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
 }
 
+static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
+    /* Mirrors PipelineGraphBuilder::Finalize's pre-order DFS numbering where
+     * root output pipeline gets id 0 and deeper upstream leaves get larger ids:
+     *   P0 (root consumer, dist=0) depends on {P1, P2}
+     *   P1 (ready consumer branch, dist=1, RUN EventId=3) depends on {}
+     *   P2 (intermediate branch, dist=1) depends on {P3}
+     *   P3 (deeper upstream leaf, dist=2, RUN EventId=9) depends on {}
+     * With 1 worker slot, true drain-first MUST activate P1 (dist=1, EventId=3)
+     * BEFORE P3 (dist=2, EventId=9), even though P3 has a larger EventId. */
+    TestArena arena(16, 1);
+    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    std::vector<std::unique_ptr<Pipeline>> pipes;
+    MockSourceOp src(1, false);
+    MockSinkOp sink0(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink1(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink2(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink3(1, {0, 0, false}, {0, 0, false}, true);
+    auto make_pipe = [&](PipelineId id, MockSinkOp &sk) {
+        auto p = std::make_unique<Pipeline>();
+        p->id = id;
+        p->source = &src;
+        p->sink = &sk;
+        return p;
+    };
+    pipes.push_back(make_pipe(0, sink0));
+    pipes.push_back(make_pipe(1, sink1));
+    pipes.push_back(make_pipe(2, sink2));
+    pipes.push_back(make_pipe(3, sink3));
+
+    PipelineDsmLookup<Pipeline> lookup(nullptr);
+    for (auto &p : pipes)
+        lookup.Register(p->id, p.get());
+
+    DependencyMap deps{{0, {1, 2}}, {2, {3}}};
+    auto plan = BuildCompiledPlan(pipes, deps);
+    TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
+
+    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    /* Each pipeline spans 3 events (RUN -> COMBINE -> FINALIZE), so P0 FINALIZE (id 2)
+     * is at distance 0, P0 RUN (id 0) at 2, P1/P2 RUN (id 3/6) at 5, P3 RUN (id 9) at 8. */
+    assert(events[2].distance_to_sink == 0);
+    assert(events[0].distance_to_sink == 2);
+    assert(events[3].distance_to_sink == 5);
+    assert(events[6].distance_to_sink == 5);
+    assert(events[9].distance_to_sink == 8);
+
+    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    TaskScheduler sched(wctx, *arena.queue, lookup);
+
+    /* First activation with 1 worker MUST pick P1 (dist=1) ahead of P3 (dist=2). */
+    assert(sched.Advance());
+    TaskDescriptor dFirst{}, dEmpty{};
+    assert(arena.queue->TryPop(&dFirst));
+    assert(!arena.queue->TryPop(&dEmpty));
+    assert(dFirst.pipeline_id == 1);
+    sched.CompleteTask(dFirst.event_id);
+
+    /* Next activation picks P3 (dist=2), then P2 (dist=1), then P0 (dist=0). */
+    const uint32_t expected_order[3] = {3, 2, 0};
+    for (uint32_t exp_pid : expected_order) {
+        assert(sched.Advance());
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(d.pipeline_id == exp_pid);
+        sched.CompleteTask(d.event_id);
+    }
+    sched.Advance();
+    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+}
+
 } /* namespace */
 
 int main() {
@@ -900,5 +971,6 @@ int main() {
     TestDispatchPriorityFinalizeCombineRun();
     TestConcurrentPartialWidthAndExclusiveGate();
     TestMultiStageOperatorRunWaves();
+    TestTopologicalDrainFirstIndependentOfPipelineIdOrder();
     return 0;
 }

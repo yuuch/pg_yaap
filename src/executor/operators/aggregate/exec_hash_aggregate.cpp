@@ -2708,7 +2708,7 @@ ExecHashAggregate::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, 
 	}
 	if (in.is_encoded())
 		in.flatten();
-	out = in;
+	out.Reference(in);
 	op_state.current_input_drained = out.count > 0;
 	return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT
 	                      : OperatorResultType::NEED_MORE_INPUT;

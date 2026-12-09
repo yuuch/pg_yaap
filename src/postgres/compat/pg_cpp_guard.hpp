@@ -14,6 +14,7 @@ extern "C" {
 
 #include "expression/eval_batch.hpp"
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -73,6 +74,47 @@ private:
 
 	std::shared_ptr<Holder> holder_;
 };
+
+/*
+ * Lightweight C++ exception for raising PostgreSQL errors from C++ frames
+ * holding non-trivial destructors (AGENTS.md §7(a)). Caught by
+ * InvokeWithCppToPgBridge AFTER all C++ locals have cleanly unwound.
+ */
+class YaapPgError : public std::exception {
+public:
+	YaapPgError(int sqlstate, const char *msg) noexcept
+		: sqlstate_(sqlstate != 0 ? sqlstate : ERRCODE_INTERNAL_ERROR)
+	{
+		if (msg != nullptr)
+			std::snprintf(msg_, sizeof(msg_), "%s", msg);
+		else
+			msg_[0] = '\0';
+	}
+
+	int sqlstate() const noexcept { return sqlstate_; }
+	const char *what() const noexcept override { return msg_; }
+
+private:
+	int sqlstate_;
+	char msg_[512];
+};
+
+[[noreturn]] inline void pg_attribute_printf(2, 3)
+YaapThrowPgError(int sqlstate, const char *fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	throw YaapPgError(sqlstate, buf);
+}
+
+#define YAAP_ERROR(...) \
+	::yaap::postgres::YaapThrowPgError(ERRCODE_INTERNAL_ERROR, __VA_ARGS__)
+
+#define YAAP_ERROR_CODE(sqlstate, ...) \
+	::yaap::postgres::YaapThrowPgError((sqlstate), __VA_ARGS__)
 
 inline int
 MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
@@ -254,6 +296,15 @@ InvokeWithCppToPgBridge(Fn &&fn)
 			rethrow_edata = e.Detach();
 			caught_cpp = true;
 		}
+		catch (const YaapPgError &e)
+		{
+			caught_cpp = true;
+			sqlstate = e.sqlstate();
+			std::snprintf(err_msg, sizeof(err_msg), "%s",
+						  (e.what() != nullptr && e.what()[0] != '\0')
+							  ? e.what()
+							  : "pg_yaap: internal error");
+		}
 		catch (const yaap::core::CoreEvalError &e)
 		{
 			caught_cpp = true;
@@ -314,6 +365,15 @@ InvokeWithCppToPgBridge(Fn &&fn)
 		{
 			rethrow_edata = e.Detach();
 			caught_cpp = true;
+		}
+		catch (const YaapPgError &e)
+		{
+			caught_cpp = true;
+			sqlstate = e.sqlstate();
+			std::snprintf(err_msg, sizeof(err_msg), "%s",
+						  (e.what() != nullptr && e.what()[0] != '\0')
+							  ? e.what()
+							  : "pg_yaap: internal error");
 		}
 		catch (const yaap::core::CoreEvalError &e)
 		{

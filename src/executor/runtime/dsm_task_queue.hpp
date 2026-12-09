@@ -9,8 +9,14 @@ extern "C" {
 #include <sys/types.h>
 }
 
+struct PGPROC;
+
 namespace pg_yaap {
 namespace pipeline {
+
+/* Wake target process in O(1) without ProcArrayLock when cached_proc still matches
+ * pid (falling back to BackendPidGetProc only if uncached or mismatched). */
+void WakeProcessCached(pid_t pid, struct PGPROC *cached_proc);
 
 enum class TaskKind : uint8_t { RUN = 1, COMBINE = 2, FINALIZE = 3 };
 
@@ -54,7 +60,8 @@ public:
     bool TryPop(TaskDescriptor *out);
     bool HasPendingTasks() const;
 
-    /* Register ready worker PIDs before publishing tasks. There is no task-index-to-PID mapping. */
+    /* Register ready worker PIDs (and cache fixed-shmem PGPROC* pointers once)
+     * before publishing tasks. There is no task-index-to-PID mapping. */
     void RegisterWorkerPids(const pid_t *pids, uint32 count);
     void EnableSleepTracking();
     void SetWorkerSleeping(uint32_t worker_index, bool sleeping);
@@ -74,6 +81,7 @@ private:
     pg_atomic_uint64 dequeue_pos_;
 
     pid_t *WorkerPids();
+    struct PGPROC **WorkerProcs();
     pg_atomic_uint32 *WorkerSleepingFlags();
     DsmTaskQueueCell *Cells();
 };

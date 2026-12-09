@@ -36,6 +36,7 @@ private:
 	const PipelineDsmLookup<Pipeline> &pipelines_;
 	EventShmState *events_;
 	const EventId *successors_;
+	const EventId *drain_order_;
 };
 
 }  /* namespace pipeline */

@@ -64,8 +64,12 @@ public:
 	virtual bool SupportsInPlace() const { return false; }
 	virtual bool AcceptsEncodedVectors() const { return false; }
 	virtual bool RequiresExclusivePipelineRun() const { return false; }
-	virtual bool RequiresStableOperatorOutput() const { return false; }
 	virtual bool HasFinalExecute() const { return false; }
+	/* Stateful or multi-batch fanout operators downstream of LIMIT must finish
+	 * draining current/post-stream state before the pipeline marks sink_saturated. */
+	virtual bool BlocksUpstreamEarlySaturation() const { return HasFinalExecute(); }
+	virtual bool EmitsEarlySaturationOnFinish() const { return false; }
+	virtual bool CanShortCircuitBeforeSource() const { return false; }
 
 	virtual void InitializeSharedSourceState(ExecCtx &ctx) { (void) ctx; }
 	virtual void InitializeSharedOperatorState(ExecCtx &ctx) { (void) ctx; }

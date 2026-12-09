@@ -175,6 +175,19 @@ SELECT o.o_orderkey,
 FROM rq.orders o
 CROSS JOIN generate_series(1, 3) AS ln;
 
+-- 9. Chained multi-operator fanout (> 2048 rows HAVE_MORE_OUTPUT regression tables)
+CREATE TABLE rq.fanout_src (id int, k1 int, k2 int, k3 int);
+INSERT INTO rq.fanout_src SELECT g, g % 50, g % 10, g % 25 FROM generate_series(1, 200) AS g;
+
+CREATE TABLE rq.fanout_j1 (k1 int, v1 int);
+INSERT INTO rq.fanout_j1 SELECT g, g * 10 FROM generate_series(0, 49) AS g;
+
+CREATE TABLE rq.fanout_j2 (k2 int, v2 int);
+INSERT INTO rq.fanout_j2 SELECT g % 10, g FROM generate_series(1, 300) AS g;
+
+CREATE TABLE rq.fanout_j3 (k3 int, v3 int);
+INSERT INTO rq.fanout_j3 SELECT g, g * 100 FROM generate_series(0, 24) AS g;
+
 ANALYZE;
 """
 
@@ -219,6 +232,35 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
         DiffCase("join_non_equi_residual", "joins", "SELECT l.k, l.v1, r.v2 FROM rq.j_left l INNER JOIN rq.j_right r ON l.k = r.k AND COALESCE(l.v1, 0) * 10 <= COALESCE(r.v2, 0)"),
         DiffCase("join_3way_agg", "joins", "SELECT l.grp, COUNT(*), SUM(t.weight) FROM rq.j_left l JOIN rq.j_right r ON l.k = r.k LEFT JOIN rq.j_third t ON r.k = t.k GROUP BY l.grp"),
         DiffCase("join_self", "joins", "SELECT a.k, a.v1, b.v1 FROM rq.j_left a JOIN rq.j_left b ON a.grp = b.grp AND a.v1 < b.v1"),
+        DiffCase(
+            "join_chained_fanout_over_2048_w1",
+            "joins",
+            "SELECT COUNT(*), SUM(s.id), SUM(j1.v1), SUM(j2.v2), SUM(j3.v3) "
+            "FROM rq.fanout_src s "
+            "LEFT JOIN rq.fanout_j1 j1 ON s.k1 = j1.k1 "
+            "LEFT JOIN rq.fanout_j2 j2 ON s.k2 = j2.k2 "
+            "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
+            gucs={"pg_yaap.parallel_max_workers": "1"},
+        ),
+        DiffCase(
+            "join_chained_fanout_over_2048_no_part_probe",
+            "joins",
+            "SELECT COUNT(*), SUM(s.id), SUM(j1.v1), SUM(j2.v2), SUM(j3.v3) "
+            "FROM rq.fanout_src s "
+            "LEFT JOIN rq.fanout_j1 j1 ON s.k1 = j1.k1 "
+            "LEFT JOIN rq.fanout_j2 j2 ON s.k2 = j2.k2 "
+            "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
+            gucs={"pg_yaap.hash_join_partition_probe": "off"},
+        ),
+        DiffCase(
+            "join_chained_cross_product_fanout_over_2048",
+            "joins",
+            "SELECT COUNT(*), SUM(s.id), SUM(j1.v1), SUM(j3.v3) "
+            "FROM rq.fanout_src s "
+            "CROSS JOIN rq.fanout_j1 j1 "
+            "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
+            gucs={"pg_yaap.parallel_max_workers": "1"},
+        ),
 
         # --- Aggregates, DISTINCT, HAVING, FILTER ---
         DiffCase("agg_group_null_key", "aggregates", "SELECT k, COUNT(*), COUNT(v1), SUM(v1), MIN(tag), MAX(tag) FROM rq.j_left GROUP BY k"),
@@ -402,6 +444,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             "expr_case_short_circuit",
             "join_left_null_ext",
             "join_anti_not_exists",
+            "join_chained_fanout_over_2048_w1",
             "agg_having_filter",
             "topn_limit_offset",
             "win_row_number_rank",
