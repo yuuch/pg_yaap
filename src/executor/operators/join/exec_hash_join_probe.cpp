@@ -22,11 +22,20 @@ namespace pg_yaap {
 namespace pipeline {
 namespace {
 
+/* Worker-task op_work_kind tags for Hybrid Hash Join Build Prep & Child Source. */
+static constexpr uint8_t kHjWorkBuildPrepInit       = 1;
+static constexpr uint8_t kHjWorkPinInitial          = 2;
+static constexpr uint8_t kHjWorkBuildInitial        = 3;
+static constexpr uint8_t kHjWorkPrepareNextBatch    = 4;
+static constexpr uint8_t kHjWorkPinDeferredBatch    = 5;
+static constexpr uint8_t kHjWorkBuildDeferredBatch  = 6;
+
 struct ProbeChain { dsa_pointer first; uint64_t rows; };
 struct ProbePair { uint32_t state; uint32_t next_slot; uint32_t active_chains; uint64_t rows; };
 static constexpr uint32_t kRepartitionFanout = 8;
 static constexpr uint32_t kMaxRepartitionDepth = 4;
 static constexpr uint32_t kMaxSubPartitionStack = 64;
+
 struct SubPartitionItem {
 	uint32_t    root_part;
 	uint32_t    depth;
@@ -37,12 +46,15 @@ struct SubPartitionItem {
 	dsa_pointer build_row_first_dp;
 	dsa_pointer probe_first_dp;
 };
+
 enum class HybridStagePhase : uint8_t {
 	UNINITIALIZED = 0,
+	BUILD_PREP_ALLOCATED,
 	PRE_PIN,
 	PRE_BUILD,
 	STREAMING,
 	DRAIN_INITIAL_UNMATCHED,
+	PREPARE_NEXT_BATCH,
 	BATCH_CREATED,
 	BATCH_PIN,
 	BATCH_BUILD,
@@ -77,13 +89,14 @@ struct ProbePayload {
 	SubPartitionItem sub_stack[kMaxSubPartitionStack];
 };
 
-struct ProbeSinkGlobal final : GlobalSinkState {
+struct ProbeWriterGlobal {
 	ProbePayload *payload = nullptr;
 	HashJoinSharedPayload *build = nullptr;
 	const TupleDataLayout *layout = nullptr;
 	const TupleDataLayout *keys = nullptr;
 };
-struct ProbeSinkLocal final : LocalSinkState {
+
+struct ProbeWriterLocal {
 	PgVector<buffer::YaapSegmentedTdc> writers;
 	PgVector<uint64_t> last_used;
 	uint64_t clock = 0;
@@ -93,16 +106,28 @@ struct ProbeSinkLocal final : LocalSinkState {
 	uint16_t selection_count = 0;
 	uint16_t selection[PIPELINE_DEFAULT_CHUNK_SIZE];
 	std::unique_ptr<buffer::YaapSpillStore> spill_store;
+
+	ProbeWriterLocal(ExecCtx &ctx, uint32_t n_partitions)
+		: writers(n_partitions, buffer::YaapSegmentedTdc{},
+		          PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(ctx.mcxt))
+		, last_used(n_partitions, 0,
+		            PgMemoryContextAllocator<uint64_t>(ctx.mcxt))
+		, slot(ExecutionTaskSlot(ctx)) {}
 };
+
 struct ProbeSourceGlobal final : GlobalSourceState {
 	ProbePayload *payload = nullptr;
 	HashJoinSharedPayload *build = nullptr;
 	const TupleDataLayout *layout = nullptr;
 };
+
 struct ProbeSourceLocal final : LocalSourceState {
 	dsa_area *dsa = nullptr;
 	dsa_pointer arena = InvalidDsaPointer;
 	dsa_pointer probe_arena = InvalidDsaPointer;
+	bool is_unmatched_scan = false;
+	uint32_t unmatched_cursor = 0;
+	uint32_t unmatched_end = 0;
 	uint32_t partition = UINT32_MAX;
 	uint32_t slot = 0;
 	uint32_t slot_end = 0;
@@ -123,9 +148,12 @@ struct ProbeSourceLocal final : LocalSourceState {
 	bool have_input = false;
 
 	explicit ProbeSourceLocal(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer probe_arena_dp)
-		: dsa(ctx.dsa), arena(arena_dp), probe_arena(probe_arena_dp),
-		  chunk(std::make_unique<PipelineChunk>()), spill(ctx.mcxt) {
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+		: dsa(ctx.dsa)
+		, arena(arena_dp)
+		, probe_arena(probe_arena_dp)
+		, spill(ctx.mcxt) {
+		if (ctx.control != nullptr)
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
 	}
 	void ReleaseReads() {
 		buffer::YaapSharedSegmentReleaseRead(dsa, probe_arena, &probe_lease);
@@ -137,23 +165,55 @@ buffer::YaapBufferSharedState *Budget(ExecCtx &ctx) {
 	return static_cast<buffer::YaapBufferSharedState *>(
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
 }
+
 HashJoinSharedPayload *BuildPayload(ExecCtx &ctx, ExecHashJoin &join) {
 	const dsa_pointer dp = join.shared_payload_dp();
-	return DsaPointerIsValid(dp) ? static_cast<HashJoinSharedPayload *>(dsa_get_address(ctx.dsa, dp)) : nullptr;
+	return DsaPointerIsValid(dp)
+		? static_cast<HashJoinSharedPayload *>(dsa_get_address(ctx.dsa, dp))
+		: nullptr;
 }
-ProbePayload *Payload(ExecCtx &ctx, const ExecHashJoinProbe &op) {
-	dsa_pointer dp = LoadSharedPayloadFromDescriptor(&op);
-	return DsaPointerIsValid(dp) ? static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp)) : nullptr;
+
+dsa_pointer LoadProbePayloadDp(const SharedChannelState *ch) noexcept {
+	if (ch == nullptr)
+		return InvalidDsaPointer;
+	return static_cast<dsa_pointer>(
+		pg_atomic_read_membarrier_u64(const_cast<pg_atomic_uint64 *>(&ch->payload_dp)));
 }
+
+void StoreProbePayloadDp(SharedChannelState *ch, dsa_pointer dp) noexcept {
+	if (ch != nullptr)
+		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(dp));
+}
+
+ProbePayload *PayloadFromJoin(ExecCtx &ctx, const ExecHashJoin &join) {
+	const dsa_pointer dp = LoadProbePayloadDp(join.secondary_channel());
+	return (ctx.dsa != nullptr && DsaPointerIsValid(dp))
+		? static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp))
+		: nullptr;
+}
+
+ProbePayload *PayloadFromOp(ExecCtx &ctx, const ExecOperator &op) {
+	const dsa_pointer dp = LoadSharedPayloadFromDescriptor(&op);
+	return (ctx.dsa != nullptr && DsaPointerIsValid(dp))
+		? static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp))
+		: nullptr;
+}
+
 ProbeChain *Chains(ExecCtx &ctx, ProbePayload *p) {
 	return static_cast<ProbeChain *>(dsa_get_address(ctx.dsa, p->chains_dp));
 }
+
 ProbePair *Pairs(ExecCtx &ctx, ProbePayload *p) {
 	return static_cast<ProbePair *>(dsa_get_address(ctx.dsa, p->pairs_dp));
 }
+
 uint32_t Partition(uint64_t hash, const HashJoinSharedPayload *p) {
 	return p->build_partition_count == 1 ? 0 :
 		static_cast<uint32_t>(hash >> p->partition_shift) & p->partition_mask;
+}
+
+bool HybridLive(ExecCtx &ctx, ProbePayload *p) {
+	return !PipelineCancelRequested(ctx) && pg_atomic_read_u32(&p->abandoned) == 0;
 }
 
 void ErrorRelease(int, Datum arg) {
@@ -220,7 +280,8 @@ void BuildSegments(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *buil
 		rows_needed |= outputs[i].side == HashJoinOutputSide::RIGHT && outputs[i].is_valid();
 	for (uint32_t slot = 0; slot < build->local_state_slot_count; ++slot) {
 		if (!DsaPointerIsValid(registry[slot].partition_state_dp)) continue;
-		auto *locals = static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+		auto *locals = static_cast<HashJoinLocalPartitionState *>(
+			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
 		const auto &part = locals[partition];
 		dsa_pointer descs[2] = {part.build_key_segment_desc_dp, part.build_row_segment_desc_dp};
 		for (uint32_t kind = 0; kind < 2; ++kind) {
@@ -239,7 +300,7 @@ void BuildSegments(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *buil
 	}
 }
 
-void CompletePair(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
+void CompletePair(ExecCtx &ctx, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	local.ReleaseReads();
 	/* The batch owns its table and Build leases until every worker finishes. */
 	auto *pairs = Pairs(ctx, global.payload);
@@ -248,7 +309,8 @@ void CompletePair(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &global
 	auto &pair = pairs[local.partition];
 	Assert(pair.active_chains > 0);
 	--pair.active_chains;
-	if (pair.next_slot == global.payload->slots && pair.active_chains == 0) pair.state = 2;
+	if (pair.next_slot == global.payload->slots && pair.active_chains == 0)
+		pair.state = 2;
 	SpinLockRelease(&global.payload->mutex);
 	local.partition = UINT32_MAX;
 	local.join_state.reset();
@@ -297,11 +359,13 @@ struct BatchPlan {
 };
 
 uint64_t BuildPartitionRows(ExecCtx &ctx, HashJoinSharedPayload *build, uint32_t part) {
-	auto *registry = static_cast<HashJoinLocalBuildRegistryEntry *>(dsa_get_address(ctx.dsa, build->local_build_registry_dp));
+	auto *registry = static_cast<HashJoinLocalBuildRegistryEntry *>(
+		dsa_get_address(ctx.dsa, build->local_build_registry_dp));
 	uint64_t rows = 0;
 	for (uint32_t slot = 0; slot < build->local_state_slot_count; ++slot) {
 		if (!DsaPointerIsValid(registry[slot].partition_state_dp)) continue;
-		auto *parts = static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
+		auto *parts = static_cast<HashJoinLocalPartitionState *>(
+			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
 		rows += parts[part].row_count;
 	}
 	return rows;
@@ -417,17 +481,24 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 	batch->key_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
 	batch->row_refs_dp = build->build_rows_use_keys ? batch->key_refs_dp
 		: YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
-	if (plan.segments) batch->segments_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
-	if (plan.map_count) batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+	if (plan.segments)
+		batch->segments_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
+	if (plan.map_count)
+		batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
 	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	for (uint32_t i = 0; i < plan.capacity; ++i) pg_atomic_init_u32(&heads[i], UINT32_MAX);
-	auto *segments = plan.segments ? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp)) : nullptr;
-	auto *map = plan.map_count ? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp)) : nullptr;
-	if (map) std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
-	uint32_t index = 0, partitions = 0;
+	for (uint32_t i = 0; i < plan.capacity; ++i)
+		pg_atomic_init_u32(&heads[i], UINT32_MAX);
+	auto *segments = plan.segments
+		? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
+		: nullptr;
+	auto *map = plan.map_count
+		? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp))
+		: nullptr;
+	if (map)
+		std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+	uint32_t index = 0;
 	for (uint32_t part = 0; part < build->build_partition_count; ++part) {
 		if (((mask >> part) & 1u) == 0) continue;
-		++partitions;
 		BuildSegments(ctx, join, build, part, false, [&](buffer::YaapSharedSegmentDesc *segment) {
 			if (index >= plan.segments || segment->segment_id >= plan.map_count || map[segment->segment_id] != UINT32_MAX)
 				elog(ERROR, "pg_yaap: invalid or duplicate batch segment");
@@ -436,8 +507,8 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 			map[segment->segment_id] = index++;
 		});
 	}
-	if (index != plan.segments) elog(ERROR, "pg_yaap: batch segment count changed");
-	(void) partitions;
+	if (index != plan.segments)
+		elog(ERROR, "pg_yaap: batch segment count changed");
 	return dp;
 }
 
@@ -459,9 +530,11 @@ void DestroyBatch(ExecCtx &ctx, dsa_pointer build_arena_dp, dsa_pointer dp) {
 				segments[i].payload_dp = InvalidDsaPointer;
 			}
 		}
-		if (batch->row_refs_dp == batch->key_refs_dp) batch->row_refs_dp = InvalidDsaPointer;
-		dsa_pointer *arrays[] = {&batch->matched_bitmap_dp, &batch->segments_dp, &batch->segment_map_dp, &batch->hash_table_dp,
-			&batch->hash_links_dp, &batch->hash_salts_dp, &batch->key_refs_dp, &batch->row_refs_dp};
+		if (batch->row_refs_dp == batch->key_refs_dp)
+			batch->row_refs_dp = InvalidDsaPointer;
+		dsa_pointer *arrays[] = {&batch->matched_bitmap_dp, &batch->segments_dp, &batch->segment_map_dp,
+			&batch->hash_table_dp, &batch->hash_links_dp, &batch->hash_salts_dp,
+			&batch->key_refs_dp, &batch->row_refs_dp};
 		for (auto *array : arrays) {
 			if (DsaPointerIsValid(*array)) dsa_free(ctx.dsa, *array);
 			*array = InvalidDsaPointer;
@@ -637,13 +710,21 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 	batch->key_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
 	batch->row_refs_dp = build->build_rows_use_keys ? batch->key_refs_dp
 		: YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
-	if (plan.segments) batch->segments_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
-	if (plan.map_count) batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+	if (plan.segments)
+		batch->segments_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
+	if (plan.map_count)
+		batch->segment_map_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
 	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
-	for (uint32_t i = 0; i < plan.capacity; ++i) pg_atomic_init_u32(&heads[i], UINT32_MAX);
-	auto *segments = plan.segments ? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp)) : nullptr;
-	auto *map = plan.map_count ? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp)) : nullptr;
-	if (map) std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
+	for (uint32_t i = 0; i < plan.capacity; ++i)
+		pg_atomic_init_u32(&heads[i], UINT32_MAX);
+	auto *segments = plan.segments
+		? static_cast<HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp))
+		: nullptr;
+	auto *map = plan.map_count
+		? static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp))
+		: nullptr;
+	if (map)
+		std::memset(map, 0xFF, static_cast<size_t>(plan.map_count) * sizeof(uint32_t));
 	uint32_t index = 0;
 	auto add_chain = [&](dsa_pointer first_dp) {
 		for (dsa_pointer sdp = first_dp; DsaPointerIsValid(sdp);) {
@@ -661,7 +742,8 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 	if (!build->build_rows_use_keys && DsaPointerIsValid(item.build_row_first_dp) &&
 		item.build_row_first_dp != item.build_key_first_dp)
 		add_chain(item.build_row_first_dp);
-	if (index != plan.segments) elog(ERROR, "pg_yaap: sub-partition batch segment count changed");
+	if (index != plan.segments)
+		elog(ERROR, "pg_yaap: sub-partition batch segment count changed");
 
 	/* Distribute the sub-partition's probe segments round-robin across p->slots
 	 * so all workers can probe the sub-partition in parallel. */
@@ -684,7 +766,7 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 	return dp;
 }
 
-void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoinProbe &op,
+void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
                                 HashJoinSharedPayload *build, ProbePayload *p,
                                 uint32_t root_part, uint32_t new_depth,
                                 bool from_top_level, const SubPartitionItem *parent_item) {
@@ -694,7 +776,6 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoinProbe &op,
 	if (p->sub_stack_size + kRepartitionFanout > kMaxSubPartitionStack)
 		elog(ERROR, "pg_yaap: hash join recursive repartition stack overflow");
 
-	ExecHashJoin &join = op.join();
 	const TupleDataLayout *build_key_layout = join.right_key_layout();
 	const TupleDataLayout *build_row_layout = join.right_payload_layout();
 	const auto *probe_layout = static_cast<const TupleDataLayout *>(
@@ -993,8 +1074,8 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoinProbe &op,
 		 root_part, new_depth, (unsigned long long) total_build_rows, pushed);
 }
 
-dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayload *p) {
-	auto *build = BuildPayload(ctx, op.join());
+dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) {
+	auto *build = BuildPayload(ctx, join);
 	auto hard_admission_budget = [&]() -> uint64_t {
 		auto *budget = Budget(ctx);
 		const uint64_t saved = p->budget;
@@ -1008,27 +1089,27 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayloa
 		if (p->sub_stack_size > 0) {
 			SubPartitionItem item = p->sub_stack[--p->sub_stack_size];
 			const uint64_t footprint = BatchFootprint(
-				DescribeSubPartitionBatch(ctx, op.join(), build, item));
+				DescribeSubPartitionBatch(ctx, join, build, item));
 			if (footprint > hard_admission_budget())
-				while (op.join().EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+				while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
 			if (footprint <= hard_admission_budget())
-				return CreateSubPartitionBatch(ctx, op.join(), build, p, item);
-			RepartitionAndPushSubItems(ctx, op, build, p,
+				return CreateSubPartitionBatch(ctx, join, build, p, item);
+			RepartitionAndPushSubItems(ctx, join, build, p,
 				item.root_part, item.depth + 1u, false, &item);
 			continue;
 		}
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		const uint64_t candidates = all & ~p->completed_mask;
 		if (candidates == 0) return InvalidDsaPointer;
-		uint64_t mask = ChooseBatch(ctx, op.join(), build, candidates, AdmissionBudget(ctx, p));
+		uint64_t mask = ChooseBatch(ctx, join, build, candidates, AdmissionBudget(ctx, p));
 		if (mask == 0) {
-			while (op.join().EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+			while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
 			const uint64_t hard_available = hard_admission_budget();
 			uint32_t first_candidate = UINT32_MAX;
 			for (uint32_t part = 0; part < p->partitions; ++part) {
 				if (((candidates >> part) & 1u) == 0) continue;
 				if (first_candidate == UINT32_MAX) first_candidate = part;
-				if (BatchFootprint(DescribeBatch(ctx, op.join(), build, UINT64_C(1) << part)) <= hard_available) {
+				if (BatchFootprint(DescribeBatch(ctx, join, build, UINT64_C(1) << part)) <= hard_available) {
 					mask = UINT64_C(1) << part;
 					break;
 				}
@@ -1037,20 +1118,20 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayloa
 				/* No remaining partition fits in memory: recursively repartition
 				 * the first oversized partition into kRepartitionFanout sub-partitions. */
 				p->completed_mask |= (UINT64_C(1) << first_candidate);
-				RepartitionAndPushSubItems(ctx, op, build, p, first_candidate, 1u, true, nullptr);
+				RepartitionAndPushSubItems(ctx, join, build, p, first_candidate, 1u, true, nullptr);
 				continue;
 			}
 		}
 		auto *pairs = Pairs(ctx, p);
 		for (uint32_t part = 0; part < p->partitions; ++part)
 			if ((mask >> part) & 1u) pairs[part].state = 0;
-		return CreateBatch(ctx, op.join(), build, mask);
+		return CreateBatch(ctx, join, build, mask);
 	}
 }
 
 enum class PairClaimResult { CLAIMED, EXHAUSTED };
 
-PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
+PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	auto *p = global.payload;
 	auto *pairs = Pairs(ctx, p);
 	if (!DsaPointerIsValid(p->current_batch_dp)) return PairClaimResult::EXHAUSTED;
@@ -1088,8 +1169,10 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal
 	local.prefetch_bytes = 0;
 	local.segment = InvalidDsaPointer;
 	local.row = 0;
-	local.join_state = op.join().GetOperatorState(ctx);
-	op.join().SetProbeBatch(*local.join_state, p->current_batch_dp);
+	if (!local.chunk)
+		local.chunk = std::make_unique<PipelineChunk>();
+	local.join_state = join.GetOperatorState(ctx);
+	join.SetProbeBatch(*local.join_state, p->current_batch_dp);
 	return PairClaimResult::CLAIMED;
 }
 
@@ -1118,7 +1201,7 @@ void PrefetchProbeWindow(ExecCtx &ctx, ProbeSourceLocal &local) {
 	}
 }
 
-bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
+bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	auto *p = global.payload;
 	auto *chains = Chains(ctx, p);
 	local.chunk->reset();
@@ -1132,7 +1215,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &glob
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, local.segment));
 		if (!local.probe_lease.IsValid()) {
 			PrefetchProbeWindow(ctx, local);
-			Acquire(ctx, op.join(), global.payload->arena_dp, segment, local.spill, &local.probe_lease);
+			Acquire(ctx, join, global.payload->arena_dp, segment, local.spill, &local.probe_lease);
 		}
 		auto *tdc = static_cast<const TupleDataCollection *>(local.probe_lease.data);
 		if (local.row == pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count))) {
@@ -1165,50 +1248,7 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoinProbe &op, ProbeSourceGlobal &glob
 	return local.chunk->count != 0;
 }
 
-
-/* Process-private state; only the POD ProbePayload is shared across workers. */
-struct HybridProbeState final : OperatorState {
-	ProbePayload *payload;
-	buffer::YaapBufferSharedState *buffer_budget;
-	std::unique_ptr<GlobalSinkState> sink_global;
-	std::unique_ptr<LocalSinkState> sink_local;
-	std::unique_ptr<OperatorState> stream_join;
-	std::unique_ptr<PipelineChunk> stream_chunk;
-	PipelineChunk *stream_input = nullptr;
-	uint64_t chunk_charged_bytes = 0;
-	bool have_stream_input = false;
-	bool eof_published = false;
-
-	HybridProbeState(ExecCtx &ctx, ProbePayload *p)
-		: payload(p), buffer_budget(Budget(ctx)) {
-		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
-		if (p->initial_mask != 0 && p->initial_mask != all) {
-			const uint64_t need = sizeof(PipelineChunk);
-			RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
-			chunk_charged_bytes = need;
-			stream_chunk = std::make_unique<PipelineChunk>();
-		}
-	}
-	~HybridProbeState() override {
-		buffer::YaapBufferReleaseExternalBytes(buffer_budget, chunk_charged_bytes);
-	}
-};
-
-struct HybridDrainLocalState final : LocalSourceState {
-	bool is_unmatched_scan = false;
-	dsa_pointer batch_dp = InvalidDsaPointer;
-	uint32_t cursor = 0;
-	uint32_t end = 0;
-	std::unique_ptr<OperatorState> join_state;
-	std::unique_ptr<GlobalSourceState> probe_global;
-	std::unique_ptr<LocalSourceState> probe_local;
-};
-
-bool HybridLive(ExecCtx &ctx, ProbePayload *p) {
-	return !PipelineCancelRequested(ctx) && pg_atomic_read_u32(&p->abandoned) == 0;
-}
-
-void PinBatchSegments(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayload *p,
+void PinBatchSegments(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p,
                       dsa_pointer build_arena_dp, dsa_pointer dp) {
 	if (!DsaPointerIsValid(dp) || !HybridLive(ctx, p)) return;
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
@@ -1222,7 +1262,7 @@ void PinBatchSegments(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayload *p,
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 			dsa_get_address(ctx.dsa, segments[idx].descriptor_dp));
 		buffer::YaapSharedSegmentReadLease lease;
-		Acquire(ctx, op.join(), build_arena_dp, segment, spill, &lease);
+		Acquire(ctx, join, build_arena_dp, segment, spill, &lease);
 		if (segment->generation != segments[idx].generation ||
 			!DsaPointerIsValid(segment->payload_dp) ||
 			pg_atomic_read_u32(&segment->readers) == 0) {
@@ -1235,110 +1275,18 @@ void PinBatchSegments(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayload *p,
 	}
 }
 
-void BuildBatchPartitions(ExecCtx &ctx, ExecHashJoinProbe &op, ProbePayload *p, dsa_pointer dp) {
+void BuildBatchPartitions(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p, dsa_pointer dp) {
 	if (!DsaPointerIsValid(dp) || !HybridLive(ctx, p)) return;
 	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
 	while (HybridLive(ctx, p)) {
 		const uint32_t part = pg_atomic_fetch_add_u32(&batch->next_partition, 1);
 		if (part >= p->partitions) break;
 		if (((batch->partition_mask >> part) & 1u) == 0) continue;
-		op.join().BuildBatchPartition(ctx, dp, part);
+		join.BuildBatchPartition(ctx, dp, part);
 	}
 }
 
-void CopyHybridInputRow(ExecCtx &ctx, ExecHashJoin &join, HybridProbeState &state,
-                        const TupleDataLayout *layout, const PipelineChunk &in,
-                        uint16_t row, PipelineChunk &out) {
-	const uint16_t dst = out.count;
-	for (uint16_t i = 0; i < layout->column_count; ++i) {
-		const auto &col = layout->columns[i];
-		const uint16_t slot = col.src_col_idx;
-		const bool row_is_null = in.is_null(slot, row);
-		out.set_row_null(slot, dst, row_is_null);
-		switch (col.kind) {
-			case TdcColumnKind::UINT8:   out.uint8_col(slot)[dst] = in.get_uint8(slot, row); break;
-			case TdcColumnKind::INT16:   out.int16_col(slot)[dst] = in.get_int16(slot, row); break;
-			case TdcColumnKind::INT32:   out.int32_col(slot)[dst] = in.get_int32(slot, row); break;
-			case TdcColumnKind::UINT32:  out.uint32_col(slot)[dst] = in.get_uint32(slot, row); break;
-			case TdcColumnKind::INT64:   out.int64_col(slot)[dst] = in.get_int64(slot, row); break;
-			case TdcColumnKind::INT128:  out.int128_col(slot)[dst] = in.get_int128(slot, row); break;
-			case TdcColumnKind::FLOAT32: out.float32_col(slot)[dst] = in.get_float32(slot, row); break;
-			case TdcColumnKind::FLOAT64: out.double_col(slot)[dst] = in.get_double(slot, row); break;
-			case TdcColumnKind::STRING_REF:
-				if (row_is_null) out.string_col(slot)[dst] = VecStringRef::MakeEmpty();
-				else {
-					const auto ref = in.get_string_ref(slot, row);
-					if (!ref.is_inline()) {
-						const uint64_t charge = static_cast<uint64_t>(ref.len);
-						(void) join;
-						RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
-						state.chunk_charged_bytes += charge;
-					}
-					out.string_col(slot)[dst] = out.store_column_string_bytes(slot, in.get_string_ptr(slot, row), ref.len);
-				}
-				break;
-		}
-	}
-	++out.count;
-}
-
-} // namespace
-
-int ExecHashJoinProbe::MaxThreads(ExecCtx &ctx) const { return join_->MaxThreads(ctx); }
-
-void ExecHashJoinProbe::InitializeSharedSinkState(ExecCtx &ctx) {
-	auto *build = BuildPayload(ctx, *join_);
-	if (build == nullptr || !build->finalized)
-		elog(ERROR, "pg_yaap: probe partition collection ran before build completion");
-	/* Do not interpret flat build stores as an empty local radix registry. */
-	if (!build->direct_segmented_build || build->build_partition_count <= 1)
-		elog(ERROR, "pg_yaap: partition probe requires a radix-segmented equality-key build");
-	if (Payload(ctx, *this) != nullptr)
-		return;
-
-	dsa_pointer dp = dsa_allocate0(ctx.dsa, sizeof(ProbePayload));
-	auto *p = static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp));
-	SpinLockInit(&p->mutex);
-	p->slots = ExecutionWorkerCount(ctx);
-	p->partitions = build->build_partition_count;
-	const uint64_t tail_page_budget = Budget(ctx)->hard_limit /
-		(static_cast<uint64_t>(p->slots) * p->partitions * 8u);
-	uint32_t page_bytes = p->partitions <= 8 ? (256u * 1024u) : (1024u * 1024u);
-	while (page_bytes > 16u * 1024u && page_bytes > tail_page_budget) page_bytes /= 2;
-	const uint32_t arena_id = pg_atomic_fetch_add_u32(&ctx.control->next_partition_probe_arena_id, 1);
-	if (arena_id < 3) elog(ERROR, "pg_yaap: probe arena identifier overflow");
-	p->arena_dp = buffer::YaapSharedSegmentArenaCreate(ctx.dsa, Budget(ctx), arena_id, page_bytes);
-	p->chains_dp = dsa_allocate0(ctx.dsa, sizeof(ProbeChain) * p->slots * p->partitions);
-	p->pairs_dp = dsa_allocate0(ctx.dsa, sizeof(ProbePair) * p->partitions);
-	const TupleDataLayout *input_layout = join_->left_payload_layout();
-	p->layout_dp = CloneTupleDataLayoutInDsa(input_layout, ctx.dsa);
-	auto *layout = static_cast<TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
-	if (layout->validity_width == 0) {
-		p->null_offset = layout->row_width;
-		layout->row_width += (static_cast<uint32_t>(layout->column_count) + 7u) & ~7u;
-	} else {
-		p->null_offset = 0;
-	}
-	p->budget = Budget(ctx)->soft_limit;
-	StoreSharedPayloadOnDescriptor(this, dp);
-}
-
-std::unique_ptr<GlobalSinkState> ExecHashJoinProbe::GetGlobalSinkState(ExecCtx &ctx) {
-	auto global = std::make_unique<ProbeSinkGlobal>();
-	global->build = BuildPayload(ctx, *join_);
-	if (global->build == nullptr || !global->build->finalized)
-		elog(ERROR, "pg_yaap: probe partition collection ran before build completion");
-	/* Do not interpret flat build stores as an empty local radix registry. */
-	if (!global->build->direct_segmented_build || global->build->build_partition_count <= 1)
-		elog(ERROR, "pg_yaap: partition probe requires a radix-segmented equality-key build");
-	global->payload = Payload(ctx, *this);
-	if (global->payload == nullptr) elog(ERROR, "pg_yaap: probe partition payload missing");
-	global->layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp));
-	global->keys = join_->left_key_layout();
-	return global;
-}
-
-static buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeSinkLocal &local) {
+buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeWriterLocal &local) {
 	if (ctx.control == nullptr)
 		return nullptr;
 	if (!local.spill_store) {
@@ -1348,26 +1296,13 @@ static buffer::YaapSpillStore *EnsureProbeLocalSpillStore(ExecCtx &ctx, ProbeSin
 	return local.spill_store.get();
 }
 
-std::unique_ptr<LocalSinkState> ExecHashJoinProbe::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &state) {
-	auto &global = static_cast<ProbeSinkGlobal &>(state);
-	auto local = std::make_unique<ProbeSinkLocal>();
-	local->writers = PgVector<buffer::YaapSegmentedTdc>(global.payload->partitions,
-		buffer::YaapSegmentedTdc{}, PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(ctx.mcxt));
-	local->last_used = PgVector<uint64_t>(global.payload->partitions, 0, PgMemoryContextAllocator<uint64_t>(ctx.mcxt));
-	local->slot = ExecutionTaskSlot(ctx);
-	return local;
-}
-
-SinkResultType ExecHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) {
-	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
-	auto &local = static_cast<ProbeSinkLocal &>(input.local_state);
+void AppendDeferredProbeRows(ExecCtx &ctx,
+                             const ProbeWriterGlobal &global,
+                             ProbeWriterLocal &local,
+                             PipelineChunk &in) {
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, global.payload->arena_dp);
 	const uint32_t tail_limit = std::max<uint32_t>(1, std::min<uint64_t>(global.payload->partitions,
 		Budget(ctx)->hard_limit / (static_cast<uint64_t>(global.payload->slots) * arena->segment_size * 8u)));
-	/* Allow one concurrent segment allocation per participant. The existing
-	 * per-worker quota bounds writable tails (at least one per worker); do not flush
-	 * those tails merely because other operators cross the 75% soft threshold.
-	 * The allocator still atomically enforces the hard limit. */
 	const uint64_t allocation_headroom = static_cast<uint64_t>(global.payload->slots) *
 		(arena->segment_size + sizeof(buffer::YaapSharedSegmentDesc));
 	const uint16_t item_count = local.selected ? local.selection_count : in.logical_count();
@@ -1463,12 +1398,11 @@ SinkResultType ExecHashJoinProbe::SinkChunk(ExecCtx &ctx, PipelineChunk &in, Ope
 			}
 		}
 	}
-	return SinkResultType::NEED_MORE_INPUT;
 }
 
-SinkCombineResultType ExecHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) {
-	auto &global = static_cast<ProbeSinkGlobal &>(input.global_state);
-	auto &local = static_cast<ProbeSinkLocal &>(*input.local_state);
+void PublishLocalDeferredProbeChains(ExecCtx &ctx,
+                                     const ProbeWriterGlobal &global,
+                                     ProbeWriterLocal &local) {
 	auto *chains = Chains(ctx, global.payload);
 	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
 		auto &writer = local.writers[part];
@@ -1478,454 +1412,94 @@ SinkCombineResultType ExecHashJoinProbe::Combine(ExecCtx &ctx, OperatorSinkCombi
 		Spill(ctx, writer.arena_dp, active_seg, *EnsureProbeLocalSpillStore(ctx, local));
 		auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
 		auto &chain = chains[local.slot * global.payload->partitions + part];
-		if (DsaPointerIsValid(chain.first)) {
+		if (DsaPointerIsValid(chain.first))
 			active_seg->chain_next_dp = chain.first;
-		}
 		chain.first = first_seg->self_dp;
 		chain.rows += writer.row_count;
 		writer = buffer::YaapSegmentedTdc{};
 	}
 	if (local.spill_store)
 		local.spill_store->Close();
-	return SinkCombineResultType::FINISHED;
 }
 
-SinkFinalizeType ExecHashJoinProbe::Finalize(ExecCtx &ctx, GlobalSinkState &state) {
-	auto &global = static_cast<ProbeSinkGlobal &>(state);
-	auto *pairs = Pairs(ctx, global.payload);
-	auto *chains = Chains(ctx, global.payload);
-	for (uint32_t part = 0; part < global.payload->partitions; ++part) {
-		if ((global.payload->initial_mask >> part) & 1u) continue;
-		for (uint32_t slot = 0; slot < global.payload->slots; ++slot)
-			pairs[part].rows += chains[slot * global.payload->partitions + part].rows;
-	}
-	global.payload->finalized = true;
-	return SinkFinalizeType::READY;
-}
+/* Process-private state; only the POD ProbePayload is shared across workers. */
+struct HybridProbeState final : OperatorState {
+	ProbePayload *payload;
+	buffer::YaapBufferSharedState *buffer_budget;
+	ProbeWriterGlobal writer_global;
+	ProbeWriterLocal writer_local;
+	std::unique_ptr<OperatorState> stream_join;
+	std::unique_ptr<PipelineChunk> stream_chunk;
+	PipelineChunk *stream_input = nullptr;
+	uint64_t chunk_charged_bytes = 0;
+	bool have_stream_input = false;
+	bool eof_published = false;
 
-std::unique_ptr<GlobalSourceState> ExecHashJoinProbe::GetGlobalSourceState(ExecCtx &ctx) {
-	auto global = std::make_unique<ProbeSourceGlobal>();
-	global->payload = Payload(ctx, *this);
-	global->build = BuildPayload(ctx, *join_);
-	if (global->payload == nullptr || !global->payload->finalized ||
-		(!global->payload->consumed && global->build == nullptr))
-		elog(ERROR, "pg_yaap: paired probe source ran before partition collection completed");
-	global->layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp));
-	return global;
-}
-
-std::unique_ptr<LocalSourceState> ExecHashJoinProbe::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) {
-	auto &global = static_cast<ProbeSourceGlobal &>(state);
-	auto local = std::make_unique<ProbeSourceLocal>(ctx, global.build->segment_arena_dp, global.payload->arena_dp);
-	return local;
-}
-
-SourceResultType ExecHashJoinProbe::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) {
-	auto &global = static_cast<ProbeSourceGlobal &>(input.global_state);
-	auto &local = static_cast<ProbeSourceLocal &>(input.local_state);
-	if (global.payload->consumed) return SourceResultType::FINISHED;
-	SourceResultType result = SourceResultType::FINISHED;
-	PG_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
-	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-			for (;;) {
-				CHECK_FOR_INTERRUPTS();
-				if (PipelineCancelRequested(ctx) || (global.payload->hybrid &&
-					pg_atomic_read_u32(&global.payload->abandoned))) break;
-				if (local.partition == UINT32_MAX) {
-					const auto claim = ClaimPair(ctx, *this, global, local);
-					if (claim == PairClaimResult::EXHAUSTED) break;
-
-					if (Pairs(ctx, global.payload)[local.partition].rows == 0) {
-						CompletePair(ctx, *this, global, local);
-						continue;
-					}
-				}
-				if (local.have_input) {
-					const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
-					if (r == OperatorResultType::HAVE_MORE_OUTPUT) { result = SourceResultType::HAVE_MORE_OUTPUT; break; }
-					local.have_input = false;
-				}
-				if (ReadProbeChunk(ctx, *this, global, local)) { local.have_input = true; continue; }
-				CompletePair(ctx, *this, global, local);
-			}
-		});
-	}
-	PG_END_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
-	return result;
-}
-
-void ExecHashJoinProbe::InitializeHybrid(ExecCtx &ctx, uint32_t participants) {
-	auto global_holder = GetGlobalSinkState(ctx);
-	auto &global = static_cast<ProbeSinkGlobal &>(*global_holder);
-	auto *p = global.payload;
-	if (p->hybrid) return;
-	if (participants == 0 || p->partitions > 64)
-		elog(ERROR, "pg_yaap: invalid hybrid hash join participant/partition count");
-	p->hybrid = true;
-	p->participants = participants;
-	p->stage_phase = HybridStagePhase::UNINITIALIZED;
-	pg_atomic_init_u32(&p->abandoned, 0);
-	/* Account for all hybrid operators sharing this query, including a
-	 * downstream operator whose resident directories are not built yet. */
-	const uint64_t reserved = pg_atomic_read_u64(&ctx.control->hybrid_resident_bytes);
-	const uint64_t available = AdmissionBudget(ctx, p);
-	const uint64_t limit = available > reserved ? available - reserved : 0;
-	const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
-	p->initial_mask = ChooseBatch(ctx, *join_, global.build, all, limit);
-	p->initial_bytes = p->initial_mask ? BatchFootprint(DescribeBatch(ctx, *join_, global.build, p->initial_mask)) : 0;
-	p->initial_batch_dp = CreateBatch(ctx, *join_, global.build, p->initial_mask);
-	p->current_batch_dp = InvalidDsaPointer;
-	auto *pairs = Pairs(ctx, p);
-	for (uint32_t part = 0; part < p->partitions; ++part) {
-		if ((p->initial_mask >> part) & 1u) pairs[part].state = 2;
-	}
-	pg_atomic_fetch_add_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
-}
-
-OperatorSubStagePlan ExecHashJoinProbe::NextPreStreamSubStage(ExecCtx &ctx, uint32_t max_workers) {
-	auto *p = Payload(ctx, *this);
-	if (p == nullptr || !p->hybrid)
-		return {RunSubKind::STREAM_SOURCE, 0};
-	if (!DsaPointerIsValid(p->initial_batch_dp)) {
-		p->stage_phase = HybridStagePhase::STREAMING;
-		return {RunSubKind::STREAM_SOURCE, 0};
-	}
-	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
-	if (p->stage_phase == HybridStagePhase::UNINITIALIZED) {
-		if (batch->segment_count > 0) {
-			pg_atomic_write_u32(&batch->next_pin, 0);
-			p->stage_phase = HybridStagePhase::PRE_PIN;
-			return {RunSubKind::OP_PREPARE, std::min(max_workers, batch->segment_count)};
-		}
-		p->stage_phase = HybridStagePhase::PRE_PIN;
-	}
-	if (p->stage_phase == HybridStagePhase::PRE_PIN) {
-		const uint32_t active_parts = static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
-		if (active_parts > 0) {
-			pg_atomic_write_u32(&batch->next_partition, 0);
-			p->stage_phase = HybridStagePhase::PRE_BUILD;
-			return {RunSubKind::OP_PREPARE, std::min(max_workers, active_parts)};
-		}
-		p->stage_phase = HybridStagePhase::PRE_BUILD;
-	}
-	p->stage_phase = HybridStagePhase::STREAMING;
-	return {RunSubKind::STREAM_SOURCE, 0};
-}
-
-OperatorSubStagePlan ExecHashJoinProbe::NextPostStreamSubStage(ExecCtx &ctx,
-                                                                   uint32_t max_prep_workers,
-                                                                   uint32_t max_emit_workers) {
-	auto *p = Payload(ctx, *this);
-	auto *build = BuildPayload(ctx, *join_);
-	if (p == nullptr || !p->hybrid || build == nullptr ||
-		p->stage_phase == HybridStagePhase::COMPLETE || !HybridLive(ctx, p))
-		return {RunSubKind::STREAM_SOURCE, 0};
-
-	if (p->stage_phase == HybridStagePhase::STREAMING) {
-		if (HashJoinScansBuildResults(join_->join_mode()) && DsaPointerIsValid(p->initial_batch_dp)) {
-			auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
-			if (batch->row_count > 0) {
-				pg_atomic_write_u32(&batch->unmatched_cursor, 0);
-				p->stage_phase = HybridStagePhase::DRAIN_INITIAL_UNMATCHED;
-				const uint32_t chunks = (batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) /
-					PIPELINE_DEFAULT_CHUNK_SIZE;
-				return {RunSubKind::OP_DRAIN, std::min(max_emit_workers, std::max(1u, chunks))};
-			}
-		}
-		p->stage_phase = HybridStagePhase::DRAIN_INITIAL_UNMATCHED;
-	}
-
-	if (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED) {
-		DestroyBatch(ctx, build->segment_arena_dp, p->initial_batch_dp);
-		p->initial_batch_dp = InvalidDsaPointer;
-		for (uint32_t part = 0; part < p->partitions; ++part)
-			if ((p->initial_mask >> part) & 1u) join_->ReleaseBuildPartitionAfterProbe(ctx, part);
-		p->completed_mask |= p->initial_mask;
-		if (p->initial_bytes != 0) {
-			pg_atomic_fetch_sub_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
-			p->initial_bytes = 0;
-		}
-		auto sink_global = GetGlobalSinkState(ctx);
-		Finalize(ctx, *sink_global);
-		auto *pairs = Pairs(ctx, p);
-		const bool right_outer = HashJoinNeedsUnmatchedBuildRows(join_->join_mode());
-		for (uint32_t part = 0; part < p->partitions; ++part) {
-			if (!right_outer && ((p->completed_mask >> part) & 1u) == 0 &&
-				pairs[part].rows == 0) {
-				join_->ReleaseBuildPartitionAfterProbe(ctx, part);
-				p->completed_mask |= UINT64_C(1) << part;
-			}
-		}
-		p->current_batch_dp = CreateDeferredBatch(ctx, *this, p);
-		if (!DsaPointerIsValid(p->current_batch_dp)) {
-			p->stage_phase = HybridStagePhase::COMPLETE;
-			return {RunSubKind::STREAM_SOURCE, 0};
-		}
-		p->stage_phase = HybridStagePhase::BATCH_CREATED;
-	}
-
-	for (;;) {
-		if (!DsaPointerIsValid(p->current_batch_dp)) {
-			p->stage_phase = HybridStagePhase::COMPLETE;
-			return {RunSubKind::STREAM_SOURCE, 0};
-		}
-		auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
-
-		if (p->stage_phase == HybridStagePhase::BATCH_CREATED) {
-			if (batch->segment_count > 0) {
-				pg_atomic_write_u32(&batch->next_pin, 0);
-				p->stage_phase = HybridStagePhase::BATCH_PIN;
-				return {RunSubKind::OP_PREPARE, std::min(max_prep_workers, batch->segment_count)};
-			}
-			p->stage_phase = HybridStagePhase::BATCH_PIN;
-		}
-
-		if (p->stage_phase == HybridStagePhase::BATCH_PIN) {
-			const uint32_t active_parts = static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
-			if (active_parts > 0) {
-				pg_atomic_write_u32(&batch->next_partition, 0);
-				p->stage_phase = HybridStagePhase::BATCH_BUILD;
-				return {RunSubKind::OP_PREPARE, std::min(max_prep_workers, active_parts)};
-			}
-			p->stage_phase = HybridStagePhase::BATCH_BUILD;
-		}
-
-		if (p->stage_phase == HybridStagePhase::BATCH_BUILD) {
-			auto *pairs = Pairs(ctx, p);
-			auto *chains = Chains(ctx, p);
-			uint64_t total_probe_rows = 0;
-			uint32_t active_chains = 0;
-			for (uint32_t part = 0; part < p->partitions; ++part) {
-				if (((batch->partition_mask >> part) & 1u) == 0) continue;
-				total_probe_rows += pairs[part].rows;
-				if (pairs[part].rows > 0) {
-					for (uint32_t s = 0; s < p->slots; ++s)
-						if (DsaPointerIsValid(chains[s * p->partitions + part].first))
-							++active_chains;
-				}
-			}
-			if (total_probe_rows > 0 && active_chains > 0) {
-				p->stage_phase = HybridStagePhase::BATCH_PROBE;
-				return {RunSubKind::OP_DRAIN, std::min(max_emit_workers, active_chains)};
-			}
-			for (uint32_t part = 0; part < p->partitions; ++part)
-				if ((batch->partition_mask >> part) & 1u) pairs[part].state = 2;
-			p->stage_phase = HybridStagePhase::BATCH_PROBE;
-		}
-
-		if (p->stage_phase == HybridStagePhase::BATCH_PROBE) {
-			if (HashJoinScansBuildResults(join_->join_mode()) && batch->row_count > 0) {
-				pg_atomic_write_u32(&batch->unmatched_cursor, 0);
-				p->stage_phase = HybridStagePhase::BATCH_UNMATCHED;
-				const uint32_t chunks = (batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) /
-					PIPELINE_DEFAULT_CHUNK_SIZE;
-				return {RunSubKind::OP_DRAIN, std::min(max_emit_workers, std::max(1u, chunks))};
-			}
-			p->stage_phase = HybridStagePhase::BATCH_UNMATCHED;
-		}
-
-		if (p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
-			const uint64_t mask = batch->partition_mask;
-			const bool is_sub = (batch->is_subpartition != 0);
-			const dsa_pointer sub_key_first = batch->sub_build_key_first_dp;
-			const dsa_pointer sub_row_first = batch->sub_build_row_first_dp;
-			DestroyBatch(ctx, build->segment_arena_dp, p->current_batch_dp);
-			p->current_batch_dp = InvalidDsaPointer;
-			if (is_sub) {
-				RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
-			} else {
-				for (uint32_t part = 0; part < p->partitions; ++part)
-					if ((mask >> part) & 1u) join_->ReleaseBuildPartitionAfterProbe(ctx, part);
-				p->completed_mask |= mask;
-			}
-			p->current_batch_dp = CreateDeferredBatch(ctx, *this, p);
-			if (!DsaPointerIsValid(p->current_batch_dp)) {
-				p->stage_phase = HybridStagePhase::COMPLETE;
-				return {RunSubKind::STREAM_SOURCE, 0};
-			}
-			p->stage_phase = HybridStagePhase::BATCH_CREATED;
-		}
-	}
-}
-
-void ExecHashJoinProbe::ExecutePrepareTask(ExecCtx &ctx, uint32_t task_index) {
-	(void) task_index;
-	auto *p = Payload(ctx, *this);
-	auto *build = BuildPayload(ctx, *join_);
-	if (p == nullptr || build == nullptr || !HybridLive(ctx, p))
-		return;
-	const dsa_pointer batch_dp =
-		(p->stage_phase == HybridStagePhase::PRE_PIN || p->stage_phase == HybridStagePhase::PRE_BUILD)
-			? p->initial_batch_dp : p->current_batch_dp;
-	if (p->stage_phase == HybridStagePhase::PRE_PIN || p->stage_phase == HybridStagePhase::BATCH_PIN)
-		PinBatchSegments(ctx, *this, p, build->segment_arena_dp, batch_dp);
-	else if (p->stage_phase == HybridStagePhase::PRE_BUILD || p->stage_phase == HybridStagePhase::BATCH_BUILD)
-		BuildBatchPartitions(ctx, *this, p, batch_dp);
-}
-
-std::unique_ptr<LocalSourceState> ExecHashJoinProbe::GetDrainState(ExecCtx &ctx) {
-	auto *p = Payload(ctx, *this);
-	auto state = std::make_unique<HybridDrainLocalState>();
-	if (p == nullptr || !HybridLive(ctx, p))
-		return state;
-	if (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED ||
-		p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
-		state->is_unmatched_scan = true;
-		state->batch_dp = (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED)
-			? p->initial_batch_dp : p->current_batch_dp;
-		state->join_state = join_->GetOperatorState(ctx);
-		return state;
-	}
-	if (p->stage_phase == HybridStagePhase::BATCH_PROBE) {
-		state->is_unmatched_scan = false;
-		state->probe_global = GetGlobalSourceState(ctx);
-		state->probe_local = GetLocalSourceState(ctx, *state->probe_global);
-	}
-	return state;
-}
-
-SourceResultType ExecHashJoinProbe::DrainOutput(ExecCtx &ctx, PipelineChunk &out, LocalSourceState &lstate) {
-	auto &state = static_cast<HybridDrainLocalState &>(lstate);
-	auto *p = Payload(ctx, *this);
-	if (p == nullptr || !HybridLive(ctx, p))
-		return SourceResultType::FINISHED;
-	if (state.is_unmatched_scan) {
-		if (!DsaPointerIsValid(state.batch_dp) || state.join_state == nullptr ||
-			!HybridLive(ctx, p))
-			return SourceResultType::FINISHED;
-		auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, state.batch_dp));
-		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE) {
-			if (state.cursor >= state.end) {
-				if (!HybridLive(ctx, p))
-					break;
-				const uint32_t start = pg_atomic_fetch_add_u32(
-					&batch->unmatched_cursor, PIPELINE_DEFAULT_CHUNK_SIZE);
-				if (start >= batch->row_count)
-					break;
-				state.cursor = start;
-				state.end = std::min(batch->row_count, start + PIPELINE_DEFAULT_CHUNK_SIZE);
-			}
-			join_->DrainBuildResultRows(ctx, state.batch_dp, state.cursor, state.end,
-				*state.join_state, out);
-		}
-		return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
-	}
-	if (state.probe_global == nullptr || state.probe_local == nullptr)
-		return SourceResultType::FINISHED;
-	OperatorSourceInput src_in{*state.probe_global, *state.probe_local};
-	return GetData(ctx, out, src_in);
-}
-
-void ExecHashJoinProbe::AbandonPostStreamDrain(ExecCtx &ctx) {
-	auto *p = Payload(ctx, *this);
-	if (p == nullptr) return;
-	pg_atomic_write_u32(&p->abandoned, 1);
-	p->stage_phase = HybridStagePhase::COMPLETE;
-}
-
-std::unique_ptr<OperatorState> ExecHashJoinProbe::GetOperatorState(ExecCtx &ctx) {
-	auto *p = Payload(ctx, *this);
-	auto *build = BuildPayload(ctx, *join_);
-	if (p == nullptr || !p->hybrid || build == nullptr)
-		elog(ERROR, "pg_yaap: hybrid hash join was not initialized by the scheduler");
-	auto state = std::make_unique<HybridProbeState>(ctx, p);
-	state->sink_global = GetGlobalSinkState(ctx);
-	state->sink_local = GetLocalSinkState(ctx, *state->sink_global);
-	state->stream_join = join_->GetOperatorState(ctx);
-	if (DsaPointerIsValid(p->initial_batch_dp))
-		join_->SetProbeBatch(*state->stream_join, p->initial_batch_dp);
-	return state;
-}
-
-OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
-                                                PipelineChunk &out, OperatorState &op_state) {
-	auto &state = static_cast<HybridProbeState &>(op_state);
-	auto *p = state.payload;
-	if (!HybridLive(ctx, p)) return OperatorResultType::FINISHED;
-	OperatorResultType result = OperatorResultType::NEED_MORE_INPUT;
-	if (!state.have_stream_input) {
-		const uint16_t in_logical = in.logical_count();
-		if (in_logical == 0) {
-			out.reset();
-			return OperatorResultType::NEED_MORE_INPUT;
-		}
-		auto &global = static_cast<ProbeSinkGlobal &>(*state.sink_global);
-		auto &local = static_cast<ProbeSinkLocal &>(*state.sink_local);
+	HybridProbeState(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, ProbePayload *p)
+		: payload(p)
+		, buffer_budget(Budget(ctx))
+		, writer_local(ctx, p->partitions) {
+		writer_global.payload = p;
+		writer_global.build = build;
+		writer_global.layout = static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
+		writer_global.keys = join.left_key_layout();
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
-		uint16_t direct_rows = 0;
-		local.selection_count = 0;
-		if (p->initial_mask == all) {
-			/* All partitions fit: probe the original input (preserving any
-			 * lazy SelectionVector, Dictionary, or Constant vectors). */
-			state.stream_input = &in;
-			direct_rows = in_logical;
-		} else {
-			if (in.has_any_dictionary()) in.materialize_dictionaries();
-			if (in.has_any_constant()) in.materialize_constants();
-			if (p->initial_mask == 0) {
-				state.stream_input = nullptr;
-				for (uint16_t lrow = 0; lrow < in_logical; ++lrow)
-					local.selection[local.selection_count++] = in.physical_row(lrow);
-			} else {
-				state.stream_chunk->reset();
-				uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
-				HashGroupBatchLogical(global.keys, in, batch_hashes);
-				for (uint16_t lrow = 0; lrow < in_logical; ++lrow) {
-					const uint16_t prow = in.physical_row(lrow);
-					if ((lrow & 1023u) == 0) CHECK_FOR_INTERRUPTS();
-					const uint32_t part = Partition(batch_hashes[lrow], global.build);
-					if ((p->initial_mask >> part) & 1u)
-						CopyHybridInputRow(ctx, *join_, state, global.layout, in, prow, *state.stream_chunk);
-					else local.selection[local.selection_count++] = prow;
+		if (p->initial_mask != 0 && p->initial_mask != all) {
+			const uint64_t need = sizeof(PipelineChunk);
+			RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
+			chunk_charged_bytes = need;
+			stream_chunk = std::make_unique<PipelineChunk>();
+		}
+	}
+	~HybridProbeState() override {
+		buffer::YaapBufferReleaseExternalBytes(buffer_budget, chunk_charged_bytes);
+	}
+};
+
+void CopyHybridInputRow(ExecCtx &ctx, ExecHashJoin &join, HybridProbeState &state,
+                        const TupleDataLayout *layout, const PipelineChunk &in,
+                        uint16_t row, PipelineChunk &out) {
+	const uint16_t dst = out.count;
+	for (uint16_t i = 0; i < layout->column_count; ++i) {
+		const auto &col = layout->columns[i];
+		const uint16_t slot = col.src_col_idx;
+		const bool row_is_null = in.is_null(slot, row);
+		out.set_row_null(slot, dst, row_is_null);
+		switch (col.kind) {
+			case TdcColumnKind::UINT8:   out.uint8_col(slot)[dst] = in.get_uint8(slot, row); break;
+			case TdcColumnKind::INT16:   out.int16_col(slot)[dst] = in.get_int16(slot, row); break;
+			case TdcColumnKind::INT32:   out.int32_col(slot)[dst] = in.get_int32(slot, row); break;
+			case TdcColumnKind::UINT32:  out.uint32_col(slot)[dst] = in.get_uint32(slot, row); break;
+			case TdcColumnKind::INT64:   out.int64_col(slot)[dst] = in.get_int64(slot, row); break;
+			case TdcColumnKind::INT128:  out.int128_col(slot)[dst] = in.get_int128(slot, row); break;
+			case TdcColumnKind::FLOAT32: out.float32_col(slot)[dst] = in.get_float32(slot, row); break;
+			case TdcColumnKind::FLOAT64: out.double_col(slot)[dst] = in.get_double(slot, row); break;
+			case TdcColumnKind::STRING_REF:
+				if (row_is_null) out.string_col(slot)[dst] = VecStringRef::MakeEmpty();
+				else {
+					const auto ref = in.get_string_ref(slot, row);
+					if (!ref.is_inline()) {
+						const uint64_t charge = static_cast<uint64_t>(ref.len);
+						(void) join;
+						RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
+						state.chunk_charged_bytes += charge;
+					}
+					out.string_col(slot)[dst] = out.store_column_string_bytes(slot, in.get_string_ptr(slot, row), ref.len);
 				}
-				state.stream_input = state.stream_chunk.get();
-				direct_rows = state.stream_chunk->count;
-			}
+				break;
 		}
-		if (local.selection_count != 0) {
-			local.selected = true;
-			OperatorSinkInput sink{*state.sink_global, *state.sink_local};
-			SinkChunk(ctx, in, sink);
-			local.selected = false;
-		}
-		state.have_stream_input = direct_rows != 0;
 	}
-	if (state.have_stream_input) {
-		result = join_->Execute(ctx, *state.stream_input, out, *state.stream_join);
-		if (result == OperatorResultType::NEED_MORE_INPUT) state.have_stream_input = false;
-	}
-	return result;
+	++out.count;
 }
 
-OperatorResultType ExecHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChunk &out,
-                                                     OperatorState &op_state) {
-	(void) out;
-	auto &state = static_cast<HybridProbeState &>(op_state);
-	auto *p = state.payload;
-	if (!HybridLive(ctx, p)) return OperatorResultType::FINISHED;
-	if (!state.eof_published) {
-		if (state.have_stream_input)
-			elog(ERROR, "pg_yaap: hybrid EOF reached with resumable output pending");
-		OperatorSinkCombineInput combine{state.sink_local.get(), *state.sink_global, UINT32_MAX};
-		Combine(ctx, combine);
-		state.stream_join.reset();
-		state.stream_chunk.reset();
-		state.stream_input = nullptr;
-		buffer::YaapBufferReleaseExternalBytes(state.buffer_budget, state.chunk_charged_bytes);
-		state.chunk_charged_bytes = 0;
-		state.eof_published = true;
-	}
-	return OperatorResultType::NEED_MORE_INPUT;
-}
-
-void ExecHashJoinProbe::ReleaseAfterConsumerRun(ExecCtx &ctx) {
-	auto *p = Payload(ctx, *this);
-	if (p == nullptr || p->consumed) return;
+void ConsumeProbePayloadImpl(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) {
+	if (p == nullptr || p->consumed)
+		return;
 	if (p->hybrid && pg_atomic_read_u32(&p->abandoned) == 0 &&
-		(p->stage_phase != HybridStagePhase::COMPLETE || p->active_pairs != 0 || p->initial_bytes != 0))
+		(p->stage_phase != HybridStagePhase::COMPLETE || p->active_pairs != 0))
 		elog(ERROR, "pg_yaap: hybrid hash join cleanup before complete drain");
-	auto *b = BuildPayload(ctx, *join_);
+
+	auto *b = BuildPayload(ctx, join);
 	const dsa_pointer build_arena_dp = b != nullptr ? b->segment_arena_dp : InvalidDsaPointer;
 	if (DsaPointerIsValid(p->initial_batch_dp)) {
 		if (p->current_batch_dp == p->initial_batch_dp)
@@ -1954,40 +1528,246 @@ void ExecHashJoinProbe::ReleaseAfterConsumerRun(ExecCtx &ctx) {
 				RetireSegmentChain(ctx, p->arena_dp, item.probe_first_dp);
 		}
 	}
-	/* RUN task completion releases every source lease first. On an early
-	 * downstream stop, retire the remaining probe chains as well. */
-	auto *chains = Chains(ctx, p);
-	for (uint32_t i = 0; i < p->slots * p->partitions; ++i) {
-		for (dsa_pointer dp = chains[i].first; DsaPointerIsValid(dp);) {
-			auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-			const dsa_pointer next = segment->chain_next_dp;
-			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
-			Retire(ctx, p->arena_dp, handle);
-			dp = next;
+	if (DsaPointerIsValid(p->chains_dp) && DsaPointerIsValid(p->arena_dp)) {
+		auto *chains = Chains(ctx, p);
+		for (uint32_t i = 0; i < p->slots * p->partitions; ++i) {
+			for (dsa_pointer dp = chains[i].first; DsaPointerIsValid(dp);) {
+				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
+				const dsa_pointer next = segment->chain_next_dp;
+				const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
+				Retire(ctx, p->arena_dp, handle);
+				dp = next;
+			}
+			chains[i].first = InvalidDsaPointer;
 		}
-		chains[i].first = InvalidDsaPointer;
 	}
 	if (p->initial_bytes != 0) {
 		pg_atomic_fetch_sub_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
 		p->initial_bytes = 0;
 	}
 	p->consumed = true;
-	buffer::YaapSharedSegmentArenaDestroy(ctx.dsa, Budget(ctx), p->arena_dp);
-	p->arena_dp = InvalidDsaPointer;
-	join_->ReleaseBuildPayloadAfterConsumerRun(ctx);
-	/* Keep the small descriptor/layout metadata until query DSA teardown:
-	 * FINALIZE can reconstruct this source's GlobalState after RUN. */
+	if (DsaPointerIsValid(p->arena_dp)) {
+		buffer::YaapSharedSegmentArenaDestroy(ctx.dsa, Budget(ctx), p->arena_dp);
+		p->arena_dp = InvalidDsaPointer;
+	}
 }
 
-void ExecHashJoinProbe::ReleaseAtQueryEnd(ExecCtx &ctx) {
-	if (ctx.dsa == nullptr) return;
-	auto *p = Payload(ctx, *this);
+void ExecuteBuildPrepInitInWorker(ExecCtx &ctx, ExecHashJoin &join) {
+	if (PayloadFromJoin(ctx, join) != nullptr)
+		return;
+	auto *build = BuildPayload(ctx, join);
+	if (build == nullptr || !build->finalized)
+		elog(ERROR, "pg_yaap: hybrid build prep ran before build finalize completed");
+	if (!build->direct_segmented_build || build->build_partition_count <= 1)
+		elog(ERROR, "pg_yaap: hybrid hash join requires a radix-segmented equality-key build");
+
+	const dsa_pointer dp = dsa_allocate0(ctx.dsa, sizeof(ProbePayload));
+	auto *p = static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp));
+	SpinLockInit(&p->mutex);
+	p->slots = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+	p->partitions = build->build_partition_count;
+	if (p->partitions > 64)
+		elog(ERROR, "pg_yaap: invalid hybrid hash join partition count %u", p->partitions);
+
+	const uint64_t tail_page_budget = Budget(ctx)->hard_limit /
+		(static_cast<uint64_t>(p->slots) * p->partitions * 8u);
+	uint32_t page_bytes = p->partitions <= 8 ? (256u * 1024u) : (1024u * 1024u);
+	while (page_bytes > 16u * 1024u && page_bytes > tail_page_budget)
+		page_bytes /= 2;
+	const uint32_t arena_id = pg_atomic_fetch_add_u32(&ctx.control->next_partition_probe_arena_id, 1);
+	if (arena_id < 3)
+		elog(ERROR, "pg_yaap: probe arena identifier overflow");
+	p->arena_dp = buffer::YaapSharedSegmentArenaCreate(ctx.dsa, Budget(ctx), arena_id, page_bytes);
+	p->chains_dp = dsa_allocate0(ctx.dsa, sizeof(ProbeChain) * p->slots * p->partitions);
+	p->pairs_dp = dsa_allocate0(ctx.dsa, sizeof(ProbePair) * p->partitions);
+	const TupleDataLayout *input_layout = join.left_payload_layout();
+	p->layout_dp = CloneTupleDataLayoutInDsa(input_layout, ctx.dsa);
+	auto *layout = static_cast<TupleDataLayout *>(dsa_get_address(ctx.dsa, p->layout_dp));
+	if (layout->validity_width == 0) {
+		p->null_offset = layout->row_width;
+		layout->row_width += (static_cast<uint32_t>(layout->column_count) + 7u) & ~7u;
+	} else {
+		p->null_offset = 0;
+	}
+	p->budget = Budget(ctx)->soft_limit;
+	p->hybrid = true;
+	p->participants = p->slots;
+	pg_atomic_init_u32(&p->abandoned, 0);
+
+	/* Account for all hybrid operators sharing this query, including any
+	 * upstream/downstream resident directories not yet retired. */
+	const uint64_t reserved = pg_atomic_read_u64(&ctx.control->hybrid_resident_bytes);
+	const uint64_t available = AdmissionBudget(ctx, p);
+	const uint64_t limit = available > reserved ? available - reserved : 0;
+	const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
+	p->initial_mask = ChooseBatch(ctx, join, build, all, limit);
+	p->initial_bytes = p->initial_mask
+		? BatchFootprint(DescribeBatch(ctx, join, build, p->initial_mask))
+		: 0;
+	p->initial_batch_dp = CreateBatch(ctx, join, build, p->initial_mask);
+	p->current_batch_dp = InvalidDsaPointer;
+	auto *pairs = Pairs(ctx, p);
+	for (uint32_t part = 0; part < p->partitions; ++part) {
+		if ((p->initial_mask >> part) & 1u)
+			pairs[part].state = 2;
+	}
+	if (p->initial_bytes != 0)
+		pg_atomic_fetch_add_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
+	p->stage_phase = DsaPointerIsValid(p->initial_batch_dp)
+		? HybridStagePhase::BUILD_PREP_ALLOCATED
+		: HybridStagePhase::STREAMING;
+
+	StoreProbePayloadDp(join.secondary_channel(), dp);
+}
+
+void PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) {
+	auto *build = BuildPayload(ctx, join);
+	if (p == nullptr || build == nullptr || !HybridLive(ctx, p))
+		return;
+
+	if (DsaPointerIsValid(p->initial_batch_dp)) {
+		DestroyBatch(ctx, build->segment_arena_dp, p->initial_batch_dp);
+		p->initial_batch_dp = InvalidDsaPointer;
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if ((p->initial_mask >> part) & 1u)
+				join.ReleaseBuildPartitionAfterProbe(ctx, part);
+		}
+		p->completed_mask |= p->initial_mask;
+		if (p->initial_bytes != 0) {
+			pg_atomic_fetch_sub_u64(&ctx.control->hybrid_resident_bytes, p->initial_bytes);
+			p->initial_bytes = 0;
+		}
+	} else if ((p->completed_mask & p->initial_mask) != p->initial_mask) {
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if ((p->initial_mask >> part) & 1u)
+				join.ReleaseBuildPartitionAfterProbe(ctx, part);
+		}
+		p->completed_mask |= p->initial_mask;
+	}
+
+	if (DsaPointerIsValid(p->current_batch_dp)) {
+		auto *prev_batch = static_cast<HashJoinBatch *>(
+			dsa_get_address(ctx.dsa, p->current_batch_dp));
+		const uint64_t mask = prev_batch->partition_mask;
+		const bool is_sub = (prev_batch->is_subpartition != 0);
+		const dsa_pointer sub_key_first = prev_batch->sub_build_key_first_dp;
+		const dsa_pointer sub_row_first = prev_batch->sub_build_row_first_dp;
+		DestroyBatch(ctx, build->segment_arena_dp, p->current_batch_dp);
+		p->current_batch_dp = InvalidDsaPointer;
+		if (is_sub) {
+			RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
+		} else {
+			for (uint32_t part = 0; part < p->partitions; ++part) {
+				if ((mask >> part) & 1u)
+					join.ReleaseBuildPartitionAfterProbe(ctx, part);
+			}
+			p->completed_mask |= mask;
+		}
+	}
+
+	const bool right_outer = HashJoinNeedsUnmatchedBuildRows(join.join_mode());
+	if (!right_outer) {
+		auto *pairs = Pairs(ctx, p);
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if (((p->completed_mask >> part) & 1u) == 0 && pairs[part].rows == 0) {
+				join.ReleaseBuildPartitionAfterProbe(ctx, part);
+				p->completed_mask |= (UINT64_C(1) << part);
+			}
+		}
+	}
+
+	p->current_batch_dp = CreateDeferredBatch(ctx, join, p);
+	p->stage_phase = DsaPointerIsValid(p->current_batch_dp)
+		? HybridStagePhase::BATCH_CREATED
+		: HybridStagePhase::COMPLETE;
+}
+
+} // namespace
+
+/* ----------------------------------------------------------------
+ * Role 1: Build Prep helpers (O(1) scheduler planning + worker-task execution)
+ * ---------------------------------------------------------------- */
+
+OperatorWorkBatchPlan
+PlanHashJoinBuildPrepWork(ExecCtx &ctx, ExecHashJoin &join, uint32_t max_workers) {
+	if (!join.has_partition_probe() || join.secondary_channel() == nullptr)
+		return {};
+	max_workers = std::max<uint32_t>(1u, max_workers);
+
+	ProbePayload *p = PayloadFromJoin(ctx, join);
+	if (p == nullptr)
+		return {1u, 1u, kHjWorkBuildPrepInit, false};
+	if (!HybridLive(ctx, p)) {
+		p->stage_phase = HybridStagePhase::STREAMING;
+		return {};
+	}
+	if (!DsaPointerIsValid(p->initial_batch_dp)) {
+		p->stage_phase = HybridStagePhase::STREAMING;
+		return {};
+	}
+
+	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
+	if (p->stage_phase == HybridStagePhase::BUILD_PREP_ALLOCATED) {
+		if (batch->segment_count > 0) {
+			pg_atomic_write_u32(&batch->next_pin, 0);
+			p->stage_phase = HybridStagePhase::PRE_PIN;
+			const uint32_t n = std::min(max_workers, batch->segment_count);
+			return {n, n, kHjWorkPinInitial, false};
+		}
+		p->stage_phase = HybridStagePhase::PRE_PIN;
+	}
+	if (p->stage_phase == HybridStagePhase::PRE_PIN) {
+		const uint32_t active_parts =
+			static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
+		if (active_parts > 0) {
+			pg_atomic_write_u32(&batch->next_partition, 0);
+			p->stage_phase = HybridStagePhase::PRE_BUILD;
+			const uint32_t n = std::min(max_workers, active_parts);
+			return {n, n, kHjWorkBuildInitial, false};
+		}
+		p->stage_phase = HybridStagePhase::PRE_BUILD;
+	}
+	p->stage_phase = HybridStagePhase::STREAMING;
+	return {};
+}
+
+void
+ExecuteHashJoinBuildPrepWorkTask(ExecCtx &ctx,
+                                 ExecHashJoin &join,
+                                 uint8_t op_work_kind,
+                                 uint16_t generation,
+                                 uint32_t task_index,
+                                 uint32_t partition_id) {
+	(void) generation;
+	(void) task_index;
+	(void) partition_id;
+	if (op_work_kind == kHjWorkBuildPrepInit) {
+		ExecuteBuildPrepInitInWorker(ctx, join);
+		return;
+	}
+	ProbePayload *p = PayloadFromJoin(ctx, join);
+	auto *build = BuildPayload(ctx, join);
+	if (p == nullptr || build == nullptr || !HybridLive(ctx, p))
+		return;
+	if (op_work_kind == kHjWorkPinInitial)
+		PinBatchSegments(ctx, join, p, build->segment_arena_dp, p->initial_batch_dp);
+	else if (op_work_kind == kHjWorkBuildInitial)
+		BuildBatchPartitions(ctx, join, p, p->initial_batch_dp);
+}
+
+void
+ReleaseHashJoinProbePayloadAtQueryEnd(ExecCtx &ctx, ExecHashJoin &join) {
+	if (ctx.dsa == nullptr || join.secondary_channel() == nullptr)
+		return;
+	const dsa_pointer dp = LoadProbePayloadDp(join.secondary_channel());
+	if (!DsaPointerIsValid(dp))
+		return;
+	auto *p = static_cast<ProbePayload *>(dsa_get_address(ctx.dsa, dp));
 	if (p != nullptr) {
 		if (!p->consumed) {
-			AbandonPostStreamDrain(ctx);
-			ReleaseAfterConsumerRun(ctx);
-		} else {
-			join_->ReleaseBuildPayloadAtQueryEnd(ctx);
+			pg_atomic_write_u32(&p->abandoned, 1);
+			p->stage_phase = HybridStagePhase::COMPLETE;
+			ConsumeProbePayloadImpl(ctx, join, p);
 		}
 		if (DsaPointerIsValid(p->chains_dp)) {
 			dsa_free(ctx.dsa, p->chains_dp);
@@ -2001,8 +1781,429 @@ void ExecHashJoinProbe::ReleaseAtQueryEnd(ExecCtx &ctx) {
 			dsa_free(ctx.dsa, p->layout_dp);
 			p->layout_dp = InvalidDsaPointer;
 		}
-		return;
 	}
+	StoreProbePayloadDp(join.secondary_channel(), InvalidDsaPointer);
+	dsa_free(ctx.dsa, dp);
+}
+
+/* ----------------------------------------------------------------
+ * Role 2: ExecHashJoinProbe (Pure Streaming Probe Mid-Operator)
+ * ---------------------------------------------------------------- */
+
+int ExecHashJoinProbe::MaxThreads(ExecCtx &ctx) const {
+	return join_->MaxThreads(ctx);
+}
+
+std::unique_ptr<OperatorState> ExecHashJoinProbe::GetOperatorState(ExecCtx &ctx) {
+	auto *p = PayloadFromOp(ctx, *this);
+	auto *build = BuildPayload(ctx, *join_);
+	if (p == nullptr || !p->hybrid || build == nullptr || !build->finalized)
+		elog(ERROR, "pg_yaap: hybrid hash join probe ran before build preparation completed");
+	auto state = std::make_unique<HybridProbeState>(ctx, *join_, build, p);
+	state->stream_join = join_->GetOperatorState(ctx);
+	if (DsaPointerIsValid(p->initial_batch_dp))
+		join_->SetProbeBatch(*state->stream_join, p->initial_batch_dp);
+	return state;
+}
+
+OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
+                                              PipelineChunk &out, OperatorState &op_state) {
+	auto &state = static_cast<HybridProbeState &>(op_state);
+	auto *p = state.payload;
+	if (!HybridLive(ctx, p))
+		return OperatorResultType::FINISHED;
+	OperatorResultType result = OperatorResultType::NEED_MORE_INPUT;
+	if (!state.have_stream_input) {
+		const uint16_t in_logical = in.logical_count();
+		if (in_logical == 0) {
+			out.reset();
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+		auto &global = state.writer_global;
+		auto &local = state.writer_local;
+		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
+		uint16_t direct_rows = 0;
+		local.selection_count = 0;
+		if (p->initial_mask == all) {
+			/* All partitions fit: probe the original input (preserving any
+			 * lazy SelectionVector, Dictionary, or Constant vectors). */
+			state.stream_input = &in;
+			direct_rows = in_logical;
+		} else {
+			if (in.has_any_dictionary()) in.materialize_dictionaries();
+			if (in.has_any_constant()) in.materialize_constants();
+			if (p->initial_mask == 0) {
+				state.stream_input = nullptr;
+				for (uint16_t lrow = 0; lrow < in_logical; ++lrow)
+					local.selection[local.selection_count++] = in.physical_row(lrow);
+			} else {
+				state.stream_chunk->reset();
+				uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+				HashGroupBatchLogical(global.keys, in, batch_hashes);
+				for (uint16_t lrow = 0; lrow < in_logical; ++lrow) {
+					const uint16_t prow = in.physical_row(lrow);
+					if ((lrow & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+					const uint32_t part = Partition(batch_hashes[lrow], global.build);
+					if ((p->initial_mask >> part) & 1u)
+						CopyHybridInputRow(ctx, *join_, state, global.layout, in, prow, *state.stream_chunk);
+					else
+						local.selection[local.selection_count++] = prow;
+				}
+				state.stream_input = state.stream_chunk.get();
+				direct_rows = state.stream_chunk->count;
+			}
+		}
+		if (local.selection_count != 0) {
+			local.selected = true;
+			AppendDeferredProbeRows(ctx, global, local, in);
+			local.selected = false;
+		}
+		state.have_stream_input = direct_rows != 0;
+	}
+	if (state.have_stream_input) {
+		result = join_->Execute(ctx, *state.stream_input, out, *state.stream_join);
+		if (result == OperatorResultType::NEED_MORE_INPUT)
+			state.have_stream_input = false;
+	}
+	return result;
+}
+
+OperatorResultType ExecHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChunk &out,
+                                                   OperatorState &op_state) {
+	(void) out;
+	auto &state = static_cast<HybridProbeState &>(op_state);
+	auto *p = state.payload;
+	if (!HybridLive(ctx, p))
+		return OperatorResultType::FINISHED;
+	if (!state.eof_published) {
+		if (state.have_stream_input)
+			elog(ERROR, "pg_yaap: hybrid EOF reached with resumable output pending");
+		PublishLocalDeferredProbeChains(ctx, state.writer_global, state.writer_local);
+		state.stream_join.reset();
+		state.stream_chunk.reset();
+		state.stream_input = nullptr;
+		buffer::YaapBufferReleaseExternalBytes(state.buffer_budget, state.chunk_charged_bytes);
+		state.chunk_charged_bytes = 0;
+		state.eof_published = true;
+	}
+	return OperatorResultType::NEED_MORE_INPUT;
+}
+
+void ExecHashJoinProbe::ReleaseAtQueryEnd(ExecCtx &ctx) {
+	ReleaseHashJoinProbePayloadAtQueryEnd(ctx, *join_);
+	join_->ReleaseBuildPayloadAtQueryEnd(ctx);
+}
+
+/* ----------------------------------------------------------------
+ * Role 3: ExecHashJoinSource (Genuine Child Source Pipeline Operator)
+ * ---------------------------------------------------------------- */
+
+int ExecHashJoinSource::MaxThreads(ExecCtx &ctx) const {
+	return join_->MaxThreads(ctx);
+}
+
+SourceWavePlan
+ExecHashJoinSource::PlanNextSourceWave(ExecCtx &ctx,
+                                       uint32_t max_prep_workers,
+                                       uint32_t max_emit_workers,
+                                       bool sink_saturated) {
+	auto *p = PayloadFromOp(ctx, *this);
+	auto *build = BuildPayload(ctx, *join_);
+	if (p == nullptr || !p->hybrid || build == nullptr ||
+	    p->stage_phase == HybridStagePhase::COMPLETE)
+		return {};
+	if (sink_saturated || !HybridLive(ctx, p)) {
+		pg_atomic_write_u32(&p->abandoned, 1);
+		p->stage_phase = HybridStagePhase::COMPLETE;
+		return {};
+	}
+
+	max_prep_workers = std::max<uint32_t>(1u, max_prep_workers);
+	max_emit_workers = std::max<uint32_t>(1u, max_emit_workers);
+
+	/* All upstream probe pipelines in this MetaPipeline have completed
+	 * FinalExecute before this child source pipeline activates. Aggregate the
+	 * deferred probe partition counts once in O(slots * partitions). */
+	if (!p->finalized) {
+		auto *pairs = Pairs(ctx, p);
+		auto *chains = Chains(ctx, p);
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if ((p->initial_mask >> part) & 1u)
+				continue;
+			for (uint32_t slot = 0; slot < p->slots; ++slot)
+				pairs[part].rows += chains[slot * p->partitions + part].rows;
+		}
+		p->finalized = true;
+	}
+
+	const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
+
+	if (p->stage_phase == HybridStagePhase::STREAMING) {
+		if (HashJoinScansBuildResults(join_->join_mode()) && DsaPointerIsValid(p->initial_batch_dp)) {
+			auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->initial_batch_dp));
+			if (batch->row_count > 0) {
+				pg_atomic_write_u32(&batch->unmatched_cursor, 0);
+				p->stage_phase = HybridStagePhase::DRAIN_INITIAL_UNMATCHED;
+				const uint32_t chunks =
+					(batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE;
+				const uint32_t n = std::min(max_emit_workers, std::max<uint32_t>(1u, chunks));
+				return {n, n, 0, /*is_stream_wave=*/true, false};
+			}
+		}
+		p->stage_phase = HybridStagePhase::DRAIN_INITIAL_UNMATCHED;
+	}
+
+	if (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED) {
+		const bool right_outer = HashJoinNeedsUnmatchedBuildRows(join_->join_mode());
+		bool has_deferred_work = (p->sub_stack_size > 0);
+		if (!has_deferred_work && (all & ~p->initial_mask) != 0) {
+			if (right_outer) {
+				has_deferred_work = true;
+			} else {
+				const auto *pairs = Pairs(ctx, p);
+				for (uint32_t part = 0; part < p->partitions; ++part) {
+					if (((p->initial_mask >> part) & 1u) == 0 && pairs[part].rows > 0) {
+						has_deferred_work = true;
+						break;
+					}
+				}
+			}
+		}
+		if (!has_deferred_work) {
+			p->completed_mask = all;
+			p->stage_phase = HybridStagePhase::COMPLETE;
+			return {};
+		}
+		p->stage_phase = HybridStagePhase::PREPARE_NEXT_BATCH;
+		return {1u, 1u, kHjWorkPrepareNextBatch, /*is_stream_wave=*/false, false};
+	}
+
+	if (!DsaPointerIsValid(p->current_batch_dp)) {
+		p->stage_phase = HybridStagePhase::COMPLETE;
+		return {};
+	}
+	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, p->current_batch_dp));
+
+	if (p->stage_phase == HybridStagePhase::BATCH_CREATED) {
+		if (batch->segment_count > 0) {
+			pg_atomic_write_u32(&batch->next_pin, 0);
+			p->stage_phase = HybridStagePhase::BATCH_PIN;
+			const uint32_t n = std::min(max_prep_workers, batch->segment_count);
+			return {n, n, kHjWorkPinDeferredBatch, /*is_stream_wave=*/false, false};
+		}
+		p->stage_phase = HybridStagePhase::BATCH_PIN;
+	}
+
+	if (p->stage_phase == HybridStagePhase::BATCH_PIN) {
+		const uint32_t active_parts =
+			static_cast<uint32_t>(__builtin_popcountll(batch->partition_mask));
+		if (active_parts > 0) {
+			pg_atomic_write_u32(&batch->next_partition, 0);
+			p->stage_phase = HybridStagePhase::BATCH_BUILD;
+			const uint32_t n = std::min(max_prep_workers, active_parts);
+			return {n, n, kHjWorkBuildDeferredBatch, /*is_stream_wave=*/false, false};
+		}
+		p->stage_phase = HybridStagePhase::BATCH_BUILD;
+	}
+
+	if (p->stage_phase == HybridStagePhase::BATCH_BUILD) {
+		auto *pairs = Pairs(ctx, p);
+		auto *chains = Chains(ctx, p);
+		uint64_t total_probe_rows = 0;
+		uint32_t active_chains = 0;
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if (((batch->partition_mask >> part) & 1u) == 0)
+				continue;
+			total_probe_rows += pairs[part].rows;
+			if (pairs[part].rows > 0) {
+				for (uint32_t s = 0; s < p->slots; ++s) {
+					if (DsaPointerIsValid(chains[s * p->partitions + part].first))
+						++active_chains;
+				}
+			}
+		}
+		if (total_probe_rows > 0 && active_chains > 0) {
+			p->stage_phase = HybridStagePhase::BATCH_PROBE;
+			const uint32_t n = std::min(max_emit_workers, active_chains);
+			return {n, n, 0, /*is_stream_wave=*/true, false};
+		}
+		for (uint32_t part = 0; part < p->partitions; ++part) {
+			if ((batch->partition_mask >> part) & 1u)
+				pairs[part].state = 2;
+		}
+		p->stage_phase = HybridStagePhase::BATCH_PROBE;
+	}
+
+	if (p->stage_phase == HybridStagePhase::BATCH_PROBE) {
+		if (HashJoinScansBuildResults(join_->join_mode()) && batch->row_count > 0) {
+			pg_atomic_write_u32(&batch->unmatched_cursor, 0);
+			p->stage_phase = HybridStagePhase::BATCH_UNMATCHED;
+			const uint32_t chunks =
+				(batch->row_count + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE;
+			const uint32_t n = std::min(max_emit_workers, std::max<uint32_t>(1u, chunks));
+			return {n, n, 0, /*is_stream_wave=*/true, false};
+		}
+		p->stage_phase = HybridStagePhase::BATCH_UNMATCHED;
+	}
+
+	if (p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
+		const uint64_t done_if_top = batch->is_subpartition != 0
+			? p->completed_mask
+			: (p->completed_mask | batch->partition_mask);
+		if (p->sub_stack_size == 0 && (all & ~done_if_top) == 0) {
+			p->completed_mask = all;
+			p->stage_phase = HybridStagePhase::COMPLETE;
+			return {};
+		}
+		p->stage_phase = HybridStagePhase::PREPARE_NEXT_BATCH;
+		return {1u, 1u, kHjWorkPrepareNextBatch, /*is_stream_wave=*/false, false};
+	}
+
+	return {};
+}
+
+void
+ExecHashJoinSource::ExecuteOperatorWorkTask(ExecCtx &ctx,
+                                            uint8_t op_work_kind,
+                                            uint16_t generation,
+                                            uint32_t task_index,
+                                            uint32_t partition_id) {
+	(void) generation;
+	(void) task_index;
+	(void) partition_id;
+	auto *p = PayloadFromOp(ctx, *this);
+	auto *build = BuildPayload(ctx, *join_);
+	if (p == nullptr || build == nullptr || !HybridLive(ctx, p))
+		return;
+
+	switch (op_work_kind) {
+		case kHjWorkPrepareNextBatch:
+			PrepareNextDeferredBatchInWorker(ctx, *join_, p);
+			break;
+		case kHjWorkPinDeferredBatch:
+			PinBatchSegments(ctx, *join_, p, build->segment_arena_dp, p->current_batch_dp);
+			break;
+		case kHjWorkBuildDeferredBatch:
+			BuildBatchPartitions(ctx, *join_, p, p->current_batch_dp);
+			break;
+		default:
+			break;
+	}
+}
+
+std::unique_ptr<GlobalSourceState> ExecHashJoinSource::GetGlobalSourceState(ExecCtx &ctx) {
+	auto global = std::make_unique<ProbeSourceGlobal>();
+	global->payload = PayloadFromOp(ctx, *this);
+	global->build = BuildPayload(ctx, *join_);
+	if (global->payload == nullptr ||
+	    (!global->payload->consumed && global->build == nullptr))
+		elog(ERROR, "pg_yaap: hybrid hash join source ran before probe state initialization");
+	global->layout = DsaPointerIsValid(global->payload->layout_dp)
+		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp))
+		: nullptr;
+	return global;
+}
+
+std::unique_ptr<LocalSourceState>
+ExecHashJoinSource::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) {
+	auto &global = static_cast<ProbeSourceGlobal &>(state);
+	auto *p = global.payload;
+	const dsa_pointer build_arena_dp = global.build != nullptr
+		? global.build->segment_arena_dp
+		: InvalidDsaPointer;
+	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, p->arena_dp);
+	if (p == nullptr || !HybridLive(ctx, p))
+		return local;
+	if (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED ||
+	    p->stage_phase == HybridStagePhase::BATCH_UNMATCHED) {
+		local->is_unmatched_scan = true;
+		local->batch_dp = (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED)
+			? p->initial_batch_dp
+			: p->current_batch_dp;
+		local->join_state = join_->GetOperatorState(ctx);
+	}
+	return local;
+}
+
+SourceResultType
+ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) {
+	auto &global = static_cast<ProbeSourceGlobal &>(input.global_state);
+	auto &local = static_cast<ProbeSourceLocal &>(input.local_state);
+	auto *p = global.payload;
+	if (p == nullptr || p->consumed || !HybridLive(ctx, p))
+		return SourceResultType::FINISHED;
+
+	if (local.is_unmatched_scan) {
+		if (!DsaPointerIsValid(local.batch_dp) || local.join_state == nullptr)
+			return SourceResultType::FINISHED;
+		auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, local.batch_dp));
+		while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE) {
+			if (local.unmatched_cursor >= local.unmatched_end) {
+				if (!HybridLive(ctx, p))
+					break;
+				const uint32_t start = pg_atomic_fetch_add_u32(
+					&batch->unmatched_cursor, PIPELINE_DEFAULT_CHUNK_SIZE);
+				if (start >= batch->row_count)
+					break;
+				local.unmatched_cursor = start;
+				local.unmatched_end = std::min(batch->row_count, start + PIPELINE_DEFAULT_CHUNK_SIZE);
+			}
+			join_->DrainBuildResultRows(ctx, local.batch_dp,
+				local.unmatched_cursor, local.unmatched_end,
+				*local.join_state, out);
+		}
+		return out.count > 0 ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+	}
+
+	if (p->stage_phase != HybridStagePhase::BATCH_PROBE)
+		return SourceResultType::FINISHED;
+
+	SourceResultType result = SourceResultType::FINISHED;
+	PG_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
+	{
+		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			for (;;) {
+				CHECK_FOR_INTERRUPTS();
+				if (!HybridLive(ctx, p))
+					break;
+				if (local.partition == UINT32_MAX) {
+					const auto claim = ClaimPair(ctx, *join_, global, local);
+					if (claim == PairClaimResult::EXHAUSTED)
+						break;
+					if (Pairs(ctx, p)[local.partition].rows == 0) {
+						CompletePair(ctx, global, local);
+						continue;
+					}
+				}
+				if (local.have_input) {
+					const auto r = join_->Execute(ctx, *local.chunk, out, *local.join_state);
+					if (r == OperatorResultType::HAVE_MORE_OUTPUT) {
+						result = SourceResultType::HAVE_MORE_OUTPUT;
+						break;
+					}
+					local.have_input = false;
+				}
+				if (ReadProbeChunk(ctx, *join_, global, local)) {
+					local.have_input = true;
+					continue;
+				}
+				CompletePair(ctx, global, local);
+			}
+		});
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(ErrorRelease, PointerGetDatum(&local));
+	return result;
+}
+
+void ExecHashJoinSource::ReleaseAfterConsumerRun(ExecCtx &ctx) {
+	auto *p = PayloadFromOp(ctx, *this);
+	if (p != nullptr && !p->consumed)
+		ConsumeProbePayloadImpl(ctx, *join_, p);
+	join_->ReleaseBuildPayloadAfterConsumerRun(ctx);
+}
+
+void ExecHashJoinSource::ReleaseAtQueryEnd(ExecCtx &ctx) {
+	ReleaseHashJoinProbePayloadAtQueryEnd(ctx, *join_);
 	join_->ReleaseBuildPayloadAtQueryEnd(ctx);
 }
 

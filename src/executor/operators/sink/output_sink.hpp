@@ -49,7 +49,7 @@ public:
 	          QueryDesc *query_desc,
 	          PipelineSharedControl *control,
 	          DsmTaskQueue *queue,
-	          uint32_t output_run_event_id,
+	          uint32_t output_meta_pipeline_id,
 	          bool ring_needed,
 	          const SchemaDescriptor *input_schema,
 	          const TupleDataLayout *layout,
@@ -94,7 +94,7 @@ private:
 	Snapshot                        snapshot_ = nullptr;
 	PipelineSharedControl          *control_ = nullptr;
 	DsmTaskQueue                   *queue_ = nullptr;
-	uint32_t                        output_run_event_id_ = 0;
+	uint32_t                        output_meta_pipeline_id_ = 0;
 	dsa_pointer                     layout_dp_ = InvalidDsaPointer;
 	dsa_pointer                     shared_payload_dp_ = InvalidDsaPointer;
 	const SchemaDescriptor         *schema_ = nullptr;

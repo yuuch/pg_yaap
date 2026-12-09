@@ -58,19 +58,30 @@ ExecutePoppedTaskBody(const TaskDescriptor &desc,
                       Pipeline *pipeline,
                       WorkerTaskRuntime *rt)
 {
-	switch (static_cast<TaskKind>(desc.kind))
+	switch (static_cast<EventAction>(desc.action))
 	{
-		case TaskKind::RUN:
+		case EventAction::PIPELINE_RUN:
 		{
 			PipelineRunTask task(desc.event_id,
 			                     pipeline,
 			                     rt,
-			                     desc.task_index,
-			                     static_cast<RunSubKind>(desc.sub_kind),
-			                     desc.stage_op);
+			                     desc.task_index);
 			return task.Execute();
 		}
-		case TaskKind::COMBINE:
+		case EventAction::OPERATOR_WORK:
+		{
+			OperatorWorkTask task(desc.event_id,
+			                      pipeline,
+			                      rt,
+			                      desc.task_index,
+			                      desc.partition_id,
+			                      static_cast<EventStageRole>(desc.stage_role),
+			                      desc.stage_op_idx,
+			                      desc.op_work_kind,
+			                      desc.generation);
+			return task.Execute();
+		}
+		case EventAction::SINK_COMBINE:
 		{
 			PipelineCombineTask task(desc.event_id,
 			                         pipeline,
@@ -79,7 +90,7 @@ ExecutePoppedTaskBody(const TaskDescriptor &desc,
 			                         desc.partition_id);
 			return task.Execute();
 		}
-		case TaskKind::FINALIZE:
+		case EventAction::SINK_FINALIZE:
 		{
 			PipelineFinalizeTask task(desc.event_id,
 			                          pipeline,
@@ -88,6 +99,8 @@ ExecutePoppedTaskBody(const TaskDescriptor &desc,
 			                          desc.partition_id);
 			return task.Execute();
 		}
+		case EventAction::BARRIER:
+			return TaskExecutionResult::TASK_FINISHED;
 	}
 	return TaskExecutionResult::TASK_ERROR;
 }
@@ -105,7 +118,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 		YaapTraceCategory::EXECUTION,
 		desc.pipeline_id,
 		desc.task_index,
-		YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id,
+		YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id,
 		                     YaapTraceTaskOutcome::OK));
 	PG_TRY();
 	{
@@ -116,7 +129,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 				? YaapTraceTaskOutcome::CANCELLED
 				: YaapTraceTaskOutcome::OK;
 			YaapTraceEnd(&task_trace_scope,
-			             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
+			             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
 			CHECK_FOR_INTERRUPTS();
 			if (!hooks.IsCancelled())
 			{
@@ -132,7 +145,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 			? YaapTraceTaskOutcome::CANCELLED
 			: YaapTraceTaskOutcome::FAILED;
 		YaapTraceEnd(&task_trace_scope,
-		             YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id, outcome));
+		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
 		FreeErrorData(edata);
 		hooks.OnTaskException();
 		PG_RE_THROW();
@@ -201,7 +214,7 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 		                   YaapTraceCategory::SCHEDULER,
 		                   desc.pipeline_id,
 		                   desc.task_index,
-		                   YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id));
+		                   YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id));
 
 		Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
 		if (pipeline == nullptr)

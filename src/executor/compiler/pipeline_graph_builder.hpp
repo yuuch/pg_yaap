@@ -3,10 +3,10 @@
 /*
  * compiler/pipeline_graph_builder.hpp
  *
- * Direct pipeline graph builder that lowers optimizer::PhysicalOperator trees
- * straight into CompiledPlanArena (FrozenCompiledPlan) without constructing
- * any intermediate executor::PhysicalOperator tree or allocating compile-time
- * DSA memory.
+ * DuckDB-style MetaPipeline + Pipeline + Explicit Event Graph compiler that
+ * lowers optimizer::PhysicalOperator trees straight into CompiledPlanArena
+ * (FrozenCompiledPlan) without constructing intermediate executor operator
+ * trees or allocating compile-time DSA memory.
  */
 
 extern "C" {
@@ -14,9 +14,11 @@ extern "C" {
 #include "utils/elog.h"
 }
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "plan/compiled_plan_arena.hpp"
@@ -27,18 +29,23 @@ namespace pg_yaap::compiler_detail {
 inline constexpr uint32_t kInvalidDraftPipeline = UINT32_MAX;
 
 struct DraftPipeline {
-	bool                                    has_source = false;
-	bool                                    has_sink   = false;
+	bool                                    has_source    = false;
+	bool                                    has_sink      = false;
+	uint32_t                                draft_meta_id = UINT32_MAX;
 	pipeline::OpDescriptor                  source{};
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};
 	std::vector<uint32_t>                   depends_on;
 
 	/* Tracks a UNION ALL materialize source so a directly-above PhysicalWindow
-	 * can fuse its branch sinks without an intermediate materialize pass. */
+	 * can fuse all producer branch sinks without an intermediate materialize pass. */
 	bool                                    is_direct_union_materialize = false;
 	yaap::core::RelOffset                   union_output_layout_off{};
 	pipeline::SharedChannelId               union_channel_id = pipeline::kInvalidRuntimeId;
+};
+
+struct DraftMetaPipeline {
+	std::vector<uint32_t> pipelines;
 };
 
 class PipelineGraphBuilder {
@@ -98,9 +105,73 @@ public:
 
 	uint32_t CreatePipeline()
 	{
-		const uint32_t id = static_cast<uint32_t>(pipelines_.size());
+		const uint32_t meta_id = static_cast<uint32_t>(meta_pipelines_.size());
+		meta_pipelines_.emplace_back();
+		const uint32_t pid = static_cast<uint32_t>(pipelines_.size());
 		pipelines_.emplace_back();
-		return id;
+		pipelines_[pid].draft_meta_id = meta_id;
+		meta_pipelines_[meta_id].pipelines.push_back(pid);
+		return pid;
+	}
+
+	/* Create a DuckDB-style child source pipeline (e.g. HASH_JOIN_SOURCE) inside
+	 * the same MetaPipeline as `base_pid`. It automatically depends on all prior
+	 * pipelines in this MetaPipeline and inherits all subsequent mid-ops and the
+	 * shared MetaPipeline sink. */
+	uint32_t CreateChildSourcePipeline(uint32_t base_pid,
+	                                   const pipeline::OpDescriptor &source_desc)
+	{
+		Assert(base_pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[base_pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		auto &meta = meta_pipelines_[meta_id];
+
+		const uint32_t child_pid = static_cast<uint32_t>(pipelines_.size());
+		pipelines_.emplace_back();
+		DraftPipeline &child = pipelines_[child_pid];
+		child.draft_meta_id = meta_id;
+		child.source = source_desc;
+		child.has_source = true;
+		child.depends_on.reserve(meta.pipelines.size());
+		for (uint32_t prior_pid : meta.pipelines)
+			child.depends_on.push_back(prior_pid);
+		meta.pipelines.push_back(child_pid);
+		return child_pid;
+	}
+
+	/* Merge multiple producer MetaPipelines (such as UNION ALL branches sharing
+	 * one sink channel) into the first branch's MetaPipeline. */
+	void MergeMetaPipelinesIntoFirst(const std::vector<uint32_t> &branch_pids)
+	{
+		if (branch_pids.size() < 2)
+			return;
+		Assert(branch_pids[0] < pipelines_.size());
+		const uint32_t dst_meta_id = pipelines_[branch_pids[0]].draft_meta_id;
+		Assert(dst_meta_id < meta_pipelines_.size());
+		auto &dst_meta = meta_pipelines_[dst_meta_id];
+
+		for (size_t i = 1; i < branch_pids.size(); ++i)
+		{
+			Assert(branch_pids[i] < pipelines_.size());
+			const uint32_t src_meta_id = pipelines_[branch_pids[i]].draft_meta_id;
+			if (src_meta_id == dst_meta_id || src_meta_id >= meta_pipelines_.size())
+				continue;
+			auto &src_meta = meta_pipelines_[src_meta_id];
+			for (uint32_t member_pid : src_meta.pipelines)
+			{
+				pipelines_[member_pid].draft_meta_id = dst_meta_id;
+				dst_meta.pipelines.push_back(member_pid);
+			}
+			src_meta.pipelines.clear();
+		}
+	}
+
+	const std::vector<uint32_t> &MetaPipelineMembers(uint32_t pid) const
+	{
+		Assert(pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		return meta_pipelines_[meta_id].pipelines;
 	}
 
 	DraftPipeline &Pipeline(uint32_t pid)
@@ -118,7 +189,15 @@ public:
 	void AddDependency(uint32_t consumer_pid, uint32_t producer_pid)
 	{
 		Assert(consumer_pid < pipelines_.size() && producer_pid < pipelines_.size());
-		pipelines_[consumer_pid].depends_on.push_back(producer_pid);
+		const uint32_t consumer_meta = pipelines_[consumer_pid].draft_meta_id;
+		const uint32_t producer_meta = pipelines_[producer_pid].draft_meta_id;
+		if (consumer_meta == producer_meta)
+		{
+			pipelines_[consumer_pid].depends_on.push_back(producer_pid);
+			return;
+		}
+		for (uint32_t member_pid : meta_pipelines_[consumer_meta].pipelines)
+			pipelines_[member_pid].depends_on.push_back(producer_pid);
 	}
 
 	uint32_t EmitLeafSource(
@@ -148,19 +227,25 @@ public:
 		bool needs_channel = false,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(pid < pipelines_.size() && !pipelines_[pid].has_sink);
+		Assert(pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = needs_channel
 			? AllocChannel(desc.operator_id, payload_kind)
 			: pipeline::kInvalidRuntimeId;
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
-		pipelines_[pid].ops.push_back(desc);
+		AppendMidOpPrebuilt(pid, desc);
 	}
 
 	void AppendMidOpPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		Assert(pid < pipelines_.size() && !pipelines_[pid].has_sink);
-		pipelines_[pid].ops.push_back(desc);
+		Assert(pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
+		{
+			Assert(!pipelines_[member_pid].has_sink);
+			pipelines_[member_pid].ops.push_back(desc);
+		}
 	}
 
 	void SetSink(
@@ -168,19 +253,24 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(pid < pipelines_.size() && !pipelines_[pid].has_sink);
+		Assert(pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
-		pipelines_[pid].sink = desc;
-		pipelines_[pid].has_sink = true;
+		SetSinkPrebuilt(pid, desc);
 	}
 
 	void SetSinkPrebuilt(uint32_t pid, const pipeline::OpDescriptor &desc)
 	{
-		Assert(pid < pipelines_.size() && !pipelines_[pid].has_sink);
-		pipelines_[pid].sink = desc;
-		pipelines_[pid].has_sink = true;
+		Assert(pid < pipelines_.size());
+		const uint32_t meta_id = pipelines_[pid].draft_meta_id;
+		Assert(meta_id < meta_pipelines_.size());
+		for (uint32_t member_pid : meta_pipelines_[meta_id].pipelines)
+		{
+			Assert(!pipelines_[member_pid].has_sink);
+			pipelines_[member_pid].sink = desc;
+			pipelines_[member_pid].has_sink = true;
+		}
 	}
 
 	uint32_t EmitPipelineBreaker(
@@ -188,12 +278,11 @@ public:
 		pipeline::OpDescriptor desc,
 		pipeline::SharedPayloadKind payload_kind = pipeline::SharedPayloadKind::NONE)
 	{
-		Assert(producer_pid < pipelines_.size() && !pipelines_[producer_pid].has_sink);
+		Assert(producer_pid < pipelines_.size());
 		desc.operator_id = AllocOperatorId();
 		desc.shared_channel_id = AllocChannel(desc.operator_id, payload_kind);
 		desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
-		pipelines_[producer_pid].sink = desc;
-		pipelines_[producer_pid].has_sink = true;
+		SetSinkPrebuilt(producer_pid, desc);
 
 		const uint32_t consumer_pid = CreatePipeline();
 		pipelines_[consumer_pid].source = desc;
@@ -207,27 +296,80 @@ public:
 		if (root_pipeline_id >= pipelines_.size())
 			return yaap::core::FrozenCompiledPlan{};
 
-		std::vector<int32_t> draft_to_final(pipelines_.size(), -1);
-		std::vector<uint32_t> final_order;
-		final_order.reserve(pipelines_.size());
+		/* Coalesce any DraftMetaPipelines whose sinks share the same channel or
+		 * operator_id so hand-crafted multi-producer pipelines also form one
+		 * unified MetaPipeline lifecycle. */
+		for (size_t i = 0; i < pipelines_.size(); ++i)
+		{
+			if (!pipelines_[i].has_sink)
+				continue;
+			const auto &si = pipelines_[i].sink;
+			for (size_t j = i + 1; j < pipelines_.size(); ++j)
+			{
+				if (!pipelines_[j].has_sink)
+					continue;
+				if (pipelines_[j].draft_meta_id == pipelines_[i].draft_meta_id)
+					continue;
+				const auto &sj = pipelines_[j].sink;
+				const bool same_channel =
+					(si.shared_channel_id != pipeline::kInvalidRuntimeId &&
+					 si.shared_channel_id == sj.shared_channel_id);
+				const bool same_op =
+					(si.operator_id != pipeline::kInvalidRuntimeId &&
+					 si.operator_id == sj.operator_id);
+				if (same_channel || same_op)
+				{
+					MergeMetaPipelinesIntoFirst(
+						{static_cast<uint32_t>(i), static_cast<uint32_t>(j)});
+				}
+			}
+		}
 
-		auto visit = [&](auto &self, uint32_t draft_id) -> void {
-			if (draft_id >= pipelines_.size() || draft_to_final[draft_id] >= 0)
+		std::vector<int32_t> draft_to_final_pipe(pipelines_.size(), -1);
+		std::vector<int32_t> draft_to_final_meta(meta_pipelines_.size(), -1);
+		std::vector<uint32_t> final_pipe_order;
+		std::vector<uint32_t> final_meta_order;
+		final_pipe_order.reserve(pipelines_.size());
+		final_meta_order.reserve(meta_pipelines_.size());
+
+		auto visit_meta = [&](auto &self, uint32_t draft_meta_id) -> void {
+			if (draft_meta_id >= meta_pipelines_.size() ||
+			    draft_to_final_meta[draft_meta_id] >= 0)
 				return;
-			const int32_t assigned = static_cast<int32_t>(final_order.size());
-			draft_to_final[draft_id] = assigned;
-			final_order.push_back(draft_id);
-			for (uint32_t dep : pipelines_[draft_id].depends_on)
-				self(self, dep);
-		};
-		visit(visit, root_pipeline_id);
+			const auto &dmeta = meta_pipelines_[draft_meta_id];
+			if (dmeta.pipelines.empty())
+				return;
+			const int32_t assigned_meta = static_cast<int32_t>(final_meta_order.size());
+			draft_to_final_meta[draft_meta_id] = assigned_meta;
+			final_meta_order.push_back(draft_meta_id);
 
-		const size_t pipeline_count = final_order.size();
-		if (pipeline_count == 0)
+			for (uint32_t member_draft_pid : dmeta.pipelines)
+			{
+				if (draft_to_final_pipe[member_draft_pid] < 0)
+				{
+					draft_to_final_pipe[member_draft_pid] =
+						static_cast<int32_t>(final_pipe_order.size());
+					final_pipe_order.push_back(member_draft_pid);
+				}
+			}
+			for (uint32_t member_draft_pid : dmeta.pipelines)
+			{
+				for (uint32_t dep_draft_pid : pipelines_[member_draft_pid].depends_on)
+				{
+					if (dep_draft_pid < pipelines_.size())
+						self(self, pipelines_[dep_draft_pid].draft_meta_id);
+				}
+			}
+		};
+		visit_meta(visit_meta, pipelines_[root_pipeline_id].draft_meta_id);
+
+		const size_t pipeline_count = final_pipe_order.size();
+		const size_t meta_count = final_meta_order.size();
+		if (pipeline_count == 0 || meta_count == 0)
 			return yaap::core::FrozenCompiledPlan{};
 
 		uint32_t total_stages = 0;
-		for (uint32_t draft_id : final_order)
+		for (uint32_t draft_id : final_pipe_order)
 		{
 			const DraftPipeline &dp = pipelines_[draft_id];
 			if (!dp.has_source || !dp.has_sink)
@@ -236,8 +378,8 @@ public:
 		}
 
 		const auto pipelines_slice = arena_.AllocateSlice<pipeline::PipelineSpec>(pipeline_count);
+		const auto metas_slice = arena_.AllocateSlice<pipeline::MetaPipelineSpec>(meta_count);
 		const auto stages_slice = arena_.AllocateSlice<pipeline::OpDescriptor>(total_stages);
-		const auto channels_slice = arena_.AllocateSlice<pipeline::SharedChannelSpec>(channels_.size());
 		const auto rfs_slice = arena_.AllocateSlice<pipeline::RuntimeFilterSpec>(runtime_filters_.size());
 
 		pipeline::StageId next_stage_id = 0;
@@ -246,14 +388,16 @@ public:
 		                      bool is_sink_stage) {
 			const pipeline::StageId sid = next_stage_id++;
 			desc.stage_id = sid;
-			if (desc.kind == pipeline::OpKind::HASH_JOIN_PROBE)
+			if (desc.kind == pipeline::OpKind::HASH_JOIN_PROBE ||
+			    desc.kind == pipeline::OpKind::HASH_JOIN_SOURCE)
 			{
 				if (desc.shared_channel_id < channels_.size())
 					channels_[desc.shared_channel_id].last_consumer_stage_id = sid;
 				if (desc.secondary_channel_id < channels_.size())
 				{
 					auto &sec = channels_[desc.secondary_channel_id];
-					if (sec.producer_stage_id == pipeline::kInvalidRuntimeId)
+					if (desc.kind == pipeline::OpKind::HASH_JOIN_PROBE &&
+					    sec.producer_stage_id == pipeline::kInvalidRuntimeId)
 						sec.producer_stage_id = sid;
 					sec.last_consumer_stage_id = sid;
 				}
@@ -265,21 +409,46 @@ public:
 					ch.producer_stage_id = sid;
 				if (!is_sink_stage)
 					ch.last_consumer_stage_id = sid;
+				if (is_sink_stage && desc.kind == pipeline::OpKind::HASH_JOIN &&
+				    desc.secondary_channel_id < channels_.size())
+				{
+					auto &sec = channels_[desc.secondary_channel_id];
+					if (sec.producer_stage_id == pipeline::kInvalidRuntimeId)
+						sec.producer_stage_id = sid;
+				}
 			}
 
-			if (is_source_stage &&
-			    desc.kind == pipeline::OpKind::MATERIALIZE &&
-			    desc.shared_channel_id < channels_.size())
+			if (desc.shared_channel_id < channels_.size())
 			{
-				channels_[desc.shared_channel_id].consumer_count += 1;
+				if (is_source_stage && desc.kind == pipeline::OpKind::MATERIALIZE)
+				{
+					channels_[desc.shared_channel_id].consumer_count += 1;
+				}
+				else if (!is_source_stage && !is_sink_stage &&
+				         (desc.kind == pipeline::OpKind::HASH_JOIN ||
+				          desc.kind == pipeline::OpKind::CROSS_PRODUCT))
+				{
+					channels_[desc.shared_channel_id].consumer_count += 1;
+				}
+				else if (is_source_stage && desc.kind == pipeline::OpKind::HASH_JOIN_SOURCE)
+				{
+					channels_[desc.shared_channel_id].consumer_count += 1;
+				}
 			}
 
 			arena_.MutableSlicePtr(stages_slice)[sid] = desc;
 		};
 
+		std::vector<std::vector<uint32_t>> remapped_pipe_deps(pipeline_count);
+		std::vector<uint32_t> pipe_final_meta(pipeline_count, 0);
+
 		for (size_t fp_idx = 0; fp_idx < pipeline_count; ++fp_idx)
 		{
-			const DraftPipeline &dp = pipelines_[final_order[fp_idx]];
+			const DraftPipeline &dp = pipelines_[final_pipe_order[fp_idx]];
+			const uint32_t final_meta_id =
+				static_cast<uint32_t>(draft_to_final_meta[dp.draft_meta_id]);
+			pipe_final_meta[fp_idx] = final_meta_id;
+
 			const uint32_t stage_offset = next_stage_id;
 			emit_stage(dp.source, true, false);
 			for (const pipeline::OpDescriptor &mid : dp.ops)
@@ -287,24 +456,203 @@ public:
 			emit_stage(dp.sink, false, true);
 			const uint32_t stage_count = next_stage_id - stage_offset;
 
-			std::vector<uint32_t> remapped_deps;
-			remapped_deps.reserve(dp.depends_on.size());
+			auto &rdeps = remapped_pipe_deps[fp_idx];
+			rdeps.reserve(dp.depends_on.size());
 			for (uint32_t dep : dp.depends_on)
 			{
-				Assert(dep < draft_to_final.size() && draft_to_final[dep] >= 0);
-				remapped_deps.push_back(static_cast<uint32_t>(draft_to_final[dep]));
+				if (dep >= draft_to_final_pipe.size() || draft_to_final_pipe[dep] < 0)
+					return yaap::core::FrozenCompiledPlan{};
+				const uint32_t rdep = static_cast<uint32_t>(draft_to_final_pipe[dep]);
+				if (rdep == fp_idx)
+					return yaap::core::FrozenCompiledPlan{};
+				if (std::find(rdeps.begin(), rdeps.end(), rdep) == rdeps.end())
+					rdeps.push_back(rdep);
 			}
-			const auto deps_slice = arena_.AppendSlice(remapped_deps.data(), remapped_deps.size());
+			const auto deps_slice = arena_.AppendSlice(rdeps.data(), rdeps.size());
 
 			pipeline::PipelineSpec pspec{};
 			pspec.pipeline_id = static_cast<int32_t>(fp_idx);
 			pspec.stage_offset = stage_offset;
 			pspec.stage_count = stage_count;
-			pspec._pad0 = 0;
+			pspec.meta_pipeline_id = final_meta_id;
 			pspec.depends_on = deps_slice;
 			arena_.MutableSlicePtr(pipelines_slice)[fp_idx] = pspec;
 		}
 
+		/* Build explicit compiled Event DAG decoupled from fixed 3-events-per-pipeline. */
+		struct DraftEventNode {
+			pipeline::EventSpec   spec{};
+			std::vector<uint32_t> succs;
+		};
+		std::vector<DraftEventNode> draft_events;
+		draft_events.reserve(pipeline_count + meta_count * 3u);
+
+		auto alloc_event = [&](pipeline::EventAction action,
+		                       int32_t pid,
+		                       uint32_t meta_id,
+		                       pipeline::StageId target_stage,
+		                       pipeline::OperatorId op_id,
+		                       pipeline::EventStageRole role,
+		                       uint16_t stage_op_idx = 0) -> uint32_t {
+			const uint32_t eid = static_cast<uint32_t>(draft_events.size());
+			DraftEventNode node{};
+			node.spec.event_id = eid;
+			node.spec.pipeline_id = pid;
+			node.spec.meta_pipeline_id = meta_id;
+			node.spec.target_stage_id = target_stage;
+			node.spec.operator_id = op_id;
+			node.spec.initial_deps = 0;
+			node.spec.action = action;
+			node.spec.stage_role = role;
+			node.spec.stage_op_idx = stage_op_idx;
+			draft_events.push_back(std::move(node));
+			return eid;
+		};
+
+		std::vector<uint32_t> pipe_run_event(pipeline_count, UINT32_MAX);
+		std::vector<uint32_t> meta_completion_event(meta_count, UINT32_MAX);
+		std::vector<std::pair<uint32_t, uint32_t>> event_edges;
+
+		const auto *pspecs = arena_.MutableSlicePtr(pipelines_slice);
+		const auto *stspecs = arena_.MutableSlicePtr(stages_slice);
+
+		for (size_t fm_idx = 0; fm_idx < meta_count; ++fm_idx)
+		{
+			const auto &dmeta = meta_pipelines_[final_meta_order[fm_idx]];
+			std::vector<uint32_t> member_final_pids;
+			member_final_pids.reserve(dmeta.pipelines.size());
+			for (uint32_t draft_pid : dmeta.pipelines)
+			{
+				const uint32_t fpid = static_cast<uint32_t>(draft_to_final_pipe[draft_pid]);
+				member_final_pids.push_back(fpid);
+				const auto &ps = pspecs[fpid];
+				const auto &src_stage = stspecs[ps.stage_offset];
+				pipe_run_event[fpid] = alloc_event(
+					pipeline::EventAction::PIPELINE_RUN,
+					static_cast<int32_t>(fpid),
+					static_cast<uint32_t>(fm_idx),
+					src_stage.stage_id,
+					src_stage.operator_id,
+					pipeline::EventStageRole::SOURCE,
+					0);
+			}
+
+			const uint32_t sink_fpid = member_final_pids.back();
+			const auto &sink_ps = pspecs[sink_fpid];
+			const auto &sink_stage = stspecs[sink_ps.stage_offset + sink_ps.stage_count - 1];
+
+			const uint32_t combine_eid = alloc_event(
+				pipeline::EventAction::SINK_COMBINE,
+				static_cast<int32_t>(sink_fpid),
+				static_cast<uint32_t>(fm_idx),
+				sink_stage.stage_id,
+				sink_stage.operator_id,
+				pipeline::EventStageRole::SINK,
+				0);
+			const uint32_t finalize_eid = alloc_event(
+				pipeline::EventAction::SINK_FINALIZE,
+				static_cast<int32_t>(sink_fpid),
+				static_cast<uint32_t>(fm_idx),
+				sink_stage.stage_id,
+				sink_stage.operator_id,
+				pipeline::EventStageRole::SINK,
+				0);
+
+			for (uint32_t fpid : member_final_pids)
+				event_edges.emplace_back(pipe_run_event[fpid], combine_eid);
+			event_edges.emplace_back(combine_eid, finalize_eid);
+
+			uint32_t completion_eid = finalize_eid;
+			if (sink_stage.kind == pipeline::OpKind::HASH_JOIN &&
+			    sink_stage.body.hash_join.has_partition_probe != 0)
+			{
+				/* Hybrid Hash Join Build Preparation runs as an explicit compiled
+				 * OPERATOR_WORK event before Build MetaPipeline completion unblocks
+				 * any Probe MetaPipeline. */
+				const uint32_t prep_eid = alloc_event(
+					pipeline::EventAction::OPERATOR_WORK,
+					static_cast<int32_t>(sink_fpid),
+					static_cast<uint32_t>(fm_idx),
+					sink_stage.stage_id,
+					sink_stage.operator_id,
+					pipeline::EventStageRole::SINK,
+					0);
+				event_edges.emplace_back(finalize_eid, prep_eid);
+				completion_eid = prep_eid;
+			}
+			meta_completion_event[fm_idx] = completion_eid;
+
+			const auto member_slice =
+				arena_.AppendSlice(member_final_pids.data(), member_final_pids.size());
+			pipeline::MetaPipelineSpec mspec{};
+			mspec.meta_pipeline_id = static_cast<uint32_t>(fm_idx);
+			mspec.sink_pipeline_id = static_cast<int32_t>(sink_fpid);
+			mspec.sink_channel_id = sink_stage.shared_channel_id;
+			mspec.sink_operator_id = sink_stage.operator_id;
+			mspec.completion_event_id = completion_eid;
+			mspec._pad0 = 0;
+			mspec.pipelines = member_slice;
+			arena_.MutableSlicePtr(metas_slice)[fm_idx] = mspec;
+		}
+
+		for (size_t fp_idx = 0; fp_idx < pipeline_count; ++fp_idx)
+		{
+			const uint32_t cur_meta = pipe_final_meta[fp_idx];
+			const uint32_t cur_run_eid = pipe_run_event[fp_idx];
+			for (uint32_t dep_fpid : remapped_pipe_deps[fp_idx])
+			{
+				const uint32_t dep_meta = pipe_final_meta[dep_fpid];
+				if (dep_meta == cur_meta)
+					event_edges.emplace_back(pipe_run_event[dep_fpid], cur_run_eid);
+				else
+					event_edges.emplace_back(meta_completion_event[dep_meta], cur_run_eid);
+			}
+		}
+
+		std::sort(event_edges.begin(), event_edges.end());
+		event_edges.erase(std::unique(event_edges.begin(), event_edges.end()),
+		                  event_edges.end());
+
+		for (const auto &[from, to] : event_edges)
+		{
+			if (from == to || from >= draft_events.size() || to >= draft_events.size())
+				return yaap::core::FrozenCompiledPlan{};
+			draft_events[from].succs.push_back(to);
+			draft_events[to].spec.initial_deps += 1;
+		}
+
+		/* Compile-time Kahn topological check to reject cycles before freezing. */
+		std::vector<uint32_t> indeg(draft_events.size());
+		std::vector<uint32_t> ready;
+		ready.reserve(draft_events.size());
+		for (size_t i = 0; i < draft_events.size(); ++i)
+		{
+			indeg[i] = draft_events[i].spec.initial_deps;
+			if (indeg[i] == 0)
+				ready.push_back(static_cast<uint32_t>(i));
+		}
+		for (size_t v = 0; v < ready.size(); ++v)
+		{
+			for (uint32_t nxt : draft_events[ready[v]].succs)
+			{
+				if (--indeg[nxt] == 0)
+					ready.push_back(nxt);
+			}
+		}
+		if (ready.size() != draft_events.size())
+			return yaap::core::FrozenCompiledPlan{};
+
+		const auto events_slice =
+			arena_.AllocateSlice<pipeline::EventSpec>(draft_events.size());
+		for (size_t e = 0; e < draft_events.size(); ++e)
+		{
+			auto &de = draft_events[e];
+			de.spec.successors = arena_.AppendSlice(de.succs.data(), de.succs.size());
+			arena_.MutableSlicePtr(events_slice)[e] = de.spec;
+		}
+
+		const auto channels_slice =
+			arena_.AllocateSlice<pipeline::SharedChannelSpec>(channels_.size());
 		if (!channels_.empty())
 			std::memcpy(arena_.MutableSlicePtr(channels_slice),
 			            channels_.data(),
@@ -323,12 +671,16 @@ public:
 		hdr->total_bytes = final_total_bytes;
 		hdr->max_alignment = static_cast<uint32_t>(yaap::core::kCompiledPlanAlignment);
 		hdr->num_pipelines = static_cast<uint32_t>(pipeline_count);
+		hdr->num_meta_pipelines = static_cast<uint32_t>(meta_count);
+		hdr->num_events = static_cast<uint32_t>(draft_events.size());
 		hdr->num_operators = next_operator_id_;
 		hdr->num_stages = total_stages;
 		hdr->num_shared_channels = static_cast<uint32_t>(channels_.size());
 		hdr->num_runtime_filters = static_cast<uint32_t>(runtime_filters_.size());
 		hdr->_hdr_pad0 = 0;
 		hdr->pipelines = pipelines_slice;
+		hdr->meta_pipelines = metas_slice;
+		hdr->events = events_slice;
 		hdr->stages = stages_slice;
 		hdr->channels = channels_slice;
 		hdr->runtime_filters = rfs_slice;
@@ -337,11 +689,12 @@ public:
 	}
 
 private:
-	yaap::core::CompiledPlanArenaBuilder    arena_;
-	std::vector<DraftPipeline>              pipelines_;
+	yaap::core::CompiledPlanArenaBuilder     arena_;
+	std::vector<DraftPipeline>               pipelines_;
+	std::vector<DraftMetaPipeline>           meta_pipelines_;
 	std::vector<pipeline::SharedChannelSpec> channels_;
 	std::vector<pipeline::RuntimeFilterSpec> runtime_filters_;
-	pipeline::OperatorId                    next_operator_id_ = 0;
+	pipeline::OperatorId                     next_operator_id_ = 0;
 };
 
 } /* namespace pg_yaap::compiler_detail */

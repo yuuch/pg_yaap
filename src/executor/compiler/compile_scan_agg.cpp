@@ -1523,8 +1523,14 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 		branch_sink.secondary_channel_id = pipeline::kInvalidRuntimeId;
 		branch_sink.body.materialize.layout = branch_layout_off;
 		lctx.builder->SetSinkPrebuilt(bo.pipeline_id, branch_sink);
-		lctx.builder->AddDependency(consumer_pid, bo.pipeline_id);
 	}
+
+	std::vector<uint32_t> union_branch_pids;
+	union_branch_pids.reserve(branch_outs.size());
+	for (const auto &bo : branch_outs)
+		union_branch_pids.push_back(bo.pipeline_id);
+	lctx.builder->MergeMetaPipelinesIntoFirst(union_branch_pids);
+	lctx.builder->AddDependency(consumer_pid, union_branch_pids.front());
 
 	out.pipeline_id = consumer_pid;
 	out.cols = std::move(target_cols);
@@ -1969,7 +1975,8 @@ CompileWindowNode(const PhysicalWindow &window,
 		const pipeline::OperatorId win_src_op_id = lctx.builder->AllocOperatorId();
 		const pipeline::SharedChannelId win_ch_id = lctx.builder->AllocChannel(win_src_op_id);
 
-		for (uint32_t dep_pid : child_pipe.depends_on)
+		const uint32_t union_rep_pid = child_pipe.depends_on.front();
+		for (uint32_t dep_pid : lctx.builder->MetaPipelineMembers(union_rep_pid))
 		{
 			DraftPipeline &dep_pipe = lctx.builder->Pipeline(dep_pid);
 			const yaap::core::RelOffset branch_layout_off = dep_pipe.sink.body.materialize.layout;

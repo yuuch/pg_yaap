@@ -489,7 +489,7 @@ LeaderOutputSession::Init(ExecCtx ctx,
                           QueryDesc *query_desc,
                           PipelineSharedControl *control,
                           DsmTaskQueue *queue,
-                          uint32_t output_run_event_id,
+                          uint32_t output_meta_pipeline_id,
                           bool ring_needed,
                           const SchemaDescriptor *input_schema,
                           const TupleDataLayout *layout,
@@ -504,7 +504,7 @@ LeaderOutputSession::Init(ExecCtx ctx,
 	snapshot_ = query_desc != nullptr ? query_desc->snapshot : nullptr;
 	control_ = control;
 	queue_ = queue;
-	output_run_event_id_ = output_run_event_id;
+	output_meta_pipeline_id_ = output_meta_pipeline_id;
 	schema_ = input_schema;
 	layout_ = layout;
 	layout_dp_ = layout_dp;
@@ -650,12 +650,12 @@ LeaderOutputSession::SignalReceiverDoneLocked()
 	}
 	pg_atomic_write_u32(&shared_payload_->ready_slots_approx, 0);
 
-	if (control_ != nullptr && DsaPointerIsValid(control_->event_states_root) &&
-		output_run_event_id_ < control_->event_count)
+	if (control_ != nullptr && DsaPointerIsValid(control_->meta_pipeline_states_root) &&
+		output_meta_pipeline_id_ < control_->meta_pipeline_count)
 	{
-		auto *events = static_cast<EventShmState *>(
-			dsa_get_address(ctx_.dsa, control_->event_states_root));
-		pg_atomic_write_u32(&events[output_run_event_id_].sink_saturated, 1);
+		auto *metas = static_cast<MetaPipelineShmState *>(
+			dsa_get_address(ctx_.dsa, control_->meta_pipeline_states_root));
+		pg_atomic_write_u32(&metas[output_meta_pipeline_id_].sink_saturated, 1);
 	}
 }
 

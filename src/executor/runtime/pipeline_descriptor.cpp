@@ -242,6 +242,7 @@ ReconstructOp(const OpDescriptor &op,
 
 		case OpKind::HASH_JOIN:
 		case OpKind::HASH_JOIN_PROBE:
+		case OpKind::HASH_JOIN_SOURCE:
 		{
 			auto join = std::make_unique<ExecHashJoin>(
 				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.hash_join.left_key_layout),
@@ -278,6 +279,8 @@ ReconstructOp(const OpDescriptor &op,
 			join->set_has_partition_probe(op.body.hash_join.has_partition_probe != 0);
 			if (op.kind == OpKind::HASH_JOIN_PROBE)
 				return std::make_unique<ExecHashJoinProbe>(std::move(join));
+			if (op.kind == OpKind::HASH_JOIN_SOURCE)
+				return std::make_unique<ExecHashJoinSource>(std::move(join));
 			return join;
 		}
 
@@ -309,7 +312,9 @@ BindChannelsForReconstructedOp(ExecOperator &op,
 		: nullptr;
 	op.BindSharedChannels(primary, secondary);
 	if (desc.kind == OpKind::HASH_JOIN_PROBE)
-		static_cast<ExecHashJoinProbe &>(op).join().BindSharedChannels(primary, nullptr);
+		static_cast<ExecHashJoinProbe &>(op).join().BindSharedChannels(primary, secondary);
+	if (desc.kind == OpKind::HASH_JOIN_SOURCE)
+		static_cast<ExecHashJoinSource &>(op).join().BindSharedChannels(primary, secondary);
 }
 
 }  /* namespace */
@@ -530,6 +535,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 			channels[c].producer_stage_id = spec.producer_stage_id;
 			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
 			channels[c].payload_borrowed = borrowed;
+			pg_atomic_init_u32(&channels[c].remaining_consumers, spec.consumer_count);
 			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
 		}
 	}
@@ -551,13 +557,13 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 bool
 FindPublishedOutputSink(dsa_area *dsa,
                         const PipelineSharedControl *ctl,
-                        uint32_t &out_run_event_id,
+                        uint32_t &out_meta_pipeline_id,
                         const SchemaDescriptor *&out_schema,
                         const TupleDataLayout *&out_layout,
                         dsa_pointer &out_layout_dp,
                         dsa_pointer &out_payload_dp)
 {
-	out_run_event_id = 0;
+	out_meta_pipeline_id = 0;
 	out_schema = nullptr;
 	out_layout = nullptr;
 	out_layout_dp = InvalidDsaPointer;
@@ -593,7 +599,7 @@ FindPublishedOutputSink(dsa_area *dsa,
 		const OpDescriptor &sink = stages[ps.stage_offset + ps.stage_count - 1];
 		if (sink.kind == OpKind::OUTPUT)
 		{
-			out_run_event_id = static_cast<uint32_t>(ps.pipeline_id) * 3u;
+			out_meta_pipeline_id = ps.meta_pipeline_id;
 			out_schema = ResolveArenaSchema(plan_base, plan_bytes, sink.body.output.input_schema);
 			out_layout = ResolveArenaLayout(plan_base, plan_bytes, sink.body.output.layout);
 			out_layout_dp = ResolveArenaDsaPointer(ctl->plan_image_aligned_dp, sink.body.output.layout);
@@ -767,6 +773,7 @@ AttachOperatorKernels(const void *plan_image_base,
 
 		auto pipeline = std::make_unique<Pipeline>();
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
+		pipeline->meta_pipeline_id = ps.meta_pipeline_id;
 		pipeline->source = attach_stage(*pipeline, stages[ps.stage_offset]);
 		for (uint32_t i = 1; i + 1 < ps.stage_count; ++i)
 			pipeline->ops.push_back(attach_stage(*pipeline, stages[ps.stage_offset + i]));
@@ -823,6 +830,7 @@ OpKindName(OpKind kind) noexcept
 		case OpKind::EXPAND_ROWS: return "EXPAND_ROWS";
 		case OpKind::PROJECTION: return "PROJECTION";
 		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
+		case OpKind::HASH_JOIN_SOURCE: return "HASH_JOIN_SOURCE";
 		case OpKind::MATERIALIZE: return "MATERIALIZE";
 		case OpKind::WINDOW: return "WINDOW";
 		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";

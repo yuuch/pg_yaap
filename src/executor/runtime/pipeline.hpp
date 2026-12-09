@@ -4,10 +4,8 @@
  * runtime/pipeline.hpp
  *
  * Pipeline aggregate: a maximal chain of PhysicalOperators executable without
- * a blocking boundary (one source, zero or more streaming operators, one sink).
- * Reconstructed stage operators are owned by `owned_stages` so their virtual
- * destructors execute deterministically before the owning MemoryContext is
- * reset or deleted.
+ * a blocking boundary (one source, zero or more streaming operators, one sink),
+ * belonging to a MetaPipeline that owns the shared sink lifecycle.
  */
 
 #include <cstdint>
@@ -22,10 +20,11 @@ namespace pg_yaap {
 namespace pipeline {
 
 struct Pipeline : public PgMemoryContextObject {
-	PipelineId                                  id     = INVALID_PIPELINE_ID;
-	ExecOperator                           *source = nullptr;
+	PipelineId                              id               = INVALID_PIPELINE_ID;
+	uint32_t                                meta_pipeline_id = UINT32_MAX;
+	ExecOperator                           *source           = nullptr;
 	PgVector<ExecOperator *>                ops;
-	ExecOperator                           *sink   = nullptr;
+	ExecOperator                           *sink             = nullptr;
 	PgVector<std::unique_ptr<ExecOperator>> owned_stages;
 
 	ExecOperator *OwnStage(std::unique_ptr<ExecOperator> op)

@@ -135,11 +135,18 @@ public:
 						OperatorState &state, PipelineChunk &out);
 	void DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t &cursor,
 						  uint32_t end, OperatorState &state, PipelineChunk &out);
+	OperatorWorkBatchPlan PlanNextOperatorWork(ExecCtx &ctx, uint32_t max_workers) override;
+	void ExecuteOperatorWorkTask(ExecCtx &ctx,
+	                             uint8_t op_work_kind,
+	                             uint16_t generation,
+	                             uint32_t task_index,
+	                             uint32_t partition_id) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
-	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAtQueryEnd(ctx); }
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
 	void ReleaseBuildPayloadAtQueryEnd(ExecCtx &ctx);
+	void ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end);
 	bool EvictUnusedBuildSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude);
 	void ReleaseBuildPartitionAfterProbe(ExecCtx &ctx, uint32_t partition_id);
 

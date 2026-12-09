@@ -1,9 +1,9 @@
 #pragma once
 
 /* Complete tasks are claimed from the shared queue by any idle executor.
- * RUN owns its private state until completion and publishes sink partials before
- * completing the event counter. Subsequent COMBINE tasks resolve shared data;
- * they never depend on the process that executed RUN. */
+ * PIPELINE_RUN leases an exclusive MetaPipeline partial-state slot [0, W),
+ * runs an iterative DuckDB-style push PipelineExecutor loop, publishes sink
+ * partials, and releases the slot before completing the event counter. */
 
 #include <cstdint>
 #include <memory>
@@ -40,7 +40,7 @@ struct LocalStageStatDelta {
 	uint64_t calls = 0;
 };
 
-/* Private execution state owned exclusively by one claimed RUN task. */
+/* Private execution state owned exclusively by one claimed PIPELINE_RUN task. */
 struct RunTaskExecState : PgMemoryContextObject {
 	std::unique_ptr<LocalSourceState> local_source;
 	std::unique_ptr<LocalSinkState> local_sink;
@@ -49,6 +49,8 @@ struct RunTaskExecState : PgMemoryContextObject {
 	/* Every non-in-place intermediate operator owns a dedicated output chunk
 	 * so downstream operators never alias or clobber a resumable input batch. */
 	PgVector<ChunkLease> run_op_outputs;
+	PgVector<PipelineChunk *> stage_inputs;
+	PgVector<size_t> in_process_ops;
 	PgVector<LocalStageStatDelta> local_stage_stats;
 	uint64_t run_op_output_bytes = 0;
 	bool source_exhausted = false;
@@ -82,7 +84,7 @@ enum class TaskExecutionResult : uint8_t {
 
 class Task : public PgMemoryContextObject {
 public:
-	Task(EventId event_id, TaskKind kind, Pipeline *pipeline,
+	Task(EventId event_id, EventAction action, Pipeline *pipeline,
 	     WorkerTaskRuntime *runtime, uint32_t task_index,
 	     uint32_t partition_id = UINT32_MAX);
 	virtual ~Task() = default;
@@ -93,7 +95,7 @@ public:
 	virtual TaskExecutionResult Execute() = 0;
 
 	EventId event_id() const { return event_id_; }
-	TaskKind kind() const { return kind_; }
+	EventAction action() const { return action_; }
 	Pipeline *pipeline() const { return pipeline_; }
 	WorkerTaskRuntime *runtime() const { return runtime_; }
 	uint32_t task_index() const { return task_index_; }
@@ -101,7 +103,7 @@ public:
 
 protected:
 	EventId event_id_;
-	TaskKind kind_;
+	EventAction action_;
 	Pipeline *pipeline_;
 	WorkerTaskRuntime *runtime_;
 	uint32_t task_index_;
@@ -111,15 +113,26 @@ protected:
 class PipelineRunTask final : public Task {
 public:
 	PipelineRunTask(EventId event_id, Pipeline *pipeline,
-	                WorkerTaskRuntime *runtime, uint32_t task_index,
-	                RunSubKind sub_kind = RunSubKind::STREAM_SOURCE,
-	                uint8_t stage_op = 0);
+	                WorkerTaskRuntime *runtime, uint32_t task_index);
+
+	TaskExecutionResult Execute() override;
+};
+
+class OperatorWorkTask final : public Task {
+public:
+	OperatorWorkTask(EventId event_id, Pipeline *pipeline,
+	                 WorkerTaskRuntime *runtime, uint32_t task_index,
+	                 uint32_t partition_id, EventStageRole stage_role,
+	                 uint16_t stage_op_idx, uint8_t op_work_kind,
+	                 uint16_t generation);
 
 	TaskExecutionResult Execute() override;
 
 private:
-	RunSubKind sub_kind_ = RunSubKind::STREAM_SOURCE;
-	uint8_t stage_op_ = 0;
+	EventStageRole stage_role_;
+	uint16_t stage_op_idx_;
+	uint8_t op_work_kind_;
+	uint16_t generation_;
 };
 
 class PipelineCombineTask final : public Task {
@@ -134,8 +147,8 @@ public:
 class PipelineFinalizeTask final : public Task {
 public:
 	PipelineFinalizeTask(EventId event_id, Pipeline *pipeline,
-						 WorkerTaskRuntime *runtime, uint32_t task_index,
-						 uint32_t partition_id = UINT32_MAX);
+	                     WorkerTaskRuntime *runtime, uint32_t task_index,
+	                     uint32_t partition_id = UINT32_MAX);
 
 	TaskExecutionResult Execute() override;
 };

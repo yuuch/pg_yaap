@@ -4,9 +4,11 @@
  * runtime/exec_operator.hpp
  *
  * Unified ExecOperator base class fusing Source / Operator / Sink roles
- * via IsSource() / IsSink() flags.
+ * via IsSource() / IsSink() flags, plus lightweight metadata-only work batch
+ * planning for EventAction::OPERATOR_WORK and multi-wave Source operators.
  */
 
+#include <cstdint>
 #include <memory>
 
 #include "common/memory.hpp"
@@ -41,14 +43,30 @@ enum class ExecOperatorType : uint8_t {
 	EXPAND_ROWS,
 	PROJECTION,
 	HASH_JOIN_PROBE,
+	HASH_JOIN_SOURCE,
 	WINDOW,
 };
 
 struct Pipeline;
 
-struct OperatorSubStagePlan {
-	RunSubKind sub_kind = RunSubKind::STREAM_SOURCE;
-	uint32_t   task_count = 0;
+/* Lightweight metadata-only work batch returned by an operator during an
+ * OPERATOR_WORK event. Actual computation/I/O runs in ExecuteOperatorWorkTask. */
+struct OperatorWorkBatchPlan {
+	uint32_t task_count = 0;
+	uint32_t max_concurrency = 0;
+	uint8_t  op_work_kind = 0;
+	bool     partitioned = false;
+};
+
+/* Lightweight metadata-only wave plan returned by a multi-wave Source (such as
+ * ExecHashJoinSource). Either dispatches an OPERATOR_WORK preparation wave on
+ * the source operator or dispatches a standard PIPELINE_RUN streaming wave. */
+struct SourceWavePlan {
+	uint32_t task_count = 0;
+	uint32_t max_concurrency = 0;
+	uint8_t  op_work_kind = 0;
+	bool     is_stream_wave = true;
+	bool     partitioned = false;
 };
 
 class ExecOperator : public PgMemoryContextObject {
@@ -61,12 +79,13 @@ public:
 	virtual bool IsSource() const { return false; }
 	virtual bool IsSink() const { return false; }
 	virtual bool ParallelSource() const { return false; }
+	virtual bool HasMultiWaveSource() const { return false; }
 	virtual bool SupportsInPlace() const { return false; }
 	virtual bool AcceptsEncodedVectors() const { return false; }
 	virtual bool RequiresExclusivePipelineRun() const { return false; }
 	virtual bool HasFinalExecute() const { return false; }
-	/* Stateful or multi-batch fanout operators downstream of LIMIT must finish
-	 * draining current/post-stream state before the pipeline marks sink_saturated. */
+	/* Stateful operators downstream of LIMIT must finish draining current
+	 * state before the MetaPipeline marks sink_saturated. */
 	virtual bool BlocksUpstreamEarlySaturation() const { return HasFinalExecute(); }
 	virtual bool EmitsEarlySaturationOnFinish() const { return false; }
 	virtual bool CanShortCircuitBeforeSource() const { return false; }
@@ -75,38 +94,35 @@ public:
 	virtual void InitializeSharedOperatorState(ExecCtx &ctx) { (void) ctx; }
 	virtual void InitializeSharedSinkState(ExecCtx &ctx) { (void) ctx; }
 
-	virtual void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) {
-		(void) ctx;
-		(void) run_tasks;
-	}
-	virtual OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &ctx, uint32_t max_workers) {
+	/* Generic operator-owned work batch planner (MUST NOT perform heavy I/O,
+	 * tuple copying, repartitioning, or hash construction). */
+	virtual OperatorWorkBatchPlan PlanNextOperatorWork(ExecCtx &ctx, uint32_t max_workers) {
 		(void) ctx;
 		(void) max_workers;
-		return {RunSubKind::STREAM_SOURCE, 0};
+		return {};
 	}
-	virtual OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &ctx,
-	                                                    uint32_t max_prep_workers,
-	                                                    uint32_t max_emit_workers) {
+	virtual SourceWavePlan PlanNextSourceWave(ExecCtx &ctx,
+	                                          uint32_t max_prep_workers,
+	                                          uint32_t max_emit_workers,
+	                                          bool sink_saturated) {
 		(void) ctx;
 		(void) max_prep_workers;
 		(void) max_emit_workers;
-		return {RunSubKind::STREAM_SOURCE, 0};
+		(void) sink_saturated;
+		return {};
 	}
-	virtual void ExecutePrepareTask(ExecCtx &ctx, uint32_t task_index) {
+	virtual void ExecuteOperatorWorkTask(ExecCtx &ctx,
+	                                     uint8_t op_work_kind,
+	                                     uint16_t generation,
+	                                     uint32_t task_index,
+	                                     uint32_t partition_id) {
 		(void) ctx;
+		(void) op_work_kind;
+		(void) generation;
 		(void) task_index;
+		(void) partition_id;
 	}
-	virtual std::unique_ptr<LocalSourceState> GetDrainState(ExecCtx &ctx) {
-		(void) ctx;
-		return nullptr;
-	}
-	virtual SourceResultType DrainOutput(ExecCtx &ctx, PipelineChunk &out, LocalSourceState &state) {
-		(void) ctx;
-		(void) out;
-		(void) state;
-		return SourceResultType::FINISHED;
-	}
-	virtual void AbandonPostStreamDrain(ExecCtx &ctx) { (void) ctx; }
+
 	virtual bool IsSinkSaturated(ExecCtx &ctx) const {
 		(void) ctx;
 		return false;

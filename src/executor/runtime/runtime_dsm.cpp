@@ -134,6 +134,9 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->leader_pid = MyProcPid;
 	control->leader_proc = MyProc;
 	pg_atomic_init_u32(&control->shutdown_requested, 0);
+	control->meta_pipeline_states_root = InvalidDsaPointer;
+	control->meta_slot_locks_root = InvalidDsaPointer;
+	control->meta_pipeline_count = 0;
 	control->event_states_root = InvalidDsaPointer;
 	control->event_successors_root = InvalidDsaPointer;
 	control->event_drain_order_root = InvalidDsaPointer;

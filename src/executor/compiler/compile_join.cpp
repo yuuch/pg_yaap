@@ -1015,9 +1015,12 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 
 	const pipeline::OperatorId hj_op_id = lctx.builder->AllocOperatorId();
 	const pipeline::SharedChannelId hj_ch_id = lctx.builder->AllocChannel(hj_op_id);
+	const pipeline::SharedChannelId probe_ch_id = use_partition_probe
+		? lctx.builder->AllocChannel(hj_op_id)
+		: pipeline::kInvalidRuntimeId;
 	hj_desc.operator_id = hj_op_id;
 	hj_desc.shared_channel_id = hj_ch_id;
-	hj_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
+	hj_desc.secondary_channel_id = probe_ch_id;
 	lctx.builder->SetSinkPrebuilt(build_pid, hj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
 	if (use_partition_probe)
@@ -1026,8 +1029,15 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		probe_desc.kind = pipeline::OpKind::HASH_JOIN_PROBE;
 		probe_desc.operator_id = lctx.builder->AllocOperatorId();
 		probe_desc.shared_channel_id = hj_ch_id;
-		probe_desc.secondary_channel_id = lctx.builder->AllocChannel(probe_desc.operator_id);
+		probe_desc.secondary_channel_id = probe_ch_id;
 		lctx.builder->AppendMidOpPrebuilt(probe_pid, probe_desc);
+
+		pipeline::OpDescriptor src_desc = hj_desc;
+		src_desc.kind = pipeline::OpKind::HASH_JOIN_SOURCE;
+		src_desc.operator_id = lctx.builder->AllocOperatorId();
+		src_desc.shared_channel_id = hj_ch_id;
+		src_desc.secondary_channel_id = probe_ch_id;
+		(void) lctx.builder->CreateChildSourcePipeline(probe_pid, src_desc);
 	}
 	else
 	{

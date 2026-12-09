@@ -433,10 +433,126 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             """,
             ordered=True,
         ),
+
+        # --- DuckDB-style MetaPipeline, Multi-Producer Shared Sink & 3-Role Hybrid Hash Join ---
+        DiffCase(
+            "meta_union_all_3branch_shared_agg",
+            "meta_pipeline",
+            """
+            SELECT grp, COUNT(*), SUM(val)
+            FROM (
+                SELECT grp, val FROM rq.chunk_2047 WHERE val IS NOT NULL
+                UNION ALL
+                SELECT grp, val FROM rq.chunk_2048
+                UNION ALL
+                SELECT grp % 16 AS grp, val FROM rq.chunk_4097
+            ) u
+            GROUP BY grp
+            ORDER BY grp
+            """,
+            ordered=True,
+            gucs={"pg_yaap.parallel_max_workers": "4"},
+        ),
+        DiffCase(
+            "meta_union_all_window_fusion",
+            "meta_pipeline",
+            """
+            SELECT grp, id, val,
+                   ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC, val ASC) AS rn,
+                   SUM(val) OVER (PARTITION BY grp ORDER BY id ASC, val ASC) AS rsum
+            FROM (
+                SELECT id, grp, val FROM rq.chunk_2048 WHERE id <= 40
+                UNION ALL
+                SELECT id + 10000 AS id, grp, val FROM rq.chunk_2049 WHERE id <= 40 AND val IS NOT NULL
+            ) u
+            ORDER BY grp, rn
+            """,
+            ordered=True,
+            gucs={"pg_yaap.parallel_max_workers": "4"},
+        ),
+        DiffCase(
+            "meta_union_all_limit_early_saturation",
+            "meta_pipeline",
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 AS x FROM rq.chunk_2048
+                UNION ALL
+                SELECT 1 AS x FROM rq.chunk_4097
+                LIMIT 17
+            ) s
+            """,
+            gucs={"pg_yaap.parallel_max_workers": "4"},
+        ),
+        DiffCase(
+            "hybrid_chained_3way_fanout_w4",
+            "meta_pipeline",
+            "SELECT COUNT(*), SUM(s.id), SUM(j1.v1), SUM(j2.v2), SUM(j3.v3) "
+            "FROM rq.fanout_src s "
+            "LEFT JOIN rq.fanout_j1 j1 ON s.k1 = j1.k1 "
+            "LEFT JOIN rq.fanout_j2 j2 ON s.k2 = j2.k2 "
+            "LEFT JOIN rq.fanout_j3 j3 ON s.k3 = j3.k3",
+            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+        ),
+        DiffCase(
+            "hybrid_right_full_chained_w4",
+            "meta_pipeline",
+            """
+            SELECT COALESCE(l.k, r.k, t.k, -1) AS ck,
+                   COUNT(*),
+                   SUM(COALESCE(l.v1, 0)),
+                   SUM(COALESCE(r.v2, 0)),
+                   COUNT(t.weight),
+                   SUM(COALESCE(t.weight, 0.00))
+            FROM rq.j_left l
+            RIGHT JOIN rq.j_right r ON l.k = r.k
+            FULL OUTER JOIN rq.j_third t ON r.k = t.k
+            GROUP BY COALESCE(l.k, r.k, t.k, -1)
+            ORDER BY ck
+            """,
+            ordered=True,
+            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+        ),
+        DiffCase(
+            "hybrid_join_limit_early_saturation",
+            "meta_pipeline",
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 AS one
+                FROM rq.chunk_2048 a
+                JOIN rq.chunk_4097 b ON a.grp = (b.grp % 16)
+                LIMIT 11
+            ) q
+            """,
+            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+        ),
+        DiffCase(
+            "hybrid_join_limit_zero_cleanup",
+            "meta_pipeline",
+            "SELECT a.id, b.val FROM rq.chunk_2048 a JOIN rq.chunk_4097 b ON a.id = b.id LIMIT 0",
+            ordered=True,
+            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "on"},
+        ),
+        DiffCase(
+            "multi_consumer_union_into_non_hybrid_join",
+            "meta_pipeline",
+            """
+            SELECT u.grp, COUNT(*), SUM(u.val + j.v1)
+            FROM (
+                SELECT grp, val FROM rq.chunk_2048 WHERE id <= 200
+                UNION ALL
+                SELECT grp, val FROM rq.chunk_2049 WHERE id <= 200 AND val IS NOT NULL
+            ) u
+            JOIN rq.fanout_j1 j ON u.grp = j.k1
+            GROUP BY u.grp
+            ORDER BY u.grp
+            """,
+            ordered=True,
+            gucs={"pg_yaap.parallel_max_workers": "4", "pg_yaap.hash_join_partition_probe": "off"},
+        ),
     ]
 
     if profile == "smoke":
-        # Fast curated subset (~12 cases) covering all major layers for Smoke CI
+        # Fast curated subset (~18 cases) covering all major layers for Smoke CI
         smoke_ids = {
             "chunk_empty_agg",
             "chunk_2049_boundary",
@@ -452,6 +568,10 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             "fb_for_update",
             "tpch_q1",
             "tpch_q3",
+            "meta_union_all_3branch_shared_agg",
+            "meta_union_all_window_fusion",
+            "hybrid_chained_3way_fanout_w4",
+            "hybrid_right_full_chained_w4",
         }
         return [c for c in cases if c.case_id in smoke_ids]
     return cases

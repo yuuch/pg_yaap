@@ -14,58 +14,100 @@ constexpr bool HashJoinProbeShouldSpillTail(uint32_t active, uint32_t limit,
 		resident > hard_limit - allocation_headroom);
 }
 
-/* Hybrid radix probe: resident partitions match while input streams through;
- * FinalExecute drains only deferred partition pairs after the shared EOF barrier. */
+/* Role 1 (Build Prep) helpers invoked by ExecHashJoin's explicit compiled
+ * OPERATOR_WORK event after Build SINK_FINALIZE completes. */
+OperatorWorkBatchPlan PlanHashJoinBuildPrepWork(ExecCtx &ctx,
+                                                ExecHashJoin &join,
+                                                uint32_t max_workers);
+void ExecuteHashJoinBuildPrepWorkTask(ExecCtx &ctx,
+                                      ExecHashJoin &join,
+                                      uint8_t op_work_kind,
+                                      uint16_t generation,
+                                      uint32_t task_index,
+                                      uint32_t partition_id);
+void ReleaseHashJoinProbePayloadAtQueryEnd(ExecCtx &ctx, ExecHashJoin &join);
+
+/* Role 2 (Pure Streaming Probe Mid-Operator):
+ * Probes the initial resident batch during streaming execution, appends
+ * non-resident probe rows to local segmented partition writers, and seals/
+ * publishes deferred probe segment chains in FinalExecute. */
 class ExecHashJoinProbe final : public ExecOperator {
 public:
 	explicit ExecHashJoinProbe(std::unique_ptr<ExecHashJoin> join)
-		: ExecOperator(ExecOperatorType::HASH_JOIN_PROBE), owned_join_(std::move(join)),
-		  join_(owned_join_.get()) {}
+		: ExecOperator(ExecOperatorType::HASH_JOIN_PROBE)
+		, owned_join_(std::move(join))
+		, join_(owned_join_.get()) {}
 
-	bool IsSource() const override { return true; }
-	bool IsSink() const override { return true; }
-	bool ParallelSource() const override { return true; }
+	bool IsSource() const override { return false; }
+	bool IsSink() const override { return false; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	bool HasFinalExecute() const override { return true; }
 	bool BlocksUpstreamEarlySaturation() const override { return true; }
 	int MaxThreads(ExecCtx &ctx) const override;
-	void InitializeSharedOperatorState(ExecCtx &ctx) override { InitializeSharedSinkState(ctx); }
-	void InitializeSharedSinkState(ExecCtx &ctx) override;
-	void InitializeHybrid(ExecCtx &ctx, uint32_t participants);
-	void ActivateOperatorRun(ExecCtx &ctx, uint32_t run_tasks) override {
-		InitializeHybrid(ctx, run_tasks);
-	}
-	OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &ctx, uint32_t max_workers) override;
-	OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &ctx,
-	                                            uint32_t max_prep_workers,
-	                                            uint32_t max_emit_workers) override;
-	void ExecutePrepareTask(ExecCtx &ctx, uint32_t task_index) override;
-	std::unique_ptr<LocalSourceState> GetDrainState(ExecCtx &ctx) override;
-	SourceResultType DrainOutput(ExecCtx &ctx, PipelineChunk &out, LocalSourceState &state) override;
-	void AbandonPostStreamDrain(ExecCtx &ctx) override;
+
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out,
 	                           OperatorState &state) override;
-	OperatorResultType FinalExecute(ExecCtx &ctx, PipelineChunk &out, OperatorState &state) override;
-	std::unique_ptr<GlobalSinkState> GetGlobalSinkState(ExecCtx &ctx) override;
-	std::unique_ptr<LocalSinkState> GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &global) override;
-	SinkResultType SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;
-	SinkCombineResultType Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
-	SinkCombineResultType FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input) override {
-		return Combine(ctx, input);
-	}
-	bool CombineIsTrivial() const override { return true; }
-	SinkFinalizeType Finalize(ExecCtx &ctx, GlobalSinkState &state) override;
-	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
-	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
-	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
-	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	OperatorResultType FinalExecute(ExecCtx &ctx, PipelineChunk &out,
+	                                OperatorState &state) override;
+
+	/* ExecHashJoinSource owns post-probe batch & build payload retirement. */
+	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { (void) ctx; }
 	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
+
 	struct SharedChannelState *payload_channel() const noexcept override {
 		return secondary_channel();
 	}
 
 	ExecHashJoin &join() const { return *join_; }
+
+private:
+	std::unique_ptr<ExecHashJoin> owned_join_;
+	ExecHashJoin *join_;
+};
+
+/* Role 3 (Genuine Child Source Pipeline Operator):
+ * Compiler-generated child source pipeline in the same MetaPipeline as the
+ * probe pipeline(s). Drives unmatched initial-batch scans and external/deferred
+ * partition batches (including worker-task recursive repartitioning, segment
+ * pinning, hash building, deferred probing, and unmatched build-side scans)
+ * through downstream operators and into the shared MetaPipeline Sink. */
+class ExecHashJoinSource final : public ExecOperator {
+public:
+	explicit ExecHashJoinSource(std::unique_ptr<ExecHashJoin> join)
+		: ExecOperator(ExecOperatorType::HASH_JOIN_SOURCE)
+		, owned_join_(std::move(join))
+		, join_(owned_join_.get()) {}
+
+	bool IsSource() const override { return true; }
+	bool IsSink() const override { return false; }
+	bool ParallelSource() const override { return true; }
+	bool HasMultiWaveSource() const override { return true; }
+	int MaxThreads(ExecCtx &ctx) const override;
+
+	SourceWavePlan PlanNextSourceWave(ExecCtx &ctx,
+	                                  uint32_t max_prep_workers,
+	                                  uint32_t max_emit_workers,
+	                                  bool sink_saturated) override;
+	void ExecuteOperatorWorkTask(ExecCtx &ctx,
+	                             uint8_t op_work_kind,
+	                             uint16_t generation,
+	                             uint32_t task_index,
+	                             uint32_t partition_id) override;
+
+	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &ctx) override;
+	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
+	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
+
+	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
+
+	struct SharedChannelState *payload_channel() const noexcept override {
+		return secondary_channel();
+	}
+
+	ExecHashJoin &join() const { return *join_; }
+
 private:
 	std::unique_ptr<ExecHashJoin> owned_join_;
 	ExecHashJoin *join_;

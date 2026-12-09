@@ -94,6 +94,15 @@ def run_parallel_spill_suite(
             "SELECT id, k, val FROM rq_spill_fact ORDER BY val DESC, id ASC LIMIT 50",
             True,
         ),
+        (
+            "par_chained_hybrid_and_right_full",
+            "SELECT COALESCE(d1.dgrp, d2.dgrp, -1) AS g, COUNT(*), SUM(COALESCE(f.val, 0) + COALESCE(d1.dval, 0) + COALESCE(d2.dval, 0)) "
+            "FROM (SELECT * FROM rq_spill_fact WHERE id <= 6000) f "
+            "RIGHT JOIN (SELECT * FROM rq_spill_dim WHERE k < 3000) d1 ON f.k = d1.k "
+            "FULL OUTER JOIN (SELECT * FROM rq_spill_dim WHERE k >= 1500 AND k < 4500) d2 ON d1.k = d2.k "
+            "GROUP BY COALESCE(d1.dgrp, d2.dgrp, -1) ORDER BY g",
+            True,
+        ),
     ]
     for qid, sql, ordered in worker_queries:
         t0 = time.monotonic()
@@ -187,6 +196,32 @@ def run_parallel_spill_suite(
                 ORDER BY pad DESC, id ASC
             ) s
             LIMIT 25
+            """,
+            True,
+        ),
+        (
+            "spill_chained_hybrid_join",
+            """
+            SELECT d1.dgrp, COUNT(*), SUM(f.val + d1.dval + d2.dval), SUM(length(f.pad) + length(d2.dpad))
+            FROM rq_spill_fact f
+            JOIN rq_spill_dim d1 ON f.k = d1.k
+            JOIN rq_spill_dim d2 ON f.grp = d2.k
+            GROUP BY d1.dgrp
+            ORDER BY d1.dgrp
+            """,
+            True,
+        ),
+        (
+            "spill_full_outer_hybrid_join",
+            """
+            SELECT COALESCE(f.k % 50, d.dgrp, -1) AS g,
+                   COUNT(*),
+                   SUM(COALESCE(f.val, -7)),
+                   SUM(COALESCE(d.dval, -11))
+            FROM (SELECT * FROM rq_spill_fact WHERE id <= 25000) f
+            FULL OUTER JOIN rq_spill_dim d ON f.k = d.k
+            GROUP BY COALESCE(f.k % 50, d.dgrp, -1)
+            ORDER BY g
             """,
             True,
         ),
