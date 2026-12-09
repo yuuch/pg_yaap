@@ -134,7 +134,7 @@ YAAP 接管符合条件的分析查询的优化与执行，通过 PostgreSQL 多
 
 <p align="center"><img src="imgs/execution_trace_q18.svg" alt="TPC-H SF10 Q18 多进程执行时间线" width="840" /></p>
 
-<p><a href="docs/tpch_sf10_q18_trace.json">原始 Trace JSON</a> · <a href="https://ui.perfetto.dev/">Perfetto UI</a> · <a href="docs/execution_trace.md">追踪文档</a></p>
+<p><a href="docs/traces/tpch_sf10_q18_trace.json">原始 Trace JSON</a> · <a href="https://ui.perfetto.dev/">Perfetto UI</a> · <a href="docs/execution_trace.md">追踪文档</a></p>
 
 <p>如需使用 Perfetto，请先下载 JSON 再导入查看。</p>
 
