@@ -652,12 +652,25 @@ ExecCrossProduct::GetOperatorState(ExecCtx &ctx)
 }
 
 void
-ExecCrossProduct::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
+ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 {
 	dsa_pointer payload_dp = shared_payload_dp();
 	CrossProductSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return;
+	if (!force_at_query_end && shared_channel() != nullptr)
+	{
+		uint32 cur = pg_atomic_read_u32(&shared_channel()->remaining_consumers);
+		while (cur > 0)
+		{
+			if (pg_atomic_compare_exchange_u32(&shared_channel()->remaining_consumers, &cur, cur - 1))
+			{
+				if (cur > 1)
+					return;
+				break;
+			}
+		}
+	}
 
 	uint32 expected = 0;
 	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
@@ -692,8 +705,21 @@ ExecCrossProduct::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 	else
 		FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
 	ClearSharedPayloadOnDescriptor(this);
+	shared_payload_dp_ = InvalidDsaPointer;
 	pg_atomic_write_u32(&payload->release_state, 2);
 	dsa_free(ctx.dsa, payload_dp);
+}
+
+void
+ExecCrossProduct::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
+{
+	ReleaseBuildPayloadImpl(ctx, false);
+}
+
+void
+ExecCrossProduct::ReleaseBuildPayloadAtQueryEnd(ExecCtx &ctx)
+{
+	ReleaseBuildPayloadImpl(ctx, true);
 }
 
 OperatorResultType

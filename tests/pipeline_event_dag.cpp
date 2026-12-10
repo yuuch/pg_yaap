@@ -1,5 +1,6 @@
-/* Exercise the production TaskScheduler + DsmTaskQueue Event DAG protocol
- * with real PG atomics across forked processes in shared memory. */
+/* Exercise the production TaskScheduler + DsmTaskQueue explicit Event DAG &
+ * DuckDB-style MetaPipeline protocol with real PG atomics across forked
+ * processes in shared memory. */
 extern "C" {
 #include "postgres.h"
 #include "storage/proc.h"
@@ -12,6 +13,7 @@ extern "C" {
 #include <atomic>
 #include <cassert>
 #include <csetjmp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -19,14 +21,17 @@ extern "C" {
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/exec_operator.hpp"
+#include "runtime/execution_trace.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
-#include "runtime/execution_trace.hpp"
 #include "runtime/task_scheduler.hpp"
 
 /* ---- Minimal PostgreSQL backend stubs ---- */
@@ -208,6 +213,7 @@ struct SharedMockState {
     pg_atomic_uint32 run_done[64];
     pg_atomic_uint32 combine_done[64];
     pg_atomic_uint32 finalize_done[64];
+    pg_atomic_uint32 op_work_done[64];
     pg_atomic_uint32 task_seen[64 * 32];
     pg_atomic_uint32 total_tasks_executed;
 };
@@ -306,12 +312,17 @@ struct TestArena {
 
 using DependencyMap = std::unordered_map<PipelineId, std::vector<PipelineId>>;
 
+/* Build an explicit FrozenCompiledPlan with MetaPipelines (auto-coalescing
+ * pipelines that share the same sink pointer) and explicit EventSpecs, plus
+ * optional sink OPERATOR_WORK post-finalize events (for e.g. Build Prep). */
 static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
     const std::vector<std::unique_ptr<Pipeline>> &pipelines,
-    const DependencyMap &deps = {}) {
+    const DependencyMap &deps = {},
+    const std::unordered_map<PipelineId, bool> &post_finalize_op_work = {}) {
     yaap::core::CompiledPlanArenaBuilder arena;
     (void) arena.ReserveHeader<CompiledPlanHeader>();
-    const auto pipes_slice = arena.AllocateSlice<PipelineSpec>(pipelines.size());
+    const size_t n_pipes = pipelines.size();
+    const auto pipes_slice = arena.AllocateSlice<PipelineSpec>(n_pipes);
     uint32_t total_stages = 0;
     for (const auto &p : pipelines)
         total_stages += static_cast<uint32_t>(2 + p->ops.size());
@@ -321,8 +332,33 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
     auto get_oid = [&](const ExecOperator *op) -> OperatorId {
         return op_ids.emplace(op, static_cast<OperatorId>(op_ids.size())).first->second;
     };
+
+    /* Group pipelines sharing the same sink operator pointer into one MetaPipeline. */
+    std::vector<std::vector<uint32_t>> meta_members;
+    std::unordered_map<const ExecOperator *, uint32_t> sink_to_meta;
+    std::vector<uint32_t> pipe_to_meta(n_pipes, 0);
+    for (size_t i = 0; i < n_pipes; ++i) {
+        const auto *sk = pipelines[i]->sink;
+        auto it = sink_to_meta.find(sk);
+        uint32_t mid = 0;
+        if (it == sink_to_meta.end()) {
+            mid = static_cast<uint32_t>(meta_members.size());
+            sink_to_meta.emplace(sk, mid);
+            meta_members.emplace_back();
+        } else {
+            mid = it->second;
+        }
+        pipe_to_meta[i] = mid;
+        pipelines[i]->meta_pipeline_id = mid;
+        meta_members[mid].push_back(static_cast<uint32_t>(i));
+    }
+
+    const size_t n_metas = meta_members.size();
+    const auto metas_slice = arena.AllocateSlice<MetaPipelineSpec>(n_metas);
+
     StageId next_sid = 0;
-    for (const auto &p : pipelines) {
+    for (size_t i = 0; i < n_pipes; ++i) {
+        const auto &p = pipelines[i];
         const uint32_t stage_offset = next_sid;
         auto emit = [&](const ExecOperator *op) {
             OpDescriptor d{};
@@ -344,9 +380,108 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
         ps.pipeline_id = p->id;
         ps.stage_offset = stage_offset;
         ps.stage_count = next_sid - stage_offset;
+        ps.meta_pipeline_id = pipe_to_meta[i];
         ps.depends_on = deps_slice;
-        arena.MutableSlicePtr(pipes_slice)[p->id] = ps;
+        arena.MutableSlicePtr(pipes_slice)[i] = ps;
     }
+
+    struct DraftEv {
+        EventSpec spec{};
+        std::vector<uint32_t> succs;
+    };
+    std::vector<DraftEv> events;
+    auto add_ev = [&](EventAction action, int32_t pid, uint32_t mid,
+                      StageId sid, OperatorId oid, EventStageRole role) -> uint32_t {
+        const uint32_t eid = static_cast<uint32_t>(events.size());
+        DraftEv ev{};
+        ev.spec.event_id = eid;
+        ev.spec.pipeline_id = pid;
+        ev.spec.meta_pipeline_id = mid;
+        ev.spec.target_stage_id = sid;
+        ev.spec.operator_id = oid;
+        ev.spec.action = action;
+        ev.spec.stage_role = role;
+        ev.spec.stage_op_idx = 0;
+        events.push_back(std::move(ev));
+        return eid;
+    };
+
+    std::vector<uint32_t> pipe_run_ev(n_pipes, UINT32_MAX);
+    std::vector<uint32_t> meta_done_ev(n_metas, UINT32_MAX);
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+
+    const auto *pspecs = arena.MutableSlicePtr(pipes_slice);
+    const auto *stspecs = arena.MutableSlicePtr(stages_slice);
+    for (size_t m = 0; m < n_metas; ++m) {
+        const auto &members = meta_members[m];
+        for (uint32_t fpid : members) {
+            const auto &ps = pspecs[fpid];
+            const auto &src_st = stspecs[ps.stage_offset];
+            pipe_run_ev[fpid] = add_ev(EventAction::PIPELINE_RUN, static_cast<int32_t>(fpid),
+                                       static_cast<uint32_t>(m), src_st.stage_id,
+                                       src_st.operator_id, EventStageRole::SOURCE);
+        }
+        const uint32_t sink_fpid = members.back();
+        const auto &sink_ps = pspecs[sink_fpid];
+        const auto &sink_st = stspecs[sink_ps.stage_offset + sink_ps.stage_count - 1];
+        const uint32_t comb_ev = add_ev(EventAction::SINK_COMBINE, static_cast<int32_t>(sink_fpid),
+                                        static_cast<uint32_t>(m), sink_st.stage_id,
+                                        sink_st.operator_id, EventStageRole::SINK);
+        const uint32_t fin_ev = add_ev(EventAction::SINK_FINALIZE, static_cast<int32_t>(sink_fpid),
+                                       static_cast<uint32_t>(m), sink_st.stage_id,
+                                       sink_st.operator_id, EventStageRole::SINK);
+        for (uint32_t fpid : members)
+            edges.emplace_back(pipe_run_ev[fpid], comb_ev);
+        edges.emplace_back(comb_ev, fin_ev);
+
+        uint32_t done_ev = fin_ev;
+        auto ow_it = post_finalize_op_work.find(static_cast<PipelineId>(sink_fpid));
+        if (ow_it != post_finalize_op_work.end() && ow_it->second) {
+            const uint32_t prep_ev = add_ev(EventAction::OPERATOR_WORK, static_cast<int32_t>(sink_fpid),
+                                            static_cast<uint32_t>(m), sink_st.stage_id,
+                                            sink_st.operator_id, EventStageRole::SINK);
+            edges.emplace_back(fin_ev, prep_ev);
+            done_ev = prep_ev;
+        }
+        meta_done_ev[m] = done_ev;
+
+        MetaPipelineSpec ms{};
+        ms.meta_pipeline_id = static_cast<uint32_t>(m);
+        ms.sink_pipeline_id = static_cast<int32_t>(sink_fpid);
+        ms.sink_channel_id = kInvalidRuntimeId;
+        ms.sink_operator_id = sink_st.operator_id;
+        ms.completion_event_id = done_ev;
+        ms.pipelines = arena.AppendSlice(members.data(), members.size());
+        arena.MutableSlicePtr(metas_slice)[m] = ms;
+    }
+
+    for (size_t i = 0; i < n_pipes; ++i) {
+        auto it = deps.find(pipelines[i]->id);
+        if (it == deps.end())
+            continue;
+        for (PipelineId dep_pid : it->second) {
+            const uint32_t dep_idx = static_cast<uint32_t>(dep_pid);
+            assert(dep_idx < n_pipes);
+            if (pipe_to_meta[dep_idx] == pipe_to_meta[i])
+                edges.emplace_back(pipe_run_ev[dep_idx], pipe_run_ev[i]);
+            else
+                edges.emplace_back(meta_done_ev[pipe_to_meta[dep_idx]], pipe_run_ev[i]);
+        }
+    }
+
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    for (const auto &[u, v] : edges) {
+        events[u].succs.push_back(v);
+        events[v].spec.initial_deps += 1;
+    }
+
+    const auto events_slice = arena.AllocateSlice<EventSpec>(events.size());
+    for (size_t e = 0; e < events.size(); ++e) {
+        events[e].spec.successors = arena.AppendSlice(events[e].succs.data(), events[e].succs.size());
+        arena.MutableSlicePtr(events_slice)[e] = events[e].spec;
+    }
+
     const uint32_t total_bytes = static_cast<uint32_t>(
         yaap::core::AlignedByteBuffer::AlignUp(arena.CurrentBytes(), yaap::core::kCompiledPlanAlignment));
     auto *hdr = arena.MutableHeader<CompiledPlanHeader>();
@@ -354,25 +489,27 @@ static yaap::core::FrozenCompiledPlan BuildCompiledPlan(
     hdr->binary_abi_tag = kCompiledPlanBinaryAbiTag;
     hdr->total_bytes = total_bytes;
     hdr->max_alignment = static_cast<uint32_t>(yaap::core::kCompiledPlanAlignment);
-    hdr->num_pipelines = static_cast<uint32_t>(pipelines.size());
+    hdr->num_pipelines = static_cast<uint32_t>(n_pipes);
+    hdr->num_meta_pipelines = static_cast<uint32_t>(n_metas);
+    hdr->num_events = static_cast<uint32_t>(events.size());
     hdr->num_operators = static_cast<uint32_t>(op_ids.size());
     hdr->num_stages = total_stages;
     hdr->num_shared_channels = 0;
     hdr->num_runtime_filters = 0;
     hdr->_hdr_pad0 = 0;
     hdr->pipelines = pipes_slice;
+    hdr->meta_pipelines = metas_slice;
+    hdr->events = events_slice;
     hdr->stages = stages_slice;
     hdr->channels = {};
     hdr->runtime_filters = {};
     return arena.Freeze();
 }
 
-static bool ExpectBuildError(
-    const std::vector<std::unique_ptr<Pipeline>> &pipelines,
-    const DependencyMap &deps,
+static bool ExpectRawBuildError(
+    const yaap::core::FrozenCompiledPlan &plan,
     ExecCtx &ctx,
     const char *needle) {
-    auto plan = BuildCompiledPlan(pipelines, deps);
     bool caught = false;
     PG_TRY();
     {
@@ -409,28 +546,35 @@ static void TestValidationErrors() {
         p1->id = 1; p1->source = &src; p1->sink = &sink1;
         pipes.push_back(std::move(p0));
         pipes.push_back(std::move(p1));
-        assert(ExpectBuildError(pipes, {{0, {1}}, {1, {0}}}, ctx, "cycle"));
+        auto plan = BuildCompiledPlan(pipes, {{0, {1}}, {1, {0}}});
+        assert(ExpectRawBuildError(plan, ctx, "cycle"));
     }
 
-    /* 2. Out-of-range dependency. */
+    /* 2. Out-of-range event successor. */
     {
         std::vector<std::unique_ptr<Pipeline>> pipes;
         auto p0 = std::make_unique<Pipeline>();
         p0->id = 0; p0->source = &src; p0->sink = &sink0;
         pipes.push_back(std::move(p0));
-        assert(ExpectBuildError(pipes, {{0, {9}}}, ctx, "invalid pipeline dependency"));
-    }
-
-    /* 3. Duplicate sink operator shared by two pipelines. */
-    {
-        std::vector<std::unique_ptr<Pipeline>> pipes;
-        auto p0 = std::make_unique<Pipeline>();
-        p0->id = 0; p0->source = &src; p0->sink = &sink0;
-        auto p1 = std::make_unique<Pipeline>();
-        p1->id = 1; p1->source = &src; p1->sink = &sink0;
-        pipes.push_back(std::move(p0));
-        pipes.push_back(std::move(p1));
-        assert(ExpectBuildError(pipes, {}, ctx, "shared by pipelines"));
+        auto valid_plan = BuildCompiledPlan(pipes);
+        yaap::core::AlignedByteBuffer mutated;
+        mutated.ResizeZero(valid_plan.size());
+        std::memcpy(mutated.data(), valid_plan.data(), valid_plan.size());
+        auto *hdr = reinterpret_cast<CompiledPlanHeader *>(mutated.data());
+        auto *evs = reinterpret_cast<EventSpec *>(mutated.data() + hdr->events.byte_offset);
+        uint32_t *succ0 = reinterpret_cast<uint32_t *>(mutated.data() + evs[0].successors.byte_offset);
+        succ0[0] = 999u;
+        bool caught = false;
+        PG_TRY();
+        {
+            TaskScheduler::BuildEvents(mutated.data(), static_cast<uint32_t>(mutated.size()), ctx);
+        }
+        PG_CATCH();
+        {
+            caught = true;
+        }
+        PG_END_TRY();
+        assert(caught && std::strstr(g_last_error, "out of range") != nullptr);
     }
 }
 
@@ -445,14 +589,12 @@ static void TestDeepZeroTaskChain() {
     PipelineDsmLookup<Pipeline> lookup(nullptr);
     for (uint32_t i = 0; i < kDepth; ++i) {
         srcs.push_back(std::make_unique<MockSourceOp>(1, false));
-        /* Zero combine and zero finalize tasks -> tests iterative zero-task completion. */
         sinks.push_back(std::make_unique<MockSinkOp>(1, SinkTaskPlan{0, 0, false}, SinkTaskPlan{0, 0, false}, true));
         auto p = std::make_unique<Pipeline>();
         p->id = i;
         p->source = srcs.back().get();
         p->sink = sinks.back().get();
         if (i > 0) {
-            /* Duplicate dependency edge must be coalesced to indegree 1. */
             const PipelineId prev = static_cast<PipelineId>(i - 1);
             deps[static_cast<PipelineId>(i)] = {prev, prev};
         }
@@ -462,7 +604,7 @@ static void TestDeepZeroTaskChain() {
     auto plan = BuildCompiledPlan(pipes, deps);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
-    assert(events[3].dependencies_remaining == 1); /* Coalesced duplicate edge. */
+    assert(events[3].dependencies_remaining == 1);
 
     pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
     ExecCtx worker_ctx{nullptr, nullptr, 0, arena.control};
@@ -473,7 +615,7 @@ static void TestDeepZeroTaskChain() {
         scheduler.Advance();
         TaskDescriptor desc{};
         if (arena.queue->TryPop(&desc)) {
-            assert(static_cast<TaskKind>(desc.kind) == TaskKind::RUN);
+            assert(static_cast<EventAction>(desc.action) == EventAction::PIPELINE_RUN);
             assert(desc.pipeline_id == completed_runs);
             ++completed_runs;
             scheduler.CompleteTask(desc.event_id);
@@ -484,12 +626,6 @@ static void TestDeepZeroTaskChain() {
 }
 
 static void TestDiamondAndSmallQueueMultiprocess() {
-    /* Diamond + fan-in/fan-out with 4 forked workers and a tiny 2-slot queue!
-     *   P0 (root, 4 RUN, 8 partitioned COMBINE, 4 partitioned FINALIZE)
-     *   P1 (depends on P0, 4 RUN, 0 COMBINE, 1 FINALIZE)
-     *   P2 (depends on P0, 4 RUN, 4 COMBINE, 1 FINALIZE)
-     *   P3 (fan-in depends on P1 and P2, 4 RUN, 0 COMBINE, 1 FINALIZE)
-     */
     constexpr int kWorkers = 4;
     TestArena arena(2 /* tiny queue capacity < task batch! */, kWorkers);
     ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
@@ -519,8 +655,14 @@ static void TestDiamondAndSmallQueueMultiprocess() {
     for (auto &p : pipes)
         lookup.Register(p->id, p.get());
 
+    /* Mark every MetaPipeline as having used 4 slots so non-trivial combine runs. */
     auto plan = BuildCompiledPlan(pipes, deps);
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
+    auto *metas = static_cast<MetaPipelineShmState *>(
+        dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
+    for (uint32_t m = 0; m < arena.control->meta_pipeline_count; ++m)
+        pg_atomic_write_u32(&metas[m].used_slot_count, kWorkers);
+
     pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
 
     pid_t kids[kWorkers];
@@ -545,8 +687,8 @@ static void TestDiamondAndSmallQueueMultiprocess() {
                 uint32_t exp = 0;
                 assert(pg_atomic_compare_exchange_u32(&arena.mock->task_seen[slot], &exp, 1));
 
-                /* Verify upstream dependency ordering strictly held. */
-                if (static_cast<TaskKind>(desc.kind) == TaskKind::RUN) {
+                const auto act = static_cast<EventAction>(desc.action);
+                if (act == EventAction::PIPELINE_RUN) {
                     if (pid == 1 || pid == 2)
                         assert(pg_atomic_read_membarrier_u32(&arena.mock->finalize_done[0]) == 4);
                     if (pid == 3) {
@@ -554,10 +696,10 @@ static void TestDiamondAndSmallQueueMultiprocess() {
                         assert(pg_atomic_read_membarrier_u32(&arena.mock->finalize_done[2]) == 1);
                     }
                     pg_atomic_fetch_add_u32(&arena.mock->run_done[pid], 1);
-                } else if (static_cast<TaskKind>(desc.kind) == TaskKind::COMBINE) {
+                } else if (act == EventAction::SINK_COMBINE) {
                     assert(pg_atomic_read_membarrier_u32(&arena.mock->run_done[pid]) == kWorkers);
                     pg_atomic_fetch_add_u32(&arena.mock->combine_done[pid], 1);
-                } else if (static_cast<TaskKind>(desc.kind) == TaskKind::FINALIZE) {
+                } else if (act == EventAction::SINK_FINALIZE) {
                     assert(pg_atomic_read_membarrier_u32(&arena.mock->run_done[pid]) == kWorkers);
                     if (pid == 0)
                         assert(pg_atomic_read_membarrier_u32(&arena.mock->combine_done[0]) == 8);
@@ -574,12 +716,6 @@ static void TestDiamondAndSmallQueueMultiprocess() {
     for (pid_t kid : kids)
         WaitChildOk(kid);
 
-    /* Expected total tasks:
-     * P0: 4 RUN + 8 COMBINE + 4 FINALIZE = 16
-     * P1: 4 RUN + 0 COMBINE + 1 FINALIZE = 5
-     * P2: 4 RUN + 4 COMBINE + 1 FINALIZE = 9
-     * P3: 4 RUN + 0 COMBINE + 1 FINALIZE = 5
-     * Total = 35. */
     assert(pg_atomic_read_u32(&arena.mock->total_tasks_executed) == 35);
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
     assert(pg_atomic_read_u32(&arena.mock->leader_wakes) == 1);
@@ -618,7 +754,6 @@ static void TestAbortBlocksSuccessorRelease() {
     TaskDescriptor desc{};
     assert(arena.queue->TryPop(&desc) && desc.pipeline_id == 0);
 
-    /* Abort before completing P0's RUN; successor P1 must never become ready. */
     pg_atomic_write_u32(&arena.control->shutdown_requested, 1);
     assert(!sched.Advance());
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
@@ -627,21 +762,18 @@ static void TestAbortBlocksSuccessorRelease() {
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 6);
 }
 
-static void TestDispatchPriorityFinalizeCombineRun() {
-    /* Three independent pipelines:
-     *   P0: 1 RUN, 0 COMBINE, 1 FINALIZE  -> will be advanced to RUNNING FINALIZE
-     *   P1: 1 RUN, 1 COMBINE, 1 FINALIZE  -> will be advanced to RUNNING COMBINE
-     *   P2: 2 RUN, 0 COMBINE, 1 FINALIZE  -> has RUN still pending when P0 FINALIZE & P1 COMBINE become ready
-     * Verify that DispatchReadyTasks enqueues FINALIZE before COMBINE before RUN. */
+static void TestDispatchPriorityFinalizeCombineOpWorkRun() {
     TestArena arena(16, 4);
     ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
     MockSourceOp src_p0(1, false);
     MockSourceOp src_p1(1, false);
     MockSourceOp src_p2(2, true);
+    MockSourceOp src_p3(1, false);
     MockSinkOp sink_p0(1, {0, 0, false}, {1, 1, false}, true);
     MockSinkOp sink_p1(1, {1, 1, true}, {1, 1, false}, false);
     MockSinkOp sink_p2(2, {0, 0, false}, {1, 1, false}, true);
+    MockSinkOp sink_p3(1, {0, 0, false}, {1, 1, false}, true);
     auto make_pipe = [](PipelineId id, MockSourceOp &src, MockSinkOp &sink) {
         auto p = std::make_unique<Pipeline>();
         p->id = id; p->source = &src; p->sink = &sink;
@@ -650,23 +782,17 @@ static void TestDispatchPriorityFinalizeCombineRun() {
     pipes.push_back(make_pipe(0, src_p0, sink_p0));
     pipes.push_back(make_pipe(1, src_p1, sink_p1));
     pipes.push_back(make_pipe(2, src_p2, sink_p2));
+    pipes.push_back(make_pipe(3, src_p3, sink_p3));
     PipelineDsmLookup<Pipeline> lookup(nullptr);
     for (auto &p : pipes)
         lookup.Register(p->id, p.get());
 
-    auto plan = BuildCompiledPlan(pipes);
+    auto plan = BuildCompiledPlan(pipes, {}, {{1, true}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
+    assert(arena.control->event_count == 13); /* 4*3 + 1 OPERATOR_WORK != 3*N! */
     pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
 
-    /* Manually place P2 RUN (id 6), P1 COMBINE (id 4), P0 FINALIZE (id 2) in RUNNING
-     * with un-dispatched tasks, plus give P2 a higher EventId so linear scan would pick RUN last,
-     * and also add P3 (id 9) with RUN=1 before P0? Better: put P0=RUN, P1=COMBINE, P2=FINALIZE
-     * so linear EventId order (0, 4, 8) is the EXACT OPPOSITE of priority order (8, 4, 0)! */
     auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
-    /* Reset P0..P2 to test reverse EventId order:
-     *   id 0 (P0 RUN):      RUNNING, 1 task remaining
-     *   id 4 (P1 COMBINE):  RUNNING, 1 task remaining
-     *   id 8 (P2 FINALIZE): RUNNING, 1 task remaining */
     for (EventId id = 0; id < arena.control->event_count; ++id) {
         events[id].phase = SharedEventPhase::FINISHED;
         events[id].dependencies_remaining = 0;
@@ -675,42 +801,46 @@ static void TestDispatchPriorityFinalizeCombineRun() {
         pg_atomic_write_u32(&events[id].tasks_remaining, 0);
         pg_atomic_write_u32(&events[id].tasks_in_flight, 0);
     }
-    auto arm = [&](EventId id) {
+    auto arm = [&](EventId id, EventAction act) {
         events[id].phase = SharedEventPhase::RUNNING;
+        events[id].current_dispatch_action = static_cast<uint8_t>(act);
         events[id].task_count = 1;
         events[id].max_concurrency = 1;
         events[id].next_task = 0;
         pg_atomic_write_u32(&events[id].tasks_remaining, 1);
     };
-    arm(0); /* P0 RUN */
-    arm(4); /* P1 COMBINE */
-    arm(8); /* P2 FINALIZE */
+    arm(0, EventAction::PIPELINE_RUN);      /* P0 RUN */
+    arm(6, EventAction::OPERATOR_WORK);     /* P1 BuildPrep OPERATOR_WORK */
+    arm(8, EventAction::SINK_COMBINE);      /* P2 COMBINE */
+    arm(12, EventAction::SINK_FINALIZE);    /* P3 FINALIZE */
 
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
     assert(sched.Advance());
 
-    TaskDescriptor d0{}, d1{}, d2{};
+    TaskDescriptor d0{}, d1{}, d2{}, d3{};
     assert(arena.queue->TryPop(&d0));
     assert(arena.queue->TryPop(&d1));
     assert(arena.queue->TryPop(&d2));
-    assert(static_cast<TaskKind>(d0.kind) == TaskKind::FINALIZE && d0.pipeline_id == 2);
-    assert(static_cast<TaskKind>(d1.kind) == TaskKind::COMBINE && d1.pipeline_id == 1);
-    assert(static_cast<TaskKind>(d2.kind) == TaskKind::RUN && d2.pipeline_id == 0);
+    assert(arena.queue->TryPop(&d3));
+    assert(static_cast<EventAction>(d0.action) == EventAction::SINK_FINALIZE && d0.pipeline_id == 3);
+    assert(static_cast<EventAction>(d1.action) == EventAction::SINK_COMBINE && d1.pipeline_id == 2);
+    assert(static_cast<EventAction>(d2.action) == EventAction::OPERATOR_WORK && d2.pipeline_id == 1);
+    assert(static_cast<EventAction>(d3.action) == EventAction::PIPELINE_RUN && d3.pipeline_id == 0);
 }
 
 static void TestConcurrentPartialWidthAndExclusiveGate() {
     class ExclusiveMockOp final : public ExecOperator {
     public:
-        ExclusiveMockOp(int *activated_count, int *released_count)
+        ExclusiveMockOp(int *init_count, int *released_count)
             : ExecOperator(ExecOperatorType::FILTER),
-              activated_count_(activated_count),
+              init_count_(init_count),
               released_count_(released_count) {}
         bool RequiresExclusivePipelineRun() const override { return true; }
-        void ActivateOperatorRun(ExecCtx &, uint32_t) override { ++(*activated_count_); }
+        void InitializeSharedOperatorState(ExecCtx &) override { ++(*init_count_); }
         void ReleaseAfterConsumerRun(ExecCtx &) override { ++(*released_count_); }
     private:
-        int *activated_count_;
+        int *init_count_;
         int *released_count_;
     };
 
@@ -723,13 +853,10 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     MockSinkOp sink0(4, {0, 0, false}, {0, 0, false}, true);
     MockSinkOp sink1(4, {0, 0, false}, {0, 0, false}, true);
     MockSinkOp sink2(4, {0, 0, false}, {0, 0, false}, true);
-    int activated = 0;
+    int initialized = 0;
     int released = 0;
-    ExclusiveMockOp excl_op(&activated, &released);
+    ExclusiveMockOp excl_op(&initialized, &released);
 
-    /* P0 (exclusive, 2 tasks), P1 (1 task), P2 (1 task).
-     * Reverse EventId scan sees P2 (1/4 workers), P1 (2/4 workers) -> both
-     * activate concurrently! P0 is exclusive while P1/P2 are running -> waits! */
     auto p0 = std::make_unique<Pipeline>();
     p0->id = 0; p0->source = &src_excl; p0->sink = &sink0; p0->ops.push_back(&excl_op);
     auto p1 = std::make_unique<Pipeline>();
@@ -752,17 +879,16 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     TaskScheduler sched(wctx, *arena.queue, lookup);
     assert(sched.Advance());
 
-    /* Both P1 and P2 RUN tasks should be enqueued concurrently; P0 waits. */
     TaskDescriptor d_a{}, d_b{}, d_none{};
     assert(arena.queue->TryPop(&d_a));
     assert(arena.queue->TryPop(&d_b));
     assert(!arena.queue->TryPop(&d_none));
-    assert(activated == 0);
+    assert(initialized == 0);
 
     sched.CompleteTask(d_a.event_id);
     sched.CompleteTask(d_b.event_id);
     assert(sched.Advance());
-    assert(activated == 1);
+    assert(initialized == 1);
     assert(released == 0);
 
     TaskDescriptor e0{}, e1{};
@@ -775,115 +901,273 @@ static void TestConcurrentPartialWidthAndExclusiveGate() {
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
 }
 
-static void TestMultiStageOperatorRunWaves() {
-    class MultiStageMockOp final : public ExecOperator {
+static void TestMetaPipelineSharedSinkMultiWaveAndChainedJoins() {
+    /* Models a chained Hybrid Hash Join plan without any 3*N Event assumption:
+     *   Meta 0 (Build A): P0 (SEQ_SCAN -> BuildSinkA), events: RUN -> COMBINE -> FINALIZE -> OPERATOR_WORK (2 waves!)
+     *   Meta 1 (Probe):   P1 (ProbeStream -> SharedAggSink)
+     *                     P2 (MultiWaveJoinSourceA -> SharedAggSink, depends on P1)
+     *                     P3 (MultiWaveJoinSourceB -> SharedAggSink, depends on P1, P2)
+     *                     events: P1_RUN, P2_RUN, P3_RUN -> SINK_COMBINE -> SINK_FINALIZE (shared once!)
+     */
+    class MultiWaveBuildSink final : public ExecOperator {
     public:
-        MultiStageMockOp() : ExecOperator(ExecOperatorType::FILTER) {}
-        OperatorSubStagePlan NextPreStreamSubStage(ExecCtx &, uint32_t max_workers) override {
-            if (pre_step++ == 0)
-                return {RunSubKind::OP_PREPARE, std::min<uint32_t>(max_workers, 3)};
-            return {RunSubKind::STREAM_SOURCE, 0};
-        }
-        OperatorSubStagePlan NextPostStreamSubStage(ExecCtx &, uint32_t max_prep, uint32_t max_emit) override {
-            ++post_step;
-            if (post_step == 1)
-                return {RunSubKind::OP_PREPARE, std::min<uint32_t>(max_prep, 2)};
-            if (post_step == 2)
-                return {RunSubKind::OP_DRAIN, std::min<uint32_t>(max_emit, 4)};
-            return {RunSubKind::STREAM_SOURCE, 0};
-        }
-        int pre_step = 0;
-        int post_step = 0;
-    };
-
-    class RecordCombineSinkOp final : public ExecOperator {
-    public:
-        RecordCombineSinkOp() : ExecOperator(ExecOperatorType::HASH_AGGREGATE) {}
+        MultiWaveBuildSink() : ExecOperator(ExecOperatorType::HASH_JOIN) {}
         bool IsSink() const override { return true; }
         int MaxThreads(ExecCtx &) const override { return 4; }
-        SinkTaskPlan GetCombineTaskPlan(ExecCtx &, uint32_t run_tasks) const override {
-            observed_run_tasks = run_tasks;
+        bool CombineIsTrivial() const override { return true; }
+        SinkTaskPlan GetFinalizeTaskPlan(ExecCtx &, uint32_t) const override { return {1, 1, false}; }
+        OperatorWorkBatchPlan PlanNextOperatorWork(ExecCtx &, uint32_t max_workers) override {
+            ++prep_wave;
+            if (prep_wave == 1)
+                return {1, 1, 11, false};
+            if (prep_wave == 2)
+                return {std::min<uint32_t>(max_workers, 3), std::min<uint32_t>(max_workers, 3), 12, false};
+            return {};
+        }
+        int prep_wave = 0;
+    };
+
+    class MultiWaveJoinSource final : public ExecOperator {
+    public:
+        explicit MultiWaveJoinSource(bool *out_saturated_seen)
+            : ExecOperator(ExecOperatorType::HASH_JOIN_SOURCE),
+              saturated_seen_(out_saturated_seen) {}
+        bool IsSource() const override { return true; }
+        bool ParallelSource() const override { return true; }
+        bool HasMultiWaveSource() const override { return true; }
+        int MaxThreads(ExecCtx &) const override { return 4; }
+        SourceWavePlan PlanNextSourceWave(ExecCtx &, uint32_t max_prep, uint32_t max_emit, bool saturated) override {
+            if (saturated) {
+                if (saturated_seen_ != nullptr)
+                    *saturated_seen_ = true;
+                return {};
+            }
+            ++wave;
+            if (wave == 1)
+                return {std::min<uint32_t>(max_prep, 2), std::min<uint32_t>(max_prep, 2), 21, /*is_stream_wave=*/false, false};
+            if (wave == 2)
+                return {std::min<uint32_t>(max_emit, 3), std::min<uint32_t>(max_emit, 3), 0, /*is_stream_wave=*/true, false};
+            return {};
+        }
+        void ReleaseAfterConsumerRun(ExecCtx &) override { ++released_count; }
+        int wave = 0;
+        int released_count = 0;
+    private:
+        bool *saturated_seen_ = nullptr;
+    };
+
+    class SharedMetaSink final : public ExecOperator {
+    public:
+        SharedMetaSink() : ExecOperator(ExecOperatorType::HASH_AGGREGATE) {}
+        bool IsSink() const override { return true; }
+        int MaxThreads(ExecCtx &) const override { return 4; }
+        SinkTaskPlan GetCombineTaskPlan(ExecCtx &, uint32_t used_slots) const override {
+            ++combine_plan_calls;
+            observed_used_slots = used_slots;
+            return {used_slots, used_slots, false};
+        }
+        SinkTaskPlan GetFinalizeTaskPlan(ExecCtx &, uint32_t) const override {
+            ++finalize_plan_calls;
             return {1, 1, false};
         }
-        SinkTaskPlan GetFinalizeTaskPlan(ExecCtx &, uint32_t) const override { return {1, 1, false}; }
-        mutable uint32_t observed_run_tasks = 0;
+        mutable int combine_plan_calls = 0;
+        mutable int finalize_plan_calls = 0;
+        mutable uint32_t observed_used_slots = 0;
     };
 
     TestArena arena(16, 4);
     ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
     std::vector<std::unique_ptr<Pipeline>> pipes;
-    /* Source is non-parallel (stream_task_count = 1), while OP_DRAIN emits up to 4 tasks! */
-    MockSourceOp src(1, false);
-    MultiStageMockOp stage_op;
-    RecordCombineSinkOp sink;
+
+    MockSourceOp build_src(2, true);
+    MultiWaveBuildSink build_sink;
+    MockSourceOp probe_src(4, true);
+    bool src_b_saw_saturation = false;
+    MultiWaveJoinSource join_src_a(nullptr);
+    MultiWaveJoinSource join_src_b(&src_b_saw_saturation);
+    SharedMetaSink shared_sink;
+
     auto p0 = std::make_unique<Pipeline>();
-    p0->id = 0;
-    p0->source = &src;
-    p0->ops.push_back(&stage_op);
-    p0->sink = &sink;
+    p0->id = 0; p0->source = &build_src; p0->sink = &build_sink;
+    auto p1 = std::make_unique<Pipeline>();
+    p1->id = 1; p1->source = &probe_src; p1->sink = &shared_sink;
+    auto p2 = std::make_unique<Pipeline>();
+    p2->id = 2; p2->source = &join_src_a; p2->sink = &shared_sink;
+    auto p3 = std::make_unique<Pipeline>();
+    p3->id = 3; p3->source = &join_src_b; p3->sink = &shared_sink;
+
     PipelineDsmLookup<Pipeline> lookup(nullptr);
     lookup.Register(0, p0.get());
+    lookup.Register(1, p1.get());
+    lookup.Register(2, p2.get());
+    lookup.Register(3, p3.get());
     pipes.push_back(std::move(p0));
+    pipes.push_back(std::move(p1));
+    pipes.push_back(std::move(p2));
+    pipes.push_back(std::move(p3));
 
-    auto plan = BuildCompiledPlan(pipes);
+    DependencyMap deps{{1, {0}}, {2, {0, 1}}, {3, {0, 1, 2}}};
+    auto plan = BuildCompiledPlan(pipes, deps, {{0, true}});
     TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
-    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
 
+    /* 4 pipelines, 2 MetaPipelines, 9 explicit events (4 in Meta 0 + 5 in Meta 1) != 12! */
+    assert(arena.control->meta_pipeline_count == 2);
+    assert(arena.control->event_count == 9);
+    auto *metas = static_cast<MetaPipelineShmState *>(
+        dsa_get_address(nullptr, arena.control->meta_pipeline_states_root));
+    pg_atomic_write_u32(&metas[1].used_slot_count, 3);
+
+    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
     ExecCtx wctx{nullptr, nullptr, 0, arena.control};
     TaskScheduler sched(wctx, *arena.queue, lookup);
 
-    /* Wave 1: Pre-stream OP_PREPARE (3 tasks). */
+    /* 1. Meta 0: P0 RUN (2 tasks) -> FINALIZE (1 task) -> BuildPrep Wave 1 (1 task) -> BuildPrep Wave 2 (3 tasks). */
     assert(sched.Advance());
-    for (uint32_t i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d));
-        assert(static_cast<TaskKind>(d.kind) == TaskKind::RUN);
-        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_PREPARE);
-        assert(d.stage_op == 0 && d.task_index == i);
-        sched.CompleteTask(d.event_id);
-    }
-    TaskDescriptor empty{};
-    assert(!arena.queue->TryPop(&empty));
-
-    /* Wave 2: STREAM_SOURCE (1 task because src is non-parallel). */
-    assert(sched.Advance());
-    {
-        TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d));
-        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::STREAM_SOURCE);
-        sched.CompleteTask(d.event_id);
-    }
-
-    /* Wave 3: Post-stream OP_PREPARE (2 tasks). */
-    assert(sched.Advance());
-    for (uint32_t i = 0; i < 2; ++i) {
-        TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d));
-        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_PREPARE);
-        sched.CompleteTask(d.event_id);
-    }
-
-    /* Wave 4: Post-stream OP_DRAIN (4 tasks -> updates sink_task_count to 4!). */
-    assert(sched.Advance());
-    for (uint32_t i = 0; i < 4; ++i) {
-        TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d));
-        assert(static_cast<RunSubKind>(d.sub_kind) == RunSubKind::OP_DRAIN);
-        sched.CompleteTask(d.event_id);
-    }
-
-    /* RUN finishes -> COMBINE sees sink_task_count == 4 -> FINALIZE finishes! */
-    assert(sched.Advance());
-    assert(sink.observed_run_tasks == 4);
-    {
-        TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d) && static_cast<TaskKind>(d.kind) == TaskKind::COMBINE);
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 0 &&
+               static_cast<EventAction>(d.action) == EventAction::PIPELINE_RUN);
         sched.CompleteTask(d.event_id);
     }
     assert(sched.Advance());
     {
         TaskDescriptor d{};
-        assert(arena.queue->TryPop(&d) && static_cast<TaskKind>(d.kind) == TaskKind::FINALIZE);
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 0 &&
+               static_cast<EventAction>(d.action) == EventAction::SINK_FINALIZE);
+        /* P1 must still be blocked until BuildPrep OPERATOR_WORK completes! */
+        TaskDescriptor none{};
+        assert(!arena.queue->TryPop(&none));
+        sched.CompleteTask(d.event_id);
+    }
+    assert(sched.Advance());
+    {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 0 &&
+               static_cast<EventAction>(d.action) == EventAction::OPERATOR_WORK &&
+               d.op_work_kind == 11 && d.generation == 1);
+        sched.CompleteTask(d.event_id);
+    }
+    assert(sched.Advance());
+    for (int i = 0; i < 3; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 0 &&
+               static_cast<EventAction>(d.action) == EventAction::OPERATOR_WORK &&
+               d.op_work_kind == 12 && d.generation == 2);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* 2. Meta 1: P1 RUN (4 tasks) unblocks now that BuildPrep finished! */
+    assert(sched.Advance());
+    for (int i = 0; i < 4; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 1 &&
+               static_cast<EventAction>(d.action) == EventAction::PIPELINE_RUN);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* 3. P2 (MultiWaveJoinSourceA): Wave 1 = 2 OPERATOR_WORK tasks, Wave 2 = 3 PIPELINE_RUN tasks. */
+    assert(sched.Advance());
+    assert(shared_sink.combine_plan_calls == 0); /* Shared sink must NOT combine yet! */
+    for (int i = 0; i < 2; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 2 &&
+               static_cast<EventAction>(d.action) == EventAction::OPERATOR_WORK &&
+               static_cast<EventStageRole>(d.stage_role) == EventStageRole::SOURCE &&
+               d.op_work_kind == 21);
+        sched.CompleteTask(d.event_id);
+    }
+    assert(sched.Advance());
+    for (int i = 0; i < 3; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) && d.pipeline_id == 2 &&
+               static_cast<EventAction>(d.action) == EventAction::PIPELINE_RUN);
+        sched.CompleteTask(d.event_id);
+    }
+
+    /* Simulate early saturation (e.g. LIMIT satisfied during P2) before P3 activates! */
+    pg_atomic_write_u32(&metas[1].sink_saturated, 1);
+
+    /* 4. P2 finishes -> P3 sees sink_saturated, finishes with 0 tasks (still calling ReleaseAfterConsumerRun),
+     *    and Meta 1 runs SINK_COMBINE (3 used slots) -> SINK_FINALIZE (exactly once!). */
+    assert(sched.Advance());
+    assert(join_src_a.released_count == 1);
+    assert(src_b_saw_saturation);
+    assert(join_src_b.released_count == 1);
+    assert(shared_sink.combine_plan_calls == 1);
+    assert(shared_sink.observed_used_slots == 3);
+    for (int i = 0; i < 3; ++i) {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) &&
+               static_cast<EventAction>(d.action) == EventAction::SINK_COMBINE);
+        sched.CompleteTask(d.event_id);
+    }
+    assert(sched.Advance());
+    assert(shared_sink.finalize_plan_calls == 1);
+    {
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d) &&
+               static_cast<EventAction>(d.action) == EventAction::SINK_FINALIZE);
+        sched.CompleteTask(d.event_id);
+    }
+    sched.Advance();
+    assert(shared_sink.finalize_plan_calls == 1);
+    assert(pg_atomic_read_u32(&metas[1].finalized_once) == 1);
+    assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
+}
+
+static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
+    TestArena arena(16, 1);
+    ExecCtx leader_ctx{nullptr, nullptr, LEADER_WORKER_INDEX, arena.control};
+    std::vector<std::unique_ptr<Pipeline>> pipes;
+    MockSourceOp src(1, false);
+    MockSinkOp sink0(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink1(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink2(1, {0, 0, false}, {0, 0, false}, true);
+    MockSinkOp sink3(1, {0, 0, false}, {0, 0, false}, true);
+    auto make_pipe = [&](PipelineId id, MockSinkOp &sk) {
+        auto p = std::make_unique<Pipeline>();
+        p->id = id;
+        p->source = &src;
+        p->sink = &sk;
+        return p;
+    };
+    pipes.push_back(make_pipe(0, sink0));
+    pipes.push_back(make_pipe(1, sink1));
+    pipes.push_back(make_pipe(2, sink2));
+    pipes.push_back(make_pipe(3, sink3));
+
+    PipelineDsmLookup<Pipeline> lookup(nullptr);
+    for (auto &p : pipes)
+        lookup.Register(p->id, p.get());
+
+    DependencyMap deps{{0, {1, 2}}, {2, {3}}};
+    auto plan = BuildCompiledPlan(pipes, deps);
+    TaskScheduler::BuildEvents(plan.data(), plan.size(), leader_ctx);
+
+    auto *events = static_cast<EventShmState *>(dsa_get_address(nullptr, arena.control->event_states_root));
+    assert(events[2].distance_to_sink == 0);
+    assert(events[0].distance_to_sink == 2);
+    assert(events[3].distance_to_sink == 5);
+    assert(events[6].distance_to_sink == 5);
+    assert(events[9].distance_to_sink == 8);
+
+    pg_atomic_write_membarrier_u32(&arena.control->scheduler_started, 1);
+    ExecCtx wctx{nullptr, nullptr, 0, arena.control};
+    TaskScheduler sched(wctx, *arena.queue, lookup);
+
+    assert(sched.Advance());
+    TaskDescriptor dFirst{}, dEmpty{};
+    assert(arena.queue->TryPop(&dFirst));
+    assert(!arena.queue->TryPop(&dEmpty));
+    assert(dFirst.pipeline_id == 1);
+    sched.CompleteTask(dFirst.event_id);
+
+    const uint32_t expected_order[3] = {3, 2, 0};
+    for (uint32_t exp_pid : expected_order) {
+        assert(sched.Advance());
+        TaskDescriptor d{};
+        assert(arena.queue->TryPop(&d));
+        assert(d.pipeline_id == exp_pid);
         sched.CompleteTask(d.event_id);
     }
     sched.Advance();
@@ -898,8 +1182,9 @@ int main() {
     TestDeepZeroTaskChain();
     TestDiamondAndSmallQueueMultiprocess();
     TestAbortBlocksSuccessorRelease();
-    TestDispatchPriorityFinalizeCombineRun();
+    TestDispatchPriorityFinalizeCombineOpWorkRun();
     TestConcurrentPartialWidthAndExclusiveGate();
-    TestMultiStageOperatorRunWaves();
+    TestMetaPipelineSharedSinkMultiWaveAndChainedJoins();
+    TestTopologicalDrainFirstIndependentOfPipelineIdOrder();
     return 0;
 }

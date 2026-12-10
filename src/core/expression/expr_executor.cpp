@@ -328,7 +328,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			return;
 		if (arena->IsConstant(src.slot))
-			arena->MaterializeConstant(src.slot);
+			arena->MaterializeConstant(src.slot, batch.physical_count);
 		return;
 	}
 
@@ -426,7 +426,7 @@ CopySlotActiveRows(const EvalCtx &ctx,
 	}
 
 	if (arena->HasDictionary(src.slot))
-		arena->MaterializeDictionary(src.slot);
+		arena->MaterializeDictionary(src.slot, batch.physical_count);
 
 	const EvalValidityMask *src_v = arena->TryValiditySlot(src.slot);
 	const uint16_t count = batch.physical_count;
@@ -770,7 +770,7 @@ SelectFromBoolSlot(const EvalCtx &ctx,
 				   uint16_t *dst_sel)
 {
 	if (arena.HasDictionary(bool_slot))
-		arena.MaterializeDictionary(bool_slot);
+		arena.MaterializeDictionary(bool_slot, batch.physical_count);
 	const EvalValidityMask *bv = arena.TryValiditySlot(bool_slot);
 	const bool has_nulls = (bv != nullptr && !bv->is_all_valid());
 
@@ -1444,7 +1444,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					if (arena.HasDictionary(cond_op.slot))
-						arena.MaterializeDictionary(cond_op.slot);
+						arena.MaterializeDictionary(cond_op.slot, batch.physical_count);
 					const EvalValidityMask *c_v = arena.TryValiditySlot(cond_op.slot);
 					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
 					switch (cond_op.BankType())
@@ -1522,7 +1522,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					if (arena.HasDictionary(cand_op.slot))
-						arena.MaterializeDictionary(cand_op.slot);
+						arena.MaterializeDictionary(cand_op.slot, batch.physical_count);
 					const EvalValidityMask *c_v = arena.TryValiditySlot(cand_op.slot);
 					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
 					uint16_t new_rem = 0;
@@ -1643,7 +1643,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					if (arena.HasDictionary(cand_op.slot))
-						arena.MaterializeDictionary(cand_op.slot);
+						arena.MaterializeDictionary(cand_op.slot, batch.physical_count);
 					const EvalValidityMask *c_v = arena.TryValiditySlot(cand_op.slot);
 					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
 					const uint8_t *c_vals = arena.TryUInt8Slot(cand_op.slot);

@@ -52,6 +52,8 @@ public:
 	bool IsSink() const override { return false; }
 	bool SupportsInPlace() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
+	bool EmitsEarlySaturationOnFinish() const override { return true; }
+	bool CanShortCircuitBeforeSource() const override { return has_limit_ && limit_count_ == 0; }
 
 	void InitializeSharedOperatorState(ExecCtx &ctx) override;
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;

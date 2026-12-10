@@ -59,12 +59,17 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc);
 namespace {
 
 static uint32 wait_event_extension = 0;
+
 static inline bool
 WorkerShutdownRequested(PipelineSharedControl *ctl)
 {
 	if (pg_atomic_read_u32(&ctl->shutdown_requested) != 0)
 		return true;
-	return ctl->leader_pid != 0 && BackendPidGetProc(ctl->leader_pid) == nullptr;
+	if (ctl->leader_pid == 0)
+		return false;
+	if (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
+		return false;
+	return BackendPidGetProc(ctl->leader_pid) == nullptr;
 }
 
 static void
@@ -74,9 +79,7 @@ ReportWorkerFailure(PipelineSharedControl *ctl)
 		return;
 
 	pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
-	PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-	if (leader != nullptr)
-		SetLatch(&leader->procLatch);
+	WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 }
 
 static void
@@ -89,7 +92,9 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   volatile bool *dsm_detached_out)
 {
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
-	PGPROC *leader_proc = BackendPidGetProc(ctl->leader_pid);
+	PGPROC *leader_proc = (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
+		? ctl->leader_proc
+		: BackendPidGetProc(ctl->leader_pid);
 	if (leader_proc == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap worker could not find leader process")));
 
@@ -166,11 +171,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				pg_atomic_read_membarrier_u32(&ctl->plan_epoch) != target_epoch)
 			{
 				if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-				{
-					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-					if (leader != nullptr)
-						SetLatch(&leader->procLatch);
-				}
+					WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 				local_epoch = std::max(local_epoch, target_epoch);
 				continue;
 			}
@@ -219,9 +220,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 						/* The control block goes away with this query: stop writing to it. */
 						yaap::core::decimal_special::Detach();
-						PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-						if (leader != nullptr)
-							SetLatch(&leader->procLatch);
+						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 					}
 				};
 				RunEpochTaskWorkerLoop(rt, *queue, lookup, scheduler,
@@ -239,11 +238,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				{
 					in_epoch = false;
 					if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-					{
-						PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-						if (leader != nullptr)
-							SetLatch(&leader->procLatch);
-					}
+						WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 				}
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 				yaap::core::decimal_special::Detach();
@@ -253,11 +248,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   YAAP_TRACE_INVALID_ID,
 				                   1);
 				YaapTraceDetachProcess(true);
-				{
-					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-					if (leader != nullptr)
-						SetLatch(&leader->procLatch);
-				}
+				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
@@ -266,11 +257,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			MemoryContextSwitchTo(worker_mcxt);
 			MemoryContextDelete(epoch_mcxt);
 			if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
-			{
-				PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
-				if (leader != nullptr)
-					SetLatch(&leader->procLatch);
-			}
+				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
 		}
 
 		YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,

@@ -383,7 +383,7 @@ TestOfflineNestedWaitExclusiveAttribution()
 	                            YaapTraceCategory::EXECUTION,
 	                            0, 0,
 	                            tp(1000, 100), tp(11000, 3100),
-	                            YaapTracePackTaskArg(0, static_cast<uint8_t>(TaskKind::RUN)));
+	                            YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
 
 	YaapTraceDetachProcess(false);
 
@@ -437,7 +437,7 @@ TestOfflineNestedWaitExclusiveAttribution()
 		YaapTraceRecordDurationImpl(YaapTraceEventType::TASK_EXECUTE,
 		                            YaapTraceCategory::EXECUTION, 0, 0,
 		                            mk(1000, 100), mk(8000, 2100),
-		                            YaapTracePackTaskArg(0, static_cast<uint8_t>(TaskKind::RUN)));
+		                            YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
 		/* Top-level OUTPUT_EMIT outside TASK_EXECUTE MUST add 600ns to query_cpu_ns. */
 		YaapTraceRecordDurationImpl(YaapTraceEventType::OUTPUT_EMIT,
 		                            YaapTraceCategory::EXECUTION, 0, 0,
@@ -469,7 +469,7 @@ TestLeaderParticipatesDualSlot()
 	YaapTraceInstant(YaapTraceEventType::WORKER_START);
 	{
 		YaapTraceScoped task(YaapTraceEventType::TASK_EXECUTE, YaapTraceCategory::EXECUTION,
-		                     0, 0, YaapTracePackTaskArg(0, static_cast<uint8_t>(TaskKind::RUN)));
+		                     0, 0, YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
 		volatile uint64_t sink = 0;
 		for (int i = 0; i < 100000; ++i)
 			sink += static_cast<uint64_t>(i);
@@ -539,7 +539,7 @@ TestNestedScopesAndOverflow()
 		/* 3 events recorded so far; outer adds 4th. Now emit 2 more -> dropped! */
 		YaapTraceInstant(YaapTraceEventType::PIPELINE_FINISH, YaapTraceCategory::EXECUTION, 0);
 		YaapTraceInstant(YaapTraceEventType::EVENT_FINISH, YaapTraceCategory::SCHEDULER, 0, 2,
-		                 YaapTracePackEventArg(static_cast<uint8_t>(TaskKind::FINALIZE), 1));
+		                 YaapTracePackEventArg(static_cast<uint8_t>(EventAction::SINK_FINALIZE), 1));
 	}
 	YaapTraceDetachProcess(false);
 
@@ -584,7 +584,7 @@ TestMultiprocessAndAbnormalWorkerExit()
 					YaapTraceEventType::TASK_EXECUTE,
 					YaapTraceCategory::EXECUTION,
 					0, static_cast<uint32_t>(w),
-					YaapTracePackTaskArg(0, static_cast<uint8_t>(TaskKind::RUN),
+					YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN),
 					                     YAAP_TRACE_INVALID_ID, YaapTraceTaskOutcome::OK));
 				::usleep(1000);
 			}

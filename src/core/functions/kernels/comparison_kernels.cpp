@@ -1905,7 +1905,7 @@ InConstSetKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 	}
 
 	if (arena.HasDictionary(lhs_op.slot))
-		arena.MaterializeDictionary(lhs_op.slot);
+		arena.MaterializeDictionary(lhs_op.slot, batch.physical_count);
 
 	arena.ClearConstant(step.out.slot);
 	uint8_t *__restrict out_p = arena.EnsureUInt8Slot(step.out.slot);
@@ -2097,7 +2097,7 @@ InConstSetSelectFn(EvalCtx &ctx,
 	}
 
 	if (arena.HasDictionary(lhs_op.slot))
-		arena.MaterializeDictionary(lhs_op.slot);
+		arena.MaterializeDictionary(lhs_op.slot, batch.physical_count);
 
 	const EvalValidityMask *__restrict in_v = arena.TryValiditySlot(lhs_op.slot);
 	const uint16_t phys_count = batch.physical_count;

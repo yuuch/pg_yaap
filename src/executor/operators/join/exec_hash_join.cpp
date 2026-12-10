@@ -1936,6 +1936,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: hash join published producer slot missing");
 		const auto &entry = registry[ExecutionTaskSlot(ctx)];
+		if (!DsaPointerIsValid(entry.build_keys_dp) && entry.row_count == 0)
+			return SinkCombineResultType::FINISHED;
 		published.build_keys_dp = entry.build_keys_dp;
 		published.build_rows_dp = global.payload->build_rows_use_keys
 			? entry.build_keys_dp : entry.build_rows_dp;

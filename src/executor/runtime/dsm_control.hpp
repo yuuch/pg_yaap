@@ -10,6 +10,9 @@ extern "C" {
 #include <sys/types.h>  /* pid_t */
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
+#include "runtime/dsm_task_queue.hpp"
+
+struct PGPROC;
 
 namespace pg_yaap {
 namespace pipeline {
@@ -17,20 +20,18 @@ namespace pipeline {
 /*
  * shm_toc keys for the MetaPipeline runtime DSM segment.
  * Workers attach to the shared segment and reconstruct ExecOperator
- * instances from the DSA-resident OpDescriptor[] reachable via
- * PipelineSharedControl::pipelines_root. Keys use the 0xD800000000000000
+ * instances from the DSA-resident FrozenCompiledPlan reachable via
+ * PipelineSharedControl::plan_image_root. Keys use the 0xD800000000000000
  * high-bit range; retired keys 0x...0002..0007 must not be reused.
  */
 static constexpr uint64 PIPELINE_DSM_KEY_CONTROL      = UINT64CONST(0xD800000000000001);
 static constexpr uint64 PIPELINE_DSM_KEY_DSA          = UINT64CONST(0xD800000000000008);
 static constexpr uint64 PIPELINE_DSM_KEY_TASK_QUEUE   = UINT64CONST(0xD800000000000009);
 /*
- * Per-worker startup-ready bit array (Oracle race-fix design):
+ * Per-worker startup-ready bit array:
  * pg_atomic_uint32[control->num_workers] in DSM. Workers set their slot to 1
- * AFTER BackgroundWorkerInitializeConnectionByOid() returns (which internally
- * runs InitPostgres -> InitProcessPhase2, making PGPROC discoverable via
- * BackendPidGetProc). The leader polls this array before calling
- * BackendPidGetProc(worker_pid), closing the BGWH_STARTED-vs-ProcArray race.
+ * AFTER BackgroundWorkerInitializeConnectionByOid() returns, making PGPROC
+ * discoverable via BackendPidGetProc.
  */
 static constexpr uint64 PIPELINE_DSM_KEY_WORKER_READY = UINT64CONST(0xD80000000000000A);
 
@@ -38,11 +39,6 @@ static constexpr uint32 PIPELINE_DSM_MAGIC = 0x56505043;
 
 /*
  * Per-query control block published at PIPELINE_DSM_KEY_CONTROL.
- *
- * Plan-shape-agnostic. Workers attach, validate magic, then walk the
- * DSA-resident PipelineDescriptor[] rooted at pipelines_root to reconstruct
- * the operator graph. See §8.5.4.2 (POD layout) and §8.5.4.4 (worker
- * reconstruction) for the IR contract.
  */
 struct PipelineSharedControl
 {
@@ -64,10 +60,16 @@ struct PipelineSharedControl
 	uint32           runtime_param_str_bytes;
 
 	pid_t            leader_pid;
+	struct PGPROC   *leader_proc;
 	pg_atomic_uint32 shutdown_requested;
+
+	dsa_pointer      meta_pipeline_states_root; /* MetaPipelineShmState[meta_pipeline_count] */
+	dsa_pointer      meta_slot_locks_root;      /* pg_atomic_uint32[meta_pipeline_count * slot_cap] */
+	uint32           meta_pipeline_count;
 
 	dsa_pointer      event_states_root;
 	dsa_pointer      event_successors_root;
+	dsa_pointer      event_drain_order_root;
 	uint32           event_count;
 	pg_atomic_uint32 events_remaining;
 	pg_atomic_uint32 scheduler_started;
@@ -106,7 +108,7 @@ struct PipelineSharedControl
 	dsa_pointer      trace_root;
 
 	/* Query-scoped accounting for DSA-backed breaker storage. */
-	uint64_t dsa_limit_bytes = 0;
+	uint64_t         dsa_limit_bytes = 0;
 	dsa_pointer      buffer_state_root;
 	/* Stable root for lazy shared breaker segments. */
 	dsa_pointer      shared_segment_arena_root;
@@ -118,41 +120,62 @@ struct PipelineSharedControl
 	SharedFileSet    spill_fileset;
 };
 
-/*
- * The query's "a special NUMERIC value was produced" word for
- * yaap::core::decimal_special::Attach(); nullptr detaches a thread.
- */
 inline uint32_t *
 DecimalSpecialSharedFlag(PipelineSharedControl *control) noexcept
 {
 	return control != nullptr ? const_cast<uint32_t *>(&control->decimal_special_seen.value) : nullptr;
 }
 
-/* Scheduler-owned event state. The elected worker is the only writer of the
- * graph, phase progress and backlog. Execution workers release atomic task
- * counts after publishing all task output. */
+/* Shared MetaPipeline lifecycle state across all producer pipelines sharing one
+ * logical sink. Coordinates exclusive partial-state slot leases [0, slot_capacity),
+ * early sink saturation propagation, and single-Finalize enforcement. */
+struct MetaPipelineShmState
+{
+	uint32_t         meta_pipeline_id;
+	int32_t          sink_pipeline_id;
+	uint32_t         slot_capacity;
+	uint32_t         slot_locks_offset;
+	pg_atomic_uint32 used_slot_count;
+	pg_atomic_uint32 sink_saturated;
+	pg_atomic_uint32 finalized_once;
+};
+
 enum class SharedEventPhase : uint8_t { WAITING, RUNNING, FINISHED };
 
+/* Scheduler-owned explicit Event DAG node state. */
 struct EventShmState
 {
-	uint32_t successor_offset;
-	uint32_t successor_count;
-	uint32_t dependencies_remaining;
+	uint32_t         successor_offset;
+	uint32_t         successor_count;
+	uint32_t         dependencies_remaining;
+	/* Explicit reverse-topological distance to terminal event (0 = terminal root);
+	 * smaller values are closer to output for drain-first scheduling. */
+	uint32_t         distance_to_sink;
+	int32_t          pipeline_id;
+	uint32_t         meta_pipeline_id;
+	uint32_t         target_stage_id;
+	uint32_t         operator_id;
 	SharedEventPhase phase;
-	bool partitioned;
-	uint8_t run_sub_kind;
-	uint8_t run_stage_op;
-	uint8_t run_phase;
-	uint32_t task_count;
-	uint32_t next_task;
-	uint32_t max_concurrency;
-	uint32_t stream_task_count;
-	uint32_t sink_task_count;
-	pg_atomic_uint32 sink_saturated;
+	EventAction      action;
+	EventStageRole   stage_role;
+	bool             partitioned;
+	uint16_t         stage_op_idx;
+	uint16_t         current_generation;
+	uint8_t          current_dispatch_action;
+	uint8_t          current_op_work_kind;
+	uint16_t         _pad0;
+	uint32_t         task_count;
+	uint32_t         next_task;
+	uint32_t         max_concurrency;
+	uint32_t         stream_task_count;
 	pg_atomic_uint32 tasks_remaining;
 	pg_atomic_uint32 tasks_in_flight;
-	int32_t activated_by;
-	int32_t completed_by;
+	/* Per-PIPELINE_RUN early finish (e.g. mid-op ExecLimit reached LIMIT 0/N);
+	 * scoped strictly to this pipeline event so sibling pipelines sharing the
+	 * same MetaPipeline sink (such as UNION ALL branches) keep running. */
+	pg_atomic_uint32 pipeline_early_finished;
+	int32_t          activated_by;
+	int32_t          completed_by;
 };
 
 inline bool

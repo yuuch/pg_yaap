@@ -235,13 +235,7 @@ LockSiteName(uint64_t site_raw) noexcept
 static const char *
 TaskKindName(uint8_t kind) noexcept
 {
-	switch (static_cast<TaskKind>(kind))
-	{
-		case TaskKind::RUN:      return "RUN";
-		case TaskKind::COMBINE:  return "COMBINE";
-		case TaskKind::FINALIZE: return "FINALIZE";
-	}
-	return "TASK";
+	return EventActionName(static_cast<EventAction>(kind));
 }
 
 static const char *
@@ -270,6 +264,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
 		case OpKind::HASH_JOIN:              return "HASH_JOIN";
 		case OpKind::HASH_JOIN_PROBE:        return "HASH_JOIN_PROBE";
+		case OpKind::HASH_JOIN_SOURCE:       return "HASH_JOIN_SOURCE";
 		case OpKind::CROSS_PRODUCT:          return "CROSS_PRODUCT";
 		case OpKind::ORDER:                  return "ORDER";
 		case OpKind::TOP_N:                  return "TOP_N";

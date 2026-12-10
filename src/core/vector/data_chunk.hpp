@@ -111,8 +111,12 @@ struct ColumnVectorView {
  *
  * Replaces the 28.7 KiB 11-bank x 192-slot register-file DataChunk 1.0:
  *   - sizeof(DataChunk<2048>) <= 192 bytes (fits in 3 cache lines).
- *   - Supports up to kDataChunkMaxSlots (2048) columns via uint16_t slots.
+ *   - Supports up to kDataChunkMaxSlots (0x7FFF = 32767) columns via uint16_t slots;
+ *     slots [0x8000..0xFFFF] are reserved for ExprScratchBank.
  *   - Zero-copy Reference / ReferenceColumn / Slice with Copy-on-Write safety.
+ *   - String slab ownership invariant: any ColumnVector referencing or slicing
+ *     strings from another chunk MUST retain intrusive BufferPtr references to
+ *     both the source column's string_bufs_ and the source chunk's shared_string_bufs_.
  *   - Zero zombie-slot compaction via LocalChunkPool::Release -> reset_pool_lease().
  */
 template <uint16_t Capacity = kDefaultChunkCapacity>
@@ -174,25 +178,14 @@ public:
 	{
 	}
 
-	DataChunk(const DataChunk &other)
-		: count(0),
-		  has_selection(false),
-		  pool_(VectorBufferPoolPtr::Create(ChunkMemoryResource::Default())),
-		  columns_(CoreHostAllocator<ColumnVector>(pool_->resource().ops, pool_->resource().context)),
-		  shared_string_bufs_(pool_->resource().ops, pool_->resource().context)
-	{
-		copy_from(other);
-	}
+	/* Implicit whole-chunk deep copy is disabled to prevent accidental O(cols * rows)
+	 * copies and silent allocator-context switching; use Reference() for zero-copy
+	 * CoW sharing or DeepCopyFrom() when an isolated physical copy is intended. */
+	DataChunk(const DataChunk &) = delete;
+	DataChunk &operator=(const DataChunk &) = delete;
 
 	DataChunk(DataChunk &&other) noexcept = default;
 	DataChunk &operator=(DataChunk &&other) noexcept = default;
-
-	DataChunk &operator=(const DataChunk &other)
-	{
-		if (this != &other)
-			copy_from(other);
-		return *this;
-	}
 
 	inline VectorBufferPool &buffer_pool() noexcept { return *pool_.get(); }
 	inline VectorBufferPool *buffer_pool_ptr() const noexcept { return pool_.get(); }
@@ -424,8 +417,8 @@ public:
 		clear_selection();
 	}
 
-	/* Deep value copy (used by DataChunk copy constructor / operator=). */
-	void copy_from(const DataChunk &other)
+	/* Explicit deep value copy into this chunk's own VectorBufferPool / allocator. */
+	void DeepCopyFrom(const DataChunk &other)
 	{
 		if (this == &other)
 			return;
@@ -442,6 +435,11 @@ public:
 			set_selection(other.sel.data(), other.sel.count);
 		else
 			clear_selection();
+	}
+
+	inline void copy_from(const DataChunk &other)
+	{
+		DeepCopyFrom(other);
 	}
 
 	/* ---- Resets & Pool Lifecycle ---- */

@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -23,18 +24,6 @@ extern "C" {
 namespace pg_yaap::pipeline {
 
 namespace {
-
-constexpr uint32_t kEventsPerPipeline = 3;
-
-PipelineId EventPipeline(EventId id)
-{
-	return static_cast<PipelineId>(id / kEventsPerPipeline);
-}
-
-TaskKind EventKind(EventId id)
-{
-	return static_cast<TaskKind>(id % kEventsPerPipeline + 1);
-}
 
 bool Stopping(PipelineSharedControl *control)
 {
@@ -66,224 +55,376 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
                            uint32_t plan_image_bytes,
                            ExecCtx &ctx)
 {
-	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader))
-		elog(ERROR, "pg_yaap: CompiledPlanImage is missing during BuildEvents");
+	/* Wrap C++ containers inside InvokeWithCppToPgBridge and throw YaapPgError
+	 * via YAAP_ERROR(...) so destructors unwind cleanly before siglongjmp. */
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader))
+			YAAP_ERROR("pg_yaap: CompiledPlanImage is missing during BuildEvents");
 
-	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
-	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
-	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
-	    hdr->total_bytes != plan_image_bytes ||
-	    hdr->num_pipelines == 0)
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during BuildEvents");
+		const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
+		if (hdr->magic != yaap::core::kCompiledPlanMagic ||
+		    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
+		    hdr->total_bytes != plan_image_bytes ||
+		    hdr->num_pipelines == 0 ||
+		    hdr->num_meta_pipelines == 0 ||
+		    hdr->num_events == 0)
+			YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader during BuildEvents");
 
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
-	if (pipelines == nullptr || stages == nullptr)
-		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages during BuildEvents");
+		const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
+		const MetaPipelineSpec *meta_specs = hdr->meta_pipelines.Resolve(plan_image_base, plan_image_bytes);
+		const EventSpec *event_specs = hdr->events.Resolve(plan_image_base, plan_image_bytes);
+		const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
+		if (pipelines == nullptr || meta_specs == nullptr || event_specs == nullptr || stages == nullptr)
+			YAAP_ERROR("pg_yaap: CompiledPlanImage missing descriptors during BuildEvents");
 
-	const auto count = static_cast<EventId>(hdr->num_pipelines) * kEventsPerPipeline;
-	Assert(count > 0);
-	auto *control = ctx.control;
-
-	PgVector<std::pair<EventId, EventId>> edges;
-	PgUnorderedMap<OperatorId, PipelineId> sink_owners;
-	for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
-	{
-		const PipelineSpec &ps = pipelines[idx];
-		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
-			elog(ERROR, "pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
-		const PipelineId pid = static_cast<PipelineId>(ps.pipeline_id);
-		const OperatorId sink_op_id = stages[ps.stage_offset + ps.stage_count - 1].operator_id;
-		const auto [it, inserted] = sink_owners.emplace(sink_op_id, pid);
-		if (!inserted)
-			elog(ERROR, "pg_yaap: sink operator shared by pipelines %u and %u without a shared sink-group contract",
-				it->second, pid);
-		const EventId run = static_cast<EventId>(pid) * kEventsPerPipeline;
-		edges.emplace_back(run, run + 1);
-		edges.emplace_back(run + 1, run + 2);
-		if (!ps.depends_on.empty())
+		for (uint32_t idx = 0; idx < hdr->num_pipelines; ++idx)
 		{
-			const uint32_t *deps = ps.depends_on.Resolve(plan_image_base, plan_image_bytes);
-			if (deps == nullptr)
-				elog(ERROR, "pg_yaap: invalid depends_on slice on pipeline %u", pid);
-			for (uint32_t d = 0; d < ps.depends_on.count; ++d)
+			const PipelineSpec &ps = pipelines[idx];
+			if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
+				YAAP_ERROR("pg_yaap: pipeline %d is missing source or sink", ps.pipeline_id);
+			if (ps.meta_pipeline_id >= hdr->num_meta_pipelines)
+				YAAP_ERROR("pg_yaap: pipeline %d references invalid MetaPipeline %u",
+				           ps.pipeline_id, ps.meta_pipeline_id);
+		}
+
+		auto *control = ctx.control;
+		const uint32_t meta_count = hdr->num_meta_pipelines;
+		const uint32_t slot_cap = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+		control->meta_pipeline_count = meta_count;
+		control->meta_pipeline_states_root = dsa_allocate0(
+			ctx.dsa, static_cast<size_t>(meta_count) * sizeof(MetaPipelineShmState));
+		control->meta_slot_locks_root = dsa_allocate0(
+			ctx.dsa, static_cast<size_t>(meta_count) * slot_cap * sizeof(pg_atomic_uint32));
+		auto *metas = static_cast<MetaPipelineShmState *>(
+			dsa_get_address(ctx.dsa, control->meta_pipeline_states_root));
+		auto *slot_locks = static_cast<pg_atomic_uint32 *>(
+			dsa_get_address(ctx.dsa, control->meta_slot_locks_root));
+
+		for (uint32_t m = 0; m < meta_count; ++m)
+		{
+			const MetaPipelineSpec &ms = meta_specs[m];
+			if (ms.meta_pipeline_id != m ||
+			    ms.sink_pipeline_id < 0 ||
+			    static_cast<uint32_t>(ms.sink_pipeline_id) >= hdr->num_pipelines)
+				YAAP_ERROR("pg_yaap: invalid MetaPipelineSpec %u", m);
+			auto &meta = metas[m];
+			meta.meta_pipeline_id = m;
+			meta.sink_pipeline_id = ms.sink_pipeline_id;
+			meta.slot_capacity = slot_cap;
+			meta.slot_locks_offset = m * slot_cap;
+			pg_atomic_init_u32(&meta.used_slot_count, 0);
+			pg_atomic_init_u32(&meta.sink_saturated, 0);
+			pg_atomic_init_u32(&meta.finalized_once, 0);
+			for (uint32_t s = 0; s < slot_cap; ++s)
+				pg_atomic_init_u32(&slot_locks[m * slot_cap + s], 0);
+		}
+
+		const EventId count = hdr->num_events;
+		size_t total_edges = 0;
+		for (EventId id = 0; id < count; ++id)
+		{
+			const EventSpec &es = event_specs[id];
+			if (es.event_id != id)
+				YAAP_ERROR("pg_yaap: non-dense EventSpec id %u at index %u", es.event_id, id);
+			if (es.pipeline_id >= 0 && static_cast<uint32_t>(es.pipeline_id) >= hdr->num_pipelines)
+				YAAP_ERROR("pg_yaap: EventSpec %u references invalid pipeline %d", id, es.pipeline_id);
+			if (es.meta_pipeline_id != kInvalidRuntimeId && es.meta_pipeline_id >= meta_count)
+				YAAP_ERROR("pg_yaap: EventSpec %u references invalid MetaPipeline %u", id, es.meta_pipeline_id);
+			total_edges += es.successors.count;
+		}
+
+		control->event_states_root = dsa_allocate0(ctx.dsa, static_cast<size_t>(count) * sizeof(EventShmState));
+		auto *events = static_cast<EventShmState *>(dsa_get_address(ctx.dsa, control->event_states_root));
+		control->event_successors_root = dsa_allocate(
+			ctx.dsa, std::max<size_t>(1u, total_edges) * sizeof(EventId));
+		auto *successors = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_successors_root));
+		control->event_drain_order_root = dsa_allocate(ctx.dsa, static_cast<size_t>(count) * sizeof(EventId));
+		auto *drain_order = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_drain_order_root));
+
+		uint32_t edge_cursor = 0;
+		for (EventId id = 0; id < count; ++id)
+		{
+			const EventSpec &es = event_specs[id];
+			auto &ev = events[id];
+			ev.pipeline_id = es.pipeline_id;
+			ev.meta_pipeline_id = es.meta_pipeline_id;
+			ev.target_stage_id = es.target_stage_id;
+			ev.operator_id = es.operator_id;
+			ev.phase = SharedEventPhase::WAITING;
+			ev.action = es.action;
+			ev.stage_role = es.stage_role;
+			ev.partitioned = false;
+			ev.stage_op_idx = es.stage_op_idx;
+			ev.current_generation = 0;
+			ev.current_dispatch_action = static_cast<uint8_t>(es.action);
+			ev.current_op_work_kind = 0;
+			ev.task_count = 0;
+			ev.next_task = 0;
+			ev.max_concurrency = 0;
+			ev.stream_task_count = 0;
+			ev.distance_to_sink = 0;
+			ev.activated_by = -1;
+			ev.completed_by = -1;
+			pg_atomic_init_u32(&ev.tasks_remaining, 0);
+			pg_atomic_init_u32(&ev.tasks_in_flight, 0);
+			pg_atomic_init_u32(&ev.pipeline_early_finished, 0);
+
+			ev.successor_offset = edge_cursor;
+			ev.successor_count = es.successors.count;
+			if (!es.successors.empty())
 			{
-				const uint32_t dep = deps[d];
-				if (dep >= hdr->num_pipelines)
-					elog(ERROR, "pg_yaap: invalid pipeline dependency %u", dep);
-				edges.emplace_back(static_cast<EventId>(dep) * kEventsPerPipeline + 2, run);
+				const uint32_t *succ_ids = es.successors.Resolve(plan_image_base, plan_image_bytes);
+				if (succ_ids == nullptr)
+					YAAP_ERROR("pg_yaap: invalid successors slice on EventSpec %u", id);
+				for (uint32_t j = 0; j < es.successors.count; ++j)
+				{
+					const EventId succ = succ_ids[j];
+					if (succ >= count)
+						YAAP_ERROR("pg_yaap: EventSpec %u successor %u out of range", id, succ);
+					successors[edge_cursor++] = succ;
+					++events[succ].dependencies_remaining;
+				}
 			}
 		}
-	}
-	std::sort(edges.begin(), edges.end());
-	edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 
-	control->event_states_root = dsa_allocate0(ctx.dsa, count * sizeof(EventShmState));
-	auto *events = static_cast<EventShmState *>(dsa_get_address(ctx.dsa, control->event_states_root));
-	control->event_successors_root = dsa_allocate(ctx.dsa, edges.size() * sizeof(EventId));
-	auto *successors = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_successors_root));
-
-	for (size_t index = 0; index < edges.size(); ++index)
-	{
-		const auto [from, to] = edges[index];
-		auto &event = events[from];
-		if (event.successor_count++ == 0)
-			event.successor_offset = static_cast<uint32_t>(index);
-		successors[index] = to;
-		++events[to].dependencies_remaining;
-	}
-
-	PgVector<uint32_t> indegree(count);
-	PgVector<EventId> ready;
-	for (EventId id = 0; id < count; ++id)
-	{
-		auto &event = events[id];
-		event.phase = SharedEventPhase::WAITING;
-		event.activated_by = -1;
-		event.completed_by = -1;
-		pg_atomic_init_u32(&event.sink_saturated, 0);
-		pg_atomic_init_u32(&event.tasks_remaining, 0);
-		pg_atomic_init_u32(&event.tasks_in_flight, 0);
-		indegree[id] = event.dependencies_remaining;
-		if (indegree[id] == 0)
-			ready.push_back(id);
-	}
-	for (size_t visited = 0; visited < ready.size(); ++visited)
-	{
-		const auto &event = events[ready[visited]];
-		for (uint32_t j = 0; j < event.successor_count; ++j)
+		PgVector<uint32_t> indegree(count);
+		PgVector<EventId> ready;
+		ready.reserve(count);
+		for (EventId id = 0; id < count; ++id)
 		{
-			const EventId next = successors[event.successor_offset + j];
-			if (--indegree[next] == 0)
-				ready.push_back(next);
+			if (events[id].dependencies_remaining != event_specs[id].initial_deps)
+				YAAP_ERROR("pg_yaap: EventSpec %u initial_deps mismatch (%u vs %u)",
+				           id, events[id].dependencies_remaining, event_specs[id].initial_deps);
+			indegree[id] = events[id].dependencies_remaining;
+			if (indegree[id] == 0)
+				ready.push_back(id);
 		}
-	}
-	if (ready.size() != count)
-		elog(ERROR, "pg_yaap: pipeline event graph contains a dependency cycle");
-	uint32_t terminal_events = 0;
-	for (EventId id = 0; id < count; ++id)
-		if (events[id].successor_count == 0)
-			++terminal_events;
-	if (terminal_events == 0)
-		elog(ERROR, "pg_yaap: pipeline event graph has no terminal event");
+		for (size_t visited = 0; visited < ready.size(); ++visited)
+		{
+			const auto &ev = events[ready[visited]];
+			for (uint32_t j = 0; j < ev.successor_count; ++j)
+			{
+				const EventId next = successors[ev.successor_offset + j];
+				if (--indegree[next] == 0)
+					ready.push_back(next);
+			}
+		}
+		if (ready.size() != count)
+			YAAP_ERROR("pg_yaap: compiled event graph contains a dependency cycle");
 
-	control->event_count = count;
-	control->active_exclusive_run = INVALID_EVENT_ID;
-	pg_atomic_init_u32(&control->events_remaining, count);
-	pg_atomic_init_u32(&control->scheduler_started, 0);
-	pg_atomic_init_u32(&control->scheduler_busy, 0);
-	pg_atomic_init_u32(&control->scheduler_dirty, 0);
+		uint32_t terminal_events = 0;
+		for (EventId id = 0; id < count; ++id)
+			if (events[id].successor_count == 0)
+				++terminal_events;
+		if (terminal_events == 0)
+			YAAP_ERROR("pg_yaap: compiled event graph has no terminal event");
+
+		/* Reverse-topological distance to terminal event(s) (0 = terminal root). */
+		for (size_t r = ready.size(); r > 0; --r)
+		{
+			const EventId id = ready[r - 1];
+			auto &ev = events[id];
+			if (ev.successor_count == 0)
+			{
+				ev.distance_to_sink = 0;
+				continue;
+			}
+			uint32_t best = std::numeric_limits<uint32_t>::max() - 1u;
+			for (uint32_t j = 0; j < ev.successor_count; ++j)
+			{
+				const EventId succ = successors[ev.successor_offset + j];
+				best = std::min(best, events[succ].distance_to_sink);
+			}
+			ev.distance_to_sink = best + 1u;
+		}
+
+		for (EventId id = 0; id < count; ++id)
+			drain_order[id] = id;
+		std::sort(drain_order, drain_order + count, [&](EventId a, EventId b) {
+			if (events[a].distance_to_sink != events[b].distance_to_sink)
+				return events[a].distance_to_sink < events[b].distance_to_sink;
+			return a > b;
+		});
+
+		control->event_count = count;
+		control->active_exclusive_run = INVALID_EVENT_ID;
+		pg_atomic_init_u32(&control->events_remaining, count);
+		pg_atomic_init_u32(&control->scheduler_started, 0);
+		pg_atomic_init_u32(&control->scheduler_busy, 0);
+		pg_atomic_init_u32(&control->scheduler_dirty, 0);
+	});
 }
 
 TaskScheduler::TaskScheduler(ExecCtx &ctx, DsmTaskQueue &queue,
                              const PipelineDsmLookup<Pipeline> &pipelines)
 	: ctx_(ctx), queue_(queue), pipelines_(pipelines),
+	  meta_pipelines_(DsaPointerIsValid(ctx.control->meta_pipeline_states_root)
+		  ? static_cast<MetaPipelineShmState *>(dsa_get_address(ctx.dsa, ctx.control->meta_pipeline_states_root))
+		  : nullptr),
 	  events_(static_cast<EventShmState *>(dsa_get_address(ctx.dsa, ctx.control->event_states_root))),
-	  successors_(static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_successors_root)))
+	  successors_(static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_successors_root))),
+	  drain_order_(DsaPointerIsValid(ctx.control->event_drain_order_root)
+		  ? static_cast<const EventId *>(dsa_get_address(ctx.dsa, ctx.control->event_drain_order_root))
+		  : nullptr)
 {
 }
 
 bool
-TaskScheduler::AdvanceRunStage(EventId id)
+TaskScheduler::IsMetaPipelineSaturated(uint32_t meta_pipeline_id) const noexcept
+{
+	if (meta_pipelines_ == nullptr || meta_pipeline_id >= ctx_.control->meta_pipeline_count)
+		return false;
+	return pg_atomic_read_u32(&meta_pipelines_[meta_pipeline_id].sink_saturated) != 0;
+}
+
+ExecOperator *
+TaskScheduler::ResolveEventOperator(Pipeline &pipeline, const EventShmState &event) const
+{
+	switch (event.stage_role)
+	{
+		case EventStageRole::SOURCE:
+			return pipeline.source;
+		case EventStageRole::MID_OP:
+			if (event.stage_op_idx >= pipeline.ops.size())
+				YAAP_ERROR("pg_yaap: event stage_op_idx %u out of bounds (%zu)",
+				           static_cast<unsigned>(event.stage_op_idx), pipeline.ops.size());
+			return pipeline.ops[event.stage_op_idx];
+		case EventStageRole::SINK:
+			return pipeline.sink;
+	}
+	return nullptr;
+}
+
+bool
+TaskScheduler::AdvanceOperatorWorkWave(EventId id)
 {
 	auto &event = events_[id];
-	const PipelineId pid = EventPipeline(id);
-	auto *pipeline = pipelines_.Resolve(pid);
-	Assert(pipeline != nullptr);
-	const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
-
-	auto arm_wave = [&](RunSubKind sub_kind, uint8_t stage_op, uint32_t wave_tasks) {
-		Assert(wave_tasks > 0 && wave_tasks <= worker_budget);
-		event.run_sub_kind = static_cast<uint8_t>(sub_kind);
-		event.run_stage_op = stage_op;
-		event.partitioned = false;
-		event.task_count = wave_tasks;
-		event.next_task = 0;
-		event.max_concurrency = wave_tasks;
-		if (sub_kind != RunSubKind::OP_PREPARE)
-			event.sink_task_count = std::max(event.sink_task_count, wave_tasks);
-		pg_atomic_write_u32(&event.tasks_remaining, wave_tasks);
-	};
-
-	if (event.run_phase == 0)
-	{
-		while (event.run_stage_op < pipeline->ops.size())
-		{
-			auto *op = pipeline->ops[event.run_stage_op];
-			uint32_t max_prep = worker_budget;
-			if (const int cap = op->MaxThreads(ctx_); cap > 0)
-				max_prep = std::min(max_prep, static_cast<uint32_t>(cap));
-			const OperatorSubStagePlan sub = op->NextPreStreamSubStage(ctx_, max_prep);
-			if (sub.task_count > 0)
-			{
-				arm_wave(sub.sub_kind, event.run_stage_op, std::min(sub.task_count, max_prep));
-				return true;
-			}
-			++event.run_stage_op;
-		}
-		event.run_phase = 1;
-		event.run_stage_op = 0;
-		arm_wave(RunSubKind::STREAM_SOURCE, 0, event.stream_task_count);
-		return true;
-	}
-
-	if (event.run_phase == 1)
-	{
-		event.run_phase = 2;
-		event.run_stage_op = 0;
-	}
-
-	if (pg_atomic_read_u32(&event.sink_saturated) != 0 ||
-		pipeline->sink->IsSinkSaturated(ctx_))
-	{
-		for (size_t i = event.run_stage_op; i < pipeline->ops.size(); ++i)
-			pipeline->ops[i]->AbandonPostStreamDrain(ctx_);
-		event.run_stage_op = static_cast<uint8_t>(pipeline->ops.size());
+	if (event.pipeline_id < 0)
 		return false;
-	}
+	Pipeline *pipeline = pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id));
+	Assert(pipeline != nullptr);
+	ExecOperator *target = ResolveEventOperator(*pipeline, event);
+	Assert(target != nullptr);
 
-	while (event.run_stage_op < pipeline->ops.size())
-	{
-		const uint8_t op_idx = event.run_stage_op;
-		auto *op = pipeline->ops[op_idx];
-		uint32_t max_prep = worker_budget;
-		if (const int cap = op->MaxThreads(ctx_); cap > 0)
-			max_prep = std::min(max_prep, static_cast<uint32_t>(cap));
+	uint32_t max_workers = ExecutionWorkerCount(ctx_);
+	if (const int cap = target->MaxThreads(ctx_); cap > 0)
+		max_workers = std::min(max_workers, static_cast<uint32_t>(cap));
+	max_workers = std::max<uint32_t>(1u, max_workers);
 
-		uint32_t max_emit = worker_budget;
-		auto limit_emit = [&](int cap) {
-			if (cap > 0)
-				max_emit = std::min(max_emit, static_cast<uint32_t>(cap));
-		};
-		for (size_t k = op_idx; k < pipeline->ops.size(); ++k)
-			limit_emit(pipeline->ops[k]->MaxThreads(ctx_));
-		limit_emit(pipeline->sink->MaxThreads(ctx_));
+	const OperatorWorkBatchPlan batch = target->PlanNextOperatorWork(ctx_, max_workers);
+	if (batch.task_count == 0)
+		return false;
 
-		const OperatorSubStagePlan sub = op->NextPostStreamSubStage(ctx_, max_prep, max_emit);
-		if (sub.task_count > 0)
-		{
-			const uint32_t cap = (sub.sub_kind == RunSubKind::OP_PREPARE) ? max_prep : max_emit;
-			arm_wave(sub.sub_kind, op_idx, std::min(sub.task_count, cap));
-			return true;
-		}
-		++event.run_stage_op;
-	}
-	return false;
+	const uint32_t concurrency = batch.max_concurrency > 0
+		? std::min(batch.max_concurrency, max_workers)
+		: std::min(batch.task_count, max_workers);
+	++event.current_generation;
+	event.current_dispatch_action = static_cast<uint8_t>(EventAction::OPERATOR_WORK);
+	event.current_op_work_kind = batch.op_work_kind;
+	event.partitioned = batch.partitioned;
+	event.task_count = batch.task_count;
+	event.next_task = 0;
+	event.max_concurrency = std::max<uint32_t>(1u, concurrency);
+	pg_atomic_write_u32(&event.tasks_remaining, batch.task_count);
+	return true;
+}
+
+bool
+TaskScheduler::AdvanceSourceWave(EventId id)
+{
+	auto &event = events_[id];
+	Assert(event.action == EventAction::PIPELINE_RUN && event.pipeline_id >= 0);
+	Pipeline *pipeline = pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id));
+	Assert(pipeline != nullptr && pipeline->source != nullptr && pipeline->sink != nullptr);
+	if (!pipeline->source->HasMultiWaveSource())
+		return false;
+
+	const uint32_t worker_budget = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx_));
+	uint32_t max_prep = worker_budget;
+	if (const int cap = pipeline->source->MaxThreads(ctx_); cap > 0)
+		max_prep = std::min(max_prep, static_cast<uint32_t>(cap));
+	const uint32_t max_emit = std::max<uint32_t>(1u, event.stream_task_count);
+	const bool saturated =
+		IsMetaPipelineSaturated(event.meta_pipeline_id) ||
+		pg_atomic_read_u32(&event.pipeline_early_finished) != 0 ||
+		pipeline->sink->IsSinkSaturated(ctx_);
+
+	const SourceWavePlan wave = pipeline->source->PlanNextSourceWave(
+		ctx_, max_prep, max_emit, saturated);
+	if (wave.task_count == 0)
+		return false;
+
+	const uint32_t cap = wave.is_stream_wave ? max_emit : max_prep;
+	const uint32_t concurrency = wave.max_concurrency > 0
+		? std::min(wave.max_concurrency, cap)
+		: std::min(wave.task_count, cap);
+	++event.current_generation;
+	event.current_dispatch_action = static_cast<uint8_t>(
+		wave.is_stream_wave ? EventAction::PIPELINE_RUN : EventAction::OPERATOR_WORK);
+	event.current_op_work_kind = wave.is_stream_wave ? 0u : wave.op_work_kind;
+	event.partitioned = wave.partitioned;
+	event.task_count = wave.task_count;
+	event.next_task = 0;
+	event.max_concurrency = std::max<uint32_t>(1u, concurrency);
+	pg_atomic_write_u32(&event.tasks_remaining, wave.task_count);
+	return true;
 }
 
 bool
 TaskScheduler::Activate(EventId id)
 {
 	auto &event = events_[id];
-	const PipelineId pid = EventPipeline(id);
-	auto *pipeline = pipelines_.Resolve(pid);
-	Assert(pipeline != nullptr && pipeline->source != nullptr && pipeline->sink != nullptr);
-	const TaskKind kind = EventKind(id);
-	SinkTaskPlan plan{0, 0, false};
-	switch (kind)
+	const uint32_t trace_pid = event.pipeline_id >= 0
+		? static_cast<uint32_t>(event.pipeline_id)
+		: YAAP_TRACE_INVALID_ID;
+
+	switch (event.action)
 	{
-		case TaskKind::RUN:
+		case EventAction::BARRIER:
 		{
+			event.task_count = 0;
+			event.next_task = 0;
+			event.max_concurrency = 0;
+			event.partitioned = false;
+			event.current_dispatch_action = static_cast<uint8_t>(EventAction::BARRIER);
+			event.current_op_work_kind = 0;
+			event.phase = SharedEventPhase::RUNNING;
+			event.activated_by = ctx_.worker_index;
+			pg_atomic_write_u32(&event.tasks_remaining, 0);
+			YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_SCHEDULE,
+			                   YaapTraceCategory::SCHEDULER,
+			                   trace_pid, id,
+			                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), 0));
+			return true;
+		}
+
+		case EventAction::OPERATOR_WORK:
+		{
+			if (ctx_.control->active_exclusive_run != INVALID_EVENT_ID)
+				return false;
+			event.phase = SharedEventPhase::RUNNING;
+			event.activated_by = ctx_.worker_index;
+			if (!AdvanceOperatorWorkWave(id))
+			{
+				event.task_count = 0;
+				event.next_task = 0;
+				event.max_concurrency = 0;
+				pg_atomic_write_u32(&event.tasks_remaining, 0);
+			}
+			YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_SCHEDULE,
+			                   YaapTraceCategory::SCHEDULER,
+			                   trace_pid, id,
+			                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), event.task_count));
+			return true;
+		}
+
+		case EventAction::PIPELINE_RUN:
+		{
+			Assert(event.pipeline_id >= 0);
+			const PipelineId pid = static_cast<PipelineId>(event.pipeline_id);
+			Pipeline *pipeline = pipelines_.Resolve(pid);
+			Assert(pipeline != nullptr && pipeline->source != nullptr && pipeline->sink != nullptr);
+
 			const bool exclusive = PipelineNeedsExclusiveRun(*pipeline);
 			if (exclusive)
 			{
@@ -296,6 +437,7 @@ TaskScheduler::Activate(EventId id)
 			for (auto *op : pipeline->ops)
 				op->InitializeSharedOperatorState(ctx_);
 			pipeline->sink->InitializeSharedSinkState(ctx_);
+
 			uint32_t tasks = ExecutionWorkerCount(ctx_);
 			auto limit = [&](int cap) {
 				if (cap > 0)
@@ -305,70 +447,127 @@ TaskScheduler::Activate(EventId id)
 			for (auto *op : pipeline->ops)
 				limit(op->MaxThreads(ctx_));
 			limit(pipeline->sink->MaxThreads(ctx_));
-			if (pipeline->ops.size() > UINT8_MAX)
-				elog(ERROR, "pg_yaap: pipeline operator chain exceeds stage index range");
-			for (auto *op : pipeline->ops)
-				op->ActivateOperatorRun(ctx_, tasks);
+			tasks = std::max<uint32_t>(1u, tasks);
+
 			event.stream_task_count = tasks;
-			event.sink_task_count = tasks;
-			event.run_phase = 0;
-			event.run_stage_op = 0;
-			event.run_sub_kind = static_cast<uint8_t>(RunSubKind::STREAM_SOURCE);
-			pg_atomic_write_u32(&event.sink_saturated, 0);
 			event.phase = SharedEventPhase::RUNNING;
 			event.activated_by = ctx_.worker_index;
-			if (!AdvanceRunStage(id))
+
+			if (pipeline->source->HasMultiWaveSource())
+			{
+				if (!AdvanceSourceWave(id))
+				{
+					event.task_count = 0;
+					event.next_task = 0;
+					event.max_concurrency = 0;
+					pg_atomic_write_u32(&event.tasks_remaining, 0);
+				}
+			}
+			else if (IsMetaPipelineSaturated(event.meta_pipeline_id) ||
+			         pipeline->sink->IsSinkSaturated(ctx_))
+			{
+				event.task_count = 0;
+				event.next_task = 0;
+				event.max_concurrency = 0;
+				event.partitioned = false;
 				pg_atomic_write_u32(&event.tasks_remaining, 0);
+			}
+			else
+			{
+				++event.current_generation;
+				event.current_dispatch_action = static_cast<uint8_t>(EventAction::PIPELINE_RUN);
+				event.current_op_work_kind = 0;
+				event.partitioned = false;
+				event.task_count = tasks;
+				event.next_task = 0;
+				event.max_concurrency = tasks;
+				pg_atomic_write_u32(&event.tasks_remaining, tasks);
+			}
+
 			YAAP_TRACE_INSTANT(YaapTraceEventType::PIPELINE_READY,
 			                   YaapTraceCategory::EXECUTION,
 			                   pid, YAAP_TRACE_INVALID_ID, 0);
 			YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_SCHEDULE,
 			                   YaapTraceCategory::SCHEDULER,
 			                   pid, id,
-			                   YaapTracePackEventArg(static_cast<uint8_t>(kind), event.stream_task_count));
+			                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), event.task_count));
 			YAAP_TRACE_INSTANT(YaapTraceEventType::PIPELINE_SCHEDULE,
 			                   YaapTraceCategory::SCHEDULER,
-			                   pid, YAAP_TRACE_INVALID_ID, event.stream_task_count);
+			                   pid, YAAP_TRACE_INVALID_ID, event.task_count);
 			return true;
 		}
-		case TaskKind::COMBINE:
-			if (!pipeline->sink->CombineIsTrivial())
-				plan = pipeline->sink->GetCombineTaskPlan(ctx_, events_[id - 1].sink_task_count);
-			break;
-		case TaskKind::FINALIZE:
-			plan = pipeline->sink->GetFinalizeTaskPlan(ctx_, events_[id - 2].sink_task_count);
-			break;
-	}
 
-	if (plan.task_count != 0 &&
-		(plan.worker_count == 0 || plan.worker_count > ExecutionWorkerCount(ctx_)))
-		elog(ERROR, "pg_yaap: operator returned an invalid sink task plan");
-	event.task_count = plan.task_count;
-	event.next_task = 0;
-	event.max_concurrency = plan.worker_count;
-	event.partitioned = plan.partitioned;
-	event.run_sub_kind = 0;
-	event.run_stage_op = 0;
-	event.phase = SharedEventPhase::RUNNING;
-	event.activated_by = ctx_.worker_index;
-	/* The complete logical count precedes publication of the first task. */
-	pg_atomic_write_u32(&event.tasks_remaining, plan.task_count);
-	YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_SCHEDULE,
-	                   YaapTraceCategory::SCHEDULER,
-	                   pid, id,
-	                   YaapTracePackEventArg(static_cast<uint8_t>(kind), plan.task_count));
-	return true;
+		case EventAction::SINK_COMBINE:
+		case EventAction::SINK_FINALIZE:
+		{
+			if (ctx_.control->active_exclusive_run != INVALID_EVENT_ID)
+				return false;
+			Assert(event.pipeline_id >= 0);
+			const PipelineId pid = static_cast<PipelineId>(event.pipeline_id);
+			Pipeline *pipeline = pipelines_.Resolve(pid);
+			Assert(pipeline != nullptr && pipeline->sink != nullptr);
+
+			/* Ensure shared sink state exists even if every producer pipeline in
+			 * the MetaPipeline short-circuited with 0 tasks. */
+			pipeline->sink->InitializeSharedSinkState(ctx_);
+
+			MetaPipelineShmState *meta =
+				(meta_pipelines_ != nullptr && event.meta_pipeline_id < ctx_.control->meta_pipeline_count)
+					? &meta_pipelines_[event.meta_pipeline_id]
+					: nullptr;
+			const uint32_t used_slots = meta != nullptr
+				? pg_atomic_read_u32(&meta->used_slot_count)
+				: ExecutionWorkerCount(ctx_);
+
+			SinkTaskPlan plan{0, 0, false};
+			if (event.action == EventAction::SINK_COMBINE)
+			{
+				if (!pipeline->sink->CombineIsTrivial() && used_slots > 0)
+					plan = pipeline->sink->GetCombineTaskPlan(ctx_, used_slots);
+			}
+			else
+			{
+				if (meta != nullptr && pg_atomic_exchange_u32(&meta->finalized_once, 1) != 0)
+					YAAP_ERROR("pg_yaap: SINK_FINALIZE activated more than once for MetaPipeline %u",
+					           event.meta_pipeline_id);
+				plan = pipeline->sink->GetFinalizeTaskPlan(ctx_, std::max<uint32_t>(1u, used_slots));
+			}
+
+			if (plan.task_count != 0 &&
+			    (plan.worker_count == 0 || plan.worker_count > ExecutionWorkerCount(ctx_)))
+				YAAP_ERROR("pg_yaap: operator returned an invalid sink task plan");
+
+			++event.current_generation;
+			event.current_dispatch_action = static_cast<uint8_t>(event.action);
+			event.current_op_work_kind = 0;
+			event.task_count = plan.task_count;
+			event.next_task = 0;
+			event.max_concurrency = plan.worker_count;
+			event.partitioned = plan.partitioned;
+			event.phase = SharedEventPhase::RUNNING;
+			event.activated_by = ctx_.worker_index;
+			pg_atomic_write_u32(&event.tasks_remaining, plan.task_count);
+			YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_SCHEDULE,
+			                   YaapTraceCategory::SCHEDULER,
+			                   pid, id,
+			                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), plan.task_count));
+			return true;
+		}
+	}
+	return false;
 }
 
 void
 TaskScheduler::FinishEvent(EventId id)
 {
 	auto &event = events_[id];
-	const PipelineId pid = EventPipeline(id);
-	const TaskKind kind = EventKind(id);
-	if (kind == TaskKind::RUN)
+	const uint32_t trace_pid = event.pipeline_id >= 0
+		? static_cast<uint32_t>(event.pipeline_id)
+		: YAAP_TRACE_INVALID_ID;
+
+	if (event.action == EventAction::PIPELINE_RUN && event.pipeline_id >= 0)
 	{
-		ReleaseRunInputs(ctx_, *pipelines_.Resolve(pid));
+		ReleaseRunInputs(ctx_, *pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id)));
 		if (ctx_.control->active_exclusive_run == id)
 			ctx_.control->active_exclusive_run = INVALID_EVENT_ID;
 		dsa_trim(ctx_.dsa);
@@ -378,16 +577,22 @@ TaskScheduler::FinishEvent(EventId id)
 		return;
 	event.phase = SharedEventPhase::FINISHED;
 	event.completed_by = ctx_.worker_index;
-	const uint32_t finish_tasks = (kind == TaskKind::RUN) ? event.sink_task_count : event.task_count;
 	YAAP_TRACE_INSTANT(YaapTraceEventType::EVENT_FINISH,
 	                   YaapTraceCategory::SCHEDULER,
-	                   pid, id,
-	                   YaapTracePackEventArg(static_cast<uint8_t>(kind), finish_tasks));
-	if (kind == TaskKind::FINALIZE)
+	                   trace_pid, id,
+	                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), event.task_count));
+	const bool is_non_sink_member_run =
+		event.action == EventAction::PIPELINE_RUN &&
+		event.pipeline_id >= 0 &&
+		meta_pipelines_ != nullptr &&
+		event.meta_pipeline_id < ctx_.control->meta_pipeline_count &&
+		meta_pipelines_[event.meta_pipeline_id].sink_pipeline_id != event.pipeline_id;
+	if ((event.action == EventAction::SINK_FINALIZE && event.pipeline_id >= 0) ||
+	    is_non_sink_member_run)
 	{
 		YAAP_TRACE_INSTANT(YaapTraceEventType::PIPELINE_FINISH,
 		                   YaapTraceCategory::EXECUTION,
-		                   pid, YAAP_TRACE_INVALID_ID, 0);
+		                   trace_pid, YAAP_TRACE_INVALID_ID, 0);
 	}
 	for (uint32_t j = 0; j < event.successor_count; ++j)
 	{
@@ -396,46 +601,49 @@ TaskScheduler::FinishEvent(EventId id)
 		--next.dependencies_remaining;
 	}
 	if (pg_atomic_sub_fetch_u32(&ctx_.control->events_remaining, 1) == 0)
-	{
-		PGPROC *leader = BackendPidGetProc(ctx_.control->leader_pid);
-		if (leader != nullptr)
-			SetLatch(&leader->procLatch);
-	}
+		WakeProcessCached(ctx_.control->leader_pid, ctx_.control->leader_proc);
 }
 
 bool
 TaskScheduler::DispatchReadyTasks()
 {
 	uint32_t pushed_count = 0;
-	/* Prioritize barrier-completing work (FINALIZE -> COMBINE -> RUN) so
-	 * lightweight completions never queue behind heavy parallel scans. */
-	static constexpr TaskKind kDispatchOrder[3] = {
-		TaskKind::FINALIZE,
-		TaskKind::COMBINE,
-		TaskKind::RUN,
+	const uint32_t total_events = ctx_.control->event_count;
+	/* Prioritize barrier-completing work (SINK_FINALIZE -> SINK_COMBINE ->
+	 * OPERATOR_WORK -> PIPELINE_RUN) and within each action prioritize events
+	 * closer to the terminal output sink (drain_order_). */
+	static constexpr EventAction kDispatchOrder[4] = {
+		EventAction::SINK_FINALIZE,
+		EventAction::SINK_COMBINE,
+		EventAction::OPERATOR_WORK,
+		EventAction::PIPELINE_RUN,
 	};
-	for (TaskKind want_kind : kDispatchOrder)
+	for (EventAction want_action : kDispatchOrder)
 	{
-		for (EventId idx = ctx_.control->event_count; idx > 0 && !Stopping(ctx_.control); --idx)
+		for (uint32_t ord = 0; ord < total_events && !Stopping(ctx_.control); ++ord)
 		{
-			const EventId id = idx - 1;
-			if (EventKind(id) != want_kind)
-				continue;
+			const EventId id = (drain_order_ != nullptr)
+				? drain_order_[ord]
+				: static_cast<EventId>(total_events - 1u - ord);
 			auto &event = events_[id];
-			if (event.phase != SharedEventPhase::RUNNING)
+			if (event.phase != SharedEventPhase::RUNNING ||
+			    static_cast<EventAction>(event.current_dispatch_action) != want_action)
 				continue;
 			while (event.next_task < event.task_count &&
 			       pg_atomic_read_membarrier_u32(&event.tasks_in_flight) < event.max_concurrency)
 			{
 				const uint32_t index = event.next_task;
 				TaskDescriptor desc{};
-				desc.pipeline_id = EventPipeline(id);
+				desc.pipeline_id = static_cast<uint32_t>(event.pipeline_id);
 				desc.event_id = id;
 				desc.partition_id = event.partitioned ? index : UINT32_MAX;
 				desc.task_index = index;
-				desc.kind = static_cast<uint8_t>(want_kind);
-				desc.sub_kind = (want_kind == TaskKind::RUN) ? event.run_sub_kind : 0;
-				desc.stage_op = (want_kind == TaskKind::RUN) ? event.run_stage_op : 0;
+				desc.stage_op_idx = event.stage_op_idx;
+				desc.generation = event.current_generation;
+				desc.action = event.current_dispatch_action;
+				desc.op_work_kind = event.current_op_work_kind;
+				desc.stage_role = static_cast<uint8_t>(event.stage_role);
+				desc.flags = 0;
 				pg_atomic_add_fetch_u32(&event.tasks_in_flight, 1);
 				if (!queue_.TryPush(desc, false))
 				{
@@ -447,7 +655,7 @@ TaskScheduler::DispatchReadyTasks()
 				YAAP_TRACE_INSTANT(YaapTraceEventType::TASK_ENQUEUE,
 				                   YaapTraceCategory::SCHEDULER,
 				                   desc.pipeline_id, desc.task_index,
-				                   YaapTracePackTaskArg(desc.event_id, desc.kind, desc.partition_id));
+				                   YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id));
 				++event.next_task;
 				++pushed_count;
 			}
@@ -469,12 +677,12 @@ TaskScheduler::Advance()
 	if (!pg_atomic_compare_exchange_u32(&control->scheduler_busy, &expected, 1))
 		return false;
 
-	/* ERROR aborts the entire query; clear the election token on either exit. */
 	volatile bool progress = false;
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		const uint32_t worker_budget = ExecutionWorkerCount(ctx_);
+		const uint32_t total_events = control->event_count;
 		do
 		{
 			pg_atomic_write_membarrier_u32(&control->scheduler_dirty, 0);
@@ -484,19 +692,23 @@ TaskScheduler::Advance()
 				changed = false;
 				bool any_running = false;
 				uint32_t running_concurrency = 0;
-				for (EventId id = 0; id < control->event_count && !Stopping(control); ++id)
+				for (EventId id = 0; id < total_events && !Stopping(control); ++id)
 				{
 					auto &event = events_[id];
 					if (event.phase == SharedEventPhase::WAITING &&
 						event.dependencies_remaining == 0 &&
-						EventKind(id) != TaskKind::RUN)
+						event.action != EventAction::PIPELINE_RUN)
 					{
 						changed |= Activate(id);
 					}
 					if (event.phase == SharedEventPhase::RUNNING &&
 						pg_atomic_read_membarrier_u32(&event.tasks_remaining) == 0)
 					{
-						if (EventKind(id) == TaskKind::RUN && AdvanceRunStage(id))
+						if (event.action == EventAction::OPERATOR_WORK && AdvanceOperatorWorkWave(id))
+						{
+							changed = true;
+						}
+						else if (event.action == EventAction::PIPELINE_RUN && AdvanceSourceWave(id))
 						{
 							changed = true;
 						}
@@ -509,10 +721,7 @@ TaskScheduler::Advance()
 					if (event.phase == SharedEventPhase::RUNNING)
 					{
 						any_running = true;
-						const uint32_t event_concurrency = (EventKind(id) == TaskKind::RUN)
-							? std::max<uint32_t>(event.max_concurrency, event.stream_task_count)
-							: event.max_concurrency;
-						running_concurrency += event_concurrency;
+						running_concurrency += event.max_concurrency;
 					}
 				}
 
@@ -525,20 +734,22 @@ TaskScheduler::Advance()
 
 				if (can_admit_run)
 				{
-					/* Drain-first priority (highest EventId first) so downstream
-					 * consumers drain and release shared payloads first; when idle
-					 * worker slots remain and memory is below soft limit, admit
-					 * additional independent non-exclusive RUN pipelines too. */
-					for (EventId idx = control->event_count; idx > 0 && !Stopping(control); --idx)
+					/* Explicit topological drain-first priority (smallest
+					 * distance_to_sink first via drain_order_). */
+					for (uint32_t ord = 0; ord < total_events && !Stopping(control); ++ord)
 					{
-						const EventId id = idx - 1;
+						const EventId id = (drain_order_ != nullptr)
+							? drain_order_[ord]
+							: static_cast<EventId>(total_events - 1u - ord);
 						auto &event = events_[id];
 						if (event.phase != SharedEventPhase::WAITING ||
 							event.dependencies_remaining != 0 ||
-							EventKind(id) != TaskKind::RUN)
+							event.action != EventAction::PIPELINE_RUN ||
+							event.pipeline_id < 0)
 							continue;
 
-						const Pipeline *candidate = pipelines_.Resolve(EventPipeline(id));
+						const Pipeline *candidate =
+							pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id));
 						const bool candidate_exclusive =
 							candidate != nullptr && PipelineNeedsExclusiveRun(*candidate);
 						if (candidate_exclusive && any_running)
@@ -547,14 +758,15 @@ TaskScheduler::Advance()
 						if (Activate(id))
 						{
 							changed = true;
-							any_running = true;
-							const uint32_t event_concurrency = (EventKind(id) == TaskKind::RUN)
-								? std::max<uint32_t>(event.max_concurrency, event.stream_task_count)
-								: event.max_concurrency;
-							running_concurrency += event_concurrency;
-							if (candidate_exclusive || over_soft_memory ||
-								running_concurrency >= worker_budget)
-								break;
+							if (event.phase == SharedEventPhase::RUNNING &&
+							    pg_atomic_read_membarrier_u32(&event.tasks_remaining) > 0)
+							{
+								any_running = true;
+								running_concurrency += event.max_concurrency;
+								if (candidate_exclusive || over_soft_memory ||
+								    running_concurrency >= worker_budget)
+									break;
+							}
 						}
 					}
 				}
@@ -567,7 +779,6 @@ TaskScheduler::Advance()
 	}
 	PG_CATCH();
 	{
-		/* Prevent another worker from advancing a partially activated event. */
 		pg_atomic_write_membarrier_u32(&control->shutdown_requested, 1);
 		pg_atomic_write_membarrier_u32(&control->scheduler_busy, 0);
 		PG_RE_THROW();
@@ -583,12 +794,9 @@ TaskScheduler::CompleteTask(EventId id)
 	auto &event = events_[id];
 	const uint32_t in_flight = pg_atomic_sub_fetch_u32(&event.tasks_in_flight, 1);
 	const uint32_t rem = pg_atomic_sub_fetch_u32(&event.tasks_remaining, 1);
-	/* Only wake when this completion either finishes the event (rem == 0) or
-	 * frees an in-flight slot while unpushed tasks remain (rem > in_flight). */
 	if (rem == 0 || rem > in_flight)
 	{
 		pg_atomic_write_membarrier_u32(&ctx_.control->scheduler_dirty, 1);
-		queue_.WakeIdleWorkers(1);
 	}
 }
 
