@@ -1432,6 +1432,133 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 	for (size_t c = 0; c < ncols; ++c)
 		target_cols.push_back(setop.outputs[c].binding);
 
+	auto column_needs_cast = [&](const ColumnSchema &src, const ColumnSchema &dst) -> bool {
+		const int8_t src_scale = schema_numeric_scale(src);
+		const int8_t dst_scale = schema_numeric_scale(dst);
+		const bool src_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(src);
+		const bool dst_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(dst);
+		const bool src_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(src);
+		const bool dst_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(dst);
+		return !(src.storage_phys == dst.storage_phys &&
+		         src_is_dec == dst_is_dec &&
+		         src_is_char1 == dst_is_char1 &&
+		         src_scale == dst_scale);
+	};
+
+	/* DuckDB-style direct UNION ALL fusion: normalize every branch's output
+	 * columns into canonical chunk slots 0..ncols-1 and merge all branches into
+	 * one MetaPipeline so downstream operators/sinks consume them directly with
+	 * zero intermediate MATERIALIZE breaker. Fall back to MATERIALIZE only if a
+	 * wide branch lacks enough staging slots in DataChunk. */
+	bool can_direct_fuse = (ncols <= kDataChunkMaxSlots);
+	for (size_t b = 0; b < branch_outs.size() && can_direct_fuse; ++b)
+	{
+		const auto &bo = branch_outs[b];
+		size_t needed_temp_slots = 0;
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			const ColumnSchema &src = bo.schema[c];
+			const ColumnSchema &dst = target_schema[c];
+			if (column_needs_cast(src, dst) || src.chunk_slot != static_cast<uint16_t>(c))
+				++needed_temp_slots;
+		}
+		const size_t temp_base = std::max<size_t>(NextFreeSlot(bo.schema), ncols);
+		if (temp_base + needed_temp_slots > kDataChunkMaxSlots)
+			can_direct_fuse = false;
+	}
+
+	if (can_direct_fuse)
+	{
+		for (size_t b = 0; b < branch_outs.size(); ++b)
+		{
+			auto &bo = branch_outs[b];
+			yaap::core::ExprProgram norm_prog;
+			std::vector<uint16_t> stage_slots(ncols, UINT16_MAX);
+			uint16_t temp_slot = static_cast<uint16_t>(
+				std::max<size_t>(NextFreeSlot(bo.schema), ncols));
+
+			auto emit_copy_slot = [&](uint16_t from_slot,
+			                          const yaap::core::LogicalType &from_lt,
+			                          uint16_t to_slot,
+			                          const yaap::core::LogicalType &to_lt,
+			                          int8_t to_scale) {
+				const uint16_t first_step = static_cast<uint16_t>(norm_prog.steps.size());
+				yaap::core::SerializedExprStep step{};
+				step.kind = yaap::core::StepKind::COPY_SLOT;
+				step.out = yaap::core::MakeStepOperand(to_slot, to_lt);
+				std::vector<yaap::core::StepOperand> args{
+					yaap::core::MakeStepOperand(from_slot, from_lt)};
+				norm_prog.AppendStep(step, &args);
+				norm_prog.exprs.push_back(yaap::core::BoundExprDesc{
+					first_step, 1, to_slot, to_scale, 0});
+			};
+
+			/* Pass 1: stage any cast or relocated column into non-overlapping temp slots. */
+			for (size_t c = 0; c < ncols; ++c)
+			{
+				const ColumnSchema &src = bo.schema[c];
+				const ColumnSchema &dst = target_schema[c];
+				const bool needs_cast = column_needs_cast(src, dst);
+				const bool needs_move = (src.chunk_slot != static_cast<uint16_t>(c));
+				if (!needs_cast && !needs_move)
+					continue;
+
+				const uint16_t stg = temp_slot++;
+				stage_slots[c] = stg;
+				if (needs_cast)
+				{
+					if (!AppendColumnCastStep(src, dst, stg, norm_prog))
+					{
+						if (pg_yaap_trace_hooks)
+							elog(LOG, "pg_yaap: optimizer union rejected: unsupported column cast phys %d -> %d on col %zu",
+								 static_cast<int>(src.storage_phys), static_cast<int>(dst.storage_phys), c);
+						return false;
+					}
+				}
+				else
+				{
+					emit_copy_slot(src.chunk_slot, SchemaLogicalType(src),
+					               stg, SchemaLogicalType(dst),
+					               schema_numeric_scale(dst));
+				}
+			}
+
+			/* Pass 2: move staged columns into canonical slots 0..ncols-1. */
+			for (size_t c = 0; c < ncols; ++c)
+			{
+				if (stage_slots[c] == UINT16_MAX)
+					continue;
+				const ColumnSchema &dst = target_schema[c];
+				const yaap::core::LogicalType dst_lt = SchemaLogicalType(dst);
+				emit_copy_slot(stage_slots[c], dst_lt,
+				               static_cast<uint16_t>(c), dst_lt,
+				               schema_numeric_scale(dst));
+			}
+
+			if (!norm_prog.exprs.empty())
+			{
+				pipeline::OpDescriptor proj_desc{};
+				proj_desc.kind = pipeline::OpKind::PROJECTION;
+				proj_desc.body.project.program = lctx.builder->arena().PackExprProgram(norm_prog);
+				lctx.builder->AppendMidOp(bo.pipeline_id, proj_desc, false);
+			}
+		}
+
+		std::vector<uint32_t> union_branch_pids;
+		union_branch_pids.reserve(branch_outs.size());
+		for (const auto &bo : branch_outs)
+			union_branch_pids.push_back(bo.pipeline_id);
+		lctx.builder->MergeMetaPipelinesIntoFirst(union_branch_pids);
+
+		out.pipeline_id = union_branch_pids.front();
+		out.cols = std::move(target_cols);
+		out.schema = std::move(target_schema);
+		out.outputs = setop.outputs;
+		out.estimated_groups = static_cast<uint32_t>(std::max<size_t>(1, setop.estimated_cardinality));
+		return true;
+	}
+
+	/* Wide-table fallback when staging slots would exceed kDataChunkMaxSlots. */
 	TupleDataLayoutSpec output_layout{};
 	if (!BuildHashGroupLayout(target_cols, target_cols, target_schema, {}, {}, {}, output_layout))
 		return false;
@@ -1450,12 +1577,6 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 	union_src.secondary_channel_id = pipeline::kInvalidRuntimeId;
 	union_src.body.materialize.layout = output_layout_off;
 	const uint32_t consumer_pid = lctx.builder->EmitSourcePrebuilt(union_src);
-	{
-		DraftPipeline &consumer = lctx.builder->Pipeline(consumer_pid);
-		consumer.is_direct_union_materialize = true;
-		consumer.union_output_layout_off = output_layout_off;
-		consumer.union_channel_id = union_ch_id;
-	}
 
 	for (size_t b = 0; b < branch_outs.size(); ++b)
 	{
@@ -1468,16 +1589,7 @@ CompileSetOperationNode(const PhysicalSetOperation &setop,
 		{
 			const ColumnSchema &src = bo.schema[c];
 			const ColumnSchema &dst = target_schema[c];
-			const int8_t src_scale = schema_numeric_scale(src);
-			const int8_t dst_scale = schema_numeric_scale(dst);
-			const bool src_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(src);
-			const bool dst_is_dec = pg_yaap::pipeline::ColumnSchemaIsDecimal(dst);
-			const bool src_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(src);
-			const bool dst_is_char1 = pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(dst);
-			if (src.storage_phys == dst.storage_phys &&
-				src_is_dec == dst_is_dec &&
-				src_is_char1 == dst_is_char1 &&
-				src_scale == dst_scale)
+			if (!column_needs_cast(src, dst))
 			{
 				effective_schema[c].typmod = dst.typmod;
 				effective_schema[c].codec.pg_typmod = dst.typmod;
@@ -1964,73 +2076,17 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (input_layout_off.empty() || wf_descs_slice.empty())
 		return false;
 
-	DraftPipeline &child_pipe = lctx.builder->Pipeline(child.pipeline_id);
-	const bool fuse_direct_union = !has_win_proj &&
-		child_pipe.is_direct_union_materialize &&
-		child_pipe.ops.empty() &&
-		!child_pipe.depends_on.empty();
-
-	if (fuse_direct_union)
-	{
-		const pipeline::OperatorId win_src_op_id = lctx.builder->AllocOperatorId();
-		const pipeline::SharedChannelId win_ch_id = lctx.builder->AllocChannel(win_src_op_id);
-
-		const uint32_t union_rep_pid = child_pipe.depends_on.front();
-		for (uint32_t dep_pid : lctx.builder->MetaPipelineMembers(union_rep_pid))
-		{
-			DraftPipeline &dep_pipe = lctx.builder->Pipeline(dep_pid);
-			const yaap::core::RelOffset branch_layout_off = dep_pipe.sink.body.materialize.layout;
-			pipeline::OpDescriptor branch_win{};
-			branch_win.kind = pipeline::OpKind::WINDOW;
-			branch_win.operator_id = lctx.builder->AllocOperatorId();
-			branch_win.shared_channel_id = win_ch_id;
-			branch_win.secondary_channel_id = pipeline::kInvalidRuntimeId;
-			branch_win.body.window.layout = branch_layout_off;
-			branch_win.body.window.partition_keys = part_keys_slice;
-			branch_win.body.window.order_keys = order_keys_slice;
-			branch_win.body.window.window_funcs = wf_descs_slice;
-			branch_win.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
-			branch_win.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
-			branch_win.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
-			branch_win.body.window.rank_limit = window.rank_limit;
-			dep_pipe.sink = branch_win;
-		}
-
-		lctx.builder->RetireChannel(child_pipe.union_channel_id);
-		child_pipe.is_direct_union_materialize = false;
-		child_pipe.union_output_layout_off = {};
-		child_pipe.union_channel_id = pipeline::kInvalidRuntimeId;
-
-		pipeline::OpDescriptor win_src{};
-		win_src.kind = pipeline::OpKind::WINDOW;
-		win_src.operator_id = win_src_op_id;
-		win_src.shared_channel_id = win_ch_id;
-		win_src.secondary_channel_id = pipeline::kInvalidRuntimeId;
-		win_src.body.window.layout = input_layout_off;
-		win_src.body.window.partition_keys = part_keys_slice;
-		win_src.body.window.order_keys = order_keys_slice;
-		win_src.body.window.window_funcs = wf_descs_slice;
-		win_src.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
-		win_src.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
-		win_src.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
-		win_src.body.window.rank_limit = window.rank_limit;
-		child_pipe.source = win_src;
-		out.pipeline_id = child.pipeline_id;
-	}
-	else
-	{
-		pipeline::OpDescriptor win_desc{};
-		win_desc.kind = pipeline::OpKind::WINDOW;
-		win_desc.body.window.layout = input_layout_off;
-		win_desc.body.window.partition_keys = part_keys_slice;
-		win_desc.body.window.order_keys = order_keys_slice;
-		win_desc.body.window.window_funcs = wf_descs_slice;
-		win_desc.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
-		win_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
-		win_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
-		win_desc.body.window.rank_limit = window.rank_limit;
-		out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
-	}
+	pipeline::OpDescriptor win_desc{};
+	win_desc.kind = pipeline::OpKind::WINDOW;
+	win_desc.body.window.layout = input_layout_off;
+	win_desc.body.window.partition_keys = part_keys_slice;
+	win_desc.body.window.order_keys = order_keys_slice;
+	win_desc.body.window.window_funcs = wf_descs_slice;
+	win_desc.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
+	win_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
+	win_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
+	win_desc.body.window.rank_limit = window.rank_limit;
+	out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
 	out.cols = child.cols;
 	out.schema = child.schema;
 	out.outputs = child.outputs;

@@ -1149,9 +1149,10 @@ OutputSink::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 void
 OutputSink::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
-	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(payload_dp))
-		payload_dp = shared_payload_dp_;
+	dsa_pointer payload_dp = shared_channel() != nullptr
+		? LoadSharedPayloadFromDescriptor(this)
+		: shared_payload_dp_;
+	shared_payload_dp_ = InvalidDsaPointer;
 	if (!DsaPointerIsValid(payload_dp) || ctx.dsa == nullptr)
 		return;
 
@@ -1170,7 +1171,6 @@ OutputSink::ReleaseAtQueryEnd(ExecCtx &ctx)
 		payload->ring_initialized = 0;
 	}
 
-	shared_payload_dp_ = InvalidDsaPointer;
 	ClearSharedPayloadOnDescriptor(this);
 	dsa_free(ctx.dsa, payload_dp);
 }

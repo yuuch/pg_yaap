@@ -704,6 +704,7 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	else
 		FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
 	ClearSharedPayloadOnDescriptor(this);
+	shared_payload_dp_ = InvalidDsaPointer;
 	pg_atomic_write_u32(&payload->release_state, 2);
 	dsa_free(ctx.dsa, payload_dp);
 }

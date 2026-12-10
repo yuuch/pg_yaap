@@ -188,14 +188,14 @@ ExecLimit::ReleaseAtQueryEnd(ExecCtx &ctx)
 {
 	if (ctx.dsa == nullptr)
 		return;
-	dsa_pointer sp_dp = LoadSharedPayloadFromDescriptor(this);
-	if (!DsaPointerIsValid(sp_dp))
-		sp_dp = shared_payload_dp_;
+	dsa_pointer sp_dp = shared_channel() != nullptr
+		? LoadSharedPayloadFromDescriptor(this)
+		: shared_payload_dp_;
+	shared_payload_dp_ = InvalidDsaPointer;
 	if (DsaPointerIsValid(sp_dp))
 	{
 		dsa_free(ctx.dsa, sp_dp);
 		ClearSharedPayloadOnDescriptor(this);
-		shared_payload_dp_ = InvalidDsaPointer;
 	}
 }
 

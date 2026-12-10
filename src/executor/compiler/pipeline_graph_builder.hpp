@@ -36,12 +36,6 @@ struct DraftPipeline {
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};
 	std::vector<uint32_t>                   depends_on;
-
-	/* Tracks a UNION ALL materialize source so a directly-above PhysicalWindow
-	 * can fuse all producer branch sinks without an intermediate materialize pass. */
-	bool                                    is_direct_union_materialize = false;
-	yaap::core::RelOffset                   union_output_layout_off{};
-	pipeline::SharedChannelId               union_channel_id = pipeline::kInvalidRuntimeId;
 };
 
 struct DraftMetaPipeline {
@@ -140,7 +134,10 @@ public:
 	}
 
 	/* Merge multiple producer MetaPipelines (such as UNION ALL branches sharing
-	 * one sink channel) into the first branch's MetaPipeline. */
+	 * one downstream sink) into the first branch's MetaPipeline. Existing
+	 * per-pipeline `depends_on` edges are intentionally preserved as-is so
+	 * independent branches (e.g. `(a JOIN b) UNION ALL c`) do not inherit each
+	 * other's build dependencies and can run concurrently. */
 	void MergeMetaPipelinesIntoFirst(const std::vector<uint32_t> &branch_pids)
 	{
 		if (branch_pids.size() < 2)
@@ -186,6 +183,13 @@ public:
 		return pipelines_[pid];
 	}
 
+	/* Record a dependency from `consumer_pid` on `producer_pid`. When both
+	 * belong to the same MetaPipeline, the edge is added only to `consumer_pid`
+	 * (intra-MetaPipeline ordering, e.g. HASH_JOIN_SOURCE after probe). Across
+	 * distinct MetaPipelines, every current member of `consumer_pid`'s
+	 * MetaPipeline depends on `producer_pid`'s MetaPipeline completion event;
+	 * callers that later merge independent branches via
+	 * `MergeMetaPipelinesIntoFirst` retain each branch's original dependencies. */
 	void AddDependency(uint32_t consumer_pid, uint32_t producer_pid)
 	{
 		Assert(consumer_pid < pipelines_.size() && producer_pid < pipelines_.size());

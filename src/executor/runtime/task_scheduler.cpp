@@ -579,7 +579,14 @@ TaskScheduler::FinishEvent(EventId id)
 	                   YaapTraceCategory::SCHEDULER,
 	                   trace_pid, id,
 	                   YaapTracePackEventArg(static_cast<uint8_t>(event.action), event.task_count));
-	if (event.action == EventAction::SINK_FINALIZE && event.pipeline_id >= 0)
+	const bool is_non_sink_member_run =
+		event.action == EventAction::PIPELINE_RUN &&
+		event.pipeline_id >= 0 &&
+		meta_pipelines_ != nullptr &&
+		event.meta_pipeline_id < ctx_.control->meta_pipeline_count &&
+		meta_pipelines_[event.meta_pipeline_id].sink_pipeline_id != event.pipeline_id;
+	if ((event.action == EventAction::SINK_FINALIZE && event.pipeline_id >= 0) ||
+	    is_non_sink_member_run)
 	{
 		YAAP_TRACE_INSTANT(YaapTraceEventType::PIPELINE_FINISH,
 		                   YaapTraceCategory::EXECUTION,
@@ -712,10 +719,7 @@ TaskScheduler::Advance()
 					if (event.phase == SharedEventPhase::RUNNING)
 					{
 						any_running = true;
-						const uint32_t event_concurrency = (event.action == EventAction::PIPELINE_RUN)
-							? std::max<uint32_t>(event.max_concurrency, event.stream_task_count)
-							: event.max_concurrency;
-						running_concurrency += event_concurrency;
+						running_concurrency += event.max_concurrency;
 					}
 				}
 
@@ -756,9 +760,7 @@ TaskScheduler::Advance()
 							    pg_atomic_read_membarrier_u32(&event.tasks_remaining) > 0)
 							{
 								any_running = true;
-								const uint32_t event_concurrency =
-									std::max<uint32_t>(event.max_concurrency, event.stream_task_count);
-								running_concurrency += event_concurrency;
+								running_concurrency += event.max_concurrency;
 								if (candidate_exclusive || over_soft_memory ||
 								    running_concurrency >= worker_budget)
 									break;
@@ -793,7 +795,6 @@ TaskScheduler::CompleteTask(EventId id)
 	if (rem == 0 || rem > in_flight)
 	{
 		pg_atomic_write_membarrier_u32(&ctx_.control->scheduler_dirty, 1);
-		queue_.WakeIdleWorkers(1);
 	}
 }
 
