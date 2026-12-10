@@ -1,5 +1,6 @@
 #include "runtime/execution_slots.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
+#include "common/trace_probe.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -716,7 +717,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			return SinkResultType::FINISHED;
 		/* DSA allocation/free and ERROR are legal under LWLock, never under a
 		 * spinlock. Release the lock on any PG error path via PG_CATCH. */
-		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::TOP_N);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -811,11 +812,11 @@ ExecTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	}
 
 	/* Merge at most max_rows local candidates into the shared TopN TDC once. */
-	PgVector<uint32_t> gheap;
-	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::TOP_N);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		PgVector<uint32_t> gheap;
 		global.global_tdc = DsaPointerIsValid(global.payload->tdc_dp)
 			? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
 			: nullptr;

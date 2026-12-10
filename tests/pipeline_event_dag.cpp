@@ -193,6 +193,7 @@ void errfinish(const char *, int, const char *) {
 namespace pg_yaap::pipeline {
 
 YaapTraceLocalState *g_yaap_trace_local = nullptr;
+YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
 void YaapTraceRecordInstantImpl(YaapTraceEventType, YaapTraceCategory, uint32_t, uint32_t, uint64_t) noexcept {}
 
 } /* namespace pg_yaap::pipeline */

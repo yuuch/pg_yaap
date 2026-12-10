@@ -4,6 +4,7 @@ extern "C" {
 }
 
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "common/trace_probe.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -293,6 +294,10 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			static_cast<uint32_t>(YaapSharedSegmentState::SPILLED));
 		return false;
 	}
+	pipeline::YaapTraceWaitScope reload_wait = pipeline::YaapTraceWaitBegin(
+		pipeline::YaapTraceCategory::MEMORY,
+		pipeline::YaapTraceWaitKind::SEGMENT_RELOAD,
+		extent.bytes);
 	bool reload_ok = true;
 	PG_TRY();
 	{
@@ -382,6 +387,7 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	pipeline::YaapTraceWaitEnd(&reload_wait);
 	return reload_ok;
 }
 
@@ -1030,9 +1036,16 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 	if (arena == nullptr || buffer_state == nullptr)
 		return 0;
 
+	pipeline::YaapTraceWaitScope evict_wait = pipeline::YaapTraceWaitBegin(
+		pipeline::YaapTraceCategory::MEMORY,
+		pipeline::YaapTraceWaitKind::MEMORY_EVICT,
+		bytes_needed);
 	uint64_t freed = YaapSharedSegmentArenaReleaseFreePayloads(dsa, buffer_state, arena_dp);
 	if (bytes_needed > 0 && freed >= bytes_needed)
+	{
+		pipeline::YaapTraceWaitEnd(&evict_wait, freed);
 		return freed;
+	}
 
 	SpinLockAcquire(&arena->mutex);
 	const dsa_pointer first = arena->first_segment_dp;
@@ -1040,7 +1053,10 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 		? arena->eviction_cursor_dp : first;
 	SpinLockRelease(&arena->mutex);
 	if (!DsaPointerIsValid(first))
+	{
+		pipeline::YaapTraceWaitEnd(&evict_wait, freed);
 		return freed;
+	}
 	if (dsa_get_address(dsa, start) == nullptr)
 		start = first;
 
@@ -1117,6 +1133,7 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 		spill_storage.Close();
 	if (freed > 0)
 		dsa_trim(dsa);
+	pipeline::YaapTraceWaitEnd(&evict_wait, freed);
 	return freed;
 }
 

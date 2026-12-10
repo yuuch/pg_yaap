@@ -815,10 +815,15 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						CheckWorkerFailure(control, handles, cleanup);
 						if (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) == 0)
 							break;
+						auto barrier_wait = YaapTraceWaitBegin(
+							YaapTraceCategory::SYNC,
+							YaapTraceWaitKind::EPOCH_BARRIER,
+							epoch_counter);
 						int rc = WaitLatch(MyLatch,
 						                   WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
 						                   100,
 						                   wait_event_id);
+						YaapTraceWaitEnd(&barrier_wait);
 						if (rc & WL_POSTMASTER_DEATH)
 						{
 							cleanup.control = control;

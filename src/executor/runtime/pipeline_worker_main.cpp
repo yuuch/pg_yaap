@@ -247,6 +247,12 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				}
 				pg_atomic_write_u32(&ctl->shutdown_requested, 1u);
 				yaap::core::decimal_special::Detach();
+				YAAP_TRACE_INSTANT(YaapTraceEventType::WORKER_EXIT,
+				                   YaapTraceCategory::EXECUTION,
+				                   YAAP_TRACE_INVALID_ID,
+				                   YAAP_TRACE_INVALID_ID,
+				                   1);
+				YaapTraceDetachProcess(true);
 				{
 					PGPROC *leader = BackendPidGetProc(ctl->leader_pid);
 					if (leader != nullptr)
@@ -315,6 +321,7 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     }
     PG_CATCH();
     {
+        YaapTraceDetachProcess(true);
         if (!detached)
             ReportWorkerFailure(ctl);
         pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);

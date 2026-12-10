@@ -1,4 +1,5 @@
 #include "operators/sort_window/exec_order.hpp"
+#include "common/trace_probe.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -716,7 +717,7 @@ ExecOrder::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &global = static_cast<OrderGlobalState &>(gstate);
 	if (global.shared_payload == nullptr)
 		elog(ERROR, "pg_yaap: order sink payload not initialized");
-	LWLockAcquire(&global.shared_payload->mutex, LW_SHARED);
+	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.shared_payload->mutex, LW_SHARED, ::pg_yaap::pipeline::YaapTraceLockSite::ORDER);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -775,7 +776,7 @@ ExecOrder::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		return SinkResultType::FINISHED;
 
 	SinkResultType result = SinkResultType::NEED_MORE_INPUT;
-	LWLockAcquire(&global.shared_payload->mutex, LW_EXCLUSIVE);
+	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.shared_payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::ORDER);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -871,7 +872,7 @@ ExecOrder::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto &global = static_cast<OrderGlobalState &>(gstate);
 	if (global.shared_payload == nullptr)
 		return SinkFinalizeType::READY;
-	LWLockAcquire(&global.shared_payload->mutex, LW_EXCLUSIVE);
+	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.shared_payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::ORDER);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {

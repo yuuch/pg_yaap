@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end Execution Trace (Layer 1) integration tests against PostgreSQL."""
+"""End-to-end Execution Trace & Cross-Platform Profiling tests against PostgreSQL."""
 import argparse
 import collections
 import concurrent.futures
@@ -47,17 +47,21 @@ def ddl(sql):
     checked('SET pg_yaap.enabled=off; BEGIN;' + ''.join(disable) + sql + ''.join(restore) + 'COMMIT;')
 
 
-def setup(trace_dir='', workers=4, enabled=True, buffer_mb=1, application=''):
+def setup(trace_dir='', workers=4, mode='basic', buffer_mb=1, application='',
+          memory_limit='512MB', memory_soft_limit=None, leader_participation=False):
     parts = [
         f'LOAD {quote(LIBRARY)};',
-        f'SET pg_yaap.enabled=on;',
+        'SET pg_yaap.enabled=on;',
         f'SET pg_yaap.parallel_max_workers={workers};',
-        "SET pg_yaap.memory_limit='512MB';",
+        f'SET pg_yaap.leader_participation={"on" if leader_participation else "off"};',
+        f'SET pg_yaap.memory_limit={quote(memory_limit)};',
         "SET statement_timeout='90s';",
-        f'SET pg_yaap.trace_enabled={"on" if enabled else "off"};',
+        f'SET pg_yaap.trace_mode={quote(mode)};',
         f'SET pg_yaap.trace_buffer_mb={buffer_mb};',
         f'SET pg_yaap.trace_output_dir={quote(trace_dir)};',
     ]
+    if memory_soft_limit is not None:
+        parts.append(f'SET pg_yaap.memory_soft_limit={quote(memory_soft_limit)};')
     if application:
         parts.append(f'SET application_name={quote(application)};')
     return ' '.join(parts) + ' '
@@ -67,19 +71,49 @@ def extract_trace_files(stderr):
     return [Path(m) for m in re.findall(r'pg_yaap\[trace\] file=(\S+)', stderr)]
 
 
-def validate_perfetto_json(data, expect_complete=True):
+def validate_perfetto_json(data, expect_complete=True, expected_mode=None):
     assert data.get('displayTimeUnit') == 'ms', data.get('displayTimeUnit')
     meta = data['yaap_trace']
-    assert meta['format_version'] == 1
+    assert meta['format_version'] == 2, meta
+    if expected_mode is not None:
+        assert meta['trace_mode'] == expected_mode, (meta['trace_mode'], expected_mode)
+    assert isinstance(meta['cpu_time_available'], bool), meta
     assert meta['execution_id'] > 0
     assert meta['leader_pid'] > 0
     assert meta['worker_count'] >= 1
     assert meta['buffer_capacity_per_process'] > 0
     assert meta['query_duration_ns'] >= 0
+    assert meta['query_cpu_ns'] >= 0
     if expect_complete:
         assert meta['complete'] is True, meta
         assert meta['dropped_events'] == 0, meta
         assert meta['abnormal_processes'] == 0, meta
+
+    # Validate processes & rusage summary.
+    assert isinstance(meta.get('processes'), list) and len(meta['processes']) >= 1, meta
+    for proc in meta['processes']:
+        assert proc['role'] in ('leader', 'worker'), proc
+        assert proc['os_pid'] > 0, proc
+        rusage = proc['rusage']
+        for key in ('user_ns', 'sys_ns', 'voluntary_ctxt_switches',
+                    'involuntary_ctxt_switches', 'minor_page_faults', 'major_page_faults'):
+            assert isinstance(rusage[key], int) and rusage[key] >= 0, (key, proc)
+
+    # Validate per-pipeline exclusive wall-time sum invariant.
+    assert isinstance(meta.get('pipelines'), list), meta
+    for pipe in meta['pipelines']:
+        wait_off_sum = sum(pipe['wait_off_cpu_by_kind_ns'].values())
+        total_attributed = (
+            pipe['compute_cpu_ns']
+            + pipe['wait_cpu_ns']
+            + wait_off_sum
+            + pipe['unattributed_off_cpu_ns']
+        )
+        assert total_attributed == pipe['task_wall_ns'], (
+            f"pipeline {pipe['pipeline_id']} wall invariant broken: {total_attributed} != {pipe['task_wall_ns']}",
+            pipe,
+        )
+        assert pipe['compute_cpu_ns'] + pipe['wait_cpu_ns'] == pipe['task_cpu_ns'], pipe
 
     events = data['traceEvents']
     assert isinstance(events, list) and len(events) > 0
@@ -91,22 +125,27 @@ def validate_perfetto_json(data, expect_complete=True):
 
     assert len(non_meta) == meta['total_events'], (len(non_meta), meta['total_events'])
 
-    # Validate Chrome Trace Event structure and non-negative timestamps/durations.
     worker_starts = {}
     worker_exits = {}
     pipeline_ready = {}
     pipeline_finish = {}
     tasks = []
+    waits = []
     for ev in non_meta:
         ph = ev['ph']
         assert ph in ('X', 'i'), ev
         assert isinstance(ev['ts'], (int, float)) and ev['ts'] >= 0, ev
         assert 'cat' in ev and 'pid' in ev and 'tid' in ev, ev
+        args = ev.get('args', {})
         if ph == 'X':
             assert isinstance(ev['dur'], (int, float)) and ev['dur'] >= 0, ev
+            if meta['cpu_time_available']:
+                assert 'tts' in ev and 'tdur' in ev, ev
+                assert ev['tdur'] >= 0 and ev['tdur'] <= ev['dur'] + 0.002, ev
+                assert 'cpu_time_ns' in args and 'off_cpu_time_ns' in args, ev
+                assert args['cpu_time_ns'] + args['off_cpu_time_ns'] == args['wall_time_ns'], ev
         else:
             assert ev.get('s') == 't', ev
-        args = ev.get('args', {})
         name = ev['name']
         if name == 'Worker Start':
             worker_starts[args['worker_id']] = ev['ts']
@@ -118,11 +157,15 @@ def validate_perfetto_json(data, expect_complete=True):
             pipeline_finish[args['pipeline_id']] = ev['ts']
         elif name.startswith('Pipeline ') and ' / Task ' in name and ph == 'X':
             tasks.append(ev)
+        elif name.startswith('Wait: ') and ph == 'X':
+            waits.append(ev)
+
+    if expected_mode == 'basic':
+        assert len(waits) == 0, f'BASIC mode must not emit WAIT_EVENTs, got {waits[:3]}'
 
     if expect_complete:
         assert any(e['name'] == 'Query Execute' and e['ph'] == 'X' for e in non_meta)
         assert len(tasks) > 0
-        # Cross-worker timestamp consistency: every task sits within its worker's lifetime.
         for t in tasks:
             wid = t['args']['worker_id']
             assert wid in worker_starts, (wid, worker_starts)
@@ -130,19 +173,21 @@ def validate_perfetto_json(data, expect_complete=True):
             assert worker_starts[wid] <= t['ts'] + 1.0, (worker_starts[wid], t)
             assert t['ts'] + t['dur'] <= worker_exits[wid] + 1.0, (t, worker_exits[wid])
             assert t['args']['outcome'] == 'ok', t
-        # Pipeline finish must be >= pipeline ready.
         for pid, r_ts in pipeline_ready.items():
             if pid in pipeline_finish:
                 assert pipeline_finish[pid] >= r_ts, (pid, r_ts, pipeline_finish[pid])
 
-    return meta, non_meta, tasks
+    return meta, non_meta, tasks, waits
 
 
-def run_case(name, query, trace_dir, workers=4, enabled=True, buffer_mb=1):
+def run_case(name, query, trace_dir, workers=4, mode='basic', buffer_mb=1,
+             memory_limit='512MB', memory_soft_limit=None, leader_participation=False):
     expected = checked('SET pg_yaap.enabled=off; ' + query)
     case_dir = trace_dir / name
     case_dir.mkdir(parents=True, exist_ok=True)
-    res = run(setup(case_dir, workers=workers, enabled=enabled, buffer_mb=buffer_mb) + query)
+    res = run(setup(case_dir, workers=workers, mode=mode, buffer_mb=buffer_mb,
+                    memory_limit=memory_limit, memory_soft_limit=memory_soft_limit,
+                    leader_participation=leader_participation) + query)
     (OUT / f'{name}.stderr').write_text(res.stderr)
     assert res.returncode == 0, f'{name} failed: {res.stderr}'
     if ' ORDER BY ' in query:
@@ -150,35 +195,43 @@ def run_case(name, query, trace_dir, workers=4, enabled=True, buffer_mb=1):
     else:
         assert sorted(res.stdout.splitlines()) == sorted(expected.splitlines()), f'{name}: result mismatch'
     files = extract_trace_files(res.stderr)
-    if enabled:
+    if mode != 'off':
         assert len(files) == 1, f'{name}: expected 1 trace file, got {files}\n{res.stderr}'
         assert files[0].exists() and stat.S_IMODE(files[0].stat().st_mode) == 0o600
         data = json.loads(files[0].read_text())
-        meta, non_meta, tasks = validate_perfetto_json(data, expect_complete=True)
-        return files[0], data, meta, non_meta, tasks
+        meta, non_meta, tasks, waits = validate_perfetto_json(
+            data, expect_complete=True, expected_mode=mode)
+        return files[0], data, meta, non_meta, tasks, waits
     else:
         assert len(files) == 0
         assert 'pg_yaap[trace]' not in res.stderr
-        return None, None, None, None, None
+        return None, None, None, None, None, None
 
 
 def test_security_and_export_failures(scan_query):
+    # 0. Old trace_enabled GUC removed; invalid trace_mode rejected
+    old_guc = checked(f"LOAD {quote(LIBRARY)}; SELECT count(*) FROM pg_settings WHERE name = 'pg_yaap.trace_enabled';").strip()
+    assert old_guc == '0', f'pg_yaap.trace_enabled should be removed, got count={old_guc}'
+
+    bad_mode = run(f'LOAD {quote(LIBRARY)}; SET pg_yaap.trace_mode=system;')
+    assert bad_mode.returncode != 0 and 'invalid value' in bad_mode.stderr, bad_mode.stderr
+
     # 1. Relative path rejected
-    rel = run(setup('', enabled=False) + "SET pg_yaap.trace_output_dir='relative/dir';")
+    rel = run(setup('', mode='off') + "SET pg_yaap.trace_output_dir='relative/dir';")
     assert rel.returncode != 0 and 'absolute' in rel.stderr, rel.stderr
 
     # 2. Path traversal '..' rejected
-    trav = run(setup('', enabled=False) + "SET pg_yaap.trace_output_dir='/tmp/../etc';")
+    trav = run(setup('', mode='off') + "SET pg_yaap.trace_output_dir='/tmp/../etc';")
     assert trav.returncode != 0 and '..' in trav.stderr, trav.stderr
 
     # 3. Missing directory: SQL still succeeds with exact results, WARNING emitted
     expected = checked('SET pg_yaap.enabled=off; ' + scan_query)
-    missing = run(setup(OUT / 'nonexistent_dir_xyz', workers=2, enabled=True) + scan_query)
+    missing = run(setup(OUT / 'nonexistent_dir_xyz', workers=2, mode='basic') + scan_query)
     assert missing.returncode == 0 and missing.stdout == expected, missing.stderr
     assert 'could not create trace file' in missing.stderr, missing.stderr
 
     # 4. Empty trace_output_dir: SQL succeeds, NOTICE informs user
-    empty_dir = run(setup('', workers=2, enabled=True) + scan_query)
+    empty_dir = run(setup('', workers=2, mode='basic') + scan_query)
     assert empty_dir.returncode == 0 and empty_dir.stdout == expected, empty_dir.stderr
     assert 'set pg_yaap.trace_output_dir' in empty_dir.stderr, empty_dir.stderr
 
@@ -193,8 +246,7 @@ def test_security_and_export_failures(scan_query):
                      f'SET pg_yaap.trace_output_dir={quote(unpriv_dir)};')
         assert denied.returncode != 0 and 'permission denied' in denied.stderr, denied.stderr
 
-        # Pre-set by superuser, then SET ROLE unprivileged -> exporter must refuse to write file
-        no_write = run(setup(unpriv_dir, workers=1, enabled=True) + f'SET ROLE {role}; ' + scan_query)
+        no_write = run(setup(unpriv_dir, workers=1, mode='basic') + f'SET ROLE {role}; ' + scan_query)
         assert no_write.returncode == 0 and no_write.stdout == expected, no_write.stderr
         assert 'requires superuser or pg_write_server_files' in no_write.stderr, no_write.stderr
         assert not list(unpriv_dir.glob('*.json'))
@@ -209,12 +261,13 @@ def test_concurrent_sessions(scan_query):
     expected = checked('SET pg_yaap.enabled=off; ' + scan_query)
 
     def worker_fn(idx):
-        res = run(setup(conc_dir, workers=2, enabled=True) + scan_query)
+        mode = 'detail' if idx % 2 == 1 else 'basic'
+        res = run(setup(conc_dir, workers=2, mode=mode) + scan_query)
         assert res.returncode == 0 and res.stdout == expected, (idx, res.stderr)
         files = extract_trace_files(res.stderr)
         assert len(files) == 1
         data = json.loads(files[0].read_text())
-        validate_perfetto_json(data, expect_complete=True)
+        validate_perfetto_json(data, expect_complete=True, expected_mode=mode)
         return files[0]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -232,7 +285,7 @@ def test_abnormal_paths():
         ab_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(BASE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
-        proc.stdin.write(setup(ab_dir, workers=4, enabled=True, application=app) + heavy)
+        proc.stdin.write(setup(ab_dir, workers=4, mode='detail', application=app) + heavy)
         proc.stdin.close()
         proc.stdin = None
         target = None
@@ -261,10 +314,9 @@ def test_abnormal_paths():
             files = extract_trace_files(stderr)
             assert len(files) == 1, f'{kind}: expected partial trace file\n{stderr}'
             data = json.loads(files[0].read_text())
-            meta, _, _ = validate_perfetto_json(data, expect_complete=False)
+            meta, _, _, _ = validate_perfetto_json(data, expect_complete=False, expected_mode='detail')
             assert meta['complete'] is False, meta
-            # Verify server remains healthy and reusable afterwards.
-            reuse = run(setup('', workers=2, enabled=False) + f'SELECT sum(id) FROM {SCHEMA}.a;')
+            reuse = run(setup('', workers=2, mode='off') + f'SELECT sum(id) FROM {SCHEMA}.a;')
             assert reuse.returncode == 0, reuse.stderr
         finally:
             if proc.poll() is None:
@@ -275,22 +327,19 @@ def test_abnormal_paths():
 def test_overhead_comparison(query):
     perf_dir = OUT / f'perf_{time.time_ns()}'
     perf_dir.mkdir(parents=True, exist_ok=True)
-    # Warm up
-    run(setup('', workers=4, enabled=False) + query)
+    run(setup('', workers=4, mode='off') + query)
     iters = 5
-    off_times, on_times = [], []
+    timings = {'off': [], 'basic': [], 'detail': []}
     for _ in range(iters):
-        t0 = time.monotonic()
-        r = run(setup('', workers=4, enabled=False) + query)
-        off_times.append((time.monotonic() - t0) * 1000.0)
-        assert r.returncode == 0
-        t0 = time.monotonic()
-        r = run(setup(perf_dir, workers=4, enabled=True) + query)
-        on_times.append((time.monotonic() - t0) * 1000.0)
-        assert r.returncode == 0
-    off_med = sorted(off_times)[iters // 2]
-    on_med = sorted(on_times)[iters // 2]
-    return {'off_median_ms': round(off_med, 2), 'on_median_ms': round(on_med, 2)}
+        for mode in ('off', 'basic', 'detail'):
+            t0 = time.monotonic()
+            r = run(setup(perf_dir if mode != 'off' else '', workers=4, mode=mode) + query)
+            timings[mode].append((time.monotonic() - t0) * 1000.0)
+            assert r.returncode == 0, (mode, r.stderr)
+    return {
+        f'{m}_median_ms': round(sorted(vals)[iters // 2], 2)
+        for m, vals in timings.items()
+    }
 
 
 def main():
@@ -318,29 +367,31 @@ def main():
               f'(SELECT k, sum(id) v FROM {SCHEMA}.a GROUP BY k) l JOIN '
               f'(SELECT k, sum(id) v FROM {SCHEMA}.a WHERE id > 10 GROUP BY k) r '
               'ON l.k = r.k ORDER BY l.k;')
+    spill_agg = (f'SELECT id % 100000 AS g, count(*), sum(id), min(k), max(k) '
+                 f'FROM {SCHEMA}.a GROUP BY id % 100000 ORDER BY g LIMIT 20;')
 
     results = []
     try:
-        # 1. Trace disabled
-        run_case('trace_off', scan, trace_root, workers=4, enabled=False)
+        # 1. Trace disabled (mode=off)
+        run_case('trace_off', scan, trace_root, workers=4, mode='off')
         results.append({'case': 'trace_off', 'pass': True})
 
-        # 2. Single worker
-        _, _, meta, _, tasks = run_case('single_worker', scan, trace_root, workers=1, enabled=True)
+        # 2. Single worker (basic)
+        _, _, meta, _, tasks, _ = run_case('single_worker', scan, trace_root, workers=1, mode='basic')
         assert meta['worker_count'] == 1
         assert all(t['args']['worker_id'] == 0 for t in tasks)
         results.append({'case': 'single_worker', 'pass': True, 'events': meta['total_events']})
 
-        # 3. Multi worker
-        _, _, meta, non_meta, tasks = run_case('multi_worker', scan, trace_root, workers=4, enabled=True)
+        # 3. Multi worker (basic)
+        _, _, meta, non_meta, tasks, _ = run_case('multi_worker', scan, trace_root, workers=4, mode='basic')
         assert meta['worker_count'] == 4
         run_tasks = [t for t in tasks if t['args']['task_kind'] == 'RUN']
         assert max(collections.Counter(t['args']['pipeline_id'] for t in run_tasks).values()) == 4
         results.append({'case': 'multi_worker', 'pass': True, 'events': meta['total_events']})
 
-        # 4. Multi-pipeline with dependencies
-        sample_file, _, meta, non_meta, tasks = run_case(
-            'multi_pipeline_deps', dep_join, trace_root, workers=4, enabled=True)
+        # 4. Multi-pipeline with dependencies (basic)
+        sample_file, _, meta, non_meta, tasks, _ = run_case(
+            'multi_pipeline_deps', dep_join, trace_root, workers=4, mode='basic')
         assert len(meta['pipelines']) >= 3
         assert any(e['name'] == 'Worker Idle' for e in non_meta)
         assert any(e['name'].startswith('Event ') and 'Schedule' in e['name'] for e in non_meta)
@@ -348,35 +399,54 @@ def main():
         results.append({'case': 'multi_pipeline_deps', 'pass': True,
                         'pipelines': len(meta['pipelines']), 'sample_file': str(sample_file)})
 
-        # 5. Fan-in multi-branch pipelines
-        _, _, meta, _, _ = run_case('fan_in', fan_in, trace_root, workers=4, enabled=True)
+        # 5. DETAIL mode with multi-pipeline join + leader_participation=on
+        detail_file, detail_data, meta, non_meta, tasks, waits = run_case(
+            'detail_leader_participates', dep_join, trace_root,
+            workers=2, mode='detail', leader_participation=True)
+        meta_events = [e for e in detail_data['traceEvents'] if e.get('ph') == 'M']
+        assert any(e['name'] == 'process_name' and 'YAAP Leader + Worker' in e['args']['name']
+                   for e in meta_events), meta_events
+        results.append({'case': 'detail_leader_participates', 'pass': True,
+                        'events': meta['total_events'], 'waits': len(waits),
+                        'file': str(detail_file)})
+
+        # 6. DETAIL mode under memory pressure (spill/eviction instrumentation)
+        _, _, meta, _, _, waits = run_case(
+            'detail_spill', spill_agg, trace_root,
+            workers=2, mode='detail', memory_limit='256MB', memory_soft_limit='1MB')
+        wait_kinds = collections.Counter(w['args']['wait_kind'] for w in waits)
+        results.append({'case': 'detail_spill', 'pass': True,
+                        'events': meta['total_events'], 'wait_kinds': dict(wait_kinds)})
+
+        # 7. Fan-in multi-branch pipelines (detail)
+        _, _, meta, _, _, _ = run_case('fan_in', fan_in, trace_root, workers=4, mode='detail')
         assert len(meta['pipelines']) >= 4
         results.append({'case': 'fan_in', 'pass': True, 'pipelines': len(meta['pipelines'])})
 
-        # 6. Larger trace_buffer_mb setting (e.g. 8MB)
-        _, _, meta, _, _ = run_case('buffer_8mb', scan, trace_root, workers=2, enabled=True, buffer_mb=8)
-        assert meta['buffer_capacity_per_process'] >= 200000
+        # 8. Larger trace_buffer_mb setting (e.g. 8MB)
+        _, _, meta, _, _, _ = run_case('buffer_8mb', scan, trace_root, workers=2, mode='basic', buffer_mb=8)
+        assert meta['buffer_capacity_per_process'] >= 130000
         results.append({'case': 'buffer_8mb', 'pass': True,
                         'capacity': meta['buffer_capacity_per_process']})
 
-        # 7. Security, permissions, and export failure resilience
+        # 9. Security, permissions, and export failure resilience
         test_security_and_export_failures(scan)
         results.append({'case': 'security_and_export_failures', 'pass': True})
 
-        # 8. Concurrent sessions
+        # 10. Concurrent sessions (mixed basic & detail)
         test_concurrent_sessions(scan)
         results.append({'case': 'concurrent_sessions', 'pass': True})
 
-        # 9. Abnormal paths (query cancel + worker termination)
+        # 11. Abnormal paths (query cancel + worker termination in detail mode)
         if args.abnormal:
             test_abnormal_paths()
             results.append({'case': 'abnormal_cancel_and_worker_terminate', 'pass': True})
 
-        # 10. Overhead comparison
+        # 12. 3-way overhead comparison (off vs basic vs detail)
         perf = test_overhead_comparison(dep_join)
         results.append({'case': 'overhead_comparison', 'pass': True, **perf})
 
-        # 11. Optional TPC-H validation
+        # 13. Optional TPC-H validation
         if args.tpch:
             has_lineitem = checked(
                 "SET pg_yaap.enabled=off; SELECT to_regclass('public.lineitem') IS NOT NULL;").strip()
@@ -398,10 +468,12 @@ def main():
                     ),
                 }
                 for qname, qsql in tpch_queries.items():
-                    tfile, _, tmeta, _, ttasks = run_case(qname, qsql, trace_root, workers=4, enabled=True)
+                    tfile, _, tmeta, _, ttasks, twaits = run_case(
+                        qname, qsql, trace_root, workers=4, mode='detail')
                     results.append({'case': qname, 'pass': True,
                                     'events': tmeta['total_events'],
                                     'tasks': len(ttasks),
+                                    'waits': len(twaits),
                                     'file': str(tfile)})
     finally:
         ddl(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

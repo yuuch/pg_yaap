@@ -380,7 +380,7 @@ AcquireFreeSlot(ExecCtx &ctx,
 		if (pg_atomic_read_u32(&payload->receiver_done) != 0 || PipelineCancelRequested(ctx))
 			return false;
 
-		LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
+		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 		if (pg_atomic_read_u32(&payload->receiver_done) != 0)
 		{
 			LWLockRelease(&payload->mutex);
@@ -407,13 +407,18 @@ AcquireFreeSlot(ExecCtx &ctx,
 
 		WakeLeaderProcess(ctx);
 
+		auto ring_wait = YaapTraceWaitBegin(
+			YaapTraceCategory::SYNC,
+			YaapTraceWaitKind::OUTPUT_RING_BACKPRESSURE,
+			payload->slot_count);
 		const int rc = WaitLatch(MyLatch,
 			WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 			1L,
 			wait_event_output);
+		YaapTraceWaitEnd(&ring_wait);
 		ResetLatch(MyLatch);
 
-		LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
+		YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 		if (payload->waiting_workers > 0)
 			payload->waiting_workers--;
 		LWLockRelease(&payload->mutex);
@@ -444,7 +449,7 @@ PublishLeasedSlot(ExecCtx &ctx,
 	bool wake_leader = false;
 	bool keep_running = true;
 
-	LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
+	YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 	const bool done = pg_atomic_read_u32(&payload->receiver_done) != 0;
 	if (done || rows == 0)
 	{
@@ -667,7 +672,7 @@ LeaderOutputSession::SignalReceiverDone()
 		receiver_done_ = true;
 		return;
 	}
-	LWLockAcquire(&shared_payload_->mutex, LW_EXCLUSIVE);
+	YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 	SignalReceiverDoneLocked();
 	const bool wake = (shared_payload_->waiting_workers > 0);
 	LWLockRelease(&shared_payload_->mutex);
@@ -792,7 +797,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		uint32_t slot_idx = UINT32_MAX;
 		dsa_pointer tdc_dp = InvalidDsaPointer;
 
-		LWLockAcquire(&shared_payload_->mutex, LW_EXCLUSIVE);
+		YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 		if (shared_payload_->ready_count > 0 && !receiver_done_)
 		{
 			slot_idx = shared_payload_->ready_ring[shared_payload_->ready_head];
@@ -815,7 +820,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		{
 			if (store != nullptr)
 				ResetSlotTdc(store);
-			LWLockAcquire(&shared_payload_->mutex, LW_EXCLUSIVE);
+			YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 			shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
 			SignalReceiverDoneLocked();
 			const bool wake = (shared_payload_->waiting_workers > 0);
@@ -852,7 +857,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			ResetSlotTdc(store);
 		}
 
-		LWLockAcquire(&shared_payload_->mutex, LW_EXCLUSIVE);
+		YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 		if (DsaPointerIsValid(shrink_old_dp) && DsaPointerIsValid(shrink_new_dp))
 			shared_payload_->slot_tdcs[slot_idx] = shrink_new_dp;
 		shared_payload_->free_stack[shared_payload_->free_count++] = slot_idx;
@@ -983,7 +988,7 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 	if (payload->ring_needed == 0)
 		return;
 
-	LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
+	YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -1094,7 +1099,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			TupleDataCollectionInit(new_tdc, new_rows,
 				global.layout->row_width, global.layout_dp, new_heap);
 
-			LWLockAcquire(&payload->mutex, LW_EXCLUSIVE);
+			YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
 			const dsa_pointer old_dp = payload->slot_tdcs[local.leased_slot];
 			payload->slot_tdcs[local.leased_slot] = new_dp;
 			LWLockRelease(&payload->mutex);

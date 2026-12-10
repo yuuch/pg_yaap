@@ -15,6 +15,7 @@ extern "C" {
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
+#include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 
@@ -141,7 +142,7 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	pg_atomic_init_u32(&control->jit_cache_hit_count, 0);
 	pg_atomic_init_u32(&control->generic_deform_count, 0);
 	pg_atomic_init_u32(&control->decimal_special_seen, 0);
-	pg_atomic_init_u32(&control->trace_enabled, 0);
+	pg_atomic_init_u32(&control->trace_mode, 0);
 	pg_atomic_init_u32(&control->trace_execution_path, 0);
 	control->trace_root = InvalidDsaPointer;
 	control->buffer_state_root = InvalidDsaPointer;
@@ -315,7 +316,12 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 				 (unsigned long long) buffer::YaapBufferResidentBytes(budget),
 				 (unsigned long long) budget->hard_limit);
 		}
+		YaapTraceWaitScope backoff_scope = YaapTraceWaitBegin(
+			YaapTraceCategory::MEMORY,
+			YaapTraceWaitKind::MEMORY_RESERVATION_BACKOFF,
+			bytes);
 		pg_usleep(200L);
+		YaapTraceWaitEnd(&backoff_scope);
 	}
 	if (evicted)
 		dsa_trim(ctx.dsa);

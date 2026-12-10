@@ -1,4 +1,5 @@
 #include "operators/join/exec_cross_product.hpp"
+#include "common/trace_probe.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -465,7 +466,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	{
 		if (local_row_count == 0)
 			return SinkCombineResultType::FINISHED;
-		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -523,7 +524,7 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (PipelineCancelRequested(ctx))
 			return SinkCombineResultType::FINISHED;
 		const uint32_t batch_end = std::min(row_idx + 64u, local_row_count);
-		LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {

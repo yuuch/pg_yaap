@@ -1,5 +1,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/aggregate/exec_hash_aggregate_internal.hpp"
+#include "common/trace_probe.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
 
@@ -360,7 +361,7 @@ SinkChunkDistinctCountShared(ExecCtx &ctx, HashAggLocalSinkState &local,
 			continue;
 
 		HashAggPartition &group_part = global.partitions[part_idx];
-		LWLockAcquire(&group_part.mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&group_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -1203,7 +1204,7 @@ InsertNullDistinctGroupRows(ExecCtx &ctx,
 		if (cnt == 0)
 			continue;
 		HashAggPartition &group_part = global.partitions[part_idx];
-		LWLockAcquire(&group_part.mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&group_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
