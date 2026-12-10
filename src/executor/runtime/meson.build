@@ -1,4 +1,7 @@
-yaap_test_execution_trace_src = files('execution_trace.cpp')
+yaap_test_execution_trace_src = files(
+  'execution_trace.cpp',
+  'execution_trace_export.cpp',
+)
 yaap_test_dsm_task_queue_src = files('dsm_task_queue.cpp')
 yaap_test_event_dag_srcs = files(
   'task_scheduler.cpp',
@@ -14,6 +17,7 @@ pg_yaap_sources += files(
   'pipeline_descriptor.cpp',
   'task.cpp',
   'execution_trace.cpp',
+  'execution_trace_export.cpp',
   'dsm_task_queue.cpp',
   'runtime_dsm.cpp',
   'task_scheduler.cpp',

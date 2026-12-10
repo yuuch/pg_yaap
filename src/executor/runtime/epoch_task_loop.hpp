@@ -113,6 +113,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
                         TaskScheduler &scheduler,
                         Hooks &hooks)
 {
+	YaapTraceSetCurrentTask(desc.pipeline_id, desc.task_index, desc.event_id);
 	YaapTraceScope task_trace_scope = YaapTraceBegin(
 		YaapTraceEventType::TASK_EXECUTE,
 		YaapTraceCategory::EXECUTION,
@@ -130,6 +131,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 				: YaapTraceTaskOutcome::OK;
 			YaapTraceEnd(&task_trace_scope,
 			             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
+			YaapTraceClearCurrentTask();
 			CHECK_FOR_INTERRUPTS();
 			if (!hooks.IsCancelled())
 			{
@@ -146,6 +148,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 			: YaapTraceTaskOutcome::FAILED;
 		YaapTraceEnd(&task_trace_scope,
 		             YaapTracePackTaskArg(desc.event_id, desc.action, desc.partition_id, outcome));
+		YaapTraceClearCurrentTask();
 		FreeErrorData(edata);
 		hooks.OnTaskException();
 		PG_RE_THROW();

@@ -12,6 +12,7 @@ extern "C" {
 #include <fcntl.h>
 
 #include "buffer_manager/yaap_spill_store.hpp"
+#include "common/trace_probe.hpp"
 
 #include <atomic>
 #include <unistd.h>
@@ -217,6 +218,10 @@ YaapSpillStore::WriteBlock(const void *header,
 {
 	if (extent == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: spill write requires an output extent")));
+	pipeline::YaapTraceWaitScope wait_scope = pipeline::YaapTraceWaitBegin(
+		pipeline::YaapTraceCategory::IO,
+		pipeline::YaapTraceWaitKind::SPILL_WRITE,
+		header_size + payload_size);
 	if (shared_fileset_ != nullptr)
 	{
 		EnsureSharedFile();
@@ -232,6 +237,7 @@ YaapSpillStore::WriteBlock(const void *header,
 		extent->bytes = header_size + payload_size;
 		std::memcpy(extent->file_name, shared_file_name_, sizeof(extent->file_name));
 		shared_write_offset_ += extent->bytes;
+		pipeline::YaapTraceWaitEnd(&wait_scope);
 		return;
 	}
 
@@ -246,6 +252,7 @@ YaapSpillStore::WriteBlock(const void *header,
 	extent->offset = static_cast<uint64_t>(offset);
 	extent->bytes = header_size + payload_size;
 	std::memset(extent->file_name, 0, sizeof(extent->file_name));
+	pipeline::YaapTraceWaitEnd(&wait_scope);
 }
 
 bool
@@ -257,9 +264,15 @@ YaapSpillStore::PrefetchBlock(const YaapSpillExtent &extent)
 	if (shared_fileset_ == nullptr || extent.file_name[0] == '\0' || extent.bytes == 0 ||
 		extent.bytes > INT_MAX || extent.offset > static_cast<uint64_t>(INT64_MAX) - extent.bytes)
 		return false;
+	pipeline::YaapTraceWaitScope wait_scope = pipeline::YaapTraceWaitBegin(
+		pipeline::YaapTraceCategory::IO,
+		pipeline::YaapTraceWaitKind::SPILL_PREFETCH,
+		extent.bytes);
 	const File file = OpenSharedReadFile(extent.file_name);
-	return FilePrefetch(file, static_cast<off_t>(extent.offset),
+	const bool ok = FilePrefetch(file, static_cast<off_t>(extent.offset),
 		static_cast<off_t>(extent.bytes), WAIT_EVENT_BUFFILE_READ) == 0;
+	pipeline::YaapTraceWaitEnd(&wait_scope);
+	return ok;
 }
 
 void
@@ -269,6 +282,10 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
                           void *payload,
                           uint64_t payload_size)
 {
+	pipeline::YaapTraceWaitScope wait_scope = pipeline::YaapTraceWaitBegin(
+		pipeline::YaapTraceCategory::IO,
+		pipeline::YaapTraceWaitKind::SPILL_READ,
+		header_size + payload_size);
 	if (extent.file_name[0] != '\0')
 	{
 		if (shared_fileset_ == nullptr)
@@ -285,6 +302,7 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 				payload,
 				static_cast<size_t>(payload_size),
 				static_cast<off_t>(extent.offset + header_size));
+		pipeline::YaapTraceWaitEnd(&wait_scope);
 		return;
 	}
 
@@ -295,6 +313,7 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 	BufFileReadExact(local_file_, header, header_size);
 	if (payload_size > 0)
 		BufFileReadExact(local_file_, payload, static_cast<size_t>(payload_size));
+	pipeline::YaapTraceWaitEnd(&wait_scope);
 }
 
 }  /* namespace buffer */

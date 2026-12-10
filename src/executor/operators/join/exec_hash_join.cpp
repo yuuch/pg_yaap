@@ -1,6 +1,7 @@
 #include "operators/join/exec_hash_join_internal.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "common/trace_probe.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -1999,7 +2000,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			if (PipelineCancelRequested(ctx))
 				return SinkCombineResultType::FINISHED;
 			const uint32_t batch_end = std::min(row_idx + 64u, local_row_count);
-			LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+			::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_JOIN);
 			PG_TRY();
 			{
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
