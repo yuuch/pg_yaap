@@ -136,19 +136,19 @@ ANALYZE {t};
         ]
 
         for name, sql in cases:
-            plan = run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; EXPLAIN (COSTS OFF) {sql};")
+            plan = run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; EXPLAIN (COSTS OFF) {sql};")
             if 'Planner: YAAP optimizer' not in plan:
                 raise AssertionError(f'[{name}] did not use YAAP optimizer:\n{plan}')
-            yaap_rows = strip_meta(run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; {sql};", tuples_only=True))
+            yaap_rows = strip_meta(run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; {sql};", tuples_only=True))
             pg_rows = strip_meta(run_psql(f"{sql};", tuples_only=True))
             if yaap_rows != pg_rows:
                 raise AssertionError(f'[{name}] mismatch:\nYAAP: {yaap_rows}\nPG  : {pg_rows}')
             print(f'PASS {name} ({len(yaap_rows)} rows)')
 
-        # Ensure plain SELECT 1 runs on YAAP (Item 05 DummyScan) and volatile stays on PG cleanly
-        sel1_plan = run_psql("LOAD 'pg_yaap'; EXPLAIN (COSTS OFF) SELECT 1;")
+        # Ensure plain SELECT 1 runs on YAAP under force mode (Item 05 DummyScan) and volatile stays on PG cleanly
+        sel1_plan = run_psql("LOAD 'pg_yaap'; SET pg_yaap.routing_mode = 'force'; EXPLAIN (COSTS OFF) SELECT 1;")
         assert 'Planner: YAAP optimizer' in sel1_plan, sel1_plan
-        vol_plan = run_psql("LOAD 'pg_yaap'; EXPLAIN (COSTS OFF) SELECT random();")
+        vol_plan = run_psql("LOAD 'pg_yaap'; SET pg_yaap.routing_mode = 'force'; EXPLAIN (COSTS OFF) SELECT random();")
         assert 'Result' in vol_plan and 'YAAP' not in vol_plan, vol_plan
         print('PASS select-1-and-volatile-routing')
         print(f'\nAll {len(cases) + 1} Batch 2 regression checks passed!')

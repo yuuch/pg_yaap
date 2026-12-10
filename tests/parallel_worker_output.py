@@ -27,6 +27,7 @@ def main():
         FROM generate_series(1, 30000) i;
         ANALYZE {SCHEMA}.items;''')
     setup = (f"LOAD '{lib}'; SET search_path={SCHEMA},public; "
+             "SET pg_yaap.routing_mode='force'; "
              "SET pg_yaap.parallel_max_workers=4; "
              "SET pg_yaap.leader_participation=off; "
              "SET max_parallel_workers=0; "

@@ -116,7 +116,7 @@ def main():
                 finally:
                     boundary.sock.close()
         # PL/pgSQL cursor execution has its own internal fetch size.
-        psql(f"LOAD '{LIBRARY}'; DO $$ DECLARE r record; n int := 0; BEGIN "
+        psql(f"LOAD '{LIBRARY}'; SET pg_yaap.routing_mode='force'; DO $$ DECLARE r record; n int := 0; BEGIN "
              f"FOR r IN SELECT i FROM {SCHEMA}.items LOOP n := n + 1; END LOOP; "
              "IF n <> 30 THEN RAISE EXCEPTION 'bad row count %', n; END IF; END $$;")
         fetched = psql(f"LOAD '{LIBRARY}';\n\\set FETCH_COUNT 7\n"

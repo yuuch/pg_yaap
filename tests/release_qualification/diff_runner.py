@@ -46,7 +46,7 @@ def run_diff_case(
     schema_sql: str = "",
 ) -> CaseResult:
     """Execute one SQL query against PG Native (oracle) and YAAP, and classify strictly."""
-    yaap_gucs = {"pg_yaap.enabled": "on"}
+    yaap_gucs = {"pg_yaap.enabled": "on", "pg_yaap.routing_mode": "force"}
     yaap_gucs.update(case.gucs)
     if extra_yaap_gucs:
         yaap_gucs.update(extra_yaap_gucs)

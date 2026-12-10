@@ -61,7 +61,7 @@ def main():
         ANALYZE {SCHEMA}.resjunk_items;
         ANALYZE {SCHEMA}.large_order;''')
     try:
-        setup = (f"LOAD '{LIBRARY}'; SET pg_yaap.enabled=on; SET work_mem='64kB'; "
+        setup = (f"LOAD '{LIBRARY}'; SET pg_yaap.enabled=on; SET pg_yaap.routing_mode='force'; SET work_mem='64kB'; "
                  f'SET search_path TO {SCHEMA}, public; ')
         plan = checked(setup + 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id FROM items;')
         if 'Custom Scan (YaapPlan)' not in plan or not re.search(r'actual rows=10000\b', plan):

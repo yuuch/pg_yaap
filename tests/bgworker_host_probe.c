@@ -62,7 +62,7 @@ yaap_test_bgworker_main(Datum arg)
     sql = psprintf("LOAD %s", quote_literal_cstr(MyBgworkerEntry->bgw_extra));
     if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
         elog(ERROR, "test worker could not load YAAP");
-    if (SPI_execute("SET pg_yaap.parallel_max_workers = 1; SET pg_yaap.leader_participation = on", false, 0) != SPI_OK_UTILITY)
+    if (SPI_execute("SET pg_yaap.routing_mode = 'force'; SET pg_yaap.parallel_max_workers = 1; SET pg_yaap.leader_participation = on", false, 0) != SPI_OK_UTILITY)
         elog(ERROR, "test worker could not configure YAAP");
     sql = psprintf("EXPLAIN (COSTS OFF) SELECT %s.host_fn(v) FROM %s.input", quote_identifier(schema), quote_identifier(schema));
     if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)

@@ -320,10 +320,18 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 	buffer::YaapSpillExtent extent{};
 	const buffer::YaapSegmentHandle handle{segment->arena_id,
 		segment->segment_id, segment->generation};
+	auto spill_or_already_evicted = [&](buffer::YaapSpillStore *s) -> bool {
+		if (buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
+			tdc.arena_dp, s, &extent))
+			return true;
+		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		return state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
+			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) ||
+			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED);
+	};
 	if (shared_spill != nullptr)
 	{
-		if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-			tdc.arena_dp, shared_spill, &extent))
+		if (!spill_or_already_evicted(shared_spill))
 			ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
 		return;
 	}
@@ -334,8 +342,7 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		segment->segment_id, segment->generation,
 		kind != nullptr ? kind : "data");
 	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-	if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-		tdc.arena_dp, &spill, &extent))
+	if (!spill_or_already_evicted(&spill))
 		ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
 }
 
@@ -1533,6 +1540,72 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					layout->row_width, segment_rows, heap_capacity, 0, name, false);
 				writer.owner_tag = global.payload->owner_tag;
 			};
+			auto *build_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+				global.payload->segment_arena_dp);
+			const uint64_t seg_alloc_bytes = build_arena != nullptr
+				? (static_cast<uint64_t>(build_arena->segment_size) + sizeof(buffer::YaapSharedSegmentDesc))
+				: (1024u * 1024u);
+			const uint64_t allocation_headroom = std::min<uint64_t>(
+				static_cast<uint64_t>(std::max<uint32_t>(1u, global.local_state_slot_count)) * seg_alloc_bytes,
+				std::max<uint64_t>(seg_alloc_bytes, buffer_state->hard_limit / 4u));
+			auto ensure_headroom_for_append = [&](buffer::YaapSegmentedTdc &writer,
+												 uint32_t required_heap,
+												 const char *kind)
+			{
+				bool needs_segment = !writer.active.IsValid();
+				if (!needs_segment)
+				{
+					auto *seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
+					if (seg == nullptr || pg_atomic_read_u32(&seg->state) !=
+						static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+					{
+						needs_segment = true;
+					}
+					else
+					{
+						auto *store = static_cast<TupleDataCollection *>(
+							dsa_get_address(ctx.dsa, seg->payload_dp));
+						if (store == nullptr || !TupleDataCollectionHasSpaceForAppend(store, required_heap))
+						{
+							needs_segment = true;
+							if (PartitionedHashJoinShouldSpill(buffer_state))
+								SpillDirectHashJoinTail(ctx, writer, kind, true,
+									EnsureLocalSpillStore(ctx, local));
+						}
+					}
+				}
+				if (!needs_segment)
+					return;
+				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <= buffer_state->hard_limit)
+					return;
+				/* Evict published segments across all shared arenas (including sibling
+				 * joins and other workers) using the shared spill fileset before allocating. */
+				uint64_t freed = 0;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+					freed += buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, buffer_state, ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom);
+				if (freed < allocation_headroom && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+					freed += buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, buffer_state, ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom > buffer_state->hard_limit)
+				{
+					buffer::YaapSpillStore *local_spill = EnsureLocalSpillStore(ctx, local);
+					for (uint32_t pi = 0; pi < global.payload->build_partition_count; ++pi)
+					{
+						SpillDirectHashJoinTail(ctx, local.partition_key_segmented[pi], "key", true, local_spill);
+						SpillDirectHashJoinPublishedSegments(ctx, local.partition_key_segmented[pi], "key", true, local_spill);
+						if (!global.payload->build_rows_use_keys)
+						{
+							SpillDirectHashJoinTail(ctx, local.partition_row_segmented[pi], "row", true, local_spill);
+							SpillDirectHashJoinPublishedSegments(ctx, local.partition_row_segmented[pi], "row", true, local_spill);
+						}
+						if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <= buffer_state->hard_limit)
+							break;
+					}
+				}
+			};
 			uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
 			HashGroupBatchLogical(local.build_key_layout, in, batch_hashes);
 			for (uint16_t s = 0; s < logical_n; ++s)
@@ -1550,13 +1623,14 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				auto &key_writer = local.partition_key_segmented[partition_id];
 				initialize_writer(key_writer, local.build_key_layout,
 					global.build_key_layout_dp, "hash join local radix key writer");
+				const uint32_t key_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+					local.build_key_layout, in, row_idx);
+				ensure_headroom_for_append(key_writer, key_heap, "key");
 				buffer::YaapSegmentedRowHandle key_handle;
 				TupleDataCollection *key_store = nullptr;
 				uint8_t *key_row = nullptr;
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
-					&key_writer,
-					TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_key_layout,
-						in, row_idx), &key_handle, &key_store, &key_row))
+					&key_writer, key_heap, &key_handle, &key_store, &key_row))
 					ereport(ERROR, (errmsg("pg_yaap: local radix build-key append failed")));
 				std::memset(key_row, 0, local.build_key_layout->row_width);
 				ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
@@ -1577,13 +1651,14 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					auto &row_writer = local.partition_row_segmented[partition_id];
 					initialize_writer(row_writer, local.build_layout,
 						global.build_layout_dp, "hash join local radix payload writer");
+					const uint32_t row_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+						local.build_layout, in, row_idx);
+					ensure_headroom_for_append(row_writer, row_heap, "row");
 					buffer::YaapSegmentedRowHandle row_handle;
 					TupleDataCollection *row_store = nullptr;
 					uint8_t *row = nullptr;
 					if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
-						&row_writer,
-						TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_layout,
-							in, row_idx), &row_handle, &row_store, &row))
+						&row_writer, row_heap, &row_handle, &row_store, &row))
 						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload append failed")));
 					std::memset(row, 0, local.build_layout->row_width);
 					ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
