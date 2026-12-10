@@ -60,7 +60,7 @@ ExecFilter::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Operato
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 
-	out = in;
+	out.Reference(in);
 	const OperatorResultType res = ExecuteInPlace(ctx, out, state);
 	op_state.current_input_drained = (res == OperatorResultType::HAVE_MORE_OUTPUT);
 	return res;

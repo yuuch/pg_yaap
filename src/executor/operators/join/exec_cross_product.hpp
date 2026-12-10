@@ -52,6 +52,7 @@ public:
 
 	bool IsSource() const override { return false; }
 	bool IsSink() const override { return true; }
+	bool BlocksUpstreamEarlySaturation() const override { return true; }
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;
@@ -67,8 +68,10 @@ public:
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	OperatorResultType Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, OperatorState &state) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
-	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAfterConsumerRun(ctx); }
+	void ReleaseAtQueryEnd(ExecCtx &ctx) override { ReleaseBuildPayloadAtQueryEnd(ctx); }
 	void ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx);
+	void ReleaseBuildPayloadAtQueryEnd(ExecCtx &ctx);
+	void ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end);
 
 	const TupleDataLayout          *right_payload_layout() const { return right_payload_layout_; }
 	dsa_pointer                     right_payload_layout_dp() const { return right_payload_layout_dp_; }

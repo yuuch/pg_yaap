@@ -32,6 +32,7 @@ extern "C" {
 #include "expression/expr_executor.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
+#include "runtime/dsm_task_queue.hpp"
 #include "types/logical_type.hpp"
 #include "types/window_range_offset.hpp"
 
@@ -83,6 +84,7 @@ enum class OpKind : uint8_t {
 	DUMMY_SCAN             = 15,
 	VALUES_SCAN            = 16,
 	EXPAND_ROWS            = 17,
+	HASH_JOIN_SOURCE       = 18,
 };
 
 enum ColumnSchemaFlags : uint8_t {
@@ -869,6 +871,7 @@ struct OutputOpBody {
 using OperatorId      = uint32_t;
 using StageId         = uint32_t;
 using SharedChannelId = uint32_t;
+using MetaPipelineId  = uint32_t;
 inline constexpr uint32_t kInvalidRuntimeId = UINT32_MAX;
 
 struct OpRuntimeStats {
@@ -891,6 +894,8 @@ struct SharedChannelState {
 	StageId          producer_stage_id;
 	StageId          last_consumer_stage_id;
 	uint32_t         payload_borrowed;
+	pg_atomic_uint32 remaining_consumers;
+	uint32_t         _pad0;
 	pg_atomic_uint64 payload_dp;
 };
 
@@ -933,9 +938,44 @@ struct PipelineSpec {
 	int32_t                        pipeline_id;
 	uint32_t                       stage_offset;
 	uint32_t                       stage_count;
-	uint32_t                       _pad0;
+	MetaPipelineId                 meta_pipeline_id;
 	yaap::core::RelSlice<uint32_t> depends_on;
 };
+
+static_assert(std::is_trivially_copyable_v<PipelineSpec>);
+static_assert(std::is_standard_layout_v<PipelineSpec>);
+
+/* Immutable shared-sink lifecycle group packed inside CompiledPlanImage. */
+struct MetaPipelineSpec {
+	MetaPipelineId                 meta_pipeline_id;
+	int32_t                        sink_pipeline_id;
+	SharedChannelId                sink_channel_id;
+	OperatorId                     sink_operator_id;
+	uint32_t                       completion_event_id;
+	uint32_t                       _pad0;
+	yaap::core::RelSlice<uint32_t> pipelines;
+};
+
+static_assert(std::is_trivially_copyable_v<MetaPipelineSpec>);
+static_assert(std::is_standard_layout_v<MetaPipelineSpec>);
+
+/* Explicit compiled Event DAG node packed inside CompiledPlanImage.
+ * Decouples Event count/topology from Pipeline count (eliminates 3-events-per-pipeline). */
+struct EventSpec {
+	uint32_t                       event_id;
+	int32_t                        pipeline_id;
+	MetaPipelineId                 meta_pipeline_id;
+	StageId                        target_stage_id;
+	OperatorId                     operator_id;
+	uint32_t                       initial_deps;
+	EventAction                    action;
+	EventStageRole                 stage_role;
+	uint16_t                       stage_op_idx;
+	yaap::core::RelSlice<uint32_t> successors;
+};
+
+static_assert(std::is_trivially_copyable_v<EventSpec>);
+static_assert(std::is_standard_layout_v<EventSpec>);
 
 /* Declarative runtime shared-payload kind materialized by PublishPlanImage.
  * Operator-private payloads (DummyScan, ValuesScan, Limit, HashAgg, Window,
@@ -965,8 +1005,10 @@ static_assert(std::is_standard_layout_v<SharedChannelSpec>);
 
 inline constexpr uint32_t kCompiledPlanBinaryAbiTag =
 	static_cast<uint32_t>((sizeof(OpDescriptor) << 16) ^
-	                      (sizeof(PipelineSpec) << 8) ^
-	                      (sizeof(SharedChannelSpec) << 4) ^
+	                      (sizeof(PipelineSpec) << 10) ^
+	                      (sizeof(MetaPipelineSpec) << 6) ^
+	                      (sizeof(EventSpec) << 3) ^
+	                      (sizeof(SharedChannelSpec) << 1) ^
 	                      sizeof(RuntimeFilterSpec));
 
 /* 64B-aligned immutable header at byte offset 0 of every CompiledPlanImage. */
@@ -976,12 +1018,16 @@ struct alignas(64) CompiledPlanHeader {
 	uint32_t                                total_bytes;
 	uint32_t                                max_alignment;
 	uint32_t                                num_pipelines;
+	uint32_t                                num_meta_pipelines;
+	uint32_t                                num_events;
 	uint32_t                                num_operators;
 	uint32_t                                num_stages;
 	uint32_t                                num_shared_channels;
 	uint32_t                                num_runtime_filters;
 	uint32_t                                _hdr_pad0;
 	yaap::core::RelSlice<PipelineSpec>      pipelines;
+	yaap::core::RelSlice<MetaPipelineSpec>  meta_pipelines;
+	yaap::core::RelSlice<EventSpec>         events;
 	yaap::core::RelSlice<OpDescriptor>      stages;
 	yaap::core::RelSlice<SharedChannelSpec> channels;
 	yaap::core::RelSlice<RuntimeFilterSpec> runtime_filters;
@@ -1011,7 +1057,7 @@ const void *PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 
 bool FindPublishedOutputSink(dsa_area *dsa,
                              const PipelineSharedControl *ctl,
-                             uint32_t &out_run_event_id,
+                             uint32_t &out_meta_pipeline_id,
                              const SchemaDescriptor *&out_schema,
                              const TupleDataLayout *&out_layout,
                              dsa_pointer &out_layout_dp,

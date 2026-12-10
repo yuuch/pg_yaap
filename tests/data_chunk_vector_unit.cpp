@@ -370,8 +370,9 @@ TestConstantAndSelectionVectors()
 	chunk.set_selection(sel4, 4);
 	assert(chunk.logical_count() == 4);
 
-	/* Copy preserves lazy selection + unexpanded constants. */
-	Chunk copy = chunk;
+	/* DeepCopyFrom preserves lazy selection + unexpanded constants. */
+	Chunk copy;
+	copy.DeepCopyFrom(chunk);
 	assert(copy.has_selection && copy.logical_count() == 4);
 	assert(copy.is_constant(1) && copy.try_int64_col(1) == nullptr);
 
@@ -1133,7 +1134,8 @@ TestSelfContainedDictionaryOps()
 	const uint16_t sel2[2] = {2, 0};
 	chunk.set_selection(sel2, 2);
 
-	Chunk copy = chunk;
+	Chunk copy;
+	copy.DeepCopyFrom(chunk);
 	assert(copy.has_string_dictionary(0) && copy.dict_size(0) == 6);
 	assert(copy.has_int32_dictionary(1) && copy.dict_size(1) == 3);
 	copy.compact_selection();

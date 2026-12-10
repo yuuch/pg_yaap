@@ -36,7 +36,7 @@ static TaskDescriptor descriptor(uint32_t slot, uint32_t n)
     d.pipeline_id = n;
     d.event_id = n ^ 0xa5a5a5a5u;
     d.partition_id = ~n;
-    d.kind = static_cast<uint8_t>(TaskKind::RUN);
+    d.action = static_cast<uint8_t>(EventAction::PIPELINE_RUN);
     return d;
 }
 
@@ -112,7 +112,7 @@ int main()
                 const uint32_t i = out.pipeline_id;
                 assert(i < count && out.task_index == i % 257);
                 assert(out.event_id == (i ^ 0xa5a5a5a5u));
-                assert(out.partition_id == ~i && out.kind == uint8_t(TaskKind::RUN));
+                assert(out.partition_id == ~i && out.action == uint8_t(EventAction::PIPELINE_RUN));
                 uint32_t expected = 0;
                 assert(pg_atomic_compare_exchange_u32(&seen[i], &expected, 1));
                 pg_atomic_fetch_add_u32(&stats->consumed, 1);

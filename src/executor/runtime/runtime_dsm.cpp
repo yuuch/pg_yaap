@@ -4,6 +4,7 @@ extern "C" {
 #include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "storage/shm_toc.h"
 #include "utils/dsa.h"
 }
@@ -131,8 +132,14 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	control->runtime_param_str_root = InvalidDsaPointer;
 	control->runtime_param_str_bytes = 0;
 	control->leader_pid = MyProcPid;
+	control->leader_proc = MyProc;
 	pg_atomic_init_u32(&control->shutdown_requested, 0);
+	control->meta_pipeline_states_root = InvalidDsaPointer;
+	control->meta_slot_locks_root = InvalidDsaPointer;
+	control->meta_pipeline_count = 0;
 	control->event_states_root = InvalidDsaPointer;
+	control->event_successors_root = InvalidDsaPointer;
+	control->event_drain_order_root = InvalidDsaPointer;
 	control->event_count = 0;
 	control->num_workers = num_workers;
 	control->jit_mode = static_cast<uint8>(pg_yaap_jit_mode);

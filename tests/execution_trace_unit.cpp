@@ -266,7 +266,7 @@ TestNestedScopesAndOverflow()
 		/* 3 events recorded so far; outer adds 4th. Now emit 3 more -> dropped! */
 		YaapTraceInstant(YaapTraceEventType::PIPELINE_FINISH, YaapTraceCategory::EXECUTION, 0);
 		YaapTraceInstant(YaapTraceEventType::EVENT_FINISH, YaapTraceCategory::SCHEDULER, 0, 2,
-		                 YaapTracePackEventArg(static_cast<uint8_t>(TaskKind::FINALIZE), 1));
+		                 YaapTracePackEventArg(static_cast<uint8_t>(EventAction::SINK_FINALIZE), 1));
 	}
 	YaapTraceDetachProcess(false);
 
@@ -310,7 +310,7 @@ TestMultiprocessAndAbnormalWorkerExit()
 					YaapTraceEventType::TASK_EXECUTE,
 					YaapTraceCategory::EXECUTION,
 					0, static_cast<uint32_t>(w),
-					YaapTracePackTaskArg(0, static_cast<uint8_t>(TaskKind::RUN),
+					YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN),
 					                     YAAP_TRACE_INVALID_ID, YaapTraceTaskOutcome::OK));
 				::usleep(1000);
 			}

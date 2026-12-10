@@ -1,0 +1,220 @@
+name: Release Qualification
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: 'Qualification profile to execute'
+        required: false
+        default: 'release'
+        type: string
+      seed:
+        description: 'Deterministic seed for randomized SQL suite'
+        required: false
+        default: '20261209'
+        type: string
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Qualification profile to execute'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - smoke
+          - pr
+          - nightly
+          - release
+      seed:
+        description: 'Deterministic seed for randomized SQL suite'
+        required: false
+        default: '20261209'
+        type: string
+
+concurrency:
+  group: release-qual-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # 1. Build & Compatibility Matrix (Release/Manual)
+  build-compatibility-matrix:
+    name: Build Matrix (${{ matrix.compiler }} / ${{ matrix.buildtype }} / jit=${{ matrix.jit }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            buildtype: release
+            jit: enabled
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            buildtype: debug
+            jit: disabled
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+            buildtype: release
+            jit: enabled
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+            buildtype: debugoptimized
+            jit: disabled
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 & build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
+            gcc g++ clang llvm-dev libclang-dev pkg-config python3
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+
+      - name: Configure, Build & Run C++ Unit Tests + Smoke Check
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          meson setup build-mat \
+            -Dbuildtype=${{ matrix.buildtype }} \
+            -Djit=${{ matrix.jit }} \
+            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+          ninja -C build-mat
+          meson test -C build-mat --print-errorlogs
+          python3 -m tests.release_qualification.run_qualification \
+            --profile smoke \
+            --modules corpus \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --yaap-lib build-mat/pg_yaap.so \
+            --build-dir build-mat \
+            --output-dir build-mat/rq_smoke
+
+      - name: Upload Matrix Failure Artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rq-matrix-${{ matrix.compiler }}-${{ matrix.buildtype }}-jit-${{ matrix.jit }}
+          path: build-mat/rq_smoke
+          retention-days: 14
+
+  # 2. Core Functional, Differential, Randomized, MVCC, Spill & Fault Injection Qualification
+  qualification-suite:
+    name: Qualification Suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 & build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
+            clang llvm-dev libclang-dev pkg-config python3 gdb
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo systemctl stop postgresql || true
+
+      - name: Build pg_yaap (Release + Debug Symbols + JIT)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          meson setup build \
+            -Dbuildtype=release \
+            -Ddebug=true \
+            -Djit=enabled \
+            -Dpg_config=/usr/lib/postgresql/18/bin/pg_config
+          ninja -C build
+
+      - name: Run Release Qualification Profile
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+            PROFILE="${{ inputs.profile || 'release' }}"
+            SEED="${{ inputs.seed || '20261209' }}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PROFILE="${{ github.event.inputs.profile }}"
+            SEED="${{ github.event.inputs.seed }}"
+          else
+            PROFILE="release"
+            SEED="20261209"
+          fi
+          # Run PG-backed & unit modules here; Sanitizers run in dedicated job below
+          MODULES="unit,corpus,random,mvcc,parallel_spill,fault_injection,extension_stability"
+          python3 -m tests.release_qualification.run_qualification \
+            --profile "$PROFILE" \
+            --modules "$MODULES" \
+            --seed "$SEED" \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --yaap-lib build/pg_yaap.so \
+            --build-dir build \
+            --output-dir build/rq_results \
+            --minimize-failures
+
+      - name: Upload Qualification Report & Failure Bundles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-yaap-release-qualification-report
+          path: build/rq_results
+          retention-days: 30
+
+  # 3. ASan + UBSan Sanitizer Verification (Release, Manual)
+  sanitizer-check:
+    name: ASan + UBSan C++ Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 headers & Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
+            clang pkg-config python3
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+
+      - name: Run ASan + UBSan Sanitizer Suite
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          python3 -m tests.release_qualification.run_qualification \
+            --profile release \
+            --modules sanitizers \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --yaap-lib /dev/null \
+            --output-dir build/rq_sanitizers
+
+      - name: Upload Sanitizer Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-yaap-sanitizer-report
+          path: build/rq_sanitizers
+          retention-days: 14

@@ -11,11 +11,20 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
-static void WakeProcess(pid_t pid)
+void WakeProcessCached(pid_t pid, PGPROC *cached_proc)
 {
-    if (pid == 0) return;
+    if (pid == 0)
+        return;
+    /* PGPROC array lives in Postmaster fixed main shared memory inherited at
+     * identical virtual addresses by leader and all BackgroundWorkers. Verify
+     * cached_proc->pid == pid to guard against slot recycling if a worker died. */
+    if (cached_proc != nullptr && cached_proc->pid == pid) {
+        SetLatch(&cached_proc->procLatch);
+        return;
+    }
     PGPROC *proc = BackendPidGetProc(pid);
-    if (proc != nullptr) SetLatch(&proc->procLatch);
+    if (proc != nullptr)
+        SetLatch(&proc->procLatch);
 }
 
 size_t DsmTaskQueue::EstimateSize(uint32_t capacity, uint32_t workers)
@@ -23,6 +32,7 @@ size_t DsmTaskQueue::EstimateSize(uint32_t capacity, uint32_t workers)
     Assert(capacity >= 2 && (capacity & (capacity - 1)) == 0);
     return MAXALIGN(sizeof(DsmTaskQueue)) +
         MAXALIGN(sizeof(pid_t) * static_cast<size_t>(workers)) +
+        MAXALIGN(sizeof(PGPROC *) * static_cast<size_t>(workers)) +
         MAXALIGN(sizeof(pg_atomic_uint32) * static_cast<size_t>(workers)) +
         sizeof(DsmTaskQueueCell) * capacity;
 }
@@ -33,11 +43,18 @@ pid_t *DsmTaskQueue::WorkerPids()
         reinterpret_cast<char *>(this) + MAXALIGN(sizeof(DsmTaskQueue)));
 }
 
+PGPROC **DsmTaskQueue::WorkerProcs()
+{
+    return reinterpret_cast<PGPROC **>(
+        reinterpret_cast<char *>(WorkerPids()) +
+        MAXALIGN(sizeof(pid_t) * static_cast<size_t>(workers_)));
+}
+
 pg_atomic_uint32 *DsmTaskQueue::WorkerSleepingFlags()
 {
     return reinterpret_cast<pg_atomic_uint32 *>(
-        reinterpret_cast<char *>(WorkerPids()) +
-        MAXALIGN(sizeof(pid_t) * static_cast<size_t>(workers_)));
+        reinterpret_cast<char *>(WorkerProcs()) +
+        MAXALIGN(sizeof(PGPROC *) * static_cast<size_t>(workers_)));
 }
 
 DsmTaskQueueCell *DsmTaskQueue::Cells()
@@ -64,6 +81,7 @@ DsmTaskQueue *DsmTaskQueue::InitInPlace(void *buffer, uint32_t capacity, uint32_
         pg_atomic_init_u64(&q->Cells()[i].sequence, i);
     for (uint32_t i = 0; i < workers; ++i) {
         q->WorkerPids()[i] = 0;
+        q->WorkerProcs()[i] = nullptr;
         pg_atomic_init_u32(&q->WorkerSleepingFlags()[i], 0);
     }
     return q;
@@ -81,8 +99,10 @@ void DsmTaskQueue::RegisterWorkerPids(const pid_t *pids, uint32 count)
 {
     Assert(count > 0 && count <= workers_);
     worker_pid_count_ = count;
-    for (uint32_t i = 0; i < count; ++i)
+    for (uint32_t i = 0; i < count; ++i) {
         WorkerPids()[i] = pids[i];
+        WorkerProcs()[i] = (pids[i] != 0) ? BackendPidGetProc(pids[i]) : nullptr;
+    }
 }
 
 void DsmTaskQueue::EnableSleepTracking()
@@ -112,7 +132,7 @@ void DsmTaskQueue::SetWorkerSleeping(uint32_t worker_index, bool sleeping)
 void DsmTaskQueue::WakeRegisteredWorkers()
 {
     for (uint32_t i = 0; i < worker_pid_count_; ++i)
-        WakeProcess(WorkerPids()[i]);
+        WakeProcessCached(WorkerPids()[i], WorkerProcs()[i]);
 }
 
 void DsmTaskQueue::WakeIdleWorkers(uint32_t max_to_wake)
@@ -123,8 +143,10 @@ void DsmTaskQueue::WakeIdleWorkers(uint32_t max_to_wake)
     if (pg_atomic_read_u32(&sleep_tracking_enabled_) == 0) {
         const uint32_t limit = std::min(max_to_wake, worker_pid_count_);
         const uint32_t start = pg_atomic_fetch_add_u32(&wake_cursor_, limit);
-        for (uint32_t i = 0; i < limit; ++i)
-            WakeProcess(WorkerPids()[(start + i) % worker_pid_count_]);
+        for (uint32_t i = 0; i < limit; ++i) {
+            const uint32_t idx = (start + i) % worker_pid_count_;
+            WakeProcessCached(WorkerPids()[idx], WorkerProcs()[idx]);
+        }
         return;
     }
     if (pg_atomic_read_u32(&sleeping_count_) == 0)
@@ -138,7 +160,7 @@ void DsmTaskQueue::WakeIdleWorkers(uint32_t max_to_wake)
         uint32_t expected = 1;
         if (pg_atomic_compare_exchange_u32(&WorkerSleepingFlags()[idx], &expected, 0)) {
             pg_atomic_fetch_sub_u32(&sleeping_count_, 1);
-            WakeProcess(WorkerPids()[idx]);
+            WakeProcessCached(WorkerPids()[idx], WorkerProcs()[idx]);
             ++woken;
         }
     }

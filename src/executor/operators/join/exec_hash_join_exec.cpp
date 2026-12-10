@@ -1050,12 +1050,25 @@ ExecHashJoin::DrainBuildResultRows(ExecCtx &ctx, dsa_pointer batch_dp,
 }
 
 void
-ExecHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
+ExecHashJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 {
 	dsa_pointer payload_dp = shared_payload_dp();
 	HashJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (payload == nullptr)
 		return;
+	if (!force_at_query_end && shared_channel() != nullptr)
+	{
+		uint32 cur = pg_atomic_read_u32(&shared_channel()->remaining_consumers);
+		while (cur > 0)
+		{
+			if (pg_atomic_compare_exchange_u32(&shared_channel()->remaining_consumers, &cur, cur - 1))
+			{
+				if (cur > 1)
+					return;
+				break;
+			}
+		}
+	}
 	const bool direct_segmented_build = payload->direct_segmented_build;
 	/* Called after the consumer RUN barrier: all probe windows are closed.
 	 * CopyResolvedJoinRow materializes string bytes into its output chunk, so
@@ -1255,9 +1268,38 @@ ExecHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
 }
 
 void
+ExecHashJoin::ReleaseBuildPayloadAfterConsumerRun(ExecCtx &ctx)
+{
+	ReleaseBuildPayloadImpl(ctx, false);
+}
+
+void
 ExecHashJoin::ReleaseBuildPayloadAtQueryEnd(ExecCtx &ctx)
 {
-	ReleaseBuildPayloadAfterConsumerRun(ctx);
+	ReleaseBuildPayloadImpl(ctx, true);
+}
+
+void
+ExecHashJoin::ReleaseAtQueryEnd(ExecCtx &ctx)
+{
+	ReleaseHashJoinProbePayloadAtQueryEnd(ctx, *this);
+	ReleaseBuildPayloadAtQueryEnd(ctx);
+}
+
+OperatorWorkBatchPlan
+ExecHashJoin::PlanNextOperatorWork(ExecCtx &ctx, uint32_t max_workers)
+{
+	return PlanHashJoinBuildPrepWork(ctx, *this, max_workers);
+}
+
+void
+ExecHashJoin::ExecuteOperatorWorkTask(ExecCtx &ctx,
+                                      uint8_t op_work_kind,
+                                      uint16_t generation,
+                                      uint32_t task_index,
+                                      uint32_t partition_id)
+{
+	ExecuteHashJoinBuildPrepWorkTask(ctx, *this, op_work_kind, generation, task_index, partition_id);
 }
 
 bool

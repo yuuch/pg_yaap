@@ -9,31 +9,61 @@ extern "C" {
 #include <sys/types.h>
 }
 
+struct PGPROC;
+
 namespace pg_yaap {
 namespace pipeline {
 
-enum class TaskKind : uint8_t { RUN = 1, COMBINE = 2, FINALIZE = 3 };
+/* Wake target process in O(1) without ProcArrayLock when cached_proc still matches
+ * pid (falling back to BackendPidGetProc only if uncached or mismatched). */
+void WakeProcessCached(pid_t pid, struct PGPROC *cached_proc);
 
-enum class RunSubKind : uint8_t {
-    STREAM_SOURCE = 0,
-    OP_PREPARE = 1,
-    OP_DRAIN = 2,
+/* Generic EventAction shared by EventSpec, EventShmState, and TaskDescriptor.
+ * Keep this set small and operator-agnostic; algorithm-internal phases belong
+ * to operator state, never to the global scheduler action enum. */
+enum class EventAction : uint8_t {
+    PIPELINE_RUN  = 1,
+    OPERATOR_WORK = 2,
+    SINK_COMBINE  = 3,
+    SINK_FINALIZE = 4,
+    BARRIER       = 5,
 };
 
+enum class EventStageRole : uint8_t {
+    SOURCE = 0,
+    MID_OP = 1,
+    SINK   = 2,
+};
+
+inline constexpr const char *
+EventActionName(EventAction action) noexcept
+{
+    switch (action) {
+        case EventAction::PIPELINE_RUN:  return "RUN";
+        case EventAction::OPERATOR_WORK: return "OP_WORK";
+        case EventAction::SINK_COMBINE:  return "COMBINE";
+        case EventAction::SINK_FINALIZE: return "FINALIZE";
+        case EventAction::BARRIER:       return "BARRIER";
+    }
+    return "TASK";
+}
+
 /* A published task belongs to the shared ready queue, not to an executor.
- * task_index identifies its logical partial/result slot; any idle process may
+ * task_index identifies its logical work/result index; any idle process may
  * claim the descriptor and execute the complete task. No C++ pointer is shared. */
 struct TaskDescriptor {
     uint32_t pipeline_id;
     uint32_t event_id;
     uint32_t partition_id;
     uint32_t task_index;
-    uint8_t kind;
-    uint8_t sub_kind;
-    uint8_t stage_op;
-    uint8_t pad_;
+    uint16_t stage_op_idx;
+    uint16_t generation;
+    uint8_t  action;       /* EventAction */
+    uint8_t  op_work_kind; /* operator-owned work tag for OPERATOR_WORK */
+    uint8_t  stage_role;   /* EventStageRole */
+    uint8_t  flags;
 };
-static_assert(sizeof(TaskDescriptor) == 20, "TaskDescriptor must stay POD/20B");
+static_assert(sizeof(TaskDescriptor) == 24, "TaskDescriptor must stay POD/24B");
 
 struct DsmTaskQueueCell {
     pg_atomic_uint64 sequence;
@@ -54,7 +84,8 @@ public:
     bool TryPop(TaskDescriptor *out);
     bool HasPendingTasks() const;
 
-    /* Register ready worker PIDs before publishing tasks. There is no task-index-to-PID mapping. */
+    /* Register ready worker PIDs (and cache fixed-shmem PGPROC* pointers once)
+     * before publishing tasks. There is no task-index-to-PID mapping. */
     void RegisterWorkerPids(const pid_t *pids, uint32 count);
     void EnableSleepTracking();
     void SetWorkerSleeping(uint32_t worker_index, bool sleeping);
@@ -74,6 +105,7 @@ private:
     pg_atomic_uint64 dequeue_pos_;
 
     pid_t *WorkerPids();
+    struct PGPROC **WorkerProcs();
     pg_atomic_uint32 *WorkerSleepingFlags();
     DsmTaskQueueCell *Cells();
 };

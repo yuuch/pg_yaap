@@ -447,13 +447,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		if (!initial_plan.empty())
 		{
 			(void) PublishPlanImage(initial_plan, dsa, control, nullptr);
-			uint32_t output_run_event_id = 0;
+			uint32_t output_meta_pipeline_id = 0;
 			const SchemaDescriptor *out_schema = nullptr;
 			const TupleDataLayout *out_layout = nullptr;
 			dsa_pointer out_layout_dp = InvalidDsaPointer;
 			dsa_pointer out_payload_dp = InvalidDsaPointer;
 			if (FindPublishedOutputSink(dsa, control,
-			                            output_run_event_id,
+			                            output_meta_pipeline_id,
 			                            out_schema,
 			                            out_layout,
 			                            out_layout_dp,
@@ -464,7 +464,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					queryDesc,
 					control,
 					queue,
-					output_run_event_id,
+					output_meta_pipeline_id,
 					target_bgworkers > 0,
 					out_schema,
 					out_layout,
@@ -648,13 +648,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					: PublishPlanImage(epoch_plan, dsa_val, control, external_spools);
 				if (is_final_output_epoch && !leader_session.started())
 				{
-					uint32_t output_run_event_id = 0;
+					uint32_t output_meta_pipeline_id = 0;
 					const SchemaDescriptor *out_schema = nullptr;
 					const TupleDataLayout *out_layout = nullptr;
 					dsa_pointer out_layout_dp = InvalidDsaPointer;
 					dsa_pointer out_payload_dp = InvalidDsaPointer;
 					if (FindPublishedOutputSink(dsa_val, control,
-					                            output_run_event_id,
+					                            output_meta_pipeline_id,
 					                            out_schema,
 					                            out_layout,
 					                            out_layout_dp,
@@ -665,7 +665,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 							queryDesc,
 							control,
 							queue,
-							output_run_event_id,
+							output_meta_pipeline_id,
 							!handles.empty(),
 							out_schema,
 							out_layout,
@@ -860,6 +860,23 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						dsa_free(dsa_val, control->event_successors_root);
 						control->event_successors_root = InvalidDsaPointer;
 					}
+					if (DsaPointerIsValid(control->event_drain_order_root))
+					{
+						dsa_free(dsa_val, control->event_drain_order_root);
+						control->event_drain_order_root = InvalidDsaPointer;
+					}
+					if (DsaPointerIsValid(control->meta_pipeline_states_root))
+					{
+						dsa_free(dsa_val, control->meta_pipeline_states_root);
+						control->meta_pipeline_states_root = InvalidDsaPointer;
+					}
+					if (DsaPointerIsValid(control->meta_slot_locks_root))
+					{
+						dsa_free(dsa_val, control->meta_slot_locks_root);
+						control->meta_slot_locks_root = InvalidDsaPointer;
+					}
+					control->event_count = 0;
+					control->meta_pipeline_count = 0;
 					FreePublishedPlanImage(dsa_val, control);
 					epoch_plan = yaap::core::FrozenCompiledPlan{};
 					MemoryContextSwitchTo(leader_mcxt_val);

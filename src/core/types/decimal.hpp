@@ -23,8 +23,9 @@ using NumericWideInt = __int128_t;
 inline NumericWideInt
 MakeWideIntBits(uint64_t lo, uint64_t hi) noexcept
 {
-	return (((NumericWideInt) ((__int128_t) ((int64_t) hi))) << 64) |
-		   (NumericWideInt) lo;
+	return static_cast<NumericWideInt>(
+		(static_cast<unsigned __int128>(hi) << 64) |
+		static_cast<unsigned __int128>(lo));
 }
 
 inline uint64_t
@@ -36,7 +37,7 @@ WideIntLow64(NumericWideInt value) noexcept
 inline int64_t
 WideIntHigh64(NumericWideInt value) noexcept
 {
-	return static_cast<int64_t>(((__int128_t) value) >> 64);
+	return static_cast<int64_t>(static_cast<unsigned __int128>(value) >> 64);
 }
 #else
 struct NumericWideInt {

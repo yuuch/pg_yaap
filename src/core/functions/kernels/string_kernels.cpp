@@ -603,9 +603,10 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 		const EvalStringRef sr = s.is_const ? s.const_val : sp[row];
 		const char *cp = " ";
 		uint32_t cl = 1u;
+		EvalStringRef cr{};
 		if (has_chars)
 		{
-			const EvalStringRef cr = c.is_const ? c.const_val : cp_arr[row];
+			cr = c.is_const ? c.const_val : cp_arr[row];
 			cp = EvalStringDataPtr(cr, writer.ArenaBase());
 			cl = cr.len;
 		}

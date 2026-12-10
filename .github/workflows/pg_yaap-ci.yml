@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main, master ]
 
+env:
+  PG_MAJOR: '18'
+
 jobs:
   build-llvm:
     runs-on: ubuntu-24.04
@@ -13,81 +16,78 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install dependencies
+    - name: Install PGDG PostgreSQL 18 (with JIT) and build dependencies
       run: |
+        set -euo pipefail
         sudo apt-get update
         sudo apt-get install -y \
           build-essential \
           meson \
           ninja-build \
           pkg-config \
-          libreadline-dev \
-          zlib1g-dev \
-          libssl-dev \
-          libxml2-dev \
-          libxslt1-dev \
-          libperl-dev \
-          python3-dev \
-          tcl-dev \
-          wget \
+          ca-certificates \
+          curl \
           gnupg \
           lsb-release \
-          libicu-dev \
-          bison \
-          flex \
+          postgresql-common \
+          zlib1g-dev \
+          libxml2-dev \
+          libzstd-dev \
+          libedit-dev \
           ripgrep \
           gdb \
-          git
+          python3
 
-    - name: Install LLVM toolchain from official apt (try highest available)
+        sudo install -d /usr/share/postgresql-common/pgdg
+        sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+          https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+          sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+
+        sudo apt-get update
+        sudo apt-get install -y \
+          "postgresql-${PG_MAJOR}" \
+          "postgresql-server-dev-${PG_MAJOR}" \
+          "postgresql-${PG_MAJOR}-jit"
+
+        sudo systemctl stop postgresql || true
+
+    - name: Detect matching LLVM toolchain and build pg_yaap + yaap_llvmjit
       run: |
         set -euo pipefail
-        sudo apt-get update
-        VERSIONS="24 23 22 21 20 19 18 17 16 15 14 13"
-        LLVM_INSTALLED=""
-        for v in $VERSIONS; do
-          echo "Attempting LLVM $v"
-          wget -q -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash /tmp/llvm.sh $v || { echo "Install script failed for $v"; continue; }
-          sudo apt-get update
-          if sudo apt-get install -y "clang-$v" "clang++-$v"; then
-            sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-$v 100
-            sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-$v 100
-            LLVM_INSTALLED=$v
-            break
+        PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+        "$PG_CONFIG" --version
+
+        LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+          | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+
+        LLVM_CONFIG=""
+        if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+          LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+        else
+          LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+          if [[ -z "$LLVM_CONFIG" ]]; then
+            LLVM_CONFIG=$(command -v llvm-config || true)
           fi
-        done
-        if [ -z "$LLVM_INSTALLED" ]; then
-          echo "Failed to install any LLVM version" >&2
+        fi
+
+        if [[ -z "$LLVM_CONFIG" ]]; then
+          echo "Failed to detect llvm-config matching postgresql-server-dev-${PG_MAJOR}" >&2
           exit 1
         fi
-        echo "Installed LLVM $LLVM_INSTALLED"
-        echo "CC=clang" >> $GITHUB_ENV
-        echo "CXX=clang++" >> $GITHUB_ENV
-        echo "LLVM_VERSION=$LLVM_INSTALLED" >> $GITHUB_ENV
+        echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
+        "$LLVM_CONFIG" --version
 
-    - name: Checkout PostgreSQL
-      run: |
-        git clone https://github.com/postgres/postgres.git
-        cd postgres
-        git checkout REL_18_3
-
-    - name: Build and Install PostgreSQL (with PG JIT)
-      run: |
-        cd postgres
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
         meson setup build \
-          --prefix=$GITHUB_WORKSPACE/pg_install \
-          -Dllvm=enabled \
-          -Dicu=enabled \
-          -Dreadline=enabled \
-          -Dbuildtype=release
-        ninja -C build install
+          -Dbuildtype=release \
+          -Ddebug=true \
+          -Djit=enabled \
+          "-Dpg_config=${PG_CONFIG}" \
+          "-Dllvm_config=${LLVM_CONFIG}"
+        ninja -C build
+        sudo ninja -C build install
 
-    - name: Build and Install pg_yaap + yaap_llvmjit
-      run: |
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        meson setup build -Dbuildtype=release -Ddebug=true -Djit=enabled
-        ninja -C build install
         # Verify core extension has zero LLVM linkage while provider links LLVM cleanly
         if ldd "$(pg_config --pkglibdir)/pg_yaap.so" | grep -qi "libLLVM"; then
           echo "pg_yaap.so must not link libLLVM!" >&2
@@ -97,14 +97,14 @@ jobs:
 
     - name: Run C++ unit tests
       run: |
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
         meson test -C build --print-errorlogs
 
     - name: Run smoke, JIT provider, and Python integration tests
       run: |
         set -euo pipefail
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        export PSQL="$GITHUB_WORKSPACE/pg_install/bin/psql"
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+        export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
         export YAAP_LIBRARY="$(pg_config --pkglibdir)/pg_yaap.so"
         export YAAP_TEST_OUTPUT="${RUNNER_TEMP:-/tmp}/yaap-test-output"
         export PGHOST=/tmp
@@ -119,8 +119,9 @@ jobs:
 
         # Create a broken provider .so (missing DT_NEEDED libLLVM) to test dlopen failure fallback
         BROKEN_PROVIDER="$(pg_config --pkglibdir)/yaap_llvmjit_broken.so"
-        echo "int dummy(void) { return 0; }" | clang -x c -shared -fPIC - -Wl,--no-as-needed -Wl,-soname,libnonexistent_llvm_999.so -o /tmp/libnonexistent_llvm_999.so
-        echo "void YaapJitProviderInit(void) {}" | clang -x c -shared -fPIC - -L/tmp -lnonexistent_llvm_999 -Wl,--no-as-needed -o "$BROKEN_PROVIDER"
+        echo "int dummy(void) { return 0; }" | cc -x c -shared -fPIC - -Wl,--no-as-needed -Wl,-soname,libnonexistent_llvm_999.so -o /tmp/libnonexistent_llvm_999.so
+        echo "void YaapJitProviderInit(void) {}" | cc -x c -shared -fPIC - -L/tmp -lnonexistent_llvm_999 -Wl,--no-as-needed -o /tmp/yaap_llvmjit_broken.so
+        sudo mv /tmp/yaap_llvmjit_broken.so "$BROKEN_PROVIDER"
         rm -f /tmp/libnonexistent_llvm_999.so
 
         cleanup() {
@@ -137,7 +138,7 @@ jobs:
               fi
             done
           fi
-          rm -f "$BROKEN_PROVIDER" || true
+          sudo rm -f "$BROKEN_PROVIDER" || true
           pg_ctl -D test_db -m fast stop >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
@@ -156,63 +157,65 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install dependencies (no LLVM)
+    - name: Install PGDG PostgreSQL 18 (no JIT) and build dependencies
       run: |
+        set -euo pipefail
         sudo apt-get update
         sudo apt-get install -y \
           build-essential \
           meson \
           ninja-build \
           pkg-config \
-          libreadline-dev \
+          ca-certificates \
+          curl \
+          gnupg \
+          lsb-release \
+          postgresql-common \
           zlib1g-dev \
-          libssl-dev \
           libxml2-dev \
-          libxslt1-dev \
-          libperl-dev \
-          python3-dev \
-          tcl-dev \
-          libicu-dev \
-          bison \
-          flex \
+          libzstd-dev \
+          libedit-dev \
           ripgrep \
           gdb \
-          git
+          python3
 
-    - name: Checkout PostgreSQL
-      run: |
-        git clone https://github.com/postgres/postgres.git
-        cd postgres
-        git checkout REL_18_3
+        sudo install -d /usr/share/postgresql-common/pgdg
+        sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+          https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+          sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 
-    - name: Build and Install Vanilla PostgreSQL (no LLVM)
-      run: |
-        cd postgres
-        meson setup build \
-          --prefix=$GITHUB_WORKSPACE/pg_install \
-          -Dllvm=disabled \
-          -Dicu=enabled \
-          -Dreadline=enabled \
-          -Dbuildtype=release
-        ninja -C build install
+        sudo apt-get update
+        sudo apt-get install -y \
+          "postgresql-${PG_MAJOR}" \
+          "postgresql-server-dev-${PG_MAJOR}"
+
+        sudo systemctl stop postgresql || true
 
     - name: Build and Install pg_yaap (-Djit=disabled)
       run: |
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        meson setup build -Dbuildtype=release -Ddebug=true -Djit=disabled
-        ninja -C build install
+        set -euo pipefail
+        PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+        meson setup build \
+          -Dbuildtype=release \
+          -Ddebug=true \
+          -Djit=disabled \
+          "-Dpg_config=${PG_CONFIG}"
+        ninja -C build
+        sudo ninja -C build install
         test ! -f "$(pg_config --pkglibdir)/yaap_llvmjit.so"
 
     - name: Run C++ unit tests
       run: |
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
         meson test -C build --print-errorlogs
 
     - name: Run no-LLVM JIT fallback and correctness tests
       run: |
         set -euo pipefail
-        export PATH=$GITHUB_WORKSPACE/pg_install/bin:$PATH
-        export PSQL="$GITHUB_WORKSPACE/pg_install/bin/psql"
+        export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+        export PSQL="/usr/lib/postgresql/${PG_MAJOR}/bin/psql"
         export YAAP_LIBRARY="$(pg_config --pkglibdir)/pg_yaap.so"
         export PGHOST=/tmp
         export PGPORT=55433
