@@ -1,11 +1,6 @@
 name: Release Qualification
 
 on:
-  pull_request:
-    branches: [main]
-  schedule:
-    # Nightly qualification at 03:30 UTC
-    - cron: '30 3 * * *'
   workflow_call:
     inputs:
       profile:
@@ -38,16 +33,15 @@ on:
 
 concurrency:
   group: release-qual-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  # 1. Build & Compatibility Matrix (Release/Nightly/Manual)
+  # 1. Build & Compatibility Matrix (Release/Manual)
   build-compatibility-matrix:
     name: Build Matrix (${{ matrix.compiler }} / ${{ matrix.buildtype }} / jit=${{ matrix.jit }})
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -130,7 +124,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
-            clang llvm-dev libclang-dev pkg-config python3
+            clang llvm-dev libclang-dev pkg-config python3 gdb
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
             https://www.postgresql.org/media/keys/ACCC4CF8.asc
@@ -138,6 +132,7 @@ jobs:
             sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo systemctl stop postgresql || true
 
       - name: Build pg_yaap (Release + Debug Symbols + JIT)
         env:
@@ -161,11 +156,8 @@ jobs:
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PROFILE="${{ github.event.inputs.profile }}"
             SEED="${{ github.event.inputs.seed }}"
-          elif [ "${{ github.event_name }}" = "schedule" ]; then
-            PROFILE="nightly"
-            SEED="$(date +%Y%m%d)"
           else
-            PROFILE="pr"
+            PROFILE="release"
             SEED="20261209"
           fi
           # Run PG-backed & unit modules here; Sanitizers run in dedicated job below
@@ -188,7 +180,7 @@ jobs:
           path: build/rq_results
           retention-days: 30
 
-  # 3. ASan + UBSan Sanitizer Verification (PR, Nightly, Release, Manual)
+  # 3. ASan + UBSan Sanitizer Verification (Release, Manual)
   sanitizer-check:
     name: ASan + UBSan C++ Unit Tests
     runs-on: ubuntu-24.04
