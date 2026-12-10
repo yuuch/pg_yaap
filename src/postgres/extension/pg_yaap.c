@@ -1,7 +1,7 @@
 #include "postgres.h"
 
-#include "access/htup_details.h"
 #include "access/parallel.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/pg_index.h"
@@ -1189,8 +1189,8 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 	foreach(lc, index_oids)
 	{
 		Oid			idx_oid = lfirst_oid(lc);
-		HeapTuple	idx_tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idx_oid));
-		Form_pg_index idx_form;
+		Relation	idx_rel = relation_open(idx_oid, AccessShareLock);
+		Form_pg_index idx_form = idx_rel->rd_index;
 		int			nkeys;
 		int			k;
 		int			eq_const_prefix = 0;
@@ -1198,23 +1198,20 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		bool		all_covered_by_join_or_const = true;
 		bool		uses_join_key = false;
 
-		if (!HeapTupleIsValid(idx_tup))
-			continue;
-		idx_form = (Form_pg_index) GETSTRUCT(idx_tup);
-
-		if (!idx_form->indisvalid ||
+		if (idx_form == NULL ||
+			!idx_form->indisvalid ||
 			!idx_form->indisready ||
 			!idx_form->indislive ||
-			!heap_attisnull(idx_tup, Anum_pg_index_indpred, NULL))
+			RelationGetIndexPredicate(idx_rel) != NIL)
 		{
-			ReleaseSysCache(idx_tup);
+			relation_close(idx_rel, AccessShareLock);
 			continue;
 		}
 
 		nkeys = idx_form->indnkeyatts;
 		if (nkeys <= 0 || nkeys > INDEX_MAX_KEYS)
 		{
-			ReleaseSysCache(idx_tup);
+			relation_close(idx_rel, AccessShareLock);
 			continue;
 		}
 
@@ -1255,7 +1252,7 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		if (idx_form->indisunique && all_covered_by_join_or_const && uses_join_key)
 			*out_unique_join_lookup = true;
 
-		ReleaseSysCache(idx_tup);
+		relation_close(idx_rel, AccessShareLock);
 
 		if (*out_selective_driving && *out_unique_join_lookup)
 			break;

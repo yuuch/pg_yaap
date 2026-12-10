@@ -18,6 +18,10 @@ public:
 	double EstimateCombinedSelectivity(
 		const yaap::ColumnStats &column,
 		const std::vector<yaap::ColumnFilterConstraint> &constraints) const override;
+
+	bool SelectTableAccessPath(
+		const yaap::TableAccessPathRequest &request,
+		yaap::TableAccessPath &out_path) const override;
 };
 
 void RegisterPgStatsProvider();

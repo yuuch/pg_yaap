@@ -164,6 +164,9 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			prune_tree(prune_tree, bundle->physical_plan.get());
 		}
 
+		physical_planner.SelectAccessPaths(
+			bundle->physical_plan, stats_provider, &bundle->type_registry);
+
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
 		if (binder.UsesTempTable())
 			bundle->requires_leader_only = true;

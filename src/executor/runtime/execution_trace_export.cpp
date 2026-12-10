@@ -256,6 +256,9 @@ OpKindShortName(OpKind kind) noexcept
 	switch (kind)
 	{
 		case OpKind::SEQ_SCAN:               return "SEQ_SCAN";
+		case OpKind::BITMAP_HEAP_SCAN:       return "BITMAP_HEAP_SCAN";
+		case OpKind::INDEX_SCAN:             return "INDEX_SCAN";
+		case OpKind::INDEX_ONLY_SCAN:        return "INDEX_ONLY_SCAN";
 		case OpKind::DUMMY_SCAN:             return "DUMMY_SCAN";
 		case OpKind::VALUES_SCAN:            return "VALUES_SCAN";
 		case OpKind::DELIM_SCAN:             return "DELIM_SCAN";

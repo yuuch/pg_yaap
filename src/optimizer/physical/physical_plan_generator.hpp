@@ -3,6 +3,7 @@
 #include <map>
 #include <vector>
 
+#include "optimizer/stats_provider.hpp"
 #include "physical_plan.hpp"
 
 namespace yaap {
@@ -10,6 +11,11 @@ namespace yaap {
 class PhysicalPlanGenerator {
 public:
     std::unique_ptr<PhysicalOperator> Plan(LogicalOperator& op);
+
+    void SelectAccessPaths(
+        std::unique_ptr<PhysicalOperator>& root,
+        const StatsProvider& stats_provider,
+        const core::TypeRegistry* type_registry = nullptr);
 
 private:
     std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOperator& op);

@@ -442,7 +442,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			STATRELATTINH,
 			ObjectIdGetDatum(static_cast<Oid>(get.relid)),
 			Int16GetDatum(attno),
-			BoolGetDatum(false));
+			BoolGetDatum(get.is_partitioned));
 		yaap::ColumnBinding binding{get.table_index, yaap::ProjectionIndex{static_cast<size_t>(attno - 1)}};
 		Oid atttype = InvalidOid;
 		int32 atttypmod = -1;

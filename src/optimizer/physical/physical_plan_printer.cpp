@@ -61,6 +61,26 @@ std::vector<std::string> BuildOperatorDetails(const PhysicalOperator &op) {
         case PhysicalOperatorType::TABLE_SCAN: {
             const auto &scan = static_cast<const PhysicalTableScan &>(op);
             details.push_back("table=" + scan.table_name);
+            if (scan.access_path.method == TableAccessMethod::INDEX_SCAN ||
+                scan.access_path.method == TableAccessMethod::INDEX_ONLY_SCAN) {
+                if (!scan.access_path.index_name.empty())
+                    details.push_back("index=" + scan.access_path.index_name);
+                if (scan.access_path.direction == IndexScanDirection::BACKWARD)
+                    details.push_back("dir=BWD");
+                if (scan.access_path.preserves_order)
+                    details.push_back("ordered=true");
+                if (!scan.access_path.index_keys.empty())
+                    details.push_back("keys=" + std::to_string(scan.access_path.index_keys.size()));
+                if (!scan.access_path.residual_filters.empty())
+                    details.push_back("residual=" + std::to_string(scan.access_path.residual_filters.size()));
+            } else if (scan.access_path.method == TableAccessMethod::BITMAP_HEAP_SCAN) {
+                if (!scan.access_path.index_name.empty())
+                    details.push_back("index=" + scan.access_path.index_name);
+                if (scan.access_path.bitmap_nodes.size() > 1)
+                    details.push_back("bitmap_nodes=" + std::to_string(scan.access_path.bitmap_nodes.size()));
+                if (!scan.access_path.residual_filters.empty())
+                    details.push_back("residual=" + std::to_string(scan.access_path.residual_filters.size()));
+            }
             if (scan.tablesample.method != TableSampleMethod::NONE) {
                 const char *m = (scan.tablesample.method == TableSampleMethod::SYSTEM)
                     ? "SYSTEM" : "BERNOULLI";
@@ -215,7 +235,16 @@ void AppendNodeTree(const PhysicalOperator &op,
 
 const char *FormatPhysicalOperatorName(const PhysicalOperator &op) noexcept {
     switch (op.type) {
-        case PhysicalOperatorType::TABLE_SCAN: return "TABLE_SCAN";
+        case PhysicalOperatorType::TABLE_SCAN: {
+            const auto &scan = static_cast<const PhysicalTableScan &>(op);
+            switch (scan.access_path.method) {
+                case TableAccessMethod::BITMAP_HEAP_SCAN: return "BITMAP_HEAP_SCAN";
+                case TableAccessMethod::INDEX_SCAN:       return "INDEX_SCAN";
+                case TableAccessMethod::INDEX_ONLY_SCAN:  return "INDEX_ONLY_SCAN";
+                case TableAccessMethod::SEQ_SCAN:         return "TABLE_SCAN";
+            }
+            return "TABLE_SCAN";
+        }
         case PhysicalOperatorType::DUMMY_SCAN: return "DUMMY_SCAN";
         case PhysicalOperatorType::VALUES_SCAN: return "VALUES_SCAN";
         case PhysicalOperatorType::PROJECTION: return "PROJECTION";
