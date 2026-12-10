@@ -167,6 +167,7 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 			ev.completed_by = -1;
 			pg_atomic_init_u32(&ev.tasks_remaining, 0);
 			pg_atomic_init_u32(&ev.tasks_in_flight, 0);
+			pg_atomic_init_u32(&ev.pipeline_early_finished, 0);
 
 			ev.successor_offset = edge_cursor;
 			ev.successor_count = es.successors.count;
@@ -345,6 +346,7 @@ TaskScheduler::AdvanceSourceWave(EventId id)
 	const uint32_t max_emit = std::max<uint32_t>(1u, event.stream_task_count);
 	const bool saturated =
 		IsMetaPipelineSaturated(event.meta_pipeline_id) ||
+		pg_atomic_read_u32(&event.pipeline_early_finished) != 0 ||
 		pipeline->sink->IsSinkSaturated(ctx_);
 
 	const SourceWavePlan wave = pipeline->source->PlanNextSourceWave(

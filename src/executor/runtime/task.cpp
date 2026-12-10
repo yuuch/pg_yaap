@@ -352,7 +352,8 @@ PushChunkThroughPipeline(ExecCtx &ctx,
                          RunTaskExecState &run,
                          size_t start_op_idx,
                          PipelineChunk &root_chunk,
-                         bool *out_sink_saturated)
+                         bool *out_sink_saturated,
+                         bool *out_pipeline_finished)
 {
 	const bool inst = (ctx.control != nullptr && ctx.control->instrument_enabled != 0);
 	const bool timing = inst && (ctx.control->instrument_timing != 0);
@@ -439,11 +440,11 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 			if (ores == OperatorResultType::FINISHED)
 			{
 				if (op->EmitsEarlySaturationOnFinish() &&
-				    out_sink_saturated != nullptr &&
+				    out_pipeline_finished != nullptr &&
 				    !PipelineCancelRequested(ctx) &&
 				    CanPropagateEarlySaturationFrom(pipeline, cur_idx))
 				{
-					*out_sink_saturated = true;
+					*out_pipeline_finished = true;
 				}
 				return PushResult::FINISHED;
 			}
@@ -477,11 +478,11 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 		if (ores == OperatorResultType::FINISHED)
 		{
 			if (op->EmitsEarlySaturationOnFinish() &&
-			    out_sink_saturated != nullptr &&
+			    out_pipeline_finished != nullptr &&
 			    !PipelineCancelRequested(ctx) &&
 			    CanPropagateEarlySaturationFrom(pipeline, cur_idx))
 			{
-				*out_sink_saturated = true;
+				*out_pipeline_finished = true;
 			}
 			return PushResult::FINISHED;
 		}
@@ -551,20 +552,46 @@ PipelineRunTask::Execute()
 		return pipeline_->sink->IsSinkSaturated(ctx);
 	};
 
+	auto mark_pipeline_finished = [&]() {
+		if (rt.control != nullptr &&
+		    DsaPointerIsValid(rt.control->event_states_root) &&
+		    event_id_ < rt.control->event_count)
+		{
+			auto *events = static_cast<EventShmState *>(
+				dsa_get_address(ctx.dsa, rt.control->event_states_root));
+			pg_atomic_write_u32(&events[event_id_].pipeline_early_finished, 1);
+		}
+	};
+
+	auto is_pipeline_finished = [&]() -> bool {
+		if (rt.control != nullptr &&
+		    DsaPointerIsValid(rt.control->event_states_root) &&
+		    event_id_ < rt.control->event_count)
+		{
+			auto *events = static_cast<EventShmState *>(
+				dsa_get_address(ctx.dsa, rt.control->event_states_root));
+			if (pg_atomic_read_u32(&events[event_id_].pipeline_early_finished) != 0)
+				return true;
+		}
+		return false;
+	};
+
 	if (rt.control != nullptr && pg_atomic_read_u32(&rt.control->shutdown_requested) != 0)
 		return TaskExecutionResult::TASK_FINISHED;
-	if (is_sink_saturated())
+	if (is_sink_saturated() || is_pipeline_finished())
 		return TaskExecutionResult::TASK_FINISHED;
 
 	/* Short-circuit LIMIT 0 before pulling from source or leasing a sink slot
-	 * (lazy SQL semantics, e.g. SELECT * FROM (VALUES (1, 1/0)) v LIMIT 0). */
+	 * (lazy SQL semantics, e.g. SELECT * FROM (VALUES (1, 1/0)) v LIMIT 0).
+	 * Mark only this pipeline event finished so sibling pipelines in the same
+	 * MetaPipeline (e.g. other UNION ALL branches) still run. */
 	for (size_t op_i = 0; op_i < pipeline_->ops.size(); ++op_i)
 	{
 		if (!pipeline_->ops[op_i]->CanShortCircuitBeforeSource())
 			continue;
 		if (CanPropagateEarlySaturationFrom(*pipeline_, op_i))
 		{
-			mark_sink_saturated();
+			mark_pipeline_finished();
 			return TaskExecutionResult::TASK_FINISHED;
 		}
 	}
@@ -602,6 +629,7 @@ PipelineRunTask::Execute()
 	};
 
 	bool sink_saturated = false;
+	bool pipeline_finished = false;
 	for (;;)
 	{
 		if (rt.control != nullptr &&
@@ -610,7 +638,7 @@ PipelineRunTask::Execute()
 		CHECK_FOR_INTERRUPTS();
 		if (rt.poll_leader_hook != nullptr)
 			rt.poll_leader_hook(rt.poll_leader_arg);
-		if (is_sink_saturated())
+		if (is_sink_saturated() || is_pipeline_finished())
 			return finish_run();
 
 		if (run.source_exhausted)
@@ -645,10 +673,12 @@ PipelineRunTask::Execute()
 			}
 			if (PushChunkThroughPipeline(ctx, *pipeline_, shared, run,
 			                             run.final_op_index + 1, src_chunk,
-			                             &sink_saturated) == PushResult::FINISHED)
+			                             &sink_saturated, &pipeline_finished) == PushResult::FINISHED)
 			{
 				if (sink_saturated)
 					mark_sink_saturated();
+				if (pipeline_finished)
+					mark_pipeline_finished();
 				return finish_run();
 			}
 			continue;
@@ -675,10 +705,12 @@ PipelineRunTask::Execute()
 		}
 
 		if (PushChunkThroughPipeline(ctx, *pipeline_, shared, run, 0, src_chunk,
-		                             &sink_saturated) == PushResult::FINISHED)
+		                             &sink_saturated, &pipeline_finished) == PushResult::FINISHED)
 		{
 			if (sink_saturated)
 				mark_sink_saturated();
+			if (pipeline_finished)
+				mark_pipeline_finished();
 			return finish_run();
 		}
 	}

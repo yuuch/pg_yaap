@@ -168,6 +168,10 @@ struct EventShmState
 	uint32_t         stream_task_count;
 	pg_atomic_uint32 tasks_remaining;
 	pg_atomic_uint32 tasks_in_flight;
+	/* Per-PIPELINE_RUN early finish (e.g. mid-op ExecLimit reached LIMIT 0/N);
+	 * scoped strictly to this pipeline event so sibling pipelines sharing the
+	 * same MetaPipeline sink (such as UNION ALL branches) keep running. */
+	pg_atomic_uint32 pipeline_early_finished;
 	int32_t          activated_by;
 	int32_t          completed_by;
 };
