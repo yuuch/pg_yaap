@@ -2,6 +2,7 @@ extern "C" {
 #include "postgres.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
@@ -540,11 +541,75 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 			column.distinct.distinct_count = std::max<size_t>(1, base_cardinality == 0 ? 1 : base_cardinality);
 			column.base_distinct_count = column.distinct.distinct_count;
 		}
+		column.filtered_distinct_count = column.base_distinct_count;
 
 		column.host_column_stats = pg;
 		out_stats.column_distinct_count.push_back(column.distinct);
 		out_stats.column_names.push_back(column.column_name);
 		out_stats.column_stats[yaap::MakeColumnBindingKey(binding)] = std::move(column);
+	}
+
+	/* Extract non-partial, non-expression unique/primary keys for multi-column
+	 * join cardinality estimation. */
+	ScopedPgList idx_oids(InvokePgKernelCall([&]() { return RelationGetIndexList(rel); }));
+	ListCell *lc = nullptr;
+	foreach(lc, idx_oids.get())
+	{
+		const Oid idx_oid = lfirst_oid(lc);
+		ScopedSysCacheTuple idx_tup = ScopedSysCacheTuple::Search1(
+			INDEXRELID, ObjectIdGetDatum(idx_oid));
+		if (!idx_tup.valid())
+			continue;
+		auto *idx_form = reinterpret_cast<Form_pg_index>(GETSTRUCT(idx_tup.get()));
+		if (!idx_form->indisunique || !idx_form->indisvalid ||
+			!idx_form->indisready || !idx_form->indislive ||
+			idx_form->indnkeyatts <= 0)
+			continue;
+		const bool no_pred_or_expr = InvokePgKernelCall([&]() {
+			return heap_attisnull(idx_tup.get(), Anum_pg_index_indpred, nullptr) &&
+				   heap_attisnull(idx_tup.get(), Anum_pg_index_indexprs, nullptr);
+		});
+		if (!no_pred_or_expr)
+			continue;
+
+		yaap::UniqueKeyInfo uk;
+		uk.domain_cardinality = std::max<size_t>(1, base_cardinality);
+		uk.columns.reserve(static_cast<size_t>(idx_form->indnkeyatts));
+		bool valid_cols = true;
+		for (int a = 0; a < idx_form->indnkeyatts; ++a)
+		{
+			const AttrNumber raw_attno = idx_form->indkey.values[a];
+			if (raw_attno <= 0 || raw_attno > tupdesc->natts)
+			{
+				valid_cols = false;
+				break;
+			}
+			Form_pg_attribute kattr = TupleDescAttr(tupdesc, raw_attno - 1);
+			if (kattr->attisdropped)
+			{
+				valid_cols = false;
+				break;
+			}
+			uk.columns.push_back(yaap::ColumnBindingKey{
+				get.table_index.index,
+				static_cast<size_t>(raw_attno - 1)});
+		}
+		if (!valid_cols || uk.columns.empty())
+			continue;
+		std::sort(uk.columns.begin(), uk.columns.end());
+		uk.columns.erase(std::unique(uk.columns.begin(), uk.columns.end()), uk.columns.end());
+		bool dup = false;
+		for (auto &existing : out_stats.unique_keys)
+		{
+			if (existing.columns == uk.columns)
+			{
+				existing.domain_cardinality = std::max(existing.domain_cardinality, uk.domain_cardinality);
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			out_stats.unique_keys.push_back(std::move(uk));
 	}
 
 	return true;
