@@ -76,4 +76,4 @@ A successful benchmark query indicates that it completed without a reported SQL 
 
 ## Historical Benchmarks
 
-The earlier [TPC-H SF100 report](tpch-sf100.md) and all detailed reports preserve historical results and tuning records. The recorded Q18 execution trace is available as [JSON](../tpch_sf10_q18_trace.json); see [execution tracing](../execution_trace.md) for context.
+The earlier [TPC-H SF100 report](tpch-sf100.md) and all detailed reports preserve historical results and tuning records. The recorded Q18 execution trace is available as [JSON](../traces/tpch_sf10_q18_trace.json); see [execution tracing](../execution_trace.md) for context.

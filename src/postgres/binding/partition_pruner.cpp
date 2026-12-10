@@ -39,20 +39,18 @@ enum class CmpPredKind : uint8_t {
 	GE,
 };
 
-struct RelCloseGuard {
-	Relation rel = nullptr;
-	LOCKMODE mode = NoLock;
-	~RelCloseGuard()
-	{
-		if (rel != nullptr)
-			relation_close(rel, mode);
-	}
-};
-
-inline Relation
-OpenRelationGuarded(Oid relid, LOCKMODE lockmode)
+inline int32
+ComparePartitionRboundDatum(FmgrInfo *partsupfunc,
+							Oid *partcollation,
+							Datum *rb_datums,
+							PartitionRangeDatumKind *rb_kind,
+							Datum *tuple_values,
+							int n_tuple_values)
 {
-	return InvokePgKernelCall([&]() { return relation_open(relid, lockmode); });
+	return InvokePgKernelCall([&]() {
+		return partition_rbound_datum_cmp(
+			partsupfunc, partcollation, rb_datums, rb_kind, tuple_values, n_tuple_values);
+	});
 }
 
 struct RawConstraint {
@@ -629,7 +627,7 @@ ComputeSurvivingChildIndices(Relation rel,
 							{
 								int saved = off;
 								while (off >= 1 &&
-									   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+									   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 											boundinfo->datums[off - 1], boundinfo->kind[off - 1], &d, 1) == 0)
 									--off;
 								if (boundinfo->kind[off][1] == PARTITION_RANGE_DATUM_MINVALUE)
@@ -637,7 +635,7 @@ ComputeSurvivingChildIndices(Relation rel,
 								minoff = off;
 								off = saved;
 								while (off < boundinfo->ndatums - 1 &&
-									   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+									   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 											boundinfo->datums[off + 1], boundinfo->kind[off + 1], &d, 1) == 0)
 									++off;
 								maxoff = off + 1;
@@ -662,7 +660,7 @@ ComputeSurvivingChildIndices(Relation rel,
 							if (inclusive)
 							{
 								while (off >= 1 &&
-									   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+									   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 											boundinfo->datums[off - 1], boundinfo->kind[off - 1], &d, 1) == 0)
 									--off;
 								minoff = (boundinfo->kind[off][1] == PARTITION_RANGE_DATUM_MINVALUE) ? off + 1 : off;
@@ -670,7 +668,7 @@ ComputeSurvivingChildIndices(Relation rel,
 							else
 							{
 								while (off < boundinfo->ndatums - 1 &&
-									   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+									   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 											boundinfo->datums[off + 1], boundinfo->kind[off + 1], &d, 1) == 0)
 									++off;
 								minoff = off + 1;
@@ -693,7 +691,7 @@ ComputeSurvivingChildIndices(Relation rel,
 								if (inclusive)
 								{
 									while (off < boundinfo->ndatums - 1 &&
-										   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+										   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 												boundinfo->datums[off + 1], boundinfo->kind[off + 1], &d, 1) == 0)
 										++off;
 									maxoff = off + 1;
@@ -701,7 +699,7 @@ ComputeSurvivingChildIndices(Relation rel,
 								else
 								{
 									while (off >= 1 &&
-										   partition_rbound_datum_cmp(key->partsupfunc, key->partcollation,
+										   ComparePartitionRboundDatum(key->partsupfunc, key->partcollation,
 												boundinfo->datums[off - 1], boundinfo->kind[off - 1], &d, 1) == 0)
 										--off;
 									maxoff = off;
@@ -861,8 +859,10 @@ ComputeSurvivingChildIndices(Relation rel,
 					{
 						Datum d = (Datum) 0;
 						bool isnull = true;
-						const uint64 h = compute_partition_hash_value(
-							1, key->partsupfunc, key->partcollation, &d, &isnull);
+						const uint64 h = InvokePgKernelCall([&]() {
+							return compute_partition_hash_value(
+								1, key->partsupfunc, key->partcollation, &d, &isnull);
+						});
 						const int idx = boundinfo->indexes[h % greatest_modulus];
 						if (idx >= 0)
 							step_keep[idx] = true;
@@ -876,8 +876,10 @@ ComputeSurvivingChildIndices(Relation rel,
 							converted_all = false;
 							break;
 						}
-						const uint64 h = compute_partition_hash_value(
-							1, key->partsupfunc, key->partcollation, &d, &isnull);
+						const uint64 h = InvokePgKernelCall([&]() {
+							return compute_partition_hash_value(
+								1, key->partsupfunc, key->partcollation, &d, &isnull);
+						});
 						const int idx = boundinfo->indexes[h % greatest_modulus];
 						if (idx >= 0)
 							step_keep[idx] = true;
@@ -942,8 +944,10 @@ ComputeSurvivingChildIndices(Relation rel,
 				{
 					for (int k = 0; k < key->partnatts; ++k)
 						null_flags[k] = (isnull[k] != 0);
-					const uint64 h = compute_partition_hash_value(
-						key->partnatts, key->partsupfunc, key->partcollation, values.data(), null_flags);
+					const uint64 h = InvokePgKernelCall([&]() {
+						return compute_partition_hash_value(
+							key->partnatts, key->partsupfunc, key->partcollation, values.data(), null_flags);
+					});
 					const int idx = boundinfo->indexes[h % boundinfo->nindexes];
 					if (idx >= 0)
 						return {idx};
@@ -983,9 +987,9 @@ CollectSurvivingLeafOids(Relation cur_rel,
 		if (idx < 0 || idx >= partdesc->nparts)
 			continue;
 		const Oid child_oid = partdesc->oids[idx];
-		RelCloseGuard child_guard{OpenRelationGuarded(child_oid, AccessShareLock), NoLock};
-		if (child_guard.rel != nullptr)
-			CollectSurvivingLeafOids(child_guard.rel, root_td, constraints, reg, out_oids);
+		ScopedRelation child_guard = ScopedRelation::OpenRetainLock(child_oid, AccessShareLock);
+		if (child_guard)
+			CollectSurvivingLeafOids(child_guard.get(), root_td, constraints, reg, out_oids);
 	}
 }
 
@@ -1002,8 +1006,8 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 	if (parent_relid == 0 || in_partitions.empty() || filters.empty())
 		return in_partitions;
 
-	RelCloseGuard parent_guard{OpenRelationGuarded(static_cast<Oid>(parent_relid), AccessShareLock), NoLock};
-	Relation parent = parent_guard.rel;
+	ScopedRelation parent_guard = ScopedRelation::OpenRetainLock(static_cast<Oid>(parent_relid), AccessShareLock);
+	Relation parent = parent_guard.get();
 	if (parent == nullptr || parent->rd_rel == nullptr ||
 		parent->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
 		return in_partitions;

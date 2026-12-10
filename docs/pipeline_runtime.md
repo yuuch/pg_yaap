@@ -2,7 +2,7 @@
 
 ![Internal pipeline runtime architecture](../imgs/pipeline_runtime.svg)
 
-`src/executor/` (`translator/`, `runtime/`, `operators/`) executes optimizer-owned physical plans lowered via `yaap_pipeline_init` / `yaap_opt_translator*`.
+`src/executor/` (`compiler/`, `runtime/`, `operators/`, `buffer_manager/`, `row_store/`, `vector/`) compiles optimizer physical plans into a relocatable `FrozenCompiledPlan` (`CompiledPhysicalPlan`, see [compile_time_lowering.md](compile_time_lowering.md)) and executes them across PostgreSQL processes.
 
 Known limitation: for queries registered with YAAP, its `ExecutorRun` hook does
 not call previously installed `ExecutorRun` hooks. Extensions that rely on those
@@ -23,16 +23,16 @@ RUN -> COMBINE -> FINALIZE -> dependent pipeline's RUN
 
 ## Process & Cross-Process State Ownership
 
-The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers per query. These share `max_parallel_workers` and `max_worker_processes` capacity with other PostgreSQL workers. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `PhysicalOperator` trees, and drain tasks until query shutdown.
+The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using PostgreSQL `ParallelContext` to launch parallel workers per query. These share `max_parallel_workers` and `max_worker_processes` capacity with other PostgreSQL workers. PostgreSQL restores the worker transaction and session environment. Workers attach YAAP DSM/DSA, reconstruct local `ExecOperator` trees symmetrically from the published `FrozenCompiledPlan` image, and drain tasks until query shutdown.
 
 | State | Storage / Scope |
 |---|---|
 | `PipelineSharedControl` & `DsmTaskQueue` | DSM (`shm_toc` keys `0xD8...`) |
-| Event DAG, serialized plan descriptors, shared breaker payloads & TDCs | DSA (`dsa_pointer` published on descriptors) |
+| Event DAG, `FrozenCompiledPlan` image, `SharedChannelState`, shared breaker payloads & TDCs | DSA (`dsa_pointer` published on `SharedChannelState`) |
 | Spilled partitions / blocks | Query-scoped `SharedFileSet` |
-| `PhysicalOperator`, `ExecCtx`, `DataChunk`, local sinks | Process-private (`ExecCtx::mcxt`) |
+| `ExecOperator`, `ExecCtx`, `DataChunk`, local sinks | Process-private (`ExecCtx::mcxt`) |
 
-**Cross-process rule:** `Global*State` structs are process-local wrappers, never shared C++ objects. Shared payloads are resolved through descriptor-published DSA handles (`pipeline_descriptor.cpp`, one `dsa_allocate0` per payload), never `palloc` or STL pointers.
+**Cross-process rule:** `Global*State` structs are process-local wrappers, never shared C++ objects. Shared payloads are resolved through `SharedChannelState` DSA handles (`pipeline_descriptor.cpp`), never `palloc` or STL pointers.
 
 ## Global Queue & Whole-Task Execution
 
@@ -42,6 +42,6 @@ The PostgreSQL query backend acts as **Leader** (`worker_index = -1`), using Pos
 
 ## Core Operators & Current Limits
 
-- **Scan (`PhysicalSeqScan`):** Parallel atomic block pool over PostgreSQL `ReadStream` + buffer manager (`SO_ALLOW_STRAT`), paired with optional LLVM JIT tuple deformation (`pg_yaap.jit`).
-- **Hash Join (`PhysicalHashJoin`):** Supports `INNER`, `LEFT`, `RIGHT`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins; multi-worker equality joins use radix-partitioned Hybrid Hash Join (batches bounded by `memory_limit`, recursive repartitioning on oversized partitions, spill/prefetch via `SharedFileSet`, and runtime Bloom + Min/Max filter pushdown).
-- **Aggregate / Top-N / Sort / Limit / Output:** Partitioned `HashAggregate` + direct-mapped `PerfectHashAggregate`, `LWLock`-merged `TopN`, parallel-sink `PhysicalOrder` (sorting via `TdcExternalSorter` / shared segments with optional `LIMIT` / `OFFSET` / `WITH TIES`), parallel zero-copy `PhysicalLimit`, and streaming `OutputSink` paired with `LeaderOutputSession` (zero-copy direct emission when the Leader runs `SinkChunk`, plus bounded DSA ring buffer streaming when background workers produce chunks).
+- **Scan (`ExecSeqScan`):** Parallel atomic block pool over PostgreSQL `ReadStream` + buffer manager (`SO_ALLOW_STRAT`), paired with optional LLVM JIT tuple deformation (`pg_yaap.jit`).
+- **Hash Join (`ExecHashJoin`):** Supports `INNER`, `LEFT`, `RIGHT`, `SEMI`, `ANTI`, `MARK`, and `SINGLE` joins; multi-worker equality joins use radix-partitioned Hybrid Hash Join (batches bounded by `memory_limit`, recursive repartitioning on oversized partitions, spill/prefetch via `SharedFileSet`, and runtime Bloom + Min/Max filter pushdown).
+- **Aggregate / Top-N / Sort / Limit / Output:** Partitioned `ExecHashAggregate` + direct-mapped `ExecPerfectHashAggregate`, `LWLock`-merged `ExecTopN`, parallel-sink `ExecOrder` (sorting via `TdcExternalSorter` / shared segments with optional `LIMIT` / `OFFSET` / `WITH TIES`), parallel zero-copy `ExecLimit`, and streaming `OutputSink` paired with `LeaderOutputSession` (zero-copy direct emission when the Leader runs `SinkChunk`, plus bounded DSA ring buffer streaming when background workers produce chunks).

@@ -18,7 +18,7 @@ extern "C" {
 #include "functions/kernels/kernel_common.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/temporal_compare.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"

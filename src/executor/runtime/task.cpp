@@ -9,7 +9,7 @@ extern "C" {
 }
 
 #include "vector/pg_data_chunk.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "operators/filter_proj/exec_limit.hpp"

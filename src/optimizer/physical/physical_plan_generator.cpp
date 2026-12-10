@@ -1545,6 +1545,22 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 			NormalizePhysicalPreProjectionsTree(*ch, next_synth_ti);
 		}
 	}
+	auto wrap_with_filter = [](const Expression* orig_filter,
+	                           std::unique_ptr<Expression> arg) -> std::unique_ptr<Expression> {
+		if (orig_filter == nullptr || arg == nullptr ||
+		    arg->type == ExpressionType::BOUND_COLUMN_REF ||
+		    arg->type == ExpressionType::BOUND_CONSTANT) {
+			return arg;
+		}
+		const core::LogicalType ret_type = arg->return_type;
+		auto c = std::make_unique<BoundCaseExpression>(ret_type);
+		CaseCheck chk;
+		chk.when_expr = orig_filter->Copy();
+		chk.then_expr = std::move(arg);
+		c->case_checks.push_back(std::move(chk));
+		c->else_expr = std::make_unique<BoundConstantExpression>(core::Value::Null(ret_type));
+		return c;
+	};
 	if (op.type == PhysicalOperatorType::HASH_GROUP_BY) {
 		auto& agg = static_cast<PhysicalHashAggregate&>(op);
 		bool has_ti = false;
@@ -1565,25 +1581,29 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 			if (ba == nullptr) {
 				continue;
 			}
-			for (auto& ch : ba->children) {
-				if (ch != nullptr && ch->type != ExpressionType::BOUND_COLUMN_REF) {
-					const core::LogicalType lt = ch->return_type;
-					const ColumnBinding b = InternPhysicalPreProjection(
-					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ch->Copy());
-					ch = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "arg", lt);
-				}
-			}
+			std::unique_ptr<Expression> orig_filter =
+			    ba->filter_expr != nullptr ? ba->filter_expr->Copy() : nullptr;
 			if (ba->filter_expr != nullptr && ba->filter_expr->type != ExpressionType::BOUND_COLUMN_REF) {
 				const core::LogicalType lt = ba->filter_expr->return_type;
 				const ColumnBinding b = InternPhysicalPreProjection(
 				    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ba->filter_expr->Copy());
 				ba->filter_expr = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "filter", lt);
 			}
+			for (auto& ch : ba->children) {
+				if (ch != nullptr && ch->type != ExpressionType::BOUND_COLUMN_REF) {
+					const core::LogicalType lt = ch->return_type;
+					auto wrapped = wrap_with_filter(orig_filter.get(), ch->Copy());
+					const ColumnBinding b = InternPhysicalPreProjection(
+					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, std::move(wrapped));
+					ch = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "arg", lt);
+				}
+			}
 			for (auto& ok : ba->order_by) {
 				if (ok.expr != nullptr && ok.expr->type != ExpressionType::BOUND_COLUMN_REF) {
 					const core::LogicalType lt = ok.expr->return_type;
+					auto wrapped = wrap_with_filter(orig_filter.get(), ok.expr->Copy());
 					const ColumnBinding b = InternPhysicalPreProjection(
-					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, ok.expr->Copy());
+					    agg.pre_projections, agg, has_ti, pre_ti, next_synth_ti, std::move(wrapped));
 					ok.expr = std::make_unique<BoundColumnRefExpression>(b, "agg_pre", "ord", lt);
 				}
 			}
@@ -1609,6 +1629,8 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 			rewrite_slot(o);
 		}
 		for (auto& we : win.window_exprs) {
+			std::unique_ptr<Expression> orig_filter =
+			    we.filter_expr != nullptr ? we.filter_expr->Copy() : nullptr;
 			if (we.filter_expr != nullptr) {
 				rewrite_slot(we.filter_expr);
 			}
@@ -1627,10 +1649,23 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 				if (we.args.size() >= 2) {
 					rewrite_slot(we.args[1]);
 				}
-			} else if (fn == "first_value" || fn == "last_value" || fn == "ntile" ||
-			           fn == "sum" || fn == "count" || fn == "avg" || fn == "min" || fn == "max") {
+			} else if (fn == "first_value" || fn == "last_value" || fn == "ntile") {
 				if (!we.args.empty()) {
 					rewrite_slot(we.args[0]);
+				}
+			} else if (fn == "sum" || fn == "count" || fn == "avg" || fn == "min" || fn == "max") {
+				if (!we.args.empty() && we.args[0] != nullptr &&
+				    we.args[0]->type != ExpressionType::BOUND_COLUMN_REF) {
+					if (orig_filter != nullptr && we.args[0]->type != ExpressionType::BOUND_CONSTANT) {
+						const core::LogicalType lt = we.args[0]->return_type;
+						auto wrapped = wrap_with_filter(orig_filter.get(), we.args[0]->Copy());
+						const ColumnBinding b = InternPhysicalPreProjection(
+						    win.pre_projections, win, has_ti, pre_ti, next_synth_ti, std::move(wrapped));
+						we.args[0] = win.OwnExpression(
+						    std::make_unique<BoundColumnRefExpression>(b, "win_pre", "in", lt));
+					} else {
+						rewrite_slot(we.args[0]);
+					}
 				}
 			}
 		}

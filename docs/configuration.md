@@ -1,13 +1,14 @@
 # Configuration Reference
 
-All `pg_yaap` runtime GUCs are registered in [`src/postgres/extension/pg_yaap.c`](../src/postgres/extension/pg_yaap.c) inside `_PG_init()`.
+All `pg_yaap` runtime GUCs are registered in [`src/postgres/extension/guc.c`](../src/postgres/extension/guc.c) (invoked from `_PG_init()` in `src/postgres/extension/pg_yaap.c`).
 
 ## Complete GUC Reference
 
 | Name | Type | Default | Range / Constraint | Unit | Context | Description |
 |---|---|---|---|---|---|---|
 | `pg_yaap.enabled` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Master switch for YAAP planner, EXPLAIN, and executor hooks. |
-| `pg_yaap.parallel_max_workers` | `int` | `4` | `0`–`1024` | workers | `PGC_USERSET` | Maximum PostgreSQL parallel workers requested per query (`>= 1` required at execution). |
+| `pg_yaap.parallel_max_workers` | `int` | `4` | `0`–`1024` | workers | `PGC_USERSET` | Maximum PostgreSQL parallel workers requested per query. |
+| `pg_yaap.leader_participation` | `bool` | `off` | `on` / `off` | — | `PGC_USERSET` | Allows the leader backend to execute pipeline tasks alongside (or instead of) background workers. |
 | `pg_yaap.jit` | `enum` | `auto` | `auto` (`on`) / `off` / `required` | — | `PGC_USERSET` | Controls optional LLVM JIT heap tuple deformation into `DataChunk` columns. |
 | `pg_yaap.jit_provider` | `string` | `yaap_llvmjit` | Shared library name or path | — | `PGC_SUSET` | Shared library name or path for the optional LLVM JIT provider. |
 | `pg_yaap.hash_join_partition_probe` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Uses radix-partitioned Hybrid Hash Join when running with multiple workers; `off` uses the non-hybrid probe path. |

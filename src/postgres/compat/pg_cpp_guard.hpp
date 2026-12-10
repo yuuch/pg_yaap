@@ -376,6 +376,13 @@ public:
 		return ScopedRelation(rel, lockmode, /*has_lock_mode=*/true);
 	}
 
+	/* Opens relid with lockmode and closes with NoLock so the lock is retained until EOX. */
+	static ScopedRelation OpenRetainLock(Oid relid, LOCKMODE lockmode)
+	{
+		Relation rel = InvokePgKernelCall([&]() { return relation_open(relid, lockmode); });
+		return ScopedRelation(rel, NoLock, /*has_lock_mode=*/true);
+	}
+
 	static ScopedRelation FromRelcache(Oid relid)
 	{
 		Relation rel = InvokePgKernelCall([&]() { return RelationIdGetRelation(relid); });

@@ -109,12 +109,15 @@ message('Building optional yaap_llvmjit provider: ' + (yaap_jit_enabled ? 'yes' 
 pg_yaap_sources = []
 
 pg_yaap_march = get_option('march')
-pg_yaap_optimize_args = [
-  '-O3',
-  '-ftree-vectorize',
-  '-funroll-loops',
-  '-fno-math-errno',
-]
+pg_yaap_optimize_args = []
+if get_option('optimization') in ['2', '3', 's']
+  pg_yaap_optimize_args += [
+    '-O3',
+    '-ftree-vectorize',
+    '-funroll-loops',
+    '-fno-math-errno',
+  ]
+endif
 if pg_yaap_march != ''
   pg_yaap_optimize_args += ['-march=' + pg_yaap_march]
 endif

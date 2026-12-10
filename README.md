@@ -126,7 +126,7 @@ See [Pipeline Runtime](docs/pipeline_runtime.md) for scheduler, operator, and sh
 
 <p>A recorded TPC-H SF10 Q18 execution shows 12 workers, 8 pipelines, and RUN / COMBINE / FINALIZE stages. Query time: 1.287 seconds.</p>
 <p align="center"><img src="imgs/execution_trace_q18.svg" alt="Recorded TPC-H SF10 Q18 execution timeline" width="840" /></p>
-<p><a href="docs/tpch_sf10_q18_trace.json">Raw trace JSON</a> · <a href="https://ui.perfetto.dev/">Perfetto UI</a> · <a href="docs/execution_trace.md">Tracing documentation</a>. Download the JSON and import it into Perfetto to inspect it.</p>
+<p><a href="docs/traces/tpch_sf10_q18_trace.json">Raw trace JSON</a> · <a href="https://ui.perfetto.dev/">Perfetto UI</a> · <a href="docs/execution_trace.md">Tracing documentation</a>. Download the JSON and import it into Perfetto to inspect it.</p>
 
 </details>
 

@@ -61,15 +61,35 @@ def setup(workers=12, memory='64MB'):
             "SET statement_timeout='60s'; ")
 
 
+def find_selftest_library():
+    env_path = os.environ.get('YAAP_SELFTEST_LIBRARY')
+    if env_path:
+        return Path(env_path).resolve()
+    ext = LIBRARY.suffix or '.so'
+    candidates = [
+        ROOT / 'build' / 'tests' / f'yaap_segment_selftest{ext}',
+        LIBRARY.parent / 'tests' / f'yaap_segment_selftest{ext}',
+        LIBRARY.parent / f'yaap_segment_selftest{ext}',
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        f'Could not locate yaap_segment_selftest{ext}; checked: '
+        + ', '.join(str(c) for c in candidates)
+    )
+
+
 def main():
     results = []
+    selftest_lib = find_selftest_library()
     ddl(f'CREATE SCHEMA {SCHEMA}; '
         f'CREATE TABLE {SCHEMA}.a AS SELECT i::bigint AS id,(i%97)::int AS k,'
         "lpad(i::text,80,'x')::text AS s FROM generate_series(1,60000) i; "
         f'CREATE TABLE {SCHEMA}.b AS SELECT * FROM {SCHEMA}.a WHERE id%3=0; '
         f'ANALYZE {SCHEMA}.a; ANALYZE {SCHEMA}.b; '
         f"CREATE FUNCTION {SCHEMA}.segment_selftest() RETURNS boolean AS "
-        f"'{LIBRARY}','pg_yaap_segment_selftest' LANGUAGE C;")
+        f"'{selftest_lib}','pg_yaap_segment_selftest' LANGUAGE C;")
     try:
         selftest = checked(f'SET pg_yaap.enabled=off; SELECT {SCHEMA}.segment_selftest();')
         if selftest != 't\n':

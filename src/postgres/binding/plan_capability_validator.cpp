@@ -883,6 +883,17 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 					!IsOrderableOutputType(we.args[0]->return_type))
 					return Reject("WINDOW MIN/MAX argument type is not orderable in engine: " +
 								  we.args[0]->return_type.ToString());
+				if (we.kind == yaap::WindowFunctionKind::SUM ||
+					we.kind == yaap::WindowFunctionKind::AVG)
+				{
+					if (we.args.size() != 1 || we.args[0] == nullptr ||
+						(!IsIntOrDecimalAggInput(we.args[0]->return_type) &&
+						 !we.args[0]->return_type.IsFloatingPoint()))
+						return Reject("WINDOW SUM/AVG unsupported on type: " +
+									  (we.args.empty() || we.args[0] == nullptr
+										   ? std::string("none")
+										   : we.args[0]->return_type.ToString()));
+				}
 				if ((we.kind == yaap::WindowFunctionKind::LAG ||
 					 we.kind == yaap::WindowFunctionKind::LEAD) &&
 					we.args.size() >= 2)
@@ -1138,6 +1149,53 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 				};
 			if (has_delim_scan(rec.children[0].get()) || has_delim_scan(rec.children[1].get()))
 				return Reject("RECURSIVE_CTE does not support outer DELIM_SCAN correlation");
+			{
+				/* YAAP eagerly materializes the full fixpoint before evaluating the
+				 * consumer query (which may contain an outer LIMIT).  Fall back to
+				 * PostgreSQL's lazy RecursiveUnion when the recursive term has no
+				 * bounding operator (FILTER, HASH_JOIN, TABLE_SCAN, LIMIT, DISTINCT,
+				 * or HASH_GROUP_BY) and either UNION ALL is used or the consumer
+				 * relies on an outer LIMIT to terminate recursion. */
+				std::function<bool(const yaap::PhysicalOperator *)> has_bounding_op =
+					[&](const yaap::PhysicalOperator *node) -> bool {
+						if (!node)
+							return false;
+						switch (node->type)
+						{
+							case yaap::PhysicalOperatorType::FILTER:
+							case yaap::PhysicalOperatorType::HASH_JOIN:
+							case yaap::PhysicalOperatorType::TABLE_SCAN:
+							case yaap::PhysicalOperatorType::LIMIT:
+							case yaap::PhysicalOperatorType::DISTINCT:
+							case yaap::PhysicalOperatorType::HASH_GROUP_BY:
+								return true;
+							default:
+								break;
+						}
+						for (const auto &ch : node->children)
+						{
+							if (has_bounding_op(ch.get()))
+								return true;
+						}
+						return false;
+					};
+				std::function<bool(const yaap::PhysicalOperator *)> has_limit_op =
+					[&](const yaap::PhysicalOperator *node) -> bool {
+						if (!node)
+							return false;
+						if (node->type == yaap::PhysicalOperatorType::LIMIT)
+							return true;
+						for (const auto &ch : node->children)
+						{
+							if (has_limit_op(ch.get()))
+								return true;
+						}
+						return false;
+					};
+				if (!has_bounding_op(rec.children[1].get()) &&
+					(rec.union_all || has_limit_op(rec.children[2].get())))
+					return Reject("RECURSIVE_CTE recursive term has no bounding operator");
+			}
 			break;
 		}
 

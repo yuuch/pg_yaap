@@ -1070,7 +1070,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
 			break;
 		case F_REPLACE:
-			if (children.size() == 3 && DatabaseIsUtf8())
+			if (children.size() == 3 && DatabaseIsUtf8() && IsDeterministicCollation(input_collid))
 				return MakeNativeCall("replace", NativeKernelId::kStrReplace, std::move(children),
 									  TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg).logical_type);
 			break;

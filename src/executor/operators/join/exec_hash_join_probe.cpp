@@ -15,7 +15,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/runtime_dsm.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
 namespace pg_yaap {

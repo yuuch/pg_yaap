@@ -136,7 +136,7 @@ Files are created exclusively (`O_CREAT | O_EXCL`, mode `0600`) with unique name
 
 ## Case Study: TPC-H SF10 Q18
 
-Raw trace file: [`docs/tpch_sf10_q18_trace.json`](tpch_sf10_q18_trace.json) (rendered visually in [`imgs/execution_trace_q18.svg`](../imgs/execution_trace_q18.svg)).
+Raw trace file: [`docs/traces/tpch_sf10_q18_trace.json`](traces/tpch_sf10_q18_trace.json) (rendered visually in [`imgs/execution_trace_q18.svg`](../imgs/execution_trace_q18.svg)).
 
 - **Summary metadata**: `execution_id = 83111912144897`, `leader_pid = 19351`, `worker_count = 12`, `query_duration_ns = 1287132000` (`1287.13 ms`), `total_events = 1755`, `dropped_events = 0`, `abnormal_processes = 0`, `complete = true`.
 - **Leader coordination**: `Leader (pid 19351)` waits for all 12 background workers to register and attach (`Leader Wait Workers Ready` across `5.37–21.91 ms`), blocks in `Leader Wait Event DAG` (`21.94–1268.64 ms`), and executes `Output Emit` (`1286.95–1287.00 ms`).
