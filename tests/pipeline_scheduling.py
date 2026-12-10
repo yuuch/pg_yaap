@@ -28,14 +28,14 @@ def main():
         for workers in worker_counts:
             case_dir = trace.OUT / f'scheduling-w{workers}-{time.time_ns()}'
             case_dir.mkdir(parents=True, exist_ok=True)
-            config = trace.setup(case_dir, workers=workers, enabled=True)
+            config = trace.setup(case_dir, workers=workers, mode='basic')
             result = trace.run(config + query)
             assert result.returncode == 0, result.stderr
             assert result.stdout == expected, (workers, result.stdout, expected)
             files = trace.extract_trace_files(result.stderr)
             assert len(files) == 1, files
             data = json.loads(files[0].read_text())
-            meta, non_meta, tasks = trace.validate_perfetto_json(data, expect_complete=True)
+            meta, non_meta, tasks, _ = trace.validate_perfetto_json(data, expect_complete=True)
             runs = [e for e in tasks if e['args']['task_kind'] == 'RUN']
             by_pipeline = {}
             for event in runs:
