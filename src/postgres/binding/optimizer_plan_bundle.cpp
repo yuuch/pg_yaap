@@ -233,6 +233,11 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
 			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);
+			for (const auto &pp : win.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
 			for (const auto &we : win.window_exprs)
 			{
 				for (const yaap::Expression *e : we.args)
@@ -249,6 +254,16 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::HASH_JOIN:
 		{
 			const auto &join = static_cast<const yaap::PhysicalHashJoin &>(*op);
+			for (const auto &kp : join.left_key_projections)
+			{
+				CollectLogicalTypeDeps(kp.logical_type, bundle);
+				CollectExprPlanDeps(kp.expr, bundle);
+			}
+			for (const auto &kp : join.right_key_projections)
+			{
+				CollectLogicalTypeDeps(kp.logical_type, bundle);
+				CollectExprPlanDeps(kp.expr, bundle);
+			}
 			for (const yaap::Expression *e : join.conditions)
 				CollectExprPlanDeps(e, bundle);
 			break;
@@ -256,6 +271,11 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
+			for (const auto &pp : agg.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
 			for (const yaap::Expression *e : agg.groups)
 				CollectExprPlanDeps(e, bundle);
 			for (const yaap::Expression *e : agg.expressions)

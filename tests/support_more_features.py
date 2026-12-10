@@ -4136,6 +4136,7 @@ def test_item18_wave2():
 LOAD {quote(LIBRARY)};
 SET search_path TO {SCHEMA}, public;
 SET pg_yaap.enabled = on;
+SET pg_yaap.routing_mode = 'force';
 SET pg_yaap.parallel_max_workers = {workers};
 SET pg_yaap.memory_limit = '256MB';
 SET statement_timeout = '400ms';

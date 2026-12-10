@@ -433,7 +433,10 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 				if (!tle)
 					throw yaap::UnsupportedQueryException("DISTINCT ON sort reference not found in targetList");
 				bool asc = true;
-				if (!pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+				const Oid tle_type = InvokePgKernelCall([&]() {
+					return exprType(reinterpret_cast<const ::Node *>(tle->expr));
+				});
+				if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
 					throw yaap::UnsupportedQueryException("Unsupported DISTINCT ON ORDER BY operator");
 				yaap::OrderByNode order_node;
 				order_node.ascending = asc;
@@ -547,8 +550,12 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 		yaap::OrderByNode order_node;
 		order_node.nulls_first = sgc->nulls_first;
 		bool asc = true;
-		if (InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc); }))
-			order_node.ascending = asc;
+		const Oid tle_type = InvokePgKernelCall([&]() {
+			return exprType(reinterpret_cast<const ::Node *>(tle->expr));
+		});
+		if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
+			throw yaap::UnsupportedQueryException("Unsupported ORDER BY sort operator");
+		order_node.ascending = asc;
 		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), order_node.expression))
 		{
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
@@ -606,6 +613,8 @@ QueryBinder::BindQuery(::Query *pg_query)
 		throw yaap::UnsupportedQueryException("Unsupported query shape: row-level security enabled");
 	if (pg_query->rowMarks != NIL)
 		throw yaap::UnsupportedQueryException("Unsupported query shape: FOR UPDATE/SHARE row locking");
+	if (pg_query->hasTargetSRFs)
+		throw yaap::UnsupportedQueryException("Unsupported query shape: target-list set-returning function");
 	if (!pg_query->jointree)
 		throw yaap::UnsupportedQueryException("Query missing jointree");
 

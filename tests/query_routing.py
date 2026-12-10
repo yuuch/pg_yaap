@@ -714,6 +714,170 @@ def test_prepared_spi_and_force_switch():
     print('[PASS] runtime_force_to_reset_auto_toggle', flush=True)
 
 
+def test_admission_review_fixes():
+    s1 = f'{SCHEMA}_s1'
+    s2 = f'{SCHEMA}_s2'
+    checked_sql(f"""
+DROP SCHEMA IF EXISTS {s1} CASCADE;
+DROP SCHEMA IF EXISTS {s2} CASCADE;
+CREATE SCHEMA {s1};
+CREATE SCHEMA {s2};
+
+CREATE TABLE {s1}.same_t (id int PRIMARY KEY, grp int NOT NULL, x bigint NOT NULL);
+CREATE TABLE {s2}.same_t (id int PRIMARY KEY, grp int NOT NULL, x bigint NOT NULL);
+INSERT INTO {s1}.same_t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+INSERT INTO {s2}.same_t VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300);
+ANALYZE {s1}.same_t;
+ANALYZE {s2}.same_t;
+
+SET search_path TO {SCHEMA}, public;
+CREATE FUNCTION host_tag_fn(v text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE PARALLEL SAFE
+AS 'SELECT ''v1:'' || $1';
+
+CREATE TABLE part_t (
+    pkey int NOT NULL,
+    id int NOT NULL,
+    grp int NOT NULL,
+    val bigint NOT NULL,
+    note text NOT NULL
+) PARTITION BY LIST (pkey);
+CREATE TABLE part_t_1 PARTITION OF part_t FOR VALUES IN (1);
+CREATE TABLE part_t_2 PARTITION OF part_t FOR VALUES IN (2);
+CREATE INDEX part_t_grp_id_idx ON part_t (grp, id);
+INSERT INTO part_t
+SELECT (i % 2) + 1, i, (i % 5) + 1, (i * 3)::bigint, 'p_' || i::text
+FROM generate_series(1, 200) AS g(i);
+ANALYZE part_t;
+""")
+
+    try:
+        # 1. Non-default B-tree ordering operator (text_pattern_ops ~<~) must fall back to PG
+        for mode in ('auto', 'force'):
+            assert_routing_and_parity(
+                f'{mode}_fallback_order_by_using_nondefault_op',
+                'SELECT id, note FROM user_t WHERE id <= 25 ORDER BY note USING ~<~, id;',
+                expect_yaap=False,
+                routing_mode=mode,
+            )
+            assert_routing_and_parity(
+                f'{mode}_fallback_window_order_using_nondefault_op',
+                'SELECT id, row_number() OVER (PARTITION BY grp ORDER BY note USING ~<~, id) FROM user_t WHERE id <= 30 ORDER BY id;',
+                expect_yaap=False,
+                routing_mode=mode,
+            )
+            assert_routing_and_parity(
+                f'{mode}_fallback_distinct_on_order_using_nondefault_op',
+                'SELECT DISTINCT ON (grp) grp, note FROM user_t WHERE id <= 30 ORDER BY grp, note USING ~<~, id;',
+                expect_yaap=False,
+                routing_mode=mode,
+            )
+            assert_routing_and_parity(
+                f'{mode}_fallback_agg_order_using_nondefault_op',
+                "SELECT grp, string_agg(note, ',' ORDER BY note USING ~<~) FROM user_t WHERE id <= 30 GROUP BY grp ORDER BY grp;",
+                expect_yaap=False,
+                routing_mode=mode,
+            )
+
+        # Explicit default USING < / USING > still runs on YAAP
+        assert_routing_and_parity(
+            'auto_yaap_explicit_default_using_gt',
+            'SELECT id, row_number() OVER (ORDER BY id USING >) FROM user_t WHERE id <= 20 ORDER BY id USING <;',
+            expect_yaap=True,
+        )
+
+        # 2. Force-mode early BindQuery fast-reject on hasTargetSRFs
+        force_trace = session_prefix(
+            enabled=True,
+            routing_mode='force',
+            extra="SET pg_yaap.trace_hooks = on;\nSET client_min_messages = log;",
+        )
+        for label, srf_q in (
+            ('force_target_srf_top', 'SELECT id, generate_series(1, 2) FROM user_t WHERE id <= 4 ORDER BY 1, 2;'),
+            ('force_target_srf_subq_unprojected', 'SELECT id FROM (SELECT id, generate_series(1, 2) AS g FROM user_t WHERE id <= 4) sub ORDER BY 1;'),
+            ('force_target_srf_order_junk', 'SELECT id FROM user_t WHERE id <= 4 ORDER BY generate_series(1, 2), id;'),
+        ):
+            assert_routing_and_parity(label, srf_q, expect_yaap=False, routing_mode='force')
+            tr = run_sql(force_trace + f'EXPLAIN (COSTS OFF) {srf_q}')
+            if tr.returncode != 0 or 'target-list set-returning function' not in tr.stderr:
+                raise AssertionError(f'[{label}] expected BindQuery hasTargetSRFs fast-reject:\n{tr.stderr}')
+
+        # 3. Cross-schema same-named unaliased tables must not collide in ExpressionSemanticKey
+        assert_routing_and_parity(
+            'cross_schema_same_table_name_agg_no_collision',
+            f"""
+            SELECT sum({s1}.same_t.x), sum({s2}.same_t.x)
+            FROM {s1}.same_t JOIN {s2}.same_t ON {s1}.same_t.id = {s2}.same_t.id;
+            """,
+            expect_yaap=True,
+        )
+        assert_routing_and_parity(
+            'cross_schema_same_table_name_groupby_no_collision',
+            f"""
+            SELECT {s1}.same_t.grp, {s2}.same_t.grp, sum({s1}.same_t.x), sum({s2}.same_t.x)
+            FROM {s1}.same_t JOIN {s2}.same_t ON {s1}.same_t.id = {s2}.same_t.id
+            GROUP BY {s1}.same_t.grp, {s2}.same_t.grp
+            ORDER BY 1, 2;
+            """,
+            expect_yaap=True,
+        )
+        assert_routing_and_parity(
+            'cross_schema_same_table_name_window_no_collision',
+            f"""
+            SELECT
+                {s1}.same_t.id,
+                sum({s1}.same_t.x) OVER (ORDER BY {s1}.same_t.id),
+                sum({s2}.same_t.x) OVER (ORDER BY {s1}.same_t.id)
+            FROM {s1}.same_t JOIN {s2}.same_t ON {s1}.same_t.id = {s2}.same_t.id
+            ORDER BY 1;
+            """,
+            expect_yaap=True,
+        )
+
+        # 4. Runtime-compiled partitioned plan + indexed access_path + pre_projections + host UDF invalidation
+        prep_sql = """
+SET plan_cache_mode = force_generic_plan;
+PREPARE p_part_win(int, int) AS
+SELECT
+    id,
+    lag(host_tag_fn(note), 1, 'init') OVER (PARTITION BY grp + 0 ORDER BY id + 0),
+    sum(val + 1) FILTER (WHERE val > 10) OVER (PARTITION BY grp + 0 ORDER BY id + 0)
+FROM part_t
+WHERE pkey = $1 AND grp = $2
+ORDER BY id;
+"""
+        exp_part = checked_sql(
+            session_prefix(enabled=True, routing_mode='auto')
+            + prep_sql
+            + 'EXPLAIN (COSTS OFF) EXECUTE p_part_win(1, 2);\nDEALLOCATE p_part_win;\n'
+        )
+        if 'Planner: YAAP optimizer' not in exp_part:
+            raise AssertionError(f'Expected partitioned generic window query on YAAP:\n{exp_part}')
+
+        inval_script = (
+            prep_sql
+            + 'EXECUTE p_part_win(1, 2);\n'
+            + "CREATE OR REPLACE FUNCTION host_tag_fn(v text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS 'SELECT ''v2:'' || $1';\n"
+            + 'EXECUTE p_part_win(1, 2);\n'
+            + 'DEALLOCATE p_part_win;\n'
+        )
+        yaap_inval = checked_sql(session_prefix(enabled=True, routing_mode='auto') + inval_script)
+        checked_sql(
+            f"SET search_path TO {SCHEMA}, public;\n"
+            "CREATE OR REPLACE FUNCTION host_tag_fn(v text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS 'SELECT ''v1:'' || $1';\n"
+        )
+        pg_inval = checked_sql(session_prefix(enabled=False) + inval_script)
+        if yaap_inval != pg_inval or 'v2:' not in yaap_inval:
+            raise AssertionError(
+                f'Partitioned pre_projection host UDF invalidation mismatch:\n--- PG ---\n{pg_inval}\n--- YAAP ---\n{yaap_inval}'
+            )
+        print('[PASS] admission_review_fixes_ordering_srf_semantic_key_and_pre_proj', flush=True)
+    finally:
+        run_sql(f'DROP SCHEMA IF EXISTS {s1} CASCADE;\nDROP SCHEMA IF EXISTS {s2} CASCADE;')
+
+
 def main():
     setup_schema()
     try:
@@ -722,6 +886,7 @@ def main():
         test_auto_bypass_single_table_point_queries()
         test_auto_routes_olap_queries_to_yaap()
         test_prepared_spi_and_force_switch()
+        test_admission_review_fixes()
         print('ALL QUERY ROUTING TESTS PASSED', flush=True)
     finally:
         teardown_schema()

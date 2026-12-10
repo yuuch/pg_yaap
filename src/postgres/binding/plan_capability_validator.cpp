@@ -507,6 +507,143 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 		if (!cr.supported)
 			return cr;
 	}
+
+	if (scan.access_path.IsIndexOrBitmap())
+	{
+		if (scan.tablesample.method != yaap::TableSampleMethod::NONE)
+			return Reject("TABLESAMPLE cannot be combined with index or bitmap access path");
+
+		auto validate_key_bounds = [&](const std::vector<yaap::IndexScanKeyBound> &keys)
+			-> CapabilityValidationResult {
+			for (const auto &kb : keys)
+			{
+				if (kb.index_attno == 0)
+					return Reject("index scan key bound has invalid index_attno");
+				if (kb.table_col_idx >= scan.column_types.size())
+					return Reject("index scan key bound column index out of range");
+				const LogicalType &klt = scan.column_types[kb.table_col_idx].logical_type;
+				if (!klt.IsValid() || !klt.IsPassThroughSafe())
+					return Reject("index scan key bound references unsupported column type");
+				if (kb.kind == yaap::IndexKeyBoundKind::SCALAR_CMP ||
+					kb.kind == yaap::IndexKeyBoundKind::IN_LIST)
+				{
+					if (kb.args.empty() ||
+						!OidIsValid(static_cast<Oid>(kb.op_func_id)) ||
+						!OidIsValid(static_cast<Oid>(kb.rhs_type_tag)))
+						return Reject("index scan key bound missing operator proc, RHS type, or arguments");
+					if (kb.kind == yaap::IndexKeyBoundKind::IN_LIST &&
+						!OidIsValid(static_cast<Oid>(kb.array_type_tag)))
+						return Reject("index IN_LIST key bound missing array type OID");
+					for (const yaap::Expression *arg : kb.args)
+					{
+						auto ar = ValidateExpression(arg);
+						if (!ar.supported)
+							return ar;
+						if (arg->type != yaap::ExpressionType::BOUND_CONSTANT &&
+							arg->type != yaap::ExpressionType::BOUND_PARAM &&
+							arg->type != yaap::ExpressionType::BOUND_SQL_VALUE)
+							return Reject("index scan key argument must be constant, param, or SQLValueFunction");
+					}
+				}
+			}
+			return {true, ""};
+		};
+
+		for (const yaap::Expression *rf : scan.access_path.residual_filters)
+		{
+			auto r = ValidateExpression(rf);
+			if (!r.supported)
+				return r;
+			auto cr = ValidateScanFilterColRefs(rf, scan);
+			if (!cr.supported)
+				return cr;
+		}
+
+		if (scan.access_path.method == yaap::TableAccessMethod::BITMAP_HEAP_SCAN)
+		{
+			const auto &nodes = scan.access_path.bitmap_nodes;
+			if (nodes.empty() || scan.access_path.bitmap_root >= nodes.size())
+				return Reject("BITMAP_HEAP_SCAN has invalid bitmap node root");
+			std::vector<uint8_t> visit_state(nodes.size(), 0);
+			std::function<CapabilityValidationResult(uint32_t)> check_bnode =
+				[&](uint32_t idx) -> CapabilityValidationResult {
+					if (idx >= nodes.size())
+						return Reject("BITMAP_HEAP_SCAN child index out of range");
+					if (visit_state[idx] == 1)
+						return Reject("BITMAP_HEAP_SCAN node graph contains a cycle");
+					if (visit_state[idx] == 2)
+						return {true, ""};
+					visit_state[idx] = 1;
+					const auto &bn = nodes[idx];
+					if (bn.kind == yaap::BitmapNodeKind::INDEX_LEAF)
+					{
+						if (scan.is_partitioned)
+						{
+							if (bn.partition_index_ids.size() != scan.partitions.size())
+								return Reject("partitioned BITMAP_HEAP_SCAN leaf index OID count mismatch");
+							for (uint32_t pid : bn.partition_index_ids)
+							{
+								if (!OidIsValid(static_cast<Oid>(pid)))
+									return Reject("partitioned BITMAP_HEAP_SCAN leaf missing partition index OID");
+							}
+						}
+						else if (!OidIsValid(static_cast<Oid>(bn.index_id)))
+						{
+							return Reject("BITMAP_HEAP_SCAN leaf missing valid index OID");
+						}
+						auto kr = validate_key_bounds(bn.keys);
+						if (!kr.supported)
+							return kr;
+					}
+					else
+					{
+						if (bn.children.empty())
+							return Reject("BITMAP_AND/BITMAP_OR node has no children");
+						for (uint32_t cidx : bn.children)
+						{
+							auto cr = check_bnode(cidx);
+							if (!cr.supported)
+								return cr;
+						}
+					}
+					visit_state[idx] = 2;
+					return {true, ""};
+				};
+			auto br = check_bnode(scan.access_path.bitmap_root);
+			if (!br.supported)
+				return br;
+		}
+		else
+		{
+			if (scan.is_partitioned)
+			{
+				if (scan.access_path.preserves_order && scan.partitions.size() > 1)
+					return Reject("order-preserving index scan does not support multiple partitions");
+				if (scan.access_path.partition_index_ids.size() != scan.partitions.size())
+					return Reject("partitioned index scan partition_index_ids count mismatch");
+				for (uint32_t pid : scan.access_path.partition_index_ids)
+				{
+					if (!OidIsValid(static_cast<Oid>(pid)))
+						return Reject("partitioned index scan missing partition index OID");
+				}
+			}
+			else if (!OidIsValid(static_cast<Oid>(scan.access_path.index_id)))
+			{
+				return Reject("index scan missing valid index OID");
+			}
+			auto kr = validate_key_bounds(scan.access_path.index_keys);
+			if (!kr.supported)
+				return kr;
+			if (scan.access_path.method == yaap::TableAccessMethod::INDEX_ONLY_SCAN)
+			{
+				for (const auto &kv : scan.access_path.index_only_col_map)
+				{
+					if (kv.first >= scan.column_types.size() || kv.second == 0)
+						return Reject("INDEX_ONLY_SCAN column map out of range");
+				}
+			}
+		}
+	}
 	return {true, ""};
 }
 
@@ -524,6 +661,15 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 		}
 		return PgEdgeCodec::PgTypeOidForLogicalType(lt);
 	};
+
+	for (const auto &pp : agg.pre_projections)
+	{
+		if (!pp.logical_type.IsValid())
+			return Reject("HASH_GROUP_BY pre-projection missing valid LogicalType");
+		auto r = ValidateExpression(pp.expr);
+		if (!r.supported)
+			return r;
+	}
 
 	for (const yaap::Expression *g : agg.groups)
 	{
@@ -856,6 +1002,14 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 			const auto &w = static_cast<const yaap::PhysicalWindow &>(op);
 			if (w.window_exprs.empty() && w.function_names.empty())
 				return Reject("WINDOW has no window functions");
+			for (const auto &pp : w.pre_projections)
+			{
+				if (!pp.logical_type.IsValid())
+					return Reject("WINDOW pre-projection missing valid LogicalType");
+				auto r = ValidateExpression(pp.expr);
+				if (!r.supported)
+					return r;
+			}
 			for (const yaap::Expression *p : w.partitions)
 			{
 				auto r = ValidateExpression(p);

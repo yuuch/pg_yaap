@@ -10,6 +10,7 @@
 #include "storage/lwlock.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/typcache.h"
 
 #if PG_VERSION_NUM < 180000
 #error "pg_yaap requires PostgreSQL 18 or newer"
@@ -78,18 +79,24 @@ pg_yaap_compat_init_plannedstmt_fields(PlannedStmt *stmt)
 }
 
 static inline bool
-pg_yaap_compat_is_ordering_op_asc(Oid sortop, bool *out_asc)
+pg_yaap_compat_is_ordering_op_asc(Oid expr_type, Oid sortop, bool *out_asc)
 {
-	Oid opfamily = InvalidOid;
-	Oid opcintype = InvalidOid;
-	CompareType cmptype = COMPARE_INVALID;
+	TypeCacheEntry *typentry;
 
-	if (!OidIsValid(sortop) || out_asc == NULL)
+	if (!OidIsValid(expr_type) || !OidIsValid(sortop) || out_asc == NULL)
 		return false;
 
-	if (get_ordering_op_properties(sortop, &opfamily, &opcintype, &cmptype))
+	typentry = lookup_type_cache(expr_type, TYPECACHE_LT_OPR | TYPECACHE_GT_OPR);
+	if (typentry == NULL)
+		return false;
+	if (sortop == typentry->lt_opr)
 	{
-		*out_asc = (cmptype == COMPARE_LT);
+		*out_asc = true;
+		return true;
+	}
+	if (sortop == typentry->gt_opr)
+	{
+		*out_asc = false;
 		return true;
 	}
 	return false;
