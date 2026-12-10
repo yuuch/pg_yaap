@@ -322,7 +322,7 @@ bool JoinOrderPlanEnumerator::EnumerateCSGRecursive(uint64_t node, uint64_t excl
 }
 
 bool JoinOrderPlanEnumerator::SolveJoinOrderExactly() {
-    query_graph_manager_.Build(conditions_);
+    query_graph_manager_.Build(relations_, conditions_);
     for (size_t idx = relations_.size(); idx > 0; --idx) {
         uint64_t seed = uint64_t{1} << (idx - 1);
         if ((subset_mask_ & seed) == 0) {
@@ -340,7 +340,7 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderExactly() {
 }
 
 bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
-    query_graph_manager_.Build(conditions_);
+    query_graph_manager_.Build(relations_, conditions_);
     std::vector<uint64_t> active;
     active.reserve(component_relation_count_);
     for (size_t idx = 0; idx < relations_.size(); ++idx) {

@@ -8,4 +8,4 @@ The detailed benchmark methodology and per-query results have moved under [docs/
 - **TPC-DS SF10 (Controlled PG 18.3 baseline):** [benchmarks/tpcds-sf10.md](benchmarks/tpcds-sf10.md)
 - **TPC-DS SF100 (Controlled PG 18.3 baseline):** [benchmarks/tpcds-sf100.md](benchmarks/tpcds-sf100.md)
 
-*(Q18 Execution Trace: [execution_trace.md](execution_trace.md) · [tpch_sf10_q18_trace.json](tpch_sf10_q18_trace.json).)*
+*(Q18 Execution Trace: [execution_trace.md](execution_trace.md) · [traces/tpch_sf10_q18_trace.json](traces/tpch_sf10_q18_trace.json).)*

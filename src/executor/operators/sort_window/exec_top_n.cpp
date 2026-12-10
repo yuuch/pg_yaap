@@ -20,7 +20,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "types/temporal_compare.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_ops.hpp"
 

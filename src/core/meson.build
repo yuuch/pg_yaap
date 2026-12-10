@@ -12,14 +12,7 @@ yaap_core_cpp_args = [
   '-fPIC',
   '-fvisibility=hidden',
   '-fvisibility-inlines-hidden',
-  '-O3',
-  '-ftree-vectorize',
-  '-funroll-loops',
-  '-fno-math-errno',
-]
-if pg_yaap_march != ''
-  yaap_core_cpp_args += ['-march=' + pg_yaap_march]
-endif
+] + pg_yaap_optimize_args
 
 yaap_core = static_library(
   'yaap_core',

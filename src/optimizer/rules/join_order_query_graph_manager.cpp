@@ -6,7 +6,8 @@ JoinOrderQueryGraphManager::JoinOrderQueryGraphManager(uint64_t subset_mask)
     : subset_mask_(subset_mask) {
 }
 
-void JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinCondition>& conditions) {
+void JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinRelation>& relations,
+                                       const std::vector<JoinOrderJoinCondition>& conditions) {
 	filter_infos_.clear();
 	size_t filter_index = 0;
 	for (const auto& condition : conditions) {
@@ -29,8 +30,9 @@ void JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinCondition>
 			filter_info->invert_result = condition.invert_result;
 			filter_info->from_residual_predicate = residual;
 			CollectColumnBindingsByMask(condition.expression.get(),
-                                        condition.left_table_mask,
-                                        condition.right_table_mask,
+                                        left_mask,
+                                        right_mask,
+                                        relations,
                                         *filter_info);
 			auto* filter_ptr = filter_info.get();
 			filter_infos_.push_back(std::move(filter_info));

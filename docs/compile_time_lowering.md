@@ -1,5 +1,7 @@
 # Compile-Time Physical Plan Lowering (`CompiledPhysicalPlan`)
 
+> **Implementation status:** This design is implemented on the current codebase (`src/executor/compiler/`, `FrozenCompiledPlan`, `RelSlice<T>`, `SharedChannelState`, and plan-time compilation in `planner_hook`). Executor-layer operator classes formerly named `pipeline::PhysicalOperator` (`src/executor/runtime/physical_operator.hpp`) have since been renamed to `pipeline::ExecOperator` (`src/executor/runtime/exec_operator.hpp`) to distinguish them cleanly from optimizer-layer `yaap::PhysicalOperator`.
+
 ## 1. Background & Problem Statement
 
 Prior to this refactoring, `pg_yaap` incurred a **five-stage plan representation and serialization tax** across planning and execution—even on repeated `EXECUTE` invocations of a cached `PREPARE` generic plan:
@@ -323,10 +325,10 @@ To isolate **data-structure refactoring** from **SQL semantic hazards** and **pl
 
 ---
 
-## 10. Non-Goals & Follow-Up Track: `pipeline::PhysicalOperator` Kernel Decomposition
+## 10. Non-Goals & Follow-Up Track: `pipeline::ExecOperator` Kernel Decomposition
 
-This refactoring resolves plan representation multiplicity, repeated lowering, DSA serialization overhead, shared-state ownership, and `CachedPlan` reuse, **without** simultaneously rewriting the internal C++ virtual interface of `pipeline::PhysicalOperator` (`src/executor/runtime/physical_operator.hpp`).
+This refactoring resolved plan representation multiplicity, repeated lowering, DSA serialization overhead, shared-state ownership, and `CachedPlan` reuse, **without** simultaneously rewriting the internal C++ virtual interface of `pipeline::ExecOperator` (`src/executor/runtime/exec_operator.hpp`, formerly `pipeline::PhysicalOperator`).
 
-Currently, `pipeline::PhysicalOperator` fuses ~30 virtual methods covering `Source` (`GetData`), streaming `Operator` (`Execute`, `ExecuteInPlace`, `FinalExecute`), `Sink` (`SinkChunk`, `FinishLocalSink`, `Combine`, `Finalize`, `FinalizePartition`), substage scheduling (`NextPreStreamSubStage`, `NextPostStreamSubStage`, `ExecutePrepareTask`), and post-stream draining (`DrainOutput`) onto a single fat base class. Mixing this interface redesign into the `CompiledPhysicalPlan` rollout would compound review and regression risk.
+Currently, `pipeline::ExecOperator` fuses ~30 virtual methods covering `Source` (`GetData`), streaming `Operator` (`Execute`, `ExecuteInPlace`, `FinalExecute`), `Sink` (`SinkChunk`, `FinishLocalSink`, `Combine`, `Finalize`, `FinalizePartition`), substage scheduling (`NextPreStreamSubStage`, `NextPostStreamSubStage`, `ExecutePrepareTask`), and post-stream draining (`DrainOutput`) onto a single fat base class.
 
-Once Phase 5 lands and every `OpStageSpec` maps cleanly 1-to-1 to a single stage role, decomposing `pipeline::PhysicalOperator` into narrow, role-specific execution kernel interfaces (`SourceKernel`, `TransformKernel`, `SinkKernel`, and `StageController`) should be executed as a dedicated follow-up refactoring track to reduce the complexity of authoring new operators.
+Now that compile-time lowering is in place and every `OpStageSpec` maps cleanly 1-to-1 to a single stage role, decomposing `pipeline::ExecOperator` into narrow, role-specific execution kernel interfaces (`SourceKernel`, `TransformKernel`, `SinkKernel`, and `StageController`) remains a dedicated follow-up refactoring track to reduce the complexity of authoring new operators.

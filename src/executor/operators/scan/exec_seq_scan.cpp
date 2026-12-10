@@ -26,7 +26,7 @@ extern "C" {
 #include <cmath>
 #include <string_view>
 
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "operators/scan/exec_seq_scan_page_prepare.hpp"
 #include "operators/scan/exec_seq_scan_read_stream.hpp"

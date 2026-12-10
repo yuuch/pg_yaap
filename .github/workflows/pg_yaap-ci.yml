@@ -149,39 +149,7 @@ jobs:
         # Verify extension loads cleanly
         psql -d postgres -c "LOAD 'pg_yaap'; SHOW pg_yaap.enabled; SHOW pg_yaap.jit;"
 
-        echo "=== Running tests/jit_provider.py ==="
-        python3 tests/jit_provider.py --broken-provider "$BROKEN_PROVIDER"
-
-        # Run Python integration suites
-        for t in \
-          tests/core_host_adapter.py \
-          tests/batch2_window_setop_join.py \
-          tests/hybrid_hash_join.py \
-          tests/right_outer_hash_join.py \
-          tests/memory_runtime.py \
-          tests/pipeline_scheduling.py \
-          tests/pipeline_stage_plans.py \
-          tests/delim_reuse.py \
-          tests/decimal_special_values.py \
-          tests/compat_bugfixes.py \
-          tests/cpp_pg_memory_exception_safety.py \
-          tests/support_more_features.py \
-          tests/read_stream.py \
-          tests/pipeline_stage3_4.py
-        do
-          echo "=== Running $t ==="
-          python3 "$t"
-        done
-
-        echo "=== Running tests/execution_trace.py --abnormal ==="
-        python3 tests/execution_trace.py --abnormal
-        python3 tests/parallel_worker_messages.py
-        python3 tests/bgworker_host_function.py
-        python3 tests/snapshot_mismatch.py
-        python3 tests/parallel_worker_output.py
-        python3 tests/direct_output.py
-        python3 tests/bounded_portal.py
-        python3 tests/executor_instrumentation.py
+        python3 scripts/run_integration_tests.py --suite full --broken-provider "$BROKEN_PROVIDER"
 
   build-no-llvm:
     runs-on: ubuntu-24.04
@@ -280,14 +248,4 @@ jobs:
         pg_ctl -D test_db -l log -w start -o \
           "-p 55433 -k /tmp -c listen_addresses='' -c shared_buffers=256MB -c max_worker_processes=32 -c max_parallel_workers=12"
 
-        python3 tests/jit_provider.py --expect-unavailable
-        python3 tests/phase0_correctness.py
-        python3 tests/decimal_special_values.py
-        python3 tests/cpp_pg_memory_exception_safety.py
-        python3 tests/parallel_worker_messages.py
-        python3 tests/bgworker_host_function.py
-        python3 tests/snapshot_mismatch.py
-        python3 tests/parallel_worker_output.py
-        python3 tests/direct_output.py
-        python3 tests/bounded_portal.py
-        python3 tests/executor_instrumentation.py
+        python3 scripts/run_integration_tests.py --suite no-llvm

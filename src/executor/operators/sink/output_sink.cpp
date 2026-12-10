@@ -25,7 +25,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "vector/pg_data_chunk.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "common/dsa_allocation.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "row_store/tuple_data_collection.hpp"

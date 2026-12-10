@@ -48,18 +48,6 @@ size_t FindMinDelimGetCardinality(LogicalOperator* plan) {
 	return best;
 }
 
-uint64_t TableMaskToRelationMask(uint64_t table_mask, const std::vector<JoinOrderJoinRelation>& relations) {
-    uint64_t relation_mask = 0;
-    for (size_t relation_idx = 0; relation_idx < relations.size(); ++relation_idx) {
-        for (auto table_idx : relations[relation_idx].output_tables) {
-            if ((table_mask & (uint64_t{1} << table_idx)) != 0) {
-                relation_mask |= (uint64_t{1} << relation_idx);
-                break;
-            }
-        }
-    }
-    return relation_mask;
-}
 
 bool NeedsPreCapDelimGet(LogicalOperator* plan) {
     if (!plan || plan->children.size() != 2) {
@@ -730,57 +718,11 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             residual_filters.push_back(std::move(condition.expression));
             continue;
         }
-        uint64_t left_table_mask = 0;
-        uint64_t right_table_mask = 0;
-        if (TryExtractJoinSides(condition.expression.get(), left_table_mask, right_table_mask)) {
-            condition.left_table_mask = left_table_mask;
-            condition.right_table_mask = right_table_mask;
-            condition.left_relation_mask = TableMaskToRelationMask(left_table_mask, relations);
-            condition.right_relation_mask = TableMaskToRelationMask(right_table_mask, relations);
-        }
-        /* Table-index bitmasks overflow once a complex query (e.g. multi-CTE/INTERSECT)
-         * allocates table_index >= 64.  Always derive relation masks directly from
-         * ReferencedRelationMask (indexed by relation_idx < 64) when needed. */
-        if (condition.left_relation_mask == 0 || condition.right_relation_mask == 0 ||
-            (condition.left_relation_mask & condition.right_relation_mask) != 0) {
-            std::function<bool(Expression*, uint64_t&, uint64_t&)> extract_rel_sides =
-                [&](Expression* expr, uint64_t& lrel, uint64_t& rrel) -> bool {
-                    if (!expr) return false;
-                    if (expr->type == ExpressionType::BOUND_FUNCTION) {
-                        auto* fn = static_cast<BoundFunctionExpression*>(expr);
-                        if (fn->children.size() != 2) return false;
-                        uint64_t m0 = ReferencedRelationMask(fn->children[0].get(), relations);
-                        uint64_t m1 = ReferencedRelationMask(fn->children[1].get(), relations);
-                        if (m0 == 0 || m1 == 0 || (m0 & m1) != 0) return false;
-                        lrel = m0;
-                        rrel = m1;
-                        return true;
-                    }
-                    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
-                        auto* conj = static_cast<BoundConjunctionExpression*>(expr);
-                        if (conj->conjunction_kind != ConjunctionKind::AND || conj->children.empty()) return false;
-                        uint64_t agg_l = 0, agg_r = 0;
-                        bool init = false;
-                        for (auto& ch : conj->children) {
-                            uint64_t cl = 0, cr = 0;
-                            if (!extract_rel_sides(ch.get(), cl, cr)) return false;
-                            if (!init) { agg_l = cl; agg_r = cr; init = true; continue; }
-                            if ((cl & agg_r) == 0 && (cr & agg_l) == 0) { agg_l |= cl; agg_r |= cr; }
-                            else if ((cl & agg_l) == 0 && (cr & agg_r) == 0) { agg_l |= cr; agg_r |= cl; }
-                            else return false;
-                        }
-                        if (!init || agg_l == 0 || agg_r == 0 || (agg_l & agg_r) != 0) return false;
-                        lrel = agg_l;
-                        rrel = agg_r;
-                        return true;
-                    }
-                    return false;
-                };
-            uint64_t lrel = 0, rrel = 0;
-            if (extract_rel_sides(condition.expression.get(), lrel, rrel)) {
-                condition.left_relation_mask = lrel;
-                condition.right_relation_mask = rrel;
-            }
+        uint64_t left_rel_mask = 0;
+        uint64_t right_rel_mask = 0;
+        if (TryExtractJoinRelationSides(condition.expression.get(), relations, left_rel_mask, right_rel_mask)) {
+            condition.left_relation_mask = left_rel_mask;
+            condition.right_relation_mask = right_rel_mask;
         }
         /* A predicate whose two inputs cannot be separated (e.g. `a.x + b.y > 20`,
          * `a.s LIKE b.s`) cannot become a join-graph edge: no plan can be built
@@ -797,8 +739,6 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
 		join_conditions.push_back(
 			{std::move(condition.expression),
              condition.relation_mask,
-             condition.left_table_mask,
-             condition.right_table_mask,
              condition.left_relation_mask,
              condition.right_relation_mask,
              condition.join_type,

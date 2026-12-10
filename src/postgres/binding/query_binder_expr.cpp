@@ -60,6 +60,7 @@ TryFoldDateIntervalConst(const char *date_str,
 	Oid result_oid = InvalidOid;
 	Datum result_datum = (Datum) 0;
 	bool ok = false;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	const char *volatile dstr = date_str;
 	const char *volatile istr = interval_str;
 	const bool volatile add_flag = is_add;
@@ -86,6 +87,7 @@ TryFoldDateIntervalConst(const char *date_str,
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		ok = false;
 	}
@@ -110,6 +112,7 @@ TryFoldDateIntConst(const char *date_str, int64_t days, bool is_add, Datum &out_
 
 	Datum result_datum = (Datum) 0;
 	bool ok = false;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	const int32 delta = static_cast<int32>(signed_delta);
 	const char *volatile dstr = date_str;
 
@@ -121,6 +124,7 @@ TryFoldDateIntConst(const char *date_str, int64_t days, bool is_add, Datum &out_
 	}
 	PG_CATCH();
 	{
+		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
 		ok = false;
 	}
@@ -877,7 +881,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		std::vector<std::unique_ptr<yaap::Expression>> args;
@@ -977,7 +981,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, DistinctExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported DistinctExpr arity");
 
@@ -1035,7 +1039,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, NullIfExpr))
 	{
 		OpExpr *op = reinterpret_cast<OpExpr *>(pg_expr);
-		set_opfuncid(op);
+		InvokePgKernelCall([&]() { set_opfuncid(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported NullIfExpr arity");
 
@@ -1594,28 +1598,36 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			int strategy = 0;
 			Oid lefttype = InvalidOid;
 			Oid righttype = InvalidOid;
-			get_op_opfamily_properties(opno, opfamily, false, &strategy, &lefttype, &righttype);
+			InvokePgKernelCall([&]() {
+				get_op_opfamily_properties(opno, opfamily, false, &strategy, &lefttype, &righttype);
+			});
 
 			RowComparePairMeta meta{};
 			meta.last_opno = static_cast<uint32_t>(opno);
-			meta.last_func = static_cast<uint32_t>(get_opcode(opno));
+			meta.last_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(opno); }));
 			meta.input_collid = static_cast<uint32_t>(inputcollid);
 			if (!OidIsValid(static_cast<Oid>(meta.last_func)))
 				throw yaap::UnsupportedQueryException("RowCompareExpr missing pair opcode");
 
 			if (i + 1 < n)
 			{
-				const Oid lt_op = get_opfamily_member(opfamily, lefttype, righttype, BTLessStrategyNumber);
-				const Oid gt_op = get_opfamily_member(opfamily, lefttype, righttype, BTGreaterStrategyNumber);
-				const Oid eq_op = get_opfamily_member(opfamily, lefttype, righttype, BTEqualStrategyNumber);
+				const Oid lt_op = InvokePgKernelCall([&]() {
+					return get_opfamily_member(opfamily, lefttype, righttype, BTLessStrategyNumber);
+				});
+				const Oid gt_op = InvokePgKernelCall([&]() {
+					return get_opfamily_member(opfamily, lefttype, righttype, BTGreaterStrategyNumber);
+				});
+				const Oid eq_op = InvokePgKernelCall([&]() {
+					return get_opfamily_member(opfamily, lefttype, righttype, BTEqualStrategyNumber);
+				});
 				if (!OidIsValid(lt_op) || !OidIsValid(gt_op) || !OidIsValid(eq_op))
 					throw yaap::UnsupportedQueryException("RowCompareExpr missing btree opfamily comparison operator");
 				meta.lt_opno = static_cast<uint32_t>(lt_op);
-				meta.lt_func = static_cast<uint32_t>(get_opcode(lt_op));
+				meta.lt_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(lt_op); }));
 				meta.gt_opno = static_cast<uint32_t>(gt_op);
-				meta.gt_func = static_cast<uint32_t>(get_opcode(gt_op));
+				meta.gt_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(gt_op); }));
 				meta.eq_opno = static_cast<uint32_t>(eq_op);
-				meta.eq_func = static_cast<uint32_t>(get_opcode(eq_op));
+				meta.eq_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(eq_op); }));
 				if (!OidIsValid(static_cast<Oid>(meta.lt_func)) ||
 					!OidIsValid(static_cast<Oid>(meta.gt_func)) ||
 					!OidIsValid(static_cast<Oid>(meta.eq_func)))
@@ -1715,7 +1727,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoerceToDomain))
 	{
 		CoerceToDomain *ctd = reinterpret_cast<CoerceToDomain *>(pg_expr);
-		if (DomainHasConstraints(ctd->resulttype))
+		if (InvokePgKernelCall([&]() { return DomainHasConstraints(ctd->resulttype); }))
 			throw yaap::UnsupportedQueryException("Unsupported query shape: CoerceToDomain with constraints");
 		auto inner = BindExpression(reinterpret_cast<::Node *>(ctd->arg));
 		if (!inner)
@@ -2133,17 +2145,19 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const Oid arr_oid = exprType(pg_expr);
 				const int32 arr_typmod = exprTypmod(pg_expr);
 				const Oid arr_coll = exprCollation(pg_expr);
-				const Oid elem_oid = get_element_type(arr_oid);
-				if (!OidIsValid(elem_oid) || OidIsValid(get_element_type(elem_oid)))
+				const Oid elem_oid = InvokePgKernelCall([&]() { return get_element_type(arr_oid); });
+				if (!OidIsValid(elem_oid) || OidIsValid(InvokePgKernelCall([&]() { return get_element_type(elem_oid); })))
 					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK element type");
-				ArrayType *empty_arr = construct_empty_array(elem_oid);
+				ScopedPallocPtr<ArrayType> empty_arr(InvokePgKernelCall([&]() {
+					return construct_empty_array(elem_oid);
+				}));
 				auto empty_const = BindConstDatum(
 					static_cast<uint32_t>(arr_oid),
 					arr_typmod,
 					static_cast<uint32_t>(arr_coll),
-					static_cast<uintptr_t>(PointerGetDatum(empty_arr)),
+					static_cast<uintptr_t>(PointerGetDatum(empty_arr.get())),
 					false);
-				pfree(empty_arr);
+				empty_arr.Reset();
 				plan = WrapArraySublinkPlan(*this, std::move(plan), sublink_lt, std::move(empty_const));
 			}
 			subquery_expr->subquery_plan = std::move(plan);

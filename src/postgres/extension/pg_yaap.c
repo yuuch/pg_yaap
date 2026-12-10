@@ -435,7 +435,8 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	}
 
 	if (parse == NULL || parse->commandType != CMD_SELECT ||
-		parse->utilityStmt != NULL ||
+		parse->utilityStmt != NULL || parse->targetList == NIL ||
+		parse->hasModifyingCTE ||
 		pg_yaap_has_unsupported_cursor_options(cursorOptions))
 	{
 		if (prev_planner_hook)
@@ -546,6 +547,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 	}
 
 	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT &&
+		query->targetList != NIL && !query->hasModifyingCTE &&
 		into == NULL && !pg_yaap_has_unsupported_cursor_options(cursorOptions) &&
 		!(es != NULL && es->analyze))
 		(void) pg_yaap_try_build_optimizer_plan(query, params, &optimizer_bundle);

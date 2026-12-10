@@ -12,7 +12,7 @@ extern "C" {
 #include "buffer_manager/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
-#include "common/cancel.hpp"
+#include "runtime/cancel.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/dsm_control.hpp"
