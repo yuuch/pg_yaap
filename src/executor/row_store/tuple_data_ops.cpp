@@ -56,6 +56,7 @@ GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
                          uint16_t row_idx)
 {
 	const auto *fn = ResolveGenericCallbackAggOrError(agg);
+	CheckGenericCallbackAggOverflow(fn, row_ptr + agg.offset);
 	alignas(16) uint8_t out_buf[16]{};
 	const bool is_valid = fn->finalize(row_ptr + agg.offset, out_buf);
 	const yaap::core::PhysicalType bank = yaap::core::CanonicalBankType(agg.output_phys);

@@ -498,6 +498,174 @@ def main() -> int:
             "FROM reg_t1 t1 ORDER BY t1.id;",
         )
 
+        # Third-pass review setup table (float4/float8 precision & overflow, decimal LAG coercion, join branch guards)
+        r3_init = cluster.exec_sql("""
+            CREATE TABLE reg_r3 (
+                id INT PRIMARY KEY,
+                grp INT,
+                i4 INT,
+                f4 FLOAT4,
+                f8 FLOAT8,
+                f4_prec FLOAT4,
+                f8_inf FLOAT8,
+                yc FLOAT8,
+                n3 NUMERIC(12, 3),
+                n1_1 NUMERIC(10, 1),
+                zero INT
+            );
+            INSERT INTO reg_r3 VALUES
+                (1, 1, 100, 3e38::float4,  1e308::float8, 16777216::float4, 'Infinity'::float8,  1e200::float8, 10.125, 99.5, 0),
+                (2, 1, 200, 3e38::float4,  1e308::float8, 1::float4,        1.0::float8,        -1e200::float8, 20.250, 88.5, 0),
+                (3, 2,  -5, -3e38::float4, -1e308::float8, 1::float4,       2.0::float8,         0.0::float8,   30.375, 77.5, 0);
+        """)
+        if not r3_init.ok:
+            raise RuntimeError(f"reg_r3 init failed:\n{r3_init.stderr}")
+
+        def assert_yaap_overflow(name: str, sql: str) -> None:
+            exp_res = cluster.exec_sql(
+                "SET pg_yaap.enabled = on;\nSET pg_yaap.routing_mode = 'force';\nEXPLAIN (COSTS OFF) " + sql
+            )
+            if not exp_res.ok or "Planner: YAAP optimizer" not in exp_res.stdout:
+                raise AssertionError(f"[{name}] overflow query did not route to YAAP:\n{exp_res.stdout}\n{exp_res.stderr}")
+            pg_res = cluster.exec_sql("SET pg_yaap.enabled = off;\n" + sql)
+            yaap_res = cluster.exec_sql("SET pg_yaap.enabled = on;\nSET pg_yaap.routing_mode = 'force';\n" + sql)
+            if pg_res.ok or yaap_res.ok:
+                raise AssertionError(
+                    f"[{name}] expected overflow error in both PG and YAAP, got PG ok={pg_res.ok}, YAAP ok={yaap_res.ok} ({yaap_res.stdout})"
+                )
+            if "value out of range: overflow" not in yaap_res.stderr:
+                raise AssertionError(f"[{name}] unexpected YAAP overflow message:\n{yaap_res.stderr}")
+
+        # R3-BUG-1: InjectSubqueryBranchGuard on OUTER/SEMI/ANTI/FULL joins & throwing ON conditions
+        assert_diff_equal(
+            cluster,
+            "R3-1_guard_left_join_rhs_throw",
+            "SELECT id, CASE WHEN i4 < -100 THEN ("
+            "  SELECT b.z FROM reg_r3 a LEFT JOIN (SELECT id, 100 / zero AS z FROM reg_r3) b ON a.id = b.id "
+            "  WHERE a.id = t.id LIMIT 1"
+            ") ELSE -1 END FROM reg_r3 t ORDER BY id;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "R3-1_guard_left_join_uncorr_dead_branch",
+            "SELECT id, CASE WHEN 1 = 0 THEN ("
+            "  SELECT b.z FROM reg_r3 a LEFT JOIN (SELECT id, 100 / zero AS z FROM reg_r3) b ON a.id = b.id "
+            "  WHERE a.id = t.id LIMIT 1"
+            ") ELSE -1 END FROM reg_r3 t ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R3-1_guard_right_join_lhs_throw",
+            "SELECT id, CASE WHEN i4 < -100 THEN ("
+            "  SELECT a.z FROM (SELECT id, 100 / zero AS z FROM reg_r3) a RIGHT JOIN reg_r3 b ON a.id = b.id "
+            "  WHERE b.id = t.id LIMIT 1"
+            ") ELSE -1 END FROM reg_r3 t ORDER BY id;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "R3-1_guard_left_join_on_cond_throw",
+            "SELECT id, CASE WHEN i4 < -100 THEN ("
+            "  SELECT a.id FROM reg_r3 a LEFT JOIN reg_r3 b ON a.id = b.id AND (100 / b.zero) > 0 "
+            "  WHERE a.id = t.id LIMIT 1"
+            ") ELSE -1 END FROM reg_r3 t ORDER BY id;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "R3-1_guard_semi_anti_join_rhs_throw",
+            "SELECT id, "
+            "  CASE WHEN i4 < -100 THEN ("
+            "    SELECT a.id FROM reg_r3 a WHERE a.id = t.id "
+            "      AND EXISTS (SELECT 1 FROM reg_r3 b WHERE b.id = a.id AND 100 / b.zero > 0) LIMIT 1"
+            "  ) ELSE -1 END, "
+            "  CASE WHEN i4 < -100 THEN ("
+            "    SELECT a.id FROM reg_r3 a WHERE a.id = t.id "
+            "      AND NOT EXISTS (SELECT 1 FROM reg_r3 b WHERE b.id = a.id AND 100 / b.zero > 0) LIMIT 1"
+            "  ) ELSE -2 END "
+            "FROM reg_r3 t ORDER BY id;",
+        )
+
+        # R3-BUG-2: Floating-point aggregate overflow parity (float.c / pg_aggregate.dat)
+        assert_yaap_overflow("R3-2_agg_sum_f8_ovf", "SELECT SUM(f8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_sum_f4_ovf", "SELECT SUM(f4) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_sum_f4_ovf_cancel", "SELECT SUM(f4) FROM reg_r3;")
+        assert_yaap_overflow("R3-2_agg_avg_f8_ovf", "SELECT AVG(f8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_avg_f8_sxx_ovf", "SELECT AVG(yc) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_stddev_f8_ovf", "SELECT STDDEV_SAMP(f8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_covar_pop_ovf", "SELECT COVAR_POP(f8, f8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_regr_syy_ovf", "SELECT regr_syy(f8, id::float8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_regr_avgx_when_y_ovf", "SELECT regr_avgx(f8, id::float8) FROM reg_r3 WHERE id <= 2;")
+        assert_yaap_overflow("R3-2_agg_having_after_ovf", "SELECT grp, SUM(f8) FROM reg_r3 WHERE id <= 2 GROUP BY grp HAVING COUNT(*) > 99;")
+        assert_diff_equal(
+            cluster,
+            "R3-2_agg_regr_count_and_var_f4_no_ovf",
+            "SELECT regr_count(f8, id::float8), VAR_POP(f4) FROM reg_r3 WHERE id <= 2;",
+        )
+
+        # R3-BUG-3: Window SUM(float4) single-precision accumulation & Window SUM/AVG overflow
+        assert_diff_equal(
+            cluster,
+            "R3-3_win_sum_f4_single_precision",
+            "SELECT id, "
+            "  SUM(f4_prec) OVER (ORDER BY id), "
+            "  SUM(f4_prec) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), "
+            "  SUM(f8_inf) OVER (ORDER BY id), "
+            "  AVG(f8_inf) OVER (ORDER BY id), "
+            "  AVG(f4) OVER (ORDER BY id) "
+            "FROM reg_r3 WHERE id <= 3 ORDER BY id;",
+        )
+        assert_yaap_overflow("R3-3_win_sum_f4_ovf", "SELECT id, SUM(f4) OVER (ORDER BY id) FROM reg_r3 WHERE id <= 2 ORDER BY id;")
+        assert_yaap_overflow("R3-3_win_sum_f4_ovf_cancel", "SELECT SUM(f4) OVER () FROM reg_r3;")
+        assert_yaap_overflow("R3-3_win_sum_f8_ovf", "SELECT id, SUM(f8) OVER (ORDER BY id) FROM reg_r3 WHERE id <= 2 ORDER BY id;")
+        assert_yaap_overflow("R3-3_win_sum_f8_sliding_ovf", "SELECT id, SUM(f8) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM reg_r3 ORDER BY id;")
+        assert_yaap_overflow("R3-3_win_avg_f8_ovf", "SELECT id, AVG(f8) OVER (ORDER BY id) FROM reg_r3 WHERE id <= 2 ORDER BY id;")
+        assert_yaap_overflow("R3-3_win_avg_f8_sxx_ovf", "SELECT id, AVG(yc) OVER (ORDER BY id) FROM reg_r3 WHERE id <= 2 ORDER BY id;")
+
+        # R3-BUG-4: Window LAG/LEAD CoerceLagLeadArgs before raw_arg_keys with scalar subquery default
+        assert_diff_equal(
+            cluster,
+            "R3-4_win_lag_decimal_scale_coerced_subquery",
+            "SELECT id, "
+            "  ROUND(LAG(n3, 1, (SELECT s.n1_1 FROM reg_r3 s WHERE s.id = t.id)) OVER (ORDER BY id), 1), "
+            "  LAG(n3, 1, 0.000::numeric(12, 3)) OVER (ORDER BY id) "
+            "FROM reg_r3 t ORDER BY id;",
+        )
+
+        # R3-BUG-5: Multi-level outer correlation inside HAVING SubLink
+        assert_diff_equal(
+            cluster,
+            "R3-5_having_multilevel_outer_var_sublink",
+            "SELECT t.id, ("
+            "  SELECT COUNT(*) FROM reg_r3 s GROUP BY s.grp HAVING (SELECT t.i4) > 0 ORDER BY 1 LIMIT 1"
+            ") FROM reg_r3 t ORDER BY t.id;",
+            require_yaap=False,
+        )
+
+        # R3-BUG-6: Alignment-safe 1B packed varlena NUMERIC64 / NUMERIC128 deformer (short, long & special headers)
+        r3_ubsan_init = cluster.exec_sql("""
+            CREATE TABLE reg_r3_num_align (
+                id INT PRIMARY KEY,
+                pad1 CHAR(1),
+                n64 NUMERIC(12, 3),
+                pad2 CHAR(2),
+                n128 NUMERIC(30, 4)
+            );
+            INSERT INTO reg_r3_num_align VALUES
+                (1, 'a', 123.456, 'xy', 12345678901234567890.1234),
+                (2, 'b', -0.005,  'zw', -9876543210987654321.4321),
+                (3, 'c', 0.000,   'pq', 0.0000);
+        """)
+        if not r3_ubsan_init.ok:
+            raise RuntimeError(f"reg_r3_num_align init failed:\n{r3_ubsan_init.stderr}")
+        assert_diff_equal(
+            cluster,
+            "R3-6_unaligned_1b_varlena_numeric64_numeric128_deform",
+            "SELECT id, n64, n128, SUM(n64) OVER (ORDER BY id), SUM(n128) OVER (ORDER BY id) "
+            "FROM reg_r3_num_align ORDER BY id;",
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

@@ -9,6 +9,32 @@ using namespace binder_detail;
 namespace {
 
 bool
+SubtreeContainsVarsAboveLevel(::Node *node, int sublevels_up)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, Var))
+		return static_cast<int>(reinterpret_cast<const ::Var *>(node)->varlevelsup) > sublevels_up;
+	if (IsA(node, Query))
+	{
+		int next_level = sublevels_up + 1;
+		return query_tree_walker(
+			reinterpret_cast<::Query *>(node),
+			+[](::Node *n, void *ctx) -> bool {
+				return SubtreeContainsVarsAboveLevel(n, *static_cast<const int *>(ctx));
+			},
+			&next_level,
+			0);
+	}
+	return expression_tree_walker(
+		node,
+		+[](::Node *n, void *ctx) -> bool {
+			return SubtreeContainsVarsAboveLevel(n, *static_cast<const int *>(ctx));
+		},
+		&sublevels_up);
+}
+
+bool
 HavingClauseBlocksWhereTransfer(::Node *node, ::Query *query)
 {
 	if (node == nullptr)
@@ -43,7 +69,7 @@ HavingClauseBlocksWhereTransfer(::Node *node, ::Query *query)
 			sl->subLinkType != ARRAY_SUBLINK &&
 			sl->subLinkType != EXISTS_SUBLINK)
 			return true;
-		if (sl->subselect == nullptr || contain_vars_of_level(sl->subselect, 1))
+		if (sl->subselect == nullptr || SubtreeContainsVarsAboveLevel(sl->subselect, -1))
 			return true;
 		return HavingClauseBlocksWhereTransfer(sl->testexpr, query);
 	}

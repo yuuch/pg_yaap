@@ -1406,26 +1406,25 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		{
 			auto *j = static_cast<yaap::LogicalComparisonJoin *>(op.get());
-			if (j->join_type == yaap::JOIN_INNER)
+			for (auto &c : j->conditions)
+				c = WrapFilterWithGuardCase(guard_expr, std::move(c));
+			if (j->join_type == yaap::JOIN_INNER || j->join_type == yaap::JOIN_FULL)
 			{
-				for (auto &c : j->conditions)
-					c = WrapFilterWithGuardCase(guard_expr, std::move(c));
 				for (auto &ch : j->children)
 					InjectSubqueryBranchGuard(ch, guard_expr);
 			}
 			else if (j->join_type == yaap::JOIN_RIGHT)
 			{
+				if (!j->children.empty() && !IsGuaranteedNonThrowingSubplan(j->children[0].get()))
+					InjectSubqueryBranchGuard(j->children[0], guard_expr);
 				if (j->children.size() > 1)
 					InjectSubqueryBranchGuard(j->children[1], guard_expr);
-			}
-			else if (j->join_type == yaap::JOIN_FULL)
-			{
-				for (auto &ch : j->children)
-					InjectSubqueryBranchGuard(ch, guard_expr);
 			}
 			else if (!j->children.empty())
 			{
 				InjectSubqueryBranchGuard(j->children[0], guard_expr);
+				if (j->children.size() > 1 && !IsGuaranteedNonThrowingSubplan(j->children[1].get()))
+					InjectSubqueryBranchGuard(j->children[1], guard_expr);
 			}
 			return;
 		}

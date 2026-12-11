@@ -1655,6 +1655,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				win_arg_guard = std::move(guard_case);
 				wnode.filter_expr = std::move(filter_expr);
 			}
+			std::vector<std::unique_ptr<yaap::Expression>> raw_args;
 			ListCell *alc;
 			foreach(alc, window_func->args)
 			{
@@ -1662,6 +1663,11 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				if (!arg_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+				raw_args.push_back(std::move(arg_expr));
+			}
+			CoerceLagLeadArgs(kind, raw_args, type_registry_);
+			for (auto &arg_expr : raw_args)
+			{
 				wnode.raw_arg_keys.push_back(ExpressionSemanticKey(arg_expr.get()));
 				PromoteScalarSubqueryExpressionWithGuard(arg_expr, input, *this, win_arg_guard.get());
 				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));

@@ -14,6 +14,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace yaap::postgres {
@@ -40,19 +41,6 @@ PgEffectiveAttTypmod(Oid atttypid, int32_t atttypmod)
 		(void) getBaseTypeAndTypmod(atttypid, &typmod);
 	return typmod;
 }
-
-struct PgNumericShort
-{
-	uint16 n_header;
-	int16  n_data[FLEXIBLE_ARRAY_MEMBER];
-};
-
-struct PgNumericLong
-{
-	uint16 n_sign_dscale;
-	int16  n_weight;
-	int16  n_data[FLEXIBLE_ARRAY_MEMBER];
-};
 
 inline int
 PgGetNumericScaleFromTypmod(int32 typmod) noexcept
@@ -95,20 +83,39 @@ PgMakeNumericTypmod(int precision, int scale) noexcept
 	return ((precision << 16) | (scale & 0x7ff)) + VARHDRSZ;
 }
 
+inline uint16
+PgNumericLoadU16Unaligned(const void *p) noexcept
+{
+	uint16 v = 0;
+	std::memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+inline int16
+PgNumericLoadI16Unaligned(const void *p) noexcept
+{
+	int16 v = 0;
+	std::memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+inline uint16
+PgNumericHeaderWord(const void *datum_ptr) noexcept
+{
+	return PgNumericLoadU16Unaligned(
+		VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
+}
+
 inline bool
 PgNumericHeaderIsShort(const void *datum_ptr) noexcept
 {
-	const auto *num =
-		reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return (num->n_header & 0x8000) != 0;
+	return (PgNumericHeaderWord(datum_ptr) & 0x8000) != 0;
 }
 
 inline bool
 PgNumericIsSpecial(const void *datum_ptr) noexcept
 {
-	const auto *num =
-		reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return (num->n_header & 0xC000) == 0xC000;
+	return (PgNumericHeaderWord(datum_ptr) & 0xC000) == 0xC000;
 }
 
 /*
@@ -118,10 +125,7 @@ PgNumericIsSpecial(const void *datum_ptr) noexcept
 inline int
 PgNumericInfinitySign(const void *datum_ptr) noexcept
 {
-	const void *data = VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr));
-	const int nibble = PgNumericHeaderIsShort(datum_ptr)
-		? (reinterpret_cast<const PgNumericShort *>(data)->n_header >> 12)
-		: (reinterpret_cast<const PgNumericLong *>(data)->n_sign_dscale >> 12);
+	const int nibble = static_cast<int>(PgNumericHeaderWord(datum_ptr) >> 12);
 	if (nibble == 0xD)
 		return 1;
 	if (nibble == 0xF)
@@ -132,49 +136,34 @@ PgNumericInfinitySign(const void *datum_ptr) noexcept
 inline int
 PgNumericDscale(const void *datum_ptr) noexcept
 {
-	if (PgNumericHeaderIsShort(datum_ptr))
-	{
-		const auto *num =
-			reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-		return (num->n_header & 0x1F80) >> 7;
-	}
-
-	const auto *num =
-		reinterpret_cast<const PgNumericLong *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return (num->n_sign_dscale & 0x3FFF);
+	const uint16 hdr = PgNumericHeaderWord(datum_ptr);
+	if ((hdr & 0x8000) != 0)
+		return (hdr & 0x1F80) >> 7;
+	return (hdr & 0x3FFF);
 }
 
 inline int
 PgNumericWeight(const void *datum_ptr) noexcept
 {
-	if (PgNumericHeaderIsShort(datum_ptr))
+	const char *data = VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr));
+	const uint16 hdr = PgNumericLoadU16Unaligned(data);
+	if ((hdr & 0x8000) != 0)
 	{
-		const auto *num =
-			reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-		int weight = num->n_header & 0x003F;
-		if ((num->n_header & 0x0040) != 0)
+		int weight = hdr & 0x003F;
+		if ((hdr & 0x0040) != 0)
 			weight |= ~0x003F;
 		return weight;
 	}
-
-	const auto *num =
-		reinterpret_cast<const PgNumericLong *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return num->n_weight;
+	return static_cast<int>(PgNumericLoadI16Unaligned(data + sizeof(uint16)));
 }
 
 inline bool
 PgNumericNegative(const void *datum_ptr) noexcept
 {
-	if (PgNumericHeaderIsShort(datum_ptr))
-	{
-		const auto *num =
-			reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-		return (num->n_header & 0x2000) != 0;
-	}
-
-	const auto *num =
-		reinterpret_cast<const PgNumericLong *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return (num->n_sign_dscale & 0xC000) == 0x4000;
+	const uint16 hdr = PgNumericHeaderWord(datum_ptr);
+	if ((hdr & 0x8000) != 0)
+		return (hdr & 0x2000) != 0;
+	return (hdr & 0xC000) == 0x4000;
 }
 
 inline int
@@ -184,19 +173,17 @@ PgNumericHeaderSize(const void *datum_ptr) noexcept
 		   (PgNumericHeaderIsShort(datum_ptr) ? 0 : static_cast<int>(sizeof(int16)));
 }
 
-inline const int16 *
-PgNumericDigits(const void *datum_ptr) noexcept
+inline const char *
+PgNumericDigitsBytes(const void *datum_ptr) noexcept
 {
-	if (PgNumericHeaderIsShort(datum_ptr))
-	{
-		const auto *num =
-			reinterpret_cast<const PgNumericShort *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-		return num->n_data;
-	}
+	return VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)) +
+		   PgNumericHeaderSize(datum_ptr);
+}
 
-	const auto *num =
-		reinterpret_cast<const PgNumericLong *>(VARDATA_ANY(static_cast<const struct varlena *>(datum_ptr)));
-	return num->n_data;
+inline int16
+PgNumericDigitAt(const char *digits_bytes, int idx) noexcept
+{
+	return PgNumericLoadI16Unaligned(digits_bytes + static_cast<size_t>(idx) * sizeof(int16));
 }
 
 inline int
@@ -230,9 +217,9 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 		return true;
 	}
 
-	const int16 *digits = PgNumericDigits(datum_ptr);
+	const char *digits_bytes = PgNumericDigitsBytes(datum_ptr);
 	const int weight = PgNumericWeight(datum_ptr);
-	if (weight > 4 && digits[0] != 0)
+	if (weight > 4 && PgNumericDigitAt(digits_bytes, 0) != 0)
 		return false;
 
 	const bool is_neg = PgNumericNegative(datum_ptr);
@@ -250,7 +237,7 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 		uaccum *= static_cast<uint64_t>(kPgNumericNBase);
 		if (i >= 0 && i < ndigits)
 		{
-			const int16 d = digits[i];
+			const int16 d = PgNumericDigitAt(digits_bytes, i);
 			if (d < 0 || d >= kPgNumericNBase)
 				return false;
 			if (static_cast<uint64_t>(d) > max_mag - uaccum)
@@ -269,7 +256,8 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 	const int frac_index = weight + 1;
 	if (target_scale > 0)
 	{
-		const int16 frac_digit = (frac_index >= 0 && frac_index < ndigits) ? digits[frac_index] : 0;
+		const int16 frac_digit = (frac_index >= 0 && frac_index < ndigits)
+			? PgNumericDigitAt(digits_bytes, frac_index) : 0;
 		if (frac_digit < 0 || frac_digit >= kPgNumericNBase)
 			return false;
 		int divisor = 1;
@@ -285,7 +273,7 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 
 	for (int i = std::max(frac_index + 1, 0); i < ndigits; ++i)
 	{
-		if (digits[i] != 0)
+		if (PgNumericDigitAt(digits_bytes, i) != 0)
 			return false;
 	}
 
@@ -329,9 +317,9 @@ TryFastNumericToScaledWideInt(Datum value,
 		return true;
 	}
 
-	const int16 *digits = PgNumericDigits(datum_ptr);
+	const char *digits_bytes = PgNumericDigitsBytes(datum_ptr);
 	const int weight = PgNumericWeight(datum_ptr);
-	if (weight > 9 && digits[0] != 0)
+	if (weight > 9 && PgNumericDigitAt(digits_bytes, 0) != 0)
 		return false;
 
 	const bool is_neg = PgNumericNegative(datum_ptr);
@@ -350,7 +338,7 @@ TryFastNumericToScaledWideInt(Datum value,
 		uaccum *= static_cast<unsigned __int128>(kPgNumericNBase);
 		if (i >= 0 && i < ndigits)
 		{
-			const int16 d = digits[i];
+			const int16 d = PgNumericDigitAt(digits_bytes, i);
 			if (d < 0 || d >= kPgNumericNBase)
 				return false;
 			if (static_cast<unsigned __int128>(d) > max_mag - uaccum)
@@ -372,7 +360,8 @@ TryFastNumericToScaledWideInt(Datum value,
 	{
 		const int group_exp = -1 - i;
 		const int digit_index = weight - group_exp;
-		const int16 digit = (digit_index >= 0 && digit_index < ndigits) ? digits[digit_index] : 0;
+		const int16 digit = (digit_index >= 0 && digit_index < ndigits)
+			? PgNumericDigitAt(digits_bytes, digit_index) : 0;
 		if (digit < 0 || digit >= kPgNumericNBase)
 			return false;
 		const int take = std::min(remaining_scale, kPgNumericDecDigits);
@@ -393,7 +382,7 @@ TryFastNumericToScaledWideInt(Datum value,
 
 	for (int i = std::max(weight + 1 + processed_groups, 0); i < ndigits; ++i)
 	{
-		if (digits[i] != 0)
+		if (PgNumericDigitAt(digits_bytes, i) != 0)
 			return false;
 	}
 
