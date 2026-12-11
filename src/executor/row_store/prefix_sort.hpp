@@ -980,6 +980,253 @@ private:
 };
 
 /* -------------------------------------------------------------------------
+ * PrefixLoserTree<MaxK>:
+ *   Cache-resident tournament loser tree for K-way merging (K <= MaxK).
+ *   Stores the 8-byte normalized prefix word inline per run so ~95%+ of
+ *   comparisons resolve in registers without touching TDC rows.
+ *   Deterministic tie-breaker: smaller run index wins.
+ * ------------------------------------------------------------------------- */
+template <uint32_t MaxK = 32>
+class PrefixLoserTree {
+	static_assert(MaxK >= 2 && (MaxK & (MaxK - 1)) == 0,
+	              "PrefixLoserTree MaxK must be a power of 2 >= 2");
+public:
+	void Init(uint32_t num_runs, bool is_fully_normalized_8b) noexcept
+	{
+		num_runs_ = num_runs;
+		is_fully_normalized_8b_ = is_fully_normalized_8b;
+		uint32_t p = 1;
+		while (p < num_runs && p < MaxK)
+			p <<= 1;
+		leaf_count_ = p;
+		for (uint32_t i = 0; i < leaf_count_; ++i)
+		{
+			prefix_[i] = 0;
+			exhausted_[i] = true;
+			tree_[i] = i;
+		}
+	}
+
+	inline void SetLeaf(uint32_t run, uint64_t prefix_w0, bool exhausted) noexcept
+	{
+		prefix_[run] = prefix_w0;
+		exhausted_[run] = exhausted;
+	}
+
+	template <typename ExactCmp>
+	void Build(ExactCmp &&exact_cmp)
+	{
+		if (num_runs_ == 0 || leaf_count_ == 1)
+		{
+			tree_[0] = 0;
+			return;
+		}
+		uint32_t win[MaxK];
+		const uint32_t half = leaf_count_ >> 1;
+		for (uint32_t j = 0; j < half; ++j)
+		{
+			const uint32_t a = j << 1;
+			const uint32_t b = a + 1;
+			const uint32_t node = half + j;
+			if (Wins(a, b, exact_cmp))
+			{
+				win[node] = a;
+				tree_[node] = b;
+			}
+			else
+			{
+				win[node] = b;
+				tree_[node] = a;
+			}
+		}
+		for (uint32_t node = half - 1; node >= 1; --node)
+		{
+			const uint32_t a = win[node << 1];
+			const uint32_t b = win[(node << 1) + 1];
+			if (Wins(a, b, exact_cmp))
+			{
+				win[node] = a;
+				tree_[node] = b;
+			}
+			else
+			{
+				win[node] = b;
+				tree_[node] = a;
+			}
+		}
+		tree_[0] = win[1];
+	}
+
+	inline bool IsExhausted() const noexcept
+	{
+		return num_runs_ == 0 || exhausted_[tree_[0]];
+	}
+
+	inline uint32_t Winner() const noexcept
+	{
+		return tree_[0];
+	}
+
+	template <typename ExactCmp>
+	inline void Replay(uint32_t run, ExactCmp &&exact_cmp)
+	{
+		if (leaf_count_ <= 1)
+		{
+			tree_[0] = 0;
+			return;
+		}
+		uint32_t winner = run;
+		for (uint32_t p = (leaf_count_ + run) >> 1; p >= 1; p >>= 1)
+		{
+			const uint32_t challenger = tree_[p];
+			if (!Wins(winner, challenger, exact_cmp))
+				std::swap(winner, tree_[p]);
+		}
+		tree_[0] = winner;
+	}
+
+private:
+	template <typename ExactCmp>
+	inline bool Wins(uint32_t a, uint32_t b, ExactCmp &exact_cmp) const
+	{
+		const bool ea = exhausted_[a];
+		const bool eb = exhausted_[b];
+		if (ea != eb)
+			return !ea;
+		if (ea)
+			return a < b;
+		if (prefix_[a] != prefix_[b])
+			return prefix_[a] < prefix_[b];
+		if (!is_fully_normalized_8b_)
+		{
+			const int c = exact_cmp(a, b);
+			if (c != 0)
+				return c < 0;
+		}
+		return a < b;
+	}
+
+	uint32_t num_runs_ = 0;
+	uint32_t leaf_count_ = 1;
+	bool     is_fully_normalized_8b_ = false;
+	uint32_t tree_[MaxK]{};
+	uint64_t prefix_[MaxK]{};
+	bool     exhausted_[MaxK]{};
+};
+
+/*
+ * Exact deterministic K-way Binary Search Rank Split (for parallel Merge Path).
+ *
+ * Given K sorted runs of lengths `lengths[0..K)` (sum = N) and a target global
+ * rank `target_rank` in [0, N], computes exact cut positions `out_cuts[0..K)`
+ * such that:
+ *   1. sum(out_cuts[0..K)) == target_rank
+ *   2. Under the strict total order (cmp(ra, ia, rb, ib), ra < rb), every
+ *      element in run[r][0..out_cuts[r]) is strictly less than every element
+ *      in run[s][out_cuts[s]..lengths[s]).
+ */
+template <uint32_t MaxK = 32, typename RowCmp>
+inline void
+ComputeKWayRankSplit(uint32_t k,
+                     const uint64_t *lengths,
+                     uint64_t target_rank,
+                     uint64_t *out_cuts,
+                     RowCmp &&cmp)
+{
+	uint64_t total = 0;
+	for (uint32_t r = 0; r < k; ++r)
+		total += lengths[r];
+
+	if (target_rank == 0)
+	{
+		for (uint32_t r = 0; r < k; ++r)
+			out_cuts[r] = 0;
+		return;
+	}
+	if (target_rank >= total)
+	{
+		for (uint32_t r = 0; r < k; ++r)
+			out_cuts[r] = lengths[r];
+		return;
+	}
+
+	uint64_t lo[MaxK];
+	uint64_t hi[MaxK];
+	uint64_t cnt[MaxK];
+	for (uint32_t r = 0; r < k; ++r)
+	{
+		lo[r] = 0;
+		hi[r] = lengths[r];
+	}
+
+	for (;;)
+	{
+		uint32_t pivot_run = 0;
+		uint64_t max_span = 0;
+		for (uint32_t r = 0; r < k; ++r)
+		{
+			const uint64_t span = hi[r] - lo[r];
+			if (span > max_span)
+			{
+				max_span = span;
+				pivot_run = r;
+			}
+		}
+		if (max_span == 0)
+		{
+			for (uint32_t r = 0; r < k; ++r)
+				out_cuts[r] = lo[r];
+			return;
+		}
+
+		const uint64_t mid = lo[pivot_run] + (max_span >> 1);
+		uint64_t total_less = 0;
+
+		for (uint32_t r = 0; r < k; ++r)
+		{
+			if (r == pivot_run)
+			{
+				cnt[r] = mid;
+			}
+			else
+			{
+				uint64_t l = lo[r];
+				uint64_t h = hi[r];
+				while (l < h)
+				{
+					const uint64_t m = l + ((h - l) >> 1);
+					const int c = cmp(r, m, pivot_run, mid);
+					const bool less = (c != 0) ? (c < 0) : (r < pivot_run);
+					if (less)
+						l = m + 1;
+					else
+						h = m;
+				}
+				cnt[r] = l;
+			}
+			total_less += cnt[r];
+		}
+
+		if (total_less == target_rank)
+		{
+			for (uint32_t r = 0; r < k; ++r)
+				out_cuts[r] = cnt[r];
+			return;
+		}
+		else if (total_less < target_rank)
+		{
+			for (uint32_t r = 0; r < k; ++r)
+				lo[r] = (r == pivot_run) ? (mid + 1) : cnt[r];
+		}
+		else
+		{
+			for (uint32_t r = 0; r < k; ++r)
+				hi[r] = (r == pivot_run) ? mid : cnt[r];
+		}
+	}
+}
+
+/* -------------------------------------------------------------------------
  * PG-integrated exact row comparison & high-level sort helpers
  * (implemented in prefix_sort.cpp; linked into pg_yaap.dylib).
  * ------------------------------------------------------------------------- */

@@ -659,6 +659,141 @@ TestFuzzMultiColumn()
 	}
 }
 
+static void
+TestPrefixLoserTreeAndRankSplit()
+{
+	std::mt19937_64 rng(20261212);
+
+	const uint32_t ks[] = {1, 2, 3, 7, 16, 32};
+	for (uint32_t k : ks)
+	{
+		for (int mode = 0; mode < 2; ++mode)
+		{
+			const bool norm8 = (mode == 0);
+			std::vector<std::vector<std::pair<int64_t, int32_t>>> runs(k);
+			uint64_t lengths[32]{};
+			std::vector<std::pair<int64_t, int32_t>> expected;
+			for (uint32_t r = 0; r < k; ++r)
+			{
+				const size_t len = (r % 5 == 0 && k > 2) ? 0 : static_cast<size_t>(1 + (rng() % 80));
+				runs[r].resize(len);
+				for (size_t i = 0; i < len; ++i)
+				{
+					int64_t k1 = static_cast<int64_t>(rng() % 12) - 6;
+					int32_t k2 = norm8 ? 0 : static_cast<int32_t>(rng() % 10) - 5;
+					runs[r][i] = {k1, k2};
+				}
+				std::sort(runs[r].begin(), runs[r].end());
+				lengths[r] = len;
+				expected.insert(expected.end(), runs[r].begin(), runs[r].end());
+			}
+			std::sort(expected.begin(), expected.end());
+
+			/* 1. Verify PrefixLoserTree K-way merge */
+			PrefixLoserTree<32> tree;
+			tree.Init(k, norm8);
+			std::vector<size_t> pos(k, 0);
+			auto encode_w0 = [](int64_t v) -> uint64_t {
+				return static_cast<uint64_t>(v) ^ (UINT64_C(1) << 63);
+			};
+			for (uint32_t r = 0; r < k; ++r)
+			{
+				if (runs[r].empty())
+					tree.SetLeaf(r, 0, true);
+				else
+					tree.SetLeaf(r, encode_w0(runs[r][0].first), false);
+			}
+			auto exact_cmp = [&](uint32_t a, uint32_t b) -> int {
+				const auto &va = runs[a][pos[a]];
+				const auto &vb = runs[b][pos[b]];
+				if (va.first != vb.first)
+					return va.first < vb.first ? -1 : 1;
+				if (va.second != vb.second)
+					return va.second < vb.second ? -1 : 1;
+				return 0;
+			};
+			tree.Build(exact_cmp);
+
+			std::vector<std::pair<int64_t, int32_t>> merged;
+			merged.reserve(expected.size());
+			while (!tree.IsExhausted())
+			{
+				const uint32_t w = tree.Winner();
+				merged.push_back(runs[w][pos[w]]);
+				++pos[w];
+				if (pos[w] < runs[w].size())
+					tree.SetLeaf(w, encode_w0(runs[w][pos[w]].first), false);
+				else
+					tree.SetLeaf(w, 0, true);
+				tree.Replay(w, exact_cmp);
+			}
+			assert(merged == expected);
+
+			/* 2. Verify ComputeKWayRankSplit across P = 4 parallel partitions */
+			const uint64_t total = expected.size();
+			const uint32_t parts = 4;
+			uint64_t prev_cuts[32]{};
+			std::vector<std::pair<int64_t, int32_t>> parallel_merged;
+			parallel_merged.reserve(total);
+
+			auto row_cmp = [&](uint32_t ra, uint64_t ia, uint32_t rb, uint64_t ib) -> int {
+				const auto &va = runs[ra][ia];
+				const auto &vb = runs[rb][ib];
+				if (va.first != vb.first)
+					return va.first < vb.first ? -1 : 1;
+				if (va.second != vb.second)
+					return va.second < vb.second ? -1 : 1;
+				return 0;
+			};
+
+			for (uint32_t p = 1; p <= parts; ++p)
+			{
+				const uint64_t target = (total * p) / parts;
+				uint64_t cuts[32]{};
+				ComputeKWayRankSplit<32>(k, lengths, target, cuts, row_cmp);
+
+				uint64_t sum = 0;
+				for (uint32_t r = 0; r < k; ++r)
+				{
+					assert(cuts[r] >= prev_cuts[r]);
+					assert(cuts[r] <= lengths[r]);
+					sum += cuts[r];
+				}
+				assert(sum == target);
+
+				std::vector<size_t> sp(k);
+				PrefixLoserTree<32> ptree;
+				ptree.Init(k, norm8);
+				for (uint32_t r = 0; r < k; ++r)
+				{
+					sp[r] = prev_cuts[r];
+					if (sp[r] < cuts[r])
+						ptree.SetLeaf(r, encode_w0(runs[r][sp[r]].first), false);
+					else
+						ptree.SetLeaf(r, 0, true);
+				}
+				auto slice_cmp = [&](uint32_t a, uint32_t b) -> int {
+					return row_cmp(a, sp[a], b, sp[b]);
+				};
+				ptree.Build(slice_cmp);
+				while (!ptree.IsExhausted())
+				{
+					const uint32_t w = ptree.Winner();
+					parallel_merged.push_back(runs[w][sp[w]]);
+					++sp[w];
+					if (sp[w] < cuts[w])
+						ptree.SetLeaf(w, encode_w0(runs[w][sp[w]].first), false);
+					else
+						ptree.SetLeaf(w, 0, true);
+					ptree.Replay(w, slice_cmp);
+				}
+				std::memcpy(prev_cuts, cuts, sizeof(prev_cuts));
+			}
+			assert(parallel_merged == expected);
+		}
+	}
+}
+
 }  // namespace
 
 extern "C" {
@@ -690,6 +825,7 @@ main()
 	TestStringsBpcharAndByteaNul();
 	TestRadixPresortedReverseAndDuplicates();
 	TestFuzzMultiColumn();
+	TestPrefixLoserTreeAndRankSplit();
 	std::puts("prefix_sort_unit: ALL PASSED");
 	return 0;
 }
