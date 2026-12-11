@@ -1626,9 +1626,6 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count);
 	AggregateHashTable *group_aht = ResolveAht(ctx.dsa, group_part.aht_dp);
 	const uint32_t mask = group_aht->capacity_mask;
-	const uint32_t max_groups = group_aht->capacity >> 3;
-	const uint16_t *const fps = AggregateHashTableFingerprints(group_aht);
-	const uint32_t *const idxs = AggregateHashTableRowIndices(group_aht);
 	const uint32_t agg_off = global.layout->aggregates()[distinct_agg_idx].offset;
 
 	constexpr uint32_t kPrefetchBatch = 64;
@@ -1649,35 +1646,20 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 		{
 			const uint8_t *src_row = src_rows[k];
 			const uint64_t gh = group_hashes[k];
-			const uint16_t tag = AggregateHashTableSalt(gh);
-			uint32_t pos = static_cast<uint32_t>(gh) & mask;
-			uint32_t jump = 0;
-			bool done = false;
-			for (uint32_t g = 0; g < max_groups; ++g)
-			{
-				uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
-				while (m != 0)
-				{
-					const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
-					const uint32_t existing_idx = idxs[slot];
+			const bool done = AggregateHashTableProbeOrClaimSlot(
+				group_aht,
+				gh,
+				[&](uint32_t existing_idx) -> bool {
 					uint8_t *existing_ptr = TupleDataCollectionGetRow(group_tdc, existing_idx);
-					if (MatchGroupRow(global.layout, src_tdc, src_row, group_tdc, existing_ptr))
-					{
-						int64_t cur = 0;
-						std::memcpy(&cur, existing_ptr + agg_off, sizeof(cur));
-						cur += 1;
-						std::memcpy(existing_ptr + agg_off, &cur, sizeof(cur));
-						done = true;
-						break;
-					}
-					m &= m - 1u;
-				}
-				if (done)
-					break;
-				const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
-				if (em != 0)
-				{
-					const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+					if (!MatchGroupRow(global.layout, src_tdc, src_row, group_tdc, existing_ptr))
+						return false;
+					int64_t cur = 0;
+					std::memcpy(&cur, existing_ptr + agg_off, sizeof(cur));
+					cur += 1;
+					std::memcpy(existing_ptr + agg_off, &cur, sizeof(cur));
+					return true;
+				},
+				[&](uint32_t slot, uint16_t tag) {
 					uint8_t *new_row = nullptr;
 					const uint32_t new_idx = TupleDataCollectionAppendRow(group_tdc, &new_row);
 					if (new_idx == TDC_INVALID_ROW_INDEX)
@@ -1686,12 +1668,7 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 					int64_t one = 1;
 					std::memcpy(new_row + agg_off, &one, sizeof(one));
 					AggregateHashTableSetSlot(group_aht, slot, tag, new_idx);
-					done = true;
-					break;
-				}
-				jump += AHT_GROUP_WIDTH;
-				pos = (pos + jump) & mask;
-			}
+				});
 			if (!done)
 				elog(ERROR, "pg_yaap: global distinct group AHT full (capacity=%u)", group_aht->capacity);
 		}

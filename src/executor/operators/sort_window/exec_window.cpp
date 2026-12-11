@@ -1112,6 +1112,7 @@ struct WindowPrefixCount {
 	size_t run_start = 0;
 	PgVector<int64_t> prefix;
 
+	void Reset() noexcept { prefix.clear(); }
 	bool Ready() const noexcept { return !prefix.empty(); }
 
 	template <typename FilterFn>
@@ -1150,6 +1151,11 @@ struct WindowPrefixIntSum {
 	PgVector<NumericWideInt> prefix_sum;
 	PgVector<int64_t> prefix_cnt;
 
+	void Reset() noexcept
+	{
+		prefix_sum.clear();
+		prefix_cnt.clear();
+	}
 	bool Ready() const noexcept { return !prefix_cnt.empty(); }
 
 	template <typename FilterFn>
@@ -1200,6 +1206,7 @@ struct WindowDecimalSumSegTree {
 	size_t n = 0;
 	PgVector<DecimalFrameSum> tree;
 
+	void Reset() noexcept { n = 0; }
 	bool Ready() const noexcept { return n > 0; }
 
 	template <typename FilterFn>
@@ -1266,6 +1273,7 @@ struct WindowFloatSegTree {
 	bool is_avg = false;
 	PgVector<WindowFloatNode> tree;
 
+	void Reset() noexcept { n = 0; }
 	bool Ready() const noexcept { return n > 0; }
 
 	WindowFloatNode Combine(const WindowFloatNode &a, const WindowFloatNode &b) const noexcept
@@ -1386,6 +1394,7 @@ struct WindowMinMaxSegTree {
 	size_t n = 0;
 	PgVector<size_t> tree;
 
+	void Reset() noexcept { n = 0; }
 	bool Ready() const noexcept { return n > 0; }
 
 	template <typename FilterFn, typename BetterFn>
@@ -1459,6 +1468,13 @@ struct WindowMonotonicDeque {
 	size_t last_f_hi = 0;
 	PgVector<size_t> dq;
 
+	void Reset() noexcept
+	{
+		enabled = false;
+		head = 0;
+		dq.clear();
+	}
+
 	void Init(size_t run_start) noexcept
 	{
 		enabled = true;
@@ -1520,6 +1536,27 @@ struct WindowMonotonicDeque {
 	}
 };
 
+/* Reusable per-partition scratch container so multi-group PARTITION BY runs
+ * retain PgVector capacities across peer runs without per-run palloc/pfree. */
+struct WindowAccelScratch {
+	WindowPrefixCount       prefix_cnt;
+	WindowPrefixIntSum      prefix_int;
+	WindowDecimalSumSegTree dec_seg;
+	WindowFloatSegTree      flt_seg;
+	WindowMinMaxSegTree     minmax_seg;
+	WindowMonotonicDeque    minmax_deque;
+
+	void ResetForFuncRun() noexcept
+	{
+		prefix_cnt.Reset();
+		prefix_int.Reset();
+		dec_seg.Reset();
+		flt_seg.Reset();
+		minmax_seg.Reset();
+		minmax_deque.Reset();
+	}
+};
+
 static void
 EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         const SortKeyDesc *order_keys,
@@ -1529,6 +1566,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         size_t run_start,
                         size_t run_end,
                         const WindowRunPeerInfo *peer_info,
+                        WindowAccelScratch &accel,
                         WindowFuncOutputCol &out)
 {
 	const size_t run_len = run_end - run_start;
@@ -1746,13 +1784,14 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		return (wf.kind == WindowFuncKind::MIN) ? (cmp <= 0) : (cmp >= 0);
 	};
 
-	/* Lazily built after Fast Path 1 & 2 return so prefix/full-partition frames allocate nothing. */
-	WindowPrefixCount       prefix_cnt_accel;
-	WindowPrefixIntSum      prefix_int_accel;
-	WindowDecimalSumSegTree dec_seg_accel;
-	WindowFloatSegTree      flt_seg_accel;
-	WindowMinMaxSegTree     minmax_seg_accel;
-	WindowMonotonicDeque    minmax_deque_accel;
+	/* Lazily built after Fast Path 1 & 2 return; reuse caller-owned PgVector buffers across runs. */
+	accel.ResetForFuncRun();
+	auto &prefix_cnt_accel   = accel.prefix_cnt;
+	auto &prefix_int_accel   = accel.prefix_int;
+	auto &dec_seg_accel      = accel.dec_seg;
+	auto &flt_seg_accel      = accel.flt_seg;
+	auto &minmax_seg_accel   = accel.minmax_seg;
+	auto &minmax_deque_accel = accel.minmax_deque;
 
 	auto eval_range = [&](size_t f_lo, size_t f_hi, size_t dst_idx) {
 		if (wf.kind == WindowFuncKind::NTH_VALUE)
@@ -3771,6 +3810,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				}
 			}
 			WindowRunPeerInfo peer_info;
+			WindowAccelScratch accel_scratch;
 			size_t run_start = 0;
 			while (run_start < nrows)
 			{
@@ -3790,7 +3830,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				{
 					EvaluateWindowFuncOnRun(layout, global.order_keys, global.n_order_keys,
 						global.window_funcs[w], local.rows, run_start, run_end,
-						need_peer_info ? &peer_info : nullptr, local.func_outputs[w]);
+						need_peer_info ? &peer_info : nullptr, accel_scratch, local.func_outputs[w]);
 				}
 				run_start = run_end;
 			}

@@ -233,6 +233,12 @@ AggregateHashTableNeedsResizeForCount(uint32_t capacity, uint64_t row_count)
 	return row_count * 5u >= static_cast<uint64_t>(capacity) * 4u;
 }
 
+/*
+ * Software prefetch for 16-byte Swiss16 fingerprint groups.
+ * Intentionally skipped on AArch64: microbenchmarks on Apple Silicon (M-series)
+ * show its wide out-of-order window and hardware prefetcher absorb the 8-lane
+ * probe latency, making explicit `prfm` instruction issue net-negative.
+ */
 inline void
 AggregateHashTablePrefetchGroup(const AggregateHashTable *aht, uint32_t slot)
 {
@@ -279,6 +285,50 @@ AhtSwiss16FirstLane(uint64_t mask)
 #else
 	return static_cast<uint32_t>(__builtin_ctzll(mask));
 #endif
+}
+
+/*
+ * Probe Swiss16 groups for `hash` using caller-supplied `match_existing(row_idx)`
+ * predicate, or claim the first empty slot via `claim_empty(slot, tag)` when
+ * absent. Encapsulates triangular group probing so callers never duplicate
+ * Swiss16 layout arithmetic.
+ */
+template <typename MatchFn, typename ClaimEmptyFn>
+inline bool
+AggregateHashTableProbeOrClaimSlot(AggregateHashTable *aht,
+                                   uint64_t hash,
+                                   MatchFn &&match_existing,
+                                   ClaimEmptyFn &&claim_empty)
+{
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	const uint16_t tag = AggregateHashTableSalt(hash);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
+
+	for (uint32_t g = 0; g < max_groups; ++g)
+	{
+		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+		while (m != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+			if (match_existing(idxs[slot]))
+				return true;
+			m &= m - 1u;
+		}
+		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+		if (em != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+			claim_empty(slot, tag);
+			return true;
+		}
+		jump += AHT_GROUP_WIDTH;
+		pos = (pos + jump) & mask;
+	}
+	return false;
 }
 
 /*

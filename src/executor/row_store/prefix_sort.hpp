@@ -25,6 +25,7 @@
 #include "functions/kernels/kernel_common.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
+#include "types/logical_type.hpp"
 #include "types/temporal_compare.hpp"
 
 namespace pg_yaap {
@@ -511,6 +512,82 @@ struct PrefixSortPlan {
 			EncodeChunkColumnValue(kp.kind, kp.col_flags, chunk, slot, row_idx, avail, kp.asc, dst);
 		}
 
+		return prefix_detail::LoadBE64(buf);
+	}
+
+	/*
+	 * Single-key 8-byte scalar prefix encoder shared by scan-side Top-N dynamic
+	 * cutoff pushdown (`ExecSeqScan`). Bit-identical to
+	 * `PrefixSortPlan::Build(..., 1).EncodeTdcRow<1>` for a single scalar key.
+	 */
+	static inline uint64_t EncodeSingleScalarPrefix8(yaap::core::PhysicalType storage_phys,
+	                                                 bool asc,
+	                                                 bool nulls_first,
+	                                                 bool has_null,
+	                                                 bool is_null,
+	                                                 uint64_t raw_bits) noexcept
+	{
+		alignas(8) uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+		uint8_t *dst = buf;
+		if (has_null)
+		{
+			*dst++ = is_null
+				? (nulls_first ? 0x00u : 0x01u)
+				: (nulls_first ? 0x01u : 0x00u);
+		}
+		if (is_null)
+			return prefix_detail::LoadBE64(buf);
+
+		uint8_t tmp[8];
+		uint8_t need = 0;
+		using yaap::core::PhysicalType;
+		switch (storage_phys)
+		{
+			case PhysicalType::INT8:
+				tmp[0] = static_cast<uint8_t>(raw_bits);
+				need = 1;
+				break;
+			case PhysicalType::INT16:
+				prefix_detail::StoreBE16(tmp, static_cast<uint16_t>(raw_bits) ^ 0x8000U);
+				need = 2;
+				break;
+			case PhysicalType::INT32:
+				prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits) ^ 0x80000000U);
+				need = 4;
+				break;
+			case PhysicalType::UINT32:
+				prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits));
+				need = 4;
+				break;
+			case PhysicalType::INT64:
+				prefix_detail::StoreBE64(tmp, raw_bits ^ (UINT64_C(1) << 63));
+				need = 8;
+				break;
+			case PhysicalType::FLOAT32:
+			{
+				const uint32_t u32 = static_cast<uint32_t>(raw_bits);
+				float fv = 0.0f;
+				std::memcpy(&fv, &u32, sizeof(fv));
+				prefix_detail::StoreBE32(tmp, prefix_detail::EncodeFloat32Key(fv));
+				need = 4;
+				break;
+			}
+			case PhysicalType::FLOAT64:
+			{
+				double dv = 0.0;
+				std::memcpy(&dv, &raw_bits, sizeof(dv));
+				prefix_detail::StoreBE64(tmp, prefix_detail::EncodeFloat64Key(dv));
+				need = 8;
+				break;
+			}
+			default:
+				return 0;
+		}
+		const uint8_t avail = static_cast<uint8_t>(
+			std::min<uint8_t>(need, static_cast<uint8_t>(8 - (dst - buf))));
+		std::memcpy(dst, tmp, avail);
+		if (!asc)
+			prefix_detail::InvertBytes(dst, avail);
 		return prefix_detail::LoadBE64(buf);
 	}
 
@@ -1126,9 +1203,12 @@ private:
 	}
 
 	/* In-place 8-bit American Flag permutation on byte (word_idx, shift).
-	 * Returns true if all n elements share the same byte value (no permutation needed),
-	 * otherwise populates ends[0..256) with cumulative bucket end offsets and returns false. */
+	 * Marked noinline so `size_t next[256]` (2 KiB) is popped before recursive
+	 * MSD radix calls, bounding per-level stack usage strictly to `ends[256]`. */
 	template <size_t NWords>
+#if defined(__GNUC__) || defined(__clang__)
+	__attribute__((noinline))
+#endif
 	static bool RadixPermuteByte(PrefixSortEntry<NWords> *a,
 	                             size_t n,
 	                             size_t word_idx,

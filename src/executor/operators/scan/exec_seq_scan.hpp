@@ -84,6 +84,9 @@ public:
 
 	struct ActiveTopNFilter {
 		const pg_atomic_uint64  *global_worst_w0 = nullptr;
+		uint32_t                 eval_rows = 0;
+		uint32_t                 pass_rows = 0;
+		uint32_t                 skip_rows = 0;
 		uint16_t                 attno = 0;
 		int32_t                  attcacheoff = -1;
 		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
@@ -91,6 +94,7 @@ public:
 		bool                     nulls_first = false;
 		bool                     has_null = true;
 		bool                     active = false;
+		bool                     sleeping = false;
 	};
 	ActiveTopNFilter active_topn_filter{};
 

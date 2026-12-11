@@ -29,7 +29,6 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "operators/scan/exec_seq_scan_page_prepare.hpp"
-#include "operators/sort_window/exec_top_n.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "operators/scan/exec_seq_scan_read_stream.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
@@ -1059,68 +1058,8 @@ EncodeTopNPrefixRaw(const SeqScanLocalState::ActiveTopNFilter &tf,
                     bool is_null,
                     uint64_t raw_bits) noexcept
 {
-	alignas(8) uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-	uint8_t *dst = buf;
-	if (tf.has_null)
-	{
-		*dst++ = is_null
-			? (tf.nulls_first ? 0x00u : 0x01u)
-			: (tf.nulls_first ? 0x01u : 0x00u);
-	}
-	if (is_null)
-		return prefix_detail::LoadBE64(buf);
-
-	uint8_t tmp[8];
-	uint8_t need = 0;
-	using yaap::core::PhysicalType;
-	switch (tf.storage_phys)
-	{
-		case PhysicalType::INT8:
-			tmp[0] = static_cast<uint8_t>(raw_bits);
-			need = 1;
-			break;
-		case PhysicalType::INT16:
-			prefix_detail::StoreBE16(tmp, static_cast<uint16_t>(raw_bits) ^ 0x8000U);
-			need = 2;
-			break;
-		case PhysicalType::INT32:
-			prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits) ^ 0x80000000U);
-			need = 4;
-			break;
-		case PhysicalType::UINT32:
-			prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits));
-			need = 4;
-			break;
-		case PhysicalType::INT64:
-			prefix_detail::StoreBE64(tmp, raw_bits ^ (UINT64_C(1) << 63));
-			need = 8;
-			break;
-		case PhysicalType::FLOAT32:
-		{
-			const uint32_t u32 = static_cast<uint32_t>(raw_bits);
-			float fv = 0.0f;
-			std::memcpy(&fv, &u32, sizeof(fv));
-			prefix_detail::StoreBE32(tmp, prefix_detail::EncodeFloat32Key(fv));
-			need = 4;
-			break;
-		}
-		case PhysicalType::FLOAT64:
-		{
-			double dv = 0.0;
-			std::memcpy(&dv, &raw_bits, sizeof(dv));
-			prefix_detail::StoreBE64(tmp, prefix_detail::EncodeFloat64Key(dv));
-			need = 8;
-			break;
-		}
-		default:
-			return 0;
-	}
-	const uint8_t avail = static_cast<uint8_t>(
-		std::min<uint8_t>(need, static_cast<uint8_t>(8 - (dst - buf))));
-	std::memcpy(dst, tmp, avail);
-	if (!tf.asc)
-		prefix_detail::InvertBytes(dst, avail);
-	return prefix_detail::LoadBE64(buf);
+	return PrefixSortPlan::EncodeSingleScalarPrefix8(
+		tf.storage_phys, tf.asc, tf.nulls_first, tf.has_null, is_null, raw_bits);
 }
 
 __attribute__((noinline)) static uint64_t
@@ -1239,6 +1178,19 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 		tf.global_worst_w0 = &sp->global_worst_w0;
 	}
 
+	constexpr uint32_t kTopNFilterSampleWindow = 4096u;
+	constexpr uint32_t kTopNFilterSleepRows    = 65536u;
+	if (tf.sleeping)
+	{
+		tf.skip_rows += n;
+		if (tf.skip_rows < kTopNFilterSleepRows)
+			return n;
+		tf.sleeping = false;
+		tf.skip_rows = 0;
+		tf.eval_rows = 0;
+		tf.pass_rows = 0;
+	}
+
 	const uint64_t bound_w0 = pg_atomic_read_u64(
 		const_cast<pg_atomic_uint64 *>(tf.global_worst_w0));
 	if (bound_w0 == UINT64_MAX)
@@ -1261,18 +1213,34 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 		return out;
 	};
 
+	uint16_t kept = n;
 	using yaap::core::PhysicalType;
 	switch (tf.storage_phys)
 	{
-		case PhysicalType::INT8:    return run_typed(uint8_t{});
-		case PhysicalType::INT16:   return run_typed(uint16_t{});
-		case PhysicalType::INT32:   return run_typed(uint32_t{});
-		case PhysicalType::UINT32:  return run_typed(uint32_t{});
-		case PhysicalType::INT64:   return run_typed(uint64_t{});
-		case PhysicalType::FLOAT32: return run_typed(float{});
-		case PhysicalType::FLOAT64: return run_typed(double{});
+		case PhysicalType::INT8:    kept = run_typed(uint8_t{});  break;
+		case PhysicalType::INT16:   kept = run_typed(uint16_t{}); break;
+		case PhysicalType::INT32:   kept = run_typed(uint32_t{}); break;
+		case PhysicalType::UINT32:  kept = run_typed(uint32_t{}); break;
+		case PhysicalType::INT64:   kept = run_typed(uint64_t{}); break;
+		case PhysicalType::FLOAT32: kept = run_typed(float{});    break;
+		case PhysicalType::FLOAT64: kept = run_typed(double{});   break;
 		default: return n;
 	}
+
+	tf.eval_rows += n;
+	tf.pass_rows += kept;
+	if (tf.eval_rows >= kTopNFilterSampleWindow)
+	{
+		if (static_cast<uint64_t>(tf.pass_rows) * 100ull >
+		    static_cast<uint64_t>(tf.eval_rows) * 90ull)
+		{
+			tf.sleeping = true;
+			tf.skip_rows = 0;
+		}
+		tf.eval_rows = 0;
+		tf.pass_rows = 0;
+	}
+	return kept;
 }
 
 } // namespace
