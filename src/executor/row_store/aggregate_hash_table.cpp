@@ -1,7 +1,8 @@
 /*
  * row_store/aggregate_hash_table.cpp
  *
- * Open-addressing hash table over flat or segmented TupleDataCollection stores.
+ * Swiss16 open-addressing hash table over flat or segmented
+ * TupleDataCollection stores with 8-wide SIMD (NEON/SSE2) group probing.
  */
 
 #include "row_store/aggregate_hash_table.hpp"
@@ -23,10 +24,10 @@ namespace {
 
 static void
 CopyGroupColumns(const TupleDataLayout *layout,
-			 const TupleDataCollection *src_tdc,
-			 const uint8_t *src_row,
-			 TupleDataCollection *dst_tdc,
-			 uint8_t *dst_row)
+                 const TupleDataCollection *src_tdc,
+                 const uint8_t *src_row,
+                 TupleDataCollection *dst_tdc,
+                 uint8_t *dst_row)
 {
 	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
 	{
@@ -58,142 +59,6 @@ CopyGroupColumns(const TupleDataLayout *layout,
 			layout->validity_width);
 }
 
-static inline uint16_t
-HashSalt(uint64_t hash)
-{
-	return static_cast<uint16_t>(hash >> 48);
-}
-
-static inline uint32_t
-ProbeStep(uint64_t hash)
-{
-	return static_cast<uint32_t>((hash >> 59) | UINT64CONST(1));
-}
-
-static inline uint64_t
-PackEntry(uint16_t salt, uint32_t row_index)
-{
-	Assert(row_index != AHT_INVALID_ROW_INDEX);
-	return (static_cast<uint64_t>(salt) << 48) |
-		(static_cast<uint64_t>(row_index) & AHT_ROW_INDEX_MASK);
-}
-
-static inline bool
-EntryIsEmpty(const AggHtEntry &entry)
-{
-	return entry.value == AHT_EMPTY_ENTRY_VALUE;
-}
-
-static inline uint16_t
-EntrySalt(const AggHtEntry &entry)
-{
-	return static_cast<uint16_t>(entry.value >> 48);
-}
-
-static inline uint32_t
-EntryRowIndex(const AggHtEntry &entry)
-{
-	return static_cast<uint32_t>(entry.value & AHT_ROW_INDEX_MASK);
-}
-
-struct ProbeMeta
-{
-	uint16_t salt;
-	uint32_t slot;
-	uint32_t step;
-};
-
-struct ProbeVector
-{
-	static constexpr uint16_t kWidth = 8;
-	uint16_t lane_input[kWidth];
-	uint64_t entry_value[kWidth];
-	uint16_t count;
-	uint16_t empty_mask;
-	uint16_t salt_match_mask;
-};
-
-static inline ProbeMeta
-BuildProbeMeta(const AggregateHashTable *aht, uint64_t hash)
-{
-	ProbeMeta meta;
-	meta.salt = HashSalt(hash);
-	meta.slot = static_cast<uint32_t>(hash) & aht->capacity_mask;
-	meta.step = ProbeStep(hash);
-	return meta;
-}
-
-static inline void
-PrefetchEntry(const AggregateHashTable *aht, uint32_t slot)
-{
-#if defined(__GNUC__) || defined(__clang__)
-	__builtin_prefetch(&aht->entries[slot], 0, 1);
-#else
-	(void) aht;
-	(void) slot;
-#endif
-}
-
-static inline bool
-EntryValueIsEmpty(uint64_t value)
-{
-	return value == AHT_EMPTY_ENTRY_VALUE;
-}
-
-static inline uint16_t
-EntryValueSalt(uint64_t value)
-{
-	return static_cast<uint16_t>(value >> 48);
-}
-
-static inline uint32_t
-EntryValueRowIndex(uint64_t value)
-{
-	return static_cast<uint32_t>(value & AHT_ROW_INDEX_MASK);
-}
-
-static inline void
-ProbeVectorInit(ProbeVector &vec)
-{
-	vec.count = 0;
-	vec.empty_mask = 0;
-	vec.salt_match_mask = 0;
-}
-
-static inline void
-ProbeVectorAppend(ProbeVector &vec,
-                  uint16_t input_idx,
-                  uint64_t entry_value,
-                  uint16_t wanted_salt)
-{
-	Assert(vec.count < ProbeVector::kWidth);
-	const uint16_t lane = vec.count++;
-	vec.lane_input[lane] = input_idx;
-	vec.entry_value[lane] = entry_value;
-	if (EntryValueIsEmpty(entry_value))
-		vec.empty_mask |= static_cast<uint16_t>(1u << lane);
-	else if (EntryValueSalt(entry_value) == wanted_salt)
-		vec.salt_match_mask |= static_cast<uint16_t>(1u << lane);
-}
-
-static bool FindOrInsertLocked(AggregateHashTable *aht,
-                               TupleDataCollection *tdc,
-                               const TupleDataLayout *layout,
-                               uint32_t group_row_idx,
-                               const uint8_t *group_row_ptr,
-                               const ProbeMeta &meta,
-                               uint32_t *out_existing_row_idx);
-
-static bool FindOrInsertFromSlotLocked(AggregateHashTable *aht,
-                                       TupleDataCollection *tdc,
-                                       const TupleDataLayout *layout,
-                                       uint32_t group_row_idx,
-                                       const uint8_t *group_row_ptr,
-                                       const ProbeMeta &meta,
-                                       uint32_t slot,
-                                       uint32_t already_tried,
-                                       uint32_t *out_existing_row_idx);
-
 static bool
 FindOrInsertLocked(AggregateHashTable *aht,
                    TupleDataCollection *tdc,
@@ -203,72 +68,39 @@ FindOrInsertLocked(AggregateHashTable *aht,
                    uint64_t hash,
                    uint32_t *out_existing_row_idx)
 {
-	const ProbeMeta meta = BuildProbeMeta(aht, hash);
-	PrefetchEntry(aht, meta.slot);
-	return FindOrInsertLocked(aht,
-		tdc,
-		layout,
-		group_row_idx,
-		group_row_ptr,
-		meta,
-		out_existing_row_idx);
-}
-
-static bool
-FindOrInsertLocked(AggregateHashTable *aht,
-                   TupleDataCollection *tdc,
-                   const TupleDataLayout *layout,
-                   uint32_t group_row_idx,
-                   const uint8_t *group_row_ptr,
-                   const ProbeMeta &meta,
-                   uint32_t *out_existing_row_idx)
-{
-	return FindOrInsertFromSlotLocked(aht,
-		tdc,
-		layout,
-		group_row_idx,
-		group_row_ptr,
-		meta,
-		meta.slot,
-		0,
-		out_existing_row_idx);
-}
-
-static bool
-FindOrInsertFromSlotLocked(AggregateHashTable *aht,
-                           TupleDataCollection *tdc,
-                           const TupleDataLayout *layout,
-                           uint32_t group_row_idx,
-                           const uint8_t *group_row_ptr,
-                           const ProbeMeta &meta,
-                           uint32_t slot,
-                           uint32_t already_tried,
-                           uint32_t *out_existing_row_idx)
-{
-	const uint16_t our_salt = meta.salt;
+	const uint16_t tag = AggregateHashTableSalt(hash);
 	const uint32_t mask = aht->capacity_mask;
-	const uint32_t step = meta.step;
+	const uint32_t max_groups = aht->capacity >> 3;
+	uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
 
-	for (uint32_t tries = already_tried; tries < aht->capacity; ++tries)
+	for (uint32_t g = 0; g < max_groups; ++g)
 	{
-		AggHtEntry &e = aht->entries[slot];
-		if (EntryIsEmpty(e))
+		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+		while (m != 0)
 		{
-			e.value = PackEntry(our_salt, group_row_idx);
-			*out_existing_row_idx = group_row_idx;
-			return true;
-		}
-		if (EntrySalt(e) == our_salt)
-		{
-			const uint32_t existing_idx = EntryRowIndex(e);
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+			const uint32_t existing_idx = idxs[slot];
 			const uint8_t *existing_ptr = TupleDataCollectionGetRowConst(tdc, existing_idx);
-				if (MatchGroupRow(layout, tdc, group_row_ptr, tdc, existing_ptr))
+			if (MatchGroupRow(layout, tdc, group_row_ptr, tdc, existing_ptr))
 			{
 				*out_existing_row_idx = existing_idx;
 				return false;
 			}
+			m &= m - 1u;
 		}
-		slot = (slot + step) & mask;
+		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+		if (em != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+			AggregateHashTableSetSlot(aht, slot, tag, group_row_idx);
+			*out_existing_row_idx = group_row_idx;
+			return true;
+		}
+		jump += AHT_GROUP_WIDTH;
+		pos = (pos + jump) & mask;
 	}
 
 	ereport(ERROR,
@@ -276,6 +108,31 @@ FindOrInsertFromSlotLocked(AggregateHashTable *aht,
 	         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
 	                aht->capacity)));
 	pg_unreachable();
+}
+
+static inline bool
+InsertUniqueSlot(AggregateHashTable *aht, uint64_t hash, uint32_t row_idx)
+{
+	const uint16_t tag = AggregateHashTableSalt(hash);
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
+
+	for (uint32_t g = 0; g < max_groups; ++g)
+	{
+		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+		if (em != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+			AggregateHashTableSetSlot(aht, slot, tag, row_idx);
+			return true;
+		}
+		jump += AHT_GROUP_WIDTH;
+		pos = (pos + jump) & mask;
+	}
+	return false;
 }
 
 }  /* namespace */
@@ -286,7 +143,7 @@ AggregateHashTableChooseCapacity(uint32_t max_groups)
 	constexpr uint32_t kMinCapacity = 32;
 	constexpr uint32_t kMaxCapacity = 1u << 27;
 	uint64_t needed = static_cast<uint64_t>(max_groups < 1 ? 1u : max_groups);
-	needed = needed + (needed >> 1) + 1u;
+	needed = needed + (needed >> 2) + 1u;
 	if (needed < kMinCapacity)
 		needed = kMinCapacity;
 	if (needed > kMaxCapacity)
@@ -348,24 +205,25 @@ void
 AggregateHashTableInit(AggregateHashTable *aht, uint32_t capacity, dsa_pointer tdc_dp)
 {
 	Assert(aht != nullptr);
-	Assert(capacity > 0 && (capacity & (capacity - 1)) == 0);
+	Assert(capacity >= AHT_GROUP_WIDTH && (capacity & (capacity - 1)) == 0);
 
-	aht->capacity      = capacity;
-	aht->capacity_mask = capacity - 1u;
-	aht->tdc_dp        = tdc_dp;
-	aht->row_refs_dp   = InvalidDsaPointer;
+	aht->capacity         = capacity;
+	aht->capacity_mask    = capacity - 1u;
+	aht->tdc_dp           = tdc_dp;
+	aht->row_refs_dp      = InvalidDsaPointer;
 	aht->row_ref_capacity = 0;
 	SpinLockInit(&aht->mutex);
 	aht->_pad = 0;
 
-	/* dsa_allocate0 gives value=0, a valid packed [salt=0,row=0] entry. */
-	for (uint32_t i = 0; i < capacity; ++i)
-		aht->entries[i].value = AHT_EMPTY_ENTRY_VALUE;
+	/* Fill fingerprints[0 .. capacity + AHT_GROUP_WIDTH - 1] with AHT_EMPTY_FP (0xFFFF). */
+	std::memset(AggregateHashTableFingerprints(aht),
+	            0xFF,
+	            (static_cast<size_t>(capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
 }
 
 void
 AggregateHashTableEnableSegmentRefs(dsa_area *dsa, AggregateHashTable *aht,
-										uint32_t row_capacity)
+                                    uint32_t row_capacity)
 {
 	if (dsa == nullptr || aht == nullptr || row_capacity == 0)
 		ereport(ERROR, (errmsg("pg_yaap: invalid AHT segment reference parameters")));
@@ -377,11 +235,11 @@ AggregateHashTableEnableSegmentRefs(dsa_area *dsa, AggregateHashTable *aht,
 
 bool
 AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
-										uint32_t row_index,
-										dsa_pointer arena_dp,
-										dsa_pointer segment_desc_dp,
-										const buffer::YaapSegmentHandle &segment,
-										uint32_t segment_row_index)
+                                   uint32_t row_index,
+                                   dsa_pointer arena_dp,
+                                   dsa_pointer segment_desc_dp,
+                                   const buffer::YaapSegmentHandle &segment,
+                                   uint32_t segment_row_index)
 {
 	if (aht == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
 		return true;
@@ -416,10 +274,10 @@ AggregateHashTableRecordSegmentRow(dsa_area *dsa, AggregateHashTable *aht,
 
 static inline const uint8_t *
 ResolveSegmentedHitRowAndStore(dsa_area *dsa,
-							   const AggregateHashTable *aht,
-							   uint32_t row_index,
-							   dsa_pointer arena_dp,
-							   const TupleDataCollection **store_out)
+                               const AggregateHashTable *aht,
+                               uint32_t row_index,
+                               dsa_pointer arena_dp,
+                               const TupleDataCollection **store_out)
 {
 	if (aht == nullptr || !DsaPointerIsValid(aht->row_refs_dp))
 		return nullptr;
@@ -449,35 +307,57 @@ ResolveSegmentedHitRowAndStore(dsa_area *dsa,
 
 void
 AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
-									dsa_area *dsa,
-									dsa_pointer arena_dp,
-									buffer::YaapBufferSharedState *buffer_state,
-									buffer::YaapSegmentedTdc *segmented_tdc,
-									uint32_t *row_count,
-									const TupleDataLayout *layout,
-									const TupleDataCollection *src_tdc,
-									const uint8_t *src_row,
-									uint64_t hash)
+                                      dsa_area *dsa,
+                                      dsa_pointer arena_dp,
+                                      buffer::YaapBufferSharedState *buffer_state,
+                                      buffer::YaapSegmentedTdc *segmented_tdc,
+                                      uint32_t *row_count,
+                                      const TupleDataLayout *layout,
+                                      const TupleDataCollection *src_tdc,
+                                      const uint8_t *src_row,
+                                      uint64_t hash)
 {
 	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
 		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
 		src_tdc == nullptr || src_row == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: invalid segmented hash aggregate combine state")));
 
-	const uint16_t salt = HashSalt(hash);
-	const uint32_t step = ProbeStep(hash);
-	uint32_t slot = static_cast<uint32_t>(hash) & aht->capacity_mask;
-	uint8_t *canonical_row = nullptr;
+	const uint16_t tag = AggregateHashTableSalt(hash);
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
 
 	/* Partition owner serializes combine; appending may allocate or ERROR. */
-	for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+	for (uint32_t g = 0; g < max_groups; ++g)
 	{
-		AggHtEntry &entry = aht->entries[slot];
-		if (EntryIsEmpty(entry))
+		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+		while (m != 0)
 		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+			const uint32_t existing_index = idxs[slot];
+			const TupleDataCollection *store = nullptr;
+			const uint8_t *existing_row = ResolveSegmentedHitRowAndStore(
+				dsa, aht, existing_index, arena_dp, &store);
+			if (existing_row != nullptr && store != nullptr &&
+				MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
+			{
+				CombineAggregates(layout, const_cast<uint8_t *>(existing_row), src_row,
+					const_cast<TupleDataCollection *>(store), src_tdc, dsa);
+				return;
+			}
+			m &= m - 1u;
+		}
+		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+		if (em != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 			const uint32_t global_row_index = *row_count;
 			buffer::YaapSegmentedRowHandle handle;
 			TupleDataCollection *store = nullptr;
+			uint8_t *canonical_row = nullptr;
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
 				TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row),
 				&handle, &store, &canonical_row) || store == nullptr)
@@ -496,27 +376,13 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 			{
 				ereport(ERROR, (errmsg("pg_yaap: segmented hash aggregate row reference append failed")));
 			}
-			entry.value = PackEntry(salt, global_row_index);
+			AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
 			++*row_count;
 			CombineAggregates(layout, canonical_row, src_row, store, src_tdc, dsa);
 			return;
 		}
-
-		if (EntrySalt(entry) == salt)
-		{
-			const uint32_t existing_index = EntryRowIndex(entry);
-			const TupleDataCollection *store = nullptr;
-			const uint8_t *existing_row = ResolveSegmentedHitRowAndStore(
-				dsa, aht, existing_index, arena_dp, &store);
-			if (existing_row != nullptr && store != nullptr &&
-				MatchGroupRow(layout, store, existing_row, src_tdc, src_row))
-			{
-				CombineAggregates(layout, const_cast<uint8_t *>(existing_row), src_row,
-					const_cast<TupleDataCollection *>(store), src_tdc, dsa);
-				return;
-			}
-		}
-		slot = (slot + step) & aht->capacity_mask;
+		jump += AHT_GROUP_WIDTH;
+		pos = (pos + jump) & mask;
 	}
 	ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("pg_yaap: segmented hash aggregate AHT full (capacity=%u)",
@@ -525,7 +391,7 @@ AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
 
 void
 AggregateHashTableCopySegmentRefs(dsa_area *dsa, const AggregateHashTable *src,
-									  AggregateHashTable *dst)
+                                  AggregateHashTable *dst)
 {
 	if (src == nullptr || dst == nullptr || !DsaPointerIsValid(src->row_refs_dp))
 		return;
@@ -547,8 +413,8 @@ AggregateHashTableCopySegmentRefs(dsa_area *dsa, const AggregateHashTable *src,
 
 const uint8_t *
 AggregateHashTableResolveRow(dsa_area *dsa, const AggregateHashTable *aht,
-							 const TupleDataCollection *flat_tdc,
-							 uint32_t row_index, dsa_pointer arena_dp)
+                             const TupleDataCollection *flat_tdc,
+                             uint32_t row_index, dsa_pointer arena_dp)
 {
 	if (aht != nullptr && DsaPointerIsValid(aht->row_refs_dp))
 	{
@@ -558,7 +424,7 @@ AggregateHashTableResolveRow(dsa_area *dsa, const AggregateHashTable *aht,
 		if (ref == nullptr)
 			return nullptr;
 		auto *arena = buffer::YaapSharedSegmentArenaResolve(dsa, arena_dp);
-			auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment);
+		auto *segment = buffer::YaapSharedSegmentResolve(dsa, arena_dp, ref->segment);
 		if (arena == nullptr || segment == nullptr || segment->arena_id != ref->segment.arena_id ||
 			segment->segment_id != ref->segment.segment_id ||
 			segment->generation != ref->segment.generation ||
@@ -584,34 +450,20 @@ AggregateHashTableRehash(AggregateHashTable *aht,
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
 
-	for (uint32_t i = 0; i < aht->capacity; ++i)
-		aht->entries[i].value = AHT_EMPTY_ENTRY_VALUE;
+	std::memset(AggregateHashTableFingerprints(aht),
+	            0xFF,
+	            (static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
 
 	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
 		const uint8_t *row_ptr = TupleDataCollectionGetRowConst(tdc, row_idx);
 		const uint64_t hash = HashGroupRow(layout, tdc, row_ptr);
-		const uint16_t salt = HashSalt(hash);
-		const uint32_t mask = aht->capacity_mask;
-		const uint32_t step = ProbeStep(hash);
-		uint32_t slot = static_cast<uint32_t>(hash) & mask;
-
-		for (uint32_t tries = 0; tries < aht->capacity; ++tries)
-		{
-			AggHtEntry &e = aht->entries[slot];
-			if (EntryIsEmpty(e))
-			{
-				e.value = PackEntry(salt, row_idx);
-				break;
-			}
-			slot = (slot + step) & mask;
-			if (tries + 1 == aht->capacity)
-				ereport(ERROR,
-				        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				         errmsg("pg_yaap: AggregateHashTable rehash failed (capacity=%u)",
-				                aht->capacity)));
-		}
+		if (unlikely(!InsertUniqueSlot(aht, hash, row_idx)))
+			ereport(ERROR,
+			        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			         errmsg("pg_yaap: AggregateHashTable rehash failed (capacity=%u)",
+			                aht->capacity)));
 	}
 }
 
@@ -621,8 +473,11 @@ AggregateHashTableRehashSegmented(AggregateHashTable *aht, dsa_area *dsa,
                                   const TupleDataLayout *layout)
 {
 	Assert(aht != nullptr && dsa != nullptr && flat_tdc != nullptr && layout != nullptr);
-	for (uint32_t i = 0; i < aht->capacity; ++i)
-		aht->entries[i].value = AHT_EMPTY_ENTRY_VALUE;
+
+	std::memset(AggregateHashTableFingerprints(aht),
+	            0xFF,
+	            (static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
+
 	const auto *table = static_cast<const buffer::YaapSegmentRowRefTable *>(
 		dsa_get_address(dsa, aht->row_refs_dp));
 	const uint32_t row_count = pg_atomic_read_u32(&flat_tdc->row_count);
@@ -637,20 +492,8 @@ AggregateHashTableRehashSegmented(AggregateHashTable *aht, dsa_area *dsa,
 		if (store == nullptr || row == nullptr)
 			ereport(ERROR, (errmsg("pg_yaap: segmented AHT row unavailable during rehash")));
 		const uint64_t hash = HashGroupRow(layout, store, row);
-		const uint16_t salt = HashSalt(hash);
-		uint32_t slot = static_cast<uint32_t>(hash) & aht->capacity_mask;
-		const uint32_t step = ProbeStep(hash);
-		for (uint32_t tries = 0; tries < aht->capacity; ++tries)
-		{
-			if (EntryIsEmpty(aht->entries[slot]))
-			{
-				aht->entries[slot].value = PackEntry(salt, row_idx);
-				break;
-			}
-			slot = (slot + step) & aht->capacity_mask;
-			if (tries + 1 == aht->capacity)
-				ereport(ERROR, (errmsg("pg_yaap: segmented AHT rehash failed")));
-		}
+		if (unlikely(!InsertUniqueSlot(aht, hash, row_idx)))
+			ereport(ERROR, (errmsg("pg_yaap: segmented AHT rehash failed")));
 	}
 }
 
@@ -660,8 +503,7 @@ AggregateHashTableShouldResize(const AggregateHashTable *aht,
 {
 	Assert(aht != nullptr && tdc != nullptr);
 	const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
-	return static_cast<uint64_t>(row_count) * 3u >=
-		static_cast<uint64_t>(aht->capacity) * 2u;
+	return AggregateHashTableNeedsResizeForCount(aht->capacity, row_count);
 }
 
 bool
@@ -677,6 +519,7 @@ AggregateHashTableFindOrInsert(AggregateHashTable *aht,
 	Assert(group_row_ptr != nullptr && out_existing_row_idx != nullptr);
 	Assert(group_row_idx != AHT_INVALID_ROW_INDEX);
 
+	AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hash) & aht->capacity_mask);
 	uint32_t found_idx = AHT_INVALID_ROW_INDEX;
 	SpinLockAcquire(&aht->mutex);
 	const bool inserted = FindOrInsertLocked(aht,
@@ -705,6 +548,13 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
 	Assert(inputs != nullptr && results != nullptr);
+	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+
+	const uint32_t capacity = aht->capacity;
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = capacity >> 3;
+	uint16_t *const __restrict fps = AggregateHashTableFingerprints(aht);
+	uint32_t *const __restrict idxs = AggregateHashTableRowIndices(aht);
 
 	if (segment_dsa == nullptr &&
 		!DsaPointerIsValid(aht->row_refs_dp) &&
@@ -751,13 +601,10 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				const int32_t *__restrict key_col = chunk.try_int32_col(col.src_col_idx);
 				const uint32_t key_off = col.offset;
 				const uint32_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
-				const uint32_t capacity = aht->capacity;
-				const uint32_t mask = aht->capacity_mask;
-				AggHtEntry *__restrict entries = aht->entries;
 				constexpr uint16_t kPrefetchDist = 8;
 				const uint16_t pre = count < kPrefetchDist ? count : kPrefetchDist;
 				for (uint16_t p = 0; p < pre; ++p)
-					PrefetchEntry(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
+					AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
 
 				SpinLockAcquire(&aht->mutex);
 				SpinLockAcquire(&tdc->mutex);
@@ -769,40 +616,22 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 				for (uint16_t i = 0; i < count; ++i)
 				{
 					if (i + kPrefetchDist < count)
-						PrefetchEntry(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
+						AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
 					const uint16_t row_idx = inputs[i].row_idx;
 					const uint64_t hash = inputs[i].hash;
 					const int32_t key = key_col[row_idx];
-					const uint16_t salt = HashSalt(hash);
-					const uint32_t step = ProbeStep(hash);
-					uint32_t slot = static_cast<uint32_t>(hash) & mask;
-					uint32_t tries = 0;
-					for (; tries < capacity; ++tries)
+					const uint16_t tag = AggregateHashTableSalt(hash);
+					uint32_t pos = static_cast<uint32_t>(hash) & mask;
+					uint32_t jump = 0;
+					bool found = false;
+
+					for (uint32_t g = 0; g < max_groups; ++g)
 					{
-						const uint64_t ev = entries[slot].value;
-						if (ev == AHT_EMPTY_ENTRY_VALUE)
+						uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+						while (m != 0)
 						{
-							if (unlikely(row_count >= row_cap))
-							{
-								pg_atomic_write_u32(&tdc->row_count, row_count);
-								SpinLockRelease(&tdc->mutex);
-								SpinLockRelease(&aht->mutex);
-								elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
-							}
-							const uint32_t cand = row_count++;
-							uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
-							std::memcpy(dst + key_off, &key, sizeof(key));
-							if (val_width > 0)
-								std::memset(dst + val_off, 0, val_width);
-							entries[slot].value = PackEntry(salt, cand);
-							results[i].row_idx = row_idx;
-							results[i].canonical_row_idx = cand;
-							results[i].inserted = true;
-							break;
-						}
-						if (EntryValueSalt(ev) == salt)
-						{
-							const uint32_t existing = EntryValueRowIndex(ev);
+							const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+							const uint32_t existing = idxs[slot];
 							const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
 							int32_t existing_key;
 							std::memcpy(&existing_key, erow + key_off, sizeof(existing_key));
@@ -811,12 +640,40 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 								results[i].row_idx = row_idx;
 								results[i].canonical_row_idx = existing;
 								results[i].inserted = false;
+								found = true;
 								break;
 							}
+							m &= m - 1u;
 						}
-						slot = (slot + step) & mask;
+						if (found)
+							break;
+						const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+						if (em != 0)
+						{
+							if (unlikely(row_count >= row_cap))
+							{
+								pg_atomic_write_u32(&tdc->row_count, row_count);
+								SpinLockRelease(&tdc->mutex);
+								SpinLockRelease(&aht->mutex);
+								elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
+							}
+							const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+							const uint32_t cand = row_count++;
+							uint8_t *dst = rows_base + static_cast<size_t>(cand) * row_width;
+							std::memcpy(dst + key_off, &key, sizeof(key));
+							if (val_width > 0)
+								std::memset(dst + val_off, 0, val_width);
+							AggregateHashTableSetSlot(aht, slot, tag, cand);
+							results[i].row_idx = row_idx;
+							results[i].canonical_row_idx = cand;
+							results[i].inserted = true;
+							found = true;
+							break;
+						}
+						jump += AHT_GROUP_WIDTH;
+						pos = (pos + jump) & mask;
 					}
-					if (unlikely(tries >= capacity))
+					if (unlikely(!found))
 					{
 						pg_atomic_write_u32(&tdc->row_count, row_count);
 						SpinLockRelease(&tdc->mutex);
@@ -835,157 +692,108 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 		}
 	}
 
-	ProbeMeta probe_meta[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint32_t current_slot[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint32_t probe_tries[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint16_t active[PIPELINE_DEFAULT_CHUNK_SIZE];
-	uint16_t deferred[PIPELINE_DEFAULT_CHUNK_SIZE];
-	const uint8_t *match_rows[ProbeVector::kWidth];
-	uint16_t match_input_indices[ProbeVector::kWidth];
-	uint16_t match_row_indices[ProbeVector::kWidth];
-	uint32_t match_existing_indices[ProbeVector::kWidth];
-	bool match_results[ProbeVector::kWidth];
-	bool resolved[PIPELINE_DEFAULT_CHUNK_SIZE];
-	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+	constexpr uint16_t kPrefetchDist = 8;
+	const uint16_t pre = count < kPrefetchDist ? count : kPrefetchDist;
+	for (uint16_t p = 0; p < pre; ++p)
+		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[p].hash) & mask);
 
-	for (uint16_t i = 0; i < count; ++i)
-	{
-		probe_meta[i] = BuildProbeMeta(aht, inputs[i].hash);
-		current_slot[i] = probe_meta[i].slot;
-		probe_tries[i] = 0;
-		active[i] = i;
-		resolved[i] = false;
-		PrefetchEntry(aht, probe_meta[i].slot);
-	}
+	const bool segmented_mode = (segment_dsa != nullptr && DsaPointerIsValid(aht->row_refs_dp));
+	const auto *refs = segmented_mode
+		? static_cast<const buffer::YaapSegmentRowRefTable *>(
+			dsa_get_address(segment_dsa, aht->row_refs_dp))
+		: nullptr;
 
 	SpinLockAcquire(&aht->mutex);
+	for (uint16_t i = 0; i < count; ++i)
 	{
-		uint16_t active_count = count;
-		while (active_count > 0)
+		if (i + kPrefetchDist < count)
+			AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(inputs[i + kPrefetchDist].hash) & mask);
+		const uint16_t input_row_idx = inputs[i].row_idx;
+		const uint64_t hash = inputs[i].hash;
+		const uint16_t tag = AggregateHashTableSalt(hash);
+		uint32_t pos = static_cast<uint32_t>(hash) & mask;
+		uint32_t jump = 0;
+		bool resolved = false;
+
+		for (uint32_t g = 0; g < max_groups; ++g)
 		{
-			uint16_t deferred_count = 0;
-			uint16_t pos = 0;
-
-			while (pos < active_count)
+			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+			while (m != 0)
 			{
-				ProbeVector vec;
-				ProbeVectorInit(vec);
-				while (pos < active_count && vec.count < ProbeVector::kWidth)
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t existing_idx = idxs[slot];
+				bool matched = false;
+				if (segmented_mode)
 				{
-					const uint16_t input_idx = active[pos++];
-					if (probe_tries[input_idx] >= aht->capacity)
-						ereport(ERROR,
-						        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
-						                aht->capacity)));
-					const uint32_t slot = current_slot[input_idx];
-					ProbeVectorAppend(vec,
-						input_idx,
-						aht->entries[slot].value,
-						probe_meta[input_idx].salt);
+					const auto *ref = buffer::YaapSegmentRowRefGet(segment_dsa, refs, existing_idx);
+					if (ref == nullptr)
+					{
+						SpinLockRelease(&aht->mutex);
+						ereport(ERROR, (errmsg("pg_yaap: segmented AHT match reference missing")));
+					}
+					auto *segment = buffer::YaapSharedSegmentResolve(
+						segment_dsa, segment_arena_dp, ref->segment);
+					auto *row_store = segment != nullptr
+						? static_cast<TupleDataCollection *>(dsa_get_address(segment_dsa, segment->payload_dp))
+						: nullptr;
+					const uint8_t *row = AggregateHashTableResolveRow(
+						segment_dsa, aht, tdc, existing_idx, segment_arena_dp);
+					if (row_store == nullptr || row == nullptr)
+					{
+						SpinLockRelease(&aht->mutex);
+						ereport(ERROR, (errmsg("pg_yaap: segmented AHT match row unavailable")));
+					}
+					matched = MatchGroup(layout, row_store, row, chunk, input_row_idx);
 				}
-
-				uint16_t match_count = 0;
-				for (uint16_t lane = 0; lane < vec.count; ++lane)
+				else
 				{
-					const uint16_t input_idx = vec.lane_input[lane];
-					const uint16_t lane_bit = static_cast<uint16_t>(1u << lane);
-					const uint32_t slot = current_slot[input_idx];
-					AggHtEntry &entry = aht->entries[slot];
-
-					if ((vec.empty_mask & lane_bit) != 0 && EntryIsEmpty(entry))
-					{
-						uint8_t *candidate_row = nullptr;
-						const uint32_t candidate_idx = TupleDataCollectionAppendRow(tdc, &candidate_row);
-						if (candidate_idx == TDC_INVALID_ROW_INDEX)
-							elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
-
-						ScatterGroupOnly(layout, tdc, candidate_row, chunk, inputs[input_idx].row_idx);
-						entry.value = PackEntry(probe_meta[input_idx].salt, candidate_idx);
-						results[input_idx].row_idx = inputs[input_idx].row_idx;
-						results[input_idx].canonical_row_idx = candidate_idx;
-						results[input_idx].inserted = true;
-						resolved[input_idx] = true;
-						continue;
-					}
-
-					const uint64_t value = entry.value;
-					if (!EntryValueIsEmpty(value) &&
-						EntryValueSalt(value) == probe_meta[input_idx].salt)
-					{
-						const uint32_t existing_idx = EntryValueRowIndex(value);
-						match_rows[match_count] = TupleDataCollectionGetRowConst(tdc, existing_idx);
-						match_input_indices[match_count] = input_idx;
-						match_row_indices[match_count] = inputs[input_idx].row_idx;
-						match_existing_indices[match_count] = existing_idx;
-						++match_count;
-						continue;
-					}
-
-					current_slot[input_idx] = (slot + probe_meta[input_idx].step) & aht->capacity_mask;
-					++probe_tries[input_idx];
-					PrefetchEntry(aht, current_slot[input_idx]);
-					deferred[deferred_count++] = input_idx;
+					const uint8_t *existing_row = TupleDataCollectionGetRowConst(tdc, existing_idx);
+					matched = MatchGroup(layout, tdc, existing_row, chunk, input_row_idx);
 				}
-
-				if (match_count > 0)
+				if (matched)
 				{
-					if (segment_dsa != nullptr && DsaPointerIsValid(aht->row_refs_dp))
-					{
-						const auto *refs = static_cast<const buffer::YaapSegmentRowRefTable *>(
-							dsa_get_address(segment_dsa, aht->row_refs_dp));
-						for (uint16_t m = 0; m < match_count; ++m)
-						{
-							const auto *ref = buffer::YaapSegmentRowRefGet(segment_dsa, refs,
-								match_existing_indices[m]);
-							if (ref == nullptr)
-								ereport(ERROR, (errmsg("pg_yaap: segmented AHT match reference missing")));
-								auto *segment = buffer::YaapSharedSegmentResolve(
-									segment_dsa, segment_arena_dp, ref->segment);
-							auto *row_store = segment != nullptr
-								? static_cast<TupleDataCollection *>(dsa_get_address(segment_dsa,
-									segment->payload_dp)) : nullptr;
-							const uint8_t *row = AggregateHashTableResolveRow(segment_dsa, aht,
-								tdc, match_existing_indices[m], segment_arena_dp);
-							if (row_store == nullptr || row == nullptr)
-								ereport(ERROR, (errmsg("pg_yaap: segmented AHT match row unavailable")));
-							match_results[m] = MatchGroup(layout, row_store, row, chunk,
-								match_row_indices[m]);
-						}
-					}
-					else
-						MatchGroupBatch(layout, tdc, match_rows, chunk,
-							match_row_indices, match_count, match_results);
-					for (uint16_t m = 0; m < match_count; ++m)
-					{
-						const uint16_t input_idx = match_input_indices[m];
-						if (match_results[m])
-						{
-							results[input_idx].row_idx = inputs[input_idx].row_idx;
-							results[input_idx].canonical_row_idx = match_existing_indices[m];
-							results[input_idx].inserted = false;
-							resolved[input_idx] = true;
-							continue;
-						}
-
-						const uint32_t slot = current_slot[input_idx];
-						current_slot[input_idx] = (slot + probe_meta[input_idx].step) & aht->capacity_mask;
-						++probe_tries[input_idx];
-						PrefetchEntry(aht, current_slot[input_idx]);
-						deferred[deferred_count++] = input_idx;
-					}
+					results[i].row_idx = input_row_idx;
+					results[i].canonical_row_idx = existing_idx;
+					results[i].inserted = false;
+					resolved = true;
+					break;
 				}
+				m &= m - 1u;
 			}
-
-			for (uint16_t i = 0; i < deferred_count; ++i)
-				active[i] = deferred[i];
-			active_count = deferred_count;
+			if (resolved)
+				break;
+			const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+			if (em != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+				uint8_t *candidate_row = nullptr;
+				const uint32_t candidate_idx = TupleDataCollectionAppendRow(tdc, &candidate_row);
+				if (candidate_idx == TDC_INVALID_ROW_INDEX)
+				{
+					SpinLockRelease(&aht->mutex);
+					elog(ERROR, "pg_yaap: local hash aggregate row capacity exceeded");
+				}
+				ScatterGroupOnly(layout, tdc, candidate_row, chunk, input_row_idx);
+				AggregateHashTableSetSlot(aht, slot, tag, candidate_idx);
+				results[i].row_idx = input_row_idx;
+				results[i].canonical_row_idx = candidate_idx;
+				results[i].inserted = true;
+				resolved = true;
+				break;
+			}
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
+		}
+		if (unlikely(!resolved))
+		{
+			SpinLockRelease(&aht->mutex);
+			ereport(ERROR,
+			        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			         errmsg("pg_yaap: AggregateHashTable full (capacity=%u)",
+			                capacity)));
 		}
 	}
 	SpinLockRelease(&aht->mutex);
-
-	for (uint16_t i = 0; i < count; ++i)
-		Assert(resolved[i]);
 }
 
 void
@@ -999,27 +807,41 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_row != nullptr);
 
-	const uint16_t our_salt = HashSalt(hash);
-	const uint32_t mask     = aht->capacity_mask;
-	uint32_t       slot     = static_cast<uint32_t>(hash) & mask;
-	const uint32_t step     = ProbeStep(hash);
+	const uint16_t tag = AggregateHashTableSalt(hash);
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
 
 	uint8_t *canonical_row = nullptr;
 	bool     overflow      = false;
 
 	SpinLockAcquire(&aht->mutex);
 	{
-		for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+		for (uint32_t g = 0; g < max_groups; ++g)
 		{
-			AggHtEntry &e = aht->entries[slot];
-			if (EntryIsEmpty(e))
+			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+			while (m != 0)
 			{
-				/* Miss: allocate a fresh canonical row, copy group cols, claim
-				 * the slot. The new row's aggregate slots are zero from
-				 * dsa_allocate0; CombineAggregates() below merges src into
-				 * that zero state, leaving a fully-initialized canonical row
-				 * before we drop the mutex. No window for a peer worker to
-				 * see a half-built row. */
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t existing_idx = idxs[slot];
+				const uint8_t *existing_ptr =
+					TupleDataCollectionGetRowConst(tdc, existing_idx);
+				if (MatchGroupRow(layout, src_tdc, src_row, tdc, existing_ptr))
+				{
+					canonical_row = TupleDataCollectionGetRow(tdc, existing_idx);
+					break;
+				}
+				m &= m - 1u;
+			}
+			if (canonical_row != nullptr)
+				break;
+			const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+			if (em != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 				uint8_t *new_row = nullptr;
 				const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
 				if (new_idx == TDC_INVALID_ROW_INDEX)
@@ -1029,22 +851,12 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 				}
 				CopyGroupColumns(layout, src_tdc, src_row, tdc, new_row);
 				InitAggregateRowStates(layout, new_row);
-				e.value       = PackEntry(our_salt, new_idx);
+				AggregateHashTableSetSlot(aht, slot, tag, new_idx);
 				canonical_row = new_row;
 				break;
 			}
-			if (EntrySalt(e) == our_salt)
-			{
-				const uint32_t existing_idx = EntryRowIndex(e);
-				const uint8_t *existing_ptr =
-					TupleDataCollectionGetRowConst(tdc, existing_idx);
-				if (MatchGroupRow(layout, src_tdc, src_row, tdc, existing_ptr))
-				{
-					canonical_row = TupleDataCollectionGetRow(tdc, existing_idx);
-					break;
-				}
-			}
-			slot = (slot + step) & mask;
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
 		}
 
 		if (canonical_row != nullptr)
@@ -1066,31 +878,56 @@ AggregateHashTableCombineRow(AggregateHashTable *aht,
 
 bool
 AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
-									dsa_area *dsa,
-									dsa_pointer arena_dp,
-									buffer::YaapBufferSharedState *buffer_state,
-									buffer::YaapSegmentedTdc *segmented_tdc,
-									uint32_t *row_count,
-									const TupleDataLayout *layout,
-									PipelineChunk &chunk,
-									uint16_t input_row_idx,
-									uint64_t hash,
-									TupleDataCollection **row_store,
-									uint8_t **row)
+                                        dsa_area *dsa,
+                                        dsa_pointer arena_dp,
+                                        buffer::YaapBufferSharedState *buffer_state,
+                                        buffer::YaapSegmentedTdc *segmented_tdc,
+                                        uint32_t *row_count,
+                                        const TupleDataLayout *layout,
+                                        PipelineChunk &chunk,
+                                        uint16_t input_row_idx,
+                                        uint64_t hash,
+                                        TupleDataCollection **row_store,
+                                        uint8_t **row)
 {
 	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
 		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
 		row_store == nullptr || row == nullptr || input_row_idx >= chunk.count)
 		ereport(ERROR, (errmsg("pg_yaap: invalid segmented aggregate probe state")));
-	const uint16_t salt = HashSalt(hash);
-	const uint32_t step = ProbeStep(hash);
-	uint32_t slot = static_cast<uint32_t>(hash) & aht->capacity_mask;
+
+	const uint16_t tag = AggregateHashTableSalt(hash);
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
+	uint32_t pos = static_cast<uint32_t>(hash) & mask;
+	uint32_t jump = 0;
+
 	SpinLockAcquire(&aht->mutex);
-	for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+	for (uint32_t g = 0; g < max_groups; ++g)
 	{
-		AggHtEntry &entry = aht->entries[slot];
-		if (EntryIsEmpty(entry))
+		uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+		while (m != 0)
 		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+			const uint32_t existing_idx = idxs[slot];
+			const TupleDataCollection *store = nullptr;
+			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
+				dsa, aht, existing_idx, arena_dp, &store);
+			if (existing != nullptr && store != nullptr &&
+				MatchGroup(layout, store, existing, chunk, input_row_idx))
+			{
+				*row_store = const_cast<TupleDataCollection *>(store);
+				*row = const_cast<uint8_t *>(existing);
+				SpinLockRelease(&aht->mutex);
+				return false;
+			}
+			m &= m - 1u;
+		}
+		const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+		if (em != 0)
+		{
+			const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 			const uint32_t stable_row_idx = *row_count;
 			buffer::YaapSegmentedRowHandle handle;
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
@@ -1111,27 +948,13 @@ AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
 				SpinLockRelease(&aht->mutex);
 				ereport(ERROR, (errmsg("pg_yaap: segmented aggregate row reference append failed")));
 			}
-			entry.value = PackEntry(salt, stable_row_idx);
+			AggregateHashTableSetSlot(aht, slot, tag, stable_row_idx);
 			++*row_count;
 			SpinLockRelease(&aht->mutex);
 			return true;
 		}
-		if (EntrySalt(entry) == salt)
-		{
-			const uint32_t existing_idx = EntryRowIndex(entry);
-			const TupleDataCollection *store = nullptr;
-			const uint8_t *existing = ResolveSegmentedHitRowAndStore(
-				dsa, aht, existing_idx, arena_dp, &store);
-			if (existing != nullptr && store != nullptr &&
-				MatchGroup(layout, store, existing, chunk, input_row_idx))
-			{
-				*row_store = const_cast<TupleDataCollection *>(store);
-				*row = const_cast<uint8_t *>(existing);
-				SpinLockRelease(&aht->mutex);
-				return false;
-			}
-		}
-		slot = (slot + step) & aht->capacity_mask;
+		jump += AHT_GROUP_WIDTH;
+		pos = (pos + jump) & mask;
 	}
 	SpinLockRelease(&aht->mutex);
 	ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -1146,11 +969,11 @@ LayoutHasStringCols(const TupleDataLayout *layout)
 
 static inline void
 CopyWholeAggregateRow(const TupleDataLayout *layout,
-					  bool has_strings,
-					  const TupleDataCollection *src_tdc,
-					  const uint8_t *src_row,
-					  TupleDataCollection *dst_tdc,
-					  uint8_t *dst_row)
+                      bool has_strings,
+                      const TupleDataCollection *src_tdc,
+                      const uint8_t *src_row,
+                      TupleDataCollection *dst_tdc,
+                      uint8_t *dst_row)
 {
 	std::memcpy(dst_row, src_row, layout->row_width);
 	const TdcAggregateDesc *aggs = layout->aggregates();
@@ -1205,39 +1028,43 @@ CopyWholeAggregateRow(const TupleDataLayout *layout,
 
 void
 AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
-									  TupleDataCollection *tdc,
-									  const TupleDataLayout *layout,
-									  const TupleDataCollection *src_tdc,
-									  uint32_t start_row,
-									  uint32_t count,
-									  const uint64_t *hashes,
-									  uint8_t *inserted_out,
-									  bool src_rows_known_unique,
-									  dsa_area *dsa)
+                                      TupleDataCollection *tdc,
+                                      const TupleDataLayout *layout,
+                                      const TupleDataCollection *src_tdc,
+                                      uint32_t start_row,
+                                      uint32_t count,
+                                      const uint64_t *hashes,
+                                      uint8_t *inserted_out,
+                                      bool src_rows_known_unique,
+                                      dsa_area *dsa)
 {
 	Assert(aht != nullptr && tdc != nullptr && layout != nullptr && src_tdc != nullptr && hashes != nullptr);
 	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
 	const bool has_strings = LayoutHasStringCols(layout);
 
 	for (uint32_t i = 0; i < count; ++i)
-		PrefetchEntry(aht, static_cast<uint32_t>(hashes[i]) & mask);
+		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hashes[i]) & mask);
 
 	for (uint32_t i = 0; i < count; ++i)
 	{
 		const uint8_t *src_row = TupleDataCollectionGetRowConst(src_tdc, start_row + i);
 		const uint64_t hash = hashes[i];
-		const uint16_t our_salt = HashSalt(hash);
-		const uint32_t step = ProbeStep(hash);
-		uint32_t slot = static_cast<uint32_t>(hash) & mask;
+		const uint16_t tag = AggregateHashTableSalt(hash);
+		uint32_t pos = static_cast<uint32_t>(hash) & mask;
+		uint32_t jump = 0;
 		bool done = false;
 
 		if (src_rows_known_unique)
 		{
-			for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+			for (uint32_t g = 0; g < max_groups; ++g)
 			{
-				AggHtEntry &e = aht->entries[slot];
-				if (EntryIsEmpty(e))
+				const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+				if (em != 0)
 				{
+					const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 					uint8_t *new_row = nullptr;
 					const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
 					if (new_idx == TDC_INVALID_ROW_INDEX)
@@ -1245,13 +1072,14 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 						        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						         errmsg("pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full")));
 					CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, tdc, new_row);
-					e.value = PackEntry(our_salt, new_idx);
+					AggregateHashTableSetSlot(aht, slot, tag, new_idx);
 					if (inserted_out != nullptr)
 						inserted_out[i] = 1;
 					done = true;
 					break;
 				}
-				slot = (slot + step) & mask;
+				jump += AHT_GROUP_WIDTH;
+				pos = (pos + jump) & mask;
 			}
 			if (!done)
 				ereport(ERROR,
@@ -1261,27 +1089,13 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 			continue;
 		}
 
-		for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+		for (uint32_t g = 0; g < max_groups; ++g)
 		{
-			AggHtEntry &e = aht->entries[slot];
-			if (EntryIsEmpty(e))
+			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+			while (m != 0)
 			{
-				uint8_t *new_row = nullptr;
-				const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
-				if (new_idx == TDC_INVALID_ROW_INDEX)
-					ereport(ERROR,
-					        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					         errmsg("pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full")));
-				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, tdc, new_row);
-				e.value = PackEntry(our_salt, new_idx);
-				if (inserted_out != nullptr)
-					inserted_out[i] = 1;
-				done = true;
-				break;
-			}
-			if (EntrySalt(e) == our_salt)
-			{
-				const uint32_t existing_idx = EntryRowIndex(e);
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t existing_idx = idxs[slot];
 				uint8_t *existing_ptr = TupleDataCollectionGetRow(tdc, existing_idx);
 				if (MatchGroupRow(layout, src_tdc, src_row, tdc, existing_ptr))
 				{
@@ -1292,8 +1106,29 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 					done = true;
 					break;
 				}
+				m &= m - 1u;
 			}
-			slot = (slot + step) & mask;
+			if (done)
+				break;
+			const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+			if (em != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+				uint8_t *new_row = nullptr;
+				const uint32_t new_idx = TupleDataCollectionAppendRow(tdc, &new_row);
+				if (new_idx == TDC_INVALID_ROW_INDEX)
+					ereport(ERROR,
+					        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					         errmsg("pg_yaap: AggregateHashTableCombineRowBatchFlat TDC full")));
+				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, tdc, new_row);
+				AggregateHashTableSetSlot(aht, slot, tag, new_idx);
+				if (inserted_out != nullptr)
+					inserted_out[i] = 1;
+				done = true;
+				break;
+			}
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
 		}
 		if (!done)
 			ereport(ERROR,
@@ -1305,17 +1140,17 @@ AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
 
 void
 AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
-										   dsa_area *dsa,
-										   dsa_pointer arena_dp,
-										   buffer::YaapBufferSharedState *buffer_state,
-										   buffer::YaapSegmentedTdc *segmented_tdc,
-										   uint32_t *row_count,
-										   const TupleDataLayout *layout,
-										   const TupleDataCollection *src_tdc,
-										   uint32_t start_row,
-										   uint32_t count,
-										   const uint64_t *hashes,
-										   bool src_rows_known_unique)
+                                           dsa_area *dsa,
+                                           dsa_pointer arena_dp,
+                                           buffer::YaapBufferSharedState *buffer_state,
+                                           buffer::YaapSegmentedTdc *segmented_tdc,
+                                           uint32_t *row_count,
+                                           const TupleDataLayout *layout,
+                                           const TupleDataCollection *src_tdc,
+                                           uint32_t start_row,
+                                           uint32_t count,
+                                           const uint64_t *hashes,
+                                           bool src_rows_known_unique)
 {
 	if (aht == nullptr || dsa == nullptr || buffer_state == nullptr ||
 		segmented_tdc == nullptr || row_count == nullptr || layout == nullptr ||
@@ -1323,6 +1158,9 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 		ereport(ERROR, (errmsg("pg_yaap: invalid segmented hash aggregate batch combine state")));
 
 	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(aht);
 	const bool has_strings = LayoutHasStringCols(layout);
 	auto *row_refs_table = static_cast<buffer::YaapSegmentRowRefTable *>(
 		dsa_get_address(dsa, aht->row_refs_dp));
@@ -1330,7 +1168,7 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 		ereport(ERROR, (errmsg("pg_yaap: segmented hash aggregate row ref table missing")));
 
 	for (uint32_t i = 0; i < count; ++i)
-		PrefetchEntry(aht, static_cast<uint32_t>(hashes[i]) & mask);
+		AggregateHashTablePrefetchGroup(aht, static_cast<uint32_t>(hashes[i]) & mask);
 
 	buffer::YaapSegmentRowRefCache ref_cache;
 	buffer::YaapSegmentHandle active_handle{};
@@ -1357,18 +1195,19 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 	{
 		const uint8_t *src_row = TupleDataCollectionGetRowConst(src_tdc, start_row + i);
 		const uint64_t hash = hashes[i];
-		const uint16_t salt = HashSalt(hash);
-		const uint32_t step = ProbeStep(hash);
-		uint32_t slot = static_cast<uint32_t>(hash) & mask;
+		const uint16_t tag = AggregateHashTableSalt(hash);
+		uint32_t pos = static_cast<uint32_t>(hash) & mask;
+		uint32_t jump = 0;
 		bool done = false;
 
 		if (src_rows_known_unique)
 		{
-			for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+			for (uint32_t g = 0; g < max_groups; ++g)
 			{
-				AggHtEntry &entry = aht->entries[slot];
-				if (EntryIsEmpty(entry))
+				const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+				if (em != 0)
 				{
+					const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
 					const uint32_t global_row_index = *row_count;
 					const uint32_t req_heap = has_strings
 						? TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row)
@@ -1409,12 +1248,13 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 						ereport(ERROR, (errmsg("pg_yaap: segmented hash aggregate row reference append failed")));
 					aht->row_ref_capacity = row_refs_table->capacity;
 
-					entry.value = PackEntry(salt, global_row_index);
+					AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
 					++*row_count;
 					done = true;
 					break;
 				}
-				slot = (slot + step) & mask;
+				jump += AHT_GROUP_WIDTH;
+				pos = (pos + jump) & mask;
 			}
 			if (!done)
 				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -1423,62 +1263,13 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 			continue;
 		}
 
-		for (uint32_t tries = 0; tries < aht->capacity; ++tries)
+		for (uint32_t g = 0; g < max_groups; ++g)
 		{
-			AggHtEntry &entry = aht->entries[slot];
-			if (EntryIsEmpty(entry))
+			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+			while (m != 0)
 			{
-				const uint32_t global_row_index = *row_count;
-				const uint32_t req_heap = has_strings
-					? TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row)
-					: 0u;
-				buffer::YaapSegmentedRowHandle handle{};
-				TupleDataCollection *store = nullptr;
-				uint8_t *canonical_row = nullptr;
-
-				if (active_store != nullptr)
-				{
-					const uint32_t cur_rows = pg_atomic_read_u32(&active_store->row_count);
-					if (cur_rows < active_store->row_capacity &&
-						(!has_strings || TupleDataCollectionHasSpaceForAppend(active_store, req_heap)))
-					{
-						/* Global partition LWLock is held exclusively by combine;
-						 * avoid a per-row spinlock on active_store. */
-						pg_atomic_write_u32(&active_store->row_count, cur_rows + 1u);
-						canonical_row = TupleDataCollectionGetRow(active_store, cur_rows);
-						handle = buffer::YaapSegmentedRowHandle{active_handle, cur_rows};
-						store = active_store;
-						++segmented_tdc->row_count;
-					}
-				}
-				if (store == nullptr)
-				{
-					if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
-						req_heap, &handle, &store, &canonical_row) || store == nullptr)
-						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-									 errmsg("pg_yaap: segmented hash aggregate row append failed")));
-					active_handle = handle.segment;
-					active_store = store;
-					hit_stores[0] = nullptr;
-					hit_stores[1] = nullptr;
-				}
-
-				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
-				const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
-					buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
-				if (ref_id != global_row_index)
-					ereport(ERROR, (errmsg("pg_yaap: segmented hash aggregate row reference append failed")));
-				aht->row_ref_capacity = row_refs_table->capacity;
-
-				entry.value = PackEntry(salt, global_row_index);
-				++*row_count;
-				done = true;
-				break;
-			}
-
-			if (EntrySalt(entry) == salt)
-			{
-				const uint32_t existing_index = EntryRowIndex(entry);
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t existing_index = idxs[slot];
 				const auto *ref = buffer::YaapSegmentRowRefGetCached(dsa, row_refs_table, existing_index, ref_cache);
 				TupleDataCollection *store = nullptr;
 				if (ref != nullptr)
@@ -1527,8 +1318,63 @@ AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
 						break;
 					}
 				}
+				m &= m - 1u;
 			}
-			slot = (slot + step) & mask;
+			if (done)
+				break;
+			const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+			if (em != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+				const uint32_t global_row_index = *row_count;
+				const uint32_t req_heap = has_strings
+					? TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row)
+					: 0u;
+				buffer::YaapSegmentedRowHandle handle{};
+				TupleDataCollection *store = nullptr;
+				uint8_t *canonical_row = nullptr;
+
+				if (active_store != nullptr)
+				{
+					const uint32_t cur_rows = pg_atomic_read_u32(&active_store->row_count);
+					if (cur_rows < active_store->row_capacity &&
+						(!has_strings || TupleDataCollectionHasSpaceForAppend(active_store, req_heap)))
+					{
+						/* Global partition LWLock is held exclusively by combine;
+						 * avoid a per-row spinlock on active_store. */
+						pg_atomic_write_u32(&active_store->row_count, cur_rows + 1u);
+						canonical_row = TupleDataCollectionGetRow(active_store, cur_rows);
+						handle = buffer::YaapSegmentedRowHandle{active_handle, cur_rows};
+						store = active_store;
+						++segmented_tdc->row_count;
+					}
+				}
+				if (store == nullptr)
+				{
+					if (!buffer::YaapSegmentedTdcAppendWithHeap(dsa, buffer_state, segmented_tdc,
+						req_heap, &handle, &store, &canonical_row) || store == nullptr)
+						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+									 errmsg("pg_yaap: segmented hash aggregate row append failed")));
+					active_handle = handle.segment;
+					active_store = store;
+					hit_stores[0] = nullptr;
+					hit_stores[1] = nullptr;
+				}
+
+				CopyWholeAggregateRow(layout, has_strings, src_tdc, src_row, store, canonical_row);
+				const auto ref_id = buffer::YaapSegmentRowRefAppendCached(dsa, row_refs_table,
+					buffer::YaapSegmentRowRef{handle.segment, handle.row_index}, ref_cache);
+				if (ref_id != global_row_index)
+					ereport(ERROR, (errmsg("pg_yaap: segmented hash aggregate row reference append failed")));
+				aht->row_ref_capacity = row_refs_table->capacity;
+
+				AggregateHashTableSetSlot(aht, slot, tag, global_row_index);
+				++*row_count;
+				done = true;
+				break;
+			}
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
 		}
 		if (!done)
 			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),

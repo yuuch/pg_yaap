@@ -1872,8 +1872,8 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
 				if (aht == nullptr)
 					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
-				if (static_cast<uint64_t>(part.segment_row_count + 1u) * 3u >=
-					static_cast<uint64_t>(aht->capacity) * 2u)
+				if (AggregateHashTableNeedsResizeForCount(
+					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
 				{
 					GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
 					aht = ResolveAht(ctx.dsa, part.aht_dp);
@@ -2284,8 +2284,8 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
 				if (aht == nullptr)
 					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
-				if (static_cast<uint64_t>(part.segment_row_count + 1u) * 3u >=
-					static_cast<uint64_t>(aht->capacity) * 2u)
+				if (AggregateHashTableNeedsResizeForCount(
+					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
 				{
 					GrowSegmentedLocalAht(ctx, part, part.segment_row_count, local.layout);
 					aht = ResolveAht(ctx.dsa, part.aht_dp);
