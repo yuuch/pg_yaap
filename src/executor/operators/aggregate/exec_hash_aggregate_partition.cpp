@@ -1,4 +1,5 @@
 #include "operators/aggregate/exec_hash_aggregate_internal.hpp"
+#include "common/trace_probe.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
@@ -1915,14 +1916,14 @@ FlushLocalPartitionToGlobal(ExecCtx &ctx,
 		batch->row_count = prev_rows;
 		batch->is_distinct = distinct_local_mode;
 		batch->rows_unique = rows_unique;
-		LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 		batch->next_dp = global_part.local_spill_head_dp;
 		global_part.local_spill_head_dp = batch_dp;
 		LWLockRelease(&global_part.mutex);
 	}
 	else
 	{
-		LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -2063,7 +2064,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 			batch->row_count = merged_rows;
 			batch->is_distinct = false;
 			batch->rows_unique = false;
-			LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+			::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 			batch->next_dp = global_part.local_spill_head_dp;
 			global_part.local_spill_head_dp = batch_dp;
 			LWLockRelease(&global_part.mutex);
@@ -2079,7 +2080,7 @@ FlushBypassPartitionToSpill(ExecCtx &ctx,
 			const uint32_t rows = pg_atomic_read_u32(&block->tdc.row_count);
 			if (rows > 0)
 			{
-				LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+				::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 				PG_TRY();
 				{
 					yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -2159,7 +2160,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			auto &part = global.partitions[global_idx];
 			/* Allocation, spill I/O and ERROR are legal under LWLock, never
 			 * under a spinlock.  This path can overlap worker combines. */
-			LWLockAcquire(&part.mutex, LW_EXCLUSIVE);
+			::pg_yaap::pipeline::YaapLWLockAcquireTraced(&part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 			PG_TRY();
 			{
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
@@ -2198,7 +2199,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		elog(ERROR, "pg_yaap: hash aggregate local registry missing");
 	HashAggPartition &global_part = global.partitions[input.partition_id];
 	bool cancelled = false;
-	LWLockAcquire(&global_part.mutex, LW_EXCLUSIVE);
+	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 	PG_TRY();
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {

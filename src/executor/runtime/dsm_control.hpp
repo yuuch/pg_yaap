@@ -99,9 +99,11 @@ struct PipelineSharedControl
 	pg_atomic_uint32 decimal_special_seen;
 
 	/*
-	 * Optional per-query Execution Trace storage (Layer 1).
+	 * Optional per-query Execution Trace storage (OFF=0, BASIC=1, DETAIL=2).
+	 * Leader allocates per-process append-only buffers before launching workers
+	 * and publishes trace_root with a write barrier before setting trace_mode.
 	 */
-	pg_atomic_uint32 trace_enabled;
+	pg_atomic_uint32 trace_mode;
 	pg_atomic_uint32 trace_execution_path;
 	dsa_pointer      trace_root;
 

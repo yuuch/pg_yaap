@@ -33,6 +33,8 @@ extern "C" {
 #include "operators/sort_window/exec_order.hpp"
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
 #include "operators/filter_proj/exec_projection.hpp"
+#include "operators/scan/exec_bitmap_heap_scan.hpp"
+#include "operators/scan/exec_index_scan.hpp"
 #include "operators/scan/exec_seq_scan.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
 #include "operators/sort_window/exec_window.hpp"
@@ -104,6 +106,91 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.seq_scan.sample_cutoff,
 				op.body.seq_scan.sample_has_seed != 0,
 				op.body.seq_scan.sample_seed);
+			return scan;
+		}
+
+		case OpKind::BITMAP_HEAP_SCAN:
+		{
+			const BitmapScanOpBody &b = op.body.bitmap_scan;
+			auto scan = std::make_unique<ExecBitmapHeapScan>(
+				b.relid,
+				plan_image_base,
+				plan_image_bytes,
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, b.output_schema),
+				b.residual_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
+				b.n_residual_filter_inputs,
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, b.residual_filter_program),
+				b.recheck_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
+				b.n_recheck_filter_inputs,
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, b.recheck_filter_program),
+				b.bitmap_nodes.Resolve(plan_image_base, plan_image_bytes),
+				b.bitmap_nodes.count,
+				b.bitmap_root,
+				b.estimated_heap_pages,
+				primary_payload_dp,
+				b.is_partitioned != 0,
+				b.partitions.Resolve(plan_image_base, plan_image_bytes),
+				b.n_partitions);
+			for (uint8_t i = 0; i < b.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
+			{
+				const SeqScanRuntimeFilterSpec &rf_spec = b.runtime_filters[i];
+				SeqScanRuntimeFilterDesc rf_desc{};
+				rf_desc.filter_dp = (runtime_filters != nullptr && rf_spec.filter_id < num_runtime_filters)
+					? runtime_filters[rf_spec.filter_id]
+					: InvalidDsaPointer;
+				rf_desc.attno = rf_spec.attno;
+				rf_desc.storage_phys = rf_spec.storage_phys;
+				if (DsaPointerIsValid(rf_desc.filter_dp))
+					scan->AttachRuntimeFilter(rf_desc);
+			}
+			return scan;
+		}
+
+		case OpKind::INDEX_SCAN:
+		case OpKind::INDEX_ONLY_SCAN:
+		{
+			const IndexScanOpBody &b = op.body.index_scan;
+			auto scan = std::make_unique<ExecIndexScan>(
+				b.relid,
+				b.index_oid,
+				plan_image_base,
+				plan_image_bytes,
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, b.output_schema),
+				b.residual_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
+				b.n_residual_filter_inputs,
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, b.residual_filter_program),
+				b.recheck_filter_inputs.Resolve(plan_image_base, plan_image_bytes),
+				b.n_recheck_filter_inputs,
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, b.recheck_filter_program),
+				b.index_keys.Resolve(plan_image_base, plan_image_bytes),
+				b.index_keys.count,
+				b.index_only_cols.Resolve(plan_image_base, plan_image_bytes),
+				b.index_only_cols.count,
+				b.estimated_heap_pages,
+				b.estimated_index_rows,
+				b.is_index_only != 0,
+				b.is_backward != 0,
+				b.preserves_order != 0,
+				primary_payload_dp,
+				b.is_partitioned != 0,
+				b.partitions.Resolve(plan_image_base, plan_image_bytes),
+				b.n_partitions);
+			for (uint8_t i = 0; i < b.n_runtime_filters && i < MAX_SEQ_SCAN_RUNTIME_FILTERS; ++i)
+			{
+				const SeqScanRuntimeFilterSpec &rf_spec = b.runtime_filters[i];
+				SeqScanRuntimeFilterDesc rf_desc{};
+				rf_desc.filter_dp = (runtime_filters != nullptr && rf_spec.filter_id < num_runtime_filters)
+					? runtime_filters[rf_spec.filter_id]
+					: InvalidDsaPointer;
+				rf_desc.attno = rf_spec.attno;
+				rf_desc.storage_phys = rf_spec.storage_phys;
+				if (DsaPointerIsValid(rf_desc.filter_dp))
+					scan->AttachRuntimeFilter(rf_desc);
+			}
 			return scan;
 		}
 
@@ -365,20 +452,87 @@ AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan)
 
 	for (uint32_t s = 0; s < hdr->num_stages; ++s)
 	{
-		if (stages[s].kind != OpKind::SEQ_SCAN)
-			continue;
-		const SeqScanOpBody &scan = stages[s].body.seq_scan;
-		if (OidIsValid(scan.relid))
-			LockRelationOid(scan.relid, AccessShareLock);
-		if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+		if (stages[s].kind == OpKind::SEQ_SCAN)
 		{
-			const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-			if (parts != nullptr)
+			const SeqScanOpBody &scan = stages[s].body.seq_scan;
+			if (OidIsValid(scan.relid))
+				LockRelationOid(scan.relid, AccessShareLock);
+			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
 			{
-				for (uint32_t i = 0; i < scan.n_partitions; ++i)
+				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
+				if (parts != nullptr)
 				{
-					if (OidIsValid(parts[i].relid))
-						LockRelationOid(parts[i].relid, AccessShareLock);
+					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					{
+						if (OidIsValid(parts[i].relid))
+							LockRelationOid(parts[i].relid, AccessShareLock);
+					}
+				}
+			}
+		}
+		else if (stages[s].kind == OpKind::BITMAP_HEAP_SCAN)
+		{
+			const BitmapScanOpBody &scan = stages[s].body.bitmap_scan;
+			if (OidIsValid(scan.relid))
+				LockRelationOid(scan.relid, AccessShareLock);
+			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+			{
+				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
+				if (parts != nullptr)
+				{
+					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					{
+						if (OidIsValid(parts[i].relid))
+							LockRelationOid(parts[i].relid, AccessShareLock);
+					}
+				}
+			}
+			if (!scan.bitmap_nodes.empty())
+			{
+				const BitmapNodeSpec *nodes = scan.bitmap_nodes.Resolve(plan.data(), plan.size());
+				if (nodes != nullptr)
+				{
+					for (uint32_t n = 0; n < scan.bitmap_nodes.count; ++n)
+					{
+						if (OidIsValid(nodes[n].index_oid))
+							LockRelationOid(nodes[n].index_oid, AccessShareLock);
+						if (!nodes[n].partition_index_oids.empty())
+						{
+							const Oid *poids = nodes[n].partition_index_oids.Resolve(
+								plan.data(), plan.size());
+							if (poids != nullptr)
+							{
+								for (uint32_t p = 0; p < nodes[n].partition_index_oids.count; ++p)
+								{
+									if (OidIsValid(poids[p]))
+										LockRelationOid(poids[p], AccessShareLock);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		else if (stages[s].kind == OpKind::INDEX_SCAN ||
+		         stages[s].kind == OpKind::INDEX_ONLY_SCAN)
+		{
+			const IndexScanOpBody &scan = stages[s].body.index_scan;
+			if (OidIsValid(scan.relid))
+				LockRelationOid(scan.relid, AccessShareLock);
+			if (OidIsValid(scan.index_oid))
+				LockRelationOid(scan.index_oid, AccessShareLock);
+			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+			{
+				const IndexScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
+				if (parts != nullptr)
+				{
+					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					{
+						if (OidIsValid(parts[i].relid))
+							LockRelationOid(parts[i].relid, AccessShareLock);
+						if (OidIsValid(parts[i].index_oid))
+							LockRelationOid(parts[i].index_oid, AccessShareLock);
+					}
 				}
 			}
 		}
@@ -826,6 +980,9 @@ OpKindName(OpKind kind) noexcept
 	switch (kind)
 	{
 		case OpKind::SEQ_SCAN: return "SEQ_SCAN";
+		case OpKind::BITMAP_HEAP_SCAN: return "BITMAP_HEAP_SCAN";
+		case OpKind::INDEX_SCAN: return "INDEX_SCAN";
+		case OpKind::INDEX_ONLY_SCAN: return "INDEX_ONLY_SCAN";
 		case OpKind::DELIM_SCAN: return "DELIM_SCAN";
 		case OpKind::HASH_AGGREGATE: return "HASH_AGGREGATE";
 		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";

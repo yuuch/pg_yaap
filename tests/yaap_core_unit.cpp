@@ -5350,6 +5350,249 @@ TestReviewFindingsCoreKernels()
 	}
 }
 
+void
+TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	const BoundFunction fn_like = freg.ResolveOverload(
+		"like", {LogicalType::Varchar(), LogicalType::Varchar()},
+		LogicalType::Boolean(), KernelBindData::None());
+	assert(fn_like.IsValid());
+
+	auto make_get = [](size_t tbl_idx, const char *name,
+					   std::initializer_list<std::pair<const char *, LogicalType>> cols) {
+		auto g = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{tbl_idx}, static_cast<int>(tbl_idx),
+			static_cast<unsigned int>(1000 + tbl_idx), name);
+		size_t i = 0;
+		for (const auto &kv : cols)
+		{
+			g->output_names.emplace_back(kv.first);
+			g->output_types.push_back(yaap::ColumnTypeInfo{kv.second});
+			g->projected_columns.push_back(yaap::ProjectionIndex{i++});
+		}
+		return g;
+	};
+	auto col_ref = [](size_t tbl, size_t col, const char *tname, const char *cname, LogicalType lt) {
+		return std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{tbl}, yaap::ProjectionIndex{col}},
+			tname, cname, lt);
+	};
+	auto make_like = [&](std::unique_ptr<yaap::Expression> col, const char *pat) {
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(
+			"like", fn_like, LogicalType::Boolean());
+		fn->children.push_back(std::move(col));
+		fn->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			yaap::core::Value::Varchar(pat)));
+		return fn;
+	};
+
+	/* 1. Cross-table OR single-column + multi-column envelope extraction & trailing-escape guard */
+	auto build_cross_or_plan = [&](const char *pat2) {
+		auto g1 = make_get(1, "t1", {{"a", LogicalType::Integer()}, {"b", LogicalType::Integer()}});
+		auto g2 = make_get(2, "t2", {{"k", LogicalType::Integer()}, {"s", LogicalType::Varchar()}});
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		join->conditions.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(1, 0, "t1", "a", LogicalType::Integer()),
+			col_ref(2, 0, "t2", "k", LogicalType::Integer())));
+		join->children.push_back(std::move(g1));
+		join->children.push_back(std::move(g2));
+
+		auto b1 = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+		b1->children.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(1, 0, "t1", "a", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Integer(1, "1"))));
+		b1->children.push_back(yaap::MakeBoundComparison(
+			">=", col_ref(1, 1, "t1", "b", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Integer(10, "10"))));
+		b1->children.push_back(make_like(col_ref(2, 1, "t2", "s", LogicalType::Varchar()), "%x"));
+
+		auto b2 = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+		b2->children.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(1, 0, "t1", "a", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Integer(2, "2"))));
+		b2->children.push_back(yaap::MakeBoundComparison(
+			">=", col_ref(1, 1, "t1", "b", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Integer(20, "20"))));
+		b2->children.push_back(make_like(col_ref(2, 1, "t2", "s", LogicalType::Varchar()), pat2));
+
+		auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+		disj->children.push_back(std::move(b1));
+		disj->children.push_back(std::move(b2));
+
+		auto filt = std::make_unique<yaap::LogicalFilter>();
+		filt->expressions.push_back(std::move(disj));
+		filt->children.push_back(std::move(join));
+		return filt;
+	};
+
+	auto find_get = [](const auto &self, const yaap::LogicalOperator *op, size_t tbl_idx)
+		-> const yaap::LogicalGet * {
+		if (!op)
+			return nullptr;
+		if (op->type == yaap::LogicalOperatorType::LOGICAL_GET)
+		{
+			const auto *g = static_cast<const yaap::LogicalGet *>(op);
+			if (g->table_index.index == tbl_idx)
+				return g;
+		}
+		for (const auto &ch : op->children)
+		{
+			if (const auto *found = self(self, ch.get(), tbl_idx))
+				return found;
+		}
+		return nullptr;
+	};
+
+	{
+		yaap::PredicatePropagation prop;
+		yaap::ScanFilterFolding fold;
+		std::unique_ptr<yaap::LogicalOperator> plan = build_cross_or_plan("%y");
+		plan = prop.Optimize(std::move(plan));
+		plan = fold.Optimize(std::move(plan));
+
+		const auto *g1 = find_get(find_get, plan.get(), 1);
+		const auto *g2 = find_get(find_get, plan.get(), 2);
+		assert(g1 != nullptr && g2 != nullptr);
+		/* t1 gets single-column ORs on both columns (a, b) plus the correlated multi-column OR envelope */
+		assert(g1->filters.size() == 3);
+		/* t2 gets single-column LIKE OR envelope */
+		assert(g2->filters.size() == 1);
+	}
+	{
+		/* Dangling trailing escape in LIKE on t2 must NOT be extracted onto t2 before the join,
+		 * while t1's exception-free envelopes remain safe to push down to t1. */
+		yaap::PredicatePropagation prop;
+		yaap::ScanFilterFolding fold;
+		std::unique_ptr<yaap::LogicalOperator> bad_plan = build_cross_or_plan("bad\\");
+		bad_plan = prop.Optimize(std::move(bad_plan));
+		bad_plan = fold.Optimize(std::move(bad_plan));
+
+		const auto *g1 = find_get(find_get, bad_plan.get(), 1);
+		const auto *g2 = find_get(find_get, bad_plan.get(), 2);
+		assert(g1 != nullptr && g2 != nullptr);
+		assert(g1->filters.size() == 3 && g2->filters.empty());
+	}
+
+	/* 2. UniqueKeyInfo propagation, one-sided expr(L)=col_R cardinality & fresh LogicalProjection stats */
+	class UniqueKeyStatsProvider final : public yaap::StatsProvider {
+	public:
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		{
+			out.stats_initialized = true;
+			out.table_name = get.table_name;
+			auto add_col = [&](size_t idx, const std::string &nm, size_t base_card, size_t ndv) {
+				yaap::ColumnStats c{};
+				c.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{idx}};
+				c.base_cardinality = base_card;
+				c.base_table_index = get.table_index.index;
+				c.has_stats = true;
+				c.has_catalog_stats = true;
+				c.distinct.distinct_count = ndv;
+				c.base_distinct_count = ndv;
+				c.filtered_distinct_count = ndv;
+				out.column_distinct_count.push_back(c.distinct);
+				out.column_names.push_back(nm);
+				out.column_stats[yaap::MakeColumnBindingKey(c.binding)] = c;
+			};
+
+			if (get.table_index.index == 1) /* su: 10,000 rows, PK(su_suppkey) */
+			{
+				out.cardinality = 10000;
+				add_col(0, "su_suppkey", 10000, 10000);
+				add_col(1, "su_nationkey", 10000, 5);
+				yaap::UniqueKeyInfo uk;
+				uk.columns.push_back(yaap::MakeColumnBindingKey(
+					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{0}}));
+				uk.domain_cardinality = 10000;
+				out.unique_keys.push_back(std::move(uk));
+			}
+			else if (get.table_index.index == 2) /* st: 10,000,000 rows, composite PK(s_w_id, s_i_id) */
+			{
+				out.cardinality = 10000000;
+				add_col(0, "s_w_id", 10000000, 100);
+				add_col(1, "s_i_id", 10000000, 100000);
+				yaap::UniqueKeyInfo uk;
+				uk.columns.push_back(yaap::MakeColumnBindingKey(
+					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{0}}));
+				uk.columns.push_back(yaap::MakeColumnBindingKey(
+					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{1}}));
+				uk.domain_cardinality = 10000000;
+				out.unique_keys.push_back(std::move(uk));
+			}
+			else /* ol / l2: 30,000,000 rows */
+			{
+				out.cardinality = 30000000;
+				add_col(0, "ol_w_id", 30000000, 100);
+				add_col(1, "ol_i_id", 30000000, 100000);
+			}
+			return true;
+		}
+
+		double EstimateComparisonSelectivity(
+			const yaap::ColumnStats &,
+			const yaap::BoundConstantExpression *,
+			const std::string &) const override
+		{
+			return 0.20; /* filters su from 10,000 -> 2,000 */
+		}
+
+		double EstimateCombinedSelectivity(
+			const yaap::ColumnStats &,
+			const std::vector<yaap::ColumnFilterConstraint> &) const override
+		{
+			return -1.0;
+		}
+	};
+
+	{
+		auto g_su = make_get(1, "su", {{"su_suppkey", LogicalType::Integer()},
+									   {"su_nationkey", LogicalType::Integer()}});
+		g_su->filters.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(1, 1, "su", "su_nationkey", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Integer(1, "1"))));
+		auto g_st = make_get(2, "st", {{"s_w_id", LogicalType::Integer()},
+									   {"s_i_id", LogicalType::Integer()}});
+		auto g_ol = make_get(3, "ol", {{"ol_w_id", LogicalType::Integer()},
+									   {"ol_i_id", LogicalType::Integer()}});
+
+		/* Initial bad join order: (ol JOIN st) JOIN su, wrapped in LogicalProjection with stale 99B rows */
+		auto j1 = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		j1->conditions.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(3, 0, "ol", "ol_w_id", LogicalType::Integer()),
+			col_ref(2, 0, "st", "s_w_id", LogicalType::Integer())));
+		j1->conditions.push_back(yaap::MakeBoundComparison(
+			"=", col_ref(3, 1, "ol", "ol_i_id", LogicalType::Integer()),
+			col_ref(2, 1, "st", "s_i_id", LogicalType::Integer())));
+		j1->children.push_back(std::move(g_ol));
+		j1->children.push_back(std::move(g_st));
+
+		auto j2 = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		auto expr_lhs = yaap::MakeBoundBinaryArith(
+			"+", col_ref(2, 0, "st", "s_w_id", LogicalType::Integer()),
+			col_ref(2, 1, "st", "s_i_id", LogicalType::Integer()));
+		j2->conditions.push_back(yaap::MakeBoundComparison(
+			"=", std::move(expr_lhs),
+			col_ref(1, 0, "su", "su_suppkey", LogicalType::Integer())));
+		j2->children.push_back(std::move(j1));
+		j2->children.push_back(std::move(g_su));
+
+		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{10});
+		proj->estimated_cardinality = 99999999999ULL; /* stale pre-rewrite estimate */
+		proj->output_names = {"ol_w_id"};
+		proj->expressions.push_back(col_ref(3, 0, "ol", "ol_w_id", LogicalType::Integer()));
+		proj->children.push_back(std::move(j2));
+
+		UniqueKeyStatsProvider stats;
+		yaap::LogicalOptimizer opt(&stats);
+		auto optimized = opt.Optimize(std::move(proj));
+		assert(optimized != nullptr);
+		/* su(2,000 / 10,000) x st(10M) -> 2,000,000; x ol(30M) on preserved composite PK(10M) -> 6,000,000 */
+		assert(optimized->estimated_cardinality >= 5500000 &&
+			   optimized->estimated_cardinality <= 6500000);
+	}
+}
+
 }  // namespace
 
 int
@@ -5383,6 +5626,7 @@ main()
 	TestBug29ExtractInfiniteYearSpecial();
 	TestBug30BpcharMixedComparisons();
 	TestReviewFindingsCoreKernels();
+	TestCrossTableOrEnvelopeAndUniqueKeyJoinStats();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

@@ -43,6 +43,7 @@ FULL_SUITE = [
     ('direct_output.py', []),
     ('bounded_portal.py', []),
     ('executor_instrumentation.py', []),
+    ('query_routing.py', []),
 ]
 
 NO_LLVM_SUITE = [
@@ -56,6 +57,7 @@ NO_LLVM_SUITE = [
     ('direct_output.py', []),
     ('bounded_portal.py', []),
     ('executor_instrumentation.py', []),
+    ('query_routing.py', []),
 ]
 
 

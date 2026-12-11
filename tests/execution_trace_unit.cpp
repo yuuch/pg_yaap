@@ -1,12 +1,13 @@
 /*
- * Unit tests for Layer 1 Execution Trace infrastructure:
- *   - Struct size/alignment contracts
- *   - Disabled fast-path (no allocations, no writes)
- *   - Monotonic clock & shared origin across forked worker processes
- *   - Nested Begin/End & RAII scopes
+ * Unit tests for Execution Trace & Cross-Platform Profiling (BASIC + DETAIL):
+ *   - Struct size/alignment contracts (64B YaapTraceEvent, cache-line header)
+ *   - OFF / BASIC / DETAIL dual-pointer gating (WAIT_EVENT skipped in BASIC)
+ *   - Monotonic wall + CLOCK_THREAD_CPUTIME_ID + getrusage export
+ *   - Offline nested-wait exclusive attribution invariant
+ *   - leader_participates dual-slot switch (tid=100/101 + deduplicated process_name)
  *   - Buffer full overflow accounting (dropped_count)
  *   - Abnormal worker exit preservation of published event prefix
- *   - Streaming Chrome Trace JSON export validity
+ *   - Graceful OOM degradation
  */
 extern "C" {
 #include "postgres.h"
@@ -26,6 +27,7 @@ extern "C" {
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "postgres/compat/pg_yaap_guc.h"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/execution_trace.hpp"
@@ -40,7 +42,7 @@ MemoryContext TopMemoryContext = nullptr;
 
 extern "C" {
 
-bool  pg_yaap_trace_enabled = false;
+int   pg_yaap_trace_mode = YAAP_TRACE_OFF;
 int   pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = const_cast<char *>("");
 
@@ -99,6 +101,15 @@ dsa_get_address(dsa_area *, dsa_pointer dp)
 	if (!DsaPointerIsValid(dp))
 		return nullptr;
 	return g_dsa_base + dp;
+}
+
+static uint32_t g_dsa_free_calls = 0;
+
+void
+dsa_free(dsa_area *, dsa_pointer dp)
+{
+	assert(DsaPointerIsValid(dp));
+	++g_dsa_free_calls;
 }
 
 bool superuser(void) { return true; }
@@ -191,7 +202,7 @@ struct SharedTestRegion {
 		control->plan_image_bytes = 0;
 		control->plan_image_align_pad = 0;
 		control->dsa_limit_bytes = dsa_bytes;
-		pg_atomic_init_u32(&control->trace_enabled, 0);
+		pg_atomic_init_u32(&control->trace_mode, 0);
 		control->trace_root = InvalidDsaPointer;
 
 		g_dsa_base = ptr + MAXALIGN(sizeof(PipelineSharedControl));
@@ -235,15 +246,276 @@ TestDisabledFastPath()
 {
 	SharedTestRegion region;
 	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
-	assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 2, false, 64, 1024 * 1024));
+	assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 2,
+	                                     YaapTraceLevel::OFF, 64, 1024 * 1024));
 	assert(!YaapTraceIsEnabled());
+	assert(!YaapTraceIsDetailEnabled());
 	assert(!DsaPointerIsValid(region.control->trace_root));
 	YaapTraceInstant(YaapTraceEventType::WORKER_START);
 	{
 		YaapTraceScoped scope(YaapTraceEventType::QUERY_EXECUTE);
 		(void) scope;
 	}
+	{
+		YaapTraceWaitScope w = YaapTraceWaitBegin(
+			YaapTraceCategory::IO, YaapTraceWaitKind::SPILL_WRITE, 4096);
+		assert(!w.active);
+		YaapTraceWaitEnd(&w);
+	}
 	assert(!YaapTraceIsEnabled());
+}
+
+static void
+TestBasicVsDetailGating()
+{
+	/* BASIC mode: g_yaap_trace_local != nullptr, g_yaap_trace_detail_local == nullptr. */
+	{
+		SharedTestRegion region;
+		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
+		                                    YaapTraceLevel::BASIC, 64, 1024 * 1024));
+		assert(YaapTraceIsEnabled());
+		assert(!YaapTraceIsDetailEnabled());
+
+		YaapTraceSetCurrentTask(0, 7, 1);
+		YaapTraceWaitScope w = YaapTraceWaitBegin(
+			YaapTraceCategory::IO, YaapTraceWaitKind::SPILL_WRITE, 8192);
+		assert(!w.active);
+		YaapTraceWaitEnd(&w);
+		YaapTraceClearCurrentTask();
+
+		YaapTraceInstant(YaapTraceEventType::PIPELINE_READY, YaapTraceCategory::EXECUTION, 0);
+		YaapTraceDetachProcess(false);
+
+		YaapTraceExportSummary summary{};
+		const std::string json = ExportToString(region.control, true, &summary);
+		assert(summary.exported);
+		assert(summary.trace_mode == YaapTraceLevel::BASIC);
+		assert(summary.total_events == 1);
+		assert(json.find("\"format_version\":2") != std::string::npos);
+		assert(json.find("\"trace_mode\":\"basic\"") != std::string::npos);
+		assert(json.find("Wait: Spill Write") == std::string::npos);
+	}
+
+	/* DETAIL mode: both pointers non-null; wait inherits current pipeline_id & task_id. */
+	{
+		SharedTestRegion region;
+		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
+		                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
+		assert(YaapTraceIsEnabled());
+		assert(YaapTraceIsDetailEnabled());
+
+		YaapTraceSetCurrentTask(1, 42, 3);
+		YaapTraceWaitScope w = YaapTraceWaitBegin(
+			YaapTraceCategory::IO, YaapTraceWaitKind::SPILL_WRITE, 16384);
+		assert(w.active);
+		::usleep(500);
+		YaapTraceWaitEnd(&w);
+		YaapTraceClearCurrentTask();
+		YaapTraceDetachProcess(false);
+
+		YaapTraceExportSummary summary{};
+		const std::string json = ExportToString(region.control, true, &summary);
+		assert(summary.exported);
+		assert(summary.trace_mode == YaapTraceLevel::DETAIL);
+		assert(summary.total_events == 1);
+		assert(json.find("\"trace_mode\":\"detail\"") != std::string::npos);
+		assert(json.find("\"Wait: Spill Write\"") != std::string::npos);
+		assert(json.find("\"wait_kind\":\"spill_write\"") != std::string::npos);
+		assert(json.find("\"pipeline_id\":1") != std::string::npos);
+		assert(json.find("\"task_id\":42") != std::string::npos);
+		assert(json.find("\"bytes\":16384") != std::string::npos);
+		assert(json.find("\"tts\":") != std::string::npos);
+		assert(json.find("\"tdur\":") != std::string::npos);
+	}
+}
+
+static void
+TestOfflineNestedWaitExclusiveAttribution()
+{
+	/*
+	 * Deterministic synthetic timeline on Worker 0 (Pipeline 0, Task 0):
+	 *   Task:         wall=[1000, 11000] (dur=10000), cpu=[100, 3100] (dur=3000)
+	 *                 => total off_cpu_budget = 7000
+	 *   Outer wait:   MEMORY_EVICT wall=[2000, 8000] (dur=6000), cpu=[500, 1500] (dur=1000)
+	 *   Inner wait:   SPILL_WRITE  wall=[3000, 7000] (dur=4000), cpu=[700, 1000] (dur=300)
+	 *
+	 * Expected exclusive attribution:
+	 *   Inner (SPILL_WRITE):  excl_wall = 4000, excl_cpu = 300  => off_cpu = 3700
+	 *   Outer (MEMORY_EVICT): excl_wall = 6000 - 4000 = 2000,
+	 *                         excl_cpu  = 1000 - 300  = 700  => off_cpu = 1300
+	 *   wait_cpu    = 300 + 700 = 1000
+	 *   compute_cpu = 3000 - 1000 = 2000
+	 *   unattributed_off_cpu = 7000 - (3700 + 1300) = 2000
+	 *   Sum check: compute_cpu(2000) + wait_cpu(1000) + spill_write(3700)
+	 *              + memory_evict(1300) + unattributed_off_cpu(2000) == 10000 == task_wall!
+	 */
+	SharedTestRegion region;
+	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
+	                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
+	assert(YaapTraceAttachProcess(region.control, fake_dsa, 0, ::getpid()));
+
+	const uint64_t base_wall = g_yaap_trace_local->origin_ns;
+	const uint64_t base_cpu  = g_yaap_trace_local->cpu_origin_ns;
+
+	auto tp = [&](uint64_t w_off, uint64_t c_off) {
+		YaapTraceTimePoint p{};
+		p.monotonic_ns = base_wall + w_off;
+		p.cpu_ns       = base_cpu + c_off;
+		p.cpu_valid    = true;
+		return p;
+	};
+
+	/* Record inner wait, then outer wait, then task (mirrors real execution end order). */
+	YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
+	                            YaapTraceCategory::IO,
+	                            0, 0,
+	                            tp(3000, 700), tp(7000, 1000),
+	                            65536, YaapTraceWaitKind::SPILL_WRITE);
+	YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
+	                            YaapTraceCategory::MEMORY,
+	                            0, 0,
+	                            tp(2000, 500), tp(8000, 1500),
+	                            65536, YaapTraceWaitKind::MEMORY_EVICT);
+	YaapTraceRecordDurationImpl(YaapTraceEventType::TASK_EXECUTE,
+	                            YaapTraceCategory::EXECUTION,
+	                            0, 0,
+	                            tp(1000, 100), tp(11000, 3100),
+	                            YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
+
+	YaapTraceDetachProcess(false);
+
+	YaapTraceExportSummary summary{};
+	const std::string json = ExportToString(region.control, true, &summary);
+	assert(summary.exported);
+	assert(summary.total_events == 3);
+	assert(json.find("\"task_wall_ns\":10000") != std::string::npos);
+	assert(json.find("\"task_cpu_ns\":3000") != std::string::npos);
+	assert(json.find("\"compute_cpu_ns\":2000") != std::string::npos);
+	assert(json.find("\"wait_cpu_ns\":1000") != std::string::npos);
+	assert(json.find("\"spill_write\":3700") != std::string::npos);
+	assert(json.find("\"memory_evict\":1300") != std::string::npos);
+	assert(json.find("\"unattributed_off_cpu_ns\":2000") != std::string::npos);
+
+	/*
+	 * Same-tick tie-breaker test (e.g. ARM64 41.67ns clock tick where outer
+	 * MEMORY_EVICT and inner SPILL_WRITE share identical start_ns & duration_ns,
+	 * plus nested vs top-level OUTPUT_EMIT CPU accounting):
+	 *   Inner SPILL_WRITE recorded first (smaller event_idx), outer MEMORY_EVICT
+	 *   recorded second (larger event_idx). Entire wait must attribute to inner
+	 *   SPILL_WRITE (excl_wall=4000, off_cpu=3600) and 0 to outer MEMORY_EVICT!
+	 */
+	{
+		SharedTestRegion tick_region;
+		assert(YaapTraceInitQueryWithConfig(tick_region.control, fake_dsa, 1,
+		                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
+		assert(YaapTraceAttachProcess(tick_region.control, fake_dsa, 0, ::getpid()));
+		const uint64_t bw = g_yaap_trace_local->origin_ns;
+		const uint64_t bc = g_yaap_trace_local->cpu_origin_ns;
+		auto mk = [&](uint64_t w_off, uint64_t c_off) {
+			YaapTraceTimePoint p{};
+			p.monotonic_ns = bw + w_off;
+			p.cpu_ns       = bc + c_off;
+			p.cpu_valid    = true;
+			return p;
+		};
+		/* Inner SPILL_WRITE ends first, outer MEMORY_EVICT ends second on same tick. */
+		YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
+		                            YaapTraceCategory::IO, 0, 0,
+		                            mk(2000, 500), mk(6000, 900),
+		                            4096, YaapTraceWaitKind::SPILL_WRITE);
+		YaapTraceRecordDurationImpl(YaapTraceEventType::WAIT_EVENT,
+		                            YaapTraceCategory::MEMORY, 0, 0,
+		                            mk(2000, 500), mk(6000, 900),
+		                            4096, YaapTraceWaitKind::MEMORY_EVICT);
+		/* Nested OUTPUT_EMIT inside TASK_EXECUTE must NOT double-count query_cpu_ns. */
+		YaapTraceRecordDurationImpl(YaapTraceEventType::OUTPUT_EMIT,
+		                            YaapTraceCategory::EXECUTION, 0, 0,
+		                            mk(6500, 1000), mk(7500, 1500), 0);
+		YaapTraceRecordDurationImpl(YaapTraceEventType::TASK_EXECUTE,
+		                            YaapTraceCategory::EXECUTION, 0, 0,
+		                            mk(1000, 100), mk(8000, 2100),
+		                            YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
+		/* Top-level OUTPUT_EMIT outside TASK_EXECUTE MUST add 600ns to query_cpu_ns. */
+		YaapTraceRecordDurationImpl(YaapTraceEventType::OUTPUT_EMIT,
+		                            YaapTraceCategory::EXECUTION, 0, 0,
+		                            mk(8500, 2200), mk(9500, 2800), 0);
+		YaapTraceDetachProcess(false);
+
+		YaapTraceExportSummary tick_summary{};
+		const std::string tick_json = ExportToString(tick_region.control, true, &tick_summary);
+		assert(tick_summary.exported);
+		/* task_cpu = 2000, nested emit (500) ignored, top-level emit (600) added => 2600. */
+		assert(tick_summary.query_cpu_ns == 2600);
+		assert(tick_json.find("\"wait_off_cpu_by_kind_ns\":{\"spill_write\":3600}") != std::string::npos);
+	}
+}
+
+static void
+TestLeaderParticipatesDualSlot()
+{
+	SharedTestRegion region;
+	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
+	                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
+
+	const pid_t self_pid = ::getpid();
+	YaapTraceScope query_scope = YaapTraceBegin(YaapTraceEventType::QUERY_EXECUTE);
+
+	/* Switch to Worker 0 slot (leader_participates) with the same OS PID. */
+	assert(YaapTraceAttachProcess(region.control, fake_dsa, 0, self_pid));
+	YaapTraceInstant(YaapTraceEventType::WORKER_START);
+	{
+		YaapTraceScoped task(YaapTraceEventType::TASK_EXECUTE, YaapTraceCategory::EXECUTION,
+		                     0, 0, YaapTracePackTaskArg(0, static_cast<uint8_t>(EventAction::PIPELINE_RUN)));
+		volatile uint64_t sink = 0;
+		for (int i = 0; i < 100000; ++i)
+			sink += static_cast<uint64_t>(i);
+		(void) sink;
+	}
+	YaapTraceInstant(YaapTraceEventType::WORKER_EXIT, YaapTraceCategory::EXECUTION,
+	                 YAAP_TRACE_INVALID_ID, YAAP_TRACE_INVALID_ID, 0);
+	YaapTraceDetachProcess(false);
+
+	/* Re-attach Leader Slot 0 and finish query. */
+	assert(YaapTraceAttachProcess(region.control, fake_dsa, LEADER_WORKER_INDEX, self_pid));
+	YaapTraceEnd(&query_scope);
+	YaapTraceDetachProcess(false);
+
+	/* Verify Slot 0 and Worker 0 share identical cpu_origin_ns on the same OS PID. */
+	YaapTraceSharedHeader *shared = YaapTraceResolveSharedHeader(region.control, fake_dsa);
+	assert(shared != nullptr);
+	YaapTraceBufferHeader *slot0 = YaapTraceResolveBufferHeader(shared, fake_dsa, 0);
+	YaapTraceBufferHeader *slot1 = YaapTraceResolveBufferHeader(shared, fake_dsa, 1);
+	assert(slot0->cpu_origin_ns == slot1->cpu_origin_ns);
+
+	YaapTraceExportSummary summary{};
+	const std::string json = ExportToString(region.control, true, &summary);
+	assert(summary.exported);
+	assert(summary.complete);
+	assert(summary.abnormal_processes == 0);
+	assert(summary.total_events == 4);
+	assert(json.find("\"YAAP Leader + Worker 0 (pid ") != std::string::npos);
+	assert(json.find("\"Leader Query\"") != std::string::npos);
+	assert(json.find("\"tid\":100") != std::string::npos);
+	assert(json.find("\"rusage\":{") != std::string::npos);
+
+	/* Simulate abort while attached to Worker 0: same OS PID must count as 1 abnormal process. */
+	{
+		SharedTestRegion ab_region;
+		assert(YaapTraceInitQueryWithConfig(ab_region.control, fake_dsa, 1,
+		                                    YaapTraceLevel::DETAIL, 64, 1024 * 1024));
+		assert(YaapTraceAttachProcess(ab_region.control, fake_dsa, 0, self_pid));
+		YaapTraceDetachProcess(true);
+		YaapTraceExportSummary ab_summary{};
+		const std::string ab_json = ExportToString(ab_region.control, false, &ab_summary);
+		assert(ab_summary.exported);
+		assert(!ab_summary.complete);
+		assert(ab_summary.abnormal_processes == 1);
+		assert(ab_json.find("\"abnormal_processes\":1") != std::string::npos);
+	}
 }
 
 static void
@@ -252,7 +524,8 @@ TestNestedScopesAndOverflow()
 	SharedTestRegion region;
 	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
 	/* Tiny capacity of 4 events to deterministically exercise buffer overflow. */
-	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1, true, 4, 1024 * 1024));
+	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, 1,
+	                                    YaapTraceLevel::BASIC, 4, 1024 * 1024));
 	assert(YaapTraceIsEnabled());
 
 	{
@@ -263,7 +536,7 @@ TestNestedScopesAndOverflow()
 			YaapTraceInstant(YaapTraceEventType::PIPELINE_SCHEDULE, YaapTraceCategory::SCHEDULER, 0,
 			                 YAAP_TRACE_INVALID_ID, 2);
 		}
-		/* 3 events recorded so far; outer adds 4th. Now emit 3 more -> dropped! */
+		/* 3 events recorded so far; outer adds 4th. Now emit 2 more -> dropped! */
 		YaapTraceInstant(YaapTraceEventType::PIPELINE_FINISH, YaapTraceCategory::EXECUTION, 0);
 		YaapTraceInstant(YaapTraceEventType::EVENT_FINISH, YaapTraceCategory::SCHEDULER, 0, 2,
 		                 YaapTracePackEventArg(static_cast<uint8_t>(EventAction::SINK_FINALIZE), 1));
@@ -287,7 +560,8 @@ TestMultiprocessAndAbnormalWorkerExit()
 	constexpr int kWorkers = 4;
 	SharedTestRegion region;
 	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
-	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, kWorkers, true, 128, 4 * 1024 * 1024));
+	assert(YaapTraceInitQueryWithConfig(region.control, fake_dsa, kWorkers,
+	                                    YaapTraceLevel::BASIC, 128, 4 * 1024 * 1024));
 
 	const uint64_t t_before = YaapTraceNow();
 	YaapTraceScope query_scope = YaapTraceBegin(YaapTraceEventType::QUERY_EXECUTE);
@@ -359,12 +633,29 @@ TestMultiprocessAndAbnormalWorkerExit()
 static void
 TestGracefulOomDegradation()
 {
-	/* Tiny DSA area (128 bytes) cannot fit trace structures; must degrade safely. */
-	SharedTestRegion region(256);
-	dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
-	assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 4, true, 1024, 1024 * 1024));
-	assert(!YaapTraceIsEnabled());
-	assert(pg_atomic_read_u32(&region.control->trace_enabled) == 0);
+	/* 1. Tiny DSA area (256 bytes) rejected by budget check before allocation. */
+	{
+		SharedTestRegion region(256);
+		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 4,
+		                                     YaapTraceLevel::DETAIL, 1024, 1024 * 1024));
+		assert(!YaapTraceIsEnabled());
+		assert(!YaapTraceIsDetailEnabled());
+		assert(pg_atomic_read_u32(&region.control->trace_mode) == 0);
+	}
+	/* 2. Mid-init OOM on events_dp rolls back shared_dp and raw_headers_dp via dsa_free. */
+	{
+		SharedTestRegion region(64 * 1024);
+		/* Inflate dsa_limit_bytes so budget check passes, then physical 64KB mmap OOMs on events_dp. */
+		region.control->dsa_limit_bytes = 16 * 1024 * 1024;
+		dsa_area *fake_dsa = reinterpret_cast<dsa_area *>(0x1);
+		g_dsa_free_calls = 0;
+		assert(!YaapTraceInitQueryWithConfig(region.control, fake_dsa, 2,
+		                                     YaapTraceLevel::DETAIL, 2048, 16 * 1024 * 1024));
+		assert(g_dsa_free_calls == 2);
+		assert(!YaapTraceIsEnabled());
+		assert(pg_atomic_read_u32(&region.control->trace_mode) == 0);
+	}
 }
 
 }  /* namespace */
@@ -374,6 +665,9 @@ main()
 {
 	::alarm(30);
 	TestDisabledFastPath();
+	TestBasicVsDetailGating();
+	TestOfflineNestedWaitExclusiveAttribution();
+	TestLeaderParticipatesDualSlot();
 	TestNestedScopesAndOverflow();
 	TestMultiprocessAndAbnormalWorkerExit();
 	TestGracefulOomDegradation();

@@ -1,5 +1,6 @@
 #include "runtime/execution_slots.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
+#include "common/trace_probe.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -30,7 +31,10 @@ class ScopedLWLockGuard {
 public:
 	ScopedLWLockGuard(LWLock *lock, LWLockMode mode) : lock_(lock)
 	{
-		yaap::postgres::InvokePgKernelCall([&]() { LWLockAcquire(lock_, mode); });
+		yaap::postgres::InvokePgKernelCall([&]() {
+			::pg_yaap::pipeline::YaapLWLockAcquireTraced(
+				lock_, mode, ::pg_yaap::pipeline::YaapTraceLockSite::TOP_N);
+		});
 		held_ = true;
 	}
 

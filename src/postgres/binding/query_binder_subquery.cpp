@@ -896,7 +896,9 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_COLUMN_REF:
 		{
 			auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
-			ss << "col:" << column->table_name << "." << column->column_name;
+			ss << "col:" << column->binding.table_index.index << "."
+			   << column->binding.column_index.index << ":"
+			   << column->table_name << "." << column->column_name;
 			break;
 		}
 		case yaap::ExpressionType::BOUND_CONSTANT:

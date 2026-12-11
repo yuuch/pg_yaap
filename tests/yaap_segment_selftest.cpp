@@ -9,6 +9,7 @@ extern "C" {
 #include <cstring>
 
 #include "common/dsa_allocation.hpp"
+#include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "buffer_manager/yaap_segmented_tdc.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
@@ -16,6 +17,46 @@ extern "C" {
 extern "C" {
 PG_MODULE_MAGIC;
 }
+
+namespace pg_yaap::pipeline {
+
+YaapTraceLocalState *g_yaap_trace_local = nullptr;
+YaapTraceLocalState *g_yaap_trace_detail_local = nullptr;
+
+void
+YaapTraceRecordInstantImpl(YaapTraceEventType,
+                           YaapTraceCategory,
+                           uint32_t,
+                           uint32_t,
+                           uint64_t) noexcept
+{
+}
+
+void
+YaapTraceRecordDurationImpl(YaapTraceEventType,
+                            YaapTraceCategory,
+                            uint32_t,
+                            uint32_t,
+                            const YaapTraceTimePoint &,
+                            const YaapTraceTimePoint &,
+                            uint64_t,
+                            YaapTraceWaitKind) noexcept
+{
+}
+
+void
+YaapTraceRecordDurationWallImpl(YaapTraceEventType,
+                                YaapTraceCategory,
+                                uint32_t,
+                                uint32_t,
+                                uint64_t,
+                                uint64_t,
+                                uint64_t,
+                                YaapTraceWaitKind) noexcept
+{
+}
+
+}  // namespace pg_yaap::pipeline
 
 /* Regression: unrelated resident data above 75% must not empty all probe
  * tails. Quota exhaustion and actual allocation pressure must still flush. */

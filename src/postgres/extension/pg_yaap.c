@@ -1,6 +1,11 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/relation.h"
+#include "access/table.h"
+#include "access/transam.h"
+#include "catalog/pg_index.h"
+#include "catalog/pg_type_d.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
@@ -14,8 +19,11 @@
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/params.h"
+#include "nodes/primnodes.h"
 #include "nodes/readfuncs.h"
 #include "optimizer/planner.h"
+#include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
@@ -23,7 +31,10 @@
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -364,6 +375,1025 @@ pg_yaap_is_simple_table_free_query(const Query *parse)
 	return list_length(parse->targetList) == 1;
 }
 
+#define YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS INT64CONST(1000)
+#define YAAP_INLINE_VISITED_CTES 16
+
+typedef struct YaapQueryScope
+{
+	const Query *query;
+	const struct YaapQueryScope *parent;
+} YaapQueryScope;
+
+typedef struct YaapQueryTreeProfile
+{
+	const YaapQueryScope *current_scope;
+	ParamListInfo bound_params;
+	int			user_rel_refs;
+	int			catalog_rel_refs;
+	int			other_from_refs;
+	bool		has_olap_feature;
+	bool		has_pg_only_feature;
+	const CommonTableExpr *inline_visited_ctes[YAAP_INLINE_VISITED_CTES];
+	int			num_inline_visited_ctes;
+	List	   *extra_visited_ctes;
+} YaapQueryTreeProfile;
+
+static bool pg_yaap_profile_query_tree_walker(Node *node, void *context);
+
+static const Node *
+pg_yaap_unwrap_int_coercion(const Node *expr)
+{
+	while (expr != NULL)
+	{
+		if (IsA(expr, RelabelType))
+		{
+			const RelabelType *rt = (const RelabelType *) expr;
+
+			if (rt->resulttype == INT8OID ||
+				rt->resulttype == INT4OID ||
+				rt->resulttype == INT2OID)
+			{
+				expr = (const Node *) rt->arg;
+				continue;
+			}
+			break;
+		}
+		if (IsA(expr, FuncExpr))
+		{
+			const FuncExpr *fe = (const FuncExpr *) expr;
+
+			if ((fe->funcformat == COERCE_IMPLICIT_CAST ||
+				 fe->funcformat == COERCE_EXPLICIT_CAST) &&
+				(fe->funcresulttype == INT8OID ||
+				 fe->funcresulttype == INT4OID ||
+				 fe->funcresulttype == INT2OID) &&
+				list_length(fe->args) == 1)
+			{
+				expr = (const Node *) linitial(fe->args);
+				continue;
+			}
+			break;
+		}
+		break;
+	}
+	return expr;
+}
+
+static bool
+pg_yaap_extract_int_datum(Oid typid, Datum value, int64 *out_val)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			*out_val = (int64) DatumGetInt16(value);
+			return true;
+		case INT4OID:
+			*out_val = (int64) DatumGetInt32(value);
+			return true;
+		case INT8OID:
+			*out_val = DatumGetInt64(value);
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+pg_yaap_try_extract_limit_clause_bound(const Node *expr,
+									   ParamListInfo bound_params,
+									   int64 *out_val,
+									   bool *out_is_null,
+									   bool *out_is_unbound_param)
+{
+	const Node *unwrapped;
+	int64		val = 0;
+
+	if (out_val != NULL)
+		*out_val = 0;
+	if (out_is_null != NULL)
+		*out_is_null = false;
+	if (out_is_unbound_param != NULL)
+		*out_is_unbound_param = false;
+	if (expr == NULL)
+		return false;
+
+	unwrapped = pg_yaap_unwrap_int_coercion(expr);
+	if (unwrapped == NULL)
+		return false;
+
+	if (IsA(unwrapped, Const))
+	{
+		const Const *c = (const Const *) unwrapped;
+
+		if (c->constisnull)
+		{
+			if (out_is_null != NULL)
+				*out_is_null = true;
+			return false;
+		}
+		if (!pg_yaap_extract_int_datum(c->consttype, c->constvalue, &val) || val < 0)
+			return false;
+		if (out_val != NULL)
+			*out_val = val;
+		return true;
+	}
+
+	if (IsA(unwrapped, Param))
+	{
+		const Param *p = (const Param *) unwrapped;
+
+		if (p->paramkind != PARAM_EXTERN ||
+			(p->paramtype != INT2OID &&
+			 p->paramtype != INT4OID &&
+			 p->paramtype != INT8OID))
+			return false;
+
+		if (bound_params != NULL &&
+			p->paramid >= 1 &&
+			p->paramid <= bound_params->numParams)
+		{
+			ParamExternData workspace;
+			ParamExternData *prm;
+
+			if (bound_params->paramFetch != NULL)
+				prm = bound_params->paramFetch(bound_params, p->paramid, true, &workspace);
+			else
+				prm = &bound_params->params[p->paramid - 1];
+
+			if (prm != NULL &&
+				OidIsValid(prm->ptype) &&
+				(prm->pflags & PARAM_FLAG_CONST) != 0)
+			{
+				if (prm->isnull)
+				{
+					if (out_is_null != NULL)
+						*out_is_null = true;
+					return false;
+				}
+				if (!pg_yaap_extract_int_datum(prm->ptype, prm->value, &val) || val < 0)
+					return false;
+				if (out_val != NULL)
+					*out_val = val;
+				return true;
+			}
+		}
+
+		/*
+		 * Unbound external integer parameter (e.g. Generic Plan probe with
+		 * boundParams == NULL, or PL/pgSQL generic paramFetch without
+		 * PARAM_FLAG_CONST). Keep single-table non-OLAP ORDER BY ... LIMIT $n
+		 * on PostgreSQL during generic planning so YAAP's synthetic
+		 * total_cost = 1.0 never hijacks custom IndexScan plans on run 6+,
+		 * while large custom bounds (> 1000) still stay on YAAP because the
+		 * generic PG sort cost exceeds custom YAAP cost 1.0.
+		 */
+		if (out_is_unbound_param != NULL)
+			*out_is_unbound_param = true;
+		return true;
+	}
+
+	return false;
+}
+
+static bool
+pg_yaap_query_has_small_bounded_sort(const Query *q, ParamListInfo bound_params)
+{
+	int64		limit_val = 0;
+	int64		offset_val = 0;
+	bool		offset_is_null = false;
+
+	if (q == NULL || q->sortClause == NIL)
+		return true;
+	if (q->limitOption == LIMIT_OPTION_WITH_TIES || q->limitCount == NULL)
+		return false;
+	if (!pg_yaap_try_extract_limit_clause_bound(q->limitCount,
+												bound_params,
+												&limit_val,
+												NULL,
+												NULL))
+		return false;
+	if (limit_val > YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS)
+		return false;
+
+	if (q->limitOffset != NULL)
+	{
+		if (!pg_yaap_try_extract_limit_clause_bound(q->limitOffset,
+													bound_params,
+													&offset_val,
+													&offset_is_null,
+													NULL))
+		{
+			if (!offset_is_null)
+				return false;
+			offset_val = 0;
+		}
+		if (offset_val > YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS ||
+			limit_val + offset_val > YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS)
+			return false;
+	}
+	return true;
+}
+
+static bool
+pg_yaap_mark_cte_visited(YaapQueryTreeProfile *profile, const CommonTableExpr *cte)
+{
+	int			i;
+
+	for (i = 0; i < profile->num_inline_visited_ctes; i++)
+	{
+		if (profile->inline_visited_ctes[i] == cte)
+			return true;
+	}
+	if (profile->extra_visited_ctes != NIL &&
+		list_member_ptr(profile->extra_visited_ctes, cte))
+		return true;
+
+	if (profile->num_inline_visited_ctes < YAAP_INLINE_VISITED_CTES)
+		profile->inline_visited_ctes[profile->num_inline_visited_ctes++] = cte;
+	else
+		profile->extra_visited_ctes = lappend(profile->extra_visited_ctes,
+											  unconstify(CommonTableExpr *, cte));
+	return false;
+}
+
+static const CommonTableExpr *
+pg_yaap_resolve_cte(const YaapQueryScope *start_scope,
+					const char *ctename,
+					Index ctelevelsup,
+					const YaapQueryScope **out_defining_scope)
+{
+	const YaapQueryScope *scope;
+	Index		lvl;
+
+	if (out_defining_scope != NULL)
+		*out_defining_scope = NULL;
+	if (start_scope == NULL || ctename == NULL)
+		return NULL;
+
+	scope = start_scope;
+	for (lvl = 0; lvl < ctelevelsup && scope != NULL; lvl++)
+		scope = scope->parent;
+
+	if (scope != NULL && scope->query != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, scope->query->cteList)
+		{
+			const CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+			if (cte != NULL && cte->ctename != NULL &&
+				strcmp(cte->ctename, ctename) == 0)
+			{
+				if (out_defining_scope != NULL)
+					*out_defining_scope = scope;
+				return cte;
+			}
+		}
+	}
+
+	for (scope = start_scope; scope != NULL; scope = scope->parent)
+	{
+		ListCell   *lc;
+
+		if (scope->query == NULL)
+			continue;
+		foreach(lc, scope->query->cteList)
+		{
+			const CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+			if (cte != NULL && cte->ctename != NULL &&
+				strcmp(cte->ctename, ctename) == 0)
+			{
+				if (out_defining_scope != NULL)
+					*out_defining_scope = scope;
+				return cte;
+			}
+		}
+	}
+	return NULL;
+}
+
+static bool
+pg_yaap_profile_cte_ref(const RangeTblEntry *rte, YaapQueryTreeProfile *profile)
+{
+	const YaapQueryScope *defining_scope = NULL;
+	const YaapQueryScope *saved_scope;
+	const CommonTableExpr *cte;
+	bool		stop;
+
+	if (rte == NULL)
+		return false;
+	if (rte->self_reference)
+	{
+		profile->has_olap_feature = true;
+		return false;
+	}
+
+	cte = pg_yaap_resolve_cte(profile->current_scope,
+							  rte->ctename,
+							  rte->ctelevelsup,
+							  &defining_scope);
+	if (cte == NULL)
+		return false;
+
+	if (cte->search_clause != NULL || cte->cycle_clause != NULL)
+	{
+		profile->has_pg_only_feature = true;
+		return true;
+	}
+
+	if (cte->cterecursive || cte->ctematerialized == CTEMaterializeAlways)
+		profile->has_olap_feature = true;
+
+	if (pg_yaap_mark_cte_visited(profile, cte))
+	{
+		/* Referenced more than once along the live reachable query tree. */
+		profile->has_olap_feature = true;
+		return false;
+	}
+
+	if (cte->ctequery == NULL)
+		return false;
+
+	saved_scope = profile->current_scope;
+	profile->current_scope = defining_scope;
+	stop = pg_yaap_profile_query_tree_walker(cte->ctequery, profile);
+	profile->current_scope = saved_scope;
+	return stop;
+}
+
+static bool
+pg_yaap_profile_query_tree_walker(Node *node, void *context)
+{
+	YaapQueryTreeProfile *profile = (YaapQueryTreeProfile *) context;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		const Query *q = (const Query *) node;
+		const YaapQueryScope *saved_scope = profile->current_scope;
+		YaapQueryScope this_scope;
+		bool		stop;
+
+		if (q->commandType != CMD_SELECT ||
+			q->hasModifyingCTE ||
+			q->hasRowSecurity ||
+			q->hasForUpdate ||
+			q->rowMarks != NIL ||
+			q->hasTargetSRFs)
+		{
+			profile->has_pg_only_feature = true;
+			return true;
+		}
+
+		if (q->hasAggs ||
+			q->groupClause != NIL ||
+			q->groupingSets != NIL ||
+			q->havingQual != NULL ||
+			q->hasGroupRTE ||
+			q->hasWindowFuncs ||
+			q->windowClause != NIL ||
+			q->distinctClause != NIL ||
+			q->setOperations != NULL ||
+			q->hasSubLinks)
+		{
+			profile->has_olap_feature = true;
+		}
+
+		if (q->jointree != NULL && list_length(q->jointree->fromlist) > 1)
+			profile->has_olap_feature = true;
+
+		if (q->sortClause != NIL &&
+			!pg_yaap_query_has_small_bounded_sort(q, profile->bound_params))
+			profile->has_olap_feature = true;
+
+		this_scope.query = q;
+		this_scope.parent = saved_scope;
+		profile->current_scope = &this_scope;
+		stop = query_tree_walker((Query *) q,
+								 pg_yaap_profile_query_tree_walker,
+								 context,
+								 QTW_IGNORE_RANGE_TABLE |
+								 QTW_IGNORE_CTE_SUBQUERIES |
+								 QTW_IGNORE_JOINALIASES);
+		profile->current_scope = saved_scope;
+		return stop;
+	}
+
+	if (IsA(node, RangeTblRef))
+	{
+		const RangeTblRef *rtr = (const RangeTblRef *) node;
+		const Query *cur_q = profile->current_scope != NULL ?
+			profile->current_scope->query : NULL;
+
+		if (cur_q != NULL &&
+			rtr->rtindex > 0 &&
+			rtr->rtindex <= list_length(cur_q->rtable))
+		{
+			const RangeTblEntry *rte = rt_fetch(rtr->rtindex, cur_q->rtable);
+
+			if (rte->securityQuals != NIL || rte->security_barrier)
+			{
+				profile->has_pg_only_feature = true;
+				return true;
+			}
+
+			switch (rte->rtekind)
+			{
+				case RTE_RELATION:
+					if (rte->tablesample != NULL)
+						profile->has_olap_feature = true;
+					/*
+					 * System catalogs (pg_catalog) and initdb-created
+					 * information_schema base tables (e.g. sql_features) have
+					 * OIDs below FirstNormalObjectId (16384). User relations
+					 * (and tables created later by CREATE EXTENSION) have
+					 * OIDs >= FirstNormalObjectId; avoiding syscache lookups
+					 * here keeps QueryTree routing zero-overhead.
+					 */
+					if (rte->relid >= FirstNormalObjectId)
+						profile->user_rel_refs++;
+					else if (OidIsValid(rte->relid))
+						profile->catalog_rel_refs++;
+					break;
+				case RTE_SUBQUERY:
+					if (rte->subquery != NULL &&
+						pg_yaap_profile_query_tree_walker((Node *) rte->subquery, context))
+						return true;
+					break;
+				case RTE_CTE:
+					if (pg_yaap_profile_cte_ref(rte, profile))
+						return true;
+					break;
+				case RTE_JOIN:
+					profile->has_olap_feature = true;
+					break;
+				case RTE_VALUES:
+					profile->other_from_refs++;
+					if (rte->values_lists != NIL &&
+						pg_yaap_profile_query_tree_walker((Node *) rte->values_lists, context))
+						return true;
+					break;
+				case RTE_FUNCTION:
+					profile->other_from_refs++;
+					profile->has_pg_only_feature = true;
+					return true;
+				case RTE_TABLEFUNC:
+					profile->other_from_refs++;
+					profile->has_pg_only_feature = true;
+					return true;
+				case RTE_NAMEDTUPLESTORE:
+					profile->other_from_refs++;
+					profile->has_pg_only_feature = true;
+					return true;
+				default:
+					profile->other_from_refs++;
+					break;
+			}
+		}
+		return false;
+	}
+
+	if (IsA(node, JoinExpr))
+	{
+		profile->has_olap_feature = true;
+		return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+	}
+
+	if (IsA(node, SubLink))
+	{
+		const SubLink *sublink = (const SubLink *) node;
+
+		profile->has_olap_feature = true;
+		if (sublink->subselect != NULL &&
+			pg_yaap_profile_query_tree_walker(sublink->subselect, context))
+			return true;
+		if (sublink->testexpr != NULL &&
+			pg_yaap_profile_query_tree_walker(sublink->testexpr, context))
+			return true;
+		return false;
+	}
+
+	if (IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, GroupingFunc))
+		profile->has_olap_feature = true;
+
+	return expression_tree_walker(node, pg_yaap_profile_query_tree_walker, context);
+}
+
+#define YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES 1000
+#define YAAP_OLTP_MAX_TRACKED_ATTS 32
+
+typedef struct YaapOltpRelPreds
+{
+	Index		rtindex;
+	Oid			relid;
+	AttrNumber	eq_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
+	int			num_eq_const;
+	AttrNumber	lower_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
+	int			num_lower_const;
+	AttrNumber	upper_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
+	int			num_upper_const;
+	AttrNumber	eq_join_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
+	int			num_eq_join;
+} YaapOltpRelPreds;
+
+static void
+pg_yaap_record_att(AttrNumber *atts, int *count, AttrNumber attno)
+{
+	int			i;
+
+	if (attno <= 0)
+		return;
+	for (i = 0; i < *count; i++)
+	{
+		if (atts[i] == attno)
+			return;
+	}
+	if (*count < YAAP_OLTP_MAX_TRACKED_ATTS)
+		atts[(*count)++] = attno;
+}
+
+static bool
+pg_yaap_has_att(const AttrNumber *atts, int count, AttrNumber attno)
+{
+	int			i;
+
+	for (i = 0; i < count; i++)
+	{
+		if (atts[i] == attno)
+			return true;
+	}
+	return false;
+}
+
+static const Node *
+pg_yaap_unwrap_relabel(const Node *expr)
+{
+	while (expr != NULL && IsA(expr, RelabelType))
+		expr = (const Node *) ((const RelabelType *) expr)->arg;
+	return expr;
+}
+
+static bool
+pg_yaap_is_const_or_extern_param(const Node *expr)
+{
+	const Node *unwrapped = pg_yaap_unwrap_relabel(expr);
+
+	if (unwrapped == NULL)
+		return false;
+	if (IsA(unwrapped, Const))
+		return !((const Const *) unwrapped)->constisnull;
+	if (IsA(unwrapped, Param))
+		return ((const Param *) unwrapped)->paramkind == PARAM_EXTERN;
+	return false;
+}
+
+static const Var *
+pg_yaap_extract_base_var(const Node *expr)
+{
+	const Node *unwrapped = pg_yaap_unwrap_relabel(expr);
+
+	if (unwrapped != NULL && IsA(unwrapped, Var))
+	{
+		const Var  *v = (const Var *) unwrapped;
+
+		if (v->varlevelsup == 0 && v->varattno > 0)
+			return v;
+	}
+	return NULL;
+}
+
+static int
+pg_yaap_find_rel_slot(const YaapOltpRelPreds *rels, int nrels, Index rtindex)
+{
+	int			i;
+
+	for (i = 0; i < nrels; i++)
+	{
+		if (rels[i].rtindex == rtindex)
+			return i;
+	}
+	return -1;
+}
+
+static void
+pg_yaap_collect_oltp_quals(const Node *qual, YaapOltpRelPreds *rels, int nrels)
+{
+	if (qual == NULL)
+		return;
+
+	if (IsA(qual, List))
+	{
+		ListCell   *lc;
+
+		foreach(lc, (const List *) qual)
+			pg_yaap_collect_oltp_quals((const Node *) lfirst(lc), rels, nrels);
+		return;
+	}
+
+	if (IsA(qual, BoolExpr))
+	{
+		const BoolExpr *be = (const BoolExpr *) qual;
+
+		if (be->boolop == AND_EXPR)
+		{
+			ListCell   *lc;
+
+			foreach(lc, be->args)
+				pg_yaap_collect_oltp_quals((const Node *) lfirst(lc), rels, nrels);
+		}
+		return;
+	}
+
+	if (IsA(qual, OpExpr))
+	{
+		const OpExpr *op = (const OpExpr *) qual;
+		const Node *lhs;
+		const Node *rhs;
+		const Var  *lvar;
+		const Var  *rvar;
+		char	   *opname;
+
+		if (list_length(op->args) != 2)
+			return;
+		lhs = (const Node *) linitial(op->args);
+		rhs = (const Node *) lsecond(op->args);
+		opname = get_opname(op->opno);
+		if (opname == NULL)
+			return;
+
+		lvar = pg_yaap_extract_base_var(lhs);
+		rvar = pg_yaap_extract_base_var(rhs);
+
+		if (strcmp(opname, "=") == 0)
+		{
+			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].eq_const_atts,
+									   &rels[slot].num_eq_const,
+									   lvar->varattno);
+			}
+			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].eq_const_atts,
+									   &rels[slot].num_eq_const,
+									   rvar->varattno);
+			}
+			else if (lvar != NULL && rvar != NULL && lvar->varno != rvar->varno)
+			{
+				int			lslot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
+				int			rslot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
+
+				if (lslot >= 0 && rslot >= 0)
+				{
+					pg_yaap_record_att(rels[lslot].eq_join_atts,
+									   &rels[lslot].num_eq_join,
+									   lvar->varattno);
+					pg_yaap_record_att(rels[rslot].eq_join_atts,
+									   &rels[rslot].num_eq_join,
+									   rvar->varattno);
+				}
+			}
+		}
+		else if (strcmp(opname, "<") == 0 || strcmp(opname, "<=") == 0)
+		{
+			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].upper_const_atts,
+									   &rels[slot].num_upper_const,
+									   lvar->varattno);
+			}
+			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].lower_const_atts,
+									   &rels[slot].num_lower_const,
+									   rvar->varattno);
+			}
+		}
+		else if (strcmp(opname, ">") == 0 || strcmp(opname, ">=") == 0)
+		{
+			if (lvar != NULL && pg_yaap_is_const_or_extern_param(rhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, lvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].lower_const_atts,
+									   &rels[slot].num_lower_const,
+									   lvar->varattno);
+			}
+			else if (rvar != NULL && pg_yaap_is_const_or_extern_param(lhs))
+			{
+				int			slot = pg_yaap_find_rel_slot(rels, nrels, rvar->varno);
+
+				if (slot >= 0)
+					pg_yaap_record_att(rels[slot].upper_const_atts,
+									   &rels[slot].num_upper_const,
+									   rvar->varattno);
+			}
+		}
+
+		pfree(opname);
+	}
+}
+
+static bool
+pg_yaap_collect_flat_inner_rels(const Query *parse,
+								const Node *from_node,
+								YaapOltpRelPreds *rels,
+								int *nrels,
+								const Node **extra_join_qual)
+{
+	if (from_node == NULL)
+		return false;
+
+	if (IsA(from_node, RangeTblRef))
+	{
+		Index		rtindex = ((const RangeTblRef *) from_node)->rtindex;
+		const RangeTblEntry *rte;
+
+		if (*nrels >= 2 || rtindex == 0 || rtindex > (Index) list_length(parse->rtable))
+			return false;
+		rte = rt_fetch(rtindex, parse->rtable);
+		if (rte->rtekind != RTE_RELATION ||
+			rte->relid < FirstNormalObjectId ||
+			rte->tablesample != NULL)
+			return false;
+
+		memset(&rels[*nrels], 0, sizeof(YaapOltpRelPreds));
+		rels[*nrels].rtindex = rtindex;
+		rels[*nrels].relid = rte->relid;
+		(*nrels)++;
+		return true;
+	}
+
+	if (IsA(from_node, JoinExpr))
+	{
+		const JoinExpr *j = (const JoinExpr *) from_node;
+
+		if (j->jointype != JOIN_INNER || j->isNatural)
+			return false;
+		if (!pg_yaap_collect_flat_inner_rels(parse, j->larg, rels, nrels, extra_join_qual))
+			return false;
+		if (!pg_yaap_collect_flat_inner_rels(parse, j->rarg, rels, nrels, extra_join_qual))
+			return false;
+		if (j->quals != NULL)
+			*extra_join_qual = j->quals;
+		return true;
+	}
+
+	return false;
+}
+
+static void
+pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
+							bool *out_large,
+							bool *out_selective_driving,
+							bool *out_unique_join_lookup)
+{
+	Relation	rel;
+	List	   *index_oids;
+	ListCell   *lc;
+
+	*out_large = false;
+	*out_selective_driving = false;
+	*out_unique_join_lookup = false;
+
+	/*
+	 * The planner already holds AccessShareLock on every RTE_RELATION in the
+	 * query, so NoLock avoids redundant lock-table traffic.
+	 */
+	rel = table_open(rp->relid, NoLock);
+	if (rel->rd_rel->relpages < YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES)
+	{
+		table_close(rel, NoLock);
+		return;
+	}
+	*out_large = true;
+
+	index_oids = RelationGetIndexList(rel);
+	foreach(lc, index_oids)
+	{
+		Oid			idx_oid = lfirst_oid(lc);
+		Relation	idx_rel = relation_open(idx_oid, AccessShareLock);
+		Form_pg_index idx_form = idx_rel->rd_index;
+		int			nkeys;
+		int			k;
+		int			eq_const_prefix = 0;
+		bool		has_bounded_next = false;
+		bool		all_covered_by_join_or_const = true;
+		bool		uses_join_key = false;
+
+		if (idx_form == NULL ||
+			!idx_form->indisvalid ||
+			!idx_form->indisready ||
+			!idx_form->indislive ||
+			RelationGetIndexPredicate(idx_rel) != NIL)
+		{
+			relation_close(idx_rel, AccessShareLock);
+			continue;
+		}
+
+		nkeys = idx_form->indnkeyatts;
+		if (nkeys <= 0 || nkeys > INDEX_MAX_KEYS)
+		{
+			relation_close(idx_rel, AccessShareLock);
+			continue;
+		}
+
+		for (k = 0; k < nkeys; k++)
+		{
+			AttrNumber	attno = idx_form->indkey.values[k];
+
+			if (attno <= 0)
+			{
+				all_covered_by_join_or_const = false;
+				break;
+			}
+			if (k == eq_const_prefix &&
+				pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno))
+			{
+				eq_const_prefix++;
+			}
+			else if (k == eq_const_prefix && !has_bounded_next &&
+					 pg_yaap_has_att(rp->lower_const_atts, rp->num_lower_const, attno) &&
+					 pg_yaap_has_att(rp->upper_const_atts, rp->num_upper_const, attno))
+			{
+				has_bounded_next = true;
+			}
+
+			if (pg_yaap_has_att(rp->eq_join_atts, rp->num_eq_join, attno))
+				uses_join_key = true;
+			else if (!pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno))
+				all_covered_by_join_or_const = false;
+		}
+
+		if ((idx_form->indisunique && eq_const_prefix == nkeys) ||
+			eq_const_prefix >= 3 ||
+			(eq_const_prefix >= 2 && (has_bounded_next || eq_const_prefix == nkeys)))
+		{
+			*out_selective_driving = true;
+		}
+
+		if (idx_form->indisunique && all_covered_by_join_or_const && uses_join_key)
+			*out_unique_join_lookup = true;
+
+		relation_close(idx_rel, AccessShareLock);
+
+		if (*out_selective_driving && *out_unique_join_lookup)
+			break;
+	}
+
+	list_free(index_oids);
+	table_close(rel, NoLock);
+}
+
+/*
+ * Detect selective indexed OLTP queries on large tables (e.g. TPC-C Delivery,
+ * Payment/OrderStatus customer-by-name, StockLevel) that have a flat 1- or
+ * 2-table shape with an aggregate, ORDER BY, or 2-table inner join, where
+ * PostgreSQL's B-tree index scan touches only tens of rows while YAAP's
+ * full-table SeqScan would scan millions of rows.
+ */
+static bool
+pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
+{
+	YaapOltpRelPreds rels[2];
+	int			nrels = 0;
+	const Node *extra_join_qual = NULL;
+	ListCell   *lc;
+	bool		large[2] = {false, false};
+	bool		driving[2] = {false, false};
+	bool		unique_join[2] = {false, false};
+
+	if (parse == NULL ||
+		parse->commandType != CMD_SELECT ||
+		parse->jointree == NULL ||
+		parse->jointree->fromlist == NIL ||
+		parse->groupClause != NIL ||
+		parse->groupingSets != NIL ||
+		parse->havingQual != NULL ||
+		parse->hasGroupRTE ||
+		parse->hasWindowFuncs ||
+		parse->windowClause != NIL ||
+		parse->distinctClause != NIL ||
+		parse->setOperations != NULL ||
+		parse->hasSubLinks ||
+		parse->cteList != NIL)
+		return false;
+
+	foreach(lc, parse->jointree->fromlist)
+	{
+		if (!pg_yaap_collect_flat_inner_rels(parse,
+											 (const Node *) lfirst(lc),
+											 rels,
+											 &nrels,
+											 &extra_join_qual))
+			return false;
+	}
+
+	if (nrels < 1 || nrels > 2)
+		return false;
+
+	pg_yaap_collect_oltp_quals(parse->jointree->quals, rels, nrels);
+	if (extra_join_qual != NULL)
+		pg_yaap_collect_oltp_quals(extra_join_qual, rels, nrels);
+
+	if (nrels == 1)
+	{
+		if (rels[0].num_eq_const == 0)
+			return false;
+		pg_yaap_inspect_rel_indexes(&rels[0], &large[0], &driving[0], &unique_join[0]);
+		return large[0] && driving[0];
+	}
+
+	/* 2-table inner join: one selective driving index + one unique index probe. */
+	if (rels[0].num_eq_join == 0 || rels[1].num_eq_join == 0)
+		return false;
+
+	pg_yaap_inspect_rel_indexes(&rels[0], &large[0], &driving[0], &unique_join[0]);
+	if (!large[0])
+		return false;
+	pg_yaap_inspect_rel_indexes(&rels[1], &large[1], &driving[1], &unique_join[1]);
+	if (!large[1])
+		return false;
+
+	return (driving[0] && unique_join[1]) || (driving[1] && unique_join[0]);
+}
+
+static bool
+pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams)
+{
+	YaapQueryTreeProfile profile;
+	int			total_sources;
+
+	if (parse == NULL || parse->commandType != CMD_SELECT)
+		return false;
+	if (pg_yaap_routing_mode == YAAP_ROUTING_FORCE)
+		return true;
+
+	memset(&profile, 0, sizeof(profile));
+	profile.bound_params = boundParams;
+	(void) pg_yaap_profile_query_tree_walker((Node *) unconstify(Query *, parse), &profile);
+	if (profile.extra_visited_ctes != NIL)
+		list_free(profile.extra_visited_ctes);
+
+	if (profile.has_pg_only_feature)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG,
+				 "pg_yaap: routing_mode=auto bypassed query with PostgreSQL-only feature");
+		return false;
+	}
+
+	/* Table-free queries and pure system-catalog queries stay on PostgreSQL. */
+	if (profile.user_rel_refs == 0)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG,
+				 "pg_yaap: routing_mode=auto bypassed query with zero user tables (catalog_rels=%d, other_sources=%d)",
+				 profile.catalog_rel_refs,
+				 profile.other_from_refs);
+		return false;
+	}
+
+	total_sources = profile.user_rel_refs + profile.catalog_rel_refs + profile.other_from_refs;
+	if (total_sources > 1)
+		profile.has_olap_feature = true;
+
+	if (!profile.has_olap_feature)
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG,
+				 "pg_yaap: routing_mode=auto bypassed single-table non-OLAP query to PostgreSQL");
+		return false;
+	}
+
+	if (pg_yaap_is_selective_indexed_oltp_query(parse))
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG,
+				 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
+		return false;
+	}
+
+	return true;
+}
+
 void
 _PG_init(void)
 {
@@ -457,7 +1487,7 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 		return PG_YAAP_CALL_PLANNER(standard_planner, parse, query_string, cursorOptions, boundParams);
 	}
 
-	if (pg_yaap_enabled)
+	if (pg_yaap_enabled && pg_yaap_should_route_query_to_yaap(parse, boundParams))
 		(void) pg_yaap_try_build_optimizer_plan(parse, boundParams, &optimizer_bundle);
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)
@@ -549,7 +1579,8 @@ pg_yaap_ExplainOneQuery(Query *query,
 	if (pg_yaap_enabled && query != NULL && query->commandType == CMD_SELECT &&
 		query->targetList != NIL && !query->hasModifyingCTE &&
 		into == NULL && !pg_yaap_has_unsupported_cursor_options(cursorOptions) &&
-		!(es != NULL && es->analyze))
+		!(es != NULL && es->analyze) &&
+		pg_yaap_should_route_query_to_yaap(query, params))
 		(void) pg_yaap_try_build_optimizer_plan(query, params, &optimizer_bundle);
 
 	if (pg_yaap_enabled && optimizer_bundle != NULL)

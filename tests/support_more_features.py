@@ -49,6 +49,7 @@ def setup_prefix(workers=4, enabled=True, jit_deform=True, extra='', schema=None
         f"LOAD {quote(LIBRARY)};\n"
         f"SET search_path TO {schema or SCHEMA}, public;\n"
         f"SET pg_yaap.enabled = {'on' if enabled else 'off'};\n"
+        "SET pg_yaap.routing_mode = 'force';\n"
         f"SET pg_yaap.parallel_max_workers = {workers};\n"
         f"SET pg_yaap.jit = {'auto' if jit_deform else 'off'};\n"
         "SET pg_yaap.memory_limit = '256MB';\n"
@@ -4135,6 +4136,7 @@ def test_item18_wave2():
 LOAD {quote(LIBRARY)};
 SET search_path TO {SCHEMA}, public;
 SET pg_yaap.enabled = on;
+SET pg_yaap.routing_mode = 'force';
 SET pg_yaap.parallel_max_workers = {workers};
 SET pg_yaap.memory_limit = '256MB';
 SET statement_timeout = '400ms';

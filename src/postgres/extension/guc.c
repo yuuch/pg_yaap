@@ -18,13 +18,14 @@
 #endif
 
 bool pg_yaap_enabled = true;
+int pg_yaap_routing_mode = YAAP_ROUTING_AUTO;
 bool pg_yaap_trace_hooks = false;
 bool pg_yaap_trace_execution_path = false;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
 char *pg_yaap_jit_provider = NULL;
 static bool pg_yaap_jit_gucs_initialized = false;
 int pg_yaap_parallel_max_workers = 4;
-bool pg_yaap_trace_enabled = false;
+int pg_yaap_trace_mode = YAAP_TRACE_OFF;
 int pg_yaap_trace_buffer_mb = 1;
 char *pg_yaap_trace_output_dir = NULL;
 bool pg_yaap_hash_join_partition_probe = true;
@@ -36,11 +37,25 @@ int pg_yaap_memory_soft_limit_mb = -1;
 int pg_yaap_dsa_memory_limit_mb = -1;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 
+static const struct config_enum_entry yaap_routing_mode_options[] = {
+	{"auto", YAAP_ROUTING_AUTO, false},
+	{"force", YAAP_ROUTING_FORCE, false},
+	{"all", YAAP_ROUTING_FORCE, true},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry yaap_jit_mode_options[] = {
 	{"auto", YAAP_JIT_AUTO, false},
 	{"on", YAAP_JIT_AUTO, true},
 	{"off", YAAP_JIT_OFF, false},
 	{"required", YAAP_JIT_REQUIRED, false},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry yaap_trace_mode_options[] = {
+	{"off", YAAP_TRACE_OFF, false},
+	{"basic", YAAP_TRACE_BASIC, false},
+	{"detail", YAAP_TRACE_DETAIL, false},
 	{NULL, 0, false}
 };
 
@@ -250,6 +265,18 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 NULL);
 
+	DefineCustomEnumVariable("pg_yaap.routing_mode",
+							 "Query routing policy ('auto' bypasses non-OLAP and catalog/table-free queries; 'force' routes all supported SELECT queries to pg_yaap).",
+							 NULL,
+							 &pg_yaap_routing_mode,
+							 YAAP_ROUTING_AUTO,
+							 yaap_routing_mode_options,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
 	DefineCustomBoolVariable("pg_yaap.trace_hooks",
 							 "Emit log messages when pg_yaap planner/executor hooks run.",
 							 NULL,
@@ -310,11 +337,12 @@ pg_yaap_register_gucs(void)
 							NULL,
 							NULL);
 
-	DefineCustomBoolVariable("pg_yaap.trace_enabled",
-							 "Enable lightweight per-process Execution Trace recording.",
+	DefineCustomEnumVariable("pg_yaap.trace_mode",
+							 "Execution Trace and Profiling mode ('off', 'basic', 'detail').",
 							 NULL,
-							 &pg_yaap_trace_enabled,
-							 false,
+							 &pg_yaap_trace_mode,
+							 YAAP_TRACE_OFF,
+							 yaap_trace_mode_options,
 							 PGC_USERSET,
 							 0,
 							 NULL,

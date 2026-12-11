@@ -85,7 +85,10 @@ enum class OpKind : uint8_t {
 	VALUES_SCAN            = 16,
 	EXPAND_ROWS            = 17,
 	HASH_JOIN_SOURCE       = 18,
-	STREAMING_WINDOW       = 19,
+	BITMAP_HEAP_SCAN       = 19,
+	INDEX_SCAN             = 20,
+	INDEX_ONLY_SCAN        = 21,
+	STREAMING_WINDOW       = 22,
 };
 
 enum ColumnSchemaFlags : uint8_t {
@@ -467,6 +470,76 @@ SeqScanPartitionStates(SeqScanSharedPayload *payload) noexcept
 		reinterpret_cast<char *>(payload) + SeqScanPartitionStatesOffset());
 }
 
+struct BitmapScanPartitionRuntimeState {
+	dsa_pointer shared_tbm_dp;
+	BlockNumber nblocks;
+	uint8_t     tbm_empty;
+	uint8_t     _pad[3];
+};
+
+struct BitmapScanSharedPayload {
+	dsa_pointer      shared_tbm_dp;
+	pg_atomic_uint64 exact_pages;
+	pg_atomic_uint64 lossy_pages;
+	pg_atomic_uint32 next_partition;
+	BlockNumber      total_blocks;
+	uint32_t         n_partitions;
+	uint32_t         estimated_heap_pages;
+	uint8_t          wave_phase;
+	uint8_t          tbm_empty;
+	uint8_t          claim_partitions_atomically;
+	uint8_t          _pad;
+};
+
+inline size_t
+BitmapScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(BitmapScanPartitionRuntimeState);
+	return (sizeof(BitmapScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline BitmapScanPartitionRuntimeState *
+BitmapScanPartitionStates(BitmapScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<BitmapScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + BitmapScanPartitionStatesOffset());
+}
+
+struct IndexScanPartitionRuntimeState {
+	dsa_pointer pscan_dp;
+	BlockNumber nblocks;
+	uint32_t    _pad;
+};
+
+struct IndexScanSharedPayload {
+	dsa_pointer      pscan_dp;
+	pg_atomic_uint64 heap_fetches;
+	pg_atomic_uint32 next_partition;
+	BlockNumber      total_blocks;
+	uint32_t         n_partitions;
+	uint32_t         max_workers;
+	uint8_t          claim_partitions_atomically;
+	uint8_t          _pad[3];
+};
+
+inline size_t
+IndexScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(IndexScanPartitionRuntimeState);
+	return (sizeof(IndexScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline IndexScanPartitionRuntimeState *
+IndexScanPartitionStates(IndexScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<IndexScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + IndexScanPartitionStatesOffset());
+}
+
 struct HashJoinLocalBuildRegistryEntry {
 	dsa_pointer build_keys_dp;
 	dsa_pointer build_rows_dp;
@@ -659,6 +732,113 @@ struct SeqScanOpBody {
 	uint32_t                                   sample_seed;
 	uint64_t                                   sample_cutoff;
 	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
+};
+
+enum class IndexKeyBoundKindDesc : uint8_t {
+	SCALAR_CMP  = 0,
+	IN_LIST     = 1,
+	IS_NULL     = 2,
+	IS_NOT_NULL = 3,
+};
+
+struct IndexKeyArgSpec {
+	uint64_t                          inline_datum;
+	yaap::core::RelOffset             datum_bytes;
+	uint32_t                          datum_len;
+	uint16_t                          param_slot;
+	uint8_t                           is_const_null;
+	uint8_t                           is_byval;
+	int8_t                            decimal_scale;
+	uint8_t                           is_decimal;
+	uint8_t                           _pad[4];
+	yaap::postgres::PgColumnCodecSpec codec;
+};
+
+struct IndexScanKeySpec {
+	IndexKeyBoundKindDesc                 kind;
+	uint8_t                               _pad0;
+	uint16_t                              index_attno;
+	int16_t                               strategy_num;
+	uint16_t                              _pad1;
+	Oid                                   subtype_oid;
+	Oid                                   collation_oid;
+	RegProcedure                          op_func_oid;
+	Oid                                   rhs_type_oid;
+	Oid                                   array_type_oid;
+	yaap::core::RelSlice<IndexKeyArgSpec> args;
+};
+
+enum class BitmapNodeKindDesc : uint8_t {
+	INDEX_LEAF = 0,
+	BITMAP_AND = 1,
+	BITMAP_OR  = 2,
+};
+
+struct BitmapNodeSpec {
+	BitmapNodeKindDesc                     kind;
+	uint8_t                                _pad0[3];
+	Oid                                    index_oid;
+	yaap::core::RelSlice<Oid>              partition_index_oids;
+	yaap::core::RelSlice<IndexScanKeySpec> keys;
+	yaap::core::RelSlice<uint32_t>         children;
+};
+
+struct BitmapScanOpBody {
+	Oid                                        relid;
+	uint32_t                                   n_partitions;
+	uint32_t                                   bitmap_root;
+	uint32_t                                   estimated_heap_pages;
+	yaap::core::RelOffset                      output_schema;
+	yaap::core::RelSlice<FilterInputDesc>      residual_filter_inputs;
+	yaap::core::RelSlice<FilterInputDesc>      recheck_filter_inputs;
+	yaap::core::RelSlice<SeqScanPartitionDesc> partitions;
+	yaap::core::RelSlice<BitmapNodeSpec>       bitmap_nodes;
+	yaap::core::FlatExprProgramDesc            residual_filter_program;
+	yaap::core::FlatExprProgramDesc            recheck_filter_program;
+	uint16_t                                   n_residual_filter_inputs;
+	uint16_t                                   n_recheck_filter_inputs;
+	uint8_t                                    n_runtime_filters;
+	uint8_t                                    is_partitioned;
+	uint8_t                                    _pad0[2];
+	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
+};
+
+struct IndexOnlyColMapSpec {
+	uint16_t parent_attno;
+	uint16_t index_attno;
+};
+
+struct IndexScanPartitionDesc {
+	Oid      relid;
+	Oid      index_oid;
+	uint16_t n_attno_map;
+	uint16_t _pad0;
+	uint32_t attno_map_byte_delta;
+};
+
+struct IndexScanOpBody {
+	Oid                                          relid;
+	Oid                                          index_oid;
+	uint32_t                                     n_partitions;
+	uint32_t                                     estimated_heap_pages;
+	uint64_t                                     estimated_index_rows;
+	yaap::core::RelOffset                        output_schema;
+	yaap::core::RelSlice<FilterInputDesc>        residual_filter_inputs;
+	yaap::core::RelSlice<FilterInputDesc>        recheck_filter_inputs;
+	yaap::core::RelSlice<IndexScanPartitionDesc> partitions;
+	yaap::core::RelSlice<IndexScanKeySpec>       index_keys;
+	yaap::core::RelSlice<IndexOnlyColMapSpec>    index_only_cols;
+	yaap::core::FlatExprProgramDesc              residual_filter_program;
+	yaap::core::FlatExprProgramDesc              recheck_filter_program;
+	uint16_t                                     n_residual_filter_inputs;
+	uint16_t                                     n_recheck_filter_inputs;
+	uint8_t                                      n_runtime_filters;
+	uint8_t                                      is_partitioned;
+	uint8_t                                      is_index_only;
+	uint8_t                                      is_backward;
+	uint8_t                                      preserves_order;
+	uint8_t                                      _pad0[3];
+	SeqScanRuntimeFilterSpec                     runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
 struct HashAggOpBody {
@@ -905,6 +1085,8 @@ struct OpDescriptor {
 
 	union OpBodyUnion {
 		SeqScanOpBody      seq_scan;
+		BitmapScanOpBody   bitmap_scan;
+		IndexScanOpBody    index_scan;
 		DummyScanOpBody    dummy_scan;
 		ValuesScanOpBody   values_scan;
 		DelimScanOpBody    delim_scan;

@@ -265,6 +265,9 @@ FormatEpochPipelineStats(const void *plan_base,
 	auto *stage_slots = (dsa != nullptr && DsaPointerIsValid(control->stage_slots_root))
 		? static_cast<StageExecSlot *>(dsa_get_address(dsa, control->stage_slots_root))
 		: nullptr;
+	auto *channels = (dsa != nullptr && DsaPointerIsValid(control->shared_channels_root))
+		? static_cast<SharedChannelState *>(dsa_get_address(dsa, control->shared_channels_root))
+		: nullptr;
 	for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
 	{
 		const PipelineSpec &ps = pipelines[p];
@@ -293,6 +296,31 @@ FormatEpochPipelineStats(const void *plan_base,
 			out += OpKindName(op.kind);
 			out += "(rows=" + std::to_string(rows) +
 				   ", calls=" + std::to_string(calls);
+			if (channels != nullptr && op.shared_channel_id < control->num_shared_channels)
+			{
+				const dsa_pointer pdp = static_cast<dsa_pointer>(
+					pg_atomic_read_u64(&channels[op.shared_channel_id].payload_dp));
+				if (DsaPointerIsValid(pdp))
+				{
+					if (op.kind == OpKind::BITMAP_HEAP_SCAN)
+					{
+						auto *bp = static_cast<BitmapScanSharedPayload *>(dsa_get_address(dsa, pdp));
+						if (bp != nullptr)
+						{
+							out += ", exact_pages=" + std::to_string(pg_atomic_read_u64(&bp->exact_pages)) +
+								   ", lossy_pages=" + std::to_string(pg_atomic_read_u64(&bp->lossy_pages));
+						}
+					}
+					else if (op.kind == OpKind::INDEX_ONLY_SCAN)
+					{
+						auto *ip = static_cast<IndexScanSharedPayload *>(dsa_get_address(dsa, pdp));
+						if (ip != nullptr)
+						{
+							out += ", heap_fetches=" + std::to_string(pg_atomic_read_u64(&ip->heap_fetches));
+						}
+					}
+				}
+			}
 			if (control->instrument_timing != 0)
 			{
 				char ms_buf[32];
@@ -815,10 +843,15 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						CheckWorkerFailure(control, handles, cleanup);
 						if (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) == 0)
 							break;
+						auto barrier_wait = YaapTraceWaitBegin(
+							YaapTraceCategory::SYNC,
+							YaapTraceWaitKind::EPOCH_BARRIER,
+							epoch_counter);
 						int rc = WaitLatch(MyLatch,
 						                   WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
 						                   100,
 						                   wait_event_id);
+						YaapTraceWaitEnd(&barrier_wait);
 						if (rc & WL_POSTMASTER_DEATH)
 						{
 							cleanup.control = control;

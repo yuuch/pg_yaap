@@ -1971,7 +1971,10 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (it == tle_by_sortref.end() || it->second == nullptr)
 					throw yaap::UnsupportedQueryException("Missing Aggref ORDER BY target entry");
 				bool asc = true;
-				if (!pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc))
+				const Oid key_type = InvokePgKernelCall([&]() {
+					return exprType(reinterpret_cast<const ::Node *>(it->second->expr));
+				});
+				if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(key_type, sgc->sortop, &asc); }))
 					throw yaap::UnsupportedQueryException("Unsupported Aggref ORDER BY sort operator");
 				auto ok_expr = BindExpression(reinterpret_cast<::Node *>(it->second->expr));
 				if (!ok_expr)

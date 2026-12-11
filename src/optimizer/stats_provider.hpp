@@ -1,5 +1,6 @@
 #pragma once
 
+#include "optimizer/access_path.hpp"
 #include "optimizer/logical_operator.hpp"
 
 #include <memory>
@@ -31,6 +32,15 @@ public:
 	virtual double EstimateCombinedSelectivity(
 		const ColumnStats &column,
 		const std::vector<ColumnFilterConstraint> &constraints) const = 0;
+
+	virtual bool SelectTableAccessPath(
+		const TableAccessPathRequest &request,
+		TableAccessPath &out_path) const
+	{
+		(void) request;
+		(void) out_path;
+		return false;
+	}
 };
 
 void RegisterOptimizerStatsProvider(const StatsProvider *provider) noexcept;

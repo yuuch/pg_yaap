@@ -157,6 +157,31 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 				CollectLogicalTypeDeps(ct.logical_type, bundle);
 			for (const yaap::Expression *e : scan.filters)
 				CollectExprPlanDeps(e, bundle);
+			if (scan.access_path.IsIndexOrBitmap())
+			{
+				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
+					AppendUniquePlanOid(bundle.inval_func_oids, kb.op_func_id);
+					AppendUniquePlanOid(bundle.inval_type_oids, kb.rhs_type_tag);
+					AppendUniquePlanOid(bundle.inval_type_oids, kb.array_type_tag);
+					AppendUniquePlanOid(bundle.inval_type_oids, kb.subtype_tag);
+					AppendUniquePlanOid(bundle.inval_collation_oids, kb.collation_tag);
+					for (const yaap::Expression *arg : kb.args)
+						CollectExprPlanDeps(arg, bundle);
+				};
+				AppendUniquePlanOid(bundle.relation_oids, scan.access_path.index_id);
+				for (uint32_t pid : scan.access_path.partition_index_ids)
+					AppendUniquePlanOid(bundle.relation_oids, pid);
+				for (const auto &kb : scan.access_path.index_keys)
+					collect_key_deps(kb);
+				for (const auto &bn : scan.access_path.bitmap_nodes)
+				{
+					AppendUniquePlanOid(bundle.relation_oids, bn.index_id);
+					for (uint32_t pid : bn.partition_index_ids)
+						AppendUniquePlanOid(bundle.relation_oids, pid);
+					for (const auto &kb : bn.keys)
+						collect_key_deps(kb);
+				}
+			}
 			break;
 		}
 		case yaap::PhysicalOperatorType::DUMMY_SCAN:
@@ -208,6 +233,11 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::WINDOW:
 		{
 			const auto &win = static_cast<const yaap::PhysicalWindow &>(*op);
+			for (const auto &pp : win.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
 			for (const auto &we : win.window_exprs)
 			{
 				for (const yaap::Expression *e : we.args)
@@ -224,6 +254,16 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::HASH_JOIN:
 		{
 			const auto &join = static_cast<const yaap::PhysicalHashJoin &>(*op);
+			for (const auto &kp : join.left_key_projections)
+			{
+				CollectLogicalTypeDeps(kp.logical_type, bundle);
+				CollectExprPlanDeps(kp.expr, bundle);
+			}
+			for (const auto &kp : join.right_key_projections)
+			{
+				CollectLogicalTypeDeps(kp.logical_type, bundle);
+				CollectExprPlanDeps(kp.expr, bundle);
+			}
 			for (const yaap::Expression *e : join.conditions)
 				CollectExprPlanDeps(e, bundle);
 			break;
@@ -231,6 +271,11 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
 		{
 			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(*op);
+			for (const auto &pp : agg.pre_projections)
+			{
+				CollectLogicalTypeDeps(pp.logical_type, bundle);
+				CollectExprPlanDeps(pp.expr, bundle);
+			}
 			for (const yaap::Expression *e : agg.groups)
 				CollectExprPlanDeps(e, bundle);
 			for (const yaap::Expression *e : agg.expressions)

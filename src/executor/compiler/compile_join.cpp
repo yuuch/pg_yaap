@@ -882,7 +882,8 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	hj_desc.body.hash_join.n_runtime_filters = 0;
 
 	/* Push runtime Bloom + Min/Max filters from build keys to the probe-side
-	 * SEQ_SCAN whenever join semantics allow dropping unmatched probe rows. */
+	 * SEQ_SCAN, BITMAP_HEAP_SCAN, or INDEX_SCAN whenever join semantics allow
+	 * dropping unmatched probe rows. */
 	const bool runtime_filter_safe_mode =
 		!join.null_keys_match && (
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
@@ -890,7 +891,10 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_SEMI ||
 		join_mode == pg_yaap::pipeline::HashJoinMatchMode::BUILD_ANTI);
 	DraftPipeline &probe_pipe = lctx.builder->Pipeline(probe_pid);
-	bool probe_pipe_safe = probe_pipe.has_source && probe_pipe.source.kind == pipeline::OpKind::SEQ_SCAN;
+	bool probe_pipe_safe = probe_pipe.has_source &&
+		(probe_pipe.source.kind == pipeline::OpKind::SEQ_SCAN ||
+		 probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN ||
+		 probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
 	if (probe_pipe_safe)
 	{
 		for (const pipeline::OpDescriptor &mid : probe_pipe.ops)
@@ -940,11 +944,27 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN)
 				{
 					const auto *opt_scan = static_cast<const PhysicalTableScan *>(opt_cur);
-					auto &scan_body = probe_pipe.source.body.seq_scan;
-					if (scan_body.relid == opt_scan->relid &&
+					const bool is_bmp_src = (probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN);
+					const bool is_idx_src = (probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
+					const Oid src_relid = is_bmp_src
+						? probe_pipe.source.body.bitmap_scan.relid
+						: (is_idx_src
+							? probe_pipe.source.body.index_scan.relid
+							: probe_pipe.source.body.seq_scan.relid);
+					uint8_t &src_n_rfs = is_bmp_src
+						? probe_pipe.source.body.bitmap_scan.n_runtime_filters
+						: (is_idx_src
+							? probe_pipe.source.body.index_scan.n_runtime_filters
+							: probe_pipe.source.body.seq_scan.n_runtime_filters);
+					auto *src_rfs = is_bmp_src
+						? probe_pipe.source.body.bitmap_scan.runtime_filters
+						: (is_idx_src
+							? probe_pipe.source.body.index_scan.runtime_filters
+							: probe_pipe.source.body.seq_scan.runtime_filters);
+					if (src_relid == opt_scan->relid &&
 						key_ref.table_index == opt_scan->table_index &&
 						key_ref.IsValid() &&
-						scan_body.n_runtime_filters < pg_yaap::pipeline::MAX_SEQ_SCAN_RUNTIME_FILTERS)
+						src_n_rfs < pg_yaap::pipeline::MAX_SEQ_SCAN_RUNTIME_FILTERS)
 					{
 						const uint64_t est_rows = swap_sides ? left_rows : right_rows;
 						const uint16_t rf_id = lctx.builder->AddRuntimeFilter(
@@ -955,18 +975,20 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 							desc.filter_id = rf_id;
 							desc.attno = static_cast<uint16_t>(key_ref.column_index.index + 1);
 							desc.storage_phys = probe_key_col->storage_phys;
-							scan_body.runtime_filters[scan_body.n_runtime_filters++] = desc;
+							src_rfs[src_n_rfs++] = desc;
 							const uint8_t hj_rf_idx = hj_desc.body.hash_join.n_runtime_filters++;
 							hj_desc.body.hash_join.runtime_filter_ids[hj_rf_idx] = rf_id;
 							hj_desc.body.hash_join.runtime_filter_key_idx[hj_rf_idx] = static_cast<uint8_t>(key_idx);
 							if (pg_yaap_trace_hooks)
 								elog(LOG,
-									 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d",
-									 scan_body.relid,
+									 "pg_yaap: attached runtime filter relid=%u attno=%u key_idx=%zu est_rows=%llu mode=%d bmp=%d idx=%d",
+									 src_relid,
 									 static_cast<unsigned>(desc.attno),
 									 key_idx,
 									 static_cast<unsigned long long>(est_rows),
-									 static_cast<int>(join_mode));
+									 static_cast<int>(join_mode),
+									 is_bmp_src ? 1 : 0,
+									 is_idx_src ? 1 : 0);
 						}
 					}
 					break;

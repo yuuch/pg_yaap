@@ -22,15 +22,33 @@ typedef enum YaapJitMode {
 } YaapJitMode;
 #endif
 
+#ifndef YAAP_TRACE_MODE_DEFINED
+#define YAAP_TRACE_MODE_DEFINED
+typedef enum YaapTraceMode {
+	YAAP_TRACE_OFF = 0,
+	YAAP_TRACE_BASIC = 1,
+	YAAP_TRACE_DETAIL = 2
+} YaapTraceMode;
+#endif
+
+#ifndef YAAP_ROUTING_MODE_DEFINED
+#define YAAP_ROUTING_MODE_DEFINED
+typedef enum YaapRoutingMode {
+	YAAP_ROUTING_AUTO = 0,
+	YAAP_ROUTING_FORCE = 1
+} YaapRoutingMode;
+#endif
+
 struct ExplainState;
 
 extern bool pg_yaap_enabled;
+extern int pg_yaap_routing_mode;
 extern bool pg_yaap_trace_hooks;
 extern bool pg_yaap_trace_execution_path;
 extern int pg_yaap_jit_mode;
 extern char *pg_yaap_jit_provider;
 extern int pg_yaap_parallel_max_workers;
-extern bool pg_yaap_trace_enabled;
+extern int pg_yaap_trace_mode;
 extern int pg_yaap_trace_buffer_mb;
 extern char *pg_yaap_trace_output_dir;
 extern bool pg_yaap_hash_join_partition_probe;
