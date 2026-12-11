@@ -817,6 +817,147 @@ void errfinish(const char *filename, int lineno, const char *funcname)
 }
 }
 
+static void
+TestMultiWordRadixAndPdqSort()
+{
+	/* 2-word (INT64, INT64) and 3-word (INT64, INT64, INT64):
+	 * random, near-sorted (1% swaps -> PDQSort), reverse, 16-runs,
+	 * low-cardinality k1, and 4-column tiebreak (3 prefix words + 4th col tiebreak). */
+	std::mt19937_64 rng(20261213);
+	TdcColumnDesc c64{};
+	c64.kind = TdcColumnKind::INT64;
+	c64.width = 8;
+
+	/* 2-word tests (N = 10000) */
+	{
+		const uint32_t N = 10000;
+		for (int dist = 0; dist < 5; ++dist)
+		{
+			TestRowStore s;
+			s.Init({c64, c64});
+			std::vector<std::pair<int64_t, int64_t>> vals(N);
+			for (uint32_t i = 0; i < N; ++i)
+			{
+				if (dist == 0)
+					vals[i] = {static_cast<int64_t>(rng()), static_cast<int64_t>(rng())};
+				else if (dist == 1)
+					vals[i] = {static_cast<int64_t>(i / 4), static_cast<int64_t>(i)};
+				else if (dist == 2)
+					vals[i] = {static_cast<int64_t>((N - i) / 4), static_cast<int64_t>(N - i)};
+				else if (dist == 3)
+					vals[i] = {static_cast<int64_t>(rng() % 32), static_cast<int64_t>(rng() % 50000)};
+				else
+					vals[i] = {static_cast<int64_t>(i % (N / 16)), static_cast<int64_t>(i)};
+			}
+			if (dist == 1)
+			{
+				for (uint32_t k = 0; k < N / 100; ++k)
+					std::swap(vals[rng() % N], vals[rng() % N]);
+			}
+			for (uint32_t i = 0; i < N; ++i)
+			{
+				uint8_t *r = s.AddRow();
+				std::memcpy(r + s.layout->columns[0].offset, &vals[i].first, 8);
+				std::memcpy(r + s.layout->columns[1].offset, &vals[i].second, 8);
+			}
+			RunAndVerifyAdaptive(s, {
+				SortKeyDesc{InvalidOid, 0, true, false, 0},
+				SortKeyDesc{InvalidOid, 1, false, false, 0}
+			});
+		}
+	}
+
+	/* 3-word + 4th-column tiebreak test (N = 8000) */
+	{
+		const uint32_t N = 8000;
+		for (int dist = 0; dist < 3; ++dist)
+		{
+			TestRowStore s;
+			s.Init({c64, c64, c64, c64});
+			for (uint32_t i = 0; i < N; ++i)
+			{
+				int64_t v0, v1, v2, v3;
+				if (dist == 0)
+				{
+					v0 = static_cast<int64_t>(rng() % 1000);
+					v1 = static_cast<int64_t>(rng() % 1000);
+					v2 = static_cast<int64_t>(rng() % 1000);
+					v3 = static_cast<int64_t>(rng());
+				}
+				else if (dist == 1)
+				{
+					v0 = static_cast<int64_t>(rng() % 3);
+					v1 = static_cast<int64_t>(rng() % 3);
+					v2 = static_cast<int64_t>(rng() % 3);
+					v3 = static_cast<int64_t>(rng() % 500) - 250;
+				}
+				else
+				{
+					v0 = static_cast<int64_t>(i / 100);
+					v1 = static_cast<int64_t>((i / 10) % 10);
+					v2 = static_cast<int64_t>(i % 10);
+					v3 = static_cast<int64_t>(i);
+					if ((rng() % 100) == 0)
+						v0 = static_cast<int64_t>(rng() % 80);
+				}
+				uint8_t *r = s.AddRow();
+				std::memcpy(r + s.layout->columns[0].offset, &v0, 8);
+				std::memcpy(r + s.layout->columns[1].offset, &v1, 8);
+				std::memcpy(r + s.layout->columns[2].offset, &v2, 8);
+				std::memcpy(r + s.layout->columns[3].offset, &v3, 8);
+			}
+			RunAndVerifyAdaptive(s, {
+				SortKeyDesc{InvalidOid, 0, true, false, 0},
+				SortKeyDesc{InvalidOid, 1, true, false, 0},
+				SortKeyDesc{InvalidOid, 2, false, false, 0}
+			});
+			RunAndVerifyAdaptive(s, {
+				SortKeyDesc{InvalidOid, 0, true, false, 0},
+				SortKeyDesc{InvalidOid, 1, false, false, 0},
+				SortKeyDesc{InvalidOid, 2, true, false, 0},
+				SortKeyDesc{InvalidOid, 3, false, false, 0}
+			});
+		}
+	}
+
+	/* Long-prefix string tiebreak: strictly reverse, common 32B prefix + suffix,
+	 * and low-cardinality first key with constant middle bytes (singleton-bucket skip). */
+	{
+		TdcColumnDesc cs{};
+		cs.kind = TdcColumnKind::STRING_REF;
+		cs.width = sizeof(TdcStringRef);
+		const uint32_t N = 2000;
+		for (int mode = 0; mode < 3; ++mode)
+		{
+			TestRowStore s;
+			s.Init({cs});
+			for (uint32_t i = 0; i < N; ++i)
+			{
+				const uint32_t idx = (mode == 0) ? (N - 1 - i) : static_cast<uint32_t>(rng() % N);
+				auto fmt_u32 = [](uint32_t v, int width) {
+					std::string out(static_cast<size_t>(width), '0');
+					for (int p = width - 1; p >= 0; --p)
+					{
+						out[static_cast<size_t>(p)] = static_cast<char>('0' + (v % 10u));
+						v /= 10u;
+					}
+					return out;
+				};
+				std::string str;
+				if (mode == 0)
+					str = "common_prefix_24_bytes__" + fmt_u32(idx, 8);
+				else if (mode == 1)
+					str = "shared_long_url_header_0000_" + fmt_u32(idx % 500u, 6);
+				else
+					str = "g" + fmt_u32(idx % 4u, 1) + "_const_middle_segment_" + fmt_u32(idx, 8);
+				uint8_t *r = s.AddRow();
+				s.SetString(r, 0, str.data(), static_cast<uint32_t>(str.size()));
+			}
+			RunAndVerifyAdaptive(s, {SortKeyDesc{InvalidOid, 0, true, false, 0}});
+		}
+	}
+}
+
 int
 main()
 {
@@ -824,6 +965,7 @@ main()
 	TestIntervalAndTimetz();
 	TestStringsBpcharAndByteaNul();
 	TestRadixPresortedReverseAndDuplicates();
+	TestMultiWordRadixAndPdqSort();
 	TestFuzzMultiColumn();
 	TestPrefixLoserTreeAndRankSplit();
 	std::puts("prefix_sort_unit: ALL PASSED");

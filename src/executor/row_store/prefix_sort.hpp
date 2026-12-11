@@ -7,9 +7,9 @@
  *
  * Encodes sort keys into big-endian unsigned 64-bit prefix words (1, 2, or 3
  * words -> 16B / 24B / 32B SortEntry), enabling cache-local integer
- * comparisons, O(N) presorted/constant-byte detection, in-place MSD radix
- * sorting for fully normalized 8-byte keys, and Bentley-McIlroy 3-way
- * fat-partition introsort for multi-word / tiebreak keys.
+ * comparisons, O(N) presorted/near-sorted/constant-byte detection, in-place
+ * 1/2/3-word MSD radix sorting (with singleton-bucket fast skip), and
+ * Orson Peters' PDQSort for near-sorted inputs and equal-prefix tiebreaks.
  */
 
 #include <algorithm>
@@ -722,9 +722,11 @@ private:
 
 /* -------------------------------------------------------------------------
  * PrefixSortKernel:
- *   1. O(N) presorted / reverse-sorted / constant-byte prescan.
- *   2. In-place MSD Radix Sort (American Flag) for 1-word normalized keys.
- *   3. Bentley-McIlroy 3-way Fat-Partition Introsort for multi-word / tiebreak.
+ *   1. O(N) presorted / reverse-sorted / near-sorted / constant-byte prescan.
+ *   2. PDQSort (Orson Peters' pattern-defeating quicksort) for near-sorted
+ *      inputs, non-prefix-encoded keys, and tiebreak buckets.
+ *   3. In-place Multi-word MSD Radix Sort (American Flag, 1/2/3 words) with
+ *      constant-byte skipping for general unsorted keys.
  * ------------------------------------------------------------------------- */
 class PrefixSortKernel {
 public:
@@ -737,28 +739,31 @@ public:
 		if (n <= 1)
 			return;
 
+		auto norm_less = [](const PrefixSortEntry<NWords> &a,
+		                    const PrefixSortEntry<NWords> &b) noexcept {
+			return prefix_detail::PrefixLess(a, b);
+		};
+
 		if (is_fully_normalized)
 		{
-			auto norm_less = [](const PrefixSortEntry<NWords> &a,
-			                    const PrefixSortEntry<NWords> &b) noexcept {
-				return prefix_detail::PrefixLess(a, b);
-			};
-
-			/* O(N) prescan: detect already-sorted, strictly reverse-sorted, and diff mask. */
-			bool sorted = true;
+			/* O(N) prescan: detect sorted, reverse-sorted, near-sorted, and per-word diff masks. */
+			size_t inversions = 0;
 			bool rev_sorted = true;
-			uint64_t diff_w0 = 0;
-			const uint64_t first_w0 = entries[0].words[0];
+			uint64_t diff_masks[NWords];
+			for (size_t w = 0; w < NWords; ++w)
+				diff_masks[w] = 0;
+
 			for (size_t i = 1; i < n; ++i)
 			{
-				diff_w0 |= (entries[i].words[0] ^ first_w0);
+				for (size_t w = 0; w < NWords; ++w)
+					diff_masks[w] |= (entries[i].words[w] ^ entries[0].words[w]);
 				const int c = prefix_detail::ComparePrefixWords(entries[i - 1], entries[i]);
 				if (c > 0)
-					sorted = false;
+					++inversions;
 				else if (c < 0)
 					rev_sorted = false;
 			}
-			if (sorted)
+			if (inversions == 0)
 				return;
 			if (rev_sorted)
 			{
@@ -766,17 +771,21 @@ public:
 				return;
 			}
 
-			if constexpr (NWords == 1)
+			/* Near-sorted inputs (<= ~3% adjacent inversions): PDQSort's partial
+			 * insertion sort finishes in near-linear time without radix passes. */
+			if (n < 128 || inversions <= (n >> 5))
 			{
-				if (n >= 256 && diff_w0 != 0)
-				{
-					MsdRadixSort64(entries, n, 56, diff_w0);
-					return;
-				}
+				PdqSort(entries, n, norm_less);
+				return;
 			}
 
-			int depth_limit = 2 * FloorLog2(n);
-			IntroSort3Way(entries, n, depth_limit, norm_less);
+			uint64_t any_diff = 0;
+			for (size_t w = 0; w < NWords; ++w)
+				any_diff |= diff_masks[w];
+			if (any_diff == 0)
+				return;
+
+			MsdRadixSortNormalized<NWords>(entries, n, 0, 56, diff_masks);
 			return;
 		}
 
@@ -789,24 +798,70 @@ public:
 			return tiebreak_less(a.ref, b.ref);
 		};
 
-		/* O(N) already-sorted check (common on pre-ordered scans / partitions). */
-		bool sorted = true;
+		/* O(N) prescan on prefix words + exact tiebreak to detect already-sorted,
+		 * strictly reverse-sorted, near-sorted, and per-word diff_masks.
+		 * Once inversions exceed the near-sorted budget (n >> 5) and strict
+		 * reverse order is ruled out, stop calling expensive tiebreak_less. */
+		const size_t inv_budget = (n >> 5);
+		size_t inversions = 0;
+		bool rev_strict = true;
+		uint64_t diff_masks[NWords];
+		for (size_t w = 0; w < NWords; ++w)
+			diff_masks[w] = 0;
 		for (size_t i = 1; i < n; ++i)
 		{
-			if (full_less(entries[i], entries[i - 1]))
+			for (size_t w = 0; w < NWords; ++w)
+				diff_masks[w] |= (entries[i].words[w] ^ entries[0].words[w]);
+			if (inversions <= inv_budget || rev_strict)
 			{
-				sorted = false;
-				break;
+				const int c = prefix_detail::ComparePrefixWords(entries[i - 1], entries[i]);
+				if (c > 0)
+				{
+					++inversions;
+				}
+				else if (c < 0)
+				{
+					rev_strict = false;
+				}
+				else
+				{
+					if (tiebreak_less(entries[i].ref, entries[i - 1].ref))
+						++inversions;
+					else
+						rev_strict = false;
+				}
 			}
 		}
-		if (sorted)
+		if (inversions == 0)
 			return;
+		if (rev_strict)
+		{
+			std::reverse(entries, entries + n);
+			return;
+		}
 
-		int depth_limit = 2 * FloorLog2(n);
-		IntroSort3Way(entries, n, depth_limit, full_less);
+		uint64_t any_diff = 0;
+		for (size_t w = 0; w < NWords; ++w)
+			any_diff |= diff_masks[w];
+
+		if (n < 128 || any_diff == 0 || inversions <= inv_budget)
+		{
+			PdqSort(entries, n, full_less);
+			return;
+		}
+
+		auto ref_less = [&](const PrefixSortEntry<NWords> &a,
+		                    const PrefixSortEntry<NWords> &b) {
+			return tiebreak_less(a.ref, b.ref);
+		};
+		MsdRadixSortWithTiebreak<NWords>(entries, n, 0, 56, diff_masks, full_less, ref_less);
 	}
 
 private:
+	static constexpr size_t kInsertionThreshold = 24;
+	static constexpr size_t kRadixInsertionThreshold = 48;
+	static constexpr int    kPartialInsertionLimit = 8;
+
 	static inline int FloorLog2(size_t n) noexcept
 	{
 		int l = 0;
@@ -834,47 +889,277 @@ private:
 		}
 	}
 
-	/* In-place 8-bit MSD Radix Sort (American Flag Sort) for SortEntry16. */
-	static void MsdRadixSort64(SortEntry16 *a, size_t n, int shift, uint64_t diff_mask) noexcept
+	/* Unguarded insertion sort: caller guarantees a[-1] <= every element in [0..n). */
+	template <typename Entry, typename LessFn>
+	static void UnguardedInsertionSort(Entry *a, size_t n, LessFn &less)
 	{
-		while (shift >= 0 && ((diff_mask >> shift) & 0xFFu) == 0)
-			shift -= 8;
-		if (shift < 0)
-			return;
-
-		if (n <= 48)
+		for (size_t i = 1; i < n; ++i)
 		{
-			auto less = [](const SortEntry16 &x, const SortEntry16 &y) noexcept {
-				return x.words[0] < y.words[0];
-			};
-			InsertionSort(a, n, less);
-			return;
+			Entry key = a[i];
+			size_t j = i;
+			while (less(key, a[j - 1]))
+			{
+				a[j] = a[j - 1];
+				--j;
+			}
+			a[j] = key;
 		}
+	}
 
-		size_t counts[256];
-		std::memset(counts, 0, sizeof(counts));
+	/* Attempts insertion sort with a bounded move budget; returns true if fully sorted. */
+	template <typename Entry, typename LessFn>
+	static bool PartialInsertionSort(Entry *a, size_t n, LessFn &less)
+	{
+		size_t limit = 0;
+		for (size_t i = 1; i < n; ++i)
+		{
+			if (less(a[i], a[i - 1]))
+			{
+				Entry tmp = a[i];
+				size_t j = i;
+				do
+				{
+					a[j] = a[j - 1];
+					--j;
+				} while (j > 0 && less(tmp, a[j - 1]));
+				a[j] = tmp;
+				limit += (i - j);
+				if (limit > static_cast<size_t>(kPartialInsertionLimit))
+					return false;
+			}
+		}
+		return true;
+	}
+
+	template <typename Entry, typename LessFn>
+	static inline void Sort3(Entry &a, Entry &b, Entry &c, LessFn &less)
+	{
+		if (less(b, a)) std::swap(a, b);
+		if (less(c, b)) std::swap(b, c);
+		if (less(b, a)) std::swap(a, b);
+	}
+
+	/* Partition [0..n) around pivot a[0] (placed in middle); returns pivot index
+	 * and sets already_partitioned = true if zero swaps occurred. */
+	template <typename Entry, typename LessFn>
+	static std::pair<size_t, bool> PartitionRight(Entry *a, size_t n, LessFn &less)
+	{
+		Entry pivot = a[0];
+		size_t first = 0;
+		size_t last = n;
+		while (++first < last && less(a[first], pivot)) {}
+		if (first == 1)
+		{
+			while (first < last && !less(a[--last], pivot)) {}
+		}
+		else
+		{
+			while (!less(a[--last], pivot)) {}
+		}
+		const bool already_partitioned = (first >= last);
+		while (first < last)
+		{
+			std::swap(a[first], a[last]);
+			while (less(a[++first], pivot)) {}
+			while (!less(a[--last], pivot)) {}
+		}
+		const size_t pivot_pos = first - 1;
+		a[0] = a[pivot_pos];
+		a[pivot_pos] = pivot;
+		return {pivot_pos, already_partitioned};
+	}
+
+	/* Partition [0..n) when a[0] equals the previous pivot (groups all == pivot left). */
+	template <typename Entry, typename LessFn>
+	static size_t PartitionLeft(Entry *a, size_t n, LessFn &less)
+	{
+		Entry pivot = a[0];
+		size_t first = 0;
+		size_t last = n;
+		while (less(pivot, a[--last])) {}
+		if (last + 1 == n)
+		{
+			while (first < last && !less(pivot, a[++first])) {}
+		}
+		else
+		{
+			while (!less(pivot, a[++first])) {}
+		}
+		while (first < last)
+		{
+			std::swap(a[first], a[last]);
+			while (less(pivot, a[--last])) {}
+			while (!less(pivot, a[++first])) {}
+		}
+		const size_t pivot_pos = last;
+		a[0] = a[pivot_pos];
+		a[pivot_pos] = pivot;
+		return pivot_pos;
+	}
+
+	/* Pattern-Defeating Quicksort (Orson Peters' PDQSort). */
+	template <typename Entry, typename LessFn>
+	static void PdqSortLoop(Entry *a, size_t n, int bad_allowed, bool leftmost, LessFn &less)
+	{
+		for (;;)
+		{
+			if (n < kInsertionThreshold)
+			{
+				if (leftmost)
+					InsertionSort(a, n, less);
+				else
+					UnguardedInsertionSort(a, n, less);
+				return;
+			}
+
+			const size_t s2 = n >> 1;
+			if (n > 128)
+			{
+				/* Ninther (Tukey median-of-9) for large partitions. */
+				Sort3(a[0], a[s2], a[n - 1], less);
+				Sort3(a[1], a[s2 - 1], a[n - 2], less);
+				Sort3(a[2], a[s2 + 1], a[n - 3], less);
+				Sort3(a[s2 - 1], a[s2], a[s2 + 1], less);
+				std::swap(a[0], a[s2]);
+			}
+			else
+			{
+				Sort3(a[s2], a[0], a[n - 1], less);
+			}
+
+			/* If the predecessor element equals our pivot, group all equal elements left. */
+			if (!leftmost && !less(*(a - 1), a[0]))
+			{
+				const size_t pivot_pos = PartitionLeft(a, n, less) + 1;
+				a += pivot_pos;
+				n -= pivot_pos;
+				leftmost = false;
+				continue;
+			}
+
+			const auto [pivot_pos, already_partitioned] = PartitionRight(a, n, less);
+			const size_t l_size = pivot_pos;
+			const size_t r_size = n - (pivot_pos + 1);
+			const bool highly_unbalanced = (l_size < (n >> 3)) || (r_size < (n >> 3));
+
+			if (highly_unbalanced)
+			{
+				if (--bad_allowed == 0)
+				{
+					std::make_heap(a, a + n, less);
+					std::sort_heap(a, a + n, less);
+					return;
+				}
+				if (l_size >= kInsertionThreshold)
+				{
+					std::swap(a[0], a[l_size >> 2]);
+					std::swap(a[pivot_pos - 1], a[pivot_pos - (l_size >> 2)]);
+					if (l_size > 128)
+					{
+						std::swap(a[1], a[(l_size >> 2) + 1]);
+						std::swap(a[2], a[(l_size >> 2) + 2]);
+						std::swap(a[pivot_pos - 2], a[pivot_pos - (l_size >> 2) - 1]);
+						std::swap(a[pivot_pos - 3], a[pivot_pos - (l_size >> 2) - 2]);
+					}
+				}
+				if (r_size >= kInsertionThreshold)
+				{
+					Entry *r = a + pivot_pos + 1;
+					std::swap(r[0], r[r_size >> 2]);
+					std::swap(r[r_size - 1], r[r_size - 1 - (r_size >> 2)]);
+					if (r_size > 128)
+					{
+						std::swap(r[1], r[(r_size >> 2) + 1]);
+						std::swap(r[2], r[(r_size >> 2) + 2]);
+						std::swap(r[r_size - 2], r[r_size - 2 - (r_size >> 2)]);
+						std::swap(r[r_size - 3], r[r_size - 3 - (r_size >> 2)]);
+					}
+				}
+			}
+			else if (already_partitioned &&
+			         PartialInsertionSort(a, l_size, less) &&
+			         PartialInsertionSort(a + pivot_pos + 1, r_size, less))
+			{
+				return;
+			}
+
+			/* Recurse on smaller side, tail-loop on larger side (O(log N) stack). */
+			if (l_size < r_size)
+			{
+				PdqSortLoop(a, l_size, bad_allowed, leftmost, less);
+				a += pivot_pos + 1;
+				n = r_size;
+				leftmost = false;
+			}
+			else
+			{
+				PdqSortLoop(a + pivot_pos + 1, r_size, bad_allowed, false, less);
+				n = l_size;
+			}
+		}
+	}
+
+	template <typename Entry, typename LessFn>
+	static void PdqSort(Entry *a, size_t n, LessFn &less)
+	{
+		if (n <= 1)
+			return;
+		PdqSortLoop(a, n, FloorLog2(n), true, less);
+	}
+
+	/* Advance (word_idx, shift) to the next byte position with non-zero diff_mask. */
+	template <size_t NWords>
+	static inline bool AdvanceRadixByte(size_t &word_idx,
+	                                    int &shift,
+	                                    const uint64_t diff_masks[NWords]) noexcept
+	{
+		while (word_idx < NWords)
+		{
+			while (shift >= 0 && ((diff_masks[word_idx] >> shift) & 0xFFu) == 0)
+				shift -= 8;
+			if (shift >= 0)
+				return true;
+			++word_idx;
+			shift = 56;
+		}
+		return false;
+	}
+
+	/* In-place 8-bit American Flag permutation on byte (word_idx, shift).
+	 * Returns true if all n elements share the same byte value (no permutation needed),
+	 * otherwise populates ends[0..256) with cumulative bucket end offsets and returns false. */
+	template <size_t NWords>
+	static bool RadixPermuteByte(PrefixSortEntry<NWords> *a,
+	                             size_t n,
+	                             size_t word_idx,
+	                             int shift,
+	                             size_t ends[256]) noexcept
+	{
+		std::memset(ends, 0, sizeof(size_t) * 256);
 		for (size_t i = 0; i < n; ++i)
-			++counts[(a[i].words[0] >> shift) & 0xFFu];
+			++ends[(a[i].words[word_idx] >> shift) & 0xFFu];
 
-		size_t starts[256];
+		const size_t b0 = (a[0].words[word_idx] >> shift) & 0xFFu;
+		if (ends[b0] == n)
+			return true;
+
 		size_t next[256];
 		size_t total = 0;
 		for (size_t b = 0; b < 256; ++b)
 		{
-			starts[b] = total;
 			next[b] = total;
-			total += counts[b];
+			total += ends[b];
+			ends[b] = total;
 		}
 
-		/* In-place cycle-leader permutation (zero extra allocation). */
 		for (size_t b = 0; b < 256; ++b)
 		{
-			const size_t bucket_end = starts[b] + counts[b];
+			const size_t bucket_end = ends[b];
 			while (next[b] < bucket_end)
 			{
-				size_t cur = next[b];
-				SortEntry16 val = a[cur];
-				size_t target_b = (val.words[0] >> shift) & 0xFFu;
+				const size_t cur = next[b];
+				PrefixSortEntry<NWords> val = a[cur];
+				size_t target_b = (val.words[word_idx] >> shift) & 0xFFu;
 				if (target_b == b)
 				{
 					++next[b];
@@ -884,99 +1169,128 @@ private:
 				{
 					const size_t dst = next[target_b]++;
 					std::swap(val, a[dst]);
-					target_b = (val.words[0] >> shift) & 0xFFu;
+					target_b = (val.words[word_idx] >> shift) & 0xFFu;
 				} while (target_b != b);
 				a[cur] = val;
 				++next[b];
 			}
 		}
+		return false;
+	}
 
-		if (shift == 0)
+	/* Multi-word In-place MSD Radix Sort for fully normalized 1/2/3-word keys. */
+	template <size_t NWords>
+	static void MsdRadixSortNormalized(PrefixSortEntry<NWords> *a,
+	                                   size_t n,
+	                                   size_t word_idx,
+	                                   int shift,
+	                                   const uint64_t diff_masks[NWords]) noexcept
+	{
+		size_t ends[256];
+		for (;;)
+		{
+			if (!AdvanceRadixByte<NWords>(word_idx, shift, diff_masks))
+				return;
+
+			if (n <= kRadixInsertionThreshold)
+			{
+				auto less = [](const PrefixSortEntry<NWords> &x,
+				               const PrefixSortEntry<NWords> &y) noexcept {
+					return prefix_detail::PrefixLess(x, y);
+				};
+				InsertionSort(a, n, less);
+				return;
+			}
+
+			if (!RadixPermuteByte<NWords>(a, n, word_idx, shift, ends))
+				break;
+
+			/* All elements in this sub-bucket share the current byte; step forward in-place. */
+			shift -= 8;
+			if (shift < 0)
+			{
+				++word_idx;
+				shift = 56;
+			}
+		}
+
+		size_t next_word = word_idx;
+		int next_shift = shift - 8;
+		if (next_shift < 0)
+		{
+			++next_word;
+			next_shift = 56;
+		}
+		if (!AdvanceRadixByte<NWords>(next_word, next_shift, diff_masks))
 			return;
 
-		const int next_shift = shift - 8;
-		const uint64_t rem_mask = diff_mask & ((UINT64_C(1) << shift) - 1u);
-		if (rem_mask == 0)
-			return;
-
+		size_t start = 0;
 		for (size_t b = 0; b < 256; ++b)
 		{
-			if (counts[b] > 1)
-				MsdRadixSort64(a + starts[b], counts[b], next_shift, rem_mask);
+			const size_t len = ends[b] - start;
+			if (len > 1)
+				MsdRadixSortNormalized<NWords>(a + start, len, next_word, next_shift, diff_masks);
+			start = ends[b];
 		}
 	}
 
-	/* Bentley-McIlroy 3-way Fat-Partition Introsort (handles heavy duplicates in O(N)). */
-	template <typename Entry, typename LessFn>
-	static void IntroSort3Way(Entry *a, size_t n, int depth_limit, LessFn &less)
+	/* Multi-word In-place MSD Radix Sort with exact tiebreak on equal-prefix buckets. */
+	template <size_t NWords, typename FullLess, typename RefLess>
+	static void MsdRadixSortWithTiebreak(PrefixSortEntry<NWords> *a,
+	                                     size_t n,
+	                                     size_t word_idx,
+	                                     int shift,
+	                                     const uint64_t diff_masks[NWords],
+	                                     FullLess &full_less,
+	                                     RefLess &ref_less)
 	{
-		while (n > 24)
+		size_t ends[256];
+		for (;;)
 		{
-			if (depth_limit == 0)
+			if (!AdvanceRadixByte<NWords>(word_idx, shift, diff_masks))
 			{
-				std::make_heap(a, a + n, less);
-				std::sort_heap(a, a + n, less);
+				/* All prefix words in this bucket are identical; resolve via exact tiebreak. */
+				if (n > 1)
+					PdqSort(a, n, ref_less);
 				return;
 			}
-			--depth_limit;
 
-			/* Median-of-3 pivot selection placed at a[0]. */
-			const size_t mid = n >> 1;
-			if (less(a[mid], a[0]))
-				std::swap(a[mid], a[0]);
-			if (less(a[n - 1], a[0]))
-				std::swap(a[n - 1], a[0]);
-			if (less(a[n - 1], a[mid]))
-				std::swap(a[n - 1], a[mid]);
-			std::swap(a[0], a[mid]);
-			const Entry pivot = a[0];
-
-			/* Dutch National Flag 3-way partition:
-			 * [0..lt) < pivot, [lt..i) == pivot, (gt..n-1] > pivot. */
-			size_t lt = 0;
-			size_t i = 1;
-			size_t gt = n - 1;
-			while (i <= gt)
+			if (n <= kRadixInsertionThreshold)
 			{
-				if (less(a[i], pivot))
-				{
-					std::swap(a[lt], a[i]);
-					++lt;
-					++i;
-				}
-				else if (less(pivot, a[i]))
-				{
-					std::swap(a[i], a[gt]);
-					--gt;
-				}
-				else
-				{
-					++i;
-				}
+				InsertionSort(a, n, full_less);
+				return;
 			}
 
-			/* Recurse on smaller partition, tail-loop on larger partition (O(log N) stack). */
-			const size_t left_len = lt;
-			const size_t right_start = gt + 1;
-			const size_t right_len = n - right_start;
+			if (!RadixPermuteByte<NWords>(a, n, word_idx, shift, ends))
+				break;
 
-			if (left_len < right_len)
+			shift -= 8;
+			if (shift < 0)
 			{
-				if (left_len > 1)
-					IntroSort3Way(a, left_len, depth_limit, less);
-				a += right_start;
-				n = right_len;
-			}
-			else
-			{
-				if (right_len > 1)
-					IntroSort3Way(a + right_start, right_len, depth_limit, less);
-				n = left_len;
+				++word_idx;
+				shift = 56;
 			}
 		}
 
-		if (n > 1)
-			InsertionSort(a, n, less);
+		size_t next_word = word_idx;
+		int next_shift = shift - 8;
+		if (next_shift < 0)
+		{
+			++next_word;
+			next_shift = 56;
+		}
+
+		size_t start = 0;
+		for (size_t b = 0; b < 256; ++b)
+		{
+			const size_t len = ends[b] - start;
+			if (len > 1)
+			{
+				MsdRadixSortWithTiebreak<NWords>(
+					a + start, len, next_word, next_shift, diff_masks, full_less, ref_less);
+			}
+			start = ends[b];
+		}
 	}
 };
 
