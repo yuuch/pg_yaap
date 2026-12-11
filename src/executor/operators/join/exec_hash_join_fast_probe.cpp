@@ -989,7 +989,11 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
                           PipelineChunk &out,
                           HashJoinProbeCursorState &cursor,
                           uint32_t &matched_rows,
-                          const HashJoinSimpleBatchFilter *simple_filter)
+                          const HashJoinSimpleBatchFilter *simple_filter,
+                          bool perfect_hash,
+                          int64_t perfect_min_key,
+                          uint32_t perfect_range,
+                          bool perfect_has_duplicates)
 {
 	if (!state.fast_batch_enabled)
 		return false;
@@ -1104,6 +1108,341 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 	const int64_t *const probe_i64_0 =
 		(flat_chunk && state.fast_key_kind == 2)
 			? in.try_int64_col(state.probe_chunk_slot) : nullptr;
+
+	if (perfect_hash && (state.fast_key_kind == 1 || state.fast_key_kind == 2))
+	{
+		if (cursor.have_build_cursor && cursor.probe_row_idx < in_logical)
+		{
+			const uint16_t phys = in.physical_row(cursor.probe_row_idx);
+			uint32_t cur = cursor.build_row_idx;
+			bool matched_this_row = cursor.probe_matched;
+			uint32_t chain_checks = 0;
+			while (cur != UINT32_MAX)
+			{
+				if (PipelineCancelRequestedEvery(ctx, ++chain_checks, 1023u))
+					return abort_probe();
+				if (build_semi_or_anti && is_build_matched(cur))
+				{
+					cur = links[cur];
+					continue;
+				}
+				uint32_t next_cur = links[cur];
+				const TupleDataCollection *rtdc = nullptr;
+				const uint8_t *rptr = nullptr;
+				if (need_row_ptr)
+				{
+					TupleDataCollection *rt = nullptr;
+					rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+						segment_count, batch_row_count, row_refs, cur, &rt);
+					rtdc = rt;
+				}
+				if (use_simple_filter && !SimpleBatchFilterPasses(simple_filter, in, phys, rptr))
+				{
+					cur = next_cur;
+					continue;
+				}
+				matched_this_row = true;
+				++matched_rows;
+				mark_build_matched(cur);
+				if (!build_semi_or_anti)
+				{
+					if (join_mode == HashJoinMatchMode::SEMI)
+						next_cur = UINT32_MAX;
+					staged_probe[staged] = phys;
+					staged_rows[staged] = rptr;
+					staged_tdcs[staged] = rtdc;
+					++staged;
+					if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+					{
+						flush_staged();
+						if (next_cur == UINT32_MAX)
+						{
+							cursor.have_build_cursor = false;
+							cursor.probe_matched = false;
+							cursor.build_row_idx = UINT32_MAX;
+							++cursor.probe_row_idx;
+						}
+						else
+						{
+							cursor.build_row_idx = next_cur;
+							cursor.have_build_cursor = true;
+							cursor.probe_matched = true;
+						}
+						return true;
+					}
+				}
+				if (join_mode == HashJoinMatchMode::SEMI)
+					break;
+				cur = next_cur;
+			}
+			if (join_mode == HashJoinMatchMode::LEFT && !matched_this_row)
+			{
+				staged_probe[staged] = phys;
+				staged_rows[staged] = nullptr;
+				staged_tdcs[staged] = nullptr;
+				++staged;
+			}
+			cursor.have_build_cursor = false;
+			cursor.probe_matched = false;
+			cursor.build_row_idx = UINT32_MAX;
+			++cursor.probe_row_idx;
+			if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+			{
+				flush_staged();
+				return true;
+			}
+		}
+
+		static constexpr uint16_t kBatch = 64;
+		uint16_t phys_arr[kBatch];
+		bool in_range_arr[kBatch];
+		uint32_t off_arr[kBatch];
+		uint32_t head_arr[kBatch];
+		uint32_t chain_checks = 0;
+		while (cursor.probe_row_idx < in_logical)
+		{
+			if (PipelineCancelRequested(ctx))
+				return abort_probe();
+			const uint16_t base_idx = cursor.probe_row_idx;
+			const uint16_t n = std::min<uint16_t>(kBatch, static_cast<uint16_t>(in_logical - base_idx));
+
+			for (uint16_t i = 0; i < n; ++i)
+			{
+				const uint16_t phys = no_sel ? static_cast<uint16_t>(base_idx + i)
+				                             : in.sel_rows()[base_idx + i];
+				phys_arr[i] = phys;
+				const bool is_null = flat_chunk
+					? (probe_vm0 != nullptr && probe_vm0->row_is_null(phys))
+					: in.is_null(state.probe_chunk_slot, phys);
+				if (is_null)
+				{
+					in_range_arr[i] = false;
+					continue;
+				}
+				const int64_t pk0 = (state.fast_key_kind == 1)
+					? static_cast<int64_t>(probe_i32_0 != nullptr ? probe_i32_0[phys]
+					                                              : in.get_int32(state.probe_chunk_slot, phys))
+					: (probe_i64_0 != nullptr ? probe_i64_0[phys]
+					                          : in.get_int64(state.probe_chunk_slot, phys));
+				const uint64_t off = static_cast<uint64_t>(pk0) - static_cast<uint64_t>(perfect_min_key);
+				if (off < perfect_range)
+				{
+					in_range_arr[i] = true;
+					off_arr[i] = static_cast<uint32_t>(off);
+					__builtin_prefetch(&batch_heads[off], 0, 1);
+				}
+				else
+				{
+					in_range_arr[i] = false;
+				}
+			}
+
+			for (uint16_t i = 0; i < n; ++i)
+			{
+				if (!in_range_arr[i])
+				{
+					head_arr[i] = UINT32_MAX;
+					continue;
+				}
+				uint32_t cur;
+				if (build_semi_or_anti)
+				{
+					pg_atomic_uint32 *const slot =
+						const_cast<pg_atomic_uint32 *>(&batch_heads[off_arr[i]]);
+					uint32_t old_head = pg_atomic_read_u32(slot);
+					cur = old_head;
+					while (cur != UINT32_MAX && is_build_matched(cur))
+						cur = links[cur];
+					if (cur != old_head)
+						pg_atomic_compare_exchange_u32(slot, &old_head, cur);
+				}
+				else
+				{
+					cur = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[off_arr[i]]));
+				}
+				head_arr[i] = cur;
+				if (cur != UINT32_MAX)
+				{
+					if (perfect_has_duplicates)
+						__builtin_prefetch(&links[cur], 0, 1);
+					if (need_row_ptr)
+						__builtin_prefetch(&row_refs[cur], 0, 1);
+				}
+			}
+
+			if (!perfect_has_duplicates)
+			{
+				for (uint16_t i = 0; i < n; ++i)
+				{
+					const uint32_t cur = head_arr[i];
+					if (cur == UINT32_MAX || (build_semi_or_anti && is_build_matched(cur)))
+					{
+						if (join_mode == HashJoinMatchMode::LEFT)
+						{
+							staged_probe[staged] = phys_arr[i];
+							staged_rows[staged] = nullptr;
+							staged_tdcs[staged] = nullptr;
+							++staged;
+							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							{
+								flush_staged();
+								cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
+								cursor.have_build_cursor = false;
+								cursor.probe_matched = false;
+								cursor.build_row_idx = UINT32_MAX;
+								return true;
+							}
+						}
+						continue;
+					}
+					const TupleDataCollection *rtdc = nullptr;
+					const uint8_t *rptr = nullptr;
+					if (need_row_ptr)
+					{
+						TupleDataCollection *rt = nullptr;
+						rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+							segment_count, batch_row_count, row_refs, cur, &rt);
+						rtdc = rt;
+					}
+					if (use_simple_filter && !SimpleBatchFilterPasses(simple_filter, in, phys_arr[i], rptr))
+					{
+						if (join_mode == HashJoinMatchMode::LEFT)
+						{
+							staged_probe[staged] = phys_arr[i];
+							staged_rows[staged] = nullptr;
+							staged_tdcs[staged] = nullptr;
+							++staged;
+							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							{
+								flush_staged();
+								cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
+								cursor.have_build_cursor = false;
+								cursor.probe_matched = false;
+								cursor.build_row_idx = UINT32_MAX;
+								return true;
+							}
+						}
+						continue;
+					}
+					++matched_rows;
+					mark_build_matched(cur);
+					if (!build_semi_or_anti)
+					{
+						staged_probe[staged] = phys_arr[i];
+						staged_rows[staged] = rptr;
+						staged_tdcs[staged] = rtdc;
+						++staged;
+						if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						{
+							flush_staged();
+							cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
+							cursor.have_build_cursor = false;
+							cursor.probe_matched = false;
+							cursor.build_row_idx = UINT32_MAX;
+							return true;
+						}
+					}
+				}
+			}
+			else
+			{
+				for (uint16_t i = 0; i < n; ++i)
+				{
+					uint32_t cur = head_arr[i];
+					bool matched_this_row = false;
+					while (cur != UINT32_MAX)
+					{
+						if (PipelineCancelRequestedEvery(ctx, ++chain_checks, 1023u))
+							return abort_probe();
+						if (build_semi_or_anti && is_build_matched(cur))
+						{
+							cur = links[cur];
+							continue;
+						}
+						uint32_t next_cur = links[cur];
+						if (next_cur != UINT32_MAX)
+							__builtin_prefetch(&links[next_cur], 0, 1);
+						const TupleDataCollection *rtdc = nullptr;
+						const uint8_t *rptr = nullptr;
+						if (need_row_ptr)
+						{
+							TupleDataCollection *rt = nullptr;
+							rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+								segment_count, batch_row_count, row_refs, cur, &rt);
+							rtdc = rt;
+						}
+						if (use_simple_filter && !SimpleBatchFilterPasses(simple_filter, in, phys_arr[i], rptr))
+						{
+							cur = next_cur;
+							continue;
+						}
+						matched_this_row = true;
+						++matched_rows;
+						mark_build_matched(cur);
+						if (!build_semi_or_anti)
+						{
+							if (join_mode == HashJoinMatchMode::SEMI)
+								next_cur = UINT32_MAX;
+							staged_probe[staged] = phys_arr[i];
+							staged_rows[staged] = rptr;
+							staged_tdcs[staged] = rtdc;
+							++staged;
+							if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+							{
+								flush_staged();
+								if (next_cur == UINT32_MAX)
+								{
+									cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
+									cursor.have_build_cursor = false;
+									cursor.probe_matched = false;
+									cursor.build_row_idx = UINT32_MAX;
+								}
+								else
+								{
+									cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i);
+									cursor.build_row_idx = next_cur;
+									cursor.have_build_cursor = true;
+									cursor.probe_matched = true;
+								}
+								return true;
+							}
+						}
+						if (join_mode == HashJoinMatchMode::SEMI)
+							break;
+						cur = next_cur;
+					}
+					if (join_mode == HashJoinMatchMode::LEFT && !matched_this_row)
+					{
+						staged_probe[staged] = phys_arr[i];
+						staged_rows[staged] = nullptr;
+						staged_tdcs[staged] = nullptr;
+						++staged;
+						if (out.count + staged >= PIPELINE_DEFAULT_CHUNK_SIZE)
+						{
+							flush_staged();
+							cursor.probe_row_idx = static_cast<uint16_t>(base_idx + i + 1u);
+							cursor.have_build_cursor = false;
+							cursor.probe_matched = false;
+							cursor.build_row_idx = UINT32_MAX;
+							return true;
+						}
+					}
+				}
+			}
+			cursor.probe_row_idx = static_cast<uint16_t>(base_idx + n);
+		}
+		flush_staged();
+		if (cursor.probe_row_idx >= in_logical)
+		{
+			cursor.active_probe = false;
+			cursor.current_input_drained = out.count > 0;
+			cursor.build_row_idx = UINT32_MAX;
+			cursor.have_build_cursor = false;
+			cursor.probe_salt = 0;
+			cursor.probe_matched = false;
+		}
+		return true;
+	}
 
 	auto key_matches = [&](const uint8_t *kptr, int64_t pk0, int32_t pk1) -> bool {
 		if (build_has_validity)

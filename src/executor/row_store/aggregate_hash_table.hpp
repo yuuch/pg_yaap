@@ -3,10 +3,17 @@
 /*
  * row_store/aggregate_hash_table.hpp
  *
- * DSA-resident open-addressing hash table mapping group-by tuples to row
- * indices in a flat TupleDataCollection or segmented row-reference table.
- * Each directory entry packs a 16-bit salt with row_index (`UINT64_MAX`
- * marks empty; callers initialize entries[] after dsa_allocate0).
+ * DSA-resident Swiss16 open-addressing hash table mapping group-by tuples to
+ * row indices in a flat TupleDataCollection or segmented row-reference table.
+ *
+ * Contiguous layout within a single DSA allocation:
+ *   [ AggregateHashTable header (16-byte aligned) ]
+ *   [ uint16_t fingerprints[capacity + AHT_GROUP_WIDTH] (8-slot mirrored tail) ]
+ *   [ uint32_t row_indices[capacity] ]
+ *
+ * Empty slots store AHT_EMPTY_FP (0xFFFF). Hash tags in [0x0000, 0xFFFE]
+ * provide 16-bit fingerprints for 8-wide SIMD (NEON/SSE2) group probing with
+ * triangular probing at up to 80% load factor.
  */
 
 extern "C" {
@@ -18,6 +25,12 @@ extern "C" {
 
 #include <cstdint>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "buffer_manager/yaap_segment_row_refs.hpp"
@@ -27,44 +40,26 @@ extern "C" {
 namespace pg_yaap {
 namespace pipeline {
 
-/*
- * Sentinels marking an empty AHT slot. dsa_allocate0 gives value=0, which is
- * a valid packed [salt=0,row=0] entry, so AggregateHashTableInit overwrites
- * every entry with AHT_EMPTY_ENTRY_VALUE before use.
- */
 static constexpr uint32_t AHT_INVALID_ROW_INDEX = UINT32_MAX;
-static constexpr uint64_t AHT_EMPTY_ENTRY_VALUE = UINT64_MAX;
-static constexpr uint64_t AHT_ROW_INDEX_MASK = UINT64CONST(0x0000FFFFFFFFFFFF);
+static constexpr uint16_t AHT_EMPTY_FP = 0xFFFFu;
+static constexpr uint32_t AHT_GROUP_WIDTH = 8u;
 
-/*
- * Directory entry. 8 bytes — fits a cache line worth (8 entries / 64B).
- * DuckDB-style packing:
- *   - upper 16 bits: salt from the hash high bits.
- *   - lower 48 bits: row index into the backing TupleDataCollection.
- */
-struct AggHtEntry
-{
-	uint64_t value;
-};
-static_assert(sizeof(AggHtEntry) == 8, "AggHtEntry must be 8 bytes");
-
-struct AggregateHashTable
+struct alignas(16) AggregateHashTable
 {
 	/* immutable after Init */
-	uint32_t   capacity;       /* power of two; mask = capacity - 1 */
-	uint32_t   capacity_mask;  /* capacity - 1, cached */
-	dsa_pointer tdc_dp;        /* -> TupleDataCollection backing canonical rows */
-	dsa_pointer row_refs_dp;   /* optional segment row-reference sidecar */
+	uint32_t    capacity;       /* power of two >= AHT_GROUP_WIDTH; mask = capacity - 1 */
+	uint32_t    capacity_mask;  /* capacity - 1, cached */
+	dsa_pointer tdc_dp;         /* -> TupleDataCollection backing canonical rows */
+	dsa_pointer row_refs_dp;    /* optional segment row-reference sidecar */
 	uint32_t    row_ref_capacity;
 
 	/* mutator-side guard. Insert and lookup-then-insert both take this. */
-	slock_t    mutex;
+	slock_t     mutex;
 
-	uint32_t   _pad;
-
-	/* Trailing entries[capacity]. See AggregateHashTableAllocSize(). */
-	AggHtEntry entries[1];
+	uint32_t    _pad;
 };
+static_assert(sizeof(AggregateHashTable) % 16 == 0,
+              "AggregateHashTable header must be 16-byte aligned");
 
 struct HashAggSpilledBatch
 {
@@ -168,33 +163,127 @@ struct AggregateHashTableBatchProbeResult
 	bool inserted;
 };
 
-/*
- * Allocation size. Use with dsa_allocate0; then call AggregateHashTableInit
- * to overwrite the zero-init row_index fields with AHT_INVALID_ROW_INDEX.
- */
+inline uint16_t *
+AggregateHashTableFingerprints(AggregateHashTable *aht)
+{
+	return reinterpret_cast<uint16_t *>(
+		reinterpret_cast<uint8_t *>(aht) + sizeof(AggregateHashTable));
+}
+
+inline const uint16_t *
+AggregateHashTableFingerprints(const AggregateHashTable *aht)
+{
+	return reinterpret_cast<const uint16_t *>(
+		reinterpret_cast<const uint8_t *>(aht) + sizeof(AggregateHashTable));
+}
+
+inline uint32_t *
+AggregateHashTableRowIndices(AggregateHashTable *aht)
+{
+	return reinterpret_cast<uint32_t *>(
+		reinterpret_cast<uint8_t *>(aht) +
+		sizeof(AggregateHashTable) +
+		(static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
+}
+
+inline const uint32_t *
+AggregateHashTableRowIndices(const AggregateHashTable *aht)
+{
+	return reinterpret_cast<const uint32_t *>(
+		reinterpret_cast<const uint8_t *>(aht) +
+		sizeof(AggregateHashTable) +
+		(static_cast<size_t>(aht->capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t));
+}
+
+inline void
+AggregateHashTableSetSlot(AggregateHashTable *aht,
+                          uint32_t slot,
+                          uint16_t fp,
+                          uint32_t row_idx)
+{
+	Assert(slot < aht->capacity);
+	Assert(fp != AHT_EMPTY_FP);
+	Assert(row_idx != AHT_INVALID_ROW_INDEX);
+	uint16_t *fps = AggregateHashTableFingerprints(aht);
+	fps[slot] = fp;
+	if (unlikely(slot < AHT_GROUP_WIDTH))
+		fps[slot + aht->capacity] = fp;
+	AggregateHashTableRowIndices(aht)[slot] = row_idx;
+}
+
 inline uint16_t
 AggregateHashTableSalt(uint64_t hash)
 {
-	return static_cast<uint16_t>(hash >> 48);
-}
-
-inline uint32_t
-AggregateHashTableProbeStep(uint64_t hash)
-{
-	return static_cast<uint32_t>((hash >> 59) | UINT64CONST(1));
+	const uint16_t tag = static_cast<uint16_t>(hash >> 48);
+	return tag == AHT_EMPTY_FP ? static_cast<uint16_t>(0xFFFEu) : tag;
 }
 
 inline size_t
 AggregateHashTableAllocSize(uint32_t capacity)
 {
-	Assert(capacity > 0 && (capacity & (capacity - 1)) == 0);
-	return offsetof(AggregateHashTable, entries) +
-	       static_cast<size_t>(capacity) * sizeof(AggHtEntry);
+	Assert(capacity >= AHT_GROUP_WIDTH && (capacity & (capacity - 1)) == 0);
+	return sizeof(AggregateHashTable) +
+	       (static_cast<size_t>(capacity) + AHT_GROUP_WIDTH) * sizeof(uint16_t) +
+	       static_cast<size_t>(capacity) * sizeof(uint32_t);
+}
+
+inline bool
+AggregateHashTableNeedsResizeForCount(uint32_t capacity, uint64_t row_count)
+{
+	return row_count * 5u >= static_cast<uint64_t>(capacity) * 4u;
+}
+
+inline void
+AggregateHashTablePrefetchGroup(const AggregateHashTable *aht, uint32_t slot)
+{
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__aarch64__)
+	__builtin_prefetch(&AggregateHashTableFingerprints(aht)[slot], 0, 1);
+#else
+	(void) aht;
+	(void) slot;
+#endif
+}
+
+inline uint64_t
+AhtSwiss16MatchMask(const uint16_t *group_ptr, uint16_t tag)
+{
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	uint16x8_t v = vld1q_u16(group_ptr);
+	uint16x8_t eq = vceqq_u16(v, vdupq_n_u16(tag));
+	uint8x8_t narrow = vmovn_u16(eq);
+	uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+	return bits & UINT64CONST(0x8080808080808080);
+#elif defined(__SSE2__)
+	__m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(group_ptr));
+	__m128i eq = _mm_cmpeq_epi16(v, _mm_set1_epi16(static_cast<short>(tag)));
+	return static_cast<uint64_t>(_mm_movemask_epi8(eq)) & UINT64CONST(0x5555);
+#else
+	uint64_t mask = 0;
+	for (uint32_t k = 0; k < AHT_GROUP_WIDTH; ++k)
+	{
+		if (group_ptr[k] == tag)
+			mask |= (UINT64CONST(1) << k);
+	}
+	return mask;
+#endif
+}
+
+inline uint32_t
+AhtSwiss16FirstLane(uint64_t mask)
+{
+	Assert(mask != 0);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	return static_cast<uint32_t>(__builtin_ctzll(mask)) >> 3;
+#elif defined(__SSE2__)
+	return static_cast<uint32_t>(__builtin_ctzll(mask)) >> 1;
+#else
+	return static_cast<uint32_t>(__builtin_ctzll(mask));
+#endif
 }
 
 /*
  * Choose AHT capacity for a given expected max distinct group count.
- * Returns the next power of two at roughly DuckDB's 1.5x load headroom.
+ * Returns the next power of two at 1.25x headroom for Swiss16's 80% max load.
  */
 uint32_t AggregateHashTableChooseCapacity(uint32_t max_groups);
 
@@ -206,34 +295,34 @@ uint32_t HashAggPartitionShift(uint32_t partition_mask);
 
 /*
  * Initialize an already-zeroed AHT in place. Sets capacity / mask /
- * spinlock, publishes the backing TupleDataCollection pointer, and overwrites
- * entries[] with AHT_EMPTY_ENTRY_VALUE.
+ * spinlock, publishes the backing TupleDataCollection pointer, and fills
+ * fingerprints[capacity + AHT_GROUP_WIDTH] with AHT_EMPTY_FP.
  */
 void AggregateHashTableInit(AggregateHashTable *aht,
-						 uint32_t capacity,
-							 dsa_pointer tdc_dp = InvalidDsaPointer);
+                            uint32_t capacity,
+                            dsa_pointer tdc_dp = InvalidDsaPointer);
 
 void AggregateHashTableEnableSegmentRefs(dsa_area *dsa,
-										 AggregateHashTable *aht,
-										 uint32_t row_capacity);
+                                         AggregateHashTable *aht,
+                                         uint32_t row_capacity);
 
 bool AggregateHashTableRecordSegmentRow(dsa_area *dsa,
-										 AggregateHashTable *aht,
-										 uint32_t row_index,
-										 dsa_pointer arena_dp,
-										 dsa_pointer segment_desc_dp,
-										 const buffer::YaapSegmentHandle &segment,
-										 uint32_t segment_row_index = UINT32_MAX);
+                                        AggregateHashTable *aht,
+                                        uint32_t row_index,
+                                        dsa_pointer arena_dp,
+                                        dsa_pointer segment_desc_dp,
+                                        const buffer::YaapSegmentHandle &segment,
+                                        uint32_t segment_row_index = UINT32_MAX);
 
 void AggregateHashTableCopySegmentRefs(dsa_area *dsa,
-										const AggregateHashTable *src,
-										AggregateHashTable *dst);
+                                       const AggregateHashTable *src,
+                                       AggregateHashTable *dst);
 
 const uint8_t *AggregateHashTableResolveRow(dsa_area *dsa,
-										 const AggregateHashTable *aht,
-										 const TupleDataCollection *flat_tdc,
-										 uint32_t row_index,
-										 dsa_pointer arena_dp);
+                                            const AggregateHashTable *aht,
+                                            const TupleDataCollection *flat_tdc,
+                                            uint32_t row_index,
+                                            dsa_pointer arena_dp);
 
 void AggregateHashTableRehash(AggregateHashTable *aht,
                               TupleDataCollection *tdc,
@@ -252,26 +341,6 @@ bool AggregateHashTableShouldResize(const AggregateHashTable *aht,
  * Lookup-or-insert: given group_row_ptr (a fully-Scattered row in tdc that
  * the caller pre-allocated via TupleDataCollectionAppendRow), find an
  * existing matching group or claim this entry as the new group.
- *
- * Inputs:
- *   - aht, tdc, layout: hash table, backing collection, row schema.
- *   - group_row_idx: index returned by AppendRow for the candidate row.
- *   - group_row_ptr: pointer returned by AppendRow (already Scattered with
- *                    group col values; agg slots zero from dsa_allocate0).
- *   - hash:         FNV-1a over the group cols (caller computes via
- *                   HashGroup or per-row equivalent). Full 64-bit value;
- *                   AHT narrows internally for slot index and salt.
- *
- * Outputs:
- *   - *out_existing_row_idx: the canonical row index for this group. If
- *     equal to group_row_idx, the caller's row was inserted (claim); else
- *     a pre-existing row matched and the caller's row is now garbage at the
- *     tail of the TDC (acceptable v1 waste — fixed at Q3+ via probe-first).
- *
- * Returns true if a NEW group was inserted (caller's row is canonical),
- * false if an EXISTING group matched (caller must Combine into existing).
- *
- * Thread-safe under the spinlock. On AHT-full, elog(ERROR).
  */
 bool AggregateHashTableFindOrInsert(AggregateHashTable *aht,
                                     TupleDataCollection *tdc,
@@ -292,37 +361,18 @@ void AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
                                          dsa_pointer segment_arena_dp = InvalidDsaPointer);
 
 bool AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
-									 dsa_area *dsa,
-									 dsa_pointer arena_dp,
-									 buffer::YaapBufferSharedState *buffer_state,
-									 buffer::YaapSegmentedTdc *segmented_tdc,
-									 uint32_t *row_count,
-									 const TupleDataLayout *layout,
-									 PipelineChunk &chunk,
-									 uint16_t input_row_idx,
-									 uint64_t hash,
-									 TupleDataCollection **row_store,
-									 uint8_t **row);
+                                             dsa_area *dsa,
+                                             dsa_pointer arena_dp,
+                                             buffer::YaapBufferSharedState *buffer_state,
+                                             buffer::YaapSegmentedTdc *segmented_tdc,
+                                             uint32_t *row_count,
+                                             const TupleDataLayout *layout,
+                                             PipelineChunk &chunk,
+                                             uint16_t input_row_idx,
+                                             uint64_t hash,
+                                             TupleDataCollection **row_store,
+                                             uint8_t **row);
 
-/*
- * Atomic combine: probe AHT for a row matching src_row's group cols; on
- * miss, append a new canonical row to tdc, copy group cols into it, and
- * mark it claimed; on hit, locate the existing canonical row. Either way,
- * merge src_row's aggregate state into the canonical row via
- * CombineAggregates(layout, ...).
- *
- * Bug P: serializes probe + (optional) append + group-col copy + agg merge
- * under aht->mutex so concurrent COMBINE workers cannot strand a
- * partially-populated row at the tail of the global TDC. Replaces the
- * pre-Bug-P pattern in ExecHashAggregate::Combine that did
- * speculative AppendRow → FindOrInsert → RollbackLastAppend (rollback
- * was racy under wake-on-pop).
- *
- * Caller MUST NOT hold aht->mutex. CombineAggregates() is invoked while
- * the mutex is held; for v1 (single global AHT) this also serializes
- * canonical-row aggregate updates — necessary to prevent lost-update
- * races on the same group across workers.
- */
 void AggregateHashTableCombineRow(AggregateHashTable *aht,
                                   TupleDataCollection *tdc,
                                   const TupleDataLayout *layout,
@@ -331,46 +381,40 @@ void AggregateHashTableCombineRow(AggregateHashTable *aht,
                                   uint64_t hash,
                                   dsa_area *dsa = nullptr);
 
-/* Combine into a segmented canonical-row store.  row_index is the stable
- * global AHT row id; the segmented writer supplies the physical segment and
- * per-segment row id. */
 void AggregateHashTableCombineRowSegmented(AggregateHashTable *aht,
-									 dsa_area *dsa,
-									 dsa_pointer arena_dp,
-									 buffer::YaapBufferSharedState *buffer_state,
-									 buffer::YaapSegmentedTdc *segmented_tdc,
-									 uint32_t *row_count,
-									 const TupleDataLayout *layout,
-									 const TupleDataCollection *src_tdc,
-									 const uint8_t *src_row,
-									 uint64_t hash);
+                                           dsa_area *dsa,
+                                           dsa_pointer arena_dp,
+                                           buffer::YaapBufferSharedState *buffer_state,
+                                           buffer::YaapSegmentedTdc *segmented_tdc,
+                                           uint32_t *row_count,
+                                           const TupleDataLayout *layout,
+                                           const TupleDataCollection *src_tdc,
+                                           const uint8_t *src_row,
+                                           uint64_t hash);
 
-/* Batched exclusive-owner combine helpers (caller holds partition LWLock and
- * ensures AHT/TDC headroom for up to `count` inserts). Prefetching hides DRAM
- * latency on large hash tables and avoids per-row spinlock / DSA resolution. */
 void AggregateHashTableCombineRowBatchFlat(AggregateHashTable *aht,
-										   TupleDataCollection *tdc,
-										   const TupleDataLayout *layout,
-										   const TupleDataCollection *src_tdc,
-										   uint32_t start_row,
-										   uint32_t count,
-										   const uint64_t *hashes,
-										   uint8_t *inserted_out = nullptr,
-										   bool src_rows_known_unique = false,
-										   dsa_area *dsa = nullptr);
+                                           TupleDataCollection *tdc,
+                                           const TupleDataLayout *layout,
+                                           const TupleDataCollection *src_tdc,
+                                           uint32_t start_row,
+                                           uint32_t count,
+                                           const uint64_t *hashes,
+                                           uint8_t *inserted_out = nullptr,
+                                           bool src_rows_known_unique = false,
+                                           dsa_area *dsa = nullptr);
 
 void AggregateHashTableCombineRowBatchSegmented(AggregateHashTable *aht,
-												dsa_area *dsa,
-												dsa_pointer arena_dp,
-												buffer::YaapBufferSharedState *buffer_state,
-												buffer::YaapSegmentedTdc *segmented_tdc,
-												uint32_t *row_count,
-												const TupleDataLayout *layout,
-												const TupleDataCollection *src_tdc,
-												uint32_t start_row,
-												uint32_t count,
-												const uint64_t *hashes,
-												bool src_rows_known_unique = false);
+                                                dsa_area *dsa,
+                                                dsa_pointer arena_dp,
+                                                buffer::YaapBufferSharedState *buffer_state,
+                                                buffer::YaapSegmentedTdc *segmented_tdc,
+                                                uint32_t *row_count,
+                                                const TupleDataLayout *layout,
+                                                const TupleDataCollection *src_tdc,
+                                                uint32_t start_row,
+                                                uint32_t count,
+                                                const uint64_t *hashes,
+                                                bool src_rows_known_unique = false);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

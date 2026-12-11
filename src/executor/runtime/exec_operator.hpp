@@ -49,6 +49,7 @@ enum class ExecOperatorType : uint8_t {
 	HASH_JOIN_SOURCE,
 	WINDOW,
 	STREAMING_WINDOW,
+	RANGE_JOIN,
 };
 
 struct Pipeline;

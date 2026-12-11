@@ -453,6 +453,405 @@ ANALYZE {t_dim};
             gucs='SET pg_yaap.max_threads = 4;',
         )
 
+        # 11. Milestone 1: Sliding window frames (Monotonic Deque, Prefix Sum/Count, Decimal/Float/MinMax SegTree)
+        assert_parity(
+            'sliding_rows_large_frame_sum_avg_count_minmax_all_types',
+            f"""
+            SELECT
+                id,
+                grp,
+                SUM(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS s_int,
+                ROUND(AVG(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING), 4) AS a_int,
+                COUNT(k_num) FILTER (WHERE id % 3 <> 0) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS c_filt,
+                SUM(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS s_dec,
+                ROUND(AVG(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING), 6) AS a_dec,
+                MIN(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_int,
+                MAX(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_int,
+                MIN(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_dec,
+                MAX(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_dec,
+                MIN(k_flt) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_flt,
+                MAX(k_flt) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_flt,
+                MIN(s_short) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_str,
+                MAX(s_short) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_str,
+                CAST(SUM(k_flt) FILTER (WHERE k_flt <> 'NaN'::float8) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS numeric(18, 6)) AS s_flt,
+                ROUND(CAST(AVG(k_flt) FILTER (WHERE k_flt <> 'NaN'::float8) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS numeric(18, 8)) + 0.000013, 4) AS a_flt
+            FROM {t_big}
+            WHERE id <= 12000 AND grp IN (1, 2, 3)
+            ORDER BY grp, id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'sliding_range_and_groups_with_exclude_segtree',
+            f"""
+            SELECT
+                id,
+                grp,
+                SUM(id) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE CURRENT ROW) AS r_sum_excl_cur,
+                MIN(s_short) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE GROUP) AS r_min_excl_grp,
+                MAX(k_num) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE TIES) AS r_max_excl_ties,
+                SUM(k_num) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE GROUP) AS g_sum_dec_excl_grp,
+                COUNT(k_num) FILTER (WHERE id % 2 = 0) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE TIES) AS g_cnt_excl_ties,
+                MIN(k_flt) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS g_min_flt,
+                MAX(k_flt) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS g_max_flt
+            FROM {t_big}
+            WHERE id <= 8000 AND grp IN (1, 4)
+            ORDER BY grp, id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'sliding_rows_empty_and_forward_frames_and_special_decimals',
+            f"""
+            WITH d AS (
+                SELECT g AS id,
+                       CASE
+                           WHEN g % 37 = 0 THEN 'NaN'::numeric
+                           WHEN g % 29 = 0 THEN 'Infinity'::numeric
+                           WHEN g % 31 = 0 THEN '-Infinity'::numeric
+                           WHEN g % 11 = 0 THEN NULL
+                           ELSE ((g * 17) % 1000 - 500)::numeric / 10.0
+                       END AS v
+                FROM generate_series(1, 200) AS g
+            )
+            SELECT
+                id,
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN 15 PRECEDING AND 5 PRECEDING) AS sum_back,
+                ROUND(AVG(v) OVER (ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 20 FOLLOWING), 4) AS avg_fwd,
+                MIN(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS min_slide,
+                MAX(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE CURRENT ROW) AS max_excl,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS cnt_empty
+            FROM d
+            ORDER BY id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        # 12. Milestone 2: Top-N Dynamic Filter pushdown into ExecSeqScan
+        t_i64 = f'{SCHEMA}.topn_i64_lowbyte'
+        t_part = f'{SCHEMA}.topn_part'
+        run_psql(f"""
+        CREATE TABLE {t_i64} (
+            id   int NOT NULL,
+            k64  bigint NOT NULL,
+            pad  text NOT NULL
+        );
+        INSERT INTO {t_i64}
+        SELECT
+            g,
+            ((1000000::bigint + ((g * 7919) % 500)) << 8) + ((g * 131) % 256),
+            'row_' || g::text
+        FROM generate_series(1, 40000) AS g;
+        ANALYZE {t_i64};
+
+        CREATE TABLE {t_part} (
+            p_key int NOT NULL,
+            score int,
+            val   bigint NOT NULL,
+            note  text
+        ) PARTITION BY RANGE (p_key);
+
+        CREATE TABLE {t_part}_p1 (
+            note  text,
+            val   bigint NOT NULL,
+            score int,
+            p_key int NOT NULL
+        );
+        ALTER TABLE {t_part} ATTACH PARTITION {t_part}_p1 FOR VALUES FROM (0) TO (25000);
+
+        CREATE TABLE {t_part}_p2 (
+            score int,
+            p_key int NOT NULL,
+            note  text,
+            val   bigint NOT NULL
+        );
+        ALTER TABLE {t_part} ATTACH PARTITION {t_part}_p2 FOR VALUES FROM (25000) TO (50001);
+
+        INSERT INTO {t_part}
+        SELECT
+            g,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 9973) % 100000) - 50000 END,
+            (g::bigint * 17) % 1000000,
+            CASE WHEN g % 7 = 0 THEN NULL ELSE 'n_' || (g % 100)::text END
+        FROM generate_series(1, 50000) AS g;
+        ANALYZE {t_part};
+        """)
+
+        assert_parity(
+            'topn_dyn_filter_int32_asc_desc_nulls_offset',
+            f"""
+            SELECT id, grp, s_short
+            FROM {t_big}
+            ORDER BY grp DESC NULLS LAST, id ASC
+            OFFSET 15 LIMIT 25
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_int64_low_byte_tie_preservation',
+            f"""
+            SELECT id, k64, pad
+            FROM {t_i64}
+            ORDER BY k64 ASC, id DESC
+            LIMIT 30
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_int64_desc_with_ties',
+            f"""
+            SELECT id, k64
+            FROM (
+                SELECT id, k64
+                FROM {t_i64}
+                ORDER BY k64 DESC
+                FETCH FIRST 25 ROWS WITH TIES
+            ) t
+            ORDER BY k64 DESC, id ASC
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_float64_special_values_nulls_first_and_ties',
+            f"""
+            SELECT id, k_flt
+            FROM {t_big}
+            ORDER BY k_flt DESC NULLS FIRST, id ASC
+            LIMIT 45
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_float64_asc_nulls_last_with_ties',
+            f"""
+            SELECT k_flt, COUNT(*) OVER () AS total_out
+            FROM (
+                SELECT k_flt
+                FROM {t_big}
+                ORDER BY k_flt ASC NULLS LAST
+                FETCH FIRST 40 ROWS WITH TIES
+            ) t
+            ORDER BY k_flt ASC NULLS LAST
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_partitioned_reordered_cols_with_filter_proj',
+            f"""
+            SELECT p_key, score, val + 1 AS val_plus_1, note
+            FROM {t_part}
+            WHERE p_key % 3 <> 0
+            ORDER BY score ASC NULLS LAST, p_key DESC
+            OFFSET 10 LIMIT 40
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        # 13. Milestone 3: Dedicated Range Join (PMJ & IEJoin)
+        t_iv_l = f'{SCHEMA}.iv_left'
+        t_iv_r = f'{SCHEMA}.iv_right'
+        t_iv_empty = f'{SCHEMA}.iv_empty'
+        run_psql(f"""
+        CREATE TABLE {t_iv_l} (
+            id      int NOT NULL,
+            s_i32   int,
+            e_i32   int,
+            v_i64   bigint,
+            v_flt   float8,
+            v_num   numeric(12, 2),
+            v_txt   text,
+            tag     int
+        );
+        CREATE TABLE {t_iv_r} (
+            id      int NOT NULL,
+            s_i32   int,
+            e_i32   int,
+            v_i64   bigint,
+            v_flt   float8,
+            v_num   numeric(12, 2),
+            v_txt   text,
+            tag     int
+        );
+        CREATE TABLE {t_iv_empty} (
+            id    int NOT NULL,
+            s_i32 int,
+            e_i32 int
+        );
+
+        INSERT INTO {t_iv_l}
+        SELECT
+            g,
+            CASE WHEN g % 23 = 0 THEN NULL ELSE ((g * 17) % 120) END,
+            CASE WHEN g % 29 = 0 THEN NULL ELSE ((g * 17) % 120) + ((g * 7) % 15) END,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 31) % 60)::bigint END,
+            CASE
+                WHEN g % 41 = 0 THEN 'NaN'::float8
+                WHEN g % 37 = 0 THEN '-0.0'::float8
+                WHEN g % 31 = 0 THEN NULL
+                ELSE ((g * 13) % 50 - 25)::float8 / 4.0
+            END,
+            CASE WHEN g % 17 = 0 THEN NULL ELSE ((g * 11) % 80)::numeric(12, 2) / 10.0 END,
+            CASE WHEN g % 13 = 0 THEN NULL ELSE 't' || lpad(((g * 5) % 40)::text, 3, '0') END,
+            g % 5
+        FROM generate_series(1, 320) AS g;
+
+        INSERT INTO {t_iv_r}
+        SELECT
+            g,
+            CASE WHEN g % 21 = 0 THEN NULL ELSE ((g * 19) % 120) END,
+            CASE WHEN g % 27 = 0 THEN NULL ELSE ((g * 19) % 120) + ((g * 11) % 18) END,
+            CASE WHEN g % 17 = 0 THEN NULL ELSE ((g * 29) % 60)::bigint END,
+            CASE
+                WHEN g % 43 = 0 THEN 'NaN'::float8
+                WHEN g % 39 = 0 THEN '0.0'::float8
+                WHEN g % 31 = 0 THEN NULL
+                ELSE ((g * 7) % 50 - 25)::float8 / 4.0
+            END,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 13) % 80)::numeric(12, 2) / 10.0 END,
+            CASE WHEN g % 11 = 0 THEN NULL ELSE 't' || lpad(((g * 7) % 40)::text, 3, '0') END,
+            g % 5
+        FROM generate_series(1, 240) AS g;
+
+        ANALYZE {t_iv_l};
+        ANALYZE {t_iv_r};
+        ANALYZE {t_iv_empty};
+        """)
+
+        # 13a. PMJ single-inequality joins across INT32/INT64/FLOAT64(NaN,-0.0)/NUMERIC/TEXT
+        assert_parity(
+            'range_join_pmj_int32_lt_high_fanout',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint), MIN(l.id), MAX(r.id)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 < r.s_i32
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_int64_ge_no_key_in_output',
+            f"""
+            SELECT COUNT(*), SUM(l.tag + r.tag)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_i64 >= r.v_i64
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_float64_le_nan_negzero',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint * 7 + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_flt <= r.v_flt
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_numeric_gt',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_num > r.v_num
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_text_lt',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_txt < r.v_txt
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        # 13b. IEJoin 2-predicate range overlap, closed intervals, point-in-range, residual filter
+        assert_parity(
+            'range_join_iejoin_strict_overlap',
+            f"""
+            SELECT l.id, r.id
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_closed_overlap_reversed_operands',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint * 31 + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON r.s_i32 <= l.e_i32 AND r.e_i32 >= l.s_i32
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_point_in_interval_mixed_strictness',
+            f"""
+            SELECT l.id, r.id, l.s_i32, r.s_i32, r.e_i32
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 >= r.s_i32 AND l.s_i32 < r.e_i32
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_with_residual_and_3rd_inequality',
+            f"""
+            SELECT l.id, r.id
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r
+              ON l.s_i32 <= r.e_i32
+             AND l.e_i32 >= r.s_i32
+             AND l.v_num < r.v_num
+             AND l.tag <> r.tag
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_empty_build_and_probe',
+            f"""
+            SELECT COUNT(*)
+            FROM (
+                SELECT l.id FROM {t_iv_l} l JOIN {t_iv_empty} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+                UNION ALL
+                SELECT r.id FROM {t_iv_empty} l JOIN {t_iv_r} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+            ) u
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
         print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
     finally:
         run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

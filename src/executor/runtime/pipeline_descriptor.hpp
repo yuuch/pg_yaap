@@ -89,6 +89,7 @@ enum class OpKind : uint8_t {
 	INDEX_SCAN             = 20,
 	INDEX_ONLY_SCAN        = 21,
 	STREAMING_WINDOW       = 22,
+	RANGE_JOIN             = 23,
 };
 
 enum ColumnSchemaFlags : uint8_t {
@@ -389,6 +390,18 @@ struct SeqScanRuntimeFilterSpec {
 	uint8_t                  _pad0[3];
 };
 
+/* Dynamic Top-N cutoff filter pushed from same-pipeline ExecTopN into ExecSeqScan. */
+struct SeqScanTopNFilterSpec {
+	uint32_t                 topn_channel_id; /* SharedChannelId holding TopNSharedPayload */
+	uint16_t                 attno;           /* 1-based PG attribute number */
+	yaap::core::PhysicalType storage_phys;    /* canonical PhysicalType storage bank */
+	uint8_t                  asc;             /* 1 = ASC, 0 = DESC */
+	uint8_t                  nulls_first;     /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t                  has_null;        /* 1 iff TopN PrefixSortPlan encodes a 1B null tag */
+	uint8_t                  enabled;         /* 1 iff TopN dynamic filter is attached */
+	uint8_t                  _pad0;
+};
+
 struct HashJoinOpBody {
 	yaap::core::RelOffset                          left_key_layout;
 	yaap::core::RelOffset                          right_key_layout;
@@ -417,6 +430,34 @@ struct CrossProductOpBody {
 	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
 	uint16_t                                       output_column_count;
 	uint16_t                                       _pad0;
+	uint32_t                                       max_rows;
+};
+
+enum class RangeJoinCmpOp : uint8_t {
+	LT = 0,
+	LE = 1,
+	GT = 2,
+	GE = 3,
+};
+
+struct RangeJoinPredDesc {
+	uint16_t       probe_chunk_slot;
+	uint16_t       build_col_idx;
+	RangeJoinCmpOp cmp_op;
+	uint8_t        _pad0[3];
+	Oid            collation_oid;
+};
+
+struct RangeJoinOpBody {
+	yaap::core::RelOffset                          right_payload_layout;
+	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
+	yaap::core::RelSlice<HashJoinFilterInputDesc>  filter_inputs;
+	yaap::core::FlatExprProgramDesc                filter_program;
+	RangeJoinPredDesc                              preds[2];
+	uint16_t                                       output_column_count;
+	uint16_t                                       n_filter_inputs;
+	uint8_t                                        n_preds;
+	uint8_t                                        _pad0[3];
 	uint32_t                                       max_rows;
 };
 
@@ -605,6 +646,11 @@ struct HashJoinBatch {
 	uint8_t          _sub_pad[7];
 	dsa_pointer      sub_build_key_first_dp;
 	dsa_pointer      sub_build_row_first_dp;
+	int64_t          perfect_min_key;
+	uint32_t         perfect_range;
+	pg_atomic_uint32 perfect_has_duplicates;
+	uint8_t          perfect_hash_enabled;
+	uint8_t          _perfect_pad[7];
 };
 
 struct HashJoinPartition {
@@ -661,6 +707,11 @@ struct HashJoinSharedPayload {
 	bool             segmented_build;
 	bool             direct_segmented_build;
 	uint8_t          _segmented_pad[2];
+	int64_t          build_key_min;
+	int64_t          build_key_max;
+	uint64_t         build_non_null_key_rows;
+	uint8_t          build_key_range_tracked;
+	uint8_t          _key_range_pad[7];
 };
 
 struct CrossProductLocalBuildRegistryEntry {
@@ -685,6 +736,28 @@ struct CrossProductSharedPayload {
 	uint32_t         segment_row_count;
 	bool             segment_backed;
 	uint8_t          _segment_pad[3];
+};
+
+struct RangeJoinLocalBuildRegistryEntry {
+	dsa_pointer build_rows_dp;
+	uint32_t    row_count;
+};
+
+struct RangeJoinSharedPayload {
+	LWLock           mutex;
+	uint32_t         local_state_slot_count;
+	bool             finalized;
+	uint8_t          mode; /* 1 = PMJ, 2 = IEJoin */
+	uint8_t          _pad0[2];
+	pg_atomic_uint32 release_state;
+	uint32_t         combined_row_count;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      sorted_l1_dp;
+	dsa_pointer      sorted_l2_dp;
+	dsa_pointer      perm_p_dp;
+	dsa_pointer      prefix_l1_dp;
+	dsa_pointer      prefix_l2_dp;
 };
 
 inline constexpr uint32_t kMaxOutputRingSlots = 32;
@@ -732,6 +805,7 @@ struct SeqScanOpBody {
 	uint32_t                                   sample_seed;
 	uint64_t                                   sample_cutoff;
 	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
+	SeqScanTopNFilterSpec                      topn_filter;
 };
 
 enum class IndexKeyBoundKindDesc : uint8_t {
@@ -1095,6 +1169,7 @@ struct OpDescriptor {
 		HashAggOpBody      perfect_hash_agg;
 		HashJoinOpBody     hash_join;
 		CrossProductOpBody cross_product;
+		RangeJoinOpBody    range_join;
 		OrderOpBody        order;
 		TopNOpBody         top_n;
 		OutputOpBody       output;

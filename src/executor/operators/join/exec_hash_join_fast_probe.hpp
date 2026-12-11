@@ -142,7 +142,11 @@ bool TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			       PipelineChunk &out,
 			       HashJoinProbeCursorState &cursor,
 			       uint32_t &matched_rows,
-			       const HashJoinSimpleBatchFilter *simple_filter = nullptr);
+			       const HashJoinSimpleBatchFilter *simple_filter = nullptr,
+			       bool perfect_hash = false,
+			       int64_t perfect_min_key = 0,
+			       uint32_t perfect_range = 0,
+			       bool perfect_has_duplicates = true);
 
 }  /* namespace pipeline */
 }  /* namespace pg_yaap */

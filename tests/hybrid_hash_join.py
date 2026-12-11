@@ -25,8 +25,26 @@ def main():
         "lpad(i::text,160,'x')::text AS s FROM generate_series(1,60000) i; "
         f'CREATE TABLE {SCHEMA}.b AS SELECT * FROM {SCHEMA}.a WHERE id%3=0; '
         f'CREATE TABLE {SCHEMA}.empty AS SELECT * FROM {SCHEMA}.a WHERE false; '
-        f'ANALYZE {SCHEMA}.a; ANALYZE {SCHEMA}.b; ANALYZE {SCHEMA}.empty;')
-    a, b, empty = (f'{SCHEMA}.{name}' for name in ('a', 'b', 'empty'))
+        f'CREATE TABLE {SCHEMA}.pbuild AS '
+        'SELECT CASE WHEN i%31=0 THEN NULL::bigint ELSE (i - 500)::bigint END AS k, '
+        "(i * 10)::bigint AS val, ('pb_' || i)::text AS label "
+        'FROM generate_series(1,1200) i '
+        "UNION ALL SELECT (-250)::bigint, 99999::bigint, 'dup_neg'::text; "
+        f'CREATE TABLE {SCHEMA}.pprobe AS '
+        'SELECT i::int AS pid, '
+        'CASE '
+        '  WHEN i%23=0 THEN NULL::bigint '
+        '  WHEN i=1 THEN (-9223372036854775808)::bigint '
+        '  WHEN i=2 THEN 9223372036854775807::bigint '
+        '  WHEN i%5=0 THEN (i * 100000)::bigint '
+        '  ELSE ((i % 1400) - 600)::bigint '
+        'END AS k, '
+        '(i * 10)::bigint AS lim '
+        'FROM generate_series(1,5000) i; '
+        f'ANALYZE {SCHEMA}.a; ANALYZE {SCHEMA}.b; ANALYZE {SCHEMA}.empty; '
+        f'ANALYZE {SCHEMA}.pbuild; ANALYZE {SCHEMA}.pprobe;')
+    a, b, empty, pbuild, pprobe = (
+        f'{SCHEMA}.{name}' for name in ('a', 'b', 'empty', 'pbuild', 'pprobe'))
     queries = {
         'inner-resume-strings': (
             f'SELECT a.id,b.id,b.s FROM {a} a JOIN {b} b ON a.k=b.k '
@@ -84,6 +102,18 @@ def main():
         # LIMIT may apply at delivery: this does not prove early EOF cleanup.
         'limit-result': (
             f'SELECT 1 FROM {a} a JOIN {b} b ON a.k=b.k WHERE a.id<100 LIMIT 7;'),
+        'perfect-neg-null-dup-bounds-inner': (
+            f'SELECT p.pid,d.val,d.label FROM {pprobe} p JOIN {pbuild} d ON p.k=d.k '
+            'WHERE p.lim >= d.val ORDER BY p.pid,d.val,d.label;'),
+        'perfect-neg-null-dup-bounds-left': (
+            f'SELECT p.pid,d.label FROM {pprobe} p LEFT JOIN {pbuild} d ON p.k=d.k '
+            'ORDER BY p.pid,d.label;'),
+        'perfect-neg-null-dup-bounds-right': (
+            f'SELECT p.pid,d.val,d.label FROM {pprobe} p RIGHT JOIN {pbuild} d ON p.k=d.k '
+            'ORDER BY d.val,d.label,p.pid;'),
+        'perfect-neg-null-dup-bounds-semi': (
+            f'SELECT p.pid FROM {pprobe} p WHERE EXISTS '
+            f'(SELECT 1 FROM {pbuild} d WHERE d.k=p.k) ORDER BY p.pid;'),
     }
 
     def check_case(tag, query, workers, memory, extra=''):

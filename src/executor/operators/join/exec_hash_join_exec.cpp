@@ -644,13 +644,17 @@ RefreshCachedBatchView(dsa_area *dsa, HashJoinOperatorState &state, HashJoinMatc
 		dsa_get_address(dsa, batch->hash_table_dp));
 	state.cached_links = static_cast<const uint32_t *>(
 		dsa_get_address(dsa, batch->hash_links_dp));
-	state.cached_salts = static_cast<const uint16_t *>(
-		dsa_get_address(dsa, batch->hash_salts_dp));
-	state.cached_key_refs = static_cast<const HashJoinBatchRowRef *>(
-		dsa_get_address(dsa, batch->key_refs_dp));
+	state.cached_salts = DsaPointerIsValid(batch->hash_salts_dp)
+		? static_cast<const uint16_t *>(dsa_get_address(dsa, batch->hash_salts_dp))
+		: nullptr;
+	state.cached_key_refs = DsaPointerIsValid(batch->key_refs_dp)
+		? static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->key_refs_dp))
+		: nullptr;
 	state.cached_row_refs = (batch->row_refs_dp == batch->key_refs_dp)
 		? state.cached_key_refs
-		: static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->row_refs_dp));
+		: (DsaPointerIsValid(batch->row_refs_dp)
+			? static_cast<const HashJoinBatchRowRef *>(dsa_get_address(dsa, batch->row_refs_dp))
+			: nullptr);
 	state.cached_matched_bitmap =
 		(HashJoinTracksBuildMatches(join_mode) && DsaPointerIsValid(batch->matched_bitmap_dp))
 			? static_cast<pg_atomic_uint32 *>(dsa_get_address(dsa, batch->matched_bitmap_dp))
@@ -766,7 +770,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 	auto *payload = ResolvePayload(ctx.dsa, shared_payload_dp());
 	if (payload == nullptr || !payload->partition_probe_mode || partition_id >= payload->build_partition_count || partition_id >= 64 ||
 		((batch->partition_mask >> partition_id) & 1u) == 0 || batch->hash_capacity == 0 ||
-		batch->bucket_offsets[partition_id] >= batch->hash_capacity)
+		(batch->perfect_hash_enabled == 0 && batch->bucket_offsets[partition_id] >= batch->hash_capacity))
 		elog(ERROR, "pg_yaap: invalid batch hash join build partition");
 	const TupleDataLayout *layout = right_key_layout_;
 	const auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
@@ -774,11 +778,18 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 		static_cast<const HashJoinBatchSegment *>(dsa_get_address(ctx.dsa, batch->segments_dp));
 	const auto *segment_map = batch->segment_map_count == 0 ? nullptr :
 		static_cast<const uint32_t *>(dsa_get_address(ctx.dsa, batch->segment_map_dp));
-	auto *key_refs = static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->key_refs_dp));
-	auto *row_refs = static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->row_refs_dp));
+	auto *key_refs = DsaPointerIsValid(batch->key_refs_dp)
+		? static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->key_refs_dp))
+		: nullptr;
+	auto *row_refs = DsaPointerIsValid(batch->row_refs_dp)
+		? static_cast<HashJoinBatchRowRef *>(dsa_get_address(ctx.dsa, batch->row_refs_dp))
+		: nullptr;
+	const bool separate_rows = !payload->build_rows_use_keys;
 	auto *heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->hash_table_dp));
 	auto *links = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, batch->hash_links_dp));
-	auto *salts = static_cast<uint16_t *>(dsa_get_address(ctx.dsa, batch->hash_salts_dp));
+	auto *salts = DsaPointerIsValid(batch->hash_salts_dp)
+		? static_cast<uint16_t *>(dsa_get_address(ctx.dsa, batch->hash_salts_dp))
+		: nullptr;
 	if (layout == nullptr || registry == nullptr)
 		elog(ERROR, "pg_yaap: batch hash join build metadata missing");
 	struct SegmentCache {
@@ -873,14 +884,40 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			buffer::YaapSegmentRowRef key_ref, row_ref;
 			if (!next_ref(keys, &key_ref))
 				elog(ERROR, "pg_yaap: batch hash join key chain ended early");
-			key_refs[row_idx] = compact(&key_ref, key_cache);
-			if (row_refs != key_refs) {
+			const HashJoinBatchRowRef kref = compact(&key_ref, key_cache);
+			if (key_refs != nullptr)
+				key_refs[row_idx] = kref;
+			if (separate_rows) {
 				if (!next_ref(rows, &row_ref))
 					elog(ERROR, "pg_yaap: batch hash join payload chain ended early");
 				row_refs[row_idx] = compact(&row_ref, row_cache);
 			}
 			TupleDataCollection *key_store = key_cache.tdc;
-			const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + key_refs[row_idx].row_offset;
+			const uint8_t *key = reinterpret_cast<const uint8_t *>(key_store) + kref.row_offset;
+			if (batch->perfect_hash_enabled != 0) {
+				if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, key, 0)) {
+					links[row_idx] = UINT32_MAX;
+					continue;
+				}
+				int64_t kv = 0;
+				if (layout->columns[0].kind == TdcColumnKind::INT32) {
+					int32_t v = 0;
+					std::memcpy(&v, key + layout->columns[0].offset, sizeof(v));
+					kv = v;
+				} else {
+					std::memcpy(&kv, key + layout->columns[0].offset, sizeof(kv));
+				}
+				const uint64_t off = static_cast<uint64_t>(kv) - static_cast<uint64_t>(batch->perfect_min_key);
+				if (off >= batch->perfect_range)
+					elog(ERROR, "pg_yaap: perfect hash join build key out of range");
+				/* Distinct radix partitions hold disjoint keys, so no CAS is needed. */
+				const uint32_t previous = pg_atomic_read_u32(&heads[off]);
+				pg_atomic_write_u32(&heads[off], row_idx);
+				links[row_idx] = previous;
+				if (previous != UINT32_MAX)
+					pg_atomic_write_u32(&batch->perfect_has_duplicates, 1u);
+				continue;
+			}
 			uint64_t hash = 0;
 			if (!TryHashSingleJoinKeyRow(layout, key_store, key, hash)) hash = HashGroupRow(layout, key_store, key);
 			if (HashJoinPartitionIndex(hash, payload) != partition_id)
@@ -895,7 +932,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			links[row_idx] = previous;
 		}
 		buffer::YaapSegmentRowRef extra;
-		if (next_ref(keys, &extra) || (row_refs != key_refs && next_ref(rows, &extra)))
+		if (next_ref(keys, &extra) || (separate_rows && next_ref(rows, &extra)))
 			elog(ERROR, "pg_yaap: batch hash join chain has excess rows");
 	};
 	uint64_t expected_rows = 0;
@@ -905,7 +942,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			ChainCursor keys;
 			keys.next_dp = batch->sub_build_key_first_dp;
 			ChainCursor rows;
-			if (row_refs != key_refs)
+			if (separate_rows)
 				rows.next_dp = batch->sub_build_row_first_dp;
 			ingest_chain(keys, rows, batch->row_count);
 		}
@@ -918,7 +955,7 @@ ExecHashJoin::BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t p
 			if (part.row_count == 0) continue;
 			ChainCursor keys = initialize_cursor(part.build_key_segment_desc_dp, part.row_count);
 			ChainCursor rows;
-			if (row_refs != key_refs)
+			if (separate_rows)
 				rows = initialize_cursor(part.build_row_segment_desc_dp, part.row_count);
 			ingest_chain(keys, rows, part.row_count);
 		}
@@ -1548,6 +1585,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 		hash_table_capacity = part.hash_table_capacity;
 	};
 	auto candidate_matches = [&](uint32_t row, uint16_t probe_row) {
+		if (batch != nullptr && batch->perfect_hash_enabled != 0)
+			return true;
 		if (scalar_key_values == nullptr)
 			return salts[row] == op_state.cursor.probe_salt;
 		const auto &build_col = build_key_layout->columns[0];
@@ -1664,7 +1703,11 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			out,
 			op_state.cursor,
 			matched_rows,
-			simple_batch_filter.active ? &simple_batch_filter : nullptr))
+			simple_batch_filter.active ? &simple_batch_filter : nullptr,
+			batch->perfect_hash_enabled != 0,
+			batch->perfect_min_key,
+			batch->perfect_range,
+			pg_atomic_read_u32(&batch->perfect_has_duplicates) != 0))
 	{
 		op_state.initialized = true;
 		return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT : OperatorResultType::NEED_MORE_INPUT;
@@ -1773,31 +1816,53 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 						continue;
 					}
 				}
-				uint64_t hash = 0;
-				if (partitioned_build && payload->segmented_build)
-					hash = op_state.probe_hashes[probe_row_idx];
-				else if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, probe_row_idx, hash))
-					hash = HashGroup(probe_layout, in, probe_row_idx);
-				if (batch != nullptr && ((batch->partition_mask >> HashJoinPartitionIndex(hash, payload)) & 1u) == 0)
-					elog(ERROR, "pg_yaap: probe row belongs to a partition outside the resident hash batch");
-				if (partitioned_build)
+				uint32_t bucket = 0;
+				if (batch != nullptr && batch->perfect_hash_enabled != 0)
 				{
-					op_state.cursor.partition_id = HashJoinPartitionIndex(hash, payload);
-					select_partition(op_state.cursor.partition_id);
-					if (hash_table_capacity == 0 || bucket_heads == nullptr || links == nullptr ||
-						(salts == nullptr && scalar_key_values == nullptr))
+					const auto &pcol = probe_layout->columns[0];
+					const int64_t pk = (pcol.kind == TdcColumnKind::INT32)
+						? static_cast<int64_t>(in.get_int32(pcol.src_col_idx, probe_row_idx))
+						: in.get_int64(pcol.src_col_idx, probe_row_idx);
+					const uint64_t off = static_cast<uint64_t>(pk) - static_cast<uint64_t>(batch->perfect_min_key);
+					if (off >= batch->perfect_range)
 					{
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						op_state.cursor.have_build_cursor = true;
 						op_state.cursor.probe_matched = false;
+						op_state.cursor.probe_key_null = false;
 						continue;
 					}
+					bucket = static_cast<uint32_t>(off);
+					op_state.cursor.probe_salt = 0;
 				}
-				op_state.cursor.probe_salt = HashJoinSalt(hash);
-				const uint32_t bucket = batch != nullptr
-					? batch->bucket_offsets[HashJoinPartitionIndex(hash, payload)] +
-						(static_cast<uint32_t>(hash) & batch->bucket_masks[HashJoinPartitionIndex(hash, payload)])
-					: static_cast<uint32_t>(hash) & (hash_table_capacity - 1u);
+				else
+				{
+					uint64_t hash = 0;
+					if (partitioned_build && payload->segmented_build)
+						hash = op_state.probe_hashes[probe_row_idx];
+					else if (!TryHashSingleJoinKeyChunkRow(probe_layout, in, probe_row_idx, hash))
+						hash = HashGroup(probe_layout, in, probe_row_idx);
+					if (batch != nullptr && ((batch->partition_mask >> HashJoinPartitionIndex(hash, payload)) & 1u) == 0)
+						elog(ERROR, "pg_yaap: probe row belongs to a partition outside the resident hash batch");
+					if (partitioned_build)
+					{
+						op_state.cursor.partition_id = HashJoinPartitionIndex(hash, payload);
+						select_partition(op_state.cursor.partition_id);
+						if (hash_table_capacity == 0 || bucket_heads == nullptr || links == nullptr ||
+							(salts == nullptr && scalar_key_values == nullptr))
+						{
+							op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
+							op_state.cursor.have_build_cursor = true;
+							op_state.cursor.probe_matched = false;
+							continue;
+						}
+					}
+					op_state.cursor.probe_salt = HashJoinSalt(hash);
+					bucket = batch != nullptr
+						? batch->bucket_offsets[HashJoinPartitionIndex(hash, payload)] +
+							(static_cast<uint32_t>(hash) & batch->bucket_masks[HashJoinPartitionIndex(hash, payload)])
+						: static_cast<uint32_t>(hash) & (hash_table_capacity - 1u);
+				}
 				if (build_semi_or_anti && build_matched_bitmap != nullptr && batch_heads != nullptr)
 				{
 					uint32_t old_head = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&batch_heads[bucket]));
@@ -1832,8 +1897,9 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 					((build_semi_or_anti && is_build_row_matched(op_state.cursor.build_row_idx)) ||
 					 !candidate_matches(op_state.cursor.build_row_idx, probe_row_idx)))
 					op_state.cursor.build_row_idx = links[op_state.cursor.build_row_idx];
-				bool key_match = scalar_key_values != nullptr && !mark_mode &&
-					pg_atomic_read_u32(&payload->build_has_null_key) == 0;
+				bool key_match = (batch != nullptr && batch->perfect_hash_enabled != 0) ||
+					(scalar_key_values != nullptr && !mark_mode &&
+					 pg_atomic_read_u32(&payload->build_has_null_key) == 0);
 				if (!key_match)
 				{
 					TupleDataCollection *key_store = build_keys;

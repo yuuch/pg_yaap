@@ -430,7 +430,8 @@ public:
 				}
 				else if (!is_source_stage && !is_sink_stage &&
 				         (desc.kind == pipeline::OpKind::HASH_JOIN ||
-				          desc.kind == pipeline::OpKind::CROSS_PRODUCT))
+				          desc.kind == pipeline::OpKind::CROSS_PRODUCT ||
+				          desc.kind == pipeline::OpKind::RANGE_JOIN))
 				{
 					channels_[desc.shared_channel_id].consumer_count += 1;
 				}

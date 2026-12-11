@@ -240,8 +240,8 @@ CombineLocalRowsIntoSegmentedGlobal(ExecCtx &ctx,
 				hashes[i] = HashGroupRow(layout, local_tdc, src_row);
 			}
 		}
-		while (static_cast<uint64_t>(global_part.segment_row_count + batch) * 3u >=
-			   static_cast<uint64_t>(aht->capacity) * 2u)
+		while (AggregateHashTableNeedsResizeForCount(
+			   aht->capacity, static_cast<uint64_t>(global_part.segment_row_count) + batch))
 		{
 			GrowSegmentedLocalAht(ctx, global_part,
 				global_part.segment_row_count, layout);
@@ -551,7 +551,7 @@ static uint32_t
 ChooseCombineAhtCapacity(ExecCtx &ctx, uint64_t expected_rows, uint32_t workers)
 {
 	uint64_t needed = std::max<uint64_t>(1u, expected_rows);
-	needed = needed + (needed >> 1) + 1u;
+	needed = needed + (needed >> 2) + 1u;
 	uint32_t cap = 32u;
 	while (cap < needed && cap < kMaxSegmentedAhtCapacity)
 		cap <<= 1;
@@ -1177,11 +1177,11 @@ ResizeAhtForTdc(ExecCtx &ctx,
 		return;
 	const uint64_t total_rows = static_cast<uint64_t>(
 		pg_atomic_read_u32(&tdc->row_count)) + extra_rows;
-	if (total_rows * 3u < static_cast<uint64_t>(old_aht->capacity) * 2u)
+	if (!AggregateHashTableNeedsResizeForCount(old_aht->capacity, total_rows))
 		return;
 
 	uint32_t new_capacity = old_aht->capacity << 1;
-	while (total_rows * 3u >= static_cast<uint64_t>(new_capacity) * 2u &&
+	while (AggregateHashTableNeedsResizeForCount(new_capacity, total_rows) &&
 		   new_capacity < (1u << 27))
 		new_capacity <<= 1;
 	dsa_pointer new_aht_dp = YaapDsaAllocateZero(ctx.dsa, AggregateHashTableAllocSize(new_capacity));
@@ -1575,8 +1575,8 @@ CombineTdcIntoGlobal(ExecCtx &ctx, HashAggGlobalSinkState &global,
 				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 							 errmsg("pg_yaap: hash aggregate flat TDC cannot grow further")));
 		}
-		while (static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count) + batch) * 3u >=
-			   static_cast<uint64_t>(aht->capacity) * 2u)
+		while (AggregateHashTableNeedsResizeForCount(
+			   aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + batch))
 		{
 			const uint32_t new_capacity = aht->capacity << 1;
 			dsa_pointer old_aht_dp = global_part.aht_dp;
@@ -1626,6 +1626,9 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 	ResizeAhtForTdc(ctx, group_part.tdc_dp, group_tdc, global.layout, &group_part.aht_dp, new_count);
 	AggregateHashTable *group_aht = ResolveAht(ctx.dsa, group_part.aht_dp);
 	const uint32_t mask = group_aht->capacity_mask;
+	const uint32_t max_groups = group_aht->capacity >> 3;
+	const uint16_t *const fps = AggregateHashTableFingerprints(group_aht);
+	const uint32_t *const idxs = AggregateHashTableRowIndices(group_aht);
 	const uint32_t agg_off = global.layout->aggregates()[distinct_agg_idx].offset;
 
 	constexpr uint32_t kPrefetchBatch = 64;
@@ -1640,36 +1643,23 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 			src_rows[k] = src_row;
 			const uint64_t gh = HashGroupRow(global.layout, src_tdc, src_row);
 			group_hashes[k] = gh;
-			__builtin_prefetch(&group_aht->entries[static_cast<uint32_t>(gh) & mask], 1, 3);
+			AggregateHashTablePrefetchGroup(group_aht, static_cast<uint32_t>(gh) & mask);
 		}
 		for (uint32_t k = 0; k < batch; ++k)
 		{
 			const uint8_t *src_row = src_rows[k];
 			const uint64_t gh = group_hashes[k];
-			const uint16_t salt = AggregateHashTableSalt(gh);
-			const uint32_t step = AggregateHashTableProbeStep(gh);
-			uint32_t slot = static_cast<uint32_t>(gh) & mask;
+			const uint16_t tag = AggregateHashTableSalt(gh);
+			uint32_t pos = static_cast<uint32_t>(gh) & mask;
+			uint32_t jump = 0;
 			bool done = false;
-			for (uint32_t tries = 0; tries < group_aht->capacity; ++tries)
+			for (uint32_t g = 0; g < max_groups; ++g)
 			{
-				AggHtEntry &e = group_aht->entries[slot];
-				if (e.value == AHT_EMPTY_ENTRY_VALUE)
+				uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+				while (m != 0)
 				{
-					uint8_t *new_row = nullptr;
-					const uint32_t new_idx = TupleDataCollectionAppendRow(group_tdc, &new_row);
-					if (new_idx == TDC_INVALID_ROW_INDEX)
-						elog(ERROR, "pg_yaap: global distinct group TDC full");
-					CopyTdcGroupColumns(global.layout, src_tdc, src_row, group_tdc, new_row);
-					int64_t one = 1;
-					std::memcpy(new_row + agg_off, &one, sizeof(one));
-					e.value = (static_cast<uint64_t>(salt) << 48) |
-						(static_cast<uint64_t>(new_idx) & AHT_ROW_INDEX_MASK);
-					done = true;
-					break;
-				}
-				if (static_cast<uint16_t>(e.value >> 48) == salt)
-				{
-					const uint32_t existing_idx = static_cast<uint32_t>(e.value & AHT_ROW_INDEX_MASK);
+					const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+					const uint32_t existing_idx = idxs[slot];
 					uint8_t *existing_ptr = TupleDataCollectionGetRow(group_tdc, existing_idx);
 					if (MatchGroupRow(global.layout, src_tdc, src_row, group_tdc, existing_ptr))
 					{
@@ -1680,8 +1670,27 @@ IncrementDistinctGroupsInGlobal(ExecCtx &ctx,
 						done = true;
 						break;
 					}
+					m &= m - 1u;
 				}
-				slot = (slot + step) & mask;
+				if (done)
+					break;
+				const uint64_t em = AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP);
+				if (em != 0)
+				{
+					const uint32_t slot = (pos + AhtSwiss16FirstLane(em)) & mask;
+					uint8_t *new_row = nullptr;
+					const uint32_t new_idx = TupleDataCollectionAppendRow(group_tdc, &new_row);
+					if (new_idx == TDC_INVALID_ROW_INDEX)
+						elog(ERROR, "pg_yaap: global distinct group TDC full");
+					CopyTdcGroupColumns(global.layout, src_tdc, src_row, group_tdc, new_row);
+					int64_t one = 1;
+					std::memcpy(new_row + agg_off, &one, sizeof(one));
+					AggregateHashTableSetSlot(group_aht, slot, tag, new_idx);
+					done = true;
+					break;
+				}
+				jump += AHT_GROUP_WIDTH;
+				pos = (pos + jump) & mask;
 			}
 			if (!done)
 				elog(ERROR, "pg_yaap: global distinct group AHT full (capacity=%u)", group_aht->capacity);
@@ -1742,8 +1751,8 @@ CombineDistinctTdcIntoGlobal(ExecCtx &ctx,
 			distinct_tdc = ResolveTdc(ctx.dsa, distinct_part.tdc_dp);
 			distinct_aht = ResolveAht(ctx.dsa, distinct_part.aht_dp);
 		}
-		while (static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count) + batch) * 3u >=
-			   static_cast<uint64_t>(distinct_aht->capacity) * 2u)
+		while (AggregateHashTableNeedsResizeForCount(
+			   distinct_aht->capacity, static_cast<uint64_t>(pg_atomic_read_u32(&distinct_tdc->row_count)) + batch))
 		{
 			ResizeAhtForTdc(ctx, distinct_part.tdc_dp, distinct_tdc, global.distinct_layout,
 				&distinct_part.aht_dp, batch);

@@ -386,6 +386,9 @@ struct BatchPlan {
 	uint32_t offsets[64]{};
 	uint32_t bucket_offsets[64]{};
 	uint32_t bucket_masks[64]{};
+	bool perfect_hash = false;
+	int64_t perfect_min_key = 0;
+	uint32_t perfect_range = 0;
 };
 
 uint64_t BuildPartitionRows(ExecCtx &ctx, HashJoinSharedPayload *build, uint32_t part) {
@@ -399,6 +402,56 @@ uint64_t BuildPartitionRows(ExecCtx &ctx, HashJoinSharedPayload *build, uint32_t
 		rows += parts[part].row_count;
 	}
 	return rows;
+}
+
+bool CanUsePerfectHashBatch(const ExecHashJoin &join, const HashJoinSharedPayload *build,
+                            uint64_t mask, uint64_t plan_rows,
+                            int64_t &out_min, uint32_t &out_range) {
+	if (build == nullptr || !build->direct_segmented_build ||
+	    build->build_key_range_tracked == 0 ||
+	    build->build_non_null_key_rows == 0 || plan_rows == 0 ||
+	    build->build_non_null_key_rows > plan_rows || join.null_keys_match())
+		return false;
+	if (pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&build->build_has_null_key)) == 0 &&
+	    build->build_non_null_key_rows != plan_rows)
+		return false;
+	const uint64_t all_mask = build->build_partition_count == 64
+		? UINT64_MAX : (UINT64_C(1) << build->build_partition_count) - 1u;
+	if (mask != all_mask)
+		return false;
+	const auto *lkey = join.left_key_layout();
+	const auto *rkey = join.right_key_layout();
+	if (lkey == nullptr || rkey == nullptr ||
+	    lkey->column_count != 1 || rkey->column_count != 1 ||
+	    lkey->columns[0].kind != rkey->columns[0].kind ||
+	    lkey->columns[0].width != rkey->columns[0].width ||
+	    (rkey->columns[0].kind != TdcColumnKind::INT32 &&
+	     rkey->columns[0].kind != TdcColumnKind::INT64))
+		return false;
+	switch (join.join_mode()) {
+		case HashJoinMatchMode::INNER:
+		case HashJoinMatchMode::SEMI:
+		case HashJoinMatchMode::LEFT:
+		case HashJoinMatchMode::RIGHT:
+		case HashJoinMatchMode::BUILD_SEMI:
+		case HashJoinMatchMode::BUILD_ANTI:
+			break;
+		default:
+			return false;
+	}
+	if (build->build_key_max < build->build_key_min)
+		return false;
+	const uint64_t diff = static_cast<uint64_t>(build->build_key_max) -
+	                      static_cast<uint64_t>(build->build_key_min);
+	static constexpr uint64_t kMaxPerfectSpan = 4u * 1024u * 1024u;
+	if (diff >= kMaxPerfectSpan)
+		return false;
+	const uint64_t span = diff + 1u;
+	if (span > std::max<uint64_t>(262144ULL, plan_rows * 4ULL))
+		return false;
+	out_min = build->build_key_min;
+	out_range = static_cast<uint32_t>(span);
+	return true;
 }
 
 BatchPlan DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload *build, uint64_t mask) {
@@ -427,14 +480,23 @@ BatchPlan DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 			plan.map_count = std::max(plan.map_count, segment->segment_id + 1);
 		});
 	}
+	int64_t pmin = 0;
+	uint32_t prange = 0;
+	if (CanUsePerfectHashBatch(join, build, mask, plan.rows, pmin, prange)) {
+		plan.perfect_hash = true;
+		plan.perfect_min_key = pmin;
+		plan.perfect_range = prange;
+		plan.capacity = prange;
+	}
 	plan.capacity = std::max(1u, plan.capacity);
 	const uint64_t entries = std::max<uint64_t>(1, plan.rows);
 	if (HashJoinTracksBuildMatches(join.join_mode()))
 		plan.matched_word_count = static_cast<uint32_t>((entries + 31u) / 32u);
 	const uint64_t hash_table_bytes = static_cast<uint64_t>(plan.capacity) * sizeof(pg_atomic_uint32);
 	const uint64_t hash_links_bytes = entries * sizeof(uint32_t);
-	const uint64_t hash_salts_bytes = entries * sizeof(uint16_t);
+	const uint64_t hash_salts_bytes = plan.perfect_hash ? 0u : entries * sizeof(uint16_t);
 	const uint64_t row_refs_bytes = entries * sizeof(HashJoinBatchRowRef);
+	const uint64_t ref_array_count = (build->build_rows_use_keys || plan.perfect_hash) ? 1u : 2u;
 	const uint64_t matched_bytes = static_cast<uint64_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32);
 	const uint64_t segments_bytes = static_cast<uint64_t>(plan.segments) * sizeof(HashJoinBatchSegment);
 	const uint64_t map_bytes = static_cast<uint64_t>(plan.map_count) * sizeof(uint32_t);
@@ -449,7 +511,7 @@ BatchPlan DescribeBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 		return plan;
 	}
 	plan.directory_bytes = hash_table_bytes + hash_links_bytes + hash_salts_bytes +
-		(build->build_rows_use_keys ? 1u : 2u) * row_refs_bytes +
+		ref_array_count * row_refs_bytes +
 		matched_bytes + segments_bytes + map_bytes;
 	return plan;
 }
@@ -488,6 +550,10 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 	batch->hash_capacity = plan.capacity;
 	batch->segment_count = plan.segments;
 	batch->segment_map_count = plan.map_count;
+	batch->perfect_hash_enabled = plan.perfect_hash ? 1 : 0;
+	batch->perfect_min_key = plan.perfect_min_key;
+	batch->perfect_range = plan.perfect_range;
+	pg_atomic_init_u32(&batch->perfect_has_duplicates, 0);
 	if (plan.matched_word_count > 0)
 		batch->matched_bitmap_dp = YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(plan.matched_word_count) * sizeof(pg_atomic_uint32));
@@ -507,10 +573,18 @@ dsa_pointer CreateBatch(ExecCtx &ctx, ExecHashJoin &join, HashJoinSharedPayload 
 	const size_t entries = std::max<uint32_t>(1, batch->row_count);
 	batch->hash_table_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.capacity) * sizeof(pg_atomic_uint32));
 	batch->hash_links_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(uint32_t));
-	batch->hash_salts_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(uint16_t));
-	batch->key_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
-	batch->row_refs_dp = build->build_rows_use_keys ? batch->key_refs_dp
-		: YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
+	batch->hash_salts_dp = plan.perfect_hash ? InvalidDsaPointer
+		: YaapDsaAllocate(ctx.dsa, entries * sizeof(uint16_t));
+	if (build->build_rows_use_keys) {
+		batch->key_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
+		batch->row_refs_dp = batch->key_refs_dp;
+	} else if (plan.perfect_hash) {
+		batch->key_refs_dp = InvalidDsaPointer;
+		batch->row_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
+	} else {
+		batch->key_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
+		batch->row_refs_dp = YaapDsaAllocate(ctx.dsa, entries * sizeof(HashJoinBatchRowRef));
+	}
 	if (plan.segments)
 		batch->segments_dp = YaapDsaAllocate(ctx.dsa, static_cast<size_t>(plan.segments) * sizeof(HashJoinBatchSegment));
 	if (plan.map_count)

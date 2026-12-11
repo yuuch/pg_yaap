@@ -225,6 +225,7 @@ LockSiteName(uint64_t site_raw) noexcept
 		case YaapTraceLockSite::HASH_AGGREGATE_PARTITION: return "hash_aggregate_partition";
 		case YaapTraceLockSite::HASH_JOIN:                return "hash_join";
 		case YaapTraceLockSite::CROSS_PRODUCT:            return "cross_product";
+		case YaapTraceLockSite::RANGE_JOIN:               return "range_join";
 		case YaapTraceLockSite::ORDER:                    return "order";
 		case YaapTraceLockSite::TOP_N:                    return "top_n";
 		case YaapTraceLockSite::UNKNOWN:
@@ -269,6 +270,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::HASH_JOIN_PROBE:        return "HASH_JOIN_PROBE";
 		case OpKind::HASH_JOIN_SOURCE:       return "HASH_JOIN_SOURCE";
 		case OpKind::CROSS_PRODUCT:          return "CROSS_PRODUCT";
+		case OpKind::RANGE_JOIN:             return "RANGE_JOIN";
 		case OpKind::ORDER:                  return "ORDER";
 		case OpKind::TOP_N:                  return "TOP_N";
 		case OpKind::OUTPUT:                 return "OUTPUT";
