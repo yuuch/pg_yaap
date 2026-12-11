@@ -427,6 +427,253 @@ PredicatePropagation::BuildEqualityClasses(const std::vector<Expression*>& equal
     return classes;
 }
 
+namespace {
+
+void CollectDisjuncts(Expression* expression, std::vector<Expression*>& disjuncts) {
+    if (!expression) {
+        return;
+    }
+    if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
+        auto* conjunction = static_cast<BoundConjunctionExpression*>(expression);
+        if (conjunction->conjunction_kind == ConjunctionKind::OR) {
+            for (auto& child : conjunction->children) {
+                CollectDisjuncts(child.get(), disjuncts);
+            }
+            return;
+        }
+    }
+    disjuncts.push_back(expression);
+}
+
+bool IsValidLikeConstantPattern(const Expression* pattern_expr) {
+    if (!pattern_expr || pattern_expr->type != ExpressionType::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto* constant = static_cast<const BoundConstantExpression*>(pattern_expr);
+    if (constant->IsNull()) {
+        return true;
+    }
+    const std::string& pat = constant->val.HasRawBytes() ? constant->val.GetRawBytes() : constant->Text();
+    size_t trailing_backslashes = 0;
+    for (size_t i = pat.size(); i > 0 && pat[i - 1] == '\\'; --i) {
+        ++trailing_backslashes;
+    }
+    return (trailing_backslashes % 2) == 0;
+}
+
+bool IsStandardComparisonOpName(const std::string& name) {
+    return name == "=" || name == "==" || name == "<>" || name == "!=" ||
+           name == "<" || name == "<=" || name == ">" || name == ">=";
+}
+
+bool IsLikeFamilyFunction(const BoundFunctionExpression& fn) {
+    if (fn.function_name == "~~" || fn.function_name == "!~~" ||
+        fn.function_name == "~~*" || fn.function_name == "!~~*" ||
+        fn.function_name == "like" || fn.function_name == "not_like" ||
+        fn.function_name == "ilike" || fn.function_name == "not_ilike") {
+        return true;
+    }
+    if (fn.bound_fn.IsValid() && fn.bound_fn.IsNative()) {
+        switch (fn.bound_fn.native_kernel_id) {
+            case core::NativeKernelId::kStrLike:
+            case core::NativeKernelId::kStrILike:
+            case core::NativeKernelId::kStrNotLike:
+            case core::NativeKernelId::kStrNotILike:
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+bool IsExceptionFreeEnvelopeExpr(const Expression* expr) {
+    if (!expr) {
+        return false;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF:
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_PARAM:
+        case ExpressionType::BOUND_SQL_VALUE:
+            return true;
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            if (conj->children.empty()) {
+                return false;
+            }
+            for (const auto& ch : conj->children) {
+                if (!IsExceptionFreeEnvelopeExpr(ch.get())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* cs = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : cs->case_checks) {
+                if (!IsExceptionFreeEnvelopeExpr(chk.when_expr.get()) ||
+                    !IsExceptionFreeEnvelopeExpr(chk.then_expr.get())) {
+                    return false;
+                }
+            }
+            return !cs->else_expr || IsExceptionFreeEnvelopeExpr(cs->else_expr.get());
+        }
+        case ExpressionType::BOUND_CAST: {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (!IsExceptionFreeEnvelopeExpr(cast->child.get())) {
+                return false;
+            }
+            if (cast->try_cast) {
+                return true;
+            }
+            if (!cast->bound_fn.IsValid()) {
+                return false;
+            }
+            return cast->bound_fn.IsNative() &&
+                   cast->bound_fn.properties.deterministic &&
+                   cast->bound_fn.properties.placement == core::ExecutionPlacement::ANY_WORKER &&
+                   !cast->bound_fn.properties.can_throw_on_active_row;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->winref != 0 || fn->filter_expr != nullptr) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!IsExceptionFreeEnvelopeExpr(ch.get())) {
+                    return false;
+                }
+            }
+            if (IsLikeFamilyFunction(*fn)) {
+                if (fn->children.size() != 2 || !IsValidLikeConstantPattern(fn->children[1].get())) {
+                    return false;
+                }
+                if (fn->bound_fn.IsValid()) {
+                    return fn->bound_fn.properties.deterministic &&
+                           fn->bound_fn.properties.placement == core::ExecutionPlacement::ANY_WORKER;
+                }
+                return true;
+            }
+            if (fn->bound_fn.IsValid()) {
+                if (!fn->bound_fn.properties.deterministic ||
+                    fn->bound_fn.properties.placement != core::ExecutionPlacement::ANY_WORKER) {
+                    return false;
+                }
+                if (fn->bound_fn.IsNative()) {
+                    return !fn->bound_fn.properties.can_throw_on_active_row;
+                }
+                return fn->children.size() == 2 && IsStandardComparisonOpName(fn->function_name);
+            }
+            return (fn->children.size() == 2 && IsStandardComparisonOpName(fn->function_name)) ||
+                   (fn->children.size() == 1 &&
+                    (fn->function_name == "is_null" || fn->function_name == "is_not_null"));
+        }
+        default:
+            return false;
+    }
+}
+
+void CollectReferencedColumnsForEnvelope(const Expression* expr, std::set<ColumnBindingKey>& out_cols) {
+    if (!expr) {
+        return;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            const auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+            out_cols.insert(MakeColumnBindingKey(col->binding));
+            return;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            for (const auto& ch : fn->children) {
+                CollectReferencedColumnsForEnvelope(ch.get(), out_cols);
+            }
+            return;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                CollectReferencedColumnsForEnvelope(ch.get(), out_cols);
+            }
+            return;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* cs = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : cs->case_checks) {
+                CollectReferencedColumnsForEnvelope(chk.when_expr.get(), out_cols);
+                CollectReferencedColumnsForEnvelope(chk.then_expr.get(), out_cols);
+            }
+            CollectReferencedColumnsForEnvelope(cs->else_expr.get(), out_cols);
+            return;
+        }
+        case ExpressionType::BOUND_CAST:
+            CollectReferencedColumnsForEnvelope(
+                static_cast<const BoundCastExpression*>(expr)->child.get(), out_cols);
+            return;
+        default:
+            return;
+    }
+}
+
+std::unique_ptr<Expression> BuildDeduplicatedEnvelopeDisjunction(
+    const std::vector<std::vector<Expression*>>& branch_lists) {
+    std::vector<std::unique_ptr<Expression>> unique_disjuncts;
+    std::vector<uint64_t> unique_hashes;
+
+    auto append_unique_disjunct = [&](std::unique_ptr<Expression> cand) {
+        if (!cand) {
+            return;
+        }
+        const uint64_t h = cand->Hash();
+        for (size_t i = 0; i < unique_disjuncts.size(); ++i) {
+            if (unique_hashes[i] == h && unique_disjuncts[i]->Equals(*cand)) {
+                return;
+            }
+        }
+        unique_hashes.push_back(h);
+        unique_disjuncts.push_back(std::move(cand));
+    };
+
+    for (const auto& list : branch_lists) {
+        if (list.empty()) {
+            return nullptr;
+        }
+        if (list.size() == 1) {
+            std::vector<Expression*> flat_or;
+            CollectDisjuncts(list[0], flat_or);
+            for (Expression* d : flat_or) {
+                if (d != nullptr) {
+                    append_unique_disjunct(d->Copy());
+                }
+            }
+        } else {
+            auto branch_and = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::AND);
+            branch_and->return_type = core::LogicalType::Boolean();
+            branch_and->children.reserve(list.size());
+            for (Expression* c : list) {
+                if (c != nullptr) {
+                    branch_and->children.push_back(c->Copy());
+                }
+            }
+            append_unique_disjunct(std::move(branch_and));
+        }
+    }
+
+    if (unique_disjuncts.empty()) {
+        return nullptr;
+    }
+    if (unique_disjuncts.size() == 1) {
+        return std::move(unique_disjuncts[0]);
+    }
+    auto derived = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
+    derived->return_type = core::LogicalType::Boolean();
+    derived->children = std::move(unique_disjuncts);
+    return derived;
+}
+
+} // namespace
+
 std::map<size_t, std::vector<std::unique_ptr<Expression>>>
 PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const {
     std::map<size_t, std::vector<std::unique_ptr<Expression>>> filters;
@@ -438,60 +685,114 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator* op) const
         if (!expression || expression->type != ExpressionType::BOUND_CONJUNCTION) {
             return;
         }
-        auto* disjunction = static_cast<BoundConjunctionExpression*>(expression);
-        if (disjunction->conjunction_kind != ConjunctionKind::OR || disjunction->children.size() < 2) {
+        std::vector<Expression*> branches;
+        CollectDisjuncts(expression, branches);
+        if (branches.size() < 2) {
             return;
         }
 
-        using DisjunctEntry = BoundFunctionExpression*;
-        std::vector<std::map<ColumnBindingKey, DisjunctEntry>> disjunct_maps;
-        disjunct_maps.reserve(disjunction->children.size());
+        /* Only extract single-table envelopes from cross-table disjunctions;
+         * single-table disjunctions are already pushed directly by FilterPushdown. */
+        std::set<size_t> all_tables;
+        CollectReferencedTables(expression, all_tables);
+        if (all_tables.size() < 2) {
+            return;
+        }
 
-        for (auto& child : disjunction->children) {
+        struct BranchSummary {
+            std::map<size_t, std::vector<Expression*>> by_table;
+            std::map<ColumnBindingKey, std::vector<Expression*>> by_single_col;
+            std::map<size_t, std::set<ColumnBindingKey>> cols_by_table;
+        };
+
+        std::vector<BranchSummary> summaries;
+        summaries.reserve(branches.size());
+
+        for (Expression* branch : branches) {
             std::vector<Expression*> conjuncts;
-            CollectConjuncts(child.get(), conjuncts);
+            CollectConjuncts(branch, conjuncts);
 
-            std::map<ColumnBindingKey, DisjunctEntry> local;
-            for (auto* conjunct : conjuncts) {
-                ColumnBinding binding;
-                BoundConstantExpression* constant = nullptr;
-                if (!IsColumnConstantEquality(conjunct, binding, constant) || constant == nullptr || constant->IsNull()) {
+            BranchSummary summary;
+            for (Expression* conjunct : conjuncts) {
+                std::set<size_t> tables;
+                CollectReferencedTables(conjunct, tables);
+                if (tables.size() != 1) {
                     continue;
                 }
+                if (!IsExceptionFreeEnvelopeExpr(conjunct)) {
+                    continue;
+                }
+                const size_t tid = *tables.begin();
+                summary.by_table[tid].push_back(conjunct);
 
-                local.emplace(
-                    MakeColumnBindingKey(binding),
-                    static_cast<BoundFunctionExpression*>(conjunct));
+                std::set<ColumnBindingKey> cols;
+                CollectReferencedColumnsForEnvelope(conjunct, cols);
+                summary.cols_by_table[tid].insert(cols.begin(), cols.end());
+                if (cols.size() == 1) {
+                    summary.by_single_col[*cols.begin()].push_back(conjunct);
+                }
             }
-            if (local.empty()) {
+            if (summary.by_table.empty()) {
                 return;
             }
-            disjunct_maps.push_back(std::move(local));
+            summaries.push_back(std::move(summary));
         }
 
-        if (disjunct_maps.size() < 2) {
+        if (summaries.size() < 2) {
             return;
         }
 
-        for (const auto& entry : disjunct_maps.front()) {
-            const auto& binding_key = entry.first;
+        for (const auto& first_table_entry : summaries.front().by_table) {
+            const size_t table_index = first_table_entry.first;
             bool present_in_all = true;
-            for (size_t i = 1; i < disjunct_maps.size(); ++i) {
-                if (disjunct_maps[i].find(binding_key) == disjunct_maps[i].end()) {
+            std::set<ColumnBindingKey> union_table_cols;
+            for (const auto& s : summaries) {
+                if (s.by_table.find(table_index) == s.by_table.end()) {
                     present_in_all = false;
                     break;
+                }
+                auto cit = s.cols_by_table.find(table_index);
+                if (cit != s.cols_by_table.end()) {
+                    union_table_cols.insert(cit->second.begin(), cit->second.end());
                 }
             }
             if (!present_in_all) {
                 continue;
             }
 
-            auto derived = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::OR);
-            for (const auto& disjunct_map : disjunct_maps) {
-                const auto* orig_eq = disjunct_map.find(binding_key)->second;
-                derived->children.push_back(orig_eq->Copy());
+            /* If the table has predicates spanning 2+ columns across branches, also
+             * extract pure single-column envelopes for any column constrained in all
+             * branches (e.g. an indexed key column paired with another column filter). */
+            if (union_table_cols.size() >= 2) {
+                for (const auto& col_key : union_table_cols) {
+                    bool col_in_all = true;
+                    std::vector<std::vector<Expression*>> col_branch_lists;
+                    col_branch_lists.reserve(summaries.size());
+                    for (const auto& s : summaries) {
+                        auto it = s.by_single_col.find(col_key);
+                        if (it == s.by_single_col.end() || it->second.empty()) {
+                            col_in_all = false;
+                            break;
+                        }
+                        col_branch_lists.push_back(it->second);
+                    }
+                    if (!col_in_all) {
+                        continue;
+                    }
+                    if (auto col_env = BuildDeduplicatedEnvelopeDisjunction(col_branch_lists)) {
+                        filters[table_index].push_back(std::move(col_env));
+                    }
+                }
             }
-            filters[binding_key.table_index].push_back(std::move(derived));
+
+            std::vector<std::vector<Expression*>> table_branch_lists;
+            table_branch_lists.reserve(summaries.size());
+            for (const auto& s : summaries) {
+                table_branch_lists.push_back(s.by_table.at(table_index));
+            }
+            if (auto table_env = BuildDeduplicatedEnvelopeDisjunction(table_branch_lists)) {
+                filters[table_index].push_back(std::move(table_env));
+            }
         }
     };
 

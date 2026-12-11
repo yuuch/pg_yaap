@@ -27,6 +27,9 @@ namespace pipeline {
 
 enum class ExecOperatorType : uint8_t {
 	SEQ_SCAN,
+	BITMAP_HEAP_SCAN,
+	INDEX_SCAN,
+	INDEX_ONLY_SCAN,
 	DUMMY_SCAN,
 	VALUES_SCAN,
 	DELIM_SCAN,

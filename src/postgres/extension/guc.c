@@ -18,6 +18,7 @@
 #endif
 
 bool pg_yaap_enabled = true;
+int pg_yaap_routing_mode = YAAP_ROUTING_AUTO;
 bool pg_yaap_trace_hooks = false;
 bool pg_yaap_trace_execution_path = false;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
@@ -35,6 +36,13 @@ int pg_yaap_memory_limit_mb = 256;
 int pg_yaap_memory_soft_limit_mb = -1;
 int pg_yaap_dsa_memory_limit_mb = -1;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
+
+static const struct config_enum_entry yaap_routing_mode_options[] = {
+	{"auto", YAAP_ROUTING_AUTO, false},
+	{"force", YAAP_ROUTING_FORCE, false},
+	{"all", YAAP_ROUTING_FORCE, true},
+	{NULL, 0, false}
+};
 
 static const struct config_enum_entry yaap_jit_mode_options[] = {
 	{"auto", YAAP_JIT_AUTO, false},
@@ -251,6 +259,18 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 &pg_yaap_enabled,
 							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomEnumVariable("pg_yaap.routing_mode",
+							 "Query routing policy ('auto' bypasses non-OLAP and catalog/table-free queries; 'force' routes all supported SELECT queries to pg_yaap).",
+							 NULL,
+							 &pg_yaap_routing_mode,
+							 YAAP_ROUTING_AUTO,
+							 yaap_routing_mode_options,
 							 PGC_USERSET,
 							 0,
 							 NULL,

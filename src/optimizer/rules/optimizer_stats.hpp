@@ -43,6 +43,7 @@ struct ColumnStats {
 	ColumnBinding binding{};
 	DistinctCount distinct{};
 	size_t base_distinct_count = 0;
+	size_t filtered_distinct_count = 0;
 	size_t base_cardinality = 0;
 	size_t base_table_index = SIZE_MAX;
 	double null_fraction = 0.0;
@@ -54,6 +55,11 @@ struct ColumnStats {
 	std::string table_name;
 	std::string column_name;
 	std::shared_ptr<const void> host_column_stats;
+};
+
+struct UniqueKeyInfo {
+	std::vector<ColumnBindingKey> columns;
+	size_t domain_cardinality = 0;
 };
 
 struct AggregateOutputStats {
@@ -76,6 +82,7 @@ struct RelationStats {
 	std::map<ColumnBindingKey, ColumnStats> column_stats;
 	std::map<ColumnBindingKey, AggregateOutputStats> aggregate_output_stats;
 	std::map<ColumnBindingKey, ColumnBindingKey> equiv_parent;
+	std::vector<UniqueKeyInfo> unique_keys;
 };
 
 struct JoinKeyStats {
@@ -116,6 +123,8 @@ public:
 	void UnregisterCTEStats(size_t cte_index) const;
 	size_t EstimateFilterCardinality(const RelationStats &input_stats,
 									 const std::vector<std::unique_ptr<Expression>> &filters) const;
+	void ApplyFilterColumnStats(RelationStats &stats,
+								const std::vector<std::unique_ptr<Expression>> &filters) const;
 	size_t EstimateDistinctCardinality(const RelationStats &input_stats,
 									   const std::vector<std::unique_ptr<Expression>> &distincts) const;
 	size_t EstimateLimitCardinality(const RelationStats &input_stats,
@@ -131,6 +140,11 @@ public:
 	RelationStats CombineReorderableStats(const RelationStats &left_stats,
 										  const RelationStats &right_stats,
 										  size_t cardinality) const;
+	void ApplyJoinStatsPropagation(RelationStats &combined_stats,
+								   const RelationStats &left_stats,
+								   const RelationStats &right_stats,
+								   const std::vector<Expression *> &join_conditions,
+								   int join_type) const;
 	ColumnStats LookupColumnStats(const RelationStats &stats, ColumnBinding binding) const;
 
 private:

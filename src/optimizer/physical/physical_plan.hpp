@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 
+#include "optimizer/access_path.hpp"
 #include "optimizer/logical_operator.hpp"
 
 namespace yaap {
@@ -80,6 +81,7 @@ public:
     bool is_partitioned = false;
     std::vector<PartitionLeafSpec> partitions;
     TableSampleSpec tablesample;
+    TableAccessPath access_path;
 
     PhysicalTableScan(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,

@@ -1585,8 +1585,12 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			yaap::OrderByNode order_node;
 			order_node.nulls_first = sgc->nulls_first;
 			bool asc = true;
-			if (InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(sgc->sortop, &asc); }))
-				order_node.ascending = asc;
+			const Oid tle_type = InvokePgKernelCall([&]() {
+				return exprType(reinterpret_cast<const ::Node *>(tle->expr));
+			});
+			if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(tle_type, sgc->sortop, &asc); }))
+				throw yaap::UnsupportedQueryException("Unsupported window ORDER BY sort operator");
+			order_node.ascending = asc;
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");

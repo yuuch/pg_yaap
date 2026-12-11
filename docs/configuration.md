@@ -7,6 +7,7 @@ All `pg_yaap` runtime GUCs are registered in [`src/postgres/extension/guc.c`](..
 | Name | Type | Default | Range / Constraint | Unit | Context | Description |
 |---|---|---|---|---|---|---|
 | `pg_yaap.enabled` | `bool` | `on` | `on` / `off` | — | `PGC_USERSET` | Master switch for YAAP planner, EXPLAIN, and executor hooks. |
+| `pg_yaap.routing_mode` | `enum` | `auto` | `auto` / `force` (`all`) | — | `PGC_USERSET` | QueryTree admission policy: `auto` routes zero-user-table, pure catalog (`relid < 16384`), PG-only (`FOR UPDATE`, RLS, SRF), and single-table non-OLAP queries (no `ORDER BY`, or `ORDER BY` with integer constant/param `LIMIT + OFFSET <= 1000` and without `WITH TIES`) to PostgreSQL; `force` routes all supported `SELECT` queries to YAAP. |
 | `pg_yaap.parallel_max_workers` | `int` | `4` | `0`–`1024` | workers | `PGC_USERSET` | Maximum PostgreSQL parallel workers requested per query. |
 | `pg_yaap.leader_participation` | `bool` | `off` | `on` / `off` | — | `PGC_USERSET` | Allows the leader backend to execute pipeline tasks alongside (or instead of) background workers. |
 | `pg_yaap.jit` | `enum` | `auto` | `auto` (`on`) / `off` / `required` | — | `PGC_USERSET` | Controls optional LLVM JIT heap tuple deformation into `DataChunk` columns. |

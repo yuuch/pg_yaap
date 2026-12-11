@@ -69,6 +69,9 @@ check_zero_matches \
   --glob '!src/executor/operators/scan/exec_seq_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan.hpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan_read_stream.hpp' \
+  --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
+  --glob '!src/executor/operators/scan/exec_index_scan.cpp' \
+  --glob '!src/executor/operators/scan/exec_index_scan_common.hpp' \
   src/
 
 check_zero_matches \
@@ -78,10 +81,11 @@ check_zero_matches \
   src/postgres/extension/
 
 check_zero_matches \
-  "HeapScanDesc internal rs_* fields are restricted to exec_seq_scan*" \
+  "HeapScanDesc internal rs_* fields are restricted to physical heap scan operators (exec_seq_scan* / exec_bitmap_heap_scan.cpp)" \
   "\brs_(cbuf|vistuples|read_stream)\b" \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/operators/scan/exec_seq_scan*' \
+  --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
   src/
 
 check_zero_matches \

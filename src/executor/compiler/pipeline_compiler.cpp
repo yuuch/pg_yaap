@@ -298,6 +298,16 @@ CollectParamsFromPlan(const yaap::PhysicalOperator *op, RuntimeParamCollector &c
 			const auto &scan = static_cast<const PhysicalTableScan &>(*op);
 			for (const Expression *e : scan.filters)
 				CollectParamsFromExpr(e, collector);
+			if (scan.access_path.IsIndexOrBitmap())
+			{
+				for (const auto &kb : scan.access_path.index_keys)
+					for (const Expression *arg : kb.args)
+						CollectParamsFromExpr(arg, collector);
+				for (const auto &bn : scan.access_path.bitmap_nodes)
+					for (const auto &kb : bn.keys)
+						for (const Expression *arg : kb.args)
+							CollectParamsFromExpr(arg, collector);
+			}
 			break;
 		}
 		case PhysicalOperatorType::PROJECTION:

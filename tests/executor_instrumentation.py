@@ -26,7 +26,7 @@ def main():
                         str(ROOT / 'tests/executor_instrument_probe.c'), '-o', module], check=True)
         try:
             run(f'CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.items AS SELECT generate_series(1,20000)::int AS id; ANALYZE {SCHEMA}.items;')
-            q = (f"LOAD '{LIBRARY}'; LOAD '{module}'; SET pg_yaap.enabled=on; "
+            q = (f"LOAD '{LIBRARY}'; LOAD '{module}'; SET pg_yaap.enabled=on; SET pg_yaap.routing_mode='force'; "
                  f"EXPLAIN (COSTS OFF) SELECT id FROM {SCHEMA}.items; "
                  f"SELECT id FROM {SCHEMA}.items /* yaap_instrument_probe */;")
             result = run(q)

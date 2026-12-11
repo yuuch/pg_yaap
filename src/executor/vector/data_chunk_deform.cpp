@@ -552,4 +552,89 @@ DataChunkDeformer::deform_tuple_headers_batch(const HeapTupleHeader *tuphdrs,
 		deform_tuple_header(tuphdrs[i], base_row_idx + i, bindings);
 }
 
+void
+DataChunkDeformer::deform_index_tuple(const IndexTupleData *itup,
+									  uint32 row_idx,
+									  const DeformBindings &bindings)
+{
+	if (program_.ntargets == 0 || itup == nullptr || desc_ == nullptr)
+		return;
+
+	const bool hasnulls = IndexTupleHasNulls(itup);
+	const int natts = desc_->natts;
+	const int walk_to = program_.last_att_index;
+	const char *tp = reinterpret_cast<const char *>(itup) + IndexInfoFindDataOffset(itup->t_info);
+
+	if (all_targets_fixed_off_ && !hasnulls && walk_to < natts)
+	{
+		for (int i = 0; i < program_.ntargets; ++i)
+		{
+			const DeformTarget &t = program_.targets[i];
+			DecodeDeformTarget(desc_, t, t.att_index, tp + target_cacheoff_[i], row_idx,
+							   target_num_prec_[i], target_num_scale_[i], bindings);
+		}
+		return;
+	}
+
+	const bits8 *bp = hasnulls
+		? reinterpret_cast<const bits8 *>(reinterpret_cast<const char *>(itup) + sizeof(IndexTupleData))
+		: nullptr;
+	uint32 off = 0;
+	int next_target = 0;
+
+	for (int attnum = 0; attnum <= walk_to && attnum < natts; ++attnum)
+	{
+		CompactAttribute *att = TupleDescCompactAttr(desc_, attnum);
+		const bool isnull = hasnulls && att_isnull(attnum, bp);
+
+		if (isnull)
+		{
+			while (next_target < program_.ntargets &&
+				   program_.targets[next_target].att_index == attnum)
+			{
+				const DeformTarget &t = program_.targets[next_target];
+				bindings.columns_validity[t.dst_col]->set_null(static_cast<uint16_t>(row_idx));
+				++next_target;
+			}
+			continue;
+		}
+
+		if (att->attlen == -1)
+			off = att_pointer_alignby(off, att->attalignby, -1, tp + off);
+		else if (att->attlen != 0)
+			off = att_nominal_alignby(off, att->attalignby);
+
+		const char *attptr = tp + off;
+
+		while (next_target < program_.ntargets &&
+			   program_.targets[next_target].att_index == attnum)
+		{
+			const DeformTarget &t = program_.targets[next_target];
+			DecodeDeformTarget(desc_, t, attnum, attptr, row_idx,
+							   target_num_prec_[next_target], target_num_scale_[next_target],
+							   bindings);
+			++next_target;
+		}
+
+		if (att->attlen > 0)
+			off += att->attlen;
+		else if (att->attlen == -1)
+			off += VARSIZE_ANY(tp + off);
+		else
+			off += strlen(tp + off) + 1;
+	}
+}
+
+void
+DataChunkDeformer::deform_index_tuples_batch(const IndexTupleData *const *itups,
+											 uint32 n,
+											 uint32 base_row_idx,
+											 const DeformBindings &bindings)
+{
+	if (n == 0 || program_.ntargets == 0 || itups == nullptr)
+		return;
+	for (uint32 i = 0; i < n; ++i)
+		deform_index_tuple(itups[i], base_row_idx + i, bindings);
+}
+
 }

@@ -224,7 +224,8 @@ void ErrorRelease(int, Datum arg) {
 
 void Acquire(ExecCtx &ctx, ExecHashJoin &join, dsa_pointer arena,
              buffer::YaapSharedSegmentDesc *segment, buffer::YaapSpillStore &spill,
-             buffer::YaapSharedSegmentReadLease *lease) {
+             buffer::YaapSharedSegmentReadLease *lease,
+             dsa_pointer extra_evict_arena = InvalidDsaPointer) {
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	for (uint32_t attempt = 0; attempt < 100000; ++attempt) {
 		CHECK_FOR_INTERRUPTS();
@@ -237,6 +238,22 @@ void Acquire(ExecCtx &ctx, ExecHashJoin &join, dsa_pointer arena,
 				&spill, segment->spill_extent, lease);
 			if (loaded) return;
 			if (join.EvictUnusedBuildSegment(ctx, handle)) continue;
+			if (ctx.control != nullptr) {
+				auto *budget = Budget(ctx);
+				if (DsaPointerIsValid(arena) &&
+				    arena != ctx.control->large_shared_segment_arena_root &&
+				    arena != ctx.control->shared_segment_arena_root &&
+				    buffer::YaapSharedSegmentArenaEvictPublished(
+					    ctx.dsa, budget, arena, &ctx.control->spill_fileset, ctx.mcxt, 1u, handle) > 0)
+					continue;
+				if (DsaPointerIsValid(extra_evict_arena) &&
+				    extra_evict_arena != arena &&
+				    extra_evict_arena != ctx.control->large_shared_segment_arena_root &&
+				    extra_evict_arena != ctx.control->shared_segment_arena_root &&
+				    buffer::YaapSharedSegmentArenaEvictPublished(
+					    ctx.dsa, budget, extra_evict_arena, &ctx.control->spill_fileset, ctx.mcxt, 1u, handle) > 0)
+					continue;
+			}
 		}
 		pg_usleep(100L);
 	}
@@ -260,8 +277,16 @@ void Spill(ExecCtx &ctx, dsa_pointer arena, buffer::YaapSharedSegmentDesc *segme
 	buffer::YaapSpillExtent extent{};
 	if (pg_atomic_read_u32(&segment->state) != static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 		return;
-	if (!buffer::YaapSharedSegmentSpill(ctx.dsa, Budget(ctx), handle, arena, &spill, &extent))
+	if (!buffer::YaapSharedSegmentSpill(ctx.dsa, Budget(ctx), handle, arena, &spill, &extent)) {
+		/* Another worker's arena-level eviction may have concurrently spilled or retired
+		 * this segment after SealPublish; treat those terminal/in-flight states as benign. */
+		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
+		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED) ||
+		    state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RETIRED))
+			return;
 		elog(ERROR, "pg_yaap: probe partition spill failed");
+	}
 }
 
 /* All local chains of one radix partition are stable after Build COMBINE. */
@@ -317,7 +342,7 @@ void CompletePair(ExecCtx &ctx, ProbeSourceGlobal &global, ProbeSourceLocal &loc
 	local.have_input = false;
 }
 
-uint64_t AdmissionBudget(ExecCtx &ctx, ProbePayload *p) {
+uint64_t AdmissionBudget(ExecCtx &ctx, ProbePayload *p, bool hard_mode = false) {
 	auto *budget = Budget(ctx);
 	uint64_t evictable = 0;
 	auto add_evictable = [&](dsa_pointer arena_dp) {
@@ -338,11 +363,16 @@ uint64_t AdmissionBudget(ExecCtx &ctx, ProbePayload *p) {
 		add_evictable(ctx.control->large_shared_segment_arena_root);
 		add_evictable(ctx.control->shared_segment_arena_root);
 	}
+	if (p != nullptr && DsaPointerIsValid(p->arena_dp))
+		add_evictable(p->arena_dp);
 	const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
 	const uint64_t fixed = resident > evictable ? resident - evictable : 0;
-	const uint64_t reserve = budget->hard_limit / 4u;
+	const uint64_t reserve = hard_mode
+		? std::min<uint64_t>(budget->hard_limit / 16u, 8u * 1024u * 1024u)
+		: budget->hard_limit / 4u;
 	const uint64_t available = budget->hard_limit > fixed ? budget->hard_limit - fixed : 0;
-	return std::min(p->budget, available > reserve ? available - reserve : 0);
+	const uint64_t cap = hard_mode ? budget->hard_limit : p->budget;
+	return std::min(cap, available > reserve ? available - reserve : 0);
 }
 
 struct BatchPlan {
@@ -832,11 +862,36 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 					seal_and_spill_writer(w);
 			}
 		}
+		const bool needs_seg = !w.active.IsValid() ||
+			pg_atomic_read_u32(&buffer::YaapSharedSegmentResolve(ctx.dsa, w.arena_dp, w.active)->state) !=
+				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL);
+		if (needs_seg) {
+			auto *budget = Budget(ctx);
+			auto *a = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
+			const uint64_t need = (a != nullptr ? a->segment_size : 1024u * 1024u) +
+				sizeof(buffer::YaapSharedSegmentDesc) + 64u * 1024u;
+			if (buffer::YaapBufferResidentBytes(budget) + need > budget->hard_limit) {
+				for (uint32_t k = 0; k < kRepartitionFanout; ++k)
+					seal_and_spill_writer(writers[k]);
+				while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+				if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+					while (buffer::YaapSharedSegmentArenaEvictPublished(
+						ctx.dsa, budget, p->arena_dp,
+						&ctx.control->spill_fileset, ctx.mcxt, 1u) > 0) {}
+				}
+			}
+		}
 		buffer::YaapSegmentedRowHandle handle;
 		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row)) {
 			for (uint32_t k = 0; k < kRepartitionFanout; ++k)
 				seal_and_spill_writer(writers[k]);
 			while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+			if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+				auto *budget = Budget(ctx);
+				while (buffer::YaapSharedSegmentArenaEvictPublished(
+					ctx.dsa, budget, p->arena_dp,
+					&ctx.control->spill_fileset, ctx.mcxt, 1u) > 0) {}
+			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row))
 				elog(ERROR, "pg_yaap: hash join recursive repartition writer ran out of memory");
 		}
@@ -868,7 +923,7 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, r.next_dp));
 			r.current_dp = r.next_dp;
 			r.next_dp = seg->chain_next_dp;
-			Acquire(ctx, join, arena_dp, seg, spill, &r.lease);
+			Acquire(ctx, join, arena_dp, seg, spill, &r.lease, p->arena_dp);
 			r.tdc = static_cast<const TupleDataCollection *>(r.lease.data);
 			r.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&r.tdc->row_count));
 			r.row = 0;
@@ -1077,12 +1132,16 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) {
 	auto *build = BuildPayload(ctx, join);
 	auto hard_admission_budget = [&]() -> uint64_t {
-		auto *budget = Budget(ctx);
-		const uint64_t saved = p->budget;
-		p->budget = budget->hard_limit;
-		const uint64_t avail = AdmissionBudget(ctx, p);
-		p->budget = saved;
-		return avail;
+		return AdmissionBudget(ctx, p, /*hard_mode=*/true);
+	};
+	auto evict_all_unused = [&]() {
+		while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+		if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+			auto *budget = Budget(ctx);
+			while (buffer::YaapSharedSegmentArenaEvictPublished(
+				ctx.dsa, budget, p->arena_dp,
+				&ctx.control->spill_fileset, ctx.mcxt, 1u) > 0) {}
+		}
 	};
 	for (;;) {
 		/* First drain any recursively repartitioned sub-partitions (DFS order). */
@@ -1091,7 +1150,7 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *
 			const uint64_t footprint = BatchFootprint(
 				DescribeSubPartitionBatch(ctx, join, build, item));
 			if (footprint > hard_admission_budget())
-				while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+				evict_all_unused();
 			if (footprint <= hard_admission_budget())
 				return CreateSubPartitionBatch(ctx, join, build, p, item);
 			RepartitionAndPushSubItems(ctx, join, build, p,
@@ -1103,7 +1162,7 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *
 		if (candidates == 0) return InvalidDsaPointer;
 		uint64_t mask = ChooseBatch(ctx, join, build, candidates, AdmissionBudget(ctx, p));
 		if (mask == 0) {
-			while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+			evict_all_unused();
 			const uint64_t hard_available = hard_admission_budget();
 			uint32_t first_candidate = UINT32_MAX;
 			for (uint32_t part = 0; part < p->partitions; ++part) {
@@ -1262,7 +1321,7 @@ void PinBatchSegments(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p,
 		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 			dsa_get_address(ctx.dsa, segments[idx].descriptor_dp));
 		buffer::YaapSharedSegmentReadLease lease;
-		Acquire(ctx, join, build_arena_dp, segment, spill, &lease);
+		Acquire(ctx, join, build_arena_dp, segment, spill, &lease, p->arena_dp);
 		if (segment->generation != segments[idx].generation ||
 			!DsaPointerIsValid(segment->payload_dp) ||
 			pg_atomic_read_u32(&segment->readers) == 0) {
@@ -1303,8 +1362,10 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, global.payload->arena_dp);
 	const uint32_t tail_limit = std::max<uint32_t>(1, std::min<uint64_t>(global.payload->partitions,
 		Budget(ctx)->hard_limit / (static_cast<uint64_t>(global.payload->slots) * arena->segment_size * 8u)));
-	const uint64_t allocation_headroom = static_cast<uint64_t>(global.payload->slots) *
-		(arena->segment_size + sizeof(buffer::YaapSharedSegmentDesc));
+	const uint64_t allocation_headroom = std::max<uint64_t>(
+		static_cast<uint64_t>(global.payload->slots) *
+			(arena->segment_size + sizeof(buffer::YaapSharedSegmentDesc)) * 2u,
+		4u * 1024u * 1024u);
 	const uint16_t item_count = local.selected ? local.selection_count : in.logical_count();
 	if (!local.selected && item_count > 0) {
 		if (in.has_any_dictionary()) in.materialize_dictionaries();

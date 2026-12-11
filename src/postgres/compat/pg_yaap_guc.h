@@ -31,9 +31,18 @@ typedef enum YaapTraceMode {
 } YaapTraceMode;
 #endif
 
+#ifndef YAAP_ROUTING_MODE_DEFINED
+#define YAAP_ROUTING_MODE_DEFINED
+typedef enum YaapRoutingMode {
+	YAAP_ROUTING_AUTO = 0,
+	YAAP_ROUTING_FORCE = 1
+} YaapRoutingMode;
+#endif
+
 struct ExplainState;
 
 extern bool pg_yaap_enabled;
+extern int pg_yaap_routing_mode;
 extern bool pg_yaap_trace_hooks;
 extern bool pg_yaap_trace_execution_path;
 extern int pg_yaap_jit_mode;
