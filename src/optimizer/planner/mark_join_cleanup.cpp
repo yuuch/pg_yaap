@@ -96,6 +96,82 @@ std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterIntoProjection(
     return MakeFilterNode(std::move(projection_plan), std::move(keep_filters));
 }
 
+bool ExpressionColumnsAllInSet(const Expression* expr,
+                               const std::set<std::pair<size_t, size_t>>& allowed) {
+    if (!expr) {
+        return true;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            const auto* cr = static_cast<const BoundColumnRefExpression*>(expr);
+            return allowed.count({cr->binding.table_index.index, cr->binding.column_index.index}) > 0;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            for (const auto& ch : fn->children) {
+                if (!ExpressionColumnsAllInSet(ch.get(), allowed)) return false;
+            }
+            return ExpressionColumnsAllInSet(fn->filter_expr.get(), allowed);
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
+            for (const auto& ch : agg->children) {
+                if (!ExpressionColumnsAllInSet(ch.get(), allowed)) return false;
+            }
+            if (!ExpressionColumnsAllInSet(agg->filter_expr.get(), allowed)) return false;
+            for (const auto& ok : agg->order_by) {
+                if (!ExpressionColumnsAllInSet(ok.expr.get(), allowed)) return false;
+            }
+            for (const auto& da : agg->direct_args) {
+                if (!ExpressionColumnsAllInSet(da.get(), allowed)) return false;
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                if (!ExpressionColumnsAllInSet(ch.get(), allowed)) return false;
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!ExpressionColumnsAllInSet(chk.when_expr.get(), allowed) ||
+                    !ExpressionColumnsAllInSet(chk.then_expr.get(), allowed)) {
+                    return false;
+                }
+            }
+            return ExpressionColumnsAllInSet(c->else_expr.get(), allowed);
+        }
+        case ExpressionType::BOUND_CAST:
+            return ExpressionColumnsAllInSet(static_cast<const BoundCastExpression*>(expr)->child.get(), allowed);
+        case ExpressionType::BOUND_SUBQUERY: {
+            const auto* sq = static_cast<const BoundSubqueryExpression*>(expr);
+            for (const auto& ch : sq->children) {
+                if (!ExpressionColumnsAllInSet(ch.get(), allowed)) return false;
+            }
+            return true;
+        }
+        default:
+            return true;
+    }
+}
+
+bool FilterReferencesOnlyDistinctKeys(const Expression* expr, const LogicalDistinct& distinct) {
+    if (distinct.expressions.empty()) {
+        return true;
+    }
+    std::set<std::pair<size_t, size_t>> distinct_bindings;
+    for (const auto& de : distinct.expressions) {
+        if (de && de->type == ExpressionType::BOUND_COLUMN_REF) {
+            const auto* cr = static_cast<const BoundColumnRefExpression*>(de.get());
+            distinct_bindings.insert({cr->binding.table_index.index, cr->binding.column_index.index});
+        }
+    }
+    return ExpressionColumnsAllInSet(expr, distinct_bindings);
+}
+
 std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterThroughWrapper(
     std::unique_ptr<LogicalOperator> filter_plan,
     bool* changed) {
@@ -115,7 +191,11 @@ std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterThroughWrapper(
     for (auto& expression : filter->expressions) {
         std::set<size_t> referenced_tables;
         CollectReferencedTables(expression.get(), referenced_tables);
-        if (!referenced_tables.empty() && IsSubset(referenced_tables, child_tables)) {
+        const bool distinct_ok =
+            wrapper_plan->type != LogicalOperatorType::LOGICAL_DISTINCT ||
+            FilterReferencesOnlyDistinctKeys(
+                expression.get(), static_cast<const LogicalDistinct&>(*wrapper_plan));
+        if (distinct_ok && !referenced_tables.empty() && IsSubset(referenced_tables, child_tables)) {
             push_filters.push_back(std::move(expression));
         } else {
             keep_filters.push_back(std::move(expression));
@@ -205,9 +285,7 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr
     }
 
     if (child->type == LogicalOperatorType::LOGICAL_ORDER ||
-        child->type == LogicalOperatorType::LOGICAL_DISTINCT ||
-        child->type == LogicalOperatorType::LOGICAL_LIMIT ||
-        child->type == LogicalOperatorType::LOGICAL_WINDOW) {
+        child->type == LogicalOperatorType::LOGICAL_DISTINCT) {
         return PushExistsStyleMarkFilterThroughWrapper(std::move(plan), changed);
     }
 

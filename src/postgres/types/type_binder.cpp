@@ -3,6 +3,7 @@ extern "C" {
 #include "access/htup_details.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_type.h"
+#include "mb/pg_wchar.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/syscache.h"
@@ -121,7 +122,14 @@ TypeBinder::TryBindType(uint32_t type_oid,
 			const uint16_t max_len = (peeled_typmod > VARHDRSZ)
 				? static_cast<uint16_t>(std::min<int32>(peeled_typmod - VARHDRSZ, 65535))
 				: 0;
-			lt = LogicalType::Bpchar(max_len, static_cast<uint32_t>(eff_coll), ComputeStringCapabilities(eff_coll));
+			const bool single_byte_enc = InvokePgKernelCall([]() {
+				return pg_database_encoding_max_length() == 1;
+			});
+			lt = LogicalType::Bpchar(
+				max_len,
+				static_cast<uint32_t>(eff_coll),
+				ComputeStringCapabilities(eff_coll),
+				single_byte_enc);
 			break;
 		}
 		case OIDOID:

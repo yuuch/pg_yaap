@@ -243,7 +243,8 @@ template <typename FloatT>
 struct FloatSumState {
 	FloatT sum;
 	uint8_t has_val;
-	uint8_t _pad[sizeof(FloatT) == 4 ? 3 : 7];
+	uint8_t overflow;
+	uint8_t _pad[sizeof(FloatT) == 4 ? 2 : 6];
 };
 
 template <typename FloatT>
@@ -271,7 +272,10 @@ FloatSumUpdate(uint8_t *state, const void *input_value, bool is_null) noexcept
 	}
 	else
 	{
-		s.sum = static_cast<FloatT>(s.sum + v);
+		const FloatT prev = s.sum;
+		s.sum = static_cast<FloatT>(prev + v);
+		if (YAAP_UNLIKELY(std::isinf(s.sum) && !std::isinf(prev) && !std::isinf(v)))
+			s.overflow = 1;
 	}
 	std::memcpy(state, &s, sizeof(s));
 }
@@ -286,6 +290,7 @@ FloatSumCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 		return;
 	FloatSumState<FloatT> dst{};
 	std::memcpy(&dst, dst_state, sizeof(dst));
+	dst.overflow = static_cast<uint8_t>(dst.overflow | src.overflow);
 	if (dst.has_val == 0)
 	{
 		dst.has_val = 1;
@@ -293,9 +298,21 @@ FloatSumCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 	}
 	else
 	{
-		dst.sum = static_cast<FloatT>(dst.sum + src.sum);
+		const FloatT prev = dst.sum;
+		dst.sum = static_cast<FloatT>(prev + src.sum);
+		if (YAAP_UNLIKELY(std::isinf(dst.sum) && !std::isinf(prev) && !std::isinf(src.sum)))
+			dst.overflow = 1;
 	}
 	std::memcpy(dst_state, &dst, sizeof(dst));
+}
+
+template <typename FloatT>
+bool
+FloatSumHasOverflow(const uint8_t *state) noexcept
+{
+	FloatSumState<FloatT> s{};
+	std::memcpy(&s, state, sizeof(s));
+	return s.overflow != 0;
 }
 
 template <typename FloatT>
@@ -367,14 +384,24 @@ struct FloatAccumState {
 	double n;
 	double sx;
 	double sxx;
+	uint8_t overflow;
+	uint8_t _pad[7];
 };
-static_assert(sizeof(FloatAccumState) == 24 && alignof(FloatAccumState) == 8);
+static_assert(sizeof(FloatAccumState) == 32 && alignof(FloatAccumState) == 8);
 
 void
 FloatAccumInit(uint8_t *state) noexcept
 {
 	FloatAccumState s{};
 	std::memcpy(state, &s, sizeof(s));
+}
+
+bool
+FloatAccumHasOverflow(const uint8_t *state) noexcept
+{
+	FloatAccumState s{};
+	std::memcpy(&s, state, sizeof(s));
+	return s.overflow != 0;
 }
 
 template <typename FloatT>
@@ -390,14 +417,19 @@ FloatAccumUpdate(uint8_t *state, const void *input_value, bool is_null) noexcept
 	FloatAccumState s{};
 	std::memcpy(&s, state, sizeof(s));
 	const double prev_n = s.n;
+	const double prev_sx = s.sx;
 	s.n = prev_n + 1.0;
-	s.sx += newval;
+	s.sx = prev_sx + newval;
 	if (prev_n > 0.0)
 	{
 		const double tmp = newval * s.n - s.sx;
 		s.sxx += (tmp * tmp) / (s.n * prev_n);
 		if (std::isinf(s.sx) || std::isinf(s.sxx))
+		{
+			if (!std::isinf(prev_sx) && !std::isinf(newval))
+				s.overflow = 1;
 			s.sxx = std::numeric_limits<double>::quiet_NaN();
+		}
 	}
 	else
 	{
@@ -422,10 +454,15 @@ FloatAccumCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 		return;
 	}
 	FloatAccumState out{};
+	out.overflow = static_cast<uint8_t>(a.overflow | b.overflow);
 	out.n = a.n + b.n;
 	out.sx = a.sx + b.sx;
+	if (YAAP_UNLIKELY(std::isinf(out.sx) && !std::isinf(a.sx) && !std::isinf(b.sx)))
+		out.overflow = 1;
 	const double tmp = (a.sx / a.n) - (b.sx / b.n);
 	out.sxx = a.sxx + b.sxx + a.n * b.n * tmp * tmp / out.n;
+	if (YAAP_UNLIKELY(std::isinf(out.sxx) && !std::isinf(a.sxx) && !std::isinf(b.sxx)))
+		out.overflow = 1;
 	if (std::isinf(out.sx) || std::isinf(out.sxx))
 		out.sxx = std::numeric_limits<double>::quiet_NaN();
 	std::memcpy(dst_state, &out, sizeof(out));
@@ -488,6 +525,7 @@ MakeFloatStatAggEntry(const char *canonical_name,
 	fn.update = &FloatAccumUpdate<FloatT>;
 	fn.combine = &FloatAccumCombine;
 	fn.finalize = &FloatAccumFinalize<Kind>;
+	fn.has_overflow = &FloatAccumHasOverflow;
 	return fn;
 }
 
@@ -495,6 +533,15 @@ enum class FloatRegrKind : uint8_t {
 	COVAR_POP = 0,
 	COVAR_SAMP = 1,
 	CORR = 2,
+	REGR_COUNT = 3,
+	REGR_SXX = 4,
+	REGR_SYY = 5,
+	REGR_SXY = 6,
+	REGR_AVGX = 7,
+	REGR_AVGY = 8,
+	REGR_R2 = 9,
+	REGR_SLOPE = 10,
+	REGR_INTERCEPT = 11,
 };
 
 struct FloatRegrState {
@@ -504,14 +551,24 @@ struct FloatRegrState {
 	double sy;
 	double syy;
 	double sxy;
+	uint8_t overflow;
+	uint8_t _pad[7];
 };
-static_assert(sizeof(FloatRegrState) == 48 && alignof(FloatRegrState) == 8);
+static_assert(sizeof(FloatRegrState) == 56 && alignof(FloatRegrState) == 8);
 
 void
 FloatRegrInit(uint8_t *state) noexcept
 {
 	FloatRegrState s{};
 	std::memcpy(state, &s, sizeof(s));
+}
+
+bool
+FloatRegrHasOverflow(const uint8_t *state) noexcept
+{
+	FloatRegrState s{};
+	std::memcpy(&s, state, sizeof(s));
+	return s.overflow != 0;
 }
 
 void
@@ -529,9 +586,11 @@ FloatRegrUpdate2(uint8_t *state,
 	FloatRegrState s{};
 	std::memcpy(&s, state, sizeof(s));
 	const double prev_n = s.n;
+	const double prev_sx = s.sx;
+	const double prev_sy = s.sy;
 	s.n = prev_n + 1.0;
-	s.sx += newval_x;
-	s.sy += newval_y;
+	s.sx = prev_sx + newval_x;
+	s.sy = prev_sy + newval_y;
 	if (prev_n > 0.0)
 	{
 		const double tmpx = newval_x * s.n - s.sx;
@@ -540,12 +599,26 @@ FloatRegrUpdate2(uint8_t *state,
 		s.sxx += tmpx * tmpx * scale;
 		s.syy += tmpy * tmpy * scale;
 		s.sxy += tmpx * tmpy * scale;
-		if (std::isinf(s.sxx) || std::isinf(s.sx))
-			s.sxx = std::numeric_limits<double>::quiet_NaN();
-		if (std::isinf(s.syy) || std::isinf(s.sy))
-			s.syy = std::numeric_limits<double>::quiet_NaN();
-		if (std::isinf(s.sxy) || std::isinf(s.sx) || std::isinf(s.sy))
-			s.sxy = std::numeric_limits<double>::quiet_NaN();
+		if (std::isinf(s.sx) || std::isinf(s.sxx) ||
+			std::isinf(s.sy) || std::isinf(s.syy) || std::isinf(s.sxy))
+		{
+			if (((std::isinf(s.sx) || std::isinf(s.sxx)) &&
+				 !std::isinf(prev_sx) && !std::isinf(newval_x)) ||
+				((std::isinf(s.sy) || std::isinf(s.syy)) &&
+				 !std::isinf(prev_sy) && !std::isinf(newval_y)) ||
+				(std::isinf(s.sxy) &&
+				 !std::isinf(prev_sx) && !std::isinf(newval_x) &&
+				 !std::isinf(prev_sy) && !std::isinf(newval_y)))
+			{
+				s.overflow = 1;
+			}
+			if (std::isinf(s.sxx))
+				s.sxx = std::numeric_limits<double>::quiet_NaN();
+			if (std::isinf(s.syy))
+				s.syy = std::numeric_limits<double>::quiet_NaN();
+			if (std::isinf(s.sxy))
+				s.sxy = std::numeric_limits<double>::quiet_NaN();
+		}
 	}
 	else
 	{
@@ -572,19 +645,33 @@ FloatRegrCombine(uint8_t *dst_state, const uint8_t *src_state) noexcept
 		return;
 	}
 	FloatRegrState out{};
+	out.overflow = static_cast<uint8_t>(a.overflow | b.overflow);
 	out.n = a.n + b.n;
 	out.sx = a.sx + b.sx;
-	out.sy = a.sy + b.sy;
+	if (YAAP_UNLIKELY(std::isinf(out.sx) && !std::isinf(a.sx) && !std::isinf(b.sx)))
+		out.overflow = 1;
 	const double tmpx = (a.sx / a.n) - (b.sx / b.n);
-	const double tmpy = (a.sy / a.n) - (b.sy / b.n);
 	out.sxx = a.sxx + b.sxx + a.n * b.n * tmpx * tmpx / out.n;
+	if (YAAP_UNLIKELY(std::isinf(out.sxx) && !std::isinf(a.sxx) && !std::isinf(b.sxx)))
+		out.overflow = 1;
+
+	out.sy = a.sy + b.sy;
+	if (YAAP_UNLIKELY(std::isinf(out.sy) && !std::isinf(a.sy) && !std::isinf(b.sy)))
+		out.overflow = 1;
+	const double tmpy = (a.sy / a.n) - (b.sy / b.n);
 	out.syy = a.syy + b.syy + a.n * b.n * tmpy * tmpy / out.n;
+	if (YAAP_UNLIKELY(std::isinf(out.syy) && !std::isinf(a.syy) && !std::isinf(b.syy)))
+		out.overflow = 1;
+
 	out.sxy = a.sxy + b.sxy + a.n * b.n * tmpx * tmpy / out.n;
-	if (std::isinf(out.sx) || std::isinf(out.sxx))
+	if (YAAP_UNLIKELY(std::isinf(out.sxy) && !std::isinf(a.sxy) && !std::isinf(b.sxy)))
+		out.overflow = 1;
+
+	if (std::isinf(out.sxx))
 		out.sxx = std::numeric_limits<double>::quiet_NaN();
-	if (std::isinf(out.sy) || std::isinf(out.syy))
+	if (std::isinf(out.syy))
 		out.syy = std::numeric_limits<double>::quiet_NaN();
-	if (std::isinf(out.sx) || std::isinf(out.sy) || std::isinf(out.sxy))
+	if (std::isinf(out.sxy))
 		out.sxy = std::numeric_limits<double>::quiet_NaN();
 	std::memcpy(dst_state, &out, sizeof(out));
 }
@@ -611,11 +698,78 @@ FloatRegrFinalize(const uint8_t *state, void *out_value) noexcept
 		std::memcpy(out_value, &res, sizeof(res));
 		return true;
 	}
-	else
+	else if constexpr (Kind == FloatRegrKind::CORR)
 	{
 		if (s.n < 1.0 || s.sxx == 0.0 || s.syy == 0.0)
 			return false;
 		const double res = s.sxy / std::sqrt(s.sxx * s.syy);
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_COUNT)
+	{
+		const int64_t cnt = static_cast<int64_t>(s.n);
+		std::memcpy(out_value, &cnt, sizeof(cnt));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SXX)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.sxx, sizeof(s.sxx));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SYY)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.syy, sizeof(s.syy));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SXY)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.sxy, sizeof(s.sxy));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_AVGX)
+	{
+		if (s.n < 1.0)
+			return false;
+		const double res = s.sx / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_AVGY)
+	{
+		if (s.n < 1.0)
+			return false;
+		const double res = s.sy / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_R2)
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = (s.syy == 0.0) ? 1.0 : ((s.sxy * s.sxy) / (s.sxx * s.syy));
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SLOPE)
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = s.sxy / s.sxx;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = (s.sy - s.sx * s.sxy / s.sxx) / s.n;
 		std::memcpy(out_value, &res, sizeof(res));
 		return true;
 	}
@@ -631,10 +785,12 @@ MakeFloatRegrAggEntry(const char *canonical_name, const char *sql_name)
 	fn.name = sql_name;
 	fn.arg_type_id = LogicalTypeId::DOUBLE;
 	fn.arg2_type_id = LogicalTypeId::DOUBLE;
-	fn.return_type_id = LogicalTypeId::DOUBLE;
+	fn.return_type_id = (Kind == FloatRegrKind::REGR_COUNT)
+		? LogicalTypeId::BIGINT : LogicalTypeId::DOUBLE;
 	fn.input_phys = PhysicalType::FLOAT64;
 	fn.input2_phys = PhysicalType::FLOAT64;
-	fn.output_phys = PhysicalType::FLOAT64;
+	fn.output_phys = (Kind == FloatRegrKind::REGR_COUNT)
+		? PhysicalType::INT64 : PhysicalType::FLOAT64;
 	fn.num_args = 2;
 	fn.state_size = static_cast<uint16_t>(sizeof(FloatRegrState));
 	fn.state_align = static_cast<uint16_t>(alignof(FloatRegrState));
@@ -643,6 +799,8 @@ MakeFloatRegrAggEntry(const char *canonical_name, const char *sql_name)
 	fn.update2 = &FloatRegrUpdate2;
 	fn.combine = &FloatRegrCombine;
 	fn.finalize = &FloatRegrFinalize<Kind>;
+	/* PG uses int8inc_float8_float8 for regr_count, so regr_count never raises float overflow. */
+	fn.has_overflow = (Kind == FloatRegrKind::REGR_COUNT) ? nullptr : &FloatRegrHasOverflow;
 	return fn;
 }
 
@@ -666,6 +824,7 @@ MakeFloatSumEntry(const char *canonical_name, LogicalTypeId tid, PhysicalType ph
 	fn.update = &FloatSumUpdate<FloatT>;
 	fn.combine = &FloatSumCombine<FloatT>;
 	fn.finalize = &FloatSumFinalize<FloatT>;
+	fn.has_overflow = &FloatSumHasOverflow<FloatT>;
 	return fn;
 }
 
@@ -786,6 +945,15 @@ AggregateRegistry::RegisterBuiltins()
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_POP>("agg.covar_pop", "covar_pop"));
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_SAMP>("agg.covar_samp", "covar_samp"));
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::CORR>("agg.corr", "corr"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_COUNT>("agg.regr_count", "regr_count"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SXX>("agg.regr_sxx", "regr_sxx"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SYY>("agg.regr_syy", "regr_syy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SXY>("agg.regr_sxy", "regr_sxy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_AVGX>("agg.regr_avgx", "regr_avgx"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_AVGY>("agg.regr_avgy", "regr_avgy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_R2>("agg.regr_r2", "regr_r2"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SLOPE>("agg.regr_slope", "regr_slope"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_INTERCEPT>("agg.regr_intercept", "regr_intercept"));
 
 	{
 		AggregateFunction fn{};
@@ -915,14 +1083,27 @@ AggregateRegistry::Resolve(const std::string &name,
 		else
 			target_canonical = "agg.var_pop";
 	}
-	else if (lower == "corr" || lower == "covar_pop" || lower == "covar_samp")
+	else if (lower == "corr" || lower == "covar_pop" || lower == "covar_samp" ||
+			 lower == "regr_count" || lower == "regr_sxx" || lower == "regr_syy" ||
+			 lower == "regr_sxy" || lower == "regr_avgx" || lower == "regr_avgy" ||
+			 lower == "regr_r2" || lower == "regr_slope" || lower == "regr_intercept")
 	{
 		if (arg_types.size() == 2 &&
 			arg_types[0].id == LogicalTypeId::DOUBLE &&
 			arg_types[1].id == LogicalTypeId::DOUBLE)
 		{
-			target_canonical = (lower == "corr") ? "agg.corr" :
-							   (lower == "covar_pop") ? "agg.covar_pop" : "agg.covar_samp";
+			if (lower == "corr") target_canonical = "agg.corr";
+			else if (lower == "covar_pop") target_canonical = "agg.covar_pop";
+			else if (lower == "covar_samp") target_canonical = "agg.covar_samp";
+			else if (lower == "regr_count") target_canonical = "agg.regr_count";
+			else if (lower == "regr_sxx") target_canonical = "agg.regr_sxx";
+			else if (lower == "regr_syy") target_canonical = "agg.regr_syy";
+			else if (lower == "regr_sxy") target_canonical = "agg.regr_sxy";
+			else if (lower == "regr_avgx") target_canonical = "agg.regr_avgx";
+			else if (lower == "regr_avgy") target_canonical = "agg.regr_avgy";
+			else if (lower == "regr_r2") target_canonical = "agg.regr_r2";
+			else if (lower == "regr_slope") target_canonical = "agg.regr_slope";
+			else target_canonical = "agg.regr_intercept";
 		}
 	}
 	else if (lower == "string_agg")

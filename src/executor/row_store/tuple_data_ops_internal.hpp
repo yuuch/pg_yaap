@@ -153,6 +153,16 @@ ReadGenericCallbackSlotBytes(const PipelineChunk &chunk,
 }
 
 inline void
+CheckGenericCallbackAggOverflow(const yaap::core::AggregateFunction *fn,
+                                const uint8_t *state)
+{
+	if (unlikely(fn->has_overflow != nullptr && fn->has_overflow(state)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("value out of range: overflow")));
+}
+
+inline void
 UpdateGenericCallbackFromChunkSlot(const yaap::core::AggregateFunction *fn,
                                    uint8_t *state,
                                    const PipelineChunk &chunk,
@@ -163,6 +173,7 @@ UpdateGenericCallbackFromChunkSlot(const yaap::core::AggregateFunction *fn,
 	alignas(16) uint8_t buf[16]{};
 	const bool is_null = ReadGenericCallbackSlotBytes(chunk, col_idx, row_idx, phys, buf);
 	fn->update(state, is_null ? nullptr : buf, is_null);
+	CheckGenericCallbackAggOverflow(fn, state);
 }
 
 

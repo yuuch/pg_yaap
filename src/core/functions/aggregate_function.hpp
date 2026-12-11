@@ -17,6 +17,7 @@ using AggUpdate2Fn = void (*)(uint8_t *state,
 							  const void *input2, bool is_null2) noexcept;
 using AggCombineFn = void (*)(uint8_t *dst_state, const uint8_t *src_state) noexcept;
 using AggFinalizeFn = bool (*)(const uint8_t *state, void *out_value) noexcept;
+using AggHasOverflowFn = bool (*)(const uint8_t *state) noexcept;
 
 struct AggregateFunction {
 	const char *canonical_name = nullptr;
@@ -37,6 +38,7 @@ struct AggregateFunction {
 	AggUpdate2Fn update2 = nullptr;
 	AggCombineFn combine = nullptr;
 	AggFinalizeFn finalize = nullptr;
+	AggHasOverflowFn has_overflow = nullptr;
 };
 
 struct BoundAggregateFunction {
@@ -51,6 +53,7 @@ struct BoundAggregateFunction {
 	bool IsValid() const noexcept { return agg_hash != 0 && !canonical_name.empty(); }
 	bool IsCountStar() const noexcept { return canonical_name == "agg.count_star"; }
 	bool IsCount() const noexcept { return canonical_name == "agg.count"; }
+	bool IsRegrCount() const noexcept { return canonical_name == "agg.regr_count"; }
 	bool IsSum() const noexcept { return canonical_name == "agg.sum"; }
 	bool IsAvg() const noexcept { return canonical_name == "agg.avg"; }
 	bool IsMin() const noexcept { return canonical_name == "agg.min"; }

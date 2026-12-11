@@ -1419,7 +1419,18 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		}
 		if (is_double_out)
 		{
+			auto throw_float_ovf = []() {
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("value out of range: overflow")));
+			};
+			const bool is_f32_sum =
+				(wf.kind == WindowFuncKind::SUM &&
+				 out_bank == yaap::core::PhysicalType::FLOAT32);
+			float acc_f32 = 0.0f;
 			double acc = 0.0;
+			double avg_n = 0.0;
+			double avg_sxx = 0.0;
 			int64_t cnt = 0;
 			for (uint8_t s = 0; s < ns; ++s)
 			{
@@ -1431,10 +1442,63 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					const double v = ReadRowAsDouble(layout, wf.arg_col_idx, rows[k], is_null);
 					if (is_null)
 						continue;
-					if (cnt == 0)
+					if (is_f32_sum)
+					{
+						const float fv = static_cast<float>(v);
+						if (cnt == 0)
+						{
+							acc_f32 = fv;
+						}
+						else
+						{
+							const float next = acc_f32 + fv;
+							if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(acc_f32) && !std::isinf(fv)))
+								throw_float_ovf();
+							acc_f32 = next;
+						}
+					}
+					else if (wf.kind == WindowFuncKind::SUM)
+					{
+						if (cnt == 0)
+						{
+							acc = v;
+						}
+						else
+						{
+							const double next = acc + v;
+							if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(acc) && !std::isinf(v)))
+								throw_float_ovf();
+							acc = next;
+						}
+					}
+					else if (wf.kind == WindowFuncKind::AVG)
+					{
+						if (cnt == 0)
+						{
+							avg_n = 1.0;
+							acc = v;
+							avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
+						}
+						else
+						{
+							const double prev_n = avg_n;
+							const double prev_sx = acc;
+							avg_n = prev_n + 1.0;
+							acc = prev_sx + v;
+							const double tmp = v * avg_n - acc;
+							avg_sxx += (tmp * tmp) / (avg_n * prev_n);
+							if (YAAP_UNLIKELY(std::isinf(acc) || std::isinf(avg_sxx)))
+							{
+								if (!std::isinf(prev_sx) && !std::isinf(v))
+									throw_float_ovf();
+								avg_sxx = static_cast<double>(NAN);
+							}
+						}
+					}
+					else if (cnt == 0)
+					{
 						acc = v;
-					else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
-						acc += v;
+					}
 					else if (wf.kind == WindowFuncKind::MIN)
 					{
 						if (::yaap::core::kernels::CompareDoublePg(v, acc) < 0)
@@ -1452,7 +1516,12 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				out.nulls[dst_idx] = 1;
 			else
 			{
-				out.double_vals[dst_idx] = (wf.kind == WindowFuncKind::AVG) ? (acc / static_cast<double>(cnt)) : acc;
+				if (is_f32_sum)
+					out.double_vals[dst_idx] = static_cast<double>(acc_f32);
+				else if (wf.kind == WindowFuncKind::AVG)
+					out.double_vals[dst_idx] = acc / avg_n;
+				else
+					out.double_vals[dst_idx] = acc;
 				out.nulls[dst_idx] = 0;
 			}
 			return;
@@ -1560,8 +1629,19 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		wf.frame_start == WindowFrameBoundDesc::UNBOUNDED_PRECEDING &&
 		wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
 	{
+		auto throw_float_ovf = []() {
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					 errmsg("value out of range: overflow")));
+		};
+		const bool is_f32_sum =
+			(wf.kind == WindowFuncKind::SUM &&
+			 out_bank == yaap::core::PhysicalType::FLOAT32);
 		NumericWideInt acc_i = 0;
+		float acc_f32 = 0.0f;
 		double acc_d = 0.0;
+		double avg_n = 0.0;
+		double avg_sxx = 0.0;
 		int64_t cnt = 0;
 		DecimalFrameSum special_i;
 		size_t best_str_idx = run_start;
@@ -1602,8 +1682,63 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				bool is_null = false;
 				const double v = ReadRowAsDouble(layout, wf.arg_col_idx, rows[k], is_null);
 				if (is_null) return;
-				if (cnt == 0) acc_d = v;
-				else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG) acc_d += v;
+				if (is_f32_sum)
+				{
+					const float fv = static_cast<float>(v);
+					if (cnt == 0)
+					{
+						acc_f32 = fv;
+					}
+					else
+					{
+						const float next = acc_f32 + fv;
+						if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(acc_f32) && !std::isinf(fv)))
+							throw_float_ovf();
+						acc_f32 = next;
+					}
+				}
+				else if (wf.kind == WindowFuncKind::SUM)
+				{
+					if (cnt == 0)
+					{
+						acc_d = v;
+					}
+					else
+					{
+						const double next = acc_d + v;
+						if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(acc_d) && !std::isinf(v)))
+							throw_float_ovf();
+						acc_d = next;
+					}
+				}
+				else if (wf.kind == WindowFuncKind::AVG)
+				{
+					if (cnt == 0)
+					{
+						avg_n = 1.0;
+						acc_d = v;
+						avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
+					}
+					else
+					{
+						const double prev_n = avg_n;
+						const double prev_sx = acc_d;
+						avg_n = prev_n + 1.0;
+						acc_d = prev_sx + v;
+						const double tmp = v * avg_n - acc_d;
+						avg_sxx += (tmp * tmp) / (avg_n * prev_n);
+						if (YAAP_UNLIKELY(std::isinf(acc_d) || std::isinf(avg_sxx)))
+						{
+							if (!std::isinf(prev_sx) && !std::isinf(v))
+								throw_float_ovf();
+							avg_sxx = static_cast<double>(NAN);
+						}
+					}
+				}
+				else if (cnt == 0)
+				{
+					acc_d = v;
+				}
 				else if (wf.kind == WindowFuncKind::MIN)
 				{
 					if (::yaap::core::kernels::CompareDoublePg(v, acc_d) < 0)
@@ -1651,7 +1786,12 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 			else if (is_double_out)
 			{
-				out.double_vals[dst_idx] = (wf.kind == WindowFuncKind::AVG) ? (acc_d / static_cast<double>(cnt)) : acc_d;
+				if (is_f32_sum)
+					out.double_vals[dst_idx] = static_cast<double>(acc_f32);
+				else if (wf.kind == WindowFuncKind::AVG)
+					out.double_vals[dst_idx] = acc_d / avg_n;
+				else
+					out.double_vals[dst_idx] = acc_d;
 				out.nulls[dst_idx] = 0;
 			}
 			else if (is_decimal_sum)

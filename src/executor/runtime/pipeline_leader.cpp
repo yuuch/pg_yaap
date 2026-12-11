@@ -124,6 +124,8 @@ ShutdownAndDestroy(LeaderCleanupState &cleanup,
 	SignalShutdownAndWait(cleanup, terminate_workers);
 	YaapTraceCollectAndExport(cleanup.control,
 		cleanup.state ? cleanup.state->runtime_dsa : nullptr, false);
+	cleanup.control = nullptr;
+	yaap::core::decimal_special::Detach();
 	if (cleanup.state != nullptr)
 		DestroyRuntimeDsm(cleanup.state);
 }
@@ -402,8 +404,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		cleanup.wait_event_id = wait_event_id;
 
 		const int bgworker_count = pg_yaap_parallel_max_workers;
-		if (bgworker_count <= 0)
-			return FailEarly(failure_reason, "pg_yaap: pg_yaap.parallel_max_workers must be >= 1", cleanup, state);
+		if (bgworker_count < 0)
+			return FailEarly(failure_reason, "pg_yaap: pg_yaap.parallel_max_workers must be >= 0", cleanup, state);
 		if (state->runtime_dsm == nullptr || state->runtime_dsa == nullptr)
 		{
 			const char *err = nullptr;
@@ -439,7 +441,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			 queryDesc->dest->mydest != DestNone &&
 			 queryDesc->dest->mydest != DestDebug &&
 			 queryDesc->dest->mydest != DestTuplestore);
-		const bool force_leader_only = state->requires_leader_only ||
+		const bool force_leader_only = (bgworker_count == 0) ||
+			state->requires_leader_only ||
 			(initial_plan.empty() && dest_needs_pre_parallel_startup);
 		control->num_workers = force_leader_only ? 1 : bgworker_count;
 		Snapshot leader_snapshot = queryDesc != nullptr ? queryDesc->snapshot : nullptr;
@@ -1046,6 +1049,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 
 		CHECK_FOR_INTERRUPTS();
+		cleanup.control = nullptr;
+		yaap::core::decimal_special::Detach();
 		DestroyRuntimeDsm(state);
 		state->plan_mode = PG_YAAP_PLAN_NONE;
 		return true;
@@ -1067,19 +1072,20 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		leader_session.CleanupOnError();
 		state->parallel_plan = nullptr;
 		state->plan_mode = PG_YAAP_PLAN_NONE;
-		/* These handles live in escaped cleanup/query state; stack locals
-		 * assigned inside PG_TRY are indeterminate after longjmp. */
-		PipelineSharedControl *error_control = cleanup.control;
-		dsa_area *error_dsa = cleanup.state ? cleanup.state->runtime_dsa : nullptr;
+		/* Only touch DSM-resident control/DSA when runtime_dsm is still mapped;
+		 * DestroyRuntimeDsm may have already unmapped it before the throw. */
+		PipelineSharedControl *error_control = nullptr;
+		dsa_area *error_dsa = (state->runtime_dsm != nullptr) ? state->runtime_dsa : nullptr;
 		if (state->runtime_dsm != nullptr) {
 			shm_toc *error_toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
 			if (error_toc != nullptr)
 				error_control = static_cast<PipelineSharedControl *>(shm_toc_lookup(error_toc, PIPELINE_DSM_KEY_CONTROL, false));
-			cleanup.control = error_control;
 		}
+		cleanup.control = error_control;
 		HOLD_INTERRUPTS();
 		SignalShutdownAndWait(cleanup, true);
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
+		cleanup.control = nullptr;
 		if (cleanup.state != nullptr)
 			DestroyRuntimeDsm(cleanup.state);
 		/* PG_RE_THROW skips operator destructors. Drain the raw-pointer

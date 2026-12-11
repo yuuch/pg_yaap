@@ -637,15 +637,15 @@ GatherAggListState(const TupleDataLayout *layout,
 	AggListState st{};
 	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
 
+	double resolved_pct = 0.0;
 	if (agg.list_subkind == TdcListAggSubkind::PERCENTILE_CONT ||
 		agg.list_subkind == TdcListAggSubkind::PERCENTILE_DISC)
 	{
 		bool p_is_null = false;
-		double p = 0.0;
 		if ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
 		{
 			p_is_null = (agg.agg_flags & kTdcAggFlagDirectIsNull) != 0;
-			p = agg.const_direct_f64;
+			resolved_pct = agg.const_direct_f64;
 		}
 		else if (agg.direct_param_slot != UINT16_MAX &&
 		         runtime_params != nullptr &&
@@ -654,12 +654,12 @@ GatherAggListState(const TupleDataLayout *layout,
 		{
 			const auto &pent = runtime_params->entries[agg.direct_param_slot];
 			p_is_null = (pent.is_null != 0);
-			p = pent.val.f64;
+			resolved_pct = pent.val.f64;
 		}
 		else if (st.direct_seen == 1)
 		{
 			p_is_null = false;
-			p = st.direct_f64;
+			resolved_pct = st.direct_f64;
 		}
 		else
 		{
@@ -671,10 +671,10 @@ GatherAggListState(const TupleDataLayout *layout,
 			WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
 			return;
 		}
-		if (std::isnan(p) || p < 0.0 || p > 1.0)
+		if (std::isnan(resolved_pct) || resolved_pct < 0.0 || resolved_pct > 1.0)
 			ereport(ERROR,
 					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("percentile value %g is not between 0 and 1", p)));
+					 errmsg("percentile value %g is not between 0 and 1", resolved_pct)));
 	}
 
 	if (st.count == 0 || !DsaPointerIsValid(st.head_block_dp))
@@ -808,16 +808,7 @@ GatherAggListState(const TupleDataLayout *layout,
 		}
 		case TdcListAggSubkind::PERCENTILE_CONT:
 		{
-			const bool p_is_null = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? ((agg.agg_flags & kTdcAggFlagDirectIsNull) != 0)
-				: (st.direct_seen != 1);
-			if (p_is_null)
-			{
-				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
-				return;
-			}
-			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? agg.const_direct_f64 : st.direct_f64;
+			const double p = resolved_pct;
 			const size_t n = entries.size();
 			const double pos = p * static_cast<double>(n - 1);
 			const size_t lo = std::min(static_cast<size_t>(std::floor(pos)), n - 1);
@@ -857,8 +848,7 @@ GatherAggListState(const TupleDataLayout *layout,
 		}
 		case TdcListAggSubkind::PERCENTILE_DISC:
 		{
-			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? agg.const_direct_f64 : st.direct_f64;
+			const double p = resolved_pct;
 			const size_t n = entries.size();
 			size_t k = static_cast<size_t>(std::ceil(p * static_cast<double>(n)));
 			const size_t idx = (k > 0) ? std::min(k - 1, n - 1) : 0;

@@ -158,6 +158,7 @@ public:
 	bool any_join = false;
 	bool propagate_null_values = true;
 	bool is_lateral_join = false;
+	bool has_branch_guard = false;
 
 	explicit LogicalDependentJoin(int type) : LogicalComparisonJoin(type)
 	{
@@ -230,6 +231,7 @@ struct WindowExprNode {
 	std::string output_name;
 	std::string semantic_key;
 	std::vector<std::unique_ptr<Expression>> args;
+	std::vector<std::string> raw_arg_keys;
 	std::unique_ptr<Expression> filter_expr;
 	std::string raw_filter_key;
 	WindowFrameMode frame_mode = WindowFrameMode::RANGE;
@@ -410,6 +412,7 @@ class BoundSubqueryExpression : public Expression {
 public:
 	int sublink_type;
 	std::string sublink_name;
+	std::string subplan_semantic_key;
 	std::unique_ptr<LogicalOperator> subquery_plan;
 	std::vector<std::unique_ptr<Expression>> children;
 
@@ -422,6 +425,7 @@ public:
 	{
 		auto copy = std::make_unique<BoundSubqueryExpression>(sublink_type, sublink_name);
 		copy->return_type = return_type;
+		copy->subplan_semantic_key = subplan_semantic_key;
 		copy->children.reserve(children.size());
 		for (const auto &ch : children)
 			copy->children.push_back(ch ? ch->Copy() : nullptr);

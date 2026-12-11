@@ -378,7 +378,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 			fexpr->funcid = fn_oid;
 			fexpr->funcresulttype = static_cast<Oid>(payload_.return_codec.pg_type_oid);
 			fexpr->funcretset = false;
-			fexpr->funcvariadic = false;
+			fexpr->funcvariadic = (payload_.fn_variadic != 0);
 			fexpr->funcformat = COERCE_EXPLICIT_CALL;
 			fexpr->funccollid = InvalidOid;
 			fexpr->inputcollid = static_cast<Oid>(payload_.input_collid);

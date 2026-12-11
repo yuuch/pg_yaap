@@ -252,10 +252,15 @@ void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
                                      std::unique_ptr<yaap::LogicalOperator> &input,
                                      QueryBinder &binder);
+bool PromoteScalarSubqueryExpressionWithGuard(std::unique_ptr<yaap::Expression> &expression,
+                                              std::unique_ptr<yaap::LogicalOperator> &input,
+                                              QueryBinder &binder,
+                                              const yaap::Expression *active_guard);
 std::unique_ptr<yaap::LogicalOperator> BindFilterWithSubqueries(
     QueryBinder &binder,
     std::unique_ptr<yaap::LogicalOperator> plan,
-    std::unique_ptr<yaap::Expression> expr);
+    std::unique_ptr<yaap::Expression> expr,
+    bool allow_onetime_gate = false);
 std::unique_ptr<yaap::Expression> RewriteToProducedBinding(
     yaap::LogicalOperator *input,
     std::unique_ptr<yaap::Expression> expression);

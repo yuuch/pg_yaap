@@ -22,11 +22,16 @@ struct PgFuncBindingPayload {
 	uint8_t fn_strict = 1;
 	uint8_t provolatile = 0;
 	uint8_t n_args = 0;
+	uint8_t fn_variadic = 0;
+	uint8_t _pad[3]{};
 	PgColumnCodecSpec arg_codecs[yaap::core::kSigMaxInlineArgs]{};
 	uint8_t arg_phys[yaap::core::kSigMaxInlineArgs]{};
 };
 
 static_assert(std::is_trivially_copyable_v<PgFuncBindingPayload>);
+static_assert(sizeof(PgColumnCodecSpec) == 16);
+static_assert(sizeof(PgFuncBindingPayload) ==
+			  32 + yaap::core::kSigMaxInlineArgs * sizeof(PgColumnCodecSpec) + yaap::core::kSigMaxInlineArgs);
 
 static constexpr uint64_t kPgHostArrayConstructMagic = UINT64_C(0x5941524350473134);
 static constexpr uint64_t kPgHostScalarArrayOpMagic = UINT64_C(0x5953414F50473134);
@@ -105,7 +110,8 @@ public:
 		uint32_t result_collid,
 		uint32_t input_collid,
 		std::vector<std::unique_ptr<yaap::Expression>> children,
-		yaap::core::TypeRegistry &reg);
+		yaap::core::TypeRegistry &reg,
+		bool func_variadic = false);
 
 	static std::unique_ptr<yaap::Expression> BindOpExpr(
 		const char *op_name_fallback,
@@ -136,7 +142,8 @@ public:
 		uint32_t result_collid,
 		const std::vector<yaap::core::LogicalType> &arg_types,
 		yaap::core::TypeRegistry &reg,
-		bool force_cstring_return = false);
+		bool force_cstring_return = false,
+		bool func_variadic = false);
 
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;

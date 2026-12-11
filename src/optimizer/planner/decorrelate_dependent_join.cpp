@@ -33,14 +33,16 @@ bool IsCountAggregateExpr(const BoundAggregateExpression* agg_expr) {
     if (!agg_expr) {
         return false;
     }
-    if (agg_expr->bound_agg.IsCountStar() || agg_expr->bound_agg.IsCount()) {
+    if (agg_expr->bound_agg.IsCountStar() ||
+        agg_expr->bound_agg.IsCount() ||
+        agg_expr->bound_agg.IsRegrCount()) {
         return true;
     }
     std::string lower_name = agg_expr->function_name;
     for (char& ch : lower_name) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    return lower_name == "count" || lower_name == "count_star";
+    return lower_name == "count" || lower_name == "count_star" || lower_name == "regr_count";
 }
 
 bool IsSafeEmptyGroupEvalExpr(const Expression* expr, const std::set<size_t>& valid_tables) {
@@ -999,8 +1001,9 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         return plan;
     }
 
+    const bool force_leaf_delim = (dependent_join != nullptr && dependent_join->has_branch_guard);
     const size_t orig_cond_count = join->conditions.size();
-    if (DecorrelateScalarAggregateJoin(plan)) {
+    if (!force_leaf_delim && DecorrelateScalarAggregateJoin(plan)) {
         if (!zero_on_null_count_bindings_.empty() || !empty_group_fallback_bindings_.empty()) {
             auto* cur_join = static_cast<LogicalComparisonJoin*>(plan.get());
             for (size_t i = 0; i < orig_cond_count && i < cur_join->conditions.size(); ++i) {
@@ -1036,7 +1039,7 @@ std::unique_ptr<LogicalOperator> DecorrelateDependentJoin::Rewrite(std::unique_p
         return true;
     };
 
-    if (FindTopUngroupedAggregate(plan->children[1].get(), nullptr) != nullptr) {
+    if (force_leaf_delim || FindTopUngroupedAggregate(plan->children[1].get(), nullptr) != nullptr) {
         try_flatten();
         return plan;
     }

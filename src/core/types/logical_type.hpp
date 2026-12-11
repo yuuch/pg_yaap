@@ -240,14 +240,17 @@ struct LogicalType {
 
 	static constexpr LogicalType Bpchar(uint16_t max_len = 0,
 										uint32_t coll_tag = 0,
-										uint8_t caps = kFullCaps) noexcept
+										uint8_t caps = kFullCaps,
+										bool single_byte_encoding = false) noexcept
 	{
 		LogicalType t;
 		t.id = LogicalTypeId::BPCHAR;
 		t.physical_type = PhysicalType::STRING;
 		t.capabilities = caps;
 		t.flags = kFlagTrimSpaces |
-			((max_len == 1 && (caps & kCapByteOrderable) != 0) ? kFlagBpcharSingleByte : kFlagNone);
+			((single_byte_encoding && max_len == 1 && (caps & kCapByteOrderable) != 0)
+				? kFlagBpcharSingleByte
+				: kFlagNone);
 		t.fixed_byte_len = max_len;
 		t.collation_tag = coll_tag;
 		return t;

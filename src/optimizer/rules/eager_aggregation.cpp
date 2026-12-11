@@ -214,22 +214,27 @@ bool TryPushAggregateBelowJoin(LogicalAggregate& agg,
             return false;
         }
 
-        bool has_count_star = false;
         for (const auto& expr : agg.expressions) {
             auto* agg_expr = static_cast<BoundAggregateExpression*>(expr.get());
             if (agg_expr->children.empty()) {
-                has_count_star = true;
                 if (join->join_type == JOIN_LEFT) {
                     return false;
                 }
+                continue;
+            }
+            if (agg_expr->bound_agg.is_generic_callback &&
+                (agg_expr->children.size() != 1 ||
+                 !agg_expr->children[0] ||
+                 agg_expr->children[0]->return_type.StoragePhysicalType() !=
+                     agg_expr->return_type.StoragePhysicalType())) {
+                return false;
             }
             std::set<size_t> expr_tables;
             CollectReferencedTables(expr.get(), expr_tables);
-            if (!IsSubset(expr_tables, agg_tables)) {
+            if (expr_tables.empty() || !IsSubset(expr_tables, agg_tables)) {
                 return false;
             }
         }
-        (void)has_count_star;
 
         BoundColumnRefExpression* left_col = nullptr;
         BoundColumnRefExpression* right_col = nullptr;
