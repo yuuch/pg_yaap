@@ -783,10 +783,39 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (func->funcretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning function");
 
-		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, func->args))
+		::List *effective_args = func->args;
+		bool has_named_arg = false;
+		ListCell *nalc = nullptr;
+		foreach(nalc, func->args)
 		{
-			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 0)));
-			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 2)));
+			if (lfirst(nalc) != nullptr && IsA(lfirst(nalc), NamedArgExpr))
+			{
+				has_named_arg = true;
+				break;
+			}
+		}
+		ScopedSysCacheTuple proc_tup =
+			ScopedSysCacheTuple::Search1(PROCOID, ObjectIdGetDatum(func->funcid));
+		if (proc_tup.valid())
+		{
+			Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup.get()));
+			const bool need_defaults =
+				(proc->pronargdefaults > 0 && list_length(func->args) < proc->pronargs);
+			if (has_named_arg || need_defaults)
+			{
+				effective_args = InvokePgKernelCall([&]() {
+					::List *copied = static_cast<::List *>(copyObjectImpl(func->args));
+					return expand_function_arguments(
+						copied, false, func->funcresulttype, proc_tup.get());
+				});
+			}
+			proc_tup.Reset();
+		}
+
+		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, effective_args))
+		{
+			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(effective_args, 0)));
+			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(effective_args, 2)));
 			if (!base_expr || !len_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind substring prefix arguments");
 			const LogicalType ret_lt = TypeBinder::BindType(
@@ -806,9 +835,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		/* Preserve lightweight constant cast folding for numeric/int literals when safe in range */
-		if (list_length(func->args) == 1 && IsA(linitial(func->args), Const))
+		if (list_length(effective_args) == 1 && IsA(linitial(effective_args), Const))
 		{
-			Const *c0 = static_cast<Const *>(linitial(func->args));
+			Const *c0 = static_cast<Const *>(linitial(effective_args));
 			if ((func->funcid == F_NUMERIC_INT2 ||
 				 func->funcid == F_NUMERIC_INT4 ||
 				 func->funcid == F_NUMERIC_INT8) &&
@@ -858,7 +887,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
 		ListCell *lc;
-		foreach(lc, func->args)
+		foreach(lc, effective_args)
 		{
 			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!ch)
@@ -873,7 +902,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			static_cast<uint32_t>(func->funccollid),
 			static_cast<uint32_t>(func->inputcollid),
 			std::move(translated_args),
-			type_registry_);
+			type_registry_,
+			static_cast<bool>(func->funcvariadic));
 	}
 
 	if (IsA(pg_expr, OpExpr))

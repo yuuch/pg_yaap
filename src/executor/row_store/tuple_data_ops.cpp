@@ -299,8 +299,19 @@ Scatter(const TupleDataLayout *layout,
 		{
 			const auto *fn = ResolveGenericCallbackAggOrError(agg);
 			fn->init_state(row_ptr + agg.offset);
-			UpdateGenericCallbackFromChunkSlot(
-				fn, row_ptr + agg.offset, chunk, agg_chunk_base + a, row_idx, agg.output_phys);
+			if (fn->num_args == 2 && agg.src_col2_idx != UINT16_MAX)
+			{
+				alignas(16) uint8_t buf1[16]{};
+				alignas(16) uint8_t buf2[16]{};
+				const bool n1 = ReadGenericCallbackSlotBytes(chunk, agg.src_col_idx, row_idx, agg.input_phys, buf1);
+				const bool n2 = ReadGenericCallbackSlotBytes(chunk, agg.src_col2_idx, row_idx, agg.input2_phys, buf2);
+				fn->update2(row_ptr + agg.offset, n1 ? nullptr : buf1, n1, n2 ? nullptr : buf2, n2);
+			}
+			else
+			{
+				UpdateGenericCallbackFromChunkSlot(
+					fn, row_ptr + agg.offset, chunk, agg_chunk_base + a, row_idx, agg.input_phys);
+			}
 		}
 		else
 		{

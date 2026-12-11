@@ -22,6 +22,7 @@ struct PgFuncBindingPayload {
 	uint8_t fn_strict = 1;
 	uint8_t provolatile = 0;
 	uint8_t n_args = 0;
+	uint8_t fn_variadic = 0;
 	PgColumnCodecSpec arg_codecs[yaap::core::kSigMaxInlineArgs]{};
 	uint8_t arg_phys[yaap::core::kSigMaxInlineArgs]{};
 };
@@ -105,7 +106,8 @@ public:
 		uint32_t result_collid,
 		uint32_t input_collid,
 		std::vector<std::unique_ptr<yaap::Expression>> children,
-		yaap::core::TypeRegistry &reg);
+		yaap::core::TypeRegistry &reg,
+		bool func_variadic = false);
 
 	static std::unique_ptr<yaap::Expression> BindOpExpr(
 		const char *op_name_fallback,
@@ -136,7 +138,8 @@ public:
 		uint32_t result_collid,
 		const std::vector<yaap::core::LogicalType> &arg_types,
 		yaap::core::TypeRegistry &reg,
-		bool force_cstring_return = false);
+		bool force_cstring_return = false,
+		bool func_variadic = false);
 
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;

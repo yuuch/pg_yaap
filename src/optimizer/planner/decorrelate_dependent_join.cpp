@@ -33,14 +33,16 @@ bool IsCountAggregateExpr(const BoundAggregateExpression* agg_expr) {
     if (!agg_expr) {
         return false;
     }
-    if (agg_expr->bound_agg.IsCountStar() || agg_expr->bound_agg.IsCount()) {
+    if (agg_expr->bound_agg.IsCountStar() ||
+        agg_expr->bound_agg.IsCount() ||
+        agg_expr->bound_agg.IsRegrCount()) {
         return true;
     }
     std::string lower_name = agg_expr->function_name;
     for (char& ch : lower_name) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    return lower_name == "count" || lower_name == "count_star";
+    return lower_name == "count" || lower_name == "count_star" || lower_name == "regr_count";
 }
 
 bool IsSafeEmptyGroupEvalExpr(const Expression* expr, const std::set<size_t>& valid_tables) {

@@ -58,6 +58,26 @@ INSERT INTO reg_t2 VALUES
     (102, 1, '中', 'alpha', '2026-05-01', '2026-05-01 08:00:00', false),
     (103, 2, 'é', 'beta',  '2026-05-02', '2026-05-02 00:00:00', true),
     (104, 3, 'z', 'gamma', '2026-05-03', '2026-05-03 00:00:00', false);
+
+CREATE DOMAIN reg_pos_int AS INT;
+
+CREATE TABLE reg_ext (
+    id INT PRIMARY KEY,
+    i8 BIGINT,
+    y FLOAT8,
+    x FLOAT8,
+    vc VARCHAR(16),
+    c4 CHAR(4),
+    jb JSONB,
+    arr_t TEXT[],
+    dom reg_pos_int
+);
+
+INSERT INTO reg_ext VALUES
+    (1, 20, 2.0, 1.0, 'Alpha', 'ab', '{"k": "v1", "n": 10, "nul": null, "a": [1, 2]}', ARRAY['x', 'y'], 10),
+    (2, 18, 4.0, 2.0, 'Beta ', 'cd  ', '{"k": "v2", "n": 20, "a": [3]}', ARRAY['m', NULL, 'n'], 20),
+    (3, 5,  5.0, 4.0, 'Gamma', '中', '{"k": null, "n": 3}', ARRAY[]::text[], 30),
+    (4, NULL, NULL, 1.0, NULL, NULL, NULL, NULL, NULL);
 """
 
 
@@ -326,7 +346,70 @@ def main() -> int:
         # BUG-11: statement_timeout during DSM cleanup never leaks QueryCancelPending into next query
         verify_interrupt_hygiene(cluster, pg_bin)
 
-    print("force_routing_diff_regressions: ALL 11 BUG REGRESSIONS PASSED")
+        # Issue 1: Host unconstrained NUMERIC 128-bit bank (factorial(20), large to_number)
+        assert_diff_equal(
+            cluster,
+            "ISSUE-1_host_unconstrained_numeric_128bit",
+            "SELECT id, round(factorial(i8), 0), "
+            "round(to_number('1234567890123456789012345', '9999999999999999999999999'), 0) "
+            "FROM reg_ext WHERE i8 IS NOT NULL ORDER BY id;",
+        )
+
+        # 3A: Default arguments & NamedArgExpr (=>) expansion
+        assert_diff_equal(
+            cluster,
+            "EXT-3A_default_and_named_args",
+            "SELECT id, make_interval(days => id), make_interval(hours => 2, days => id), "
+            "jsonb_set(jb, \'{k}\', \'\"ok\"\'::jsonb), "
+            "jsonb_set(target => jb, new_value => '99'::jsonb, path => '{z}', create_if_missing => false), "
+            "jsonb_strip_nulls(jb), jsonb_path_exists(jb, '$.k'), "
+            "substr(string => vc, start => 1, count => 2) "
+            "FROM reg_ext ORDER BY id;",
+        )
+
+        # 3B: provariadic = ANYOID functions (concat, concat_ws, format, json[b]_build_*, num_nulls)
+        assert_diff_equal(
+            cluster,
+            "EXT-3B_variadic_any_functions",
+            "SELECT id, concat(vc, '-', i8, ':', c4, ':', NULL), concat(VARIADIC arr_t), "
+            "concat_ws('|', vc, NULL, c4), format('id=%s vc=%1$I', vc, id), "
+            "jsonb_build_object('id', id, 'vc', vc, 'nil', NULL), "
+            "jsonb_build_array(id, vc, NULL), "
+            "num_nulls(i8, vc, c4, jb, NULL), num_nonnulls(i8, vc, c4, jb, NULL) "
+            "FROM reg_ext ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "EXT-3B_pg_typeof_remains_pg_fallback",
+            "SELECT id, pg_typeof(vc)::text, pg_typeof(dom)::text FROM reg_ext ORDER BY id;",
+            require_yaap=False,
+        )
+
+        # 3C: All 9 regr_* aggregates (empty, grouped, constant-y r2=1, correlated empty -> 0)
+        assert_diff_equal(
+            cluster,
+            "EXT-3C_regr_aggregates_empty",
+            "SELECT regr_count(y, x), regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x), "
+            "regr_avgx(y, x), regr_avgy(y, x), regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x) "
+            "FROM reg_ext WHERE false;",
+        )
+        assert_diff_equal(
+            cluster,
+            "EXT-3C_regr_aggregates_grouped_and_correlated",
+            "SELECT t1.id, "
+            "(SELECT regr_count(e.y, e.x) FROM reg_ext e WHERE e.id <= t1.id - 1), "
+            "(SELECT regr_slope(e.y, e.x) FROM reg_ext e WHERE e.id <= t1.id) "
+            "FROM reg_t1 t1 ORDER BY t1.id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "EXT-3C_regr_all_nine_metrics",
+            "SELECT regr_count(y, x), regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x), "
+            "regr_avgx(y, x), regr_avgy(y, x), regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x) "
+            "FROM reg_ext;",
+        )
+
+    print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 
 

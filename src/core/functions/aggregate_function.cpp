@@ -495,6 +495,15 @@ enum class FloatRegrKind : uint8_t {
 	COVAR_POP = 0,
 	COVAR_SAMP = 1,
 	CORR = 2,
+	REGR_COUNT = 3,
+	REGR_SXX = 4,
+	REGR_SYY = 5,
+	REGR_SXY = 6,
+	REGR_AVGX = 7,
+	REGR_AVGY = 8,
+	REGR_R2 = 9,
+	REGR_SLOPE = 10,
+	REGR_INTERCEPT = 11,
 };
 
 struct FloatRegrState {
@@ -611,11 +620,78 @@ FloatRegrFinalize(const uint8_t *state, void *out_value) noexcept
 		std::memcpy(out_value, &res, sizeof(res));
 		return true;
 	}
-	else
+	else if constexpr (Kind == FloatRegrKind::CORR)
 	{
 		if (s.n < 1.0 || s.sxx == 0.0 || s.syy == 0.0)
 			return false;
 		const double res = s.sxy / std::sqrt(s.sxx * s.syy);
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_COUNT)
+	{
+		const int64_t cnt = static_cast<int64_t>(s.n);
+		std::memcpy(out_value, &cnt, sizeof(cnt));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SXX)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.sxx, sizeof(s.sxx));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SYY)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.syy, sizeof(s.syy));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SXY)
+	{
+		if (s.n < 1.0)
+			return false;
+		std::memcpy(out_value, &s.sxy, sizeof(s.sxy));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_AVGX)
+	{
+		if (s.n < 1.0)
+			return false;
+		const double res = s.sx / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_AVGY)
+	{
+		if (s.n < 1.0)
+			return false;
+		const double res = s.sy / s.n;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_R2)
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = (s.syy == 0.0) ? 1.0 : ((s.sxy * s.sxy) / (s.sxx * s.syy));
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else if constexpr (Kind == FloatRegrKind::REGR_SLOPE)
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = s.sxy / s.sxx;
+		std::memcpy(out_value, &res, sizeof(res));
+		return true;
+	}
+	else
+	{
+		if (s.n < 1.0 || s.sxx == 0.0)
+			return false;
+		const double res = (s.sy - s.sx * s.sxy / s.sxx) / s.n;
 		std::memcpy(out_value, &res, sizeof(res));
 		return true;
 	}
@@ -631,10 +707,12 @@ MakeFloatRegrAggEntry(const char *canonical_name, const char *sql_name)
 	fn.name = sql_name;
 	fn.arg_type_id = LogicalTypeId::DOUBLE;
 	fn.arg2_type_id = LogicalTypeId::DOUBLE;
-	fn.return_type_id = LogicalTypeId::DOUBLE;
+	fn.return_type_id = (Kind == FloatRegrKind::REGR_COUNT)
+		? LogicalTypeId::BIGINT : LogicalTypeId::DOUBLE;
 	fn.input_phys = PhysicalType::FLOAT64;
 	fn.input2_phys = PhysicalType::FLOAT64;
-	fn.output_phys = PhysicalType::FLOAT64;
+	fn.output_phys = (Kind == FloatRegrKind::REGR_COUNT)
+		? PhysicalType::INT64 : PhysicalType::FLOAT64;
 	fn.num_args = 2;
 	fn.state_size = static_cast<uint16_t>(sizeof(FloatRegrState));
 	fn.state_align = static_cast<uint16_t>(alignof(FloatRegrState));
@@ -786,6 +864,15 @@ AggregateRegistry::RegisterBuiltins()
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_POP>("agg.covar_pop", "covar_pop"));
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::COVAR_SAMP>("agg.covar_samp", "covar_samp"));
 	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::CORR>("agg.corr", "corr"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_COUNT>("agg.regr_count", "regr_count"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SXX>("agg.regr_sxx", "regr_sxx"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SYY>("agg.regr_syy", "regr_syy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SXY>("agg.regr_sxy", "regr_sxy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_AVGX>("agg.regr_avgx", "regr_avgx"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_AVGY>("agg.regr_avgy", "regr_avgy"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_R2>("agg.regr_r2", "regr_r2"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_SLOPE>("agg.regr_slope", "regr_slope"));
+	RegisterFunction(MakeFloatRegrAggEntry<FloatRegrKind::REGR_INTERCEPT>("agg.regr_intercept", "regr_intercept"));
 
 	{
 		AggregateFunction fn{};
@@ -915,14 +1002,27 @@ AggregateRegistry::Resolve(const std::string &name,
 		else
 			target_canonical = "agg.var_pop";
 	}
-	else if (lower == "corr" || lower == "covar_pop" || lower == "covar_samp")
+	else if (lower == "corr" || lower == "covar_pop" || lower == "covar_samp" ||
+			 lower == "regr_count" || lower == "regr_sxx" || lower == "regr_syy" ||
+			 lower == "regr_sxy" || lower == "regr_avgx" || lower == "regr_avgy" ||
+			 lower == "regr_r2" || lower == "regr_slope" || lower == "regr_intercept")
 	{
 		if (arg_types.size() == 2 &&
 			arg_types[0].id == LogicalTypeId::DOUBLE &&
 			arg_types[1].id == LogicalTypeId::DOUBLE)
 		{
-			target_canonical = (lower == "corr") ? "agg.corr" :
-							   (lower == "covar_pop") ? "agg.covar_pop" : "agg.covar_samp";
+			if (lower == "corr") target_canonical = "agg.corr";
+			else if (lower == "covar_pop") target_canonical = "agg.covar_pop";
+			else if (lower == "covar_samp") target_canonical = "agg.covar_samp";
+			else if (lower == "regr_count") target_canonical = "agg.regr_count";
+			else if (lower == "regr_sxx") target_canonical = "agg.regr_sxx";
+			else if (lower == "regr_syy") target_canonical = "agg.regr_syy";
+			else if (lower == "regr_sxy") target_canonical = "agg.regr_sxy";
+			else if (lower == "regr_avgx") target_canonical = "agg.regr_avgx";
+			else if (lower == "regr_avgy") target_canonical = "agg.regr_avgy";
+			else if (lower == "regr_r2") target_canonical = "agg.regr_r2";
+			else if (lower == "regr_slope") target_canonical = "agg.regr_slope";
+			else target_canonical = "agg.regr_intercept";
 		}
 	}
 	else if (lower == "string_agg")

@@ -51,6 +51,7 @@ struct BoundAggregateFunction {
 	bool IsValid() const noexcept { return agg_hash != 0 && !canonical_name.empty(); }
 	bool IsCountStar() const noexcept { return canonical_name == "agg.count_star"; }
 	bool IsCount() const noexcept { return canonical_name == "agg.count"; }
+	bool IsRegrCount() const noexcept { return canonical_name == "agg.regr_count"; }
 	bool IsSum() const noexcept { return canonical_name == "agg.sum"; }
 	bool IsAvg() const noexcept { return canonical_name == "agg.avg"; }
 	bool IsMin() const noexcept { return canonical_name == "agg.min"; }
