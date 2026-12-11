@@ -66,6 +66,10 @@ public:
 	uint64_t build_input_rows = 0;
 	std::unique_ptr<buffer::YaapSpillStore> spill_store;
 	LocalRuntimeFilterState rf_states[MAX_HASH_JOIN_RUNTIME_FILTERS]{};
+	int64_t local_key_min = INT64_MAX;
+	int64_t local_key_max = INT64_MIN;
+	uint64_t local_non_null_key_rows = 0;
+	bool key_range_published = false;
 };
 
 class ExecHashJoin final : public ExecOperator {

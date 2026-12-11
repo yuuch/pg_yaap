@@ -139,6 +139,23 @@ PublishLocalRuntimeFilter(HashJoinGlobalSinkState &global, HashJoinLocalSinkStat
 }
 
 static void
+PublishLocalKeyRange(HashJoinGlobalSinkState &global, HashJoinLocalSinkState &local)
+{
+	if (global.payload == nullptr || global.payload->build_key_range_tracked == 0 || local.key_range_published)
+		return;
+	local.key_range_published = true;
+	if (local.local_non_null_key_rows == 0)
+		return;
+	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
+	if (local.local_key_min < global.payload->build_key_min)
+		global.payload->build_key_min = local.local_key_min;
+	if (local.local_key_max > global.payload->build_key_max)
+		global.payload->build_key_max = local.local_key_max;
+	global.payload->build_non_null_key_rows += local.local_non_null_key_rows;
+	LWLockRelease(&global.payload->mutex);
+}
+
+static void
 FinalizeRuntimeFilter(HashJoinRuntimeFilter *rf)
 {
 	if (rf == nullptr || pg_atomic_read_u32(&rf->ready) != 0)
@@ -1016,6 +1033,13 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	payload->combined_key_heap_used = 0;
 	payload->combined_row_heap_used = 0;
 	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+	payload->build_key_min = INT64_MAX;
+	payload->build_key_max = INT64_MIN;
+	payload->build_non_null_key_rows = 0;
+	payload->build_key_range_tracked =
+		(build_key_layout->column_count == 1 &&
+		 (build_key_layout->columns[0].kind == TdcColumnKind::INT32 ||
+		  build_key_layout->columns[0].kind == TdcColumnKind::INT64)) ? 1 : 0;
 	payload->direct_segmented_build = false;
 	payload->owner_tag = static_cast<uint64_t>(payload_dp);
 	payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
@@ -1461,6 +1485,50 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			lrfs.rows = lrows;
 		}
 	}
+	if (global.payload->build_key_range_tracked != 0 && local.build_key_layout != nullptr)
+	{
+		const auto &kcol = local.build_key_layout->columns[0];
+		const uint16_t slot = kcol.src_col_idx;
+		if (slot < kDataChunkMaxSlots)
+		{
+			const auto *vm = in.try_validity(slot);
+			const bool has_nulls = (vm != nullptr && !vm->all_valid);
+			int64_t lmin = local.local_key_min;
+			int64_t lmax = local.local_key_max;
+			uint64_t lrows = local.local_non_null_key_rows;
+			if (kcol.kind == TdcColumnKind::INT32)
+			{
+				const int32_t *vals = in.try_int32_col(slot);
+				for (uint16_t s = 0; s < logical_n; ++s)
+				{
+					const uint16_t r = in.physical_row(s);
+					if (has_nulls && vm->row_is_null(r))
+						continue;
+					const int64_t v = vals != nullptr ? vals[r] : in.get_int32(slot, r);
+					if (v < lmin) lmin = v;
+					if (v > lmax) lmax = v;
+					++lrows;
+				}
+			}
+			else if (kcol.kind == TdcColumnKind::INT64)
+			{
+				const int64_t *vals = in.try_int64_col(slot);
+				for (uint16_t s = 0; s < logical_n; ++s)
+				{
+					const uint16_t r = in.physical_row(s);
+					if (has_nulls && vm->row_is_null(r))
+						continue;
+					const int64_t v = vals != nullptr ? vals[r] : in.get_int64(slot, r);
+					if (v < lmin) lmin = v;
+					if (v > lmax) lmax = v;
+					++lrows;
+				}
+			}
+			local.local_key_min = lmin;
+			local.local_key_max = lmax;
+			local.local_non_null_key_rows = lrows;
+		}
+	}
 	if (global.payload->direct_segmented_build)
 	{
 		if (global.payload->build_partition_count > 1)
@@ -1845,7 +1913,10 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<HashJoinGlobalSinkState &>(input.global_state);
 	if (input.local_state != nullptr)
+	{
 		PublishLocalRuntimeFilter(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+	}
 	if (global.payload != nullptr && global.payload->direct_segmented_build &&
 		global.payload->build_partition_count > 1)
 	{
@@ -2123,7 +2194,10 @@ ExecHashJoin::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<HashJoinGlobalSinkState &>(input.global_state);
 	if (input.local_state != nullptr)
+	{
 		PublishLocalRuntimeFilter(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+	}
 	if (global.payload != nullptr && global.payload->direct_segmented_build)
 		return Combine(ctx, input);
 	/* Flat DSA rows are already registered, including any growth. Their

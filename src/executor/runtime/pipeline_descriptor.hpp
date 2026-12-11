@@ -646,6 +646,11 @@ struct HashJoinBatch {
 	uint8_t          _sub_pad[7];
 	dsa_pointer      sub_build_key_first_dp;
 	dsa_pointer      sub_build_row_first_dp;
+	int64_t          perfect_min_key;
+	uint32_t         perfect_range;
+	pg_atomic_uint32 perfect_has_duplicates;
+	uint8_t          perfect_hash_enabled;
+	uint8_t          _perfect_pad[7];
 };
 
 struct HashJoinPartition {
@@ -702,6 +707,11 @@ struct HashJoinSharedPayload {
 	bool             segmented_build;
 	bool             direct_segmented_build;
 	uint8_t          _segmented_pad[2];
+	int64_t          build_key_min;
+	int64_t          build_key_max;
+	uint64_t         build_non_null_key_rows;
+	uint8_t          build_key_range_tracked;
+	uint8_t          _key_range_pad[7];
 };
 
 struct CrossProductLocalBuildRegistryEntry {
