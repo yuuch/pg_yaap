@@ -389,6 +389,18 @@ struct SeqScanRuntimeFilterSpec {
 	uint8_t                  _pad0[3];
 };
 
+/* Dynamic Top-N cutoff filter pushed from same-pipeline ExecTopN into ExecSeqScan. */
+struct SeqScanTopNFilterSpec {
+	uint32_t                 topn_channel_id; /* SharedChannelId holding TopNSharedPayload */
+	uint16_t                 attno;           /* 1-based PG attribute number */
+	yaap::core::PhysicalType storage_phys;    /* canonical PhysicalType storage bank */
+	uint8_t                  asc;             /* 1 = ASC, 0 = DESC */
+	uint8_t                  nulls_first;     /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t                  has_null;        /* 1 iff TopN PrefixSortPlan encodes a 1B null tag */
+	uint8_t                  enabled;         /* 1 iff TopN dynamic filter is attached */
+	uint8_t                  _pad0;
+};
+
 struct HashJoinOpBody {
 	yaap::core::RelOffset                          left_key_layout;
 	yaap::core::RelOffset                          right_key_layout;
@@ -732,6 +744,7 @@ struct SeqScanOpBody {
 	uint32_t                                   sample_seed;
 	uint64_t                                   sample_cutoff;
 	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
+	SeqScanTopNFilterSpec                      topn_filter;
 };
 
 enum class IndexKeyBoundKindDesc : uint8_t {

@@ -101,6 +101,21 @@ ReconstructOp(const OpDescriptor &op,
 				if (DsaPointerIsValid(rf_desc.filter_dp))
 					scan->AttachRuntimeFilter(rf_desc);
 			}
+			if (op.body.seq_scan.topn_filter.enabled != 0 &&
+			    channels != nullptr &&
+			    op.body.seq_scan.topn_filter.topn_channel_id < num_channels)
+			{
+				const SeqScanTopNFilterSpec &tf_spec = op.body.seq_scan.topn_filter;
+				ExecSeqScan::TopNFilterBinding tf_bind{};
+				tf_bind.channel = &channels[tf_spec.topn_channel_id];
+				tf_bind.attno = tf_spec.attno;
+				tf_bind.storage_phys = tf_spec.storage_phys;
+				tf_bind.asc = (tf_spec.asc != 0);
+				tf_bind.nulls_first = (tf_spec.nulls_first != 0);
+				tf_bind.has_null = (tf_spec.has_null != 0);
+				tf_bind.enabled = true;
+				scan->AttachTopNFilter(tf_bind);
+			}
 			scan->SetTableSample(
 				static_cast<TableSampleModeDesc>(op.body.seq_scan.sample_mode),
 				op.body.seq_scan.sample_cutoff,

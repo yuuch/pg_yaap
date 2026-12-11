@@ -82,6 +82,18 @@ public:
 	uint64_t         rf_word_masks[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint16_t         rf_cand_pos[PIPELINE_DEFAULT_CHUNK_SIZE];
 
+	struct ActiveTopNFilter {
+		const pg_atomic_uint64  *global_worst_w0 = nullptr;
+		uint16_t                 attno = 0;
+		int32_t                  attcacheoff = -1;
+		yaap::core::PhysicalType storage_phys = yaap::core::PhysicalType::INT32;
+		bool                     asc = true;
+		bool                     nulls_first = false;
+		bool                     has_null = true;
+		bool                     active = false;
+	};
+	ActiveTopNFilter active_topn_filter{};
+
 	/* M-Q1-PERF B.1: split deform into qual-side (1-row scratch chunk, written
 	 * at row 0 every tuple, evaluated inline) + projection-side (written at
 	 * out.count and only advanced on qual survival). Kills nocachegetattr
@@ -196,6 +208,18 @@ public:
 		runtime_filters_[n_runtime_filters_++] = rf;
 		return true;
 	}
+	struct TopNFilterBinding {
+		const SharedChannelState *channel = nullptr;
+		uint16_t                  attno = 0;
+		yaap::core::PhysicalType  storage_phys = yaap::core::PhysicalType::INT32;
+		bool                      asc = true;
+		bool                      nulls_first = false;
+		bool                      has_null = true;
+		bool                      enabled = false;
+	};
+	void AttachTopNFilter(const TopNFilterBinding &tf) {
+		topn_filter_ = tf;
+	}
 	void SetTableSample(TableSampleModeDesc mode, uint64_t cutoff, bool has_seed, uint32_t seed) {
 		sample_mode_ = mode;
 		sample_cutoff_ = cutoff;
@@ -222,6 +246,7 @@ private:
 	uint32_t                    n_partitions_ = 0;
 	SeqScanRuntimeFilterDesc    runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t                     n_runtime_filters_ = 0;
+	TopNFilterBinding           topn_filter_{};
 	TableSampleModeDesc         sample_mode_ = TableSampleModeDesc::NONE;
 	bool                        sample_has_seed_ = false;
 	uint32_t                    sample_seed_ = 0;

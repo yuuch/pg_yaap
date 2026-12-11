@@ -29,6 +29,8 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "operators/scan/exec_seq_scan_page_prepare.hpp"
+#include "operators/sort_window/exec_top_n.hpp"
+#include "row_store/prefix_sort.hpp"
 #include "operators/scan/exec_seq_scan_read_stream.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
 
@@ -1052,6 +1054,227 @@ FilterPageHeadersByRuntimeFilters(HeapTupleHeader *hdrs,
 	return n;
 }
 
+static inline uint64_t
+EncodeTopNPrefixRaw(const SeqScanLocalState::ActiveTopNFilter &tf,
+                    bool is_null,
+                    uint64_t raw_bits) noexcept
+{
+	alignas(8) uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	uint8_t *dst = buf;
+	if (tf.has_null)
+	{
+		*dst++ = is_null
+			? (tf.nulls_first ? 0x00u : 0x01u)
+			: (tf.nulls_first ? 0x01u : 0x00u);
+	}
+	if (is_null)
+		return prefix_detail::LoadBE64(buf);
+
+	uint8_t tmp[8];
+	uint8_t need = 0;
+	using yaap::core::PhysicalType;
+	switch (tf.storage_phys)
+	{
+		case PhysicalType::INT8:
+			tmp[0] = static_cast<uint8_t>(raw_bits);
+			need = 1;
+			break;
+		case PhysicalType::INT16:
+			prefix_detail::StoreBE16(tmp, static_cast<uint16_t>(raw_bits) ^ 0x8000U);
+			need = 2;
+			break;
+		case PhysicalType::INT32:
+			prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits) ^ 0x80000000U);
+			need = 4;
+			break;
+		case PhysicalType::UINT32:
+			prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits));
+			need = 4;
+			break;
+		case PhysicalType::INT64:
+			prefix_detail::StoreBE64(tmp, raw_bits ^ (UINT64_C(1) << 63));
+			need = 8;
+			break;
+		case PhysicalType::FLOAT32:
+		{
+			const uint32_t u32 = static_cast<uint32_t>(raw_bits);
+			float fv = 0.0f;
+			std::memcpy(&fv, &u32, sizeof(fv));
+			prefix_detail::StoreBE32(tmp, prefix_detail::EncodeFloat32Key(fv));
+			need = 4;
+			break;
+		}
+		case PhysicalType::FLOAT64:
+		{
+			double dv = 0.0;
+			std::memcpy(&dv, &raw_bits, sizeof(dv));
+			prefix_detail::StoreBE64(tmp, prefix_detail::EncodeFloat64Key(dv));
+			need = 8;
+			break;
+		}
+		default:
+			return 0;
+	}
+	const uint8_t avail = static_cast<uint8_t>(
+		std::min<uint8_t>(need, static_cast<uint8_t>(8 - (dst - buf))));
+	std::memcpy(dst, tmp, avail);
+	if (!tf.asc)
+		prefix_detail::InvertBytes(dst, avail);
+	return prefix_detail::LoadBE64(buf);
+}
+
+__attribute__((noinline)) static uint64_t
+ExtractTopNPrefixSlow(HeapTupleHeader hdr,
+                      OffsetNumber offnum,
+                      Page page,
+                      BlockNumber blkno,
+                      Oid table_oid,
+                      TupleDesc scan_tupdesc,
+                      const SeqScanLocalState::ActiveTopNFilter &tf)
+{
+	ItemId lpp = PageGetItemId(page, offnum);
+	HeapTupleData tuple;
+	tuple.t_data = hdr;
+	tuple.t_len = ItemIdGetLength(lpp);
+	tuple.t_tableOid = table_oid;
+	ItemPointerSet(&(tuple.t_self), blkno, offnum);
+	bool isnull = false;
+	Datum d = heap_getattr(&tuple, tf.attno, scan_tupdesc, &isnull);
+	if (isnull)
+		return EncodeTopNPrefixRaw(tf, true, 0);
+
+	uint64_t raw = 0;
+	using yaap::core::PhysicalType;
+	switch (tf.storage_phys)
+	{
+		case PhysicalType::INT8:    raw = static_cast<uint64_t>(DatumGetUInt8(d)); break;
+		case PhysicalType::INT16:   raw = static_cast<uint64_t>(static_cast<uint16_t>(DatumGetInt16(d))); break;
+		case PhysicalType::INT32:   raw = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetInt32(d))); break;
+		case PhysicalType::UINT32:  raw = static_cast<uint64_t>(static_cast<uint32_t>(DatumGetObjectId(d))); break;
+		case PhysicalType::INT64:   raw = static_cast<uint64_t>(DatumGetInt64(d)); break;
+		case PhysicalType::FLOAT32:
+		{
+			float fv = DatumGetFloat4(d);
+			uint32_t u32 = 0;
+			std::memcpy(&u32, &fv, sizeof(u32));
+			raw = static_cast<uint64_t>(u32);
+			break;
+		}
+		case PhysicalType::FLOAT64:
+		{
+			double dv = DatumGetFloat8(d);
+			std::memcpy(&raw, &dv, sizeof(raw));
+			break;
+		}
+		default:
+			return 0;
+	}
+	return EncodeTopNPrefixRaw(tf, false, raw);
+}
+
+template <typename RawT>
+__attribute__((always_inline)) static inline uint64_t
+ExtractTopNPrefixFast(HeapTupleHeader hdr,
+                      OffsetNumber offnum,
+                      Page page,
+                      BlockNumber blkno,
+                      Oid table_oid,
+                      TupleDesc scan_tupdesc,
+                      const SeqScanLocalState::ActiveTopNFilter &tf)
+{
+	const bool has_nulls = (hdr->t_infomask & HEAP_HASNULL) != 0;
+	const uint32_t tup_natts = HeapTupleHeaderGetNatts(hdr);
+	if (likely(!has_nulls && tf.attcacheoff >= 0 && tf.attno <= tup_natts))
+	{
+		const char *tup_base = reinterpret_cast<const char *>(hdr) + hdr->t_hoff;
+		RawT v{};
+		std::memcpy(&v, tup_base + tf.attcacheoff, sizeof(RawT));
+		uint64_t raw = 0;
+		if constexpr (sizeof(RawT) == 1)
+			raw = static_cast<uint64_t>(static_cast<uint8_t>(v));
+		else if constexpr (sizeof(RawT) == 2)
+			raw = static_cast<uint64_t>(static_cast<uint16_t>(v));
+		else if constexpr (sizeof(RawT) == 4)
+		{
+			uint32_t u32 = 0;
+			std::memcpy(&u32, &v, sizeof(u32));
+			raw = static_cast<uint64_t>(u32);
+		}
+		else
+		{
+			std::memcpy(&raw, &v, sizeof(raw));
+		}
+		return EncodeTopNPrefixRaw(tf, false, raw);
+	}
+	return ExtractTopNPrefixSlow(hdr, offnum, page, blkno, table_oid, scan_tupdesc, tf);
+}
+
+static uint16_t
+FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
+                              uint16_t n,
+                              Page page,
+                              OffsetNumber *offnums,
+                              BlockNumber blkno,
+                              Oid table_oid,
+                              SeqScanLocalState &local,
+                              const ExecSeqScan::TopNFilterBinding &binding,
+                              dsa_area *dsa)
+{
+	auto &tf = local.active_topn_filter;
+	if (n == 0 || !tf.active)
+		return n;
+
+	if (unlikely(tf.global_worst_w0 == nullptr))
+	{
+		if (binding.channel == nullptr || dsa == nullptr)
+			return n;
+		const dsa_pointer dp = static_cast<dsa_pointer>(
+			pg_atomic_read_membarrier_u64(
+				const_cast<pg_atomic_uint64 *>(&binding.channel->payload_dp)));
+		if (!DsaPointerIsValid(dp))
+			return n;
+		const auto *sp = static_cast<const TopNSharedPayload *>(dsa_get_address(dsa, dp));
+		if (sp == nullptr)
+			return n;
+		tf.global_worst_w0 = &sp->global_worst_w0;
+	}
+
+	const uint64_t bound_w0 = pg_atomic_read_u64(
+		const_cast<pg_atomic_uint64 *>(tf.global_worst_w0));
+	if (bound_w0 == UINT64_MAX)
+		return n;
+
+	auto run_typed = [&](auto tag) -> uint16_t {
+		using RawT = decltype(tag);
+		uint16_t out = 0;
+		for (uint16_t i = 0; i < n; ++i)
+		{
+			const uint64_t w0 = ExtractTopNPrefixFast<RawT>(
+				hdrs[i], offnums[i], page, blkno, table_oid, local.scan_tupdesc, tf);
+			if (w0 <= bound_w0)
+			{
+				hdrs[out] = hdrs[i];
+				offnums[out] = offnums[i];
+				++out;
+			}
+		}
+		return out;
+	};
+
+	using yaap::core::PhysicalType;
+	switch (tf.storage_phys)
+	{
+		case PhysicalType::INT8:    return run_typed(uint8_t{});
+		case PhysicalType::INT16:   return run_typed(uint16_t{});
+		case PhysicalType::INT32:   return run_typed(uint32_t{});
+		case PhysicalType::UINT32:  return run_typed(uint32_t{});
+		case PhysicalType::INT64:   return run_typed(uint64_t{});
+		case PhysicalType::FLOAT32: return run_typed(float{});
+		case PhysicalType::FLOAT64: return run_typed(double{});
+		default: return n;
+	}
+}
+
 } // namespace
 
 void
@@ -1102,6 +1325,7 @@ SeqScanLocalState::ResetPartitionState()
 	all_runtime_filters_disabled = false;
 	runtime_filter_empty_shortcircuit = false;
 	runtime_filter_reprobe_rows = 0;
+	active_topn_filter = ActiveTopNFilter{};
 	attno_map = nullptr;
 	attno_map_len = 0;
 
@@ -1440,6 +1664,63 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					: nullptr;
 				af.word_mask = rf->word_mask;
 			}
+			local.active_topn_filter = SeqScanLocalState::ActiveTopNFilter{};
+			if (!local.runtime_filter_empty_shortcircuit && topn_filter_.enabled)
+			{
+				const int16_t leaf_attno = ResolveLeafAttno(
+					static_cast<int16_t>(topn_filter_.attno), local.attno_map, local.attno_map_len);
+				if (leaf_attno >= 1 && leaf_attno <= local.scan_tupdesc->natts)
+				{
+					Form_pg_attribute attr = TupleDescAttr(local.scan_tupdesc, leaf_attno - 1);
+					const auto tf_bank = yaap::core::CanonicalBankType(topn_filter_.storage_phys);
+					int16 expected_len = 0;
+					switch (tf_bank)
+					{
+						case yaap::core::PhysicalType::INT64:
+						case yaap::core::PhysicalType::FLOAT64: expected_len = 8; break;
+						case yaap::core::PhysicalType::INT32:
+						case yaap::core::PhysicalType::UINT32:
+						case yaap::core::PhysicalType::FLOAT32: expected_len = 4; break;
+						case yaap::core::PhysicalType::INT16:   expected_len = 2; break;
+						case yaap::core::PhysicalType::INT8:    expected_len = 1; break;
+						default: expected_len = 0; break;
+					}
+					CompactAttribute *cattr = TupleDescCompactAttr(local.scan_tupdesc, leaf_attno - 1);
+					if (!attr->attisdropped && expected_len > 0 && cattr->attbyval && cattr->attlen == expected_len)
+					{
+						int32_t computed_off = -1;
+						if (cattr->attcacheoff >= 0)
+						{
+							computed_off = cattr->attcacheoff;
+						}
+						else
+						{
+							int32_t off = 0;
+							bool ok = true;
+							for (int a = 0; a < leaf_attno - 1; ++a)
+							{
+								CompactAttribute *prev = TupleDescCompactAttr(local.scan_tupdesc, a);
+								if (prev->attlen <= 0)
+								{
+									ok = false;
+									break;
+								}
+								off = att_nominal_alignby(off, prev->attalignby) + prev->attlen;
+							}
+							if (ok)
+								computed_off = static_cast<int32_t>(att_nominal_alignby(off, cattr->attalignby));
+						}
+						auto &atf = local.active_topn_filter;
+						atf.attno = static_cast<uint16_t>(leaf_attno);
+						atf.attcacheoff = computed_off;
+						atf.storage_phys = tf_bank;
+						atf.asc = topn_filter_.asc;
+						atf.nulls_first = topn_filter_.nulls_first;
+						atf.has_null = topn_filter_.has_null;
+						atf.active = true;
+					}
+				}
+			}
 			local.runtime_filters_ready = true;
 		}
 		if (local.runtime_filter_empty_shortcircuit)
@@ -1532,7 +1813,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 		uint32_t tuple_checks = 0;
 		bool partition_eof = false;
 		const bool zero_col_output = (out_schema->n_columns == 0 || local.proj_deformer == nullptr);
-		if (zero_col_output && !has_filter && local.n_active_runtime_filters == 0)
+		if (zero_col_output && !has_filter && local.n_active_runtime_filters == 0 && !local.active_topn_filter.active)
 		{
 			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 			{
@@ -1618,6 +1899,9 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (batch_n > 0 && local.n_active_runtime_filters > 0)
 						batch_n = FilterPageHeadersByRuntimeFilters(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
+					if (batch_n > 0 && local.active_topn_filter.active)
+						batch_n = FilterPageHeadersByTopNFilter(
+							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (batch_n > 0)
 					{
 						const uint16_t base_row = out.count;
@@ -1707,6 +1991,9 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (batch_n > 0 && local.n_active_runtime_filters > 0)
 						batch_n = FilterPageHeadersByRuntimeFilters(
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local);
+					if (batch_n > 0 && local.active_topn_filter.active)
+						batch_n = FilterPageHeadersByTopNFilter(
+							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (batch_n > 0)
 					{
 						if (zero_col_output)
@@ -1756,6 +2043,9 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (cand_n > 0 && local.n_active_runtime_filters > 0)
 						cand_n = FilterPageHeadersByRuntimeFilters(
 							cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local);
+					if (cand_n > 0 && local.active_topn_filter.active)
+						cand_n = FilterPageHeadersByTopNFilter(
+							cand_hdrs, cand_n, page, cand_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (cand_n == 0)
 						continue;
 

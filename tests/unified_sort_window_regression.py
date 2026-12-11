@@ -529,6 +529,137 @@ ANALYZE {t_dim};
             gucs='SET pg_yaap.max_threads = 4;',
         )
 
+        # 12. Milestone 2: Top-N Dynamic Filter pushdown into ExecSeqScan
+        t_i64 = f'{SCHEMA}.topn_i64_lowbyte'
+        t_part = f'{SCHEMA}.topn_part'
+        run_psql(f"""
+        CREATE TABLE {t_i64} (
+            id   int NOT NULL,
+            k64  bigint NOT NULL,
+            pad  text NOT NULL
+        );
+        INSERT INTO {t_i64}
+        SELECT
+            g,
+            ((1000000::bigint + ((g * 7919) % 500)) << 8) + ((g * 131) % 256),
+            'row_' || g::text
+        FROM generate_series(1, 40000) AS g;
+        ANALYZE {t_i64};
+
+        CREATE TABLE {t_part} (
+            p_key int NOT NULL,
+            score int,
+            val   bigint NOT NULL,
+            note  text
+        ) PARTITION BY RANGE (p_key);
+
+        CREATE TABLE {t_part}_p1 (
+            note  text,
+            val   bigint NOT NULL,
+            score int,
+            p_key int NOT NULL
+        );
+        ALTER TABLE {t_part} ATTACH PARTITION {t_part}_p1 FOR VALUES FROM (0) TO (25000);
+
+        CREATE TABLE {t_part}_p2 (
+            score int,
+            p_key int NOT NULL,
+            note  text,
+            val   bigint NOT NULL
+        );
+        ALTER TABLE {t_part} ATTACH PARTITION {t_part}_p2 FOR VALUES FROM (25000) TO (50001);
+
+        INSERT INTO {t_part}
+        SELECT
+            g,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 9973) % 100000) - 50000 END,
+            (g::bigint * 17) % 1000000,
+            CASE WHEN g % 7 = 0 THEN NULL ELSE 'n_' || (g % 100)::text END
+        FROM generate_series(1, 50000) AS g;
+        ANALYZE {t_part};
+        """)
+
+        assert_parity(
+            'topn_dyn_filter_int32_asc_desc_nulls_offset',
+            f"""
+            SELECT id, grp, s_short
+            FROM {t_big}
+            ORDER BY grp DESC NULLS LAST, id ASC
+            OFFSET 15 LIMIT 25
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_int64_low_byte_tie_preservation',
+            f"""
+            SELECT id, k64, pad
+            FROM {t_i64}
+            ORDER BY k64 ASC, id DESC
+            LIMIT 30
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_int64_desc_with_ties',
+            f"""
+            SELECT id, k64
+            FROM (
+                SELECT id, k64
+                FROM {t_i64}
+                ORDER BY k64 DESC
+                FETCH FIRST 25 ROWS WITH TIES
+            ) t
+            ORDER BY k64 DESC, id ASC
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_float64_special_values_nulls_first_and_ties',
+            f"""
+            SELECT id, k_flt
+            FROM {t_big}
+            ORDER BY k_flt DESC NULLS FIRST, id ASC
+            LIMIT 45
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_float64_asc_nulls_last_with_ties',
+            f"""
+            SELECT k_flt, COUNT(*) OVER () AS total_out
+            FROM (
+                SELECT k_flt
+                FROM {t_big}
+                ORDER BY k_flt ASC NULLS LAST
+                FETCH FIRST 40 ROWS WITH TIES
+            ) t
+            ORDER BY k_flt ASC NULLS LAST
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_dyn_filter_partitioned_reordered_cols_with_filter_proj',
+            f"""
+            SELECT p_key, score, val + 1 AS val_plus_1, note
+            FROM {t_part}
+            WHERE p_key % 3 <> 0
+            ORDER BY score ASC NULLS LAST, p_key DESC
+            OFFSET 10 LIMIT 40
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='TOP_N',
+        )
+
         print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
     finally:
         run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')
