@@ -310,7 +310,7 @@ Scatter(const TupleDataLayout *layout,
 			else
 			{
 				UpdateGenericCallbackFromChunkSlot(
-					fn, row_ptr + agg.offset, chunk, agg_chunk_base + a, row_idx, agg.input_phys);
+					fn, row_ptr + agg.offset, chunk, agg_chunk_base + a, row_idx, agg.output_phys);
 			}
 		}
 		else

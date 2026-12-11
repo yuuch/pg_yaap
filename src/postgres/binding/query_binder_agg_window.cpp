@@ -1628,18 +1628,7 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			wnode.end_offset = end_offset;
 			wnode.start_range_offset = start_range_offset;
 			wnode.end_range_offset = end_range_offset;
-			ListCell *alc;
-			foreach(alc, window_func->args)
-			{
-				auto arg_expr = BindExpression(static_cast<::Node *>(lfirst(alc)));
-				if (!arg_expr)
-					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
-				PromoteScalarSubqueryExpression(arg_expr, input, *this);
-				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
-				wnode.args.push_back(std::move(arg_expr));
-			}
-			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
-			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
+			std::unique_ptr<yaap::Expression> win_arg_guard;
 			if (window_func->aggfilter != nullptr)
 			{
 				if (kind != yaap::WindowFunctionKind::SUM &&
@@ -1659,8 +1648,27 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 				wnode.raw_filter_key = ExpressionSemanticKey(filter_expr.get());
 				PromoteScalarSubqueryExpression(filter_expr, input, *this);
 				filter_expr = RewriteToProducedBinding(input.get(), std::move(filter_expr));
+				auto guard_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Boolean());
+				guard_case->case_checks.push_back(
+					yaap::CaseCheck{filter_expr->Copy(), MakeTypedBoolConst(true)});
+				guard_case->else_expr = MakeTypedBoolConst(false);
+				win_arg_guard = std::move(guard_case);
 				wnode.filter_expr = std::move(filter_expr);
 			}
+			ListCell *alc;
+			foreach(alc, window_func->args)
+			{
+				auto arg_expr = BindExpression(static_cast<::Node *>(lfirst(alc)));
+				if (!arg_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind WindowFunc argument");
+				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+				wnode.raw_arg_keys.push_back(ExpressionSemanticKey(arg_expr.get()));
+				PromoteScalarSubqueryExpressionWithGuard(arg_expr, input, *this, win_arg_guard.get());
+				arg_expr = RewriteToProducedBinding(input.get(), std::move(arg_expr));
+				wnode.args.push_back(std::move(arg_expr));
+			}
+			CoerceLagLeadArgs(kind, wnode.args, type_registry_);
+			wnode.return_type = ComputeWindowReturnType(kind, base_ret_lt, wnode.args);
 
 			bool duplicate = false;
 			for (const auto &existing : window->window_exprs)

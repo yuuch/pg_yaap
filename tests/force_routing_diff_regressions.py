@@ -326,7 +326,6 @@ def main() -> int:
             "SELECT t1.id FROM reg_t1 t1 "
             "WHERE (t1.id, t1.grp) <= (SELECT r.fk, r.id FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1) "
             "ORDER BY t1.id;",
-            require_yaap=False,
         )
         assert_diff_equal(
             cluster,
@@ -407,6 +406,96 @@ def main() -> int:
             "SELECT regr_count(y, x), regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x), "
             "regr_avgx(y, x), regr_avgy(y, x), regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x) "
             "FROM reg_ext;",
+        )
+
+        # Second-pass review regressions:
+        # REVIEW-1: PgFuncBindingPayload zero-padding determinism across GROUP BY / HAVING / ORDER BY
+        assert_diff_equal(
+            cluster,
+            "REVIEW-1_host_payload_padding_group_by_cse",
+            "SELECT concat(vc, '_', grp::text), COUNT(*) FROM reg_t1 "
+            "GROUP BY concat(vc, '_', grp::text) "
+            "HAVING concat(vc, '_', grp::text) <> '' "
+            "ORDER BY concat(vc, '_', grp::text);",
+        )
+
+        # REVIEW-2: Branch guards on <=1-row subqueries (LIMIT 1, DummyScan, ungrouped agg),
+        # ARRAY_SUBLINK, EXISTS dead-branch WHERE, and WindowFunc FILTER
+        assert_diff_equal(
+            cluster,
+            "REVIEW-2_masked_limit1_and_dummy_and_array_sublink",
+            "SELECT t1.id, "
+            "  CASE WHEN t1.id > 1 THEN (SELECT 100 / (t1.id - 1) FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1) ELSE -1 END AS lim_q, "
+            "  CASE WHEN t1.id = 99 THEN (SELECT t1.vc::int) ELSE 7 END AS dummy_q, "
+            "  CASE WHEN t1.id > 1 THEN ARRAY(SELECT 100 / (t1.id - 1) FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id) ELSE ARRAY[]::int[] END AS arr_q, "
+            "  CASE WHEN t1.id > 1 THEN EXISTS (SELECT 1 FROM reg_t2 r WHERE r.fk = t1.id AND 100 / (t1.id - 1) > 0) ELSE false END AS ex_q "
+            "FROM reg_t1 t1 ORDER BY t1.id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-2_window_filter_masked_subquery",
+            "SELECT t1.id, "
+            "  SUM((SELECT r.id / (t1.id - 1) FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1)) "
+            "    FILTER (WHERE t1.id > 1) OVER (ORDER BY t1.id), "
+            "  SUM((SELECT r.id FROM reg_t2 r WHERE r.fk = t1.id)) "
+            "    FILTER (WHERE t1.id > 1) OVER (ORDER BY t1.id) "
+            "FROM reg_t1 t1 ORDER BY t1.id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-5_distinct_sublinks_in_agg_and_proj_no_collision",
+            "SELECT t1.grp, "
+            "  SUM((SELECT r.id FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1)), "
+            "  SUM((SELECT r.fk * 10 FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1)) "
+            "FROM reg_t1 t1 GROUP BY t1.grp ORDER BY t1.grp;",
+        )
+
+        # REVIEW-3: HAVING-to-WHERE transfer & one-time column-free subquery filters + EXISTS tlist simplify
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_having_uncorr_subquery_21000",
+            "SELECT grp, COUNT(*) FROM reg_t1 GROUP BY grp "
+            "HAVING COUNT(*) > 100 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_having_group_var_and_uncorr_subquery_21000",
+            "SELECT grp, COUNT(*) FROM reg_t1 GROUP BY grp "
+            "HAVING COUNT(*) > 100 AND grp < (SELECT r.id FROM reg_t2 r WHERE r.fk = 1);",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_having_corr_subquery_short_circuit",
+            "SELECT grp, COUNT(*) FROM reg_t1 t GROUP BY grp "
+            "HAVING COUNT(*) > 100 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = t.grp / 10) > 0;",
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_where_onetime_subquery_21000",
+            "SELECT id FROM reg_t1 WHERE id > 999 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
+            require_yaap=False,
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_where_const_false_and_onetime_subquery",
+            "SELECT id FROM reg_t1 WHERE 1 = 0 AND (SELECT r.id FROM reg_t2 r WHERE r.fk = 1) > 0;",
+        )
+        assert_diff_equal(
+            cluster,
+            "REVIEW-3_exists_targetlist_simplified",
+            "SELECT id FROM reg_t1 t WHERE EXISTS (SELECT 1 / 0 FROM reg_t2 r WHERE r.fk = t.id LIMIT 1) ORDER BY id;",
+        )
+
+        # REVIEW-4: Multi-column ROWCOMPARE_SUBLINK PARAM_SUBLINK 1-based column mapping
+        assert_diff_equal(
+            cluster,
+            "REVIEW-4_multicol_rowcompare_expr_and_where",
+            "SELECT t1.id, "
+            "  (t1.id = 1) OR ((t1.id, 100 / (t1.id - 1), 'z'::text) <= "
+            "    (SELECT r.fk, r.id / (t1.id - 1), 'z'::text FROM reg_t2 r WHERE r.fk = t1.id ORDER BY r.id LIMIT 1)) "
+            "FROM reg_t1 t1 ORDER BY t1.id;",
         )
 
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")

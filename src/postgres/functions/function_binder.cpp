@@ -474,6 +474,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	}
 
 	PgFuncBindingPayload payload{};
+	std::memset(&payload, 0, sizeof(payload));
 	payload.func_oid = func_oid;
 	payload.input_collid = input_collid;
 	payload.return_codec = ret_bind.codec;

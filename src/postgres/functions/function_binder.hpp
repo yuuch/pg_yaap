@@ -23,11 +23,15 @@ struct PgFuncBindingPayload {
 	uint8_t provolatile = 0;
 	uint8_t n_args = 0;
 	uint8_t fn_variadic = 0;
+	uint8_t _pad[3]{};
 	PgColumnCodecSpec arg_codecs[yaap::core::kSigMaxInlineArgs]{};
 	uint8_t arg_phys[yaap::core::kSigMaxInlineArgs]{};
 };
 
 static_assert(std::is_trivially_copyable_v<PgFuncBindingPayload>);
+static_assert(sizeof(PgColumnCodecSpec) == 16);
+static_assert(sizeof(PgFuncBindingPayload) ==
+			  32 + yaap::core::kSigMaxInlineArgs * sizeof(PgColumnCodecSpec) + yaap::core::kSigMaxInlineArgs);
 
 static constexpr uint64_t kPgHostArrayConstructMagic = UINT64_C(0x5941524350473134);
 static constexpr uint64_t kPgHostScalarArrayOpMagic = UINT64_C(0x5953414F50473134);
