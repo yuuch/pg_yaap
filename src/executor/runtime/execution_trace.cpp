@@ -293,6 +293,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::EXPAND_ROWS:            return "EXPAND_ROWS";
 		case OpKind::PROJECTION:             return "PROJECTION";
 		case OpKind::WINDOW:                 return "WINDOW";
+		case OpKind::STREAMING_WINDOW:       return "STREAMING_WINDOW";
 	}
 	return "OP";
 }

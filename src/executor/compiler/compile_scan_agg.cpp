@@ -2076,17 +2076,94 @@ CompileWindowNode(const PhysicalWindow &window,
 	if (input_layout_off.empty() || wf_descs_slice.empty())
 		return false;
 
-	pipeline::OpDescriptor win_desc{};
-	win_desc.kind = pipeline::OpKind::WINDOW;
-	win_desc.body.window.layout = input_layout_off;
-	win_desc.body.window.partition_keys = part_keys_slice;
-	win_desc.body.window.order_keys = order_keys_slice;
-	win_desc.body.window.window_funcs = wf_descs_slice;
-	win_desc.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
-	win_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
-	win_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
-	win_desc.body.window.rank_limit = window.rank_limit;
-	out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
+	auto is_streaming_window_eligible = [&]() -> bool {
+		if (!part_key_indices.empty() || order_key_descs.empty() || window.rank_limit > 0)
+			return false;
+		for (const auto &wf : wf_descs)
+		{
+			if (wf.frame_exclude != pg_yaap::pipeline::WindowFrameExcludeDesc::NO_OTHERS)
+				return false;
+			switch (wf.kind)
+			{
+				case pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER:
+				case pg_yaap::pipeline::WindowFuncKind::RANK:
+				case pg_yaap::pipeline::WindowFuncKind::DENSE_RANK:
+					break;
+				case pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE:
+					if (wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
+						return false;
+					if (wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW &&
+					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::OFFSET_FOLLOWING &&
+					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_FOLLOWING)
+						return false;
+					break;
+				case pg_yaap::pipeline::WindowFuncKind::LAG:
+					if (wf.lag_offset < 0 || wf.lag_offset > 1024)
+						return false;
+					break;
+				case pg_yaap::pipeline::WindowFuncKind::SUM:
+				case pg_yaap::pipeline::WindowFuncKind::COUNT:
+				case pg_yaap::pipeline::WindowFuncKind::AVG:
+				case pg_yaap::pipeline::WindowFuncKind::MIN:
+				case pg_yaap::pipeline::WindowFuncKind::MAX:
+					if (wf.frame_mode != pg_yaap::pipeline::WindowFrameModeDesc::ROWS ||
+					    wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING ||
+					    wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW)
+						return false;
+					break;
+				default:
+					return false;
+			}
+		}
+		return true;
+	};
+
+	if (is_streaming_window_eligible())
+	{
+		pipeline::OpDescriptor order_desc{};
+		order_desc.kind = pipeline::OpKind::ORDER;
+		order_desc.body.order.sort_keys = order_keys_slice;
+		order_desc.body.order.key_layout = input_layout_off;
+		order_desc.body.order.payload_layout = input_layout_off;
+		order_desc.body.order.n_sort_keys = static_cast<uint16_t>(order_key_descs.size());
+		order_desc.body.order.has_limit = false;
+		order_desc.body.order.limit_count = 0;
+		order_desc.body.order.limit_offset = 0;
+		order_desc.body.order.limit_with_ties = false;
+		order_desc.body.order.limit_param_slot = UINT16_MAX;
+		order_desc.body.order.offset_param_slot = UINT16_MAX;
+		order_desc.body.order.max_rows = std::max<uint32_t>(
+			256u, static_cast<uint32_t>(std::min<size_t>(
+				window.estimated_cardinality, std::numeric_limits<uint32_t>::max())));
+		const uint32_t ordered_pid = lctx.builder->EmitPipelineBreaker(child.pipeline_id, order_desc);
+
+		pipeline::OpDescriptor swin_desc{};
+		swin_desc.kind = pipeline::OpKind::STREAMING_WINDOW;
+		swin_desc.body.window.layout = input_layout_off;
+		swin_desc.body.window.partition_keys = part_keys_slice;
+		swin_desc.body.window.order_keys = order_keys_slice;
+		swin_desc.body.window.window_funcs = wf_descs_slice;
+		swin_desc.body.window.n_partition_keys = 0;
+		swin_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
+		swin_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
+		swin_desc.body.window.rank_limit = 0;
+		lctx.builder->AppendMidOp(ordered_pid, swin_desc, false);
+		out.pipeline_id = ordered_pid;
+	}
+	else
+	{
+		pipeline::OpDescriptor win_desc{};
+		win_desc.kind = pipeline::OpKind::WINDOW;
+		win_desc.body.window.layout = input_layout_off;
+		win_desc.body.window.partition_keys = part_keys_slice;
+		win_desc.body.window.order_keys = order_keys_slice;
+		win_desc.body.window.window_funcs = wf_descs_slice;
+		win_desc.body.window.n_partition_keys = static_cast<uint16_t>(part_key_indices.size());
+		win_desc.body.window.n_order_keys = static_cast<uint16_t>(order_key_descs.size());
+		win_desc.body.window.n_window_funcs = static_cast<uint16_t>(wf_descs.size());
+		win_desc.body.window.rank_limit = window.rank_limit;
+		out.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, win_desc);
+	}
 	out.cols = child.cols;
 	out.schema = child.schema;
 	out.outputs = child.outputs;

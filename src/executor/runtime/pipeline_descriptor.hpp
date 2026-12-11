@@ -85,6 +85,7 @@ enum class OpKind : uint8_t {
 	VALUES_SCAN            = 16,
 	EXPAND_ROWS            = 17,
 	HASH_JOIN_SOURCE       = 18,
+	STREAMING_WINDOW       = 19,
 };
 
 enum ColumnSchemaFlags : uint8_t {
