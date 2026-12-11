@@ -22,6 +22,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
+#include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
 namespace pg_yaap {
@@ -2256,24 +2257,22 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 	for (uint32_t i = 0; i < buf.row_count; ++i)
 		idx[i] = i;
 
-	std::sort(idx.begin(), idx.end(), [&](uint32_t ia, uint32_t ib) {
-		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
-		const uint8_t *rb = rows_base + static_cast<size_t>(ib) * row_w;
+	if (n_part_keys > 0 || n_order_keys > 0)
+	{
+		PgVector<SortKeyDesc> combined_keys;
+		combined_keys.reserve(static_cast<size_t>(n_part_keys) + n_order_keys);
 		for (uint16_t k = 0; k < n_part_keys; ++k)
-		{
-			const int c = CompareLocalColumn(layout, part_keys[k], ra, heap_base, rb, heap_base, true, false);
-			if (c != 0)
-				return c < 0;
-		}
+			combined_keys.push_back(SortKeyDesc{InvalidOid, part_keys[k], true, false, 0});
 		for (uint16_t k = 0; k < n_order_keys; ++k)
-		{
-			const SortKeyDesc &sk = order_keys[k];
-			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid);
-			if (c != 0)
-				return c < 0;
-		}
-		return ia < ib;
-	});
+			combined_keys.push_back(order_keys[k]);
+		PrefixSortRawRowIndices(layout,
+		                        combined_keys.data(),
+		                        static_cast<uint16_t>(combined_keys.size()),
+		                        rows_base,
+		                        heap_base,
+		                        idx.data(),
+		                        buf.row_count);
+	}
 
 	auto same_part = [&](uint32_t ia, uint32_t ib) -> bool {
 		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
@@ -2936,24 +2935,26 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				continue;
 			}
 
-			/* Sort partition by (partition_keys ASC, order_keys [asc/desc, nulls_first]) */
+			/* Sort partition by (partition_keys ASC, order_keys [asc/desc, nulls_first]) via PrefixSort */
 			if (global.n_partition_keys > 0 || global.n_order_keys > 0)
 			{
-				std::sort(local.rows.begin(), local.rows.end(),
-					[&](const WindowRowPtr &a, const WindowRowPtr &b) {
-						for (uint16_t k = 0; k < global.n_partition_keys; ++k)
-						{
-							const int c = CompareTdcColumn(layout, global.partition_keys[k], a, b, true, false);
-							if (c != 0) return c < 0;
-						}
-						for (uint16_t k = 0; k < global.n_order_keys; ++k)
-						{
-							const SortKeyDesc &sk = global.order_keys[k];
-							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first, sk.collation_oid);
-							if (c != 0) return c < 0;
-						}
-						return a.seq < b.seq;
-					});
+				static_assert(sizeof(WindowRowPtr) == sizeof(PrefixSortRowSlice),
+				              "WindowRowPtr must match PrefixSortRowSlice size");
+				static_assert(offsetof(WindowRowPtr, tdc) == offsetof(PrefixSortRowSlice, tdc) &&
+				              offsetof(WindowRowPtr, row) == offsetof(PrefixSortRowSlice, row) &&
+				              offsetof(WindowRowPtr, seq) == offsetof(PrefixSortRowSlice, seq),
+				              "WindowRowPtr layout must match PrefixSortRowSlice");
+				PgVector<SortKeyDesc> combined_keys;
+				combined_keys.reserve(static_cast<size_t>(global.n_partition_keys) + global.n_order_keys);
+				for (uint16_t k = 0; k < global.n_partition_keys; ++k)
+					combined_keys.push_back(SortKeyDesc{InvalidOid, global.partition_keys[k], true, false, 0});
+				for (uint16_t k = 0; k < global.n_order_keys; ++k)
+					combined_keys.push_back(global.order_keys[k]);
+				PrefixSortRowSlices(layout,
+				                    combined_keys.data(),
+				                    static_cast<uint16_t>(combined_keys.size()),
+				                    reinterpret_cast<PrefixSortRowSlice *>(local.rows.data()),
+				                    local.rows.size());
 			}
 
 			/* Allocate window function output arrays */

@@ -634,13 +634,7 @@ struct OutputSharedPayload {
 	uint32_t         ready_ring[kMaxOutputRingSlots];
 };
 
-struct SortKeyDesc {
-	Oid      collation_oid;
-	uint16_t col_idx;
-	bool     asc;
-	bool     nulls_first;
-	uint32_t _pad;
-};
+/* SortKeyDesc is defined in row_store/tuple_data_layout.hpp. */
 
 enum class TableSampleModeDesc : uint8_t {
 	NONE      = 0,
@@ -709,7 +703,8 @@ struct TopNOpBody {
 	yaap::core::RelOffset             layout;
 	yaap::core::RelSlice<SortKeyDesc> sort_keys;
 	uint16_t                          n_sort_keys;
-	uint16_t                          _pad0;
+	uint8_t                           with_ties;
+	uint8_t                           _pad0;
 	uint32_t                          max_rows;
 	uint32_t                          offset_rows;
 };

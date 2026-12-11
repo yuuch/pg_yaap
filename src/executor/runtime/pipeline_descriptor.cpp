@@ -194,7 +194,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.top_n.n_sort_keys,
 				primary_payload_dp,
 				op.body.top_n.max_rows,
-				op.body.top_n.offset_rows);
+				op.body.top_n.offset_rows,
+				op.body.top_n.with_ties != 0);
 
 		case OpKind::WINDOW:
 			return std::make_unique<ExecWindow>(

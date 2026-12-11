@@ -1174,7 +1174,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 						? (limit_count + limit_offset)
 						: UINT64_MAX)
 					: UINT64_MAX;
-				if (!has_runtime_param && has_limit && limit_count > 0 && !limit.with_ties && keep_rows_u64 <= 4096)
+				if (!has_runtime_param && has_limit && limit_count > 0 && keep_rows_u64 <= 65536)
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
 					const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(arena, child.schema);
@@ -1186,6 +1186,7 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 					desc.body.top_n.layout = payload_layout_off;
 					desc.body.top_n.sort_keys = sort_keys_slice;
 					desc.body.top_n.n_sort_keys = static_cast<uint16_t>(sort_keys.size());
+					desc.body.top_n.with_ties = limit.with_ties ? 1 : 0;
 					desc.body.top_n.max_rows = keep_rows;
 					desc.body.top_n.offset_rows = static_cast<uint32_t>(limit_offset);
 					child.pipeline_id = lctx.builder->EmitPipelineBreaker(child.pipeline_id, desc);

@@ -1,6 +1,7 @@
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "common/dsa_allocation.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
@@ -439,6 +440,125 @@ struct ListUnpackedEntry {
 	uint32_t         key_offset = 0;
 };
 
+static inline bool
+CanPrefixEncodeOrderKey(const TdcAggOrderKeyDesc &ok) noexcept
+{
+	if (ok.col_kind == TdcColumnKind::STRING_REF &&
+	    (ok.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) == 0 &&
+	    OidIsValid(ok.collation_oid))
+		return false;
+	return true;
+}
+
+static inline uint64_t
+EncodeSerializedOrderPrefix8(const SerializedValRef &v, const TdcAggOrderKeyDesc &ok) noexcept
+{
+	alignas(8) uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	buf[0] = v.is_null
+		? (ok.nulls_first ? 0x00u : 0x01u)
+		: (ok.nulls_first ? 0x01u : 0x00u);
+	if (v.is_null)
+		return prefix_detail::LoadBE64(buf);
+
+	uint8_t tmp[16];
+	uint8_t nbytes = 7;
+	uint8_t *dst = buf + 1;
+	switch (ok.col_kind)
+	{
+		case TdcColumnKind::UINT8:
+			dst[0] = *v.raw;
+			nbytes = 1;
+			break;
+		case TdcColumnKind::INT16:
+		{
+			int16_t x = 0;
+			std::memcpy(&x, v.raw, 2);
+			prefix_detail::StoreBE16(dst, static_cast<uint16_t>(x) ^ 0x8000U);
+			nbytes = 2;
+			break;
+		}
+		case TdcColumnKind::INT32:
+		{
+			int32_t x = 0;
+			std::memcpy(&x, v.raw, 4);
+			prefix_detail::StoreBE32(dst, static_cast<uint32_t>(x) ^ 0x80000000U);
+			nbytes = 4;
+			break;
+		}
+		case TdcColumnKind::UINT32:
+		{
+			uint32_t x = 0;
+			std::memcpy(&x, v.raw, 4);
+			prefix_detail::StoreBE32(dst, x);
+			nbytes = 4;
+			break;
+		}
+		case TdcColumnKind::INT64:
+		{
+			int64_t x = 0;
+			std::memcpy(&x, v.raw, 8);
+			prefix_detail::StoreBE64(tmp, static_cast<uint64_t>(x) ^ (UINT64_C(1) << 63));
+			std::memcpy(dst, tmp, 7);
+			nbytes = 7;
+			break;
+		}
+		case TdcColumnKind::INT128:
+		{
+			NumericWideInt x = WideIntFromInt64(0);
+			std::memcpy(&x, v.raw, sizeof(x));
+			prefix_detail::EncodeInt128BE(tmp, x);
+			std::memcpy(dst, tmp, 7);
+			nbytes = 7;
+			break;
+		}
+		case TdcColumnKind::FLOAT32:
+		{
+			float x = 0.0f;
+			std::memcpy(&x, v.raw, 4);
+			prefix_detail::StoreBE32(dst, prefix_detail::EncodeFloat32Key(x));
+			nbytes = 4;
+			break;
+		}
+		case TdcColumnKind::FLOAT64:
+		{
+			double x = 0.0;
+			std::memcpy(&x, v.raw, 8);
+			prefix_detail::StoreBE64(tmp, prefix_detail::EncodeFloat64Key(x));
+			std::memcpy(dst, tmp, 7);
+			nbytes = 7;
+			break;
+		}
+		case TdcColumnKind::STRING_REF:
+		{
+			const char *p = reinterpret_cast<const char *>(v.raw);
+			uint32_t len = v.len;
+			if ((ok.flags & kTdcColFlagIsInterval) != 0)
+			{
+				prefix_detail::EncodeIntervalBE(tmp, p, len);
+				std::memcpy(dst, tmp, 7);
+			}
+			else if ((ok.flags & kTdcColFlagIsTimetz) != 0)
+			{
+				prefix_detail::EncodeTimetzBE(tmp, p, len);
+				std::memcpy(dst, tmp, 7);
+			}
+			else
+			{
+				if ((ok.flags & kTdcColFlagTrimsTrailingSpaces) != 0)
+					len = TrimTrailingAsciiSpaces(p, len);
+				const uint32_t copy_n = std::min<uint32_t>(len, 7u);
+				if (copy_n > 0 && p != nullptr)
+					std::memcpy(dst, p, copy_n);
+			}
+			nbytes = 7;
+			break;
+		}
+	}
+	if (!ok.ascending)
+		prefix_detail::InvertBytes(dst, nbytes);
+	return prefix_detail::LoadBE64(buf);
+}
+
 }  /* namespace */
 
 void
@@ -637,15 +757,17 @@ GatherAggListState(const TupleDataLayout *layout,
 	AggListState st{};
 	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
 
-	if (agg.list_subkind == TdcListAggSubkind::PERCENTILE_CONT ||
-		agg.list_subkind == TdcListAggSubkind::PERCENTILE_DISC)
+	double resolved_p = 0.0;
+	const bool is_percentile =
+		(agg.list_subkind == TdcListAggSubkind::PERCENTILE_CONT ||
+		 agg.list_subkind == TdcListAggSubkind::PERCENTILE_DISC);
+	if (is_percentile)
 	{
 		bool p_is_null = false;
-		double p = 0.0;
 		if ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
 		{
 			p_is_null = (agg.agg_flags & kTdcAggFlagDirectIsNull) != 0;
-			p = agg.const_direct_f64;
+			resolved_p = agg.const_direct_f64;
 		}
 		else if (agg.direct_param_slot != UINT16_MAX &&
 		         runtime_params != nullptr &&
@@ -654,12 +776,12 @@ GatherAggListState(const TupleDataLayout *layout,
 		{
 			const auto &pent = runtime_params->entries[agg.direct_param_slot];
 			p_is_null = (pent.is_null != 0);
-			p = pent.val.f64;
+			resolved_p = pent.val.f64;
 		}
 		else if (st.direct_seen == 1)
 		{
 			p_is_null = false;
-			p = st.direct_f64;
+			resolved_p = st.direct_f64;
 		}
 		else
 		{
@@ -671,10 +793,10 @@ GatherAggListState(const TupleDataLayout *layout,
 			WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
 			return;
 		}
-		if (std::isnan(p) || p < 0.0 || p > 1.0)
+		if (std::isnan(resolved_p) || resolved_p < 0.0 || resolved_p > 1.0)
 			ereport(ERROR,
 					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("percentile value %g is not between 0 and 1", p)));
+					 errmsg("percentile value %g is not between 0 and 1", resolved_p)));
 	}
 
 	if (st.count == 0 || !DsaPointerIsValid(st.head_block_dp))
@@ -731,27 +853,68 @@ GatherAggListState(const TupleDataLayout *layout,
 		blk_dp = blk->next_dp;
 	}
 
-	if (agg.order_key_count > 0 && entries.size() > 1)
+	auto entry_less = [&](const ListUnpackedEntry &lhs, const ListUnpackedEntry &rhs) -> bool {
+		if (ordered_set_self_key)
+		{
+			const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset];
+			return CompareSerializedOrderVal(lhs.val, rhs.val, ok) < 0;
+		}
+		for (uint16_t k = 0; k < agg.order_key_count; ++k)
+		{
+			const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
+			const int c = CompareSerializedOrderVal(
+				stored_keys[lhs.key_offset + k],
+				stored_keys[rhs.key_offset + k],
+				ok);
+			if (c != 0)
+				return c < 0;
+		}
+		return false;
+	};
+
+	/* PERCENTILE_CONT / PERCENTILE_DISC use O(N) nth_element selection below;
+	 * STRING_AGG / ARRAY_AGG / MODE need full ordering (prefix-accelerated for >= 32 rows). */
+	if (!is_percentile && agg.order_key_count > 0 && entries.size() > 1)
 	{
-		std::stable_sort(entries.begin(), entries.end(),
-			[&](const ListUnpackedEntry &lhs, const ListUnpackedEntry &rhs) -> bool {
-				if (ordered_set_self_key)
-				{
-					const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset];
-					return CompareSerializedOrderVal(lhs.val, rhs.val, ok) < 0;
-				}
-				for (uint16_t k = 0; k < agg.order_key_count; ++k)
-				{
-					const TdcAggOrderKeyDesc &ok = order_keys[agg.order_key_offset + k];
-					const int c = CompareSerializedOrderVal(
-						stored_keys[lhs.key_offset + k],
-						stored_keys[rhs.key_offset + k],
-						ok);
-					if (c != 0)
-						return c < 0;
-				}
-				return false;
-			});
+		const TdcAggOrderKeyDesc &ok0 = order_keys[agg.order_key_offset];
+		if (entries.size() >= 32 && CanPrefixEncodeOrderKey(ok0))
+		{
+			struct ListPrefixEntry {
+				uint64_t w0;
+				uint32_t idx;
+			};
+			const size_t n = entries.size();
+			std::vector<ListPrefixEntry> pref(n);
+			for (size_t i = 0; i < n; ++i)
+			{
+				const SerializedValRef &k0 = ordered_set_self_key
+					? entries[i].val
+					: stored_keys[entries[i].key_offset];
+				pref[i] = ListPrefixEntry{
+					EncodeSerializedOrderPrefix8(k0, ok0),
+					static_cast<uint32_t>(i)
+				};
+			}
+			std::sort(pref.begin(), pref.end(),
+				[&](const ListPrefixEntry &a, const ListPrefixEntry &b) -> bool {
+					if (a.w0 != b.w0)
+						return a.w0 < b.w0;
+					if (entry_less(entries[a.idx], entries[b.idx]))
+						return true;
+					if (entry_less(entries[b.idx], entries[a.idx]))
+						return false;
+					return a.idx < b.idx;
+				});
+			std::vector<ListUnpackedEntry> sorted_entries;
+			sorted_entries.reserve(n);
+			for (size_t i = 0; i < n; ++i)
+				sorted_entries.push_back(entries[pref[i].idx]);
+			entries.swap(sorted_entries);
+		}
+		else
+		{
+			std::stable_sort(entries.begin(), entries.end(), entry_less);
+		}
 	}
 
 	switch (agg.list_subkind)
@@ -808,27 +971,34 @@ GatherAggListState(const TupleDataLayout *layout,
 		}
 		case TdcListAggSubkind::PERCENTILE_CONT:
 		{
-			const bool p_is_null = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? ((agg.agg_flags & kTdcAggFlagDirectIsNull) != 0)
-				: (st.direct_seen != 1);
-			if (p_is_null)
-			{
-				WriteChunkZeroNull(chunk, out_col, row_idx, agg.output_phys);
-				return;
-			}
-			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? agg.const_direct_f64 : st.direct_f64;
 			const size_t n = entries.size();
-			const double pos = p * static_cast<double>(n - 1);
+			const double pos = resolved_p * static_cast<double>(n - 1);
 			const size_t lo = std::min(static_cast<size_t>(std::floor(pos)), n - 1);
 			const size_t hi = std::min(static_cast<size_t>(std::ceil(pos)), n - 1);
 			const double prop = pos - std::floor(pos);
 
+			const ListUnpackedEntry *lo_ent = &entries[lo];
+			const ListUnpackedEntry *hi_ent = &entries[hi];
+			if (agg.order_key_count > 0 && n > 1)
+			{
+				std::nth_element(entries.begin(), entries.begin() + lo, entries.end(), entry_less);
+				lo_ent = &entries[lo];
+				if (hi > lo)
+				{
+					auto hi_it = std::min_element(entries.begin() + lo + 1, entries.end(), entry_less);
+					hi_ent = &(*hi_it);
+				}
+				else
+				{
+					hi_ent = lo_ent;
+				}
+			}
+
 			if (yaap::core::CanonicalBankType(agg.output_phys) == yaap::core::PhysicalType::FLOAT64)
 			{
 				double vlo = 0.0, vhi = 0.0;
-				std::memcpy(&vlo, entries[lo].val.raw, 8);
-				std::memcpy(&vhi, entries[hi].val.raw, 8);
+				std::memcpy(&vlo, lo_ent->val.raw, 8);
+				std::memcpy(&vhi, hi_ent->val.raw, 8);
 				const double res = (lo == hi) ? vlo : (vlo + prop * (vhi - vlo));
 				chunk.double_col(out_col)[row_idx] = res;
 				chunk.set_valid(out_col, row_idx);
@@ -838,14 +1008,14 @@ GatherAggListState(const TupleDataLayout *layout,
 				if (lo == hi)
 				{
 					chunk.string_col(out_col)[row_idx] =
-						chunk.store_column_string_bytes(out_col, reinterpret_cast<const char *>(entries[lo].val.raw), 16);
+						chunk.store_column_string_bytes(out_col, reinterpret_cast<const char *>(lo_ent->val.raw), 16);
 				}
 				else
 				{
 					char out16[16]{};
 					PgEdgeCodec::LerpIntervalBytes(
-						reinterpret_cast<const char *>(entries[lo].val.raw),
-						reinterpret_cast<const char *>(entries[hi].val.raw),
+						reinterpret_cast<const char *>(lo_ent->val.raw),
+						reinterpret_cast<const char *>(hi_ent->val.raw),
 						prop,
 						out16);
 					chunk.string_col(out_col)[row_idx] =
@@ -857,11 +1027,11 @@ GatherAggListState(const TupleDataLayout *layout,
 		}
 		case TdcListAggSubkind::PERCENTILE_DISC:
 		{
-			const double p = ((agg.agg_flags & kTdcAggFlagDirectIsConst) != 0)
-				? agg.const_direct_f64 : st.direct_f64;
 			const size_t n = entries.size();
-			size_t k = static_cast<size_t>(std::ceil(p * static_cast<double>(n)));
+			size_t k = static_cast<size_t>(std::ceil(resolved_p * static_cast<double>(n)));
 			const size_t idx = (k > 0) ? std::min(k - 1, n - 1) : 0;
+			if (agg.order_key_count > 0 && n > 1)
+				std::nth_element(entries.begin(), entries.begin() + idx, entries.end(), entry_less);
 			WriteSerializedValueToChunk(agg, entries[idx].val, chunk, out_col, row_idx);
 			return;
 		}
