@@ -216,6 +216,42 @@ std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterThroughWrapper(
     return MakeFilterNode(std::move(wrapper_plan), std::move(keep_filters));
 }
 
+std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterThroughWindow(
+    std::unique_ptr<LogicalOperator> filter_plan,
+    bool* changed) {
+    auto* filter = static_cast<LogicalFilter*>(filter_plan.get());
+    SplitConjunctionList(filter->expressions);
+
+    auto window_plan = std::move(filter_plan->children[0]);
+    auto* window = static_cast<LogicalWindow*>(window_plan.get());
+    if (window_plan->children.size() != 1 || !window_plan->children[0]) {
+        return MakeFilterNode(std::move(window_plan), std::move(filter->expressions));
+    }
+
+    std::vector<std::unique_ptr<Expression>> keep_filters;
+    std::vector<std::unique_ptr<Expression>> push_filters;
+    for (auto& expression : filter->expressions) {
+        if (CanPushFilterThroughWindow(expression.get(), *window)) {
+            push_filters.push_back(std::move(expression));
+        } else {
+            keep_filters.push_back(std::move(expression));
+        }
+    }
+
+    if (!push_filters.empty()) {
+        window_plan->children[0] = NormalizeExistsStyleMarkFilters(
+            MakeFilterNode(std::move(window_plan->children[0]), std::move(push_filters)), changed);
+        window_plan->estimated_cardinality = window_plan->children[0]->estimated_cardinality;
+        MarkChanged(changed);
+    }
+
+    if (keep_filters.empty()) {
+        MarkChanged(changed);
+        return window_plan;
+    }
+    return MakeFilterNode(std::move(window_plan), std::move(keep_filters));
+}
+
 std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan,
                                                                  bool* changed) {
     if (!plan) {
@@ -285,8 +321,13 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr
     }
 
     if (child->type == LogicalOperatorType::LOGICAL_ORDER ||
-        child->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+        child->type == LogicalOperatorType::LOGICAL_DISTINCT ||
+        child->type == LogicalOperatorType::LOGICAL_EXPAND_ROWS) {
         return PushExistsStyleMarkFilterThroughWrapper(std::move(plan), changed);
+    }
+
+    if (child->type == LogicalOperatorType::LOGICAL_WINDOW) {
+        return PushExistsStyleMarkFilterThroughWindow(std::move(plan), changed);
     }
 
     return plan;

@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "postgres.h"
+#include "port/atomics.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
 }
@@ -9,6 +10,7 @@ extern "C" {
 #include "runtime/exec_operator.hpp"
 #include "operators/sort_window/exec_order.hpp"
 #include "runtime/pipeline_descriptor.hpp"
+#include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -17,14 +19,25 @@ namespace pipeline {
 
 struct OpDescriptor;
 
+/* 16-byte cache-local heap entry for prefix-accelerated Top-N. */
+struct TopNHeapEntry {
+	uint64_t prefix_w0;
+	uint32_t slot_id;
+	uint32_t _pad;
+};
+static_assert(sizeof(TopNHeapEntry) == 16);
+
 struct TopNSharedPayload
 {
-	LWLock      mutex;
-	dsa_pointer tdc_dp;
-	dsa_pointer sort_indices_dp;
-	bool        finalized;
-	uint8_t     _pad[3];
-	uint32_t    offset_rows;
+	LWLock           mutex;
+	pg_atomic_uint64 global_worst_w0;
+	dsa_pointer      tdc_dp;
+	dsa_pointer      tie_tdc_dp;
+	dsa_pointer      sort_indices_dp;
+	bool             finalized;
+	bool             with_ties;
+	uint8_t          _pad[2];
+	uint32_t         offset_rows;
 };
 
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
@@ -38,15 +51,23 @@ public:
 	TopNSharedPayload       *payload = nullptr;
 	TupleDataCollection     *global_tdc = nullptr;
 	dsa_pointer              sort_indices_dp = InvalidDsaPointer;
+	PrefixSortPlan           prefix_plan{};
+	PgVector<uint16_t>       chunk_slots;
 	uint16_t                 n_sort_keys = 0;
 	uint32_t                 max_rows = 0;
+	bool                     with_ties = false;
 };
 
 class TopNLocalSinkState final : public LocalSinkState {
 public:
-	TupleDataCollection *local_tdc = nullptr;
-	PgVector<uint32_t>     heap;
-	bool                 use_local = false;
+	~TopNLocalSinkState() override;
+
+	TupleDataCollection    *local_tdc = nullptr;
+	TupleDataCollection    *tie_tdc = nullptr;
+	PgVector<TopNHeapEntry> heap;
+	uint64_t                live_string_bytes = 0;
+	uint64_t                dead_string_bytes = 0;
+	bool                    heap_built = false;
 };
 
 class TopNLocalSourceState final : public LocalSourceState {
@@ -58,13 +79,14 @@ public:
 class ExecTopN final : public ExecOperator {
 public:
 	ExecTopN(const SchemaDescriptor *input_schema,
-	             const TupleDataLayout *layout,
-	             dsa_pointer layout_dp,
-	             const SortKeyDesc *sort_keys,
-	             uint16_t n_sort_keys,
-	             dsa_pointer shared_payload_dp,
-	             uint32_t max_rows,
-	             uint32_t offset_rows = 0)
+	         const TupleDataLayout *layout,
+	         dsa_pointer layout_dp,
+	         const SortKeyDesc *sort_keys,
+	         uint16_t n_sort_keys,
+	         dsa_pointer shared_payload_dp,
+	         uint32_t max_rows,
+	         uint32_t offset_rows = 0,
+	         bool with_ties = false)
 		: ExecOperator(ExecOperatorType::TOP_N)
 		, input_schema_(input_schema)
 		, layout_(layout)
@@ -74,6 +96,7 @@ public:
 		, shared_payload_dp_(shared_payload_dp)
 		, max_rows_(max_rows)
 		, offset_rows_(offset_rows)
+		, with_ties_(with_ties)
 	{}
 
 	bool IsSource() const override { return true; }
@@ -101,6 +124,7 @@ public:
 	uint16_t                           n_sort_keys() const { return n_sort_keys_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_rows() const { return max_rows_; }
+	bool                               with_ties() const { return with_ties_; }
 
 private:
 	const SchemaDescriptor *input_schema_ = nullptr;
@@ -111,6 +135,7 @@ private:
 	dsa_pointer             shared_payload_dp_;
 	uint32_t                max_rows_;
 	uint32_t                offset_rows_ = 0;
+	bool                    with_ties_ = false;
 };
 
 }  /* namespace pipeline */

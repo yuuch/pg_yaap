@@ -281,7 +281,8 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.top_n.n_sort_keys,
 				primary_payload_dp,
 				op.body.top_n.max_rows,
-				op.body.top_n.offset_rows);
+				op.body.top_n.offset_rows,
+				op.body.top_n.with_ties != 0);
 
 		case OpKind::WINDOW:
 			return std::make_unique<ExecWindow>(
@@ -295,6 +296,14 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.window.n_window_funcs,
 				primary_payload_dp,
 				op.body.window.rank_limit);
+
+		case OpKind::STREAMING_WINDOW:
+			return std::make_unique<ExecStreamingWindow>(
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.window.layout),
+				op.body.window.order_keys.Resolve(plan_image_base, plan_image_bytes),
+				op.body.window.n_order_keys,
+				op.body.window.window_funcs.Resolve(plan_image_base, plan_image_bytes),
+				op.body.window.n_window_funcs);
 
 		case OpKind::OUTPUT:
 			return std::make_unique<OutputSink>(
@@ -990,6 +999,7 @@ OpKindName(OpKind kind) noexcept
 		case OpKind::HASH_JOIN_SOURCE: return "HASH_JOIN_SOURCE";
 		case OpKind::MATERIALIZE: return "MATERIALIZE";
 		case OpKind::WINDOW: return "WINDOW";
+		case OpKind::STREAMING_WINDOW: return "STREAMING_WINDOW";
 		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
 		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
 	}

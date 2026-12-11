@@ -74,6 +74,15 @@ release_qual_core_compiler_unit_test = executable('release_qual_core_compiler_un
   install: false)
 test('pg_yaap_release_qual_core_compiler_unit', release_qual_core_compiler_unit_test, timeout: 30)
 
+prefix_sort_unit_test = executable('prefix_sort_unit_test',
+  [files('prefix_sort_unit.cpp'), files('../src/executor/row_store/tuple_data_layout.cpp')],
+  include_directories: pg_yaap_inc,
+  link_with: yaap_core,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG', '-I' + pg_includedir_server,
+             '-include', 'postgres/compat/pg_yaap_postgres.h'],
+  install: false)
+test('pg_yaap_prefix_sort_unit', prefix_sort_unit_test, timeout: 30)
+
 yaap_segment_selftest = shared_module(
   'yaap_segment_selftest',
   [files('yaap_segment_selftest.cpp'),

@@ -1250,8 +1250,10 @@ FROM generate_series(1, 120000) AS i;
     for label, sql, expected_op in (
         ('topn_4096_boundary', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 500;', 'TOP_N'),
         ('topn_4096_worst_case_strings', 'SELECT id, g, pad_asc FROM sp_big ORDER BY pad_asc DESC, id ASC LIMIT 20 OFFSET 3000;', 'TOP_N'),
-        ('order_limit_5000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 5000;', 'ORDER_LIMIT'),
-        ('order_limit_50000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 50000;', 'ORDER_LIMIT'),
+        ('topn_5000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 5000;', 'TOP_N'),
+        ('topn_50000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 50000;', 'TOP_N'),
+        ('order_limit_70000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 70000;', 'ORDER_LIMIT'),
+        ('order_limit_100000', 'SELECT id, g, pad FROM sp_big ORDER BY pad DESC, id ASC LIMIT 10 OFFSET 100000;', 'ORDER_LIMIT'),
     ):
         plan_out = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + sql)
         if expected_op not in plan_out:

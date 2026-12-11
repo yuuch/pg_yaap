@@ -16,12 +16,14 @@ extern "C" {
 
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/temporal_compare.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
+#include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_ops.hpp"
 
 namespace pg_yaap {
@@ -185,7 +187,7 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
                          buffer::YaapSharedSegmentReadLease *lease)
 {
 	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || lease == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: window segment descriptor missing")));
+		YAAP_ERROR("pg_yaap: window segment descriptor missing");
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
@@ -196,7 +198,7 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
 			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: window spill control missing")));
+				YAAP_ERROR("pg_yaap: window spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
 			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
@@ -225,12 +227,12 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 			buffer::YaapSharedSegmentPublish(segment);
 			continue;
 		}
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (PipelineCancelRequested(ctx))
-			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("pg_yaap: window segment reload canceled")));
+			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: window segment reload canceled");
 		pg_usleep(200L);
 	}
-	ereport(ERROR, (errmsg("pg_yaap: window segment reload timed out")));
+	YAAP_ERROR("pg_yaap: window segment reload timed out");
 }
 
 static inline int
@@ -256,9 +258,11 @@ CompareSortStrings(const char *lhs_ptr,
 	}
 	if (OidIsValid(collation_oid))
 	{
-		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
-								 rptr, static_cast<int>(rhs_len),
-								 collation_oid);
+		const int c = yaap::postgres::InvokePgKernelCall([&]() {
+			return varstr_cmp(lptr, static_cast<int>(lhs_len),
+							  rptr, static_cast<int>(rhs_len),
+							  collation_oid);
+		});
 		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
 	}
 	const uint32_t min_len = std::min(lhs_len, rhs_len);
@@ -740,9 +744,8 @@ DecimalFrameAverage(const WindowFuncDesc &wf,
 			acc, cnt, factor, true, res);
 	}
 	if (YAAP_UNLIKELY(!ok))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 128-bit decimal");
 	return res;
 }
 
@@ -769,9 +772,8 @@ WindowDecimalTo64(NumericWideInt v)
 		}
 	}
 	if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank64(v)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 64-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 64-bit decimal");
 	return static_cast<int64_t>(v);
 }
 
@@ -781,9 +783,8 @@ inline NumericWideInt
 WindowDecimal128(NumericWideInt v)
 {
 	if (YAAP_UNLIKELY(!yaap::core::IsDecimalSpecial(v) && !yaap::core::DecimalFitsBank128(v)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 128-bit decimal");
 	return v;
 }
 
@@ -996,8 +997,8 @@ struct WindowPeerGroup {
 };
 
 struct WindowRunPeerInfo {
-	std::vector<WindowPeerGroup> groups;
-	std::vector<uint32_t>        row_to_group;
+	PgVector<WindowPeerGroup> groups;
+	PgVector<uint32_t>        row_to_group;
 };
 
 static void
@@ -1183,9 +1184,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						continue;
 					}
 					if (nbuckets <= 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTILE),
-								 errmsg("argument of ntile must be greater than zero")));
+						YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTILE,
+						                "argument of ntile must be greater than zero");
 					ntile = 1;
 					rows_per_bucket = 0;
 					boundary = total / nbuckets;
@@ -1300,9 +1300,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				return;
 			}
 			if (nth <= 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE),
-						 errmsg("argument of nth_value must be greater than zero")));
+				YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+				                "argument of nth_value must be greater than zero");
 			FrameSlice slices[3];
 			const uint8_t ns = BuildFrameSlices(f_lo, f_hi, dst_idx, wf.frame_exclude, peer_info, run_start, slices);
 			size_t rem = static_cast<size_t>(nth - 1);
@@ -2396,24 +2395,22 @@ PruneLocalTopKBuffer(const TupleDataLayout *layout,
 	for (uint32_t i = 0; i < buf.row_count; ++i)
 		idx[i] = i;
 
-	std::sort(idx.begin(), idx.end(), [&](uint32_t ia, uint32_t ib) {
-		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
-		const uint8_t *rb = rows_base + static_cast<size_t>(ib) * row_w;
+	if (n_part_keys > 0 || n_order_keys > 0)
+	{
+		PgVector<SortKeyDesc> combined_keys;
+		combined_keys.reserve(static_cast<size_t>(n_part_keys) + n_order_keys);
 		for (uint16_t k = 0; k < n_part_keys; ++k)
-		{
-			const int c = CompareLocalColumn(layout, part_keys[k], ra, heap_base, rb, heap_base, true, false);
-			if (c != 0)
-				return c < 0;
-		}
+			combined_keys.push_back(SortKeyDesc{InvalidOid, part_keys[k], true, false, 0});
 		for (uint16_t k = 0; k < n_order_keys; ++k)
-		{
-			const SortKeyDesc &sk = order_keys[k];
-			const int c = CompareLocalColumn(layout, sk.col_idx, ra, heap_base, rb, heap_base, sk.asc, sk.nulls_first, sk.collation_oid);
-			if (c != 0)
-				return c < 0;
-		}
-		return ia < ib;
-	});
+			combined_keys.push_back(order_keys[k]);
+		PrefixSortRawRowIndices(layout,
+		                        combined_keys.data(),
+		                        static_cast<uint16_t>(combined_keys.size()),
+		                        rows_base,
+		                        heap_base,
+		                        idx.data(),
+		                        buf.row_count);
+	}
 
 	auto same_part = [&](uint32_t ia, uint32_t ib) -> bool {
 		const uint8_t *ra = rows_base + static_cast<size_t>(ia) * row_w;
@@ -2594,7 +2591,7 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
-				elog(ERROR, "pg_yaap: window memory budget exhausted");
+				YAAP_ERROR("pg_yaap: window memory budget exhausted");
 		}
 	}
 }
@@ -2646,7 +2643,7 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 				const char *p = TdcStringRefDataPtr(ref, heap_base);
 				TdcStringRef stored{};
 				if (!TupleDataCollectionStoreStringBytes(store, p, ref.len, &stored))
-					elog(ERROR, "pg_yaap: window top-k string flush failed (len=%u)", ref.len);
+					YAAP_ERROR("pg_yaap: window top-k string flush failed (len=%u)", ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
 			}
 		}
@@ -2657,6 +2654,21 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 }
 
 }  // namespace
+
+WindowLocalSinkState::~WindowLocalSinkState()
+{
+	if (dsa == nullptr)
+		return;
+	for (size_t p = 0; p < writers.size() && p < initialized.size(); ++p)
+	{
+		if (initialized[p] != 0)
+		{
+			buffer::YaapSegmentedTdcSealPublish(dsa, &writers[p]);
+			buffer::YaapSegmentedTdcDestroy(dsa, budget, &writers[p]);
+			initialized[p] = 0;
+		}
+	}
+}
 
 void
 WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget)
@@ -2785,7 +2797,7 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: window shared payload not initialized");
+		YAAP_ERROR("pg_yaap: window shared payload not initialized");
 	state->shared_payload_dp = payload_dp;
 	state->payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	state->partitions = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp));
@@ -2795,9 +2807,10 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 std::unique_ptr<LocalSinkState>
 ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
-	(void) ctx;
 	auto &global = static_cast<WindowGlobalSinkState &>(gstate);
 	auto local = std::make_unique<WindowLocalSinkState>();
+	local->dsa = ctx.dsa;
+	local->budget = ResolveBufferState(ctx);
 	const uint32_t nparts = global.payload->partition_count;
 	local->writers.resize(nparts);
 	local->initialized.assign(nparts, 0);
@@ -2819,19 +2832,23 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &local = static_cast<WindowLocalSinkState &>(input.local_state);
 	const TupleDataLayout *layout = global.layout;
 	if (layout == nullptr)
-		elog(ERROR, "pg_yaap: window layout missing during sink");
+		YAAP_ERROR("pg_yaap: window layout missing during sink");
 	const dsa_pointer arena_dp =
 		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
 			? global.payload->arena_dp
 			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
 	if (!DsaPointerIsValid(arena_dp))
-		elog(ERROR, "pg_yaap: window requires shared segment arena");
+		YAAP_ERROR("pg_yaap: window requires shared segment arena");
 	auto *budget = ResolveBufferState(ctx);
+	local.dsa = ctx.dsa;
+	local.budget = budget;
 	const uint32_t mask = global.payload->partition_mask;
 
 	if (global.use_local_topk)
 	{
 		const WindowFuncKind wf_kind = global.window_funcs[0].kind;
+		const size_t base_prune_thresh = std::max<size_t>(
+			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
 		for (uint16_t i = 0; i < in.count; ++i)
 		{
 			if (PipelineCancelRequestedEvery(ctx, i))
@@ -2841,16 +2858,28 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 				: static_cast<uint32_t>(HashChunkPartitionKeys(
 					layout, global.partition_keys, global.n_partition_keys, in, i) & mask);
 			auto &buf = local.topk_bufs[part];
+			const uint32_t row_str_bytes = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
+			if (buf.row_count > 0 &&
+			    buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
+			{
+				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
+					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
+				if (buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
+				{
+					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
+					buf.next_prune_at = base_prune_thresh;
+				}
+			}
 			ScatterChunkRowToLocalBuffer(layout, in, i, buf);
-			if (buf.row_count >= buf.next_prune_at)
+			if (buf.row_count >= buf.next_prune_at ||
+			    buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
 			{
 				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
 					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
 				if (buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
 				{
 					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
-					buf.next_prune_at = std::max<size_t>(
-						4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+					buf.next_prune_at = base_prune_thresh;
 				}
 			}
 		}
@@ -2907,12 +2936,17 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
 		if (first_seg != nullptr)
 			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
-		const dsa_pointer node_dp = dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
+		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
+		});
 		auto *node = static_cast<WindowChainNode *>(dsa_get_address(ctx.dsa, node_dp));
-		node->data_desc = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, writer);
+		node->data_desc = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, writer);
+		});
 		uint64_t head = pg_atomic_read_u64(&global.partitions[p].chains_head);
 		do { node->next = static_cast<dsa_pointer>(head); }
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
+		local.initialized[p] = 0;
 	}
 	return SinkCombineResultType::FINISHED;
 }
@@ -2949,7 +2983,7 @@ ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 		? static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp)) : nullptr;
 
 	if (state->layout == nullptr || state->payload == nullptr || state->partitions == nullptr)
-		elog(ERROR, "pg_yaap: window source state not initialized");
+		YAAP_ERROR("pg_yaap: window source state not initialized");
 	return state;
 }
 
@@ -3030,7 +3064,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					}
 					continue;
 				}
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (PipelineCancelRequested(ctx))
 					return SourceResultType::FINISHED;
 				pg_usleep(500L);
@@ -3076,24 +3110,26 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				continue;
 			}
 
-			/* Sort partition by (partition_keys ASC, order_keys [asc/desc, nulls_first]) */
+			/* Sort partition by (partition_keys ASC, order_keys [asc/desc, nulls_first]) via PrefixSort */
 			if (global.n_partition_keys > 0 || global.n_order_keys > 0)
 			{
-				std::sort(local.rows.begin(), local.rows.end(),
-					[&](const WindowRowPtr &a, const WindowRowPtr &b) {
-						for (uint16_t k = 0; k < global.n_partition_keys; ++k)
-						{
-							const int c = CompareTdcColumn(layout, global.partition_keys[k], a, b, true, false);
-							if (c != 0) return c < 0;
-						}
-						for (uint16_t k = 0; k < global.n_order_keys; ++k)
-						{
-							const SortKeyDesc &sk = global.order_keys[k];
-							const int c = CompareTdcColumn(layout, sk.col_idx, a, b, sk.asc, sk.nulls_first, sk.collation_oid);
-							if (c != 0) return c < 0;
-						}
-						return a.seq < b.seq;
-					});
+				static_assert(sizeof(WindowRowPtr) == sizeof(PrefixSortRowSlice),
+				              "WindowRowPtr must match PrefixSortRowSlice size");
+				static_assert(offsetof(WindowRowPtr, tdc) == offsetof(PrefixSortRowSlice, tdc) &&
+				              offsetof(WindowRowPtr, row) == offsetof(PrefixSortRowSlice, row) &&
+				              offsetof(WindowRowPtr, seq) == offsetof(PrefixSortRowSlice, seq),
+				              "WindowRowPtr layout must match PrefixSortRowSlice");
+				PgVector<SortKeyDesc> combined_keys;
+				combined_keys.reserve(static_cast<size_t>(global.n_partition_keys) + global.n_order_keys);
+				for (uint16_t k = 0; k < global.n_partition_keys; ++k)
+					combined_keys.push_back(SortKeyDesc{InvalidOid, global.partition_keys[k], true, false, 0});
+				for (uint16_t k = 0; k < global.n_order_keys; ++k)
+					combined_keys.push_back(global.order_keys[k]);
+				PrefixSortRowSlices(layout,
+				                    combined_keys.data(),
+				                    static_cast<uint16_t>(combined_keys.size()),
+				                    reinterpret_cast<PrefixSortRowSlice *>(local.rows.data()),
+				                    local.rows.size());
 			}
 
 			/* Allocate window function output arrays */
@@ -3174,16 +3210,22 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				const WindowFuncDesc &wf = global.window_funcs[w];
 				const auto &fo = local.func_outputs[w];
 				const uint16_t slot = wf.out_chunk_slot;
+				if (dst_row == 0)
+				{
+					out.ensure_column(slot, wf.out_storage_phys);
+					/* A new output chunk: no special value until a row writes one. */
+					if (wf.out_is_decimal != 0)
+						out.clear_dec_special_bit(slot);
+				}
 				const uint8_t is_null = fo.nulls[idx];
 				out.set_row_null(slot, dst_row, is_null != 0);
-				/* A new output chunk: no special value until a row writes one. */
-				if (dst_row == 0 && wf.out_is_decimal != 0)
-					out.clear_dec_special_bit(slot);
 				const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 				if (is_null)
 				{
 					if (out_bank == yaap::core::PhysicalType::INT128)
 						out.int128_col(slot)[dst_row] = WideIntFromInt64(0);
+					else if (out_bank == yaap::core::PhysicalType::STRING)
+						out.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
 					continue;
 				}
 				if (wf.out_is_decimal != 0 &&
@@ -3304,6 +3346,686 @@ ExecWindow::ReleaseAtQueryEnd(ExecCtx &ctx)
 		dsa_free(ctx.dsa, wp->partitions_dp);
 		wp->partitions_dp = InvalidDsaPointer;
 	}
+}
+
+namespace {
+
+struct StreamingSavedVal {
+	bool           is_null = true;
+	int64_t        i64 = 0;
+	NumericWideInt wide = 0;
+	double         f64 = 0.0;
+	float          f32 = 0.0f;
+	PgVector<char> str_bytes;
+};
+
+struct StreamingWinFuncState {
+	int64_t                    cnt = 0;
+	NumericWideInt             acc_i = 0;
+	double                     acc_d = 0.0;
+	DecimalFrameSum            decimal_sum{};
+	bool                       has_str = false;
+	PgVector<char>             best_str;
+	bool                       first_captured = false;
+	StreamingSavedVal          first_val;
+	uint32_t                   lag_cap = 0;
+	uint32_t                   lag_pos = 0;
+	PgVector<StreamingSavedVal> lag_ring;
+};
+
+class StreamingWindowOperatorState final : public OperatorState {
+public:
+	uint64_t                        row_num = 0;
+	uint64_t                        peer_start_row = 0;
+	int64_t                         dense_rank = 0;
+	bool                            need_order_key_cmp = false;
+	bool                            has_prev_order_key = false;
+	PgVector<StreamingSavedVal>     prev_order_keys;
+	PgVector<StreamingWinFuncState> func_states;
+};
+
+static inline double
+ReadChunkAsDouble(const TupleDataLayout *layout,
+                  uint16_t col_idx,
+                  const PipelineChunk &chunk,
+                  uint16_t row,
+                  bool &is_null)
+{
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	const uint16_t slot = col.src_col_idx;
+	if (chunk.is_null(slot, row))
+	{
+		is_null = true;
+		return 0.0;
+	}
+	is_null = false;
+	switch (col.kind)
+	{
+		case TdcColumnKind::UINT8:   return static_cast<double>(chunk.get_uint8(slot, row));
+		case TdcColumnKind::INT16:   return static_cast<double>(chunk.get_int16(slot, row));
+		case TdcColumnKind::INT32:   return static_cast<double>(chunk.get_int32(slot, row));
+		case TdcColumnKind::UINT32:  return static_cast<double>(chunk.get_uint32(slot, row));
+		case TdcColumnKind::INT64:
+		{
+			const int64_t v = chunk.get_int64(slot, row);
+			if ((col.flags & kTdcColFlagIsDecimal) != 0 && col.numeric_scale > 0)
+				return static_cast<double>(v) / std::pow(10.0, static_cast<double>(col.numeric_scale));
+			return static_cast<double>(v);
+		}
+		case TdcColumnKind::INT128:
+		{
+			const NumericWideInt v = chunk.get_int128(slot, row);
+			if ((col.flags & kTdcColFlagIsDecimal) != 0 && col.numeric_scale > 0)
+				return static_cast<double>(v) / std::pow(10.0, static_cast<double>(col.numeric_scale));
+			return static_cast<double>(v);
+		}
+		case TdcColumnKind::FLOAT32: return static_cast<double>(chunk.get_float32(slot, row));
+		case TdcColumnKind::FLOAT64: return chunk.get_double(slot, row);
+		default:
+			is_null = true;
+			return 0.0;
+	}
+}
+
+static inline NumericWideInt
+ReadChunkAsWideInt(const TupleDataLayout *layout,
+                   uint16_t col_idx,
+                   const PipelineChunk &chunk,
+                   uint16_t row,
+                   bool &is_null)
+{
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	const uint16_t slot = col.src_col_idx;
+	if (chunk.is_null(slot, row))
+	{
+		is_null = true;
+		return WideIntFromInt64(0);
+	}
+	is_null = false;
+	switch (col.kind)
+	{
+		case TdcColumnKind::UINT8:   return WideIntFromInt64(static_cast<int64_t>(chunk.get_uint8(slot, row)));
+		case TdcColumnKind::INT16:   return WideIntFromInt64(static_cast<int64_t>(chunk.get_int16(slot, row)));
+		case TdcColumnKind::INT32:   return WideIntFromInt64(static_cast<int64_t>(chunk.get_int32(slot, row)));
+		case TdcColumnKind::UINT32:  return WideIntFromInt64(static_cast<int64_t>(chunk.get_uint32(slot, row)));
+		case TdcColumnKind::INT64:
+		{
+			const int64_t v = chunk.get_int64(slot, row);
+			if ((col.flags & kTdcColFlagIsDecimal) != 0)
+				return yaap::core::DecimalWiden(v);
+			return WideIntFromInt64(v);
+		}
+		case TdcColumnKind::INT128:  return chunk.get_int128(slot, row);
+		case TdcColumnKind::FLOAT32: return static_cast<NumericWideInt>(chunk.get_float32(slot, row));
+		case TdcColumnKind::FLOAT64: return static_cast<NumericWideInt>(chunk.get_double(slot, row));
+		default:
+			is_null = true;
+			return WideIntFromInt64(0);
+	}
+}
+
+static inline int64_t
+ReadChunkAsInt64(const TupleDataLayout *layout,
+                 uint16_t col_idx,
+                 const PipelineChunk &chunk,
+                 uint16_t row,
+                 bool &is_null)
+{
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	const uint16_t slot = col.src_col_idx;
+	if (chunk.is_null(slot, row))
+	{
+		is_null = true;
+		return 0;
+	}
+	is_null = false;
+	switch (col.kind)
+	{
+		case TdcColumnKind::UINT8:   return static_cast<int64_t>(chunk.get_uint8(slot, row));
+		case TdcColumnKind::INT16:   return static_cast<int64_t>(chunk.get_int16(slot, row));
+		case TdcColumnKind::INT32:   return static_cast<int64_t>(chunk.get_int32(slot, row));
+		case TdcColumnKind::UINT32:  return static_cast<int64_t>(chunk.get_uint32(slot, row));
+		case TdcColumnKind::INT64:   return chunk.get_int64(slot, row);
+		case TdcColumnKind::INT128:  return static_cast<int64_t>(chunk.get_int128(slot, row));
+		case TdcColumnKind::FLOAT32: return static_cast<int64_t>(chunk.get_float32(slot, row));
+		case TdcColumnKind::FLOAT64: return static_cast<int64_t>(chunk.get_double(slot, row));
+		default:
+			is_null = true;
+			return 0;
+	}
+}
+
+static inline void
+ReadChunkAsString(const TupleDataLayout *layout,
+                  uint16_t col_idx,
+                  const PipelineChunk &chunk,
+                  uint16_t row,
+                  const char *&out_ptr,
+                  uint32_t &out_len,
+                  bool &is_null)
+{
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	const uint16_t slot = col.src_col_idx;
+	if (chunk.is_null(slot, row))
+	{
+		is_null = true;
+		out_ptr = nullptr;
+		out_len = 0;
+		return;
+	}
+	is_null = false;
+	const VecStringRef ref = chunk.get_string_ref(slot, row);
+	out_ptr = chunk.get_string_ptr(slot, row);
+	out_len = ref.len;
+}
+
+static inline void
+SaveChunkColumnForOrderKey(const TupleDataLayout *layout,
+                           uint16_t col_idx,
+                           const PipelineChunk &chunk,
+                           uint16_t row,
+                           StreamingSavedVal &dst)
+{
+	const TdcColumnDesc &col = layout->columns[col_idx];
+	const uint16_t slot = col.src_col_idx;
+	if (chunk.is_null(slot, row))
+	{
+		dst.is_null = true;
+		return;
+	}
+	dst.is_null = false;
+	switch (col.kind)
+	{
+		case TdcColumnKind::UINT8:   dst.i64 = static_cast<int64_t>(chunk.get_uint8(slot, row)); break;
+		case TdcColumnKind::INT16:   dst.i64 = static_cast<int64_t>(chunk.get_int16(slot, row)); break;
+		case TdcColumnKind::INT32:   dst.i64 = static_cast<int64_t>(chunk.get_int32(slot, row)); break;
+		case TdcColumnKind::UINT32:  dst.i64 = static_cast<int64_t>(chunk.get_uint32(slot, row)); break;
+		case TdcColumnKind::INT64:   dst.i64 = chunk.get_int64(slot, row); break;
+		case TdcColumnKind::INT128:  dst.wide = chunk.get_int128(slot, row); break;
+		case TdcColumnKind::FLOAT32: dst.f32 = chunk.get_float32(slot, row); break;
+		case TdcColumnKind::FLOAT64: dst.f64 = chunk.get_double(slot, row); break;
+		case TdcColumnKind::STRING_REF:
+		{
+			const VecStringRef ref = chunk.get_string_ref(slot, row);
+			const char *ptr = chunk.get_string_ptr(slot, row);
+			dst.str_bytes.assign(ptr, ptr + ref.len);
+			break;
+		}
+	}
+}
+
+static inline bool
+SameOrderKeyAsSaved(const TupleDataLayout *layout,
+                    const SortKeyDesc *order_keys,
+                    uint16_t n_order_keys,
+                    const PipelineChunk &chunk,
+                    uint16_t row,
+                    const PgVector<StreamingSavedVal> &prev)
+{
+	for (uint16_t k = 0; k < n_order_keys; ++k)
+	{
+		const SortKeyDesc &sk = order_keys[k];
+		const TdcColumnDesc &col = layout->columns[sk.col_idx];
+		const uint16_t slot = col.src_col_idx;
+		const bool cur_null = chunk.is_null(slot, row);
+		const bool prev_null = prev[k].is_null;
+		if (cur_null || prev_null)
+		{
+			if (cur_null != prev_null)
+				return false;
+			continue;
+		}
+		switch (col.kind)
+		{
+			case TdcColumnKind::UINT8:
+				if (static_cast<int64_t>(chunk.get_uint8(slot, row)) != prev[k].i64)
+					return false;
+				break;
+			case TdcColumnKind::INT16:
+				if (static_cast<int64_t>(chunk.get_int16(slot, row)) != prev[k].i64)
+					return false;
+				break;
+			case TdcColumnKind::INT32:
+				if (static_cast<int64_t>(chunk.get_int32(slot, row)) != prev[k].i64)
+					return false;
+				break;
+			case TdcColumnKind::UINT32:
+				if (static_cast<int64_t>(chunk.get_uint32(slot, row)) != prev[k].i64)
+					return false;
+				break;
+			case TdcColumnKind::INT64:
+				if (chunk.get_int64(slot, row) != prev[k].i64)
+					return false;
+				break;
+			case TdcColumnKind::INT128:
+				if (chunk.get_int128(slot, row) != prev[k].wide)
+					return false;
+				break;
+			case TdcColumnKind::FLOAT32:
+				if (::yaap::core::kernels::CompareFloatPg(chunk.get_float32(slot, row), prev[k].f32) != 0)
+					return false;
+				break;
+			case TdcColumnKind::FLOAT64:
+				if (::yaap::core::kernels::CompareDoublePg(chunk.get_double(slot, row), prev[k].f64) != 0)
+					return false;
+				break;
+			case TdcColumnKind::STRING_REF:
+			{
+				const VecStringRef ref = chunk.get_string_ref(slot, row);
+				const char *ptr = chunk.get_string_ptr(slot, row);
+				if (CompareSortStrings(ptr, ref.len,
+				                       prev[k].str_bytes.data(),
+				                       static_cast<uint32_t>(prev[k].str_bytes.size()),
+				                       col.flags, sk.collation_oid) != 0)
+					return false;
+				break;
+			}
+		}
+	}
+	return true;
+}
+
+static inline void
+SaveChunkValueForFunc(const TupleDataLayout *layout,
+                      uint16_t col_idx,
+                      const WindowFuncDesc &wf,
+                      const PipelineChunk &chunk,
+                      uint16_t row,
+                      StreamingSavedVal &dst)
+{
+	using yaap::core::PhysicalType;
+	const PhysicalType out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+	bool is_null = false;
+	if (out_bank == PhysicalType::STRING)
+	{
+		const char *p = nullptr;
+		uint32_t len = 0;
+		ReadChunkAsString(layout, col_idx, chunk, row, p, len, is_null);
+		dst.is_null = is_null;
+		if (!is_null)
+			dst.str_bytes.assign(p, p + len);
+	}
+	else if (out_bank == PhysicalType::FLOAT32 || out_bank == PhysicalType::FLOAT64)
+	{
+		dst.f64 = ReadChunkAsDouble(layout, col_idx, chunk, row, is_null);
+		dst.is_null = is_null;
+	}
+	else if (out_bank == PhysicalType::INT128 ||
+	         (out_bank == PhysicalType::INT64 && wf.out_is_decimal != 0))
+	{
+		dst.wide = ReadChunkAsWideInt(layout, col_idx, chunk, row, is_null);
+		dst.is_null = is_null;
+	}
+	else
+	{
+		dst.i64 = ReadChunkAsInt64(layout, col_idx, chunk, row, is_null);
+		dst.is_null = is_null;
+	}
+}
+
+static inline void
+WriteStreamingWindowOutput(PipelineChunk &chunk,
+                           const WindowFuncDesc &wf,
+                           uint16_t dst_row,
+                           bool is_null,
+                           int64_t i64_val,
+                           NumericWideInt wide_val,
+                           double f64_val,
+                           const char *str_ptr,
+                           uint32_t str_len)
+{
+	const uint16_t slot = wf.out_chunk_slot;
+	chunk.set_row_null(slot, dst_row, is_null);
+	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+	if (is_null)
+	{
+		if (out_bank == yaap::core::PhysicalType::INT128)
+			chunk.int128_col(slot)[dst_row] = WideIntFromInt64(0);
+		else if (out_bank == yaap::core::PhysicalType::STRING)
+			chunk.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
+		return;
+	}
+	if (wf.out_is_decimal != 0 &&
+	    (out_bank == yaap::core::PhysicalType::INT128 ||
+	     out_bank == yaap::core::PhysicalType::INT64) &&
+	    yaap::core::IsDecimalSpecial(wide_val))
+		chunk.set_dec_may_have_special(slot);
+
+	switch (out_bank)
+	{
+		case yaap::core::PhysicalType::INT8:
+			chunk.uint8_col(slot)[dst_row] = static_cast<uint8_t>(i64_val);
+			break;
+		case yaap::core::PhysicalType::INT16:
+			chunk.int16_col(slot)[dst_row] = static_cast<int16_t>(i64_val);
+			break;
+		case yaap::core::PhysicalType::INT32:
+			chunk.int32_col(slot)[dst_row] = static_cast<int32_t>(i64_val);
+			break;
+		case yaap::core::PhysicalType::UINT32:
+			chunk.uint32_col(slot)[dst_row] = static_cast<uint32_t>(i64_val);
+			break;
+		case yaap::core::PhysicalType::INT64:
+			chunk.int64_col(slot)[dst_row] = (wf.out_is_decimal != 0)
+				? WindowDecimalTo64(wide_val)
+				: i64_val;
+			break;
+		case yaap::core::PhysicalType::INT128:
+			chunk.int128_col(slot)[dst_row] = (wf.out_is_decimal != 0)
+				? WindowDecimal128(wide_val)
+				: wide_val;
+			break;
+		case yaap::core::PhysicalType::FLOAT32:
+			chunk.float32_col(slot)[dst_row] = static_cast<float>(f64_val);
+			break;
+		case yaap::core::PhysicalType::FLOAT64:
+			chunk.double_col(slot)[dst_row] = f64_val;
+			break;
+		case yaap::core::PhysicalType::STRING:
+			chunk.string_col(slot)[dst_row] = chunk.store_column_string_bytes(slot, str_ptr, str_len);
+			break;
+		default:
+			chunk.int64_col(slot)[dst_row] = i64_val;
+			break;
+	}
+}
+
+}  /* namespace */
+
+std::unique_ptr<OperatorState>
+ExecStreamingWindow::GetOperatorState(ExecCtx &ctx)
+{
+	(void) ctx;
+	auto state = std::make_unique<StreamingWindowOperatorState>();
+	state->func_states.resize(n_window_funcs_);
+	for (uint16_t w = 0; w < n_window_funcs_; ++w)
+	{
+		const WindowFuncDesc &wf = window_funcs_[w];
+		if (wf.kind == WindowFuncKind::RANK || wf.kind == WindowFuncKind::DENSE_RANK)
+			state->need_order_key_cmp = true;
+		if (wf.kind == WindowFuncKind::LAG && wf.lag_offset > 0)
+		{
+			state->func_states[w].lag_cap = static_cast<uint32_t>(wf.lag_offset);
+			state->func_states[w].lag_ring.resize(state->func_states[w].lag_cap);
+		}
+	}
+	if (state->need_order_key_cmp && n_order_keys_ > 0)
+		state->prev_order_keys.resize(n_order_keys_);
+	return state;
+}
+
+OperatorResultType
+ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &op_state)
+{
+	(void) ctx;
+	if (chunk.count == 0)
+		return OperatorResultType::NEED_MORE_INPUT;
+	if (layout_ == nullptr)
+		YAAP_ERROR("pg_yaap: streaming window layout missing");
+
+	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
+	for (uint16_t w = 0; w < n_window_funcs_; ++w)
+	{
+		const WindowFuncDesc &wf = window_funcs_[w];
+		chunk.ensure_column(wf.out_chunk_slot, wf.out_storage_phys);
+		if (wf.out_is_decimal != 0)
+			chunk.clear_dec_special_bit(wf.out_chunk_slot);
+	}
+
+	for (uint16_t r = 0; r < chunk.count; ++r)
+	{
+		++st.row_num;
+		if (st.need_order_key_cmp)
+		{
+			if (!st.has_prev_order_key ||
+			    !SameOrderKeyAsSaved(layout_, order_keys_, n_order_keys_, chunk, r, st.prev_order_keys))
+			{
+				st.peer_start_row = st.row_num;
+				++st.dense_rank;
+				for (uint16_t k = 0; k < n_order_keys_; ++k)
+					SaveChunkColumnForOrderKey(layout_, order_keys_[k].col_idx, chunk, r, st.prev_order_keys[k]);
+				st.has_prev_order_key = true;
+			}
+		}
+
+		for (uint16_t w = 0; w < n_window_funcs_; ++w)
+		{
+			const WindowFuncDesc &wf = window_funcs_[w];
+			StreamingWinFuncState &fs = st.func_states[w];
+
+			switch (wf.kind)
+			{
+				case WindowFuncKind::ROW_NUMBER:
+					WriteStreamingWindowOutput(chunk, wf, r, false,
+					                           static_cast<int64_t>(st.row_num), 0, 0.0, nullptr, 0);
+					break;
+
+				case WindowFuncKind::RANK:
+					WriteStreamingWindowOutput(chunk, wf, r, false,
+					                           static_cast<int64_t>(st.peer_start_row), 0, 0.0, nullptr, 0);
+					break;
+
+				case WindowFuncKind::DENSE_RANK:
+					WriteStreamingWindowOutput(chunk, wf, r, false,
+					                           st.dense_rank, 0, 0.0, nullptr, 0);
+					break;
+
+				case WindowFuncKind::FIRST_VALUE:
+				{
+					if (!fs.first_captured)
+					{
+						SaveChunkValueForFunc(layout_, wf.arg_col_idx, wf, chunk, r, fs.first_val);
+						fs.first_captured = true;
+					}
+					WriteStreamingWindowOutput(
+						chunk, wf, r, fs.first_val.is_null,
+						fs.first_val.i64, fs.first_val.wide, fs.first_val.f64,
+						fs.first_val.str_bytes.data(),
+						static_cast<uint32_t>(fs.first_val.str_bytes.size()));
+					break;
+				}
+
+				case WindowFuncKind::LAG:
+				{
+					if (wf.lag_offset == 0)
+					{
+						StreamingSavedVal cur{};
+						SaveChunkValueForFunc(layout_, wf.arg_col_idx, wf, chunk, r, cur);
+						WriteStreamingWindowOutput(
+							chunk, wf, r, cur.is_null,
+							cur.i64, cur.wide, cur.f64,
+							cur.str_bytes.data(),
+							static_cast<uint32_t>(cur.str_bytes.size()));
+						break;
+					}
+					if (st.row_num <= static_cast<uint64_t>(wf.lag_offset))
+					{
+						if (wf.default_col_idx != UINT16_MAX)
+						{
+							StreamingSavedVal def{};
+							SaveChunkValueForFunc(layout_, wf.default_col_idx, wf, chunk, r, def);
+							WriteStreamingWindowOutput(
+								chunk, wf, r, def.is_null,
+								def.i64, def.wide, def.f64,
+								def.str_bytes.data(),
+								static_cast<uint32_t>(def.str_bytes.size()));
+						}
+						else
+						{
+							WriteStreamingWindowOutput(chunk, wf, r, true, 0, 0, 0.0, nullptr, 0);
+						}
+					}
+					else
+					{
+						const StreamingSavedVal &lagged = fs.lag_ring[fs.lag_pos];
+						WriteStreamingWindowOutput(
+							chunk, wf, r, lagged.is_null,
+							lagged.i64, lagged.wide, lagged.f64,
+							lagged.str_bytes.data(),
+							static_cast<uint32_t>(lagged.str_bytes.size()));
+					}
+					SaveChunkValueForFunc(layout_, wf.arg_col_idx, wf, chunk, r, fs.lag_ring[fs.lag_pos]);
+					fs.lag_pos = (fs.lag_pos + 1u) % fs.lag_cap;
+					break;
+				}
+
+				case WindowFuncKind::COUNT:
+				case WindowFuncKind::SUM:
+				case WindowFuncKind::AVG:
+				case WindowFuncKind::MIN:
+				case WindowFuncKind::MAX:
+				{
+					bool passes_filter = true;
+					if (wf.filter_col_idx != UINT16_MAX)
+					{
+						const uint16_t fslot = layout_->columns[wf.filter_col_idx].src_col_idx;
+						passes_filter = !chunk.is_null(fslot, r) && (chunk.get_uint8(fslot, r) != 0);
+					}
+					const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
+					const bool is_double_out =
+						(out_bank == yaap::core::PhysicalType::FLOAT32 ||
+						 out_bank == yaap::core::PhysicalType::FLOAT64);
+					const bool is_string_out = (out_bank == yaap::core::PhysicalType::STRING);
+					const bool is_numeric_out =
+						(out_bank == yaap::core::PhysicalType::INT128 ||
+						 (out_bank == yaap::core::PhysicalType::INT64 && wf.out_is_decimal != 0));
+					const bool is_decimal_sum =
+						is_numeric_out && (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG);
+
+					if (passes_filter)
+					{
+						if (wf.kind == WindowFuncKind::COUNT)
+						{
+							if (wf.arg_col_idx == UINT16_MAX ||
+							    !chunk.is_null(layout_->columns[wf.arg_col_idx].src_col_idx, r))
+								++fs.cnt;
+						}
+						else if (is_string_out)
+						{
+							const char *p = nullptr;
+							uint32_t len = 0;
+							bool is_null = false;
+							ReadChunkAsString(layout_, wf.arg_col_idx, chunk, r, p, len, is_null);
+							if (!is_null)
+							{
+								if (!fs.has_str)
+								{
+									fs.best_str.assign(p, p + len);
+									fs.has_str = true;
+								}
+								else
+								{
+									const uint8_t cflags = layout_->columns[wf.arg_col_idx].flags;
+									const int cmp = CompareSortStrings(
+										p, len,
+										fs.best_str.data(),
+										static_cast<uint32_t>(fs.best_str.size()),
+										cflags, wf.arg_collation_oid);
+									if ((wf.kind == WindowFuncKind::MIN && cmp < 0) ||
+									    (wf.kind == WindowFuncKind::MAX && cmp > 0))
+										fs.best_str.assign(p, p + len);
+								}
+								++fs.cnt;
+							}
+						}
+						else if (is_double_out)
+						{
+							bool is_null = false;
+							const double v = ReadChunkAsDouble(layout_, wf.arg_col_idx, chunk, r, is_null);
+							if (!is_null)
+							{
+								if (fs.cnt == 0)
+									fs.acc_d = v;
+								else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+									fs.acc_d += v;
+								else if (wf.kind == WindowFuncKind::MIN)
+								{
+									if (::yaap::core::kernels::CompareDoublePg(v, fs.acc_d) < 0)
+										fs.acc_d = v;
+								}
+								else if (wf.kind == WindowFuncKind::MAX)
+								{
+									if (::yaap::core::kernels::CompareDoublePg(v, fs.acc_d) > 0)
+										fs.acc_d = v;
+								}
+								++fs.cnt;
+							}
+						}
+						else
+						{
+							bool is_null = false;
+							const NumericWideInt v = ReadChunkAsWideInt(layout_, wf.arg_col_idx, chunk, r, is_null);
+							if (!is_null)
+							{
+								if (is_decimal_sum)
+								{
+									if (WindowFoldDecimalSum(fs.decimal_sum, v))
+										fs.decimal_sum.AddFinite(v);
+								}
+								else
+								{
+									if (fs.cnt == 0)
+										fs.acc_i = v;
+									else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+										fs.acc_i += v;
+									else if (wf.kind == WindowFuncKind::MIN)
+										fs.acc_i = (v < fs.acc_i) ? v : fs.acc_i;
+									else if (wf.kind == WindowFuncKind::MAX)
+										fs.acc_i = (v > fs.acc_i) ? v : fs.acc_i;
+								}
+								++fs.cnt;
+							}
+						}
+					}
+
+					if (wf.kind == WindowFuncKind::COUNT)
+					{
+						WriteStreamingWindowOutput(chunk, wf, r, false, fs.cnt, 0, 0.0, nullptr, 0);
+					}
+					else if (fs.cnt == 0 && !(is_decimal_sum && !fs.decimal_sum.Empty()))
+					{
+						WriteStreamingWindowOutput(chunk, wf, r, true, 0, 0, 0.0, nullptr, 0);
+					}
+					else if (is_string_out)
+					{
+						WriteStreamingWindowOutput(chunk, wf, r, false, 0, 0, 0.0,
+						                           fs.best_str.data(),
+						                           static_cast<uint32_t>(fs.best_str.size()));
+					}
+					else if (is_double_out)
+					{
+						const double res = (wf.kind == WindowFuncKind::AVG)
+							? (fs.acc_d / static_cast<double>(fs.cnt))
+							: fs.acc_d;
+						WriteStreamingWindowOutput(chunk, wf, r, false, 0, 0, res, nullptr, 0);
+					}
+					else if (is_decimal_sum)
+					{
+						const NumericWideInt res = fs.decimal_sum.HasSpecial()
+							? fs.decimal_sum.SumResult()
+							: DecimalFrameAverage(wf, fs.decimal_sum.sum, fs.decimal_sum.finite,
+							                      wf.kind == WindowFuncKind::AVG);
+						WriteStreamingWindowOutput(chunk, wf, r, false, 0, res, 0.0, nullptr, 0);
+					}
+					else
+					{
+						const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
+							? DecimalFrameAverage(wf, fs.acc_i, fs.cnt, true)
+							: fs.acc_i;
+						WriteStreamingWindowOutput(chunk, wf, r, false,
+						                           static_cast<int64_t>(res), res, 0.0, nullptr, 0);
+					}
+					break;
+				}
+
+				default:
+					YAAP_ERROR("pg_yaap: unsupported window function kind %u in ExecStreamingWindow",
+					           static_cast<unsigned>(wf.kind));
+			}
+		}
+	}
+
+	return OperatorResultType::HAVE_MORE_OUTPUT;
 }
 
 }  /* namespace pipeline */

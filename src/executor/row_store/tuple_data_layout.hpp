@@ -166,6 +166,14 @@ struct TdcAggDistinctColDesc {
 	Oid           pg_type_oid;
 };
 
+struct SortKeyDesc {
+	Oid      collation_oid;
+	uint16_t col_idx;
+	bool     asc;
+	bool     nulls_first;
+	uint32_t _pad;
+};
+
 static constexpr uint32_t kTdcMinMaxStringEmptyOffset = yaap::core::TdcStringRef::kUninitializedAggTag;
 
 constexpr int64_t kDecSumFlagNaN      = yaap::core::agg_kernels::DecimalSumStateOps::kFlagNaN;
