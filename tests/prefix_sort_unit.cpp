@@ -958,6 +958,137 @@ TestMultiWordRadixAndPdqSort()
 	}
 }
 
+static void
+TestEncodeSingleScalarPrefix8Parity()
+{
+	using yaap::core::PhysicalType;
+
+	struct CaseSpec {
+		PhysicalType  phys;
+		TdcColumnKind kind;
+		uint16_t      width;
+	};
+	const CaseSpec specs[] = {
+		{PhysicalType::INT8,    TdcColumnKind::UINT8,   1},
+		{PhysicalType::INT16,   TdcColumnKind::INT16,   2},
+		{PhysicalType::INT32,   TdcColumnKind::INT32,   4},
+		{PhysicalType::UINT32,  TdcColumnKind::UINT32,  4},
+		{PhysicalType::INT64,   TdcColumnKind::INT64,   8},
+		{PhysicalType::FLOAT32, TdcColumnKind::FLOAT32, 4},
+		{PhysicalType::FLOAT64, TdcColumnKind::FLOAT64, 8},
+	};
+
+	std::mt19937_64 rng(20261214);
+	for (const auto &sp : specs)
+	{
+		TestRowStore s;
+		TdcColumnDesc col{};
+		col.kind = sp.kind;
+		col.width = sp.width;
+		s.Init({col});
+
+		std::vector<uint64_t> raw_samples;
+		std::vector<bool> null_samples;
+
+		if (sp.phys == PhysicalType::FLOAT32)
+		{
+			const float fvals[] = {
+				-std::numeric_limits<float>::infinity(),
+				-1e20f, -1.5f, -0.0f, 0.0f, 1.5f, 1e20f,
+				std::numeric_limits<float>::infinity(),
+				std::numeric_limits<float>::quiet_NaN()
+			};
+			for (float fv : fvals)
+			{
+				uint32_t u32 = 0;
+				std::memcpy(&u32, &fv, sizeof(u32));
+				uint8_t *r = s.AddRow();
+				std::memcpy(r + s.layout->columns[0].offset, &fv, sizeof(fv));
+				raw_samples.push_back(static_cast<uint64_t>(u32));
+				null_samples.push_back(false);
+			}
+		}
+		else if (sp.phys == PhysicalType::FLOAT64)
+		{
+			const double dvals[] = {
+				-std::numeric_limits<double>::infinity(),
+				-1e200, -42.25, -0.0, 0.0, 42.25, 1e200,
+				std::numeric_limits<double>::infinity(),
+				std::numeric_limits<double>::quiet_NaN()
+			};
+			for (double dv : dvals)
+			{
+				uint64_t u64 = 0;
+				std::memcpy(&u64, &dv, sizeof(u64));
+				uint8_t *r = s.AddRow();
+				std::memcpy(r + s.layout->columns[0].offset, &dv, sizeof(dv));
+				raw_samples.push_back(u64);
+				null_samples.push_back(false);
+			}
+		}
+		else
+		{
+			const uint64_t edge_vals[] = {
+				0ULL, 1ULL, 0x7FULL, 0x80ULL, 0xFFULL,
+				0x7FFFULL, 0x8000ULL, 0xFFFFULL,
+				0x7FFFFFFFULL, 0x80000000ULL, 0xFFFFFFFFULL,
+				0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL
+			};
+			for (uint64_t ev : edge_vals)
+			{
+				uint8_t *r = s.AddRow();
+				uint64_t masked = ev;
+				if (sp.width == 1) masked &= 0xFFULL;
+				else if (sp.width == 2) masked &= 0xFFFFULL;
+				else if (sp.width == 4) masked &= 0xFFFFFFFFULL;
+				std::memcpy(r + s.layout->columns[0].offset, &masked, sp.width);
+				raw_samples.push_back(masked);
+				null_samples.push_back(false);
+			}
+			for (int i = 0; i < 32; ++i)
+			{
+				uint64_t rv = rng();
+				if (sp.width == 1) rv &= 0xFFULL;
+				else if (sp.width == 2) rv &= 0xFFFFULL;
+				else if (sp.width == 4) rv &= 0xFFFFFFFFULL;
+				uint8_t *r = s.AddRow();
+				std::memcpy(r + s.layout->columns[0].offset, &rv, sp.width);
+				raw_samples.push_back(rv);
+				null_samples.push_back(false);
+			}
+		}
+
+		/* Add a NULL row too */
+		uint8_t *nr = s.AddRow();
+		s.SetNull(nr, 0);
+		raw_samples.push_back(0ULL);
+		null_samples.push_back(true);
+
+		for (bool asc : {true, false})
+		{
+			for (bool nf : {true, false})
+			{
+				for (bool hn : {true, false})
+				{
+					const SortKeyDesc sk{InvalidOid, 0, asc, nf, 0};
+					const PrefixSortPlan plan = PrefixSortPlan::Build(
+						s.layout, &sk, 1, &hn, nullptr, nullptr, 1);
+					for (uint32_t i = 0; i < s.row_count; ++i)
+					{
+						if (!hn && null_samples[i])
+							continue;
+						uint64_t expected_w0 = 0;
+						plan.EncodeTdcRow<1>(s.layout, s.heap.data(), s.GetRow(i), &expected_w0);
+						const uint64_t actual_w0 = PrefixSortPlan::EncodeSingleScalarPrefix8(
+							sp.phys, asc, nf, hn, null_samples[i], raw_samples[i]);
+						assert(actual_w0 == expected_w0);
+					}
+				}
+			}
+		}
+	}
+}
+
 int
 main()
 {
@@ -968,6 +1099,7 @@ main()
 	TestMultiWordRadixAndPdqSort();
 	TestFuzzMultiColumn();
 	TestPrefixLoserTreeAndRankSplit();
+	TestEncodeSingleScalarPrefix8Parity();
 	std::puts("prefix_sort_unit: ALL PASSED");
 	return 0;
 }

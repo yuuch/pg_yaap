@@ -13,6 +13,7 @@ extern "C" {
 #include <cstring>
 #include <memory>
 
+#include "common/dsa_allocation.hpp"
 #include "common/memory.hpp"
 #include "expression/expr_executor.hpp"
 #include "functions/kernels/kernel_common.hpp"
@@ -25,6 +26,7 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
+#include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -138,26 +140,86 @@ CopyBuildRow(const TupleDataLayout *layout,
 		            layout->validity_width);
 }
 
-static bool
-TdcNeedsGrowForChunkRow(const TupleDataLayout *layout,
-                        const TupleDataCollection *tdc,
-                        const PipelineChunk &chunk,
-                        uint16_t row_idx)
+static dsa_pointer
+AllocateChargedRangeJoinTdc(ExecCtx &ctx,
+                            uint32_t row_capacity,
+                            uint32_t row_width,
+                            uint32_t heap_capacity,
+                            const char *what,
+                            uint64_t &out_charged_bytes)
 {
-	return !TupleDataCollectionHasSpaceForAppend(
-		tdc,
-		TupleDataCollectionRequiredHeapBytesForChunkRow(layout, chunk, row_idx));
+	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(
+		row_capacity, row_width, heap_capacity);
+	if (alloc_bytes > kYaapMaxSafeDsaSingleAllocBytes)
+		ereport(ERROR,
+		        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+		         errmsg("pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
+		                what, alloc_bytes, kYaapMaxSafeDsaSingleAllocBytes)));
+	RuntimeAcquireExternalBytes(ctx, alloc_bytes, what);
+	dsa_pointer dp = InvalidDsaPointer;
+	PG_TRY();
+	{
+		dp = YaapDsaAllocateZero(ctx.dsa, alloc_bytes);
+	}
+	PG_CATCH();
+	{
+		RuntimeReleaseExternalBytes(ctx, alloc_bytes);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	out_charged_bytes = alloc_bytes;
+	return dp;
 }
 
-static bool
-TdcNeedsGrowForStoredRow(const TupleDataLayout *layout,
-                         const TupleDataCollection *tdc,
-                         const TupleDataCollection *src_tdc,
-                         const uint8_t *src_row)
+static dsa_pointer
+AllocateChargedRangeJoinIndexArray(ExecCtx &ctx,
+                                   RangeJoinSharedPayload *payload,
+                                   size_t bytes,
+                                   const char *what)
 {
-	return !TupleDataCollectionHasSpaceForAppend(
-		tdc,
-		TupleDataCollectionRequiredHeapBytesForRow(layout, src_tdc, src_row));
+	if (bytes > kYaapMaxSafeDsaSingleAllocBytes)
+		ereport(ERROR,
+		        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+		         errmsg("pg_yaap: %s exceeds maximum single DSA allocation (%zu > %zu)",
+		                what, bytes, kYaapMaxSafeDsaSingleAllocBytes)));
+	RuntimeAcquireExternalBytes(ctx, bytes, what);
+	dsa_pointer dp = InvalidDsaPointer;
+	PG_TRY();
+	{
+		dp = YaapDsaAllocate(ctx.dsa, bytes);
+	}
+	PG_CATCH();
+	{
+		RuntimeReleaseExternalBytes(ctx, bytes);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	payload->finalize_charged_bytes += bytes;
+	return dp;
+}
+
+static uint32_t
+NextRangeJoinTdcRowCapacity(const TupleDataCollection *old_tdc,
+                            uint32_t row_width,
+                            uint32_t required_heap_bytes,
+                            uint32_t incoming_rows)
+{
+	const uint32_t old_count = pg_atomic_read_u32(
+		const_cast<pg_atomic_uint32 *>(&old_tdc->row_count));
+	const uint64_t needed = static_cast<uint64_t>(old_count) +
+		std::max<uint64_t>(1u, incoming_rows);
+	uint64_t new_capacity = old_tdc->row_capacity;
+	/* Only double row_capacity when incoming rows exceed remaining slots;
+	 * heap-only overflows must grow string heap without bloating row arrays. */
+	while (new_capacity < needed && new_capacity <= UINT32_MAX / 2u)
+		new_capacity <<= 1;
+	if (new_capacity < needed)
+		new_capacity = needed > UINT32_MAX ? UINT32_MAX : needed;
+	return TupleDataCollectionClampRowCapacity(
+		static_cast<uint32_t>(std::min<uint64_t>(new_capacity, UINT32_MAX)),
+		row_width,
+		required_heap_bytes,
+		old_count + 1u);
 }
 
 static TupleDataCollection *
@@ -165,33 +227,57 @@ GrowTdcCopyRows(ExecCtx &ctx,
                 const TupleDataLayout *layout,
                 dsa_pointer layout_dp,
                 TupleDataCollection *old_tdc,
-                uint32_t minimum_row_capacity,
-                dsa_pointer *root_dp)
+                uint32_t required_heap_bytes,
+                uint32_t incoming_rows,
+                dsa_pointer *root_dp,
+                uint64_t *charged_bytes_slot,
+                const char *what)
 {
-	if (layout == nullptr || old_tdc == nullptr)
+	if (layout == nullptr || old_tdc == nullptr || root_dp == nullptr || charged_bytes_slot == nullptr)
 		elog(ERROR, "pg_yaap: range join grow TDC missing layout/state");
-	const uint32_t old_capacity = old_tdc->row_capacity;
-	const uint32_t new_capacity = std::max<uint32_t>(
-		minimum_row_capacity,
-		old_capacity < (1u << 30) ? old_capacity * 2u : old_capacity);
+	const uint32_t new_capacity = NextRangeJoinTdcRowCapacity(
+		old_tdc, layout->row_width, required_heap_bytes, incoming_rows);
 	const uint32_t heap_capacity = TdcLayoutHasAnyString(layout)
-		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, 0)
+		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, required_heap_bytes)
 		: 0;
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(
-		ctx.dsa, new_capacity, layout->row_width, heap_capacity);
+	if (new_capacity == old_tdc->row_capacity && heap_capacity == old_tdc->heap_capacity)
+		ereport(ERROR,
+		        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+		         errmsg("pg_yaap: %s cannot grow further", what)));
+
+	uint64_t new_charged_bytes = 0;
+	dsa_pointer new_tdc_dp = AllocateChargedRangeJoinTdc(
+		ctx, new_capacity, layout->row_width, heap_capacity, what, new_charged_bytes);
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
 	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
-	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
+	PG_TRY();
 	{
-		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
-		uint8_t *dst = nullptr;
-		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: range join grow TDC capacity copy failed");
-		CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
+		for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
+		{
+			const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
+			uint8_t *dst = nullptr;
+			if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
+				elog(ERROR, "pg_yaap: range join grow TDC capacity copy failed");
+			CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
+		}
 	}
-	dsa_free(ctx.dsa, *root_dp);
+	PG_CATCH();
+	{
+		dsa_free(ctx.dsa, new_tdc_dp);
+		RuntimeReleaseExternalBytes(ctx, new_charged_bytes);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	const dsa_pointer old_dp = *root_dp;
+	const uint64_t old_charged = *charged_bytes_slot;
 	*root_dp = new_tdc_dp;
+	*charged_bytes_slot = new_charged_bytes;
+	if (DsaPointerIsValid(old_dp))
+		dsa_free(ctx.dsa, old_dp);
+	if (old_charged > 0)
+		RuntimeReleaseExternalBytes(ctx, old_charged);
 	return new_tdc;
 }
 
@@ -697,23 +783,40 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(payload_dp))
 		return;
 
-	payload_dp = dsa_allocate0(ctx.dsa, sizeof(RangeJoinSharedPayload));
+	payload_dp = YaapDsaAllocateZero(ctx.dsa, sizeof(RangeJoinSharedPayload));
 	RangeJoinSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
+	payload->global_tdc_charged_bytes = 0;
+	payload->finalize_charged_bytes = 0;
 	payload->local_state_slot_count = EffectiveWorkerCount(ctx);
 	payload->finalized = false;
 	payload->mode = n_preds_;
 	pg_atomic_init_u32(&payload->release_state, 0);
 	payload->combined_row_count = 0;
 	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-	payload->local_build_registry_dp = dsa_allocate0(
+	payload->local_build_registry_dp = YaapDsaAllocateZero(
 		ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(RangeJoinLocalBuildRegistryEntry));
 
 	const uint32_t global_row_capacity = std::min<uint32_t>(
 		std::max<uint32_t>(1024u, max_rows_), kInitialRangeJoinRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(right_layout, global_row_capacity);
-	payload->build_rows_dp = TupleDataCollectionAllocate(
-		ctx.dsa, global_row_capacity, right_layout->row_width, heap_capacity);
+	PG_TRY();
+	{
+		payload->build_rows_dp = AllocateChargedRangeJoinTdc(
+			ctx,
+			global_row_capacity,
+			right_layout->row_width,
+			heap_capacity,
+			"range join global build TDC",
+			payload->global_tdc_charged_bytes);
+	}
+	PG_CATCH();
+	{
+		FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
+		dsa_free(ctx.dsa, payload_dp);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	TupleDataCollectionInit(ResolveTdc(ctx.dsa, payload->build_rows_dp),
 	                        global_row_capacity,
 	                        right_layout->row_width,
@@ -764,6 +867,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto state = std::make_unique<RangeJoinLocalSinkState>();
 	state->build_layout_dp = global.right_layout_dp;
 	state->build_layout = global.right_layout;
+	state->registry_slot = slot;
 	if (DsaPointerIsValid(registry[slot].build_rows_dp))
 	{
 		state->build_rows_dp = registry[slot].build_rows_dp;
@@ -778,8 +882,14 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		std::max<uint32_t>(1024u, (max_rows_ + local_slot_count - 1) / local_slot_count);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(
 		state->build_layout, local_row_capacity);
-	state->build_rows_dp = TupleDataCollectionAllocate(
-		ctx.dsa, local_row_capacity, state->build_layout->row_width, heap_capacity);
+	uint64_t charged_bytes = 0;
+	state->build_rows_dp = AllocateChargedRangeJoinTdc(
+		ctx,
+		local_row_capacity,
+		state->build_layout->row_width,
+		heap_capacity,
+		"range join local build TDC",
+		charged_bytes);
 	state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 	TupleDataCollectionInit(state->build_rows,
 	                        local_row_capacity,
@@ -790,6 +900,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		elog(ERROR, "pg_yaap: range join local build rows allocation failed");
 
 	registry[slot].build_rows_dp = state->build_rows_dp;
+	registry[slot].charged_bytes = charged_bytes;
 	return state;
 }
 
@@ -826,6 +937,7 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 			pred_build_slots[k] = local.build_layout->columns[preds_[k].build_col_idx].src_col_idx;
 	}
 
+	auto &global = static_cast<RangeJoinGlobalSinkState &>(input.global_state);
 	for (uint16_t s = 0; s < in_logical; ++s)
 	{
 		const uint16_t row_idx = in.physical_row(s);
@@ -841,16 +953,27 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 		if (key_is_null)
 			continue;
 
-		if (TdcNeedsGrowForChunkRow(local.build_layout, local.build_rows, in, row_idx))
+		const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
+			local.build_layout, in, row_idx);
+		while (!TupleDataCollectionHasSpaceForAppend(local.build_rows, req_heap))
 		{
-			local.build_rows = GrowTdcCopyRows(
-				ctx, local.build_layout, local.build_layout_dp,
-				local.build_rows, local.build_rows->row_capacity + 1u, &local.build_rows_dp);
-			auto &global = static_cast<RangeJoinGlobalSinkState &>(input.global_state);
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-			if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
-				elog(ERROR, "pg_yaap: range join local registry missing after growth");
-			registry[ExecutionTaskSlot(ctx)].build_rows_dp = local.build_rows_dp;
+			const uint32_t slot = local.registry_slot != UINT32_MAX
+				? local.registry_slot
+				: ExecutionTaskSlot(ctx);
+			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
+				elog(ERROR, "pg_yaap: range join local registry missing during growth");
+			local.build_rows = GrowTdcCopyRows(
+				ctx,
+				local.build_layout,
+				local.build_layout_dp,
+				local.build_rows,
+				req_heap,
+				1u,
+				&registry[slot].build_rows_dp,
+				&registry[slot].charged_bytes,
+				"range join local build TDC");
+			local.build_rows_dp = registry[slot].build_rows_dp;
 		}
 		uint8_t *row_ptr = nullptr;
 		if (TupleDataCollectionAppendRow(local.build_rows, &row_ptr) == TDC_INVALID_ROW_INDEX)
@@ -869,8 +992,10 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (input.local_state == nullptr)
 		elog(ERROR, "pg_yaap: range join combine local state missing");
 	auto &local = static_cast<RangeJoinLocalSinkState &>(*input.local_state);
-	if (local.build_rows == nullptr || global.payload == nullptr)
-		elog(ERROR, "pg_yaap: range join combine build rows missing");
+	if (global.payload == nullptr)
+		elog(ERROR, "pg_yaap: range join combine global payload missing");
+	if (local.build_rows == nullptr || !DsaPointerIsValid(local.build_rows_dp))
+		return SinkCombineResultType::FINISHED;
 
 	const uint32_t local_row_count = pg_atomic_read_u32(&local.build_rows->row_count);
 	uint32_t row_idx = 0;
@@ -887,13 +1012,20 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				for (; row_idx < batch_end; ++row_idx)
 				{
 					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
-					while (TdcNeedsGrowForStoredRow(global.right_layout, global.build_rows,
-					                                local.build_rows, src_row))
+					const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
+						global.right_layout, local.build_rows, src_row);
+					while (!TupleDataCollectionHasSpaceForAppend(global.build_rows, req_heap))
 					{
 						global.build_rows = GrowTdcCopyRows(
-							ctx, global.right_layout, global.right_layout_dp,
-							global.build_rows, global.build_rows->row_capacity + 1u,
-							&global.payload->build_rows_dp);
+							ctx,
+							global.right_layout,
+							global.right_layout_dp,
+							global.build_rows,
+							req_heap,
+							batch_end - row_idx,
+							&global.payload->build_rows_dp,
+							&global.payload->global_tdc_charged_bytes,
+							"range join global build TDC");
 					}
 					uint8_t *dst_row = nullptr;
 					if (TupleDataCollectionAppendRow(global.build_rows, &dst_row) == TDC_INVALID_ROW_INDEX)
@@ -910,8 +1042,27 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		PG_END_TRY();
 		LWLockRelease(&global.payload->mutex);
 	}
-	pg_atomic_write_u32(&local.build_rows->row_count, 0);
-	pg_atomic_write_u32(&local.build_rows->heap_used, 0);
+
+	/* Release worker-local build TDC immediately so duplicate build memory is
+	 * reclaimed before Finalize allocates L1/L2/P index arrays. */
+	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
+	const uint32_t slot = local.registry_slot != UINT32_MAX
+		? local.registry_slot
+		: ExecutionTaskSlot(ctx);
+	if (registry != nullptr && slot < global.payload->local_state_slot_count)
+	{
+		const uint64_t released_bytes = registry[slot].charged_bytes;
+		registry[slot].charged_bytes = 0;
+		FreeDsaPointerIfValid(ctx.dsa, &registry[slot].build_rows_dp);
+		if (released_bytes > 0)
+			RuntimeReleaseExternalBytes(ctx, released_bytes);
+	}
+	else
+	{
+		FreeDsaPointerIfValid(ctx.dsa, &local.build_rows_dp);
+	}
+	local.build_rows_dp = InvalidDsaPointer;
+	local.build_rows = nullptr;
 	return SinkCombineResultType::FINISHED;
 }
 
@@ -952,14 +1103,16 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 	/* 1. Sort L1 by pred[0] and precompute 8-byte prefix words. */
 	const SortKeyDesc sk1 = MakeSortKeyForPred(preds_[0]);
-	global.payload->sorted_l1_dp = dsa_allocate(ctx.dsa, static_cast<size_t>(M) * sizeof(uint32_t));
+	global.payload->sorted_l1_dp = AllocateChargedRangeJoinIndexArray(
+		ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join L1 index");
 	auto *l1 = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->sorted_l1_dp));
 	for (uint32_t i = 0; i < M; ++i)
 		l1[i] = i;
 	PrefixSortTdcIndices(layout, &sk1, 1, build_rows, l1, M);
 
 	const PrefixSortPlan plan1 = PrefixSortPlan::Build(layout, &sk1, 1, &kNoNull, nullptr, nullptr, 1);
-	global.payload->prefix_l1_dp = dsa_allocate(ctx.dsa, static_cast<size_t>(M) * sizeof(uint64_t));
+	global.payload->prefix_l1_dp = AllocateChargedRangeJoinIndexArray(
+		ctx, global.payload, static_cast<size_t>(M) * sizeof(uint64_t), "range join L1 prefixes");
 	auto *prefix_l1 = static_cast<uint64_t *>(dsa_get_address(ctx.dsa, global.payload->prefix_l1_dp));
 	for (uint32_t i = 0; i < M; ++i)
 		plan1.EncodeTdcRow<1>(layout, heap_base, TupleDataCollectionGetRowConst(build_rows, l1[i]), &prefix_l1[i]);
@@ -968,14 +1121,16 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	if (n_preds_ == 2)
 	{
 		const SortKeyDesc sk2 = MakeSortKeyForPred(preds_[1]);
-		global.payload->sorted_l2_dp = dsa_allocate(ctx.dsa, static_cast<size_t>(M) * sizeof(uint32_t));
+		global.payload->sorted_l2_dp = AllocateChargedRangeJoinIndexArray(
+			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join L2 index");
 		auto *l2 = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->sorted_l2_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			l2[i] = i;
 		PrefixSortTdcIndices(layout, &sk2, 1, build_rows, l2, M);
 
 		const PrefixSortPlan plan2 = PrefixSortPlan::Build(layout, &sk2, 1, &kNoNull, nullptr, nullptr, 1);
-		global.payload->prefix_l2_dp = dsa_allocate(ctx.dsa, static_cast<size_t>(M) * sizeof(uint64_t));
+		global.payload->prefix_l2_dp = AllocateChargedRangeJoinIndexArray(
+			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint64_t), "range join L2 prefixes");
 		auto *prefix_l2 = static_cast<uint64_t *>(dsa_get_address(ctx.dsa, global.payload->prefix_l2_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			plan2.EncodeTdcRow<1>(layout, heap_base, TupleDataCollectionGetRowConst(build_rows, l2[i]), &prefix_l2[i]);
@@ -985,7 +1140,8 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		for (uint32_t j = 0; j < M; ++j)
 			inv_l2[l2[j]] = j;
 
-		global.payload->perm_p_dp = dsa_allocate(ctx.dsa, static_cast<size_t>(M) * sizeof(uint32_t));
+		global.payload->perm_p_dp = AllocateChargedRangeJoinIndexArray(
+			ctx, global.payload, static_cast<size_t>(M) * sizeof(uint32_t), "range join permutation P");
 		auto *perm_p = static_cast<uint32_t *>(dsa_get_address(ctx.dsa, global.payload->perm_p_dp));
 		for (uint32_t i = 0; i < M; ++i)
 			perm_p[i] = inv_l2[l1[i]];
@@ -1036,11 +1192,16 @@ ExecRangeJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	if (!pg_atomic_compare_exchange_u32(&payload->release_state, &expected, 1))
 		return;
 
+	uint64_t total_released = 0;
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	if (registry != nullptr)
 	{
 		for (uint32_t i = 0; i < payload->local_state_slot_count; ++i)
+		{
 			FreeDsaPointerIfValid(ctx.dsa, &registry[i].build_rows_dp);
+			total_released += registry[i].charged_bytes;
+			registry[i].charged_bytes = 0;
+		}
 	}
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 	FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
@@ -1049,6 +1210,11 @@ ExecRangeJoin::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	FreeDsaPointerIfValid(ctx.dsa, &payload->perm_p_dp);
 	FreeDsaPointerIfValid(ctx.dsa, &payload->prefix_l1_dp);
 	FreeDsaPointerIfValid(ctx.dsa, &payload->prefix_l2_dp);
+	total_released += payload->global_tdc_charged_bytes + payload->finalize_charged_bytes;
+	payload->global_tdc_charged_bytes = 0;
+	payload->finalize_charged_bytes = 0;
+	if (total_released > 0)
+		RuntimeReleaseExternalBytes(ctx, total_released);
 
 	ClearSharedPayloadOnDescriptor(this);
 	shared_payload_dp_ = InvalidDsaPointer;

@@ -32,6 +32,7 @@ public:
 	const TupleDataLayout *build_layout = nullptr;
 	TupleDataCollection   *build_rows = nullptr;
 	uint64_t               build_input_rows = 0;
+	uint32_t               registry_slot = UINT32_MAX;
 };
 
 /*

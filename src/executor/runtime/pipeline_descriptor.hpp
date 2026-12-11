@@ -740,11 +740,15 @@ struct CrossProductSharedPayload {
 
 struct RangeJoinLocalBuildRegistryEntry {
 	dsa_pointer build_rows_dp;
+	uint64_t    charged_bytes;
 	uint32_t    row_count;
+	uint32_t    _pad0;
 };
 
 struct RangeJoinSharedPayload {
 	LWLock           mutex;
+	uint64_t         global_tdc_charged_bytes;
+	uint64_t         finalize_charged_bytes;
 	uint32_t         local_state_slot_count;
 	bool             finalized;
 	uint8_t          mode; /* 1 = PMJ, 2 = IEJoin */
@@ -758,6 +762,18 @@ struct RangeJoinSharedPayload {
 	dsa_pointer      perm_p_dp;
 	dsa_pointer      prefix_l1_dp;
 	dsa_pointer      prefix_l2_dp;
+};
+
+struct TopNSharedPayload {
+	LWLock           mutex;
+	pg_atomic_uint64 global_worst_w0;
+	dsa_pointer      tdc_dp;
+	dsa_pointer      tie_tdc_dp;
+	dsa_pointer      sort_indices_dp;
+	bool             finalized;
+	bool             with_ties;
+	uint8_t          _pad[2];
+	uint32_t         offset_rows;
 };
 
 inline constexpr uint32_t kMaxOutputRingSlots = 32;

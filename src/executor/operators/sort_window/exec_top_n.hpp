@@ -27,18 +27,7 @@ struct TopNHeapEntry {
 };
 static_assert(sizeof(TopNHeapEntry) == 16);
 
-struct TopNSharedPayload
-{
-	LWLock           mutex;
-	pg_atomic_uint64 global_worst_w0;
-	dsa_pointer      tdc_dp;
-	dsa_pointer      tie_tdc_dp;
-	dsa_pointer      sort_indices_dp;
-	bool             finalized;
-	bool             with_ties;
-	uint8_t          _pad[2];
-	uint32_t         offset_rows;
-};
+/* TopNSharedPayload is defined in runtime/pipeline_descriptor.hpp. */
 
 class TopNGlobalState final : public GlobalSinkState, public GlobalSourceState {
 public:

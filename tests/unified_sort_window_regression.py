@@ -852,6 +852,68 @@ ANALYZE {t_dim};
             expect_plan_substr='RANGE_JOIN',
         )
 
+        # 13c. RangeJoin heap-only TDC growth with large (>100 KB) strings across SinkChunk & Combine
+        t_rj_big_l = f'{SCHEMA}.rj_bigstr_l'
+        t_rj_big_r = f'{SCHEMA}.rj_bigstr_r'
+        run_psql(f"""
+        CREATE TABLE {t_rj_big_l} (
+            id  int NOT NULL,
+            s   int NOT NULL,
+            e   int NOT NULL
+        );
+        CREATE TABLE {t_rj_big_r} (
+            id      int NOT NULL,
+            s       int NOT NULL,
+            e       int NOT NULL,
+            big_txt text NOT NULL
+        );
+        ALTER TABLE {t_rj_big_r} ALTER COLUMN big_txt SET STORAGE PLAIN;
+        INSERT INTO {t_rj_big_l}
+        SELECT g, g * 3, g * 3 + 10
+        FROM generate_series(1, 24) AS g;
+
+        INSERT INTO {t_rj_big_r}
+        SELECT
+            g,
+            g * 3 + 2,
+            g * 3 + 12,
+            'hdr_' || lpad(g::text, 4, '0') || '_' || repeat(chr(97 + (g % 26)), 3500)
+        FROM generate_series(1, 60) AS g;
+        ANALYZE {t_rj_big_l};
+        ANALYZE {t_rj_big_r};
+        """)
+
+        # Concatenate big_txt 36x (~126 KB per row > 98 KB initial TDC heap capacity) on the build subquery
+        # so both SinkChunk and Combine must grow TDC string heap while row_count (60) << row_capacity (1024).
+        assert_parity(
+            'range_join_iejoin_large_strings_heap_only_tdc_growth',
+            f"""
+            WITH r_wide AS (
+                SELECT id, s, e, repeat(big_txt, 36) AS huge_payload
+                FROM {t_rj_big_r}
+            )
+            SELECT l.id, r.id, length(r.huge_payload), md5(r.huge_payload)
+            FROM {t_rj_big_l} l
+            JOIN r_wide r ON l.s < r.e AND l.e > r.s
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4; SET pg_yaap.memory_limit = '128MB';",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        # 12b. Top-N dynamic filter adaptive sleep/re-probe on worst-case monotonic tightening scans
+        assert_parity(
+            'topn_dyn_filter_worst_case_monotonic_tightening_adaptive_bypass',
+            f"""
+            SELECT id, grp, s_short
+            FROM {t_big}
+            ORDER BY id DESC
+            OFFSET 5 LIMIT 25
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 1;",
+            expect_plan_substr='TOP_N',
+        )
+
         print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
     finally:
         run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')
