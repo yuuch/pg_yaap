@@ -660,6 +660,198 @@ ANALYZE {t_dim};
             expect_plan_substr='TOP_N',
         )
 
+        # 13. Milestone 3: Dedicated Range Join (PMJ & IEJoin)
+        t_iv_l = f'{SCHEMA}.iv_left'
+        t_iv_r = f'{SCHEMA}.iv_right'
+        t_iv_empty = f'{SCHEMA}.iv_empty'
+        run_psql(f"""
+        CREATE TABLE {t_iv_l} (
+            id      int NOT NULL,
+            s_i32   int,
+            e_i32   int,
+            v_i64   bigint,
+            v_flt   float8,
+            v_num   numeric(12, 2),
+            v_txt   text,
+            tag     int
+        );
+        CREATE TABLE {t_iv_r} (
+            id      int NOT NULL,
+            s_i32   int,
+            e_i32   int,
+            v_i64   bigint,
+            v_flt   float8,
+            v_num   numeric(12, 2),
+            v_txt   text,
+            tag     int
+        );
+        CREATE TABLE {t_iv_empty} (
+            id    int NOT NULL,
+            s_i32 int,
+            e_i32 int
+        );
+
+        INSERT INTO {t_iv_l}
+        SELECT
+            g,
+            CASE WHEN g % 23 = 0 THEN NULL ELSE ((g * 17) % 120) END,
+            CASE WHEN g % 29 = 0 THEN NULL ELSE ((g * 17) % 120) + ((g * 7) % 15) END,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 31) % 60)::bigint END,
+            CASE
+                WHEN g % 41 = 0 THEN 'NaN'::float8
+                WHEN g % 37 = 0 THEN '-0.0'::float8
+                WHEN g % 31 = 0 THEN NULL
+                ELSE ((g * 13) % 50 - 25)::float8 / 4.0
+            END,
+            CASE WHEN g % 17 = 0 THEN NULL ELSE ((g * 11) % 80)::numeric(12, 2) / 10.0 END,
+            CASE WHEN g % 13 = 0 THEN NULL ELSE 't' || lpad(((g * 5) % 40)::text, 3, '0') END,
+            g % 5
+        FROM generate_series(1, 320) AS g;
+
+        INSERT INTO {t_iv_r}
+        SELECT
+            g,
+            CASE WHEN g % 21 = 0 THEN NULL ELSE ((g * 19) % 120) END,
+            CASE WHEN g % 27 = 0 THEN NULL ELSE ((g * 19) % 120) + ((g * 11) % 18) END,
+            CASE WHEN g % 17 = 0 THEN NULL ELSE ((g * 29) % 60)::bigint END,
+            CASE
+                WHEN g % 43 = 0 THEN 'NaN'::float8
+                WHEN g % 39 = 0 THEN '0.0'::float8
+                WHEN g % 31 = 0 THEN NULL
+                ELSE ((g * 7) % 50 - 25)::float8 / 4.0
+            END,
+            CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 13) % 80)::numeric(12, 2) / 10.0 END,
+            CASE WHEN g % 11 = 0 THEN NULL ELSE 't' || lpad(((g * 7) % 40)::text, 3, '0') END,
+            g % 5
+        FROM generate_series(1, 240) AS g;
+
+        ANALYZE {t_iv_l};
+        ANALYZE {t_iv_r};
+        ANALYZE {t_iv_empty};
+        """)
+
+        # 13a. PMJ single-inequality joins across INT32/INT64/FLOAT64(NaN,-0.0)/NUMERIC/TEXT
+        assert_parity(
+            'range_join_pmj_int32_lt_high_fanout',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint), MIN(l.id), MAX(r.id)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 < r.s_i32
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_int64_ge_no_key_in_output',
+            f"""
+            SELECT COUNT(*), SUM(l.tag + r.tag)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_i64 >= r.v_i64
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_float64_le_nan_negzero',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint * 7 + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_flt <= r.v_flt
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_numeric_gt',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_num > r.v_num
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_pmj_text_lt',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.v_txt < r.v_txt
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        # 13b. IEJoin 2-predicate range overlap, closed intervals, point-in-range, residual filter
+        assert_parity(
+            'range_join_iejoin_strict_overlap',
+            f"""
+            SELECT l.id, r.id
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_closed_overlap_reversed_operands',
+            f"""
+            SELECT COUNT(*), SUM(l.id::bigint * 31 + r.id::bigint)
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON r.s_i32 <= l.e_i32 AND r.e_i32 >= l.s_i32
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_point_in_interval_mixed_strictness',
+            f"""
+            SELECT l.id, r.id, l.s_i32, r.s_i32, r.e_i32
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r ON l.s_i32 >= r.s_i32 AND l.s_i32 < r.e_i32
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_with_residual_and_3rd_inequality',
+            f"""
+            SELECT l.id, r.id
+            FROM {t_iv_l} l
+            JOIN {t_iv_r} r
+              ON l.s_i32 <= r.e_i32
+             AND l.e_i32 >= r.s_i32
+             AND l.v_num < r.v_num
+             AND l.tag <> r.tag
+            ORDER BY l.id, r.id
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
+        assert_parity(
+            'range_join_iejoin_empty_build_and_probe',
+            f"""
+            SELECT COUNT(*)
+            FROM (
+                SELECT l.id FROM {t_iv_l} l JOIN {t_iv_empty} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+                UNION ALL
+                SELECT r.id FROM {t_iv_empty} l JOIN {t_iv_r} r ON l.s_i32 < r.e_i32 AND l.e_i32 > r.s_i32
+            ) u
+            """,
+            gucs="SET pg_yaap.routing_mode = 'force'; SET pg_yaap.max_threads = 4;",
+            expect_plan_substr='RANGE_JOIN',
+        )
+
         print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
     finally:
         run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

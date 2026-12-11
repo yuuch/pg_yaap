@@ -20,6 +20,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "operators/sink/output_sink.hpp"
 #include "operators/join/exec_cross_product.hpp"
+#include "operators/join/exec_range_join.hpp"
 #include "operators/scan/exec_delim_scan.hpp"
 #include "operators/scan/exec_dummy_scan.hpp"
 #include "operators/scan/exec_materialize.hpp"
@@ -403,6 +404,21 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.cross_product.output_column_count,
 				primary_payload_dp,
 				op.body.cross_product.max_rows);
+
+		case OpKind::RANGE_JOIN:
+			return std::make_unique<ExecRangeJoin>(
+				ResolveArenaLayout(plan_image_base, plan_image_bytes, op.body.range_join.right_payload_layout),
+				ResolveArenaDsaPointer(aligned_base_dp, op.body.range_join.right_payload_layout),
+				op.body.range_join.output_columns.Resolve(plan_image_base, plan_image_bytes),
+				op.body.range_join.output_column_count,
+				op.body.range_join.filter_inputs.Resolve(plan_image_base, plan_image_bytes),
+				op.body.range_join.n_filter_inputs,
+				yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+					plan_image_base, plan_image_bytes, op.body.range_join.filter_program),
+				op.body.range_join.preds,
+				op.body.range_join.n_preds,
+				primary_payload_dp,
+				op.body.range_join.max_rows);
 	}
 
 	elog(ERROR, "pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
@@ -1003,6 +1019,7 @@ OpKindName(OpKind kind) noexcept
 		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
 		case OpKind::HASH_JOIN: return "HASH_JOIN";
 		case OpKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
+		case OpKind::RANGE_JOIN: return "RANGE_JOIN";
 		case OpKind::ORDER: return "ORDER";
 		case OpKind::TOP_N: return "TOP_N";
 		case OpKind::OUTPUT: return "OUTPUT";

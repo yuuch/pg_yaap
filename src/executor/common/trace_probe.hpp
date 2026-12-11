@@ -99,6 +99,7 @@ enum class YaapTraceLockSite : uint32_t {
 	CROSS_PRODUCT            = 5,
 	ORDER                    = 6,
 	TOP_N                    = 7,
+	RANGE_JOIN               = 8,
 };
 
 /* Bit flags for YaapTraceEvent::flags. */

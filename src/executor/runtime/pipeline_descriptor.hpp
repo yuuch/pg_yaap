@@ -89,6 +89,7 @@ enum class OpKind : uint8_t {
 	INDEX_SCAN             = 20,
 	INDEX_ONLY_SCAN        = 21,
 	STREAMING_WINDOW       = 22,
+	RANGE_JOIN             = 23,
 };
 
 enum ColumnSchemaFlags : uint8_t {
@@ -432,6 +433,34 @@ struct CrossProductOpBody {
 	uint32_t                                       max_rows;
 };
 
+enum class RangeJoinCmpOp : uint8_t {
+	LT = 0,
+	LE = 1,
+	GT = 2,
+	GE = 3,
+};
+
+struct RangeJoinPredDesc {
+	uint16_t       probe_chunk_slot;
+	uint16_t       build_col_idx;
+	RangeJoinCmpOp cmp_op;
+	uint8_t        _pad0[3];
+	Oid            collation_oid;
+};
+
+struct RangeJoinOpBody {
+	yaap::core::RelOffset                          right_payload_layout;
+	yaap::core::RelSlice<HashJoinOutputColumnDesc> output_columns;
+	yaap::core::RelSlice<HashJoinFilterInputDesc>  filter_inputs;
+	yaap::core::FlatExprProgramDesc                filter_program;
+	RangeJoinPredDesc                              preds[2];
+	uint16_t                                       output_column_count;
+	uint16_t                                       n_filter_inputs;
+	uint8_t                                        n_preds;
+	uint8_t                                        _pad0[3];
+	uint32_t                                       max_rows;
+};
+
 /* -------------------------------------------------------------------------
  * Per-operator mutable shared payload PODs (DSA-resident at execution time).
  * ------------------------------------------------------------------------- */
@@ -697,6 +726,28 @@ struct CrossProductSharedPayload {
 	uint32_t         segment_row_count;
 	bool             segment_backed;
 	uint8_t          _segment_pad[3];
+};
+
+struct RangeJoinLocalBuildRegistryEntry {
+	dsa_pointer build_rows_dp;
+	uint32_t    row_count;
+};
+
+struct RangeJoinSharedPayload {
+	LWLock           mutex;
+	uint32_t         local_state_slot_count;
+	bool             finalized;
+	uint8_t          mode; /* 1 = PMJ, 2 = IEJoin */
+	uint8_t          _pad0[2];
+	pg_atomic_uint32 release_state;
+	uint32_t         combined_row_count;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      sorted_l1_dp;
+	dsa_pointer      sorted_l2_dp;
+	dsa_pointer      perm_p_dp;
+	dsa_pointer      prefix_l1_dp;
+	dsa_pointer      prefix_l2_dp;
 };
 
 inline constexpr uint32_t kMaxOutputRingSlots = 32;
@@ -1108,6 +1159,7 @@ struct OpDescriptor {
 		HashAggOpBody      perfect_hash_agg;
 		HashJoinOpBody     hash_join;
 		CrossProductOpBody cross_product;
+		RangeJoinOpBody    range_join;
 		OrderOpBody        order;
 		TopNOpBody         top_n;
 		OutputOpBody       output;
