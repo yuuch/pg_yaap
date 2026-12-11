@@ -3,6 +3,7 @@ extern "C" {
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
+#include "mb/pg_wchar.h"
 #include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -503,7 +504,7 @@ PgEdgeCodec::IsPgSingleByteCharType(Oid type_oid, int32 typmod) noexcept
 		return true;
 	if (type_oid != BPCHAROID || typmod < VARHDRSZ)
 		return false;
-	return (typmod - VARHDRSZ) == 1;
+	return (typmod - VARHDRSZ) == 1 && pg_database_encoding_max_length() == 1;
 }
 
 bool PgEdgeCodec::IsPgDateOid(Oid oid) noexcept { return oid == DATEOID; }
@@ -973,7 +974,9 @@ PgEdgeCodec::TryBindLogicalTypeFallback(Oid type_oid,
 	{
 		case PhysicalType::INT8:
 			if (is_single_byte_char)
-				return (type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Bpchar(1);
+				return (type_oid == CHAROID)
+					? LogicalType::Tinyint()
+					: LogicalType::Bpchar(1, 0, LogicalType::kFullCaps, true);
 			return (type_oid == CHAROID) ? LogicalType::Tinyint() : LogicalType::Boolean();
 		case PhysicalType::INT16:
 			return LogicalType::Smallint();

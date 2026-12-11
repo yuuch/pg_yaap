@@ -256,6 +256,7 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 	if (pg_yaap_trace_execution_path)
 		elog(LOG, "pg_yaap_path: path=pipeline detail=yaap_pipeline");
 
+	CHECK_FOR_INTERRUPTS();
 	return true;
 }
 

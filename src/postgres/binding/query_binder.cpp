@@ -1,10 +1,111 @@
 #include "postgres/binding/query_binder_internal.hpp"
 
+extern "C" bool contain_agg_clause(::Node *clause);
+
 namespace yaap::postgres {
 
 using namespace binder_detail;
 
 namespace {
+
+bool
+SubtreeContainsVarsAboveLevel(::Node *node, int sublevels_up)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, Var))
+		return static_cast<int>(reinterpret_cast<const ::Var *>(node)->varlevelsup) > sublevels_up;
+	if (IsA(node, Query))
+	{
+		int next_level = sublevels_up + 1;
+		return query_tree_walker(
+			reinterpret_cast<::Query *>(node),
+			+[](::Node *n, void *ctx) -> bool {
+				return SubtreeContainsVarsAboveLevel(n, *static_cast<const int *>(ctx));
+			},
+			&next_level,
+			0);
+	}
+	return expression_tree_walker(
+		node,
+		+[](::Node *n, void *ctx) -> bool {
+			return SubtreeContainsVarsAboveLevel(n, *static_cast<const int *>(ctx));
+		},
+		&sublevels_up);
+}
+
+bool
+HavingClauseBlocksWhereTransfer(::Node *node, ::Query *query)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, WindowFunc))
+		return true;
+	if (IsA(node, Var) && query != nullptr)
+	{
+		const auto *var = reinterpret_cast<const ::Var *>(node);
+		if (var->varlevelsup == 0 && var->varno > 0 &&
+			var->varno <= static_cast<Index>(list_length(query->rtable)))
+		{
+			auto *rte = static_cast<::RangeTblEntry *>(list_nth(query->rtable, var->varno - 1));
+			if (::Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))
+			{
+				if (contain_agg_clause(gexpr) ||
+					contain_volatile_functions(gexpr) ||
+					HavingClauseBlocksWhereTransfer(gexpr, query))
+					return true;
+			}
+		}
+	}
+	if (IsA(node, SubLink))
+	{
+		auto *sl = reinterpret_cast<::SubLink *>(node);
+		/* Mirror PostgreSQL planner.c: only uncorrelated EXPR/MULTIEXPR/ARRAY/EXISTS
+		 * SubLinks become InitPlan Params (where contain_subplans() is false and
+		 * HAVING clauses move to WHERE); correlated SubLinks and ANY/ALL/ROWCOMPARE
+		 * remain SubPlans in HAVING. */
+		if (sl->subLinkType != EXPR_SUBLINK &&
+			sl->subLinkType != MULTIEXPR_SUBLINK &&
+			sl->subLinkType != ARRAY_SUBLINK &&
+			sl->subLinkType != EXISTS_SUBLINK)
+			return true;
+		if (sl->subselect == nullptr || SubtreeContainsVarsAboveLevel(sl->subselect, -1))
+			return true;
+		return HavingClauseBlocksWhereTransfer(sl->testexpr, query);
+	}
+	return expression_tree_walker(
+		node,
+		+[](::Node *n, void *ctx) -> bool {
+			return HavingClauseBlocksWhereTransfer(n, static_cast<::Query *>(ctx));
+		},
+		query);
+}
+
+void
+FlattenPgAndConjuncts(::Node *qual, std::vector<::Node *> &out)
+{
+	if (qual == nullptr)
+		return;
+	if (IsA(qual, List))
+	{
+		ListCell *lc = nullptr;
+		foreach(lc, reinterpret_cast<::List *>(qual))
+			FlattenPgAndConjuncts(static_cast<::Node *>(lfirst(lc)), out);
+		return;
+	}
+	if (IsA(qual, BoolExpr))
+	{
+		auto *b = reinterpret_cast<::BoolExpr *>(qual);
+		if (b->boolop == AND_EXPR)
+		{
+			ListCell *lc = nullptr;
+			foreach(lc, b->args)
+				FlattenPgAndConjuncts(static_cast<::Node *>(lfirst(lc)), out);
+			return;
+		}
+	}
+	out.push_back(qual);
+}
 
 std::vector<TargetEntry *>
 CollectExtraProjJunkTargetEntries(::Query *pg_query)
@@ -658,16 +759,108 @@ QueryBinder::BindQuery(::Query *pg_query)
 			throw yaap::UnsupportedQueryException("Failed to bind FROM list");
 	}
 
-	if (pg_query->jointree->quals != nullptr)
+	std::vector<::Node *> having_where_nodes;
+	std::vector<::Node *> having_keep_nodes;
+	bool split_having = false;
+	if (pg_query->havingQual != nullptr && pg_query->setOperations == nullptr)
 	{
-		auto filter_expr = BindExpression(pg_query->jointree->quals);
-		if (!filter_expr)
-			throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
-		plan = BindFilterWithSubqueries(*this, std::move(plan), std::move(filter_expr));
+		split_having = true;
+		std::vector<::Node *> raw_having;
+		FlattenPgAndConjuncts(pg_query->havingQual, raw_having);
+		const bool move_without_keep =
+			(pg_query->groupClause != NIL && pg_query->groupingSets == NIL);
+		for (::Node *hc : raw_having)
+		{
+			if (hc == nullptr)
+				continue;
+			const bool transferable = InvokePgKernelCall([&]() {
+				if (contain_agg_clause(hc) ||
+					contain_volatile_functions(hc) ||
+					HavingClauseBlocksWhereTransfer(hc, pg_query))
+					return false;
+				if (pg_query->groupClause != NIL && pg_query->groupingSets != NIL &&
+					contain_var_clause(hc))
+					return false;
+				return true;
+			});
+			if (!transferable)
+			{
+				having_keep_nodes.push_back(hc);
+			}
+			else if (move_without_keep)
+			{
+				having_where_nodes.push_back(hc);
+			}
+			else
+			{
+				having_where_nodes.push_back(hc);
+				having_keep_nodes.push_back(hc);
+			}
+		}
+	}
+
+	if (pg_query->jointree->quals != nullptr || !having_where_nodes.empty())
+	{
+		std::vector<std::unique_ptr<yaap::Expression>> where_parts;
+		if (pg_query->jointree->quals != nullptr)
+		{
+			auto filter_expr = BindExpression(pg_query->jointree->quals);
+			if (!filter_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
+			where_parts.push_back(std::move(filter_expr));
+		}
+		for (::Node *hw : having_where_nodes)
+		{
+			auto hw_expr = BindExpression(hw);
+			if (!hw_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind transferred HAVING condition");
+			where_parts.push_back(std::move(hw_expr));
+		}
+		std::unique_ptr<yaap::Expression> combined_where;
+		if (where_parts.size() == 1)
+		{
+			combined_where = std::move(where_parts[0]);
+		}
+		else
+		{
+			auto conj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+			conj->return_type = LogicalType::Boolean();
+			conj->children = std::move(where_parts);
+			combined_where = std::move(conj);
+		}
+		plan = BindFilterWithSubqueries(*this, std::move(plan), std::move(combined_where), /*allow_onetime_gate=*/true);
 	}
 
 	plan = BindAggregate(pg_query, std::move(plan));
-	plan = BindHaving(pg_query, std::move(plan));
+	if (!split_having)
+	{
+		plan = BindHaving(pg_query, std::move(plan));
+	}
+	else if (!having_keep_nodes.empty())
+	{
+		std::unique_ptr<yaap::Expression> rem_having;
+		if (having_keep_nodes.size() == 1)
+		{
+			rem_having = BindExpression(having_keep_nodes[0]);
+			if (!rem_having)
+				throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
+		}
+		else
+		{
+			auto conj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::AND);
+			conj->return_type = LogicalType::Boolean();
+			for (::Node *hk : having_keep_nodes)
+			{
+				auto hk_expr = BindExpression(hk);
+				if (!hk_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
+				conj->children.push_back(std::move(hk_expr));
+			}
+			rem_having = std::move(conj);
+		}
+		rem_having = RewriteToProducedBinding(plan.get(), std::move(rem_having));
+		plan = BindFilterWithSubqueries(*this, std::move(plan), std::move(rem_having));
+	}
 	plan = BindWindow(pg_query, std::move(plan));
 	plan = BindProjection(pg_query, std::move(plan));
 	plan = BindDistinct(pg_query, std::move(plan));

@@ -389,7 +389,8 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 									  uint32_t result_collid,
 									  const std::vector<LogicalType> &arg_types,
 									  TypeRegistry &reg,
-									  bool force_cstring_return)
+									  bool force_cstring_return,
+									  bool func_variadic)
 {
 	if (!OidIsValid(static_cast<Oid>(func_oid)) || arg_types.size() > kSigMaxInlineArgs)
 		throw yaap::UnsupportedQueryException(
@@ -407,6 +408,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	const bool is_strict = proc->proisstrict;
 	const bool is_leakproof = proc->proleakproof;
 	const bool has_support = OidIsValid(proc->prosupport);
+	const Oid provariadic = proc->provariadic;
 	const int pronargs = proc->pronargs;
 	std::vector<Oid> proc_arg_oids(pronargs);
 	for (int i = 0; i < pronargs; ++i)
@@ -418,9 +420,29 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 			"Unsupported query shape: function '" + func_name +
 			"' is not parallel-safe/non-volatile scalar");
 
-	if (static_cast<size_t>(pronargs) != arg_types.size())
+	const bool is_variadic_any = (provariadic == ANYOID && pronargs >= 1);
+	const size_t fixed_nargs = is_variadic_any
+		? static_cast<size_t>(pronargs - 1)
+		: static_cast<size_t>(pronargs);
+	if (is_variadic_any)
+	{
+		if (func_variadic)
+		{
+			if (arg_types.size() != static_cast<size_t>(pronargs))
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: explicit VARIADIC arity mismatch for " + func_name);
+		}
+		else if (arg_types.size() < fixed_nargs)
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported query shape: insufficient args for variadic " + func_name);
+		}
+	}
+	else if (static_cast<size_t>(pronargs) != arg_types.size())
+	{
 		throw yaap::UnsupportedQueryException(
 			"Unsupported query shape: variadic/mismatched proc args for " + func_name);
+	}
 
 	TypeBindResult ret_bind;
 	if (force_cstring_return)
@@ -436,24 +458,23 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	{
 		ret_bind = TypeBinder::BindType(result_type_oid, result_typmod, result_collid, reg);
 		/*
-		 * A function returning an unconstrained NUMERIC keeps the wide (128-bit)
-		 * representation when it is fed a wide decimal: it may pass an infinite
-		 * argument through (round(EXTRACT(year FROM 'infinity'::timestamp), 2) is
-		 * Infinity in PostgreSQL), which the 64-bit bank cannot hold.
+		 * Host functions returning an unconstrained NUMERIC (e.g. factorial,
+		 * to_number, power, round on +/-Infinity) can produce magnitudes >= 10^15
+		 * or special +/-Infinity/NaN values even when all inputs are non-wide
+		 * integers, strings, or narrow decimals; always use the 128-bit bank.
 		 */
 		if (result_type_oid == NUMERICOID && result_typmod < VARHDRSZ &&
 			ret_bind.logical_type.id == LogicalTypeId::DECIMAL)
 		{
-			bool wide_arg = false;
-			for (const LogicalType &at : arg_types)
-				wide_arg = wide_arg || (at.id == LogicalTypeId::DECIMAL && at.precision > 18);
-			if (wide_arg)
-				ret_bind = TypeBinder::BindType(
-					NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
+			ret_bind = TypeBinder::BindType(
+				NUMERICOID, PgMakeNumericTypmod(38, yaap::core::kDefaultNumericScale), result_collid, reg);
+			ret_bind.logical_type.flags |= yaap::core::kFlagUnconstrainedDecimal;
+			ret_bind.codec.pg_typmod = -1;
 		}
 	}
 
 	PgFuncBindingPayload payload{};
+	std::memset(&payload, 0, sizeof(payload));
 	payload.func_oid = func_oid;
 	payload.input_collid = input_collid;
 	payload.return_codec = ret_bind.codec;
@@ -461,6 +482,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.fn_strict = is_strict ? 1 : 0;
 	payload.provolatile = static_cast<uint8_t>(provol);
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
+	payload.fn_variadic = func_variadic ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
 	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
@@ -488,8 +510,16 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 
 	for (size_t i = 0; i < arg_types.size(); ++i)
 	{
-		if (!IsPolymorphicType(proc_arg_oids[i]))
-			(void) TypeBinder::BindType(proc_arg_oids[i], -1, input_collid, reg);
+		if (!is_variadic_any || i < fixed_nargs)
+		{
+			if (!IsPolymorphicType(proc_arg_oids[i]))
+				(void) TypeBinder::BindType(proc_arg_oids[i], -1, input_collid, reg);
+		}
+		else if (!arg_types[i].IsValid() || !arg_types[i].IsPassThroughSafe())
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported query shape: unsupported variadic arg type for " + func_name);
+		}
 		if (arg_types[i].id == LogicalTypeId::TIMESTAMPTZ ||
 			arg_types[i].id == LogicalTypeId::TIMETZ)
 			env_deps |= kFuncEnvDepTimezone;
@@ -559,7 +589,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 							 uint32_t result_collid,
 							 uint32_t input_collid,
 							 std::vector<std::unique_ptr<yaap::Expression>> children,
-							 TypeRegistry &reg)
+							 TypeRegistry &reg,
+							 bool func_variadic)
 {
 	/* Result typmod used when the call falls through to the host adapter. */
 	int32_t host_result_typmod = result_typmod;
@@ -1219,7 +1250,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	}
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
 	BoundFunction bf = MakeHostScalarBinding(
-		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid, arg_types, reg);
+		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
+		arg_types, reg, /*force_cstring_return=*/false, func_variadic);
 	/* The binding's own result type: MakeHostScalarBinding may have widened an
 	 * unconstrained NUMERIC result to the 128-bit bank. */
 	const LogicalType ret_lt = bf.signature.return_type.IsValid()

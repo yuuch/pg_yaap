@@ -490,6 +490,7 @@ UpdateGenericCallbackAgg(const TdcAggregateDesc &agg,
 		const bool n1 = ReadGenericCallbackSlotBytes(chunk, agg.src_col_idx, row_idx, agg.input_phys, buf1);
 		const bool n2 = ReadGenericCallbackSlotBytes(chunk, agg.src_col2_idx, row_idx, agg.input2_phys, buf2);
 		fn->update2(row_ptr + agg.offset, n1 ? nullptr : buf1, n1, n2 ? nullptr : buf2, n2);
+		CheckGenericCallbackAggOverflow(fn, row_ptr + agg.offset);
 		return;
 	}
 	UpdateGenericCallbackFromChunkSlot(fn, row_ptr + agg.offset, chunk, agg.src_col_idx, row_idx, agg.input_phys);

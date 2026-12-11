@@ -783,10 +783,46 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (func->funcretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning function");
 
-		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, func->args))
+		::List *effective_args = func->args;
+		bool has_named_arg = false;
+		ListCell *nalc = nullptr;
+		foreach(nalc, func->args)
 		{
-			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 0)));
-			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(func->args, 2)));
+			if (lfirst(nalc) != nullptr && IsA(lfirst(nalc), NamedArgExpr))
+			{
+				has_named_arg = true;
+				break;
+			}
+		}
+		ScopedSysCacheTuple proc_tup =
+			ScopedSysCacheTuple::Search1(PROCOID, ObjectIdGetDatum(func->funcid));
+		if (proc_tup.valid())
+		{
+			Form_pg_proc proc = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup.get()));
+			const int nargs = list_length(func->args);
+			if (has_named_arg && nargs > proc->pronargs)
+			{
+				proc_tup.Reset();
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: named-argument call exceeds pg_proc pronargs");
+			}
+			const bool need_defaults =
+				(proc->pronargdefaults > 0 && nargs < proc->pronargs);
+			if ((has_named_arg || need_defaults) && nargs <= proc->pronargs)
+			{
+				effective_args = InvokePgKernelCall([&]() {
+					::List *copied = static_cast<::List *>(copyObjectImpl(func->args));
+					return expand_function_arguments(
+						copied, false, func->funcresulttype, proc_tup.get());
+				});
+			}
+			proc_tup.Reset();
+		}
+
+		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, effective_args))
+		{
+			auto base_expr = BindExpression(static_cast<::Node *>(list_nth(effective_args, 0)));
+			auto len_expr = BindExpression(static_cast<::Node *>(list_nth(effective_args, 2)));
 			if (!base_expr || !len_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind substring prefix arguments");
 			const LogicalType ret_lt = TypeBinder::BindType(
@@ -806,9 +842,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		/* Preserve lightweight constant cast folding for numeric/int literals when safe in range */
-		if (list_length(func->args) == 1 && IsA(linitial(func->args), Const))
+		if (list_length(effective_args) == 1 && IsA(linitial(effective_args), Const))
 		{
-			Const *c0 = static_cast<Const *>(linitial(func->args));
+			Const *c0 = static_cast<Const *>(linitial(effective_args));
 			if ((func->funcid == F_NUMERIC_INT2 ||
 				 func->funcid == F_NUMERIC_INT4 ||
 				 func->funcid == F_NUMERIC_INT8) &&
@@ -858,7 +894,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
 		ListCell *lc;
-		foreach(lc, func->args)
+		foreach(lc, effective_args)
 		{
 			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!ch)
@@ -873,7 +909,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			static_cast<uint32_t>(func->funccollid),
 			static_cast<uint32_t>(func->inputcollid),
 			std::move(translated_args),
-			type_registry_);
+			type_registry_,
+			static_cast<bool>(func->funcvariadic));
 	}
 
 	if (IsA(pg_expr, OpExpr))
@@ -1319,6 +1356,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr operator proc not parallel-safe non-volatile binary");
 
 		PgScalarArrayOpPayload payload{};
+		std::memset(&payload, 0, sizeof(payload));
 		payload.magic = kPgHostScalarArrayOpMagic;
 		payload.op_func_oid = static_cast<uint32_t>(opfuncid);
 		payload.input_collid = static_cast<uint32_t>(saop->inputcollid);
@@ -1529,6 +1567,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		PgArrayConstructPayloadHeader hdr{};
+		std::memset(&hdr, 0, sizeof(hdr));
 		hdr.magic = kPgHostArrayConstructMagic;
 		hdr.elem_type_oid = static_cast<uint32_t>(arr->element_typeid);
 		hdr.array_type_oid = static_cast<uint32_t>(arr->array_typeid);
@@ -1603,6 +1642,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			});
 
 			RowComparePairMeta meta{};
+			std::memset(&meta, 0, sizeof(meta));
 			meta.last_opno = static_cast<uint32_t>(opno);
 			meta.last_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(opno); }));
 			meta.input_collid = static_cast<uint32_t>(inputcollid);
@@ -2134,10 +2174,77 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 		if (sublink->subselect != nullptr && IsA(sublink->subselect, Query))
 		{
+			{
+				ScopedPallocPtr<char> subq_str(InvokePgKernelCall([&]() {
+					return nodeToString(sublink->subselect);
+				}));
+				if (subq_str)
+					subquery_expr->subplan_semantic_key = subq_str.get();
+			}
+			::Query *sub_q = reinterpret_cast<::Query *>(sublink->subselect);
+			if (sublink->subLinkType == EXISTS_SUBLINK &&
+				sub_q->commandType == CMD_SELECT &&
+				sub_q->setOperations == nullptr &&
+				!sub_q->hasAggs &&
+				sub_q->groupingSets == NIL &&
+				!sub_q->hasWindowFuncs &&
+				!sub_q->hasTargetSRFs &&
+				!sub_q->hasModifyingCTE &&
+				sub_q->havingQual == nullptr &&
+				sub_q->limitOffset == nullptr &&
+				sub_q->rowMarks == NIL &&
+				!sub_q->hasGroupRTE)
+			{
+				bool limit_simplifiable = true;
+				if (sub_q->limitCount != nullptr)
+				{
+					limit_simplifiable = false;
+					const ::Node *ln = sub_q->limitCount;
+					if (IsA(ln, RelabelType))
+						ln = reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(ln)->arg);
+					if (IsA(ln, FuncExpr))
+					{
+						const auto *lfn = reinterpret_cast<const ::FuncExpr *>(ln);
+						if ((lfn->funcid == F_INT8_INT4 || lfn->funcid == F_INT8_INT2) &&
+							list_length(lfn->args) == 1)
+							ln = static_cast<const ::Node *>(linitial(lfn->args));
+					}
+					if (ln != nullptr && IsA(ln, Const))
+					{
+						const auto *lc = reinterpret_cast<const ::Const *>(ln);
+						if (lc->constisnull)
+							limit_simplifiable = true;
+						else if (lc->consttype == INT8OID)
+							limit_simplifiable = (DatumGetInt64(lc->constvalue) > 0);
+						else if (lc->consttype == INT4OID)
+							limit_simplifiable = (DatumGetInt32(lc->constvalue) > 0);
+						else if (lc->consttype == INT2OID)
+							limit_simplifiable = (DatumGetInt16(lc->constvalue) > 0);
+					}
+				}
+				if (limit_simplifiable)
+				{
+					sub_q = InvokePgKernelCall([&]() {
+						auto *cloned = static_cast<::Query *>(copyObjectImpl(sub_q));
+						cloned->limitCount = nullptr;
+						::Const *one = makeConst(
+							INT4OID, -1, InvalidOid, sizeof(int32), Int32GetDatum(1), false, true);
+						::TargetEntry *te = makeTargetEntry(
+							reinterpret_cast<::Expr *>(one), 1, pstrdup("?column?"), false);
+						cloned->targetList = list_make1(te);
+						cloned->groupClause = NIL;
+						cloned->windowClause = NIL;
+						cloned->distinctClause = NIL;
+						cloned->sortClause = NIL;
+						cloned->hasDistinctOn = false;
+						return cloned;
+					});
+				}
+			}
 			QueryBinder child(type_registry_, this);
 			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
-			auto plan = child.BindQuery(reinterpret_cast<::Query *>(sublink->subselect));
+			auto plan = child.BindQuery(sub_q);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
 			next_table_index_ = child.next_table_index_;

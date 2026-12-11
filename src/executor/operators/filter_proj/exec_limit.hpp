@@ -53,7 +53,10 @@ public:
 	bool SupportsInPlace() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	bool EmitsEarlySaturationOnFinish() const override { return true; }
-	bool CanShortCircuitBeforeSource() const override { return has_limit_ && limit_count_ == 0; }
+	bool CanShortCircuitBeforeSource() const override
+	{
+		return has_limit_ && limit_param_slot_ == UINT16_MAX && limit_count_ == 0;
+	}
 
 	void InitializeSharedOperatorState(ExecCtx &ctx) override;
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;

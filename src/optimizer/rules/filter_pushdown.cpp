@@ -677,6 +677,73 @@ void CollectKnownOutputConstants(const LogicalOperator* op,
     }
 }
 
+std::unique_ptr<Expression> TryDeriveRightFilterFromLeftConstant(
+    const BoundFunctionExpression* fn,
+    const std::map<std::pair<size_t, size_t>, const BoundConstantExpression*>& left_const_eqs,
+    const std::set<size_t>& right_tables,
+    const std::map<std::pair<size_t, size_t>, const BoundConstantExpression*>* right_const_eqs = nullptr) {
+    if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
+        !fn->children[0] || !fn->children[1] ||
+        fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+        fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF) {
+        return nullptr;
+    }
+    if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic) {
+        return nullptr;
+    }
+    const auto* c0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+    const auto* c1 = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+    const BoundColumnRefExpression* lcol = nullptr;
+    const BoundColumnRefExpression* rcol = nullptr;
+    const BoundConstantExpression* con = nullptr;
+    bool left_on_lhs = false;
+    auto it0 = left_const_eqs.find({c0->binding.table_index.index, c0->binding.column_index.index});
+    if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index)) {
+        lcol = c0;
+        rcol = c1;
+        con = it0->second;
+        left_on_lhs = true;
+    } else {
+        auto it1 = left_const_eqs.find({c1->binding.table_index.index, c1->binding.column_index.index});
+        if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index)) {
+            lcol = c1;
+            rcol = c0;
+            con = it1->second;
+            left_on_lhs = false;
+        }
+    }
+    if (!lcol || !rcol || !con) {
+        return nullptr;
+    }
+    if (!(con->return_type == lcol->return_type) ||
+        con->return_type.StoragePhysicalType() != lcol->return_type.StoragePhysicalType() ||
+        con->return_type.TrimsTrailingSpaces() != lcol->return_type.TrimsTrailingSpaces()) {
+        return nullptr;
+    }
+    if (lcol->return_type.IsStringLike() && !lcol->return_type.SupportsByteHashEq()) {
+        return nullptr;
+    }
+    if (right_const_eqs != nullptr) {
+        auto rit = right_const_eqs->find({rcol->binding.table_index.index, rcol->binding.column_index.index});
+        if (rit != right_const_eqs->end() && rit->second &&
+            rit->second->return_type == con->return_type &&
+            rit->second->Text() == con->Text()) {
+            return nullptr;
+        }
+    }
+    auto derived = fn->CloneHeader();
+    auto rref = std::make_unique<BoundColumnRefExpression>(
+        rcol->binding, rcol->table_name, rcol->column_name, rcol->return_type);
+    if (left_on_lhs) {
+        derived->children.push_back(con->Clone());
+        derived->children.push_back(std::move(rref));
+    } else {
+        derived->children.push_back(std::move(rref));
+        derived->children.push_back(con->Clone());
+    }
+    return derived;
+}
+
 std::unique_ptr<LogicalOperator> PushJoinConditionFilters(FilterPushdown& rewriter,
                                                           std::unique_ptr<LogicalOperator> join_plan) {
     if (!join_plan ||
@@ -723,35 +790,8 @@ std::unique_ptr<LogicalOperator> PushJoinConditionFilters(FilterPushdown& rewrit
             for (const auto& cond : keep_conditions) {
                 if (!cond || cond->type != ExpressionType::BOUND_FUNCTION) continue;
                 const auto* fn = static_cast<const BoundFunctionExpression*>(cond.get());
-                if (fn->function_name != "=" || fn->children.size() != 2 ||
-                    fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
-                    fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF) {
-                    continue;
-                }
-                const auto* c0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
-                const auto* c1 = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
-                const BoundColumnRefExpression* rcol = nullptr;
-                const BoundConstantExpression* con = nullptr;
-                auto it0 = left_const_eqs.find({c0->binding.table_index.index, c0->binding.column_index.index});
-                if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index)) {
-                    rcol = c1;
-                    con = it0->second;
-                } else {
-                    auto it1 = left_const_eqs.find({c1->binding.table_index.index, c1->binding.column_index.index});
-                    if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index)) {
-                        rcol = c0;
-                        con = it1->second;
-                    }
-                }
-                if (rcol && con) {
-                    auto rit = right_const_eqs.find({rcol->binding.table_index.index, rcol->binding.column_index.index});
-                    if (rit != right_const_eqs.end() && rit->second && rit->second->Text() == con->Text()) {
-                        continue;
-                    }
-                    auto derived = fn->CloneHeader();
-                    derived->children.push_back(std::make_unique<BoundColumnRefExpression>(
-                        rcol->binding, rcol->table_name, rcol->column_name, rcol->return_type));
-                    derived->children.push_back(con->Clone());
+                if (auto derived = TryDeriveRightFilterFromLeftConstant(
+                        fn, left_const_eqs, right_tables, &right_const_eqs)) {
                     right_filters.push_back(std::move(derived));
                 }
             }
@@ -1101,31 +1141,8 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
                         for (const auto& cond : join->conditions) {
                             if (!cond || cond->type != ExpressionType::BOUND_FUNCTION) continue;
                             const auto* fn = static_cast<const BoundFunctionExpression*>(cond.get());
-                            if (fn->function_name != "=" || fn->children.size() != 2 ||
-                                fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
-                                fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF) {
-                                continue;
-                            }
-                            const auto* c0 = static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
-                            const auto* c1 = static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
-                            const BoundColumnRefExpression* rcol = nullptr;
-                            const BoundConstantExpression* con = nullptr;
-                            auto it0 = left_const_eqs.find({c0->binding.table_index.index, c0->binding.column_index.index});
-                            if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index)) {
-                                rcol = c1;
-                                con = it0->second;
-                            } else {
-                                auto it1 = left_const_eqs.find({c1->binding.table_index.index, c1->binding.column_index.index});
-                                if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index)) {
-                                    rcol = c0;
-                                    con = it1->second;
-                                }
-                            }
-                            if (rcol && con) {
-                                auto derived = fn->CloneHeader();
-                                derived->children.push_back(std::make_unique<BoundColumnRefExpression>(
-                                    rcol->binding, rcol->table_name, rcol->column_name, rcol->return_type));
-                                derived->children.push_back(con->Clone());
+                            if (auto derived = TryDeriveRightFilterFromLeftConstant(
+                                    fn, left_const_eqs, right_tables)) {
                                 derived_right_filters.push_back(std::move(derived));
                             }
                         }
@@ -1196,12 +1213,72 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         std::set<size_t> child_tables;
         CollectOutputTables(wrapper_plan->children[0].get(), child_tables);
 
+        std::set<std::pair<size_t, size_t>> distinct_bindings;
+        bool check_distinct_keys = false;
+        if (wrapper_plan->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+            const auto& distinct = static_cast<const LogicalDistinct&>(*wrapper_plan);
+            if (!distinct.expressions.empty()) {
+                check_distinct_keys = true;
+                for (const auto& de : distinct.expressions) {
+                    if (de && de->type == ExpressionType::BOUND_COLUMN_REF) {
+                        const auto* cr = static_cast<const BoundColumnRefExpression*>(de.get());
+                        distinct_bindings.insert({cr->binding.table_index.index, cr->binding.column_index.index});
+                    }
+                }
+            }
+        }
+
+        std::function<bool(const Expression*)> cols_in_distinct = [&](const Expression* e) -> bool {
+            if (!e) return true;
+            switch (e->type) {
+                case ExpressionType::BOUND_COLUMN_REF: {
+                    const auto* cr = static_cast<const BoundColumnRefExpression*>(e);
+                    return distinct_bindings.count({cr->binding.table_index.index, cr->binding.column_index.index}) > 0;
+                }
+                case ExpressionType::BOUND_FUNCTION: {
+                    const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+                    for (const auto& ch : fn->children) if (!cols_in_distinct(ch.get())) return false;
+                    return cols_in_distinct(fn->filter_expr.get());
+                }
+                case ExpressionType::BOUND_AGGREGATE: {
+                    const auto* agg = static_cast<const BoundAggregateExpression*>(e);
+                    for (const auto& ch : agg->children) if (!cols_in_distinct(ch.get())) return false;
+                    if (!cols_in_distinct(agg->filter_expr.get())) return false;
+                    for (const auto& ok : agg->order_by) if (!cols_in_distinct(ok.expr.get())) return false;
+                    for (const auto& da : agg->direct_args) if (!cols_in_distinct(da.get())) return false;
+                    return true;
+                }
+                case ExpressionType::BOUND_CONJUNCTION: {
+                    const auto* conj = static_cast<const BoundConjunctionExpression*>(e);
+                    for (const auto& ch : conj->children) if (!cols_in_distinct(ch.get())) return false;
+                    return true;
+                }
+                case ExpressionType::BOUND_CASE: {
+                    const auto* c = static_cast<const BoundCaseExpression*>(e);
+                    for (const auto& chk : c->case_checks) {
+                        if (!cols_in_distinct(chk.when_expr.get()) || !cols_in_distinct(chk.then_expr.get())) return false;
+                    }
+                    return cols_in_distinct(c->else_expr.get());
+                }
+                case ExpressionType::BOUND_CAST:
+                    return cols_in_distinct(static_cast<const BoundCastExpression*>(e)->child.get());
+                case ExpressionType::BOUND_SUBQUERY: {
+                    const auto* sq = static_cast<const BoundSubqueryExpression*>(e);
+                    for (const auto& ch : sq->children) if (!cols_in_distinct(ch.get())) return false;
+                    return true;
+                }
+                default:
+                    return true;
+            }
+        };
+
         std::vector<std::unique_ptr<Expression>> keep_filters;
         std::vector<std::unique_ptr<Expression>> push_filters;
         for (auto& expression : filter->expressions) {
             std::set<size_t> referenced_tables;
             CollectReferencedTables(expression.get(), referenced_tables);
-            if (!referenced_tables.empty() && IsSubset(referenced_tables, child_tables)) {
+            const bool distinct_ok = !check_distinct_keys || cols_in_distinct(expression.get());
+            if (distinct_ok && !referenced_tables.empty() && IsSubset(referenced_tables, child_tables)) {
                 push_filters.push_back(std::move(expression));
             } else {
                 keep_filters.push_back(std::move(expression));
