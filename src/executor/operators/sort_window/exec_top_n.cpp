@@ -24,6 +24,46 @@ namespace pipeline {
 
 namespace {
 
+static constexpr uint32_t kTopNInitialRowCapacity = 1024u;
+
+class ScopedLWLockGuard {
+public:
+	ScopedLWLockGuard(LWLock *lock, LWLockMode mode) : lock_(lock)
+	{
+		yaap::postgres::InvokePgKernelCall([&]() { LWLockAcquire(lock_, mode); });
+		held_ = true;
+	}
+
+	~ScopedLWLockGuard() noexcept
+	{
+		if (held_ && lock_ != nullptr)
+			LWLockRelease(lock_);
+	}
+
+	ScopedLWLockGuard(const ScopedLWLockGuard &) = delete;
+	ScopedLWLockGuard &operator=(const ScopedLWLockGuard &) = delete;
+
+private:
+	LWLock *lock_ = nullptr;
+	bool    held_ = false;
+};
+
+static inline uint32_t
+ComputeInitialTopNCapacity(uint32_t max_rows) noexcept
+{
+	return std::max<uint32_t>(1u, std::min<uint32_t>(max_rows, kTopNInitialRowCapacity));
+}
+
+static inline uint32_t
+ComputeGrownTopNCapacity(uint32_t max_rows, uint32_t cur_cap, uint32_t needed_rows) noexcept
+{
+	const uint32_t base_cap = std::max<uint32_t>(1u, cur_cap);
+	if (needed_rows <= base_cap)
+		return std::min<uint32_t>(max_rows, std::max<uint32_t>(1u, base_cap));
+	const uint32_t doubled = (base_cap >= max_rows / 2u) ? max_rows : (base_cap * 2u);
+	return std::min<uint32_t>(max_rows, std::max<uint32_t>(needed_rows, doubled));
+}
+
 static TopNSharedPayload *
 ResolvePayload(dsa_area *dsa, dsa_pointer payload_dp)
 {
@@ -145,7 +185,7 @@ CopyStoredRow(const TupleDataLayout *layout,
 			reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)));
 		TdcStringRef dst_ref;
 		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: top-N TDC ran out of heap");
+			YAAP_ERROR("pg_yaap: top-N TDC ran out of heap");
 		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 	}
 }
@@ -162,9 +202,9 @@ TdcHasHeapSpace(const TupleDataCollection *tdc, uint32_t required_heap_bytes)
 }
 
 static uint32_t
-AmortizedTopNHeapCapacity(const TupleDataLayout *layout, uint32_t max_rows, uint64_t heap_needed)
+AmortizedTopNHeapCapacity(const TupleDataLayout *layout, uint32_t target_rows, uint64_t heap_needed)
 {
-	const uint64_t default_cap = TupleDataCollectionDefaultHeapCapacity(layout, max_rows);
+	const uint64_t default_cap = TupleDataCollectionDefaultHeapCapacity(layout, target_rows);
 	const uint64_t amortized_cap = std::min<uint64_t>(
 		UINT32_MAX,
 		std::max<uint64_t>(default_cap, std::max<uint64_t>(heap_needed * 2ULL, heap_needed + 4096ULL)));
@@ -177,8 +217,11 @@ AllocateLocalTdc(const TupleDataLayout *layout,
                  uint32_t capacity)
 {
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout, capacity);
-	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(capacity, layout->row_width, heap_capacity);
-	auto *tdc = static_cast<TupleDataCollection *>(palloc0(alloc_bytes));
+	const size_t alloc_bytes = yaap::postgres::InvokePgKernelCall([&]() {
+		return TupleDataCollectionCheckedAllocSize(capacity, layout->row_width, heap_capacity);
+	});
+	auto *tdc = static_cast<TupleDataCollection *>(
+		yaap::postgres::InvokePgKernelCall([&]() { return palloc0(alloc_bytes); }));
 	TupleDataCollectionInit(tdc, capacity, layout->row_width, layout_dp, heap_capacity);
 	return tdc;
 }
@@ -260,7 +303,7 @@ BuildMaxHeapInPlace(PgVector<TopNHeapEntry> &heap,
 		HeapSiftDown(heap, pos - 1, plan, layout, sort_keys, n_sort_keys, tdc);
 }
 
-/* Compact local TDC in-place (preserving exact slot_ids when replace_slot == UINT32_MAX,
+/* Compact/grow local TDC (preserving exact slot_ids when replace_slot == UINT32_MAX,
  * or replacing replace_slot with append_chunk[append_row_idx]). */
 static TupleDataCollection *
 CompactLocalTdc(const TupleDataLayout *layout,
@@ -275,6 +318,11 @@ CompactLocalTdc(const TupleDataLayout *layout,
 	const uint32_t row_count = old_tdc != nullptr
 		? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&old_tdc->row_count))
 		: 0;
+	const uint32_t needed_rows = row_count +
+		((replace_slot == UINT32_MAX && append_chunk != nullptr) ? 1u : 0u);
+	const uint32_t cur_cap = old_tdc != nullptr ? old_tdc->row_capacity : ComputeInitialTopNCapacity(max_rows);
+	const uint32_t target_cap = ComputeGrownTopNCapacity(max_rows, cur_cap, needed_rows);
+
 	uint64_t heap_needed = 0;
 	for (uint32_t i = 0; i < row_count; ++i)
 	{
@@ -286,16 +334,19 @@ CompactLocalTdc(const TupleDataLayout *layout,
 	if (append_chunk != nullptr)
 		heap_needed += TupleDataCollectionRequiredHeapBytesForChunkRow(layout, *append_chunk, append_row_idx);
 
-	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(layout, max_rows, heap_needed);
-	const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(max_rows, layout->row_width, heap_capacity);
-	auto *new_tdc = static_cast<TupleDataCollection *>(palloc0(alloc_bytes));
-	TupleDataCollectionInit(new_tdc, max_rows, layout->row_width, layout_dp, heap_capacity);
+	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(layout, target_cap, heap_needed);
+	const size_t alloc_bytes = yaap::postgres::InvokePgKernelCall([&]() {
+		return TupleDataCollectionCheckedAllocSize(target_cap, layout->row_width, heap_capacity);
+	});
+	auto *new_tdc = static_cast<TupleDataCollection *>(
+		yaap::postgres::InvokePgKernelCall([&]() { return palloc0(alloc_bytes); }));
+	TupleDataCollectionInit(new_tdc, target_cap, layout->row_width, layout_dp, heap_capacity);
 
 	for (uint32_t i = 0; i < row_count; ++i)
 	{
 		uint8_t *dst = nullptr;
 		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: local top-N compact overflow");
+			YAAP_ERROR("pg_yaap: local top-N compact overflow");
 		if (i == replace_slot && append_chunk != nullptr)
 			Scatter(layout, new_tdc, dst, *append_chunk, append_row_idx);
 		else
@@ -305,7 +356,7 @@ CompactLocalTdc(const TupleDataLayout *layout,
 	{
 		uint8_t *dst = nullptr;
 		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: local top-N append overflow");
+			YAAP_ERROR("pg_yaap: local top-N append overflow");
 		Scatter(layout, new_tdc, dst, *append_chunk, append_row_idx);
 	}
 	out_live_string_bytes = heap_needed;
@@ -330,8 +381,11 @@ AppendLocalTieRow(TupleDataCollection *&tie_tdc,
 	{
 		const uint32_t init_cap = 64u;
 		const uint32_t heap_cap = AmortizedTopNHeapCapacity(layout, init_cap, req_heap);
-		const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(init_cap, layout->row_width, heap_cap);
-		tie_tdc = static_cast<TupleDataCollection *>(palloc0(alloc_bytes));
+		const size_t alloc_bytes = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionCheckedAllocSize(init_cap, layout->row_width, heap_cap);
+		});
+		tie_tdc = static_cast<TupleDataCollection *>(
+			yaap::postgres::InvokePgKernelCall([&]() { return palloc0(alloc_bytes); }));
 		TupleDataCollectionInit(tie_tdc, init_cap, layout->row_width, layout_dp, heap_cap);
 	}
 	else if (!TupleDataCollectionHasSpaceForAppend(tie_tdc, req_heap))
@@ -345,14 +399,17 @@ AppendLocalTieRow(TupleDataCollection *&tie_tdc,
 			heap_needed += TupleDataCollectionRequiredHeapBytesForRow(
 				layout, tie_tdc, TupleDataCollectionGetRowConst(tie_tdc, i));
 		const uint32_t new_heap = AmortizedTopNHeapCapacity(layout, new_cap, heap_needed);
-		const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(new_cap, layout->row_width, new_heap);
-		auto *grown = static_cast<TupleDataCollection *>(palloc0(alloc_bytes));
+		const size_t alloc_bytes = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionCheckedAllocSize(new_cap, layout->row_width, new_heap);
+		});
+		auto *grown = static_cast<TupleDataCollection *>(
+			yaap::postgres::InvokePgKernelCall([&]() { return palloc0(alloc_bytes); }));
 		TupleDataCollectionInit(grown, new_cap, layout->row_width, layout_dp, new_heap);
 		for (uint32_t i = 0; i < old_count; ++i)
 		{
 			uint8_t *dst = nullptr;
 			if (TupleDataCollectionAppendRow(grown, &dst) == TDC_INVALID_ROW_INDEX)
-				elog(ERROR, "pg_yaap: local top-N tie grow overflow");
+				YAAP_ERROR("pg_yaap: local top-N tie grow overflow");
 			CopyStoredRow(layout, tie_tdc, TupleDataCollectionGetRowConst(tie_tdc, i), grown, dst);
 		}
 		pfree(tie_tdc);
@@ -361,7 +418,7 @@ AppendLocalTieRow(TupleDataCollection *&tie_tdc,
 
 	uint8_t *dst = nullptr;
 	if (TupleDataCollectionAppendRow(tie_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-		elog(ERROR, "pg_yaap: local top-N tie append overflow");
+		YAAP_ERROR("pg_yaap: local top-N tie append overflow");
 	if (chunk != nullptr)
 		Scatter(layout, tie_tdc, dst, *chunk, chunk_row_idx);
 	else
@@ -386,6 +443,13 @@ RebuildGlobalTdc(ExecCtx &ctx,
 {
 	TupleDataCollection *old_tdc = global.global_tdc;
 	const uint32_t row_count = old_tdc != nullptr ? pg_atomic_read_u32(&old_tdc->row_count) : 0;
+	const uint32_t needed_rows = row_count +
+		((replace_slot == UINT32_MAX && append_tdc != nullptr && append_row_ptr != nullptr) ? 1u : 0u);
+	const uint32_t cur_cap = old_tdc != nullptr
+		? old_tdc->row_capacity
+		: ComputeInitialTopNCapacity(global.max_rows);
+	const uint32_t target_cap = ComputeGrownTopNCapacity(global.max_rows, cur_cap, needed_rows);
+
 	uint64_t heap_needed = 0;
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
@@ -397,17 +461,18 @@ RebuildGlobalTdc(ExecCtx &ctx,
 	if (append_tdc != nullptr && append_row_ptr != nullptr)
 		heap_needed += TupleDataCollectionRequiredHeapBytesForRow(global.layout, append_tdc, append_row_ptr);
 
-	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(global.layout, global.max_rows, heap_needed);
-	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(
-		ctx.dsa, global.max_rows, global.layout->row_width, heap_capacity);
+	const uint32_t heap_capacity = AmortizedTopNHeapCapacity(global.layout, target_cap, heap_needed);
+	dsa_pointer new_tdc_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return TupleDataCollectionAllocate(ctx.dsa, target_cap, global.layout->row_width, heap_capacity);
+	});
 	auto *new_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_tdc_dp));
-	TupleDataCollectionInit(new_tdc, global.max_rows, global.layout->row_width, global.layout_dp, heap_capacity);
+	TupleDataCollectionInit(new_tdc, target_cap, global.layout->row_width, global.layout_dp, heap_capacity);
 
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
 		uint8_t *dst = nullptr;
 		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: global top-N rebuild overflow");
+			YAAP_ERROR("pg_yaap: global top-N rebuild overflow");
 		if (row_idx == replace_slot && append_tdc != nullptr && append_row_ptr != nullptr)
 			CopyStoredRow(global.layout, append_tdc, append_row_ptr, new_tdc, dst);
 		else
@@ -417,7 +482,7 @@ RebuildGlobalTdc(ExecCtx &ctx,
 	{
 		uint8_t *dst = nullptr;
 		if (TupleDataCollectionAppendRow(new_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: global top-N append overflow");
+			YAAP_ERROR("pg_yaap: global top-N append overflow");
 		CopyStoredRow(global.layout, append_tdc, append_row_ptr, new_tdc, dst);
 	}
 
@@ -441,7 +506,9 @@ AppendGlobalTieRow(ExecCtx &ctx,
 	{
 		const uint32_t init_cap = 64u;
 		const uint32_t heap_cap = AmortizedTopNHeapCapacity(global.layout, init_cap, req_heap);
-		dsa_pointer dp = TupleDataCollectionAllocate(ctx.dsa, init_cap, global.layout->row_width, heap_cap);
+		dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionAllocate(ctx.dsa, init_cap, global.layout->row_width, heap_cap);
+		});
 		tie_tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, dp));
 		TupleDataCollectionInit(tie_tdc, init_cap, global.layout->row_width, global.layout_dp, heap_cap);
 		global.payload->tie_tdc_dp = dp;
@@ -458,14 +525,16 @@ AppendGlobalTieRow(ExecCtx &ctx,
 				global.layout, tie_tdc, TupleDataCollectionGetRowConst(tie_tdc, i));
 		const uint32_t new_heap = AmortizedTopNHeapCapacity(global.layout, new_cap, heap_needed);
 		dsa_pointer old_dp = global.payload->tie_tdc_dp;
-		dsa_pointer new_dp = TupleDataCollectionAllocate(ctx.dsa, new_cap, global.layout->row_width, new_heap);
+		dsa_pointer new_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return TupleDataCollectionAllocate(ctx.dsa, new_cap, global.layout->row_width, new_heap);
+		});
 		auto *grown = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, new_dp));
 		TupleDataCollectionInit(grown, new_cap, global.layout->row_width, global.layout_dp, new_heap);
 		for (uint32_t i = 0; i < old_count; ++i)
 		{
 			uint8_t *dst = nullptr;
 			if (TupleDataCollectionAppendRow(grown, &dst) == TDC_INVALID_ROW_INDEX)
-				elog(ERROR, "pg_yaap: global top-N tie grow overflow");
+				YAAP_ERROR("pg_yaap: global top-N tie grow overflow");
 			CopyStoredRow(global.layout, tie_tdc, TupleDataCollectionGetRowConst(tie_tdc, i), grown, dst);
 		}
 		global.payload->tie_tdc_dp = new_dp;
@@ -476,7 +545,7 @@ AppendGlobalTieRow(ExecCtx &ctx,
 
 	uint8_t *dst = nullptr;
 	if (TupleDataCollectionAppendRow(tie_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-		elog(ERROR, "pg_yaap: global top-N tie append overflow");
+		YAAP_ERROR("pg_yaap: global top-N tie append overflow");
 	CopyStoredRow(global.layout, src_tdc, src_row, tie_tdc, dst);
 }
 
@@ -583,7 +652,7 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 			{
 				uint8_t *dst = nullptr;
 				if (TupleDataCollectionAppendRow(global.global_tdc, &dst) == TDC_INVALID_ROW_INDEX)
-					elog(ERROR, "pg_yaap: global top-N row capacity exceeded");
+					YAAP_ERROR("pg_yaap: global top-N row capacity exceeded");
 				CopyStoredRow(global.layout, src_tdc, src_row, global.global_tdc, dst);
 				gheap.clear();
 			}
@@ -592,6 +661,20 @@ MergeStoredRowsIntoGlobal(ExecCtx &ctx,
 }
 
 }  // namespace
+
+TopNLocalSinkState::~TopNLocalSinkState()
+{
+	if (local_tdc != nullptr)
+	{
+		pfree(local_tdc);
+		local_tdc = nullptr;
+	}
+	if (tie_tdc != nullptr)
+	{
+		pfree(tie_tdc);
+		tie_tdc = nullptr;
+	}
+}
 
 int
 ExecTopN::MaxThreads(ExecCtx &ctx) const
@@ -608,9 +691,11 @@ ExecTopN::InitializeSharedSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(payload_dp))
 		return;
 	if (layout_ == nullptr)
-		elog(ERROR, "pg_yaap: top-N initialize missing layout");
+		YAAP_ERROR("pg_yaap: top-N initialize missing layout");
 
-	payload_dp = dsa_allocate0(ctx.dsa, sizeof(TopNSharedPayload));
+	payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, sizeof(TopNSharedPayload));
+	});
 	auto *sp = static_cast<TopNSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	LWLockInitialize(&sp->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
 	pg_atomic_init_u64(&sp->global_worst_w0, UINT64_MAX);
@@ -620,10 +705,13 @@ ExecTopN::InitializeSharedSinkState(ExecCtx &ctx)
 	sp->with_ties = with_ties_;
 	sp->offset_rows = offset_rows_;
 
-	const uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout_, max_rows_);
-	sp->tdc_dp = TupleDataCollectionAllocate(ctx.dsa, max_rows_, layout_->row_width, heap_cap);
+	const uint32_t init_cap = ComputeInitialTopNCapacity(max_rows_);
+	const uint32_t heap_cap = TupleDataCollectionDefaultHeapCapacity(layout_, init_cap);
+	sp->tdc_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return TupleDataCollectionAllocate(ctx.dsa, init_cap, layout_->row_width, heap_cap);
+	});
 	auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, sp->tdc_dp));
-	TupleDataCollectionInit(tdc, max_rows_, layout_->row_width, layout_dp_, heap_cap);
+	TupleDataCollectionInit(tdc, init_cap, layout_->row_width, layout_dp_, heap_cap);
 
 	shared_payload_dp_ = payload_dp;
 	StoreSharedPayloadOnDescriptor(this, payload_dp);
@@ -651,7 +739,7 @@ ExecTopN::GetGlobalSinkState(ExecCtx &ctx)
 	state->with_ties = with_ties_;
 	if (state->input_schema == nullptr || state->layout == nullptr || state->sort_keys == nullptr ||
 		state->payload == nullptr || state->global_tdc == nullptr)
-		elog(ERROR, "pg_yaap: top-N global state missing layout/sort keys/payload");
+		YAAP_ERROR("pg_yaap: top-N global state missing layout/sort keys/payload");
 
 	/* Build 1-word (8-byte) prefix plan for zero-copy heap screening. */
 	state->prefix_plan = PrefixSortPlan::Build(
@@ -685,8 +773,9 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 
 	if (local.local_tdc == nullptr)
 	{
-		local.local_tdc = AllocateLocalTdc(global.layout, global.layout_dp, global.max_rows);
-		local.heap.reserve(global.max_rows);
+		const uint32_t init_cap = ComputeInitialTopNCapacity(global.max_rows);
+		local.local_tdc = AllocateLocalTdc(global.layout, global.layout_dp, init_cap);
+		local.heap.reserve(init_cap);
 	}
 
 	const PrefixSortPlan &plan = global.prefix_plan;
@@ -799,7 +888,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			continue;
 		}
 
-		/* Local heap not yet full: append directly. */
+		/* Local heap not yet full: append directly (growing capacity up to max_rows as needed). */
 		const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
 			global.layout, in, row_idx);
 		uint32_t slot_id = row_count;
@@ -818,7 +907,7 @@ ExecTopN::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			uint8_t *dst = nullptr;
 			slot_id = TupleDataCollectionAppendRow(local.local_tdc, &dst);
 			if (slot_id == TDC_INVALID_ROW_INDEX)
-				elog(ERROR, "pg_yaap: local top-N row capacity exceeded");
+				YAAP_ERROR("pg_yaap: local top-N row capacity exceeded");
 			Scatter(global.layout, local.local_tdc, dst, in, row_idx);
 			local.live_string_bytes += req_heap;
 		}
@@ -859,28 +948,18 @@ ExecTopN::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		return SinkCombineResultType::FINISHED;
 	}
 
-	PgVector<TopNHeapEntry> gheap;
-	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
-	PG_TRY();
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
-			global.global_tdc = DsaPointerIsValid(global.payload->tdc_dp)
-				? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
-				: nullptr;
-			if (global.global_tdc == nullptr)
-				elog(ERROR, "pg_yaap: top-N finish missing global TDC");
-			MergeStoredRowsIntoGlobal(ctx, global, gheap, local.local_tdc);
-			if (global.with_ties && local.tie_tdc != nullptr)
-				MergeStoredRowsIntoGlobal(ctx, global, gheap, local.tie_tdc);
-		});
+		ScopedLWLockGuard lock_guard(&global.payload->mutex, LW_EXCLUSIVE);
+		PgVector<TopNHeapEntry> gheap;
+		global.global_tdc = DsaPointerIsValid(global.payload->tdc_dp)
+			? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
+			: nullptr;
+		if (global.global_tdc == nullptr)
+			YAAP_ERROR("pg_yaap: top-N finish missing global TDC");
+		MergeStoredRowsIntoGlobal(ctx, global, gheap, local.local_tdc);
+		if (global.with_ties && local.tie_tdc != nullptr)
+			MergeStoredRowsIntoGlobal(ctx, global, gheap, local.tie_tdc);
 	}
-	PG_CATCH();
-	{
-		LWLockRelease(&global.payload->mutex);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
-	LWLockRelease(&global.payload->mutex);
 
 	local.heap.clear();
 	pfree(local.local_tdc);
@@ -909,7 +988,7 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, global.payload->tdc_dp))
 		: nullptr;
 	if (global.global_tdc == nullptr)
-		elog(ERROR, "pg_yaap: top-N finalize missing global TDC");
+		YAAP_ERROR("pg_yaap: top-N finalize missing global TDC");
 
 	/* If WITH TIES collected extra tie rows, append them into a single unified global_tdc. */
 	if (global.with_ties && DsaPointerIsValid(global.payload->tie_tdc_dp))
@@ -931,8 +1010,9 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 			const uint32_t heap_cap = AmortizedTopNHeapCapacity(global.layout, total_count, heap_needed);
 			dsa_pointer old_dp = global.payload->tdc_dp;
-			dsa_pointer merged_dp = TupleDataCollectionAllocate(
-				ctx.dsa, total_count, global.layout->row_width, heap_cap);
+			dsa_pointer merged_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return TupleDataCollectionAllocate(ctx.dsa, total_count, global.layout->row_width, heap_cap);
+			});
 			auto *merged = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, merged_dp));
 			TupleDataCollectionInit(merged, total_count, global.layout->row_width, global.layout_dp, heap_cap);
 
@@ -940,7 +1020,7 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			{
 				uint8_t *dst = nullptr;
 				if (TupleDataCollectionAppendRow(merged, &dst) == TDC_INVALID_ROW_INDEX)
-					elog(ERROR, "pg_yaap: top-N finalize merge overflow");
+					YAAP_ERROR("pg_yaap: top-N finalize merge overflow");
 				CopyStoredRow(global.layout, global.global_tdc,
 					TupleDataCollectionGetRowConst(global.global_tdc, i), merged, dst);
 			}
@@ -948,7 +1028,7 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			{
 				uint8_t *dst = nullptr;
 				if (TupleDataCollectionAppendRow(merged, &dst) == TDC_INVALID_ROW_INDEX)
-					elog(ERROR, "pg_yaap: top-N finalize tie merge overflow");
+					YAAP_ERROR("pg_yaap: top-N finalize tie merge overflow");
 				CopyStoredRow(global.layout, tie_tdc,
 					TupleDataCollectionGetRowConst(tie_tdc, i), merged, dst);
 			}
@@ -964,7 +1044,9 @@ ExecTopN::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 	const uint32_t row_count = pg_atomic_read_u32(&global.global_tdc->row_count);
 	const Size indices_bytes = sizeof(OrderSortIndices) + static_cast<Size>(row_count) * sizeof(uint32_t);
-	global.sort_indices_dp = YaapDsaAllocateZero(ctx.dsa, indices_bytes);
+	global.sort_indices_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return YaapDsaAllocateZero(ctx.dsa, indices_bytes);
+	});
 	auto *indices_obj = static_cast<OrderSortIndices *>(dsa_get_address(ctx.dsa, global.sort_indices_dp));
 	indices_obj->count = row_count;
 	for (uint32_t i = 0; i < row_count; ++i)

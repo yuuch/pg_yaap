@@ -16,6 +16,7 @@ extern "C" {
 
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/temporal_compare.hpp"
 #include "runtime/cancel.hpp"
@@ -186,7 +187,7 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
                          buffer::YaapSharedSegmentReadLease *lease)
 {
 	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || lease == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: window segment descriptor missing")));
+		YAAP_ERROR("pg_yaap: window segment descriptor missing");
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
 	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
@@ -197,7 +198,7 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
 			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: window spill control missing")));
+				YAAP_ERROR("pg_yaap: window spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
 			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
@@ -226,12 +227,12 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 			buffer::YaapSharedSegmentPublish(segment);
 			continue;
 		}
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (PipelineCancelRequested(ctx))
-			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("pg_yaap: window segment reload canceled")));
+			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: window segment reload canceled");
 		pg_usleep(200L);
 	}
-	ereport(ERROR, (errmsg("pg_yaap: window segment reload timed out")));
+	YAAP_ERROR("pg_yaap: window segment reload timed out");
 }
 
 static inline int
@@ -257,9 +258,11 @@ CompareSortStrings(const char *lhs_ptr,
 	}
 	if (OidIsValid(collation_oid))
 	{
-		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
-								 rptr, static_cast<int>(rhs_len),
-								 collation_oid);
+		const int c = yaap::postgres::InvokePgKernelCall([&]() {
+			return varstr_cmp(lptr, static_cast<int>(lhs_len),
+							  rptr, static_cast<int>(rhs_len),
+							  collation_oid);
+		});
 		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
 	}
 	const uint32_t min_len = std::min(lhs_len, rhs_len);
@@ -741,9 +744,8 @@ DecimalFrameAverage(const WindowFuncDesc &wf,
 			acc, cnt, factor, true, res);
 	}
 	if (YAAP_UNLIKELY(!ok))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 128-bit decimal");
 	return res;
 }
 
@@ -770,9 +772,8 @@ WindowDecimalTo64(NumericWideInt v)
 		}
 	}
 	if (YAAP_UNLIKELY(!yaap::core::DecimalFitsBank64(v)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 64-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 64-bit decimal");
 	return static_cast<int64_t>(v);
 }
 
@@ -782,9 +783,8 @@ inline NumericWideInt
 WindowDecimal128(NumericWideInt v)
 {
 	if (YAAP_UNLIKELY(!yaap::core::IsDecimalSpecial(v) && !yaap::core::DecimalFitsBank128(v)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+		                "numeric value out of range for 128-bit decimal");
 	return v;
 }
 
@@ -997,8 +997,8 @@ struct WindowPeerGroup {
 };
 
 struct WindowRunPeerInfo {
-	std::vector<WindowPeerGroup> groups;
-	std::vector<uint32_t>        row_to_group;
+	PgVector<WindowPeerGroup> groups;
+	PgVector<uint32_t>        row_to_group;
 };
 
 static void
@@ -1184,9 +1184,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						continue;
 					}
 					if (nbuckets <= 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTILE),
-								 errmsg("argument of ntile must be greater than zero")));
+						YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTILE,
+						                "argument of ntile must be greater than zero");
 					ntile = 1;
 					rows_per_bucket = 0;
 					boundary = total / nbuckets;
@@ -1301,9 +1300,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				return;
 			}
 			if (nth <= 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE),
-						 errmsg("argument of nth_value must be greater than zero")));
+				YAAP_ERROR_CODE(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+				                "argument of nth_value must be greater than zero");
 			FrameSlice slices[3];
 			const uint8_t ns = BuildFrameSlices(f_lo, f_hi, dst_idx, wf.frame_exclude, peer_info, run_start, slices);
 			size_t rem = static_cast<size_t>(nth - 1);
@@ -2453,7 +2451,7 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
-				elog(ERROR, "pg_yaap: window memory budget exhausted");
+				YAAP_ERROR("pg_yaap: window memory budget exhausted");
 		}
 	}
 }
@@ -2505,7 +2503,7 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 				const char *p = TdcStringRefDataPtr(ref, heap_base);
 				TdcStringRef stored{};
 				if (!TupleDataCollectionStoreStringBytes(store, p, ref.len, &stored))
-					elog(ERROR, "pg_yaap: window top-k string flush failed (len=%u)", ref.len);
+					YAAP_ERROR("pg_yaap: window top-k string flush failed (len=%u)", ref.len);
 				std::memcpy(dst + layout->columns[c].offset, &stored, sizeof(stored));
 			}
 		}
@@ -2516,6 +2514,21 @@ FlushLocalTopKBufferToWriter(ExecCtx &ctx,
 }
 
 }  // namespace
+
+WindowLocalSinkState::~WindowLocalSinkState()
+{
+	if (dsa == nullptr)
+		return;
+	for (size_t p = 0; p < writers.size() && p < initialized.size(); ++p)
+	{
+		if (initialized[p] != 0)
+		{
+			buffer::YaapSegmentedTdcSealPublish(dsa, &writers[p]);
+			buffer::YaapSegmentedTdcDestroy(dsa, budget, &writers[p]);
+			initialized[p] = 0;
+		}
+	}
+}
 
 void
 WindowLocalSourceState::ReleaseCurrentPartition(bool retire_segments, buffer::YaapBufferSharedState *budget)
@@ -2644,7 +2657,7 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: window shared payload not initialized");
+		YAAP_ERROR("pg_yaap: window shared payload not initialized");
 	state->shared_payload_dp = payload_dp;
 	state->payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	state->partitions = static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp));
@@ -2654,9 +2667,10 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 std::unique_ptr<LocalSinkState>
 ExecWindow::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
-	(void) ctx;
 	auto &global = static_cast<WindowGlobalSinkState &>(gstate);
 	auto local = std::make_unique<WindowLocalSinkState>();
+	local->dsa = ctx.dsa;
+	local->budget = ResolveBufferState(ctx);
 	const uint32_t nparts = global.payload->partition_count;
 	local->writers.resize(nparts);
 	local->initialized.assign(nparts, 0);
@@ -2678,19 +2692,23 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &local = static_cast<WindowLocalSinkState &>(input.local_state);
 	const TupleDataLayout *layout = global.layout;
 	if (layout == nullptr)
-		elog(ERROR, "pg_yaap: window layout missing during sink");
+		YAAP_ERROR("pg_yaap: window layout missing during sink");
 	const dsa_pointer arena_dp =
 		(global.payload != nullptr && DsaPointerIsValid(global.payload->arena_dp))
 			? global.payload->arena_dp
 			: (ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer);
 	if (!DsaPointerIsValid(arena_dp))
-		elog(ERROR, "pg_yaap: window requires shared segment arena");
+		YAAP_ERROR("pg_yaap: window requires shared segment arena");
 	auto *budget = ResolveBufferState(ctx);
+	local.dsa = ctx.dsa;
+	local.budget = budget;
 	const uint32_t mask = global.payload->partition_mask;
 
 	if (global.use_local_topk)
 	{
 		const WindowFuncKind wf_kind = global.window_funcs[0].kind;
+		const size_t base_prune_thresh = std::max<size_t>(
+			4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
 		for (uint16_t i = 0; i < in.count; ++i)
 		{
 			if (PipelineCancelRequestedEvery(ctx, i))
@@ -2700,16 +2718,28 @@ ExecWindow::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 				: static_cast<uint32_t>(HashChunkPartitionKeys(
 					layout, global.partition_keys, global.n_partition_keys, in, i) & mask);
 			auto &buf = local.topk_bufs[part];
+			const uint32_t row_str_bytes = TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, i);
+			if (buf.row_count > 0 &&
+			    buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
+			{
+				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
+					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
+				if (buf.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL)
+				{
+					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
+					buf.next_prune_at = base_prune_thresh;
+				}
+			}
 			ScatterChunkRowToLocalBuffer(layout, in, i, buf);
-			if (buf.row_count >= buf.next_prune_at)
+			if (buf.row_count >= buf.next_prune_at ||
+			    buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
 			{
 				PruneLocalTopKBuffer(layout, global.partition_keys, global.n_partition_keys,
 					global.order_keys, global.n_order_keys, wf_kind, global.rank_limit, buf);
 				if (buf.row_bytes.size() + buf.str_heap.size() >= (8u * 1024u * 1024u))
 				{
 					FlushLocalTopKBufferToWriter(ctx, global, local, part, arena_dp, budget);
-					buf.next_prune_at = std::max<size_t>(
-						4096u, static_cast<size_t>(std::min<uint64_t>(global.rank_limit, 4096u)) * 16u);
+					buf.next_prune_at = base_prune_thresh;
 				}
 			}
 		}
@@ -2766,12 +2796,17 @@ ExecWindow::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
 		if (first_seg != nullptr)
 			SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
-		const dsa_pointer node_dp = dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
+		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(WindowChainNode));
+		});
 		auto *node = static_cast<WindowChainNode *>(dsa_get_address(ctx.dsa, node_dp));
-		node->data_desc = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, writer);
+		node->data_desc = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, writer);
+		});
 		uint64_t head = pg_atomic_read_u64(&global.partitions[p].chains_head);
 		do { node->next = static_cast<dsa_pointer>(head); }
 		while (!pg_atomic_compare_exchange_u64(&global.partitions[p].chains_head, &head, node_dp));
+		local.initialized[p] = 0;
 	}
 	return SinkCombineResultType::FINISHED;
 }
@@ -2808,7 +2843,7 @@ ExecWindow::GetGlobalSourceState(ExecCtx &ctx)
 		? static_cast<WindowPartitionShared *>(dsa_get_address(ctx.dsa, state->payload->partitions_dp)) : nullptr;
 
 	if (state->layout == nullptr || state->payload == nullptr || state->partitions == nullptr)
-		elog(ERROR, "pg_yaap: window source state not initialized");
+		YAAP_ERROR("pg_yaap: window source state not initialized");
 	return state;
 }
 
@@ -2889,7 +2924,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 					}
 					continue;
 				}
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (PipelineCancelRequested(ctx))
 					return SourceResultType::FINISHED;
 				pg_usleep(500L);
@@ -3035,16 +3070,22 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				const WindowFuncDesc &wf = global.window_funcs[w];
 				const auto &fo = local.func_outputs[w];
 				const uint16_t slot = wf.out_chunk_slot;
+				if (dst_row == 0)
+				{
+					out.ensure_column(slot, wf.out_storage_phys);
+					/* A new output chunk: no special value until a row writes one. */
+					if (wf.out_is_decimal != 0)
+						out.clear_dec_special_bit(slot);
+				}
 				const uint8_t is_null = fo.nulls[idx];
 				out.set_row_null(slot, dst_row, is_null != 0);
-				/* A new output chunk: no special value until a row writes one. */
-				if (dst_row == 0 && wf.out_is_decimal != 0)
-					out.clear_dec_special_bit(slot);
 				const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 				if (is_null)
 				{
 					if (out_bank == yaap::core::PhysicalType::INT128)
 						out.int128_col(slot)[dst_row] = WideIntFromInt64(0);
+					else if (out_bank == yaap::core::PhysicalType::STRING)
+						out.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
 					continue;
 				}
 				if (wf.out_is_decimal != 0 &&
@@ -3495,13 +3536,13 @@ WriteStreamingWindowOutput(PipelineChunk &chunk,
 {
 	const uint16_t slot = wf.out_chunk_slot;
 	chunk.set_row_null(slot, dst_row, is_null);
-	if (dst_row == 0 && wf.out_is_decimal != 0)
-		chunk.clear_dec_special_bit(slot);
 	const auto out_bank = yaap::core::CanonicalBankType(wf.out_storage_phys);
 	if (is_null)
 	{
 		if (out_bank == yaap::core::PhysicalType::INT128)
 			chunk.int128_col(slot)[dst_row] = WideIntFromInt64(0);
+		else if (out_bank == yaap::core::PhysicalType::STRING)
+			chunk.string_col(slot)[dst_row] = VecStringRef::MakeEmpty();
 		return;
 	}
 	if (wf.out_is_decimal != 0 &&
@@ -3580,9 +3621,16 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 	if (chunk.count == 0)
 		return OperatorResultType::NEED_MORE_INPUT;
 	if (layout_ == nullptr)
-		elog(ERROR, "pg_yaap: streaming window layout missing");
+		YAAP_ERROR("pg_yaap: streaming window layout missing");
 
 	auto &st = static_cast<StreamingWindowOperatorState &>(op_state);
+	for (uint16_t w = 0; w < n_window_funcs_; ++w)
+	{
+		const WindowFuncDesc &wf = window_funcs_[w];
+		chunk.ensure_column(wf.out_chunk_slot, wf.out_storage_phys);
+		if (wf.out_is_decimal != 0)
+			chunk.clear_dec_special_bit(wf.out_chunk_slot);
+	}
 
 	for (uint16_t r = 0; r < chunk.count; ++r)
 	{
@@ -3831,8 +3879,8 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 				}
 
 				default:
-					elog(ERROR, "pg_yaap: unsupported window function kind %u in ExecStreamingWindow",
-					     static_cast<unsigned>(wf.kind));
+					YAAP_ERROR("pg_yaap: unsupported window function kind %u in ExecStreamingWindow",
+					           static_cast<unsigned>(wf.kind));
 			}
 		}
 	}

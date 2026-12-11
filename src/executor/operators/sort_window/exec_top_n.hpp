@@ -60,6 +60,8 @@ public:
 
 class TopNLocalSinkState final : public LocalSinkState {
 public:
+	~TopNLocalSinkState() override;
+
 	TupleDataCollection    *local_tdc = nullptr;
 	TupleDataCollection    *tie_tdc = nullptr;
 	PgVector<TopNHeapEntry> heap;

@@ -22,6 +22,7 @@ FULL_SUITE = [
     ('phase0_correctness.py', []),
     ('core_host_adapter.py', []),
     ('batch2_window_setop_join.py', []),
+    ('unified_sort_window_regression.py', []),
     ('hybrid_hash_join.py', []),
     ('right_outer_hash_join.py', []),
     ('memory_runtime.py', []),

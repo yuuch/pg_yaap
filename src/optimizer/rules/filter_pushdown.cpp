@@ -1324,6 +1324,29 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
                 }
             }
         }
+
+        if (!win->partitions.empty()) {
+            std::vector<std::unique_ptr<Expression>> keep_filters;
+            std::vector<std::unique_ptr<Expression>> push_filters;
+            for (auto& expression : filter->expressions) {
+                if (CanPushFilterThroughWindow(expression.get(), *win)) {
+                    push_filters.push_back(std::move(expression));
+                } else {
+                    keep_filters.push_back(std::move(expression));
+                }
+            }
+            if (!push_filters.empty()) {
+                auto window_plan = std::move(child);
+                window_plan->children[0] = Rewrite(
+                    MakeFilterNode(std::move(window_plan->children[0]), std::move(push_filters)));
+                window_plan->estimated_cardinality = window_plan->children[0]->estimated_cardinality;
+                if (keep_filters.empty()) {
+                    return window_plan;
+                }
+                return MakeFilterNode(std::move(window_plan), std::move(keep_filters));
+            }
+            filter->expressions = std::move(keep_filters);
+        }
         return plan;
     }
 

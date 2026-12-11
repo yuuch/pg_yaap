@@ -1,6 +1,8 @@
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "common/dsa_allocation.hpp"
+#include "common/memory.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
@@ -291,7 +293,9 @@ CompareSerializedOrderVal(const SerializedValRef &a,
 					la = TrimTrailingAsciiSpaces(pa, la);
 					lb = TrimTrailingAsciiSpaces(pb, lb);
 				}
-				cmp = PgEdgeCodec::CompareTextCollation(pa, la, pb, lb, ok.collation_oid);
+				cmp = yaap::postgres::InvokePgKernelCall([&]() {
+					return PgEdgeCodec::CompareTextCollation(pa, la, pb, lb, ok.collation_oid);
+				});
 			}
 			break;
 		}
@@ -429,8 +433,8 @@ WriteSerializedValueToChunk(const TdcAggregateDesc &agg,
 			break;
 		}
 		default:
-			elog(ERROR, "pg_yaap: unsupported LIST_AGG output bank %u",
-				 static_cast<unsigned>(in_bank));
+			YAAP_ERROR("pg_yaap: unsupported LIST_AGG output bank %u",
+			           static_cast<unsigned>(in_bank));
 	}
 }
 
@@ -583,7 +587,7 @@ UpdateAggListState(const TupleDataLayout *layout,
                    buffer::YaapBufferSharedState *buffer_state)
 {
 	if (dsa == nullptr)
-		elog(ERROR, "pg_yaap: UpdateAggListState requires valid dsa_area");
+		YAAP_ERROR("pg_yaap: UpdateAggListState requires valid dsa_area");
 
 	AggListState st{};
 	std::memcpy(&st, row_ptr + agg.offset, sizeof(st));
@@ -652,17 +656,18 @@ UpdateAggListState(const TupleDataLayout *layout,
 		if (buffer_state != nullptr)
 			buffer::YaapBufferChargeExternalBytes(buffer_state, alloc_sz, "agg_list_block");
 		dsa_pointer new_dp = InvalidDsaPointer;
-		PG_TRY();
+		try
 		{
-			new_dp = YaapDsaAllocateZero(dsa, alloc_sz);
+			new_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return YaapDsaAllocateZero(dsa, alloc_sz);
+			});
 		}
-		PG_CATCH();
+		catch (...)
 		{
 			if (buffer_state != nullptr)
 				buffer::YaapBufferReleaseExternalBytes(buffer_state, alloc_sz);
-			PG_RE_THROW();
+			throw;
 		}
-		PG_END_TRY();
 		auto *new_blk = static_cast<AggListBlock *>(dsa_get_address(dsa, new_dp));
 		new_blk->next_dp = InvalidDsaPointer;
 		new_blk->used = static_cast<uint32_t>(sizeof(AggListBlock));
@@ -721,7 +726,7 @@ CombineAggListState(uint8_t *dst_state, uint8_t *src_state, dsa_area *dsa)
 	if (DsaPointerIsValid(src.head_block_dp))
 	{
 		if (dsa == nullptr)
-			elog(ERROR, "pg_yaap: CombineAggListState requires valid dsa_area");
+			YAAP_ERROR("pg_yaap: CombineAggListState requires valid dsa_area");
 		if (!DsaPointerIsValid(dst.head_block_dp))
 		{
 			dst.head_block_dp = src.head_block_dp;
@@ -794,9 +799,8 @@ GatherAggListState(const TupleDataLayout *layout,
 			return;
 		}
 		if (std::isnan(resolved_p) || resolved_p < 0.0 || resolved_p > 1.0)
-			ereport(ERROR,
-					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("percentile value %g is not between 0 and 1", resolved_p)));
+			YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+			                "percentile value %g is not between 0 and 1", resolved_p);
 	}
 
 	if (st.count == 0 || !DsaPointerIsValid(st.head_block_dp))
@@ -805,7 +809,7 @@ GatherAggListState(const TupleDataLayout *layout,
 		return;
 	}
 	if (dsa == nullptr)
-		elog(ERROR, "pg_yaap: GatherAggListState requires valid dsa_area");
+		YAAP_ERROR("pg_yaap: GatherAggListState requires valid dsa_area");
 
 	const TdcColumnKind val_kind = PhysicalTypeToTdcKind(agg.input_phys);
 	const bool has_delim = (agg.list_subkind == TdcListAggSubkind::STRING_AGG &&
@@ -817,9 +821,9 @@ GatherAggListState(const TupleDataLayout *layout,
 		 order_keys[agg.order_key_offset].src_col_idx == agg.src_col_idx);
 	const uint16_t n_stored_keys = ordered_set_self_key ? 0 : agg.order_key_count;
 
-	std::vector<ListUnpackedEntry> entries;
+	PgVector<ListUnpackedEntry> entries;
 	entries.reserve(static_cast<size_t>(st.count));
-	std::vector<SerializedValRef> stored_keys;
+	PgVector<SerializedValRef> stored_keys;
 	if (n_stored_keys > 0)
 		stored_keys.reserve(static_cast<size_t>(st.count) * n_stored_keys);
 
@@ -884,7 +888,7 @@ GatherAggListState(const TupleDataLayout *layout,
 				uint32_t idx;
 			};
 			const size_t n = entries.size();
-			std::vector<ListPrefixEntry> pref(n);
+			PgVector<ListPrefixEntry> pref(n);
 			for (size_t i = 0; i < n; ++i)
 			{
 				const SerializedValRef &k0 = ordered_set_self_key
@@ -905,7 +909,7 @@ GatherAggListState(const TupleDataLayout *layout,
 						return false;
 					return a.idx < b.idx;
 				});
-			std::vector<ListUnpackedEntry> sorted_entries;
+			PgVector<ListUnpackedEntry> sorted_entries;
 			sorted_entries.reserve(n);
 			for (size_t i = 0; i < n; ++i)
 				sorted_entries.push_back(entries[pref[i].idx]);
@@ -921,15 +925,19 @@ GatherAggListState(const TupleDataLayout *layout,
 	{
 		case TdcListAggSubkind::STRING_AGG:
 		{
-			std::string result;
+			PgVector<char> result;
 			for (size_t i = 0; i < entries.size(); ++i)
 			{
 				if (i > 0 && !entries[i].delim.is_null && entries[i].delim.len > 0)
-					result.append(reinterpret_cast<const char *>(entries[i].delim.raw),
-								  entries[i].delim.len);
+				{
+					const auto *p = reinterpret_cast<const char *>(entries[i].delim.raw);
+					result.insert(result.end(), p, p + entries[i].delim.len);
+				}
 				if (entries[i].val.len > 0)
-					result.append(reinterpret_cast<const char *>(entries[i].val.raw),
-								  entries[i].val.len);
+				{
+					const auto *p = reinterpret_cast<const char *>(entries[i].val.raw);
+					result.insert(result.end(), p, p + entries[i].val.len);
+				}
 			}
 			chunk.string_col(out_col)[row_idx] =
 				chunk.store_column_string_bytes(out_col, result.data(), static_cast<uint32_t>(result.size()));
@@ -939,9 +947,9 @@ GatherAggListState(const TupleDataLayout *layout,
 		case TdcListAggSubkind::ARRAY_AGG:
 		{
 			const size_t n = entries.size();
-			std::vector<const void *> ptrs(n, nullptr);
-			std::vector<uint32_t> lens(n, 0);
-			std::vector<uint8_t> nulls(n, 0);
+			PgVector<const void *> ptrs(n, nullptr);
+			PgVector<uint32_t> lens(n, 0);
+			PgVector<uint8_t> nulls(n, 0);
 			for (size_t i = 0; i < n; ++i)
 			{
 				nulls[i] = entries[i].val.is_null ? 1 : 0;
@@ -952,18 +960,21 @@ GatherAggListState(const TupleDataLayout *layout,
 				}
 			}
 			std::vector<char> body;
-			if (!PgEdgeCodec::BuildArray1DBytes(agg.elem_type_oid,
-												agg.elem_typmod,
-												agg.input_phys,
-												agg.input_numeric_scale,
-												agg.input_flags,
-												ptrs.data(),
-												lens.data(),
-												nulls.data(),
-												n,
-												body))
-				elog(ERROR, "pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
-					 agg.elem_type_oid);
+			const bool built = yaap::postgres::InvokePgKernelCall([&]() {
+				return PgEdgeCodec::BuildArray1DBytes(agg.elem_type_oid,
+													  agg.elem_typmod,
+													  agg.input_phys,
+													  agg.input_numeric_scale,
+													  agg.input_flags,
+													  ptrs.data(),
+													  lens.data(),
+													  nulls.data(),
+													  n,
+													  body);
+			});
+			if (!built)
+				YAAP_ERROR("pg_yaap: ARRAY_AGG array encoding failed (elem_oid=%u)",
+				           agg.elem_type_oid);
 			chunk.string_col(out_col)[row_idx] =
 				chunk.store_column_string_bytes(out_col, body.data(), static_cast<uint32_t>(body.size()));
 			chunk.set_valid(out_col, row_idx);
@@ -1013,11 +1024,13 @@ GatherAggListState(const TupleDataLayout *layout,
 				else
 				{
 					char out16[16]{};
-					PgEdgeCodec::LerpIntervalBytes(
-						reinterpret_cast<const char *>(lo_ent->val.raw),
-						reinterpret_cast<const char *>(hi_ent->val.raw),
-						prop,
-						out16);
+					yaap::postgres::InvokePgKernelCall([&]() {
+						PgEdgeCodec::LerpIntervalBytes(
+							reinterpret_cast<const char *>(lo_ent->val.raw),
+							reinterpret_cast<const char *>(hi_ent->val.raw),
+							prop,
+							out16);
+					});
 					chunk.string_col(out_col)[row_idx] =
 						chunk.store_column_string_bytes(out_col, out16, 16);
 				}
@@ -1060,8 +1073,8 @@ GatherAggListState(const TupleDataLayout *layout,
 			return;
 		}
 		default:
-			elog(ERROR, "pg_yaap: unknown LIST_AGG subkind %u",
-				 static_cast<unsigned>(agg.list_subkind));
+			YAAP_ERROR("pg_yaap: unknown LIST_AGG subkind %u",
+			           static_cast<unsigned>(agg.list_subkind));
 	}
 }
 

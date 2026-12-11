@@ -10,6 +10,7 @@ extern "C" {
 
 #include "common/memory.hpp"
 #include "functions/kernels/kernel_common.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
 
 namespace pg_yaap {
@@ -38,9 +39,11 @@ CompareSortStringsPg(const char *lhs_ptr,
 	}
 	if (OidIsValid(collation_oid))
 	{
-		const int c = varstr_cmp(lptr, static_cast<int>(lhs_len),
-		                         rptr, static_cast<int>(rhs_len),
-		                         collation_oid);
+		const int c = yaap::postgres::InvokePgKernelCall([&]() {
+			return varstr_cmp(lptr, static_cast<int>(lhs_len),
+			                  rptr, static_cast<int>(rhs_len),
+			                  collation_oid);
+		});
 		return (c < 0) ? -1 : (c > 0 ? 1 : 0);
 	}
 	const uint32_t cmp_len = lhs_len < rhs_len ? lhs_len : rhs_len;

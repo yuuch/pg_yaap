@@ -64,6 +64,10 @@ struct WindowLocalTopKBuffer {
 
 class WindowLocalSinkState final : public LocalSinkState {
 public:
+	~WindowLocalSinkState() override;
+
+	dsa_area *dsa = nullptr;
+	buffer::YaapBufferSharedState *budget = nullptr;
 	PgVector<buffer::YaapSegmentedTdc> writers;
 	PgVector<uint8_t> initialized;
 	PgVector<WindowLocalTopKBuffer> topk_bufs;

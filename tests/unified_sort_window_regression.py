@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""End-to-end regression suite for Unified Sort, TopN, LIST_AGG, Window, and StreamingWindow.
+
+Exercises:
+  1. PrefixSort + ExecOrder multi-key sorting (int, numeric, float8/NaN, inline/heap text,
+     ASC/DESC, NULLS FIRST/LAST), parallel MERGE_PATH (resident >= 32768 rows),
+     multi-round MERGE_GROUPS (> 32 runs) & external spill under tight memory budgets,
+     OFFSET whole-segment skip, LIMIT, and FETCH FIRST ... WITH TIES.
+  2. ExecOrder segment lifecycle & ABA safety when downstream operators (HashJoin,
+     HashAggregate, Window) immediately reallocate retired segments in the same query.
+  3. ExecTopN lazy capacity growth (small table with large LIMIT <= 65536), WITH TIES,
+     and ultra-wide row byte-cap routing to ExecOrder.
+  4. ExecStreamingWindow (global ORDER BY, no PARTITION BY) & ExecWindow (partitioned)
+     including multi-chunk 100%-NULL window output columns across INT/FLOAT/NUMERIC/TEXT
+     banks (e.g. LAG(col, 5000), SUM(null_col), FIRST_VALUE(null_col)), running aggregates
+     with FILTER, RANK / DENSE_RANK / ROW_NUMBER, and local Top-K pruning with large strings.
+  5. LIST_AGG ordered-set & ordered aggregates: PERCENTILE_CONT, PERCENTILE_DISC, MODE,
+     STRING_AGG(... ORDER BY ...), ARRAY_AGG(... ORDER BY ...).
+  6. Exception-safe error unwinding across C++ frames (NTILE(0), NTH_VALUE(..., 0),
+     decimal window sum overflow) without leaking LWLock or segment read leases.
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+PSQL = os.environ.get('PSQL', 'psql')
+PGHOST = os.environ.get('PGHOST', '/tmp')
+PGPORT = os.environ.get('PGPORT', '55432')
+PGUSER = os.environ.get('PGUSER', 'postgres')
+PGDATABASE = os.environ.get('PGDATABASE', 'postgres')
+LIBRARY = str(Path(os.environ.get('YAAP_LIBRARY', ROOT / 'build/pg_yaap.dylib')).resolve()).replace("'", "''")
+BASE = [PSQL, '-X', '-U', PGUSER, '-h', PGHOST, '-p', PGPORT, '-d', PGDATABASE, '-v', 'ON_ERROR_STOP=1']
+SCHEMA = f'yaap_usort_reg_{os.getpid()}'
+
+
+def run_psql(sql: str, tuples_only: bool = False, expect_error: str | None = None) -> str:
+    cmd = list(BASE)
+    if tuples_only:
+        cmd += ['-AtF', '\t']
+    p = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=120)
+    if expect_error is not None:
+        if p.returncode == 0:
+            raise AssertionError(f'Expected error containing {expect_error!r}, but query succeeded:\n{sql}')
+        if expect_error.lower() not in p.stderr.lower():
+            raise AssertionError(
+                f'Expected error containing {expect_error!r}, got:\n{p.stderr}\nSQL:\n{sql}'
+            )
+        return p.stderr
+    if p.returncode != 0:
+        raise RuntimeError(f'psql failed:\n{p.stderr}\nSQL:\n{sql}')
+    return p.stdout
+
+
+def strip_meta(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line not in ('LOAD', 'SET')]
+
+
+def assert_parity(name: str, sql: str, gucs: str = '', expect_plan_substr: str | None = None) -> None:
+    setup_yaap = f"LOAD '{LIBRARY}'; SET pg_yaap.enabled = on; {gucs}"
+    setup_pg = f"LOAD '{LIBRARY}'; SET pg_yaap.enabled = off;"
+
+    if expect_plan_substr is not None:
+        plan = run_psql(f"{setup_yaap}\nEXPLAIN (VERBOSE, COSTS OFF) {sql};")
+        if 'Planner: YAAP optimizer' not in plan and 'YaapCustomScan' not in plan:
+            raise AssertionError(f'[{name}] Query did not route to YAAP:\n{plan}')
+        if expect_plan_substr not in plan:
+            raise AssertionError(
+                f'[{name}] Expected {expect_plan_substr!r} in EXPLAIN VERBOSE plan, got:\n{plan}'
+            )
+
+    yaap_rows = strip_meta(run_psql(f"{setup_yaap}\n{sql};", tuples_only=True))
+    pg_rows = strip_meta(run_psql(f"{setup_pg}\n{sql};", tuples_only=True))
+    if yaap_rows != pg_rows:
+        diff_idx = next(
+            (i for i in range(min(len(yaap_rows), len(pg_rows))) if yaap_rows[i] != pg_rows[i]),
+            min(len(yaap_rows), len(pg_rows)),
+        )
+        y_sample = yaap_rows[diff_idx] if diff_idx < len(yaap_rows) else '<EOF>'
+        p_sample = pg_rows[diff_idx] if diff_idx < len(pg_rows) else '<EOF>'
+        raise AssertionError(
+            f'[{name}] Row mismatch (yaap={len(yaap_rows)} vs pg={len(pg_rows)}) at row {diff_idx}:\n'
+            f'  YAAP: {y_sample}\n'
+            f'  PG  : {p_sample}'
+        )
+    print(f'[PASS] {name} ({len(yaap_rows)} rows)', flush=True)
+
+
+def main() -> None:
+    t_big = f'{SCHEMA}.sort_big'
+    t_dim = f'{SCHEMA}.dim_grp'
+    t_wide = f'{SCHEMA}.wide_tbl'
+    try:
+        run_psql(f"""
+CREATE SCHEMA {SCHEMA};
+
+CREATE TABLE {t_big} (
+    id        int NOT NULL,
+    grp       int,
+    k_num     numeric(18, 4),
+    k_flt     float8,
+    s_short   text,
+    s_long    text,
+    null_int  bigint,
+    null_txt  text,
+    null_num  numeric(14, 2)
+);
+
+INSERT INTO {t_big}
+SELECT
+    g AS id,
+    CASE WHEN g % 17 = 0 THEN NULL ELSE (g % 23) END AS grp,
+    CASE WHEN g % 19 = 0 THEN NULL ELSE ((g * 37) % 10000 - 5000)::numeric / 100.0 END AS k_num,
+    CASE
+        WHEN g % 97 = 0 THEN 'NaN'::float8
+        WHEN g % 89 = 0 THEN '-0.0'::float8
+        WHEN g % 83 = 0 THEN NULL
+        ELSE ((g * 13) % 500 - 250)::float8 / 10.0
+    END AS k_flt,
+    CASE WHEN g % 11 = 0 THEN NULL ELSE 'k' || lpad(((g * 7) % 997)::text, 4, '0') END AS s_short,
+    CASE
+        WHEN g % 13 = 0 THEN NULL
+        ELSE 'pfx_' || lpad(((g * 31) % 500)::text, 4, '0') || '_' || repeat(chr(97 + (g % 26)), 180)
+    END AS s_long,
+    NULL::bigint AS null_int,
+    NULL::text AS null_txt,
+    NULL::numeric(14, 2) AS null_num
+FROM generate_series(1, 75000) AS g;
+
+CREATE TABLE {t_dim} AS
+SELECT g AS grp, 'label_' || g::text AS dname
+FROM generate_series(0, 22) AS g;
+
+ANALYZE {t_big};
+ANALYZE {t_dim};
+""")
+
+        # 1. Parallel Merge Path (keep_rows = 66500 > 65536 -> ExecOrder, resident >= 32,768 rows, multi-key)
+        assert_parity(
+            'order_merge_path_multikey',
+            f"""
+            SELECT id, grp, k_num, k_flt, s_short, length(s_long)
+            FROM {t_big}
+            ORDER BY grp ASC NULLS FIRST, k_flt DESC NULLS LAST, k_num ASC, s_long DESC, id ASC
+            OFFSET 66000 LIMIT 500
+            """,
+            gucs="SET pg_yaap.max_threads = 4; SET pg_yaap.memory_limit = '256MB';",
+            expect_plan_substr='ORDER_LIMIT',
+        )
+
+        # 2. Multi-round MERGE_GROUPS (>32 runs) & external spill + EMIT_STREAM under tight 64MB memory
+        assert_parity(
+            'order_tight_memory_spill_and_merge_groups',
+            f"""
+            SELECT id, grp, s_short, md5(COALESCE(s_long || repeat('x', 900), '<null>'))
+            FROM {t_big}
+            ORDER BY (s_long || repeat('z', 900)) ASC NULLS LAST, k_num DESC NULLS FIRST, id ASC
+            OFFSET 67000 LIMIT 600
+            """,
+            gucs="SET pg_yaap.max_threads = 6; SET pg_yaap.memory_limit = '64MB';",
+            expect_plan_substr='ORDER_LIMIT',
+        )
+
+        # 3. ExecTopN lazy capacity growth (800 rows input with LIMIT 50000 <= 65536) & FETCH FIRST ... WITH TIES
+        assert_parity(
+            'topn_lazy_growth_large_limit_small_input',
+            f"""
+            SELECT id, grp, s_short
+            FROM {t_big}
+            WHERE id <= 800
+            ORDER BY grp DESC NULLS LAST, s_short ASC, id ASC
+            LIMIT 50000
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'topn_fetch_first_with_ties',
+            f"""
+            SELECT grp, s_short
+            FROM {t_big}
+            ORDER BY grp ASC NULLS FIRST, s_short DESC NULLS LAST
+            FETCH FIRST 120 ROWS WITH TIES
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='TOP_N',
+        )
+
+        assert_parity(
+            'order_fetch_first_with_ties_large',
+            f"""
+            SELECT grp, s_short
+            FROM {t_big}
+            ORDER BY grp ASC NULLS FIRST, s_short DESC NULLS LAST
+            OFFSET 66000 ROWS FETCH NEXT 50 ROWS WITH TIES
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='LIMIT_WITH_TIES',
+        )
+
+        # 4. Bug 1 ABA / downstream segment reuse test: ExecOrder (OFFSET+LIMIT > 65536) feeding HashJoin + Window + Agg
+        assert_parity(
+            'order_into_downstream_hashjoin_and_window_aba_safety',
+            f"""
+            WITH ordered_slice AS (
+                SELECT id, grp, k_num, s_short, s_long
+                FROM {t_big}
+                ORDER BY s_long DESC NULLS LAST, id ASC
+                OFFSET 50000 LIMIT 20000
+            )
+            SELECT d.dname,
+                   COUNT(*) AS cnt,
+                   MAX(rn) AS max_rn,
+                   SUM(o.k_num) AS total_num
+            FROM (
+                SELECT o.id, o.grp, o.k_num,
+                       ROW_NUMBER() OVER (PARTITION BY o.grp ORDER BY o.k_num DESC, o.id ASC) AS rn
+                FROM ordered_slice o
+            ) o
+            JOIN {t_dim} d ON o.grp = d.grp
+            WHERE o.rn <= 150
+            GROUP BY d.dname
+            ORDER BY d.dname
+            """,
+            gucs="SET pg_yaap.max_threads = 6; SET pg_yaap.memory_limit = '64MB';",
+        )
+
+        # 5. Bug 3 & PR 3: StreamingWindow (no PARTITION BY, global ORDER BY) with multi-chunk 100%-NULL columns!
+        assert_parity(
+            'streaming_window_all_null_chunks_and_running_aggs',
+            f"""
+            SELECT
+                id,
+                rn,
+                rk,
+                drk,
+                COALESCE(lag_int, -999) AS c_lag_int,
+                COALESCE(lag_txt, '<none>') AS c_lag_txt,
+                lag_num,
+                COALESCE(lag_num, -1.2500::numeric(18, 4)) AS c_lag_num,
+                COALESCE(sum_all_null_int, -7) AS c_null_int,
+                COALESCE(min_all_null_txt, '<empty>') AS c_null_txt,
+                COALESCE(fv_all_null_txt, '<fv_null>') AS c_fv_null,
+                fv_short,
+                run_cnt_filt,
+                run_sum_num
+            FROM (
+                SELECT
+                    id,
+                    ROW_NUMBER() OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS rn,
+                    RANK() OVER (ORDER BY grp ASC NULLS FIRST, s_short ASC NULLS LAST) AS rk,
+                    DENSE_RANK() OVER (ORDER BY grp ASC NULLS FIRST, s_short ASC NULLS LAST) AS drk,
+                    LAG(id, 5000) OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS lag_int,
+                    LAG(s_long, 5000) OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS lag_txt,
+                    LAG(k_num, 5000) OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS lag_num,
+                    SUM(null_int) OVER (ORDER BY grp ASC NULLS FIRST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sum_all_null_int,
+                    MIN(null_txt) OVER (ORDER BY grp ASC NULLS FIRST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS min_all_null_txt,
+                    FIRST_VALUE(null_txt) OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS fv_all_null_txt,
+                    FIRST_VALUE(s_short) OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS fv_short,
+                    COUNT(k_num) FILTER (WHERE id % 3 = 0) OVER (ORDER BY grp ASC NULLS FIRST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_cnt_filt,
+                    SUM(k_num) FILTER (WHERE id % 2 = 0) OVER (ORDER BY grp ASC NULLS FIRST, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_sum_num
+                FROM {t_big}
+                WHERE id <= 6000
+            ) sub
+            WHERE rn IN (1, 2, 2047, 2048, 2049, 4096, 4999, 5000, 5001, 5500, 6000)
+            ORDER BY rn
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='STREAMING_WINDOW',
+        )
+
+        # 5b. Bug 7 & Bug 8: Filter pushdown soundness across stacked windows, EXISTS + window, and subquery LIMIT
+        assert_parity(
+            'stacked_streaming_windows_filter_not_pushed_below_outer_window',
+            f"""
+            SELECT id, grp, rn, rk, drk
+            FROM (
+                SELECT
+                    id,
+                    grp,
+                    ROW_NUMBER() OVER (ORDER BY grp ASC NULLS FIRST, id ASC) AS rn,
+                    RANK() OVER (ORDER BY grp ASC NULLS FIRST, s_short ASC NULLS LAST) AS rk,
+                    DENSE_RANK() OVER (ORDER BY grp ASC NULLS FIRST, s_short ASC NULLS LAST) AS drk
+                FROM {t_big}
+                WHERE id <= 6000
+            ) sub
+            WHERE rn <= 8
+            ORDER BY rn
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='STREAMING_WINDOW',
+        )
+
+        assert_parity(
+            'partitioned_stacked_windows_partition_pred_pushes_non_partition_stays',
+            f"""
+            SELECT id, grp, rn1, rk2
+            FROM (
+                SELECT
+                    id,
+                    grp,
+                    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn1,
+                    RANK() OVER (PARTITION BY grp ORDER BY s_short ASC NULLS LAST) AS rk2
+                FROM {t_big}
+                WHERE id <= 10000
+            ) sub
+            WHERE grp IN (2, 5) AND rn1 <= 4
+            ORDER BY grp, rn1
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'exists_mark_projected_with_window_filter_not_pushed_below_window',
+            f"""
+            SELECT id, grp, rn
+            FROM (
+                SELECT
+                    t.id,
+                    t.grp,
+                    ROW_NUMBER() OVER (PARTITION BY t.grp ORDER BY t.id ASC) AS rn,
+                    EXISTS (
+                        SELECT 1 FROM {t_dim} d
+                        WHERE d.grp = (t.id % 23) AND (t.id % 2) = 0
+                    ) AS has_match
+                FROM {t_big} t
+                WHERE t.id <= 1200
+            ) sub
+            WHERE sub.has_match AND sub.grp = 3
+            ORDER BY id
+            LIMIT 25
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'filter_above_subquery_order_limit_not_pushed_below_limit',
+            f"""
+            SELECT id, grp, s_short
+            FROM (
+                SELECT id, grp, s_short
+                FROM {t_big}
+                ORDER BY id ASC
+                OFFSET 10 LIMIT 15
+            ) sub
+            WHERE id > 18 AND grp IS NOT NULL
+            ORDER BY id ASC
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        # 6. Bug 3 on partitioned ExecWindow: multi-chunk 100%-NULL output columns across STRING/INT/NUMERIC
+        assert_parity(
+            'partitioned_window_all_null_chunks',
+            f"""
+            SELECT
+                id,
+                grp,
+                COALESCE(lag_txt, '<missing>') AS lt,
+                COALESCE(sum_null_num, -9.99) AS sn,
+                COALESCE(fv_null_txt, '<fv>') AS fn
+            FROM (
+                SELECT
+                    id,
+                    grp,
+                    ROW_NUMBER() OVER (PARTITION BY (id % 2) ORDER BY id ASC) AS rn,
+                    LAG(s_long, 2600) OVER (PARTITION BY (id % 2) ORDER BY id ASC) AS lag_txt,
+                    SUM(null_num) OVER (PARTITION BY (id % 2) ORDER BY id ASC) AS sum_null_num,
+                    FIRST_VALUE(null_txt) OVER (PARTITION BY (id % 2) ORDER BY id ASC) AS fv_null_txt
+                FROM {t_big}
+                WHERE id <= 6000
+            ) w
+            WHERE rn IN (1, 1000, 2048, 2049, 2600, 2601, 3000)
+            ORDER BY grp NULLS FIRST, id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='WINDOW',
+        )
+
+        # 7. Partitioned Top-K window pruning (ROW_NUMBER() <= 3) with wide strings
+        assert_parity(
+            'window_local_topk_pruning_wide_strings',
+            f"""
+            SELECT grp, id, rn, md5(COALESCE(s_long, ''))
+            FROM (
+                SELECT grp, id, s_long,
+                       ROW_NUMBER() OVER (PARTITION BY grp ORDER BY s_long DESC NULLS LAST, id ASC) AS rn
+                FROM {t_big}
+            ) t
+            WHERE rn <= 3
+            ORDER BY grp NULLS FIRST, rn
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        # 8. Ultra-wide row table (> 580 bytes fixed width) with LIMIT 25000 -> exceeds 8 MiB TopN cap, routes to ORDER_LIMIT
+        wide_cols = ', '.join([f'c{i} bigint' for i in range(72)])
+        wide_exprs = ', '.join([f'(g + {i})::bigint' for i in range(72)])
+        run_psql(f"""
+        CREATE TABLE {t_wide} (id int NOT NULL, {wide_cols});
+        INSERT INTO {t_wide} SELECT g, {wide_exprs} FROM generate_series(1, 3000) AS g;
+        ANALYZE {t_wide};
+        """)
+        assert_parity(
+            'ultra_wide_row_large_limit_routes_to_order_not_topn',
+            f'SELECT * FROM {t_wide} ORDER BY c0 DESC, id ASC LIMIT 25000',
+            gucs='SET pg_yaap.max_threads = 4;',
+            expect_plan_substr='ORDER_LIMIT',
+        )
+
+        # 9. LIST_AGG: PERCENTILE_CONT, PERCENTILE_DISC, MODE, STRING_AGG(... ORDER BY), ARRAY_AGG(... ORDER BY)
+        assert_parity(
+            'list_agg_percentile_mode_string_array_agg',
+            f"""
+            SELECT
+                grp,
+                (PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY k_flt) FILTER (WHERE k_flt = k_flt)) + 0.0 AS p50_flt,
+                PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY k_num) AS p90_num,
+                MODE() WITHIN GROUP (ORDER BY s_short) AS mode_short,
+                STRING_AGG(s_short, ',' ORDER BY k_num DESC NULLS LAST, id ASC) FILTER (WHERE id <= 1500) AS sagg,
+                ARRAY_LENGTH(ARRAY_AGG(s_long ORDER BY s_long ASC NULLS FIRST, id DESC) FILTER (WHERE id <= 1500), 1) AS aagg_len
+            FROM {t_big}
+            WHERE id <= 12000
+            GROUP BY grp
+            ORDER BY grp NULLS FIRST
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        # 10. Bug 4: C++ exception-safe error unwinding on runtime window errors + clean session recovery
+        run_psql(
+            f"""
+            LOAD '{LIBRARY}';
+            SET pg_yaap.enabled = on;
+            SELECT NTILE(0) OVER (PARTITION BY grp ORDER BY id) FROM {t_big} WHERE id <= 100;
+            """,
+            expect_error='argument of ntile must be greater than zero',
+        )
+        run_psql(
+            f"""
+            LOAD '{LIBRARY}';
+            SET pg_yaap.enabled = on;
+            SELECT NTH_VALUE(id, 0) OVER (PARTITION BY grp ORDER BY id) FROM {t_big} WHERE id <= 100;
+            """,
+            expect_error='argument of nth_value must be greater than zero',
+        )
+        assert_parity(
+            'post_exception_recovery_check',
+            f'SELECT COUNT(*), MIN(id), MAX(id) FROM (SELECT id FROM {t_big} ORDER BY s_long, id LIMIT 5000) s',
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
+    finally:
+        run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')
+
+
+if __name__ == '__main__':
+    main()

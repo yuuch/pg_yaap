@@ -2088,8 +2088,12 @@ CompileWindowNode(const PhysicalWindow &window,
 				case pg_yaap::pipeline::WindowFuncKind::ROW_NUMBER:
 				case pg_yaap::pipeline::WindowFuncKind::RANK:
 				case pg_yaap::pipeline::WindowFuncKind::DENSE_RANK:
+					if (wf.filter_col_idx != UINT16_MAX)
+						return false;
 					break;
 				case pg_yaap::pipeline::WindowFuncKind::FIRST_VALUE:
+					if (wf.filter_col_idx != UINT16_MAX)
+						return false;
 					if (wf.frame_start != pg_yaap::pipeline::WindowFrameBoundDesc::UNBOUNDED_PRECEDING)
 						return false;
 					if (wf.frame_end != pg_yaap::pipeline::WindowFrameBoundDesc::CURRENT_ROW &&
@@ -2098,7 +2102,7 @@ CompileWindowNode(const PhysicalWindow &window,
 						return false;
 					break;
 				case pg_yaap::pipeline::WindowFuncKind::LAG:
-					if (wf.lag_offset < 0 || wf.lag_offset > 1024)
+					if (wf.filter_col_idx != UINT16_MAX || wf.lag_offset < 0 || wf.lag_offset > 1024)
 						return false;
 					break;
 				case pg_yaap::pipeline::WindowFuncKind::SUM:

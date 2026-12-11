@@ -35,12 +35,15 @@ struct OrderSortIndices {
 	uint32_t indices[];
 };
 
-/* Per-segment metadata for O(log S) rank lookup in Merge Path and O(1) OFFSET skip. */
+/* Per-segment metadata for O(log S) rank lookup in Merge Path, O(1) OFFSET skip,
+ * and generation-safe idempotent segment retirement. */
 struct OrderRunSegEntry {
-	dsa_pointer seg_desc_dp = InvalidDsaPointer;
-	uint32_t    row_count = 0;
-	uint32_t    _pad = 0;
-	uint64_t    prefix_row_offset = 0;
+	buffer::YaapSegmentHandle handle{};
+	dsa_pointer               seg_desc_dp = InvalidDsaPointer;
+	uint32_t                  row_count = 0;
+	uint8_t                   retired = 0;
+	uint8_t                   _pad[3] = {0, 0, 0};
+	uint64_t                  prefix_row_offset = 0;
 };
 
 /* Descriptor for one sorted run backed by a chain of YaapSharedSegmentDesc. */

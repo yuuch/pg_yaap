@@ -21,6 +21,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_descriptor.hpp"
+#include "runtime/runtime_dsm.hpp"
 #include "vector/pg_data_chunk.hpp"
 
 namespace pg_yaap {
@@ -36,6 +37,23 @@ static constexpr uint64_t kMergePathMinLimit = 16384;
 static constexpr uint32_t kLocalRunMaxRows = 262144;
 static constexpr size_t   kLocalRunMinBytes = 2u * 1024u * 1024u;
 static constexpr size_t   kLocalRunMaxBytes = 32u * 1024u * 1024u;
+
+/* RAII cleanup guard for local YaapSegmentedTdc writers before run publication. */
+struct ScopedOrderWriterGuard {
+	dsa_area                      *dsa = nullptr;
+	buffer::YaapBufferSharedState *budget = nullptr;
+	buffer::YaapSegmentedTdc      *writer = nullptr;
+	bool                           committed = false;
+
+	~ScopedOrderWriterGuard() noexcept
+	{
+		if (!committed && writer != nullptr && dsa != nullptr && writer->first.IsValid())
+		{
+			buffer::YaapSegmentedTdcSealPublish(dsa, writer);
+			buffer::YaapSegmentedTdcDestroy(dsa, budget, writer);
+		}
+	}
+};
 
 static buffer::YaapBufferSharedState *
 ResolveBufferState(const ExecCtx &ctx)
@@ -128,22 +146,23 @@ static void
 AcquireOrderSegmentRead(ExecCtx &ctx,
                         dsa_pointer arena_dp,
                         buffer::YaapSharedSegmentDesc *segment,
+                        const buffer::YaapSegmentHandle &handle,
                         buffer::YaapSharedSegmentReadLease *lease)
 {
-	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || lease == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: order segment descriptor missing")));
-	const buffer::YaapSegmentHandle handle{
-		segment->arena_id, segment->segment_id, segment->generation};
+	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || !handle.IsValid() || lease == nullptr)
+		YAAP_ERROR("pg_yaap: order segment descriptor missing");
 	auto *budget = ResolveBufferState(ctx);
 	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
 	{
 		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
 			return;
+		if (segment->generation != handle.generation)
+			YAAP_ERROR("pg_yaap: order segment generation mismatch (stale segment handle)");
 		const uint32_t st = pg_atomic_read_u32(&segment->state);
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
 			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: order spill control missing")));
+				YAAP_ERROR("pg_yaap: order spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
 			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
@@ -172,12 +191,12 @@ AcquireOrderSegmentRead(ExecCtx &ctx,
 			buffer::YaapSharedSegmentPublish(segment);
 			continue;
 		}
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (PipelineCancelRequested(ctx))
-			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("pg_yaap: order segment reload canceled")));
+			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
 		pg_usleep(200L);
 	}
-	ereport(ERROR, (errmsg("pg_yaap: order segment reload timed out")));
+	YAAP_ERROR("pg_yaap: order segment reload timed out");
 }
 
 static void
@@ -189,7 +208,7 @@ InitOrderSegmentedWriter(ExecCtx &ctx,
 {
 	const auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
 	if (arena == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: order shared segment arena missing")));
+		YAAP_ERROR("pg_yaap: order shared segment arena missing");
 	const uint32_t row_w = std::max<uint32_t>(1u, layout->row_width);
 	const size_t usable = arena->segment_size > offsetof(TupleDataCollection, rows)
 		? arena->segment_size - offsetof(TupleDataCollection, rows) : 0;
@@ -260,7 +279,7 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
 						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
-				ereport(ERROR, (errmsg("pg_yaap: order memory budget exhausted")));
+				YAAP_ERROR("pg_yaap: order memory budget exhausted");
 		}
 	}
 }
@@ -289,7 +308,7 @@ CopyTdcRowToTdc(const TupleDataLayout *layout,
 			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
 			TdcStringRef dst_ref{};
 			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				ereport(ERROR, (errmsg("pg_yaap: order TDC string copy ran out of heap")));
+				YAAP_ERROR("pg_yaap: order TDC string copy ran out of heap");
 			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 		}
 	}
@@ -316,7 +335,7 @@ CopyRawRowToTdc(const TupleDataLayout *layout,
 			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
 			TdcStringRef dst_ref{};
 			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				ereport(ERROR, (errmsg("pg_yaap: order run reorder string copy ran out of heap")));
+				YAAP_ERROR("pg_yaap: order run reorder string copy ran out of heap");
 			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
 		}
 	}
@@ -476,7 +495,9 @@ BuildOrderRunDescFromWriter(ExecCtx &ctx,
 	if (seg_count == 0)
 		return run;
 
-	run.seg_table_dp = dsa_allocate0(ctx.dsa, static_cast<size_t>(seg_count) * sizeof(OrderRunSegEntry));
+	run.seg_table_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, static_cast<size_t>(seg_count) * sizeof(OrderRunSegEntry));
+	});
 	auto *table = static_cast<OrderRunSegEntry *>(dsa_get_address(ctx.dsa, run.seg_table_dp));
 
 	uint32_t idx = 0;
@@ -486,7 +507,14 @@ BuildOrderRunDescFromWriter(ExecCtx &ctx,
 		auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
 		if (seg == nullptr)
 			break;
-		const uint32_t st = pg_atomic_read_u32(&seg->state);
+		const dsa_pointer next_dp = seg->chain_next_dp;
+		uint32_t st = pg_atomic_read_u32(&seg->state);
+		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		{
+			buffer::YaapSharedSegmentSeal(seg);
+			buffer::YaapSharedSegmentPublish(seg);
+			st = pg_atomic_read_u32(&seg->state);
+		}
 		uint32_t rc = (idx < tracker.seg_row_counts.size()) ? tracker.seg_row_counts[idx] : 0;
 		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
@@ -498,44 +526,57 @@ BuildOrderRunDescFromWriter(ExecCtx &ctx,
 				dsa_get_address(ctx.dsa, seg->payload_dp));
 			rc = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&store->row_count));
 		}
+		table[idx].handle = buffer::YaapSegmentHandle{
+			seg->arena_id, seg->segment_id, seg->generation};
 		table[idx].seg_desc_dp = dp;
 		table[idx].row_count = rc;
+		table[idx].retired = 0;
 		table[idx].prefix_row_offset = prefix_off;
 		prefix_off += rc;
 		++idx;
-		dp = seg->chain_next_dp;
+		dp = next_dp;
 	}
+	run.seg_count = idx;
 	run.row_count = prefix_off;
 	return run;
+}
+
+/*
+ * Generation-safe, idempotent per-segment retirement.
+ * Never reads seg->generation or seg->chain_next_dp from live segment headers,
+ * preventing ABA double-retire if a downstream operator reallocates a segment.
+ */
+static inline void
+RetireOrderSegEntry(dsa_area *dsa,
+                    buffer::YaapBufferSharedState *budget,
+                    dsa_pointer arena_dp,
+                    OrderRunSegEntry &entry) noexcept
+{
+	if (entry.retired != 0)
+		return;
+	entry.retired = 1;
+	if (dsa != nullptr && budget != nullptr &&
+	    DsaPointerIsValid(arena_dp) && entry.handle.IsValid())
+	{
+		(void) buffer::YaapSharedSegmentRetire(dsa, budget, arena_dp, entry.handle, true);
+	}
 }
 
 static void
 RetireOrderRun(ExecCtx &ctx, buffer::YaapBufferSharedState *budget, OrderRunDesc &run)
 {
-	if (!run.retired && DsaPointerIsValid(run.first_seg_dp) && DsaPointerIsValid(run.arena_dp))
-	{
-		for (dsa_pointer dp = run.first_seg_dp; DsaPointerIsValid(dp);)
-		{
-			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-			const dsa_pointer next_dp = (seg != nullptr) ? seg->chain_next_dp : InvalidDsaPointer;
-			if (seg != nullptr)
-			{
-				if (pg_atomic_read_u32(&seg->state) ==
-					static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-				{
-					buffer::YaapSharedSegmentSeal(seg);
-					buffer::YaapSharedSegmentPublish(seg);
-				}
-				const buffer::YaapSegmentHandle handle{
-					seg->arena_id, seg->segment_id, seg->generation};
-				if (budget != nullptr)
-					(void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, run.arena_dp, handle, true);
-			}
-			dp = next_dp;
-		}
-	}
 	if (DsaPointerIsValid(run.seg_table_dp))
 	{
+		if (!run.retired && DsaPointerIsValid(run.arena_dp))
+		{
+			auto *table = static_cast<OrderRunSegEntry *>(
+				dsa_get_address(ctx.dsa, run.seg_table_dp));
+			if (table != nullptr)
+			{
+				for (uint32_t s = 0; s < run.seg_count; ++s)
+					RetireOrderSegEntry(ctx.dsa, budget, run.arena_dp, table[s]);
+			}
+		}
 		dsa_free(ctx.dsa, run.seg_table_dp);
 		run.seg_table_dp = InvalidDsaPointer;
 	}
@@ -572,7 +613,7 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 	const TupleDataLayout *layout = global.payload_layout;
 	OrderSharedPayload *shared = global.shared_payload;
 	if (layout == nullptr || shared == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: order sink state missing during run flush")));
+		YAAP_ERROR("pg_yaap: order sink state missing during run flush");
 
 	PgVector<SortKeyDesc> synth_keys;
 	const SortKeyDesc *eff_keys = nullptr;
@@ -593,12 +634,13 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 
 	const dsa_pointer arena_dp = shared->arena_dp;
 	if (!DsaPointerIsValid(arena_dp))
-		ereport(ERROR, (errmsg("pg_yaap: order requires shared segment arena")));
+		YAAP_ERROR("pg_yaap: order requires shared segment arena");
 
 	auto *budget = ResolveBufferState(ctx);
 	buffer::YaapSegmentedTdc writer{};
 	OrderRunSegTracker tracker;
 	InitOrderSegmentedWriter(ctx, arena_dp, layout, global.payload_layout_dp, writer);
+	ScopedOrderWriterGuard writer_guard{ctx.dsa, budget, &writer, false};
 
 	const size_t row_w = layout->row_width;
 	const uint8_t *rows_base = local.row_bytes.data();
@@ -609,8 +651,6 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 	{
 		if (PipelineCancelRequestedEvery(ctx, i))
 		{
-			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			buffer::YaapSegmentedTdcDestroy(ctx.dsa, budget, &writer);
 			local.row_bytes.clear();
 			local.str_heap.clear();
 			local.row_count = 0;
@@ -644,12 +684,15 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 	const OrderRunDesc run = BuildOrderRunDescFromWriter(ctx, writer, tracker);
 	if (run.row_count > 0)
 	{
-		const dsa_pointer node_dp = dsa_allocate0(ctx.dsa, sizeof(OrderSortedRunNode));
+		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(OrderSortedRunNode));
+		});
 		auto *node = static_cast<OrderSortedRunNode *>(dsa_get_address(ctx.dsa, node_dp));
 		node->run = run;
 		uint64_t head = pg_atomic_read_u64(&shared->runs_head);
 		do { node->next = static_cast<dsa_pointer>(head); }
 		while (!pg_atomic_compare_exchange_u64(&shared->runs_head, &head, node_dp));
+		writer_guard.committed = true;
 	}
 
 	local.row_bytes.clear();
@@ -658,32 +701,42 @@ FlushLocalRunToShared(ExecCtx &ctx, OrderGlobalState &global, OrderLocalSinkStat
 }
 
 /* -------------------------------------------------------------------------
- * Streaming forward cursor over one OrderRunDesc (retires segments on advance).
+ * Streaming forward cursor over one OrderRunDesc (retires segments idempotently).
  * ------------------------------------------------------------------------- */
 struct OrderStreamingRunCursor {
 	dsa_area                          *dsa = nullptr;
 	buffer::YaapBufferSharedState     *budget = nullptr;
-	OrderRunDesc                       run{};
-	const OrderRunSegEntry            *seg_table = nullptr;
+	OrderRunDesc                      *run_ptr = nullptr;
+	OrderRunSegEntry                  *seg_table = nullptr;
 	uint32_t                           seg_idx = 0;
+	uint32_t                           cur_leased_seg_idx = UINT32_MAX;
 	uint32_t                           row_in_seg = 0;
 	uint32_t                           cur_seg_rows = 0;
 	const TupleDataCollection         *cur_tdc = nullptr;
 	buffer::YaapSharedSegmentReadLease cur_lease{};
-	buffer::YaapSegmentHandle          cur_handle{};
 	bool                               has_lease = false;
 	bool                               exhausted = true;
 	bool                               retire_on_advance = true;
 
-	void ReleaseCurrentSegment()
+	~OrderStreamingRunCursor() noexcept
 	{
-		if (has_lease)
+		if (has_lease && dsa != nullptr && run_ptr != nullptr && DsaPointerIsValid(run_ptr->arena_dp))
 		{
-			buffer::YaapSharedSegmentReleaseRead(dsa, run.arena_dp, &cur_lease);
+			buffer::YaapSharedSegmentReleaseRead(dsa, run_ptr->arena_dp, &cur_lease);
 			has_lease = false;
-			if (retire_on_advance && budget != nullptr && DsaPointerIsValid(run.arena_dp))
-				(void) buffer::YaapSharedSegmentRetire(dsa, budget, run.arena_dp, cur_handle, true);
 		}
+	}
+
+	void ReleaseCurrentSegment() noexcept
+	{
+		if (has_lease && run_ptr != nullptr)
+		{
+			buffer::YaapSharedSegmentReleaseRead(dsa, run_ptr->arena_dp, &cur_lease);
+			has_lease = false;
+			if (retire_on_advance && seg_table != nullptr && cur_leased_seg_idx < run_ptr->seg_count)
+				RetireOrderSegEntry(dsa, budget, run_ptr->arena_dp, seg_table[cur_leased_seg_idx]);
+		}
+		cur_leased_seg_idx = UINT32_MAX;
 		cur_tdc = nullptr;
 		cur_seg_rows = 0;
 		row_in_seg = 0;
@@ -693,9 +746,19 @@ struct OrderStreamingRunCursor {
 	{
 		ReleaseCurrentSegment();
 		seg_idx = next_seg_idx;
-		while (seg_idx < run.seg_count)
+		if (run_ptr == nullptr || seg_table == nullptr)
 		{
-			const OrderRunSegEntry &entry = seg_table[seg_idx];
+			exhausted = true;
+			return false;
+		}
+		while (seg_idx < run_ptr->seg_count)
+		{
+			OrderRunSegEntry &entry = seg_table[seg_idx];
+			if (entry.retired != 0 || !entry.handle.IsValid())
+			{
+				++seg_idx;
+				continue;
+			}
 			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, entry.seg_desc_dp));
 			if (seg == nullptr)
@@ -703,10 +766,8 @@ struct OrderStreamingRunCursor {
 				++seg_idx;
 				continue;
 			}
-			const buffer::YaapSegmentHandle handle{
-				seg->arena_id, seg->segment_id, seg->generation};
-			AcquireOrderSegmentRead(ctx, run.arena_dp, seg, &cur_lease);
-			cur_handle = handle;
+			AcquireOrderSegmentRead(ctx, run_ptr->arena_dp, seg, entry.handle, &cur_lease);
+			cur_leased_seg_idx = seg_idx;
 			has_lease = true;
 			cur_tdc = static_cast<const TupleDataCollection *>(cur_lease.data);
 			cur_seg_rows = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count));
@@ -719,26 +780,30 @@ struct OrderStreamingRunCursor {
 			ReleaseCurrentSegment();
 			++seg_idx;
 		}
+		if (retire_on_advance)
+			run_ptr->retired = 1;
 		exhausted = true;
 		return false;
 	}
 
-	void Open(ExecCtx &ctx, const OrderRunDesc &r, bool retire)
+	void Open(ExecCtx &ctx, OrderRunDesc &r, bool retire)
 	{
+		Close();
 		dsa = ctx.dsa;
 		budget = ResolveBufferState(ctx);
-		run = r;
+		run_ptr = &r;
 		retire_on_advance = retire;
-		seg_table = DsaPointerIsValid(run.seg_table_dp)
-			? static_cast<const OrderRunSegEntry *>(dsa_get_address(ctx.dsa, run.seg_table_dp))
+		seg_table = DsaPointerIsValid(r.seg_table_dp)
+			? static_cast<OrderRunSegEntry *>(dsa_get_address(ctx.dsa, r.seg_table_dp))
 			: nullptr;
 		seg_idx = 0;
+		cur_leased_seg_idx = UINT32_MAX;
 		row_in_seg = 0;
 		cur_seg_rows = 0;
 		cur_tdc = nullptr;
 		has_lease = false;
 		exhausted = true;
-		if (seg_table != nullptr && run.seg_count > 0)
+		if (seg_table != nullptr && r.seg_count > 0 && !r.retired)
 			(void) LoadSegment(ctx, 0);
 	}
 
@@ -762,25 +827,19 @@ struct OrderStreamingRunCursor {
 		return LoadSegment(ctx, seg_idx + 1);
 	}
 
-	void Close()
+	void Close() noexcept
 	{
 		ReleaseCurrentSegment();
-		if (retire_on_advance && seg_table != nullptr && budget != nullptr &&
-		    DsaPointerIsValid(run.arena_dp))
+		if (run_ptr != nullptr)
 		{
-			for (uint32_t s = seg_idx + 1; s < run.seg_count; ++s)
+			if (retire_on_advance && seg_table != nullptr && DsaPointerIsValid(run_ptr->arena_dp))
 			{
-				auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-					dsa_get_address(dsa, seg_table[s].seg_desc_dp));
-				if (seg != nullptr)
-				{
-					const buffer::YaapSegmentHandle handle{
-						seg->arena_id, seg->segment_id, seg->generation};
-					(void) buffer::YaapSharedSegmentRetire(dsa, budget, run.arena_dp, handle, true);
-				}
+				for (uint32_t s = 0; s < run_ptr->seg_count; ++s)
+					RetireOrderSegEntry(dsa, budget, run_ptr->arena_dp, seg_table[s]);
+				run_ptr->retired = 1;
 			}
+			seg_idx = run_ptr->seg_count;
 		}
-		seg_idx = run.seg_count;
 		exhausted = true;
 	}
 };
@@ -798,13 +857,19 @@ struct OrderPinnedSeg {
 };
 
 struct OrderPinnedRunView {
+	dsa_area                *dsa = nullptr;
 	PgVector<OrderPinnedSeg> segs;
 	uint64_t                 total_rows = 0;
 
+	~OrderPinnedRunView() noexcept
+	{
+		Release();
+	}
+
 	void Pin(ExecCtx &ctx, const OrderRunDesc &run)
 	{
-		segs.clear();
-		total_rows = 0;
+		Release();
+		dsa = ctx.dsa;
 		if (!DsaPointerIsValid(run.seg_table_dp) || run.seg_count == 0)
 			return;
 		const auto *table = static_cast<const OrderRunSegEntry *>(
@@ -813,13 +878,15 @@ struct OrderPinnedRunView {
 		uint64_t prefix = 0;
 		for (uint32_t s = 0; s < run.seg_count; ++s)
 		{
+			if (table[s].retired != 0 || !table[s].handle.IsValid())
+				continue;
 			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
 				dsa_get_address(ctx.dsa, table[s].seg_desc_dp));
 			if (seg == nullptr)
 				continue;
 			OrderPinnedSeg ps{};
 			ps.arena_dp = run.arena_dp;
-			AcquireOrderSegmentRead(ctx, run.arena_dp, seg, &ps.lease);
+			AcquireOrderSegmentRead(ctx, run.arena_dp, seg, table[s].handle, &ps.lease);
 			ps.leased = true;
 			ps.tdc = static_cast<const TupleDataCollection *>(ps.lease.data);
 			ps.row_count = pg_atomic_read_u32(
@@ -838,14 +905,17 @@ struct OrderPinnedRunView {
 		total_rows = prefix;
 	}
 
-	void Release(dsa_area *dsa)
+	void Release() noexcept
 	{
-		for (auto &ps : segs)
+		if (dsa != nullptr)
 		{
-			if (ps.leased)
+			for (auto &ps : segs)
 			{
-				buffer::YaapSharedSegmentReleaseRead(dsa, ps.arena_dp, &ps.lease);
-				ps.leased = false;
+				if (ps.leased)
+				{
+					buffer::YaapSharedSegmentReleaseRead(dsa, ps.arena_dp, &ps.lease);
+					ps.leased = false;
+				}
 			}
 		}
 		segs.clear();
@@ -958,12 +1028,13 @@ ExecuteMergeGroupTask(ExecCtx &ctx,
 	buffer::YaapSegmentedTdc writer{};
 	OrderRunSegTracker tracker;
 	InitOrderSegmentedWriter(ctx, shared->arena_dp, layout, layout_dp, writer);
+	ScopedOrderWriterGuard writer_guard{ctx.dsa, budget, &writer, false};
 
 	uint64_t copied = 0;
 	while (!tree.IsExhausted())
 	{
 		if (PipelineCancelRequestedEvery(ctx, copied))
-			break;
+			return;
 		const uint32_t w = tree.Winner();
 		const TupleDataCollection *src_tdc = cursors[w].CurrentTdc();
 		const uint8_t *src_row = cursors[w].CurrentRow();
@@ -990,10 +1061,7 @@ ExecuteMergeGroupTask(ExecCtx &ctx,
 	}
 
 	for (uint32_t i = 0; i < k; ++i)
-	{
 		cursors[i].Close();
-		active_runs[start + i].retired = 1;
-	}
 
 	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
 	auto *first_seg = writer.first.IsValid()
@@ -1003,6 +1071,7 @@ ExecuteMergeGroupTask(ExecCtx &ctx,
 		SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
 
 	next_runs[group_idx] = BuildOrderRunDescFromWriter(ctx, writer, tracker);
+	writer_guard.committed = true;
 }
 
 /* -------------------------------------------------------------------------
@@ -1044,11 +1113,6 @@ ExecuteMergePathTask(ExecCtx &ctx,
 		views[r].Pin(ctx, active_runs[r]);
 		lengths[r] = views[r].total_rows;
 	}
-
-	auto release_all = [&]() {
-		for (uint32_t r = 0; r < k; ++r)
-			views[r].Release(ctx.dsa);
-	};
 
 	auto row_cmp = [&](uint32_t ra, uint64_t ia, uint32_t rb, uint64_t ib) -> int {
 		const TupleDataCollection *ta = nullptr;
@@ -1105,12 +1169,13 @@ ExecuteMergePathTask(ExecCtx &ctx,
 	buffer::YaapSegmentedTdc writer{};
 	OrderRunSegTracker tracker;
 	InitOrderSegmentedWriter(ctx, shared->arena_dp, layout, layout_dp, writer);
+	ScopedOrderWriterGuard writer_guard{ctx.dsa, budget, &writer, false};
 
 	uint64_t copied = 0;
 	while (!tree.IsExhausted())
 	{
 		if (PipelineCancelRequestedEvery(ctx, copied))
-			break;
+			return;
 		const uint32_t w = tree.Winner();
 		const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
 			layout, cur_tdc[w], cur_row[w]);
@@ -1135,7 +1200,8 @@ ExecuteMergePathTask(ExecCtx &ctx,
 		tree.Replay(w, exact_cmp);
 	}
 
-	release_all();
+	for (uint32_t r = 0; r < k; ++r)
+		views[r].Release();
 
 	buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
 	auto *first_seg = writer.first.IsValid()
@@ -1145,6 +1211,7 @@ ExecuteMergePathTask(ExecCtx &ctx,
 		SpillOrderRunSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
 
 	merged_parts[part_idx] = BuildOrderRunDescFromWriter(ctx, writer, tracker);
+	writer_guard.committed = true;
 }
 
 }  /* namespace */
@@ -1170,41 +1237,29 @@ struct OrderMergeStreamState {
 	OrderStreamingRunCursor         k_cursors[kMaxMergeFanIn];
 	PrefixLoserTree<kMaxMergeFanIn> k_tree;
 
-	void CloseAll()
+	void CloseAll() noexcept
 	{
 		if (sequential_mode)
 		{
 			seq_cursor.Close();
-			if (seq_runs != nullptr && seq_cursor.dsa != nullptr && seq_cursor.budget != nullptr)
+			if (seq_runs != nullptr && seq_cursor.dsa != nullptr)
 			{
 				for (uint32_t r = seq_run_idx + 1; r < seq_run_count; ++r)
 				{
-					OrderStreamingRunCursor tmp;
-					tmp.dsa = seq_cursor.dsa;
-					tmp.budget = seq_cursor.budget;
-					tmp.run = seq_runs[r];
-					tmp.retire_on_advance = true;
-					tmp.seg_table = DsaPointerIsValid(tmp.run.seg_table_dp)
-						? static_cast<const OrderRunSegEntry *>(
-							dsa_get_address(tmp.dsa, tmp.run.seg_table_dp))
-						: nullptr;
-					tmp.seg_idx = 0;
-					if (tmp.seg_table != nullptr && DsaPointerIsValid(tmp.run.arena_dp))
+					OrderRunDesc &rem = seq_runs[r];
+					if (!rem.retired && DsaPointerIsValid(rem.seg_table_dp) &&
+					    DsaPointerIsValid(rem.arena_dp))
 					{
-						for (uint32_t s = 0; s < tmp.run.seg_count; ++s)
+						auto *table = static_cast<OrderRunSegEntry *>(
+							dsa_get_address(seq_cursor.dsa, rem.seg_table_dp));
+						if (table != nullptr)
 						{
-							auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-								dsa_get_address(tmp.dsa, tmp.seg_table[s].seg_desc_dp));
-							if (seg != nullptr)
-							{
-								const buffer::YaapSegmentHandle handle{
-									seg->arena_id, seg->segment_id, seg->generation};
-								(void) buffer::YaapSharedSegmentRetire(
-									tmp.dsa, tmp.budget, tmp.run.arena_dp, handle, true);
-							}
+							for (uint32_t s = 0; s < rem.seg_count; ++s)
+								RetireOrderSegEntry(
+									seq_cursor.dsa, seq_cursor.budget, rem.arena_dp, table[s]);
 						}
 					}
-					seq_runs[r].retired = 1;
+					rem.retired = 1;
 				}
 			}
 			seq_run_idx = seq_run_count;
@@ -1217,7 +1272,7 @@ struct OrderMergeStreamState {
 		}
 	}
 
-	~OrderMergeStreamState()
+	~OrderMergeStreamState() noexcept
 	{
 		CloseAll();
 	}
@@ -1251,7 +1306,9 @@ ExecOrder::InitializeSharedSinkState(ExecCtx &ctx)
 	if (DsaPointerIsValid(shared_payload_dp))
 		return;
 
-	shared_payload_dp = dsa_allocate0(ctx.dsa, sizeof(OrderSharedPayload));
+	shared_payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(ctx.dsa, sizeof(OrderSharedPayload));
+	});
 	auto *shared = static_cast<OrderSharedPayload *>(
 		dsa_get_address(ctx.dsa, shared_payload_dp));
 	pg_atomic_init_u64(&shared->runs_head, InvalidDsaPointer);
@@ -1296,7 +1353,7 @@ ExecOrder::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 {
 	auto &global = static_cast<OrderGlobalState &>(gstate);
 	if (global.shared_payload == nullptr)
-		elog(ERROR, "pg_yaap: order sink payload not initialized");
+		YAAP_ERROR("pg_yaap: order sink payload not initialized");
 
 	auto local = std::make_unique<OrderLocalSinkState>();
 	auto *budget = ResolveBufferState(ctx);
@@ -1321,17 +1378,31 @@ ExecOrder::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	auto &local = static_cast<OrderLocalSinkState &>(input.local_state);
 
 	if (global.shared_payload == nullptr || global.payload_layout == nullptr)
-		elog(ERROR, "pg_yaap: order sink payload not initialized");
+		YAAP_ERROR("pg_yaap: order sink payload not initialized");
 	if (in.count == 0)
 		return SinkResultType::NEED_MORE_INPUT;
 	if (PipelineCancelRequested(ctx))
 		return SinkResultType::FINISHED;
 
+	const TupleDataLayout *layout = global.payload_layout;
+	const size_t row_w = layout->row_width;
+
 	for (uint16_t row_idx = 0; row_idx < in.count; ++row_idx)
 	{
 		if (PipelineCancelRequestedEvery(ctx, row_idx))
 			return SinkResultType::FINISHED;
-		ScatterChunkRowToOrderLocal(global.payload_layout, in, row_idx, local);
+
+		const uint32_t row_str_bytes =
+			TupleDataCollectionRequiredHeapBytesForChunkRow(layout, in, row_idx);
+		if (local.row_count > 0 &&
+		    (local.row_count >= kLocalRunMaxRows ||
+		     local.row_bytes.size() + local.str_heap.size() + row_w + row_str_bytes >= local.flush_bytes_threshold ||
+		     local.str_heap.size() + static_cast<size_t>(row_str_bytes) > UINT32_MAX - 1024ULL ||
+		     (local.row_count >= 4096u && (row_idx & 63u) == 0u && RuntimeOverSoftMemoryLimit(ctx))))
+		{
+			FlushLocalRunToShared(ctx, global, local);
+		}
+		ScatterChunkRowToOrderLocal(layout, in, row_idx, local);
 	}
 
 	if (local.row_count >= kLocalRunMaxRows ||
@@ -1387,8 +1458,9 @@ ExecOrder::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	uint64_t total_rows = 0;
 	if (run_count > 0)
 	{
-		shared->active_runs_dp = dsa_allocate0(
-			ctx.dsa, static_cast<size_t>(run_count) * sizeof(OrderRunDesc));
+		shared->active_runs_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, static_cast<size_t>(run_count) * sizeof(OrderRunDesc));
+		});
 		auto *arr = static_cast<OrderRunDesc *>(dsa_get_address(ctx.dsa, shared->active_runs_dp));
 		uint32_t idx = 0;
 		for (dsa_pointer dp = head; DsaPointerIsValid(dp);)
@@ -1487,21 +1559,38 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 		return {0, 0, 0, true, false};
 	}
 
+	const auto *arena = DsaPointerIsValid(shared->arena_dp)
+		? buffer::YaapSharedSegmentArenaResolve(ctx.dsa, shared->arena_dp)
+		: nullptr;
+	const uint64_t seg_size = (arena != nullptr && arena->segment_size > 0)
+		? arena->segment_size
+		: (1024ULL * 1024ULL);
+
 	/* Wave 1: Multi-round parallel K-way Merge Groups when active_run_count > 32 */
 	if (shared->active_run_count > kMaxMergeFanIn)
 	{
 		const uint32_t groups = (shared->active_run_count + kMaxMergeFanIn - 1u) / kMaxMergeFanIn;
-		shared->next_runs_dp = dsa_allocate0(
-			ctx.dsa, static_cast<size_t>(groups) * sizeof(OrderRunDesc));
+		shared->next_runs_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, static_cast<size_t>(groups) * sizeof(OrderRunDesc));
+		});
 		shared->next_run_count = groups;
 		shared->phase = OrderSourcePhase::MERGE_GROUPS;
-		const uint32_t conc = std::max<uint32_t>(1u, std::min<uint32_t>(groups, max_prep_workers));
+		uint32_t conc = std::max<uint32_t>(1u, std::min<uint32_t>(groups, max_prep_workers));
+		if (budget != nullptr && budget->soft_limit > 0)
+		{
+			const uint64_t per_worker_pin_bytes = (kMaxMergeFanIn + 2ULL) * seg_size;
+			const uint32_t mem_cap_conc = static_cast<uint32_t>(std::min<uint64_t>(
+				UINT32_MAX, std::max<uint64_t>(1ULL, budget->soft_limit / per_worker_pin_bytes)));
+			conc = std::max<uint32_t>(1u, std::min<uint32_t>(conc, mem_cap_conc));
+		}
 		return {groups, conc, kOrderWorkMergeGroups, false, false};
 	}
 
-	/* Wave 2: Parallel K-way Merge Path when 2 <= K <= 32, all runs resident, large enough, no small LIMIT */
+	/* Wave 2: Parallel K-way Merge Path when 2 <= K <= 32, all runs resident, large enough,
+	 * no small LIMIT, and 2x dataset + active output segments fit comfortably within soft_limit */
 	const bool small_limit = eff_has_limit && (eff_limit_offset + eff_limit_count < kMergePathMinLimit);
 	bool all_resident = true;
+	uint64_t total_run_bytes = 0;
 	if (shared->active_run_count >= 2 && max_prep_workers > 1 &&
 	    shared->total_rows >= kMergePathMinRows && !small_limit &&
 	    DsaPointerIsValid(shared->active_runs_dp))
@@ -1510,7 +1599,7 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 			dsa_get_address(ctx.dsa, shared->active_runs_dp));
 		for (uint32_t i = 0; i < shared->active_run_count; ++i)
 		{
-			if (runs[i].has_spilled != 0)
+			if (runs[i].has_spilled != 0 || runs[i].retired != 0)
 			{
 				all_resident = false;
 				break;
@@ -1525,15 +1614,22 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 			}
 			for (uint32_t s = 0; s < runs[i].seg_count; ++s)
 			{
+				if (seg_table[s].retired != 0 || !seg_table[s].handle.IsValid())
+				{
+					all_resident = false;
+					break;
+				}
 				const auto *seg = static_cast<const buffer::YaapSharedSegmentDesc *>(
 					dsa_get_address(ctx.dsa, seg_table[s].seg_desc_dp));
 				if (seg == nullptr ||
+				    seg->generation != seg_table[s].handle.generation ||
 				    pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&seg->state)) !=
 				    static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 				{
 					all_resident = false;
 					break;
 				}
+				total_run_bytes += seg->capacity;
 			}
 			if (!all_resident)
 				break;
@@ -1544,19 +1640,27 @@ ExecOrder::PlanNextSourceWave(ExecCtx &ctx,
 		all_resident = false;
 	}
 
-	if (all_resident && (budget == nullptr || !buffer::YaapBufferOverSoftLimit(budget)))
+	if (all_resident)
 	{
 		const uint32_t parts = std::min<uint32_t>(
 			max_prep_workers,
 			static_cast<uint32_t>(std::max<uint64_t>(2u, shared->total_rows / 16384u)));
-		shared->merged_parts_dp = dsa_allocate0(
-			ctx.dsa, static_cast<size_t>(parts) * sizeof(OrderRunDesc));
-		shared->merged_part_count = parts;
-		shared->phase = OrderSourcePhase::MERGE_PATH;
-		return {parts, parts, kOrderWorkMergePath, false, false};
+		const bool fits_budget = (budget == nullptr || budget->soft_limit == 0) ||
+			(!buffer::YaapBufferOverSoftLimit(budget) &&
+			 pg_atomic_read_u64(&budget->resident_bytes) + total_run_bytes +
+			 static_cast<uint64_t>(parts) * seg_size <= budget->soft_limit);
+		if (fits_budget)
+		{
+			shared->merged_parts_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return dsa_allocate0(ctx.dsa, static_cast<size_t>(parts) * sizeof(OrderRunDesc));
+			});
+			shared->merged_part_count = parts;
+			shared->phase = OrderSourcePhase::MERGE_PATH;
+			return {parts, parts, kOrderWorkMergePath, false, false};
+		}
 	}
 
-	/* Wave 3: Single-stream ordered emission directly from active_runs */
+	/* Wave 3: Single-stream ordered emission directly from active_runs (pins at most K segments) */
 	shared->use_merged_parts = false;
 	shared->phase = OrderSourcePhase::EMIT_STREAM;
 	return {1, 1, 0, true, false};
@@ -1714,10 +1818,10 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 				/* Enter this run and skip whole segments if possible */
 				st.seq_cursor.dsa = ctx.dsa;
 				st.seq_cursor.budget = budget;
-				st.seq_cursor.run = r;
+				st.seq_cursor.run_ptr = &r;
 				st.seq_cursor.retire_on_advance = true;
 				st.seq_cursor.seg_table = DsaPointerIsValid(r.seg_table_dp)
-					? static_cast<const OrderRunSegEntry *>(dsa_get_address(ctx.dsa, r.seg_table_dp))
+					? static_cast<OrderRunSegEntry *>(dsa_get_address(ctx.dsa, r.seg_table_dp))
 					: nullptr;
 				uint32_t start_seg = 0;
 				while (start_seg < r.seg_count && st.seq_cursor.seg_table != nullptr)
@@ -1726,15 +1830,8 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 					if (local.seen_rows + seg_rc <= global.limit_offset)
 					{
 						local.seen_rows += seg_rc;
-						auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(
-							dsa_get_address(ctx.dsa, st.seq_cursor.seg_table[start_seg].seg_desc_dp));
-						if (seg != nullptr && budget != nullptr)
-						{
-							const buffer::YaapSegmentHandle handle{
-								seg->arena_id, seg->segment_id, seg->generation};
-							(void) buffer::YaapSharedSegmentRetire(
-								ctx.dsa, budget, r.arena_dp, handle, true);
-						}
+						RetireOrderSegEntry(
+							ctx.dsa, budget, r.arena_dp, st.seq_cursor.seg_table[start_seg]);
 						++start_seg;
 					}
 					else
@@ -1844,7 +1941,7 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	/* Skip remaining OFFSET rows */
 	while (local.seen_rows < global.limit_offset)
 	{
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		const TupleDataCollection *tdc = nullptr;
 		const uint8_t *row = nullptr;
 		if (!peek_next(tdc, row))
@@ -1860,7 +1957,7 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 	/* Emit up to one chunk of ordered rows */
 	while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE && !out.string_budget_reached())
 	{
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (!global.limit_with_ties && global.has_limit &&
 		    local.emitted_rows >= global.limit_count)
 		{
@@ -1904,15 +2001,18 @@ ExecOrder::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input)
 		    local.emitted_rows == global.limit_count && local.tie_anchor == nullptr)
 		{
 			const uint32_t heap_bytes = TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row);
-			const size_t alloc_bytes = TupleDataCollectionCheckedAllocSize(
-				1, layout->row_width, heap_bytes);
+			const size_t alloc_bytes = yaap::postgres::InvokePgKernelCall([&]() {
+				return TupleDataCollectionCheckedAllocSize(1, layout->row_width, heap_bytes);
+			});
 			local.tie_anchor = static_cast<TupleDataCollection *>(
-				MemoryContextAllocZero(ctx.mcxt, alloc_bytes));
+				yaap::postgres::InvokePgKernelCall([&]() {
+					return MemoryContextAllocZero(ctx.mcxt, alloc_bytes);
+				}));
 			TupleDataCollectionInit(local.tie_anchor, 1, layout->row_width,
 				global.payload_layout_dp, heap_bytes);
 			uint8_t *anchor_dst = nullptr;
 			if (TupleDataCollectionAppendRow(local.tie_anchor, &anchor_dst) == TDC_INVALID_ROW_INDEX)
-				elog(ERROR, "pg_yaap: order WITH TIES anchor append failed");
+				YAAP_ERROR("pg_yaap: order WITH TIES anchor append failed");
 			CopyTdcRowToTdc(layout, tdc, row, local.tie_anchor, anchor_dst);
 		}
 

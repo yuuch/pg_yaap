@@ -248,4 +248,127 @@ bool CanRewriteProjectionFilter(
     }
 }
 
+namespace {
+
+bool HasExactPartitionValueIdentity(const core::LogicalType& t) noexcept {
+    switch (t.id) {
+        case core::LogicalTypeId::BOOLEAN:
+        case core::LogicalTypeId::TINYINT:
+        case core::LogicalTypeId::SMALLINT:
+        case core::LogicalTypeId::INTEGER:
+        case core::LogicalTypeId::BIGINT:
+        case core::LogicalTypeId::HUGEINT:
+        case core::LogicalTypeId::UINTEGER:
+        case core::LogicalTypeId::DATE:
+        case core::LogicalTypeId::TIME:
+        case core::LogicalTypeId::TIMESTAMP:
+        case core::LogicalTypeId::TIMESTAMPTZ:
+        case core::LogicalTypeId::UUID:
+        case core::LogicalTypeId::VARBINARY:
+            return true;
+        case core::LogicalTypeId::DECIMAL:
+            return !t.IsUnconstrainedDecimal();
+        case core::LogicalTypeId::VARCHAR:
+            return t.SupportsByteHashEq() && !t.TrimsTrailingSpaces();
+        default:
+            return false;
+    }
+}
+
+bool CheckWindowPartitionFilterExpr(
+    const Expression* expr,
+    const std::set<std::pair<size_t, size_t>>& allowed_partition_cols,
+    bool& saw_column_ref) {
+    if (!expr) {
+        return false;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            const auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+            if (!HasExactPartitionValueIdentity(col->return_type)) {
+                return false;
+            }
+            const auto key = std::make_pair(col->binding.table_index.index, col->binding.column_index.index);
+            if (allowed_partition_cols.find(key) == allowed_partition_cols.end()) {
+                return false;
+            }
+            saw_column_ref = true;
+            return true;
+        }
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
+        case ExpressionType::BOUND_PARAM:
+            return true;
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->winref != 0 || fn->filter_expr != nullptr || !fn->bound_fn.properties.deterministic) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!CheckWindowPartitionFilterExpr(ch.get(), allowed_partition_cols, saw_column_ref)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CAST: {
+            const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (!cast->bound_fn.properties.deterministic) {
+                return false;
+            }
+            return CheckWindowPartitionFilterExpr(cast->child.get(), allowed_partition_cols, saw_column_ref);
+        }
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                if (!CheckWindowPartitionFilterExpr(ch.get(), allowed_partition_cols, saw_column_ref)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!CheckWindowPartitionFilterExpr(chk.when_expr.get(), allowed_partition_cols, saw_column_ref) ||
+                    !CheckWindowPartitionFilterExpr(chk.then_expr.get(), allowed_partition_cols, saw_column_ref)) {
+                    return false;
+                }
+            }
+            return !c->else_expr ||
+                   CheckWindowPartitionFilterExpr(c->else_expr.get(), allowed_partition_cols, saw_column_ref);
+        }
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+bool CanPushFilterThroughWindow(const Expression* expression, const LogicalWindow& window) {
+    if (!expression || window.partitions.empty()) {
+        return false;
+    }
+
+    std::set<std::pair<size_t, size_t>> allowed_partition_cols;
+    for (const auto& part_expr : window.partitions) {
+        if (!part_expr || part_expr->type != ExpressionType::BOUND_COLUMN_REF) {
+            continue;
+        }
+        const auto* col = static_cast<const BoundColumnRefExpression*>(part_expr.get());
+        if (HasExactPartitionValueIdentity(col->return_type)) {
+            allowed_partition_cols.emplace(col->binding.table_index.index, col->binding.column_index.index);
+        }
+    }
+    if (allowed_partition_cols.empty()) {
+        return false;
+    }
+
+    bool saw_column_ref = false;
+    if (!CheckWindowPartitionFilterExpr(expression, allowed_partition_cols, saw_column_ref)) {
+        return false;
+    }
+    return saw_column_ref;
+}
+
 } // namespace yaap
