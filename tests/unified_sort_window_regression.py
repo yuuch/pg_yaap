@@ -453,6 +453,82 @@ ANALYZE {t_dim};
             gucs='SET pg_yaap.max_threads = 4;',
         )
 
+        # 11. Milestone 1: Sliding window frames (Monotonic Deque, Prefix Sum/Count, Decimal/Float/MinMax SegTree)
+        assert_parity(
+            'sliding_rows_large_frame_sum_avg_count_minmax_all_types',
+            f"""
+            SELECT
+                id,
+                grp,
+                SUM(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS s_int,
+                ROUND(AVG(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING), 4) AS a_int,
+                COUNT(k_num) FILTER (WHERE id % 3 <> 0) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS c_filt,
+                SUM(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS s_dec,
+                ROUND(AVG(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING), 6) AS a_dec,
+                MIN(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_int,
+                MAX(id) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_int,
+                MIN(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_dec,
+                MAX(k_num) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_dec,
+                MIN(k_flt) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_flt,
+                MAX(k_flt) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_flt,
+                MIN(s_short) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS min_str,
+                MAX(s_short) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS max_str,
+                CAST(SUM(k_flt) FILTER (WHERE k_flt <> 'NaN'::float8) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS numeric(18, 6)) AS s_flt,
+                ROUND(CAST(AVG(k_flt) FILTER (WHERE k_flt <> 'NaN'::float8) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 250 PRECEDING AND 250 FOLLOWING) AS numeric(18, 8)) + 0.000013, 4) AS a_flt
+            FROM {t_big}
+            WHERE id <= 12000 AND grp IN (1, 2, 3)
+            ORDER BY grp, id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'sliding_range_and_groups_with_exclude_segtree',
+            f"""
+            SELECT
+                id,
+                grp,
+                SUM(id) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE CURRENT ROW) AS r_sum_excl_cur,
+                MIN(s_short) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE GROUP) AS r_min_excl_grp,
+                MAX(k_num) OVER (PARTITION BY grp ORDER BY (id / 5) RANGE BETWEEN 20 PRECEDING AND 20 FOLLOWING EXCLUDE TIES) AS r_max_excl_ties,
+                SUM(k_num) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE GROUP) AS g_sum_dec_excl_grp,
+                COUNT(k_num) FILTER (WHERE id % 2 = 0) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE TIES) AS g_cnt_excl_ties,
+                MIN(k_flt) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS g_min_flt,
+                MAX(k_flt) OVER (PARTITION BY grp ORDER BY (id / 5) GROUPS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS g_max_flt
+            FROM {t_big}
+            WHERE id <= 8000 AND grp IN (1, 4)
+            ORDER BY grp, id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
+        assert_parity(
+            'sliding_rows_empty_and_forward_frames_and_special_decimals',
+            f"""
+            WITH d AS (
+                SELECT g AS id,
+                       CASE
+                           WHEN g % 37 = 0 THEN 'NaN'::numeric
+                           WHEN g % 29 = 0 THEN 'Infinity'::numeric
+                           WHEN g % 31 = 0 THEN '-Infinity'::numeric
+                           WHEN g % 11 = 0 THEN NULL
+                           ELSE ((g * 17) % 1000 - 500)::numeric / 10.0
+                       END AS v
+                FROM generate_series(1, 200) AS g
+            )
+            SELECT
+                id,
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN 15 PRECEDING AND 5 PRECEDING) AS sum_back,
+                ROUND(AVG(v) OVER (ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 20 FOLLOWING), 4) AS avg_fwd,
+                MIN(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS min_slide,
+                MAX(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE CURRENT ROW) AS max_excl,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS cnt_empty
+            FROM d
+            ORDER BY id
+            """,
+            gucs='SET pg_yaap.max_threads = 4;',
+        )
+
         print('ALL UNIFIED SORT & STREAMING WINDOW REGRESSION TESTS PASSED!', flush=True)
     finally:
         run_psql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

@@ -704,6 +704,15 @@ struct DecimalFrameSum {
 		sum.AddWide(v);
 	}
 
+	void Combine(const DecimalFrameSum &other) noexcept
+	{
+		sum.Add(other.sum);
+		finite += other.finite;
+		nans += other.nans;
+		pos_infs += other.pos_infs;
+		neg_infs += other.neg_infs;
+	}
+
 	/* The PostgreSQL special result of the frame (AVG of a special input is
 	 * the same special value). */
 	NumericWideInt SumResult() const noexcept
@@ -1089,6 +1098,428 @@ BuildFrameSlices(size_t f_lo,
 	return n;
 }
 
+/*
+ * Sliding-window acceleration structures for EvaluateWindowFuncOnRun:
+ *  - WindowPrefixCount: O(N) build, O(1) query per slice (COUNT with FILTER / NULLs).
+ *  - WindowPrefixIntSum: O(N) build, O(1) query per slice (exact integer SUM / AVG).
+ *  - WindowDecimalSumSegTree: O(N) build, O(log N) query per slice (exact 192-bit DECIMAL SUM / AVG + NaN/Inf).
+ *  - WindowFloatSegTree: O(N) build, O(log N) query per slice (FLOAT32/FLOAT64 SUM / AVG with overflow tracking).
+ *  - WindowMinMaxSegTree: O(N) build, O(log N) query per slice (MIN/MAX across EXCLUDE / arbitrary slices).
+ *  - WindowMonotonicDeque: O(N) amortized sliding MIN/MAX for monotonic NO_OTHERS frames.
+ * All structures use PgVector (CurrentMemoryContext) with zero raw new/malloc.
+ */
+struct WindowPrefixCount {
+	size_t run_start = 0;
+	PgVector<int64_t> prefix;
+
+	bool Ready() const noexcept { return !prefix.empty(); }
+
+	template <typename FilterFn>
+	void Build(const TupleDataLayout *layout,
+	           const WindowFuncDesc &wf,
+	           const PgVector<WindowRowPtr> &rows,
+	           size_t start,
+	           size_t end,
+	           FilterFn &&row_passes_filter)
+	{
+		run_start = start;
+		const size_t n = end - start;
+		prefix.assign(n + 1, 0);
+		int64_t acc = 0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			const uint8_t *row = rows[start + i].row;
+			if (row_passes_filter(row) &&
+			    (wf.arg_col_idx == UINT16_MAX ||
+			     !TupleDataLayoutColumnIsNull(layout, row, wf.arg_col_idx)))
+				++acc;
+			prefix[i + 1] = acc;
+		}
+	}
+
+	int64_t Query(size_t lo, size_t hi) const noexcept
+	{
+		if (lo >= hi)
+			return 0;
+		return prefix[hi - run_start] - prefix[lo - run_start];
+	}
+};
+
+struct WindowPrefixIntSum {
+	size_t run_start = 0;
+	PgVector<NumericWideInt> prefix_sum;
+	PgVector<int64_t> prefix_cnt;
+
+	bool Ready() const noexcept { return !prefix_cnt.empty(); }
+
+	template <typename FilterFn>
+	void Build(const TupleDataLayout *layout,
+	           const WindowFuncDesc &wf,
+	           const PgVector<WindowRowPtr> &rows,
+	           size_t start,
+	           size_t end,
+	           FilterFn &&row_passes_filter)
+	{
+		run_start = start;
+		const size_t n = end - start;
+		prefix_sum.assign(n + 1, WideIntFromInt64(0));
+		prefix_cnt.assign(n + 1, 0);
+		NumericWideInt sum = WideIntFromInt64(0);
+		int64_t cnt = 0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			const WindowRowPtr &r = rows[start + i];
+			if (row_passes_filter(r.row))
+			{
+				bool is_null = false;
+				const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, r, is_null);
+				if (!is_null)
+				{
+					sum += v;
+					++cnt;
+				}
+			}
+			prefix_sum[i + 1] = sum;
+			prefix_cnt[i + 1] = cnt;
+		}
+	}
+
+	void QuerySlice(size_t lo, size_t hi, NumericWideInt &sum, int64_t &cnt) const noexcept
+	{
+		if (lo >= hi)
+			return;
+		const size_t l = lo - run_start;
+		const size_t r = hi - run_start;
+		sum += prefix_sum[r] - prefix_sum[l];
+		cnt += prefix_cnt[r] - prefix_cnt[l];
+	}
+};
+
+struct WindowDecimalSumSegTree {
+	size_t run_start = 0;
+	size_t n = 0;
+	PgVector<DecimalFrameSum> tree;
+
+	bool Ready() const noexcept { return n > 0; }
+
+	template <typename FilterFn>
+	void Build(const TupleDataLayout *layout,
+	           const WindowFuncDesc &wf,
+	           const PgVector<WindowRowPtr> &rows,
+	           size_t start,
+	           size_t end,
+	           FilterFn &&row_passes_filter)
+	{
+		run_start = start;
+		n = end - start;
+		tree.assign(2 * n, DecimalFrameSum{});
+		for (size_t i = 0; i < n; ++i)
+		{
+			const WindowRowPtr &r = rows[start + i];
+			if (!row_passes_filter(r.row))
+				continue;
+			bool is_null = false;
+			const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, r, is_null);
+			if (is_null)
+				continue;
+			DecimalFrameSum &leaf = tree[n + i];
+			if (WindowFoldDecimalSum(leaf, v))
+				leaf.AddFinite(v);
+		}
+		for (size_t i = n; --i > 0;)
+		{
+			tree[i] = tree[i << 1];
+			tree[i].Combine(tree[(i << 1) | 1]);
+		}
+	}
+
+	void QuerySlice(size_t lo, size_t hi, DecimalFrameSum &acc) const noexcept
+	{
+		if (lo >= hi)
+			return;
+		size_t a = (lo - run_start) + n;
+		size_t b = (hi - run_start) + n;
+		while (a < b)
+		{
+			if (a & 1)
+				acc.Combine(tree[a++]);
+			if (b & 1)
+				acc.Combine(tree[--b]);
+			a >>= 1;
+			b >>= 1;
+		}
+	}
+};
+
+struct WindowFloatNode {
+	int64_t cnt = 0;
+	double sum = 0.0;
+	double sxx = 0.0;
+	float sum_f32 = 0.0f;
+	bool overflow = false;
+};
+
+struct WindowFloatSegTree {
+	size_t run_start = 0;
+	size_t n = 0;
+	bool is_f32_sum = false;
+	bool is_avg = false;
+	PgVector<WindowFloatNode> tree;
+
+	bool Ready() const noexcept { return n > 0; }
+
+	WindowFloatNode Combine(const WindowFloatNode &a, const WindowFloatNode &b) const noexcept
+	{
+		if (a.cnt == 0)
+			return b;
+		if (b.cnt == 0)
+			return a;
+		WindowFloatNode res{};
+		res.cnt = a.cnt + b.cnt;
+		res.overflow = a.overflow || b.overflow;
+		if (is_f32_sum)
+		{
+			const float next = a.sum_f32 + b.sum_f32;
+			if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(a.sum_f32) && !std::isinf(b.sum_f32)))
+				res.overflow = true;
+			res.sum_f32 = next;
+			return res;
+		}
+		const double next = a.sum + b.sum;
+		if (YAAP_UNLIKELY(std::isinf(next) && !std::isinf(a.sum) && !std::isinf(b.sum)))
+			res.overflow = true;
+		res.sum = next;
+		if (is_avg)
+		{
+			const double na = static_cast<double>(a.cnt);
+			const double nb = static_cast<double>(b.cnt);
+			const double nt = static_cast<double>(res.cnt);
+			if (std::isnan(a.sxx) || std::isnan(b.sxx) || std::isinf(a.sum) || std::isinf(b.sum))
+			{
+				res.sxx = static_cast<double>(NAN);
+			}
+			else
+			{
+				const double delta = (b.sum / nb) - (a.sum / na);
+				const double sxx = a.sxx + b.sxx + (delta * delta) * ((na * nb) / nt);
+				if (YAAP_UNLIKELY(std::isinf(next) || std::isinf(sxx)))
+				{
+					if (!std::isinf(a.sum) && !std::isinf(b.sum))
+						res.overflow = true;
+					res.sxx = static_cast<double>(NAN);
+				}
+				else
+				{
+					res.sxx = sxx;
+				}
+			}
+		}
+		return res;
+	}
+
+	template <typename FilterFn>
+	void Build(const TupleDataLayout *layout,
+	           const WindowFuncDesc &wf,
+	           bool f32_sum,
+	           bool avg,
+	           const PgVector<WindowRowPtr> &rows,
+	           size_t start,
+	           size_t end,
+	           FilterFn &&row_passes_filter)
+	{
+		run_start = start;
+		n = end - start;
+		is_f32_sum = f32_sum;
+		is_avg = avg;
+		tree.assign(2 * n, WindowFloatNode{});
+		for (size_t i = 0; i < n; ++i)
+		{
+			const WindowRowPtr &r = rows[start + i];
+			if (!row_passes_filter(r.row))
+				continue;
+			bool is_null = false;
+			const double v = ReadRowAsDouble(layout, wf.arg_col_idx, r, is_null);
+			if (is_null)
+				continue;
+			WindowFloatNode &leaf = tree[n + i];
+			leaf.cnt = 1;
+			if (is_f32_sum)
+			{
+				leaf.sum_f32 = static_cast<float>(v);
+			}
+			else
+			{
+				leaf.sum = v;
+				if (is_avg)
+					leaf.sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
+			}
+		}
+		for (size_t i = n; --i > 0;)
+			tree[i] = Combine(tree[i << 1], tree[(i << 1) | 1]);
+	}
+
+	WindowFloatNode QuerySlice(size_t lo, size_t hi) const noexcept
+	{
+		WindowFloatNode res_l{};
+		WindowFloatNode res_r{};
+		if (lo >= hi)
+			return res_l;
+		size_t a = (lo - run_start) + n;
+		size_t b = (hi - run_start) + n;
+		while (a < b)
+		{
+			if (a & 1)
+				res_l = Combine(res_l, tree[a++]);
+			if (b & 1)
+				res_r = Combine(tree[--b], res_r);
+			a >>= 1;
+			b >>= 1;
+		}
+		return Combine(res_l, res_r);
+	}
+};
+
+struct WindowMinMaxSegTree {
+	static constexpr size_t kEmpty = SIZE_MAX;
+
+	size_t run_start = 0;
+	size_t n = 0;
+	PgVector<size_t> tree;
+
+	bool Ready() const noexcept { return n > 0; }
+
+	template <typename FilterFn, typename BetterFn>
+	void Build(const TupleDataLayout *layout,
+	           const WindowFuncDesc &wf,
+	           const PgVector<WindowRowPtr> &rows,
+	           size_t start,
+	           size_t end,
+	           FilterFn &&row_passes_filter,
+	           BetterFn &&is_strictly_better)
+	{
+		run_start = start;
+		n = end - start;
+		tree.assign(2 * n, kEmpty);
+		for (size_t i = 0; i < n; ++i)
+		{
+			const size_t k = start + i;
+			if (!row_passes_filter(rows[k].row))
+				continue;
+			if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+				continue;
+			tree[n + i] = k;
+		}
+		for (size_t i = n; --i > 0;)
+		{
+			const size_t l = tree[i << 1];
+			const size_t r = tree[(i << 1) | 1];
+			if (l == kEmpty)
+				tree[i] = r;
+			else if (r == kEmpty)
+				tree[i] = l;
+			else
+				tree[i] = is_strictly_better(r, l) ? r : l;
+		}
+	}
+
+	template <typename BetterFn>
+	size_t QuerySlice(size_t lo, size_t hi, BetterFn &&is_strictly_better) const
+	{
+		if (lo >= hi)
+			return kEmpty;
+		size_t best = kEmpty;
+		auto merge = [&](size_t cand) {
+			if (cand == kEmpty)
+				return;
+			if (best == kEmpty || is_strictly_better(cand, best))
+				best = cand;
+		};
+		size_t a = (lo - run_start) + n;
+		size_t b = (hi - run_start) + n;
+		while (a < b)
+		{
+			if (a & 1)
+				merge(tree[a++]);
+			if (b & 1)
+				merge(tree[--b]);
+			a >>= 1;
+			b >>= 1;
+		}
+		return best;
+	}
+};
+
+struct WindowMonotonicDeque {
+	static constexpr size_t kEmpty = SIZE_MAX;
+
+	bool enabled = false;
+	size_t head = 0;
+	size_t pushed_up_to = 0;
+	size_t last_f_lo = 0;
+	size_t last_f_hi = 0;
+	PgVector<size_t> dq;
+
+	void Init(size_t run_start) noexcept
+	{
+		enabled = true;
+		head = 0;
+		pushed_up_to = run_start;
+		last_f_lo = run_start;
+		last_f_hi = run_start;
+		dq.clear();
+	}
+
+	template <typename FilterFn, typename BetterOrEqualFn>
+	size_t Query(size_t f_lo,
+	             size_t f_hi,
+	             const TupleDataLayout *layout,
+	             const WindowFuncDesc &wf,
+	             const PgVector<WindowRowPtr> &rows,
+	             FilterFn &&row_passes_filter,
+	             BetterOrEqualFn &&is_better_or_equal)
+	{
+		if (f_lo >= f_hi)
+			return kEmpty;
+		if (f_lo < last_f_lo || f_hi < last_f_hi)
+		{
+			dq.clear();
+			head = 0;
+			pushed_up_to = f_lo;
+		}
+		last_f_lo = f_lo;
+		last_f_hi = f_hi;
+
+		if (pushed_up_to < f_lo)
+		{
+			dq.clear();
+			head = 0;
+			pushed_up_to = f_lo;
+		}
+		while (pushed_up_to < f_hi)
+		{
+			const size_t k = pushed_up_to++;
+			if (!row_passes_filter(rows[k].row))
+				continue;
+			if (TupleDataLayoutColumnIsNull(layout, rows[k].row, wf.arg_col_idx))
+				continue;
+			while (dq.size() > head && is_better_or_equal(k, dq.back()))
+				dq.pop_back();
+			dq.push_back(k);
+		}
+		while (head < dq.size() && dq[head] < f_lo)
+			++head;
+		if (head >= 4096 && head * 2 >= dq.size())
+		{
+			const size_t rem = dq.size() - head;
+			if (rem > 0)
+				std::memmove(dq.data(), dq.data() + head, rem * sizeof(size_t));
+			dq.resize(rem);
+			head = 0;
+		}
+		return (head < dq.size()) ? dq[head] : kEmpty;
+	}
+};
+
 static void
 EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
                         const SortKeyDesc *order_keys,
@@ -1289,6 +1720,40 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		return b != 0;
 	};
 
+	auto compare_minmax_rows = [&](size_t a, size_t b) -> int {
+		if (is_string_out)
+			return CompareTdcColumn(layout, wf.arg_col_idx, rows[a], rows[b], true, false, wf.arg_collation_oid);
+		if (is_double_out)
+		{
+			bool na = false;
+			bool nb = false;
+			const double va = ReadRowAsDouble(layout, wf.arg_col_idx, rows[a], na);
+			const double vb = ReadRowAsDouble(layout, wf.arg_col_idx, rows[b], nb);
+			return ::yaap::core::kernels::CompareDoublePg(va, vb);
+		}
+		bool na = false;
+		bool nb = false;
+		const NumericWideInt va = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[a], na);
+		const NumericWideInt vb = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[b], nb);
+		return (va < vb) ? -1 : (va > vb ? 1 : 0);
+	};
+	auto is_strictly_better = [&](size_t cand, size_t cur) -> bool {
+		const int cmp = compare_minmax_rows(cand, cur);
+		return (wf.kind == WindowFuncKind::MIN) ? (cmp < 0) : (cmp > 0);
+	};
+	auto is_better_or_equal = [&](size_t cand, size_t cur) -> bool {
+		const int cmp = compare_minmax_rows(cand, cur);
+		return (wf.kind == WindowFuncKind::MIN) ? (cmp <= 0) : (cmp >= 0);
+	};
+
+	/* Lazily built after Fast Path 1 & 2 return so prefix/full-partition frames allocate nothing. */
+	WindowPrefixCount       prefix_cnt_accel;
+	WindowPrefixIntSum      prefix_int_accel;
+	WindowDecimalSumSegTree dec_seg_accel;
+	WindowFloatSegTree      flt_seg_accel;
+	WindowMinMaxSegTree     minmax_seg_accel;
+	WindowMonotonicDeque    minmax_deque_accel;
+
 	auto eval_range = [&](size_t f_lo, size_t f_hi, size_t dst_idx) {
 		if (wf.kind == WindowFuncKind::NTH_VALUE)
 		{
@@ -1360,6 +1825,11 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 				for (uint8_t s = 0; s < ns; ++s)
 					cnt += static_cast<int64_t>(slices[s].hi - slices[s].lo);
 			}
+			else if (prefix_cnt_accel.Ready())
+			{
+				for (uint8_t s = 0; s < ns; ++s)
+					cnt += prefix_cnt_accel.Query(slices[s].lo, slices[s].hi);
+			}
 			else
 			{
 				for (uint8_t s = 0; s < ns; ++s)
@@ -1377,6 +1847,37 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			out.int64_vals[dst_idx] = cnt;
 			out.nulls[dst_idx] = 0;
 			return;
+		}
+		if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
+		{
+			if (minmax_deque_accel.enabled)
+			{
+				const size_t best_idx = minmax_deque_accel.Query(
+					f_lo, f_hi, layout, wf, rows, row_passes_filter, is_better_or_equal);
+				if (best_idx == WindowMonotonicDeque::kEmpty)
+					out.nulls[dst_idx] = 1;
+				else
+					CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_idx],
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+				return;
+			}
+			if (minmax_seg_accel.Ready())
+			{
+				size_t best_idx = WindowMinMaxSegTree::kEmpty;
+				for (uint8_t s = 0; s < ns; ++s)
+				{
+					const size_t cand = minmax_seg_accel.QuerySlice(slices[s].lo, slices[s].hi, is_strictly_better);
+					if (cand != WindowMinMaxSegTree::kEmpty &&
+					    (best_idx == WindowMinMaxSegTree::kEmpty || is_strictly_better(cand, best_idx)))
+						best_idx = cand;
+				}
+				if (best_idx == WindowMinMaxSegTree::kEmpty)
+					out.nulls[dst_idx] = 1;
+				else
+					CopyRowValueToOutput(layout, wf.arg_col_idx, rows[best_idx],
+						wf.out_storage_phys, wf.out_is_decimal != 0, out, dst_idx);
+				return;
+			}
 		}
 		if (is_string_out && (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX))
 		{
@@ -1419,13 +1920,39 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (is_double_out)
 		{
 			auto throw_float_ovf = []() {
-				ereport(ERROR,
-						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						 errmsg("value out of range: overflow")));
+				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+				                "value out of range: overflow");
 			};
 			const bool is_f32_sum =
 				(wf.kind == WindowFuncKind::SUM &&
 				 out_bank == yaap::core::PhysicalType::FLOAT32);
+			if (flt_seg_accel.Ready())
+			{
+				size_t total_rows = 0;
+				for (uint8_t s = 0; s < ns; ++s)
+					total_rows += (slices[s].hi - slices[s].lo);
+				if (total_rows >= 64)
+				{
+					WindowFloatNode acc{};
+					for (uint8_t s = 0; s < ns; ++s)
+						acc = flt_seg_accel.Combine(acc, flt_seg_accel.QuerySlice(slices[s].lo, slices[s].hi));
+					if (YAAP_UNLIKELY(acc.overflow))
+						throw_float_ovf();
+					if (acc.cnt == 0)
+						out.nulls[dst_idx] = 1;
+					else
+					{
+						if (is_f32_sum)
+							out.double_vals[dst_idx] = static_cast<double>(acc.sum_f32);
+						else if (wf.kind == WindowFuncKind::AVG)
+							out.double_vals[dst_idx] = acc.sum / static_cast<double>(acc.cnt);
+						else
+							out.double_vals[dst_idx] = acc.sum;
+						out.nulls[dst_idx] = 0;
+					}
+					return;
+				}
+			}
 			float acc_f32 = 0.0f;
 			double acc = 0.0;
 			double avg_n = 0.0;
@@ -1528,18 +2055,26 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		if (is_decimal_sum)
 		{
 			DecimalFrameSum special;
-			for (uint8_t s = 0; s < ns; ++s)
+			if (dec_seg_accel.Ready())
 			{
-				for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+				for (uint8_t s = 0; s < ns; ++s)
+					dec_seg_accel.QuerySlice(slices[s].lo, slices[s].hi, special);
+			}
+			else
+			{
+				for (uint8_t s = 0; s < ns; ++s)
 				{
-					if (!row_passes_filter(rows[k].row))
-						continue;
-					bool is_null = false;
-					const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
-					if (is_null)
-						continue;
-					if (WindowFoldDecimalSum(special, v))
-						special.AddFinite(v);
+					for (size_t k = slices[s].lo; k < slices[s].hi; ++k)
+					{
+						if (!row_passes_filter(rows[k].row))
+							continue;
+						bool is_null = false;
+						const NumericWideInt v = ReadRowAsWideInt(layout, wf.arg_col_idx, rows[k], is_null);
+						if (is_null)
+							continue;
+						if (WindowFoldDecimalSum(special, v))
+							special.AddFinite(v);
+					}
 				}
 			}
 			if (special.Empty())
@@ -1560,6 +2095,27 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			return;
 		}
 		/* int64 / int32 / scaled numeric */
+		if (prefix_int_accel.Ready())
+		{
+			NumericWideInt acc = WideIntFromInt64(0);
+			int64_t cnt = 0;
+			for (uint8_t s = 0; s < ns; ++s)
+				prefix_int_accel.QuerySlice(slices[s].lo, slices[s].hi, acc, cnt);
+			if (cnt == 0)
+				out.nulls[dst_idx] = 1;
+			else
+			{
+				const NumericWideInt res = (wf.kind == WindowFuncKind::AVG)
+					? DecimalFrameAverage(wf, acc, cnt, true)
+					: acc;
+				if (is_numeric_out)
+					out.wide_vals[dst_idx] = res;
+				else
+					out.int64_vals[dst_idx] = static_cast<int64_t>(res);
+				out.nulls[dst_idx] = 0;
+			}
+			return;
+		}
 		NumericWideInt acc = 0;
 		int64_t cnt = 0;
 		for (uint8_t s = 0; s < ns; ++s)
@@ -1629,9 +2185,8 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 		wf.frame_end == WindowFrameBoundDesc::CURRENT_ROW)
 	{
 		auto throw_float_ovf = []() {
-			ereport(ERROR,
-					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("value out of range: overflow")));
+			YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+			                "value out of range: overflow");
 		};
 		const bool is_f32_sum =
 			(wf.kind == WindowFuncKind::SUM &&
@@ -1850,6 +2405,52 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 			}
 		}
 		return;
+	}
+
+	/* Build O(N) prefix / monotonic-deque or O(N log N) segment-tree acceleration for general frames */
+	if (!is_value_func)
+	{
+		if (wf.kind == WindowFuncKind::COUNT)
+		{
+			if (run_len >= 16 && (wf.arg_col_idx != UINT16_MAX || wf.filter_col_idx != UINT16_MAX))
+				prefix_cnt_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter);
+		}
+		else if (wf.kind == WindowFuncKind::SUM || wf.kind == WindowFuncKind::AVG)
+		{
+			if (is_decimal_sum)
+			{
+				if (run_len >= 32)
+					dec_seg_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter);
+			}
+			else if (is_double_out)
+			{
+				if (run_len >= 64)
+				{
+					const bool is_f32_sum =
+						(wf.kind == WindowFuncKind::SUM &&
+						 out_bank == yaap::core::PhysicalType::FLOAT32);
+					flt_seg_accel.Build(layout, wf, is_f32_sum, wf.kind == WindowFuncKind::AVG,
+					                    rows, run_start, run_end, row_passes_filter);
+				}
+			}
+			else if (!is_string_out)
+			{
+				if (run_len >= 16)
+					prefix_int_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter);
+			}
+		}
+		else if (wf.kind == WindowFuncKind::MIN || wf.kind == WindowFuncKind::MAX)
+		{
+			if (wf.frame_exclude == WindowFrameExcludeDesc::NO_OTHERS)
+			{
+				if (run_len >= 16)
+					minmax_deque_accel.Init(run_start);
+			}
+			else if (run_len >= 32)
+			{
+				minmax_seg_accel.Build(layout, wf, rows, run_start, run_end, row_passes_filter, is_strictly_better);
+			}
+		}
 	}
 
 	/* General RANGE frame (forward bounds, value/interval offsets, EXCLUDE, value funcs) */
