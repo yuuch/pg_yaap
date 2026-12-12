@@ -526,53 +526,108 @@ RunPhase3TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
 
 	if (bench_mode)
 	{
-		/* Generic per-column switch reference */
-		auto run_ref = [&]() -> uint64_t {
-			uint64_t sum = 0;
-			for (uint16_t i = 0; i < N; ++i)
+		/* True runtime-dynamic generic switch reference (noinline so Clang cannot constant-fold keys[]) */
+		struct GenericRefRunner {
+			__attribute__((noinline)) static uint64_t Run(
+				const YaapColumnSliceABI *slices,
+				const uint16_t *phys_arr,
+				uint16_t n,
+				const YaapJoinKeyColABI *kdesc,
+				uint16_t nk,
+				const YaapJoinResidualFilterABI *fdesc,
+				uint16_t nf,
+				const uint8_t *brow,
+				uint64_t *out_h)
 			{
-				uint64_t h = 0x9ae16a3b2f90404fULL;
-				for (uint16_t k = 0; k < 3; ++k)
+				uint64_t sum = 0;
+				for (uint16_t i = 0; i < n; ++i)
 				{
-					uint64_t v = 0;
-					switch (keys[k].col_kind)
+					const uint16_t r = phys_arr[i];
+					uint64_t h = 0x9ae16a3b2f90404fULL;
+					for (uint16_t k = 0; k < nk; ++k)
 					{
-						case YAAP_JOIN_COL_INT32: v = static_cast<uint32_t>(p0[phys[i]]); break;
-						case YAAP_JOIN_COL_INT64: v = static_cast<uint64_t>(p1[phys[i]]); break;
-						case YAAP_JOIN_COL_INT16: v = static_cast<uint16_t>(p2[phys[i]]); break;
-						default: break;
+						uint64_t v = 0;
+						const uint8_t *dp = slices[kdesc[k].probe_col_idx].data;
+						switch (kdesc[k].col_kind)
+						{
+							case YAAP_JOIN_COL_UINT8:  v = dp[r]; break;
+							case YAAP_JOIN_COL_INT16:  v = static_cast<uint16_t>(reinterpret_cast<const int16_t *>(dp)[r]); break;
+							case YAAP_JOIN_COL_INT32:  v = static_cast<uint32_t>(reinterpret_cast<const int32_t *>(dp)[r]); break;
+							case YAAP_JOIN_COL_UINT32: v = reinterpret_cast<const uint32_t *>(dp)[r]; break;
+							case YAAP_JOIN_COL_INT64:  v = static_cast<uint64_t>(reinterpret_cast<const int64_t *>(dp)[r]); break;
+							default: break;
+						}
+						h = RefHashCombine(h, v, k);
 					}
-					h = RefHashCombine(h, v, k);
+					out_h[i] = RefMix64(h ^ static_cast<uint64_t>(nk));
+
+					bool ok = true;
+					for (uint16_t k = 0; k < nk; ++k)
+					{
+						const uint8_t *dp = slices[kdesc[k].probe_col_idx].data;
+						const uint8_t *bp = brow + kdesc[k].build_key_offset;
+						switch (kdesc[k].col_kind)
+						{
+							case YAAP_JOIN_COL_INT16:
+							{
+								int16_t bv; std::memcpy(&bv, bp, 2);
+								ok = (reinterpret_cast<const int16_t *>(dp)[r] == bv);
+								break;
+							}
+							case YAAP_JOIN_COL_INT32:
+							{
+								int32_t bv; std::memcpy(&bv, bp, 4);
+								ok = (reinterpret_cast<const int32_t *>(dp)[r] == bv);
+								break;
+							}
+							case YAAP_JOIN_COL_INT64:
+							{
+								int64_t bv; std::memcpy(&bv, bp, 8);
+								ok = (reinterpret_cast<const int64_t *>(dp)[r] == bv);
+								break;
+							}
+							default: ok = false; break;
+						}
+						if (!ok) break;
+					}
+					if (ok && (brow[32] & 0x07u) != 0)
+						ok = false;
+					if (ok && nf > 0)
+					{
+						double bv; std::memcpy(&bv, brow + fdesc[0].build_col_offset, 8);
+						double pv = reinterpret_cast<const double *>(slices[fdesc[0].probe_col_idx].data)[r];
+						ok = (pv < bv) && ((brow[32] & 0x08u) == 0);
+					}
+					sum += ok ? 1u : 0u;
 				}
-				ref_hashes[i] = h;
-				/* Key + residual check */
-				int32_t b0; int64_t b1; int16_t b2; double b3;
-				std::memcpy(&b0, build_row + 0, 4);
-				std::memcpy(&b1, build_row + 8, 8);
-				std::memcpy(&b2, build_row + 16, 2);
-				std::memcpy(&b3, build_row + 24, 8);
-				if (p0[i] == b0 && p1[i] == b1 && p2[i] == b2 && p3[i] < b3)
-					sum += 1;
+				return sum + (out_h[0] & 1u);
 			}
-			return sum + (ref_hashes[0] & 1u);
 		};
 
 		constexpr int kIters = 100000; /* 6.4M probe rows */
 		uint64_t sink = 0;
 		const uint64_t t0 = NowNs();
-		for (int it = 0; it < kIters; ++it) sink += run_ref();
+		for (int it = 0; it < kIters; ++it)
+			sink += GenericRefRunner::Run(probe_slices, phys.data(), N, keys, 3, filters, 1, build_row, ref_hashes);
 		const uint64_t ref_ns = NowNs() - t0;
 
 		const uint64_t t1 = NowNs();
 		for (int it = 0; it < kIters; ++it)
 		{
 			res_t1.hash_batch_fn(probe_slices, phys.data(), N, jit_hashes, jit_valid);
-			for (uint16_t i = 0; i < N; ++i)
-				sink += res_t1.match_key_fn(probe_slices, phys[i], build_row, build_row);
 			sink += (jit_hashes[0] & 1u);
 		}
-		const uint64_t jit_ns = NowNs() - t1;
+		const uint64_t jit_hash_ns = NowNs() - t1;
 
+		const uint64_t t2 = NowNs();
+		for (int it = 0; it < kIters; ++it)
+		{
+			for (uint16_t i = 0; i < N; ++i)
+				sink += res_t1.match_key_fn(probe_slices, phys[i], build_row, build_row);
+		}
+		const uint64_t jit_match_ns = NowNs() - t2;
+
+		const uint64_t jit_ns = jit_hash_ns + jit_match_ns;
 		const double rows = static_cast<double>(kIters) * N;
 		std::printf("[Phase 3] 3-Col Mixed Key (I32,I64,I16) + Residual Filter Probe (%.1fM rows, sink=%llu):\n",
 					rows / 1e6, static_cast<unsigned long long>(sink & 0xFFFF));
@@ -581,8 +636,9 @@ RunPhase3TestAndBench(const YaapJitProviderVTable &vt, bool bench_mode)
 					res_t1.opt_pass_ns / 1e6, res_t1.codegen_link_ns / 1e6);
 		std::printf("  Exec:    Generic C++ switch  = %.3f ns/row (%.1f Mrows/s)\n",
 					ref_ns / rows, rows / (ref_ns / 1e3));
-		std::printf("           JIT LightO1         = %.3f ns/row (%.1f Mrows/s, %.2fx)\n",
-					jit_ns / rows, rows / (jit_ns / 1e3), static_cast<double>(ref_ns) / jit_ns);
+		std::printf("           JIT LightO1 (total) = %.3f ns/row (%.1f Mrows/s, %.2fx) [hash=%.3f + match=%.3f ns/row]\n",
+					jit_ns / rows, rows / (jit_ns / 1e3), static_cast<double>(ref_ns) / jit_ns,
+					jit_hash_ns / rows, jit_match_ns / rows);
 	}
 
 	vt.release_context(res_t1.context);

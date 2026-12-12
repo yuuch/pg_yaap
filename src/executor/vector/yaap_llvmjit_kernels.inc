@@ -1317,6 +1317,7 @@ build_join_hash_batch_fn(LLVMModuleRef mod,
 	LLVMTypeRef void_ty = LLVMVoidTypeInContext(lc);
 	LLVMTypeRef ptr_i8 = LLVMPointerType(i8, 0);
 	LLVMTypeRef ptr_i16 = LLVMPointerType(i16, 0);
+	LLVMTypeRef ptr_i32 = LLVMPointerType(i32, 0);
 	LLVMTypeRef ptr_i64 = LLVMPointerType(i64, 0);
 	LLVMTypeRef ptr_ptr_i8 = LLVMPointerType(ptr_i8, 0);
 
@@ -1345,24 +1346,47 @@ build_join_hash_batch_fn(LLVMModuleRef mod,
 		LLVMValueRef raw = LLVMBuildLoad2(b, ptr_i8, p, "");
 		return LLVMBuildBitCast(b, raw, dst_ptr_ty, "");
 	};
+	auto load_dense_hash_val = [&](LLVMValueRef data_i8p, LLVMValueRef row64, uint8_t col_kind) -> LLVMValueRef {
+		switch (static_cast<YaapJoinColKind>(col_kind))
+		{
+			case YAAP_JOIN_COL_UINT8:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, data_i8p, &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT16:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, LLVMBuildBitCast(b, data_i8p, ptr_i16, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT32:
+			case YAAP_JOIN_COL_UINT32:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT64:
+			default:
+				return LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, LLVMBuildBitCast(b, data_i8p, ptr_i64, ""), &row64, 1, ""), "");
+		}
+	};
 
 	LLVMBasicBlockRef bb_entry = LLVMAppendBasicBlockInContext(lc, fn, "entry");
 	LLVMBasicBlockRef bb_exit = LLVMAppendBasicBlockInContext(lc, fn, "loop.exit");
 
 	LLVMPositionBuilderAtEnd(b, bb_entry);
+	LLVMValueRef v_count64 = LLVMBuildZExt(b, v_count16, i64, "count64");
 	LLVMValueRef v_count32 = LLVMBuildZExt(b, v_count16, i32, "count32");
 
+	/* Only inspect probe columns actually referenced by req->keys (skip unused filter/payload cols).
+	 * Defer validity/dict pointer loads to hgen.pre so hfast avoids unused loads & register pressure. */
+	std::vector<uint8_t> key_col_used(req->num_probe_cols, 0);
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		if (req->keys[k].probe_col_idx < req->num_probe_cols)
+			key_col_used[req->keys[k].probe_col_idx] = 1;
+	}
+
 	std::vector<LLVMValueRef> in_data(req->num_probe_cols, nullptr);
-	std::vector<LLVMValueRef> in_validity(req->num_probe_cols, nullptr);
-	std::vector<LLVMValueRef> in_dict(req->num_probe_cols, nullptr);
 	std::vector<LLVMValueRef> in_flags(req->num_probe_cols, nullptr);
 	LLVMValueRef v_all_fast = LLVMConstInt(i1, 1, 0);
 	for (uint16_t c = 0; c < req->num_probe_cols; ++c)
 	{
+		if (!key_col_used[c])
+			continue;
 		const uint32_t base = static_cast<uint32_t>(c) * kColSliceBytes;
 		in_data[c] = load_ptr_at(v_probe_cols, base + kColSliceOffData, ptr_i8);
-		in_validity[c] = load_ptr_at(v_probe_cols, base + kColSliceOffValidity, ptr_i64);
-		in_dict[c] = load_ptr_at(v_probe_cols, base + kColSliceOffDict, ptr_i16);
 		LLVMValueRef fp = LLVMBuildBitCast(b, gep_byte_const(v_probe_cols, base + kColSliceOffFlags), ptr_i16, "");
 		in_flags[c] = LLVMBuildLoad2(b, i16, fp, "");
 		const uint16_t want_mask = YAAP_COL_SLICE_FLAG_CONSTANT | YAAP_COL_SLICE_FLAG_DICTIONARY | YAAP_COL_SLICE_FLAG_ALL_VALID;
@@ -1373,76 +1397,165 @@ build_join_hash_batch_fn(LLVMModuleRef mod,
 		v_all_fast = LLVMBuildAnd(b, v_all_fast, is_fast_c, "");
 	}
 
-	auto emit_hash_loop = [&](bool fast_dense, const char *prefix, uint32_t tag_base) -> LLVMBasicBlockRef {
-		LLVMBasicBlockRef bb_pre = l_bb_append_v(fn, "%s.pre", prefix);
-		LLVMBasicBlockRef bb_cond = l_bb_append_v(fn, "%s.cond", prefix);
-		LLVMBasicBlockRef bb_body = l_bb_append_v(fn, "%s.body", prefix);
-		LLVMBasicBlockRef bb_null = fast_dense ? nullptr : l_bb_append_v(fn, "%s.null", prefix);
-		LLVMBasicBlockRef bb_latch = l_bb_append_v(fn, "%s.latch", prefix);
+	/* ---- Fast dense path: 4x ILP-unrolled main loop + 1x scalar tail ---- */
+	LLVMBasicBlockRef bb_f_pre = LLVMAppendBasicBlockInContext(lc, fn, "hfast.pre");
+	LLVMBasicBlockRef bb_f4_cond = LLVMAppendBasicBlockInContext(lc, fn, "hfast4.cond");
+	LLVMBasicBlockRef bb_f4_body = LLVMAppendBasicBlockInContext(lc, fn, "hfast4.body");
+	LLVMBasicBlockRef bb_f1_cond = LLVMAppendBasicBlockInContext(lc, fn, "hfast1.cond");
+	LLVMBasicBlockRef bb_f1_body = LLVMAppendBasicBlockInContext(lc, fn, "hfast1.body");
 
-		LLVMPositionBuilderAtEnd(b, bb_pre);
-		LLVMBuildBr(b, bb_cond);
+	LLVMPositionBuilderAtEnd(b, bb_f_pre);
+	LLVMValueRef v_limit4 = LLVMBuildAnd(b, v_count64, LLVMConstInt(i64, ~3ULL, 0), "limit4");
+	LLVMBuildBr(b, bb_f4_cond);
 
-		LLVMPositionBuilderAtEnd(b, bb_cond);
-		LLVMValueRef v_i = LLVMBuildPhi(b, i32, "i");
-		LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i, v_count32, ""), bb_body, bb_exit);
+	LLVMPositionBuilderAtEnd(b, bb_f4_cond);
+	LLVMValueRef v_i4 = LLVMBuildPhi(b, i64, "i4");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i4, v_limit4, ""), bb_f4_body, bb_f1_cond);
 
-		LLVMPositionBuilderAtEnd(b, bb_body);
-		LLVMValueRef rp = LLVMBuildGEP2(b, i16, v_phys_rows, &v_i, 1, "");
+	LLVMPositionBuilderAtEnd(b, bb_f4_body);
+	LLVMValueRef idx4[4];
+	LLVMValueRef r4[4];
+	LLVMValueRef h4[4];
+	for (uint32_t lane = 0; lane < 4; ++lane)
+	{
+		idx4[lane] = (lane == 0) ? v_i4 : LLVMBuildAdd(b, v_i4, LLVMConstInt(i64, lane, 0), "");
+		LLVMValueRef rp = LLVMBuildGEP2(b, i16, v_phys_rows, &idx4[lane], 1, "");
+		r4[lane] = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, rp, ""), i64, "");
+		h4[lane] = LLVMConstInt(i64, 0x9ae16a3b2f90404fULL, 0);
+	}
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		const YaapJoinKeyColABI &kc = req->keys[k];
+		const uint64_t col_salt = 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1u);
+		LLVMValueRef v_salt = LLVMConstInt(i64, col_salt, 0);
+		LLVMValueRef mixed_lane[4];
+		for (uint32_t lane = 0; lane < 4; ++lane)
+		{
+			LLVMValueRef v = load_dense_hash_val(in_data[kc.probe_col_idx], r4[lane], kc.col_kind);
+			mixed_lane[lane] = emit_mix64(b, lc, LLVMBuildAdd(b, v, v_salt, ""));
+		}
+		for (uint32_t lane = 0; lane < 4; ++lane)
+			h4[lane] = emit_mix64(b, lc, LLVMBuildXor(b, h4[lane], mixed_lane[lane], ""));
+	}
+	LLVMValueRef v_nk = LLVMConstInt(i64, static_cast<uint64_t>(req->num_keys), 0);
+	for (uint32_t lane = 0; lane < 4; ++lane)
+	{
+		h4[lane] = emit_mix64(b, lc, LLVMBuildXor(b, h4[lane], v_nk, ""));
+		LLVMBuildStore(b, h4[lane], LLVMBuildGEP2(b, i64, v_out_hashes, &idx4[lane], 1, ""));
+	}
+	/* Write 4 validity bytes (1,1,1,1) in a single 32-bit store */
+	LLVMValueRef vp4 = LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, v_out_valid, &v_i4, 1, ""), ptr_i32, "");
+	LLVMValueRef st_v4 = LLVMBuildStore(b, LLVMConstInt(i32, 0x01010101u, 0), vp4);
+	LLVMSetAlignment(st_v4, 1);
+
+	LLVMValueRef v_i4_next = LLVMBuildAdd(b, v_i4, LLVMConstInt(i64, 4, 0), "");
+	LLVMBuildBr(b, bb_f4_cond);
+	{
+		LLVMValueRef pvals[2] = {LLVMConstInt(i64, 0, 0), v_i4_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_f_pre, bb_f4_body};
+		LLVMAddIncoming(v_i4, pvals, pbbs, 2);
+	}
+
+	/* Scalar tail for remaining 0..3 rows */
+	LLVMPositionBuilderAtEnd(b, bb_f1_cond);
+	LLVMValueRef v_i1 = LLVMBuildPhi(b, i64, "i1");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_i1, v_count64, ""), bb_f1_body, bb_exit);
+
+	LLVMPositionBuilderAtEnd(b, bb_f1_body);
+	{
+		LLVMValueRef rp = LLVMBuildGEP2(b, i16, v_phys_rows, &v_i1, 1, "");
+		LLVMValueRef v_r = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, rp, ""), i64, "");
+		LLVMValueRef h = LLVMConstInt(i64, 0x9ae16a3b2f90404fULL, 0);
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+		{
+			const YaapJoinKeyColABI &kc = req->keys[k];
+			LLVMValueRef v = load_dense_hash_val(in_data[kc.probe_col_idx], v_r, kc.col_kind);
+			const uint64_t col_salt = 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1u);
+			LLVMValueRef lane = LLVMBuildAdd(b, v, LLVMConstInt(i64, col_salt, 0), "");
+			h = emit_mix64(b, lc, LLVMBuildXor(b, h, emit_mix64(b, lc, lane), ""));
+		}
+		h = emit_mix64(b, lc, LLVMBuildXor(b, h, v_nk, ""));
+		LLVMBuildStore(b, h, LLVMBuildGEP2(b, i64, v_out_hashes, &v_i1, 1, ""));
+		LLVMBuildStore(b, LLVMConstInt(i8, 1, 0), LLVMBuildGEP2(b, i8, v_out_valid, &v_i1, 1, ""));
+	}
+	LLVMValueRef v_i1_next = LLVMBuildAdd(b, v_i1, LLVMConstInt(i64, 1, 0), "");
+	LLVMBuildBr(b, bb_f1_cond);
+	{
+		LLVMValueRef pvals[2] = {v_limit4, v_i1_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_f4_cond, bb_f1_body};
+		LLVMAddIncoming(v_i1, pvals, pbbs, 2);
+	}
+
+	/* ---- General path (dict / const / nullable) ---- */
+	LLVMBasicBlockRef bb_g_pre = LLVMAppendBasicBlockInContext(lc, fn, "hgen.pre");
+	LLVMBasicBlockRef bb_g_cond = LLVMAppendBasicBlockInContext(lc, fn, "hgen.cond");
+	LLVMBasicBlockRef bb_g_body = LLVMAppendBasicBlockInContext(lc, fn, "hgen.body");
+	LLVMBasicBlockRef bb_g_null = LLVMAppendBasicBlockInContext(lc, fn, "hgen.null");
+	LLVMBasicBlockRef bb_g_latch = LLVMAppendBasicBlockInContext(lc, fn, "hgen.latch");
+
+	LLVMPositionBuilderAtEnd(b, bb_g_pre);
+	std::vector<LLVMValueRef> in_validity(req->num_probe_cols, nullptr);
+	std::vector<LLVMValueRef> in_dict(req->num_probe_cols, nullptr);
+	for (uint16_t c = 0; c < req->num_probe_cols; ++c)
+	{
+		if (!key_col_used[c])
+			continue;
+		const uint32_t base = static_cast<uint32_t>(c) * kColSliceBytes;
+		in_validity[c] = load_ptr_at(v_probe_cols, base + kColSliceOffValidity, ptr_i64);
+		in_dict[c] = load_ptr_at(v_probe_cols, base + kColSliceOffDict, ptr_i16);
+	}
+	LLVMBuildBr(b, bb_g_cond);
+
+	LLVMPositionBuilderAtEnd(b, bb_g_cond);
+	LLVMValueRef v_ig = LLVMBuildPhi(b, i32, "ig");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_ig, v_count32, ""), bb_g_body, bb_exit);
+
+	LLVMPositionBuilderAtEnd(b, bb_g_body);
+	{
+		LLVMValueRef rp = LLVMBuildGEP2(b, i16, v_phys_rows, &v_ig, 1, "");
 		LLVMValueRef v_row = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, rp, ""), i32, "phys");
-
 		LLVMValueRef h = LLVMConstInt(i64, 0x9ae16a3b2f90404fULL, 0);
 		for (uint16_t k = 0; k < req->num_keys; ++k)
 		{
 			const YaapJoinKeyColABI &kc = req->keys[k];
 			LLVMValueRef val_i64 = nullptr;
 			LLVMValueRef valid_i1 = nullptr;
-			emit_slice_load_i64(b, lc, fn, tag_base + k, fast_dense,
+			emit_slice_load_i64(b, lc, fn, 2500u + k, /*dense_nonnull=*/false,
 								in_data[kc.probe_col_idx], in_validity[kc.probe_col_idx],
 								in_dict[kc.probe_col_idx], in_flags[kc.probe_col_idx],
 								v_row, join_col_kind_to_elem_kind(kc.col_kind),
 								&val_i64, &valid_i1);
 
-			if (!fast_dense)
-			{
-				LLVMBasicBlockRef bb_ok = l_bb_append_v(fn, "%s.k%u.ok", prefix, k);
-				LLVMBuildCondBr(b, valid_i1, bb_ok, bb_null);
-				LLVMPositionBuilderAtEnd(b, bb_ok);
-			}
+			LLVMBasicBlockRef bb_ok = l_bb_append_v(fn, "hgen.k%u.ok", k);
+			LLVMBuildCondBr(b, valid_i1, bb_ok, bb_g_null);
+			LLVMPositionBuilderAtEnd(b, bb_ok);
 
 			LLVMValueRef hash_val = mask_val_for_hash(b, lc, val_i64, kc.col_kind);
 			const uint64_t col_salt = 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1u);
 			LLVMValueRef lane = LLVMBuildAdd(b, hash_val, LLVMConstInt(i64, col_salt, 0), "");
 			h = emit_mix64(b, lc, LLVMBuildXor(b, h, emit_mix64(b, lc, lane), ""));
 		}
-		h = emit_mix64(b, lc, LLVMBuildXor(b, h, LLVMConstInt(i64, static_cast<uint64_t>(req->num_keys), 0), ""));
+		h = emit_mix64(b, lc, LLVMBuildXor(b, h, v_nk, ""));
+		LLVMBuildStore(b, h, LLVMBuildGEP2(b, i64, v_out_hashes, &v_ig, 1, ""));
+		LLVMBuildStore(b, LLVMConstInt(i8, 1, 0), LLVMBuildGEP2(b, i8, v_out_valid, &v_ig, 1, ""));
+		LLVMBuildBr(b, bb_g_latch);
+	}
 
-		LLVMBuildStore(b, h, LLVMBuildGEP2(b, i64, v_out_hashes, &v_i, 1, ""));
-		LLVMBuildStore(b, LLVMConstInt(i8, 1, 0), LLVMBuildGEP2(b, i8, v_out_valid, &v_i, 1, ""));
-		LLVMBuildBr(b, bb_latch);
+	LLVMPositionBuilderAtEnd(b, bb_g_null);
+	LLVMBuildStore(b, LLVMConstInt(i8, 0, 0), LLVMBuildGEP2(b, i8, v_out_valid, &v_ig, 1, ""));
+	LLVMBuildBr(b, bb_g_latch);
 
-		if (!fast_dense)
-		{
-			LLVMPositionBuilderAtEnd(b, bb_null);
-			LLVMBuildStore(b, LLVMConstInt(i8, 0, 0), LLVMBuildGEP2(b, i8, v_out_valid, &v_i, 1, ""));
-			LLVMBuildBr(b, bb_latch);
-		}
-
-		LLVMPositionBuilderAtEnd(b, bb_latch);
-		LLVMValueRef v_next = LLVMBuildAdd(b, v_i, LLVMConstInt(i32, 1, 0), "");
-		LLVMBuildBr(b, bb_cond);
-
-		LLVMValueRef phi_vals[2] = {LLVMConstInt(i32, 0, 0), v_next};
-		LLVMBasicBlockRef phi_bbs[2] = {bb_pre, bb_latch};
-		LLVMAddIncoming(v_i, phi_vals, phi_bbs, 2);
-		return bb_pre;
-	};
-
-	LLVMBasicBlockRef bb_fast = emit_hash_loop(/*fast_dense=*/true, "hfast", 2000u);
-	LLVMBasicBlockRef bb_gen = emit_hash_loop(/*fast_dense=*/false, "hgen", 2500u);
+	LLVMPositionBuilderAtEnd(b, bb_g_latch);
+	LLVMValueRef v_ig_next = LLVMBuildAdd(b, v_ig, LLVMConstInt(i32, 1, 0), "");
+	LLVMBuildBr(b, bb_g_cond);
+	{
+		LLVMValueRef pvals[2] = {LLVMConstInt(i32, 0, 0), v_ig_next};
+		LLVMBasicBlockRef pbbs[2] = {bb_g_pre, bb_g_latch};
+		LLVMAddIncoming(v_ig, pvals, pbbs, 2);
+	}
 
 	LLVMPositionBuilderAtEnd(b, bb_entry);
-	LLVMBuildCondBr(b, v_all_fast, bb_fast, bb_gen);
+	LLVMBuildCondBr(b, v_all_fast, bb_f_pre, bb_g_pre);
 
 	LLVMPositionBuilderAtEnd(b, bb_exit);
 	LLVMBuildRetVoid(b);
@@ -1459,7 +1572,6 @@ build_join_match_key_fn(LLVMModuleRef mod,
 	LLVMContextRef lc = LLVMGetModuleContext(mod);
 	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
 
-	LLVMTypeRef i1 = LLVMInt1TypeInContext(lc);
 	LLVMTypeRef i8 = LLVMInt8TypeInContext(lc);
 	LLVMTypeRef i16 = LLVMInt16TypeInContext(lc);
 	LLVMTypeRef i32 = LLVMInt32TypeInContext(lc);
@@ -1476,6 +1588,8 @@ build_join_match_key_fn(LLVMModuleRef mod,
 	constexpr uint32_t kColSliceOffValidity = 8u;
 	constexpr uint32_t kColSliceOffDict = 16u;
 	constexpr uint32_t kColSliceOffFlags = 24u;
+	constexpr uint16_t kFastWantMask =
+		YAAP_COL_SLICE_FLAG_CONSTANT | YAAP_COL_SLICE_FLAG_DICTIONARY | YAAP_COL_SLICE_FLAG_ALL_VALID;
 
 	LLVMTypeRef pt[4] = {ptr_i8, i16, ptr_i8, ptr_i8};
 	LLVMTypeRef fn_sig = LLVMFunctionType(i32, pt, 4, 0);
@@ -1513,142 +1627,150 @@ build_join_match_key_fn(LLVMModuleRef mod,
 				return LLVMBuildLoad2(b, i64, LLVMBuildBitCast(b, ep, ptr_i64, ""), "");
 		}
 	};
+	auto load_probe_dense_val = [&](LLVMValueRef data_i8p, LLVMValueRef row64, uint8_t col_kind) -> LLVMValueRef {
+		switch (static_cast<YaapJoinColKind>(col_kind))
+		{
+			case YAAP_JOIN_COL_UINT8:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, data_i8p, &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT16:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i16, LLVMBuildGEP2(b, i16, LLVMBuildBitCast(b, data_i8p, ptr_i16, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT32:
+				return LLVMBuildSExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_UINT32:
+				return LLVMBuildZExt(b, LLVMBuildLoad2(b, i32, LLVMBuildGEP2(b, i32, LLVMBuildBitCast(b, data_i8p, ptr_i32, ""), &row64, 1, ""), ""), i64, "");
+			case YAAP_JOIN_COL_INT64:
+			case YAAP_JOIN_COL_FLOAT64:
+			default:
+				return LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, LLVMBuildBitCast(b, data_i8p, ptr_i64, ""), &row64, 1, ""), "");
+		}
+	};
 
 	LLVMBasicBlockRef bb_entry = LLVMAppendBasicBlockInContext(lc, fn, "entry");
 	LLVMBasicBlockRef bb_fail = LLVMAppendBasicBlockInContext(lc, fn, "match.fail");
 
 	LLVMPositionBuilderAtEnd(b, bb_entry);
-	LLVMValueRef v_row = LLVMBuildZExt(b, v_phys16, i32, "phys");
+	LLVMValueRef v_row64 = LLVMBuildZExt(b, v_phys16, i64, "phys64");
+	LLVMValueRef v_row32 = LLVMBuildTrunc(b, v_row64, i32, "phys32");
 
-	/* Fast flat-nonnull check across all probe columns */
-	LLVMValueRef v_all_fast = LLVMConstInt(i1, 1, 0);
-	std::vector<LLVMValueRef> p_data_arr(req->num_probe_cols, nullptr);
-	std::vector<LLVMValueRef> p_flags_arr(req->num_probe_cols, nullptr);
-	for (uint16_t c = 0; c < req->num_probe_cols; ++c)
-	{
-		const uint32_t slice_base = static_cast<uint32_t>(c) * kColSliceBytes;
-		p_data_arr[c] = load_ptr_at(v_probe_cols, slice_base + kColSliceOffData, ptr_i8);
-		p_flags_arr[c] = LLVMBuildLoad2(
-			b, i16, LLVMBuildBitCast(b, gep_byte_const(v_probe_cols, slice_base + kColSliceOffFlags), ptr_i16, ""), "");
-		const uint16_t want_mask = YAAP_COL_SLICE_FLAG_CONSTANT | YAAP_COL_SLICE_FLAG_DICTIONARY | YAAP_COL_SLICE_FLAG_ALL_VALID;
-		v_all_fast = LLVMBuildAnd(b, v_all_fast,
-			LLVMBuildICmp(b, LLVMIntEQ,
-				LLVMBuildAnd(b, p_flags_arr[c], LLVMConstInt(i16, want_mask, 0), ""),
-				LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_ALL_VALID, 0), ""), "");
-	}
+	/* Lazy per-key evaluation: load ONLY the current key's probe slice and compare immediately.
+	 * On key-0 mismatch (~95%+ of chain probes), keys 1..N, build validity, and residual filters
+	 * are never even touched. */
+	auto emit_lazy_probe_cmp = [&](uint16_t probe_col_idx, uint8_t col_kind,
+								   LLVMValueRef b_val, bool is_filter, uint8_t cmp_op,
+								   uint32_t tag, const char *label) {
+		const uint32_t sb = static_cast<uint32_t>(probe_col_idx) * kColSliceBytes;
+		LLVMValueRef p_data = load_ptr_at(v_probe_cols, sb + kColSliceOffData, ptr_i8);
+		LLVMValueRef p_flags = LLVMBuildLoad2(
+			b, i16, LLVMBuildBitCast(b, gep_byte_const(v_probe_cols, sb + kColSliceOffFlags), ptr_i16, ""), "");
+		LLVMValueRef is_fast = LLVMBuildICmp(
+			b, LLVMIntEQ,
+			LLVMBuildAnd(b, p_flags, LLVMConstInt(i16, kFastWantMask, 0), ""),
+			LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_ALL_VALID, 0), "");
 
-	auto emit_match_body = [&](bool fast_dense, const char *prefix, uint32_t tag_base) -> LLVMBasicBlockRef {
-		LLVMBasicBlockRef bb_start = l_bb_append_v(fn, "%s.start", prefix);
-		LLVMPositionBuilderAtEnd(b, bb_start);
+		LLVMBasicBlockRef bb_fast = l_bb_append_v(fn, "%s.fast", label);
+		LLVMBasicBlockRef bb_slow = l_bb_append_v(fn, "%s.slow", label);
+		LLVMBasicBlockRef bb_next = l_bb_append_v(fn, "%s.ok", label);
+		LLVMBuildCondBr(b, is_fast, bb_fast, bb_slow);
 
-		for (uint16_t k = 0; k < req->num_keys; ++k)
-		{
-			const YaapJoinKeyColABI &kc = req->keys[k];
-			if (req->build_key_has_validity)
-			{
-				const uint32_t bm_off = req->build_key_validity_offset + (kc.build_key_col_idx >> 3);
-				const uint8_t bit_mask = static_cast<uint8_t>(1u << (kc.build_key_col_idx & 7u));
-				LLVMValueRef bbyte = LLVMBuildLoad2(b, i8, gep_byte_const(v_build_key_row, bm_off), "");
-				LLVMValueRef is_null = LLVMBuildICmp(
-					b, LLVMIntNE, LLVMBuildAnd(b, bbyte, LLVMConstInt(i8, bit_mask, 0), ""),
-					LLVMConstInt(i8, 0, 0), "");
-				LLVMBasicBlockRef bb_nn = l_bb_append_v(fn, "%s.bk%u.nn", prefix, k);
-				LLVMBuildCondBr(b, is_null, bb_fail, bb_nn);
-				LLVMPositionBuilderAtEnd(b, bb_nn);
-			}
+		auto emit_cmp = [&](LLVMValueRef p_val) -> LLVMValueRef {
+			if (!is_filter)
+				return LLVMBuildICmp(b, LLVMIntEQ, p_val, b_val, "");
+			if (col_kind == YAAP_JOIN_COL_FLOAT64)
+				return LLVMBuildFCmp(b, micro_cmp_to_llvm_real_pred(cmp_op),
+									 LLVMBuildBitCast(b, p_val, f64, ""),
+									 LLVMBuildBitCast(b, b_val, f64, ""), "");
+			const bool is_u = (col_kind == YAAP_JOIN_COL_UINT8 || col_kind == YAAP_JOIN_COL_UINT32);
+			return LLVMBuildICmp(b, micro_cmp_to_llvm_int_pred(cmp_op, is_u), p_val, b_val, "");
+		};
 
-			LLVMValueRef p_val = nullptr;
-			LLVMValueRef p_valid = nullptr;
-			if (fast_dense)
-			{
-				emit_slice_load_i64(b, lc, fn, tag_base + k, /*dense_nonnull=*/true,
-									p_data_arr[kc.probe_col_idx], nullptr, nullptr, nullptr,
-									v_row, join_col_kind_to_elem_kind(kc.col_kind),
-									&p_val, &p_valid);
-			}
-			else
-			{
-				const uint32_t sb = static_cast<uint32_t>(kc.probe_col_idx) * kColSliceBytes;
-				LLVMValueRef p_vw = load_ptr_at(v_probe_cols, sb + kColSliceOffValidity, ptr_i64);
-				LLVMValueRef p_dt = load_ptr_at(v_probe_cols, sb + kColSliceOffDict, ptr_i16);
-				emit_slice_load_i64(b, lc, fn, tag_base + k, /*dense_nonnull=*/false,
-									p_data_arr[kc.probe_col_idx], p_vw, p_dt, p_flags_arr[kc.probe_col_idx],
-									v_row, join_col_kind_to_elem_kind(kc.col_kind),
-									&p_val, &p_valid);
-			}
-			LLVMValueRef b_val = load_build_val(v_build_key_row, kc.build_key_offset, kc.col_kind);
-			LLVMValueRef eq = fast_dense
-				? LLVMBuildICmp(b, LLVMIntEQ, p_val, b_val, "")
-				: LLVMBuildAnd(b, p_valid, LLVMBuildICmp(b, LLVMIntEQ, p_val, b_val, ""), "");
-			LLVMBasicBlockRef bb_next = l_bb_append_v(fn, "%s.k%u.eq", prefix, k);
-			LLVMBuildCondBr(b, eq, bb_next, bb_fail);
-			LLVMPositionBuilderAtEnd(b, bb_next);
-		}
+		/* Fast flat-nonnull branch */
+		LLVMPositionBuilderAtEnd(b, bb_fast);
+		LLVMValueRef p_fast = load_probe_dense_val(p_data, v_row64, col_kind);
+		LLVMBuildCondBr(b, emit_cmp(p_fast), bb_next, bb_fail);
 
-		for (uint16_t f = 0; f < req->num_filters; ++f)
-		{
-			const YaapJoinResidualFilterABI &rf = req->filters[f];
-			if (req->build_row_has_validity)
-			{
-				const uint32_t bm_off = req->build_row_validity_offset + (rf.build_col_idx >> 3);
-				const uint8_t bit_mask = static_cast<uint8_t>(1u << (rf.build_col_idx & 7u));
-				LLVMValueRef bbyte = LLVMBuildLoad2(b, i8, gep_byte_const(v_build_payload_row, bm_off), "");
-				LLVMValueRef is_null = LLVMBuildICmp(
-					b, LLVMIntNE, LLVMBuildAnd(b, bbyte, LLVMConstInt(i8, bit_mask, 0), ""),
-					LLVMConstInt(i8, 0, 0), "");
-				LLVMBasicBlockRef bb_nn = l_bb_append_v(fn, "%s.rf%u.nn", prefix, f);
-				LLVMBuildCondBr(b, is_null, bb_fail, bb_nn);
-				LLVMPositionBuilderAtEnd(b, bb_nn);
-			}
+		/* Slow dict/const/nullable branch */
+		LLVMPositionBuilderAtEnd(b, bb_slow);
+		LLVMValueRef p_vw = load_ptr_at(v_probe_cols, sb + kColSliceOffValidity, ptr_i64);
+		LLVMValueRef p_dt = load_ptr_at(v_probe_cols, sb + kColSliceOffDict, ptr_i16);
+		LLVMValueRef p_slow = nullptr;
+		LLVMValueRef p_valid = nullptr;
+		emit_slice_load_i64(b, lc, fn, tag, /*dense_nonnull=*/false,
+							p_data, p_vw, p_dt, p_flags,
+							v_row32, join_col_kind_to_elem_kind(col_kind),
+							&p_slow, &p_valid);
+		LLVMValueRef slow_ok = LLVMBuildAnd(b, p_valid, emit_cmp(p_slow), "");
+		LLVMBuildCondBr(b, slow_ok, bb_next, bb_fail);
 
-			LLVMValueRef p_val = nullptr;
-			LLVMValueRef p_valid = nullptr;
-			if (fast_dense)
-			{
-				emit_slice_load_i64(b, lc, fn, tag_base + 100u + f, /*dense_nonnull=*/true,
-									p_data_arr[rf.probe_col_idx], nullptr, nullptr, nullptr,
-									v_row, join_col_kind_to_elem_kind(rf.col_kind),
-									&p_val, &p_valid);
-			}
-			else
-			{
-				const uint32_t sb = static_cast<uint32_t>(rf.probe_col_idx) * kColSliceBytes;
-				LLVMValueRef p_vw = load_ptr_at(v_probe_cols, sb + kColSliceOffValidity, ptr_i64);
-				LLVMValueRef p_dt = load_ptr_at(v_probe_cols, sb + kColSliceOffDict, ptr_i16);
-				emit_slice_load_i64(b, lc, fn, tag_base + 100u + f, /*dense_nonnull=*/false,
-									p_data_arr[rf.probe_col_idx], p_vw, p_dt, p_flags_arr[rf.probe_col_idx],
-									v_row, join_col_kind_to_elem_kind(rf.col_kind),
-									&p_val, &p_valid);
-			}
-
-			LLVMValueRef b_val = load_build_val(v_build_payload_row, rf.build_col_offset, rf.col_kind);
-			LLVMValueRef cmp = nullptr;
-			if (rf.col_kind == YAAP_JOIN_COL_FLOAT64)
-			{
-				cmp = LLVMBuildFCmp(b, micro_cmp_to_llvm_real_pred(rf.cmp_op),
-									LLVMBuildBitCast(b, p_val, f64, ""),
-									LLVMBuildBitCast(b, b_val, f64, ""), "");
-			}
-			else
-			{
-				const bool is_u = (rf.col_kind == YAAP_JOIN_COL_UINT8 || rf.col_kind == YAAP_JOIN_COL_UINT32);
-				cmp = LLVMBuildICmp(b, micro_cmp_to_llvm_int_pred(rf.cmp_op, is_u), p_val, b_val, "");
-			}
-			LLVMValueRef ok = fast_dense ? cmp : LLVMBuildAnd(b, p_valid, cmp, "");
-			LLVMBasicBlockRef bb_next = l_bb_append_v(fn, "%s.rf%u.ok", prefix, f);
-			LLVMBuildCondBr(b, ok, bb_next, bb_fail);
-			LLVMPositionBuilderAtEnd(b, bb_next);
-		}
-
-		LLVMBuildRet(b, LLVMConstInt(i32, 1, 0));
-		return bb_start;
+		LLVMPositionBuilderAtEnd(b, bb_next);
 	};
 
-	LLVMBasicBlockRef bb_fast = emit_match_body(/*fast_dense=*/true, "mfast", 3000u);
-	LLVMBasicBlockRef bb_gen = emit_match_body(/*fast_dense=*/false, "mgen", 3500u);
+	/* 1. Compare all join keys lazily */
+	for (uint16_t k = 0; k < req->num_keys; ++k)
+	{
+		const YaapJoinKeyColABI &kc = req->keys[k];
+		LLVMValueRef b_val = load_build_val(v_build_key_row, kc.build_key_offset, kc.col_kind);
+		char lbl[32];
+		std::snprintf(lbl, sizeof(lbl), "k%u", k);
+		emit_lazy_probe_cmp(kc.probe_col_idx, kc.col_kind, b_val, /*is_filter=*/false, 0, 3000u + k, lbl);
+	}
 
-	LLVMPositionBuilderAtEnd(b, bb_entry);
-	LLVMBuildCondBr(b, v_all_fast, bb_fast, bb_gen);
+	/* 2. Coalesced build-key validity check (1 byte load per touched validity byte) */
+	if (req->build_key_has_validity)
+	{
+		uint32_t max_byte = 0;
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+			max_byte = std::max<uint32_t>(max_byte, req->keys[k].build_key_col_idx >> 3);
+		std::vector<uint8_t> masks(max_byte + 1u, 0);
+		for (uint16_t k = 0; k < req->num_keys; ++k)
+			masks[req->keys[k].build_key_col_idx >> 3] |= static_cast<uint8_t>(1u << (req->keys[k].build_key_col_idx & 7u));
+		for (uint32_t bi = 0; bi <= max_byte; ++bi)
+		{
+			if (masks[bi] == 0)
+				continue;
+			LLVMValueRef bbyte = LLVMBuildLoad2(b, i8, gep_byte_const(v_build_key_row, req->build_key_validity_offset + bi), "");
+			LLVMValueRef any_null = LLVMBuildICmp(
+				b, LLVMIntNE, LLVMBuildAnd(b, bbyte, LLVMConstInt(i8, masks[bi], 0), ""),
+				LLVMConstInt(i8, 0, 0), "");
+			LLVMBasicBlockRef bb_nn = l_bb_append_v(fn, "bk.val%u.ok", bi);
+			LLVMBuildCondBr(b, any_null, bb_fail, bb_nn);
+			LLVMPositionBuilderAtEnd(b, bb_nn);
+		}
+	}
+
+	/* 3. Residual filters (only reached when all join keys matched!) */
+	for (uint16_t f = 0; f < req->num_filters; ++f)
+	{
+		const YaapJoinResidualFilterABI &rf = req->filters[f];
+		LLVMValueRef b_val = load_build_val(v_build_payload_row, rf.build_col_offset, rf.col_kind);
+		char lbl[32];
+		std::snprintf(lbl, sizeof(lbl), "rf%u", f);
+		emit_lazy_probe_cmp(rf.probe_col_idx, rf.col_kind, b_val, /*is_filter=*/true, rf.cmp_op, 3200u + f, lbl);
+	}
+
+	/* 4. Coalesced build-row validity check for residual filter columns */
+	if (req->build_row_has_validity && req->num_filters > 0)
+	{
+		uint32_t max_byte = 0;
+		for (uint16_t f = 0; f < req->num_filters; ++f)
+			max_byte = std::max<uint32_t>(max_byte, req->filters[f].build_col_idx >> 3);
+		std::vector<uint8_t> masks(max_byte + 1u, 0);
+		for (uint16_t f = 0; f < req->num_filters; ++f)
+			masks[req->filters[f].build_col_idx >> 3] |= static_cast<uint8_t>(1u << (req->filters[f].build_col_idx & 7u));
+		for (uint32_t bi = 0; bi <= max_byte; ++bi)
+		{
+			if (masks[bi] == 0)
+				continue;
+			LLVMValueRef bbyte = LLVMBuildLoad2(b, i8, gep_byte_const(v_build_payload_row, req->build_row_validity_offset + bi), "");
+			LLVMValueRef any_null = LLVMBuildICmp(
+				b, LLVMIntNE, LLVMBuildAnd(b, bbyte, LLVMConstInt(i8, masks[bi], 0), ""),
+				LLVMConstInt(i8, 0, 0), "");
+			LLVMBasicBlockRef bb_nn = l_bb_append_v(fn, "br.val%u.ok", bi);
+			LLVMBuildCondBr(b, any_null, bb_fail, bb_nn);
+			LLVMPositionBuilderAtEnd(b, bb_nn);
+		}
+	}
+
+	LLVMBuildRet(b, LLVMConstInt(i32, 1, 0));
 
 	LLVMPositionBuilderAtEnd(b, bb_fail);
 	LLVMBuildRet(b, LLVMConstInt(i32, 0, 0));
