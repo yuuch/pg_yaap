@@ -2095,7 +2095,7 @@ ExprHasDynamicProducedRef(const yaap::Expression *expr)
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
-			if (fn->winref != 0)
+			if (fn->winref != 0 || fn->function_name == "__grouping_func")
 				return true;
 			if (ExprHasDynamicProducedRef(fn->filter_expr.get()))
 				return true;
