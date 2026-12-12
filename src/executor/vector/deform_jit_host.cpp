@@ -581,9 +581,11 @@ build_cache_key(TupleDesc desc, const DeformProgram *program, bool want_batch)
 	{
 		const DeformTarget &t = program->targets[i];
 		const Form_pg_attribute tatt = TupleDescAttr(desc, t.att_index);
-		/* Domain columns carry atttypmod = -1; decode at the base typmod. */
-		const int32_t typmod =
-			yaap::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
+		/* Domain columns carry atttypmod = -1; decode at the base typmod, or at
+		 * the compile-time statistics-sized typmod override for bare NUMERIC. */
+		const int32_t typmod = (t.typmod_override >= static_cast<int32_t>(VARHDRSZ))
+			? t.typmod_override
+			: yaap::postgres::PgEffectiveAttTypmod(tatt->atttypid, tatt->atttypmod);
 		key.targets.push_back(YaapJitTargetMeta{
 			static_cast<int16_t>(t.att_index),
 			t.dst_col,

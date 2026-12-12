@@ -244,6 +244,15 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk,
 	return nullptr;
 }
 
+inline int32_t
+ScanFilterInputNumericTypmodOverride(const FilterInputDesc &fi) noexcept
+{
+	if (!fi.source_is_decimal())
+		return -1;
+	const int prec = (fi.source_phys == yaap::core::PhysicalType::INT128) ? 38 : 18;
+	return yaap::postgres::PgMakeNumericTypmod(prec, static_cast<int>(fi.numeric_scale));
+}
+
 inline bool
 BuildHeapProjDeformProgram(const SchemaDescriptor *out_schema,
                            const int16_t *attno_map,
@@ -267,7 +276,8 @@ BuildHeapProjDeformProgram(const SchemaDescriptor *out_schema,
 		                   static_cast<int>(s),
 		                   kind,
 		                   fixed_len,
-		                   col.chunk_slot);
+		                   col.chunk_slot,
+		                   col.typmod);
 	}
 	program.finalize();
 	return true;
@@ -296,7 +306,8 @@ BuildIndexOnlyProjDeformProgram(const SchemaDescriptor *out_schema,
 		                   static_cast<int>(s),
 		                   kind,
 		                   fixed_len,
-		                   col.chunk_slot);
+		                   col.chunk_slot,
+		                   col.typmod);
 	}
 	program.finalize();
 	return true;
@@ -328,7 +339,8 @@ BuildHeapFilterDeformProgram(const FilterInputDesc *inputs,
 		                   static_cast<int>(input.dst_col),
 		                   kind,
 		                   fixed_len,
-		                   input.dst_col);
+		                   input.dst_col,
+		                   ScanFilterInputNumericTypmodOverride(input));
 	}
 	program.finalize();
 	return true;
@@ -366,7 +378,8 @@ BuildIndexOnlyFilterDeformProgram(const FilterInputDesc *inputs,
 		                   static_cast<int>(input.dst_col),
 		                   kind,
 		                   fixed_len,
-		                   input.dst_col);
+		                   input.dst_col,
+		                   ScanFilterInputNumericTypmodOverride(input));
 	}
 	program.finalize();
 	return true;

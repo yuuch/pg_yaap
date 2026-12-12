@@ -315,6 +315,15 @@ ResolveLeafAttno(int16_t parent_attno,
 	return attno_map[parent_attno - 1];
 }
 
+static inline int32_t
+FilterInputNumericTypmodOverride(const FilterInputDesc &fi) noexcept
+{
+	if (!fi.source_is_decimal())
+		return -1;
+	const int prec = (fi.source_phys == yaap::core::PhysicalType::INT128) ? 38 : 18;
+	return yaap::postgres::PgMakeNumericTypmod(prec, static_cast<int>(fi.numeric_scale));
+}
+
 static bool
 MapFilterInputToDeformKind(const FilterInputDesc &input,
                            int16_t leaf_attno,
@@ -393,7 +402,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 			return false;
 		used_slots[col.chunk_slot] = 1;
 		local.single_pass_deform_program.add_target(
-			(int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
+			(int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.typmod);
 	}
 
 	uint16_t next_target_idx = n_proj;
@@ -438,7 +447,8 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		    !MapFilterInputToDeformKind(fi, leaf_attno, tupdesc, kind, fixed_len))
 			return false;
 		local.single_pass_deform_program.add_target(
-			(int) leaf_attno - 1, (int) next_target_idx, kind, fixed_len, free_slot);
+			(int) leaf_attno - 1, (int) next_target_idx, kind, fixed_len, free_slot,
+			FilterInputNumericTypmodOverride(fi));
 		local.single_pass_extra_bindings.push_back(
 			SeqScanLocalState::SinglePassExtraBinding{
 				free_slot,
@@ -550,7 +560,7 @@ BuildProjDeformProgramFromSchema(const SchemaDescriptor *out_schema,
 			return false;
 		if (!MapColumnToDeformKind(col, kind, fixed_len))
 			return false;
-		program.add_target((int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot);
+		program.add_target((int) leaf_attno - 1, (int) s, kind, fixed_len, col.chunk_slot, col.typmod);
 	}
 	program.finalize();
 	return true;
@@ -583,7 +593,8 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 		uint16_t fixed_len = 0;
 		if (!MapFilterInputToDeformKind(input, leaf_attno, tupdesc, kind, fixed_len))
 			return false;
-		program.add_target((int) leaf_attno - 1, (int) input.dst_col, kind, fixed_len, input.dst_col);
+		program.add_target((int) leaf_attno - 1, (int) input.dst_col, kind, fixed_len, input.dst_col,
+						   FilterInputNumericTypmodOverride(input));
 	}
 	program.finalize();
 	return true;

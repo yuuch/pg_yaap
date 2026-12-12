@@ -570,7 +570,7 @@ struct DecimalSumStateOps {
 		}
 		out_is_special = false;
 		return TryAverage192(
-			ReadAccum192(state), CountOf(word), scale_factor, false, out_val);
+			ReadAccum192(state), CountOf(word), scale_factor, true, out_val);
 	}
 };
 

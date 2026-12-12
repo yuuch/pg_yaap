@@ -837,7 +837,7 @@ public:
 				const int c = prefix_detail::ComparePrefixWords(entries[i - 1], entries[i]);
 				if (c > 0)
 					++inversions;
-				else if (c < 0)
+				else
 					rev_sorted = false;
 			}
 			if (inversions == 0)

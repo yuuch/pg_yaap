@@ -11,6 +11,21 @@ namespace yaap::core {
 static constexpr int kDefaultNumericPrecision = 18;
 static constexpr int kDefaultNumericScale = 3;
 
+inline constexpr int8_t
+ComputeAvgDecimalScale(int in_prec, int in_scale, bool is_decimal_input) noexcept
+{
+	if (!is_decimal_input)
+		return 16;
+	if (in_scale > 18)
+		return static_cast<int8_t>(in_scale);
+	const int in_int = (in_prec > in_scale) ? (in_prec - in_scale) : 0;
+	const int desired = (in_scale + 4 > 16) ? (in_scale + 4) : 16;
+	const int desired_clamped = (desired < 18) ? desired : 18;
+	const int headroom_scale = (38 - in_int > in_scale + 4) ? (38 - in_int) : (in_scale + 4);
+	const int safe_scale = (desired_clamped < headroom_scale) ? desired_clamped : headroom_scale;
+	return static_cast<int8_t>((safe_scale < 18) ? safe_scale : 18);
+}
+
 enum class VecNumericWidth : uint8_t {
 	None = 0,
 	Int64 = 1,

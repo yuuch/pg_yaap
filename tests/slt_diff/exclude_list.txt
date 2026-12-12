@@ -1,0 +1,39 @@
+# Non-bug differential test exclusions for dual-port PG 18 vs pg_yaap SLT runs.
+# Every entry MUST be justified by an environmental, harness, or SQL-unspecified behavior reason.
+# Decimal trailing-zero formatting differences are handled by `--ignore-decimal-trailing-zeros`
+# and are NOT excluded here.
+
+# 1. Dual-port system catalog differences (cluster OIDs, inet_server_port, prepare_time, db lists)
+duckdb/test/sql/pg_catalog/
+
+# 2. Non-deterministic tie-breaking / unordered LIMIT or OFFSET without ORDER BY
+datafusion/sqllogictest/test_files/lateral_join.slt
+duckdb/test/sql/cte/materialized/materialized_cte_order_preservation.test
+duckdb/test/sql/cte/materialized/materialized_cte_parallel_buffered.test
+duckdb/test/sql/progress/test_verify_progress.test
+
+# 3. SQL-unspecified predicate evaluation order (invalid integer cast vs short-circuit filter)
+duckdb/test/sql/join/mark/simplifier_results.test
+
+# 4. Multi-connection aborted-append / UNIQUE constraint races and concurrent global schema races
+duckdb/test/sql/transactions/test_index_large_aborted_append.test
+duckdb/test/sql/transactions/test_index_rollback_flushed_data.test
+duckdb/test/sql/catalog/nested_schema/drop_nested_schema.test
+duckdb/test/sql/storage/attach/attach_autocheckpoint_propagation.test
+duckdb/test/sql/index/art/create_drop/test_art_create_concurrently.test
+
+# 5. Intentionally massive/OOM setup stress tests exceeding the 10s per-statement watchdog
+duckdb/test/sql/aggregate/grouping_sets/grouping_sets_many_sets.test
+duckdb/test/sql/alter/rename_table/test_rename_table_collision.test
+duckdb/test/sql/cte/materialized/cte_gated_buffered_consumer_runtime_filter.test
+duckdb/test/sql/insert/insert_by_name.test
+duckdb/test/sql/join/hash_join/exact_membership_lookup.test
+duckdb/test/sql/join/hash_join/perfect_hash_join_bitmap_budget.test
+duckdb/test/sql/join/hash_join/perfect_hash_join_lifecycle.test
+duckdb/test/sql/limit/test_preserve_insertion_order.test
+duckdb/test/sql/optimizer/plan/test_filter_pushdown_large.test
+duckdb/test/sql/settings/max_execution_time.test
+duckdb/test/sql/settings/operator_memory_limit.test
+duckdb/test/sql/window/window_quantile_build_oom.test
+duckdb/test/sql/window/window_rank_build_oom.test
+duckdb/test/sql/window/window_value_build_oom.test

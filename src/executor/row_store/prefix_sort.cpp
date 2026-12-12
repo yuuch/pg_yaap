@@ -519,11 +519,9 @@ PrefixSortRowSlices(const TupleDataLayout *layout,
 			return ra.seq < rb.seq;
 		};
 
-		/* For window functions, preserve deterministic order on equal keys via seq
-		 * when tiebreak is invoked; if fully normalized, prefix order is already exact
-		 * for partition/order semantics (non-deterministic tie order among equal peers
-		 * is standard SQL unless specified). */
-		PrefixSortKernel::Sort<NWords>(entries.data(), count, plan.is_fully_normalized, tiebreak);
+		/* For window functions, always preserve deterministic input order on equal
+		 * partition/order keys via ra.seq < rb.seq. */
+		PrefixSortKernel::Sort<NWords>(entries.data(), count, /*is_fully_normalized=*/false, tiebreak);
 
 		PgVector<PrefixSortRowSlice> sorted;
 		sorted.resize(count);

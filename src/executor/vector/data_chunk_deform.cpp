@@ -44,8 +44,9 @@ DataChunkDeformer::DataChunkDeformer(TupleDesc desc, const DeformProgram *progra
 			t.decode_kind != yaap::postgres::PgDeformKind::kNumeric128)
 			continue;
 		Form_pg_attribute att = TupleDescAttr(desc_, t.att_index);
-		const int32_t typmod =
-			yaap::postgres::PgEffectiveAttTypmod(att->atttypid, att->atttypmod);
+		const int32_t typmod = (t.typmod_override >= static_cast<int32_t>(VARHDRSZ))
+			? t.typmod_override
+			: yaap::postgres::PgEffectiveAttTypmod(att->atttypid, att->atttypmod);
 		target_num_prec_[i] = yaap::postgres::PgGetNumericPrecisionFromTypmod(typmod);
 		target_num_scale_[i] = yaap::postgres::PgGetNumericScaleFromTypmod(typmod);
 	}

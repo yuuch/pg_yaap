@@ -674,14 +674,13 @@ ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 		{
 			if (!args.empty() && args[0] && args[0]->return_type.IsFloatingPoint())
 				return LogicalType::Double();
-			const int8_t in_scale =
-				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL)
-					? args[0]->return_type.scale
-					: int8_t{0};
-			const uint8_t extra_scale = (in_scale <= 2)
-				? uint8_t{4}
-				: static_cast<uint8_t>(std::max<int>(0, 6 - static_cast<int>(in_scale)));
-			return LogicalType::Decimal(38, static_cast<int8_t>(in_scale + extra_scale));
+			const bool is_dec_in =
+				(!args.empty() && args[0] && args[0]->return_type.id == LogicalTypeId::DECIMAL);
+			const int8_t in_scale = is_dec_in ? args[0]->return_type.scale : int8_t{0};
+			const int in_prec = is_dec_in ? static_cast<int>(args[0]->return_type.precision) : 0;
+			const int8_t out_scale = yaap::core::ComputeAvgDecimalScale(
+				in_prec, static_cast<int>(in_scale), is_dec_in);
+			return LogicalType::Decimal(38, out_scale);
 		}
 		case yaap::WindowFunctionKind::SUM:
 		{
@@ -846,8 +845,7 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					return false;
 				if (!agg->bound_agg.IsSum() &&
 					!agg->bound_agg.IsMin() &&
-					!agg->bound_agg.IsMax() &&
-					!agg->bound_agg.IsAvg())
+					!agg->bound_agg.IsMax())
 					return false;
 			}
 			std::vector<size_t> ord(gsets.size());

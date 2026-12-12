@@ -285,7 +285,9 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr
             join->children.size() == 2 &&
             join->children[0] &&
             join->join_type != JOIN_RIGHT &&
-            join->join_type != JOIN_FULL) {
+            join->join_type != JOIN_FULL &&
+            !(join->null_keys_match &&
+              (join->join_type == JOIN_ANTI || join->join_type == JOIN_SEMI))) {
             std::set<size_t> left_tables;
             CollectOutputTables(join->children[0].get(), left_tables);
             std::vector<std::unique_ptr<Expression>> remaining_filters;

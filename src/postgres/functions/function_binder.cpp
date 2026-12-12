@@ -4,11 +4,15 @@ extern "C" {
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "fmgr.h"
 #include "mb/pg_wchar.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 }
 
 #include "postgres/compat/pg_compat.h"
@@ -202,6 +206,12 @@ ResolveNumericBinOpResultType(Oid result_type_oid,
 	out = TypeBinder::BindType(result_type_oid, result_typmod, InvalidOid, reg).logical_type;
 	if (out.id == LogicalTypeId::DECIMAL && result_typmod < VARHDRSZ && lhs && rhs)
 	{
+		if (kid == NativeKernelId::kMulDec &&
+			static_cast<int>(lhs->return_type.scale) + static_cast<int>(rhs->return_type.scale) > 18)
+		{
+			throw yaap::UnsupportedQueryException(
+				"DECIMAL multiplication output scale exceeds 128-bit fixed-point scale limit (18)");
+		}
 		const bool has_const =
 			yaap::ExpressionIsUnwrappedConstant(lhs) ||
 			yaap::ExpressionIsUnwrappedConstant(rhs);
@@ -931,6 +941,39 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					"date_trunc_ts", NativeKernelId::kDateTruncTimestamp, std::move(unary),
 					LogicalType::Timestamp(), KernelBindData::DateTrunc(unit));
 			}
+			/* When both arguments are constants (e.g. date_trunc('yearweek', TIMESTAMP '...')),
+			 * PostgreSQL's eval_const_expressions validates the unit at plan time even if the
+			 * scanned table is empty. Verify constant units via timestamp_trunc and fall back
+			 * to PostgreSQL when unrecognized so standard_planner raises the exact plan-time error. */
+			if (children.size() == 2 &&
+				children[0] && children[1] &&
+				children[0]->type == yaap::ExpressionType::BOUND_CONSTANT &&
+				children[1]->type == yaap::ExpressionType::BOUND_CONSTANT)
+			{
+				const auto *c0 = static_cast<const yaap::BoundConstantExpression *>(children[0].get());
+				const auto *c1 = static_cast<const yaap::BoundConstantExpression *>(children[1].get());
+				if (!c0->IsNull() && !c1->IsNull())
+				{
+					bool unit_ok = false;
+					MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+					const char *volatile ustr = c0->Text().c_str();
+					PG_TRY();
+					{
+						Datum utxt = PointerGetDatum(cstring_to_text(ustr));
+						(void) DirectFunctionCall2(timestamp_trunc, utxt, TimestampGetDatum(0));
+						unit_ok = true;
+					}
+					PG_CATCH();
+					{
+						MemoryContextSwitchTo(saved_mcxt);
+						FlushErrorState();
+						unit_ok = false;
+					}
+					PG_END_TRY();
+					if (!unit_ok)
+						throw yaap::UnsupportedQueryException("Invalid constant unit in date_trunc");
+				}
+			}
 			break;
 		}
 
@@ -1249,6 +1292,32 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		arg_types.push_back(ch->return_type);
 	}
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
+	if (static_cast<Oid>(result_type_oid) == NUMERICOID && host_result_typmod < VARHDRSZ)
+	{
+		if (fname == "gcd" || fname == "lcm" || fname == "sign" ||
+			fname == "factorial" || fname == "scale" || fname == "min_scale" ||
+			fname == "width_bucket" || fname == "div" ||
+			(fname == "trunc" && children.size() == 1))
+		{
+			host_result_typmod = PgMakeNumericTypmod(38, 0);
+		}
+		else if ((fname == "trunc" || fname == "round") && children.size() == 2)
+		{
+			int64_t digits = 0;
+			if (TryExtractConstInt64(children[1].get(), digits))
+			{
+				const int clamped = static_cast<int>(std::clamp<int64_t>(digits, 0, 18));
+				host_result_typmod = PgMakeNumericTypmod(38, clamped);
+			}
+		}
+		else if (fname == "exp" || fname == "ln" || fname == "log" ||
+				 fname == "log10" || fname == "sqrt" || fname == "cbrt" ||
+				 fname == "power" || fname == "pow" ||
+				 fname == "radians" || fname == "degrees" || fname == "pi")
+		{
+			host_result_typmod = PgMakeNumericTypmod(38, 16);
+		}
+	}
 	BoundFunction bf = MakeHostScalarBinding(
 		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
 		arg_types, reg, /*force_cstring_return=*/false, func_variadic);

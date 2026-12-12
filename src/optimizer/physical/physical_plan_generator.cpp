@@ -2129,6 +2129,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			const bool scalar_delim = (join.delim_join && join.join_type == JOIN_SINGLE);
 			const ColumnBinding mark_ref{join.mark_index, ProjectionIndex{0}};
 			const bool mark_requested = mark_join &&
+			    !join.invert_result &&
 			    required_from_parent != nullptr &&
 			    ContainsBinding(*required_from_parent, mark_ref);
 
@@ -2180,8 +2181,10 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 						AppendUniqueBinding(r, left_req);
 					}
 				}
-				for (const auto& oc : join.children[0]->outputs) {
-					AppendUniqueBinding(oc.binding, left_req);
+				if (required_from_parent == nullptr) {
+					for (const auto& oc : join.children[0]->outputs) {
+						AppendUniqueBinding(oc.binding, left_req);
+					}
 				}
 			}
 			if (join.delim_join) {

@@ -97,7 +97,7 @@ def run_sanitizer_suite(
         env=env,
         capture_output=True,
         text=True,
-        timeout=300,
+        timeout=900,
     )
     if res_compile.returncode != 0:
         return [

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "postgres/types/pg_edge_codec.hpp"
+#include "postgres/types/pg_numeric_layout.h"
 #include "vector/pg_data_chunk.hpp"
 
 extern "C" {
@@ -20,6 +21,7 @@ struct DeformTarget {
 	yaap::postgres::PgDeformKind decode_kind;
 	uint16_t fixed_byte_len = 0;
 	uint16_t chunk_slot = UINT16_MAX;
+	int32_t typmod_override = -1;
 };
 
 struct DeformProgram {
@@ -37,9 +39,10 @@ struct DeformProgram {
 	void reserve(size_t n) { targets.reserve(n); }
 
 	void add_target(int att, int dst, yaap::postgres::PgDeformKind k,
-					uint16_t fixed_len = 0, uint16_t chunk_slot = UINT16_MAX)
+					uint16_t fixed_len = 0, uint16_t chunk_slot = UINT16_MAX,
+					int32_t typmod_override = -1)
 	{
-		targets.push_back({att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot});
+		targets.push_back({att, static_cast<uint16_t>(dst), k, fixed_len, chunk_slot, typmod_override});
 		ntargets = static_cast<int>(targets.size());
 	}
 

@@ -8,8 +8,10 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -655,6 +657,65 @@ TryParseLimitConstantUInt64(const yaap::Expression *expr, uint64_t &out) noexcep
 	const auto &c = static_cast<const yaap::BoundConstantExpression &>(*inner);
 	if (c.IsNull())
 		return false;
+	if (c.return_type.id == LogicalTypeId::DECIMAL)
+	{
+		NumericWideInt raw = 0;
+		if (c.val.HasInt128())
+			raw = c.val.GetInt128();
+		else if (c.val.HasInt64())
+			raw = WideIntFromInt64(c.val.GetInt64());
+		else
+			return TryParseLimitUInt64Text(c.Text(), out);
+
+		if (DecimalClassify(raw) != DecimalSpecial::kNone)
+			return false;
+		const int scale = static_cast<int>(c.return_type.scale);
+		if (scale < 0 || scale > 38)
+			return false;
+		NumericWideInt divisor = WideIntFromInt64(1);
+		for (int i = 0; i < scale; ++i)
+			divisor *= WideIntFromInt64(10);
+		/* Match PostgreSQL numeric_int8: round half away from zero. */
+		const bool is_neg = (raw < WideIntFromInt64(0));
+		const NumericWideInt mag = is_neg ? -raw : raw;
+		NumericWideInt quot = mag / divisor;
+		const NumericWideInt rem = mag - quot * divisor;
+		if (scale > 0 && rem * WideIntFromInt64(2) >= divisor)
+			quot += WideIntFromInt64(1);
+		if (is_neg)
+		{
+			if (quot != WideIntFromInt64(0))
+				return false;
+			out = 0;
+			return true;
+		}
+		if (quot > WideIntFromInt64(std::numeric_limits<int64_t>::max()))
+			return false;
+		out = static_cast<uint64_t>(WideIntLow64(quot));
+		return true;
+	}
+	if (c.return_type.IsFloatingPoint())
+	{
+		double dv = 0.0;
+		if (c.val.HasFloat64())
+			dv = c.val.GetFloat64();
+		else
+		{
+			char *end = nullptr;
+			errno = 0;
+			dv = std::strtod(c.Text().c_str(), &end);
+			if (errno != 0 || end == c.Text().c_str() || (end != nullptr && *end != '\0'))
+				return false;
+		}
+		if (!std::isfinite(dv))
+			return false;
+		/* Match PostgreSQL dtoi8 / ftoi8: rint() round-half-to-even. */
+		const double rounded = std::nearbyint(dv);
+		if (rounded < 0.0 || rounded >= 9223372036854775808.0)
+			return false;
+		out = static_cast<uint64_t>(static_cast<int64_t>(rounded));
+		return true;
+	}
 	if (c.val.HasInt64())
 	{
 		const int64_t val = c.val.GetInt64();

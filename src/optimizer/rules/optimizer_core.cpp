@@ -271,6 +271,10 @@ std::unique_ptr<LogicalOperator> LogicalOptimizer::Optimize(std::unique_ptr<Logi
     PredicatePropagation predicate_propagation;
     RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
 
+    // Push newly propagated predicates down and detect cross-table contradictions
+    // (e.g. a = 5000 AND a = b AND b <> 5000) before cardinality estimation.
+    RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+
     ScanFilterFolding scan_filter_folding;
     RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 

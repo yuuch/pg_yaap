@@ -707,7 +707,167 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
     }
 
     if (relations.size() > 63) {
-        throw UnsupportedQueryException("Join order optimizer currently supports up to 63 relations");
+        /* Fallback for >63 relations (where uint64_t bitmasks overflow):
+         * greedily construct a connected left-deep join tree using table-index
+         * sets instead of 64-bit relation bitmasks. */
+        RelationStatisticsHelper statistics_helper(stats_provider_);
+        std::vector<bool> used(relations.size(), false);
+        size_t start_idx = 0;
+        for (size_t i = 1; i < relations.size(); ++i) {
+            if (relations[i].estimated_cardinality < relations[start_idx].estimated_cardinality) {
+                start_idx = i;
+            }
+        }
+        used[start_idx] = true;
+        std::unique_ptr<LogicalOperator> current = std::move(relations[start_idx].plan);
+        std::set<size_t> current_tables = relations[start_idx].output_tables;
+
+        std::vector<std::unique_ptr<Expression>> pending;
+        pending.reserve(conditions.size());
+        std::vector<std::unique_ptr<Expression>> single_rel_filters;
+        for (auto& cond : conditions) {
+            if (!cond.expression) {
+                continue;
+            }
+            if (cond.join_type != JOIN_INNER || cond.invert_result) {
+                throw UnsupportedQueryException("Join order optimizer supports >63 relations only for INNER joins");
+            }
+            std::set<size_t> refs;
+            CollectReferencedTables(cond.expression.get(), refs);
+            size_t hit_rels = 0;
+            size_t last_rel = 0;
+            for (size_t r = 0; r < relations.size(); ++r) {
+                for (size_t t : refs) {
+                    if (relations[r].output_tables.count(t) != 0) {
+                        ++hit_rels;
+                        last_rel = r;
+                        break;
+                    }
+                }
+            }
+            if (hit_rels <= 1) {
+                if (hit_rels == 1 && !used[last_rel]) {
+                    auto f = std::make_unique<LogicalFilter>();
+                    f->expressions.push_back(std::move(cond.expression));
+                    f->children.push_back(std::move(relations[last_rel].plan));
+                    f->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
+                        statistics_helper.Extract(*f->children[0]), f->expressions);
+                    relations[last_rel].plan = std::move(f);
+                    relations[last_rel].estimated_cardinality = relations[last_rel].plan->estimated_cardinality;
+                } else {
+                    single_rel_filters.push_back(std::move(cond.expression));
+                }
+            } else {
+                pending.push_back(std::move(cond.expression));
+            }
+        }
+        if (!single_rel_filters.empty()) {
+            auto f = std::make_unique<LogicalFilter>();
+            f->expressions = std::move(single_rel_filters);
+            f->children.push_back(std::move(current));
+            f->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
+                statistics_helper.Extract(*f->children[0]), f->expressions);
+            current = std::move(f);
+        }
+
+        for (size_t step = 1; step < relations.size(); ++step) {
+            size_t best_r = relations.size();
+            bool best_connected = false;
+            size_t best_card = 0;
+            for (size_t r = 0; r < relations.size(); ++r) {
+                if (used[r]) {
+                    continue;
+                }
+                bool connected = false;
+                for (const auto& expr : pending) {
+                    if (!expr) continue;
+                    std::set<size_t> refs;
+                    CollectReferencedTables(expr.get(), refs);
+                    bool touches_cur = false;
+                    bool touches_r = false;
+                    bool touches_other = false;
+                    for (size_t t : refs) {
+                        if (current_tables.count(t) != 0) {
+                            touches_cur = true;
+                        } else if (relations[r].output_tables.count(t) != 0) {
+                            touches_r = true;
+                        } else {
+                            touches_other = true;
+                            break;
+                        }
+                    }
+                    if (!touches_other && touches_cur && touches_r) {
+                        connected = true;
+                        break;
+                    }
+                }
+                const size_t card = relations[r].estimated_cardinality;
+                if (best_r == relations.size() ||
+                    (connected && !best_connected) ||
+                    (connected == best_connected && card < best_card)) {
+                    best_r = r;
+                    best_connected = connected;
+                    best_card = card;
+                }
+            }
+            used[best_r] = true;
+            current_tables.insert(
+                relations[best_r].output_tables.begin(),
+                relations[best_r].output_tables.end());
+
+            std::vector<std::unique_ptr<Expression>> join_conds;
+            std::vector<std::unique_ptr<Expression>> remaining;
+            remaining.reserve(pending.size());
+            for (auto& expr : pending) {
+                if (!expr) continue;
+                std::set<size_t> refs;
+                CollectReferencedTables(expr.get(), refs);
+                bool all_covered = true;
+                for (size_t t : refs) {
+                    if (current_tables.count(t) == 0) {
+                        all_covered = false;
+                        break;
+                    }
+                }
+                if (all_covered) {
+                    join_conds.push_back(std::move(expr));
+                } else {
+                    remaining.push_back(std::move(expr));
+                }
+            }
+            pending = std::move(remaining);
+
+            if (join_conds.empty()) {
+                auto cp = std::make_unique<LogicalCrossProduct>();
+                const size_t lc = current->estimated_cardinality;
+                const size_t rc = relations[best_r].plan->estimated_cardinality;
+                cp->children.push_back(std::move(current));
+                cp->children.push_back(std::move(relations[best_r].plan));
+                cp->estimated_cardinality = (lc == 0 || rc == 0) ? 0 : lc * rc;
+                current = std::move(cp);
+            } else {
+                auto j = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+                auto left_stats = statistics_helper.Extract(*current);
+                auto right_stats = statistics_helper.Extract(*relations[best_r].plan);
+                std::vector<Expression*> ptrs;
+                ptrs.reserve(join_conds.size());
+                for (auto& e : join_conds) ptrs.push_back(e.get());
+                j->conditions = std::move(join_conds);
+                j->children.push_back(std::move(current));
+                j->children.push_back(std::move(relations[best_r].plan));
+                j->estimated_cardinality = statistics_helper.EstimateJoinCardinality(left_stats, right_stats, ptrs);
+                current = std::move(j);
+            }
+        }
+        if (!pending.empty()) {
+            auto f = std::make_unique<LogicalFilter>();
+            f->expressions = std::move(pending);
+            f->children.push_back(std::move(current));
+            f->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
+                statistics_helper.Extract(*f->children[0]), f->expressions);
+            current = std::move(f);
+        }
+        return current;
     }
 
     std::vector<JoinCondition> join_conditions;

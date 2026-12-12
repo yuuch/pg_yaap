@@ -2081,11 +2081,64 @@ BindFilterWithSubqueries(QueryBinder &binder,
 	return plan;
 }
 
+static bool
+ExprHasDynamicProducedRef(const yaap::Expression *expr)
+{
+	if (expr == nullptr)
+		return false;
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		case yaap::ExpressionType::BOUND_SUBQUERY:
+			return true;
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			if (fn->winref != 0 || fn->function_name == "__grouping_func")
+				return true;
+			if (ExprHasDynamicProducedRef(fn->filter_expr.get()))
+				return true;
+			for (const auto &c : fn->children)
+			{
+				if (ExprHasDynamicProducedRef(c.get()))
+					return true;
+			}
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+			return ExprHasDynamicProducedRef(
+				static_cast<const yaap::BoundCastExpression *>(expr)->child.get());
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *ce = static_cast<const yaap::BoundCaseExpression *>(expr);
+			for (const auto &chk : ce->case_checks)
+			{
+				if (ExprHasDynamicProducedRef(chk.when_expr.get()) ||
+					ExprHasDynamicProducedRef(chk.then_expr.get()))
+					return true;
+			}
+			return ExprHasDynamicProducedRef(ce->else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			for (const auto &c : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
+			{
+				if (ExprHasDynamicProducedRef(c.get()))
+					return true;
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
 std::unique_ptr<yaap::Expression>
 RewriteToProducedBinding(yaap::LogicalOperator *input,
 						 std::unique_ptr<yaap::Expression> expression)
 {
-	if (!input || !expression)
+	if (!input || !expression || !ExprHasDynamicProducedRef(expression.get()))
 		return expression;
 
 	yaap::LogicalOperator *eff_input = SkipTransparentOperators(input);
@@ -2101,6 +2154,7 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 				: eff_input->children[1].get());
 	}
 
+	if (ExprHasDynamicProducedRef(expression.get()))
 	{
 		const std::string raw_fp = ExpressionSemanticKey(expression.get());
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
