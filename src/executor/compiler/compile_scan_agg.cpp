@@ -1,6 +1,9 @@
 #include "compiler/pipeline_compiler_internal.hpp"
 #include "postgres/binding/partition_pruner.hpp"
 
+#include <algorithm>
+#include <limits>
+
 extern "C" {
 #include "storage/lmgr.h"
 }

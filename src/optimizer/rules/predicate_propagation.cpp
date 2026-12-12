@@ -3,6 +3,7 @@
 #include "optimizer/logical/filter_rewrite_utils.hpp"
 #include "optimizer/logical/logical_utils.hpp"
 
+#include <limits>
 #include <sstream>
 
 namespace yaap {

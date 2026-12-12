@@ -5,6 +5,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <map>
 #include <utility>
 
 #include "optimizer/logical/expression_rewriters.hpp"

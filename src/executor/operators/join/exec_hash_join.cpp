@@ -3,6 +3,8 @@
 #include "runtime/runtime_dsm.hpp"
 #include "common/trace_probe.hpp"
 
+#include <cstring>
+
 namespace pg_yaap {
 namespace pipeline {
 
