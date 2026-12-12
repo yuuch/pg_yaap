@@ -316,15 +316,30 @@ def main():
             test_jit_modes=True,
         )
 
-        # S5: Unconstrained numeric uses DECIMAL(18, 3) rounding
+        # S5: Analyzed bare numeric with dscale > 18 falls back cleanly to PG for exact precision;
+        # unanalyzed bare numeric defaults to DECIMAL(18, 3) rounding with JIT/interpreter parity.
+        assert_parity(
+            'S5_analyzed_unconstrained_numeric_exact_fallback',
+            "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;",
+            check_yaap_explain=False,
+            test_jit_modes=True,
+        )
+        checked_sql(
+            f"SET search_path TO {SCHEMA}, public;\n"
+            f"CREATE TABLE num_tbl_noanalyze (id int NOT NULL, nunc numeric) WITH (autovacuum_enabled = false);\n"
+            f"INSERT INTO num_tbl_noanalyze\n"
+            f"SELECT g,\n"
+            f"       CASE WHEN g = 1 THEN 1.2345::numeric WHEN g = 2 THEN 123.456789::numeric ELSE (g / 1000.0)::numeric END\n"
+            f"FROM generate_series(1, 6000) g;\n"
+        )
         got_s5 = checked_sql(
             setup_prefix(workers=4, enabled=True, jit_deform=True)
-            + "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;"
+            + "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;"
         ).strip().splitlines()
         assert got_s5 == ['1\t1.235', '2\t123.457'], f'S5 expected scale=3 rounding, got {got_s5}'
         got_s5_nojit = checked_sql(
             setup_prefix(workers=4, enabled=True, jit_deform=False)
-            + "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;"
+            + "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;"
         ).strip().splitlines()
         assert got_s5_nojit == got_s5, f'S5 JIT/interpreter mismatch: {got_s5} vs {got_s5_nojit}'
         print('[PASS] S5_unconstrained_numeric_decimal_18_3_jit_parity', flush=True)

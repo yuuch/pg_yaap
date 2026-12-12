@@ -419,6 +419,21 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 			if (rte->eref && rte->eref->colnames)
 			{
+				const RTEPermissionInfo *perminfo = nullptr;
+				if (rte->perminfoindex > 0 &&
+					rteperminfos_ != nullptr &&
+					static_cast<int>(rte->perminfoindex) <= list_length(rteperminfos_))
+				{
+					perminfo = list_nth_node(
+						RTEPermissionInfo,
+						rteperminfos_,
+						static_cast<int>(rte->perminfoindex) - 1);
+				}
+				const bool check_all_cols =
+					(perminfo == nullptr) ||
+					bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber,
+								  perminfo->selectedCols);
+
 				const size_t column_count = list_length(rte->eref->colnames);
 				get->output_names.reserve(column_count);
 				get->output_types.reserve(column_count);
@@ -442,7 +457,12 @@ QueryBinder::BindFromNode(::Node *pg_node)
 									res))
 							{
 								type_info.logical_type = res.logical_type;
-								if (type_info.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
+								const bool col_selected =
+									check_all_cols ||
+									bms_is_member(attr->attnum - FirstLowInvalidHeapAttributeNumber,
+												  perminfo->selectedCols);
+								if (col_selected &&
+									type_info.logical_type.id == yaap::core::LogicalTypeId::DECIMAL &&
 									type_info.logical_type.IsUnconstrainedDecimal())
 								{
 									bool found_parent_stats = false;
