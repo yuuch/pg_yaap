@@ -666,6 +666,130 @@ def main() -> int:
             "FROM reg_r3_num_align ORDER BY id;",
         )
 
+        # ------------------------------------------------------------------
+        # Fourth-pass post-sync regressions (00e308e..bc4fe53: Unified Sort,
+        # ExecStreamingWindow, Sliding-Window Accelerators, RangeJoin, PHJ)
+        # ------------------------------------------------------------------
+        r4_init = cluster.exec_sql("""
+            CREATE TABLE reg_r4_win (
+                id INT PRIMARY KEY,
+                grp INT,
+                f4_prec FLOAT4,
+                f8_false_pos FLOAT8,
+                f8_false_neg FLOAT8,
+                f8_prec FLOAT8,
+                f8_zero FLOAT8,
+                iv INTERVAL,
+                bp BPCHAR
+            );
+            INSERT INTO reg_r4_win
+            SELECT
+                g,
+                1,
+                CASE WHEN g = 1 THEN 16777216::float4 ELSE 1::float4 END,
+                CASE WHEN g = 1 THEN 0.0::float8 WHEN g = 2 THEN -1e308::float8 WHEN g = 3 THEN 1e308::float8 WHEN g = 4 THEN 1e308::float8 ELSE 1.0::float8 END,
+                CASE WHEN g = 1 THEN 0.0::float8 WHEN g = 2 THEN 1e308::float8 WHEN g = 3 THEN 1e308::float8 WHEN g = 4 THEN -1e308::float8 ELSE 1.0::float8 END,
+                CASE WHEN g = 1 THEN 1e16::float8 WHEN g = 72 THEN -1e16::float8 ELSE 1.0::float8 END,
+                CASE WHEN g % 2 = 1 THEN -0.0::float8 ELSE 0.0::float8 END,
+                CASE WHEN g % 2 = 1 THEN INTERVAL '1 mon' ELSE INTERVAL '30 days' END,
+                CASE WHEN g % 2 = 1 THEN 'a '::bpchar ELSE 'a   '::bpchar END
+            FROM generate_series(1, 72) AS g;
+            ANALYZE reg_r4_win;
+        """)
+        if not r4_init.ok:
+            raise RuntimeError(f"reg_r4_win init failed:\n{r4_init.stderr}")
+
+        # R4-BUG-1: ExecStreamingWindow (ROWS UNBOUNDED PRECEDING) float4 single-precision & float4/float8 SUM/AVG overflow
+        assert_diff_equal(
+            cluster,
+            "R4-1_stream_win_sum_f4_single_precision",
+            "SELECT id, SUM(f4_prec) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) "
+            "FROM reg_r4_win WHERE id <= 30 ORDER BY id;",
+        )
+        assert_yaap_overflow(
+            "R4-1_stream_win_sum_f4_ovf",
+            "SELECT id, SUM(f4) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM reg_r3 ORDER BY id;",
+        )
+        assert_yaap_overflow(
+            "R4-1_stream_win_sum_f8_ovf",
+            "SELECT id, SUM(f8) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM reg_r3 ORDER BY id;",
+        )
+        assert_yaap_overflow(
+            "R4-1_stream_win_avg_f8_ovf",
+            "SELECT id, AVG(f8) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM reg_r3 WHERE id <= 2 ORDER BY id;",
+        )
+        assert_yaap_overflow(
+            "R4-1_stream_win_avg_f8_yc_sxx_ovf",
+            "SELECT id, AVG(yc) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM reg_r3 WHERE id <= 2 ORDER BY id;",
+        )
+
+        # R4-BUG-2: Sliding float frames (>= 64 rows) must evaluate sequentially left-to-right (no pairwise segment-tree drift/overflow mismatch)
+        assert_diff_equal(
+            cluster,
+            "R4-2_slide_win_sum_f4_single_precision_ge64",
+            "SELECT id, SUM(f4_prec) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 66 PRECEDING AND CURRENT ROW) "
+            "FROM reg_r4_win ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R4-2_slide_win_sum_f8_no_spurious_overflow_ge64",
+            "SELECT id, SUM(f8_false_pos) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 72 PRECEDING AND CURRENT ROW) "
+            "FROM reg_r4_win ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R4-2_slide_win_sum_f8_1e16_cancel_precision_ge64",
+            "SELECT id, SUM(f8_prec) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN CURRENT ROW AND 72 FOLLOWING) "
+            "FROM reg_r4_win ORDER BY id;",
+        )
+        assert_yaap_overflow(
+            "R4-2_slide_win_sum_f8_true_seq_overflow_ge64",
+            "SELECT id, SUM(f8_false_neg) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN CURRENT ROW AND 72 FOLLOWING) "
+            "FROM reg_r4_win ORDER BY id;",
+        )
+
+        # R4-BUG-3: Window MIN/MAX tie-breaking parity across deque, EXCLUDE segtree, prefix Fast Path 2, and ExecStreamingWindow
+        assert_diff_equal(
+            cluster,
+            "R4-3_win_minmax_ties_deque",
+            "SELECT id, (MIN(iv) OVER w)::text, (MAX(iv) OVER w)::text, "
+            "  octet_length(MIN(bp) OVER w), octet_length(MAX(bp) OVER w), "
+            "  (MIN(f8_zero) OVER w)::text, (MAX(f8_zero) OVER w)::text "
+            "FROM reg_r4_win "
+            "WINDOW w AS (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) "
+            "ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R4-3_win_minmax_ties_exclude_segtree",
+            "SELECT id, (MIN(iv) OVER w)::text, (MAX(iv) OVER w)::text, "
+            "  octet_length(MIN(bp) OVER w), octet_length(MAX(bp) OVER w), "
+            "  (MIN(f8_zero) OVER w)::text, (MAX(f8_zero) OVER w)::text "
+            "FROM reg_r4_win "
+            "WINDOW w AS (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) "
+            "ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R4-3_win_minmax_ties_partition_prefix",
+            "SELECT id, (MIN(iv) OVER w)::text, (MAX(iv) OVER w)::text, "
+            "  octet_length(MIN(bp) OVER w), octet_length(MAX(bp) OVER w), "
+            "  (MIN(f8_zero) OVER w)::text, (MAX(f8_zero) OVER w)::text "
+            "FROM reg_r4_win "
+            "WINDOW w AS (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING) "
+            "ORDER BY id;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R4-3_win_minmax_ties_streaming_window",
+            "SELECT id, (MIN(iv) OVER w)::text, (MAX(iv) OVER w)::text, "
+            "  octet_length(MIN(bp) OVER w), octet_length(MAX(bp) OVER w), "
+            "  (MIN(f8_zero) OVER w)::text, (MAX(f8_zero) OVER w)::text "
+            "FROM reg_r4_win "
+            "WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) "
+            "ORDER BY id;",
+        )
+
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
     return 0
 

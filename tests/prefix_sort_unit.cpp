@@ -1089,6 +1089,43 @@ TestEncodeSingleScalarPrefix8Parity()
 	}
 }
 
+static void
+TestPdqSortUnguardedSentinelNoWrap()
+{
+	/* Regression for R4-BUG-4: exercise PdqSort (< 128 entries) across 1/2/3-word
+	 * entry sizes (16B, 24B, 32B) where right sub-partitions reach
+	 * UnguardedInsertionSort with their minimum element at i >= 1 (`sift == a`). */
+	auto run_nwords = [](auto tag) {
+		constexpr size_t NW = decltype(tag)::value;
+		std::mt19937_64 rng(20261215ULL + NW);
+		for (size_t n : {25u, 48u, 73u, 110u})
+		{
+			for (int trial = 0; trial < 32; ++trial)
+			{
+				std::vector<PrefixSortEntry<NW>> entries(n);
+				for (size_t i = 0; i < n; ++i)
+				{
+					for (size_t w = 0; w < NW; ++w)
+						entries[i].words[w] = rng() % 97ULL;
+					entries[i].ref = SortRowRef{0u, static_cast<uint32_t>(i)};
+				}
+				auto tiebreak = [](const SortRowRef &a, const SortRowRef &b) {
+					return a.row_in_seg < b.row_in_seg;
+				};
+				PrefixSortKernel::Sort<NW>(entries.data(), n, /*is_fully_normalized=*/false, tiebreak);
+				for (size_t i = 1; i < n; ++i)
+				{
+					const int c = prefix_detail::ComparePrefixWords(entries[i - 1], entries[i]);
+					assert(c < 0 || (c == 0 && entries[i - 1].ref.row_in_seg < entries[i].ref.row_in_seg));
+				}
+			}
+		}
+	};
+	run_nwords(std::integral_constant<size_t, 1>{});
+	run_nwords(std::integral_constant<size_t, 2>{});
+	run_nwords(std::integral_constant<size_t, 3>{});
+}
+
 int
 main()
 {
@@ -1100,6 +1137,7 @@ main()
 	TestFuzzMultiColumn();
 	TestPrefixLoserTreeAndRankSplit();
 	TestEncodeSingleScalarPrefix8Parity();
+	TestPdqSortUnguardedSentinelNoWrap();
 	std::puts("prefix_sort_unit: ALL PASSED");
 	return 0;
 }

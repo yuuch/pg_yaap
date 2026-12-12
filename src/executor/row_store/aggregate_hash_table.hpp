@@ -6,8 +6,8 @@
  * DSA-resident Swiss16 open-addressing hash table mapping group-by tuples to
  * row indices in a flat TupleDataCollection or segmented row-reference table.
  *
- * Contiguous layout within a single DSA allocation:
- *   [ AggregateHashTable header (16-byte aligned) ]
+ * Contiguous layout within a single DSA allocation (8-byte MAXIMUM_ALIGNOF):
+ *   [ AggregateHashTable header (32 bytes, 8-byte aligned) ]
  *   [ uint16_t fingerprints[capacity + AHT_GROUP_WIDTH] (8-slot mirrored tail) ]
  *   [ uint32_t row_indices[capacity] ]
  *
@@ -44,7 +44,7 @@ static constexpr uint32_t AHT_INVALID_ROW_INDEX = UINT32_MAX;
 static constexpr uint16_t AHT_EMPTY_FP = 0xFFFFu;
 static constexpr uint32_t AHT_GROUP_WIDTH = 8u;
 
-struct alignas(16) AggregateHashTable
+struct alignas(8) AggregateHashTable
 {
 	/* immutable after Init */
 	uint32_t    capacity;       /* power of two >= AHT_GROUP_WIDTH; mask = capacity - 1 */
@@ -58,8 +58,8 @@ struct alignas(16) AggregateHashTable
 
 	uint32_t    _pad;
 };
-static_assert(sizeof(AggregateHashTable) % 16 == 0,
-              "AggregateHashTable header must be 16-byte aligned");
+static_assert(sizeof(AggregateHashTable) % 8 == 0,
+              "AggregateHashTable header must be 8-byte aligned");
 
 struct HashAggSpilledBatch
 {
