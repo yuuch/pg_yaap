@@ -39,8 +39,10 @@ struct HashJoinFastProbeState {
 	bool fast_inner_enabled = false;
 	bool fast_batch_enabled = false;
 	bool probe_key_is_int32 = false;
-	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32, 4 = JIT composite */
+	uint8_t fast_key_kind = 0; /* 1 = 1xINT32, 2 = 1xINT64, 3 = 2xINT32, 4 = JIT composite / residual */
+	bool jit_filter_uses_decimal = false;
 	std::vector<YaapJoinKeyColABI> jit_keys;
+	std::vector<YaapJoinResidualFilterABI> jit_filters;
 	std::vector<uint16_t> jit_probe_slots;
 	mutable uint32_t jit_observed_chunks = 0;
 	mutable YaapCompiledJoinHashBatchFn jit_hash_batch_fn = nullptr;
@@ -55,6 +57,7 @@ struct HashJoinFastProbeState {
 	HashJoinMatchMode join_mode = HashJoinMatchMode::INNER;
 	bool needs_build_row = true;
 	const TupleDataLayout *build_key_layout = nullptr;
+	const TupleDataLayout *build_row_layout = nullptr;
 	PgVector<HashJoinResolvedOutputColumn> resolved_output_columns;
 };
 
@@ -88,7 +91,10 @@ void InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				      const TupleDataLayout *build_key_layout,
 				      HashJoinMatchMode join_mode,
 				      bool has_residual_filter,
-				      bool allow_simple_filter = false);
+				      bool allow_simple_filter = false,
+				      const yaap::core::ExprProgram *residual_filter_prog = nullptr,
+				      const HashJoinFilterInputDesc *filter_inputs = nullptr,
+				      uint16_t n_filter_inputs = 0);
 
 void CopyRowsByResolvedMappingBatch(const PipelineChunk &left_chunk,
 				    const uint16_t *left_row_indices,

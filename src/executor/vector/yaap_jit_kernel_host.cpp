@@ -123,6 +123,7 @@ static std::vector<MicroCacheEntry> g_micro_cache;
 static std::vector<AggCacheEntry>   g_agg_cache;
 static std::vector<JoinCacheEntry>  g_join_cache;
 static uint64_t g_kernel_cache_tick = 0;
+static uint64_t g_kernel_cache_epoch = 1;
 
 template <typename EntryT>
 static void
@@ -174,18 +175,18 @@ pg_yaap_get_or_compile_micro_kernel(
 	if (req == nullptr || req->insts == nullptr || req->num_insts == 0)
 		return false;
 
-	MicroCacheKey key;
-	key.structural_hash = structural_hash;
-	key.opt_tier = req->opt_tier;
-	key.compact_output = req->compact_output;
-	key.num_regs = req->num_regs;
-	key.num_in_cols = req->num_in_cols;
-	key.num_out_cols = req->num_out_cols;
-	key.insts.assign(req->insts, req->insts + req->num_insts);
-
+	/* Zero-allocation cache hit fast path */
 	for (auto &e : g_micro_cache)
 	{
-		if (e.key == key)
+		if (e.key.structural_hash == structural_hash &&
+			e.key.opt_tier == req->opt_tier &&
+			e.key.compact_output == req->compact_output &&
+			e.key.num_regs == req->num_regs &&
+			e.key.num_in_cols == req->num_in_cols &&
+			e.key.num_out_cols == req->num_out_cols &&
+			e.key.insts.size() == req->num_insts &&
+			std::memcmp(e.key.insts.data(), req->insts,
+						req->num_insts * sizeof(YaapMicroInstABI)) == 0)
 		{
 			e.last_use_tick = ++g_kernel_cache_tick;
 			if (out_dense_fn != nullptr) *out_dense_fn = e.dense_fn;
@@ -196,6 +197,15 @@ pg_yaap_get_or_compile_micro_kernel(
 	if (cache_only &&
 	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_micro_request(req), YAAP_JIT_OBJ_MICRO_KERNEL))
 		return false;
+
+	MicroCacheKey key;
+	key.structural_hash = structural_hash;
+	key.opt_tier = req->opt_tier;
+	key.compact_output = req->compact_output;
+	key.num_regs = req->num_regs;
+	key.num_in_cols = req->num_in_cols;
+	key.num_out_cols = req->num_out_cols;
+	key.insts.assign(req->insts, req->insts + req->num_insts);
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
 	if (vt == nullptr || vt->compile_pic_micro_kernel == nullptr)
@@ -243,15 +253,15 @@ pg_yaap_get_or_compile_agg_kernel(
 	if (req == nullptr || req->aggs == nullptr || req->agg_count == 0)
 		return false;
 
-	AggCacheKey key;
-	key.opt_tier = req->opt_tier;
-	key.row_width = req->row_width;
-	key.num_in_cols = req->num_in_cols;
-	key.aggs.assign(req->aggs, req->aggs + req->agg_count);
-
+	/* Zero-allocation cache hit fast path */
 	for (auto &e : g_agg_cache)
 	{
-		if (e.key == key)
+		if (e.key.opt_tier == req->opt_tier &&
+			e.key.row_width == req->row_width &&
+			e.key.num_in_cols == req->num_in_cols &&
+			e.key.aggs.size() == req->agg_count &&
+			std::memcmp(e.key.aggs.data(), req->aggs,
+						req->agg_count * sizeof(YaapAggJitDescABI)) == 0)
 		{
 			e.last_use_tick = ++g_kernel_cache_tick;
 			if (out_gather_fn != nullptr) *out_gather_fn = e.gather_fn;
@@ -262,6 +272,12 @@ pg_yaap_get_or_compile_agg_kernel(
 	if (cache_only &&
 	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_agg_request(req), YAAP_JIT_OBJ_AGG))
 		return false;
+
+	AggCacheKey key;
+	key.opt_tier = req->opt_tier;
+	key.row_width = req->row_width;
+	key.num_in_cols = req->num_in_cols;
+	key.aggs.assign(req->aggs, req->aggs + req->agg_count);
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
 	if (vt == nullptr || vt->compile_agg_kernel == nullptr)
@@ -311,20 +327,23 @@ pg_yaap_get_or_compile_join_probe_kernel(
 	if (req == nullptr || req->keys == nullptr || req->num_keys == 0)
 		return false;
 
-	JoinCacheKey key;
-	key.opt_tier = req->opt_tier;
-	key.build_key_has_validity = req->build_key_has_validity;
-	key.build_row_has_validity = req->build_row_has_validity;
-	key.build_key_validity_offset = req->build_key_validity_offset;
-	key.build_row_validity_offset = req->build_row_validity_offset;
-	key.num_probe_cols = req->num_probe_cols;
-	key.keys.assign(req->keys, req->keys + req->num_keys);
-	if (req->filters != nullptr && req->num_filters > 0)
-		key.filters.assign(req->filters, req->filters + req->num_filters);
-
+	/* Zero-allocation cache hit fast path */
+	const size_t n_flt = (req->filters != nullptr) ? req->num_filters : 0u;
 	for (auto &e : g_join_cache)
 	{
-		if (e.key == key)
+		if (e.key.opt_tier == req->opt_tier &&
+			e.key.build_key_has_validity == req->build_key_has_validity &&
+			e.key.build_row_has_validity == req->build_row_has_validity &&
+			e.key.build_key_validity_offset == req->build_key_validity_offset &&
+			e.key.build_row_validity_offset == req->build_row_validity_offset &&
+			e.key.num_probe_cols == req->num_probe_cols &&
+			e.key.keys.size() == req->num_keys &&
+			e.key.filters.size() == n_flt &&
+			std::memcmp(e.key.keys.data(), req->keys,
+						req->num_keys * sizeof(YaapJoinKeyColABI)) == 0 &&
+			(n_flt == 0 ||
+			 std::memcmp(e.key.filters.data(), req->filters,
+						 n_flt * sizeof(YaapJoinResidualFilterABI)) == 0))
 		{
 			e.last_use_tick = ++g_kernel_cache_tick;
 			if (out_hash_fn != nullptr) *out_hash_fn = e.hash_fn;
@@ -336,6 +355,17 @@ pg_yaap_get_or_compile_join_probe_kernel(
 	if (cache_only &&
 	    !pg_yaap_jit_shm_cache_has_ready(yaap_jit_hash_join_request(req), YAAP_JIT_OBJ_JOIN_PROBE))
 		return false;
+
+	JoinCacheKey key;
+	key.opt_tier = req->opt_tier;
+	key.build_key_has_validity = req->build_key_has_validity;
+	key.build_row_has_validity = req->build_row_has_validity;
+	key.build_key_validity_offset = req->build_key_validity_offset;
+	key.build_row_validity_offset = req->build_row_validity_offset;
+	key.num_probe_cols = req->num_probe_cols;
+	key.keys.assign(req->keys, req->keys + req->num_keys);
+	if (req->filters != nullptr && req->num_filters > 0)
+		key.filters.assign(req->filters, req->filters + req->num_filters);
 
 	const YaapJitProviderVTable *vt = pg_yaap_get_loaded_jit_provider();
 	if (vt == nullptr || vt->compile_join_probe_kernel == nullptr)
@@ -388,6 +418,13 @@ pg_yaap_clear_compiled_kernel_caches() noexcept
 	release_all(g_micro_cache);
 	release_all(g_agg_cache);
 	release_all(g_join_cache);
+	++g_kernel_cache_epoch;
+}
+
+uint64_t
+pg_yaap_jit_kernel_cache_epoch() noexcept
+{
+	return g_kernel_cache_epoch;
 }
 
 }  // namespace pg_yaap

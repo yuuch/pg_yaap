@@ -69,6 +69,18 @@ struct YaapSingletonOrcEngine {
 };
 
 static YaapJitObjCacheCallbacks g_obj_cache_cbs{};
+static YaapJitRuntimeHelpers g_bound_deform_helpers{};
+
+extern "C" {
+static void yaap_df_hlp_num64_fast(const char *p, int64_t *d) { g_bound_deform_helpers.store_numeric64_fast(p, d); }
+static void yaap_df_hlp_num64_scaled(const char *p, int64_t *d, int32_t pr, int32_t sc) { g_bound_deform_helpers.store_numeric64_scaled(p, d, pr, sc); }
+static void yaap_df_hlp_num128_scaled(const char *p, void *d, int32_t sc) { g_bound_deform_helpers.store_numeric128_scaled(p, d, sc); }
+static void yaap_df_hlp_str_owned(const char *p, void *d, void *c) { g_bound_deform_helpers.store_stringref_owned(p, d, c); }
+static void yaap_df_hlp_name_owned(const char *p, void *d, void *c) { g_bound_deform_helpers.store_nameref_owned(p, d, c); }
+static void yaap_df_hlp_fixed_bytes(const char *p, void *d, void *c, uint32_t l) { g_bound_deform_helpers.store_fixed_bytes(p, d, c, l); }
+static void yaap_df_hlp_bpchar1_u8(const char *p, uint8_t *d) { g_bound_deform_helpers.store_bpchar1_uint8(p, d); }
+static size_t yaap_df_hlp_varsize_any(const void *p) { return g_bound_deform_helpers.varsize_any(p); }
+}
 
 struct YaapOrcModuleHandle {
 	LLVMOrcResourceTrackerRef rt = nullptr;
@@ -207,25 +219,41 @@ ensure_singleton_engine_locked(uint64_t *out_init_ns, std::string *out_err)
 	else if (dg_err != nullptr)
 		LLVMConsumeError(dg_err);
 
-	g_engine.pass_tm_fast = create_host_target_machine_locked(LLVMCodeGenLevelNone);
-	g_engine.pass_tm_o1 = create_host_target_machine_locked(LLVMCodeGenLevelLess);
-	if (g_engine.pass_tm_fast == nullptr || g_engine.pass_tm_o1 == nullptr)
+	/* Register 100% PIC Deform helper symbols once in MainJITDylib so cached
+	 * Deform .o objects use external symbol relocations with zero baked pointers. */
 	{
-		if (g_engine.pass_tm_fast != nullptr)
-			LLVMDisposeTargetMachine(g_engine.pass_tm_fast);
-		if (g_engine.pass_tm_o1 != nullptr)
-			LLVMDisposeTargetMachine(g_engine.pass_tm_o1);
-		g_engine.pass_tm_fast = nullptr;
-		g_engine.pass_tm_o1 = nullptr;
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
-		if (out_err != nullptr)
-			*out_err = "failed to create persistent pass TargetMachine";
-		return false;
+		struct SymDef { const char *name; void *fn; };
+		const SymDef defs[8] = {
+			{"yaap_df_hlp_num64_fast", reinterpret_cast<void *>(&yaap_df_hlp_num64_fast)},
+			{"yaap_df_hlp_num64_scaled", reinterpret_cast<void *>(&yaap_df_hlp_num64_scaled)},
+			{"yaap_df_hlp_num128_scaled", reinterpret_cast<void *>(&yaap_df_hlp_num128_scaled)},
+			{"yaap_df_hlp_str_owned", reinterpret_cast<void *>(&yaap_df_hlp_str_owned)},
+			{"yaap_df_hlp_name_owned", reinterpret_cast<void *>(&yaap_df_hlp_name_owned)},
+			{"yaap_df_hlp_fixed_bytes", reinterpret_cast<void *>(&yaap_df_hlp_fixed_bytes)},
+			{"yaap_df_hlp_bpchar1_u8", reinterpret_cast<void *>(&yaap_df_hlp_bpchar1_u8)},
+			{"yaap_df_hlp_varsize_any", reinterpret_cast<void *>(&yaap_df_hlp_varsize_any)},
+		};
+		LLVMOrcCSymbolMapPair pairs[8];
+		for (size_t i = 0; i < 8; ++i)
+		{
+			pairs[i].Name = LLVMOrcLLJITMangleAndIntern(lljit, defs[i].name);
+			pairs[i].Sym.Address = static_cast<LLVMOrcExecutorAddress>(reinterpret_cast<uintptr_t>(defs[i].fn));
+			pairs[i].Sym.Flags.GenericFlags = LLVMJITSymbolGenericFlagsExported | LLVMJITSymbolGenericFlagsCallable;
+			pairs[i].Sym.Flags.TargetFlags = 0;
+		}
+		LLVMOrcMaterializationUnitRef mu = LLVMOrcAbsoluteSymbols(pairs, 8);
+		LLVMErrorRef def_err = LLVMOrcJITDylibDefine(LLVMOrcLLJITGetMainJITDylib(lljit), mu);
+		if (def_err != nullptr)
+		{
+			LLVMOrcDisposeMaterializationUnit(mu);
+			LLVMConsumeError(def_err);
+		}
 	}
-	LLVMSetTargetMachineFastISel(g_engine.pass_tm_fast, 1);
 
+	/* NOTE: pass_tm_fast and pass_tm_o1 are intentionally NOT constructed here!
+	 * Warm parallel workers hitting the cross-process SHM .o cache only link
+	 * relocatable objects via JITLink and never run IR passes/codegen, saving
+	 * two expensive TargetMachine constructions per worker startup. */
 	g_engine.lljit = lljit;
 	g_engine.initialized = true;
 	++g_engine.generation;
@@ -262,12 +290,16 @@ resolve_effective_opt_tier(uint8_t requested_tier)
 static const char *
 pass_pipeline_for_tier(uint8_t tier)
 {
+	/* Trimmed LightO1 pipeline: uses O(1) always-inline instead of CGSCC cost
+	 * analysis, drops high-overhead LazyValueInfo (correlated-propagation /
+	 * jump-threading) and duplicate instcombine, while preserving SROA, LICM,
+	 * and GVN for loop-invariant hoisting and load deduplication. */
 	static constexpr const char kCuratedLightPasses[] =
-		"cgscc(inline),function(sroa,early-cse,correlated-propagation,jump-threading,instcombine,reassociate,simplifycfg,loop(loop-rotate),loop-mssa(licm),instcombine,simplifycfg)";
+		"always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,reassociate,simplifycfg,loop(loop-rotate),loop-mssa(licm),gvn,simplifycfg)";
 	switch (static_cast<YaapJitOptTier>(tier))
 	{
 		case YAAP_JIT_OPT_BASELINE_FAST:
-			return "always-inline,function(sroa,early-cse,instcombine,simplifycfg)";
+			return "always-inline,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg)";
 		case YAAP_JIT_OPT_LIGHT_O1:
 			return kCuratedLightPasses;
 		case YAAP_JIT_OPT_DEFAULT_O1:
@@ -282,18 +314,29 @@ pass_pipeline_for_tier(uint8_t tier)
 static LLVMTargetMachineRef
 pass_target_machine_for_tier_locked(uint8_t tier)
 {
+	auto ensure_o1 = [&]() -> LLVMTargetMachineRef {
+		if (g_engine.pass_tm_o1 == nullptr)
+			g_engine.pass_tm_o1 = create_host_target_machine_locked(LLVMCodeGenLevelLess);
+		return g_engine.pass_tm_o1;
+	};
 	switch (static_cast<YaapJitOptTier>(tier))
 	{
 		case YAAP_JIT_OPT_BASELINE_FAST:
+			if (g_engine.pass_tm_fast == nullptr)
+			{
+				g_engine.pass_tm_fast = create_host_target_machine_locked(LLVMCodeGenLevelNone);
+				if (g_engine.pass_tm_fast != nullptr)
+					LLVMSetTargetMachineFastISel(g_engine.pass_tm_fast, 1);
+			}
 			return g_engine.pass_tm_fast;
 		case YAAP_JIT_OPT_DEFAULT_O3:
 			if (g_engine.pass_tm_aggressive == nullptr)
 				g_engine.pass_tm_aggressive = create_host_target_machine_locked(LLVMCodeGenLevelAggressive);
-			return g_engine.pass_tm_aggressive != nullptr ? g_engine.pass_tm_aggressive : g_engine.pass_tm_o1;
+			return g_engine.pass_tm_aggressive != nullptr ? g_engine.pass_tm_aggressive : ensure_o1();
 		case YAAP_JIT_OPT_LIGHT_O1:
 		case YAAP_JIT_OPT_DEFAULT_O1:
 		default:
-			return g_engine.pass_tm_o1;
+			return ensure_o1();
 	}
 }
 
@@ -358,10 +401,12 @@ l_sizet_const(LLVMTypeRef type_sizet, size_t i)
 }
 
 static inline LLVMValueRef
-l_ptr_const(LLVMTypeRef type_sizet, const void *ptr, LLVMTypeRef type)
+l_declare_ext_fn(LLVMModuleRef mod, const char *sym_name, LLVMTypeRef fn_ty)
 {
-	LLVMValueRef c = LLVMConstInt(type_sizet, reinterpret_cast<uintptr_t>(ptr), 0);
-	return LLVMConstIntToPtr(c, type);
+	LLVMValueRef fn = LLVMGetNamedFunction(mod, sym_name);
+	if (fn == nullptr)
+		fn = LLVMAddFunction(mod, sym_name, fn_ty);
+	return fn;
 }
 
 static inline LLVMValueRef
@@ -878,14 +923,15 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMTypeRef bpchar1_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), bpchar1_fn_args, 2, 0);
 	LLVMTypeRef varsize_any_ty = LLVMFunctionType(type_sizet, varsize_any_args, 1, 0);
 
-	LLVMValueRef v_num_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric64_fast), l_ptr(num_fn_ty));
-	LLVMValueRef v_num64_scaled_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric64_scaled), l_ptr(num64_scaled_fn_ty));
-	LLVMValueRef v_num128_scaled_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric128_scaled), l_ptr(num128_scaled_fn_ty));
-	LLVMValueRef v_str_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_stringref_owned), l_ptr(str_fn_ty));
-	LLVMValueRef v_name_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_nameref_owned), l_ptr(str_fn_ty));
-	LLVMValueRef v_fixed_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_fixed_bytes), l_ptr(fixed_fn_ty));
-	LLVMValueRef v_bpchar1_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_bpchar1_uint8), l_ptr(bpchar1_fn_ty));
-	LLVMValueRef v_varsize_any_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->varsize_any), l_ptr(varsize_any_ty));
+	(void) helpers;
+	LLVMValueRef v_num_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num64_fast", num_fn_ty);
+	LLVMValueRef v_num64_scaled_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num64_scaled", num64_scaled_fn_ty);
+	LLVMValueRef v_num128_scaled_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num128_scaled", num128_scaled_fn_ty);
+	LLVMValueRef v_str_fn = l_declare_ext_fn(mod, "yaap_df_hlp_str_owned", str_fn_ty);
+	LLVMValueRef v_name_fn = l_declare_ext_fn(mod, "yaap_df_hlp_name_owned", str_fn_ty);
+	LLVMValueRef v_fixed_fn = l_declare_ext_fn(mod, "yaap_df_hlp_fixed_bytes", fixed_fn_ty);
+	LLVMValueRef v_bpchar1_fn = l_declare_ext_fn(mod, "yaap_df_hlp_bpchar1_u8", bpchar1_fn_ty);
+	LLVMValueRef v_varsize_any_fn = l_declare_ext_fn(mod, "yaap_df_hlp_varsize_any", varsize_any_ty);
 
 	int numeric_fast_target_count = 0;
 	for (int32_t i = 0; i < req->ntargets; i++)
@@ -1749,6 +1795,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	const auto t_start = std::chrono::steady_clock::now();
 
 	std::lock_guard<std::mutex> lock(g_engine_mu);
+	g_bound_deform_helpers = *req->helpers;
 	std::string llvm_err;
 	uint64_t init_ns = 0;
 	if (!ensure_singleton_engine_locked(&init_ns, &llvm_err))
@@ -1944,22 +1991,46 @@ yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
 	for (uint32_t i = 0; i < req->num_insts; ++i)
 	{
 		const YaapMicroInstABI &inst = req->insts[i];
-		if (inst.dst_reg >= req->num_regs ||
-			inst.src0_reg >= req->num_regs ||
-			inst.src1_reg >= req->num_regs)
+		const bool is_str_imm =
+			(inst.op == YAAP_MICRO_STR_PREFIX_CONST12 ||
+			 inst.op == YAAP_MICRO_STR_EQ_CONST12 ||
+			 inst.op == YAAP_MICRO_STR_EQ_TRIM_CONST12);
+		const bool is_jump =
+			(inst.op == YAAP_MICRO_JUMP ||
+			 inst.op == YAAP_MICRO_JUMP_IF_NOT_TRUE ||
+			 inst.op == YAAP_MICRO_JUMP_IF_VALID ||
+			 inst.op == YAAP_MICRO_JUMP_IF_BOOL_DONE);
+		if (inst.op != YAAP_MICRO_JUMP &&
+			inst.op != YAAP_MICRO_JUMP_IF_NOT_TRUE &&
+			inst.op != YAAP_MICRO_JUMP_IF_VALID &&
+			inst.dst_reg >= req->num_regs)
 		{
-			write_err(err_buf, err_buf_len, "micro-instruction register index exceeds num_regs");
+			write_err(err_buf, err_buf_len, "micro-instruction dst_reg exceeds num_regs");
+			return false;
+		}
+		if (!is_str_imm && inst.op != YAAP_MICRO_JUMP &&
+			(inst.src0_reg >= req->num_regs ||
+			 (!is_jump && inst.src1_reg >= req->num_regs)))
+		{
+			write_err(err_buf, err_buf_len, "micro-instruction src_reg exceeds num_regs");
+			return false;
+		}
+		if (is_jump && (inst.imm_u32 <= i || inst.imm_u32 > req->num_insts))
+		{
+			write_err(err_buf, err_buf_len, "micro-instruction forward jump target out of bounds");
 			return false;
 		}
 		if ((inst.op == YAAP_MICRO_LOAD_COL_I64 || inst.op == YAAP_MICRO_LOAD_COL_I32 ||
-		     inst.op == YAAP_MICRO_LOAD_COL_F64 || inst.op == YAAP_MICRO_LOAD_COL_U8) &&
+		     inst.op == YAAP_MICRO_LOAD_COL_I16 || inst.op == YAAP_MICRO_LOAD_COL_F64 ||
+		     inst.op == YAAP_MICRO_LOAD_COL_U8 || is_str_imm) &&
 		    inst.imm_u32 >= req->num_in_cols)
 		{
 			write_err(err_buf, err_buf_len, "LOAD_COL column index exceeds num_in_cols");
 			return false;
 		}
 		if ((inst.op == YAAP_MICRO_STORE_COL_I64 || inst.op == YAAP_MICRO_STORE_COL_I32 ||
-		     inst.op == YAAP_MICRO_STORE_COL_F64 || inst.op == YAAP_MICRO_STORE_COL_U8) &&
+		     inst.op == YAAP_MICRO_STORE_COL_I16 || inst.op == YAAP_MICRO_STORE_COL_F64 ||
+		     inst.op == YAAP_MICRO_STORE_COL_U8) &&
 		    inst.imm_u32 >= req->num_out_cols)
 		{
 			write_err(err_buf, err_buf_len, "STORE_COL column index exceeds num_out_cols");

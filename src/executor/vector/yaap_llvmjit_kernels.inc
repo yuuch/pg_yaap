@@ -28,6 +28,26 @@ get_or_declare_i32_ovf_intrinsic(LLVMModuleRef mod,
 	return fn;
 }
 
+static LLVMValueRef
+get_or_declare_i16_ovf_intrinsic(LLVMModuleRef mod,
+								 LLVMContextRef lc,
+								 const char *name,
+								 LLVMTypeRef *out_fn_ty)
+{
+	LLVMTypeRef i16 = LLVMInt16TypeInContext(lc);
+	LLVMTypeRef i1 = LLVMInt1TypeInContext(lc);
+	LLVMTypeRef ret_elems[2] = {i16, i1};
+	LLVMTypeRef ret_ty = LLVMStructTypeInContext(lc, ret_elems, 2, 0);
+	LLVMTypeRef param_tys[2] = {i16, i16};
+	LLVMTypeRef fn_ty = LLVMFunctionType(ret_ty, param_tys, 2, 0);
+	if (out_fn_ty != nullptr)
+		*out_fn_ty = fn_ty;
+	LLVMValueRef fn = LLVMGetNamedFunction(mod, name);
+	if (fn == nullptr)
+		fn = LLVMAddFunction(mod, name, fn_ty);
+	return fn;
+}
+
 static LLVMIntPredicate
 micro_cmp_to_llvm_int_pred(uint8_t cmp_kind, bool is_unsigned)
 {
@@ -315,17 +335,29 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 			out_validity[c] = load_ptr_at(v_out_cols, base + kColSliceOffValidity, ptr_i64, "out_col_val");
 	}
 
-	/* Pre-hoist runtime parameters */
+	/* Pre-hoist runtime parameters & detect structured forward jumps */
 	std::vector<LLVMValueRef> hoisted_param_val(req->num_insts, nullptr);
 	std::vector<LLVMValueRef> hoisted_param_valid(req->num_insts, nullptr);
+	std::vector<uint8_t> is_jump_target(req->num_insts + 1u, 0);
 	bool has_filter_inst = false;
+	bool has_jumps = false;
 	for (uint32_t pc = 0; pc < req->num_insts; ++pc)
 	{
 		const YaapMicroInstABI &inst = req->insts[pc];
 		if (inst.op == YAAP_MICRO_FILTER_KEEP_IF)
 			has_filter_inst = true;
+		if (inst.op == YAAP_MICRO_JUMP ||
+			inst.op == YAAP_MICRO_JUMP_IF_NOT_TRUE ||
+			inst.op == YAAP_MICRO_JUMP_IF_VALID ||
+			inst.op == YAAP_MICRO_JUMP_IF_BOOL_DONE)
+		{
+			has_jumps = true;
+			if (inst.imm_u32 <= req->num_insts)
+				is_jump_target[inst.imm_u32] = 1;
+		}
 		if (inst.op == YAAP_MICRO_LOAD_PARAM_I64 ||
 			inst.op == YAAP_MICRO_LOAD_PARAM_I32 ||
+			inst.op == YAAP_MICRO_LOAD_PARAM_I16 ||
 			inst.op == YAAP_MICRO_LOAD_PARAM_F64 ||
 			inst.op == YAAP_MICRO_LOAD_PARAM_U8)
 		{
@@ -335,6 +367,11 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 			{
 				LLVMValueRef v32 = LLVMBuildLoad2(b, i32, LLVMBuildBitCast(b, raw_p, ptr_i32, ""), "param_i32");
 				hoisted_param_val[pc] = LLVMBuildSExt(b, v32, i64, "");
+			}
+			else if (inst.op == YAAP_MICRO_LOAD_PARAM_I16)
+			{
+				LLVMValueRef v16 = LLVMBuildLoad2(b, i16, LLVMBuildBitCast(b, raw_p, ptr_i16, ""), "param_i16");
+				hoisted_param_val[pc] = LLVMBuildSExt(b, v16, i64, "");
 			}
 			else if (inst.op == YAAP_MICRO_LOAD_PARAM_U8)
 			{
@@ -357,6 +394,22 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 				hoisted_param_valid[pc] =
 					LLVMBuildICmp(b, LLVMIntEQ, p_null, LLVMConstInt(i8, 0, 0), "param_valid");
 			}
+		}
+	}
+
+	/* When control-flow jumps exist (CASE WHEN / COALESCE / short-circuit AND-OR),
+	 * back virtual registers with entry-block allocas so LLVM's SROA (mem2reg)
+	 * promotes multi-predecessor updates into pure SSA phi/csel registers. */
+	std::vector<LLVMValueRef> reg_val_alloca;
+	std::vector<LLVMValueRef> reg_valid_alloca;
+	if (has_jumps)
+	{
+		reg_val_alloca.resize(req->num_regs, nullptr);
+		reg_valid_alloca.resize(req->num_regs, nullptr);
+		for (uint16_t r = 0; r < req->num_regs; ++r)
+		{
+			reg_val_alloca[r] = LLVMBuildAlloca(b, i64, "rv");
+			reg_valid_alloca[r] = LLVMBuildAlloca(b, i1, "rk");
 		}
 	}
 
@@ -399,6 +452,42 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 
 	std::vector<LLVMValueRef> reg_val(req->num_regs, LLVMConstInt(i64, 0, 0));
 	std::vector<LLVMValueRef> reg_valid(req->num_regs, LLVMConstInt(i1, 1, 0));
+	if (has_jumps)
+	{
+		for (uint16_t r = 0; r < req->num_regs; ++r)
+		{
+			LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), reg_val_alloca[r]);
+			LLVMBuildStore(b, LLVMConstInt(i1, 1, 0), reg_valid_alloca[r]);
+		}
+	}
+	auto get_val = [&](uint16_t r) -> LLVMValueRef {
+		return has_jumps ? LLVMBuildLoad2(b, i64, reg_val_alloca[r], "") : reg_val[r];
+	};
+	auto get_valid = [&](uint16_t r) -> LLVMValueRef {
+		return has_jumps ? LLVMBuildLoad2(b, i1, reg_valid_alloca[r], "") : reg_valid[r];
+	};
+	auto set_reg = [&](uint16_t r, LLVMValueRef v, LLVMValueRef k) {
+		if (has_jumps)
+		{
+			LLVMBuildStore(b, v, reg_val_alloca[r]);
+			LLVMBuildStore(b, k, reg_valid_alloca[r]);
+		}
+		else
+		{
+			reg_val[r] = v;
+			reg_valid[r] = k;
+		}
+	};
+
+	std::vector<LLVMBasicBlockRef> jump_target_bb(req->num_insts + 1u, nullptr);
+	if (has_jumps)
+	{
+		for (uint32_t t = 0; t <= req->num_insts; ++t)
+		{
+			if (is_jump_target[t])
+				jump_target_bb[t] = l_bb_append_v(fn, "j.%u", t);
+		}
+	}
 
 	struct DeferredStore {
 		uint8_t op;
@@ -419,42 +508,328 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 		LLVMPositionBuilderAtEnd(b, bb_ok);
 	};
 
+	/* 100% PIC inline German-String (16B YaapStringView) constant predicate emitter */
+	auto emit_str_const12_pred = [&](const YaapMicroInstABI &inst, uint32_t pc) {
+		const uint32_t c = inst.imm_u32;
+		const uint32_t clen = static_cast<uint32_t>(inst.flags & 0x7Fu);
+		const bool is_ne = (inst.op != YAAP_MICRO_STR_PREFIX_CONST12) && ((inst.flags & 0x80u) != 0);
+		const uint32_t pat_pref32 =
+			static_cast<uint32_t>(inst.src0_reg) | (static_cast<uint32_t>(inst.src1_reg) << 16);
+		const uint64_t pat_tail64 = static_cast<uint64_t>(inst.imm_i64);
+
+		/* 1. Resolve effective row index & validity for column c */
+		LLVMValueRef eff_idx32 = v_row;
+		LLVMValueRef col_valid = LLVMConstInt(i1, 1, 0);
+		if (!dense_nonnull)
+		{
+			LLVMValueRef fl = in_flags[c];
+			LLVMValueRef is_const = LLVMBuildICmp(
+				b, LLVMIntNE,
+				LLVMBuildAnd(b, fl, LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_CONSTANT, 0), ""),
+				LLVMConstInt(i16, 0, 0), "");
+			LLVMValueRef is_dict = LLVMBuildICmp(
+				b, LLVMIntNE,
+				LLVMBuildAnd(b, fl, LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_DICTIONARY, 0), ""),
+				LLVMConstInt(i16, 0, 0), "");
+
+			LLVMBasicBlockRef cur0 = LLVMGetInsertBlock(b);
+			LLVMBasicBlockRef bb_d = l_bb_append_v(fn, "str.%u.d", pc);
+			LLVMBasicBlockRef bb_id = l_bb_append_v(fn, "str.%u.id", pc);
+			LLVMBuildCondBr(b, is_dict, bb_d, bb_id);
+
+			LLVMPositionBuilderAtEnd(b, bb_d);
+			LLVMValueRef dp = LLVMBuildGEP2(b, i16, in_dict[c], &v_row, 1, "");
+			LLVMValueRef d_i = LLVMBuildZExt(b, LLVMBuildLoad2(b, i16, dp, ""), i32, "");
+			LLVMBuildBr(b, bb_id);
+
+			LLVMPositionBuilderAtEnd(b, bb_id);
+			LLVMValueRef p_idx = LLVMBuildPhi(b, i32, "");
+			LLVMValueRef ivs[2] = {v_row, d_i};
+			LLVMBasicBlockRef ibs[2] = {cur0, bb_d};
+			LLVMAddIncoming(p_idx, ivs, ibs, 2);
+			eff_idx32 = LLVMBuildSelect(b, is_const, LLVMConstInt(i32, 0, 0), p_idx, "");
+
+			LLVMValueRef all_v = LLVMBuildICmp(
+				b, LLVMIntNE,
+				LLVMBuildAnd(b, fl, LLVMConstInt(i16, YAAP_COL_SLICE_FLAG_ALL_VALID, 0), ""),
+				LLVMConstInt(i16, 0, 0), "");
+			LLVMValueRef vm_null = LLVMBuildICmp(b, LLVMIntEQ, in_validity[c], LLVMConstPointerNull(ptr_i64), "");
+			LLVMBasicBlockRef bb_vm = l_bb_append_v(fn, "str.%u.vm", pc);
+			LLVMBasicBlockRef bb_vd = l_bb_append_v(fn, "str.%u.vd", pc);
+			LLVMBuildCondBr(b, LLVMBuildOr(b, is_const, vm_null, ""), bb_vd, bb_vm);
+
+			LLVMPositionBuilderAtEnd(b, bb_vm);
+			LLVMValueRef wi = LLVMBuildLShr(b, eff_idx32, LLVMConstInt(i32, 6, 0), "");
+			LLVMValueRef bi = LLVMBuildZExt(b, LLVMBuildAnd(b, eff_idx32, LLVMConstInt(i32, 63, 0), ""), i64, "");
+			LLVMValueRef wd = LLVMBuildLoad2(b, i64, LLVMBuildGEP2(b, i64, in_validity[c], &wi, 1, ""), "");
+			LLVMValueRef bok = LLVMBuildICmp(
+				b, LLVMIntNE,
+				LLVMBuildAnd(b, LLVMBuildLShr(b, wd, bi, ""), LLVMConstInt(i64, 1, 0), ""),
+				LLVMConstInt(i64, 0, 0), "");
+			LLVMBuildBr(b, bb_vd);
+
+			LLVMPositionBuilderAtEnd(b, bb_vd);
+			LLVMValueRef vphi = LLVMBuildPhi(b, i1, "");
+			LLVMValueRef vvs[2] = {all_v, bok};
+			LLVMBasicBlockRef vbs[2] = {bb_id, bb_vm};
+			LLVMAddIncoming(vphi, vvs, vbs, 2);
+			col_valid = vphi;
+		}
+
+		LLVMBasicBlockRef bb_eval = l_bb_append_v(fn, "str.%u.ev", pc);
+		LLVMBasicBlockRef bb_done = l_bb_append_v(fn, "str.%u.dn", pc);
+		LLVMBasicBlockRef bb_pre_eval = LLVMGetInsertBlock(b);
+		if (dense_nonnull)
+			LLVMBuildBr(b, bb_eval);
+		else
+			LLVMBuildCondBr(b, col_valid, bb_eval, bb_done);
+
+		LLVMPositionBuilderAtEnd(b, bb_eval);
+		LLVMValueRef idx64 = LLVMBuildZExt(b, eff_idx32, i64, "");
+		LLVMValueRef byte_off = LLVMBuildShl(b, idx64, LLVMConstInt(i64, 4, 0), "");
+		LLVMValueRef sv_ptr = LLVMBuildGEP2(b, i8, in_data[c], &byte_off, 1, "");
+		LLVMValueRef w0 = LLVMBuildLoad2(b, i64, LLVMBuildBitCast(b, sv_ptr, ptr_i64, ""), "sv_w0");
+
+		auto check_tail_exact = [&](LLVMValueRef base_char_ptr) -> LLVMValueRef {
+			/* Compare bytes [4 .. clen) with exact-width unaligned loads (zero OOB reads!) */
+			uint8_t tbytes[8]{};
+			std::memcpy(tbytes, &pat_tail64, 8);
+			uint32_t off = 0;
+			uint32_t rem = (clen > 4u) ? (clen - 4u) : 0u;
+			LLVMValueRef ok = LLVMConstInt(i1, 1, 0);
+			if (rem >= 4u)
+			{
+				uint32_t want32 = 0;
+				std::memcpy(&want32, tbytes + off, 4);
+				LLVMValueRef idx_c = LLVMConstInt(i64, 4u + off, 0);
+				LLVMValueRef p = LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, base_char_ptr, &idx_c, 1, ""), ptr_i32, "");
+				LLVMValueRef ld = LLVMBuildLoad2(b, i32, p, "");
+				LLVMSetAlignment(ld, 1);
+				ok = LLVMBuildAnd(b, ok, LLVMBuildICmp(b, LLVMIntEQ, ld, LLVMConstInt(i32, want32, 0), ""), "");
+				off += 4u;
+				rem -= 4u;
+			}
+			if (rem >= 2u)
+			{
+				uint16_t want16 = 0;
+				std::memcpy(&want16, tbytes + off, 2);
+				LLVMValueRef idx_c = LLVMConstInt(i64, 4u + off, 0);
+				LLVMValueRef p = LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, base_char_ptr, &idx_c, 1, ""), ptr_i16, "");
+				LLVMValueRef ld = LLVMBuildLoad2(b, i16, p, "");
+				LLVMSetAlignment(ld, 1);
+				ok = LLVMBuildAnd(b, ok, LLVMBuildICmp(b, LLVMIntEQ, ld, LLVMConstInt(i16, want16, 0), ""), "");
+				off += 2u;
+				rem -= 2u;
+			}
+			if (rem >= 1u)
+			{
+				LLVMValueRef idx_c = LLVMConstInt(i64, 4u + off, 0);
+				LLVMValueRef p = LLVMBuildGEP2(b, i8, base_char_ptr, &idx_c, 1, "");
+				LLVMValueRef ld = LLVMBuildLoad2(b, i8, p, "");
+				ok = LLVMBuildAnd(b, ok, LLVMBuildICmp(b, LLVMIntEQ, ld, LLVMConstInt(i8, tbytes[off], 0), ""), "");
+			}
+			return ok;
+		};
+
+		auto resolve_char_data_ptr = [&](LLVMValueRef sr_len32) -> LLVMValueRef {
+			LLVMValueRef off4 = LLVMConstInt(i64, 4, 0);
+			LLVMValueRef inl_p = LLVMBuildGEP2(b, i8, sv_ptr, &off4, 1, "");
+			LLVMValueRef off8 = LLVMConstInt(i64, 8, 0);
+			LLVMValueRef ext_p = LLVMBuildLoad2(
+				b, ptr_i8, LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, sv_ptr, &off8, 1, ""), ptr_ptr_i8, ""), "");
+			LLVMValueRef is_inl = LLVMBuildICmp(b, LLVMIntULE, sr_len32, LLVMConstInt(i32, 12, 0), "");
+			return LLVMBuildSelect(b, is_inl, inl_p, ext_p, "sv_data");
+		};
+
+		LLVMValueRef match_i1 = nullptr;
+		if (inst.op == YAAP_MICRO_STR_EQ_CONST12)
+		{
+			const uint64_t target_w0 =
+				static_cast<uint64_t>(clen) | (static_cast<uint64_t>(pat_pref32) << 32);
+			LLVMValueRef eq0 = LLVMBuildICmp(b, LLVMIntEQ, w0, LLVMConstInt(i64, target_w0, 0), "");
+			if (clen <= 4u)
+			{
+				match_i1 = eq0;
+			}
+			else
+			{
+				LLVMValueRef off8 = LLVMConstInt(i64, 8, 0);
+				LLVMValueRef w1 = LLVMBuildLoad2(
+					b, i64, LLVMBuildBitCast(b, LLVMBuildGEP2(b, i8, sv_ptr, &off8, 1, ""), ptr_i64, ""), "sv_w1");
+				LLVMValueRef eq1 = LLVMBuildICmp(b, LLVMIntEQ, w1, LLVMConstInt(i64, pat_tail64, 0), "");
+				match_i1 = LLVMBuildAnd(b, eq0, eq1, "");
+			}
+		}
+		else if (inst.op == YAAP_MICRO_STR_PREFIX_CONST12)
+		{
+			if (clen == 0u)
+			{
+				match_i1 = LLVMConstInt(i1, 1, 0);
+			}
+			else
+			{
+				LLVMValueRef sr_len = LLVMBuildTrunc(b, w0, i32, "");
+				LLVMValueRef sr_pref = LLVMBuildTrunc(b, LLVMBuildLShr(b, w0, LLVMConstInt(i64, 32, 0), ""), i32, "");
+				const uint32_t pmask = (clen >= 4u) ? 0xFFFFFFFFu : ((1u << (clen * 8u)) - 1u);
+				LLVMValueRef head_ok = LLVMBuildAnd(
+					b,
+					LLVMBuildICmp(b, LLVMIntUGE, sr_len, LLVMConstInt(i32, clen, 0), ""),
+					LLVMBuildICmp(b, LLVMIntEQ,
+								  LLVMBuildAnd(b, sr_pref, LLVMConstInt(i32, pmask, 0), ""),
+								  LLVMConstInt(i32, pat_pref32 & pmask, 0), ""),
+					"");
+				if (clen <= 4u)
+				{
+					match_i1 = head_ok;
+				}
+				else
+				{
+					LLVMBasicBlockRef bb_h_from = LLVMGetInsertBlock(b);
+					LLVMBasicBlockRef bb_tail = l_bb_append_v(fn, "str.%u.ptl", pc);
+					LLVMBasicBlockRef bb_pmrg = l_bb_append_v(fn, "str.%u.pm", pc);
+					LLVMBuildCondBr(b, head_ok, bb_tail, bb_pmrg);
+
+					LLVMPositionBuilderAtEnd(b, bb_tail);
+					LLVMValueRef dptr = resolve_char_data_ptr(sr_len);
+					LLVMValueRef tok = check_tail_exact(dptr);
+					LLVMBuildBr(b, bb_pmrg);
+
+					LLVMPositionBuilderAtEnd(b, bb_pmrg);
+					LLVMValueRef mp = LLVMBuildPhi(b, i1, "");
+					LLVMValueRef mvs[2] = {LLVMConstInt(i1, 0, 0), tok};
+					LLVMBasicBlockRef mbs[2] = {bb_h_from, bb_tail};
+					LLVMAddIncoming(mp, mvs, mbs, 2);
+					match_i1 = mp;
+				}
+			}
+		}
+		else /* YAAP_MICRO_STR_EQ_TRIM_CONST12 */
+		{
+			LLVMValueRef sr_len = LLVMBuildTrunc(b, w0, i32, "");
+			LLVMValueRef sr_pref = LLVMBuildTrunc(b, LLVMBuildLShr(b, w0, LLVMConstInt(i64, 32, 0), ""), i32, "");
+			const uint32_t pmask = (clen >= 4u) ? 0xFFFFFFFFu : (clen == 0u ? 0u : ((1u << (clen * 8u)) - 1u));
+			LLVMValueRef head_ok = LLVMBuildICmp(b, LLVMIntUGE, sr_len, LLVMConstInt(i32, clen, 0), "");
+			if (clen > 0u)
+			{
+				head_ok = LLVMBuildAnd(
+					b, head_ok,
+					LLVMBuildICmp(b, LLVMIntEQ,
+								  LLVMBuildAnd(b, sr_pref, LLVMConstInt(i32, pmask, 0), ""),
+								  LLVMConstInt(i32, pat_pref32 & pmask, 0), ""),
+					"");
+			}
+			LLVMBasicBlockRef bb_h_from = LLVMGetInsertBlock(b);
+			LLVMBasicBlockRef bb_chk = l_bb_append_v(fn, "str.%u.tc", pc);
+			LLVMBasicBlockRef bb_sp_cond = l_bb_append_v(fn, "str.%u.sc", pc);
+			LLVMBasicBlockRef bb_sp_body = l_bb_append_v(fn, "str.%u.sb", pc);
+			LLVMBasicBlockRef bb_tmrg = l_bb_append_v(fn, "str.%u.tm", pc);
+			LLVMBuildCondBr(b, head_ok, bb_chk, bb_tmrg);
+
+			LLVMPositionBuilderAtEnd(b, bb_chk);
+			LLVMValueRef dptr = resolve_char_data_ptr(sr_len);
+			LLVMValueRef tok = (clen > 4u) ? check_tail_exact(dptr) : LLVMConstInt(i1, 1, 0);
+			LLVMBasicBlockRef bb_chk_end = LLVMGetInsertBlock(b);
+			LLVMBuildCondBr(b, tok, bb_sp_cond, bb_tmrg);
+
+			LLVMPositionBuilderAtEnd(b, bb_sp_cond);
+			LLVMValueRef sp_i = LLVMBuildPhi(b, i32, "sp_i");
+			LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, sp_i, sr_len, ""), bb_sp_body, bb_tmrg);
+
+			LLVMPositionBuilderAtEnd(b, bb_sp_body);
+			LLVMValueRef sp_i64 = LLVMBuildZExt(b, sp_i, i64, "");
+			LLVMValueRef ch = LLVMBuildLoad2(b, i8, LLVMBuildGEP2(b, i8, dptr, &sp_i64, 1, ""), "");
+			LLVMValueRef is_sp = LLVMBuildICmp(b, LLVMIntEQ, ch, LLVMConstInt(i8, 0x20, 0), "");
+			LLVMValueRef sp_next = LLVMBuildAdd(b, sp_i, LLVMConstInt(i32, 1, 0), "");
+			LLVMBuildCondBr(b, is_sp, bb_sp_cond, bb_tmrg);
+			{
+				LLVMValueRef svs[2] = {LLVMConstInt(i32, clen, 0), sp_next};
+				LLVMBasicBlockRef sbs[2] = {bb_chk_end, bb_sp_body};
+				LLVMAddIncoming(sp_i, svs, sbs, 2);
+			}
+
+			LLVMPositionBuilderAtEnd(b, bb_tmrg);
+			LLVMValueRef mp = LLVMBuildPhi(b, i1, "");
+			LLVMValueRef mvs[4] = {
+				LLVMConstInt(i1, 0, 0),
+				LLVMConstInt(i1, 0, 0),
+				LLVMConstInt(i1, 1, 0),
+				LLVMConstInt(i1, 0, 0)
+			};
+			LLVMBasicBlockRef mbs[4] = {bb_h_from, bb_chk_end, bb_sp_cond, bb_sp_body};
+			LLVMAddIncoming(mp, mvs, mbs, 4);
+			match_i1 = mp;
+		}
+
+		if (is_ne)
+			match_i1 = LLVMBuildNot(b, match_i1, "");
+		LLVMValueRef res64 = LLVMBuildZExt(b, match_i1, i64, "");
+		LLVMBasicBlockRef bb_eval_end = LLVMGetInsertBlock(b);
+		LLVMBuildBr(b, bb_done);
+
+		LLVMPositionBuilderAtEnd(b, bb_done);
+		if (dense_nonnull)
+		{
+			set_reg(inst.dst_reg, res64, LLVMConstInt(i1, 1, 0));
+		}
+		else
+		{
+			LLVMValueRef rphi = LLVMBuildPhi(b, i64, "");
+			LLVMValueRef rvs[2] = {LLVMConstInt(i64, 0, 0), res64};
+			LLVMBasicBlockRef rbs[2] = {bb_pre_eval, bb_eval_end};
+			LLVMAddIncoming(rphi, rvs, rbs, 2);
+			set_reg(inst.dst_reg, rphi, col_valid);
+		}
+	};
+
 	for (uint32_t pc = 0; pc < req->num_insts; ++pc)
 	{
+		if (has_jumps && jump_target_bb[pc] != nullptr)
+		{
+			if (LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(b)) == nullptr)
+				LLVMBuildBr(b, jump_target_bb[pc]);
+			LLVMPositionBuilderAtEnd(b, jump_target_bb[pc]);
+		}
+
 		const YaapMicroInstABI &inst = req->insts[pc];
 		switch (static_cast<YaapMicroOpKind>(inst.op))
 		{
 			case YAAP_MICRO_CONST_I64:
 			case YAAP_MICRO_CONST_F64:
-				reg_val[inst.dst_reg] = LLVMConstInt(i64, static_cast<uint64_t>(inst.imm_i64), 1);
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 1, 0);
+				set_reg(inst.dst_reg,
+						LLVMConstInt(i64, static_cast<uint64_t>(inst.imm_i64), 1),
+						LLVMConstInt(i1, 1, 0));
 				break;
 			case YAAP_MICRO_CONST_I32:
-				reg_val[inst.dst_reg] = LLVMConstInt(
-					i64, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(inst.imm_i64))), 1);
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 1, 0);
+				set_reg(inst.dst_reg,
+						LLVMConstInt(i64, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(inst.imm_i64))), 1),
+						LLVMConstInt(i1, 1, 0));
+				break;
+			case YAAP_MICRO_CONST_I16:
+				set_reg(inst.dst_reg,
+						LLVMConstInt(i64, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(inst.imm_i64))), 1),
+						LLVMConstInt(i1, 1, 0));
 				break;
 			case YAAP_MICRO_CONST_U8:
-				reg_val[inst.dst_reg] = LLVMConstInt(i64, static_cast<uint64_t>(inst.imm_i64 & 0xFF), 0);
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 1, 0);
+				set_reg(inst.dst_reg,
+						LLVMConstInt(i64, static_cast<uint64_t>(inst.imm_i64 & 0xFF), 0),
+						LLVMConstInt(i1, 1, 0));
 				break;
 			case YAAP_MICRO_CONST_NULL:
-				reg_val[inst.dst_reg] = LLVMConstInt(i64, 0, 0);
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 0, 0);
+				set_reg(inst.dst_reg, LLVMConstInt(i64, 0, 0), LLVMConstInt(i1, 0, 0));
 				break;
 			case YAAP_MICRO_COPY_REG:
-				reg_val[inst.dst_reg] = reg_val[inst.src0_reg];
-				reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+				set_reg(inst.dst_reg, get_val(inst.src0_reg), get_valid(inst.src0_reg));
 				break;
 			case YAAP_MICRO_LOAD_PARAM_I64:
 			case YAAP_MICRO_LOAD_PARAM_I32:
+			case YAAP_MICRO_LOAD_PARAM_I16:
 			case YAAP_MICRO_LOAD_PARAM_F64:
 			case YAAP_MICRO_LOAD_PARAM_U8:
-				reg_val[inst.dst_reg] = hoisted_param_val[pc];
-				reg_valid[inst.dst_reg] = hoisted_param_valid[pc];
+				set_reg(inst.dst_reg, hoisted_param_val[pc], hoisted_param_valid[pc]);
 				break;
 			case YAAP_MICRO_LOAD_COL_I64:
 			case YAAP_MICRO_LOAD_COL_I32:
+			case YAAP_MICRO_LOAD_COL_I16:
 			case YAAP_MICRO_LOAD_COL_F64:
 			case YAAP_MICRO_LOAD_COL_U8:
 			{
@@ -462,13 +837,20 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 				const uint8_t ek =
 					(inst.op == YAAP_MICRO_LOAD_COL_I32) ? 1 :
 					(inst.op == YAAP_MICRO_LOAD_COL_F64) ? 2 :
-					(inst.op == YAAP_MICRO_LOAD_COL_U8)  ? 3 : 0;
+					(inst.op == YAAP_MICRO_LOAD_COL_U8)  ? 3 :
+					(inst.op == YAAP_MICRO_LOAD_COL_I16) ? 4 : 0;
+				LLVMValueRef lv = nullptr, lk = nullptr;
 				emit_slice_load_i64(b, lc, fn, pc, dense_nonnull,
 									in_data[c], in_validity[c], in_dict[c], in_flags[c],
-									v_row, ek,
-									&reg_val[inst.dst_reg], &reg_valid[inst.dst_reg]);
+									v_row, ek, &lv, &lk);
+				set_reg(inst.dst_reg, lv, lk);
 				break;
 			}
+			case YAAP_MICRO_STR_PREFIX_CONST12:
+			case YAAP_MICRO_STR_EQ_CONST12:
+			case YAAP_MICRO_STR_EQ_TRIM_CONST12:
+				emit_str_const12_pred(inst, pc);
+				break;
 			case YAAP_MICRO_ADD_CHECKED_I64:
 			case YAAP_MICRO_SUB_CHECKED_I64:
 			case YAAP_MICRO_MUL_CHECKED_I64:
@@ -479,13 +861,12 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 															  "llvm.smul.with.overflow.i64";
 				LLVMTypeRef intr_ty = nullptr;
 				LLVMValueRef intr_fn = get_or_declare_i64_ovf_intrinsic(mod, lc, intr_name, &intr_ty);
-				LLVMValueRef args[2] = {reg_val[inst.src0_reg], reg_val[inst.src1_reg]};
+				LLVMValueRef args[2] = {get_val(inst.src0_reg), get_val(inst.src1_reg)};
 				LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "ovf64");
 				LLVMValueRef val = LLVMBuildExtractValue(b, res, 0, "");
 				LLVMValueRef ovf = LLVMBuildExtractValue(b, res, 1, "");
-				LLVMValueRef both_valid = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
-				reg_val[inst.dst_reg] = val;
-				reg_valid[inst.dst_reg] = both_valid;
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
+				set_reg(inst.dst_reg, val, both_valid);
 				emit_trap_if(LLVMBuildAnd(b, both_valid, ovf, ""), YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
 				break;
 			}
@@ -499,26 +880,84 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 															  "llvm.smul.with.overflow.i32";
 				LLVMTypeRef intr_ty = nullptr;
 				LLVMValueRef intr_fn = get_or_declare_i32_ovf_intrinsic(mod, lc, intr_name, &intr_ty);
-				LLVMValueRef a32 = LLVMBuildTrunc(b, reg_val[inst.src0_reg], i32, "");
-				LLVMValueRef b32 = LLVMBuildTrunc(b, reg_val[inst.src1_reg], i32, "");
+				LLVMValueRef a32 = LLVMBuildTrunc(b, get_val(inst.src0_reg), i32, "");
+				LLVMValueRef b32 = LLVMBuildTrunc(b, get_val(inst.src1_reg), i32, "");
 				LLVMValueRef args[2] = {a32, b32};
 				LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "ovf32");
 				LLVMValueRef val32 = LLVMBuildExtractValue(b, res, 0, "");
 				LLVMValueRef ovf = LLVMBuildExtractValue(b, res, 1, "");
-				LLVMValueRef both_valid = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
-				reg_val[inst.dst_reg] = LLVMBuildSExt(b, val32, i64, "");
-				reg_valid[inst.dst_reg] = both_valid;
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
+				set_reg(inst.dst_reg, LLVMBuildSExt(b, val32, i64, ""), both_valid);
 				emit_trap_if(LLVMBuildAnd(b, both_valid, ovf, ""), YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
+				break;
+			}
+			case YAAP_MICRO_ADD_CHECKED_I16:
+			case YAAP_MICRO_SUB_CHECKED_I16:
+			case YAAP_MICRO_MUL_CHECKED_I16:
+			{
+				const char *intr_name =
+					(inst.op == YAAP_MICRO_ADD_CHECKED_I16) ? "llvm.sadd.with.overflow.i16" :
+					(inst.op == YAAP_MICRO_SUB_CHECKED_I16) ? "llvm.ssub.with.overflow.i16" :
+															  "llvm.smul.with.overflow.i16";
+				LLVMTypeRef intr_ty = nullptr;
+				LLVMValueRef intr_fn = get_or_declare_i16_ovf_intrinsic(mod, lc, intr_name, &intr_ty);
+				LLVMValueRef a16 = LLVMBuildTrunc(b, get_val(inst.src0_reg), i16, "");
+				LLVMValueRef b16 = LLVMBuildTrunc(b, get_val(inst.src1_reg), i16, "");
+				LLVMValueRef args[2] = {a16, b16};
+				LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "ovf16");
+				LLVMValueRef val16 = LLVMBuildExtractValue(b, res, 0, "");
+				LLVMValueRef ovf = LLVMBuildExtractValue(b, res, 1, "");
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
+				set_reg(inst.dst_reg, LLVMBuildSExt(b, val16, i64, ""), both_valid);
+				emit_trap_if(LLVMBuildAnd(b, both_valid, ovf, ""), YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
+				break;
+			}
+			case YAAP_MICRO_NEG_CHECKED_I64:
+			case YAAP_MICRO_NEG_CHECKED_I32:
+			{
+				const bool is32 = (inst.op == YAAP_MICRO_NEG_CHECKED_I32);
+				LLVMValueRef v0 = get_val(inst.src0_reg);
+				LLVMValueRef k0 = get_valid(inst.src0_reg);
+				if (is32)
+				{
+					LLVMTypeRef intr_ty = nullptr;
+					LLVMValueRef intr_fn = get_or_declare_i32_ovf_intrinsic(mod, lc, "llvm.ssub.with.overflow.i32", &intr_ty);
+					LLVMValueRef args[2] = {LLVMConstInt(i32, 0, 0), LLVMBuildTrunc(b, v0, i32, "")};
+					LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "neg32");
+					set_reg(inst.dst_reg, LLVMBuildSExt(b, LLVMBuildExtractValue(b, res, 0, ""), i64, ""), k0);
+					emit_trap_if(LLVMBuildAnd(b, k0, LLVMBuildExtractValue(b, res, 1, ""), ""),
+								 YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
+				}
+				else
+				{
+					LLVMTypeRef intr_ty = nullptr;
+					LLVMValueRef intr_fn = get_or_declare_i64_ovf_intrinsic(mod, lc, "llvm.ssub.with.overflow.i64", &intr_ty);
+					LLVMValueRef args[2] = {LLVMConstInt(i64, 0, 0), v0};
+					LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "neg64");
+					set_reg(inst.dst_reg, LLVMBuildExtractValue(b, res, 0, ""), k0);
+					emit_trap_if(LLVMBuildAnd(b, k0, LLVMBuildExtractValue(b, res, 1, ""), ""),
+								 YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
+				}
+				break;
+			}
+			case YAAP_MICRO_NEG_F64:
+			{
+				LLVMValueRef fv = LLVMBuildBitCast(b, get_val(inst.src0_reg), f64, "");
+				set_reg(inst.dst_reg, LLVMBuildBitCast(b, LLVMBuildFNeg(b, fv, ""), i64, ""), get_valid(inst.src0_reg));
 				break;
 			}
 			case YAAP_MICRO_DIV_CHECKED_I64:
 			case YAAP_MICRO_DIV_CHECKED_I32:
+			case YAAP_MICRO_DIV_CHECKED_I16:
 			{
+				const bool is16 = (inst.op == YAAP_MICRO_DIV_CHECKED_I16);
 				const bool is32 = (inst.op == YAAP_MICRO_DIV_CHECKED_I32);
-				LLVMTypeRef it = is32 ? i32 : i64;
-				LLVMValueRef lhs = is32 ? LLVMBuildTrunc(b, reg_val[inst.src0_reg], i32, "") : reg_val[inst.src0_reg];
-				LLVMValueRef rhs = is32 ? LLVMBuildTrunc(b, reg_val[inst.src1_reg], i32, "") : reg_val[inst.src1_reg];
-				LLVMValueRef both_valid = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
+				LLVMTypeRef it = is16 ? i16 : (is32 ? i32 : i64);
+				LLVMValueRef raw_l = get_val(inst.src0_reg);
+				LLVMValueRef raw_r = get_val(inst.src1_reg);
+				LLVMValueRef lhs = (is16 || is32) ? LLVMBuildTrunc(b, raw_l, it, "") : raw_l;
+				LLVMValueRef rhs = (is16 || is32) ? LLVMBuildTrunc(b, raw_r, it, "") : raw_r;
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
 
 				LLVMBasicBlockRef cur_bb = LLVMGetInsertBlock(b);
 				LLVMBasicBlockRef bb_chk0 = l_bb_append_v(fn, "div.%u.chk0", pc);
@@ -539,9 +978,11 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 				LLVMBuildBr(b, bb_err_trap);
 
 				LLVMPositionBuilderAtEnd(b, bb_chkmin);
-				LLVMValueRef min_c = is32
-					? LLVMConstInt(i32, static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN)), 1)
-					: LLVMConstInt(i64, static_cast<uint64_t>(INT64_MIN), 1);
+				LLVMValueRef min_c = is16
+					? LLVMConstInt(i16, static_cast<uint64_t>(static_cast<uint16_t>(INT16_MIN)), 1)
+					: (is32
+						? LLVMConstInt(i32, static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN)), 1)
+						: LLVMConstInt(i64, static_cast<uint64_t>(INT64_MIN), 1));
 				LLVMValueRef neg1 = LLVMConstInt(it, static_cast<uint64_t>(-1), 1);
 				LLVMBuildCondBr(b,
 					LLVMBuildAnd(b, LLVMBuildICmp(b, LLVMIntEQ, lhs, min_c, ""),
@@ -556,7 +997,7 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 
 				LLVMPositionBuilderAtEnd(b, bb_exec);
 				LLVMValueRef q = LLVMBuildSDiv(b, lhs, rhs, "quot");
-				LLVMValueRef q64 = is32 ? LLVMBuildSExt(b, q, i64, "") : q;
+				LLVMValueRef q64 = (is16 || is32) ? LLVMBuildSExt(b, q, i64, "") : q;
 				LLVMBuildBr(b, bb_done);
 
 				LLVMPositionBuilderAtEnd(b, bb_done);
@@ -564,8 +1005,7 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 				LLVMValueRef q_vals[2] = {LLVMConstInt(i64, 0, 0), q64};
 				LLVMBasicBlockRef q_bbs[2] = {cur_bb, bb_exec};
 				LLVMAddIncoming(q_phi, q_vals, q_bbs, 2);
-				reg_val[inst.dst_reg] = q_phi;
-				reg_valid[inst.dst_reg] = both_valid;
+				set_reg(inst.dst_reg, q_phi, both_valid);
 				break;
 			}
 			case YAAP_MICRO_ADD_F64:
@@ -573,9 +1013,9 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 			case YAAP_MICRO_MUL_F64:
 			case YAAP_MICRO_DIV_F64:
 			{
-				LLVMValueRef a = LLVMBuildBitCast(b, reg_val[inst.src0_reg], f64, "");
-				LLVMValueRef c = LLVMBuildBitCast(b, reg_val[inst.src1_reg], f64, "");
-				LLVMValueRef both_valid = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
+				LLVMValueRef a = LLVMBuildBitCast(b, get_val(inst.src0_reg), f64, "");
+				LLVMValueRef c = LLVMBuildBitCast(b, get_val(inst.src1_reg), f64, "");
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
 				LLVMValueRef r = nullptr;
 				if (inst.op == YAAP_MICRO_ADD_F64)      r = LLVMBuildFAdd(b, a, c, "fadd");
 				else if (inst.op == YAAP_MICRO_SUB_F64) r = LLVMBuildFSub(b, a, c, "fsub");
@@ -587,15 +1027,14 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 					emit_trap_if(LLVMBuildAnd(b, both_valid, is_z, ""), YAAP_JIT_STATUS_DIVISION_BY_ZERO, pc);
 					r = LLVMBuildFDiv(b, a, c, "fdiv");
 				}
-				reg_val[inst.dst_reg] = LLVMBuildBitCast(b, r, i64, "");
-				reg_valid[inst.dst_reg] = both_valid;
+				set_reg(inst.dst_reg, LLVMBuildBitCast(b, r, i64, ""), both_valid);
 				break;
 			}
 			case YAAP_MICRO_DEC_MUL_RESCALE_I64:
 			{
 				/* i128 product with optional divisor rescale (imm_i64 >= 1) and i64 range check */
-				LLVMValueRef a128 = LLVMBuildSExt(b, reg_val[inst.src0_reg], i128, "");
-				LLVMValueRef b128 = LLVMBuildSExt(b, reg_val[inst.src1_reg], i128, "");
+				LLVMValueRef a128 = LLVMBuildSExt(b, get_val(inst.src0_reg), i128, "");
+				LLVMValueRef b128 = LLVMBuildSExt(b, get_val(inst.src1_reg), i128, "");
 				LLVMValueRef prod = LLVMBuildMul(b, a128, b128, "dec_prod");
 				if (inst.imm_i64 > 1)
 				{
@@ -605,9 +1044,8 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 				LLVMValueRef trunc64 = LLVMBuildTrunc(b, prod, i64, "dec64");
 				LLVMValueRef back128 = LLVMBuildSExt(b, trunc64, i128, "");
 				LLVMValueRef ovf = LLVMBuildICmp(b, LLVMIntNE, prod, back128, "dec_ovf");
-				LLVMValueRef both_valid = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
-				reg_val[inst.dst_reg] = trunc64;
-				reg_valid[inst.dst_reg] = both_valid;
+				LLVMValueRef both_valid = LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), "");
+				set_reg(inst.dst_reg, trunc64, both_valid);
 				emit_trap_if(LLVMBuildAnd(b, both_valid, ovf, ""), YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
 				break;
 			}
@@ -615,135 +1053,215 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 			case YAAP_MICRO_CMP_LE_I64:
 			{
 				LLVMIntPredicate pred = (inst.op == YAAP_MICRO_CMP_GE_I64) ? LLVMIntSGE : LLVMIntSLE;
-				LLVMValueRef cmp = LLVMBuildICmp(b, pred, reg_val[inst.src0_reg], reg_val[inst.src1_reg], "cmp");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, cmp, i64, "");
-				reg_valid[inst.dst_reg] = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
+				LLVMValueRef cmp = LLVMBuildICmp(b, pred, get_val(inst.src0_reg), get_val(inst.src1_reg), "cmp");
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, cmp, i64, ""),
+						LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), ""));
 				break;
 			}
 			case YAAP_MICRO_CMP_I64:
 			case YAAP_MICRO_CMP_I32:
+			case YAAP_MICRO_CMP_I16:
 			case YAAP_MICRO_CMP_U8:
 			{
 				const bool is_u = (inst.op == YAAP_MICRO_CMP_U8);
 				LLVMIntPredicate pred = micro_cmp_to_llvm_int_pred(inst.flags, is_u);
-				LLVMValueRef cmp = LLVMBuildICmp(b, pred, reg_val[inst.src0_reg], reg_val[inst.src1_reg], "cmp");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, cmp, i64, "");
-				reg_valid[inst.dst_reg] = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
+				LLVMValueRef cmp = LLVMBuildICmp(b, pred, get_val(inst.src0_reg), get_val(inst.src1_reg), "cmp");
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, cmp, i64, ""),
+						LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), ""));
 				break;
 			}
 			case YAAP_MICRO_CMP_F64:
 			{
-				LLVMValueRef a = LLVMBuildBitCast(b, reg_val[inst.src0_reg], f64, "");
-				LLVMValueRef c = LLVMBuildBitCast(b, reg_val[inst.src1_reg], f64, "");
+				LLVMValueRef a = LLVMBuildBitCast(b, get_val(inst.src0_reg), f64, "");
+				LLVMValueRef c = LLVMBuildBitCast(b, get_val(inst.src1_reg), f64, "");
 				LLVMValueRef cmp = LLVMBuildFCmp(b, micro_cmp_to_llvm_real_pred(inst.flags), a, c, "fcmp");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, cmp, i64, "");
-				reg_valid[inst.dst_reg] = LLVMBuildAnd(b, reg_valid[inst.src0_reg], reg_valid[inst.src1_reg], "");
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, cmp, i64, ""),
+						LLVMBuildAnd(b, get_valid(inst.src0_reg), get_valid(inst.src1_reg), ""));
 				break;
 			}
 			case YAAP_MICRO_BOOL_AND:
 			{
 				/* SQL 3-valued AND: FALSE AND NULL => FALSE; TRUE AND TRUE => TRUE; else NULL */
-				LLVMValueRef v0 = LLVMBuildICmp(b, LLVMIntNE, reg_val[inst.src0_reg], LLVMConstInt(i64, 0, 0), "");
-				LLVMValueRef v1 = LLVMBuildICmp(b, LLVMIntNE, reg_val[inst.src1_reg], LLVMConstInt(i64, 0, 0), "");
-				LLVMValueRef k0 = reg_valid[inst.src0_reg];
-				LLVMValueRef k1 = reg_valid[inst.src1_reg];
+				LLVMValueRef v0 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef v1 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src1_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef k0 = get_valid(inst.src0_reg);
+				LLVMValueRef k1 = get_valid(inst.src1_reg);
 				LLVMValueRef f0 = LLVMBuildAnd(b, k0, LLVMBuildNot(b, v0, ""), "");
 				LLVMValueRef f1 = LLVMBuildAnd(b, k1, LLVMBuildNot(b, v1, ""), "");
 				LLVMValueRef any_false = LLVMBuildOr(b, f0, f1, "");
 				LLVMValueRef both_true = LLVMBuildAnd(b, LLVMBuildAnd(b, k0, v0, ""), LLVMBuildAnd(b, k1, v1, ""), "");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, both_true, i64, "");
-				reg_valid[inst.dst_reg] = LLVMBuildOr(b, any_false, both_true, "");
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, both_true, i64, ""),
+						LLVMBuildOr(b, any_false, both_true, ""));
 				break;
 			}
 			case YAAP_MICRO_BOOL_OR:
 			{
 				/* SQL 3-valued OR: TRUE OR NULL => TRUE; FALSE OR FALSE => FALSE; else NULL */
-				LLVMValueRef v0 = LLVMBuildICmp(b, LLVMIntNE, reg_val[inst.src0_reg], LLVMConstInt(i64, 0, 0), "");
-				LLVMValueRef v1 = LLVMBuildICmp(b, LLVMIntNE, reg_val[inst.src1_reg], LLVMConstInt(i64, 0, 0), "");
-				LLVMValueRef k0 = reg_valid[inst.src0_reg];
-				LLVMValueRef k1 = reg_valid[inst.src1_reg];
+				LLVMValueRef v0 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef v1 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src1_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef k0 = get_valid(inst.src0_reg);
+				LLVMValueRef k1 = get_valid(inst.src1_reg);
 				LLVMValueRef t0 = LLVMBuildAnd(b, k0, v0, "");
 				LLVMValueRef t1 = LLVMBuildAnd(b, k1, v1, "");
 				LLVMValueRef any_true = LLVMBuildOr(b, t0, t1, "");
 				LLVMValueRef both_false = LLVMBuildAnd(
 					b, LLVMBuildAnd(b, k0, LLVMBuildNot(b, v0, ""), ""),
 					LLVMBuildAnd(b, k1, LLVMBuildNot(b, v1, ""), ""), "");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, any_true, i64, "");
-				reg_valid[inst.dst_reg] = LLVMBuildOr(b, any_true, both_false, "");
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, any_true, i64, ""),
+						LLVMBuildOr(b, any_true, both_false, ""));
 				break;
 			}
 			case YAAP_MICRO_BOOL_NOT:
 			{
-				LLVMValueRef is_z = LLVMBuildICmp(b, LLVMIntEQ, reg_val[inst.src0_reg], LLVMConstInt(i64, 0, 0), "");
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, is_z, i64, "");
-				reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+				LLVMValueRef is_z = LLVMBuildICmp(b, LLVMIntEQ, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				set_reg(inst.dst_reg, LLVMBuildZExt(b, is_z, i64, ""), get_valid(inst.src0_reg));
 				break;
 			}
 			case YAAP_MICRO_IS_NULL:
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, LLVMBuildNot(b, reg_valid[inst.src0_reg], ""), i64, "");
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 1, 0);
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, LLVMBuildNot(b, get_valid(inst.src0_reg), ""), i64, ""),
+						LLVMConstInt(i1, 1, 0));
 				break;
 			case YAAP_MICRO_IS_NOT_NULL:
-				reg_val[inst.dst_reg] = LLVMBuildZExt(b, reg_valid[inst.src0_reg], i64, "");
-				reg_valid[inst.dst_reg] = LLVMConstInt(i1, 1, 0);
+				set_reg(inst.dst_reg,
+						LLVMBuildZExt(b, get_valid(inst.src0_reg), i64, ""),
+						LLVMConstInt(i1, 1, 0));
 				break;
+			case YAAP_MICRO_IS_FALSE:
+			{
+				LLVMValueRef is_z = LLVMBuildICmp(b, LLVMIntEQ, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef is_f = LLVMBuildAnd(b, get_valid(inst.src0_reg), is_z, "");
+				set_reg(inst.dst_reg, LLVMBuildZExt(b, is_f, i64, ""), LLVMConstInt(i1, 1, 0));
+				break;
+			}
+			case YAAP_MICRO_IS_NOT_FALSE:
+			{
+				LLVMValueRef is_z = LLVMBuildICmp(b, LLVMIntEQ, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef is_f = LLVMBuildAnd(b, get_valid(inst.src0_reg), is_z, "");
+				set_reg(inst.dst_reg, LLVMBuildZExt(b, LLVMBuildNot(b, is_f, ""), i64, ""), LLVMConstInt(i1, 1, 0));
+				break;
+			}
 			case YAAP_MICRO_CAST_I32_TO_I64:
 				/* Already sign-extended in reg_val */
-				reg_val[inst.dst_reg] = reg_val[inst.src0_reg];
-				reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+				set_reg(inst.dst_reg, get_val(inst.src0_reg), get_valid(inst.src0_reg));
 				break;
 			case YAAP_MICRO_CAST_I64_TO_I32:
 			{
-				LLVMValueRef v = reg_val[inst.src0_reg];
+				LLVMValueRef v = get_val(inst.src0_reg);
+				LLVMValueRef k = get_valid(inst.src0_reg);
 				LLVMValueRef lo = LLVMBuildICmp(b, LLVMIntSLT, v, LLVMConstInt(i64, static_cast<uint64_t>(INT32_MIN), 1), "");
 				LLVMValueRef hi = LLVMBuildICmp(b, LLVMIntSGT, v, LLVMConstInt(i64, static_cast<uint64_t>(INT32_MAX), 1), "");
-				emit_trap_if(LLVMBuildAnd(b, reg_valid[inst.src0_reg], LLVMBuildOr(b, lo, hi, ""), ""),
+				emit_trap_if(LLVMBuildAnd(b, k, LLVMBuildOr(b, lo, hi, ""), ""),
 							 YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
-				reg_val[inst.dst_reg] = v;
-				reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+				set_reg(inst.dst_reg, v, k);
 				break;
 			}
 			case YAAP_MICRO_CAST_I32_TO_F64:
 			case YAAP_MICRO_CAST_I64_TO_F64:
 			{
-				LLVMValueRef fv = LLVMBuildSIToFP(b, reg_val[inst.src0_reg], f64, "");
-				reg_val[inst.dst_reg] = LLVMBuildBitCast(b, fv, i64, "");
-				reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+				LLVMValueRef fv = LLVMBuildSIToFP(b, get_val(inst.src0_reg), f64, "");
+				set_reg(inst.dst_reg, LLVMBuildBitCast(b, fv, i64, ""), get_valid(inst.src0_reg));
 				break;
 			}
 			case YAAP_MICRO_CAST_I64_SCALE:
 			{
-				LLVMValueRef v = reg_val[inst.src0_reg];
+				LLVMValueRef v = get_val(inst.src0_reg);
+				LLVMValueRef k = get_valid(inst.src0_reg);
 				if (inst.imm_i64 > 1)
 				{
 					LLVMTypeRef intr_ty = nullptr;
 					LLVMValueRef intr_fn = get_or_declare_i64_ovf_intrinsic(mod, lc, "llvm.smul.with.overflow.i64", &intr_ty);
 					LLVMValueRef args[2] = {v, LLVMConstInt(i64, static_cast<uint64_t>(inst.imm_i64), 1)};
 					LLVMValueRef res = l_call(b, intr_ty, intr_fn, args, 2, "scale_ovf");
-					reg_val[inst.dst_reg] = LLVMBuildExtractValue(b, res, 0, "");
-					reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
-					emit_trap_if(LLVMBuildAnd(b, reg_valid[inst.src0_reg], LLVMBuildExtractValue(b, res, 1, ""), ""),
+					set_reg(inst.dst_reg, LLVMBuildExtractValue(b, res, 0, ""), k);
+					emit_trap_if(LLVMBuildAnd(b, k, LLVMBuildExtractValue(b, res, 1, ""), ""),
 								 YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE, pc);
 				}
 				else if (inst.imm_i64 < -1)
 				{
-					reg_val[inst.dst_reg] = LLVMBuildSDiv(
-						b, v, LLVMConstInt(i64, static_cast<uint64_t>(-inst.imm_i64), 1), "");
-					reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+					set_reg(inst.dst_reg,
+							LLVMBuildSDiv(b, v, LLVMConstInt(i64, static_cast<uint64_t>(-inst.imm_i64), 1), ""),
+							k);
 				}
 				else
 				{
-					reg_val[inst.dst_reg] = v;
-					reg_valid[inst.dst_reg] = reg_valid[inst.src0_reg];
+					set_reg(inst.dst_reg, v, k);
 				}
+				break;
+			}
+			case YAAP_MICRO_JUMP:
+			{
+				LLVMBuildBr(b, jump_target_bb[inst.imm_u32]);
+				if (pc + 1u < req->num_insts && jump_target_bb[pc + 1u] == nullptr)
+					LLVMPositionBuilderAtEnd(b, l_bb_append_v(fn, "unreach.%u", pc));
+				break;
+			}
+			case YAAP_MICRO_JUMP_IF_NOT_TRUE:
+			{
+				LLVMValueRef nz = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef is_true = LLVMBuildAnd(b, get_valid(inst.src0_reg), nz, "");
+				LLVMBasicBlockRef bb_fall = l_bb_append_v(fn, "jnt.%u.f", pc);
+				LLVMBuildCondBr(b, is_true, bb_fall, jump_target_bb[inst.imm_u32]);
+				LLVMPositionBuilderAtEnd(b, bb_fall);
+				break;
+			}
+			case YAAP_MICRO_JUMP_IF_VALID:
+			{
+				LLVMBasicBlockRef bb_fall = l_bb_append_v(fn, "jv.%u.f", pc);
+				LLVMBuildCondBr(b, get_valid(inst.src0_reg), jump_target_bb[inst.imm_u32], bb_fall);
+				LLVMPositionBuilderAtEnd(b, bb_fall);
+				break;
+			}
+			case YAAP_MICRO_JUMP_IF_BOOL_DONE:
+			{
+				const bool is_or = (inst.flags != 0);
+				LLVMValueRef v0 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.dst_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef v1 = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef k0 = get_valid(inst.dst_reg);
+				LLVMValueRef k1 = get_valid(inst.src0_reg);
+				LLVMValueRef new_val = nullptr;
+				LLVMValueRef new_valid = nullptr;
+				LLVMValueRef done_cond = nullptr;
+				if (is_or)
+				{
+					LLVMValueRef t0 = LLVMBuildAnd(b, k0, v0, "");
+					LLVMValueRef t1 = LLVMBuildAnd(b, k1, v1, "");
+					LLVMValueRef any_t = LLVMBuildOr(b, t0, t1, "");
+					LLVMValueRef both_f = LLVMBuildAnd(
+						b, LLVMBuildAnd(b, k0, LLVMBuildNot(b, v0, ""), ""),
+						LLVMBuildAnd(b, k1, LLVMBuildNot(b, v1, ""), ""), "");
+					new_val = LLVMBuildZExt(b, any_t, i64, "");
+					new_valid = LLVMBuildOr(b, any_t, both_f, "");
+					done_cond = any_t;
+				}
+				else
+				{
+					LLVMValueRef f0 = LLVMBuildAnd(b, k0, LLVMBuildNot(b, v0, ""), "");
+					LLVMValueRef f1 = LLVMBuildAnd(b, k1, LLVMBuildNot(b, v1, ""), "");
+					LLVMValueRef any_f = LLVMBuildOr(b, f0, f1, "");
+					LLVMValueRef both_t = LLVMBuildAnd(
+						b, LLVMBuildAnd(b, k0, v0, ""), LLVMBuildAnd(b, k1, v1, ""), "");
+					new_val = LLVMBuildZExt(b, both_t, i64, "");
+					new_valid = LLVMBuildOr(b, any_f, both_t, "");
+					done_cond = any_f;
+				}
+				set_reg(inst.dst_reg, new_val, new_valid);
+				LLVMBasicBlockRef bb_fall = l_bb_append_v(fn, "jbd.%u.f", pc);
+				LLVMBuildCondBr(b, done_cond, jump_target_bb[inst.imm_u32], bb_fall);
+				LLVMPositionBuilderAtEnd(b, bb_fall);
 				break;
 			}
 			case YAAP_MICRO_FILTER_KEEP_IF:
 			{
 				/* Early short-circuit: rejected rows immediately jump to loop.latch,
 				 * skipping any subsequent filter predicates or projection arithmetic! */
-				LLVMValueRef nz = LLVMBuildICmp(b, LLVMIntNE, reg_val[inst.src0_reg], LLVMConstInt(i64, 0, 0), "");
-				LLVMValueRef pass = LLVMBuildAnd(b, reg_valid[inst.src0_reg], nz, "pred_pass");
+				LLVMValueRef nz = LLVMBuildICmp(b, LLVMIntNE, get_val(inst.src0_reg), LLVMConstInt(i64, 0, 0), "");
+				LLVMValueRef pass = LLVMBuildAnd(b, get_valid(inst.src0_reg), nz, "pred_pass");
 				LLVMBasicBlockRef bb_keep = l_bb_append_v(fn, "flt.%u.keep", pc);
 				LLVMBuildCondBr(b, pass, bb_keep, bb_latch);
 				LLVMPositionBuilderAtEnd(b, bb_keep);
@@ -751,11 +1269,19 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 			}
 			case YAAP_MICRO_STORE_COL_I64:
 			case YAAP_MICRO_STORE_COL_I32:
+			case YAAP_MICRO_STORE_COL_I16:
 			case YAAP_MICRO_STORE_COL_F64:
 			case YAAP_MICRO_STORE_COL_U8:
 				deferred_stores.push_back(DeferredStore{inst.op, inst.imm_u32, inst.src0_reg});
 				break;
 		}
+	}
+
+	if (has_jumps && jump_target_bb[req->num_insts] != nullptr)
+	{
+		if (LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(b)) == nullptr)
+			LLVMBuildBr(b, jump_target_bb[req->num_insts]);
+		LLVMPositionBuilderAtEnd(b, jump_target_bb[req->num_insts]);
 	}
 
 	/* Row survived all filters: emit outputs & selection index */
@@ -765,29 +1291,37 @@ build_pic_micro_kernel_v2_fn(LLVMModuleRef mod,
 
 		for (const DeferredStore &ds : deferred_stores)
 		{
+			LLVMValueRef src_v = get_val(ds.src_reg);
+			LLVMValueRef src_k = get_valid(ds.src_reg);
 			if (ds.op == YAAP_MICRO_STORE_COL_I32)
 			{
 				LLVMValueRef bp = LLVMBuildBitCast(b, out_data[ds.out_col], ptr_i32, "");
 				LLVMValueRef dp = LLVMBuildGEP2(b, i32, bp, &write_pos, 1, "");
-				LLVMBuildStore(b, LLVMBuildTrunc(b, reg_val[ds.src_reg], i32, ""), dp);
+				LLVMBuildStore(b, LLVMBuildTrunc(b, src_v, i32, ""), dp);
+			}
+			else if (ds.op == YAAP_MICRO_STORE_COL_I16)
+			{
+				LLVMValueRef bp = LLVMBuildBitCast(b, out_data[ds.out_col], ptr_i16, "");
+				LLVMValueRef dp = LLVMBuildGEP2(b, i16, bp, &write_pos, 1, "");
+				LLVMBuildStore(b, LLVMBuildTrunc(b, src_v, i16, ""), dp);
 			}
 			else if (ds.op == YAAP_MICRO_STORE_COL_U8)
 			{
 				LLVMValueRef dp = LLVMBuildGEP2(b, i8, out_data[ds.out_col], &write_pos, 1, "");
-				LLVMBuildStore(b, LLVMBuildTrunc(b, reg_val[ds.src_reg], i8, ""), dp);
+				LLVMBuildStore(b, LLVMBuildTrunc(b, src_v, i8, ""), dp);
 			}
 			else
 			{
 				LLVMValueRef bp = LLVMBuildBitCast(b, out_data[ds.out_col], ptr_i64, "");
 				LLVMValueRef dp = LLVMBuildGEP2(b, i64, bp, &write_pos, 1, "");
-				LLVMBuildStore(b, reg_val[ds.src_reg], dp);
+				LLVMBuildStore(b, src_v, dp);
 			}
 
 			if (!dense_nonnull)
 			{
 				LLVMValueRef need_null_clear = LLVMBuildAnd(
 					b,
-					LLVMBuildNot(b, reg_valid[ds.src_reg], ""),
+					LLVMBuildNot(b, src_k, ""),
 					LLVMBuildICmp(b, LLVMIntNE, out_validity[ds.out_col], LLVMConstPointerNull(ptr_i64), ""),
 					"need_null_clear");
 				LLVMBasicBlockRef bb_set_null = l_bb_append_v(fn, "out.%u.null", ds.out_col);

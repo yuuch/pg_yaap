@@ -742,7 +742,10 @@ InitializeHashJoinOutputState(ExecCtx &ctx, ExecHashJoin &join,
 	}
 	InitializeHashJoinFastProbeState(state.fast_probe, output_columns, output_count,
 		build_row_layout, probe_layout, build_key_layout, join_mode,
-		has_join_filter, allow_simple_filter);
+		has_join_filter, allow_simple_filter,
+		has_join_filter ? &join.filter_program() : nullptr,
+		has_join_filter ? join.filter_inputs() : nullptr,
+		resolved_n_filter_inputs);
 }
 
 } // namespace
@@ -1679,7 +1682,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			}
 		}
 	}
-	if (batch != nullptr && !null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
+	if (batch != nullptr && !null_keys_match &&
+		(!has_join_filter || simple_batch_filter.active || !op_state.fast_probe.jit_filters.empty()) &&
 		op_state.fast_probe.fast_batch_enabled &&
 	    TryFastBatchHashJoinProbe(ctx,
 			op_state.fast_probe,

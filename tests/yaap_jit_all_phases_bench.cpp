@@ -11,6 +11,7 @@
 #include "jit/expr_jit_lowering.hpp"
 #include "jit/yaap_jit_abi.h"
 #include "jit/yaap_jit_abi_bridge.hpp"
+#include "vector/string_view.hpp"
 #include "vector/yaap_jit_provider.h"
 
 #include <algorithm>
@@ -975,6 +976,527 @@ TestPhase5PicObjectCache(const YaapJitProviderVTable &vt, bool run_bench)
 	}
 }
 
+/* ============================================================================
+ * Step 1 Hardening Verification:
+ *   1. Trap-safe short-circuit AND / OR (division-by-zero guarded + 3VL NULLs)
+ *   2. Trap-safe CASE WHEN + unary negation + COALESCE
+ *   3. 100% PIC inline German-String predicates (LIKE 'PROMO%', VARCHAR =, BPCHAR =)
+ *   4. INT16 checked arithmetic + overflow trap reporting
+ *   5. 100% Pure PIC Deform .o relocation across distinct C helper function tables
+ * ============================================================================ */
+namespace {
+
+static int g_deform_helper_a_calls = 0;
+static int g_deform_helper_b_calls = 0;
+
+static void DummyNumFastA(const char *, int64_t *d) { ++g_deform_helper_a_calls; *d = 111; }
+static void DummyNumFastB(const char *, int64_t *d) { ++g_deform_helper_b_calls; *d = 222; }
+static void DummyNumScaled(const char *, int64_t *d, int32_t, int32_t) { *d = 0; }
+static void DummyNum128Scaled(const char *, void *, int32_t) {}
+static void DummyStrOwnedA(const char *p, void *dst, void *)
+{
+	++g_deform_helper_a_calls;
+	const uint32_t len = static_cast<uint32_t>(static_cast<uint8_t>(p[0]) >> 1) - 1u;
+	YaapStringView sv = YaapStringView::MakeInline(p + 1, len);
+	std::memcpy(dst, &sv, sizeof(sv));
+}
+static void DummyStrOwnedB(const char *p, void *dst, void *)
+{
+	++g_deform_helper_b_calls;
+	const uint32_t len = static_cast<uint32_t>(static_cast<uint8_t>(p[0]) >> 1) - 1u;
+	YaapStringView sv = YaapStringView::MakeInline(p + 1, len);
+	std::memcpy(dst, &sv, sizeof(sv));
+}
+static void DummyNameOwned(const char *, void *, void *) {}
+static void DummyFixedBytes(const char *, void *, void *, uint32_t) {}
+static void DummyBpchar1(const char *p, uint8_t *d) { *d = static_cast<uint8_t>(p[1]); }
+static size_t DummyVarsizeAny(const void *p)
+{
+	const uint8_t b0 = *static_cast<const uint8_t *>(p);
+	return (b0 & 1u) ? static_cast<size_t>(b0 >> 1) : 4u;
+}
+
+static void
+TestStep1HardeningSuite(const YaapJitProviderVTable &vt)
+{
+	auto add_native = [](ExprProgram &prog, NativeKernelId id, LogicalType ret) -> uint16_t {
+		BoundFunction bf;
+		bf.provider = FunctionProviderKind::NATIVE;
+		bf.native_kernel_id = id;
+		bf.kernel_hash = static_cast<uint64_t>(id) + 1u;
+		bf.signature.return_type = ret;
+		return prog.AddFuncBinding(bf);
+	};
+
+	const LogicalType t_i64 = LogicalType::Bigint();
+	const LogicalType t_i16 = LogicalType::Smallint();
+	const LogicalType t_bool = LogicalType::Boolean();
+	const LogicalType t_vchar = LogicalType::Varchar();
+	const LogicalType t_bpchar15 = LogicalType::Bpchar(15);
+
+	const uint16_t S0 = kExprScratchSlotBase + 0;
+	const uint16_t S1 = kExprScratchSlotBase + 1;
+	const uint16_t S2 = kExprScratchSlotBase + 2;
+	const uint16_t S3 = kExprScratchSlotBase + 3;
+	const uint16_t S4 = kExprScratchSlotBase + 4;
+	const uint16_t S5 = kExprScratchSlotBase + 5;
+	const uint16_t S6 = kExprScratchSlotBase + 6;
+	const uint16_t S7 = kExprScratchSlotBase + 7;
+	char err[256] = {0};
+
+	/* ---- 1. Trap-safe short-circuit AND & OR ---- */
+	{
+		/* Filter: col0 <> 0 AND (100 / col0) > 5 */
+		ExprProgram and_prog;
+		const uint16_t fn_cmp = add_native(and_prog, NativeKernelId::kCmpI64, t_bool);
+		const uint16_t fn_div = add_native(and_prog, NativeKernelId::kDivI64Checked, t_i64);
+
+		SerializedExprStep st{};
+		st.kind = StepKind::MASK_BOOL_BEGIN; st.imm_u64 = 0; /* AND */
+		st.out = MakeStepOperand(S0, t_bool);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 0; st.out = MakeStepOperand(S1, t_i64);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i64); st.inline_args[1] = MakeStepOperand(S1, t_i64);
+		st.bind_data = KernelBindData::Cmp(CmpKind::NE); st.out = MakeStepOperand(S2, t_bool);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::MASK_BOOL_STEP; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S2, t_bool); st.out = MakeStepOperand(S0, t_bool);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 100; st.out = MakeStepOperand(S3, t_i64);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_div; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S3, t_i64); st.inline_args[1] = MakeStepOperand(0, t_i64);
+		st.out = MakeStepOperand(S4, t_i64);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 5; st.out = MakeStepOperand(S5, t_i64);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S4, t_i64); st.inline_args[1] = MakeStepOperand(S5, t_i64);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GT); st.out = MakeStepOperand(S6, t_bool);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::MASK_BOOL_STEP; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S6, t_bool); st.out = MakeStepOperand(S0, t_bool);
+		and_prog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::MASK_CASE_END; st.out = MakeStepOperand(S0, t_bool);
+		and_prog.AppendStep(st);
+
+		and_prog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(and_prog.steps.size()), S0, 0, 0});
+
+		LoweredExprJitPlan plan = LowerExprProgramForJit(and_prog, /*is_select=*/true);
+		Check(plan.eligible, "Step 1 short-circuit AND plan eligible");
+		YaapPicMicroProgramRequest req = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult res{};
+		Check(vt.compile_pic_micro_kernel(&req, &res, err, sizeof(err)), "Step 1 short-circuit AND compile");
+
+		/* Rows: [0, 10, 20, 0, -5, 4, 0] (row 6 marked NULL in general_fn) */
+		int64_t xs[7] = {0, 10, 20, 0, -5, 4, 0};
+		uint16_t sel[7]{};
+		uint16_t cnt = 0;
+		YaapColumnSliceABI in_s{};
+		in_s.data = reinterpret_cast<uint8_t *>(xs);
+		in_s.flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+
+		Check(res.dense_nonnull_fn(&jctx, &in_s, nullptr, nullptr, sel, 7, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 short-circuit AND dense_nonnull must not divide by zero on x=0");
+		Check(cnt == 2 && sel[0] == 1 && sel[1] == 5, "Step 1 short-circuit AND selected rows [1,5]");
+
+		uint64_t vmask = 0x3FULL; /* rows 0..5 valid, row 6 NULL (even with x=0!) */
+		in_s.validity_words = &vmask;
+		in_s.flags = YAAP_COL_SLICE_FLAG_FLAT;
+		cnt = 0;
+		Check(res.general_fn(&jctx, &in_s, nullptr, nullptr, sel, 7, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 short-circuit AND general_fn NULL + zero safety");
+		Check(cnt == 2 && sel[0] == 1 && sel[1] == 5, "Step 1 short-circuit AND general_fn parity");
+		vt.release_context(res.context);
+
+		/* Also verify short-circuit OR: col0 = 0 OR (100 / col0) > 5 */
+		and_prog.steps[0].imm_u64 = 1; /* OR */
+		and_prog.steps[2].bind_data = KernelBindData::Cmp(CmpKind::EQ);
+		LoweredExprJitPlan or_plan = LowerExprProgramForJit(and_prog, /*is_select=*/true);
+		Check(or_plan.eligible, "Step 1 short-circuit OR plan eligible");
+		YaapPicMicroProgramRequest or_req = or_plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult or_res{};
+		Check(vt.compile_pic_micro_kernel(&or_req, &or_res, err, sizeof(err)), "Step 1 short-circuit OR compile");
+		cnt = 0;
+		Check(or_res.general_fn(&jctx, &in_s, nullptr, nullptr, sel, 7, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 short-circuit OR must short-circuit TRUE on x=0 without dividing");
+		/* Valid rows: 0(x=0->T), 1(x=10->T), 2(x=20->F), 3(x=0->T), 4(x=-5->F), 5(x=4->T), 6(NULL->NULL/F) */
+		Check(cnt == 4 && sel[0] == 0 && sel[1] == 1 && sel[2] == 3 && sel[3] == 5,
+			  "Step 1 short-circuit OR exact 3VL parity");
+		vt.release_context(or_res.context);
+	}
+
+	/* ---- 2. Trap-safe CASE WHEN + NEG_CHECKED_I64 + COALESCE ---- */
+	{
+		/* Proj 0 (slot 2): CASE WHEN col0 > 0 THEN 1000 / col0 WHEN col0 < 0 THEN -col0 ELSE 777 END
+		 * Proj 1 (slot 3): COALESCE(col0, col1, 42)
+		 */
+		ExprProgram prj;
+		const uint16_t fn_cmp = add_native(prj, NativeKernelId::kCmpI64, t_bool);
+		const uint16_t fn_div = add_native(prj, NativeKernelId::kDivI64Checked, t_i64);
+		const uint16_t fn_neg = add_native(prj, NativeKernelId::kNegI64Checked, t_i64);
+
+		/* Expr 0: CASE WHEN */
+		SerializedExprStep st{};
+		st.kind = StepKind::MASK_CASE_BEGIN; st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 0; st.out = MakeStepOperand(S1, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i64); st.inline_args[1] = MakeStepOperand(S1, t_i64);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GT); st.out = MakeStepOperand(S2, t_bool);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_THEN; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S2, t_bool); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 1000; st.out = MakeStepOperand(S3, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_div; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S3, t_i64); st.inline_args[1] = MakeStepOperand(0, t_i64);
+		st.out = MakeStepOperand(S4, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_COMMIT_BRANCH; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S4, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i64); st.inline_args[1] = MakeStepOperand(S1, t_i64);
+		st.bind_data = KernelBindData::Cmp(CmpKind::LT); st.out = MakeStepOperand(S5, t_bool);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_THEN; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S5, t_bool); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_neg; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(0, t_i64); st.out = MakeStepOperand(S6, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_COMMIT_BRANCH; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S6, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 777; st.out = MakeStepOperand(S7, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::COPY_SLOT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S7, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_END; st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::COPY_SLOT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S0, t_i64); st.out = MakeStepOperand(2, t_i64);
+		prj.AppendStep(st);
+		const uint16_t e0_steps = static_cast<uint16_t>(prj.steps.size());
+		prj.exprs.push_back(BoundExprDesc{0, e0_steps, 2, 0, 0});
+
+		/* Expr 1: COALESCE(col0, col1, 42) -> slot 3 */
+		st = {}; st.kind = StepKind::MASK_CASE_BEGIN; st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_COALESCE_COMMIT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(0, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_COALESCE_COMMIT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(1, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_INT64; st.imm_u64 = 42; st.out = MakeStepOperand(S1, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_COALESCE_COMMIT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S1, t_i64); st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_END; st.out = MakeStepOperand(S0, t_i64);
+		prj.AppendStep(st);
+		st = {}; st.kind = StepKind::COPY_SLOT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S0, t_i64); st.out = MakeStepOperand(3, t_i64);
+		prj.AppendStep(st);
+		prj.exprs.push_back(BoundExprDesc{e0_steps, static_cast<uint16_t>(prj.steps.size() - e0_steps), 3, 0, 0});
+
+		LoweredExprJitPlan plan = LowerExprProgramForJit(prj, /*is_select=*/false);
+		Check(plan.eligible && plan.out_slots.size() == 2, "Step 1 CASE WHEN + COALESCE plan eligible");
+		YaapPicMicroProgramRequest req = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult res{};
+		Check(vt.compile_pic_micro_kernel(&req, &res, err, sizeof(err)), "Step 1 CASE WHEN + COALESCE compile");
+
+		/* 5 rows:
+		 *   row 0: col0=25,   col1=100  -> case=40,  coalesce=25
+		 *   row 1: col0=-19,  col1=100  -> case=19,  coalesce=-19
+		 *   row 2: col0=0,    col1=100  -> case=777, coalesce=0 (no div-by-zero!)
+		 *   row 3: col0=NULL, col1=88   -> case=777, coalesce=88
+		 *   row 4: col0=NULL, col1=NULL -> case=777, coalesce=42
+		 */
+		int64_t c0[5] = {25, -19, 0, 0, 0};
+		int64_t c1[5] = {100, 100, 100, 88, 999};
+		uint64_t vm0 = 0x07ULL; /* rows 0,1,2 valid; 3,4 NULL */
+		uint64_t vm1 = 0x0FULL; /* rows 0,1,2,3 valid; 4 NULL */
+		int64_t out_case[5]{}, out_coal[5]{};
+		uint64_t out_vm0 = 0x1FULL, out_vm1 = 0x1FULL;
+
+		YaapColumnSliceABI ins[2]{};
+		ins[0].data = reinterpret_cast<uint8_t *>(c0); ins[0].validity_words = &vm0; ins[0].flags = YAAP_COL_SLICE_FLAG_FLAT;
+		ins[1].data = reinterpret_cast<uint8_t *>(c1); ins[1].validity_words = &vm1; ins[1].flags = YAAP_COL_SLICE_FLAG_FLAT;
+		YaapColumnSliceABI outs[2]{};
+		outs[0].data = reinterpret_cast<uint8_t *>(out_case); outs[0].validity_words = &out_vm0;
+		outs[1].data = reinterpret_cast<uint8_t *>(out_coal); outs[1].validity_words = &out_vm1;
+
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		uint16_t cnt = 0;
+		Check(res.general_fn(&jctx, ins, outs, nullptr, nullptr, 5, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 CASE WHEN + COALESCE execution");
+		const int64_t exp_case[5] = {40, 19, 777, 777, 777};
+		const int64_t exp_coal[5] = {25, -19, 0, 88, 42};
+		for (int i = 0; i < 5; ++i)
+		{
+			Check(out_case[i] == exp_case[i], "Step 1 CASE WHEN row value parity");
+			Check(out_coal[i] == exp_coal[i], "Step 1 COALESCE row value parity");
+		}
+		Check((out_vm0 & 0x1FULL) == 0x1FULL && (out_vm1 & 0x1FULL) == 0x1FULL,
+			  "Step 1 CASE WHEN + COALESCE output validity");
+		vt.release_context(res.context);
+	}
+
+	/* ---- 3. 100% PIC Inline German-String Predicates (LIKE prefix, VARCHAR =, BPCHAR =) ---- */
+	{
+		/* Filter: col0 (VARCHAR) LIKE 'PROMO%' AND col1 (VARCHAR) = 'GERMANY' AND col2 (BPCHAR(15)) = '1-URGENT' */
+		ExprProgram sprog;
+		const uint16_t fn_pfx = add_native(sprog, NativeKernelId::kStrPrefixLike, t_bool);
+		const uint16_t fn_seq = add_native(sprog, NativeKernelId::kCmpStrEqNe, t_bool);
+		const uint16_t fn_and = add_native(sprog, NativeKernelId::kBoolAnd, t_bool);
+
+		const uint32_t off_promo = sprog.AppendConstBytes("PROMO", 5);
+		const uint32_t off_germ  = sprog.AppendConstBytes("GERMANY", 7);
+		const uint32_t off_urg   = sprog.AppendConstBytes("1-URGENT       ", 15);
+
+		SerializedExprStep st{};
+		st.kind = StepKind::CONST_BYTES; st.const_offset = off_promo; st.const_len = 5;
+		st.out = MakeStepOperand(S0, t_vchar);
+		sprog.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_pfx; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_vchar); st.inline_args[1] = MakeStepOperand(S0, t_vchar);
+		st.out = MakeStepOperand(S1, t_bool);
+		sprog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_BYTES; st.const_offset = off_germ; st.const_len = 7;
+		st.out = MakeStepOperand(S2, t_vchar);
+		sprog.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_seq; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(1, t_vchar); st.inline_args[1] = MakeStepOperand(S2, t_vchar);
+		st.bind_data = KernelBindData::Cmp(CmpKind::EQ); st.out = MakeStepOperand(S3, t_bool);
+		sprog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CONST_BYTES; st.const_offset = off_urg; st.const_len = 15;
+		st.out = MakeStepOperand(S4, t_bpchar15);
+		sprog.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_seq; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(2, t_bpchar15); st.inline_args[1] = MakeStepOperand(S4, t_bpchar15);
+		st.bind_data = KernelBindData::Cmp(CmpKind::EQ); st.out = MakeStepOperand(S5, t_bool);
+		sprog.AppendStep(st);
+
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S1, t_bool); st.inline_args[1] = MakeStepOperand(S3, t_bool);
+		st.out = MakeStepOperand(S6, t_bool);
+		sprog.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S6, t_bool); st.inline_args[1] = MakeStepOperand(S5, t_bool);
+		st.out = MakeStepOperand(S7, t_bool);
+		sprog.AppendStep(st);
+		sprog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(sprog.steps.size()), S7, 0, 0});
+
+		LoweredExprJitPlan plan = LowerExprProgramForJit(sprog, /*is_select=*/true);
+		Check(plan.eligible, "Step 1 inline German-String predicate plan eligible");
+		YaapPicMicroProgramRequest req = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult res{};
+		Check(vt.compile_pic_micro_kernel(&req, &res, err, sizeof(err)), "Step 1 inline German-String compile");
+
+		auto mk_sv = [](const char *s) -> YaapStringView {
+			const uint32_t l = static_cast<uint32_t>(std::strlen(s));
+			return (l <= 12) ? YaapStringView::MakeInline(s, l) : YaapStringView::MakeExternal(s, l);
+		};
+
+		/* 7 test rows covering inline <=12B, external >12B, VARCHAR trailing space rejection, and BPCHAR space trim */
+		YaapStringView col0[7] = {
+			mk_sv("PROMO"),                    /* 0: exact 5B match -> T */
+			mk_sv("PROMO-SUMMER-2026-LONG"),   /* 1: >12B external match -> T */
+			mk_sv("PROMX-SUMMER"),             /* 2: 5th char mismatch -> F */
+			mk_sv("PRO"),                      /* 3: <5B -> F */
+			mk_sv("PROMO-GOLD"),               /* 4: VARCHAR trailing space on col1 -> F */
+			mk_sv("PROMO-GOLD"),               /* 5: BPCHAR non-space tail on col2 -> F */
+			mk_sv("PROMO-OK")                  /* 6: exact BPCHAR unpadded -> T */
+		};
+		YaapStringView col1[7] = {
+			mk_sv("GERMANY"),
+			mk_sv("GERMANY"),
+			mk_sv("GERMANY"),
+			mk_sv("GERMANY"),
+			mk_sv("GERMANY "),                 /* VARCHAR does NOT trim trailing space -> F! */
+			mk_sv("GERMANY"),
+			mk_sv("GERMANY")
+		};
+		YaapStringView col2[7] = {
+			mk_sv("1-URGENT       "),          /* 15B BPCHAR space-padded -> T! */
+			mk_sv("1-URGENT       "),          /* 15B BPCHAR space-padded -> T! */
+			mk_sv("1-URGENT       "),
+			mk_sv("1-URGENT       "),
+			mk_sv("1-URGENT       "),
+			mk_sv("1-URGENT   X   "),          /* non-space byte in tail -> F! */
+			mk_sv("1-URGENT")                  /* 8B exact -> T! */
+		};
+
+		YaapColumnSliceABI ins[3]{};
+		ins[0].data = reinterpret_cast<uint8_t *>(col0); ins[0].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		ins[1].data = reinterpret_cast<uint8_t *>(col1); ins[1].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		ins[2].data = reinterpret_cast<uint8_t *>(col2); ins[2].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		uint16_t sel[7]{};
+		uint16_t cnt = 0;
+		Check(res.dense_nonnull_fn(&jctx, ins, nullptr, nullptr, sel, 7, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 inline German-String dense_nonnull_fn");
+		Check(cnt == 3 && sel[0] == 0 && sel[1] == 1 && sel[2] == 6,
+			  "Step 1 inline German-String exact row parity [0,1,6]");
+		vt.release_context(res.context);
+	}
+
+	/* ---- 4. INT16 checked arithmetic + overflow trap ---- */
+	{
+		ExprProgram i16_prog;
+		const uint16_t fn_add16 = add_native(i16_prog, NativeKernelId::kAddI16Checked, t_i16);
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_add16; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i16); st.inline_args[1] = MakeStepOperand(1, t_i16);
+		st.out = MakeStepOperand(2, t_i16);
+		i16_prog.AppendStep(st);
+		i16_prog.exprs.push_back(BoundExprDesc{0, 1, 2, 0, 0});
+
+		LoweredExprJitPlan plan = LowerExprProgramForJit(i16_prog, /*is_select=*/false);
+		Check(plan.eligible, "Step 1 INT16 checked plan eligible");
+		YaapPicMicroProgramRequest req = plan.MakeRequest(YAAP_JIT_OPT_LIGHT_O1);
+		YaapPicMicroCompileResult res{};
+		Check(vt.compile_pic_micro_kernel(&req, &res, err, sizeof(err)), "Step 1 INT16 checked compile");
+
+		int16_t a[3] = {100, -250, 32000};
+		int16_t b[3] = {23,  50,   767};
+		int16_t out[3]{};
+		YaapColumnSliceABI ins[2]{
+			{reinterpret_cast<uint8_t *>(a), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0},
+			{reinterpret_cast<uint8_t *>(b), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0}
+		};
+		YaapColumnSliceABI outs[1]{
+			{reinterpret_cast<uint8_t *>(out), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0}
+		};
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		uint16_t cnt = 0;
+		Check(res.dense_nonnull_fn(&jctx, ins, outs, nullptr, nullptr, 3, &cnt) == YAAP_JIT_STATUS_OK,
+			  "Step 1 INT16 non-overflow execution");
+		Check(out[0] == 123 && out[1] == -200 && out[2] == 32767, "Step 1 INT16 exact sum parity");
+
+		b[2] = 768; /* 32000 + 768 = 32768 -> INT16 overflow! */
+		Check(res.dense_nonnull_fn(&jctx, ins, outs, nullptr, nullptr, 3, &cnt) == YAAP_JIT_STATUS_NUMERIC_OUT_OF_RANGE &&
+			  es.failing_row == 2,
+			  "Step 1 INT16 overflow trap caught at exact row 2");
+		vt.release_context(res.context);
+	}
+
+	/* ---- 5. 100% Pure PIC Deform .o Relocation Across Rebound C Helper Tables ---- */
+	{
+		MemObjCache cache;
+		YaapJitObjCacheCallbacks cbs{&cache, MemObjCacheLookup, MemObjCacheStore, nullptr, nullptr};
+		vt.set_object_cache_callbacks(&cbs);
+
+		const YaapJitRuntimeHelpers helpers_a = {
+			DummyNumFastA, DummyNumScaled, DummyNum128Scaled, DummyStrOwnedA,
+			DummyNameOwned, DummyFixedBytes, DummyBpchar1, DummyVarsizeAny
+		};
+		const YaapJitRuntimeHelpers helpers_b = {
+			DummyNumFastB, DummyNumScaled, DummyNum128Scaled, DummyStrOwnedB,
+			DummyNameOwned, DummyFixedBytes, DummyBpchar1, DummyVarsizeAny
+		};
+		const YaapJitLayoutInfo layout = {
+			sizeof(void *), 12, 18, 20, 22, 23, 0x0001u, 0x07FFu, 256, 2, false
+		};
+		const YaapJitAttMeta atts[2] = {
+			{4, 4, 0, 0},
+			{-1, 4, 0, 0}
+		};
+		const YaapJitTargetMeta targets[2] = {
+			{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0},
+			{1, 1, YAAP_JIT_DECODE_STRING_REF, 0, 0, 0, 0}
+		};
+
+		YaapJitCompileRequest req_a{
+			YAAP_JIT_PROVIDER_ABI_VERSION, &layout, &helpers_a,
+			atts, 2, targets, 2, 1, false, YAAP_JIT_OPT_LIGHT_O1
+		};
+		YaapJitCompileRequest req_b = req_a;
+		req_b.helpers = &helpers_b;
+
+		Check(yaap_jit_hash_deform_request(&req_a) == yaap_jit_hash_deform_request(&req_b),
+			  "Step 1 Deform request hash is 100% ASLR/helper-pointer independent");
+
+		YaapJitCompileResult cold{};
+		Check(vt.compile_deform(&req_a, &cold, err, sizeof(err)), "Step 1 Deform cold PIC compile");
+		Check(cache.stores == 1 && cache.hits == 0, "Step 1 Deform cold .o stored");
+		vt.release_context(cold.context);
+
+		YaapJitCompileResult warm{};
+		Check(vt.compile_deform(&req_b, &warm, err, sizeof(err)), "Step 1 Deform warm PIC .o reload");
+		Check(cache.hits == 1 && warm.ir_build_ns == 0, "Step 1 Deform warm hit skipped LLVM IR/CodeGen");
+
+		/* Construct a minimal 2-attribute PG HeapTupleHeader (hoff=24, int32=12345, short varlena "HELLO") */
+		alignas(8) uint8_t tup[40]{};
+		uint16_t infomask2 = 2u;
+		uint16_t infomask = 0u;
+		std::memcpy(tup + 18, &infomask2, 2);
+		std::memcpy(tup + 20, &infomask, 2);
+		tup[22] = 24u; /* t_hoff = 24 */
+		int32_t v_i32 = 12345;
+		std::memcpy(tup + 24, &v_i32, 4);
+		tup[28] = static_cast<uint8_t>((6u << 1) | 1u); /* 1-byte header short varlena: total 6B (1 hdr + 5 payload) */
+		std::memcpy(tup + 29, "HELLO", 5);
+
+		int32_t out_c0[1]{};
+		YaapStringView out_c1[1]{};
+		alignas(8) uint8_t val0[264]{}, val1[264]{};
+		uint8_t *col_data[2] = {reinterpret_cast<uint8_t *>(out_c0), reinterpret_cast<uint8_t *>(out_c1)};
+		uint8_t *col_val[2] = {val0, val1};
+
+		g_deform_helper_a_calls = 0;
+		g_deform_helper_b_calls = 0;
+		using ScalarDeformFn = void (*)(const void *, uint8_t **, uint8_t **, int32_t, void *);
+		reinterpret_cast<ScalarDeformFn>(warm.scalar_fn)(tup, col_data, col_val, 0, nullptr);
+
+		Check(g_deform_helper_a_calls == 0 && g_deform_helper_b_calls == 1,
+			  "Step 1 Reloaded PIC Deform .o resolved external helper symbols to helpers_b (zero baked pointers!)");
+		Check(out_c0[0] == 12345 && out_c1[0].size() == 5 && std::memcmp(out_c1[0].data(), "HELLO", 5) == 0,
+			  "Step 1 Reloaded PIC Deform .o decoded exact tuple payload");
+
+		vt.release_context(warm.context);
+		vt.set_object_cache_callbacks(nullptr);
+	}
+}
+
+}  // namespace
+
 int
 main(int argc, char **argv)
 {
@@ -1005,6 +1527,7 @@ main(int argc, char **argv)
 	RunPhase2TestAndBench(vt, bench_mode);
 	RunPhase3TestAndBench(vt, bench_mode);
 	TestPhase5PicObjectCache(vt, bench_mode);
+	TestStep1HardeningSuite(vt);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

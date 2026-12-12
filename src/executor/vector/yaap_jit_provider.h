@@ -269,10 +269,8 @@ yaap_jit_hash_deform_request(const YaapJitCompileRequest *req)
 	h = yaap_jit_fnv1a_u64(h, (uint64_t) req->last_att_index);
 	if (req->layout != NULL)
 		h = yaap_jit_fnv1a_bytes(h, req->layout, sizeof(*req->layout));
-	/* Include helper function pointers so cross-process deform cache only hits
-	 * across processes sharing the exact same postmaster ASLR slide. */
-	if (req->helpers != NULL)
-		h = yaap_jit_fnv1a_bytes(h, req->helpers, sizeof(*req->helpers));
+	/* Deform .o is 100% PIC (external symbol relocations resolved per-process
+	 * via ORC JITLink), so helper virtual addresses are NOT part of key_hash. */
 	if (req->atts != NULL && req->natts > 0)
 		h = yaap_jit_fnv1a_bytes(h, req->atts, (size_t) req->natts * sizeof(*req->atts));
 	if (req->targets != NULL && req->ntargets > 0)

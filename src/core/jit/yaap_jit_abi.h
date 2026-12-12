@@ -277,7 +277,40 @@ typedef enum YaapMicroOpKind {
 	YAAP_MICRO_STORE_COL_I32     = 44,
 	YAAP_MICRO_STORE_COL_F64     = 45,
 	YAAP_MICRO_STORE_COL_U8      = 46,
-	YAAP_MICRO_COPY_REG          = 47
+	YAAP_MICRO_COPY_REG          = 47,
+
+	/* Phase 1B: INT16 scalar support */
+	YAAP_MICRO_LOAD_COL_I16      = 48,
+	YAAP_MICRO_LOAD_PARAM_I16    = 49,
+	YAAP_MICRO_CONST_I16         = 50,
+	YAAP_MICRO_STORE_COL_I16     = 51,
+	YAAP_MICRO_CMP_I16           = 52,
+	YAAP_MICRO_ADD_CHECKED_I16   = 53,
+	YAAP_MICRO_SUB_CHECKED_I16   = 54,
+	YAAP_MICRO_MUL_CHECKED_I16   = 55,
+	YAAP_MICRO_DIV_CHECKED_I16   = 56,
+
+	/* Phase 1B: Unary checked negation & IS [NOT] FALSE */
+	YAAP_MICRO_NEG_CHECKED_I64   = 57,
+	YAAP_MICRO_NEG_CHECKED_I32   = 58,
+	YAAP_MICRO_NEG_F64           = 59,
+	YAAP_MICRO_IS_FALSE          = 60,
+	YAAP_MICRO_IS_NOT_FALSE      = 61,
+
+	/* Phase 1B: 100% PIC German-String (16B YaapStringView) inline predicates
+	 * against <= 12-byte constant literals (imm_u32 = in_col_idx,
+	 * flags = (is_ne ? 0x80 : 0) | const_len,
+	 * src0_reg = prefix_lo16, src1_reg = prefix_hi16, imm_i64 = tail8_le). */
+	YAAP_MICRO_STR_PREFIX_CONST12  = 62,
+	YAAP_MICRO_STR_EQ_CONST12      = 63,
+	YAAP_MICRO_STR_EQ_TRIM_CONST12 = 64,
+
+	/* Phase 1B: Structured acyclic forward jumps (imm_u32 = target PC > pc)
+	 * for CASE WHEN, COALESCE, and trap-safe short-circuit AND / OR. */
+	YAAP_MICRO_JUMP              = 65,
+	YAAP_MICRO_JUMP_IF_NOT_TRUE  = 66, /* branch to imm_u32 unless (valid[src0] && val[src0] != 0) */
+	YAAP_MICRO_JUMP_IF_VALID     = 67, /* branch to imm_u32 if valid[src0] */
+	YAAP_MICRO_JUMP_IF_BOOL_DONE = 68  /* merge src0 into dst via 3VL AND(flags=0)/OR(flags=1), jump to imm_u32 if short-circuited */
 } YaapMicroOpKind;
 
 typedef struct YaapMicroInstABI {

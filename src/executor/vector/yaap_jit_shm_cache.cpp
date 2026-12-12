@@ -15,7 +15,7 @@ extern "C" {
 namespace {
 
 static constexpr uint32_t kShmCacheMagic = 0x594A4954u; /* 'YJIT' */
-static constexpr uint32_t kShmCacheVersion = 1u;
+static constexpr uint32_t kShmCacheVersion = 2u;
 static constexpr uint32_t kShmCacheMaxSlots = 256u;
 static constexpr size_t   kShmCacheTotalBytes = 16u * 1024u * 1024u;
 static constexpr char     kShmCacheStructName[] = "yaap_jit_pic_obj_cache";
@@ -75,8 +75,11 @@ align8(uint32_t n) noexcept
 static int
 find_slot_locked(const YaapJitShmCacheHeader *hdr, uint64_t key_hash, uint32_t kind_tag) noexcept
 {
-	for (uint32_t i = 0; i < hdr->max_slots; ++i)
+	const uint32_t mask = hdr->max_slots - 1u;
+	const uint32_t start = static_cast<uint32_t>((key_hash ^ (key_hash >> 32)) + kind_tag * 0x9e3779b9u) & mask;
+	for (uint32_t step = 0; step < hdr->max_slots; ++step)
 	{
+		const uint32_t i = (start + step) & mask;
 		const YaapJitShmSlot &s = hdr->slots[i];
 		if (s.state != kSlotEmpty && s.key_hash == key_hash && s.kind_tag == kind_tag)
 			return static_cast<int>(i);
@@ -194,10 +197,13 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 			return 0;
 		}
 
-		/* Allocate an empty slot (or recycle the first non-compiling slot) */
+		/* Allocate an empty slot starting from the open-addressed hash bucket */
+		const uint32_t mask = g_shm_hdr->max_slots - 1u;
+		const uint32_t start = static_cast<uint32_t>((key_hash ^ (key_hash >> 32)) + kind_tag * 0x9e3779b9u) & mask;
 		int free_idx = -1;
-		for (uint32_t i = 0; i < g_shm_hdr->max_slots; ++i)
+		for (uint32_t step = 0; step < g_shm_hdr->max_slots; ++step)
 		{
+			const uint32_t i = (start + step) & mask;
 			if (g_shm_hdr->slots[i].state == kSlotEmpty)
 			{
 				free_idx = static_cast<int>(i);
@@ -206,8 +212,9 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 		}
 		if (free_idx < 0)
 		{
-			for (uint32_t i = 0; i < g_shm_hdr->max_slots; ++i)
+			for (uint32_t step = 0; step < g_shm_hdr->max_slots; ++step)
 			{
+				const uint32_t i = (start + step) & mask;
 				if (g_shm_hdr->slots[i].state == kSlotReady)
 				{
 					free_idx = static_cast<int>(i);
@@ -249,23 +256,35 @@ shm_cache_store_cb(void * /*user_ctx*/,
 
 	LWLockAcquire(g_shm_lock, LW_EXCLUSIVE);
 
-	/* If slab is full, reset ring and invalidate prior READY entries cleanly */
+	/* Wrap write cursor when reaching end of slab, and evict ONLY ready slots
+	 * whose byte range overlaps [off, off + aligned_len) (no full-cache cliff). */
 	if (static_cast<uint64_t>(g_shm_hdr->write_cursor) + aligned_len > g_shm_hdr->data_capacity)
 	{
 		g_shm_hdr->write_cursor = 0;
-		for (uint32_t i = 0; i < g_shm_hdr->max_slots; ++i)
+		++g_shm_hdr->ring_resets;
+	}
+	const uint32_t write_start = g_shm_hdr->write_cursor;
+	const uint32_t write_end = write_start + aligned_len;
+	for (uint32_t i = 0; i < g_shm_hdr->max_slots; ++i)
+	{
+		const YaapJitShmSlot &s = g_shm_hdr->slots[i];
+		if (s.state == kSlotReady)
 		{
-			if (g_shm_hdr->slots[i].state == kSlotReady)
+			const uint32_t s_start = s.obj_offset;
+			const uint32_t s_end = s.obj_offset + align8(s.obj_len);
+			if (s_start < write_end && write_start < s_end)
 				g_shm_hdr->slots[i].state = kSlotEmpty;
 		}
-		++g_shm_hdr->ring_resets;
 	}
 
 	int idx = find_slot_locked(g_shm_hdr, key_hash, kind_tag);
 	if (idx < 0)
 	{
-		for (uint32_t i = 0; i < g_shm_hdr->max_slots; ++i)
+		const uint32_t mask = g_shm_hdr->max_slots - 1u;
+		const uint32_t start = static_cast<uint32_t>((key_hash ^ (key_hash >> 32)) + kind_tag * 0x9e3779b9u) & mask;
+		for (uint32_t step = 0; step < g_shm_hdr->max_slots; ++step)
 		{
+			const uint32_t i = (start + step) & mask;
 			if (g_shm_hdr->slots[i].state == kSlotEmpty)
 			{
 				idx = static_cast<int>(i);

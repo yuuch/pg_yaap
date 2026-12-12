@@ -518,20 +518,117 @@ BuildAggJitPlan(const TupleDataLayout *layout,
 	return true;
 }
 
-static uint32_t
-ObserveAggLayoutCall(const TupleDataLayout *layout) noexcept
+struct LocalAggLayoutJitSlot {
+	uint64_t                   epoch = 0;
+	const TupleDataLayout     *layout_ptr = nullptr;
+	uint32_t                   row_width = 0;
+	uint16_t                   agg_count = 0;
+	uint16_t                   num_in_cols = 0;
+	uint64_t                   agg_sig_hash = 0;
+	uint64_t                   observed_rows = 0;
+	bool                       analyzed = false;
+	bool                       eligible = false;
+	bool                       compile_failed = false;
+	YaapCompiledAggGatherFn    gather_fn = nullptr;
+	YaapCompiledAggBatchPtrsFn batch_fn = nullptr;
+	uint16_t                   in_slots[kAggDeltaMaxAggs]{};
+	YaapAggJitDescABI          descs[kAggDeltaMaxAggs]{};
+};
+
+static inline uint64_t
+ComputeAggLayoutFastSig(const TupleDataLayout *layout) noexcept
 {
-	struct Slot { const TupleDataLayout *ptr; uint32_t row_w; uint16_t n_agg; uint32_t calls; };
-	static Slot ring[16]{};
-	static uint32_t next_slot = 0;
-	for (auto &e : ring)
+	uint64_t h = 14695981039346656037ULL;
+	h ^= layout->row_width;
+	h *= 1099511628211ULL;
+	h ^= layout->aggregate_count;
+	h *= 1099511628211ULL;
+	const TdcAggregateDesc *aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		if (e.ptr == layout && e.row_w == layout->row_width && e.n_agg == layout->aggregate_count)
-			return ++e.calls;
+		const uint64_t packed =
+			(static_cast<uint64_t>(aggs[a].kind)) |
+			(static_cast<uint64_t>(aggs[a].input_phys) << 8) |
+			(static_cast<uint64_t>(aggs[a].src_col_idx) << 16) |
+			(static_cast<uint64_t>(aggs[a].offset) << 32) |
+			(static_cast<uint64_t>(aggs[a].agg_flags) << 48);
+		h ^= packed ^ (static_cast<uint64_t>(aggs[a].filter_col_idx) << 24);
+		h *= 1099511628211ULL;
 	}
-	auto &dst = ring[next_slot++ & 15u];
-	dst = Slot{layout, layout->row_width, layout->aggregate_count, 1u};
-	return 1u;
+	return h;
+}
+
+static LocalAggLayoutJitSlot *
+ResolveLocalAggJitSlot(const TupleDataLayout *layout, uint16_t batch_rows) noexcept
+{
+	if (layout == nullptr || layout->aggregate_count < 2 || layout->aggregate_count > kAggDeltaMaxAggs)
+		return nullptr;
+	static constexpr uint32_t kCacheSlots = 32;
+	static LocalAggLayoutJitSlot cache[kCacheSlots]{};
+
+	const uint64_t cur_epoch = pg_yaap_jit_kernel_cache_epoch();
+	const uintptr_t raw = reinterpret_cast<uintptr_t>(layout);
+	const uint32_t idx0 = static_cast<uint32_t>((raw >> 5) ^ (raw >> 13)) & (kCacheSlots - 1u);
+	const uint32_t idx1 = (idx0 + 1u) & (kCacheSlots - 1u);
+	const uint64_t sig = ComputeAggLayoutFastSig(layout);
+
+	auto matches = [&](const LocalAggLayoutJitSlot &s) noexcept {
+		return s.epoch == cur_epoch &&
+			   s.layout_ptr == layout &&
+			   s.row_width == layout->row_width &&
+			   s.agg_count == layout->aggregate_count &&
+			   s.agg_sig_hash == sig;
+	};
+
+	LocalAggLayoutJitSlot *slot = nullptr;
+	if (matches(cache[idx0]))
+		slot = &cache[idx0];
+	else if (matches(cache[idx1]))
+		slot = &cache[idx1];
+	else
+	{
+		slot = (cache[idx0].epoch != cur_epoch || cache[idx0].observed_rows <= cache[idx1].observed_rows)
+			? &cache[idx0] : &cache[idx1];
+		*slot = LocalAggLayoutJitSlot{};
+		slot->epoch = cur_epoch;
+		slot->layout_ptr = layout;
+		slot->row_width = layout->row_width;
+		slot->agg_count = layout->aggregate_count;
+		slot->agg_sig_hash = sig;
+		slot->analyzed = true;
+		slot->eligible = BuildAggJitPlan(layout, slot->descs, slot->in_slots, slot->num_in_cols);
+	}
+
+	if (!slot->eligible || slot->compile_failed)
+		return nullptr;
+
+	slot->observed_rows += batch_rows;
+	if (slot->gather_fn == nullptr || slot->batch_fn == nullptr)
+	{
+		/* Count full 2048-row logical chunks rather than per-partition micro-batches
+		 * so 32-partition HashAggregate does not prematurely compile on chunk #1. */
+		const uint32_t equiv_chunks = static_cast<uint32_t>(
+			(slot->observed_rows + PIPELINE_DEFAULT_CHUNK_SIZE - 1u) / PIPELINE_DEFAULT_CHUNK_SIZE);
+		const bool should_compile = pg_yaap_jit_should_compile_adaptive(equiv_chunks);
+
+		YaapAggJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.row_width = slot->row_width;
+		req.agg_count = slot->agg_count;
+		req.num_in_cols = slot->num_in_cols;
+		req.aggs = slot->descs;
+
+		if (!pg_yaap_get_or_compile_agg_kernel(
+				&req, !should_compile, &slot->gather_fn, &slot->batch_fn) ||
+			slot->gather_fn == nullptr || slot->batch_fn == nullptr)
+		{
+			if (should_compile)
+				slot->compile_failed = true;
+			return nullptr;
+		}
+	}
+	return slot;
 }
 
 static bool
@@ -544,35 +641,17 @@ TryUpdateAggregatesJitGather(const TupleDataLayout *layout,
 {
 	if (!pg_yaap_jit_is_enabled())
 		return false;
-	YaapAggJitDescABI descs[kAggDeltaMaxAggs];
-	uint16_t in_slots[kAggDeltaMaxAggs];
-	uint16_t n_in = 0;
-	if (!BuildAggJitPlan(layout, descs, in_slots, n_in))
-		return false;
-
-	const uint32_t calls = ObserveAggLayoutCall(layout);
-	const bool should_compile = pg_yaap_jit_should_compile_adaptive(calls);
-
-	YaapAggJitRequest req{};
-	req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
-	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
-	req.row_width = layout->row_width;
-	req.agg_count = layout->aggregate_count;
-	req.num_in_cols = n_in;
-	req.aggs = descs;
-
-	YaapCompiledAggGatherFn gather_fn = nullptr;
-	if (!pg_yaap_get_or_compile_agg_kernel(&req, !should_compile, &gather_fn, nullptr) ||
-		gather_fn == nullptr)
+	LocalAggLayoutJitSlot *slot = ResolveLocalAggJitSlot(layout, count);
+	if (slot == nullptr || slot->gather_fn == nullptr)
 		return false;
 
 	YaapColumnSliceABI in_slices[kAggDeltaMaxAggs];
-	for (uint16_t c = 0; c < n_in; ++c)
-		in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, in_slots[c]);
+	for (uint16_t c = 0; c < slot->num_in_cols; ++c)
+		in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, slot->in_slots[c]);
 
 	YaapJitRuntimeContext jctx{};
 	jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
-	return gather_fn(&jctx, tdc_base, canonical_row_indices, in_slices, row_indices, count) == YAAP_JIT_STATUS_OK;
+	return slot->gather_fn(&jctx, tdc_base, canonical_row_indices, in_slices, row_indices, count) == YAAP_JIT_STATUS_OK;
 }
 
 static bool
@@ -584,35 +663,17 @@ TryUpdateAggregatesJitBatch(const TupleDataLayout *layout,
 {
 	if (!pg_yaap_jit_is_enabled())
 		return false;
-	YaapAggJitDescABI descs[kAggDeltaMaxAggs];
-	uint16_t in_slots[kAggDeltaMaxAggs];
-	uint16_t n_in = 0;
-	if (!BuildAggJitPlan(layout, descs, in_slots, n_in))
-		return false;
-
-	const uint32_t calls = ObserveAggLayoutCall(layout);
-	const bool should_compile = pg_yaap_jit_should_compile_adaptive(calls);
-
-	YaapAggJitRequest req{};
-	req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
-	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
-	req.row_width = layout->row_width;
-	req.agg_count = layout->aggregate_count;
-	req.num_in_cols = n_in;
-	req.aggs = descs;
-
-	YaapCompiledAggBatchPtrsFn batch_fn = nullptr;
-	if (!pg_yaap_get_or_compile_agg_kernel(&req, !should_compile, nullptr, &batch_fn) ||
-		batch_fn == nullptr)
+	LocalAggLayoutJitSlot *slot = ResolveLocalAggJitSlot(layout, count);
+	if (slot == nullptr || slot->batch_fn == nullptr)
 		return false;
 
 	YaapColumnSliceABI in_slices[kAggDeltaMaxAggs];
-	for (uint16_t c = 0; c < n_in; ++c)
-		in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, in_slots[c]);
+	for (uint16_t c = 0; c < slot->num_in_cols; ++c)
+		in_slices[c] = yaap::core::jit::BindReadColumnSlice(chunk, slot->in_slots[c]);
 
 	YaapJitRuntimeContext jctx{};
 	jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
-	return batch_fn(&jctx, row_ptrs, in_slices, row_indices, count) == YAAP_JIT_STATUS_OK;
+	return slot->batch_fn(&jctx, row_ptrs, in_slices, row_indices, count) == YAAP_JIT_STATUS_OK;
 }
 
 }  /* namespace */
@@ -1492,6 +1553,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 	{
 		if (row_indices != nullptr)
 		{
+			if (TryUpdateAggregatesJitGather(layout, tdc_base, canonical_row_indices, chunk, row_indices, count))
+				return;
 			UpdateAggregatesGatherGroupedGeneric(layout,
 				tdc_base,
 				row_width,
@@ -1504,6 +1567,8 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 		uint16_t seq_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 		for (uint16_t i = 0; i < count; ++i)
 			seq_rows[i] = i;
+		if (TryUpdateAggregatesJitGather(layout, tdc_base, canonical_row_indices, chunk, seq_rows, count))
+			return;
 		UpdateAggregatesGatherGroupedGeneric(layout,
 			tdc_base,
 			row_width,

@@ -456,12 +456,16 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				 const TupleDataLayout *build_key_layout,
 				 HashJoinMatchMode join_mode,
 				 bool has_residual_filter,
-				 bool allow_simple_filter)
+				 bool allow_simple_filter,
+				 const yaap::core::ExprProgram *residual_filter_prog,
+				 const HashJoinFilterInputDesc *filter_inputs,
+				 uint16_t n_filter_inputs)
 {
 	if (state.initialized)
 		return;
 	state.initialized = true;
 	state.output_column_count = output_column_count;
+	state.build_row_layout = build_row_layout;
 	state.resolved_output_columns.clear();
 	state.resolved_output_columns.resize(output_column_count);
 	bool has_none_output = false;
@@ -501,7 +505,6 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 	state.needs_build_row = has_right_output || has_filters;
 
 	if (has_none_output ||
-	    (has_filters && !allow_simple_filter) ||
 	    probe_layout == nullptr || build_key_layout == nullptr ||
 	    probe_layout->column_count != build_key_layout->column_count)
 		return;
@@ -514,7 +517,146 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		join_mode == HashJoinMatchMode::BUILD_SEMI ||
 		join_mode == HashJoinMatchMode::BUILD_ANTI;
 
-	if (probe_layout->column_count == 1)
+	/* Try lowering multi-predicate / rich-type residual filters into JIT residual predicates */
+	std::vector<YaapJoinResidualFilterABI> jit_residual_filters;
+	std::vector<uint16_t> jit_filter_probe_slots;
+	bool jit_filter_uses_dec = false;
+	bool can_jit_residual_filter = false;
+	if (has_filters && !allow_simple_filter && batch_mode_ok &&
+		residual_filter_prog != nullptr && filter_inputs != nullptr &&
+		n_filter_inputs > 0 && build_row_layout != nullptr)
+	{
+		const auto exprs = residual_filter_prog->ExprsView();
+		const auto steps = residual_filter_prog->StepsView();
+		const auto fbs = residual_filter_prog->FuncBindingsView();
+		if (!exprs.empty() && exprs.size() <= 8)
+		{
+			bool ok_all = true;
+			for (const auto &ed : exprs)
+			{
+				if (ed.n_steps != 1 || static_cast<size_t>(ed.first_step_idx) >= steps.size())
+				{
+					ok_all = false;
+					break;
+				}
+				const auto &st = steps[ed.first_step_idx];
+				if (st.kind != yaap::core::StepKind::CALL_SCALAR ||
+					st.n_args != 2 || st.out.slot != ed.output_slot ||
+					st.func_binding_idx >= fbs.size())
+				{
+					ok_all = false;
+					break;
+				}
+				const auto &fb = fbs[st.func_binding_idx];
+				if (fb.provider != yaap::core::FunctionProviderKind::NATIVE)
+				{
+					ok_all = false;
+					break;
+				}
+				YaapJoinColKind jck = YAAP_JOIN_COL_INT64;
+				bool is_dec_cmp = false;
+				switch (fb.native_kernel_id)
+				{
+					case yaap::core::NativeKernelId::kCmpU8:  jck = YAAP_JOIN_COL_UINT8;   break;
+					case yaap::core::NativeKernelId::kCmpI16: jck = YAAP_JOIN_COL_INT16;   break;
+					case yaap::core::NativeKernelId::kCmpI32: jck = YAAP_JOIN_COL_INT32;   break;
+					case yaap::core::NativeKernelId::kCmpU32: jck = YAAP_JOIN_COL_UINT32;  break;
+					case yaap::core::NativeKernelId::kCmpI64: jck = YAAP_JOIN_COL_INT64;   break;
+					case yaap::core::NativeKernelId::kCmpDec: jck = YAAP_JOIN_COL_INT64; is_dec_cmp = true; break;
+					case yaap::core::NativeKernelId::kCmpF64: jck = YAAP_JOIN_COL_FLOAT64; break;
+					default: ok_all = false; break;
+				}
+				if (!ok_all)
+					break;
+				const auto &bd = (st.bind_data.kind == yaap::core::BindDataKind::CMP) ? st.bind_data : fb.bind_data;
+				if (bd.kind != yaap::core::BindDataKind::CMP)
+				{
+					ok_all = false;
+					break;
+				}
+				yaap::core::CmpKind cmp = static_cast<yaap::core::CmpKind>(bd.sub_op);
+				if (static_cast<uint8_t>(cmp) > static_cast<uint8_t>(yaap::core::CmpKind::GE))
+				{
+					ok_all = false;
+					break;
+				}
+				const uint16_t s0 = st.inline_args[0].slot;
+				const uint16_t s1 = st.inline_args[1].slot;
+				if (s0 >= n_filter_inputs || s1 >= n_filter_inputs ||
+					filter_inputs[s0].side == filter_inputs[s1].side)
+				{
+					ok_all = false;
+					break;
+				}
+				const HashJoinFilterInputDesc &in0 = filter_inputs[s0];
+				const HashJoinFilterInputDesc &in1 = filter_inputs[s1];
+				if (in0.source_phys != in0.storage_phys || in1.source_phys != in1.storage_phys ||
+					yaap::core::CanonicalBankType(in0.storage_phys) != yaap::core::CanonicalBankType(in1.storage_phys))
+				{
+					ok_all = false;
+					break;
+				}
+				const auto bank = yaap::core::CanonicalBankType(in0.storage_phys);
+				if (is_dec_cmp)
+				{
+					if (bank != yaap::core::PhysicalType::INT64 ||
+						in0.numeric_scale != in1.numeric_scale)
+					{
+						ok_all = false;
+						break;
+					}
+					jit_filter_uses_dec = true;
+				}
+				else if (in0.is_decimal() || in1.is_decimal() || in0.source_is_decimal() || in1.source_is_decimal())
+				{
+					ok_all = false;
+					break;
+				}
+
+				const bool probe_on_0 = (in0.side == HashJoinOutputSide::LEFT);
+				const HashJoinFilterInputDesc &p_in = probe_on_0 ? in0 : in1;
+				const HashJoinFilterInputDesc &b_in = probe_on_0 ? in1 : in0;
+				if (!probe_on_0)
+				{
+					switch (cmp)
+					{
+						case yaap::core::CmpKind::LT: cmp = yaap::core::CmpKind::GT; break;
+						case yaap::core::CmpKind::LE: cmp = yaap::core::CmpKind::GE; break;
+						case yaap::core::CmpKind::GT: cmp = yaap::core::CmpKind::LT; break;
+						case yaap::core::CmpKind::GE: cmp = yaap::core::CmpKind::LE; break;
+						default: break;
+					}
+				}
+				if (p_in.input_chunk_slot >= kDataChunkMaxSlots)
+				{
+					ok_all = false;
+					break;
+				}
+				uint16_t b_col_idx = UINT16_MAX;
+				const TdcColumnDesc *b_col = FindRightColumnBySlotAndKind(
+					build_row_layout, b_in.input_chunk_slot, b_in.source_phys, &b_col_idx);
+				if (b_col == nullptr)
+				{
+					ok_all = false;
+					break;
+				}
+				jit_filter_probe_slots.push_back(p_in.input_chunk_slot);
+				YaapJoinResidualFilterABI rf{};
+				rf.cmp_op = static_cast<uint8_t>(cmp);
+				rf.col_kind = static_cast<uint8_t>(jck);
+				rf.probe_col_idx = 0; /* Remapped below once key probe_slots are finalized */
+				rf.build_col_idx = b_col_idx;
+				rf.build_col_offset = b_col->offset;
+				jit_residual_filters.push_back(rf);
+			}
+			can_jit_residual_filter = ok_all && !jit_residual_filters.empty();
+		}
+	}
+
+	if (has_filters && !allow_simple_filter && !can_jit_residual_filter)
+		return;
+
+	if (!can_jit_residual_filter && probe_layout->column_count == 1)
 	{
 		const TdcColumnDesc &probe_col = probe_layout->columns[0];
 		const TdcColumnDesc &build_col = build_key_layout->columns[0];
@@ -533,7 +675,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		state.fast_inner_enabled = !has_filters && (join_mode == HashJoinMatchMode::INNER);
 		state.fast_batch_enabled = batch_mode_ok;
 	}
-	else if (probe_layout->column_count == 2 && batch_mode_ok)
+	else if (!can_jit_residual_filter && probe_layout->column_count == 2 && batch_mode_ok)
 	{
 		const TdcColumnDesc &p0 = probe_layout->columns[0];
 		const TdcColumnDesc &p1 = probe_layout->columns[1];
@@ -554,12 +696,23 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 		}
 	}
 	if (!state.fast_batch_enabled && batch_mode_ok &&
-	    probe_layout->column_count >= 2 && probe_layout->column_count <= 16)
+	    probe_layout->column_count >= (can_jit_residual_filter ? 1u : 2u) &&
+	    probe_layout->column_count <= 16)
 	{
 		bool all_supported = true;
 		std::vector<YaapJoinKeyColABI> keys;
 		std::vector<uint16_t> probe_slots;
 		keys.reserve(probe_layout->column_count);
+		auto map_probe_slot = [&](uint16_t chunk_slot) -> uint16_t {
+			for (uint16_t s = 0; s < probe_slots.size(); ++s)
+			{
+				if (probe_slots[s] == chunk_slot)
+					return s;
+			}
+			const uint16_t idx = static_cast<uint16_t>(probe_slots.size());
+			probe_slots.push_back(chunk_slot);
+			return idx;
+		};
 		for (uint16_t k = 0; k < probe_layout->column_count; ++k)
 		{
 			const TdcColumnDesc &pc = probe_layout->columns[k];
@@ -578,28 +731,28 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 				all_supported = false;
 				break;
 			}
-			uint16_t p_idx = UINT16_MAX;
-			for (uint16_t s = 0; s < probe_slots.size(); ++s)
-			{
-				if (probe_slots[s] == pc.src_col_idx) { p_idx = s; break; }
-			}
-			if (p_idx == UINT16_MAX)
-			{
-				p_idx = static_cast<uint16_t>(probe_slots.size());
-				probe_slots.push_back(pc.src_col_idx);
-			}
 			YaapJoinKeyColABI jk{};
 			jk.col_kind = static_cast<uint8_t>(pc.kind);
-			jk.probe_col_idx = p_idx;
+			jk.probe_col_idx = map_probe_slot(pc.src_col_idx);
 			jk.build_key_col_idx = k;
 			jk.build_key_offset = bc.offset;
 			keys.push_back(jk);
+		}
+		if (all_supported && can_jit_residual_filter)
+		{
+			for (size_t f = 0; f < jit_residual_filters.size(); ++f)
+				jit_residual_filters[f].probe_col_idx = map_probe_slot(jit_filter_probe_slots[f]);
+			if (probe_slots.size() > 16)
+				all_supported = false;
 		}
 		if (all_supported && !keys.empty())
 		{
 			state.fast_key_kind = 4;
 			state.build_key_layout = build_key_layout;
+			state.jit_filter_uses_decimal = can_jit_residual_filter && jit_filter_uses_dec;
 			state.jit_keys = std::move(keys);
+			if (can_jit_residual_filter)
+				state.jit_filters = std::move(jit_residual_filters);
 			state.jit_probe_slots = std::move(probe_slots);
 			state.fast_batch_enabled = true;
 		}
@@ -1053,10 +1206,15 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 
 	const bool build_has_validity_early =
 		(state.build_key_layout != nullptr && state.build_key_layout->validity_width > 0);
+	const bool build_row_has_validity_early =
+		(!state.jit_filters.empty() && state.build_row_layout != nullptr &&
+		 state.build_row_layout->validity_width > 0);
 	YaapColumnSliceABI jit_probe_slices[16];
 	if (state.fast_key_kind == 4)
 	{
 		if (!pg_yaap_jit_is_enabled() || state.jit_compile_failed || state.jit_probe_slots.size() > 16)
+			return false;
+		if (state.jit_filter_uses_decimal && yaap::core::decimal_special::Seen())
 			return false;
 		++state.jit_observed_chunks;
 		if (state.jit_hash_batch_fn == nullptr || state.jit_match_key_fn == nullptr)
@@ -1066,14 +1224,16 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			jreq.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
 			jreq.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
 			jreq.build_key_has_validity = build_has_validity_early ? 1u : 0u;
-			jreq.build_row_has_validity = 0u;
+			jreq.build_row_has_validity = build_row_has_validity_early ? 1u : 0u;
 			jreq.build_key_validity_offset = build_has_validity_early
 				? TupleDataLayoutValidityOffset(state.build_key_layout) : 0u;
+			jreq.build_row_validity_offset = build_row_has_validity_early
+				? TupleDataLayoutValidityOffset(state.build_row_layout) : 0u;
 			jreq.num_keys = static_cast<uint16_t>(state.jit_keys.size());
-			jreq.num_filters = 0u;
+			jreq.num_filters = static_cast<uint16_t>(state.jit_filters.size());
 			jreq.num_probe_cols = static_cast<uint16_t>(state.jit_probe_slots.size());
 			jreq.keys = state.jit_keys.data();
-			jreq.filters = nullptr;
+			jreq.filters = state.jit_filters.empty() ? nullptr : state.jit_filters.data();
 			if (!pg_yaap_get_or_compile_join_probe_kernel(
 					&jreq, !should_compile, &state.jit_hash_batch_fn, &state.jit_match_key_fn,
 					nullptr, &state.jit_probe_batch_fn))
@@ -1084,7 +1244,12 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			}
 		}
 		for (size_t s = 0; s < state.jit_probe_slots.size(); ++s)
+		{
 			jit_probe_slices[s] = yaap::core::jit::BindReadColumnSlice(in, state.jit_probe_slots[s]);
+			if (state.jit_filter_uses_decimal &&
+				(jit_probe_slices[s].flags & YAAP_COL_SLICE_FLAG_DEC_MAY_SPECIAL) != 0)
+				return false;
+		}
 	}
 
 	const bool use_simple_filter = (simple_filter != nullptr && simple_filter->active);
@@ -1535,9 +1700,10 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 		return true;
 	}
 
-	auto key_matches = [&](const uint8_t *kptr, uint16_t probe_phys, int64_t pk0, int32_t pk1) -> bool {
+	const bool jit_has_residual_filters = (state.fast_key_kind == 4 && !state.jit_filters.empty());
+	auto key_matches = [&](const uint8_t *kptr, const uint8_t *rptr_for_jit, uint16_t probe_phys, int64_t pk0, int32_t pk1) -> bool {
 		if (state.fast_key_kind == 4)
-			return state.jit_match_key_fn(jit_probe_slices, probe_phys, kptr, nullptr) != 0;
+			return state.jit_match_key_fn(jit_probe_slices, probe_phys, kptr, rptr_for_jit) != 0;
 		if (build_has_validity)
 		{
 			if (TupleDataLayoutColumnIsNull(state.build_key_layout, kptr, 0))
@@ -1597,11 +1763,22 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 				TupleDataCollection *ktdc = nullptr;
 				const uint8_t *kptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
 					segment_count, batch_row_count, key_refs, cur, &ktdc);
-				if (key_matches(kptr, phys, pk0, pk1))
+				const TupleDataCollection *rtdc = nullptr;
+				const uint8_t *rptr = nullptr;
+				if (jit_has_residual_filters)
 				{
-					const TupleDataCollection *rtdc = nullptr;
-					const uint8_t *rptr = nullptr;
-					if (need_row_ptr)
+					if (keys_same_as_rows) { rtdc = ktdc; rptr = kptr; }
+					else
+					{
+						TupleDataCollection *rt = nullptr;
+						rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+							segment_count, batch_row_count, row_refs, cur, &rt);
+						rtdc = rt;
+					}
+				}
+				if (key_matches(kptr, rptr, phys, pk0, pk1))
+				{
+					if (need_row_ptr && !jit_has_residual_filters)
 					{
 						if (keys_same_as_rows)
 						{
@@ -1935,11 +2112,22 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 					TupleDataCollection *ktdc = nullptr;
 					const uint8_t *kptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
 						segment_count, batch_row_count, key_refs, cur, &ktdc);
-					if (key_matches(kptr, phys_arr[i], pk0, pk1))
+					const TupleDataCollection *rtdc = nullptr;
+					const uint8_t *rptr = nullptr;
+					if (jit_has_residual_filters)
 					{
-						const TupleDataCollection *rtdc = nullptr;
-						const uint8_t *rptr = nullptr;
-						if (need_row_ptr)
+						if (keys_same_as_rows) { rtdc = ktdc; rptr = kptr; }
+						else
+						{
+							TupleDataCollection *rt = nullptr;
+							rptr = ResolveBatchRowCached(segment_tdcs, segment_caps,
+								segment_count, batch_row_count, row_refs, cur, &rt);
+							rtdc = rt;
+						}
+					}
+					if (key_matches(kptr, rptr, phys_arr[i], pk0, pk1))
+					{
+						if (need_row_ptr && !jit_has_residual_filters)
 						{
 							if (keys_same_as_rows)
 							{

@@ -54,4 +54,7 @@ bool pg_yaap_get_or_compile_join_probe_kernel(
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;
 
+/* Monotonic epoch bumped whenever compiled kernel caches are cleared. */
+uint64_t pg_yaap_jit_kernel_cache_epoch() noexcept;
+
 }  // namespace pg_yaap

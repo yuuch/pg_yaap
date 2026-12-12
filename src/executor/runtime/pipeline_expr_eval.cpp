@@ -127,12 +127,13 @@ TryExecuteExprJit(ExecCtx &ctx,
 			all_dense_nonnull = false;
 	}
 
-	/* Check runtime params nullability if dense fast path is being considered */
-	if (all_dense_nonnull && ctx.runtime_params.count > 0 && ctx.runtime_params.entries != nullptr)
+	/* Check runtime params nullability only for params actually referenced by this plan */
+	if (all_dense_nonnull && !plan.used_param_indices.empty() && ctx.runtime_params.entries != nullptr)
 	{
-		for (uint32_t p = 0; p < ctx.runtime_params.count; ++p)
+		for (uint32_t p : plan.used_param_indices)
 		{
-			if (ctx.runtime_params.entries[p].is_null ||
+			if (p >= ctx.runtime_params.count ||
+				ctx.runtime_params.entries[p].is_null ||
 				(plan.uses_decimal && ctx.runtime_params.entries[p].is_decimal_special))
 			{
 				all_dense_nonnull = false;
@@ -479,11 +480,12 @@ TryEvalFusedFilterProjectionJit(ExecCtx &ctx,
 			(in_slices[i].flags & YAAP_COL_SLICE_FLAG_ALL_VALID) == 0)
 			all_dense_nonnull = false;
 	}
-	if (all_dense_nonnull && ctx.runtime_params.count > 0 && ctx.runtime_params.entries != nullptr)
+	if (all_dense_nonnull && !plan.used_param_indices.empty() && ctx.runtime_params.entries != nullptr)
 	{
-		for (uint32_t p = 0; p < ctx.runtime_params.count; ++p)
+		for (uint32_t p : plan.used_param_indices)
 		{
-			if (ctx.runtime_params.entries[p].is_null ||
+			if (p >= ctx.runtime_params.count ||
+				ctx.runtime_params.entries[p].is_null ||
 				(plan.uses_decimal && ctx.runtime_params.entries[p].is_decimal_special))
 			{
 				all_dense_nonnull = false;
