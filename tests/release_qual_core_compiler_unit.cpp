@@ -776,7 +776,31 @@ TestOptimizerRewriteInvariants()
 	}
 
 	/* 6. Non-inner joins (JOIN_MARK and JOIN_ANTI for NULL NOT IN (SELECT ...))
-	 *    must preserve their NULL-bearing join conditions (e.g. IS NOT FALSE(NULL = id)). */
+	 *    must preserve their RHS references in join conditions before PushJoinConditionFilters.
+	 *    - On null-aware JOIN_MARK, NULL = id stays in join->conditions.
+	 *    - On JOIN_ANTI, IS NOT FALSE(NULL = id) retains its inner_t reference and is pushed
+	 *      to the right child (leaving join->conditions empty, never stuck as Boolean(true)). */
+	{
+		auto left = make_get(1, "outer_t", 1);
+		auto right = make_get(2, "inner_t", 1);
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
+		join->null_aware_mark = true;
+		join->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"inner_t", "inner_t_c0", LogicalType::Integer())));
+		join->children.push_back(std::move(left));
+		join->children.push_back(std::move(right));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(join));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *mj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
+		assert(mj->conditions.size() == 1);
+		assert(mj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+	}
 	{
 		auto left = make_get(1, "outer_t", 1);
 		auto right = make_get(2, "inner_t", 1);
@@ -798,8 +822,8 @@ TestOptimizerRewriteInvariants()
 		auto out = fp.Optimize(std::move(join));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		const auto *aj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
-		assert(aj->conditions.size() == 1);
-		assert(aj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+		assert(aj->conditions.empty());
+		assert(aj->children[1]->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
 	}
 
 	/* 7. Filter conjunct cost ordering: cheaper predicate runs before heavy arithmetic chain. */
