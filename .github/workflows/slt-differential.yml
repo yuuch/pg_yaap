@@ -58,6 +58,7 @@ jobs:
 
       - name: Install PostgreSQL 18 & build toolchain
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release meson ninja-build \
             clang llvm-dev libclang-dev pkg-config
@@ -130,6 +131,7 @@ jobs:
 
       - name: Install PostgreSQL 18 runtime
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates gnupg lsb-release
           sudo install -d /usr/share/postgresql-common/pgdg

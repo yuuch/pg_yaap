@@ -1006,8 +1006,13 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& e : j->conditions) {
-                FoldConstantNullExpr(e);
+            /* Preserve NULL-bearing conditions on null-aware MARK joins (e.g.
+             * CAST(NULL AS INT) NOT IN (SELECT id FROM t)) so the join retains
+             * its key equality and distinguishes empty vs non-empty build sides. */
+            if (j->join_type != JOIN_MARK && !j->null_aware_mark) {
+                for (auto& e : j->conditions) {
+                    FoldConstantNullExpr(e);
+                }
             }
             break;
         }
@@ -2377,13 +2382,80 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
     return plan;
 }
 
+uint32_t EstimateConjunctEvalCost(const Expression* expr) {
+    if (!expr) {
+        return 0;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_COLUMN_REF:
+            return 1;
+        case ExpressionType::BOUND_CAST:
+            return 2 + EstimateConjunctEvalCost(static_cast<const BoundCastExpression*>(expr)->child.get());
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            uint32_t cost = 1;
+            for (const auto& ch : conj->children) {
+                cost += EstimateConjunctEvalCost(ch.get());
+            }
+            return cost;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            uint32_t cost = 2 + EstimateConjunctEvalCost(c->else_expr.get());
+            for (const auto& chk : c->case_checks) {
+                cost += EstimateConjunctEvalCost(chk.when_expr.get()) +
+                        EstimateConjunctEvalCost(chk.then_expr.get());
+            }
+            return cost;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            const std::string& n = fn->function_name;
+            const bool heavy_arith = (n == "*" || n == "/" || n == "%" || n == "+" || n == "-");
+            uint32_t cost = heavy_arith ? 3 : 2;
+            for (const auto& ch : fn->children) {
+                cost += EstimateConjunctEvalCost(ch.get());
+            }
+            return cost;
+        }
+        default:
+            return 4;
+    }
+}
+
+void OrderFilterConjunctsInPlan(LogicalOperator* op) {
+    if (!op) {
+        return;
+    }
+    auto sort_vec = [](std::vector<std::unique_ptr<Expression>>& exprs) {
+        if (exprs.size() <= 1) {
+            return;
+        }
+        std::stable_sort(exprs.begin(), exprs.end(),
+                         [](const std::unique_ptr<Expression>& a, const std::unique_ptr<Expression>& b) {
+                             return EstimateConjunctEvalCost(a.get()) < EstimateConjunctEvalCost(b.get());
+                         });
+    };
+    if (op->type == LogicalOperatorType::LOGICAL_FILTER) {
+        sort_vec(static_cast<LogicalFilter*>(op)->expressions);
+    } else if (op->type == LogicalOperatorType::LOGICAL_GET) {
+        sort_vec(static_cast<LogicalGet*>(op)->filters);
+    }
+    for (auto& ch : op->children) {
+        OrderFilterConjunctsInPlan(ch.get());
+    }
+}
+
 std::unique_ptr<LogicalOperator> FilterPushdown::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) {
         return nullptr;
     }
     FoldConstantNullExpressionsInPlan(plan.get());
     CheckMarkToSemi(plan.get(), {});
-    return Rewrite(std::move(plan));
+    plan = Rewrite(std::move(plan));
+    OrderFilterConjunctsInPlan(plan.get());
+    return plan;
 }
 
 } // namespace yaap

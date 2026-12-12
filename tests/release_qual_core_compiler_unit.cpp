@@ -774,6 +774,66 @@ TestOptimizerRewriteInvariants()
 		assert(op_proj->expressions[2]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		assert(!static_cast<const yaap::BoundConstantExpression *>(op_proj->expressions[2].get())->IsNull());
 	}
+
+	/* 6. Null-aware JOIN_MARK must preserve NULL = rhs condition (for NULL NOT IN (SELECT ...)). */
+	{
+		auto left = make_get(1, "outer_t", 1);
+		auto right = make_get(2, "inner_t", 1);
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
+		join->null_aware_mark = true;
+		join->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"inner_t", "inner_t_c0", LogicalType::Integer())));
+		join->children.push_back(std::move(left));
+		join->children.push_back(std::move(right));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(join));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *mj = static_cast<const yaap::LogicalComparisonJoin *>(out.get());
+		assert(mj->conditions.size() == 1);
+		assert(mj->conditions[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+	}
+
+	/* 7. Filter conjunct cost ordering: cheaper predicate runs before heavy arithmetic chain. */
+	{
+		auto g = make_get(1, "big_fact", 2);
+		auto mul1 = make_fn("*", LogicalType::Integer());
+		mul1->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"big_fact", "big_fact_c0", LogicalType::Integer()));
+		mul1->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"big_fact", "big_fact_c1", LogicalType::Integer()));
+		auto mul2 = make_fn("*", LogicalType::Integer());
+		mul2->children.push_back(std::move(mul1));
+		mul2->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(77, "77")));
+		auto heavy = make_fn("is_not_null", LogicalType::Boolean());
+		heavy->children.push_back(std::move(mul2));
+
+		auto light = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"big_fact", "big_fact_c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(std::move(heavy));
+		flt->expressions.push_back(std::move(light));
+		flt->children.push_back(std::move(g));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(flt));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		const auto *of = static_cast<const yaap::LogicalFilter *>(out.get());
+		assert(of->expressions.size() == 2);
+		assert(static_cast<const yaap::BoundFunctionExpression *>(of->expressions[0].get())->function_name == "=");
+		assert(static_cast<const yaap::BoundFunctionExpression *>(of->expressions[1].get())->function_name == "is_not_null");
+	}
 }
 
 static void
