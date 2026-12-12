@@ -2159,6 +2159,188 @@ yaap_llvmjit_compile_pic_micro_kernel(const YaapPicMicroProgramRequest *req,
 	return true;
 }
 
+static bool
+yaap_llvmjit_compile_fused_preagg_kernel(const YaapFusedPreAggJitRequest *req,
+										 YaapFusedPreAggCompileResult *out,
+										 char *err_buf,
+										 size_t err_buf_len)
+{
+	if (req == nullptr || out == nullptr || req->aggs == nullptr || req->num_aggs == 0)
+	{
+		write_err(err_buf, err_buf_len, "invalid fused Pre-Agg JIT compile request");
+		return false;
+	}
+	if (req->abi_version != YAAP_JIT_RUNTIME_ABI_VERSION)
+	{
+		write_err(err_buf, err_buf_len, "YaapFusedPreAggJitRequest ABI version mismatch");
+		return false;
+	}
+	if (req->mode > YAAP_PREAGG_L1_HASH_TABLE)
+	{
+		write_err(err_buf, err_buf_len, "unsupported YaapFusedPreAggMode");
+		return false;
+	}
+	if ((req->mode == YAAP_PREAGG_PERFECT_HASH && (req->group_keys == nullptr || req->num_group_keys == 0 || req->num_group_keys > 2)) ||
+		(req->mode == YAAP_PREAGG_L1_HASH_TABLE && (req->group_keys == nullptr || req->num_group_keys == 0)))
+	{
+		write_err(err_buf, err_buf_len, "invalid group_keys for fused Pre-Agg mode");
+		return false;
+	}
+	for (uint32_t i = 0; i < req->num_insts; ++i)
+	{
+		const YaapMicroInstABI &inst = req->insts[i];
+		const bool is_str_imm =
+			(inst.op == YAAP_MICRO_STR_PREFIX_CONST12 ||
+			 inst.op == YAAP_MICRO_STR_EQ_CONST12 ||
+			 inst.op == YAAP_MICRO_STR_EQ_TRIM_CONST12);
+		const bool is_jump =
+			(inst.op == YAAP_MICRO_JUMP ||
+			 inst.op == YAAP_MICRO_JUMP_IF_NOT_TRUE ||
+			 inst.op == YAAP_MICRO_JUMP_IF_VALID ||
+			 inst.op == YAAP_MICRO_JUMP_IF_BOOL_DONE);
+		if (inst.op != YAAP_MICRO_JUMP &&
+			inst.op != YAAP_MICRO_JUMP_IF_NOT_TRUE &&
+			inst.op != YAAP_MICRO_JUMP_IF_VALID &&
+			inst.dst_reg >= req->num_regs)
+		{
+			write_err(err_buf, err_buf_len, "fused Pre-Agg micro dst_reg exceeds num_regs");
+			return false;
+		}
+		if (!is_str_imm && inst.op != YAAP_MICRO_JUMP &&
+			(inst.src0_reg >= req->num_regs ||
+			 (!is_jump && inst.src1_reg >= req->num_regs)))
+		{
+			write_err(err_buf, err_buf_len, "fused Pre-Agg micro src_reg exceeds num_regs");
+			return false;
+		}
+		if (is_jump && (inst.imm_u32 <= i || inst.imm_u32 > req->num_insts))
+		{
+			write_err(err_buf, err_buf_len, "fused Pre-Agg forward jump out of bounds");
+			return false;
+		}
+	}
+
+	std::memset(out, 0, sizeof(*out));
+	const auto t_start = std::chrono::steady_clock::now();
+
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	std::string llvm_err;
+	uint64_t init_ns = 0;
+	if (!ensure_singleton_engine_locked(&init_ns, &llvm_err))
+	{
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
+		return false;
+	}
+
+	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
+	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_fused_preagg_request(req) : 0ULL;
+	char dense_name[128];
+	char general_name[128];
+	if (use_obj_cache)
+	{
+		std::snprintf(dense_name, sizeof(dense_name), "yaap_fpa_%016llx_d",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(general_name, sizeof(general_name), "yaap_fpa_%016llx_g",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t d_addr = 0, g_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash, YAAP_JIT_OBJ_FUSED_PREAGG,
+			dense_name, &d_addr, general_name, &g_addr,
+			&hit_handle, &link_ns, &llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->dense_nonnull_fn = reinterpret_cast<YaapCompiledFusedPreAggFn>(static_cast<uintptr_t>(d_addr));
+			out->general_fn = reinterpret_cast<YaapCompiledFusedPreAggFn>(static_cast<uintptr_t>(g_addr));
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(dense_name, sizeof(dense_name), "pg_yaap_fused_preagg_dense_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(general_name, sizeof(general_name), "pg_yaap_fused_preagg_general_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
+	const auto t_ir_start = std::chrono::steady_clock::now();
+	LLVMOrcThreadSafeContextRef tsc = nullptr;
+	LLVMContextRef lc = nullptr;
+	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
+	{
+		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_FUSED_PREAGG : 0u);
+		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
+		return false;
+	}
+
+	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_fused_preagg", lc);
+	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
+	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
+
+	if (build_pic_micro_kernel_v2_fn(mod, nullptr, dense_name, /*dense_nonnull=*/true, req) == nullptr ||
+		build_pic_micro_kernel_v2_fn(mod, nullptr, general_name, /*dense_nonnull=*/false, req) == nullptr)
+	{
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		write_err(err_buf, err_buf_len, "failed to build fused Pre-Agg LLVM IR");
+		return false;
+	}
+
+	const auto t_ir_end = std::chrono::steady_clock::now();
+	const uint64_t ir_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_ir_end - t_ir_start).count());
+
+	uint64_t dense_addr = 0;
+	uint64_t general_addr = 0;
+	uint64_t opt_ns = 0;
+	uint64_t codegen_ns = 0;
+	YaapOrcModuleHandle *handle = nullptr;
+
+	if (!optimize_and_link_module_locked(mod,
+										 tsc,
+										 req->opt_tier,
+										 dense_name,
+										 &dense_addr,
+										 general_name,
+										 &general_addr,
+										 &handle,
+										 &opt_ns,
+										 &codegen_ns,
+										 &llvm_err,
+										 key_hash,
+										 use_obj_cache ? YAAP_JIT_OBJ_FUSED_PREAGG : 0u))
+	{
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
+		return false;
+	}
+
+	const auto t_end = std::chrono::steady_clock::now();
+	out->context = handle;
+	out->dense_nonnull_fn =
+		reinterpret_cast<YaapCompiledFusedPreAggFn>(static_cast<uintptr_t>(dense_addr));
+	out->general_fn =
+		reinterpret_cast<YaapCompiledFusedPreAggFn>(static_cast<uintptr_t>(general_addr));
+	out->compile_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+	out->engine_init_ns = init_ns;
+	out->ir_build_ns = ir_ns;
+	out->opt_pass_ns = opt_ns;
+	out->codegen_link_ns = codegen_ns;
+	return true;
+}
+
 }  // namespace
 
 extern "C" YAAP_JIT_EXPORT bool
@@ -2183,5 +2365,6 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->compile_agg_kernel = yaap_llvmjit_compile_agg_kernel;
 	out_vtable->compile_join_probe_kernel = yaap_llvmjit_compile_join_probe_kernel;
 	out_vtable->set_object_cache_callbacks = yaap_llvmjit_set_object_cache_callbacks;
+	out_vtable->compile_fused_preagg_kernel = yaap_llvmjit_compile_fused_preagg_kernel;
 	return true;
 }

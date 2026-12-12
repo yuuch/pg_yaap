@@ -424,6 +424,58 @@ PushChunkThroughPipeline(ExecCtx &ctx,
 			}
 		}
 
+		/* Step 2: Cross-operator fused [Filter?] -> [Projection?] -> Aggregate Sink fast path. */
+		if (cur_chunk->logical_count() > 0)
+		{
+			ExecFilter *flt_op = nullptr;
+			ExecProjection *prj_op = nullptr;
+			ExprEvalScratchState *flt_scratch = nullptr;
+			ExprEvalScratchState *prj_scratch = nullptr;
+			if (op->type() == ExecOperatorType::FILTER &&
+				cur_idx + 2 == n_ops &&
+				pipeline.ops[cur_idx + 1]->type() == ExecOperatorType::PROJECTION)
+			{
+				flt_op = static_cast<ExecFilter *>(op);
+				prj_op = static_cast<ExecProjection *>(pipeline.ops[cur_idx + 1]);
+				flt_scratch = &static_cast<FilterOperatorState &>(*run.local_ops[cur_idx]).eval_state;
+				prj_scratch = &static_cast<ProjectionOperatorState &>(*run.local_ops[cur_idx + 1]).eval_state;
+			}
+			else if (op->type() == ExecOperatorType::PROJECTION && cur_idx + 1 == n_ops)
+			{
+				prj_op = static_cast<ExecProjection *>(op);
+				prj_scratch = &static_cast<ProjectionOperatorState &>(*run.local_ops[cur_idx]).eval_state;
+			}
+			else if (op->type() == ExecOperatorType::FILTER && cur_idx + 1 == n_ops)
+			{
+				flt_op = static_cast<ExecFilter *>(op);
+				flt_scratch = &static_cast<FilterOperatorState &>(*run.local_ops[cur_idx]).eval_state;
+			}
+
+			if (flt_scratch != nullptr || prj_scratch != nullptr)
+			{
+				OperatorSinkInput sink_in{*shared.global_sink, *run.local_sink};
+				uint64_t matched_rows = 0;
+				instr_time start{};
+				if (timing)
+					INSTR_TIME_SET_CURRENT(start);
+				if (pipeline.sink->TrySinkFusedFilterProjection(
+						ctx, *cur_chunk, sink_in, flt_scratch, prj_scratch, &matched_rows))
+				{
+					if (inst)
+					{
+						if (flt_op != nullptr)
+							RecordOpStatsLocal(ctx, run, flt_op, matched_rows, false, start);
+						if (prj_op != nullptr)
+							RecordOpStatsLocal(ctx, run, prj_op, matched_rows, false, start);
+						RecordOpStatsLocal(ctx, run, pipeline.sink, matched_rows, timing, start);
+					}
+					if (!backtrack())
+						return PushResult::NEED_MORE_INPUT;
+					continue;
+				}
+			}
+		}
+
 		/* Phase 1: Fused Filter -> Projection JIT fast path. */
 		if (op->type() == ExecOperatorType::FILTER &&
 		    cur_idx + 1 < n_ops &&

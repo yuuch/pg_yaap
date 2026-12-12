@@ -748,6 +748,12 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	return true;
 }
 
+bool
+pg_yaap_is_jit_provider_loaded() noexcept
+{
+	return g_provider.probed && g_provider.available;
+}
+
 const YaapJitProviderVTable *
 pg_yaap_get_loaded_jit_provider() noexcept
 {

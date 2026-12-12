@@ -5,6 +5,7 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include "jit/yaap_jit_abi.h"
 #include "row_store/aggregate_hash_table.hpp"
 #include "runtime/operator.hpp"
 #include "runtime/exec_operator.hpp"
@@ -51,6 +52,18 @@ public:
 
 class HashAggLocalSinkState final : public LocalSinkState {
 public:
+	static constexpr uint32_t kL1PreAggCapacity = 512u;
+	static constexpr uint32_t kL1PreAggMask = kL1PreAggCapacity - 1u;
+
+	~HashAggLocalSinkState() override;
+
+	inline void InvalidateL1PreAggTable() noexcept
+	{
+		if (!l1_preagg_table.empty())
+			std::memset(l1_preagg_table.data(), 0,
+						l1_preagg_table.size() * sizeof(YaapPreAggL1SlotABI));
+	}
+
 	/* Per-worker local sink state is partition-major; the runtime still owns a
 	 * single LocalSinkState object, but HashAgg routes each row to one local
 	 * radix partition before dedupe/update. */
@@ -84,6 +97,12 @@ public:
 	uint32_t             bypass_slab_offset = 0;
 	uint32_t             bypass_slab_capacity = 0;
 	uint64_t             bypass_slab_bytes = 0;
+	PgVector<YaapPreAggL1SlotABI> l1_preagg_table;
+	const uint64_t      *active_miss_tag_hashes = nullptr;
+	uint64_t             l1_preagg_observed_rows = 0;
+	uint64_t             l1_preagg_hit_rows = 0;
+	bool                 l1_preagg_bypassed = false;
+	std::unique_ptr<struct FusedPreAggPlanCache> fused_preagg_cache;
 
 };
 
@@ -136,6 +155,12 @@ public:
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkResultType                     SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;
+	bool                               TrySinkFusedFilterProjection(ExecCtx &ctx,
+	                                                                PipelineChunk &in,
+	                                                                OperatorSinkInput &input,
+	                                                                struct ExprEvalScratchState *filter_scratch,
+	                                                                struct ExprEvalScratchState *proj_scratch,
+	                                                                uint64_t *out_matched_rows) override;
 	SinkCombineResultType              Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
 	SinkFinalizeType                   Finalize(ExecCtx &ctx, GlobalSinkState &gstate) override;
 

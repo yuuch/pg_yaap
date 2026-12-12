@@ -22,9 +22,9 @@ namespace yaap::core::jit {
 
 struct JitOutputSlotDesc {
 	uint16_t     chunk_slot = 0;
+	uint16_t     src_reg = 0;
 	PhysicalType ptype = PhysicalType::INVALID;
 	bool         is_decimal = false;
-	uint8_t      _pad = 0;
 };
 
 struct LoweredExprJitPlan {
@@ -835,7 +835,7 @@ struct LoweringBuilder {
 		return true;
 	}
 
-	bool EmitProjectionProgram(const ExprProgram &prog)
+	bool EmitProjectionProgram(const ExprProgram &prog, bool emit_col_stores = true)
 	{
 		const auto exprs = prog.ExprsView();
 		const auto steps = prog.StepsView();
@@ -867,23 +867,26 @@ struct LoweringBuilder {
 			const uint32_t out_idx = static_cast<uint32_t>(plan.out_slots.size());
 			plan.out_slots.push_back(JitOutputSlotDesc{
 				ed.output_slot,
+				it->second,
 				CanonicalBankType(last_st.out.type.StoragePhysicalType()),
-				is_dec,
-				0
+				is_dec
 			});
 
-			YaapMicroInstABI st{};
-			switch (rk)
+			if (emit_col_stores)
 			{
-				case RegKind::I16: st.op = YAAP_MICRO_STORE_COL_I16; break;
-				case RegKind::I32: st.op = YAAP_MICRO_STORE_COL_I32; break;
-				case RegKind::I64: st.op = YAAP_MICRO_STORE_COL_I64; break;
-				case RegKind::F64: st.op = YAAP_MICRO_STORE_COL_F64; break;
-				case RegKind::U8:  st.op = YAAP_MICRO_STORE_COL_U8;  break;
+				YaapMicroInstABI st{};
+				switch (rk)
+				{
+					case RegKind::I16: st.op = YAAP_MICRO_STORE_COL_I16; break;
+					case RegKind::I32: st.op = YAAP_MICRO_STORE_COL_I32; break;
+					case RegKind::I64: st.op = YAAP_MICRO_STORE_COL_I64; break;
+					case RegKind::F64: st.op = YAAP_MICRO_STORE_COL_F64; break;
+					case RegKind::U8:  st.op = YAAP_MICRO_STORE_COL_U8;  break;
+				}
+				st.src0_reg = it->second;
+				st.imm_u32 = out_idx;
+				plan.insts.push_back(st);
 			}
-			st.src0_reg = it->second;
-			st.imm_u32 = out_idx;
-			plan.insts.push_back(st);
 		}
 		return true;
 	}
@@ -928,6 +931,26 @@ LowerFusedFilterProjForJit(const ExprProgram &filter_program,
 	if (!builder.EmitProjectionProgram(proj_program))
 		return LoweredExprJitPlan{};
 	return builder.Finalize(compact_output);
+}
+
+/* Step 2: Lower [Filter?] -> [Projection?] prefix for cross-operator Pre-Agg fusion.
+ * Records projected output_slot -> SSA src_reg mappings in plan.out_slots while
+ * optionally omitting STORE_COL_* instructions when no DataChunk writeback is needed. */
+inline LoweredExprJitPlan
+LowerFusedPreAggPrefixForJit(const ExprProgram *filter_program,
+							 const ExprProgram *proj_program,
+							 bool emit_proj_col_stores)
+{
+	const bool has_flt = (filter_program != nullptr && !filter_program->Empty());
+	const bool has_prj = (proj_program != nullptr && !proj_program->Empty());
+	if (!has_flt && !has_prj)
+		return LoweredExprJitPlan{};
+	detail::LoweringBuilder builder;
+	if (has_flt && !builder.EmitFilterProgram(*filter_program))
+		return LoweredExprJitPlan{};
+	if (has_prj && !builder.EmitProjectionProgram(*proj_program, emit_proj_col_stores))
+		return LoweredExprJitPlan{};
+	return builder.Finalize(/*compact_output=*/false);
 }
 
 }  // namespace yaap::core::jit

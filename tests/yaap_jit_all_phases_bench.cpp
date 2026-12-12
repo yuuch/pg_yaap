@@ -1495,6 +1495,509 @@ TestStep1HardeningSuite(const YaapJitProviderVTable &vt)
 	}
 }
 
+/* ============================================================================
+ * Step 2 Cross-Operator Fused [Filter?] -> [Projection?] -> L1 Pre-Agg Suite:
+ *   1. YAAP_PREAGG_SINGLE_STATE: Register-resident Q6/Q14-style 0-writeback agg
+ *   2. YAAP_PREAGG_PERFECT_HASH: Q1-style 2-col UINT8 cold-miss resume + 0-writeback
+ *   3. YAAP_PREAGG_L1_HASH_TABLE: Q12-style (STRING_INLINE12, INT32) L1 cache hit/miss
+ *      + PIC .o cache round-trip + throughput microbenchmark
+ * ============================================================================ */
+static void
+TestStep2FusedPreAggSuite(const YaapJitProviderVTable &vt, bool bench_mode)
+{
+	Check(vt.compile_fused_preagg_kernel != nullptr, "Step 2 compile_fused_preagg_kernel present");
+
+	auto add_native = [](ExprProgram &prog, NativeKernelId id, LogicalType ret) -> uint16_t {
+		BoundFunction bf;
+		bf.provider = FunctionProviderKind::NATIVE;
+		bf.native_kernel_id = id;
+		bf.kernel_hash = static_cast<uint64_t>(id) + 1u;
+		bf.signature.return_type = ret;
+		return prog.AddFuncBinding(bf);
+	};
+
+	const LogicalType t_i32 = LogicalType::Integer();
+	const LogicalType t_dec2 = LogicalType::Decimal(15, 2);
+	const LogicalType t_bool = LogicalType::Boolean();
+	const LogicalType t_vchar = LogicalType::Varchar();
+	const uint16_t S0 = kExprScratchSlotBase + 0;
+	const uint16_t S1 = kExprScratchSlotBase + 1;
+	const uint16_t S2 = kExprScratchSlotBase + 2;
+	const uint16_t S3 = kExprScratchSlotBase + 3;
+	const uint16_t S4 = kExprScratchSlotBase + 4;
+	char err[256] = {0};
+
+	/* ---- 1. YAAP_PREAGG_SINGLE_STATE (Q6-like Filter -> Proj -> Register-Resident Agg) ---- */
+	{
+		/* Filter: col0 (INT32) >= 100 AND col0 < 500
+		 * Proj:   slot 3 = col2 (DEC64 s=2) * col1 (DEC64 s=2) / 100  (ZERO column stores!)
+		 * Aggs:   SUM_NUMERIC(slot 3) @0, COUNT_STAR @32, MIN_NUMERIC(slot 3) @40, MAX_NUMERIC(slot 3) @48
+		 */
+		ExprProgram flt;
+		const uint16_t fn_cmp32 = add_native(flt, NativeKernelId::kCmpI32, t_bool);
+		const uint16_t fn_and = add_native(flt, NativeKernelId::kBoolAnd, t_bool);
+		SerializedExprStep st{};
+		st.kind = StepKind::CONST_INT32; st.imm_u64 = 100; st.out = MakeStepOperand(S0, t_i32); flt.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp32; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i32); st.inline_args[1] = MakeStepOperand(S0, t_i32);
+		st.bind_data = KernelBindData::Cmp(CmpKind::GE); st.out = MakeStepOperand(S1, t_bool); flt.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_INT32; st.imm_u64 = 500; st.out = MakeStepOperand(S2, t_i32); flt.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp32; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i32); st.inline_args[1] = MakeStepOperand(S2, t_i32);
+		st.bind_data = KernelBindData::Cmp(CmpKind::LT); st.out = MakeStepOperand(S3, t_bool); flt.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_and; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(S1, t_bool); st.inline_args[1] = MakeStepOperand(S3, t_bool);
+		st.out = MakeStepOperand(S4, t_bool); flt.AppendStep(st);
+		flt.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(flt.steps.size()), S4, 0, 0});
+
+		ExprProgram prj;
+		const uint16_t fn_mul_dec = add_native(prj, NativeKernelId::kMulDec, t_dec2);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_mul_dec; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(2, t_dec2); st.inline_args[1] = MakeStepOperand(1, t_dec2);
+		st.out = MakeStepOperand(3, t_dec2); prj.AppendStep(st);
+		prj.exprs.push_back(BoundExprDesc{0, 1, 3, 2, 0});
+
+		LoweredExprJitPlan plan = LowerFusedPreAggPrefixForJit(&flt, &prj, /*emit_proj_col_stores=*/false);
+		Check(plan.eligible && plan.out_slots.size() == 1, "Step 2 SINGLE_STATE prefix plan eligible");
+		const uint16_t proj_reg = plan.out_slots[0].src_reg;
+
+		YaapFusedAggSlotABI aggs[4] = {
+			{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 1, 0, proj_reg, 0, 0},
+			{YAAP_AGG_JIT_COUNT_STAR,  YAAP_AGG_IN_INT64, 0, 0, 0,        0, 32},
+			{YAAP_AGG_JIT_MIN_NUMERIC, YAAP_AGG_IN_INT64, 1, 0, proj_reg, 0, 40},
+			{YAAP_AGG_JIT_MAX_NUMERIC, YAAP_AGG_IN_INT64, 1, 0, proj_reg, 0, 48}
+		};
+
+		YaapFusedPreAggJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.mode = YAAP_PREAGG_SINGLE_STATE;
+		req.row_width = 56;
+		req.num_regs = plan.num_regs;
+		req.num_in_cols = static_cast<uint16_t>(plan.in_chunk_slots.size());
+		req.num_out_cols = 0; /* ZERO output columns! */
+		req.num_aggs = 4;
+		req.num_insts = static_cast<uint32_t>(plan.insts.size());
+		req.insts = plan.insts.data();
+		req.aggs = aggs;
+
+		YaapFusedPreAggCompileResult res{};
+		Check(vt.compile_fused_preagg_kernel(&req, &res, err, sizeof(err)), "Step 2 SINGLE_STATE compile");
+
+		constexpr uint16_t N = 2048;
+		std::vector<int32_t> c0(N);
+		std::vector<int64_t> c1(N), c2(N);
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			c0[i] = static_cast<int32_t>((i * 7) % 800);
+			c1[i] = static_cast<int64_t>(2 + (i % 10));
+			c2[i] = static_cast<int64_t>(10000 + i * 37);
+		}
+
+		alignas(8) uint8_t state_jit[56]{}, state_ref[56]{};
+		const int64_t min_init = INT64_MAX, max_init = INT64_MIN;
+		std::memcpy(state_jit + 40, &min_init, 8); std::memcpy(state_jit + 48, &max_init, 8);
+		std::memcpy(state_ref + 40, &min_init, 8); std::memcpy(state_ref + 48, &max_init, 8);
+
+		auto run_ref = [&](uint8_t *st_ptr) -> uint32_t {
+			uint32_t m = 0;
+			int64_t cur_min, cur_max, cur_cnt;
+			std::memcpy(&cur_cnt, st_ptr + 32, 8);
+			std::memcpy(&cur_min, st_ptr + 40, 8);
+			std::memcpy(&cur_max, st_ptr + 48, 8);
+			for (uint16_t i = 0; i < N; ++i)
+			{
+				if (c0[i] >= 100 && c0[i] < 500)
+				{
+					const int64_t p = static_cast<int64_t>((static_cast<__int128>(c2[i]) * c1[i]) / 100);
+					agg_kernels::DecimalSumStateOps::AddFinite(st_ptr + 0, WideIntFromInt64(p), 1);
+					++cur_cnt;
+					if (cur_min == INT64_MAX || p < cur_min) cur_min = p;
+					if (cur_max == INT64_MIN || p > cur_max) cur_max = p;
+					++m;
+				}
+			}
+			std::memcpy(st_ptr + 32, &cur_cnt, 8);
+			std::memcpy(st_ptr + 40, &cur_min, 8);
+			std::memcpy(st_ptr + 48, &cur_max, 8);
+			return m;
+		};
+		const uint32_t ref_matched = run_ref(state_ref);
+
+		YaapColumnSliceABI ins[3]{};
+		/* Map plan.in_chunk_slots order */
+		for (size_t i = 0; i < plan.in_chunk_slots.size(); ++i)
+		{
+			const uint16_t cs = plan.in_chunk_slots[i];
+			ins[i].data = (cs == 0) ? reinterpret_cast<uint8_t *>(c0.data())
+						: (cs == 1) ? reinterpret_cast<uint8_t *>(c1.data())
+									: reinterpret_cast<uint8_t *>(c2.data());
+			ins[i].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		}
+
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		YaapFusedPreAggRuntimeArgsABI aargs{};
+		aargs.tdc_rows_base = state_jit;
+
+		Check(res.dense_nonnull_fn(&jctx, ins, nullptr, nullptr, N, &aargs) == YAAP_JIT_STATUS_OK,
+			  "Step 2 SINGLE_STATE dense_nonnull_fn");
+		Check(aargs.out_matched_rows == ref_matched && std::memcmp(state_jit, state_ref, 56) == 0,
+			  "Step 2 SINGLE_STATE 0-writeback bit-exact 192-bit Decimal + MIN/MAX/COUNT parity");
+
+		if (bench_mode)
+		{
+			constexpr int kChunks = 5000; /* 10.24M rows */
+			std::memset(state_ref, 0, 56);
+			std::memcpy(state_ref + 40, &min_init, 8); std::memcpy(state_ref + 48, &max_init, 8);
+			const uint64_t t0 = NowNs();
+			for (int c = 0; c < kChunks; ++c) run_ref(state_ref);
+			const uint64_t ref_ns = NowNs() - t0;
+
+			std::memset(state_jit, 0, 56);
+			std::memcpy(state_jit + 40, &min_init, 8); std::memcpy(state_jit + 48, &max_init, 8);
+			aargs.out_matched_rows = 0;
+			const uint64_t t1 = NowNs();
+			for (int c = 0; c < kChunks; ++c)
+				res.dense_nonnull_fn(&jctx, ins, nullptr, nullptr, N, &aargs);
+			const uint64_t jit_ns = NowNs() - t1;
+			Check(std::memcmp(state_jit, state_ref, 56) == 0, "Step 2 SINGLE_STATE multi-chunk parity");
+
+			const double rows = static_cast<double>(kChunks) * N;
+			std::printf("[Step 2A] Fused Q6 Filter->Proj->SingleState Pre-Agg (%.1fM rows, 0 writeback):\n", rows / 1e6);
+			std::printf("  Compile: LightO1=%.3f ms | Exec: C++=%.3f ns/row vs Fused JIT=%.3f ns/row (%.1f Mrows/s, %.2fx)\n",
+						res.compile_ns / 1e6, ref_ns / rows, jit_ns / rows,
+						rows / (jit_ns / 1e3), static_cast<double>(ref_ns) / jit_ns);
+		}
+		vt.release_context(res.context);
+	}
+
+	/* ---- 2. YAAP_PREAGG_PERFECT_HASH (Q1-like 2-col UINT8 cold-miss resume + 0-writeback) ---- */
+	{
+		/* Filter: col0 (INT32) <= 600
+		 * Proj:   slot 4 = col1 * col2 / 100 (DEC64 s=2)
+		 * Group:  (col3 [UINT8], col5 [UINT8]) -> 4 distinct groups, starting COLD (UINT32_MAX)
+		 * Aggs:   SUM_NUMERIC(slot 4) @8, SUM_INT64(col1) @40, COUNT_STAR @56 (row_width = 64)
+		 */
+		ExprProgram flt;
+		const uint16_t fn_cmp32 = add_native(flt, NativeKernelId::kCmpI32, t_bool);
+		SerializedExprStep st{};
+		st.kind = StepKind::CONST_INT32; st.imm_u64 = 600; st.out = MakeStepOperand(S0, t_i32); flt.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_cmp32; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(0, t_i32); st.inline_args[1] = MakeStepOperand(S0, t_i32);
+		st.bind_data = KernelBindData::Cmp(CmpKind::LE); st.out = MakeStepOperand(S1, t_bool); flt.AppendStep(st);
+		flt.exprs.push_back(BoundExprDesc{0, 2, S1, 0, 0});
+
+		ExprProgram prj;
+		const uint16_t fn_mul_dec = add_native(prj, NativeKernelId::kMulDec, t_dec2);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_mul_dec; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(1, t_dec2); st.inline_args[1] = MakeStepOperand(2, t_dec2);
+		st.out = MakeStepOperand(4, t_dec2); prj.AppendStep(st);
+		prj.exprs.push_back(BoundExprDesc{0, 1, 4, 2, 0});
+
+		LoweredExprJitPlan plan = LowerFusedPreAggPrefixForJit(&flt, &prj, /*emit_proj_col_stores=*/false);
+		Check(plan.eligible, "Step 2 PERFECT_HASH prefix plan eligible");
+		/* Append group key slots 3 and 5 to in_chunk_slots */
+		auto ensure_in = [&](uint16_t cs) -> uint16_t {
+			for (uint16_t i = 0; i < plan.in_chunk_slots.size(); ++i)
+				if (plan.in_chunk_slots[i] == cs) return i;
+			const uint16_t idx = static_cast<uint16_t>(plan.in_chunk_slots.size());
+			plan.in_chunk_slots.push_back(cs);
+			return idx;
+		};
+		const uint16_t in_c1 = ensure_in(1);
+		const uint16_t in_k0 = ensure_in(3);
+		const uint16_t in_k1 = ensure_in(5);
+		const uint16_t proj_reg = plan.out_slots[0].src_reg;
+
+		YaapFusedGroupKeyABI gkeys[2] = {
+			{YAAP_PREAGG_KEY_UINT8, 0, in_k0, 0, 0, 0},
+			{YAAP_PREAGG_KEY_UINT8, 0, in_k1, 1, 0, 1}
+		};
+		YaapFusedAggSlotABI aggs[3] = {
+			{YAAP_AGG_JIT_SUM_NUMERIC, YAAP_AGG_IN_INT64, 1, 0, proj_reg, 0, 8},
+			{YAAP_AGG_JIT_SUM_INT64,   YAAP_AGG_IN_INT64, 0, 0, in_c1,    0, 40},
+			{YAAP_AGG_JIT_COUNT_STAR,  YAAP_AGG_IN_INT64, 0, 0, 0,        0, 56}
+		};
+
+		YaapFusedPreAggJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.mode = YAAP_PREAGG_PERFECT_HASH;
+		req.check_perfect_key_nulls = 1;
+		req.row_width = 64;
+		req.num_regs = plan.num_regs;
+		req.num_in_cols = static_cast<uint16_t>(plan.in_chunk_slots.size());
+		req.num_out_cols = 0;
+		req.num_group_keys = 2;
+		req.num_aggs = 3;
+		req.num_insts = static_cast<uint32_t>(plan.insts.size());
+		req.insts = plan.insts.data();
+		req.group_keys = gkeys;
+		req.aggs = aggs;
+
+		YaapFusedPreAggCompileResult res{};
+		Check(vt.compile_fused_preagg_kernel(&req, &res, err, sizeof(err)), "Step 2 PERFECT_HASH compile");
+
+		constexpr uint16_t N = 2048;
+		std::vector<int32_t> c0(N);
+		std::vector<int64_t> c1(N), c2(N);
+		std::vector<uint8_t> k0(N), k1(N);
+		const uint8_t flags_a[4] = {'A', 'N', 'R', 'N'};
+		const uint8_t flags_b[4] = {'F', 'F', 'F', 'O'};
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			c0[i] = static_cast<int32_t>((i * 11) % 800);
+			c1[i] = static_cast<int64_t>(5000 + i * 19);
+			c2[i] = static_cast<int64_t>(90 + (i % 10));
+			k0[i] = flags_a[i & 3];
+			k1[i] = flags_b[i & 3];
+		}
+
+		std::vector<uint32_t> pf_tbl(66049, UINT32_MAX);
+		std::vector<uint8_t> tdc_jit(4 * 64, 0), tdc_ref(4 * 64, 0);
+		uint32_t next_grp = 0, cold_misses = 0;
+
+		YaapColumnSliceABI ins[5]{};
+		for (size_t i = 0; i < plan.in_chunk_slots.size(); ++i)
+		{
+			const uint16_t cs = plan.in_chunk_slots[i];
+			ins[i].data = (cs == 0) ? reinterpret_cast<uint8_t *>(c0.data())
+						: (cs == 1) ? reinterpret_cast<uint8_t *>(c1.data())
+						: (cs == 2) ? reinterpret_cast<uint8_t *>(c2.data())
+						: (cs == 3) ? k0.data() : k1.data();
+			ins[i].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		}
+
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		YaapFusedPreAggRuntimeArgsABI aargs{};
+		aargs.tdc_rows_base = tdc_jit.data();
+		aargs.perfect_table = pf_tbl.data();
+		aargs.perfect_capacity = 66049;
+		aargs.start_idx = 0;
+
+		while (aargs.start_idx < N)
+		{
+			int32_t st_code = res.dense_nonnull_fn(&jctx, ins, nullptr, nullptr, N, &aargs);
+			if (st_code == YAAP_JIT_STATUS_OK)
+				break;
+			Check(st_code == YAAP_JIT_STATUS_PREAGG_GROUP_MISS, "Step 2 PERFECT_HASH cold miss status");
+			++cold_misses;
+			const uint16_t r = aargs.out_resume_or_misses;
+			const uint32_t key = static_cast<uint32_t>(k0[r]) * 257u + static_cast<uint32_t>(k1[r]);
+			const uint32_t g = next_grp++;
+			tdc_jit[g * 64 + 0] = k0[r];
+			tdc_jit[g * 64 + 1] = k1[r];
+			pf_tbl[key] = g;
+			aargs.start_idx = r;
+		}
+		Check(cold_misses == 4 && next_grp == 4, "Step 2 PERFECT_HASH triggered exact 4 cold misses");
+
+		/* Reference calculation */
+		std::vector<uint32_t> ref_tbl(66049, UINT32_MAX);
+		uint32_t ref_grp = 0, ref_matched = 0;
+		for (uint16_t i = 0; i < N; ++i)
+		{
+			if (c0[i] <= 600)
+			{
+				++ref_matched;
+				const uint32_t key = static_cast<uint32_t>(k0[i]) * 257u + static_cast<uint32_t>(k1[i]);
+				uint32_t g = ref_tbl[key];
+				if (g == UINT32_MAX)
+				{
+					g = ref_grp++;
+					tdc_ref[g * 64 + 0] = k0[i];
+					tdc_ref[g * 64 + 1] = k1[i];
+					ref_tbl[key] = g;
+				}
+				uint8_t *rp = tdc_ref.data() + g * 64;
+				const int64_t dp = static_cast<int64_t>((static_cast<__int128>(c1[i]) * c2[i]) / 100);
+				agg_kernels::DecimalSumStateOps::AddFinite(rp + 8, WideIntFromInt64(dp), 1);
+				int64_t s1, cnt1, cnt_star;
+				std::memcpy(&s1, rp + 40, 8); std::memcpy(&cnt1, rp + 48, 8); std::memcpy(&cnt_star, rp + 56, 8);
+				s1 += c1[i]; cnt1 += 1; cnt_star += 1;
+				std::memcpy(rp + 40, &s1, 8); std::memcpy(rp + 48, &cnt1, 8); std::memcpy(rp + 56, &cnt_star, 8);
+			}
+		}
+		Check(aargs.out_matched_rows == ref_matched &&
+			  std::memcmp(tdc_jit.data(), tdc_ref.data(), tdc_ref.size()) == 0,
+			  "Step 2 PERFECT_HASH bit-exact resume + aggregation parity");
+		vt.release_context(res.context);
+	}
+
+	/* ---- 3. YAAP_PREAGG_L1_HASH_TABLE + PIC .o Cache Round-Trip (Q12-like) ---- */
+	{
+		MemObjCache cache;
+		YaapJitObjCacheCallbacks cbs{&cache, MemObjCacheLookup, MemObjCacheStore, nullptr, nullptr};
+		vt.set_object_cache_callbacks(&cbs);
+
+		/* Proj: slot 3 (INT32) = CASE WHEN col1 (VARCHAR) = '1-URGENT' THEN 1 ELSE 0 END
+		 * Group: (col0 [STRING_INLINE12], col2 [INT32])
+		 * Aggs:  SUM_INT64(slot 3 [INT32]) @24, COUNT_STAR @40 (row_width = 48, validity_off = 48? row_has_validity = 0)
+		 */
+		ExprProgram prj;
+		const uint16_t fn_seq = add_native(prj, NativeKernelId::kCmpStrEqNe, t_bool);
+		const uint32_t off_urg = prj.AppendConstBytes("1-URGENT", 8);
+
+		SerializedExprStep st{};
+		st.kind = StepKind::MASK_CASE_BEGIN; st.out = MakeStepOperand(S0, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_BYTES; st.const_offset = off_urg; st.const_len = 8;
+		st.out = MakeStepOperand(S1, t_vchar); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CALL_SCALAR; st.func_binding_idx = fn_seq; st.n_args = 2;
+		st.inline_args[0] = MakeStepOperand(1, t_vchar); st.inline_args[1] = MakeStepOperand(S1, t_vchar);
+		st.bind_data = KernelBindData::Cmp(CmpKind::EQ); st.out = MakeStepOperand(S2, t_bool); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_THEN; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S2, t_bool); st.out = MakeStepOperand(S0, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_INT32; st.imm_u64 = 1; st.out = MakeStepOperand(S3, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_COMMIT_BRANCH; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S3, t_i32); st.out = MakeStepOperand(S0, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::CONST_INT32; st.imm_u64 = 0; st.out = MakeStepOperand(S4, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::COPY_SLOT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S4, t_i32); st.out = MakeStepOperand(S0, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::MASK_CASE_END; st.out = MakeStepOperand(S0, t_i32); prj.AppendStep(st);
+		st = {}; st.kind = StepKind::COPY_SLOT; st.n_args = 1;
+		st.inline_args[0] = MakeStepOperand(S0, t_i32); st.out = MakeStepOperand(3, t_i32); prj.AppendStep(st);
+		prj.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(prj.steps.size()), 3, 0, 0});
+
+		LoweredExprJitPlan plan = LowerFusedPreAggPrefixForJit(nullptr, &prj, /*emit_proj_col_stores=*/true);
+		Check(plan.eligible && plan.out_slots.size() == 1, "Step 2 L1_HASH_TABLE prefix plan eligible");
+		auto ensure_in = [&](uint16_t cs) -> uint16_t {
+			for (uint16_t i = 0; i < plan.in_chunk_slots.size(); ++i)
+				if (plan.in_chunk_slots[i] == cs) return i;
+			const uint16_t idx = static_cast<uint16_t>(plan.in_chunk_slots.size());
+			plan.in_chunk_slots.push_back(cs);
+			return idx;
+		};
+		const uint16_t in_ship = ensure_in(0);
+		const uint16_t in_yr   = ensure_in(2);
+		const uint16_t proj_reg = plan.out_slots[0].src_reg;
+
+		YaapFusedGroupKeyABI gkeys[2] = {
+			{YAAP_PREAGG_KEY_STRING_INLINE12, 0, in_ship, 0, 0, 0},
+			{YAAP_PREAGG_KEY_INT32,           0, in_yr,   1, 0, 16}
+		};
+		YaapFusedAggSlotABI aggs[2] = {
+			{YAAP_AGG_JIT_SUM_INT64,  YAAP_AGG_IN_INT32, 1, 0, proj_reg, 0, 24},
+			{YAAP_AGG_JIT_COUNT_STAR, YAAP_AGG_IN_INT64, 0, 0, 0,        0, 40}
+		};
+
+		YaapFusedPreAggJitRequest req{};
+		req.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		req.mode = YAAP_PREAGG_L1_HASH_TABLE;
+		req.row_has_validity = 0;
+		req.row_width = 48;
+		req.num_regs = plan.num_regs;
+		req.num_in_cols = static_cast<uint16_t>(plan.in_chunk_slots.size());
+		req.num_out_cols = 1;
+		req.num_group_keys = 2;
+		req.num_aggs = 2;
+		req.num_insts = static_cast<uint32_t>(plan.insts.size());
+		req.insts = plan.insts.data();
+		req.group_keys = gkeys;
+		req.aggs = aggs;
+
+		YaapFusedPreAggCompileResult cold{}, warm{};
+		Check(vt.compile_fused_preagg_kernel(&req, &cold, err, sizeof(err)), "Step 2 L1_HASH_TABLE cold compile");
+		Check(cache.stores == 1 && cache.hits == 0, "Step 2 L1_HASH_TABLE .o stored in cache");
+		vt.release_context(cold.context);
+
+		Check(vt.compile_fused_preagg_kernel(&req, &warm, err, sizeof(err)), "Step 2 L1_HASH_TABLE warm .o reload");
+		Check(cache.hits == 1 && warm.ir_build_ns == 0, "Step 2 L1_HASH_TABLE warm hit skipped LLVM CodeGen");
+
+		/* 6 rows: 2 groups ('MAIL', 1995) and ('SHIP', 1996) + 1 external >12B string row ('REG-AIR-EXPRESS', 1995) */
+		auto mk_sv = [](const char *s) -> YaapStringView {
+			const uint32_t l = static_cast<uint32_t>(std::strlen(s));
+			return (l <= 12) ? YaapStringView::MakeInline(s, l) : YaapStringView::MakeExternal(s, l);
+		};
+		YaapStringView c_ship[6] = {
+			mk_sv("MAIL"), mk_sv("SHIP"), mk_sv("MAIL"),
+			mk_sv("SHIP"), mk_sv("REG-AIR-EXPRESS"), mk_sv("MAIL")
+		};
+		YaapStringView c_prio[6] = {
+			mk_sv("1-URGENT"), mk_sv("3-MEDIUM"), mk_sv("1-URGENT"),
+			mk_sv("1-URGENT"), mk_sv("1-URGENT"), mk_sv("2-HIGH")
+		};
+		int32_t c_yr[6] = {1995, 1996, 1995, 1996, 1995, 1995};
+		int32_t out_proj[6] = {-99, -99, -99, -99, -99, -99};
+
+		YaapColumnSliceABI ins[3]{};
+		for (size_t i = 0; i < plan.in_chunk_slots.size(); ++i)
+		{
+			const uint16_t cs = plan.in_chunk_slots[i];
+			ins[i].data = (cs == 0) ? reinterpret_cast<uint8_t *>(c_ship)
+						: (cs == 1) ? reinterpret_cast<uint8_t *>(c_prio)
+									: reinterpret_cast<uint8_t *>(c_yr);
+			ins[i].flags = YAAP_COL_SLICE_FLAG_ALL_VALID;
+		}
+		YaapColumnSliceABI outs[1]{
+			{reinterpret_cast<uint8_t *>(out_proj), nullptr, nullptr, YAAP_COL_SLICE_FLAG_ALL_VALID, 0, 0}
+		};
+
+		std::vector<YaapPreAggL1SlotABI> l1_tbl(64, YaapPreAggL1SlotABI{0, nullptr});
+		uint16_t miss_sel[6]{};
+		uint64_t miss_tags[6]{};
+		YaapJitErrorSlotABI es{};
+		YaapJitRuntimeContext jctx{};
+		jctx.abi_version = YAAP_JIT_RUNTIME_ABI_VERSION;
+		jctx.error_slot = &es;
+		YaapFusedPreAggRuntimeArgsABI aargs{};
+		aargs.l1_table = l1_tbl.data();
+		aargs.l1_mask = 63u;
+		aargs.miss_sel_out = miss_sel;
+		aargs.miss_tag_hashes_out = miss_tags;
+
+		/* Cold pass: all 6 rows miss L1; rows 0..3,5 have non-zero miss_tags, row 4 (>12B) has miss_tags[4] == 0 */
+		Check(warm.dense_nonnull_fn(&jctx, ins, outs, nullptr, 6, &aargs) == YAAP_JIT_STATUS_OK,
+			  "Step 2 L1_HASH_TABLE cold pass");
+		Check(aargs.out_matched_rows == 6 && aargs.out_resume_or_misses == 6,
+			  "Step 2 L1_HASH_TABLE cold pass 6 misses");
+		Check(miss_tags[0] != 0 && miss_tags[1] != 0 && miss_tags[4] == 0,
+			  "Step 2 L1_HASH_TABLE >12B string marked uncacheable (tag=0)");
+		Check(out_proj[0] == 1 && out_proj[1] == 0 && out_proj[4] == 1 && out_proj[5] == 0,
+			  "Step 2 L1_HASH_TABLE materialized projected values on L1 misses");
+
+		/* Seed the 2 inline groups ('MAIL', 1995) and ('SHIP', 1996) into L1 table */
+		alignas(8) uint8_t row_mail[48]{}, row_ship[48]{};
+		std::memcpy(row_mail + 0, &c_ship[0], 16);
+		std::memcpy(row_mail + 16, &c_yr[0], 4);
+		std::memcpy(row_ship + 0, &c_ship[1], 16);
+		std::memcpy(row_ship + 16, &c_yr[1], 4);
+		l1_tbl[miss_tags[0] & 63u] = {miss_tags[0], row_mail};
+		l1_tbl[miss_tags[1] & 63u] = {miss_tags[1], row_ship};
+
+		/* Reset out_proj to sentinel -77 to prove L1 HIT rows perform ZERO output stores! */
+		for (int i = 0; i < 6; ++i) out_proj[i] = -77;
+		aargs.out_matched_rows = 0;
+		aargs.out_resume_or_misses = 0;
+
+		Check(warm.dense_nonnull_fn(&jctx, ins, outs, nullptr, 6, &aargs) == YAAP_JIT_STATUS_OK,
+			  "Step 2 L1_HASH_TABLE warm pass");
+		Check(aargs.out_matched_rows == 6 && aargs.out_resume_or_misses == 1 && miss_sel[0] == 4,
+			  "Step 2 L1_HASH_TABLE warm pass: 5 inline rows hit L1, only row 4 (>12B) missed");
+		Check(out_proj[0] == -77 && out_proj[1] == -77 && out_proj[2] == -77 &&
+			  out_proj[3] == -77 && out_proj[5] == -77 && out_proj[4] == 1,
+			  "Step 2 L1_HASH_TABLE warm pass: ZERO DataChunk column stores on L1 hits!");
+
+		int64_t mail_sum = 0, mail_cnt = 0, ship_sum = 0, ship_cnt = 0;
+		std::memcpy(&mail_sum, row_mail + 24, 8); std::memcpy(&mail_cnt, row_mail + 40, 8);
+		std::memcpy(&ship_sum, row_ship + 24, 8); std::memcpy(&ship_cnt, row_ship + 40, 8);
+		/* MAIL rows (0: URGENT=1, 2: URGENT=1, 5: HIGH=0) -> sum=2, cnt=3
+		 * SHIP rows (1: MEDIUM=0, 3: URGENT=1) -> sum=1, cnt=2
+		 */
+		Check(mail_sum == 2 && mail_cnt == 3 && ship_sum == 1 && ship_cnt == 2,
+			  "Step 2 L1_HASH_TABLE exact group aggregate totals");
+
+		vt.release_context(warm.context);
+		vt.set_object_cache_callbacks(nullptr);
+	}
+}
+
 }  // namespace
 
 int
@@ -1528,6 +2031,7 @@ main(int argc, char **argv)
 	RunPhase3TestAndBench(vt, bench_mode);
 	TestPhase5PicObjectCache(vt, bench_mode);
 	TestStep1HardeningSuite(vt);
+	TestStep2FusedPreAggSuite(vt, bench_mode);
 
 	/* Phase 4: Verify zero live tracked modules after all releases */
 	YaapJitEngineStats stats{};

@@ -25,6 +25,9 @@ bool pg_yaap_jit_is_enabled() noexcept;
 /* Shared provider vtable accessor (implemented in deform_jit_host.cpp). */
 const YaapJitProviderVTable *pg_yaap_get_loaded_jit_provider() noexcept;
 
+/* Non-loading fast check: true iff yaap_llvmjit provider is already dlopen'd in this process. */
+bool pg_yaap_is_jit_provider_loaded() noexcept;
+
 /* Phase 1: Lookup or compile a PIC Expression / Fused Filter+Projection kernel. */
 bool pg_yaap_get_or_compile_micro_kernel(
 	const YaapPicMicroProgramRequest *req,
@@ -50,6 +53,14 @@ bool pg_yaap_get_or_compile_join_probe_kernel(
 	YaapCompiledJoinMatchKeyFn *out_match_fn,
 	uint64_t *out_compile_ns = nullptr,
 	YaapCompiledJoinProbeBatchFn *out_probe_batch_fn = nullptr);
+
+/* Step 2: Lookup or compile a cross-operator fused [Filter?] -> [Proj?] -> L1 Pre-Agg kernel. */
+bool pg_yaap_get_or_compile_fused_preagg_kernel(
+	const YaapFusedPreAggJitRequest *req,
+	bool cache_only,
+	YaapCompiledFusedPreAggFn *out_dense_fn,
+	YaapCompiledFusedPreAggFn *out_general_fn,
+	uint64_t *out_compile_ns = nullptr);
 
 /* Evicts all Phase 1-3 cached ResourceTracker contexts (called on provider unload/exit). */
 void pg_yaap_clear_compiled_kernel_caches() noexcept;

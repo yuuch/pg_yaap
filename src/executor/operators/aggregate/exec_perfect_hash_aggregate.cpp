@@ -1,4 +1,5 @@
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
+#include "operators/aggregate/fused_preagg_jit.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -803,6 +804,8 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 	return state;
 }
 
+PerfectHashAggLocalSinkState::~PerfectHashAggLocalSinkState() = default;
+
 SinkResultType
 ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 {
@@ -818,6 +821,130 @@ ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSin
 		registry[ExecutionTaskSlot(ctx)] = local.local_tdc_dp;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
+}
+
+bool
+ExecPerfectHashAggregate::TrySinkFusedFilterProjection(ExecCtx &ctx,
+													   PipelineChunk &in,
+													   OperatorSinkInput &input,
+													   ExprEvalScratchState *filter_scratch,
+													   ExprEvalScratchState *proj_scratch,
+													   uint64_t *out_matched_rows)
+{
+	auto &local = static_cast<PerfectHashAggLocalSinkState &>(input.local_state);
+	if (local.local_tdc == nullptr || local.layout == nullptr || in.logical_count() == 0)
+		return false;
+	if (!local.fused_preagg_cache)
+		local.fused_preagg_cache = std::make_unique<FusedPreAggPlanCache>();
+	auto &st = *local.fused_preagg_cache;
+
+	if (!fused_preagg_detail::EnsureFusedPreAggCompiled(
+			local.layout, YAAP_PREAGG_PERFECT_HASH, local.perfect_capacity,
+			filter_scratch, proj_scratch, st))
+		return false;
+
+	const uint16_t n_in = static_cast<uint16_t>(st.prefix_plan.in_chunk_slots.size());
+	const uint16_t n_out = static_cast<uint16_t>(st.prefix_plan.out_slots.size());
+	YaapColumnSliceABI in_stack[32];
+	std::vector<YaapColumnSliceABI> in_heap;
+	YaapColumnSliceABI *in_slices = in_stack;
+	if (n_in > 32) { in_heap.resize(n_in); in_slices = in_heap.data(); }
+
+	YaapColumnSliceABI out_stack[16];
+	std::vector<YaapColumnSliceABI> out_heap;
+	YaapColumnSliceABI *out_slices = (n_out > 0) ? out_stack : nullptr;
+	if (n_out > 16) { out_heap.resize(n_out); out_slices = out_heap.data(); }
+
+	bool all_dense_nonnull = false;
+	if (!fused_preagg_detail::BindFusedPreAggSlices(
+			ctx, in, st, in_slices, out_slices, all_dense_nonnull))
+		return false;
+
+	yaap::core::EvalCtx eval_ctx{};
+	eval_ctx.host_exec_state = ctx.control;
+	eval_ctx.partial_selection = in.has_selection;
+	eval_ctx.runtime_params = ctx.runtime_params;
+
+	YaapJitErrorSlotABI err_slot{};
+	YaapJitRuntimeContext jctx =
+		yaap::core::jit::MakeJitRuntimeContext(eval_ctx, &in, &err_slot);
+
+	const uint16_t active_count = in.logical_count();
+	const uint16_t *sel_in = in.has_selection ? in.sel_rows() : nullptr;
+	YaapCompiledFusedPreAggFn fn = all_dense_nonnull ? st.dense_fn : st.general_fn;
+
+	const dsa_pointer before_dp = local.local_tdc_dp;
+	const bool check_nulls = (local.layout->validity_width > 0);
+
+	YaapFusedPreAggRuntimeArgsABI agg_args{};
+	agg_args.perfect_table = local.perfect_row_indices.data();
+	agg_args.perfect_capacity = local.perfect_capacity;
+	agg_args.start_idx = 0;
+
+	while (agg_args.start_idx < active_count)
+	{
+		agg_args.tdc_rows_base = local.local_tdc->rows;
+		const int32_t status = fn(&jctx, in_slices, out_slices, sel_in, active_count, &agg_args);
+		if (__builtin_expect(status == YAAP_JIT_STATUS_OK, 1))
+			break;
+		if (status == YAAP_JIT_STATUS_PREAGG_GROUP_MISS)
+		{
+			const uint16_t resume_pos = agg_args.out_resume_or_misses;
+			const uint16_t phys_row = in.physical_row(resume_pos);
+			if (!all_dense_nonnull && n_out > 0)
+			{
+				for (uint16_t i = 0; i < n_out; ++i)
+				{
+					ColumnVector *col = in.try_col(st.prefix_plan.out_slots[i].chunk_slot);
+					if (col != nullptr && col->try_validity() != nullptr)
+						const_cast<yaap::core::EvalValidityMask *>(col->try_validity())->recompute_all_valid(in.count);
+				}
+			}
+			uint32_t key = 0;
+			for (uint16_t k = 0; k < local.layout->column_count; ++k)
+			{
+				const TdcColumnDesc &col = local.layout->columns[k];
+				const uint32_t code = (check_nulls && in.is_null(col.src_col_idx, phys_row))
+					? kPerfectHashNullCode
+					: static_cast<uint32_t>(in.get_uint8(col.src_col_idx, phys_row));
+				key = key * kPerfectHashRadix + code;
+			}
+			if (key >= local.perfect_capacity)
+				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+			if (local.perfect_row_indices[key] == TDC_INVALID_ROW_INDEX)
+			{
+				while (pg_atomic_read_u32(&local.local_tdc->row_count) >= local.local_tdc->row_capacity)
+					GrowLocalTdc(ctx, local);
+				uint8_t *cand_row = nullptr;
+				const uint32_t canon = TupleDataCollectionAppendRow(local.local_tdc, &cand_row);
+				if (canon == TDC_INVALID_ROW_INDEX)
+					elog(ERROR, "pg_yaap: perfect hash local row capacity exceeded");
+				ScatterGroupOnly(local.layout, local.local_tdc, cand_row, in, phys_row);
+				local.perfect_row_indices[key] = canon;
+			}
+			agg_args.start_idx = resume_pos;
+			continue;
+		}
+		if ((status == YAAP_JIT_STATUS_DECIMAL_SPECIAL_FALLBACK ||
+			 status == YAAP_JIT_STATUS_ENCODED_VECTOR_FALLBACK) &&
+			agg_args.start_idx == 0 && agg_args.out_matched_rows == 0)
+		{
+			return false;
+		}
+		fused_preagg_detail::ReportFusedPreAggKernelError(status, err_slot);
+	}
+
+	if (local.local_tdc_dp != before_dp)
+	{
+		auto &global = static_cast<PerfectHashAggGlobalSinkState &>(input.global_state);
+		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
+		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+			elog(ERROR, "pg_yaap: perfect hash local registry missing after grow");
+		registry[ExecutionTaskSlot(ctx)] = local.local_tdc_dp;
+	}
+	if (out_matched_rows != nullptr)
+		*out_matched_rows = agg_args.out_matched_rows;
+	return true;
 }
 
 SinkCombineResultType

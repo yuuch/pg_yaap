@@ -45,7 +45,9 @@ typedef enum YaapJitStatus {
 	/* Trapped C++/PG helper error stored in YaapJitErrorSlotABI: */
 	YAAP_JIT_STATUS_HELPER_BRIDGE_ERROR = 7,
 	YAAP_JIT_STATUS_CANCELLED = 8,
-	YAAP_JIT_STATUS_INTERNAL_ERROR = 9
+	YAAP_JIT_STATUS_INTERNAL_ERROR = 9,
+	/* Step 2 Fused Pre-Agg cold group miss (host allocates TDC group row & resumes): */
+	YAAP_JIT_STATUS_PREAGG_GROUP_MISS = 10
 } YaapJitStatus;
 
 /*
@@ -516,6 +518,99 @@ typedef int32_t (*YaapCompiledJoinProbeBatchFn)(
 	uint16_t *out_rows_consumed,
 	uint32_t *out_resume_build_idx,
 	uint16_t *out_resume_salt);
+
+/* ============================================================================
+ * Step 2: Cross-Operator Fused [Filter?] -> [Projection?] -> L1 Pre-Agg ABI
+ * ============================================================================ */
+
+typedef enum YaapFusedPreAggMode {
+	/* Ungrouped single-state aggregate: accumulators stay 100% in CPU registers
+	 * across the entire chunk and flush once to tdc_rows_base at chunk exit. */
+	YAAP_PREAGG_SINGLE_STATE  = 0,
+	/* 1- or 2-column UINT8 direct-indexed perfect-hash aggregate (radix 257). */
+	YAAP_PREAGG_PERFECT_HASH  = 1,
+	/* Direct-mapped worker-local L1 Pre-Agg hash cache in front of HashAggregate;
+	 * hits update row_ptr in-register, misses materialize projected cols & miss_sel. */
+	YAAP_PREAGG_L1_HASH_TABLE = 2
+} YaapFusedPreAggMode;
+
+typedef enum YaapPreAggKeyKind {
+	YAAP_PREAGG_KEY_UINT8           = 0,
+	YAAP_PREAGG_KEY_INT16           = 1,
+	YAAP_PREAGG_KEY_INT32           = 2,
+	YAAP_PREAGG_KEY_UINT32          = 3,
+	YAAP_PREAGG_KEY_INT64           = 4,
+	YAAP_PREAGG_KEY_FLOAT64         = 5,
+	YAAP_PREAGG_KEY_STRING_INLINE12 = 6
+} YaapPreAggKeyKind;
+
+typedef struct YaapFusedGroupKeyABI {
+	uint8_t  key_kind;     /* YaapPreAggKeyKind */
+	uint8_t  src_is_reg;   /* 1 => read from projected Micro-IR reg src_idx; 0 => in_cols[src_idx] */
+	uint16_t src_idx;      /* Micro-IR reg index or in_cols[] index */
+	uint16_t null_bit_idx; /* Group column index in TDC row validity bitmap */
+	uint16_t _pad;
+	uint32_t row_offset;   /* Byte offset inside TDC group row */
+} YaapFusedGroupKeyABI;
+
+typedef struct YaapFusedAggSlotABI {
+	uint8_t  kind;         /* YaapAggJitKind */
+	uint8_t  input_phys;   /* YaapAggJitInputPhys (used when src_is_reg == 0) */
+	uint8_t  src_is_reg;   /* 1 => read from projected Micro-IR reg src_idx; 0 => in_cols[src_idx] */
+	uint8_t  _pad;
+	uint16_t src_idx;      /* Micro-IR reg index or in_cols[] index */
+	uint16_t _pad2;
+	uint32_t state_offset; /* Byte offset inside TDC group row */
+} YaapFusedAggSlotABI;
+
+/* 16-byte direct-mapped worker-local L1 Pre-Agg cache slot (tag_hash == 0 => empty). */
+typedef struct YaapPreAggL1SlotABI {
+	uint64_t tag_hash; /* off 0 : non-zero Mix64 key hash | 1ULL */
+	uint8_t *row_ptr;  /* off 8 : resident worker-local TDC row pointer */
+} YaapPreAggL1SlotABI;
+
+/* 64-byte runtime call arguments for fused Pre-Agg kernel (zero baked pointers). */
+typedef struct YaapFusedPreAggRuntimeArgsABI {
+	uint8_t             *tdc_rows_base;         /* off 0  : row 0 ptr (SINGLE) or TDC rows base (PERFECT) */
+	const uint32_t      *perfect_table;         /* off 8  : perfect_row_indices[] (UINT32_MAX = cold miss) */
+	YaapPreAggL1SlotABI *l1_table;              /* off 16 : direct-mapped L1 slot array */
+	uint16_t            *miss_sel_out;          /* off 24 : physical row indices of L1 misses */
+	uint64_t            *miss_tag_hashes_out;   /* off 32 : indexed by phys row [0..2048), 0 if uncacheable */
+	uint32_t             perfect_capacity;      /* off 40 */
+	uint32_t             l1_mask;               /* off 44 : power-of-two capacity - 1 (e.g. 511) */
+	uint16_t             start_idx;             /* off 48 : logical loop start [0..count) */
+	uint16_t             out_resume_or_misses;  /* off 50 : resume logical idx (PERFECT miss) or miss_cnt (L1) */
+	uint32_t             out_matched_rows;      /* off 52 : accumulated post-filter surviving row count */
+	uint64_t             _reserved;             /* off 56 */
+} YaapFusedPreAggRuntimeArgsABI;
+
+typedef struct YaapFusedPreAggJitRequest {
+	uint32_t                    abi_version;              /* YAAP_JIT_RUNTIME_ABI_VERSION */
+	uint8_t                     opt_tier;                 /* YaapJitOptTier */
+	uint8_t                     mode;                     /* YaapFusedPreAggMode */
+	uint8_t                     row_has_validity;         /* layout->validity_width > 0 */
+	uint8_t                     check_perfect_key_nulls;  /* 1 => map NULL key to code 256 */
+	uint32_t                    row_width;
+	uint32_t                    row_validity_offset;
+	uint16_t                    num_regs;
+	uint16_t                    num_in_cols;
+	uint16_t                    num_out_cols;
+	uint16_t                    num_group_keys;
+	uint16_t                    num_aggs;
+	uint16_t                    _pad;
+	uint32_t                    num_insts;
+	const YaapMicroInstABI     *insts;
+	const YaapFusedGroupKeyABI *group_keys;
+	const YaapFusedAggSlotABI  *aggs;
+} YaapFusedPreAggJitRequest;
+
+typedef int32_t (*YaapCompiledFusedPreAggFn)(
+	YaapJitRuntimeContext *ctx,
+	const YaapColumnSliceABI *in_cols,
+	YaapColumnSliceABI *out_cols,
+	const uint16_t *sel_in,
+	uint16_t count,
+	YaapFusedPreAggRuntimeArgsABI *agg_args);
 
 #ifdef __cplusplus
 }

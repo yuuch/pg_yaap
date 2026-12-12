@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define YAAP_JIT_PROVIDER_ABI_VERSION 2u
+#define YAAP_JIT_PROVIDER_ABI_VERSION 3u
 #define YAAP_JIT_PROVIDER_INIT_SYMBOL "YaapJitProviderInit"
 #ifndef YAAP_JIT_DEFAULT_PROVIDER
 #define YAAP_JIT_DEFAULT_PROVIDER "yaap_llvmjit"
@@ -160,11 +160,23 @@ typedef struct YaapJoinProbeJitCompileResult {
 	uint64_t codegen_link_ns;
 } YaapJoinProbeJitCompileResult;
 
+typedef struct YaapFusedPreAggCompileResult {
+	void *context;
+	YaapCompiledFusedPreAggFn dense_nonnull_fn;
+	YaapCompiledFusedPreAggFn general_fn;
+	uint64_t compile_ns;
+	uint64_t engine_init_ns;
+	uint64_t ir_build_ns;
+	uint64_t opt_pass_ns;
+	uint64_t codegen_link_ns;
+} YaapFusedPreAggCompileResult;
+
 typedef enum YaapJitObjKind {
 	YAAP_JIT_OBJ_DEFORM       = 1,
 	YAAP_JIT_OBJ_MICRO_KERNEL = 2,
 	YAAP_JIT_OBJ_AGG          = 3,
-	YAAP_JIT_OBJ_JOIN_PROBE   = 4
+	YAAP_JIT_OBJ_JOIN_PROBE   = 4,
+	YAAP_JIT_OBJ_FUSED_PREAGG = 5
 } YaapJitObjKind;
 
 typedef struct YaapJitObjCacheCallbacks {
@@ -227,6 +239,11 @@ typedef struct YaapJitProviderVTable {
 									  size_t err_buf_len);
 	/* Cross-process PIC relocatable object cache hook (optional; NULL disables) */
 	void (*set_object_cache_callbacks)(const YaapJitObjCacheCallbacks *cbs);
+	/* Step 2: Cross-operator fused [Filter?] -> [Projection?] -> L1 Pre-Agg */
+	bool (*compile_fused_preagg_kernel)(const YaapFusedPreAggJitRequest *req,
+										YaapFusedPreAggCompileResult *out,
+										char *err_buf,
+										size_t err_buf_len);
 } YaapJitProviderVTable;
 
 typedef bool (*YaapJitProviderInitFn)(YaapJitProviderVTable *out_vtable,
@@ -328,6 +345,33 @@ yaap_jit_hash_join_request(const YaapJoinProbeJitRequest *req)
 		h = yaap_jit_fnv1a_bytes(h, req->keys, (size_t) req->num_keys * sizeof(*req->keys));
 	if (req->filters != NULL && req->num_filters > 0)
 		h = yaap_jit_fnv1a_bytes(h, req->filters, (size_t) req->num_filters * sizeof(*req->filters));
+	return h == 0 ? 1ULL : h;
+}
+
+static inline uint64_t
+yaap_jit_hash_fused_preagg_request(const YaapFusedPreAggJitRequest *req)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = yaap_jit_fnv1a_u64(h, YAAP_JIT_OBJ_FUSED_PREAGG);
+	h = yaap_jit_fnv1a_u64(h, req->abi_version);
+	h = yaap_jit_fnv1a_u64(h, req->opt_tier);
+	h = yaap_jit_fnv1a_u64(h, req->mode);
+	h = yaap_jit_fnv1a_u64(h, req->row_has_validity);
+	h = yaap_jit_fnv1a_u64(h, req->check_perfect_key_nulls);
+	h = yaap_jit_fnv1a_u64(h, req->row_width);
+	h = yaap_jit_fnv1a_u64(h, req->row_validity_offset);
+	h = yaap_jit_fnv1a_u64(h, req->num_regs);
+	h = yaap_jit_fnv1a_u64(h, req->num_in_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_out_cols);
+	h = yaap_jit_fnv1a_u64(h, req->num_group_keys);
+	h = yaap_jit_fnv1a_u64(h, req->num_aggs);
+	h = yaap_jit_fnv1a_u64(h, req->num_insts);
+	if (req->insts != NULL && req->num_insts > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->insts, (size_t) req->num_insts * sizeof(*req->insts));
+	if (req->group_keys != NULL && req->num_group_keys > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->group_keys, (size_t) req->num_group_keys * sizeof(*req->group_keys));
+	if (req->aggs != NULL && req->num_aggs > 0)
+		h = yaap_jit_fnv1a_bytes(h, req->aggs, (size_t) req->num_aggs * sizeof(*req->aggs));
 	return h == 0 ? 1ULL : h;
 }
 

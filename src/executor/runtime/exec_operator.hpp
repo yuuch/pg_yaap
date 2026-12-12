@@ -184,6 +184,17 @@ public:
 		(void) ctx; (void) in; (void) input;
 		return SinkResultType::FINISHED;
 	}
+	/* Step 2: Optional cross-operator fused [Filter?] -> [Projection?] -> Sink fast path. */
+	virtual bool TrySinkFusedFilterProjection(ExecCtx &ctx,
+											  PipelineChunk &in,
+											  OperatorSinkInput &input,
+											  struct ExprEvalScratchState *filter_scratch,
+											  struct ExprEvalScratchState *proj_scratch,
+											  uint64_t *out_matched_rows) {
+		(void) ctx; (void) in; (void) input;
+		(void) filter_scratch; (void) proj_scratch; (void) out_matched_rows;
+		return false;
+	}
 	virtual SinkCombineResultType Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) {
 		(void) ctx; (void) input;
 		return SinkCombineResultType::FINISHED;

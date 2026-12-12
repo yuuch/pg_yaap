@@ -1,5 +1,6 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "operators/aggregate/exec_hash_aggregate_internal.hpp"
+#include "operators/aggregate/fused_preagg_jit.hpp"
 #include "common/trace_probe.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "types/temporal_compare.hpp"
@@ -1538,6 +1539,8 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 			return;
 	}
 	local.local_aht_bypassed = true;
+	local.l1_preagg_bypassed = true;
+	local.InvalidateL1PreAggTable();
 	for (uint32_t p = 0; p < local.partition_count; ++p)
 	{
 		HashAggPartition &part = local.local_partitions[p];
@@ -2295,6 +2298,12 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 					state, &writer, &part.segment_row_count, local.layout, in, row_idx,
 					hashes[row_idx], &row_store, &row);
 				(void) inserted;
+				if (local.active_miss_tag_hashes != nullptr && !local.l1_preagg_table.empty())
+				{
+					const uint64_t th = local.active_miss_tag_hashes[row_idx];
+					if (th != 0)
+						local.l1_preagg_table[th & HashAggLocalSinkState::kL1PreAggMask] = {th, row};
+				}
 				if (decimal_special_input)
 					UpdateAggregatesSpecial(local.layout, row, in, row_idx, row_store, ctx.dsa,
 						ResolveBufferState(ctx));
@@ -2313,6 +2322,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			if (const uint64_t sink_target = state->soft_limit / 2u;
 				buffer::YaapBufferResidentBytes(state) > sink_target)
 			{
+				local.InvalidateL1PreAggTable();
 				for (uint32_t sp = 0; sp < local.partition_count; ++sp)
 				{
 					if (buffer::YaapBufferResidentBytes(state) <= sink_target)
@@ -2374,6 +2384,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 					!part.bypass_local_aht) > local_flush_budget)
 			{
 				FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
+				local.InvalidateL1PreAggTable();
 				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 				if (tdc == nullptr)
 					elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after flush");
@@ -2387,6 +2398,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				part,
 				RequiredHeapBytesForChunkRows(local.layout, in, part_rows, probe_count),
 				probe_count);
+			local.InvalidateL1PreAggTable();
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
 				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after grow");
@@ -2422,6 +2434,23 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
 				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+		}
+		if (local.active_miss_tag_hashes != nullptr && !local.l1_preagg_table.empty())
+		{
+			uint8_t *const rows_base = tdc->rows;
+			const uint32_t rw = tdc->row_width;
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint16_t r = probe_results[i].row_idx;
+				const uint64_t th = local.active_miss_tag_hashes[r];
+				if (th != 0)
+				{
+					local.l1_preagg_table[th & HashAggLocalSinkState::kL1PreAggMask] = {
+						th,
+						rows_base + static_cast<size_t>(probe_results[i].canonical_row_idx) * rw
+					};
+				}
+			}
 		}
 
 		if (local.layout->aggregate_count > 0)
@@ -2469,6 +2498,164 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			SyncSegmentUsed(ctx, local.local_partitions[part_idx],
 				ResolveTdc(ctx.dsa, local.local_partitions[part_idx].tdc_dp));
 	return SinkResultType::NEED_MORE_INPUT;
+}
+
+HashAggLocalSinkState::~HashAggLocalSinkState() = default;
+
+bool
+ExecHashAggregate::TrySinkFusedFilterProjection(ExecCtx &ctx,
+												PipelineChunk &in,
+												OperatorSinkInput &input,
+												ExprEvalScratchState *filter_scratch,
+												ExprEvalScratchState *proj_scratch,
+												uint64_t *out_matched_rows)
+{
+	auto &local = static_cast<HashAggLocalSinkState &>(input.local_state);
+	if (local.has_distinct_count || local.layout == nullptr ||
+		local.local_partitions == nullptr || in.logical_count() == 0)
+		return false;
+
+	const bool single_state = IsSingleStateAggregate(local.layout);
+	/* Only enable the 512-slot L1 Pre-Agg cache when estimated group cardinality
+	 * can plausibly benefit from a 512-entry L1 directory (<= 2048 groups);
+	 * high-cardinality GROUP BY (e.g. millions of orderkeys) goes straight to
+	 * Phase 1 Filter+Proj + partitioned radix HashAggregate without L1 misses. */
+	if (!single_state &&
+		(local.local_aht_bypassed || local.l1_preagg_bypassed || local.max_groups > 2048u))
+		return false;
+
+	if (!local.fused_preagg_cache)
+		local.fused_preagg_cache = std::make_unique<FusedPreAggPlanCache>();
+	auto &st = *local.fused_preagg_cache;
+
+	const YaapFusedPreAggMode mode =
+		single_state ? YAAP_PREAGG_SINGLE_STATE : YAAP_PREAGG_L1_HASH_TABLE;
+	if (!fused_preagg_detail::EnsureFusedPreAggCompiled(
+			local.layout, mode, 0, filter_scratch, proj_scratch, st))
+		return false;
+
+	const uint16_t n_in = static_cast<uint16_t>(st.prefix_plan.in_chunk_slots.size());
+	const uint16_t n_out = static_cast<uint16_t>(st.prefix_plan.out_slots.size());
+	YaapColumnSliceABI in_stack[32];
+	std::vector<YaapColumnSliceABI> in_heap;
+	YaapColumnSliceABI *in_slices = in_stack;
+	if (n_in > 32) { in_heap.resize(n_in); in_slices = in_heap.data(); }
+
+	YaapColumnSliceABI out_stack[32];
+	std::vector<YaapColumnSliceABI> out_heap;
+	YaapColumnSliceABI *out_slices = (n_out > 0) ? out_stack : nullptr;
+	if (n_out > 32) { out_heap.resize(n_out); out_slices = out_heap.data(); }
+
+	bool all_dense_nonnull = false;
+	if (!fused_preagg_detail::BindFusedPreAggSlices(
+			ctx, in, st, in_slices, out_slices, all_dense_nonnull))
+		return false;
+
+	yaap::core::EvalCtx eval_ctx{};
+	eval_ctx.host_exec_state = ctx.control;
+	eval_ctx.partial_selection = in.has_selection;
+	eval_ctx.runtime_params = ctx.runtime_params;
+
+	YaapJitErrorSlotABI err_slot{};
+	YaapJitRuntimeContext jctx =
+		yaap::core::jit::MakeJitRuntimeContext(eval_ctx, &in, &err_slot);
+	const uint16_t active_count = in.logical_count();
+	const uint16_t *sel_in = in.has_selection ? in.sel_rows() : nullptr;
+	YaapCompiledFusedPreAggFn fn = all_dense_nonnull ? st.dense_fn : st.general_fn;
+
+	if (single_state)
+	{
+		HashAggPartition &part = local.local_partitions[0];
+		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		if (tdc == nullptr)
+			elog(ERROR, "pg_yaap: single-state hash aggregate TDC missing");
+		const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+		if (row_count == 0)
+		{
+			uint8_t *row_ptr = nullptr;
+			const uint32_t row_idx = TupleDataCollectionAppendRow(tdc, &row_ptr);
+			if (row_idx == TDC_INVALID_ROW_INDEX || row_ptr == nullptr)
+				elog(ERROR, "pg_yaap: single-state hash aggregate row allocation failed");
+			ScatterGroupOnly(local.layout, tdc, row_ptr, in, 0);
+			SyncSegmentUsed(ctx, part, tdc);
+		}
+
+		YaapFusedPreAggRuntimeArgsABI agg_args{};
+		agg_args.tdc_rows_base = TupleDataCollectionGetRow(tdc, 0);
+		const int32_t status = fn(&jctx, in_slices, nullptr, sel_in, active_count, &agg_args);
+		if (status == YAAP_JIT_STATUS_DECIMAL_SPECIAL_FALLBACK ||
+			status == YAAP_JIT_STATUS_ENCODED_VECTOR_FALLBACK)
+			return false;
+		if (status != YAAP_JIT_STATUS_OK)
+			fused_preagg_detail::ReportFusedPreAggKernelError(status, err_slot);
+		if (out_matched_rows != nullptr)
+			*out_matched_rows = agg_args.out_matched_rows;
+		return true;
+	}
+
+	/* Mode B: Worker-local L1 Direct-Mapped Open-Addressing Pre-Agg Cache */
+	if (local.l1_preagg_table.empty())
+		local.l1_preagg_table.resize(HashAggLocalSinkState::kL1PreAggCapacity, YaapPreAggL1SlotABI{0, nullptr});
+
+	uint16_t miss_sel[PIPELINE_DEFAULT_CHUNK_SIZE];
+	uint64_t miss_tag_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
+	YaapFusedPreAggRuntimeArgsABI agg_args{};
+	agg_args.l1_table = local.l1_preagg_table.data();
+	agg_args.l1_mask = HashAggLocalSinkState::kL1PreAggMask;
+	agg_args.miss_sel_out = miss_sel;
+	agg_args.miss_tag_hashes_out = miss_tag_hashes;
+
+	const int32_t status = fn(&jctx, in_slices, out_slices, sel_in, active_count, &agg_args);
+	if (status == YAAP_JIT_STATUS_DECIMAL_SPECIAL_FALLBACK ||
+		status == YAAP_JIT_STATUS_ENCODED_VECTOR_FALLBACK)
+		return false;
+	if (status != YAAP_JIT_STATUS_OK)
+		fused_preagg_detail::ReportFusedPreAggKernelError(status, err_slot);
+
+	const uint32_t matched = agg_args.out_matched_rows;
+	const uint16_t miss_cnt = agg_args.out_resume_or_misses;
+	local.l1_preagg_observed_rows += matched;
+	if (matched >= miss_cnt)
+		local.l1_preagg_hit_rows += (matched - miss_cnt);
+
+	/* Adaptive high-cardinality bypass: once at least 2 chunks (>= 2,048 rows)
+	 * have been observed (so chunk #1 has seeded L1), bypass immediately if
+	 * cumulative hit rate is below 50%. */
+	if (st.observed_chunks >= 2u &&
+		local.l1_preagg_observed_rows >= 2048u &&
+		local.l1_preagg_hit_rows * 2u < local.l1_preagg_observed_rows)
+	{
+		local.l1_preagg_bypassed = true;
+		local.InvalidateL1PreAggTable();
+	}
+
+	if (miss_cnt > 0)
+	{
+		if (!all_dense_nonnull && n_out > 0)
+		{
+			for (uint16_t i = 0; i < n_out; ++i)
+			{
+				ColumnVector *col = in.try_col(st.prefix_plan.out_slots[i].chunk_slot);
+				if (col != nullptr && col->try_validity() != nullptr)
+					const_cast<yaap::core::EvalValidityMask *>(col->try_validity())->recompute_all_valid(in.count);
+			}
+		}
+		if (in.has_selection || miss_cnt < in.count)
+			in.set_selection(miss_sel, miss_cnt);
+
+		struct ActiveTagGuard {
+			HashAggLocalSinkState &s;
+			~ActiveTagGuard() noexcept { s.active_miss_tag_hashes = nullptr; }
+		} guard{local};
+		if (!local.l1_preagg_bypassed)
+			local.active_miss_tag_hashes = miss_tag_hashes;
+
+		(void) SinkChunk(ctx, in, input);
+	}
+
+	if (out_matched_rows != nullptr)
+		*out_matched_rows = matched;
+	return true;
 }
 
 

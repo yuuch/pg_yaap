@@ -31,6 +31,8 @@ public:
 
 class PerfectHashAggLocalSinkState final : public LocalSinkState {
 public:
+	~PerfectHashAggLocalSinkState() override;
+
 	dsa_pointer              local_tdc_dp = InvalidDsaPointer;
 	TupleDataCollection     *local_tdc = nullptr;
 	const TupleDataLayout   *layout = nullptr;
@@ -38,6 +40,7 @@ public:
 	uint32_t                 max_groups = 256;
 	uint32_t                 perfect_capacity = 0;
 	PgVector<uint32_t>       perfect_row_indices;
+	std::unique_ptr<struct FusedPreAggPlanCache> fused_preagg_cache;
 };
 
 class PerfectHashAggLocalSourceState final : public LocalSourceState {
@@ -77,6 +80,12 @@ public:
 	std::unique_ptr<GlobalSinkState>   GetGlobalSinkState(ExecCtx &ctx) override;
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate) override;
 	SinkResultType                     SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input) override;
+	bool                               TrySinkFusedFilterProjection(ExecCtx &ctx,
+	                                                                PipelineChunk &in,
+	                                                                OperatorSinkInput &input,
+	                                                                struct ExprEvalScratchState *filter_scratch,
+	                                                                struct ExprEvalScratchState *proj_scratch,
+	                                                                uint64_t *out_matched_rows) override;
 	SinkCombineResultType              Combine(ExecCtx &ctx, OperatorSinkCombineInput &input) override;
 	SinkFinalizeType                   Finalize(ExecCtx &ctx, GlobalSinkState &gstate) override;
 
