@@ -894,8 +894,11 @@ def main():
     finite_or_error('128-bit bank: sum of two 38-digit values lands on the Infinity code', f"select w + w2 from {fd} where id = 1")
     finite_or_error('128-bit bank: product beyond the bank', f"select w * 2 from {fd} where id = 1")
     finite_or_error('128-bit bank: neighbours keep their value', f"select w + w2, w * 2, -w from {fd} where id = 3")
-    finite_or_error('128-bit bank: constant product beyond the bank',
-                    f"select 170141183460469231731687303715884105725::numeric * 2 from {fd} where id = 1")
+    # Constant NUMERIC expressions exceeding 128-bit capacity fall back cleanly to PG
+    # at bind time (Plan A precheck) so PostgreSQL returns the exact finite product.
+    parity('128-bit bank: constant product beyond the bank',
+           f"select 170141183460469231731687303715884105725::numeric * 2 from {fd} where id = 1",
+           any_planner=True)
     finite_or_error('avg of two 38-digit values does not fit the result scale', f"select avg(w) from {fd} where id in (1, 2)")
 
     # 64-bit DECIMAL finite bounds (INT64_MIN / INT64_MAX excluded from 64-bit bank, promoted cleanly when unconstrained).
